@@ -135,6 +135,24 @@ pub struct EdgeConfig {
     /// spec). A holder hitting this count is downweighted; after the
     /// window lapses without further misses, the downweight clears.
     pub holder_downweight_miss_threshold: u32,
+    /// CIRISEdge#39 (slotted v0.17.0) — Counter-RII probe-pattern
+    /// observer toggle. Default `false` — observation is opt-in per
+    /// deployment per the privacy posture (CIRISEdge#39 spec
+    /// "Configurable on/off"). When `true`, [`Edge::build`] wires a
+    /// [`crate::ProbePatternObserver`] from the federation directory
+    /// plus [`Self::probe_pattern_observer_config`]; when `false`,
+    /// `Edge::detector` is `None` and the `dispatch_inbound` hook is
+    /// a single `Option::is_some` branch.
+    pub probe_pattern_observer_enabled: bool,
+    /// CIRISEdge#39 — detector tuning. When
+    /// [`Self::probe_pattern_observer_enabled`] is `true`, this config
+    /// is cloned into the constructed observer. Calibration-channel
+    /// parameters (cohort centroids, thresholds) reach the detector
+    /// through this field; lens-core's startup load of the current
+    /// `CalibrationBundle` shapes the per-deployment thresholds before
+    /// edge boots. Defaults to [`crate::ProbePatternConfig::default`]
+    /// (conservative thresholds favouring false-negatives).
+    pub probe_pattern_observer_config: crate::ProbePatternConfig,
 }
 
 impl Default for EdgeConfig {
@@ -170,6 +188,11 @@ impl Default for EdgeConfig {
             holds_bytes_ttl_seconds: DEFAULT_HOLDS_BYTES_TTL_SECONDS,
             holder_downweight_window_seconds: DEFAULT_HOLDER_DOWNWEIGHT_WINDOW_SECONDS,
             holder_downweight_miss_threshold: DEFAULT_HOLDER_DOWNWEIGHT_MISS_THRESHOLD,
+            // CIRISEdge#39 — observation is opt-in per deployment
+            // (privacy posture). Default-off means an unmodified
+            // EdgeConfig leaves the detector field as `None`.
+            probe_pattern_observer_enabled: false,
+            probe_pattern_observer_config: crate::ProbePatternConfig::default(),
         }
     }
 }
@@ -318,6 +341,13 @@ pub struct Edge {
     /// no pymethods added in this scope per the issue's "Scope NOT in
     /// this issue" note).
     reachability: Arc<ReachabilityTracker>,
+    /// CIRISEdge#39 (slotted v0.17.0) — optional Counter-RII probe-
+    /// pattern detector. `None` when
+    /// [`EdgeConfig::probe_pattern_observer_enabled`] is `false` (the
+    /// default). The `dispatch_inbound` hook gates emission on
+    /// `if let Some(detector) = ...` — disabled deployments pay zero
+    /// runtime cost beyond the Option branch.
+    pub detector: Option<Arc<crate::ProbePatternObserver>>,
     config: EdgeConfig,
 }
 
@@ -1039,6 +1069,7 @@ impl Edge {
             self.config.max_content_body_bytes,
             &directory,
             Some(&self.reachability),
+            self.detector.as_ref(),
         )
         .await;
     }
@@ -1234,6 +1265,7 @@ impl Edge {
         let inline_subs = self.inline_text_subscribers.clone();
         let max_content_body_bytes = self.config.max_content_body_bytes;
         let reachability = self.reachability.clone();
+        let detector = self.detector.clone();
         let mut shutdown = shutdown_rx;
         loop {
             tokio::select! {
@@ -1249,6 +1281,7 @@ impl Edge {
                     let its = inline_subs.clone();
                     let reach_clone = reachability.clone();
                     let directory_clone = verify_clone.directory();
+                    let detector_clone = detector.clone();
                     tokio::spawn(async move {
                         dispatch_inbound(
                             frame,
@@ -1260,6 +1293,7 @@ impl Edge {
                             max_content_body_bytes,
                             &directory_clone,
                             Some(&reach_clone),
+                            detector_clone.as_ref(),
                         ).await;
                     });
                 }
@@ -1320,6 +1354,7 @@ async fn dispatch_inbound(
     max_content_body_bytes: usize,
     directory: &Arc<dyn VerifyDirectory>,
     reachability: Option<&Arc<ReachabilityTracker>>,
+    detector: Option<&Arc<crate::ProbePatternObserver>>,
 ) {
     let received_at = frame.received_at;
     let transport = frame.transport;
@@ -1337,6 +1372,19 @@ async fn dispatch_inbound(
         verify_outcome,
         ..
     } = verified;
+
+    // CIRISEdge#39 (slotted v0.17.0) — Counter-RII probe-pattern
+    // observation. Runs AFTER verify (the signature gates everything,
+    // and a malformed envelope is filtered before we touch the
+    // detector), BEFORE handler dispatch. Consent-role gating and the
+    // enabled-flag check live inside `observe_inbound` so the call
+    // site is one Option-is-Some branch + one await.
+    if let Some(observer) = detector {
+        observer.observe_inbound(&envelope, transport).await;
+        if let Some(verdict) = observer.check_for_detection(&envelope.signing_key_id).await {
+            observer.emit_verdict(&verdict).await;
+        }
+    }
 
     // CIRISEdge#21 v0.8.0 — `ContentBody` AV-13 size cap + content-
     // addressed integrity check, applied post-verify and BEFORE
@@ -1828,6 +1876,23 @@ impl EdgeBuilder {
             self.config.reachability_window_seconds,
         ));
 
+        // CIRISEdge#39 (slotted v0.17.0) — construct the probe-pattern
+        // observer iff the deployment opted in. The observer's
+        // `enabled` flag mirrors the EdgeConfig toggle so a runtime
+        // misconfiguration (enabled flag flipped but the inner config
+        // disabled) still no-ops correctly; we propagate both for
+        // belt-and-suspenders.
+        let detector = if self.config.probe_pattern_observer_enabled {
+            let mut detector_cfg = self.config.probe_pattern_observer_config.clone();
+            detector_cfg.enabled = true;
+            Some(Arc::new(crate::ProbePatternObserver::new(
+                verify.directory(),
+                detector_cfg,
+            )))
+        } else {
+            None
+        };
+
         Ok(Edge {
             verify,
             queue,
@@ -1843,6 +1908,7 @@ impl EdgeBuilder {
             events,
             display_name: Arc::new(std::sync::RwLock::new(display_name)),
             reachability,
+            detector,
             config: self.config,
         })
     }
