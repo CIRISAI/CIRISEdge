@@ -768,6 +768,160 @@ pub struct WithholdRecord {
 /// operator reading a snapshot, not a log. Oldest is evicted first.
 pub const RECENT_WITHHOLDS_CAP: usize = 64;
 
+/// CIRISEdge#532 — the LINK-LIFECYCLE ledger: establishment, identification,
+/// reuse and dial-suppression counts for the Reticulum transport.
+///
+/// # The state this exists to make visible
+///
+/// The US bridge canonical was establishing **29 links a minute across 20
+/// distinct link ids** on a three-peer mesh, burning ~80% of a core. The
+/// operator could only see it by tailing logs for a 60-second window with a
+/// stopwatch — the counters below did not exist, so "one link per peer, held"
+/// and "a fresh dial per coordinator per round" reported identically (they
+/// both reported nothing). Needing a stopwatch to read a steady-state rate is
+/// itself the defect this ledger closes.
+///
+/// # Reading it
+///
+/// * `links_established` ≫ `links_dialed` + peer count ⇒ churn.
+/// * `links_closed_never_identified` > 0 ⇒ links the peer dialed, paid for
+///   (handshake + keys + a registry slot) and abandoned before LINKIDENTIFY —
+///   pure waste, the 29:25 gap in the field report.
+/// * `link_reuse_attributed` + `link_reuse_by_destination` ≫
+///   `links_dialed` ⇒ the multiplexing the design intends (N replication
+///   planes sharing one link per peer) is actually happening.
+/// * `dials_suppressed_single_flight` > 0 ⇒ the per-destination gate is
+///   collapsing the plane multiplier: that many sends found a live link
+///   instead of opening a redundant one.
+///
+/// # Concurrency
+///
+/// Plain relaxed atomics, not the `Arc<RwLock<HashMap<_, _>>>` shape the rest
+/// of [`EdgeMetrics`] uses: the cardinality here is FIXED (seven scalars, no
+/// key axis), and these are bumped from the Reticulum event loop — the single
+/// task every link event funnels through — so a map lock would be pure cost.
+/// Ordering is `Relaxed` throughout: each counter is independently monotone
+/// and nothing branches on their relative order.
+///
+/// # Ownership
+///
+/// The transport creates one bag at construction and hands the `Arc` to
+/// [`EdgeMetrics::adopt_link_churn`] when the edge is built
+/// (`EdgeBuilder::build`), so the snapshot reads the transport's live
+/// counters rather than a disconnected copy. An edge with no Reticulum
+/// transport never adopts and reports zeros — which is correct: it has no
+/// links to churn.
+#[derive(Debug, Default)]
+pub struct LinkChurnCounters {
+    /// Links that reached `LinkEstablished`, both directions (we dialed, or a
+    /// peer dialed us). The rate the field report measured with a stopwatch.
+    pub links_established: std::sync::atomic::AtomicU64,
+    /// Links THIS node initiated (one per `connect_awaited`, counted at the
+    /// dial, before establishment is known). `links_established` minus this is
+    /// approximately the inbound half.
+    pub links_dialed: std::sync::atomic::AtomicU64,
+    /// Links that reached `LinkIdentified` AND matched a rooted peer — the
+    /// population `live_attributed_links_to` can reuse.
+    pub links_identified: std::sync::atomic::AtomicU64,
+    /// Links a PEER dialed that closed without ever being identified: the
+    /// establishment cost was paid and thrown away. Own-dialed links are
+    /// excluded by construction (only the initiator may send LINKIDENTIFY, so
+    /// a link we dialed is never identified *to us* and its absence here means
+    /// nothing).
+    pub links_closed_never_identified: std::sync::atomic::AtomicU64,
+    /// Sends that waited on another sender's in-flight dial to the same
+    /// destination and then found a live link — a dial that did NOT happen.
+    pub dials_suppressed_single_flight: std::sync::atomic::AtomicU64,
+    /// Deliveries that rode a link already ATTRIBUTED to the peer
+    /// (`LinkIdentified` → rooted-peer match). The pre-#532 reuse basis.
+    pub link_reuse_attributed: std::sync::atomic::AtomicU64,
+    /// CIRISEdge#532 — deliveries that rode a link matched by DESTINATION (a
+    /// link this node dialed to one of the peer's dial candidates and
+    /// identified on). This is the population that was invisible to reuse
+    /// before #532 and is the churn's direct measure: every hit here is a dial
+    /// that used to happen and no longer does.
+    pub link_reuse_by_destination: std::sync::atomic::AtomicU64,
+}
+
+impl LinkChurnCounters {
+    /// Bump [`Self::links_established`].
+    pub fn inc_established(&self) {
+        self.links_established
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bump [`Self::links_dialed`].
+    pub fn inc_dialed(&self) {
+        self.links_dialed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bump [`Self::links_identified`].
+    pub fn inc_identified(&self) {
+        self.links_identified
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bump [`Self::links_closed_never_identified`].
+    pub fn inc_closed_never_identified(&self) {
+        self.links_closed_never_identified
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bump [`Self::dials_suppressed_single_flight`].
+    pub fn inc_dial_suppressed(&self) {
+        self.dials_suppressed_single_flight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bump [`Self::link_reuse_attributed`].
+    pub fn inc_reuse_attributed(&self) {
+        self.link_reuse_attributed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bump [`Self::link_reuse_by_destination`].
+    pub fn inc_reuse_by_destination(&self) {
+        self.link_reuse_by_destination
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Project to the plain-scalar snapshot the metrics bundle carries.
+    #[must_use]
+    pub fn snapshot(&self) -> LinkChurnSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        LinkChurnSnapshot {
+            links_established: self.links_established.load(Relaxed),
+            links_dialed: self.links_dialed.load(Relaxed),
+            links_identified: self.links_identified.load(Relaxed),
+            links_closed_never_identified: self.links_closed_never_identified.load(Relaxed),
+            dials_suppressed_single_flight: self.dials_suppressed_single_flight.load(Relaxed),
+            link_reuse_attributed: self.link_reuse_attributed.load(Relaxed),
+            link_reuse_by_destination: self.link_reuse_by_destination.load(Relaxed),
+        }
+    }
+}
+
+/// CIRISEdge#532 — point-in-time projection of [`LinkChurnCounters`]. Plain
+/// `u64`s so the PyO3 / UniFFI projections render without touching atomics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkChurnSnapshot {
+    /// See [`LinkChurnCounters::links_established`].
+    pub links_established: u64,
+    /// See [`LinkChurnCounters::links_dialed`].
+    pub links_dialed: u64,
+    /// See [`LinkChurnCounters::links_identified`].
+    pub links_identified: u64,
+    /// See [`LinkChurnCounters::links_closed_never_identified`].
+    pub links_closed_never_identified: u64,
+    /// See [`LinkChurnCounters::dials_suppressed_single_flight`].
+    pub dials_suppressed_single_flight: u64,
+    /// See [`LinkChurnCounters::link_reuse_attributed`].
+    pub link_reuse_attributed: u64,
+    /// See [`LinkChurnCounters::link_reuse_by_destination`].
+    pub link_reuse_by_destination: u64,
+}
+
 /// The live counter/gauge bag every [`crate::Edge`] owns.
 ///
 /// # Concurrency
@@ -940,9 +1094,42 @@ pub struct EdgeMetrics {
     /// idle. Keyed on the SAME [`EnvelopeKind`] the replication wire uses (one
     /// kind list, not two).
     pub replication_envelopes_served_total: Arc<RwLock<HashMap<EnvelopeKind, u64>>>,
+    /// CIRISEdge#532 — the Reticulum link-lifecycle ledger (establishment,
+    /// identification, reuse basis, suppressed dials). See
+    /// [`LinkChurnCounters`] for what each counter answers.
+    ///
+    /// A `OnceLock` rather than a plain `Arc` because the TRANSPORT owns the
+    /// live bag: it is constructed before the edge (the transport is a builder
+    /// input), counts from its own event loop, and hands its `Arc` here at
+    /// `EdgeBuilder::build` via [`Self::adopt_link_churn`]. Reading through
+    /// the lock before adoption yields a default (all-zero) bag rather than a
+    /// panic or an `Option` every caller must unwrap — an edge with no
+    /// Reticulum transport genuinely has zero links.
+    pub link_churn: Arc<std::sync::OnceLock<Arc<LinkChurnCounters>>>,
 }
 
 impl EdgeMetrics {
+    /// CIRISEdge#532 — adopt the Reticulum transport's live link-churn bag so
+    /// [`Self::snapshot`] reads the counters the transport is actually
+    /// bumping. Called once from `EdgeBuilder::build` when a Reticulum
+    /// transport is wired.
+    ///
+    /// Returns `false` if a bag was already installed (including the default
+    /// one materialized by an earlier [`Self::link_churn`] read) — in that
+    /// case the caller's counters would be invisible, so the caller logs
+    /// rather than silently reporting zeros.
+    pub fn adopt_link_churn(&self, counters: Arc<LinkChurnCounters>) -> bool {
+        self.link_churn.set(counters).is_ok()
+    }
+
+    /// CIRISEdge#532 — the link-churn bag, materializing an empty one if no
+    /// transport ever adopted.
+    #[must_use]
+    pub fn link_churn(&self) -> &Arc<LinkChurnCounters> {
+        self.link_churn
+            .get_or_init(|| Arc::new(LinkChurnCounters::default()))
+    }
+
     /// Construct an empty metric bag.
     #[must_use]
     pub fn new() -> Self {
@@ -1189,6 +1376,7 @@ impl EdgeMetrics {
             replication_applied_total: self.replication_applied_total.read().clone(),
             replication_duplicate_total: self.replication_duplicate_total.read().clone(),
             removal_delivery: self.removal_receipts.read().delta(),
+            link_churn: self.link_churn().snapshot(),
         }
     }
 }
@@ -1243,6 +1431,10 @@ pub struct EdgeMetricsBundle {
     /// CIRISEdge#441 — the removal-delivery delta: per tracked removal row,
     /// offered/acked counts + peers still lacking a receipt.
     pub removal_delivery: Vec<RemovalRowDelta>,
+    /// CIRISEdge#532 — the link-lifecycle ledger: establish / identify /
+    /// reuse-basis / suppressed-dial counts. All zero on an edge with no
+    /// Reticulum transport.
+    pub link_churn: LinkChurnSnapshot,
 }
 
 #[cfg(test)]

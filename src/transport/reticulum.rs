@@ -1096,6 +1096,263 @@ fn select_dial_candidate(candidates: &[(DialSource, bool)]) -> Option<usize> {
     None
 }
 
+/// CIRISEdge#424 / #532 — edge's own record of a link it INITIATED.
+///
+/// The dest half is the #424 record (leviculum's `link_destination` was
+/// unreliable for the initiator direction, so inbound replies over a link WE
+/// dialed had no attribution basis). The `identified` half is #532: a link is
+/// only a legitimate SEND target once `identify_link` has succeeded on it,
+/// because an anonymous link lands on the responder as `source_key_id=None`
+/// and is dropped `SkippedNoSourceKeyId` (#317/#340). Reusing a dialed link
+/// mid-handshake would ship into that silent drop — the single-flight window
+/// makes it a REAL race (six coordinators, one 30 s establish), not a
+/// theoretical one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DialedLink {
+    /// The destination this node dialed, recorded at `connect` time.
+    dest: DestinationHash,
+    /// `true` once `identify_link` succeeded — see the type doc.
+    identified: bool,
+}
+
+/// CIRISEdge#532 — which evidence made a live link reusable for a send.
+/// Distinct variants because they answer with DIFFERENT strength and the
+/// operator needs to see the split (see [`crate::observability::LinkChurnCounters`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReuseBasis {
+    /// The peer dialed us and proved its identity (`LinkIdentified` → rooted
+    /// peer match). Strictly better information: we know WHO is on the link.
+    Attributed,
+    /// We dialed one of the peer's resolved dial candidates and RNS
+    /// establishment proved the remote controls that destination's keys. We
+    /// know WHERE the link goes — which is precisely the question "may I send
+    /// on this link?" asks.
+    Destination,
+}
+
+impl ReuseBasis {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Attributed => "attributed",
+            Self::Destination => "destination",
+        }
+    }
+
+    /// The `(no_progress_window, max_transfer)` budget a ship on this link
+    /// gets. The two budgets encode HOW MUCH THIS NODE TRUSTS THE LINK TO BE
+    /// ALIVE, so the basis is exactly the right discriminator:
+    ///
+    /// * `Attributed` — the peer's inbound link. A NAT-dead link stays
+    ///   leviculum-`Active` for the whole stale window, and committing a 120 s
+    ///   transfer to that corpse was the CIRISEdge#353 field failure, so it
+    ///   gets the tight progress-aware window (#353b/v13.6.1).
+    /// * `Destination` — a link THIS node dialed, established and identified,
+    ///   and holds keepalive on: the identical situation to the freshly-dialed
+    ///   link below, so it gets the identical budget. Handing an own-dialed
+    ///   link the reverse-path budget would have made #532 a REGRESSION for
+    ///   large envelopes on slow links — a ~19 KB Attestation Deliver that
+    ///   used to get 120 s would fail-fast at 45 s and then dial anyway, which
+    ///   is more churn, not less.
+    const fn ship_budget(self) -> (Duration, Duration) {
+        match self {
+            Self::Attributed => (REVERSE_PATH_NO_PROGRESS_WINDOW, REVERSE_PATH_MAX_TRANSFER),
+            Self::Destination => (DIAL_NO_PROGRESS_WINDOW, RESOURCE_TRANSFER_TIMEOUT),
+        }
+    }
+}
+
+/// CIRISEdge#532 — one own-dialed link as the destination-reuse selector sees
+/// it. Materialized by [`ReticulumTransport::live_dest_matched_link_to`] from
+/// the three sources it consults, so the DECISION below is pure and testable
+/// with exactly the field's inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DialedLinkRow {
+    link: LinkId,
+    /// leviculum's `link_destination` when it answers, else edge's
+    /// connect-time record (the #424 order — both name the REMOTE dest for a
+    /// link we initiated).
+    dest: DestinationHash,
+    /// [`DialedLink::identified`].
+    identified: bool,
+    /// leviculum still holds the link `Active`.
+    established: bool,
+}
+
+/// CIRISEdge#532 — REUSE KEYED ON DESTINATION. The pure decision: which of the
+/// links this node dialed may carry a send to a peer whose dial candidates are
+/// `dial_dests`?
+///
+/// # Why this is not an attribution widening
+///
+/// We conflated two questions onto one key. *"May I send on this link?"* is a
+/// question about the DESTINATION — and a link we dialed to `D` has RNS
+/// establishment proving the remote controls `D`'s keys, the exact evidence
+/// the outbound dial itself relies on. *"May I trust what arrived on it?"* is a
+/// question about the ATTRIBUTED IDENTITY (`Rooted ∧ owns_key ∧ hybrid`,
+/// CIRISEdge#393 item 2) and is decided elsewhere, unchanged, on the receive
+/// path. Answering the first question with the second question's data is what
+/// made every link this node dialed invisible to reuse — so the next send
+/// dialed a fresh one, 29 establishes a minute on a three-peer mesh.
+///
+/// # What this can NOT do
+///
+/// It can never surface a link a PEER dialed to us. Verified against
+/// leviculum v0.23 (`Link::new_incoming`, `leviculum-core/src/link/mod.rs`):
+/// an accepted link's `destination_hash` is the LOCAL destination the peer
+/// dialed — ours — so it can never equal a peer's dial candidate, and such
+/// links never enter `dialed_link_dest` at all. A link whose remote we did not
+/// choose stays reusable only via attribution, which is the only sound basis
+/// for it. Nothing here becomes a delivery source: `attribute_and_deliver` is
+/// untouched and an unattributed link still delivers nothing into the node.
+fn dest_matched_reuse(rows: &[DialedLinkRow], dial_dests: &[DestinationHash]) -> Vec<LinkId> {
+    rows.iter()
+        .filter(|r| r.established && r.identified && dial_dests.contains(&r.dest))
+        .map(|r| r.link)
+        .collect()
+}
+
+/// CIRISEdge#532 — choose the reuse target across both bases.
+///
+/// ATTRIBUTED FIRST, always: an attributed link carries strictly more
+/// information (we know who is on it, not merely where it goes) and is the
+/// #353 reverse path a NAT'd initiator-only peer's ONLY connectivity. The
+/// destination-matched set is consulted only when the peer holds no live
+/// attributed link — i.e. exactly the case that used to dial.
+///
+/// Both sets are ordered by [`select_reply_link`] (freshest INBOUND, tie-break
+/// newest established), so a NAT-dead-but-`Active` link never wins.
+fn select_reuse_link(
+    attributed: &[(LinkId, u64, u64)],
+    dest_matched: &[(LinkId, u64, u64)],
+) -> Option<(LinkId, ReuseBasis)> {
+    if let Some(id) = select_reply_link(attributed) {
+        return Some((id, ReuseBasis::Attributed));
+    }
+    select_reply_link(dest_matched).map(|id| (id, ReuseBasis::Destination))
+}
+
+/// CIRISEdge#532 — soft cap on the single-flight gate map. The map is
+/// self-cleaning (an entry is removed the moment its last user drops it), so
+/// this only bounds a pathological interleaving where entries are created
+/// faster than they are released. Well above any plausible concurrent-dial
+/// fan-out; a mesh with more than this many destinations being dialed at the
+/// same instant has a different problem.
+const DIAL_GATE_SOFT_CAP: usize = 1024;
+
+/// CIRISEdge#532 — the per-destination SINGLE-FLIGHT DIAL GATE.
+///
+/// # The state this closes
+///
+/// `ReplicationCoordinator` is per `(peer_key_id, kind)` — six planes per peer
+/// on a CIRISServer node — and they all send through one shared
+/// [`ReticulumTransport`]. When six of them discover "no reusable link" in the
+/// same instant, six dials start to the same destination. The dial rate then
+/// scales with PLANES, which is exactly the multiplier CIRISEdge#532 asked to
+/// have ruled out. This gate makes the second through sixth sender wait on the
+/// first sender's dial and then find its link, instead of opening five more.
+///
+/// # Why a semaphore rather than a shared future
+///
+/// The classic single-flight shape (`HashMap<K, Weak<Shared<Fut>>>`)
+/// broadcasts ONE result to N waiters. That is the wrong fit here: the six
+/// coordinators do not want the same result, they each have their own envelope
+/// to ship. What they must not duplicate is the DIAL. A 1-permit
+/// [`tokio::sync::Semaphore`] per destination expresses precisely that — mutual
+/// exclusion around dialing, with each waiter free to run its own send after —
+/// and it needs no cancellation-safety reasoning about a shared future whose
+/// owner may be dropped mid-flight (a real hazard: a replication round times
+/// out and drops its send future routinely).
+///
+/// # Failure and liveness
+///
+/// The permit is RAII ([`DialPermit`]), so a failed dial — timeout, no route,
+/// refused link, a panic — releases waiters on the spot. A waiter then
+/// re-checks reuse and, finding nothing, dials itself: a failed dial does NOT
+/// poison the gate or convert one peer's unreachability into a permanent stall
+/// for every plane. The cost is that N senders to a genuinely dead peer still
+/// produce N dials, serialized; suppressing those is a reachability-backoff
+/// question (`ReachabilityTracker`), deliberately not answered here.
+///
+/// # Boundedness
+///
+/// [`Self::release`] removes a destination's entry as soon as its last holder
+/// and waiter are gone, so the map's steady state is "one entry per dial
+/// currently in flight", not "one entry per destination ever dialed". A soft
+/// cap ([`DIAL_GATE_SOFT_CAP`]) prunes unused entries defensively. The map lock
+/// is a `std::sync::Mutex` held only for the entry lookup — never across the
+/// `.await` on the permit (the CIRISEdge#400 shape).
+#[derive(Debug, Default)]
+struct DialGate {
+    gates: std::sync::Mutex<HashMap<DestinationHash, Arc<tokio::sync::Semaphore>>>,
+}
+
+impl DialGate {
+    /// The 1-permit semaphore guarding dials to `dest`, creating it if this is
+    /// the first dial in flight. Returns an owned `Arc` so the caller can
+    /// `acquire_owned().await` with NO lock held.
+    fn semaphore(&self, dest: DestinationHash) -> Arc<tokio::sync::Semaphore> {
+        let mut gates = self
+            .gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gates.len() >= DIAL_GATE_SOFT_CAP {
+            // Defensive prune: an entry only the map holds has no dial in
+            // flight and no waiter. Never touches an entry in use.
+            gates.retain(|_, sem| Arc::strong_count(sem) > 1);
+        }
+        Arc::clone(
+            gates
+                .entry(dest)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))),
+        )
+    }
+
+    /// Drop `dest`'s entry if nothing holds or awaits it. Called from
+    /// [`DialPermit::drop`] AFTER the permit itself is released, so the only
+    /// remaining `Arc` in the no-waiter case is the map's own.
+    fn release(&self, dest: &DestinationHash) {
+        let mut gates = self
+            .gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gates
+            .get(dest)
+            .is_some_and(|sem| Arc::strong_count(sem) == 1)
+        {
+            gates.remove(dest);
+        }
+    }
+
+    /// Live entry count — the boundedness assertion's readback.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+/// CIRISEdge#532 — RAII holder for a [`DialGate`] permit. Releasing on `Drop`
+/// (rather than at an explicit call site) is what makes constraint (a) hold by
+/// construction: every early return, `?`, timeout-cancellation and panic path
+/// out of the dial releases the waiters.
+struct DialPermit {
+    /// `Option` so `drop` can release the permit BEFORE pruning the map —
+    /// otherwise this holder's own `Arc` keeps the strong count above 1 and
+    /// the entry is never reclaimed.
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    gate: Arc<DialGate>,
+    dest: DestinationHash,
+}
+
+impl Drop for DialPermit {
+    fn drop(&mut self) {
+        self.permit = None;
+        self.gate.release(&self.dest);
+    }
+}
+
 /// CIRISEdge#299 — a boot-snapshot [`PeerResolver`] built from persist's
 /// `list_all_transport_destinations()` at startup. Restores the full
 /// `key_id → (x25519 ‖ ed25519)` transport identity for every
@@ -1952,7 +2209,7 @@ pub struct ReticulumTransport {
     /// carries. This is the RNS `last_inbound` liveness signal (leviculum-core
     /// tracks it internally for staleness — `link/mod.rs::last_inbound_secs` —
     /// but the std driver doesn't expose it, so edge mirrors it from the frames
-    /// it sees). `live_attributed_link_to` selects the peer's link with the
+    /// it sees). `select_reuse_link` prefers the link with the
     /// FRESHEST inbound — the link the peer is actively sending its round on —
     /// so a NAT-dead link that leviculum still reports `Active` (no recent
     /// inbound) is never chosen as the reply target, which is exactly the #353
@@ -1977,7 +2234,26 @@ pub struct ReticulumTransport {
     /// reply `source_key_id=None`. This map is edge's own re-key-independent record
     /// of "I dialed link L to dest D", consulted when `link_destination` is `None`.
     /// Removed on `LinkClosed`.
-    dialed_link_dest: Arc<Mutex<HashMap<LinkId, DestinationHash>>>,
+    ///
+    /// CIRISEdge#532 — ALSO the SEND-side reuse index. Before #532 the only
+    /// reuse key was `link_to_peer_key_id`, which `LinkIdentified` populates —
+    /// an event that fires on the RESPONDER. Only a link's initiator may send
+    /// LINKIDENTIFY, so a link THIS node dialed is never in that map and was
+    /// therefore invisible to reuse: the next send dialed a fresh one, per
+    /// plane, per round. This map is the missing index, and
+    /// [`DialedLink::identified`] is what keeps a link mid-handshake out of it.
+    dialed_link_dest: Arc<Mutex<HashMap<LinkId, DialedLink>>>,
+    /// CIRISEdge#532 — the per-destination single-flight dial gate. See
+    /// [`DialGate`] for why a semaphore rather than a shared future, how a
+    /// failed dial releases waiters, and why the map stays bounded.
+    dial_gate: Arc<DialGate>,
+    /// CIRISEdge#532 — the link-lifecycle ledger this transport bumps.
+    /// Constructed here (the transport is built BEFORE the edge) and adopted
+    /// by [`crate::observability::EdgeMetrics`] at `EdgeBuilder::build`, so
+    /// `metrics_snapshot` reads these live counters. An operator reads the
+    /// establish rate here instead of tailing logs with a stopwatch, which is
+    /// the reportable half of CIRISEdge#532.
+    link_churn: Arc<crate::observability::LinkChurnCounters>,
     /// CIRISEdge#33 — operator-configured deny-list. Keyed by the
     /// 16-byte Reticulum identity hash of the blocked peer. `send`
     /// consults this BEFORE the leviculum connect call; a hit
@@ -2737,6 +3013,8 @@ impl ReticulumTransport {
                 crate::transport::frame_fragment::Reassembler::new(),
             )),
             dialed_link_dest: Arc::new(Mutex::new(HashMap::new())),
+            dial_gate: Arc::new(DialGate::default()),
+            link_churn: Arc::new(crate::observability::LinkChurnCounters::default()),
             blackhole: blackhole_rules,
             blackhole_cache: std::sync::Mutex::new((0, None)),
             binding_cache: std::sync::Mutex::new(HashMap::new()),
@@ -2744,6 +3022,39 @@ impl ReticulumTransport {
             store_and_forward: None,
             delivery: crate::transport::PendingDelivery::LiveOnly,
         })
+    }
+
+    /// CIRISEdge#532 — the live link-lifecycle ledger. Handed to
+    /// [`crate::observability::EdgeMetrics::adopt_link_churn`] at
+    /// `EdgeBuilder::build` so `metrics_snapshot` reports the counters this
+    /// transport is actually bumping.
+    #[must_use]
+    pub fn link_churn(&self) -> Arc<crate::observability::LinkChurnCounters> {
+        Arc::clone(&self.link_churn)
+    }
+
+    /// CIRISEdge#424 / #532 — record "I dialed link `link_id` to `dest`" at
+    /// `connect` time, on EVERY path this node initiates a link. Not yet
+    /// reusable: [`Self::mark_dialed_link_identified`] is what admits it, once
+    /// the LINKIDENTIFY the responder attributes our frames by has landed.
+    async fn record_dialed_link(&self, link_id: LinkId, dest: DestinationHash) {
+        self.link_churn.inc_dialed();
+        self.dialed_link_dest.lock().await.insert(
+            link_id,
+            DialedLink {
+                dest,
+                identified: false,
+            },
+        );
+    }
+
+    /// CIRISEdge#532 — the link is now identified, so a later send may reuse
+    /// it (the responder can attribute what arrives on it). A no-op if the
+    /// link already closed and its record was reaped.
+    async fn mark_dialed_link_identified(&self, link_id: LinkId) {
+        if let Some(rec) = self.dialed_link_dest.lock().await.get_mut(&link_id) {
+            rec.identified = true;
+        }
     }
 
     /// CIRISEdge#437 — register (or replace) a peer's presented
@@ -3252,10 +3563,7 @@ impl ReticulumTransport {
         // CIRISEdge#424 — record the dest we dialed so a reply arriving on this
         // link attributes to this peer (leviculum's `link_destination` is `None`
         // for our own dialed links).
-        self.dialed_link_dest
-            .lock()
-            .await
-            .insert(link_id, dest_hash);
+        self.record_dialed_link(link_id, dest_hash).await;
 
         // Explicit-hash destinations are never pathed (see the routability note
         // above), so this is always the bootstrap-broadcast budget.
@@ -3289,6 +3597,13 @@ impl ReticulumTransport {
             .await
             .map_err(|e| TransportError::Io(format!("reticulum identify_link (scoped): {e}")))?;
 
+        // CIRISEdge#532 — deliberately NOT `mark_dialed_link_identified`. This
+        // link addresses a scope-DERIVED destination (CC 5.4, announce-
+        // suppressed), which by construction never appears among the peer's
+        // federation dial candidates, so `dest_matched_reuse` could not select
+        // it anyway. Leaving the record un-admitted states that separation at
+        // the key AND the admission rather than resting on one of them: a
+        // federation send must never ride a link opened for a scoped context.
         self.ship_resource_on_link(
             &link_id,
             envelope_bytes,
@@ -3677,10 +3992,7 @@ impl ReticulumTransport {
         let link_id = *link.link_id();
         // CIRISEdge#424 — record the dialed dest for own-dialed-link attribution
         // (see `send`); uniform across every link edge initiates.
-        self.dialed_link_dest
-            .lock()
-            .await
-            .insert(link_id, dest_hash);
+        self.record_dialed_link(link_id, dest_hash).await;
 
         // Runtime-agnostic bound (CIRISEdge#217): `established` resolves `Ok(())` on
         // establishment / `Err(LinkClosed)` on link death; anything else — or the
@@ -3696,6 +4008,11 @@ impl ReticulumTransport {
             .identify_link(&link_id, &self.local_identity)
             .await
             .map_err(|e| TransportError::Io(format!("reticulum identify_link: {e}")))?;
+        // CIRISEdge#532 — the responder can now attribute what arrives on this
+        // link, so a federation send may ride it instead of dialing again.
+        // Held links are the point of the FFI `link_open` surface; before #532
+        // an operator-opened link was still bypassed by the very next send.
+        self.mark_dialed_link_identified(link_id).await;
         // CIRISEdge#436 — initiator-side bundle serve, ordered AFTER the
         // LINKIDENTIFY so the responder can attribute the frame.
         if let Some(own) = self.own_bundle.as_ref() {
@@ -4529,13 +4846,17 @@ impl ReticulumTransport {
         None
     }
 
-    /// CIRISEdge#353 — the newest LIVE link already attributed to this peer
-    /// (the reverse path). Scans `link_to_peer_key_id` — populated by
+    /// CIRISEdge#353 — the LIVE links already attributed to this peer (the
+    /// reverse path). Scans `link_to_peer_key_id` — populated by
     /// `LinkIdentified` (the peer dialed + identified to us) — and keeps only
     /// links leviculum still holds `Active` (`link_is_established` resolves
     /// the #66 re-key alias, so a re-keyed inbound link still matches).
-    /// Newest-established wins when a peer holds several.
-    async fn live_attributed_link_to(&self, destination_key_id: &str) -> Option<LinkId> {
+    ///
+    /// Returns the `(link, last_inbound, established_at)` ordering rows rather
+    /// than a winner so CIRISEdge#532's [`select_reuse_link`] can order BOTH
+    /// reuse bases through the one selector (`select_reply_link`) instead of
+    /// growing a second, divergable ordering rule — the #348 two-loops lesson.
+    async fn live_attributed_links_to(&self, destination_key_id: &str) -> Vec<(LinkId, u64, u64)> {
         let candidates: Vec<LinkId> = self
             .link_to_peer_key_id
             .lock()
@@ -4543,39 +4864,145 @@ impl ReticulumTransport {
             .iter()
             .filter(|(_, peer)| peer.as_str() == destination_key_id)
             .map(|(id, _)| *id)
-            .collect();
-        let last_inbound = self.link_last_inbound_at.lock().await;
-        let established_at = self.link_established_at.lock().await;
-        // CIRISEdge#353 — build the (link, last_inbound, established_at) tuples
-        // for the peer's links leviculum still holds `Active`, then let the pure
-        // selector choose. `link_is_established` is a NECESSARY liveness gate but
-        // NOT sufficient (a NAT-dead link stays `Active` for the whole stale
-        // window), so the selector additionally prefers the freshest INBOUND —
-        // the link the peer is demonstrably sending on right now.
-        let live: Vec<(LinkId, u64, u64)> = candidates
-            .into_iter()
+            // CIRISEdge#353 — `link_is_established` is a NECESSARY liveness gate
+            // but NOT sufficient (a NAT-dead link stays `Active` for the whole
+            // stale window), so the selector additionally prefers the freshest
+            // INBOUND — the link the peer is demonstrably sending on right now.
             .filter(|id| self.node.link_is_established(id))
-            .map(|id| {
-                (
-                    id,
-                    last_inbound.get(&id).copied().unwrap_or(0),
-                    established_at.get(&id).copied().unwrap_or(0),
-                )
-            })
             .collect();
-        select_reply_link(&live)
+        self.link_order_rows(&candidates).await
     }
 
-    /// CIRISEdge#353 — REVERSE PATH FIRST. If the peer holds a LIVE link to us
-    /// that it dialed + identified (a NAT'd / initiator-only peer's ONLY
-    /// connectivity), the reply rides THAT link — a fresh outbound dial to
-    /// such a peer is structurally impossible and burned 30 s per kind per
-    /// round forever in the field (Node A ↔ Android emulator, the first
-    /// mobile trace's last leg). Symmetric topologies also win: no dial
-    /// round-trip when a live link already exists. No `identify_link` here —
-    /// we are not this link's initiator (RNS permits only the initiator to
-    /// identify); the peer attributes our reply by the dest it dialed
-    /// (leviculum v0.9.2 `link_destination`, the other half of #353).
+    /// CIRISEdge#532 — the LIVE links THIS node dialed to one of `dial_dests`,
+    /// the destination-keyed reuse population.
+    ///
+    /// # Which map covers which links
+    ///
+    /// Both are consulted, in the CIRISEdge#424 order, because they answer for
+    /// different link directions (verified against leviculum v0.23,
+    /// `leviculum-core/src/link/mod.rs`):
+    ///
+    /// * **Links a peer dialed to us** — leviculum's `link_destination`
+    ///   answers, with the LOCAL destination the peer dialed (`Link::new_incoming`
+    ///   stores the receiving destination). That is *our* address, so it can
+    ///   never equal a peer's dial candidate: accepted links are excluded from
+    ///   destination reuse BY CONSTRUCTION, and stay reusable only via
+    ///   attribution — the only sound basis for a link whose remote we did not
+    ///   choose.
+    /// * **Links we dialed** — `Link::new_outgoing` stores the REMOTE dest, so
+    ///   leviculum answers with the dial target; edge's own `dialed_link_dest`
+    ///   record is the re-key-independent fallback for the same fact (the #424
+    ///   case where the driver's registry lookup missed). They agree by
+    ///   construction; the record additionally carries the `identified` bit
+    ///   leviculum cannot know.
+    ///
+    /// Iterating `dialed_link_dest` (rather than every link leviculum holds) is
+    /// therefore not a shortcut — it is exactly the initiator-side population,
+    /// which is the population that was invisible to reuse.
+    async fn live_dest_matched_links_to(
+        &self,
+        dial_dests: &[DestinationHash],
+    ) -> Vec<(LinkId, u64, u64)> {
+        let rows: Vec<DialedLinkRow> = {
+            let dialed = self.dialed_link_dest.lock().await;
+            dialed
+                .iter()
+                .map(|(id, rec)| DialedLinkRow {
+                    link: *id,
+                    dest: self.node.link_destination(id).unwrap_or(rec.dest),
+                    identified: rec.identified,
+                    established: self.node.link_is_established(id),
+                })
+                .collect()
+        };
+        let reusable = dest_matched_reuse(&rows, dial_dests);
+        self.link_order_rows(&reusable).await
+    }
+
+    /// Stamp the two ordering inputs [`select_reply_link`] consumes onto a set
+    /// of link ids. No filtering — the callers own their own admission rules;
+    /// this is the shared materialization so the two reuse bases can never
+    /// order themselves differently.
+    async fn link_order_rows(&self, ids: &[LinkId]) -> Vec<(LinkId, u64, u64)> {
+        let last_inbound = self.link_last_inbound_at.lock().await;
+        let established_at = self.link_established_at.lock().await;
+        ids.iter()
+            .map(|id| {
+                (
+                    *id,
+                    last_inbound.get(id).copied().unwrap_or(0),
+                    established_at.get(id).copied().unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
+    /// CIRISEdge#532 — resolve the link a send should ride, across both reuse
+    /// bases, or `None` when the peer holds no reusable link and a dial is
+    /// genuinely required.
+    async fn select_live_link_for_send(
+        &self,
+        destination_key_id: &str,
+        dial_dests: &[DestinationHash],
+    ) -> Option<(LinkId, ReuseBasis)> {
+        let attributed = self.live_attributed_links_to(destination_key_id).await;
+        // Skip the destination scan entirely when an attributed link exists —
+        // it wins unconditionally, so materializing the other set would be
+        // pure cost on the hot send path.
+        if !attributed.is_empty() {
+            return select_reuse_link(&attributed, &[]);
+        }
+        let dest_matched = self.live_dest_matched_links_to(dial_dests).await;
+        select_reuse_link(&[], &dest_matched)
+    }
+
+    /// CIRISEdge#532 — book one delivery that rode an existing link, split by
+    /// which evidence made it reusable. The split is the point: it is what
+    /// tells an operator whether #532's destination arm is doing any work.
+    fn count_reuse(&self, basis: ReuseBasis) {
+        match basis {
+            ReuseBasis::Attributed => self.link_churn.inc_reuse_attributed(),
+            ReuseBasis::Destination => self.link_churn.inc_reuse_by_destination(),
+        }
+    }
+
+    /// EXISTING LINK FIRST — never dial while this node already owns a usable
+    /// link to the peer.
+    ///
+    /// # CIRISEdge#353, the attributed arm
+    ///
+    /// If the peer holds a LIVE link to us that it dialed + identified (a
+    /// NAT'd / initiator-only peer's ONLY connectivity), the reply rides THAT
+    /// link — a fresh outbound dial to such a peer is structurally impossible
+    /// and burned 30 s per kind per round forever in the field (Node A ↔
+    /// Android emulator, the first mobile trace's last leg). Symmetric
+    /// topologies also win: no dial round-trip when a live link already
+    /// exists. No `identify_link` here — we are not this link's initiator (RNS
+    /// permits only the initiator to identify); the peer attributes our reply
+    /// by the dest it dialed (leviculum `link_destination`, the other half of
+    /// #353).
+    ///
+    /// # CIRISEdge#532, the destination arm
+    ///
+    /// The attributed arm alone could only ever see links a PEER dialed —
+    /// `link_to_peer_key_id` is fed by `LinkIdentified`, which fires on the
+    /// RESPONDER. Every link THIS node dialed was invisible to it, so with six
+    /// replication planes per peer each send dialed its own link: 29
+    /// establishes a minute across 20 distinct link ids on a three-peer mesh,
+    /// ~80% of a core. [`Self::live_dest_matched_links_to`] adds those links
+    /// back, keyed on the DESTINATION (the question "may I send here?"
+    /// actually asks), and this fn tries it whenever the attributed arm is
+    /// empty. Also no `identify_link`: a link only enters that population
+    /// AFTER its LINKIDENTIFY succeeded ([`DialedLink::identified`]), so
+    /// re-identifying would be a redundant packet — and a link mid-handshake
+    /// is excluded rather than shipped into the responder's
+    /// `SkippedNoSourceKeyId` drop.
+    ///
+    /// **This changes nothing on the receive path.** Attribution still gates
+    /// what is admitted exactly as before: `attribute_and_deliver` is
+    /// untouched, and a link that is live but unattributed still delivers
+    /// NOTHING into this node. #532 only makes the SENDER able to see a link
+    /// it already owns and already proved the far end of.
     ///
     /// #353 residual (field-verified on Node A, v13.1.1): Reticulum allows ONE
     /// resource transfer per link at a time, and the reply routinely collides
@@ -4598,11 +5025,19 @@ impl ReticulumTransport {
     // is one linear retry loop with a single match; extracting the Busy arm would
     // split the retry/deadline state across a helper for no readability gain.
     #[allow(clippy::too_many_lines)]
-    async fn send_via_reverse_path(&self, destination_key_id: &str, envelope_bytes: &[u8]) -> bool {
+    async fn send_over_reusable_link(
+        &self,
+        destination_key_id: &str,
+        dial_dests: &[DestinationHash],
+        envelope_bytes: &[u8],
+    ) -> bool {
         let deadline = tokio::time::Instant::now() + REVERSE_PATH_BUSY_RETRY_WINDOW;
         let mut attempts: u32 = 0;
         loop {
-            let Some(link_id) = self.live_attributed_link_to(destination_key_id).await else {
+            let Some((link_id, basis)) = self
+                .select_live_link_for_send(destination_key_id, dial_dests)
+                .await
+            else {
                 if attempts > 0 {
                     // The link died mid-retry and the peer has not re-dialed.
                     if let crate::log_throttle::ThrottleDecision::Emit { suppressed_prev } =
@@ -4620,22 +5055,19 @@ impl ReticulumTransport {
                 return false;
             };
             attempts += 1;
+            let (no_progress_window, max_transfer) = basis.ship_budget();
             match self
-                .ship_resource_on_link(
-                    &link_id,
-                    envelope_bytes,
-                    REVERSE_PATH_NO_PROGRESS_WINDOW,
-                    REVERSE_PATH_MAX_TRANSFER,
-                )
+                .ship_resource_on_link(&link_id, envelope_bytes, no_progress_window, max_transfer)
                 .await
             {
                 Ok(()) => {
+                    self.count_reuse(basis);
                     tracing::debug!(
                         destination_key_id,
                         link = ?link_id,
                         attempts,
-                        "delivered over the peer's live inbound link (reverse path, \
-                         CIRISEdge#353)"
+                        reuse_basis = basis.as_str(),
+                        "delivered over an EXISTING live link — no dial (CIRISEdge#353/#532)"
                     );
                     return true;
                 }
@@ -4691,11 +5123,13 @@ impl ReticulumTransport {
                             }
                         }
                         if sent == total {
+                            self.count_reuse(basis);
                             tracing::debug!(
                                 destination_key_id,
                                 link = ?link_id,
                                 attempts,
                                 mdu,
+                                reuse_basis = basis.as_str(),
                                 bytes = envelope_bytes.len(),
                                 fragments = total,
                                 "delivered as {total} link PACKET(s), interleaving the busy \
@@ -4802,9 +5236,12 @@ impl ReticulumTransport {
         envelope_bytes: &[u8],
         // CIRISEdge#353b/v13.6.1 — progress-aware wait budget. `no_progress_window`
         // fast-fails a transfer showing no progress (dead link); `max_transfer` is
-        // the hard cap for a progressing transfer. Reverse path passes
-        // (`REVERSE_PATH_NO_PROGRESS_WINDOW`, `REVERSE_PATH_MAX_TRANSFER`); the
-        // outbound-dial path passes (`DIAL_NO_PROGRESS_WINDOW`, `RESOURCE_TRANSFER_TIMEOUT`).
+        // the hard cap for a progressing transfer. The outbound-dial path passes
+        // (`DIAL_NO_PROGRESS_WINDOW`, `RESOURCE_TRANSFER_TIMEOUT`); a reused link
+        // passes whatever its provenance earns — see `ReuseBasis::ship_budget`
+        // (CIRISEdge#532), where an own-dialed link gets the SAME budget as the
+        // dial it replaces and only the peer's inbound link gets the tight
+        // corpse-detecting window.
         no_progress_window: Duration,
         max_transfer: Duration,
     ) -> Result<(), ShipError> {
@@ -5014,10 +5451,15 @@ impl Transport for ReticulumTransport {
                 .await?;
         }
 
-        // CIRISEdge#353 — REVERSE PATH FIRST (see `send_via_reverse_path`).
-        // Ordered AFTER the blackhole check so an operator ban still wins.
+        // CIRISEdge#353/#532 — EXISTING LINK FIRST (see
+        // `send_over_reusable_link`): the peer's live attributed link, else a
+        // link we already dialed to one of these very candidates. Ordered
+        // AFTER the blackhole check so an operator ban still wins — and the
+        // candidate dests handed in are the SAME set the dial below chooses
+        // from, so reuse and dial can never disagree about where this peer is.
+        let dial_dests: Vec<DestinationHash> = candidates.iter().map(|c| c.dest_hash).collect();
         if self
-            .send_via_reverse_path(destination_key_id, envelope_bytes)
+            .send_over_reusable_link(destination_key_id, &dial_dests, envelope_bytes)
             .await
         {
             return Ok(TransportSendOutcome::Delivered);
@@ -5087,6 +5529,59 @@ impl Transport for ReticulumTransport {
             NO_PATH_ESTABLISH_TIMEOUT
         };
 
+        // ── CIRISEdge#532 — SINGLE-FLIGHT DIAL ────────────────────────────
+        //
+        // Six `ReplicationCoordinator`s (one per plane) share this transport
+        // and reach this point in the same instant when a peer has no live
+        // link. Without the gate that is six dials to one destination; the
+        // dial rate scales with PLANES, which is the multiplier #532 asked to
+        // have ruled out. Waiters do NOT get handed the first dial's result —
+        // each still has its own envelope to ship — they get the chance to
+        // find its LINK, which is the re-check immediately below.
+        //
+        // Keyed on the chosen dest (not the peer key_id) because the dest is
+        // what `connect_awaited` opens and what a reusable link is matched by;
+        // two senders that resolved different dests for one peer are dialing
+        // genuinely different things and must not block each other.
+        //
+        // Constraint (c): no lock across `.await` — `DialGate::semaphore`
+        // takes and releases a `std::sync::Mutex` before the acquire.
+        let dial_gate = Arc::clone(&self.dial_gate);
+        let gate_dest = peer.dest_hash;
+        let permit = dial_gate
+            .semaphore(gate_dest)
+            .acquire_owned()
+            .await
+            .map_err(|e| {
+                // Unreachable: the gate never closes its semaphores. Typed
+                // rather than `expect` so a future change surfaces as an error
+                // the dispatcher retries, not a panic in the send path.
+                TransportError::Io(format!("dial gate semaphore closed: {e}"))
+            })?;
+        // RAII from here: every exit below — `?`, timeout, panic, the caller
+        // dropping this future mid-dial — releases the waiters (constraint a).
+        let dial_permit = DialPermit {
+            permit: Some(permit),
+            gate: dial_gate,
+            dest: gate_dest,
+        };
+        // RE-CHECK under the gate. This is where the collapse happens: the
+        // first sender dialed and identified a link while we waited, so this
+        // finds it by destination and ships — one dial served all six planes.
+        if self
+            .send_over_reusable_link(destination_key_id, &dial_dests, envelope_bytes)
+            .await
+        {
+            self.link_churn.inc_dial_suppressed();
+            tracing::debug!(
+                destination_key_id,
+                dest = %hex::encode(gate_dest.into_bytes()),
+                "another sender's dial to this destination completed while we waited; \
+                 delivered on ITS link — dial suppressed (CIRISEdge#532)"
+            );
+            return Ok(TransportSendOutcome::Delivered);
+        }
+
         // CIRISEdge#484 — leviculum v0.16 `connect_awaited` returns the handle
         // immediately AND a completion future for `LinkEstablished`, registered
         // BEFORE dispatch (edge no longer needs to observe the event loop `listen`
@@ -5103,10 +5598,7 @@ impl Transport for ReticulumTransport {
         // reply arriving over it (the initiator-side reverse path a NAT'd peer's
         // responder uses) attributes to this peer even though leviculum's
         // `link_destination` returns `None` for our own dialed links.
-        self.dialed_link_dest
-            .lock()
-            .await
-            .insert(link_id, peer.dest_hash);
+        self.record_dialed_link(link_id, peer.dest_hash).await;
 
         // Await `LinkEstablished` on BOTH ends — the peer must have accepted the
         // LINK_REQUEST or a resource transfer cannot start. `established` resolves
@@ -5164,6 +5656,12 @@ impl Transport for ReticulumTransport {
             .await
             .map_err(|e| TransportError::Io(format!("reticulum identify_link: {e}")))?;
 
+        // CIRISEdge#532 — the responder can attribute this link now, so it is
+        // a legitimate reuse target for the other planes. Marked here and not
+        // at `connect` precisely so a link still mid-handshake can never be
+        // picked up by a waiter and shipped into `SkippedNoSourceKeyId`.
+        self.mark_dialed_link_identified(link_id).await;
+
         // CIRISEdge#436 — initiator-side bundle serve, ordered AFTER the
         // LINKIDENTIFY (so the responder attributes it) and BEFORE the
         // resource ship (the fragments ride the link Channel, which never
@@ -5171,6 +5669,16 @@ impl Transport for ReticulumTransport {
         if let Some(own) = self.own_bundle.as_ref() {
             push_own_bundle_frames(&self.node, own, &link_id).await;
         }
+
+        // CIRISEdge#532 — RELEASE THE DIAL GATE. The gate's job is "one DIAL in
+        // flight per destination", and the dial is complete: the link is
+        // established and identified, so a waiter's re-check will now find it.
+        // Deliberately NOT held across the resource ship: Reticulum's
+        // one-transfer-per-link constraint is a different problem with its own
+        // field-proven machinery (busy-retry + the leviculum#27 packet
+        // interleave in `send_over_reusable_link`), and holding the gate for a
+        // 120 s transfer would convert a slow peer into a stalled plane set.
+        drop(dial_permit);
 
         // The outbound-dial path we just established this link; a `Busy`
         // collision here is not the reverse-path retry case, so both variants
@@ -5337,6 +5845,7 @@ impl Transport for ReticulumTransport {
                         link_last_inbound_at: &self.link_last_inbound_at,
                         inbound_reasm: &self.inbound_reasm,
                         dialed_link_dest: &self.dialed_link_dest,
+                        link_churn: &self.link_churn,
                         scope_addresses: &self.scope_addresses,
                         #[cfg(feature = "lxmf")]
                         lxmf_serve: &self.lxmf_serve,
@@ -5447,7 +5956,7 @@ struct EventCtx<'a> {
     link_to_peer_key_id: &'a Mutex<HashMap<LinkId, String>>,
     /// CIRISEdge#353 — per-link last-inbound timestamp (RNS `last_inbound`
     /// liveness signal); stamped in `attribute_and_deliver`, consumed by
-    /// `live_attributed_link_to` to reply over the peer's freshest live link.
+    /// `live_attributed_links_to` to reply over the peer's freshest live link.
     link_last_inbound_at: &'a Mutex<HashMap<LinkId, u64>>,
     /// CIRISEdge#414/#932 — inbound fragment reassembler (see the field of the
     /// same name on [`ReticulumTransport`]). `attribute_and_deliver` feeds every
@@ -5457,7 +5966,12 @@ struct EventCtx<'a> {
     /// CIRISEdge#424 — dest edge dialed per initiated link (see the field of the
     /// same name on [`ReticulumTransport`]). Consulted in `attribute_and_deliver`
     /// when leviculum's `link_destination` is `None` for an own-dialed link.
-    dialed_link_dest: &'a Mutex<HashMap<LinkId, DestinationHash>>,
+    dialed_link_dest: &'a Mutex<HashMap<LinkId, DialedLink>>,
+    /// CIRISEdge#532 — the link-lifecycle ledger (see the field of the same
+    /// name on [`ReticulumTransport`]). The event loop is where establishment,
+    /// identification and the never-identified close are OBSERVED, so it is
+    /// where those three counters are booked.
+    link_churn: &'a Arc<crate::observability::LinkChurnCounters>,
     /// CIRISEdge#499 — the scope-native address table (see the field of the same
     /// name on [`ReticulumTransport`]). `attribute_and_deliver` probes its
     /// reverse index once per frame to stamp `InboundFrame::arrival_scope`,
@@ -5643,7 +6157,12 @@ async fn attribute_and_deliver(ctx: &EventCtx<'_>, link_id: LinkId, data: Vec<u8
     // connect-time record (`dialed_link_dest`), which is re-key-independent.
     let dest = match ctx.node.link_destination(&link_id) {
         Some(d) => Some(d),
-        None => ctx.dialed_link_dest.lock().await.get(&link_id).copied(),
+        None => ctx
+            .dialed_link_dest
+            .lock()
+            .await
+            .get(&link_id)
+            .map(|rec| rec.dest),
     };
     let candidate_key_id = {
         let peers = ctx.peers.lock().await;
@@ -5940,6 +6459,11 @@ async fn handle_event(event: NodeEvent, ctx: &EventCtx<'_>) {
             let _ = ctx
                 .node
                 .set_resource_strategy(&link_id, ResourceStrategy::AcceptAll);
+            // CIRISEdge#532 — the establish RATE, readable from
+            // `metrics_snapshot`. On a stable three-peer mesh this should
+            // move a handful of times an hour (one link per peer, held), not
+            // 29 times a minute.
+            ctx.link_churn.inc_established();
             ctx.established_links.lock().await.insert(link_id);
             // CIRISEdge#32 (v0.14.0) — record establish time for the
             // Links FFI surface's `age_seconds` derivation.
@@ -6087,6 +6611,11 @@ async fn handle_event(event: NodeEvent, ctx: &EventCtx<'_>) {
             let matched_key = matched.map(|(k, _)| k);
             drop(peers_guard);
             if let Some(key_id) = matched_key {
+                // CIRISEdge#532 — only a MATCHED identification counts: an
+                // identification that matched no rooted peer produced no
+                // reusable link, and counting it would make the establish:
+                // identify ratio read healthier than the node is.
+                ctx.link_churn.inc_identified();
                 ctx.link_to_peer_key_id.lock().await.insert(link_id, key_id);
             }
         }
@@ -6316,16 +6845,31 @@ async fn handle_event(event: NodeEvent, ctx: &EventCtx<'_>) {
         NodeEvent::LinkClosed {
             link_id, reason, ..
         } => {
-            ctx.established_links.lock().await.remove(&link_id);
+            let was_established = ctx.established_links.lock().await.remove(&link_id);
             ctx.link_established_at.lock().await.remove(&link_id);
             // v3.5.1 (CIRISEdge#119 + #120) — drop the link's rooted
             // peer attribution when the link closes.
-            ctx.link_to_peer_key_id.lock().await.remove(&link_id);
+            let was_attributed = ctx
+                .link_to_peer_key_id
+                .lock()
+                .await
+                .remove(&link_id)
+                .is_some();
             // CIRISEdge#353 — drop the link's last-inbound stamp too, so a
             // closed link can never win the reverse-path selector.
             ctx.link_last_inbound_at.lock().await.remove(&link_id);
             // CIRISEdge#424 — drop the dialed-dest record for the closed link.
-            ctx.dialed_link_dest.lock().await.remove(&link_id);
+            let was_own_dialed = ctx.dialed_link_dest.lock().await.remove(&link_id).is_some();
+            // CIRISEdge#532 — the WASTE counter: a link the peer dialed, whose
+            // handshake + keys + registry slot we paid for, that closed without
+            // ever being identified. Own-dialed links are excluded because only
+            // the initiator may send LINKIDENTIFY — a link WE dialed is never
+            // identified to us and its absence from the attribution map means
+            // nothing. This is the 29:25 gap in the CIRISEdge#532 field report,
+            // now readable without a stopwatch.
+            if was_established && !was_own_dialed && !was_attributed {
+                ctx.link_churn.inc_closed_never_identified();
+            }
             tracing::debug!(link = ?link_id, reason = ?reason, "link closed");
             // CIRISEdge#34 link half (v0.14.0) — emit `link_closed`
             // event. Severity reflects whether the close was graceful.
@@ -7318,7 +7862,7 @@ async fn handle_peer_bundle_frame(
             .lock()
             .await
             .get(&link_id)
-            .map(|d| d.into_bytes()),
+            .map(|rec| rec.dest.into_bytes()),
     };
     match process_peer_bundle_frame(
         frame,
@@ -8913,6 +9457,365 @@ mod tests {
             let dead = lid(0xDE);
             assert_eq!(select_reply_link(&[(dead, 100, 200)]), Some(dead));
             assert_eq!(select_reply_link(&[]), None);
+        }
+    }
+
+    // ── CIRISEdge#532 — link reuse keyed on DESTINATION, and single-flight ──
+    //
+    // Field failure (US bridge canonical, 2026-08-22): 29 link establishes a
+    // minute across 20 distinct link ids on a three-peer mesh, ~80% of a core.
+    // Root: reuse was keyed on `link_to_peer_key_id`, which `LinkIdentified`
+    // populates — an event that fires on the RESPONDER. Every link this node
+    // DIALED was therefore invisible to reuse, so with six replication planes
+    // per peer each send opened its own link.
+    mod link_reuse {
+        use super::*;
+
+        fn lid(b: u8) -> LinkId {
+            LinkId::new([b; 16])
+        }
+        fn dh(b: u8) -> DestinationHash {
+            DestinationHash::new([b; 16])
+        }
+
+        /// The peer's dial-candidate set, as `resolve_dial_candidates` yields
+        /// it — cached + explicit-hash for one peer.
+        fn peer_dests() -> Vec<DestinationHash> {
+            vec![dh(0xA1), dh(0xA2)]
+        }
+
+        fn row(link: LinkId, dest: DestinationHash) -> DialedLinkRow {
+            DialedLinkRow {
+                link,
+                dest,
+                identified: true,
+                established: true,
+            }
+        }
+
+        #[test]
+        fn a_live_identified_link_to_a_dial_candidate_is_reused() {
+            // THE #532 FIX. This link is live and this node dialed it to one of
+            // the very destinations the dial below would have used — so the
+            // dial must not happen.
+            let l = lid(0x01);
+            assert_eq!(
+                dest_matched_reuse(&[row(l, dh(0xA2))], &peer_dests()),
+                vec![l]
+            );
+        }
+
+        #[test]
+        fn a_link_mid_handshake_is_never_reused() {
+            // The single-flight window makes this a REAL race: sender A records
+            // the dial and then waits up to 30 s for establishment + identify,
+            // while B looks for something to reuse. Shipping onto an
+            // un-identified link lands on the responder as `source_key_id=None`
+            // and is dropped `SkippedNoSourceKeyId` (#317/#340) — a silent loss.
+            let mut r = row(lid(0x02), dh(0xA1));
+            r.identified = false;
+            assert!(dest_matched_reuse(&[r], &peer_dests()).is_empty());
+        }
+
+        #[test]
+        fn a_dead_link_is_never_reused() {
+            let mut r = row(lid(0x03), dh(0xA1));
+            r.established = false;
+            assert!(dest_matched_reuse(&[r], &peer_dests()).is_empty());
+        }
+
+        #[test]
+        fn a_link_to_another_destination_is_never_reused() {
+            // The link is live and identified, but goes somewhere else — this
+            // peer's envelope must not ride it. The dest IS the authorization.
+            assert!(dest_matched_reuse(&[row(lid(0x04), dh(0xBB))], &peer_dests()).is_empty());
+        }
+
+        /// SECURITY PIN — an unattributed link is still not a delivery source.
+        ///
+        /// #532 widened what the SENDER can see; it must not widen what the
+        /// RECEIVER admits. Two halves, both asserted here:
+        ///
+        /// 1. The receive-path decision (`resolve_link_attribution`) is
+        ///    unchanged: a link with no `LinkIdentified` entry and no dialed-
+        ///    dest record still resolves to `NoDest` → `source_key_id = None`
+        ///    → dropped `SkippedNoSourceKeyId` downstream.
+        /// 2. Such a link also cannot enter the new reuse population: a link a
+        ///    peer dialed to us is not in `dialed_link_dest` at all, and
+        ///    leviculum reports its destination as OUR LOCAL address
+        ///    (`Link::new_incoming`, verified against leviculum v0.23), which
+        ///    can never equal one of the peer's dial candidates.
+        #[test]
+        fn unattributed_link_is_still_not_a_delivery_source() {
+            // Half 1 — the receive path, untouched.
+            let out = resolve_link_attribution(None, None, |_| {
+                panic!("peer_for_dest must not be consulted with no dest")
+            });
+            assert_eq!(out, LinkAttribution::NoDest);
+            // A peer dialed us and never identified: the dest leviculum reports
+            // is our own local address, which matches no rooted peer.
+            let our_local_dest = dh(0x5E);
+            let out = resolve_link_attribution(None, Some(our_local_dest), |_| None);
+            assert_eq!(out, LinkAttribution::DestUnmatched(our_local_dest));
+
+            // Half 2 — and it is not a SEND target either. Even handed to the
+            // reuse selector with the local dest leviculum would report, it
+            // matches no dial candidate for the peer.
+            assert!(
+                dest_matched_reuse(&[row(lid(0x05), our_local_dest)], &peer_dests()).is_empty()
+            );
+        }
+
+        #[test]
+        fn attributed_beats_destination_matched() {
+            // An attributed link carries strictly more information (we know WHO
+            // is on it, not merely where it goes) and is a NAT'd initiator-only
+            // peer's only connectivity — so it wins even when it is older and
+            // quieter than a link we dialed.
+            let attributed = lid(0x10);
+            let dialed = lid(0x11);
+            assert_eq!(
+                select_reuse_link(&[(attributed, 1, 1)], &[(dialed, 999, 999)]),
+                Some((attributed, ReuseBasis::Attributed))
+            );
+        }
+
+        #[test]
+        fn destination_matched_is_used_when_no_attributed_link_exists() {
+            // The 29-establishes-a-minute case: nothing attributed, but this
+            // node already owns a link to the peer.
+            let dialed = lid(0x12);
+            assert_eq!(
+                select_reuse_link(&[], &[(dialed, 5, 5)]),
+                Some((dialed, ReuseBasis::Destination))
+            );
+        }
+
+        #[test]
+        fn an_own_dialed_link_ships_on_the_dial_budget_not_the_corpse_budget() {
+            // Without this, #532 would REGRESS large envelopes: a ~19 KB
+            // Attestation Deliver that used to get the dial's 120 s cap would
+            // fail-fast at the reverse path's 45 s and then dial anyway — more
+            // churn, not less. The budget follows the link's provenance.
+            assert_eq!(
+                ReuseBasis::Destination.ship_budget(),
+                (DIAL_NO_PROGRESS_WINDOW, RESOURCE_TRANSFER_TIMEOUT)
+            );
+            // The peer's inbound link keeps the #353b corpse-detecting window:
+            // a NAT-dead link stays leviculum-`Active` for the whole stale
+            // window and must not swallow a 120 s transfer.
+            assert_eq!(
+                ReuseBasis::Attributed.ship_budget(),
+                (REVERSE_PATH_NO_PROGRESS_WINDOW, REVERSE_PATH_MAX_TRANSFER)
+            );
+        }
+
+        #[test]
+        fn no_live_link_at_all_still_dials() {
+            // #532 must not make a genuinely-absent link look reusable.
+            assert_eq!(select_reuse_link(&[], &[]), None);
+        }
+
+        #[test]
+        fn both_bases_order_by_freshest_inbound() {
+            // One ordering rule for both bases (`select_reply_link`), so a
+            // NAT-dead-but-`Active` link can never win on either.
+            let dead = lid(0xDE);
+            let live = lid(0x13);
+            assert_eq!(
+                select_reuse_link(&[], &[(dead, 100, 200), (live, 150, 150)]),
+                Some((live, ReuseBasis::Destination))
+            );
+        }
+    }
+
+    // ── CIRISEdge#532 — the single-flight dial gate ──
+    //
+    // Six `ReplicationCoordinator`s per peer share one transport. When they all
+    // find "no reusable link" at once, six dials start to one destination and
+    // the dial rate scales with PLANES. These tests drive `DialGate` with the
+    // same acquire → re-check → dial structure `send` uses.
+    mod single_flight_dial {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn dh(b: u8) -> DestinationHash {
+            DestinationHash::new([b; 16])
+        }
+
+        /// Stand-in for the real dial: counts attempts and publishes a "live
+        /// link" on success, exactly as `send` records + identifies one.
+        struct FakeDialer {
+            dials: AtomicUsize,
+            live_link: std::sync::Mutex<Option<u8>>,
+            succeeds: bool,
+        }
+
+        impl FakeDialer {
+            fn new(succeeds: bool) -> Arc<Self> {
+                Arc::new(Self {
+                    dials: AtomicUsize::new(0),
+                    live_link: std::sync::Mutex::new(None),
+                    succeeds,
+                })
+            }
+            /// The reuse re-check `send` performs under the gate.
+            fn reusable(&self) -> Option<u8> {
+                *self.live_link.lock().unwrap()
+            }
+            async fn dial(&self) -> Result<u8, &'static str> {
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                // Yield so a single-threaded test runtime actually interleaves
+                // the six tasks rather than running each to completion.
+                tokio::task::yield_now().await;
+                if self.succeeds {
+                    *self.live_link.lock().unwrap() = Some(7);
+                    Ok(7)
+                } else {
+                    Err("no route to peer")
+                }
+            }
+        }
+
+        /// One sender: the exact shape of `Transport::send`'s dial seam —
+        /// acquire the per-destination permit, RE-CHECK reuse under it, and
+        /// only dial if there is still nothing to ride.
+        async fn one_send(
+            gate: Arc<DialGate>,
+            dialer: Arc<FakeDialer>,
+            dest: DestinationHash,
+        ) -> Result<u8, &'static str> {
+            let permit = gate
+                .semaphore(dest)
+                .acquire_owned()
+                .await
+                .map_err(|_| "gate closed")?;
+            let _guard = DialPermit {
+                permit: Some(permit),
+                gate: Arc::clone(&gate),
+                dest,
+            };
+            if let Some(link) = dialer.reusable() {
+                return Ok(link);
+            }
+            dialer.dial().await
+        }
+
+        #[tokio::test]
+        async fn six_concurrent_sends_to_one_destination_produce_exactly_one_dial() {
+            // THE PLANE MULTIPLIER, collapsed. Six coordinators, one dial.
+            let gate = Arc::new(DialGate::default());
+            let dialer = FakeDialer::new(true);
+            let dest = dh(0xA1);
+            let mut tasks = Vec::new();
+            for _ in 0..6 {
+                let (g, d) = (Arc::clone(&gate), Arc::clone(&dialer));
+                tasks.push(tokio::spawn(async move { one_send(g, d, dest).await }));
+            }
+            for t in tasks {
+                assert_eq!(t.await.expect("task"), Ok(7));
+            }
+            assert_eq!(
+                dialer.dials.load(Ordering::SeqCst),
+                1,
+                "six senders to one destination must open ONE link, not six"
+            );
+            assert_eq!(gate.len(), 0, "the gate entry must be reclaimed");
+        }
+
+        #[tokio::test]
+        async fn distinct_destinations_are_never_serialised_against_each_other() {
+            // The gate keys on the DESTINATION: three peers still dial in
+            // parallel. A gate that serialised the whole transport would fix
+            // the churn by breaking the mesh.
+            let gate = Arc::new(DialGate::default());
+            let mut tasks = Vec::new();
+            let mut dialers = Vec::new();
+            for i in 0..3u8 {
+                let dialer = FakeDialer::new(true);
+                dialers.push(Arc::clone(&dialer));
+                let g = Arc::clone(&gate);
+                tasks.push(tokio::spawn(async move {
+                    one_send(g, dialer, dh(0xB0 + i)).await
+                }));
+            }
+            for t in tasks {
+                assert_eq!(t.await.expect("task"), Ok(7));
+            }
+            for d in &dialers {
+                assert_eq!(d.dials.load(Ordering::SeqCst), 1);
+            }
+            assert_eq!(gate.len(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_failed_dial_releases_the_waiters_with_an_error_and_never_hangs() {
+            // Constraint (a). The permit is RAII, so a dial that times out /
+            // finds no route / panics cannot park the other five planes
+            // forever. Each waiter gets its own attempt and its own error —
+            // a failed dial does not POISON the gate either.
+            let gate = Arc::new(DialGate::default());
+            let dialer = FakeDialer::new(false);
+            let dest = dh(0xC1);
+            let mut tasks = Vec::new();
+            for _ in 0..6 {
+                let (g, d) = (Arc::clone(&gate), Arc::clone(&dialer));
+                tasks.push(tokio::spawn(async move { one_send(g, d, dest).await }));
+            }
+            for t in tasks {
+                assert_eq!(t.await.expect("task"), Err("no route to peer"));
+            }
+            assert_eq!(
+                dialer.dials.load(Ordering::SeqCst),
+                6,
+                "an unreachable peer is a reachability question, not a gate one: \
+                 every sender still gets its own attempt"
+            );
+            assert_eq!(gate.len(), 0, "a failed dial must still reclaim its entry");
+        }
+
+        #[tokio::test]
+        async fn the_gate_map_does_not_grow_across_destinations() {
+            // Constraint (b) — do not add an unbounded map to fix an unbounded
+            // dial rate. The map's steady state is "one entry per dial
+            // currently in flight", not "one per destination ever dialed".
+            let gate = Arc::new(DialGate::default());
+            for i in 0..=u8::MAX {
+                let dialer = FakeDialer::new(true);
+                let _ = one_send(Arc::clone(&gate), dialer, dh(i)).await;
+                assert!(gate.len() <= 1, "an in-flight dial holds at most one entry");
+            }
+            assert_eq!(
+                gate.len(),
+                0,
+                "256 destinations dialed and released must leave NOTHING behind"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_dropped_dial_future_releases_the_gate() {
+            // The realistic cancellation: a replication round times out and
+            // drops its send future mid-dial. `DialPermit::drop` runs on the
+            // dropped future's stack, so the next plane is not blocked.
+            let gate = Arc::new(DialGate::default());
+            let dest = dh(0xD1);
+            {
+                let permit = gate
+                    .semaphore(dest)
+                    .acquire_owned()
+                    .await
+                    .expect("permit available");
+                let _guard = DialPermit {
+                    permit: Some(permit),
+                    gate: Arc::clone(&gate),
+                    dest,
+                };
+                assert_eq!(gate.len(), 1);
+            }
+            assert_eq!(gate.len(), 0);
+            // And the destination is immediately dialable again.
+            let dialer = FakeDialer::new(true);
+            assert_eq!(one_send(gate, dialer, dest).await, Ok(7));
         }
     }
 
