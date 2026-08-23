@@ -7098,6 +7098,27 @@ impl EdgeBuilder {
         }
         let canonical_peers = Arc::new(std::sync::RwLock::new(canonical_id_set));
 
+        // CIRISEdge#532 — adopt the Reticulum transport's live link-lifecycle
+        // counters so `metrics_snapshot` reports the establish / identify /
+        // reuse / suppressed-dial rates the transport is actually bumping. The
+        // transport is a BUILDER INPUT (constructed before the edge, since it
+        // needs the identity + signer), so the edge adopts its bag rather than
+        // handing one down. Doing it here — the single place every host
+        // (`PyEdge::init`, `edge_node`, tests) converges on — is why no call
+        // site has to remember. An edge with no Reticulum transport reports
+        // zeros, which is correct: it has no links to churn.
+        let metrics = crate::observability::EdgeMetrics::new();
+        #[cfg(feature = "_reticulum-module")]
+        if let Some(transport) = self.reticulum_transport.as_ref() {
+            if !metrics.adopt_link_churn(transport.link_churn()) {
+                tracing::warn!(
+                    "link-churn counters were already installed on a freshly built \
+                     EdgeMetrics; metrics_snapshot will report zeros for link churn \
+                     (CIRISEdge#532)"
+                );
+            }
+        }
+
         Ok(Edge {
             verify,
             queue,
@@ -7134,7 +7155,7 @@ impl EdgeBuilder {
             trust_scoring: self.trust_scoring,
             trust_threshold_override: Arc::new(std::sync::RwLock::new(None)),
             trust_scoring_override: Arc::new(std::sync::RwLock::new(None)),
-            metrics: crate::observability::EdgeMetrics::new(),
+            metrics,
             config: self.config,
         })
     }

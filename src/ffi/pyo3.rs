@@ -2416,6 +2416,37 @@ impl PyEdge {
         }
         root.set_item("removal_delivery", removal)?;
 
+        // CIRISEdge#532 — the LINK-LIFECYCLE ledger. The US bridge canonical
+        // was opening 29 links a minute across 20 distinct link ids on a
+        // three-peer mesh (~80% of a core) and the only way to see it was to
+        // tail logs for a 60-second window with a stopwatch: "one link per
+        // peer, held" and "a fresh dial per plane per round" both reported
+        // nothing. `links_established` is that rate; `links_closed_never_
+        // identified` is the establishment work paid for and thrown away;
+        // `link_reuse_by_destination` and `dials_suppressed_single_flight`
+        // are the two fixes doing their job.
+        let churn = pyo3::types::PyDict::new(py);
+        churn.set_item("links_established", bundle.link_churn.links_established)?;
+        churn.set_item("links_dialed", bundle.link_churn.links_dialed)?;
+        churn.set_item("links_identified", bundle.link_churn.links_identified)?;
+        churn.set_item(
+            "links_closed_never_identified",
+            bundle.link_churn.links_closed_never_identified,
+        )?;
+        churn.set_item(
+            "dials_suppressed_single_flight",
+            bundle.link_churn.dials_suppressed_single_flight,
+        )?;
+        churn.set_item(
+            "link_reuse_attributed",
+            bundle.link_churn.link_reuse_attributed,
+        )?;
+        churn.set_item(
+            "link_reuse_by_destination",
+            bundle.link_churn.link_reuse_by_destination,
+        )?;
+        root.set_item("link_churn", churn)?;
+
         Ok(root.unbind().into_any())
     }
 
