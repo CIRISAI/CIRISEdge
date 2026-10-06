@@ -8390,6 +8390,10 @@ impl FederationDirectoryReplicationBridge {
         use ciris_persist::federation::replication_audience::{
             is_public_group, may_receive_group_plane,
         };
+        #[cfg(test)]
+        if tests::heap_harness::SKIP_GROUP_PLANE.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
         let verdict = if let Some(v) = gate.memo.get(plane) {
             *v
         } else {
