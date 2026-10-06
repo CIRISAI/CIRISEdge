@@ -37,6 +37,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let p = System.alloc(l);
         if !p.is_null() {
+            probe(l.size());
             grew(l.size());
             ALLOCS.fetch_add(1, Relaxed);
             BYTES.fetch_add(l.size() as u64, Relaxed);
@@ -46,6 +47,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         let p = System.alloc_zeroed(l);
         if !p.is_null() {
+            probe(l.size());
             grew(l.size());
             ALLOCS.fetch_add(1, Relaxed);
             BYTES.fetch_add(l.size() as u64, Relaxed);
@@ -59,6 +61,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         let q = System.realloc(p, l, new);
         if !q.is_null() {
+            probe(new);
             if new >= l.size() {
                 grew(new - l.size());
             } else {
@@ -73,6 +76,71 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static GA: Counting = Counting;
+
+// ── Large-allocation site probe ─────────────────────────────────────────────
+// While `PROBE` is on, every allocation/realloc of >= `PROBE_MIN` bytes
+// records its call stack (function names), counted by stack.
+pub(crate) static PROBE: AtomicBool = AtomicBool::new(false);
+const PROBE_MIN: usize = 1 << 20;
+thread_local! {
+    static IN_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+static SITES: std::sync::Mutex<Option<HashMap<String, (u64, usize)>>> = std::sync::Mutex::new(None);
+
+fn probe(size: usize) {
+    if size < PROBE_MIN || !PROBE.load(Relaxed) {
+        return;
+    }
+    let reentrant = IN_PROBE.with(|g| g.replace(true));
+    if reentrant {
+        return;
+    }
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    let frames: Vec<&str> = bt
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("at "))
+        .map(|l| l.split_once(": ").map_or(l, |(_, f)| f).trim())
+        .filter(|f| {
+            (f.contains("ciris_persist") || f.contains("ciris_edge")) && !f.contains("heap_harness")
+        })
+        .take(14)
+        .collect();
+    let key = frames.join("\n    <- ");
+    if let Ok(mut g) = SITES.lock() {
+        let e = g
+            .get_or_insert_with(HashMap::new)
+            .entry(key)
+            .or_insert((0, 0));
+        e.0 += 1;
+        e.1 = e.1.max(size);
+    }
+    IN_PROBE.with(|g| g.set(false));
+}
+
+pub(crate) fn dump_sites(label: &str) {
+    let Ok(mut g) = SITES.lock() else { return };
+    let Some(map) = g.take() else { return };
+    let mut v: Vec<_> = map.into_iter().collect();
+    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    let mut out = format!("HEAPSITES {label}: {} distinct stacks\n", v.len());
+    for (stack, (n, max)) in v.iter().take(12) {
+        out.push_str(&format!(
+            "  count={n} max_mb={:.1}\n    {stack}\n",
+            mb(*max)
+        ));
+    }
+    eprintln!("{out}");
+    if let Ok(path) = std::env::var("HEAP_OUT") {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{out}");
+        }
+    }
+}
 
 fn mb(b: usize) -> f64 {
     b as f64 / 1_048_576.0
@@ -154,6 +222,8 @@ fn knob_s(name: &str, default: &str) -> String {
 /// Throwaway A/B switch read by the instrumented `may_receive_cached`
 /// (perf/heap-v40 only): when set, persist's resolver is not called.
 pub(crate) static SKIP_MAY_RECEIVE: AtomicBool = AtomicBool::new(false);
+/// Throwaway A/B: skip persist's `may_receive_group_plane` in `group_plane_admits`.
+pub(crate) static SKIP_GROUP_PLANE: AtomicBool = AtomicBool::new(false);
 pub(crate) static MAY_RECEIVE_CALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MAY_RECEIVE_MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -448,6 +518,7 @@ fn counts(backend: Option<&MemoryBackend>) -> String {
 async fn heap_harness() {
     let s = Shape::from_env();
     SKIP_MAY_RECEIVE.store(knob("HEAP_SKIP_MAY_RECEIVE", 0) == 1, Relaxed);
+    SKIP_GROUP_PLANE.store(knob("HEAP_SKIP_GROUP_PLANE", 0) == 1, Relaxed);
     let fetch = knob("HEAP_FETCH", 1) == 1;
     eprintln!(
         "HEAP shape users={} nodes={} agents={} agent_owners={} rooms={} members={} \
@@ -528,6 +599,7 @@ async fn heap_harness() {
 
     // (b3) N peers concurrently, each from its first sweep to drained.
     let p = begin(&format!("b3_drain_{}peers", s.peers));
+    PROBE.store(knob("HEAP_PROBE", 0) == 1, Relaxed);
     let mut tasks = Vec::new();
     for j in 1..=s.peers {
         let b = bridge.clone();
@@ -546,6 +618,9 @@ async fn heap_harness() {
         base,
         &format!("refs={r} fetched={f} {}", counts(mem.as_deref())),
     );
+
+    PROBE.store(false, Relaxed);
+    dump_sites("b3");
 
     // (e) attribution: ONE `list_attestations_by(operator)`, the read persist's
     // `owner_allow_list` makes per member node per row-shape miss.
