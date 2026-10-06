@@ -725,3 +725,486 @@ async fn heap_harness() {
         }
     }
 }
+
+// ── Round harness (canonical shape, real envelope sizes) ────────────────────
+//
+// The canonical's measured shape (team lead, 2026-10-06): ~2,554 keys (1,613
+// agent / 567 user / 369 node), 18.4k federation `scores` (agent-authored
+// average ~15 KB, tail to 128 KB; the canonical's own 5,840 at ~0.6 KB),
+// ~1,037 `supersedes`-sized rows at ~23 KB, ~1,385 `delegates_to`, ~1,100
+// consent grants, 366 small `self` scores, one 4-member community. Two CLIENT
+// peers (no accord-conferred `infra:serve`, so the `trace:*` plane is
+// withheld, leg A) start from an EMPTY `since` and run repeated Attestation
+// rounds through the REAL `Session` state machine on the canonical's side:
+// Summary (+ proactive push) → the client's Summary_R + Diff_R (it wants
+// everything offered) → `pack_bounded_deliver` → Deliver, every frame
+// `wire_frame::wrap`ped. The client is scripted: it "admits" what it receives
+// by content hash so its want shrinks round over round (`HEAP_DROP_DELIVER=1`
+// drops every Deliver instead: a failed send, retried next round).
+
+struct RealShape {
+    agents: usize,
+    users: usize,
+    nodes: usize,
+    agent_scores: usize,
+    canon_rows: usize,
+    big_rows: usize,
+    consent_rows: usize,
+    agent_bindings: usize,
+    self_rows: usize,
+    trace_pct: usize,
+    peers: usize,
+    rounds: usize,
+}
+
+impl RealShape {
+    fn from_env() -> Self {
+        let div = knob("HEAP_DIV", 1).max(1);
+        let d = |name: &str, full: usize| (knob(name, full) / div).max(1);
+        Self {
+            agents: d("HEAP_AGENTS", 1613),
+            users: d("HEAP_USERS", 567),
+            nodes: d("HEAP_NODES", 369).max(4),
+            agent_scores: d("HEAP_AGENT_SCORES", 12_560),
+            canon_rows: d("HEAP_CANON_ROWS", 5_840),
+            big_rows: d("HEAP_BIG_ROWS", 1_037),
+            consent_rows: d("HEAP_CONSENT_ROWS", 1_100),
+            agent_bindings: d("HEAP_AGENT_BINDINGS", 450),
+            self_rows: d("HEAP_SELF_ROWS", 366),
+            trace_pct: knob("HEAP_TRACE_PCT", 100),
+            peers: knob("HEAP_PEERS", 2),
+            rounds: knob("HEAP_ROUNDS", 6),
+        }
+    }
+}
+
+/// An agent-authored score's body size: ~15.5 KB mean, 1 % at 128 KB, 4 % at 48 KB.
+fn score_size(j: usize) -> usize {
+    if j % 100 == 0 {
+        128 * 1024
+    } else if j % 20 == 0 {
+        48 * 1024
+    } else {
+        7 * 1024 + (j * 7919) % (12 * 1024)
+    }
+}
+
+/// A `trace:*` row the way persist admits it: `trace_id`, `agent_id_hash` and an
+/// inline `trace` object, here a list of ~256-byte components so the parsed
+/// `serde_json::Value` has the per-node overhead of a real nested trace.
+fn trace_envelope(author: &str, j: usize, size: usize) -> serde_json::Value {
+    let components: Vec<serde_json::Value> = (0..(size / 256).max(1))
+        .map(|i| serde_json::json!({ "step": i, "kind": "thought", "text": "x".repeat(200) }))
+        .collect();
+    serde_json::json!({
+        "dimension": "trace:summary:v1",
+        "trace_id": format!("trace-{j}"),
+        "agent_id_hash": format!("hash-{author}"),
+        "trace": { "components": components },
+    })
+}
+
+async fn seed_real(dir: &dyn FederationDirectory, s: &RealShape) -> (usize, usize) {
+    let mut keys: Vec<(String, &str)> = Vec::new();
+    keys.extend((0..s.users).map(|i| (user(i), identity_type::USER)));
+    keys.extend((0..s.nodes).map(|i| (node(i), identity_type::NODE)));
+    keys.extend((0..s.agents).map(|i| (agent(i), identity_type::AGENT)));
+    keys.push((CANON.to_owned(), identity_type::NODE));
+    keys.push((room(0), identity_type::AGENT));
+    let refs: Vec<(&str, &str)> = keys.iter().map(|(k, t)| (k.as_str(), *t)).collect();
+    dyn_register_fixture_keys(dir, &refs).await;
+    let (mut rows, mut bytes) = (0usize, 0usize);
+    // delegates_to: the canonical + every node owned by a user, agent bindings,
+    // and (below) one root acceptance per user.
+    dyn_seed_owner_binding(dir, &user(0), CANON).await;
+    occurrence(dir, &user(0), CANON, device_class::SERVER).await;
+    for j in 0..s.nodes {
+        let owner = user(j % s.users);
+        dyn_seed_owner_binding(dir, &owner, &node(j)).await;
+        let class = if j % 2 == 0 {
+            device_class::PHONE
+        } else {
+            device_class::LAPTOP
+        };
+        occurrence(dir, &owner, &node(j), class).await;
+        rows += 1;
+    }
+    for k in 0..s.agent_bindings.min(s.agents) {
+        let owner = user(k % s.users);
+        let id = uuid::Uuid::new_v4().to_string();
+        let envelope = owner_binding_envelope(&id, &owner, &agent(k));
+        let _ = dyn_try_seed_scoped_attestation(
+            dir,
+            &id,
+            &owner,
+            &agent(k),
+            "delegates_to",
+            "federation",
+            envelope,
+        )
+        .await;
+        rows += 1;
+    }
+    let mut rooted: Vec<String> = (0..s.users).map(user).collect();
+    rooted.push(CANON.to_owned());
+    let rr: Vec<&str> = rooted.iter().map(String::as_str).collect();
+    dyn_seed_common_root(dir, &rr).await;
+    rows += rr.len();
+    for c in 0..s.consent_rows {
+        let granter = if c < s.nodes {
+            CANON.to_owned()
+        } else {
+            user(c % s.users)
+        };
+        dyn_seed_consent_membership_unrooted(dir, &granter, &node(c % s.nodes)).await;
+        rows += 1;
+    }
+    // One 4-member community (the post-upgrade `ciris-canonical`).
+    let mut c = fixture_community(&room(0), &user(0));
+    c.members[0].role = Some(ciris_persist::federation::admission::MEMBER_ROLE_FOUNDER.to_string());
+    for m in 1..4.min(s.users) {
+        c.members.push(CommunityMember {
+            key_id: user(m),
+            joined_at: c.founded_at,
+            role: Some(ciris_persist::federation::admission::MEMBER_ROLE_FOUNDER.to_string()),
+        });
+    }
+    dir.put_community(sign_community_fixture(&user(0), c))
+        .await
+        .expect("seed community");
+    // The bulk: agent scores (trace plane), the canonical's small rows
+    // interleaved (its per-author burst quota would serialize them otherwise),
+    // and the ~23 KB supersedes-sized rows.
+    let total = s.agent_scores.max(s.canon_rows);
+    for j in 0..total {
+        if j < s.agent_scores {
+            let size = score_size(j);
+            let author = agent(j % s.agents);
+            let envelope = if j % 100 < s.trace_pct {
+                trace_envelope(&author, j, size)
+            } else {
+                serde_json::json!({ "dimension": "agent:metric:v1", "body": body(size) })
+            };
+            seed_row(dir, &author, &author, "federation", envelope).await;
+            rows += 1;
+            bytes += size;
+        }
+        if j < s.canon_rows {
+            seed_row(
+                dir,
+                CANON,
+                &agent(j % s.agents),
+                "federation",
+                serde_json::json!({ "dimension": "agent:metric:v1", "body": body(600) }),
+            )
+            .await;
+            rows += 1;
+            bytes += 600;
+        }
+        if j < s.big_rows {
+            let author = agent((j * 13) % s.agents);
+            seed_row(
+                dir,
+                &author,
+                &author,
+                "federation",
+                serde_json::json!({ "dimension": "agent:profile:v1", "body": body(23 * 1024) }),
+            )
+            .await;
+            rows += 1;
+            bytes += 23 * 1024;
+        }
+        if j % 2000 == 0 {
+            eprintln!("HEAP seed_real progress j={j}/{total} rows={rows}");
+        }
+    }
+    for i in 0..s.self_rows {
+        seed_row(
+            dir,
+            &user(i % s.users),
+            &user(i % s.users),
+            "self",
+            serde_json::json!({ "dimension": "user:note:v1", "body": body(400) }),
+        )
+        .await;
+        rows += 1;
+    }
+    (rows, bytes)
+}
+
+fn msgs_of(
+    out: crate::replication::session::ReplicationOutcome,
+) -> Vec<crate::replication::protocol::ReplicationMessage> {
+    use crate::replication::session::ReplicationOutcome as O;
+    match out {
+        O::Send(m) | O::SendAndComplete { msgs: m, .. } | O::SendThenApplied { msgs: m, .. } => m,
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Default)]
+struct RoundStats {
+    frames: usize,
+    frame_bytes: usize,
+    max_frame: usize,
+    offered: usize,
+    wanted: usize,
+    delivered: usize,
+    delivered_bytes: usize,
+    pushed: usize,
+    pushed_bytes: usize,
+}
+
+/// One scripted client peer's side of a round, against the canonical's real
+/// initiator `Session`. Returns what crossed the wire.
+async fn one_round(
+    sess: &mut crate::replication::session::Session,
+    provider: &crate::replication::DirectoryStateAdapter,
+    applier: &crate::replication::MutableDirectoryStateAdapter,
+    peer: &str,
+    held: &mut HashSet<[u8; 32]>,
+    drop_deliver: bool,
+    // The client's own new rows this round (content hash, wire bytes), which it
+    // advertises in Summary_R and delivers against the canonical's Diff.
+    own: &[([u8; 32], Vec<u8>)],
+) -> RoundStats {
+    use crate::replication::protocol::{DiffMessage, ReplicationMessage as M, SummaryMessage};
+    use sha2::{Digest as _, Sha256};
+    let mut st = RoundStats::default();
+    sess.reset();
+    let mut to_client = msgs_of(sess.start_round(provider).await);
+    let mut replies: Vec<M> = Vec::new();
+    let mut guard = 0;
+    while !to_client.is_empty() && guard < 16 {
+        guard += 1;
+        for m in std::mem::take(&mut to_client) {
+            let frame = crate::replication::wire_frame::wrap(&m);
+            st.frames += 1;
+            st.frame_bytes += frame.len();
+            st.max_frame = st.max_frame.max(frame.len());
+            drop(frame);
+            match m {
+                M::Summary(s) => {
+                    st.offered += s.refs.len();
+                    let want: Vec<[u8; 32]> = s
+                        .refs
+                        .iter()
+                        .map(|r| r.envelope_hash)
+                        .filter(|h| !held.contains(h))
+                        .collect();
+                    st.wanted += want.len();
+                    replies.push(M::Summary(SummaryMessage {
+                        kind: EnvelopeKind::Attestation,
+                        refs: own
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (h, _))| crate::replication::protocol::EnvelopeRef {
+                                envelope_hash: *h,
+                                seq: i as u64 + 1,
+                            })
+                            .collect(),
+                    }));
+                    replies.push(M::Diff(DiffMessage {
+                        kind: EnvelopeKind::Attestation,
+                        want,
+                    }));
+                }
+                M::Diff(d) => {
+                    // The canonical wants the client's rows: one bounded Deliver,
+                    // packed the way `pack_bounded_deliver` packs it.
+                    let mut envelopes = Vec::new();
+                    let mut bytes = 0usize;
+                    for h in &d.want {
+                        if let Some((_, w)) = own.iter().find(|(oh, _)| oh == h) {
+                            if !envelopes.is_empty()
+                                && bytes + w.len()
+                                    > crate::replication::session::MAX_DELIVER_ENVELOPE_BYTES
+                            {
+                                break;
+                            }
+                            bytes += w.len();
+                            envelopes.push(w.clone());
+                        }
+                    }
+                    st.pushed += envelopes.len();
+                    st.pushed_bytes += bytes;
+                    replies.push(M::Deliver(crate::replication::protocol::DeliverMessage {
+                        kind: EnvelopeKind::Attestation,
+                        envelopes,
+                    }));
+                }
+                M::Deliver(d) => {
+                    st.delivered += d.envelopes.len();
+                    for e in &d.envelopes {
+                        st.delivered_bytes += e.len();
+                        if !drop_deliver {
+                            held.insert(Sha256::digest(e).into());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for r in std::mem::take(&mut replies) {
+            to_client.extend(msgs_of(
+                sess.on_message(r, provider, applier, Some(peer)).await,
+            ));
+        }
+    }
+    st
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "heap measurement harness; run explicitly"]
+async fn round_harness() {
+    let s = RealShape::from_env();
+    let drop_deliver = knob("HEAP_DROP_DELIVER", 0) == 1;
+    let proactive = knob("HEAP_PROACTIVE", 1) == 1;
+    let client_new = knob("HEAP_CLIENT_NEW", 0);
+    eprintln!(
+        "HEAP real-shape agents={} users={} nodes={} agent_scores={} canon_rows={} big_rows={} \
+         consent={} peers={} rounds={} trace_pct={} drop_deliver={drop_deliver} proactive={proactive}",
+        s.agents, s.users, s.nodes, s.agent_scores, s.canon_rows, s.big_rows, s.consent_rows,
+        s.peers, s.rounds, s.trace_pct
+    );
+    let path = format!(
+        "{}/heap-v40-db-{}.sqlite",
+        knob_s("HEAP_DB_DIR", "/tmp"),
+        std::process::id()
+    );
+    let _ = std::fs::remove_file(&path);
+    let d = ciris_persist::prelude::FederationDirectorySqlite::open(&path)
+        .await
+        .expect("open sqlite directory");
+    d.run_migrations().await.expect("migrate");
+    let dir: Arc<dyn FederationDirectory> = d;
+
+    let p = begin("seed_real");
+    let (rows, bytes) = seed_real(&*dir, &s).await;
+    finish(p, 0, &format!("rows={rows} body_mb={:.1}", mb(bytes)));
+
+    let p = begin("a_boot");
+    let base = CUR.load(Relaxed);
+    let peers: Vec<String> = (0..s.peers).map(node).collect();
+    let cohort = peers.clone();
+    let cohort_cb: CohortProvider = Arc::new(move || cohort.clone());
+    let publish: Vec<String> = vec![CANON.into(), user(0)];
+    let bridge = Arc::new(
+        FederationDirectoryReplicationBridge::with_config(
+            dir.clone(),
+            cohort_cb,
+            BridgeConfig {
+                advertise_sweep_permits: knob(
+                    "HEAP_PERMITS",
+                    BridgeConfig::DEFAULT_ADVERTISE_SWEEP_PERMITS,
+                ),
+                ..BridgeConfig::default()
+            },
+        )
+        .with_local_key_id(Some(CANON.into()))
+        .with_self_provider(Some(Arc::new(move || publish.clone()))),
+    );
+    finish(p, base, "");
+
+    let mut lanes: Vec<_> = peers
+        .iter()
+        .map(|peer| {
+            let rd: Arc<dyn crate::replication::ReplicationDirectory> = bridge.clone();
+            (
+                peer.clone(),
+                crate::replication::session::Session::new(
+                    crate::replication::session::SessionRole::Initiator,
+                    EnvelopeKind::Attestation,
+                )
+                .with_proactive_publish(proactive),
+                crate::replication::DirectoryStateAdapter::new(rd.clone()).with_peer(peer.clone()),
+                crate::replication::MutableDirectoryStateAdapter::new(rd),
+                HashSet::<[u8; 32]>::new(),
+            )
+        })
+        .collect();
+    PROBE_HIGH.store(
+        CUR.load(Relaxed) + knob("HEAP_PROBE_HIGH_MB", 1_000_000) * 1_048_576,
+        Relaxed,
+    );
+    PROBE.store(knob("HEAP_PROBE", 0) == 1, Relaxed);
+    for round in 1..=s.rounds {
+        let p = begin(&format!("r{round}_{}peers", s.peers));
+        let mut tasks = Vec::new();
+        for (li, (peer, mut sess, prov, app, mut held)) in lanes.drain(..).enumerate() {
+            let own: Vec<([u8; 32], Vec<u8>)> = (0..client_new)
+                .map(|i| {
+                    use sha2::{Digest as _, Sha256};
+                    let j = 100_000 + (li * 1000 + round) * 100 + i;
+                    let author = agent(j % s.agents);
+                    let row = build_scoped_federation_attestation(
+                        &uuid::Uuid::new_v4().to_string(),
+                        &author,
+                        &author,
+                        "scores",
+                        trace_envelope(&author, j, score_size(j)),
+                        "federation",
+                    );
+                    let wire = serde_json::to_vec(&row).expect("wire");
+                    (Sha256::digest(&wire).into(), wire)
+                })
+                .collect();
+            tasks.push(tokio::spawn(async move {
+                let st =
+                    one_round(&mut sess, &prov, &app, &peer, &mut held, drop_deliver, &own).await;
+                ((peer, sess, prov, app, held), st)
+            }));
+        }
+        let mut agg = RoundStats::default();
+        for t in tasks {
+            let (lane, st) = t.await.expect("round task");
+            agg.frames += st.frames;
+            agg.frame_bytes += st.frame_bytes;
+            agg.max_frame = agg.max_frame.max(st.max_frame);
+            agg.offered += st.offered;
+            agg.wanted += st.wanted;
+            agg.delivered += st.delivered;
+            agg.delivered_bytes += st.delivered_bytes;
+            agg.pushed += st.pushed;
+            agg.pushed_bytes += st.pushed_bytes;
+            lanes.push(lane);
+        }
+        let held: usize = lanes.iter().map(|l| l.4.len()).sum();
+        finish(
+            p,
+            base,
+            &format!(
+                "offered={} wanted={} delivered={} deliver_mb={:.2} frames={} frame_mb={:.2} \
+                 max_frame_kb={:.0} client_held={held} client_pushed={} push_mb={:.2} {}",
+                agg.offered,
+                agg.wanted,
+                agg.delivered,
+                mb(agg.delivered_bytes),
+                agg.frames,
+                mb(agg.frame_bytes),
+                agg.max_frame as f64 / 1024.0,
+                agg.pushed,
+                mb(agg.pushed_bytes),
+                counts(None)
+            ),
+        );
+    }
+    PROBE.store(false, Relaxed);
+    dump_sites("rounds");
+    let p = begin("d_idle_after");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    finish(
+        p,
+        base,
+        &format!(
+            "known_hashes={} refusal_memory={}",
+            bridge.known_hash_count_for_test(),
+            bridge.refusal_memory_len()
+        ),
+    );
+    drop(lanes);
+    drop(bridge);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{path}{suffix}"));
+    }
+}
