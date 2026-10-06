@@ -1587,6 +1587,8 @@ pub struct FederationDirectoryReplicationBridge {
     /// read; the [`CONSENT_SEND_SET_MEMO_TTL`] window sits under the anti-entropy
     /// cadence so a between-round withdraw still takes effect next round.
     consent_memo: Mutex<Option<(ResolvedPeerSet, Instant)>>,
+    /// perf/heap-v40 prototype — single-flight for the consent memo refresh.
+    consent_refresh: tokio::sync::Mutex<()>,
     /// CIRISEdge#433 — the live metrics handle backing the WITHHOLD LEDGER + the
     /// replication-plane served counter. `None` makes every increment a no-op, so
     /// the (extensive) test constructions below stay untouched; every PRODUCTION
@@ -1958,6 +1960,7 @@ impl FederationDirectoryReplicationBridge {
             config,
             operational: None,
             consent_memo: Mutex::new(None),
+            consent_refresh: tokio::sync::Mutex::new(()),
             metrics: None,
             convergence: None,
             revocation_observer: None,
@@ -2045,6 +2048,7 @@ impl FederationDirectoryReplicationBridge {
             config,
             operational: Some(operational),
             consent_memo: Mutex::new(None),
+            consent_refresh: tokio::sync::Mutex::new(()),
             metrics: None,
             convergence: None,
             revocation_observer: None,
@@ -7135,6 +7139,23 @@ impl FederationDirectoryReplicationBridge {
                 }
             }
         }
+        // perf/heap-v40 prototype (A/B switch): ONE refresh at a time; a sweep
+        // that waited re-reads the memo its predecessor just filled.
+        #[cfg(test)]
+        let _single_flight =
+            if tests::heap_harness::SINGLE_FLIGHT.load(std::sync::atomic::Ordering::Relaxed) {
+                let g = self.consent_refresh.lock().await;
+                if let Ok(memo) = self.consent_memo.lock() {
+                    if let Some((set, resolved_at)) = memo.as_ref() {
+                        if resolved_at.elapsed() < CONSENT_SEND_SET_MEMO_TTL {
+                            return Some(set.clone());
+                        }
+                    }
+                }
+                Some(g)
+            } else {
+                None
+            };
         // CIRISEdge#609 / CIRISPersist#857 (v44.6.0) — consent is authored by
         // the HUMAN, for THIS machine. A node key holds topology, not consent:
         // the owner's opt-in is the owner's act, so the grant row is keyed by
@@ -7217,6 +7238,10 @@ impl FederationDirectoryReplicationBridge {
     /// whether both reads answered.
     async fn self_collective_send_sets(&self, local: &str) -> (Vec<String>, Vec<String>, bool) {
         use ciris_persist::federation::self_collective::send_set_for;
+        #[cfg(test)]
+        if tests::heap_harness::SKIP_SELF_COLLECTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+            return (Vec::new(), Vec::new(), true);
+        }
         use ciris_persist::federation::types::cohort_scope;
         let dir = &*self.directory as &dyn ciris_persist::federation::FederationDirectory;
         let mut complete = true;
