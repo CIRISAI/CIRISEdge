@@ -6806,8 +6806,20 @@ impl FederationDirectoryReplicationBridge {
     ) -> ciris_persist::federation::replication_audience::Verdict {
         use ciris_persist::federation::replication_audience::{Reason, Verdict};
         let key = MayReceiveKey::of(att, peer);
+        #[cfg(test)]
+        tests::heap_harness::MAY_RECEIVE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(hit) = memo.may_receive.get(&key) {
             return *hit;
+        }
+        #[cfg(test)]
+        {
+            tests::heap_harness::MAY_RECEIVE_MISSES
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if tests::heap_harness::SKIP_MAY_RECEIVE.load(std::sync::atomic::Ordering::Relaxed) {
+                let out = Verdict::Yes(Reason::Cohort);
+                memo.may_receive.insert(key, out);
+                return out;
+            }
         }
         let out = match ciris_persist::federation::replication_audience::may_receive(
             &*self.directory as &dyn ciris_persist::federation::FederationDirectory,
@@ -23071,6 +23083,10 @@ pub(crate) mod tests {
             );
         }
     }
+
+    // perf/heap-v40 — the heap measurement harness (throwaway).
+    mod heap_dyn_seed;
+    pub(crate) mod heap_harness;
 }
 
 // ─── CIRISEdge#531 — the advertise-sweep WIDTH bound ─────────────────

@@ -355,6 +355,8 @@ pub(crate) mod chunk_grants_779_tests;
 pub mod durability;
 #[cfg(test)]
 mod durability_763_tests;
+#[cfg(test)]
+mod durability_heap_harness;
 pub use durability::{rarest_first, target_mode, DurabilitySweep, Repair};
 mod key_wake;
 pub mod pull;
