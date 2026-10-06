@@ -55,6 +55,9 @@ unsafe impl GlobalAlloc for Counting {
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        if l.size() >= PROBE_MIN {
+            probe_free(l.size());
+        }
         System.dealloc(p, l);
         CUR.fetch_sub(l.size(), Relaxed);
     }
@@ -87,8 +90,20 @@ thread_local! {
 }
 static SITES: std::sync::Mutex<Option<HashMap<String, (u64, usize)>>> = std::sync::Mutex::new(None);
 
+/// High-water sampler: while live bytes exceed this, every 64th allocation of
+/// >= 4 KiB records its stack too (what is being allocated near the peak).
+static PROBE_HIGH: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PROBE_TICK: AtomicU64 = AtomicU64::new(0);
+
 fn probe(size: usize) {
-    if size < PROBE_MIN || !PROBE.load(Relaxed) {
+    if !PROBE.load(Relaxed) {
+        return;
+    }
+    let large = size >= PROBE_MIN;
+    let high = size >= 4096
+        && CUR.load(Relaxed) > PROBE_HIGH.load(Relaxed)
+        && PROBE_TICK.fetch_add(1, Relaxed) % 64 == 0;
+    if !large && !high {
         return;
     }
     let reentrant = IN_PROBE.with(|g| g.replace(true));
@@ -105,7 +120,49 @@ fn probe(size: usize) {
         })
         .take(14)
         .collect();
-    let key = frames.join("\n    <- ");
+    let key = format!(
+        "{}{}",
+        if large { "[large] " } else { "[near-peak] " },
+        frames.join("\n    <- ")
+    );
+    if let Ok(mut g) = SITES.lock() {
+        let e = g
+            .get_or_insert_with(HashMap::new)
+            .entry(key)
+            .or_insert((0, 0));
+        e.0 += 1;
+        e.1 = e.1.max(size);
+    }
+    IN_PROBE.with(|g| g.set(false));
+}
+
+/// The CALLER of a sqlite read is not on the blocking thread's stack, but it
+/// frees the result on its own: record the stack of every large free.
+fn probe_free(size: usize) {
+    if !PROBE.load(Relaxed) {
+        return;
+    }
+    let reentrant = IN_PROBE.with(|g| g.replace(true));
+    if reentrant {
+        return;
+    }
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    let frames: Vec<&str> = bt
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("at "))
+        .map(|l| l.split_once(": ").map_or(l, |(_, f)| f).trim())
+        .filter(|f| {
+            !f.contains("heap_harness")
+                && !f.starts_with("std::")
+                && !f.starts_with("core::")
+                && !f.starts_with("alloc::")
+                && !f.starts_with("<alloc::")
+                && !f.starts_with("<core::")
+                && !f.contains("backtrace")
+        })
+        .take(16)
+        .collect();
+    let key = format!("[free] {}", frames.join("\n    <- "));
     if let Ok(mut g) = SITES.lock() {
         let e = g
             .get_or_insert_with(HashMap::new)
@@ -123,7 +180,7 @@ pub(crate) fn dump_sites(label: &str) {
     let mut v: Vec<_> = map.into_iter().collect();
     v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
     let mut out = format!("HEAPSITES {label}: {} distinct stacks\n", v.len());
-    for (stack, (n, max)) in v.iter().take(12) {
+    for (stack, (n, max)) in v.iter().take(20) {
         out.push_str(&format!(
             "  count={n} max_mb={:.1}\n    {stack}\n",
             mb(*max)
@@ -223,6 +280,10 @@ fn knob_s(name: &str, default: &str) -> String {
 /// (perf/heap-v40 only): when set, persist's resolver is not called.
 pub(crate) static SKIP_MAY_RECEIVE: AtomicBool = AtomicBool::new(false);
 /// Throwaway A/B: skip persist's `may_receive_group_plane` in `group_plane_admits`.
+/// Throwaway A/B: skip persist's `send_set_for` (self/family) in the consent memo refresh.
+pub(crate) static SKIP_SELF_COLLECTIVE: AtomicBool = AtomicBool::new(false);
+/// Throwaway A/B: single-flight the consent memo refresh.
+pub(crate) static SINGLE_FLIGHT: AtomicBool = AtomicBool::new(false);
 pub(crate) static SKIP_GROUP_PLANE: AtomicBool = AtomicBool::new(false);
 pub(crate) static MAY_RECEIVE_CALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MAY_RECEIVE_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -462,9 +523,19 @@ fn canon_bridge(
     let cohort_cb: CohortProvider = Arc::new(move || cohort.clone());
     let publish: Vec<String> = vec![CANON.into(), user(0)];
     Arc::new(
-        FederationDirectoryReplicationBridge::new(dir.clone(), cohort_cb)
-            .with_local_key_id(Some(CANON.into()))
-            .with_self_provider(Some(Arc::new(move || publish.clone()))),
+        FederationDirectoryReplicationBridge::with_config(
+            dir.clone(),
+            cohort_cb,
+            BridgeConfig {
+                advertise_sweep_permits: knob(
+                    "HEAP_PERMITS",
+                    BridgeConfig::DEFAULT_ADVERTISE_SWEEP_PERMITS,
+                ),
+                ..BridgeConfig::default()
+            },
+        )
+        .with_local_key_id(Some(CANON.into()))
+        .with_self_provider(Some(Arc::new(move || publish.clone()))),
     )
 }
 
@@ -519,6 +590,8 @@ async fn heap_harness() {
     let s = Shape::from_env();
     SKIP_MAY_RECEIVE.store(knob("HEAP_SKIP_MAY_RECEIVE", 0) == 1, Relaxed);
     SKIP_GROUP_PLANE.store(knob("HEAP_SKIP_GROUP_PLANE", 0) == 1, Relaxed);
+    SKIP_SELF_COLLECTIVE.store(knob("HEAP_SKIP_SELF_COLLECTIVE", 0) == 1, Relaxed);
+    SINGLE_FLIGHT.store(knob("HEAP_SINGLE_FLIGHT", 0) == 1, Relaxed);
     let fetch = knob("HEAP_FETCH", 1) == 1;
     eprintln!(
         "HEAP shape users={} nodes={} agents={} agent_owners={} rooms={} members={} \
@@ -599,6 +672,10 @@ async fn heap_harness() {
 
     // (b3) N peers concurrently, each from its first sweep to drained.
     let p = begin(&format!("b3_drain_{}peers", s.peers));
+    PROBE_HIGH.store(
+        CUR.load(Relaxed) + knob("HEAP_PROBE_HIGH_MB", 1_000_000) * 1_048_576,
+        Relaxed,
+    );
     PROBE.store(knob("HEAP_PROBE", 0) == 1, Relaxed);
     let mut tasks = Vec::new();
     for j in 1..=s.peers {
