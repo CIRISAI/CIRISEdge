@@ -1651,9 +1651,9 @@ where
         #[cfg(not(test))]
         const MAX_FILES: usize = 4096;
         #[cfg(test)]
-        const PAGE: usize = 2;
+        const PAGE: usize = 64; // perf/heap-v40: production value
         #[cfg(test)]
-        const MAX_FILES: usize = 3;
+        const MAX_FILES: usize = 4096; // perf/heap-v40: production value
         let mut out = super::durability::DurabilitySweep::default();
         let now = chrono::Utc::now();
         let mut seen: HashSet<[u8; 32]> = HashSet::new();
