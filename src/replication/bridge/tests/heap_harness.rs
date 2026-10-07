@@ -971,6 +971,7 @@ async fn one_round(
     use crate::replication::protocol::{DiffMessage, ReplicationMessage as M, SummaryMessage};
     use sha2::{Digest as _, Sha256};
     let mut st = RoundStats::default();
+    let kind = sess.kind();
     sess.reset();
     let mut to_client = msgs_of(sess.start_round(provider).await);
     let mut replies: Vec<M> = Vec::new();
@@ -994,7 +995,7 @@ async fn one_round(
                         .collect();
                     st.wanted += want.len();
                     replies.push(M::Summary(SummaryMessage {
-                        kind: EnvelopeKind::Attestation,
+                        kind: kind,
                         refs: own
                             .iter()
                             .enumerate()
@@ -1004,10 +1005,7 @@ async fn one_round(
                             })
                             .collect(),
                     }));
-                    replies.push(M::Diff(DiffMessage {
-                        kind: EnvelopeKind::Attestation,
-                        want,
-                    }));
+                    replies.push(M::Diff(DiffMessage { kind: kind, want }));
                 }
                 M::Diff(d) => {
                     // The canonical wants the client's rows: one bounded Deliver,
@@ -1029,7 +1027,7 @@ async fn one_round(
                     st.pushed += envelopes.len();
                     st.pushed_bytes += bytes;
                     replies.push(M::Deliver(crate::replication::protocol::DeliverMessage {
-                        kind: EnvelopeKind::Attestation,
+                        kind: kind,
                         envelopes,
                     }));
                 }
@@ -1061,6 +1059,17 @@ async fn round_harness() {
     let drop_deliver = knob("HEAP_DROP_DELIVER", 0) == 1;
     let proactive = knob("HEAP_PROACTIVE", 1) == 1;
     let client_new = knob("HEAP_CLIENT_NEW", 0);
+    // Round kind per peer, cycled: HEAP_KINDS=revocation,community_membership_listing,...
+    let kinds: Vec<EnvelopeKind> = knob_s("HEAP_KINDS", "attestation")
+        .split(',')
+        .map(|w| {
+            EnvelopeKind::ALL
+                .into_iter()
+                .find(|k| k.as_wire_str() == w.trim())
+                .unwrap_or_else(|| panic!("unknown kind {w}"))
+        })
+        .collect();
+    eprintln!("HEAP kinds={:?}", kinds);
     eprintln!(
         "HEAP real-shape agents={} users={} nodes={} agent_scores={} canon_rows={} big_rows={} \
          consent={} peers={} rounds={} trace_pct={} drop_deliver={drop_deliver} proactive={proactive}",
@@ -1108,13 +1117,15 @@ async fn round_harness() {
 
     let mut lanes: Vec<_> = peers
         .iter()
-        .map(|peer| {
+        .enumerate()
+        .map(|(pi, peer)| {
             let rd: Arc<dyn crate::replication::ReplicationDirectory> = bridge.clone();
+            let kind = kinds[pi % kinds.len()];
             (
                 peer.clone(),
                 crate::replication::session::Session::new(
                     crate::replication::session::SessionRole::Initiator,
-                    EnvelopeKind::Attestation,
+                    kind,
                 )
                 .with_proactive_publish(proactive),
                 crate::replication::DirectoryStateAdapter::new(rd.clone()).with_peer(peer.clone()),
