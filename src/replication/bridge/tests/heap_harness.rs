@@ -1111,9 +1111,34 @@ async fn round_harness() {
             },
         )
         .with_local_key_id(Some(CANON.into()))
-        .with_self_provider(Some(Arc::new(move || publish.clone()))),
+        .with_self_provider(Some(Arc::new(move || publish.clone())))
+        // Production wiring (replication/runtime.rs): the serve-tier resolver
+        // on the local identity, refreshed at the top of every
+        // `list_envelope_refs_for_peer` (60 s TTL, single-flight).
+        .with_serve_tier_resolver(Some(Arc::new(
+            crate::replication::serve_tier::DirectoryServeTierResolver::new(
+                dir.clone(),
+                CANON.into(),
+            ),
+        )
+            as Arc<dyn crate::replication::serve_tier::ServeTierResolver>)),
     );
     finish(p, base, "");
+    {
+        use crate::replication::serve_tier::ServeTierResolver as _;
+        let resolver = crate::replication::serve_tier::DirectoryServeTierResolver::new(
+            dir.clone(),
+            CANON.into(),
+        );
+        let p = begin("st_resolve_x1");
+        let t = resolver.resolve(CANON).await;
+        finish(p, base, &format!("tier={t:?}"));
+        let p = begin("st_resolve_x4_concurrent");
+        let r = &resolver;
+        let out =
+            futures::future::join_all((0..4).map(|_| async move { r.resolve(CANON).await })).await;
+        finish(p, base, &format!("tiers={out:?}"));
+    }
 
     let mut lanes: Vec<_> = peers
         .iter()
