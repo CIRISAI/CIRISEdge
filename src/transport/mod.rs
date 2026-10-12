@@ -86,6 +86,11 @@ pub mod realtime_av_dispatcher;
 /// behind `_reticulum-module` (their only leviculum dependency).
 pub mod realtime_av_runtime;
 
+/// CIRISEdge#847 (#805 item 2) — one DEK per `(stream, epoch)`: a KEPT live
+/// stream registers each epoch's MLS exporter secret with persist as the
+/// stored DEK, wrapped to the audience; an unkept call registers nothing.
+pub mod av_keep;
+
 /// CIRISEdge#805 item 4 — the A/V plane on the live node: the Reticulum
 /// transport's A/V sink, fed from the same event loop replication uses.
 #[cfg(feature = "_reticulum-module")]
