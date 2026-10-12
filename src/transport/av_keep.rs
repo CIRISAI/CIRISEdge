@@ -1,10 +1,13 @@
 //! CIRISEdge#847 (#805 item 2) — **one DEK per `(stream, epoch)`, two
-//! distributors** (CC 5.1 rc7, CIRISConstitution#140).
+//! distributors** (CC 5.1 rc7, CIRISConstitution#140; rc8 #169).
 //!
-//! For a call's live participants the MLS exporter secret of each epoch IS
-//! the epoch DEK ([`AvSession`](super::realtime_av_session::AvSession)
-//! derives it). A stream that is **kept** — recorded, or `history_on_join:
-//! full` — also registers that same DEK with persist
+//! For a call's live participants the per-`(stream, epoch)` DEK is derived
+//! from the MLS group's epoch (CC rc8: `HKDF(MLS-Exporter("ciris-stream-dek/v1",
+//! empty ctx), info = "ciris-stream-dek/v1" ‖ stream_id_utf8 ‖ epoch_be8)`);
+//! this wrapper registers whatever per-`(stream, epoch)` DEK its publisher
+//! yields (the AvKeySource cut makes that `stream_epoch_dek`). A stream that
+//! is **kept** — `history_on_join: full`, or switched on mid-stream with
+//! [`KeptAvPublisher::set_keep`] — also registers that same DEK with persist
 //! (`Engine::register_stream_epoch_dek`, CIRISPersist#981), which wraps it to
 //! the stream's audience as `key_grant:stream:v1` rows: a late joiner, a
 //! recording's reader or any member the audience admits opens the call's
@@ -23,11 +26,13 @@
 //! # The keep input
 //!
 //! [`AvKeep`] is an explicit input, default [`AvKeep::Unkept`] (fail
-//! forward-secret: CC 5.1's ordinary call). The host's call API (#805 item 5)
-//! sources it from the stream's row once persist gives `history_on_join` /
-//! a recorded marker a door; edge invents no envelope key for it.
-//! TODO(CIRISPersist#1068, v55.1 or v56): read the keep decision from the
-//! stream row's `history_on_join` / recorded door instead of the caller.
+//! forward-secret: CC 5.1's ordinary call), and may change mid-stream (CC
+//! rc8, CIRISConstitution#169): [`KeptAvPublisher::set_keep`] turning keep ON
+//! registers the CURRENT epoch at once and every later one; turning it OFF
+//! stops at the next epoch, forward-only (wraps already made stay). The
+//! host's call API (#805 item 5) sources it; edge invents no envelope key.
+//! TODO(CIRISPersist#1068): read `history_on_join` per stream at each epoch
+//! through persist's door instead of the caller.
 //!
 //! # Refusals
 //!
@@ -43,7 +48,7 @@
 //!
 //! - `StreamEpochDekExists` — Ok ONLY when this same publisher already
 //!   registered that epoch (a local retry). Otherwise persist holds a DEK for
-//!   the epoch that may not be this session's exporter secret, and stored
+//!   the epoch that may not be this session's per-epoch DEK, and stored
 //!   chunks would seal under one key while the live ones use another:
 //!   refused. TODO(CIRISPersist#1069, v55.1): persist compares the DEK in
 //!   constant time — the same DEK answers Ok with
@@ -79,7 +84,7 @@ use super::realtime_av_session::{EpochRekeyArtifacts, RosterDelta};
 /// The `resource_kind` of the host event a refused registration emits.
 pub const AV_KEEP_REFUSED_EVENT: &str = "av_keep_refused";
 
-/// Whether a live stream is kept (CC 5.1): recorded, or `history_on_join:
+/// Whether a live stream is kept (CC 5.1, rc8): `history_on_join:
 /// full`. Default [`Self::Unkept`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AvKeep {
@@ -270,6 +275,28 @@ impl<R: StreamDekRegistrar> KeptAvPublisher<R> {
         Ok((artifacts, outcome))
     }
 
+    /// CC rc8 (CIRISConstitution#169) — **change keep mid-stream.** ON
+    /// registers the CURRENT epoch at once (its outcome is returned) and every
+    /// later epoch; OFF stops from the next epoch, forward-only: what was
+    /// registered stays wrapped. A refused stream stays refused (keeping is
+    /// terminal after a refusal); turning it on again returns
+    /// [`KeepOutcome::NotKept`].
+    pub async fn set_keep(&mut self, keep: AvKeep) -> KeepOutcome {
+        let was = self.keep;
+        self.keep = keep;
+        tracing::info!(
+            stream_id = %persist_stream_id(self.inner.stream_id()),
+            epoch = self.inner.epoch().0,
+            from = ?was,
+            to = ?keep,
+            "AV keep: changed mid-stream (CC rc8)"
+        );
+        match (was, keep) {
+            (AvKeep::Unkept, AvKeep::Kept) => self.register_current().await,
+            _ => KeepOutcome::NotKept,
+        }
+    }
+
     /// Re-attempt the CURRENT epoch's registration (a caller retrying after
     /// a crash between the rekey and the register). An `Exists` for an epoch
     /// this publisher registered is Ok.
@@ -290,7 +317,7 @@ impl<R: StreamDekRegistrar> KeptAvPublisher<R> {
                 tracing::info!(
                     stream_id = %stream,
                     epoch,
-                    "AV keep: this epoch's MLS exporter DEK is registered and wrapped to \
+                    "AV keep: this epoch's per-(stream, epoch) DEK is registered and wrapped to \
                      the audience (CIRISEdge#847)"
                 );
                 KeepOutcome::Registered { epoch }

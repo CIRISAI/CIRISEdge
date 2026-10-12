@@ -87,7 +87,7 @@ pub mod realtime_av_dispatcher;
 pub mod realtime_av_runtime;
 
 /// CIRISEdge#847 (#805 item 2) — one DEK per `(stream, epoch)`: a KEPT live
-/// stream registers each epoch's MLS exporter secret with persist as the
+/// stream registers each epoch's per-(stream, epoch) DEK with persist as the
 /// stored DEK, wrapped to the audience; an unkept call registers nothing.
 pub mod av_keep;
 

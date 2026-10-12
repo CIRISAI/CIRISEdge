@@ -93,11 +93,11 @@ async fn publisher(
     .expect("create the stream")
 }
 
-/// **Kept: every epoch registers the session's own exporter DEK** —
+/// **Kept: every epoch registers the publisher's own per-epoch DEK** —
 /// epoch 0 at create, then each rekey — under the stream's persist id.
 /// Fails with the register skipped on any rekey path.
 #[tokio::test]
-async fn a_kept_stream_registers_every_epochs_exporter_dek() {
+async fn a_kept_stream_registers_every_epochs_dek() {
     let (mut p, created) = publisher(AvKeep::Kept, Recording::default()).await;
     assert_eq!(created, KeepOutcome::Registered { epoch: 0 });
     let (_, left) = p
@@ -117,7 +117,7 @@ async fn a_kept_stream_registers_every_epochs_exporter_dek() {
     assert_eq!(
         calls[1].2,
         *p.publisher().epoch_dek().as_bytes(),
-        "the registered DEK is the session's exporter secret, no second key"
+        "the registered DEK is the publisher's own, no second key"
     );
     assert_ne!(calls[0].2, calls[1].2, "each epoch has its own DEK");
     assert_eq!(p.registered_epochs(), vec![0, 1]);
@@ -147,7 +147,7 @@ async fn an_unkept_stream_never_calls_the_door() {
 /// **`Exists`: Ok only as a local retry.** This publisher registered epoch
 /// 0; asked again (a retry after a crash), persist's Exists is Ok. A FRESH
 /// publisher meeting Exists at its epoch 0 cannot know the stored DEK is its
-/// exporter secret: refused, and nothing later is registered.
+/// per-epoch DEK: refused, and nothing later is registered.
 #[tokio::test]
 async fn exists_is_ok_only_for_an_epoch_this_publisher_registered() {
     let (mut p, created) = publisher(
@@ -217,5 +217,52 @@ async fn a_refusal_degrades_to_unkept_and_reaches_the_host() {
     assert!(
         format!("{event:?}").contains(AV_KEEP_REFUSED_EVENT),
         "{event:?}"
+    );
+}
+
+/// **CC rc8 — keep switched ON mid-stream** registers the CURRENT epoch at
+/// once and every later one; the epochs before the switch never are.
+#[tokio::test]
+async fn keep_switched_on_mid_stream_registers_the_current_epoch_and_later() {
+    let (mut p, created) = publisher(AvKeep::Unkept, Recording::default()).await;
+    assert_eq!(created, KeepOutcome::NotKept);
+    p.advance_epoch(RosterDelta::Leave("carol".into()))
+        .await
+        .expect("rekey to epoch 1");
+    assert_eq!(
+        p.set_keep(AvKeep::Kept).await,
+        KeepOutcome::Registered { epoch: 1 },
+        "the current epoch at once"
+    );
+    let (_, later) = p
+        .advance_epoch(RosterDelta::Leave("bob".into()))
+        .await
+        .expect("rekey to epoch 2");
+    assert_eq!(later, KeepOutcome::Registered { epoch: 2 });
+    let epochs: Vec<u64> = p.registrar.calls().iter().map(|(_, e, _)| *e).collect();
+    assert_eq!(
+        epochs,
+        vec![1, 2],
+        "epoch 0, before the switch, never registered"
+    );
+}
+
+/// **CC rc8 — keep switched OFF mid-stream** stops from the next epoch,
+/// forward-only: the epochs already registered stay as they were.
+#[tokio::test]
+async fn keep_switched_off_mid_stream_stops_at_the_next_epoch() {
+    let (mut p, created) = publisher(AvKeep::Kept, Recording::default()).await;
+    assert_eq!(created, KeepOutcome::Registered { epoch: 0 });
+    assert_eq!(p.set_keep(AvKeep::Unkept).await, KeepOutcome::NotKept);
+    let (_, later) = p
+        .advance_epoch(RosterDelta::Leave("carol".into()))
+        .await
+        .expect("rekey to epoch 1");
+    assert_eq!(later, KeepOutcome::NotKept, "no later epoch is registered");
+    assert_eq!(p.registered_epochs(), vec![0], "epoch 0 stays registered");
+    assert_eq!(
+        p.registrar.calls().len(),
+        1,
+        "nothing is unregistered or re-sent"
     );
 }

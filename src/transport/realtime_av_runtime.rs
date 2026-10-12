@@ -252,7 +252,7 @@ impl AvPublisher {
         &self.session
     }
 
-    /// CIRISEdge#847 — this epoch's DEK: the MLS exporter secret, the key a
+    /// CIRISEdge#847 — this epoch's per-(stream, epoch) DEK, the key a
     /// kept stream registers with persist ([`super::av_keep`]).
     pub(crate) fn epoch_dek(&self) -> &EpochDek {
         &self.dek
