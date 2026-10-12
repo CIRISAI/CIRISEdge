@@ -1,5 +1,24 @@
 # CIRISEdge Release Notes
 
+# Unreleased (draft, v41 MAJOR) — CIRISEdge#846 (#805 item 1): one A/V chunk seal
+
+**CALL CIPHERTEXT BREAK (A/V).** The live A/V inner seal is persist's stream-chunk seal, v2
+(CIRISConstitution#140, CIRISPersist#1067, persist v55.1): `stream_seal::{seal_stream_chunk_v2,
+open_stream_chunk_v2}`, AES-256-GCM under the epoch DEK with the CC 5.3.3.1 STREAM nonce (counter
+= the header's epoch-local `chunk_seq`, `last_flag` only on the epoch's terminator) and the AAD
+`stream_chunk_aad_v2(None, hex(stream_id), epoch, counter, last)`. The retired `CIRIS-AV-INNER-V1`
+inner nonce is gone. The CC 5.3.3.2.3 wire LAYOUT is unchanged (every AAD input is in the header or
+the nonce), but the inner bytes are persist's stream-chunk envelope (+20 B per chunk: magic and
+nonce), so a peer on an earlier edge cannot open this node's call chunks, nor this node its.
+
+- **Counter:** the publisher's `chunk_seq` resets to 0 at every epoch roll (it ran on across epochs
+  before); a seal past `u32::MAX` is refused (`ChunkSeqBeyondEpoch`), never truncated.
+- **Terminator:** new `seal_av_terminator` / `open_av_terminator` (counter = the epoch's chunk
+  count, `last_flag` set); a data chunk never opens as a terminator, nor the reverse.
+- **API:** `RealtimeAvError::InnerAead` becomes `InnerSeal` / `InnerEnvelope`, with
+  `ChunkSeqBeyondEpoch` and `ChunkSeqMismatch` added; `derive_inner_nonce` is removed; new
+  `stream_label`, `AV_CHUNK_CALLER_AAD`. No Python signature change.
+
 # v40.1.0 — leviculum v0.29: known-destinations backpressure, off-lock resource assembly, and the two pressure signals in the metrics snapshot
 
 **2026-10-05.** **MINOR** from v40.0.3. Persist v53.1.4 and verify v19.0.0 unchanged; no wire change. Additive API:

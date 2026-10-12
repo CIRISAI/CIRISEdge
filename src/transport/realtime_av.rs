@@ -23,12 +23,29 @@
 //!
 //! ```text
 //! wire = OuterAEAD( OuterTransitKey, OuterNonce,
-//!           InnerAEAD( EpochDek, InnerNonce, chunk_plaintext ) )
+//!           StreamChunk( EpochDek, stream_id, epoch, chunk_seq, last,
+//!                        chunk_plaintext ) )
 //! ```
 //!
 //! - **Inner (epoch DEK)** is per `(stream_id, epoch)` and shared
 //!   across the whole mesh. End-to-end secrecy: even a relay or
 //!   compromised hop cannot read plaintext.
+//!
+//!   **CIRISEdge#846 (#805 item 1, CIRISConstitution#140 / CC rc7) — ONE
+//!   seal.** The inner seal IS persist's stream-chunk seal, v2 form
+//!   (CIRISPersist#1067): `stream_seal::{seal_stream_chunk_v2,
+//!   open_stream_chunk_v2}`, AES-256-GCM under the epoch DEK with the CC
+//!   5.3.3.1 STREAM nonce (`counter` = the header's EPOCH-LOCAL `chunk_seq`,
+//!   CC 5.3.3.2.5; `last_flag` only on the epoch's terminator) and the AAD
+//!   `stream_chunk_aad_v2(None, stream_id, epoch, counter, last)`, where
+//!   `stream_id` is the lowercase hex of the 32-byte [`StreamId`]. Every
+//!   input is in the CC 5.3.3.2.3 header or the nonce, so the wire layout is
+//!   unchanged. The inner bytes are persist's stream-chunk envelope (magic,
+//!   nonce, ciphertext ‖ tag), +20 B over a bare ciphertext: a live chunk is
+//!   a stored chunk. Edge derives no nonce; persist delegates it to verify.
+//!   The retired `CIRIS-AV-INNER-V1` inner nonce is gone. The DEK is always
+//!   an argument: an unkept call seals in memory under its MLS exporter
+//!   secret and never registers it.
 //! - **Outer (transit key)** is per direct RNS Link, set up via the
 //!   hybrid X25519+ML-KEM-768 KEX from [`crate::transport::federation_session`]
 //!   (CIRISEdge#54). Hop authenticity + replay protection: a transit
@@ -405,8 +422,14 @@ impl SealedAvChunk {
 /// Errors the realtime path can surface to callers.
 #[derive(Debug, thiserror::Error)]
 pub enum RealtimeAvError {
-    #[error("inner AEAD failed: {0:?}")]
-    InnerAead(ciris_crypto::CryptoError),
+    /// CIRISEdge#846 — the inner (stream-chunk) seal or open failed: a wrong
+    /// epoch DEK, stream or epoch, a nonce that is not this stream epoch's,
+    /// or tampered bytes. Persist's typed reason.
+    #[error("inner chunk seal: {0}")]
+    InnerSeal(ciris_persist::federation::stream_seal::StreamSealError),
+    /// CIRISEdge#846 — the inner bytes are not a stream-chunk envelope.
+    #[error("inner chunk is not a stream-chunk envelope: {0}")]
+    InnerEnvelope(ciris_persist::federation::at_rest_cascade::AtRestError),
     #[error("outer AEAD failed: {0:?}")]
     OuterAead(ciris_crypto::CryptoError),
     #[error("sealed wire too short: got {got} bytes, need at least {need}")]
@@ -416,6 +439,15 @@ pub enum RealtimeAvError {
     /// `u32::MAX`. Refused, never truncated.
     #[error("chunk_seq {chunk_seq} is past the epoch's u32 counter space; roll the epoch")]
     ChunkSeqBeyondEpoch { chunk_seq: u64 },
+    /// CIRISEdge#846 — the clear header's `chunk_seq` is not the counter the
+    /// chunk was sealed under, or its terminator flag is not the one expected
+    /// (a data chunk sealed as a terminator, or the reverse).
+    #[error("header chunk_seq {header} does not match the sealed counter {sealed} (last={last})")]
+    ChunkSeqMismatch {
+        header: u64,
+        sealed: u32,
+        last: bool,
+    },
 }
 
 /// CIRISEdge#846 — the STREAM counter for `chunk_seq`: its epoch-local
@@ -426,38 +458,80 @@ fn epoch_counter(chunk_seq: ChunkSeq) -> Result<u32, RealtimeAvError> {
     })
 }
 
-/// Derive the inner-AEAD nonce deterministically from `(stream_id,
-/// epoch, chunk_seq)`. The nonce is 12 bytes (the AES-GCM standard).
-/// Determinism lets a fresh listener join a stream mid-flight and
-/// recover plaintext for any chunk it can fetch — no per-chunk
-/// nonce delivery needed.
-///
-/// Construction: SHA-256(label || stream_id || epoch || chunk_seq)[..12]
-/// where `label = b"CIRIS-AV-INNER-V1"`. The label binds the nonce
-/// to this module's purpose so a future inner-nonce derivation for a
-/// different surface cannot collide.
-///
-/// §19 re-export debt (CIRISEdge#359 F-4): the SHA-256 construction is
-/// the §10.5.8 A/V nonce shape owned by
-/// [`ciris_verify_core::holonomic::av_chunk::inner_nonce`] (KAT-locked
-/// there). This edge-newtyped wrapper delegates to it byte-for-byte —
-/// `StreamId`/`Epoch`/`ChunkSeq` are edge-only newtypes so a plain
-/// re-export is not type-compatible.
-///
-/// verify v20.0.0 deprecated `inner_nonce`: CIRISConstitution#140 rules the
-/// inner seal is the CC 5.3.3.1 STREAM nonce (`av_inner_nonce`, which needs the
-/// epoch DEK, the epoch-local counter and `last`). That switch changes the
-/// sealed bytes and lands with the A/V spine (#805), not with a pin bump, so
-/// this keeps the v19 construction byte-for-byte until then.
-#[allow(deprecated)]
-pub fn derive_inner_nonce(stream_id: StreamId, epoch: Epoch, chunk_seq: ChunkSeq) -> [u8; 12] {
-    ciris_verify_core::holonomic::av_chunk::inner_nonce(&stream_id.0, epoch.0, chunk_seq.0)
+/// CIRISEdge#846 — the `caller_aad` an A/V chunk binds
+/// (`stream_chunk_aad_v2(caller_aad, …)`): `None`, at seal and at open
+/// (CIRISPersist#1067, P2). The chunk's position is bound by the stream id,
+/// epoch, counter and last flag; the `codec_id` / [`ChunkLayer`] block is
+/// deliberately unbound clear metadata (CC 5.3.3.2.3).
+pub const AV_CHUNK_CALLER_AAD: Option<&[u8]> = None;
+
+/// CIRISEdge#846 — the stream label the STREAM nonce and the chunk AAD bind:
+/// the lowercase hex of the 32-byte [`StreamId`]. A kept call's persist
+/// stream is NAMED by this hex, so live and stored share one id.
+#[must_use]
+pub fn stream_label(stream_id: StreamId) -> String {
+    hex::encode(stream_id.0)
+}
+
+/// CIRISEdge#846 — the ONE place edge seals an A/V chunk's inner layer:
+/// persist's stream-chunk seal, v2 (CIRISPersist#1067).
+fn seal_inner_bytes(
+    plaintext: &[u8],
+    epoch_dek: &EpochDek,
+    stream_id: StreamId,
+    epoch: Epoch,
+    chunk_seq: ChunkSeq,
+    last: bool,
+) -> Result<Vec<u8>, RealtimeAvError> {
+    let envelope = ciris_persist::federation::stream_seal::seal_stream_chunk_v2(
+        epoch_dek.as_bytes(),
+        &stream_label(stream_id),
+        epoch.0,
+        epoch_counter(chunk_seq)?,
+        last,
+        AV_CHUNK_CALLER_AAD,
+        plaintext,
+    )
+    .map_err(RealtimeAvError::InnerSeal)?;
+    Ok(envelope.to_bytes())
+}
+
+/// CIRISEdge#846 — the ONE place edge opens an A/V chunk's inner layer:
+/// decode persist's envelope, open it with `open_stream_chunk_v2` (which
+/// reads `(counter, last)` from the nonce and checks the nonce first), then
+/// require the sealed counter to be the header's `chunk_seq` and the
+/// terminator flag to be `last`.
+fn open_inner_bytes(
+    inner: &[u8],
+    epoch_dek: &EpochDek,
+    stream_id: StreamId,
+    epoch: Epoch,
+    chunk_seq: ChunkSeq,
+    last: bool,
+) -> Result<Vec<u8>, RealtimeAvError> {
+    use ciris_persist::federation::at_rest_cascade::AtRestEnvelope;
+    let envelope = AtRestEnvelope::from_bytes(inner).map_err(RealtimeAvError::InnerEnvelope)?;
+    let (plaintext, slot) = ciris_persist::federation::stream_seal::open_stream_chunk_v2(
+        epoch_dek.as_bytes(),
+        &stream_label(stream_id),
+        epoch.0,
+        AV_CHUNK_CALLER_AAD,
+        &envelope,
+    )
+    .map_err(RealtimeAvError::InnerSeal)?;
+    if u64::from(slot.counter) != chunk_seq.0 || slot.last != last {
+        return Err(RealtimeAvError::ChunkSeqMismatch {
+            header: chunk_seq.0,
+            sealed: slot.counter,
+            last: slot.last,
+        });
+    }
+    Ok(plaintext)
 }
 
 /// Derive the outer-AEAD nonce per Link from `(link_id, link_seq)`.
 /// The `link_seq` is monotonic per RNS Link and prevents replay across
-/// the transit hop. Construction follows the same shape as
-/// [`derive_inner_nonce`] with a distinct label.
+/// the transit hop. The outer seal is unchanged by CIRISEdge#846.
 ///
 /// §19 re-export debt (CIRISEdge#359 F-4): delegates to the shared
 /// §10.5.8 nonce owner
@@ -489,7 +563,8 @@ pub struct InnerSealed {
     /// CIRISEdge#128 layer descriptor — same flow-through purpose as
     /// `codec_id`.
     layer: ChunkLayer,
-    /// Inner AES-256-GCM ciphertext: `AEAD(epoch_dek, inner_nonce, plaintext)`.
+    /// The inner stream-chunk bytes (persist's envelope: magic, STREAM nonce,
+    /// ciphertext ‖ tag), CIRISEdge#846.
     inner_ciphertext: Vec<u8>,
 }
 
@@ -555,10 +630,8 @@ pub fn seal_av_inner(
     codec_id: u8,
     layer: ChunkLayer,
 ) -> Result<InnerSealed, RealtimeAvError> {
-    epoch_counter(chunk_seq)?;
-    let inner_nonce = derive_inner_nonce(stream_id, epoch, chunk_seq);
-    let inner_ciphertext = aes_gcm::encrypt(epoch_dek.as_bytes(), &inner_nonce, plaintext)
-        .map_err(RealtimeAvError::InnerAead)?;
+    let inner_ciphertext =
+        seal_inner_bytes(plaintext, epoch_dek, stream_id, epoch, chunk_seq, false)?;
     Ok(InnerSealed {
         stream_id,
         epoch,
@@ -684,9 +757,75 @@ pub fn open_av_chunk(
     let inner_sealed =
         aes_gcm::decrypt(transit_key, &outer_nonce, &sealed.double_sealed_ciphertext)
             .map_err(RealtimeAvError::OuterAead)?;
-    let inner_nonce = derive_inner_nonce(sealed.stream_id, sealed.epoch, sealed.chunk_seq);
-    aes_gcm::decrypt(epoch_dek.as_bytes(), &inner_nonce, &inner_sealed)
-        .map_err(RealtimeAvError::InnerAead)
+    open_inner_bytes(
+        &inner_sealed,
+        epoch_dek,
+        sealed.stream_id,
+        sealed.epoch,
+        sealed.chunk_seq,
+        false,
+    )
+}
+
+/// CIRISEdge#846 — seal an epoch's TERMINATOR (CC 5.3.3.1): the inner seal
+/// at counter `chunk_count` (the epoch's next index, so the terminator takes
+/// the slot after its last data chunk) with `last_flag` set, under the v2 AAD
+/// (no storage position). The publisher emits it as the epoch's final chunk;
+/// [`seal_av_outer`] carries it per link like any other chunk.
+///
+/// # Errors
+/// [`RealtimeAvError::ChunkSeqBeyondEpoch`] / [`RealtimeAvError::InnerSeal`]
+/// as [`seal_av_inner`].
+pub fn seal_av_terminator(
+    plaintext: &[u8],
+    epoch_dek: &EpochDek,
+    stream_id: StreamId,
+    epoch: Epoch,
+    chunk_count: ChunkSeq,
+) -> Result<InnerSealed, RealtimeAvError> {
+    Ok(InnerSealed {
+        stream_id,
+        epoch,
+        chunk_seq: chunk_count,
+        codec_id: CODEC_OPAQUE,
+        layer: ChunkLayer::BASE,
+        inner_ciphertext: seal_inner_bytes(
+            plaintext,
+            epoch_dek,
+            stream_id,
+            epoch,
+            chunk_count,
+            true,
+        )?,
+    })
+}
+
+/// CIRISEdge#846 — open an epoch's terminator: as [`open_av_chunk`], but the
+/// chunk must carry the terminator flag. A data chunk never opens here, and
+/// a terminator never opens through [`open_av_chunk`].
+///
+/// # Errors
+/// As [`open_av_chunk`]; [`RealtimeAvError::ChunkSeqMismatch`] for a chunk
+/// that is not its epoch's terminator.
+pub fn open_av_terminator(
+    sealed: &SealedAvChunk,
+    transit_key: &[u8; 32],
+    link_id: &[u8],
+    link_seq: u64,
+    epoch_dek: &EpochDek,
+) -> Result<Vec<u8>, RealtimeAvError> {
+    let outer_nonce = derive_outer_nonce(link_id, link_seq);
+    let inner_sealed =
+        aes_gcm::decrypt(transit_key, &outer_nonce, &sealed.double_sealed_ciphertext)
+            .map_err(RealtimeAvError::OuterAead)?;
+    open_inner_bytes(
+        &inner_sealed,
+        epoch_dek,
+        sealed.stream_id,
+        sealed.epoch,
+        sealed.chunk_seq,
+        true,
+    )
 }
 
 /// Open ONLY the per-link outer AEAD, recovering the still-E2E-sealed
@@ -979,7 +1118,7 @@ mod tests {
         )
         .expect("seal");
         let r = open_av_chunk(&sealed, &dummy_transit(), b"link", 0, &dek_bad);
-        assert!(matches!(r, Err(RealtimeAvError::InnerAead(_))));
+        assert!(matches!(r, Err(RealtimeAvError::InnerSeal(_))));
     }
 
     /// link_id replay: a chunk sealed for Link A cannot be opened on
@@ -1092,19 +1231,17 @@ mod tests {
         ));
     }
 
-    /// Inner nonce determinism — same (stream, epoch, seq) → same
-    /// nonce. This is the property that lets a fresh listener join
-    /// mid-stream and decrypt cached chunks.
+    /// CIRISEdge#846 — the stream label the seal binds is the lowercase hex
+    /// of the 32-byte stream id (a kept call's persist stream is named by it).
     #[test]
-    fn inner_nonce_is_deterministic() {
-        let n1 = derive_inner_nonce(StreamId([1; 32]), Epoch(5), ChunkSeq(99));
-        let n2 = derive_inner_nonce(StreamId([1; 32]), Epoch(5), ChunkSeq(99));
-        assert_eq!(n1, n2);
-        // And different inputs → different nonces.
-        let n3 = derive_inner_nonce(StreamId([1; 32]), Epoch(5), ChunkSeq(100));
-        assert_ne!(n1, n3);
-        let n4 = derive_inner_nonce(StreamId([2; 32]), Epoch(5), ChunkSeq(99));
-        assert_ne!(n1, n4);
+    fn stream_label_is_lowercase_hex() {
+        let mut id = [0u8; 32];
+        id[0] = 0xAB;
+        id[31] = 0x0F;
+        let label = stream_label(StreamId(id));
+        assert_eq!(label.len(), 64);
+        assert!(label.starts_with("ab") && label.ends_with("0f"));
+        assert_eq!(label, label.to_lowercase());
     }
 
     /// CIRISEdge#846 — `chunk_seq` past the epoch's `u32` counter space is
@@ -1763,5 +1900,201 @@ mod tests {
                 "UNCAPPED-everywhere plan_layered must equal plan at layer {chunk_layer:?}"
             );
         }
+    }
+}
+
+/// CIRISEdge#846 (#805 item 1) — ONE seal: the live inner seal IS persist's
+/// stream-chunk seal, v2 (CIRISConstitution#140, CIRISPersist#1067).
+#[cfg(test)]
+mod one_seal_846 {
+    use super::*;
+    use ciris_persist::federation::at_rest_cascade::AtRestEnvelope;
+    use ciris_persist::federation::stream_seal::{
+        open_stream_chunk_v2, seal_stream_chunk_v2, stream_chunk_aad_v2,
+    };
+
+    const DEK: [u8; 32] = [0x11; 32];
+    const STREAM: StreamId = StreamId([0x22; 32]);
+    const TRANSIT: [u8; 32] = [0x33; 32];
+
+    /// Known-answer vectors, computed INDEPENDENTLY of edge and persist (a
+    /// Python HKDF-SHA256 + AES-256-GCM over the CC 5.3.3.1 nonce and the
+    /// CIRISPersist#1067 v2 AAD layout, whose encoder reproduces persist's two
+    /// published AAD vectors): the stream-chunk envelope bytes
+    /// (`CRBLOB\x01\x00` ‖ STREAM nonce ‖ ciphertext ‖ tag) for DEK
+    /// `0x11×32`, stream `0x22×32` (its lowercase hex), `caller_aad = None`.
+    ///
+    /// - epoch 0, counter 0, `"ciris-av-kat-0"`;
+    /// - ROLLED: epoch 2, counter 0 (the counter restarts at the roll),
+    ///   `"ciris-av-kat-rolled"`;
+    /// - TERMINATOR: epoch 2, counter 5, last, empty plaintext.
+    const KAT_EPOCH0: &str = "4352424c4f4201003abbbb135441d000000000000a504f277b19b448731cf6cd5ff41c2d72a5bd0e67b845f59cb02b2aa4c7";
+    const KAT_ROLLED: &str = "4352424c4f420100633e52ce52e6540000000000c2ce907dfa4dea0639fb127461c7574d182746dffb930db45994d1dd7a515ff446393c";
+    const KAT_TERMINATOR: &str =
+        "4352424c4f420100633e52ce52e654000000050185fff6cb5575bdaa12b0126e1b873a58";
+
+    fn dek() -> EpochDek {
+        EpochDek::from_bytes(DEK)
+    }
+
+    fn live_inner(epoch: u64, chunk_seq: u64, plaintext: &[u8]) -> InnerSealed {
+        seal_av_inner(
+            plaintext,
+            &dek(),
+            STREAM,
+            Epoch(epoch),
+            ChunkSeq(chunk_seq),
+            CODEC_AV1_SVC,
+            ChunkLayer {
+                spatial: 1,
+                temporal: 0,
+                quality: 2,
+            },
+        )
+        .expect("live inner seal")
+    }
+
+    /// The v2 AAD edge codes against is persist's: both CIRISPersist#1067
+    /// AAD byte vectors.
+    #[test]
+    fn the_v2_aad_is_persists_published_layout() {
+        assert_eq!(
+            hex::encode(stream_chunk_aad_v2(None, "stream-test", 7, 3, false)),
+            "63697269732d706572736973743a73747265616d2d6368756e6b3a76320000000000000000000000000000000b73747265616d2d7465737400000000000000070000000300"
+        );
+        assert_eq!(
+            hex::encode(stream_chunk_aad_v2(Some(b"ctx"), "stream-test", 7, u32::MAX, true)),
+            "63697269732d706572736973743a73747265616d2d6368756e6b3a76320000000000000003637478000000000000000b73747265616d2d746573740000000000000007ffffffff01"
+        );
+    }
+
+    /// The live path's inner bytes are the pinned stream-chunk bytes, in
+    /// epoch 0 AND past a roll (counter epoch-local), and the terminator's.
+    #[test]
+    fn the_live_seal_is_the_pinned_stream_chunk() {
+        assert_eq!(
+            hex::encode(live_inner(0, 0, b"ciris-av-kat-0").inner_ciphertext()),
+            KAT_EPOCH0
+        );
+        assert_eq!(
+            hex::encode(live_inner(2, 0, b"ciris-av-kat-rolled").inner_ciphertext()),
+            KAT_ROLLED,
+            "past a roll the counter is epoch-local: chunk 0 of epoch 2"
+        );
+        let term =
+            seal_av_terminator(b"", &dek(), STREAM, Epoch(2), ChunkSeq(5)).expect("terminator");
+        assert_eq!(hex::encode(term.inner_ciphertext()), KAT_TERMINATOR);
+    }
+
+    /// (a) A chunk sealed by the live path (publisher → wire → relay hop)
+    /// opens through persist's `open_stream_chunk_v2`, the stored-chunk open.
+    #[test]
+    fn a_live_chunk_opens_through_persists_stream_chunk_open() {
+        let wire = seal_av_outer(&live_inner(2, 0, b"live frame"), &TRANSIT, b"link", 9)
+            .expect("outer")
+            .to_bytes();
+        let hop = open_av_outer(
+            &SealedAvChunk::from_bytes(&wire).expect("wire"),
+            &TRANSIT,
+            b"link",
+            9,
+        )
+        .expect("hop");
+        let envelope = AtRestEnvelope::from_bytes(hop.inner_ciphertext()).expect("envelope");
+        let (plaintext, slot) =
+            open_stream_chunk_v2(&DEK, &stream_label(STREAM), 2, None, &envelope)
+                .expect("persist open");
+        assert_eq!(plaintext, b"live frame");
+        assert_eq!((slot.counter, slot.last), (0, false));
+    }
+
+    /// (b) A chunk sealed by persist's `seal_stream_chunk_v2` is byte-identical
+    /// to the live seal of the same chunk, and opens through `open_av_chunk`.
+    #[test]
+    fn a_stored_chunk_opens_through_open_av_chunk_byte_identical() {
+        let stored = seal_stream_chunk_v2(
+            &DEK,
+            &stream_label(STREAM),
+            2,
+            0,
+            false,
+            None,
+            b"stored frame",
+        )
+        .expect("persist seal")
+        .to_bytes();
+        assert_eq!(stored, live_inner(2, 0, b"stored frame").inner_ciphertext());
+        let inner = inner_sealed_from_parts(
+            STREAM,
+            Epoch(2),
+            ChunkSeq(0),
+            CODEC_OPAQUE,
+            ChunkLayer::BASE,
+            stored,
+        );
+        let sealed = seal_av_outer(&inner, &TRANSIT, b"link", 1).expect("outer");
+        let opened = open_av_chunk(&sealed, &TRANSIT, b"link", 1, &dek()).expect("open_av_chunk");
+        assert_eq!(opened, b"stored frame");
+    }
+
+    /// The header's clear `chunk_seq` is bound: a header naming another
+    /// counter than the seal's is refused.
+    #[test]
+    fn a_header_that_lies_about_the_counter_is_refused() {
+        let mut sealed = seal_av_outer(&live_inner(2, 3, b"x"), &TRANSIT, b"l", 0).expect("outer");
+        sealed.chunk_seq = ChunkSeq(4);
+        assert!(matches!(
+            open_av_chunk(&sealed, &TRANSIT, b"l", 0, &dek()),
+            Err(RealtimeAvError::ChunkSeqMismatch {
+                header: 4,
+                sealed: 3,
+                last: false
+            })
+        ));
+        sealed.chunk_seq = ChunkSeq(3);
+        assert_eq!(
+            open_av_chunk(&sealed, &TRANSIT, b"l", 0, &dek()).expect("open"),
+            b"x"
+        );
+    }
+
+    /// The terminator opens ONLY as a terminator, and a data chunk never
+    /// opens as one: the last flag is part of what is bound.
+    #[test]
+    fn the_terminator_opens_only_with_last_set() {
+        let term = seal_av_outer(
+            &seal_av_terminator(b"", &dek(), STREAM, Epoch(2), ChunkSeq(5)).expect("terminator"),
+            &TRANSIT,
+            b"l",
+            7,
+        )
+        .expect("outer");
+        assert_eq!(
+            open_av_terminator(&term, &TRANSIT, b"l", 7, &dek()).expect("terminator opens"),
+            b""
+        );
+        assert!(matches!(
+            open_av_chunk(&term, &TRANSIT, b"l", 7, &dek()),
+            Err(RealtimeAvError::ChunkSeqMismatch { last: true, .. })
+        ));
+        let data = seal_av_outer(&live_inner(2, 5, b"d"), &TRANSIT, b"l", 8).expect("outer");
+        assert!(matches!(
+            open_av_terminator(&data, &TRANSIT, b"l", 8, &dek()),
+            Err(RealtimeAvError::ChunkSeqMismatch { last: false, .. })
+        ));
+    }
+
+    /// The codec/layer block stays clear metadata: rewriting it in transit
+    /// does not touch the seal (CC 5.3.3.2.3).
+    #[test]
+    fn codec_and_layer_stay_unbound_clear_metadata() {
+        let mut sealed =
+            seal_av_outer(&live_inner(0, 1, b"svc"), &TRANSIT, b"l", 2).expect("outer");
+        sealed.codec_id = CODEC_OPAQUE;
+        sealed.layer = ChunkLayer::BASE;
+        assert_eq!(
+            open_av_chunk(&sealed, &TRANSIT, b"l", 2, &dek()).expect("open"),
+            b"svc"
+        );
     }
 }
