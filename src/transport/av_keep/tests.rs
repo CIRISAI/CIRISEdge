@@ -94,17 +94,18 @@ async fn publisher(
 }
 
 /// **Kept: every epoch registers the publisher's own per-epoch DEK** —
-/// epoch 0 at create, then each rekey — under the stream's persist id.
+/// the created epoch, then each rekey — under the stream's persist id.
 /// Fails with the register skipped on any rekey path.
 #[tokio::test]
 async fn a_kept_stream_registers_every_epochs_dek() {
     let (mut p, created) = publisher(AvKeep::Kept, Recording::default()).await;
-    assert_eq!(created, KeepOutcome::Registered { epoch: 0 });
+    let e0 = p.epoch().0;
+    assert_eq!(created, KeepOutcome::Registered { epoch: e0 });
     let (_, left) = p
         .advance_epoch(RosterDelta::Leave("carol".into()))
         .await
         .expect("rekey");
-    assert_eq!(left, KeepOutcome::Registered { epoch: 1 });
+    assert_eq!(left, KeepOutcome::Registered { epoch: e0 + 1 });
     let calls = p.registrar.calls();
     let stream = persist_stream_id(StreamId([0x47; 32]));
     assert_eq!(
@@ -112,7 +113,7 @@ async fn a_kept_stream_registers_every_epochs_dek() {
             .iter()
             .map(|(s, e, _)| (s.clone(), *e))
             .collect::<Vec<_>>(),
-        vec![(stream.clone(), 0), (stream, 1)]
+        vec![(stream.clone(), e0), (stream, e0 + 1)]
     );
     assert_eq!(
         calls[1].2,
@@ -120,7 +121,7 @@ async fn a_kept_stream_registers_every_epochs_dek() {
         "the registered DEK is the publisher's own, no second key"
     );
     assert_ne!(calls[0].2, calls[1].2, "each epoch has its own DEK");
-    assert_eq!(p.registered_epochs(), vec![0, 1]);
+    assert_eq!(p.registered_epochs(), vec![e0, e0 + 1]);
     assert!(p.is_keeping());
 }
 
@@ -146,7 +147,7 @@ async fn an_unkept_stream_never_calls_the_door() {
 
 /// **`Exists`: Ok only as a local retry.** This publisher registered epoch
 /// 0; asked again (a retry after a crash), persist's Exists is Ok. A FRESH
-/// publisher meeting Exists at its epoch 0 cannot know the stored DEK is its
+/// publisher meeting Exists at its first epoch cannot know the stored DEK is its
 /// per-epoch DEK: refused, and nothing later is registered.
 #[tokio::test]
 async fn exists_is_ok_only_for_an_epoch_this_publisher_registered() {
@@ -155,10 +156,11 @@ async fn exists_is_ok_only_for_an_epoch_this_publisher_registered() {
         Recording::scripted(vec![Ok(()), Err(exists(0))]),
     )
     .await;
-    assert_eq!(created, KeepOutcome::Registered { epoch: 0 });
+    let e0 = p.epoch().0;
+    assert_eq!(created, KeepOutcome::Registered { epoch: e0 });
     assert_eq!(
         p.register_current().await,
-        KeepOutcome::AlreadyRegisteredHere { epoch: 0 },
+        KeepOutcome::AlreadyRegisteredHere { epoch: e0 },
         "a same-instance retry"
     );
     assert!(p.is_keeping());
@@ -169,7 +171,7 @@ async fn exists_is_ok_only_for_an_epoch_this_publisher_registered() {
         panic!("a fresh publisher at a registered epoch is refused: {outcome:?}");
     };
     assert_eq!(refused.kind, "blob_stream_epoch_dek_exists");
-    assert_eq!(refused.epoch, 0);
+    assert_eq!(refused.epoch, fresh.epoch().0);
     assert!(!fresh.is_keeping());
     let (_, later) = fresh
         .advance_epoch(RosterDelta::Leave("carol".into()))
@@ -202,16 +204,21 @@ async fn a_refusal_degrades_to_unkept_and_reaches_the_host() {
     )
     .await
     .expect("create");
-    assert_eq!(created, KeepOutcome::Registered { epoch: 0 });
+    let e0 = p.epoch().0;
+    assert_eq!(created, KeepOutcome::Registered { epoch: e0 });
     let (_, refused) = p
         .advance_epoch(RosterDelta::Leave("carol".into()))
         .await
         .expect("the call stays live");
     let KeepOutcome::Refused(r) = refused else {
-        panic!("persist refused epoch 1: {refused:?}");
+        panic!("persist refused the rekeyed epoch: {refused:?}");
     };
-    assert_eq!((r.kind, r.epoch), ("blob_stream_not_authored", 1));
-    assert_eq!(p.registered_epochs(), vec![0], "epoch 0 stays kept");
+    assert_eq!((r.kind, r.epoch), ("blob_stream_not_authored", e0 + 1));
+    assert_eq!(
+        p.registered_epochs(),
+        vec![e0],
+        "the first epoch stays kept"
+    );
     assert_eq!(p.refused(), Some(&r));
     let event = rx.try_recv().expect("the host hears the refusal");
     assert!(
@@ -226,24 +233,25 @@ async fn a_refusal_degrades_to_unkept_and_reaches_the_host() {
 async fn keep_switched_on_mid_stream_registers_the_current_epoch_and_later() {
     let (mut p, created) = publisher(AvKeep::Unkept, Recording::default()).await;
     assert_eq!(created, KeepOutcome::NotKept);
+    let e0 = p.epoch().0;
     p.advance_epoch(RosterDelta::Leave("carol".into()))
         .await
-        .expect("rekey to epoch 1");
+        .expect("rekey");
     assert_eq!(
         p.set_keep(AvKeep::Kept).await,
-        KeepOutcome::Registered { epoch: 1 },
+        KeepOutcome::Registered { epoch: e0 + 1 },
         "the current epoch at once"
     );
     let (_, later) = p
         .advance_epoch(RosterDelta::Leave("bob".into()))
         .await
-        .expect("rekey to epoch 2");
-    assert_eq!(later, KeepOutcome::Registered { epoch: 2 });
+        .expect("rekey again");
+    assert_eq!(later, KeepOutcome::Registered { epoch: e0 + 2 });
     let epochs: Vec<u64> = p.registrar.calls().iter().map(|(_, e, _)| *e).collect();
     assert_eq!(
         epochs,
-        vec![1, 2],
-        "epoch 0, before the switch, never registered"
+        vec![e0 + 1, e0 + 2],
+        "the epoch before the switch never registered"
     );
 }
 
@@ -252,14 +260,19 @@ async fn keep_switched_on_mid_stream_registers_the_current_epoch_and_later() {
 #[tokio::test]
 async fn keep_switched_off_mid_stream_stops_at_the_next_epoch() {
     let (mut p, created) = publisher(AvKeep::Kept, Recording::default()).await;
-    assert_eq!(created, KeepOutcome::Registered { epoch: 0 });
+    let e0 = p.epoch().0;
+    assert_eq!(created, KeepOutcome::Registered { epoch: e0 });
     assert_eq!(p.set_keep(AvKeep::Unkept).await, KeepOutcome::NotKept);
     let (_, later) = p
         .advance_epoch(RosterDelta::Leave("carol".into()))
         .await
-        .expect("rekey to epoch 1");
+        .expect("rekey");
     assert_eq!(later, KeepOutcome::NotKept, "no later epoch is registered");
-    assert_eq!(p.registered_epochs(), vec![0], "epoch 0 stays registered");
+    assert_eq!(
+        p.registered_epochs(),
+        vec![e0],
+        "the first epoch stays registered"
+    );
     assert_eq!(
         p.registrar.calls().len(),
         1,

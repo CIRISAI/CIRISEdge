@@ -17,8 +17,9 @@
 //! leaves no durable wrap that could later open it.
 //!
 //! [`KeptAvPublisher`] owns the stream's [`AvPublisher`] and is the only way
-//! to rekey it, so no rekey path can skip the registration: `create` (epoch
-//! 0), [`KeptAvPublisher::admit_joiner`] and [`KeptAvPublisher::advance_epoch`]
+//! to rekey it, so no rekey path can skip the registration: `create` (the
+//! group's first epoch), [`KeptAvPublisher::admit_joiner`] and
+//! [`KeptAvPublisher::advance_epoch`]
 //! each register the new epoch when kept, and never when unkept. Only the
 //! stream's WRITER registers (persist refuses another writer
 //! `StreamNotAuthored`); subscribers and relays never hold a registrar.
@@ -183,10 +184,13 @@ impl StreamDekRegistrar for ciris_persist::Engine {
     }
 }
 
-/// The persist stream id of a live stream: the hex of its [`StreamId`].
+/// The persist stream id of a live stream: `av-` and the hex of its
+/// [`StreamId`]. Never the bare 64-hex: persist reserves a SHA-256-shaped
+/// stream name for the one-leaf log of the inline blob it names
+/// (CIRISPersist#953), and its chunk door refuses one.
 #[must_use]
 pub fn persist_stream_id(stream_id: StreamId) -> String {
-    hex::encode(stream_id.0)
+    format!("av-{}", hex::encode(stream_id.0))
 }
 
 /// **A live stream's publisher that keeps what it is told to keep.** See
