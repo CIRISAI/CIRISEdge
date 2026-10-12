@@ -188,6 +188,12 @@ impl StreamDekRegistrar for ciris_persist::Engine {
 /// [`StreamId`]. Never the bare 64-hex: persist reserves a SHA-256-shaped
 /// stream name for the one-leaf log of the inline blob it names
 /// (CIRISPersist#953), and its chunk door refuses one.
+///
+/// This MUST be the one stream label everywhere: CC 5.3.3.1's nonce prefix
+/// and the rc8 per-stream DEK both bind `stream_id_utf8`, so the persist
+/// stream, the seal and the DEK info cannot spell it differently.
+/// TODO(805-5-call-key): delegate to `realtime_av::stream_label` (which
+/// returns `av-{hex}`) once that branch merges, and drop this spelling.
 #[must_use]
 pub fn persist_stream_id(stream_id: StreamId) -> String {
     format!("av-{}", hex::encode(stream_id.0))
