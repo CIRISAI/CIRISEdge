@@ -4756,6 +4756,17 @@ impl FederationDirectoryReplicationBridge {
                             self.park_on_held_signer(kind, hash, &signer, source_peer)
                                 .await;
                         }
+                        // The read FAILED, on a refusal persist typed
+                        // (`AttesterKeyUnknown` names the key). The name is
+                        // enough to index on: park it on that key with the
+                        // short window, so a store error does not cost the
+                        // row its release when the key lands. An untyped
+                        // refusal's signer is only the bytes' guess, so a
+                        // failed read still parks nothing there.
+                        Err(e) if outcome.awaits_signer().is_some() => {
+                            self.park_on_unread_key(kind, hash, &signer, source_peer, &e)
+                                .await;
+                        }
                         _ => {}
                     }
                 }
@@ -4793,6 +4804,42 @@ impl FederationDirectoryReplicationBridge {
              until it lands, quiet meanwhile (CIRISEdge#679)"
         );
         self.log_park(kind, signer, true).await;
+    }
+
+    /// Index a row persist refused for an absent key it NAMED
+    /// (`AttesterKeyUnknown`), when this node's own read of that key FAILED.
+    /// See [`RefusalBackoff::index_unread_key_at`]: the short window first,
+    /// indexed on the named key so its landing releases the row.
+    async fn park_on_unread_key(
+        &self,
+        kind: EnvelopeKind,
+        hash: [u8; 32],
+        signer: &str,
+        source_peer: Option<&str>,
+        error: &ciris_persist::federation::Error,
+    ) {
+        let evictions = self.refusal_backoff.park_evictions();
+        let Some(window) = self.refusal_backoff.index_unread_key_at(
+            kind,
+            hash,
+            signer,
+            source_peer,
+            Instant::now(),
+        ) else {
+            return;
+        };
+        self.book_park(kind);
+        self.note_park_evictions(evictions);
+        tracing::debug!(
+            kind = ?kind,
+            envelope_hash = %hex::encode(&hash[..8]),
+            signer = %signer,
+            error = %error,
+            backoff_secs = window.as_secs(),
+            "refused for an absent key persist named, and this node could not read that \
+             key to confirm it — indexed on it anyway, short window first; its landing \
+             releases the row"
+        );
     }
 
     /// CIRISEdge#858 (generalising #776) — index a refused row on its HELD

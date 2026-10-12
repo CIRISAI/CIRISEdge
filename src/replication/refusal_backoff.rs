@@ -630,6 +630,47 @@ impl RefusalBackoff {
         from_peer: Option<&str>,
         now: Instant,
     ) -> Option<Duration> {
+        self.index_escalating_at(kind, envelope_hash, signer, from_peer, now)
+    }
+
+    /// Index an already-booked refusal on the key persist NAMED as absent
+    /// (`AttesterKeyUnknown`) when this node could not READ that key to
+    /// confirm it: the store errored. The refusal already says which key the
+    /// row waits for, so a failed read must not cost the row its release
+    /// (before this it rode the transient ladder unindexed, escalated after
+    /// three capped windows, and a key that landed later waited up to
+    /// `TERMINAL_CAP`).
+    ///
+    /// The schedule is [`Self::index_held_signer_at`]'s: the first refusal
+    /// keeps its TRANSIENT window, so a passing store error is re-checked in
+    /// seconds rather than at `TERMINAL_BASE`; a second refusal moves to the
+    /// terminal schedule (by then the re-check has either read the key as
+    /// absent, which parks it the ordinary way, or failed again). Indexed
+    /// throughout, so the key's admit through the choke, or the host's
+    /// [`Self::release_signer`], frees it at once. Bounded by `max_parked`,
+    /// evicting the oldest park as every park does. `None` when no refusal is
+    /// booked for the row.
+    pub fn index_unread_key_at(
+        &self,
+        kind: EnvelopeKind,
+        envelope_hash: [u8; 32],
+        signer: &str,
+        from_peer: Option<&str>,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.index_escalating_at(kind, envelope_hash, signer, from_peer, now)
+    }
+
+    /// The shared schedule of the two indexes above: first refusal keeps its
+    /// window, attempt 2 onward is terminal, indexed and parked throughout.
+    fn index_escalating_at(
+        &self,
+        kind: EnvelopeKind,
+        envelope_hash: [u8; 32],
+        signer: &str,
+        from_peer: Option<&str>,
+        now: Instant,
+    ) -> Option<Duration> {
         let key = (kind, envelope_hash);
         let mut st = self.lock();
         let entry = st.entries.get_mut(&key)?;

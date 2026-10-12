@@ -542,3 +542,105 @@ async fn a_never_bound_signer_settles_on_the_terminal_schedule_after_two_offers(
         "still indexed: a binding releases it"
     );
 }
+
+/// (8) A typed `AttesterKeyUnknown` whose follow-up READ of the named key
+/// fails (the store errored) is still indexed on that key, on the short
+/// window: the key's landing releases the row at once. Before, the failed
+/// read parked nothing, the row escalated unindexed, and a key that landed
+/// later waited out the terminal window (up to `TERMINAL_CAP`, 6 h).
+///
+/// The bridge reads through persist's `FaultInjectingDirectory` with
+/// `lookup_public_key` erroring; the doors themselves run on the real
+/// sqlite backend, so persist's own refusal is the real one. Both release
+/// paths are witnessed: the host's hook (a local write) and the key's admit
+/// through the replication choke (the production path).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_key_read_still_indexes_the_row_on_the_named_key() {
+    use crate::replication::refusal_backoff::TRANSIENT_BASE;
+    use ciris_persist::federation::directory_double::FaultInjectingDirectory;
+    let k = Ident::mint("person-k-fix7h", "user", 0xc1).await;
+    let n = Ident::mint("node-n-fix7h", "node", 0xc2).await;
+    let n2 = Ident::mint("node-n2-fix7h", "node", 0xc3).await;
+    let f = substrate().await;
+    hold(&f, &n).await;
+    hold(&f, &n2).await;
+    let faulty = FaultInjectingDirectory::new(Arc::clone(&f) as Arc<dyn FederationDirectory>)
+        .erroring("lookup_public_key");
+    let b = Arc::new(FederationDirectoryReplicationBridge::with_config(
+        Arc::new(faulty) as Arc<dyn FederationDirectory>,
+        Arc::new(Vec::new),
+        BridgeConfig::default(),
+    ));
+
+    // K's binding of N while K is absent: persist names K.
+    let (att, _) = binding(&k, &n).await;
+    let row = wire(att);
+    let h = sha(&row);
+    let refused = b
+        .apply_envelope_bytes(EnvelopeKind::Attestation, &row, Some(PEER))
+        .await;
+    assert_eq!(refused.awaits_signer(), Some(k.key_id()), "{refused:?}");
+    let backoff = b.refusal_backoff_for_test();
+    assert_eq!(
+        backoff.parked_on(k.key_id()),
+        1,
+        "the named key is enough to index on, even when its read failed"
+    );
+    assert!(
+        !backoff.suppressed_at(
+            EnvelopeKind::Attestation,
+            &h,
+            Instant::now() + TRANSIENT_BASE + Duration::from_secs(5)
+        ),
+        "a store error keeps the SHORT window, not the terminal base"
+    );
+
+    // Leg 1 — K lands by a LOCAL write (the host's release hook).
+    assert_eq!(
+        b.release_signer(k.key_id()),
+        1,
+        "K's landing releases the row"
+    );
+    assert!(
+        !b.retry_suppressed(EnvelopeKind::Attestation, &h),
+        "and it is re-asked at once"
+    );
+
+    // Leg 2 — the production path: a second row parked the same way, and K's
+    // Key admitted through the replication CHOKE releases it. The Key apply
+    // never reads `lookup_public_key` through the bridge's directory (persist's
+    // door reads its own store), so the standing fault does not touch it.
+    let (att2, _) = binding(&k, &n2).await;
+    let row2 = wire(att2);
+    let h2 = sha(&row2);
+    let refused2 = b
+        .apply_envelope_bytes(EnvelopeKind::Attestation, &row2, Some(PEER))
+        .await;
+    assert_eq!(refused2.awaits_signer(), Some(k.key_id()), "{refused2:?}");
+    assert_eq!(
+        backoff.parked_on(k.key_id()),
+        1,
+        "indexed on K despite the failed read"
+    );
+    let releases = b.signer_releases();
+    let key = b
+        .apply_envelope_bytes(EnvelopeKind::Key, &k.signed_key_bytes(), Some(PEER))
+        .await;
+    assert!(
+        key.is_admitted(),
+        "K's Key admits through the choke: {key:?}"
+    );
+    assert_eq!(
+        b.signer_releases(),
+        releases + 1,
+        "K's admit through the choke releases the row parked on it"
+    );
+    assert!(
+        !b.retry_suppressed(EnvelopeKind::Attestation, &h2),
+        "re-asked at once"
+    );
+    let again = b
+        .apply_envelope_bytes(EnvelopeKind::Attestation, &row2, Some(PEER))
+        .await;
+    assert!(again.is_admitted(), "the re-offered row admits: {again:?}");
+}
