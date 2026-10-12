@@ -465,12 +465,15 @@ fn epoch_counter(chunk_seq: ChunkSeq) -> Result<u32, RealtimeAvError> {
 /// deliberately unbound clear metadata (CC 5.3.3.2.3).
 pub const AV_CHUNK_CALLER_AAD: Option<&[u8]> = None;
 
-/// CIRISEdge#846 — the stream label the STREAM nonce and the chunk AAD bind:
-/// the lowercase hex of the 32-byte [`StreamId`]. A kept call's persist
-/// stream is NAMED by this hex, so live and stored share one id.
+/// CIRISEdge#846 — THE spelling of a stream's id as a string, which the STREAM
+/// nonce, the chunk AAD, the persist stream id and the per-stream DEK's info
+/// (CC 5.1 rc8) all bind: `av-` + the lowercase hex of the 32-byte
+/// [`StreamId`]. A kept call's persist stream is NAMED by it, so live and
+/// stored share one id. Not the bare hex: persist's chunk door refuses a bare
+/// 64-hex stream id, reserved for an inline blob's one-leaf log (#953).
 #[must_use]
 pub fn stream_label(stream_id: StreamId) -> String {
-    hex::encode(stream_id.0)
+    format!("av-{}", hex::encode(stream_id.0))
 }
 
 /// CIRISEdge#846 — the ONE place edge seals an A/V chunk's inner layer:
@@ -1231,16 +1234,17 @@ mod tests {
         ));
     }
 
-    /// CIRISEdge#846 — the stream label the seal binds is the lowercase hex
-    /// of the 32-byte stream id (a kept call's persist stream is named by it).
+    /// CIRISEdge#846 — the stream label the seal binds is `av-` + the
+    /// lowercase hex of the 32-byte stream id (a kept call's persist stream is
+    /// named by it; persist refuses the bare hex, #953).
     #[test]
-    fn stream_label_is_lowercase_hex() {
+    fn stream_label_is_av_prefixed_lowercase_hex() {
         let mut id = [0u8; 32];
         id[0] = 0xAB;
         id[31] = 0x0F;
         let label = stream_label(StreamId(id));
-        assert_eq!(label.len(), 64);
-        assert!(label.starts_with("ab") && label.ends_with("0f"));
+        assert_eq!(label.len(), 67);
+        assert!(label.starts_with("av-ab") && label.ends_with("0f"));
         assert_eq!(label, label.to_lowercase());
     }
 
@@ -1922,16 +1926,17 @@ mod one_seal_846 {
     /// CIRISPersist#1067 v2 AAD layout, whose encoder reproduces persist's two
     /// published AAD vectors): the stream-chunk envelope bytes
     /// (`CRBLOB\x01\x00` ‖ STREAM nonce ‖ ciphertext ‖ tag) for DEK
-    /// `0x11×32`, stream `0x22×32` (its lowercase hex), `caller_aad = None`.
+    /// `0x11×32`, stream `0x22×32` (its label, `av-` + lowercase hex),
+    /// `caller_aad = None`.
     ///
     /// - epoch 0, counter 0, `"ciris-av-kat-0"`;
     /// - ROLLED: epoch 2, counter 0 (the counter restarts at the roll),
     ///   `"ciris-av-kat-rolled"`;
     /// - TERMINATOR: epoch 2, counter 5, last, empty plaintext.
-    const KAT_EPOCH0: &str = "4352424c4f4201003abbbb135441d000000000000a504f277b19b448731cf6cd5ff41c2d72a5bd0e67b845f59cb02b2aa4c7";
-    const KAT_ROLLED: &str = "4352424c4f420100633e52ce52e6540000000000c2ce907dfa4dea0639fb127461c7574d182746dffb930db45994d1dd7a515ff446393c";
+    const KAT_EPOCH0: &str = "4352424c4f42010068f4cbd3035d10000000000082adf5ae3d11fc0c49a5a8af16ce1be5c24e3149ed74ae8f33fbb99e50c8";
+    const KAT_ROLLED: &str = "4352424c4f420100493d258cec36280000000000a468d31b581d2f349344d589794095f5a3d03924e781327a133ea6a79cec7ee359d02f";
     const KAT_TERMINATOR: &str =
-        "4352424c4f420100633e52ce52e654000000050185fff6cb5575bdaa12b0126e1b873a58";
+        "4352424c4f420100493d258cec3628000000050199ac084a95b757e0f552cc452dfaee41";
 
     fn dek() -> EpochDek {
         EpochDek::from_bytes(DEK)
