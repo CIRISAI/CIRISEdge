@@ -247,6 +247,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.0
       - uses: ./.github/actions/ciriscache
         id: cachekey
+        with:
+          plat: linux-x86_64  # ubuntu-latest; without it the key read `ciris-substrate-v1--release-…` and never hit
       - uses: Swatinem/rust-cache@v2
         with:
           key: network-gauntlet
@@ -349,6 +351,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.0
       - uses: ./.github/actions/ciriscache
         id: cachekey
+        with:
+          plat: linux-x86_64  # ubuntu-latest; without it the key read `ciris-substrate-v1--release-…` and never hit
       - uses: Swatinem/rust-cache@v2
         with:
           key: test-anchor-lane
