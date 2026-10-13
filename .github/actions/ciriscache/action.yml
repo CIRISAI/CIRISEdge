@@ -95,3 +95,35 @@ runs:
       continue-on-error: true
       with:
         key: ${{ steps.cachekey.outputs.key }}
+    # CIRISAI/CIRISCache#5 (ported from CIRISPersist #1075) — a restored
+    # target/ is made self-consistent at the cargo UNIT level before anything
+    # builds on it. The save's LRU prune deletes single FILES by age, so it can
+    # drop a build-script run's output (persist's v55.0.0 tag Windows wheel job:
+    # libsqlite3-sys `out/bindgen.rs`) while keeping the unit's fingerprint;
+    # cargo then trusts the run and `include!`s a file that is not there. A
+    # build-script unit whose `out.manifest` (written by the seal before each
+    # save) names an absent file is removed whole, with its fingerprint, so
+    # cargo reruns it.
+    #
+    # `--strict`, ONCE, after all three layers: every manifest-less unit is
+    # removed too. The script's bounded fallback (keep a manifest-less unit
+    # far above the prune cutoff) assumes ONE restored blob. Repairing after
+    # each layer does not give each layer its own cutoff: the cutoff is the
+    # oldest mtime under the WHOLE target/, so after the persist restore it is
+    # still the verify layer's oldest file, and a half-pruned persist unit can
+    # sit above it and be kept. Once-strict is sound under overlay: a unit
+    # with a manifest is checked against the files of every layer that wrote
+    # into it (an overlay only adds files), and the last layer's manifest is
+    # the one checked; a unit with none goes. Cost: one rebuild of the build
+    # scripts until the saves carry manifests. NOT continue-on-error: a
+    # target/ that cannot be checked must not be built on.
+    - name: Repair restored build-script units (CIRISCache#5)
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        for py in python3 python; do
+          if "$py" -c 'import sys' 2>/dev/null; then
+            exec "$py" .github/scripts/ci_cache_units.py repair target --strict
+          fi
+        done
+        echo '::error::no python to repair the restored target/'; exit 1

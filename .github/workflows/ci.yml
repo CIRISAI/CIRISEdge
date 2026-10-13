@@ -680,6 +680,14 @@ jobs:
           name: ciris-edge-android-${{ matrix.abi }}-${{ matrix.variant }}
           path: dist/${{ matrix.abi }}/
       # CIRISEdge#229 — save edge-self-warm on main, per-ABI.
+      - name: seal build-script units before the CIRISCache save (CIRISCache#5)
+        # Each unit's out.manifest, and its out/ files touched to now so the
+        # LRU prune drops them last; the ciriscache action's repair reads the
+        # manifests on restore. An optimisation: never fails the build.
+        continue-on-error: true
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: for py in python3 python; do "$py" -c 'import sys' 2>/dev/null && exec "$py" .github/scripts/ci_cache_units.py seal target; done; echo '::warning::no python for the unit seal'
       - id: cache-save-android
         uses: CIRISAI/CIRISCache/save@v1.1
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
@@ -1230,6 +1238,14 @@ jobs:
       # because the attempts had warmed nothing. `continue-on-error` rather
       # than deletion so the lane still reports the write attempt without
       # gating a release on it; re-enable when the save is resource-bounded.
+      - name: seal build-script units before the CIRISCache save (CIRISCache#5)
+        # Each unit's out.manifest, and its out/ files touched to now so the
+        # LRU prune drops them last; the ciriscache action's repair reads the
+        # manifests on restore. An optimisation: never fails the build.
+        continue-on-error: true
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: for py in python3 python; do "$py" -c 'import sys' 2>/dev/null && exec "$py" .github/scripts/ci_cache_units.py seal target; done; echo '::warning::no python for the unit seal'
       - id: cache-save-ios
         uses: CIRISAI/CIRISCache/save@v1.1
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
@@ -1576,6 +1592,11 @@ jobs:
         run: python -m pip install --quiet "packaging>=23"
       - name: check skew
         run: python3 .github/scripts/check_cargo_pyproject_skew.py
+      # CIRISCache#5 — the unit seal and the restore repair: a pruned
+      # build-script unit and a manifest-less one are removed with their
+      # fingerprints, a consistent one is kept (fixture target/, no cargo).
+      - name: cache unit witnesses
+        run: python3 .github/scripts/ci_cache_units.py --self-test
 
   pyo3-wheel:
     name: maturin abi3-py310 wheel (${{ matrix.label }})
@@ -1958,6 +1979,14 @@ jobs:
       # the `linux-x86_64-test` `pyo3-full` lane (debug profile + all
       # feature combos + incremental → ~7.5 GB blob). Moved here so
       # consumers get a release blob like every other PLAT.
+      - name: seal build-script units before the CIRISCache save (CIRISCache#5)
+        # Each unit's out.manifest, and its out/ files touched to now so the
+        # LRU prune drops them last; the ciriscache action's repair reads the
+        # manifests on restore. An optimisation: never fails the build.
+        continue-on-error: true
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: for py in python3 python; do "$py" -c 'import sys' 2>/dev/null && exec "$py" .github/scripts/ci_cache_units.py seal target; done; echo '::warning::no python for the unit seal'
       - id: cache-save-wheel
         uses: CIRISAI/CIRISCache/save@v1.1
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
