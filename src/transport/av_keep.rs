@@ -85,6 +85,14 @@ use super::realtime_av_session::{EpochRekeyArtifacts, RosterDelta};
 /// The `resource_kind` of the host event a refused registration emits.
 pub const AV_KEEP_REFUSED_EVENT: &str = "av_keep_refused";
 
+/// The [`KeepRefused::kind`] of a kept stream refused because keeping is
+/// DEFERRED: the AV cut ships live (unkept) calls on persist v55.0.0, and kept
+/// streams wait on CIRISPersist#1067 (the v2 stream-chunk AAD, #846 part 2,
+/// item 3). Every way a stream can ask to be kept refuses by this name, before
+/// any `register_stream_epoch_dek` call, and the stream is never quietly
+/// treated as unkept. Grep for CIRISPersist#1067 when the deferral lifts.
+pub const KEEP_REFUSED_DEFERRED_1067: &str = "keep_deferred_cirispersist_1067";
+
 /// Whether a live stream is kept (CC 5.1, rc8): `history_on_join:
 /// full`. Default [`Self::Unkept`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -293,6 +301,12 @@ impl<R: StreamDekRegistrar> KeptAvPublisher<R> {
     /// [`KeepOutcome::NotKept`].
     pub async fn set_keep(&mut self, keep: AvKeep) -> KeepOutcome {
         let was = self.keep;
+        // CIRISPersist#1067 — turning keep ON is refused by name while kept
+        // streams are deferred, and the stream STAYS unkept. Turning it off is
+        // fine.
+        if (was, keep) == (AvKeep::Unkept, AvKeep::Kept) {
+            return self.refuse_deferred();
+        }
         self.keep = keep;
         tracing::info!(
             stream_id = %persist_stream_id(self.inner.stream_id()),
@@ -312,6 +326,13 @@ impl<R: StreamDekRegistrar> KeptAvPublisher<R> {
     /// this publisher registered is Ok.
     pub async fn register_current(&mut self) -> KeepOutcome {
         let epoch = self.inner.epoch().0;
+        // CIRISPersist#1067 — kept streams are deferred: a Kept stream (from
+        // `create`, `admit_joiner` or `advance_epoch`, which all land here) is
+        // refused by name BEFORE the register door, never downgraded to
+        // NotKept.
+        if self.keep == AvKeep::Kept {
+            return self.refuse_deferred();
+        }
         if self.keep == AvKeep::Unkept || self.refused.is_some() {
             return KeepOutcome::NotKept;
         }
@@ -354,6 +375,25 @@ impl<R: StreamDekRegistrar> KeptAvPublisher<R> {
                 KeepOutcome::Refused(refused)
             }
         }
+    }
+
+    /// CIRISPersist#1067 — refuse keeping by [`KEEP_REFUSED_DEFERRED_1067`].
+    /// Logged and put on the bus once per stream; every later ask returns the
+    /// same named refusal. Nothing reaches the register door.
+    fn refuse_deferred(&mut self) -> KeepOutcome {
+        let refused = KeepRefused {
+            stream_id: persist_stream_id(self.inner.stream_id()),
+            epoch: self.inner.epoch().0,
+            kind: KEEP_REFUSED_DEFERRED_1067,
+            detail: "kept streams are deferred behind CIRISPersist#1067 (the v2 stream-chunk \
+                     AAD); this call is live and unkept"
+                .to_owned(),
+        };
+        if self.refused.is_none() {
+            self.refuse(&refused);
+        }
+        self.refused = Some(refused.clone());
+        KeepOutcome::Refused(refused)
     }
 
     fn refuse(&self, refused: &KeepRefused) {

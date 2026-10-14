@@ -7428,6 +7428,7 @@ async fn a_pull_under_disk_pressure_books_its_store_refusal_by_name() {
 /// DEK records are `supplied` (the live one), never minted. Fails with the
 /// unkept path registering (a stream DEK row appears).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "kept streams deferred behind CIRISPersist#1067"]
 #[allow(clippy::too_many_lines)] // two epochs and the unkept leg, in order, on purpose
 async fn an_audience_member_outside_the_live_group_opens_a_kept_streams_chunks_847() {
     use ciris_edge::transport::av_keep::{

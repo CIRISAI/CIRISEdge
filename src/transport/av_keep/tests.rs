@@ -97,6 +97,7 @@ async fn publisher(
 /// the created epoch, then each rekey — under the stream's persist id.
 /// Fails with the register skipped on any rekey path.
 #[tokio::test]
+#[ignore = "kept streams deferred behind CIRISPersist#1067"]
 async fn a_kept_stream_registers_every_epochs_dek() {
     let (mut p, created) = publisher(AvKeep::Kept, Recording::default()).await;
     let e0 = p.epoch().0;
@@ -150,6 +151,7 @@ async fn an_unkept_stream_never_calls_the_door() {
 /// publisher meeting Exists at its first epoch cannot know the stored DEK is its
 /// per-epoch DEK: refused, and nothing later is registered.
 #[tokio::test]
+#[ignore = "kept streams deferred behind CIRISPersist#1067"]
 async fn exists_is_ok_only_for_an_epoch_this_publisher_registered() {
     let (mut p, created) = publisher(
         AvKeep::Kept,
@@ -184,6 +186,7 @@ async fn exists_is_ok_only_for_an_epoch_this_publisher_registered() {
 /// **A refusal degrades to unkept, the call stays live, earlier epochs
 /// stay kept, and the host hears it** on the resource event bus.
 #[tokio::test]
+#[ignore = "kept streams deferred behind CIRISPersist#1067"]
 async fn a_refusal_degrades_to_unkept_and_reaches_the_host() {
     let events = Arc::new(crate::events::EventBus::default());
     let mut rx = events.subscribe_resources();
@@ -230,6 +233,7 @@ async fn a_refusal_degrades_to_unkept_and_reaches_the_host() {
 /// **CC rc8 — keep switched ON mid-stream** registers the CURRENT epoch at
 /// once and every later one; the epochs before the switch never are.
 #[tokio::test]
+#[ignore = "kept streams deferred behind CIRISPersist#1067"]
 async fn keep_switched_on_mid_stream_registers_the_current_epoch_and_later() {
     let (mut p, created) = publisher(AvKeep::Unkept, Recording::default()).await;
     assert_eq!(created, KeepOutcome::NotKept);
@@ -258,6 +262,7 @@ async fn keep_switched_on_mid_stream_registers_the_current_epoch_and_later() {
 /// **CC rc8 — keep switched OFF mid-stream** stops from the next epoch,
 /// forward-only: the epochs already registered stay as they were.
 #[tokio::test]
+#[ignore = "kept streams deferred behind CIRISPersist#1067"]
 async fn keep_switched_off_mid_stream_stops_at_the_next_epoch() {
     let (mut p, created) = publisher(AvKeep::Kept, Recording::default()).await;
     let e0 = p.epoch().0;
@@ -278,4 +283,64 @@ async fn keep_switched_off_mid_stream_stops_at_the_next_epoch() {
         1,
         "nothing is unregistered or re-sent"
     );
+}
+
+// ─── CIRISPersist#1067: kept streams are deferred ─────────────────────
+
+fn deferred(outcome: &KeepOutcome) -> bool {
+    matches!(outcome, KeepOutcome::Refused(r) if r.kind == KEEP_REFUSED_DEFERRED_1067)
+}
+
+/// Every way a stream asks to be kept refuses BY NAME, and nothing reaches
+/// the register door: create, a joiner's admission, and an epoch roll.
+#[tokio::test]
+async fn a_kept_stream_is_refused_by_name_and_never_registers() {
+    let (mut p, created) = publisher(AvKeep::Kept, Recording::default()).await;
+    assert!(deferred(&created), "create: {created:?}");
+    let (_, joiner_kp) =
+        crate::transport::realtime_av_mls::mint_joiner_key_material("dave").expect("key package");
+    let (_, x_pk) = ciris_crypto::x25519::generate_ephemeral_keypair().expect("x25519");
+    let (_, mlkem_pk) = ciris_crypto::ml_kem::generate_keypair().expect("ml-kem");
+    let inviter = ciris_crypto::MlDsa65Signer::new().expect("inviter");
+    let (_, admitted) = p
+        .admit_joiner(
+            "dave",
+            joiner_kp,
+            &PeerKexPubkeys {
+                x25519_pub: x_pk,
+                mlkem768_pub: mlkem_pk,
+            },
+            &inviter,
+            "inviter-1067",
+        )
+        .await
+        .expect("admit");
+    assert!(deferred(&admitted), "admit_joiner: {admitted:?}");
+    let (_, rolled) = p
+        .advance_epoch(RosterDelta::Leave("carol".into()))
+        .await
+        .expect("roll");
+    assert!(deferred(&rolled), "advance_epoch: {rolled:?}");
+    assert!(!p.is_keeping());
+    assert!(
+        p.registrar.calls().is_empty(),
+        "zero register calls: {:?}",
+        p.registrar.calls()
+    );
+}
+
+/// Turning keep on mid-stream is refused by name, and the stream stays
+/// unkept: later epochs never reach the door either. Turning it off is fine.
+#[tokio::test]
+async fn keep_switched_on_mid_stream_is_refused_and_the_stream_stays_unkept() {
+    let (mut p, _) = publisher(AvKeep::Unkept, Recording::default()).await;
+    let on = p.set_keep(AvKeep::Kept).await;
+    assert!(deferred(&on), "set_keep(Kept): {on:?}");
+    let (_, rolled) = p
+        .advance_epoch(RosterDelta::Leave("carol".into()))
+        .await
+        .expect("roll");
+    assert_eq!(rolled, KeepOutcome::NotKept, "still unkept, not re-refused");
+    assert_eq!(p.set_keep(AvKeep::Unkept).await, KeepOutcome::NotKept);
+    assert!(p.registrar.calls().is_empty(), "zero register calls");
 }
