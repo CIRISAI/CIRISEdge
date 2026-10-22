@@ -105,11 +105,38 @@ fn sim(
     hours: f64,
     seed: u8,
 ) -> (f64, f64, f64, f64, f64, u64, u64) {
+    sim_with(
+        lambda,
+        rho,
+        rho,
+        600.0,
+        MAX_PAYLOAD_BYTES,
+        sizes,
+        hours,
+        seed,
+    )
+}
+
+/// `sim` with every knob exposed: `load` is the REAL demand as a fraction of
+/// `lambda` (the budget admits at most `rho`), `window_s` the budget window,
+/// `payload` the real bytes one frame carries (the link MDU less the seal and
+/// envelope headers under CLM-link-shaping).
+#[allow(clippy::too_many_arguments)]
+fn sim_with(
+    lambda: f64,
+    rho: f64,
+    load: f64,
+    window_s: f64,
+    payload: usize,
+    sizes: &[usize],
+    hours: f64,
+    seed: u8,
+) -> (f64, f64, f64, f64, f64, u64, u64) {
     let p = PoissonScheduler::from_seed([seed; 32]);
     let scope = EmissionScopeKey::federation();
     p.set_rate(scope.clone(), lambda);
     let budget = BudgetMeter::new();
-    let window = Duration::from_secs(600);
+    let window = Duration::from_secs_f64(window_s);
     let target = (rho * lambda * window.as_secs_f64()).ceil() as u32;
     budget.configure(scope.clone(), target, window);
     let base = Instant::now();
@@ -117,10 +144,10 @@ fn sim(
     // Arrivals: rows, each sized from the sample (cycled), expanded to fragments.
     let mean_frags: f64 = sizes
         .iter()
-        .map(|n| n.div_ceil(MAX_PAYLOAD_BYTES) as f64)
+        .map(|n| n.div_ceil(payload) as f64)
         .sum::<f64>()
         / sizes.len() as f64;
-    let row_rate = rho * lambda / mean_frags; // rows/s so that fragments/s = rho*lambda
+    let row_rate = load * lambda / mean_frags; // rows/s so that fragments/s = load*lambda
     let mut arrivals: Vec<(f64, usize)> = Vec::new();
     // deterministic LCG for arrivals (independent of the scheduler's CSPRNG)
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ u64::from(seed);
@@ -150,7 +177,7 @@ fn sim(
         now += d.as_secs_f64();
         while ai < arrivals.len() && arrivals[ai].0 <= now {
             let (at, n) = arrivals[ai];
-            let frags = n.div_ceil(MAX_PAYLOAD_BYTES);
+            let frags = n.div_ceil(payload);
             for f in 0..frags {
                 q.push_back((at, ai, f + 1 == frags));
             }
@@ -209,6 +236,58 @@ fn m3_poisson_queueing_latency() {
                 "M3 {lambda} {rho} {mean:.1} {p50:.1} {p95:.1} {p99:.1} {backlog:.0} {real} {cover} {:.0}",
                 lambda * ENVELOPE_BYTES as f64
             );
+        }
+    }
+}
+
+fn env_list(name: &str, default: &[f64]) -> Vec<f64> {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .map(|x| x.trim().parse().expect(name))
+                .collect()
+        })
+        .unwrap_or_else(|| default.to_vec())
+}
+
+/// CLM-link-shaping — the ρ / W default model the steward asked for: for a
+/// per-link frame rate λ (frames/s at the link MDU), the budget share ρ, the
+/// window W and the real demand (`load`, as a fraction of λ), the delivery
+/// delay of real rows and the cover share of the stream. Env knobs:
+/// `SHAPE_LAMBDAS`, `SHAPE_RHOS`, `SHAPE_WINDOWS` (s), `SHAPE_LOADS`,
+/// `SHAPE_PAYLOAD` (bytes per frame), `SHAPE_HOURS`.
+#[test]
+#[ignore = "measurement, not a gate"]
+fn m4_rho_window_grid() {
+    let sizes: Vec<usize> = row_sizes().into_iter().map(|(_, n)| n).collect();
+    let lambdas = env_list("SHAPE_LAMBDAS", &[0.5, 2.0, 5.0, 20.0]);
+    let rhos = env_list("SHAPE_RHOS", &[0.25, 0.5, 0.8]);
+    let windows = env_list("SHAPE_WINDOWS", &[60.0, 600.0, 3600.0]);
+    let loads = env_list("SHAPE_LOADS", &[0.1, 0.25, 0.5, 0.8]);
+    let payload = std::env::var("SHAPE_PAYLOAD")
+        .ok()
+        .map_or(MAX_PAYLOAD_BYTES, |v| v.parse().expect("SHAPE_PAYLOAD"));
+    let hours = std::env::var("SHAPE_HOURS")
+        .ok()
+        .map_or(2.0, |v| v.parse().expect("SHAPE_HOURS"));
+    println!(
+        "M4 lambda rho window_s load payload mean_s p50_s p95_s p99_s backlog_frags real cover \
+         cover_share"
+    );
+    for &lambda in &lambdas {
+        for &rho in &rhos {
+            for &w in &windows {
+                for &load in &loads {
+                    let (mean, p50, p95, p99, backlog, real, cover) =
+                        sim_with(lambda, rho, load, w, payload, &sizes, hours, 11);
+                    let share = cover as f64 / (real + cover).max(1) as f64;
+                    println!(
+                        "M4 {lambda} {rho} {w} {load} {payload} {mean:.1} {p50:.1} {p95:.1} \
+                         {p99:.1} {backlog:.0} {real} {cover} {share:.3}"
+                    );
+                }
+            }
         }
     }
 }
