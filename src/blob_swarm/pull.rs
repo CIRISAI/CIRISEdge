@@ -3113,15 +3113,17 @@ where
         // (`adopt_sealed`): the row is the access grant, the pointer the key
         // plane, the minter derived by persist. The chunks share the
         // manifest's provenance — one access set per stream (persist D9).
-        let provenance = match BlobProvenance::from_attestation(row, &sha, pointer.epoch, None) {
-            Ok(p) => p,
-            Err(e) => {
-                return PullOutcome::StoreFailed(format!(
-                    "provenance from the referencing row {}: {e}",
-                    row.attestation_id
-                ))
-            }
-        };
+        let minter = self.granting_minter(row, pointer).await;
+        let provenance =
+            match BlobProvenance::from_attestation(row, &sha, pointer.epoch, minter.as_deref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return PullOutcome::StoreFailed(format!(
+                        "provenance from the referencing row {}: {e}",
+                        row.attestation_id
+                    ))
+                }
+            };
         let aad = crate::group_content::content_aad(
             &row.attesting_key_id,
             row.asserted_at,
@@ -3983,6 +3985,45 @@ where
     /// never re-sealed (BLOB_REPLICATION.md §3). The AAD is rebuilt from the
     /// row exactly as a reader rebuilds it; persist carries it and does not
     /// record it.
+    /// The minter of a community DEK epoch, NAMED for persist: among the
+    /// minters whose `key_grant` set granted this node (the puller's "me", the
+    /// node) a wrap for the epoch, the only one, or else the one that sealed
+    /// this row (its `scrub_key_id`, the node that co-signed it).
+    ///
+    /// persist derives the minter when none is named, and when more than one
+    /// minter granted the epoch it falls back to the AUTHOR. In a pair room
+    /// both nodes mint epoch 0, so every blob fetched after its grants was
+    /// bound to the author (a person key, holding no DEK) and read
+    /// `not_granted` (live chat build 12, conversation turns 3+). On a split
+    /// home persist's viewer is also the engine's key (the agent), not the
+    /// node the sets wrap to. `None` when this cannot tell; persist's own
+    /// derivation and rebind still apply.
+    async fn granting_minter(
+        &self,
+        row: &Attestation,
+        pointer: &crate::group_content::BlobPointer,
+    ) -> Option<String> {
+        let epoch = pointer.epoch?;
+        if pointer.tier != CryptoTier::CommunityDek || pointer.community_key_id.is_empty() {
+            return None;
+        }
+        match self
+            .backend
+            .community_dek_minters_granting(&pointer.community_key_id, epoch, &self.local_key_id)
+            .await
+        {
+            Ok(minters) if minters.len() == 1 => minters.into_iter().next(),
+            Ok(minters) => minters.into_iter().find(|m| *m == row.scrub_key_id),
+            Err(e) => {
+                tracing::debug!(
+                    error = %e,
+                    "epoch minter lookup failed — persist derives it at adopt"
+                );
+                None
+            }
+        }
+    }
+
     async fn adopt_sealed(
         &self,
         row: &Attestation,
@@ -4015,15 +4056,17 @@ where
         // minted it nor is told who did, so persist derives it from the one
         // admitted set that granted this node a wrap, and rebinds a row
         // stored against a wrong minter when the next set arrives.
-        let provenance = match BlobProvenance::from_attestation(row, &sha, pointer.epoch, None) {
-            Ok(p) => p,
-            Err(e) => {
-                return PullOutcome::StoreFailed(format!(
-                    "provenance from the referencing row {}: {e}",
-                    row.attestation_id
-                ))
-            }
-        };
+        let minter = self.granting_minter(row, pointer).await;
+        let provenance =
+            match BlobProvenance::from_attestation(row, &sha, pointer.epoch, minter.as_deref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return PullOutcome::StoreFailed(format!(
+                        "provenance from the referencing row {}: {e}",
+                        row.attestation_id
+                    ))
+                }
+            };
         debug_assert_eq!(
             provenance.tier, tier,
             "the pointer persist read is the pointer the meaning projection read"
