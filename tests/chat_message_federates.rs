@@ -3021,3 +3021,102 @@ async fn a_message_carries_a_file_in_the_room_and_a_revision_keeps_it() {
         "a file from another room is refused"
     );
 }
+
+/// **Room moderation (CC 4.5.5), admitted by persist's own doors.** A
+/// moderator's flag on Bob's row is admitted, and it names Bob as its subject.
+/// So Bob, the flagged row's author, may file a reconsideration and a
+/// stranger may not. A ruling is the review holders' alone: the room's
+/// authority rules, and Bob, though the action's subject, may not.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn room_moderation_is_admitted_by_standing() {
+    let w = world().await;
+    let room = ciris_edge::scope_room::ScopeRoom::community(w.room.clone());
+    let carol = signer("carol-fed", 5);
+    w.dir
+        .put_public_key(SignedKeyRecord {
+            record: record(&carol.key_id, &carol, &carol, "user").await,
+        })
+        .await
+        .expect("seed carol");
+
+    // Bob's row in the room: the flagged content.
+    let bobs = chat::call_attestation_in(&w.bob, &w.room, "ab".repeat(16).as_str(), later(1))
+        .await
+        .expect("bob's row");
+    put(&w, &bobs).await;
+
+    let flag = chat::room_content_flag_in(&w.alice, &room, &bobs, "reported", false, later(2))
+        .await
+        .expect("flag");
+    assert_eq!(flag.subject_key_ids, vec![w.bob.key_id.clone()]);
+    assert_eq!(flag.attested_key_id, w.bob.key_id);
+    assert_eq!(
+        flag.attestation_envelope["references_attestation_id"],
+        bobs.attestation_id.as_str()
+    );
+    assert_eq!(
+        flag.attestation_envelope[chat::FIELD_MODERATION_COMMUNITY],
+        w.room.as_str()
+    );
+    w.dir
+        .put_attestation(SignedAttestation {
+            attestation: flag.clone(),
+        })
+        .await
+        .expect("a moderator's flag is admitted");
+
+    let by_bob = chat::reconsideration_filing_in(&w.bob, &room, &flag, "new_evidence", later(3))
+        .await
+        .expect("bob's filing");
+    w.dir
+        .put_attestation(SignedAttestation {
+            attestation: by_bob.clone(),
+        })
+        .await
+        .expect("the flagged author's filing is admitted");
+    let by_carol = chat::reconsideration_filing_in(&carol, &room, &flag, "new_evidence", later(3))
+        .await
+        .expect("carol's filing builds");
+    assert!(
+        w.dir
+            .put_attestation(SignedAttestation {
+                attestation: by_carol,
+            })
+            .await
+            .is_err(),
+        "a stranger's filing is refused"
+    );
+
+    let by_bob_ruling =
+        chat::reconsideration_ruling_in(&w.bob, &room, &by_bob, "reversed", later(4))
+            .await
+            .expect("bob's ruling builds");
+    assert!(
+        w.dir
+            .put_attestation(SignedAttestation {
+                attestation: by_bob_ruling,
+            })
+            .await
+            .is_err(),
+        "the action's subject may file but not rule"
+    );
+    let ruling = chat::reconsideration_ruling_in(&w.alice, &room, &by_bob, "upheld", later(4))
+        .await
+        .expect("alice's ruling");
+    assert_eq!(ruling.attested_key_id, w.bob.key_id);
+    assert_eq!(
+        ruling.attestation_envelope["references_attestation_id"],
+        flag.attestation_id.as_str()
+    );
+    assert_eq!(
+        ruling.attestation_envelope[chat::FIELD_RECONSIDERATION_FILING],
+        by_bob.attestation_id.as_str()
+    );
+    w.dir
+        .put_attestation(SignedAttestation {
+            attestation: ruling,
+        })
+        .await
+        .expect("a review holder's ruling is admitted");
+}

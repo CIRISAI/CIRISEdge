@@ -781,6 +781,14 @@ struct RowShape {
     tier: &'static str,
 }
 
+/// Who a row is about, when it is not only its author: a moderation act's
+/// `attested_key_id` names the row it acts on, and its `subject_key_ids` name
+/// that row's author (CC 4.5.5 subject standing).
+struct RowAbout {
+    attested_key_id: String,
+    subject_key_ids: Vec<String>,
+}
+
 impl RowShape {
     /// A thing said: a `scores` row at `self`, shared to the room by a
     /// widening.
@@ -794,6 +802,14 @@ impl RowShape {
     /// at federation tier (CIRISPersist#1155). Born `self`, it would reach the
     /// room only through a widening, and a widening is a `supersedes` OF the
     /// composer: its own type and target would reach nobody else.
+    /// A moderation act (CC 4.5.5): a `scores` row born in the room at
+    /// federation tier, like a composer, and plaintext to the room's holders.
+    const MODERATION: Self = Self {
+        attestation_type: ciris_persist::federation::types::attestation_type::SCORES,
+        cohort_scope: ciris_persist::federation::types::cohort_scope::COMMUNITY,
+        tier: ciris_persist::federation::types::attestation_tier::FEDERATION,
+    };
+
     const fn composer(attestation_type: &'static str) -> Self {
         Self {
             attestation_type,
@@ -810,6 +826,18 @@ async fn chat_row_shaped(
     members: serde_json::Map<String, serde_json::Value>,
     asserted_at: chrono::DateTime<chrono::Utc>,
     shape: RowShape,
+) -> Result<Attestation, String> {
+    chat_row_about(author, room, dimension, members, asserted_at, shape, None).await
+}
+
+async fn chat_row_about(
+    author: &crate::identity::LocalSigner,
+    room: Option<&str>,
+    dimension: &str,
+    members: serde_json::Map<String, serde_json::Value>,
+    asserted_at: chrono::DateTime<chrono::Utc>,
+    shape: RowShape,
+    about: Option<RowAbout>,
 ) -> Result<Attestation, String> {
     use crate::replication::attestation_bind::{
         bind_attestation_envelope, render_signed_instant, truncate_to_substrate_resolution,
@@ -865,7 +893,10 @@ async fn chat_row_shaped(
     // self-declaration about its OWN content's visibility, so the door
     // refuses a row naming any other party (CIRISPersist#592 / AV-84). The
     // recipient is NOT named on the row: addressing is the derived room.
-    let subjects = vec![author_key_id.to_owned()];
+    let (attested_key_id, subjects) = match about {
+        Some(a) => (a.attested_key_id, a.subject_key_ids),
+        None => (author_key_id.to_owned(), vec![author_key_id.to_owned()]),
+    };
     bind_attestation_envelope(
         &mut envelope,
         asserted_at,
@@ -873,7 +904,7 @@ async fn chat_row_shaped(
             attestation_id: &attestation_id,
             attesting_key_id: author_key_id,
             attestation_type: shape.attestation_type,
-            attested_key_id: author_key_id,
+            attested_key_id: &attested_key_id,
             subject_key_ids: &subjects,
             cohort_scope: shape.cohort_scope,
             weight: None,
@@ -887,7 +918,7 @@ async fn chat_row_shaped(
     Ok(Attestation {
         attestation_id,
         attesting_key_id: author_key_id.to_owned(),
-        attested_key_id: author_key_id.to_owned(),
+        attested_key_id,
         attestation_type: shape.attestation_type.to_owned(),
         weight: None,
         asserted_at,
@@ -1074,6 +1105,248 @@ pub async fn chat_message_attachment_in(
     );
     let row = chat_row(author, room, CHAT_MESSAGE_DIMENSION, members, at).await?;
     Ok((row, sealed))
+}
+
+/// The member a moderation act names its room by. persist's reconsideration
+/// door reads the ACTION's community from this exact member
+/// (`check_reconsideration_admission`), so these rows carry it and no other
+/// alias.
+pub const FIELD_MODERATION_COMMUNITY: &str = "community_id";
+
+/// The member a reconsideration ruling names the filing it answers by.
+pub const FIELD_RECONSIDERATION_FILING: &str = "filing_attestation_id";
+
+/// The member a content flag sets `true` to clear an earlier flag.
+pub const FIELD_FLAG_WITHDRAWN: &str = "withdrawn";
+
+/// The content classes a room flag may carry.
+pub const CONTENT_FLAG_CLASSES: [&str; 2] = ["infohazard", "reported"];
+
+/// The grounds a reconsideration may be filed on (CC 4.5.5).
+pub const RECONSIDERATION_GROUNDS: [&str; 3] =
+    ["new_evidence", "procedural_error", "quorum_compromise"];
+
+/// The outcomes a reconsideration ruling may reach (CC 3.1.9.2).
+pub const RECONSIDERATION_OUTCOMES: [&str; 3] = ["reversed", "partial", "upheld"];
+
+fn moderation_room(room: &crate::scope_room::ScopeRoom) -> Result<&str, String> {
+    match room {
+        crate::scope_room::ScopeRoom::Community { community_key_id } => Ok(community_key_id),
+        other => Err(format!(
+            "room moderation is a community act (CC 4.5.5); {other:?} is not a community room"
+        )),
+    }
+}
+
+fn one_of(what: &str, value: &str, allowed: &[&str]) -> Result<(), String> {
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{what} {value:?} is not one of {allowed:?}"))
+    }
+}
+
+/// The room a moderation act names (`community_id`).
+fn moderation_room_of(row: &Attestation) -> Option<&str> {
+    row.attestation_envelope
+        .get(FIELD_MODERATION_COMMUNITY)
+        .and_then(serde_json::Value::as_str)
+}
+
+/// **A moderator flags a row in the room** (CC 4.5.5): a `scores` row on
+/// `content_class:{class}:v1`, born in the room at federation tier and written
+/// with `put_attestation`, plaintext to the room's holders.
+///
+/// The row is ABOUT the flagged row's author: `attested_key_id` and
+/// `subject_key_ids` are that author (an attested party must be a key, never a
+/// row id), and `references_attestation_id` names the flagged row. persist's
+/// reconsideration door reads the ACTION's signed subjects, so this is what
+/// gives that author standing to file. `withdrawn`
+/// clears an earlier flag. Whether a reader believes the flag is
+/// `is_named_moderator(attester, room, moderate)`, decided on read.
+///
+/// # Errors
+/// `room` is not a community room; `class` is not one of
+/// [`CONTENT_FLAG_CLASSES`]; `target` is not in the room; canonicalization or
+/// signing failure.
+pub async fn room_content_flag_in(
+    moderator: &crate::identity::LocalSigner,
+    room: &crate::scope_room::ScopeRoom,
+    target: &Attestation,
+    class: &str,
+    withdrawn: bool,
+    asserted_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Attestation, String> {
+    let room = moderation_room(room)?;
+    one_of("content class", class, &CONTENT_FLAG_CLASSES)?;
+    if room_of(target).as_deref() != Some(room) {
+        return Err(format!(
+            "row {} is not in room {room} ({:?}): a room flag names a row in the room",
+            target.attestation_id,
+            room_of(target)
+        ));
+    }
+    let mut members = serde_json::Map::new();
+    members.insert(
+        FIELD_MODERATION_COMMUNITY.to_owned(),
+        serde_json::json!(room),
+    );
+    members.insert(
+        FIELD_FLAG_WITHDRAWN.to_owned(),
+        serde_json::json!(withdrawn),
+    );
+    members.insert(
+        ciris_persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID.to_owned(),
+        serde_json::json!(target.attestation_id),
+    );
+    chat_row_about(
+        moderator,
+        None,
+        &format!("content_class:{class}:v1"),
+        members,
+        asserted_at,
+        RowShape::MODERATION,
+        Some(RowAbout {
+            attested_key_id: target.attesting_key_id.clone(),
+            subject_key_ids: vec![target.attesting_key_id.clone()],
+        }),
+    )
+    .await
+}
+
+/// **Someone asks the room to reconsider a moderation act** (CC 4.5.5): a
+/// `scores` row on `reconsideration:{grounds}:v1` naming `action` by
+/// `references_attestation_id`, about the action's attested author, with no
+/// `outcome`.
+///
+/// persist admits it from the action's signed subjects (the flagged content's
+/// author) or a holder of the room's `review` duty.
+///
+/// # Errors
+/// `room` is not a community room; `grounds` is not one of
+/// [`RECONSIDERATION_GROUNDS`]; `action` is not a moderation act in the room;
+/// canonicalization or signing failure.
+pub async fn reconsideration_filing_in(
+    filer: &crate::identity::LocalSigner,
+    room: &crate::scope_room::ScopeRoom,
+    action: &Attestation,
+    grounds: &str,
+    asserted_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Attestation, String> {
+    let room = moderation_room(room)?;
+    one_of("reconsideration grounds", grounds, &RECONSIDERATION_GROUNDS)?;
+    if moderation_room_of(action) != Some(room) {
+        return Err(format!(
+            "action {} is not a moderation act in room {room}",
+            action.attestation_id
+        ));
+    }
+    let mut members = serde_json::Map::new();
+    members.insert(
+        FIELD_MODERATION_COMMUNITY.to_owned(),
+        serde_json::json!(room),
+    );
+    members.insert(
+        ciris_persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID.to_owned(),
+        serde_json::json!(action.attestation_id),
+    );
+    chat_row_about(
+        filer,
+        None,
+        &format!("reconsideration:{grounds}:v1"),
+        members,
+        asserted_at,
+        RowShape::MODERATION,
+        Some(RowAbout {
+            attested_key_id: action.attested_key_id.clone(),
+            subject_key_ids: vec![filer.key_id.clone()],
+        }),
+    )
+    .await
+}
+
+/// **A review holder rules on a reconsideration** (CC 4.5.5): a row in the
+/// filing's family carrying `outcome`, naming the ACTION by
+/// `references_attestation_id` (persist resolves the community from it) and
+/// the filing by [`FIELD_RECONSIDERATION_FILING`], about the same author as
+/// the filing, so one `attestations_to_all(author)` read returns the flag, the
+/// filing and the ruling.
+///
+/// persist admits it from the room's `review` holders only.
+///
+/// # Errors
+/// `room` is not a community room; `outcome` is not one of
+/// [`RECONSIDERATION_OUTCOMES`]; `filing` is not a reconsideration filing in
+/// the room; canonicalization or signing failure.
+pub async fn reconsideration_ruling_in(
+    reviewer: &crate::identity::LocalSigner,
+    room: &crate::scope_room::ScopeRoom,
+    filing: &Attestation,
+    outcome: &str,
+    asserted_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Attestation, String> {
+    use ciris_persist::federation::admission::RECONSIDERATION_OUTCOME_MEMBER;
+    let room = moderation_room(room)?;
+    one_of(
+        "reconsideration outcome",
+        outcome,
+        &RECONSIDERATION_OUTCOMES,
+    )?;
+    let family = dimension_of(filing)
+        .filter(|d| d.starts_with("reconsideration:"))
+        .ok_or_else(|| format!("row {} is not a reconsideration", filing.attestation_id))?
+        .to_owned();
+    if filing
+        .attestation_envelope
+        .get(RECONSIDERATION_OUTCOME_MEMBER)
+        .is_some()
+    {
+        return Err(format!(
+            "row {} is a ruling, not a filing",
+            filing.attestation_id
+        ));
+    }
+    if moderation_room_of(filing) != Some(room) {
+        return Err(format!(
+            "filing {} is not in room {room}",
+            filing.attestation_id
+        ));
+    }
+    let action = ciris_persist::federation::precedence::references_attestation_id_from_envelope(
+        &filing.attestation_envelope,
+    )
+    .ok_or_else(|| format!("filing {} names no action", filing.attestation_id))?
+    .to_owned();
+    let mut members = serde_json::Map::new();
+    members.insert(
+        FIELD_MODERATION_COMMUNITY.to_owned(),
+        serde_json::json!(room),
+    );
+    members.insert(
+        ciris_persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID.to_owned(),
+        serde_json::json!(action),
+    );
+    members.insert(
+        RECONSIDERATION_OUTCOME_MEMBER.to_owned(),
+        serde_json::json!(outcome),
+    );
+    members.insert(
+        FIELD_RECONSIDERATION_FILING.to_owned(),
+        serde_json::json!(filing.attestation_id),
+    );
+    chat_row_about(
+        reviewer,
+        None,
+        &family,
+        members,
+        asserted_at,
+        RowShape::MODERATION,
+        Some(RowAbout {
+            attested_key_id: filing.attested_key_id.clone(),
+            subject_key_ids: vec![reviewer.key_id.clone()],
+        }),
+    )
+    .await
 }
 
 /// The member a chat `withdraws` / `recants` carries its reason code under.
