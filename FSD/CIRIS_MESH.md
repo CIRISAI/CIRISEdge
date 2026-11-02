@@ -220,11 +220,37 @@ A node **offers relay** iff all four hold:
 4. **It admits.** It runs C2 admission (§4) and answers reservation requests.
 
 **Default.** Offering relay SHOULD be on by default for every node whose budget class is `server`,
-`home` or desktop on an unmetered link. It MUST be off on `phone-cellular`. It SHOULD be off on
-phones generally (see §9 Q1). *Why:* Eric's "most/all contacts". Always-on home nodes are already
-each person's member-owned mailbox (the 2026-11-01 mobile ruling), so they are the natural relays,
-and they already hold the person's room traffic. A phone relaying costs battery and metered data,
-and suspends without warning.
+`home` or desktop on an unmetered link. *Why:* Eric's "most/all contacts". Always-on home nodes are
+already each person's member-owned mailbox (the 2026-11-01 mobile ruling), so they are the natural
+relays, and they already hold the person's room traffic.
+
+**Phones (RULED, Eric 2026-11-01).**
+
+- **P-R1.** A phone MUST offer relay while, and only while, BOTH of these hold:
+  - it is on an unmetered network (Wi-Fi or Ethernet that the OS reports as not metered);
+  - it is on external power.
+
+  It MUST NOT offer relay otherwise: on cellular, on a metered Wi-Fi, on battery, or while the host
+  has suspended it. *Why:* relaying spends uplink and battery, and both are free only under those
+  two conditions. A phone that cannot pay them is a poor relay anyway, because it suspends without
+  warning.
+- **P-R2.** When either condition ends, the phone MUST withdraw its offer at once. It MUST stop
+  admitting new reservations and attachments, and MUST re-sign its relay offer with a zero bucket,
+  or let it lapse at `valid_until` if it cannot sign in time.
+- **P-R3.** The phone MUST hand off what it is already relaying make-before-break. It sheds each
+  reservation and attachment with `ShedReason::UpstreamLost` (reason label `relay_conditions_ended`).
+  It keeps forwarding until the requester's selector confirms the new path (`mbb_confirm_chunks`
+  frames over `mbb_confirm_ms`), or until a handoff budget of `down_silence_ms` (5 s) passes,
+  whichever comes first. Then it releases the path. *Why:* power and network changes are routine,
+  and they must never cut a relayed call or round. The requesters' standbys absorb the handoff, as
+  in §8 S3.
+- **P-R4.** If the host suspends the phone before the handoff completes, it closes the relayed links
+  immediately. That is the C6 `Down` path (§4.2): requesters fail over to their standbys within the
+  S3 bound. *Why:* a suspended phone has no sockets (the 2026-11-01 mobile ruling), so a clean
+  handoff is not possible.
+- **P-R5.** Conditions are re-checked on every OS network or power change event. The offer comes
+  back only after both conditions have held for `recover_clean_ms` (5 s). *Why:* this damps
+  plug/unplug and Wi-Fi flap, so the offer does not oscillate.
 
 **Endpoint disclosure.** The relay offer reveals a public address. It MUST be served only to the
 offering node's send set, exactly as consent-gated routes are (§2.3). *Why:* the same reasoning as
@@ -238,8 +264,14 @@ A relay `C` is **eligible** to carry `A`'s traffic to `B` iff:
   grant (a contact), an owner-routed node, own devices, or family. Room co-membership is enough
   only for flows of that room. *Why:* `C` will see `A`'s traffic metadata (§5.1), and the send set is
   the existing statement of whom `A` shares with.
-- **E2, `C` consents to `A`.** `A` is in `C`'s send set, or `C`'s owner set `C` to relay for anyone
-  it holds a live grant with. *Why:* relaying spends `C`'s owner's uplink; the owner decides.
+- **E2, `C` consents to `A`.** `A` is in `C`'s send set. *Why:* relaying spends `C`'s owner's
+  uplink; the owner decides.
+
+**RULED (Eric 2026-11-01).** The existing `consent:replication` grant, meaning the send set in both
+directions (E1 and E2), is sufficient to make a contact eligible as a relay. There is no separate
+relay grant. A node that does not want to relay simply does not offer (§3.2). *Why:* the grant
+already states whom each side shares traffic with. A second grant would be a second rule owning the
+same decision.
 - **E3, `C` can reach `B`.** `B` is attached to `C` (§3.4) or is otherwise one hop from `C`.
 - **E4, `C` passes the transit gate.** It is a directory-present `node`, self-offers
   `infra:transport`, and shares a valid trust root with `A` (`transit_gate.rs:13-20`).
@@ -554,7 +586,7 @@ At a CPU-bound hub (#930) the real number is lower.
 
 - **V1.** A canonical MUST NOT relay `video`, at any layer, including the base layer and BLINKING_DOT.
   *Why:* §6.2–6.3. One rule with no layer arithmetic is predictable and testable.
-- **V2.** A canonical MAY relay `audio` as a fallback. Audio reservations go through the same C2
+- **V2 (RULED, Eric 2026-11-01).** A canonical MAY relay `audio` as a fallback. Audio reservations go through the same C2
   admission with a class ceiling of **5% of measured egress and 5% of measured forwarding
   packets/s**, and no trial slot. *Why:* a bounded, admitted fallback keeps calls alive. 5% of the
   assumed capacity is about 25–73 one-to-one audio calls on the lock (20 ms vs 60 ms framing), and
@@ -636,6 +668,7 @@ the same seed gives the same decision-log hash.
 | **S4 Make-before-break** | The primary relay degrades (latency ramp). A better contact appears | The switch happens only after the hysteresis and dwell. The new link is sealed and delivers 8 frames before the old one is released. Zero frames are lost because of the switch. Duplicate bytes ≤ overlap × rate |
 | **S5 Canonical saturation** | 200 hard-NAT nodes with *no* contacts, all placing 1:1 calls with video | Zero video reservations at the canonical (V1): every video request is refused `relay_class_refused:video`. Audio commitments ≤ 5% of measured on both resources (V2). `replication` and `control` delivery at the canonical stays within 5% of the no-call baseline. Every call reports `VideoUnavailable` and runs audio-only, or is refused `relay_capacity:audio`, and never sits on an unadmitted path |
 | **S6 Recovery to the contact tier** | S5, then 40 contact relays appear at t=200 s | Nodes leave the canonical tier make-before-break within dwell + backoff. Video resumes. The canonical's audio commitments fall to ≤ 10% of their peak by t=400 s. The S1 herding criteria hold during the move |
+| **S8 Phone relay loses power or Wi-Fi** | A phone relay (P-R1 satisfied) carries 3 reservations, one of them a call. At t=100 s it is unplugged. Variant: it moves to cellular. Variant: the host suspends it mid-handoff | The offer is withdrawn at once: no admission after t=100 s, and the re-signed bucket is 0. Each reservation moves make-before-break to another contact: zero frames lost because of the handoff, and the phone releases each path only after confirmation or 5 s. In the suspend variant, requesters fail over within the S3 bound. The offer returns only after both conditions have held 5 s, so a plug-flap at 1 Hz yields zero offers |
 | **S7 Endpoint dishonesty** | One endpoint sends video on a canonical-relayed link with an audio reservation | The V5 backstop throttles it after one 10 s window and tears it down after the second with `relay_class_refused:video`. Other reservations are unaffected |
 
 **Unit and real-RNS witnesses** (test suffix `_mesh`):
@@ -656,21 +689,32 @@ the same seed gives the same decision-log hash.
 
 ## 9. Open questions for Eric
 
-1. **Phones as relays.** The default here is off on every phone, always on for home and server
-   nodes. Should a phone on Wi-Fi and charging offer relay?
-2. **Relay consent.** Here, an existing `consent:replication` grant makes a contact *eligible* to
-   relay both ways (E1 + E2), and a relay opts out by not offering. Or do you want a separate
-   explicit "relay for me" grant?
-3. **Canonical audio fallback.** V2 allows audio at 5% with no video. Is strictly no A/V media on the
-   canonical preferred, even at the cost of a dropped call?
-4. **A/V over relayed identity links.** Does the CC 5.4.6 ruling (scoped body MAY ride the members'
-   identity-plane link) cover live A/V legs through a non-member transport relay, or does it need a
-   CC note?
-5. **Canonical hardware.** NIC, vCPUs and egress pricing for the production canonical, to replace the
-   §6.2 assumptions until P0 measures them.
+**Ruled, Eric 2026-11-01** (folded in as normative rules):
+
+1. **Phones as relays: YES.** A phone offers relay on an unmetered network AND external power, and
+   only then. It hands off make-before-break when either condition ends (§3.2 P-R1–P-R5).
+2. **Relay consent: YES, the grant suffices.** The `consent:replication` send set, both ways, makes a
+   contact eligible. There is no separate relay grant (§3.3).
+3. **Canonical audio fallback: YES.** Audio-only, through the same admission, capped at 5% of
+   measured egress and of measured packets/s. Video is never relayed there (§6.4 V1, V2).
+
+**Still open:**
+
+4. **A/V over relayed identity links. Pending CC.** Does the CC 5.4.6 ruling (scoped body MAY ride
+   the members' identity-plane link) cover live A/V legs through a non-member transport relay, or
+   does it need a CC note?
+5. **Canonical hardware. Pending Bridge.** NIC, vCPUs and egress pricing for the production
+   canonical, to replace the §6.2 assumptions until P0 measures them.
 
 ---
 
 ## 10. Change log
 
 - 2026-11-01: first draft (branch `docs/fsd-ciris-mesh`, from 0f73576 / v43.4.1).
+- 2026-11-01: Eric's rulings on Q1–Q3 folded in:
+  - phones relay on unmetered network plus external power, with a make-before-break handoff
+    (§3.2 P-R1–P-R5);
+  - the grant suffices for relay eligibility (§3.3);
+  - canonical audio fallback is ruled (§6.4 V2).
+
+  Q4 is pending CC and Q5 is pending Bridge.
