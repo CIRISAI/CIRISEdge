@@ -157,9 +157,9 @@ the peers it has consented to.** §3.3 reuses that set for relay eligibility.
   The publisher mints a per-stream ephemeral Ed25519 key at stream start and every epoch roll, and
   binds it in a `StreamKeyBinding` (room, publisher, join nonce, stream id, epoch, key) that is
   hybrid-signed by its federation identity. Every chunk carries a 64-byte signature over header and
-  inner ciphertext. Receivers *and relays* verify it before anything else; forged or unbound chunks
-  are dropped and counted, and a relay forwards only chunks whose verified publisher is the link's
-  peer.
+  inner ciphertext. Receivers and *member* relays verify it before anything else. Forged or unbound
+  chunks are dropped and counted, and a member relay forwards only chunks whose verified publisher
+  is the link's peer. A non-member forwarder never sees bindings or trailers (§4.4 M4).
 
 ### 2.6 The gap
 
@@ -334,6 +334,17 @@ two relays is not offered, and `max_depth = 1` for the transport class. *Why:* e
 an observer (§5.1) and a failure point. The parent's ancestry is then `[B]` alone, and the
 controller's loop checks are trivially satisfied.
 
+**Two kinds of parent, never confused.**
+
+- A **transport-layer parent** is a forwarder `C` on the path of ONE link between two endpoints. In
+  a call, those endpoints are two members. `C` carries that one link's ciphertext 1:1 and nothing
+  else.
+- An **ALM media parent** is a node in a stream's ALM tree. It receives a stream and fans it out on
+  several downstream legs.
+
+A non-member, whether a contact or the canonical, may only ever be a transport-layer parent. ALM tree
+nodes are members (the MCON floor; CC 6.1.6). The rules are in §4.4.
+
 ### 4.2 Component by component
 
 The controller is generic over `P: PeerRef` and does no I/O (`controller/mod.rs` docs, branch
@@ -395,10 +406,62 @@ A/V on a contact relay has two shapes:
 
 - **Member relay (app layer).** The relay is a room member, so it holds the DEK and, with source
   authentication, cannot forge. This is today's `CallOptions::relay`, replaced by C3 admission.
-- **Transport relay of an A/V leg on the identity link.** The relay is a non-member. This is new
-  work: A/V legs today dial derived addresses and are one hop (§2.5). It rests on the CC 5.4.6
-  ruling that a scoped body MAY ride the members' identity-plane link when no direct link exists
-  [inf: A/V chunks are scoped content under that ruling; confirm, §9 Q4].
+- **Non-member forwarder of one member-to-member leg.** The relay is a contact. This is new work:
+  A/V legs today dial derived addresses and are one hop (§2.5). It is permitted by the existing CC
+  text, under the conditions in §4.4.
+
+### 4.4 A non-member contact forwarding a room's call (CC answer, 2026-11-01)
+
+**Source.** The CC answered Q4 from the existing text, with no new ruling needed:
+
+- CC 5.4.6, the forwarder paragraph: a forwarder is a ciphertext relay, never handed anything naming
+  the room;
+- read with CC 5.3.3.5 E1 item 1: every byte on an RNS link is under the per-link hybrid seal;
+- and the CC 6.1.6 ALM tree: tree nodes are members.
+
+rc16 adds one sentence naming live media explicitly.
+
+**YES, under all of M1–M6:**
+
+- **M1. No direct path.** A non-member MAY forward a member-to-member call link only when no direct
+  path between the two members exists. The direct path MUST be preferred (R1). When one appears, the
+  leg MUST move to it make-before-break and the forwarder MUST drop out. *Why:* CC 5.4.6 makes
+  direct a MUST, and direct is the zero-observer path.
+- **M2. One link, 1:1, never a fan-out.** The forwarder carries one member's link ciphertext to one
+  other member. It MUST NOT be a fan-out point of the call's ALM tree. The selector MUST enforce this
+  structurally, as follows.
+  - The forwarder MUST be modelled as a transport-layer parent (§4.1). It is never an `Offer`-issuing
+    media forwarder: it publishes no `Offer` for the stream and runs no stream `Admission::relay`.
+  - `ParentSelector::set_eligible(p, true)` for a stream's *media* parent MUST be refused for any
+    `p` that is not a live room member.
+  - A non-member's admission ledger MUST hold at most one reservation per (stream, upstream member).
+    That reservation names exactly one relayed `link_id`. A second downstream leg of the same stream
+    through the same non-member is refused (`RefuseReason::NotMember`, a new variant, token
+    `relay_nonmember_fanout`).
+
+  *Why:* MCON (members-only tree nodes) is the CC 6.1.6 floor. A non-member fan-out point would
+  learn the call's membership shape and become a single point of failure for several members.
+- **M3. No custody.** The forwarder retains nothing beyond its transport (link) table. For live
+  media it buffers nothing beyond forwarding a frame, and a chunk past its window is dropped, not
+  queued. The sealed mailbox (store-and-forward, LXMF) is for envelopes and MUST NOT accept live
+  chunks. *Why:* custody of live media would make the forwarder a recorder and a presence oracle,
+  which is the LXMF distinction in `src/transport/lxmf_serve.rs:215-250`.
+- **M4. Nothing that names the room.** A non-member forwarder MUST NOT receive or verify
+  `StreamKeyBinding`s. It forwards hop-sealed frames opaque, because they are inside the A↔B link
+  under E1 and it is not a link endpoint. Binding and trailer verification are for member relays
+  and receivers only. *Why:* the binding names the room, publisher and stream, and CC 5.4.6 says a
+  forwarder is handed nothing naming the room.
+- **M5. What it learns is the CC 1.13.3.1 concession and no more.** That is: a link exists between
+  two announced endpoints, and its timing and sizes. It holds no grant for the pair, and serves no
+  owned route for either endpoint.
+- **M6. Consent.** The forwarder MUST be a consented contact, in both directions, of at least one
+  endpoint. §3.3 E1/E2 meet this: the requester or the attaching node consents to the forwarder and
+  the forwarder to it. Lending a device as a relay is the owner's own setting, with its cost stated
+  to the owner (uplink, battery, metadata exposure). That is the same shape as the onion-relay device
+  policy, and matches the phone default in §3.2 P-R1.
+
+**The canonical as a non-member forwarder.** It is bound by M1–M5, and additionally by §6.4: audio
+only, never video.
 
 ---
 
@@ -453,7 +516,7 @@ threshold drops out of E4. That is an eligibility change, not a weight change.
 | Lie about capacity | yes, briefly | Admission and scoring use `min(advertised, measured)`. A cold relay gets one trial slot, so there is no herd at t=0. The over-claim ratio is flagged to the slow loop |
 | Replay an old relay offer | no | `valid_until` and `epoch` are signed (§3.2) |
 | Observe metadata | yes | §5.1. This is accepted, and is why E1 requires consent |
-| Forge or alter content | no | The E1 AEAD tag fails and the link closes (`link_seal.rs:74-80`). Content is under content DEKs. A/V chunks carry per-stream Ed25519 signatures bound by a hybrid-signed `StreamKeyBinding`, and relays drop forgeries (§2.5) |
+| Forge or alter content | no | The E1 AEAD tag fails and the link closes (`link_seal.rs:74-80`). Content is under content DEKs. A/V chunks carry per-stream Ed25519 signatures bound by a hybrid-signed `StreamKeyBinding`. Receivers and member relays drop forgeries (§2.5). A non-member forwarder cannot see the chunks at all (§4.4 M4) |
 | Decrypt | no | It never holds link keys or content DEKs, and E1 is hybrid PQ |
 | Impersonate `B` | no | The dialler resolves a transit pair authenticated to `B` before dialling (`link_seal.rs:20-30`). A relay answering for `B` cannot complete the KEX |
 | Attract traffic (eclipse) | bounded | See §5.4 |
@@ -643,7 +706,7 @@ retries on backoff. A call MUST NOT fall back to an unadmitted path.
 | **P3 Edge stall guard** | CIRISEdge#926: N zero-landed Channel sends make a link `Down` and it is re-dialled (C6 input). Re-enable direct-link proposing (R1) after #89 | P2 (#89) |
 | **P4 Relay offer and reach rows** | `transport:relay_offer:v1` and the reach row, hybrid-signed with `epoch` and `valid_until` in the preimage (CIRISVerify builder: fix the `SignedRelayCapacity` freshness gap in the same change). Consent-served like route rows, which needs consent-gated routes on (persist#1165) | persist#1165, verify |
 | **P5 Attachment and steering** | Hard-NAT nodes keep a primary and a standby attachment chosen by C4. Diallers steer through a reach-set relay (L1). C3 reservation on the identity link. The canonical tier as R2's last tier | P1, P2, P4 |
-| **P6 A/V on relays** | C3 replaces the `CallOptions::relay` flood (stage 2). A/V legs on the relayed identity link (CC 5.4.6 reading, §9 Q4). V1–V5 at endpoints | P1, P5, source-auth merged |
+| **P6 A/V on relays** | C3 replaces the `CallOptions::relay` flood (stage 2). A/V legs through a non-member forwarder under §4.4 M1–M6 (selector member-only media parents; the `relay_nonmember_fanout` refusal). V1–V5 at endpoints | P1, P5, source-auth merged |
 | **P7 Canonical policy** | V2–V4 admission at the canonical. The V5 backstop via L3 | P2 (L3), P5 |
 | **P8 Field witness** | Two hosts behind distinct NATs (network namespaces with NAT rules): direct → contact → canonical ladder, end to end | P5, P6 |
 
@@ -684,6 +747,15 @@ the same seed gives the same decision-log hash.
   bound. The pass criterion names the row: `A`'s decision log shows `tier: contact → canonical`.
 - **W4.** Loopback: an A/V leg whose next hop is `T` sends no video frames (counter = 0 on both
   sides) and raises `VideoUnavailable`.
+- **W5 (§4.4).** Three checks on non-member forwarders:
+  - **(a)** The selector refuses a non-member as a stream's media parent (`set_eligible`), and its
+    admission refuses a second downstream leg of one stream through the same non-member with
+    `relay_nonmember_fanout`. Mutation: allowing two legs must fail the test.
+  - **(b)** Loopback with members `A` and `B` and a non-member contact `C` as forwarder: `C`'s
+    binding-verification and binding-received counters stay 0, `C` holds no `StreamKeyBinding`,
+    and the call's frames arrive byte-identical at `B`.
+  - **(c)** When a direct path between `A` and `B` comes up, the leg moves make-before-break, and
+    `C`'s forwarded-link counter for that `link_id` stops.
 
 ---
 
@@ -698,11 +770,12 @@ the same seed gives the same decision-log hash.
 3. **Canonical audio fallback: YES.** Audio-only, through the same admission, capped at 5% of
    measured egress and of measured packets/s. Video is never relayed there (§6.4 V1, V2).
 
+4. **A/V through a non-member relay: YES, answered by the CC from existing text.** CC 5.4.6
+   forwarder paragraph with CC 5.3.3.5 E1 item 1 and CC 6.1.6; rc16 names live media. Folded in
+   as §4.4 M1–M6.
+
 **Still open:**
 
-4. **A/V over relayed identity links. Pending CC.** Does the CC 5.4.6 ruling (scoped body MAY ride
-   the members' identity-plane link) cover live A/V legs through a non-member transport relay, or
-   does it need a CC note?
 5. **Canonical hardware. Pending Bridge.** NIC, vCPUs and egress pricing for the production
    canonical, to replace the §6.2 assumptions until P0 measures them.
 
@@ -718,3 +791,12 @@ the same seed gives the same decision-log hash.
   - canonical audio fallback is ruled (§6.4 V2).
 
   Q4 is pending CC and Q5 is pending Bridge.
+- 2026-11-01: the CC's answer to Q4 folded in as §4.4 M1–M6:
+  - a non-member contact may forward one member-to-member call link 1:1, only when no direct path
+    exists;
+  - it is never an ALM fan-out point, and the selector enforces member-only media parents;
+  - it takes no custody and is handed nothing naming the room;
+  - it learns only the CC 1.13.3.1 metadata;
+  - it is a consented contact of at least one endpoint.
+
+  Q5 is still pending Bridge.
