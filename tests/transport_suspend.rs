@@ -658,3 +658,55 @@ async fn a_default_node_boots_unchanged_and_reports_its_builder_client_open() {
     p.b.resume().await.expect("resume");
     p.b_reaches_a(b"default resumed").await;
 }
+
+/// EXPERIMENT — remove builder client + re-add via spawn_interface: does the
+/// tunnel synthesize run, and does A have a path back to B at once?
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn experiment_respawn_tunnel() {
+    let _serial = SERIAL.lock().await;
+    let p = pair("exp", false).await;
+    p.b_reaches_a(b"exp boot").await;
+    let named_b = p.b.local_named_dest_hash();
+    eprintln!("EXP boot: B ifaces {:?}", p.b.interface_names_for_test());
+    eprintln!(
+        "EXP boot: B own tunnel ids {:?}",
+        p.b.tunnel_ids_for_test()
+            .iter()
+            .map(hex::encode)
+            .collect::<Vec<_>>()
+    );
+    eprintln!(
+        "EXP boot: A has path to B named: {}",
+        p.a.path_table_rows_for_test()
+            .iter()
+            .any(|r| r.0 == named_b)
+    );
+    let r = p.b.suspend(Duration::from_secs(5)).await;
+    eprintln!("EXP suspended: {r:?} est={}", established_on(p.port_a));
+    eprintln!(
+        "EXP suspended: A has path to B named: {}",
+        p.a.path_table_rows_for_test()
+            .iter()
+            .any(|r| r.0 == named_b)
+    );
+    p.b.resume().await.expect("resume");
+    let t0 = Instant::now();
+    eprintln!("EXP resumed: B ifaces {:?}", p.b.interface_names_for_test());
+    for _ in 0..30 {
+        let has =
+            p.a.path_table_rows_for_test()
+                .iter()
+                .any(|r| r.0 == named_b);
+        eprintln!(
+            "EXP +{:?}: A path to B {} | B own tunnel ids {:?}",
+            t0.elapsed(),
+            has,
+            p.b.tunnel_ids_for_test()
+                .iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!("EXP est after resume={}", established_on(p.port_a));
+}

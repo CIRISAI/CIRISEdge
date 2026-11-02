@@ -2620,6 +2620,8 @@ pub struct ReticulumTransport {
     /// Clients with IFAC or a no-transit posture still go through the builder
     /// (the runtime attach carries neither) and are reported as open.
     runtime_tcp_clients: Vec<SocketAddr>,
+    /// EXPERIMENT — builder TCP client configs, re-added via spawn_interface.
+    builder_client_configs: Vec<leviculum_std::config::InterfaceConfig>,
     /// The live handles of [`Self::runtime_tcp_clients`]; empty while
     /// suspended.
     tcp_client_handles: std::sync::Mutex<Vec<leviculum_std::interfaces::TcpClientHandle>>,
@@ -3503,6 +3505,7 @@ impl ReticulumTransport {
         // Lifecycle — TCP clients attached after `start` (detachable), not
         // through the builder. See `ReticulumTransport::runtime_tcp_clients`.
         let mut runtime_tcp_clients: Vec<SocketAddr> = Vec::new();
+        let mut builder_client_configs: Vec<leviculum_std::config::InterfaceConfig> = Vec::new();
         // CIRISEdge#168 (v5.0) — Transport-node mode. Called
         // explicitly so the config's `false` default is honoured;
         // leviculum's builder otherwise defaults the knob to `true`.
@@ -3639,6 +3642,15 @@ impl ReticulumTransport {
             for iface in &config.interfaces {
                 #[cfg(feature = "transport-reticulum-tcp-client")]
                 if let ReticulumInterfaceConfig::TcpClient(cfg) = iface {
+                    if !config.suspendable && cfg.ifac.is_none() && cfg.transit != Some(false) {
+                        // EXPERIMENT — exactly what `add_tcp_client` pushes.
+                        builder_client_configs.push(leviculum_std::config::InterfaceConfig {
+                            interface_type: "TCPClientInterface".to_string(),
+                            target_host: Some(cfg.target_addr.ip().to_string()),
+                            target_port: Some(cfg.target_addr.port()),
+                            ..Default::default()
+                        });
+                    }
                     if config.suspendable && runtime_attachable(cfg.transit, cfg.ifac.as_ref()) {
                         runtime_tcp_clients.push(cfg.target_addr);
                         interface_specs.push(RegisteredInterface {
@@ -3962,6 +3974,7 @@ impl ReticulumTransport {
             events: Mutex::new(Some(events)),
             lifecycle: Arc::new(crate::transport::lifecycle::Lifecycle::default()),
             runtime_tcp_clients,
+            builder_client_configs,
             tcp_client_handles: std::sync::Mutex::new(tcp_client_handles),
             peers: Arc::new(Mutex::new(HashMap::new())),
             established_links: Arc::new(Mutex::new(HashSet::new())),
@@ -6835,6 +6848,22 @@ impl ReticulumTransport {
         self.resolve_peer(destination_key_id)
             .await
             .map(|p| p.dest_hash.into_bytes())
+    }
+
+    /// EXPERIMENT seam — this node's own synthesized tunnel ids.
+    #[doc(hidden)]
+    pub fn tunnel_ids_for_test(&self) -> Vec<[u8; 32]> {
+        self.node.tunnel_ids()
+    }
+
+    /// EXPERIMENT seam — interface names now.
+    #[doc(hidden)]
+    pub fn interface_names_for_test(&self) -> Vec<String> {
+        self.node
+            .interface_stats()
+            .into_iter()
+            .map(|i| i.name)
+            .collect()
     }
 
     /// Lifecycle test seam — sends running through the lifecycle gate now.
@@ -18037,7 +18066,7 @@ impl ReticulumTransport {
             return Ok(());
         }
         self.wake_node()?;
-        if !self.runtime_tcp_clients.is_empty() {
+        if !self.runtime_tcp_clients.is_empty() || !self.builder_client_configs.is_empty() {
             let until = tokio::time::Instant::now() + RESUME_CONNECT_WAIT;
             let connected = crate::transport::lifecycle::settle(until, || {
                 let up = self.node.interface_stats().iter().any(|i| i.online);
@@ -18087,7 +18116,10 @@ impl ReticulumTransport {
         );
         drop(detached);
         for iface in self.node.interface_stats() {
-            if iface.name.starts_with("tcp_server/") {
+            if iface.name.starts_with("tcp_server/")
+                || (!self.builder_client_configs.is_empty()
+                    && iface.name.starts_with("tcp_client_"))
+            {
                 let _ = self.node.remove_interface(iface.interface_id);
             }
         }
@@ -18101,6 +18133,13 @@ impl ReticulumTransport {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if handles.is_empty() {
             *handles = attach_tcp_clients(&self.node, &self.runtime_tcp_clients)?;
+        }
+        for cfg in &self.builder_client_configs {
+            let ids = self
+                .node
+                .spawn_interface(cfg.clone())
+                .map_err(|e| TransportError::Io(format!("re-add TCP client: {e}")))?;
+            tracing::info!(?ids, "EXPERIMENT: TCP client re-added via spawn_interface");
         }
         Ok(())
     }
