@@ -243,7 +243,7 @@ relays, and they already hold the person's room traffic.
   frames over `mbb_confirm_ms`), or until a handoff budget of `down_silence_ms` (5 s) passes,
   whichever comes first. Then it releases the path. *Why:* power and network changes are routine,
   and they must never cut a relayed call or round. The requesters' standbys absorb the handoff, as
-  in §8 S3.
+  in §9 S3.
 - **P-R4.** If the host suspends the phone before the handoff completes, it closes the relayed links
   immediately. That is the C6 `Down` path (§4.2): requesters fail over to their standbys within the
   S3 bound. *Why:* a suspended phone has no sockets (the 2026-11-01 mobile ruling), so a clean
@@ -510,7 +510,7 @@ threshold drops out of E4. That is an eligibility change, not a weight change.
 
 | Attack | Possible? | Bound |
 |---|---|---|
-| Drop or withhold | yes | C1 sees loss or silence. C6 moves it to `Suspected` in 1.5 s and `Down` in 5 s. The warm standby takes over (make-before-break where degradation is gradual). There is no stall longer than the failover bound (§8 S3) |
+| Drop or withhold | yes | C1 sees loss or silence. C6 moves it to `Suspected` in 1.5 s and `Down` in 5 s. The warm standby takes over (make-before-break where degradation is gradual). There is no stall longer than the failover bound (§9 S3) |
 | Delay or jitter | yes | The latency term and `Degraded` state. The switch waits for the hysteresis and dwell |
 | Replay frames | no effect | E1 per-lane replay window (`link_seal.rs:70-72`). A/V has the per-hop dense counter and the `(stream, epoch, chunk_seq)` dedupe |
 | Lie about capacity | yes, briefly | Admission and scoring use `min(advertised, measured)`. A cold relay gets one trial slot, so there is no herd at t=0. The over-claim ratio is flagged to the slow loop |
@@ -536,7 +536,7 @@ threshold drops out of E4. That is an eligibility change, not a weight change.
   - *Deferred:* operator- or AS-level diversity (`swarm::diversity`). At depth 1 with a per-person
     consent set, the owner is the meaningful domain.
 - **Herding is a security property here too.** A relay that every hard-NAT node picks becomes a
-  metadata concentrator. Admission, jitter, hysteresis and the pick band keep picks spread (§8 S1).
+  metadata concentrator. Admission, jitter, hysteresis and the pick band keep picks spread (§9 S1).
 
 ### 5.5 The canonical's role, reduced
 
@@ -696,7 +696,197 @@ retries on backoff. A call MUST NOT fall back to an unadmitted path.
 
 ---
 
-## 7. Phases
+## 7. Load shedding: the service ladder (Eric, 2026-11-01)
+
+**Direction.** Eric, verbatim:
+
+- "make sure we can shed load using the same approach agent does with capacity monitoring — edge can
+  help us identify and shed load", for "audio calls and relayed peers";
+- "The idea is we degrade from full ops, to audio and files, to supporting basic chat/contacts etc...";
+- hot paths are to be treated "like a router".
+
+This section is normative for every node: the canonical, home nodes and phones alike. §6.4 is the
+canonical's *standing* class policy. This ladder is how *any* node degrades under pressure.
+
+### 7.1 Authority: what a node may shed on its own, and what it may not
+
+- **L-A1. Transport load is the node's own decision.** A node MAY shed its transit and A/V relay
+  load at any time, under any tier:
+  - forwarding for others;
+  - relayed links it admitted;
+  - A/V relay legs;
+  - its relay offer.
+
+  *Why:* this is a node's own transport decision, the same as refusing a link (CC 5.3.3.5 E1 item 1,
+  under which a responder serves nothing and tears down on a named refusal). The CC reads lending a
+  device as a relay as the owner's own setting (§4.4 M6, §3.2 P-R1).
+- **L-A2. Federation duty is not edge's to drop.** The following stay under **report-then-relief**:
+  - serving replication as a seated canonical;
+  - rounds owed to the send set;
+  - acked custody.
+
+  The node reports its pressure via `config:load`. The relief comes from the root's `mesh_config`
+  `load.ceiling` (CC 4.2.1, #503). Edge MAY stretch or reorder that work under any tier: lengthen a
+  round interval, page smaller, serve obligation peers first. It MUST NOT drop it locally. *Why:* a
+  duty another node relies on can only be relieved by the authority that imposed it. A locally dropped
+  round is a silent refusal (the "closed gate files no bug" class).
+- **L-A3. The never-shed set**, served at full rate under every tier:
+  - the node's own devices and its owner;
+  - federation duty (L-A2);
+  - `control` traffic: KEX, route fetch, path requests, first contact, push-to-wake;
+  - revocations of every kind.
+
+  *Why:* shedding any of these turns pressure into a security or availability failure instead of a
+  quality loss. A revocation that waits behind load is a key that stays trusted.
+
+### 7.2 The tiers
+
+A tier is a set of shed levers. Each tier includes every lever of the tiers above it.
+
+| Lever | Tier 0, full ops | Tier 1, audio + files | Tier 2, basic chat + contacts |
+|---|---|---|---|
+| **V-shed:** video and heavy A/V on legs this node relays. Relayed legs are degraded to base/audio layer (`set_layer_policy` toward `BLINKING_DOT`, then audio only); standbys go keepalive-only | – | **on** | on |
+| **Admit-close:** no new relayed links, relay reservations or A/V relay legs; C2 answers `Refuse { retry_after }`; the relay offer is re-signed with a 0 bucket | – | **on** | on |
+| **Stretch:** expensive non-obligation replication rounds, i.e. rounds to relayed peers that are not the owner, own devices or the send set; their interval is lengthened ×4 and they are served after obligation rounds | – | **on** | on, ×8 |
+| **A-shed:** audio relay legs this node carries are shed newest-first (LIFO, `ShedReason::OverCommitted`, token `load_shed:audio`), each with a `Shed` notice so the requester moves make-before-break | – | – | **on** |
+| **B-pause:** bulk file/blob transfer (blob swarm pulls and serves for non-owner peers) and the durability and blob passes (`src/blob_swarm/durability.rs`) are paused, not cancelled; they resume from their cursor at tier ≤ 1 | – | – | **on** |
+| **Own A/V:** this node's OWN call (as a publisher and receiver) | full | full; video is host-degraded on `CallEvent::LoadTier` | audio only |
+
+**What keeps working.**
+
+- **Tier 1:** audio calls (direct, or through other relays), file transfer, chat, contacts, and all
+  never-shed traffic. The node stops *carrying others'* heavy A/V, and stops taking new relay work.
+- **Tier 2:** chat rows, contact requests and acceptances, the owner's own devices at full rate, and
+  the never-shed set.
+
+**Mapping each lever to planes and flows.** The planes are `EnvelopeKind`,
+`src/replication/protocol.rs:113`.
+
+| Plane / flow | Class | Tier 1 | Tier 2 |
+|---|---|---|---|
+| `Key`, `IdentityOccurrence`, `TransportDestination` (bootstrap kinds) | never-shed (L-A3; first contact depends on them) | full | full |
+| `Revocation`, `IdentityOccurrenceRevocation`, `FamilyMembershipRevocation`, `CommunityMembershipRevocation` | never-shed | full | full |
+| `AccordQuorumEvidence` | federation duty | full | full |
+| `KeyGrant` | chat needs it to open content | full | full |
+| `Family`, `Community`, `CommunityMembershipWidening`, `FamilyMembershipWidening`, `CommunityMembershipListing` | contacts and rooms | full | full |
+| `Attestation`, `chat:*` and `consent:*` rows | chat and contacts | full | full |
+| `Attestation`, everything else (file descriptors, call rows, scores, other) | ordinary | Stretch for non-obligation peers | Stretch ×8; file descriptors still flow so a paused file resumes |
+| `LocationProof`, `Organization`, `OrgMembership`, `PartnerRecord` | ordinary | Stretch for non-obligation peers | Stretch ×8 |
+| Blob/file chunk transfer (blob swarm), the durability pass | bulk | full | B-pause (own devices' self-tier durability excepted, L-A3) |
+| A/V: legs this node *relays* (member relay or non-member forwarder) | relay | V-shed, Admit-close | A-shed |
+| A/V: this node's own call | own | host-degraded video | audio only |
+| Transit: relayed links this node forwards (RNS transport) | relay | Admit-close; existing links keep the default allowance; per-link caps (L3) cut video-rate links to the audio class | Existing reserved links shed LIFO make-before-break; unreserved links keep the default `control`/`replication` allowance only |
+
+An `Attestation` row is classed by its attestation type prefix. That is a field the row is already
+routed on (§7.5), so classification reads no row body.
+
+### 7.3 The signal path
+
+This mirrors the agent's resource monitor
+(`ciris_engine/logic/services/infrastructure/resource_monitor/service.py:179-213`):
+
+- sample every 1 s against a budget;
+- `warning` and `critical` thresholds per resource, each with a cooldown;
+- actions throttle, defer, reject or shutdown on a bus;
+- each consumer decides what to do.
+
+- **L-S1. Host pressure from the server.**
+  - The server samples the host: CPU, RSS, DB read time from persist's observe surface, and per-call-site
+    read time.
+  - It calls `Edge::set_load_pressure(LoadPressure::{Normal, Warning, Critical})` (new API; also in
+    PyO3).
+  - Normal maps to tier 0, Warning to tier 1, Critical to tier 2.
+
+  *Why:* the server already owns the host budget, as the agent's monitor does. Edge is a consumer that
+  decides its own levers.
+- **L-S2. Edge's own signals** MAY raise the tier and never lower it below the host tier:
+
+  | Signal | Tier 1 | Tier 2 |
+  |---|---|---|
+  | Relay commitments ≥ 0.65 × measured on either resource (§4.2 C2), sustained 3 windows | raise | — |
+  | A/V inbound queue age > 800 ms (2 × `REORDER_WINDOW_MAX`, `av_call.rs:94`), sustained 3 windows | raise | — |
+  | Forwarded pps ≥ 65% of measured forward capacity (L3) | raise | — |
+  | Forwarded pps ≥ 90% of measured forward capacity | — | raise |
+
+  The effective tier is `max(host tier, edge tier)`.
+- **L-S3. Asymmetric hysteresis.**
+  - **Raising** takes effect at once.
+  - **Lowering** is one step at a time, and only after every input has stayed below its lower
+    threshold for a cooldown: 60 s from tier 2 to tier 1, and 120 s from tier 1 to tier 0. The lower
+    threshold is the raise threshold × 0.8.
+
+  *Why:* react fast to degradation, recover slowly (GCC's `K_u ≫ K_d`, AV_ALM_DESIGN §4). Shedding
+  costs requesters a make-before-break move, so a flapping tier would herd them back and forth.
+- **L-S4. Every change is logged and counted.**
+  - Each tier change and each shed decision is logged with a stable token. The tokens are:
+    - `load_tier:{0,1,2}` with the cause (`host:warning`, `edge:relay_commit`, `edge:av_queue_age`,
+      `edge:transit_pps`);
+    - `load_shed:{video,audio,bulk,transit}`;
+    - `load_refuse:admit_closed`;
+    - `load_stretch:{plane}`.
+  - Each token is counted under its label.
+  - Each shed decision is a C7 decision-log record, so a field event replays in the sim.
+  - The host gets `CallEvent::LoadTier` and a transport event.
+
+### 7.4 Identify: the `load_ledger`
+
+Edge exposes a `load_ledger` metrics family with the top N (default 10) cost entries, per peer and per
+plane, over a sliding 60 s window:
+
+- **Transit:** bytes and packets/s per forwarded `link_id`, attributed to the requesting peer. This
+  needs leviculum#93 (per-link forward accounting; the L3 meter).
+- **A/V:** legs and bitrate per relayed stream and per requester.
+- **Replication:** rounds per (peer, `EnvelopeKind`), and round read-ms per (peer, plane). This needs
+  persist observe attribution, i.e. read time tagged by the caller's (peer, plane) context.
+
+*Why:* shedding without attribution sheds blind. The #930 storm was found by a server-side read probe,
+and named only after a manual read of `bridge.rs`. The ledger makes the next one name itself, and lets
+the ladder shed the costliest non-obligation consumer first.
+
+### 7.5 The router principle for hot paths
+
+- **The case.** The #930 storm is the Attestation-plane advertise gates running persist's per-row
+  folds on every (peer × kind) tick. Those are the owner-of, rooting and audience folds. Per the
+  coordinator's count there are about 10 call sites into `list_composers_referencing_any`. Edge's one
+  direct call is `src/replication/key_plane_rows.rs:247`; the rest are reached through persist folds
+  and were not counted edge-side.
+- **The rule.** A router does not recompute its forwarding table per packet. It indexes the fields it
+  routes on and looks up.
+- **L-R1.** A peer's audience and route set MUST be computed once per consent or membership change and
+  indexed on the routing fields. The audience and route set means: the resolved send set and reach,
+  owner-routed nodes, room memberships, and route consent. The routing fields are: subject key id,
+  attestation type prefix, scope, and owner. A round then joins candidate rows against a ready set.
+  Invalidation is event-driven: a new grant, revocation, membership row or owner-binding. It is not
+  driven by a TTL. *Why:* today's `fresh_consent_memo` is a 10 s TTL memo
+  (`src/replication/bridge.rs:2355`, `:8627`). That bounds staleness but recomputes every 10 s per
+  node, whether or not anything changed, and the key-plane listings sweep every Global subject per
+  round (`list_revocation_rows` `:9512`, `list_occurrence_withdrawal_rows` `:9531`; #930).
+- **L-R2.** Hot logic MUST touch only hot data. The advertise and serve decision for a row MUST be
+  answerable from the row's routing fields and the ready set. It MUST NOT read the row body, call a
+  per-row persist fold, or read the directory per row. Anything that needs those is computed at
+  invalidation time.
+- **L-R3.** The ladder's own decisions obey L-R2. Plane class, peer obligation class and tier lookup
+  are O(1) reads of the ready set. *Why:* a load-shedding check that costs a fold per row would itself
+  be load.
+
+### 7.6 Tests for the ladder
+
+These are sim scenarios in `closed_loop_sim` with a host-pressure input. They use the same seeds, log
+hash and soak as §9.
+
+| ID | Setup | Pass criteria |
+|---|---|---|
+| **LS1 Ordering** | A relay carries 4 video legs, 4 audio legs, 2 bulk transfers, chat and own-device rounds. Pressure ramps Normal → Warning → Critical | Video is shed before audio, and audio before chat: every `load_shed:video` record precedes the first `load_shed:audio`, which precedes any chat-plane effect (there must be none). At Critical, chat rows, contact rows, own-device rounds and revocations are delivered at ≥ 99% of their tier-0 rate |
+| **LS2 Never-shed** | Critical for 600 s, with replication from the send set and own devices, a revocation burst, and first contact from a stranger | Every never-shed flow (L-A3) is delivered within its tier-0 latency p95 × 1.2. Zero federation-duty rounds are dropped (stretch or reorder only). Zero `load_shed` records name a never-shed plane |
+| **LS3 No flapping** | Pressure oscillates around the Warning threshold at 0.2 Hz with ±10% noise for 900 s | ≤ 1 tier change per cooldown period. Zero tier-1 → tier-0 → tier-1 cycles shorter than 120 s. Requesters' parent changes caused by shedding ≤ 1 per 120 s |
+| **LS4 Make-before-break shed** | Tier 2 sheds 4 audio legs from a relay while 3 other contact relays have headroom | Each shed leg moves to another relay with zero frames lost to the move. LIFO order holds by admission time. No requester falls to the canonical while a contact has headroom |
+| **LS5 Edge self-raise** | No host pressure. Transit pps climbs to 95% of measured | The tier rises to 1 at 65% and to 2 at 90%. The cause is logged as `edge:transit_pps`. It returns to 0 only after the cooldowns |
+| **LS5-mut** | LS3 with the hysteresis and cooldowns set to 0 | MUST fail LS3 |
+| **LS6 Router** | 5,000 subjects, 50 peers × all kinds, a steady state of rounds, then one consent grant | Per-round persist reads in steady state are O(rows advertised), not O(subjects × peers): the count is asserted flat as subjects grow 10×. One grant triggers exactly one ready-set recompute for the affected peers |
+
+---
+
+## 8. Phases
 
 | Phase | Builds | Depends on |
 |---|---|---|
@@ -708,6 +898,7 @@ retries on backoff. A call MUST NOT fall back to an unadmitted path.
 | **P5 Attachment and steering** | Hard-NAT nodes keep a primary and a standby attachment chosen by C4. Diallers steer through a reach-set relay (L1). C3 reservation on the identity link. The canonical tier as R2's last tier | P1, P2, P4 |
 | **P6 A/V on relays** | C3 replaces the `CallOptions::relay` flood (stage 2). A/V legs through a non-member forwarder under §4.4 M1–M6 (selector member-only media parents; the `relay_nonmember_fanout` refusal). V1–V5 at endpoints | P1, P5, source-auth merged |
 | **P7 Canonical policy** | V2–V4 admission at the canonical. The V5 backstop via L3 | P2 (L3), P5 |
+| **P9 Service ladder** (§7) | `Edge::set_load_pressure`; the tier state machine with asymmetric cooldowns; levers wired to C2 (Admit-close), C3 `Shed` (A-shed), `set_layer_policy` (V-shed), the replication scheduler (Stretch) and the blob swarm (B-pause); the `load_ledger`; the event-driven ready set (L-R1/L-R2). Server: the host sampler. LS1–LS6 green | P1, P5; leviculum#93; persist observe attribution; server sampler. The ready set (L-R1) has no dependency and starts at once |
 | **P8 Field witness** | Two hosts behind distinct NATs (network namespaces with NAT rules): direct → contact → canonical ladder, end to end | P5, P6 |
 
 Parallel lanes: {P0}, {P1}, {P2 → P3} and {P4} start together. P5 joins P1, P2 and P4. P6 and P7
@@ -715,7 +906,7 @@ follow P5.
 
 ---
 
-## 8. Tests and pass criteria
+## 9. Tests and pass criteria
 
 All sim scenarios run in the closed-loop seeded sim (`closed_loop_sim`, branch `feat/alm-controller`)
 driving the production controller types. They use 64 seeds in CI and soak under `CIRIS_ALM_SOAK`.
@@ -759,7 +950,7 @@ the same seed gives the same decision-log hash.
 
 ---
 
-## 9. Open questions for Eric
+## 10. Open questions for Eric
 
 **Ruled, Eric 2026-11-01** (folded in as normative rules):
 
@@ -781,7 +972,7 @@ the same seed gives the same decision-log hash.
 
 ---
 
-## 10. Change log
+## 11. Change log
 
 - 2026-11-01: first draft (branch `docs/fsd-ciris-mesh`, from 0f73576 / v43.4.1).
 - 2026-11-01: Eric's rulings on Q1–Q3 folded in:
@@ -800,3 +991,14 @@ the same seed gives the same decision-log hash.
   - it is a consented contact of at least one endpoint.
 
   Q5 is still pending Bridge.
+- 2026-11-01: §7 Load shedding: the service ladder (Eric's direction).
+  - Authority: transport load is the node's own decision; federation duty is report-then-relief via
+    `config:load` / `load.ceiling` (CC 4.2.1, #503).
+  - Tiers 0/1/2, with levers mapped to `EnvelopeKind` planes, A/V and transit.
+  - The signal path mirrors the agent's resource monitor (`set_load_pressure`, edge self-raise,
+    asymmetric cooldowns, stable tokens).
+  - The `load_ledger`.
+  - The router principle for hot paths (#930).
+  - LS1–LS6, and phase P9.
+
+  Sections 7–10 renumbered to 8–11.
