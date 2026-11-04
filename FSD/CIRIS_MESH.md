@@ -243,7 +243,7 @@ relays, and they already hold the person's room traffic.
   frames over `mbb_confirm_ms`), or until a handoff budget of `down_silence_ms` (5 s) passes,
   whichever comes first. Then it releases the path. *Why:* power and network changes are routine,
   and they must never cut a relayed call or round. The requesters' standbys absorb the handoff, as
-  in §9 S3.
+  in §10 S3.
 - **P-R4.** If the host suspends the phone before the handoff completes, it closes the relayed links
   immediately. That is the C6 `Down` path (§4.2): requesters fail over to their standbys within the
   S3 bound. *Why:* a suspended phone has no sockets (the 2026-11-01 mobile ruling), so a clean
@@ -510,7 +510,7 @@ threshold drops out of E4. That is an eligibility change, not a weight change.
 
 | Attack | Possible? | Bound |
 |---|---|---|
-| Drop or withhold | yes | C1 sees loss or silence. C6 moves it to `Suspected` in 1.5 s and `Down` in 5 s. The warm standby takes over (make-before-break where degradation is gradual). There is no stall longer than the failover bound (§9 S3) |
+| Drop or withhold | yes | C1 sees loss or silence. C6 moves it to `Suspected` in 1.5 s and `Down` in 5 s. The warm standby takes over (make-before-break where degradation is gradual). There is no stall longer than the failover bound (§10 S3) |
 | Delay or jitter | yes | The latency term and `Degraded` state. The switch waits for the hysteresis and dwell |
 | Replay frames | no effect | E1 per-lane replay window (`link_seal.rs:70-72`). A/V has the per-hop dense counter and the `(stream, epoch, chunk_seq)` dedupe |
 | Lie about capacity | yes, briefly | Admission and scoring use `min(advertised, measured)`. A cold relay gets one trial slot, so there is no herd at t=0. The over-claim ratio is flagged to the slow loop |
@@ -536,7 +536,7 @@ threshold drops out of E4. That is an eligibility change, not a weight change.
   - *Deferred:* operator- or AS-level diversity (`swarm::diversity`). At depth 1 with a per-person
     consent set, the owner is the meaningful domain.
 - **Herding is a security property here too.** A relay that every hard-NAT node picks becomes a
-  metadata concentrator. Admission, jitter, hysteresis and the pick band keep picks spread (§9 S1).
+  metadata concentrator. Admission, jitter, hysteresis and the pick band keep picks spread (§10 S1).
 
 ### 5.5 The canonical's role, reduced
 
@@ -872,7 +872,7 @@ the ladder shed the costliest non-obligation consumer first.
 ### 7.6 Tests for the ladder
 
 These are sim scenarios in `closed_loop_sim` with a host-pressure input. They use the same seeds, log
-hash and soak as §9.
+hash and soak as §10.
 
 | ID | Setup | Pass criteria |
 |---|---|---|
@@ -886,7 +886,54 @@ hash and soak as §9.
 
 ---
 
-## 8. Phases
+## 8. Transport tiers and canonical homing: the numbers
+
+Modelled in `FSD/TRANSPORT_TIERS_MODEL.md`, produced by `tools/models/transport_tiers.py`
+(`python3 -I`, standard library, seeded). Eric's rulings of 2026-11-04 (CIRISEdge#935,
+CIRISConstitution#200), in one paragraph each:
+
+**Three tiers.** *Slow shaped:* every ordinary peer that offers a class. A node divides its
+node-wide cap (eight links' worth, 56,000 B/s on `server`) across its shaped links with no floor, so
+the per-link gap is F·N/cap: 2.3 s at 8 shaped peers, 29 s at 100, 4.8 min at 1,000, and the mean row
+wait is one gap. With the fixed 15 s / 30 s replication constants a round survives only at the 8-link
+cap; the model recommends coalescing (one frame per step instead of one per message per plane,
+5× the affordable round rate) and timeouts derived from the agreed λ. *Fast shaped:* the proposed
+`seat` class between serve seats, own budget, 2 frames/s recommended: 84 GB/month per link each way,
+a quarter of the canonical's 4,096 GB quota at nine seats with today's usage and the slow cap.
+*Unshaped:* bulk over 64 KiB and live media, as CC 5.4.3 "two planes" already says. Onion adds no
+tier and no pairwise negotiation (CC 5.4.6 items 1, 5): a relay's layer links are shaped links in N.
+
+**Homing (peer of last resort).** Each node ranks the M canonicals by `H(node ‖ canonical ‖ period)`
+and homes on the top k = 2; the rest are an ordered fallback. Load per seat is N·k/M (222 at 1,000
+nodes and 9 seats; 2,222 at 10,000), balanced within 1–8 %. One seat down orphans nobody at k = 2;
+two down orphan 2.8 % at M = 9, who take their next-ranked seat; survivors carry M/(M − f). The roll
+is harmless once each node rolls at its own phase inside the period with make-before-break (about
+one extra link in flight per seat); the stampede to size for is failover, N·k/(M(M − 1)) dials per
+survivor over the jitter window. Homing alone leaves the slow tier at a 10.8 min gap with 10,000
+nodes and 9 seats if every homed link is shaped; what keeps a canonical healthy is the relay order of
+§1: with contact relays a node's canonical rounds are a few per cent of its rounds and row bytes and
+none of its bulk, so the canonical's shaped links are the standing set of nodes with no contact relay
+plus opened-then-closed home rounds at a long cadence, a few tens to a few hundred links, not N·k/M.
+The gauge for the `load_ledger` (§7.4) is open shaped links per canonical, not homed nodes.
+
+**Prior art, and where it cuts against the rulings.** The model's prior-art section (Tarzan, the
+anonymity trilemma, Tor's guard record with Guard Sets, Herd, Loopix) records three contradictions
+and models each as an alternative beside the ruled design: a floorless cap/N split is unprecedented
+and publishes N on every link (Tarzan and Herd keep the shaped-link count a small bounded constant;
+modelled as a bound L with a per-class floor and redirect through the fallback order); per-period
+re-homing is a measured net loss for exposure (COGS, Dingledine 2013, Prop 236; modelled against a
+stable top-k and a beacon-seeded long period: daily rotation shows a node to all nine seats within
+weeks, a stable top-k to 2.4 in a year, and rotation buys no balance the hash does not already give);
+and Poisson per link beats slots on observability by Loopix's merging property, slots winning only
+the worst-case bound. The active-dropper warning (Levine 2004, Feigenbaum 2010) is an open item:
+edge has no defensive dropping today.
+
+The open CC questions (seat class, rotation vs Poisson, the floor, inbound asymmetry, the dropper)
+are listed in that document's §10.
+
+---
+
+## 9. Phases
 
 | Phase | Builds | Depends on |
 |---|---|---|
@@ -906,7 +953,7 @@ follow P5.
 
 ---
 
-## 9. Tests and pass criteria
+## 10. Tests and pass criteria
 
 All sim scenarios run in the closed-loop seeded sim (`closed_loop_sim`, branch `feat/alm-controller`)
 driving the production controller types. They use 64 seeds in CI and soak under `CIRIS_ALM_SOAK`.
@@ -950,7 +997,7 @@ the same seed gives the same decision-log hash.
 
 ---
 
-## 10. Open questions for Eric
+## 11. Open questions for Eric
 
 **Ruled, Eric 2026-11-01** (folded in as normative rules):
 
@@ -972,7 +1019,7 @@ the same seed gives the same decision-log hash.
 
 ---
 
-## 11. Change log
+## 12. Change log
 
 - 2026-11-01: first draft (branch `docs/fsd-ciris-mesh`, from 0f73576 / v43.4.1).
 - 2026-11-01: Eric's rulings on Q1–Q3 folded in:
@@ -1002,3 +1049,6 @@ the same seed gives the same decision-log hash.
   - LS1–LS6, and phase P9.
 
   Sections 7–10 renumbered to 8–11.
+- 2026-11-04: §8 Transport tiers and canonical homing, pointing to `FSD/TRANSPORT_TIERS_MODEL.md`
+  and `tools/models/transport_tiers.py` (Eric's rulings on the three tiers and rendezvous homing;
+  CIRISEdge#935, CIRISConstitution#200). Sections 8–11 renumbered to 9–12.
