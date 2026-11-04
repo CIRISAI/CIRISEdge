@@ -1139,3 +1139,15 @@ Yu et al., SybilLimit, S&P 2008, from memory.
 ## N. Change log
 
 - 2026-11-05: first version. Sections A–H from the brief; §I from Eric's question on conferral.
+
+## Rulings on CIRISConstitution#202 (Eric, CC 5.4.6, rc17, 2026-11-04)
+
+Not v44. These supersede anything above that disagrees.
+
+- **Route:** a walk over standing hash-assigned shaped links. Hop one is a sticky guard from the sender's own consented relay contacts. Hop two is outside any room served, with a seat as last resort. A long-lived mailbox pins its second hop (Tor's vanguard lesson). Other hops come from the fold, filtered by local probes (never a shared row), owner age and one relay per owner. No steward cap, no `c`, no `onion.cap_factor`. The floor of three answering relays per position stays. The bound is per sender.
+- **Mailbox:** a seat for federation-scope targeted delivery; two member-owned always-on nodes for a room; a seat as last resort; never a phone.
+- **Scope:** the tier carries private rooms, never public ones.
+- **Device class:** anonymous mode on any device class, phones on Wi-Fi included, with end-to-end cover on by default. No home node is required. Residuals stated in item 8: no mixing at today's load, and the sleeping phone against an insider.
+- **Carrier:** a tier relay is a carrier that has said yes; the forwarder rule does not reach it.
+
+**Owed to the CC:** the relay-link epoch against referral and displacement, and the end-to-end cover rate to pin in item 8 (the text reads "about a third of a home's shaped share"). L1–L6 stay open here.
