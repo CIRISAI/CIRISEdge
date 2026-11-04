@@ -261,13 +261,13 @@ frame. At 100 peers that is a 2.3 min timeout and a 3.8 min interval coalesced; 
 **Recommendation A.** (1) Coalesce: it multiplies the affordable round rate by five and takes the
 round from 20 ticks to 4. (2) Make `WAIT_TIMEOUT` and `ROUND_INTERVAL` functions of the agreement's
 λ on shaped links (timeout = 5 gaps, interval = 8 gaps, floors at today's 15 s / 30 s), so a shaped
-peer never times out for being shaped. (3) Bound the shaped-link count rather than let it grow: the
-prior art (§9.1, Tarzan κ ≈ 2k, Herd 2–3) keeps it a small constant, and the floorless divide
-publishes N on every link. A bound of L = 16 per node (2–5 s, today's constants hold) with the
-excess redirected through homing's fallback order is the shape the literature supports; if Eric's
-floorless ruling stands, N ≈ 100 (29 s, 11 real frames per window) is the working ceiling for
-anything a person waits on and N ≈ 1,000 (5 min, 2 frames per window) the ceiling for background
-anti-entropy, with the N leak of §9.1 accepted and stated.
+peer never times out for being shaped; under the bound λ is a class constant, so this is cheap.
+(3) The shaped-link count is bounded by ruling 5 (L = 8 at the class rate, refuse and offer bulk
+past it), which is the shape the prior art supports (§9.1, Tarzan κ ≈ 2k, Herd 2–3); keep L at 8,
+not 16, since the sensitivity row already drops the pair success inside the timeout to 69 %. The
+floorless figures (29 s at 100 peers, 5 min at 1,000) are what any link past the bound would have
+cost and why the refusal is the better answer; the N leak of §9.1 is closed by the bound, and the
+visible spill is the accepted price (§0 ruling 5).
 
 ---
 
@@ -760,9 +760,10 @@ bytes (18 TB/month at 1,000 full-rate server peers; free on Vultr **[assumption]
 the NIC or on a home link), and the DB work per real row, which shaping does not touch (persist
 #1177 removed the storm; cover frames never reach the DB).
 
-**Recommendation F.** No CPU model for shaping. Watch inbound frames/s per canonical; that is
-the one shaping gauge that grows with N without the canonical's consent, and it is also the
-asymmetry worth a CC question (§10, Q5).
+**Recommendation F.** No CPU model for shaping. Under the bound shaped ingress is capped with
+egress at L × 7,000 B/s (§3.0), so the inbound asymmetry in the table above belongs to the floorless
+arm only; what remains to watch per canonical is bulk-plane ingress, which the service ladder bounds
+(mesh FSD §7), and the DB work per real row.
 
 ---
 
@@ -983,6 +984,7 @@ Recorded as open question 7 in §10.
 | E.1 | 10 contacts at 30 s; hard-NAT share 0.6; e·a ∈ {0.3, 0.6} | the canonical's round share moves between 0.1 % and 11 % |
 | E.2 | p_shaped ∈ {0.1, 0.5, 1}; p_standing ∈ {0.1, 0.3} | S scales linearly; θ scales with p_shaped |
 | F | AEAD 1 GB/s per core; lock 20 µs/frame (mesh FSD §6.2 b); timer 5 µs | core % scales linearly |
+| H.3 | a home round holds a shaped slot for 4 gaps + 10 s settle = 19.3 s | blocking scales with the hold time |
 | G.2 | two roster changes a year (one seat joins, one leaves) | stable HRW's distinct-seat count moves by ~0.2 per change |
 | G.4 | a dropped shaped frame is retransmitted by the leviculum Channel | if not, a drop is silent loss, which is worse for the dropper item, not better |
 | §0 | `MIN_LAMBDA` floor removed in v44 | with the floor, A's totals exceed the cap past N = 34 (cost doc table) |
