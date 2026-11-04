@@ -749,7 +749,7 @@ behaviour on every plane and depends on the canonical shaping (§6.11).
 6. **Rooms over the onion:** CIRISConstitution#202. Nothing user-facing mentions them until ruled and working.
 16. **Scoped links and the eight.** Does a shaped derived-address link count within the eight? Does one person take two slots, one identity and one scoped? Is one shaped lane per address enough for chunk pulls? *Proposed: yes, and one
     link per peer where the two can share.* If they all count, a room of more than eight direct members cannot be fully direct at rungs 2 and 3.
-- **Stable homing:** Eric's; referenced here, not in this FSD's scope (CIRISEdge#935).
+- **Stable homing:** settled by Eric, 2026-11-04: stable, no rotation (CIRISEdge#935).
 
 **Eric's, at the hold's lift, and not part of the lock:** service and agent access for an anonymous identity (§4.2).
 
@@ -769,3 +769,4 @@ exact size of a pseudonym row; end-to-end first contact at any rung; battery at 
 - 2026-11-04: amended with Server's, Client's and the CC's reviews; rc17 2ad9675's timers; Eric's ruling that the onion and anonymous mode are one rung; load shedding settled (§6.12).
 - 2026-11-04: rc17 ae86ea0: rung 4 is held, a separate identity, first run or never; moved off the reversible ladder to before identity creation.
 - 2026-11-04: the CC's answers under Eric's delegation applied; LOCKED pending stable homing, Q16 and Q6.
+- 2026-11-04: Client's and Server's reviews: plain wording, S2 takes the Join answer, phone controls under rung 2, rung 3 node-wide; stable homing settled. LOCKED pending Q16 and Q6.
