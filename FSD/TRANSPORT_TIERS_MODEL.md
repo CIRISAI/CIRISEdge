@@ -11,15 +11,15 @@ resort. **Sources, in order of authority:** CC 5.4.3 (rc16) link shaping and fra
 (the Anonymous Tier deal, items 1 and 5; the forwarder paragraphs), `docs/LINK_SHAPING_COST.md` and
 `src/transport/link_shaping.rs` on branch `feat/onion-v44`, `src/replication/runtime.rs`
 (`BOOTSTRAP_ROUND_PLANES`), `src/replication/session.rs` (`MAX_DELIVER_ENVELOPE_BYTES`),
-`FSD/CIRIS_MESH.md` (the relay order, §6.2 canonical capacity assumptions, §6.4 V1/V2); the
-prior-art survey of 2026-11-04 (§9; primary sources named there).
+`FSD/CIRIS_MESH.md` (the relay order, §6.2 canonical capacity assumptions, §6.4 V1/V2).
 
 **[inf]** marks an inference not checked by running code. **[assumption]** marks a parameter the
 brief did not supply; §7 lists every one. No time estimates are made anywhere in this document.
 
-The one sentence: **under a divided cap the slow shaped tier's per-link gap is F·N/cap, so what
-decides a canonical's health is not how many nodes it serves but how many shaped links it keeps
-open; the homing rule, the seat class and the relay order all exist to keep that number small.**
+The one sentence: **a shaped link costs a fixed slot at the full class rate, a node has L = 8 of
+them, and everything past the bound is refused to the unshaped bulk plane; so what decides a
+canonical's health is which few peers hold its slots, and the homing rule, the seat class and the
+relay order all exist to make that the last-resort standing set and nothing else.**
 
 ---
 
@@ -44,6 +44,16 @@ open; the homing rule, the seat class and the relay order all exist to keep that
    "onion with onion peers" negotiation: a relay's layer links are shaped links like any other and
    simply count toward the divided cap. The model therefore has no onion-specific term; a relay's
    layer links appear in N.
+5. **BoundedWithFloor is the default** (Eric, later on 2026-11-04, ruling on this document's Q8,
+   verbatim: "we shape with shaped peers if possible, otherwise refuse and offer unshaped (bulk
+   transfers) if available"). L = `NODE_CAP_LINKS` (8) minus the layer reserve
+   (`DEFAULT_LAYER_RESERVE_LINKS` = 4, held out while the Anonymous Tier runs) shaped links, each at
+   the full class rate; at the bound a further shaping peer's row link is refused
+   (`link_shaping_home_elsewhere`) and the peer homes elsewhere; an unshaped bulk link is still
+   offered. **The accepted trade-off:** a refused peer's bulk link is a visible spill (§9.1's second
+   leak, a mode an observer can see); Eric chose it over the floorless divide's N leak and minutes
+   of latency. The bounded arm is the primary case of A, D and E below (§3.0, §6.0, §7.0); the
+   floorless tables stay as the sensitivity arm and as the cost of any link beyond the bound.
 
 ---
 
@@ -105,6 +115,31 @@ cadence T_home ≤ θ does not converge.
 ---
 
 ## 3. A. Slow shaped, one server
+
+### 3.0 Under the bound (primary)
+
+```text
+-- H.1 the per-link figures are N-independent (this is A under the bound)
+ L                      case  B/s link  gap = mean wait    p99  frames/W  both waits <=15s (coalesced)  round <=30s (coalesced)  both waits (1/frame x5)  round (1/frame x5)  send = receive cap B/s  GB/mo each way
+--  ------------------------  --------  ---------------  -----  --------  ----------------------------  -----------------------  -----------------------  ------------------  ----------------------  --------------
+ 8            ruled, no tier     7,000             2.3s  10.7s       130                         97.7%                    99.9%                     1.4%                4.0%                  56,000             145
+ 4  ruled, tier reserve held     7,000             2.3s  10.7s       130                         97.7%                    99.9%                     1.4%                4.0%                  28,000              73
+16               sensitivity     3,500             4.6s  21.4s        65                         69.3%                    88.5%                     0.0%                0.0%                  56,000             145
+reading: with every shaped link at 7,000 B/s the round constants hold coalesced (97.7% / 99.9%) and still fail one-per-frame with 5 planes (12% / 4%): coalescing and lambda-derived timeouts stay recommended. The bound caps RECEIVE as well as send: a peer's link to this node is one of its L, so shaped ingress <= L x 7,000 B/s = 56,000 B/s, 145 GB/month; Q5 is moot for shaped links (bulk links were never shaped and are the service ladder's to bound)
+```
+
+**Reading.** With L fixed, every slow-shaped link runs at 7,000 B/s whatever the peer count: gap and
+mean row wait 2.3 s, p99 10.7 s, 130 real frames per window, 3,500 B/s real. The round constants
+hold coalesced (97.7 % of request/reply pairs inside 15 s, 99.9 % of rounds inside 30 s) and still
+fail one-per-frame with five planes (1.4 % / 4 %), so coalescing and λ-derived timeouts remain the
+recommendation; the λ-derivation is now cheap because λ is a class constant. With the layer reserve
+held, L = 4 and the figures per link are unchanged. The sensitivity row L = 16 (3,500 B/s) already
+drops the pair success to 69 %. **Ingress:** a peer's link to this node is one of its L slots in
+both directions, so shaped ingress ≤ L × 7,000 B/s = 56,000 B/s, 145 GB/month each way, the same
+as egress; Q5 (§10) no longer needs the CC for shaped links. Bulk links were never shaped and their
+ingress is the service ladder's to bound (mesh FSD §7).
+
+### 3.1 The floorless arm (sensitivity; what each link beyond the bound would cost)
 
 ```text
 frame 16272 B, node cap 56000 B/s = 8 x 7000 B/s, rho 0.5, W 600 s; one message per frame today, 5 bootstrap planes
@@ -331,6 +366,51 @@ dealt node-Poisson gives slots' mean with a Poisson uplink but keeps the never-c
 
 ## 6. D. Canonical homing: rendezvous k of M
 
+### 6.0 Under the bound (primary)
+
+```text
+-- H.2 homing under the bound (D recomputed): a seat has L shaped home slots; the rest are refused and spill to an unshaped bulk link, a visible spill, the trade-off Eric accepted
+    N  M   L  p_shaped  shaped homes wanted/seat  shaped slots  served shaped  spilled to bulk/seat  fleet shaped slots  slots per shaping node
+-----  -  --  --------  ------------------------  ------------  -------------  --------------------  ------------------  ----------------------
+ 1000  3   8       0.1                        67             8          12.0%                    59                  24                   0.240
+ 1000  3   8       1.0                       667             8           1.2%                   659                  24                   0.024
+ 1000  3   4       0.1                        67             4           6.0%                    63                  12                   0.120
+ 1000  3   4       1.0                       667             4           0.6%                   663                  12                   0.012
+ 1000  3  16       0.1                        67            16          24.0%                    51                  48                   0.480
+ 1000  3  16       1.0                       667            16           2.4%                   651                  48                   0.048
+ 1000  9   8       0.1                        22             8          36.0%                    14                  72                   0.720
+ 1000  9   8       1.0                       222             8           3.6%                   214                  72                   0.072
+ 1000  9   4       0.1                        22             4          18.0%                    18                  36                   0.360
+ 1000  9   4       1.0                       222             4           1.8%                   218                  36                   0.036
+ 1000  9  16       0.1                        22            16          72.0%                     6                 144                   1.440
+ 1000  9  16       1.0                       222            16           7.2%                   206                 144                   0.144
+10000  3   8       0.1                       667             8           1.2%                   659                  24                   0.024
+10000  3   8       1.0                      6667             8           0.1%                  6659                  24                   0.002
+10000  3   4       0.1                       667             4           0.6%                   663                  12                   0.012
+10000  3   4       1.0                      6667             4           0.1%                  6663                  12                   0.001
+10000  3  16       0.1                       667            16           2.4%                   651                  48                   0.048
+10000  3  16       1.0                      6667            16           0.2%                  6651                  48                   0.005
+10000  9   8       0.1                       222             8           3.6%                   214                  72                   0.072
+10000  9   8       1.0                      2222             8           0.4%                  2214                  72                   0.007
+10000  9   4       0.1                       222             4           1.8%                   218                  36                   0.036
+10000  9   4       1.0                      2222             4           0.2%                  2218                  36                   0.004
+10000  9  16       0.1                       222            16           7.2%                   206                 144                   0.144
+10000  9  16       1.0                      2222            16           0.7%                  2206                 144                   0.014
+a seat down loses its L slots and the survivors cannot absorb them (they are full); the homed nodes beyond the slots were already on bulk links, so the failover stampede of D.4 is unchanged in dials but changes nothing about shaping. A period roll cannot move a slot holder: the new home is full and refuses, make-before-break keeps the old, so under the bound rotation churns refusals, not slots
+```
+
+**Reading.** A seat has L = 8 shaped home slots (4 with the tier reserve), so homing's N·k/M no
+longer sets a shaped load; it sets how many nodes are refused. At 1,000 nodes and 9 seats with a
+tenth of nodes shaping, 8 of the 22 shaped homes a seat is asked for are served and 14 spill to bulk
+(36 %); at 10,000 nodes 0.4–3.6 %. The fleet holds M·L = 72 shaped canonical slots at nine seats,
+0.007–0.07 per shaping node. A seat down loses its L slots and full survivors cannot absorb them; the
+failover stampede of D.4 is the same in dials, since the refused nodes were already on bulk links.
+A period roll cannot move a slot holder (the new home is full and refuses; make-before-break keeps
+the old), so under the bound rotation churns refusals, not slots: the rotation question (Q9) is
+about the fallback order and exposure, not load.
+
+### 6.1 The floorless arm (sensitivity)
+
 ```text
 -- D.1 per-server load and balance (today: every node peers with every canonical)
     N  M  k  today/server  mean homed    max    min  max/mean
@@ -466,6 +546,64 @@ Rotation buys no load balance the hash does not already give.
 ---
 
 ## 7. E. Peer of last resort (assumption-driven)
+
+### 7.0 Under the bound (primary)
+
+```text
+-- H.3 home rounds on the slots (E recomputed): Erlang-B blocking of an opened-then-closed shaped home round
+a round holds a slot for 4 gaps + settle = 19.3 s [assumption: settle 10 s]; standing links hold a slot for good; demand = (N k/M) p_shaped / T_home rounds per second per seat; blocked rounds are refused to bulk (or retried)
+    N  M  L  p_shaped  p_standing  standing  free slots  blocked @600s   @1h  @24h
+-----  -  -  --------  ----------  --------  ----------  -------------  ----  ----
+ 1000  3  8       0.1         0.0         0           8             0%    0%    0%
+ 1000  3  8       1.0         0.0         0           8            65%    2%    0%
+ 1000  3  8       0.1         0.1         7           1            68%   26%    1%
+ 1000  3  8       0.1         0.3        20           0           100%  100%  100%
+ 1000  3  8       0.5         0.1        33           0           100%  100%  100%
+ 1000  3  8       1.0         0.1        67           0           100%  100%  100%
+ 1000  3  4       0.1         0.0         0           4            11%    0%    0%
+ 1000  3  4       1.0         0.0         0           4            82%   27%    0%
+ 1000  3  4       0.1         0.1         7           0           100%  100%  100%
+ 1000  3  4       0.1         0.3        20           0           100%  100%  100%
+ 1000  3  4       0.5         0.1        33           0           100%  100%  100%
+ 1000  3  4       1.0         0.1        67           0           100%  100%  100%
+ 1000  9  8       0.1         0.0         0           8             0%    0%    0%
+ 1000  9  8       1.0         0.0         0           8            19%    0%    0%
+ 1000  9  8       0.1         0.1         2           6             0%    0%    0%
+ 1000  9  8       0.1         0.3         7           1            42%   11%    0%
+ 1000  9  8       0.5         0.1        11           0           100%  100%  100%
+ 1000  9  8       1.0         0.1        22           0           100%  100%  100%
+ 1000  9  4       0.1         0.0         0           4             1%    0%    0%
+ 1000  9  4       1.0         0.0         0           4            53%    3%    0%
+ 1000  9  4       0.1         0.1         2           2            13%    1%    0%
+ 1000  9  4       0.1         0.3         7           0           100%  100%  100%
+ 1000  9  4       0.5         0.1        11           0           100%  100%  100%
+ 1000  9  4       1.0         0.1        22           0           100%  100%  100%
+10000  9  8       0.1         0.0         0           8            19%    0%    0%
+10000  9  8       1.0         0.0         0           8            89%   42%    0%
+10000  9  8       0.1         0.1        22           0           100%  100%  100%
+10000  9  8       0.1         0.3        67           0           100%  100%  100%
+10000  9  8       0.5         0.1       111           0           100%  100%  100%
+10000  9  8       1.0         0.1       222           0           100%  100%  100%
+10000  9  4       0.1         0.0         0           4            53%    3%    0%
+10000  9  4       1.0         0.0         0           4            94%   70%    0%
+10000  9  4       0.1         0.1        22           0           100%  100%  100%
+10000  9  4       0.1         0.3        67           0           100%  100%  100%
+10000  9  4       0.5         0.1       111           0           100%  100%  100%
+10000  9  4       1.0         0.1       222           0           100%  100%  100%
+reading: with no standing links the slots carry hourly home rounds from a tenth of 10,000 nodes at 9 seats with under 1% blocked, and daily rounds from all of them; it is standing links that consume the slots: more than L standing shaped links at a seat and no home round runs there again. The canonical's shaped slots are for the last-resort standing set, capped at L by construction; every other homed node is on the bulk plane by Eric's rule, and that spill is what an observer sees
+```
+
+**Reading.** The slots are a loss system: a home round holds one for 4 gaps plus settle
+(19.3 s, settle 10 s **[assumption]**), a standing link holds one for good. With no standing links
+the 8 slots carry hourly home rounds from a tenth of 10,000 nodes at 9 seats with under 1 % blocked
+and daily rounds from all of them; it is standing links that consume the slots, and more than L of
+them at a seat means no home round runs there again. So under Eric's rule the canonical's shaped
+slots are the last-resort standing set, capped at L by construction, and every other homed node
+rounds on the bulk plane. The §7.1 fixed point P = S/(1 − θ/T_home) no longer applies (the gap is a
+constant); E.1's share of rounds that touch a canonical is unchanged, but the share of those on a
+shaped link is the H.3 complement of "blocked".
+
+### 7.1 The floorless arm (sensitivity)
 
 ```text
 relay order (FSD/CIRIS_MESH.md section 1): direct -> contact relay -> canonical. Three facts shape the count:
@@ -698,7 +836,11 @@ constants hold; the link's rate is a class constant and says nothing about N. Th
 capacity columns: nine seats at L = 16 shape 144 homes, 65 % of the 1,000-node demand and 6 % of the
 10,000-node demand; everyone else is redirected or runs unshaped. Neither design makes 10,000 shaped
 homes fit nine seats; (a) answers with minutes of latency and a published N, (b) with an honest
-refusal and a redirect. Section E's standing set is what both have to serve.
+refusal and a redirect. Section E's standing set is what both have to serve. **Ruled:** Eric chose
+(b) with L = 8 (§0 ruling 5). The leak that remains is the second one named in the survey: a
+refused peer's bulk link is a visible spill, an observable mode change from shaped to unshaped on
+that pair. It is accepted, and it is bounded: the spill reveals that the pair is past the bound,
+not N, not timing, not volume inside any shaped link.
 
 ### 9.2 Rotating homes each period is a measured net loss
 
@@ -794,10 +936,9 @@ Recorded as open question 7 in §10.
 4. **Timeouts that follow the agreement** (new): a shaped link's replication timeouts and round
    interval derived from λ. Not a CC matter unless the CC wants the cadence named; raised so the
    constants are not read as normative.
-5. **Inbound asymmetry** (new): the cap bounds a node's send; its receive is the sum of its peers'
-   shares. May a receiver quote the divided share in its offer so that the link runs at the lower of
-   the two and ingress is bounded too, at the price of a sealed re-offer per join (the cost doc
-   declines that today)? Or is ingress the receiver's problem by design?
+5. **Inbound asymmetry** (moot under ruling 5 for shaped links): the bound caps receive as well as
+   send, 8 × 7,000 B/s per class each way (§3.0). It stands only for the floorless arm, where a
+   node's receive is the sum of its peers' shares. Not for the CC now.
 6. **Standing vs opened links** (new): is a canonical link that is opened for a home round and
    closed a shaped link under item 2 "both directions or neither" for its lifetime (yes **[inf]**),
    and does closing and reopening leak anything the standing link does not (link setup is
@@ -806,13 +947,25 @@ Recorded as open question 7 in §10.
    that drops or delays frames on a shaped link (defensive dropping, or a drop-tolerant wrapper as
    Feigenbaum–Johnson–Syverson), or is that attack outside the 1.13.3.1 claim? Edge has neither
    today.
-8. **Bounded shaped-link count** (new, from §9.1, for Eric first): the floorless divide is ruled; the
-   prior art keeps the count bounded with a per-class floor and the excess redirected. Which is the
-   fleet's posture, and if floorless, is the N leak to be stated in the client copy that CC 5.4.3
-   requires at the moment of choosing?
-9. **Stable homing** (new, from §9.2, for Eric first): a stable top-k with re-homing on roster
-   change, or rotation on an unpredictable seed at a months-long period, in place of the per-period
-   rehash of #935.
+8. **Bounded shaped-link count** (RULED, Eric 2026-11-04): "we shape with shaped peers if possible,
+   otherwise refuse and offer unshaped (bulk transfers) if available". BoundedWithFloor, L = 8
+   minus the layer reserve, refusal `link_shaping_home_elsewhere`, bulk link still offered. What
+   remains for the CC is whether "divides a node-wide cap across its shaped links" (5.4.3 item 1)
+   reads as this bound; CC#200 Q4 should be re-put in those words.
+9. **Stable homing** (OPEN, for Eric): both arms are kept. The decision table, k = 2 (§9.2 G.2, a
+   one-year horizon, two roster changes a year **[assumption]**):
+
+   | scheme | M = 3: seats that see a node / P(one adversary seat was a home) | M = 9: same |
+   |---|---|---|
+   | per-period rehash, daily (#935 as proposed) | 3.0 / 100 % | 9.0 / 100 % |
+   | per-period rehash, monthly | 3.0 / 100 % | 8.6 / 95 % |
+   | beacon-seeded, quarterly | 3.0 / 99 % | 5.7 / 63 % |
+   | beacon-seeded, yearly | 2.0 / 67 % | 2.0 / 22 % |
+   | stable top-k, re-homed on roster change | 2.8 / 75 % | 2.4 / 24 % |
+
+   Load balance is identical in every row (the hash's, max/mean 1.04–1.05 at 10,000 / 9). Under the
+   bound (§6.0) rotation cannot move a slot holder, so the choice is about the fallback order's
+   exposure only. Recommendation D stands: stable top-k, or a beacon seed at a months-long period.
 
 ---
 

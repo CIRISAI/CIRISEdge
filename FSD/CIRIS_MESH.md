@@ -892,29 +892,35 @@ Modelled in `FSD/TRANSPORT_TIERS_MODEL.md`, produced by `tools/models/transport_
 (`python3 -I`, standard library, seeded). Eric's rulings of 2026-11-04 (CIRISEdge#935,
 CIRISConstitution#200), in one paragraph each:
 
-**Three tiers.** *Slow shaped:* every ordinary peer that offers a class. A node divides its
-node-wide cap (eight links' worth, 56,000 B/s on `server`) across its shaped links with no floor, so
-the per-link gap is F·N/cap: 2.3 s at 8 shaped peers, 29 s at 100, 4.8 min at 1,000, and the mean row
-wait is one gap. With the fixed 15 s / 30 s replication constants a round survives only at the 8-link
-cap; the model recommends coalescing (one frame per step instead of one per message per plane,
-5× the affordable round rate) and timeouts derived from the agreed λ. *Fast shaped:* the proposed
-`seat` class between serve seats, own budget, 2 frames/s recommended: 84 GB/month per link each way,
-a quarter of the canonical's 4,096 GB quota at nine seats with today's usage and the slow cap.
-*Unshaped:* bulk over 64 KiB and live media, as CC 5.4.3 "two planes" already says. Onion adds no
-tier and no pairwise negotiation (CC 5.4.6 items 1, 5): a relay's layer links are shaped links in N.
+**Three tiers.** *Slow shaped:* every ordinary peer that offers a class. Eric ruled the bound
+(2026-11-04, verbatim: "we shape with shaped peers if possible, otherwise refuse and offer unshaped
+(bulk transfers) if available"): a node keeps L = 8 shaped links (minus the layer reserve while the
+Anonymous Tier runs), each at the full class rate (7,000 B/s on `server`, a 2.3 s gap, 10.7 s p99),
+refuses the ninth shaping peer's row link (`link_shaping_home_elsewhere`) so it homes elsewhere, and
+still offers it an unshaped bulk link. The accepted trade-off is that the refused peer's bulk link is
+a visible spill; the alternative, dividing the cap with no floor, publishes the node's link count on
+every link and reaches 29 s gaps at 100 peers and 4.8 min at 1,000 (kept in the model as the
+sensitivity arm). The bound caps receive as well as send, 56,000 B/s and 145 GB/month each way. With
+every link at the class rate the 15 s / 30 s replication constants hold coalesced and still fail with
+one message per frame across the five bootstrap planes, so the model recommends coalescing and
+timeouts derived from the agreed λ. *Fast shaped:* the proposed `seat` class between serve seats, own
+budget, 2 frames/s recommended: 84 GB/month per link each way, a quarter of the canonical's 4,096 GB
+quota at nine seats with today's usage and the slow cap. *Unshaped:* bulk over 64 KiB and live media,
+as CC 5.4.3 "two planes" already says. Onion adds no tier and no pairwise negotiation (CC 5.4.6 items
+1, 5): a relay's layer links are shaped links inside the reserve.
 
 **Homing (peer of last resort).** Each node ranks the M canonicals by `H(node ‖ canonical ‖ period)`
-and homes on the top k = 2; the rest are an ordered fallback. Load per seat is N·k/M (222 at 1,000
-nodes and 9 seats; 2,222 at 10,000), balanced within 1–8 %. One seat down orphans nobody at k = 2;
-two down orphan 2.8 % at M = 9, who take their next-ranked seat; survivors carry M/(M − f). The roll
-is harmless once each node rolls at its own phase inside the period with make-before-break (about
-one extra link in flight per seat); the stampede to size for is failover, N·k/(M(M − 1)) dials per
-survivor over the jitter window. Homing alone leaves the slow tier at a 10.8 min gap with 10,000
-nodes and 9 seats if every homed link is shaped; what keeps a canonical healthy is the relay order of
-§1: with contact relays a node's canonical rounds are a few per cent of its rounds and row bytes and
-none of its bulk, so the canonical's shaped links are the standing set of nodes with no contact relay
-plus opened-then-closed home rounds at a long cadence, a few tens to a few hundred links, not N·k/M.
-The gauge for the `load_ledger` (§7.4) is open shaped links per canonical, not homed nodes.
+and homes on the top k = 2; the rest are an ordered fallback. Homed nodes per seat are N·k/M (222 at
+1,000 nodes and 9 seats; 2,222 at 10,000), balanced within 1–8 %; under the bound a seat serves L = 8
+of them shaped and refuses the rest to bulk, so homing sets who is refused, not a shaped load. One
+seat down orphans nobody at k = 2; two down orphan 2.8 % at M = 9, who take their next-ranked seat.
+The roll is harmless once each node rolls at its own phase inside the period with make-before-break,
+and under the bound it cannot move a slot holder at all (the new home is full and refuses); the
+stampede to size for is failover, N·k/(M(M − 1)) dials per survivor over the jitter window. The
+seat's shaped slots are a loss system: with no standing links they carry hourly home rounds from a
+tenth of 10,000 nodes with under 1 % blocked; standing links consume them for good, so the slots are
+the last-resort standing set and every other homed node rounds on the bulk plane. The gauge for the
+`load_ledger` (§7.4) is shaped slots held and refusals issued, not homed nodes.
 
 **Prior art, and where it cuts against the rulings.** The model's prior-art section (Tarzan, the
 anonymity trilemma, Tor's guard record with Guard Sets, Herd, Loopix) records three contradictions
@@ -925,7 +931,9 @@ re-homing is a measured net loss for exposure (COGS, Dingledine 2013, Prop 236; 
 stable top-k and a beacon-seeded long period: daily rotation shows a node to all nine seats within
 weeks, a stable top-k to 2.4 in a year, and rotation buys no balance the hash does not already give);
 and Poisson per link beats slots on observability by Loopix's merging property, slots winning only
-the worst-case bound. The active-dropper warning (Levine 2004, Feigenbaum 2010) is an open item:
+the worst-case bound. The first is now ruled (the bound); the second is open for Eric, with the
+exposure numbers as the decision table (a stable top-k shows a node to 2.4 of nine seats in a year,
+a daily rehash to all nine). The active-dropper warning (Levine 2004, Feigenbaum 2010) is an open item:
 edge has no defensive dropping today.
 
 The open CC questions (seat class, rotation vs Poisson, the floor, inbound asymmetry, the dropper)
@@ -1052,3 +1060,6 @@ the same seed gives the same decision-log hash.
 - 2026-11-04: §8 Transport tiers and canonical homing, pointing to `FSD/TRANSPORT_TIERS_MODEL.md`
   and `tools/models/transport_tiers.py` (Eric's rulings on the three tiers and rendezvous homing;
   CIRISEdge#935, CIRISConstitution#200). Sections 8–11 renumbered to 9–12.
+- 2026-11-04: §8 rewritten on Eric's BoundedWithFloor ruling (L = 8 shaped links at the class rate,
+  refuse and offer bulk past the bound); the model's A, D, E recomputed on it; homing rotation left
+  open with the exposure decision table.

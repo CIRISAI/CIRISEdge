@@ -15,7 +15,15 @@ Rulings modelled (Eric, 2026-11-04; CIRISEdge#935; CIRISConstitution#200):
   2. three tiers: slow shaped (the divided cap), fast shaped (the proposed
      ``seat`` class between serve seats, own budget), unshaped (bulk, live media);
   3. canonicals are peers of last resort; nodes home on k of M by rendezvous hash;
-  4. onion is not pairwise (the deal assigns relays), so it adds no negotiation.
+  4. onion is not pairwise (the deal assigns relays), so it adds no negotiation;
+  5. (Eric, later on 2026-11-04, verbatim) "we shape with shaped peers if possible,
+     otherwise refuse and offer unshaped (bulk transfers) if available": the default
+     is BoundedWithFloor, L = NODE_CAP_LINKS minus the layer reserve shaped links,
+     each at the full class rate; at the bound a further shaping peer's row link is
+     refused (`link_shaping_home_elsewhere`) and the peer homes elsewhere; an
+     unshaped bulk link is still offered. Section H models this; A, D and E are
+     recomputed on it there. The floorless divide of ruling 1 stays as the
+     sensitivity arm.
 """
 from __future__ import annotations
 
@@ -51,6 +59,7 @@ VULTR_QUOTA_GB = 4_096      # canonical host egress quota per month (brief)
 TODAY_EGRESS_GB = 215       # canonical host egress today (brief)
 SLOW_CAP_GB = NODE_CAP_B_S * MONTH_S / GB   # 145.2 GB each way at the cap
 
+LAYER_RESERVE_LINKS = 4   # link_shaping.rs DEFAULT_LAYER_RESERVE_LINKS (held out while the Anonymous Tier runs)
 SEED = 20261104
 RNG = random.Random(SEED)
 
@@ -648,6 +657,94 @@ def section_g_dropper() -> None:
     table(["scheme", "a drop is", "a delay is", "status in edge"], rows)
 
 
+# --------------------------------------------------------------------------
+# H. BoundedWithFloor (ruled): L shaped links at the full class rate, the rest refused to bulk
+# --------------------------------------------------------------------------
+def erlang_b(c: int, a: float) -> float:
+    """Blocking probability of an M/M/c/c loss system with offered load a (Erlangs)."""
+    if c <= 0:
+        return 1.0
+    b = 1.0
+    for k in range(1, c + 1):
+        b = a * b / (k + a * b)
+    return b
+
+
+def section_h() -> None:
+    h1("H. BoundedWithFloor (Eric, 2026-11-04): the ruled default, with A, D and E recomputed on it")
+    print("L shaped links per node at the full class rate; link L+1 is refused (link_shaping_home_elsewhere) and "
+          f"offered an unshaped bulk link. L = {NODE_CAP_LINKS} with no layer reserve, "
+          f"{NODE_CAP_LINKS - LAYER_RESERVE_LINKS} while the Anonymous Tier holds its {LAYER_RESERVE_LINKS}; "
+          "L = 16 is a sensitivity row only")
+
+    h2("H.1 the per-link figures are N-independent (this is A under the bound)")
+    rows = []
+    for L, label in ((8, "ruled, no tier"), (4, "ruled, tier reserve held"), (16, "sensitivity")):
+        r = LINK_RATE_B_S if L <= NODE_CAP_LINKS else NODE_CAP_B_S / L
+        lam = r / FRAME_B
+        g = 1 / lam
+        p_wait = erlang_cdf(2, lam, WAIT_TIMEOUT_S) ** 2
+        p_wait_1pf = erlang_cdf(2 * BOOTSTRAP_PLANES, lam, WAIT_TIMEOUT_S) ** 2
+        p_round = erlang_cdf(ROUND_MSGS, lam, ROUND_INTERVAL_S)
+        p_round_1pf = erlang_cdf(ROUND_MSGS * BOOTSTRAP_PLANES, lam, ROUND_INTERVAL_S)
+        rows.append([L, label, f"{r:,.0f}", fmt_s(g), fmt_s(g * math.log(100)), budget_frames(lam),
+                     f"{100 * p_wait:.1f}%", f"{100 * p_round:.1f}%", f"{100 * p_wait_1pf:.1f}%",
+                     f"{100 * p_round_1pf:.1f}%", f"{L * r:,.0f}", f"{L * r * MONTH_S / GB:.0f}"])
+    table(["L", "case", "B/s link", "gap = mean wait", "p99", "frames/W", "both waits <=15s (coalesced)",
+           "round <=30s (coalesced)", "both waits (1/frame x5)", "round (1/frame x5)",
+           "send = receive cap B/s", "GB/mo each way"], rows)
+    print("reading: with every shaped link at 7,000 B/s the round constants hold coalesced (97.7% / 99.9%) and "
+          "still fail one-per-frame with 5 planes (12% / 4%): coalescing and lambda-derived timeouts stay "
+          "recommended. The bound caps RECEIVE as well as send: a peer's link to this node is one of its L, so "
+          f"shaped ingress <= L x 7,000 B/s = {NODE_CAP_B_S:,} B/s, {SLOW_CAP_GB:.0f} GB/month; Q5 is moot for "
+          "shaped links (bulk links were never shaped and are the service ladder's to bound)")
+
+    h2("H.2 homing under the bound (D recomputed): a seat has L shaped home slots; the rest are refused and "
+       "spill to an unshaped bulk link, a visible spill, the trade-off Eric accepted")
+    rows = []
+    for n in (1000, 10000):
+        for m in (3, 9):
+            demand = n * 2 / m
+            for L in (8, 4, 16):
+                for p_shaped in (0.1, 1.0):
+                    want = demand * p_shaped
+                    served = min(L, want)
+                    rows.append([n, m, L, p_shaped, f"{want:.0f}", f"{served:.0f}", f"{100 * served / want:.1f}%",
+                                 f"{want - served:.0f}", f"{m * L}", f"{m * L / (n * p_shaped):.3f}"])
+    table(["N", "M", "L", "p_shaped", "shaped homes wanted/seat", "shaped slots", "served shaped",
+           "spilled to bulk/seat", "fleet shaped slots", "slots per shaping node"], rows)
+    print("a seat down loses its L slots and the survivors cannot absorb them (they are full); the homed nodes "
+          "beyond the slots were already on bulk links, so the failover stampede of D.4 is unchanged in dials "
+          "but changes nothing about shaping. A period roll cannot move a slot holder: the new home is full and "
+          "refuses, make-before-break keeps the old, so under the bound rotation churns refusals, not slots")
+
+    h2("H.3 home rounds on the slots (E recomputed): Erlang-B blocking of an opened-then-closed shaped home round")
+    tau = 10.0
+    hold = ROUND_MSGS * (FRAME_B / LINK_RATE_B_S) + tau
+    print(f"a round holds a slot for 4 gaps + settle = {hold:.1f} s [assumption: settle {tau:.0f} s]; standing "
+          "links hold a slot for good; demand = (N k/M) p_shaped / T_home rounds per second per seat; "
+          "blocked rounds are refused to bulk (or retried)")
+    rows = []
+    for n, m in ((1000, 3), (1000, 9), (10000, 9)):
+        homed = n * 2 / m
+        for L in (8, 4):
+            for p_shaped, p_standing in ((0.1, 0.0), (1.0, 0.0), (0.1, 0.1), (0.1, 0.3), (0.5, 0.1), (1.0, 0.1)):
+                standing = homed * p_shaped * p_standing
+                free = max(0, L - int(round(standing)))
+                cells = [n, m, L, p_shaped, p_standing, f"{standing:.0f}", free]
+                for t_home in (600, 3600, 86400):
+                    lam = homed * p_shaped / t_home
+                    a = lam * hold
+                    cells.append(f"{100 * erlang_b(free, a):.0f}%")
+                rows.append(cells)
+    table(["N", "M", "L", "p_shaped", "p_standing", "standing", "free slots", "blocked @600s", "@1h", "@24h"], rows)
+    print("reading: with no standing links the slots carry hourly home rounds from a tenth of 10,000 nodes at "
+          "9 seats with under 1% blocked, and daily rounds from all of them; it is standing links that consume "
+          "the slots: more than L standing shaped links at a seat and no home round runs there again. The "
+          "canonical's shaped slots are for the last-resort standing set, capped at L by construction; every "
+          "other homed node is on the bulk plane by Eric's rule, and that spill is what an observer sees")
+
+
 def main() -> None:
     print("CIRISEdge transport tiers + canonical homing model (seed %d)" % SEED)
     section_a()
@@ -658,6 +755,7 @@ def main() -> None:
     section_f()
     section_g()
     section_g_dropper()
+    section_h()
 
 
 if __name__ == "__main__":
