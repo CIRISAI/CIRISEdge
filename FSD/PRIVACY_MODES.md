@@ -532,6 +532,8 @@ federation ID does not find the node, and it is reachable only by its owner's no
 makes announcing a MUST only for serve seats; the wider rule is the service's. So announce off is a real choice with a
 real cost, on the Join screen in the substrate's words, and rung 1's feature list assumes on.
 
+**Two consents, not one (Eric, 2026-11-04): "1) announce (be found) 2) share traces".** Announcing authors a `consent:replication` grant to each canonical with the prefixes `ownership:` and `self:delegates_to:`. That makes the canonical a replication peer; Key, IdentityOccurrence and TransportDestination reach it by publish set and announced reach, without reading the grant. The canonical therefore holds who owns the node, its keys and how to reach it. It does not get traces unless the person shares them. **That last sentence is not yet true:** prefixes place a row by the union of all grants (`resolve_row_placement`) and the serve path tests send-set membership, so one default contact grant carrying `trace:` promotes traces to a canonical that is a consent peer with `infra:serve` [read, not witnessed]. Server owes: no grant carries `trace:` unless that consent is on, and turning it off narrows existing grants. No user-facing text claims it until then.
+
 ### 6.6 Who supplies what
 
 - **One owner: the node.** It serves the table, in the disclosure's envelope (`{"data": …}`). Reading:
