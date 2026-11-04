@@ -428,10 +428,11 @@ and this one needs a live preview.
 | Step | Choice | Options | Preselected | Control |
 |---|---|---|---|---|
 | Join | Announce (the substrate's words; **unchanged, one control**) | on / off | **On** (`announceOwnership = true`, `SetupState.kt:844`). Not offered to minor or undeclared accounts | `toggle_announce_ownership`, `net.announce_ownership` |
-| Privacy | The rung | rungs 1–3, §6.3 | Per class, §6.1 | `net.shaping_opt_in`, `net.shaped_only` |
+| Privacy | The rung | rungs 1–3, §6.3 | Per class, §6.1 | `net.shaping_opt_in`, `net.shaping_opt_in_cellular`, `net.shaped_only` |
 | Privacy | Helping others connect | on / off | §6.8 | `net.relay_offering` |
 
-The radio is one control over those keys, so a contradictory combination cannot be chosen. The three `net.*` names
+The radio is one control over those keys, so a contradictory combination cannot be chosen, and the rung is read from them, never stored: rung 1 has both opt-ins off, rung 2 has at least one on with
+`net.shaped_only` off, rung 3 has `net.shaped_only` on and both opt-ins on. On a phone the two network controls replace rung 2's single on-state (§6.8). The `net.*` names
 are server's. The helping choice is shown only when rung ≥ 2, the Join answer was announce on, and the node is not
 client-only (§5.4).
 
@@ -586,7 +587,9 @@ real cost, on the Join screen in the substrate's words, and rung 1's feature lis
 the month figures are a ceiling for a device awake all month.
 
 **A phone chooses each network separately (settled, Q8).** `phone-wifi` and `phone-cellular` are separate classes the person turns on separately, so "on Wi-Fi only" exists. Today `DeviceState::with_network` keeps one
-`shaping_opt_in` across a move (E17). A phone's option states each class's figures on its own control. Wi-Fi-only reveals only that the phone moved to cellular, which is already conceded (CC 5.4.3 item 5).
+`shaping_opt_in` across a move (E17). A phone's option states each class's figures on its own control. The two controls appear under "Hide when I talk": selecting it turns Wi-Fi on and mobile data off, and turning both off returns to "Everything on", so that option with both off cannot be reached.
+
+**Rung 3 is one setting for the node, never per network.** §3.3 binds the node: a Wi-Fi-only rung 3 would carry rows on unshaped links after a move to cellular, which is the fallback rule 6 forbids and which makes "Always" false. So choosing rung 3 turns both opt-ins on and shows no network controls, and the option states the cellular figures (§3.2). Leaving it for rung 2 keeps both on until the person changes them. Wi-Fi-only reveals only that the phone moved to cellular, which is already conceded (CC 5.4.3 item 5).
 
 ### 6.9 States
 
@@ -729,7 +732,7 @@ behaviour on every plane and depends on the canonical shaping (§6.11).
 | 4 | Item 10 | An anonymous peer has no announced identity and is reached only at its rendezvous |
 | 5 | Minors and rung 4 | No: a minor's node has no federation-scope binding and does not publish at federation scope |
 | 7 | Rung 3 in v44 | Listed, disabled, with the one-line reason |
-| 8 | Wi-Fi-only shaping | Yes: `phone-wifi` and `phone-cellular` are separate classes the person turns on separately. It reveals only that the phone moved to cellular (item 5) |
+| 8 | Wi-Fi-only shaping | Yes: `phone-wifi` and `phone-cellular` are separate classes the person turns on separately. It reveals only that the phone moved to cellular (item 5). The controls sit under rung 2; rung 3 is node-wide, §6.8 |
 | 9 | Rung 3 before rung 4 | Yes, by definition; shaped-only is implied by the mode. Closed |
 | 10 | Helping | On at rung 2, off at rung 3; the wizard says "You can connect through others, but others can't connect through you.". A rung 3 node is a net consumer, fine while rare (`formal/transport_tiers`) |
 | 11 | Onion and anonymous mode | One thing, CC 5.4.6 item 1. Held; a separate identity; first run or never. Closed |
