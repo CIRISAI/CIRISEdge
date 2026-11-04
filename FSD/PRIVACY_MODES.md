@@ -650,7 +650,7 @@ Eric's fleet default is on for `server` (CC 5.4.3), but the canonical has no wiz
   the DB.
 - **A shaped link sheds whole.** Tier 1 (Admit-close): no new shaped links for non-obligation peers: refused with referrals, reports zero slots.
   Tier 2: may close shaped links, newest first, for non-obligation peers, never the owner's devices or a `seat` link. A closure is visible, and that is
-  the accepted cost; it says a link closed, not how loaded the rest are. [Proposed; E15.]
+  the accepted cost; it says a link closed, not how loaded the rest are. As built (`feat/v44-status-shed`): one link a second, links this node dialled are not closed, and a refusal at tier 1 carries `load_shed:shaped`.
 - **Rows keep their place.** Tier 2 keeps chat and contacts on the shaped link at the unchanged real budget.
 - **The slow path is bulk.** B-pause stops it at tier 2 for non-owner peers (`CIRIS_MESH.md` §7.2), so a rung 3 file waits, by kind, and the row does not.
 - The ladder and the shaper are not yet on one branch: `feat/onion-v44` has no `load_ladder`; v44 integration brings them together.
