@@ -528,7 +528,7 @@ choice reads the Join answer (§5.4). An anonymous identity never announces and 
 **"Base is all features" holds only with announce on.** The wizard preselects on because "A node that does not announce
 gets no service access on the mesh and no agent services" (`mesh.announce_requirement`, `peer.rs:523`). The layer below,
 `net.announce_ownership`, defaults false (`config_reconcile.rs:207`) for a node no wizard has touched. Off, a bare
-federation ID does not find the node, and it is reachable only by its owner's nodes and by whoever holds a code. CC 5.4.6
+federation ID does not find the node. **Two costs (CC rc17, 5.4.6, 4.4.3.2):** it is reached only by its node code, handed directly by its owner, and it cannot take part in a public group, because open admission needs a live federation-scope binding: the room's rows are served to strangers. An anonymous node is unannounced, so it is never in a public room either (`public_room_needs_announce`, `formal/anonymous`). Its owner's own nodes still reach it. CC 5.4.6
 makes announcing a MUST only for serve seats; the wider rule is the service's. So announce off is a real choice with a
 real cost, on the Join screen in the substrate's words, and rung 1's feature list assumes on.
 
