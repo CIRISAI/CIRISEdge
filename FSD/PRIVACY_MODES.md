@@ -1,6 +1,7 @@
 # FSD — Privacy modes: the first-run choices, what each one gives, what each one costs
 
-**Status:** proposed, for lock by Eric and the CC. Nothing here was built or run for this document.
+**Status: LOCKED** by the CC under Eric's delegation, 2026-11-04, pending only stable homing (Eric's; out of scope here beyond
+this reference), Q16 and Q6. Nothing here was built or run for this document.
 **Direction:** Eric, 2026-11-04: "make sure the first run wizard choices are clear - with benefit and
 downside. … There should be 3 lists of items that change as the choices change: features, performance,
 and privacy level - base is all features, good privacy. If they enable shaped traffic by default, slower
@@ -273,14 +274,15 @@ wording are rewritten then. A node in anonymous mode keeps public reading and ps
 | Ordinary contacts | Those who shape | **None under an announced identity, until #202.** It has no route to hand. A contact exists only through its rendezvous, and it is reached there, answers through its own circuit, and never goes direct; the announced peer's client says so (item 10). The mailbox is not built (CIRISPersist#1149) |
 | Calls, streams | Refused | Refused: `onion_anonymous_no_media` (`edge:src/onion/runtime.rs:202`; `av_call.rs:373`; CC 5.4.3 Two planes) |
 | Files, images | Slow path | Not through the tier today [inf]; the CC says it "publishes and reads rows" |
+| Blocking | Normal | Readers may block a pseudonym like anyone; "a pseudonym has no reputation and can be blocked like anyone" may be said (`formal/anonymous`) |
 | Public posts | Signed by you, with your standing | Through the tier, pseudonymous, no reputation. An item may span packets on one route within the hour (item 3 pins packet length, not one packet per item). A body is 8,174 B (`packet.rs:87`) and a pseudonym row carries its roughly 17 KB key record inline (`ONION_TIER_MODEL`, line 82), so a row is about three packets [inf]. That is a fit cost, not a bar. Edge builds one packet today (E9) |
 | Your other devices | Normal | **None.** No self roster shared with any announced identity. Add-device does not apply: a person who wants both runs two nodes |
 | Agent, services | Normal | **None as the rule stands.** See below |
-| Helping | Your choice | Relays by default in the tier (item 1). Item 4's relay test needs an owner-bound identity and an announced row: Q17 |
+| Helping | Your choice | **Never a relay** (the CC's answer, Q17; rc17 at 330094e does not yet carry the correction) |
 
 **Service access.** An anonymous node never announces, and Join's rule is plain: "A node that does not announce gets no service access on the mesh and no agent services" (`peer.rs:523`).
 As the rule stands, **a node in anonymous mode gets neither**, and the choice says so before keys exist. The Join announce control and the AI step do not apply to it: they are not shown.
-*Proposed; pending Eric, Q17.*
+Whether that stands is Eric's, at the hold's lift (§8).
 
 ### 4.3 Performance
 
@@ -366,13 +368,14 @@ not give: nothing "doesn't lead back to you", nothing "hidden everywhere". Place
 
 - **Everything on.** "What you say in your groups is encrypted and outsiders can't read it. Someone watching the network can see who your
   device connects to, that your groups exist and roughly how big they are, and when you are active."
-- **Hide when I talk.** "With people who also chose this, a watcher can't see when you send or how much. A watcher can still see who you connect to,
-  and your calls and large files, and everything with people who didn't choose this. Messages wait about {gap_s}. It uses up to {gb_month_cap} GB a month each
+- **Hide when I talk.** "This protects you with others who shape. On connections where both sides chose this, a watcher can't see when you send or how much. A watcher can still see who
+  you connect to, your calls and large files, and anything on a connection beside it. Messages wait about {gap_s}. It uses up to {gb_month_cap} GB a month each
   way, whether you send anything or not."
 - **Always hide when I talk.** "A watcher can't see when you send or how much, with anyone you can reach. It can still see who you connect to and that your
   groups exist. No calls or streams. A 1 MB file takes {file_1mb_s}. {contacts_unreachable} of your {contacts_total} contacts can't be reached: only people who also
-  chose this can be."
-- **A separate anonymous identity (listed, held).** Only what §6.2 shows. The full wording is written when the hold lifts, because rooms change it.
+  chose this can be. You take a seat and give none."
+- **A separate anonymous identity (listed, held).** Only what §6.2 shows. The full wording is written when the hold lifts, because rooms change it. It may then say "a pseudonym has no
+  reputation and can be blocked like anyone".
 
 A phone's option adds: "While your phone sleeps its connections close, so a watcher can see when it is awake. It uses data only while the app is awake."
 
@@ -389,17 +392,16 @@ Wi-Fi while charging (`relay_offering`, `edge:src/onion/policy.rs`; CC 5.4.6 ite
   1 is never referred, whatever the default says. **Moving to rung 2 is what starts the referrals**, and it does
   so silently under today's default. The wizard shows relay offering on the same screen as the rung, right after
   it, whenever rung ≥ 2.
-- **It spends the same eight slots.** A referred stranger holds a slot your contacts could use. At rung 3,
-  where a slot is the only way to reach anyone, that matters most. Proposed default: off at rung 3 for home and
-  phone; the person may turn it on. Q10.
+- **It spends the same eight slots.** A referred stranger holds a slot your contacts could use. **Settled: on at rung 2, off at rung 3.** The rung 3 option says "you take a seat and give none":
+  a rung 3 node is a net consumer, fine while rare (`formal/transport_tiers`).
 - **It must not contradict announce.** The CC refers "announced nodes", and "announces" in 5.4.6 means an owner
   binding at federation scope. The code's test is presence in the peer table (`pick_referrals`,
   `reticulum.rs:14755`), which is the Reticulum announce [inf]. A home with `net.announce_ownership` off and relay
   offering on would be referred while "never listed". Rule: the choice is not shown on an unannounced node (it reads the Join answer) until E10 checks the binding.
 - **`FSD/CIRIS_MESH.md` §3.2 is stale here:** it says the endpoint "MUST be served only to the offering node's
   send set". CC rc17 and Eric's 2026-11-04 ruling supersede it for referrals.
-- **Phones.** Phones are client-only (`compose::client_only_wanted`): no listener, nothing to offer. The helping choice is not shown on a client-only
-  node. That conflicts with referrals, which count a phone on Wi-Fi while charging (`relay_offering`), and with ruled P-R1 (`CIRIS_MESH.md` §3.2): E14, Q14.
+- **Phones: a gap, not a conflict.** CC 5.4.6's device policy says a phone relays on Wi-Fi while charging; the text does not change. v44's phones are client-only (`compose::client_only_wanted`): no listener, nothing to
+  offer. The text is ahead of the code. The helping choice is not shown on a client-only node, and **referrals must not count a phone until it can relay** (E14). Today `relay_offering` still reports a phone's slots.
 - **Anonymous relaying is different.** Tier relaying is default-on so that "running a relay identifies no one" (1.13.3.3 guidance). It is stated as part of
   rung 4, not this choice.
 
@@ -410,7 +412,7 @@ Wi-Fi while charging (`relay_offering`, `edge:src/onion/policy.rs`; CC 5.4.6 ite
 ### 6.1 The questions Client asked
 
 1. **The default is per class.** Home and phone: rung 1 preselected. Server: rung 2 preselected, subject to the
-   rollout gate (§6.11, Q15). A server operator sees the same ladder with its cost stated.
+   rollout gate (§6.11). A server operator sees the same ladder with its cost stated.
 2. **"Disable anything but shaped traffic" is a new control**, `net.shaped_only`, shown as rung 3. It is not
    announce, which stays one control on the Join step.
 3. **Calls at rung 2 still run, unhidden,** and the privacy list says so.
@@ -484,7 +486,7 @@ The names are proposed for `docs/five-year-old-test.md` and are settled before t
 | | 1 Standard | 2 Shaped | 3 Shaped only |
 |---|---|---|---|
 | **Name on screen** | **Everything on** | **Hide when I talk** | **Always hide when I talk** |
-| **One line** | Everything works. What you say is private. When you talk is not. | Everything works. With people who also choose this, a watcher can't see when you talk. | A watcher can't see when you talk, with anyone you can reach. No calls. Files take a long time. You can only reach people who also chose this. |
+| **One line** | Everything works. What you say is private. When you talk is not. | Everything works. On connections where both sides chose this, a watcher can't see when you talk. | A watcher can't see when you talk, with anyone you can reach. No calls. Files take a long time. You can only reach people who also chose this. |
 | **Benefit** | A message arrives in under a second | A watcher can't see when or how much you send to people who also chose this | No call or file shows a watcher what you are doing, because there are none |
 | **Downside** | A watcher can see when you are active | Each message waits about {gap_s}. Uses data whether you send or not. Calls and files can still be seen | No calls or streams. A 1 MB file takes {file_1mb_s}. People who didn't choose this can't be reached |
 | **Messages, rooms, reactions** | Yes | Yes | With people who also chose this |
@@ -500,7 +502,7 @@ The names are proposed for `docs/five-year-old-test.md` and are settled before t
 | **Data** | What you use | Up to {gb_month_link} GB a month for each connection, {gb_month_cap} GB at most, each way, whether you send or not. Phones: only while the app is awake (§6.8) | Same |
 | **Service access, agent** | With announce on | Same | Same |
 | **Battery on a phone** | Normal | Uses more, not yet measured | Same |
-| **Hidden from outsiders** | What you say | + when and how much, with people who also chose this | + when and how much, with everyone you can reach |
+| **Hidden from outsiders** | What you say | + when and how much, on connections where both sides chose this | + when and how much, with everyone you can reach |
 | **Still visible** | a, b, c, d | a, b, d; c for calls, files and people who didn't choose this | a, b, d |
 
 The base rung's `downside` MUST NOT be empty. The (a)–(d) entries are served as sentences (§5.1, §5.3).
@@ -576,16 +578,15 @@ real cost, on the Join screen in the substrate's words, and rung 1's feature lis
 | Preselected rung | 1 | 1 | 1 | 2, gated (§6.11) |
 | Class | `home` | `phone-wifi` | `phone-cellular` | `server` |
 | Shows | §6.3 | Wi-Fi and cellular figures | Same, cellular first | §6.3, server figures |
-| Rung 3, once offered | Yes | Yes | Yes, "a message takes about 47 s, up to 7.3 GB a month each way" | Yes |
-| Helping others connect | On at rung 2, off at rung 3 (Q10), if announced | **Not shown**: client-only (§5.4) | **Not shown** | On |
+| Rung 3, once offered | Yes | Yes, on Wi-Fi | Yes, "a message takes about 47 s, up to 7.3 GB a month each way" | Yes |
+| Helping others connect | On at rung 2, off at rung 3, if announced | **Not shown**: client-only (§5.4) | **Not shown** | On at rung 2, off at rung 3 |
 
 **A phone pays only while awake.** `enter_background` suspends the transport, and suspend closes every link
 (`edge:fix/v44-first-contact src/transport/reticulum.rs:18681`). So "whether you send or not" is true only while the app runs;
 the month figures are a ceiling for a device awake all month.
 
-**A phone's opt-in follows it.** `DeviceState::with_network` keeps `shaping_opt_in` across a move: a person who chose rung 2 on
-Wi-Fi is shaping on cellular, at the cellular cost, up to 14.6 GB a month both ways. So a phone's option MUST state both
-figures at the choice. There is no "Wi-Fi only" setting (Q8).
+**A phone chooses each network separately (settled, Q8).** `phone-wifi` and `phone-cellular` are separate classes the person turns on separately, so "on Wi-Fi only" exists. Today `DeviceState::with_network` keeps one
+`shaping_opt_in` across a move (E17). A phone's option states each class's figures on its own control. Wi-Fi-only reveals only that the phone moved to cellular, which is already conceded (CC 5.4.3 item 5).
 
 ### 6.9 States
 
@@ -621,19 +622,16 @@ announces (item 1). A person who wants both runs two nodes.
 Routes already handed out cannot be recalled: turning helping off stops referrals, and strangers who hold the route keep it. The
 wizard says so.
 
-### 6.11 Existing installs, and the server default
+### 6.11 Existing installs, and the server default (settled, Q15)
 
 Eric's fleet default is on for `server` (CC 5.4.3), but the canonical has no wizard, and existing installs never see one.
 
-- **A default with a cost and no statement is what CC 5.4.3 forbids.** So S1 flips nothing on upgrade. A node that already exists keeps
-  shaping `off` until its owner chooses; an operator notice (startup log, CSD-032 surface, the queue once #851 exists) states the
-  cost and the choice. Only a fresh install with a wizard gets the preselected rung.
-- **The canonical.** S1 ships the setting with the canonical's value **OFF** until the bridge has measured bandwidth and CPU there, on
-  Eric's go. Eric's decision, Q15. `every value stays a per-node setting` permits it.
-- **A `server` default elsewhere is a separate call,** also Q15.
-- **Consequence.** While the canonical is off, rung 2 on a phone shapes toward nobody who has not also opted in, and pays only for
-  those links; and rung 3 could not reach the canonical at all. So rung 3 stays disabled at least until the canonical shapes, and
-  rung 2's wording says "people who also chose this".
+- **The class default ships on.** A fresh install of class `server` gets rung 2 preselected, cost stated.
+- **No flip on upgrade.** "A default is never silent about its cost", so S1 flips nothing. A node that already exists keeps shaping `off` until its owner chooses; an operator notice (startup log, CSD-032 surface, the queue once
+  #851 exists) states the cost and the choice.
+- **The canonical stays OFF until measured.** It is a per-node setting ("every value stays a per-node setting"). The bridge measures bandwidth and CPU there; turning it on is Eric's go. **Nothing claims the canonical shapes.**
+- **Consequence.** While the canonical is off, rung 2 on a phone shapes toward nobody who has not also opted in, and pays only for those links; rung 3 could not reach the canonical at all. So rung 3 stays disabled at least until the
+  canonical shapes.
 
 ### 6.12 Shaping under load shedding (settled)
 
@@ -663,7 +661,7 @@ Eric's fleet default is on for `server` (CC 5.4.3), but the canonical has no wiz
 | E1 | `shaped_only`: deadline on inbound no-offer links, refuse bulk dials and inbound bulk, refuse media and streams by token, close unshaped links on turning on (§3.4) | 3 | Later |
 | E2 | Close running unshaped row links on an upgrade | 2 | v44 |
 | E3 | **Required by CC:** the slow path yields to rows; a row behind a file is a starved row | 3; also rung 2 NAT case | With E1; the NAT case v44 |
-| E4 | **Required by CC 5.4.3 item 4:** shape the derived-address link at rungs 2 and 3. Today `shaping_applies_to` excludes it. Slots and chunk lanes per Q16 | 2, 3 | v44 for rung 2's claim, or the copy keeps saying so |
+| E4 | **Required by CC 5.4.3 item 4:** shape the derived-address link at rungs 2 and 3. Today `shaping_applies_to` excludes it. Slots and chunk lanes per Q16 | 2, 3 | **Next release.** The wizard's line stays true ("on connections where both sides chose this"); the CC's register row states which links the server default covers until then |
 | E5 | Bulk by size, not kind: small attachments ride shaped, up to the window's reach or the row limit | 2, 3 | v44 |
 | E6 | `#935` fallback order and `#939` displacement | 2, 3 | Tracked |
 | E7 | `ROW_LEAVE_MAX` scaled to the class, or a class row limit | 2, 3 on phones | v44 |
@@ -673,17 +671,18 @@ Eric's fleet default is on for `server` (CC 5.4.3), but the canonical has no wiz
 | E11 | Correct `docs/LINK_SHAPING_COST.md`, the `FLEET_DEFAULTS` comment (timers), and the `reticulum.rs:11727` comment | n/a | v44 |
 | E12 | Onion gates, §4.5 | 4 | Later |
 | E13 | Rooms over the onion, after CIRISConstitution#202 and `FSD/ONION_ROOMS_MODEL.md`: scoped bodies through the tier, row fit, delivery path, then the wording of §4 and the full option. **This lifts the hold** | 4 | Later; the tier's goal |
-| E14 | A client-only node reports no slots and is never referred (`relay_offering` does not see it today) | 2 | v44 |
+| E14 | A client-only node reports no slots and is never referred: referrals do not count a phone until it can relay (`relay_offering` does not see it today) | 2 | v44 |
+| E17 | Per-class opt-in: `phone-wifi` and `phone-cellular` separate; `with_network` keeps both (Q8) | 2 | v44 |
 | E15 | Shed levers on shaped slots, §6.12 | 2 | v44 |
-| E16 | The mode is fixed at identity creation: no live toggle (`onion_set_enabled`, `OnionPolicy::enabled`), refusal on any node that has announced, never announces, only layer and rendezvous links, pseudonym for everything published | 4 | Later |
+| E16 | The mode is fixed at identity creation: no live toggle (`onion_set_enabled`, `OnionPolicy::enabled`), refusal on any node that has announced, never announces, never relays, only layer and rendezvous links, pseudonym for everything published | 4 | Later |
 
 **Server**
 
 | # | Item | Rung | v44? |
 |---|---|---|---|
-| S1 | Compose reads the `net.*` settings and passes the class. Canonical value OFF; no flip on upgrade (§6.11) | 2 | 0.5.245, Q13 |
-| S2 | `/v1/setup/privacy-choices`: read and loopback-gated write pre-claim, owner session post-claim; table evaluated for class and locale; params added to `DisclosureString` | all | With C1, Q13 |
-| S3 | Live re-apply through edge, §6.10; the hold file, §6.7 | all | With C1, Q13 |
+| S1 | Compose reads the `net.*` settings and passes the class. Canonical value OFF; no flip on upgrade (§6.11) | 2 | 0.5.245 |
+| S2 | `/v1/setup/privacy-choices`: read and loopback-gated write pre-claim, owner session post-claim; table evaluated for class and locale; params added to `DisclosureString` | all | With C1 (0.5.239) |
+| S3 | Live re-apply through edge, §6.10; the hold file, §6.7 | all | With C1 (0.5.239) |
 | S4 | Pending items carried into the queue (#851); interim notice on CSD-032's surface | all | With #851 |
 | S5 | Media and stream routes answer the refusal tokens in plain words | 3, 4 | Later |
 | S6 | The listing's item and count now; later, minting the separate identity from the first-run choice, with no shared roster and no linking row, and the signed statement under both keys | 4 | Listing with C1; the rest later |
@@ -693,13 +692,14 @@ Eric's fleet default is on for `server` (CC 5.4.3), but the canonical has no wiz
 
 | # | Item | Rung | v44? |
 |---|---|---|---|
-| C1 | PRIVACY step, radio, lists, states of §6.9, tags, strings in all 29 languages, not before 0.5.239 | all | 0.5.239, Q13 |
+| C1 | PRIVACY step, radio, lists, states of §6.9, tags, strings in all 29 languages, not before 0.5.239 | all | 0.5.239 |
 | C2 | Device facts to the node before the table is read | phones | With C1 |
 | C3 | Later-change surface in CSD-032 with the warnings of §6.10 | all | With C1 |
 | C4 | Per-contact "didn't choose this" marker; refusals in contact view | 3 | Later |
 | C5 | The add-device item, after the join, in CSD-093 | all | With C1 |
 | C6 | Names through `docs/five-year-old-test.md`, before translation | all | With C1 |
 | C8 | The held line before `mintUserIdentity`, after the age band | 4 | With C1 |
+| C9 | Separate Wi-Fi and cellular controls on a phone | 2 | With C1 |
 | C7 | Correct CIRISClient#272: it carries the old timer figures | all | Now |
 
 **Agent**
@@ -719,41 +719,36 @@ behaviour on every plane and depends on the canonical shaping (§6.11).
 
 ## 8. Questions
 
-**Answered by the CC, 2026-11-04.**
+**Settled by the CC, under Eric's delegation, 2026-11-04.**
 
-| # | Question | Answer |
+| # | Question | Settled |
 |---|---|---|
-| 1 | Timer figures | Corrected in rc17 (2ad9675): the link's agreed mean, about 2.3 / 5.8 / 11.6 / 47 s at the 16 KB frame. The wizard shows the served value |
-| 2 | Slow path; small images | Admissible: a chunk MAY ride a shaped link chunk by chunk when the node has no bulk link, within the row budget, rows first. Small images are by size in the CC, by kind in edge until E5 |
-| 3 | Scoped lanes | Item 4 is normative: at rungs 2 and 3 the derived-address link itself is shaped, and a scoped body MUST NOT move onto the identity link when a direct path exists. Edge's rule is a gap: E4 |
-| 4 | Item 10 | An anonymous peer has no announced identity and is reached only at its rendezvous. Eric's ruling on Q11 makes that the whole rung |
+| 1 | Timer figures | rc17 (2ad9675): the link's agreed mean, about 2.3 / 5.8 / 11.6 / 47 s at the 16 KB frame. The wizard shows the served value |
+| 2 | Slow path; small images | A chunk MAY ride a shaped link chunk by chunk when the node has no bulk link, within the row budget, rows first. Small images are by size in the CC, by kind in edge until E5 |
+| 3 | Scoped lanes | Item 4 is normative: at rungs 2 and 3 the derived-address link itself is shaped, and a scoped body MUST NOT move onto the identity link when a direct path exists. Edge gap, E4, next release |
+| 4 | Item 10 | An anonymous peer has no announced identity and is reached only at its rendezvous |
 | 5 | Minors and rung 4 | No: a minor's node has no federation-scope binding and does not publish at federation scope |
+| 7 | Rung 3 in v44 | Listed, disabled, with the one-line reason |
+| 8 | Wi-Fi-only shaping | Yes: `phone-wifi` and `phone-cellular` are separate classes the person turns on separately. It reveals only that the phone moved to cellular (item 5) |
+| 9 | Rung 3 before rung 4 | Yes, by definition; shaped-only is implied by the mode. Closed |
+| 10 | Helping | On at rung 2, off at rung 3; the wizard says "you take a seat and give none". A rung 3 node is a net consumer, fine while rare (`formal/transport_tiers`) |
+| 11 | Onion and anonymous mode | One thing, CC 5.4.6 item 1. Held; a separate identity; first run or never. Closed |
+| 12 | Homes | "protects you with others who shape" is enough with the four stated things |
+| 13 | Scope | S1 in 0.5.245; route, table and hold with client 0.5.239 |
+| 14 | Phones and relaying | The text stands; v44's client-only phones are text ahead of code, a gap. Referrals must not count a phone until it can relay (E14) |
+| 15 | Server default | Canonical OFF until measured, per-node setting, shipped class default on, nothing claims the canonical shapes; turning it on is Eric's go. No flip on upgrade |
+| 17 | Anonymous node and relaying | It is NOT a relay. The CC's answer; item 1 at rc17 330094e still reads "it relays onion traffic for others by default", so the correction has yet to land there |
 
-**Ruled by Eric, via the CC.**
+`formal/anonymous` proves the mode's promises.
 
-9. **Rung 3 before rung 4:** yes, by definition. Shaped-only is implied by the mode.
-11. **The onion and anonymous mode:** one thing, CC 5.4.6 item 1. Closed. Held until rooms ride the tier; a separate identity; first run or never.
+**Still open; the lock waits on these only.**
 
-**Open with the CC.**
+6. **Rooms over the onion:** CIRISConstitution#202. Nothing user-facing mentions them until ruled and working.
+16. **Scoped links and the eight.** Does a shaped derived-address link count within the eight? Does one person take two slots, one identity and one scoped? Is one shaped lane per address enough for chunk pulls? *Proposed: yes, and one
+    link per peer where the two can share.* If they all count, a room of more than eight direct members cannot be fully direct at rungs 2 and 3.
+- **Stable homing:** Eric's; referenced here, not in this FSD's scope (CIRISEdge#935).
 
-6. **Rooms over the onion:** CIRISConstitution#202. Publication-only in every user-facing line until it is ruled.
-16. **Scoped links and the eight.** Does a shaped derived-address link count within the eight? Does one person take two slots, one identity and one
-    scoped? Is one shaped lane per address enough for chunk pulls? *Proposed: yes, and one link per peer where the two can share.* If they all
-    count, a room of more than eight direct members cannot be fully direct at rungs 2 and 3.
-
-**For Eric.**
-
-7. **Rung 3 in v44.** *Proposed: listed, disabled.*
-8. **Phones.** Should rung 2 have "on Wi-Fi only"? Today the opt-in follows the phone onto cellular.
-10. **Helping at rung 3.** Off by default for home?
-12. **Homes.** With shaping off for homes, rung 2 protects little beyond other opt-ins. Is "people who also chose this" enough?
-13. **Scope.** Server recommends S1 in 0.5.245, S2 and S3 with C1 (client 0.5.239). Accept?
-14. **Phones and relaying.** Ruled P-R1 (`CIRIS_MESH.md` §3.2) and CC 5.4.6 item 1 say a phone relays on Wi-Fi while charging. Phones are client-only
-    (`compose::client_only_wanted`), so there is nothing to offer, and edge's `relay_offering` still reports slots (E14). Keep client-only, or change it?
-15. **The server default.** When does the canonical turn on, after the bridge's bandwidth and CPU measurement? Is a `server` default elsewhere on, off, or
-    the owner's on upgrade?
-17. **Service access for the separate identity.** Item 1 settles identity, the hold and first-run-or-never. What stays open: as the rule stands it gets no service access and no agent services. Does that stand when the hold lifts?
-    *Proposed: yes, stated before keys are made, with no AI step.* And for the CC: item 4's relay test needs an owner-bound identity and an announced row, against item 1's default relaying.
+**Eric's, at the hold's lift, and not part of the lock:** service and agent access for an anonymous identity (§4.2).
 
 ---
 
@@ -770,3 +765,4 @@ exact size of a pseudonym row; end-to-end first contact at any rung; battery at 
 - 2026-11-04: first draft, with Server's, Client's and the CC reader's inputs; Eric's rooms-over-onion goal recorded as a goal, not a claim.
 - 2026-11-04: amended with Server's, Client's and the CC's reviews; rc17 2ad9675's timers; Eric's ruling that the onion and anonymous mode are one rung; load shedding settled (§6.12).
 - 2026-11-04: rc17 ae86ea0: rung 4 is held, a separate identity, first run or never; moved off the reversible ladder to before identity creation.
+- 2026-11-04: the CC's answers under Eric's delegation applied; LOCKED pending stable homing, Q16 and Q6.
