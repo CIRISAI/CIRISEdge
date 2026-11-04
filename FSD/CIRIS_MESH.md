@@ -510,11 +510,11 @@ threshold drops out of E4. That is an eligibility change, not a weight change.
 
 | Attack | Possible? | Bound |
 |---|---|---|
-| Drop or withhold | yes | C1 sees loss or silence. C6 moves it to `Suspected` in 1.5 s and `Down` in 5 s. The warm standby takes over (make-before-break where degradation is gradual). There is no stall longer than the failover bound (§10 S3) |
+| Drop or withhold | yes | C1 sees loss or silence. C6 moves it to `Suspected` in 1.5 s and `Down` in 5 s at depth 0, scaled by (2+depth)/2 for a relay deeper in the tree (2.25 s and 7.5 s at depth 1). The warm standby takes over (make-before-break where degradation is gradual), within the failover bound (§10 S3). **Not covered:** with no other path delivering, the idle check reads silence as an idle stream, so a sole black hole, or a primary and standby that both drop, does not fail over (CIRISEdge#945). Standing is per call and has no memory, so a repeat dropper pays only the bound each time |
 | Delay or jitter | yes | The latency term and `Degraded` state. The switch waits for the hysteresis and dwell |
 | Replay frames | no effect | E1 per-lane replay window (`link_seal.rs:70-72`). A/V has the per-hop dense counter and the `(stream, epoch, chunk_seq)` dedupe |
-| Lie about capacity | yes, briefly | Admission and scoring use `min(advertised, measured)`. A cold relay gets one trial slot, so there is no herd at t=0. The over-claim ratio is flagged to the slow loop |
-| Replay an old relay offer | no | `valid_until` and `epoch` are signed (§3.2) |
+| Lie about capacity | yes, briefly | Admission uses measured capacity: live admissions pass no advertised figure, so `min(advertised, measured)` reduces to measured and the over-claim flag cannot fire. A cold relay gets one trial slot, so there is no herd at t=0 |
+| Replay an old relay offer | no, on one link | CALM OFFER is unsigned; the E1 per-lane replay window refuses a repeat. Its fields, depth among them, are self-reported by the attributed sender, and a member can claim depth 0 (CIRISEdge#945) |
 | Observe metadata | yes | §5.1. This is accepted, and is why E1 requires consent |
 | Forge or alter content | no | The E1 AEAD tag fails and the link closes (`link_seal.rs:74-80`). Content is under content DEKs. A/V chunks carry per-stream Ed25519 signatures bound by a hybrid-signed `StreamKeyBinding`. Receivers and member relays drop forgeries (§2.5). A non-member forwarder cannot see the chunks at all (§4.4 M4) |
 | Decrypt | no | It never holds link keys or content DEKs, and E1 is hybrid PQ |
