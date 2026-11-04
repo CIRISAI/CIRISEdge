@@ -368,12 +368,12 @@ not give: nothing "doesn't lead back to you", nothing "hidden everywhere". Place
 
 - **Everything on.** "What you say in your groups is encrypted and outsiders can't read it. Someone watching the network can see who your
   device connects to, that your groups exist and roughly how big they are, and when you are active."
-- **Hide when I talk.** "This protects you with others who shape. On connections where both sides chose this, a watcher can't see when you send or how much. A watcher can still see who
+- **Hide when I talk.** "This protects you with others who also chose this. On connections where both sides chose this, a watcher can't see when you send or how much. A watcher can still see who
   you connect to, your calls and large files, and anything on a connection beside it. Messages wait about {gap_s}. It uses up to {gb_month_cap} GB a month each
   way, whether you send anything or not."
 - **Always hide when I talk.** "A watcher can't see when you send or how much, with anyone you can reach. It can still see who you connect to and that your
   groups exist. No calls or streams. A 1 MB file takes {file_1mb_s}. {contacts_unreachable} of your {contacts_total} contacts can't be reached: only people who also
-  chose this can be. You take a seat and give none."
+  chose this can be. You can connect through others, but others can't connect through you."
 - **A separate anonymous identity (listed, held).** Only what §6.2 shows. The full wording is written when the hold lifts, because rooms change it. It may then say "a pseudonym has no
   reputation and can be blocked like anyone".
 
@@ -392,7 +392,7 @@ Wi-Fi while charging (`relay_offering`, `edge:src/onion/policy.rs`; CC 5.4.6 ite
   1 is never referred, whatever the default says. **Moving to rung 2 is what starts the referrals**, and it does
   so silently under today's default. The wizard shows relay offering on the same screen as the rung, right after
   it, whenever rung ≥ 2.
-- **It spends the same eight slots.** A referred stranger holds a slot your contacts could use. **Settled: on at rung 2, off at rung 3.** The rung 3 option says "you take a seat and give none":
+- **It spends the same eight slots.** A referred stranger holds a slot your contacts could use. **Settled: on at rung 2, off at rung 3.** The rung 3 option says "You can connect through others, but others can't connect through you.":
   a rung 3 node is a net consumer, fine while rare (`formal/transport_tiers`).
 - **It must not contradict announce.** The CC refers "announced nodes", and "announces" in 5.4.6 means an owner
   binding at federation scope. The code's test is presence in the peer table (`pick_referrals`,
@@ -681,7 +681,7 @@ Eric's fleet default is on for `server` (CC 5.4.3), but the canonical has no wiz
 | # | Item | Rung | v44? |
 |---|---|---|---|
 | S1 | Compose reads the `net.*` settings and passes the class. Canonical value OFF; no flip on upgrade (§6.11) | 2 | 0.5.245 |
-| S2 | `/v1/setup/privacy-choices`: read and loopback-gated write pre-claim, owner session post-claim; table evaluated for class and locale; params added to `DisclosureString` | all | With C1 (0.5.239) |
+| S2 | `/v1/setup/privacy-choices`: read and loopback-gated write pre-claim, owner session post-claim; table evaluated for class, locale and the Join answer (with announce off, the served lines must not claim what Join turned off; first-run read takes it as a GET parameter, no client-added line); params added to `DisclosureString` | all | With C1 (0.5.239) |
 | S3 | Live re-apply through edge, §6.10; the hold file, §6.7 | all | With C1 (0.5.239) |
 | S4 | Pending items carried into the queue (#851); interim notice on CSD-032's surface | all | With #851 |
 | S5 | Media and stream routes answer the refusal tokens in plain words | 3, 4 | Later |
@@ -731,9 +731,9 @@ behaviour on every plane and depends on the canonical shaping (§6.11).
 | 7 | Rung 3 in v44 | Listed, disabled, with the one-line reason |
 | 8 | Wi-Fi-only shaping | Yes: `phone-wifi` and `phone-cellular` are separate classes the person turns on separately. It reveals only that the phone moved to cellular (item 5) |
 | 9 | Rung 3 before rung 4 | Yes, by definition; shaped-only is implied by the mode. Closed |
-| 10 | Helping | On at rung 2, off at rung 3; the wizard says "you take a seat and give none". A rung 3 node is a net consumer, fine while rare (`formal/transport_tiers`) |
+| 10 | Helping | On at rung 2, off at rung 3; the wizard says "You can connect through others, but others can't connect through you.". A rung 3 node is a net consumer, fine while rare (`formal/transport_tiers`) |
 | 11 | Onion and anonymous mode | One thing, CC 5.4.6 item 1. Held; a separate identity; first run or never. Closed |
-| 12 | Homes | "protects you with others who shape" is enough with the four stated things |
+| 12 | Homes | "protects you with others who also chose this" is enough with the four stated things |
 | 13 | Scope | S1 in 0.5.245; route, table and hold with client 0.5.239 |
 | 14 | Phones and relaying | The text stands; v44's client-only phones are text ahead of code, a gap. Referrals must not count a phone until it can relay (E14) |
 | 15 | Server default | Canonical OFF until measured, per-node setting, shipped class default on, nothing claims the canonical shapes; turning it on is Eric's go. No flip on upgrade |
