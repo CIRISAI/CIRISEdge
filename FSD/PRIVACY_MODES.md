@@ -713,7 +713,7 @@ Eric's fleet default is on for `server` (CC 5.4.3), but the canonical has no wiz
 |---|---|---|---|
 | A1 | `GET /v1/setup/privacy-choices` beside `/consent-disclosure`, over `ciris_server.privacy_choices()`. No write route (§6.6) | all | With C1 |
 
-**CSDs.** A new first-run card owns the whole order and every choice; the client assigns its number from `FSD/CSD/numbers.tsv`. CSD-082
+**CSDs.** CSD-088 is the first-run card: it owns the whole order and every choice. CSD-082
 and CSD-083 reduce to their passes, with CSD-084's screens referenced. CSD-045, CSD-032 (later change) and CSD-093 (add-device) point at
 it. CIRISClient#272 closes against the card.
 
