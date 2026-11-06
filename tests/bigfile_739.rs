@@ -971,8 +971,16 @@ async fn publish_on(a: &Node, owner: &Ident, total: u64) -> Published {
     }
 }
 
-/// B admits the crossed row and every key_grant set (the row/key planes).
-async fn cross_to(b: &Node, p: &Published) -> Duration {
+/// B admits the crossed row and the key_grant rows A's serve gate hands it
+/// (the row/key planes). Returns the time taken and how many rows crossed.
+///
+/// One row per recipient per axis, and persist's `may_receive` is what the
+/// Attestation serve path asks of each: a key-grant row reaches its
+/// recipient's node and no other ("a wrap is useful to nobody else"). B holds
+/// no sibling device's occurrence (each phone is federated with A, never with
+/// another phone), so a sibling's row offered here would be refused
+/// `recipient_not_in_audience`, an offer no real peer makes.
+async fn cross_to(a: &Node, b: &Node, p: &Published) -> (Duration, usize) {
     let started = Instant::now();
     let _ = b
         .dir
@@ -983,13 +991,31 @@ async fn cross_to(b: &Node, p: &Published) -> Duration {
     // Persist rate-limits a peer's replicated sets (`peer_burst`); a real
     // replication round backs off exactly this way. The key plane is not the
     // pull, so its pacing is reported but never counted in the pull's clock.
+    let mut served = Vec::new();
     for g in &p.grants {
+        let verdict =
+            ciris_persist::federation::replication_audience::may_receive(&*a.dir, &b.me, g)
+                .await
+                .expect("A's serve gate reads its directory");
+        assert_eq!(
+            verdict.allowed(),
+            g.attested_key_id == b.me,
+            "A's serve gate hands B its own key_grant rows and only those: {} for {} gave {verdict:?}",
+            g.attestation_id,
+            g.attested_key_id,
+        );
+        if verdict.allowed() {
+            served.push(g);
+        }
+    }
+    assert!(!served.is_empty(), "A serves B no key_grant row at all");
+    for g in &served {
         loop {
             match b
                 .store
                 .engine()
                 .apply_replicated_key_grant(SignedKeyGrantRow {
-                    attestation: g.clone(),
+                    attestation: (*g).clone(),
                 })
                 .await
             {
@@ -1001,7 +1027,7 @@ async fn cross_to(b: &Node, p: &Published) -> Duration {
             }
         }
     }
-    started.elapsed()
+    (started.elapsed(), served.len())
 }
 
 /// Read the file back on B by 4 MiB ranges; returns (sha256, elapsed).
@@ -1195,9 +1221,9 @@ async fn pull_once(
     carry_route(&b.node, &a.node).await;
     wait_direct(&b, a, Duration::from_secs(60)).await;
     wait_direct(a, &b, Duration::from_secs(60)).await;
-    let key_plane = cross_to(&b.node, p).await;
+    let (key_plane, crossed) = cross_to(&a.node, &b.node, p).await;
     eprintln!(
-        "[{tag}] key plane crossed in {:.2}s ({} sets)",
+        "[{tag}] key plane crossed in {:.2}s ({crossed} of {} rows, B's own)",
         key_plane.as_secs_f64(),
         p.grants.len()
     );
@@ -1579,7 +1605,7 @@ async fn resume_once(
     carry_route(&b.node, &a.node).await;
     wait_direct(&b, a, Duration::from_secs(60)).await;
     wait_direct(a, &b, Duration::from_secs(60)).await;
-    cross_to(&b.node, p).await;
+    cross_to(&a.node, &b.node, p).await;
 
     let puller = puller_for(&b, k, DEFAULT_BATCH);
     let row = p.row.clone();
@@ -1640,7 +1666,7 @@ async fn resume_once(
     carry_route(&b.node, &a.node).await;
     wait_direct(&b, a, Duration::from_secs(60)).await;
     wait_direct(a, &b, Duration::from_secs(60)).await;
-    cross_to(&b.node, p).await;
+    cross_to(&a.node, &b.node, p).await;
     let puller = puller_for(&b, k, DEFAULT_BATCH);
     // THE FALLBACK WITNESS: A tears down the arrival link of the resumed
     // pull's first answer just before riding it, so that answer takes the
