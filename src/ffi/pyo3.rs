@@ -555,6 +555,12 @@ impl PyEdge {
         self.inner.set_av_datagrams_enabled(enabled);
     }
 
+    /// 45.1 — the A/V layer-request lever (`Call.request_layers`). Default
+    /// off: the frame waits on CC. Calls joined from now on follow it.
+    fn set_av_layer_requests_enabled(&self, enabled: bool) {
+        self.inner.set_av_layer_requests_enabled(enabled);
+    }
+
     /// `CLM-shaping-offered-never-refused` — seconds past its last real frame
     /// that a shaped link a peer asked of this node lives. Raises `ValueError`
     /// on a value that is no duration.

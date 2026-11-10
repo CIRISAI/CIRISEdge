@@ -1504,6 +1504,7 @@ impl Call {
         let (frames_tx, frames_rx) = mpsc::channel::<ReceivedFrame>(256);
         let (events_tx, events_rx) = mpsc::channel::<CallEvent>(64);
         let caps_withheld = transport.av_caps_withheld_for_test();
+        let layer_requests = transport.av_layer_requests_enabled();
         let shared = Arc::new(Shared {
             room: room.to_owned(),
             own: own_key_id.to_owned(),
@@ -1550,6 +1551,7 @@ impl Call {
                 let mut a =
                     alm::AlmState::new(own_key_id, stream, &members_for_alm, opts.relay, alm_seed);
                 a.withhold_caps(caps_withheld);
+                a.set_layer_requests(layer_requests);
                 a
             }),
             in_senders: StdMutex::new(HashMap::new()),

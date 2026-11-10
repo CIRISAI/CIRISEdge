@@ -23,9 +23,11 @@
 //!                   ‖ max_spatial u8 ‖ max_temporal u8 ‖ max_quality u8
 //! ```
 //!
-//! `LAYERS` (45.1) is PROVISIONAL: its layout waits on CC's reading of
-//! 5.3.3.2, and it is sent only to a peer whose `CAPS` carry
-//! [`CAP_LAYER_REQUEST`], so the layout can change with the bit.
+//! `LAYERS` (45.1) is PROVISIONAL and OFF by default: CC reads 5.3.3.2.4 as
+//! "a receiver's layer policy rides no new wire", so this frame is not
+//! conformant until CC rules on a correction. It is sent only to a peer whose
+//! `CAPS` carry [`CAP_LAYER_REQUEST`], which a node advertises only when its
+//! host turned the lever on, so the layout can change with the bit.
 //!
 //! `role`: 0 primary, 1 standby. Reason codes: [`RefuseReason::code`],
 //! [`ShedReason::code`]. Who SENT a frame is never in it: the link names its
@@ -74,13 +76,15 @@ pub const CAP_RELAY: u32 = 1 << 2;
 /// edge routes `NodeEvent::LinkDatagramReceived` to the A/V receive path.
 pub const CAP_LINK_DATAGRAMS: u32 = 1 << 3;
 
-/// It applies a child's `LAYERS` request (45.1; the frame's layout is
-/// provisional until CC rules on 5.3.3.2, and travels with this bit).
+/// It applies a child's `LAYERS` request (45.1). OFF by default: the frame
+/// is not conformant until CC rules (5.3.3.2.4 says a receiver's layer
+/// policy rides no new wire), and the layout travels with this bit. Only a
+/// node whose host turned the lever on advertises it.
 pub const CAP_LAYER_REQUEST: u32 = 1 << 4;
 
-/// What this build advertises (relay added per call).
-pub const CAPS_THIS_BUILD: u32 =
-    CAP_C3_V1 | CAP_TIMED_FRAMES | CAP_LINK_DATAGRAMS | CAP_LAYER_REQUEST;
+/// What this build advertises (relay added per call; `CAP_LAYER_REQUEST`
+/// only behind the host's lever).
+pub const CAPS_THIS_BUILD: u32 = CAP_C3_V1 | CAP_TIMED_FRAMES | CAP_LINK_DATAGRAMS;
 
 const KIND_CAPS: u8 = 0x01;
 const KIND_SUBSCRIBE: u8 = 0x02;

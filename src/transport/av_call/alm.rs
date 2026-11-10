@@ -185,6 +185,10 @@ pub(super) struct AlmState {
     /// Test seam — bits this node leaves out of its own `CAPS` (an older
     /// build's, say). 0 in production.
     caps_withheld: u32,
+    /// 45.1 — whether this node takes part in `LAYERS` requests (advertises
+    /// `CAP_LAYER_REQUEST`, applies requests, sends its own). The host's
+    /// lever; off by default (the frame waits on CC).
+    layer_requests: bool,
     provisional: BTreeMap<String, u64>,
     told_publisher: BTreeSet<StreamId>,
     draining_parent: BTreeMap<StreamId, String>,
@@ -251,6 +255,7 @@ impl AlmState {
             bound_publisher: BTreeMap::new(),
             caps: BTreeMap::new(),
             caps_withheld: 0,
+            layer_requests: false,
             provisional: BTreeMap::new(),
             told_publisher: BTreeSet::new(),
             draining_parent: BTreeMap::new(),
@@ -283,12 +288,23 @@ impl AlmState {
 
     /// This node's capability bits.
     pub(super) fn caps_bits(&self) -> u32 {
-        (CAPS_THIS_BUILD | if self.relay_capable { CAP_RELAY } else { 0 }) & !self.caps_withheld
+        let layers = if self.layer_requests {
+            CAP_LAYER_REQUEST
+        } else {
+            0
+        };
+        (CAPS_THIS_BUILD | layers | if self.relay_capable { CAP_RELAY } else { 0 })
+            & !self.caps_withheld
     }
 
     /// Test seam — leave `bits` out of this node's `CAPS`.
     pub(super) fn withhold_caps(&mut self, bits: u32) {
         self.caps_withheld = bits;
+    }
+
+    /// 45.1 — the host's `LAYERS` lever (off by default).
+    pub(super) fn set_layer_requests(&mut self, on: bool) {
+        self.layer_requests = on;
     }
 
     /// This node's `CAPS` frame. `offer_datagrams` false (the host's
@@ -876,7 +892,7 @@ impl AlmState {
                 // Only a parent of this stream applies it: its own stream, or
                 // one it forwards.
                 let parent = stream == self.own_stream || self.relays.contains_key(&stream);
-                if parent && self.members.iter().any(|m| m == peer) {
+                if self.layer_requests && parent && self.members.iter().any(|m| m == peer) {
                     let key = (stream, peer.to_owned());
                     if req == LayerRequest::Uncapped {
                         self.layer_caps.remove(&key);
@@ -939,9 +955,11 @@ impl AlmState {
 
     /// Whether `peer` said it applies `LAYERS` requests.
     pub(super) fn takes_layer_requests(&self, peer: &str) -> bool {
-        self.caps
-            .get(peer)
-            .is_some_and(|c| c & CAP_LAYER_REQUEST != 0)
+        self.layer_requests
+            && self
+                .caps
+                .get(peer)
+                .is_some_and(|c| c & CAP_LAYER_REQUEST != 0)
     }
 
     /// Scale an admission's headroom (measured bits/s of the stream it
@@ -2122,6 +2140,16 @@ mod tests {
         use crate::transport::realtime_av::{ChunkLayer, ReceiverLayerPolicy, CODEC_AV1_SVC};
         let mut m = settled(1);
         let sa = m.sa;
+        // The host turned the lever on everywhere (off by default).
+        for (i, n) in m.nodes.iter_mut().enumerate() {
+            n.set_layer_requests(true);
+            for (j, peer) in NAMES.iter().enumerate() {
+                if i != j {
+                    let c = n.caps[*peer] | CAP_LAYER_REQUEST;
+                    n.caps.insert((*peer).to_owned(), c);
+                }
+            }
+        }
         let base = ChunkLayer {
             spatial: 0,
             temporal: 0,
@@ -2202,16 +2230,44 @@ mod tests {
             .is_empty());
     }
 
-    /// 45.1 — a parent whose `CAPS` lack the bit is never sent a request; the
-    /// request waits and goes to the first primary that takes it.
+    /// 45.1 — off by default: no node advertises the bit, sends a request
+    /// or applies one. On, a parent whose `CAPS` lack the bit is never sent a
+    /// request; the request waits for the first primary that takes it.
     #[test]
     fn a_layer_request_waits_for_a_parent_that_takes_it() {
+        use crate::transport::realtime_av::{ChunkLayer, CODEC_AV1_SVC};
         let mut m = settled(1);
         let sa = m.sa;
+        assert_eq!(
+            m.nodes[A].caps_bits() & CAP_LAYER_REQUEST,
+            0,
+            "off by default"
+        );
+        let req = LayerRequest::AudioOnly;
+        assert!(
+            m.nodes[B].request_layers(sa, req).is_empty(),
+            "the lever is off"
+        );
+        let f = encode(sa, &ControlMsg::Layers(req));
+        let _ = deliver(
+            &mut m.nodes[A],
+            "b",
+            &[Outgoing {
+                to: "a".into(),
+                frame: f,
+            }],
+        );
+        let b = vec!["b".to_owned()];
+        assert!(
+            m.nodes[A]
+                .layer_exclude(sa, &b, CODEC_AV1_SVC, ChunkLayer::BASE)
+                .is_empty(),
+            "an off node applies nothing"
+        );
+        m.nodes[B].set_layer_requests(true);
         m.nodes[B]
             .caps
             .insert("a".into(), CAP_C3_V1 | CAP_TIMED_FRAMES);
-        let req = LayerRequest::AudioOnly;
         assert!(
             m.nodes[B].request_layers(sa, req).is_empty(),
             "A did not say it takes them"
