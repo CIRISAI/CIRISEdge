@@ -457,10 +457,16 @@ sealed chunk is ever split (5.3.3.2.3).
   passes (`REORDER_WINDOW_MAX`, then it is dropped `av_frame_framing_unknown`).
   It goes on as unframed at once only when no v2 can be coming: the receiver
   does not advertise bit 5, or the publisher's own CAPS lack it.
-- **Receiver bounds.** A stream holds at most one open frame (a new frame's
-  first fragment closes the old, `av_frame_incomplete`), and a frame whose
-  fragments pass 1 MiB is dropped `av_frame_too_large`. `ReorderCounts`
-  carries `frames_open` and `frames_dropped`.
+- **Receiver bounds.** Each (stream, layer) holds at most one open frame
+  (a new frame's first fragment on that layer closes the old,
+  `av_frame_incomplete`): for `av1` one frame is one layer of a temporal
+  unit, and on a datagram leg layer 1's first fragments may come before
+  layer 0's last, so a per-stream slot would drop the base layer. A stream
+  holds at most 16 layer slots; past that, the slot with the oldest open
+  frame closes. A frame whose fragments pass 1 MiB is dropped
+  `av_frame_too_large`. A fragment that continues another layer's open
+  frame by `chunk_seq` drops that frame `av_frame_layer_mismatch`.
+  `ReorderCounts` carries `frames_open` and `frames_dropped`.
 - **Sending.** A leg that fails one fragment (congested, too large, gone)
   gets none of the rest of that frame: a partial frame is worth nothing.
 - **Receiving.** The reorder window orders and dedupes per chunk as before.

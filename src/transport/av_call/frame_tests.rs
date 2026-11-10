@@ -308,8 +308,8 @@ fn forgetting_a_stream_mid_frame_drops_the_open_frame() {
     assert!(rs.forget(S).is_empty());
 }
 
-/// A frame whose fragments pass 1 MiB is dropped `av_frame_too_large`; the
-/// stream holds one open frame at most, and the gauge says so.
+/// A frame whose fragments pass 1 MiB is dropped `av_frame_too_large`; a
+/// (stream, layer) holds one open frame at most, and the gauge says so.
 #[test]
 fn a_frame_past_one_mib_is_dropped_and_one_frame_is_open_per_stream() {
     let mut r = Reassembler::default();
@@ -337,7 +337,8 @@ fn a_frame_past_one_mib_is_dropped_and_one_frame_is_open_per_stream() {
     {
         let _ = rs.push(c, FRAMING_FRAGMENTS);
     }
-    assert_eq!(rs.open(), 1, "one open frame for the stream");
+    assert_eq!(rs.open(), 1, "one open frame for the layer");
+    assert_eq!(rs.open_for(S), 1);
     let next = fragments(&frame_bytes(3_000, 3), 1_000, 1, 10, L0);
     let out = rs.push(next[0].clone(), FRAMING_FRAGMENTS);
     assert_eq!(
@@ -406,4 +407,70 @@ fn v1_then_chunks_then_late_v2_never_parses_a_framed_chunk_unframed() {
     let out = gate.admit(parts[1].clone(), FramingState::Known(FRAMING_FRAGMENTS), t);
     let seqs: Vec<u64> = out.iter().map(|(c, _)| c.chunk_seq.0).collect();
     assert_eq!(seqs, [0, 1], "in order");
+}
+
+/// CC rc18 — one open frame per (stream, layer), not per stream: for `av1`
+/// one frame is one layer of a temporal unit, and on a datagram leg layer
+/// 1's first fragments may come before layer 0's last. Layer-0 and layer-1
+/// fragments interleaved across the frame boundary: both frames whole,
+/// neither dropped; the gauge counts both open meanwhile.
+#[test]
+fn interleaved_layers_each_keep_their_open_frame() {
+    let mut rs = Reassemblers::default();
+    let base = frame_bytes(2_500, 1);
+    let enh = frame_bytes(2_200, 2);
+    let l0 = fragments(&base, 1_000, 1, 0, L0);
+    let n0 = u64::try_from(l0.len()).unwrap();
+    let l1 = fragments(&enh, 1_000, 1, n0, L1);
+    assert_eq!((l0.len(), l1.len()), (3, 3));
+    // L0[0], L0[1], L1[0], L1[1], L0[2], L1[2].
+    let order = [
+        l0[0].clone(),
+        l0[1].clone(),
+        l1[0].clone(),
+        l1[1].clone(),
+        l0[2].clone(),
+        l1[2].clone(),
+    ];
+    let mut frames = Vec::new();
+    for (i, c) in order.into_iter().enumerate() {
+        let out = rs.push(c, FRAMING_FRAGMENTS);
+        assert!(out.refused.is_empty(), "chunk {i}: {:?}", out.refused);
+        if i == 3 {
+            assert_eq!(rs.open_for(S), 2, "a frame open on each layer");
+        }
+        frames.extend(out.frame);
+    }
+    let got: Vec<(ChunkLayer, Vec<u8>)> = frames.into_iter().map(|f| (f.layer, f.bytes)).collect();
+    assert_eq!(got, vec![(L0, base), (L1, enh)], "both whole");
+    assert_eq!(rs.open(), 0);
+}
+
+/// A stream's layer slots are bounded: past the bound, a new layer closes
+/// the slot with the oldest open frame, counted.
+#[test]
+fn layer_slots_per_stream_are_bounded() {
+    let mut rs = Reassemblers::default();
+    let mut refused = Vec::new();
+    for q in 0..=u8::try_from(MAX_LAYER_SLOTS_PER_STREAM).unwrap() {
+        let layer = ChunkLayer {
+            spatial: 0,
+            temporal: 0,
+            quality: q,
+        };
+        let c = chunk(
+            1,
+            u64::from(q) * 10,
+            CODEC_TEMPORAL_LAYERED,
+            layer,
+            [&marker(0, 2)[..], b"x"].concat(),
+        );
+        refused.extend(rs.push(c, FRAMING_FRAGMENTS).refused);
+    }
+    assert_eq!(
+        refused,
+        [FrameRefusal::Incomplete],
+        "the oldest open frame, once"
+    );
+    assert_eq!(rs.open_for(S), MAX_LAYER_SLOTS_PER_STREAM);
 }

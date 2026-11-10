@@ -156,8 +156,9 @@ struct Partial {
     bytes: Vec<u8>,
 }
 
-/// One stream's reassembly, fed the stream's framed chunks in the reorder
-/// window's release order (`chunk_seq` ascending, gaps already given up).
+/// One (stream, layer)'s reassembly, fed that layer's framed chunks in the
+/// reorder window's release order (`chunk_seq` ascending, gaps already given
+/// up). One frame is open at most.
 #[derive(Default)]
 pub struct Reassembler {
     partial: Option<Partial>,
@@ -304,16 +305,25 @@ pub fn parse(plaintext: &[u8]) -> Option<(u16, u16)> {
     ))
 }
 
-/// The per-stream reassemblers of one call, keyed by stream.
+/// The reassemblers of one call, one per (stream, layer).
 #[derive(Default)]
 pub struct Reassemblers {
-    streams: std::collections::HashMap<StreamId, Reassembler>,
+    /// One reassembler per (stream, layer): for `av1` one frame is one layer
+    /// of a temporal unit, and on a datagram leg layer 1's first fragments
+    /// may come before layer 0's last, so a per-stream slot would drop the
+    /// base layer (CC rc18).
+    slots: std::collections::HashMap<(StreamId, ChunkLayer), Reassembler>,
 }
+
+/// The most (stream, layer) slots one stream holds at once: past it, the
+/// slot with the oldest open frame is closed (that frame dropped,
+/// `av_frame_incomplete`). An SVC stream has far fewer layers.
+pub const MAX_LAYER_SLOTS_PER_STREAM: usize = 16;
 
 impl Reassemblers {
     /// Take one released chunk: an unframed stream's (`framing` 0) or an
     /// audio (`0xFF`) chunk passes through as a frame; a framed stream's
-    /// other chunks go through the stream's reassembler.
+    /// other chunks go through its (stream, layer) reassembler.
     pub fn push(&mut self, chunk: ReceivedFrame, framing: u8) -> Reassembled {
         if framing != crate::transport::av_chunk_auth::FRAMING_FRAGMENTS
             || chunk.codec_id == crate::transport::realtime_av::CODEC_OPAQUE
@@ -323,32 +333,126 @@ impl Reassemblers {
                 refused: Vec::new(),
             };
         }
-        self.streams.entry(chunk.stream).or_default().push(chunk)
+        let key = (chunk.stream, chunk.layer);
+        let mut early = Vec::new();
+        // A later fragment that continues another layer's open frame of the
+        // same stream: the frame changed layer mid-run.
+        if let Some((index, _)) = parse(&chunk.bytes).filter(|(i, _)| *i > 0) {
+            let seq = chunk.chunk_seq.0;
+            let own_open = self.slots.get(&key).is_some_and(|r| r.partial.is_some());
+            if !own_open {
+                let other = self.slots.iter().find_map(|(k, r)| {
+                    (k.0 == chunk.stream && k.1 != chunk.layer)
+                        .then_some(r.partial.as_ref())
+                        .flatten()
+                        .filter(|p| {
+                            p.epoch == chunk.epoch
+                                && p.first_seq + u64::from(index) == seq
+                                && p.next == index
+                        })
+                        .map(|_| *k)
+                });
+                if let Some(k) = other {
+                    if let Some(r) = self.slots.get_mut(&k) {
+                        r.partial = None;
+                        r.orphan = None;
+                    }
+                    let slot = self.slots.entry(key).or_default();
+                    slot.orphan = seq.checked_sub(u64::from(index)).map(|f| (chunk.epoch, f));
+                    return Reassembled {
+                        frame: None,
+                        refused: vec![FrameRefusal::LayerMismatch],
+                    };
+                }
+            }
+        }
+        if !self.slots.contains_key(&key) {
+            early.extend(self.make_room(chunk.stream));
+        }
+        let mut out = self.slots.entry(key).or_default().push(chunk);
+        early.append(&mut out.refused);
+        out.refused = early;
+        out
+    }
+
+    /// Keep a new slot within [`MAX_LAYER_SLOTS_PER_STREAM`] for `stream`:
+    /// drop an idle slot, else close the one with the oldest open frame.
+    fn make_room(&mut self, stream: StreamId) -> Vec<FrameRefusal> {
+        let keys: Vec<(StreamId, ChunkLayer)> = self
+            .slots
+            .keys()
+            .filter(|k| k.0 == stream)
+            .copied()
+            .collect();
+        if keys.len() < MAX_LAYER_SLOTS_PER_STREAM {
+            return Vec::new();
+        }
+        if let Some(idle) = keys
+            .iter()
+            .find(|k| self.slots.get(k).is_some_and(|r| r.partial.is_none()))
+        {
+            self.slots.remove(idle);
+            return Vec::new();
+        }
+        let oldest = keys.into_iter().min_by_key(|k| {
+            self.slots
+                .get(k)
+                .and_then(|r| r.partial.as_ref())
+                .map_or((u64::MAX, u64::MAX), |p| (p.epoch.0, p.first_seq))
+        });
+        let mut out = Reassembled::default();
+        if let Some(k) = oldest {
+            if let Some(mut r) = self.slots.remove(&k) {
+                r.abandon(&mut out);
+            }
+        }
+        out.refused
     }
 
     /// Keep only the streams `live` says are still bound; the rest (ended,
-    /// replaced, evicted) are forgotten, an open frame dropped incomplete.
+    /// replaced, evicted) are forgotten, open frames dropped incomplete.
     pub fn retain(&mut self, live: impl Fn(StreamId) -> bool) -> Vec<FrameRefusal> {
-        let gone: Vec<StreamId> = self.streams.keys().copied().filter(|s| !live(*s)).collect();
+        let mut gone: Vec<StreamId> = self
+            .slots
+            .keys()
+            .map(|k| k.0)
+            .filter(|s| !live(*s))
+            .collect();
+        gone.sort_unstable();
+        gone.dedup();
         gone.into_iter().flat_map(|s| self.forget(s)).collect()
     }
 
-    /// How many frames are open (one at most per stream): the receiver's
+    /// How many frames are open across every stream: the receiver's
     /// reassembly gauge.
     #[must_use]
     pub fn open(&self) -> usize {
-        self.streams
-            .values()
-            .filter(|r| r.partial.is_some())
+        self.slots.values().filter(|r| r.partial.is_some()).count()
+    }
+
+    /// How many frames `stream` has open (at most one per layer).
+    #[must_use]
+    pub fn open_for(&self, stream: StreamId) -> usize {
+        self.slots
+            .iter()
+            .filter(|(k, r)| k.0 == stream && r.partial.is_some())
             .count()
     }
 
-    /// Forget `stream` (it ended or was replaced); an open frame is dropped
-    /// incomplete.
+    /// Forget `stream` (it ended or was replaced); its open frames are
+    /// dropped incomplete.
     pub fn forget(&mut self, stream: StreamId) -> Vec<FrameRefusal> {
+        let keys: Vec<(StreamId, ChunkLayer)> = self
+            .slots
+            .keys()
+            .filter(|k| k.0 == stream)
+            .copied()
+            .collect();
         let mut out = Reassembled::default();
-        if let Some(mut r) = self.streams.remove(&stream) {
-            r.abandon(&mut out);
+        for k in keys {
+            if let Some(mut r) = self.slots.remove(&k) {
+                r.abandon(&mut out);
+            }
         }
         out.refused
     }
