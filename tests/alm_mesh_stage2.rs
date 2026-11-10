@@ -848,6 +848,7 @@ async fn a_signed_leave_says_why_and_a_killed_node_is_lost_after_the_bound() {
             key_id,
             stream,
             cause,
+            ..
         } if *key_id == b.key.key_id => Some((*stream, *cause)),
         _ => None,
     })
@@ -873,6 +874,7 @@ async fn a_signed_leave_says_why_and_a_killed_node_is_lost_after_the_bound() {
                     key_id,
                     stream,
                     cause,
+                    ..
                 } = e
                 {
                     if key_id == c.key.key_id {
@@ -891,6 +893,11 @@ async fn a_signed_leave_says_why_and_a_killed_node_is_lost_after_the_bound() {
         "Lost only after the bound: {:?}",
         lost.2
     );
+    assert_eq!(
+        av(&b.metrics, "end_flush_unconfirmed"),
+        0,
+        "B's leave closed every leg on its Channel's proof, not the ceiling"
+    );
 }
 
 /// **Removed** (45.1): the room's MLS group drops C's key; A's call rolls
@@ -904,11 +911,27 @@ async fn a_removed_member_is_attendee_left_removed() {
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
     let _cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
-    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 2).await;
     wait_bound(&ca, 2).await;
     let c_stream = cc.stream();
     let mut events = ca.events().expect("A's events");
+    // C attends: A hears its chunks (a binding alone is no presence).
+    let mut frames = ca.frames().expect("A's frames");
+    let mut heard_c = false;
+    for seq in 0..200u64 {
+        cc.publish(Frame::opaque(body("c", seq)))
+            .await
+            .expect("C publishes");
+        while let Ok(f) = frames.try_recv() {
+            heard_c |= f.publisher == c.key.key_id;
+        }
+        if heard_c {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(heard_c, "A hears C before the removal");
     let rm = groups[0]
         .remove_member(&c.key.key_id)
         .await
@@ -925,6 +948,7 @@ async fn a_removed_member_is_attendee_left_removed() {
                 key_id,
                 stream,
                 cause,
+                ..
             } = e
             {
                 if key_id == c.key.key_id {
@@ -1013,6 +1037,11 @@ async fn a_replaced_stream_carries_on_with_no_leave() {
         "StreamReplaced, from B's signed binding"
     );
     assert!(!left, "a replacement is not a leave");
+    assert_eq!(
+        av(&b.metrics, "replace_switch_unconfirmed"),
+        0,
+        "B switched on its legs' delivery proof, not the ceiling"
+    );
 }
 
 /// **Per-leg stats** (45.1): every leg a call reports names what carries it

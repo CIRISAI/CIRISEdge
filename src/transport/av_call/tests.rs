@@ -529,65 +529,112 @@ fn attendance_binding(
         codecs: None,
         replaces: replaces.map(|r| StreamId([r; 32])),
         end,
+        final_seq: end.map(|_| 0),
     }
 }
 
-/// 45.1 — a signed end is `AttendeeLeft` with its cause, once per (attendee,
-/// stream); `Removed` and `Lost` fire once too, and never after a signed end.
+/// 45.1 — a signed end is `AttendeeLeft` with its cause (and whether its tail
+/// arrived), once per (attendee, stream); `Removed` and `Lost` fire once too,
+/// and never after a signed end.
 #[test]
 fn a_signed_end_is_attendee_left_with_its_cause_once() {
     use crate::transport::av_chunk_auth::SignedEnd;
     let mut a = Attendance::default();
+    let s1 = StreamId([1; 32]);
     assert!(a
-        .on_bound("me", &attendance_binding("bob", 1, None, None), None)
+        .on_bound(
+            "me",
+            &attendance_binding("bob", 1, None, None),
+            None,
+            true,
+            false
+        )
         .is_empty());
-    assert_eq!(a.streams.get("bob"), Some(&StreamId([1; 32])));
+    assert_eq!(a.streams.get("bob"), Some(&s1));
     let ev = a.on_bound(
         "me",
         &attendance_binding("bob", 1, None, Some(SignedEnd::Backgrounded)),
         None,
+        true,
+        true,
     );
     assert_eq!(
         ev,
         [CallEvent::AttendeeLeft {
             key_id: "bob".into(),
-            stream: StreamId([1; 32]),
+            stream: s1,
             cause: LeaveCause::Backgrounded,
+            truncated: true,
         }]
     );
     assert!(a.streams.get("bob").is_none());
     assert!(
-        a.left("bob", StreamId([1; 32]), LeaveCause::Lost).is_none(),
+        a.left("bob", s1, LeaveCause::Lost, true, false).is_none(),
         "once"
     );
-    assert!(a
-        .on_bound(
-            "me",
-            &attendance_binding("bob", 1, None, Some(SignedEnd::Left)),
-            None
-        )
-        .is_empty());
     // Removed, once.
-    let _ = a.on_bound("me", &attendance_binding("carol", 2, None, None), None);
+    let s2 = StreamId([2; 32]);
+    let _ = a.on_bound(
+        "me",
+        &attendance_binding("carol", 2, None, None),
+        None,
+        true,
+        false,
+    );
     assert_eq!(
-        a.left("carol", StreamId([2; 32]), LeaveCause::Removed),
+        a.left("carol", s2, LeaveCause::Removed, true, false),
         Some(CallEvent::AttendeeLeft {
             key_id: "carol".into(),
-            stream: StreamId([2; 32]),
+            stream: s2,
             cause: LeaveCause::Removed,
+            truncated: false,
         })
     );
     assert!(a
-        .left("carol", StreamId([2; 32]), LeaveCause::Removed)
+        .left("carol", s2, LeaveCause::Removed, true, false)
         .is_none());
     // Own bindings say nothing.
     assert!(a
         .on_bound(
             "me",
             &attendance_binding("me", 3, None, Some(SignedEnd::Left)),
-            None
+            None,
+            true,
+            false
         )
         .is_empty());
+}
+
+/// CC: `end = 0` is not proof of presence. A stream this node never heard a
+/// chunk of (a late joiner handed an old binding of a stream since gone) is
+/// no attendee: neither its end nor its loss nor its removal is an
+/// `AttendeeLeft`, and it stays ended (it never fires later).
+#[test]
+fn a_binding_alone_is_no_presence() {
+    use crate::transport::av_chunk_auth::SignedEnd;
+    let mut a = Attendance::default();
+    let s = StreamId([4; 32]);
+    let _ = a.on_bound(
+        "me",
+        &attendance_binding("dave", 4, None, None),
+        None,
+        false,
+        false,
+    );
+    assert!(a.left("dave", s, LeaveCause::Lost, false, false).is_none());
+    assert!(
+        a.left("dave", s, LeaveCause::Removed, true, false)
+            .is_none(),
+        "ended"
+    );
+    let ev = a.on_bound(
+        "me",
+        &attendance_binding("erin", 5, None, Some(SignedEnd::Left)),
+        None,
+        false,
+        false,
+    );
+    assert!(ev.is_empty(), "a signed end of a stream never heard");
 }
 
 /// 45.1 — a signed `replaces` of the same publisher's stream is
@@ -597,11 +644,19 @@ fn a_signed_end_is_attendee_left_with_its_cause_once() {
 #[test]
 fn a_replacement_is_not_a_leave() {
     let mut a = Attendance::default();
-    let _ = a.on_bound("me", &attendance_binding("bob", 1, None, None), None);
+    let _ = a.on_bound(
+        "me",
+        &attendance_binding("bob", 1, None, None),
+        None,
+        true,
+        false,
+    );
     let ev = a.on_bound(
         "me",
         &attendance_binding("bob", 2, Some(1), None),
         Some("bob"),
+        true,
+        false,
     );
     assert_eq!(
         ev,
@@ -613,20 +668,33 @@ fn a_replacement_is_not_a_leave() {
     );
     assert_eq!(a.streams.get("bob"), Some(&StreamId([2; 32])));
     assert!(
-        a.left("bob", StreamId([1; 32]), LeaveCause::Lost).is_none(),
+        a.left("bob", StreamId([1; 32]), LeaveCause::Lost, true, false)
+            .is_none(),
         "the replaced stream never leaves"
     );
-    // Someone else's stream: no replacement, nothing ends.
-    let _ = a.on_bound("me", &attendance_binding("carol", 5, None, None), None);
+    let _ = a.on_bound(
+        "me",
+        &attendance_binding("carol", 5, None, None),
+        None,
+        true,
+        false,
+    );
     let ev = a.on_bound(
         "me",
         &attendance_binding("mallory", 6, Some(5), None),
         Some("carol"),
+        true,
+        false,
     );
     assert!(ev.is_empty());
     assert!(!a.ended.contains(&("carol".to_owned(), StreamId([5; 32]))));
-    // A second concurrent stream with no `replaces`: nothing ends.
-    let ev = a.on_bound("me", &attendance_binding("carol", 7, None, None), None);
+    let ev = a.on_bound(
+        "me",
+        &attendance_binding("carol", 7, None, None),
+        None,
+        true,
+        false,
+    );
     assert!(ev.is_empty());
     assert!(!a.ended.contains(&("carol".to_owned(), StreamId([5; 32]))));
 }

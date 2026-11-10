@@ -170,7 +170,8 @@ impl Call {
     /// stream (a v2 binding with `end`) goes to every leg that parses v2, then the legs close.
     pub async fn leave_with(self, why: SignedEnd) -> Result<CallSummary, CallError>;
     /// 45.1 — replace this node's stream in place (a codec change): a fresh join nonce and
-    /// stream, bound first and switched to after REPLACE_OVERLAP (make-before-break), whose v2
+    /// stream, bound first and switched to once every leg's Channel proved the binding delivered
+    /// (make-before-break; REPLACE_SWITCH_CEILING is only a safety net), whose v2
     /// binding says `replaces: <old>`, signed. No leave, no rejoin.
     pub async fn replace_stream(&mut self, codecs: Option<CodecMap>) -> Result<StreamId, CallError>;
     pub fn state(&self) -> CallState;                              // Live | Degraded(StrandedEpoch) | Ended(EndCause)
@@ -420,7 +421,11 @@ refused frame).
       depth-0 `Down` bound), with no signed end. A v1-only peer, which cannot parse the end
       marker, sees a leaver as `Lost`.
   - `Call::replace_stream` mints a new stream within the same membership. It binds it with a
-    signed `replaces`, keeps the old stream publishing for `REPLACE_OVERLAP`, then switches.
+    signed `replaces`, keeps the old stream publishing until every leg's Channel proves the
+    binding delivered (its tx ring empty; a ceiling counted `replace_switch_unconfirmed` is the
+    safety net), then switches. A leave closes each leg on the same proof of its signed end
+    (`end_flush_unconfirmed` at the ceiling). The map and the replacement are a CC reading (rc17)
+    of 5.3.3.2.1–.3, pending text.
     The dispatcher, and so every leg's `link_seq`, carries on untouched.
   - Receivers emit `CallEvent::StreamReplaced` from the verified `replaces` only, with no
     `AttendeeLeft`.

@@ -7027,6 +7027,7 @@ impl ReticulumTransport {
             pacing_rejections: st.pacing_rejections(),
             window: st.window(),
             window_max: st.window_max(),
+            tx_ring: st.tx_ring_size(),
         })
     }
 

@@ -27,6 +27,10 @@ pub struct AvLinkStats {
     pub window: usize,
     /// The Channel window's ceiling.
     pub window_max: usize,
+    /// Channel messages sent and not yet proved delivered (the tx ring). 0
+    /// after a send means everything sent before it, that send included,
+    /// was delivered (45.1: what a leave and a replacement wait on).
+    pub tx_ring: usize,
 }
 
 impl AvLinkStats {

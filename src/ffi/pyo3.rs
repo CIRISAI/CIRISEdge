@@ -4493,11 +4493,13 @@ fn call_event_to_pydict<'py>(
             key_id,
             stream,
             cause,
+            truncated,
         } => {
             d.set_item("kind", "attendee_left")?;
             d.set_item("key_id", key_id)?;
             d.set_item("stream_id", pyo3::types::PyBytes::new(py, &stream.0))?;
             d.set_item("cause", cause.token())?;
+            d.set_item("truncated", *truncated)?;
         }
         V::StreamReplaced {
             publisher,

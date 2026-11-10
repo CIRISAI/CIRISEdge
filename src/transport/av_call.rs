@@ -392,6 +392,10 @@ pub enum CallEvent {
         stream: StreamId,
         /// Why.
         cause: LeaveCause,
+        /// Its signed end named a `final_seq` this node never received up
+        /// to: the tail was dropped on the way (counted
+        /// `av_call_stream_truncated`).
+        truncated: bool,
     },
     /// 45.1 — `publisher` replaced its stream in place (`Call::replace_stream`
     /// there): `new` carries on what `old` was, with no leave. Only from the
@@ -446,14 +450,20 @@ impl From<crate::transport::av_chunk_auth::SignedEnd> for LeaveCause {
 /// `Lost`: the depth-0 parent `Down` bound (`down_silence_ms`, 5 s).
 pub const ATTENDEE_LOST_AFTER: Duration = Duration::from_secs(5);
 
-/// How long a stream replacement keeps publishing the old stream after the
-/// new stream's bindings went out (make-before-break): long enough for the
-/// bindings, which ride the reliable Channel, to land ahead of the new
-/// stream's first chunk, which may ride a datagram.
-pub const REPLACE_OVERLAP: Duration = Duration::from_millis(400);
+/// The safety net on a replacement's make-before-break: the switch waits for
+/// every leg's Channel to prove the new stream's binding delivered (its tx
+/// ring empty after the send, a datagram leg's Channel included), and goes at
+/// this ceiling only for a leg that never does (counted
+/// `replace_switch_unconfirmed`).
+pub const REPLACE_SWITCH_CEILING: Duration = Duration::from_secs(3);
 
-/// How long `leave_with` lets its signed end ride out before the legs close.
-pub const END_FLUSH: Duration = Duration::from_millis(250);
+/// The safety net on a leave: each leg closes once its Channel proved the
+/// signed end delivered, and at this ceiling only when it never does (counted
+/// `end_flush_unconfirmed`).
+pub const END_FLUSH_CEILING: Duration = Duration::from_secs(2);
+
+/// How often a delivery wait reads the legs' tx rings.
+const DELIVERY_POLL: Duration = Duration::from_millis(10);
 
 /// The call's view of who attends with which stream (45.1).
 #[derive(Debug, Default)]
@@ -478,18 +488,22 @@ impl Attendance {
     ///   stream without `replaces` ends nothing).
     ///
     /// This node's own bindings (`own`) say nothing here.
+    /// `present`: this node verified a chunk of `b.stream` (a binding alone is
+    /// no presence); `truncated`: its signed end's tail never fully arrived.
     fn on_bound(
         &mut self,
         own: &str,
         b: &StreamKeyBinding,
         old_publisher: Option<&str>,
+        present: bool,
+        truncated: bool,
     ) -> Vec<CallEvent> {
         if b.publisher == own {
             return Vec::new();
         }
         if let Some(end) = b.end {
             return self
-                .left(&b.publisher, b.stream, end.into())
+                .left(&b.publisher, b.stream, end.into(), present, truncated)
                 .into_iter()
                 .collect();
         }
@@ -512,26 +526,38 @@ impl Attendance {
         Vec::new()
     }
 
-    /// `key_id`'s `stream` left for `cause`: the event the first time only.
-    fn left(&mut self, key_id: &str, stream: StreamId, cause: LeaveCause) -> Option<CallEvent> {
+    /// `key_id`'s `stream` left for `cause`: the event the first time only,
+    /// and only for a stream this node heard (`present`): an attendee is one
+    /// whose chunks arrived, never one a binding alone names. A stream never
+    /// heard is still marked ended, so it never fires later.
+    fn left(
+        &mut self,
+        key_id: &str,
+        stream: StreamId,
+        cause: LeaveCause,
+        present: bool,
+        truncated: bool,
+    ) -> Option<CallEvent> {
         let first = self.ended.insert((key_id.to_owned(), stream));
         if self.streams.get(key_id) == Some(&stream) {
             self.streams.remove(key_id);
             self.unlinked_since.remove(key_id);
         }
-        first.then(|| CallEvent::AttendeeLeft {
+        (first && present).then(|| CallEvent::AttendeeLeft {
             key_id: key_id.to_owned(),
             stream,
             cause,
+            truncated,
         })
     }
 }
 
-/// A replacement minted and bound, waiting out [`REPLACE_OVERLAP`].
+/// A replacement minted and bound, waiting for its bindings' delivery.
 struct PendingReplace {
     own_key: OwnChunkKey,
     dek: crate::transport::realtime_av::EpochDek,
-    at: Instant,
+    /// Every leg proved the bindings delivered (or the ceiling passed).
+    ready: Arc<AtomicBool>,
 }
 
 /// Why a call verb was refused (§8).
@@ -1439,7 +1465,7 @@ struct Shared {
     own_key: StdMutex<OwnChunkKey>,
     /// 45.1 — who attends with which stream; what `AttendeeLeft` fires from.
     attendance: StdMutex<Attendance>,
-    /// 45.1 — a `replace_stream` waiting out [`REPLACE_OVERLAP`].
+    /// 45.1 — a `replace_stream` waiting for its bindings' delivery.
     pending_replace: StdMutex<Option<PendingReplace>>,
     /// The other streams' bound chunk keys.
     auth: ChunkAuth,
@@ -1518,6 +1544,7 @@ async fn mint_own_key(
                     codecs,
                     replaces,
                     end: None,
+                    final_seq: None,
                 }),
             )
             .await
@@ -1545,6 +1572,15 @@ async fn sign_end(
     shared: &Shared,
     end: crate::transport::av_chunk_auth::SignedEnd,
 ) -> Result<Arc<Vec<u8>>, CallError> {
+    // The last chunk_seq this epoch sealed: 5.3.3.1's terminator's job.
+    let final_seq = shared
+        .publisher
+        .lock()
+        .await
+        .next_chunk_seq()
+        .0
+        .checked_sub(1)
+        .unwrap_or(crate::transport::av_chunk_auth::FINAL_SEQ_NONE);
     let (stream, join_nonce, key, epoch, replaces, codecs) = {
         let k = Shared::lock(&shared.own_key);
         (
@@ -1567,6 +1603,7 @@ async fn sign_end(
             codecs,
             replaces,
             end: Some(end),
+            final_seq: Some(final_seq),
         }),
     )
     .await
@@ -2327,7 +2364,8 @@ impl Call {
 
     /// 45.1 — **replace this node's stream in place** (a codec change, say):
     /// a fresh join nonce and stream within the same membership, bound first
-    /// and switched to after [`REPLACE_OVERLAP`] (make-before-break: the old
+    /// and switched to once every leg's Channel proved them delivered
+    /// (ceiling [`REPLACE_SWITCH_CEILING`]; make-before-break: the old
     /// stream carries on meanwhile), then the old one stops. Its v2 binding
     /// says `replaces: <old>` under the publisher's signature, the only way a
     /// receiver learns it ([`CallEvent::StreamReplaced`], no leave). `codecs`
@@ -2392,11 +2430,27 @@ impl Call {
                 .await;
         }
         drop(publisher);
-        // Break, later: publish and the watch tick switch once it is due.
+        // Break, once every leg's Channel proved the bindings delivered (the
+        // old stream publishing meanwhile): publish and the watch tick
+        // switch when `ready` is set.
+        let ready = Arc::new(AtomicBool::new(false));
         *Shared::lock(&shared.pending_replace) = Some(PendingReplace {
             own_key,
             dek,
-            at: Instant::now() + REPLACE_OVERLAP,
+            ready: Arc::clone(&ready),
+        });
+        let legs: Vec<[u8; 16]> = Shared::lock(&shared.out_legs)
+            .values()
+            .map(|l| l.link_id)
+            .collect();
+        let s = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let unconfirmed = await_delivered(&s, &legs, REPLACE_SWITCH_CEILING).await;
+            for _ in 0..unconfirmed {
+                s.count(crate::observability::AV_CALL_REPLACE_SWITCH_UNCONFIRMED);
+            }
+            ready.store(true, Ordering::Release);
+            let _ = apply_pending_replace(&s, false).await;
         });
         Ok(stream)
     }
@@ -2432,9 +2486,21 @@ impl Call {
             Ok(wire) => {
                 let not_v2 = legs_without_binding_v2(&self.shared).await;
                 send_binding_paced(&self.shared, &wire, &not_v2, None).await;
-                // The end rides the Channel; give it its round trip before
-                // the links it rides close.
-                tokio::time::sleep(END_FLUSH).await;
+                // Close once each leg's Channel proved the end delivered (a
+                // datagram leg's too: the end rides its Channel).
+                let legs: Vec<[u8; 16]> = {
+                    let not_v2: std::collections::HashSet<&String> = not_v2.iter().collect();
+                    Shared::lock(&self.shared.out_legs)
+                        .iter()
+                        .filter(|(m, _)| !not_v2.contains(m))
+                        .map(|(_, l)| l.link_id)
+                        .collect()
+                };
+                let unconfirmed = await_delivered(&self.shared, &legs, END_FLUSH_CEILING).await;
+                for _ in 0..unconfirmed {
+                    self.shared
+                        .count(crate::observability::AV_CALL_END_FLUSH_UNCONFIRMED);
+                }
             }
             Err(e) => tracing::warn!(
                 error = %e,
@@ -3634,6 +3700,26 @@ async fn reannounce(shared: &Arc<Shared>) {
     }
 }
 
+/// 45.1 — wait until each of `links`' Channels proved delivered everything
+/// sent on it so far (its tx ring empty), or `ceiling` passes. Returns how
+/// many never did. A link leviculum no longer holds is gone, not unconfirmed.
+async fn await_delivered(shared: &Arc<Shared>, links: &[[u8; 16]], ceiling: Duration) -> usize {
+    let deadline = tokio::time::Instant::now() + ceiling;
+    let mut pending: Vec<[u8; 16]> = links.to_vec();
+    loop {
+        pending.retain(|l| {
+            shared
+                .transport
+                .av_link_stats(l)
+                .is_some_and(|st| st.tx_ring > 0)
+        });
+        if pending.is_empty() || tokio::time::Instant::now() >= deadline {
+            return pending.len();
+        }
+        tokio::time::sleep(DELIVERY_POLL).await;
+    }
+}
+
 /// The legs whose peer has not said it parses a v2 binding.
 async fn legs_without_binding_v2(shared: &Arc<Shared>) -> Vec<String> {
     let legs = shared
@@ -3889,7 +3975,7 @@ fn fresh_stream(room: &str, own_key_id: &str) -> Result<([u8; 32], StreamId), Ca
 async fn apply_pending_replace(shared: &Arc<Shared>, force: bool) -> Result<(), CallError> {
     let due = Shared::lock(&shared.pending_replace)
         .as_ref()
-        .is_some_and(|p| force || Instant::now() >= p.at);
+        .is_some_and(|p| force || p.ready.load(Ordering::Acquire));
     if !due {
         return Ok(());
     }
@@ -3927,8 +4013,18 @@ fn on_bound(shared: &Arc<Shared>, b: &StreamKeyBinding) {
             .bound_publisher_of(old)
             .map(str::to_owned)
     });
-    let events =
-        Shared::lock(&shared.attendance).on_bound(&shared.own, b, old_publisher.as_deref());
+    let present = shared.auth.heard(b.stream);
+    let truncated = b.end.is_some() && shared.auth.truncated(b.stream);
+    if truncated {
+        shared.count(crate::observability::AV_CALL_STREAM_TRUNCATED);
+    }
+    let events = Shared::lock(&shared.attendance).on_bound(
+        &shared.own,
+        b,
+        old_publisher.as_deref(),
+        present,
+        truncated,
+    );
     for e in events {
         if let CallEvent::StreamReplaced { old, new, .. } = &e {
             Shared::lock(&shared.alm).forget_replaced_stream(*old, *new);
@@ -3940,7 +4036,8 @@ fn on_bound(shared: &Arc<Shared>, b: &StreamKeyBinding) {
 
 /// 45.1 — `key_id`'s `stream` left the call for `cause`: once.
 fn attendee_left(shared: &Arc<Shared>, key_id: &str, stream: StreamId, cause: LeaveCause) {
-    let e = Shared::lock(&shared.attendance).left(key_id, stream, cause);
+    let present = shared.auth.heard(stream);
+    let e = Shared::lock(&shared.attendance).left(key_id, stream, cause, present, false);
     if let Some(e) = e {
         tracing::info!(event = ?e, "call: attendance (45.1)");
         shared.emit(e);
