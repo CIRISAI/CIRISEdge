@@ -1774,6 +1774,25 @@ impl Call {
         v
     }
 
+    /// 45.1 — ask this node's parent for `stream` (the publisher, or the
+    /// member relay this node hears it through) to send it at most `req`:
+    /// `AtMost((s, t, q))`, `AudioOnly`, or `Uncapped` to withdraw. One hop,
+    /// to the primary parent, only when that parent's `CAPS` say it applies
+    /// such requests; kept and sent again to every later primary. Codec-opaque
+    /// (audio) chunks pass every request. Returns whether a request went out
+    /// now (`false`: no primary yet, or one that does not take requests; it
+    /// will be sent when one that does is chosen).
+    pub async fn request_layers(
+        &self,
+        stream: StreamId,
+        req: crate::transport::realtime_av_alm::controller::LayerRequest,
+    ) -> bool {
+        let out = Shared::lock(&self.shared.alm).request_layers(stream, req);
+        let sent = !out.is_empty();
+        send_alm(&self.shared, out).await;
+        sent
+    }
+
     /// leviculum#102 — whether this node's media to `member` rides unordered
     /// datagrams (the member's `CAPS` said it takes them), or `None` when no
     /// leg to it is up.
@@ -1861,6 +1880,13 @@ impl Call {
             } else {
                 exclude.extend(alm.own_exclude(&legs_now, base_or_audio));
             }
+            // 45.1 — a child that asked for less gets less.
+            exclude.extend(alm.layer_exclude(
+                alm.own_stream(),
+                &legs_now,
+                frame.codec_id,
+                frame.layer,
+            ));
         }
         let report = publisher
             .dispatcher_mut()
@@ -3221,6 +3247,10 @@ async fn forward(
             job.base_or_audio,
         ) {
             targets.extend(legs.iter().filter(|l| !ex.contains(l)).cloned());
+            // 45.1 — a child that asked for less gets less.
+            for l in alm.layer_exclude(job.stream, &legs, inner.codec_id(), inner.layer()) {
+                targets.remove(&l);
+            }
         }
         if shared.opts.relay && job.stream == job.link_stream && job.publisher == from {
             targets.extend(

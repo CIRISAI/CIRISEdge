@@ -544,6 +544,35 @@ impl ShedReason {
     }
 }
 
+/// What a receiver asks its parent to send it of one stream (45.1, Eric
+/// 2026-11-10: room video on every platform): a cap the parent applies to its
+/// sends to that child alone, the way `Call::set_layer_policy` caps a leg on
+/// the sending side. Codec-opaque (audio) chunks pass every request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerRequest {
+    /// Everything (withdraws an earlier request).
+    Uncapped,
+    /// At most these spatial, temporal and quality layers.
+    AtMost(crate::transport::realtime_av::ReceiverLayerPolicy),
+    /// Codec-opaque (audio) chunks only.
+    AudioOnly,
+}
+
+impl LayerRequest {
+    /// Whether a chunk of `codec_id` at `layer` passes this request.
+    #[must_use]
+    pub fn admits(self, codec_id: u8, layer: crate::transport::realtime_av::ChunkLayer) -> bool {
+        if codec_id == crate::transport::realtime_av::CODEC_OPAQUE {
+            return true;
+        }
+        match self {
+            Self::Uncapped => true,
+            Self::AtMost(p) => p.admits(layer),
+            Self::AudioOnly => false,
+        }
+    }
+}
+
 /// The control vocabulary C3 will frame. One frame = one stream + one
 /// message, sent on the subscriber's existing link to the forwarder.
 #[derive(Debug, Clone, PartialEq)]
@@ -564,6 +593,10 @@ pub enum ControlMsg<P> {
     },
     /// Forwarder → candidates.
     Offer(Offer<P>),
+    /// Subscriber → its parent: cap what the parent sends it of this stream
+    /// ([`LayerRequest`]). Sent only to a parent whose `CAPS` carry
+    /// [`wire::CAP_LAYER_REQUEST`].
+    Layers(LayerRequest),
 }
 
 /// A [`ControlMsg`] bound to its stream — the unit stage 2's C3 frame carries.

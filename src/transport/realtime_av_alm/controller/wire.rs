@@ -19,7 +19,13 @@
 //!                   ‖ headroom_bps u64_be ‖ forwarder_headroom_bps u64_be
 //!                   ‖ upstream_latency_ms u32_be
 //!                   ‖ n u8 ‖ n × (len u16_be ‖ utf8 key id)   (ancestry, root first)
+//! LAYERS      0x08  stream[32] ‖ mode u8 (0 uncapped, 1 at most, 2 audio only)
+//!                   ‖ max_spatial u8 ‖ max_temporal u8 ‖ max_quality u8
 //! ```
+//!
+//! `LAYERS` (45.1) is PROVISIONAL: its layout waits on CC's reading of
+//! 5.3.3.2, and it is sent only to a peer whose `CAPS` carry
+//! [`CAP_LAYER_REQUEST`], so the layout can change with the bit.
 //!
 //! `role`: 0 primary, 1 standby. Reason codes: [`RefuseReason::code`],
 //! [`ShedReason::code`]. Who SENT a frame is never in it: the link names its
@@ -44,7 +50,11 @@
 //! A stream id whose first five bytes read `"CALM" 0x01` is never minted
 //! ([`collides_with_control_frame`]), so a chunk is never taken for a frame.
 
-use super::{AdmitDecision, ControlMsg, Offer, RefuseReason, Role, ShedReason, SubscribeRequest};
+use super::{
+    AdmitDecision, ControlMsg, LayerRequest, Offer, RefuseReason, Role, ShedReason,
+    SubscribeRequest,
+};
+use crate::transport::realtime_av::ReceiverLayerPolicy;
 use crate::transport::realtime_av::StreamId;
 
 /// The tag every C3 frame opens with.
@@ -64,8 +74,13 @@ pub const CAP_RELAY: u32 = 1 << 2;
 /// edge routes `NodeEvent::LinkDatagramReceived` to the A/V receive path.
 pub const CAP_LINK_DATAGRAMS: u32 = 1 << 3;
 
+/// It applies a child's `LAYERS` request (45.1; the frame's layout is
+/// provisional until CC rules on 5.3.3.2, and travels with this bit).
+pub const CAP_LAYER_REQUEST: u32 = 1 << 4;
+
 /// What this build advertises (relay added per call).
-pub const CAPS_THIS_BUILD: u32 = CAP_C3_V1 | CAP_TIMED_FRAMES | CAP_LINK_DATAGRAMS;
+pub const CAPS_THIS_BUILD: u32 =
+    CAP_C3_V1 | CAP_TIMED_FRAMES | CAP_LINK_DATAGRAMS | CAP_LAYER_REQUEST;
 
 const KIND_CAPS: u8 = 0x01;
 const KIND_SUBSCRIBE: u8 = 0x02;
@@ -74,6 +89,7 @@ const KIND_ADMIT: u8 = 0x04;
 const KIND_REFUSE: u8 = 0x05;
 const KIND_SHED: u8 = 0x06;
 const KIND_OFFER: u8 = 0x07;
+const KIND_LAYERS: u8 = 0x08;
 
 /// Most ancestry entries an offer may carry.
 pub const MAX_ANCESTRY: usize = 8;
@@ -225,6 +241,18 @@ pub fn encode(stream: StreamId, msg: &ControlMsg<String>) -> Vec<u8> {
             }
             v
         }
+        ControlMsg::Layers(req) => {
+            let mut v = header(KIND_LAYERS, 36);
+            v.extend_from_slice(&stream.0);
+            let (mode, p) = match req {
+                LayerRequest::Uncapped => (0u8, ReceiverLayerPolicy::UNCAPPED),
+                LayerRequest::AtMost(p) => (1, *p),
+                LayerRequest::AudioOnly => (2, ReceiverLayerPolicy::BLINKING_DOT),
+            };
+            v.push(mode);
+            v.extend_from_slice(&[p.max_spatial, p.max_temporal, p.max_quality]);
+            v
+        }
     }
 }
 
@@ -363,6 +391,25 @@ pub fn decode(frame: &[u8], peer: &str) -> Result<WireFrame, WireError> {
                 }),
             })
         }
+        KIND_LAYERS => {
+            let stream = r.stream()?;
+            let mode = r.u8()?;
+            let p = ReceiverLayerPolicy {
+                max_spatial: r.u8()?,
+                max_temporal: r.u8()?,
+                max_quality: r.u8()?,
+            };
+            let req = match mode {
+                0 => LayerRequest::Uncapped,
+                1 => LayerRequest::AtMost(p),
+                2 => LayerRequest::AudioOnly,
+                _ => return Err(WireError::Malformed),
+            };
+            WireFrame::Control(super::ControlFrame {
+                stream,
+                msg: ControlMsg::Layers(req),
+            })
+        }
         k => return Err(WireError::UnknownKind(k)),
     };
     r.end()?;
@@ -417,6 +464,17 @@ mod tests {
             upstream_latency_ms: 77,
             forwarding: true,
         }));
+        for req in [
+            LayerRequest::Uncapped,
+            LayerRequest::AtMost(ReceiverLayerPolicy {
+                max_spatial: 1,
+                max_temporal: 2,
+                max_quality: 0,
+            }),
+            LayerRequest::AudioOnly,
+        ] {
+            rt(ControlMsg::Layers(req));
+        }
         assert_eq!(
             decode(&encode_caps(CAPS_THIS_BUILD | CAP_RELAY), "x"),
             Ok(WireFrame::Caps(CAPS_THIS_BUILD | CAP_RELAY))
@@ -576,5 +634,18 @@ mod tests {
                 other => panic!("{name}: {other:?}"),
             }
         }
+    }
+
+    /// `LAYERS` (provisional layout): an unknown mode is malformed, and the
+    /// frame is the stream plus four bytes.
+    #[test]
+    fn a_layers_frame_with_an_unknown_mode_is_malformed() {
+        let mut f = encode(s(), &ControlMsg::Layers(LayerRequest::AudioOnly));
+        assert_eq!(f.len(), HEADER_LEN + 32 + 4);
+        f[HEADER_LEN + 32] = 3;
+        assert_eq!(decode(&f, "x"), Err(WireError::Malformed));
+        f.push(0);
+        f[HEADER_LEN + 32] = 0;
+        assert_eq!(decode(&f, "x"), Err(WireError::Malformed), "trailing byte");
     }
 }

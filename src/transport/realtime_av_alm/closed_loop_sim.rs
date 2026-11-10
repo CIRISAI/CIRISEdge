@@ -885,7 +885,8 @@ impl Sim {
                         sel.on_shed(at, &ev.from, &mut self.ctl, &mut self.log);
                     }
                 }
-                ControlMsg::Offer(_) => {}
+                // The sim's media model has no layers to cap.
+                ControlMsg::Offer(_) | ControlMsg::Layers(_) => {}
             },
         }
     }
