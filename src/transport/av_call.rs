@@ -173,10 +173,12 @@ pub struct CallOptions {
     pub relay: bool,
     /// The layer cap every member's leg starts at.
     pub default_policy: ReceiverLayerPolicy,
-    /// The codec this node's stream carries, for its v2 stream key binding
-    /// (CC 5.3.3.2.1: the binding names the codec; one per stream for its
-    /// life). `None`: v1 bindings only, which name no codec.
-    pub codec: Option<crate::transport::av_chunk_auth::CodecToken>,
+    /// The codecs this node's stream carries, one per layer class, for its v2
+    /// stream key binding (CC 5.3.3.2.1: the binding names them, fixed for
+    /// the stream's life; `{0x04: h264, 0xFF: opus}` for a phone's audio and
+    /// video). A chunk of a class the map does not name is refused by every
+    /// receiver. `None`: v1 bindings only, which name no codec.
+    pub codecs: Option<crate::transport::av_chunk_auth::CodecMap>,
 }
 
 impl Default for CallOptions {
@@ -185,7 +187,7 @@ impl Default for CallOptions {
             keep: AvKeep::Unkept,
             relay: false,
             default_policy: ReceiverLayerPolicy::UNCAPPED,
-            codec: None,
+            codecs: None,
         }
     }
 }
@@ -1327,23 +1329,27 @@ async fn mint_own_key(
     join_nonce: [u8; 32],
     stream: StreamId,
     epoch: Epoch,
-    codec: Option<crate::transport::av_chunk_auth::CodecToken>,
+    codecs: Option<crate::transport::av_chunk_auth::CodecMap>,
 ) -> Result<OwnChunkKey, CallError> {
     let key =
         ChunkSigner::generate(stream, epoch).map_err(|e| CallError::Plumbing(e.to_string()))?;
     let binding = StreamKeyBinding::sign(signer, room, join_nonce, stream, epoch, key.public())
         .await
         .map_err(|e| CallError::Plumbing(e.to_string()))?;
-    let wire_v2 = match codec {
-        Some(c) => Some(Arc::new(
-            StreamKeyBinding::sign_with_codec(
+    let wire_v2 = match codecs {
+        Some(codecs) => Some(Arc::new(
+            StreamKeyBinding::sign_v2(
                 signer,
                 room,
                 join_nonce,
                 stream,
                 epoch,
                 key.public(),
-                Some(c),
+                Some(crate::transport::av_chunk_auth::V2Members {
+                    codecs,
+                    replaces: None,
+                    end: None,
+                }),
             )
             .await
             .map_err(|e| CallError::Plumbing(e.to_string()))?
@@ -1507,7 +1513,7 @@ impl Call {
         };
         let (stream, join_nonce, epoch, publisher, keep) =
             start_stream(room, own_key_id, &room_group, opts.keep, registrar, events).await?;
-        let own_key = mint_own_key(&signer, room, join_nonce, stream, epoch, opts.codec).await?;
+        let own_key = mint_own_key(&signer, room, join_nonce, stream, epoch, opts.codecs).await?;
 
         // Addresses: the call's group, from the room's destination secret at
         // the room's epoch, for the room's members.
@@ -1686,6 +1692,16 @@ impl Call {
                 limit.saturating_sub(AV_CHUNK_WIRE_OVERHEAD + CHUNK_TRAILER_LEN)
             })
             .min()
+    }
+
+    /// The codec map `stream`'s verified v2 binding named on this node, or
+    /// `None` when only v1 bindings (or none) came.
+    #[must_use]
+    pub fn stream_codecs(
+        &self,
+        stream: StreamId,
+    ) -> Option<crate::transport::av_chunk_auth::CodecMap> {
+        self.shared.auth.codecs_of(stream)
     }
 
     /// What the chunk source authentication counted on this node: chunks
@@ -2361,7 +2377,7 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
         shared.join_nonce,
         shared.stream,
         to,
-        shared.opts.codec,
+        shared.opts.codecs,
     )
     .await?;
     let keep = publisher
