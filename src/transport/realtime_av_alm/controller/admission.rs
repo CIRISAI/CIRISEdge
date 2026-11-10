@@ -518,11 +518,18 @@ impl<P: PeerRef> Admission<P> {
         // the second media started (CIRISEdge avmesh4n, 2026-11-10). The
         // publisher's own stream keeps its allowance whole: it is the one
         // path nothing can replace, and relays yield to it.
-        let hard = hard - self.external_committed as f64;
+        //
+        // Only what the floor demonstrated comes off: the node's commitments
+        // the uplink is not yet sending (a stream that has not started, priced
+        // at the floor rate) are no measurement either way, and taking them
+        // off would leave a relay no step at all. So the uplink's growth is
+        // `max(floor, committed elsewhere) + one step`, shared by its relays.
+        let ext = self.external_committed as f64;
+        let hard = hard - ext;
         let probe = if self.is_root {
             probe
         } else {
-            probe - self.external_committed as f64
+            probe - self.floor_bps.min(ext)
         };
         (hard.min(probe) - self.cfg.reserve_bps as f64).max(0.0)
     }
