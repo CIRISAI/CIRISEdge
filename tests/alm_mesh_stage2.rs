@@ -50,7 +50,7 @@ use ciris_edge::mls::{CohortGroup, ScopeStateProvider};
 use ciris_edge::scope_addressing::{ScopeAddressTable, ScopePrivacyDeriver};
 use ciris_edge::scope_lifecycle::{ScopeLifecycle, ScopedDestinationSink};
 use ciris_edge::transport::av_call::{
-    Call, CallDeps, CallOptions, Frame, ReceivedFrame, RoomRoster, REANNOUNCE_PART_GAP,
+    Call, CallDeps, CallEvent, CallOptions, Frame, ReceivedFrame, RoomRoster, REANNOUNCE_PART_GAP,
 };
 use ciris_edge::transport::av_chunk_auth::StreamKeyVerifier;
 use ciris_edge::transport::av_keep::{AvKeepTarget, StreamDekRegistrar};
@@ -788,6 +788,231 @@ async fn a_v1_peer_behind_a_v2_relay_still_binds_and_hears() {
         "A holds B's v2 map"
     );
     assert_eq!(cc.stream_codecs(cb.stream()), None, "C was sent v1 only");
+}
+
+/// The first event on `rx` that `pick` takes, within `budget`.
+async fn next_event<T>(
+    rx: &mut tokio::sync::mpsc::Receiver<CallEvent>,
+    budget: Duration,
+    mut pick: impl FnMut(&CallEvent) -> Option<T>,
+) -> Option<T> {
+    tokio::time::timeout(budget, async {
+        while let Some(e) = rx.recv().await {
+            if let Some(t) = pick(&e) {
+                return Some(t);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// **Attendance** (45.1): B leaves `backgrounded`, signed, and A reads
+/// `AttendeeLeft { B, Backgrounded }` with B's stream; C is killed (every
+/// leg to it closed, its stream silent, no signed end) and A reads it
+/// `Lost`, and not before `ATTENDEE_LOST_AFTER`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_signed_leave_says_why_and_a_killed_node_is_lost_after_the_bound() {
+    use ciris_edge::transport::av_call::{LeaveCause, ATTENDEE_LOST_AFTER};
+    use ciris_edge::transport::av_chunk_auth::SignedEnd;
+    let _call = one_call().await;
+    let tag = "alm2-attendance";
+    let (nodes, groups, _tmp) = topo(tag, 3, 3, &[(0, 1), (0, 2), (1, 2)], None).await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    for x in [&ca, &cb, &cc] {
+        wait_legs(x, 2).await;
+        wait_bound(x, 2).await;
+    }
+    let mut events = ca.events().expect("A's events");
+    for seq in 0..10u64 {
+        for (who, x) in [("b", &mut cb), ("c", &mut cc)] {
+            x.publish(Frame::opaque(body(who, seq)))
+                .await
+                .expect("publish");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let b_stream = cb.stream();
+    let c_stream = cc.stream();
+    let _ = cb
+        .leave_with(SignedEnd::Backgrounded)
+        .await
+        .expect("B leaves");
+    let left = next_event(&mut events, Duration::from_secs(30), |e| match e {
+        CallEvent::AttendeeLeft {
+            key_id,
+            stream,
+            cause,
+        } if *key_id == b.key.key_id => Some((*stream, *cause)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        left,
+        Some((b_stream, LeaveCause::Backgrounded)),
+        "a signed leave says why"
+    );
+    // Kill C: every leg to it closed, nothing more from it.
+    cc.close_leg_for_test(&a.key.key_id).await;
+    ca.close_leg_for_test(&c.key.key_id).await;
+    drop(cc);
+    let killed = tokio::time::Instant::now();
+    let mut seq = 100u64;
+    let lost = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            // A keeps publishing, so its own leg to C is found gone.
+            let _ = ca.publish(Frame::opaque(body("a", seq))).await;
+            seq += 1;
+            while let Ok(e) = events.try_recv() {
+                if let CallEvent::AttendeeLeft {
+                    key_id,
+                    stream,
+                    cause,
+                } = e
+                {
+                    if key_id == c.key.key_id {
+                        return (stream, cause, killed.elapsed());
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A reads C as left");
+    assert_eq!((lost.0, lost.1), (c_stream, LeaveCause::Lost));
+    assert!(
+        lost.2 >= ATTENDEE_LOST_AFTER,
+        "Lost only after the bound: {:?}",
+        lost.2
+    );
+}
+
+/// **Removed** (45.1): the room's MLS group drops C's key; A's call rolls
+/// and reads `AttendeeLeft { C, Removed }`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_removed_member_is_attendee_left_removed() {
+    use ciris_edge::transport::av_call::LeaveCause;
+    let _call = one_call().await;
+    let tag = "alm2-removed";
+    let (nodes, groups, _tmp) = topo(tag, 3, 3, &[(0, 1), (0, 2), (1, 2)], None).await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let _cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    wait_legs(&ca, 2).await;
+    wait_bound(&ca, 2).await;
+    let c_stream = cc.stream();
+    let mut events = ca.events().expect("A's events");
+    let rm = groups[0]
+        .remove_member(&c.key.key_id)
+        .await
+        .expect("remove C");
+    let _ = groups[1]
+        .apply_remote_commit(rm.commit())
+        .await
+        .expect("B applies");
+    let mut got = None;
+    for seq in 0..200u64 {
+        let _ = ca.publish(Frame::opaque(body("a", seq))).await;
+        while let Ok(e) = events.try_recv() {
+            if let CallEvent::AttendeeLeft {
+                key_id,
+                stream,
+                cause,
+            } = e
+            {
+                if key_id == c.key.key_id {
+                    got = Some((stream, cause));
+                }
+            }
+        }
+        if got.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(got, Some((c_stream, LeaveCause::Removed)));
+}
+
+/// **Replace in place** (45.1): B replaces its stream mid-call while it keeps
+/// publishing. A reads `StreamReplaced { B, old, new }` and no
+/// `AttendeeLeft` for B, and hears every one of B's frames, old stream and
+/// new, across the swap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_replaced_stream_carries_on_with_no_leave() {
+    let _call = one_call().await;
+    let tag = "alm2-replace";
+    let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&ca, 1).await;
+    let mut events = ca.events().expect("A's events");
+    let mut frames = ca.frames().expect("A's frames");
+    let old = cb.stream();
+    let mut sent = Vec::new();
+    for seq in 0..200u64 {
+        if seq == 80 {
+            let new = cb.replace_stream(None).await.expect("replace");
+            assert_ne!(new, old);
+        }
+        let f = body("b", seq);
+        cb.publish(Frame::opaque(f.clone())).await.expect("publish");
+        sent.push(f);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let new = cb.stream();
+    assert_ne!(new, old, "B publishes the new stream");
+    let mut heard = std::collections::BTreeSet::new();
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        while heard.len() < sent.len() {
+            match frames.recv().await {
+                Some(f) if f.publisher == b.key.key_id => {
+                    heard.insert(f.bytes);
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await;
+    let missing: Vec<usize> = sent
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !heard.contains(*f))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "frames missing across the swap: {missing:?}"
+    );
+    let mut replaced = None;
+    let mut left = false;
+    while let Ok(e) = events.try_recv() {
+        match e {
+            CallEvent::StreamReplaced {
+                publisher,
+                old: o,
+                new: n,
+            } if publisher == b.key.key_id => replaced = Some((o, n)),
+            CallEvent::AttendeeLeft { key_id, .. } if key_id == b.key.key_id => left = true,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        replaced,
+        Some((old, new)),
+        "StreamReplaced, from B's signed binding"
+    );
+    assert!(!left, "a replacement is not a leave");
 }
 
 /// **Per-leg stats** (45.1): every leg a call reports names what carries it

@@ -508,3 +508,125 @@ fn temporal_layer_zero_is_the_base_for_standby_and_shed() {
     }
     assert!(is_base_or_audio(CODEC_OPAQUE, ChunkLayer::BASE));
 }
+
+/// A binding as `Attendance` reads it: only its verified fields matter
+/// (`publisher`, `stream`, `replaces`, `end`).
+fn attendance_binding(
+    publisher: &str,
+    stream: u8,
+    replaces: Option<u8>,
+    end: Option<crate::transport::av_chunk_auth::SignedEnd>,
+) -> StreamKeyBinding {
+    StreamKeyBinding {
+        room: "room".to_owned(),
+        publisher: publisher.to_owned(),
+        join_nonce: [stream; 32],
+        stream: StreamId([stream; 32]),
+        epoch: Epoch(1),
+        chunk_key: [0; 32],
+        sig_ed25519: Vec::new(),
+        sig_ml_dsa_65: Vec::new(),
+        codecs: None,
+        replaces: replaces.map(|r| StreamId([r; 32])),
+        end,
+    }
+}
+
+/// 45.1 — a signed end is `AttendeeLeft` with its cause, once per (attendee,
+/// stream); `Removed` and `Lost` fire once too, and never after a signed end.
+#[test]
+fn a_signed_end_is_attendee_left_with_its_cause_once() {
+    use crate::transport::av_chunk_auth::SignedEnd;
+    let mut a = Attendance::default();
+    assert!(a
+        .on_bound("me", &attendance_binding("bob", 1, None, None), None)
+        .is_empty());
+    assert_eq!(a.streams.get("bob"), Some(&StreamId([1; 32])));
+    let ev = a.on_bound(
+        "me",
+        &attendance_binding("bob", 1, None, Some(SignedEnd::Backgrounded)),
+        None,
+    );
+    assert_eq!(
+        ev,
+        [CallEvent::AttendeeLeft {
+            key_id: "bob".into(),
+            stream: StreamId([1; 32]),
+            cause: LeaveCause::Backgrounded,
+        }]
+    );
+    assert!(a.streams.get("bob").is_none());
+    assert!(
+        a.left("bob", StreamId([1; 32]), LeaveCause::Lost).is_none(),
+        "once"
+    );
+    assert!(a
+        .on_bound(
+            "me",
+            &attendance_binding("bob", 1, None, Some(SignedEnd::Left)),
+            None
+        )
+        .is_empty());
+    // Removed, once.
+    let _ = a.on_bound("me", &attendance_binding("carol", 2, None, None), None);
+    assert_eq!(
+        a.left("carol", StreamId([2; 32]), LeaveCause::Removed),
+        Some(CallEvent::AttendeeLeft {
+            key_id: "carol".into(),
+            stream: StreamId([2; 32]),
+            cause: LeaveCause::Removed,
+        })
+    );
+    assert!(a
+        .left("carol", StreamId([2; 32]), LeaveCause::Removed)
+        .is_none());
+    // Own bindings say nothing.
+    assert!(a
+        .on_bound(
+            "me",
+            &attendance_binding("me", 3, None, Some(SignedEnd::Left)),
+            None
+        )
+        .is_empty());
+}
+
+/// 45.1 — a signed `replaces` of the same publisher's stream is
+/// `StreamReplaced` and no leave; the old stream can then never leave. A
+/// `replaces` naming a stream another publisher's binding named is no
+/// replacement; a second stream with no `replaces` ends nothing.
+#[test]
+fn a_replacement_is_not_a_leave() {
+    let mut a = Attendance::default();
+    let _ = a.on_bound("me", &attendance_binding("bob", 1, None, None), None);
+    let ev = a.on_bound(
+        "me",
+        &attendance_binding("bob", 2, Some(1), None),
+        Some("bob"),
+    );
+    assert_eq!(
+        ev,
+        [CallEvent::StreamReplaced {
+            publisher: "bob".into(),
+            old: StreamId([1; 32]),
+            new: StreamId([2; 32]),
+        }]
+    );
+    assert_eq!(a.streams.get("bob"), Some(&StreamId([2; 32])));
+    assert!(
+        a.left("bob", StreamId([1; 32]), LeaveCause::Lost).is_none(),
+        "the replaced stream never leaves"
+    );
+    // Someone else's stream: no replacement, nothing ends.
+    let _ = a.on_bound("me", &attendance_binding("carol", 5, None, None), None);
+    let ev = a.on_bound(
+        "me",
+        &attendance_binding("mallory", 6, Some(5), None),
+        Some("carol"),
+    );
+    assert!(ev.is_empty());
+    assert!(!a.ended.contains(&("carol".to_owned(), StreamId([5; 32]))));
+    // A second concurrent stream with no `replaces`: nothing ends.
+    let ev = a.on_bound("me", &attendance_binding("carol", 7, None, None), None);
+    assert!(ev.is_empty());
+    assert!(!a.ended.contains(&("carol".to_owned(), StreamId([5; 32]))));
+}

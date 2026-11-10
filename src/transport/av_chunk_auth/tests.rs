@@ -631,7 +631,7 @@ fn kat_v2(v2: Option<V2Members>) -> StreamKeyBinding {
         a
     };
     let (codecs, replaces, end) = match v2 {
-        Some(m) => (Some(m.codecs), m.replaces, m.end),
+        Some(m) => (m.codecs, m.replaces, m.end),
         None => (None, None, None),
     };
     StreamKeyBinding {
@@ -651,7 +651,7 @@ fn kat_v2(v2: Option<V2Members>) -> StreamKeyBinding {
 
 fn v2m(codecs: CodecMap) -> Option<V2Members> {
     Some(V2Members {
-        codecs,
+        codecs: Some(codecs),
         replaces: None,
         end: None,
     })
@@ -672,7 +672,7 @@ fn binding_v2_signed_bytes_kat() {
     assert_eq!(v2.version(), BINDING_VERSION_V2);
     assert_eq!(hex::encode(v2.signed_bytes()), V2_SIGNED);
     let full = kat_v2(Some(V2Members {
-        codecs: av_map(),
+        codecs: Some(av_map()),
         replaces: Some(StreamId([0xaa; 32])),
         end: Some(SignedEnd::Left),
     }));
@@ -752,8 +752,19 @@ fn the_codec_map_rules() {
         rewrite(&|w| w[tok..tok + 4].copy_from_slice(b"flac")),
         Err(BindingError::Malformed("codec"))
     );
-    // A count of zero.
+    // A count of zero with nothing else to say (no replaces, end 0).
     assert!(rewrite(&|w| w[at] = 0).is_err());
+    // An end statement of a stream that declared no codecs: an empty map.
+    let end_only = kat_v2(Some(V2Members {
+        codecs: None,
+        replaces: None,
+        end: Some(SignedEnd::Backgrounded),
+    }));
+    assert_eq!(end_only.version(), BINDING_VERSION_V2);
+    assert_eq!(
+        StreamKeyBinding::from_bytes(&end_only.to_bytes()),
+        Ok(end_only)
+    );
     // replaces byte 2, end byte 3 (the last two bytes of the v2 members sit
     // just before the Ed25519 length).
     let tail = at + 1 + (1 + 2 + 4) + (1 + 2 + 4);

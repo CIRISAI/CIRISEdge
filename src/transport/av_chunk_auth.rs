@@ -255,9 +255,13 @@ impl CodecMap {
         }
     }
 
-    fn decode(r: &mut Reader<'_>) -> Result<Self, BindingError> {
+    /// `None` for an empty map (`count` 0).
+    fn decode(r: &mut Reader<'_>) -> Result<Option<Self>, BindingError> {
         let n = usize::from(r.array::<1>()?[0]);
-        if n == 0 || n > MAX_CODEC_CLASSES {
+        if n == 0 {
+            return Ok(None);
+        }
+        if n > MAX_CODEC_CLASSES {
             return Err(BindingError::Malformed("codec map size"));
         }
         let mut v = Vec::with_capacity(n);
@@ -274,7 +278,7 @@ impl CodecMap {
             }
             v.push((class, token));
         }
-        Ok(Self::from_sorted(&v))
+        Ok(Some(Self::from_sorted(&v)))
     }
 }
 
@@ -710,8 +714,9 @@ impl<'a> Reader<'a> {
 /// The members a v2 binding adds to v1's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V2Members {
-    /// The stream's codec map.
-    pub codecs: CodecMap,
+    /// The stream's codec map (`None`: a stream that declared none; allowed
+    /// only with `replaces` or `end`).
+    pub codecs: Option<CodecMap>,
     /// The publisher's earlier stream this one replaces in place.
     pub replaces: Option<StreamId>,
     /// The publisher's signed word that the stream ends.
@@ -729,8 +734,13 @@ impl StreamKeyBinding {
         out.extend_from_slice(&self.stream.0);
         out.extend_from_slice(&self.epoch.0.to_be_bytes());
         out.extend_from_slice(&self.chunk_key);
-        if let Some(codecs) = &self.codecs {
-            codecs.encode(&mut out);
+        if self.version() == BINDING_VERSION_V2 {
+            match &self.codecs {
+                Some(codecs) => codecs.encode(&mut out),
+                // An end statement (or a replacement) of a stream that
+                // declared no codecs: an empty map.
+                None => out.push(0),
+            }
             match self.replaces {
                 Some(old) => {
                     out.push(1);
@@ -746,7 +756,7 @@ impl StreamKeyBinding {
     /// The encoding version: 2 when the binding names a codec, else 1.
     #[must_use]
     pub const fn version(&self) -> u8 {
-        if self.codecs.is_some() {
+        if self.codecs.is_some() || self.replaces.is_some() || self.end.is_some() {
             BINDING_VERSION_V2
         } else {
             BINDING_VERSION
@@ -763,7 +773,7 @@ impl StreamKeyBinding {
     /// the unsigned body.
     #[must_use]
     pub fn signed_bytes(&self) -> Vec<u8> {
-        let mut out = if self.codecs.is_some() {
+        let mut out = if self.version() == BINDING_VERSION_V2 {
             BINDING_DOMAIN_V2.to_vec()
         } else {
             BINDING_DOMAIN.to_vec()
@@ -804,7 +814,7 @@ impl StreamKeyBinding {
         v2: Option<V2Members>,
     ) -> Result<Self, ChunkKeyError> {
         let (codecs, replaces, end) = match v2 {
-            Some(m) => (Some(m.codecs), m.replaces, m.end),
+            Some(m) => (m.codecs, m.replaces, m.end),
             None => (None, None, None),
         };
         if call_stream_id(room, &signer.key_id, &join_nonce) != stream {
@@ -877,7 +887,12 @@ impl StreamKeyBinding {
                 _ => return Err(BindingError::Malformed("replaces")),
             };
             let end = SignedEnd::from_code(r.array::<1>()?[0])?;
-            (Some(codecs), replaces, end)
+            // A v2 binding says something v1 cannot: a map, a replacement or
+            // an end.
+            if codecs.is_none() && replaces.is_none() && end.is_none() {
+                return Err(BindingError::Malformed("codec map size"));
+            }
+            (codecs, replaces, end)
         } else {
             (None, None, None)
         };
@@ -1375,7 +1390,7 @@ impl ChunkAuth {
             }
         }
         let publisher: Arc<str> = Arc::from(binding.publisher.as_str());
-        let v2 = binding.codecs.is_some();
+        let v2 = binding.version() == BINDING_VERSION_V2;
         // The v1 and v2 encodings of one (stream, epoch) bind the same key:
         // keep both, to forward each to the peers that take it.
         let (mut wire_v1, mut wire_v2) = match held.bound.get(&(stream, epoch)) {
