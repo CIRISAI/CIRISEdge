@@ -1996,9 +1996,12 @@ pub const INITIATOR_PEERS_HOMED: &str = "homed";
 pub const BUNDLE_PULL_CYCLE_FIRST_CONTACT: &str = "cycle_first_contact";
 /// CIRISEdge#971 (d) — a bundle-seat Pull cycle the jittered timer ran.
 pub const BUNDLE_PULL_CYCLE_TIMER: &str = "cycle_timer";
-/// CIRISEdge#971 (d) — a bundle-seat Pull cycle a local write or host kick
-/// ran (uncharged legs only).
+/// CIRISEdge#971 (d) — a bundle-seat Pull cycle a host kick (`round_now`)
+/// ran: this node's and the seat's legs, never the owner's.
 pub const BUNDLE_PULL_CYCLE_KICK: &str = "cycle_kick";
+/// CIRISEdge#971 (d) — a bundle-seat Pull cycle a local write on a Pull plane
+/// ran: the self-subject offering Pull on that plane only.
+pub const BUNDLE_PULL_CYCLE_WRITE: &str = "cycle_write";
 /// CIRISEdge#971 (d) — a Pull of this node's own rows (uncharged at the seat).
 pub const BUNDLE_PULL_SELF: &str = "pull_self";
 /// CIRISEdge#971 (d) — a Pull of the seat's own rows (uncharged at the seat).
@@ -2006,16 +2009,34 @@ pub const BUNDLE_PULL_SEAT: &str = "pull_seat";
 /// CIRISEdge#971 (d) — a Pull of this node's owner's rows (one charged lookup).
 pub const BUNDLE_PULL_OWNER: &str = "pull_owner";
 /// CIRISEdge#971 (d) — a Pull not sent: the seat's throttle hint still runs.
-pub const BUNDLE_PULL_THROTTLED: &str = "throttled";
+pub const BUNDLE_PULL_HELD_BACK: &str = "held_back";
+/// CIRISEdge#971 (d) — a no-consent seat answered a Pull about this node.
+pub const BUNDLE_PULL_ANSWER_SELF: &str = "answer_self";
+/// CIRISEdge#971 (d) — a no-consent seat answered a Pull about itself.
+pub const BUNDLE_PULL_ANSWER_SEAT: &str = "answer_seat";
+/// CIRISEdge#971 (d) — a no-consent seat answered a Pull about our owner.
+pub const BUNDLE_PULL_ANSWER_OWNER: &str = "answer_owner";
+/// CIRISEdge#971 (d) — a no-consent seat answered a Pull about anyone else:
+/// only a host's own lookup (`pull_subject_testimony`) asks one; (d) never
+/// does. Non-zero means the host is looking people up at a seat.
+pub const BUNDLE_PULL_ANSWER_OTHER: &str = "answer_other";
+/// CIRISEdge#971 (d) — a no-consent seat answered a Pull with a throttle.
+pub const BUNDLE_PULL_ANSWER_THROTTLED: &str = "answer_throttled";
 /// Every `bundle_pull` key.
 pub const BUNDLE_PULL_LABELS: &[&str] = &[
     BUNDLE_PULL_CYCLE_FIRST_CONTACT,
     BUNDLE_PULL_CYCLE_TIMER,
     BUNDLE_PULL_CYCLE_KICK,
+    BUNDLE_PULL_CYCLE_WRITE,
     BUNDLE_PULL_SELF,
     BUNDLE_PULL_SEAT,
     BUNDLE_PULL_OWNER,
-    BUNDLE_PULL_THROTTLED,
+    BUNDLE_PULL_HELD_BACK,
+    BUNDLE_PULL_ANSWER_SELF,
+    BUNDLE_PULL_ANSWER_SEAT,
+    BUNDLE_PULL_ANSWER_OWNER,
+    BUNDLE_PULL_ANSWER_OTHER,
+    BUNDLE_PULL_ANSWER_THROTTLED,
 ];
 /// Every `initiator_peers` key.
 pub const INITIATOR_PEERS_LABELS: &[&str] = &[

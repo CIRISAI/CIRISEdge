@@ -1285,19 +1285,38 @@ async fn a_bundle_seat_is_asked_by_pull_and_its_idle_cost_does_not_grow_with_k_9
     let mut idle = Vec::new();
     for (tag, k) in [(11u8, 4usize), (12u8, 120usize)] {
         let m = bundle_mesh(tag, k, true).await;
+        let built0 = m.rt_seat.bridge().offers_built_on_bundle_planes();
         rooted(&m).await;
         // Settle, then one idle cycle in sync.
         tokio::time::sleep(Duration::from_secs(10)).await;
+        let delivered = |m: &BundleMesh| {
+            let (rt, seat) = (Arc::clone(&m.rt_device), m.seat.key.key_id.clone());
+            async move {
+                let mut n = 0;
+                for kind in ciris_edge::replication::runtime::BUNDLE_PULL_PLANES {
+                    if let Some(c) = rt.registry().get_initiator(&seat, kind).await {
+                        n += c.offers_delivered();
+                    }
+                }
+                n
+            }
+        };
+        let up0 = delivered(&m).await;
         let before = seat_bytes(&m);
         m.rt_device.bundle_pull_now().await;
         tokio::time::sleep(Duration::from_secs(10)).await;
         let cost = seat_bytes(&m) - before;
-        let built = m.rt_seat.bridge().offers_built_for(&m.device.key.key_id);
-        eprintln!("971 (d) K={k}: idle_cycle_sealed_bytes={cost} offers_built_for_device={built}");
+        let up = delivered(&m).await - up0;
+        // The seat's only peer is this device, so the delta is the device's.
+        let built = m.rt_seat.bridge().offers_built_on_bundle_planes() - built0;
+        eprintln!(
+            "971 (d) K={k}: idle_cycle_sealed_bytes={cost} offers_built={built} delivers_up={up}"
+        );
         assert_eq!(
             built, 0,
             "K={k}: the seat never builds its whole offer for the device"
         );
+        assert_eq!(up, 0, "K={k}: an in-sync cycle sends no Deliver up");
         // The round plane's offer is the revocations of keys in the seat's
         // self set and cohort (`Projection::Global`), not the corpus: none here,
         // whatever K is.
@@ -1339,6 +1358,13 @@ async fn a_device_reaches_the_seat_and_its_owner_by_pull_alone_971() {
     use ciris_persist::federation::FederationDirectory as _;
     init_tracing();
     let m = bundle_mesh(13, 4, true).await;
+    let built0 = m.rt_seat.bridge().offers_built_on_bundle_planes();
+    // Stage 1, bare: the seat holds nothing of the device yet.
+    assert!(
+        !m.seat.holds_route_of(&m.device.key.key_id).await,
+        "bare: no route of the device at the seat"
+    );
+    // Stage 2, rooted.
     rooted(&m).await;
     assert!(
         m.seat
@@ -1359,7 +1385,7 @@ async fn a_device_reaches_the_seat_and_its_owner_by_pull_alone_971() {
         .await,
         "the seat can reach the device on the device's own link"
     );
-    // Claim: the owner signs the binding on the device (as the claim writes
+    // Stage 3, claimed. The owner signs the binding on the device (as the claim writes
     // it locally), and the seat holds the owner's announced occurrence.
     let owner = Ident::new("person-971d-owner", 0xb3).await;
     m.device
@@ -1441,7 +1467,7 @@ async fn a_device_reaches_the_seat_and_its_owner_by_pull_alone_971() {
         "the owner Pull delivers a second owned node's occurrence"
     );
     assert_eq!(
-        m.rt_seat.bridge().offers_built_for(&m.device.key.key_id),
+        m.rt_seat.bridge().offers_built_on_bundle_planes() - built0,
         0,
         "nothing rode a whole-plane Summary"
     );
@@ -1491,6 +1517,30 @@ async fn a_seat_the_host_names_rounds_as_a_consent_peer_971() {
         sent,
         "no bundle Pull to a consent peer"
     );
+    // The frames toward a consent peer come from the scheduled initiators
+    // alone: with bundle mode on they are exactly the set bundle mode off
+    // schedules for the same host peers.
+    let off = bundle_mesh(19, 4, false).await;
+    off.rt_device
+        .set_peers(peers_for(&[off.seat.key.key_id.as_str()]))
+        .await
+        .expect("the host names the seat");
+    let rename = |v: Vec<(String, EnvelopeKind)>, from: &str| {
+        v.into_iter()
+            .map(|(p, k)| (if p == from { "SEAT".to_owned() } else { p }, k))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rename(
+            m.rt_device.initiator_set_for_test().await,
+            &m.seat.key.key_id
+        ),
+        rename(
+            off.rt_device.initiator_set_for_test().await,
+            &off.seat.key.key_id
+        ),
+        "bundle mode adds nothing to a consent peer's rounds"
+    );
 }
 
 /// (d)-5 **The opt-out covers (d): the device sends the seat nothing.**
@@ -1515,15 +1565,32 @@ async fn with_the_bundle_path_off_the_device_sends_the_seat_nothing_971() {
     );
 }
 
-/// (d)-6 **A kick runs uncharged legs only.** Writes and host kicks in one
-/// interval never ask the seat about the owner (a charged lookup there): the
-/// owner leg rides the jittered timer alone. Mutation: let `cycle` pull the
-/// owner for every cause, and `pull_owner` rises with the kicks.
+/// (d)-6 **A write asks only about itself, on its plane; only the timer asks
+/// about the owner.** N local writes on one Pull plane send N self-subject
+/// Pulls on that plane and nothing else; host kicks send this node's and the
+/// seat's legs and never the owner's. Mutation: let a write run the whole
+/// cycle, or let any kick pull the owner, and a count below moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn kicks_never_spend_the_seats_lookup_budget_971() {
+async fn writes_and_kicks_never_spend_the_seats_lookup_budget_971() {
     init_tracing();
     let m = bundle_mesh(17, 4, true).await;
     rooted(&m).await;
+    // Attributed (the loop's own cycle saw it, and so settled: its next timer
+    // is at least I/2 out), so no background cycle runs in the counts below.
+    assert!(
+        wait_until(Duration::from_secs(120), || {
+            let rt = Arc::clone(&m.rt_device);
+            let seat = m.seat.key.key_id.clone();
+            async move {
+                rt.registry()
+                    .get_initiator(&seat, EnvelopeKind::Revocation)
+                    .await
+                    .is_some()
+            }
+        })
+        .await,
+        "attributed"
+    );
     let owner = Ident::new("person-971d-kick-owner", 0xb5).await;
     m.device
         .dir
@@ -1552,34 +1619,85 @@ async fn kicks_never_spend_the_seats_lookup_budget_971() {
             .copied()
             .unwrap_or(0)
     };
-    let (owner0, kick0) = (read("pull_owner"), read("cycle_kick"));
+    let planes = ciris_edge::replication::runtime::BUNDLE_PULL_PLANES;
+    let on = |rt: &ReplicationRuntime| planes.map(|k| rt.bundle_pulls_sent_on(k));
+    // N writes on the route plane, each after the last one's answer.
+    const N: u64 = 4;
+    let (owner0, self0, seat0, by0) = (
+        read("pull_owner"),
+        read("pull_self"),
+        read("pull_seat"),
+        on(&m.rt_device),
+    );
+    for _ in 0..N {
+        m.rt_device
+            .bundle_pull_wrote_now_for_test(EnvelopeKind::TransportDestination)
+            .await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    let by = on(&m.rt_device);
+    for (i, k) in planes.iter().enumerate() {
+        let want = if *k == EnvelopeKind::TransportDestination {
+            N
+        } else {
+            0
+        };
+        assert_eq!(by[i] - by0[i], want, "{k:?}: Pulls after {N} route writes");
+    }
+    assert_eq!(read("pull_self") - self0, N, "self-subject only");
+    assert_eq!(read("pull_seat"), seat0, "no seat leg on a write");
+    assert_eq!(read("pull_owner"), owner0, "no owner leg on a write");
+    // Host kicks: self and seat, never the owner.
+    for _ in 0..3 {
+        m.rt_device.bundle_pull_host_kick_now_for_test().await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    assert!(read("pull_seat") > seat0, "a host kick asks about the seat");
+    assert_eq!(read("pull_owner"), owner0, "no kick asked about the owner");
+    // The real kick path coalesces: a burst of `round_now` is one cycle.
+    let kick0 = read("cycle_kick");
     for _ in 0..5 {
-        m.rt_device.bundle_pull_kick_now_for_test().await;
         let _ = m.rt_device.round_now(&m.seat.key.key_id).await;
     }
-    // Past one spacing, so a coalesced kick from `round_now` has run too.
     tokio::time::sleep(Duration::from_secs(35)).await;
-    assert!(read("cycle_kick") >= kick0 + 5, "the kicks ran");
-    assert_eq!(read("pull_owner"), owner0, "no kick asked about the owner");
+    assert_eq!(read("cycle_kick") - kick0, 1, "five kicks, one cycle");
+    assert_eq!(read("pull_owner"), owner0, "and still no owner leg");
+    // The timer's cycle is the one that asks about the owner: once per
+    // owner plane.
+    m.rt_device.bundle_pull_now().await;
+    assert_eq!(
+        read("pull_owner") - owner0,
+        3,
+        "Key, occurrence, occurrence-revocation"
+    );
 }
 
-/// (d)-7 **The round plane and IOR wait for attribution.** Until the seat
-/// holds this node's route its frames drop there on the non-bootstrap kinds,
-/// so neither the Revocation round nor an IOR Pull is started; once the
-/// offering TD Pull shows the route held, both start. Mutation: register the
-/// Revocation initiator at adopt (as before the gate), and the first
-/// assertion fails.
+/// (d)-7 **Bare stage: nothing a seat would drop is sent.** Until the seat
+/// holds this node's key and route, an unattributed frame on a
+/// non-bootstrap kind drops there (`routing_source`, replication/mod.rs), so
+/// neither an IOR Pull nor the Revocation round is started; once the
+/// offering Key and TD Pulls show both held, both start, and a reconcile keeps
+/// them. Mutation: drop the `attributed` gate on the IOR leg, or register the
+/// Revocation initiator at adopt, and a bare-stage assertion fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_seats_round_starts_once_it_holds_our_route_971() {
+async fn the_seats_round_starts_once_it_holds_our_key_and_route_971() {
     init_tracing();
     let m = bundle_mesh(18, 4, true).await;
+    // Bare: one cycle before anything reached the seat.
+    m.rt_device.bundle_pull_now().await;
+    assert_eq!(
+        m.rt_device
+            .bundle_pulls_sent_on(EnvelopeKind::IdentityOccurrenceRevocation),
+        0,
+        "bare: no occurrence-revocation Pull"
+    );
     assert!(
         m.rt_device
             .registry()
             .get_initiator(&m.seat.key.key_id, EnvelopeKind::Revocation)
             .await
             .is_none(),
-        "no revocation round before the seat attributes us"
+        "bare: no revocation round"
     );
     rooted(&m).await;
     assert!(
@@ -1596,6 +1714,13 @@ async fn the_seats_round_starts_once_it_holds_our_route_971() {
         .await,
         "the revocation round starts by first-contact cycles, 30 s apart"
     );
+    m.rt_device.bundle_pull_now().await;
+    assert!(
+        m.rt_device
+            .bundle_pulls_sent_on(EnvelopeKind::IdentityOccurrenceRevocation)
+            > 0,
+        "attributed: the occurrence-revocation leg runs"
+    );
     m.rt_device.set_peers(Vec::new()).await.expect("reconcile");
     assert!(
         m.rt_device
@@ -1605,4 +1730,50 @@ async fn the_seats_round_starts_once_it_holds_our_route_971() {
             .is_some(),
         "a reconcile keeps an attributed seat's round"
     );
+}
+
+/// (d)-8 **The seat's round never carries a member's name.** A key a person
+/// is waiting on (#904) and an unrouted repair name are queued on the device;
+/// its revocation round toward the attributed seat runs every 3 s, and its
+/// recovery Pull (the only way a name leaves the queue toward a peer,
+/// `send_recovery_pull`) takes neither: both are still queued after ten
+/// rounds, so no Pull frame toward the seat named them. Mutation: drop the
+/// no-consent branch in `take_missing_signer_for`, and both leave the queue
+/// within the first two rounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_seats_round_never_names_a_member_971() {
+    use ciris_edge::replication::ReplicationDirectory as _;
+    init_tracing();
+    let m = bundle_mesh(20, 4, true).await;
+    rooted(&m).await;
+    assert!(
+        wait_until(Duration::from_secs(120), || {
+            let rt = Arc::clone(&m.rt_device);
+            let seat = m.seat.key.key_id.clone();
+            async move {
+                rt.registry()
+                    .get_initiator(&seat, EnvelopeKind::Revocation)
+                    .await
+                    .is_some()
+            }
+        })
+        .await,
+        "attributed: the seat's revocation round runs"
+    );
+    let bridge = m.rt_device.bridge();
+    bridge.request_signer(EnvelopeKind::Key, "ciris-client-971d-member-asked");
+    bridge.note_missing_signer(
+        EnvelopeKind::Attestation,
+        "ciris-client-971d-member-unrouted",
+        None,
+    );
+    let outcomes0 = m.device.all_outcomes();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_ne!(m.device.all_outcomes(), outcomes0, "rounds ran meanwhile");
+    for name in [
+        "ciris-client-971d-member-asked",
+        "ciris-client-971d-member-unrouted",
+    ] {
+        assert!(bridge.signer_queued(name), "{name} is still queued");
+    }
 }

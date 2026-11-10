@@ -1020,6 +1020,16 @@ pub const BUNDLE_PULL_PLANES: [EnvelopeKind; 4] = [
     EnvelopeKind::IdentityOccurrenceRevocation,
 ];
 
+/// CIRISEdge#971 (d) — the planes a device asks a bundle seat about its owner
+/// on: not the route plane, whose rows are keyed by node (an owner subject
+/// returns nothing there by construction), and an owned node's route comes
+/// from its owner, not a seat (CC CLM-route-handed-by-owner, CIRISEdge#972).
+pub const BUNDLE_OWNER_PLANES: [EnvelopeKind; 3] = [
+    EnvelopeKind::Key,
+    EnvelopeKind::IdentityOccurrence,
+    EnvelopeKind::IdentityOccurrenceRevocation,
+];
+
 /// CIRISEdge#971 (d) — the bootstrap plane a device keeps an ordinary round on
 /// with a bundle seat: key-level revocations have no subject index
 /// (`is_subject_pullable` is false), and the seat's offer there is
@@ -1032,14 +1042,17 @@ pub const BUNDLE_ROUND_PLANES: [EnvelopeKind; 1] = [EnvelopeKind::Revocation];
 /// budget (60 per minute, 600 per hour, 2,000 per day; bridge.rs
 /// `IDENTIFIER_LOOKUPS_*`), which the person's own contact lookups share. One
 /// owner charge per 10 min is 144 a day, 7% of it. The device's own rows and
-/// the seat's are answered uncharged (the subject and own-record arms). A local
-/// write or a host kick runs a cycle at once ([`BUNDLE_PULL_MIN_SPACING`]
-/// apart), so the seat learns a new own row promptly; the seat reaches the
-/// device through the device's link, not this cycle.
+/// the seat's are answered uncharged (the subject and own-record arms). Only
+/// the timer asks about the owner: a local write on a Pull plane runs the
+/// self-subject offering Pull on that plane alone, and a host kick
+/// (`round_now`) the self and seat legs, each [`BUNDLE_PULL_MIN_SPACING`]
+/// apart. Each device draws its timer from half to one and a half of this
+/// ([`bundle_pull_delay`]).
 pub const BUNDLE_PULL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// CIRISEdge#971 (d) — kicked cycles are at least this far apart, so a burst
-/// of local writes costs one cycle, not one per write.
+/// of local writes costs one cycle, not one per write; also the spacing of the
+/// first-contact cycles.
 pub const BUNDLE_PULL_MIN_SPACING: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// CIRISEdge#881 / #971 — the scheduled initiator peers the bundle's seated
@@ -1197,36 +1210,55 @@ struct BundlePull {
     proactive_publish: bool,
     local: Option<String>,
     round_timeout: std::time::Duration,
-    /// The bundle seats this node may pull from.
+    /// The bundle seats this node holds.
     seats: std::sync::Mutex<Vec<String>>,
     /// The peers the host named (`start`, `set_peers`): a seat named here is
     /// a consent peer and rounds as one, untouched.
     host: std::sync::Mutex<HashSet<String>>,
-    /// Seats that hold our own route (the offering TD Pull's answer listed
-    /// it), so they attribute our frames. Only these get the IOR legs and the
-    /// [`BUNDLE_ROUND_PLANES`] round: before attribution those frames drop at
-    /// the seat (`SkippedNoSourceKeyId`; IOR and Revocation are not bootstrap
-    /// kinds).
+    /// Seats that hold our own key AND route (the offering Key and TD Pulls'
+    /// answers listed them), so they attribute our frames. Only these get the
+    /// IOR legs and the [`BUNDLE_ROUND_PLANES`] round: before attribution a
+    /// seat drops those frames (`routing_source` admits an unattributed frame
+    /// on `is_bootstrap()` kinds only, replication/mod.rs; IOR and Revocation
+    /// are not among them).
     attributed: std::sync::Mutex<HashSet<String>>,
+    /// Kicks not yet run.
+    pending: std::sync::Mutex<PendingKicks>,
     kick: tokio::sync::Notify,
-    /// Pulls sent, for the witnesses.
+    /// Pulls sent, for the witnesses: all, and by [`BUNDLE_PULL_PLANES`] slot.
     pulls: std::sync::atomic::AtomicU64,
+    pulls_on: [std::sync::atomic::AtomicU64; 4],
 }
 
-/// Why a [`BundlePull`] cycle runs (the `bundle_pull` gauge's cause).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// CIRISEdge#971 (d) — the kicks a [`BundlePull`] has not yet run, merged.
+#[derive(Debug, Default)]
+struct PendingKicks {
+    /// The seat set changed: first contact again.
+    contact: bool,
+    /// The host asked for a round now (`round_now`, `round_now_all`).
+    host: bool,
+    /// Pull planes this node wrote a row of its own on.
+    wrote: Vec<EnvelopeKind>,
+}
+
+/// Why a [`BundlePull`] cycle runs, and so which legs it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CycleCause {
-    /// A seat new to this runtime, or one not yet holding our route: the 30 s
-    /// contact goal needs our rows there now.
+    /// A seat new to this runtime, or one not yet holding our key and route:
+    /// this node's and the seat's legs, so each can seal to and address the
+    /// other.
     FirstContact,
-    /// The jittered timer.
+    /// The jittered timer: every leg, the owner's included (the only charged
+    /// one).
     Timer,
-    /// A local write or a host kick. Uncharged legs only.
-    Kick,
+    /// A host kick: this node's and the seat's legs, never the owner's.
+    HostKick,
+    /// A local write: the self-subject offering Pull on these planes only.
+    Wrote(Vec<EnvelopeKind>),
 }
 
 /// CIRISEdge#971 (d) — how many quick first-contact cycles a seat gets before
-/// it waits for the timer: [`BUNDLE_PULL_MIN_SPACING`] apart, uncharged legs.
+/// it waits for the timer: [`BUNDLE_PULL_MIN_SPACING`] apart.
 const BUNDLE_FIRST_CONTACT_TRIES: u32 = 6;
 
 impl BundlePull {
@@ -1251,18 +1283,12 @@ impl BundlePull {
             .collect()
     }
 
-    /// Keep the bridge's view of the no-consent seats in step: its signer
-    /// recovery never names a third party to one of them.
-    fn publish_targets(&self) {
-        self.bridge.set_bundle_seats(self.targets());
-    }
-
     fn set_seats(&self, seats: Vec<String>) {
+        self.bridge.set_bundle_seats(seats.iter().cloned());
         *self
             .seats
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = seats;
-        self.publish_targets();
     }
 
     fn set_host(&self, host: HashSet<String>) {
@@ -1270,7 +1296,44 @@ impl BundlePull {
             .host
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = host;
-        self.publish_targets();
+    }
+
+    fn kick_with(&self, f: impl FnOnce(&mut PendingKicks)) {
+        f(&mut self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner));
+        self.kick.notify_one();
+    }
+
+    fn kick_contact(&self) {
+        self.kick_with(|p| p.contact = true);
+    }
+
+    fn kick_host(&self) {
+        self.kick_with(|p| p.host = true);
+    }
+
+    /// A row of this node's own landed on `kind`: a Pull plane asks the seat
+    /// about us on it; any other plane is not this path's.
+    fn kick_wrote(&self, kind: EnvelopeKind) {
+        if !BUNDLE_PULL_PLANES.contains(&kind) {
+            return;
+        }
+        self.kick_with(|p| {
+            if !p.wrote.contains(&kind) {
+                p.wrote.push(kind);
+            }
+        });
+    }
+
+    fn take_pending(&self) -> PendingKicks {
+        std::mem::take(
+            &mut *self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn is_attributed(&self, seat: &str) -> bool {
@@ -1283,15 +1346,10 @@ impl BundlePull {
     /// The [`BUNDLE_ROUND_PLANES`] peers of the attributed seats: what
     /// `set_peers` merges (an unattributed seat's round would only drop).
     fn round_peers(&self) -> Vec<ReplicationPeer> {
-        let attributed = self
-            .attributed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         let ready: Vec<String> = self
             .targets()
             .into_iter()
-            .filter(|s| attributed.contains(s))
+            .filter(|s| self.is_attributed(s))
             .collect();
         bundle_bootstrap_peers(&ready, self.local.as_deref())
     }
@@ -1317,8 +1375,8 @@ impl BundlePull {
         c
     }
 
-    /// A seat now holds our route: from here on it gets the IOR legs and its
-    /// [`BUNDLE_ROUND_PLANES`] round (scheduled like any initiator).
+    /// A seat now holds our key and route: from here on it gets the IOR legs
+    /// and its [`BUNDLE_ROUND_PLANES`] round (scheduled like any initiator).
     async fn note_attributed(&self, seat: &str) {
         let first = self
             .attributed
@@ -1330,7 +1388,8 @@ impl BundlePull {
         }
         tracing::info!(
             seat,
-            "bundle seat holds this node's route: its revocation round starts (CIRISEdge#971)"
+            "bundle seat holds this node's key and route: its revocation round starts \
+             (CIRISEdge#971)"
         );
         for p in bundle_bootstrap_peers(&[seat.to_owned()], self.local.as_deref()) {
             let key = (p.peer_key_id.clone(), p.kind);
@@ -1353,10 +1412,39 @@ impl BundlePull {
         }
     }
 
-    /// One cycle. A kick runs the uncharged legs only (this node, the seat);
-    /// the owner, a charged lookup at the seat, runs on the timer alone.
-    /// Returns whether every target seat holds our route.
-    async fn cycle(&self, cause: CycleCause) -> bool {
+    /// One Pull leg; counted, never fatal.
+    async fn leg(
+        &self,
+        coord: &Arc<ReplicationCoordinator>,
+        slot: usize,
+        subject: &str,
+        offer: bool,
+        label: &'static str,
+    ) {
+        self.pulls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.pulls_on[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.note(label);
+        match coord
+            .pull_exchange_offering(subject, self.round_timeout, offer)
+            .await
+        {
+            Ok(crate::replication::coordinator::PullDispatched::Throttled { .. }) => {
+                self.note(crate::observability::BUNDLE_PULL_HELD_BACK);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(
+                kind = ?coord.kind(),
+                subject,
+                error = %e,
+                "bundle-seat Pull not sent; the next cycle asks again (CIRISEdge#971)"
+            ),
+        }
+    }
+
+    /// One cycle; its cause picks the legs (see [`CycleCause`]). Returns
+    /// whether every target seat holds our key and route.
+    async fn cycle(&self, cause: &CycleCause) -> bool {
         let Some(local) = self.local.clone() else {
             return true;
         };
@@ -1367,63 +1455,75 @@ impl BundlePull {
         self.note(match cause {
             CycleCause::FirstContact => crate::observability::BUNDLE_PULL_CYCLE_FIRST_CONTACT,
             CycleCause::Timer => crate::observability::BUNDLE_PULL_CYCLE_TIMER,
-            CycleCause::Kick => crate::observability::BUNDLE_PULL_CYCLE_KICK,
+            CycleCause::HostKick => crate::observability::BUNDLE_PULL_CYCLE_KICK,
+            CycleCause::Wrote(_) => crate::observability::BUNDLE_PULL_CYCLE_WRITE,
         });
-        let owner = if cause == CycleCause::Timer {
-            self.bridge.owner_of_node(&local).await
+        let owner = if *cause == CycleCause::Timer {
+            let owner = self.bridge.owner_of_node(&local).await;
+            self.bridge.note_local_owner(owner.clone());
+            owner
         } else {
             None
         };
         let mut all = true;
         for seat in targets {
             let attributed = self.is_attributed(&seat);
-            for kind in BUNDLE_PULL_PLANES {
+            for (slot, kind) in BUNDLE_PULL_PLANES.into_iter().enumerate() {
                 // IOR is not a bootstrap kind: before the seat attributes us
-                // its frames drop, so the leg waits.
+                // its frames drop there, so the leg waits.
                 if kind == EnvelopeKind::IdentityOccurrenceRevocation && !attributed {
                     continue;
                 }
-                let coord = self.coordinator(&seat, kind).await;
-                let mut subjects = vec![
-                    (local.clone(), true, crate::observability::BUNDLE_PULL_SELF),
-                    (seat.clone(), false, crate::observability::BUNDLE_PULL_SEAT),
-                ];
-                if let Some(o) = &owner {
-                    subjects.push((o.clone(), false, crate::observability::BUNDLE_PULL_OWNER));
+                if let CycleCause::Wrote(planes) = cause {
+                    if !planes.contains(&kind) {
+                        continue;
+                    }
                 }
-                for (subject, offer, label) in subjects {
-                    self.pulls
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.note(label);
-                    match coord
-                        .pull_exchange_offering(&subject, self.round_timeout, offer)
-                        .await
-                    {
-                        Ok(crate::replication::coordinator::PullDispatched::Throttled {
-                            ..
-                        }) => {
-                            self.note(crate::observability::BUNDLE_PULL_THROTTLED);
-                        }
-                        Ok(_) => {}
-                        Err(e) => tracing::debug!(
-                            seat = %seat,
-                            kind = ?kind,
-                            subject = %subject,
-                            error = %e,
-                            "bundle-seat Pull not sent; the next cycle asks again (CIRISEdge#971)"
-                        ),
+                let coord = self.coordinator(&seat, kind).await;
+                self.leg(
+                    &coord,
+                    slot,
+                    &local,
+                    true,
+                    crate::observability::BUNDLE_PULL_SELF,
+                )
+                .await;
+                if matches!(cause, CycleCause::Wrote(_)) {
+                    continue;
+                }
+                self.leg(
+                    &coord,
+                    slot,
+                    &seat,
+                    false,
+                    crate::observability::BUNDLE_PULL_SEAT,
+                )
+                .await;
+                if let Some(o) = owner.as_deref() {
+                    if BUNDLE_OWNER_PLANES.contains(&kind) {
+                        self.leg(
+                            &coord,
+                            slot,
+                            o,
+                            false,
+                            crate::observability::BUNDLE_PULL_OWNER,
+                        )
+                        .await;
                     }
                 }
             }
-            // The offering TD Pull of an EARLIER cycle may have shown the seat
-            // holds our route.
-            let td = self
-                .coordinator(&seat, EnvelopeKind::TransportDestination)
-                .await;
-            if td.peer_holds_offered() {
-                self.note_attributed(&seat).await;
-            } else {
-                all = false;
+            // The offering Key and TD Pulls of an EARLIER cycle may have shown
+            // the seat holds our key and route.
+            if !attributed {
+                let key = self.coordinator(&seat, EnvelopeKind::Key).await;
+                let td = self
+                    .coordinator(&seat, EnvelopeKind::TransportDestination)
+                    .await;
+                if key.peer_holds_offered() && td.peer_holds_offered() {
+                    self.note_attributed(&seat).await;
+                } else {
+                    all = false;
+                }
             }
         }
         all
@@ -1432,9 +1532,9 @@ impl BundlePull {
 
 /// CIRISEdge#971 (d) — the next timer cycle: [`BUNDLE_PULL_INTERVAL`] drawn
 /// from half to one and a half of itself, per device, so a fleet re-linked in
-/// one second by a seat restart does not stay in phase (the redial draw of CC
-/// 5.4.6 does the same for a failed dial, scheduler.rs `redial_delay`; the
-/// ordinary round tick itself carries no jitter).
+/// one second by a seat restart does not stay in phase. The ordinary round
+/// tick carries no jitter to reuse (scheduler.rs); this is the shape of its
+/// one draw, `redial_delay` after a failed dial.
 fn bundle_pull_delay() -> std::time::Duration {
     use rand::Rng as _;
     let ms = u64::try_from(BUNDLE_PULL_INTERVAL.as_millis()).unwrap_or(u64::MAX / 2);
@@ -1443,44 +1543,66 @@ fn bundle_pull_delay() -> std::time::Duration {
     )
 }
 
-/// CIRISEdge#971 (d) — run [`BundlePull`]'s cycles: first contact at once and
-/// then every [`BUNDLE_PULL_MIN_SPACING`] until the seat holds our route (at
-/// most [`BUNDLE_FIRST_CONTACT_TRIES`]); after that a jittered timer, and a
-/// kick no sooner than [`BUNDLE_PULL_MIN_SPACING`] after the last cycle.
+/// CIRISEdge#971 (d) — run [`BundlePull`]'s cycles. First contact at once and
+/// then every [`BUNDLE_PULL_MIN_SPACING`] until every seat holds our key and
+/// route (at most [`BUNDLE_FIRST_CONTACT_TRIES`]); then a jittered timer. A
+/// kick runs no sooner than [`BUNDLE_PULL_MIN_SPACING`] after the last cycle;
+/// kicks that land meanwhile merge into one cycle.
 fn spawn_bundle_pull(pull: Arc<BundlePull>, cancel_rx: &watch::Receiver<bool>) {
     let mut cancel = cancel_rx.clone();
     tokio::spawn(async move {
         let mut tries = 0u32;
         let mut settled = false;
-        let mut last = tokio::time::Instant::now();
-        let mut next = last;
+        let mut last: Option<tokio::time::Instant> = None;
+        let mut next = tokio::time::Instant::now();
         loop {
-            let cause = tokio::select! {
-                _ = cancel.changed() => {
-                    if *cancel.borrow() {
+            let timer = tokio::select! {
+                res = cancel.changed() => {
+                    if res.is_err() || *cancel.borrow() {
                         return;
                     }
                     continue;
                 }
-                () = tokio::time::sleep_until(next) => {
-                    if settled { CycleCause::Timer } else { CycleCause::FirstContact }
-                }
-                () = pull.kick.notified() => {
-                    tokio::time::sleep_until(last + BUNDLE_PULL_MIN_SPACING).await;
-                    CycleCause::Kick
-                }
+                () = tokio::time::sleep_until(next) => true,
+                () = pull.kick.notified() => false,
             };
-            last = tokio::time::Instant::now();
-            let all_attributed = pull.cycle(cause).await;
-            if !settled && (all_attributed || tries >= BUNDLE_FIRST_CONTACT_TRIES) {
-                settled = true;
+            if !timer {
+                if let Some(l) = last {
+                    tokio::time::sleep_until(l + BUNDLE_PULL_MIN_SPACING).await;
+                }
             }
-            tries = tries.saturating_add(1);
-            next = if settled {
-                last + bundle_pull_delay()
+            let kicks = pull.take_pending();
+            if kicks.contact {
+                settled = false;
+                tries = 0;
+            }
+            let cause = if timer || kicks.contact {
+                if settled {
+                    CycleCause::Timer
+                } else {
+                    CycleCause::FirstContact
+                }
+            } else if kicks.host {
+                CycleCause::HostKick
+            } else if !kicks.wrote.is_empty() {
+                CycleCause::Wrote(kicks.wrote)
             } else {
-                last + BUNDLE_PULL_MIN_SPACING
+                continue;
             };
+            let now = tokio::time::Instant::now();
+            last = Some(now);
+            let all_attributed = pull.cycle(&cause).await;
+            if matches!(cause, CycleCause::FirstContact | CycleCause::Timer) {
+                tries = tries.saturating_add(1);
+                if !settled && (all_attributed || tries >= BUNDLE_FIRST_CONTACT_TRIES) {
+                    settled = true;
+                }
+                next = if settled {
+                    now + bundle_pull_delay()
+                } else {
+                    now + BUNDLE_PULL_MIN_SPACING
+                };
+            }
         }
     });
 }
@@ -1906,6 +2028,9 @@ impl ReplicationRuntime {
             },
             &cancel_rx,
         );
+        // CIRISEdge#971 — the host's consent peers, for the no-consent seat
+        // rule (`names_only_required_subjects`).
+        bridge.set_consent_peers(host_keys.iter().cloned());
         // CIRISEdge#971 (d) — the bundle seats' required set, by subject Pull.
         let bundle_pull = Arc::new(BundlePull {
             transport: Arc::clone(&transport),
@@ -1918,13 +2043,15 @@ impl ReplicationRuntime {
             proactive_publish,
             local: config.local_key_id.clone(),
             round_timeout: config.scheduler.round_timeout,
-            seats: std::sync::Mutex::new(peer_keys(&bundle_peers).into_iter().collect()),
+            seats: std::sync::Mutex::new(Vec::new()),
             host: std::sync::Mutex::new(host_keys),
             attributed: std::sync::Mutex::new(HashSet::new()),
+            pending: std::sync::Mutex::default(),
             kick: tokio::sync::Notify::new(),
             pulls: std::sync::atomic::AtomicU64::new(0),
+            pulls_on: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
         });
-        bundle_pull.publish_targets();
+        bundle_pull.set_seats(peer_keys(&bundle_peers).into_iter().collect());
         spawn_bundle_pull(Arc::clone(&bundle_pull), &cancel_rx);
         // CIRISEdge#370/#636 — see [`spawn_scheduler_task`] for the event sink.
         let scheduler_task = spawn_scheduler_task(scheduler, &scheduler_handle, cancel_rx, &config);
@@ -2156,7 +2283,7 @@ impl ReplicationRuntime {
     /// the round it fires reads the consent grant it was fired for.
     pub async fn round_now(&self, peer_key_id: &str) -> Result<(), ReplicationRuntimeError> {
         self.bridge.invalidate_send_set_memos("host_kick");
-        self.bundle_pull.kick.notify_one();
+        self.bundle_pull.kick_host();
         self.scheduler_handle.round_now(Some(peer_key_id)).await?;
         Ok(())
     }
@@ -2176,7 +2303,7 @@ impl ReplicationRuntime {
     pub async fn round_now_all(&self) -> Result<(), ReplicationRuntimeError> {
         // CIRISEdge#968 — see [`Self::round_now`].
         self.bridge.invalidate_send_set_memos("host_kick");
-        self.bundle_pull.kick.notify_one();
+        self.bundle_pull.kick_host();
         self.scheduler_handle.round_now(None).await?;
         Ok(())
     }
@@ -2376,11 +2503,12 @@ impl ReplicationRuntime {
         // other bundle seats are asked by Pull. A seat new to the set is asked
         // now.
         let before = self.bundle_pull.targets();
+        self.bridge.set_consent_peers(peer_keys(&desired));
         self.bundle_pull.set_host(peer_keys(&desired));
         self.bundle_pull
             .set_seats(peer_keys(&bundle).into_iter().collect());
         if self.bundle_pull.targets() != before {
-            self.bundle_pull.kick.notify_one();
+            self.bundle_pull.kick_contact();
         }
         note_initiator_peers(
             self.config.metrics.as_ref(),
@@ -2486,7 +2614,7 @@ impl ReplicationRuntime {
         // send-set memos; no apply event announces it.
         self.bridge
             .invalidate_send_set_memos("release_bound_signer");
-        self.bundle_pull.kick.notify_one();
+        self.bundle_pull.kick_wrote(kind);
         self.bridge.release_bound_signer(kind, envelope_bytes)
     }
 
@@ -2510,7 +2638,8 @@ impl ReplicationRuntime {
         row: &ciris_persist::federation::Attestation,
         written_after: chrono::DateTime<chrono::Utc>,
     ) -> Option<crate::decision_rows::DecisionRowRef> {
-        self.bundle_pull.kick.notify_one();
+        // CIRISEdge#971 (d) — an Attestation-plane row: no bundle Pull plane
+        // moved, so no bundle-seat cycle.
         self.bridge.note_local_write(row, written_after).await
     }
 
@@ -2525,7 +2654,7 @@ impl ReplicationRuntime {
         &self,
         written_after: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<crate::decision_rows::DecisionRowRef>, ciris_persist::federation::Error> {
-        self.bundle_pull.kick.notify_one();
+        // CIRISEdge#971 (d) — Attestation-plane rows only, as above.
         self.bridge
             .note_local_writes_since(written_after, None)
             .await
@@ -2555,16 +2684,49 @@ impl ReplicationRuntime {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// CIRISEdge#971 (d) — run one bundle-seat Pull cycle now (the host
-    /// kick's effect, without its spacing).
-    pub async fn bundle_pull_now(&self) {
-        let _ = self.bundle_pull.cycle(CycleCause::Timer).await;
+    /// CIRISEdge#971 (d) — subject Pulls sent to bundle seats on `kind` so
+    /// far (0 for a plane not in [`BUNDLE_PULL_PLANES`]).
+    #[must_use]
+    pub fn bundle_pulls_sent_on(&self, kind: EnvelopeKind) -> u64 {
+        BUNDLE_PULL_PLANES
+            .iter()
+            .position(|k| *k == kind)
+            .map_or(0, |slot| {
+                self.bundle_pull.pulls_on[slot].load(std::sync::atomic::Ordering::Relaxed)
+            })
     }
 
-    /// CIRISEdge#971 (d) — a host kick's cycle, now: uncharged legs only.
+    /// CIRISEdge#971 — the scheduled initiator pairs, sorted: what produces
+    /// this node's round frames.
     #[doc(hidden)]
-    pub async fn bundle_pull_kick_now_for_test(&self) {
-        let _ = self.bundle_pull.cycle(CycleCause::Kick).await;
+    pub async fn initiator_set_for_test(&self) -> Vec<(String, EnvelopeKind)> {
+        let mut v: Vec<_> = self
+            .current_initiators
+            .lock()
+            .await
+            .iter()
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| (&a.0, a.1.as_wire_str()).cmp(&(&b.0, b.1.as_wire_str())));
+        v
+    }
+
+    /// CIRISEdge#971 (d) — run one timer cycle now, without its spacing.
+    pub async fn bundle_pull_now(&self) {
+        let _ = self.bundle_pull.cycle(&CycleCause::Timer).await;
+    }
+
+    /// CIRISEdge#971 (d) — a host kick's cycle, now, without its spacing.
+    #[doc(hidden)]
+    pub async fn bundle_pull_host_kick_now_for_test(&self) {
+        let _ = self.bundle_pull.cycle(&CycleCause::HostKick).await;
+    }
+
+    /// CIRISEdge#971 (d) — a local write's cycle on `kind`, now, without its
+    /// spacing.
+    #[doc(hidden)]
+    pub async fn bundle_pull_wrote_now_for_test(&self, kind: EnvelopeKind) {
+        let _ = self.bundle_pull.cycle(&CycleCause::Wrote(vec![kind])).await;
     }
 
     /// CIRISEdge#971 test seam — treat `seat` as a bundle serve node this
@@ -2595,7 +2757,7 @@ impl ReplicationRuntime {
             self.bundle_pull
                 .set_seats(peer_keys(&peers).into_iter().collect());
         }
-        self.bundle_pull.kick.notify_one();
+        self.bundle_pull.kick_contact();
         Ok(())
     }
 

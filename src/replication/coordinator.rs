@@ -264,6 +264,9 @@ pub struct ReplicationCoordinator {
     /// peer holds them. On the TD plane with this node as subject, the seat
     /// holds our route and attributes our frames.
     peer_holds_offered: std::sync::atomic::AtomicBool,
+    /// CIRISEdge#971 (d) — Deliver frames an offering Pull sent up (the peer
+    /// lacked some of our own rows). Zero across an in-sync cycle.
+    offers_delivered: AtomicU64,
 }
 
 impl ReplicationCoordinator {
@@ -364,6 +367,7 @@ impl ReplicationCoordinator {
             pull_exchanges: std::sync::Mutex::new(HashMap::new()),
             pull_retry_at_secs: AtomicU64::new(0),
             peer_holds_offered: std::sync::atomic::AtomicBool::new(false),
+            offers_delivered: AtomicU64::new(0),
             driver_phase: std::sync::atomic::AtomicU8::new(DriverPhase::Idle as u8),
             driver_phase_since_ms: AtomicU64::new(0),
         }
@@ -1245,9 +1249,10 @@ impl ReplicationCoordinator {
             subject = %subject_key_id,
         );
         let offer = offer_own.then(|| subject_key_id.to_owned());
+        let subject = subject_key_id.to_owned();
         tokio::spawn(
             Arc::clone(self)
-                .drive_pull_exchange(session, round, inbox, reply_timeout, offer)
+                .drive_pull_exchange(session, round, inbox, reply_timeout, subject, offer)
                 .instrument(span),
         );
         Ok(PullDispatched::Sent)
@@ -1258,6 +1263,12 @@ impl ReplicationCoordinator {
     #[must_use]
     pub fn peer_holds_offered(&self) -> bool {
         self.peer_holds_offered.load(Ordering::Acquire)
+    }
+
+    /// CIRISEdge#971 (d) — Deliver frames offering Pulls have sent this peer.
+    #[must_use]
+    pub fn offers_delivered(&self) -> u64 {
+        self.offers_delivered.load(Ordering::Relaxed)
     }
 
     /// Seconds left on this peer's throttle hint for this plane (#937), if any.
@@ -1318,10 +1329,11 @@ impl ReplicationCoordinator {
         round: u64,
         inbox: mpsc::Receiver<ReplicationMessage>,
         reply_timeout: Duration,
+        subject: String,
         offer: Option<String>,
     ) {
         match self
-            .step_pull_exchange(session, round, inbox, reply_timeout, offer)
+            .step_pull_exchange(session, round, inbox, reply_timeout, &subject, offer)
             .await
         {
             Ok(Some(report)) => tracing::info!(
@@ -1345,8 +1357,10 @@ impl ReplicationCoordinator {
         round: u64,
         mut inbox: mpsc::Receiver<ReplicationMessage>,
         reply_timeout: Duration,
+        subject: &str,
         mut offer: Option<String>,
     ) -> Result<Option<RoundReport>, &'static str> {
+        let mut answered = false;
         loop {
             // Each step gets the window: what came late may be a Summary, with
             // the Deliver behind it on the same slow path.
@@ -1372,6 +1386,11 @@ impl ReplicationCoordinator {
                 }) => Some(*retry_after_secs),
                 _ => None,
             };
+            if !answered && matches!(msg, ReplicationMessage::Summary(_)) {
+                answered = true;
+                self.provider
+                    .note_pull_answer(&self.peer_key_id, subject, throttled.is_some());
+            }
             // CIRISEdge#971 (d) — the answer about ourselves says what the peer
             // lacks of our own rows; Deliver exactly those, once.
             if throttled.is_none() {
@@ -1464,7 +1483,9 @@ impl ReplicationCoordinator {
         });
         self.send_on_round(&deliver, round)
             .await
-            .map_err(|_| "our own rows could not be offered")
+            .map_err(|_| "our own rows could not be offered")?;
+        self.offers_delivered.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The `Pull` of a recovery round ([`Self::send_recovery_pull`]): one
