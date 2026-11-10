@@ -2519,6 +2519,11 @@ pub struct FederationDirectoryReplicationBridge {
     /// CIRISEdge#968 — how many times a LOCAL write dropped the send-set
     /// memos ([`Self::invalidate_send_set_memos`]). `Relaxed`.
     send_set_invalidations: std::sync::atomic::AtomicUsize,
+    /// CIRISEdge#971 — how many times a per-peer offer (the advertise a
+    /// Summary carries) was built, by peer, on the four planes a bundle seat
+    /// answers by subject Pull. The witness that bundle mode never makes the
+    /// seat build its whole offer for a device. Capped like every peer map.
+    offers_built: std::sync::Mutex<HashMap<String, u64>>,
     /// CIRISEdge#817 — how many times `rooted_with` actually walked the trust
     /// root (its memo missed): the per-Deliver memo's witness. `Relaxed`.
     rooted_walks: std::sync::atomic::AtomicUsize,
@@ -2996,6 +3001,7 @@ impl FederationDirectoryReplicationBridge {
             consent_flight: SingleFlight::default(),
             consent_set_reads: std::sync::atomic::AtomicUsize::new(0),
             send_set_invalidations: std::sync::atomic::AtomicUsize::new(0),
+            offers_built: std::sync::Mutex::new(HashMap::new()),
             rooted_walks: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_probe: ReadProbe::default(),
@@ -4588,6 +4594,9 @@ impl ReplicationDirectory for FederationDirectoryReplicationBridge {
         kind: EnvelopeKind,
         peer_key_id: Option<&str>,
     ) -> Vec<EnvelopeRef> {
+        if let Some(peer) = peer_key_id {
+            self.note_offer_built(peer, kind);
+        }
         // ROLE_MATRIX Axis 3 — THE once-per-round production path.
         // `DirectoryStateAdapter::local_refs` calls THIS, not the peer-blind
         // `list_envelope_refs` (that one is diagnostics and tests). Refreshing
@@ -12029,6 +12038,45 @@ impl FederationDirectoryReplicationBridge {
             "send-set memos dropped by a local write: the next round re-reads consent, \
              owner-bindings and announce reach (CIRISEdge#968)"
         );
+    }
+
+    /// CIRISEdge#971 — count one per-peer offer built on a bundle-Pull plane.
+    fn note_offer_built(&self, peer: &str, kind: EnvelopeKind) {
+        if !matches!(
+            kind,
+            EnvelopeKind::Key
+                | EnvelopeKind::IdentityOccurrence
+                | EnvelopeKind::TransportDestination
+                | EnvelopeKind::IdentityOccurrenceRevocation
+        ) {
+            return;
+        }
+        if let Ok(mut m) = self.offers_built.lock() {
+            if m.len() >= 4096 && !m.contains_key(peer) {
+                m.clear();
+            }
+            *m.entry(peer.to_owned()).or_insert(0) += 1;
+        }
+    }
+
+    /// CIRISEdge#971 — the per-peer offers built for `peer` on the four
+    /// bundle-Pull planes so far.
+    #[must_use]
+    pub fn offers_built_for(&self, peer: &str) -> u64 {
+        self.offers_built
+            .lock()
+            .ok()
+            .and_then(|m| m.get(peer).copied())
+            .unwrap_or(0)
+    }
+
+    /// CIRISEdge#971 (d) — the single live owner of `node`, if it has one
+    /// (the #523 memo; an unresolved answer is `None`).
+    pub(crate) async fn owner_of_node(&self, node: &str) -> Option<String> {
+        match self.owner_of_cached(node).await {
+            OwnerLookup::Owner(owner) => Some(owner),
+            _ => None,
+        }
     }
 
     /// CIRISEdge#968 — how many times a local write dropped the send-set memos.

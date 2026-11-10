@@ -53,7 +53,7 @@ use super::protocol::{
     EnvelopeKind, FetchMessage, ProtocolError, PullMessage, ReplicationMessage, SummaryMessage,
     SummaryStatus,
 };
-use super::session::{ReplicationOutcome, Session, SessionRole};
+use super::session::{ReplicationOutcome, Session, SessionRole, MAX_DELIVER_ENVELOPE_BYTES};
 use super::summary::{StalenessSignal, StateApplier, StateProvider};
 use super::wire_frame::{RoundMeta, RoundSide};
 
@@ -1165,6 +1165,28 @@ impl ReplicationCoordinator {
         subject_key_id: &str,
         reply_timeout: Duration,
     ) -> Result<PullDispatched, CoordinatorError> {
+        self.pull_exchange_offering(subject_key_id, reply_timeout, false)
+            .await
+    }
+
+    /// **CIRISEdge#971 (d) — a subject Pull that also OFFERS.** As
+    /// [`Self::pull_exchange`]; with `offer_own`, when the peer's answer
+    /// arrives, every row this node would serve it about `subject_key_id`
+    /// ([`StateProvider::subject_refs`]) that the answer does not list is
+    /// Delivered, bounded at [`MAX_DELIVER_ENVELOPE_BYTES`] per answer. The
+    /// device asks about ITSELF this way: the seat learns its key, occurrence
+    /// and route, and neither side ever sends a Summary of a whole plane. An
+    /// in-sync answer sends nothing back.
+    ///
+    /// The Deliver rides the Pull's round and reaches the peer's responder as
+    /// an unsolicited Deliver, which a v44 seat admits on a bootstrap plane
+    /// (session.rs, CIRISEdge#426/#927).
+    pub async fn pull_exchange_offering(
+        self: &Arc<Self>,
+        subject_key_id: &str,
+        reply_timeout: Duration,
+        offer_own: bool,
+    ) -> Result<PullDispatched, CoordinatorError> {
         if let Some(retry_after_secs) = self.pull_retry_after_secs() {
             tracing::debug!(
                 peer = %self.peer_key_id,
@@ -1216,9 +1238,10 @@ impl ReplicationCoordinator {
             kind = ?self.kind,
             subject = %subject_key_id,
         );
+        let offer = offer_own.then(|| subject_key_id.to_owned());
         tokio::spawn(
             Arc::clone(self)
-                .drive_pull_exchange(session, round, inbox, reply_timeout)
+                .drive_pull_exchange(session, round, inbox, reply_timeout, offer)
                 .instrument(span),
         );
         Ok(PullDispatched::Sent)
@@ -1282,9 +1305,10 @@ impl ReplicationCoordinator {
         round: u64,
         inbox: mpsc::Receiver<ReplicationMessage>,
         reply_timeout: Duration,
+        offer: Option<String>,
     ) {
         match self
-            .step_pull_exchange(session, round, inbox, reply_timeout)
+            .step_pull_exchange(session, round, inbox, reply_timeout, offer)
             .await
         {
             Ok(Some(report)) => tracing::info!(
@@ -1308,6 +1332,7 @@ impl ReplicationCoordinator {
         round: u64,
         mut inbox: mpsc::Receiver<ReplicationMessage>,
         reply_timeout: Duration,
+        mut offer: Option<String>,
     ) -> Result<Option<RoundReport>, &'static str> {
         loop {
             // Each step gets the window: what came late may be a Summary, with
@@ -1334,6 +1359,13 @@ impl ReplicationCoordinator {
                 }) => Some(*retry_after_secs),
                 _ => None,
             };
+            // CIRISEdge#971 (d) — the answer about ourselves says what the peer
+            // lacks of our own rows; Deliver exactly those, once.
+            if throttled.is_none() {
+                if let (ReplicationMessage::Summary(answer), Some(subject)) = (&msg, offer.take()) {
+                    self.offer_missing(&subject, &answer.refs, round).await?;
+                }
+            }
             let outcome = session
                 .on_message(
                     msg,
@@ -1369,6 +1401,54 @@ impl ReplicationCoordinator {
                 DriveStep::Refused => return Err("an unexpected message"),
             }
         }
+    }
+
+    /// CIRISEdge#971 (d) — Deliver the rows about `subject` this node would
+    /// serve the peer and `held` (the peer's answer) does not list. Nothing
+    /// is sent when the peer holds them all.
+    async fn offer_missing(
+        &self,
+        subject: &str,
+        held: &[super::protocol::EnvelopeRef],
+        round: u64,
+    ) -> Result<(), &'static str> {
+        let held: std::collections::HashSet<[u8; 32]> =
+            held.iter().map(|r| r.envelope_hash).collect();
+        let own = self.provider.subject_refs(self.kind, subject).await;
+        let mut envelopes: Vec<Vec<u8>> = Vec::new();
+        let mut bytes = 0usize;
+        for r in own.iter().filter(|r| !held.contains(&r.envelope_hash)) {
+            let Some(body) = self
+                .provider
+                .fetch_envelope(self.kind, &r.envelope_hash)
+                .await
+            else {
+                continue;
+            };
+            if bytes + body.len() > MAX_DELIVER_ENVELOPE_BYTES && !envelopes.is_empty() {
+                break;
+            }
+            bytes += body.len();
+            envelopes.push(body);
+        }
+        if envelopes.is_empty() {
+            return Ok(());
+        }
+        tracing::debug!(
+            peer = %self.peer_key_id,
+            kind = ?self.kind,
+            subject,
+            rows = envelopes.len(),
+            bytes,
+            "subject Pull answer lacked our own rows; delivering them (CIRISEdge#971)"
+        );
+        let deliver = ReplicationMessage::Deliver(super::protocol::DeliverMessage {
+            kind: self.kind,
+            envelopes,
+        });
+        self.send_on_round(&deliver, round)
+            .await
+            .map_err(|_| "our own rows could not be offered")
     }
 
     /// The `Pull` of a recovery round ([`Self::send_recovery_pull`]): one

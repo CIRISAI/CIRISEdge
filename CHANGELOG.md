@@ -31,6 +31,20 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   opens no replication round to anyone says so at start, naming each skipped
   serve node and why (WARN, `tracked: CIRISEdge#971`). From v43.2.0 to v44.1.2
   no host set the flag, so an unclaimed device rounded with nobody.
+- **Bundle-seat mode: the required set by subject Pull, never a whole-plane
+  diff** (CIRISEdge#971, CC 5.2). Toward a bundle seat the host does not name
+  as a consent peer, a device runs no Summary round on Key,
+  IdentityOccurrence, TransportDestination or IdentityOccurrenceRevocation.
+  Every `BUNDLE_PULL_INTERVAL` (10 min), and on a local write or a host kick
+  at most every 30 s, it asks by subject Pull about itself, offering only its
+  own rows the seat's answer lacks, about the seat, and about its owner once
+  claimed. The seat never builds its whole offer for the device (about 2,690
+  announced keys on canonical-1; about 0.7 GB/day per phone on Key alone as a
+  30 s diff). Key-level Revocation keeps an ordinary round, a small
+  `Projection::Global` offer. A v44 seat serves all of it: the self and seat
+  subjects are uncharged, the owner Pull is one lookup charge per cycle, and
+  the device's own rows ride an unsolicited Deliver. The Pull coordinators are
+  never scheduled, so `set_peers` does not remove them.
 - **Replication sends to a peer no rule can reach are refused before any path
   seek** (CIRISEdge#971). With no live link, no path and no authenticated
   transit pair, CC 5.3.3.5 E1 forbids the dial, so the 3 s seek and its path

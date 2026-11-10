@@ -313,13 +313,26 @@ async fn start_runtime(
     peers: Vec<ReplicationPeer>,
     cadence: Duration,
 ) -> Arc<ReplicationRuntime> {
+    let publish = vec![node.key.key_id.clone(), node.owner.key_id.clone()];
+    start_runtime_with(node, transport, peers, cadence, publish, false).await
+}
+
+/// [`start_runtime`] with the self-publish set and the bundle path chosen.
+async fn start_runtime_with(
+    node: &Node,
+    transport: Arc<ReticulumTransport>,
+    peers: Vec<ReplicationPeer>,
+    cadence: Duration,
+    publish: Vec<String>,
+    bundle: bool,
+) -> Arc<ReplicationRuntime> {
     let runtime = Arc::new(
         ReplicationRuntime::start(
             Arc::clone(&node.dir) as Arc<dyn FederationDirectory>,
             Arc::clone(&transport) as Arc<dyn Transport>,
             peers,
             ReplicationRuntimeConfig {
-                enable_bundle_bootstrap_peers: false,
+                enable_bundle_bootstrap_peers: bundle,
                 scheduler: SchedulerConfig {
                     cadence,
                     round_timeout: ROUND_TIMEOUT,
@@ -329,10 +342,7 @@ async fn start_runtime(
                 metrics: Some(node.metrics.clone()),
                 ..Default::default()
             },
-            Some(self_publish_set([
-                node.key.key_id.as_str(),
-                node.owner.key_id.as_str(),
-            ])),
+            Some(self_publish_set(publish)),
         )
         .await,
     );
@@ -1149,5 +1159,311 @@ async fn what_the_seat_serves_an_unclaimed_device_per_plane_971() {
     assert!(
         first_applied.values().sum::<u64>() > 0,
         "the seat serves the device something on its bootstrap rounds"
+    );
+}
+
+// ── CIRISEdge#971 (d) — bundle-seat mode: the required set by subject Pull ──
+
+/// A seat whose Key offer to a stranger is `k` announced keys (its
+/// self-publish set; on canonical-1 the relay selector's 2,690), and one
+/// unclaimed device that holds the seat as a BUNDLE seat (not a consent peer).
+struct BundleMesh {
+    seat: Node,
+    device: Node,
+    t_seat: Arc<ReticulumTransport>,
+    rt_seat: Arc<ReplicationRuntime>,
+    rt_device: Arc<ReplicationRuntime>,
+    _tmp: tempfile::TempDir,
+}
+
+async fn bundle_mesh(tag: u8, k: usize, bundle: bool) -> BundleMesh {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seat_key = Ident::new(&format!("seat-971d-{tag}"), 0xa0 ^ tag).await;
+    let seat_owner = Ident::new(&format!("steward-971d-{tag}"), 0xa1 ^ tag).await;
+    let dev_key = Ident::new(&format!("ciris-client-971d-{tag}"), 0xa2 ^ tag).await;
+    let mut announced = Vec::new();
+    let mut records = vec![dev_key.record("node").await];
+    for i in 0..k {
+        let seed = 0x10u8.wrapping_add(u8::try_from(i % 0x90).expect("< 0x90")) ^ tag;
+        let a = Ident::new(&format!("announced-971d-{tag}-{i}"), seed).await;
+        records.push(a.record("node").await);
+        announced.push(a.key_id.clone());
+    }
+    let seat_record = seat_key.record("node").await;
+    let seat = Node::new(seat_key, seat_owner, records).await;
+    let device = Node::unclaimed(dev_key, vec![seat_record]).await;
+    let base = tmp.path().to_path_buf();
+    let (t_seat, addr) = build_reticulum_with_retry(|| async {
+        let mut cfg =
+            ReticulumTransportConfig::new(base.join("seat/transport.id"), &seat.key.key_id);
+        cfg.listen_addr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+        cfg.announce_interval = Duration::from_secs(5);
+        (cfg, seat.auth())
+    })
+    .await;
+    t_seat.refuse_outbound_dials_for_test(true);
+    t_seat.set_link_wire_tap_for_test(true);
+    let port = addr.port();
+    let mut publish = vec![seat.key.key_id.clone(), seat.owner.key_id.clone()];
+    publish.extend(announced);
+    let rt_seat = start_runtime_with(
+        &seat,
+        Arc::clone(&t_seat),
+        Vec::new(),
+        Duration::from_secs(3600),
+        publish,
+        false,
+    )
+    .await;
+    wait_for_own_route(&seat, Duration::from_secs(150)).await;
+    let (t_dev, _) = build_reticulum_with_retry(|| async {
+        let mut cfg =
+            ReticulumTransportConfig::new(base.join("device/transport.id"), &device.key.key_id);
+        cfg.listen_addr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+        cfg.bootstrap_peers = vec![format!("127.0.0.1:{port}").parse().unwrap()];
+        cfg.announce_interval = Duration::from_secs(5);
+        (cfg, device.auth())
+    })
+    .await;
+    wait_for_own_route(&device, Duration::from_secs(150)).await;
+    seed_route(&seat, &device).await;
+    let rt_device = start_runtime_with(
+        &device,
+        t_dev,
+        Vec::new(),
+        Duration::from_secs(3),
+        vec![device.key.key_id.clone()],
+        bundle,
+    )
+    .await;
+    // The baked bundle names the seat; a test directory never ran persist's
+    // seed, so the seam stands in for it (the bundle path itself is
+    // witnessed in runtime.rs (a)-(e)).
+    rt_device
+        .adopt_bundle_seat_for_test(&seat.key.key_id)
+        .await
+        .expect("adopt the bundle seat");
+    BundleMesh {
+        seat,
+        device,
+        t_seat,
+        rt_seat,
+        rt_device,
+        _tmp: tmp,
+    }
+}
+
+fn seat_bytes(m: &BundleMesh) -> usize {
+    tapped_bytes(&m.t_seat)
+}
+
+/// The device's first contact through the bundle Pulls: the seat holds the
+/// device's key and route, and its round on the round plane rides the
+/// device's link.
+async fn rooted(m: &BundleMesh) {
+    let key = m.device.key.key_id.clone();
+    assert!(
+        wait_until(Duration::from_secs(120), || {
+            let key = key.clone();
+            let seat = &m.seat;
+            async move { seat.holds_route_of(&key).await }
+        })
+        .await,
+        "the device's own route reaches the seat by its offering Pull, not a Summary"
+    );
+}
+
+/// (d)-1 **No Summary, and idle bytes independent of K.** At two offer sizes
+/// the seat never builds its per-peer offer for the device on the four Pull
+/// planes, and an idle cycle (in sync) costs the seat the same bytes, under a
+/// constant bound. Mutation: let `BundlePull` skip nothing (schedule the four
+/// planes as rounds), and `offers_built_for` is non-zero and the idle bytes
+/// grow with K.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_seat_is_asked_by_pull_and_its_idle_cost_does_not_grow_with_k_971() {
+    init_tracing();
+    let mut idle = Vec::new();
+    for (tag, k) in [(11u8, 4usize), (12u8, 120usize)] {
+        let m = bundle_mesh(tag, k, true).await;
+        rooted(&m).await;
+        // Settle, then one idle cycle in sync.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let before = seat_bytes(&m);
+        m.rt_device.bundle_pull_now().await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let cost = seat_bytes(&m) - before;
+        let built = m.rt_seat.bridge().offers_built_for(&m.device.key.key_id);
+        eprintln!("971 (d) K={k}: idle_cycle_sealed_bytes={cost} offers_built_for_device={built}");
+        assert_eq!(
+            built, 0,
+            "K={k}: the seat never builds its whole offer for the device"
+        );
+        // The round plane's offer is the revocations of keys in the seat's
+        // self set and cohort (`Projection::Global`), not the corpus: none here,
+        // whatever K is.
+        {
+            use ciris_edge::replication::ReplicationDirectory as _;
+            let revs = m
+                .rt_seat
+                .bridge()
+                .list_envelope_refs_for_peer(
+                    EnvelopeKind::Revocation,
+                    Some(m.device.key.key_id.as_str()),
+                )
+                .await;
+            assert!(
+                revs.is_empty(),
+                "K={k}: the Revocation offer holds only revocations that exist"
+            );
+        }
+        idle.push(cost);
+    }
+    // One idle cycle: 4 planes x 2 subjects x (a Pull up, a small Summary
+    // down), plus the round plane's small exchange: a constant, not K.
+    for c in &idle {
+        assert!(*c < 64 * 1024, "an idle cycle stays under 64 KiB: {idle:?}");
+    }
+    let spread = idle[0].abs_diff(idle[1]);
+    assert!(
+        spread < 8 * 1024,
+        "idle cost does not grow with K (4 vs 120 announced keys): {idle:?}"
+    );
+}
+
+/// (d)-2 **Completeness from a bare directory through claim.** Unclaimed, the
+/// device reaches "the seat holds its key and route and can reach it on its
+/// link" by Pulls alone; claimed, its owner's key arrives by the owner Pull.
+/// Nothing rides a whole-plane Summary (the seat's offer counter stays 0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_reaches_the_seat_and_its_owner_by_pull_alone_971() {
+    use ciris_persist::federation::FederationDirectory as _;
+    init_tracing();
+    let m = bundle_mesh(13, 4, true).await;
+    rooted(&m).await;
+    assert!(
+        m.seat
+            .dir
+            .lookup_public_key(&m.device.key.key_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some(),
+        "the seat holds the device's key"
+    );
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            let t = Arc::clone(&m.t_seat);
+            let k = m.device.key.key_id.clone();
+            async move { !t.reverse_links_for_test(&k).await.is_empty() }
+        })
+        .await,
+        "the seat can reach the device on the device's own link"
+    );
+    // Claim: the owner signs the binding on the device (as the claim writes
+    // it locally), and the seat holds the owner's announced occurrence.
+    let owner = Ident::new("person-971d-owner", 0xb3).await;
+    m.device
+        .dir
+        .put_public_key(ciris_persist::prelude::SignedKeyRecord {
+            record: owner.record("user").await,
+        })
+        .await
+        .expect("the owner's key at claim");
+    put(
+        &m.device.dir,
+        owner_binding_attestation(
+            &owner.key_id,
+            &m.device.key.key_id,
+            chrono::Utc::now(),
+            &owner.signer(),
+        )
+        .await
+        .expect("owner binding"),
+    )
+    .await;
+    m.seat
+        .dir
+        .put_public_key(ciris_persist::prelude::SignedKeyRecord {
+            record: owner.record("user").await,
+        })
+        .await
+        .expect("the owner's key at the seat");
+    m.rt_device.bundle_pull_now().await;
+    assert!(
+        m.rt_device.bundle_pulls_sent() >= 12,
+        "a claimed device's cycle asks about itself, the seat and its owner on 4 planes"
+    );
+    assert_eq!(
+        m.rt_seat.bridge().offers_built_for(&m.device.key.key_id),
+        0,
+        "nothing rode a whole-plane Summary"
+    );
+}
+
+/// (d)-3 **The Pull coordinators survive a reconcile.** `set_peers` converges
+/// scheduled initiators only; the bundle Pull coordinators are registered for
+/// their replies and never scheduled. Mutation: schedule them through
+/// `register_initiator_peer`, and the empty `set_peers` removes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bundle_pull_coordinators_survive_a_reconcile_tick_971() {
+    init_tracing();
+    let m = bundle_mesh(14, 4, true).await;
+    m.rt_device.bundle_pull_now().await;
+    m.rt_device.set_peers(Vec::new()).await.expect("reconcile");
+    for kind in ciris_edge::replication::runtime::BUNDLE_PULL_PLANES {
+        assert!(
+            m.rt_device
+                .registry()
+                .get_initiator(&m.seat.key.key_id, kind)
+                .await
+                .is_some(),
+            "{kind:?}: the Pull coordinator is still routed after the reconcile"
+        );
+    }
+    let sent = m.rt_device.bundle_pulls_sent();
+    m.rt_device.bundle_pull_now().await;
+    assert!(m.rt_device.bundle_pulls_sent() > sent, "and it still pulls");
+}
+
+/// (d)-4 **Isolation: a seat the host names is a consent peer, untouched.**
+/// Once the host's peer set names the seat, no bundle Pull is sent to it and
+/// its planes are the host's ordinary rounds. Mutation: drop the host filter
+/// in `BundlePull::targets`, and Pulls go to a consent peer too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seat_the_host_names_rounds_as_a_consent_peer_971() {
+    init_tracing();
+    let m = bundle_mesh(15, 4, true).await;
+    m.rt_device
+        .set_peers(peers_for(&[m.seat.key.key_id.as_str()]))
+        .await
+        .expect("the host names the seat");
+    let sent = m.rt_device.bundle_pulls_sent();
+    m.rt_device.bundle_pull_now().await;
+    assert_eq!(
+        m.rt_device.bundle_pulls_sent(),
+        sent,
+        "no bundle Pull to a consent peer"
+    );
+}
+
+/// (d)-5 **The opt-out covers (d): the device sends the seat nothing.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_the_bundle_path_off_the_device_sends_the_seat_nothing_971() {
+    init_tracing();
+    let m = bundle_mesh(16, 4, false).await;
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    m.rt_device.bundle_pull_now().await;
+    assert_eq!(m.rt_device.bundle_pulls_sent(), 0, "no Pull");
+    assert!(
+        m.t_seat
+            .reverse_links_for_test(&m.device.key.key_id)
+            .await
+            .is_empty(),
+        "no link from the device"
+    );
+    assert_eq!(
+        seat_bytes(&m),
+        0,
+        "nothing on the seat's links from the device"
     );
 }

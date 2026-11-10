@@ -1004,23 +1004,61 @@ pub async fn recheck_bundle_peers(
     (added, still)
 }
 
-/// CIRISEdge#881 — the initiator peers the bundle's seated serve nodes
-/// (`serve_nodes`, the baked canonical ids) add: each on every
-/// [`BOOTSTRAP_ROUND_PLANES`] plane, never this node itself.
+/// **CIRISEdge#971 (d) — the planes a device asks a bundle seat by subject
+/// Pull**, never by a Summary: the four public bootstrap planes a subject Pull
+/// answers (`is_subject_pullable`). A Summary there would make the seat build
+/// its whole offer (every announced device's key and occurrence, about 2,690
+/// refs measured on canonical-1) every cadence; CC 5.2 has a seat offer a
+/// person's node only what is required, and an automatic diff is not a request.
+pub const BUNDLE_PULL_PLANES: [EnvelopeKind; 4] = [
+    EnvelopeKind::Key,
+    EnvelopeKind::IdentityOccurrence,
+    EnvelopeKind::TransportDestination,
+    EnvelopeKind::IdentityOccurrenceRevocation,
+];
+
+/// CIRISEdge#971 (d) — the bootstrap plane a device keeps an ordinary round on
+/// with a bundle seat: key-level revocations have no subject index
+/// (`is_subject_pullable` is false), and the seat's offer there is
+/// `Projection::Global` (its own set and its cohort), small, not the corpus.
+pub const BUNDLE_ROUND_PLANES: [EnvelopeKind; 1] = [EnvelopeKind::Revocation];
+
+/// **CIRISEdge#971 (d) — how often a device asks each bundle seat for the
+/// required set by subject Pull.** Not the 30 s cadence: the owner subject is a
+/// third-party lookup the seat charges against the device's per-requester
+/// budget (60 per minute, 600 per hour, 2,000 per day; bridge.rs
+/// `IDENTIFIER_LOOKUPS_*`), which the person's own contact lookups share. One
+/// owner charge per 10 min is 144 a day, 7% of it. The device's own rows and
+/// the seat's are answered uncharged (the subject and own-record arms). A local
+/// write or a host kick runs a cycle at once ([`BUNDLE_PULL_MIN_SPACING`]
+/// apart), so the seat learns a new own row promptly; the seat reaches the
+/// device through the device's link, not this cycle.
+pub const BUNDLE_PULL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// CIRISEdge#971 (d) — kicked cycles are at least this far apart, so a burst
+/// of local writes costs one cycle, not one per write.
+pub const BUNDLE_PULL_MIN_SPACING: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// CIRISEdge#881 / #971 — the scheduled initiator peers the bundle's seated
+/// serve nodes add: each on [`BUNDLE_ROUND_PLANES`], never this node itself.
+/// The other bootstrap planes ride [`BUNDLE_PULL_PLANES`]'s subject Pulls.
 #[must_use]
 pub fn bundle_bootstrap_peers(serve_nodes: &[String], local: Option<&str>) -> Vec<ReplicationPeer> {
     serve_nodes
         .iter()
         .filter(|id| Some(id.as_str()) != local)
         .flat_map(|id| {
-            BOOTSTRAP_ROUND_PLANES
-                .iter()
-                .map(move |kind| ReplicationPeer {
-                    peer_key_id: id.clone(),
-                    kind: *kind,
-                })
+            BUNDLE_ROUND_PLANES.iter().map(move |kind| ReplicationPeer {
+                peer_key_id: id.clone(),
+                kind: *kind,
+            })
         })
         .collect()
+}
+
+/// The peer key ids in `peers`.
+fn peer_keys(peers: &[ReplicationPeer]) -> HashSet<String> {
+    peers.iter().map(|p| p.peer_key_id.clone()).collect()
 }
 
 /// The distinct peer key ids in `peers`.
@@ -1125,6 +1163,159 @@ impl HomedPeers {
 
 /// CC 5.4.3 referrals — register each node the transport homes on. A
 /// transport with no such events spawns nothing.
+/// **CIRISEdge#971 (d) — bundle-seat mode: the required set by subject Pull.**
+///
+/// Toward a bundle seat this node has no consent relationship with (a seat the
+/// host's peer set does not name), the four [`BUNDLE_PULL_PLANES`] carry no
+/// Summary round. Each cycle asks, per plane, by subject Pull:
+///
+/// - about THIS node, offering: the seat answers with what it holds about us,
+///   and only our own rows it lacks are Delivered
+///   ([`ReplicationCoordinator::pull_exchange_offering`]). In sync, nothing
+///   goes up;
+/// - about the SEAT: we fetch what of the seat's own rows we lack;
+/// - about our OWNER, once claimed: the owner's key and occurrences.
+///
+/// The seat never builds its offer for us. A v44 seat serves all of it: the
+/// subject and own-record arms answer without a trust root or a charge, the
+/// owner Pull is one charge per cycle, and our Deliver is an unsolicited
+/// Deliver a seat admits on a bootstrap plane. [`BUNDLE_ROUND_PLANES`] keep an
+/// ordinary round. The Pull coordinators are registered for their replies but
+/// never scheduled, so `set_peers` (which converges only scheduled
+/// initiators) cannot remove them.
+struct BundlePull {
+    transport: Arc<dyn Transport>,
+    registry: Arc<ReplicationRegistry>,
+    bridge: Arc<FederationDirectoryReplicationBridge>,
+    applier: Arc<dyn StateApplier>,
+    proactive_publish: bool,
+    local: Option<String>,
+    round_timeout: std::time::Duration,
+    /// The bundle seats this node may pull from.
+    seats: std::sync::Mutex<Vec<String>>,
+    /// The peers the host named (`start`, `set_peers`): a seat named here is
+    /// a consent peer and rounds as one, untouched.
+    host: std::sync::Mutex<HashSet<String>>,
+    kick: tokio::sync::Notify,
+    /// Pulls sent, for the witnesses.
+    pulls: std::sync::atomic::AtomicU64,
+}
+
+impl BundlePull {
+    fn targets(&self) -> Vec<String> {
+        let host = self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.seats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|s| !host.contains(*s))
+            .cloned()
+            .collect()
+    }
+
+    fn set_seats(&self, seats: Vec<String>) {
+        *self
+            .seats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = seats;
+    }
+
+    fn set_host(&self, host: HashSet<String>) {
+        *self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = host;
+    }
+
+    /// The coordinator a Pull to `seat` on `kind` rides: whatever the registry
+    /// already routes that pair's replies to, else a fresh unscheduled one.
+    async fn coordinator(&self, seat: &str, kind: EnvelopeKind) -> Arc<ReplicationCoordinator> {
+        if let Some(c) = self.registry.get_initiator(seat, kind).await {
+            return c;
+        }
+        let c = build_peer_coordinator(
+            &self.transport,
+            &self.bridge,
+            &self.applier,
+            self.proactive_publish,
+            seat,
+            kind,
+            SessionRole::Initiator,
+        );
+        self.registry
+            .register(seat.to_owned(), kind, Arc::clone(&c))
+            .await;
+        c
+    }
+
+    async fn cycle(&self) {
+        let Some(local) = self.local.clone() else {
+            return;
+        };
+        let targets = self.targets();
+        if targets.is_empty() {
+            return;
+        }
+        let owner = self.bridge.owner_of_node(&local).await;
+        for seat in targets {
+            for kind in BUNDLE_PULL_PLANES {
+                let coord = self.coordinator(&seat, kind).await;
+                let mut subjects = vec![(local.clone(), true), (seat.clone(), false)];
+                if let Some(o) = &owner {
+                    subjects.push((o.clone(), false));
+                }
+                for (subject, offer) in subjects {
+                    self.pulls
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Err(e) = coord
+                        .pull_exchange_offering(&subject, self.round_timeout, offer)
+                        .await
+                    {
+                        tracing::debug!(
+                            seat = %seat,
+                            kind = ?kind,
+                            subject = %subject,
+                            error = %e,
+                            "bundle-seat Pull not sent; the next cycle asks again (CIRISEdge#971)"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// CIRISEdge#971 (d) — run [`BundlePull`]'s cycles: one at start, then every
+/// [`BUNDLE_PULL_INTERVAL`], and on a kick no sooner than
+/// [`BUNDLE_PULL_MIN_SPACING`] after the last.
+fn spawn_bundle_pull(pull: Arc<BundlePull>, cancel_rx: &watch::Receiver<bool>) {
+    let mut cancel = cancel_rx.clone();
+    tokio::spawn(async move {
+        let mut last = tokio::time::Instant::now();
+        pull.cycle().await;
+        loop {
+            tokio::select! {
+                _ = cancel.changed() => {
+                    if *cancel.borrow() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep_until(last + BUNDLE_PULL_INTERVAL) => {}
+                () = pull.kick.notified() => {
+                    let due = last + BUNDLE_PULL_MIN_SPACING;
+                    tokio::time::sleep_until(due).await;
+                }
+            }
+            last = tokio::time::Instant::now();
+            pull.cycle().await;
+        }
+    });
+}
+
 fn spawn_homed_forwarder(homed: HomedPeers, cancel_rx: &watch::Receiver<bool>) {
     use tokio::sync::broadcast::error::RecvError;
     let Some(mut events) = homed.transport.subscribe_homed() else {
@@ -1228,6 +1419,8 @@ pub struct ReplicationRuntime {
     bundle_peers: std::sync::Mutex<Vec<ReplicationPeer>>,
     /// CIRISEdge#971 — the directory the bundle re-check reads.
     bundle_directory: Arc<dyn FederationDirectory>,
+    /// CIRISEdge#971 (d) — bundle-seat mode.
+    bundle_pull: Arc<BundlePull>,
     /// CC 5.4.3 referrals — the nodes homed on, merged the same way.
     homed_peers: Arc<Mutex<Vec<ReplicationPeer>>>,
     /// CIRISEdge#971 — each bundle serve node not taken as a bootstrap peer,
@@ -1324,6 +1517,7 @@ impl ReplicationRuntime {
         )
         .await;
         let host_peers = distinct_peers(&peers);
+        let host_keys: HashSet<String> = peer_keys(&peers);
         let peers = without_retired_planes(merge_peers(peers, &bundle_peers));
         note_initiator_peers(config.metrics.as_ref(), host_peers, &bundle_peers, 0);
         if peers.is_empty() {
@@ -1351,8 +1545,8 @@ impl ReplicationRuntime {
         }
         if !bundle_peers.is_empty() {
             tracing::info!(
-                serve_nodes = bundle_peers.len() / BOOTSTRAP_ROUND_PLANES.len(),
-                planes = ?BOOTSTRAP_ROUND_PLANES,
+                serve_nodes = bundle_peers.len() / BUNDLE_ROUND_PLANES.len(),
+                planes = ?BUNDLE_ROUND_PLANES,
                 "replication rounds with the bundle's seated serve nodes on the bootstrap \
                  planes, consent or not (CIRISEdge#881)"
             );
@@ -1538,6 +1732,21 @@ impl ReplicationRuntime {
             },
             &cancel_rx,
         );
+        // CIRISEdge#971 (d) — the bundle seats' required set, by subject Pull.
+        let bundle_pull = Arc::new(BundlePull {
+            transport: Arc::clone(&transport),
+            registry: Arc::clone(&registry),
+            bridge: Arc::clone(&bridge),
+            applier: Arc::clone(&shared_applier),
+            proactive_publish,
+            local: config.local_key_id.clone(),
+            round_timeout: config.scheduler.round_timeout,
+            seats: std::sync::Mutex::new(peer_keys(&bundle_peers).into_iter().collect()),
+            host: std::sync::Mutex::new(host_keys),
+            kick: tokio::sync::Notify::new(),
+            pulls: std::sync::atomic::AtomicU64::new(0),
+        });
+        spawn_bundle_pull(Arc::clone(&bundle_pull), &cancel_rx);
         // CIRISEdge#370/#636 — see [`spawn_scheduler_task`] for the event sink.
         let scheduler_task = spawn_scheduler_task(scheduler, &scheduler_handle, cancel_rx, &config);
 
@@ -1560,6 +1769,7 @@ impl ReplicationRuntime {
             bundle_peers: std::sync::Mutex::new(bundle_peers),
             bundle_skipped: std::sync::Mutex::new(bundle_skipped),
             bundle_directory,
+            bundle_pull,
             homed_peers,
             proactive_publish,
             mesh_config,
@@ -1767,6 +1977,7 @@ impl ReplicationRuntime {
     /// the round it fires reads the consent grant it was fired for.
     pub async fn round_now(&self, peer_key_id: &str) -> Result<(), ReplicationRuntimeError> {
         self.bridge.invalidate_send_set_memos("host_kick");
+        self.bundle_pull.kick.notify_one();
         self.scheduler_handle.round_now(Some(peer_key_id)).await?;
         Ok(())
     }
@@ -1786,6 +1997,7 @@ impl ReplicationRuntime {
     pub async fn round_now_all(&self) -> Result<(), ReplicationRuntimeError> {
         // CIRISEdge#968 — see [`Self::round_now`].
         self.bridge.invalidate_send_set_memos("host_kick");
+        self.bundle_pull.kick.notify_one();
         self.scheduler_handle.round_now(None).await?;
         Ok(())
     }
@@ -1981,6 +2193,16 @@ impl ReplicationRuntime {
         let host = distinct_peers(&desired);
         let homed = self.homed_peers.lock().await.clone();
         let bundle = self.recheck_bundle().await;
+        // CIRISEdge#971 (d) — the host's peers round as consent peers; the
+        // other bundle seats are asked by Pull. A seat new to the set is asked
+        // now.
+        let before = self.bundle_pull.targets();
+        self.bundle_pull.set_host(peer_keys(&desired));
+        self.bundle_pull
+            .set_seats(peer_keys(&bundle).into_iter().collect());
+        if self.bundle_pull.targets() != before {
+            self.bundle_pull.kick.notify_one();
+        }
         note_initiator_peers(
             self.config.metrics.as_ref(),
             host,
@@ -2084,6 +2306,7 @@ impl ReplicationRuntime {
         // send-set memos; no apply event announces it.
         self.bridge
             .invalidate_send_set_memos("release_bound_signer");
+        self.bundle_pull.kick.notify_one();
         self.bridge.release_bound_signer(kind, envelope_bytes)
     }
 
@@ -2107,6 +2330,7 @@ impl ReplicationRuntime {
         row: &ciris_persist::federation::Attestation,
         written_after: chrono::DateTime<chrono::Utc>,
     ) -> Option<crate::decision_rows::DecisionRowRef> {
+        self.bundle_pull.kick.notify_one();
         self.bridge.note_local_write(row, written_after).await
     }
 
@@ -2121,6 +2345,7 @@ impl ReplicationRuntime {
         &self,
         written_after: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<crate::decision_rows::DecisionRowRef>, ciris_persist::federation::Error> {
+        self.bundle_pull.kick.notify_one();
         self.bridge
             .note_local_writes_since(written_after, None)
             .await
@@ -2140,6 +2365,55 @@ impl ReplicationRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
         )
+    }
+
+    /// CIRISEdge#971 (d) — subject Pulls sent to bundle seats so far.
+    #[must_use]
+    pub fn bundle_pulls_sent(&self) -> u64 {
+        self.bundle_pull
+            .pulls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// CIRISEdge#971 (d) — run one bundle-seat Pull cycle now (the host
+    /// kick's effect, without its spacing).
+    pub async fn bundle_pull_now(&self) {
+        self.bundle_pull.cycle().await;
+    }
+
+    /// CIRISEdge#971 test seam — treat `seat` as a bundle serve node this
+    /// runtime holds, as `start` would for a baked one: its
+    /// [`BUNDLE_ROUND_PLANES`] round, and Pulls on [`BUNDLE_PULL_PLANES`]
+    /// unless the host names it. Honours the opt-out.
+    ///
+    /// # Errors
+    /// The scheduler has shut down.
+    #[doc(hidden)]
+    pub async fn adopt_bundle_seat_for_test(
+        &self,
+        seat: &str,
+    ) -> Result<(), ReplicationRuntimeError> {
+        if !self.config.enable_bundle_bootstrap_peers {
+            return Ok(());
+        }
+        let added = bundle_bootstrap_peers(&[seat.to_owned()], self.config.local_key_id.as_deref());
+        if added.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut peers = self
+                .bundle_peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            peers.extend(added.iter().cloned());
+            self.bundle_pull
+                .set_seats(peer_keys(&peers).into_iter().collect());
+        }
+        for p in added {
+            self.register_initiator_peer(p.peer_key_id, p.kind).await?;
+        }
+        self.bundle_pull.kick.notify_one();
+        Ok(())
     }
 
     /// CIRISEdge#971 test seam — stand in for the baked bundle: the serve
@@ -2170,7 +2444,7 @@ impl ReplicationRuntime {
         if !added.is_empty() {
             tracing::info!(
                 serve_nodes = distinct_peers(&added),
-                planes = ?BOOTSTRAP_ROUND_PLANES,
+                planes = ?BUNDLE_ROUND_PLANES,
                 "a bundle serve node's record landed after start: it is a bootstrap peer from \
                  now on (CIRISEdge#971)"
             );
@@ -2227,18 +2501,16 @@ mod tests {
     /// bootstrap planes only, never this node itself, never twice.
     #[test]
     fn bundle_serve_nodes_round_on_the_bootstrap_planes_only() {
-        use super::{bundle_bootstrap_peers, merge_peers, ReplicationPeer, BOOTSTRAP_ROUND_PLANES};
+        use super::{bundle_bootstrap_peers, merge_peers, ReplicationPeer, BUNDLE_ROUND_PLANES};
         let serve = vec![
             "canon-a".to_string(),
             "me".to_string(),
             "canon-b".to_string(),
         ];
         let extra = bundle_bootstrap_peers(&serve, Some("me"));
-        assert_eq!(extra.len(), 2 * BOOTSTRAP_ROUND_PLANES.len());
+        assert_eq!(extra.len(), 2 * BUNDLE_ROUND_PLANES.len());
         assert!(extra.iter().all(|p| p.peer_key_id != "me"));
-        assert!(extra
-            .iter()
-            .all(|p| BOOTSTRAP_ROUND_PLANES.contains(&p.kind)));
+        assert!(extra.iter().all(|p| BUNDLE_ROUND_PLANES.contains(&p.kind)));
         assert!(
             !extra
                 .iter()
@@ -2350,7 +2622,7 @@ mod tests {
         let ids = vec!["seat-a".to_owned(), "seat-b".to_owned()];
         let (peers, skipped) =
             bundle_bootstrap_peers_held(&ids, &*dir, Some("device"), false, false).await;
-        let mut want = BOOTSTRAP_ROUND_PLANES.to_vec();
+        let mut want = BUNDLE_ROUND_PLANES.to_vec();
         want.sort_by_key(|k| k.as_wire_str());
         assert_eq!(planes_of(&peers, "seat-a"), want);
         assert!(
@@ -2397,10 +2669,7 @@ mod tests {
         let (peers, skipped) =
             bundle_bootstrap_peers_held(&ids, &*dir, Some("seat-a"), false, false).await;
         assert!(planes_of(&peers, "seat-a").is_empty());
-        assert_eq!(
-            planes_of(&peers, "seat-b").len(),
-            BOOTSTRAP_ROUND_PLANES.len()
-        );
+        assert_eq!(planes_of(&peers, "seat-b").len(), BUNDLE_ROUND_PLANES.len());
         assert_eq!(skipped, vec![("seat-a".to_owned(), BundleSkip::IsSelf)]);
     }
 
@@ -2437,11 +2706,11 @@ mod tests {
         let (peers, skipped) = rt.bundle_peers();
         assert_eq!(
             planes_of(&peers, "seat-late").len(),
-            BOOTSTRAP_ROUND_PLANES.len()
+            BUNDLE_ROUND_PLANES.len()
         );
         assert!(skipped.is_empty(), "held now: {skipped:?}");
         let active = rt.current_initiators.lock().await.clone();
-        for kind in BOOTSTRAP_ROUND_PLANES {
+        for kind in BUNDLE_ROUND_PLANES {
             assert!(
                 active.contains(&("seat-late".to_owned(), kind)),
                 "{kind:?} rounds with the late serve node"
@@ -2464,10 +2733,7 @@ mod tests {
             Some("device"),
         )
         .await;
-        assert_eq!(
-            planes_of(&peers, "seat-a").len(),
-            BOOTSTRAP_ROUND_PLANES.len()
-        );
+        assert_eq!(planes_of(&peers, "seat-a").len(), BUNDLE_ROUND_PLANES.len());
         assert!(still.is_empty());
         assert_eq!(counting.total(), 1, "one read to find it");
         counting.reset();
@@ -2495,6 +2761,28 @@ mod tests {
         .await;
         assert!(peers.is_empty());
         assert_eq!(still, vec![("seat-a".to_owned(), BundleSkip::OptedOut)]);
+    }
+
+    /// (d) **The bundle-Pull cadence fits the seat's limiter, v44 and v45
+    /// alike** (the limiter is unchanged since #936/#937): the one charged
+    /// subject (the owner) costs one charge per cycle, a tenth or less of the
+    /// daily and hourly ceilings, leaving the rest for the person's own contact
+    /// lookups; the self and seat subjects are uncharged. Mutation: set the
+    /// interval to the 30 s cadence, and the daily budget is overrun.
+    #[test]
+    fn the_bundle_pull_cadence_fits_the_seats_lookup_budget_971() {
+        use crate::replication::bridge::FederationDirectoryReplicationBridge as B;
+        let per_day = 86_400 / BUNDLE_PULL_INTERVAL.as_secs();
+        let per_hour = 3_600 / BUNDLE_PULL_INTERVAL.as_secs();
+        assert!(
+            per_day * 10 <= u64::from(B::IDENTIFIER_LOOKUPS_PER_DAY),
+            "{per_day}/day"
+        );
+        assert!(
+            per_hour * 10 <= u64::from(B::IDENTIFIER_LOOKUPS_PER_HOUR),
+            "{per_hour}/h"
+        );
+        assert!(BUNDLE_PULL_MIN_SPACING.as_secs() >= B::IDENTIFIER_LOOKUP_WINDOW_SECS / 2);
     }
 
     /// (e) **The v43.2 leak guard, through `start` itself.** A runtime with
