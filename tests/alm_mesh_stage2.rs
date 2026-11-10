@@ -1044,6 +1044,173 @@ async fn a_replaced_stream_carries_on_with_no_leave() {
     );
 }
 
+/// 30 Hz video, each frame several chunks back to back: what keeps a leg's
+/// Channel busy while a leave or a replacement waits on its proof (45.1).
+const VIDEO_TICK: Duration = Duration::from_millis(33);
+const CHUNKS_PER_VIDEO_FRAME: u64 = 6;
+
+/// One 30 Hz video frame's chunks from `call`, send errors ignored (a busy
+/// window is the point, not a failure).
+async fn video_frame(call: &mut Call, who: &str, frame: u64) {
+    for k in 0..CHUNKS_PER_VIDEO_FRAME {
+        let _ = call
+            .publish(Frame::opaque(body(who, frame * CHUNKS_PER_VIDEO_FRAME + k)))
+            .await;
+    }
+}
+
+/// **A replacement under video is proved per message** (45.1): B replaces its
+/// stream while it keeps sending 30 Hz video (six chunks a frame), so B's leg
+/// to A always has media in flight. The switch waits on the new bindings'
+/// own delivery proof (their Channel sequence), not an empty tx ring, so it
+/// never falls to the ceiling: `replace_switch_unconfirmed` stays 0, and A
+/// reads `StreamReplaced` and no leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_replacement_under_video_is_proved_by_its_own_delivery() {
+    let _call = one_call().await;
+    let tag = "alm2-replace-video";
+    let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&ca, 1).await;
+    let mut events = ca.events().expect("A's events");
+    let old = cb.stream();
+    for frame in 0..120u64 {
+        if frame == 30 {
+            let new = cb.replace_stream(None).await.expect("replace");
+            assert_ne!(new, old);
+        }
+        video_frame(&mut cb, "b", frame).await;
+        tokio::time::sleep(VIDEO_TICK).await;
+    }
+    let new = cb.stream();
+    assert_ne!(new, old, "B publishes the new stream");
+    let replaced = next_event(&mut events, Duration::from_secs(10), |e| match e {
+        CallEvent::StreamReplaced {
+            publisher,
+            old: o,
+            new: n,
+        } if *publisher == b.key.key_id => Some((*o, *n)),
+        CallEvent::AttendeeLeft { key_id, .. } if *key_id == b.key.key_id => {
+            panic!("a replacement is not a leave")
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(replaced, Some((old, new)));
+    assert_eq!(
+        av(&b.metrics, "replace_switch_unconfirmed"),
+        0,
+        "the switch waited on the bindings' own proof, with video in flight"
+    );
+}
+
+/// **A relay's leave under forwarded video is proved per message** (45.1): A
+/// relays B's 30 Hz video to C (B and C share no leg), and A leaves while B
+/// keeps sending, so A's leg to C always has forwarded media in flight. Each
+/// leg closes on the signed end's own delivery proof, never the ceiling:
+/// `end_flush_unconfirmed` stays 0, and C reads `AttendeeLeft { A, Left }`.
+// a, b, c, t: the nodes as the roster witness names them.
+#[allow(clippy::many_single_char_names)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_relay_leaving_under_forwarded_video_proves_its_end_per_message() {
+    use ciris_edge::transport::av_call::LeaveCause;
+    use ciris_edge::transport::av_chunk_auth::SignedEnd;
+    let _call = one_call().await;
+    let tag = "alm2-leave-video";
+    let (nodes, groups, _tmp) = topo(
+        tag,
+        4,
+        3,
+        &[(0, 1), (0, 2), (0, 3), (1, 3), (2, 3)],
+        Some(3),
+    )
+    .await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let mut ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
+    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    wait_legs(&ca, 2).await;
+    wait_legs(&cb, 1).await;
+    wait_legs(&cc, 1).await;
+    let b_stream = cb.stream();
+    assert!(
+        wait_until(Duration::from_secs(90), || async {
+            primary_for(&cc, b_stream).as_deref() == Some(a.key.key_id.as_str())
+        })
+        .await,
+        "C hears B through A: {:?}; A's log {:?}",
+        cc.alm_parents(),
+        ca.alm_log()
+    );
+    let mut events = cc.events().expect("C's events");
+    // A attends (C hears its chunks: a binding alone is no presence).
+    let mut frames = cc.frames().expect("C's frames");
+    let mut heard_a = false;
+    for seq in 0..200u64 {
+        ca.publish(Frame::opaque(body("a", seq)))
+            .await
+            .expect("A publishes");
+        while let Ok(f) = frames.try_recv() {
+            heard_a |= f.publisher == a.key.key_id;
+        }
+        if heard_a {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(heard_a, "C hears A before it leaves");
+    // B's video runs until told to stop, through A to C.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let video = {
+        let stop = Arc::clone(&stop);
+        tokio::spawn(async move {
+            let mut frame = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                video_frame(&mut cb, "b", frame).await;
+                frame += 1;
+                tokio::time::sleep(VIDEO_TICK).await;
+            }
+            cb
+        })
+    };
+    let forwarded_before = ca.alm_counts().forwarded;
+    assert!(
+        wait_until(Duration::from_secs(30), || async {
+            ca.alm_counts().forwarded >= forwarded_before + 60
+        })
+        .await,
+        "A forwards B's video to C: {} forwarded",
+        ca.alm_counts().forwarded - forwarded_before
+    );
+    let _ = ca.leave_with(SignedEnd::Left).await.expect("A leaves");
+    let left = next_event(&mut events, Duration::from_secs(30), |e| match e {
+        CallEvent::AttendeeLeft {
+            key_id,
+            cause,
+            truncated,
+            ..
+        } if *key_id == a.key.key_id => Some((*cause, *truncated)),
+        _ => None,
+    })
+    .await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _cb = video.await.expect("B's video task");
+    assert_eq!(
+        left,
+        Some((LeaveCause::Left, false)),
+        "a signed leave, whole"
+    );
+    assert_eq!(
+        av(&a.metrics, "end_flush_unconfirmed"),
+        0,
+        "every leg closed on the end's own proof, with video in flight"
+    );
+}
+
 /// **Per-leg stats** (45.1): every leg a call reports names what carries it
 /// and its MDU, so a gate can tell a punched UDP leg from a TCP one from a
 /// relayed one. On loopback TCP every leg is `Interface`, with a link MDU,

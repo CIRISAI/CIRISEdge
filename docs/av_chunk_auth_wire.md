@@ -339,9 +339,13 @@ Rules:
     (`a_v1_peer_behind_a_v2_relay_still_binds_and_hears`).
   - A v1-only peer cannot read a signed end and sees the leaver as `Lost`.
 - **Delivery, not timers.** A leave closes each leg once that leg's Channel
-  proved the signed end delivered (its tx ring empty). A replacement switches
-  to the new stream once every leg's Channel proved the new bindings
-  delivered. A datagram leg's binding rides its Channel too. The ceilings
+  proved the signed end delivered. A replacement switches to the new stream
+  once every leg's Channel proved the new bindings delivered. The proof is
+  per message: right after the send, edge reads each leg's newest Channel
+  sequence, and waits until the oldest message still unproved on that leg
+  was sent after it (`AvLinkStats::delivered_through`, leviculum
+  +ciris.3). Media sent meanwhile keeps the tx ring busy but does not hide
+  the proof. A datagram leg's binding rides its Channel too. The ceilings
   (2 s and 3 s) are safety nets, counted `end_flush_unconfirmed` and
   `replace_switch_unconfirmed`.
 

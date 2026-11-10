@@ -451,8 +451,9 @@ impl From<crate::transport::av_chunk_auth::SignedEnd> for LeaveCause {
 pub const ATTENDEE_LOST_AFTER: Duration = Duration::from_secs(5);
 
 /// The safety net on a replacement's make-before-break: the switch waits for
-/// every leg's Channel to prove the new stream's binding delivered (its tx
-/// ring empty after the send, a datagram leg's Channel included), and goes at
+/// every leg's Channel to prove the new stream's binding delivered (that
+/// message itself, by its sequence, with media still in flight behind it;
+/// a datagram leg's Channel included), and goes at
 /// this ceiling only for a leg that never does (counted
 /// `replace_switch_unconfirmed`).
 pub const REPLACE_SWITCH_CEILING: Duration = Duration::from_secs(3);
@@ -462,7 +463,7 @@ pub const REPLACE_SWITCH_CEILING: Duration = Duration::from_secs(3);
 /// `end_flush_unconfirmed`).
 pub const END_FLUSH_CEILING: Duration = Duration::from_secs(2);
 
-/// How often a delivery wait reads the legs' tx rings.
+/// How often a delivery wait reads the legs' Channel stats.
 const DELIVERY_POLL: Duration = Duration::from_millis(10);
 
 /// The call's view of who attends with which stream (45.1).
@@ -2466,9 +2467,10 @@ impl Call {
             .values()
             .map(|l| l.link_id)
             .collect();
+        let marks = channel_marks(&shared, &legs);
         let s = Arc::clone(&shared);
         tokio::spawn(async move {
-            let unconfirmed = await_delivered(&s, &legs, REPLACE_SWITCH_CEILING).await;
+            let unconfirmed = await_delivered(&s, &marks, REPLACE_SWITCH_CEILING).await;
             for _ in 0..unconfirmed {
                 s.count(crate::observability::AV_CALL_REPLACE_SWITCH_UNCONFIRMED);
             }
@@ -2519,7 +2521,8 @@ impl Call {
                         .map(|(_, l)| l.link_id)
                         .collect()
                 };
-                let unconfirmed = await_delivered(&self.shared, &legs, END_FLUSH_CEILING).await;
+                let marks = channel_marks(&self.shared, &legs);
+                let unconfirmed = await_delivered(&self.shared, &marks, END_FLUSH_CEILING).await;
                 for _ in 0..unconfirmed {
                     self.shared
                         .count(crate::observability::AV_CALL_END_FLUSH_UNCONFIRMED);
@@ -3723,18 +3726,41 @@ async fn reannounce(shared: &Arc<Shared>) {
     }
 }
 
-/// 45.1 — wait until each of `links`' Channels proved delivered everything
-/// sent on it so far (its tx ring empty), or `ceiling` passes. Returns how
-/// many never did. A link leviculum no longer holds is gone, not unconfirmed.
-async fn await_delivered(shared: &Arc<Shared>, links: &[[u8; 16]], ceiling: Duration) -> usize {
+/// 45.1 — each of `links`' Channel watermark now: its newest message's
+/// sequence. Taken right after a message went out on them, it is at or
+/// after that message's own (media sent since only makes the wait a little
+/// longer, never short). A link with no Channel carried nothing to prove
+/// and has no mark; a link leviculum no longer holds is gone.
+fn channel_marks(shared: &Arc<Shared>, links: &[[u8; 16]]) -> Vec<([u8; 16], u16)> {
+    links
+        .iter()
+        .filter_map(|l| {
+            let seq = shared.transport.av_link_stats(l)?.last_sent_seq?;
+            Some((*l, seq))
+        })
+        .collect()
+}
+
+/// 45.1 — wait until each marked link's Channel proved delivered the
+/// message at its mark and everything before it
+/// ([`AvLinkStats::delivered_through`], a per-message proof that later
+/// traffic in flight does not hide), or `ceiling` passes. Returns how many
+/// never did. A link leviculum no longer holds is gone, not unconfirmed.
+///
+/// [`AvLinkStats::delivered_through`]: crate::transport::alm_link::AvLinkStats::delivered_through
+async fn await_delivered(
+    shared: &Arc<Shared>,
+    marks: &[([u8; 16], u16)],
+    ceiling: Duration,
+) -> usize {
     let deadline = tokio::time::Instant::now() + ceiling;
-    let mut pending: Vec<[u8; 16]> = links.to_vec();
+    let mut pending: Vec<([u8; 16], u16)> = marks.to_vec();
     loop {
-        pending.retain(|l| {
+        pending.retain(|(l, seq)| {
             shared
                 .transport
                 .av_link_stats(l)
-                .is_some_and(|st| st.tx_ring > 0)
+                .is_some_and(|st| !st.delivered_through(*seq))
         });
         if pending.is_empty() || tokio::time::Instant::now() >= deadline {
             return pending.len();
