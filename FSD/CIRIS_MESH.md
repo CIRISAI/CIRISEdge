@@ -357,8 +357,9 @@ config, `ControllerConfig::transport_relay()`, with the same structure as `::int
   `last_inbound_ms`. Outputs are delivered bps, loss with a burst flag, `min_rtt`, stability and
   `measured_sustainable`.
 - **C2 Admission (at the relay).**
-  `usable = min(advertised, measured) − committed − reserve`, with commitments never above
-  `commit_fraction = 0.65` of measured. There is one trial slot while unmeasured, and the most recent
+  `usable = min(0.65 · advertised, measured) − committed − reserve`: one margin per measurement
+  (§5.1, v45.1). An advertised claim takes `commit_fraction = 0.65`; `measured` already carries the
+  meter's 0.75 margin, and nothing is stacked on it. There is one trial slot while unmeasured, and the most recent
   admittee is shed first (LIFO) on sustained over-commit.
 
   `measured` is the uplink meter's verdict (`docs/AV_ALM_DESIGN.md` §5.1; v45.1): over a trailing
