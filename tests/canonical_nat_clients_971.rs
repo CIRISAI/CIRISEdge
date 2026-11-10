@@ -1241,6 +1241,8 @@ async fn bundle_mesh(tag: u8, k: usize, bundle: bool) -> BundleMesh {
     // The baked bundle names the seat; a test directory never ran persist's
     // seed, so the seam stands in for it (the bundle path itself is
     // witnessed in runtime.rs (a)-(e)).
+    // The device side: every row the seat delivers it.
+    rt_device.bridge().record_deliveries_for_test();
     rt_device
         .adopt_bundle_seat_for_test(&seat.key.key_id)
         .await
@@ -1269,6 +1271,49 @@ fn assert_seat_was_asked_only_about(m: &BundleMesh, allowed: &[&str], stage: &st
             allowed.contains(&subject.as_str()),
             "{stage}: the device named {subject} to the seat in a {kind:?} Pull; allowed \
              only {allowed:?}"
+        );
+    }
+}
+
+/// Every `*key_id` string anywhere in a JSON row (its signer and subjects).
+fn key_ids_in(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if let (true, Some(s)) = (k.ends_with("key_id"), v.as_str()) {
+                    out.push(s.to_owned());
+                }
+                key_ids_in(v, out);
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|v| key_ids_in(v, out)),
+        _ => {}
+    }
+}
+
+/// CIRISEdge#971 — the device-side bound that keeps "names the seat routed"
+/// small: every row a no-consent seat delivered the device names the device,
+/// the seat or the owner as its signer or subject, or is a key-level
+/// Revocation (the `Projection::Global` offer). A room row here would make the
+/// routed-name allowance a member-naming Pull. Fails naming the row's kind
+/// and the key ids it carries.
+fn assert_device_got_only_required_rows(m: &BundleMesh, allowed: &[&str], stage: &str) {
+    let rows = m
+        .rt_device
+        .bridge()
+        .deliveries_from_for_test(&m.seat.key.key_id);
+    for (kind, bytes) in &rows {
+        if *kind == EnvelopeKind::Revocation {
+            continue;
+        }
+        let mut ids = Vec::new();
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            key_ids_in(&v, &mut ids);
+        }
+        assert!(
+            ids.iter().any(|id| allowed.contains(&id.as_str())),
+            "{stage}: the seat delivered a {kind:?} row naming {ids:?}; allowed only rows \
+             about {allowed:?}"
         );
     }
 }
@@ -1394,9 +1439,11 @@ async fn a_device_reaches_the_seat_and_its_owner_by_pull_alone_971() {
     );
     let (dev, seat_id) = (m.device.key.key_id.clone(), m.seat.key.key_id.clone());
     assert_seat_was_asked_only_about(&m, &[&dev, &seat_id], "bare");
+    assert_device_got_only_required_rows(&m, &[&dev, &seat_id], "bare");
     // Stage 2, rooted.
     rooted(&m).await;
     assert_seat_was_asked_only_about(&m, &[&dev, &seat_id], "rooted");
+    assert_device_got_only_required_rows(&m, &[&dev, &seat_id], "rooted");
     assert!(
         m.seat
             .dir
@@ -1498,6 +1545,7 @@ async fn a_device_reaches_the_seat_and_its_owner_by_pull_alone_971() {
         "the owner Pull delivers a second owned node's occurrence"
     );
     assert_seat_was_asked_only_about(&m, &[&dev, &seat_id, &owner.key_id], "claimed");
+    assert_device_got_only_required_rows(&m, &[&dev, &seat_id, &owner.key_id], "claimed");
     assert_eq!(
         m.rt_seat.bridge().offers_built_on_bundle_planes() - built0,
         0,
@@ -1806,6 +1854,7 @@ async fn the_seat_is_never_asked_about_a_member_971() {
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_ne!(m.device.all_outcomes(), outcomes0, "rounds ran meanwhile");
     assert_seat_was_asked_only_about(&m, &[&dev, &seat_id], "no consent");
+    assert_device_got_only_required_rows(&m, &[&dev, &seat_id], "no consent");
     // Transition 1: the host names the seat; its rounds may take both.
     m.rt_device
         .set_peers(peers_for(&[seat_id.as_str()]))

@@ -2530,6 +2530,10 @@ pub struct FederationDirectoryReplicationBridge {
     /// calls [`Self::record_pull_subjects_for_test`], so production holds
     /// nothing.
     pull_subject_log: std::sync::OnceLock<Mutex<Vec<(String, EnvelopeKind, String)>>>,
+    /// CIRISEdge#971 — test-only record of every row delivered here for
+    /// apply, as `(source_peer, kind, bytes)`: unset unless a test calls
+    /// [`Self::record_deliveries_for_test`].
+    delivery_log: std::sync::OnceLock<Mutex<Vec<(String, EnvelopeKind, Vec<u8>)>>>,
     /// CIRISEdge#817 — how many times `rooted_with` actually walked the trust
     /// root (its memo missed): the per-Deliver memo's witness. `Relaxed`.
     rooted_walks: std::sync::atomic::AtomicUsize,
@@ -3020,6 +3024,7 @@ impl FederationDirectoryReplicationBridge {
             send_set_invalidations: std::sync::atomic::AtomicUsize::new(0),
             offers_built: std::sync::atomic::AtomicU64::new(0),
             pull_subject_log: std::sync::OnceLock::new(),
+            delivery_log: std::sync::OnceLock::new(),
             rooted_walks: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_probe: ReadProbe::default(),
@@ -5108,6 +5113,15 @@ impl ReplicationDirectory for FederationDirectoryReplicationBridge {
         envelope_bytes: &[u8],
         source_peer: Option<&str>,
     ) -> ApplyOutcome {
+        if let Some(log) = self.delivery_log.get() {
+            if let Ok(mut log) = log.lock() {
+                log.push((
+                    source_peer.unwrap_or("-").to_owned(),
+                    kind,
+                    envelope_bytes.to_vec(),
+                ));
+            }
+        }
         // CIRISEdge#426 — the authenticated sender now REACHES the apply layer (it
         // was dropped upstream, which made the consent plane send-only). The actual
         // per-peer write enforcement lives in persist v22's put-gates + AV-76
@@ -12124,6 +12138,28 @@ impl FederationDirectoryReplicationBridge {
         let _ = self.pull_subject_log.set(Mutex::new(Vec::new()));
     }
 
+    /// CIRISEdge#971 test seam — from now on, record every row delivered to
+    /// this node for apply, with the peer that delivered it.
+    #[doc(hidden)]
+    pub fn record_deliveries_for_test(&self) {
+        let _ = self.delivery_log.set(Mutex::new(Vec::new()));
+    }
+
+    /// CIRISEdge#971 test seam — the rows `source` has delivered here since
+    /// [`Self::record_deliveries_for_test`], as `(kind, bytes)`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn deliveries_from_for_test(&self, source: &str) -> Vec<(EnvelopeKind, Vec<u8>)> {
+        self.delivery_log
+            .get()
+            .and_then(|l| l.lock().ok().map(|l| l.clone()))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(s, _, _)| s == source)
+            .map(|(_, k, b)| (k, b))
+            .collect()
+    }
+
     /// CIRISEdge#971 test seam — the subjects `requester` has Pulled from
     /// this node since [`Self::record_pull_subjects_for_test`], in order.
     #[doc(hidden)]
@@ -12177,6 +12213,21 @@ impl FederationDirectoryReplicationBridge {
     /// only the seat's own key, this node's own, this node's owner's, or a
     /// name the seat itself routed (`routed_by`: it delivered the row that
     /// needs it, so asking tells it nothing it did not hand us).
+    ///
+    /// **Every automated site that puts a key id in a frame toward a peer**
+    /// (read 2026-11-09; a new site goes on this list and uses this rule):
+    /// - signer recovery, `take_missing_signer_for` → `send_recovery_pull`
+    ///   (coordinator.rs): filtered here;
+    /// - `kick_on_miss`: rounds only toward the missed subject or its owned
+    ///   nodes the scheduler drives (`drives_peer`), never a third party; the
+    ///   round's own recovery Pull is filtered above;
+    /// - `take_released_rows_for` and the known-hash Fetch: row hashes back to
+    ///   the peer that advertised them, no key id;
+    /// - bundle-seat Pulls (runtime.rs `BundlePull`): subjects are this node,
+    ///   the seat and the owner only;
+    /// - host-chosen lookups (`pull_subject_testimony`, the homed forwarder):
+    ///   a request, gated by the seat's limiter, not refused here; visible as
+    ///   `bundle_pull{answer_other}`.
     #[must_use]
     pub fn names_only_required_subjects(
         &self,
