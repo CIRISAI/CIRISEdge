@@ -259,6 +259,11 @@ pub struct ReplicationCoordinator {
     /// CIRISEdge#937 — unix seconds until which this peer asked not to be
     /// Pulled on this plane; 0 = no hint held.
     pull_retry_at_secs: AtomicU64,
+    /// CIRISEdge#971 (d) — an offering Pull's answer listed every row this
+    /// node would serve the peer about the subject (and there was one): the
+    /// peer holds them. On the TD plane with this node as subject, the seat
+    /// holds our route and attributes our frames.
+    peer_holds_offered: std::sync::atomic::AtomicBool,
 }
 
 impl ReplicationCoordinator {
@@ -358,6 +363,7 @@ impl ReplicationCoordinator {
             inbox,
             pull_exchanges: std::sync::Mutex::new(HashMap::new()),
             pull_retry_at_secs: AtomicU64::new(0),
+            peer_holds_offered: std::sync::atomic::AtomicBool::new(false),
             driver_phase: std::sync::atomic::AtomicU8::new(DriverPhase::Idle as u8),
             driver_phase_since_ms: AtomicU64::new(0),
         }
@@ -1247,6 +1253,13 @@ impl ReplicationCoordinator {
         Ok(PullDispatched::Sent)
     }
 
+    /// CIRISEdge#971 (d) — whether an offering Pull's answer has shown the
+    /// peer holding every row this node offers about the subject.
+    #[must_use]
+    pub fn peer_holds_offered(&self) -> bool {
+        self.peer_holds_offered.load(Ordering::Acquire)
+    }
+
     /// Seconds left on this peer's throttle hint for this plane (#937), if any.
     /// A host's "looking…" reads this; so does [`Self::pull_exchange`].
     #[must_use]
@@ -1432,6 +1445,9 @@ impl ReplicationCoordinator {
             envelopes.push(body);
         }
         if envelopes.is_empty() {
+            if !own.is_empty() {
+                self.peer_holds_offered.store(true, Ordering::Release);
+            }
             return Ok(());
         }
         tracing::debug!(

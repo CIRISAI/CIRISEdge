@@ -1388,10 +1388,57 @@ async fn a_device_reaches_the_seat_and_its_owner_by_pull_alone_971() {
         })
         .await
         .expect("the owner's key at the seat");
+    // A second node of the same owner: its occurrence is at the seat only
+    // (its key is known to both, as an announced owned node's is). The owner
+    // Pull on the occurrence plane is the path that delivers it. Its ROUTE is
+    // not in (d): an owned node's route comes from its owner (CC CLM-route-
+    // handed-by-owner, CIRISEdge#972).
+    let sibling = Ident::new("ciris-client-971d-sibling", 0xb4).await;
+    for dir in [&m.seat.dir, &m.device.dir] {
+        dir.put_public_key(ciris_persist::prelude::SignedKeyRecord {
+            record: sibling.record("node").await,
+        })
+        .await
+        .expect("the sibling's key");
+    }
+    m.seat
+        .dir
+        .put_identity_occurrence(
+            common::node_signed_occurrence(
+                &owner.key_id,
+                &sibling.key_id,
+                &sibling.signer(),
+                ciris_persist::federation::types::device_class::PHONE,
+            )
+            .await,
+        )
+        .await
+        .expect("the sibling's occurrence at the seat");
+    let owner_pulls = |n: &Node| {
+        n.metrics
+            .bundle_pull()
+            .get("pull_owner")
+            .copied()
+            .unwrap_or(0)
+    };
+    let before = owner_pulls(&m.device);
     m.rt_device.bundle_pull_now().await;
     assert!(
-        m.rt_device.bundle_pulls_sent() >= 12,
-        "a claimed device's cycle asks about itself, the seat and its owner on 4 planes"
+        owner_pulls(&m.device) > before,
+        "a claimed device's timer cycle asks about its owner"
+    );
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            let dir = Arc::clone(&m.device.dir);
+            let (sib, own) = (sibling.key_id.clone(), owner.key_id.clone());
+            async move {
+                dir.list_identity_occurrences_for(&own)
+                    .await
+                    .is_ok_and(|v| v.iter().any(|o| o.occurrence_key_id == sib))
+            }
+        })
+        .await,
+        "the owner Pull delivers a second owned node's occurrence"
     );
     assert_eq!(
         m.rt_seat.bridge().offers_built_for(&m.device.key.key_id),
@@ -1465,5 +1512,97 @@ async fn with_the_bundle_path_off_the_device_sends_the_seat_nothing_971() {
         seat_bytes(&m),
         0,
         "nothing on the seat's links from the device"
+    );
+}
+
+/// (d)-6 **A kick runs uncharged legs only.** Writes and host kicks in one
+/// interval never ask the seat about the owner (a charged lookup there): the
+/// owner leg rides the jittered timer alone. Mutation: let `cycle` pull the
+/// owner for every cause, and `pull_owner` rises with the kicks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kicks_never_spend_the_seats_lookup_budget_971() {
+    init_tracing();
+    let m = bundle_mesh(17, 4, true).await;
+    rooted(&m).await;
+    let owner = Ident::new("person-971d-kick-owner", 0xb5).await;
+    m.device
+        .dir
+        .put_public_key(ciris_persist::prelude::SignedKeyRecord {
+            record: owner.record("user").await,
+        })
+        .await
+        .expect("the owner's key");
+    put(
+        &m.device.dir,
+        owner_binding_attestation(
+            &owner.key_id,
+            &m.device.key.key_id,
+            chrono::Utc::now(),
+            &owner.signer(),
+        )
+        .await
+        .expect("owner binding"),
+    )
+    .await;
+    let read = |label: &str| {
+        m.device
+            .metrics
+            .bundle_pull()
+            .get(label)
+            .copied()
+            .unwrap_or(0)
+    };
+    let (owner0, kick0) = (read("pull_owner"), read("cycle_kick"));
+    for _ in 0..5 {
+        m.rt_device.bundle_pull_kick_now_for_test().await;
+        let _ = m.rt_device.round_now(&m.seat.key.key_id).await;
+    }
+    // Past one spacing, so a coalesced kick from `round_now` has run too.
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    assert!(read("cycle_kick") >= kick0 + 5, "the kicks ran");
+    assert_eq!(read("pull_owner"), owner0, "no kick asked about the owner");
+}
+
+/// (d)-7 **The round plane and IOR wait for attribution.** Until the seat
+/// holds this node's route its frames drop there on the non-bootstrap kinds,
+/// so neither the Revocation round nor an IOR Pull is started; once the
+/// offering TD Pull shows the route held, both start. Mutation: register the
+/// Revocation initiator at adopt (as before the gate), and the first
+/// assertion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_seats_round_starts_once_it_holds_our_route_971() {
+    init_tracing();
+    let m = bundle_mesh(18, 4, true).await;
+    assert!(
+        m.rt_device
+            .registry()
+            .get_initiator(&m.seat.key.key_id, EnvelopeKind::Revocation)
+            .await
+            .is_none(),
+        "no revocation round before the seat attributes us"
+    );
+    rooted(&m).await;
+    assert!(
+        wait_until(Duration::from_secs(120), || {
+            let rt = Arc::clone(&m.rt_device);
+            let seat = m.seat.key.key_id.clone();
+            async move {
+                rt.registry()
+                    .get_initiator(&seat, EnvelopeKind::Revocation)
+                    .await
+                    .is_some()
+            }
+        })
+        .await,
+        "the revocation round starts by first-contact cycles, 30 s apart"
+    );
+    m.rt_device.set_peers(Vec::new()).await.expect("reconcile");
+    assert!(
+        m.rt_device
+            .registry()
+            .get_initiator(&m.seat.key.key_id, EnvelopeKind::Revocation)
+            .await
+            .is_some(),
+        "a reconcile keeps an attributed seat's round"
     );
 }

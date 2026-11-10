@@ -1191,6 +1191,9 @@ struct BundlePull {
     registry: Arc<ReplicationRegistry>,
     bridge: Arc<FederationDirectoryReplicationBridge>,
     applier: Arc<dyn StateApplier>,
+    scheduler_handle: SchedulerHandle,
+    current_initiators: Arc<Mutex<HashSet<(String, EnvelopeKind)>>>,
+    metrics: Option<crate::observability::EdgeMetrics>,
     proactive_publish: bool,
     local: Option<String>,
     round_timeout: std::time::Duration,
@@ -1199,12 +1202,40 @@ struct BundlePull {
     /// The peers the host named (`start`, `set_peers`): a seat named here is
     /// a consent peer and rounds as one, untouched.
     host: std::sync::Mutex<HashSet<String>>,
+    /// Seats that hold our own route (the offering TD Pull's answer listed
+    /// it), so they attribute our frames. Only these get the IOR legs and the
+    /// [`BUNDLE_ROUND_PLANES`] round: before attribution those frames drop at
+    /// the seat (`SkippedNoSourceKeyId`; IOR and Revocation are not bootstrap
+    /// kinds).
+    attributed: std::sync::Mutex<HashSet<String>>,
     kick: tokio::sync::Notify,
     /// Pulls sent, for the witnesses.
     pulls: std::sync::atomic::AtomicU64,
 }
 
+/// Why a [`BundlePull`] cycle runs (the `bundle_pull` gauge's cause).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CycleCause {
+    /// A seat new to this runtime, or one not yet holding our route: the 30 s
+    /// contact goal needs our rows there now.
+    FirstContact,
+    /// The jittered timer.
+    Timer,
+    /// A local write or a host kick. Uncharged legs only.
+    Kick,
+}
+
+/// CIRISEdge#971 (d) — how many quick first-contact cycles a seat gets before
+/// it waits for the timer: [`BUNDLE_PULL_MIN_SPACING`] apart, uncharged legs.
+const BUNDLE_FIRST_CONTACT_TRIES: u32 = 6;
+
 impl BundlePull {
+    fn note(&self, label: &'static str) {
+        if let Some(m) = &self.metrics {
+            m.inc_bundle_pull(label);
+        }
+    }
+
     fn targets(&self) -> Vec<String> {
         let host = self
             .host
@@ -1220,11 +1251,18 @@ impl BundlePull {
             .collect()
     }
 
+    /// Keep the bridge's view of the no-consent seats in step: its signer
+    /// recovery never names a third party to one of them.
+    fn publish_targets(&self) {
+        self.bridge.set_bundle_seats(self.targets());
+    }
+
     fn set_seats(&self, seats: Vec<String>) {
         *self
             .seats
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = seats;
+        self.publish_targets();
     }
 
     fn set_host(&self, host: HashSet<String>) {
@@ -1232,6 +1270,30 @@ impl BundlePull {
             .host
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = host;
+        self.publish_targets();
+    }
+
+    fn is_attributed(&self, seat: &str) -> bool {
+        self.attributed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(seat)
+    }
+
+    /// The [`BUNDLE_ROUND_PLANES`] peers of the attributed seats: what
+    /// `set_peers` merges (an unattributed seat's round would only drop).
+    fn round_peers(&self) -> Vec<ReplicationPeer> {
+        let attributed = self
+            .attributed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let ready: Vec<String> = self
+            .targets()
+            .into_iter()
+            .filter(|s| attributed.contains(s))
+            .collect();
+        bundle_bootstrap_peers(&ready, self.local.as_deref())
     }
 
     /// The coordinator a Pull to `seat` on `kind` rides: whatever the registry
@@ -1255,66 +1317,170 @@ impl BundlePull {
         c
     }
 
-    async fn cycle(&self) {
-        let Some(local) = self.local.clone() else {
+    /// A seat now holds our route: from here on it gets the IOR legs and its
+    /// [`BUNDLE_ROUND_PLANES`] round (scheduled like any initiator).
+    async fn note_attributed(&self, seat: &str) {
+        let first = self
+            .attributed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(seat.to_owned());
+        if !first {
             return;
+        }
+        tracing::info!(
+            seat,
+            "bundle seat holds this node's route: its revocation round starts (CIRISEdge#971)"
+        );
+        for p in bundle_bootstrap_peers(&[seat.to_owned()], self.local.as_deref()) {
+            let key = (p.peer_key_id.clone(), p.kind);
+            if !self.current_initiators.lock().await.insert(key) {
+                continue;
+            }
+            let coord = build_peer_coordinator(
+                &self.transport,
+                &self.bridge,
+                &self.applier,
+                self.proactive_publish,
+                &p.peer_key_id,
+                p.kind,
+                SessionRole::Initiator,
+            );
+            self.registry
+                .register(p.peer_key_id.clone(), p.kind, Arc::clone(&coord))
+                .await;
+            let _ = self.scheduler_handle.add_initiator(coord).await;
+        }
+    }
+
+    /// One cycle. A kick runs the uncharged legs only (this node, the seat);
+    /// the owner, a charged lookup at the seat, runs on the timer alone.
+    /// Returns whether every target seat holds our route.
+    async fn cycle(&self, cause: CycleCause) -> bool {
+        let Some(local) = self.local.clone() else {
+            return true;
         };
         let targets = self.targets();
         if targets.is_empty() {
-            return;
+            return true;
         }
-        let owner = self.bridge.owner_of_node(&local).await;
+        self.note(match cause {
+            CycleCause::FirstContact => crate::observability::BUNDLE_PULL_CYCLE_FIRST_CONTACT,
+            CycleCause::Timer => crate::observability::BUNDLE_PULL_CYCLE_TIMER,
+            CycleCause::Kick => crate::observability::BUNDLE_PULL_CYCLE_KICK,
+        });
+        let owner = if cause == CycleCause::Timer {
+            self.bridge.owner_of_node(&local).await
+        } else {
+            None
+        };
+        let mut all = true;
         for seat in targets {
+            let attributed = self.is_attributed(&seat);
             for kind in BUNDLE_PULL_PLANES {
-                let coord = self.coordinator(&seat, kind).await;
-                let mut subjects = vec![(local.clone(), true), (seat.clone(), false)];
-                if let Some(o) = &owner {
-                    subjects.push((o.clone(), false));
+                // IOR is not a bootstrap kind: before the seat attributes us
+                // its frames drop, so the leg waits.
+                if kind == EnvelopeKind::IdentityOccurrenceRevocation && !attributed {
+                    continue;
                 }
-                for (subject, offer) in subjects {
+                let coord = self.coordinator(&seat, kind).await;
+                let mut subjects = vec![
+                    (local.clone(), true, crate::observability::BUNDLE_PULL_SELF),
+                    (seat.clone(), false, crate::observability::BUNDLE_PULL_SEAT),
+                ];
+                if let Some(o) = &owner {
+                    subjects.push((o.clone(), false, crate::observability::BUNDLE_PULL_OWNER));
+                }
+                for (subject, offer, label) in subjects {
                     self.pulls
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if let Err(e) = coord
+                    self.note(label);
+                    match coord
                         .pull_exchange_offering(&subject, self.round_timeout, offer)
                         .await
                     {
-                        tracing::debug!(
+                        Ok(crate::replication::coordinator::PullDispatched::Throttled {
+                            ..
+                        }) => {
+                            self.note(crate::observability::BUNDLE_PULL_THROTTLED);
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::debug!(
                             seat = %seat,
                             kind = ?kind,
                             subject = %subject,
                             error = %e,
                             "bundle-seat Pull not sent; the next cycle asks again (CIRISEdge#971)"
-                        );
+                        ),
                     }
                 }
             }
+            // The offering TD Pull of an EARLIER cycle may have shown the seat
+            // holds our route.
+            let td = self
+                .coordinator(&seat, EnvelopeKind::TransportDestination)
+                .await;
+            if td.peer_holds_offered() {
+                self.note_attributed(&seat).await;
+            } else {
+                all = false;
+            }
         }
+        all
     }
 }
 
-/// CIRISEdge#971 (d) — run [`BundlePull`]'s cycles: one at start, then every
-/// [`BUNDLE_PULL_INTERVAL`], and on a kick no sooner than
-/// [`BUNDLE_PULL_MIN_SPACING`] after the last.
+/// CIRISEdge#971 (d) — the next timer cycle: [`BUNDLE_PULL_INTERVAL`] drawn
+/// from half to one and a half of itself, per device, so a fleet re-linked in
+/// one second by a seat restart does not stay in phase (the redial draw of CC
+/// 5.4.6 does the same for a failed dial, scheduler.rs `redial_delay`; the
+/// ordinary round tick itself carries no jitter).
+fn bundle_pull_delay() -> std::time::Duration {
+    use rand::Rng as _;
+    let ms = u64::try_from(BUNDLE_PULL_INTERVAL.as_millis()).unwrap_or(u64::MAX / 2);
+    std::time::Duration::from_millis(
+        rand::thread_rng().gen_range(ms / 2..=ms.saturating_mul(3) / 2),
+    )
+}
+
+/// CIRISEdge#971 (d) — run [`BundlePull`]'s cycles: first contact at once and
+/// then every [`BUNDLE_PULL_MIN_SPACING`] until the seat holds our route (at
+/// most [`BUNDLE_FIRST_CONTACT_TRIES`]); after that a jittered timer, and a
+/// kick no sooner than [`BUNDLE_PULL_MIN_SPACING`] after the last cycle.
 fn spawn_bundle_pull(pull: Arc<BundlePull>, cancel_rx: &watch::Receiver<bool>) {
     let mut cancel = cancel_rx.clone();
     tokio::spawn(async move {
+        let mut tries = 0u32;
+        let mut settled = false;
         let mut last = tokio::time::Instant::now();
-        pull.cycle().await;
+        let mut next = last;
         loop {
-            tokio::select! {
+            let cause = tokio::select! {
                 _ = cancel.changed() => {
                     if *cancel.borrow() {
                         return;
                     }
+                    continue;
                 }
-                () = tokio::time::sleep_until(last + BUNDLE_PULL_INTERVAL) => {}
+                () = tokio::time::sleep_until(next) => {
+                    if settled { CycleCause::Timer } else { CycleCause::FirstContact }
+                }
                 () = pull.kick.notified() => {
-                    let due = last + BUNDLE_PULL_MIN_SPACING;
-                    tokio::time::sleep_until(due).await;
+                    tokio::time::sleep_until(last + BUNDLE_PULL_MIN_SPACING).await;
+                    CycleCause::Kick
                 }
-            }
+            };
             last = tokio::time::Instant::now();
-            pull.cycle().await;
+            let all_attributed = pull.cycle(cause).await;
+            if !settled && (all_attributed || tries >= BUNDLE_FIRST_CONTACT_TRIES) {
+                settled = true;
+            }
+            tries = tries.saturating_add(1);
+            next = if settled {
+                last + bundle_pull_delay()
+            } else {
+                last + BUNDLE_PULL_MIN_SPACING
+            };
         }
     });
 }
@@ -1521,9 +1687,12 @@ impl ReplicationRuntime {
         .await;
         let host_peers = distinct_peers(&peers);
         let host_keys: HashSet<String> = peer_keys(&peers);
-        let peers = without_retired_planes(merge_peers(peers, &bundle_peers));
+        // CIRISEdge#971 (d) — the bundle seats' revocation round starts once a
+        // seat holds our route (`BundlePull::note_attributed`); their other
+        // planes are subject Pulls.
+        let peers = without_retired_planes(peers);
         note_initiator_peers(config.metrics.as_ref(), host_peers, &bundle_peers, 0);
-        if peers.is_empty() {
+        if peers.is_empty() && bundle_peers.is_empty() {
             // CIRISEdge#971 — a node with nobody to round with is silent
             // about it otherwise: from v43.2.0 to v44.1.2 every unclaimed
             // device was this node, and nothing said so.
@@ -1550,8 +1719,10 @@ impl ReplicationRuntime {
             tracing::info!(
                 serve_nodes = bundle_peers.len() / BUNDLE_ROUND_PLANES.len(),
                 planes = ?BUNDLE_ROUND_PLANES,
-                "replication rounds with the bundle's seated serve nodes on the bootstrap \
-                 planes, consent or not (CIRISEdge#881)"
+                pull_planes = ?BUNDLE_PULL_PLANES,
+                "the bundle's seated serve nodes are asked by subject Pull, consent or not; \
+                 their revocation round starts once a seat holds this node's route \
+                 (CIRISEdge#881, CIRISEdge#971)"
             );
         }
         let cohort_snapshot: Vec<String> = peers.iter().map(|p| p.peer_key_id.clone()).collect();
@@ -1741,14 +1912,19 @@ impl ReplicationRuntime {
             registry: Arc::clone(&registry),
             bridge: Arc::clone(&bridge),
             applier: Arc::clone(&shared_applier),
+            scheduler_handle: scheduler_handle.clone(),
+            current_initiators: Arc::clone(&current_initiators),
+            metrics: config.metrics.clone(),
             proactive_publish,
             local: config.local_key_id.clone(),
             round_timeout: config.scheduler.round_timeout,
             seats: std::sync::Mutex::new(peer_keys(&bundle_peers).into_iter().collect()),
             host: std::sync::Mutex::new(host_keys),
+            attributed: std::sync::Mutex::new(HashSet::new()),
             kick: tokio::sync::Notify::new(),
             pulls: std::sync::atomic::AtomicU64::new(0),
         });
+        bundle_pull.publish_targets();
         spawn_bundle_pull(Arc::clone(&bundle_pull), &cancel_rx);
         // CIRISEdge#370/#636 — see [`spawn_scheduler_task`] for the event sink.
         let scheduler_task = spawn_scheduler_task(scheduler, &scheduler_handle, cancel_rx, &config);
@@ -2212,8 +2388,9 @@ impl ReplicationRuntime {
             &bundle,
             distinct_peers(&homed),
         );
-        // CIRISEdge#881 — the bundle's bootstrap peers ride every peer set.
-        let desired = merge_peers(desired, &bundle);
+        // CIRISEdge#881 / #971 (d) — the bundle seats that hold our route keep
+        // their revocation round across every peer set.
+        let desired = merge_peers(desired, &self.bundle_pull.round_peers());
         let desired = merge_peers(desired, &homed);
         let desired_set: HashSet<(String, EnvelopeKind)> = desired
             .iter()
@@ -2381,7 +2558,13 @@ impl ReplicationRuntime {
     /// CIRISEdge#971 (d) — run one bundle-seat Pull cycle now (the host
     /// kick's effect, without its spacing).
     pub async fn bundle_pull_now(&self) {
-        self.bundle_pull.cycle().await;
+        let _ = self.bundle_pull.cycle(CycleCause::Timer).await;
+    }
+
+    /// CIRISEdge#971 (d) — a host kick's cycle, now: uncharged legs only.
+    #[doc(hidden)]
+    pub async fn bundle_pull_kick_now_for_test(&self) {
+        let _ = self.bundle_pull.cycle(CycleCause::Kick).await;
     }
 
     /// CIRISEdge#971 test seam — treat `seat` as a bundle serve node this
@@ -2411,9 +2594,6 @@ impl ReplicationRuntime {
             peers.extend(added.iter().cloned());
             self.bundle_pull
                 .set_seats(peer_keys(&peers).into_iter().collect());
-        }
-        for p in added {
-            self.register_initiator_peer(p.peer_key_id, p.kind).await?;
         }
         self.bundle_pull.kick.notify_one();
         Ok(())
@@ -2676,10 +2856,10 @@ mod tests {
         assert_eq!(skipped, vec![("seat-a".to_owned(), BundleSkip::IsSelf)]);
     }
 
-    /// (4-i) **A record that lands after start.** The serve node joins the
-    /// peer set at the next `set_peers`, on all five bootstrap planes, and its
-    /// coordinators start. Mutation: drop the re-check from `set_peers`, and it
-    /// never joins.
+    /// (4-i) **A record that lands after start.** The serve node joins at the
+    /// next `set_peers`: a bundle Pull target from then on, its revocation
+    /// round held until it holds our route (never, over a no-op transport).
+    /// Mutation: drop the re-check from `set_peers`, and it never joins.
     #[tokio::test]
     async fn a_serve_node_recorded_after_start_joins_at_the_next_set_peers_971() {
         use ciris_persist::federation::types::identity_type;
@@ -2711,11 +2891,12 @@ mod tests {
             BUNDLE_ROUND_PLANES.len()
         );
         assert!(skipped.is_empty(), "held now: {skipped:?}");
+        assert_eq!(rt.bundle_pull.targets(), vec!["seat-late".to_owned()]);
         let active = rt.current_initiators.lock().await.clone();
         for kind in BUNDLE_ROUND_PLANES {
             assert!(
-                active.contains(&("seat-late".to_owned(), kind)),
-                "{kind:?} rounds with the late serve node"
+                !active.contains(&("seat-late".to_owned(), kind)),
+                "{kind:?}: no round before the seat holds our route"
             );
         }
         rt.shutdown().await;
@@ -2785,6 +2966,33 @@ mod tests {
             "{per_hour}/h"
         );
         assert!(BUNDLE_PULL_MIN_SPACING.as_secs() >= B::IDENTIFIER_LOOKUP_WINDOW_SECS / 2);
+    }
+
+    /// (B) **Per-device jitter.** The timer cycle is drawn from half to one
+    /// and a half of [`BUNDLE_PULL_INTERVAL`], so a fleet re-linked in one
+    /// second by a seat restart spreads its second cycles over the interval.
+    /// Mutation: return the interval unjittered, and the spread is zero.
+    #[test]
+    fn devices_linked_together_spread_their_second_cycle_971() {
+        let draws: Vec<std::time::Duration> = (0..256).map(|_| bundle_pull_delay()).collect();
+        let lo = BUNDLE_PULL_INTERVAL / 2;
+        let hi = BUNDLE_PULL_INTERVAL * 3 / 2;
+        assert!(draws.iter().all(|d| *d >= lo && *d <= hi), "in [I/2, 3I/2]");
+        let min = draws.iter().min().copied().unwrap_or_default();
+        let max = draws.iter().max().copied().unwrap_or_default();
+        assert!(
+            max - min >= BUNDLE_PULL_INTERVAL / 2,
+            "256 devices' second cycles span at least half an interval: {min:?}..{max:?}"
+        );
+        // No tenth of the interval holds more than a quarter of the fleet.
+        let bucket = BUNDLE_PULL_INTERVAL / 10;
+        let mut counts = std::collections::HashMap::new();
+        for d in &draws {
+            *counts
+                .entry((*d - lo).as_millis() / bucket.as_millis())
+                .or_insert(0u32) += 1;
+        }
+        assert!(counts.values().all(|c| *c <= 64), "{counts:?}");
     }
 
     /// (e) **The v43.2 leak guard, through `start` itself.** A DEFAULT-config

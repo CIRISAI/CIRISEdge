@@ -2761,6 +2761,12 @@ pub struct FederationDirectoryReplicationBridge {
     /// Bounded and held apart from `missing_signers`, so repair traffic cannot
     /// evict it.
     requested_signers: Mutex<std::collections::BTreeSet<String>>,
+    /// CIRISEdge#971 (d) — the bundle seats this node is asked to reach with
+    /// no consent relationship ([`Self::set_bundle_seats`]). Signer recovery
+    /// never names a third party to one of them (CC 5.4.6: no per-resolution
+    /// directory query to a seat): it asks such a seat only for a signer of a
+    /// row that seat itself delivered, or for the seat's own key.
+    bundle_seats: Mutex<HashSet<String>>,
     /// Source accounting for `missing_signers`, maintained incrementally.
     ///
     /// FOURTH appearance of the O(cap)-per-rejection class: this map rebuilt a
@@ -3052,6 +3058,7 @@ impl FederationDirectoryReplicationBridge {
             recognised_seats: None,
             missing_signers: Mutex::new(std::collections::BTreeMap::new()),
             requested_signers: Mutex::new(std::collections::BTreeSet::new()),
+            bundle_seats: Mutex::default(),
             missing_signer_sources: Mutex::new(crate::rate_limit::SourceLedger::new()),
             released_asks: Mutex::default(),
             sweep_cursors: Mutex::new(SweepCursors::default()),
@@ -4460,6 +4467,13 @@ impl ReplicationDirectory for FederationDirectoryReplicationBridge {
     }
 
     fn take_missing_signer_for(&self, peer_key_id: &str) -> Option<String> {
+        if self
+            .bundle_seats
+            .lock()
+            .is_ok_and(|seats| seats.contains(peer_key_id))
+        {
+            return self.take_missing_signer_for_bundle_seat(peer_key_id);
+        }
         // CIRISEdge#904 — a name a person is waiting on goes first, to
         // whichever peer's round comes next; it also leaves the repair queue
         // if it was there, so it is not asked twice.
@@ -12070,6 +12084,38 @@ impl FederationDirectoryReplicationBridge {
             .unwrap_or(0)
     }
 
+    /// CIRISEdge#971 (d) — the bundle seats this node reaches with no consent
+    /// relationship. Signer recovery toward them is limited to names the seat
+    /// itself routed (see the `bundle_seats` field). Replaces the set.
+    pub fn set_bundle_seats(&self, seats: impl IntoIterator<Item = String>) {
+        if let Ok(mut held) = self.bundle_seats.lock() {
+            *held = seats.into_iter().collect();
+        }
+    }
+
+    /// CIRISEdge#971 (d) — signer recovery toward a no-consent bundle seat:
+    /// only a name that seat delivered a row for (asking it reveals nothing
+    /// the seat did not hand us), or the seat's own key. A name a person is
+    /// waiting on, or an unrouted repair name, stays queued for a consent
+    /// peer's round: naming it here would tell the seat who this node is
+    /// resolving (CC 5.4.6).
+    fn take_missing_signer_for_bundle_seat(&self, seat: &str) -> Option<String> {
+        let mut pending = self.missing_signers.lock().ok()?;
+        let pick = pending
+            .iter()
+            .find(|(name, src)| name.as_str() == seat || src.as_deref() == Some(seat))
+            .map(|(name, _)| name.clone())?;
+        if let Some(src) = pending.remove(&pick) {
+            if let Ok(mut sources) = self.missing_signer_sources.lock() {
+                sources.forget(src.as_deref());
+            }
+        }
+        if let Ok(mut requested) = self.requested_signers.lock() {
+            requested.remove(&pick);
+        }
+        Some(pick)
+    }
+
     /// CIRISEdge#971 (d) — the single live owner of `node`, if it has one
     /// (the #523 memo; an unresolved answer is `None`).
     pub(crate) async fn owner_of_node(&self, node: &str) -> Option<String> {
@@ -18600,6 +18646,62 @@ pub(crate) mod tests {
             asked += 1;
         }
         assert_eq!(asked, REQUESTED_SIGNER_CAP + 1, "none is dropped");
+    }
+
+    /// CIRISEdge#971 (d) — signer recovery never names a third party to a
+    /// no-consent bundle seat. With the bundle path on by default, the seat's
+    /// scheduled revocation round would otherwise carry, as its recovery Pull,
+    /// the key a person pasted (#904) or any unrouted repair name: a member's
+    /// key id handed to a seat with no consent relationship, one per round
+    /// (CC 5.4.6: no per-resolution directory query).
+    ///
+    /// The seat gets only a name it routed itself (it delivered the row) or
+    /// its own key; everything else stays queued and goes to a consent peer.
+    /// Mutation: drop the `bundle_seats` branch in `take_missing_signer_for`
+    /// and the first assertion fails (the seat is handed `asked-member`).
+    #[tokio::test]
+    async fn a_bundle_seat_is_never_asked_for_a_third_partys_key_971() {
+        let (_backend, bridge) = test_fixtures::make_bridge(&[]);
+        bridge.set_bundle_seats(["seat".to_owned()]);
+        bridge.request_signer(EnvelopeKind::Key, "asked-member");
+        bridge.note_missing_signer(EnvelopeKind::Attestation, "unrouted-member", None);
+        bridge.note_missing_signer(
+            EnvelopeKind::Attestation,
+            "routed-by-friend",
+            Some("friend"),
+        );
+        bridge.note_missing_signer(EnvelopeKind::Revocation, "routed-by-seat", Some("seat"));
+
+        assert_eq!(
+            bridge.take_missing_signer_for("seat").as_deref(),
+            Some("routed-by-seat"),
+            "the seat is asked only for the signer of a row it delivered"
+        );
+        assert_eq!(
+            bridge.take_missing_signer_for("seat"),
+            None,
+            "nothing else is named to the seat: not the asked key, not an unrouted or \
+             another peer's name"
+        );
+        // A consent peer still gets them, the asked one first.
+        assert_eq!(
+            bridge.take_missing_signer_for("friend").as_deref(),
+            Some("asked-member")
+        );
+        let mut rest = Vec::new();
+        while let Some(n) = bridge.take_missing_signer_for("friend") {
+            rest.push(n);
+        }
+        rest.sort();
+        assert_eq!(rest, ["routed-by-friend", "unrouted-member"]);
+
+        // The host names the seat (a consent peer now): the filter lifts.
+        bridge.set_bundle_seats(Vec::<String>::new());
+        bridge.request_signer(EnvelopeKind::Key, "asked-later");
+        assert_eq!(
+            bridge.take_missing_signer_for("seat").as_deref(),
+            Some("asked-later")
+        );
     }
 
     /// CIRISEdge#552 — a third-party signer IS queued (a conferred server will
