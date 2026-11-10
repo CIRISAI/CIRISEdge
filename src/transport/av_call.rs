@@ -3219,7 +3219,7 @@ async fn send_bindings_on(
             let legs = publisher.dispatcher_mut().subscriber_ids();
             let a = Shared::lock(&shared.alm);
             legs.into_iter()
-                .filter(|l| !a.takes_binding_v2(l))
+                .filter(|l| !a.sends_binding_v2_to(l))
                 .collect::<Vec<_>>()
         };
         publisher
@@ -4107,7 +4107,7 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
                         .then(|| a.caps_frame(shared.transport.av_datagrams_enabled())),
                     first && a.takes_timed(peer),
                     first && a.takes_datagrams(peer) && shared.transport.av_datagrams_enabled(),
-                    first && a.takes_binding_v2(peer),
+                    first && a.sends_binding_v2_to(peer),
                 )
             }
             Ok(WireFrame::Control(cf)) => (a.on_control(peer, cf, rtt), None, false, false, false),
@@ -4558,7 +4558,7 @@ async fn legs_without_binding_v2(shared: &Arc<Shared>) -> Vec<String> {
         .subscriber_ids();
     let a = Shared::lock(&shared.alm);
     legs.into_iter()
-        .filter(|l| !a.takes_binding_v2(l))
+        .filter(|l| !a.sends_binding_v2_to(l))
         .collect()
 }
 
@@ -4691,9 +4691,14 @@ pub const FRAMING_HOLD: Duration = REORDER_WINDOW_MAX;
 
 /// 45.1 (CC rc18) — what this receiver knows of `(stream, epoch)`'s framing:
 /// its v2 binding's when installed. With only v1 held it is unframed only
-/// when no v2 can be coming: this node does not advertise `CAP_BINDING_V2`
-/// (so none is sent to it), or the publisher is a peer whose `CAPS` lack it
-/// (an older build that signs none). Otherwise the chunk waits.
+/// when no v2 can be coming, decided from facts this node authenticates
+/// itself (CC's condition): its own capability (it does not advertise
+/// `CAP_BINDING_V2`, so none is sent to it), or `CAPS` that arrived on this
+/// node's own link whose far end is the publisher, link-attributed under E1
+/// (`alm.caps` is keyed by the link's peer, never by a relay's word), and
+/// lack the bit. Otherwise the chunk waits. A drop here is the receiver's
+/// alone: counted, never sent to the publisher, never a reason to evict the
+/// stream (its binding and audio stand).
 fn framing_state_of(
     shared: &Shared,
     stream: StreamId,

@@ -1656,6 +1656,87 @@ async fn framed_video_through_a_relay_arrives_whole_or_counted() {
     );
 }
 
+/// **A mixed call** (45.1, CC's run-green witness for the framing hold): C
+/// behaves as v44 (no `CAPS` bit 5, v1 bindings only) and reaches B only
+/// through the relay A, so B never hears C's own `CAPS`. B plays C's audio;
+/// C's video is held for a v2 binding that never comes, then dropped and
+/// counted `av_frame_framing_unknown`, never parsed unframed. Nothing is
+/// refused (no binding refusal at B) and nothing is evicted: C's audio keeps
+/// playing after the drops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_v44_publisher_behind_a_relay_plays_audio_and_its_video_is_held_then_dropped() {
+    use ciris_edge::transport::realtime_av::CODEC_OPAQUE;
+    use ciris_edge::transport::realtime_av_alm::controller::wire::CAP_BINDING_V2;
+    let _call = one_call().await;
+    let tag = "alm2-mixed";
+    let (nodes, groups, _tmp) = topo(tag, 3, 3, &[(0, 1), (0, 2)], None).await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    c.transport.set_av_caps_withheld_for_test(CAP_BINDING_V2);
+    let ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
+    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    wait_legs(&ca, 2).await;
+    wait_legs(&cb, 1).await;
+    wait_legs(&cc, 1).await;
+    assert_eq!(cb.legs(), vec![a.key.key_id.clone()], "B reaches only A");
+    let mut rx = cb.frames().expect("B's frames");
+    let mut audio = 0usize;
+    let mut video = 0usize;
+    for seq in 0..400u64 {
+        cc.publish(Frame::opaque(body("c-audio", seq)))
+            .await
+            .expect("audio");
+        let _ = cc
+            .publish(Frame {
+                codec_id: CODEC_AV1_SVC,
+                layer: ChunkLayer::BASE,
+                bytes: body("c-video", seq),
+            })
+            .await;
+        while let Ok(f) = rx.try_recv() {
+            if f.publisher == c.key.key_id {
+                if f.codec_id == CODEC_OPAQUE {
+                    audio += 1;
+                } else {
+                    video += 1;
+                }
+            }
+        }
+        if audio >= 50 && av(&b.metrics, "av_frame_framing_unknown") >= 20 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(audio >= 50, "C's audio plays at B: {audio}");
+    assert_eq!(video, 0, "C's video is never handed out unframed");
+    let dropped = av(&b.metrics, "av_frame_framing_unknown");
+    assert!(dropped >= 20, "held, then dropped and counted: {dropped}");
+    assert_eq!(
+        cb.chunk_auth_counts().bindings_refused,
+        0,
+        "nothing refused: C's v1 binding stands"
+    );
+    // Not evicted: C's audio still plays after the drops.
+    let before = audio;
+    for seq in 1_000..1_040u64 {
+        cc.publish(Frame::opaque(body("c-audio", seq)))
+            .await
+            .expect("audio");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let more = wait_until(Duration::from_secs(10), || {
+        while let Ok(f) = rx.try_recv() {
+            if f.publisher == c.key.key_id && f.codec_id == CODEC_OPAQUE {
+                audio += 1;
+            }
+        }
+        let ok = audio >= before + 30;
+        async move { ok }
+    })
+    .await;
+    assert!(more, "C's stream stands at B after the drops");
+}
+
 /// **Per-leg stats** (45.1): every leg a call reports names what carries it
 /// and its MDU, so a gate can tell a punched UDP leg from a TCP one from a
 /// relayed one. On loopback TCP every leg is `Interface`, with a link MDU,
