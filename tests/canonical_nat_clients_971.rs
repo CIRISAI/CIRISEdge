@@ -1215,6 +1215,8 @@ async fn bundle_mesh(tag: u8, k: usize, bundle: bool) -> BundleMesh {
         false,
     )
     .await;
+    // The seat side of the filter's witness: every subject the device Pulls.
+    rt_seat.bridge().record_pull_subjects_for_test();
     wait_for_own_route(&seat, Duration::from_secs(150)).await;
     let (t_dev, _) = build_reticulum_with_retry(|| async {
         let mut cfg =
@@ -1251,6 +1253,32 @@ async fn bundle_mesh(tag: u8, k: usize, bundle: bool) -> BundleMesh {
         rt_device,
         _tmp: tmp,
     }
+}
+
+/// CIRISEdge#971 — the seat-side property: every subject the device has
+/// Pulled from the seat is one `allowed` names (the device, the seat, the
+/// device's owner, or a name the seat itself delivered). Fails naming the
+/// leaked subject.
+fn assert_seat_was_asked_only_about(m: &BundleMesh, allowed: &[&str], stage: &str) {
+    let seen = m
+        .rt_seat
+        .bridge()
+        .pull_subjects_from_for_test(&m.device.key.key_id);
+    for (kind, subject) in &seen {
+        assert!(
+            allowed.contains(&subject.as_str()),
+            "{stage}: the device named {subject} to the seat in a {kind:?} Pull; allowed \
+             only {allowed:?}"
+        );
+    }
+}
+
+fn seat_was_asked_about(m: &BundleMesh, subject: &str) -> bool {
+    m.rt_seat
+        .bridge()
+        .pull_subjects_from_for_test(&m.device.key.key_id)
+        .iter()
+        .any(|(_, s)| s == subject)
 }
 
 fn seat_bytes(m: &BundleMesh) -> usize {
@@ -1364,8 +1392,11 @@ async fn a_device_reaches_the_seat_and_its_owner_by_pull_alone_971() {
         !m.seat.holds_route_of(&m.device.key.key_id).await,
         "bare: no route of the device at the seat"
     );
+    let (dev, seat_id) = (m.device.key.key_id.clone(), m.seat.key.key_id.clone());
+    assert_seat_was_asked_only_about(&m, &[&dev, &seat_id], "bare");
     // Stage 2, rooted.
     rooted(&m).await;
+    assert_seat_was_asked_only_about(&m, &[&dev, &seat_id], "rooted");
     assert!(
         m.seat
             .dir
@@ -1466,6 +1497,7 @@ async fn a_device_reaches_the_seat_and_its_owner_by_pull_alone_971() {
         .await,
         "the owner Pull delivers a second owned node's occurrence"
     );
+    assert_seat_was_asked_only_about(&m, &[&dev, &seat_id, &owner.key_id], "claimed");
     assert_eq!(
         m.rt_seat.bridge().offers_built_on_bundle_planes() - built0,
         0,
@@ -1732,16 +1764,17 @@ async fn the_seats_round_starts_once_it_holds_our_key_and_route_971() {
     );
 }
 
-/// (d)-8 **The seat's round never carries a member's name.** A key a person
-/// is waiting on (#904) and an unrouted repair name are queued on the device;
-/// its revocation round toward the attributed seat runs every 3 s, and its
-/// recovery Pull (the only way a name leaves the queue toward a peer,
-/// `send_recovery_pull`) takes neither: both are still queued after ten
-/// rounds, so no Pull frame toward the seat named them. Mutation: drop the
-/// no-consent branch in `take_missing_signer_for`, and both leave the queue
-/// within the first two rounds.
+/// (d)-8 **The seat is never asked about a member, read at the seat.** A key
+/// a person is waiting on (#904) and an unrouted repair name sit queued on
+/// the device while its revocation round toward the attributed seat runs
+/// every 3 s. The seat records the subject of every Pull it answers; it never
+/// sees either name. Transition 1: the host names the seat (a consent peer
+/// now) and the seat's rounds take both. Transition 2: the host drops it
+/// while it stays a bundle seat; two new names stay unasked. Mutation: make
+/// `names_only_required_subjects` return true, and stage A fails naming the
+/// leaked subject.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_seats_round_never_names_a_member_971() {
+async fn the_seat_is_never_asked_about_a_member_971() {
     use ciris_edge::replication::ReplicationDirectory as _;
     init_tracing();
     let m = bundle_mesh(20, 4, true).await;
@@ -1760,20 +1793,45 @@ async fn the_seats_round_never_names_a_member_971() {
         .await,
         "attributed: the seat's revocation round runs"
     );
+    let (dev, seat_id) = (m.device.key.key_id.clone(), m.seat.key.key_id.clone());
     let bridge = m.rt_device.bridge();
-    bridge.request_signer(EnvelopeKind::Key, "ciris-client-971d-member-asked");
-    bridge.note_missing_signer(
-        EnvelopeKind::Attestation,
+    let (asked, unrouted) = (
+        "ciris-client-971d-member-asked",
         "ciris-client-971d-member-unrouted",
-        None,
     );
+    bridge.request_signer(EnvelopeKind::Key, asked);
+    bridge.note_missing_signer(EnvelopeKind::Attestation, unrouted, None);
+    // Stage A: no consent, ten rounds.
     let outcomes0 = m.device.all_outcomes();
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_ne!(m.device.all_outcomes(), outcomes0, "rounds ran meanwhile");
-    for name in [
-        "ciris-client-971d-member-asked",
-        "ciris-client-971d-member-unrouted",
-    ] {
-        assert!(bridge.signer_queued(name), "{name} is still queued");
+    assert_seat_was_asked_only_about(&m, &[&dev, &seat_id], "no consent");
+    // Transition 1: the host names the seat; its rounds may take both.
+    m.rt_device
+        .set_peers(peers_for(&[seat_id.as_str()]))
+        .await
+        .expect("the host names the seat");
+    assert!(
+        wait_until(Duration::from_secs(60), || async {
+            seat_was_asked_about(&m, asked) && seat_was_asked_about(&m, unrouted)
+        })
+        .await,
+        "a consent peer's rounds take both names"
+    );
+    // Transition 2: the host drops it; it is still a bundle seat.
+    m.rt_device.set_peers(Vec::new()).await.expect("drop it");
+    let (asked2, unrouted2) = (
+        "ciris-client-971d-member-asked-2",
+        "ciris-client-971d-member-unrouted-2",
+    );
+    bridge.request_signer(EnvelopeKind::Key, asked2);
+    bridge.note_missing_signer(EnvelopeKind::Attestation, unrouted2, None);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    for name in [asked2, unrouted2] {
+        assert!(
+            !seat_was_asked_about(&m, name),
+            "dropped as a consent peer, the seat is not asked about {name}"
+        );
+        assert!(bridge.signer_queued(name), "{name} stays queued");
     }
 }

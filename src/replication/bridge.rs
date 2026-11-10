@@ -2525,6 +2525,11 @@ pub struct FederationDirectoryReplicationBridge {
     /// holds no per-peer state for it; a witness reads its delta over a run
     /// in which the device is the seat's only peer. `Relaxed`.
     offers_built: std::sync::atomic::AtomicU64,
+    /// CIRISEdge#971 — test-only record of every subject Pull answered here,
+    /// as `(requester, kind, subject)`: unset (and never read) unless a test
+    /// calls [`Self::record_pull_subjects_for_test`], so production holds
+    /// nothing.
+    pull_subject_log: std::sync::OnceLock<Mutex<Vec<(String, EnvelopeKind, String)>>>,
     /// CIRISEdge#817 — how many times `rooted_with` actually walked the trust
     /// root (its memo missed): the per-Deliver memo's witness. `Relaxed`.
     rooted_walks: std::sync::atomic::AtomicUsize,
@@ -3014,6 +3019,7 @@ impl FederationDirectoryReplicationBridge {
             consent_set_reads: std::sync::atomic::AtomicUsize::new(0),
             send_set_invalidations: std::sync::atomic::AtomicUsize::new(0),
             offers_built: std::sync::atomic::AtomicU64::new(0),
+            pull_subject_log: std::sync::OnceLock::new(),
             rooted_walks: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_probe: ReadProbe::default(),
@@ -4910,6 +4916,15 @@ impl ReplicationDirectory for FederationDirectoryReplicationBridge {
         peer_key_id: Option<&str>,
     ) -> crate::replication::summary::SubjectPullAnswer {
         use crate::replication::summary::SubjectPullAnswer;
+        if let Some(log) = self.pull_subject_log.get() {
+            if let Ok(mut log) = log.lock() {
+                log.push((
+                    peer_key_id.unwrap_or("-").to_owned(),
+                    kind,
+                    subject_key_id.to_owned(),
+                ));
+            }
+        }
         // Authorize BEFORE resolving. The subject and own-record arms need no
         // tier at all, and an unattributed requester needs nothing but a
         // refusal — so neither may reach the trust-graph walk. `CachedServeTier`
@@ -12101,6 +12116,29 @@ impl FederationDirectoryReplicationBridge {
         self.offers_built.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// CIRISEdge#971 test seam — from now on, record the subject of every
+    /// subject Pull this node answers (the session's `on_pull` and a recovery
+    /// round's Pull both land in `subject_pull_answer`).
+    #[doc(hidden)]
+    pub fn record_pull_subjects_for_test(&self) {
+        let _ = self.pull_subject_log.set(Mutex::new(Vec::new()));
+    }
+
+    /// CIRISEdge#971 test seam — the subjects `requester` has Pulled from
+    /// this node since [`Self::record_pull_subjects_for_test`], in order.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pull_subjects_from_for_test(&self, requester: &str) -> Vec<(EnvelopeKind, String)> {
+        self.pull_subject_log
+            .get()
+            .and_then(|l| l.lock().ok().map(|l| l.clone()))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(r, _, _)| r == requester)
+            .map(|(_, k, s)| (k, s))
+            .collect()
+    }
+
     /// CIRISEdge#971 — the bundle's serve nodes this node holds (its
     /// `start` and every re-check). With [`Self::set_consent_peers`] it
     /// decides [`Self::is_no_consent_seat`]. Replaces the set.
@@ -18835,6 +18873,67 @@ pub(crate) mod tests {
         assert_eq!(
             bridge.take_missing_signer_for("friend").as_deref(),
             Some("asked-later")
+        );
+    }
+
+    /// CIRISEdge#971 — `routed_by` is the authenticated peer that delivered
+    /// the row, never anything the row says. A recovery name's source is the
+    /// `source_peer` the coordinator hands its session (`Some(peer_key_id)`,
+    /// coordinator.rs, the peer the frame was routed to by its transport
+    /// attribution, replication/mod.rs `routing_source`). The session passes
+    /// it to `note_missing_signer` (session.rs, transient refusal), and the
+    /// bridge's park records it (`park_on_absent_key`). The row is read only
+    /// for its signer (`missing_signer_of`). So a row from peer P that names
+    /// the seat in every field it has is queued under P, and the seat may not
+    /// be asked for its signer. The one field that can name the seat is the
+    /// signer itself, and a seat may always be asked for its own key.
+    /// Mutation: take `routed_by` from the row (a `source`/`delivered_by`
+    /// field), and the seat is handed the member's name.
+    #[tokio::test]
+    async fn a_row_cannot_route_its_signer_to_a_seat_971() {
+        use crate::replication::session::{Session, SessionRole};
+        struct TransientRefuser;
+        #[async_trait::async_trait]
+        impl crate::replication::summary::StateApplier for TransientRefuser {
+            async fn apply_envelope(
+                &self,
+                _k: EnvelopeKind,
+                _b: &[u8],
+                _p: Option<&str>,
+            ) -> crate::replication::summary::ApplyOutcome {
+                crate::replication::summary::ApplyOutcome::refused("signer not registered")
+            }
+        }
+        let (_backend, bridge) = test_fixtures::make_bridge(&[]);
+        bridge.set_bundle_seats(["seat".to_owned()]);
+        let bridge: Arc<dyn ReplicationDirectory> = Arc::new(bridge);
+        let provider =
+            crate::replication::directory::DirectoryStateAdapter::new(Arc::clone(&bridge))
+                .with_peer("peer-p");
+        // Every field a forger could think of names the seat; the signer is a
+        // member the seat has no business being asked about.
+        let row = br#"{"attesting_key_id":"member-m","source":"seat","source_peer":"seat",
+            "delivered_by":"seat","relayed_by":"seat","peer":"seat"}"#
+            .to_vec();
+        let deliver = crate::replication::protocol::ReplicationMessage::Deliver(
+            crate::replication::protocol::DeliverMessage {
+                kind: EnvelopeKind::Attestation,
+                envelopes: vec![row],
+            },
+        );
+        let mut responder = Session::new(SessionRole::Responder, EnvelopeKind::Attestation);
+        let _ = responder
+            .on_message(deliver, &provider, &TransientRefuser, Some("peer-p"))
+            .await;
+        assert_eq!(
+            bridge.take_missing_signer_for("seat"),
+            None,
+            "a row's own fields never make the seat its source"
+        );
+        assert_eq!(
+            bridge.take_missing_signer_for("peer-p").as_deref(),
+            Some("member-m"),
+            "the name is queued under the peer that delivered it"
         );
     }
 

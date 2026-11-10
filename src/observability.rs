@@ -2002,6 +2002,9 @@ pub const BUNDLE_PULL_CYCLE_KICK: &str = "cycle_kick";
 /// CIRISEdge#971 (d) — a bundle-seat Pull cycle a local write on a Pull plane
 /// ran: the self-subject offering Pull on that plane only.
 pub const BUNDLE_PULL_CYCLE_WRITE: &str = "cycle_write";
+/// CIRISEdge#971 (d) — first contact ran out of quick tries with a seat that
+/// does not yet hold our key and route; the ordinary timer asks from then on.
+pub const BUNDLE_PULL_FIRST_CONTACT_GAVE_UP: &str = "first_contact_gave_up";
 /// CIRISEdge#971 (d) — a Pull of this node's own rows (uncharged at the seat).
 pub const BUNDLE_PULL_SELF: &str = "pull_self";
 /// CIRISEdge#971 (d) — a Pull of the seat's own rows (uncharged at the seat).
@@ -2028,6 +2031,7 @@ pub const BUNDLE_PULL_LABELS: &[&str] = &[
     BUNDLE_PULL_CYCLE_TIMER,
     BUNDLE_PULL_CYCLE_KICK,
     BUNDLE_PULL_CYCLE_WRITE,
+    BUNDLE_PULL_FIRST_CONTACT_GAVE_UP,
     BUNDLE_PULL_SELF,
     BUNDLE_PULL_SEAT,
     BUNDLE_PULL_OWNER,

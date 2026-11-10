@@ -1536,16 +1536,45 @@ impl BundlePull {
 /// tick carries no jitter to reuse (scheduler.rs); this is the shape of its
 /// one draw, `redial_delay` after a failed dial.
 fn bundle_pull_delay() -> std::time::Duration {
-    use rand::Rng as _;
-    let ms = u64::try_from(BUNDLE_PULL_INTERVAL.as_millis()).unwrap_or(u64::MAX / 2);
-    std::time::Duration::from_millis(
-        rand::thread_rng().gen_range(ms / 2..=ms.saturating_mul(3) / 2),
-    )
+    jittered(BUNDLE_PULL_INTERVAL, &mut rand::thread_rng())
+}
+
+/// CIRISEdge#971 (d) — the next first-contact retry:
+/// [`BUNDLE_PULL_MIN_SPACING`] drawn the same way, so a fleet that a seat
+/// restart re-links in one second does not retry in step for three minutes.
+fn first_contact_delay() -> std::time::Duration {
+    jittered(BUNDLE_PULL_MIN_SPACING, &mut rand::thread_rng())
+}
+
+/// `base` drawn uniformly from half to one and a half of itself.
+fn jittered(base: std::time::Duration, rng: &mut impl rand::Rng) -> std::time::Duration {
+    let ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX / 2);
+    std::time::Duration::from_millis(rng.gen_range(ms / 2..=ms.saturating_mul(3) / 2))
+}
+
+/// CIRISEdge#971 (d) — one WARN per process when first contact gives up.
+static FIRST_CONTACT_GAVE_UP_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// CIRISEdge#971 (d) — first contact ran out of quick tries with a seat that
+/// still does not hold our key and route: from here the ordinary jittered
+/// timer asks, counted, and one WARN per process says so.
+fn note_first_contact_gave_up(pull: &BundlePull) {
+    pull.note(crate::observability::BUNDLE_PULL_FIRST_CONTACT_GAVE_UP);
+    if !FIRST_CONTACT_GAVE_UP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            tries = BUNDLE_FIRST_CONTACT_TRIES,
+            "a bundle seat does not yet hold this node's key and route after the quick \
+             first-contact tries; it is asked on the ordinary 5-15 min timer from now on, \
+             and its revocation round waits until it does (tracked: CIRISEdge#971)"
+        );
+    }
 }
 
 /// CIRISEdge#971 (d) — run [`BundlePull`]'s cycles. First contact at once and
-/// then every [`BUNDLE_PULL_MIN_SPACING`] until every seat holds our key and
-/// route (at most [`BUNDLE_FIRST_CONTACT_TRIES`]); then a jittered timer. A
+/// then every [`first_contact_delay`] (30 s, jittered) until every seat holds
+/// our key and route, at most [`BUNDLE_FIRST_CONTACT_TRIES`]; then the
+/// jittered timer ([`note_first_contact_gave_up`] if the tries ran out). A
 /// kick runs no sooner than [`BUNDLE_PULL_MIN_SPACING`] after the last cycle;
 /// kicks that land meanwhile merge into one cycle.
 fn spawn_bundle_pull(pull: Arc<BundlePull>, cancel_rx: &watch::Receiver<bool>) {
@@ -1594,13 +1623,16 @@ fn spawn_bundle_pull(pull: Arc<BundlePull>, cancel_rx: &watch::Receiver<bool>) {
             let all_attributed = pull.cycle(&cause).await;
             if matches!(cause, CycleCause::FirstContact | CycleCause::Timer) {
                 tries = tries.saturating_add(1);
-                if !settled && (all_attributed || tries >= BUNDLE_FIRST_CONTACT_TRIES) {
+                if !settled && all_attributed {
                     settled = true;
+                } else if !settled && tries >= BUNDLE_FIRST_CONTACT_TRIES {
+                    settled = true;
+                    note_first_contact_gave_up(&pull);
                 }
                 next = if settled {
                     now + bundle_pull_delay()
                 } else {
-                    now + BUNDLE_PULL_MIN_SPACING
+                    now + first_contact_delay()
                 };
             }
         }
@@ -3130,31 +3162,57 @@ mod tests {
         assert!(BUNDLE_PULL_MIN_SPACING.as_secs() >= B::IDENTIFIER_LOOKUP_WINDOW_SECS / 2);
     }
 
-    /// (B) **Per-device jitter.** The timer cycle is drawn from half to one
-    /// and a half of [`BUNDLE_PULL_INTERVAL`], so a fleet re-linked in one
-    /// second by a seat restart spreads its second cycles over the interval.
-    /// Mutation: return the interval unjittered, and the spread is zero.
+    /// (B) **Per-device jitter, retries included.** 256 devices re-linked in
+    /// the same instant by a seat restart, each with its own seeded draw (one
+    /// process, no mesh): every first-contact retry and the first timer cycle
+    /// fall inside half to one and a half of their base, and at each step the
+    /// fleet is spread, not in step. Mutation: return either base unjittered,
+    /// and that step's spread is zero.
     #[test]
-    fn devices_linked_together_spread_their_second_cycle_971() {
-        let draws: Vec<std::time::Duration> = (0..256).map(|_| bundle_pull_delay()).collect();
-        let lo = BUNDLE_PULL_INTERVAL / 2;
-        let hi = BUNDLE_PULL_INTERVAL * 3 / 2;
-        assert!(draws.iter().all(|d| *d >= lo && *d <= hi), "in [I/2, 3I/2]");
-        let min = draws.iter().min().copied().unwrap_or_default();
-        let max = draws.iter().max().copied().unwrap_or_default();
-        assert!(
-            max - min >= BUNDLE_PULL_INTERVAL / 2,
-            "256 devices' second cycles span at least half an interval: {min:?}..{max:?}"
-        );
-        // No tenth of the interval holds more than a quarter of the fleet.
-        let bucket = BUNDLE_PULL_INTERVAL / 10;
-        let mut counts = std::collections::HashMap::new();
-        for d in &draws {
-            *counts
-                .entry((*d - lo).as_millis() / bucket.as_millis())
-                .or_insert(0u32) += 1;
+    fn devices_linked_together_spread_their_retries_and_second_cycle_971() {
+        use rand::SeedableRng as _;
+        let mut devices: Vec<rand::rngs::StdRng> =
+            (0..256u64).map(rand::rngs::StdRng::seed_from_u64).collect();
+        let mut at: Vec<std::time::Duration> = vec![std::time::Duration::ZERO; devices.len()];
+        let steps = (0..BUNDLE_FIRST_CONTACT_TRIES - 1)
+            .map(|_| BUNDLE_PULL_MIN_SPACING)
+            .chain(std::iter::once(BUNDLE_PULL_INTERVAL));
+        for (step, base) in steps.enumerate() {
+            let draws: Vec<std::time::Duration> =
+                devices.iter_mut().map(|r| jittered(base, r)).collect();
+            assert!(
+                draws.iter().all(|d| *d >= base / 2 && *d <= base * 3 / 2),
+                "step {step}: in [B/2, 3B/2]"
+            );
+            let min = draws.iter().min().copied().unwrap_or_default();
+            let max = draws.iter().max().copied().unwrap_or_default();
+            assert!(
+                max - min >= base / 2,
+                "step {step}: spread {min:?}..{max:?}"
+            );
+            // No tenth of the window holds more than a quarter of the fleet.
+            let bucket = (base / 10).as_millis().max(1);
+            let mut counts = std::collections::HashMap::new();
+            for d in &draws {
+                *counts
+                    .entry((*d - base / 2).as_millis() / bucket)
+                    .or_insert(0u32) += 1;
+            }
+            assert!(counts.values().all(|c| *c <= 64), "step {step}: {counts:?}");
+            for (t, d) in at.iter_mut().zip(&draws) {
+                *t += *d;
+            }
         }
-        assert!(counts.values().all(|c| *c <= 64), "{counts:?}");
+        // The instants each device's cycles land at are spread too, not only
+        // the gaps.
+        let min = at.iter().min().copied().unwrap_or_default();
+        let max = at.iter().max().copied().unwrap_or_default();
+        assert!(max - min >= BUNDLE_PULL_INTERVAL / 2, "{min:?}..{max:?}");
+        // The production draws are the same function.
+        let d = bundle_pull_delay();
+        assert!(d >= BUNDLE_PULL_INTERVAL / 2 && d <= BUNDLE_PULL_INTERVAL * 3 / 2);
+        let d = first_contact_delay();
+        assert!(d >= BUNDLE_PULL_MIN_SPACING / 2 && d <= BUNDLE_PULL_MIN_SPACING * 3 / 2);
     }
 
     /// (e) **The v43.2 leak guard, through `start` itself.** A DEFAULT-config
