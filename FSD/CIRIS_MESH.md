@@ -369,8 +369,10 @@ config, `ControllerConfig::transport_relay()`, with the same structure as `::int
   refused) are no ceiling sample, and no queue-delay threshold or single leg decides: a stalled or
   slow receiver is C5's and its child's own C1's. Each verdict replaces `measured`, up or down. A
   ceiling with no verdict for 60 s is stale and forgotten, and growth returns to the probe
-  allowance; one learned again stands 120 s. A publisher's `measured` is never read below one
-  stream. *Why:* a forwarder shed down to its ceiling sends less and offers no room, so a clean
+  allowance; one learned again stands 120 s. A clean window in which someone is waiting (a capacity
+  refusal since the last step) raises `measured` by one stream of committable room (additive
+  increase, Eric 2026-11-10): the ask is the probe, and the next verdict takes it back if the uplink
+  really is full. A publisher's `measured` is never read below one stream. *Why:* a forwarder shed down to its ceiling sends less and offers no room, so a clean
   window cannot lift it. A publisher is the one path nothing replaces: with no child, its stream reaches
   nobody and no relay has anything to offer. An advertised cap and the uplink's other streams still
   bind, and a forwarder flagged for over-claiming keeps its ceiling.

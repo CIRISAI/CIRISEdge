@@ -29,6 +29,11 @@
 //! that was shed down to its ceiling, and offers no room, sends less. A
 //! forwarder flagged for over-claiming keeps its ceiling.
 //!
+//! A clean window in which someone is waiting (a capacity refusal since the
+//! last step) raises a measured ceiling by one stream of committable room:
+//! additive increase. The ask is the probe; the next verdict takes it back if
+//! the uplink really is full.
+//!
 //! A publisher's ceiling is never read below one stream. Every relay can be
 //! replaced by another path; the publisher cannot, so with no child its
 //! stream reaches nobody and no relay has anything to offer. Only the
@@ -809,6 +814,28 @@ impl<P: PeerRef> Admission<P> {
                 if w.sent_bps > c {
                     self.ceiling_bps = Some(w.sent_bps);
                 }
+                // Additive increase (Eric, 2026-11-10): a clean window in
+                // which someone is waiting (a capacity refusal since the
+                // last step) raises a measured ceiling by one stream of
+                // committable room. The ask is the probe; the next verdict,
+                // if the uplink really is full, takes it back. Without it a
+                // shed member waited out the staleness (60-120 s) with the
+                // uplink clean the whole time (avmesh4, after the cap lifted).
+                if self.demand && !self.over_claim_flagged {
+                    self.demand = false;
+                    // From what the hard limit reads now (a publisher's
+                    // one-stream floor included), so a step is one stream.
+                    let c = self.measured_bps() + self.cfg.stream_bps as f64 / self.fraction();
+                    self.ceiling_bps = Some(c);
+                    log.record(
+                        now_ms,
+                        &self.me,
+                        DecisionKind::Ceiling,
+                        None,
+                        c as i64,
+                        "demand",
+                    );
+                }
                 // Not for a forwarder caught over-claiming: that measurement
                 // is what disproved its word, and it stays disproved.
                 if !self.over_claim_flagged
@@ -1257,6 +1284,56 @@ mod tests {
         let half = at + 1_000 + CEILING_STALE_MS / 2;
         let _ = a.on_egress_window(half, &window(0.0, false), &mut log);
         assert!(a.ceiling_bps().is_some());
+    }
+
+    /// A measured ceiling rises one stream per clean window in which
+    /// someone is waiting. Mutation (v45.0.0): the refused member waits for
+    /// the ceiling to go stale (60 s here), clean windows and all.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_waiting_member_raises_a_clean_ceiling_one_stream_a_window() {
+        let (mut a, mut log, cfg) = publisher_of_two();
+        let mut rng = SplitMix64(1);
+        let bps = cfg.stream_bps as f64;
+        // A verdict at one stream sheds the second child.
+        assert_eq!(
+            a.on_egress_window(1_000, &window(bps, true), &mut log),
+            vec![2]
+        );
+        assert!(
+            matches!(
+                a.request(1_500, &req(2, Role::Primary), &mut rng, &mut log),
+                AdmitDecision::Refuse {
+                    reason: RefuseReason::Capacity,
+                    ..
+                }
+            ),
+            "the premise: no room under the verdict"
+        );
+        let _ = a.on_egress_window(2_000, &window(bps, false), &mut log);
+        assert!(
+            matches!(
+                a.request(2_500, &req(2, Role::Primary), &mut rng, &mut log),
+                AdmitDecision::Admit { .. }
+            ),
+            "one clean window with a member waiting is one more stream"
+        );
+        assert!(
+            matches!(
+                a.request(2_600, &req(3, Role::Primary), &mut rng, &mut log),
+                AdmitDecision::Refuse { .. }
+            ),
+            "one, not more: the next waits for the next clean window"
+        );
+        let _ = a.on_egress_window(3_000, &window(2.0 * bps, false), &mut log);
+        assert!(matches!(
+            a.request(3_500, &req(3, Role::Primary), &mut rng, &mut log),
+            AdmitDecision::Admit { .. }
+        ));
+        // Nobody waiting: a clean window adds nothing.
+        let c = a.ceiling_bps();
+        let _ = a.on_egress_window(4_000, &window(bps, false), &mut log);
+        assert_eq!(a.ceiling_bps(), c);
     }
 
     #[test]
