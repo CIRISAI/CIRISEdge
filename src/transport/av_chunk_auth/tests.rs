@@ -1059,7 +1059,8 @@ fn a_signed_end_is_final_and_nothing_past_it_plays() {
     let end = binding_for(stream, [21; 32], key.public(), Some((SignedEnd::Left, 4)));
     auth.install(&end, Arc::new(end.to_bytes()))
         .expect("the end");
-    assert!(!auth.truncated(stream), "the tail arrived");
+    assert!(!auth.settle_end(stream), "the tail arrived");
+    assert!(!auth.truncated(stream));
     assert_eq!(auth.counts().truncated, 0);
     let mut replay = binding_for(stream, [21; 32], key.public(), None);
     for epoch in [3, 4] {
@@ -1082,8 +1083,8 @@ fn a_signed_end_is_final_and_nothing_past_it_plays() {
 }
 
 /// CC: a relay that drops the tail before a signed leave is caught: the end
-/// names `final_seq` 9, this receiver verified up to 5, and it reports the
-/// truncation.
+/// names `final_seq` 9, this receiver verified up to 5 and nothing more came
+/// before the verdict, and it reports the truncation, counted once.
 #[test]
 fn a_dropped_tail_before_a_signed_end_is_reported() {
     let auth = ChunkAuth::new(ROOM);
@@ -1101,8 +1102,42 @@ fn a_dropped_tail_before_a_signed_end_is_reported() {
     );
     auth.install(&end, Arc::new(end.to_bytes()))
         .expect("the end");
+    assert!(!auth.truncated(stream), "no verdict before it is settled");
+    assert!(auth.settle_end(stream));
     assert!(auth.truncated(stream));
-    assert_eq!(auth.counts().truncated, 1);
+    assert!(auth.settle_end(stream), "the verdict holds");
+    assert_eq!(auth.counts().truncated, 1, "counted once");
+}
+
+/// 45.1 — the tail may land after the end: the end names `final_seq` 9, this
+/// receiver had verified up to 5 when it landed, and 6..=9 arrive after it
+/// (inside the reorder window, before the verdict). They verify and play,
+/// and the verdict is no truncation. A chunk past 9 still is refused.
+#[test]
+fn a_tail_that_lands_after_its_signed_end_is_no_truncation() {
+    let auth = ChunkAuth::new(ROOM);
+    let (stream, key, live) = ending_stream(25, None);
+    auth.install(&live, Arc::new(live.to_bytes()))
+        .expect("live");
+    for seq in 0..=5 {
+        assert!(auth.check(&signed_chunk(&key, stream, seq)).is_ok());
+    }
+    let end = binding_for(stream, [25; 32], key.public(), Some((SignedEnd::Left, 9)));
+    auth.install(&end, Arc::new(end.to_bytes()))
+        .expect("the end");
+    for seq in [7, 6, 9, 8] {
+        assert!(
+            auth.check(&signed_chunk(&key, stream, seq)).is_ok(),
+            "tail chunk {seq} after the end"
+        );
+    }
+    assert_eq!(
+        auth.check(&signed_chunk(&key, stream, 10)).unwrap_err(),
+        ChunkAuthError::PastEnd
+    );
+    assert!(!auth.settle_end(stream));
+    assert!(!auth.truncated(stream));
+    assert_eq!(auth.counts().truncated, 0);
 }
 
 /// CC: an old signed leave replayed after a rejoin does nothing to the new

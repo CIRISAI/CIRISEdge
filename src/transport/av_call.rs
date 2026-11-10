@@ -475,7 +475,16 @@ struct Attendance {
     ended: std::collections::HashSet<(String, StreamId)>,
     /// Since when no leg to the attendee has been up.
     unlinked_since: HashMap<String, Instant>,
+    /// Signed ends verified but not yet settled, with when each landed: the
+    /// truncation verdict waits [`END_VERDICT_AFTER`] for tail chunks still
+    /// in flight.
+    ending: Vec<(StreamKeyBinding, Instant)>,
 }
+
+/// 45.1 — how long after a signed end lands its truncation verdict waits:
+/// the longest reorder window, so a tail chunk up to `final_seq` that the
+/// window would still have played is not reported missing.
+pub const END_VERDICT_AFTER: Duration = REORDER_WINDOW_MAX;
 
 impl Attendance {
     /// One installed (so verified) binding's word on attendance, from its
@@ -524,6 +533,20 @@ impl Attendance {
             self.streams.insert(b.publisher.clone(), b.stream);
         }
         Vec::new()
+    }
+
+    /// Hold `b`'s signed end until its verdict is due ([`Self::due_ends`]).
+    fn defer_end(&mut self, b: &StreamKeyBinding, now: Instant) {
+        self.ending.push((b.clone(), now));
+    }
+
+    /// The held ends whose verdict is due at `now`, oldest first.
+    fn due_ends(&mut self, now: Instant) -> Vec<StreamKeyBinding> {
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ending)
+            .into_iter()
+            .partition(|(_, at)| now.duration_since(*at) >= END_VERDICT_AFTER);
+        self.ending = wait;
+        due.into_iter().map(|(b, _)| b).collect()
     }
 
     /// `key_id`'s `stream` left for `cause`: the event the first time only,
@@ -3951,6 +3974,7 @@ async fn watch_loop(shared: Arc<Shared>) {
         reconcile_legs(&shared);
         let _ = apply_pending_replace(&shared, false).await;
         alm_tick(&shared, &mut sent_expired).await;
+        settle_ends(&shared);
         check_lost(&shared);
     }
 }
@@ -4006,18 +4030,20 @@ async fn apply_pending_replace(shared: &Arc<Shared>, force: bool) -> Result<(), 
 }
 
 /// 45.1 — one installed binding's word on attendance (see
-/// [`Attendance::on_bound`]), its events emitted.
+/// [`Attendance::on_bound`]), its events emitted. Another attendee's signed
+/// end waits for its verdict ([`settle_ends`]).
 fn on_bound(shared: &Arc<Shared>, b: &StreamKeyBinding) {
+    if b.end.is_some() && b.publisher != shared.own {
+        Shared::lock(&shared.attendance).defer_end(b, Instant::now());
+        return;
+    }
     let old_publisher = b.replaces.and_then(|old| {
         Shared::lock(&shared.alm)
             .bound_publisher_of(old)
             .map(str::to_owned)
     });
     let present = shared.auth.heard(b.stream);
-    let truncated = b.end.is_some() && shared.auth.truncated(b.stream);
-    if truncated {
-        shared.count(crate::observability::AV_CALL_STREAM_TRUNCATED);
-    }
+    let truncated = b.end.is_some() && settle_truncation(shared, b.stream);
     let events = Shared::lock(&shared.attendance).on_bound(
         &shared.own,
         b,
@@ -4031,6 +4057,33 @@ fn on_bound(shared: &Arc<Shared>, b: &StreamKeyBinding) {
         }
         tracing::info!(event = ?e, "call: attendance (45.1)");
         shared.emit(e);
+    }
+}
+
+/// 45.1 — the truncation verdict on `stream`'s signed end, counted.
+fn settle_truncation(shared: &Arc<Shared>, stream: StreamId) -> bool {
+    let truncated = shared.auth.settle_end(stream);
+    if truncated {
+        shared.count(crate::observability::AV_CALL_STREAM_TRUNCATED);
+    }
+    truncated
+}
+
+/// 45.1 — every held signed end whose verdict is due: the attendee left,
+/// truncated only if a chunk up to its `final_seq` is still missing once
+/// [`END_VERDICT_AFTER`] passed (presence too is read then, so a stream
+/// whose first chunks came in that window still counts as heard).
+fn settle_ends(shared: &Arc<Shared>) {
+    let due = Shared::lock(&shared.attendance).due_ends(Instant::now());
+    for b in due {
+        let present = shared.auth.heard(b.stream);
+        let truncated = settle_truncation(shared, b.stream);
+        let events =
+            Shared::lock(&shared.attendance).on_bound(&shared.own, &b, None, present, truncated);
+        for e in events {
+            tracing::info!(event = ?e, "call: attendance (45.1)");
+            shared.emit(e);
+        }
     }
 }
 

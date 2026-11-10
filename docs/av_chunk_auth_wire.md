@@ -308,9 +308,15 @@ Rules:
 - **`final_seq` closes the tail**, standing in for 5.3.3.1's terminator.
   - A chunk whose `chunk_seq` is above a verified `final_seq` for its
     `(stream, epoch)` is refused `av_chunk_past_end` and never played.
-  - A receiver that never verified up to `final_seq` reports the tail as
-    truncated: the `truncated` counter, `av_call_stream_truncated`, and the
-    `truncated` field of `CallEvent::AttendeeLeft`.
+  - The verdict waits the longest reorder window (`END_VERDICT_AFTER` =
+    `REORDER_WINDOW_MAX`, 400 ms) after the end lands, read at the next
+    watch tick, because tail chunks up to `final_seq` may still be in flight
+    behind it. Those still verify and play. The `AttendeeLeft` for the end
+    is emitted then, not when the end lands.
+  - A receiver that still has not verified up to `final_seq` by then reports
+    the tail as truncated: the `truncated` counter (once per stream),
+    `av_call_stream_truncated`, and the `truncated` field of
+    `CallEvent::AttendeeLeft`. Chunks past `final_seq` never count.
 - **`replaces` and `end` count only as signed.** A receiver learns that a new
   stream replaces an old one, or that a stream ended and why, only from these
   verified members. No unsigned control frame announces either, so a relay

@@ -533,6 +533,27 @@ fn attendance_binding(
     }
 }
 
+/// 45.1 — a signed end's verdict waits [`END_VERDICT_AFTER`] (the longest
+/// reorder window) after it lands: not due a moment before, due at it, once.
+#[test]
+fn a_signed_end_waits_the_reorder_window_for_its_verdict() {
+    use crate::transport::av_chunk_auth::SignedEnd;
+    assert_eq!(END_VERDICT_AFTER, REORDER_WINDOW_MAX);
+    let mut a = Attendance::default();
+    let t = Instant::now();
+    let end = attendance_binding("bob", 1, None, Some(SignedEnd::Left));
+    a.defer_end(&end, t);
+    assert!(
+        a.due_ends(t + END_VERDICT_AFTER - Duration::from_millis(1))
+            .is_empty(),
+        "a tail chunk may still be in the window"
+    );
+    let due = a.due_ends(t + END_VERDICT_AFTER);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].stream, end.stream);
+    assert!(a.due_ends(t + END_VERDICT_AFTER * 4).is_empty(), "once");
+}
+
 /// 45.1 — a signed end is `AttendeeLeft` with its cause (and whether its tail
 /// arrived), once per (attendee, stream); `Removed` and `Lost` fire once too,
 /// and never after a signed end.

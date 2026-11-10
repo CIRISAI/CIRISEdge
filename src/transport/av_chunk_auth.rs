@@ -1640,7 +1640,9 @@ impl ChunkAuth {
             held.codecs.remove(&old);
             held.highest.retain(|(s, _), _| *s != old);
         }
-        // The signed end, and its tail: did this receiver get up to it?
+        // The signed end. Whether its tail arrived is settled later
+        // ([`Self::settle_end`]): chunks up to `final_seq` still in flight
+        // when the end lands are not a truncation.
         if binding.end.is_some() {
             let final_seq = binding.final_seq.unwrap_or(FINAL_SEQ_NONE);
             held.ended.insert(stream, (epoch, final_seq));
@@ -1651,14 +1653,28 @@ impl ChunkAuth {
                     held.truncated.remove(&old);
                 }
             }
-            let got = held.highest.get(&(stream, epoch)).copied();
-            let short = final_seq != FINAL_SEQ_NONE && got.is_none_or(|h| h < final_seq);
-            if short {
-                held.truncated.insert(stream);
-                self.truncated.fetch_add(1, Ordering::Relaxed);
-            }
         }
         Ok(())
+    }
+
+    /// 45.1 — the truncation verdict on `stream`'s signed end, taken once
+    /// the reorder window after the end has passed (the caller's clock):
+    /// `true` when this receiver never verified a chunk up to the end's
+    /// `final_seq` (a dropped tail). Only chunks at or below `final_seq`
+    /// count: one past it is refused and never recorded. Counted once per
+    /// stream; `false` for a stream with no verified end, or an end that
+    /// names no tail (`final_seq` none).
+    pub fn settle_end(&self, stream: StreamId) -> bool {
+        let mut held = self.held();
+        let Some((epoch, final_seq)) = held.ended.get(&stream).copied() else {
+            return false;
+        };
+        let got = held.highest.get(&(stream, epoch)).copied();
+        let short = final_seq != FINAL_SEQ_NONE && got.is_none_or(|h| h < final_seq);
+        if short && held.truncated.insert(stream) {
+            self.truncated.fetch_add(1, Ordering::Relaxed);
+        }
+        short
     }
 
     /// The bound key for `(stream, epoch)`, if any.
