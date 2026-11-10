@@ -20,6 +20,17 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ### 45.0.0
 
+- **The bundle's serve nodes are bootstrap peers only when this runtime's
+  directory holds their key record** (CIRISEdge#971, #881).
+  `enable_bundle_bootstrap_peers` keeps its opt-in sense and its `false`
+  default. With it set, a baked serve node joins only if this node's own
+  directory holds its key record. Only persist's Engine boot seed writes those
+  records, and it skips them under a test trust root, so tests, harnesses and
+  scratch directories add none. A serve node whose record lands after start
+  joins at the next `set_peers` (latched: zero reads once held). A node that
+  opens no replication round to anyone says so at start, naming each skipped
+  serve node and why (WARN, `tracked: CIRISEdge#971`). From v43.2.0 to v44.1.2
+  no host set the flag, so an unclaimed device rounded with nobody.
 - **Replication sends to a peer no rule can reach are refused before any path
   seek** (CIRISEdge#971). With no live link, no path and no authenticated
   transit pair, CC 5.3.3.5 E1 forbids the dial, so the 3 s seek and its path

@@ -28656,6 +28656,9 @@ pub(crate) mod tests {
     // CIRISEdge#968 — a local write reaches the next round's send set.
     mod contact_waits_968;
 
+    // CIRISEdge#971 — what an idle bootstrap round costs the seat.
+    mod idle_round_cost_971;
+
     // Sharing traces is its own consent, per recipient: the serve gate's
     // refuse and allow sides, and the live-state witnesses.
     mod moves_5_2;
