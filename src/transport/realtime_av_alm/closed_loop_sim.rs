@@ -782,6 +782,7 @@ impl Sim {
                         subscriber: n,
                         role,
                         forward_capable: fc,
+                        layers: None,
                     }),
                 ),
                 SelectorAction::Unsubscribe { parent } => {
@@ -885,8 +886,7 @@ impl Sim {
                         sel.on_shed(at, &ev.from, &mut self.ctl, &mut self.log);
                     }
                 }
-                // The sim's media model has no layers to cap.
-                ControlMsg::Offer(_) | ControlMsg::Layers(_) => {}
+                ControlMsg::Offer(_) => {}
             },
         }
     }

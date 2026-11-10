@@ -2355,9 +2355,9 @@ impl Edge {
     }
 
     /// 45.1 — **the A/V layer-request lever**: whether calls joined from now
-    /// on take part in C3 `LAYERS` requests (`Call::request_layers`): they
+    /// on take part in SUBSCRIBE layer caps (`Call::request_layers`): they
     /// advertise `CAP_LAYER_REQUEST`, apply a child's cap, and send their
-    /// own. Default OFF: the frame waits on CC (5.3.3.2.4). No-op without
+    /// own. Default OFF until CC corrects 5.3.3.2.4. No-op without
     /// the Reticulum transport.
     pub fn set_av_layer_requests_enabled(&self, enabled: bool) {
         #[cfg(feature = "_reticulum-module")]

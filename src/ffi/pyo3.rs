@@ -556,7 +556,7 @@ impl PyEdge {
     }
 
     /// 45.1 — the A/V layer-request lever (`Call.request_layers`). Default
-    /// off: the frame waits on CC. Calls joined from now on follow it.
+    /// off until CC corrects 5.3.3.2.4. Calls joined from now on follow it.
     fn set_av_layer_requests_enabled(&self, enabled: bool) {
         self.inner.set_av_layer_requests_enabled(enabled);
     }
@@ -4606,39 +4606,27 @@ impl PyCall {
         self.with_call(py, |c| Box::pin(async move { Ok(c.legs()) }))
     }
 
-    /// 45.1 — ask this node's parent for the stream `stream_id` to send it
-    /// at most `layers` = `(spatial, temporal, quality)`, or audio only
-    /// (`audio_only=True`); neither withdraws an earlier request. Sent one hop
-    /// to the primary parent when it takes such requests (and to every later
-    /// one). Returns whether it went out now.
-    #[pyo3(signature = (stream_id, layers=None, audio_only=false))]
+    /// 45.1 — ask this node's parents for the stream `stream_id` for at most
+    /// `layers` = `(spatial, temporal, quality)`; `None` withdraws. The cap
+    /// rides the SUBSCRIBE to a parent that takes one (the host's lever,
+    /// off by default). Returns whether a SUBSCRIBE went out now.
+    #[pyo3(signature = (stream_id, layers=None))]
     fn request_layers(
         &self,
         py: Python<'_>,
         stream_id: [u8; 32],
         layers: Option<(u8, u8, u8)>,
-        audio_only: bool,
     ) -> PyResult<bool> {
-        use crate::transport::realtime_av_alm::controller::LayerRequest;
-        let req = match (audio_only, layers) {
-            (true, Some(_)) => {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "request_layers: layers and audio_only are exclusive",
-                ))
-            }
-            (true, None) => LayerRequest::AudioOnly,
-            (false, Some((s, t, q))) => {
-                LayerRequest::AtMost(crate::transport::realtime_av::ReceiverLayerPolicy {
-                    max_spatial: s,
-                    max_temporal: t,
-                    max_quality: q,
-                })
-            }
-            (false, None) => LayerRequest::Uncapped,
-        };
+        let cap = layers.map(
+            |(s, t, q)| crate::transport::realtime_av::ReceiverLayerPolicy {
+                max_spatial: s,
+                max_temporal: t,
+                max_quality: q,
+            },
+        );
         let stream = crate::transport::realtime_av::StreamId(stream_id);
         self.with_call(py, move |c| {
-            Box::pin(async move { Ok(c.request_layers(stream, req).await) })
+            Box::pin(async move { Ok(c.request_layers(stream, cap).await) })
         })
     }
 

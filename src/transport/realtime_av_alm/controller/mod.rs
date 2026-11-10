@@ -393,6 +393,11 @@ pub struct SubscribeRequest<P> {
     /// Whether the requester can itself forward (it may use the forwarder
     /// reserve).
     pub forward_capable: bool,
+    /// 45.1 — the most of this stream the requester takes from this parent
+    /// (CC 5.3.3.4: a relay forwards only the layers asked for, on the tree):
+    /// `None` is everything. Carried only to a parent whose `CAPS` carry
+    /// [`wire::CAP_LAYER_REQUEST`]; a re-SUBSCRIBE changes or withdraws it.
+    pub layers: Option<crate::transport::realtime_av::ReceiverLayerPolicy>,
 }
 
 /// Why an admission refused.
@@ -544,33 +549,16 @@ impl ShedReason {
     }
 }
 
-/// What a receiver asks its parent to send it of one stream (45.1, Eric
-/// 2026-11-10: room video on every platform): a cap the parent applies to its
-/// sends to that child alone, the way `Call::set_layer_policy` caps a leg on
-/// the sending side. Codec-opaque (audio) chunks pass every request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LayerRequest {
-    /// Everything (withdraws an earlier request).
-    Uncapped,
-    /// At most these spatial, temporal and quality layers.
-    AtMost(crate::transport::realtime_av::ReceiverLayerPolicy),
-    /// Codec-opaque (audio) chunks only.
-    AudioOnly,
-}
-
-impl LayerRequest {
-    /// Whether a chunk of `codec_id` at `layer` passes this request.
-    #[must_use]
-    pub fn admits(self, codec_id: u8, layer: crate::transport::realtime_av::ChunkLayer) -> bool {
-        if codec_id == crate::transport::realtime_av::CODEC_OPAQUE {
-            return true;
-        }
-        match self {
-            Self::Uncapped => true,
-            Self::AtMost(p) => p.admits(layer),
-            Self::AudioOnly => false,
-        }
-    }
+/// Whether a chunk of `codec_id` at `layer` passes a child's layer cap
+/// (45.1, carried on its SUBSCRIBE): codec-opaque chunks pass every cap, and
+/// a layered chunk passes when every axis is within it.
+#[must_use]
+pub fn layer_cap_admits(
+    cap: crate::transport::realtime_av::ReceiverLayerPolicy,
+    codec_id: u8,
+    layer: crate::transport::realtime_av::ChunkLayer,
+) -> bool {
+    codec_id == crate::transport::realtime_av::CODEC_OPAQUE || cap.admits(layer)
 }
 
 /// The control vocabulary C3 will frame. One frame = one stream + one
@@ -593,10 +581,6 @@ pub enum ControlMsg<P> {
     },
     /// Forwarder → candidates.
     Offer(Offer<P>),
-    /// Subscriber → its parent: cap what the parent sends it of this stream
-    /// ([`LayerRequest`]). Sent only to a parent whose `CAPS` carry
-    /// [`wire::CAP_LAYER_REQUEST`].
-    Layers(LayerRequest),
 }
 
 /// A [`ControlMsg`] bound to its stream — the unit stage 2's C3 frame carries.

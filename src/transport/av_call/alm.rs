@@ -41,8 +41,8 @@ use crate::transport::realtime_av_alm::controller::wire::{
 };
 use crate::transport::realtime_av_alm::controller::{
     Admission, AdmitDecision, ChunkPos, ControlFrame, ControlMsg, ControllerConfig, DecisionKind,
-    DecisionLog, EgressMeter, LayerRequest, ParentSelector, PathChunk, RefuseReason, Role,
-    SelectorAction, ShedReason, SplitMix64, SubscribeRequest,
+    DecisionLog, EgressMeter, ParentSelector, PathChunk, RefuseReason, Role, SelectorAction,
+    ShedReason, SplitMix64, SubscribeRequest,
 };
 
 /// How often a forwarder offers each stream it can serve.
@@ -185,9 +185,9 @@ pub(super) struct AlmState {
     /// Test seam — bits this node leaves out of its own `CAPS` (an older
     /// build's, say). 0 in production.
     caps_withheld: u32,
-    /// 45.1 — whether this node takes part in `LAYERS` requests (advertises
-    /// `CAP_LAYER_REQUEST`, applies requests, sends its own). The host's
-    /// lever; off by default (the frame waits on CC).
+    /// 45.1 — whether this node takes part in SUBSCRIBE layer caps
+    /// (advertises `CAP_LAYER_REQUEST`, applies a child's cap, sends its
+    /// own). The host's lever; off by default until CC's 5.3.3.2.4 correction.
     layer_requests: bool,
     provisional: BTreeMap<String, u64>,
     told_publisher: BTreeSet<StreamId>,
@@ -214,12 +214,12 @@ pub(super) struct AlmState {
     /// The newest room epoch seen on each stream.
     epochs: BTreeMap<StreamId, u64>,
     video_unavailable: BTreeSet<StreamId>,
-    /// 45.1 — what each child asked this node, as its parent, to send it of a
-    /// stream (`LAYERS`): `(stream, child)`. Absent: everything.
-    layer_caps: BTreeMap<(StreamId, String), LayerRequest>,
-    /// 45.1 — what this node asks its parent for, per stream; re-sent to
-    /// each new primary.
-    wanted_layers: BTreeMap<StreamId, LayerRequest>,
+    /// 45.1 — the layer cap each child's SUBSCRIBE asked this node, as its
+    /// parent, for: `(stream, child)`. Absent: everything.
+    layer_caps: BTreeMap<(StreamId, String), crate::transport::realtime_av::ReceiverLayerPolicy>,
+    /// 45.1 — the cap this node asks its parents for, per stream: carried on
+    /// every SUBSCRIBE it sends a parent that takes one.
+    wanted_layers: BTreeMap<StreamId, crate::transport::realtime_av::ReceiverLayerPolicy>,
     pub(super) events: Vec<super::CallEvent>,
 }
 
@@ -302,7 +302,7 @@ impl AlmState {
         self.caps_withheld = bits;
     }
 
-    /// 45.1 — the host's `LAYERS` lever (off by default).
+    /// 45.1 — the host's layer-cap lever (off by default).
     pub(super) fn set_layer_requests(&mut self, on: bool) {
         self.layer_requests = on;
     }
@@ -724,23 +724,34 @@ impl AlmState {
             .sum::<u64>()
     }
 
+    /// The SUBSCRIBE this node sends `parent` for `stream` in `role`: with
+    /// this node's layer cap for the stream when the parent takes one.
+    fn subscribe_frame(&self, stream: StreamId, parent: &str, role: Role) -> Vec<u8> {
+        let layers = if self.takes_layer_requests(parent) {
+            self.wanted_layers.get(&stream).copied()
+        } else {
+            None
+        };
+        encode(
+            stream,
+            &ControlMsg::Subscribe(SubscribeRequest {
+                subscriber: self.me.clone(),
+                role,
+                forward_capable: self.relay_capable,
+                layers,
+            }),
+        )
+    }
+
     fn action_frames(
         &mut self,
         stream: StreamId,
         acts: Vec<SelectorAction<String>>,
     ) -> Vec<Outgoing> {
-        let fc = self.relay_capable;
         acts.into_iter()
             .map(|a| match a {
                 SelectorAction::Subscribe { parent, role } => Outgoing {
-                    frame: encode(
-                        stream,
-                        &ControlMsg::Subscribe(SubscribeRequest {
-                            subscriber: self.me.clone(),
-                            role,
-                            forward_capable: fc,
-                        }),
-                    ),
+                    frame: self.subscribe_frame(stream, &parent, role),
                     to: parent,
                 },
                 SelectorAction::Unsubscribe { parent } => Outgoing {
@@ -806,6 +817,23 @@ impl AlmState {
                         Vec::new(),
                     )
                 };
+                // 45.1 — an admitted SUBSCRIBE carries the child's layer cap
+                // (or, without one, withdraws it), for a stream this node
+                // parents.
+                if matches!(decision, AdmitDecision::Admit { .. })
+                    && self.layer_requests
+                    && (stream == self.own_stream || self.relays.contains_key(&stream))
+                {
+                    let key = (stream, peer.to_owned());
+                    match req.layers {
+                        Some(cap) => {
+                            self.layer_caps.insert(key, cap);
+                        }
+                        None => {
+                            self.layer_caps.remove(&key);
+                        }
+                    }
+                }
                 match &decision {
                     AdmitDecision::Admit { .. } => {
                         self.counts.admitted += 1;
@@ -888,24 +916,11 @@ impl AlmState {
                 self.selector(stream).on_offer(now, o, rtt_ms, &mut log);
                 self.log = log;
             }
-            ControlMsg::Layers(req) => {
-                // Only a parent of this stream applies it: its own stream, or
-                // one it forwards.
-                let parent = stream == self.own_stream || self.relays.contains_key(&stream);
-                if self.layer_requests && parent && self.members.iter().any(|m| m == peer) {
-                    let key = (stream, peer.to_owned());
-                    if req == LayerRequest::Uncapped {
-                        self.layer_caps.remove(&key);
-                    } else {
-                        self.layer_caps.insert(key, req);
-                    }
-                }
-            }
         }
         out
     }
 
-    /// 45.1 — of `legs`, the children whose `LAYERS` request for `stream`
+    /// 45.1 — of `legs`, the children whose SUBSCRIBE layer cap for `stream`
     /// does not admit a chunk of `codec_id` at `layer`: this node sends them
     /// nothing of it. Every other child is untouched.
     pub(super) fn layer_exclude(
@@ -922,7 +937,11 @@ impl AlmState {
             .filter(|l| {
                 self.layer_caps
                     .get(&(stream, (*l).clone()))
-                    .is_some_and(|r| !r.admits(codec_id, layer))
+                    .is_some_and(|cap| {
+                        !crate::transport::realtime_av_alm::controller::layer_cap_admits(
+                            *cap, codec_id, layer,
+                        )
+                    })
             })
             .cloned()
             .collect()
@@ -933,27 +952,36 @@ impl AlmState {
         self.own_stream
     }
 
-    /// 45.1 — ask this node's parent for `stream` to send it at most `req`.
-    /// Sent now to the primary parent when its `CAPS` carry
-    /// [`CAP_LAYER_REQUEST`], and again to every primary this node moves to.
-    pub(super) fn request_layers(&mut self, stream: StreamId, req: LayerRequest) -> Vec<Outgoing> {
-        if req == LayerRequest::Uncapped {
-            self.wanted_layers.remove(&stream);
-        } else {
-            self.wanted_layers.insert(stream, req);
+    /// 45.1 — ask this node's parents for `stream` for at most `cap` (`None`:
+    /// everything). Kept, and carried on every SUBSCRIBE this node sends a
+    /// parent that takes a cap; the current primary gets a re-SUBSCRIBE now
+    /// (CC 5.3.3.4: the ask rides the tree), when it takes one.
+    pub(super) fn request_layers(
+        &mut self,
+        stream: StreamId,
+        cap: Option<crate::transport::realtime_av::ReceiverLayerPolicy>,
+    ) -> Vec<Outgoing> {
+        match cap {
+            Some(c) => {
+                self.wanted_layers.insert(stream, c);
+            }
+            None => {
+                self.wanted_layers.remove(&stream);
+            }
         }
         let parent = self.sels.get(&stream).and_then(|s| s.primary().cloned());
         parent
             .filter(|p| self.takes_layer_requests(p))
             .map(|p| Outgoing {
+                frame: self.subscribe_frame(stream, &p, Role::Primary),
                 to: p,
-                frame: encode(stream, &ControlMsg::Layers(req)),
             })
             .into_iter()
             .collect()
     }
 
-    /// Whether `peer` said it applies `LAYERS` requests.
+    /// Whether `peer` said it takes a SUBSCRIBE layer cap (and this node's
+    /// lever is on).
     pub(super) fn takes_layer_requests(&self, peer: &str) -> bool {
         self.layer_requests
             && self
@@ -1072,15 +1100,6 @@ impl AlmState {
                     self.label(crate::observability::ALM_PARENT_CHANGE);
                 }
                 self.last_primary.insert(s, primary.clone());
-                // A new parent has not heard this node's layer request.
-                if let (Some(p), Some(req)) = (&primary, self.wanted_layers.get(&s).copied()) {
-                    if self.takes_layer_requests(p) {
-                        out.push(Outgoing {
-                            to: p.clone(),
-                            frame: encode(s, &ControlMsg::Layers(req)),
-                        });
-                    }
-                }
             }
             // The publisher keeps sending a C3 member that has not chosen
             // (the join gap): tell it once this node chose another parent.
@@ -1240,6 +1259,7 @@ impl AlmState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::realtime_av::ReceiverLayerPolicy;
     use crate::transport::realtime_av_alm::controller::wire::{decode, WireFrame};
     use crate::transport::realtime_av_alm::controller::PeerState;
 
@@ -1346,6 +1366,7 @@ mod tests {
                 subscriber: "b".into(),
                 role: Role::Primary,
                 forward_capable: false,
+                layers: None,
             }),
         };
         let out = a.on_control("b", f, 10.0);
@@ -1385,6 +1406,7 @@ mod tests {
                     subscriber: p.into(),
                     role: Role::Standby,
                     forward_capable: false,
+                    layers: None,
                 },
                 &mut rng,
                 &mut log,
@@ -2129,15 +2151,36 @@ mod tests {
         assert!(m.b_parents().parent_changes > 0, "{log}");
     }
 
-    /// 45.1 — a receiver's `LAYERS` request reaches its parent and caps
-    /// what the parent sends that child alone: A (the publisher) drops B's
-    /// copies above (0, 0, 0) and sends C everything; a relay (C) applies a
-    /// request for a stream it forwards the same way; audio passes every cap;
-    /// a request for a stream the receiver does not parent is ignored; and
-    /// withdrawing it restores everything.
+    /// A SUBSCRIBE for `stream` in `role` to `to`, carrying `cap`.
+    fn subscribe_with(
+        stream: StreamId,
+        to: &str,
+        role: Role,
+        cap: Option<ReceiverLayerPolicy>,
+    ) -> Outgoing {
+        Outgoing {
+            to: to.to_owned(),
+            frame: encode(
+                stream,
+                &ControlMsg::Subscribe(SubscribeRequest {
+                    subscriber: String::new(),
+                    role,
+                    forward_capable: false,
+                    layers: cap,
+                }),
+            ),
+        }
+    }
+
+    /// 45.1 — a receiver's layer cap rides its SUBSCRIBE to its parent and
+    /// caps what the parent sends that child alone: A (the publisher) drops
+    /// B's copies above (0, 0, 0) and sends C everything; a relay (C)
+    /// applies a cap for a stream it forwards the same way; audio passes
+    /// every cap; a node that does not parent the stream keeps nothing; and a
+    /// re-SUBSCRIBE without a cap withdraws it.
     #[test]
-    fn a_layer_request_caps_that_child_alone() {
-        use crate::transport::realtime_av::{ChunkLayer, ReceiverLayerPolicy, CODEC_AV1_SVC};
+    fn a_subscribe_layer_cap_caps_that_child_alone() {
+        use crate::transport::realtime_av::{ChunkLayer, CODEC_AV1_SVC, CODEC_OPAQUE};
         let mut m = settled(1);
         let sa = m.sa;
         // The host turned the lever on everywhere (off by default).
@@ -2150,11 +2193,7 @@ mod tests {
                 }
             }
         }
-        let base = ChunkLayer {
-            spatial: 0,
-            temporal: 0,
-            quality: 0,
-        };
+        let base = ChunkLayer::BASE;
         let upper = ChunkLayer {
             spatial: 1,
             temporal: 0,
@@ -2167,74 +2206,89 @@ mod tests {
                 .is_empty(),
             "the premise: nobody asked"
         );
-        // B asks its parent (A) for the base layer only.
-        let out =
-            m.nodes[B].request_layers(sa, LayerRequest::AtMost(ReceiverLayerPolicy::BLINKING_DOT));
+        // B asks its parent (A) for the base layer only: a re-SUBSCRIBE.
+        let out = m.nodes[B].request_layers(sa, Some(ReceiverLayerPolicy::BLINKING_DOT));
         assert_eq!(
             out.iter().map(|o| o.to.as_str()).collect::<Vec<_>>(),
             ["a"],
             "one hop, to the primary"
         );
+        assert!(
+            matches!(
+                decode(&out[0].frame, "b"),
+                Ok(WireFrame::Control(ControlFrame {
+                    msg: ControlMsg::Subscribe(SubscribeRequest {
+                        role: Role::Primary,
+                        layers: Some(ReceiverLayerPolicy::BLINKING_DOT),
+                        ..
+                    }),
+                    ..
+                }))
+            ),
+            "the cap rides the tree's own SUBSCRIBE"
+        );
         m.route(out.into_iter().map(|o| (B, o)).collect());
+        assert_eq!(m.b_parents().primary.as_deref(), Some("a"), "B stays on A");
         let a = &m.nodes[A];
         assert_eq!(a.layer_exclude(sa, &kids, CODEC_AV1_SVC, upper), ["b"]);
         assert!(a.layer_exclude(sa, &kids, CODEC_AV1_SVC, base).is_empty());
         assert!(
-            a.layer_exclude(
-                sa,
-                &kids,
-                crate::transport::realtime_av::CODEC_OPAQUE,
-                upper
-            )
-            .is_empty(),
+            a.layer_exclude(sa, &kids, CODEC_OPAQUE, base).is_empty(),
             "audio passes"
         );
-        // A relay applies it for a stream it forwards.
+        // A relay applies it for a stream it forwards (B's standby there:
+        // the re-SUBSCRIBE keeps B's role).
         assert!(
             m.nodes[C].relays.contains_key(&sa),
             "the premise: C forwards A"
         );
-        let f = encode(sa, &ControlMsg::Layers(LayerRequest::AudioOnly));
+        let cap = ReceiverLayerPolicy {
+            max_spatial: 0,
+            max_temporal: 1,
+            max_quality: 0,
+        };
         let _ = deliver(
             &mut m.nodes[C],
             "b",
-            &[Outgoing {
-                to: "c".into(),
-                frame: f,
-            }],
+            &[subscribe_with(sa, "c", Role::Standby, Some(cap))],
         );
         let legs = vec!["a".to_owned(), "b".to_owned()];
+        let t2 = ChunkLayer {
+            spatial: 0,
+            temporal: 2,
+            quality: 0,
+        };
         assert_eq!(
-            m.nodes[C].layer_exclude(sa, &legs, CODEC_AV1_SVC, base),
+            m.nodes[C].layer_exclude(sa, &legs, CODEC_AV1_SVC, t2),
             ["b"]
         );
-        // Not a parent of the stream: ignored.
+        assert!(m.nodes[C]
+            .layer_exclude(sa, &legs, CODEC_AV1_SVC, base)
+            .is_empty());
+        // Not a parent of the stream: kept nowhere.
         let other = s(9);
-        let f = encode(other, &ControlMsg::Layers(LayerRequest::AudioOnly));
         let _ = deliver(
             &mut m.nodes[A],
             "b",
-            &[Outgoing {
-                to: "a".into(),
-                frame: f,
-            }],
+            &[subscribe_with(other, "a", Role::Primary, Some(cap))],
         );
         assert!(m.nodes[A]
-            .layer_exclude(other, &kids, CODEC_AV1_SVC, base)
+            .layer_exclude(other, &kids, CODEC_AV1_SVC, t2)
             .is_empty());
         // Withdrawn: everything again.
-        let out = m.nodes[B].request_layers(sa, LayerRequest::Uncapped);
+        let out = m.nodes[B].request_layers(sa, None);
         m.route(out.into_iter().map(|o| (B, o)).collect());
         assert!(m.nodes[A]
             .layer_exclude(sa, &kids, CODEC_AV1_SVC, upper)
             .is_empty());
     }
 
-    /// 45.1 — off by default: no node advertises the bit, sends a request
-    /// or applies one. On, a parent whose `CAPS` lack the bit is never sent a
-    /// request; the request waits for the first primary that takes it.
+    /// 45.1 — off by default: no node advertises the bit, puts a cap on a
+    /// SUBSCRIBE or applies one. On, a parent whose `CAPS` lack the bit never
+    /// gets a cap; the cap waits, and rides the next SUBSCRIBE to a parent
+    /// that takes it.
     #[test]
-    fn a_layer_request_waits_for_a_parent_that_takes_it() {
+    fn a_layer_cap_waits_for_a_parent_that_takes_it() {
         use crate::transport::realtime_av::{ChunkLayer, CODEC_AV1_SVC};
         let mut m = settled(1);
         let sa = m.sa;
@@ -2243,24 +2297,25 @@ mod tests {
             0,
             "off by default"
         );
-        let req = LayerRequest::AudioOnly;
+        let cap = ReceiverLayerPolicy::BLINKING_DOT;
         assert!(
-            m.nodes[B].request_layers(sa, req).is_empty(),
+            m.nodes[B].request_layers(sa, Some(cap)).is_empty(),
             "the lever is off"
         );
-        let f = encode(sa, &ControlMsg::Layers(req));
         let _ = deliver(
             &mut m.nodes[A],
             "b",
-            &[Outgoing {
-                to: "a".into(),
-                frame: f,
-            }],
+            &[subscribe_with(sa, "a", Role::Primary, Some(cap))],
         );
         let b = vec!["b".to_owned()];
+        let upper = ChunkLayer {
+            spatial: 1,
+            temporal: 0,
+            quality: 0,
+        };
         assert!(
             m.nodes[A]
-                .layer_exclude(sa, &b, CODEC_AV1_SVC, ChunkLayer::BASE)
+                .layer_exclude(sa, &b, CODEC_AV1_SVC, upper)
                 .is_empty(),
             "an off node applies nothing"
         );
@@ -2269,10 +2324,33 @@ mod tests {
             .caps
             .insert("a".into(), CAP_C3_V1 | CAP_TIMED_FRAMES);
         assert!(
-            m.nodes[B].request_layers(sa, req).is_empty(),
+            m.nodes[B].request_layers(sa, Some(cap)).is_empty(),
             "A did not say it takes them"
         );
-        assert_eq!(m.nodes[B].wanted_layers.get(&sa), Some(&req), "kept");
+        assert_eq!(m.nodes[B].wanted_layers.get(&sa), Some(&cap), "kept");
+        // A parent that takes it gets it on the next SUBSCRIBE.
+        m.nodes[B]
+            .caps
+            .insert("c".into(), CAPS_THIS_BUILD | CAP_LAYER_REQUEST);
+        let f = m.nodes[B].subscribe_frame(sa, "c", Role::Standby);
+        assert!(matches!(
+            decode(&f, "b"),
+            Ok(WireFrame::Control(ControlFrame {
+                msg: ControlMsg::Subscribe(SubscribeRequest {
+                    layers: Some(_),
+                    ..
+                }),
+                ..
+            }))
+        ));
+        let f = m.nodes[B].subscribe_frame(sa, "a", Role::Primary);
+        assert!(matches!(
+            decode(&f, "b"),
+            Ok(WireFrame::Control(ControlFrame {
+                msg: ControlMsg::Subscribe(SubscribeRequest { layers: None, .. }),
+                ..
+            }))
+        ));
     }
 
     /// The relay-on N=4 room of the server's av_mesh runs, on the production

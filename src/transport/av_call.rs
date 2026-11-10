@@ -1776,20 +1776,17 @@ impl Call {
         v
     }
 
-    /// 45.1 — ask this node's parent for `stream` (the publisher, or the
-    /// member relay this node hears it through) to send it at most `req`:
-    /// `AtMost((s, t, q))`, `AudioOnly`, or `Uncapped` to withdraw. One hop,
-    /// to the primary parent, only when that parent's `CAPS` say it applies
-    /// such requests; kept and sent again to every later primary. Codec-opaque
-    /// (audio) chunks pass every request. Returns whether a request went out
-    /// now (`false`: no primary yet, or one that does not take requests; it
-    /// will be sent when one that does is chosen).
-    pub async fn request_layers(
-        &self,
-        stream: StreamId,
-        req: crate::transport::realtime_av_alm::controller::LayerRequest,
-    ) -> bool {
-        let out = Shared::lock(&self.shared.alm).request_layers(stream, req);
+    /// 45.1 — ask this node's parents for `stream` (the publisher, or the
+    /// member relay this node hears it through) for at most `cap`
+    /// (`(spatial, temporal, quality)` maxima; `None` withdraws). The cap
+    /// rides the tree's own SUBSCRIBE (CC 5.3.3.4): the current primary gets
+    /// a re-SUBSCRIBE now, and every later SUBSCRIBE carries it, only to a
+    /// parent whose `CAPS` say it takes one (the host's lever, off by
+    /// default). Codec-opaque (audio) chunks pass every cap; there is no
+    /// audio-only cap (it would go below the base cell, CC 5.3.3.2.4).
+    /// Returns whether a SUBSCRIBE went out now.
+    pub async fn request_layers(&self, stream: StreamId, cap: Option<ReceiverLayerPolicy>) -> bool {
+        let out = Shared::lock(&self.shared.alm).request_layers(stream, cap);
         let sent = !out.is_empty();
         send_alm(&self.shared, out).await;
         sent
