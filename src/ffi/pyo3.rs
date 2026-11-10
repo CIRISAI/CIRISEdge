@@ -718,13 +718,31 @@ impl PyEdge {
     /// `RuntimeError` on plumbing (no Reticulum transport, no room groups...).
     /// Every message starts with the refusal's token.
     #[cfg(feature = "_reticulum-module")]
-    #[pyo3(signature = (room, keep="unkept", relay=false))]
-    fn join_call(&self, py: Python<'_>, room: &str, keep: &str, relay: bool) -> PyResult<PyCall> {
+    #[pyo3(signature = (room, keep="unkept", relay=false, codec=None))]
+    fn join_call(
+        &self,
+        py: Python<'_>,
+        room: &str,
+        keep: &str,
+        relay: bool,
+        codec: Option<&str>,
+    ) -> PyResult<PyCall> {
         let room = call_room_arg(room)?;
         let keep = call_keep_arg(keep)?;
+        let codec = codec
+            .map(|c| {
+                crate::transport::av_chunk_auth::CodecToken::parse(c).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "codec_unregistered: {c:?} is not a registered codec token \
+                         (av1, h264, vp8, vp9, opus)"
+                    ))
+                })
+            })
+            .transpose()?;
         let opts = crate::transport::av_call::CallOptions {
             keep,
             relay,
+            codec,
             ..crate::transport::av_call::CallOptions::default()
         };
         let edge = Arc::clone(&self.inner);

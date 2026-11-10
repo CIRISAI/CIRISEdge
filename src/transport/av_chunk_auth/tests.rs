@@ -215,6 +215,7 @@ async fn a_member_holding_the_dek_cannot_forge_the_publishers_chunks() {
         chunk_key: key_b.public(),
         sig_ed25519: Vec::new(),
         sig_ml_dsa_65: Vec::new(),
+        codec: None,
     };
     let (ed, pq) = crate::identity::sign_bound_hybrid(&b, &lie.signed_bytes(), "lie")
         .await
@@ -592,6 +593,7 @@ fn binding_parse_enforces_both_signature_lengths() {
         chunk_key: [3u8; 32],
         sig_ed25519: vec![0u8; 64],
         sig_ml_dsa_65: vec![0u8; ML_DSA_65_SIG_LEN],
+        codec: None,
     };
     assert!(StreamKeyBinding::from_bytes(&good.to_bytes()).is_ok());
     for len in [1, ML_DSA_65_SIG_LEN - 1, ML_DSA_65_SIG_LEN + 1] {
@@ -608,4 +610,159 @@ fn binding_parse_enforces_both_signature_lengths() {
     let mut bad = good.clone();
     bad.sig_ed25519 = vec![0u8; 63];
     assert!(StreamKeyBinding::from_bytes(&bad.to_bytes()).is_err());
+}
+
+/// A v2 binding with the KAT's inputs, naming `codec`, unsigned (the
+/// signatures are not what these witnesses read).
+fn kat_v2(codec: Option<CodecToken>) -> StreamKeyBinding {
+    let hex32 = |h: &str| -> [u8; 32] {
+        let v = hex::decode(h).expect("hex");
+        let mut a = [0u8; 32];
+        a.copy_from_slice(&v);
+        a
+    };
+    StreamKeyBinding {
+        room: "room-kat".to_owned(),
+        publisher: "node-kat-a".to_owned(),
+        join_nonce: [0x07; 32],
+        stream: StreamId(hex32(kat::STREAM_ID)),
+        epoch: Epoch(5),
+        chunk_key: hex32(kat::CHUNK_KEY_PUB),
+        sig_ed25519: vec![0u8; 64],
+        sig_ml_dsa_65: vec![0u8; ML_DSA_65_SIG_LEN],
+        codec,
+    }
+}
+
+/// KAT — the v2 binding's signed bytes (CC 5.3.3.2.1 rc17): the v2 domain,
+/// version 2, v1's fields, then the codec token `u16_be len ‖ utf-8`. Same
+/// inputs as [`kat_vectors_are_deterministic`], codec `h264`. The v1 signed
+/// bytes of the same inputs are unchanged.
+#[test]
+fn binding_v2_signed_bytes_kat() {
+    const V2_SIGNED: &str = "63697269732d656467653a61762d73747265616d2d6b65793a7632020008726f6f6d2d6b6174000a6e6f64652d6b61742d610707070707070707070707070707070707070707070707070707070707070707c7adfc999afbc7643b24eab3b57ca66540315d345e52bbb33cfa1d5dfb9c18d800000000000000050b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d000468323634";
+    let v2 = kat_v2(Some(CodecToken::H264));
+    assert_eq!(v2.version(), BINDING_VERSION_V2);
+    assert_eq!(hex::encode(v2.signed_bytes()), V2_SIGNED);
+    assert_eq!(
+        hex::encode(kat_v2(None).signed_bytes()),
+        kat::BINDING_SIGNED_BYTES,
+        "v1 unchanged"
+    );
+    // The encoding carries the token after the chunk key, before the
+    // signatures, and parses back.
+    let wire = v2.to_bytes();
+    assert_eq!(
+        StreamKeyBinding::version_of(&wire),
+        Some(BINDING_VERSION_V2)
+    );
+    assert_eq!(StreamKeyBinding::from_bytes(&wire), Ok(v2));
+    let v1 = kat_v2(None);
+    assert_eq!(StreamKeyBinding::from_bytes(&v1.to_bytes()), Ok(v1));
+}
+
+/// The rc17 token table: each token's class, and nothing else is a token
+/// (`opaque` included). A v2 binding naming an unregistered token is
+/// malformed.
+#[test]
+fn the_codec_token_table() {
+    use crate::transport::realtime_av::{CODEC_AV1_SVC, CODEC_OPAQUE, CODEC_TEMPORAL_LAYERED};
+    let table: Vec<(&str, u8)> = CodecToken::ALL
+        .iter()
+        .map(|t| (t.as_str(), t.class()))
+        .collect();
+    assert_eq!(
+        table,
+        [
+            ("av1", CODEC_AV1_SVC),
+            ("h264", CODEC_TEMPORAL_LAYERED),
+            ("vp8", CODEC_TEMPORAL_LAYERED),
+            ("vp9", CODEC_TEMPORAL_LAYERED),
+            ("opus", CODEC_OPAQUE),
+        ]
+    );
+    for t in CodecToken::ALL {
+        assert_eq!(CodecToken::parse(t.as_str()), Some(t));
+    }
+    for bad in ["opaque", "H264", "", "theora"] {
+        assert_eq!(CodecToken::parse(bad), None, "{bad:?}");
+    }
+    // Rewrite the token in a v2 encoding to an unregistered one of the same
+    // length: malformed.
+    let mut wire = kat_v2(Some(CodecToken::Opus)).to_bytes();
+    let at = wire
+        .windows(4)
+        .position(|w| w == b"opus")
+        .expect("the token is in the encoding");
+    wire[at..at + 4].copy_from_slice(b"flac");
+    assert_eq!(
+        StreamKeyBinding::from_bytes(&wire),
+        Err(BindingError::Malformed("codec"))
+    );
+}
+
+/// One codec per stream for its life: a second v2 binding for the same
+/// (stream, epoch), or for a later epoch, naming another codec is refused
+/// `av_binding_codec_changed`; the same codec in a later epoch, and a v1
+/// binding (no codec), are not.
+#[test]
+fn a_stream_keeps_its_codec_for_its_life() {
+    let auth = ChunkAuth::new("room-kat");
+    let wire = |b: &StreamKeyBinding| Arc::new(b.to_bytes());
+    let h264 = kat_v2(Some(CodecToken::H264));
+    auth.install(&h264, wire(&h264)).expect("first binding");
+    let vp8 = kat_v2(Some(CodecToken::Vp8));
+    let refused = auth.install(&vp8, wire(&vp8));
+    assert_eq!(
+        refused,
+        Err(BindingError::CodecChanged {
+            held: "h264",
+            got: "vp8"
+        })
+    );
+    assert_eq!(
+        refused.unwrap_err().refusal().as_str(),
+        "av_binding_codec_changed"
+    );
+    let mut later = kat_v2(Some(CodecToken::Vp8));
+    later.epoch = Epoch(6);
+    assert!(
+        matches!(
+            auth.install(&later, wire(&later)),
+            Err(BindingError::CodecChanged { .. })
+        ),
+        "in any epoch"
+    );
+    let mut same = kat_v2(Some(CodecToken::H264));
+    same.epoch = Epoch(6);
+    assert_eq!(auth.install(&same, wire(&same)), Ok(()));
+    let v1 = kat_v2(None);
+    assert_eq!(auth.install(&v1, wire(&v1)), Ok(()), "v1 names no codec");
+    assert_eq!(auth.codec_of(h264.stream), Some(CodecToken::H264));
+}
+
+/// A relay forwards each held binding's v1 encoding to every new leg and
+/// its v2 encoding only to a peer that takes v2.
+#[test]
+fn a_relay_forwards_v2_only_to_peers_that_take_it() {
+    let auth = ChunkAuth::new("room-kat");
+    let v1 = kat_v2(None);
+    let v2 = kat_v2(Some(CodecToken::Av1));
+    auth.install(&v1, Arc::new(v1.to_bytes())).expect("v1");
+    auth.install(&v2, Arc::new(v2.to_bytes())).expect("v2");
+    let versions = |ok: bool| -> Vec<Option<u8>> {
+        let mut v: Vec<Option<u8>> = auth
+            .bindings_except("someone-else", ok)
+            .iter()
+            .map(|w| StreamKeyBinding::version_of(w))
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(versions(false), [Some(1)]);
+    assert_eq!(versions(true), [Some(1), Some(BINDING_VERSION_V2)]);
+    assert!(
+        auth.bindings_except("node-kat-a", true).is_empty(),
+        "never its own"
+    );
 }

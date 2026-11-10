@@ -128,11 +128,68 @@ pub const ML_DSA_65_SIG_LEN: usize = 3309;
 /// source timestamp to the signed bytes; a `v1` trailer does not verify.
 const CHUNK_SIG_DOMAIN: &[u8] = b"ciris-edge:av-chunk-sig:v2";
 
-/// The domain tag of a binding's hybrid signature.
+/// The domain tag of a v1 binding's hybrid signature.
 const BINDING_DOMAIN: &[u8] = b"ciris-edge:av-stream-key:v1";
+/// The domain tag of a v2 binding's hybrid signature (it names the codec).
+const BINDING_DOMAIN_V2: &[u8] = b"ciris-edge:av-stream-key:v2";
 
-/// The binding's encoding version.
+/// The v1 binding's encoding version (no codec).
 const BINDING_VERSION: u8 = 1;
+/// The v2 binding's encoding version: v1's fields, then a signed codec token.
+pub const BINDING_VERSION_V2: u8 = 2;
+
+/// The codec a v2 binding names (CC 5.3.3.2.1, rc17 token table). The chunk
+/// header's `codec_id` carries only the LAYER class; the binding names the
+/// codec, one per stream for its life (a codec change is a new join nonce
+/// and a new stream).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodecToken {
+    /// AV1, under `0x01` (SVC).
+    Av1,
+    /// H.264, under `0x04` (temporal-layered, one spatial layer).
+    H264,
+    /// VP8, under `0x04`.
+    Vp8,
+    /// VP9, under `0x04`.
+    Vp9,
+    /// Opus (audio), under `0xFF` (codec-opaque).
+    Opus,
+}
+
+impl CodecToken {
+    /// Every registered token.
+    pub const ALL: [Self; 5] = [Self::Av1, Self::H264, Self::Vp8, Self::Vp9, Self::Opus];
+
+    /// The token's wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Av1 => "av1",
+            Self::H264 => "h264",
+            Self::Vp8 => "vp8",
+            Self::Vp9 => "vp9",
+            Self::Opus => "opus",
+        }
+    }
+
+    /// The token for a wire spelling; `None` for anything unregistered
+    /// (`opaque` is not a token).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+
+    /// The layer class (`realtime_av::CODEC_*`) the codec rides under.
+    #[must_use]
+    pub const fn class(self) -> u8 {
+        use crate::transport::realtime_av::{CODEC_AV1_SVC, CODEC_OPAQUE, CODEC_TEMPORAL_LAYERED};
+        match self {
+            Self::Av1 => CODEC_AV1_SVC,
+            Self::H264 | Self::Vp8 | Self::Vp9 => CODEC_TEMPORAL_LAYERED,
+            Self::Opus => CODEC_OPAQUE,
+        }
+    }
+}
 
 /// The tag that starts every binding part: `"CSKB" ‖ version ‖ id[8] ‖ index ‖
 /// count ‖ payload`.
@@ -228,6 +285,8 @@ pub enum AvAuthRefusal {
     BindingSignatureUnverified,
     /// A binding for an epoch older than the two the receiver holds.
     BindingStaleEpoch,
+    /// A v2 binding naming another codec than its stream is bound to.
+    BindingCodecChanged,
     /// A chunk too short to carry its 64-byte trailer.
     ChunkTrailerMissing,
     /// A chunk whose trailer does not verify under the bound key.
@@ -238,7 +297,7 @@ pub enum AvAuthRefusal {
 
 impl AvAuthRefusal {
     /// Every token, in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::BindingPartMalformed,
         Self::BindingMalformed,
         Self::BindingOtherRoom,
@@ -246,6 +305,7 @@ impl AvAuthRefusal {
         Self::BindingStreamNotDerived,
         Self::BindingSignatureUnverified,
         Self::BindingStaleEpoch,
+        Self::BindingCodecChanged,
         Self::ChunkTrailerMissing,
         Self::ChunkTrailerInvalid,
         Self::ChunkUnbound,
@@ -262,6 +322,7 @@ impl AvAuthRefusal {
             Self::BindingStreamNotDerived => "av_binding_stream_not_derived",
             Self::BindingSignatureUnverified => "av_binding_signature_unverified",
             Self::BindingStaleEpoch => "av_binding_stale_epoch",
+            Self::BindingCodecChanged => "av_binding_codec_changed",
             Self::ChunkTrailerMissing => "av_chunk_trailer_missing",
             Self::ChunkTrailerInvalid => "av_chunk_trailer_invalid",
             Self::ChunkUnbound => "av_chunk_unbound",
@@ -416,6 +477,9 @@ pub struct StreamKeyBinding {
     pub sig_ed25519: Vec<u8>,
     /// The ML-DSA-65 half (over the signed bytes ‖ the Ed25519 signature).
     pub sig_ml_dsa_65: Vec<u8>,
+    /// The codec the stream carries: `Some` makes this a v2 binding (signed
+    /// under the v2 domain), `None` a v1 one, which names no codec.
+    pub codec: Option<CodecToken>,
 }
 
 /// Why a binding was refused.
@@ -439,6 +503,15 @@ pub enum BindingError {
     /// Older than the epochs this receiver holds for the stream.
     #[error("binding for epoch {0} is older than the stream's held epochs")]
     Stale(u64),
+    /// A v2 binding naming another codec than the one already bound to its
+    /// stream: one codec per stream for its life.
+    #[error("the stream is bound to codec {held}, not {got}")]
+    CodecChanged {
+        /// The codec the stream is bound to.
+        held: &'static str,
+        /// The codec this binding names.
+        got: &'static str,
+    },
 }
 
 impl BindingError {
@@ -452,6 +525,7 @@ impl BindingError {
             Self::NotThePublishersStream(_) => AvAuthRefusal::BindingStreamNotDerived,
             Self::Signature(_) => AvAuthRefusal::BindingSignatureUnverified,
             Self::Stale(_) => AvAuthRefusal::BindingStaleEpoch,
+            Self::CodecChanged { .. } => AvAuthRefusal::BindingCodecChanged,
         }
     }
 }
@@ -499,22 +573,45 @@ impl<'a> Reader<'a> {
 impl StreamKeyBinding {
     /// The bytes before the signatures (the encoding's first half).
     fn unsigned_body(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + 4 + self.room.len() + self.publisher.len() + 104);
-        out.push(BINDING_VERSION);
+        let mut out = Vec::with_capacity(1 + 4 + self.room.len() + self.publisher.len() + 112);
+        out.push(self.version());
         put_str(&mut out, &self.room);
         put_str(&mut out, &self.publisher);
         out.extend_from_slice(&self.join_nonce);
         out.extend_from_slice(&self.stream.0);
         out.extend_from_slice(&self.epoch.0.to_be_bytes());
         out.extend_from_slice(&self.chunk_key);
+        if let Some(codec) = self.codec {
+            put_str(&mut out, codec.as_str());
+        }
         out
+    }
+
+    /// The encoding version: 2 when the binding names a codec, else 1.
+    #[must_use]
+    pub const fn version(&self) -> u8 {
+        if self.codec.is_some() {
+            BINDING_VERSION_V2
+        } else {
+            BINDING_VERSION
+        }
+    }
+
+    /// The version of an encoded binding (its first byte), without parsing.
+    #[must_use]
+    pub fn version_of(wire: &[u8]) -> Option<u8> {
+        wire.first().copied()
     }
 
     /// The bytes the publisher's hybrid signature covers: a domain tag, then
     /// the unsigned body.
     #[must_use]
     pub fn signed_bytes(&self) -> Vec<u8> {
-        let mut out = BINDING_DOMAIN.to_vec();
+        let mut out = if self.codec.is_some() {
+            BINDING_DOMAIN_V2.to_vec()
+        } else {
+            BINDING_DOMAIN.to_vec()
+        };
         out.extend_from_slice(&self.unsigned_body());
         out
     }
@@ -533,6 +630,22 @@ impl StreamKeyBinding {
         epoch: Epoch,
         chunk_key: [u8; 32],
     ) -> Result<Self, ChunkKeyError> {
+        Self::sign_with_codec(signer, room, join_nonce, stream, epoch, chunk_key, None).await
+    }
+
+    /// [`Self::sign`], naming `codec` (`Some`: a v2 binding).
+    ///
+    /// # Errors
+    /// As [`Self::sign`].
+    pub async fn sign_with_codec(
+        signer: &LocalSigner,
+        room: &str,
+        join_nonce: [u8; 32],
+        stream: StreamId,
+        epoch: Epoch,
+        chunk_key: [u8; 32],
+        codec: Option<CodecToken>,
+    ) -> Result<Self, ChunkKeyError> {
         if call_stream_id(room, &signer.key_id, &join_nonce) != stream {
             return Err(ChunkKeyError::Binding(format!(
                 "stream is not {}'s in room {room}",
@@ -548,6 +661,7 @@ impl StreamKeyBinding {
             chunk_key,
             sig_ed25519: Vec::new(),
             sig_ml_dsa_65: Vec::new(),
+            codec,
         };
         let (ed_b64, pq_b64) =
             crate::identity::sign_bound_hybrid(signer, &b.signed_bytes(), "stream key binding")
@@ -582,7 +696,8 @@ impl StreamKeyBinding {
             return Err(BindingError::Malformed("too long"));
         }
         let mut r = Reader(b);
-        if r.array::<1>()?[0] != BINDING_VERSION {
+        let version = r.array::<1>()?[0];
+        if version != BINDING_VERSION && version != BINDING_VERSION_V2 {
             return Err(BindingError::Malformed("version"));
         }
         let room = r.string()?;
@@ -591,6 +706,11 @@ impl StreamKeyBinding {
         let stream = StreamId(r.array::<32>()?);
         let epoch = Epoch(u64::from_be_bytes(r.array::<8>()?));
         let chunk_key = r.array::<32>()?;
+        let codec = if version == BINDING_VERSION_V2 {
+            Some(CodecToken::parse(&r.string()?).ok_or(BindingError::Malformed("codec"))?)
+        } else {
+            None
+        };
         let n = r.len16()?;
         let sig_ed25519 = r.take(n)?.to_vec();
         let n = r.len16()?;
@@ -611,6 +731,7 @@ impl StreamKeyBinding {
             chunk_key,
             sig_ed25519,
             sig_ml_dsa_65,
+            codec,
         })
     }
 
@@ -865,8 +986,11 @@ pub struct Bound {
     pub publisher: Arc<str>,
     /// Its chunk key for the epoch.
     pub key: [u8; 32],
-    /// The binding's encoding, to forward.
-    pub wire: Arc<Vec<u8>>,
+    /// The binding's v1 encoding, to forward (`None` when only a v2 one came).
+    pub wire: Option<Arc<Vec<u8>>>,
+    /// Its v2 encoding (it names the codec), to forward to peers that take
+    /// v2.
+    pub wire_v2: Option<Arc<Vec<u8>>>,
 }
 
 /// Why a chunk was refused.
@@ -923,6 +1047,9 @@ struct Held {
     streams: HashMap<Arc<str>, VecDeque<StreamId>>,
     /// Binding ids already verified and installed.
     seen: VecDeque<[u8; 8]>,
+    /// The codec each stream's v2 bindings named: one per stream for its
+    /// life.
+    codecs: HashMap<StreamId, CodecToken>,
 }
 
 /// What a completed binding came to.
@@ -1054,13 +1181,43 @@ impl ChunkAuth {
         if epochs.len() >= 2 && epoch < epochs[epochs.len() - 2] {
             return Err(BindingError::Stale(epoch));
         }
+        // One codec per stream for its life (CC 5.3.3.2.1 rc17): a v2
+        // binding naming another codec than the stream's is refused, in any
+        // epoch. A codec change is a new join nonce, hence a new stream.
+        if let Some(got) = binding.codec {
+            match held.codecs.get(&stream) {
+                Some(held_codec) if *held_codec != got => {
+                    return Err(BindingError::CodecChanged {
+                        held: held_codec.as_str(),
+                        got: got.as_str(),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    held.codecs.insert(stream, got);
+                }
+            }
+        }
         let publisher: Arc<str> = Arc::from(binding.publisher.as_str());
+        let v2 = binding.codec.is_some();
+        // The v1 and v2 encodings of one (stream, epoch) bind the same key:
+        // keep both, to forward each to the peers that take it.
+        let (mut wire_v1, mut wire_v2) = match held.bound.get(&(stream, epoch)) {
+            Some(b) if b.key == binding.chunk_key => (b.wire.clone(), b.wire_v2.clone()),
+            _ => (None, None),
+        };
+        if v2 {
+            wire_v2 = Some(wire);
+        } else {
+            wire_v1 = Some(wire);
+        }
         held.bound.insert(
             (stream, epoch),
             Bound {
                 publisher: Arc::clone(&publisher),
                 key: binding.chunk_key,
-                wire,
+                wire: wire_v1,
+                wire_v2,
             },
         );
         // The two newest epochs of the stream.
@@ -1085,6 +1242,7 @@ impl ChunkAuth {
         };
         if let Some(old) = evicted {
             held.bound.retain(|(s, _), _| *s != old);
+            held.codecs.remove(&old);
         }
         Ok(())
     }
@@ -1096,15 +1254,25 @@ impl ChunkAuth {
     }
 
     /// Every held binding whose publisher is not `except`, to send on a new
-    /// leg (a relay's).
+    /// leg (a relay's): each v1 encoding, and each v2 one too when the peer
+    /// takes v2 (`v2_ok`).
     #[must_use]
-    pub fn bindings_except(&self, except: &str) -> Vec<Arc<Vec<u8>>> {
+    pub fn bindings_except(&self, except: &str, v2_ok: bool) -> Vec<Arc<Vec<u8>>> {
         self.held()
             .bound
             .values()
             .filter(|b| &*b.publisher != except)
-            .map(|b| Arc::clone(&b.wire))
+            .flat_map(|b| {
+                let v2 = b.wire_v2.clone().filter(|_| v2_ok);
+                b.wire.clone().into_iter().chain(v2)
+            })
             .collect()
+    }
+
+    /// The codec `stream`'s v2 bindings named, if any came.
+    #[must_use]
+    pub fn codec_of(&self, stream: StreamId) -> Option<CodecToken> {
+        self.held().codecs.get(&stream).copied()
     }
 
     /// **The per-chunk check**: the chunk's signature (its last
