@@ -243,7 +243,7 @@ fn head_part(r: &mut Back<'_>) -> Result<(Manifest, [u8; 64]), ManifestRefusal> 
     let sig = r.arr::<64>()?;
     let k = usize::from(r.u8()?);
     let m = usize::from(r.u8()?);
-    let flags = r.u8()?;
+    let flag_bits = r.u8()?;
     let frame_seq = u32::from_be_bytes(r.arr::<4>()?);
     let source_ms = u64::from_be_bytes(r.arr::<8>()?);
     let m_total = u16::from_be_bytes(r.arr::<2>()?);
@@ -259,7 +259,7 @@ fn head_part(r: &mut Back<'_>) -> Result<(Manifest, [u8; 64]), ManifestRefusal> 
             m_total,
             source_ms,
             frame_seq,
-            flags,
+            flags: flag_bits,
             conts,
             frags,
         },
@@ -484,7 +484,7 @@ pub enum Fit {
 /// One stream-epoch's installed frames.
 #[derive(Debug, Default)]
 pub struct Frames {
-    frames: BTreeMap<u64, Installed>,
+    installed: BTreeMap<u64, Installed>,
     commits: usize,
     /// The lowest `chunk_seq` still covered by a retained frame's range
     /// after an eviction (everything below it is gone).
@@ -506,7 +506,7 @@ impl Frames {
         head_unit: &[u8],
         commits: impl IntoIterator<Item = (Commit, u64)>,
     ) -> Result<bool, ManifestRefusal> {
-        if let Some(f) = self.frames.get(&start) {
+        if let Some(f) = self.installed.get(&start) {
             return if f.head == head_unit {
                 Ok(false)
             } else {
@@ -515,7 +515,7 @@ impl Frames {
         }
         let expect: HashMap<Commit, u64> = commits.into_iter().collect();
         self.commits += expect.len();
-        self.frames.insert(
+        self.installed.insert(
             start,
             Installed {
                 start,
@@ -531,11 +531,11 @@ impl Frames {
     }
 
     fn bound(&mut self) {
-        while self.frames.len() > MAX_FRAMES || self.commits > MAX_COMMITS {
-            let Some((&k, _)) = self.frames.iter().next() else {
+        while self.installed.len() > MAX_FRAMES || self.commits > MAX_COMMITS {
+            let Some((&k, _)) = self.installed.iter().next() else {
                 break;
             };
-            if let Some(f) = self.frames.remove(&k) {
+            if let Some(f) = self.installed.remove(&k) {
                 self.commits -= f.expect.len();
                 self.evicted_below = Some(self.evicted_below.map_or(f.end, |e| e.max(f.end)));
             }
@@ -545,13 +545,13 @@ impl Frames {
     /// Where `seq`'s chunk with commitment `c` stands.
     #[must_use]
     pub fn fit(&self, seq: u64, c: &Commit) -> Fit {
-        for f in self.frames.values() {
+        for f in self.installed.values() {
             if f.expect.get(c) == Some(&seq) {
                 return Fit::Verified;
             }
         }
         if let Some(f) = self
-            .frames
+            .installed
             .values()
             .find(|f| (f.start..f.end).contains(&seq))
         {
@@ -561,7 +561,7 @@ impl Frames {
         }
         if self.evicted_below.is_some_and(|e| seq < e)
             && !self
-                .frames
+                .installed
                 .values()
                 .any(|f| (f.start..f.end).contains(&seq))
         {
@@ -579,7 +579,7 @@ impl Frames {
         commits: impl IntoIterator<Item = (Commit, u64)>,
     ) -> bool {
         let Some(f) = self
-            .frames
+            .installed
             .values_mut()
             .find(|f| f.expect.get(c) == Some(&seq))
         else {
@@ -601,13 +601,13 @@ impl Frames {
     /// Frames installed now.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.frames.len()
+        self.installed.len()
     }
 
     /// Whether none is.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
+        self.installed.is_empty()
     }
 }
 
@@ -888,11 +888,11 @@ mod tests {
     /// key, or the head moved to another slot does not.
     #[test]
     fn the_head_signs_f0_and_a_stripped_head_verifies_alone() {
-        let (k, pubk) = key(0x0c);
-        let (forger, _) = key(0x0f);
-        let h = header(40);
+        let (signer, pubk) = key(0x0c);
+        let (other_key, _) = key(0x0f);
+        let hdr = header(40);
         let frag0 = aead(200, 0x33);
-        let f0 = frag_commit(&h, &frag0);
+        let f0 = frag_commit(&hdr, &frag0);
         let man = Manifest {
             n: 3,
             m_total: 0,
@@ -902,21 +902,21 @@ mod tests {
             conts: vec![],
             frags: vec![[1; 16], [2; 16]],
         };
-        let sig = sign(&k, &manifest_msg(&h, &man, &f0));
-        assert!(verify(&pubk, &manifest_msg(&h, &man, &f0), &sig));
+        let sig = sign(&signer, &manifest_msg(&hdr, &man, &f0));
+        assert!(verify(&pubk, &manifest_msg(&hdr, &man, &f0), &sig));
         let mut flipped = frag0.clone();
         flipped[0] ^= 1;
         assert!(!verify(
             &pubk,
-            &manifest_msg(&h, &man, &frag_commit(&h, &flipped)),
+            &manifest_msg(&hdr, &man, &frag_commit(&hdr, &flipped)),
             &sig
         ));
         assert!(
             !verify(&pubk, &manifest_msg(&header(41), &man, &f0), &sig),
             "another slot"
         );
-        let forged = sign(&forger, &manifest_msg(&h, &man, &f0));
-        assert!(!verify(&pubk, &manifest_msg(&h, &man, &f0), &forged));
+        let forged = sign(&other_key, &manifest_msg(&hdr, &man, &f0));
+        assert!(!verify(&pubk, &manifest_msg(&hdr, &man, &f0), &forged));
         // Stripped: F0 carried, the same signature.
         let stripped = encode(&Trailer::Stripped {
             f0,
@@ -933,10 +933,10 @@ mod tests {
         else {
             panic!("stripped")
         };
-        assert!(verify(&pubk, &manifest_msg(&h, &manifest, &g), &s));
+        assert!(verify(&pubk, &manifest_msg(&hdr, &manifest, &g), &s));
         let mut bad = g;
         bad[0] ^= 1;
-        assert!(!verify(&pubk, &manifest_msg(&h, &manifest, &bad), &s));
+        assert!(!verify(&pubk, &manifest_msg(&hdr, &manifest, &bad), &s));
     }
 
     /// §5.5 — the layout: everything in the head while it fits; then the
