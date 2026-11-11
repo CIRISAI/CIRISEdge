@@ -6360,7 +6360,12 @@ async fn reorder_loop(
             Some(deadline) => {
                 tokio::select! {
                     h = heard.recv() => match h {
-                        Some(h) => take_heard(&mut window, h),
+                        Some(h) => {
+                            if h.noop {
+                                frames_of.pass(h.frame.stream, h.frame.layer, h.frame.chunk_seq.0);
+                            }
+                            take_heard(&mut window, h)
+                        }
                         None => return,
                     },
                     () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
@@ -6369,7 +6374,12 @@ async fn reorder_loop(
                 }
             }
             None => match heard.recv().await {
-                Some(h) => take_heard(&mut window, h),
+                Some(h) => {
+                    if h.noop {
+                        frames_of.pass(h.frame.stream, h.frame.layer, h.frame.chunk_seq.0);
+                    }
+                    take_heard(&mut window, h)
+                }
                 None => return,
             },
         };

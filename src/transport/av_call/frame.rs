@@ -176,6 +176,11 @@ struct Partial {
 #[derive(Default)]
 pub struct Reassembler {
     partial: Option<Partial>,
+    /// v45.1 (frame-auth §5.4) — slots of this layer that carried a verified
+    /// continuation: a manifest frame's fragments sit past its
+    /// continuations, so the expected `chunk_seq` of fragment `j` skips
+    /// them. Order-independent; the newest few hundred are kept.
+    passed: std::collections::BTreeSet<u64>,
     /// The frame (epoch, first seq) whose start was lost: its later
     /// fragments are dropped without counting it again.
     orphan: Option<(Epoch, u64)>,
@@ -191,6 +196,14 @@ pub struct Reassembled {
 }
 
 impl Reassembler {
+    /// v45.1 — slot `seq` carried a verified continuation of this layer.
+    pub fn pass(&mut self, seq: u64) {
+        self.passed.insert(seq);
+        while self.passed.len() > 512 {
+            self.passed.pop_first();
+        }
+    }
+
     /// Take one released chunk of a framed stream (a non-`0xFF` one: the
     /// caller passes audio through).
     pub fn push(&mut self, chunk: ReceivedFrame) -> Reassembled {
@@ -221,7 +234,13 @@ impl Reassembler {
                 out.refused.push(FrameRefusal::CrossesEpoch);
                 self.orphan = frame_start.map(|f| (chunk.epoch, f));
                 return out;
-            } else if seq != p.first_seq + u64::from(index) || index != p.next {
+            } else if seq
+                != p.first_seq
+                    + u64::from(index)
+                    + u64::try_from(self.passed.range(p.first_seq + 1..seq).count())
+                        .unwrap_or(u64::MAX)
+                || index != p.next
+            {
                 // A fragment the window gave up on lies between: the open
                 // frame is incomplete, and this fragment's frame (another
                 // one, or the same past the hole) has lost its start.
@@ -360,6 +379,16 @@ pub struct Reassemblers {
 pub const MAX_LAYER_SLOTS_PER_STREAM: usize = 16;
 
 impl Reassemblers {
+    /// v45.1 — slot `seq` of `(stream, layer)` carried a verified
+    /// continuation ([`Reassembler::pass`]).
+    pub fn pass(&mut self, stream: StreamId, layer: ChunkLayer, seq: u64) {
+        if self.slots.len() < MAX_LAYER_SLOTS_PER_STREAM * 64
+            || self.slots.contains_key(&(stream, layer))
+        {
+            self.slots.entry((stream, layer)).or_default().pass(seq);
+        }
+    }
+
     /// Take one released chunk: an unframed stream's (`framing` 0) or an
     /// audio (`0xFF`) chunk passes through as a frame; a framed stream's
     /// other chunks go through its (stream, layer) reassembler.
