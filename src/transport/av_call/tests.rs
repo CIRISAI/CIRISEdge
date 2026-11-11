@@ -1147,12 +1147,32 @@ fn one_legs_proof_does_not_pass_a_gap_another_leg_may_fill() {
         vec![(1, 1), (1, 2)]
     );
     assert_eq!((w.counts().declined, w.counts().skipped), (0, 0));
-    // A leg silent for a window no longer counts: LEG2 stops, LEG1's proof
-    // alone passes the next gap.
+    // Silent for less than the horizon, LEG2 still holds the vote even
+    // though it is past the window (a lagging path is the one that fills
+    // gaps): the next gap waits its deadline, as before 45.1.
     let t3 = t2 + REORDER_WINDOW_MAX;
+    assert!(w
+        .push_on(frame(S1, 1, 4), t3, LEG1, Some((1, 2)))
+        .is_empty());
+    let due = w.next_deadline().expect("held");
+    assert_eq!(keys(&w.tick(due)), vec![(1, 4)]);
+    assert_eq!((w.counts().declined, w.counts().skipped), (0, 1));
+    // The A8 shape: the publisher pauses past the horizon (a re-announce),
+    // so every leg is silent in wall time, but LEG2 is a few chunks behind:
+    // it still votes, and the gap waits its deadline.
+    let t4 = t2 + LEG_ACCOUNT_HORIZON;
+    assert!(w
+        .push_on(frame(S1, 1, 6), t4, LEG1, Some((1, 4)))
+        .is_empty());
+    let due = w.next_deadline().expect("held");
+    assert_eq!(keys(&w.tick(due)), vec![(1, 6)]);
+    assert_eq!((w.counts().declined, w.counts().skipped), (0, 2));
+    // Long silent AND the stream far past it: LEG2 has stopped, and LEG1's
+    // proof alone passes the gap.
+    let far = 7 + LEG_VOTE_SPAN + 30;
     assert_eq!(
-        keys(&w.push_on(frame(S1, 1, 4), t3, LEG1, Some((1, 2)))),
-        vec![(1, 4)]
+        keys(&w.push_on(frame(S1, 1, far), due, LEG1, Some((1, 6)))),
+        vec![(1, far)]
     );
-    assert_eq!(w.counts().declined, 1);
+    assert_eq!(w.counts().declined, far - 7);
 }

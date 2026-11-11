@@ -28,7 +28,7 @@ Call media recovery (`docs/design/45.1-call-recovery.md`). Wire backward compati
   `leg_state`) and `Call::leg_states()` (Python `leg_states()`): up while a link either way is up
   or the member's media arrived on some path within 1.5 s.
 - **Filtered gaps no longer stall the stream.** The reorder window passes a `chunk_seq` gap at
-  once when every leg that delivered the stream within the window proves, by an unbroken hop
+  once when every leg still carrying the stream proves, by an unbroken hop
   counter on its own sealed link, that it never sent those chunks (a layer it filters, a shed,
   a standby). Audio behind a filtered video layer is no longer held up to 100 ms per gap. Such
   passes count `ReorderCounts::declined` and `av_reorder_declined`, not `skipped`.

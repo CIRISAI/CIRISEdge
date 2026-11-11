@@ -1339,12 +1339,36 @@ struct StreamWindow {
 #[derive(Debug, Clone, Copy)]
 struct LegMark {
     last_at: Instant,
+    last_key: (u64, u64),
     covered: Option<(u64, u64)>,
+}
+
+impl LegMark {
+    /// Whether this leg still votes on a gap ending at `head` at `now`.
+    fn votes(&self, head: (u64, u64), now: Instant) -> bool {
+        now.saturating_duration_since(self.last_at) < LEG_ACCOUNT_HORIZON
+            || (self.last_key.0 == head.0
+                && head.1.saturating_sub(self.last_key.1) <= LEG_VOTE_SPAN)
+    }
 }
 
 /// v45.1 — legs a stream's window remembers at most; past it, the one heard
 /// longest ago goes.
 const MAX_LEGS_PER_STREAM: usize = 8;
+
+/// v45.1 — a leg keeps its vote on a gap (it must account for it before the
+/// window passes it unwaited) until it has been silent this long AND the
+/// stream has moved [`LEG_VOTE_SPAN`] chunks past what it last delivered.
+/// Either alone is wrong: a publisher that pauses (a re-announce, a mute)
+/// ages every leg in wall time while the slow path is still one chunk
+/// behind (the A8 witness), and a keyframe burst puts a lagging relay leg
+/// a hundred chunks behind within 60 ms. A lagging path is exactly the one
+/// that fills gaps; only a leg that is both long silent and far behind has
+/// stopped. Until then the gap waits its deadline as before 45.1.
+pub const LEG_ACCOUNT_HORIZON: Duration = Duration::from_secs(1);
+
+/// v45.1 — see [`LEG_ACCOUNT_HORIZON`].
+pub const LEG_VOTE_SPAN: u64 = 64;
 
 impl StreamWindow {
     fn new() -> Self {
@@ -1383,9 +1407,13 @@ impl StreamWindow {
         let resolved = self.next.map(|(e, n)| (e, n.saturating_sub(1)));
         let m = self.legs.entry(leg).or_insert(LegMark {
             last_at: now,
+            last_key: key,
             covered: None,
         });
         m.last_at = now;
+        if m.last_key < key {
+            m.last_key = key;
+        }
         let joined = clean_since.is_some_and(|prev| {
             prev.0 == key.0
                 && prev < key
@@ -1397,18 +1425,13 @@ impl StreamWindow {
     }
 
     /// v45.1 — whether every chunk in `next..head` (one epoch) is proved
-    /// never sent by every leg that delivered this stream within the window.
+    /// never sent by every leg that still votes ([`LEG_ACCOUNT_HORIZON`]).
     fn gap_declined(&self, next: (u64, u64), head: (u64, u64), now: Instant) -> bool {
         if next.0 != head.0 || head.1 == 0 {
             return false;
         }
         let need = (head.0, head.1 - 1);
-        let window = self.window();
-        let mut active = self
-            .legs
-            .values()
-            .filter(|m| now.saturating_duration_since(m.last_at) < window)
-            .peekable();
+        let mut active = self.legs.values().filter(|m| m.votes(head, now)).peekable();
         active.peek().is_some() && active.all(|m| m.covered.is_some_and(|c| c >= need))
     }
 
@@ -1484,8 +1507,8 @@ impl ReorderWindow {
     /// sent on the link was lost or refused here in between), else `None`.
     /// The hop counter is the nonce of the leg's own sealed link: only the
     /// leg's sender can make one that opens, so the proof says what THAT
-    /// sender did. A gap every leg that delivered the stream within the
-    /// window proved it never sent is passed at once and counted
+    /// sender did. A gap every leg that still votes on it
+    /// ([`LEG_ACCOUNT_HORIZON`]) proved it never sent is passed at once and counted
     /// `declined`; one any such leg cannot account for is waited for as
     /// before. A lying sender can thus stop the wait only for chunks it
     /// alone would have carried.
