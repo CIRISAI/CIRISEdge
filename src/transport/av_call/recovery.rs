@@ -80,8 +80,9 @@ pub const fn merge_since(a: Option<u32>, b: Option<u32>) -> Option<u32> {
 /// What one ask came to at one hop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// Put out now, carrying this `since`.
-    Emit(Option<u32>),
+    /// Put out now, carrying this `since`, and cold (W28) when every ask it
+    /// carries was cold.
+    Emit(Option<u32>, bool),
     /// Folded into the key's pending trail.
     Coalesced,
     /// A switch point already published repairs it: dropped.
@@ -89,9 +90,19 @@ pub enum Verdict {
 }
 
 /// What a pending trail needs: a switch point past this `since` (`None`:
-/// any switch point after now).
+/// any switch point after now), and whether every ask folded in was cold
+/// (W28: a joiner's first switch point, not loss).
 #[derive(Debug, Clone, Copy)]
-struct Need(Option<u32>);
+struct Need(Option<u32>, bool);
+
+/// Fold one more ask into a pending need: the later `since`, cold only while
+/// every ask is.
+const fn fold(prev: Option<Need>, since: Option<u32>, cold: bool) -> Need {
+    match prev {
+        Some(Need(s, c)) => Need(merge_since(s, since), c && cold),
+        None => Need(since, cold),
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Slot {
@@ -113,17 +124,36 @@ impl Coalescer {
     /// One ask for `key` at `now` needing a switch point past `since`, from
     /// a child (folded into the key's trail when the interval is closed).
     pub fn offer(&mut self, now_ms: u64, key: KfKey, since: Option<u32>) -> Verdict {
-        self.offer_kept(now_ms, key, since, true)
+        self.offer_kept(now_ms, key, since, false, true)
+    }
+
+    /// [`Self::offer`] with the ask's cause: `cold` (W28) when the asker
+    /// never had a switch point on `key`.
+    pub fn offer_as(&mut self, now_ms: u64, key: KfKey, since: Option<u32>, cold: bool) -> Verdict {
+        self.offer_kept(now_ms, key, since, cold, true)
     }
 
     /// This node's own application's ask: inside a closed interval it is
     /// dropped (`Coalesced`), never kept for the trail, so a receiver that
     /// asks twice sends once and its app asks again if still broken.
-    pub fn offer_local(&mut self, now_ms: u64, key: KfKey, since: Option<u32>) -> Verdict {
-        self.offer_kept(now_ms, key, since, false)
+    pub fn offer_local(
+        &mut self,
+        now_ms: u64,
+        key: KfKey,
+        since: Option<u32>,
+        cold: bool,
+    ) -> Verdict {
+        self.offer_kept(now_ms, key, since, cold, false)
     }
 
-    fn offer_kept(&mut self, now_ms: u64, key: KfKey, since: Option<u32>, keep: bool) -> Verdict {
+    fn offer_kept(
+        &mut self,
+        now_ms: u64,
+        key: KfKey,
+        since: Option<u32>,
+        cold: bool,
+        keep: bool,
+    ) -> Verdict {
         self.make_room(key);
         let slot = self.slots.entry(key).or_default();
         if repairs(slot.switch_point, since) {
@@ -134,12 +164,12 @@ impl Coalescer {
             .is_none_or(|t| now_ms.saturating_sub(t) >= KEYFRAME_REQUEST_MIN_INTERVAL_MS);
         if open {
             // Anything still pending rides this output.
-            let since = merge_since(slot.pending.take().and_then(|n| n.0), since);
+            let Need(since, cold) = fold(slot.pending.take(), since, cold);
             slot.last_out_ms = Some(now_ms);
-            Verdict::Emit(since)
+            Verdict::Emit(since, cold)
         } else {
             if keep {
-                slot.pending = Some(Need(merge_since(slot.pending.and_then(|n| n.0), since)));
+                slot.pending = Some(fold(slot.pending, since, cold));
             }
             Verdict::Coalesced
         }
@@ -165,9 +195,10 @@ impl Coalescer {
     }
 
     /// The pending trails whose interval ran by `now`: each put out once,
-    /// with its merged `since` (asks a switch point repaired meanwhile were
-    /// already dropped by [`Self::on_switch_point`]).
-    pub fn due(&mut self, now_ms: u64) -> Vec<(KfKey, Option<u32>)> {
+    /// with its merged `since` and whether every ask in it was cold (asks a
+    /// switch point repaired meanwhile were already dropped by
+    /// [`Self::on_switch_point`]).
+    pub fn due(&mut self, now_ms: u64) -> Vec<(KfKey, Option<u32>, bool)> {
         let mut out = Vec::new();
         for (key, slot) in &mut self.slots {
             let ran = slot
@@ -176,9 +207,9 @@ impl Coalescer {
             if !ran {
                 continue;
             }
-            if let Some(Need(since)) = slot.pending.take() {
+            if let Some(Need(since, cold)) = slot.pending.take() {
                 slot.last_out_ms = Some(now_ms);
-                out.push((*key, since));
+                out.push((*key, since, cold));
             }
         }
         out
@@ -300,7 +331,7 @@ mod tests {
         let mut outputs = 0;
         for i in 0..1_000u64 {
             match c.offer(i % 300, key(0), Some(41)) {
-                Verdict::Emit(_) => outputs += 1,
+                Verdict::Emit(..) => outputs += 1,
                 Verdict::Coalesced => {}
                 Verdict::Satisfied => panic!("nothing published yet"),
             }
@@ -311,7 +342,10 @@ mod tests {
         // A straggler that saw up to 43 is repaired by 45 as well.
         assert_eq!(c.offer(5_100, key(0), Some(43)), Verdict::Satisfied);
         // One that saw 45 (lost the keyframe itself) is a new output.
-        assert_eq!(c.offer(5_100, key(0), Some(45)), Verdict::Emit(Some(45)));
+        assert_eq!(
+            c.offer(5_100, key(0), Some(45)),
+            Verdict::Emit(Some(45), false)
+        );
     }
 
     /// Unmarked keyframes: one output at once, one trail at the interval,
@@ -320,7 +354,7 @@ mod tests {
     #[test]
     fn unmarked_keyframes_cost_at_most_one_trail() {
         let mut c = Coalescer::default();
-        assert_eq!(c.offer(0, key(0), Some(41)), Verdict::Emit(Some(41)));
+        assert_eq!(c.offer(0, key(0), Some(41)), Verdict::Emit(Some(41), false));
         for t in 1..999u32 {
             assert_eq!(
                 c.offer(u64::from(t), key(0), Some(41 + t % 3)),
@@ -328,12 +362,16 @@ mod tests {
             );
         }
         assert!(c.due(999).is_empty(), "the interval has not run");
-        assert_eq!(c.due(1_000), vec![(key(0), Some(43))], "the merged trail");
+        assert_eq!(
+            c.due(1_000),
+            vec![(key(0), Some(43), false)],
+            "the merged trail"
+        );
         assert!(c.due(5_000).is_empty(), "one trail, then nothing");
         // Hammering for ten seconds puts out at most one per interval.
         let mut out = 0;
         for t in 1_000..11_000u64 {
-            if matches!(c.offer(t, key(0), Some(50)), Verdict::Emit(_)) {
+            if matches!(c.offer(t, key(0), Some(50)), Verdict::Emit(..)) {
                 out += 1;
             }
             out += c.due(t).len();
@@ -345,12 +383,18 @@ mod tests {
     #[test]
     fn a_local_ask_inside_the_interval_leaves_no_trail() {
         let mut c = Coalescer::default();
-        assert_eq!(c.offer_local(0, key(0), Some(1)), Verdict::Emit(Some(1)));
-        assert_eq!(c.offer_local(10, key(0), Some(2)), Verdict::Coalesced);
+        assert_eq!(
+            c.offer_local(0, key(0), Some(1), false),
+            Verdict::Emit(Some(1), false)
+        );
+        assert_eq!(
+            c.offer_local(10, key(0), Some(2), false),
+            Verdict::Coalesced
+        );
         assert!(c.due(2_000).is_empty());
         assert_eq!(
-            c.offer_local(2_000, key(0), Some(2)),
-            Verdict::Emit(Some(2))
+            c.offer_local(2_000, key(0), Some(2), false),
+            Verdict::Emit(Some(2), false)
         );
     }
 
@@ -360,9 +404,29 @@ mod tests {
     fn keys_are_independent_and_an_empty_since_needs_a_fresh_output() {
         let mut c = Coalescer::default();
         c.on_switch_point(key(0), 10);
-        assert_eq!(c.offer(0, key(0), None), Verdict::Emit(None));
-        assert_eq!(c.offer(0, key(1), Some(3)), Verdict::Emit(Some(3)));
+        assert_eq!(c.offer(0, key(0), None), Verdict::Emit(None, false));
+        assert_eq!(c.offer(0, key(1), Some(3)), Verdict::Emit(Some(3), false));
         assert_eq!(c.offer(10, key(0), Some(9)), Verdict::Satisfied);
+    }
+
+    /// W28 — an output is cold only when every ask it carries was: one
+    /// joiner and one loss in a trail make a loss repair.
+    #[test]
+    fn a_trail_is_cold_only_when_every_ask_in_it_is() {
+        let mut c = Coalescer::default();
+        assert_eq!(c.offer_as(0, key(0), None, true), Verdict::Emit(None, true));
+        assert_eq!(c.offer_as(10, key(0), None, true), Verdict::Coalesced);
+        assert_eq!(c.due(1_000), vec![(key(0), None, true)], "all cold");
+        assert_eq!(c.offer_as(1_010, key(0), None, true), Verdict::Coalesced);
+        assert_eq!(
+            c.offer_as(1_020, key(0), Some(3), false),
+            Verdict::Coalesced
+        );
+        assert_eq!(c.due(2_000), vec![(key(0), Some(3), false)], "one loss");
+        assert_eq!(
+            c.offer_as(3_000, key(0), Some(4), false),
+            Verdict::Emit(Some(4), false)
+        );
     }
 
     #[test]

@@ -4547,11 +4547,13 @@ fn call_event_to_pydict<'py>(
             stream,
             codec_id,
             layer,
+            cold,
         } => {
             d.set_item("kind", "keyframe_requested")?;
             d.set_item("stream_id", pyo3::types::PyBytes::new(py, &stream.0))?;
             d.set_item("codec_id", *codec_id)?;
             d.set_item("layer", (layer.spatial, layer.temporal, layer.quality))?;
+            d.set_item("cold", *cold)?;
         }
         V::LegState { member, state } => {
             d.set_item("kind", "leg_state")?;
@@ -14821,6 +14823,7 @@ mod pyo3_tier2_tests {
                         stream: crate::transport::realtime_av::StreamId([1; 32]),
                         codec_id: 4,
                         layer: crate::transport::realtime_av::ChunkLayer::BASE,
+                        cold: false,
                     },
                     "keyframe_requested",
                 ),

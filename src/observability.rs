@@ -1057,6 +1057,38 @@ pub const AV_KEYFRAME_REQUEST_NO_PARENT: &str = "av_keyframe_request_no_parent";
 /// v45.1 — publisher: a `KeyframeRequested` event raised to the
 /// application.
 pub const AV_KEYFRAME_REQUEST_RAISED: &str = "av_keyframe_request_raised";
+/// v45.1 W28 — publisher: a raised event whose asks were all cold (a joiner's
+/// or a new subtree's first switch point, not loss repair). Also counted in
+/// `av_keyframe_request_raised`.
+pub const AV_KEYFRAME_REQUEST_RAISED_COLD: &str = "av_keyframe_request_raised_cold";
+/// v45.1 §e.1 — receiver: a NACK frame sent for a hop-counter gap.
+pub const AV_NACK_SENT: &str = "av_nack_sent";
+/// v45.1 §e.1 — sender: a NACK frame received.
+pub const AV_NACK_RECEIVED: &str = "av_nack_received";
+/// v45.1 §e.1 — sender: a chunk resent at a new counter for a NACK.
+pub const AV_NACK_RESENT: &str = "av_nack_resent";
+/// v45.1 §e.1 — sender: a NACKed counter sent longer ago than the keep time.
+pub const AV_NACK_EXPIRED: &str = "av_nack_expired";
+/// v45.1 §e.1 — sender: a NACKed counter that carried no resendable chunk
+/// (audio, an enhancement layer), was already answered, never sent, or evicted.
+pub const AV_NACK_UNAVAILABLE: &str = "av_nack_unavailable";
+/// v45.1 §e.1 — sender: a NACKed counter it burned while recovering upstream:
+/// answered with nothing.
+pub const AV_NACK_PLACEHOLDER: &str = "av_nack_placeholder";
+/// v45.1 §e.1 — sender: a NACK naming a link this node does not send the peer
+/// media on: dropped, nothing goes back.
+pub const AV_NACK_REFUSED_NOT_CHILD: &str = "av_nack_refused_not_child";
+/// v45.1 §e.1 — sender: a resend past the child's byte budget (¼ of its base
+/// plus 16 KiB): not sent.
+pub const AV_NACK_REFUSED_RATE: &str = "av_nack_refused_rate";
+/// v45.1 §e.1 — receiver: a gap not NACKed, its link's NACK budget spent.
+pub const AV_NACK_RATE: &str = "av_nack_rate";
+/// v45.1 §e.1 — receiver: a recovering gap still missing at its hold's end:
+/// skipped (also counted `skipped`).
+pub const AV_NACK_GAVE_UP: &str = "av_nack_gave_up";
+/// v45.1 §e.1 — relay: a counter burned on a capable child's link while it
+/// recovers a chunk upstream.
+pub const AV_NACK_BURNED: &str = "av_nack_burned";
 /// v45.1 — reorder-window chunk slots passed at once because every leg
 /// delivering the stream proved (unbroken hop counter on its sealed link) it
 /// never sent them: a filtered layer, a shed, a standby. Not loss.
@@ -2251,6 +2283,18 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_KEYFRAME_REQUEST_REFUSED_UNKNOWN_LAYER,
     AV_KEYFRAME_REQUEST_NO_PARENT,
     AV_KEYFRAME_REQUEST_RAISED,
+    AV_KEYFRAME_REQUEST_RAISED_COLD,
+    AV_NACK_SENT,
+    AV_NACK_RECEIVED,
+    AV_NACK_RESENT,
+    AV_NACK_EXPIRED,
+    AV_NACK_UNAVAILABLE,
+    AV_NACK_PLACEHOLDER,
+    AV_NACK_REFUSED_NOT_CHILD,
+    AV_NACK_REFUSED_RATE,
+    AV_NACK_RATE,
+    AV_NACK_GAVE_UP,
+    AV_NACK_BURNED,
     AV_REORDER_DECLINED,
     AV_CALL_END_FLUSH_UNCONFIRMED,
     AV_CALL_REPLACE_SWITCH_UNCONFIRMED,

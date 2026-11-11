@@ -1351,9 +1351,10 @@ fn call_event_json_is_pinned() {
                     temporal: 2,
                     quality: 0,
                 },
+                cold: true,
             },
             format!(
-                r#"{{"type":"keyframe_requested","stream":"{hs}","codec_id":4,"layer":[1,2,0]}}"#
+                r#"{{"type":"keyframe_requested","stream":"{hs}","codec_id":4,"layer":[1,2,0],"cold":true}}"#
             ),
         ),
         (

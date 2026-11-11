@@ -24,10 +24,19 @@
 //!                   ‖ n u8 ‖ n × (len u16_be ‖ utf8 key id)   (ancestry, root first)
 //! KEYFRAME_REQUEST
 //!             0x08  stream[32] ‖ codec_id u8 ‖ spatial u8 ‖ temporal u8
-//!                   ‖ quality u8 ‖ flags u8 (bit 0: since present; bits
-//!                   1-7 ignored) ‖ since u32_be (0 when bit 0 is clear)
-//!                                                          (v45.1)
+//!                   ‖ quality u8 ‖ flags u8 (bit 0: since present; bit 1:
+//!                   cold, a joiner's first switch point, not loss; bits
+//!                   2-7 zero and ignored) ‖ since u32_be (0 when bit 0 is
+//!                   clear)                                 (v45.1)
+//! NACK        0x0A  link[8] ‖ base u64_be ‖ mask u32_be     (v45.1)
 //! ```
+//!
+//! **NACK** (v45.1, `docs/design/45.1-call-recovery.md` §e.1, registry
+//! `45.1-wire-registry.md` §1): the counters on one of the pair's links
+//! (`link`: the first 8 bytes of its link id) the receiver did not get. Bit
+//! `i` of `mask` set means counter `base + i`. A zero mask names nothing and
+//! is malformed. Sent only to a peer whose `CAPS` carry
+//! [`CAP_FRAGMENT_NACK`]; never resent (a lost NACK is a lost resend).
 //!
 //! **KEYFRAME_REQUEST** (v45.1, `docs/design/45.1-call-recovery.md` §b): a
 //! receiver asks its parent on the tree for a switch point on one
@@ -112,6 +121,12 @@ pub const CAP_BINDING_V2: u32 = 1 << 5;
 /// the bit is never sent one.
 pub const CAP_KEYFRAME_REQUEST: u32 = 1 << 6;
 
+/// v45.1 — it answers `NACK` on the links it sends media on, and it holds a
+/// gap it NACKed as recovering (`45.1-wire-registry.md` §1, bit 8). A peer
+/// without the bit is never sent a NACK, never answered one, and never has a
+/// counter burned for it.
+pub const CAP_FRAGMENT_NACK: u32 = 1 << 8;
+
 /// What this build advertises (relay added per call; `CAP_LAYER_REQUEST`
 /// only behind the host's lever).
 pub const CAPS_THIS_BUILD: u32 =
@@ -125,9 +140,13 @@ const KIND_REFUSE: u8 = 0x05;
 const KIND_SHED: u8 = 0x06;
 const KIND_OFFER: u8 = 0x07;
 const KIND_KEYFRAME_REQUEST: u8 = 0x08;
+const KIND_NACK: u8 = 0x0A;
 
 /// `KEYFRAME_REQUEST` flags: `since` is present.
 const KF_SINCE: u8 = 1 << 0;
+/// `KEYFRAME_REQUEST` flags: cold (W28): the asker never had a switch point
+/// on this key (a joiner, a new subtree), so this is not loss repair.
+const KF_COLD: u8 = 1 << 1;
 
 /// `SUBSCRIBE` flags: the requester can forward.
 const SUB_FORWARD_CAPABLE: u8 = 1 << 0;
@@ -173,6 +192,31 @@ pub struct KeyframeRequest {
     pub layer: crate::transport::realtime_av::ChunkLayer,
     /// The newest `frame_seq` the asker saw on that class and layer, if any.
     pub since: Option<u32>,
+    /// W28 — the asker never had a switch point here (a joiner, a new
+    /// subtree): counted apart from loss repair.
+    pub cold: bool,
+}
+
+/// v45.1 — one `NACK`: counters on one of the pair's links that did not
+/// arrive (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nack {
+    /// The first 8 bytes of the link's id.
+    pub link: [u8; 8],
+    /// The first counter `mask` names.
+    pub base: u64,
+    /// Bit `i`: counter `base + i` is missing. Never zero.
+    pub mask: u32,
+}
+
+/// Encode a `NACK` (26 bytes).
+#[must_use]
+pub fn encode_nack(n: &Nack) -> Vec<u8> {
+    let mut v = header(KIND_NACK, 20);
+    v.extend_from_slice(&n.link);
+    v.extend_from_slice(&n.base.to_be_bytes());
+    v.extend_from_slice(&n.mask.to_be_bytes());
+    v
 }
 
 /// Encode a `KEYFRAME_REQUEST`.
@@ -186,11 +230,12 @@ pub fn encode_keyframe_request(r: &KeyframeRequest) -> Vec<u8> {
         r.layer.temporal,
         r.layer.quality,
     ]);
+    let cold = if r.cold { KF_COLD } else { 0 };
     if let Some(k) = r.since {
-        v.push(KF_SINCE);
+        v.push(KF_SINCE | cold);
         v.extend_from_slice(&k.to_be_bytes());
     } else {
-        v.push(0);
+        v.push(cold);
         v.extend_from_slice(&[0; 4]);
     }
     v
@@ -205,6 +250,8 @@ pub enum WireFrame {
     Control(super::ControlFrame<String>),
     /// v45.1 — a keyframe request from the link's peer.
     Keyframe(KeyframeRequest),
+    /// v45.1 — a NACK from the link's peer.
+    Nack(Nack),
 }
 
 /// Why a frame was refused.
@@ -502,7 +549,7 @@ pub fn decode(frame: &[u8], peer: &str) -> Result<WireFrame, WireError> {
                 temporal: r.u8()?,
                 quality: r.u8()?,
             };
-            // Bits 1-7 are ignored, as SUBSCRIBE's later bits are.
+            // Bits 2-7 are ignored, as SUBSCRIBE's later bits are.
             let flags = r.u8()?;
             let since = r.u32()?;
             WireFrame::Keyframe(KeyframeRequest {
@@ -510,7 +557,18 @@ pub fn decode(frame: &[u8], peer: &str) -> Result<WireFrame, WireError> {
                 codec_id,
                 layer,
                 since: (flags & KF_SINCE != 0).then_some(since),
+                cold: flags & KF_COLD != 0,
             })
+        }
+        KIND_NACK => {
+            let mut link = [0u8; 8];
+            link.copy_from_slice(r.take(8)?);
+            let base = r.u64()?;
+            let mask = r.u32()?;
+            if mask == 0 {
+                return Err(WireError::Malformed);
+            }
+            WireFrame::Nack(Nack { link, base, mask })
         }
         k => return Err(WireError::UnknownKind(k)),
     };
@@ -819,6 +877,7 @@ mod tests {
                 quality: 0,
             },
             since,
+            cold: false,
         };
         let with = encode_keyframe_request(&req(Some(0x0102_0304)));
         assert_eq!(
@@ -859,5 +918,58 @@ mod tests {
         // A kind v45.0.0 never knew.
         const { assert!(KIND_KEYFRAME_REQUEST > KIND_OFFER) };
         assert_eq!(CAPS_THIS_BUILD & CAP_KEYFRAME_REQUEST, CAP_KEYFRAME_REQUEST);
+    }
+
+    /// KAT — W28: flags bit 1 is cold, with and without `since`.
+    #[test]
+    fn keyframe_request_cold_kat() {
+        use crate::transport::realtime_av::ChunkLayer;
+        let req = |since, cold| KeyframeRequest {
+            stream: s(),
+            codec_id: 0x04,
+            layer: ChunkLayer::BASE,
+            since,
+            cold,
+        };
+        let cold = encode_keyframe_request(&req(None, true));
+        assert_eq!(
+            hex::encode(&cold),
+            format!("43414c4d0108{}04000000{}", "07".repeat(32), "0200000000")
+        );
+        assert_eq!(decode(&cold, "x"), Ok(WireFrame::Keyframe(req(None, true))));
+        let both = encode_keyframe_request(&req(Some(9), true));
+        assert_eq!(both[HEADER_LEN + 36], 0x03);
+        assert_eq!(
+            decode(&both, "x"),
+            Ok(WireFrame::Keyframe(req(Some(9), true)))
+        );
+    }
+
+    /// KAT — v45.1 `NACK`, byte for byte: link 01..08, base 0x0102030405060708,
+    /// mask 0x80000001. 26 bytes. A zero mask, a short frame and a trailing
+    /// byte are malformed; a v45.0.0 decoder reads kind 0x0A as unknown.
+    #[test]
+    fn nack_kat() {
+        let n = Nack {
+            link: [1, 2, 3, 4, 5, 6, 7, 8],
+            base: 0x0102_0304_0506_0708,
+            mask: 0x8000_0001,
+        };
+        let f = encode_nack(&n);
+        assert_eq!(
+            hex::encode(&f),
+            "43414c4d010a010203040506070801020304050607088000_0001".replace('_', "")
+        );
+        assert_eq!(f.len(), 26);
+        assert_eq!(decode(&f, "x"), Ok(WireFrame::Nack(n)));
+        let mut z = f.clone();
+        z[22..26].copy_from_slice(&[0; 4]);
+        assert_eq!(decode(&z, "x"), Err(WireError::Malformed), "names nothing");
+        assert_eq!(decode(&f[..25], "x"), Err(WireError::Malformed));
+        let mut t = f.clone();
+        t.push(0);
+        assert_eq!(decode(&t, "x"), Err(WireError::Malformed));
+        assert!(is_control_frame(&f) && !is_periodic(&f));
+        const { assert!(KIND_NACK > KIND_KEYFRAME_REQUEST) };
     }
 }

@@ -6192,6 +6192,15 @@ impl ReticulumTransport {
         self.av_sink.lose_next_datagrams(n);
     }
 
+    /// 45.1 test seam — this node's event loop takes `delay` before it handles
+    /// each arriving datagram: a receiver under load, made deliberate so a
+    /// witness never depends on what else runs on the box. `Duration::ZERO`
+    /// ends it.
+    #[doc(hidden)]
+    pub fn set_datagram_handling_delay_for_test(&self, delay: Duration) {
+        self.av_sink.set_datagram_handling_delay(delay);
+    }
+
     /// v44 LTS test seam — the next decapsulation panics.
     #[doc(hidden)]
     pub fn panic_next_decap_for_test(&self) {
@@ -11822,6 +11831,11 @@ impl ReticulumTransport {
                     };
                     let label = event_label(&event);
                     let began = std::time::Instant::now();
+                    if matches!(event, NodeEvent::LinkDatagramReceived { .. }) {
+                        if let Some(delay) = self.av_sink.datagram_handling_delay() {
+                            tokio::time::sleep(delay).await;
+                        }
+                    }
                     handle_event(event, &ctx).await;
                     observe(label, began);
                     if let Some((link_id, up)) = direct_move {

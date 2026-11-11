@@ -124,6 +124,8 @@ use crate::transport::reticulum::ReticulumTransport;
 mod alm;
 #[path = "av_call/frame.rs"]
 pub mod frame;
+#[path = "av_call/nack.rs"]
+pub mod nack;
 #[path = "av_call/recovery.rs"]
 pub mod recovery;
 pub use alm::{AlmCounts, AlmParents, KeyframeAsk};
@@ -560,6 +562,10 @@ pub enum CallEvent {
         codec_id: u8,
         /// The layer.
         layer: ChunkLayer,
+        /// W28 — every ask behind this one came from a receiver that never
+        /// had a switch point here (a joiner, a new subtree): a start, not
+        /// loss repair. The encoder answers it the same way.
+        cold: bool,
     },
     /// v45.1 — this node's connection to `member` changed
     /// ([`Call::leg_states`]).
@@ -2880,17 +2886,46 @@ impl Call {
     /// dropped ([`KeyframeAsk::Coalesced`]): ask again if still broken after
     /// it. (A relay keeps its children's folded asks and sends them on once
     /// the interval runs.)
+    ///
+    /// The ask is cold (W28: a start, not loss repair) when this node has
+    /// taken no frame on that class and layer yet; an app that knows better
+    /// (it never decoded one) says so with [`Self::request_keyframe_as`].
     pub async fn request_keyframe(
         &self,
         stream: StreamId,
         codec_id: u8,
         layer: ChunkLayer,
     ) -> KeyframeAsk {
+        self.request_keyframe_inner(stream, codec_id, layer, None)
+            .await
+    }
+
+    /// v45.1 — [`Self::request_keyframe`], saying the cause: `cold` when
+    /// this receiver never had a switch point there (W28), else loss.
+    pub async fn request_keyframe_as(
+        &self,
+        stream: StreamId,
+        codec_id: u8,
+        layer: ChunkLayer,
+        cold: bool,
+    ) -> KeyframeAsk {
+        self.request_keyframe_inner(stream, codec_id, layer, Some(cold))
+            .await
+    }
+
+    async fn request_keyframe_inner(
+        &self,
+        stream: StreamId,
+        codec_id: u8,
+        layer: ChunkLayer,
+        cold: Option<bool>,
+    ) -> KeyframeAsk {
         let since = Shared::lock(&self.inner.shared.newest_frame_seq)
             .get(&(stream, codec_id, layer))
             .copied();
+        let cold = cold.unwrap_or(since.is_none());
         let key = recovery::KfKey::new(stream, codec_id, layer);
-        let (ask, out) = Shared::lock(&self.inner.shared.alm).request_keyframe(key, since);
+        let (ask, out) = Shared::lock(&self.inner.shared.alm).request_keyframe(key, since, cold);
         send_alm(&self.inner.shared, out).await;
         ask
     }
@@ -3771,6 +3806,7 @@ impl Call {
             let _ = self.inner.shared.transport.link_teardown(l).await;
         }
         let _ = self
+            .inner
             .shared
             .lifecycle
             .leave(&self.inner.shared.scope, &self.inner.shared.group_id);
@@ -4912,6 +4948,12 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
                 let (out, event) = a.on_keyframe_request(peer, r, published_last, received_last);
                 raised = event;
                 (out, None, false, false, false)
+            }
+            Ok(WireFrame::Nack(_)) => {
+                // Not advertised yet (`CAP_FRAGMENT_NACK` is not in this
+                // build's CAPS): no peer sends one. Counted, dropped.
+                a.label(crate::observability::AV_NACK_RECEIVED);
+                (Vec::new(), None, false, false, false)
             }
             Err(e) => {
                 a.note_malformed(e);

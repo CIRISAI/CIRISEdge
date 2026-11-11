@@ -458,7 +458,7 @@ impl AlmState {
         }
     }
 
-    fn label(&mut self, l: &'static str) {
+    pub(super) fn label(&mut self, l: &'static str) {
         self.labels.push(l);
     }
 
@@ -1640,21 +1640,24 @@ impl AlmState {
         }
     }
 
-    fn keyframe_frame(key: KfKey, since: Option<u32>) -> Vec<u8> {
+    fn keyframe_frame(key: KfKey, since: Option<u32>, cold: bool) -> Vec<u8> {
         encode_keyframe_request(&KeyframeRequest {
             stream: key.stream,
             codec_id: key.codec_id,
             layer: key.chunk_layer(),
             since,
+            cold,
         })
     }
 
     /// v45.1 — this node's application asks for a switch point on
-    /// `(stream, codec_id, layer)`, having seen up to `since`.
+    /// `(stream, codec_id, layer)`, having seen up to `since`; `cold` (W28)
+    /// when it never had one there (a joiner), so not loss repair.
     pub(super) fn request_keyframe(
         &mut self,
         key: KfKey,
         since: Option<u32>,
+        cold: bool,
     ) -> (KeyframeAsk, Vec<Outgoing>) {
         if self.is_own(key.stream) {
             return (KeyframeAsk::OwnStream, Vec::new());
@@ -1667,8 +1670,8 @@ impl AlmState {
             }
         };
         let now = self.now_ms();
-        match self.keyframes.offer_local(now, key, since) {
-            Verdict::Emit(since) => {
+        match self.keyframes.offer_local(now, key, since, cold) {
+            Verdict::Emit(since, cold) => {
                 self.label(crate::observability::AV_KEYFRAME_REQUEST_SENT);
                 (
                     KeyframeAsk::Sent {
@@ -1676,7 +1679,7 @@ impl AlmState {
                     },
                     vec![Outgoing {
                         to: parent,
-                        frame: Self::keyframe_frame(key, since),
+                        frame: Self::keyframe_frame(key, since, cold),
                     }],
                 )
             }
@@ -1730,10 +1733,13 @@ impl AlmState {
             // An asker that saw nothing on the layer needs a switch point
             // after what is out now.
             let since = req.since.or(Some(last));
-            return match self.keyframes.offer(now, key, since) {
-                Verdict::Emit(_) => {
+            return match self.keyframes.offer_as(now, key, since, req.cold) {
+                Verdict::Emit(_, cold) => {
                     self.label(o::AV_KEYFRAME_REQUEST_RAISED);
-                    (Vec::new(), Some(Self::raised(key)))
+                    if cold {
+                        self.label(o::AV_KEYFRAME_REQUEST_RAISED_COLD);
+                    }
+                    (Vec::new(), Some(Self::raised(key, cold)))
                 }
                 Verdict::Coalesced => {
                     self.label(o::AV_KEYFRAME_REQUEST_COALESCED);
@@ -1745,8 +1751,8 @@ impl AlmState {
                 }
             };
         }
-        match self.keyframes.offer(now, key, received_last) {
-            Verdict::Emit(since) => (self.forward_keyframe(key, since), None),
+        match self.keyframes.offer_as(now, key, received_last, req.cold) {
+            Verdict::Emit(since, cold) => (self.forward_keyframe(key, since, cold), None),
             Verdict::Coalesced | Verdict::Satisfied => {
                 self.label(o::AV_KEYFRAME_REQUEST_COALESCED);
                 (Vec::new(), None)
@@ -1754,21 +1760,22 @@ impl AlmState {
         }
     }
 
-    fn raised(key: KfKey) -> super::CallEvent {
+    fn raised(key: KfKey, cold: bool) -> super::CallEvent {
         super::CallEvent::KeyframeRequested {
             stream: key.stream,
             codec_id: key.codec_id,
             layer: key.chunk_layer(),
+            cold,
         }
     }
 
     /// A relay's (or a receiver's trailing) request up to its parent.
-    fn forward_keyframe(&mut self, key: KfKey, since: Option<u32>) -> Vec<Outgoing> {
+    fn forward_keyframe(&mut self, key: KfKey, since: Option<u32>, cold: bool) -> Vec<Outgoing> {
         if let Ok(parent) = self.keyframe_parent(key.stream) {
             self.label(crate::observability::AV_KEYFRAME_REQUEST_SENT);
             vec![Outgoing {
                 to: parent,
-                frame: Self::keyframe_frame(key, since),
+                frame: Self::keyframe_frame(key, since, cold),
             }]
         } else {
             self.label(crate::observability::AV_KEYFRAME_REQUEST_NO_PARENT);
@@ -1791,13 +1798,16 @@ impl AlmState {
         let mut out = Vec::new();
         let mut events = Vec::new();
         let now = self.now_ms();
-        for (key, since) in self.keyframes.due(now) {
+        for (key, since, cold) in self.keyframes.due(now) {
             if self.is_own(key.stream) {
                 self.label(crate::observability::AV_KEYFRAME_REQUEST_RAISED);
-                events.push(Self::raised(key));
+                if cold {
+                    self.label(crate::observability::AV_KEYFRAME_REQUEST_RAISED_COLD);
+                }
+                events.push(Self::raised(key, cold));
             } else {
                 let since = super::recovery::merge_since(since, received_last(key));
-                out.extend(self.forward_keyframe(key, since));
+                out.extend(self.forward_keyframe(key, since, cold));
             }
         }
         (out, events)
@@ -1853,6 +1863,8 @@ mod tests {
                 }
                 WireFrame::Control(cf) => out.extend(to.on_control(from, cf, 20.0)),
                 WireFrame::Keyframe(r) => out.extend(to.on_keyframe_request(from, r, None, None).0),
+                // Media-plane: not a controller message.
+                WireFrame::Nack(_) => {}
             }
         }
         out
@@ -2181,6 +2193,7 @@ mod tests {
                             q.push_back((to, r));
                         }
                     }
+                    WireFrame::Nack(_) => {}
                     WireFrame::Keyframe(k) => {
                         for r in self.nodes[to]
                             .on_keyframe_request(NAMES[from], k, None, None)
@@ -2368,6 +2381,7 @@ mod tests {
             codec_id: 0x04,
             layer: crate::transport::realtime_av::ChunkLayer::BASE,
             since,
+            cold: false,
         }
     }
 
@@ -2408,12 +2422,12 @@ mod tests {
     fn a_direct_keyframe_ask_is_one_event_and_a_marked_keyframe_answers_the_rest() {
         let mut m = converged();
         let sa = m.sa;
-        let (ask, out) = m.nodes[B].request_keyframe(kf_key(sa), Some(41));
+        let (ask, out) = m.nodes[B].request_keyframe(kf_key(sa), Some(41), false);
         assert_eq!(ask, KeyframeAsk::Sent { parent: "a".into() });
         let (to, req) = only_keyframe(&out);
         assert_eq!((to.as_str(), req), ("a", kf(sa, Some(41))));
         // B's own second ask inside the interval stays home.
-        let (ask, out) = m.nodes[B].request_keyframe(kf_key(sa), Some(42));
+        let (ask, out) = m.nodes[B].request_keyframe(kf_key(sa), Some(42), false);
         assert_eq!((ask, out.len()), (KeyframeAsk::Coalesced, 0));
 
         let (out, ev) = m.nodes[A].on_keyframe_request("b", req, Some(44), None);
@@ -2424,6 +2438,7 @@ mod tests {
                 stream: sa,
                 codec_id: 0x04,
                 layer: crate::transport::realtime_av::ChunkLayer::BASE,
+                cold: false,
             })
         );
         // The relay C (also A's child) asks for the same loss: folded.
@@ -2589,11 +2604,11 @@ mod tests {
         m.nodes[B]
             .caps
             .insert("a".into(), CAPS_THIS_BUILD & !CAP_KEYFRAME_REQUEST);
-        let (ask, out) = m.nodes[B].request_keyframe(kf_key(sa), Some(1));
+        let (ask, out) = m.nodes[B].request_keyframe(kf_key(sa), Some(1), false);
         assert_eq!((ask, out.len()), (KeyframeAsk::ParentCannot, 0));
-        let (ask, _) = m.nodes[A].request_keyframe(kf_key(sa), Some(1));
+        let (ask, _) = m.nodes[A].request_keyframe(kf_key(sa), Some(1), false);
         assert_eq!(ask, KeyframeAsk::OwnStream);
-        let (ask, _) = m.nodes[B].request_keyframe(kf_key(s(9)), None);
+        let (ask, _) = m.nodes[B].request_keyframe(kf_key(s(9)), None, false);
         assert_eq!(ask, KeyframeAsk::NoParent);
     }
 
@@ -3446,6 +3461,7 @@ mod tests {
                 while let Some((from, o)) = q.pop_front() {
                     let to = Self::idx(&o.to);
                     match decode(&o.frame, NAMES[from]).expect("decodes") {
+                        WireFrame::Nack(_) => {}
                         WireFrame::Caps(c) => {
                             self.nodes[to].on_caps(NAMES[from], c);
                         }
