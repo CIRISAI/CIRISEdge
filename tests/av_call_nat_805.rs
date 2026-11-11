@@ -555,7 +555,7 @@ fn body(who: &str, seq: u64) -> Vec<u8> {
 /// Publish `seqs` from `from` (retrying a congested leg), then read them back
 /// at `rx`, byte-identical and in order.
 async fn cross(
-    from: &mut Call,
+    from: &Call,
     who: &str,
     publisher: &str,
     seqs: std::ops::Range<u64>,
@@ -602,8 +602,8 @@ async fn cross(
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_room_call_behind_t_runs_over_a_punched_interface() {
     let mut p = pair("e4", true).await;
-    let mut call_a = join(&p.a, &p.groups[0], &p.room).await.expect("A joins");
-    let mut call_b = join(&p.b, &p.groups[1], &p.room).await.expect("B joins");
+    let call_a = join(&p.a, &p.groups[0], &p.room).await.expect("A joins");
+    let call_b = join(&p.b, &p.groups[1], &p.room).await.expect("B joins");
     let mut a_frames = call_a.frames().expect("A's frames");
     let mut b_frames = call_b.frames().expect("B's frames");
 
@@ -686,8 +686,8 @@ async fn a_room_call_behind_t_runs_over_a_punched_interface() {
     assert!(budget > 400, "past the base-MTU 400: {budget}");
 
     let sent = av(&p.a.metrics, "av_sent_datagram");
-    cross(&mut call_a, "A", &p.a.key.key_id, 0..10, &mut b_frames).await;
-    cross(&mut call_b, "B", &p.b.key.key_id, 0..10, &mut a_frames).await;
+    cross(&call_a, "A", &p.a.key.key_id, 0..10, &mut b_frames).await;
+    cross(&call_b, "B", &p.b.key.key_id, 0..10, &mut a_frames).await;
     assert_eq!(
         av(&p.a.metrics, "av_sent_datagram") - sent,
         10,
@@ -724,13 +724,13 @@ async fn a_room_call_behind_t_runs_over_a_punched_interface() {
     p.t.stop().await.expect("stop T");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let sent = av(&p.a.metrics, "av_sent_datagram");
-    cross(&mut call_a, "A", &p.a.key.key_id, 10..15, &mut b_frames).await;
+    cross(&call_a, "A", &p.a.key.key_id, 10..15, &mut b_frames).await;
     assert_eq!(
         av(&p.a.metrics, "av_sent_datagram") - sent,
         5,
         "the existing leg still sends datagrams with the lever off"
     );
-    cross(&mut call_b, "B", &p.b.key.key_id, 10..15, &mut a_frames).await;
+    cross(&call_b, "B", &p.b.key.key_id, 10..15, &mut a_frames).await;
 
     call_a.leave().await.expect("A leaves");
     call_b.leave().await.expect("B leaves");
@@ -767,8 +767,8 @@ async fn a_member_on_an_older_build_gets_its_media_on_the_channel() {
     let p = pair("e4-old", true).await;
     p.b.transport
         .set_av_caps_withheld_for_test(CAP_LINK_DATAGRAMS);
-    let mut call_a = join(&p.a, &p.groups[0], &p.room).await.expect("A joins");
-    let mut call_b = join(&p.b, &p.groups[1], &p.room).await.expect("B joins");
+    let call_a = join(&p.a, &p.groups[0], &p.room).await.expect("A joins");
+    let call_b = join(&p.b, &p.groups[1], &p.room).await.expect("B joins");
     let mut a_frames = call_a.frames().expect("A's frames");
     let mut b_frames = call_b.frames().expect("B's frames");
     legs_settled(&p, &call_a, &call_b).await;
@@ -796,8 +796,8 @@ async fn a_member_on_an_older_build_gets_its_media_on_the_channel() {
         av(&p.b.metrics, "av_sent_datagram_fallback"),
     );
     let a_timed = av(&p.a.metrics, "av_sent_timed");
-    cross(&mut call_a, "A", &p.a.key.key_id, 0..10, &mut b_frames).await;
-    cross(&mut call_b, "B", &p.b.key.key_id, 0..10, &mut a_frames).await;
+    cross(&call_a, "A", &p.a.key.key_id, 0..10, &mut b_frames).await;
+    cross(&call_b, "B", &p.b.key.key_id, 0..10, &mut a_frames).await;
     assert_eq!(
         (
             av(&p.a.metrics, "av_sent_datagram") - a_dg,
@@ -836,8 +836,8 @@ async fn the_datagram_lever_off_keeps_new_legs_on_the_channel() {
     p.b.transport.set_av_datagrams_enabled(false);
     assert_eq!(p.b.metrics.snapshot().av_datagrams_enabled, 0);
     assert_eq!(p.a.metrics.snapshot().av_datagrams_enabled, 1);
-    let mut call_a = join(&p.a, &p.groups[0], &p.room).await.expect("A joins");
-    let mut call_b = join(&p.b, &p.groups[1], &p.room).await.expect("B joins");
+    let call_a = join(&p.a, &p.groups[0], &p.room).await.expect("A joins");
+    let call_b = join(&p.b, &p.groups[1], &p.room).await.expect("B joins");
     let mut a_frames = call_a.frames().expect("A's frames");
     let mut b_frames = call_b.frames().expect("B's frames");
     legs_settled(&p, &call_a, &call_b).await;
@@ -849,8 +849,8 @@ async fn the_datagram_lever_off_keeps_new_legs_on_the_channel() {
             av(&s.metrics, "av_sent_datagram_fallback"),
         )
     });
-    cross(&mut call_a, "A", &p.a.key.key_id, 0..10, &mut b_frames).await;
-    cross(&mut call_b, "B", &p.b.key.key_id, 0..10, &mut a_frames).await;
+    cross(&call_a, "A", &p.a.key.key_id, 0..10, &mut b_frames).await;
+    cross(&call_b, "B", &p.b.key.key_id, 0..10, &mut a_frames).await;
     for (side, (dg, fb), who) in [(&p.a, before[0], "A"), (&p.b, before[1], "B")] {
         assert_eq!(
             (
@@ -875,8 +875,8 @@ async fn a_lost_datagram_is_never_resent_and_the_hop_resyncs_past_it() {
     use ciris_edge::transport::realtime_av_dispatcher::HOP_COUNTER_RESYNC_SLACK;
     let lost = HOP_COUNTER_RESYNC_SLACK + 4;
     let p = pair("e4-loss", true).await;
-    let mut call_a = join(&p.a, &p.groups[0], &p.room).await.expect("A joins");
-    let mut call_b = join(&p.b, &p.groups[1], &p.room).await.expect("B joins");
+    let call_a = join(&p.a, &p.groups[0], &p.room).await.expect("A joins");
+    let call_b = join(&p.b, &p.groups[1], &p.room).await.expect("B joins");
     let mut b_frames = call_b.frames().expect("B's frames");
     legs_settled(&p, &call_a, &call_b).await;
     assert!(
@@ -887,7 +887,7 @@ async fn a_lost_datagram_is_never_resent_and_the_hop_resyncs_past_it() {
         "A's leg to B rides datagrams"
     );
     // The hop has a newest datagram to measure the gap from.
-    cross(&mut call_a, "A", &p.a.key.key_id, 0..5, &mut b_frames).await;
+    cross(&call_a, "A", &p.a.key.key_id, 0..5, &mut b_frames).await;
 
     let sent = av(&p.a.metrics, "av_sent_datagram");
     p.b.transport.lose_next_datagrams_for_test(lost);
@@ -962,7 +962,7 @@ async fn a_lost_datagram_is_never_resent_and_the_hop_resyncs_past_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_room_call_behind_t_without_a_facilitator_has_no_leg() {
     let p = pair("e4-none", false).await;
-    let mut call_a = join(&p.a, &p.groups[0], &p.room).await.expect("A joins");
+    let call_a = join(&p.a, &p.groups[0], &p.room).await.expect("A joins");
     let call_b = join(&p.b, &p.groups[1], &p.room).await.expect("B joins");
     assert!(
         !wait_until(Duration::from_secs(20), || async {

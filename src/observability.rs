@@ -949,6 +949,13 @@ pub const AV_CALL_FRAME_UNOPENED: &str = "av_call_frame_unopened";
 pub const AV_CALL_FRAME_NO_KEY: &str = "av_call_frame_no_key";
 /// CIRISEdge#805 item 5 — a call frame this node relayed to a member.
 pub const AV_CALL_RELAYED: &str = "av_call_relayed";
+/// v45.1 (`docs/design/45.1-call-recovery.md` §h E) — released frames a
+/// call's reader fell too far behind to see (`Call::frames` or a
+/// `Call::subscribe_frames` subscriber): dropped for that reader only, the
+/// call never waits for it.
+pub const AV_CALL_FRAMES_LAGGED: &str = "av_call_frames_lagged";
+/// v45.1 — the same for a reader of the call's typed events.
+pub const AV_CALL_EVENTS_LAGGED: &str = "av_call_events_lagged";
 /// CIRISEdge#805 — a call chunk whose source signature did not verify under
 /// its stream's bound chunk key (or carried none): not the publisher's,
 /// dropped and never relayed.
@@ -2209,6 +2216,8 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_CALL_FRAME_UNOPENED,
     AV_CALL_FRAME_NO_KEY,
     AV_CALL_RELAYED,
+    AV_CALL_FRAMES_LAGGED,
+    AV_CALL_EVENTS_LAGGED,
     AV_CALL_FRAME_FORGED,
     AV_CALL_FRAME_UNBOUND,
     AV_CALL_BINDING_INSTALLED,

@@ -1103,7 +1103,7 @@ async fn a_running_edge_armed_late_joins_its_rooms_call() {
     }
     // Each node attends for its owner, the room's member (the server's
     // `join_call_as`): the roster names people, the MLS leaves name nodes.
-    let mut ca =
+    let ca =
         m.a.edge
             .join_call_as(
                 ROOM,
@@ -1112,7 +1112,7 @@ async fn a_running_edge_armed_late_joins_its_rooms_call() {
             )
             .await
             .expect("A joins once armed");
-    let mut cb =
+    let cb =
         m.b.edge
             .join_call_as(
                 ROOM,

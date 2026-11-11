@@ -743,14 +743,14 @@ impl PyEdge {
                 async move { edge.join_call(&room, opts).await },
             )
         });
-        let mut call = joined.map_err(|e| call_err_to_py(&e))?;
+        let call = joined.map_err(|e| call_err_to_py(&e))?;
         Ok(PyCall {
             id_hex: crate::transport::av_call::call_id_hex(call.id()),
             room: call.room().to_owned(),
             stream_id: call.stream().0,
             frames: Arc::new(Mutex::new(call.frames())),
             events: Arc::new(Mutex::new(call.events())),
-            call: Arc::new(Mutex::new(Some(call))),
+            call: Arc::new(std::sync::Mutex::new(Some(call))),
             executor: Arc::clone(&self.executor),
         })
     }
@@ -4618,7 +4618,9 @@ pub struct PyCall {
     id_hex: String,
     room: String,
     stream_id: [u8; 32],
-    call: Arc<Mutex<Option<crate::transport::av_call::Call>>>,
+    /// The call's handle (v45.1: a cheap clone; no verb holds a lock on
+    /// it across an await), `None` after `leave()`.
+    call: Arc<std::sync::Mutex<Option<crate::transport::av_call::Call>>>,
     frames:
         Arc<Mutex<Option<tokio::sync::mpsc::Receiver<crate::transport::av_call::ReceivedFrame>>>>,
     events: Arc<Mutex<Option<tokio::sync::mpsc::Receiver<crate::transport::av_call::CallEvent>>>>,
@@ -4655,13 +4657,21 @@ pub const PY_CALL_VERBS: &[&str] = &[
 
 #[cfg(feature = "_reticulum-module")]
 impl PyCall {
+    /// The live call's handle, `None` after `leave()`.
+    fn handle(&self) -> Option<crate::transport::av_call::Call> {
+        self.call
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Run `f` over the live call on the edge executor; `call_ended` once it
     /// left.
     fn with_call<T, F>(&self, py: Python<'_>, f: F) -> PyResult<T>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(
-                &'a mut crate::transport::av_call::Call,
+                &'a crate::transport::av_call::Call,
             ) -> std::pin::Pin<
                 Box<
                     dyn std::future::Future<
@@ -4672,16 +4682,17 @@ impl PyCall {
             > + Send
             + 'static,
     {
-        let call = Arc::clone(&self.call);
+        // A clone of the handle, taken under a lock held for the copy only:
+        // a publish never waits behind another verb's read (§h A).
+        let handle = self.handle();
         py.detach(|| {
             run_async(&self.executor, async move {
-                let mut guard = call.lock().await;
-                let Some(c) = guard.as_mut() else {
+                let Some(c) = handle else {
                     return Err(crate::transport::av_call::CallError::CallEnded(
                         crate::transport::av_call::EndCause::HungUp,
                     ));
                 };
-                f(c).await
+                f(&c).await
             })
         })
         .map_err(|e| call_err_to_py(&e))
@@ -5037,16 +5048,11 @@ impl PyCall {
     }
 
     /// `"live"`, `"degraded:<epoch>"` or `"ended:<cause>"`.
-    fn state(&self, py: Python<'_>) -> String {
-        let call = Arc::clone(&self.call);
-        py.detach(|| {
-            run_async(&self.executor, async move {
-                call.lock().await.as_ref().map_or_else(
-                    || "ended:hung_up".to_owned(),
-                    |c| call_state_token(&c.state()),
-                )
-            })
-        })
+    fn state(&self, _py: Python<'_>) -> String {
+        self.handle().map_or_else(
+            || "ended:hung_up".to_owned(),
+            |c| call_state_token(&c.state()),
+        )
     }
 
     /// Hang up (an in-room hang-up writes nothing). `cause` is `"left"`
@@ -5064,10 +5070,14 @@ impl PyCall {
                 )))
             }
         };
-        let call = Arc::clone(&self.call);
+        let taken = self
+            .call
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let left = py.detach(|| {
             run_async(&self.executor, async move {
-                let Some(c) = call.lock().await.take() else {
+                let Some(c) = taken else {
                     return Err(crate::transport::av_call::CallError::CallEnded(
                         crate::transport::av_call::EndCause::HungUp,
                     ));

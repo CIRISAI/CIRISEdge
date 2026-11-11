@@ -793,13 +793,13 @@ async fn three_member_call(tag: &str) -> bool {
     let (nodes, groups, _tmp) = mesh(tag, 3).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
-    let mut call_a = join(a, &groups[0], tag, CallOptions::default(), none())
+    let call_a = join(a, &groups[0], tag, CallOptions::default(), none())
         .await
         .expect("A joins");
-    let mut call_b = join(b, &groups[1], tag, CallOptions::default(), none())
+    let call_b = join(b, &groups[1], tag, CallOptions::default(), none())
         .await
         .expect("B joins");
-    let mut call_c = join(
+    let call_c = join(
         c,
         &groups[2],
         tag,
@@ -1001,13 +1001,13 @@ async fn removed_member_call(tag: &str, leaves: Leaves) -> bool {
     let (nodes, groups, leaf_ids, _owners, _tmp) = mesh_leaves(tag, 3, leaves).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
-    let mut call_a = join(a, &groups[0], tag, CallOptions::default(), none())
+    let call_a = join(a, &groups[0], tag, CallOptions::default(), none())
         .await
         .expect("A");
-    let mut call_b = join(b, &groups[1], tag, CallOptions::default(), none())
+    let call_b = join(b, &groups[1], tag, CallOptions::default(), none())
         .await
         .expect("B");
-    let mut call_c = join(c, &groups[2], tag, CallOptions::default(), none())
+    let call_c = join(c, &groups[2], tag, CallOptions::default(), none())
         .await
         .expect("C");
     wait_legs(&call_a, 2).await;
@@ -1131,13 +1131,13 @@ async fn a_member_cannot_forge_another_members_stream_through_a_relay() {
     let (nodes, groups, _tmp) = mesh(tag, 3).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
-    let mut call_a = join(a, &groups[0], tag, CallOptions::default(), none())
+    let call_a = join(a, &groups[0], tag, CallOptions::default(), none())
         .await
         .expect("A joins");
-    let mut call_b = join(b, &groups[1], tag, CallOptions::default(), none())
+    let call_b = join(b, &groups[1], tag, CallOptions::default(), none())
         .await
         .expect("B joins");
-    let mut call_c = join(
+    let call_c = join(
         c,
         &groups[2],
         tag,
@@ -1311,7 +1311,7 @@ async fn budget_keep_refused_and_no_key_door() {
     let (nodes, groups, _tmp) = mesh(tag, 2).await;
     let (a, b) = (&nodes[0], &nodes[1]);
     let registrar = Arc::new(CountingRegistrar::default());
-    let mut call_a = join(
+    let call_a = join(
         a,
         &groups[0],
         tag,
@@ -1323,7 +1323,7 @@ async fn budget_keep_refused_and_no_key_door() {
     )
     .await
     .expect("A joins, kept asked");
-    let mut call_b = join(
+    let call_b = join(
         b,
         &groups[1],
         tag,
@@ -1558,7 +1558,7 @@ async fn a_room_of_person_leaves_is_called_through_their_nodes() {
 
     // W1 — A and B, each acting for its owner (attending as the node, and as
     // the person), the roster asked about the persons only.
-    let mut call_a = join_with(
+    let call_a = join_with(
         a,
         &groups[0],
         tag,
@@ -1570,7 +1570,7 @@ async fn a_room_of_person_leaves_is_called_through_their_nodes() {
     )
     .await
     .expect("A joins for P0");
-    let mut call_b = join_with(
+    let call_b = join_with(
         b,
         &groups[1],
         tag,
@@ -1598,7 +1598,7 @@ async fn a_room_of_person_leaves_is_called_through_their_nodes() {
     );
 
     // W3, receiving side — C tells itself P0 owns it, and so joins.
-    let mut call_c = join_with(
+    let call_c = join_with(
         c,
         &groups[0],
         tag,
@@ -1784,7 +1784,7 @@ async fn a_refused_call_row_is_one_event_and_the_call_lives() {
     let (nodes, groups, _tmp) = mesh(tag, 2).await;
     let (a, b) = (&nodes[0], &nodes[1]);
     let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
-    let mut call_a = join_recorded(
+    let call_a = join_recorded(
         a,
         &groups[0],
         tag,
@@ -1794,7 +1794,7 @@ async fn a_refused_call_row_is_one_event_and_the_call_lives() {
     )
     .await
     .expect("A joins though its row is refused");
-    let mut call_b = join(b, &groups[1], tag, CallOptions::default(), none())
+    let call_b = join(b, &groups[1], tag, CallOptions::default(), none())
         .await
         .expect("B joins");
     let mut events = call_a.events().expect("events");

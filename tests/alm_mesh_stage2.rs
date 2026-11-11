@@ -593,8 +593,8 @@ async fn a_member_unreachable_directly_is_heard_through_a_roster_relay() {
     .await;
     let (a, b, c, t) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
     let ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
-    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
 
     wait_legs(&ca, 2).await;
     wait_legs(&cb, 1).await;
@@ -756,7 +756,7 @@ async fn a_v1_peer_behind_a_v2_relay_still_binds_and_hears() {
     c.transport.set_av_caps_withheld_for_test(CAP_BINDING_V2);
     let opus = CodecMap::new([CodecToken::Opus]).expect("map");
     let ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
-    let mut cb = join_loaded(
+    let cb = join_loaded(
         b,
         &groups[1],
         tag,
@@ -767,7 +767,7 @@ async fn a_v1_peer_behind_a_v2_relay_still_binds_and_hears() {
         None,
     )
     .await;
-    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 2).await;
     wait_legs(&cb, 1).await;
     wait_legs(&cc, 1).await;
@@ -832,16 +832,16 @@ async fn a_signed_leave_says_why_and_a_killed_node_is_lost_after_the_bound() {
     let tag = "alm2-attendance";
     let (nodes, groups, _tmp) = topo(tag, 3, 3, &[(0, 1), (0, 2), (1, 2)], None).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
-    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
     for x in [&ca, &cb, &cc] {
         wait_legs(x, 2).await;
         wait_bound(x, 2).await;
     }
     let mut events = ca.events().expect("A's events");
     for seq in 0..10u64 {
-        for (who, x) in [("b", &mut cb), ("c", &mut cc)] {
+        for (who, x) in [("b", &cb), ("c", &cc)] {
             x.publish(Frame::opaque(body(who, seq)))
                 .await
                 .expect("publish");
@@ -920,9 +920,9 @@ async fn a_removed_member_is_attendee_left_removed() {
     let tag = "alm2-removed";
     let (nodes, groups, _tmp) = topo(tag, 3, 3, &[(0, 1), (0, 2), (1, 2)], None).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
     let _cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
-    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 2).await;
     wait_bound(&ca, 2).await;
     let c_stream = cc.stream();
@@ -985,8 +985,8 @@ async fn a_replaced_stream_carries_on_with_no_leave() {
     let tag = "alm2-replace";
     let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
     let (a, b) = (&nodes[0], &nodes[1]);
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&ca, 1).await;
@@ -1062,7 +1062,7 @@ const CHUNKS_PER_VIDEO_FRAME: u64 = 6;
 
 /// One 30 Hz video frame's chunks from `call`, send errors ignored (a busy
 /// window is the point, not a failure).
-async fn video_frame(call: &mut Call, who: &str, frame: u64) {
+async fn video_frame(call: &Call, who: &str, frame: u64) {
     for k in 0..CHUNKS_PER_VIDEO_FRAME {
         let _ = call
             .publish(Frame::opaque(body(who, frame * CHUNKS_PER_VIDEO_FRAME + k)))
@@ -1082,8 +1082,8 @@ async fn a_replacement_under_video_is_proved_by_its_own_delivery() {
     let tag = "alm2-replace-video";
     let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
     let (a, b) = (&nodes[0], &nodes[1]);
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&ca, 1).await;
@@ -1094,7 +1094,7 @@ async fn a_replacement_under_video_is_proved_by_its_own_delivery() {
             let new = cb.replace_stream(None).await.expect("replace");
             assert_ne!(new, old);
         }
-        video_frame(&mut cb, "b", frame).await;
+        video_frame(&cb, "b", frame).await;
         tokio::time::sleep(VIDEO_TICK).await;
     }
     let new = cb.stream();
@@ -1141,9 +1141,9 @@ async fn a_relay_leaving_under_forwarded_video_proves_its_end_per_message() {
     )
     .await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
-    let mut ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
-    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 2).await;
     wait_legs(&cb, 1).await;
     wait_legs(&cc, 1).await;
@@ -1181,7 +1181,7 @@ async fn a_relay_leaving_under_forwarded_video_proves_its_end_per_message() {
         tokio::spawn(async move {
             let mut frame = 0u64;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                video_frame(&mut cb, "b", frame).await;
+                video_frame(&cb, "b", frame).await;
                 frame += 1;
                 tokio::time::sleep(VIDEO_TICK).await;
             }
@@ -1256,8 +1256,8 @@ async fn a_share_beside_the_camera_is_heard_and_ends_alone() {
     let tag = "alm2-share";
     let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
     let (a, b) = (&nodes[0], &nodes[1]);
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&ca, 1).await;
@@ -1472,8 +1472,8 @@ async fn framed_video_arrives_whole_and_audio_unmarked() {
         codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
         ..CallOptions::default()
     };
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&ca, 1).await;
@@ -1634,8 +1634,8 @@ async fn a_backgrounded_camera_beside_a_live_share_plays_the_share_on() {
     let tag = "alm2-share-bg";
     let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
     let (a, b) = (&nodes[0], &nodes[1]);
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&ca, 1).await;
@@ -1744,8 +1744,8 @@ async fn framed_video_through_a_relay_arrives_whole_or_counted() {
         ..CallOptions::default()
     };
     let ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, phone, None).await;
-    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 2).await;
     wait_legs(&cb, 1).await;
     wait_legs(&cc, 1).await;
@@ -1843,8 +1843,8 @@ async fn a_v44_publisher_behind_a_relay_plays_audio_and_its_video_is_held_then_d
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     c.transport.set_av_caps_withheld_for_test(CAP_BINDING_V2);
     let ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
-    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 2).await;
     wait_legs(&cb, 1).await;
     wait_legs(&cc, 1).await;
@@ -2070,8 +2070,8 @@ async fn stale_media_is_dropped_by_age_and_the_hop_recovers() {
     let tag = "alm2-stale";
     let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
     let (a, b) = (&nodes[0], &nodes[1]);
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&cb, 1).await;
@@ -2238,7 +2238,7 @@ fn last_state(call: &Call, peer: &str) -> Option<i64> {
 }
 
 /// Keep `call`'s frame queue moving, and report the newest epoch heard.
-fn drain(call: &mut Call) -> (Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+fn drain(call: &Call) -> (Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
     let mut rx = call.frames().expect("the call's frames");
     let newest = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&newest);
@@ -2261,12 +2261,12 @@ async fn an_epoch_roll_reads_as_a_resync_on_a_live_link() {
     let tag = "alm2-roll";
     let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
     let (a, b) = (&nodes[0], &nodes[1]);
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&cb, 1).await;
-    let (newest, task) = drain(&mut cb);
+    let (newest, task) = drain(&cb);
     let parented = wait_until(Duration::from_secs(30), || async {
         primary_for(&cb, ca.stream()).as_deref() == Some(a.key.key_id.as_str())
     })
@@ -2357,7 +2357,7 @@ async fn a_layered_standby_is_not_read_as_lossy_on_a_live_call() {
 /// pair sent back to back into a Channel window is refused as Congested
 /// (#591), and real loss is not what these are about.
 async fn layered_until_standby(
-    ca: &mut Call,
+    ca: &Call,
     cb: &Call,
     cc: &Call,
     a: &str,
@@ -2452,18 +2452,18 @@ async fn a_closed_primary_link_fails_over_on_a_live_call() {
     let tag = "alm2-link-close";
     let (nodes, groups, _tmp) = topo(tag, 3, 3, &[(0, 1), (0, 2), (1, 2)], None).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
-    let mut cc = join_loaded(c, &groups[2], tag, relay_opts(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let cc = join_loaded(c, &groups[2], tag, relay_opts(), None).await;
     wait_legs(&ca, 2).await;
     wait_legs(&cb, 2).await;
     wait_legs(&cc, 2).await;
     wait_bound(&cb, 2).await;
     wait_bound(&cc, 2).await;
-    let (_, task_b) = drain(&mut cb);
-    let (_, task_c) = drain(&mut cc);
+    let (_, task_b) = drain(&cb);
+    let (_, task_c) = drain(&cc);
     let mut k = 0;
-    layered_until_standby(&mut ca, &cb, &cc, &a.key.key_id, &c.key.key_id, &mut k, 60).await;
+    layered_until_standby(&ca, &cb, &cc, &a.key.key_id, &c.key.key_id, &mut k, 60).await;
 
     // Only what follows the close: a starved host may have marked anything.
     let closed_at = newest_line_at(&cb.alm_log().2);
@@ -2522,18 +2522,18 @@ struct Stretch {
 
 async fn layered_call(nodes: &[Node], groups: &[CohortGroup], tag: &str, load: Load) -> Layered {
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), load).await;
-    let mut cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
-    let mut cc = join_loaded(c, &groups[2], tag, relay_opts(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), load).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let cc = join_loaded(c, &groups[2], tag, relay_opts(), None).await;
     wait_legs(&ca, 2).await;
     wait_legs(&cb, 2).await;
     wait_legs(&cc, 2).await;
     wait_bound(&cb, 2).await;
     wait_bound(&cc, 2).await;
-    let (_, task_b) = drain(&mut cb);
-    let (_, task_c) = drain(&mut cc);
+    let (_, task_b) = drain(&cb);
+    let (_, task_c) = drain(&cc);
     let mut k = 0;
-    layered_until_standby(&mut ca, &cb, &cc, &a.key.key_id, &c.key.key_id, &mut k, 90).await;
+    layered_until_standby(&ca, &cb, &cc, &a.key.key_id, &c.key.key_id, &mut k, 90).await;
     Layered {
         ca,
         cb,
@@ -2759,7 +2759,7 @@ async fn a_member_claiming_depth_zero_is_not_the_publisher() {
     .await;
     let (r, p, c, f) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
     let cr = join_loaded(r, &groups[0], tag, relay_opts(), None).await;
-    let mut cp = join_loaded(p, &groups[1], tag, CallOptions::default(), None).await;
+    let cp = join_loaded(p, &groups[1], tag, CallOptions::default(), None).await;
     let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
     let cf = join_loaded(f, &groups[3], tag, CallOptions::default(), None).await;
     wait_legs(&cr, 2).await;
@@ -2837,7 +2837,7 @@ async fn a_member_claiming_depth_zero_is_not_the_publisher() {
 
 /// A marked keyframe (a switch point) of `len` bytes, tagged `tag`.
 async fn keyframe(
-    call: &mut Call,
+    call: &Call,
     tag: u64,
     len: usize,
 ) -> ciris_edge::transport::av_call::PublishReport {
@@ -2915,8 +2915,8 @@ async fn a_lost_base_frame_is_repaired_by_a_requested_keyframe() {
         codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
         ..CallOptions::default()
     };
-    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&ca, 1).await;
@@ -2931,7 +2931,7 @@ async fn a_lost_base_frame_is_repaired_by_a_requested_keyframe() {
     );
     let mut frames = ca.frames().expect("A's frames");
     let mut b_events = cb.events().expect("B's events");
-    keyframe(&mut cb, 0, 20_000).await;
+    keyframe(&cb, 0, 20_000).await;
     for n in 1..=5u64 {
         cb.publish(video(n, 3_000)).await.expect("P-frame");
         tokio::time::sleep(Duration::from_millis(33)).await;
@@ -2982,7 +2982,7 @@ async fn a_lost_base_frame_is_repaired_by_a_requested_keyframe() {
         "B's app is asked: {}",
         call_diag("B", &cb, b)
     );
-    keyframe(&mut cb, 300, 20_000).await;
+    keyframe(&cb, 300, 20_000).await;
     cb.publish(video(301, 3_000)).await.expect("P-frame");
     assert!(
         wait_video_tag(&mut frames, &b.key.key_id, 300, Duration::from_secs(20)).await,
@@ -3030,8 +3030,8 @@ async fn a_keyframe_ask_climbs_one_relay_and_the_keyframe_comes_back_down() {
         ..CallOptions::default()
     };
     let ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, phone, None).await;
-    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 2).await;
     wait_legs(&cb, 1).await;
     wait_legs(&cc, 1).await;
@@ -3046,7 +3046,7 @@ async fn a_keyframe_ask_climbs_one_relay_and_the_keyframe_comes_back_down() {
     );
     let mut frames = cc.frames().expect("C's frames");
     let mut b_events = cb.events().expect("B's events");
-    keyframe(&mut cb, 0, 20_000).await;
+    keyframe(&cb, 0, 20_000).await;
     for n in 1..=5u64 {
         cb.publish(video(n, 3_000)).await.expect("P-frame");
         tokio::time::sleep(Duration::from_millis(33)).await;
@@ -3077,7 +3077,7 @@ async fn a_keyframe_ask_climbs_one_relay_and_the_keyframe_comes_back_down() {
         "the ask climbed A to B: A {:?}",
         a.metrics.av_plane()
     );
-    keyframe(&mut cb, 300, 20_000).await;
+    keyframe(&cb, 300, 20_000).await;
     cb.publish(video(301, 3_000)).await.expect("P-frame");
     assert!(
         wait_video_tag(&mut frames, &b.key.key_id, 300, Duration::from_secs(20)).await,
@@ -3125,9 +3125,9 @@ async fn a_keyframe_lost_between_relay_and_child_is_still_owed() {
         codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
         ..CallOptions::default()
     };
-    let mut ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, phone, None).await;
-    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 2).await;
     wait_legs(&cb, 1).await;
     wait_legs(&cc, 1).await;
@@ -3143,7 +3143,7 @@ async fn a_keyframe_lost_between_relay_and_child_is_still_owed() {
     let mut c_frames = cc.frames().expect("C's frames");
     let mut a_frames = ca.frames().expect("A's frames");
     let mut b_events = cb.events().expect("B's events");
-    keyframe(&mut cb, 0, 20_000).await;
+    keyframe(&cb, 0, 20_000).await;
     for n in 1..=5u64 {
         cb.publish(video(n, 3_000)).await.expect("P-frame");
         tokio::time::sleep(Duration::from_millis(33)).await;
@@ -3156,7 +3156,7 @@ async fn a_keyframe_lost_between_relay_and_child_is_still_owed() {
     );
     // The loss is on A's leg to C only: A takes keyframe 100 whole.
     ca.withhold_forward_for_test(&c.key.key_id, 1);
-    keyframe(&mut cb, 100, 20_000).await;
+    keyframe(&cb, 100, 20_000).await;
     assert!(
         wait_video_tag(&mut a_frames, &b.key.key_id, 100, Duration::from_secs(20)).await,
         "the relay takes keyframe 100: {}",
@@ -3185,7 +3185,7 @@ async fn a_keyframe_lost_between_relay_and_child_is_still_owed() {
     );
     assert_eq!(av(&b.metrics, "av_keyframe_request_satisfied"), 0);
     ca.withhold_forward_for_test(&c.key.key_id, 0);
-    keyframe(&mut cb, 300, 20_000).await;
+    keyframe(&cb, 300, 20_000).await;
     cb.publish(video(301, 3_000)).await.expect("P-frame");
     assert!(
         wait_video_tag(&mut c_frames, &b.key.key_id, 300, Duration::from_secs(20)).await,
@@ -3218,7 +3218,7 @@ async fn three_receivers_asking_for_one_loss_raise_one_event() {
         codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
         ..CallOptions::default()
     };
-    let mut cp = join_loaded(&nodes[0], &groups[0], tag, phone, None).await;
+    let cp = join_loaded(&nodes[0], &groups[0], tag, phone, None).await;
     let mut rs = Vec::new();
     for i in 1..4 {
         rs.push(join_loaded(&nodes[i], &groups[i], tag, CallOptions::default(), None).await);
@@ -3239,7 +3239,7 @@ async fn three_receivers_asking_for_one_loss_raise_one_event() {
     }
     let mut feeds: Vec<_> = rs.iter_mut().map(|r| r.frames().expect("frames")).collect();
     let mut p_events = cp.events().expect("P's events");
-    keyframe(&mut cp, 0, 20_000).await;
+    keyframe(&cp, 0, 20_000).await;
     for n in 1..=5u64 {
         cp.publish(video(n, 3_000)).await.expect("P-frame");
         tokio::time::sleep(Duration::from_millis(33)).await;
@@ -3265,7 +3265,7 @@ async fn three_receivers_asking_for_one_loss_raise_one_event() {
     })
     .await;
     assert_eq!(first, Some(the_request(p_stream)));
-    keyframe(&mut cp, 300, 20_000).await;
+    keyframe(&cp, 300, 20_000).await;
     // Past the interval and the 250 ms tick its trail would go on.
     let more = keyframe_events(
         &mut p_events,
@@ -3339,9 +3339,9 @@ async fn a_relay_child_leg_smaller_than_the_publishers_budget() {
         codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
         ..CallOptions::default()
     };
-    let mut ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
-    let mut cb = join_loaded(b, &groups[1], tag, phone, None).await;
-    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    let cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
     wait_legs(&ca, 2).await;
     wait_legs(&cb, 1).await;
     wait_legs(&cc, 1).await;
@@ -3360,7 +3360,7 @@ async fn a_relay_child_leg_smaller_than_the_publishers_budget() {
         d.split([' ', '{', '(']).next().unwrap_or("").to_owned()
     };
     let mut seen = Vec::new();
-    for call in [&mut ca, &mut cb, &mut cc] {
+    for call in [&ca, &cb, &cc] {
         let mut rx = call.events().expect("events");
         let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink = Arc::clone(&log);

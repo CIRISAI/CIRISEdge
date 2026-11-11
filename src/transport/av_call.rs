@@ -93,7 +93,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 
 use crate::cohort_scope::CohortScope;
 use crate::mls::CohortGroup;
@@ -1849,7 +1849,7 @@ struct Shared {
     /// The owner bindings a person leaf's nodes are members through.
     owners: Arc<dyn CallOwners>,
     heard_tx: mpsc::Sender<Heard>,
-    events_tx: mpsc::Sender<CallEvent>,
+    events_tx: broadcast::Sender<CallEvent>,
     state: StdMutex<CallState>,
     epochs: StdMutex<Vec<u64>>,
     ended: AtomicBool,
@@ -2152,9 +2152,9 @@ impl Shared {
     }
 
     fn emit(&self, event: CallEvent) {
-        if self.events_tx.try_send(event).is_err() {
-            tracing::debug!("call event dropped: the events receiver is full or gone");
-        }
+        // Never waits: a subscriber that fell behind is told it lagged
+        // (§h E). An error here only means no subscriber is listening.
+        let _ = self.events_tx.send(event);
     }
 
     fn count(&self, label: &'static str) {
@@ -2211,34 +2211,134 @@ impl Shared {
 
 /// A live call: this node's stream in a room's call, and every other
 /// member's (§4).
+///
+/// v45.1 — a cheap handle: `Clone` it freely, and every method takes `&self`
+/// (`docs/design/45.1-call-recovery.md` §h A). The call ends when the last
+/// handle is dropped, or at once for every handle on [`Self::leave`]. No
+/// method holds a call lock across an `.await` except the internal
+/// publisher lock, which serialises this node's sends on its dispatcher.
+#[derive(Clone)]
 pub struct Call {
+    inner: Arc<CallInner>,
+}
+
+/// What every [`Call`] handle shares.
+struct CallInner {
     id: CallId,
     shared: Arc<Shared>,
     router: Arc<CallRouter>,
-    frames_rx: Option<mpsc::Receiver<ReceivedFrame>>,
-    events_rx: Option<mpsc::Receiver<CallEvent>>,
+    /// Released frames, to every subscriber (§h E).
+    frames_tx: broadcast::Sender<ReceivedFrame>,
+    /// The receivers made at join, so what arrives before the host first
+    /// reads is kept (up to the channel's size) for [`Call::frames`] /
+    /// [`Call::events`]. Taken once each.
+    first_frames: StdMutex<Option<broadcast::Receiver<ReceivedFrame>>>,
+    first_events: StdMutex<Option<broadcast::Receiver<CallEvent>>>,
     counts: Arc<StdMutex<ReorderCounts>>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Call {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Call")
-            .field("room", &self.shared.room)
-            .field("stream", &self.shared.stream())
+            .field("room", &self.inner.shared.room)
+            .field("stream", &self.inner.shared.stream())
             .finish_non_exhaustive()
     }
 }
 
-impl Drop for Call {
+impl Drop for CallInner {
     fn drop(&mut self) {
         self.shared.ended.store(true, Ordering::Relaxed);
         self.shared.book_end("dropped");
         self.router.unregister(&self.shared.group_id);
-        for t in &self.tasks {
+        for t in Shared::lock(&self.tasks).iter() {
             t.abort();
         }
     }
+}
+
+/// How many released frames a subscriber may fall behind before it is told
+/// it lagged (`docs/design/45.1-call-recovery.md` §h E): the size of the
+/// single receiver before 45.1.
+pub const FRAMES_CHANNEL: usize = 256;
+
+/// The same for typed events.
+pub const EVENTS_CHANNEL: usize = 64;
+
+/// One item from a [`CallSubscription`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Received<T> {
+    /// The next item.
+    Item(T),
+    /// This subscriber fell behind and `n` items it never saw were dropped
+    /// for it (counted on the call's metrics). It carries on with the
+    /// oldest item still held.
+    Lagged(u64),
+}
+
+/// v45.1 — one subscriber's view of a call's frames or events
+/// ([`Call::subscribe_frames`], [`Call::subscribe_events`]). A slow
+/// subscriber lags and is told; it never holds up the call.
+pub struct CallSubscription<T> {
+    rx: broadcast::Receiver<T>,
+    shared: Arc<Shared>,
+    lagged: &'static str,
+}
+
+impl<T> std::fmt::Debug for CallSubscription<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallSubscription")
+            .field("lagged", &self.lagged)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Clone> CallSubscription<T> {
+    /// The next item, or how many this subscriber missed; `None` once the
+    /// call ended and every held item was read.
+    pub async fn recv(&mut self) -> Option<Received<T>> {
+        match self.rx.recv().await {
+            Ok(item) => Some(Received::Item(item)),
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                for _ in 0..n {
+                    self.shared.count(self.lagged);
+                }
+                Some(Received::Lagged(n))
+            }
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+}
+
+/// Feed one broadcast receiver into a bounded mpsc for the single-receiver
+/// shape ([`Call::frames`], [`Call::events`]): a full mpsc holds up only
+/// this task, so the broadcast lags it (counted) and the call never waits.
+fn pipe<T: Clone + Send + 'static>(
+    mut rx: broadcast::Receiver<T>,
+    size: usize,
+    shared: Arc<Shared>,
+    lagged: &'static str,
+) -> (mpsc::Receiver<T>, tokio::task::JoinHandle<()>) {
+    let (tx, out) = mpsc::channel::<T>(size);
+    let task = tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(item) => {
+                    if tx.send(item).await.is_err() {
+                        return;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    for _ in 0..n {
+                        shared.count(lagged);
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+    (out, task)
 }
 
 impl Call {
@@ -2329,8 +2429,8 @@ impl Call {
             u64::from_le_bytes(b)
         };
         let (heard_tx, heard_rx) = mpsc::channel::<Heard>(1024);
-        let (frames_tx, frames_rx) = mpsc::channel::<ReceivedFrame>(256);
-        let (events_tx, events_rx) = mpsc::channel::<CallEvent>(64);
+        let (frames_tx, first_frames) = broadcast::channel::<ReceivedFrame>(FRAMES_CHANNEL);
+        let (events_tx, first_events) = broadcast::channel::<CallEvent>(EVENTS_CHANNEL);
         let caps_withheld = transport.av_caps_withheld_for_test();
         let layer_requests = transport.av_layer_requests_enabled();
         let shared = Arc::new(Shared {
@@ -2430,44 +2530,47 @@ impl Call {
             tokio::spawn(reorder_loop(
                 Arc::clone(&shared),
                 heard_rx,
-                frames_tx,
+                frames_tx.clone(),
                 Arc::clone(&counts),
             )),
             tokio::spawn(watch_loop(Arc::clone(&shared))),
         ];
         reconcile_legs(&shared);
         Ok(Self {
-            id,
-            shared,
-            router,
-            frames_rx: Some(frames_rx),
-            events_rx: Some(events_rx),
-            counts,
-            tasks,
+            inner: Arc::new(CallInner {
+                id,
+                shared,
+                router,
+                frames_tx,
+                first_frames: StdMutex::new(Some(first_frames)),
+                first_events: StdMutex::new(Some(first_events)),
+                counts,
+                tasks: StdMutex::new(tasks),
+            }),
         })
     }
 
     /// The call's handle.
     #[must_use]
     pub fn id(&self) -> CallId {
-        self.id
+        self.inner.id
     }
 
     /// The room.
     #[must_use]
     pub fn room(&self) -> &str {
-        &self.shared.room
+        &self.inner.shared.room
     }
 
     /// This node's stream.
     #[must_use]
     pub fn stream(&self) -> StreamId {
-        self.shared.stream()
+        self.inner.shared.stream()
     }
 
     /// The call's epoch: the room's, as this stream last rolled to it.
     pub async fn epoch(&self) -> Epoch {
-        self.shared.publisher.lock().await.epoch()
+        self.inner.shared.publisher.lock().await.epoch()
     }
 
     /// The largest frame plaintext every member leg carries (#720), or
@@ -2482,22 +2585,24 @@ impl Call {
     /// so a frame sized to an earlier budget still fits.
     #[must_use]
     pub fn chunk_plaintext_budget(&self) -> Option<usize> {
-        let legs: Vec<OutLeg> = Shared::lock(&self.shared.out_legs)
+        let legs: Vec<OutLeg> = Shared::lock(&self.inner.shared.out_legs)
             .values()
             .cloned()
             .collect();
         legs.iter()
             .map(|l| {
-                let limit = self.shared.transport.av_link_limits(&l.link_id).map_or(
-                    l.channel_limit,
-                    |(channel, datagram)| {
+                let limit = self
+                    .inner
+                    .shared
+                    .transport
+                    .av_link_limits(&l.link_id)
+                    .map_or(l.channel_limit, |(channel, datagram)| {
                         if l.media.uses_datagrams() {
                             datagram
                         } else {
                             channel
                         }
-                    },
-                );
+                    });
                 limit.saturating_sub(AV_CHUNK_WIRE_OVERHEAD + CHUNK_TRAILER_LEN)
             })
             .min()
@@ -2510,21 +2615,21 @@ impl Call {
         &self,
         stream: StreamId,
     ) -> Option<crate::transport::av_chunk_auth::CodecMap> {
-        self.shared.auth.codecs_of(stream)
+        self.inner.shared.auth.codecs_of(stream)
     }
 
     /// What the chunk source authentication counted on this node: chunks
     /// verified, forged and unbound, bindings installed and refused.
     #[must_use]
     pub fn chunk_auth_counts(&self) -> crate::transport::av_chunk_auth::ChunkAuthCounts {
-        self.shared.auth.counts()
+        self.inner.shared.auth.counts()
     }
 
     /// ALM stage 2 — every other member's stream with the parents this node
     /// chose for it (the publisher itself, or a member relay).
     #[must_use]
     pub fn alm_parents(&self) -> Vec<AlmParents> {
-        Shared::lock(&self.shared.alm).parents()
+        Shared::lock(&self.inner.shared.alm).parents()
     }
 
     /// ALM stage 2 — who holds a commitment on this node's own stream.
@@ -2532,7 +2637,7 @@ impl Call {
     pub fn alm_own_children(
         &self,
     ) -> Vec<(String, crate::transport::realtime_av_alm::controller::Role)> {
-        Shared::lock(&self.shared.alm).own_children()
+        Shared::lock(&self.inner.shared.alm).own_children()
     }
 
     /// ALM stage 2 — who this node forwards `stream` to (admitted, or
@@ -2542,27 +2647,27 @@ impl Call {
         &self,
         stream: StreamId,
     ) -> Vec<(String, crate::transport::realtime_av_alm::controller::Role)> {
-        Shared::lock(&self.shared.alm).relay_children(stream)
+        Shared::lock(&self.inner.shared.alm).relay_children(stream)
     }
 
     /// `FSD/CIRIS_MESH.md` §7.4 — the call's `load_ledger` A/V rows: bits/s
     /// committed to this node's own stream and to the streams it relays.
     #[must_use]
     pub fn alm_committed(&self) -> (u64, u64) {
-        Shared::lock(&self.shared.alm).committed()
+        Shared::lock(&self.inner.shared.alm).committed()
     }
 
     /// ALM stage 2 — what the controller counted on this call.
     #[must_use]
     pub fn alm_counts(&self) -> AlmCounts {
-        Shared::lock(&self.shared.alm).counts.clone()
+        Shared::lock(&self.inner.shared.alm).counts.clone()
     }
 
     /// ALM C7 — the decision log's chained hash, record count and rendered
     /// tail (a field failure replays from it).
     #[must_use]
     pub fn alm_log(&self) -> (String, u64, String) {
-        let a = Shared::lock(&self.shared.alm);
+        let a = Shared::lock(&self.inner.shared.alm);
         (a.log_hash(), a.log_len(), a.log_tail())
     }
 
@@ -2572,14 +2677,14 @@ impl Call {
         &self,
         kind: crate::transport::realtime_av_alm::controller::DecisionKind,
     ) -> u64 {
-        Shared::lock(&self.shared.alm).log_count(kind)
+        Shared::lock(&self.inner.shared.alm).log_count(kind)
     }
 
     /// ALM — the members that said they speak C3.
     #[must_use]
     pub fn alm_c3_peers(&self) -> Vec<String> {
-        let a = Shared::lock(&self.shared.alm);
-        Shared::lock(&self.shared.members)
+        let a = Shared::lock(&self.inner.shared.alm);
+        Shared::lock(&self.inner.shared.members)
             .iter()
             .filter(|m| a.speaks_c3(m))
             .cloned()
@@ -2589,7 +2694,7 @@ impl Call {
     /// `FSD/CIRIS_MESH.md` §7 — the service tier this call runs at.
     #[must_use]
     pub fn service_tier(&self) -> crate::load_ladder::ServiceTier {
-        Shared::lock(&self.shared.alm).tier()
+        Shared::lock(&self.inner.shared.alm).tier()
     }
 
     /// Every leg this node has, with what carries it (a punched direct UDP
@@ -2600,7 +2705,7 @@ impl Call {
     /// [`LegPath::Gone`] with zeros.
     #[must_use]
     pub fn leg_info(&self) -> Vec<LegInfo> {
-        let legs: Vec<(String, OutLeg)> = Shared::lock(&self.shared.out_legs)
+        let legs: Vec<(String, OutLeg)> = Shared::lock(&self.inner.shared.out_legs)
             .iter()
             .map(|(m, l)| (m.clone(), l.clone()))
             .collect();
@@ -2608,8 +2713,8 @@ impl Call {
             .into_iter()
             .map(|(member, l)| {
                 let datagrams = l.media.uses_datagrams();
-                let path = self.shared.transport.av_link_path(&l.link_id);
-                let limits = self.shared.transport.av_link_limits(&l.link_id);
+                let path = self.inner.shared.transport.av_link_path(&l.link_id);
+                let limits = self.inner.shared.transport.av_link_limits(&l.link_id);
                 let (path, link_mdu) = path.unwrap_or((LegPath::Gone, 0));
                 let (channel_limit, media_limit) =
                     limits.map_or((0, 0), |(c, d)| (c, if datagrams { d } else { c }));
@@ -2639,10 +2744,10 @@ impl Call {
     /// audio-only cap (it would go below the base cell, CC 5.3.3.2.4).
     /// Returns whether a SUBSCRIBE went out now.
     pub async fn request_layers(&self, stream: StreamId, cap: Option<ReceiverLayerPolicy>) -> bool {
-        bump_layer_view(&self.shared, stream);
-        let out = Shared::lock(&self.shared.alm).request_layers(stream, cap);
+        bump_layer_view(&self.inner.shared, stream);
+        let out = Shared::lock(&self.inner.shared.alm).request_layers(stream, cap);
         let sent = !out.is_empty();
-        send_alm(&self.shared, out).await;
+        send_alm(&self.inner.shared, out).await;
         sent
     }
 
@@ -2664,12 +2769,12 @@ impl Call {
         codec_id: u8,
         layer: ChunkLayer,
     ) -> KeyframeAsk {
-        let since = Shared::lock(&self.shared.newest_frame_seq)
+        let since = Shared::lock(&self.inner.shared.newest_frame_seq)
             .get(&(stream, codec_id, layer))
             .copied();
         let key = recovery::KfKey::new(stream, codec_id, layer);
-        let (ask, out) = Shared::lock(&self.shared.alm).request_keyframe(key, since);
-        send_alm(&self.shared, out).await;
+        let (ask, out) = Shared::lock(&self.inner.shared.alm).request_keyframe(key, since);
+        send_alm(&self.inner.shared, out).await;
         ask
     }
 
@@ -2677,7 +2782,7 @@ impl Call {
     /// transitions [`CallEvent::LegState`] fires on), sorted by member.
     #[must_use]
     pub fn leg_states(&self) -> Vec<(String, LegState)> {
-        Shared::lock(&self.shared.leg_states)
+        Shared::lock(&self.inner.shared.leg_states)
             .iter()
             .map(|(m, s)| (m.clone(), *s))
             .collect()
@@ -2688,7 +2793,7 @@ impl Call {
     /// leg to it is up.
     #[must_use]
     pub fn leg_uses_datagrams(&self, member: &str) -> Option<bool> {
-        Shared::lock(&self.shared.out_legs)
+        Shared::lock(&self.inner.shared.out_legs)
             .get(member)
             .map(|l| l.media.uses_datagrams())
     }
@@ -2697,7 +2802,7 @@ impl Call {
     #[doc(hidden)]
     #[must_use]
     pub fn leg_link_for_test(&self, member: &str) -> Option<[u8; 16]> {
-        Shared::lock(&self.shared.out_legs)
+        Shared::lock(&self.inner.shared.out_legs)
             .get(member)
             .map(|l| l.link_id)
     }
@@ -2705,7 +2810,7 @@ impl Call {
     /// The members this node has a leg to.
     #[must_use]
     pub fn legs(&self) -> Vec<String> {
-        let mut v: Vec<String> = Shared::lock(&self.shared.out_legs)
+        let mut v: Vec<String> = Shared::lock(&self.inner.shared.out_legs)
             .keys()
             .cloned()
             .collect();
@@ -2721,7 +2826,7 @@ impl Call {
     /// # Errors
     /// [`CallError::CallEnded`], [`CallError::NoBudget`],
     /// [`CallError::FrameTooLarge`], [`CallError::Plumbing`].
-    pub async fn publish(&mut self, frame: Frame) -> Result<PublishReport, CallError> {
+    pub async fn publish(&self, frame: Frame) -> Result<PublishReport, CallError> {
         self.publish_primary(frame, PublishOptions::default()).await
     }
 
@@ -2732,55 +2837,55 @@ impl Call {
     /// # Errors
     /// As [`Self::publish_on`].
     pub async fn publish_with(
-        &mut self,
+        &self,
         stream: StreamId,
         frame: Frame,
         opts: PublishOptions,
     ) -> Result<PublishReport, CallError> {
-        if stream == self.shared.stream() {
+        if stream == self.inner.shared.stream() {
             return self.publish_primary(frame, opts).await;
         }
         self.publish_share(stream, frame, opts).await
     }
 
     async fn publish_primary(
-        &mut self,
+        &self,
         frame: Frame,
         opts: PublishOptions,
     ) -> Result<PublishReport, CallError> {
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
-        roll_if_moved(&self.shared).await?;
-        apply_pending_replace(&self.shared, false).await?;
+        roll_if_moved(&self.inner.shared).await?;
+        apply_pending_replace(&self.inner.shared, false).await?;
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
-        if self.shared.primary_ended.load(Ordering::Acquire) {
+        if self.inner.shared.primary_ended.load(Ordering::Acquire) {
             return Err(CallError::UnknownStream(hex::encode(
-                self.shared.stream().0,
+                self.inner.shared.stream().0,
             )));
         }
         let budget = self.chunk_plaintext_budget().ok_or(CallError::NoBudget)?;
-        let mut publisher = self.shared.publisher.lock().await;
+        let mut publisher = self.inner.shared.publisher.lock().await;
         let (stream, framing) = {
-            let k = Shared::lock(&self.shared.own_key);
+            let k = Shared::lock(&self.inner.shared.own_key);
             (k.stream, k.framing)
         };
-        let fseq = next_frame_seq(&self.shared, stream, &frame);
+        let fseq = next_frame_seq(&self.inner.shared, stream, &frame);
         let pieces = frame_pieces(&frame, framing, budget, fseq)?;
         // The source signature, under this epoch's chunk key (swapped only
         // under this same lock, at the roll).
         let sealed = {
-            let k = Shared::lock(&self.shared.own_key);
+            let k = Shared::lock(&self.inner.shared.own_key);
             seal_pieces(&mut publisher, &k.signer, &frame, &pieces)?
         };
-        took_frame_seq(&self.shared, stream, &frame, framing, fseq, opts);
+        took_frame_seq(&self.inner.shared, stream, &frame, framing, fseq, opts);
         let epoch = publisher.epoch();
         let chunk_seq = sealed[0].0;
-        let withhold = Shared::lock(&self.shared.test_withhold).clone();
+        let withhold = Shared::lock(&self.inner.shared.test_withhold).clone();
         let legs = send_pieces(
-            &self.shared,
+            &self.inner.shared,
             &mut publisher,
             stream,
             &frame,
@@ -2801,13 +2906,62 @@ impl Call {
     /// Every other member's frames, deduped across legs and in
     /// `(epoch, chunk_seq)` order per stream (§4). Once: the call owns one
     /// frame stream.
-    pub fn frames(&mut self) -> Option<mpsc::Receiver<ReceivedFrame>> {
-        self.frames_rx.take()
+    ///
+    /// v45.1: the first call on any handle gets it; it holds what arrived
+    /// since join (up to [`FRAMES_CHANNEL`]). A reader that falls further
+    /// behind loses the oldest, counted `av_call_frames_lagged`; it never
+    /// holds up the call. More readers: [`Self::subscribe_frames`].
+    pub fn frames(&self) -> Option<mpsc::Receiver<ReceivedFrame>> {
+        let first = Shared::lock(&self.inner.first_frames).take()?;
+        let (rx, task) = pipe(
+            first,
+            FRAMES_CHANNEL,
+            Arc::clone(&self.inner.shared),
+            crate::observability::AV_CALL_FRAMES_LAGGED,
+        );
+        Shared::lock(&self.inner.tasks).push(task);
+        Some(rx)
     }
 
-    /// Typed call events (§5, §8). Once.
-    pub fn events(&mut self) -> Option<mpsc::Receiver<CallEvent>> {
-        self.events_rx.take()
+    /// Typed call events (§5, §8). Once, as [`Self::frames`] (lag counted
+    /// `av_call_events_lagged`). More readers: [`Self::subscribe_events`].
+    pub fn events(&self) -> Option<mpsc::Receiver<CallEvent>> {
+        let first = Shared::lock(&self.inner.first_events).take()?;
+        let (rx, task) = pipe(
+            first,
+            EVENTS_CHANNEL,
+            Arc::clone(&self.inner.shared),
+            crate::observability::AV_CALL_EVENTS_LAGGED,
+        );
+        Shared::lock(&self.inner.tasks).push(task);
+        Some(rx)
+    }
+
+    /// v45.1 — a new reader of the call's frames from now on
+    /// (`docs/design/45.1-call-recovery.md` §h E): any number, at any time,
+    /// so a host can drop one and take another across a short socket gap
+    /// without leaving the call. A reader more than [`FRAMES_CHANNEL`]
+    /// behind is told [`Received::Lagged`] (counted
+    /// `av_call_frames_lagged`); the call never waits for it.
+    #[must_use]
+    pub fn subscribe_frames(&self) -> CallSubscription<ReceivedFrame> {
+        CallSubscription {
+            rx: self.inner.frames_tx.subscribe(),
+            shared: Arc::clone(&self.inner.shared),
+            lagged: crate::observability::AV_CALL_FRAMES_LAGGED,
+        }
+    }
+
+    /// v45.1 — a new reader of the call's typed events from now on, as
+    /// [`Self::subscribe_frames`] ([`EVENTS_CHANNEL`] deep, lag counted
+    /// `av_call_events_lagged`).
+    #[must_use]
+    pub fn subscribe_events(&self) -> CallSubscription<CallEvent> {
+        CallSubscription {
+            rx: self.inner.shared.events_tx.subscribe(),
+            shared: Arc::clone(&self.inner.shared),
+            lagged: crate::observability::AV_CALL_EVENTS_LAGGED,
+        }
     }
 
     /// Cap what this node sends `subscriber` (its own stream and, as a relay,
@@ -2816,21 +2970,22 @@ impl Call {
     /// # Errors
     /// [`CallError::NotARoomMember`] when `subscriber` is not in the room.
     pub async fn set_layer_policy(
-        &mut self,
+        &self,
         subscriber: &str,
         policy: ReceiverLayerPolicy,
     ) -> Result<(), CallError> {
-        if !Shared::lock(&self.shared.members)
+        if !Shared::lock(&self.inner.shared.members)
             .iter()
             .any(|m| m == subscriber)
         {
             return Err(CallError::NotARoomMember {
                 key_id: subscriber.to_owned(),
-                room: self.shared.room.clone(),
+                room: self.inner.shared.room.clone(),
             });
         }
-        Shared::lock(&self.shared.policies).insert(subscriber.to_owned(), policy);
-        self.shared
+        Shared::lock(&self.inner.shared.policies).insert(subscriber.to_owned(), policy);
+        self.inner
+            .shared
             .publisher
             .lock()
             .await
@@ -2842,7 +2997,8 @@ impl Call {
     /// Test seam: the next chunk's epoch-local sequence number.
     #[doc(hidden)]
     pub async fn next_chunk_seq_for_test(&self) -> ChunkSeq {
-        self.shared
+        self.inner
+            .shared
             .publisher
             .lock()
             .await
@@ -2853,7 +3009,7 @@ impl Call {
     /// Test seam: hold every copy this node relays for `delay`.
     #[doc(hidden)]
     pub fn delay_relay_for_test(&self, delay: Duration) {
-        self.shared.test_relay_delay_ms.store(
+        self.inner.shared.test_relay_delay_ms.store(
             u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
@@ -2863,14 +3019,14 @@ impl Call {
     /// behind, so queued media ages past [`MEDIA_STALE_BUDGET`]).
     #[doc(hidden)]
     pub fn stall_inbound_for_test(&self, d: Duration) {
-        *Shared::lock(&self.shared.test_stall_until) = Some(Instant::now() + d);
+        *Shared::lock(&self.inner.shared.test_stall_until) = Some(Instant::now() + d);
     }
 
     /// Test seam: the next `n` must-arrive C3 frames this node sends fail their
     /// first attempt, as a congested link refuses them.
     #[doc(hidden)]
     pub fn fail_next_c3_for_test(&self, n: u64) {
-        self.shared.test_fail_c3.store(n, Ordering::Relaxed);
+        self.inner.shared.test_fail_c3.store(n, Ordering::Relaxed);
     }
 
     /// Test seam: send one encoded C3 frame to `member` through the call's own
@@ -2878,7 +3034,7 @@ impl Call {
     #[doc(hidden)]
     pub async fn send_c3_for_test(&self, member: &str, frame: Vec<u8>) {
         send_alm(
-            &self.shared,
+            &self.inner.shared,
             vec![alm::Outgoing {
                 to: member.to_owned(),
                 frame,
@@ -2891,33 +3047,33 @@ impl Call {
     /// periodic re-announce does.
     #[doc(hidden)]
     pub async fn reannounce_for_test(&self) {
-        reannounce(&self.shared).await;
+        reannounce(&self.inner.shared).await;
     }
 
     /// Test seam: withhold every `every`th own chunk from `member`'s leg.
     #[doc(hidden)]
     pub fn withhold_from_for_test(&self, member: &str, every: u64) {
-        *Shared::lock(&self.shared.test_withhold) = Some((member.to_owned(), every));
+        *Shared::lock(&self.inner.shared.test_withhold) = Some((member.to_owned(), every));
     }
 
     /// Test seam: withhold every `every`th chunk this node FORWARDS from
     /// `member`'s leg (`0` stops it).
     #[doc(hidden)]
     pub fn withhold_forward_for_test(&self, member: &str, every: u64) {
-        *Shared::lock(&self.shared.test_withhold_forward) = Some((member.to_owned(), every));
+        *Shared::lock(&self.inner.shared.test_withhold_forward) = Some((member.to_owned(), every));
     }
 
     /// Test seam: close this node's leg to `member` and leave it down, as a
     /// path that really died: nothing re-dials it.
     #[doc(hidden)]
     pub async fn close_leg_for_test(&self, member: &str) {
-        Shared::lock(&self.shared.dialling)
+        Shared::lock(&self.inner.shared.dialling)
             .insert(member.to_owned(), Instant::now() + Duration::from_hours(1));
-        let link = Shared::lock(&self.shared.out_legs)
+        let link = Shared::lock(&self.inner.shared.out_legs)
             .get(member)
             .map(|l| l.link_id);
         if let Some(link) = link {
-            let _ = self.shared.transport.link_teardown(&link).await;
+            let _ = self.inner.shared.transport.link_teardown(&link).await;
         }
     }
 
@@ -2929,15 +3085,15 @@ impl Call {
 
     /// [`Self::attendees`] with the call's start (its earliest row).
     pub async fn attendance(&self) -> CallAttendance {
-        let mut a = match &self.shared.record {
+        let mut a = match &self.inner.shared.record {
             Some(r) => r
-                .attendance(&self.shared.room, self.id)
+                .attendance(&self.inner.shared.room, self.inner.id)
                 .await
                 .unwrap_or_default(),
             None => CallAttendance::default(),
         };
-        if !a.attendees.contains(&self.shared.attendee) {
-            a.attendees.push(self.shared.attendee.clone());
+        if !a.attendees.contains(&self.inner.shared.attendee) {
+            a.attendees.push(self.inner.shared.attendee.clone());
             a.attendees.sort();
         }
         a
@@ -2948,13 +3104,13 @@ impl Call {
     /// install counter says only how many encodings were.
     #[must_use]
     pub fn bound_publishers_for_test(&self) -> Vec<String> {
-        self.shared.auth.publishers()
+        self.inner.shared.auth.publishers()
     }
 
     /// Where the call stands.
     #[must_use]
     pub fn state(&self) -> CallState {
-        Shared::lock(&self.shared.state).clone()
+        Shared::lock(&self.inner.shared.state).clone()
     }
 
     /// v45 — `stream`'s receive view: how many times what this node is sent
@@ -2963,7 +3119,7 @@ impl Call {
     /// are settled.
     #[must_use]
     pub fn layer_view(&self, stream: StreamId) -> u64 {
-        layer_view_of(&self.shared, stream)
+        layer_view_of(&self.inner.shared, stream)
     }
 
     /// v45 (Eric 2026-11-10) — frames this node never handed out, per (codec
@@ -2973,13 +3129,13 @@ impl Call {
     /// is concealed by time and never counted here.
     #[must_use]
     pub fn frames_lost_by_layer(&self) -> FramesLost {
-        Shared::lock(&self.shared.frames_lost).clone()
+        Shared::lock(&self.inner.shared.frames_lost).clone()
     }
 
     /// The reorder window's counters so far.
     #[must_use]
     pub fn reorder_counts(&self) -> ReorderCounts {
-        *Shared::lock(&self.counts)
+        *Shared::lock(&self.inner.counts)
     }
 
     /// v45 — **publish a second stream** beside the camera (a desktop or
@@ -3004,8 +3160,8 @@ impl Call {
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
-        roll_if_moved(&self.shared).await?;
-        let shared = &self.shared;
+        roll_if_moved(&self.inner.shared).await?;
+        let shared = &self.inner.shared;
         // Lock order: the primary publisher, then the shares. Under both, no
         // roll lands between the binding and the share's first chunk.
         let mut publisher = shared.publisher.lock().await;
@@ -3080,7 +3236,7 @@ impl Call {
     /// As [`Self::publish`]; [`CallError::UnknownStream`] for a stream this
     /// node does not publish.
     pub async fn publish_on(
-        &mut self,
+        &self,
         stream: StreamId,
         frame: Frame,
     ) -> Result<PublishReport, CallError> {
@@ -3089,7 +3245,7 @@ impl Call {
     }
 
     async fn publish_share(
-        &mut self,
+        &self,
         stream: StreamId,
         frame: Frame,
         opts: PublishOptions,
@@ -3097,37 +3253,44 @@ impl Call {
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
-        roll_if_moved(&self.shared).await?;
+        roll_if_moved(&self.inner.shared).await?;
         let budget = self.chunk_plaintext_budget().ok_or(CallError::NoBudget)?;
         // Lock order: the primary, then the shares. Sealed and signed under
         // the shares lock (a roll swaps a share's epoch and key together
         // under it), sent under the primary's.
-        let mut publisher = self.shared.publisher.lock().await;
+        let mut publisher = self.inner.shared.publisher.lock().await;
         let (pieces, sealed, epoch) = {
-            let mut shares = self.shared.shares.lock().await;
+            let mut shares = self.inner.shared.shares.lock().await;
             let share = shares
                 .get_mut(&stream)
                 .ok_or_else(|| CallError::UnknownStream(hex::encode(stream.0)))?;
             let to = publisher.epoch();
             if share.publisher.epoch() < to {
                 if let KeepOutcome::Refused(r) =
-                    roll_share(&self.shared, &mut publisher, share, to).await?
+                    roll_share(&self.inner.shared, &mut publisher, share, to).await?
                 {
-                    self.shared.emit(CallEvent::KeepRefused {
+                    self.inner.shared.emit(CallEvent::KeepRefused {
                         epoch: r.epoch,
                         reason: r.kind,
                     });
                 }
             }
-            let fseq = next_frame_seq(&self.shared, stream, &frame);
+            let fseq = next_frame_seq(&self.inner.shared, stream, &frame);
             let pieces = frame_pieces(&frame, share.key.framing, budget, fseq)?;
             let sealed = seal_pieces(&mut share.publisher, &share.key.signer, &frame, &pieces)?;
-            took_frame_seq(&self.shared, stream, &frame, share.key.framing, fseq, opts);
+            took_frame_seq(
+                &self.inner.shared,
+                stream,
+                &frame,
+                share.key.framing,
+                fseq,
+                opts,
+            );
             (pieces, sealed, share.publisher.epoch())
         };
         let chunk_seq = sealed[0].0;
         let legs = send_pieces(
-            &self.shared,
+            &self.inner.shared,
             &mut publisher,
             stream,
             &frame,
@@ -3181,18 +3344,21 @@ impl Call {
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
-        let wire = if stream == self.shared.stream() {
-            let live_share = !self.shared.shares.lock().await.is_empty();
-            if !live_share || self.shared.primary_ended.load(Ordering::Acquire) {
+        let wire = if stream == self.inner.shared.stream() {
+            let live_share = !self.inner.shared.shares.lock().await.is_empty();
+            if !live_share || self.inner.shared.primary_ended.load(Ordering::Acquire) {
                 return Err(CallError::UnknownStream(hex::encode(stream.0)));
             }
             // Under the publisher lock (sign_end takes it for final_seq), no
             // camera chunk follows the end.
-            let wire = sign_end(&self.shared, why).await?;
-            self.shared.primary_ended.store(true, Ordering::Release);
+            let wire = sign_end(&self.inner.shared, why).await?;
+            self.inner
+                .shared
+                .primary_ended
+                .store(true, Ordering::Release);
             wire
         } else {
-            let mut shares = self.shared.shares.lock().await;
+            let mut shares = self.inner.shared.shares.lock().await;
             let share = shares
                 .get(&stream)
                 .ok_or_else(|| CallError::UnknownStream(hex::encode(stream.0)))?;
@@ -3202,25 +3368,26 @@ impl Call {
                 .0
                 .checked_sub(1)
                 .unwrap_or(crate::transport::av_chunk_auth::FINAL_SEQ_NONE);
-            let wire = sign_end_of(&self.shared, &share.key, final_seq, why).await?;
+            let wire = sign_end_of(&self.inner.shared, &share.key, final_seq, why).await?;
             shares.remove(&stream);
-            Shared::lock(&self.shared.alm).remove_own_stream(stream);
+            Shared::lock(&self.inner.shared.alm).remove_own_stream(stream);
             wire
         };
-        let not_v2 = legs_without_binding_v2(&self.shared).await;
-        send_binding_paced(&self.shared, &wire, &not_v2, None).await;
+        let not_v2 = legs_without_binding_v2(&self.inner.shared).await;
+        send_binding_paced(&self.inner.shared, &wire, &not_v2, None).await;
         let legs: Vec<[u8; 16]> = {
             let not_v2: std::collections::HashSet<&String> = not_v2.iter().collect();
-            Shared::lock(&self.shared.out_legs)
+            Shared::lock(&self.inner.shared.out_legs)
                 .iter()
                 .filter(|(m, _)| !not_v2.contains(m))
                 .map(|(_, l)| l.link_id)
                 .collect()
         };
-        let marks = channel_marks(&self.shared, &legs);
-        let unconfirmed = await_delivered(&self.shared, &marks, END_FLUSH_CEILING).await;
+        let marks = channel_marks(&self.inner.shared, &legs);
+        let unconfirmed = await_delivered(&self.inner.shared, &marks, END_FLUSH_CEILING).await;
         for _ in 0..unconfirmed {
-            self.shared
+            self.inner
+                .shared
                 .count(crate::observability::AV_CALL_END_FLUSH_UNCONFIRMED);
         }
         tracing::info!(
@@ -3235,8 +3402,8 @@ impl Call {
     /// v45 — every stream this node publishes in the call: the primary
     /// first, then the shares.
     pub async fn streams(&self) -> Vec<StreamId> {
-        let mut out = vec![self.shared.stream()];
-        out.extend(self.shared.shares.lock().await.keys().copied());
+        let mut out = vec![self.inner.shared.stream()];
+        out.extend(self.inner.shared.shares.lock().await.keys().copied());
         out
     }
 
@@ -3254,13 +3421,13 @@ impl Call {
     /// [`CallError::CallEnded`]; [`CallError::RoomGroupUnavailable`] when the
     /// new stream's DEK cannot be derived; [`CallError::Plumbing`].
     pub async fn replace_stream(
-        &mut self,
+        &self,
         codecs: Option<crate::transport::av_chunk_auth::CodecMap>,
     ) -> Result<StreamId, CallError> {
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
-        let shared = Arc::clone(&self.shared);
+        let shared = Arc::clone(&self.inner.shared);
         // One replacement at a time: a second one first lands the first.
         apply_pending_replace(&shared, true).await?;
         let mut publisher = shared.publisher.lock().await;
@@ -3326,7 +3493,7 @@ impl Call {
     ///
     /// # Errors
     /// [`CallError::CallEnded`] when it already ended.
-    pub async fn leave(self) -> Result<CallSummary, CallError> {
+    pub async fn leave(&self) -> Result<CallSummary, CallError> {
         self.leave_with(crate::transport::av_chunk_auth::SignedEnd::Left)
             .await
     }
@@ -3342,7 +3509,7 @@ impl Call {
     /// As [`Self::leave`].
     #[allow(clippy::too_many_lines)] // the leave's steps, in order, in one place
     pub async fn leave_with(
-        mut self,
+        &self,
         why: crate::transport::av_chunk_auth::SignedEnd,
     ) -> Result<CallSummary, CallError> {
         if let CallState::Ended(cause) = self.state() {
@@ -3352,9 +3519,9 @@ impl Call {
         // leave's own value: a receiver reads the shares as `StreamEnded` and
         // the last stream as `AttendeeLeft`.
         let mut share_ends = Vec::new();
-        let shares = std::mem::take(&mut *self.shared.shares.lock().await);
+        let shares = std::mem::take(&mut *self.inner.shared.shares.lock().await);
         // With the camera already ended, the last share carries the leave.
-        let camera_ended = self.shared.primary_ended.load(Ordering::Acquire);
+        let camera_ended = self.inner.shared.primary_ended.load(Ordering::Acquire);
         let last = shares.keys().next_back().copied();
         for (stream, share) in shares {
             let final_seq = share
@@ -3368,7 +3535,7 @@ impl Call {
             } else {
                 crate::transport::av_chunk_auth::SignedEnd::Ended
             };
-            match sign_end_of(&self.shared, &share.key, final_seq, ended).await {
+            match sign_end_of(&self.inner.shared, &share.key, final_seq, ended).await {
                 Ok(w) => share_ends.push(w),
                 Err(e) => tracing::warn!(
                     stream = %crate::transport::realtime_av::stream_label(stream),
@@ -3377,34 +3544,36 @@ impl Call {
                 ),
             }
         }
-        let primary_end = if self.shared.primary_ended.load(Ordering::Acquire) {
+        let primary_end = if self.inner.shared.primary_ended.load(Ordering::Acquire) {
             None
         } else {
-            Some(sign_end(&self.shared, why).await)
+            Some(sign_end(&self.inner.shared, why).await)
         };
         match primary_end.unwrap_or_else(|| Ok(Arc::new(Vec::new()))) {
             Ok(wire) => {
-                let not_v2 = legs_without_binding_v2(&self.shared).await;
+                let not_v2 = legs_without_binding_v2(&self.inner.shared).await;
                 for w in &share_ends {
-                    send_binding_paced(&self.shared, w, &not_v2, None).await;
+                    send_binding_paced(&self.inner.shared, w, &not_v2, None).await;
                 }
                 if !wire.is_empty() {
-                    send_binding_paced(&self.shared, &wire, &not_v2, None).await;
+                    send_binding_paced(&self.inner.shared, &wire, &not_v2, None).await;
                 }
                 // Close once each leg's Channel proved the end delivered (a
                 // datagram leg's too: the end rides its Channel).
                 let legs: Vec<[u8; 16]> = {
                     let not_v2: std::collections::HashSet<&String> = not_v2.iter().collect();
-                    Shared::lock(&self.shared.out_legs)
+                    Shared::lock(&self.inner.shared.out_legs)
                         .iter()
                         .filter(|(m, _)| !not_v2.contains(m))
                         .map(|(_, l)| l.link_id)
                         .collect()
                 };
-                let marks = channel_marks(&self.shared, &legs);
-                let unconfirmed = await_delivered(&self.shared, &marks, END_FLUSH_CEILING).await;
+                let marks = channel_marks(&self.inner.shared, &legs);
+                let unconfirmed =
+                    await_delivered(&self.inner.shared, &marks, END_FLUSH_CEILING).await;
                 for _ in 0..unconfirmed {
-                    self.shared
+                    self.inner
+                        .shared
                         .count(crate::observability::AV_CALL_END_FLUSH_UNCONFIRMED);
                 }
             }
@@ -3414,39 +3583,40 @@ impl Call {
                  the attendee as lost"
             ),
         }
-        *Shared::lock(&self.shared.state) = CallState::Ended(EndCause::HungUp);
-        self.shared.ended.store(true, Ordering::Relaxed);
-        self.shared.book_end("hung_up");
-        self.router.unregister(&self.shared.group_id);
-        let legs: Vec<[u8; 16]> = Shared::lock(&self.shared.out_legs)
+        *Shared::lock(&self.inner.shared.state) = CallState::Ended(EndCause::HungUp);
+        self.inner.shared.ended.store(true, Ordering::Relaxed);
+        self.inner.shared.book_end("hung_up");
+        self.inner.router.unregister(&self.inner.shared.group_id);
+        let legs: Vec<[u8; 16]> = Shared::lock(&self.inner.shared.out_legs)
             .drain()
             .map(|(_, l)| l.link_id)
             .collect();
-        let ins: Vec<[u8; 16]> = Shared::lock(&self.shared.in_links)
+        let ins: Vec<[u8; 16]> = Shared::lock(&self.inner.shared.in_links)
             .drain()
             .map(|(l, _)| l)
             .collect();
         for l in legs.iter().chain(ins.iter()) {
-            let _ = self.shared.transport.link_teardown(l).await;
+            let _ = self.inner.shared.transport.link_teardown(l).await;
         }
         let _ = self
             .shared
             .lifecycle
-            .leave(&self.shared.scope, &self.shared.group_id);
-        for t in self.tasks.drain(..) {
+            .leave(&self.inner.shared.scope, &self.inner.shared.group_id);
+        let tasks: Vec<_> = Shared::lock(&self.inner.tasks).drain(..).collect();
+        for t in tasks {
             t.abort();
         }
         let counts = self.reorder_counts();
         tracing::info!(
-            room = %self.shared.room,
-            published = self.shared.published.load(Ordering::Relaxed),
+            room = %self.inner.shared.room,
+            published = self.inner.shared.published.load(Ordering::Relaxed),
             "CALL LEFT: this node's stream ended (CIRISEdge#805 item 5)"
         );
         Ok(CallSummary {
-            id: self.id,
-            stream: self.shared.stream(),
-            epochs: Shared::lock(&self.shared.epochs).clone(),
-            frames_published: self.shared.published.load(Ordering::Relaxed),
+            id: self.inner.id,
+            stream: self.inner.shared.stream(),
+            epochs: Shared::lock(&self.inner.shared.epochs).clone(),
+            frames_published: self.inner.shared.published.load(Ordering::Relaxed),
             frames_received: counts.released,
             frames_skipped: counts.skipped,
             duplicates: counts.duplicates,
@@ -5240,7 +5410,7 @@ fn note_newest_frame_seq(shared: &Shared, f: &ReceivedFrame, framing: u8) {
 async fn reorder_loop(
     shared: Arc<Shared>,
     mut heard: mpsc::Receiver<Heard>,
-    frames: mpsc::Sender<ReceivedFrame>,
+    frames: broadcast::Sender<ReceivedFrame>,
     counts: Arc<StdMutex<ReorderCounts>>,
 ) {
     let mut window = ReorderWindow::new();
@@ -5326,10 +5496,10 @@ async fn reorder_loop(
         for _ in 0..declined_new {
             shared.count(crate::observability::AV_REORDER_DECLINED);
         }
+        // Never waits on a reader (§h E): one that fell behind lags and is
+        // told; with no reader at all the frame is simply not kept.
         for f in whole {
-            if frames.send(f).await.is_err() {
-                return;
-            }
+            let _ = frames.send(f);
         }
     }
 }
