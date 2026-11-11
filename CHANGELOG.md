@@ -54,6 +54,9 @@ Call media recovery (`docs/design/45.1-call-recovery.md`). Wire backward compati
   LastResort }` (`relay: true` is the old spelling of `Eligible`), `Call::set_parent_eligible` /
   `parent_eligibility` (Python twins). In this build the mid-call setter records the value only;
   the drain and ranking follow.
+- **`Call::keyframe_floor_needed(stream)`** (Python twin): `false` only in a full mesh where every
+  receiver can ask for a keyframe, so the app may drop its periodic keyframe floor; `true` for
+  every tree.
 - **Handover input:** `Call::begin_handover(window)` (Python `begin_handover(window_ms)`): inside
   it a member that loses every path reads `connecting`, not `lost`.
 - **BREAKING for exhaustive matches on `CallEvent`:** three new variants (`KeyframeRequested`,

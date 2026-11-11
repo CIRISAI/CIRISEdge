@@ -1594,6 +1594,33 @@ impl AlmState {
             .is_some_and(|a| a.forwarding_to().iter().any(|(c, _)| *c == p))
     }
 
+    /// v45.1 (lead's Q8) — whether the host must keep its own periodic
+    /// keyframe floor on its own `stream`: `false` only when every other
+    /// member is a direct PRIMARY child of `stream` here and said it sends
+    /// `KEYFRAME_REQUEST` (`CAPS` bit 6), so every receiver can ask for what
+    /// it lost. Anything else reads `true`: a member not admitted yet, a
+    /// standby, one heard through a relay, a v45.0.0 peer, a stream this node
+    /// does not publish, a call with no other member. Exact for a full mesh,
+    /// conservative for every tree: the exact tree answer needs a subtree
+    /// capability summary travelling up (the SUBSCRIBE subtree frame on the
+    /// wire-break list, not built).
+    pub(super) fn keyframe_floor_needed(&self, stream: StreamId) -> bool {
+        let Some(adm) = self.own_admission(stream) else {
+            return true;
+        };
+        let mut others = self.members.iter().filter(|m| **m != self.me).peekable();
+        if others.peek().is_none() {
+            return true;
+        }
+        others.any(|m| {
+            adm.role_of(m) != Some(Role::Primary)
+                || !self
+                    .caps
+                    .get(m)
+                    .is_some_and(|c| c & CAP_KEYFRAME_REQUEST != 0)
+        })
+    }
+
     /// v45.1 — the parent a keyframe ask for `stream` goes to: the primary,
     /// else the one being promoted.
     fn keyframe_parent(&self, stream: StreamId) -> Result<String, KeyframeAsk> {
@@ -2627,6 +2654,31 @@ mod tests {
         );
         assert_eq!(m.b_parents().standby.as_deref(), Some("c"));
         assert_eq!(m.nodes[A].own_children().len(), 2, "both direct");
+    }
+
+    /// Q8: the host's keyframe floor can go only when every receiver is a
+    /// direct primary child that can ask.
+    #[test]
+    fn the_keyframe_floor_goes_only_when_every_receiver_can_ask_directly() {
+        let mut m = converged();
+        let sa = m.sa;
+        let roles = m.nodes[A].own_children();
+        assert!(
+            roles.len() == 2 && roles.iter().all(|(_, r)| *r == Role::Primary),
+            "the premise: {roles:?}"
+        );
+        assert!(!m.nodes[A].keyframe_floor_needed(sa));
+        assert!(
+            m.nodes[B].keyframe_floor_needed(sa),
+            "B hears the stream, it does not publish it"
+        );
+        let _ = m.nodes[A].on_caps("c", CAPS_THIS_BUILD & !CAP_KEYFRAME_REQUEST);
+        assert!(
+            m.nodes[A].keyframe_floor_needed(sa),
+            "a receiver that cannot ask keeps the floor"
+        );
+        let alone = AlmState::new("a", sa, &["a".to_owned()], false, 9);
+        assert!(alone.keyframe_floor_needed(sa), "no receiver: keep it");
     }
 
     /// #945 item 2: a depth-0 claim that cannot be checked yet is dropped,

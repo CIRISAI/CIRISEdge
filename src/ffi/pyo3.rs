@@ -4658,6 +4658,7 @@ pub const PY_CALL_VERBS: &[&str] = &[
     "request_keyframe",
     "leg_states",
     "member_people",
+    "keyframe_floor_needed",
     "set_parent_eligible",
     "parent_eligibility",
     "begin_handover",
@@ -4922,6 +4923,16 @@ impl PyCall {
                     .map(|(m, s)| (m, s.token().to_owned()))
                     .collect())
             })
+        })
+    }
+
+    /// v45.1 — whether the app must keep its own periodic keyframe floor on
+    /// its own stream `stream_id`: `False` only in a full mesh where every
+    /// receiver can ask for a keyframe; `True` for every tree.
+    fn keyframe_floor_needed(&self, py: Python<'_>, stream_id: [u8; 32]) -> PyResult<bool> {
+        let stream = crate::transport::realtime_av::StreamId(stream_id);
+        self.with_call(py, move |c| {
+            Box::pin(async move { Ok(c.keyframe_floor_needed(stream)) })
         })
     }
 

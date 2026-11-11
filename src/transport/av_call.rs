@@ -2898,6 +2898,18 @@ impl Call {
             .collect()
     }
 
+    /// v45.1 (lead's Q8) — whether the host must keep its own periodic
+    /// keyframe floor on its own `stream`. `false` only when every other
+    /// member is a direct primary child of the stream here that sends
+    /// keyframe requests (a full mesh of 45.1 nodes): then every receiver
+    /// asks for what it lost and the floor only spends uplink. `true` for
+    /// every tree, any v45.0.0 receiver, and a stream this node does not
+    /// publish (design §b).
+    #[must_use]
+    pub fn keyframe_floor_needed(&self, stream: StreamId) -> bool {
+        Shared::lock(&self.inner.shared.alm).keyframe_floor_needed(stream)
+    }
+
     /// v45.1 — set this node's parent lever mid-call (idempotent). 45.1
     /// seam (§h): the value is kept and read back by
     /// [`Self::parent_eligibility`]; the drain (admission closed, `CAPS`
