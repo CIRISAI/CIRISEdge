@@ -3309,8 +3309,9 @@ async fn three_receivers_asking_for_one_loss_raise_one_event() {
 
 /// **Leg budget through a relay** (45.1 witness, call-path-design's
 /// 45.1-leg-budget.md): B publishes and A relays B's stream to C. B and C
-/// share no leg. A's leg to C is capped to a 246 B frame budget, the budget
-/// of a 500 B MTU path; B's own leg to A keeps the loopback budget. A
+/// share no leg. A's leg to C is capped to a 150 B frame budget; B's own leg
+/// to A keeps the loopback budget (246 B at the 431 B link MDU loopback TCP
+/// gives, the same shape as call-path-design's 1142 B over 246 B). A
 /// publisher sizes its fragments to the smallest of its OWN legs only, so
 /// this records what today's code does with every fragment larger than the
 /// relay's child leg carries:
@@ -3322,7 +3323,7 @@ async fn three_receivers_asking_for_one_loss_raise_one_event() {
 async fn a_relay_child_leg_smaller_than_the_publishers_budget() {
     use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
     use ciris_edge::transport::realtime_av::{CODEC_OPAQUE, CODEC_TEMPORAL_LAYERED};
-    const CHILD_BUDGET: usize = 246;
+    const CHILD_BUDGET: usize = 150;
     let _call = one_call().await;
     let tag = "alm2-leg-budget";
     let (nodes, groups, _tmp) = topo(
@@ -3420,7 +3421,7 @@ async fn a_relay_child_leg_smaller_than_the_publishers_budget() {
         let r = cb.publish(f).await.expect("P-frame");
         chunks += u64::from(r.fragments);
         large_chunks += u64::from(r.fragments);
-        let f = video(1_000 + n, 160);
+        let f = video(1_000 + n, 100);
         small.push(f.bytes.clone());
         let r = cb.publish(f).await.expect("small frame");
         chunks += u64::from(r.fragments);
