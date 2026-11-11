@@ -2922,7 +2922,7 @@ async fn a_lost_base_frame_is_repaired_by_a_requested_keyframe() {
     wait_bound(&ca, 1).await;
     let b_stream = cb.stream();
     assert!(
-        wait_until(Duration::from_secs(60), || async {
+        wait_until(Duration::from_mins(1), || async {
             primary_for(&ca, b_stream).as_deref() == Some(b.key.key_id.as_str())
         })
         .await,

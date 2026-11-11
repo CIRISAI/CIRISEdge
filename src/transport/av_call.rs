@@ -1335,6 +1335,10 @@ struct StreamWindow {
     legs: HashMap<[u8; 16], LegMark>,
 }
 
+/// v45.1 — a leg (its link id) and its proof for one chunk (see
+/// [`ReorderWindow::push_on`]).
+type LegProof = ([u8; 16], Option<(u64, u64)>);
+
 /// v45.1 — one leg's account of a stream (see [`ReorderWindow::push_on`]).
 #[derive(Debug, Clone, Copy)]
 struct LegMark {
@@ -1526,7 +1530,7 @@ impl ReorderWindow {
         &mut self,
         frame: ReceivedFrame,
         now: Instant,
-        leg: Option<([u8; 16], Option<(u64, u64)>)>,
+        leg: Option<LegProof>,
     ) -> Vec<ReceivedFrame> {
         let key = (frame.epoch.0, frame.chunk_seq.0);
         let stream = frame.stream;

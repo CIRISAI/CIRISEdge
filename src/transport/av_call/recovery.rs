@@ -88,12 +88,17 @@ pub enum Verdict {
     Satisfied,
 }
 
+/// What a pending trail needs: a switch point past this `since` (`None`:
+/// any switch point after now).
+#[derive(Debug, Clone, Copy)]
+struct Need(Option<u32>);
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Slot {
     /// When this key last put something out (call ms), if ever.
     last_out_ms: Option<u64>,
     /// Asks folded since the last output: what they need, merged.
-    pending: Option<Option<u32>>,
+    pending: Option<Need>,
     /// The publisher's newest switch point on this key (publisher only).
     switch_point: Option<u32>,
 }
@@ -129,12 +134,12 @@ impl Coalescer {
             .is_none_or(|t| now_ms.saturating_sub(t) >= KEYFRAME_REQUEST_MIN_INTERVAL_MS);
         if open {
             // Anything still pending rides this output.
-            let since = merge_since(slot.pending.take().flatten(), since);
+            let since = merge_since(slot.pending.take().and_then(|n| n.0), since);
             slot.last_out_ms = Some(now_ms);
             Verdict::Emit(since)
         } else {
             if keep {
-                slot.pending = Some(merge_since(slot.pending.flatten(), since));
+                slot.pending = Some(Need(merge_since(slot.pending.and_then(|n| n.0), since)));
             }
             Verdict::Coalesced
         }
@@ -153,7 +158,7 @@ impl Coalescer {
         }
         if slot
             .pending
-            .is_some_and(|since| repairs(slot.switch_point, since))
+            .is_some_and(|n| repairs(slot.switch_point, n.0))
         {
             slot.pending = None;
         }
@@ -171,7 +176,7 @@ impl Coalescer {
             if !ran {
                 continue;
             }
-            if let Some(since) = slot.pending.take() {
+            if let Some(Need(since)) = slot.pending.take() {
                 slot.last_out_ms = Some(now_ms);
                 out.push((*key, since));
             }

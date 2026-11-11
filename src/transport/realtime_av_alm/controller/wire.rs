@@ -186,15 +186,12 @@ pub fn encode_keyframe_request(r: &KeyframeRequest) -> Vec<u8> {
         r.layer.temporal,
         r.layer.quality,
     ]);
-    match r.since {
-        Some(k) => {
-            v.push(KF_SINCE);
-            v.extend_from_slice(&k.to_be_bytes());
-        }
-        None => {
-            v.push(0);
-            v.extend_from_slice(&[0; 4]);
-        }
+    if let Some(k) = r.since {
+        v.push(KF_SINCE);
+        v.extend_from_slice(&k.to_be_bytes());
+    } else {
+        v.push(0);
+        v.extend_from_slice(&[0; 4]);
     }
     v
 }
@@ -859,10 +856,8 @@ mod tests {
         );
         // What a v45.0.0 build does with it: its decoder had no 0x08 arm.
         assert_eq!(with[5], KIND_KEYFRAME_REQUEST);
-        assert!(
-            KIND_KEYFRAME_REQUEST > KIND_OFFER,
-            "a kind v45.0.0 never knew"
-        );
+        // A kind v45.0.0 never knew.
+        const { assert!(KIND_KEYFRAME_REQUEST > KIND_OFFER) };
         assert_eq!(CAPS_THIS_BUILD & CAP_KEYFRAME_REQUEST, CAP_KEYFRAME_REQUEST);
     }
 }

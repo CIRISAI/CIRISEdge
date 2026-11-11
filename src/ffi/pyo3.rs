@@ -4443,6 +4443,7 @@ fn call_codecs_arg(tokens: &[String]) -> PyResult<crate::transport::av_chunk_aut
 /// A [`CallEvent`](crate::transport::av_call::CallEvent) as a Python dict:
 /// `{"kind": <token>, ...the variant's fields}`.
 #[cfg(feature = "_reticulum-module")]
+#[allow(clippy::too_many_lines)] // one arm per event kind, each a flat projection
 fn call_event_to_pydict<'py>(
     py: Python<'py>,
     ev: &crate::transport::av_call::CallEvent,
@@ -14692,6 +14693,7 @@ mod pyo3_tier2_tests {
     /// token, and a refusal is a `ValueError` or `RuntimeError` that starts
     /// with its token.
     #[test]
+    #[allow(clippy::too_many_lines)] // one assertion block per event kind
     fn call_events_and_refusals_project_by_token() {
         use crate::transport::av_call::{CallError, CallEvent, EndCause};
         init_python();

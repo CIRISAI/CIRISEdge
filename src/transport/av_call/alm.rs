@@ -1737,18 +1737,15 @@ impl AlmState {
 
     /// A relay's (or a receiver's trailing) request up to its parent.
     fn forward_keyframe(&mut self, key: KfKey, since: Option<u32>) -> Vec<Outgoing> {
-        match self.keyframe_parent(key.stream) {
-            Ok(parent) => {
-                self.label(crate::observability::AV_KEYFRAME_REQUEST_SENT);
-                vec![Outgoing {
-                    to: parent,
-                    frame: Self::keyframe_frame(key, since),
-                }]
-            }
-            Err(_) => {
-                self.label(crate::observability::AV_KEYFRAME_REQUEST_NO_PARENT);
-                Vec::new()
-            }
+        if let Ok(parent) = self.keyframe_parent(key.stream) {
+            self.label(crate::observability::AV_KEYFRAME_REQUEST_SENT);
+            vec![Outgoing {
+                to: parent,
+                frame: Self::keyframe_frame(key, since),
+            }]
+        } else {
+            self.label(crate::observability::AV_KEYFRAME_REQUEST_NO_PARENT);
+            Vec::new()
         }
     }
 

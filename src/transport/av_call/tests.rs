@@ -991,6 +991,10 @@ fn a_replacement_is_not_a_leave() {
 /// twice the 50 ms prior. Each filtered chunk is also booked a skip.
 #[test]
 fn a_filtered_layer_gap_delays_the_next_audio_chunk_by_the_window() {
+    /// The t0 chunk of a cycle: released at once (it is `next`).
+    fn out_of(w: &mut ReorderWindow, at: Instant, seq: u64) {
+        assert_eq!(keys(&w.push(frame(S1, 1, seq), at)), vec![(1, seq)]);
+    }
     let mut w = ReorderWindow::new();
     let t0 = Instant::now();
     let prior_window = REORDER_GAP_PRIOR * 2;
@@ -1007,16 +1011,12 @@ fn a_filtered_layer_gap_delays_the_next_audio_chunk_by_the_window() {
         );
         let due = w.next_deadline().expect("the filtered chunk is a gap");
         assert_eq!(due, at + prior_window, "cycle {k}: held the whole window");
-        assert!(w.tick(due - Duration::from_millis(1)).is_empty());
+        let before = due.checked_sub(Duration::from_millis(1)).expect("after t0");
+        assert!(w.tick(before).is_empty());
         assert_eq!(keys(&w.tick(due)), vec![(1, 3 * k + 2)]);
         assert_eq!(w.window_for(S1), prior_window, "one path never learns");
     }
     assert_eq!(w.counts().skipped, 20, "every filtered chunk booked a skip");
-
-    /// The t0 chunk of a cycle: released at once (it is `next`).
-    fn out_of(w: &mut ReorderWindow, at: Instant, seq: u64) {
-        assert_eq!(keys(&w.push(frame(S1, 1, seq), at)), vec![(1, seq)]);
-    }
 }
 
 /// 45.1 design §d: connecting until first reached, up while reached, lost
