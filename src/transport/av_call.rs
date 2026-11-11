@@ -2183,6 +2183,9 @@ struct Shared {
     /// Test seam (W27): send every leg its chunks in hop layout v3, as to a
     /// peer that said CAPS bit 11.
     test_hop_v3: AtomicBool,
+    /// W27 — the members whose legs carry hop layout v3 (3 more bytes per
+    /// chunk): the frame budget leaves room for them.
+    hop_v3_legs: StdMutex<std::collections::HashSet<String>>,
 }
 
 /// This node's stream (it changes only at `Call::replace_stream`), its chunk
@@ -2759,6 +2762,7 @@ impl Call {
             test_stall_until: StdMutex::new(None),
             test_fail_c3: AtomicU64::new(0),
             test_hop_v3: AtomicBool::new(opts_hop_v3),
+            hop_v3_legs: StdMutex::new(std::collections::HashSet::new()),
         });
         if let KeepOutcome::Refused(refused) = keep {
             shared.emit(CallEvent::KeepRefused {
@@ -2960,8 +2964,11 @@ impl Call {
                     link_mdu,
                     channel_limit,
                     media_limit,
-                    frame_budget: media_limit
-                        .saturating_sub(AV_CHUNK_WIRE_OVERHEAD + CHUNK_TRAILER_LEN),
+                    frame_budget: media_limit.saturating_sub(
+                        AV_CHUNK_WIRE_OVERHEAD
+                            + CHUNK_TRAILER_LEN
+                            + hop_v3_overhead(&self.inner.shared, &member),
+                    ),
                     datagrams,
                 }
             })
@@ -4739,6 +4746,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
             publisher
                 .dispatcher_mut()
                 .set_hop_v3(&member.to_owned(), true);
+            Shared::lock(&shared.hop_v3_legs).insert(member.to_owned());
         }
         // The binding parts just filled the link's Channel window: the leg
         // settles, so the first chunks retry rather than drop.
@@ -5121,6 +5129,7 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
     }
     // W27 — a peer that said bit 11 gets its chunks in hop layout v3.
     if hop_v3 {
+        Shared::lock(&shared.hop_v3_legs).insert(peer.to_owned());
         shared
             .publisher
             .lock()
@@ -5973,6 +5982,17 @@ fn is_hop_v3(shared: &Shared, bytes: &[u8]) -> bool {
     !shared.auth.is_bound(id(old)) && shared.auth.is_bound(id(new))
 }
 
+/// W27 — the bytes hop layout v3 adds on `member`'s leg (0 on a v45.0.0
+/// layout leg): a frame is cut so its fragments fit the leg in the layout it
+/// is sent in.
+fn hop_v3_overhead(shared: &Shared, member: &str) -> usize {
+    if Shared::lock(&shared.hop_v3_legs).contains(member) {
+        crate::transport::realtime_av::HOP_V3_OVERHEAD
+    } else {
+        0
+    }
+}
+
 /// W27 — whether this node sends `peer` chunks in hop layout v3: `peer`'s
 /// `CAPS` carry bit 11, or the test seam forces it.
 fn sends_hop_v3(shared: &Shared, peer: &str) -> bool {
@@ -6240,9 +6260,12 @@ async fn watch_loop(shared: Arc<Shared>) {
 /// The largest frame plaintext one own chunk carries now: the smallest
 /// over this node's own legs ([`Call::chunk_plaintext_budget`]).
 fn own_budget(shared: &Shared) -> Option<usize> {
-    let legs: Vec<OutLeg> = Shared::lock(&shared.out_legs).values().cloned().collect();
+    let legs: Vec<(String, OutLeg)> = Shared::lock(&shared.out_legs)
+        .iter()
+        .map(|(m, l)| (m.clone(), l.clone()))
+        .collect();
     legs.iter()
-        .map(|l| {
+        .map(|(member, l)| {
             let limit = shared.transport.av_link_limits(&l.link_id).map_or(
                 l.channel_limit,
                 |(channel, datagram)| {
@@ -6253,7 +6276,9 @@ fn own_budget(shared: &Shared) -> Option<usize> {
                     }
                 },
             );
-            limit.saturating_sub(AV_CHUNK_WIRE_OVERHEAD + CHUNK_TRAILER_LEN)
+            limit.saturating_sub(
+                AV_CHUNK_WIRE_OVERHEAD + CHUNK_TRAILER_LEN + hop_v3_overhead(shared, member),
+            )
         })
         .min()
 }
