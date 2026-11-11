@@ -1532,9 +1532,9 @@ impl StreamWindow {
         let plain = first_seen + self.window();
         match self.recover {
             Some((hold, until)) => {
-                let held = (first_seen + hold).min(until);
-                if held > plain {
-                    (held, true)
+                let kept = (first_seen + hold).min(until);
+                if kept > plain {
+                    (kept, true)
                 } else {
                     (plain, false)
                 }
@@ -2066,7 +2066,7 @@ struct Shared {
     members: StdMutex<Vec<String>>,
     /// The leaves [`call_members`] last resolved, and what they resolved to:
     /// a binding re-reads the owner bindings only when the leaves moved.
-    resolved: StdMutex<(Vec<String>, Vec<(String, String)>)>,
+    resolved: StdMutex<Resolved>,
     /// The owner bindings a person leaf's nodes are members through.
     owners: Arc<dyn CallOwners>,
     heard_tx: mpsc::Sender<Heard>,
@@ -5022,6 +5022,23 @@ async fn resend_c3(shared: &Arc<Shared>, o: alm::Outgoing) {
 /// One C3 frame from `peer`. A dialler hearing the responder's CAPS on its
 /// own leg answers with its own (`reply_caps`); a peer that takes timed
 /// frames gets its media timed from now on.
+/// ALM C5 — `peer` said it takes timed frames (`timed`) or datagrams: this
+/// node's media to it rides them from now on.
+fn take_media_caps(shared: &Shared, peer: &str, timed: bool, datagrams: bool) {
+    if !(timed || datagrams) {
+        return;
+    }
+    if let Some(ttl) = Shared::lock(&shared.leg_ttl).get(peer) {
+        if timed {
+            ttl.set(alm::AUDIO_TTL, alm::VIDEO_TTL);
+        }
+        // leviculum#102 — the peer said it takes datagrams.
+        if datagrams {
+            ttl.set_datagrams();
+        }
+    }
+}
+
 async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: bool) {
     let rtt = leg_rtt_ms(shared, peer);
     let decoded = decode_c3(bytes, peer);
@@ -5104,18 +5121,7 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
         let p = peer.to_owned();
         tokio::spawn(async move { send_v2_bindings_to(&s, &p).await });
     }
-    if timed || datagrams {
-        if let Some(ttl) = Shared::lock(&shared.leg_ttl).get(peer) {
-            if timed {
-                ttl.set(alm::AUDIO_TTL, alm::VIDEO_TTL);
-            }
-            // leviculum#102 — the peer said it takes datagrams: this node's
-            // media to it rides them from now on.
-            if datagrams {
-                ttl.set_datagrams();
-            }
-        }
-    }
+    take_media_caps(shared, peer, timed, datagrams);
     if let Some(caps) = reply {
         let _ = shared
             .publisher
@@ -5937,7 +5943,7 @@ async fn answer_nack(
         return;
     }
     let mut publisher = shared.publisher.lock().await;
-    let mut resent = Vec::with_capacity(resend.len());
+    let mut answered = Vec::with_capacity(resend.len());
     for (key, unit) in resend {
         match publisher
             .dispatcher_mut()
@@ -5946,7 +5952,7 @@ async fn answer_nack(
         {
             Some(Ok(counter)) => {
                 shared.count(o::AV_NACK_RESENT);
-                resent.push((counter, key));
+                answered.push((counter, key));
             }
             _ => shared.count(o::AV_NACK_UNAVAILABLE),
         }
@@ -5956,7 +5962,7 @@ async fn answer_nack(
     // be asked for once more, inside the keep time (from first send) and the
     // child's allowance.
     let mut book = Shared::lock(&shared.nack);
-    for (counter, key) in resent {
+    for (counter, key) in answered {
         book.on_resent(now, link, counter, key);
     }
 }
@@ -6281,6 +6287,14 @@ fn own_budget(shared: &Shared) -> Option<usize> {
         .min()
 }
 
+/// The leaves a call last resolved, and the `(member, person)` pairs they
+/// resolved to.
+type Resolved = (Vec<String>, Vec<(String, String)>);
+
+/// v45.1 — a budget that settled: the value to raise (`None`: no leg).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Settled(Option<u32>);
+
 /// v45.1 — the [`CallEvent::BudgetChanged`] debounce (§h C). At start
 /// `raised` is `None` ("no leg"), so the first raise is the first leg's
 /// budget once it held.
@@ -6297,7 +6311,7 @@ impl BudgetWatch {
     /// One watch tick reading `now`: the value to raise, when it has held
     /// [`BUDGET_SETTLE_TICKS`] ticks in a row and differs from the last one
     /// raised. A value that comes back before then raises nothing.
-    fn tick(&mut self, now: Option<u32>) -> Option<Option<u32>> {
+    fn tick(&mut self, now: Option<u32>) -> Option<Settled> {
         if self.held > 0 && self.reading == now {
             self.held = self.held.saturating_add(1);
         } else {
@@ -6306,7 +6320,7 @@ impl BudgetWatch {
         }
         if self.held >= BUDGET_SETTLE_TICKS && self.raised != now {
             self.raised = now;
-            Some(now)
+            Some(Settled(now))
         } else {
             None
         }
@@ -6318,7 +6332,7 @@ impl BudgetWatch {
 fn update_budget(shared: &Arc<Shared>) {
     let now = own_budget(shared).map(|b| u32::try_from(b).unwrap_or(u32::MAX));
     let raise = Shared::lock(&shared.budget_watch).tick(now);
-    if let Some(frame_budget_bytes) = raise {
+    if let Some(Settled(frame_budget_bytes)) = raise {
         shared.emit(CallEvent::BudgetChanged { frame_budget_bytes });
     }
 }

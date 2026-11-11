@@ -1619,10 +1619,10 @@ impl AlmState {
         }
         others.any(|m| {
             adm.role_of(m) != Some(Role::Primary)
-                || !self
+                || self
                     .caps
                     .get(m)
-                    .is_some_and(|c| c & CAP_KEYFRAME_REQUEST != 0)
+                    .is_none_or(|c| c & CAP_KEYFRAME_REQUEST == 0)
         })
     }
 

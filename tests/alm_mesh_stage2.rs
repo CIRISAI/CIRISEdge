@@ -1643,8 +1643,8 @@ const LOADED_RECEIVER_DELAY: Duration = Duration::from_millis(2);
 /// arrive whole and in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_keyframe_reaches_a_loaded_receiver_whole() {
-    let _call = one_call().await;
     use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    let _call = one_call().await;
     let tag = "alm2-loaded";
     let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
     let (a, b) = (&nodes[0], &nodes[1]);
@@ -2659,8 +2659,7 @@ impl Layered {
         let deadline = tokio::time::Instant::now() + QUIET_BUDGET;
         loop {
             if parents_stay {
-                layered_until_standby(&mut self.ca, &self.cb, &self.cc, &a, &c, &mut self.k, 0)
-                    .await;
+                layered_until_standby(&self.ca, &self.cb, &self.cc, &a, &c, &mut self.k, 0).await;
             }
             let disturbed = disturbances(nodes);
             let (from_a, from_c) = (degraded_lines(&self.cb, &a), degraded_lines(&self.cb, &c));

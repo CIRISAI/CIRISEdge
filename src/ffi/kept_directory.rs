@@ -494,6 +494,9 @@ impl FederationDirectory for KeptDirectory {
             .list_attestation_log(subject_key_id, cursor, limit)
             .await
     }
+    // persist declares this read only under its `test-anchor` feature: a
+    // build without it (the mobile lane) has no such trait method.
+    #[cfg(feature = "test-anchor")]
     async fn list_attestations_by(
         &self,
         attesting_key_id: &str,
@@ -519,6 +522,9 @@ impl FederationDirectory for KeptDirectory {
             .list_attestations_citing_by_dimension(dimension, evidence_ref)
             .await
     }
+    // persist declares this read only under its `test-anchor` feature: a
+    // build without it (the mobile lane) has no such trait method.
+    #[cfg(feature = "test-anchor")]
     async fn list_attestations_for(
         &self,
         attested_key_id: &str,

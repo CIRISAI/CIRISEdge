@@ -1211,13 +1211,13 @@ fn one_legs_proof_does_not_pass_a_gap_another_leg_may_fill() {
 fn the_budget_event_waits_for_a_settled_value() {
     let mut w = BudgetWatch::default();
     let ticks = |w: &mut BudgetWatch, v: Option<u32>, n: u32| -> Vec<Option<u32>> {
-        (0..n).filter_map(|_| w.tick(v)).collect()
+        (0..n).filter_map(|_| w.tick(v).map(|s| s.0)).collect()
     };
     // No leg at start: nothing to raise.
     assert!(ticks(&mut w, None, 10).is_empty());
     // The first leg: raised once, on the settling tick.
     assert!(ticks(&mut w, Some(1142), BUDGET_SETTLE_TICKS - 1).is_empty());
-    assert_eq!(w.tick(Some(1142)), Some(Some(1142)));
+    assert_eq!(w.tick(Some(1142)), Some(Settled(Some(1142))));
     assert!(ticks(&mut w, Some(1142), 20).is_empty(), "never twice");
     // A smaller leg that comes and goes inside the settle time: nothing.
     assert!(ticks(&mut w, Some(246), BUDGET_SETTLE_TICKS - 1).is_empty());
