@@ -5229,6 +5229,16 @@ async fn watch_loop(shared: Arc<Shared>) {
     }
 }
 
+/// v45.1 — one member's next [`LegState`]: `up` is "linked either way, or
+/// heard on some path within the suspect silence".
+const fn next_leg_state(prev: Option<LegState>, up: bool) -> LegState {
+    match (prev, up) {
+        (_, true) => LegState::Up,
+        (None | Some(LegState::Connecting), false) => LegState::Connecting,
+        (Some(LegState::Up | LegState::Lost), false) => LegState::Lost,
+    }
+}
+
 /// v45.1 — each member's [`LegState`] from what the call already holds
 /// (`docs/design/45.1-call-recovery.md` §d): linked either way (the test
 /// [`check_lost`] uses), or its media heard on some path within the
@@ -5260,11 +5270,7 @@ fn update_leg_states(shared: &Arc<Shared>) {
         states.retain(|m, _| members.contains(m));
         for m in &members {
             let up = linked.contains(m) || heard.contains(m);
-            let now = match (states.get(m).copied(), up) {
-                (_, true) => LegState::Up,
-                (None | Some(LegState::Connecting), false) => LegState::Connecting,
-                (Some(LegState::Up | LegState::Lost), false) => LegState::Lost,
-            };
+            let now = next_leg_state(states.get(m).copied(), up);
             if states.insert(m.clone(), now) != Some(now) {
                 changed.push((m.clone(), now));
             }

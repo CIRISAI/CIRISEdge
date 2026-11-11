@@ -1018,3 +1018,22 @@ fn a_filtered_layer_gap_delays_the_next_audio_chunk_by_the_window() {
         assert_eq!(keys(&w.push(frame(S1, 1, seq), at)), vec![(1, seq)]);
     }
 }
+
+/// 45.1 design §d: connecting until first reached, up while reached, lost
+/// once it was up and no longer is, up again when it comes back.
+#[test]
+fn leg_state_transitions() {
+    use LegState::{Connecting, Lost, Up};
+    assert_eq!(next_leg_state(None, false), Connecting);
+    assert_eq!(next_leg_state(Some(Connecting), false), Connecting);
+    assert_eq!(next_leg_state(Some(Connecting), true), Up);
+    assert_eq!(next_leg_state(Some(Up), true), Up);
+    assert_eq!(next_leg_state(Some(Up), false), Lost);
+    assert_eq!(next_leg_state(Some(Lost), false), Lost);
+    assert_eq!(next_leg_state(Some(Lost), true), Up);
+    assert_eq!(next_leg_state(None, true), Up);
+    assert_eq!(
+        [Connecting, Up, Lost].map(LegState::token),
+        ["connecting", "up", "lost"]
+    );
+}
