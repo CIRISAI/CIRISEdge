@@ -2953,6 +2953,7 @@ impl Call {
             .into_iter()
             .map(|(member, l)| {
                 let datagrams = l.media.uses_datagrams();
+                let v3_bytes = hop_v3_overhead(&self.inner.shared, &member);
                 let path = self.inner.shared.transport.av_link_path(&l.link_id);
                 let limits = self.inner.shared.transport.av_link_limits(&l.link_id);
                 let (path, link_mdu) = path.unwrap_or((LegPath::Gone, 0));
@@ -2964,11 +2965,8 @@ impl Call {
                     link_mdu,
                     channel_limit,
                     media_limit,
-                    frame_budget: media_limit.saturating_sub(
-                        AV_CHUNK_WIRE_OVERHEAD
-                            + CHUNK_TRAILER_LEN
-                            + hop_v3_overhead(&self.inner.shared, &member),
-                    ),
+                    frame_budget: media_limit
+                        .saturating_sub(AV_CHUNK_WIRE_OVERHEAD + CHUNK_TRAILER_LEN + v3_bytes),
                     datagrams,
                 }
             })
