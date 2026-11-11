@@ -982,3 +982,39 @@ fn a_replacement_is_not_a_leave() {
     assert_eq!(ev, added("carol", 7));
     assert!(!a.ended.contains(&("carol".to_owned(), StreamId([5; 32]))));
 }
+
+/// **45.1 design §a I1 (the twin's inference, held).** One path, a parent
+/// that filters the temporal layer `t1` (a layer cap, a standby, a shed
+/// leg): every `t1` chunk is a `chunk_seq` gap that will never be filled,
+/// and the audio chunk behind it waits out the whole window, which on one
+/// path never learns (no duplicate ever feeds the gap) and so stays at
+/// twice the 50 ms prior. Each filtered chunk is also booked a skip.
+#[test]
+fn a_filtered_layer_gap_delays_the_next_audio_chunk_by_the_window() {
+    let mut w = ReorderWindow::new();
+    let t0 = Instant::now();
+    let prior_window = REORDER_GAP_PRIOR * 2;
+    assert_eq!(w.window_for(S1), prior_window, "the prior on a new stream");
+    // One cycle every 150 ms (longer than the window, so the clock only moves
+    // forward): t0 video at seq 3k (sent), t1 video at 3k+1 (filtered
+    // upstream, never sent on this path), audio at 3k+2 (sent).
+    for k in 0..20u64 {
+        let at = t0 + Duration::from_millis(150 * k);
+        out_of(&mut w, at, 3 * k);
+        assert!(
+            w.push(frame(S1, 1, 3 * k + 2), at).is_empty(),
+            "cycle {k}: the audio chunk is held behind the filtered t1"
+        );
+        let due = w.next_deadline().expect("the filtered chunk is a gap");
+        assert_eq!(due, at + prior_window, "cycle {k}: held the whole window");
+        assert!(w.tick(due - Duration::from_millis(1)).is_empty());
+        assert_eq!(keys(&w.tick(due)), vec![(1, 3 * k + 2)]);
+        assert_eq!(w.window_for(S1), prior_window, "one path never learns");
+    }
+    assert_eq!(w.counts().skipped, 20, "every filtered chunk booked a skip");
+
+    /// The t0 chunk of a cycle: released at once (it is `next`).
+    fn out_of(w: &mut ReorderWindow, at: Instant, seq: u64) {
+        assert_eq!(keys(&w.push(frame(S1, 1, seq), at)), vec![(1, seq)]);
+    }
+}
