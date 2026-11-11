@@ -2180,6 +2180,9 @@ struct Shared {
     /// Test seam: this many must-arrive C3 frames fail their FIRST send, as
     /// a congested link refuses them (their resends are untouched).
     test_fail_c3: AtomicU64,
+    /// Test seam (W27): send every leg its chunks in hop layout v3, as to a
+    /// peer that said CAPS bit 11.
+    test_hop_v3: AtomicBool,
 }
 
 /// This node's stream (it changes only at `Call::replace_stream`), its chunk
@@ -2679,6 +2682,7 @@ impl Call {
         let (frames_tx, first_frames) = broadcast::channel::<ReceivedFrame>(FRAMES_CHANNEL);
         let (events_tx, first_events) = broadcast::channel::<CallEvent>(EVENTS_CHANNEL);
         let caps_withheld = transport.av_caps_withheld_for_test();
+        let opts_hop_v3 = transport.av_hop_v3_for_test();
         let layer_requests = transport.av_layer_requests_enabled();
         let shared = Arc::new(Shared {
             room: room.to_owned(),
@@ -2754,6 +2758,7 @@ impl Call {
             c3_reported: AtomicU64::new(0),
             test_stall_until: StdMutex::new(None),
             test_fail_c3: AtomicU64::new(0),
+            test_hop_v3: AtomicBool::new(opts_hop_v3),
         });
         if let KeepOutcome::Refused(refused) = keep {
             shared.emit(CallEvent::KeepRefused {
@@ -4730,6 +4735,11 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
         publisher
             .dispatcher_mut()
             .set_layer_policy(&member.to_owned(), policy);
+        if sends_hop_v3(shared, member) {
+            publisher
+                .dispatcher_mut()
+                .set_hop_v3(&member.to_owned(), true);
+        }
         // The binding parts just filled the link's Channel window: the leg
         // settles, so the first chunks retry rather than drop.
         publisher.dispatcher_mut().settle(&member.to_owned());
@@ -5027,11 +5037,17 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
     };
     let mut raised = None;
     let mut nack_in = None;
+    let mut hop_v3 = false;
     let (out, reply, timed, datagrams, binding_v2) = {
         let mut a = Shared::lock(&shared.alm);
         match decoded {
             Ok(WireFrame::Caps(c)) => {
                 let first = a.on_caps(peer, c);
+                hop_v3 = first
+                    && (a.has_cap(
+                        peer,
+                        crate::transport::realtime_av_alm::controller::wire::CAP_C3_TAIL,
+                    ) || shared.test_hop_v3.load(Ordering::Relaxed));
                 (
                     Vec::new(),
                     (first && reply_caps)
@@ -5102,6 +5118,15 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
             .dispatcher_mut()
             .send_control_to(&peer.to_owned(), &caps)
             .await;
+    }
+    // W27 — a peer that said bit 11 gets its chunks in hop layout v3.
+    if hop_v3 {
+        shared
+            .publisher
+            .lock()
+            .await
+            .dispatcher_mut()
+            .set_hop_v3(&peer.to_owned(), true);
     }
     send_alm(shared, out).await;
 }
@@ -5220,13 +5245,32 @@ async fn pump(
                 continue;
             }
         }
-        let Ok(sealed) = SealedAvChunk::from_bytes(&frame.bytes) else {
+        // W27 — the layout is read per chunk, never trial-opened: a stream
+        // this node holds at bytes 0..32 is the v45.0.0 layout; else
+        // `HOP_V3` and a stream it holds at bytes 1..33 is hop layout v3.
+        let v3 = is_hop_v3(shared, &frame.bytes);
+        let parsed = if v3 {
+            crate::transport::realtime_av::parse_hop_v3(&frame.bytes)
+        } else {
+            SealedAvChunk::from_bytes(&frame.bytes).ok()
+        };
+        let Some(sealed) = parsed else {
             shared.count(crate::observability::AV_CALL_FRAME_UNOPENED);
             continue;
         };
-        let Some((opened_at, inner)) =
+        let opened = if v3 {
+            crate::transport::realtime_av_dispatcher::open_hop_outer_v3(
+                &sealed, open_key, &link_id, next_seq, dropped,
+            )
+            .map(|(c, (inner, delta))| (c, inner, Some(delta)))
+        } else {
             open_hop_outer(&sealed, open_key, &link_id, next_seq, dropped)
-        else {
+                .map(|(c, i)| (c, i, None))
+        };
+        if v3 && opened.is_some() {
+            shared.count(crate::observability::AV_HOP_V3_RECEIVED);
+        }
+        let Some((opened_at, inner, hop_delta)) = opened else {
             shared.count(crate::observability::AV_CALL_FRAME_UNOPENED);
             if guard.unopened() {
                 guard.report_mismatch("call pump", &link_id, shared.metrics.as_ref());
@@ -5329,10 +5373,18 @@ async fn pump(
             continue;
         };
         let key = (inner.epoch().0, inner.chunk_seq().0);
-        let clean_since = proofs
-            .get(&stream)
-            .filter(|(_, losses)| *losses == link_losses)
-            .map(|(k, _)| *k);
+        // W27 — on a v3 chunk the hop sender says where its last chunk of
+        // this (stream, epoch) on this link was: the chunks between were
+        // never sent here, whatever the link lost. Otherwise the dense
+        // counter's proof (§g).
+        let clean_since = match hop_delta {
+            Some(d) => (d != 0 && d != crate::transport::realtime_av::HOP_V3_DELTA_FAR)
+                .then(|| (key.0, key.1.saturating_sub(u64::from(d)))),
+            None => proofs
+                .get(&stream)
+                .filter(|(_, losses)| *losses == link_losses)
+                .map(|(k, _)| *k),
+        };
         if proofs.len() >= 64 && !proofs.contains_key(&stream) {
             proofs.clear();
         }
@@ -5860,10 +5912,10 @@ async fn answer_nack(
         let mut book = Shared::lock(&shared.nack);
         for c in span.counters() {
             match book.answer(now, link, c) {
-                (nack::Answer::Resend(_), Some((unit, len))) => {
+                (nack::Answer::Resend(key), Some((unit, len))) => {
                     let wire = u64::try_from(len + AV_CHUNK_WIRE_OVERHEAD).unwrap_or(u64::MAX);
                     if book.spend(peer, wire) {
-                        resend.push(unit);
+                        resend.push((key, unit));
                     } else {
                         shared.count(o::AV_NACK_REFUSED_RATE);
                     }
@@ -5878,16 +5930,55 @@ async fn answer_nack(
         return;
     }
     let mut publisher = shared.publisher.lock().await;
-    for unit in resend {
+    let mut resent = Vec::with_capacity(resend.len());
+    for (key, unit) in resend {
         match publisher
             .dispatcher_mut()
             .resend_to(&peer.to_owned(), &unit)
             .await
         {
-            Some(Ok(_)) => shared.count(o::AV_NACK_RESENT),
+            Some(Ok(counter)) => {
+                shared.count(o::AV_NACK_RESENT);
+                resent.push((counter, key));
+            }
             _ => shared.count(o::AV_NACK_UNAVAILABLE),
         }
     }
+    drop(publisher);
+    // A resend is a sent counter like any other: if it is lost too, it may
+    // be asked for once more, inside the keep time (from first send) and the
+    // child's allowance.
+    let mut book = Shared::lock(&shared.nack);
+    for (counter, key) in resent {
+        book.on_resent(now, link, counter, key);
+    }
+}
+
+/// W27 (`45.1-wire-registry.md` §3.6) — whether `bytes` is a chunk in hop
+/// layout v3: byte 0 is `HOP_V3` and bytes 1..33 name a stream this node
+/// holds, while bytes 0..32 do not (that is the v45.0.0 layout). A frame
+/// read both ways needs a 31-byte stream-id coincidence.
+fn is_hop_v3(shared: &Shared, bytes: &[u8]) -> bool {
+    let (Some(old), Some(new)) = (bytes.get(..32), bytes.get(1..33)) else {
+        return false;
+    };
+    if bytes[0] != crate::transport::realtime_av::HOP_V3 {
+        return false;
+    }
+    let id = |b: &[u8]| {
+        let mut s = [0u8; 32];
+        s.copy_from_slice(b);
+        StreamId(s)
+    };
+    !shared.auth.is_bound(id(old)) && shared.auth.is_bound(id(new))
+}
+
+/// W27 — whether this node sends `peer` chunks in hop layout v3: `peer`'s
+/// `CAPS` carry bit 11, or the test seam forces it.
+fn sends_hop_v3(shared: &Shared, peer: &str) -> bool {
+    use crate::transport::realtime_av_alm::controller::wire::CAP_C3_TAIL;
+    shared.test_hop_v3.load(Ordering::Relaxed)
+        || Shared::lock(&shared.alm).has_cap(peer, CAP_C3_TAIL)
 }
 
 /// v45 — what this node is sent of `stream` may change: a new receive view.

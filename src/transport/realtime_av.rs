@@ -819,6 +819,108 @@ pub fn seal_av_outer(
     })
 }
 
+/// W27 (`45.1-wire-registry.md` §3.6) — the clear format byte ahead of a
+/// chunk in hop layout v3. Bound as the outer AEAD's associated data.
+pub const HOP_V3: u8 = 0x03;
+
+/// W27 — what hop layout v3 adds to a chunk on the wire: the clear format
+/// byte and the sealed `u16` delta.
+pub const HOP_V3_OVERHEAD: usize = 3;
+
+/// W27 — the delta that means "65535 or more" (no claim).
+pub const HOP_V3_DELTA_FAR: u16 = 0xFFFF;
+
+/// W27 — [`seal_av_outer`] in hop layout v3: `HOP_V3 ‖ clear header ‖
+/// AEAD(transit_key, nonce, aad = HOP_V3, delta_be ‖ inner ciphertext)`.
+/// `delta` is `chunk_seq` minus the `chunk_seq` of the last chunk of the
+/// same `(stream, epoch)` this sender sent on this link (`0`: none, or no
+/// claim; [`HOP_V3_DELTA_FAR`]: 65535 or more). It is under the link key
+/// only: the hop sender's claim, never the publisher's.
+///
+/// # Errors
+/// [`RealtimeAvError::OuterAead`] when the seal fails.
+pub fn seal_av_outer_v3(
+    inner: &InnerSealed,
+    transit_key: &[u8; 32],
+    link_id: &[u8],
+    link_seq: u64,
+    delta: u16,
+) -> Result<Vec<u8>, RealtimeAvError> {
+    let outer_nonce = derive_outer_nonce(link_id, link_seq);
+    let mut plaintext = Vec::with_capacity(2 + inner.inner_ciphertext.len());
+    plaintext.extend_from_slice(&delta.to_be_bytes());
+    plaintext.extend_from_slice(&inner.inner_ciphertext);
+    let outer_sealed = aes_gcm::encrypt_aad(transit_key, &outer_nonce, &[HOP_V3], &plaintext)
+        .map_err(RealtimeAvError::OuterAead)?;
+    let sealed = SealedAvChunk {
+        stream_id: inner.stream_id,
+        epoch: inner.epoch,
+        chunk_seq: inner.chunk_seq,
+        codec_id: inner.codec_id,
+        layer: inner.layer,
+        double_sealed_ciphertext: outer_sealed,
+    };
+    let mut wire = Vec::with_capacity(
+        1 + CHUNK_HEADER_LEN + CHUNK_CODEC_LAYER_LEN + plaintext.len() + AEAD_TAG_LEN,
+    );
+    wire.push(HOP_V3);
+    wire.extend_from_slice(&sealed.to_bytes());
+    Ok(wire)
+}
+
+/// W27 — the chunk in a hop-layout-v3 wire (`None` unless byte 0 is
+/// [`HOP_V3`] and the rest parses). The caller decides the layout first
+/// (registry §3.6: a stream id it holds at bytes 0..32 is the v45.0.0
+/// layout); this never trial-opens.
+#[must_use]
+pub fn parse_hop_v3(b: &[u8]) -> Option<SealedAvChunk> {
+    match b.split_first() {
+        Some((&HOP_V3, rest)) => SealedAvChunk::from_bytes(rest).ok(),
+        _ => None,
+    }
+}
+
+/// W27 — [`open_av_outer`] for a hop-layout-v3 chunk: the inner chunk and
+/// the hop sender's delta.
+///
+/// # Errors
+/// [`RealtimeAvError::OuterAead`] when it does not open under `HOP_V3` as
+/// associated data; [`RealtimeAvError::InnerTooShort`] when what opened
+/// cannot hold a delta and an inner tag.
+pub fn open_av_outer_v3(
+    sealed: &SealedAvChunk,
+    transit_key: &[u8; 32],
+    link_id: &[u8],
+    link_seq: u64,
+) -> Result<(InnerSealed, u16), RealtimeAvError> {
+    let outer_nonce = derive_outer_nonce(link_id, link_seq);
+    let plaintext = aes_gcm::decrypt_aad(
+        transit_key,
+        &outer_nonce,
+        &[HOP_V3],
+        &sealed.double_sealed_ciphertext,
+    )
+    .map_err(RealtimeAvError::OuterAead)?;
+    if plaintext.len() < 2 + AEAD_TAG_LEN {
+        return Err(RealtimeAvError::InnerTooShort {
+            got: plaintext.len().saturating_sub(2),
+            need: AEAD_TAG_LEN,
+        });
+    }
+    let delta = u16::from_be_bytes([plaintext[0], plaintext[1]]);
+    Ok((
+        InnerSealed {
+            stream_id: sealed.stream_id,
+            epoch: sealed.epoch,
+            chunk_seq: sealed.chunk_seq,
+            codec_id: sealed.codec_id,
+            layer: sealed.layer,
+            inner_ciphertext: plaintext[2..].to_vec(),
+        },
+        delta,
+    ))
+}
+
 /// Seal a chunk for one mesh participant. Applies the two-layer
 /// crypto in inside-out order: inner DEK seal first (E2E), then outer
 /// transit-key seal (hop). Returns the on-wire bytes ready for the

@@ -477,6 +477,14 @@ impl<T: Clone> NackBook<T> {
         }
     }
 
+    /// A NACKed chunk went out again on `link` at `counter`: indexed, so a
+    /// resend lost in turn may be asked for once more (the store still ages
+    /// it from its first send).
+    pub fn on_resent(&mut self, now_ms: u64, link: [u8; 16], counter: u64, key: ChunkKey) {
+        self.link_index(link)
+            .record(now_ms, counter, Sent::Chunk(key));
+    }
+
     /// A counter was burned on `link` at `now` (a relay recovering upstream).
     pub fn on_burned(&mut self, now_ms: u64, link: [u8; 16], counter: u64) {
         self.link_index(link)

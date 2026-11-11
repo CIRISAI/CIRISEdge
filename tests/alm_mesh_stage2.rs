@@ -1630,16 +1630,14 @@ async fn framed_video_arrives_whole_and_audio_unmarked() {
 /// never depends on what else runs.
 const LOADED_RECEIVER_DELAY: Duration = Duration::from_millis(2);
 
-/// **A keyframe reaches a loaded receiver whole** (45.1 pacing, design
-/// §e.2). B publishes a 30 KB keyframe: about 127 datagrams at the loopback
-/// budget. A's event loop takes [`LOADED_RECEIVER_DELAY`] per datagram, so
-/// it drains leviculum's data plane at about 500 datagrams/s. Sent back to
-/// back, the burst fills the plane's 96 free slots within milliseconds and
-/// leviculum sheds the rest at A's sink (`av_datagram_shed_sink`): the
-/// keyframe is lost whole, and a NACK cannot repair it (A reads the gap only
-/// after its backlog, past the sender's 300 ms keep). Paced at the leg's
-/// rate, nothing is shed and the keyframe and the P-frames behind it arrive
-/// whole and in order.
+/// **A keyframe reaches a loaded receiver whole** (45.1). B publishes a
+/// 30 KB keyframe: about 127 datagrams at the loopback budget. A's event
+/// loop takes [`LOADED_RECEIVER_DELAY`] per datagram, so it drains
+/// leviculum's data plane at about 500 datagrams/s. Sent back to back, the
+/// burst fills the plane's 96 free slots within milliseconds and leviculum
+/// sheds the rest at A's sink (`av_datagram_shed_sink`): the keyframe is
+/// lost whole, and a NACK cannot repair it (A reads the gap only after its
+/// backlog, past the sender's 300 ms keep).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_keyframe_reaches_a_loaded_receiver_whole() {
     let _call = one_call().await;
@@ -3563,6 +3561,7 @@ async fn a_relay_child_leg_smaller_than_the_publishers_budget() {
 /// A's and B's counters.
 struct NackRun {
     whole: bool,
+    hop_v3_at_a: u64,
     incomplete: u64,
     a_sent: u64,
     b_resent: u64,
@@ -3572,8 +3571,9 @@ struct NackRun {
 /// B publishes framed video to A over a datagram leg; A loses the first
 /// `lost` datagrams of B's 30 KB keyframe on arrival (spent by B, never seen
 /// by A: what the path or a shed sink does). `nack` false withholds
-/// `CAP_FRAGMENT_NACK` from B's `CAPS`, so A never asks.
-async fn nack_run(tag: &str, lost: u64, nack: bool) -> NackRun {
+/// `CAP_FRAGMENT_NACK` from B's `CAPS`, so A never asks; `hop_v3` sends B's
+/// chunks in hop layout v3 (W27), as to a peer that said CAPS bit 11.
+async fn nack_run(tag: &str, lost: u64, nack: bool, hop_v3: bool) -> NackRun {
     use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
     use ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED;
     use ciris_edge::transport::realtime_av_alm::controller::wire::CAP_FRAGMENT_NACK;
@@ -3582,6 +3582,7 @@ async fn nack_run(tag: &str, lost: u64, nack: bool) -> NackRun {
     if !nack {
         b.transport.set_av_caps_withheld_for_test(CAP_FRAGMENT_NACK);
     }
+    b.transport.set_av_hop_v3_for_test(hop_v3);
     let phone = CallOptions {
         codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
         ..CallOptions::default()
@@ -3628,6 +3629,7 @@ async fn nack_run(tag: &str, lost: u64, nack: bool) -> NackRun {
     tokio::time::sleep(Duration::from_millis(500)).await;
     NackRun {
         whole,
+        hop_v3_at_a: av(&a.metrics, "av_hop_v3_received"),
         incomplete: av(&a.metrics, "av_frame_incomplete"),
         a_sent: av(&a.metrics, "av_nack_sent"),
         b_resent: av(&b.metrics, "av_nack_resent"),
@@ -3643,9 +3645,9 @@ async fn nack_run(tag: &str, lost: u64, nack: bool) -> NackRun {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_lost_keyframe_fragment_is_resent_on_nack() {
     let _call = one_call().await;
-    let r = nack_run("alm2-nack", 3, true).await;
+    let r = nack_run("alm2-nack", 3, true, false).await;
     assert!(
-        r.whole && r.incomplete == 0 && r.a_sent >= 1 && r.b_resent >= 3,
+        r.whole && r.incomplete == 0 && r.a_sent >= 1 && r.b_resent >= 3 && r.hop_v3_at_a == 0,
         "keyframe whole {}, incomplete {}, A NACKs {}, B resent {}\n{}",
         r.whole,
         r.incomplete,
@@ -3662,9 +3664,28 @@ async fn a_lost_keyframe_fragment_is_resent_on_nack() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn without_nack_a_lost_fragment_loses_the_keyframe() {
     let _call = one_call().await;
-    let r = nack_run("alm2-nonack", 3, false).await;
+    let r = nack_run("alm2-nonack", 3, false, false).await;
     assert!(
         !r.whole && r.incomplete == 1 && r.a_sent == 0 && r.b_resent == 0,
+        "keyframe whole {}, incomplete {}, A NACKs {}, B resent {}\n{}",
+        r.whole,
+        r.incomplete,
+        r.a_sent,
+        r.b_resent,
+        r.diag
+    );
+}
+
+/// **W27: hop layout v3 end to end, with a NACK repair on it.** B sends A
+/// its chunks in hop layout v3 (format byte, sealed delta); A reads the
+/// layout per chunk. The P-frames and the keyframe arrive whole, and the
+/// keyframe's 3 lost datagrams are NACKed and resent as v3 chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hop_v3_chunks_arrive_and_are_repaired() {
+    let _call = one_call().await;
+    let r = nack_run("alm2-hopv3", 3, true, true).await;
+    assert!(
+        r.whole && r.incomplete == 0 && r.a_sent >= 1 && r.b_resent >= 3 && r.hop_v3_at_a > 100,
         "keyframe whole {}, incomplete {}, A NACKs {}, B resent {}\n{}",
         r.whole,
         r.incomplete,

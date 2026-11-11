@@ -127,6 +127,13 @@ pub const CAP_KEYFRAME_REQUEST: u32 = 1 << 6;
 /// counter burned for it.
 pub const CAP_FRAGMENT_NACK: u32 = 1 << 8;
 
+/// `45.1-wire-registry.md` §1, bit 11: the C3 extension tail on every kind
+/// plus the v3 control behaviour, and (W27, §3.6) hop layout v3 toward a
+/// peer that said it. NOT in [`CAPS_THIS_BUILD`]: no build advertises it
+/// until the tail lands (`media-path-design`); this build already sends a
+/// peer that says it chunks in hop layout v3, and reads them.
+pub const CAP_C3_TAIL: u32 = 1 << 11;
+
 /// What this build advertises (relay added per call; `CAP_LAYER_REQUEST`
 /// only behind the host's lever).
 pub const CAPS_THIS_BUILD: u32 = CAP_C3_V1

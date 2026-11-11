@@ -3178,6 +3178,9 @@ pub struct ReticulumTransport {
     /// Test seam — the C3 `CAPS` bits calls on this node leave out
     /// ([`Self::set_av_caps_withheld_for_test`]). 0 in production.
     av_caps_withheld: std::sync::atomic::AtomicU32,
+    /// W27 test seam: calls joined on this node send every leg hop layout v3
+    /// ([`Self::set_av_hop_v3_for_test`]). False in production.
+    av_hop_v3: std::sync::atomic::AtomicBool,
     /// leviculum#102 — the host's A/V datagram lever
     /// ([`Self::set_av_datagrams_enabled`]). Default on.
     av_datagrams_enabled: Arc<std::sync::atomic::AtomicBool>,
@@ -4380,6 +4383,7 @@ impl ReticulumTransport {
             av_sink: Arc::new(crate::transport::av_sink::AvSink::new()),
             av_datagram_fold: Arc::default(),
             av_caps_withheld: std::sync::atomic::AtomicU32::new(0),
+            av_hop_v3: std::sync::atomic::AtomicBool::new(false),
             av_datagrams_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             av_layer_requests: std::sync::atomic::AtomicBool::new(false),
             av_dialed_peer: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -6173,6 +6177,22 @@ impl ReticulumTransport {
     pub fn set_av_caps_withheld_for_test(&self, bits: u32) {
         self.av_caps_withheld
             .store(bits, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// W27 test seam — calls joined on this node from now on send every leg
+    /// its chunks in hop layout v3, as to a peer that said CAPS bit 11 (no
+    /// build advertises bit 11 until the C3 extension tail lands).
+    #[doc(hidden)]
+    pub fn set_av_hop_v3_for_test(&self, on: bool) {
+        self.av_hop_v3
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether [`Self::set_av_hop_v3_for_test`] is on (false in production).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn av_hop_v3_for_test(&self) -> bool {
+        self.av_hop_v3.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The C3 `CAPS` bits calls on this node leave out (0 in production).

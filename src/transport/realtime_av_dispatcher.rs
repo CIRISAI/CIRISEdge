@@ -249,6 +249,20 @@ impl LinkIdGuard {
 /// candidate opens (a corrupt, foreign or replayed frame): the caller
 /// skips the frame and keeps its counter.
 #[must_use]
+/// W27 — [`open_hop_outer`] for a chunk in hop layout v3: the counter it
+/// opened at, the inner chunk, and the hop sender's delta.
+pub fn open_hop_outer_v3(
+    sealed: &SealedAvChunk,
+    transit_key: &[u8; 32],
+    link_id: &[u8],
+    next_link_seq: u64,
+    dropped_before: u64,
+) -> Option<(u64, (InnerSealed, u16))> {
+    open_at_first_counter(next_link_seq, dropped_before, |c| {
+        crate::transport::realtime_av::open_av_outer_v3(sealed, transit_key, link_id, c).ok()
+    })
+}
+
 pub fn open_hop_outer(
     sealed: &SealedAvChunk,
     transit_key: &[u8; 32],
@@ -518,6 +532,75 @@ struct OutboundState {
     /// receiver's open loop ([`HOP_COUNTER_RESYNC_SLACK`]) always finds the
     /// next frame.
     burns: u64,
+    /// W27 — this leg's chunks go in hop layout v3 (its peer said CAPS bit
+    /// 11), carrying the delta to the last `chunk_seq` sent here.
+    hop_v3: bool,
+    /// W27 — the last `chunk_seq` sent on this leg per `(stream, epoch)`.
+    last_sent: HashMap<(StreamId, u64), u64>,
+}
+
+/// W27 — most `(stream, epoch)` entries one leg tracks for its delta (past
+/// it the map starts again: the next chunk of each says "no claim").
+const MAX_HOP_V3_KEYS: usize = 64;
+
+impl OutboundState {
+    /// W27 — the delta for `inner` on this leg (0 when it is the first of
+    /// its `(stream, epoch)` here or not past the last: no claim).
+    fn delta_for(&self, inner: &InnerSealed) -> u16 {
+        let seq = inner.chunk_seq().0;
+        match self.last_sent.get(&(inner.stream_id(), inner.epoch().0)) {
+            Some(last) if seq > *last => {
+                u16::try_from(seq - last).unwrap_or(crate::transport::realtime_av::HOP_V3_DELTA_FAR)
+            }
+            _ => 0,
+        }
+    }
+
+    /// W27 — `inner` went out on this leg.
+    fn note_sent(&mut self, inner: &InnerSealed) {
+        if !self.hop_v3 {
+            return;
+        }
+        let key = (inner.stream_id(), inner.epoch().0);
+        let seq = inner.chunk_seq().0;
+        if !self.last_sent.contains_key(&key) && self.last_sent.len() >= MAX_HOP_V3_KEYS {
+            self.last_sent.clear();
+        }
+        let last = self.last_sent.entry(key).or_insert(seq);
+        *last = (*last).max(seq);
+    }
+
+    /// The wire for `inner` at `link_seq`: hop layout v3 on a v3 leg (and
+    /// `true`), else the v45.0.0 layout.
+    fn wire_for(
+        &self,
+        inner: &InnerSealed,
+        link_seq: u64,
+    ) -> Result<(Vec<u8>, bool), AvDispatcherError> {
+        if self.hop_v3 {
+            let w = crate::transport::realtime_av::seal_av_outer_v3(
+                inner,
+                &self.transit_key,
+                &self.link_id,
+                link_seq,
+                self.delta_for(inner),
+            )
+            .map_err(|e| AvDispatcherError::ForwardFailed(e.to_string()))?;
+            return Ok((w, true));
+        }
+        Self::wire_v45(&self.transit_key, &self.link_id, inner, link_seq).map(|w| (w, false))
+    }
+
+    fn wire_v45(
+        transit_key: &[u8; 32],
+        link_id: &[u8],
+        inner: &InnerSealed,
+        link_seq: u64,
+    ) -> Result<Vec<u8>, AvDispatcherError> {
+        seal_av_outer(inner, transit_key, link_id, link_seq)
+            .map(|s| s.to_bytes())
+            .map_err(|e| AvDispatcherError::ForwardFailed(e.to_string()))
+    }
 }
 
 /// v45.1 §e.1 — the most counters burned on one leg between two chunks sent
@@ -650,6 +733,8 @@ impl AvDispatcher {
                     settle_until: None,
                     last_media: None,
                     burns: 0,
+                    hop_v3: false,
+                    last_sent: HashMap::new(),
                 },
             );
         }
@@ -952,8 +1037,7 @@ impl AvDispatcher {
                 continue;
             }
             let link_seq = state.next_link_seq;
-            let sealed = seal_av_outer(inner, &state.transit_key, &state.link_id, link_seq)
-                .map_err(|e| AvDispatcherError::ForwardFailed(e.to_string()))?;
+            let (mut wire, v3) = state.wire_for(inner, link_seq)?;
             // The counter advances iff the bytes may have reached the wire.
             // A seal failure (above) and a send the link REFUSED before
             // taking anything — backpressure (#591) or a frame larger than
@@ -964,7 +1048,6 @@ impl AvDispatcher {
             // failed any other way is ambiguous (the bytes may be out), so
             // its counter is spent — a nonce that might have been emitted is
             // never used twice.
-            let wire = sealed.to_bytes();
             let now = std::time::Instant::now();
             if state
                 .last_media
@@ -983,6 +1066,14 @@ impl AvDispatcher {
                 tokio::time::sleep(SETTLE_RETRY).await;
                 sent = state.sender.send_media(&wire).await;
             }
+            // W27 — a v3 chunk the leg cannot carry (3 bytes over its limit,
+            // a frame cut before the leg turned v3) goes in the v45.0.0
+            // layout at the same counter: the refused bytes never left.
+            if v3 && matches!(sent, Err(AvDispatcherError::ChunkTooLarge(_))) {
+                wire =
+                    OutboundState::wire_v45(&state.transit_key, &state.link_id, inner, link_seq)?;
+                sent = state.sender.send_media(&wire).await;
+            }
             if state
                 .settle_until
                 .is_some_and(|until| std::time::Instant::now() >= until)
@@ -991,6 +1082,7 @@ impl AvDispatcher {
             }
             let leg = match sent {
                 Ok(()) => {
+                    state.note_sent(inner);
                     self.sent_counters.push((subscriber.clone(), link_seq));
                     state.next_link_seq = state.next_link_seq.wrapping_add(1);
                     state.burns = 0;
@@ -1044,11 +1136,20 @@ impl AvDispatcher {
     ) -> Option<Result<u64, AvDispatcherError>> {
         let state = self.subscribers.get_mut(subscriber)?;
         let link_seq = state.next_link_seq;
-        let sealed = match seal_av_outer(inner, &state.transit_key, &state.link_id, link_seq) {
-            Ok(s) => s,
-            Err(e) => return Some(Err(AvDispatcherError::ForwardFailed(e.to_string()))),
+        // A resend is behind the leg's last chunk: its v3 delta is 0 (no
+        // claim), and it moves nothing.
+        let (wire, v3) = match state.wire_for(inner, link_seq) {
+            Ok(w) => w,
+            Err(e) => return Some(Err(e)),
         };
-        Some(match state.sender.send_media(&sealed.to_bytes()).await {
+        let mut sent = state.sender.send_media(&wire).await;
+        if v3 && matches!(sent, Err(AvDispatcherError::ChunkTooLarge(_))) {
+            match OutboundState::wire_v45(&state.transit_key, &state.link_id, inner, link_seq) {
+                Ok(w) => sent = state.sender.send_media(&w).await,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(match sent {
             Ok(()) => {
                 state.next_link_seq = state.next_link_seq.wrapping_add(1);
                 state.burns = 0;
@@ -1064,6 +1165,21 @@ impl AvDispatcher {
                 Err(e)
             }
         })
+    }
+
+    /// W27 — send `subscriber`'s chunks in hop layout v3 (its peer said
+    /// CAPS bit 11) or not. Returns whether it has a leg.
+    pub fn set_hop_v3(&mut self, subscriber: &PeerKeyId, on: bool) -> bool {
+        match self.subscribers.get_mut(subscriber) {
+            Some(state) => {
+                if !on {
+                    state.last_sent.clear();
+                }
+                state.hop_v3 = on;
+                true
+            }
+            None => false,
+        }
     }
 
     /// v45.1 §e.1 — burn one counter on `subscriber`'s leg (advance it,
@@ -1228,6 +1344,8 @@ impl AvDispatcher {
                 settle_until: None,
                 last_media: None,
                 burns: 0,
+                hop_v3: false,
+                last_sent: HashMap::new(),
             },
         );
         Ok(())
@@ -1424,6 +1542,91 @@ mod tests {
             link_id: name.as_bytes().to_vec(),
             outbound_send: Box::new(RefusingSender { err }),
         }
+    }
+
+    /// W27 — a v3 leg's chunks open only as hop layout v3 (the format byte
+    /// is the outer AAD), and each carries the delta to the last chunk of
+    /// its (stream, epoch) on the leg: 0 for the first, the skip for a
+    /// filtered one, 0 (no claim) for a resend behind the last. A chunk the
+    /// leg cannot carry in v3 goes in the v45.0.0 layout at the same counter.
+    #[tokio::test]
+    async fn a_v3_leg_says_how_far_back_its_last_chunk_was() {
+        use crate::transport::realtime_av::{parse_hop_v3, HOP_V3};
+        let dek = EpochDek::from_bytes(dek_bytes());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut d = publisher_over(vec![healthy("v3", tx)]);
+        assert!(d.set_hop_v3(&"v3".to_owned(), true));
+        let open = |wire: &[u8], c: u64| {
+            assert_eq!(wire[0], HOP_V3);
+            let sealed = parse_hop_v3(wire).expect("v3 parses");
+            assert!(
+                crate::transport::realtime_av::open_av_outer(&sealed, &[0x31; 32], b"v3", c)
+                    .is_err(),
+                "never opens without the format byte as AAD"
+            );
+            let (i, delta) =
+                crate::transport::realtime_av::open_av_outer_v3(&sealed, &[0x31; 32], b"v3", c)
+                    .expect("opens");
+            (i.chunk_seq().0, delta)
+        };
+        for seq in [0u64, 1, 4] {
+            d.publish_inner(inner(&dek, seq, 64)).await.expect("sent");
+        }
+        let got: Vec<(u64, u16)> = (0..3u64)
+            .map(|c| open(&rx.try_recv().expect("a chunk"), c))
+            .collect();
+        assert_eq!(got, vec![(0, 0), (1, 1), (4, 3)]);
+        let r = d
+            .resend_to(&"v3".to_owned(), &inner(&dek, 2, 64))
+            .await
+            .expect("a leg")
+            .expect("sent");
+        assert_eq!(r, 3, "a resend takes the next counter");
+        assert_eq!(open(&rx.try_recv().expect("resend"), 3), (2, 0), "no claim");
+        d.publish_inner(inner(&dek, 5, 64)).await.expect("sent");
+        assert_eq!(open(&rx.try_recv().expect("next"), 4), (5, 1));
+
+        // A leg that can carry 3 bytes less than the v3 chunk.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let probe = seal_av_outer(&inner(&dek, 0, 64), &[0x33; 32], b"tight", 0)
+            .expect("seal")
+            .to_bytes()
+            .len();
+        let mut d = publisher_over(vec![AvSubscriberLink {
+            subscriber: "tight".to_owned(),
+            transit_key: [0x33; 32],
+            link_id: b"tight".to_vec(),
+            outbound_send: Box::new(LimitedSender { limit: probe, tx }),
+        }]);
+        d.set_hop_v3(&"tight".to_owned(), true);
+        d.publish_inner(inner(&dek, 0, 64)).await.expect("sent");
+        let wire = rx.try_recv().expect("sent in the old layout");
+        assert_eq!(wire.len(), probe);
+        let sealed = SealedAvChunk::from_bytes(&wire).expect("v45 layout");
+        assert!(
+            crate::transport::realtime_av::open_av_outer(&sealed, &[0x33; 32], b"tight", 0).is_ok()
+        );
+    }
+
+    /// §e.1 — a burned counter is skipped by the receiver's open loop: at
+    /// most `MAX_BURNS` outstanding on a leg, reset by the next chunk sent;
+    /// the sent counters of a fan-out are reported once.
+    #[tokio::test]
+    async fn burned_counters_stay_inside_the_receivers_slack() {
+        let dek = EpochDek::from_bytes(dek_bytes());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut d = publisher_over(vec![healthy("c", tx)]);
+        let c = "c".to_owned();
+        let burned: Vec<u64> = (0..10).filter_map(|_| d.burn_counter(&c)).collect();
+        assert_eq!(burned, (0..MAX_BURNS).collect::<Vec<_>>());
+        d.publish_inner(inner(&dek, 0, 64)).await.expect("sent");
+        assert_eq!(d.take_sent_counters(), vec![(c.clone(), MAX_BURNS)]);
+        assert!(d.take_sent_counters().is_empty(), "taken once");
+        let sealed = SealedAvChunk::from_bytes(&rx.try_recv().expect("chunk")).expect("parses");
+        let opened = open_hop_outer(&sealed, &[0x31; 32], b"c", 0, 0).expect("in the slack");
+        assert_eq!(opened.0, MAX_BURNS);
+        assert_eq!(d.burn_counter(&c), Some(MAX_BURNS + 1), "reset by the send");
+        assert_eq!(d.burn_counter(&"nobody".to_owned()), None);
     }
 
     /// CIRISEdge#805 item 8 — a subscriber whose link is gone is

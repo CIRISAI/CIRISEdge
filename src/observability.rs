@@ -1089,6 +1089,8 @@ pub const AV_NACK_GAVE_UP: &str = "av_nack_gave_up";
 /// v45.1 §e.1 — relay: a counter burned on a capable child's link while it
 /// recovers a chunk upstream.
 pub const AV_NACK_BURNED: &str = "av_nack_burned";
+/// W27 — a chunk read in hop layout v3 (the hop sender's delta with it).
+pub const AV_HOP_V3_RECEIVED: &str = "av_hop_v3_received";
 /// v45.1 — reorder-window chunk slots passed at once because every leg
 /// delivering the stream proved (unbroken hop counter on its sealed link) it
 /// never sent them: a filtered layer, a shed, a standby. Not loss.
@@ -2295,6 +2297,7 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_NACK_RATE,
     AV_NACK_GAVE_UP,
     AV_NACK_BURNED,
+    AV_HOP_V3_RECEIVED,
     AV_REORDER_DECLINED,
     AV_CALL_END_FLUSH_UNCONFIRMED,
     AV_CALL_REPLACE_SWITCH_UNCONFIRMED,
