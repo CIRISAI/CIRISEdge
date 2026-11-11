@@ -222,6 +222,7 @@ async fn a_member_holding_the_dek_cannot_forge_the_publishers_chunks() {
         kind: 0,
         framing: 0,
         explicit_v2: false,
+        v3: None,
     };
     let (ed, pq) = crate::identity::sign_bound_hybrid(&b, &lie.signed_bytes(), "lie")
         .await
@@ -606,6 +607,7 @@ fn binding_parse_enforces_both_signature_lengths() {
         kind: 0,
         framing: 0,
         explicit_v2: false,
+        v3: None,
     };
     assert!(StreamKeyBinding::from_bytes(&good.to_bytes()).is_ok());
     for len in [1, ML_DSA_65_SIG_LEN - 1, ML_DSA_65_SIG_LEN + 1] {
@@ -659,6 +661,7 @@ fn kat_v2(v2: Option<V2Members>) -> StreamKeyBinding {
         kind,
         framing,
         explicit_v2,
+        v3: None,
     }
 }
 
@@ -1103,6 +1106,7 @@ fn binding_for(
         kind: 0,
         framing: 0,
         explicit_v2: false,
+        v3: None,
     }
 }
 
@@ -1398,4 +1402,85 @@ async fn framed_chunk_kats_with_the_shipping_trailer() {
             b"kat-frag-frame-012345678901234".to_vec()
         ]
     );
+}
+
+/// v45.1 (`45.1-frame-auth.md` §5.1) — the v3 binding: v2's body with
+/// version 3, then `auth` and `upgrade` (and `first_seq ‖ prev_key` with
+/// it), signed under its own label; it round-trips, and every value outside
+/// the spec is malformed. Framing 2 (marked audio) only in a v3 binding.
+#[test]
+fn binding_v3_layout_and_refusals() {
+    let codecs = CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map");
+    let v2 = kat_v2(v2m(codecs));
+    let mut v3 = v2.clone();
+    v3.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: None,
+    });
+    assert_eq!(v3.version(), BINDING_VERSION_V3);
+    let body2 = v2.to_bytes();
+    let body3 = v3.to_bytes();
+    let sigs = 2 + 64 + 2 + ML_DSA_65_SIG_LEN;
+    let (b2, _) = body2.split_at(body2.len() - sigs);
+    let (b3, _) = body3.split_at(body3.len() - sigs);
+    assert_eq!(b3[0], BINDING_VERSION_V3);
+    assert_eq!(&b3[1..b2.len()], &b2[1..], "every v2 member, in v2's order");
+    assert_eq!(&b3[b2.len()..], &[AUTH_MANIFEST, 0], "auth, then upgrade 0");
+    let signed = v3.signed_bytes();
+    assert!(signed.starts_with(b"ciris-edge:av-stream-key:v3"));
+    assert_eq!(&signed[27..], b3, "label then body");
+    assert_ne!(
+        v2.signed_bytes()[..27],
+        signed[..27],
+        "a v3 body never verifies as v2"
+    );
+    assert_eq!(StreamKeyBinding::from_bytes(&body3), Ok(v3.clone()));
+
+    // The upgrade form.
+    let mut up = v3.clone();
+    up.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((40, [0x0c; 32])),
+    });
+    let w = up.to_bytes();
+    let (b, _) = w.split_at(w.len() - sigs);
+    assert_eq!(&b[b2.len()..b2.len() + 2], &[AUTH_MANIFEST, 1]);
+    assert_eq!(&b[b2.len() + 2..b2.len() + 10], &40u64.to_be_bytes());
+    assert_eq!(&b[b2.len() + 10..], &[0x0c; 32]);
+    assert_eq!(StreamKeyBinding::from_bytes(&w), Ok(up.clone()));
+
+    // Refusals: auth 2, upgrade 2, prev_key = chunk_key, framing 2 in v2,
+    // a trailing byte.
+    let at = |w: &[u8], off: usize, v: u8| {
+        let mut x = w.to_vec();
+        x[off] = v;
+        x
+    };
+    let auth_at = b2.len();
+    assert!(StreamKeyBinding::from_bytes(&at(&body3, auth_at, 2)).is_err());
+    assert!(StreamKeyBinding::from_bytes(&at(&body3, auth_at + 1, 2)).is_err());
+    let mut same = up.clone();
+    same.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((40, same.chunk_key)),
+    });
+    assert_eq!(
+        StreamKeyBinding::from_bytes(&same.to_bytes()),
+        Err(BindingError::Malformed("upgrade to the same key"))
+    );
+    let mut marked = v2.clone();
+    marked.framing = FRAMING_AUDIO_MARKED;
+    assert_eq!(
+        StreamKeyBinding::from_bytes(&marked.to_bytes()),
+        Err(BindingError::Malformed("framing"))
+    );
+    let mut marked3 = v3.clone();
+    marked3.framing = FRAMING_AUDIO_MARKED;
+    assert_eq!(
+        StreamKeyBinding::from_bytes(&marked3.to_bytes()),
+        Ok(marked3.clone())
+    );
+    let mut t = body3.clone();
+    t.push(0);
+    assert!(StreamKeyBinding::from_bytes(&t).is_err());
 }

@@ -548,6 +548,7 @@ fn attendance_binding(
         kind: 0,
         framing: 0,
         explicit_v2: false,
+        v3: None,
     }
 }
 

@@ -132,11 +132,23 @@ const CHUNK_SIG_DOMAIN: &[u8] = b"ciris-edge:av-chunk-sig:v2";
 const BINDING_DOMAIN: &[u8] = b"ciris-edge:av-stream-key:v1";
 /// The domain tag of a v2 binding's hybrid signature (it names the codec).
 const BINDING_DOMAIN_V2: &[u8] = b"ciris-edge:av-stream-key:v2";
+/// v45.1 (`45.1-frame-auth.md` §5.1) — the v3 binding's own label: a v3
+/// body can never verify as a v2 one.
+const BINDING_DOMAIN_V3: &[u8] = b"ciris-edge:av-stream-key:v3";
 
 /// The v1 binding's encoding version (no codec).
 const BINDING_VERSION: u8 = 1;
 /// The v2 binding's encoding version: v1's fields, then a signed codec token.
 pub const BINDING_VERSION_V2: u8 = 2;
+/// v45.1 — the v3 binding: v2's members, then `auth` and `upgrade`.
+pub const BINDING_VERSION_V3: u8 = 3;
+/// v45.1 — v3 `auth`: one signature per chunk.
+pub const AUTH_PER_CHUNK: u8 = 0;
+/// v45.1 — v3 `auth`: one signed manifest per frame.
+pub const AUTH_MANIFEST: u8 = 1;
+/// v45.1 — v3 framing: audio carries `audio_seq` and silence flags
+/// (`45.1-audio-wire.md` §4.2). Only in a v3 binding.
+pub const FRAMING_AUDIO_MARKED: u8 = 2;
 
 /// A registered codec token a v2 binding names (the token table is a CC
 /// reading (rc17) of 5.3.3.2.1–.3, pending text). The chunk header's
@@ -797,6 +809,22 @@ pub struct StreamKeyBinding {
     /// 0 included, is stated). Set by [`Self::sign_v2`] with members and by
     /// parsing a v2 encoding.
     pub explicit_v2: bool,
+    /// v45.1 — `Some` makes this a v3 binding (signed under the v3 label):
+    /// the source-auth mode and, for an in-epoch upgrade, where it starts.
+    pub v3: Option<V3Members>,
+}
+
+/// v45.1 (`45.1-frame-auth.md` §5.1) — what a v3 binding adds to v2's
+/// members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V3Members {
+    /// [`AUTH_PER_CHUNK`] or [`AUTH_MANIFEST`].
+    pub auth: u8,
+    /// An in-epoch upgrade (`upgrade = 1`): chunks below `first_seq` verify
+    /// under `prev_key` per chunk with the v1/v2 framing, chunks from it
+    /// under this binding's key, mode and framing. `None`: the binding
+    /// describes the whole epoch.
+    pub upgrade: Option<(u64, [u8; 32])>,
 }
 
 /// Why a binding was refused.
@@ -921,7 +949,7 @@ impl StreamKeyBinding {
         out.extend_from_slice(&self.stream.0);
         out.extend_from_slice(&self.epoch.0.to_be_bytes());
         out.extend_from_slice(&self.chunk_key);
-        if self.version() == BINDING_VERSION_V2 {
+        if self.version() >= BINDING_VERSION_V2 {
             match &self.codecs {
                 Some(codecs) => codecs.encode(&mut out),
                 // An end statement (or a replacement) of a stream that
@@ -942,13 +970,26 @@ impl StreamKeyBinding {
             out.push(self.kind);
             out.push(self.framing);
         }
+        if let Some(v3) = self.v3 {
+            out.push(v3.auth);
+            match v3.upgrade {
+                Some((first_seq, prev_key)) => {
+                    out.push(1);
+                    out.extend_from_slice(&first_seq.to_be_bytes());
+                    out.extend_from_slice(&prev_key);
+                }
+                None => out.push(0),
+            }
+        }
         out
     }
 
     /// The encoding version: 2 when the binding names a codec, else 1.
     #[must_use]
     pub const fn version(&self) -> u8 {
-        if self.explicit_v2
+        if self.v3.is_some() {
+            BINDING_VERSION_V3
+        } else if self.explicit_v2
             || self.codecs.is_some()
             || self.replaces.is_some()
             || self.end.is_some()
@@ -971,10 +1012,10 @@ impl StreamKeyBinding {
     /// the unsigned body.
     #[must_use]
     pub fn signed_bytes(&self) -> Vec<u8> {
-        let mut out = if self.version() == BINDING_VERSION_V2 {
-            BINDING_DOMAIN_V2.to_vec()
-        } else {
-            BINDING_DOMAIN.to_vec()
+        let mut out = match self.version() {
+            BINDING_VERSION_V3 => BINDING_DOMAIN_V3.to_vec(),
+            BINDING_VERSION_V2 => BINDING_DOMAIN_V2.to_vec(),
+            _ => BINDING_DOMAIN.to_vec(),
         };
         out.extend_from_slice(&self.unsigned_body());
         out
@@ -1045,6 +1086,7 @@ impl StreamKeyBinding {
             kind,
             framing,
             explicit_v2,
+            v3: None,
         };
         let (ed_b64, pq_b64) =
             crate::identity::sign_bound_hybrid(signer, &b.signed_bytes(), "stream key binding")
@@ -1080,7 +1122,7 @@ impl StreamKeyBinding {
         }
         let mut r = Reader(b);
         let version = r.array::<1>()?[0];
-        if version != BINDING_VERSION && version != BINDING_VERSION_V2 {
+        if !(BINDING_VERSION..=BINDING_VERSION_V3).contains(&version) {
             return Err(BindingError::Malformed("version"));
         }
         let room = r.string()?;
@@ -1089,7 +1131,7 @@ impl StreamKeyBinding {
         let stream = StreamId(r.array::<32>()?);
         let epoch = Epoch(u64::from_be_bytes(r.array::<8>()?));
         let chunk_key = r.array::<32>()?;
-        let (codecs, replaces, end, final_seq, kind, framing) = if version == BINDING_VERSION_V2 {
+        let (codecs, replaces, end, final_seq, kind, framing) = if version >= BINDING_VERSION_V2 {
             let codecs = CodecMap::decode(&mut r)?;
             let replaces = match r.array::<1>()?[0] {
                 0 => None,
@@ -1105,7 +1147,12 @@ impl StreamKeyBinding {
             // framing: the chunk layout, so only a known one.
             let kind = r.array::<1>()?[0];
             let framing = r.array::<1>()?[0];
-            if framing > FRAMING_FRAGMENTS {
+            let max_framing = if version == BINDING_VERSION_V3 {
+                FRAMING_AUDIO_MARKED
+            } else {
+                FRAMING_FRAGMENTS
+            };
+            if framing > max_framing {
                 return Err(BindingError::Malformed("framing"));
             }
             // v45 — a v2 binding always states its kind and framing, so one
@@ -1115,6 +1162,27 @@ impl StreamKeyBinding {
             (codecs, replaces, end, final_seq, kind, framing)
         } else {
             (None, None, None, None, STREAM_KIND_MEDIA, FRAMING_NONE)
+        };
+        let v3 = if version == BINDING_VERSION_V3 {
+            let auth = r.array::<1>()?[0];
+            if auth > AUTH_MANIFEST {
+                return Err(BindingError::Malformed("auth"));
+            }
+            let upgrade = match r.array::<1>()?[0] {
+                0 => None,
+                1 => {
+                    let first_seq = u64::from_be_bytes(r.array::<8>()?);
+                    let prev_key = r.array::<32>()?;
+                    if prev_key == chunk_key {
+                        return Err(BindingError::Malformed("upgrade to the same key"));
+                    }
+                    Some((first_seq, prev_key))
+                }
+                _ => return Err(BindingError::Malformed("upgrade")),
+            };
+            Some(V3Members { auth, upgrade })
+        } else {
+            None
         };
         let n = r.len16()?;
         let sig_ed25519 = r.take(n)?.to_vec();
@@ -1142,7 +1210,8 @@ impl StreamKeyBinding {
             final_seq,
             kind,
             framing,
-            explicit_v2: version == BINDING_VERSION_V2,
+            explicit_v2: version >= BINDING_VERSION_V2,
+            v3,
         })
     }
 
