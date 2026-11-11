@@ -174,8 +174,14 @@ pub struct CallOptions {
     /// live and unkept.
     pub keep: AvKeep,
     /// This node forwards the streams it hears first-hand to the other
-    /// members.
+    /// members. v45.1: the deprecated spelling of
+    /// `parent: ParentEligibility::Eligible` (kept for one release); `true`
+    /// here makes this node eligible whatever `parent` says.
     pub relay: bool,
+    /// v45.1 — whether this node may be a media parent for others (Eric's
+    /// per-node host lever; call-path-design's 45.1-parent-eligibility.md).
+    /// Change it mid-call with [`Call::set_parent_eligible`].
+    pub parent: ParentEligibility,
     /// The layer cap every member's leg starts at.
     pub default_policy: ReceiverLayerPolicy,
     /// The codecs this node's stream carries, one per layer class, for its v2
@@ -191,9 +197,60 @@ impl Default for CallOptions {
         Self {
             keep: AvKeep::Unkept,
             relay: false,
+            parent: ParentEligibility::NotEligible,
             default_policy: ReceiverLayerPolicy::UNCAPPED,
             codecs: None,
         }
+    }
+}
+
+/// v45.1 — whether a node may be a media parent (forward others' streams)
+/// in a call: the host's lever (`docs/design/45.1-call-recovery.md` §h,
+/// call-path-design's 45.1-parent-eligibility.md §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ParentEligibility {
+    /// It may forward.
+    Eligible,
+    /// It never forwards.
+    NotEligible,
+    /// Eric's ruling: used only while the room has no ordinary parent, and
+    /// drained once one appears. 45.1 seam: at join it forwards as
+    /// `Eligible` does; the ranking that holds it back follows
+    /// call-path-design's note.
+    LastResort,
+}
+
+impl ParentEligibility {
+    /// The stable token: `eligible`, `not_eligible`, `last_resort`.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Eligible => "eligible",
+            Self::NotEligible => "not_eligible",
+            Self::LastResort => "last_resort",
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Eligible => 0,
+            Self::NotEligible => 1,
+            Self::LastResort => 2,
+        }
+    }
+
+    const fn from_code(c: u8) -> Self {
+        match c {
+            0 => Self::Eligible,
+            2 => Self::LastResort,
+            _ => Self::NotEligible,
+        }
+    }
+
+    /// Whether this value forwards at all.
+    #[must_use]
+    pub const fn forwards(self) -> bool {
+        !matches!(self, Self::NotEligible)
     }
 }
 
@@ -355,7 +412,14 @@ pub enum CallState {
 }
 
 /// A typed call event (§5, §8).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// v45.1 — `Serialize` as one JSON object tagged `"type"` with the variant's
+/// snake_case name and its fields by name (`docs/design/45.1-call-recovery.md`
+/// §h B): a stream is its `av-` + hex string, a layer `[s, t, q]`, a state or
+/// cause its token. These names are a host's socket surface;
+/// `call_event_json_is_pinned` holds every variant's shape.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum CallEvent {
     /// The keep layer refused keeping this node's stream; the call stays live
     /// and unkept from `epoch`.
@@ -430,6 +494,7 @@ pub enum CallEvent {
         /// The attendee.
         key_id: String,
         /// Its stream that ended.
+        #[serde(serialize_with = "ser_stream")]
         stream: StreamId,
         /// Why.
         cause: LeaveCause,
@@ -447,6 +512,7 @@ pub enum CallEvent {
         /// The publisher.
         publisher: String,
         /// The stream.
+        #[serde(serialize_with = "ser_stream")]
         stream: StreamId,
         /// Its signed kind (`0` for a v1 binding).
         kind: u8,
@@ -460,6 +526,7 @@ pub enum CallEvent {
         /// The publisher.
         publisher: String,
         /// Its stream that ended.
+        #[serde(serialize_with = "ser_stream")]
         stream: StreamId,
         /// Why, as its signed end says.
         cause: LeaveCause,
@@ -473,8 +540,10 @@ pub enum CallEvent {
         /// The publisher.
         publisher: String,
         /// Its stream that ended.
+        #[serde(serialize_with = "ser_stream")]
         old: StreamId,
         /// The stream in its place.
+        #[serde(serialize_with = "ser_stream")]
         new: StreamId,
     },
     /// v45.1 — a receiver of this node's own `stream` lost its picture on
@@ -485,6 +554,7 @@ pub enum CallEvent {
     /// [`recovery::KEYFRAME_REQUEST_MIN_INTERVAL_MS`].
     KeyframeRequested {
         /// This node's stream (the camera or a share).
+        #[serde(serialize_with = "ser_stream")]
         stream: StreamId,
         /// The codec class.
         codec_id: u8,
@@ -499,7 +569,26 @@ pub enum CallEvent {
         /// Where it stands now.
         state: LegState,
     },
+    /// v45.1 — the largest frame plaintext one chunk of this node's own
+    /// stream carries now ([`Call::chunk_plaintext_budget`]) changed: the
+    /// encoder's size hint (`publish` sizes to the live budget whatever the
+    /// host does). Raised only once a new value held for
+    /// [`BUDGET_SETTLE_TICKS`] watch ticks, so a leg flapping inside that
+    /// raises nothing (§h C). `None`: no leg.
+    BudgetChanged {
+        /// The budget in bytes, or `None` with no leg up.
+        frame_budget_bytes: Option<u32>,
+    },
 }
+
+/// A stream id in a call event: its one spelling ([`StreamId`]'s Display).
+fn ser_stream<S: serde::Serializer>(stream: &StreamId, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(stream)
+}
+
+/// v45.1 — watch ticks (250 ms each) a new frame budget must hold before
+/// [`CallEvent::BudgetChanged`] is raised (§h C): 1 s.
+pub const BUDGET_SETTLE_TICKS: u32 = 4;
 
 /// v45.1 — this node's connection to one member, for a call UI
 /// (`docs/design/45.1-call-recovery.md` §d). Read on every watch tick.
@@ -515,6 +604,13 @@ pub enum LegState {
     /// Was up; now no link either way and its media silent past the
     /// suspect silence.
     Lost,
+}
+
+/// v45.1 — as its token.
+impl serde::Serialize for LegState {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.token())
+    }
 }
 
 impl LegState {
@@ -544,6 +640,13 @@ pub enum LeaveCause {
     /// v45 — its signed `end = 3`: this stream ended and nothing more (a
     /// share stopped). Only ever on [`CallEvent::StreamEnded`].
     Ended,
+}
+
+/// v45.1 — as its token.
+impl serde::Serialize for LeaveCause {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.token())
+    }
 }
 
 impl LeaveCause {
@@ -1005,26 +1108,34 @@ impl<F: ciris_persist::federation::FederationDirectory + ?Sized> CallOwners for 
 /// is a node (or a person with no bound node yet) and stands as itself. Every
 /// membership check of the call reads this set: the join, the inbound link,
 /// a stream key binding's publisher, the ALM roster, the roll's departures.
-async fn call_members(leaves: &[String], owners: &dyn CallOwners) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = Vec::with_capacity(leaves.len());
+async fn call_members(
+    leaves: &[String],
+    owners: &dyn CallOwners,
+) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(leaves.len());
     for leaf in leaves {
         let nodes = owners
             .nodes_owned_by(leaf)
             .await
             .map_err(|e| format!("the nodes of {leaf}: {e}"))?;
         if nodes.is_empty() {
-            if !out.contains(leaf) {
-                out.push(leaf.clone());
+            if !out.iter().any(|(m, _)| m == leaf) {
+                out.push((leaf.clone(), leaf.clone()));
             }
             continue;
         }
         for n in nodes {
-            if !out.contains(&n) {
-                out.push(n);
+            if !out.iter().any(|(m, _)| *m == n) {
+                out.push((n, leaf.clone()));
             }
         }
     }
     Ok(out)
+}
+
+/// The member keys of [`call_members`]' pairs, in its order.
+fn member_ids(people: &[(String, String)]) -> Vec<String> {
+    people.iter().map(|(m, _)| m.clone()).collect()
 }
 
 // ─── the call row (item 6: a call is an attestation of its attendees) ──
@@ -1845,7 +1956,7 @@ struct Shared {
     members: StdMutex<Vec<String>>,
     /// The leaves [`call_members`] last resolved, and what they resolved to:
     /// a binding re-reads the owner bindings only when the leaves moved.
-    resolved: StdMutex<(Vec<String>, Vec<String>)>,
+    resolved: StdMutex<(Vec<String>, Vec<(String, String)>)>,
     /// The owner bindings a person leaf's nodes are members through.
     owners: Arc<dyn CallOwners>,
     heard_tx: mpsc::Sender<Heard>,
@@ -1905,7 +2016,14 @@ struct Shared {
     /// `since` a keyframe request carries.
     newest_frame_seq: StdMutex<HashMap<(StreamId, u8, ChunkLayer), u32>>,
     /// v45.1 — each member's [`LegState`] as last reported.
-    leg_states: StdMutex<BTreeMap<String, LegState>>,
+    leg_states: StdMutex<LegBook>,
+    /// v45.1 — the host's parent lever as last set
+    /// ([`Call::set_parent_eligible`]).
+    parent: std::sync::atomic::AtomicU8,
+    /// v45.1 — until when this node is inside a handover window (§d).
+    handover_until: StdMutex<Option<Instant>>,
+    /// v45.1 — the [`CallEvent::BudgetChanged`] debounce (§h C).
+    budget_watch: StdMutex<BudgetWatch>,
     /// v45 — each stream's receive view: bumped only when what this node is
     /// sent of THAT stream may change (its own request_layers for it, a C3
     /// Shed or Decision on it), so a layer it was not being sent for a while
@@ -2356,6 +2474,13 @@ impl Call {
         deps: CallDeps,
         opts: CallOptions,
     ) -> Result<Self, CallError> {
+        // v45.1: `relay` is the old spelling of an eligible parent; one
+        // value from here on, read as `relay` by the forwarding gates.
+        let mut opts = opts;
+        if opts.relay {
+            opts.parent = ParentEligibility::Eligible;
+        }
+        opts.relay = opts.parent.forwards();
         let CallDeps {
             room_group,
             roster,
@@ -2379,7 +2504,7 @@ impl Call {
         let attendee = record
             .as_ref()
             .map_or_else(|| own_key_id.to_owned(), |r| r.attendee().to_owned());
-        let (leaves_at_join, members) = admit(
+        let (leaves_at_join, people_at_join) = admit(
             room,
             own_key_id,
             &attendee,
@@ -2388,6 +2513,7 @@ impl Call {
             owners.as_ref(),
         )
         .await?;
+        let members = member_ids(&people_at_join);
         let id = call_id_for_room(room);
         let group_id = call_group_id(id);
         let scope = CohortScope::Cohort {
@@ -2453,7 +2579,7 @@ impl Call {
             in_links: StdMutex::new(HashMap::new()),
             policies: StdMutex::new(HashMap::new()),
             members: StdMutex::new(members.clone()),
-            resolved: StdMutex::new((leaves_at_join, members)),
+            resolved: StdMutex::new((leaves_at_join, people_at_join)),
             owners,
             heard_tx,
             events_tx,
@@ -2478,7 +2604,10 @@ impl Call {
             frame_seqs: StdMutex::new(HashMap::new()),
             frames_lost: Arc::new(StdMutex::new(BTreeMap::new())),
             newest_frame_seq: StdMutex::new(HashMap::new()),
-            leg_states: StdMutex::new(BTreeMap::new()),
+            leg_states: StdMutex::new(LegBook::default()),
+            parent: std::sync::atomic::AtomicU8::new(opts.parent.code()),
+            handover_until: StdMutex::new(None),
+            budget_watch: StdMutex::new(BudgetWatch::default()),
             layer_views: StdMutex::new(HashMap::new()),
             primary_ended: AtomicBool::new(false),
             shares: Mutex::new(BTreeMap::new()),
@@ -2585,27 +2714,7 @@ impl Call {
     /// so a frame sized to an earlier budget still fits.
     #[must_use]
     pub fn chunk_plaintext_budget(&self) -> Option<usize> {
-        let legs: Vec<OutLeg> = Shared::lock(&self.inner.shared.out_legs)
-            .values()
-            .cloned()
-            .collect();
-        legs.iter()
-            .map(|l| {
-                let limit = self
-                    .inner
-                    .shared
-                    .transport
-                    .av_link_limits(&l.link_id)
-                    .map_or(l.channel_limit, |(channel, datagram)| {
-                        if l.media.uses_datagrams() {
-                            datagram
-                        } else {
-                            channel
-                        }
-                    });
-                limit.saturating_sub(AV_CHUNK_WIRE_OVERHEAD + CHUNK_TRAILER_LEN)
-            })
-            .min()
+        own_budget(&self.inner.shared)
     }
 
     /// The codec map `stream`'s verified v2 binding named on this node, or
@@ -2783,9 +2892,52 @@ impl Call {
     #[must_use]
     pub fn leg_states(&self) -> Vec<(String, LegState)> {
         Shared::lock(&self.inner.shared.leg_states)
+            .states
             .iter()
             .map(|(m, s)| (m.clone(), *s))
             .collect()
+    }
+
+    /// v45.1 — set this node's parent lever mid-call (idempotent). 45.1
+    /// seam (§h): the value is kept and read back by
+    /// [`Self::parent_eligibility`]; the drain (admission closed, `CAPS`
+    /// re-sent without relay, children shed over `PARENT_DRAIN_MS`), the
+    /// reopen and their events are call-path-design's build on top of it.
+    /// Until that lands, forwarding follows the value given at join.
+    pub fn set_parent_eligible(&self, parent: ParentEligibility) {
+        self.inner
+            .shared
+            .parent
+            .store(parent.code(), Ordering::Relaxed);
+    }
+
+    /// v45.1 — this node's parent lever as last set.
+    #[must_use]
+    pub fn parent_eligibility(&self) -> ParentEligibility {
+        ParentEligibility::from_code(self.inner.shared.parent.load(Ordering::Relaxed))
+    }
+
+    /// v45.1 — each call member (a node key, what [`Self::legs`] and
+    /// [`CallEvent::LegState`] name) and the person it is in the call for
+    /// (§h D), from the last member fold: an MLS leaf (a person) and every
+    /// node persist's signed owner rows say it owns
+    /// ([`CallOwners::nodes_owned_by`]); a leaf owning no node is its own
+    /// member and person. Never inferred. Sorted by member.
+    #[must_use]
+    pub fn member_people(&self) -> Vec<(String, String)> {
+        let mut v = Shared::lock(&self.inner.shared.resolved).1.clone();
+        v.sort();
+        v
+    }
+
+    /// v45.1 — this node is re-dialling its members after its network
+    /// changed (call-path-design's handover, 45.1-handover.md §2.2 item 4):
+    /// for `window`, a member that loses every path reads
+    /// [`LegState::Connecting`], not `Lost`. After it, a member that was up
+    /// and is still unreachable reads `Lost`. `Duration::ZERO` ends it now.
+    pub fn begin_handover(&self, window: Duration) {
+        *Shared::lock(&self.inner.shared.handover_until) =
+            (!window.is_zero()).then(|| Instant::now() + window);
     }
 
     /// leviculum#102 — whether this node's media to `member` rides unordered
@@ -3637,20 +3789,20 @@ async fn admit(
     room_group: &CohortGroup,
     roster: &dyn RoomRoster,
     owners: &dyn CallOwners,
-) -> Result<(Vec<String>, Vec<String>), CallError> {
+) -> Result<(Vec<String>, Vec<(String, String)>), CallError> {
     let not_member = |key_id: &str| CallError::NotARoomMember {
         key_id: key_id.to_owned(),
         room: room.to_owned(),
     };
     let leaves = room_group.member_key_ids().await;
-    let members =
+    let people =
         call_members(&leaves, owners)
             .await
             .map_err(|detail| CallError::RoomGroupUnavailable {
                 room: room.to_owned(),
                 detail,
             })?;
-    if !members.iter().any(|m| m == own_key_id) {
+    if !people.iter().any(|(m, _)| m == own_key_id) {
         return Err(not_member(own_key_id));
     }
     let own_leaf = leaves.iter().any(|m| m == own_key_id);
@@ -3688,7 +3840,7 @@ async fn admit(
             room: room.to_owned(),
         });
     }
-    Ok((leaves, members))
+    Ok((leaves, people))
 }
 
 /// Mint this join's stream (a fresh nonce: a call never reuses a stream) and
@@ -4050,12 +4202,13 @@ async fn current_members(shared: &Shared) -> Vec<String> {
     {
         let memo = Shared::lock(&shared.resolved);
         if memo.0 == leaves {
-            return memo.1.clone();
+            return member_ids(&memo.1);
         }
     }
     match call_members(&leaves, shared.owners.as_ref()).await {
-        Ok(members) => {
-            *Shared::lock(&shared.resolved) = (leaves, members.clone());
+        Ok(people) => {
+            let members = member_ids(&people);
+            *Shared::lock(&shared.resolved) = (leaves, people);
             members
         }
         Err(detail) => {
@@ -4087,13 +4240,14 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
     // epoch takes its node out. A read failure leaves the stream where it
     // was, to roll on the next try.
     let leaves = shared.room_group.member_key_ids().await;
-    let members = call_members(&leaves, shared.owners.as_ref())
+    let people = call_members(&leaves, shared.owners.as_ref())
         .await
         .map_err(|detail| CallError::RoomGroupUnavailable {
             room: shared.room.clone(),
             detail,
         })?;
-    *Shared::lock(&shared.resolved) = (leaves, members.clone());
+    let members = member_ids(&people);
+    *Shared::lock(&shared.resolved) = (leaves, people);
     if !members.iter().any(|m| *m == shared.own) {
         *Shared::lock(&shared.state) = CallState::Ended(EndCause::Revoked);
         shared.book_end("revoked");
@@ -5581,17 +5735,104 @@ async fn watch_loop(shared: Arc<Shared>) {
         settle_ends(&shared);
         check_lost(&shared);
         update_leg_states(&shared);
+        update_budget(&shared);
+    }
+}
+
+/// The largest frame plaintext one own chunk carries now: the smallest
+/// over this node's own legs ([`Call::chunk_plaintext_budget`]).
+fn own_budget(shared: &Shared) -> Option<usize> {
+    let legs: Vec<OutLeg> = Shared::lock(&shared.out_legs).values().cloned().collect();
+    legs.iter()
+        .map(|l| {
+            let limit = shared.transport.av_link_limits(&l.link_id).map_or(
+                l.channel_limit,
+                |(channel, datagram)| {
+                    if l.media.uses_datagrams() {
+                        datagram
+                    } else {
+                        channel
+                    }
+                },
+            );
+            limit.saturating_sub(AV_CHUNK_WIRE_OVERHEAD + CHUNK_TRAILER_LEN)
+        })
+        .min()
+}
+
+/// v45.1 — the [`CallEvent::BudgetChanged`] debounce (§h C). At start
+/// `raised` is `None` ("no leg"), so the first raise is the first leg's
+/// budget once it held.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BudgetWatch {
+    /// The value last raised.
+    raised: Option<u32>,
+    /// The value read on the last tick, and on how many ticks in a row.
+    reading: Option<u32>,
+    held: u32,
+}
+
+impl BudgetWatch {
+    /// One watch tick reading `now`: the value to raise, when it has held
+    /// [`BUDGET_SETTLE_TICKS`] ticks in a row and differs from the last one
+    /// raised. A value that comes back before then raises nothing.
+    fn tick(&mut self, now: Option<u32>) -> Option<Option<u32>> {
+        if self.held > 0 && self.reading == now {
+            self.held = self.held.saturating_add(1);
+        } else {
+            self.reading = now;
+            self.held = 1;
+        }
+        if self.held >= BUDGET_SETTLE_TICKS && self.raised != now {
+            self.raised = now;
+            Some(now)
+        } else {
+            None
+        }
+    }
+}
+
+/// v45.1 — raise [`CallEvent::BudgetChanged`] when the budget settled on a
+/// new value (§h C). On the watch tick.
+fn update_budget(shared: &Arc<Shared>) {
+    let now = own_budget(shared).map(|b| u32::try_from(b).unwrap_or(u32::MAX));
+    let raise = Shared::lock(&shared.budget_watch).tick(now);
+    if let Some(frame_budget_bytes) = raise {
+        shared.emit(CallEvent::BudgetChanged { frame_budget_bytes });
     }
 }
 
 /// v45.1 — one member's next [`LegState`]: `up` is "linked either way, or
-/// heard on some path within the suspect silence".
-const fn next_leg_state(prev: Option<LegState>, up: bool) -> LegState {
-    match (prev, up) {
-        (_, true) => LegState::Up,
-        (None | Some(LegState::Connecting), false) => LegState::Connecting,
-        (Some(LegState::Up | LegState::Lost), false) => LegState::Lost,
+/// heard on some path within the suspect silence"; `ever_up` whether it was
+/// ever `Up` in this call; `handover` whether this node is inside a handover
+/// window (call-path-design's 45.1-handover.md §2.2 item 4), where a member
+/// being re-dialled reads `Connecting`, not `Lost`. Once the window closes, a
+/// member that was up and is still unreachable reads `Lost`.
+const fn next_leg_state(
+    prev: Option<LegState>,
+    ever_up: bool,
+    up: bool,
+    handover: bool,
+) -> LegState {
+    match (prev, up, handover) {
+        (_, true, _) => LegState::Up,
+        (_, false, true) => LegState::Connecting,
+        (None | Some(LegState::Connecting), false, false) => {
+            if ever_up {
+                LegState::Lost
+            } else {
+                LegState::Connecting
+            }
+        }
+        (Some(LegState::Up | LegState::Lost), false, false) => LegState::Lost,
     }
+}
+
+/// v45.1 — what [`update_leg_states`] keeps per member.
+#[derive(Debug, Default)]
+struct LegBook {
+    states: BTreeMap<String, LegState>,
+    ever_up: std::collections::BTreeSet<String>,
 }
 
 /// v45.1 — each member's [`LegState`] from what the call already holds
@@ -5619,13 +5860,19 @@ fn update_leg_states(shared: &Arc<Shared>) {
             .cloned()
             .collect()
     };
+    let handover = Shared::lock(&shared.handover_until).is_some_and(|t| Instant::now() < t);
     let mut changed = Vec::new();
     {
-        let mut states = Shared::lock(&shared.leg_states);
+        let mut book = Shared::lock(&shared.leg_states);
+        let LegBook { states, ever_up } = &mut *book;
         states.retain(|m, _| members.contains(m));
+        ever_up.retain(|m| members.contains(m));
         for m in &members {
             let up = linked.contains(m) || heard.contains(m);
-            let now = next_leg_state(states.get(m).copied(), up);
+            let now = next_leg_state(states.get(m).copied(), ever_up.contains(m), up, handover);
+            if now == LegState::Up {
+                ever_up.insert(m.clone());
+            }
             if states.insert(m.clone(), now) != Some(now) {
                 changed.push((m.clone(), now));
             }

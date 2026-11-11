@@ -32,8 +32,32 @@ Call media recovery (`docs/design/45.1-call-recovery.md`). Wire backward compati
   counter on its own sealed link, that it never sent those chunks (a layer it filters, a shed,
   a standby). Audio behind a filtered video layer is no longer held up to 100 ms per gap. Such
   passes count `ReorderCounts::declined` and `av_reorder_declined`, not `skipped`.
-- **BREAKING for exhaustive matches on `CallEvent`:** two new variants (`KeyframeRequested`,
-  `LegState`); hosts that map events by kind see two new kinds.
+- **`Call` is a cheap clonable handle** (design §h A). Every method takes `&self`, so a host
+  needs no lock around it and a publish never waits behind a read. The call ends when the last
+  handle is dropped, or for every handle on `leave()`. **BREAKING (Rust):** `leave` and
+  `leave_with` take `&self`; `publish`, `publish_on`, `frames`, `events`, `set_layer_policy`
+  and `replace_stream` take `&self` (a caller holding `&mut` still compiles).
+- **Frames and events never hold up the call** (§h E). `subscribe_frames()` and
+  `subscribe_events()` give any number of readers at any time (`CallSubscription::recv` returns
+  `Received::Item` or `Received::Lagged(n)`), so a host can keep a call across a short socket gap.
+  A reader that falls behind loses the oldest and is told; counted `av_call_frames_lagged` /
+  `av_call_events_lagged`. Before this, a slow `frames()` reader stalled the reorder loop and the
+  receive pump, and a full events queue dropped events silently.
+- **`CallEvent: Serialize`** (§h B) as `{"type": "<snake_case>", ...fields}`; a stream is its
+  `av-` + 64-hex string, a layer `[s, t, q]`, a state or cause its token. `StreamId` and `CallId`
+  gain `Display` + `FromStr` with one spelling each (`av-<hex>`, bare hex).
+- **`CallEvent::BudgetChanged { frame_budget_bytes }`** (Python `budget_changed`) when this node's
+  frame budget settles on a new value (held 1 s; a shorter flap raises nothing).
+- **`Call::member_people()`** (Python `member_people()`): each member node and the person it is in
+  the call for, from persist's signed owner rows.
+- **Parent lever seam:** `CallOptions.parent: ParentEligibility { Eligible, NotEligible,
+  LastResort }` (`relay: true` is the old spelling of `Eligible`), `Call::set_parent_eligible` /
+  `parent_eligibility` (Python twins). In this build the mid-call setter records the value only;
+  the drain and ranking follow.
+- **Handover input:** `Call::begin_handover(window)` (Python `begin_handover(window_ms)`): inside
+  it a member that loses every path reads `connecting`, not `lost`.
+- **BREAKING for exhaustive matches on `CallEvent`:** three new variants (`KeyframeRequested`,
+  `LegState`, `BudgetChanged`); hosts that map events by kind see three new kinds.
 - Counters (`ciris.edge.av.plane`): `av_keyframe_request_{sent,received,coalesced,satisfied,
   refused_not_child,refused_rate,refused_unknown_layer,no_parent,raised}`, `av_reorder_declined`.
   `ReorderCounts` gains the public field `declined` (a struct literal of it must add the field).

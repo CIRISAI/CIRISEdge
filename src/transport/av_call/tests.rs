@@ -365,9 +365,22 @@ async fn call_members_are_the_leaves_nodes() {
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
+    let people = call_members(&leaves, &owners).await.unwrap();
     assert_eq!(
-        call_members(&leaves, &owners).await.unwrap(),
+        member_ids(&people),
         vec!["node-a1", "node-a2", "node-x", "node-b", "person-c"]
+    );
+    // §h D: each member's person is the leaf its owner row names, or itself.
+    assert_eq!(
+        people,
+        [
+            ("node-a1", "person-a"),
+            ("node-a2", "person-a"),
+            ("node-x", "node-x"),
+            ("node-b", "person-b"),
+            ("person-c", "person-c"),
+        ]
+        .map(|(m, p)| (m.to_owned(), p.to_owned()))
     );
 }
 
@@ -388,7 +401,7 @@ async fn admit_takes_a_node_for_its_verified_owner_only() {
         .await
         .expect("node-a for person-a");
     assert_eq!(leaves, vec!["person-a", "person-b"]);
-    assert_eq!(members, vec!["node-a", "node-b"]);
+    assert_eq!(member_ids(&members), vec!["node-a", "node-b"]);
     // Attending as its owner.
     admit(room, "node-b", "person-b", &persons, &roster, &owners)
         .await
@@ -424,7 +437,7 @@ async fn admit_takes_a_node_for_its_verified_owner_only() {
     )
     .await
     .expect("a node leaf");
-    assert_eq!(members, vec!["node-a", "node-b"]);
+    assert_eq!(member_ids(&members), vec!["node-a", "node-b"]);
     admit(room, "node-b", "person-b", &nodes, &roster, &owners)
         .await
         .expect("a node leaf attending as its owner");
@@ -1024,14 +1037,28 @@ fn a_filtered_layer_gap_delays_the_next_audio_chunk_by_the_window() {
 #[test]
 fn leg_state_transitions() {
     use LegState::{Connecting, Lost, Up};
-    assert_eq!(next_leg_state(None, false), Connecting);
-    assert_eq!(next_leg_state(Some(Connecting), false), Connecting);
-    assert_eq!(next_leg_state(Some(Connecting), true), Up);
-    assert_eq!(next_leg_state(Some(Up), true), Up);
-    assert_eq!(next_leg_state(Some(Up), false), Lost);
-    assert_eq!(next_leg_state(Some(Lost), false), Lost);
-    assert_eq!(next_leg_state(Some(Lost), true), Up);
-    assert_eq!(next_leg_state(None, true), Up);
+    // Outside a handover (args: prev, ever_up, up, handover).
+    assert_eq!(next_leg_state(None, false, false, false), Connecting);
+    assert_eq!(
+        next_leg_state(Some(Connecting), false, false, false),
+        Connecting
+    );
+    assert_eq!(next_leg_state(Some(Connecting), false, true, false), Up);
+    assert_eq!(next_leg_state(Some(Up), true, true, false), Up);
+    assert_eq!(next_leg_state(Some(Up), true, false, false), Lost);
+    assert_eq!(next_leg_state(Some(Lost), true, false, false), Lost);
+    assert_eq!(next_leg_state(Some(Lost), true, true, false), Up);
+    assert_eq!(next_leg_state(None, false, true, false), Up);
+    // Inside a handover a member being re-dialled reads Connecting, never
+    // Lost; once it closes, one that was up and is still unreachable is Lost.
+    assert_eq!(next_leg_state(Some(Up), true, false, true), Connecting);
+    assert_eq!(next_leg_state(Some(Lost), true, false, true), Connecting);
+    assert_eq!(next_leg_state(Some(Connecting), true, true, true), Up);
+    assert_eq!(next_leg_state(Some(Connecting), true, false, false), Lost);
+    assert_eq!(
+        next_leg_state(Some(Connecting), false, false, false),
+        Connecting
+    );
     assert_eq!(
         [Connecting, Up, Lost].map(LegState::token),
         ["connecting", "up", "lost"]
@@ -1175,4 +1202,229 @@ fn one_legs_proof_does_not_pass_a_gap_another_leg_may_fill() {
         vec![(1, far)]
     );
     assert_eq!(w.counts().declined, far - 7);
+}
+
+/// §h C: a new budget is raised once it held `BUDGET_SETTLE_TICKS` ticks; a
+/// flap shorter than that raises nothing; the same value is never raised
+/// twice in a row.
+#[test]
+fn the_budget_event_waits_for_a_settled_value() {
+    let mut w = BudgetWatch::default();
+    let ticks = |w: &mut BudgetWatch, v: Option<u32>, n: u32| -> Vec<Option<u32>> {
+        (0..n).filter_map(|_| w.tick(v)).collect()
+    };
+    // No leg at start: nothing to raise.
+    assert!(ticks(&mut w, None, 10).is_empty());
+    // The first leg: raised once, on the settling tick.
+    assert!(ticks(&mut w, Some(1142), BUDGET_SETTLE_TICKS - 1).is_empty());
+    assert_eq!(w.tick(Some(1142)), Some(Some(1142)));
+    assert!(ticks(&mut w, Some(1142), 20).is_empty(), "never twice");
+    // A smaller leg that comes and goes inside the settle time: nothing.
+    assert!(ticks(&mut w, Some(246), BUDGET_SETTLE_TICKS - 1).is_empty());
+    assert!(ticks(&mut w, Some(1142), 20).is_empty());
+    // One that stays: raised once.
+    assert_eq!(
+        ticks(&mut w, Some(246), BUDGET_SETTLE_TICKS + 5),
+        vec![Some(246)]
+    );
+    // Every leg gone and staying gone: `None`, once.
+    assert_eq!(ticks(&mut w, None, BUDGET_SETTLE_TICKS + 5), vec![None]);
+}
+
+/// §h B: the JSON of every `CallEvent` variant, pinned. These names are a
+/// host's socket surface: a renamed field or variant must fail here. The
+/// match below has no wildcard, so a new variant does not compile until it
+/// has its line.
+#[test]
+#[allow(clippy::too_many_lines)] // one line per variant
+fn call_event_json_is_pinned() {
+    use CallEvent as V;
+    let s = StreamId([0xab; 32]);
+    let t = StreamId([0x01; 32]);
+    let hs = format!("av-{}", "ab".repeat(32));
+    let ht = format!("av-{}", "01".repeat(32));
+    let cases: Vec<(CallEvent, String)> = vec![
+        (
+            V::KeepRefused {
+                epoch: 3,
+                reason: "keep_refused",
+            },
+            r#"{"type":"keep_refused","epoch":3,"reason":"keep_refused"}"#.to_owned(),
+        ),
+        (
+            V::EpochRolled { from: 1, to: 2 },
+            r#"{"type":"epoch_rolled","from":1,"to":2}"#.to_owned(),
+        ),
+        (
+            V::MemberJoined {
+                key_id: "k".to_owned(),
+            },
+            r#"{"type":"member_joined","key_id":"k"}"#.to_owned(),
+        ),
+        (
+            V::MemberLeft {
+                key_id: "k".to_owned(),
+            },
+            r#"{"type":"member_left","key_id":"k"}"#.to_owned(),
+        ),
+        (
+            V::Stranded {
+                epoch: 4,
+                reason: "r".to_owned(),
+            },
+            r#"{"type":"stranded","epoch":4,"reason":"r"}"#.to_owned(),
+        ),
+        (
+            V::AttendeeJoined {
+                key_id: "k".to_owned(),
+            },
+            r#"{"type":"attendee_joined","key_id":"k"}"#.to_owned(),
+        ),
+        (
+            V::RecordRefused {
+                reason: "r".to_owned(),
+            },
+            r#"{"type":"record_refused","reason":"r"}"#.to_owned(),
+        ),
+        (
+            V::VideoUnavailable {
+                publisher: "p".to_owned(),
+                reason: "relay_canonical_audio_only",
+            },
+            r#"{"type":"video_unavailable","publisher":"p","reason":"relay_canonical_audio_only"}"#
+                .to_owned(),
+        ),
+        (
+            V::VideoRestored {
+                publisher: "p".to_owned(),
+            },
+            r#"{"type":"video_restored","publisher":"p"}"#.to_owned(),
+        ),
+        (
+            V::LoadTier { tier: 1 },
+            r#"{"type":"load_tier","tier":1}"#.to_owned(),
+        ),
+        (
+            V::AttendeeLeft {
+                key_id: "k".to_owned(),
+                stream: s,
+                cause: LeaveCause::Backgrounded,
+                truncated: false,
+            },
+            format!(
+                r#"{{"type":"attendee_left","key_id":"k","stream":"{hs}","cause":"backgrounded","truncated":false}}"#
+            ),
+        ),
+        (
+            V::StreamAdded {
+                publisher: "p".to_owned(),
+                stream: s,
+                kind: 1,
+            },
+            format!(r#"{{"type":"stream_added","publisher":"p","stream":"{hs}","kind":1}}"#),
+        ),
+        (
+            V::StreamEnded {
+                publisher: "p".to_owned(),
+                stream: s,
+                cause: LeaveCause::Ended,
+                truncated: true,
+            },
+            format!(
+                r#"{{"type":"stream_ended","publisher":"p","stream":"{hs}","cause":"ended","truncated":true}}"#
+            ),
+        ),
+        (
+            V::StreamReplaced {
+                publisher: "p".to_owned(),
+                old: s,
+                new: t,
+            },
+            format!(r#"{{"type":"stream_replaced","publisher":"p","old":"{hs}","new":"{ht}"}}"#),
+        ),
+        (
+            V::KeyframeRequested {
+                stream: s,
+                codec_id: 4,
+                layer: ChunkLayer {
+                    spatial: 1,
+                    temporal: 2,
+                    quality: 0,
+                },
+            },
+            format!(
+                r#"{{"type":"keyframe_requested","stream":"{hs}","codec_id":4,"layer":[1,2,0]}}"#
+            ),
+        ),
+        (
+            V::LegState {
+                member: "m".to_owned(),
+                state: LegState::Connecting,
+            },
+            r#"{"type":"leg_state","member":"m","state":"connecting"}"#.to_owned(),
+        ),
+        (
+            V::BudgetChanged {
+                frame_budget_bytes: Some(246),
+            },
+            r#"{"type":"budget_changed","frame_budget_bytes":246}"#.to_owned(),
+        ),
+        (
+            V::BudgetChanged {
+                frame_budget_bytes: None,
+            },
+            r#"{"type":"budget_changed","frame_budget_bytes":null}"#.to_owned(),
+        ),
+    ];
+    for (ev, want) in &cases {
+        // Every variant is listed (no wildcard: a new one fails to compile).
+        match ev {
+            V::KeepRefused { .. }
+            | V::EpochRolled { .. }
+            | V::MemberJoined { .. }
+            | V::MemberLeft { .. }
+            | V::Stranded { .. }
+            | V::AttendeeJoined { .. }
+            | V::RecordRefused { .. }
+            | V::VideoUnavailable { .. }
+            | V::VideoRestored { .. }
+            | V::LoadTier { .. }
+            | V::AttendeeLeft { .. }
+            | V::StreamAdded { .. }
+            | V::StreamEnded { .. }
+            | V::StreamReplaced { .. }
+            | V::KeyframeRequested { .. }
+            | V::LegState { .. }
+            | V::BudgetChanged { .. } => {}
+        }
+        assert_eq!(&serde_json::to_string(ev).expect("serialize"), want);
+    }
+}
+
+/// §h B: each id has one spelling, both ways; any other is refused.
+#[test]
+fn ids_have_one_spelling() {
+    use crate::transport::av_call_key::CallId;
+    use std::str::FromStr as _;
+    let s = StreamId([0xab; 32]);
+    let label = format!("av-{}", "ab".repeat(32));
+    assert_eq!(s.to_string(), label);
+    assert_eq!(StreamId::from_str(&label), Ok(s));
+    for bad in [
+        "ab".repeat(32),
+        format!("av-{}", "AB".repeat(32)),
+        format!("av-{}", "ab".repeat(31)),
+        format!("AV-{}", "ab".repeat(32)),
+        String::new(),
+    ] {
+        assert!(StreamId::from_str(&bad).is_err(), "{bad}");
+    }
+    let c = CallId([0x0f; 32]);
+    let hex = "0f".repeat(32);
+    assert_eq!(c.to_string(), hex);
+    assert_eq!(c.to_string(), call_id_hex(c));
+    assert_eq!(CallId::from_str(&hex), Ok(c));
+    for bad in [format!("av-{hex}"), "0F".repeat(32), "0f".repeat(33)] {
+        assert!(CallId::from_str(&bad).is_err(), "{bad}");
+    }
 }

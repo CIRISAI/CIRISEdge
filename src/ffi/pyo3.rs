@@ -4558,6 +4558,10 @@ fn call_event_to_pydict<'py>(
             d.set_item("member", member)?;
             d.set_item("state", state.token())?;
         }
+        V::BudgetChanged { frame_budget_bytes } => {
+            d.set_item("kind", "budget_changed")?;
+            d.set_item("frame_budget_bytes", *frame_budget_bytes)?;
+        }
     }
     Ok(d)
 }
@@ -4653,6 +4657,10 @@ pub const PY_CALL_VERBS: &[&str] = &[
     "frames_lost_by_layer",
     "request_keyframe",
     "leg_states",
+    "member_people",
+    "set_parent_eligible",
+    "parent_eligibility",
+    "begin_handover",
 ];
 
 #[cfg(feature = "_reticulum-module")]
@@ -4913,6 +4921,55 @@ impl PyCall {
                     .into_iter()
                     .map(|(m, s)| (m, s.token().to_owned()))
                     .collect())
+            })
+        })
+    }
+
+    /// v45.1 — each call member and the person it is in the call for,
+    /// from persist's signed owner rows (a leaf owning no node is its own
+    /// person), sorted by member: `[(member, person), ...]`.
+    fn member_people(&self, py: Python<'_>) -> PyResult<Vec<(String, String)>> {
+        self.with_call(py, |c| Box::pin(async move { Ok(c.member_people()) }))
+    }
+
+    /// v45.1 — set this node's parent lever mid-call: `"eligible"`,
+    /// `"not_eligible"` or `"last_resort"` (see the Rust
+    /// `Call::set_parent_eligible` for what takes effect in 45.1).
+    fn set_parent_eligible(&self, py: Python<'_>, parent: &str) -> PyResult<()> {
+        use crate::transport::av_call::ParentEligibility as P;
+        let p = match parent {
+            "eligible" => P::Eligible,
+            "not_eligible" => P::NotEligible,
+            "last_resort" => P::LastResort,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "parent_eligibility_unknown: {other:?} (eligible, not_eligible, last_resort)"
+                )))
+            }
+        };
+        self.with_call(py, move |c| {
+            Box::pin(async move {
+                c.set_parent_eligible(p);
+                Ok(())
+            })
+        })
+    }
+
+    /// v45.1 — this node's parent lever as last set (its token).
+    fn parent_eligibility(&self, py: Python<'_>) -> PyResult<String> {
+        self.with_call(py, |c| {
+            Box::pin(async move { Ok(c.parent_eligibility().token().to_owned()) })
+        })
+    }
+
+    /// v45.1 — this node re-dials after its network changed: for
+    /// `window_ms`, a member that loses every path reads `"connecting"`, not
+    /// `"lost"`. `0` ends it.
+    fn begin_handover(&self, py: Python<'_>, window_ms: u64) -> PyResult<()> {
+        self.with_call(py, move |c| {
+            Box::pin(async move {
+                c.begin_handover(std::time::Duration::from_millis(window_ms));
+                Ok(())
             })
         })
     }
@@ -14762,6 +14819,12 @@ mod pyo3_tier2_tests {
                         state: crate::transport::av_call::LegState::Lost,
                     },
                     "leg_state",
+                ),
+                (
+                    CallEvent::BudgetChanged {
+                        frame_budget_bytes: Some(246),
+                    },
+                    "budget_changed",
                 ),
             ];
             for (ev, kind) in &events {

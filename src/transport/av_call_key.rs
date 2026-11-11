@@ -47,6 +47,35 @@ use crate::transport::realtime_av::{stream_label, Epoch, EpochDek, StreamId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CallId(pub [u8; 32]);
 
+/// v45.1 — 64 lowercase hex, the call row's `call_id` spelling
+/// (`av_call::call_id_hex`).
+impl std::fmt::Display for CallId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
+/// v45.1 — exactly 64 lowercase hex digits.
+impl std::str::FromStr for CallId {
+    type Err = crate::transport::realtime_av::IdParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        crate::transport::realtime_av::parse_lower_hex32(s)
+            .map(Self)
+            .ok_or(crate::transport::realtime_av::IdParseError {
+                what: "call id",
+                expected: "64 lowercase hex digits",
+            })
+    }
+}
+
+/// v45.1 — as its [`Display`](std::fmt::Display) string.
+impl serde::Serialize for CallId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(self.0))
+    }
+}
+
 /// Why a stream DEK was not derived.
 #[derive(Debug, thiserror::Error)]
 pub enum StreamKeyError {

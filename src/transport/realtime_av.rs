@@ -114,6 +114,58 @@ pub fn stream_label(stream_id: StreamId) -> String {
     format!("av-{}", hex::encode(stream_id.0))
 }
 
+/// v45.1 — a string that is not an id's one spelling
+/// ([`StreamId`]'s `av-` + 64 lowercase hex, `CallId`'s 64 lowercase hex).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not a {what}: expected {expected}")]
+pub struct IdParseError {
+    /// Which id.
+    pub what: &'static str,
+    /// Its one spelling.
+    pub expected: &'static str,
+}
+
+/// 32 bytes from exactly 64 LOWERCASE hex digits (one spelling: an upper-case
+/// digit is refused, so an id has one string).
+pub(crate) fn parse_lower_hex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(s, &mut out).ok()?;
+    Some(out)
+}
+
+/// v45.1 — [`stream_label`]: the one spelling (`docs/design/45.1-call-recovery.md` §h B).
+impl std::fmt::Display for StreamId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&stream_label(*self))
+    }
+}
+
+/// v45.1 — exactly [`stream_label`]'s spelling, nothing else.
+impl std::str::FromStr for StreamId {
+    type Err = IdParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.strip_prefix("av-")
+            .and_then(parse_lower_hex32)
+            .map(Self)
+            .ok_or(IdParseError {
+                what: "stream id",
+                expected: "av- and 64 lowercase hex digits",
+            })
+    }
+}
+
+// Not `serde::Serialize` here: `realtime_av_alm::capacity` already gives
+// `StreamId` one (its 32 bytes, an advertisement's wire shape). A call
+// event names a stream by its Display string through `serialize_with`.
+
 /// Monotonic epoch counter per stream. Each epoch corresponds to one
 /// `EpochDek`. Rotation cadence is per-stream policy (typical: every
 /// 60s or every Nth chunk, whichever first).
@@ -231,6 +283,13 @@ pub struct ChunkLayer {
     /// SVC SNR / quality layer (0 = base quantizer; each increment
     /// refines the residual at the same resolution + framerate).
     pub quality: u8,
+}
+
+/// v45.1 — `[spatial, temporal, quality]`, the server's `layer` shape.
+impl serde::Serialize for ChunkLayer {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&[self.spatial, self.temporal, self.quality], s)
+    }
 }
 
 impl ChunkLayer {
