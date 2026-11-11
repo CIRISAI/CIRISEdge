@@ -2324,3 +2324,174 @@ pub fn header52(inner: &InnerSealed) -> crate::transport::av_manifest::Header52 
 #[cfg(test)]
 #[path = "av_chunk_auth/tests.rs"]
 mod tests;
+
+/// v45.1 (`45.1-frame-auth.md` §5.5) — what one frame comes to in a manifest
+/// epoch: the chunks in `chunk_seq` order (the head, its continuations, the
+/// covered fragments), each with its trailer.
+pub type ManifestFrame = Vec<InnerSealed>;
+
+/// v45.1 — cut and seal one frame in manifest mode. `budget` is the leg's
+/// per-chunk plaintext budget in per-chunk terms (the v2 trailer's 72 bytes
+/// already off), so a covered fragment carries 71 more bytes of frame and
+/// the head carries the commitments. `seal_next` seals one plaintext at the
+/// stream's next `chunk_seq` (the publisher's, under its lock, so the frame's
+/// chunks are consecutive). A frame that fits one chunk is a single.
+///
+/// # Errors
+/// `None` when the frame is over [`crate::transport::av_call::frame::MAX_FRAME_BYTES`]
+/// or needs more than `MAX_FRAME_FRAGMENTS` chunks; a sealing or signing
+/// failure as its own error.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn seal_manifest_frame<E>(
+    signer: &ChunkSigner,
+    mut seal_next: impl FnMut(&[u8]) -> Result<InnerSealed, E>,
+    frame: &[u8],
+    budget: usize,
+    frame_seq: u32,
+    flags: u8,
+    source_ms: u64,
+) -> Result<Option<ManifestFrame>, ManifestSealError<E>> {
+    use crate::transport::av_call::frame::{
+        marker, FRAGMENT_MARKER_LEN, MAX_FRAME_BYTES, MAX_FRAME_FRAGMENTS,
+    };
+    use crate::transport::av_manifest as m;
+    if frame.len() > MAX_FRAME_BYTES {
+        return Ok(None);
+    }
+    // The room each chunk has for its inner AEAD and its trailer.
+    let space = budget + m::TAG_LEN + CHUNK_TRAILER_LEN;
+    let single_room = space.saturating_sub(m::TAG_LEN + m::SINGLE_FIXED + FRAGMENT_MARKER_LEN);
+    let covered_room = space.saturating_sub(m::TAG_LEN + 1 + FRAGMENT_MARKER_LEN);
+    let cont_cap = space.saturating_sub(m::TAG_LEN + m::CONT_FIXED) / 16;
+    let head_fixed = m::TAG_LEN + m::HEAD_FIXED + FRAGMENT_MARKER_LEN;
+    let head_cap = space.saturating_sub(head_fixed) / 16;
+    let finish = |inner: &InnerSealed, ct: Vec<u8>| {
+        crate::transport::realtime_av::inner_sealed_from_parts(
+            inner.stream_id(),
+            inner.epoch(),
+            inner.chunk_seq(),
+            inner.codec_id(),
+            inner.layer(),
+            ct,
+        )
+    };
+    if frame.len() <= single_room {
+        let mut p = marker(0, 1, frame_seq).to_vec();
+        p.extend_from_slice(frame);
+        let inner = seal_next(&p).map_err(ManifestSealError::Seal)?;
+        let hdr = header52(&inner);
+        let aead = inner.inner_ciphertext().to_vec();
+        let f0 = m::frag_commit(&hdr, &aead);
+        let man = m::single_manifest(source_ms, frame_seq, flags);
+        let sig = signer
+            .sign_manifest(&m::manifest_msg(&hdr, &man, &f0))
+            .map_err(ManifestSealError::Sign)?;
+        let mut ct = aead;
+        ct.extend_from_slice(&m::encode(&m::Trailer::Single {
+            source_ms,
+            frame_seq,
+            flags,
+            sig,
+        }));
+        return Ok(Some(vec![finish(&inner, ct)]));
+    }
+    // The fewest fragments whose head and covered rooms hold the frame.
+    let mut plan = None;
+    for n in 2..=MAX_FRAME_FRAGMENTS {
+        let Some(lay) = m::layout(n, head_cap, cont_cap) else {
+            return Ok(None);
+        };
+        let x = lay[0].0.len() + lay[0].1.len();
+        let head_room = space.saturating_sub(head_fixed + 16 * x);
+        if lay.len() + n > MAX_FRAME_FRAGMENTS {
+            return Ok(None);
+        }
+        if head_room + (n - 1) * covered_room >= frame.len() {
+            plan = Some((n, lay, head_room));
+            break;
+        }
+    }
+    let Some((n, lay, head_room)) = plan else {
+        return Ok(None);
+    };
+    let n16 = u16::try_from(n).map_err(|_| ManifestSealError::TooLarge)?;
+    let conts = lay.len() - 1;
+    // Fragment 0's data, then each covered fragment's.
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(n);
+    let (first, mut rest) = frame.split_at(head_room.min(frame.len()));
+    parts.push(first);
+    for _ in 1..n {
+        let (a, b) = rest.split_at(covered_room.min(rest.len()));
+        parts.push(a);
+        rest = b;
+    }
+    // Seal in chunk_seq order: the head's fragment 0, the continuations
+    // (an empty plaintext each), the covered fragments.
+    let mut p0 = marker(0, n16, frame_seq).to_vec();
+    p0.extend_from_slice(parts[0]);
+    let head = seal_next(&p0).map_err(ManifestSealError::Seal)?;
+    let cont_inners: Vec<InnerSealed> = (0..conts)
+        .map(|_| seal_next(&[]).map_err(ManifestSealError::Seal))
+        .collect::<Result<_, _>>()?;
+    let mut frags: Vec<InnerSealed> = Vec::with_capacity(n - 1);
+    for (j, part) in parts.iter().enumerate().skip(1) {
+        let mut p = marker(u16::try_from(j).unwrap_or(u16::MAX), n16, frame_seq).to_vec();
+        p.extend_from_slice(part);
+        frags.push(seal_next(&p).map_err(ManifestSealError::Seal)?);
+    }
+    let f_of: Vec<m::Commit> = frags
+        .iter()
+        .map(|x| m::frag_commit(&header52(x), x.inner_ciphertext()))
+        .collect();
+    // Continuations deepest first: a child's commitment goes into its parent.
+    let mut cont_units: Vec<Vec<u8>> = vec![Vec::new(); conts + 1];
+    let mut c_of: Vec<m::Commit> = vec![[0; 16]; conts + 1];
+    for node in (1..=conts).rev() {
+        let inner = &cont_inners[node - 1];
+        let mut unit = inner.inner_ciphertext().to_vec();
+        unit.extend_from_slice(&m::encode(&m::Trailer::Cont {
+            conts: lay[node].0.iter().map(|c| c_of[*c]).collect(),
+            frags: lay[node].1.iter().map(|f| f_of[*f - 1]).collect(),
+        }));
+        c_of[node] = m::cont_commit(&header52(inner), &unit);
+        cont_units[node] = unit;
+    }
+    let man = m::Manifest {
+        n: n16,
+        m_total: u16::try_from(conts).map_err(|_| ManifestSealError::TooLarge)?,
+        source_ms,
+        frame_seq,
+        flags,
+        conts: lay[0].0.iter().map(|c| c_of[*c]).collect(),
+        frags: lay[0].1.iter().map(|f| f_of[*f - 1]).collect(),
+    };
+    let hdr = header52(&head);
+    let f0 = m::frag_commit(&hdr, head.inner_ciphertext());
+    let sig = signer
+        .sign_manifest(&m::manifest_msg(&hdr, &man, &f0))
+        .map_err(ManifestSealError::Sign)?;
+    let mut head_ct = head.inner_ciphertext().to_vec();
+    head_ct.extend_from_slice(&m::encode(&m::Trailer::Head { manifest: man, sig }));
+    let mut out = Vec::with_capacity(1 + conts + n - 1);
+    out.push(finish(&head, head_ct));
+    for (i, inner) in cont_inners.iter().enumerate() {
+        out.push(finish(inner, std::mem::take(&mut cont_units[i + 1])));
+    }
+    for x in &frags {
+        let mut ct = x.inner_ciphertext().to_vec();
+        ct.push(m::KIND_COVERED);
+        out.push(finish(x, ct));
+    }
+    Ok(Some(out))
+}
+
+/// Why [`seal_manifest_frame`] failed.
+#[derive(Debug)]
+pub enum ManifestSealError<E> {
+    /// The caller's seal.
+    Seal(E),
+    /// The chunk key's signature.
+    Sign(ChunkKeyError),
+    /// A count past its field.
+    TooLarge,
+}

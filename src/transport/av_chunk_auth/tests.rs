@@ -1727,3 +1727,94 @@ fn relabel_ct(inner: &InnerSealed, ct: Vec<u8>) -> InnerSealed {
         ct,
     )
 }
+
+/// v45.1 (frame-auth §5.5, §12 `fewer_datagrams_per_frame`) — a frame cut
+/// and sealed in manifest mode checks chunk by chunk at a verifier holding
+/// the v3 binding (continuations are passed, never handed out) and
+/// reassembles whole; at the base budget (246) a 30,940 B frame is 107
+/// chunks against 130 per-chunk, a 700 B frame a head and 2 covered, a
+/// 200 B frame a single.
+#[test]
+fn a_manifest_frame_cuts_signs_and_verifies_whole() {
+    use crate::transport::av_call::frame::Reassembler;
+    use crate::transport::av_call::ReceivedFrame;
+    let n = [43u8; 32];
+    let stream = call_stream_id(ROOM, A, &n);
+    let key = ChunkSigner::from_seed(stream, Epoch(3), [0x0d; 32]);
+    let auth = ChunkAuth::new(ROOM);
+    let mut b = binding_for(stream, n, key.public(), None);
+    b.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: None,
+    });
+    auth.install(&b, Arc::new(b.to_bytes())).expect("v3");
+    let mut seq = 100u64;
+    for (len, want) in [
+        (200usize, 1usize),
+        (700, 3),
+        (5_000, 0),
+        (30_940, 107),
+        (100_000, 0),
+    ] {
+        let frame: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let first = seq;
+        let chunks = seal_manifest_frame(
+            &key,
+            |p: &[u8]| {
+                let x = seal_av_inner(
+                    p,
+                    &dek(),
+                    stream,
+                    Epoch(3),
+                    ChunkSeq(seq),
+                    0x04,
+                    ChunkLayer::BASE,
+                );
+                seq += 1;
+                x
+            },
+            &frame,
+            246,
+            7,
+            crate::transport::av_manifest::FLAG_SWITCH_POINT,
+            1_790_000_000_000,
+        )
+        .expect("seals")
+        .expect("fits");
+        if want > 0 {
+            assert_eq!(chunks.len(), want, "{len} B");
+        }
+        assert_eq!(
+            chunks.iter().map(|c| c.chunk_seq().0).collect::<Vec<_>>(),
+            (first..seq).collect::<Vec<_>>(),
+            "consecutive"
+        );
+        let mut r = Reassembler::default();
+        let mut whole = None;
+        for c in &chunks {
+            match auth.check_timed(c) {
+                Ok((_, opened, _)) => {
+                    let pt = open_av_inner(&opened, &dek()).expect("opens");
+                    let out = r.push(ReceivedFrame {
+                        publisher: A.to_owned(),
+                        stream,
+                        epoch: Epoch(3),
+                        chunk_seq: c.chunk_seq(),
+                        codec_id: 0x04,
+                        layer: ChunkLayer::BASE,
+                        bytes: pt,
+                        frame_seq: None,
+                        source_ts_ms: 0,
+                    });
+                    assert!(out.refused.is_empty(), "{len} B: {:?}", out.refused);
+                    whole = whole.or(out.frame);
+                }
+                Err(ChunkAuthError::Continuation) => r.pass(c.chunk_seq().0),
+                Err(e) => panic!("{len} B: chunk {} refused {e:?}", c.chunk_seq().0),
+            }
+        }
+        let whole = whole.expect("a whole frame");
+        assert!(whole.bytes == frame, "{len} B: the frame, byte for byte");
+        assert_eq!(whole.frame_seq, Some(7));
+    }
+}
