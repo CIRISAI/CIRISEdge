@@ -597,14 +597,25 @@ pub enum AvAuthRefusal {
     /// `first_seq` is at or below a chunk already verified under it.
     BindingUpgradeConflict,
     /// v45.1 — a video chunk in a manifest epoch whose kind byte is not a
-    /// manifest kind (and, until the manifest receive path is wired, every
-    /// video chunk of a manifest epoch: nothing unverified passes).
+    /// manifest kind.
     ChunkModeMismatch,
+    /// v45.1 — a head or single that does not parse or whose signature
+    /// fails.
+    ChunkManifestInvalid,
+    /// v45.1 — a covered fragment or continuation in a fully installed
+    /// frame's range whose commitment is not in the set.
+    ChunkCommitmentMismatch,
+    /// v45.1 — a covered fragment or continuation whose manifest never
+    /// verified.
+    ChunkManifestMissing,
+    /// v45.1 — a verified head whose bytes differ from the head installed
+    /// at its `chunk_seq`.
+    ChunkManifestConflict,
 }
 
 impl AvAuthRefusal {
     /// Every token, in declaration order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 21] = [
         Self::BindingPartMalformed,
         Self::BindingMalformed,
         Self::BindingOtherRoom,
@@ -622,6 +633,10 @@ impl AvAuthRefusal {
         Self::ChunkPastEnd,
         Self::BindingUpgradeConflict,
         Self::ChunkModeMismatch,
+        Self::ChunkManifestInvalid,
+        Self::ChunkCommitmentMismatch,
+        Self::ChunkManifestMissing,
+        Self::ChunkManifestConflict,
     ];
 
     /// The token's stable spelling.
@@ -645,6 +660,10 @@ impl AvAuthRefusal {
             Self::ChunkPastEnd => "av_chunk_past_end",
             Self::BindingUpgradeConflict => "av_binding_upgrade_conflict",
             Self::ChunkModeMismatch => "av_chunk_mode_mismatch",
+            Self::ChunkManifestInvalid => "av_chunk_manifest_invalid",
+            Self::ChunkCommitmentMismatch => "av_chunk_commitment_mismatch",
+            Self::ChunkManifestMissing => "av_chunk_manifest_missing",
+            Self::ChunkManifestConflict => "av_chunk_manifest_conflict",
         }
     }
 }
@@ -727,6 +746,19 @@ impl ChunkSigner {
     #[must_use]
     pub fn public(&self) -> [u8; 32] {
         self.public
+    }
+
+    /// v45.1 — sign a frame manifest's bytes (`45.1-frame-auth.md` §5.4).
+    ///
+    /// # Errors
+    /// [`ChunkKeyError::Crypto`] when signing fails.
+    pub fn sign_manifest(&self, msg: &[u8]) -> Result<[u8; 64], ChunkKeyError> {
+        let sig = self
+            .key
+            .sign(msg)
+            .map_err(|e| ChunkKeyError::Crypto(e.to_string()))?;
+        <[u8; 64]>::try_from(sig.as_slice())
+            .map_err(|_| ChunkKeyError::Crypto("signature length".into()))
     }
 
     /// The epoch this key signs.
@@ -1538,6 +1570,26 @@ pub enum ChunkAuthError {
     /// until the manifest receive path is wired, any video chunk there).
     #[error("the chunk's form is not its epoch's source-auth mode")]
     ModeMismatch,
+    /// v45.1 — see [`AvAuthRefusal::ChunkManifestInvalid`].
+    #[error("the frame manifest does not parse or verify")]
+    ManifestInvalid,
+    /// v45.1 — see [`AvAuthRefusal::ChunkCommitmentMismatch`].
+    #[error("the chunk is not in its frame's signed set")]
+    CommitmentMismatch,
+    /// v45.1 — see [`AvAuthRefusal::ChunkManifestMissing`].
+    #[error("the chunk's frame manifest never verified here")]
+    ManifestMissing,
+    /// v45.1 — see [`AvAuthRefusal::ChunkManifestConflict`].
+    #[error("a second, different, signed head at one chunk_seq")]
+    ManifestConflict,
+    /// v45.1 — a verified continuation: installed, forwarded, never handed
+    /// out (the window passes its slot). Not a refusal.
+    #[error("a verified continuation (not handed out)")]
+    Continuation,
+    /// v45.1 — a verified stripped head: signed evidence of a frame's range,
+    /// never installed, handed out or forwarded here. Not a refusal.
+    #[error("a verified stripped head (not handed out)")]
+    StrippedHead,
 }
 
 impl ChunkAuthError {
@@ -1552,7 +1604,20 @@ impl ChunkAuthError {
             Self::ClassUndecodable => AvAuthRefusal::ChunkClassUndecodable,
             Self::PastEnd => AvAuthRefusal::ChunkPastEnd,
             Self::ModeMismatch => AvAuthRefusal::ChunkModeMismatch,
+            Self::ManifestInvalid => AvAuthRefusal::ChunkManifestInvalid,
+            Self::CommitmentMismatch => AvAuthRefusal::ChunkCommitmentMismatch,
+            Self::ManifestMissing | Self::Continuation | Self::StrippedHead => {
+                AvAuthRefusal::ChunkManifestMissing
+            }
+            Self::ManifestConflict => AvAuthRefusal::ChunkManifestConflict,
         }
+    }
+
+    /// v45.1 — a verified manifest-mode chunk that is not handed out (a
+    /// continuation or a stripped head): not a refusal.
+    #[must_use]
+    pub const fn is_benign(self) -> bool {
+        matches!(self, Self::Continuation | Self::StrippedHead)
     }
 
     /// Missing or invalid trailer: not the publisher's chunk.
@@ -1560,7 +1625,12 @@ impl ChunkAuthError {
     pub const fn is_forged(self) -> bool {
         matches!(
             self,
-            Self::TrailerMissing | Self::TrailerInvalid | Self::ModeMismatch
+            Self::TrailerMissing
+                | Self::TrailerInvalid
+                | Self::ModeMismatch
+                | Self::ManifestInvalid
+                | Self::CommitmentMismatch
+                | Self::ManifestConflict
         )
     }
 }
@@ -1638,6 +1708,8 @@ pub struct ChunkAuth {
     undecodable: AtomicU64,
     past_end: AtomicU64,
     truncated: AtomicU64,
+    /// v45.1 — each manifest epoch's installed frames.
+    frames: StdMutex<HashMap<(StreamId, u64), crate::transport::av_manifest::Frames>>,
 }
 
 impl ChunkAuth {
@@ -1655,6 +1727,7 @@ impl ChunkAuth {
             undecodable: AtomicU64::new(0),
             past_end: AtomicU64::new(0),
             truncated: AtomicU64::new(0),
+            frames: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -2056,28 +2129,30 @@ impl ChunkAuth {
         // Audio carries the per-chunk trailer in every mode. Video in a
         // manifest epoch takes the manifest path, not wired yet: refused, so
         // nothing unverified passes.
-        if auth == AUTH_MANIFEST && inner.codec_id() != crate::transport::realtime_av::CODEC_OPAQUE
+        let (aead, source_ms) = if auth == AUTH_MANIFEST
+            && inner.codec_id() != crate::transport::realtime_av::CODEC_OPAQUE
         {
-            self.forged.fetch_add(1, Ordering::Relaxed);
-            return Err(ChunkAuthError::ModeMismatch);
-        }
-        let ct = inner.inner_ciphertext();
-        let Some(split) = ct.len().checked_sub(CHUNK_TRAILER_LEN) else {
-            self.forged.fetch_add(1, Ordering::Relaxed);
-            return Err(ChunkAuthError::TrailerMissing);
+            self.check_manifest(inner, &key)?
+        } else {
+            let ct = inner.inner_ciphertext();
+            let Some(split) = ct.len().checked_sub(CHUNK_TRAILER_LEN) else {
+                self.forged.fetch_add(1, Ordering::Relaxed);
+                return Err(ChunkAuthError::TrailerMissing);
+            };
+            let (aead, trailer) = ct.split_at(split);
+            let (ts, sig) = trailer.split_at(CHUNK_SOURCE_TS_LEN);
+            let mut tsb = [0u8; CHUNK_SOURCE_TS_LEN];
+            tsb.copy_from_slice(ts);
+            let source_ms = u64::from_be_bytes(tsb);
+            let ok = Ed25519Verifier::new()
+                .verify_strict(&key, &chunk_sig_message(inner, aead, source_ms), sig)
+                .unwrap_or(false);
+            if !ok {
+                self.forged.fetch_add(1, Ordering::Relaxed);
+                return Err(ChunkAuthError::TrailerInvalid);
+            }
+            (aead.to_vec(), source_ms)
         };
-        let (aead, trailer) = ct.split_at(split);
-        let (ts, sig) = trailer.split_at(CHUNK_SOURCE_TS_LEN);
-        let mut tsb = [0u8; CHUNK_SOURCE_TS_LEN];
-        tsb.copy_from_slice(ts);
-        let source_ms = u64::from_be_bytes(tsb);
-        let ok = Ed25519Verifier::new()
-            .verify_strict(&key, &chunk_sig_message(inner, aead, source_ms), sig)
-            .unwrap_or(false);
-        if !ok {
-            self.forged.fetch_add(1, Ordering::Relaxed);
-            return Err(ChunkAuthError::TrailerInvalid);
-        }
         {
             let mut held = self.held();
             let stream = inner.stream_id();
@@ -2112,12 +2187,138 @@ impl ChunkAuth {
             *h = (*h).max(seq);
         }
         self.verified.fetch_add(1, Ordering::Relaxed);
-        Ok((
-            bound.publisher,
-            with_ciphertext(inner, aead.to_vec()),
-            source_ms,
-        ))
+        Ok((bound.publisher, with_ciphertext(inner, aead), source_ms))
     }
+}
+
+impl ChunkAuth {
+    /// v45.1 (`45.1-frame-auth.md` §6.1) — a video chunk of a manifest
+    /// epoch, checked under `key`. A single or head verifies its signature
+    /// (over `F0`, computed here) and installs its frame; a covered fragment
+    /// or continuation verifies with one hash against the installed set.
+    /// Nothing is handed out, forwarded or deduped before it checks. A chunk
+    /// whose frame is not installed yet is refused as missing: the hold
+    /// (§6.2) is not wired, so a fragment that overtakes its head is lost,
+    /// never accepted.
+    fn check_manifest(
+        &self,
+        inner: &InnerSealed,
+        key: &[u8; 32],
+    ) -> Result<(Vec<u8>, u64), ChunkAuthError> {
+        use crate::transport::av_manifest as m;
+        let unit = inner.inner_ciphertext();
+        let refuse = |e: ChunkAuthError| {
+            if e.is_forged() {
+                self.forged.fetch_add(1, Ordering::Relaxed);
+            } else if !e.is_benign() {
+                self.unbound.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e)
+        };
+        let (aead_len, trailer) = match m::parse(unit) {
+            Ok(p) => p,
+            Err(m::ManifestRefusal::ModeMismatch) => {
+                return refuse(ChunkAuthError::ModeMismatch);
+            }
+            Err(_) => return refuse(ChunkAuthError::ManifestInvalid),
+        };
+        let hdr = header52(inner);
+        let aead = &unit[..aead_len];
+        let stream = inner.stream_id();
+        let epoch = inner.epoch().0;
+        let seq = inner.chunk_seq().0;
+        let verdict = {
+            let mut frames = self
+                .frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if frames.len() >= 64 && !frames.contains_key(&(stream, epoch)) {
+                frames.clear();
+            }
+            let fr = frames.entry((stream, epoch)).or_default();
+            match trailer {
+                m::Trailer::Single {
+                    source_ms,
+                    frame_seq,
+                    flags,
+                    sig,
+                } => {
+                    let f0 = m::frag_commit(&hdr, aead);
+                    let man = m::single_manifest(source_ms, frame_seq, flags);
+                    if m::verify(key, &m::manifest_msg(&hdr, &man, &f0), &sig) {
+                        Ok(source_ms)
+                    } else {
+                        Err(ChunkAuthError::ManifestInvalid)
+                    }
+                }
+                m::Trailer::Head { manifest, sig } => {
+                    let f0 = m::frag_commit(&hdr, aead);
+                    if m::verify(key, &m::manifest_msg(&hdr, &manifest, &f0), &sig) {
+                        let commits: Vec<m::Commit> = manifest
+                            .conts
+                            .iter()
+                            .chain(&manifest.frags)
+                            .copied()
+                            .collect();
+                        match fr.install_head(0, seq, &manifest, unit, commits) {
+                            Ok(_) => Ok(manifest.source_ms),
+                            Err(_) => Err(ChunkAuthError::ManifestConflict),
+                        }
+                    } else {
+                        Err(ChunkAuthError::ManifestInvalid)
+                    }
+                }
+                m::Trailer::Cont { conts, frags } => {
+                    let c = m::cont_commit(&hdr, unit);
+                    match fr.fit(seq, &c) {
+                        m::Fit::Verified => {
+                            fr.install_cont(seq, &c, conts.into_iter().chain(frags));
+                            self.verified.fetch_add(1, Ordering::Relaxed);
+                            Err(ChunkAuthError::Continuation)
+                        }
+                        m::Fit::Mismatch => Err(ChunkAuthError::CommitmentMismatch),
+                        m::Fit::Gone | m::Fit::Hold => Err(ChunkAuthError::ManifestMissing),
+                    }
+                }
+                m::Trailer::Covered => {
+                    let f = m::frag_commit(&hdr, aead);
+                    match fr.fit(seq, &f) {
+                        // A covered fragment carries no clock of its own: the
+                        // frame's is the head's.
+                        m::Fit::Verified => Ok(0),
+                        m::Fit::Mismatch => Err(ChunkAuthError::CommitmentMismatch),
+                        m::Fit::Gone | m::Fit::Hold => Err(ChunkAuthError::ManifestMissing),
+                    }
+                }
+                m::Trailer::Stripped { f0, manifest, sig } => {
+                    if m::verify(key, &m::manifest_msg(&hdr, &manifest, &f0), &sig) {
+                        Err(ChunkAuthError::StrippedHead)
+                    } else {
+                        Err(ChunkAuthError::ManifestInvalid)
+                    }
+                }
+            }
+        };
+        match verdict {
+            Ok(source_ms) => Ok((aead.to_vec(), source_ms)),
+            Err(e) => refuse(e),
+        }
+    }
+}
+
+/// v45.1 — a chunk's clear header as on the wire (`45.1-frame-auth.md` §5).
+#[must_use]
+pub fn header52(inner: &InnerSealed) -> crate::transport::av_manifest::Header52 {
+    let mut h = [0u8; 52];
+    h[..32].copy_from_slice(&inner.stream_id().0);
+    h[32..40].copy_from_slice(&inner.epoch().0.to_be_bytes());
+    h[40..48].copy_from_slice(&inner.chunk_seq().0.to_be_bytes());
+    let l = inner.layer();
+    h[48] = inner.codec_id();
+    h[49] = l.spatial;
+    h[50] = l.temporal;
+    h[51] = l.quality;
+    h
 }
 
 #[cfg(test)]

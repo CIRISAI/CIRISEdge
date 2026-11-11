@@ -17,7 +17,7 @@
 //! from the end: the kind byte, then the fixed part, then the commitments;
 //! what is left at the front is the inner AEAD.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use ciris_crypto::Ed25519Verifier;
 use sha2::{Digest as _, Sha256};
@@ -451,9 +451,10 @@ pub struct Installed {
     pub start: u64,
     /// One past the frame's last chunk (`start + M + n`).
     pub end: u64,
-    /// Expected commitments: covered fragments' and continuations', each
-    /// with the `chunk_seq` it must arrive at.
-    pub expect: HashMap<Commit, u64>,
+    /// Expected commitments: covered fragments' and continuations'. Each
+    /// binds its chunk's whole header, `chunk_seq` included, so a set is
+    /// enough: a chunk at another slot has another commitment.
+    pub expect: HashSet<Commit>,
     /// Continuations not yet installed.
     pub conts_missing: usize,
     /// The head's unit (for conflicts).
@@ -504,7 +505,7 @@ impl Frames {
         start: u64,
         man: &Manifest,
         head_unit: &[u8],
-        commits: impl IntoIterator<Item = (Commit, u64)>,
+        commits: impl IntoIterator<Item = Commit>,
     ) -> Result<bool, ManifestRefusal> {
         if let Some(f) = self.installed.get(&start) {
             return if f.head == head_unit {
@@ -513,7 +514,7 @@ impl Frames {
                 Err(ManifestRefusal::Conflict)
             };
         }
-        let expect: HashMap<Commit, u64> = commits.into_iter().collect();
+        let expect: HashSet<Commit> = commits.into_iter().collect();
         self.commits += expect.len();
         self.installed.insert(
             start,
@@ -546,7 +547,7 @@ impl Frames {
     #[must_use]
     pub fn fit(&self, seq: u64, c: &Commit) -> Fit {
         for f in self.installed.values() {
-            if f.expect.get(c) == Some(&seq) {
+            if f.expect.contains(c) && (f.start..f.end).contains(&seq) {
                 return Fit::Verified;
             }
         }
@@ -576,20 +577,20 @@ impl Frames {
         &mut self,
         seq: u64,
         c: &Commit,
-        commits: impl IntoIterator<Item = (Commit, u64)>,
+        commits: impl IntoIterator<Item = Commit>,
     ) -> bool {
         let Some(f) = self
             .installed
             .values_mut()
-            .find(|f| f.expect.get(c) == Some(&seq))
+            .find(|f| f.expect.contains(c) && (f.start..f.end).contains(&seq))
         else {
             return false;
         };
         f.expect.remove(c);
         f.conts_missing = f.conts_missing.saturating_sub(1);
         let mut added = 0;
-        for (k, s) in commits {
-            if f.expect.insert(k, s).is_none() {
+        for k in commits {
+            if f.expect.insert(k) {
                 added += 1;
             }
         }
@@ -1011,7 +1012,7 @@ mod tests {
         };
         // Head at 100, continuation at 101, fragments at 102, 103.
         assert_eq!(
-            fr.install_head(0, 100, &man, b"head", [([9; 16], 101), ([1; 16], 102)]),
+            fr.install_head(0, 100, &man, b"head", [[9; 16], [1; 16]]),
             Ok(true)
         );
         assert_eq!(fr.install_head(0, 100, &man, b"head", []), Ok(false), "dup");
@@ -1025,18 +1026,15 @@ mod tests {
             Fit::Hold,
             "its continuation is not in yet"
         );
-        assert!(fr.install_cont(101, &[9; 16], [([2; 16], 103)]));
+        assert!(fr.install_cont(101, &[9; 16], [[2; 16]]));
         assert!(
             !fr.install_cont(101, &[9; 16], []),
             "a second copy changes nothing"
         );
         assert_eq!(fr.fit(103, &[2; 16]), Fit::Verified);
         assert_eq!(fr.fit(103, &[3; 16]), Fit::Mismatch, "not in the set");
-        assert_eq!(
-            fr.fit(102, &[2; 16]),
-            Fit::Mismatch,
-            "moved to another slot"
-        );
+        // A commitment binds its slot (`commitments_bind_the_header_and_the_bytes`);
+        // a set member outside the frame's range is no match either.
         assert_eq!(fr.fit(500, &[2; 16]), Fit::Hold, "no frame there yet");
         // Evict past the bound: the oldest's range is gone.
         for i in 0..MAX_FRAMES as u64 {

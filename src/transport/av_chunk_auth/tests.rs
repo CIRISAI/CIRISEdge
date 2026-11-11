@@ -1553,10 +1553,10 @@ fn the_in_epoch_upgrade_splits_the_epoch_at_first_seq() {
         auth.check(&video_chunk(&key0, stream, 39)).is_ok(),
         "below F: key0"
     );
-    assert_eq!(
-        auth.check(&video_chunk(&key0, stream, 40)).unwrap_err(),
-        ChunkAuthError::ModeMismatch,
-        "from F: the manifest mode"
+    let refused = auth.check(&video_chunk(&key0, stream, 40)).unwrap_err();
+    assert!(
+        refused.is_forged() || refused == ChunkAuthError::ManifestMissing,
+        "from F: a v2-trailer video chunk is refused in the manifest mode: {refused:?}"
     );
     assert!(
         auth.check(&key1.sign(&seal(stream, 3, 41, b"opus")).unwrap())
@@ -1591,4 +1591,139 @@ fn the_in_epoch_upgrade_splits_the_epoch_at_first_seq() {
         AvAuthRefusal::ChunkModeMismatch.as_str(),
         "av_chunk_mode_mismatch"
     );
+}
+
+/// v45.1 (frame-auth §6.1) — a manifest epoch at the verifier: a head signed
+/// over `F0` verifies and installs its frame, and each covered fragment
+/// verifies with one hash; a fragment with one byte flipped is
+/// `av_chunk_commitment_mismatch`; a head under another key is
+/// `av_chunk_manifest_invalid`; a fragment before its head is
+/// `av_chunk_manifest_missing` (the hold is not wired); a single verifies.
+#[test]
+fn a_manifest_epoch_verifies_heads_and_covered_fragments() {
+    use crate::transport::av_manifest as m;
+    let n = [41u8; 32];
+    let stream = call_stream_id(ROOM, A, &n);
+    let key = ChunkSigner::from_seed(stream, Epoch(3), [0x0d; 32]);
+    let other = ChunkSigner::from_seed(stream, Epoch(3), [0x0f; 32]);
+    let bind = |auth: &ChunkAuth| {
+        let mut b = binding_for(stream, n, key.public(), None);
+        b.v3 = Some(V3Members {
+            auth: AUTH_MANIFEST,
+            upgrade: None,
+        });
+        auth.install(&b, Arc::new(b.to_bytes())).expect("v3");
+    };
+    let frag = |seq: u64, body: &[u8]| -> InnerSealed {
+        seal_av_inner(
+            body,
+            &dek(),
+            stream,
+            Epoch(3),
+            ChunkSeq(seq),
+            0x04,
+            ChunkLayer::BASE,
+        )
+        .unwrap()
+    };
+    let with = |inner: &InnerSealed, ct: Vec<u8>| relabel_ct(inner, ct);
+    // A frame of three fragments at 40, 41, 42.
+    let f: Vec<InnerSealed> = (0..3u64)
+        .map(|i| {
+            frag(
+                40 + i,
+                &[0u8, u8::try_from(i).unwrap(), 0, 3, 0, 0, 0, 0, 9, 9, 9],
+            )
+        })
+        .collect();
+    let commits: Vec<m::Commit> = f[1..]
+        .iter()
+        .map(|x| m::frag_commit(&header52(x), x.inner_ciphertext()))
+        .collect();
+    let man = m::Manifest {
+        n: 3,
+        m_total: 0,
+        source_ms: 1_790_000_000_000,
+        frame_seq: 0,
+        flags: m::FLAG_SWITCH_POINT,
+        conts: vec![],
+        frags: commits,
+    };
+    let head_for = |signer: &ChunkSigner| {
+        let f0 = m::frag_commit(&header52(&f[0]), f[0].inner_ciphertext());
+        let sig = signer
+            .sign_manifest(&m::manifest_msg(&header52(&f[0]), &man, &f0))
+            .unwrap();
+        let mut ct = f[0].inner_ciphertext().to_vec();
+        ct.extend_from_slice(&m::encode(&m::Trailer::Head {
+            manifest: man.clone(),
+            sig,
+        }));
+        with(&f[0], ct)
+    };
+    let covered = |x: &InnerSealed| {
+        let mut ct = x.inner_ciphertext().to_vec();
+        ct.push(m::KIND_COVERED);
+        with(x, ct)
+    };
+
+    let auth = ChunkAuth::new(ROOM);
+    bind(&auth);
+    let (_, opened, ms) = auth.check_timed(&head_for(&key)).expect("the head");
+    assert_eq!(
+        opened.inner_ciphertext(),
+        f[0].inner_ciphertext(),
+        "fragment 0"
+    );
+    assert_eq!(ms, 1_790_000_000_000);
+    for x in &f[1..] {
+        let (_, opened, _) = auth.check_timed(&covered(x)).expect("covered");
+        assert_eq!(opened.inner_ciphertext(), x.inner_ciphertext());
+    }
+    let mut flipped = covered(&f[2]).inner_ciphertext().to_vec();
+    flipped[0] ^= 1;
+    assert_eq!(
+        auth.check_timed(&with(&f[2], flipped)).unwrap_err(),
+        ChunkAuthError::CommitmentMismatch
+    );
+
+    let fresh = ChunkAuth::new(ROOM);
+    bind(&fresh);
+    assert_eq!(
+        fresh.check_timed(&covered(&f[1])).unwrap_err(),
+        ChunkAuthError::ManifestMissing,
+        "before its head"
+    );
+    assert_eq!(
+        fresh.check_timed(&head_for(&other)).unwrap_err(),
+        ChunkAuthError::ManifestInvalid
+    );
+    assert_eq!(fresh.counts().verified, 0, "nothing passed");
+
+    // A single.
+    let one = frag(50, &[0, 0, 0, 1, 0, 0, 0, 1, 7]);
+    let f0 = m::frag_commit(&header52(&one), one.inner_ciphertext());
+    let sman = m::single_manifest(5, 1, 0);
+    let sig = key
+        .sign_manifest(&m::manifest_msg(&header52(&one), &sman, &f0))
+        .unwrap();
+    let mut ct = one.inner_ciphertext().to_vec();
+    ct.extend_from_slice(&m::encode(&m::Trailer::Single {
+        source_ms: 5,
+        frame_seq: 1,
+        flags: 0,
+        sig,
+    }));
+    assert!(auth.check_timed(&with(&one, ct)).is_ok());
+}
+
+fn relabel_ct(inner: &InnerSealed, ct: Vec<u8>) -> InnerSealed {
+    inner_sealed_from_parts(
+        inner.stream_id(),
+        inner.epoch(),
+        inner.chunk_seq(),
+        inner.codec_id(),
+        inner.layer(),
+        ct,
+    )
 }
