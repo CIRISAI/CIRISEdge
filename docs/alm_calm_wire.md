@@ -64,6 +64,7 @@ only; `role_code`, `wire.rs:136`). Any other role byte is malformed.
 | `REFUSE` | `0x05` | `stream[32] ‖ reason u8 ‖ retry_after_ms u32` | 43 |
 | `SHED` | `0x06` | `stream[32] ‖ reason u8` | 39 |
 | `OFFER` | `0x07` | `stream[32] ‖ depth u8 ‖ forwarding u8 ‖ headroom_bps u64 ‖ forwarder_headroom_bps u64 ‖ upstream_latency_ms u32 ‖ n u8 ‖ n × (len u16 ‖ utf8 key id)` | 64 + Σ(2 + len) |
+| `KEYFRAME_REQUEST` (v45.1) | `0x08` | `stream[32] ‖ codec_id u8 ‖ spatial u8 ‖ temporal u8 ‖ quality u8 ‖ flags u8 ‖ since u32` | 47 |
 
 The kind constants are at `wire.rs:61–67`. The encoder is `encode` /
 `encode_caps` (`wire.rs:153`, `:162`) and the decoder is `decode`
@@ -91,9 +92,13 @@ Field rules (enforced at decode):
     names the codec, `docs/av_chunk_auth_wire.md` §1.8). A publisher sends v2
     only to a peer with it, and v1 to every peer.
 
+  - bit 6 (v45.1): this node takes `KEYFRAME_REQUEST` from its children (a
+    publisher raises it to its app, a relay coalesces and forwards it). No
+    `KEYFRAME_REQUEST` is sent to a peer without it.
+
   Unknown bits are ignored, so a build that predates a bit reads this
   build's `CAPS` exactly as before and never uses what the bit offers. This
-  build sends `0b10_1011`, or `0b10_1111` when it relays, plus bit 4 behind
+  build sends `0b110_1011`, or `0b110_1111` when it relays, plus bit 4 behind
   the lever (`CAPS_THIS_BUILD`, `wire.rs`).
 - **SUBSCRIBE** `flags`: bit 0 means the requester can itself forward
   (`forward_capable`). Bit 1 (v45) means a layer cap follows: `mode u8`,
@@ -124,6 +129,17 @@ Field rules (enforced at decode):
     key id is `1 ≤ len ≤ 256` (`MAX_KEY_ID_LEN`, `wire.rs:72`) and valid
     UTF-8 (`wire.rs:332–341`). An encoder truncates silently to these bounds; a
     decoder refuses an over-long count or entry.
+- **KEYFRAME_REQUEST** (v45.1, `docs/design/45.1-call-recovery.md` §b):
+  `codec_id` and the layer name the `frame_seq` namespace of a framed
+  stream. `flags` bit 0 says `since` is present (else it is sent as 0 and
+  read as absent); bits 1-7 are ignored. `since` is the newest `frame_seq`
+  the asker saw on that class and layer; a switch point past it (wrapping
+  `u32` order) repairs the asker. Taken only from a member the receiving
+  node sends that stream to now; at most one output per (stream, codec,
+  layer) per second per node and 4 asks at once, 2/s after, per child. A
+  v45.0.0 decoder reads kind 0x08 as unknown (`alm_c3_unknown_kind`) and
+  drops it. KAT (stream `07`×32, codec 0x04, layer (0,1,0), since
+  0x01020304): `43414c4d0108` ‖ `07`×32 ‖ `04000100` ‖ `0101020304`.
 - **Trailing bytes** after a complete body make the frame malformed
   (`r.end()`, `wire.rs:359`).
 

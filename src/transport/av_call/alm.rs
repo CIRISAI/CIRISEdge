@@ -36,9 +36,12 @@ use std::time::{Duration, Instant};
 use crate::load_ladder::ServiceTier;
 use crate::transport::realtime_av::StreamId;
 use crate::transport::realtime_av_alm::controller::wire::{
-    self, encode, encode_caps, CAPS_THIS_BUILD, CAP_BINDING_V2, CAP_C3_V1, CAP_LAYER_REQUEST,
-    CAP_LINK_DATAGRAMS, CAP_RELAY, CAP_TIMED_FRAMES,
+    self, encode, encode_caps, encode_keyframe_request, KeyframeRequest, CAPS_THIS_BUILD,
+    CAP_BINDING_V2, CAP_C3_V1, CAP_KEYFRAME_REQUEST, CAP_LAYER_REQUEST, CAP_LINK_DATAGRAMS,
+    CAP_RELAY, CAP_TIMED_FRAMES,
 };
+
+use super::recovery::{Coalescer, KfKey, PeerBudget, Verdict};
 use crate::transport::realtime_av_alm::controller::{
     Admission, AdmitDecision, ChunkPos, ControlFrame, ControlMsg, ControllerConfig, DecisionKind,
     DecisionLog, EgressMeter, ParentSelector, PathChunk, RefuseReason, Role, SelectorAction,
@@ -227,6 +230,49 @@ pub(super) struct AlmState {
     /// every SUBSCRIBE it sends a parent that takes one.
     wanted_layers: BTreeMap<StreamId, crate::transport::realtime_av::ReceiverLayerPolicy>,
     pub(super) events: Vec<super::CallEvent>,
+    /// v45.1 — the keyframe request's per-key coalescer at this hop (as a
+    /// receiver, a relay and a publisher alike: one key, one output per
+    /// interval).
+    keyframes: Coalescer,
+    /// v45.1 — each child's keyframe request budget at this hop.
+    kf_budgets: BTreeMap<String, PeerBudget>,
+}
+
+/// v45.1 — what a local keyframe ask did ([`super::Call::request_keyframe`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyframeAsk {
+    /// A `KEYFRAME_REQUEST` went to `parent` (the stream's primary parent
+    /// here).
+    Sent {
+        /// The parent asked.
+        parent: String,
+    },
+    /// An ask for this (stream, codec, layer) went up within the last
+    /// interval: this one is dropped (ask again if still broken after it).
+    Coalesced,
+    /// This node has no parent for the stream (not subscribed yet, or
+    /// failing over).
+    NoParent,
+    /// The parent does not take keyframe requests (its `CAPS` lack
+    /// `CAP_KEYFRAME_REQUEST`: a v45.0.0 build).
+    ParentCannot,
+    /// The stream is this node's own.
+    OwnStream,
+}
+
+impl KeyframeAsk {
+    /// The stable token: `sent`, `coalesced`, `no_parent`, `parent_cannot`,
+    /// `own_stream`.
+    #[must_use]
+    pub const fn token(&self) -> &'static str {
+        match self {
+            Self::Sent { .. } => "sent",
+            Self::Coalesced => "coalesced",
+            Self::NoParent => "no_parent",
+            Self::ParentCannot => "parent_cannot",
+            Self::OwnStream => "own_stream",
+        }
+    }
 }
 
 impl AlmState {
@@ -285,6 +331,8 @@ impl AlmState {
             layer_caps: BTreeMap::new(),
             wanted_layers: BTreeMap::new(),
             events: Vec::new(),
+            keyframes: Coalescer::default(),
+            kf_budgets: BTreeMap::new(),
         }
     }
 
@@ -429,6 +477,7 @@ impl AlmState {
         }
         self.caps.retain(|p, _| members.contains(p));
         self.provisional.retain(|(_, p), _| members.contains(p));
+        self.kf_budgets.retain(|p, _| members.contains(p));
     }
 
     /// The service tier (§7.2): Admit-close on relays at ≥ 1, A-shed (LIFO,
@@ -729,6 +778,7 @@ impl AlmState {
         if self.shares.remove(&stream).is_some() {
             self.provisional.retain(|(s, _), _| *s != stream);
             self.layer_caps.retain(|(s, _), _| *s != stream);
+            self.keyframes.forget(stream);
         }
     }
 
@@ -1187,6 +1237,7 @@ impl AlmState {
         self.epochs.remove(&old);
         self.video_unavailable.remove(&old);
         self.layer_caps.retain(|(s, _), _| *s != old);
+        self.keyframes.forget(old);
         if let Some(cap) = self.wanted_layers.remove(&old) {
             self.wanted_layers.insert(new, cap);
         }
@@ -1519,6 +1570,222 @@ impl AlmState {
             .fold(0.0, f64::max)
     }
 
+    /// v45.1 — whether this node sends `peer` `stream` now: for an own
+    /// stream, exactly the C3 legs [`Self::own_exclude_on`] keeps (a
+    /// commitment, a draining one, or a fresh provisional window); for a
+    /// relayed stream, a child its relay admission forwards to. Only a room
+    /// member.
+    fn serves(&self, stream: StreamId, peer: &str) -> bool {
+        if !self.members.iter().any(|m| m == peer) || !self.speaks_c3(peer) {
+            return false;
+        }
+        let p = peer.to_owned();
+        if let Some(adm) = self.own_admission(stream) {
+            let now = self.now_ms();
+            return adm.role_of(&p).is_some()
+                || adm.is_draining(&p)
+                || self
+                    .provisional
+                    .get(&(stream, p))
+                    .is_some_and(|t| now.saturating_sub(*t) < PROVISIONAL_MS);
+        }
+        self.relays
+            .get(&stream)
+            .is_some_and(|a| a.forwarding_to().iter().any(|(c, _)| *c == p))
+    }
+
+    /// v45.1 — the parent a keyframe ask for `stream` goes to: the primary,
+    /// else the one being promoted.
+    fn keyframe_parent(&self, stream: StreamId) -> Result<String, KeyframeAsk> {
+        let parent = self
+            .sels
+            .get(&stream)
+            .and_then(|s| s.primary().or_else(|| s.promoting()).cloned())
+            .ok_or(KeyframeAsk::NoParent)?;
+        if self
+            .caps
+            .get(&parent)
+            .is_some_and(|c| c & CAP_KEYFRAME_REQUEST != 0)
+        {
+            Ok(parent)
+        } else {
+            Err(KeyframeAsk::ParentCannot)
+        }
+    }
+
+    fn keyframe_frame(key: KfKey, since: Option<u32>) -> Vec<u8> {
+        encode_keyframe_request(&KeyframeRequest {
+            stream: key.stream,
+            codec_id: key.codec_id,
+            layer: key.chunk_layer(),
+            since,
+        })
+    }
+
+    /// v45.1 — this node's application asks for a switch point on
+    /// `(stream, codec_id, layer)`, having seen up to `since`.
+    pub(super) fn request_keyframe(
+        &mut self,
+        key: KfKey,
+        since: Option<u32>,
+    ) -> (KeyframeAsk, Vec<Outgoing>) {
+        if self.is_own(key.stream) {
+            return (KeyframeAsk::OwnStream, Vec::new());
+        }
+        let parent = match self.keyframe_parent(key.stream) {
+            Ok(p) => p,
+            Err(why) => {
+                self.label(crate::observability::AV_KEYFRAME_REQUEST_NO_PARENT);
+                return (why, Vec::new());
+            }
+        };
+        let now = self.now_ms();
+        match self.keyframes.offer_local(now, key, since) {
+            Verdict::Emit(since) => {
+                self.label(crate::observability::AV_KEYFRAME_REQUEST_SENT);
+                (
+                    KeyframeAsk::Sent {
+                        parent: parent.clone(),
+                    },
+                    vec![Outgoing {
+                        to: parent,
+                        frame: Self::keyframe_frame(key, since),
+                    }],
+                )
+            }
+            Verdict::Coalesced | Verdict::Satisfied => {
+                self.label(crate::observability::AV_KEYFRAME_REQUEST_COALESCED);
+                (KeyframeAsk::Coalesced, Vec::new())
+            }
+        }
+    }
+
+    /// v45.1 — a `KEYFRAME_REQUEST` from `peer`. At the publisher of
+    /// `req.stream` (`published_last`: the newest `frame_seq` this node
+    /// published framed on that class and layer, `None` if it never did) it
+    /// may become the [`super::CallEvent::KeyframeRequested`] returned; at a
+    /// relay, one request to its own parent. Refused unless this node sends
+    /// `peer` the stream now; held to `peer`'s budget, then the key's
+    /// interval.
+    pub(super) fn on_keyframe_request(
+        &mut self,
+        peer: &str,
+        req: KeyframeRequest,
+        published_last: Option<u32>,
+    ) -> (Vec<Outgoing>, Option<super::CallEvent>) {
+        use crate::observability as o;
+        self.label(o::AV_KEYFRAME_REQUEST_RECEIVED);
+        if !self.serves(req.stream, peer) {
+            self.label(o::AV_KEYFRAME_REQUEST_REFUSED_NOT_CHILD);
+            return (Vec::new(), None);
+        }
+        let now = self.now_ms();
+        if !self
+            .kf_budgets
+            .entry(peer.to_owned())
+            .or_insert_with(|| PeerBudget::new(now))
+            .take(now)
+        {
+            self.label(o::AV_KEYFRAME_REQUEST_REFUSED_RATE);
+            return (Vec::new(), None);
+        }
+        let key = KfKey::new(req.stream, req.codec_id, req.layer);
+        if self.is_own(req.stream) {
+            let Some(last) = published_last else {
+                self.label(o::AV_KEYFRAME_REQUEST_REFUSED_UNKNOWN_LAYER);
+                return (Vec::new(), None);
+            };
+            // An asker that saw nothing on the layer needs a switch point
+            // after what is out now.
+            let since = req.since.or(Some(last));
+            return match self.keyframes.offer(now, key, since) {
+                Verdict::Emit(_) => {
+                    self.label(o::AV_KEYFRAME_REQUEST_RAISED);
+                    (Vec::new(), Some(Self::raised(key)))
+                }
+                Verdict::Coalesced => {
+                    self.label(o::AV_KEYFRAME_REQUEST_COALESCED);
+                    (Vec::new(), None)
+                }
+                Verdict::Satisfied => {
+                    self.label(o::AV_KEYFRAME_REQUEST_SATISFIED);
+                    (Vec::new(), None)
+                }
+            };
+        }
+        match self.keyframes.offer(now, key, req.since) {
+            Verdict::Emit(since) => (self.forward_keyframe(key, since), None),
+            Verdict::Coalesced | Verdict::Satisfied => {
+                self.label(o::AV_KEYFRAME_REQUEST_COALESCED);
+                (Vec::new(), None)
+            }
+        }
+    }
+
+    fn raised(key: KfKey) -> super::CallEvent {
+        super::CallEvent::KeyframeRequested {
+            stream: key.stream,
+            codec_id: key.codec_id,
+            layer: key.chunk_layer(),
+        }
+    }
+
+    /// A relay's (or a receiver's trailing) request up to its parent.
+    fn forward_keyframe(&mut self, key: KfKey, since: Option<u32>) -> Vec<Outgoing> {
+        match self.keyframe_parent(key.stream) {
+            Ok(parent) => {
+                self.label(crate::observability::AV_KEYFRAME_REQUEST_SENT);
+                vec![Outgoing {
+                    to: parent,
+                    frame: Self::keyframe_frame(key, since),
+                }]
+            }
+            Err(_) => {
+                self.label(crate::observability::AV_KEYFRAME_REQUEST_NO_PARENT);
+                Vec::new()
+            }
+        }
+    }
+
+    /// v45.1 — this node published a switch point on one of its own keys.
+    pub(super) fn on_own_switch_point(&mut self, key: KfKey, frame_seq: u32) {
+        self.keyframes.on_switch_point(key, frame_seq);
+    }
+
+    /// v45.1 — the trails whose interval ran: at the publisher, events; at a
+    /// relay or receiver, requests up.
+    pub(super) fn keyframe_tick(&mut self) -> (Vec<Outgoing>, Vec<super::CallEvent>) {
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        let now = self.now_ms();
+        for (key, since) in self.keyframes.due(now) {
+            if self.is_own(key.stream) {
+                self.label(crate::observability::AV_KEYFRAME_REQUEST_RAISED);
+                events.push(Self::raised(key));
+            } else {
+                out.extend(self.forward_keyframe(key, since));
+            }
+        }
+        (out, events)
+    }
+
+    /// v45.1 — whether a chunk of one of `member`'s streams arrived on any
+    /// path within `within_ms`.
+    pub(super) fn heard_from(&self, member: &str, within_ms: u64) -> bool {
+        let now = self.now_ms();
+        self.publisher_of
+            .iter()
+            .filter(|(_, p)| p.as_str() == member)
+            .filter_map(|(s, _)| self.stream_last_activity_ms(*s))
+            .any(|t| now.saturating_sub(t) < within_ms)
+    }
+
+    /// v45.1 — the selector's suspect silence (ms): how long a stream may be
+    /// silent on every path before its member reads as unheard.
+    pub(super) fn suspect_silence_ms(&self) -> u64 {
+        self.cfg.suspect_silence_ms
+    }
+
     /// Note a decoded frame that did not decode.
     pub(super) fn note_malformed(&mut self, e: wire::WireError) {
         self.counts.c3_malformed += 1;
@@ -1551,6 +1818,7 @@ mod tests {
                     to.on_caps(from, c);
                 }
                 WireFrame::Control(cf) => out.extend(to.on_control(from, cf, 20.0)),
+                WireFrame::Keyframe(r) => out.extend(to.on_keyframe_request(from, r, None).0),
             }
         }
         out
@@ -1879,6 +2147,11 @@ mod tests {
                             q.push_back((to, r));
                         }
                     }
+                    WireFrame::Keyframe(k) => {
+                        for r in self.nodes[to].on_keyframe_request(NAMES[from], k, None).0 {
+                            q.push_back((to, r));
+                        }
+                    }
                 }
             }
         }
@@ -2048,6 +2321,230 @@ mod tests {
         assert!(m.nodes[B]
             .labels
             .contains(&crate::observability::ALM_OFFER_REFUSED_NOT_PUBLISHER));
+    }
+
+    // ── v45.1: keyframe requests through the real controllers ───────────
+
+    fn kf(stream: StreamId, since: Option<u32>) -> KeyframeRequest {
+        KeyframeRequest {
+            stream,
+            codec_id: 0x04,
+            layer: crate::transport::realtime_av::ChunkLayer::BASE,
+            since,
+        }
+    }
+
+    fn kf_key(stream: StreamId) -> KfKey {
+        KfKey::new(
+            stream,
+            0x04,
+            crate::transport::realtime_av::ChunkLayer::BASE,
+        )
+    }
+
+    fn only_keyframe(out: &[Outgoing]) -> (String, KeyframeRequest) {
+        assert_eq!(out.len(), 1, "{out:?}");
+        let Ok(WireFrame::Keyframe(r)) = decode(&out[0].frame, "x") else {
+            panic!("not a keyframe request: {out:?}");
+        };
+        (out[0].to.clone(), r)
+    }
+
+    fn label_count(n: &AlmState, l: &str) -> usize {
+        n.labels.iter().filter(|x| **x == l).count()
+    }
+
+    /// A converged mesh: B's primary for A's stream is A, its standby the
+    /// relay C.
+    fn converged() -> Mesh {
+        let mut m = Mesh::new();
+        m.run(30_000, 1, |_| {});
+        assert_eq!(m.b_parents().primary.as_deref(), Some("a"), "the premise");
+        assert_eq!(m.b_parents().standby.as_deref(), Some("c"), "the premise");
+        m
+    }
+
+    /// **Direct.** B asks its primary (the publisher A); A raises one event,
+    /// folds the next ask inside the interval, drops the one its marked
+    /// keyframe already answers, and takes a new loss after it as new.
+    #[test]
+    fn a_direct_keyframe_ask_is_one_event_and_a_marked_keyframe_answers_the_rest() {
+        let mut m = converged();
+        let sa = m.sa;
+        let (ask, out) = m.nodes[B].request_keyframe(kf_key(sa), Some(41));
+        assert_eq!(ask, KeyframeAsk::Sent { parent: "a".into() });
+        let (to, req) = only_keyframe(&out);
+        assert_eq!((to.as_str(), req), ("a", kf(sa, Some(41))));
+        // B's own second ask inside the interval stays home.
+        let (ask, out) = m.nodes[B].request_keyframe(kf_key(sa), Some(42));
+        assert_eq!((ask, out.len()), (KeyframeAsk::Coalesced, 0));
+
+        let (out, ev) = m.nodes[A].on_keyframe_request("b", req, Some(44));
+        assert!(out.is_empty(), "the publisher sends nothing up");
+        assert_eq!(
+            ev,
+            Some(super::super::CallEvent::KeyframeRequested {
+                stream: sa,
+                codec_id: 0x04,
+                layer: crate::transport::realtime_av::ChunkLayer::BASE,
+            })
+        );
+        // The relay C (also A's child) asks for the same loss: folded.
+        let (_, ev) = m.nodes[A].on_keyframe_request("c", kf(sa, Some(41)), Some(44));
+        assert_eq!(ev, None);
+        // A's app answers with keyframe 45, marked: the folded ask is
+        // answered, no trail goes out.
+        m.nodes[A].on_own_switch_point(kf_key(sa), 45);
+        m.advance(2_000);
+        let (out, events) = m.nodes[A].keyframe_tick();
+        assert!(out.is_empty() && events.is_empty(), "{events:?}");
+        // A straggler that saw up to 44 is answered by 45 too.
+        let (_, ev) = m.nodes[A].on_keyframe_request("b", kf(sa, Some(44)), Some(47));
+        assert_eq!(ev, None);
+        // One that lost 45 itself (saw 46) is new.
+        let (_, ev) = m.nodes[A].on_keyframe_request("b", kf(sa, Some(46)), Some(47));
+        assert!(ev.is_some());
+        let a = &m.nodes[A];
+        assert_eq!(
+            label_count(a, crate::observability::AV_KEYFRAME_REQUEST_RAISED),
+            2
+        );
+        assert_eq!(
+            label_count(a, crate::observability::AV_KEYFRAME_REQUEST_COALESCED),
+            1
+        );
+        assert_eq!(
+            label_count(a, crate::observability::AV_KEYFRAME_REQUEST_SATISFIED),
+            1
+        );
+    }
+
+    /// Unmarked keyframes: the folded ask trails once, after the interval.
+    #[test]
+    fn an_unmarked_publisher_raises_a_folded_ask_once_more_after_the_interval() {
+        let mut m = converged();
+        let sa = m.sa;
+        assert!(m.nodes[A]
+            .on_keyframe_request("b", kf(sa, Some(41)), Some(44))
+            .1
+            .is_some());
+        assert!(m.nodes[A]
+            .on_keyframe_request("c", kf(sa, Some(41)), Some(44))
+            .1
+            .is_none());
+        m.advance(500);
+        assert!(
+            m.nodes[A].keyframe_tick().1.is_empty(),
+            "inside the interval"
+        );
+        m.advance(500);
+        assert_eq!(m.nodes[A].keyframe_tick().1.len(), 1, "the one trail");
+        m.advance(5_000);
+        assert!(m.nodes[A].keyframe_tick().1.is_empty(), "and then nothing");
+    }
+
+    /// **Through a relay.** B asks C (its parent here, as relay of A's
+    /// stream); C forwards one ask to A and folds B's next, which trails to
+    /// A once the interval ran. Nothing goes up for a peer C does not send
+    /// the stream to, nor for one past its budget.
+    #[test]
+    fn a_relay_forwards_one_ask_and_folds_the_rest() {
+        let mut m = converged();
+        let sa = m.sa;
+        let (out, ev) = m.nodes[C].on_keyframe_request("b", kf(sa, Some(41)), None);
+        assert_eq!(ev, None, "only the publisher raises");
+        let (to, req) = only_keyframe(&out);
+        assert_eq!((to.as_str(), req), ("a", kf(sa, Some(41))));
+        let (out, _) = m.nodes[C].on_keyframe_request("b", kf(sa, Some(43)), None);
+        assert!(out.is_empty(), "folded at the relay");
+        m.advance(1_000);
+        let (out, events) = m.nodes[C].keyframe_tick();
+        assert!(events.is_empty());
+        let (to, req) = only_keyframe(&out);
+        assert_eq!(
+            (to.as_str(), req.since),
+            ("a", Some(43)),
+            "the merged trail"
+        );
+        // C holds no relay admission for B's own stream: not C's child there.
+        let sb = s(2);
+        let (out, _) = m.nodes[C].on_keyframe_request("b", kf(sb, Some(1)), None);
+        assert!(out.is_empty());
+        assert_eq!(
+            label_count(
+                &m.nodes[C],
+                crate::observability::AV_KEYFRAME_REQUEST_REFUSED_NOT_CHILD
+            ),
+            1
+        );
+    }
+
+    /// Who may ask, and how much: a non-member and a member this node does
+    /// not send the stream to are refused; a child gets 4 asks at once, then
+    /// 2/s, and an ask past that is not even folded; the publisher refuses a
+    /// layer it never published.
+    #[test]
+    fn keyframe_asks_are_held_to_children_budgets_and_published_layers() {
+        let mut m = converged();
+        let sa = m.sa;
+        let a = &mut m.nodes[A];
+        assert!(a
+            .on_keyframe_request("z", kf(sa, Some(1)), Some(5))
+            .1
+            .is_none());
+        assert_eq!(
+            label_count(
+                a,
+                crate::observability::AV_KEYFRAME_REQUEST_REFUSED_NOT_CHILD
+            ),
+            1
+        );
+        let mut raised = 0;
+        for _ in 0..10 {
+            raised += usize::from(
+                a.on_keyframe_request("b", kf(sa, Some(1)), Some(5))
+                    .1
+                    .is_some(),
+            );
+        }
+        assert_eq!(raised, 1);
+        assert_eq!(
+            label_count(a, crate::observability::AV_KEYFRAME_REQUEST_COALESCED),
+            3
+        );
+        assert_eq!(
+            label_count(a, crate::observability::AV_KEYFRAME_REQUEST_REFUSED_RATE),
+            6
+        );
+        let _ = a.on_keyframe_request("c", kf(sa, Some(1)), None);
+        assert_eq!(
+            label_count(
+                a,
+                crate::observability::AV_KEYFRAME_REQUEST_REFUSED_UNKNOWN_LAYER
+            ),
+            1
+        );
+        // The refused asks held nothing pending: the one trail is from the
+        // three folded inside the budget.
+        m.advance(1_000);
+        assert_eq!(m.nodes[A].keyframe_tick().1.len(), 1);
+    }
+
+    /// A parent without `CAP_KEYFRAME_REQUEST` (a v45.0.0 build) is never
+    /// sent one; an own stream is not asked for.
+    #[test]
+    fn a_v45_0_parent_is_never_sent_a_keyframe_ask() {
+        let mut m = converged();
+        let sa = m.sa;
+        m.nodes[B]
+            .caps
+            .insert("a".into(), CAPS_THIS_BUILD & !CAP_KEYFRAME_REQUEST);
+        let (ask, out) = m.nodes[B].request_keyframe(kf_key(sa), Some(1));
+        assert_eq!((ask, out.len()), (KeyframeAsk::ParentCannot, 0));
+        let (ask, _) = m.nodes[A].request_keyframe(kf_key(sa), Some(1));
+        assert_eq!(ask, KeyframeAsk::OwnStream);
+        let (ask, _) = m.nodes[B].request_keyframe(kf_key(s(9)), None);
+        assert_eq!(ask, KeyframeAsk::NoParent);
     }
 
     /// The v44 CI stall, deterministically: a few seconds of a starved host
@@ -2879,6 +3376,11 @@ mod tests {
                         }
                         WireFrame::Control(cf) => {
                             for r in self.nodes[to].on_control(NAMES[from], cf, 20.0) {
+                                q.push_back((to, r));
+                            }
+                        }
+                        WireFrame::Keyframe(k) => {
+                            for r in self.nodes[to].on_keyframe_request(NAMES[from], k, None).0 {
                                 q.push_back((to, r));
                             }
                         }

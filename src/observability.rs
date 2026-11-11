@@ -1026,6 +1026,30 @@ pub const AV_CHUNK_DROPPED_CONGESTED: &str = "av_chunk_dropped_congested";
 pub const AV_LEG_SHED_TO_BASE: &str = "av_leg_shed_to_base";
 /// ALM C5 — a leg restored from the base layer after clean sends.
 pub const AV_LEG_RESTORED: &str = "av_leg_restored";
+/// v45.1 — a `KEYFRAME_REQUEST` this node sent its parent (its own ask, a
+/// relay's forward, or a trail once the interval ran).
+pub const AV_KEYFRAME_REQUEST_SENT: &str = "av_keyframe_request_sent";
+/// v45.1 — a `KEYFRAME_REQUEST` heard from a child (before any check).
+pub const AV_KEYFRAME_REQUEST_RECEIVED: &str = "av_keyframe_request_received";
+/// v45.1 — an ask folded into its key's pending trail (the key put one out
+/// within the interval).
+pub const AV_KEYFRAME_REQUEST_COALESCED: &str = "av_keyframe_request_coalesced";
+/// v45.1 — publisher: an ask a switch point already published repairs.
+pub const AV_KEYFRAME_REQUEST_SATISFIED: &str = "av_keyframe_request_satisfied";
+/// v45.1 — an ask from a peer this node is not sending the stream to.
+pub const AV_KEYFRAME_REQUEST_REFUSED_NOT_CHILD: &str = "av_keyframe_request_refused_not_child";
+/// v45.1 — an ask past its child's budget (4 at once, 2/s).
+pub const AV_KEYFRAME_REQUEST_REFUSED_RATE: &str = "av_keyframe_request_refused_rate";
+/// v45.1 — publisher: an ask for a (codec, layer) it never published framed
+/// on that stream.
+pub const AV_KEYFRAME_REQUEST_REFUSED_UNKNOWN_LAYER: &str =
+    "av_keyframe_request_refused_unknown_layer";
+/// v45.1 — an ask that could not go up: no parent, or a parent without
+/// `CAP_KEYFRAME_REQUEST`.
+pub const AV_KEYFRAME_REQUEST_NO_PARENT: &str = "av_keyframe_request_no_parent";
+/// v45.1 — publisher: a `KeyframeRequested` event raised to the
+/// application.
+pub const AV_KEYFRAME_REQUEST_RAISED: &str = "av_keyframe_request_raised";
 /// v45 — a leg whose Channel did not prove the signed end delivered before
 /// the leave's ceiling ([`crate::transport::av_call::END_FLUSH_CEILING`]): it
 /// closed anyway.
@@ -2205,6 +2229,15 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_CHUNK_DROPPED_CONGESTED,
     AV_LEG_SHED_TO_BASE,
     AV_LEG_RESTORED,
+    AV_KEYFRAME_REQUEST_SENT,
+    AV_KEYFRAME_REQUEST_RECEIVED,
+    AV_KEYFRAME_REQUEST_COALESCED,
+    AV_KEYFRAME_REQUEST_SATISFIED,
+    AV_KEYFRAME_REQUEST_REFUSED_NOT_CHILD,
+    AV_KEYFRAME_REQUEST_REFUSED_RATE,
+    AV_KEYFRAME_REQUEST_REFUSED_UNKNOWN_LAYER,
+    AV_KEYFRAME_REQUEST_NO_PARENT,
+    AV_KEYFRAME_REQUEST_RAISED,
     AV_CALL_END_FLUSH_UNCONFIRMED,
     AV_CALL_REPLACE_SWITCH_UNCONFIRMED,
     AV_CALL_STREAM_TRUNCATED,

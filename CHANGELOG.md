@@ -2,6 +2,34 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 45.1.0 — unreleased
+
+Call media recovery (`docs/design/45.1-call-recovery.md`). Wire backward compatible with v45.0.0.
+
+### Consumer notes
+
+- **Keyframe request.** `Call::request_keyframe(stream, codec_id, layer)` (Python
+  `request_keyframe(stream_id, codec_id, layer=(0,0,0))`, returning `sent` / `coalesced` /
+  `no_parent` / `parent_cannot` / `own_stream`) asks the stream's parent for a switch point after
+  the receiver lost its picture. The ask climbs the relay tree as a new C3 frame
+  (`KEYFRAME_REQUEST`, kind 0x08, capability bit 6), relays coalesce it, and the publisher's app
+  gets `CallEvent::KeyframeRequested { stream, codec_id, layer }` (Python `keyframe_requested`).
+  Limits at every hop: at most one output per (stream, codec, layer) per second; each child 4
+  asks at once and 2/s after; only a member this node is sending the stream to may ask; a
+  publisher refuses a layer it never published framed. A v45.0.0 peer never advertises the bit
+  and is never sent the frame.
+- **Switch points (publisher-local).** `Call::publish_with(stream, frame, PublishOptions {
+  switch_point })` (Python `publish(..., switch_point=True)` / `publish_on(..., switch_point=True)`)
+  marks a keyframe so the requests it answers are not raised again. Nothing of it goes on the
+  wire: a per-frame bit visible to receivers cannot ride the v45.0.0 marker (design §c).
+- **Leg state.** `CallEvent::LegState { member, state }` (`connecting` / `up` / `lost`, Python
+  `leg_state`) and `Call::leg_states()` (Python `leg_states()`): up while a link either way is up
+  or the member's media arrived on some path within 1.5 s.
+- **BREAKING for exhaustive matches on `CallEvent`:** two new variants (`KeyframeRequested`,
+  `LegState`); hosts that map events by kind see two new kinds.
+- Counters (`ciris.edge.av.plane`): `av_keyframe_request_{sent,received,coalesced,satisfied,
+  refused_not_child,refused_rate,refused_unknown_layer,no_parent,raised}`.
+
 ## 45.0.0 — 2026-11-10
 
 **MAJOR.** Pins: persist v61.2.2 (712575df; CIRISPersist#1246 SQLite mmap and cache_size), CIRISVerify

@@ -22,7 +22,21 @@
 //!                   ‖ headroom_bps u64_be ‖ forwarder_headroom_bps u64_be
 //!                   ‖ upstream_latency_ms u32_be
 //!                   ‖ n u8 ‖ n × (len u16_be ‖ utf8 key id)   (ancestry, root first)
+//! KEYFRAME_REQUEST
+//!             0x08  stream[32] ‖ codec_id u8 ‖ spatial u8 ‖ temporal u8
+//!                   ‖ quality u8 ‖ flags u8 (bit 0: since present; bits
+//!                   1-7 ignored) ‖ since u32_be (0 when bit 0 is clear)
+//!                                                          (v45.1)
 //! ```
+//!
+//! **KEYFRAME_REQUEST** (v45.1, `docs/design/45.1-call-recovery.md` §b): a
+//! receiver asks its parent on the tree for a switch point on one
+//! `(stream, codec, layer)`: the namespace a framed stream's `frame_seq`
+//! counts in. `since` is the newest `frame_seq` the asker saw there; a switch
+//! point past it repairs the asker. A relay coalesces its children's asks
+//! and forwards one; the publisher raises it to its application. Sent only
+//! to a peer whose `CAPS` carry [`CAP_KEYFRAME_REQUEST`]: a v45.0.0 decoder
+//! reads kind 0x08 as unknown and drops it, counted.
 //!
 //! **The SUBSCRIBE layer cap** (v45; CC reads it as conformant in direction,
 //! a correction to 5.3.3.2.4's carriage sentence pending): a receiver asks
@@ -93,9 +107,15 @@ pub const CAP_LAYER_REQUEST: u32 = 1 << 4;
 /// to every peer).
 pub const CAP_BINDING_V2: u32 = 1 << 5;
 
+/// v45.1 — it takes `KEYFRAME_REQUEST` from its children and acts on it (a
+/// publisher raises it, a relay coalesces and forwards it). A peer without
+/// the bit is never sent one.
+pub const CAP_KEYFRAME_REQUEST: u32 = 1 << 6;
+
 /// What this build advertises (relay added per call; `CAP_LAYER_REQUEST`
 /// only behind the host's lever).
-pub const CAPS_THIS_BUILD: u32 = CAP_C3_V1 | CAP_TIMED_FRAMES | CAP_LINK_DATAGRAMS | CAP_BINDING_V2;
+pub const CAPS_THIS_BUILD: u32 =
+    CAP_C3_V1 | CAP_TIMED_FRAMES | CAP_LINK_DATAGRAMS | CAP_BINDING_V2 | CAP_KEYFRAME_REQUEST;
 
 const KIND_CAPS: u8 = 0x01;
 const KIND_SUBSCRIBE: u8 = 0x02;
@@ -104,6 +124,10 @@ const KIND_ADMIT: u8 = 0x04;
 const KIND_REFUSE: u8 = 0x05;
 const KIND_SHED: u8 = 0x06;
 const KIND_OFFER: u8 = 0x07;
+const KIND_KEYFRAME_REQUEST: u8 = 0x08;
+
+/// `KEYFRAME_REQUEST` flags: `since` is present.
+const KF_SINCE: u8 = 1 << 0;
 
 /// `SUBSCRIBE` flags: the requester can forward.
 const SUB_FORWARD_CAPABLE: u8 = 1 << 0;
@@ -136,6 +160,45 @@ pub fn is_periodic(frame: &[u8]) -> bool {
     frame.len() > 5 && frame[5] == KIND_OFFER
 }
 
+/// v45.1 — one `KEYFRAME_REQUEST`: a switch point wanted on `(stream,
+/// codec_id, layer)` past `since`. Who asks is the link's peer, never in
+/// the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyframeRequest {
+    /// The stream.
+    pub stream: StreamId,
+    /// The codec class (`frame_seq` counts per class and layer).
+    pub codec_id: u8,
+    /// The layer.
+    pub layer: crate::transport::realtime_av::ChunkLayer,
+    /// The newest `frame_seq` the asker saw on that class and layer, if any.
+    pub since: Option<u32>,
+}
+
+/// Encode a `KEYFRAME_REQUEST`.
+#[must_use]
+pub fn encode_keyframe_request(r: &KeyframeRequest) -> Vec<u8> {
+    let mut v = header(KIND_KEYFRAME_REQUEST, 41);
+    v.extend_from_slice(&r.stream.0);
+    v.extend_from_slice(&[
+        r.codec_id,
+        r.layer.spatial,
+        r.layer.temporal,
+        r.layer.quality,
+    ]);
+    match r.since {
+        Some(k) => {
+            v.push(KF_SINCE);
+            v.extend_from_slice(&k.to_be_bytes());
+        }
+        None => {
+            v.push(0);
+            v.extend_from_slice(&[0; 4]);
+        }
+    }
+    v
+}
+
 /// A decoded C3 frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WireFrame {
@@ -143,6 +206,8 @@ pub enum WireFrame {
     Caps(u32),
     /// A control message about one stream; peer fields are the link's peer.
     Control(super::ControlFrame<String>),
+    /// v45.1 — a keyframe request from the link's peer.
+    Keyframe(KeyframeRequest),
 }
 
 /// Why a frame was refused.
@@ -430,6 +495,24 @@ pub fn decode(frame: &[u8], peer: &str) -> Result<WireFrame, WireError> {
                     upstream_latency_ms,
                     forwarding,
                 }),
+            })
+        }
+        KIND_KEYFRAME_REQUEST => {
+            let stream = r.stream()?;
+            let codec_id = r.u8()?;
+            let layer = crate::transport::realtime_av::ChunkLayer {
+                spatial: r.u8()?,
+                temporal: r.u8()?,
+                quality: r.u8()?,
+            };
+            // Bits 1-7 are ignored, as SUBSCRIBE's later bits are.
+            let flags = r.u8()?;
+            let since = r.u32()?;
+            WireFrame::Keyframe(KeyframeRequest {
+                stream,
+                codec_id,
+                layer,
+                since: (flags & KF_SINCE != 0).then_some(since),
             })
         }
         k => return Err(WireError::UnknownKind(k)),
@@ -720,5 +803,66 @@ mod tests {
         let mut f = with;
         f.push(0);
         assert_eq!(decode(&f, "x"), Err(WireError::Malformed), "trailing byte");
+    }
+
+    /// KAT — v45.1 `KEYFRAME_REQUEST`, byte for byte: stream 07 x 32, codec
+    /// 0x04, layer (0, 1, 0), since 0x01020304; and without `since`. Both
+    /// round-trip; a short frame and a trailing byte are malformed; an
+    /// unknown flag bit is ignored; a v45.0.0 decoder (one that does not
+    /// know kind 0x08) reads it as `UnknownKind(0x08)` and nothing else.
+    #[test]
+    fn keyframe_request_kat() {
+        use crate::transport::realtime_av::ChunkLayer;
+        let req = |since| KeyframeRequest {
+            stream: s(),
+            codec_id: 0x04,
+            layer: ChunkLayer {
+                spatial: 0,
+                temporal: 1,
+                quality: 0,
+            },
+            since,
+        };
+        let with = encode_keyframe_request(&req(Some(0x0102_0304)));
+        assert_eq!(
+            hex::encode(&with),
+            format!("43414c4d0108{}04000100{}", "07".repeat(32), "0101020304")
+        );
+        assert_eq!(with.len(), 47);
+        assert_eq!(
+            decode(&with, "x"),
+            Ok(WireFrame::Keyframe(req(Some(0x0102_0304))))
+        );
+        let without = encode_keyframe_request(&req(None));
+        assert_eq!(
+            hex::encode(&without),
+            format!("43414c4d0108{}04000100{}", "07".repeat(32), "0000000000")
+        );
+        assert_eq!(decode(&without, "x"), Ok(WireFrame::Keyframe(req(None))));
+        let mut f = with.clone();
+        f[HEADER_LEN + 36] |= 1 << 3;
+        assert_eq!(
+            decode(&f, "x"),
+            decode(&with, "x"),
+            "unknown flag bit ignored"
+        );
+        assert_eq!(
+            decode(&with[..with.len() - 1], "x"),
+            Err(WireError::Malformed)
+        );
+        let mut f = with.clone();
+        f.push(0);
+        assert_eq!(decode(&f, "x"), Err(WireError::Malformed), "trailing byte");
+        assert!(
+            is_control_frame(&with) && !is_periodic(&with),
+            "must arrive"
+        );
+        // What a v45.0.0 build does with it: its decoder had no 0x08 arm.
+        assert_eq!(with[5], KIND_KEYFRAME_REQUEST);
+        assert!(
+            KIND_KEYFRAME_REQUEST > KIND_OFFER,
+            "a kind v45.0.0 never knew"
+        );
+        assert_eq!(CAPS_THIS_BUILD & CAP_KEYFRAME_REQUEST, CAP_KEYFRAME_REQUEST);
     }
 }

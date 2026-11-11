@@ -124,7 +124,9 @@ use crate::transport::reticulum::ReticulumTransport;
 mod alm;
 #[path = "av_call/frame.rs"]
 pub mod frame;
-pub use alm::{AlmCounts, AlmParents};
+#[path = "av_call/recovery.rs"]
+pub mod recovery;
+pub use alm::{AlmCounts, AlmParents, KeyframeAsk};
 
 /// ALM C5 — media older than this in the inbound queue is dropped by age
 /// (oldest first) before it is opened: twice [`REORDER_WINDOW_MAX`], past
@@ -204,6 +206,28 @@ pub struct Frame {
     pub layer: ChunkLayer,
     /// The frame's plaintext.
     pub bytes: Vec<u8>,
+}
+
+/// v45.1 — how [`Call::publish_with`] publishes one frame. Default: as
+/// [`Call::publish`] does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PublishOptions {
+    /// The frame is a switch point on its (codec, layer): a decoder that
+    /// lost that layer can start again here (a keyframe on the base layer,
+    /// a temporal or spatial switch frame above it). Edge reads it only to
+    /// drop keyframe requests this frame already answers
+    /// (`docs/design/45.1-call-recovery.md` §c); nothing of it goes on the
+    /// wire.
+    pub switch_point: bool,
+}
+
+impl PublishOptions {
+    /// Options marking the frame a switch point.
+    #[must_use]
+    pub const fn switch_point() -> Self {
+        Self { switch_point: true }
+    }
 }
 
 impl Frame {
@@ -453,6 +477,56 @@ pub enum CallEvent {
         /// The stream in its place.
         new: StreamId,
     },
+    /// v45.1 — a receiver of this node's own `stream` lost its picture on
+    /// `(codec_id, layer)` and asked for a switch point there (a keyframe on
+    /// the base layer): the app's encoder should make one, and publish it
+    /// with [`PublishOptions::switch_point`]. Coalesced across every
+    /// receiver and relay: at most one per (stream, codec, layer) per
+    /// [`recovery::KEYFRAME_REQUEST_MIN_INTERVAL_MS`].
+    KeyframeRequested {
+        /// This node's stream (the camera or a share).
+        stream: StreamId,
+        /// The codec class.
+        codec_id: u8,
+        /// The layer.
+        layer: ChunkLayer,
+    },
+    /// v45.1 — this node's connection to `member` changed
+    /// ([`Call::leg_states`]).
+    LegState {
+        /// The member.
+        member: String,
+        /// Where it stands now.
+        state: LegState,
+    },
+}
+
+/// v45.1 — this node's connection to one member, for a call UI
+/// (`docs/design/45.1-call-recovery.md` §d). Read on every watch tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LegState {
+    /// In the call, not yet reached: no link either way and none of its
+    /// media heard.
+    Connecting,
+    /// A link either way is up (this node's leg to it, or its link to this
+    /// node), or its media arrived on some path within the selector's
+    /// suspect silence (a member heard only through a relay).
+    Up,
+    /// Was up; now no link either way and its media silent past the
+    /// suspect silence.
+    Lost,
+}
+
+impl LegState {
+    /// The stable token: `connecting`, `up`, `lost`.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Up => "up",
+            Self::Lost => "lost",
+        }
+    }
 }
 
 /// Why an attendee left ([`CallEvent::AttendeeLeft`]).
@@ -1679,6 +1753,12 @@ struct Shared {
     /// v45 — frames lost per codec class at this receiver (gaps in
     /// `frame_seq`), as the reorder loop's reassembly last counted them.
     frames_lost: Arc<StdMutex<FramesLost>>,
+    /// v45.1 — the newest `frame_seq` this receiver saw per (stream, codec
+    /// class, layer), handed out or in a frame dropped incomplete: the
+    /// `since` a keyframe request carries.
+    newest_frame_seq: StdMutex<HashMap<(StreamId, u8, ChunkLayer), u32>>,
+    /// v45.1 — each member's [`LegState`] as last reported.
+    leg_states: StdMutex<BTreeMap<String, LegState>>,
     /// v45 — each stream's receive view: bumped only when what this node is
     /// sent of THAT stream may change (its own request_layers for it, a C3
     /// Shed or Decision on it), so a layer it was not being sent for a while
@@ -2150,6 +2230,8 @@ impl Call {
             pending_replace: StdMutex::new(None),
             frame_seqs: StdMutex::new(HashMap::new()),
             frames_lost: Arc::new(StdMutex::new(BTreeMap::new())),
+            newest_frame_seq: StdMutex::new(HashMap::new()),
+            leg_states: StdMutex::new(BTreeMap::new()),
             layer_views: StdMutex::new(HashMap::new()),
             primary_ended: AtomicBool::new(false),
             shares: Mutex::new(BTreeMap::new()),
@@ -2417,6 +2499,43 @@ impl Call {
         sent
     }
 
+    /// v45.1 — **ask for a switch point** on another member's `stream`, on
+    /// `(codec_id, layer)` (a keyframe: the base layer): this node lost its
+    /// picture there (a `frame_seq` gap, a frame dropped incomplete). The ask
+    /// goes to the stream's primary parent here as a C3 `KEYFRAME_REQUEST`
+    /// carrying the newest `frame_seq` this node saw on that class and layer;
+    /// relays coalesce it on the way up and the publisher's app gets one
+    /// [`CallEvent::KeyframeRequested`] (`docs/design/45.1-call-recovery.md`
+    /// §b). At most one ask per (stream, codec, layer) leaves this node per
+    /// [`recovery::KEYFRAME_REQUEST_MIN_INTERVAL_MS`]; an ask inside it is
+    /// dropped ([`KeyframeAsk::Coalesced`]): ask again if still broken after
+    /// it. (A relay keeps its children's folded asks and sends them on once
+    /// the interval runs.)
+    pub async fn request_keyframe(
+        &self,
+        stream: StreamId,
+        codec_id: u8,
+        layer: ChunkLayer,
+    ) -> KeyframeAsk {
+        let since = Shared::lock(&self.shared.newest_frame_seq)
+            .get(&(stream, codec_id, layer))
+            .copied();
+        let key = recovery::KfKey::new(stream, codec_id, layer);
+        let (ask, out) = Shared::lock(&self.shared.alm).request_keyframe(key, since);
+        send_alm(&self.shared, out).await;
+        ask
+    }
+
+    /// v45.1 — every member's [`LegState`] as last reported (the same
+    /// transitions [`CallEvent::LegState`] fires on), sorted by member.
+    #[must_use]
+    pub fn leg_states(&self) -> Vec<(String, LegState)> {
+        Shared::lock(&self.shared.leg_states)
+            .iter()
+            .map(|(m, s)| (m.clone(), *s))
+            .collect()
+    }
+
     /// leviculum#102 — whether this node's media to `member` rides unordered
     /// datagrams (the member's `CAPS` said it takes them), or `None` when no
     /// leg to it is up.
@@ -2456,6 +2575,32 @@ impl Call {
     /// [`CallError::CallEnded`], [`CallError::NoBudget`],
     /// [`CallError::FrameTooLarge`], [`CallError::Plumbing`].
     pub async fn publish(&mut self, frame: Frame) -> Result<PublishReport, CallError> {
+        self.publish_primary(frame, PublishOptions::default()).await
+    }
+
+    /// v45.1 — [`Self::publish_on`] with [`PublishOptions`]: mark a keyframe
+    /// (or a layer switch frame) a switch point, so keyframe requests it
+    /// answers are dropped rather than raised again.
+    ///
+    /// # Errors
+    /// As [`Self::publish_on`].
+    pub async fn publish_with(
+        &mut self,
+        stream: StreamId,
+        frame: Frame,
+        opts: PublishOptions,
+    ) -> Result<PublishReport, CallError> {
+        if stream == self.shared.stream() {
+            return self.publish_primary(frame, opts).await;
+        }
+        self.publish_share(stream, frame, opts).await
+    }
+
+    async fn publish_primary(
+        &mut self,
+        frame: Frame,
+        opts: PublishOptions,
+    ) -> Result<PublishReport, CallError> {
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
@@ -2483,7 +2628,7 @@ impl Call {
             let k = Shared::lock(&self.shared.own_key);
             seal_pieces(&mut publisher, &k.signer, &frame, &pieces)?
         };
-        took_frame_seq(&self.shared, stream, &frame, framing, fseq);
+        took_frame_seq(&self.shared, stream, &frame, framing, fseq, opts);
         let epoch = publisher.epoch();
         let chunk_seq = sealed[0].0;
         let withhold = Shared::lock(&self.shared.test_withhold).clone();
@@ -2792,9 +2937,16 @@ impl Call {
         stream: StreamId,
         frame: Frame,
     ) -> Result<PublishReport, CallError> {
-        if stream == self.shared.stream() {
-            return self.publish(frame).await;
-        }
+        self.publish_with(stream, frame, PublishOptions::default())
+            .await
+    }
+
+    async fn publish_share(
+        &mut self,
+        stream: StreamId,
+        frame: Frame,
+        opts: PublishOptions,
+    ) -> Result<PublishReport, CallError> {
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
@@ -2823,7 +2975,7 @@ impl Call {
             let fseq = next_frame_seq(&self.shared, stream, &frame);
             let pieces = frame_pieces(&frame, share.key.framing, budget, fseq)?;
             let sealed = seal_pieces(&mut share.publisher, &share.key.signer, &frame, &pieces)?;
-            took_frame_seq(&self.shared, stream, &frame, share.key.framing, fseq);
+            took_frame_seq(&self.shared, stream, &frame, share.key.framing, fseq, opts);
             (pieces, sealed, share.publisher.epoch())
         };
         let chunk_seq = sealed[0].0;
@@ -3352,13 +3504,27 @@ fn next_frame_seq(shared: &Shared, stream: StreamId, frame: &Frame) -> u32 {
 }
 
 /// v45 — a framed frame sealed with `fseq`: the class's next is one more
-/// (audio and unframed frames carry none).
-fn took_frame_seq(shared: &Shared, stream: StreamId, frame: &Frame, framing: u8, fseq: u32) {
+/// (audio and unframed frames carry none). v45.1: a frame published as a
+/// switch point answers the keyframe requests it repairs.
+fn took_frame_seq(
+    shared: &Shared,
+    stream: StreamId,
+    frame: &Frame,
+    framing: u8,
+    fseq: u32,
+    opts: PublishOptions,
+) {
     if framing == crate::transport::av_chunk_auth::FRAMING_FRAGMENTS
         && frame.codec_id != crate::transport::realtime_av::CODEC_OPAQUE
     {
         Shared::lock(&shared.frame_seqs)
             .insert((stream, frame.codec_id, frame.layer), fseq.wrapping_add(1));
+        if opts.switch_point {
+            Shared::lock(&shared.alm).on_own_switch_point(
+                recovery::KfKey::new(stream, frame.codec_id, frame.layer),
+                fseq,
+            );
+        }
     }
 }
 
@@ -4206,9 +4372,20 @@ async fn resend_c3(shared: &Arc<Shared>, o: alm::Outgoing) {
 /// frames gets its media timed from now on.
 async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: bool) {
     let rtt = leg_rtt_ms(shared, peer);
+    let decoded = decode_c3(bytes, peer);
+    // v45.1 — a keyframe request for one of this node's own streams reads
+    // what it last published on that class and layer (before the ALM lock:
+    // the two are never held together).
+    let published_last = match &decoded {
+        Ok(WireFrame::Keyframe(r)) => Shared::lock(&shared.frame_seqs)
+            .get(&(r.stream, r.codec_id, r.layer))
+            .map(|next| next.wrapping_sub(1)),
+        _ => None,
+    };
+    let mut raised = None;
     let (out, reply, timed, datagrams, binding_v2) = {
         let mut a = Shared::lock(&shared.alm);
-        match decode_c3(bytes, peer) {
+        match decoded {
             Ok(WireFrame::Caps(c)) => {
                 let first = a.on_caps(peer, c);
                 (
@@ -4233,12 +4410,20 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
                 }
                 (a.on_control(peer, cf, rtt), None, false, false, false)
             }
+            Ok(WireFrame::Keyframe(r)) => {
+                let (out, event) = a.on_keyframe_request(peer, r, published_last);
+                raised = event;
+                (out, None, false, false, false)
+            }
             Err(e) => {
                 a.note_malformed(e);
                 (Vec::new(), None, false, false, false)
             }
         }
     };
+    if let Some(e) = raised {
+        shared.emit(e);
+    }
     // The peer parses v2 bindings: it gets the ones that name the codec.
     if binding_v2 {
         let s = Arc::clone(shared);
@@ -4853,6 +5038,26 @@ fn framing_state_of(
     }
 }
 
+/// v45.1 — a released chunk of a framed stream names its frame's
+/// `frame_seq` in every fragment's marker: the newest per (stream, class,
+/// layer) is the `since` this node's keyframe asks carry, whether that frame
+/// then comes out whole or not.
+fn note_newest_frame_seq(shared: &Shared, f: &ReceivedFrame, framing: u8) {
+    if framing != crate::transport::av_chunk_auth::FRAMING_FRAGMENTS
+        || f.codec_id == crate::transport::realtime_av::CODEC_OPAQUE
+    {
+        return;
+    }
+    let Some((_, _, k)) = frame::parse(&f.bytes) else {
+        return;
+    };
+    let mut newest = Shared::lock(&shared.newest_frame_seq);
+    let e = newest.entry((f.stream, f.codec_id, f.layer)).or_insert(k);
+    if recovery::seq_after(k, *e) {
+        *e = k;
+    }
+}
+
 async fn reorder_loop(
     shared: Arc<Shared>,
     mut heard: mpsc::Receiver<Heard>,
@@ -4896,6 +5101,8 @@ async fn reorder_loop(
         let mut dropped = 0u64;
         sweep = sweep.wrapping_add(1);
         if sweep.is_multiple_of(256) {
+            Shared::lock(&shared.newest_frame_seq)
+                .retain(|(st, _, _), _| shared.auth.is_bound(*st));
             for r in frames_of.retain(|st| shared.auth.is_bound(st)) {
                 dropped += 1;
                 shared.count(r.token());
@@ -4914,6 +5121,7 @@ async fn reorder_loop(
             shared.count(frame::FrameRefusal::FramingUnknown.token());
         }
         for (f, framing) in ready {
+            note_newest_frame_seq(&shared, &f, framing);
             frames_of.set_view(f.stream, layer_view_of(&shared, f.stream));
             let out = frames_of.push(f, framing);
             for r in out.refused {
@@ -5017,6 +5225,53 @@ async fn watch_loop(shared: Arc<Shared>) {
         alm_tick(&shared, &mut sent_expired).await;
         settle_ends(&shared);
         check_lost(&shared);
+        update_leg_states(&shared);
+    }
+}
+
+/// v45.1 — each member's [`LegState`] from what the call already holds
+/// (`docs/design/45.1-call-recovery.md` §d): linked either way (the test
+/// [`check_lost`] uses), or its media heard on some path within the
+/// selector's suspect silence. One [`CallEvent::LegState`] per change; a
+/// member that left the room is forgotten without one.
+fn update_leg_states(shared: &Arc<Shared>) {
+    let members: Vec<String> = Shared::lock(&shared.members)
+        .iter()
+        .filter(|m| **m != shared.own)
+        .cloned()
+        .collect();
+    let linked: std::collections::BTreeSet<String> = {
+        let outs = Shared::lock(&shared.out_legs);
+        let ins = Shared::lock(&shared.in_links);
+        outs.keys().chain(ins.values()).cloned().collect()
+    };
+    let heard: std::collections::BTreeSet<String> = {
+        let a = Shared::lock(&shared.alm);
+        let within = a.suspect_silence_ms();
+        members
+            .iter()
+            .filter(|m| a.heard_from(m, within))
+            .cloned()
+            .collect()
+    };
+    let mut changed = Vec::new();
+    {
+        let mut states = Shared::lock(&shared.leg_states);
+        states.retain(|m, _| members.contains(m));
+        for m in &members {
+            let up = linked.contains(m) || heard.contains(m);
+            let now = match (states.get(m).copied(), up) {
+                (_, true) => LegState::Up,
+                (None | Some(LegState::Connecting), false) => LegState::Connecting,
+                (Some(LegState::Up | LegState::Lost), false) => LegState::Lost,
+            };
+            if states.insert(m.clone(), now) != Some(now) {
+                changed.push((m.clone(), now));
+            }
+        }
+    }
+    for (member, state) in changed {
+        shared.emit(CallEvent::LegState { member, state });
     }
 }
 
@@ -5231,6 +5486,10 @@ async fn alm_tick(shared: &Arc<Shared>, sent_expired: &mut HashMap<[u8; 16], Leg
         let mut a = Shared::lock(&shared.alm);
         let mut out = a.set_tier(tier);
         out.extend(a.tick(&c3_legs));
+        // v45.1 — keyframe asks folded in the last interval go out once.
+        let (kf_out, kf_events) = a.keyframe_tick();
+        out.extend(kf_out);
+        a.events.extend(kf_events);
         a.book_decisions();
         (
             out,

@@ -4542,6 +4542,21 @@ fn call_event_to_pydict<'py>(
             d.set_item("old_stream_id", pyo3::types::PyBytes::new(py, &old.0))?;
             d.set_item("new_stream_id", pyo3::types::PyBytes::new(py, &new.0))?;
         }
+        V::KeyframeRequested {
+            stream,
+            codec_id,
+            layer,
+        } => {
+            d.set_item("kind", "keyframe_requested")?;
+            d.set_item("stream_id", pyo3::types::PyBytes::new(py, &stream.0))?;
+            d.set_item("codec_id", *codec_id)?;
+            d.set_item("layer", (layer.spatial, layer.temporal, layer.quality))?;
+        }
+        V::LegState { member, state } => {
+            d.set_item("kind", "leg_state")?;
+            d.set_item("member", member)?;
+            d.set_item("state", state.token())?;
+        }
     }
     Ok(d)
 }
@@ -4567,6 +4582,16 @@ fn call_frame_to_pydict<'py>(
     d.set_item("frame_seq", f.frame_seq)?;
     d.set_item("source_ts_ms", f.source_ts_ms)?;
     Ok(d)
+}
+
+/// v45.1 — the Python `switch_point=` kwarg as [`PublishOptions`](crate::transport::av_call::PublishOptions).
+#[cfg(feature = "_reticulum-module")]
+fn py_publish_options(switch_point: bool) -> crate::transport::av_call::PublishOptions {
+    if switch_point {
+        crate::transport::av_call::PublishOptions::switch_point()
+    } else {
+        crate::transport::av_call::PublishOptions::default()
+    }
 }
 
 /// The token of a [`CallState`](crate::transport::av_call::CallState).
@@ -4623,6 +4648,8 @@ pub const PY_CALL_VERBS: &[&str] = &[
     "end_stream",
     "streams",
     "frames_lost_by_layer",
+    "request_keyframe",
+    "leg_states",
 ];
 
 #[cfg(feature = "_reticulum-module")]
@@ -4710,7 +4737,9 @@ impl PyCall {
     /// v45 — `publish` on one of this node's streams (`stream_id()` or one
     /// `add_stream` gave): the same dict. A stream this node does not
     /// publish raises `unknown_stream`.
-    #[pyo3(signature = (stream_id, frame, codec_id=PY_CODEC_OPAQUE, layer=(0, 0, 0)))]
+    /// v45.1: `switch_point=True` marks a keyframe (or a layer switch
+    /// frame), so the keyframe requests it answers are not raised again.
+    #[pyo3(signature = (stream_id, frame, codec_id=PY_CODEC_OPAQUE, layer=(0, 0, 0), switch_point=false))]
     fn publish_on(
         &self,
         py: Python<'_>,
@@ -4718,6 +4747,7 @@ impl PyCall {
         frame: Vec<u8>,
         codec_id: u8,
         layer: (u8, u8, u8),
+        switch_point: bool,
     ) -> PyResult<Py<PyAny>> {
         let frame = crate::transport::av_call::Frame {
             codec_id,
@@ -4725,8 +4755,9 @@ impl PyCall {
             bytes: frame,
         };
         let stream = crate::transport::realtime_av::StreamId(stream_id);
+        let opts = py_publish_options(switch_point);
         let report = self.with_call(py, move |c| {
-            Box::pin(async move { c.publish_on(stream, frame).await })
+            Box::pin(async move { c.publish_with(stream, frame, opts).await })
         })?;
         let d = pyo3::types::PyDict::new(py);
         d.set_item("epoch", report.epoch.0)?;
@@ -4834,6 +4865,46 @@ impl PyCall {
         })
     }
 
+    /// v45.1 — ask for a switch point (a keyframe on the base layer) on
+    /// another member's stream `stream_id`, on `codec_id` and `layer`, after
+    /// losing the picture there. Returns the outcome token: `sent`,
+    /// `coalesced`, `no_parent`, `parent_cannot` or `own_stream`. The
+    /// publisher's app gets a `keyframe_requested` event (coalesced: at most
+    /// one per stream, codec and layer per second).
+    #[pyo3(signature = (stream_id, codec_id, layer=(0, 0, 0)))]
+    fn request_keyframe(
+        &self,
+        py: Python<'_>,
+        stream_id: [u8; 32],
+        codec_id: u8,
+        layer: (u8, u8, u8),
+    ) -> PyResult<String> {
+        let stream = crate::transport::realtime_av::StreamId(stream_id);
+        let layer = chunk_layer_from_tuple(layer);
+        self.with_call(py, move |c| {
+            Box::pin(async move {
+                Ok(c.request_keyframe(stream, codec_id, layer)
+                    .await
+                    .token()
+                    .to_owned())
+            })
+        })
+    }
+
+    /// v45.1 — every member's connection state, sorted by member:
+    /// `[(member, "connecting" | "up" | "lost"), ...]` (the same
+    /// transitions the `leg_state` event fires on).
+    fn leg_states(&self, py: Python<'_>) -> PyResult<Vec<(String, String)>> {
+        self.with_call(py, |c| {
+            Box::pin(async move {
+                Ok(c.leg_states()
+                    .into_iter()
+                    .map(|(m, s)| (m, s.token().to_owned()))
+                    .collect())
+            })
+        })
+    }
+
     /// Per-leg stats, sorted by member: `[{"member", "path"
     /// ("direct_udp" | "interface" | "relayed" | "gone"), "link_mdu",
     /// "channel_limit", "media_limit", "frame_budget", "datagrams"}, ...]`.
@@ -4869,22 +4940,30 @@ impl PyCall {
 
     /// Seal once and fan out. Returns `{"epoch", "chunk_seq", "delivered",
     /// "legs": [(member, outcome), ...]}`. A frame over the budget raises
-    /// `frame_too_large` (`ValueError`) before anything is sealed.
-    #[pyo3(signature = (frame, codec_id=PY_CODEC_OPAQUE, layer=(0, 0, 0)))]
+    /// `frame_too_large` (`ValueError`) before anything is sealed. v45.1:
+    /// `switch_point=True` marks a keyframe (or a layer switch frame), so the
+    /// keyframe requests it answers are not raised again.
+    #[pyo3(signature = (frame, codec_id=PY_CODEC_OPAQUE, layer=(0, 0, 0), switch_point=false))]
     fn publish(
         &self,
         py: Python<'_>,
         frame: Vec<u8>,
         codec_id: u8,
         layer: (u8, u8, u8),
+        switch_point: bool,
     ) -> PyResult<Py<PyAny>> {
         let frame = crate::transport::av_call::Frame {
             codec_id,
             layer: chunk_layer_from_tuple(layer),
             bytes: frame,
         };
-        let report =
-            self.with_call(py, move |c| Box::pin(async move { c.publish(frame).await }))?;
+        let opts = py_publish_options(switch_point);
+        let report = self.with_call(py, move |c| {
+            Box::pin(async move {
+                let stream = c.stream();
+                c.publish_with(stream, frame, opts).await
+            })
+        })?;
         let d = pyo3::types::PyDict::new(py);
         d.set_item("epoch", report.epoch.0)?;
         d.set_item("chunk_seq", report.chunk_seq.0)?;
@@ -14656,6 +14735,21 @@ mod pyo3_tier2_tests {
                         reason: "r".to_owned(),
                     },
                     "record_refused",
+                ),
+                (
+                    CallEvent::KeyframeRequested {
+                        stream: crate::transport::realtime_av::StreamId([1; 32]),
+                        codec_id: 4,
+                        layer: crate::transport::realtime_av::ChunkLayer::BASE,
+                    },
+                    "keyframe_requested",
+                ),
+                (
+                    CallEvent::LegState {
+                        member: "b".to_owned(),
+                        state: crate::transport::av_call::LegState::Lost,
+                    },
+                    "leg_state",
                 ),
             ];
             for (ev, kind) in &events {

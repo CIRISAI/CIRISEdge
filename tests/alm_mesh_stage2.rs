@@ -2832,3 +2832,380 @@ async fn a_member_claiming_depth_zero_is_not_the_publisher() {
         c.metrics.av_plane()
     );
 }
+
+// ── v45.1: keyframe requests (docs/design/45.1-call-recovery.md §b) ──────
+
+/// A marked keyframe (a switch point) of `len` bytes, tagged `tag`.
+async fn keyframe(
+    call: &mut Call,
+    tag: u64,
+    len: usize,
+) -> ciris_edge::transport::av_call::PublishReport {
+    use ciris_edge::transport::av_call::PublishOptions;
+    let stream = call.stream();
+    call.publish_with(stream, video(tag, len), PublishOptions::switch_point())
+        .await
+        .expect("keyframe")
+}
+
+/// The `KeyframeRequested` events on `rx` within `budget`.
+async fn keyframe_events(
+    rx: &mut tokio::sync::mpsc::Receiver<CallEvent>,
+    budget: Duration,
+) -> Vec<CallEvent> {
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(budget, async {
+        while let Some(e) = rx.recv().await {
+            if matches!(e, CallEvent::KeyframeRequested { .. }) {
+                got.push(e);
+            }
+        }
+    })
+    .await;
+    got
+}
+
+/// Wait (bounded) for the video frame tagged `tag` from `publisher` on
+/// `frames`; whether it came whole.
+async fn wait_video_tag(
+    frames: &mut tokio::sync::mpsc::Receiver<ReceivedFrame>,
+    publisher: &str,
+    tag: u64,
+    budget: Duration,
+) -> bool {
+    tokio::time::timeout(budget, async {
+        while let Some(f) = frames.recv().await {
+            if f.publisher == publisher
+                && f.codec_id == ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED
+                && tags(std::slice::from_ref(&f.bytes)) == [tag]
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn the_request(stream: ciris_edge::transport::realtime_av::StreamId) -> CallEvent {
+    CallEvent::KeyframeRequested {
+        stream,
+        codec_id: ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED,
+        layer: ChunkLayer::BASE,
+    }
+}
+
+/// **A lost base frame is repaired by a requested keyframe, direct**
+/// (v45.1): B publishes framed video to A; A's leg loses every 5th chunk for
+/// a stretch, so base frames are dropped and counted. A asks for a keyframe:
+/// it goes to B (A's parent for B's stream), B's app gets exactly one
+/// `KeyframeRequested`, publishes a marked keyframe, and A gets it whole.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_lost_base_frame_is_repaired_by_a_requested_keyframe() {
+    use ciris_edge::transport::av_call::KeyframeAsk;
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    use ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED;
+    let _call = one_call().await;
+    let tag = "alm2-kf-direct";
+    let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
+    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let mut cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&ca, 1).await;
+    let b_stream = cb.stream();
+    assert!(
+        wait_until(Duration::from_secs(60), || async {
+            primary_for(&ca, b_stream).as_deref() == Some(b.key.key_id.as_str())
+        })
+        .await,
+        "A hears B directly: {:?}",
+        ca.alm_parents()
+    );
+    let mut frames = ca.frames().expect("A's frames");
+    let mut b_events = cb.events().expect("B's events");
+    keyframe(&mut cb, 0, 20_000).await;
+    for n in 1..=5u64 {
+        cb.publish(video(n, 3_000)).await.expect("P-frame");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    assert!(
+        wait_video_tag(&mut frames, &b.key.key_id, 5, Duration::from_secs(20)).await,
+        "the clean stretch arrives: {}",
+        call_diag("A", &ca, a)
+    );
+    // The loss: every 5th chunk of B's leg to A, then clean frames close it.
+    cb.withhold_from_for_test(&a.key.key_id, 5);
+    for n in 10..20u64 {
+        cb.publish(video(n, 3_000)).await.expect("P-frame");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    cb.withhold_from_for_test(&a.key.key_id, 0);
+    for n in 20..23u64 {
+        cb.publish(video(n, 3_000)).await.expect("P-frame");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    assert!(
+        wait_video_tag(&mut frames, &b.key.key_id, 22, Duration::from_secs(20)).await,
+        "the clean frames after the loss arrive"
+    );
+    assert!(
+        av(&a.metrics, "av_frame_incomplete") > 0,
+        "base frames were lost: {}",
+        call_diag("A", &ca, a)
+    );
+
+    // The ask.
+    let ask = ca
+        .request_keyframe(b_stream, CODEC_TEMPORAL_LAYERED, ChunkLayer::BASE)
+        .await;
+    assert_eq!(
+        ask,
+        KeyframeAsk::Sent {
+            parent: b.key.key_id.clone()
+        }
+    );
+    let first = next_event(&mut b_events, Duration::from_secs(10), |e| {
+        matches!(e, CallEvent::KeyframeRequested { .. }).then(|| e.clone())
+    })
+    .await;
+    assert_eq!(
+        first,
+        Some(the_request(b_stream)),
+        "B's app is asked: {}",
+        call_diag("B", &cb, b)
+    );
+    keyframe(&mut cb, 300, 20_000).await;
+    cb.publish(video(301, 3_000)).await.expect("P-frame");
+    assert!(
+        wait_video_tag(&mut frames, &b.key.key_id, 300, Duration::from_secs(20)).await,
+        "the requested keyframe arrives whole: {}",
+        call_diag("A", &ca, a)
+    );
+    // Nothing more is raised: the marked keyframe answered the ask.
+    let more = keyframe_events(&mut b_events, Duration::from_secs(3)).await;
+    assert!(more.is_empty(), "{more:?}");
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            av(&b.metrics, "av_keyframe_request_raised") == 1
+                && av(&a.metrics, "av_keyframe_request_sent") == 1
+        })
+        .await,
+        "A {:?} / B {:?}",
+        a.metrics.av_plane(),
+        b.metrics.av_plane()
+    );
+}
+
+/// **Through one relay** (v45.1): B and C share no leg; C hears B's framed
+/// stream through the roster relay A. C's ask goes to A, A forwards one to
+/// B, B's app is asked once, and its marked keyframe reaches C through A.
+// a, b, c: the nodes as the roster witness names them.
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_keyframe_ask_climbs_one_relay_and_the_keyframe_comes_back_down() {
+    use ciris_edge::transport::av_call::KeyframeAsk;
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    use ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED;
+    let _call = one_call().await;
+    let tag = "alm2-kf-relay";
+    let (nodes, groups, _tmp) = topo(
+        tag,
+        4,
+        3,
+        &[(0, 1), (0, 2), (0, 3), (1, 3), (2, 3)],
+        Some(3),
+    )
+    .await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
+    let ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
+    let mut cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    wait_legs(&ca, 2).await;
+    wait_legs(&cb, 1).await;
+    wait_legs(&cc, 1).await;
+    let b_stream = cb.stream();
+    assert!(
+        wait_until(Duration::from_secs(90), || async {
+            primary_for(&cc, b_stream).as_deref() == Some(a.key.key_id.as_str())
+        })
+        .await,
+        "C hears B through A: {:?}",
+        cc.alm_parents()
+    );
+    let mut frames = cc.frames().expect("C's frames");
+    let mut b_events = cb.events().expect("B's events");
+    keyframe(&mut cb, 0, 20_000).await;
+    for n in 1..=5u64 {
+        cb.publish(video(n, 3_000)).await.expect("P-frame");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    assert!(
+        wait_video_tag(&mut frames, &b.key.key_id, 5, Duration::from_secs(20)).await,
+        "B's video reaches C through A: {}\n{}",
+        call_diag("C", &cc, c),
+        call_diag("A", &ca, a)
+    );
+    let ask = cc
+        .request_keyframe(b_stream, CODEC_TEMPORAL_LAYERED, ChunkLayer::BASE)
+        .await;
+    assert_eq!(
+        ask,
+        KeyframeAsk::Sent {
+            parent: a.key.key_id.clone()
+        },
+        "C asks its parent, the relay"
+    );
+    let first = next_event(&mut b_events, Duration::from_secs(10), |e| {
+        matches!(e, CallEvent::KeyframeRequested { .. }).then(|| e.clone())
+    })
+    .await;
+    assert_eq!(
+        first,
+        Some(the_request(b_stream)),
+        "the ask climbed A to B: A {:?}",
+        a.metrics.av_plane()
+    );
+    keyframe(&mut cb, 300, 20_000).await;
+    cb.publish(video(301, 3_000)).await.expect("P-frame");
+    assert!(
+        wait_video_tag(&mut frames, &b.key.key_id, 300, Duration::from_secs(20)).await,
+        "the keyframe comes back down through A: {}",
+        call_diag("C", &cc, c)
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            av(&a.metrics, "av_keyframe_request_received") == 1
+                && av(&a.metrics, "av_keyframe_request_sent") == 1
+                && av(&b.metrics, "av_keyframe_request_raised") == 1
+        })
+        .await,
+        "one ask in and one out at the relay, one event at B: A {:?} / B {:?}",
+        a.metrics.av_plane(),
+        b.metrics.av_plane()
+    );
+}
+
+/// **N receivers, one lost frame, one event** (v45.1, "levers must not
+/// surge"): P publishes to three receivers; each asks twice for the same
+/// loss at once. P's app is asked exactly once; it answers with a marked
+/// keyframe, and nothing more is raised past the interval and its trail.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn three_receivers_asking_for_one_loss_raise_one_event() {
+    use ciris_edge::transport::av_call::recovery::KEYFRAME_REQUEST_MIN_INTERVAL_MS;
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    use ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED;
+    let _call = one_call().await;
+    let tag = "alm2-kf-many";
+    let (nodes, groups, _tmp) = topo(
+        tag,
+        4,
+        4,
+        &[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
+        None,
+    )
+    .await;
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
+    let mut cp = join_loaded(&nodes[0], &groups[0], tag, phone, None).await;
+    let mut rs = Vec::new();
+    for i in 1..4 {
+        rs.push(join_loaded(&nodes[i], &groups[i], tag, CallOptions::default(), None).await);
+    }
+    wait_legs(&cp, 3).await;
+    let p_stream = cp.stream();
+    let p_id = nodes[0].key.key_id.clone();
+    for r in &rs {
+        wait_legs(r, 3).await;
+        assert!(
+            wait_until(Duration::from_secs(90), || async {
+                primary_for(r, p_stream).as_deref() == Some(p_id.as_str())
+            })
+            .await,
+            "every receiver hears P directly: {:?}",
+            r.alm_parents()
+        );
+    }
+    let mut feeds: Vec<_> = rs.iter_mut().map(|r| r.frames().expect("frames")).collect();
+    let mut p_events = cp.events().expect("P's events");
+    keyframe(&mut cp, 0, 20_000).await;
+    for n in 1..=5u64 {
+        cp.publish(video(n, 3_000)).await.expect("P-frame");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    for (i, f) in feeds.iter_mut().enumerate() {
+        assert!(
+            wait_video_tag(f, &p_id, 5, Duration::from_secs(20)).await,
+            "receiver {i} has P's video"
+        );
+    }
+    // Every receiver asks twice for the same loss, all at once.
+    let asks = futures::future::join_all(rs.iter().flat_map(|r| {
+        [0, 1].map(|_| r.request_keyframe(p_stream, CODEC_TEMPORAL_LAYERED, ChunkLayer::BASE))
+    }))
+    .await;
+    let sent = asks
+        .iter()
+        .filter(|a| matches!(a, ciris_edge::transport::av_call::KeyframeAsk::Sent { .. }))
+        .count();
+    assert_eq!(sent, 3, "one ask leaves each receiver: {asks:?}");
+    let first = next_event(&mut p_events, Duration::from_secs(10), |e| {
+        matches!(e, CallEvent::KeyframeRequested { .. }).then(|| e.clone())
+    })
+    .await;
+    assert_eq!(first, Some(the_request(p_stream)));
+    keyframe(&mut cp, 300, 20_000).await;
+    // Past the interval and the 250 ms tick its trail would go on.
+    let more = keyframe_events(
+        &mut p_events,
+        Duration::from_millis(3 * KEYFRAME_REQUEST_MIN_INTERVAL_MS),
+    )
+    .await;
+    assert!(more.is_empty(), "one event for one loss: {more:?}");
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            av(&nodes[0].metrics, "av_keyframe_request_received") == 3
+        })
+        .await,
+        "{:?}",
+        nodes[0].metrics.av_plane()
+    );
+    let plane = nodes[0].metrics.av_plane();
+    assert_eq!(
+        plane.get("av_keyframe_request_raised").copied(),
+        Some(1),
+        "{plane:?}"
+    );
+    assert_eq!(
+        plane
+            .get("av_keyframe_request_coalesced")
+            .copied()
+            .unwrap_or(0)
+            + plane
+                .get("av_keyframe_request_satisfied")
+                .copied()
+                .unwrap_or(0),
+        2,
+        "the other two asks folded or answered: {plane:?}"
+    );
+    for (i, f) in feeds.iter_mut().enumerate() {
+        assert!(
+            wait_video_tag(f, &p_id, 300, Duration::from_secs(20)).await,
+            "receiver {i} gets the keyframe"
+        );
+    }
+}
