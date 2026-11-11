@@ -1636,16 +1636,23 @@ const LOADED_RECEIVER_DELAY: Duration = Duration::from_millis(2);
 /// it drains leviculum's data plane at about 500 datagrams/s. Sent back to
 /// back, the burst fills the plane's 96 free slots within milliseconds and
 /// leviculum sheds the rest at A's sink (`av_datagram_shed_sink`): the
-/// keyframe is lost whole. Paced at the leg's rate, nothing is shed and the
-/// keyframe and the P-frames behind it arrive whole and in order.
+/// keyframe is lost whole, and a NACK cannot repair it (A reads the gap only
+/// after its backlog, past the sender's 300 ms keep). Paced at the leg's
+/// rate, nothing is shed and the keyframe and the P-frames behind it arrive
+/// whole and in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_keyframe_reaches_a_loaded_receiver_whole() {
     let _call = one_call().await;
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
     let tag = "alm2-loaded";
     let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
     let (a, b) = (&nodes[0], &nodes[1]);
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
     let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
-    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&ca, 1).await;
@@ -1661,9 +1668,11 @@ async fn a_keyframe_reaches_a_loaded_receiver_whole() {
         "a keyframe of more than 100 datagrams: {}",
         key.fragments
     );
+    // P-frames of 1 KB (5 datagrams) at 30 Hz: 150 datagrams/s, well under
+    // what A drains, so only the keyframe's burst can overrun it.
     for n in 1..=10u64 {
-        sent.push(video(n, 3_000).bytes);
-        cb.publish(video(n, 3_000)).await.expect("P-frame");
+        sent.push(video(n, 1_000).bytes);
+        cb.publish(video(n, 1_000)).await.expect("P-frame");
         tokio::time::sleep(Duration::from_millis(33)).await;
     }
     let mut got = Vec::new();
@@ -3547,5 +3556,120 @@ async fn a_relay_child_leg_smaller_than_the_publishers_budget() {
         got_small,
         small.len(),
         "frames under the child budget arrive"
+    );
+}
+
+/// What one NACK run saw at the receiver A: the keyframe whole or not, and
+/// A's and B's counters.
+struct NackRun {
+    whole: bool,
+    incomplete: u64,
+    a_sent: u64,
+    b_resent: u64,
+    diag: String,
+}
+
+/// B publishes framed video to A over a datagram leg; A loses the first
+/// `lost` datagrams of B's 30 KB keyframe on arrival (spent by B, never seen
+/// by A: what the path or a shed sink does). `nack` false withholds
+/// `CAP_FRAGMENT_NACK` from B's `CAPS`, so A never asks.
+async fn nack_run(tag: &str, lost: u64, nack: bool) -> NackRun {
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    use ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED;
+    use ciris_edge::transport::realtime_av_alm::controller::wire::CAP_FRAGMENT_NACK;
+    let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    if !nack {
+        b.transport.set_av_caps_withheld_for_test(CAP_FRAGMENT_NACK);
+    }
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&ca, 1).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            cb.leg_uses_datagrams(&a.key.key_id) == Some(true)
+        })
+        .await,
+        "B's leg to A rides datagrams"
+    );
+    let mut frames = ca.frames().expect("A's frames");
+    // A started stream: two P-frames A takes whole.
+    for n in 1..=2u64 {
+        cb.publish(video(n, 300)).await.expect("P-frame");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    a.transport.lose_next_datagrams_for_test(lost);
+    let key = video(100, 30_000);
+    cb.publish(key.clone()).await.expect("keyframe");
+    for n in 101..=103u64 {
+        tokio::time::sleep(Duration::from_millis(33)).await;
+        cb.publish(video(n, 300)).await.expect("P-frame");
+    }
+    let mut whole = false;
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(f) = frames.recv().await {
+            if f.publisher == b.key.key_id
+                && f.codec_id == CODEC_TEMPORAL_LAYERED
+                && f.bytes == key.bytes
+            {
+                whole = true;
+                break;
+            }
+        }
+    })
+    .await;
+    // Past every hold: whatever was given up is counted by now.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    NackRun {
+        whole,
+        incomplete: av(&a.metrics, "av_frame_incomplete"),
+        a_sent: av(&a.metrics, "av_nack_sent"),
+        b_resent: av(&b.metrics, "av_nack_resent"),
+        diag: format!("{}\n{}", call_diag("A", &ca, a), call_diag("B", &cb, b)),
+    }
+}
+
+/// **A lost keyframe fragment is resent on NACK** (45.1 §e.1). A loses the
+/// keyframe's first 3 datagrams. A's pump sees the hop-counter gap on the
+/// next one, NACKs the 3 counters to B, holds the gap as recovering; B
+/// answers from its resend store at new counters on the same link. The
+/// keyframe reaches A's app whole, nothing is dropped incomplete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_lost_keyframe_fragment_is_resent_on_nack() {
+    let _call = one_call().await;
+    let r = nack_run("alm2-nack", 3, true).await;
+    assert!(
+        r.whole && r.incomplete == 0 && r.a_sent >= 1 && r.b_resent >= 3,
+        "keyframe whole {}, incomplete {}, A NACKs {}, B resent {}\n{}",
+        r.whole,
+        r.incomplete,
+        r.a_sent,
+        r.b_resent,
+        r.diag
+    );
+}
+
+/// Mutation of the above: B does not advertise `CAP_FRAGMENT_NACK`, so A
+/// never asks and B resends nothing: the same 3 lost datagrams lose the
+/// keyframe whole, counted. (Proves the loss seam loses what the NACK
+/// witness repairs.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn without_nack_a_lost_fragment_loses_the_keyframe() {
+    let _call = one_call().await;
+    let r = nack_run("alm2-nonack", 3, false).await;
+    assert!(
+        !r.whole && r.incomplete == 1 && r.a_sent == 0 && r.b_resent == 0,
+        "keyframe whole {}, incomplete {}, A NACKs {}, B resent {}\n{}",
+        r.whole,
+        r.incomplete,
+        r.a_sent,
+        r.b_resent,
+        r.diag
     );
 }

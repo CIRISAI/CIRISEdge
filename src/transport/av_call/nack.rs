@@ -418,11 +418,186 @@ impl LinkIndex {
     }
 }
 
+/// Most inbound links a receiver keeps a NACK budget for, and most outbound
+/// links a sender keeps an index for (a call has a handful of legs).
+pub const MAX_NACK_LINKS: usize = 64;
+
+/// One node's NACK state for a call: what it keeps to answer its children
+/// (the store, each child link's index and each child's resend budget) and
+/// what it may ask on each link it receives on.
+#[derive(Debug)]
+pub struct NackBook<T> {
+    /// The resend store, one copy per chunk.
+    pub store: ResendStore<T>,
+    /// Per outbound link (its id): counter → what it carried.
+    index: HashMap<[u8; 16], LinkIndex>,
+    /// Per child: its resend allowance.
+    budgets: HashMap<String, ResendBudget>,
+    /// Per inbound link (its id): its NACK budget.
+    asks: HashMap<[u8; 16], Bucket>,
+}
+
+impl<T> Default for NackBook<T> {
+    fn default() -> Self {
+        Self {
+            store: ResendStore::default(),
+            index: HashMap::new(),
+            budgets: HashMap::new(),
+            asks: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Clone> NackBook<T> {
+    /// A chunk went out at `now` on `sent`: each `(child, its link, the
+    /// counter)`. `resendable` (base-layer video) chunks are kept once and
+    /// indexed per link; each child earns its share of `wire_len`.
+    pub fn on_sent(
+        &mut self,
+        now_ms: u64,
+        key: ChunkKey,
+        unit: Option<(usize, T)>,
+        wire_len: u64,
+        sent: &[(String, [u8; 16], u64)],
+    ) {
+        let Some((len, unit)) = unit else {
+            return;
+        };
+        if sent.is_empty() {
+            return;
+        }
+        self.store.keep(now_ms, key, len, unit);
+        for (child, link, counter) in sent {
+            self.link_index(*link)
+                .record(now_ms, *counter, Sent::Chunk(key));
+            self.budgets
+                .entry(child.clone())
+                .or_default()
+                .earn(wire_len);
+        }
+    }
+
+    /// A counter was burned on `link` at `now` (a relay recovering upstream).
+    pub fn on_burned(&mut self, now_ms: u64, link: [u8; 16], counter: u64) {
+        self.link_index(link)
+            .record(now_ms, counter, Sent::Placeholder);
+    }
+
+    fn link_index(&mut self, link: [u8; 16]) -> &mut LinkIndex {
+        if !self.index.contains_key(&link) && self.index.len() >= MAX_NACK_LINKS {
+            self.index.clear();
+        }
+        self.index.entry(link).or_default()
+    }
+
+    /// A NACK named `counter` on `link` at `now`: what it comes to. A
+    /// resend comes with the unit and its length; the caller spends
+    /// [`Self::spend`] before sending.
+    pub fn answer(
+        &mut self,
+        now_ms: u64,
+        link: [u8; 16],
+        counter: u64,
+    ) -> (Answer, Option<(T, usize)>) {
+        let a = self
+            .index
+            .get_mut(&link)
+            .map_or(Answer::Unavailable, |ix| ix.take(now_ms, counter));
+        match a {
+            Answer::Resend(key) => match self.store.get(now_ms, key) {
+                Some(u) => (a, Some(u)),
+                None => (Answer::Unavailable, None),
+            },
+            other => (other, None),
+        }
+    }
+
+    /// Spend `len` of `child`'s resend allowance; false when short.
+    pub fn spend(&mut self, child: &str, len: u64) -> bool {
+        self.budgets.entry(child.to_owned()).or_default().spend(len)
+    }
+
+    /// How many NACK frames this node may send on inbound `link` at `now`.
+    pub fn ask_room(&mut self, now_ms: u64, link: [u8; 16]) -> u64 {
+        if !self.asks.contains_key(&link) && self.asks.len() >= MAX_NACK_LINKS {
+            self.asks.clear();
+        }
+        self.asks
+            .entry(link)
+            .or_insert_with(|| Bucket::nack(now_ms))
+            .available(now_ms)
+    }
+
+    /// Spend one NACK frame on inbound `link` at `now`.
+    pub fn take_ask(&mut self, now_ms: u64, link: [u8; 16]) -> bool {
+        self.asks
+            .entry(link)
+            .or_insert_with(|| Bucket::nack(now_ms))
+            .take(now_ms)
+    }
+
+    /// Keep only the outbound links in `live` (a leg closed or replaced).
+    pub fn retain_links(&mut self, live: &[[u8; 16]]) {
+        self.index.retain(|l, _| live.contains(l));
+    }
+
+    /// Forget `child` (it left).
+    pub fn forget_child(&mut self, child: &str) {
+        self.budgets.remove(child);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const S: StreamId = StreamId([0x3c; 32]);
+
+    /// The book: a resendable chunk sent on two child links is kept once,
+    /// each link answers its own counter once, a burned counter answers with
+    /// nothing, a non-resendable chunk is never kept, and a child's resends
+    /// are held to its allowance.
+    #[test]
+    fn the_book_answers_each_link_from_what_it_sent_there() {
+        let mut b: NackBook<u8> = NackBook::default();
+        let (l1, l2) = ([1u8; 16], [2u8; 16]);
+        b.on_sent(
+            0,
+            (S, 1, 10),
+            Some((300, 7)),
+            400,
+            &[("c1".into(), l1, 5), ("c2".into(), l2, 9)],
+        );
+        assert_eq!(b.store.bytes(), 300, "one copy for both children");
+        b.on_sent(0, (S, 1, 11), None, 100, &[("c1".into(), l1, 6)]);
+        b.on_burned(0, l1, 7);
+        assert_eq!(
+            b.answer(10, l1, 5),
+            (Answer::Resend((S, 1, 10)), Some((7, 300)))
+        );
+        assert_eq!(b.answer(10, l1, 5).0, Answer::Unavailable, "once");
+        assert_eq!(
+            b.answer(10, l2, 5).0,
+            Answer::Unavailable,
+            "not l2's counter"
+        );
+        assert_eq!(b.answer(10, l2, 9).0, Answer::Resend((S, 1, 10)));
+        assert_eq!(
+            b.answer(10, l1, 6).0,
+            Answer::Unavailable,
+            "audio is never kept"
+        );
+        assert_eq!(b.answer(10, l1, 7).0, Answer::Placeholder);
+        assert!(b.spend("c1", RESEND_BURST_BYTES));
+        assert!(!b.spend("c1", 1));
+        assert!(b.spend("c2", 1), "allowances are per child");
+        assert_eq!(b.ask_room(0, l1), NACK_BURST);
+        assert!(b.take_ask(0, l1));
+        assert_eq!(b.ask_room(0, l1), NACK_BURST - 1);
+        b.retain_links(&[l2]);
+        b.on_sent(0, (S, 1, 12), Some((300, 8)), 400, &[("c2".into(), l2, 10)]);
+        assert_eq!(b.answer(10, l1, 7).0, Answer::Unavailable, "l1 forgotten");
+    }
 
     #[test]
     fn a_gap_is_named_in_spans_of_at_most_32() {

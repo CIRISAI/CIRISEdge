@@ -1433,6 +1433,14 @@ pub struct ReorderCounts {
     /// counter on its own sealed link, that it never sent them (a layer it
     /// filters, a shed, a standby). Not loss; never counted in `skipped`.
     pub declined: u64,
+    /// v45.1 §e.1 — chunk slots this node NACKed and held as recovering
+    /// that were still missing when the hold ran out: skipped (and counted
+    /// in `skipped` too).
+    pub nack_gave_up: u64,
+    /// v45.1 §e.1 — audio chunks released ahead of a video gap held as
+    /// recovering (audio is never resent, so voice never waits on a video
+    /// repair).
+    pub audio_ahead: u64,
 }
 
 /// One stream's window.
@@ -1450,6 +1458,13 @@ struct StreamWindow {
     /// delivered, and the newest key through which it has accounted for
     /// every chunk (delivered it, or proved it never sent it).
     legs: HashMap<[u8; 16], LegMark>,
+    /// v45.1 §e.1 — a gap this node NACKed on a leg carrying this stream:
+    /// how long its head is held, and until when the hold applies.
+    recover: Option<(Duration, Instant)>,
+    /// v45.1 §e.1 — audio keys released ahead of a held gap (at most the
+    /// buffered window); the newest of them, behind which a late audio copy
+    /// is `late`.
+    ahead: std::collections::BTreeSet<(u64, u64)>,
 }
 
 /// v45.1 — a leg (its link id) and its proof for one chunk (see
@@ -1500,6 +1515,31 @@ impl StreamWindow {
             released_at: VecDeque::new(),
             gap_ewma: REORDER_GAP_PRIOR,
             legs: HashMap::new(),
+            recover: None,
+            ahead: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// v45.1 §e.1 — slots in `from..to` already passed ahead (not missing).
+    fn ahead_in(&self, from: (u64, u64), to: (u64, u64)) -> u64 {
+        u64::try_from(self.ahead.range(from..to).count()).unwrap_or(u64::MAX)
+    }
+
+    /// v45.1 §e.1 — when a gap whose head was first seen at `first_seen`
+    /// is given up: a window after it, or later while a recovering hold
+    /// applies (never past the hold's end); and whether the hold set it.
+    fn due(&self, first_seen: Instant) -> (Instant, bool) {
+        let plain = first_seen + self.window();
+        match self.recover {
+            Some((hold, until)) => {
+                let held = (first_seen + hold).min(until);
+                if held > plain {
+                    (held, true)
+                } else {
+                    (plain, false)
+                }
+            }
+            None => (plain, false),
         }
     }
 
@@ -1643,6 +1683,17 @@ impl ReorderWindow {
         self.push_inner(frame, now, Some((leg, clean_since)))
     }
 
+    /// v45.1 §e.1 — this node NACKed a gap on a leg carrying `stream`: hold
+    /// the stream's next gap up to `hold` (never past
+    /// [`REORDER_WINDOW_MAX`]) instead of the window alone, and release the
+    /// audio buffered behind it at once. The hold lapses `hold` past the
+    /// window after `now`, repaired or not.
+    pub fn recovering(&mut self, stream: StreamId, hold: Duration, now: Instant) {
+        let w = self.streams.entry(stream).or_insert_with(StreamWindow::new);
+        let hold = hold.min(REORDER_WINDOW_MAX);
+        w.recover = Some((hold, now + hold + w.window()));
+    }
+
     fn push_inner(
         &mut self,
         frame: ReceivedFrame,
@@ -1659,6 +1710,21 @@ impl ReorderWindow {
         // chunk_seq is epoch-local (#846), so a first copy at `k > 0` waits a
         // window for 0..k (still on a slower leg), then skips past them.
         let next = *w.next.get_or_insert((key.0, 0));
+        // v45.1 §e.1 — a copy of audio already released ahead of a held gap
+        // is a duplicate; audio arriving behind it is late.
+        if w.ahead.contains(&key) {
+            self.counts.duplicates += 1;
+            return self.drain(stream, now);
+        }
+        if key > next
+            && frame.codec_id == crate::transport::realtime_av::CODEC_OPAQUE
+            && w.ahead.last().is_some_and(|a| key < *a)
+        {
+            // Its slot is passed like the audio ahead of it.
+            w.ahead.insert(key);
+            self.counts.late += 1;
+            return self.drain(stream, now);
+        }
         if key < next {
             match w.released_at.iter().find(|(k, _)| *k == key) {
                 Some((_, first)) => {
@@ -1689,6 +1755,11 @@ impl ReorderWindow {
             return out;
         };
         while let Some(next) = w.next {
+            // v45.1 §e.1 — a slot already released ahead (audio) is passed.
+            if w.ahead.remove(&next) {
+                w.next = Some((next.0, next.1 + 1));
+                continue;
+            }
             let Some((&head, &(first_seen, _))) = w.buf.iter().next() else {
                 break;
             };
@@ -1696,22 +1767,52 @@ impl ReorderWindow {
                 // v45.1 — never sent on any leg that carries the stream:
                 // nothing to wait for.
                 if w.started && w.gap_declined(next, head, now) {
-                    self.counts.declined += head.1 - next.1;
+                    self.counts.declined += head.1 - next.1 - w.ahead_in(next, head);
+                    w.ahead.retain(|k| *k >= head);
                     w.next = Some(head);
                     continue;
                 }
-                // The next chunk is missing: wait for it, up to the window.
-                if now.saturating_duration_since(first_seen) < w.window() {
+                // The next chunk is missing: wait for it, up to the window
+                // (or the recovering hold).
+                let (due, holding) = w.due(first_seen);
+                if now < due {
+                    if holding && w.started {
+                        // Audio is never resent: voice does not wait on a
+                        // video repair.
+                        let audio: Vec<(u64, u64)> = w
+                            .buf
+                            .iter()
+                            .filter(|(_, (_, f))| {
+                                f.codec_id == crate::transport::realtime_av::CODEC_OPAQUE
+                            })
+                            .map(|(k, _)| *k)
+                            .collect();
+                        for k in audio {
+                            if let Some((seen, f)) = w.buf.remove(&k) {
+                                w.released_at.push_back((k, seen));
+                                w.ahead.insert(k);
+                                self.counts.released += 1;
+                                self.counts.audio_ahead += 1;
+                                out.push(f);
+                            }
+                        }
+                    }
                     break;
                 }
                 let skipped = if head.0 == next.0 {
-                    head.1.saturating_sub(next.1)
+                    head.1
+                        .saturating_sub(next.1)
+                        .saturating_sub(w.ahead_in(next, head))
                 } else {
                     1
                 };
                 if w.started {
                     self.counts.skipped += skipped;
+                    if holding {
+                        self.counts.nack_gave_up += skipped;
+                    }
                 }
+                w.ahead.retain(|k| *k >= head);
                 w.next = Some(head);
                 continue;
             }
@@ -1746,7 +1847,7 @@ impl ReorderWindow {
             .values()
             .filter_map(|w| {
                 let (&head, &(first_seen, _)) = w.buf.iter().next()?;
-                (Some(head) != w.next).then(|| first_seen + w.window())
+                (Some(head) != w.next).then(|| w.due(first_seen).0)
             })
             .min()
     }
@@ -1941,6 +2042,9 @@ struct Heard {
     /// window ([`ReorderWindow::push_on`]).
     leg: [u8; 16],
     clean_since: Option<(u64, u64)>,
+    /// v45.1 §e.1 — this node NACKed a gap on `leg` right before this chunk:
+    /// how long the stream's next gap is held as recovering.
+    recover: Option<Duration>,
 }
 
 struct Shared {
@@ -2030,6 +2134,9 @@ struct Shared {
     handover_until: StdMutex<Option<Instant>>,
     /// v45.1 — the [`CallEvent::BudgetChanged`] debounce (§h C).
     budget_watch: StdMutex<BudgetWatch>,
+    /// v45.1 §e.1 — what this node keeps to answer its children's NACKs, and
+    /// its own NACK budget per inbound link.
+    nack: StdMutex<nack::NackBook<crate::transport::realtime_av::InnerSealed>>,
     /// v45 — each stream's receive view: bumped only when what this node is
     /// sent of THAT stream may change (its own request_layers for it, a C3
     /// Shed or Decision on it), so a layer it was not being sent for a while
@@ -2622,6 +2729,7 @@ impl Call {
             parent: std::sync::atomic::AtomicU8::new(opts.parent.code()),
             handover_until: StdMutex::new(None),
             budget_watch: StdMutex::new(BudgetWatch::default()),
+            nack: StdMutex::new(nack::NackBook::default()),
             layer_views: StdMutex::new(HashMap::new()),
             primary_ended: AtomicBool::new(false),
             shares: Mutex::new(BTreeMap::new()),
@@ -4194,6 +4302,7 @@ async fn send_own_chunk(
         .relay_inner_report(inner, &exclude)
         .await
         .map_err(|e| CallError::Plumbing(e.to_string()))?;
+    note_sent_for_nack(shared, publisher.dispatcher_mut(), inner, wire_len);
     note_leg_outcomes(shared, publisher.dispatcher_mut(), &report, wire_len);
     Shared::lock(&shared.alm).on_own_published_on(stream, wire_len, base_or_audio);
     shared.published.fetch_add(1, Ordering::Relaxed);
@@ -4917,6 +5026,7 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
         _ => (None, None),
     };
     let mut raised = None;
+    let mut nack_in = None;
     let (out, reply, timed, datagrams, binding_v2) = {
         let mut a = Shared::lock(&shared.alm);
         match decoded {
@@ -4949,10 +5059,9 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
                 raised = event;
                 (out, None, false, false, false)
             }
-            Ok(WireFrame::Nack(_)) => {
-                // Not advertised yet (`CAP_FRAGMENT_NACK` is not in this
-                // build's CAPS): no peer sends one. Counted, dropped.
+            Ok(WireFrame::Nack(n)) => {
                 a.label(crate::observability::AV_NACK_RECEIVED);
+                nack_in = Some(n);
                 (Vec::new(), None, false, false, false)
             }
             Err(e) => {
@@ -4963,6 +5072,9 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
     };
     if let Some(e) = raised {
         shared.emit(e);
+    }
+    if let Some(n) = nack_in {
+        answer_nack(shared, peer, n).await;
     }
     // The peer parses v2 bindings: it gets the ones that name the codec.
     if binding_v2 {
@@ -5125,6 +5237,10 @@ async fn pump(
         };
         guard.opened();
         gap.resolved();
+        // v45.1 §e.1 — counters this link's sender used that never reached
+        // this node, none of them dropped here for age (a resend of media
+        // this node itself let go stale would be stale too).
+        let missed = (opened_at > next_seq && stale_skipped == 0).then_some((next_seq, opened_at));
         // What the sender put on this link and never reached this node. The
         // counter is dense over what it sent: it advances past nothing its
         // layer policy filtered or its link refused, so this is loss within
@@ -5141,6 +5257,10 @@ async fn pump(
         next_seq = opened_at.wrapping_add(1);
         let signed = inner;
         let stream = signed.stream_id();
+        let recover = match missed {
+            Some((from, to)) => nack_gap(shared, peer, link_id, stream, from, to).await,
+            None => None,
+        };
         // The source check, before anything else is done with the chunk: it
         // must verify under the key bound to its (stream, epoch), so only the
         // stream's publisher can have made it.
@@ -5232,6 +5352,7 @@ async fn pump(
             at,
             leg: link_id,
             clean_since,
+            recover,
         };
         if shared.heard_tx.send(heard).await.is_err() {
             break;
@@ -5547,6 +5668,7 @@ async fn forward(
         .relay_inner_report(inner, &exclude)
         .await
     {
+        note_sent_for_nack(shared, publisher.dispatcher_mut(), inner, wire_len);
         note_leg_outcomes(shared, publisher.dispatcher_mut(), &report, wire_len);
         let sent = report
             .iter()
@@ -5555,6 +5677,215 @@ async fn forward(
         Shared::lock(&shared.alm).counts.forwarded += sent as u64;
         for _ in 0..sent {
             shared.count(crate::observability::AV_CALL_RELAYED);
+        }
+    }
+}
+
+// ─── v45.1 §e.1: fragment NACK ──────────────────────────────────────
+
+/// Whether a chunk is kept for resend: base-layer video only. Audio is past
+/// its play-out by the time a resend lands; an enhancement layer costs
+/// quality, not a freeze.
+fn resendable(codec_id: u8, layer: ChunkLayer) -> bool {
+    codec_id != crate::transport::realtime_av::CODEC_OPAQUE && layer == ChunkLayer::BASE
+}
+
+/// After a fan-out: keep a resendable chunk once and index the counter each
+/// NACK-capable child's link carried it at.
+fn note_sent_for_nack(
+    shared: &Arc<Shared>,
+    dispatcher: &mut crate::transport::realtime_av_dispatcher::AvDispatcher,
+    inner: &crate::transport::realtime_av::InnerSealed,
+    wire_len: u64,
+) {
+    use crate::transport::realtime_av_alm::controller::wire::CAP_FRAGMENT_NACK;
+    let counters = dispatcher.take_sent_counters();
+    if counters.is_empty() || !resendable(inner.codec_id(), inner.layer()) {
+        return;
+    }
+    let (now, capable): (u64, Vec<(String, u64)>) = {
+        let a = Shared::lock(&shared.alm);
+        (
+            a.now_ms(),
+            counters
+                .into_iter()
+                .filter(|(p, _)| a.has_cap(p, CAP_FRAGMENT_NACK))
+                .collect(),
+        )
+    };
+    if capable.is_empty() {
+        return;
+    }
+    let sent: Vec<(String, [u8; 16], u64)> = {
+        let legs = Shared::lock(&shared.out_legs);
+        capable
+            .into_iter()
+            .filter_map(|(p, c)| legs.get(&p).map(|l| (p, l.link_id, c)))
+            .collect()
+    };
+    let key = (inner.stream_id(), inner.epoch().0, inner.chunk_seq().0);
+    let len = inner.inner_ciphertext().len();
+    Shared::lock(&shared.nack).on_sent(now, key, Some((len, inner.clone())), wire_len, &sent);
+}
+
+/// The receive pump saw counters `from..to` of `peer`'s link `link_id` go
+/// missing just before a chunk of `stream`: NACK them (to a sender that
+/// answers NACKs, within this link's budget) and, as a relay, burn one
+/// counter on each capable child it forwards `stream` to. The hold the
+/// window gives the gap, when anything was asked.
+async fn nack_gap(
+    shared: &Arc<Shared>,
+    peer: &str,
+    link_id: [u8; 16],
+    stream: StreamId,
+    from: u64,
+    to: u64,
+) -> Option<Duration> {
+    use crate::transport::realtime_av_alm::controller::wire::{
+        encode_nack, Nack, CAP_FRAGMENT_NACK,
+    };
+    let (now, capable, children) = {
+        let a = Shared::lock(&shared.alm);
+        let children: Vec<String> = a
+            .relay_children(stream)
+            .into_iter()
+            .map(|(c, _)| c)
+            .filter(|c| c != peer && a.has_cap(c, CAP_FRAGMENT_NACK))
+            .collect();
+        (a.now_ms(), a.has_cap(peer, CAP_FRAGMENT_NACK), children)
+    };
+    if !capable {
+        return None;
+    }
+    let frames: Vec<Vec<u8>> = {
+        let mut book = Shared::lock(&shared.nack);
+        let room = book.ask_room(now, link_id);
+        let spans = nack::spans_for_gap(from, to, room);
+        let mut link = [0u8; 8];
+        link.copy_from_slice(&link_id[..8]);
+        spans
+            .into_iter()
+            .filter(|_| book.take_ask(now, link_id))
+            .map(|sp| {
+                encode_nack(&Nack {
+                    link,
+                    base: sp.base,
+                    mask: sp.mask,
+                })
+            })
+            .collect()
+    };
+    if frames.is_empty() {
+        shared.count(crate::observability::AV_NACK_RATE);
+        return None;
+    }
+    for f in frames {
+        if send_nack(shared, peer, &f).await {
+            shared.count(crate::observability::AV_NACK_SENT);
+        }
+    }
+    if !children.is_empty() {
+        let mut publisher = shared.publisher.lock().await;
+        let burned: Vec<(String, u64)> = children
+            .into_iter()
+            .filter_map(|c| publisher.dispatcher_mut().burn_counter(&c).map(|n| (c, n)))
+            .collect();
+        drop(publisher);
+        let legs: Vec<([u8; 16], u64)> = {
+            let out = Shared::lock(&shared.out_legs);
+            burned
+                .iter()
+                .filter_map(|(c, n)| out.get(c).map(|l| (l.link_id, *n)))
+                .collect()
+        };
+        let mut book = Shared::lock(&shared.nack);
+        for (l, n) in legs {
+            book.on_burned(now, l, n);
+            shared.count(crate::observability::AV_NACK_BURNED);
+        }
+    }
+    let rtt = leg_rtt_ms(shared, peer);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rtt_ms = rtt.max(0.0).round() as u64;
+    Some(Duration::from_millis(nack::recover_hold_ms(0, rtt_ms)))
+}
+
+/// One NACK frame to `peer`, once: on this node's own leg to it, else the
+/// reverse of its link. Never resent: a lost NACK is a lost resend, and the
+/// window's hold ends it.
+async fn send_nack(shared: &Arc<Shared>, peer: &str, frame: &[u8]) -> bool {
+    let sent = shared
+        .publisher
+        .lock()
+        .await
+        .dispatcher_mut()
+        .send_control_to(&peer.to_owned(), frame)
+        .await;
+    if let Some(LegSend::Sent) = sent {
+        return true;
+    }
+    let sender = Shared::lock(&shared.in_senders).get(peer).cloned();
+    match sender {
+        Some(s) => crate::transport::realtime_av_dispatcher::AvLinkSender::send(s.as_ref(), frame)
+            .await
+            .is_ok(),
+        None => false,
+    }
+}
+
+/// A NACK from `peer`: answered only for the link this node sends `peer`
+/// media on, from what it sent there, within `peer`'s resend allowance. A
+/// NACK naming any other link is dropped with no answer of any kind.
+async fn answer_nack(
+    shared: &Arc<Shared>,
+    peer: &str,
+    n: crate::transport::realtime_av_alm::controller::wire::Nack,
+) {
+    use crate::observability as o;
+    let link = Shared::lock(&shared.out_legs)
+        .get(peer)
+        .map(|l| l.link_id)
+        .filter(|l| l[..8] == n.link);
+    let Some(link) = link else {
+        shared.count(o::AV_NACK_REFUSED_NOT_CHILD);
+        return;
+    };
+    let now = Shared::lock(&shared.alm).now_ms();
+    let span = nack::NackSpan {
+        base: n.base,
+        mask: n.mask,
+    };
+    let mut resend = Vec::new();
+    {
+        let mut book = Shared::lock(&shared.nack);
+        for c in span.counters() {
+            match book.answer(now, link, c) {
+                (nack::Answer::Resend(_), Some((unit, len))) => {
+                    let wire = u64::try_from(len + AV_CHUNK_WIRE_OVERHEAD).unwrap_or(u64::MAX);
+                    if book.spend(peer, wire) {
+                        resend.push(unit);
+                    } else {
+                        shared.count(o::AV_NACK_REFUSED_RATE);
+                    }
+                }
+                (nack::Answer::Placeholder, _) => shared.count(o::AV_NACK_PLACEHOLDER),
+                (nack::Answer::Expired, _) => shared.count(o::AV_NACK_EXPIRED),
+                _ => shared.count(o::AV_NACK_UNAVAILABLE),
+            }
+        }
+    }
+    if resend.is_empty() {
+        return;
+    }
+    let mut publisher = shared.publisher.lock().await;
+    for unit in resend {
+        match publisher
+            .dispatcher_mut()
+            .resend_to(&peer.to_owned(), &unit)
+            .await
+        {
+            Some(Ok(_)) => shared.count(o::AV_NACK_RESENT),
+            _ => shared.count(o::AV_NACK_UNAVAILABLE),
         }
     }
 }
@@ -5623,6 +5954,14 @@ fn note_newest_frame_seq(shared: &Shared, f: &ReceivedFrame, framing: u8) {
     }
 }
 
+/// One heard chunk into the window: a recovering hold first, then the chunk.
+fn take_heard(window: &mut ReorderWindow, h: Heard) -> Vec<ReceivedFrame> {
+    if let Some(hold) = h.recover {
+        window.recovering(h.frame.stream, hold, h.at);
+    }
+    window.push_on(h.frame, h.at, h.leg, h.clean_since)
+}
+
 async fn reorder_loop(
     shared: Arc<Shared>,
     mut heard: mpsc::Receiver<Heard>,
@@ -5649,7 +5988,7 @@ async fn reorder_loop(
             Some(deadline) => {
                 tokio::select! {
                     h = heard.recv() => match h {
-                        Some(h) => window.push_on(h.frame, h.at, h.leg, h.clean_since),
+                        Some(h) => take_heard(&mut window, h),
                         None => return,
                     },
                     () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
@@ -5658,7 +5997,7 @@ async fn reorder_loop(
                 }
             }
             None => match heard.recv().await {
-                Some(h) => window.push_on(h.frame, h.at, h.leg, h.clean_since),
+                Some(h) => take_heard(&mut window, h),
                 None => return,
             },
         };
@@ -5696,14 +6035,17 @@ async fn reorder_loop(
             whole.extend(out.frame);
         }
         let declined_new;
+        let gave_up_new;
         {
             let mut c = counts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let before = c.frames_dropped;
             let declined_before = c.declined;
+            let gave_up_before = c.nack_gave_up;
             *c = window.counts();
             declined_new = c.declined.saturating_sub(declined_before);
+            gave_up_new = c.nack_gave_up.saturating_sub(gave_up_before);
             c.frames_dropped = before + dropped;
             c.frames_open = u64::try_from(frames_of.open()).unwrap_or(u64::MAX);
             drop(c);
@@ -5711,6 +6053,9 @@ async fn reorder_loop(
         }
         for _ in 0..declined_new {
             shared.count(crate::observability::AV_REORDER_DECLINED);
+        }
+        for _ in 0..gave_up_new {
+            shared.count(crate::observability::AV_NACK_GAVE_UP);
         }
         // Never waits on a reader (§h E): one that fell behind lags and is
         // told; with no reader at all the frame is simply not kept.

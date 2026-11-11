@@ -1429,3 +1429,104 @@ fn ids_have_one_spelling() {
         assert!(CallId::from_str(&bad).is_err(), "{bad}");
     }
 }
+
+fn video_frame(stream: StreamId, epoch: u64, seq: u64) -> ReceivedFrame {
+    ReceivedFrame {
+        codec_id: crate::transport::realtime_av::CODEC_TEMPORAL_LAYERED,
+        ..frame(stream, epoch, seq)
+    }
+}
+
+/// 45.1 design §e.1: a gap this node NACKed is held up to the recovering
+/// hold (here 300 ms, past the 100 ms window), the audio buffered behind it
+/// goes out at once, and the resend that lands inside the hold is released
+/// in order with the video behind it: nothing skipped, nothing given up.
+#[test]
+fn a_recovering_gap_holds_video_and_lets_audio_through() {
+    let mut w = ReorderWindow::new();
+    let t = Instant::now();
+    assert_eq!(keys(&w.push(video_frame(S1, 1, 0), t)), vec![(1, 0)]);
+    w.recovering(S1, Duration::from_millis(300), t);
+    assert!(w.push(video_frame(S1, 1, 2), t).is_empty(), "video waits");
+    assert_eq!(
+        keys(&w.push(frame(S1, 1, 3), t)),
+        vec![(1, 3)],
+        "audio is not held behind a video repair"
+    );
+    assert_eq!(
+        w.next_deadline(),
+        Some(t + Duration::from_millis(300)),
+        "held for the hold, not the window"
+    );
+    assert!(w.tick(t + Duration::from_millis(299)).is_empty());
+    // The resend lands inside the hold.
+    let at = t + Duration::from_millis(150);
+    assert_eq!(
+        keys(&w.push(video_frame(S1, 1, 1), at)),
+        vec![(1, 1), (1, 2)],
+        "repaired, in order; the audio slot already out is passed"
+    );
+    assert_eq!(keys(&w.push(video_frame(S1, 1, 4), at)), vec![(1, 4)]);
+    // A second copy of the audio sent ahead is a duplicate, not a release.
+    assert!(w.push(frame(S1, 1, 3), at).is_empty());
+    let c = w.counts();
+    assert_eq!(
+        (
+            c.released,
+            c.skipped,
+            c.nack_gave_up,
+            c.audio_ahead,
+            c.duplicates
+        ),
+        (5, 0, 0, 1, 1)
+    );
+}
+
+/// Mutation: no resend comes. The gap is given up at the hold's end
+/// (skipped, and counted given up); a gap with no hold set waits only the
+/// window; a hold is never longer than the window's maximum.
+#[test]
+fn an_unrepaired_recovering_gap_is_given_up_at_the_hold() {
+    let mut w = ReorderWindow::new();
+    let t = Instant::now();
+    assert_eq!(keys(&w.push(video_frame(S1, 1, 0), t)), vec![(1, 0)]);
+    w.recovering(S1, Duration::from_millis(300), t);
+    assert!(w.push(video_frame(S1, 1, 2), t).is_empty());
+    assert!(w.tick(t + Duration::from_millis(299)).is_empty());
+    assert_eq!(keys(&w.tick(t + Duration::from_millis(300))), vec![(1, 2)]);
+    assert_eq!((w.counts().skipped, w.counts().nack_gave_up), (1, 1));
+
+    let mut w = ReorderWindow::new();
+    assert_eq!(keys(&w.push(video_frame(S2, 1, 0), t)), vec![(1, 0)]);
+    assert!(w.push(video_frame(S2, 1, 2), t).is_empty());
+    assert_eq!(w.next_deadline(), Some(t + REORDER_GAP_PRIOR * 2));
+
+    let mut w = ReorderWindow::new();
+    assert_eq!(keys(&w.push(video_frame(S1, 1, 0), t)), vec![(1, 0)]);
+    w.recovering(S1, Duration::from_secs(5), t);
+    assert!(w.push(video_frame(S1, 1, 2), t).is_empty());
+    assert_eq!(w.next_deadline(), Some(t + REORDER_WINDOW_MAX), "capped");
+}
+
+/// An audio chunk that arrives behind audio already sent ahead of a held
+/// gap is late: voice is never handed out of order.
+#[test]
+fn audio_behind_audio_sent_ahead_is_late() {
+    let mut w = ReorderWindow::new();
+    let t = Instant::now();
+    assert_eq!(keys(&w.push(video_frame(S1, 1, 0), t)), vec![(1, 0)]);
+    w.recovering(S1, Duration::from_millis(300), t);
+    assert_eq!(keys(&w.push(video_frame(S1, 1, 1), t)), vec![(1, 1)]);
+    assert!(w.push(video_frame(S1, 1, 3), t).is_empty());
+    assert_eq!(keys(&w.push(frame(S1, 1, 5), t)), vec![(1, 5)]);
+    assert!(w.push(frame(S1, 1, 4), t).is_empty(), "behind 5: late");
+    assert_eq!(w.counts().late, 1);
+    assert_eq!(
+        keys(&w.tick(t + Duration::from_millis(300))),
+        vec![(1, 3)],
+        "the video gap at 2 is given up; 5 was already out"
+    );
+    // The slots of 4 (late) and 5 (ahead) are passed, never counted missing.
+    assert_eq!(keys(&w.push(video_frame(S1, 1, 6), t)), vec![(1, 6)]);
+    assert_eq!(w.counts().skipped, 1);
+}

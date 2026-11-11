@@ -129,8 +129,12 @@ pub const CAP_FRAGMENT_NACK: u32 = 1 << 8;
 
 /// What this build advertises (relay added per call; `CAP_LAYER_REQUEST`
 /// only behind the host's lever).
-pub const CAPS_THIS_BUILD: u32 =
-    CAP_C3_V1 | CAP_TIMED_FRAMES | CAP_LINK_DATAGRAMS | CAP_BINDING_V2 | CAP_KEYFRAME_REQUEST;
+pub const CAPS_THIS_BUILD: u32 = CAP_C3_V1
+    | CAP_TIMED_FRAMES
+    | CAP_LINK_DATAGRAMS
+    | CAP_BINDING_V2
+    | CAP_KEYFRAME_REQUEST
+    | CAP_FRAGMENT_NACK;
 
 const KIND_CAPS: u8 = 0x01;
 const KIND_SUBSCRIBE: u8 = 0x02;

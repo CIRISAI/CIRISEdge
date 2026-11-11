@@ -373,6 +373,11 @@ impl AlmState {
         encode_caps(self.caps_bits() & !off)
     }
 
+    /// v45.1 — whether `peer`'s `CAPS` carry `bit`.
+    pub(super) fn has_cap(&self, peer: &str, bit: u32) -> bool {
+        self.caps.get(peer).is_some_and(|c| c & bit != 0)
+    }
+
     /// Whether `peer` said it speaks C3.
     pub(super) fn speaks_c3(&self, peer: &str) -> bool {
         self.caps.get(peer).is_some_and(|c| c & CAP_C3_V1 != 0)

@@ -513,7 +513,16 @@ struct OutboundState {
     /// [`MEDIA_IDLE`] restarts at the Channel's floor window (see
     /// [`MEDIA_RAMP`]).
     last_media: Option<std::time::Instant>,
+    /// v45.1 §e.1 — counters burned on this leg since its last sent chunk
+    /// ([`AvDispatcher::burn_counter`]); held under [`MAX_BURNS`] so the
+    /// receiver's open loop ([`HOP_COUNTER_RESYNC_SLACK`]) always finds the
+    /// next frame.
+    burns: u64,
 }
+
+/// v45.1 §e.1 — the most counters burned on one leg between two chunks sent
+/// on it: half the receiver's resync slack.
+pub const MAX_BURNS: u64 = HOP_COUNTER_RESYNC_SLACK / 2;
 
 /// ALM C5 — a leg with no media for this long counts as idle.
 pub const MEDIA_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -577,6 +586,9 @@ pub struct AvDispatcher {
     /// CIRISEdge#866 — where each retired `(transit key, link_id)` pair's
     /// counter stopped; a re-admission resumes it, never restarts it.
     link_seqs: crate::transport::realtime_av::LinkSeqLedger,
+    /// v45.1 §e.1 — the counter each leg the last fan-out sent on used
+    /// ([`Self::take_sent_counters`]).
+    sent_counters: Vec<(PeerKeyId, u64)>,
 }
 
 impl AvDispatcher {
@@ -637,6 +649,7 @@ impl AvDispatcher {
                     policy: ReceiverLayerPolicy::UNCAPPED,
                     settle_until: None,
                     last_media: None,
+                    burns: 0,
                 },
             );
         }
@@ -648,6 +661,7 @@ impl AvDispatcher {
             subscribers,
             inbound_links: config.inbound_links,
             link_seqs: crate::transport::realtime_av::LinkSeqLedger::default(),
+            sent_counters: Vec::new(),
         })
     }
 
@@ -928,6 +942,7 @@ impl AvDispatcher {
         // HashMap order. A subscriber whose link is GONE is pruned.
         let mut report: Vec<(PeerKeyId, LegSend)> = Vec::with_capacity(self.subscribers.len());
         let mut gone: Vec<PeerKeyId> = Vec::new();
+        self.sent_counters.clear();
         for (subscriber, state) in &mut self.subscribers {
             if except.contains(subscriber) {
                 continue;
@@ -976,7 +991,9 @@ impl AvDispatcher {
             }
             let leg = match sent {
                 Ok(()) => {
+                    self.sent_counters.push((subscriber.clone(), link_seq));
                     state.next_link_seq = state.next_link_seq.wrapping_add(1);
+                    state.burns = 0;
                     LegSend::Sent
                 }
                 Err(AvDispatcherError::LinkGone(why)) => {
@@ -1002,6 +1019,66 @@ impl AvDispatcher {
             self.subscribers.remove(subscriber);
         }
         Ok(report)
+    }
+
+    /// v45.1 §e.1 — the counter each leg the last fan-out
+    /// ([`Self::publish_inner_report`], [`Self::relay_inner_report`]) sent
+    /// its chunk on, taken.
+    pub fn take_sent_counters(&mut self) -> Vec<(PeerKeyId, u64)> {
+        std::mem::take(&mut self.sent_counters)
+    }
+
+    /// v45.1 §e.1 — resend `inner` to `subscriber` alone, sealed at a NEW
+    /// counter on its leg (an outer nonce is never reused), so the receiver's
+    /// counter stays dense and the resend is an ordinary chunk to it. The
+    /// counter it took, or why not; `None` when `subscriber` has no leg. The
+    /// leg's layer policy is not applied: only a chunk it was already sent is
+    /// ever resent.
+    ///
+    /// # Errors
+    /// As one leg of [`Self::publish_inner_report`].
+    pub async fn resend_to(
+        &mut self,
+        subscriber: &PeerKeyId,
+        inner: &InnerSealed,
+    ) -> Option<Result<u64, AvDispatcherError>> {
+        let state = self.subscribers.get_mut(subscriber)?;
+        let link_seq = state.next_link_seq;
+        let sealed = match seal_av_outer(inner, &state.transit_key, &state.link_id, link_seq) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(AvDispatcherError::ForwardFailed(e.to_string()))),
+        };
+        Some(match state.sender.send_media(&sealed.to_bytes()).await {
+            Ok(()) => {
+                state.next_link_seq = state.next_link_seq.wrapping_add(1);
+                state.burns = 0;
+                Ok(link_seq)
+            }
+            Err(AvDispatcherError::LinkGone(why)) => {
+                self.subscribers.remove(subscriber);
+                Err(AvDispatcherError::LinkGone(why))
+            }
+            Err(e @ (AvDispatcherError::Congested | AvDispatcherError::ChunkTooLarge(_))) => Err(e),
+            Err(e) => {
+                state.next_link_seq = state.next_link_seq.wrapping_add(1);
+                Err(e)
+            }
+        })
+    }
+
+    /// v45.1 §e.1 — burn one counter on `subscriber`'s leg (advance it,
+    /// sending nothing): the receiver then sees a one-counter gap, holds its
+    /// window as recovering, and NACKs it. The counter burned, or `None` when
+    /// there is no leg or [`MAX_BURNS`] are already outstanding on it.
+    pub fn burn_counter(&mut self, subscriber: &PeerKeyId) -> Option<u64> {
+        let state = self.subscribers.get_mut(subscriber)?;
+        if state.burns >= MAX_BURNS {
+            return None;
+        }
+        let c = state.next_link_seq;
+        state.next_link_seq = state.next_link_seq.wrapping_add(1);
+        state.burns += 1;
+        Some(c)
     }
 
     /// Subscriber-side receive loop. Spawns an async task per inbound
@@ -1150,6 +1227,7 @@ impl AvDispatcher {
                 policy: ReceiverLayerPolicy::UNCAPPED,
                 settle_until: None,
                 last_media: None,
+                burns: 0,
             },
         );
         Ok(())
