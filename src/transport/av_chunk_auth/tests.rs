@@ -1484,3 +1484,111 @@ fn binding_v3_layout_and_refusals() {
     t.push(0);
     assert!(StreamKeyBinding::from_bytes(&t).is_err());
 }
+
+fn video_chunk(key: &ChunkSigner, stream: StreamId, seq: u64) -> InnerSealed {
+    let inner = seal_av_inner(
+        b"\x00\x00\x00\x01\x00\x00\x00\x00frame",
+        &dek(),
+        stream,
+        Epoch(3),
+        ChunkSeq(seq),
+        0x04,
+        ChunkLayer::BASE,
+    )
+    .unwrap();
+    key.sign(&inner).expect("sign")
+}
+
+/// v45.1 (frame-auth §5.1, §9) — the in-epoch upgrade at the verifier.
+/// Chunk 39 under `key0` per chunk verifies; from `first_seq` 40 the epoch
+/// is `key1`'s: a `key0` chunk at 40 is refused, a `key1` audio chunk
+/// verifies, a `key1` video chunk in the manifest mode is refused until the
+/// manifest path is wired (nothing unverified passes). The v2 binding
+/// replayed after it changes nothing; a second v3 with other bytes, a
+/// `prev_key` other than the key held, and a `first_seq` at or below a chunk
+/// already verified are `av_binding_upgrade_conflict`.
+#[test]
+fn the_in_epoch_upgrade_splits_the_epoch_at_first_seq() {
+    let auth = ChunkAuth::new(ROOM);
+    let n = [31u8; 32];
+    let stream = call_stream_id(ROOM, A, &n);
+    let key0 = ChunkSigner::from_seed(stream, Epoch(3), [0x0c; 32]);
+    let key1 = ChunkSigner::from_seed(stream, Epoch(3), [0x0d; 32]);
+    let v2 = binding_for(stream, n, key0.public(), None);
+    auth.install(&v2, Arc::new(v2.to_bytes())).expect("v2");
+    for seq in 0..=10 {
+        assert!(auth.check(&video_chunk(&key0, stream, seq)).is_ok());
+    }
+    let mut up = binding_for(stream, n, key1.public(), None);
+    up.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((10, key0.public())),
+    });
+    assert_eq!(
+        auth.install(&up, Arc::new(up.to_bytes())),
+        Err(BindingError::UpgradeConflict(
+            "first_seq at or below a chunk verified under prev_key"
+        )),
+        "10 was already verified under key0"
+    );
+    let mut wrong = up.clone();
+    wrong.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((40, [0x77; 32])),
+    });
+    assert_eq!(
+        auth.install(&wrong, Arc::new(wrong.to_bytes()))
+            .unwrap_err()
+            .refusal()
+            .as_str(),
+        "av_binding_upgrade_conflict"
+    );
+    up.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((40, key0.public())),
+    });
+    auth.install(&up, Arc::new(up.to_bytes()))
+        .expect("the upgrade");
+    assert!(
+        auth.check(&video_chunk(&key0, stream, 39)).is_ok(),
+        "below F: key0"
+    );
+    assert_eq!(
+        auth.check(&video_chunk(&key0, stream, 40)).unwrap_err(),
+        ChunkAuthError::ModeMismatch,
+        "from F: the manifest mode"
+    );
+    assert!(
+        auth.check(&key1.sign(&seal(stream, 3, 41, b"opus")).unwrap())
+            .is_ok(),
+        "audio keeps the per-chunk trailer, under key1"
+    );
+    assert_eq!(
+        auth.check(&key0.sign(&seal(stream, 3, 42, b"opus")).unwrap())
+            .unwrap_err(),
+        ChunkAuthError::TrailerInvalid,
+        "key0 signs nothing from F on"
+    );
+    // The v2 binding replayed: Known, nothing moves.
+    auth.install(&v2, Arc::new(v2.to_bytes())).expect("known");
+    assert!(auth
+        .check(&key1.sign(&seal(stream, 3, 43, b"opus")).unwrap())
+        .is_ok());
+    // A second v3 with other bytes.
+    let mut other = up.clone();
+    other.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((50, key0.public())),
+    });
+    assert_eq!(
+        auth.install(&other, Arc::new(other.to_bytes())),
+        Err(BindingError::UpgradeConflict("a second v3 binding"))
+    );
+    // The same v3 again: nothing.
+    auth.install(&up, Arc::new(up.to_bytes()))
+        .expect("same bytes");
+    assert_eq!(
+        AvAuthRefusal::ChunkModeMismatch.as_str(),
+        "av_chunk_mode_mismatch"
+    );
+}

@@ -592,11 +592,19 @@ pub enum AvAuthRefusal {
     ChunkClassUndecodable,
     /// A chunk whose `chunk_seq` is past its stream's signed `final_seq`.
     ChunkPastEnd,
+    /// v45.1 — a second v3 binding for one `(stream, epoch)` with other
+    /// bytes, or an upgrade whose `prev_key` is not the key held or whose
+    /// `first_seq` is at or below a chunk already verified under it.
+    BindingUpgradeConflict,
+    /// v45.1 — a video chunk in a manifest epoch whose kind byte is not a
+    /// manifest kind (and, until the manifest receive path is wired, every
+    /// video chunk of a manifest epoch: nothing unverified passes).
+    ChunkModeMismatch,
 }
 
 impl AvAuthRefusal {
     /// Every token, in declaration order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::BindingPartMalformed,
         Self::BindingMalformed,
         Self::BindingOtherRoom,
@@ -612,6 +620,8 @@ impl AvAuthRefusal {
         Self::ChunkClassUnlisted,
         Self::ChunkClassUndecodable,
         Self::ChunkPastEnd,
+        Self::BindingUpgradeConflict,
+        Self::ChunkModeMismatch,
     ];
 
     /// The token's stable spelling.
@@ -633,6 +643,8 @@ impl AvAuthRefusal {
             Self::ChunkClassUnlisted => "av_chunk_class_unlisted",
             Self::ChunkClassUndecodable => "av_chunk_class_undecodable",
             Self::ChunkPastEnd => "av_chunk_past_end",
+            Self::BindingUpgradeConflict => "av_binding_upgrade_conflict",
+            Self::ChunkModeMismatch => "av_chunk_mode_mismatch",
         }
     }
 }
@@ -854,6 +866,9 @@ pub enum BindingError {
     /// end is final.
     #[error("the stream ended (a signed end was verified); a return is a new stream")]
     StreamEnded,
+    /// v45.1 — see [`AvAuthRefusal::BindingUpgradeConflict`].
+    #[error("a v3 binding conflicts with the one held for its epoch: {0}")]
+    UpgradeConflict(&'static str),
     #[error("the stream is bound to codecs {held}, not {got}")]
     CodecChanged {
         /// The codec map the stream is bound to.
@@ -876,6 +891,7 @@ impl BindingError {
             Self::Stale(_) => AvAuthRefusal::BindingStaleEpoch,
             Self::CodecChanged { .. } => AvAuthRefusal::BindingCodecChanged,
             Self::StreamEnded => AvAuthRefusal::BindingStreamEnded,
+            Self::UpgradeConflict(_) => AvAuthRefusal::BindingUpgradeConflict,
         }
     }
 }
@@ -1474,6 +1490,26 @@ pub struct Bound {
     /// v45 — the epoch's framing, from its v2 binding ([`FRAMING_NONE`]
     /// while only a v1 one came).
     pub framing: u8,
+    /// v45.1 — the epoch's v3 binding, once one came: at most one per
+    /// `(stream, epoch)`, and after it a v1 or v2 encoding changes nothing.
+    pub wire_v3: Option<Arc<Vec<u8>>>,
+    /// v45.1 — the source-auth mode of chunks under [`Self::key`]
+    /// ([`AUTH_PER_CHUNK`] until a v3 binding says otherwise).
+    pub auth: u8,
+    /// v45.1 — an in-epoch upgrade: chunks below `first_seq` verify under
+    /// `prev_key` per chunk, with `prev_framing`.
+    pub upgrade: Option<Upgrade>,
+}
+
+/// v45.1 — where an in-epoch upgrade splits its epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Upgrade {
+    /// The first `chunk_seq` under the new key.
+    pub first_seq: u64,
+    /// The epoch's earlier key, for chunks below it.
+    pub prev_key: [u8; 32],
+    /// The earlier binding's framing, for chunks below it.
+    pub prev_framing: u8,
 }
 
 /// Why a chunk was refused.
@@ -1498,6 +1534,10 @@ pub enum ChunkAuthError {
     /// The chunk's `chunk_seq` is past its stream's signed `final_seq`.
     #[error("the chunk is past its stream's signed end")]
     PastEnd,
+    /// v45.1 — a video chunk of a manifest epoch not in manifest form (and,
+    /// until the manifest receive path is wired, any video chunk there).
+    #[error("the chunk's form is not its epoch's source-auth mode")]
+    ModeMismatch,
 }
 
 impl ChunkAuthError {
@@ -1511,13 +1551,17 @@ impl ChunkAuthError {
             Self::ClassUnlisted => AvAuthRefusal::ChunkClassUnlisted,
             Self::ClassUndecodable => AvAuthRefusal::ChunkClassUndecodable,
             Self::PastEnd => AvAuthRefusal::ChunkPastEnd,
+            Self::ModeMismatch => AvAuthRefusal::ChunkModeMismatch,
         }
     }
 
     /// Missing or invalid trailer: not the publisher's chunk.
     #[must_use]
     pub const fn is_forged(self) -> bool {
-        matches!(self, Self::TrailerMissing | Self::TrailerInvalid)
+        matches!(
+            self,
+            Self::TrailerMissing | Self::TrailerInvalid | Self::ModeMismatch
+        )
     }
 }
 
@@ -1736,6 +1780,57 @@ impl ChunkAuth {
             }
         }
         let publisher: Arc<str> = Arc::from(binding.publisher.as_str());
+        // v45.1 — at most one v3 binding per (stream, epoch); after it, a v1
+        // or v2 encoding changes nothing (frame-auth §5.1, §9 rule 3).
+        if let Some(b) = held.bound.get(&(stream, epoch)) {
+            if let Some(v3) = &b.wire_v3 {
+                if binding.v3.is_some() && **v3 != *wire {
+                    return Err(BindingError::UpgradeConflict("a second v3 binding"));
+                }
+                return Ok(());
+            }
+        }
+        if let Some(m) = binding.v3 {
+            let prev = held.bound.get(&(stream, epoch)).cloned();
+            let upgrade = match m.upgrade {
+                None => None,
+                Some((first_seq, prev_key)) => {
+                    if prev.as_ref().is_some_and(|b| b.key != prev_key) {
+                        return Err(BindingError::UpgradeConflict(
+                            "prev_key is not the key held",
+                        ));
+                    }
+                    if held
+                        .highest
+                        .get(&(stream, epoch))
+                        .is_some_and(|h| first_seq <= *h)
+                    {
+                        return Err(BindingError::UpgradeConflict(
+                            "first_seq at or below a chunk verified under prev_key",
+                        ));
+                    }
+                    Some(Upgrade {
+                        first_seq,
+                        prev_key,
+                        prev_framing: prev.as_ref().map_or(FRAMING_NONE, |b| b.framing),
+                    })
+                }
+            };
+            held.bound.insert(
+                (stream, epoch),
+                Bound {
+                    publisher: Arc::clone(&publisher),
+                    key: binding.chunk_key,
+                    wire: prev.as_ref().and_then(|b| b.wire.clone()),
+                    wire_v2: prev.as_ref().and_then(|b| b.wire_v2.clone()),
+                    framing: binding.framing,
+                    wire_v3: Some(wire),
+                    auth: m.auth,
+                    upgrade,
+                },
+            );
+            return Ok(());
+        }
         let v2 = binding.version() == BINDING_VERSION_V2;
         // The v1 and v2 encodings of one (stream, epoch) bind the same key:
         // keep both, to forward each to the peers that take it.
@@ -1757,6 +1852,9 @@ impl ChunkAuth {
                 wire: wire_v1,
                 wire_v2,
                 framing,
+                wire_v3: None,
+                auth: AUTH_PER_CHUNK,
+                upgrade: None,
             },
         );
         // The two newest epochs of the stream.
@@ -1948,6 +2046,21 @@ impl ChunkAuth {
             self.unbound.fetch_add(1, Ordering::Relaxed);
             return Err(ChunkAuthError::Unbound);
         };
+        // v45.1 — an upgraded epoch: below its first_seq, the earlier key
+        // per chunk; from it, the v3 binding's key and mode.
+        let seq = inner.chunk_seq().0;
+        let (key, auth) = match bound.upgrade {
+            Some(u) if seq < u.first_seq => (u.prev_key, AUTH_PER_CHUNK),
+            _ => (bound.key, bound.auth),
+        };
+        // Audio carries the per-chunk trailer in every mode. Video in a
+        // manifest epoch takes the manifest path, not wired yet: refused, so
+        // nothing unverified passes.
+        if auth == AUTH_MANIFEST && inner.codec_id() != crate::transport::realtime_av::CODEC_OPAQUE
+        {
+            self.forged.fetch_add(1, Ordering::Relaxed);
+            return Err(ChunkAuthError::ModeMismatch);
+        }
         let ct = inner.inner_ciphertext();
         let Some(split) = ct.len().checked_sub(CHUNK_TRAILER_LEN) else {
             self.forged.fetch_add(1, Ordering::Relaxed);
@@ -1959,7 +2072,7 @@ impl ChunkAuth {
         tsb.copy_from_slice(ts);
         let source_ms = u64::from_be_bytes(tsb);
         let ok = Ed25519Verifier::new()
-            .verify_strict(&bound.key, &chunk_sig_message(inner, aead, source_ms), sig)
+            .verify_strict(&key, &chunk_sig_message(inner, aead, source_ms), sig)
             .unwrap_or(false);
         if !ok {
             self.forged.fetch_add(1, Ordering::Relaxed);
