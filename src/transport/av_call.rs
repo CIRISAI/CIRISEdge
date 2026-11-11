@@ -1685,6 +1685,17 @@ impl ReorderWindow {
         self.push_inner(frame, now, Some((leg, clean_since)))
     }
 
+    /// v45.1 (frame-auth §6.1) — the slot `key` of `stream` carries nothing
+    /// to hand out (a verified continuation): passed like a released one.
+    pub fn pass(&mut self, stream: StreamId, key: (u64, u64), now: Instant) -> Vec<ReceivedFrame> {
+        let w = self.streams.entry(stream).or_insert_with(StreamWindow::new);
+        let next = *w.next.get_or_insert((key.0, 0));
+        if key >= next {
+            w.ahead.insert(key);
+        }
+        self.drain(stream, now)
+    }
+
     /// v45.1 §e.1 — this node NACKed a gap on a leg carrying `stream`: hold
     /// the stream's next gap up to `hold` (never past
     /// [`REORDER_WINDOW_MAX`]) instead of the window alone, and release the
@@ -2047,6 +2058,9 @@ struct Heard {
     /// v45.1 §e.1 — this node NACKed a gap on `leg` right before this chunk:
     /// how long the stream's next gap is held as recovering.
     recover: Option<Duration>,
+    /// v45.1 (frame-auth §6.1) — a verified continuation: the window passes
+    /// its slot, nothing is handed out.
+    noop: bool,
 }
 
 struct Shared {
@@ -5379,6 +5393,49 @@ async fn pump(
         // stream's publisher can have made it.
         let (publisher, inner, source_ms) = match shared.auth.check_timed(&signed) {
             Ok(checked) => checked,
+            // v45.1 (frame-auth §6.1) — a verified continuation is forwarded
+            // and never handed out: the window passes its slot. A verified
+            // stripped head is neither (call-path's standby rule decides).
+            Err(e) if e.is_benign() => {
+                if e == crate::transport::av_chunk_auth::ChunkAuthError::Continuation {
+                    let publisher = shared
+                        .auth
+                        .bound(stream, signed.epoch())
+                        .map(|b| b.publisher.to_string())
+                        .unwrap_or_default();
+                    let job = ForwardJob {
+                        stream,
+                        link_stream: own_stream,
+                        publisher,
+                        base_or_audio: is_base_or_audio(signed.codec_id(), signed.layer()),
+                    };
+                    forward(shared, &signed, peer, &job).await;
+                    let key = (signed.epoch().0, signed.chunk_seq().0);
+                    proofs.insert(stream, (key, link_losses));
+                    let pass = Heard {
+                        frame: ReceivedFrame {
+                            publisher: job.publisher.clone(),
+                            stream,
+                            epoch: signed.epoch(),
+                            chunk_seq: signed.chunk_seq(),
+                            codec_id: signed.codec_id(),
+                            layer: signed.layer(),
+                            bytes: Vec::new(),
+                            frame_seq: None,
+                            source_ts_ms: 0,
+                        },
+                        at,
+                        leg: link_id,
+                        clean_since: None,
+                        recover,
+                        noop: true,
+                    };
+                    if shared.heard_tx.send(pass).await.is_err() {
+                        break;
+                    }
+                }
+                continue;
+            }
             Err(e) => {
                 let refusal = e.refusal();
                 shared.count(if e.is_forged() {
@@ -5474,6 +5531,7 @@ async fn pump(
             leg: link_id,
             clean_since,
             recover,
+            noop: false,
         };
         if shared.heard_tx.send(heard).await.is_err() {
             break;
@@ -6269,6 +6327,9 @@ fn note_newest_frame_seq(shared: &Shared, f: &ReceivedFrame, framing: u8) {
 fn take_heard(window: &mut ReorderWindow, h: Heard) -> Vec<ReceivedFrame> {
     if let Some(hold) = h.recover {
         window.recovering(h.frame.stream, hold, h.at);
+    }
+    if h.noop {
+        return window.pass(h.frame.stream, (h.frame.epoch.0, h.frame.chunk_seq.0), h.at);
     }
     window.push_on(h.frame, h.at, h.leg, h.clean_since)
 }
