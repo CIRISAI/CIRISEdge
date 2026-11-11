@@ -1631,13 +1631,16 @@ async fn framed_video_arrives_whole_and_audio_unmarked() {
 const LOADED_RECEIVER_DELAY: Duration = Duration::from_millis(2);
 
 /// **A keyframe reaches a loaded receiver whole** (45.1). B publishes a
-/// 30 KB keyframe: about 127 datagrams at the loopback budget. A's event
-/// loop takes [`LOADED_RECEIVER_DELAY`] per datagram, so it drains
-/// leviculum's data plane at about 500 datagrams/s. Sent back to back, the
-/// burst fills the plane's 96 free slots within milliseconds and leviculum
-/// sheds the rest at A's sink (`av_datagram_shed_sink`): the keyframe is
-/// lost whole, and a NACK cannot repair it (A reads the gap only after its
-/// backlog, past the sender's 300 ms keep).
+/// 30 KB keyframe: about 127 datagrams at the loopback budget, sent back to
+/// back. A's event loop takes [`LOADED_RECEIVER_DELAY`] per datagram, so it
+/// drains leviculum's data plane at about 500 datagrams/s while the burst
+/// lands in a few ms. At leviculum's default data plane (128 events, a
+/// datagram shed while 96 are queued) the burst's tail is shed at A's sink
+/// (`av_datagram_shed_sink`) and the keyframe is lost whole; a NACK cannot
+/// repair it (A reads the gap only after its backlog, past the sender's
+/// 300 ms keep). Edge's data plane (`DATA_CHANNEL_CAPACITY`, 1024) holds the
+/// burst: nothing is shed, and the keyframe and the P-frames behind it
+/// arrive whole and in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_keyframe_reaches_a_loaded_receiver_whole() {
     let _call = one_call().await;
