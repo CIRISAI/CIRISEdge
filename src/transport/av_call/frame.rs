@@ -196,6 +196,14 @@ pub struct Reassembled {
 }
 
 impl Reassembler {
+    /// Where fragment `index` of the frame starting at `first_seq` belongs:
+    /// right after its predecessors, past any continuation slot passed in
+    /// between (v45.1, frame-auth §5.4).
+    fn expected_seq(&self, first_seq: u64, index: u16, seq: u64) -> u64 {
+        let passed = self.passed.range(first_seq + 1..seq).count();
+        first_seq + u64::from(index) + u64::try_from(passed).unwrap_or(u64::MAX)
+    }
+
     /// v45.1 — slot `seq` carried a verified continuation of this layer.
     pub fn pass(&mut self, seq: u64) {
         self.passed.insert(seq);
@@ -234,13 +242,7 @@ impl Reassembler {
                 out.refused.push(FrameRefusal::CrossesEpoch);
                 self.orphan = frame_start.map(|f| (chunk.epoch, f));
                 return out;
-            } else if seq
-                != p.first_seq
-                    + u64::from(index)
-                    + u64::try_from(self.passed.range(p.first_seq + 1..seq).count())
-                        .unwrap_or(u64::MAX)
-                || index != p.next
-            {
+            } else if seq != self.expected_seq(p.first_seq, index, seq) || index != p.next {
                 // A fragment the window gave up on lies between: the open
                 // frame is incomplete, and this fragment's frame (another
                 // one, or the same past the hole) has lost its start.

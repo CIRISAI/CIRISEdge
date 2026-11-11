@@ -1699,22 +1699,6 @@ fn a_manifest_epoch_verifies_heads_and_covered_fragments() {
         ChunkAuthError::ManifestInvalid
     );
     assert_eq!(fresh.counts().verified, 0, "nothing passed");
-
-    // A single.
-    let one = frag(50, &[0, 0, 0, 1, 0, 0, 0, 1, 7]);
-    let f0 = m::frag_commit(&header52(&one), one.inner_ciphertext());
-    let sman = m::single_manifest(5, 1, 0);
-    let sig = key
-        .sign_manifest(&m::manifest_msg(&header52(&one), &sman, &f0))
-        .unwrap();
-    let mut ct = one.inner_ciphertext().to_vec();
-    ct.extend_from_slice(&m::encode(&m::Trailer::Single {
-        source_ms: 5,
-        frame_seq: 1,
-        flags: 0,
-        sig,
-    }));
-    assert!(auth.check_timed(&with(&one, ct)).is_ok());
 }
 
 fn relabel_ct(inner: &InnerSealed, ct: Vec<u8>) -> InnerSealed {
@@ -1817,4 +1801,61 @@ fn a_manifest_frame_cuts_signs_and_verifies_whole() {
         assert!(whole.bytes == frame, "{len} B: the frame, byte for byte");
         assert_eq!(whole.frame_seq, Some(7));
     }
+}
+
+/// v45.1 — the v3-manifest verifier for `stream` under `key`.
+fn manifest_auth(stream: StreamId, nonce: [u8; 32], key: &ChunkSigner) -> ChunkAuth {
+    let auth = ChunkAuth::new(ROOM);
+    let mut b = binding_for(stream, nonce, key.public(), None);
+    b.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: None,
+    });
+    auth.install(&b, Arc::new(b.to_bytes())).expect("v3");
+    auth
+}
+
+/// v45.1 (frame-auth §5.3) — a one-chunk frame in a manifest epoch is a
+/// single: signed over its own `F0`, it verifies alone; under another key it
+/// is `av_chunk_manifest_invalid`.
+#[test]
+fn a_single_verifies_in_a_manifest_epoch() {
+    use crate::transport::av_manifest as m;
+    let n = [42u8; 32];
+    let stream = call_stream_id(ROOM, A, &n);
+    let key = ChunkSigner::from_seed(stream, Epoch(3), [0x0d; 32]);
+    let other = ChunkSigner::from_seed(stream, Epoch(3), [0x0f; 32]);
+    let auth = manifest_auth(stream, n, &key);
+    let one = seal_av_inner(
+        &[0, 0, 0, 1, 0, 0, 0, 1, 7],
+        &dek(),
+        stream,
+        Epoch(3),
+        ChunkSeq(50),
+        0x04,
+        ChunkLayer::BASE,
+    )
+    .unwrap();
+    let f0 = m::frag_commit(&header52(&one), one.inner_ciphertext());
+    let sman = m::single_manifest(5, 1, 0);
+    let single = |signer: &ChunkSigner| {
+        let sig = signer
+            .sign_manifest(&m::manifest_msg(&header52(&one), &sman, &f0))
+            .unwrap();
+        let mut ct = one.inner_ciphertext().to_vec();
+        ct.extend_from_slice(&m::encode(&m::Trailer::Single {
+            source_ms: 5,
+            frame_seq: 1,
+            flags: 0,
+            sig,
+        }));
+        relabel_ct(&one, ct)
+    };
+    let (_, opened, ms) = auth.check_timed(&single(&key)).expect("a single");
+    assert_eq!(opened.inner_ciphertext(), one.inner_ciphertext());
+    assert_eq!(ms, 5);
+    assert_eq!(
+        auth.check_timed(&single(&other)).unwrap_err(),
+        ChunkAuthError::ManifestInvalid
+    );
 }

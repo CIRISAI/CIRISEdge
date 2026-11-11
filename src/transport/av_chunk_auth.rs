@@ -2433,13 +2433,13 @@ pub fn seal_manifest_frame<E>(
     let cont_inners: Vec<InnerSealed> = (0..conts)
         .map(|_| seal_next(&[]).map_err(ManifestSealError::Seal))
         .collect::<Result<_, _>>()?;
-    let mut frags: Vec<InnerSealed> = Vec::with_capacity(n - 1);
+    let mut covered: Vec<InnerSealed> = Vec::with_capacity(n - 1);
     for (j, part) in parts.iter().enumerate().skip(1) {
         let mut p = marker(u16::try_from(j).unwrap_or(u16::MAX), n16, frame_seq).to_vec();
         p.extend_from_slice(part);
-        frags.push(seal_next(&p).map_err(ManifestSealError::Seal)?);
+        covered.push(seal_next(&p).map_err(ManifestSealError::Seal)?);
     }
-    let f_of: Vec<m::Commit> = frags
+    let f_of: Vec<m::Commit> = covered
         .iter()
         .map(|x| m::frag_commit(&header52(x), x.inner_ciphertext()))
         .collect();
@@ -2477,7 +2477,7 @@ pub fn seal_manifest_frame<E>(
     for (i, inner) in cont_inners.iter().enumerate() {
         out.push(finish(inner, std::mem::take(&mut cont_units[i + 1])));
     }
-    for x in &frags {
+    for x in &covered {
         let mut ct = x.inner_ciphertext().to_vec();
         ct.push(m::KIND_COVERED);
         out.push(finish(x, ct));
