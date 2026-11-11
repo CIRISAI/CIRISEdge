@@ -382,6 +382,32 @@ impl AlmState {
         self.caps.get(peer).is_some_and(|c| c & bit != 0)
     }
 
+    /// v45.1 (`45.1-admission-uplink.md` §2.0, §4) — whether this uplink
+    /// grows by trial: this node reports (RECV) and another member said it
+    /// does. An uplink whose children are all v45.0.0 builds keeps today's
+    /// start rule: no window of it could ever be measured.
+    pub(super) fn uplink_reports(&self) -> bool {
+        use crate::transport::realtime_av_alm::controller::wire::CAP_RECV;
+        self.caps_bits() & CAP_RECV != 0
+            && self
+                .members
+                .iter()
+                .any(|m| *m != self.me && self.has_cap(m, CAP_RECV))
+    }
+
+    /// v45.1 §2.0 — every admission on this uplink learns whether it
+    /// reports.
+    fn sync_reporting(&mut self) {
+        let on = self.uplink_reports();
+        self.own.set_reporting(on);
+        for (a, _) in self.shares.values_mut() {
+            a.set_reporting(on);
+        }
+        for a in self.relays.values_mut() {
+            a.set_reporting(on);
+        }
+    }
+
     /// Whether `peer` said it speaks C3.
     pub(super) fn speaks_c3(&self, peer: &str) -> bool {
         self.caps.get(peer).is_some_and(|c| c & CAP_C3_V1 != 0)
@@ -559,6 +585,7 @@ impl AlmState {
     /// A peer's `CAPS`. Returns whether this is the first one heard.
     pub(super) fn on_caps(&mut self, peer: &str, caps: u32) -> bool {
         let first = self.caps.insert(peer.to_owned(), caps).is_none();
+        self.sync_reporting();
         if first && caps & CAP_C3_V1 != 0 && self.members.iter().any(|m| m == peer) {
             let now = self.now_ms();
             let p = peer.to_owned();
@@ -711,6 +738,24 @@ impl AlmState {
     ) -> Vec<String> {
         let now = self.now_ms();
         let adm = self.own_admission(stream);
+        // v45.1 §2.3 — on a reporting uplink a provisional member is sent
+        // media only inside the room, oldest first; past it, nothing (it
+        // takes a relay's offer).
+        let inside: Option<Vec<String>> = adm.filter(|a| a.is_reporting()).map(|a| {
+            let mut fresh: Vec<(u64, String)> = legs
+                .iter()
+                .filter(|p| a.role_of(p).is_none())
+                .filter_map(|p| {
+                    self.provisional
+                        .get(&(stream, p.clone()))
+                        .filter(|t| now.saturating_sub(**t) < PROVISIONAL_MS)
+                        .map(|t| (*t, p.clone()))
+                })
+                .collect();
+            fresh.sort();
+            let room = usize::try_from(a.room_streams()).unwrap_or(usize::MAX);
+            fresh.into_iter().take(room).map(|(_, p)| p).collect()
+        });
         legs.iter()
             .filter(|p| {
                 if !self.speaks_c3(p) {
@@ -726,7 +771,8 @@ impl AlmState {
                         let fresh = self
                             .provisional
                             .get(&(stream, (*p).clone()))
-                            .is_some_and(|t| now.saturating_sub(*t) < PROVISIONAL_MS);
+                            .is_some_and(|t| now.saturating_sub(*t) < PROVISIONAL_MS)
+                            && inside.as_ref().is_none_or(|i| i.contains(p));
                         let draining = adm.is_draining(p);
                         !(fresh || draining)
                     }
@@ -1030,6 +1076,7 @@ impl AlmState {
         f: ControlFrame<String>,
         rtt_ms: f64,
     ) -> Vec<Outgoing> {
+        self.sync_reporting();
         let now = self.now_ms();
         let stream = f.stream;
         self.counts.c3_received += 1;
@@ -1323,6 +1370,7 @@ impl AlmState {
     /// and draining-parent unsubscribes.
     #[allow(clippy::too_many_lines)]
     pub(super) fn tick(&mut self, c3_legs: &[String]) -> Vec<Outgoing> {
+        self.sync_reporting();
         let now = self.now_ms();
         let mut out = Vec::new();
 
@@ -1890,6 +1938,66 @@ mod tests {
             }
         }
         out
+    }
+
+    /// v45.1 (admission-uplink §2.3) — a room of `n` members, every one of
+    /// them reporting (`CAPS_THIS_BUILD`), heard by `a` at once.
+    fn reporting_room(n: usize) -> (AlmState, Vec<String>) {
+        let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
+        let mut a = AlmState::new("m0", s(1), &names, false, 1);
+        for p in names.iter().skip(1) {
+            a.on_caps(p, CAPS_THIS_BUILD);
+        }
+        (a, names.into_iter().skip(1).collect())
+    }
+
+    /// **Provisional media stays inside the limit** (§2.3): an unmeasured
+    /// reporting publisher sends one provisional member media (its one
+    /// stream of room), the rest nothing until a relay offers. Mutation:
+    /// v45.0.0's `own_exclude_on` sends every fresh member everything.
+    #[test]
+    fn provisional_media_stays_inside_the_limit() {
+        let (a, legs) = reporting_room(11);
+        assert!(a.uplink_reports());
+        let excluded = a.own_exclude_on(s(1), &legs, false);
+        assert_eq!(excluded.len(), 9, "{excluded:?}");
+        assert!(
+            !excluded.contains(&legs[0]),
+            "the first provisional is inside"
+        );
+        let base = a.own_exclude_on(s(1), &legs, true);
+        assert_eq!(base, excluded, "nothing past the room, base or audio");
+    }
+
+    /// A two-member call: the one peer is the first child, so it gets every
+    /// layer provisionally, as in v45.0.0.
+    #[test]
+    fn a_two_person_call_is_unchanged_at_join() {
+        let (a, legs) = reporting_room(2);
+        assert!(a.own_exclude_on(s(1), &legs, false).is_empty());
+    }
+
+    /// No room-size threshold: the start rule gives one provisional member
+    /// whatever N is; only a v45.0.0 room (no reporting leg) keeps today's.
+    #[test]
+    fn no_room_size_threshold() {
+        for n in [3, 5, 9, 10, 50] {
+            let (a, legs) = reporting_room(n);
+            assert_eq!(a.own_exclude_on(s(1), &legs, false).len(), n - 2, "N = {n}");
+        }
+        let names: Vec<String> = (0..5).map(|i| format!("m{i}")).collect();
+        let mut a = AlmState::new("m0", s(1), &names, false, 1);
+        for p in names.iter().skip(1) {
+            a.on_caps(
+                p,
+                CAPS_THIS_BUILD & !crate::transport::realtime_av_alm::controller::wire::CAP_RECV,
+            );
+        }
+        assert!(!a.uplink_reports());
+        assert!(
+            a.own_exclude_on(s(1), &names[1..], false).is_empty(),
+            "v45.0.0 peers: every fresh member provisional, as today"
+        );
     }
 
     /// leviculum#102 — datagrams only toward a peer whose `CAPS` said so: no

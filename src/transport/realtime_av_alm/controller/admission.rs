@@ -218,9 +218,80 @@ pub struct Admission<P: PeerRef> {
     admit_closed: bool,
     external_committed: u64,
     draining: BTreeMap<P, Drain>,
+    /// v45.1 (`45.1-admission-uplink.md` §2.0) — this uplink has children
+    /// that report what they opened (RECV): unmeasured, it commits one full
+    /// stream and grows one trial at a time. False (every child a v45.0.0
+    /// build): today's start rule, since no window could ever be measured.
+    reporting: bool,
+    /// v45.1 §2.0.2 — the child on trial (priced and sent the standby cell)
+    /// and its clean qualifying windows so far.
+    trial: Option<(P, u32)>,
+    /// v45.1 §2.0.2 W2 — closed windows in a row in which a reporting leg
+    /// qualified and the uplink was not lossy.
+    measured_clean: u32,
+    /// v45.1 §2.0.3 W4 — no trial before this (ms), and the next backoff.
+    trial_after_ms: u64,
+    trial_backoff_ms: u64,
+    /// v45.1 §2.4 — a stale ceiling offers one stream of room as a trial.
+    trial_offered: bool,
 }
 
+/// v45.1 §2.0.2 — clean qualifying windows a trial child needs before it is
+/// promoted to the full stream (the probe's own clean-window count).
+pub const TRIAL_CLEAN_WINDOWS: u32 = 2;
+
 impl<P: PeerRef> Admission<P> {
+    /// v45.1 §2.0 — whether this uplink's children report (RECV). Turning it
+    /// on while unmeasured starts the uplink at one full stream: growth past
+    /// it is by trial only.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn set_reporting(&mut self, on: bool) {
+        if on && !self.reporting && self.ceiling_bps.is_none() {
+            self.probe_bps = self.cfg.stream_bps as f64;
+            self.floor_bps = 0.0;
+        }
+        self.reporting = on;
+    }
+
+    /// v45.1 §2.0 — whether this uplink's children report.
+    #[must_use]
+    pub fn is_reporting(&self) -> bool {
+        self.reporting
+    }
+
+    /// v45.1 §2.3 — whole streams of room left under the admission limit.
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn room_streams(&self) -> u64 {
+        let room = (self.limit_bps() - self.committed_bps() as f64).max(0.0);
+        (room / self.cfg.stream_bps.max(1) as f64).floor() as u64
+    }
+
+    /// v45.1 §2.0.2 — the child on trial, if any.
+    #[must_use]
+    pub fn trial(&self) -> Option<&P> {
+        self.trial.as_ref().map(|(p, _)| p)
+    }
+
+    /// v45.1 §2.0.2 — whether a refused request may start a trial now: the
+    /// uplink reports, measured clean for the last 2 windows, no trial
+    /// running, not inside the backoff.
+    fn trial_possible(&self, now_ms: u64) -> bool {
+        self.reporting
+            && self.trial.is_none()
+            && now_ms >= self.trial_after_ms
+            && (self.measured_clean >= TRIAL_CLEAN_WINDOWS || self.trial_offered)
+    }
+
+    /// Whether the uplink is unmeasured and grows by trial only.
+    fn trial_gated(&self) -> bool {
+        self.reporting && self.ceiling_bps.is_none()
+    }
+
     /// The room roster (membership gate). Fail-closed: until set, and for
     /// anyone outside it, every request is refused [`RefuseReason::NotMember`];
     /// a forwarder outside its own roster offers nothing. Leaving the room
@@ -277,6 +348,12 @@ impl<P: PeerRef> Admission<P> {
             admit_closed: false,
             external_committed: 0,
             draining: BTreeMap::new(),
+            reporting: false,
+            trial: None,
+            measured_clean: 0,
+            trial_after_ms: 0,
+            trial_backoff_ms: CEILING_STALE_MS,
+            trial_offered: false,
         }
     }
 
@@ -353,7 +430,7 @@ impl<P: PeerRef> Admission<P> {
     /// publisher starts a small room as a full mesh; measurement then rules).
     #[allow(clippy::cast_precision_loss)]
     pub fn set_probe_streams(&mut self, streams: u64) {
-        if self.ceiling_bps.is_none() {
+        if self.ceiling_bps.is_none() && !self.reporting {
             self.probe_bps = self
                 .probe_bps
                 .max((streams.min(MAX_PROBE_STREAMS) * self.cfg.stream_bps) as f64);
@@ -577,7 +654,12 @@ impl<P: PeerRef> Admission<P> {
         // (47 of them on one node in a 90 s N=4 call, avmesh4n m0).
         let open = !self.admit_closed;
         let headroom = if open {
-            (self.limit_bps() - self.committed_bps() as f64).max(0.0)
+            let trial = if self.trial_offered && self.trial.is_none() {
+                self.cfg.stream_bps as f64
+            } else {
+                0.0
+            };
+            (self.limit_bps() - self.committed_bps() as f64).max(0.0) + trial
         } else {
             0.0
         };
@@ -591,7 +673,14 @@ impl<P: PeerRef> Admission<P> {
                 .filter(|c| c.forward_capable)
                 .map(|c| c.bps)
                 .sum();
-            (self.hard_limit_bps() - held_by_forwarders as f64).max(headroom)
+            // v45.1 §2.0.1 — unmeasured and reporting, a forwarder preempts
+            // only inside the probe allowance (the one stream).
+            let cap = if self.trial_gated() {
+                self.limit_bps()
+            } else {
+                self.hard_limit_bps()
+            };
+            (cap - held_by_forwarders as f64).max(headroom)
         } else {
             headroom
         };
@@ -737,7 +826,7 @@ impl<P: PeerRef> Admission<P> {
         // Blocked only by the probe gate (it fits the hard limit): a
         // forwarder is admitted, and that admission IS the next probe step.
         // Nobody is displaced to satisfy a growth gate.
-        if forwarder && (committed + need) as f64 <= hard + 1.0 {
+        if forwarder && !self.trial_gated() && (committed + need) as f64 <= hard + 1.0 {
             self.probe_bps = self
                 .probe_bps
                 .max((committed + need) as f64 - self.floor_bps);
@@ -749,7 +838,11 @@ impl<P: PeerRef> Admission<P> {
         // forward displaces the most recent NON-forwarding commitments,
         // standbys first, then leaf primaries. A forwarder brings capacity;
         // a leaf shed here re-parents under it.
-        let limit = limit.min(hard);
+        let limit = if self.trial_gated() {
+            limit
+        } else {
+            limit.min(hard)
+        };
         if forwarder {
             let mut victims: Vec<(P, Commitment)> = self
                 .ledger
@@ -785,7 +878,109 @@ impl<P: PeerRef> Admission<P> {
             }
         }
         self.demand = true;
+        // v45.1 §2.0.2 — someone is waiting and the uplink measured clean:
+        // this child is the trial, priced and sent the standby cell, and
+        // answered Admit so it does not look elsewhere while it runs.
+        // It is growth past what the uplink showed, so it may exceed the
+        // limit: the trial's own windows judge it (§2.0.3), and the limit's
+        // shedding leaves it to them.
+        if req.role == Role::Primary && self.trial_possible(now_ms) {
+            let trial = SubscribeRequest {
+                role: Role::Standby,
+                ..req.clone()
+            };
+            self.commit(now_ms, &trial, log);
+            self.trial = Some((req.subscriber.clone(), 0));
+            self.trial_offered = false;
+            self.demand = false;
+            log.record(
+                now_ms,
+                &self.me,
+                DecisionKind::Admit,
+                Some(&req.subscriber),
+                2,
+                "trial",
+            );
+            return AdmitDecision::Admit {
+                role: Role::Primary,
+            };
+        }
         self.refuse(now_ms, req, RefuseReason::Capacity, rng, log)
+    }
+
+    /// v45.1 §2.0.2/§2.0.3 — fold one window into the running trial and the
+    /// measured-clean streak: an uplink-lossy window ends the trial (its
+    /// child shed, the ceiling set to what was committed without it, the
+    /// next trial backed off 60 s, doubling to 120 s); clean qualifying
+    /// windows promote it after [`TRIAL_CLEAN_WINDOWS`].
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn judge_trial(
+        &mut self,
+        now_ms: u64,
+        w: &EgressWindow,
+        log: &mut DecisionLog,
+        shed: &mut Vec<P>,
+    ) {
+        let lossy = w.qualifying > 0 && 2 * w.lossy > w.qualifying;
+        let clean = w.qualifying > 0 && !lossy;
+        self.measured_clean = if clean { self.measured_clean + 1 } else { 0 };
+        let Some((child, windows)) = self.trial.clone() else {
+            return;
+        };
+        if lossy {
+            self.trial = None;
+            if self.ledger.remove(&child).is_some() {
+                shed.push(child.clone());
+            }
+            let c = self.committed_bps() as f64;
+            self.ceiling_bps = Some(c.max(if self.is_root {
+                self.cfg.stream_bps as f64
+            } else {
+                0.0
+            }));
+            self.last_congested_ms = now_ms;
+            self.trial_after_ms = now_ms + self.trial_backoff_ms;
+            self.trial_backoff_ms = (self.trial_backoff_ms * 2).min(CEILING_STALE_MAX_MS);
+            log.record(
+                now_ms,
+                &self.me,
+                DecisionKind::Shed,
+                Some(&child),
+                2,
+                "trial failed",
+            );
+            return;
+        }
+        if !clean {
+            return;
+        }
+        if windows + 1 < TRIAL_CLEAN_WINDOWS {
+            self.trial = Some((child, windows + 1));
+            return;
+        }
+        // Promoted: the full stream, and what the uplink now carries is the
+        // committed rate the next step starts from.
+        self.trial = None;
+        if let Some(c) = self.ledger.get_mut(&child) {
+            c.role = Role::Primary;
+            c.bps = self.cfg.role_bps(Role::Primary);
+        }
+        let committed = self.committed_bps() as f64;
+        match self.ceiling_bps {
+            Some(c) => self.ceiling_bps = Some(c.max(committed)),
+            None => {
+                self.floor_bps = committed;
+                self.probe_bps = 0.0;
+            }
+        }
+        log.record(
+            now_ms,
+            &self.me,
+            DecisionKind::Admit,
+            Some(&child),
+            3,
+            "trial promoted",
+        );
     }
 
     /// Subscribers displaced by forwarder preemption since the last call;
@@ -796,6 +991,9 @@ impl<P: PeerRef> Admission<P> {
 
     /// A subscriber left (or its link is gone).
     pub fn release(&mut self, sub: &P) -> bool {
+        if self.trial.as_ref().is_some_and(|(p, _)| p == sub) {
+            self.trial = None;
+        }
         let drained = self.draining.remove(sub).is_some();
         self.ledger.remove(sub).is_some() || drained
     }
@@ -810,6 +1008,8 @@ impl<P: PeerRef> Admission<P> {
         log: &mut DecisionLog,
     ) -> Vec<P> {
         self.expire_drains(now_ms);
+        let mut shed = Vec::new();
+        self.judge_trial(now_ms, w, log, &mut shed);
         // §5.1: the uplink meter's verdict IS the measurement. A window it
         // calls congested carries the span's demonstrated capacity, which
         // replaces the ceiling whether it is higher or lower: nothing here
@@ -858,7 +1058,7 @@ impl<P: PeerRef> Admission<P> {
                 // if the uplink really is full, takes it back. Without it a
                 // shed member waited out the staleness (60-120 s) with the
                 // uplink clean the whole time (avmesh4, after the cap lifted).
-                if self.demand && !self.over_claim_flagged {
+                if self.demand && !self.over_claim_flagged && !self.reporting {
                     self.demand = false;
                     // From what the hard limit reads now (a publisher's
                     // one-stream floor included), so a step is one stream.
@@ -877,13 +1077,31 @@ impl<P: PeerRef> Admission<P> {
                 // Not for a forwarder caught over-claiming: that measurement
                 // is what disproved its word, and it stays disproved.
                 if !self.over_claim_flagged
+                    && self.reporting
+                    && now_ms.saturating_sub(self.last_congested_ms) >= self.ceiling_stale_ms
+                {
+                    // v45.1 §2.4 — on a reporting uplink a stale ceiling is
+                    // not forgotten: it offers one stream of room, taken as
+                    // a trial, once per stale period.
+                    self.last_congested_ms = now_ms;
+                    self.trial_offered = true;
+                    self.trial_after_ms = self.trial_after_ms.min(now_ms);
+                    log.record(
+                        now_ms,
+                        &self.me,
+                        DecisionKind::Ceiling,
+                        None,
+                        c as i64,
+                        "stale step",
+                    );
+                } else if !self.over_claim_flagged
                     && now_ms.saturating_sub(self.last_congested_ms) >= self.ceiling_stale_ms
                 {
                     self.ceiling_bps = None;
                     self.ceiling_stale_ms = (self.ceiling_stale_ms * 2).min(CEILING_STALE_MAX_MS);
                     log.record(now_ms, &self.me, DecisionKind::Ceiling, None, 0, "stale");
                 }
-            } else {
+            } else if !self.reporting {
                 self.floor_bps = self.floor_bps.max(w.sent_bps);
                 // Grow on use OR on demand (a capacity refusal since the
                 // last growth): the probe is the measurement, so it must be
@@ -898,14 +1116,20 @@ impl<P: PeerRef> Admission<P> {
             }
         }
         if !self.cfg.admission_enabled {
-            return Vec::new();
+            return shed;
         }
-        let mut shed = Vec::new();
         let limit = self.hard_limit_bps();
-        while self.committed_bps() as f64 > limit + 1.0 {
+        // A running trial is judged by its own windows (§2.0.3), not here.
+        let trial = self.trial.as_ref().map(|(p, _)| p.clone());
+        let trial_bps = trial
+            .as_ref()
+            .and_then(|p| self.ledger.get(p))
+            .map_or(0, |c| c.bps);
+        while self.committed_bps().saturating_sub(trial_bps) as f64 > limit + 1.0 {
             let Some(victim) = self
                 .ledger
                 .iter()
+                .filter(|(p, _)| Some(*p) != trial.as_ref())
                 .max_by_key(|(_, c)| c.order)
                 .map(|(p, _)| p.clone())
             else {
@@ -962,6 +1186,287 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A closed window of a reporting uplink: `qualifying` legs, `lossy` of
+    /// them lossy, carrying `sent_bps`.
+    fn reported(sent_bps: f64, qualifying: u32, lossy: u32) -> EgressWindow {
+        EgressWindow {
+            qualifying,
+            lossy,
+            ..window(sent_bps, false)
+        }
+    }
+
+    fn fwd(s: u32) -> SubscribeRequest<u32> {
+        SubscribeRequest {
+            forward_capable: true,
+            ..req(s, Role::Primary)
+        }
+    }
+
+    fn admitted(d: &AdmitDecision) -> bool {
+        matches!(d, AdmitDecision::Admit { .. })
+    }
+
+    /// **An unmeasured publisher starts at one child** (admission-uplink
+    /// §2.0.1), whatever the room's size, forward-capable requesters
+    /// included. Mutation: the forwarder bypass (an unmeasured hard limit is
+    /// infinite) commits N − 1.
+    #[test]
+    fn an_unmeasured_publisher_starts_at_one_child() {
+        for n in [5u32, 50] {
+            let cfg = ControllerConfig::interactive();
+            let mut a = Admission::publisher(0u32, cfg, None);
+            a.set_members(0..=n);
+            a.set_probe_streams(u64::from(n));
+            a.set_reporting(true);
+            let mut rng = SplitMix64(1);
+            let mut log = DecisionLog::default();
+            let n_admitted = (1..=n)
+                .filter(|s| admitted(&a.request(0, &fwd(*s), &mut rng, &mut log)))
+                .count();
+            assert_eq!(n_admitted, 1, "N = {n}");
+            assert!(a.trial().is_none(), "no trial before a measured window");
+        }
+        // Not reporting (every child v45.0.0): today's start rule.
+        let cfg = ControllerConfig::interactive();
+        let mut a = Admission::publisher(0u32, cfg, None);
+        a.set_members(0..=5u32);
+        a.set_probe_streams(4);
+        let mut rng = SplitMix64(1);
+        let mut log = DecisionLog::default();
+        let n_admitted = (1..=4u32)
+            .filter(|s| admitted(&a.request(0, &req(*s, Role::Primary), &mut rng, &mut log)))
+            .count();
+        assert_eq!(n_admitted, 4, "the legacy fan-out");
+    }
+
+    /// The one slot held by a leaf: a forward-capable requester takes it.
+    #[test]
+    fn a_forwarder_takes_the_slot_from_a_leaf() {
+        let cfg = ControllerConfig::interactive();
+        let mut a = Admission::publisher(0u32, cfg, None);
+        roster(&mut a);
+        a.set_reporting(true);
+        let mut rng = SplitMix64(1);
+        let mut log = DecisionLog::default();
+        assert!(admitted(&a.request(
+            0,
+            &req(1, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        assert!(admitted(&a.request(0, &fwd(2), &mut rng, &mut log)));
+        assert_eq!(a.take_preempted(), vec![1]);
+        assert_eq!(a.role_of(&2), Some(Role::Primary));
+        assert_eq!(a.ledger().len(), 1);
+    }
+
+    /// **A trial is the standby cell until 2 clean windows, then the full
+    /// stream** (§2.0.2): it needs 2 measured-clean windows first, runs one
+    /// at a time, and is promoted after 2 clean qualifying ones.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_trial_is_the_standby_cell_until_promoted() {
+        let cfg = ControllerConfig::interactive();
+        let stream = cfg.stream_bps as f64;
+        let mut a = Admission::publisher(0u32, cfg.clone(), None);
+        roster(&mut a);
+        a.set_reporting(true);
+        let mut rng = SplitMix64(1);
+        let mut log = DecisionLog::default();
+        assert!(admitted(&a.request(
+            0,
+            &req(1, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        assert!(
+            !admitted(&a.request(0, &req(2, Role::Primary), &mut rng, &mut log)),
+            "W2: unmeasured"
+        );
+        a.on_egress_window(1_000, &reported(stream, 1, 0), &mut log);
+        assert!(
+            !admitted(&a.request(1_000, &req(2, Role::Primary), &mut rng, &mut log)),
+            "one clean window"
+        );
+        a.on_egress_window(2_000, &reported(stream, 1, 0), &mut log);
+        let d = a.request(2_000, &req(2, Role::Primary), &mut rng, &mut log);
+        assert_eq!(
+            d,
+            AdmitDecision::Admit {
+                role: Role::Primary
+            },
+            "answered Admit"
+        );
+        assert_eq!(a.trial(), Some(&2));
+        assert_eq!(a.role_of(&2), Some(Role::Standby), "sent the standby cell");
+        assert!(
+            !admitted(&a.request(2_000, &req(3, Role::Primary), &mut rng, &mut log)),
+            "W3: one at a time"
+        );
+        a.on_egress_window(3_000, &reported(stream, 2, 0), &mut log);
+        assert_eq!(a.trial(), Some(&2));
+        a.on_egress_window(4_000, &reported(stream, 2, 0), &mut log);
+        assert_eq!(a.trial(), None, "promoted");
+        assert_eq!(a.role_of(&2), Some(Role::Primary));
+        assert_eq!(a.committed_bps(), 2 * cfg.stream_bps);
+    }
+
+    /// **A failed trial restores the ceiling** (§2.0.3): an uplink-lossy
+    /// window sheds the trial child, sets the ceiling to what was committed
+    /// without it, and no trial starts for 60 s, then 120 s after a second
+    /// failure.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_failed_trial_restores_the_ceiling() {
+        let cfg = ControllerConfig::interactive();
+        let stream = cfg.stream_bps as f64;
+        let mut a = Admission::publisher(0u32, cfg.clone(), None);
+        roster(&mut a);
+        a.set_reporting(true);
+        let mut rng = SplitMix64(1);
+        let mut log = DecisionLog::default();
+        assert!(admitted(&a.request(
+            0,
+            &req(1, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        for t in [1_000, 2_000] {
+            a.on_egress_window(t, &reported(stream, 1, 0), &mut log);
+        }
+        assert!(admitted(&a.request(
+            2_000,
+            &req(2, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        let shed = a.on_egress_window(3_000, &reported(stream, 2, 2), &mut log);
+        assert_eq!(shed, vec![2], "the trial child is shed");
+        assert_eq!(
+            a.ceiling_bps(),
+            Some(stream),
+            "the committed rate without it"
+        );
+        assert_eq!(a.trial(), None);
+        let mut t = 3_000;
+        for _ in 0..3 {
+            t += 1_000;
+            a.on_egress_window(t, &reported(stream, 1, 0), &mut log);
+        }
+        assert!(
+            !admitted(&a.request(t, &req(2, Role::Primary), &mut rng, &mut log)),
+            "backed off"
+        );
+        t = 63_000;
+        a.on_egress_window(t, &reported(stream, 1, 0), &mut log);
+        assert!(
+            admitted(&a.request(t, &req(2, Role::Primary), &mut rng, &mut log)),
+            "60 s on"
+        );
+        a.on_egress_window(t + 1_000, &reported(stream, 2, 2), &mut log);
+        let mut t2 = t + 1_000;
+        for _ in 0..3 {
+            t2 += 1_000;
+            a.on_egress_window(t2, &reported(stream, 1, 0), &mut log);
+        }
+        assert!(
+            !admitted(&a.request(t + 61_000, &req(2, Role::Primary), &mut rng, &mut log)),
+            "not at 60 s now"
+        );
+        a.on_egress_window(t + 121_000, &reported(stream, 1, 0), &mut log);
+        a.on_egress_window(t + 121_500, &reported(stream, 1, 0), &mut log);
+        assert!(
+            admitted(&a.request(t + 121_500, &req(2, Role::Primary), &mut rng, &mut log)),
+            "120 s on"
+        );
+    }
+
+    /// Only the trial leg is lossy, 3 others clean: not uplink-lossy, so the
+    /// trial is promoted and no ceiling is set.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn one_lossy_trial_child_is_still_promoted() {
+        let cfg = ControllerConfig::interactive();
+        let stream = cfg.stream_bps as f64;
+        let mut a = Admission::publisher(0u32, cfg, None);
+        roster(&mut a);
+        a.set_reporting(true);
+        let mut rng = SplitMix64(1);
+        let mut log = DecisionLog::default();
+        assert!(admitted(&a.request(
+            0,
+            &req(1, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        for t in [1_000, 2_000] {
+            a.on_egress_window(t, &reported(stream, 1, 0), &mut log);
+        }
+        assert!(admitted(&a.request(
+            2_000,
+            &req(2, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        for t in [3_000, 4_000] {
+            assert!(a
+                .on_egress_window(t, &reported(stream, 4, 1), &mut log)
+                .is_empty());
+        }
+        assert_eq!(a.role_of(&2), Some(Role::Primary));
+        assert_eq!(a.ceiling_bps(), None);
+    }
+
+    /// **A stale ceiling steps one stream as a trial** (§2.4): on a reporting
+    /// uplink the ceiling is not forgotten after `CEILING_STALE_MS`; the
+    /// offer shows one stream of room and a taker is a trial. Mutation:
+    /// forgetting it opens the probe allowance and admits a full stream.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_stale_ceiling_steps_one_stream() {
+        let cfg = ControllerConfig::interactive();
+        let stream = cfg.stream_bps as f64;
+        let mut a = Admission::publisher(0u32, cfg.clone(), None);
+        roster(&mut a);
+        a.set_reporting(true);
+        let mut rng = SplitMix64(1);
+        let mut log = DecisionLog::default();
+        assert!(admitted(&a.request(
+            0,
+            &req(1, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        a.on_egress_window(
+            1_000,
+            &EgressWindow {
+                congested: true,
+                capacity_bps: Some(stream),
+                ..reported(stream, 1, 1)
+            },
+            &mut log,
+        );
+        assert_eq!(a.ceiling_bps(), Some(stream));
+        assert_eq!(a.offer().headroom_bps, 0);
+        let mut t = 1_000;
+        while t < 1_000 + CEILING_STALE_MS {
+            t += 1_000;
+            a.on_egress_window(t, &reported(stream, 1, 0), &mut log);
+        }
+        assert_eq!(a.ceiling_bps(), Some(stream), "kept, not forgotten");
+        assert_eq!(a.offer().headroom_bps, cfg.stream_bps, "one stream offered");
+        assert!(admitted(&a.request(
+            t,
+            &req(2, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        assert_eq!(a.trial(), Some(&2), "taken as a trial");
+        assert_eq!(a.role_of(&2), Some(Role::Standby));
+        assert_eq!(a.offer().headroom_bps, 0, "one step, not two");
     }
 
     #[test]
