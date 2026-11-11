@@ -603,6 +603,50 @@ pub(crate) fn link_channel_message_limit(node: &ReticulumNode, link_id: &LinkId)
 pub(crate) fn link_datagram_message_limit(node: &ReticulumNode, link_id: &LinkId) -> Option<usize> {
     node.link_datagram_mdu(link_id)
         .map(|mdu| mdu.saturating_sub(crate::transport::link_seal::SEAL_OVERHEAD))
+        .map(|limit| test_datagram_cap(link_id, limit))
+}
+
+/// Whether any link carries a test cap: the hot path reads one atomic and
+/// nothing else while none does.
+static TEST_DATAGRAM_CAPPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test seam (the 45.1 leg-budget witness): per-link caps on the datagram
+/// limit, by link id. Link ids are random per link, so tests running side by
+/// side in one process never see each other's caps.
+static TEST_DATAGRAM_CAPS: std::sync::LazyLock<std::sync::Mutex<HashMap<[u8; 16], usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn test_datagram_cap(link_id: &LinkId, limit: usize) -> usize {
+    if !TEST_DATAGRAM_CAPPED.load(std::sync::atomic::Ordering::Relaxed) {
+        return limit;
+    }
+    TEST_DATAGRAM_CAPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&link_id.into_bytes())
+        .map_or(limit, |cap| limit.min(*cap))
+}
+
+/// Test seam: cap the most one media datagram on `link` carries at `cap`
+/// bytes of plaintext (`None` lifts it), as a smaller path MTU on that one
+/// link would. Only the datagram lane is capped, so the link's Channel
+/// (bindings, C3 control) is unchanged; a leg whose media rides the Channel
+/// is not affected. Both ends of the link read the same cap.
+#[doc(hidden)]
+pub fn cap_link_datagram_for_test(link: [u8; 16], cap: Option<usize>) {
+    let mut caps = TEST_DATAGRAM_CAPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match cap {
+        Some(c) => {
+            caps.insert(link, c);
+        }
+        None => {
+            caps.remove(&link);
+        }
+    }
+    TEST_DATAGRAM_CAPPED.store(!caps.is_empty(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// CC 5.3.3.5 E1 pre-seal route fetch test seam — what this node's NEXT

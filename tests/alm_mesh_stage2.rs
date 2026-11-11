@@ -3306,3 +3306,173 @@ async fn three_receivers_asking_for_one_loss_raise_one_event() {
         );
     }
 }
+
+/// **Leg budget through a relay** (45.1 witness, call-path-design's
+/// 45.1-leg-budget.md): B publishes and A relays B's stream to C. B and C
+/// share no leg. A's leg to C is capped to a 246 B frame budget, the budget
+/// of a 500 B MTU path; B's own leg to A keeps the loopback budget. A
+/// publisher sizes its fragments to the smallest of its OWN legs only, so
+/// this records what today's code does with every fragment larger than the
+/// relay's child leg carries:
+/// whether C gets any of it, what share A fails toward C, and what counts
+/// it. It asserts only the setup and the small-frame control; the
+/// measurements go out on one `LEG-BUDGET-WITNESS` line.
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_relay_child_leg_smaller_than_the_publishers_budget() {
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    use ciris_edge::transport::realtime_av::{CODEC_OPAQUE, CODEC_TEMPORAL_LAYERED};
+    const CHILD_BUDGET: usize = 246;
+    let _call = one_call().await;
+    let tag = "alm2-leg-budget";
+    let (nodes, groups, _tmp) = topo(
+        tag,
+        4,
+        3,
+        &[(0, 1), (0, 2), (0, 3), (1, 3), (2, 3)],
+        Some(3),
+    )
+    .await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
+    let mut ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
+    let mut cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    wait_legs(&ca, 2).await;
+    wait_legs(&cb, 1).await;
+    wait_legs(&cc, 1).await;
+    let b_stream = cb.stream();
+    assert!(
+        wait_until(Duration::from_secs(90), || async {
+            primary_for(&cc, b_stream).as_deref() == Some(a.key.key_id.as_str())
+        })
+        .await,
+        "C hears B through A: {:?}",
+        cc.alm_parents()
+    );
+    // Every event each end raises from here on, by variant name.
+    let names = |e: &CallEvent| {
+        let d = format!("{e:?}");
+        d.split([' ', '{', '(']).next().unwrap_or("").to_owned()
+    };
+    let mut seen = Vec::new();
+    for call in [&mut ca, &mut cb, &mut cc] {
+        let mut rx = call.events().expect("events");
+        let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&log);
+        tokio::spawn(async move {
+            while let Some(e) = rx.recv().await {
+                sink.lock().unwrap().push(names(&e));
+            }
+        });
+        seen.push(log);
+    }
+    let leg_to = |call: &Call, member: &str| {
+        call.leg_info()
+            .into_iter()
+            .find(|l| l.member == member)
+            .unwrap_or_else(|| panic!("a leg to {member}: {:?}", call.leg_info()))
+    };
+    let b_budget = cb.chunk_plaintext_budget().expect("B has a leg");
+    let a_to_c = leg_to(&ca, &c.key.key_id);
+    assert!(
+        a_to_c.datagrams,
+        "A's media to C rides datagrams, the lane the cap applies to: {a_to_c:?}"
+    );
+    assert!(
+        b_budget > CHILD_BUDGET,
+        "B's own budget ({b_budget} B) is above the child leg's"
+    );
+    let link = ca.leg_link_for_test(&c.key.key_id).expect("A's link to C");
+    let overhead = a_to_c.media_limit - a_to_c.frame_budget;
+    ciris_edge::transport::reticulum::cap_link_datagram_for_test(
+        link,
+        Some(CHILD_BUDGET + overhead),
+    );
+    let capped = leg_to(&ca, &c.key.key_id);
+    assert_eq!(capped.frame_budget, CHILD_BUDGET, "{capped:?}");
+    assert_eq!(
+        cb.chunk_plaintext_budget(),
+        Some(b_budget),
+        "the publisher's budget does not see its relay's child leg"
+    );
+
+    let mut frames = cc.frames().expect("C's frames");
+    let refused_at = |n: &Node| av(&n.metrics, "av_send_refused_chunk_too_large");
+    let (a_refused0, a_fwd0, c_incomplete0) = (
+        refused_at(a),
+        ca.alm_counts().forwarded,
+        av(&c.metrics, "av_frame_incomplete"),
+    );
+    let (mut large, mut small, mut audio) = (Vec::new(), Vec::new(), Vec::new());
+    let mut chunks = 0u64;
+    let mut large_chunks = 0u64;
+    let key = cb.publish(video(0, 20_000)).await.expect("keyframe");
+    chunks += u64::from(key.fragments);
+    large_chunks += u64::from(key.fragments);
+    large.push(video(0, 20_000).bytes);
+    for n in 1..=20u64 {
+        let f = video(n, 3_000);
+        large.push(f.bytes.clone());
+        let r = cb.publish(f).await.expect("P-frame");
+        chunks += u64::from(r.fragments);
+        large_chunks += u64::from(r.fragments);
+        let f = video(1_000 + n, 160);
+        small.push(f.bytes.clone());
+        let r = cb.publish(f).await.expect("small frame");
+        chunks += u64::from(r.fragments);
+        let opus = body("opus", n);
+        audio.push(opus.clone());
+        let r = cb.publish(Frame::opaque(opus)).await.expect("audio");
+        chunks += u64::from(r.fragments);
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    let (mut got_large, mut got_small, mut got_audio) = (0usize, 0usize, 0usize);
+    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(f) = frames.recv().await {
+            if f.publisher != b.key.key_id {
+                continue;
+            }
+            match f.codec_id {
+                CODEC_OPAQUE if audio.contains(&f.bytes) => got_audio += 1,
+                CODEC_TEMPORAL_LAYERED if large.contains(&f.bytes) => got_large += 1,
+                CODEC_TEMPORAL_LAYERED if small.contains(&f.bytes) => got_small += 1,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    let a_refused = refused_at(a) - a_refused0;
+    let a_forwarded = ca.alm_counts().forwarded - a_fwd0;
+    let c_incomplete = av(&c.metrics, "av_frame_incomplete") - c_incomplete0;
+    let events: Vec<Vec<String>> = seen.iter().map(|l| l.lock().unwrap().clone()).collect();
+    eprintln!(
+        "LEG-BUDGET-WITNESS: b_budget={b_budget} child_budget={CHILD_BUDGET} \
+         chunks_published={chunks} large_chunks={large_chunks} \
+         a_forwarded_to_any={a_forwarded} a_refused_too_large={a_refused} \
+         c_large_frames={got_large}/{} c_small_frames={got_small}/{} c_audio={got_audio}/{} \
+         c_frame_incomplete={c_incomplete} a_leg_states={:?} b_leg_states={:?} \
+         events_a={:?} events_b={:?} events_c={:?}",
+        large.len(),
+        small.len(),
+        audio.len(),
+        ca.leg_states(),
+        cb.leg_states(),
+        events[0],
+        events[1],
+        events[2],
+    );
+    eprintln!("{}", call_diag("A", &ca, a));
+    eprintln!("{}", call_diag("C", &cc, c));
+    ciris_edge::transport::reticulum::cap_link_datagram_for_test(link, None);
+    // The control: what fits the child leg still arrives.
+    assert_eq!(got_audio, audio.len(), "audio fits the child leg");
+    assert_eq!(
+        got_small,
+        small.len(),
+        "frames under the child budget arrive"
+    );
+}
