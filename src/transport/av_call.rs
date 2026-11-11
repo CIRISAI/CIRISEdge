@@ -5074,15 +5074,14 @@ fn take_media_caps(shared: &Shared, peer: &str, timed: bool, datagrams: bool) {
     }
 }
 
-async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: bool) {
-    let rtt = leg_rtt_ms(shared, peer);
-    let decoded = decode_c3(bytes, peer);
-    // v45.1 — a keyframe request for one of this node's own streams reads
-    // what it last published on that class and layer (before the ALM lock:
-    // the two are never held together).
-    // A relay's ask up names its OWN newest frame on the key, never the
-    // child's (CC 5.3.3 condition 4).
-    let (published_last, received_last) = match &decoded {
+/// v45.1 — for a keyframe request: what this node last published on its
+/// class and layer, and the newest it took there (read before the ALM lock:
+/// the two are never held together).
+fn keyframe_reads(
+    shared: &Shared,
+    decoded: &Result<WireFrame, crate::transport::realtime_av_alm::controller::wire::WireError>,
+) -> (Option<u32>, Option<u32>) {
+    match decoded {
         Ok(WireFrame::Keyframe(r)) => (
             Shared::lock(&shared.frame_seqs)
                 .get(&(r.stream, r.codec_id, r.layer))
@@ -5092,7 +5091,18 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
                 .copied(),
         ),
         _ => (None, None),
-    };
+    }
+}
+
+async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: bool) {
+    let rtt = leg_rtt_ms(shared, peer);
+    let decoded = decode_c3(bytes, peer);
+    // v45.1 — a keyframe request for one of this node's own streams reads
+    // what it last published on that class and layer (before the ALM lock:
+    // the two are never held together).
+    // A relay's ask up names its OWN newest frame on the key, never the
+    // child's (CC 5.3.3 condition 4).
+    let (published_last, received_last) = keyframe_reads(shared, &decoded);
     let mut raised = None;
     let mut nack_in = None;
     let mut recv_in = None;
@@ -5281,7 +5291,7 @@ async fn pump(
             if age > MEDIA_STALE_BUDGET && !BindingAssembler::is_part(&frame.bytes) {
                 let _ = gap.report(1);
                 stale_skipped += 1;
-                tally(shared, link_id, peer, |t| t.on_lag_skipped());
+                tally(shared, link_id, peer, recv::LinkTally::on_lag_skipped);
                 Shared::lock(&shared.alm).counts.stale_dropped += 1;
                 shared.count(crate::observability::AV_FRAME_STALE_DROPPED);
                 continue;
@@ -6129,8 +6139,13 @@ fn send_recv_reports(shared: &Shared) {
         }
         let mut t = Shared::lock(&shared.recv_tallies);
         t.iter_mut()
+            // A report rides a datagram: only to a peer whose leviculum
+            // takes them (one without #102 drops a datagram unread), never
+            // the Channel.
             .filter(|(link, (peer, _))| {
-                a.has_cap(peer, CAP_RECV) && shared.transport.av_link_carries_datagrams(link)
+                a.has_cap(peer, CAP_RECV)
+                    && a.takes_datagrams(peer)
+                    && shared.transport.av_link_carries_datagrams(link)
             })
             .filter_map(|(link, (peer, tally))| {
                 tally
@@ -6141,7 +6156,7 @@ fn send_recv_reports(shared: &Shared) {
     };
     for (peer, frame) in due {
         let sender = Shared::lock(&shared.in_senders).get(&peer).cloned();
-        let ok = sender.is_some_and(|s| s.send_datagram(&frame).is_ok());
+        let ok = sender.is_some_and(|s| s.send_report_datagram(&frame).is_ok());
         shared.count(if ok {
             crate::observability::ALM_RECV_SENT
         } else {
