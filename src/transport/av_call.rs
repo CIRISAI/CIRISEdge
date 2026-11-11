@@ -128,6 +128,8 @@ pub mod frame;
 pub mod nack;
 #[path = "av_call/recovery.rs"]
 pub mod recovery;
+#[path = "av_call/recv.rs"]
+pub mod recv;
 pub use alm::{AlmCounts, AlmParents, KeyframeAsk};
 
 /// ALM C5 — media older than this in the inbound queue is dropped by age
@@ -2137,6 +2139,13 @@ struct Shared {
     /// v45.1 §e.1 — what this node keeps to answer its children's NACKs, and
     /// its own NACK budget per inbound link.
     nack: StdMutex<nack::NackBook<crate::transport::realtime_av::InnerSealed>>,
+    /// v45.1 (RECV) — what this node opened on each inbound link, by link:
+    /// its peer and its tally.
+    recv_tallies: StdMutex<HashMap<[u8; 16], (String, recv::LinkTally)>>,
+    /// v45.1 (RECV) — each reporting datagram leg's fold, by member.
+    recv_folds: StdMutex<HashMap<String, recv::LegFold>>,
+    /// v45.1 (RECV) — when this node last sent its reports (call ms).
+    recv_sent_ms: AtomicU64,
     /// v45 — each stream's receive view: bumped only when what this node is
     /// sent of THAT stream may change (its own request_layers for it, a C3
     /// Shed or Decision on it), so a layer it was not being sent for a while
@@ -2737,6 +2746,9 @@ impl Call {
             handover_until: StdMutex::new(None),
             budget_watch: StdMutex::new(BudgetWatch::default()),
             nack: StdMutex::new(nack::NackBook::default()),
+            recv_tallies: StdMutex::new(HashMap::new()),
+            recv_folds: StdMutex::new(HashMap::new()),
+            recv_sent_ms: AtomicU64::new(0),
             layer_views: StdMutex::new(HashMap::new()),
             primary_ended: AtomicBool::new(false),
             shares: Mutex::new(BTreeMap::new()),
@@ -3046,6 +3058,25 @@ impl Call {
         let (ask, out) = Shared::lock(&self.inner.shared.alm).request_keyframe(key, since, cold);
         send_alm(&self.inner.shared, out).await;
         ask
+    }
+
+    /// v45.1 (RECV) — `member`'s reported delivery over its last report
+    /// interval (bits/s): `None` until two reports were folded, and always
+    /// for a leg whose peer does not report (`45.1-admission-uplink.md`
+    /// §2.5.3 step 7, the pacing bucket's input).
+    #[must_use]
+    pub fn leg_delivered_bps(&self, member: &str) -> Option<u64> {
+        Shared::lock(&self.inner.shared.recv_folds)
+            .get(member)
+            .and_then(recv::LegFold::delivered_bps)
+    }
+
+    /// v45.1 (RECV) — the last closed uplink window's reporting legs: how
+    /// many qualified, how many of those were lossy, and whether the uplink
+    /// verdict is congested.
+    #[must_use]
+    pub fn uplink_reports(&self) -> Option<(u32, u32, bool)> {
+        Shared::lock(&self.inner.shared.alm).last_egress()
     }
 
     /// v45.1 — every member's [`LegState`] as last reported (the same
@@ -4889,6 +4920,10 @@ fn note_leg_outcomes(
     // accepted is all the uplink meter can know it delivered.
     // Lock order: `leg_ttl`, then `alm`, then `leg_cong` (nothing takes
     // `leg_ttl` while holding `alm`).
+    // v45.1 (RECV) — a leg whose peer reports: its delivery comes with the
+    // reports, never at send.
+    let reporting: std::collections::HashSet<String> =
+        Shared::lock(&shared.recv_folds).keys().cloned().collect();
     let ttl = Shared::lock(&shared.leg_ttl);
     let mut alm = Shared::lock(&shared.alm);
     let mut cong = Shared::lock(&shared.leg_cong);
@@ -4897,7 +4932,7 @@ fn note_leg_outcomes(
         match leg {
             LegSend::Sent => {
                 alm.on_sent(peer, wire_len);
-                if ttl.get(peer).is_some_and(|t| t.uses_datagrams()) {
+                if ttl.get(peer).is_some_and(|t| t.uses_datagrams()) && !reporting.contains(peer) {
                     alm.on_delivered(wire_len);
                 }
                 e.0 = 0;
@@ -5060,6 +5095,7 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
     };
     let mut raised = None;
     let mut nack_in = None;
+    let mut recv_in = None;
     let mut hop_v3 = false;
     let (out, reply, timed, datagrams, binding_v2) = {
         let mut a = Shared::lock(&shared.alm);
@@ -5103,6 +5139,11 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
                 nack_in = Some(n);
                 (Vec::new(), None, false, false, false)
             }
+            Ok(WireFrame::Recv(r)) => {
+                a.label(crate::observability::ALM_RECV_RECEIVED);
+                recv_in = Some(r);
+                (Vec::new(), None, false, false, false)
+            }
             Err(e) => {
                 a.note_malformed(e);
                 (Vec::new(), None, false, false, false)
@@ -5114,6 +5155,9 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
     }
     if let Some(n) = nack_in {
         answer_nack(shared, peer, n).await;
+    }
+    if let Some(r) = recv_in {
+        fold_recv(shared, peer, &r).await;
     }
     // The peer parses v2 bindings: it gets the ones that name the codec.
     if binding_v2 {
@@ -5237,6 +5281,7 @@ async fn pump(
             if age > MEDIA_STALE_BUDGET && !BindingAssembler::is_part(&frame.bytes) {
                 let _ = gap.report(1);
                 stale_skipped += 1;
+                tally(shared, link_id, peer, |t| t.on_lag_skipped());
                 Shared::lock(&shared.alm).counts.stale_dropped += 1;
                 shared.count(crate::observability::AV_FRAME_STALE_DROPPED);
                 continue;
@@ -5294,6 +5339,7 @@ async fn pump(
         };
         guard.opened();
         gap.resolved();
+        tally(shared, link_id, peer, |t| t.on_opened(opened_at, frame_len));
         // v45.1 §e.1 — counters this link's sender used that never reached
         // this node, none of them dropped here for age (a resend of media
         // this node itself let go stale would be stale too).
@@ -5765,7 +5811,11 @@ fn note_sent_for_nack(
 ) {
     use crate::transport::realtime_av_alm::controller::wire::CAP_FRAGMENT_NACK;
     let counters = dispatcher.take_sent_counters();
-    if counters.is_empty() || !resendable(inner.codec_id(), inner.layer()) {
+    if counters.is_empty() {
+        return;
+    }
+    note_sent_for_recv(shared, &counters);
+    if !resendable(inner.codec_id(), inner.layer()) {
         return;
     }
     let (now, capable): (u64, Vec<(String, u64)>) = {
@@ -5774,7 +5824,8 @@ fn note_sent_for_nack(
             a.now_ms(),
             counters
                 .into_iter()
-                .filter(|(p, _)| a.has_cap(p, CAP_FRAGMENT_NACK))
+                .filter(|(p, _, _)| a.has_cap(p, CAP_FRAGMENT_NACK))
+                .map(|(p, c, _)| (p, c))
                 .collect(),
         )
     };
@@ -5950,9 +6001,10 @@ async fn answer_nack(
             .resend_to(&peer.to_owned(), &unit)
             .await
         {
-            Some(Ok(counter)) => {
+            Some(Ok((counter, bytes))) => {
                 shared.count(o::AV_NACK_RESENT);
                 answered.push((counter, key));
+                note_sent_for_recv(shared, &[(peer.to_owned(), counter, bytes)]);
             }
             _ => shared.count(o::AV_NACK_UNAVAILABLE),
         }
@@ -6003,6 +6055,135 @@ fn sends_hop_v3(shared: &Shared, peer: &str) -> bool {
     use crate::transport::realtime_av_alm::controller::wire::CAP_C3_TAIL;
     shared.test_hop_v3.load(Ordering::Relaxed)
         || Shared::lock(&shared.alm).has_cap(peer, CAP_C3_TAIL)
+}
+
+// ─── v45.1: RECV, the receiver report ───────────────────────────────
+
+/// One change to the tally of inbound `link` (from `peer`).
+fn tally(shared: &Shared, link: [u8; 16], peer: &str, f: impl FnOnce(&mut recv::LinkTally)) {
+    let mut t = Shared::lock(&shared.recv_tallies);
+    if !t.contains_key(&link) && t.len() >= nack::MAX_NACK_LINKS {
+        t.clear();
+    }
+    let e = t
+        .entry(link)
+        .or_insert_with(|| (peer.to_owned(), recv::LinkTally::default()));
+    f(&mut e.1);
+}
+
+/// After a fan-out (or a resend): each reporting datagram leg's ring gets
+/// the counter and bytes it carried. A leg's fold starts when its peer is
+/// known to report and its media rides datagrams; a re-dialled leg starts a
+/// new one.
+fn note_sent_for_recv(shared: &Shared, sent: &[(String, u64, u64)]) {
+    use crate::transport::realtime_av_alm::controller::wire::CAP_RECV;
+    let legs: Vec<(String, [u8; 16], u64, u64)> = {
+        let a = Shared::lock(&shared.alm);
+        let out = Shared::lock(&shared.out_legs);
+        sent.iter()
+            .filter(|(p, _, _)| a.has_cap(p, CAP_RECV))
+            .filter_map(|(p, c, b)| {
+                out.get(p)
+                    .filter(|l| l.media.uses_datagrams())
+                    .map(|l| (p.clone(), l.link_id, *c, *b))
+            })
+            .collect()
+    };
+    if legs.is_empty() {
+        return;
+    }
+    let mut folds = Shared::lock(&shared.recv_folds);
+    for (p, link, counter, bytes) in legs {
+        let fresh = folds.get(&p).is_none_or(|f| f.link() != link);
+        if fresh {
+            let max_chunk = shared
+                .transport
+                .av_link_limits(&link)
+                .map_or(u64::from(u16::MAX), |(_, d)| d as u64);
+            folds.insert(p.clone(), recv::LegFold::new(link, max_chunk));
+        }
+        if let Some(f) = folds.get_mut(&p) {
+            f.on_sent(counter, bytes);
+        }
+    }
+}
+
+/// Once per offer period: one report per inbound datagram media link that
+/// carried media since its last, to a peer that reports, as a datagram on
+/// the reverse direction of that link. Never through `send_control_to`
+/// (that path retries and settles the leg), never resent.
+fn send_recv_reports(shared: &Shared) {
+    use crate::transport::realtime_av_alm::controller::wire::{encode_recv, CAP_RECV};
+    let now = Shared::lock(&shared.alm).now_ms();
+    let last = shared.recv_sent_ms.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < alm::OFFER_EVERY_MS {
+        return;
+    }
+    shared.recv_sent_ms.store(now.max(1), Ordering::Relaxed);
+    let due: Vec<(String, Vec<u8>)> = {
+        let a = Shared::lock(&shared.alm);
+        // A node that does not advertise the bit (a v45.0.0 build, or the
+        // test seam's) reports nothing.
+        if a.caps_bits() & CAP_RECV == 0 {
+            return;
+        }
+        let mut t = Shared::lock(&shared.recv_tallies);
+        t.iter_mut()
+            .filter(|(link, (peer, _))| {
+                a.has_cap(peer, CAP_RECV) && shared.transport.av_link_carries_datagrams(link)
+            })
+            .filter_map(|(link, (peer, tally))| {
+                tally
+                    .take_report(*link)
+                    .map(|r| (peer.clone(), encode_recv(&r)))
+            })
+            .collect()
+    };
+    for (peer, frame) in due {
+        let sender = Shared::lock(&shared.in_senders).get(&peer).cloned();
+        let ok = sender.is_some_and(|s| s.send_datagram(&frame).is_ok());
+        shared.count(if ok {
+            crate::observability::ALM_RECV_SENT
+        } else {
+            crate::observability::ALM_RECV_SEND_FAILED
+        });
+    }
+}
+
+/// A RECV from `peer`: folded against what this node sent on its leg to
+/// `peer`, into the uplink meter.
+async fn fold_recv(
+    shared: &Arc<Shared>,
+    peer: &str,
+    r: &crate::transport::realtime_av_alm::controller::wire::RecvReport,
+) {
+    let next = shared
+        .publisher
+        .lock()
+        .await
+        .dispatcher_mut()
+        .next_counter(&peer.to_owned());
+    let Some(next) = next else {
+        shared.count(crate::observability::ALM_RECV_OTHER_LINK);
+        return;
+    };
+    let now = Shared::lock(&shared.alm).now_ms();
+    let outcome = match Shared::lock(&shared.recv_folds).get_mut(peer) {
+        Some(f) => f.on_report(now, r, next),
+        None => recv::Fold::OtherLink,
+    };
+    if let Some(l) = outcome.label() {
+        shared.count(l);
+    }
+    if let recv::Fold::Folded {
+        judged,
+        lost,
+        delivered,
+        ..
+    } = outcome
+    {
+        Shared::lock(&shared.alm).on_reported(peer, judged, lost, delivered);
+    }
 }
 
 /// v45 — what this node is sent of `stream` may change: a new receive view.
@@ -6611,6 +6792,7 @@ async fn alm_tick(shared: &Arc<Shared>, sent_expired: &mut HashMap<[u8; 16], Leg
         }
     }
     sent_expired.retain(|l, _| legs.iter().any(|(_, x)| x == l));
+    send_recv_reports(shared);
     let tier = shared
         .load
         .as_ref()

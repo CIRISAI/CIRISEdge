@@ -203,6 +203,9 @@ pub(super) struct AlmState {
     draining_parent: BTreeMap<StreamId, String>,
     last_primary: BTreeMap<StreamId, Option<String>>,
     egress: EgressMeter,
+    /// v45.1 (RECV) — the last closed egress window's (qualifying, lossy,
+    /// congested).
+    last_egress: Option<(u32, u32, bool)>,
     leg_queue_ms: BTreeMap<String, f64>,
     members: Vec<String>,
     tier: ServiceTier,
@@ -294,6 +297,7 @@ impl AlmState {
         Self {
             me: me.to_owned(),
             egress: EgressMeter::new(cfg.meter_window_ms, cfg.congestion_queue_ms),
+            last_egress: None,
             cfg,
             t0: Instant::now(),
             rng: SplitMix64(seed),
@@ -649,6 +653,18 @@ impl AlmState {
 
     /// C1, sender side: `bytes` the uplink's links proved delivered
     /// (`docs/AV_ALM_DESIGN.md` §5.1).
+    /// v45.1 (RECV) — `peer`'s report folded: into the uplink meter.
+    pub(super) fn on_reported(&mut self, peer: &str, judged: u64, lost: u64, delivered: u64) {
+        let now = self.now_ms();
+        self.egress.on_reported(now, peer, judged, lost, delivered);
+    }
+
+    /// v45.1 (RECV) — the last closed egress window's reporting legs: how
+    /// many qualified, how many of those were lossy, and the verdict.
+    pub(super) fn last_egress(&self) -> Option<(u32, u32, bool)> {
+        self.last_egress
+    }
+
     pub(super) fn on_delivered(&mut self, bytes: u64) {
         let now = self.now_ms();
         self.egress.on_delivered(now, bytes);
@@ -1334,6 +1350,7 @@ impl AlmState {
 
         // C2: one egress window feeds every admission on this uplink.
         if let Some(w) = self.egress.roll(now) {
+            self.last_egress = Some((w.qualifying, w.lossy, w.congested));
             let streams: Vec<StreamId> = self.relays.keys().copied().collect();
             let mut shed: Vec<(StreamId, String)> = Vec::new();
             for s in streams {
@@ -1869,7 +1886,7 @@ mod tests {
                 WireFrame::Control(cf) => out.extend(to.on_control(from, cf, 20.0)),
                 WireFrame::Keyframe(r) => out.extend(to.on_keyframe_request(from, r, None, None).0),
                 // Media-plane: not a controller message.
-                WireFrame::Nack(_) => {}
+                WireFrame::Nack(_) | WireFrame::Recv(_) => {}
             }
         }
         out
@@ -2198,7 +2215,7 @@ mod tests {
                             q.push_back((to, r));
                         }
                     }
-                    WireFrame::Nack(_) => {}
+                    WireFrame::Nack(_) | WireFrame::Recv(_) => {}
                     WireFrame::Keyframe(k) => {
                         for r in self.nodes[to]
                             .on_keyframe_request(NAMES[from], k, None, None)
@@ -3466,7 +3483,7 @@ mod tests {
                 while let Some((from, o)) = q.pop_front() {
                     let to = Self::idx(&o.to);
                     match decode(&o.frame, NAMES[from]).expect("decodes") {
-                        WireFrame::Nack(_) => {}
+                        WireFrame::Nack(_) | WireFrame::Recv(_) => {}
                         WireFrame::Caps(c) => {
                             self.nodes[to].on_caps(NAMES[from], c);
                         }

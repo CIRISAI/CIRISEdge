@@ -995,6 +995,8 @@ mod tests {
                     max_queue_ms: 0.0,
                     congested: false,
                     capacity_bps: None,
+                    qualifying: 0,
+                    lossy: 0,
                 },
                 &mut log,
             );
@@ -1031,6 +1033,8 @@ mod tests {
             max_queue_ms: 500.0,
             congested: true,
             capacity_bps: Some(real),
+            qualifying: 0,
+            lossy: 0,
         };
         let shed = a.on_egress_window(1000, &w, &mut log);
         assert_eq!(
@@ -1052,6 +1056,8 @@ mod tests {
             max_queue_ms: if congested { 500.0 } else { 0.0 },
             congested,
             capacity_bps: congested.then_some(sent_bps),
+            qualifying: 0,
+            lossy: 0,
         }
     }
 

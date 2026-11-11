@@ -1688,7 +1688,7 @@ mod leviculum_link {
         /// never retried: an interface with no room sheds it
         /// (`DropReason::DatagramShed`, `av_datagram_shed`) and the receiver
         /// sees the sequence gap.
-        fn send_datagram(&self, bytes: &[u8]) -> Result<(), AvDispatcherError> {
+        pub(crate) fn send_datagram(&self, bytes: &[u8]) -> Result<(), AvDispatcherError> {
             use leviculum_core::SendError;
             use leviculum_std::error::Error as LevError;
 

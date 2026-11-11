@@ -3696,3 +3696,90 @@ async fn hop_v3_chunks_arrive_and_are_repaired() {
         r.diag
     );
 }
+
+/// What one RECV run saw: A's reports, B's folds, and whether B's uplink
+/// windows ever showed a lossy reporting leg.
+struct RecvRun {
+    sent: u64,
+    received: u64,
+    folded_lossy: bool,
+    diag: String,
+}
+
+/// B publishes 300 B audio frames at 50/s to A for 8 s over a datagram
+/// leg; A loses one datagram in every `lose_every` (0: none). `report`
+/// false withholds `CAP_RECV` from A's `CAPS`.
+async fn recv_run(tag: &str, lose_every: u64, report: bool) -> RecvRun {
+    use ciris_edge::transport::realtime_av_alm::controller::wire::CAP_RECV;
+    let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    if !report {
+        a.transport.set_av_caps_withheld_for_test(CAP_RECV);
+    }
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&ca, 1).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            cb.leg_uses_datagrams(&a.key.key_id) == Some(true)
+        })
+        .await,
+        "B's leg to A rides datagrams"
+    );
+    let mut folded_lossy = false;
+    for n in 0..400u64 {
+        if lose_every > 0 && n % lose_every == lose_every - 1 {
+            a.transport.lose_next_datagrams_for_test(1);
+        }
+        cb.publish(Frame::opaque(body("B", n)))
+            .await
+            .expect("audio");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        folded_lossy |= cb.uplink_reports().is_some_and(|(_, lossy, _)| lossy > 0);
+    }
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    folded_lossy |= cb.uplink_reports().is_some_and(|(_, lossy, _)| lossy > 0);
+    RecvRun {
+        sent: av(&a.metrics, "alm_recv_sent"),
+        received: av(&b.metrics, "alm_recv_received"),
+        folded_lossy,
+        diag: format!("{}\n{}", call_diag("A", &ca, a), call_diag("B", &cb, b)),
+    }
+}
+
+/// **Real datagram loss reaches the sender** (RECV, admission-uplink §5):
+/// A loses one datagram in ten; its reports ride datagrams on the reverse
+/// of B's link to B's leg reader, and B's uplink window reads its one
+/// reporting leg as lossy. Before RECV a datagram leg counted every send as
+/// delivered and B could see no loss at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn real_datagram_loss_reaches_the_sender() {
+    let _call = one_call().await;
+    let r = recv_run("alm2-recv", 10, true).await;
+    assert!(
+        r.sent >= 5 && r.received >= 5 && r.folded_lossy,
+        "A sent {} reports, B got {}, B folded a lossy leg {}\n{}",
+        r.sent,
+        r.received,
+        r.folded_lossy,
+        r.diag
+    );
+}
+
+/// A peer without `CAP_RECV` (a v45.0.0 build) is sent no report and its
+/// leg keeps count-on-send: nothing is folded, nothing lossy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn no_recv_from_a_v45_0_peer_keeps_todays_behaviour() {
+    let _call = one_call().await;
+    let r = recv_run("alm2-norecv", 10, false).await;
+    assert!(
+        r.sent == 0 && r.received == 0 && !r.folded_lossy,
+        "A sent {} reports, B got {}, B folded a lossy leg {}\n{}",
+        r.sent,
+        r.received,
+        r.folded_lossy,
+        r.diag
+    );
+}

@@ -28,8 +28,18 @@
 //!                   cold, a joiner's first switch point, not loss; bits
 //!                   2-7 zero and ignored) ‖ since u32_be (0 when bit 0 is
 //!                   clear)                                 (v45.1)
+//! RECV        0x09  link[8] ‖ next_hop u64_be ‖ opened u64_be
+//!                   ‖ opened_bytes u64_be ‖ lag_skipped u32_be  (v45.1)
 //! NACK        0x0A  link[8] ‖ base u64_be ‖ mask u32_be     (v45.1)
 //! ```
+//!
+//! **RECV** (v45.1, `45.1-admission-uplink.md` §2.1, §2.5.1; registry §1):
+//! what a receiver opened on one datagram media link (`link`: the first 8
+//! bytes of its id), cumulative from the link's start, so a lost report
+//! costs nothing. Periodic like `OFFER` ([`is_periodic`]): never resent.
+//! Sent only to a peer whose `CAPS` carry [`CAP_RECV`], once a second per
+//! link that carried media, as a datagram on the reverse direction of the
+//! reported link.
 //!
 //! **NACK** (v45.1, `docs/design/45.1-call-recovery.md` §e.1, registry
 //! `45.1-wire-registry.md` §1): the counters on one of the pair's links
@@ -121,6 +131,12 @@ pub const CAP_BINDING_V2: u32 = 1 << 5;
 /// the bit is never sent one.
 pub const CAP_KEYFRAME_REQUEST: u32 = 1 << 6;
 
+/// v45.1 — it reports what it opened on each datagram media link (`RECV`)
+/// and folds its children's reports into its uplink meter
+/// (`45.1-wire-registry.md` §1, bit 7). A peer without the bit is never sent
+/// a RECV, and its leg keeps count-on-send.
+pub const CAP_RECV: u32 = 1 << 7;
+
 /// v45.1 — it answers `NACK` on the links it sends media on, and it holds a
 /// gap it NACKed as recovering (`45.1-wire-registry.md` §1, bit 8). A peer
 /// without the bit is never sent a NACK, never answered one, and never has a
@@ -141,6 +157,7 @@ pub const CAPS_THIS_BUILD: u32 = CAP_C3_V1
     | CAP_LINK_DATAGRAMS
     | CAP_BINDING_V2
     | CAP_KEYFRAME_REQUEST
+    | CAP_RECV
     | CAP_FRAGMENT_NACK;
 
 const KIND_CAPS: u8 = 0x01;
@@ -151,6 +168,7 @@ const KIND_REFUSE: u8 = 0x05;
 const KIND_SHED: u8 = 0x06;
 const KIND_OFFER: u8 = 0x07;
 const KIND_KEYFRAME_REQUEST: u8 = 0x08;
+const KIND_RECV: u8 = 0x09;
 const KIND_NACK: u8 = 0x0A;
 
 /// `KEYFRAME_REQUEST` flags: `since` is present.
@@ -187,7 +205,7 @@ pub fn is_control_frame(frame: &[u8]) -> bool {
 /// other kind changes state on one side only and must arrive.
 #[must_use]
 pub fn is_periodic(frame: &[u8]) -> bool {
-    frame.len() > 5 && frame[5] == KIND_OFFER
+    frame.len() > 5 && (frame[5] == KIND_OFFER || frame[5] == KIND_RECV)
 }
 
 /// v45.1 — one `KEYFRAME_REQUEST`: a switch point wanted on `(stream,
@@ -218,6 +236,35 @@ pub struct Nack {
     pub base: u64,
     /// Bit `i`: counter `base + i` is missing. Never zero.
     pub mask: u32,
+}
+
+/// v45.1 — one `RECV`: cumulative counts of what the receiver opened on one
+/// datagram media link (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecvReport {
+    /// The first 8 bytes of the reported link's id.
+    pub link_tag: [u8; 8],
+    /// One past the highest outer hop counter opened on it; 0 if none.
+    pub next_hop: u64,
+    /// Chunks whose outer hop seal opened on it.
+    pub opened: u64,
+    /// Their wire bytes.
+    pub opened_bytes: u64,
+    /// Chunks the receiver dropped by age before opening (its own lag),
+    /// saturating.
+    pub lag_skipped: u32,
+}
+
+/// Encode a `RECV` (42 bytes).
+#[must_use]
+pub fn encode_recv(r: &RecvReport) -> Vec<u8> {
+    let mut v = header(KIND_RECV, 36);
+    v.extend_from_slice(&r.link_tag);
+    v.extend_from_slice(&r.next_hop.to_be_bytes());
+    v.extend_from_slice(&r.opened.to_be_bytes());
+    v.extend_from_slice(&r.opened_bytes.to_be_bytes());
+    v.extend_from_slice(&r.lag_skipped.to_be_bytes());
+    v
 }
 
 /// Encode a `NACK` (26 bytes).
@@ -263,6 +310,8 @@ pub enum WireFrame {
     Keyframe(KeyframeRequest),
     /// v45.1 — a NACK from the link's peer.
     Nack(Nack),
+    /// v45.1 — a receiver report from the link's peer.
+    Recv(RecvReport),
 }
 
 /// Why a frame was refused.
@@ -569,6 +618,17 @@ pub fn decode(frame: &[u8], peer: &str) -> Result<WireFrame, WireError> {
                 layer,
                 since: (flags & KF_SINCE != 0).then_some(since),
                 cold: flags & KF_COLD != 0,
+            })
+        }
+        KIND_RECV => {
+            let mut link_tag = [0u8; 8];
+            link_tag.copy_from_slice(r.take(8)?);
+            WireFrame::Recv(RecvReport {
+                link_tag,
+                next_hop: r.u64()?,
+                opened: r.u64()?,
+                opened_bytes: r.u64()?,
+                lag_skipped: r.u32()?,
             })
         }
         KIND_NACK => {
@@ -954,6 +1014,33 @@ mod tests {
             decode(&both, "x"),
             Ok(WireFrame::Keyframe(req(Some(9), true)))
         );
+    }
+
+    /// KAT — v45.1 `RECV` (`45.1-admission-uplink.md` §2.5.1), byte for
+    /// byte; 42 bytes; short or trailing is malformed; periodic (a refused
+    /// one is never resent).
+    #[test]
+    fn recv_report_kat() {
+        let r = RecvReport {
+            link_tag: [1, 2, 3, 4, 5, 6, 7, 8],
+            next_hop: 1000,
+            opened: 990,
+            opened_bytes: 397_980,
+            lag_skipped: 3,
+        };
+        let f = encode_recv(&r);
+        assert_eq!(
+            hex::encode(&f),
+            "43414c4d0109010203040506070800000000000003e800000000000003de000000000006129c00000003"
+        );
+        assert_eq!(f.len(), 42);
+        assert_eq!(decode(&f, "x"), Ok(WireFrame::Recv(r)));
+        assert_eq!(decode(&f[..41], "x"), Err(WireError::Malformed));
+        let mut t = f.clone();
+        t.push(0);
+        assert_eq!(decode(&t, "x"), Err(WireError::Malformed));
+        assert!(is_control_frame(&f) && is_periodic(&f));
+        assert_eq!(CAPS_THIS_BUILD & CAP_RECV, CAP_RECV);
     }
 
     /// KAT — v45.1 `NACK`, byte for byte: link 01..08, base 0x0102030405060708,

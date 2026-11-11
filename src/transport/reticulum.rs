@@ -6248,6 +6248,13 @@ impl ReticulumTransport {
         self.av_sink.lose_next_datagrams(n);
     }
 
+    /// v45.1 (RECV) — whether the A/V link `link` has carried a datagram (its
+    /// media rides them).
+    #[must_use]
+    pub fn av_link_carries_datagrams(&self, link: &[u8; 16]) -> bool {
+        self.av_sink.carries_datagrams(&LinkId::new(*link))
+    }
+
     /// 45.1 test seam — this node's event loop takes `delay` before it handles
     /// each arriving datagram: a receiver under load, made deliberate so a
     /// witness never depends on what else runs on the box. `Duration::ZERO`

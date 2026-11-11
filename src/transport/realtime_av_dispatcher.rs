@@ -669,9 +669,9 @@ pub struct AvDispatcher {
     /// CIRISEdge#866 — where each retired `(transit key, link_id)` pair's
     /// counter stopped; a re-admission resumes it, never restarts it.
     link_seqs: crate::transport::realtime_av::LinkSeqLedger,
-    /// v45.1 §e.1 — the counter each leg the last fan-out sent on used
-    /// ([`Self::take_sent_counters`]).
-    sent_counters: Vec<(PeerKeyId, u64)>,
+    /// v45.1 §e.1 — the counter each leg the last fan-out sent on used, and
+    /// the wire bytes it carried ([`Self::take_sent_counters`]).
+    sent_counters: Vec<(PeerKeyId, u64, u64)>,
 }
 
 impl AvDispatcher {
@@ -1083,7 +1083,8 @@ impl AvDispatcher {
             let leg = match sent {
                 Ok(()) => {
                     state.note_sent(inner);
-                    self.sent_counters.push((subscriber.clone(), link_seq));
+                    self.sent_counters
+                        .push((subscriber.clone(), link_seq, wire.len() as u64));
                     state.next_link_seq = state.next_link_seq.wrapping_add(1);
                     state.burns = 0;
                     LegSend::Sent
@@ -1116,7 +1117,7 @@ impl AvDispatcher {
     /// v45.1 §e.1 — the counter each leg the last fan-out
     /// ([`Self::publish_inner_report`], [`Self::relay_inner_report`]) sent
     /// its chunk on, taken.
-    pub fn take_sent_counters(&mut self) -> Vec<(PeerKeyId, u64)> {
+    pub fn take_sent_counters(&mut self) -> Vec<(PeerKeyId, u64, u64)> {
         std::mem::take(&mut self.sent_counters)
     }
 
@@ -1133,7 +1134,7 @@ impl AvDispatcher {
         &mut self,
         subscriber: &PeerKeyId,
         inner: &InnerSealed,
-    ) -> Option<Result<u64, AvDispatcherError>> {
+    ) -> Option<Result<(u64, u64), AvDispatcherError>> {
         let state = self.subscribers.get_mut(subscriber)?;
         let link_seq = state.next_link_seq;
         // A resend is behind the leg's last chunk: its v3 delta is 0 (no
@@ -1143,9 +1144,13 @@ impl AvDispatcher {
             Err(e) => return Some(Err(e)),
         };
         let mut sent = state.sender.send_media(&wire).await;
+        let mut bytes = wire.len() as u64;
         if v3 && matches!(sent, Err(AvDispatcherError::ChunkTooLarge(_))) {
             match OutboundState::wire_v45(&state.transit_key, &state.link_id, inner, link_seq) {
-                Ok(w) => sent = state.sender.send_media(&w).await,
+                Ok(w) => {
+                    bytes = w.len() as u64;
+                    sent = state.sender.send_media(&w).await;
+                }
                 Err(e) => return Some(Err(e)),
             }
         }
@@ -1153,7 +1158,7 @@ impl AvDispatcher {
             Ok(()) => {
                 state.next_link_seq = state.next_link_seq.wrapping_add(1);
                 state.burns = 0;
-                Ok(link_seq)
+                Ok((link_seq, bytes))
             }
             Err(AvDispatcherError::LinkGone(why)) => {
                 self.subscribers.remove(subscriber);
@@ -1165,6 +1170,13 @@ impl AvDispatcher {
                 Err(e)
             }
         })
+    }
+
+    /// v45.1 (RECV) — the next hop counter on `subscriber`'s leg: nothing at
+    /// or past it was ever sent there.
+    #[must_use]
+    pub fn next_counter(&self, subscriber: &PeerKeyId) -> Option<u64> {
+        self.subscribers.get(subscriber).map(|s| s.next_link_seq)
     }
 
     /// W27 — send `subscriber`'s chunks in hop layout v3 (its peer said
@@ -1581,7 +1593,7 @@ mod tests {
             .await
             .expect("a leg")
             .expect("sent");
-        assert_eq!(r, 3, "a resend takes the next counter");
+        assert_eq!(r.0, 3, "a resend takes the next counter");
         assert_eq!(open(&rx.try_recv().expect("resend"), 3), (2, 0), "no claim");
         d.publish_inner(inner(&dek, 5, 64)).await.expect("sent");
         assert_eq!(open(&rx.try_recv().expect("next"), 4), (5, 1));
@@ -1620,7 +1632,13 @@ mod tests {
         let burned: Vec<u64> = (0..10).filter_map(|_| d.burn_counter(&c)).collect();
         assert_eq!(burned, (0..MAX_BURNS).collect::<Vec<_>>());
         d.publish_inner(inner(&dek, 0, 64)).await.expect("sent");
-        assert_eq!(d.take_sent_counters(), vec![(c.clone(), MAX_BURNS)]);
+        let sent = d.take_sent_counters();
+        assert_eq!(
+            sent.iter()
+                .map(|(p, n, _)| (p.clone(), *n))
+                .collect::<Vec<_>>(),
+            vec![(c.clone(), MAX_BURNS)]
+        );
         assert!(d.take_sent_counters().is_empty(), "taken once");
         let sealed = SealedAvChunk::from_bytes(&rx.try_recv().expect("chunk")).expect("parses");
         let opened = open_hop_outer(&sealed, &[0x31; 32], b"c", 0, 0).expect("in the slack");

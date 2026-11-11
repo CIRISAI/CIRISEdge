@@ -382,6 +382,15 @@ impl AvSink {
             .store(n, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// v45.1 (RECV) — whether `link_id` has carried a datagram.
+    pub(crate) fn carries_datagrams(&self, link_id: &LinkId) -> bool {
+        self.links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .datagram_highest
+            .contains_key(link_id)
+    }
+
     /// Test seam — the event loop takes `delay` before it handles each
     /// arriving datagram, so it drains leviculum's data plane slower than a
     /// loopback link fills it (`Duration::ZERO` ends it).

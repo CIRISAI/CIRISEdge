@@ -342,6 +342,12 @@ pub struct EgressWindow {
     /// The meter's verdict over its trailing span: the UPLINK is the
     /// bottleneck (`docs/AV_ALM_DESIGN.md` §5.1). See [`EgressMeter`].
     pub congested: bool,
+    /// v45.1 (RECV) — reporting legs that qualified in this window, and how
+    /// many of them were lossy. The window is uplink-lossy when more than
+    /// half were.
+    pub qualifying: u32,
+    /// v45.1 (RECV) — see [`Self::qualifying`].
+    pub lossy: u32,
     /// What the uplink demonstrably carries when [`Self::congested`]: the p10
     /// delivery rate of the span's backpressured windows, in the units
     /// commitments are priced in, times [`UPLINK_SAFETY_MARGIN`]. `None` when
@@ -366,6 +372,25 @@ pub const UPLINK_REFUSAL_WINDOWS: usize = 3;
 pub const UPLINK_PERCENTILE: f64 = 10.0;
 /// The margin on the demonstrated rate (§5.1, §6 "give grace, stay safe").
 pub const UPLINK_SAFETY_MARGIN: f64 = 0.75;
+
+/// v45.1 (RECV, `45.1-admission-uplink.md` §2.2) — a leg qualifies in a
+/// window when its reports judged at least this many chunks.
+pub const RECV_QUALIFY_CHUNKS: u64 = 20;
+/// v45.1 — a leg's judged and lost counts carry over until they qualify, for
+/// at most this many windows, then start again (an audio-only leg at 60 ms
+/// packets is 16.7 chunks/s; edge's keepalive and Opus DTX are never 20 in 3).
+pub const RECV_CARRY_WINDOWS: u32 = 3;
+/// v45.1 — a qualifying leg is lossy at this reported loss share (the
+/// selector's `degraded_loss`).
+pub const RECV_LOSSY_SHARE: f64 = 0.05;
+
+/// v45.1 — one reporting leg's judged and lost chunks not yet qualified.
+#[derive(Debug, Clone, Copy, Default)]
+struct Reported {
+    judged: u64,
+    lost: u64,
+    windows: u32,
+}
 
 /// One closed window as the span keeps it.
 #[derive(Debug, Clone, Copy, Default)]
@@ -415,6 +440,8 @@ pub struct EgressMeter {
     max_queue: f64,
     dropped_bytes: u64,
     span: std::collections::VecDeque<SpanWindow>,
+    /// v45.1 (RECV) — each reporting leg's counts not yet qualified.
+    reported: std::collections::BTreeMap<String, Reported>,
 }
 
 impl EgressMeter {
@@ -429,7 +456,47 @@ impl EgressMeter {
             max_queue: 0.0,
             dropped_bytes: 0,
             span: std::collections::VecDeque::new(),
+            reported: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// v45.1 (RECV, `45.1-admission-uplink.md` §2.2) — `leg`'s receiver
+    /// reported `judged` chunks whose fate it knows, `lost` of them lost,
+    /// and `delivered` bytes opened (already clamped to what was sent).
+    /// Delivery is booked now; loss reaches the verdict only in a window
+    /// where most qualifying legs were lossy ([`Self::roll`]): one child's
+    /// bad downlink never caps the uplink.
+    pub fn on_reported(&mut self, now_ms: u64, leg: &str, judged: u64, lost: u64, delivered: u64) {
+        self.window_start.get_or_insert(now_ms);
+        self.cur.delivered_bytes += delivered;
+        let r = self.reported.entry(leg.to_owned()).or_default();
+        r.judged = r.judged.saturating_add(judged);
+        r.lost = r.lost.saturating_add(lost.min(judged));
+    }
+
+    /// v45.1 — forget `leg` (its link closed).
+    pub fn forget_leg(&mut self, leg: &str) {
+        self.reported.remove(leg);
+    }
+
+    /// v45.1 — at a window's close: the qualifying legs, the lossy ones
+    /// among them, and their loss (the carry-over kept for the rest).
+    #[allow(clippy::cast_precision_loss)]
+    fn judge_reports(&mut self) -> (u32, u32, u64) {
+        let (mut qualifying, mut lossy, mut lost) = (0u32, 0u32, 0u64);
+        self.reported.retain(|_, r| {
+            if r.judged >= RECV_QUALIFY_CHUNKS {
+                qualifying += 1;
+                if r.lost as f64 >= RECV_LOSSY_SHARE * r.judged as f64 {
+                    lossy += 1;
+                }
+                lost += r.lost;
+                return false;
+            }
+            r.windows += 1;
+            r.windows < RECV_CARRY_WINDOWS
+        });
+        (qualifying, lossy, lost)
     }
 
     fn span_windows(&self) -> usize {
@@ -467,7 +534,17 @@ impl EgressMeter {
             return None;
         }
         let secs = self.window_ms as f64 / 1_000.0;
-        let closed = std::mem::take(&mut self.cur);
+        let mut closed = std::mem::take(&mut self.cur);
+        // v45.1 (RECV) — in a window where most qualifying legs were lossy,
+        // the reported loss is the uplink's: it counts as refused, out of
+        // what was counted sent, so the offered total is unchanged and the
+        // share is the reported loss share. Otherwise it reaches nothing.
+        let (qualifying, lossy, lost) = self.judge_reports();
+        if qualifying > 0 && 2 * lossy > qualifying {
+            let moved = lost.min(closed.sent_frames);
+            closed.sent_frames -= moved;
+            closed.refused_frames += moved;
+        }
         self.span.push_back(closed);
         while self.span.len() > self.span_windows() {
             self.span.pop_front();
@@ -480,6 +557,8 @@ impl EgressMeter {
             max_queue_ms: self.max_queue,
             congested: capacity_bps.is_some(),
             capacity_bps,
+            qualifying,
+            lossy,
         };
         self.dropped_bytes = 0;
         self.max_queue = 0.0;
@@ -561,6 +640,104 @@ mod tests {
 
     fn at(epoch: u64, seq: u64) -> ChunkPos {
         ChunkPos { epoch, seq }
+    }
+
+    /// One second of `legs` reporting legs: each sent 50 chunks of 400 B
+    /// and judged 50, the first `lossy` of them losing `lost` each.
+    fn reported_second(m: &mut EgressMeter, t: u64, legs: usize, lossy: usize, lost: u64) {
+        for i in 0..legs {
+            for _ in 0..50 {
+                m.on_sent(t, 400, 0.0);
+            }
+            let l = if i < lossy { lost } else { 0 };
+            m.on_reported(t, &format!("leg{i}"), 50, l, (50 - l) * 400);
+        }
+    }
+
+    /// **One lossy child does not cap the uplink** (RECV §2.2): 8 qualifying
+    /// legs, 1 at 30 % reported loss, for 30 windows: no verdict.
+    #[test]
+    fn one_lossy_child_does_not_cap_the_uplink() {
+        let mut m = EgressMeter::new(1_000, 0);
+        for w in 0..30u64 {
+            reported_second(&mut m, w * 1_000, 8, 1, 15);
+            let win = m.roll((w + 1) * 1_000).expect("a window");
+            assert_eq!((win.qualifying, win.lossy), (8, 1));
+            assert!(!win.congested, "window {w}");
+        }
+    }
+
+    /// **Majority loss caps within 3 windows**: 5 clean windows, then 6 of
+    /// 8 legs at 10 % reported loss: no verdict after the first and second
+    /// lossy windows, one at the roll of the third, from reported delivery.
+    /// 2 of 3 lossy is a majority; 1 of 2 is not.
+    #[test]
+    fn majority_loss_caps_within_3_windows() {
+        let mut m = EgressMeter::new(1_000, 0);
+        for w in 0..5u64 {
+            reported_second(&mut m, w * 1_000, 8, 0, 0);
+            assert!(!m.roll((w + 1) * 1_000).expect("w").congested);
+        }
+        for (k, w) in (5..8u64).enumerate() {
+            reported_second(&mut m, w * 1_000, 8, 6, 5);
+            let win = m.roll((w + 1) * 1_000).expect("w");
+            assert_eq!(win.congested, k == 2, "lossy window {}", k + 1);
+            if k == 2 {
+                // From reported delivery (8 legs × (50 − loss) × 400 B per
+                // window), rescaled to sent units, × 0.75: between the two.
+                let delivered = (2.0 * 50.0 + 6.0 * 45.0) * 400.0 * 8.0;
+                let sent = 8.0 * 50.0 * 400.0 * 8.0;
+                let c = win.capacity_bps.expect("a ceiling");
+                assert!(
+                    UPLINK_SAFETY_MARGIN * delivered <= c && c < UPLINK_SAFETY_MARGIN * sent,
+                    "{c} not in [{}, {})",
+                    UPLINK_SAFETY_MARGIN * delivered,
+                    UPLINK_SAFETY_MARGIN * sent
+                );
+            }
+        }
+        for (legs, lossy, verdict) in [(3, 2, true), (2, 1, false)] {
+            let mut m = EgressMeter::new(1_000, 0);
+            for w in 0..8u64 {
+                reported_second(&mut m, w * 1_000, legs, if w >= 5 { lossy } else { 0 }, 5);
+                let win = m.roll((w + 1) * 1_000).expect("w");
+                if w == 7 {
+                    assert_eq!(win.congested, verdict, "{lossy} of {legs}");
+                }
+            }
+        }
+    }
+
+    /// **An audio-only leg at 60 ms reaches a verdict** through the
+    /// carry-over (16.7 chunks/s qualifies every 2 windows), and silence (2
+    /// keepalives/s) never qualifies.
+    #[test]
+    fn an_audio_only_leg_at_60_ms_reaches_a_verdict() {
+        let mut m = EgressMeter::new(1_000, 0);
+        let mut verdict = false;
+        for w in 0..30u64 {
+            for i in 0..8 {
+                for _ in 0..17 {
+                    m.on_sent(w * 1_000, 120, 0.0);
+                }
+                let lost = if i < 6 && w >= 6 { 2 } else { 0 };
+                m.on_reported(w * 1_000, &format!("a{i}"), 17, lost, (17 - lost) * 120);
+            }
+            verdict |= m.roll((w + 1) * 1_000).expect("w").congested;
+        }
+        assert!(verdict, "the 60 ms legs qualify through the carry-over");
+
+        let mut m = EgressMeter::new(1_000, 0);
+        for w in 0..30u64 {
+            for i in 0..8 {
+                m.on_sent(w * 1_000, 40, 0.0);
+                m.on_sent(w * 1_000, 40, 0.0);
+                m.on_reported(w * 1_000, &format!("s{i}"), 2, 0, 80);
+            }
+            let win = m.roll((w + 1) * 1_000).expect("w");
+            assert_eq!(win.qualifying, 0, "silence never qualifies");
+            assert!(!win.congested);
+        }
     }
 
     #[test]

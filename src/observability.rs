@@ -1091,6 +1091,24 @@ pub const AV_NACK_GAVE_UP: &str = "av_nack_gave_up";
 pub const AV_NACK_BURNED: &str = "av_nack_burned";
 /// W27 — a chunk read in hop layout v3 (the hop sender's delta with it).
 pub const AV_HOP_V3_RECEIVED: &str = "av_hop_v3_received";
+/// v45.1 RECV — a receiver report sent (one per datagram media link that
+/// carried media, per second).
+pub const ALM_RECV_SENT: &str = "alm_recv_sent";
+/// v45.1 RECV — a report the link refused (never resent).
+pub const ALM_RECV_SEND_FAILED: &str = "alm_recv_send_failed";
+/// v45.1 RECV — a report received.
+pub const ALM_RECV_RECEIVED: &str = "alm_recv_received";
+/// v45.1 RECV — a report for another link (the leg was re-dialled): ignored.
+pub const ALM_RECV_OTHER_LINK: &str = "alm_recv_other_link";
+/// v45.1 RECV — a report naming a counter never sent: ignored.
+pub const ALM_RECV_AHEAD: &str = "alm_recv_ahead";
+/// v45.1 RECV — a report whose counts cannot be: ignored.
+pub const ALM_RECV_INCONSISTENT: &str = "alm_recv_inconsistent";
+/// v45.1 RECV — a counter went backwards or past the sender's memory: the
+/// report is the new baseline, nothing folded.
+pub const ALM_RECV_REBASED: &str = "alm_recv_rebased";
+/// v45.1 RECV — a report claimed more bytes than were sent: clamped.
+pub const ALM_RECV_CLAMPED: &str = "alm_recv_clamped";
 /// v45.1 — reorder-window chunk slots passed at once because every leg
 /// delivering the stream proved (unbroken hop counter on its sealed link) it
 /// never sent them: a filtered layer, a shed, a standby. Not loss.
@@ -2298,6 +2316,14 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_NACK_GAVE_UP,
     AV_NACK_BURNED,
     AV_HOP_V3_RECEIVED,
+    ALM_RECV_SENT,
+    ALM_RECV_SEND_FAILED,
+    ALM_RECV_RECEIVED,
+    ALM_RECV_OTHER_LINK,
+    ALM_RECV_AHEAD,
+    ALM_RECV_INCONSISTENT,
+    ALM_RECV_REBASED,
+    ALM_RECV_CLAMPED,
     AV_REORDER_DECLINED,
     AV_CALL_END_FLUSH_UNCONFIRMED,
     AV_CALL_REPLACE_SWITCH_UNCONFIRMED,
