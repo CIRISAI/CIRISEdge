@@ -2400,7 +2400,9 @@ pub enum Received<T> {
 /// subscriber lags and is told; it never holds up the call.
 pub struct CallSubscription<T> {
     rx: broadcast::Receiver<T>,
-    shared: Arc<Shared>,
+    /// Where a lag is counted (not the call itself: a subscriber must not
+    /// keep the call's state alive).
+    metrics: Option<crate::observability::EdgeMetrics>,
     lagged: &'static str,
 }
 
@@ -2413,18 +2415,26 @@ impl<T> std::fmt::Debug for CallSubscription<T> {
 }
 
 impl<T: Clone> CallSubscription<T> {
-    /// The next item, or how many this subscriber missed; `None` once the
-    /// call ended and every held item was read.
+    /// The next item, or how many this subscriber missed; `None` once every
+    /// handle of the call was dropped and every held item was read (a left
+    /// call whose handles are still held just stays quiet).
     pub async fn recv(&mut self) -> Option<Received<T>> {
         match self.rx.recv().await {
             Ok(item) => Some(Received::Item(item)),
             Err(broadcast::error::RecvError::Lagged(n)) => {
-                for _ in 0..n {
-                    self.shared.count(self.lagged);
-                }
+                count_n(self.metrics.as_ref(), self.lagged, n);
                 Some(Received::Lagged(n))
             }
             Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+}
+
+/// Count `label` `n` times on `metrics` (`av_plane`).
+fn count_n(metrics: Option<&crate::observability::EdgeMetrics>, label: &'static str, n: u64) {
+    if let Some(m) = metrics {
+        for _ in 0..n {
+            m.inc_av_plane(label);
         }
     }
 }
@@ -2435,7 +2445,7 @@ impl<T: Clone> CallSubscription<T> {
 fn pipe<T: Clone + Send + 'static>(
     mut rx: broadcast::Receiver<T>,
     size: usize,
-    shared: Arc<Shared>,
+    metrics: Option<crate::observability::EdgeMetrics>,
     lagged: &'static str,
 ) -> (mpsc::Receiver<T>, tokio::task::JoinHandle<()>) {
     let (tx, out) = mpsc::channel::<T>(size);
@@ -2448,9 +2458,7 @@ fn pipe<T: Clone + Send + 'static>(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    for _ in 0..n {
-                        shared.count(lagged);
-                    }
+                    count_n(metrics.as_ref(), lagged, n);
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             }
@@ -3080,7 +3088,7 @@ impl Call {
         let (rx, task) = pipe(
             first,
             FRAMES_CHANNEL,
-            Arc::clone(&self.inner.shared),
+            self.inner.shared.metrics.clone(),
             crate::observability::AV_CALL_FRAMES_LAGGED,
         );
         Shared::lock(&self.inner.tasks).push(task);
@@ -3094,7 +3102,7 @@ impl Call {
         let (rx, task) = pipe(
             first,
             EVENTS_CHANNEL,
-            Arc::clone(&self.inner.shared),
+            self.inner.shared.metrics.clone(),
             crate::observability::AV_CALL_EVENTS_LAGGED,
         );
         Shared::lock(&self.inner.tasks).push(task);
@@ -3111,7 +3119,7 @@ impl Call {
     pub fn subscribe_frames(&self) -> CallSubscription<ReceivedFrame> {
         CallSubscription {
             rx: self.inner.frames_tx.subscribe(),
-            shared: Arc::clone(&self.inner.shared),
+            metrics: self.inner.shared.metrics.clone(),
             lagged: crate::observability::AV_CALL_FRAMES_LAGGED,
         }
     }
@@ -3123,7 +3131,7 @@ impl Call {
     pub fn subscribe_events(&self) -> CallSubscription<CallEvent> {
         CallSubscription {
             rx: self.inner.shared.events_tx.subscribe(),
-            shared: Arc::clone(&self.inner.shared),
+            metrics: self.inner.shared.metrics.clone(),
             lagged: crate::observability::AV_CALL_EVENTS_LAGGED,
         }
     }
