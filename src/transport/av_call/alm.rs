@@ -1664,14 +1664,19 @@ impl AlmState {
     /// `req.stream` (`published_last`: the newest `frame_seq` this node
     /// published framed on that class and layer, `None` if it never did) it
     /// may become the [`super::CallEvent::KeyframeRequested`] returned; at a
-    /// relay, one request to its own parent. Refused unless this node sends
-    /// `peer` the stream now; held to `peer`'s budget, then the key's
+    /// relay, one request to its own parent carrying `received_last` (the
+    /// newest `frame_seq` the relay itself took on that class and layer),
+    /// never the child's `since`: who has a bad link stays on the link it
+    /// was said on, and a frame lost below the relay is still owed. Refused
+    /// unless this node sends `peer` the stream now, with no answer of any
+    /// kind (counted here only); held to `peer`'s budget, then the key's
     /// interval.
     pub(super) fn on_keyframe_request(
         &mut self,
         peer: &str,
         req: KeyframeRequest,
         published_last: Option<u32>,
+        received_last: Option<u32>,
     ) -> (Vec<Outgoing>, Option<super::CallEvent>) {
         use crate::observability as o;
         self.label(o::AV_KEYFRAME_REQUEST_RECEIVED);
@@ -1713,7 +1718,7 @@ impl AlmState {
                 }
             };
         }
-        match self.keyframes.offer(now, key, req.since) {
+        match self.keyframes.offer(now, key, received_last) {
             Verdict::Emit(since) => (self.forward_keyframe(key, since), None),
             Verdict::Coalesced | Verdict::Satisfied => {
                 self.label(o::AV_KEYFRAME_REQUEST_COALESCED);
@@ -1753,8 +1758,12 @@ impl AlmState {
     }
 
     /// v45.1 — the trails whose interval ran: at the publisher, events; at a
-    /// relay or receiver, requests up.
-    pub(super) fn keyframe_tick(&mut self) -> (Vec<Outgoing>, Vec<super::CallEvent>) {
+    /// relay, requests up carrying the relay's own newest `frame_seq` now
+    /// (`received_last`), never a child's.
+    pub(super) fn keyframe_tick(
+        &mut self,
+        received_last: impl Fn(KfKey) -> Option<u32>,
+    ) -> (Vec<Outgoing>, Vec<super::CallEvent>) {
         let mut out = Vec::new();
         let mut events = Vec::new();
         let now = self.now_ms();
@@ -1763,6 +1772,7 @@ impl AlmState {
                 self.label(crate::observability::AV_KEYFRAME_REQUEST_RAISED);
                 events.push(Self::raised(key));
             } else {
+                let since = super::recovery::merge_since(since, received_last(key));
                 out.extend(self.forward_keyframe(key, since));
             }
         }
@@ -1818,7 +1828,7 @@ mod tests {
                     to.on_caps(from, c);
                 }
                 WireFrame::Control(cf) => out.extend(to.on_control(from, cf, 20.0)),
-                WireFrame::Keyframe(r) => out.extend(to.on_keyframe_request(from, r, None).0),
+                WireFrame::Keyframe(r) => out.extend(to.on_keyframe_request(from, r, None, None).0),
             }
         }
         out
@@ -2148,7 +2158,10 @@ mod tests {
                         }
                     }
                     WireFrame::Keyframe(k) => {
-                        for r in self.nodes[to].on_keyframe_request(NAMES[from], k, None).0 {
+                        for r in self.nodes[to]
+                            .on_keyframe_request(NAMES[from], k, None, None)
+                            .0
+                        {
                             q.push_back((to, r));
                         }
                     }
@@ -2379,7 +2392,7 @@ mod tests {
         let (ask, out) = m.nodes[B].request_keyframe(kf_key(sa), Some(42));
         assert_eq!((ask, out.len()), (KeyframeAsk::Coalesced, 0));
 
-        let (out, ev) = m.nodes[A].on_keyframe_request("b", req, Some(44));
+        let (out, ev) = m.nodes[A].on_keyframe_request("b", req, Some(44), None);
         assert!(out.is_empty(), "the publisher sends nothing up");
         assert_eq!(
             ev,
@@ -2390,19 +2403,19 @@ mod tests {
             })
         );
         // The relay C (also A's child) asks for the same loss: folded.
-        let (_, ev) = m.nodes[A].on_keyframe_request("c", kf(sa, Some(41)), Some(44));
+        let (_, ev) = m.nodes[A].on_keyframe_request("c", kf(sa, Some(41)), Some(44), None);
         assert_eq!(ev, None);
         // A's app answers with keyframe 45, marked: the folded ask is
         // answered, no trail goes out.
         m.nodes[A].on_own_switch_point(kf_key(sa), 45);
         m.advance(2_000);
-        let (out, events) = m.nodes[A].keyframe_tick();
+        let (out, events) = m.nodes[A].keyframe_tick(|_| None);
         assert!(out.is_empty() && events.is_empty(), "{events:?}");
         // A straggler that saw up to 44 is answered by 45 too.
-        let (_, ev) = m.nodes[A].on_keyframe_request("b", kf(sa, Some(44)), Some(47));
+        let (_, ev) = m.nodes[A].on_keyframe_request("b", kf(sa, Some(44)), Some(47), None);
         assert_eq!(ev, None);
         // One that lost 45 itself (saw 46) is new.
-        let (_, ev) = m.nodes[A].on_keyframe_request("b", kf(sa, Some(46)), Some(47));
+        let (_, ev) = m.nodes[A].on_keyframe_request("b", kf(sa, Some(46)), Some(47), None);
         assert!(ev.is_some());
         let a = &m.nodes[A];
         assert_eq!(
@@ -2425,22 +2438,29 @@ mod tests {
         let mut m = converged();
         let sa = m.sa;
         assert!(m.nodes[A]
-            .on_keyframe_request("b", kf(sa, Some(41)), Some(44))
+            .on_keyframe_request("b", kf(sa, Some(41)), Some(44), None)
             .1
             .is_some());
         assert!(m.nodes[A]
-            .on_keyframe_request("c", kf(sa, Some(41)), Some(44))
+            .on_keyframe_request("c", kf(sa, Some(41)), Some(44), None)
             .1
             .is_none());
         m.advance(500);
         assert!(
-            m.nodes[A].keyframe_tick().1.is_empty(),
+            m.nodes[A].keyframe_tick(|_| None).1.is_empty(),
             "inside the interval"
         );
         m.advance(500);
-        assert_eq!(m.nodes[A].keyframe_tick().1.len(), 1, "the one trail");
+        assert_eq!(
+            m.nodes[A].keyframe_tick(|_| None).1.len(),
+            1,
+            "the one trail"
+        );
         m.advance(5_000);
-        assert!(m.nodes[A].keyframe_tick().1.is_empty(), "and then nothing");
+        assert!(
+            m.nodes[A].keyframe_tick(|_| None).1.is_empty(),
+            "and then nothing"
+        );
     }
 
     /// **Through a relay.** B asks C (its parent here, as relay of A's
@@ -2451,25 +2471,30 @@ mod tests {
     fn a_relay_forwards_one_ask_and_folds_the_rest() {
         let mut m = converged();
         let sa = m.sa;
-        let (out, ev) = m.nodes[C].on_keyframe_request("b", kf(sa, Some(41)), None);
+        // The child saw up to 41; the relay itself took up to 50. What goes
+        // up is the relay's own 50: the child's 41 says who has a bad link,
+        // and a keyframe lost below the relay (say 50) is still owed.
+        let (out, ev) = m.nodes[C].on_keyframe_request("b", kf(sa, Some(41)), None, Some(50));
         assert_eq!(ev, None, "only the publisher raises");
         let (to, req) = only_keyframe(&out);
-        assert_eq!((to.as_str(), req), ("a", kf(sa, Some(41))));
-        let (out, _) = m.nodes[C].on_keyframe_request("b", kf(sa, Some(43)), None);
+        assert_eq!((to.as_str(), req), ("a", kf(sa, Some(50))));
+        let (out, _) = m.nodes[C].on_keyframe_request("b", kf(sa, Some(43)), None, Some(51));
         assert!(out.is_empty(), "folded at the relay");
         m.advance(1_000);
-        let (out, events) = m.nodes[C].keyframe_tick();
+        let (out, events) = m.nodes[C].keyframe_tick(|_| Some(52));
         assert!(events.is_empty());
         let (to, req) = only_keyframe(&out);
         assert_eq!(
             (to.as_str(), req.since),
-            ("a", Some(43)),
-            "the merged trail"
+            ("a", Some(52)),
+            "the trail carries the relay's own newest frame, read at the tick"
         );
-        // C holds no relay admission for B's own stream: not C's child there.
+        // C holds no relay admission for B's own stream: not C's child
+        // there, and refused with nothing on the wire at all.
         let sb = s(2);
-        let (out, _) = m.nodes[C].on_keyframe_request("b", kf(sb, Some(1)), None);
-        assert!(out.is_empty());
+        let (out, ev) = m.nodes[C].on_keyframe_request("b", kf(sb, Some(1)), None, Some(9));
+        assert!(out.is_empty(), "no answer, no error frame");
+        assert!(ev.is_none());
         assert_eq!(
             label_count(
                 &m.nodes[C],
@@ -2488,10 +2513,11 @@ mod tests {
         let mut m = converged();
         let sa = m.sa;
         let a = &mut m.nodes[A];
-        assert!(a
-            .on_keyframe_request("z", kf(sa, Some(1)), Some(5))
-            .1
-            .is_none());
+        let (out, ev) = a.on_keyframe_request("z", kf(sa, Some(1)), Some(5), None);
+        assert!(
+            out.is_empty() && ev.is_none(),
+            "a stranger gets no answer at all"
+        );
         assert_eq!(
             label_count(
                 a,
@@ -2502,7 +2528,7 @@ mod tests {
         let mut raised = 0;
         for _ in 0..10 {
             raised += usize::from(
-                a.on_keyframe_request("b", kf(sa, Some(1)), Some(5))
+                a.on_keyframe_request("b", kf(sa, Some(1)), Some(5), None)
                     .1
                     .is_some(),
             );
@@ -2516,7 +2542,7 @@ mod tests {
             label_count(a, crate::observability::AV_KEYFRAME_REQUEST_REFUSED_RATE),
             6
         );
-        let _ = a.on_keyframe_request("c", kf(sa, Some(1)), None);
+        let _ = a.on_keyframe_request("c", kf(sa, Some(1)), None, None);
         assert_eq!(
             label_count(
                 a,
@@ -2527,7 +2553,7 @@ mod tests {
         // The refused asks held nothing pending: the one trail is from the
         // three folded inside the budget.
         m.advance(1_000);
-        assert_eq!(m.nodes[A].keyframe_tick().1.len(), 1);
+        assert_eq!(m.nodes[A].keyframe_tick(|_| None).1.len(), 1);
     }
 
     /// A parent without `CAP_KEYFRAME_REQUEST` (a v45.0.0 build) is never
@@ -3380,7 +3406,10 @@ mod tests {
                             }
                         }
                         WireFrame::Keyframe(k) => {
-                            for r in self.nodes[to].on_keyframe_request(NAMES[from], k, None).0 {
+                            for r in self.nodes[to]
+                                .on_keyframe_request(NAMES[from], k, None, None)
+                                .0
+                            {
                                 q.push_back((to, r));
                             }
                         }

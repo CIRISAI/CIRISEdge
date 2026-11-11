@@ -1037,3 +1037,122 @@ fn leg_state_transitions() {
         ["connecting", "up", "lost"]
     );
 }
+
+const LEG1: [u8; 16] = [1; 16];
+const LEG2: [u8; 16] = [2; 16];
+
+/// 45.1 design §g (Q6): the same filtered-layer cycle as
+/// `a_filtered_layer_gap_delays_the_next_audio_chunk_by_the_window`, but the
+/// leg proves each gap: its hop counter ran unbroken from the cycle's t0
+/// chunk to its audio chunk, so t1 was never sent on it. The audio chunk is
+/// released at once, and the filtered chunk counts `declined`, not
+/// `skipped`.
+#[test]
+fn a_gap_the_only_leg_proves_never_sent_is_passed_at_once() {
+    let mut w = ReorderWindow::new();
+    let t0 = Instant::now();
+    let mut prev = None;
+    for k in 0..20u64 {
+        let at = t0 + Duration::from_millis(150 * k);
+        assert_eq!(
+            keys(&w.push_on(frame(S1, 1, 3 * k), at, LEG1, prev)),
+            vec![(1, 3 * k)]
+        );
+        assert_eq!(
+            keys(&w.push_on(frame(S1, 1, 3 * k + 2), at, LEG1, Some((1, 3 * k)))),
+            vec![(1, 3 * k + 2)],
+            "cycle {k}: the audio chunk is not held"
+        );
+        assert_eq!(w.next_deadline(), None, "nothing waits");
+        prev = Some((1, 3 * k + 2));
+    }
+    assert_eq!(w.counts().declined, 20);
+    assert_eq!(w.counts().skipped, 0);
+    assert_eq!(w.counts().released, 40);
+}
+
+/// Mutation of the above: the leg's hop counter skipped between the two
+/// chunks (`clean_since` `None`: the link lost or refused something), so it
+/// cannot say the gap was never sent. The gap is waited for and counted a
+/// skip, as before 45.1.
+#[test]
+fn a_leg_that_lost_a_chunk_cannot_pass_the_gap() {
+    let mut w = ReorderWindow::new();
+    let t = Instant::now();
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 1, 0), t, LEG1, None)),
+        vec![(1, 0)]
+    );
+    assert!(w.push_on(frame(S1, 1, 2), t, LEG1, None).is_empty(), "held");
+    let due = w.next_deadline().expect("a gap");
+    assert_eq!(keys(&w.tick(due)), vec![(1, 2)]);
+    assert_eq!((w.counts().declined, w.counts().skipped), (0, 1));
+}
+
+/// Mutation: a "never sent" that does not join what the leg accounted for
+/// is refused. The leg claims its previous chunk was 1, which it never
+/// delivered (0 was its last): chunk 1 may be in flight on it still.
+#[test]
+fn a_proof_from_a_chunk_the_leg_never_delivered_is_refused() {
+    let mut w = ReorderWindow::new();
+    let t = Instant::now();
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 1, 0), t, LEG1, None)),
+        vec![(1, 0)]
+    );
+    assert!(
+        w.push_on(frame(S1, 1, 3), t, LEG1, Some((1, 2))).is_empty(),
+        "1 and 2 still waited for"
+    );
+    assert_eq!(w.counts().declined, 0);
+    // An honest proof from 0 passes it.
+    let mut w = ReorderWindow::new();
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 1, 0), t, LEG1, None)),
+        vec![(1, 0)]
+    );
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 1, 3), t, LEG1, Some((1, 0)))),
+        vec![(1, 3)]
+    );
+    assert_eq!(w.counts().declined, 2);
+}
+
+/// Mutation: one leg's "never sent" does not pass a gap another leg still
+/// delivering the stream has not accounted for: a lying relay cannot make
+/// the receiver skip media a second path carries. When the second leg's
+/// copy of 2 arrives (it did carry 1), 1 is released, not skipped.
+#[test]
+fn one_legs_proof_does_not_pass_a_gap_another_leg_may_fill() {
+    let mut w = ReorderWindow::new();
+    let t = Instant::now();
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 1, 0), t, LEG1, None)),
+        vec![(1, 0)]
+    );
+    assert!(
+        w.push_on(frame(S1, 1, 0), t, LEG2, None).is_empty(),
+        "a copy"
+    );
+    let t1 = t + Duration::from_millis(10);
+    assert!(
+        w.push_on(frame(S1, 1, 2), t1, LEG1, Some((1, 0)))
+            .is_empty(),
+        "LEG1 proves 1 was not sent on it; LEG2 has not accounted for 1"
+    );
+    assert_eq!(w.counts().declined, 0);
+    let t2 = t + Duration::from_millis(20);
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 1, 1), t2, LEG2, Some((1, 0)))),
+        vec![(1, 1), (1, 2)]
+    );
+    assert_eq!((w.counts().declined, w.counts().skipped), (0, 0));
+    // A leg silent for a window no longer counts: LEG2 stops, LEG1's proof
+    // alone passes the next gap.
+    let t3 = t2 + REORDER_WINDOW_MAX;
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 1, 4), t3, LEG1, Some((1, 2)))),
+        vec![(1, 4)]
+    );
+    assert_eq!(w.counts().declined, 1);
+}

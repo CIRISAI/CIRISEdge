@@ -1050,6 +1050,10 @@ pub const AV_KEYFRAME_REQUEST_NO_PARENT: &str = "av_keyframe_request_no_parent";
 /// v45.1 — publisher: a `KeyframeRequested` event raised to the
 /// application.
 pub const AV_KEYFRAME_REQUEST_RAISED: &str = "av_keyframe_request_raised";
+/// v45.1 — reorder-window chunk slots passed at once because every leg
+/// delivering the stream proved (unbroken hop counter on its sealed link) it
+/// never sent them: a filtered layer, a shed, a standby. Not loss.
+pub const AV_REORDER_DECLINED: &str = "av_reorder_declined";
 /// v45 — a leg whose Channel did not prove the signed end delivered before
 /// the leave's ceiling ([`crate::transport::av_call::END_FLUSH_CEILING`]): it
 /// closed anyway.
@@ -2238,6 +2242,7 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_KEYFRAME_REQUEST_REFUSED_UNKNOWN_LAYER,
     AV_KEYFRAME_REQUEST_NO_PARENT,
     AV_KEYFRAME_REQUEST_RAISED,
+    AV_REORDER_DECLINED,
     AV_CALL_END_FLUSH_UNCONFIRMED,
     AV_CALL_REPLACE_SWITCH_UNCONFIRMED,
     AV_CALL_STREAM_TRUNCATED,

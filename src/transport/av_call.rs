@@ -1311,6 +1311,11 @@ pub struct ReorderCounts {
     pub frames_dropped: u64,
     /// v45 — frames being reassembled now (at most one per stream).
     pub frames_open: u64,
+    /// v45.1 — chunks passed at once, not waited for: every leg that
+    /// delivered the stream within the window proved, by an unbroken hop
+    /// counter on its own sealed link, that it never sent them (a layer it
+    /// filters, a shed, a standby). Not loss; never counted in `skipped`.
+    pub declined: u64,
 }
 
 /// One stream's window.
@@ -1324,7 +1329,22 @@ struct StreamWindow {
     /// When each recently released key was first seen (for the gap).
     released_at: VecDeque<((u64, u64), Instant)>,
     gap_ewma: Duration,
+    /// v45.1 — per leg (link id) delivering this stream: when it last
+    /// delivered, and the newest key through which it has accounted for
+    /// every chunk (delivered it, or proved it never sent it).
+    legs: HashMap<[u8; 16], LegMark>,
 }
+
+/// v45.1 — one leg's account of a stream (see [`ReorderWindow::push_on`]).
+#[derive(Debug, Clone, Copy)]
+struct LegMark {
+    last_at: Instant,
+    covered: Option<(u64, u64)>,
+}
+
+/// v45.1 — legs a stream's window remembers at most; past it, the one heard
+/// longest ago goes.
+const MAX_LEGS_PER_STREAM: usize = 8;
 
 impl StreamWindow {
     fn new() -> Self {
@@ -1334,7 +1354,62 @@ impl StreamWindow {
             buf: BTreeMap::new(),
             released_at: VecDeque::new(),
             gap_ewma: REORDER_GAP_PRIOR,
+            legs: HashMap::new(),
         }
+    }
+
+    /// v45.1 — leg `leg` delivered `key` at `now`; `clean_since`: the key of
+    /// the previous chunk of this stream it delivered, when nothing its
+    /// link carried was lost in between (the receive pump's proof). The
+    /// leg's account extends to `key` only when that proof joins what it
+    /// (or the window, by releasing or skipping) already accounted for.
+    fn mark_leg(
+        &mut self,
+        leg: [u8; 16],
+        key: (u64, u64),
+        clean_since: Option<(u64, u64)>,
+        now: Instant,
+    ) {
+        if !self.legs.contains_key(&leg) && self.legs.len() >= MAX_LEGS_PER_STREAM {
+            if let Some(oldest) = self
+                .legs
+                .iter()
+                .min_by_key(|(_, m)| m.last_at)
+                .map(|(l, _)| *l)
+            {
+                self.legs.remove(&oldest);
+            }
+        }
+        let resolved = self.next.map(|(e, n)| (e, n.saturating_sub(1)));
+        let m = self.legs.entry(leg).or_insert(LegMark {
+            last_at: now,
+            covered: None,
+        });
+        m.last_at = now;
+        let joined = clean_since.is_some_and(|prev| {
+            prev.0 == key.0
+                && prev < key
+                && (m.covered.is_some_and(|c| c >= prev) || resolved.is_some_and(|r| r >= prev))
+        });
+        if joined && m.covered.is_none_or(|c| c < key) {
+            m.covered = Some(key);
+        }
+    }
+
+    /// v45.1 — whether every chunk in `next..head` (one epoch) is proved
+    /// never sent by every leg that delivered this stream within the window.
+    fn gap_declined(&self, next: (u64, u64), head: (u64, u64), now: Instant) -> bool {
+        if next.0 != head.0 || head.1 == 0 {
+            return false;
+        }
+        let need = (head.0, head.1 - 1);
+        let window = self.window();
+        let mut active = self
+            .legs
+            .values()
+            .filter(|m| now.saturating_duration_since(m.last_at) < window)
+            .peekable();
+        active.peek().is_some() && active.all(|m| m.covered.is_some_and(|c| c >= need))
     }
 
     fn window(&self) -> Duration {
@@ -1398,11 +1473,44 @@ impl ReorderWindow {
     }
 
     /// Take one opened frame that arrived at `now`; returns the frames now
-    /// releasable, in order.
+    /// releasable, in order. No leg's account: a gap is waited for.
     pub fn push(&mut self, frame: ReceivedFrame, now: Instant) -> Vec<ReceivedFrame> {
+        self.push_inner(frame, now, None)
+    }
+
+    /// v45.1 — [`Self::push`], from leg `leg` (its link id), with that leg's
+    /// proof `clean_since`: the key of the previous chunk of this stream it
+    /// delivered, when the link's hop counter ran unbroken since (nothing it
+    /// sent on the link was lost or refused here in between), else `None`.
+    /// The hop counter is the nonce of the leg's own sealed link: only the
+    /// leg's sender can make one that opens, so the proof says what THAT
+    /// sender did. A gap every leg that delivered the stream within the
+    /// window proved it never sent is passed at once and counted
+    /// `declined`; one any such leg cannot account for is waited for as
+    /// before. A lying sender can thus stop the wait only for chunks it
+    /// alone would have carried.
+    pub fn push_on(
+        &mut self,
+        frame: ReceivedFrame,
+        now: Instant,
+        leg: [u8; 16],
+        clean_since: Option<(u64, u64)>,
+    ) -> Vec<ReceivedFrame> {
+        self.push_inner(frame, now, Some((leg, clean_since)))
+    }
+
+    fn push_inner(
+        &mut self,
+        frame: ReceivedFrame,
+        now: Instant,
+        leg: Option<([u8; 16], Option<(u64, u64)>)>,
+    ) -> Vec<ReceivedFrame> {
         let key = (frame.epoch.0, frame.chunk_seq.0);
         let stream = frame.stream;
         let w = self.streams.entry(stream).or_insert_with(StreamWindow::new);
+        if let Some((leg, clean_since)) = leg {
+            w.mark_leg(leg, key, clean_since, now);
+        }
         // A stream starts at chunk 0 of the epoch it is first heard in:
         // chunk_seq is epoch-local (#846), so a first copy at `k > 0` waits a
         // window for 0..k (still on a slower leg), then skips past them.
@@ -1416,13 +1524,14 @@ impl ReorderWindow {
                 }
                 None => self.counts.late += 1,
             }
-            return Vec::new();
+            // A copy's leg account may close a gap still held.
+            return self.drain(stream, now);
         }
         if let Some((first, _)) = w.buf.get(&key) {
             let gap = now.saturating_duration_since(*first);
             w.observe_gap(gap);
             self.counts.duplicates += 1;
-            return Vec::new();
+            return self.drain(stream, now);
         }
         w.buf.insert(key, (now, frame));
         self.drain(stream, now)
@@ -1440,6 +1549,13 @@ impl ReorderWindow {
                 break;
             };
             if head != next {
+                // v45.1 — never sent on any leg that carries the stream:
+                // nothing to wait for.
+                if w.started && w.gap_declined(next, head, now) {
+                    self.counts.declined += head.1 - next.1;
+                    w.next = Some(head);
+                    continue;
+                }
                 // The next chunk is missing: wait for it, up to the window.
                 if now.saturating_duration_since(first_seen) < w.window() {
                     break;
@@ -1677,6 +1793,10 @@ struct OutLeg {
 struct Heard {
     frame: ReceivedFrame,
     at: Instant,
+    /// v45.1 — the link it came on, and that link's proof for the reorder
+    /// window ([`ReorderWindow::push_on`]).
+    leg: [u8; 16],
+    clean_since: Option<(u64, u64)>,
 }
 
 struct Shared {
@@ -4376,11 +4496,18 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
     // v45.1 — a keyframe request for one of this node's own streams reads
     // what it last published on that class and layer (before the ALM lock:
     // the two are never held together).
-    let published_last = match &decoded {
-        Ok(WireFrame::Keyframe(r)) => Shared::lock(&shared.frame_seqs)
-            .get(&(r.stream, r.codec_id, r.layer))
-            .map(|next| next.wrapping_sub(1)),
-        _ => None,
+    // A relay's ask up names its OWN newest frame on the key, never the
+    // child's (CC 5.3.3 condition 4).
+    let (published_last, received_last) = match &decoded {
+        Ok(WireFrame::Keyframe(r)) => (
+            Shared::lock(&shared.frame_seqs)
+                .get(&(r.stream, r.codec_id, r.layer))
+                .map(|next| next.wrapping_sub(1)),
+            Shared::lock(&shared.newest_frame_seq)
+                .get(&(r.stream, r.codec_id, r.layer))
+                .copied(),
+        ),
+        _ => (None, None),
     };
     let mut raised = None;
     let (out, reply, timed, datagrams, binding_v2) = {
@@ -4411,7 +4538,7 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
                 (a.on_control(peer, cf, rtt), None, false, false, false)
             }
             Ok(WireFrame::Keyframe(r)) => {
-                let (out, event) = a.on_keyframe_request(peer, r, published_last);
+                let (out, event) = a.on_keyframe_request(peer, r, published_last, received_last);
                 raised = event;
                 (out, None, false, false, false)
             }
@@ -4512,6 +4639,12 @@ async fn pump(
     let mut stale_skipped: u64 = 0;
     let mut guard = LinkIdGuard::default();
     let mut bindings = BindingAssembler::default();
+    // v45.1 — per stream on this link: the last chunk handed to the window,
+    // and how many chunks this link had lost or refused by then. A chunk
+    // whose stream's entry shows no loss since is the window's proof that
+    // the chunk_seqs between were never sent on this link.
+    let mut proofs: HashMap<StreamId, ((u64, u64), u64)> = HashMap::new();
+    let mut link_losses: u64 = 0;
     while let Ok(frame) = inbound.recv_frame().await {
         if shared.ended.load(Ordering::Relaxed) {
             break;
@@ -4584,6 +4717,11 @@ async fn pump(
         // layer policy filtered or its link refused, so this is loss within
         // the policy in force. This node's own age drops took counters too,
         // and those are its own lag, not the path's.
+        // Any counter skipped, this node's own age drops included: a chunk
+        // was sent on this link and not taken.
+        if opened_at != next_seq {
+            link_losses += 1;
+        }
         let hop_lost = opened_at
             .wrapping_sub(next_seq)
             .saturating_sub(std::mem::take(&mut stale_skipped));
@@ -4611,6 +4749,7 @@ async fn pump(
                     chunk_seq = signed.chunk_seq().0,
                     "call: a chunk not proven its stream's publisher's — dropped, not relayed"
                 );
+                link_losses += 1;
                 continue;
             }
         };
@@ -4648,12 +4787,23 @@ async fn pump(
         }
         let Some(dek) = shared.keys.dek(stream, inner.epoch()).await else {
             shared.count(crate::observability::AV_CALL_FRAME_NO_KEY);
+            link_losses += 1;
             continue;
         };
         let Ok(bytes) = open_av_inner(&inner, &dek) else {
             shared.count(crate::observability::AV_CALL_FRAME_UNOPENED);
+            link_losses += 1;
             continue;
         };
+        let key = (inner.epoch().0, inner.chunk_seq().0);
+        let clean_since = proofs
+            .get(&stream)
+            .filter(|(_, losses)| *losses == link_losses)
+            .map(|(k, _)| *k);
+        if proofs.len() >= 64 && !proofs.contains_key(&stream) {
+            proofs.clear();
+        }
+        proofs.insert(stream, (key, link_losses));
         let heard = Heard {
             frame: ReceivedFrame {
                 publisher: publisher.to_string(),
@@ -4667,6 +4817,8 @@ async fn pump(
                 source_ts_ms: source_ms,
             },
             at,
+            leg: link_id,
+            clean_since,
         };
         if shared.heard_tx.send(heard).await.is_err() {
             break;
@@ -5084,7 +5236,7 @@ async fn reorder_loop(
             Some(deadline) => {
                 tokio::select! {
                     h = heard.recv() => match h {
-                        Some(h) => window.push(h.frame, h.at),
+                        Some(h) => window.push_on(h.frame, h.at, h.leg, h.clean_since),
                         None => return,
                     },
                     () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
@@ -5093,7 +5245,7 @@ async fn reorder_loop(
                 }
             }
             None => match heard.recv().await {
-                Some(h) => window.push(h.frame, h.at),
+                Some(h) => window.push_on(h.frame, h.at, h.leg, h.clean_since),
                 None => return,
             },
         };
@@ -5130,16 +5282,22 @@ async fn reorder_loop(
             }
             whole.extend(out.frame);
         }
+        let declined_new;
         {
             let mut c = counts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let before = c.frames_dropped;
+            let declined_before = c.declined;
             *c = window.counts();
+            declined_new = c.declined.saturating_sub(declined_before);
             c.frames_dropped = before + dropped;
             c.frames_open = u64::try_from(frames_of.open()).unwrap_or(u64::MAX);
             drop(c);
             *Shared::lock(&shared.frames_lost) = frames_of.lost_by_layer();
+        }
+        for _ in 0..declined_new {
+            shared.count(crate::observability::AV_REORDER_DECLINED);
         }
         for f in whole {
             if frames.send(f).await.is_err() {
@@ -5488,12 +5646,20 @@ async fn alm_tick(shared: &Arc<Shared>, sent_expired: &mut HashMap<[u8; 16], Leg
             .filter(|m| (outs.contains_key(m) || ins.contains_key(m)) && a.speaks_c3(m))
             .collect()
     };
+    // v45.1 — what this node itself took on each framed key, read before the
+    // ALM lock (the two are never held together): a relay's trail up names
+    // its own newest frame.
+    let received_last = Shared::lock(&shared.newest_frame_seq).clone();
     let (out, events, labels, gaps, commit) = {
         let mut a = Shared::lock(&shared.alm);
         let mut out = a.set_tier(tier);
         out.extend(a.tick(&c3_legs));
         // v45.1 — keyframe asks folded in the last interval go out once.
-        let (kf_out, kf_events) = a.keyframe_tick();
+        let (kf_out, kf_events) = a.keyframe_tick(|k| {
+            received_last
+                .get(&(k.stream, k.codec_id, k.chunk_layer()))
+                .copied()
+        });
         out.extend(kf_out);
         a.events.extend(kf_events);
         a.book_decisions();

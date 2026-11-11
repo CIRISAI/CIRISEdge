@@ -3097,6 +3097,103 @@ async fn a_keyframe_ask_climbs_one_relay_and_the_keyframe_comes_back_down() {
     );
 }
 
+/// **A keyframe lost below the relay is still owed** (v45.1, CC 5.3.3
+/// condition 4): C hears B through relay A. A takes B's marked keyframe
+/// 100, but every chunk A forwards to C is withheld, so C's newest frame
+/// is still the clean stretch's. C asks; A forwards ITS OWN newest frame
+/// (100's), not C's, so B (whose last switch point is 100) owes a new
+/// keyframe and its app is asked. Forwarding C's `since` would read as
+/// already repaired by 100 at B and C would never be repaired.
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_keyframe_lost_between_relay_and_child_is_still_owed() {
+    use ciris_edge::transport::av_call::KeyframeAsk;
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    use ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED;
+    let _call = one_call().await;
+    let tag = "alm2-kf-below";
+    let (nodes, groups, _tmp) = topo(
+        tag,
+        4,
+        3,
+        &[(0, 1), (0, 2), (0, 3), (1, 3), (2, 3)],
+        Some(3),
+    )
+    .await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
+    let mut ca = join_loaded(a, &groups[0], tag, relay_opts(), None).await;
+    let mut cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    let mut cc = join_loaded(c, &groups[2], tag, CallOptions::default(), None).await;
+    wait_legs(&ca, 2).await;
+    wait_legs(&cb, 1).await;
+    wait_legs(&cc, 1).await;
+    let b_stream = cb.stream();
+    assert!(
+        wait_until(Duration::from_secs(90), || async {
+            primary_for(&cc, b_stream).as_deref() == Some(a.key.key_id.as_str())
+        })
+        .await,
+        "C hears B through A: {:?}",
+        cc.alm_parents()
+    );
+    let mut c_frames = cc.frames().expect("C's frames");
+    let mut a_frames = ca.frames().expect("A's frames");
+    let mut b_events = cb.events().expect("B's events");
+    keyframe(&mut cb, 0, 20_000).await;
+    for n in 1..=5u64 {
+        cb.publish(video(n, 3_000)).await.expect("P-frame");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    assert!(
+        wait_video_tag(&mut c_frames, &b.key.key_id, 5, Duration::from_secs(20)).await,
+        "B's video reaches C through A: {}\n{}",
+        call_diag("C", &cc, c),
+        call_diag("A", &ca, a)
+    );
+    // The loss is on A's leg to C only: A takes keyframe 100 whole.
+    ca.withhold_forward_for_test(&c.key.key_id, 1);
+    keyframe(&mut cb, 100, 20_000).await;
+    assert!(
+        wait_video_tag(&mut a_frames, &b.key.key_id, 100, Duration::from_secs(20)).await,
+        "the relay takes keyframe 100: {}",
+        call_diag("A", &ca, a)
+    );
+    // C asks before any later frame reaches it: its own newest is frame 5's.
+    let ask = cc
+        .request_keyframe(b_stream, CODEC_TEMPORAL_LAYERED, ChunkLayer::BASE)
+        .await;
+    assert_eq!(
+        ask,
+        KeyframeAsk::Sent {
+            parent: a.key.key_id.clone()
+        }
+    );
+    let first = next_event(&mut b_events, Duration::from_secs(10), |e| {
+        matches!(e, CallEvent::KeyframeRequested { .. }).then(|| e.clone())
+    })
+    .await;
+    assert_eq!(
+        first,
+        Some(the_request(b_stream)),
+        "B owes a keyframe after 100: A {:?} / B {:?}",
+        a.metrics.av_plane(),
+        b.metrics.av_plane()
+    );
+    assert_eq!(av(&b.metrics, "av_keyframe_request_satisfied"), 0);
+    ca.withhold_forward_for_test(&c.key.key_id, 0);
+    keyframe(&mut cb, 300, 20_000).await;
+    cb.publish(video(301, 3_000)).await.expect("P-frame");
+    assert!(
+        wait_video_tag(&mut c_frames, &b.key.key_id, 300, Duration::from_secs(20)).await,
+        "the owed keyframe reaches C: {}",
+        call_diag("C", &cc, c)
+    );
+}
+
 /// **N receivers, one lost frame, one event** (v45.1, "levers must not
 /// surge"): P publishes to three receivers; each asks twice for the same
 /// loss at once. P's app is asked exactly once; it answers with a marked
