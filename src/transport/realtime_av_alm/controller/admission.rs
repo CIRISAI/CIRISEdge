@@ -234,6 +234,12 @@ pub struct Admission<P: PeerRef> {
     trial_backoff_ms: u64,
     /// v45.1 §2.4 — a stale ceiling offers one stream of room as a trial.
     trial_offered: bool,
+    /// v45.1 (lead's R5) — the running trial is a standby child's promotion
+    /// (its primary failed it over here): judged at the full stream from the
+    /// start, and a failure puts it back on the cell it held, not off.
+    trial_promotion: bool,
+    /// The last window's close (ms): what [`Self::offer`] reads as now.
+    last_window_ms: u64,
     /// v45.1 (lead's R3 ruling, 2026-11-11) — children admitted at the
     /// standby cell ahead of video (`audio ahead`), and whether each asked
     /// for the full stream (a waiter: the next trial takes the oldest).
@@ -410,6 +416,8 @@ impl<P: PeerRef> Admission<P> {
             trial_after_ms: 0,
             trial_backoff_ms: CEILING_STALE_MS,
             trial_offered: false,
+            trial_promotion: false,
+            last_window_ms: 0,
             audio: BTreeMap::new(),
         }
     }
@@ -711,7 +719,13 @@ impl<P: PeerRef> Admission<P> {
         // (47 of them on one node in a 90 s N=4 call, avmesh4n m0).
         let open = !self.admit_closed;
         let headroom = if open {
-            let trial = if self.trial_offered && self.trial.is_none() {
+            // The trial slot, and (R5) room to promote a standby child its
+            // primary fails over here: without it no standby ever asks.
+            let promote = self.reporting
+                && self.trial.is_none()
+                && self.last_window_ms >= self.trial_after_ms
+                && self.ledger.values().any(|c| c.role == Role::Standby);
+            let trial = if (self.trial_offered || promote) && self.trial.is_none() {
                 self.cfg.stream_bps as f64
             } else {
                 0.0
@@ -947,6 +961,40 @@ impl<P: PeerRef> Admission<P> {
         // It is growth past what the uplink showed, so it may exceed the
         // limit: the trial's own windows judge it (§2.0.3), and the limit's
         // shedding leaves it to them.
+        // v45.1 (lead's R5) — a standby child asking for the full stream (its
+        // primary failed it over to this second forwarder) is promoted as a
+        // trial at the full stream at once: its cell already ran here. One
+        // trial at a time and the backoff still hold; a failed promotion
+        // goes back to the cell.
+        if req.role == Role::Primary
+            && self.reporting
+            && self.trial.is_none()
+            && now_ms >= self.trial_after_ms
+            && self
+                .ledger
+                .get(&req.subscriber)
+                .is_some_and(|c| c.role == Role::Standby)
+        {
+            if let Some(c) = self.ledger.get_mut(&req.subscriber) {
+                c.role = Role::Primary;
+                c.bps = self.cfg.role_bps(Role::Primary);
+            }
+            self.audio.remove(&req.subscriber);
+            self.trial = Some((req.subscriber.clone(), TRIAL_CLEAN_WINDOWS));
+            self.trial_promotion = true;
+            self.trial_offered = false;
+            log.record(
+                now_ms,
+                &self.me,
+                DecisionKind::Admit,
+                Some(&req.subscriber),
+                3,
+                "trial promotion",
+            );
+            return AdmitDecision::Admit {
+                role: Role::Primary,
+            };
+        }
         if req.role == Role::Primary && self.trial_possible(now_ms) {
             let trial = SubscribeRequest {
                 role: Role::Standby,
@@ -1020,6 +1068,7 @@ impl<P: PeerRef> Admission<P> {
         log: &mut DecisionLog,
         shed: &mut Vec<P>,
     ) {
+        self.last_window_ms = now_ms;
         let lossy = w.qualifying > 0 && 2 * w.lossy > w.qualifying;
         let clean = w.qualifying > 0 && !lossy;
         self.measured_clean = if clean { self.measured_clean + 1 } else { 0 };
@@ -1062,7 +1111,13 @@ impl<P: PeerRef> Admission<P> {
         };
         if lossy {
             self.trial = None;
-            if self.ledger.remove(&child).is_some() {
+            if std::mem::take(&mut self.trial_promotion) {
+                // Back to the cell it ran clean on, not off.
+                if let Some(c) = self.ledger.get_mut(&child) {
+                    c.role = Role::Standby;
+                    c.bps = self.cfg.role_bps(Role::Standby);
+                }
+            } else if self.ledger.remove(&child).is_some() {
                 shed.push(child.clone());
             }
             let c = self.committed_bps() as f64;
@@ -1122,6 +1177,7 @@ impl<P: PeerRef> Admission<P> {
         // Promoted: what the uplink now carries is the committed rate the
         // next step starts from.
         self.trial = None;
+        self.trial_promotion = false;
         let committed = self.committed_bps() as f64;
         if let Some(c) = self.ceiling_bps {
             self.ceiling_bps = Some(c.max(committed));
@@ -1588,6 +1644,50 @@ mod tests {
         a.on_egress_window(6_000, &reported(stream, 2, 0), &mut log);
         assert_eq!(a.trial(), None, "promoted");
         assert_eq!(a.role_of(&2), Some(Role::Primary));
+    }
+
+    /// **R5: a standby child failed over here is promoted as a full-stream
+    /// trial**, even with no room: one trial at a time; a lossy window puts
+    /// it back on its cell, not off. The offer shows room to promote it.
+    /// Mutation: the promotion refused for want of room, the member stays
+    /// on its lossy primary.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_standby_child_is_promoted_as_a_trial() {
+        let cfg = ControllerConfig::interactive();
+        let stream = cfg.stream_bps as f64;
+        let mut rng = SplitMix64(1);
+        let mut log = DecisionLog::new(64);
+        let mut r = Admission::relay(31u32, cfg.clone(), None);
+        roster(&mut r);
+        r.set_reporting(true);
+        r.set_upstream(Some(1), vec![0], true, 10);
+        assert!(admitted(&r.request(
+            0,
+            &req(1, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        assert!(admitted(&r.request(
+            0,
+            &req(2, Role::Standby),
+            &mut rng,
+            &mut log
+        )));
+        r.on_egress_window(1_000, &reported(stream, 2, 0), &mut log);
+        assert!(r.offer().headroom_bps >= cfg.stream_bps, "room to promote");
+        assert_eq!(
+            r.request(1_000, &req(2, Role::Primary), &mut rng, &mut log),
+            AdmitDecision::Admit {
+                role: Role::Primary
+            }
+        );
+        assert_eq!(r.role_of(&2), Some(Role::Primary));
+        assert_eq!(r.trial(), Some(&2));
+        let shed = r.on_egress_window(2_000, &reported(stream, 2, 2), &mut log);
+        assert!(shed.is_empty(), "not shed");
+        assert_eq!(r.role_of(&2), Some(Role::Standby), "back on its cell");
+        assert_eq!(r.trial(), None);
     }
 
     /// **A trial is judged at the full stream too**: the standby cell runs

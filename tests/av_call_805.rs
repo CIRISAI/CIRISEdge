@@ -2190,7 +2190,7 @@ impl ForgeRoom {
         // trial at P), so a frame P publishes now reaches both.
         let r_id = nodes[1].key.key_id.clone();
         let mut k = 0u64;
-        let tree = wait_until(Duration::from_secs(60), || {
+        let tree = wait_until(Duration::from_mins(1), || {
             let (p, c) = (calls[0].clone(), calls[2].clone());
             let r_id = r_id.clone();
             k += 1;
@@ -2231,7 +2231,7 @@ impl ForgeRoom {
             .open_av_link(&nodes[1].key.key_id, &address)
             .await
             .expect("F dials R");
-        let mut room = Self {
+        let room = Self {
             nodes,
             calls,
             stream,
@@ -2348,7 +2348,7 @@ async fn a_relay_refuses_a_forged_fragment_before_forwarding() {
     let forger = ChunkSigner::generate(r.stream, r.epoch).expect("F's key");
     let (stream, epoch, dek) = (r.stream, r.epoch, &r.dek);
     let mut seq = real.chunk_seq.0 + 1_000;
-    let forged = seal_manifest_frame(
+    let forged_frame = seal_manifest_frame(
         &forger,
         |p: &[u8]| {
             let x = seal_av_inner(p, dek, stream, epoch, ChunkSeq(seq), 0x04, ChunkLayer::BASE);
@@ -2363,7 +2363,7 @@ async fn a_relay_refuses_a_forged_fragment_before_forwarding() {
     )
     .expect("sealed")
     .expect("fits");
-    for c in &forged {
+    for c in &forged_frame {
         r.inject(c).await;
     }
     assert!(
