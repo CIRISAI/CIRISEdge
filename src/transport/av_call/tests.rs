@@ -22,6 +22,7 @@ fn frame(stream: StreamId, epoch: u64, seq: u64) -> ReceivedFrame {
         bytes: format!("{epoch}:{seq}").into_bytes(),
         frame_seq: None,
         source_ts_ms: 0,
+        audio_mark: None,
     }
 }
 

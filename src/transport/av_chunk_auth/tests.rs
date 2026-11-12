@@ -1391,6 +1391,7 @@ async fn framed_chunk_kats_with_the_shipping_trailer() {
             bytes: plain,
             frame_seq: None,
             source_ts_ms: 1_790_000_000_000,
+            audio_mark: None,
         });
         assert!(out.refused.is_empty());
         frames.extend(out.frame.map(|f| f.bytes));
@@ -1789,6 +1790,7 @@ fn a_manifest_frame_cuts_signs_and_verifies_whole() {
                         bytes: pt,
                         frame_seq: None,
                         source_ts_ms: 0,
+                        audio_mark: None,
                     });
                     assert!(out.refused.is_empty(), "{len} B: {:?}", out.refused);
                     whole = whole.or(out.frame);

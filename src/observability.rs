@@ -978,6 +978,9 @@ pub const AV_CHUNK_MANIFEST_DUP: &str = "av_chunk_manifest_dup";
 /// v45.1 (§e.2) — a paced video frame waited for its leg's rate (the
 /// publisher lock let go meanwhile).
 pub const AV_PACE_WAITED: &str = "av_pace_waited";
+/// v45.1 (`45.1-audio-wire.md` §4.2) — an audio chunk under framing 2 whose
+/// marker is wrong: refused, nothing handed out.
+pub const AV_AUDIO_MARKER_INVALID: &str = "av_audio_marker_invalid";
 /// CIRISEdge#805 item 6 — this attendee's call row was refused; the call
 /// stays live.
 pub const AV_CALL_RECORD_REFUSED: &str = "av_call_record_refused";
@@ -2286,6 +2289,7 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_CALL_BINDING_UPGRADE_SENT,
     AV_CHUNK_MANIFEST_DUP,
     AV_PACE_WAITED,
+    AV_AUDIO_MARKER_INVALID,
     AV_CALL_RECORD_REFUSED,
     AV_SENT_TIMED,
     AV_SENT_UNTIMED_FULL,

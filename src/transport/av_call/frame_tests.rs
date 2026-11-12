@@ -19,6 +19,7 @@ fn chunk(epoch: u64, seq: u64, codec_id: u8, layer: ChunkLayer, bytes: Vec<u8>) 
         bytes,
         frame_seq: None,
         source_ts_ms: 0,
+        audio_mark: None,
     }
 }
 

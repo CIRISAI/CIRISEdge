@@ -120,6 +120,9 @@ pub enum FrameRefusal {
     /// binding did not follow within the hold. Dropped, never parsed as
     /// unframed.
     FramingUnknown,
+    /// v45.1 — an audio chunk under framing 2 whose marker is wrong (short,
+    /// a reserved flag, or bytes after `NO_PAYLOAD`).
+    AudioMarkerInvalid,
 }
 
 impl FrameRefusal {
@@ -139,11 +142,12 @@ impl FrameRefusal {
             Self::Incomplete => o::AV_FRAME_INCOMPLETE,
             Self::TooLarge => o::AV_FRAME_TOO_LARGE,
             Self::FramingUnknown => o::AV_FRAME_FRAMING_UNKNOWN,
+            Self::AudioMarkerInvalid => o::AV_AUDIO_MARKER_INVALID,
         }
     }
 
     /// Every token, for the metric registry.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::MarkerShort,
         Self::CountInvalid,
         Self::IndexInvalid,
@@ -154,6 +158,7 @@ impl FrameRefusal {
         Self::Incomplete,
         Self::TooLarge,
         Self::FramingUnknown,
+        Self::AudioMarkerInvalid,
     ];
 }
 
@@ -394,8 +399,34 @@ impl Reassemblers {
     /// Take one released chunk: an unframed stream's (`framing` 0) or an
     /// audio (`0xFF`) chunk passes through as a frame; a framed stream's
     /// other chunks go through its (stream, layer) reassembler.
-    pub fn push(&mut self, chunk: ReceivedFrame, framing: u8) -> Reassembled {
-        if framing != crate::transport::av_chunk_auth::FRAMING_FRAGMENTS
+    pub fn push(&mut self, mut chunk: ReceivedFrame, framing: u8) -> Reassembled {
+        use crate::transport::av_chunk_auth::{FRAMING_AUDIO_MARKED, FRAMING_FRAGMENTS};
+        // v45.1 (`45.1-audio-wire.md` §4.2, §4.4) — under framing 2 an audio
+        // chunk carries the marker: its `audio_seq` becomes the frame's
+        // `frame_seq`, its flags `audio_mark`, its Opus packet the bytes (none
+        // for a marker frame or a keepalive). Edge's own framing wrong:
+        // refused, nothing handed out.
+        if framing == FRAMING_AUDIO_MARKED
+            && chunk.codec_id == crate::transport::realtime_av::CODEC_OPAQUE
+        {
+            return match super::audio_marker::parse(&chunk.bytes) {
+                Ok((seq, flags, opus)) => {
+                    let opus = opus.to_vec();
+                    chunk.frame_seq = Some(seq);
+                    chunk.audio_mark = Some(flags);
+                    chunk.bytes = opus;
+                    Reassembled {
+                        frame: Some(chunk),
+                        refused: Vec::new(),
+                    }
+                }
+                Err(_) => Reassembled {
+                    frame: None,
+                    refused: vec![FrameRefusal::AudioMarkerInvalid],
+                },
+            };
+        }
+        if (framing != FRAMING_FRAGMENTS && framing != FRAMING_AUDIO_MARKED)
             || chunk.codec_id == crate::transport::realtime_av::CODEC_OPAQUE
         {
             return Reassembled {
@@ -610,8 +641,14 @@ impl FramingGate {
         state: FramingState,
         now: std::time::Instant,
     ) -> Vec<(ReceivedFrame, u8)> {
+        // Audio never waits on the gate. Under a known framing it is read
+        // in it (v45.1: framing 2 carries the audio marker), else as is.
         if chunk.codec_id == crate::transport::realtime_av::CODEC_OPAQUE {
-            return vec![(chunk, crate::transport::av_chunk_auth::FRAMING_NONE)];
+            let f = match state {
+                FramingState::Known(f) => f,
+                FramingState::Pending => crate::transport::av_chunk_auth::FRAMING_NONE,
+            };
+            return vec![(chunk, f)];
         }
         let key = (chunk.stream, chunk.epoch.0);
         match state {

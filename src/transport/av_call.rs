@@ -320,13 +320,30 @@ pub struct PublishOptions {
     /// (`docs/design/45.1-call-recovery.md` §c); nothing of it goes on the
     /// wire.
     pub switch_point: bool,
+    /// v45.1 (`45.1-audio-wire.md` §4.3) — on an audio frame, the client's
+    /// marks: [`audio_marker::SILENCE_FOLLOWS`] and/or
+    /// [`audio_marker::COMFORT`] (any other bit is refused). Carried only
+    /// under framing 2; edge never infers them from the bytes.
+    pub audio_mark: u8,
 }
 
 impl PublishOptions {
     /// Options marking the frame a switch point.
     #[must_use]
     pub const fn switch_point() -> Self {
-        Self { switch_point: true }
+        Self {
+            switch_point: true,
+            audio_mark: 0,
+        }
+    }
+
+    /// Options carrying the client's audio marks.
+    #[must_use]
+    pub const fn audio_mark(flags: u8) -> Self {
+        Self {
+            switch_point: false,
+            audio_mark: flags,
+        }
     }
 }
 
@@ -372,6 +389,11 @@ pub struct ReceivedFrame {
     /// carries its first fragment's, as it carries its first fragment's
     /// `chunk_seq`.
     pub source_ts_ms: u64,
+    /// v45.1 (`45.1-audio-wire.md` §4.4) — on an audio chunk under framing
+    /// 2, its marker's flags ([`audio_marker::SILENCE_FOLLOWS`],
+    /// [`audio_marker::COMFORT`], [`audio_marker::NO_PAYLOAD`]); its
+    /// `audio_seq` is `frame_seq`. `None` outside framing 2.
+    pub audio_mark: Option<u8>,
 }
 
 /// What one publish did on one member's leg.
@@ -2162,6 +2184,12 @@ struct Shared {
     /// v45.1 test seam ([`Call::drop_next_head_for_test`]): manifest heads
     /// still to leave out.
     test_drop_heads: AtomicU64,
+    /// v45.1 (§4.2) — each own stream's next `audio_seq` (its life, across
+    /// epoch rolls).
+    audio_seqs: StdMutex<HashMap<StreamId, u32>>,
+    /// v45.1 (§4.3) — while the primary stream is in silence (the last
+    /// hand-in was marked), when that hand-in came: the keepalive clock.
+    audio_silence: StdMutex<Option<Instant>>,
     /// Test seam: withhold every `n`th FORWARDED chunk (`chunk_seq % n ==
     /// 0`) from the named child's leg (loss on a relay's downstream leg).
     test_withhold_forward: StdMutex<Option<(String, u64)>>,
@@ -2326,6 +2354,12 @@ async fn mint_own_key(
         auth
     } else {
         crate::transport::av_chunk_auth::AUTH_PER_CHUNK
+    };
+    // v45.1 (audio-wire §4.2) — a manifest epoch also marks its audio.
+    let framing = if auth == AUTH_MANIFEST {
+        crate::transport::av_chunk_auth::FRAMING_AUDIO_MARKED
+    } else {
+        framing
     };
     let key =
         ChunkSigner::generate(stream, epoch).map_err(|e| CallError::Plumbing(e.to_string()))?;
@@ -2526,7 +2560,7 @@ async fn upgraded_key(
             end: None,
             final_seq: None,
             kind: old.kind,
-            framing: old.framing,
+            framing: crate::transport::av_chunk_auth::FRAMING_AUDIO_MARKED,
         }),
         Some(V3Members {
             auth: AUTH_MANIFEST,
@@ -2545,7 +2579,7 @@ async fn upgraded_key(
         replaces: old.replaces,
         codecs: old.codecs,
         kind: old.kind,
-        framing: old.framing,
+        framing: crate::transport::av_chunk_auth::FRAMING_AUDIO_MARKED,
         auth: AUTH_MANIFEST,
         since: Instant::now(),
         upgraded_at: Some(first),
@@ -3009,6 +3043,8 @@ impl Call {
             test_hold_upgrade: AtomicBool::new(false),
             test_pace_bps: AtomicU64::new(0),
             test_drop_heads: AtomicU64::new(0),
+            audio_seqs: StdMutex::new(HashMap::new()),
+            audio_silence: StdMutex::new(None),
             test_withhold_forward: StdMutex::new(None),
             record,
             attendee,
@@ -3093,7 +3129,7 @@ impl Call {
             tokio::spawn(watch_loop(Arc::clone(&shared))),
         ];
         reconcile_legs(&shared);
-        Ok(Self {
+        let call = Self {
             inner: Arc::new(CallInner {
                 id,
                 shared,
@@ -3104,7 +3140,55 @@ impl Call {
                 counts,
                 tasks: StdMutex::new(tasks),
             }),
-        })
+        };
+        // v45.1 (§4.3) — the audio keepalive, on a weak handle: it never
+        // keeps the call alive.
+        let weak = Arc::downgrade(&call.inner);
+        let keepalive = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(AUDIO_KEEPALIVE_TICK).await;
+                let Some(inner) = weak.upgrade() else { break };
+                let c = Call { inner };
+                if c.audio_keepalive_due() {
+                    let _ = c.mark_audio(audio_marker::COMFORT).await;
+                }
+            }
+        });
+        Shared::lock(&call.inner.tasks).push(keepalive);
+        Ok(call)
+    }
+
+    /// v45.1 (`45.1-audio-wire.md` §4.3) — whether the primary stream is in
+    /// silence under framing 2 and no audio left for
+    /// [`AUDIO_KEEPALIVE_MS`].
+    fn audio_keepalive_due(&self) -> bool {
+        let shared = &self.inner.shared;
+        Shared::lock(&shared.own_key).framing
+            == crate::transport::av_chunk_auth::FRAMING_AUDIO_MARKED
+            && Shared::lock(&shared.audio_silence)
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(AUDIO_KEEPALIVE_MS))
+    }
+
+    /// v45.1 (`45.1-audio-wire.md` §4.3) — a marker frame: an audio chunk
+    /// with no Opus packet carrying `marks` ([`audio_marker::SILENCE_FOLLOWS`],
+    /// [`audio_marker::COMFORT`]), in the next slot after the client's last
+    /// packet. Under framing 2 only: in a per-chunk epoch it sends nothing
+    /// and returns `Ok`.
+    ///
+    /// # Errors
+    /// As [`Self::publish`].
+    pub async fn mark_audio(&self, marks: u8) -> Result<(), CallError> {
+        if Shared::lock(&self.inner.shared.own_key).framing
+            != crate::transport::av_chunk_auth::FRAMING_AUDIO_MARKED
+        {
+            return Ok(());
+        }
+        self.publish_primary(
+            Frame::opaque(Vec::new()),
+            PublishOptions::audio_mark(marks | audio_marker::NO_PAYLOAD),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// The call's handle.
@@ -3520,6 +3604,14 @@ impl Call {
             let k = Shared::lock(&self.inner.shared.own_key);
             (k.stream, k.framing)
         };
+        let frame = mark_audio_frame(
+            &self.inner.shared,
+            stream,
+            framing,
+            &frame,
+            opts.audio_mark,
+            true,
+        )?;
         let fseq = next_frame_seq(&self.inner.shared, stream, &frame);
         // The source signature, under this epoch's chunk key and mode
         // (swapped only under this same lock, at the roll).
@@ -4048,6 +4140,14 @@ impl Call {
                     });
                 }
             }
+            let frame = mark_audio_frame(
+                &self.inner.shared,
+                stream,
+                share.key.framing,
+                &frame,
+                opts.audio_mark,
+                false,
+            )?;
             let fseq = next_frame_seq(&self.inner.shared, stream, &frame);
             let (sealed, piece_lens, manifest) =
                 seal_frame(&mut share.publisher, &share.key, &frame, budget, fseq, opts)?;
@@ -4606,9 +4706,7 @@ fn took_frame_seq(
     fseq: u32,
     opts: PublishOptions,
 ) {
-    if framing == crate::transport::av_chunk_auth::FRAMING_FRAGMENTS
-        && frame.codec_id != crate::transport::realtime_av::CODEC_OPAQUE
-    {
+    if video_framed(framing) && frame.codec_id != crate::transport::realtime_av::CODEC_OPAQUE {
         Shared::lock(&shared.frame_seqs)
             .insert((stream, frame.codec_id, frame.layer), fseq.wrapping_add(1));
         if opts.switch_point {
@@ -4624,14 +4722,75 @@ fn took_frame_seq(
 /// stream or for audio (`0xFF`), within `budget`; otherwise its marked
 /// fragments ([`frame::split`]) of at most `budget` bytes each. Refused
 /// before anything is sealed when it does not fit.
+/// v45.1 (`45.1-audio-wire.md` §4.3) — in silence an audio chunk leaves at
+/// least this often (ms).
+pub const AUDIO_KEEPALIVE_MS: u64 = 500;
+/// How often the keepalive clock is read.
+const AUDIO_KEEPALIVE_TICK: Duration = Duration::from_millis(20);
+
+/// v45.1 — whether a stream's framing splits its video (1, and 2, which
+/// also marks its audio).
+fn video_framed(framing: u8) -> bool {
+    framing == crate::transport::av_chunk_auth::FRAMING_FRAGMENTS
+        || framing == crate::transport::av_chunk_auth::FRAMING_AUDIO_MARKED
+}
+
+/// v45.1 (`45.1-audio-wire.md` §4.2, §4.3) — under framing 2, an audio
+/// frame goes out behind its marker with the stream's next `audio_seq`
+/// (and any hand-in resets the keepalive clock); otherwise as it is.
+fn mark_audio_frame(
+    shared: &Shared,
+    stream: StreamId,
+    framing: u8,
+    frame: &Frame,
+    marks: u8,
+    primary: bool,
+) -> Result<Frame, CallError> {
+    use audio_marker::{COMFORT, NO_PAYLOAD, SILENCE_FOLLOWS};
+    if frame.codec_id != crate::transport::realtime_av::CODEC_OPAQUE {
+        if marks != 0 {
+            return Err(CallError::Plumbing("an audio mark on a video frame".into()));
+        }
+        return Ok(frame.clone());
+    }
+    if marks & !(SILENCE_FOLLOWS | COMFORT | NO_PAYLOAD) != 0
+        || (marks & NO_PAYLOAD != 0 && !frame.bytes.is_empty())
+    {
+        return Err(CallError::Plumbing(
+            "an audio mark edge does not know".into(),
+        ));
+    }
+    if primary {
+        // Any hand-in, a keepalive's included, resets the clock; a marked
+        // one keeps the stream in silence.
+        *Shared::lock(&shared.audio_silence) =
+            (marks & (SILENCE_FOLLOWS | COMFORT) != 0).then(Instant::now);
+    }
+    if framing != crate::transport::av_chunk_auth::FRAMING_AUDIO_MARKED {
+        return Ok(frame.clone());
+    }
+    let seq = {
+        let mut seqs = Shared::lock(&shared.audio_seqs);
+        let n = seqs.entry(stream).or_insert(0);
+        let s = *n;
+        *n = n.wrapping_add(1);
+        s
+    };
+    Ok(Frame {
+        codec_id: frame.codec_id,
+        layer: frame.layer,
+        bytes: audio_marker::mark(seq, marks, &frame.bytes),
+    })
+}
+
 fn frame_pieces(
     frame: &Frame,
     framing: u8,
     budget: usize,
     frame_seq: u32,
 ) -> Result<Vec<Vec<u8>>, CallError> {
-    let framed = framing == crate::transport::av_chunk_auth::FRAMING_FRAGMENTS
-        && frame.codec_id != crate::transport::realtime_av::CODEC_OPAQUE;
+    let framed =
+        video_framed(framing) && frame.codec_id != crate::transport::realtime_av::CODEC_OPAQUE;
     if !framed {
         if frame.bytes.len() > budget {
             return Err(CallError::FrameTooLarge {
@@ -4703,7 +4862,7 @@ fn seal_frame(
 ) -> Result<SealedFrame, CallError> {
     use crate::transport::av_chunk_auth::{ManifestSealError, AUTH_MANIFEST, FRAMING_FRAGMENTS};
     let manifest = key.auth == AUTH_MANIFEST
-        && key.framing == FRAMING_FRAGMENTS
+        && video_framed(key.framing)
         && frame.codec_id != crate::transport::realtime_av::CODEC_OPAQUE;
     if !manifest {
         let pieces = frame_pieces(frame, key.framing, budget, fseq)?;
@@ -6089,6 +6248,7 @@ async fn pump(
                                 bytes: Vec::new(),
                                 frame_seq: None,
                                 source_ts_ms: 0,
+                                audio_mark: None,
                             },
                             at,
                             leg: link_id,
@@ -6207,6 +6367,7 @@ async fn pump(
                     bytes,
                     frame_seq: None,
                     source_ts_ms: source_ms,
+                    audio_mark: None,
                 },
                 at,
                 leg: link_id,

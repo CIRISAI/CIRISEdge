@@ -1636,12 +1636,13 @@ async fn the_upgrade_plays_across_first_seq_and_keeps_frame_seq() {
     );
     cb.hold_upgrade_for_test(false);
     wait_upgraded(&ca, &cb, b).await;
+    // Framing 2: video framed, audio marked (audio-wire §4.2).
     let up = own_mode(&cb, cb.stream());
     assert!(
         matches!(
             up,
             Some(AuthMode::Manifest {
-                framing: 1,
+                framing: 2,
                 upgraded_at: Some(_)
             })
         ),
@@ -1941,6 +1942,109 @@ async fn audio_overtakes_a_paced_keyframe() {
         worst_ms <= 20.0 + rtt_ms,
         "audio within a packet time plus the RTT ({rtt_ms:.1} ms): worst {worst_ms:.1} ms"
     );
+}
+
+/// **Silence marked on a marker frame** (`45.1-audio-wire.md` §4, §7). In
+/// a manifest epoch (framing 2) B sends 10 speech packets, then
+/// `mark_audio(SILENCE_FOLLOWS)` in the next slot, then nothing for 2.2 s,
+/// then 5 speech packets. A hands out the speech byte for byte, a marker
+/// frame with empty bytes, at least 3 keepalives (`COMFORT | NO_PAYLOAD`,
+/// empty), and `frame_seq` (the `audio_seq`) dense from 0 with no gap.
+/// Then `no_marker_in_a_v2_epoch`: the same with the upgrade held back, no
+/// marker frame, no keepalive, audio's `frame_seq` absent.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn silence_marked_on_a_marker_frame_and_none_in_a_v2_epoch() {
+    use ciris_edge::transport::av_call::audio_marker::{COMFORT, NO_PAYLOAD, SILENCE_FOLLOWS};
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    use ciris_edge::transport::realtime_av::CODEC_OPAQUE;
+    let _call = one_call().await;
+    for (tag, manifest) in [("alm2-silence", true), ("alm2-silence-v2", false)] {
+        let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+        let (a, b) = (&nodes[0], &nodes[1]);
+        let phone = CallOptions {
+            codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+            ..CallOptions::default()
+        };
+        let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+        let cb = join_loaded(b, &groups[1], tag, phone, None).await;
+        if !manifest {
+            cb.hold_upgrade_for_test(true);
+        }
+        wait_legs(&ca, 1).await;
+        wait_legs(&cb, 1).await;
+        wait_bound(&ca, 1).await;
+        if manifest {
+            wait_upgraded(&ca, &cb, b).await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let mut frames = ca.frames().expect("A's frames");
+        let mut sent = Vec::new();
+        for n in 0..10u64 {
+            let p = body("speech", n);
+            sent.push(p.clone());
+            cb.publish(Frame::opaque(p)).await.expect("speech");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cb.mark_audio(SILENCE_FOLLOWS).await.expect("marker frame");
+        tokio::time::sleep(Duration::from_millis(2_200)).await;
+        for n in 10..15u64 {
+            let p = body("speech", n);
+            sent.push(p.clone());
+            cb.publish(Frame::opaque(p)).await.expect("speech");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut got = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(f) = frames.recv().await {
+                if f.publisher == b.key.key_id && f.codec_id == CODEC_OPAQUE {
+                    got.push(f);
+                }
+            }
+        })
+        .await;
+        let speech: Vec<Vec<u8>> = got
+            .iter()
+            .filter(|f| !f.bytes.is_empty())
+            .map(|f| f.bytes.clone())
+            .collect();
+        assert_eq!(speech, sent, "{tag}: speech byte for byte");
+        let marks: Vec<Option<u8>> = got.iter().map(|f| f.audio_mark).collect();
+        if manifest {
+            let seqs: Vec<u32> = got.iter().filter_map(|f| f.frame_seq).collect();
+            let first = seqs.first().copied().expect("marked audio");
+            assert_eq!(
+                seqs,
+                (first..first + u32::try_from(seqs.len()).unwrap()).collect::<Vec<_>>(),
+                "audio_seq dense: {marks:?}"
+            );
+            assert_eq!(
+                marks
+                    .iter()
+                    .filter(|m| **m == Some(SILENCE_FOLLOWS | NO_PAYLOAD))
+                    .count(),
+                1,
+                "one marker frame: {marks:?}"
+            );
+            let keepalives = marks
+                .iter()
+                .filter(|m| **m == Some(COMFORT | NO_PAYLOAD))
+                .count();
+            assert!(keepalives >= 3, "keepalives in 2.2 s of silence: {marks:?}");
+            assert!(got
+                .iter()
+                .filter(|f| f.audio_mark.is_some_and(|m| m & NO_PAYLOAD != 0))
+                .all(|f| f.bytes.is_empty()));
+        } else {
+            assert!(
+                marks.iter().all(Option::is_none),
+                "{tag}: no marker: {marks:?}"
+            );
+            assert!(got.iter().all(|f| f.frame_seq.is_none()));
+            assert_eq!(got.len(), sent.len(), "{tag}: nothing edge-made");
+        }
+    }
 }
 
 /// A two-member manifest call (the test seam on both), B publishing a
