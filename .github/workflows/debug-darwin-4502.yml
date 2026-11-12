@@ -1,0 +1,32 @@
+# Temporary: the darwin-aarch64 lane's two steps, with their real budgets, on the
+# 45.0.2 candidate, since the real lane runs only on main and tags. Runs only on
+# this branch. Delete with it.
+name: debug darwin 4502
+on:
+  push:
+    branches: [debug/darwin-4502]
+jobs:
+  lane:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+        continue-on-error: true
+      - name: cargo test --no-run (build the test binaries)
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 45
+          max_attempts: 3
+          retry_wait_seconds: 60
+          shell: bash
+          command: cargo test --no-run --features "transport-http transport-reticulum"
+      - name: cargo test (transport-http + transport-reticulum)
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 75
+          max_attempts: 1
+          shell: bash
+          command: cargo test --features "transport-http transport-reticulum"
