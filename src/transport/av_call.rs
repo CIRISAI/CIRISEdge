@@ -130,7 +130,7 @@ pub mod nack;
 pub mod recovery;
 #[path = "av_call/recv.rs"]
 pub mod recv;
-pub use alm::{AlmCounts, AlmParents, KeyframeAsk};
+pub use alm::{AlmCounts, AlmParents, KeyframeAsk, SecondPaths};
 
 /// ALM C5 — media older than this in the inbound queue is dropped by age
 /// (oldest first) before it is opened: twice [`REORDER_WINDOW_MAX`], past
@@ -3114,6 +3114,13 @@ impl Call {
     #[must_use]
     pub fn alm_parents(&self) -> Vec<AlmParents> {
         Shared::lock(&self.inner.shared.alm).parents()
+    }
+
+    /// v45.1 (lead's R5) — the second-path gauge: streams this node hears
+    /// through a relay with a standby, and without one.
+    #[must_use]
+    pub fn alm_second_paths(&self) -> SecondPaths {
+        Shared::lock(&self.inner.shared.alm).second_paths()
     }
 
     /// ALM stage 2 — who holds a commitment on this node's own stream.

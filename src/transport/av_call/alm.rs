@@ -142,6 +142,17 @@ pub struct AlmParents {
     pub parent_changes: u64,
 }
 
+/// v45.1 (lead's R5) — streams heard through a relay, with and without a
+/// second path ([`AlmState::second_paths`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SecondPaths {
+    /// Relayed streams with a standby (a second forwarder, or the publisher's
+    /// measured cell).
+    pub relayed_with_standby: u32,
+    /// Relayed streams with none: one forwarder, no second path.
+    pub relayed_without_standby: u32,
+}
+
 /// What the ALM counted on a call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlmCounts {
@@ -1650,6 +1661,29 @@ impl AlmState {
             .collect()
     }
 
+    /// v45.1 (lead's R5) — the second-path gauge: of the streams this node
+    /// hears through a relay (its primary is not the stream's publisher),
+    /// how many have a standby and how many have none. A member relayed by
+    /// the room's only forwarder has no second path: the publisher sends
+    /// one copy and admits no cell until measured.
+    pub(super) fn second_paths(&self) -> SecondPaths {
+        let mut g = SecondPaths::default();
+        for (s, sel) in &self.sels {
+            let Some(p) = sel.primary() else {
+                continue;
+            };
+            if self.publisher_of.get(s) == Some(p) {
+                continue;
+            }
+            if sel.standby().is_some() {
+                g.relayed_with_standby += 1;
+            } else {
+                g.relayed_without_standby += 1;
+            }
+        }
+        g
+    }
+
     /// Who holds a commitment on this node's own stream, by role.
     pub(super) fn own_children(&self) -> Vec<(String, Role)> {
         self.own_children_of(self.own_stream)
@@ -2656,6 +2690,22 @@ mod tests {
         });
         assert_eq!(most, 1, "{}", m.nodes[A].log_tail());
         assert_eq!(m.b_parents().primary.as_deref(), Some("c"));
+    }
+
+    /// **R5: one forwarder, no second path, counted.** In the reporting
+    /// mesh C is the room's only forwarder and A sends one copy: B is
+    /// relayed by C with no standby, and the gauge says so.
+    #[test]
+    fn the_only_forwarder_leaves_no_second_path_and_the_gauge_says_so() {
+        let m = reporting_settled(15_000, 1);
+        assert_eq!(m.b_parents().standby, None);
+        assert_eq!(
+            m.nodes[B].second_paths(),
+            SecondPaths {
+                relayed_with_standby: 0,
+                relayed_without_standby: 1,
+            }
+        );
     }
 
     /// **Failover on the reporting path.** B's primary (the relay C) closes

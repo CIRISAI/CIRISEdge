@@ -3131,6 +3131,213 @@ async fn a_closed_primary_link_fails_over_on_a_live_call() {
     task_c.abort();
 }
 
+/// v45.1 (lead's R5) — a §2.0 room for the failover witnesses: A publishes
+/// layers; C and D forward (relay on); B, a leaf with no link to A, is
+/// relayed. Publish until B's primary is one forwarder and its standby the
+/// other (its second path is a second FORWARDER, never the publisher).
+struct TwoForwarders {
+    ca: Call,
+    cb: Call,
+    /// The calls of C and D.
+    fwd: [Call; 2],
+    /// Indexes into `fwd` of B's primary and standby.
+    primary: usize,
+    standby: usize,
+    ids: [String; 2],
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    k: u64,
+}
+
+async fn two_forwarders(nodes: &[Node], groups: &[CohortGroup], tag: &str) -> TwoForwarders {
+    let ca = join_loaded(&nodes[0], &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(&nodes[1], &groups[1], tag, CallOptions::default(), None).await;
+    let cc = join_loaded(&nodes[2], &groups[2], tag, relay_opts(), None).await;
+    let cd = join_loaded(&nodes[3], &groups[3], tag, relay_opts(), None).await;
+    for (c, n) in [(&ca, 2), (&cb, 2), (&cc, 3), (&cd, 3)] {
+        wait_legs(c, n).await;
+    }
+    for c in [&cb, &cc, &cd] {
+        wait_bound(c, 1).await;
+    }
+    let mut tasks = Vec::new();
+    for c in [&cb, &cc, &cd] {
+        tasks.push(drain(c).1);
+    }
+    let ids = [nodes[2].key.key_id.clone(), nodes[3].key.key_id.clone()];
+    let mut k = 0;
+    let deadline = tokio::time::Instant::now() + QUIET_BUDGET;
+    loop {
+        ca.publish(layered("a", k)).await.expect("publish");
+        k += 1;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let parents = cb.alm_parents();
+        let p = parents.iter().find(|p| p.stream == ca.stream());
+        let at = |who: Option<&String>| who.and_then(|w| ids.iter().position(|i| i == w));
+        if let Some((pr, sb)) =
+            p.and_then(|p| Some((at(p.primary.as_ref())?, at(p.standby.as_ref())?)))
+        {
+            if pr != sb {
+                // Settle: 60 more chunks on these parents.
+                for _ in 0..60 {
+                    ca.publish(layered("a", k)).await.expect("publish");
+                    k += 1;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                return TwoForwarders {
+                    ca,
+                    cb,
+                    fwd: [cc, cd],
+                    primary: pr,
+                    standby: sb,
+                    ids,
+                    tasks,
+                    k,
+                };
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "B takes one forwarder as primary and the other as standby: {:?}\nB {:?} gauge {:?}\nC {:?}\nD {:?}",
+            cb.alm_parents(),
+            cb.alm_log().2,
+            cb.alm_second_paths(),
+            cc.alm_relay_children(ca.stream()),
+            cd.alm_relay_children(ca.stream()),
+        );
+    }
+}
+
+impl TwoForwarders {
+    async fn publish(&mut self, n: u64) {
+        for _ in 0..n {
+            self.ca
+                .publish(layered("a", self.k))
+                .await
+                .expect("publish");
+            self.k += 1;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    fn primary_now(&self) -> Option<String> {
+        primary_for(&self.cb, self.ca.stream())
+    }
+}
+
+/// B has no link to A: it is relayed by C or D. Node 4 is the canonical (a
+/// transport, no member) every node dials, so each learns the others' routes
+/// (as in `a_member_unreachable_directly_is_heard_through_a_roster_relay`).
+const RELAYED_B: &[(usize, usize)] = &[
+    (0, 2),
+    (0, 3),
+    (1, 2),
+    (1, 3),
+    (2, 3),
+    (0, 4),
+    (1, 4),
+    (2, 4),
+    (3, 4),
+];
+
+/// **R5: a closed primary link fails over to the second forwarder.** In a
+/// §2.0 room B's primary is one forwarder and its standby the other; the
+/// primary closes its leg to B and B moves to the standby forwarder on the
+/// close. The gauge reads one relayed stream with a standby before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_closed_primary_forwarder_fails_over_to_the_second_forwarder() {
+    let _call = one_call().await;
+    let tag = "alm2-r5-close";
+    let (nodes, groups, _tmp) = topo(tag, 5, 4, RELAYED_B, Some(4)).await;
+    let mut t = two_forwarders(&nodes, &groups, tag).await;
+    assert!(t.cb.alm_second_paths().relayed_with_standby >= 1);
+    let b = nodes[1].key.key_id.clone();
+    t.fwd[t.primary].close_leg_for_test(&b).await;
+    let mut moved = false;
+    for _ in 0..200 {
+        t.publish(1).await;
+        if t.primary_now().as_deref() == Some(t.ids[t.standby].as_str()) {
+            moved = true;
+            break;
+        }
+    }
+    assert!(
+        moved,
+        "B moved to the second forwarder: {:?}\n{}",
+        t.cb.alm_parents(),
+        t.cb.alm_log().2
+    );
+    for task in &t.tasks {
+        task.abort();
+    }
+}
+
+/// **R5: a capped primary forwarder is not read as lossy.** The primary
+/// forwarder caps B at the base layer: it skips the layers above, loses
+/// nothing, and B stays on it (the §2.0 variant of
+/// `a_capped_primary_is_not_read_as_lossy_on_a_live_call`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_capped_primary_forwarder_is_not_read_as_lossy() {
+    let _call = one_call().await;
+    let tag = "alm2-r5-capped";
+    let (nodes, groups, _tmp) = topo(tag, 5, 4, RELAYED_B, Some(4)).await;
+    let mut t = two_forwarders(&nodes, &groups, tag).await;
+    let b = nodes[1].key.key_id.clone();
+    let primary_id = t.ids[t.primary].clone();
+    let before = degraded_lines(&t.cb, &primary_id);
+    t.fwd[t.primary]
+        .set_layer_policy(&b, ReceiverLayerPolicy::BLINKING_DOT)
+        .await
+        .expect("the forwarder caps B");
+    t.publish(300).await;
+    let fresh: Vec<String> = degraded_lines(&t.cb, &primary_id)
+        .into_iter()
+        .filter(|l| !before.contains(l))
+        .collect();
+    assert_eq!(fresh, Vec::<String>::new(), "{}", t.cb.alm_log().2);
+    assert_eq!(t.primary_now().as_deref(), Some(primary_id.as_str()));
+    for task in &t.tasks {
+        task.abort();
+    }
+}
+
+/// **R5: a primary forwarder dropping base chunks is read as lossy and B
+/// fails over to the second forwarder** (the §2.0 variant of
+/// `a_primary_dropping_base_is_read_as_lossy_on_a_live_call`): the primary
+/// withholds every fourth chunk it forwards to B; the standby forwarder
+/// delivers them, so B reads its primary lossy and moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_primary_forwarder_dropping_base_fails_over_to_the_second() {
+    let _call = one_call().await;
+    let tag = "alm2-r5-drops";
+    let (nodes, groups, _tmp) = topo(tag, 5, 4, RELAYED_B, Some(4)).await;
+    let mut t = two_forwarders(&nodes, &groups, tag).await;
+    let b = nodes[1].key.key_id.clone();
+    let primary_id = t.ids[t.primary].clone();
+    t.fwd[t.primary].withhold_forward_for_test(&b, 4);
+    let mut moved = false;
+    for _ in 0..600 {
+        t.publish(1).await;
+        if t.primary_now().as_deref() == Some(t.ids[t.standby].as_str()) {
+            moved = true;
+            break;
+        }
+    }
+    assert!(
+        !degraded_lines(&t.cb, &primary_id).is_empty(),
+        "read lossy: {}",
+        t.cb.alm_log().2
+    );
+    assert!(
+        moved,
+        "B moved to the second forwarder: {:?}\n{}",
+        t.cb.alm_parents(),
+        t.cb.alm_log().2
+    );
+    for task in &t.tasks {
+        task.abort();
+    }
+}
+
 /// Three members with A publishing layers; B's primary is A, its standby C.
 struct Layered {
     ca: Call,
