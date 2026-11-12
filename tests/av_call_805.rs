@@ -1057,7 +1057,7 @@ async fn with_nobody_forwarding_five_members_hear_each_other_at_join() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[cfg_attr(
     debug_assertions,
-    ignore = "R13: absolute packet-time bounds; run with --release"
+    ignore = "R13: absolute packet-time bounds; runs in the call-witness-release lane"
 )]
 async fn two_members_joining_never_stall_a_publisher_or_its_listener() {
     let _call = one_call().await;
@@ -1072,7 +1072,7 @@ async fn two_members_joining_never_stall_a_publisher_or_its_listener() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[cfg_attr(
     debug_assertions,
-    ignore = "R13: absolute packet-time bounds; run with --release"
+    ignore = "R13: absolute packet-time bounds; runs in the call-witness-release lane"
 )]
 async fn in_a_relay_room_two_members_joining_never_stall_a_pump() {
     let _call = one_call().await;
@@ -1091,7 +1091,7 @@ async fn in_a_relay_room_two_members_joining_never_stall_a_pump() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[cfg_attr(
     debug_assertions,
-    ignore = "R13: absolute packet-time bounds; run with --release"
+    ignore = "R13: absolute packet-time bounds; runs in the call-witness-release lane"
 )]
 #[allow(clippy::too_many_lines)] // one witness: a steady room, three events on a congested leg
 async fn a_congested_leg_gets_its_binding_before_any_chunk_it_keys() {
@@ -1309,7 +1309,7 @@ async fn a_congested_leg_gets_its_binding_before_any_chunk_it_keys() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[cfg_attr(
     debug_assertions,
-    ignore = "R14: absolute packet-time bounds; run with --release"
+    ignore = "R14: absolute packet-time bounds; runs in the call-witness-release lane"
 )]
 #[allow(clippy::too_many_lines)] // one witness: a steady room, a held leg, a roll
 async fn a_leg_congested_past_the_bound_does_not_hold_the_roll() {
@@ -1423,7 +1423,7 @@ async fn a_leg_congested_past_the_bound_does_not_hold_the_roll() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[cfg_attr(
     debug_assertions,
-    ignore = "R14: absolute packet-time bounds; run with --release"
+    ignore = "R14: absolute packet-time bounds; runs in the call-witness-release lane"
 )]
 async fn an_add_never_stalls_the_other_legs_and_the_joiner_hears_at_once() {
     let _call = one_call().await;

@@ -5766,25 +5766,17 @@ fn reconcile_legs(shared: &Arc<Shared>) {
 /// (v2 before v1, CC rc18), then this stream's LAST (while the camera
 /// lives). R13: the member opens this stream the moment its binding lands,
 /// and the leg joins the roster right after the last part, so nothing may
-/// queue between them. Before the leg joins (`all` false) its v1 copy goes
-/// ahead of the v2 only to a member that takes no v2 or relays (a v2 relay
-/// keeps v1 for its v1 children); with `all` it is always named, and a dial
-/// sends what the first pass left out behind the leg.
+/// queue between them. Before the leg joins (`all` false) a member that
+/// takes v2 gets only the v2; with `all` the v1 copy is named too (a v2
+/// relay keeps it for its v1 children), and a dial sends it behind the leg
+/// (R13: a v1 ahead of the v2 admitted the member a binding transfer before
+/// the leg joined, 41–83 ms in the relay room).
 async fn leg_wires(shared: &Arc<Shared>, member: &str, all: bool) -> Vec<Arc<Vec<u8>>> {
     // Whether the member's CAPS already came and say it takes v2. CAPS that
     // land after this read send the v2 bindings themselves
     // (`send_v2_bindings_to`, which waits for the publisher lock and then
     // finds the leg).
-    let (v2_ok, relays) = {
-        let a = Shared::lock(&shared.alm);
-        (
-            a.sends_binding_v2_to(member),
-            a.has_cap(
-                member,
-                crate::transport::realtime_av_alm::controller::wire::CAP_RELAY,
-            ),
-        )
-    };
+    let v2_ok = Shared::lock(&shared.alm).sends_binding_v2_to(member);
     let camera_live = !shared.primary_ended.load(Ordering::Acquire);
     let (own_v1, own_v2) = {
         let k = Shared::lock(&shared.own_key);
@@ -5822,7 +5814,7 @@ async fn leg_wires(shared: &Arc<Shared>, member: &str, all: bool) -> Vec<Arc<Vec
     }
     if camera_live {
         let own_v2 = own_v2.filter(|_| v2_ok);
-        if own_v2.is_none() || relays || all {
+        if own_v2.is_none() || all {
             v2.push(own_v1);
         }
         v2.extend(own_v2);

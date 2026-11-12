@@ -1830,8 +1830,16 @@ type PaceHeard = (Vec<(usize, std::time::Instant)>, bool);
 /// being published, the keyframe arrives whole, and it really was paced.
 /// Mutation: keep the publisher lock while the pacer waits (no
 /// overtaking), and audio queues behind the keyframe for most of a second.
+///
+/// Absolute packet-time bound: runs optimized (the `call-witness-release`
+/// CI lane). In a debug build one hybrid binding verify on the pump costs
+/// ~15–17 ms (0.2 ms optimized), CPU, not a stall.
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "absolute packet-time bound; runs in the call-witness-release lane"
+)]
 async fn audio_overtakes_a_paced_keyframe() {
     use ciris_edge::transport::av_call::PublishOptions;
     use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};

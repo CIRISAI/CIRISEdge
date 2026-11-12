@@ -702,6 +702,21 @@ async fn a_room_call_behind_t_runs_over_a_punched_interface() {
         "each of A's frames left as one datagram: {:?}",
         p.a.metrics.av_plane()
     );
+    // CAPS are per peer, so a leg can ride datagrams before its responder
+    // has keyed it: what arrives in that window is parked on the link
+    // (`link_seal_held_during_keying`) and replayed in order once it keys,
+    // never refused (a refusal here would close the leg).
+    for (side, who) in [(&p.a, "A"), (&p.b, "B")] {
+        let seal = side.metrics.link_seal();
+        eprintln!("[nat] {who} link seal {seal:?}");
+        assert_eq!(
+            seal.get("link_seal_refused_keying_hold")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "{who} refused nothing held while keying"
+        );
+    }
     // A full-budget frame rides one datagram too.
     let at = call_a
         .publish(Frame::opaque(vec![0x5a; budget]))
