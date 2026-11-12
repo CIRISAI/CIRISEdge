@@ -1,0 +1,19 @@
+# Temporary: the full darwin-aarch64 lane command on the 45.0.1 candidate, since the
+# real lane runs only on main and tags. Runs only on this branch. Delete with it.
+name: debug darwin open
+on:
+  push:
+    branches: [debug/darwin-open]
+jobs:
+  lane:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+        continue-on-error: true
+      - name: cargo test (transport-http + transport-reticulum), as the lane runs it
+        run: cargo test --features "transport-http transport-reticulum"
