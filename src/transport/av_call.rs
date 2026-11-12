@@ -3594,8 +3594,10 @@ impl Call {
         }
         let t_roll = Instant::now();
         roll_if_moved(&self.inner.shared).await?;
-        apply_pending_replace(&self.inner.shared, false).await?;
         prof(&self.inner.shared, "publish.roll", t_roll);
+        let t_pend = Instant::now();
+        apply_pending_replace(&self.inner.shared, false).await?;
+        prof(&self.inner.shared, "publish.pending", t_pend);
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
@@ -5225,13 +5227,20 @@ async fn current_members(shared: &Shared) -> Vec<String> {
 /// members are dialled.
 #[allow(clippy::too_many_lines)] // one roll, every live stream, in one place
 async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
+    let t_epoch = Instant::now();
     let room_epoch = shared.room_group.epoch().await;
+    prof(shared, "roll.epoch_read", t_epoch);
     // A replacement waiting out its overlap was minted at the epoch about to
     // end: switch to it first, so the roll rolls the new stream.
-    if room_epoch > shared.publisher.lock().await.epoch().0 {
+    let t_lock1 = Instant::now();
+    let ahead = room_epoch > shared.publisher.lock().await.epoch().0;
+    prof(shared, "roll.lock1", t_lock1);
+    if ahead {
         apply_pending_replace(shared, true).await?;
     }
+    let t_lock2 = Instant::now();
     let mut publisher = shared.publisher.lock().await;
+    prof(shared, "roll.lock2", t_lock2);
     let from = publisher.epoch().0;
     if room_epoch <= from {
         return Ok(());
@@ -5508,6 +5517,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
         // the leg joining the roster: the stream's current binding (and, for a
         // relay, every binding it holds but the member's own), then the leg.
         let mut publisher = shared.publisher.lock().await;
+        let t_hold = Instant::now();
         // Whether the member's CAPS already came, on the link it dialled
         // first, and say it takes v2. Then its v2 bindings go here, ahead of
         // the v1 ones (CC rc18: v2 first), so the framing is known when the
@@ -5584,6 +5594,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
         // The binding parts just filled the link's Channel window: the leg
         // settles, so the first chunks retry rather than drop.
         publisher.dispatcher_mut().settle(&member.to_owned());
+        prof(shared, "dial.hold", t_hold);
     }
     Shared::lock(&shared.out_legs).insert(
         member.to_owned(),
