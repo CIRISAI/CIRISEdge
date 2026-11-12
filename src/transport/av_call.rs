@@ -1954,26 +1954,39 @@ impl ReorderWindow {
 /// dropped (and zeroized) after.
 struct KeyRing {
     room_group: CohortGroup,
-    held: StdMutex<HashMap<(StreamId, u64), Arc<EpochDek>>>,
+    /// `(stream, epoch)` → DEK and, once a newer epoch is held, until when
+    /// the older one is kept ([`PREVIOUS_EPOCH_KEPT`] from then).
+    #[allow(clippy::type_complexity)]
+    held: StdMutex<HashMap<(StreamId, u64), (Arc<EpochDek>, Option<Instant>)>>,
 }
 
 impl KeyRing {
     async fn dek(&self, stream: StreamId, epoch: Epoch) -> Option<Arc<EpochDek>> {
-        if let Some(d) = self
-            .held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&(stream, epoch.0))
         {
-            return Some(Arc::clone(d));
+            let mut held = self
+                .held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            // R14 / R9 — the epoch the room rolled from is kept only as long
+            // as a publisher may still send under it plus a chunk's life.
+            held.retain(|_, (_, until)| until.is_none_or(|u| now <= u));
+            if let Some((d, _)) = held.get(&(stream, epoch.0)) {
+                return Some(Arc::clone(d));
+            }
         }
         // Derivable at the room's current epoch and the one it just rolled
         // from (R9): a member who left cannot reach the new epoch, a member
         // who joined never had the old.
         let dek = Arc::new(
-            crate::transport::av_call_key::received_epoch_dek(&self.room_group, stream, epoch)
-                .await
-                .ok()??,
+            crate::transport::av_call_key::received_epoch_dek(
+                &self.room_group,
+                stream,
+                epoch,
+                PREVIOUS_EPOCH_KEPT,
+            )
+            .await
+            .ok()??,
         );
         let mut held = self
             .held
@@ -1984,7 +1997,16 @@ impl KeyRing {
         if epoch.0.saturating_add(1) < newest {
             return None;
         }
-        held.insert((stream, epoch.0), Arc::clone(&dek));
+        let until = Instant::now() + PREVIOUS_EPOCH_KEPT;
+        for ((_, e), (_, u)) in held.iter_mut() {
+            if *e < newest && u.is_none() {
+                *u = Some(until);
+            }
+        }
+        held.insert(
+            (stream, epoch.0),
+            (Arc::clone(&dek), (epoch.0 < newest).then_some(until)),
+        );
         Some(dek)
     }
 }
@@ -2163,6 +2185,10 @@ struct Shared {
     publisher: Mutex<Publisher>,
     /// R13 — woken when a send left a leg owed anything ([`owed_loop`]).
     owed_notify: tokio::sync::Notify,
+    /// R14 — a make-before-break roll in progress.
+    pending_roll: StdMutex<Option<PendingRoll>>,
+    /// R14 — the host asked the next (or the pending) roll to switch now.
+    switch_now: AtomicBool,
     keys: KeyRing,
     out_legs: StdMutex<HashMap<String, OutLeg>>,
     dialling: StdMutex<HashMap<String, Instant>>,
@@ -2503,6 +2529,7 @@ async fn maybe_upgrade(shared: &Arc<Shared>) {
     let wanted = |k: &OwnChunkKey| k.auth != AUTH_MANIFEST && k.framing == FRAMING_FRAGMENTS;
     if shared.test_hold_upgrade.load(Ordering::Relaxed)
         || !Shared::lock(&shared.alm).room_takes_manifest()
+        || Shared::lock(&shared.pending_roll).is_some()
     {
         return;
     }
@@ -3060,6 +3087,8 @@ impl Call {
                 publisher
             }),
             owed_notify: tokio::sync::Notify::new(),
+            pending_roll: StdMutex::new(None),
+            switch_now: AtomicBool::new(false),
             keys: KeyRing {
                 room_group,
                 held: StdMutex::new(HashMap::new()),
@@ -3855,6 +3884,13 @@ impl Call {
             .relay_inner_report(inner, &exclude)
             .await
             .is_ok_and(|r| r.iter().any(|(_, leg)| matches!(leg, LegSend::Sent)))
+    }
+
+    /// R14 — switch this node's streams to the room's new epoch at the next
+    /// roll check instead of make-before-break: a host that suspects a key
+    /// exposure (the urgent rotation on another member) asks this.
+    pub fn switch_epoch_now(&self) {
+        self.inner.shared.switch_now.store(true, Ordering::Release);
     }
 
     /// R13 — the owed queues (`realtime_av_dispatcher::OwedGauge`): legs
@@ -5386,7 +5422,7 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
     let t_lock1 = Instant::now();
     let ahead = room_epoch > shared.publisher.lock().await.epoch().0;
     prof(shared, "roll.lock1", t_lock1);
-    if ahead {
+    if ahead && Shared::lock(&shared.pending_roll).is_none() {
         apply_pending_replace(shared, true).await?;
     }
     let t_lock2 = Instant::now();
@@ -5395,6 +5431,47 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
     let from = publisher.epoch().0;
     if room_epoch <= from {
         return Ok(());
+    }
+    // R14 — a make-before-break roll in progress: switch once every leg
+    // holds the new binding, or at the bound, whichever is first; a room
+    // that moved again meanwhile, or a caller's urgent switch, switches now.
+    let pending_to = Shared::lock(&shared.pending_roll).as_ref().map(|p| p.to.0);
+    if let Some(to) = pending_to {
+        let urgent = shared.switch_now.swap(false, Ordering::AcqRel)
+            || shared.room_group.urgent_switch(to).await;
+        let (due, since) = {
+            let p = Shared::lock(&shared.pending_roll);
+            p.as_ref().map_or((true, Instant::now()), |p| {
+                (p.since.elapsed() >= ROLL_SWITCH_BOUND, p.since)
+            })
+        };
+        let stream = Shared::lock(&shared.own_key).stream;
+        let held_everywhere = !publisher.dispatcher_mut().owes_key(stream, to);
+        if room_epoch == to && !(urgent || due || held_everywhere) {
+            return Ok(());
+        }
+        let Some(p) = Shared::lock(&shared.pending_roll).take() else {
+            return Ok(());
+        };
+        if room_epoch == to {
+            shared.count(if held_everywhere {
+                crate::observability::AV_CALL_ROLL_SWITCH_HELD
+            } else {
+                crate::observability::AV_CALL_ROLL_SWITCH_BOUND
+            });
+            tracing::info!(
+                room = %shared.room,
+                from,
+                to = room_epoch,
+                waited_ms = since.elapsed().as_millis(),
+                held_everywhere,
+                urgent,
+                "call: make-before-break roll switches (R14)"
+            );
+            return switch_epoch(shared, publisher, from, p.to, p.dek, p.own_key, false).await;
+        }
+        // The room moved past the pending epoch: that epoch is never used.
+        drop(p);
     }
     // The call's members at the new epoch, re-resolved: a removed person's
     // nodes leave with them, and an owner binding withdrawn since the last
@@ -5445,13 +5522,6 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
     )
     .await?;
     prof(shared, "roll.mint_sign", t_mint);
-    let keep = publisher
-        .roll_room_epoch(to, dek)
-        .await
-        .map_err(|e| CallError::Plumbing(e.to_string()))?;
-    let wire = Arc::clone(&own_key.wire);
-    let wire_v2 = own_key.wire_v2.clone();
-    *Shared::lock(&shared.own_key) = own_key;
     // Departed members: no more of this stream for them.
     let before: Vec<String> = Shared::lock(&shared.members).clone();
     let left: Vec<String> = before
@@ -5467,14 +5537,99 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
     for m in &left {
         publisher.remove_subscriber(m);
     }
+    let urgent = shared.switch_now.swap(false, Ordering::AcqRel)
+        || shared.room_group.urgent_switch(room_epoch).await;
+    // R14 — make-before-break only when nobody left (a roll that also
+    // removes switches at once: a removed member hears nothing new) and no
+    // caller asked for an urgent switch.
+    let make_before_break = left.is_empty() && !urgent;
     // Every remaining leg learns the new key before the epoch's first chunk:
     // the v2 binding (codec, framing) first to a leg that takes it, then v1.
     // An ended camera's keys are not announced.
     if !shared.primary_ended.load(Ordering::Acquire) {
         let t_send = Instant::now();
-        send_bindings_on(shared, &mut publisher, &wire, wire_v2.as_ref()).await;
+        send_bindings_on(
+            shared,
+            &mut publisher,
+            &own_key.wire,
+            own_key.wire_v2.as_ref(),
+        )
+        .await;
         prof(shared, "roll.send_bindings", t_send);
     }
+    Shared::lock(&shared.members).clone_from(&members);
+    Shared::lock(&shared.alm).set_members(&members);
+    for m in joined {
+        shared.emit(CallEvent::MemberJoined { key_id: m });
+    }
+    if make_before_break {
+        *Shared::lock(&shared.pending_roll) = Some(PendingRoll {
+            to,
+            dek,
+            own_key,
+            since: Instant::now(),
+        });
+        drop(publisher);
+        readdress(shared, room_epoch, &members).await;
+        tracing::info!(
+            room = %shared.room,
+            from,
+            to = room_epoch,
+            "call: the room's epoch moved with nobody leaving — the new key goes out, the stream switches once every leg holds it (R14)"
+        );
+        reconcile_legs(shared);
+        return Ok(());
+    }
+    let r = switch_epoch(shared, publisher, from, to, dek, own_key, true).await;
+    close_departed(shared, &left).await;
+    readdress(shared, room_epoch, &members).await;
+    for m in left {
+        // v45 — its key left the room's MLS group: its streams left the call.
+        attendee_left(shared, &m, LeaveCause::Removed);
+        shared.emit(CallEvent::MemberLeft { key_id: m });
+    }
+    r
+}
+
+/// R14 — a make-before-break roll in progress: the new epoch's DEK and key,
+/// whose binding already went out on every leg, and when the room moved.
+struct PendingRoll {
+    to: Epoch,
+    dek: crate::transport::realtime_av::EpochDek,
+    own_key: OwnChunkKey,
+    since: Instant,
+}
+
+/// R14 — the most a make-before-break roll keeps the stream on the old
+/// epoch after the room moved: the stalled-leg rule's no-progress bound
+/// (`direct_path::DIRECT_LEG_NO_PROGRESS`, 2000 ms). A leg still owed the
+/// new binding then gets it through its owed queue like any other.
+pub const ROLL_SWITCH_BOUND: Duration = crate::transport::direct_path::DIRECT_LEG_NO_PROGRESS;
+
+/// R14 / R9 — how long a receiver keeps the epoch it just rolled from: the
+/// publisher may legitimately send under it for [`ROLL_SWITCH_BOUND`] after
+/// the move, and its last chunk lives [`MEDIA_STALE_BUDGET`] at a receiver.
+pub const PREVIOUS_EPOCH_KEPT: Duration = ROLL_SWITCH_BOUND.saturating_add(MEDIA_STALE_BUDGET);
+
+/// The stream switch of a roll: the publisher rolls to `to` (new DEK,
+/// `chunk_seq` 0, through the keep layer), takes the new key, every share
+/// rolls with it. `bindings_sent`: the primary's new binding already went
+/// on every leg (an immediate roll sends it just before).
+#[allow(clippy::too_many_arguments)]
+async fn switch_epoch(
+    shared: &Arc<Shared>,
+    mut publisher: tokio::sync::MutexGuard<'_, Publisher>,
+    from: u64,
+    to: Epoch,
+    dek: crate::transport::realtime_av::EpochDek,
+    own_key: OwnChunkKey,
+    _bindings_sent: bool,
+) -> Result<(), CallError> {
+    let keep = publisher
+        .roll_room_epoch(to, dek)
+        .await
+        .map_err(|e| CallError::Plumbing(e.to_string()))?;
+    *Shared::lock(&shared.own_key) = own_key;
     // v45 — every share rolls with the primary, bound on every leg before
     // its first chunk of the epoch. One that fails here rolls at its next
     // publish.
@@ -5501,23 +5656,8 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
             });
         }
     }
-    Shared::lock(&shared.members).clone_from(&members);
-    Shared::lock(&shared.alm).set_members(&members);
-    Shared::lock(&shared.epochs).push(room_epoch);
-    close_departed(shared, &left).await;
-    readdress(shared, room_epoch, &members).await;
-    shared.emit(CallEvent::EpochRolled {
-        from,
-        to: room_epoch,
-    });
-    for m in left {
-        // v45 — its key left the room's MLS group: its streams left the call.
-        attendee_left(shared, &m, LeaveCause::Removed);
-        shared.emit(CallEvent::MemberLeft { key_id: m });
-    }
-    for m in joined {
-        shared.emit(CallEvent::MemberJoined { key_id: m });
-    }
+    Shared::lock(&shared.epochs).push(to.0);
+    shared.emit(CallEvent::EpochRolled { from, to: to.0 });
     if let KeepOutcome::Refused(r) = keep {
         shared.emit(CallEvent::KeepRefused {
             epoch: r.epoch,
@@ -5527,7 +5667,7 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
     tracing::info!(
         room = %shared.room,
         from,
-        to = room_epoch,
+        to = to.0,
         "CALL ROLLED: the room's epoch moved; new stream DEK, chunk_seq 0 (CIRISEdge#805 A3)"
     );
     reconcile_legs(shared);
@@ -5669,6 +5809,17 @@ async fn leg_wires(shared: &Arc<Shared>, member: &str, all: bool) -> Vec<Arc<Vec
         }
     }
     v2.append(&mut v1);
+    // R14 — a roll in progress: the new epoch's binding too (a joiner at
+    // the new epoch opens nothing else), ahead of the current one.
+    if camera_live {
+        if let Some(p) = Shared::lock(&shared.pending_roll).as_ref() {
+            if let Some(w) = p.own_key.wire_v2.clone().filter(|_| v2_ok) {
+                v2.push(w);
+            } else {
+                v2.push(Arc::clone(&p.own_key.wire));
+            }
+        }
+    }
     if camera_live {
         let own_v2 = own_v2.filter(|_| v2_ok);
         if own_v2.is_none() || relays || all {
@@ -7734,11 +7885,13 @@ async fn owed_loop(shared: Arc<Shared>) {
             }
             let members: std::collections::HashSet<String> =
                 Shared::lock(&shared.members).iter().cloned().collect();
-            let report = {
+            let (report, owed_legs) = {
                 let mut p = shared.publisher.lock().await;
-                p.dispatcher_mut()
+                let r = p
+                    .dispatcher_mut()
                     .drain_owed(MEDIA_STALE_BUDGET, &|m: &String| members.contains(m))
-                    .await
+                    .await;
+                (r, p.dispatcher_mut().owed_legs())
             };
             for (inner, peer, counter, bytes) in report.sent {
                 index_sent(&shared, &inner, vec![(peer, counter, bytes)], bytes);
@@ -7756,9 +7909,28 @@ async fn owed_loop(shared: Arc<Shared>) {
             if !report.pending {
                 break;
             }
-            tokio::time::sleep(PATIENT_RETRY).await;
+            tokio::time::sleep(owed_drain_pause(&shared, &owed_legs)).await;
         }
     }
+}
+
+/// R14 — the owed drain's pause: a Channel window frees within about one
+/// RTT, so a quarter of the owed legs' smoothed RTT, clamped to 1–5 ms (the
+/// shortest owed leg sets it); 5 ms for a leg with no RTT yet.
+fn owed_drain_pause(shared: &Shared, owed: &[String]) -> Duration {
+    let legs = Shared::lock(&shared.out_legs);
+    owed.iter()
+        .map(|p| {
+            legs.get(p)
+                .and_then(|l| shared.transport.av_link_stats(&l.link_id))
+                .and_then(|st| st.srtt_ms)
+                .map_or(PATIENT_RETRY, |srtt| {
+                    Duration::from_secs_f64((srtt / 4.0).max(0.0) / 1000.0)
+                        .clamp(Duration::from_millis(1), PATIENT_RETRY)
+                })
+        })
+        .min()
+        .unwrap_or(PATIENT_RETRY)
 }
 
 /// R13 — video an owed queue dropped (full, or aged past the receiver's

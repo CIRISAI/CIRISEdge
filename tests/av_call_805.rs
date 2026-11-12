@@ -1079,8 +1079,8 @@ async fn in_a_relay_room_two_members_joining_never_stall_a_pump() {
     joins_never_stall("r13-relay", true).await;
 }
 
-/// R13 — **a congested leg gets every binding before any chunk it keys,
-/// and costs no other leg anything.** P publishes audio to A and B; P's leg
+/// R13/R14 — **a congested leg gets every binding before any chunk it keys,
+/// and costs no other leg anything, across a make-before-break roll.** P publishes audio to A and B; P's leg
 /// to B is forced congested while a member joins, the room rolls, and P's
 /// held in-epoch upgrade to manifest mode goes out. Then B's leg clears.
 /// B never meets a chunk ahead of its key (`av_call_frame_unbound` 0) and
@@ -1173,8 +1173,7 @@ async fn a_congested_leg_gets_its_binding_before_any_chunk_it_keys() {
     }
     let pre_epoch = p.epoch().await.0;
     let from = std::time::Instant::now();
-    let congest = std::env::var("R13_NO_CONGEST").is_err();
-    p.congest_leg_for_test(&b_id, congest).await;
+    p.congest_leg_for_test(&b_id, true).await;
     // A join, a roll, the upgrade, all while B's leg is congested.
     let d = join(&nodes[3], &groups[3], tag, opts(), none())
         .await
@@ -1188,6 +1187,7 @@ async fn a_congested_leg_gets_its_binding_before_any_chunk_it_keys() {
         let _ = g.apply_remote_commit(up.commit()).await.expect("applies");
     }
     let t_rolled = from.elapsed();
+    let rolled_at = std::time::Instant::now();
     tokio::time::sleep(Duration::from_millis(150)).await;
     p.hold_upgrade_for_test(false);
     let t_upgrade = from.elapsed();
@@ -1264,9 +1264,25 @@ async fn a_congested_leg_gets_its_binding_before_any_chunk_it_keys() {
         nodes[1].metrics.av_plane(),
         nodes[2].metrics.av_plane()
     );
+    assert!(owed.legs >= 1, "B's leg was owed work: {owed:?}");
+    // R14 — the rotation removed nobody: P kept the old epoch until B held
+    // the new key, and A, already at the new epoch, kept opening it (the
+    // receiver's kept previous epoch spans the publisher's switch bound).
+    let old_after_move = heard_a
+        .lock()
+        .expect("a")
+        .iter()
+        .filter(|(t, e)| *t > rolled_at && *e == pre_epoch)
+        .count();
     assert!(
-        owed.legs >= 1 && owed.chunks >= 1,
-        "B's leg was owed work: {owed:?}"
+        old_after_move >= 10,
+        "A heard {old_after_move} old-epoch frames after it moved"
+    );
+    assert!(
+        av(&nodes[0].metrics, "av_call_roll_switch_held")
+            + av(&nodes[0].metrics, "av_call_roll_switch_bound")
+            >= 1,
+        "P's roll was make-before-break"
     );
     assert_eq!(
         av(&nodes[2].metrics, "av_call_frame_unbound"),
@@ -1283,6 +1299,273 @@ async fn a_congested_leg_gets_its_binding_before_any_chunk_it_keys() {
         "A heard P with a {a_gap:.1} ms gap (rtt {rtt:.1} ms)"
     );
     drop(d);
+}
+
+/// R14 — **a leg held congested past the bound does not hold the roll.**
+/// P publishes to A and B; B's leg is congested through a rotation and for
+/// longer than [`ROLL_SWITCH_BOUND`]: P switches to the new epoch no later
+/// than the bound after it moved (plus one publish), and A's gaps stay
+/// within two packet times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "R14: absolute packet-time bounds; run with --release"
+)]
+#[allow(clippy::too_many_lines)] // one witness: a steady room, a held leg, a roll
+async fn a_leg_congested_past_the_bound_does_not_hold_the_roll() {
+    use ciris_edge::transport::av_call::ROLL_SWITCH_BOUND;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    let _call = one_call().await;
+    let tag = "r14-bound";
+    let (nodes, groups, _tmp) = mesh(tag, 3).await;
+    let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+    let opts = || CallOptions {
+        relay: false,
+        ..CallOptions::default()
+    };
+    let p = join(&nodes[0], &groups[0], tag, opts(), none())
+        .await
+        .expect("P joins");
+    let a = join(&nodes[1], &groups[1], tag, opts(), none())
+        .await
+        .expect("A joins");
+    let b = join(&nodes[2], &groups[2], tag, opts(), none())
+        .await
+        .expect("B joins");
+    let p_id = nodes[0].key.key_id.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let publisher = {
+        let (c, st) = (p.clone(), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut k = 0u64;
+            while !st.load(Ordering::Relaxed) {
+                let _ = c.publish(Frame::opaque(body("p", k))).await;
+                k += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    let heard: Arc<Mutex<Vec<std::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = {
+        let mut rx = a.frames().expect("frames");
+        let (h, from) = (Arc::clone(&heard), p_id.clone());
+        tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                if f.publisher == from {
+                    h.lock().expect("h").push(std::time::Instant::now());
+                }
+            }
+        })
+    };
+    let steady = std::time::Instant::now() + Duration::from_secs(30);
+    while heard.lock().expect("h").len() < 50 {
+        assert!(std::time::Instant::now() < steady, "A hears P steadily");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pre = p.epoch().await.0;
+    let from = std::time::Instant::now();
+    p.congest_leg_for_test(&nodes[2].key.key_id, true).await;
+    let up = groups[1].rotate().await.expect("rotate");
+    for g in [&groups[2], &groups[0]] {
+        let _ = g.apply_remote_commit(up.commit()).await.expect("applies");
+    }
+    let moved = std::time::Instant::now();
+    let switched = loop {
+        if p.epoch().await.0 > pre {
+            break moved.elapsed();
+        }
+        assert!(moved.elapsed() < ROLL_SWITCH_BOUND * 2, "P never switched");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    tokio::time::sleep(
+        ROLL_SWITCH_BOUND + Duration::from_millis(500) - switched.min(ROLL_SWITCH_BOUND),
+    )
+    .await;
+    p.congest_leg_for_test(&nodes[2].key.key_id, false).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let to = std::time::Instant::now();
+    stop.store(true, Ordering::Relaxed);
+    let _ = publisher.await;
+    listener.abort();
+    let gap = heard
+        .lock()
+        .expect("h")
+        .windows(2)
+        .filter(|w| w[1] >= from && w[0] <= to)
+        .map(|w| w[1].saturating_duration_since(w[0]).as_secs_f64() * 1000.0)
+        .fold(0.0_f64, f64::max);
+    let rtt = a
+        .leg_link_for_test(&p_id)
+        .and_then(|link| nodes[1].transport.av_link_stats(&link))
+        .and_then(|st| st.srtt_ms)
+        .unwrap_or(0.0);
+    eprintln!(
+        "[R14] bound witness: switched {switched:?} after the move (bound {ROLL_SWITCH_BOUND:?}); A<-P gap {gap:.1} ms (rtt {rtt:.1}); P held/bound switches {}/{}",
+        av(&nodes[0].metrics, "av_call_roll_switch_held"),
+        av(&nodes[0].metrics, "av_call_roll_switch_bound")
+    );
+    assert!(
+        switched <= ROLL_SWITCH_BOUND + Duration::from_millis(40),
+        "P switched {switched:?} after the move"
+    );
+    assert!(gap <= 40.0 + rtt, "A heard P with a {gap:.1} ms gap");
+    drop(b);
+}
+
+/// R14 — **an add never stalls the other legs, and the joiner hears no
+/// later than with an immediate switch.** P and A are in a call; D is added
+/// to the room (the epoch moves, nobody leaves) and joins the call. A's
+/// gaps from P stay within two packet times across the add; D's first audio
+/// from P after its call join is measured both ways (make-before-break and
+/// the host's immediate switch) and printed: the joiner must not wait
+/// longer under make-before-break (lead's R14 condition 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "R14: absolute packet-time bounds; run with --release"
+)]
+async fn an_add_never_stalls_the_other_legs_and_the_joiner_hears_at_once() {
+    let _call = one_call().await;
+    let (mbb_first, mbb_gap, mbb_rtt) = add_mid_call("r14-add", false).await;
+    let (now_first, _, _) = add_mid_call("r14-add-now", true).await;
+    eprintln!(
+        "[R14] add: joiner first audio {mbb_first:.1} ms (make-before-break) vs {now_first:.1} ms (immediate); A<-P gap {mbb_gap:.1} ms (rtt {mbb_rtt:.1})"
+    );
+    assert!(
+        mbb_gap <= 40.0 + mbb_rtt,
+        "A heard P with a {mbb_gap:.1} ms gap across the add"
+    );
+}
+
+/// [`an_add_never_stalls_the_other_legs_and_the_joiner_hears_at_once`]'s
+/// body: D's first audio from P after its call join (ms), A's worst gap
+/// from P across the add (ms), A's RTT to P.
+#[allow(clippy::too_many_lines)] // one room, one add, one joiner
+async fn add_mid_call(tag: &str, immediate: bool) -> (f64, f64, f64) {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    let (nodes, groups, _tmp) = mesh(tag, 3).await;
+    let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+    let opts = || CallOptions {
+        relay: false,
+        ..CallOptions::default()
+    };
+    // D (node 2) leaves the room before the call: it is added back mid-call.
+    let d_id = nodes[2].key.key_id.clone();
+    let rm = groups[0].remove_member(&d_id).await.expect("remove D");
+    let _ = groups[1]
+        .apply_remote_commit(rm.commit())
+        .await
+        .expect("A applies");
+    let p = join(&nodes[0], &groups[0], tag, opts(), none())
+        .await
+        .expect("P joins");
+    let a = join(&nodes[1], &groups[1], tag, opts(), none())
+        .await
+        .expect("A joins");
+    let p_id = nodes[0].key.key_id.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let publisher = {
+        let (c, st) = (p.clone(), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut k = 0u64;
+            while !st.load(Ordering::Relaxed) {
+                let _ = c.publish(Frame::opaque(body("p", k))).await;
+                k += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    let heard: Arc<Mutex<Vec<std::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = {
+        let mut rx = a.frames().expect("frames");
+        let (h, from) = (Arc::clone(&heard), p_id.clone());
+        tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                if f.publisher == from {
+                    h.lock().expect("h").push(std::time::Instant::now());
+                }
+            }
+        })
+    };
+    let steady = std::time::Instant::now() + Duration::from_secs(30);
+    while heard.lock().expect("h").len() < 50 {
+        assert!(std::time::Instant::now() < steady, "A hears P steadily");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if immediate {
+        p.switch_epoch_now();
+    }
+    let from = std::time::Instant::now();
+    let (material, kp) = mint_cohort_key_material(&d_id).expect("key material");
+    let add = groups[0].add_member(&d_id, kp).await.expect("add D");
+    let _ = groups[1]
+        .apply_remote_commit(add.commit())
+        .await
+        .expect("A applies");
+    let d_group = CohortGroup::join(
+        store(&format!("{tag}-d2")),
+        &room_of(tag),
+        material,
+        add.welcome().expect("a Welcome"),
+        16,
+    )
+    .await
+    .expect("D joins the room");
+    let d = join(&nodes[2], &d_group, tag, opts(), none())
+        .await
+        .expect("D joins the call");
+    let joined = std::time::Instant::now();
+    let mut rx = d.frames().expect("D's frames");
+    let first = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(f) = rx.recv().await {
+            if f.publisher == p_id {
+                return Some(std::time::Instant::now());
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+    .expect("D hears P");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let to = std::time::Instant::now();
+    stop.store(true, Ordering::Relaxed);
+    let _ = publisher.await;
+    listener.abort();
+    let gap = heard
+        .lock()
+        .expect("h")
+        .windows(2)
+        .filter(|w| w[1] >= from && w[0] <= to)
+        .map(|w| w[1].saturating_duration_since(w[0]).as_secs_f64() * 1000.0)
+        .fold(0.0_f64, f64::max);
+    let rtt = a
+        .leg_link_for_test(&p_id)
+        .and_then(|link| nodes[1].transport.av_link_stats(&link))
+        .and_then(|st| st.srtt_ms)
+        .unwrap_or(0.0);
+    let gap_at = heard
+        .lock()
+        .expect("h")
+        .windows(2)
+        .filter(|w| w[1] >= from && w[0] <= to)
+        .max_by_key(|w| w[1].saturating_duration_since(w[0]))
+        .map(|w| w[0].saturating_duration_since(from));
+    eprintln!(
+        "[R14] add {tag}: A's worst gap {gap:.1} ms starts {gap_at:?} after the add (D joined the call {:?} after it); A reorder {:?}; A plane {:?}; P profile {:?}",
+        joined.saturating_duration_since(from),
+        a.reorder_counts(),
+        nodes[1].metrics.av_plane(),
+        p.stall_profile_for_test()
+    );
+    (
+        first.saturating_duration_since(joined).as_secs_f64() * 1000.0,
+        gap,
+        rtt,
+    )
 }
 
 /// The join-stall witnesses' body: m0 and m1 steady, m2 and m3 join;

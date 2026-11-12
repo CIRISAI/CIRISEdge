@@ -963,6 +963,11 @@ pub const AV_CALL_FRAME_FORGED: &str = "av_call_frame_forged";
 /// CIRISEdge#805 — a call chunk for a `(stream, epoch)` with no verified
 /// chunk-key binding: dropped and never relayed.
 pub const AV_CALL_FRAME_UNBOUND: &str = "av_call_frame_unbound";
+/// R14 — a make-before-break roll switched once every leg held the new key.
+pub const AV_CALL_ROLL_SWITCH_HELD: &str = "av_call_roll_switch_held";
+/// R14 — a make-before-break roll switched at its bound with a leg still
+/// owed the new key (or on an urgent ask).
+pub const AV_CALL_ROLL_SWITCH_BOUND: &str = "av_call_roll_switch_bound";
 /// CIRISEdge#805 — a stream's chunk-key binding verified (the publisher's
 /// hybrid signature) and installed.
 pub const AV_CALL_BINDING_INSTALLED: &str = "av_call_binding_installed";
@@ -2284,6 +2289,8 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_CALL_EVENTS_LAGGED,
     AV_CALL_FRAME_FORGED,
     AV_CALL_FRAME_UNBOUND,
+    AV_CALL_ROLL_SWITCH_HELD,
+    AV_CALL_ROLL_SWITCH_BOUND,
     AV_CALL_BINDING_INSTALLED,
     AV_CALL_BINDING_REFUSED,
     AV_CALL_BINDING_UPGRADE_SENT,

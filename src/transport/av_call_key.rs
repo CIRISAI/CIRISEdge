@@ -174,8 +174,9 @@ pub async fn received_epoch_dek(
     room_group: &CohortGroup,
     stream_id: StreamId,
     epoch: Epoch,
+    kept_for: std::time::Duration,
 ) -> Result<Option<EpochDek>, StreamKeyError> {
-    match room_group.stream_key_seed_at(epoch.0).await? {
+    match room_group.stream_key_seed_at(epoch.0, kept_for).await? {
         Some(seed) => dek_from_seed(&seed, stream_id, epoch).map(Some),
         None => Ok(None),
     }
@@ -210,6 +211,7 @@ mod tests {
 
     const STREAM_A: StreamId = StreamId([0xA1; 32]);
     const STREAM_B: StreamId = StreamId([0xB2; 32]);
+    const KEPT: std::time::Duration = std::time::Duration::from_secs(60);
 
     fn store() -> ScopeStateProvider {
         ScopeStateProvider::new(Arc::new(
@@ -287,7 +289,7 @@ mod tests {
         let e0 = Epoch(a.epoch().await);
         let at_e0 = dek(&a, STREAM_A).await;
         // b joined at e0 (its Welcome): it never held e0 - 1.
-        assert!(received_epoch_dek(&b, STREAM_A, Epoch(e0.0 - 1))
+        assert!(received_epoch_dek(&b, STREAM_A, Epoch(e0.0 - 1), KEPT)
             .await
             .unwrap()
             .is_none());
@@ -296,20 +298,26 @@ mod tests {
         let _ = b.apply_remote_commit(c.commit()).await.unwrap();
         assert_eq!(b.epoch().await, e0.0 + 1);
         for g in [&a, &b] {
-            let kept = received_epoch_dek(g, STREAM_A, e0)
+            let kept = received_epoch_dek(g, STREAM_A, e0, KEPT)
                 .await
                 .unwrap()
                 .expect("the epoch just left");
             assert_eq!(*kept.as_bytes(), at_e0, "the publisher's DEK at e0");
             // A stream never seen at e0 derives too: the seed, not a cache.
-            assert!(received_epoch_dek(g, STREAM_B, e0).await.unwrap().is_some());
+            assert!(received_epoch_dek(g, STREAM_B, e0, KEPT)
+                .await
+                .unwrap()
+                .is_some());
         }
         // One more roll: e0 is two back, gone.
         let c = a.rotate().await.unwrap();
         let _ = b.apply_remote_commit(c.commit()).await.unwrap();
         for g in [&a, &b] {
-            assert!(received_epoch_dek(g, STREAM_A, e0).await.unwrap().is_none());
-            assert!(received_epoch_dek(g, STREAM_A, Epoch(e0.0 + 1))
+            assert!(received_epoch_dek(g, STREAM_A, e0, KEPT)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(received_epoch_dek(g, STREAM_A, Epoch(e0.0 + 1), KEPT)
                 .await
                 .unwrap()
                 .is_some());
@@ -318,6 +326,42 @@ mod tests {
         assert!(stream_epoch_dek(&a, STREAM_A, Epoch(e0.0 + 1))
             .await
             .is_err());
+    }
+
+    /// R9 a / R14 — the epoch just left is kept for `kept_for` after the
+    /// move and not one moment longer (both sides of the bound), and a
+    /// member the commit removed keeps nothing from it (R9 c).
+    #[tokio::test]
+    async fn the_epoch_just_left_is_kept_for_its_bound_and_never_by_the_removed() {
+        let (a, b) = room("room-call-r9-bound").await;
+        let e0 = Epoch(a.epoch().await);
+        let c = a.rotate().await.unwrap();
+        let _ = b.apply_remote_commit(c.commit()).await.unwrap();
+        let bound = std::time::Duration::from_millis(200);
+        // Inside the bound: kept.
+        assert!(received_epoch_dek(&b, STREAM_A, e0, bound)
+            .await
+            .unwrap()
+            .is_some());
+        tokio::time::sleep(bound + std::time::Duration::from_millis(50)).await;
+        // Past it: gone, and gone for good (a longer bound asked later does
+        // not bring it back).
+        assert!(received_epoch_dek(&b, STREAM_A, e0, bound)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(received_epoch_dek(&b, STREAM_A, e0, KEPT)
+            .await
+            .unwrap()
+            .is_none());
+        // The removed member captures nothing from its removal.
+        let e1 = Epoch(a.epoch().await);
+        let rm = a.remove_member("node-b").await.unwrap();
+        let _ = b.apply_remote_commit(rm.commit()).await;
+        assert!(received_epoch_dek(&b, STREAM_A, e1, KEPT)
+            .await
+            .map(|d| d.is_none())
+            .unwrap_or(true));
     }
 
     /// A room commit rolls the key, and the old epoch's key is no longer

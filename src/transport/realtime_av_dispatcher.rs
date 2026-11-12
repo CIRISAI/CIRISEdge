@@ -910,6 +910,26 @@ impl AvDispatcher {
         g
     }
 
+    /// R14 — whether any leg is still owed a binding for `(stream, epoch)`.
+    #[must_use]
+    pub fn owes_key(&self, stream: StreamId, epoch: u64) -> bool {
+        self.subscribers.values().any(|st| {
+            st.owed.iter().any(|o| {
+                matches!(o, Owed::Control { key: Some(k), .. } if k.stream == stream && k.epoch == epoch)
+            })
+        })
+    }
+
+    /// R13 — the legs owed anything now.
+    #[must_use]
+    pub fn owed_legs(&self) -> Vec<PeerKeyId> {
+        self.subscribers
+            .iter()
+            .filter(|(_, st)| st.is_owed())
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
     /// R13 — whether any leg is owed anything.
     #[must_use]
     pub fn has_owed(&self) -> bool {

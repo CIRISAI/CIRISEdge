@@ -1139,7 +1139,11 @@ struct CohortGroupInner {
     /// only). Held for that one previous epoch (the two newest, with the
     /// current), only for an epoch this node was a member of, never
     /// persisted, dropped by a contest's restore.
-    outgoing_stream_seed: Option<(u64, CohortSecret)>,
+    outgoing_stream_seed: Option<(u64, CohortSecret, std::time::Instant)>,
+    /// R14 — an epoch this node rotated INTO on a caller's urgent ask (a
+    /// suspected exposure): a call switches its streams to it at once
+    /// instead of make-before-break.
+    urgent_epoch: Option<u64>,
 }
 
 impl CohortGroupInner {
@@ -1151,9 +1155,12 @@ impl CohortGroupInner {
     /// R9 — after a merge that moved the group from `from` to `from + 1`,
     /// keep `from`'s seed; any other move keeps none.
     fn advanced_from(&mut self, (from, seed): (u64, Option<CohortSecret>)) {
+        // A member the commit removed keeps nothing from it (R9 c): its
+        // group is no longer active.
+        let still_member = self.group.is_active();
         self.outgoing_stream_seed = seed
-            .filter(|_| self.epoch() == from.saturating_add(1))
-            .map(|s| (from, s));
+            .filter(|_| still_member && self.epoch() == from.saturating_add(1))
+            .map(|s| (from, s, std::time::Instant::now()));
     }
 
     /// Current epoch as a plain `u64`.
@@ -1752,6 +1759,7 @@ impl CohortGroup {
             },
             member_joins: HashMap::from([(own_key_id.to_string(), created_at)]),
             outgoing_stream_seed: None,
+            urgent_epoch: None,
         };
 
         // Persist the genesis epoch before handing out a handle: a
@@ -1909,6 +1917,7 @@ impl CohortGroup {
             ledger: EpochLedger::default(),
             member_joins,
             outgoing_stream_seed: None,
+            urgent_epoch: None,
         };
 
         // Persist the joined epoch before handing out a handle — same
@@ -2034,6 +2043,7 @@ impl CohortGroup {
                 ledger,
                 member_joins,
                 outgoing_stream_seed: None,
+                urgent_epoch: None,
             })),
         }))
     }
@@ -2210,17 +2220,47 @@ impl CohortGroup {
     pub async fn stream_key_seed_at(
         &self,
         epoch: u64,
+        kept_for: std::time::Duration,
     ) -> Result<Option<CohortSecret>, CohortGroupError> {
-        let inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().await;
         let current = inner.epoch();
         if epoch == current {
             return inner.scope_secret(STREAM_DEK_LABEL).map(Some);
         }
+        // Past `kept_for` since the move no chunk of it can still be in
+        // flight: dropped (zeroized) for good.
+        if inner
+            .outgoing_stream_seed
+            .as_ref()
+            .is_some_and(|(_, _, at)| at.elapsed() > kept_for)
+        {
+            inner.outgoing_stream_seed = None;
+        }
         Ok(inner
             .outgoing_stream_seed
             .as_ref()
-            .filter(|(from, _)| *from == epoch && from.saturating_add(1) == current)
-            .map(|(_, seed)| CohortSecret(seed.0)))
+            .filter(|(from, _, _)| *from == epoch && from.saturating_add(1) == current)
+            .map(|(_, seed, _)| CohortSecret(seed.0)))
+    }
+
+    /// R14 — whether `epoch` is one this node rotated into on an urgent ask
+    /// ([`Self::rotate_urgent`]): a call switches to it at once.
+    pub async fn urgent_switch(&self, epoch: u64) -> bool {
+        self.inner.lock().await.urgent_epoch == Some(epoch)
+    }
+
+    /// R14 — [`Self::rotate`] on a suspected exposure: this node's calls
+    /// switch their streams to the new epoch at once instead of
+    /// make-before-break. (Other members' calls learn only that the epoch
+    /// moved; their hosts ask with `Call::switch_epoch_now`.)
+    ///
+    /// # Errors
+    /// As [`Self::rotate`].
+    pub async fn rotate_urgent(&self) -> Result<CohortCommit, CohortGroupError> {
+        let mut guard = self.inner.lock().await;
+        let c = guard.commit_rotate(now_ms()).await?;
+        guard.urgent_epoch = Some(guard.epoch());
+        Ok(c)
     }
 
     /// Add a member from a KeyPackage that member published, advance
