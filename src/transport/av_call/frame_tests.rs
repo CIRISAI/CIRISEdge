@@ -261,7 +261,13 @@ fn each_malformed_marker_is_refused_by_name() {
         ["av_frame_seq_mismatch"]
     );
     for t in FrameRefusal::ALL {
-        assert!(t.token().starts_with("av_frame_"));
+        // The audio marker's refusal keeps the design's name
+        // (`45.1-audio-wire.md` §4.2).
+        assert!(
+            t.token().starts_with("av_frame_") || t == FrameRefusal::AudioMarkerInvalid,
+            "{}",
+            t.token()
+        );
     }
 }
 

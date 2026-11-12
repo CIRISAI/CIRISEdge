@@ -4860,7 +4860,7 @@ fn seal_frame(
     fseq: u32,
     opts: PublishOptions,
 ) -> Result<SealedFrame, CallError> {
-    use crate::transport::av_chunk_auth::{ManifestSealError, AUTH_MANIFEST, FRAMING_FRAGMENTS};
+    use crate::transport::av_chunk_auth::{ManifestSealError, AUTH_MANIFEST};
     let manifest = key.auth == AUTH_MANIFEST
         && video_framed(key.framing)
         && frame.codec_id != crate::transport::realtime_av::CODEC_OPAQUE;
@@ -7211,9 +7211,7 @@ fn framing_state_of(shared: &Shared, f: &ReceivedFrame, publisher: &str) -> fram
 /// layer) is the `since` this node's keyframe asks carry, whether that frame
 /// then comes out whole or not.
 fn note_newest_frame_seq(shared: &Shared, f: &ReceivedFrame, framing: u8) {
-    if framing != crate::transport::av_chunk_auth::FRAMING_FRAGMENTS
-        || f.codec_id == crate::transport::realtime_av::CODEC_OPAQUE
-    {
+    if !video_framed(framing) || f.codec_id == crate::transport::realtime_av::CODEC_OPAQUE {
         return;
     }
     let Some((_, _, k)) = frame::parse(&f.bytes) else {

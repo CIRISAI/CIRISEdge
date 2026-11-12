@@ -1552,13 +1552,18 @@ async fn manifest_video_arrives_whole_in_fewer_chunks() {
 }
 
 /// v45.1 (frame-auth §9) — wait until B, its every member having said bit
-/// 10, upgraded its epoch in place and A installed the v3 binding (a second
-/// binding of B's stream).
+/// 10, upgraded its epoch in place and A installed the v3 binding (A's
+/// gauge reads B's stream in manifest mode; the install count alone also
+/// counts B's v1 and v2 encodings).
 async fn wait_upgraded(ca: &Call, cb: &Call, b: &Node) {
+    use ciris_edge::transport::av_call::AuthMode;
     assert!(
         wait_until(Duration::from_secs(20), || async {
             av(&b.metrics, "av_call_binding_upgrade_sent") >= 1
-                && ca.chunk_auth_counts().bindings_installed >= 2
+                && ca
+                    .stream_auth_modes()
+                    .iter()
+                    .any(|m| m.stream == cb.stream() && matches!(m.mode, AuthMode::Manifest { .. }))
         })
         .await,
         "B upgrades to manifest mode once A's CAPS say bit 10: sent {}, A {:?}, B parents {:?}",
