@@ -2547,6 +2547,107 @@ async fn a_relay_refuses_a_forged_fragment_before_forwarding() {
     assert!(!matches!(got, Ok(Some(_))), "C handed out junk: {got:?}");
 }
 
+/// **A relay checks what its PARENT hands it before forwarding**
+/// (frame-auth §12). P → R → C: a covered fragment with junk in a slot of
+/// a frame R has installed, and a frame signed under a key P never bound,
+/// arrive on P's own link to R (what a lying parent relay would hand
+/// down). R refuses and counts both and forwards nothing of them: C
+/// counts no refusal and hands out no junk. Mutation (forward before the
+/// check) is red here (C counts `av_chunk_manifest_invalid`); the F-link
+/// witness above cannot see it, because a relay forwards only what comes
+/// from its parent, and junk in a slot already forwarded is deduped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_relay_refuses_a_forged_fragment_from_its_parent_before_forwarding() {
+    use ciris_edge::transport::av_chunk_auth::{seal_manifest_frame, ChunkSigner};
+    use ciris_edge::transport::realtime_av::seal_av_inner;
+    let _call = one_call().await;
+    let r = ForgeRoom::new("forge-parent").await;
+    let (p_id, r_id) = (r.nodes[0].key.key_id.clone(), r.nodes[1].key.key_id.clone());
+    // C hears P through R (start-at-one: R, the forwarder, is P's one
+    // child), so whatever R forwards of P's stream reaches C.
+    let mut k = 0u64;
+    let through_r = wait_until(Duration::from_mins(1), || {
+        let (p, c, r_id) = (r.calls[0].clone(), r.calls[2].clone(), r_id.clone());
+        k += 1;
+        let n = k;
+        async move {
+            let _ = p.publish(Frame::opaque(body("p", n))).await;
+            c.alm_parents()
+                .iter()
+                .any(|a| a.stream == p.stream() && a.primary.as_deref() == Some(r_id.as_str()))
+        }
+    })
+    .await;
+    assert!(
+        through_r,
+        "C's parent for P is R: {:?}",
+        r.calls[2].alm_parents()
+    );
+    let mut frames_c = r.calls[2].frames().expect("C's frames");
+    let real = r.calls[0]
+        .publish(p_frame(1, 2_000))
+        .await
+        .expect("P publishes");
+    assert!(real.fragments >= 3, "a frame of several chunks");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Junk in a slot R already forwarded (its forward dedupe would hide a
+    // forward-before-check), and a whole frame cut and signed under a key
+    // P never bound, in slots nobody used.
+    let junk = r.junk_covered(real.chunk_seq.0 + 1);
+    let forger = ChunkSigner::generate(r.stream, r.epoch).expect("a stray key");
+    let (stream, epoch, dek) = (r.stream, r.epoch, &r.dek);
+    let mut seq = real.chunk_seq.0 + 1_000;
+    let forged_frame = seal_manifest_frame(
+        &forger,
+        |p: &[u8]| {
+            let x = seal_av_inner(p, dek, stream, epoch, ChunkSeq(seq), 0x04, ChunkLayer::BASE);
+            seq += 1;
+            x
+        },
+        b"FORGED-FRAME-ON-THE-PARENT-LINK...................................",
+        200,
+        0,
+        0,
+        1_790_000_000_000,
+    )
+    .expect("sealed")
+    .expect("fits");
+    for c in std::iter::once(&junk).chain(forged_frame.iter()) {
+        assert!(
+            r.calls[0].inject_on_leg_for_test(&r_id, c).await,
+            "P's leg to R carries it"
+        );
+    }
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            r.av_of(1, "av_chunk_commitment_mismatch") >= 1
+                && r.av_of(1, "av_chunk_manifest_invalid") >= 1
+        })
+        .await,
+        "R refuses both: {:?}",
+        r.nodes[1].metrics.av_plane()
+    );
+    // Long enough for a forwarded copy to land at C.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for label in [
+        "av_chunk_commitment_mismatch",
+        "av_chunk_manifest_invalid",
+        "av_call_frame_forged",
+    ] {
+        assert_eq!(r.av_of(2, label), 0, "C never saw it: {label}");
+    }
+    let got = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(f) = frames_c.recv().await {
+            if f.publisher == p_id && f.bytes.windows(4).any(|w| w == b"JUNK" || w == b"FORG") {
+                return Some(f);
+            }
+        }
+        None
+    })
+    .await;
+    assert!(!matches!(got, Ok(Some(_))), "C handed out junk: {got:?}");
+}
+
 /// **Junk never takes a dedupe slot** (frame-auth §12). F races junk
 /// covered fragments for P's next frame's slots to R ahead of the real
 /// ones: they wait in F's link's hold (no manifest yet), the real frame

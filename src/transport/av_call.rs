@@ -3800,6 +3800,29 @@ impl Call {
         .await;
     }
 
+    /// Test seam (frame-auth §12): send `inner` as-is, hop-sealed at the
+    /// leg's next counter, on this node's leg to `member` only: a chunk
+    /// the member meets on its PARENT's link that its publisher never made
+    /// (what a lying parent relay would hand down). `false` when no leg.
+    #[doc(hidden)]
+    pub async fn inject_on_leg_for_test(
+        &self,
+        member: &str,
+        inner: &crate::transport::realtime_av::InnerSealed,
+    ) -> bool {
+        let mut publisher = self.inner.shared.publisher.lock().await;
+        let legs = publisher.dispatcher_mut().subscriber_ids();
+        if !legs.iter().any(|l| l == member) {
+            return false;
+        }
+        let exclude: Vec<String> = legs.into_iter().filter(|l| l != member).collect();
+        publisher
+            .dispatcher_mut()
+            .relay_inner_report(inner, &exclude)
+            .await
+            .is_ok_and(|r| r.iter().any(|(_, leg)| matches!(leg, LegSend::Sent)))
+    }
+
     /// Test seam: re-send this stream's binding on every leg now, as the
     /// periodic re-announce does.
     #[doc(hidden)]
