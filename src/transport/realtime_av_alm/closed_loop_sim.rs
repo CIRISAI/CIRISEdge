@@ -1625,7 +1625,7 @@ mod scenarios {
     fn join_cost_table() {
         let stream_bytes_per_s = ControllerConfig::interactive().stream_bps as f64 / 8.0;
         for (name, up) in [("fat", 10.0), ("village", 1.2)] {
-            for n in [2usize, 3, 5, 9] {
+            for n in [2usize, 3, 5, 8, 9] {
                 let (mut audio, mut whole, mut pub_bytes) = (Vec::new(), Vec::new(), Vec::new());
                 for seed in 1..=8 {
                     let others = vec![NodeSpec::relay(10.0); n - 1];
@@ -1644,9 +1644,9 @@ mod scenarios {
                         None,
                     );
                     sim.set_datagram_legs();
-                    sim.run_until(31 * SECOND);
+                    sim.run_until(91 * SECOND);
                     for m in 1..n as u32 {
-                        let (a, w) = join_costs(&sim, m, 30 * SECOND);
+                        let (a, w) = join_costs(&sim, m, 90 * SECOND);
                         audio.push(a);
                         whole.push(w);
                     }

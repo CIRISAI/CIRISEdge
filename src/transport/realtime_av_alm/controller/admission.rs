@@ -1103,10 +1103,26 @@ impl<P: PeerRef> Admission<P> {
                 .min();
             if let Some((_, w)) = oldest {
                 self.audio.remove(&w);
-                self.trial = Some((w.clone(), 0));
+                // v45.1 (lead's R6, measured) — the waiter has run clean on
+                // this forwarder's cell already: its trial starts at the
+                // full stream (2 windows judged there), and a lossy window
+                // puts it back on the cell, as a promotion.
+                if let Some(c) = self.ledger.get_mut(&w) {
+                    c.role = Role::Primary;
+                    c.bps = self.cfg.role_bps(Role::Primary);
+                }
+                self.trial = Some((w.clone(), TRIAL_CLEAN_WINDOWS));
+                self.trial_promotion = true;
                 self.trial_offered = false;
                 self.demand = false;
-                log.record(now_ms, &self.me, DecisionKind::Admit, Some(&w), 2, "trial");
+                log.record(
+                    now_ms,
+                    &self.me,
+                    DecisionKind::Admit,
+                    Some(&w),
+                    3,
+                    "trial full (waiter)",
+                );
                 return;
             }
         }
