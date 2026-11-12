@@ -969,6 +969,9 @@ pub const AV_CALL_BINDING_INSTALLED: &str = "av_call_binding_installed";
 /// CIRISEdge#805 — a chunk-key binding refused (malformed, another room, not
 /// the publisher's stream, not a member, or a bad hybrid signature).
 pub const AV_CALL_BINDING_REFUSED: &str = "av_call_binding_refused";
+/// v45.1 (`45.1-frame-auth.md` §9) — this publisher upgraded an epoch of one
+/// of its streams to manifest mode in place (one v3 binding sent).
+pub const AV_CALL_BINDING_UPGRADE_SENT: &str = "av_call_binding_upgrade_sent";
 /// CIRISEdge#805 item 6 — this attendee's call row was refused; the call
 /// stays live.
 pub const AV_CALL_RECORD_REFUSED: &str = "av_call_record_refused";
@@ -2274,6 +2277,7 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_CALL_FRAME_UNBOUND,
     AV_CALL_BINDING_INSTALLED,
     AV_CALL_BINDING_REFUSED,
+    AV_CALL_BINDING_UPGRADE_SENT,
     AV_CALL_RECORD_REFUSED,
     AV_SENT_TIMED,
     AV_SENT_UNTIMED_FULL,

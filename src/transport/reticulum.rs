@@ -6229,9 +6229,9 @@ impl ReticulumTransport {
     }
 
     /// v45.1 frame-auth test seam — calls joined on this node from now on
-    /// bind every epoch's chunk key with a v3 binding in manifest mode
-    /// (`45.1-frame-auth.md` §5.1, `auth = 1`) and send only it, as if every
-    /// member had said CAPS bit 10; their video goes out in manifest form.
+    /// say CAPS bit 10 (`CAP_MANIFEST`, not yet in the build's `CAPS`): a
+    /// room whose every member does binds its epochs in manifest mode
+    /// (`45.1-frame-auth.md` §9), upgrading the current one in place.
     #[doc(hidden)]
     pub fn set_av_manifest_for_test(&self, on: bool) {
         self.av_manifest

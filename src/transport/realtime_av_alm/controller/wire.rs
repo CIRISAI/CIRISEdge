@@ -143,6 +143,12 @@ pub const CAP_RECV: u32 = 1 << 7;
 /// counter burned for it.
 pub const CAP_FRAGMENT_NACK: u32 = 1 << 8;
 
+/// v45.1 (`45.1-frame-auth.md` §9, wire registry bit 10) — it parses a v3
+/// stream key binding and checks manifest mode. A publisher binds an epoch
+/// in manifest mode only when every member it has heard said so. Not in
+/// [`CAPS_THIS_BUILD`] until the frame-auth witnesses stand.
+pub const CAP_MANIFEST: u32 = 1 << 10;
+
 /// `45.1-wire-registry.md` §1, bit 11: the C3 extension tail on every kind
 /// plus the v3 control behaviour, and (W27, §3.6) hop layout v3 toward a
 /// peer that said it. NOT in [`CAPS_THIS_BUILD`]: no build advertises it

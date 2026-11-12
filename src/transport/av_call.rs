@@ -2114,6 +2114,9 @@ struct Shared {
     /// v45.1 test seam ([`Call::head_last_for_test`]): send a manifest
     /// frame's head after its other chunks.
     test_head_last: AtomicBool,
+    /// v45.1 test seam ([`Call::hold_upgrade_for_test`]): no in-epoch
+    /// upgrade while set.
+    test_hold_upgrade: AtomicBool,
     /// Test seam: withhold every `n`th FORWARDED chunk (`chunk_seq % n ==
     /// 0`) from the named child's leg (loss on a relay's downstream leg).
     test_withhold_forward: StdMutex<Option<(String, u64)>>,
@@ -2357,15 +2360,141 @@ async fn mint_own_key(
     })
 }
 
-/// v45.1 — the source-auth mode this node binds a new epoch in. Manifest
-/// only under the test seam until the CAPS bit 10 rule lands
-/// (`45.1-frame-auth.md` §9).
-fn auth_for(transport: &ReticulumTransport) -> u8 {
-    if transport.av_manifest_for_test() {
+/// v45.1 (`45.1-frame-auth.md` §9) — the source-auth mode a new epoch of
+/// this node's streams is bound in: manifest when every member said CAPS
+/// bit 10 to this node, else per chunk.
+fn auth_for(shared: &Shared) -> u8 {
+    if Shared::lock(&shared.alm).room_takes_manifest() {
         crate::transport::av_chunk_auth::AUTH_MANIFEST
     } else {
         crate::transport::av_chunk_auth::AUTH_PER_CHUNK
     }
+}
+
+/// v45.1 (`45.1-frame-auth.md` §9, W20) — **the in-epoch upgrade.** Once
+/// every member said bit 10, a stream whose epoch began per chunk moves to
+/// manifest mode in place, between two publishes: under the publisher lock
+/// (the one every publish holds across its seal and send, so no frame
+/// straddles the switch) it mints a fresh chunk key, signs one v3 binding
+/// with `upgrade = 1`, `first_seq` = the next `chunk_seq` and `prev_key` =
+/// the old key, sends it on every leg before that chunk, and swaps signer,
+/// mode and binding together. `frame_seq` carries on (it is kept per
+/// (stream, class), never per key). The old key's private half goes with
+/// the old signer: a resend below `first_seq` is the stored bytes. Shares
+/// follow the same rule. Run on the watch tick.
+async fn maybe_upgrade(shared: &Arc<Shared>) {
+    use crate::transport::av_chunk_auth::{AUTH_MANIFEST, FRAMING_FRAGMENTS};
+    let wanted = |k: &OwnChunkKey| k.auth != AUTH_MANIFEST && k.framing == FRAMING_FRAGMENTS;
+    if shared.test_hold_upgrade.load(Ordering::Relaxed)
+        || !Shared::lock(&shared.alm).room_takes_manifest()
+    {
+        return;
+    }
+    let primary =
+        wanted(&Shared::lock(&shared.own_key)) && !shared.primary_ended.load(Ordering::Acquire);
+    let shares = shared.shares.lock().await.values().any(|s| wanted(&s.key));
+    if !primary && !shares {
+        return;
+    }
+    let mut publisher = shared.publisher.lock().await;
+    let epoch = publisher.epoch();
+    if primary {
+        let first = publisher.next_chunk_seq().0;
+        let old = clone_key_view(&Shared::lock(&shared.own_key));
+        if old.auth != AUTH_MANIFEST && old.framing == FRAMING_FRAGMENTS {
+            if let Ok(new) = upgraded_key(shared, &old, epoch, first).await {
+                send_bindings_on(shared, &mut publisher, &new.wire, None).await;
+                *Shared::lock(&shared.own_key) = new;
+                shared.count(crate::observability::AV_CALL_BINDING_UPGRADE_SENT);
+            }
+        }
+    }
+    let mut shares = shared.shares.lock().await;
+    for share in shares.values_mut() {
+        if !wanted(&share.key) || share.publisher.epoch() != epoch {
+            continue;
+        }
+        let first = share.publisher.next_chunk_seq().0;
+        let old = clone_key_view(&share.key);
+        if let Ok(new) = upgraded_key(shared, &old, epoch, first).await {
+            send_bindings_on(shared, &mut publisher, &new.wire, None).await;
+            share.key = new;
+            shared.count(crate::observability::AV_CALL_BINDING_UPGRADE_SENT);
+        }
+    }
+}
+
+/// What [`upgraded_key`] reads of a key (all but its signer).
+struct KeyView {
+    stream: StreamId,
+    join_nonce: [u8; 32],
+    replaces: Option<StreamId>,
+    codecs: Option<crate::transport::av_chunk_auth::CodecMap>,
+    kind: u8,
+    framing: u8,
+    auth: u8,
+    public: [u8; 32],
+}
+
+fn clone_key_view(k: &OwnChunkKey) -> KeyView {
+    KeyView {
+        stream: k.stream,
+        join_nonce: k.join_nonce,
+        replaces: k.replaces,
+        codecs: k.codecs,
+        kind: k.kind,
+        framing: k.framing,
+        auth: k.auth,
+        public: k.signer.public(),
+    }
+}
+
+/// v45.1 — the manifest key and v3 upgrade binding replacing `old` from
+/// chunk `first` of `epoch` (§5.1: `prev_key` = the old key).
+async fn upgraded_key(
+    shared: &Shared,
+    old: &KeyView,
+    epoch: Epoch,
+    first: u64,
+) -> Result<OwnChunkKey, CallError> {
+    use crate::transport::av_chunk_auth::{V2Members, V3Members, AUTH_MANIFEST};
+    let key =
+        ChunkSigner::generate(old.stream, epoch).map_err(|e| CallError::Plumbing(e.to_string()))?;
+    let v3 = StreamKeyBinding::sign_v3(
+        &shared.signer,
+        &shared.room,
+        old.join_nonce,
+        old.stream,
+        epoch,
+        key.public(),
+        Some(V2Members {
+            codecs: old.codecs,
+            replaces: old.replaces,
+            end: None,
+            final_seq: None,
+            kind: old.kind,
+            framing: old.framing,
+        }),
+        Some(V3Members {
+            auth: AUTH_MANIFEST,
+            upgrade: Some((first, old.public)),
+        }),
+    )
+    .await
+    .map_err(|e| CallError::Plumbing(e.to_string()))?;
+    debug_assert!(old.auth != AUTH_MANIFEST);
+    Ok(OwnChunkKey {
+        signer: key,
+        wire: Arc::new(v3.to_bytes()),
+        wire_v2: None,
+        stream: old.stream,
+        join_nonce: old.join_nonce,
+        replaces: old.replaces,
+        codecs: old.codecs,
+        kind: old.kind,
+        framing: old.framing,
+        auth: AUTH_MANIFEST,
+    })
 }
 
 /// v45 (CC reading, rc18) — a stream's framing from its codec map: framed
@@ -2757,7 +2886,9 @@ impl Call {
             opts.codecs,
             None,
             crate::transport::av_chunk_auth::STREAM_KIND_MEDIA,
-            auth_for(&transport),
+            // No member's CAPS is heard before the call exists: the first
+            // epoch starts per chunk and is upgraded in place (§9).
+            crate::transport::av_chunk_auth::AUTH_PER_CHUNK,
         )
         .await?;
 
@@ -2784,6 +2915,7 @@ impl Call {
         let (frames_tx, first_frames) = broadcast::channel::<ReceivedFrame>(FRAMES_CHANNEL);
         let (events_tx, first_events) = broadcast::channel::<CallEvent>(EVENTS_CHANNEL);
         let caps_withheld = transport.av_caps_withheld_for_test();
+        let manifest_caps = transport.av_manifest_for_test();
         let opts_hop_v3 = transport.av_hop_v3_for_test();
         let layer_requests = transport.av_layer_requests_enabled();
         let shared = Arc::new(Shared {
@@ -2819,6 +2951,7 @@ impl Call {
             manifest_hold: StdMutex::new(crate::transport::av_manifest::Hold::default()),
             test_withhold: StdMutex::new(None),
             test_head_last: AtomicBool::new(false),
+            test_hold_upgrade: AtomicBool::new(false),
             test_withhold_forward: StdMutex::new(None),
             record,
             attendee,
@@ -2851,6 +2984,9 @@ impl Call {
                 let mut a =
                     alm::AlmState::new(own_key_id, stream, &members_for_alm, opts.relay, alm_seed);
                 a.withhold_caps(caps_withheld);
+                if manifest_caps {
+                    a.add_caps(crate::transport::realtime_av_alm::controller::wire::CAP_MANIFEST);
+                }
                 a.set_layer_requests(layer_requests);
                 a
             }),
@@ -3508,6 +3644,17 @@ impl Call {
             .store(on, Ordering::Relaxed);
     }
 
+    /// v45.1 test seam (frame-auth §9): hold back the in-epoch upgrade to
+    /// manifest mode while `on`, so a witness can publish on both sides of
+    /// it.
+    #[doc(hidden)]
+    pub fn hold_upgrade_for_test(&self, on: bool) {
+        self.inner
+            .shared
+            .test_hold_upgrade
+            .store(on, Ordering::Relaxed);
+    }
+
     /// Test seam: withhold every `every`th own chunk from `member`'s leg.
     #[doc(hidden)]
     pub fn withhold_from_for_test(&self, member: &str, every: u64) {
@@ -3660,7 +3807,7 @@ impl Call {
             codecs,
             None,
             crate::transport::av_chunk_auth::STREAM_KIND_SHARE,
-            auth_for(&shared.transport),
+            auth_for(shared),
         )
         .await?;
         send_bindings_on(shared, &mut publisher, &key.wire, key.wire_v2.as_ref()).await;
@@ -3911,7 +4058,7 @@ impl Call {
             codecs,
             Some(old),
             crate::transport::av_chunk_auth::STREAM_KIND_MEDIA,
-            auth_for(&shared.transport),
+            auth_for(&shared),
         )
         .await?;
         // Make: every leg that parses v2 learns the new stream's `replaces`
@@ -4254,7 +4401,7 @@ async fn roll_share(
         share.key.codecs,
         None,
         share.key.kind,
-        auth_for(&shared.transport),
+        auth_for(shared),
     )
     .await?;
     let keep = share
@@ -4664,7 +4811,7 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
         codecs,
         replaces,
         crate::transport::av_chunk_auth::STREAM_KIND_MEDIA,
-        auth_for(&shared.transport),
+        auth_for(shared),
     )
     .await?;
     let keep = publisher
@@ -7134,6 +7281,7 @@ struct LegCounters {
 }
 
 async fn alm_tick(shared: &Arc<Shared>, sent_expired: &mut HashMap<[u8; 16], LegCounters>) {
+    maybe_upgrade(shared).await;
     let legs: Vec<(String, [u8; 16])> = Shared::lock(&shared.out_legs)
         .iter()
         .map(|(p, l)| (p.clone(), l.link_id))

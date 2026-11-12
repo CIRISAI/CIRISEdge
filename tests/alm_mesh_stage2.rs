@@ -1484,6 +1484,7 @@ async fn manifest_video_arrives_whole_in_fewer_chunks() {
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&ca, 1).await;
+    wait_upgraded(&ca, &cb, b).await;
     let mut frames = ca.frames().expect("A's frames");
     let budget = cb.chunk_plaintext_budget().expect("a leg is up");
     let mut sent_video = Vec::new();
@@ -1543,6 +1544,166 @@ async fn manifest_video_arrives_whole_in_fewer_chunks() {
     assert_eq!(av(&a.metrics, "av_frame_incomplete"), 0);
 }
 
+/// v45.1 (frame-auth §9) — wait until B, its every member having said bit
+/// 10, upgraded its epoch in place and A installed the v3 binding (a second
+/// binding of B's stream).
+async fn wait_upgraded(ca: &Call, cb: &Call, b: &Node) {
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            av(&b.metrics, "av_call_binding_upgrade_sent") >= 1
+                && ca.chunk_auth_counts().bindings_installed >= 2
+        })
+        .await,
+        "B upgrades to manifest mode once A's CAPS say bit 10: sent {}, A {:?}, B parents {:?}",
+        av(&b.metrics, "av_call_binding_upgrade_sent"),
+        ca.chunk_auth_counts(),
+        cb.alm_parents()
+    );
+}
+
+/// **The in-epoch upgrade plays across `first_seq`** (frame-auth §9, W20).
+/// Both members say bit 10, B's upgrade held back: B publishes 15 frames
+/// (keyframe, P-frames, audio) per chunk, the upgrade is let go, and once A
+/// installed the v3 upgrade binding B publishes 15 more in manifest mode,
+/// the first a switch point. A hands out all 30 video frames whole and in
+/// order with `frame_seq` 0..30 unbroken across the switch, every audio
+/// frame, nothing forged or unbound. Mutation: reset `frame_seq` at the
+/// upgrade (a new key's counter), the sequence restarts at 15, red.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_upgrade_plays_across_first_seq_and_keeps_frame_seq() {
+    use ciris_edge::transport::av_call::PublishOptions;
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    use ciris_edge::transport::realtime_av::{CODEC_OPAQUE, CODEC_TEMPORAL_LAYERED};
+    let _call = one_call().await;
+    let tag = "alm2-upgrade";
+    let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    for nd in [a, b] {
+        nd.transport.set_av_manifest_for_test(true);
+    }
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    cb.hold_upgrade_for_test(true);
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&ca, 1).await;
+    let mut frames = ca.frames().expect("A's frames");
+    let (mut sent_video, mut sent_audio) = (Vec::new(), Vec::new());
+    let mut publish = |n: u64, len: usize| {
+        let f = video(n, len);
+        sent_video.push(f.bytes.clone());
+        let opus = body("opus", n);
+        sent_audio.push(opus.clone());
+        (f, opus)
+    };
+    for n in 0..15u64 {
+        let (f, opus) = publish(n, if n == 0 { 20_000 } else { 3_000 });
+        let opts = if n == 0 {
+            PublishOptions::switch_point()
+        } else {
+            PublishOptions::default()
+        };
+        cb.publish_with(cb.stream(), f, opts).await.expect("video");
+        cb.publish(Frame::opaque(opus)).await.expect("audio");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    assert_eq!(av(&b.metrics, "av_call_binding_upgrade_sent"), 0, "held");
+    cb.hold_upgrade_for_test(false);
+    wait_upgraded(&ca, &cb, b).await;
+    for n in 15..30u64 {
+        let (f, opus) = publish(n, if n == 15 { 20_000 } else { 3_000 });
+        let opts = if n == 15 {
+            PublishOptions::switch_point()
+        } else {
+            PublishOptions::default()
+        };
+        cb.publish_with(cb.stream(), f, opts).await.expect("video");
+        cb.publish(Frame::opaque(opus)).await.expect("audio");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    let (mut got_video, mut got_audio, mut seqs) = (Vec::new(), Vec::new(), Vec::new());
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while got_video.len() < sent_video.len() || got_audio.len() < sent_audio.len() {
+            match frames.recv().await {
+                Some(f) if f.publisher == b.key.key_id => match f.codec_id {
+                    CODEC_OPAQUE => got_audio.push(f.bytes),
+                    CODEC_TEMPORAL_LAYERED => {
+                        seqs.push(f.frame_seq);
+                        got_video.push(f.bytes);
+                    }
+                    _ => {}
+                },
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await;
+    let auth = ca.chunk_auth_counts();
+    assert!(
+        got_video == sent_video,
+        "every frame whole across the switch: {:?}; auth {auth:?}\n{}\n{}",
+        tags(&got_video),
+        call_diag("A", &ca, a),
+        call_diag("B", &cb, b)
+    );
+    assert_eq!(got_audio, sent_audio);
+    let want: Vec<Option<u32>> = (0..30u32).map(Some).collect();
+    assert_eq!(seqs, want, "frame_seq unbroken across first_seq");
+    assert_eq!((auth.forged, auth.unbound), (0, 0), "{auth:?}");
+}
+
+/// **Manifest mode needs every member** (frame-auth §9, M6): A and B say
+/// bit 10, C does not. No upgrade is ever sent, every stream stays per
+/// chunk, and everyone hears everyone. Mutation: decide on the members that
+/// said it, ignoring the one that did not, and A upgrades, red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn manifest_mode_needs_every_member() {
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    let _call = one_call().await;
+    let tag = "alm2-needs-all";
+    let (nodes, groups, _tmp) = topo(tag, 3, 3, &[(0, 1), (0, 2), (1, 2)], None).await;
+    for nd in &nodes[..2] {
+        nd.transport.set_av_manifest_for_test(true);
+    }
+    let phone = || CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        relay: true,
+        ..CallOptions::default()
+    };
+    let mut calls = Vec::new();
+    for i in 0..3 {
+        calls.push(join_loaded(&nodes[i], &groups[i], tag, phone(), None).await);
+    }
+    for c in &calls {
+        wait_legs(c, 2).await;
+        wait_bound(c, 2).await;
+    }
+    for n in 0..60u64 {
+        for c in &calls {
+            let _ = c.publish(video(n, 3_000)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    for nd in &nodes[..3] {
+        assert_eq!(
+            av(&nd.metrics, "av_call_binding_upgrade_sent"),
+            0,
+            "no upgrade while C has not said bit 10"
+        );
+    }
+    for c in &calls {
+        let auth = c.chunk_auth_counts();
+        assert!(auth.verified > 0, "{auth:?}");
+        assert_eq!((auth.forged, auth.unbound), (0, 0), "{auth:?}");
+    }
+}
+
 /// A two-member manifest call (the test seam on both), B publishing a
 /// keyframe then `p_frames` 3 KB P-frames with Opus between; what A handed
 /// out of B's video and audio, against what was sent.
@@ -1574,6 +1735,7 @@ async fn manifest_run(tag: &str, head_last: bool, withhold: u64, p_frames: u64) 
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&ca, 1).await;
+    wait_upgraded(&ca, &cb, b).await;
     cb.head_last_for_test(head_last);
     if withhold > 0 {
         cb.withhold_from_for_test(&a.key.key_id, withhold);

@@ -192,6 +192,9 @@ pub(super) struct AlmState {
     /// Test seam — bits this node leaves out of its own `CAPS` (an older
     /// build's, say). 0 in production.
     caps_withheld: u32,
+    /// Test seam — bits this node adds to its `CAPS` (a bit not yet in
+    /// [`CAPS_THIS_BUILD`]).
+    caps_extra: u32,
     /// v45 — whether this node takes part in SUBSCRIBE layer caps
     /// (advertises `CAP_LAYER_REQUEST`, applies a child's cap, sends its
     /// own). The host's lever; off by default until CC's 5.3.3.2.4 correction.
@@ -312,6 +315,7 @@ impl AlmState {
             bound_publisher: BTreeMap::new(),
             caps: BTreeMap::new(),
             caps_withheld: 0,
+            caps_extra: 0,
             layer_requests: false,
             provisional: BTreeMap::new(),
             told_publisher: BTreeSet::new(),
@@ -352,8 +356,30 @@ impl AlmState {
         } else {
             0
         };
-        (CAPS_THIS_BUILD | layers | if self.relay_capable { CAP_RELAY } else { 0 })
+        (CAPS_THIS_BUILD
+            | self.caps_extra
+            | layers
+            | if self.relay_capable { CAP_RELAY } else { 0 })
             & !self.caps_withheld
+    }
+
+    /// Test seam — add `bits` to this node's `CAPS`.
+    pub(super) fn add_caps(&mut self, bits: u32) {
+        self.caps_extra = bits;
+    }
+
+    /// v45.1 (`45.1-frame-auth.md` §9) — whether this node may bind its
+    /// streams in manifest mode now: it says CAPS bit 10 itself, and every
+    /// other member of the call has said it on its own link. A member whose
+    /// CAPS it has not heard keeps the epoch per chunk.
+    pub(super) fn room_takes_manifest(&self) -> bool {
+        use crate::transport::realtime_av_alm::controller::wire::CAP_MANIFEST;
+        self.caps_bits() & CAP_MANIFEST != 0
+            && self
+                .members
+                .iter()
+                .filter(|m| **m != self.me)
+                .all(|m| self.has_cap(m, CAP_MANIFEST))
     }
 
     /// Test seam — leave `bits` out of this node's `CAPS`.
