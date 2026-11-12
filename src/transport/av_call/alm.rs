@@ -729,18 +729,36 @@ impl AlmState {
 
     /// v45 — [`Self::own_exclude`] for one of this node's own streams, by
     /// that stream's own admission. A stream this node does not publish
-    /// excludes every C3 leg.
+    /// excludes every C3 leg. The chunk is video (base or above); for an
+    /// audio chunk see [`Self::own_exclude_cell`].
     pub(super) fn own_exclude_on(
         &self,
         stream: StreamId,
         legs: &[String],
         base_or_audio: bool,
     ) -> Vec<String> {
+        self.own_exclude_cell(stream, legs, base_or_audio, false)
+    }
+
+    /// [`Self::own_exclude_on`] for a chunk that may be audio
+    /// (`CODEC_OPAQUE`). v45.1 (lead's R3, 2026-11-11): a provisional member
+    /// past the uplink's room is still sent the publisher's AUDIO for the
+    /// provisional window, so every member hears every other from the first
+    /// chunk while video waits on a trial or a relay. It costs the uplink
+    /// one audio copy per such member for at most [`PROVISIONAL_MS`]; video
+    /// past the room stays at nothing (§2.3).
+    pub(super) fn own_exclude_cell(
+        &self,
+        stream: StreamId,
+        legs: &[String],
+        base_or_audio: bool,
+        audio: bool,
+    ) -> Vec<String> {
         let now = self.now_ms();
         let adm = self.own_admission(stream);
         // v45.1 §2.3 — on a reporting uplink a provisional member is sent
-        // media only inside the room, oldest first; past it, nothing (it
-        // takes a relay's offer).
+        // video only inside the room, oldest first; past it, audio only (R3)
+        // until it takes a relay's offer.
         let inside: Option<Vec<String>> = adm.filter(|a| a.is_reporting()).map(|a| {
             let mut fresh: Vec<(u64, String)> = legs
                 .iter()
@@ -772,7 +790,7 @@ impl AlmState {
                             .provisional
                             .get(&(stream, (*p).clone()))
                             .is_some_and(|t| now.saturating_sub(*t) < PROVISIONAL_MS)
-                            && inside.as_ref().is_none_or(|i| i.contains(p));
+                            && (audio || inside.as_ref().is_none_or(|i| i.contains(p)));
                         let draining = adm.is_draining(p);
                         !(fresh || draining)
                     }
@@ -1427,6 +1445,19 @@ impl AlmState {
             for (s, p) in shed {
                 self.counts.shed += 1;
                 self.label(crate::observability::ALM_SHED);
+                // v45.1 (lead's R3) — a member this node sheds from one of
+                // its OWN streams (a failed trial, a lower ceiling) keeps
+                // that stream's audio for the provisional window while it
+                // finds a relay: it is provisional again, and past the room
+                // a provisional member is sent audio only. Without it the
+                // child of a failed trial heard nothing for 2.7 s before a
+                // relay's trial took it (village sim, seed 4). A relay's
+                // shed child keeps nothing: the relay's stream is not its own.
+                // Only on a reporting uplink: on a v45.0.0 one a provisional
+                // member is sent every layer, which would undo the shed.
+                if self.own_admission(s).is_some_and(Admission::is_reporting) {
+                    self.provisional.insert((s, p.clone()), now);
+                }
                 out.push(Outgoing {
                     to: p,
                     frame: encode(
@@ -1966,7 +1997,11 @@ mod tests {
             "the first provisional is inside"
         );
         let base = a.own_exclude_on(s(1), &legs, true);
-        assert_eq!(base, excluded, "nothing past the room, base or audio");
+        assert_eq!(base, excluded, "no video past the room, base included");
+        assert!(
+            a.own_exclude_cell(s(1), &legs, true, true).is_empty(),
+            "R3: audio goes to every provisional member from the first chunk"
+        );
     }
 
     /// A two-member call: the one peer is the first child, so it gets every
@@ -2039,9 +2074,11 @@ mod tests {
         let (sa, sb) = (s(1), s(2));
         let mut a = AlmState::new("a", sa, &roster(), false, 1);
         let mut b = AlmState::new("b", sb, &roster(), false, 2);
-        a.on_caps("b", CAPS_THIS_BUILD);
-        a.on_caps("c", CAPS_THIS_BUILD);
-        b.on_caps("a", CAPS_THIS_BUILD);
+        // v45.0.0's start rule (no `CAP_RECV`): both members provisional at
+        // join. The reporting rule is `provisional_media_stays_inside_the_limit`.
+        a.on_caps("b", LEGACY_UPLINK_CAPS);
+        a.on_caps("c", LEGACY_UPLINK_CAPS);
+        b.on_caps("a", LEGACY_UPLINK_CAPS);
         b.note_publisher(sa, "a");
         b.note_bound_publisher(sa, "a");
         let legs = vec!["b".to_owned(), "c".to_owned()];
@@ -2246,6 +2283,8 @@ mod tests {
         withhold_standby: Option<u64>,
         /// Whether A's leg to B is up.
         a_to_b_up: bool,
+        /// Whether the relay's leg to B is up.
+        c_to_b_up: bool,
         /// A's leg to B is capped at the base layer (a host cap or a C5
         /// shed: the dispatcher filters above it, before the hop counter).
         a_caps_b: bool,
@@ -2261,10 +2300,40 @@ mod tests {
         hop_to_b: u64,
         /// Hop counters B has not seen a chunk for yet.
         hop_gap_b: u64,
+        /// v45.1 (RECV) — every receiver reports what it opened, once a
+        /// second, to the leg's sender (`Mesh::reporting`).
+        reports: bool,
+        /// Per `(sender, receiver)` leg: chunks sent, chunks opened, bytes
+        /// opened, cumulative; and the same at the last report.
+        tally: BTreeMap<(usize, usize), (u64, u64, u64)>,
+        reported: BTreeMap<(usize, usize), (u64, u64, u64)>,
     }
 
+    /// The `CAPS` of a member that does not report (no `CAP_RECV`): the
+    /// v45.0.0 admission rule, a full mesh at join (see
+    /// [`Mesh::legacy_uplink`]).
+    const LEGACY_UPLINK_CAPS: u32 =
+        CAPS_THIS_BUILD & !crate::transport::realtime_av_alm::controller::wire::CAP_RECV;
+
     impl Mesh {
-        fn new() -> Self {
+        /// **CAPS without `CAP_RECV`: the v45.0.0 rule.** Every member is
+        /// provisional at join and A admits every requester, so B's primary
+        /// is A and its standby the relay C. These sims test selectors,
+        /// failover, layers and keyframe asks, not admission (lead's R2,
+        /// 2026-11-11); the reporting path (start at one, trials) is
+        /// [`Mesh::reporting`], which covers each of those behaviours too.
+        fn legacy_uplink() -> Self {
+            Self::with_caps(LEGACY_UPLINK_CAPS, false)
+        }
+
+        /// v45.1 — this build's `CAPS` (`CAP_RECV` on), and every receiver
+        /// reports once a second: A's uplink starts at one child and grows
+        /// by trial (`45.1-admission-uplink.md` §2.0).
+        fn reporting() -> Self {
+            Self::with_caps(CAPS_THIS_BUILD, true)
+        }
+
+        fn with_caps(caps: u32, reports: bool) -> Self {
             let sa = s(1);
             let roster = roster();
             let mut nodes = vec![
@@ -2275,7 +2344,7 @@ mod tests {
             for (i, n) in nodes.iter_mut().enumerate() {
                 for (j, peer) in NAMES.iter().enumerate() {
                     if i != j {
-                        n.on_caps(peer, CAPS_THIS_BUILD);
+                        n.on_caps(peer, caps);
                     }
                 }
             }
@@ -2293,6 +2362,7 @@ mod tests {
                 withhold_b: None,
                 withhold_standby: None,
                 a_to_b_up: true,
+                c_to_b_up: true,
                 a_caps_b: false,
                 c_caps_b: false,
                 withhold_base_b: None,
@@ -2300,7 +2370,42 @@ mod tests {
                 wire_lose_b: None,
                 hop_to_b: 0,
                 hop_gap_b: 0,
+                reports,
+                tally: BTreeMap::new(),
+                reported: BTreeMap::new(),
             }
+        }
+
+        /// A chunk `from` put on its leg to `to`, opened there or not.
+        fn count(&mut self, from: usize, to: usize, opened: bool) {
+            let t = self.tally.entry((from, to)).or_default();
+            t.0 += 1;
+            if opened {
+                t.1 += 1;
+                t.2 += CHUNK;
+            }
+        }
+
+        /// Once a second: each receiver's RECV, folded at the leg's sender.
+        fn report(&mut self) {
+            if !self.reports {
+                return;
+            }
+            for (&(from, to), &(sent, opened, bytes)) in &self.tally {
+                let last = self.reported.get(&(from, to)).copied().unwrap_or_default();
+                if sent == last.0 {
+                    continue;
+                }
+                let judged = sent - last.0;
+                let got = opened - last.1;
+                self.nodes[from].on_reported(
+                    NAMES[to],
+                    judged,
+                    judged.saturating_sub(got),
+                    bytes - last.2,
+                );
+            }
+            self.reported = self.tally.clone();
         }
 
         fn advance(&mut self, ms: u64) {
@@ -2375,10 +2480,11 @@ mod tests {
             if !excluded.contains(&legs[0]) && !withheld && !filtered && self.a_to_b_up {
                 self.nodes[A].on_sent("b", CHUNK);
                 self.hop_to_b += 1;
-                if self
+                let lost = self
                     .wire_lose_b
-                    .is_some_and(|n| self.hop_to_b.is_multiple_of(n))
-                {
+                    .is_some_and(|n| self.hop_to_b.is_multiple_of(n));
+                self.count(A, B, !lost);
+                if lost {
                     self.hop_gap_b += 1;
                 } else {
                     let lost = std::mem::take(&mut self.hop_gap_b);
@@ -2389,14 +2495,17 @@ mod tests {
                 return;
             }
             self.nodes[A].on_sent("c", CHUNK);
+            self.count(A, C, true);
             self.nodes[C].on_chunk(sa, "a", epoch, seq, CHUNK, at, base_or_audio, 0);
             let c_legs = vec!["a".to_owned(), "b".to_owned()];
             let forward =
                 self.nodes[C].forward_exclude(sa, epoch, seq, "a", "a", &c_legs, base_or_audio);
             let dropped = self.withhold_standby.is_some_and(|n| seq % n == 0)
                 || (self.c_caps_b && !base_or_audio);
-            if forward.is_some_and(|skip| !skip.contains(&c_legs[1])) && !dropped {
+            if forward.is_some_and(|skip| !skip.contains(&c_legs[1])) && !dropped && self.c_to_b_up
+            {
                 self.nodes[C].on_sent("b", CHUNK);
+                self.count(C, B, true);
                 self.nodes[B].on_chunk(sa, "c", epoch, seq, CHUNK, at, base_or_audio, 0);
             }
         }
@@ -2411,6 +2520,9 @@ mod tests {
                     self.chunk(false);
                 }
                 self.ticks += 1;
+                if self.ticks.is_multiple_of(50) {
+                    self.report();
+                }
                 if self.ticks.is_multiple_of(5) {
                     self.tick();
                     each_tick(self);
@@ -2457,6 +2569,209 @@ mod tests {
         }
     }
 
+    // ── v45.1 (lead's R2): each behaviour the legacy sims hold, on the
+    // reporting path (start at one, trials) ─────────────────────────────
+
+    /// The reporting mesh after `ms`: A's one copy goes to the relay C
+    /// (a forwarder takes the one slot), and B hears A through C.
+    fn reporting_settled(ms: u64, enhancement: u64) -> Mesh {
+        let mut m = Mesh::reporting();
+        m.run(ms, enhancement, |_| {});
+        let kids = m.nodes[A].own_children();
+        assert_eq!(kids, vec![("c".to_owned(), Role::Primary)], "the premise");
+        assert_eq!(m.b_parents().primary.as_deref(), Some("c"), "the premise");
+        m
+    }
+
+    /// **Start at one** (§2.0.1): on a reporting uplink nobody asked past
+    /// the one copy, so A sends exactly one copy, to the forwarder, for the
+    /// whole run, and B's video comes through C. Mutation: the legacy
+    /// constructor (no `CAP_RECV`) gives A two children.
+    #[test]
+    fn a_reporting_publisher_sends_one_copy_and_the_relay_the_rest() {
+        let mut m = reporting_settled(5_000, 1);
+        let mut most = 0;
+        m.run(25_000, 1, |m| {
+            most = most.max(m.nodes[A].own_children().len())
+        });
+        assert_eq!(most, 1, "{}", m.nodes[A].log_tail());
+        assert_eq!(m.b_parents().primary.as_deref(), Some("c"));
+    }
+
+    /// **Failover on the reporting path.** B's primary (the relay C) closes
+    /// its link. B fails over to A on the next ticks; A's uplink measured
+    /// clean, so B is admitted as the trial: the standby cell (base and
+    /// audio) at once, every layer after two clean reported windows
+    /// (§2.0.2, `a_trial_is_the_standby_cell`).
+    #[test]
+    fn on_a_reporting_uplink_a_failover_lands_on_a_trial() {
+        let mut m = reporting_settled(15_000, 1);
+        m.c_to_b_up = false;
+        m.c_offers_to_b = false;
+        m.nodes[B].on_parent_link_down("c");
+        let mut on_a = None;
+        let mut t = 0u64;
+        let legs = vec!["b".to_owned(), "c".to_owned()];
+        // Whether B was ever A's standby-cell child, sent base and audio
+        // but nothing above.
+        let mut cell = false;
+        m.run(3_000, 1, |m| {
+            t += 100;
+            if on_a.is_none() && m.b_parents().primary.as_deref() == Some("a") {
+                on_a = Some(t);
+            }
+            if m.nodes[A]
+                .own_children()
+                .contains(&("b".to_owned(), Role::Standby))
+            {
+                cell |= m.nodes[A].own_exclude(&legs, false).contains(&legs[0])
+                    && !m.nodes[A].own_exclude(&legs, true).contains(&legs[0]);
+            }
+        });
+        let log = format!("{}\n{}", m.nodes[B].log_tail(), m.nodes[A].log_tail());
+        assert!(on_a.is_some(), "B fails over to A: {log}");
+        assert_eq!(m.nodes[B].log_count(DecisionKind::Failover), 1, "{log}");
+        assert!(cell, "a trial is the standby cell first: {log}");
+        // Two clean windows at the standby cell, two at the full stream.
+        m.run(6_000, 1, |_| {});
+        assert_eq!(
+            m.nodes[A].own.trial(),
+            None,
+            "promoted: {}",
+            m.nodes[A].log_tail()
+        );
+        assert!(
+            m.nodes[A].log_tail().contains("trial promoted"),
+            "{}",
+            m.nodes[A].log_tail()
+        );
+        assert!(m.nodes[A]
+            .own_children()
+            .contains(&("b".to_owned(), Role::Primary)));
+        assert!(
+            m.nodes[A].own_exclude(&legs, false).is_empty(),
+            "every layer"
+        );
+    }
+
+    /// **R3: a failed trial's child keeps the publisher's audio.** B fails
+    /// over to A and is A's trial; then every leg A sends on reports loss
+    /// (the uplink cannot carry the second copy). A sheds B, and for the
+    /// provisional window B is still sent A's audio, never its video, while
+    /// it finds a relay. Mutation: no provisional mark at the shed, B is
+    /// sent nothing.
+    #[test]
+    fn a_failed_trial_s_child_keeps_the_publisher_s_audio() {
+        let mut m = reporting_settled(15_000, 1);
+        m.c_to_b_up = false;
+        m.c_offers_to_b = false;
+        m.nodes[B].on_parent_link_down("c");
+        let mut on_trial = false;
+        m.run(3_000, 1, |m| on_trial |= m.nodes[A].own.trial().is_some());
+        assert!(on_trial, "the premise: {}", m.nodes[A].log_tail());
+        // Every leg A sends on now reports a third lost.
+        m.reports = false;
+        let shed_before = m.nodes[A].counts.shed;
+        for _ in 0..30 {
+            if m.nodes[A].counts.shed > shed_before {
+                break;
+            }
+            for peer in ["b", "c"] {
+                m.nodes[A].on_reported(peer, 60, 20, 40 * CHUNK);
+            }
+            m.run(200, 1, |_| {});
+        }
+        assert!(
+            m.nodes[A].counts.shed > shed_before,
+            "the trial failed: {}",
+            m.nodes[A].log_tail()
+        );
+        assert!(!m.nodes[A].own_children().iter().any(|(p, _)| p == "b"));
+        let legs = vec!["b".to_owned(), "c".to_owned()];
+        let sa = m.sa;
+        assert!(
+            !m.nodes[A]
+                .own_exclude_cell(sa, &legs, true, true)
+                .contains(&legs[0]),
+            "B is still sent A's audio"
+        );
+        assert!(
+            m.nodes[A]
+                .own_exclude_cell(sa, &legs, true, false)
+                .contains(&legs[0]),
+            "and none of its video"
+        );
+    }
+
+    /// **Keyframe asks through a relay, on the reporting path**: B's parent
+    /// is the relay C (its primary here, not a standby). C forwards one ask
+    /// to A and folds the next, which trails once the interval ran.
+    #[test]
+    fn on_a_reporting_uplink_the_relay_folds_keyframe_asks() {
+        let mut m = reporting_settled(15_000, 1);
+        let sa = m.sa;
+        let (out, ev) = m.nodes[C].on_keyframe_request("b", kf(sa, Some(41)), None, Some(50));
+        assert_eq!(ev, None, "only the publisher raises");
+        let (to, req) = only_keyframe(&out);
+        assert_eq!((to.as_str(), req), ("a", kf(sa, Some(50))));
+        let (out, _) = m.nodes[C].on_keyframe_request("b", kf(sa, Some(43)), None, Some(51));
+        assert!(out.is_empty(), "folded at the relay");
+        m.advance(1_000);
+        let (out, _) = m.nodes[C].keyframe_tick(|_| Some(52));
+        let (to, req) = only_keyframe(&out);
+        assert_eq!((to.as_str(), req.since), ("a", Some(52)));
+    }
+
+    /// **A layer cap on the reporting path**: B's cap rides its SUBSCRIBE to
+    /// its parent, the relay C, which drops B's copies above it; A, which
+    /// does not send B the stream, keeps nothing.
+    #[test]
+    fn on_a_reporting_uplink_a_layer_cap_rides_to_the_relay() {
+        use crate::transport::realtime_av::{ChunkLayer, CODEC_AV1_SVC, CODEC_OPAQUE};
+        let mut m = reporting_settled(15_000, 1);
+        let sa = m.sa;
+        for (i, n) in m.nodes.iter_mut().enumerate() {
+            n.set_layer_requests(true);
+            for (j, peer) in NAMES.iter().enumerate() {
+                if i != j {
+                    let c = n.caps[*peer] | CAP_LAYER_REQUEST;
+                    n.caps.insert((*peer).to_owned(), c);
+                }
+            }
+        }
+        let upper = ChunkLayer {
+            spatial: 1,
+            temporal: 0,
+            quality: 0,
+        };
+        let c_legs = vec!["a".to_owned(), "b".to_owned()];
+        assert!(m.nodes[C]
+            .layer_exclude(sa, &c_legs, CODEC_AV1_SVC, upper)
+            .is_empty());
+        let out = m.nodes[B].request_layers(sa, Some(ReceiverLayerPolicy::BLINKING_DOT));
+        assert_eq!(
+            out.iter().map(|o| o.to.as_str()).collect::<Vec<_>>(),
+            ["c"],
+            "one hop, to the primary"
+        );
+        m.route(out.into_iter().map(|o| (B, o)).collect());
+        assert_eq!(m.b_parents().primary.as_deref(), Some("c"), "B stays on C");
+        let c = &m.nodes[C];
+        assert_eq!(c.layer_exclude(sa, &c_legs, CODEC_AV1_SVC, upper), ["b"]);
+        assert!(c
+            .layer_exclude(sa, &c_legs, CODEC_AV1_SVC, ChunkLayer::BASE)
+            .is_empty());
+        assert!(
+            c.layer_exclude(sa, &c_legs, CODEC_OPAQUE, ChunkLayer::BASE)
+                .is_empty(),
+            "audio passes"
+        );
+        let kids = vec!["b".to_owned(), "c".to_owned()];
+        assert!(m.nodes[A]
+            .layer_exclude(sa, &kids, CODEC_AV1_SVC, upper)
+            .is_empty());
+    }
+
     fn degraded_ticks(states: &[PeerState]) -> usize {
         states.iter().filter(|s| **s == PeerState::Degraded).count()
     }
@@ -2484,7 +2799,7 @@ mod tests {
     /// The claim changes nothing and is logged and counted.
     #[test]
     fn a_depth_zero_offer_from_another_member_is_dropped() {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         let frame = offer_frame(m.sa, "c");
         m.route(VecDeque::from([(
             C,
@@ -2538,7 +2853,7 @@ mod tests {
     /// A converged mesh: B's primary for A's stream is A, its standby the
     /// relay C.
     fn converged() -> Mesh {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.run(30_000, 1, |_| {});
         assert_eq!(m.b_parents().primary.as_deref(), Some("a"), "the premise");
         assert_eq!(m.b_parents().standby.as_deref(), Some("c"), "the premise");
@@ -2733,7 +3048,7 @@ mod tests {
         let sa = m.sa;
         m.nodes[B]
             .caps
-            .insert("a".into(), CAPS_THIS_BUILD & !CAP_KEYFRAME_REQUEST);
+            .insert("a".into(), LEGACY_UPLINK_CAPS & !CAP_KEYFRAME_REQUEST);
         let (ask, out) = m.nodes[B].request_keyframe(kf_key(sa), Some(1), false);
         assert_eq!((ask, out.len()), (KeyframeAsk::ParentCannot, 0));
         let (ask, _) = m.nodes[A].request_keyframe(kf_key(sa), Some(1), false);
@@ -2750,7 +3065,7 @@ mod tests {
     /// nobody hears it again; with no staleness the ceiling binds for good.
     #[test]
     fn a_starved_publisher_is_heard_again() {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.run(30_000, 1, |_| {});
         assert_eq!(m.b_parents().primary.as_deref(), Some("a"), "the premise");
         assert_eq!(m.b_parents().standby.as_deref(), Some("c"), "the premise");
@@ -2817,7 +3132,7 @@ mod tests {
             m.nodes[B].keyframe_floor_needed(sa),
             "B hears the stream, it does not publish it"
         );
-        let _ = m.nodes[A].on_caps("c", CAPS_THIS_BUILD & !CAP_KEYFRAME_REQUEST);
+        let _ = m.nodes[A].on_caps("c", LEGACY_UPLINK_CAPS & !CAP_KEYFRAME_REQUEST);
         assert!(
             m.nodes[A].keyframe_floor_needed(sa),
             "a receiver that cannot ask keeps the floor"
@@ -2870,7 +3185,7 @@ mod tests {
     /// epochs and both read a loss of about 1.0 for the roll's window.
     #[test]
     fn an_epoch_roll_is_a_resync_on_every_path() {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.run(15_000, 0, |_| {});
         let p = m.b_parents();
         assert_eq!(p.primary.as_deref(), Some("a"), "{p:?}");
@@ -2894,7 +3209,7 @@ mod tests {
     /// scoring far below a clean standby.
     #[test]
     fn an_epoch_roll_does_not_move_a_direct_primary() {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.c_offers_to_b = false;
         m.run(15_000, 0, |_| {});
         assert_eq!(m.b_parents().primary.as_deref(), Some("a"));
@@ -2921,7 +3236,7 @@ mod tests {
     /// shared with the layers above, so its path shows gaps it never owed.
     #[test]
     fn a_standby_skipping_layers_is_not_a_lossy_path() {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.run(15_000, 2, |_| {});
         let p = m.b_parents();
         assert_eq!(p.primary.as_deref(), Some("a"), "{p:?}");
@@ -2940,7 +3255,7 @@ mod tests {
     /// place reads it as clean, and it would out-score an honest primary.
     #[test]
     fn a_standby_that_drops_base_chunks_is_lossy() {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.run(15_000, 2, |_| {});
         assert_eq!(m.b_parents().standby.as_deref(), Some("c"));
         m.withhold_standby = Some(4);
@@ -2961,7 +3276,7 @@ mod tests {
     /// silent while the stream runs on through C.
     #[test]
     fn a_failover_reaches_the_ledger_with_its_gap_and_cause() {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.run(15_000, 2, |_| {});
         assert_eq!(m.b_parents().primary.as_deref(), Some("a"));
         m.withhold_b = Some(1);
@@ -3028,7 +3343,7 @@ mod tests {
 
     #[test]
     fn a_lossy_primary_gives_way_to_a_clean_layered_standby() {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.run(15_000, 2, |_| {});
         assert_eq!(m.b_parents().standby.as_deref(), Some("c"));
         m.withhold_b = Some(4);
@@ -3047,7 +3362,7 @@ mod tests {
     /// as "heard" flips Down to Recovering and no failover comes.
     #[test]
     fn a_primary_link_close_fails_over_at_once() {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.run(15_000, 2, |_| {});
         let p = m.b_parents();
         assert_eq!(p.primary.as_deref(), Some("a"), "{p:?}");
@@ -3070,7 +3385,7 @@ mod tests {
     /// strand a parent in Down: a chunk that really arrives clears it.
     #[test]
     fn a_closed_link_that_delivers_again_recovers() {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.run(15_000, 2, |_| {});
         m.nodes[B].on_parent_link_down("a");
         assert_eq!(m.state_of("a"), Some(PeerState::Down));
@@ -3084,7 +3399,7 @@ mod tests {
     /// B's primary A and standby C, with A's leg carrying `enhancement`
     /// layers above the base.
     fn settled(enhancement: u64) -> Mesh {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.run(15_000, enhancement, |_| {});
         let p = m.b_parents();
         assert_eq!(p.primary.as_deref(), Some("a"), "{p:?}");
@@ -3170,7 +3485,7 @@ mod tests {
     /// ignoring `hop_lost` reads this path clean.
     #[test]
     fn a_sole_capped_path_reads_its_hop_gaps() {
-        let mut m = Mesh::new();
+        let mut m = Mesh::legacy_uplink();
         m.c_offers_to_b = false;
         m.run(15_000, 2, |_| {});
         assert_eq!(m.b_parents().primary.as_deref(), Some("a"));
@@ -3393,7 +3708,7 @@ mod tests {
         // A parent that takes it gets it on the next SUBSCRIBE.
         m.nodes[B]
             .caps
-            .insert("c".into(), CAPS_THIS_BUILD | CAP_LAYER_REQUEST);
+            .insert("c".into(), LEGACY_UPLINK_CAPS | CAP_LAYER_REQUEST);
         let f = m.nodes[B].subscribe_frame(sa, "c", Role::Standby);
         assert!(matches!(
             decode(&f, "b"),

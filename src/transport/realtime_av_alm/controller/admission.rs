@@ -924,6 +924,21 @@ impl<P: PeerRef> Admission<P> {
         let lossy = w.qualifying > 0 && 2 * w.lossy > w.qualifying;
         let clean = w.qualifying > 0 && !lossy;
         self.measured_clean = if clean { self.measured_clean + 1 } else { 0 };
+        // An uplink measured clean, outside its backoff, with no trial
+        // running offers one stream of room: the trial slot. Without it a
+        // member whose relay went away saw no headroom here and stayed
+        // without a parent until the stale step (60-120 s), even on an
+        // uplink with room (`on_a_reporting_uplink_a_failover_lands_on_a_trial`).
+        // A lossy window takes the offer back.
+        if lossy {
+            self.trial_offered = false;
+        } else if self.reporting
+            && self.trial.is_none()
+            && self.measured_clean >= TRIAL_CLEAN_WINDOWS
+            && now_ms >= self.trial_after_ms
+        {
+            self.trial_offered = true;
+        }
         let Some((child, windows)) = self.trial.clone() else {
             return;
         };
@@ -958,13 +973,37 @@ impl<P: PeerRef> Admission<P> {
             self.trial = Some((child, windows + 1));
             return;
         }
-        // Promoted: the full stream, and what the uplink now carries is the
-        // committed rate the next step starts from.
-        self.trial = None;
-        if let Some(c) = self.ledger.get_mut(&child) {
-            c.role = Role::Primary;
-            c.bps = self.cfg.role_bps(Role::Primary);
+        // The standby cell ran clean: the full stream, still on trial. A
+        // clean standby cell does not show the full stream fits: on a
+        // village uplink of 1.2 streams the base cell (0.06 of a stream)
+        // ran clean beside the one copy and the promoted second copy then
+        // shed 4 windows long before the meter's verdict
+        // (`the_village_call_sends_one_copy`). So the full stream is judged
+        // too: an uplink-lossy window in its first `TRIAL_CLEAN_WINDOWS`
+        // fails the trial as above.
+        if windows + 1 == TRIAL_CLEAN_WINDOWS {
+            self.trial = Some((child.clone(), windows + 1));
+            if let Some(c) = self.ledger.get_mut(&child) {
+                c.role = Role::Primary;
+                c.bps = self.cfg.role_bps(Role::Primary);
+            }
+            log.record(
+                now_ms,
+                &self.me,
+                DecisionKind::Admit,
+                Some(&child),
+                3,
+                "trial full",
+            );
+            return;
         }
+        if windows + 1 < 2 * TRIAL_CLEAN_WINDOWS {
+            self.trial = Some((child, windows + 1));
+            return;
+        }
+        // Promoted: what the uplink now carries is the committed rate the
+        // next step starts from.
+        self.trial = None;
         let committed = self.committed_bps() as f64;
         match self.ceiling_bps {
             Some(c) => self.ceiling_bps = Some(c.max(committed)),
@@ -1047,7 +1086,24 @@ impl<P: PeerRef> Admission<P> {
                 // uplink carries at least that: committable at the meter's
                 // margin, like a verdict (one margin per measurement, §5.1),
                 // never the raw rate.
-                let carried = w.sent_bps * MEASURED_MARGIN;
+                //
+                // v45.1 (RECV) — on a reporting uplink what a window sent is
+                // not what it carried: a datagram the modem shed was sent.
+                // There the carried rate is what the receivers reported
+                // opened, and a window most of whose reporting legs were
+                // lossy shows nothing carried at all. Without this the window
+                // after a failed trial (2 streams sent into a 1.2-stream
+                // uplink) raised the ceiling to 1.5 streams.
+                let uplink_lossy = w.qualifying > 0 && 2 * w.lossy > w.qualifying;
+                let carried = if self.reporting {
+                    if uplink_lossy {
+                        0.0
+                    } else {
+                        w.delivered_bps.min(w.sent_bps) * MEASURED_MARGIN
+                    }
+                } else {
+                    w.sent_bps * MEASURED_MARGIN
+                };
                 if carried > c {
                     self.ceiling_bps = Some(carried);
                 }
@@ -1309,9 +1365,55 @@ mod tests {
         a.on_egress_window(3_000, &reported(stream, 2, 0), &mut log);
         assert_eq!(a.trial(), Some(&2));
         a.on_egress_window(4_000, &reported(stream, 2, 0), &mut log);
-        assert_eq!(a.trial(), None, "promoted");
+        assert_eq!(a.trial(), Some(&2), "the full stream, still on trial");
         assert_eq!(a.role_of(&2), Some(Role::Primary));
         assert_eq!(a.committed_bps(), 2 * cfg.stream_bps);
+        a.on_egress_window(5_000, &reported(stream, 2, 0), &mut log);
+        a.on_egress_window(6_000, &reported(stream, 2, 0), &mut log);
+        assert_eq!(a.trial(), None, "promoted");
+        assert_eq!(a.role_of(&2), Some(Role::Primary));
+    }
+
+    /// **A trial is judged at the full stream too**: the standby cell runs
+    /// clean, the full stream does not (a 1.2-stream uplink). The first
+    /// uplink-lossy window at the full stream sheds the trial child and
+    /// sets the ceiling to the one stream. Mutation: ending the trial at
+    /// promotion keeps the second copy until the meter's 5-window verdict.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_trial_that_fails_at_the_full_stream_is_shed() {
+        let cfg = ControllerConfig::interactive();
+        let stream = cfg.stream_bps as f64;
+        let mut a = Admission::publisher(0u32, cfg, None);
+        roster(&mut a);
+        a.set_reporting(true);
+        let mut rng = SplitMix64(1);
+        let mut log = DecisionLog::default();
+        assert!(admitted(&a.request(
+            0,
+            &req(1, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        for t in [1_000, 2_000] {
+            a.on_egress_window(t, &reported(stream, 1, 0), &mut log);
+        }
+        assert!(admitted(&a.request(
+            2_000,
+            &req(2, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        for t in [3_000, 4_000] {
+            assert!(a
+                .on_egress_window(t, &reported(stream, 2, 0), &mut log)
+                .is_empty());
+        }
+        assert_eq!(a.role_of(&2), Some(Role::Primary), "the full stream");
+        let shed = a.on_egress_window(5_000, &reported(stream, 2, 2), &mut log);
+        assert_eq!(shed, vec![2], "failed at the full stream");
+        assert_eq!(a.ceiling_bps(), Some(stream));
+        assert_eq!(a.trial(), None);
     }
 
     /// **A failed trial restores the ceiling** (§2.0.3): an uplink-lossy
@@ -1411,12 +1513,13 @@ mod tests {
             &mut rng,
             &mut log
         )));
-        for t in [3_000, 4_000] {
+        for t in [3_000, 4_000, 5_000, 6_000] {
             assert!(a
                 .on_egress_window(t, &reported(stream, 4, 1), &mut log)
                 .is_empty());
         }
         assert_eq!(a.role_of(&2), Some(Role::Primary));
+        assert_eq!(a.trial(), None, "promoted");
         assert_eq!(a.ceiling_bps(), None);
     }
 

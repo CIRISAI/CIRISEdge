@@ -60,6 +60,9 @@ pub const MAX_QUEUE_MS: f64 = 300.0;
 pub const MAX_ARQ_TRIES: u32 = 4;
 /// How long a dead peer's link takes to be declared gone.
 pub const LINK_DETECT_MS: u64 = 3_000;
+/// `av_call::alm::PROVISIONAL_MS`: how long a member the publisher shed
+/// keeps its audio (datagram legs).
+pub const PROVISIONAL_MS: u64 = 10_000;
 
 // ─── Network model ───────────────────────────────────────────────────
 
@@ -264,6 +267,27 @@ pub struct Sim {
     base_sent: HashMap<(u32, u32), u64>,
     hop_sent: HashMap<(u32, u32), u64>,
     hop_heard: HashMap<(u32, u32), u64>,
+    /// v45.1 (`45.1-admission-uplink.md` §1.1, §2.1): every leg is a link
+    /// datagram leg. An overfull uplink sheds silently (the send was
+    /// accepted and numbered), nothing is credited delivered at send, and
+    /// each receiver reports once a second (RECV) what it opened; every
+    /// admission is told its uplink reports ([`Self::set_datagram_legs`]).
+    pub datagram: bool,
+    /// Per `(sender, receiver)` leg, at the receiver: one past the highest
+    /// hop opened, chunks opened, bytes opened (cumulative), and the same at
+    /// the last report.
+    rx_tally: HashMap<(u32, u32), (u64, u64, u64)>,
+    rx_reported: HashMap<(u32, u32), (u64, u64, u64)>,
+    /// Datagram legs: `(t, node)` of every chunk an uplink shed silently.
+    pub silent_drops: Vec<(u64, u32)>,
+    /// Datagram legs: `(t, from, to)` of every chunk a node put on a leg.
+    pub leg_sends: Vec<(u64, u32, u32)>,
+    /// Per sample: `(t, primary children of the publisher)`.
+    pub primaries_of_publisher: Vec<(u64, usize)>,
+    /// Datagram legs (v45.1, lead's R3; `AlmState`'s provisional mark at a
+    /// shed): a member the publisher shed is sent its audio until this time
+    /// while it finds a relay.
+    audio_grace: BTreeMap<u32, u64>,
 }
 
 impl Sim {
@@ -359,6 +383,55 @@ impl Sim {
             base_sent: HashMap::new(),
             hop_sent: HashMap::new(),
             hop_heard: HashMap::new(),
+            datagram: false,
+            rx_tally: HashMap::new(),
+            rx_reported: HashMap::new(),
+            silent_drops: Vec::new(),
+            leg_sends: Vec::new(),
+            primaries_of_publisher: Vec::new(),
+            audio_grace: BTreeMap::new(),
+        }
+    }
+
+    /// v45.1 — every leg rides link datagrams and every receiver reports
+    /// (see [`Self::datagram`]).
+    pub fn set_datagram_legs(&mut self) {
+        self.datagram = true;
+        for n in &mut self.nodes {
+            if let Some(a) = n.adm.as_mut() {
+                a.set_reporting(true);
+            }
+        }
+    }
+
+    /// v45.1 RECV, once a second: each receiver's cumulative report, folded
+    /// at the leg's sender (judged = hops whose fate is known).
+    fn reports(&mut self, t: u64) {
+        let mut due: Vec<((u32, u32), (u64, u64, u64))> =
+            self.rx_tally.iter().map(|(k, v)| (*k, *v)).collect();
+        due.sort_unstable();
+        for ((from, to), now) in due {
+            let last = self
+                .rx_reported
+                .get(&(from, to))
+                .copied()
+                .unwrap_or_default();
+            let judged = now.0.saturating_sub(last.0);
+            if judged == 0 {
+                continue;
+            }
+            let opened = now.1 - last.1;
+            let node = &mut self.nodes[from as usize];
+            if node.alive {
+                node.egress.on_reported(
+                    t,
+                    &to.to_string(),
+                    judged,
+                    judged.saturating_sub(opened),
+                    now.2 - last.2,
+                );
+            }
+            self.rx_reported.insert((from, to), now);
         }
     }
 
@@ -565,6 +638,11 @@ impl Sim {
         let spec = self.nodes[i].spec;
         let cands = std::mem::take(&mut self.nodes[i].cands);
         let mut fresh = Self::fresh_node(n, spec, &self.cfg, cands, &self.roster);
+        if self.datagram {
+            if let Some(a) = fresh.adm.as_mut() {
+                a.set_reporting(true);
+            }
+        }
         fresh.got_full = std::mem::take(&mut self.nodes[i].got_full);
         fresh.got_any = std::mem::take(&mut self.nodes[i].got_any);
         fresh.hist = std::mem::take(&mut self.nodes[i].hist);
@@ -668,6 +746,15 @@ impl Sim {
         let node = &mut self.nodes[from as usize];
         let start = node.uplink_free_at.max(nowf);
         let q = start - nowf;
+        if q > MAX_QUEUE_MS && self.datagram {
+            // A datagram leg: the send was accepted and numbered, and the
+            // modem shed it. The sender learns of it only from the reports.
+            node.egress.on_sent(at, bytes, 0.0);
+            self.silent_drops.push((at, from));
+            self.leg_sends.push((at, from, to));
+            let _ = self.next_hop(from, to);
+            return;
+        }
         if q > MAX_QUEUE_MS {
             // Refused by the uplink: no hop counter, as a Busy send takes none.
             node.egress.on_dropped(at, bytes);
@@ -682,10 +769,16 @@ impl Sim {
         let rate = node.spec.uplink_streams * self.cfg.stream_bps as f64;
         let depart = start + bytes as f64 * 8_000.0 / rate;
         node.uplink_free_at = depart;
-        node.egress.on_sent(at, bytes, q);
-        // The serializer delivers whatever it accepted, as it departs
-        // (§5.1's numerator; the path's own loss is the child's to read).
-        node.in_flight.push_back((depart, bytes));
+        if self.datagram {
+            // No queue signal and no delivery at send: the reports carry it.
+            node.egress.on_sent(at, bytes, 0.0);
+            self.leg_sends.push((at, from, to));
+        } else {
+            node.egress.on_sent(at, bytes, q);
+            // The serializer delivers whatever it accepted, as it departs
+            // (§5.1's numerator; the path's own loss is the child's to read).
+            node.in_flight.push_back((depart, bytes));
+        }
         self.note_leg(from, to, false);
         let hop = self.next_hop(from, to);
         let jitter_draw = self.net.unit();
@@ -818,6 +911,12 @@ impl Sim {
                 let heard = self.hop_heard.entry((ev.from, ev.to)).or_insert(0);
                 let hop_lost = hop.saturating_sub(*heard);
                 *heard = hop + 1;
+                if self.datagram {
+                    let r = self.rx_tally.entry((ev.from, ev.to)).or_default();
+                    r.0 = r.0.max(hop + 1);
+                    r.1 += 1;
+                    r.2 += bytes;
+                }
                 let node = &mut self.nodes[to];
                 if let Some(sel) = node.sel.as_mut() {
                     let chunk = PathChunk {
@@ -904,6 +1003,9 @@ impl Sim {
     }
 
     fn control(&mut self, t: u64) {
+        if self.datagram && t.is_multiple_of(SAMPLE_MS) {
+            self.reports(t);
+        }
         for i in 0..self.nodes.len() {
             if !self.nodes[i].alive {
                 continue;
@@ -948,6 +1050,9 @@ impl Sim {
                 }
             }
             for v in shed {
+                if n == 0 && self.datagram {
+                    self.audio_grace.insert(v, t + PROVISIONAL_MS);
+                }
                 self.send_ctrl(
                     t,
                     n,
@@ -990,6 +1095,13 @@ impl Sim {
     }
 
     fn sample(&mut self, t: u64) {
+        let kids = self.nodes[0].adm.as_ref().map_or(0, |a| {
+            a.ledger()
+                .values()
+                .filter(|c| c.role == Role::Primary)
+                .count()
+        });
+        self.primaries_of_publisher.push((t, kids));
         // Membership invariant (CC 5.4.6 / E1 item 1 / 6.1.6): no non-member
         // holds downstream legs or is anyone's media parent.
         if let Some(c) = self.canonical {
@@ -1068,6 +1180,22 @@ impl Sim {
             self.nodes[0].got_any.set(seq);
             if !self.publisher_audio_only || self.essential(seq) {
                 self.forward(t, 0, seq, true, t, true);
+            }
+            // A shed member's audio, while its grace runs.
+            self.audio_grace.retain(|_, until| *until > t);
+            let kids: Vec<u32> = self.nodes[0]
+                .adm
+                .as_ref()
+                .map(|a| a.ledger().keys().copied().collect())
+                .unwrap_or_default();
+            let graced: Vec<u32> = self
+                .audio_grace
+                .keys()
+                .copied()
+                .filter(|k| !kids.contains(k))
+                .collect();
+            for k in graced {
+                self.send_chunk(t, 0, k, seq, false, t);
             }
             if let Some(c) = self.canonical {
                 if self.nodes[c as usize].alive {
@@ -1350,6 +1478,154 @@ mod scenarios {
             dn = sim.log.len(),
             h = &sim.log.hash_hex()[..16],
         );
+    }
+
+    // ── v45.1 village call (`45.1-admission-uplink.md` §0, §2.0.4) ──────
+
+    /// `n` members. Node 0 publishes on a thin uplink (1.2 streams, no
+    /// claim) and can forward; every other member forwards with 10 streams.
+    /// Every leg is a datagram leg, and every receiver reports.
+    fn village(seed: u64, n: usize, reporting: bool) -> Sim {
+        let others = vec![NodeSpec::relay(10.0); n - 1];
+        let thin = NodeSpec {
+            uplink_streams: 1.2,
+            advertised_streams: None,
+            forwarder: true,
+            member: true,
+        };
+        let mut sim = Sim::new(
+            seed,
+            ControllerConfig::interactive(),
+            thin,
+            &others,
+            Candidates::All,
+            None,
+        );
+        if reporting {
+            sim.set_datagram_legs();
+        } else {
+            // The mutation: datagram legs, but the uplink is not told its
+            // children report, so v45.0.0's start rule (the forwarder
+            // bypass, the room-sized probe) admits to demand.
+            sim.datagram = true;
+        }
+        sim
+    }
+
+    /// The village verdict. From `from` to `to`: the publisher holds
+    /// exactly one full (primary) child at every second and its uplink sheds
+    /// nothing, and every other member hears every chunk (audio and base at
+    /// least: a trial's standby cell or a relay). From `whole` to `to`:
+    /// every other member gets every chunk in full. Over the whole run: the
+    /// publisher's uplink shed in at most 3 one-second windows. A standby
+    /// cell (base and audio, 6 % of a stream) that the measured ceiling has
+    /// room for is not a copy: it costs no shed. Why 3 shed windows, not
+    /// the design's estimate of 2 [I]: a failed trial's loss is seen one
+    /// report period late (a RECV judges what was opened by then), the trial
+    /// is shed at the next window's roll, and the uplink queue already
+    /// holding the second copy drains into the window after.
+    fn village_verdict(sim: &Sim, from: u64, whole: u64, to: u64) -> Result<(), String> {
+        for (t, kids) in &sim.primaries_of_publisher {
+            if *t >= from && *t < to && *kids != 1 {
+                return Err(sim.report(Some(0), &format!("{kids} full copies at t={t}")));
+            }
+        }
+        let late: Vec<u64> = sim
+            .silent_drops
+            .iter()
+            .filter(|(t, n)| *n == 0 && *t >= from && *t < to)
+            .map(|(t, _)| *t)
+            .collect();
+        if !late.is_empty() {
+            return Err(sim.report(Some(0), &format!("the uplink shed at {late:?}")));
+        }
+        for n in 1..sim.node_count() as u32 {
+            let unheard = (from / CHUNK_MS..to / CHUNK_MS)
+                .filter(|seq| !sim.got_any(n, *seq))
+                .count();
+            if unheard > 0 {
+                return Err(sim.report(Some(n), &format!("{unheard} chunks never heard")));
+            }
+            let missing = (whole / CHUNK_MS..to / CHUNK_MS)
+                .filter(|seq| !sim.got_full(n, *seq))
+                .count();
+            if missing > 0 {
+                return Err(sim.report(Some(n), &format!("{missing} chunks short of full")));
+            }
+        }
+        let windows: std::collections::BTreeSet<u64> = sim
+            .silent_drops
+            .iter()
+            .filter(|(_, n)| *n == 0)
+            .map(|(t, _)| t / SECOND)
+            .collect();
+        if windows.len() > 3 {
+            return Err(sim.report(
+                Some(0),
+                &format!(
+                    "the publisher's uplink shed in {} windows: {windows:?}",
+                    windows.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// **The village call sends one copy** (Eric's design case, §0): five
+    /// members, the publisher's uplink carries 1.2 streams. From 10 s the
+    /// publisher sends exactly one full copy and sheds nothing, and every
+    /// other member hears every chunk; from 16 s every member gets the full
+    /// stream through the relays; the thin uplink overran in at most 3
+    /// windows in the whole call (see [`village_verdict`]). Also at N = 3.
+    /// Prints when each member's stream became whole for good. Held
+    /// mutation: [`village_without_the_start_rule_must_fail`].
+    ///
+    /// Why full video only from 16 s [I, from the rule's own timers]: a
+    /// relay's extra child is a trial too, its first 2 windows the standby
+    /// cell (audio and base, no video above it), and a relay runs one trial
+    /// at a time (W3), each 4 windows. The worst member here waits for the
+    /// publisher's failed trial (measured clean at ~2 s, the cell from ~4 s,
+    /// the full stream from ~5.5 s, shed at the 7.5 s roll), then for one
+    /// relay trial ahead of its own (4 windows) and its own cell (2
+    /// windows): about 13.5 s plus the offer period and jitter. Seen:
+    /// whole by 7.5-12.2 s over these seeds.
+    #[test]
+    fn the_village_call_sends_one_copy() {
+        for n in [5, 3] {
+            for seed in 1..=4 {
+                let mut sim = village(seed, n, true);
+                // A second past the verdict's window: its last chunks land.
+                sim.run_until(21 * SECOND);
+                let whole: Vec<u64> = (1..n as u32)
+                    .map(|m| {
+                        (0..20 * SECOND / CHUNK_MS)
+                            .filter(|q| !sim.got_full(m, *q))
+                            .max()
+                            .map_or(0, |q| (q + 1) * CHUNK_MS)
+                    })
+                    .collect();
+                eprintln!("[village] N = {n}, seed {seed}: whole from (ms) {whole:?}");
+                if let Err(e) = village_verdict(&sim, 10 * SECOND, 16 * SECOND, 20 * SECOND) {
+                    panic!("N = {n}, seed {seed}: {e}");
+                }
+            }
+        }
+    }
+
+    /// The mutation the village witness must catch: the same datagram world
+    /// with the start rule off (no reporting uplink: v45.0.0's forwarder
+    /// bypass and probe). The publisher admits every forwarder that asks and
+    /// its uplink overruns, so the verdict fails for every seed.
+    #[test]
+    fn village_without_the_start_rule_must_fail() {
+        for seed in 1..=4 {
+            let mut sim = village(seed, 5, false);
+            sim.run_until(21 * SECOND);
+            assert!(
+                village_verdict(&sim, 10 * SECOND, 16 * SECOND, 20 * SECOND).is_err(),
+                "seed {seed}: the witness passed with the start rule off"
+            );
+        }
     }
 
     // ── T1 world: 1 publisher, 4 heterogeneous relays, 20 NAT'd leaves ──
