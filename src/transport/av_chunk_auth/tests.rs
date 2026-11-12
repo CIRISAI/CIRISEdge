@@ -1859,3 +1859,351 @@ fn a_single_verifies_in_a_manifest_epoch() {
         ChunkAuthError::ManifestInvalid
     );
 }
+
+/// v45.1 (`45.1-frame-auth.md` §11) — the manifest form's known-answer
+/// vectors, byte for byte, so CIRISVerify can copy them. Inputs are
+/// [`kat_vectors_are_deterministic`]'s (publisher `node-kat-a`, Ed25519 seed
+/// `01`×32, ML-DSA-65 seed `54`×32; room `room-kat`; nonce `07`×32; epoch 5;
+/// chunk key seed `0c`×32; DEK `42`×32; forger seed `0f`×32; `source_ms`
+/// 1790000000000), with codec `0x04`, layer (0,0,0), budget 246 (the base
+/// MTU's), `frame_seq` 0 and `flags` 1 (a switch point). Frames: 700 B
+/// (`00 01 02 …` mod 256: a head and 2 covered fragments), 200 B (a
+/// single), 5,000 B (one continuation). A binding's ML-DSA half is pinned by
+/// the SHA-256 of the whole encoding.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn manifest_kat_vectors() {
+    use crate::transport::av_manifest as m;
+    const PUBLISHER: &str = "node-kat-a";
+    const KAT_ROOM: &str = "room-kat";
+    const SRC: u64 = 1_790_000_000_000;
+    let publisher = signer(PUBLISHER, 1);
+    let keys = Keys::of(&[&publisher]).await;
+    let nonce = [0x07; 32];
+    let epoch = Epoch(5);
+    let stream = call_stream_id(KAT_ROOM, PUBLISHER, &nonce);
+    let key0 = ChunkSigner::from_seed(stream, epoch, [0x0c; 32]);
+    let key1 = ChunkSigner::from_seed(stream, epoch, [0x0d; 32]);
+    let forger = ChunkSigner::from_seed(stream, epoch, [0x0f; 32]);
+    let members = [PUBLISHER.to_owned()];
+    let v2 = || V2Members {
+        codecs: Some(av_map()),
+        replaces: None,
+        end: None,
+        final_seq: None,
+        kind: 0,
+        framing: FRAMING_FRAGMENTS,
+    };
+    let sign = |key: [u8; 32], up: Option<(u64, [u8; 32])>| {
+        StreamKeyBinding::sign_v3(
+            &publisher,
+            KAT_ROOM,
+            nonce,
+            stream,
+            epoch,
+            key,
+            Some(v2()),
+            Some(V3Members {
+                auth: AUTH_MANIFEST,
+                upgrade: up,
+            }),
+        )
+    };
+    let v3 = sign(key0.public(), None).await.unwrap();
+    let up = sign(key1.public(), Some((40, key0.public())))
+        .await
+        .unwrap();
+    let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
+    let frame = |len: usize| -> Vec<u8> { (0..len).map(|i| (i % 256) as u8).collect() };
+    let cut = |signer: &ChunkSigner, bytes: &[u8], first: u64| {
+        let mut seq = first;
+        seal_manifest_frame(
+            signer,
+            |p: &[u8]| {
+                let x = seal_av_inner(
+                    p,
+                    &dek(),
+                    stream,
+                    epoch,
+                    ChunkSeq(seq),
+                    0x04,
+                    ChunkLayer::BASE,
+                );
+                seq += 1;
+                x
+            },
+            bytes,
+            246,
+            0,
+            m::FLAG_SWITCH_POINT,
+            SRC,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let f700 = cut(&key0, &frame(700), 0);
+    assert_eq!(f700.len(), 3, "a head and 2 covered fragments");
+    let f200 = cut(&key0, &frame(200), 10);
+    assert_eq!(f200.len(), 1, "a single");
+    let f5k = cut(&key0, &frame(5_000), 20);
+    let split = |c: &InnerSealed| {
+        let unit = c.inner_ciphertext();
+        let (n, t) = m::parse(unit).unwrap();
+        (unit[..n].to_vec(), unit[n..].to_vec(), t)
+    };
+    let (head_aead, head_trailer, head_t) = split(&f700[0]);
+    let m::Trailer::Head { manifest, sig } = head_t else {
+        panic!("a head")
+    };
+    let f0 = m::frag_commit(&header52(&f700[0]), &head_aead);
+    let head_msg = m::manifest_msg(&header52(&f700[0]), &manifest, &f0);
+    let frag = |c: &InnerSealed| m::frag_commit(&header52(c), &split(c).0);
+    let (s_aead, s_trailer, s_t) = split(&f200[0]);
+    let m::Trailer::Single {
+        source_ms,
+        frame_seq,
+        flags,
+        ..
+    } = s_t
+    else {
+        panic!("a single")
+    };
+    let single_msg = m::manifest_msg(
+        &header52(&f200[0]),
+        &m::single_manifest(source_ms, frame_seq, flags),
+        &m::frag_commit(&header52(&f200[0]), &s_aead),
+    );
+    let cont_at = f5k
+        .iter()
+        .position(|c| c.inner_ciphertext().last() == Some(&m::KIND_CONT))
+        .expect("a continuation");
+    let cont_commit = m::cont_commit(&header52(&f5k[cont_at]), f5k[cont_at].inner_ciphertext());
+    let stripped = m::encode(&m::Trailer::Stripped {
+        f0,
+        manifest: manifest.clone(),
+        sig,
+    });
+    // Audio in a manifest epoch carries v45.0.0's trailer, byte for byte.
+    let audio = seal_av_inner(
+        b"kat-chunk-0",
+        &dek(),
+        stream,
+        epoch,
+        ChunkSeq(0),
+        CODEC_OPAQUE,
+        ChunkLayer::BASE,
+    )
+    .unwrap();
+    let audio_signed = key0.sign_at(&audio, SRC).unwrap();
+    let audio_trailer = &audio_signed.inner_ciphertext()[audio.inner_ciphertext().len()..];
+    assert_eq!(hex::encode(audio_trailer), kat::TRAILER, "M7");
+    assert_eq!(&stripped[stripped.len() - 65..stripped.len() - 1], &sig[..]);
+
+    let got = [
+        ("BINDING_V3_SIGNED_BYTES", hex::encode(v3.signed_bytes())),
+        ("BINDING_V3_ENCODING_SHA256", sha(&v3.to_bytes())),
+        ("FRAG_COMMIT_1", hex::encode(frag(&f700[1]))),
+        ("FRAG_COMMIT_2", hex::encode(frag(&f700[2]))),
+        ("HEAD_F0", hex::encode(f0)),
+        ("HEAD_MANIFEST_MSG", hex::encode(&head_msg)),
+        ("HEAD_TRAILER", hex::encode(&head_trailer)),
+        ("SINGLE_MANIFEST_MSG", hex::encode(&single_msg)),
+        ("SINGLE_TRAILER", hex::encode(&s_trailer)),
+        ("CONT_COMMIT", hex::encode(cont_commit)),
+        ("HEAD_WITH_CONT_TRAILER", hex::encode(split(&f5k[0]).1)),
+        ("STRIPPED_HEAD_TRAILER", hex::encode(&stripped)),
+        (
+            "BINDING_V3_UPGRADE_SIGNED_BYTES",
+            hex::encode(up.signed_bytes()),
+        ),
+        ("BINDING_V3_UPGRADE_ENCODING_SHA256", sha(&up.to_bytes())),
+    ];
+    let mut bad = Vec::new();
+    for (name, value) in &got {
+        let want = manifest_kat::ALL
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or("", |(_, v)| *v);
+        if *value != want {
+            bad.push(format!("    (\"{name}\", \"{value}\"),"));
+        }
+    }
+    assert!(bad.is_empty(), "KAT mismatch:\n{}", bad.join("\n"));
+
+    // Verdicts, at a verifier holding the v3 binding.
+    let auth = ChunkAuth::new(KAT_ROOM);
+    assert!(matches!(
+        auth.accept_binding(&v3.to_bytes(), &members, &keys).await,
+        BindingOutcome::Installed(_)
+    ));
+    for c in &f700 {
+        assert!(auth.check_timed(c).is_ok(), "valid: verified");
+    }
+    let forged = cut(&forger, &frame(700), 0);
+    let fresh = || {
+        let a = ChunkAuth::new(KAT_ROOM);
+        let w = Arc::new(v3.to_bytes());
+        a.install(&v3, w).unwrap();
+        a
+    };
+    assert_eq!(
+        fresh()
+            .check_timed(&forged[0])
+            .unwrap_err()
+            .refusal()
+            .as_str(),
+        "av_chunk_manifest_invalid",
+        "head signed with seed 0f"
+    );
+    let a = fresh();
+    a.check_timed(&f700[0]).unwrap();
+    let relayer = |c: &InnerSealed, seq: u64, layer: ChunkLayer| {
+        inner_sealed_from_parts(
+            c.stream_id(),
+            c.epoch(),
+            ChunkSeq(seq),
+            c.codec_id(),
+            layer,
+            c.inner_ciphertext().to_vec(),
+        )
+    };
+    let flipped_layer = ChunkLayer {
+        spatial: 1,
+        temporal: 0,
+        quality: 0,
+    };
+    assert_eq!(
+        a.check_timed(&relayer(&f700[2], 2, flipped_layer))
+            .unwrap_err()
+            .refusal()
+            .as_str(),
+        "av_chunk_commitment_mismatch",
+        "layer byte of covered fragment 2 flipped"
+    );
+    assert_eq!(
+        a.check_timed(&relayer(&f700[2], 3, ChunkLayer::BASE))
+            .unwrap_err(),
+        ChunkAuthError::Held,
+        "covered fragment 2 moved to chunk_seq + 1: past the frame's range, no frame there yet"
+    );
+    let moved_in = relayer(&f700[1], 2, ChunkLayer::BASE);
+    assert_eq!(
+        a.check_timed(&moved_in).unwrap_err().refusal().as_str(),
+        "av_chunk_commitment_mismatch",
+        "covered fragment 1 moved into fragment 2's slot"
+    );
+    let e6 = inner_sealed_from_parts(
+        stream,
+        Epoch(6),
+        f700[0].chunk_seq(),
+        0x04,
+        ChunkLayer::BASE,
+        f700[0].inner_ciphertext().to_vec(),
+    );
+    assert_eq!(
+        a.check_timed(&e6).unwrap_err().refusal().as_str(),
+        "av_chunk_unbound",
+        "head re-sent as epoch 6"
+    );
+    let v2_on_frag2 = key0
+        .sign_at(&relabel_ct(&f700[2], head_aead.clone()), SRC)
+        .unwrap();
+    let v2_verdict = fresh().check_timed(&v2_on_frag2).unwrap_err();
+    assert!(
+        v2_verdict.is_forged(),
+        "a v2 trailer on fragment 2: {v2_verdict:?} ({})",
+        v2_verdict.refusal().as_str()
+    );
+    let per_chunk = ChunkAuth::new(KAT_ROOM);
+    let mut b2 = kat_v2(Some(v2()));
+    b2.chunk_key = key0.public();
+    per_chunk.install(&b2, Arc::new(b2.to_bytes())).unwrap();
+    assert_eq!(
+        per_chunk
+            .check_timed(&f700[0])
+            .unwrap_err()
+            .refusal()
+            .as_str(),
+        "av_chunk_trailer_invalid",
+        "the head in a per-chunk epoch"
+    );
+    let mut ct = f700[0].inner_ciphertext().to_vec();
+    ct[0] ^= 1;
+    assert_eq!(
+        fresh()
+            .check_timed(&relabel_ct(&f700[0], ct))
+            .unwrap_err()
+            .refusal()
+            .as_str(),
+        "av_chunk_manifest_invalid",
+        "one byte of fragment 0's ciphertext flipped in the head (its F0 changes)"
+    );
+    let stripped_chunk = relabel_ct(&f700[0], stripped.clone());
+    assert_eq!(
+        fresh().check_timed(&stripped_chunk).unwrap_err(),
+        ChunkAuthError::StrippedHead,
+        "the stripped head verifies alone"
+    );
+    let mut bad_f0 = stripped.clone();
+    bad_f0[0] ^= 1;
+    assert_eq!(
+        fresh()
+            .check_timed(&relabel_ct(&f700[0], bad_f0))
+            .unwrap_err()
+            .refusal()
+            .as_str(),
+        "av_chunk_manifest_invalid",
+        "its F0 flipped"
+    );
+    // Under the upgrade binding: below 40, key0 per chunk; from 40, key1.
+    let u = ChunkAuth::new(KAT_ROOM);
+    u.install(&b2, Arc::new(b2.to_bytes())).unwrap();
+    assert!(matches!(
+        u.accept_binding(&up.to_bytes(), &members, &keys).await,
+        BindingOutcome::Installed(_)
+    ));
+    let v2chunk = |seq: u64| {
+        key0.sign_at(
+            &seal_av_inner(
+                b"\x00\x00\x00\x01\x00\x00\x00\x00x",
+                &dek(),
+                stream,
+                epoch,
+                ChunkSeq(seq),
+                0x04,
+                ChunkLayer::BASE,
+            )
+            .unwrap(),
+            SRC,
+        )
+        .unwrap()
+    };
+    assert!(
+        u.check_timed(&v2chunk(39)).is_ok(),
+        "chunk 39, a 0c v2 trailer"
+    );
+    let at40 = u.check_timed(&v2chunk(40)).unwrap_err();
+    assert!(at40.is_forged(), "chunk 40, a 0c v2 trailer: {at40:?}");
+    let head40 = cut(&key1, &frame(200), 40);
+    assert!(u.check_timed(&head40[0]).is_ok(), "chunk 40 as a 0d single");
+}
+
+/// v45.1 — [`manifest_kat_vectors`]' pinned values.
+mod manifest_kat {
+    pub const ALL: &[(&str, &str)] = &[
+        ("BINDING_V3_SIGNED_BYTES", "63697269732d656467653a61762d73747265616d2d6b65793a7633030008726f6f6d2d6b6174000a6e6f64652d6b61742d610707070707070707070707070707070707070707070707070707070707070707c7adfc999afbc7643b24eab3b57ca66540315d345e52bbb33cfa1d5dfb9c18d800000000000000050b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d0204000468323634ff00046f707573000000010100"),
+        ("BINDING_V3_ENCODING_SHA256", "9fe9367690993b0c8ee48bda01ac0966bc9ca50904ca4d7b82cf0dd5c8eacb14"),
+        ("FRAG_COMMIT_1", "82f42aff48adfec1b3ba8a098cc41129"),
+        ("FRAG_COMMIT_2", "c36983bb515198014c881c74569a9ca7"),
+        ("HEAD_F0", "cb560c7647344a6f949f1b17d823df90"),
+        ("HEAD_MANIFEST_MSG", "63697269732d656467653a61762d6672616d652d6d616e69666573743a7631c7adfc999afbc7643b24eab3b57ca66540315d345e52bbb33cfa1d5dfb9c18d8000000000000000500000000000000000400000000030000000001a0c4506c000000000001000282f42aff48adfec1b3ba8a098cc41129c36983bb515198014c881c74569a9ca7cb560c7647344a6f949f1b17d823df90"),
+        ("HEAD_TRAILER", "82f42aff48adfec1b3ba8a098cc41129c36983bb515198014c881c74569a9ca700030000000001a0c4506c0000000000010002efae944ae5a9dda07eba692e5c3ec6353f3ba5b588804fa56948a1b8818754bc99c1cc04cd7ecebe7183ee184d1f3f982ec8e5c826145710074f529019bf990402"),
+        ("SINGLE_MANIFEST_MSG", "63697269732d656467653a61762d6672616d652d6d616e69666573743a7631c7adfc999afbc7643b24eab3b57ca66540315d345e52bbb33cfa1d5dfb9c18d80000000000000005000000000000000a0400000000010000000001a0c4506c0000000000010000d9bab8645eb4b76275d52f7a9851f596"),
+        ("SINGLE_TRAILER", "000001a0c4506c000000000001d56d76bdc4c3471d842ecb27b177d5c4b31047e6902e0b2af863d175b144343fea0cedaadd03485c0557d58d61ce29e1e9a846753343c84bebb91794074d160000"),
+        ("CONT_COMMIT", "cd5abce27969447c507e6478c9b163fe"),
+        ("HEAD_WITH_CONT_TRAILER", "cd5abce27969447c507e6478c9b163fed2741181cc1084ec9420e8785e8aeca9fc0dbd9e8be1c5b157e5ff77fe581ccd2a88ac4b85cdf292af3133ce17db3b5ac5800e10ef3c1e85aec6cb2371ab51e9a2ac9d5f9cecd17929b9be2741276fd53a08175ee99fcd2f210a191930d2f630cfc01259e64274d1a804d57b84c65e8b727b4c585da0ba7d2461101028ef1b5bd7d1a7307bbede3937298d29fd87dd98d38e0d450d9e594e035e1750308caec1d0261e84a7b462c83323185504266805f5b2f828a54007c84cea90a5f42c42f5010450ddecfa4ada68fde736a9d628a500120001000001a0c4506c000000000001010daa5e43bd3b48cf73785cb0836e53f4765947beaaa531564d973ccb8c557ccebb0baca49f03e0677b76ff2abac2ca4a66bc4148f28f585a8d9aa756dec96e100c02"),
+        ("STRIPPED_HEAD_TRAILER", "cb560c7647344a6f949f1b17d823df9082f42aff48adfec1b3ba8a098cc41129c36983bb515198014c881c74569a9ca700030000000001a0c4506c0000000000010002efae944ae5a9dda07eba692e5c3ec6353f3ba5b588804fa56948a1b8818754bc99c1cc04cd7ecebe7183ee184d1f3f982ec8e5c826145710074f529019bf990404"),
+        ("BINDING_V3_UPGRADE_SIGNED_BYTES", "63697269732d656467653a61762d73747265616d2d6b65793a7633030008726f6f6d2d6b6174000a6e6f64652d6b61742d610707070707070707070707070707070707070707070707070707070707070707c7adfc999afbc7643b24eab3b57ca66540315d345e52bbb33cfa1d5dfb9c18d8000000000000000591a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a0204000468323634ff00046f70757300000001010100000000000000280b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d"),
+        ("BINDING_V3_UPGRADE_ENCODING_SHA256", "476ba8382a81f4307d0e3673713b38c21d382c236985c7f4a34f7cef3a4f8238"),
+    ];
+}
