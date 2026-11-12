@@ -1252,6 +1252,9 @@ async fn audio_at_join(tag: &str, n: usize, relay: bool, from_join: bool) {
             late.push(format!("m{i} held {held} standby cells on its own stream"));
         }
     }
+    for (i, c) in calls.iter().enumerate() {
+        eprintln!("[R13] {tag} m{i} profile {:?}", c.stall_profile_for_test());
+    }
     eprintln!(
         "[R3] {tag} stale_dropped per member {:?}; video waits after join:\n{report}",
         calls

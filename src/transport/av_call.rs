@@ -2190,6 +2190,9 @@ struct Shared {
     /// v45.1 (§4.3) — while the primary stream is in silence (the last
     /// hand-in was marked), when that hand-in came: the keepalive clock.
     audio_silence: StdMutex<Option<Instant>>,
+    /// R13 measurement — per kind of work on the pump and the publish path:
+    /// (count, total µs, max µs) ([`Call::stall_profile_for_test`]).
+    stall_profile: StdMutex<BTreeMap<&'static str, (u64, u64, u64)>>,
     /// Test seam: withhold every `n`th FORWARDED chunk (`chunk_seq % n ==
     /// 0`) from the named child's leg (loss on a relay's downstream leg).
     test_withhold_forward: StdMutex<Option<(String, u64)>>,
@@ -3045,6 +3048,7 @@ impl Call {
             test_drop_heads: AtomicU64::new(0),
             audio_seqs: StdMutex::new(HashMap::new()),
             audio_silence: StdMutex::new(None),
+            stall_profile: StdMutex::new(BTreeMap::new()),
             test_withhold_forward: StdMutex::new(None),
             record,
             attendee,
@@ -3588,8 +3592,10 @@ impl Call {
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
+        let t_roll = Instant::now();
         roll_if_moved(&self.inner.shared).await?;
         apply_pending_replace(&self.inner.shared, false).await?;
+        prof(&self.inner.shared, "publish.roll", t_roll);
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
@@ -3599,7 +3605,10 @@ impl Call {
             )));
         }
         let budget = self.chunk_plaintext_budget().ok_or(CallError::NoBudget)?;
+        let t_lock = Instant::now();
         let mut publisher = self.inner.shared.publisher.lock().await;
+        prof(&self.inner.shared, "publish.lock_wait", t_lock);
+        let t_send = Instant::now();
         let (stream, framing) = {
             let k = Shared::lock(&self.inner.shared.own_key);
             (k.stream, k.framing)
@@ -3633,6 +3642,7 @@ impl Call {
             withhold.as_ref(),
         )
         .await?;
+        prof(&self.inner.shared, "publish.seal_send", t_send);
         Ok(PublishReport {
             epoch,
             chunk_seq,
@@ -3872,6 +3882,17 @@ impl Call {
             });
         }
         out
+    }
+
+    /// R13 measurement seam — per kind of work on this call's media pumps and
+    /// publish path: (kind, count, total µs, max µs).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn stall_profile_for_test(&self) -> Vec<(&'static str, u64, u64, u64)> {
+        Shared::lock(&self.inner.shared.stall_profile)
+            .iter()
+            .map(|(k, (n, t, m))| (*k, *n, *t, *m))
+            .collect()
     }
 
     /// v45.1 test seam (frame-auth §6.2): what the node's manifest hold
@@ -5219,6 +5240,7 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
     // nodes leave with them, and an owner binding withdrawn since the last
     // epoch takes its node out. A read failure leaves the stream where it
     // was, to roll on the next try.
+    let t_members = Instant::now();
     let leaves = shared.room_group.member_key_ids().await;
     let people = call_members(&leaves, shared.owners.as_ref())
         .await
@@ -5226,6 +5248,7 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
             room: shared.room.clone(),
             detail,
         })?;
+    prof(shared, "roll.members", t_members);
     let members = member_ids(&people);
     *Shared::lock(&shared.resolved) = (leaves, people);
     if !members.iter().any(|m| *m == shared.own) {
@@ -5238,12 +5261,15 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
         let k = Shared::lock(&shared.own_key);
         (k.stream, k.join_nonce, k.replaces, k.codecs)
     };
+    let t_dek = Instant::now();
     let dek = stream_epoch_dek(&shared.room_group, stream, to)
         .await
         .map_err(|e| CallError::RoomGroupUnavailable {
             room: shared.room.clone(),
             detail: e.to_string(),
         })?;
+    prof(shared, "roll.dek", t_dek);
+    let t_mint = Instant::now();
     // The new epoch's chunk key, bound BEFORE the roll: a failure leaves the
     // stream where it was, to roll on the next try.
     let own_key = mint_own_key(
@@ -5258,6 +5284,7 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
         auth_for(shared),
     )
     .await?;
+    prof(shared, "roll.mint_sign", t_mint);
     let keep = publisher
         .roll_room_epoch(to, dek)
         .await
@@ -5284,7 +5311,9 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
     // the v2 binding (codec, framing) first to a leg that takes it, then v1.
     // An ended camera's keys are not announced.
     if !shared.primary_ended.load(Ordering::Acquire) {
+        let t_send = Instant::now();
         send_bindings_on(shared, &mut publisher, &wire, wire_v2.as_ref()).await;
+        prof(shared, "roll.send_bindings", t_send);
     }
     // v45 — every share rolls with the primary, bound on every leg before
     // its first chunk of the epoch. One that fails here rolls at its next
@@ -6051,7 +6080,9 @@ async fn pump(
         let dropped = gap.report(frame.dropped_before);
         // ALM C3 — a control frame takes no hop counter either.
         if is_control_frame(&frame.bytes) {
+            let t = Instant::now();
             handle_c3(shared, peer, &frame.bytes, false).await;
+            prof(shared, "pump.c3", t);
             continue;
         }
         // ALM C5 — media past its budget is dropped by AGE, oldest first,
@@ -6084,7 +6115,9 @@ async fn pump(
                 continue;
             }
             Part::Complete(wire) => {
+                let t = Instant::now();
                 take_binding(shared, peer, &wire).await;
+                prof(shared, "pump.binding", t);
                 continue;
             }
         }
@@ -6175,7 +6208,10 @@ async fn pump(
             // The source check, before anything else is done with the chunk: it
             // must verify under the key bound to its (stream, epoch), so only the
             // stream's publisher can have made it.
-            let (publisher, inner, source_ms) = match shared.auth.check_timed(&signed) {
+            let t_verify = Instant::now();
+            let checked = shared.auth.check_timed(&signed);
+            prof(shared, "pump.verify", t_verify);
+            let (publisher, inner, source_ms) = match checked {
                 Ok(checked) => checked,
                 // v45.1 (frame-auth §6.2) — a covered fragment or continuation
                 // whose manifest is not installed yet: held, outside every
@@ -6318,12 +6354,18 @@ async fn pump(
                     forward(&s, &i, &p, &job).await;
                 });
             }
-            let Some(dek) = shared.keys.dek(stream, inner.epoch()).await else {
+            let t_dek = Instant::now();
+            let dek = shared.keys.dek(stream, inner.epoch()).await;
+            prof(shared, "pump.dek", t_dek);
+            let Some(dek) = dek else {
                 shared.count(crate::observability::AV_CALL_FRAME_NO_KEY);
                 link_losses += 1;
                 continue;
             };
-            let Ok(bytes) = open_av_inner(&inner, &dek) else {
+            let t_open = Instant::now();
+            let opened = open_av_inner(&inner, &dek);
+            prof(shared, "pump.open", t_open);
+            let Ok(bytes) = opened else {
                 shared.count(crate::observability::AV_CALL_FRAME_UNOPENED);
                 link_losses += 1;
                 continue;
@@ -6384,6 +6426,16 @@ async fn pump(
             break;
         }
     }
+}
+
+/// R13 measurement — book `since.elapsed()` under `kind`.
+fn prof(shared: &Shared, kind: &'static str, since: Instant) {
+    let us = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let mut m = Shared::lock(&shared.stall_profile);
+    let e = m.entry(kind).or_insert((0, 0, 0));
+    e.0 += 1;
+    e.1 = e.1.saturating_add(us);
+    e.2 = e.2.max(us);
 }
 
 /// v45.1 — one opened chunk on its way through the source check, or back
