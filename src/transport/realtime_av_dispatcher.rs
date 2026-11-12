@@ -572,6 +572,9 @@ impl OwedKey {
     }
 }
 
+/// R13 — what the drain takes next: a control part (and its key) or a chunk.
+type DrainItem = Result<(Vec<u8>, Option<OwedKey>), OwedChunk>;
+
 /// R13 — one chunk owed to a leg.
 struct OwedChunk {
     inner: InnerSealed,
@@ -1027,9 +1030,7 @@ impl AvDispatcher {
             let congested = self.test_congested.contains(subscriber);
             let mut leg = LegSend::Sent;
             let mut owe_from = None;
-            if !state.owed.is_empty() {
-                owe_from = Some(0);
-            } else {
+            if state.owed.is_empty() {
                 for (i, frame) in frames.iter().enumerate() {
                     let sent = if congested {
                         Err(AvDispatcherError::Congested)
@@ -1053,6 +1054,8 @@ impl AvDispatcher {
                         }
                     }
                 }
+            } else {
+                owe_from = Some(0);
             }
             if let Some(from) = owe_from {
                 for frame in frames.into_iter().skip(from) {
@@ -1076,6 +1079,7 @@ impl AvDispatcher {
     /// unsent (the receiver would drop it by age). A leg whose member
     /// `is_member` no longer names is cut, unsent. A leg whose owed head made
     /// no progress for the stalled-leg rule is reported.
+    #[allow(clippy::too_many_lines)] // one round over every owed leg, in order, in one place
     pub async fn drain_owed(
         &mut self,
         stale: std::time::Duration,
@@ -1129,7 +1133,7 @@ impl AvDispatcher {
                     break;
                 }
                 loop {
-                    let item: Option<Result<(Vec<u8>, Option<OwedKey>), OwedChunk>> = match phase {
+                    let item: Option<DrainItem> = match phase {
                         0 => {
                             let i = state.retry.iter().position(|c| c.audio);
                             i.and_then(|i| state.retry.remove(i)).map(Err)
@@ -1167,7 +1171,6 @@ impl AvDispatcher {
                                 state.sender.send(&frame).await
                             };
                             match sent {
-                                Ok(()) => progressed = true,
                                 Err(AvDispatcherError::Congested) => {
                                     // Back at the head, key and all.
                                     blocked = true;
@@ -1178,7 +1181,9 @@ impl AvDispatcher {
                                     gone = true;
                                     break;
                                 }
-                                Err(_) => progressed = true,
+                                // Sent, or failed for good: either way it is
+                                // no longer owed.
+                                Ok(()) | Err(_) => progressed = true,
                             }
                         }
                         Err(chunk) => {
@@ -1671,6 +1676,7 @@ impl AvDispatcher {
         self.subscribers.keys().cloned().collect()
     }
 
+    #[allow(clippy::too_many_lines)] // one fan-out: policy, owed key, send, settle, outcome
     async fn fan_out_report(
         &mut self,
         inner: &InnerSealed,

@@ -211,7 +211,7 @@ mod tests {
 
     const STREAM_A: StreamId = StreamId([0xA1; 32]);
     const STREAM_B: StreamId = StreamId([0xB2; 32]);
-    const KEPT: std::time::Duration = std::time::Duration::from_secs(60);
+    const KEPT: std::time::Duration = std::time::Duration::from_mins(1);
 
     fn store() -> ScopeStateProvider {
         ScopeStateProvider::new(Arc::new(
@@ -358,10 +358,10 @@ mod tests {
         let e1 = Epoch(a.epoch().await);
         let rm = a.remove_member("node-b").await.unwrap();
         let _ = b.apply_remote_commit(rm.commit()).await;
-        assert!(received_epoch_dek(&b, STREAM_A, e1, KEPT)
-            .await
-            .map(|d| d.is_none())
-            .unwrap_or(true));
+        assert!(!matches!(
+            received_epoch_dek(&b, STREAM_A, e1, KEPT).await,
+            Ok(Some(_))
+        ));
     }
 
     /// A room commit rolls the key, and the old epoch's key is no longer

@@ -1093,7 +1093,7 @@ async fn in_a_relay_room_two_members_joining_never_stall_a_pump() {
     debug_assertions,
     ignore = "R13: absolute packet-time bounds; runs in the call-witness-release lane"
 )]
-#[allow(clippy::too_many_lines)] // one witness: a steady room, three events on a congested leg
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)] // one witness: a steady room, three events on a congested leg
 async fn a_congested_leg_gets_its_binding_before_any_chunk_it_keys() {
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
@@ -1311,7 +1311,7 @@ async fn a_congested_leg_gets_its_binding_before_any_chunk_it_keys() {
     debug_assertions,
     ignore = "R14: absolute packet-time bounds; runs in the call-witness-release lane"
 )]
-#[allow(clippy::too_many_lines)] // one witness: a steady room, a held leg, a roll
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)] // one witness: a steady room, a held leg, a roll
 async fn a_leg_congested_past_the_bound_does_not_hold_the_roll() {
     use ciris_edge::transport::av_call::ROLL_SWITCH_BOUND;
     use std::sync::atomic::AtomicBool;
@@ -1441,7 +1441,7 @@ async fn an_add_never_stalls_the_other_legs_and_the_joiner_hears_at_once() {
 /// [`an_add_never_stalls_the_other_legs_and_the_joiner_hears_at_once`]'s
 /// body: D's first audio from P after its call join (ms), A's worst gap
 /// from P across the add (ms), A's RTT to P.
-#[allow(clippy::too_many_lines)] // one room, one add, one joiner
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)] // one room, one add, one joiner
 async fn add_mid_call(tag: &str, immediate: bool) -> (f64, f64, f64) {
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
@@ -2919,9 +2919,14 @@ impl ForgeRoom {
         .await;
         assert!(
             tree,
-            "R is P's child and C has a parent for P: P {:?} C {:?}",
+            "R is P's child and C has a parent for P: P {:?} C {:?}\nC bound {:?} auth {:?}\nC plane {:?}\nC log {}\nR log {}",
             calls[0].alm_own_children(),
-            calls[2].alm_parents()
+            calls[2].alm_parents(),
+            calls[2].bound_publishers_for_test(),
+            calls[2].chunk_auth_counts(),
+            nodes[2].metrics.av_plane(),
+            calls[2].alm_log().2,
+            calls[1].alm_log().2
         );
         let epoch = calls[0].epoch().await;
         let dek = stream_epoch_dek(&groups[3], stream, epoch)
