@@ -2343,6 +2343,15 @@ struct Shared {
     /// Test seam: this many must-arrive C3 frames fail their FIRST send, as
     /// a congested link refuses them (their resends are untouched).
     test_fail_c3: AtomicU64,
+    /// Test seam: the link pacer's floor between two C3 sends to one member
+    /// (leviculum refuses a second Channel message inside
+    /// `max(1 ms, rtt / window)`), held this long instead: a slow link's
+    /// pacing on loopback.
+    test_pace_c3: StdMutex<Option<(Duration, HashMap<String, Instant>)>>,
+    /// A periodic C3 frame (`OFFER`, `RECV`) still being retried, per
+    /// (member, kind, stream): the generation of the newest one, so an
+    /// older retry never lands after its replacement.
+    periodic_gen: StdMutex<HashMap<(String, Vec<u8>), u64>>,
     /// Test seam (W27): send every leg its chunks in hop layout v3, as to a
     /// peer that said CAPS bit 11.
     test_hop_v3: AtomicBool,
@@ -3167,6 +3176,8 @@ impl Call {
             c3_reported: AtomicU64::new(0),
             test_stall_until: StdMutex::new(None),
             test_fail_c3: AtomicU64::new(0),
+            test_pace_c3: StdMutex::new(None),
+            periodic_gen: StdMutex::new(HashMap::new()),
             test_hop_v3: AtomicBool::new(opts_hop_v3),
             hop_v3_legs: StdMutex::new(std::collections::HashSet::new()),
         });
@@ -3847,6 +3858,22 @@ impl Call {
     #[doc(hidden)]
     pub fn fail_next_c3_for_test(&self, n: u64) {
         self.inner.shared.test_fail_c3.store(n, Ordering::Relaxed);
+    }
+
+    /// Test seam: hold this node's C3 sends to each member at least `gap`
+    /// apart, refusing one inside it as leviculum's link pacer refuses a
+    /// Channel message (`PacingDelay`, a congested send): a slow link's
+    /// pacing (`rtt / window`) on loopback.
+    #[doc(hidden)]
+    pub fn pace_c3_for_test(&self, gap: Duration) {
+        *Shared::lock(&self.inner.shared.test_pace_c3) = Some((gap, HashMap::new()));
+    }
+
+    /// Periodic C3 frames (`OFFER`, `RECV`) this node never got onto a
+    /// member's link before their replacement was due.
+    #[must_use]
+    pub fn c3_periodic_lost(&self) -> u64 {
+        Shared::lock(&self.inner.shared.alm).counts.c3_periodic_lost
     }
 
     /// Test seam: send one encoded C3 frame to `member` through the call's own
@@ -6179,30 +6206,24 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
             tokio::spawn(async move { resend_c3(&s, o).await });
             continue;
         }
-        let sent = control_to(shared, &o.to, &o.frame).await;
-        let ok = if let Some(LegSend::Sent) = sent {
-            true
-        } else {
-            let sender = Shared::lock(&shared.in_senders).get(&o.to).cloned();
-            match sender {
-                Some(s) => crate::transport::realtime_av_dispatcher::AvLinkSender::send(
-                    s.as_ref(),
-                    &o.frame,
-                )
-                .await
-                .is_ok(),
-                None => false,
-            }
-        };
-        if ok {
+        let periodic = is_periodic(&o.frame).then(|| {
+            let key = (o.to.clone(), periodic_key(&o.frame));
+            let mut gens = Shared::lock(&shared.periodic_gen);
+            let g = gens.entry(key.clone()).or_insert(0);
+            *g = g.wrapping_add(1);
+            (key, *g)
+        });
+        if try_c3(shared, &o.to, &o.frame).await {
             Shared::lock(&shared.alm).counts.c3_sent += 1;
             shared.count(crate::observability::ALM_C3_SENT);
-        } else if is_periodic(&o.frame) {
-            // R13 — tried again a few times in its own task, as the send used
-            // to retry it in place (5 × 10 ms) before nothing could wait on
-            // the pump; past that the next offer replaces it.
+        } else if let Some((key, generation)) = periodic {
+            // A link paces its Channel (leviculum: one message per
+            // `max(1 ms, rtt / window)`), so the second frame of a tick's
+            // burst to one member is refused, the same one every tick.
+            // Retried until the pacer lets it through or the next one
+            // replaces it, never on the pump.
             let s = Arc::clone(shared);
-            tokio::spawn(async move { resend_periodic(&s, o).await });
+            tokio::spawn(async move { resend_periodic(&s, o, key, generation).await });
         } else {
             // Everything else changes state on one side only: it must arrive,
             // and it must not hold up the pump or the watch tick waiting.
@@ -6212,25 +6233,69 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
     }
 }
 
-/// R13 — a periodic C3 frame (an `OFFER`, a `RECV`) a congested link
-/// refused: five more tries 10 ms apart in its own task (what the send did
-/// in place before R13), then counted failed (the next one replaces it).
-async fn resend_periodic(shared: &Arc<Shared>, o: alm::Outgoing) {
-    for _ in 0..5 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        if shared.ended.load(Ordering::Relaxed) {
+/// What a periodic frame's replacement shares with it: its kind and the
+/// stream it is about (the frame's bytes 5..38).
+fn periodic_key(frame: &[u8]) -> Vec<u8> {
+    frame
+        .get(5..frame.len().min(38))
+        .unwrap_or_default()
+        .to_vec()
+}
+
+/// One try of a C3 frame to `to`: this node's own leg, else the reverse of
+/// the member's link to this node.
+async fn try_c3(shared: &Arc<Shared>, to: &str, frame: &[u8]) -> bool {
+    {
+        let mut pace = Shared::lock(&shared.test_pace_c3);
+        if let Some((gap, last)) = pace.as_mut() {
+            let now = Instant::now();
+            if last.get(to).is_some_and(|t| now.duration_since(*t) < *gap) {
+                return false;
+            }
+            last.insert(to.to_owned(), now);
+        }
+    }
+    if let Some(LegSend::Sent) = control_to(shared, to, frame).await {
+        return true;
+    }
+    let sender = Shared::lock(&shared.in_senders).get(to).cloned();
+    match sender {
+        Some(s) => crate::transport::realtime_av_dispatcher::AvLinkSender::send(s.as_ref(), frame)
+            .await
+            .is_ok(),
+        None => false,
+    }
+}
+
+/// A periodic C3 frame (an `OFFER`, a `RECV`) a paced or congested link
+/// refused: tried again every [`PATIENT_RETRY`] in its own task until it
+/// goes, a newer one for the same member, kind and stream is sent (that
+/// one carries the news), or its period ([`alm::OFFER_EVERY_MS`]) is over.
+/// Counted lost only then.
+async fn resend_periodic(
+    shared: &Arc<Shared>,
+    o: alm::Outgoing,
+    key: (String, Vec<u8>),
+    generation: u64,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(alm::OFFER_EVERY_MS);
+    let current = || Shared::lock(&shared.periodic_gen).get(&key).copied() == Some(generation);
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(PATIENT_RETRY).await;
+        if shared.ended.load(Ordering::Relaxed) || !current() {
             return;
         }
-        if matches!(
-            control_to(shared, &o.to, &o.frame).await,
-            Some(LegSend::Sent)
-        ) {
+        if try_c3(shared, &o.to, &o.frame).await {
             Shared::lock(&shared.alm).counts.c3_sent += 1;
             shared.count(crate::observability::ALM_C3_SENT);
+            shared.count(crate::observability::ALM_C3_RESENT);
             return;
         }
     }
-    shared.count(crate::observability::ALM_C3_SEND_FAILED);
+    if current() {
+        Shared::lock(&shared.alm).counts.c3_periodic_lost += 1;
+        shared.count(crate::observability::ALM_C3_SEND_FAILED);
+    }
 }
 
 /// Retry a C3 frame a congested link refused, until [`C3_RESEND_BUDGET`]
@@ -6240,20 +6305,7 @@ async fn resend_c3(shared: &Arc<Shared>, o: alm::Outgoing) {
     let deadline = tokio::time::Instant::now() + C3_RESEND_BUDGET;
     while tokio::time::Instant::now() < deadline && !shared.ended.load(Ordering::Relaxed) {
         tokio::time::sleep(C3_RESEND_PAUSE).await;
-        let sent = control_to(shared, &o.to, &o.frame).await;
-        let mut ok = matches!(sent, Some(LegSend::Sent));
-        if !ok {
-            let sender = Shared::lock(&shared.in_senders).get(&o.to).cloned();
-            if let Some(s) = sender {
-                ok = crate::transport::realtime_av_dispatcher::AvLinkSender::send(
-                    s.as_ref(),
-                    &o.frame,
-                )
-                .await
-                .is_ok();
-            }
-        }
-        if ok {
+        if try_c3(shared, &o.to, &o.frame).await {
             Shared::lock(&shared.alm).counts.c3_sent += 1;
             shared.count(crate::observability::ALM_C3_SENT);
             shared.count(crate::observability::ALM_C3_RESENT);

@@ -158,6 +158,9 @@ pub struct SecondPaths {
 pub struct AlmCounts {
     /// C3 frames sent / received / malformed.
     pub c3_sent: u64,
+    /// Periodic C3 frames (`OFFER`, `RECV`) no paced or congested link took
+    /// before their replacement was due.
+    pub c3_periodic_lost: u64,
     /// C3 frames received and applied.
     pub c3_received: u64,
     /// Frames that read as C3 and did not decode.

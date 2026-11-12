@@ -3303,3 +3303,63 @@ async fn the_hold_is_bounded_per_link() {
     assert_eq!(whole, Ok(true), "P's frame plays whole at R");
     eprintln!("[hold-bound] most held {most:?}");
 }
+
+/// **A paced link loses no periodic C3 frame** (the concurrent forger-room
+/// regression). leviculum paces a link's Channel at one message per
+/// `max(1 ms, rtt / window)` and refuses the next inside it as congested,
+/// so a relay's per-tick burst to one member (its own `OFFER`, then its
+/// relay `OFFER` for each stream it forwards, then `RECV`) loses all but the
+/// first, and the same frame every tick: in debug under load, C never heard
+/// R offer P's stream and never found a parent for it. Here R's C3 sends to
+/// each member are held 150 ms apart (a slow link's `rtt / window`): C must
+/// still find a parent for P through R, and R must lose no periodic frame.
+/// Red on single-try periodic sends and on the 5 × 10 ms retry (`bf5b250`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_paced_link_loses_no_periodic_c3_frame() {
+    let _call = one_call().await;
+    let tag = "paced-c3";
+    let (nodes, groups, _tmp) = mesh(tag, 3).await;
+    let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+    let mut calls = Vec::new();
+    for i in 0..3 {
+        let opts = CallOptions {
+            relay: i == 1,
+            ..CallOptions::default()
+        };
+        calls.push(
+            join(&nodes[i], &groups[i], tag, opts, none())
+                .await
+                .expect("joins"),
+        );
+    }
+    calls[1].pace_c3_for_test(Duration::from_millis(150));
+    for c in &calls {
+        wait_legs(c, 2).await;
+    }
+    let (p, r, c) = (calls[0].clone(), calls[1].clone(), calls[2].clone());
+    let stream = p.stream();
+    let r_id = nodes[1].key.key_id.clone();
+    let mut k = 0u64;
+    let through_r = wait_until(Duration::from_secs(30), || {
+        let (p, c, r_id) = (p.clone(), c.clone(), r_id.clone());
+        k += 1;
+        let n = k;
+        async move {
+            let _ = p.publish(Frame::opaque(body("p", n))).await;
+            c.alm_parents()
+                .iter()
+                .any(|a| a.stream == stream && a.primary.as_deref() == Some(r_id.as_str()))
+        }
+    })
+    .await;
+    assert!(
+        through_r,
+        "C's parent for P is R: C {:?}; R lost {} periodic frames\nC log {}",
+        c.alm_parents(),
+        r.c3_periodic_lost(),
+        c.alm_log().2
+    );
+    // A few more periods with the tree up: still nothing lost.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(r.c3_periodic_lost(), 0, "R lost a periodic C3 frame");
+}
