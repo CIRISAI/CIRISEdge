@@ -1119,12 +1119,26 @@ async fn a_congested_leg_gets_its_binding_before_any_chunk_it_keys() {
     let b_id = nodes[2].key.key_id.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let sent: Arc<Mutex<Vec<std::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let to_a: Arc<Mutex<Vec<(std::time::Instant, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let a_id = nodes[1].key.key_id.clone();
     let publisher = {
         let (c, st, sent) = (p.clone(), Arc::clone(&stop), Arc::clone(&sent));
+        let (to_a, a_id) = (Arc::clone(&to_a), a_id.clone());
         tokio::spawn(async move {
             let mut k = 0u64;
             while !st.load(Ordering::Relaxed) {
-                let _ = c.publish(Frame::opaque(body("p", k))).await;
+                let r = c.publish(Frame::opaque(body("p", k))).await;
+                let o = match r {
+                    Ok(r) => r
+                        .legs
+                        .iter()
+                        .find(|(m, _)| *m == a_id)
+                        .map_or_else(|| "absent".to_owned(), |(_, o)| format!("{o:?}")),
+                    Err(e) => format!("err {e}"),
+                };
+                to_a.lock()
+                    .expect("to_a")
+                    .push((std::time::Instant::now(), o));
                 sent.lock().expect("sent").push(std::time::Instant::now());
                 k += 1;
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1217,6 +1231,16 @@ async fn a_congested_leg_gets_its_binding_before_any_chunk_it_keys() {
         .filter(|w| w[1] >= from && w[0] <= to)
         .max_by_key(|w| w[1].saturating_duration_since(w[0]))
         .map(|w| w[0].saturating_duration_since(from));
+    {
+        let v = to_a.lock().expect("to_a");
+        let odd: Vec<(u128, &String)> = v
+            .iter()
+            .filter(|(t, o)| *t >= from && o.as_str() != "Delivered")
+            .map(|(t, o)| (t.saturating_duration_since(from).as_millis(), o))
+            .take(40)
+            .collect();
+        eprintln!("[R13] P's outcomes for A that were not Delivered: {odd:?}");
+    }
     let a_epochs: Vec<u64> = heard_a.lock().expect("a").iter().map(|(_, e)| *e).collect();
     eprintln!(
         "[R13] owed timeline: joined {t_joined:?}, rolled {t_rolled:?}, upgrade released {t_upgrade:?}; A's worst gap starts {a_gap_at:?}; A reorder {:?}; A profile {:?}; A epochs seen {:?}",

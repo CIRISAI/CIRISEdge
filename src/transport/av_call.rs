@@ -4760,16 +4760,40 @@ async fn send_bindings_on(
         note_owed(shared, &report);
     }
     // R13 — never waited out under the lock: a congested leg is owed the
-    // rest, and the chunks this binding keys wait behind it on that leg.
+    // rest, and the chunks this binding keys wait behind it on that leg. A
+    // leg that took the v2 needs nothing more to open them: its v1 copy
+    // holds no chunk.
+    let v2_legs: Vec<String> = if wire_v2.is_some() {
+        let legs = publisher.dispatcher_mut().subscriber_ids();
+        let a = Shared::lock(&shared.alm);
+        legs.into_iter()
+            .filter(|l| a.sends_binding_v2_to(l))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let report = publisher
         .dispatcher_mut()
         .send_control_owed(
-            &[],
+            &v2_legs,
             &|limit| StreamKeyBinding::parts(wire, limit),
             owed_key_of(wire),
         )
         .await;
     note_owed(shared, &report);
+    if !v2_legs.is_empty() {
+        let others: Vec<String> = publisher
+            .dispatcher_mut()
+            .subscriber_ids()
+            .into_iter()
+            .filter(|l| !v2_legs.contains(l))
+            .collect();
+        let report = publisher
+            .dispatcher_mut()
+            .send_control_owed(&others, &|limit| StreamKeyBinding::parts(wire, limit), None)
+            .await;
+        note_owed(shared, &report);
+    }
 }
 
 /// R13 — the key a binding's wire delivers: its stream and epoch, from its

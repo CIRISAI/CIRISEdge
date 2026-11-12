@@ -1114,10 +1114,28 @@ impl AvDispatcher {
                             let i = state.retry.iter().position(|c| c.audio);
                             i.and_then(|i| state.retry.remove(i)).map(Err)
                         }
-                        1 => state.owed.pop_front().map(|o| match o {
-                            Owed::Control { frame, key } => Ok((frame, key)),
-                            Owed::Chunk(c) => Err(c),
-                        }),
+                        1 => {
+                            // A chunk whose key no control still owed here
+                            // delivers is ready: it goes before the rest of
+                            // the controls (a v1 copy behind a v2 holds it
+                            // no longer than the v2).
+                            let ready = state.owed.iter().position(|o| match o {
+                                Owed::Chunk(c) => !state.owed.iter().any(|x| {
+                                    matches!(x, Owed::Control { key: Some(k), .. } if k.keys(&c.inner))
+                                }),
+                                Owed::Control { .. } => false,
+                            });
+                            match ready {
+                                Some(i) => match state.owed.remove(i) {
+                                    Some(Owed::Chunk(c)) => Some(Err(c)),
+                                    _ => None,
+                                },
+                                None => state.owed.pop_front().map(|o| match o {
+                                    Owed::Control { frame, key } => Ok((frame, key)),
+                                    Owed::Chunk(c) => Err(c),
+                                }),
+                            }
+                        }
                         _ => state.retry.pop_front().map(Err),
                     };
                     let Some(item) = item else { break };
