@@ -1059,17 +1059,219 @@ async fn with_nobody_forwarding_five_members_hear_each_other_at_join() {
     debug_assertions,
     ignore = "R13: absolute packet-time bounds; run with --release"
 )]
-#[allow(clippy::too_many_lines)] // one witness: a steady pair, two joins, two gaps
 async fn two_members_joining_never_stall_a_publisher_or_its_listener() {
+    let _call = one_call().await;
+    joins_never_stall("r13-dial", false).await;
+}
+
+/// R13 — the same in a RELAY room (every member forwards): a relay's
+/// pump takes each new binding (verify, install, forward) in under one
+/// packet time while two members join, and the publisher's gap and its
+/// listener's stay within two packet times. Red when the relay forwarded a
+/// binding on its pump by waiting out each congested child leg (55–73 ms).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "R13: absolute packet-time bounds; run with --release"
+)]
+async fn in_a_relay_room_two_members_joining_never_stall_a_pump() {
+    let _call = one_call().await;
+    joins_never_stall("r13-relay", true).await;
+}
+
+/// R13 — **a congested leg gets every binding before any chunk it keys,
+/// and costs no other leg anything.** P publishes audio to A and B; P's leg
+/// to B is forced congested while a member joins, the room rolls, and P's
+/// held in-epoch upgrade to manifest mode goes out. Then B's leg clears.
+/// B never meets a chunk ahead of its key (`av_call_frame_unbound` 0) and
+/// hears P after the roll; A's gaps from P and P's own packet gaps stay
+/// within two packet times throughout. Red when a binding to a congested
+/// leg was waited out under the publisher lock (every leg stalled) or given
+/// up (B never keyed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "R13: absolute packet-time bounds; run with --release"
+)]
+#[allow(clippy::too_many_lines)] // one witness: a steady room, three events on a congested leg
+async fn a_congested_leg_gets_its_binding_before_any_chunk_it_keys() {
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
     let _call = one_call().await;
-    let tag = "r13-dial";
+    let tag = "r13-owed";
+    let (nodes, groups, _tmp) = mesh(tag, 4).await;
+    let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+    let opts = || CallOptions {
+        relay: false,
+        ..CallOptions::default()
+    };
+    let p = join(&nodes[0], &groups[0], tag, opts(), none())
+        .await
+        .expect("P joins");
+    p.hold_upgrade_for_test(true);
+    let a = join(&nodes[1], &groups[1], tag, opts(), none())
+        .await
+        .expect("A joins");
+    let b = join(&nodes[2], &groups[2], tag, opts(), none())
+        .await
+        .expect("B joins");
+    let p_id = nodes[0].key.key_id.clone();
+    let b_id = nodes[2].key.key_id.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sent: Arc<Mutex<Vec<std::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let publisher = {
+        let (c, st, sent) = (p.clone(), Arc::clone(&stop), Arc::clone(&sent));
+        tokio::spawn(async move {
+            let mut k = 0u64;
+            while !st.load(Ordering::Relaxed) {
+                let _ = c.publish(Frame::opaque(body("p", k))).await;
+                sent.lock().expect("sent").push(std::time::Instant::now());
+                k += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    // Arrivals of P's audio at A and at B, with each frame's epoch.
+    let listen = |c: &Call| {
+        let mut rx = c.frames().expect("frames");
+        let log: Arc<Mutex<Vec<(std::time::Instant, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let (l, from) = (Arc::clone(&log), p_id.clone());
+        let task = tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                if f.publisher == from {
+                    l.lock()
+                        .expect("log")
+                        .push((std::time::Instant::now(), f.epoch.0));
+                }
+            }
+        });
+        (log, task)
+    };
+    let (heard_a, task_a) = listen(&a);
+    let (heard_b, task_b) = listen(&b);
+    let steady = std::time::Instant::now() + Duration::from_secs(30);
+    while heard_a.lock().expect("a").len() < 50 || heard_b.lock().expect("b").len() < 50 {
+        assert!(
+            std::time::Instant::now() < steady,
+            "A and B hear P steadily"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pre_epoch = p.epoch().await.0;
+    let from = std::time::Instant::now();
+    let congest = std::env::var("R13_NO_CONGEST").is_err();
+    p.congest_leg_for_test(&b_id, congest).await;
+    // A join, a roll, the upgrade, all while B's leg is congested.
+    let d = join(&nodes[3], &groups[3], tag, opts(), none())
+        .await
+        .expect("D joins");
+    let t_joined = from.elapsed();
+    // A commits and P applies LAST: every receiver is at the new epoch
+    // before P rolls (one behind it would drop the new epoch's chunks for
+    // want of its DEK, a separate thing from what this witness reads).
+    let up = groups[1].rotate().await.expect("rotate");
+    for g in [&groups[2], &groups[3], &groups[0]] {
+        let _ = g.apply_remote_commit(up.commit()).await.expect("applies");
+    }
+    let t_rolled = from.elapsed();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    p.hold_upgrade_for_test(false);
+    let t_upgrade = from.elapsed();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let owed = p.owed_gauge().await;
+    p.congest_leg_for_test(&b_id, false).await;
+    // B hears P in the new epoch.
+    let after = std::time::Instant::now() + Duration::from_secs(10);
+    while !heard_b
+        .lock()
+        .expect("b")
+        .iter()
+        .any(|(_, e)| *e > pre_epoch)
+    {
+        assert!(
+            std::time::Instant::now() < after,
+            "B hears P after the roll: B {:?}; P owed {:?}",
+            nodes[2].metrics.av_plane(),
+            owed
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let to = std::time::Instant::now();
+    stop.store(true, Ordering::Relaxed);
+    let _ = publisher.await;
+    task_a.abort();
+    task_b.abort();
+    let max_gap = |ts: &[std::time::Instant]| {
+        ts.windows(2)
+            .filter(|w| w[1] >= from && w[0] <= to)
+            .map(|w| w[1].saturating_duration_since(w[0]).as_secs_f64() * 1000.0)
+            .fold(0.0_f64, f64::max)
+    };
+    let own_gap = max_gap(&sent.lock().expect("sent"));
+    let a_times: Vec<std::time::Instant> =
+        heard_a.lock().expect("a").iter().map(|(t, _)| *t).collect();
+    let a_gap = max_gap(&a_times);
+    let a_gap_at = a_times
+        .windows(2)
+        .filter(|w| w[1] >= from && w[0] <= to)
+        .max_by_key(|w| w[1].saturating_duration_since(w[0]))
+        .map(|w| w[0].saturating_duration_since(from));
+    let a_epochs: Vec<u64> = heard_a.lock().expect("a").iter().map(|(_, e)| *e).collect();
+    eprintln!(
+        "[R13] owed timeline: joined {t_joined:?}, rolled {t_rolled:?}, upgrade released {t_upgrade:?}; A's worst gap starts {a_gap_at:?}; A reorder {:?}; A profile {:?}; A epochs seen {:?}",
+        a.reorder_counts(),
+        a.stall_profile_for_test(),
+        {
+            let mut v = a_epochs.clone();
+            v.dedup();
+            v
+        }
+    );
+    let rtt = a
+        .leg_link_for_test(&p_id)
+        .and_then(|link| nodes[1].transport.av_link_stats(&link))
+        .and_then(|st| st.srtt_ms)
+        .unwrap_or(0.0);
+    let profile = p.stall_profile_for_test();
+    eprintln!(
+        "[R13] owed witness: P gap {own_gap:.1} ms, A<-P gap {a_gap:.1} ms (rtt {rtt:.1}); owed at release {owed:?}; after {:?}; A plane {:?}; B plane {:?}; P profile {profile:?}",
+        p.owed_gauge().await,
+        nodes[1].metrics.av_plane(),
+        nodes[2].metrics.av_plane()
+    );
+    assert!(
+        owed.legs >= 1 && owed.chunks >= 1,
+        "B's leg was owed work: {owed:?}"
+    );
+    assert_eq!(
+        av(&nodes[2].metrics, "av_call_frame_unbound"),
+        0,
+        "B never met a chunk ahead of its key"
+    );
+    let packet = 20.0;
+    assert!(
+        own_gap <= 2.0 * packet,
+        "P's publish stalled {own_gap:.1} ms"
+    );
+    assert!(
+        a_gap <= 2.0 * packet + rtt,
+        "A heard P with a {a_gap:.1} ms gap (rtt {rtt:.1} ms)"
+    );
+    drop(d);
+}
+
+/// The join-stall witnesses' body: m0 and m1 steady, m2 and m3 join;
+/// `relay` on every member or none.
+#[allow(clippy::too_many_lines)] // one witness: a steady pair, two joins, two gaps
+async fn joins_never_stall(tag: &str, relay: bool) {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
     let (nodes, groups, _tmp) = mesh(tag, 4).await;
     let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
     let stop = Arc::new(AtomicBool::new(false));
     let opts = || CallOptions {
-        relay: false,
+        relay,
         ..CallOptions::default()
     };
     let c0 = join(&nodes[0], &groups[0], tag, opts(), none())
@@ -1169,9 +1371,28 @@ async fn two_members_joining_never_stall_a_publisher_or_its_listener() {
         .unwrap_or(0.0);
     let profile = c0.stall_profile_for_test();
     eprintln!(
-        "[R13] dial witness: m0 packet gap max {own_gap:.1} ms, m1<-m0 arrival gap max {heard_gap:.1} ms (rtt {rtt:.1} ms); m0 profile {profile:?}"
+        "[R13] dial witness {tag}: m0 packet gap max {own_gap:.1} ms, m1<-m0 arrival gap max {heard_gap:.1} ms (rtt {rtt:.1} ms); m0 profile {profile:?}"
     );
     let packet = 20.0;
+    // A pump takes a binding (verify, install, and as a relay forward) in
+    // under one packet time.
+    for (i, c) in [&c0, &c1, &c2, &c3].iter().enumerate() {
+        let worst = c
+            .stall_profile_for_test()
+            .iter()
+            .find(|(k, ..)| *k == "pump.binding")
+            .map_or(0, |(_, _, _, max)| *max);
+        eprintln!(
+            "[R13] {tag} m{i} pump.binding max {worst} us; owed {:?}",
+            c.owed_gauge().await
+        );
+        #[allow(clippy::cast_precision_loss)]
+        let worst_ms = worst as f64 / 1000.0;
+        assert!(
+            worst_ms < packet,
+            "m{i}'s pump spent {worst_ms:.1} ms on one binding"
+        );
+    }
     assert!(
         own_gap <= 2.0 * packet,
         "m0's publish stalled {own_gap:.1} ms while two members joined; profile {profile:?}"

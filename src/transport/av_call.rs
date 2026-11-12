@@ -1642,8 +1642,11 @@ impl StreamWindow {
         if m.last_key < key {
             m.last_key = key;
         }
+        // R13 — a roll: the new epoch's first chunk continues cleanly from
+        // the previous epoch's last chunk on this leg (the link's counter is
+        // per link, not per epoch).
         let joined = clean_since.is_some_and(|prev| {
-            prev.0 == key.0
+            (prev.0 == key.0 || (prev.0 < key.0 && key.1 == 0))
                 && prev < key
                 && (m.covered.is_some_and(|c| c >= prev) || resolved.is_some_and(|r| r >= prev))
         });
@@ -1655,10 +1658,16 @@ impl StreamWindow {
     /// v45.1 — whether every chunk in `next..head` (one epoch) is proved
     /// never sent by every leg that still votes ([`LEG_ACCOUNT_HORIZON`]).
     fn gap_declined(&self, next: (u64, u64), head: (u64, u64), now: Instant) -> bool {
-        if next.0 != head.0 || head.1 == 0 {
+        // R13 — across a roll: the rest of the old epoch was never sent on a
+        // leg whose account joined the new epoch's first chunk cleanly to
+        // what was already released.
+        let need = if head.0 > next.0 && head.1 == 0 {
+            head
+        } else if next.0 != head.0 || head.1 == 0 {
             return false;
-        }
-        let need = (head.0, head.1 - 1);
+        } else {
+            (head.0, head.1 - 1)
+        };
         let mut active = self.legs.values().filter(|m| m.votes(head, now)).peekable();
         active.peek().is_some() && active.all(|m| m.covered.is_some_and(|c| c >= need))
     }
@@ -1845,7 +1854,9 @@ impl ReorderWindow {
                 // v45.1 — never sent on any leg that carries the stream:
                 // nothing to wait for.
                 if w.started && w.gap_declined(next, head, now) {
-                    self.counts.declined += head.1 - next.1 - w.ahead_in(next, head);
+                    if head.0 == next.0 {
+                        self.counts.declined += head.1 - next.1 - w.ahead_in(next, head);
+                    }
                     w.ahead.retain(|k| *k >= head);
                     w.next = Some(head);
                     continue;
@@ -4353,7 +4364,7 @@ impl Call {
             wire
         };
         let not_v2 = legs_without_binding_v2(&self.inner.shared).await;
-        send_binding_paced(&self.inner.shared, &wire, &not_v2, None).await;
+        send_binding_paced(&self.inner.shared, &wire, &not_v2, None, false).await;
         let legs: Vec<[u8; 16]> = {
             let not_v2: std::collections::HashSet<&String> = not_v2.iter().collect();
             Shared::lock(&self.inner.shared.out_legs)
@@ -4533,10 +4544,10 @@ impl Call {
             Ok(wire) => {
                 let not_v2 = legs_without_binding_v2(&self.inner.shared).await;
                 for w in &share_ends {
-                    send_binding_paced(&self.inner.shared, w, &not_v2, None).await;
+                    send_binding_paced(&self.inner.shared, w, &not_v2, None, false).await;
                 }
                 if !wire.is_empty() {
-                    send_binding_paced(&self.inner.shared, &wire, &not_v2, None).await;
+                    send_binding_paced(&self.inner.shared, &wire, &not_v2, None, false).await;
                 }
                 // Close once each leg's Channel proved the end delivered (a
                 // datagram leg's too: the end rides its Channel).
@@ -5766,7 +5777,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
                 .filter(|l| *l != m)
                 .collect();
             for w in &leftover {
-                send_binding_paced(&s, w, &others, None).await;
+                send_binding_paced(&s, w, &others, None, false).await;
             }
         });
     }
@@ -6162,7 +6173,15 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
     }
     take_media_caps(shared, peer, timed, datagrams);
     if let Some(caps) = reply {
-        let _ = control_to(shared, peer, &caps).await;
+        // Off the pump: a congested leg's reply is retried in its own task.
+        send_alm(
+            shared,
+            vec![alm::Outgoing {
+                to: peer.to_owned(),
+                frame: caps,
+            }],
+        )
+        .await;
     }
     // W27 — a peer that said bit 11 gets its chunks in hop layout v3.
     if hop_v3 {
@@ -6726,13 +6745,13 @@ async fn take_binding(shared: &Arc<Shared>, peer: &str, wire: &[u8]) {
         let wire = Arc::new(wire.to_vec());
         if installed {
             // Before the chunks it keys, which this pump forwards next.
-            send_binding_paced(shared, &wire, &except, None).await;
+            send_binding_paced(shared, &wire, &except, None, true).await;
         } else {
             // A publisher's periodic re-send passing through: never in the
             // way of the chunks queued behind it on this pump.
             let s = Arc::clone(shared);
             tokio::spawn(async move {
-                send_binding_paced(&s, &wire, &except, Some(REANNOUNCE_PART_GAP)).await;
+                send_binding_paced(&s, &wire, &except, Some(REANNOUNCE_PART_GAP), false).await;
             });
         }
     }
@@ -6757,11 +6776,14 @@ async fn send_binding_paced(
     wire: &Arc<Vec<u8>>,
     except: &[String],
     gap: Option<Duration>,
+    keyed: bool,
 ) {
-    // R13 — nothing waits: a congested leg is owed the rest of the binding
-    // (and, when this binding keys chunks, those chunks wait behind it on
-    // that leg), sent from the owed drain.
-    let key = owed_key_of(wire);
+    // R13 — nothing waits: a congested leg is owed the rest of the binding,
+    // sent from the owed drain. Only a binding the legs may not hold yet
+    // (`keyed`: a relay's first forward of one it just installed) holds
+    // the chunks it keys behind it; a re-send, a v1 copy or a v2 upgrade of
+    // a key the leg already holds holds nothing.
+    let key = if keyed { owed_key_of(wire) } else { None };
     let Some(gap) = gap else {
         let report = shared
             .publisher
@@ -6800,31 +6822,18 @@ async fn send_binding_paced(
     }
 }
 
-/// R13 — one control frame (C3, CAPS, NACK) to `peer`'s leg, as
-/// `send_control_to` sends it (five retries 10 ms apart), but with the
-/// publisher lock let go between tries: a fresh leg's full window no longer
-/// holds every publish and forward behind it.
+/// R13 — one control frame (C3, CAPS, NACK) to `peer`'s leg: ONE try, with
+/// the publisher lock held only for it. Never waited out here: these run on
+/// the pump and the watch tick, so a congested leg's C3 is retried by
+/// `resend_c3` in its own task (a NACK is never resent).
 async fn control_to(shared: &Arc<Shared>, peer: &str, frame: &[u8]) -> Option<LegSend> {
-    const RETRIES: u32 = 5;
-    const PAUSE: Duration = Duration::from_millis(10);
-    let peer = peer.to_owned();
-    let mut tries = 0;
-    loop {
-        let sent = shared
-            .publisher
-            .lock()
-            .await
-            .dispatcher_mut()
-            .send_control_to_once(&peer, frame)
-            .await;
-        match sent {
-            Some(LegSend::Failed(AvDispatcherError::Congested)) if tries < RETRIES => {
-                tries += 1;
-                tokio::time::sleep(PAUSE).await;
-            }
-            other => return other,
-        }
-    }
+    shared
+        .publisher
+        .lock()
+        .await
+        .dispatcher_mut()
+        .send_control_to_once(&peer.to_owned(), frame)
+        .await
 }
 
 /// Re-send this stream's current binding on every leg (a receiver whose
@@ -6850,11 +6859,11 @@ async fn reannounce(shared: &Arc<Shared>) {
     if !v2.is_empty() {
         let not_v2 = legs_without_binding_v2(shared).await;
         for w in &v2 {
-            send_binding_paced(shared, w, &not_v2, Some(REANNOUNCE_PART_GAP)).await;
+            send_binding_paced(shared, w, &not_v2, Some(REANNOUNCE_PART_GAP), false).await;
         }
     }
     for w in &v1 {
-        send_binding_paced(shared, w, &[], Some(REANNOUNCE_PART_GAP)).await;
+        send_binding_paced(shared, w, &[], Some(REANNOUNCE_PART_GAP), false).await;
     }
 }
 
@@ -6957,7 +6966,7 @@ async fn send_v2_bindings_to(shared: &Arc<Shared>, peer: &str) {
         .filter(|l| l != peer)
         .collect();
     for w in &wires {
-        send_binding_paced(shared, w, &others, None).await;
+        send_binding_paced(shared, w, &others, None, false).await;
     }
 }
 

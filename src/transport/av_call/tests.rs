@@ -1100,6 +1100,49 @@ fn a_gap_the_only_leg_proves_never_sent_is_passed_at_once() {
     assert_eq!(w.counts().released, 40);
 }
 
+/// R13 — a roll on a clean leg: the new epoch's chunk 0 continues the
+/// leg's account from the old epoch's last released chunk, so nothing of
+/// the old epoch is waited for. Mutation (a leg that lost something, or a
+/// proof that does not join what was released): the window waits, as for
+/// any gap.
+#[test]
+fn a_roll_on_a_clean_leg_is_not_a_gap() {
+    let mut w = ReorderWindow::new();
+    let t = Instant::now();
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 1, 0), t, LEG1, None)),
+        vec![(1, 0)]
+    );
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 1, 1), t, LEG1, Some((1, 0)))),
+        vec![(1, 1)]
+    );
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 2, 0), t, LEG1, Some((1, 1)))),
+        vec![(2, 0)],
+        "the new epoch is released at once"
+    );
+    assert_eq!(w.next_deadline(), None, "nothing waits");
+    assert_eq!(w.counts().skipped, 0);
+    // A proof that skips a chunk of the old epoch the leg never delivered.
+    let mut w = ReorderWindow::new();
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 1, 0), t, LEG1, None)),
+        vec![(1, 0)]
+    );
+    assert!(
+        w.push_on(frame(S1, 2, 0), t, LEG1, Some((1, 1))).is_empty(),
+        "(1, 1) may still be in flight"
+    );
+    // A leg that lost something.
+    let mut w = ReorderWindow::new();
+    assert_eq!(
+        keys(&w.push_on(frame(S1, 1, 0), t, LEG1, None)),
+        vec![(1, 0)]
+    );
+    assert!(w.push_on(frame(S1, 2, 0), t, LEG1, None).is_empty(), "held");
+}
+
 /// Mutation of the above: the leg's hop counter skipped between the two
 /// chunks (`clean_since` `None`: the link lost or refused something), so it
 /// cannot say the gap was never sent. The gap is waited for and counted a
