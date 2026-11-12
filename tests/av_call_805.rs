@@ -1252,7 +1252,13 @@ async fn audio_at_join(tag: &str, n: usize, relay: bool, from_join: bool) {
             late.push(format!("m{i} held {held} standby cells on its own stream"));
         }
     }
-    eprintln!("[R3] video waits after join:\n{report}");
+    eprintln!(
+        "[R3] {tag} stale_dropped per member {:?}; video waits after join:\n{report}",
+        calls
+            .iter()
+            .map(|c| c.alm_counts().stale_dropped)
+            .collect::<Vec<_>>()
+    );
     for t in tasks {
         t.abort();
     }
