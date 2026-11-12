@@ -1048,6 +1048,135 @@ async fn with_nobody_forwarding_five_members_hear_each_other_at_join() {
     audio_at_join("r4-5", 5, false, true).await;
 }
 
+/// R13 — a dial is not on the media path: while two members join, the
+/// first publisher's own packet gap and the first joiner's audio from it
+/// stay within two packet times (plus the link's RTT at the receiver). Red
+/// when a dial sends its new leg's bindings under the publisher lock (every
+/// publish waited out the fresh link's Channel window, ~0.2–0.9 s per dial).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn two_members_joining_never_stall_a_publisher_or_its_listener() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    let _call = one_call().await;
+    let tag = "r13-dial";
+    let (nodes, groups, _tmp) = mesh(tag, 4).await;
+    let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+    let stop = Arc::new(AtomicBool::new(false));
+    let opts = || CallOptions {
+        relay: false,
+        ..CallOptions::default()
+    };
+    let c0 = join(&nodes[0], &groups[0], tag, opts(), none())
+        .await
+        .expect("m0 joins");
+    let c1 = join(&nodes[1], &groups[1], tag, opts(), none())
+        .await
+        .expect("m1 joins");
+    // m0 publishes audio every 20 ms and base video every third packet; each
+    // audio publish's completion is stamped.
+    let sent: Arc<Mutex<Vec<std::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let publisher = {
+        let (c, st, sent) = (c0.clone(), Arc::clone(&stop), Arc::clone(&sent));
+        tokio::spawn(async move {
+            let mut k = 0u64;
+            while !st.load(Ordering::Relaxed) {
+                let _ = c.publish(Frame::opaque(body("m0", k))).await;
+                sent.lock().expect("sent").push(std::time::Instant::now());
+                if k.is_multiple_of(3) {
+                    let _ = c
+                        .publish(Frame {
+                            codec_id: CODEC_AV1_SVC,
+                            layer: ChunkLayer::BASE,
+                            bytes: body("m0-v", k),
+                        })
+                        .await;
+                }
+                k += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    // m1's arrivals of m0's audio.
+    let heard: Arc<Mutex<Vec<std::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = {
+        let mut rx = c1.frames().expect("frames");
+        let heard = Arc::clone(&heard);
+        let m0 = nodes[0].key.key_id.clone();
+        tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                if f.codec_id == CODEC_OPAQUE && f.publisher == m0 {
+                    heard.lock().expect("heard").push(std::time::Instant::now());
+                }
+            }
+        })
+    };
+    // m1 hears m0 steadily before anyone else joins.
+    let steady = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let n = heard.lock().expect("heard").len();
+        if n >= 50 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < steady,
+            "m1 never heard m0 steadily ({n} packets in 30 s)"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Two members join; both dial m0 and m1, and m0 and m1 dial both.
+    let from = std::time::Instant::now();
+    let c2 = join(&nodes[2], &groups[2], tag, opts(), none())
+        .await
+        .expect("m2 joins");
+    let c3 = join(&nodes[3], &groups[3], tag, opts(), none())
+        .await
+        .expect("m3 joins");
+    // Until m0 has a leg to each joiner, and two seconds past it.
+    let legs_up = std::time::Instant::now() + Duration::from_secs(30);
+    while [&nodes[2], &nodes[3]]
+        .iter()
+        .any(|n| c0.leg_link_for_test(&n.key.key_id).is_none())
+    {
+        assert!(
+            std::time::Instant::now() < legs_up,
+            "m0 never dialled both joiners"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let to = std::time::Instant::now();
+    stop.store(true, Ordering::Relaxed);
+    let _ = publisher.await;
+    listener.abort();
+    let max_gap = |ts: &[std::time::Instant]| {
+        ts.windows(2)
+            .filter(|w| w[1] >= from && w[0] <= to)
+            .map(|w| w[1].saturating_duration_since(w[0]).as_secs_f64() * 1000.0)
+            .fold(0.0_f64, f64::max)
+    };
+    let own_gap = max_gap(&sent.lock().expect("sent"));
+    let heard_gap = max_gap(&heard.lock().expect("heard"));
+    let rtt = c1
+        .leg_link_for_test(&nodes[0].key.key_id)
+        .and_then(|link| nodes[1].transport.av_link_stats(&link))
+        .and_then(|st| st.srtt_ms)
+        .unwrap_or(0.0);
+    let profile = c0.stall_profile_for_test();
+    eprintln!(
+        "[R13] dial witness: m0 packet gap max {own_gap:.1} ms, m1<-m0 arrival gap max {heard_gap:.1} ms (rtt {rtt:.1} ms); m0 profile {profile:?}"
+    );
+    let packet = 20.0;
+    assert!(
+        own_gap <= 2.0 * packet,
+        "m0's publish stalled {own_gap:.1} ms while two members joined; profile {profile:?}"
+    );
+    assert!(
+        heard_gap <= 2.0 * packet + rtt,
+        "m1 heard m0 with a {heard_gap:.1} ms gap while two members joined (rtt {rtt:.1} ms); profile {profile:?}"
+    );
+    drop((c2, c3));
+}
+
 /// The join witnesses' body: `n` members joining in turn, `relay` on each
 /// or not; panics with the report on any late audio or missing video.
 /// `from_join`: the bound runs from the binding (v45.0.0's: a member hears

@@ -5470,6 +5470,49 @@ fn reconcile_legs(shared: &Arc<Shared>) {
     }
 }
 
+/// R13 — how many times a dial re-reads its leg's binding set under the
+/// publisher lock before it joins the roster with the remainder still owed.
+const DIAL_BINDING_TRIES: u32 = 3;
+
+/// The bindings a new leg to `member` needs before its first chunk, v2 first
+/// (CC rc18): this stream's (while the camera lives) and every share's, and,
+/// for a relay, every binding it holds but the member's own.
+async fn leg_wires(shared: &Arc<Shared>, member: &str) -> Vec<Arc<Vec<u8>>> {
+    // Whether the member's CAPS already came and say it takes v2. CAPS that
+    // land after this read send the v2 bindings themselves
+    // (`send_v2_bindings_to`, which waits for the publisher lock and then
+    // finds the leg).
+    let v2_ok = Shared::lock(&shared.alm).sends_binding_v2_to(member);
+    let camera_live = !shared.primary_ended.load(Ordering::Acquire);
+    let (own_v1, own_v2) = {
+        let k = Shared::lock(&shared.own_key);
+        (Arc::clone(&k.wire), k.wire_v2.clone())
+    };
+    let mut v1: Vec<Arc<Vec<u8>>> = camera_live.then_some(own_v1).into_iter().collect();
+    let mut v2: Vec<Arc<Vec<u8>>> = own_v2
+        .filter(|_| camera_live && v2_ok)
+        .into_iter()
+        .collect();
+    // v45 — and every share's.
+    for share in shared.shares.lock().await.values() {
+        v1.push(Arc::clone(&share.key.wire));
+        v2.extend(share.key.wire_v2.clone().filter(|_| v2_ok));
+    }
+    if shared.opts.relay {
+        for w in shared.auth.bindings_except(member, v2_ok) {
+            if StreamKeyBinding::version_of(&w)
+                == Some(crate::transport::av_chunk_auth::BINDING_VERSION_V2)
+            {
+                v2.push(w);
+            } else {
+                v1.push(w);
+            }
+        }
+    }
+    v2.append(&mut v1);
+    v2
+}
+
 /// Dial `member`'s call address, name this stream on the new link, and put
 /// the link on the publisher's roster with its seal key.
 #[allow(clippy::too_many_lines)] // one linear dial: address, link, hello, bindings, roster, C3 reader
@@ -5512,49 +5555,23 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
     let link_id = link.link_id;
     let media_ttl = link.sender.media_ttl();
     let leg_inbound = link.inbound;
-    {
-        // Under the publisher lock, so no roll lands between the binding and
-        // the leg joining the roster: the stream's current binding (and, for a
-        // relay, every binding it holds but the member's own), then the leg.
-        let mut publisher = shared.publisher.lock().await;
-        let t_hold = Instant::now();
-        // Whether the member's CAPS already came, on the link it dialled
-        // first, and say it takes v2. Then its v2 bindings go here, ahead of
-        // the v1 ones (CC rc18: v2 first), so the framing is known when the
-        // first chunk lands. Read under the publisher lock: CAPS that land
-        // after this read send the v2 bindings themselves
-        // (`send_v2_bindings_to`, which waits for this lock and then finds
-        // the leg).
-        let v2_ok = Shared::lock(&shared.alm).sends_binding_v2_to(member);
-        let camera_live = !shared.primary_ended.load(Ordering::Acquire);
-        let (own_v1, own_v2) = {
-            let k = Shared::lock(&shared.own_key);
-            (Arc::clone(&k.wire), k.wire_v2.clone())
-        };
-        let mut v1: Vec<Arc<Vec<u8>>> = camera_live.then_some(own_v1).into_iter().collect();
-        let mut v2: Vec<Arc<Vec<u8>>> = own_v2
-            .filter(|_| camera_live && v2_ok)
+    // R13 — the bindings go out on the new link BEFORE the publisher lock:
+    // a fresh Channel window takes ~10 parts per binding at a few per RTT,
+    // and held under the lock that stalled every publish and forward for up
+    // to ~0.9 s per dial. The link is on no roster yet, so no chunk can
+    // overtake its binding. Under the lock the set is read again: whatever
+    // a roll or a newly learned binding added meanwhile goes out first
+    // (bounded), and a remainder after the last try goes out paced once the
+    // leg is on the roster.
+    let mut sent: Vec<Arc<Vec<u8>>> = Vec::new();
+    let mut tries = 0u32;
+    let (mut publisher, t_hold, leftover) = loop {
+        let want = leg_wires(shared, member).await;
+        let missing: Vec<Arc<Vec<u8>>> = want
             .into_iter()
+            .filter(|w| !sent.iter().any(|s| **s == **w))
             .collect();
-        // v45 — and every share's.
-        for share in shared.shares.lock().await.values() {
-            v1.push(Arc::clone(&share.key.wire));
-            v2.extend(share.key.wire_v2.clone().filter(|_| v2_ok));
-        }
-        if shared.opts.relay {
-            for w in shared.auth.bindings_except(member, v2_ok) {
-                if StreamKeyBinding::version_of(&w)
-                    == Some(crate::transport::av_chunk_auth::BINDING_VERSION_V2)
-                {
-                    v2.push(w);
-                } else {
-                    v1.push(w);
-                }
-            }
-        }
-        let mut wires = v2;
-        wires.append(&mut v1);
-        for wire in &wires {
+        for wire in &missing {
             let parts = StreamKeyBinding::parts(wire, Some(channel_limit));
             if parts.is_empty() {
                 tracing::warn!(
@@ -5573,6 +5590,21 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
                 }
             }
         }
+        sent.extend(missing);
+        let publisher = shared.publisher.lock().await;
+        let t_hold = Instant::now();
+        let left: Vec<Arc<Vec<u8>>> = leg_wires(shared, member)
+            .await
+            .into_iter()
+            .filter(|w| !sent.iter().any(|s| **s == **w))
+            .collect();
+        if left.is_empty() || tries >= DIAL_BINDING_TRIES {
+            break (publisher, t_hold, left);
+        }
+        drop(publisher);
+        tries += 1;
+    };
+    {
         if let Err(e) = publisher.add_subscriber(AvSubscriberLink {
             subscriber: member.to_owned(),
             transit_key: seal_key,
@@ -5595,6 +5627,21 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
         // settles, so the first chunks retry rather than drop.
         publisher.dispatcher_mut().settle(&member.to_owned());
         prof(shared, "dial.hold", t_hold);
+        drop(publisher);
+    }
+    if !leftover.is_empty() {
+        let others: Vec<String> = shared
+            .publisher
+            .lock()
+            .await
+            .dispatcher_mut()
+            .subscriber_ids()
+            .into_iter()
+            .filter(|l| l != member)
+            .collect();
+        for w in &leftover {
+            send_binding_paced(shared, w, &others, None).await;
+        }
     }
     Shared::lock(&shared.out_legs).insert(
         member.to_owned(),
