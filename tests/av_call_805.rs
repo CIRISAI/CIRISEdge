@@ -1053,7 +1053,16 @@ async fn with_nobody_forwarding_five_members_hear_each_other_at_join() {
 /// stay within two packet times (plus the link's RTT at the receiver). Red
 /// when a dial sends its new leg's bindings under the publisher lock (every
 /// publish waited out the fresh link's Channel window, ~0.2–0.9 s per dial).
+///
+/// Absolute packet-time bounds: run optimized (`--release`). A debug build
+/// spends ~9 ms signing one frame and ~19 ms verifying one hybrid binding,
+/// which is CPU, not a stall (the stall profile shows no lock wait).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "R13: absolute packet-time bounds; run with --release"
+)]
+#[allow(clippy::too_many_lines)] // one witness: a steady pair, two joins, two gaps
 async fn two_members_joining_never_stall_a_publisher_or_its_listener() {
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
@@ -1383,6 +1392,12 @@ async fn audio_at_join(tag: &str, n: usize, relay: bool, from_join: bool) {
     }
     for (i, c) in calls.iter().enumerate() {
         eprintln!("[R13] {tag} m{i} profile {:?}", c.stall_profile_for_test());
+        // R13 — joining costs no member its own media: nothing aged out of
+        // a reorder window at any member.
+        let stale = c.alm_counts().stale_dropped;
+        if stale > 0 {
+            late.push(format!("m{i} dropped {stale} stale chunks"));
+        }
     }
     eprintln!(
         "[R3] {tag} stale_dropped per member {:?}; video waits after join:\n{report}",

@@ -3602,9 +3602,9 @@ impl Call {
         let t_roll = Instant::now();
         roll_if_moved(&self.inner.shared).await?;
         prof(&self.inner.shared, "publish.roll", t_roll);
-        let t_pend = Instant::now();
+        let t_replace = Instant::now();
         apply_pending_replace(&self.inner.shared, false).await?;
-        prof(&self.inner.shared, "publish.pending", t_pend);
+        prof(&self.inner.shared, "publish.pending", t_replace);
         if let CallState::Ended(cause) = self.state() {
             return Err(CallError::CallEnded(cause));
         }
@@ -5482,9 +5482,11 @@ fn reconcile_legs(shared: &Arc<Shared>) {
 /// (v2 before v1, CC rc18), then this stream's LAST (while the camera
 /// lives). R13: the member opens this stream the moment its binding lands,
 /// and the leg joins the roster right after the last part, so nothing may
-/// queue between them. Its v1 copy goes only to a member that takes no v2
-/// or relays (a v2 relay keeps v1 for its v1 children), ahead of the v2.
-async fn leg_wires(shared: &Arc<Shared>, member: &str) -> Vec<Arc<Vec<u8>>> {
+/// queue between them. Before the leg joins (`all` false) its v1 copy goes
+/// ahead of the v2 only to a member that takes no v2 or relays (a v2 relay
+/// keeps v1 for its v1 children); with `all` it is always named, and a dial
+/// sends what the first pass left out behind the leg.
+async fn leg_wires(shared: &Arc<Shared>, member: &str, all: bool) -> Vec<Arc<Vec<u8>>> {
     // Whether the member's CAPS already came and say it takes v2. CAPS that
     // land after this read send the v2 bindings themselves
     // (`send_v2_bindings_to`, which waits for the publisher lock and then
@@ -5525,7 +5527,7 @@ async fn leg_wires(shared: &Arc<Shared>, member: &str) -> Vec<Arc<Vec<u8>>> {
     v2.append(&mut v1);
     if camera_live {
         let own_v2 = own_v2.filter(|_| v2_ok);
-        if own_v2.is_none() || relays {
+        if own_v2.is_none() || relays || all {
             v2.push(own_v1);
         }
         v2.extend(own_v2);
@@ -5588,7 +5590,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
     // learned binding or the member's CAPS added meanwhile, goes out paced
     // behind the leg, as `send_v2_bindings_to` does for CAPS that land later.
     let t_sends = Instant::now();
-    let sent = leg_wires(shared, member).await;
+    let sent = leg_wires(shared, member, false).await;
     for wire in &sent {
         let parts = StreamKeyBinding::parts(wire, Some(channel_limit));
         if parts.is_empty() {
@@ -5611,7 +5613,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
     prof(shared, "dial.sends", t_sends);
     let mut publisher = shared.publisher.lock().await;
     let t_hold = Instant::now();
-    let leftover: Vec<Arc<Vec<u8>>> = leg_wires(shared, member)
+    let leftover: Vec<Arc<Vec<u8>>> = leg_wires(shared, member, true)
         .await
         .into_iter()
         .filter(|w| !sent.iter().any(|s| **s == **w))
