@@ -1022,7 +1022,7 @@ struct JoinLog {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn every_member_hears_every_other_s_audio_at_join() {
     let _call = one_call().await;
-    audio_at_join("r3", 3, true).await;
+    audio_at_join("r3", 3, true, false).await;
 }
 
 /// **R4 (lead, 2026-11-11): a room where nobody forwards is never worse
@@ -1035,20 +1035,22 @@ async fn every_member_hears_every_other_s_audio_at_join() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn with_nobody_forwarding_three_members_hear_each_other_at_join() {
     let _call = one_call().await;
-    audio_at_join("r4-3", 3, false).await;
+    audio_at_join("r4-3", 3, false, true).await;
 }
 
 /// R4, five members, nobody forwarding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn with_nobody_forwarding_five_members_hear_each_other_at_join() {
     let _call = one_call().await;
-    audio_at_join("r4-5", 5, false).await;
+    audio_at_join("r4-5", 5, false, true).await;
 }
 
 /// The join witnesses' body: `n` members joining in turn, `relay` on each
 /// or not; panics with the report on any late audio or missing video.
+/// `from_join`: the bound runs from the binding (v45.0.0's: a member hears
+/// a publisher as soon as it can open its stream), else from admission.
 #[allow(clippy::too_many_lines)]
-async fn audio_at_join(tag: &str, n: usize, relay: bool) {
+async fn audio_at_join(tag: &str, n: usize, relay: bool, from_join: bool) {
     use std::fmt::Write as _;
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
@@ -1205,6 +1207,7 @@ async fn audio_at_join(tag: &str, n: usize, relay: bool) {
                 .get(&ids[p])
                 .cloned()
                 .unwrap_or_else(|| (joined, ids[p].clone()));
+            let admitted = if from_join { joined } else { admitted };
             let via = ids.iter().position(|i| *i == parent).map_or(9, |i| i);
             let hop_ms = if via == p { 0.0 } else { rtt(&parent) };
             let after_admit =
