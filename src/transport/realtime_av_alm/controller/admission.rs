@@ -234,6 +234,13 @@ pub struct Admission<P: PeerRef> {
     trial_backoff_ms: u64,
     /// v45.1 §2.4 — a stale ceiling offers one stream of room as a trial.
     trial_offered: bool,
+    /// v45.1 (lead's R3 ruling, 2026-11-11) — children admitted at the
+    /// standby cell ahead of video (`audio ahead`), and whether each asked
+    /// for the full stream (a waiter: the next trial takes the oldest).
+    /// Their cells do not count against the video gate; they count against
+    /// the measured uplink, or, unmeasured, against one stream's worth of
+    /// cells at a forwarder that is not the publisher.
+    audio: BTreeMap<P, (u64, bool)>,
 }
 
 /// v45.1 §2.0.2 — clean qualifying windows a trial child needs before it is
@@ -290,6 +297,55 @@ impl<P: PeerRef> Admission<P> {
     /// Whether the uplink is unmeasured and grows by trial only.
     fn trial_gated(&self) -> bool {
         self.reporting && self.ceiling_bps.is_none()
+    }
+
+    /// v45.1 (R3) — drop audio-ahead entries whose commitment is gone or is
+    /// no longer the standby cell.
+    fn tidy_audio(&mut self) {
+        let ledger = &self.ledger;
+        self.audio
+            .retain(|p, _| ledger.get(p).is_some_and(|c| c.role == Role::Standby));
+    }
+
+    /// v45.1 (R3) — bits/s held by audio-ahead cells, `except` one child.
+    fn audio_bps_except(&self, except: &P) -> u64 {
+        self.audio
+            .keys()
+            .filter(|p| *p != except)
+            .filter_map(|p| self.ledger.get(p))
+            .map(|c| c.bps)
+            .sum()
+    }
+
+    /// v45.1 (R3) — whether one more standby cell may be admitted ahead of
+    /// video on this reporting uplink. Measured: by the ordinary arithmetic
+    /// (everything committed, the cell included, within the measured hard
+    /// limit). Unmeasured: never at the publisher (Eric's village case: its
+    /// uplink sends one copy); at a forwarder, up to one stream's worth of
+    /// cells, which its own reported windows then judge like a trial's.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn audio_room(&self, sub: &P) -> bool {
+        if !self.reporting {
+            return false;
+        }
+        let cell = self.cfg.role_bps(Role::Standby);
+        let existing = self.ledger.get(sub).map_or(0, |c| c.bps);
+        match self.ceiling_bps {
+            Some(_) => {
+                (self.committed_bps() - existing + cell) as f64 <= self.hard_limit_bps() + 1.0
+            }
+            None => !self.is_root && self.audio_bps_except(sub) + cell <= self.cfg.stream_bps,
+        }
+    }
+
+    /// v45.1 (R3) — children on an audio-ahead cell, and whether each waits
+    /// for the full stream.
+    #[must_use]
+    pub fn audio_ahead(&self) -> Vec<(P, bool)> {
+        self.audio
+            .iter()
+            .map(|(p, (_, w))| (p.clone(), *w))
+            .collect()
     }
 
     /// The room roster (membership gate). Fail-closed: until set, and for
@@ -354,6 +410,7 @@ impl<P: PeerRef> Admission<P> {
             trial_after_ms: 0,
             trial_backoff_ms: CEILING_STALE_MS,
             trial_offered: false,
+            audio: BTreeMap::new(),
         }
     }
 
@@ -814,8 +871,12 @@ impl<P: PeerRef> Admission<P> {
             let leaf_cap = self.hard_limit_bps() * (1.0 - self.cfg.forwarder_reserve_fraction);
             limit = limit.min(leaf_cap).max(trial.min(limit));
         }
-        let committed = self.committed_bps() - existing;
+        // v45.1 (R3) — audio-ahead cells are not video: the video gate
+        // reads what is committed without them.
+        self.tidy_audio();
+        let committed = self.committed_bps() - existing - self.audio_bps_except(&req.subscriber);
         if (committed + need) as f64 <= limit + 1.0 {
+            self.audio.remove(&req.subscriber);
             self.commit(now_ms, req, log);
             return AdmitDecision::Admit { role: req.role };
         }
@@ -847,7 +908,9 @@ impl<P: PeerRef> Admission<P> {
             let mut victims: Vec<(P, Commitment)> = self
                 .ledger
                 .iter()
-                .filter(|(p, c)| !c.forward_capable && **p != req.subscriber)
+                .filter(|(p, c)| {
+                    !c.forward_capable && **p != req.subscriber && !self.audio.contains_key(*p)
+                })
                 .map(|(p, c)| (p.clone(), *c))
                 .collect();
             victims.sort_by_key(|(_, c)| (c.role == Role::Primary, std::cmp::Reverse(c.order)));
@@ -890,6 +953,7 @@ impl<P: PeerRef> Admission<P> {
                 ..req.clone()
             };
             self.commit(now_ms, &trial, log);
+            self.audio.remove(&req.subscriber);
             self.trial = Some((req.subscriber.clone(), 0));
             self.trial_offered = false;
             self.demand = false;
@@ -904,6 +968,41 @@ impl<P: PeerRef> Admission<P> {
             return AdmitDecision::Admit {
                 role: Role::Primary,
             };
+        }
+        // v45.1 (lead's R3 ruling) — no video yet: the standby cell (audio
+        // and base) ahead of video, if this uplink has room for it, so a
+        // waiting member hears the stream through the tree at once. A
+        // primary asker is answered Admit and waits on this cell for a
+        // trial. No room: refused, named in the log, and the asker tries
+        // another forwarder.
+        if self.audio_room(&req.subscriber) {
+            let cell = SubscribeRequest {
+                role: Role::Standby,
+                ..req.clone()
+            };
+            self.commit(now_ms, &cell, log);
+            let bps = self.cfg.role_bps(Role::Standby);
+            self.audio
+                .insert(req.subscriber.clone(), (bps, req.role == Role::Primary));
+            log.record(
+                now_ms,
+                &self.me,
+                DecisionKind::Admit,
+                Some(&req.subscriber),
+                4,
+                "audio ahead",
+            );
+            return AdmitDecision::Admit { role: req.role };
+        }
+        if self.reporting {
+            log.record(
+                now_ms,
+                &self.me,
+                DecisionKind::Refuse,
+                Some(&req.subscriber),
+                0,
+                "no audio room",
+            );
         }
         self.refuse(now_ms, req, RefuseReason::Capacity, rng, log)
     }
@@ -938,6 +1037,25 @@ impl<P: PeerRef> Admission<P> {
             && now_ms >= self.trial_after_ms
         {
             self.trial_offered = true;
+        }
+        // v45.1 (R3) — a member already waiting on an audio-ahead cell is
+        // the next trial: it asked for the full stream and was answered.
+        self.tidy_audio();
+        if self.trial_offered && self.trial.is_none() {
+            let oldest = self
+                .audio
+                .iter()
+                .filter(|(_, (_, wants))| *wants)
+                .filter_map(|(p, _)| self.ledger.get(p).map(|c| (c.order, p.clone())))
+                .min();
+            if let Some((_, w)) = oldest {
+                self.audio.remove(&w);
+                self.trial = Some((w.clone(), 0));
+                self.trial_offered = false;
+                self.demand = false;
+                log.record(now_ms, &self.me, DecisionKind::Admit, Some(&w), 2, "trial");
+                return;
+            }
         }
         let Some((child, windows)) = self.trial.clone() else {
             return;
@@ -1030,6 +1148,7 @@ impl<P: PeerRef> Admission<P> {
 
     /// A subscriber left (or its link is gone).
     pub fn release(&mut self, sub: &P) -> bool {
+        self.audio.remove(sub);
         if self.trial.as_ref().is_some_and(|(p, _)| p == sub) {
             self.trial = None;
         }
@@ -1263,6 +1382,96 @@ mod tests {
 
     fn admitted(d: &AdmitDecision) -> bool {
         matches!(d, AdmitDecision::Admit { .. })
+    }
+
+    /// **Audio ahead of video, through the tree** (lead's R3 ruling,
+    /// 2026-11-11). An unmeasured forwarder (not the publisher) with its one
+    /// full child admits further askers at the standby cell at once, up to
+    /// one stream's worth of cells, answered Admit; past that it refuses
+    /// (logged "no audio room"). An unmeasured publisher admits none (it
+    /// sends one copy); a measured one admits a cell only within its
+    /// measured limit. The oldest waiter is the next trial. Mutation:
+    /// `audio_room` false always, the waiters are refused and hear nothing
+    /// until a trial.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn audio_goes_ahead_of_video_within_the_uplink() {
+        let cfg = ControllerConfig::interactive();
+        let cells = cfg.stream_bps / cfg.role_bps(Role::Standby);
+        let mut rng = SplitMix64(1);
+        let mut log = DecisionLog::new(64);
+        let mut r = Admission::relay(31u32, cfg.clone(), None);
+        roster(&mut r);
+        r.set_reporting(true);
+        r.set_upstream(Some(1), vec![0], true, 10);
+        assert!(admitted(&r.request(
+            0,
+            &req(1, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        assert_eq!(r.role_of(&1), Some(Role::Primary), "the one full child");
+        for k in 0..cells {
+            let s = 2 + u32::try_from(k).unwrap();
+            assert_eq!(
+                r.request(0, &req(s, Role::Primary), &mut rng, &mut log),
+                AdmitDecision::Admit {
+                    role: Role::Primary
+                },
+                "waiter {s}"
+            );
+            assert_eq!(r.role_of(&s), Some(Role::Standby), "the cell, no video");
+        }
+        let past = 2 + u32::try_from(cells).unwrap();
+        assert!(!admitted(&r.request(
+            0,
+            &req(past, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        assert!(log.tail().contains("no audio room"), "{}", log.tail());
+        // The oldest waiter is the trial once the uplink measured clean.
+        for t in [1_000, 2_000] {
+            r.on_egress_window(t, &reported(cfg.stream_bps as f64, 2, 0), &mut log);
+        }
+        assert_eq!(r.trial(), Some(&2), "{}", log.tail());
+
+        let mut p = Admission::publisher(0u32, cfg.clone(), None);
+        roster(&mut p);
+        p.set_reporting(true);
+        assert!(admitted(&p.request(
+            0,
+            &req(1, Role::Primary),
+            &mut rng,
+            &mut log
+        )));
+        assert!(
+            !admitted(&p.request(0, &req(2, Role::Primary), &mut rng, &mut log)),
+            "an unmeasured publisher sends one copy"
+        );
+        assert!(!admitted(&p.request(
+            0,
+            &req(3, Role::Standby),
+            &mut rng,
+            &mut log
+        )));
+        // Measured at 1.2 streams: room for the cells that fit, by the
+        // ordinary arithmetic.
+        p.ceiling_bps = Some(1.2 * cfg.stream_bps as f64);
+        assert!(admitted(&p.request(
+            1_000,
+            &req(3, Role::Standby),
+            &mut rng,
+            &mut log
+        )));
+        let fit = (0.2 * cfg.stream_bps as f64 / cfg.role_bps(Role::Standby) as f64) as u32;
+        let mut n = 1;
+        for s in 4..40u32 {
+            if admitted(&p.request(1_000, &req(s, Role::Standby), &mut rng, &mut log)) {
+                n += 1;
+            }
+        }
+        assert_eq!(n, fit, "cells within the measured limit only");
     }
 
     /// **An unmeasured publisher starts at one child** (admission-uplink

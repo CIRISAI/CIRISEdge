@@ -729,36 +729,19 @@ impl AlmState {
 
     /// v45 — [`Self::own_exclude`] for one of this node's own streams, by
     /// that stream's own admission. A stream this node does not publish
-    /// excludes every C3 leg. The chunk is video (base or above); for an
-    /// audio chunk see [`Self::own_exclude_cell`].
+    /// excludes every C3 leg.
     pub(super) fn own_exclude_on(
         &self,
         stream: StreamId,
         legs: &[String],
         base_or_audio: bool,
     ) -> Vec<String> {
-        self.own_exclude_cell(stream, legs, base_or_audio, false)
-    }
-
-    /// [`Self::own_exclude_on`] for a chunk that may be audio
-    /// (`CODEC_OPAQUE`). v45.1 (lead's R3, 2026-11-11): a provisional member
-    /// past the uplink's room is still sent the publisher's AUDIO for the
-    /// provisional window, so every member hears every other from the first
-    /// chunk while video waits on a trial or a relay. It costs the uplink
-    /// one audio copy per such member for at most [`PROVISIONAL_MS`]; video
-    /// past the room stays at nothing (§2.3).
-    pub(super) fn own_exclude_cell(
-        &self,
-        stream: StreamId,
-        legs: &[String],
-        base_or_audio: bool,
-        audio: bool,
-    ) -> Vec<String> {
         let now = self.now_ms();
         let adm = self.own_admission(stream);
         // v45.1 §2.3 — on a reporting uplink a provisional member is sent
-        // video only inside the room, oldest first; past it, audio only (R3)
-        // until it takes a relay's offer.
+        // media only inside the room, oldest first; past it, nothing: it
+        // hears the stream through the tree (a forwarder's audio-ahead
+        // cell, lead's R3 ruling), never as another copy from this uplink.
         let inside: Option<Vec<String>> = adm.filter(|a| a.is_reporting()).map(|a| {
             let mut fresh: Vec<(u64, String)> = legs
                 .iter()
@@ -790,7 +773,7 @@ impl AlmState {
                             .provisional
                             .get(&(stream, (*p).clone()))
                             .is_some_and(|t| now.saturating_sub(*t) < PROVISIONAL_MS)
-                            && (audio || inside.as_ref().is_none_or(|i| i.contains(p)));
+                            && inside.as_ref().is_none_or(|i| i.contains(p));
                         let draining = adm.is_draining(p);
                         !(fresh || draining)
                     }
@@ -1445,19 +1428,6 @@ impl AlmState {
             for (s, p) in shed {
                 self.counts.shed += 1;
                 self.label(crate::observability::ALM_SHED);
-                // v45.1 (lead's R3) — a member this node sheds from one of
-                // its OWN streams (a failed trial, a lower ceiling) keeps
-                // that stream's audio for the provisional window while it
-                // finds a relay: it is provisional again, and past the room
-                // a provisional member is sent audio only. Without it the
-                // child of a failed trial heard nothing for 2.7 s before a
-                // relay's trial took it (village sim, seed 4). A relay's
-                // shed child keeps nothing: the relay's stream is not its own.
-                // Only on a reporting uplink: on a v45.0.0 one a provisional
-                // member is sent every layer, which would undo the shed.
-                if self.own_admission(s).is_some_and(Admission::is_reporting) {
-                    self.provisional.insert((s, p.clone()), now);
-                }
                 out.push(Outgoing {
                     to: p,
                     frame: encode(
@@ -1998,10 +1968,6 @@ mod tests {
         );
         let base = a.own_exclude_on(s(1), &legs, true);
         assert_eq!(base, excluded, "no video past the room, base included");
-        assert!(
-            a.own_exclude_cell(s(1), &legs, true, true).is_empty(),
-            "R3: audio goes to every provisional member from the first chunk"
-        );
     }
 
     /// A two-member call: the one peer is the first child, so it gets every
@@ -2651,55 +2617,6 @@ mod tests {
         assert!(
             m.nodes[A].own_exclude(&legs, false).is_empty(),
             "every layer"
-        );
-    }
-
-    /// **R3: a failed trial's child keeps the publisher's audio.** B fails
-    /// over to A and is A's trial; then every leg A sends on reports loss
-    /// (the uplink cannot carry the second copy). A sheds B, and for the
-    /// provisional window B is still sent A's audio, never its video, while
-    /// it finds a relay. Mutation: no provisional mark at the shed, B is
-    /// sent nothing.
-    #[test]
-    fn a_failed_trial_s_child_keeps_the_publisher_s_audio() {
-        let mut m = reporting_settled(15_000, 1);
-        m.c_to_b_up = false;
-        m.c_offers_to_b = false;
-        m.nodes[B].on_parent_link_down("c");
-        let mut on_trial = false;
-        m.run(3_000, 1, |m| on_trial |= m.nodes[A].own.trial().is_some());
-        assert!(on_trial, "the premise: {}", m.nodes[A].log_tail());
-        // Every leg A sends on now reports a third lost.
-        m.reports = false;
-        let shed_before = m.nodes[A].counts.shed;
-        for _ in 0..30 {
-            if m.nodes[A].counts.shed > shed_before {
-                break;
-            }
-            for peer in ["b", "c"] {
-                m.nodes[A].on_reported(peer, 60, 20, 40 * CHUNK);
-            }
-            m.run(200, 1, |_| {});
-        }
-        assert!(
-            m.nodes[A].counts.shed > shed_before,
-            "the trial failed: {}",
-            m.nodes[A].log_tail()
-        );
-        assert!(!m.nodes[A].own_children().iter().any(|(p, _)| p == "b"));
-        let legs = vec!["b".to_owned(), "c".to_owned()];
-        let sa = m.sa;
-        assert!(
-            !m.nodes[A]
-                .own_exclude_cell(sa, &legs, true, true)
-                .contains(&legs[0]),
-            "B is still sent A's audio"
-        );
-        assert!(
-            m.nodes[A]
-                .own_exclude_cell(sa, &legs, true, false)
-                .contains(&legs[0]),
-            "and none of its video"
         );
     }
 

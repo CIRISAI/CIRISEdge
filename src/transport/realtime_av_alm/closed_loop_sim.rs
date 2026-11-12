@@ -60,9 +60,6 @@ pub const MAX_QUEUE_MS: f64 = 300.0;
 pub const MAX_ARQ_TRIES: u32 = 4;
 /// How long a dead peer's link takes to be declared gone.
 pub const LINK_DETECT_MS: u64 = 3_000;
-/// `av_call::alm::PROVISIONAL_MS`: how long a member the publisher shed
-/// keeps its audio (datagram legs).
-pub const PROVISIONAL_MS: u64 = 10_000;
 
 // ─── Network model ───────────────────────────────────────────────────
 
@@ -284,10 +281,9 @@ pub struct Sim {
     pub leg_sends: Vec<(u64, u32, u32)>,
     /// Per sample: `(t, primary children of the publisher)`.
     pub primaries_of_publisher: Vec<(u64, usize)>,
-    /// Datagram legs (v45.1, lead's R3; `AlmState`'s provisional mark at a
-    /// shed): a member the publisher shed is sent its audio until this time
-    /// while it finds a relay.
-    audio_grace: BTreeMap<u32, u64>,
+    /// Per sample: `(t, every commitment the publisher holds)` (full
+    /// copies and cells).
+    pub publisher_commitments: Vec<(u64, usize)>,
 }
 
 impl Sim {
@@ -389,7 +385,7 @@ impl Sim {
             silent_drops: Vec::new(),
             leg_sends: Vec::new(),
             primaries_of_publisher: Vec::new(),
-            audio_grace: BTreeMap::new(),
+            publisher_commitments: Vec::new(),
         }
     }
 
@@ -1050,9 +1046,6 @@ impl Sim {
                 }
             }
             for v in shed {
-                if n == 0 && self.datagram {
-                    self.audio_grace.insert(v, t + PROVISIONAL_MS);
-                }
                 self.send_ctrl(
                     t,
                     n,
@@ -1102,6 +1095,8 @@ impl Sim {
                 .count()
         });
         self.primaries_of_publisher.push((t, kids));
+        let all = self.nodes[0].adm.as_ref().map_or(0, |a| a.ledger().len());
+        self.publisher_commitments.push((t, all));
         // Membership invariant (CC 5.4.6 / E1 item 1 / 6.1.6): no non-member
         // holds downstream legs or is anyone's media parent.
         if let Some(c) = self.canonical {
@@ -1180,22 +1175,6 @@ impl Sim {
             self.nodes[0].got_any.set(seq);
             if !self.publisher_audio_only || self.essential(seq) {
                 self.forward(t, 0, seq, true, t, true);
-            }
-            // A shed member's audio, while its grace runs.
-            self.audio_grace.retain(|_, until| *until > t);
-            let kids: Vec<u32> = self.nodes[0]
-                .adm
-                .as_ref()
-                .map(|a| a.ledger().keys().copied().collect())
-                .unwrap_or_default();
-            let graced: Vec<u32> = self
-                .audio_grace
-                .keys()
-                .copied()
-                .filter(|k| !kids.contains(k))
-                .collect();
-            for k in graced {
-                self.send_chunk(t, 0, k, seq, false, t);
             }
             if let Some(c) = self.canonical {
                 if self.nodes[c as usize].alive {
@@ -1513,21 +1492,23 @@ mod scenarios {
     }
 
     /// The village verdict. From `from` to `to`: the publisher holds
-    /// exactly one full (primary) child at every second and its uplink sheds
-    /// nothing, and every other member hears every chunk (audio and base at
-    /// least: a trial's standby cell or a relay). From `whole` to `to`:
+    /// exactly one child at every second (one copy of everything: no cell
+    /// either) and its uplink sheds nothing, and every other member hears
+    /// every chunk (audio at least, through the tree: a forwarder's
+    /// audio-ahead cell, lead's R3 ruling). From `whole` to `to`:
     /// every other member gets every chunk in full. Over the whole run: the
-    /// publisher's uplink shed in at most 3 one-second windows. A standby
-    /// cell (base and audio, 6 % of a stream) that the measured ceiling has
-    /// room for is not a copy: it costs no shed. Why 3 shed windows, not
+    /// publisher's uplink shed in at most 3 one-second windows. Why 3 shed
+    /// windows, not
     /// the design's estimate of 2 [I]: a failed trial's loss is seen one
     /// report period late (a RECV judges what was opened by then), the trial
     /// is shed at the next window's roll, and the uplink queue already
     /// holding the second copy drains into the window after.
     fn village_verdict(sim: &Sim, from: u64, whole: u64, to: u64) -> Result<(), String> {
-        for (t, kids) in &sim.primaries_of_publisher {
+        for (t, kids) in &sim.publisher_commitments {
             if *t >= from && *t < to && *kids != 1 {
-                return Err(sim.report(Some(0), &format!("{kids} full copies at t={t}")));
+                return Err(
+                    sim.report(Some(0), &format!("{kids} children (full or cell) at t={t}"))
+                );
             }
         }
         let late: Vec<u64> = sim
@@ -1608,6 +1589,79 @@ mod scenarios {
                 if let Err(e) = village_verdict(&sim, 10 * SECOND, 16 * SECOND, 20 * SECOND) {
                     panic!("N = {n}, seed {seed}: {e}");
                 }
+            }
+        }
+    }
+
+    /// Seconds from join (t = 0, everyone) until member `m` first hears the
+    /// stream, and until its stream is whole for good, over `[0, to)`.
+    fn join_costs(sim: &Sim, m: u32, to: u64) -> (f64, f64) {
+        let audio = (0..to / CHUNK_MS)
+            .find(|q| sim.got_any(m, *q))
+            .map_or(f64::INFINITY, |q| (q * CHUNK_MS) as f64 / 1_000.0);
+        let whole = (0..to / CHUNK_MS)
+            .filter(|q| !sim.got_full(m, *q))
+            .max()
+            .map_or(0.0, |q| ((q + 1) * CHUNK_MS) as f64 / 1_000.0);
+        (audio, whole)
+    }
+
+    /// **The join cost table** (lead, 2026-11-11), printed, not asserted
+    /// beyond what the village witness holds: N = 2, 3, 5, 9; a fat
+    /// publisher uplink (10 streams) and the village (1.2 streams: 256
+    /// kbit/s for a 213 kbit/s stream); 8 seeds each; median and worst over
+    /// members × seeds of the seconds to first audio (the sim's chunk is
+    /// audio and video, so "first heard" is first audio) and to whole video
+    /// for good, and the publisher's bytes on the wire per second over
+    /// 10-20 s in stream units. `cargo test ... join_cost_table --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "a report: run with --ignored --nocapture"]
+    fn join_cost_table() {
+        let stream_bytes_per_s = ControllerConfig::interactive().stream_bps as f64 / 8.0;
+        for (name, up) in [("fat", 10.0), ("village", 1.2)] {
+            for n in [2usize, 3, 5, 9] {
+                let (mut audio, mut whole, mut pub_bytes) = (Vec::new(), Vec::new(), Vec::new());
+                for seed in 1..=8 {
+                    let others = vec![NodeSpec::relay(10.0); n - 1];
+                    let publisher = NodeSpec {
+                        uplink_streams: up,
+                        advertised_streams: None,
+                        forwarder: true,
+                        member: true,
+                    };
+                    let mut sim = Sim::new(
+                        seed,
+                        ControllerConfig::interactive(),
+                        publisher,
+                        &others,
+                        Candidates::All,
+                        None,
+                    );
+                    sim.set_datagram_legs();
+                    sim.run_until(31 * SECOND);
+                    for m in 1..n as u32 {
+                        let (a, w) = join_costs(&sim, m, 30 * SECOND);
+                        audio.push(a);
+                        whole.push(w);
+                    }
+                    let sent = sim
+                        .leg_sends
+                        .iter()
+                        .filter(|(t, f, _)| *f == 0 && *t >= 10 * SECOND && *t < 20 * SECOND)
+                        .count() as f64;
+                    pub_bytes.push(sent * sim.full_bytes as f64 / 10.0 / stream_bytes_per_s);
+                }
+                let med = |v: &mut Vec<f64>| {
+                    v.sort_by(f64::total_cmp);
+                    (v[v.len() / 2], v[v.len() - 1])
+                };
+                let (am, aw) = med(&mut audio);
+                let (wm, ww) = med(&mut whole);
+                let (pm, pw) = med(&mut pub_bytes);
+                eprintln!(
+                    "[join-cost] {name:<7} N={n}: audio median {am:.2} s worst {aw:.2} s | whole video median {wm:.2} s worst {ww:.2} s | publisher on the wire 10-20 s: median {pm:.2} worst {pw:.2} streams (chunk-count bound)"
+                );
             }
         }
     }

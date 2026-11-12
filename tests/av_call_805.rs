@@ -60,6 +60,7 @@ use ciris_edge::transport::av_keep::{AvKeep, AvKeepTarget, StreamDekRegistrar};
 use ciris_edge::transport::realtime_av::{
     ChunkLayer, ChunkSeq, ReceiverLayerPolicy, CODEC_AV1_SVC, CODEC_OPAQUE,
 };
+use ciris_edge::transport::realtime_av_alm::controller::wire::CAP_RECV;
 use ciris_edge::transport::reticulum::{
     ReticulumAuth, ReticulumTransport, ReticulumTransportConfig,
 };
@@ -792,6 +793,16 @@ async fn a_three_member_room_call_over_keyed_links() {
 async fn three_member_call(tag: &str) -> bool {
     let (nodes, groups, _tmp) = mesh(tag, 3).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    // v45.1 (lead's R2): CAPS without CAP_RECV, the v45.0.0 start rule. A8
+    // needs B to hear A on two paths (the direct leg withholding every third
+    // chunk, the relay filling it), so A must send B a copy beside the
+    // relay's: the full mesh at join. It tests the reorder window across two
+    // legs and the relay's layer policy, not admission; start-at-one sends
+    // A's one copy to C and B hears A through C alone
+    // (`every_member_hears_every_other_s_audio_at_join` covers that path).
+    for nd in [a, b, c] {
+        nd.transport.set_av_caps_withheld_for_test(CAP_RECV);
+    }
     let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
     let call_a = join(a, &groups[0], tag, CallOptions::default(), none())
         .await
@@ -983,21 +994,27 @@ async fn three_member_call(tag: &str) -> bool {
 #[derive(Default)]
 struct JoinLog {
     bound: std::collections::BTreeMap<String, std::time::Instant>,
+    /// When this member first held a parent for each publisher's stream,
+    /// and which.
+    parent: std::collections::BTreeMap<String, (std::time::Instant, String)>,
     frames: Vec<(std::time::Instant, String, bool)>,
+    /// The most standby cells this member's own stream ever held at once.
+    own_cells: usize,
 }
 
-/// **R3 (lead, 2026-11-11): audio from the first chunk; video waits.** Three
-/// members join one after another, each publishing from its join: audio
-/// (`CODEC_OPAQUE`) every 20 ms and a base-layer video frame every third
-/// tick. Every leg reports (this build's `CAPS`), so each publisher's uplink
-/// starts at one child (`45.1-admission-uplink.md` §2.0) and the others
-/// wait for video on a trial or a relay. Asserted: every member hears every
-/// other's audio within one RTT plus one packet time (20 ms) of joining it,
-/// "joining it" being the instant this member installed that publisher's
-/// stream binding (before it nothing can be opened). Printed: how long each
-/// member waits for each other's video. Mutation: `own_exclude_cell`
-/// ignoring `audio` (v45.1 §2.3 as first decided: nothing past the room)
-/// leaves the third member without audio until a relay offers.
+/// **R3 (lead's ruling, 2026-11-11): audio through the tree; video
+/// waits.** Three members join one after another, each publishing from its
+/// join: audio (`CODEC_OPAQUE`) every 20 ms and a base-layer video frame
+/// every third tick. Every leg reports (this build's `CAPS`), so each
+/// publisher's uplink starts at one child (`45.1-admission-uplink.md` §2.0)
+/// and a waiter hears it through that child's audio-ahead cell. Asserted:
+/// every member hears every other's audio within one RTT plus one packet
+/// time (20 ms) plus one forwarding hop of being admitted for that stream
+/// (the first instant it holds a parent for it); no publisher ever holds
+/// more than one standby cell on its own stream (a trial's: an unmeasured
+/// publisher admits no audio-ahead cell). Printed: per pair, the seconds
+/// from installing the publisher's binding to first audio and to first
+/// video, and the parent it came through.
 #[allow(clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn every_member_hears_every_other_s_audio_at_join() {
@@ -1037,14 +1054,30 @@ async fn every_member_hears_every_other_s_audio_at_join() {
                     .push((std::time::Instant::now(), f.publisher, audio));
             }
         }));
-        // When each publisher's binding is installed here.
+        // When each publisher's binding is installed here, when this member
+        // first holds a parent for its stream, and its own cells.
         let (c, l, st) = (call.clone(), Arc::clone(&log), Arc::clone(&stop));
         tasks.push(tokio::spawn(async move {
+            use ciris_edge::transport::realtime_av_alm::controller::Role;
             while !st.load(Ordering::Relaxed) {
                 let now = std::time::Instant::now();
+                let parents = c.alm_parents();
+                let cells = c
+                    .alm_own_children()
+                    .iter()
+                    .filter(|(_, r)| *r == Role::Standby)
+                    .count();
+                let mut l = l.lock().expect("log");
                 for p in c.bound_publishers_for_test() {
-                    l.lock().expect("log").bound.entry(p).or_insert(now);
+                    l.bound.entry(p).or_insert(now);
                 }
+                for p in parents {
+                    if let (Some(publ), Some(par)) = (p.publisher, p.primary.or(p.standby)) {
+                        l.parent.entry(publ).or_insert((now, par));
+                    }
+                }
+                l.own_cells = l.own_cells.max(cells);
+                drop(l);
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }));
@@ -1100,25 +1133,44 @@ async fn every_member_hears_every_other_s_audio_at_join() {
                     .find(|(_, f, a)| *f == ids[p] && *a == audio)
                     .map(|(t, _, _)| *t)
             };
-            let rtt_ms = calls[r]
-                .leg_link_for_test(&ids[p])
-                .and_then(|link| nodes[r].transport.av_link_stats(&link))
-                .and_then(|st| st.srtt_ms)
-                .unwrap_or(0.0);
+            let rtt = |m: &str| {
+                calls[r]
+                    .leg_link_for_test(m)
+                    .and_then(|link| nodes[r].transport.av_link_stats(&link))
+                    .and_then(|st| st.srtt_ms)
+                    .unwrap_or(0.0)
+            };
+            let rtt_ms = rtt(&ids[p]);
             let since = |t: Option<std::time::Instant>| {
                 t.map(|t| t.saturating_duration_since(joined).as_secs_f64())
             };
             let (audio, video) = (since(first(true)), since(first(false)));
+            let Some((admitted, parent)) = l.parent.get(&ids[p]).cloned() else {
+                late.push(format!("m{r} never held a parent for m{p}"));
+                continue;
+            };
+            let via = ids.iter().position(|i| *i == parent).map_or(9, |i| i);
+            let hop_ms = if via == p { 0.0 } else { rtt(&parent) };
+            let after_admit =
+                first(true).map(|t| t.saturating_duration_since(admitted).as_secs_f64());
             report.push_str(&format!(
-                "m{r} <- m{p}: rtt {rtt_ms:.1} ms, audio {audio:?} s, video {video:?} s\n"
+                "m{r} <- m{p} via m{via}: rtt {rtt_ms:.1} ms, from binding: audio {audio:?} s, video {video:?} s; audio {after_admit:?} s after admission\n"
             ));
-            let bound = (rtt_ms + 20.0) / 1000.0;
-            if audio.is_none_or(|a| a > bound) {
-                late.push(format!("m{r} <- m{p}: audio {audio:?} s > {bound:.3} s"));
+            let bound = (rtt_ms + hop_ms + 20.0) / 1000.0;
+            if after_admit.is_none_or(|a| a > bound) {
+                late.push(format!(
+                    "m{r} <- m{p}: audio {after_admit:?} s after admission > {bound:.3} s"
+                ));
             }
             if video.is_none() {
                 late.push(format!("m{r} <- m{p}: no video in 30 s"));
             }
+        }
+    }
+    for (i, l) in logs.iter().enumerate() {
+        let cells = l.lock().expect("log").own_cells;
+        if cells > 1 {
+            late.push(format!("m{i} held {cells} standby cells on its own stream"));
         }
     }
     eprintln!("[R3] video waits after join:\n{report}");
@@ -1309,15 +1361,21 @@ async fn a_member_cannot_forge_another_members_stream_through_a_relay() {
     for call in [&call_a, &call_b, &call_c] {
         wait_bound(call, 2).await;
     }
-    // ALM stage 2: C relays A's stream to B once B took it as standby (C3).
+    // ALM stage 2: C relays A's stream to B once B took it from C (C3).
+    // v45.1 (admission-uplink §2.0, lead's R2): A's reporting uplink starts
+    // at one copy, which the forwarder C takes, so B's parent for A's stream
+    // is C as primary; under v45.0.0's full mesh it was C as standby. The
+    // witness needs only that C relays A to B.
+    let c_id = c.key.key_id.as_str();
     assert!(
         wait_until(Duration::from_mins(1), || async {
             call_b.alm_parents().iter().any(|p| {
-                p.stream == call_a.stream() && p.standby.as_deref() == Some(c.key.key_id.as_str())
+                p.stream == call_a.stream()
+                    && (p.standby.as_deref() == Some(c_id) || p.primary.as_deref() == Some(c_id))
             })
         })
         .await,
-        "B takes C as standby for A's stream: {:?}",
+        "B takes A's stream from C: {:?}",
         call_b.alm_parents()
     );
     let mut frames_a = call_a.frames().expect("A's frames");
