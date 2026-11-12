@@ -1688,7 +1688,18 @@ mod leviculum_link {
         /// never retried: an interface with no room sheds it
         /// (`DropReason::DatagramShed`, `av_datagram_shed`) and the receiver
         /// sees the sequence gap.
-        pub(crate) fn send_datagram(&self, bytes: &[u8]) -> Result<(), AvDispatcherError> {
+        fn send_datagram(&self, bytes: &[u8]) -> Result<(), AvDispatcherError> {
+            self.send_datagram_as(bytes, true)
+        }
+
+        /// v45.1 (RECV) — one control frame as a datagram on this link,
+        /// counted as nothing here (not media: `av_sent`/`av_sent_datagram`
+        /// count media frames only; the caller counts what it sent).
+        pub(crate) fn send_report_datagram(&self, bytes: &[u8]) -> Result<(), AvDispatcherError> {
+            self.send_datagram_as(bytes, false)
+        }
+
+        fn send_datagram_as(&self, bytes: &[u8], media: bool) -> Result<(), AvDispatcherError> {
             use leviculum_core::SendError;
             use leviculum_std::error::Error as LevError;
 
@@ -1728,8 +1739,10 @@ mod leviculum_link {
                 .try_send_unordered(&sealed)
             {
                 Ok(_sequence) => {
-                    self.count(crate::observability::AV_SENT);
-                    self.count(crate::observability::AV_SENT_DATAGRAM);
+                    if media {
+                        self.count(crate::observability::AV_SENT);
+                        self.count(crate::observability::AV_SENT_DATAGRAM);
+                    }
                     if let Some(stamps) = self.outbound_liveness.as_deref() {
                         crate::transport::reticulum::note_outbound_use(stamps, self.link_id);
                     }

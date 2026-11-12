@@ -658,3 +658,43 @@ fn another_streams_view_change_hides_no_loss() {
         [((CODEC_AV1_SVC, (0, 0, 0)), 1)].into_iter().collect()
     );
 }
+
+/// v45.1 (frame-auth §5.4) — a manifest frame's fragments sit past its
+/// continuations: head at s, continuations at s+1, s+2, fragments 1 and 2
+/// at s+3, s+4. With the continuation slots passed (in either order, before
+/// the fragments behind them are released) the frame is whole; without, it
+/// is torn.
+#[test]
+fn fragments_past_passed_continuations_are_one_frame() {
+    let a = frame_bytes(2_500, 7);
+    let parts = fragments(&a, 1_000, 1, 0, L0);
+    assert_eq!(parts.len(), 3);
+    let shifted: Vec<ReceivedFrame> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut c = c.clone();
+            if i > 0 {
+                c.chunk_seq = ChunkSeq(c.chunk_seq.0 + 2);
+            }
+            c
+        })
+        .collect();
+    // The window releases a fragment only after the slots before it, and a
+    // continuation's slot is passed on arrival: the passes come first.
+    let mut r = Reassembler::default();
+    assert!(r.push(shifted[0].clone()).frame.is_none());
+    r.pass(2);
+    r.pass(1);
+    assert!(r.push(shifted[1].clone()).frame.is_none());
+    let out = r.push(shifted[2].clone());
+    assert!(out.refused.is_empty(), "{:?}", out.refused);
+    assert!(out.frame.is_some_and(|f| f.bytes == a), "whole");
+
+    let mut torn = Reassembler::default();
+    let refused: Vec<FrameRefusal> = shifted
+        .into_iter()
+        .flat_map(|c| torn.push(c).refused)
+        .collect();
+    assert!(!refused.is_empty(), "no pass: torn");
+}

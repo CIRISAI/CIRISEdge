@@ -132,11 +132,23 @@ const CHUNK_SIG_DOMAIN: &[u8] = b"ciris-edge:av-chunk-sig:v2";
 const BINDING_DOMAIN: &[u8] = b"ciris-edge:av-stream-key:v1";
 /// The domain tag of a v2 binding's hybrid signature (it names the codec).
 const BINDING_DOMAIN_V2: &[u8] = b"ciris-edge:av-stream-key:v2";
+/// v45.1 (`45.1-frame-auth.md` §5.1) — the v3 binding's own label: a v3
+/// body can never verify as a v2 one.
+const BINDING_DOMAIN_V3: &[u8] = b"ciris-edge:av-stream-key:v3";
 
 /// The v1 binding's encoding version (no codec).
 const BINDING_VERSION: u8 = 1;
 /// The v2 binding's encoding version: v1's fields, then a signed codec token.
 pub const BINDING_VERSION_V2: u8 = 2;
+/// v45.1 — the v3 binding: v2's members, then `auth` and `upgrade`.
+pub const BINDING_VERSION_V3: u8 = 3;
+/// v45.1 — v3 `auth`: one signature per chunk.
+pub const AUTH_PER_CHUNK: u8 = 0;
+/// v45.1 — v3 `auth`: one signed manifest per frame.
+pub const AUTH_MANIFEST: u8 = 1;
+/// v45.1 — v3 framing: audio carries `audio_seq` and silence flags
+/// (`45.1-audio-wire.md` §4.2). Only in a v3 binding.
+pub const FRAMING_AUDIO_MARKED: u8 = 2;
 
 /// A registered codec token a v2 binding names (the token table is a CC
 /// reading (rc17) of 5.3.3.2.1–.3, pending text). The chunk header's
@@ -580,11 +592,30 @@ pub enum AvAuthRefusal {
     ChunkClassUndecodable,
     /// A chunk whose `chunk_seq` is past its stream's signed `final_seq`.
     ChunkPastEnd,
+    /// v45.1 — a second v3 binding for one `(stream, epoch)` with other
+    /// bytes, or an upgrade whose `prev_key` is not the key held or whose
+    /// `first_seq` is at or below a chunk already verified under it.
+    BindingUpgradeConflict,
+    /// v45.1 — a video chunk in a manifest epoch whose kind byte is not a
+    /// manifest kind.
+    ChunkModeMismatch,
+    /// v45.1 — a head or single that does not parse or whose signature
+    /// fails.
+    ChunkManifestInvalid,
+    /// v45.1 — a covered fragment or continuation in a fully installed
+    /// frame's range whose commitment is not in the set.
+    ChunkCommitmentMismatch,
+    /// v45.1 — a covered fragment or continuation whose manifest never
+    /// verified.
+    ChunkManifestMissing,
+    /// v45.1 — a verified head whose bytes differ from the head installed
+    /// at its `chunk_seq`.
+    ChunkManifestConflict,
 }
 
 impl AvAuthRefusal {
     /// Every token, in declaration order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 21] = [
         Self::BindingPartMalformed,
         Self::BindingMalformed,
         Self::BindingOtherRoom,
@@ -600,6 +631,12 @@ impl AvAuthRefusal {
         Self::ChunkClassUnlisted,
         Self::ChunkClassUndecodable,
         Self::ChunkPastEnd,
+        Self::BindingUpgradeConflict,
+        Self::ChunkModeMismatch,
+        Self::ChunkManifestInvalid,
+        Self::ChunkCommitmentMismatch,
+        Self::ChunkManifestMissing,
+        Self::ChunkManifestConflict,
     ];
 
     /// The token's stable spelling.
@@ -621,6 +658,12 @@ impl AvAuthRefusal {
             Self::ChunkClassUnlisted => "av_chunk_class_unlisted",
             Self::ChunkClassUndecodable => "av_chunk_class_undecodable",
             Self::ChunkPastEnd => "av_chunk_past_end",
+            Self::BindingUpgradeConflict => "av_binding_upgrade_conflict",
+            Self::ChunkModeMismatch => "av_chunk_mode_mismatch",
+            Self::ChunkManifestInvalid => "av_chunk_manifest_invalid",
+            Self::ChunkCommitmentMismatch => "av_chunk_commitment_mismatch",
+            Self::ChunkManifestMissing => "av_chunk_manifest_missing",
+            Self::ChunkManifestConflict => "av_chunk_manifest_conflict",
         }
     }
 }
@@ -703,6 +746,19 @@ impl ChunkSigner {
     #[must_use]
     pub fn public(&self) -> [u8; 32] {
         self.public
+    }
+
+    /// v45.1 — sign a frame manifest's bytes (`45.1-frame-auth.md` §5.4).
+    ///
+    /// # Errors
+    /// [`ChunkKeyError::Crypto`] when signing fails.
+    pub fn sign_manifest(&self, msg: &[u8]) -> Result<[u8; 64], ChunkKeyError> {
+        let sig = self
+            .key
+            .sign(msg)
+            .map_err(|e| ChunkKeyError::Crypto(e.to_string()))?;
+        <[u8; 64]>::try_from(sig.as_slice())
+            .map_err(|_| ChunkKeyError::Crypto("signature length".into()))
     }
 
     /// The epoch this key signs.
@@ -797,6 +853,22 @@ pub struct StreamKeyBinding {
     /// 0 included, is stated). Set by [`Self::sign_v2`] with members and by
     /// parsing a v2 encoding.
     pub explicit_v2: bool,
+    /// v45.1 — `Some` makes this a v3 binding (signed under the v3 label):
+    /// the source-auth mode and, for an in-epoch upgrade, where it starts.
+    pub v3: Option<V3Members>,
+}
+
+/// v45.1 (`45.1-frame-auth.md` §5.1) — what a v3 binding adds to v2's
+/// members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V3Members {
+    /// [`AUTH_PER_CHUNK`] or [`AUTH_MANIFEST`].
+    pub auth: u8,
+    /// An in-epoch upgrade (`upgrade = 1`): chunks below `first_seq` verify
+    /// under `prev_key` per chunk with the v1/v2 framing, chunks from it
+    /// under this binding's key, mode and framing. `None`: the binding
+    /// describes the whole epoch.
+    pub upgrade: Option<(u64, [u8; 32])>,
 }
 
 /// Why a binding was refused.
@@ -826,6 +898,9 @@ pub enum BindingError {
     /// end is final.
     #[error("the stream ended (a signed end was verified); a return is a new stream")]
     StreamEnded,
+    /// v45.1 — see [`AvAuthRefusal::BindingUpgradeConflict`].
+    #[error("a v3 binding conflicts with the one held for its epoch: {0}")]
+    UpgradeConflict(&'static str),
     #[error("the stream is bound to codecs {held}, not {got}")]
     CodecChanged {
         /// The codec map the stream is bound to.
@@ -848,6 +923,7 @@ impl BindingError {
             Self::Stale(_) => AvAuthRefusal::BindingStaleEpoch,
             Self::CodecChanged { .. } => AvAuthRefusal::BindingCodecChanged,
             Self::StreamEnded => AvAuthRefusal::BindingStreamEnded,
+            Self::UpgradeConflict(_) => AvAuthRefusal::BindingUpgradeConflict,
         }
     }
 }
@@ -921,7 +997,7 @@ impl StreamKeyBinding {
         out.extend_from_slice(&self.stream.0);
         out.extend_from_slice(&self.epoch.0.to_be_bytes());
         out.extend_from_slice(&self.chunk_key);
-        if self.version() == BINDING_VERSION_V2 {
+        if self.version() >= BINDING_VERSION_V2 {
             match &self.codecs {
                 Some(codecs) => codecs.encode(&mut out),
                 // An end statement (or a replacement) of a stream that
@@ -942,13 +1018,26 @@ impl StreamKeyBinding {
             out.push(self.kind);
             out.push(self.framing);
         }
+        if let Some(v3) = self.v3 {
+            out.push(v3.auth);
+            match v3.upgrade {
+                Some((first_seq, prev_key)) => {
+                    out.push(1);
+                    out.extend_from_slice(&first_seq.to_be_bytes());
+                    out.extend_from_slice(&prev_key);
+                }
+                None => out.push(0),
+            }
+        }
         out
     }
 
     /// The encoding version: 2 when the binding names a codec, else 1.
     #[must_use]
     pub const fn version(&self) -> u8 {
-        if self.explicit_v2
+        if self.v3.is_some() {
+            BINDING_VERSION_V3
+        } else if self.explicit_v2
             || self.codecs.is_some()
             || self.replaces.is_some()
             || self.end.is_some()
@@ -971,10 +1060,10 @@ impl StreamKeyBinding {
     /// the unsigned body.
     #[must_use]
     pub fn signed_bytes(&self) -> Vec<u8> {
-        let mut out = if self.version() == BINDING_VERSION_V2 {
-            BINDING_DOMAIN_V2.to_vec()
-        } else {
-            BINDING_DOMAIN.to_vec()
+        let mut out = match self.version() {
+            BINDING_VERSION_V3 => BINDING_DOMAIN_V3.to_vec(),
+            BINDING_VERSION_V2 => BINDING_DOMAIN_V2.to_vec(),
+            _ => BINDING_DOMAIN.to_vec(),
         };
         out.extend_from_slice(&self.unsigned_body());
         out
@@ -1045,6 +1134,7 @@ impl StreamKeyBinding {
             kind,
             framing,
             explicit_v2,
+            v3: None,
         };
         let (ed_b64, pq_b64) =
             crate::identity::sign_bound_hybrid(signer, &b.signed_bytes(), "stream key binding")
@@ -1080,7 +1170,7 @@ impl StreamKeyBinding {
         }
         let mut r = Reader(b);
         let version = r.array::<1>()?[0];
-        if version != BINDING_VERSION && version != BINDING_VERSION_V2 {
+        if !(BINDING_VERSION..=BINDING_VERSION_V3).contains(&version) {
             return Err(BindingError::Malformed("version"));
         }
         let room = r.string()?;
@@ -1089,7 +1179,7 @@ impl StreamKeyBinding {
         let stream = StreamId(r.array::<32>()?);
         let epoch = Epoch(u64::from_be_bytes(r.array::<8>()?));
         let chunk_key = r.array::<32>()?;
-        let (codecs, replaces, end, final_seq, kind, framing) = if version == BINDING_VERSION_V2 {
+        let (codecs, replaces, end, final_seq, kind, framing) = if version >= BINDING_VERSION_V2 {
             let codecs = CodecMap::decode(&mut r)?;
             let replaces = match r.array::<1>()?[0] {
                 0 => None,
@@ -1105,7 +1195,12 @@ impl StreamKeyBinding {
             // framing: the chunk layout, so only a known one.
             let kind = r.array::<1>()?[0];
             let framing = r.array::<1>()?[0];
-            if framing > FRAMING_FRAGMENTS {
+            let max_framing = if version == BINDING_VERSION_V3 {
+                FRAMING_AUDIO_MARKED
+            } else {
+                FRAMING_FRAGMENTS
+            };
+            if framing > max_framing {
                 return Err(BindingError::Malformed("framing"));
             }
             // v45 — a v2 binding always states its kind and framing, so one
@@ -1115,6 +1210,27 @@ impl StreamKeyBinding {
             (codecs, replaces, end, final_seq, kind, framing)
         } else {
             (None, None, None, None, STREAM_KIND_MEDIA, FRAMING_NONE)
+        };
+        let v3 = if version == BINDING_VERSION_V3 {
+            let auth = r.array::<1>()?[0];
+            if auth > AUTH_MANIFEST {
+                return Err(BindingError::Malformed("auth"));
+            }
+            let upgrade = match r.array::<1>()?[0] {
+                0 => None,
+                1 => {
+                    let first_seq = u64::from_be_bytes(r.array::<8>()?);
+                    let prev_key = r.array::<32>()?;
+                    if prev_key == chunk_key {
+                        return Err(BindingError::Malformed("upgrade to the same key"));
+                    }
+                    Some((first_seq, prev_key))
+                }
+                _ => return Err(BindingError::Malformed("upgrade")),
+            };
+            Some(V3Members { auth, upgrade })
+        } else {
+            None
         };
         let n = r.len16()?;
         let sig_ed25519 = r.take(n)?.to_vec();
@@ -1142,7 +1258,8 @@ impl StreamKeyBinding {
             final_seq,
             kind,
             framing,
-            explicit_v2: version == BINDING_VERSION_V2,
+            explicit_v2: version >= BINDING_VERSION_V2,
+            v3,
         })
     }
 
@@ -1405,6 +1522,26 @@ pub struct Bound {
     /// v45 — the epoch's framing, from its v2 binding ([`FRAMING_NONE`]
     /// while only a v1 one came).
     pub framing: u8,
+    /// v45.1 — the epoch's v3 binding, once one came: at most one per
+    /// `(stream, epoch)`, and after it a v1 or v2 encoding changes nothing.
+    pub wire_v3: Option<Arc<Vec<u8>>>,
+    /// v45.1 — the source-auth mode of chunks under [`Self::key`]
+    /// ([`AUTH_PER_CHUNK`] until a v3 binding says otherwise).
+    pub auth: u8,
+    /// v45.1 — an in-epoch upgrade: chunks below `first_seq` verify under
+    /// `prev_key` per chunk, with `prev_framing`.
+    pub upgrade: Option<Upgrade>,
+}
+
+/// v45.1 — where an in-epoch upgrade splits its epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Upgrade {
+    /// The first `chunk_seq` under the new key.
+    pub first_seq: u64,
+    /// The epoch's earlier key, for chunks below it.
+    pub prev_key: [u8; 32],
+    /// The earlier binding's framing, for chunks below it.
+    pub prev_framing: u8,
 }
 
 /// Why a chunk was refused.
@@ -1429,6 +1566,30 @@ pub enum ChunkAuthError {
     /// The chunk's `chunk_seq` is past its stream's signed `final_seq`.
     #[error("the chunk is past its stream's signed end")]
     PastEnd,
+    /// v45.1 — a video chunk of a manifest epoch not in manifest form (and,
+    /// until the manifest receive path is wired, any video chunk there).
+    #[error("the chunk's form is not its epoch's source-auth mode")]
+    ModeMismatch,
+    /// v45.1 — see [`AvAuthRefusal::ChunkManifestInvalid`].
+    #[error("the frame manifest does not parse or verify")]
+    ManifestInvalid,
+    /// v45.1 — see [`AvAuthRefusal::ChunkCommitmentMismatch`].
+    #[error("the chunk is not in its frame's signed set")]
+    CommitmentMismatch,
+    /// v45.1 — see [`AvAuthRefusal::ChunkManifestMissing`].
+    #[error("the chunk's frame manifest never verified here")]
+    ManifestMissing,
+    /// v45.1 — see [`AvAuthRefusal::ChunkManifestConflict`].
+    #[error("a second, different, signed head at one chunk_seq")]
+    ManifestConflict,
+    /// v45.1 — a verified continuation: installed, forwarded, never handed
+    /// out (the window passes its slot). Not a refusal.
+    #[error("a verified continuation (not handed out)")]
+    Continuation,
+    /// v45.1 — a verified stripped head: signed evidence of a frame's range,
+    /// never installed, handed out or forwarded here. Not a refusal.
+    #[error("a verified stripped head (not handed out)")]
+    StrippedHead,
 }
 
 impl ChunkAuthError {
@@ -1442,13 +1603,35 @@ impl ChunkAuthError {
             Self::ClassUnlisted => AvAuthRefusal::ChunkClassUnlisted,
             Self::ClassUndecodable => AvAuthRefusal::ChunkClassUndecodable,
             Self::PastEnd => AvAuthRefusal::ChunkPastEnd,
+            Self::ModeMismatch => AvAuthRefusal::ChunkModeMismatch,
+            Self::ManifestInvalid => AvAuthRefusal::ChunkManifestInvalid,
+            Self::CommitmentMismatch => AvAuthRefusal::ChunkCommitmentMismatch,
+            Self::ManifestMissing | Self::Continuation | Self::StrippedHead => {
+                AvAuthRefusal::ChunkManifestMissing
+            }
+            Self::ManifestConflict => AvAuthRefusal::ChunkManifestConflict,
         }
+    }
+
+    /// v45.1 — a verified manifest-mode chunk that is not handed out (a
+    /// continuation or a stripped head): not a refusal.
+    #[must_use]
+    pub const fn is_benign(self) -> bool {
+        matches!(self, Self::Continuation | Self::StrippedHead)
     }
 
     /// Missing or invalid trailer: not the publisher's chunk.
     #[must_use]
     pub const fn is_forged(self) -> bool {
-        matches!(self, Self::TrailerMissing | Self::TrailerInvalid)
+        matches!(
+            self,
+            Self::TrailerMissing
+                | Self::TrailerInvalid
+                | Self::ModeMismatch
+                | Self::ManifestInvalid
+                | Self::CommitmentMismatch
+                | Self::ManifestConflict
+        )
     }
 }
 
@@ -1525,6 +1708,8 @@ pub struct ChunkAuth {
     undecodable: AtomicU64,
     past_end: AtomicU64,
     truncated: AtomicU64,
+    /// v45.1 — each manifest epoch's installed frames.
+    frames: StdMutex<HashMap<(StreamId, u64), crate::transport::av_manifest::Frames>>,
 }
 
 impl ChunkAuth {
@@ -1542,6 +1727,7 @@ impl ChunkAuth {
             undecodable: AtomicU64::new(0),
             past_end: AtomicU64::new(0),
             truncated: AtomicU64::new(0),
+            frames: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -1667,6 +1853,57 @@ impl ChunkAuth {
             }
         }
         let publisher: Arc<str> = Arc::from(binding.publisher.as_str());
+        // v45.1 — at most one v3 binding per (stream, epoch); after it, a v1
+        // or v2 encoding changes nothing (frame-auth §5.1, §9 rule 3).
+        if let Some(b) = held.bound.get(&(stream, epoch)) {
+            if let Some(v3) = &b.wire_v3 {
+                if binding.v3.is_some() && **v3 != *wire {
+                    return Err(BindingError::UpgradeConflict("a second v3 binding"));
+                }
+                return Ok(());
+            }
+        }
+        if let Some(m) = binding.v3 {
+            let prev = held.bound.get(&(stream, epoch)).cloned();
+            let upgrade = match m.upgrade {
+                None => None,
+                Some((first_seq, prev_key)) => {
+                    if prev.as_ref().is_some_and(|b| b.key != prev_key) {
+                        return Err(BindingError::UpgradeConflict(
+                            "prev_key is not the key held",
+                        ));
+                    }
+                    if held
+                        .highest
+                        .get(&(stream, epoch))
+                        .is_some_and(|h| first_seq <= *h)
+                    {
+                        return Err(BindingError::UpgradeConflict(
+                            "first_seq at or below a chunk verified under prev_key",
+                        ));
+                    }
+                    Some(Upgrade {
+                        first_seq,
+                        prev_key,
+                        prev_framing: prev.as_ref().map_or(FRAMING_NONE, |b| b.framing),
+                    })
+                }
+            };
+            held.bound.insert(
+                (stream, epoch),
+                Bound {
+                    publisher: Arc::clone(&publisher),
+                    key: binding.chunk_key,
+                    wire: prev.as_ref().and_then(|b| b.wire.clone()),
+                    wire_v2: prev.as_ref().and_then(|b| b.wire_v2.clone()),
+                    framing: binding.framing,
+                    wire_v3: Some(wire),
+                    auth: m.auth,
+                    upgrade,
+                },
+            );
+            return Ok(());
+        }
         let v2 = binding.version() == BINDING_VERSION_V2;
         // The v1 and v2 encodings of one (stream, epoch) bind the same key:
         // keep both, to forward each to the peers that take it.
@@ -1688,6 +1925,9 @@ impl ChunkAuth {
                 wire: wire_v1,
                 wire_v2,
                 framing,
+                wire_v3: None,
+                auth: AUTH_PER_CHUNK,
+                upgrade: None,
             },
         );
         // The two newest epochs of the stream.
@@ -1879,23 +2119,40 @@ impl ChunkAuth {
             self.unbound.fetch_add(1, Ordering::Relaxed);
             return Err(ChunkAuthError::Unbound);
         };
-        let ct = inner.inner_ciphertext();
-        let Some(split) = ct.len().checked_sub(CHUNK_TRAILER_LEN) else {
-            self.forged.fetch_add(1, Ordering::Relaxed);
-            return Err(ChunkAuthError::TrailerMissing);
+        // v45.1 — an upgraded epoch: below its first_seq, the earlier key
+        // per chunk; from it, the v3 binding's key and mode.
+        let seq = inner.chunk_seq().0;
+        let (key, auth) = match bound.upgrade {
+            Some(u) if seq < u.first_seq => (u.prev_key, AUTH_PER_CHUNK),
+            _ => (bound.key, bound.auth),
         };
-        let (aead, trailer) = ct.split_at(split);
-        let (ts, sig) = trailer.split_at(CHUNK_SOURCE_TS_LEN);
-        let mut tsb = [0u8; CHUNK_SOURCE_TS_LEN];
-        tsb.copy_from_slice(ts);
-        let source_ms = u64::from_be_bytes(tsb);
-        let ok = Ed25519Verifier::new()
-            .verify_strict(&bound.key, &chunk_sig_message(inner, aead, source_ms), sig)
-            .unwrap_or(false);
-        if !ok {
-            self.forged.fetch_add(1, Ordering::Relaxed);
-            return Err(ChunkAuthError::TrailerInvalid);
-        }
+        // Audio carries the per-chunk trailer in every mode. Video in a
+        // manifest epoch takes the manifest path, not wired yet: refused, so
+        // nothing unverified passes.
+        let (aead, source_ms) = if auth == AUTH_MANIFEST
+            && inner.codec_id() != crate::transport::realtime_av::CODEC_OPAQUE
+        {
+            self.check_manifest(inner, &key)?
+        } else {
+            let ct = inner.inner_ciphertext();
+            let Some(split) = ct.len().checked_sub(CHUNK_TRAILER_LEN) else {
+                self.forged.fetch_add(1, Ordering::Relaxed);
+                return Err(ChunkAuthError::TrailerMissing);
+            };
+            let (aead, trailer) = ct.split_at(split);
+            let (ts, sig) = trailer.split_at(CHUNK_SOURCE_TS_LEN);
+            let mut tsb = [0u8; CHUNK_SOURCE_TS_LEN];
+            tsb.copy_from_slice(ts);
+            let source_ms = u64::from_be_bytes(tsb);
+            let ok = Ed25519Verifier::new()
+                .verify_strict(&key, &chunk_sig_message(inner, aead, source_ms), sig)
+                .unwrap_or(false);
+            if !ok {
+                self.forged.fetch_add(1, Ordering::Relaxed);
+                return Err(ChunkAuthError::TrailerInvalid);
+            }
+            (aead.to_vec(), source_ms)
+        };
         {
             let mut held = self.held();
             let stream = inner.stream_id();
@@ -1930,14 +2187,311 @@ impl ChunkAuth {
             *h = (*h).max(seq);
         }
         self.verified.fetch_add(1, Ordering::Relaxed);
-        Ok((
-            bound.publisher,
-            with_ciphertext(inner, aead.to_vec()),
-            source_ms,
-        ))
+        Ok((bound.publisher, with_ciphertext(inner, aead), source_ms))
     }
+}
+
+impl ChunkAuth {
+    /// v45.1 (`45.1-frame-auth.md` §6.1) — a video chunk of a manifest
+    /// epoch, checked under `key`. A single or head verifies its signature
+    /// (over `F0`, computed here) and installs its frame; a covered fragment
+    /// or continuation verifies with one hash against the installed set.
+    /// Nothing is handed out, forwarded or deduped before it checks. A chunk
+    /// whose frame is not installed yet is refused as missing: the hold
+    /// (§6.2) is not wired, so a fragment that overtakes its head is lost,
+    /// never accepted.
+    fn check_manifest(
+        &self,
+        inner: &InnerSealed,
+        key: &[u8; 32],
+    ) -> Result<(Vec<u8>, u64), ChunkAuthError> {
+        use crate::transport::av_manifest as m;
+        let unit = inner.inner_ciphertext();
+        let refuse = |e: ChunkAuthError| {
+            if e.is_forged() {
+                self.forged.fetch_add(1, Ordering::Relaxed);
+            } else if !e.is_benign() {
+                self.unbound.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e)
+        };
+        let (aead_len, trailer) = match m::parse(unit) {
+            Ok(p) => p,
+            Err(m::ManifestRefusal::ModeMismatch) => {
+                return refuse(ChunkAuthError::ModeMismatch);
+            }
+            Err(_) => return refuse(ChunkAuthError::ManifestInvalid),
+        };
+        let hdr = header52(inner);
+        let aead = &unit[..aead_len];
+        let stream = inner.stream_id();
+        let epoch = inner.epoch().0;
+        let seq = inner.chunk_seq().0;
+        let verdict = {
+            let mut frames = self
+                .frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if frames.len() >= 64 && !frames.contains_key(&(stream, epoch)) {
+                frames.clear();
+            }
+            let fr = frames.entry((stream, epoch)).or_default();
+            match trailer {
+                m::Trailer::Single {
+                    source_ms,
+                    frame_seq,
+                    flags,
+                    sig,
+                } => {
+                    let f0 = m::frag_commit(&hdr, aead);
+                    let man = m::single_manifest(source_ms, frame_seq, flags);
+                    if m::verify(key, &m::manifest_msg(&hdr, &man, &f0), &sig) {
+                        Ok(source_ms)
+                    } else {
+                        Err(ChunkAuthError::ManifestInvalid)
+                    }
+                }
+                m::Trailer::Head { manifest, sig } => {
+                    let f0 = m::frag_commit(&hdr, aead);
+                    if m::verify(key, &m::manifest_msg(&hdr, &manifest, &f0), &sig) {
+                        let commits: Vec<m::Commit> = manifest
+                            .conts
+                            .iter()
+                            .chain(&manifest.frags)
+                            .copied()
+                            .collect();
+                        match fr.install_head(0, seq, &manifest, unit, commits) {
+                            Ok(_) => Ok(manifest.source_ms),
+                            Err(_) => Err(ChunkAuthError::ManifestConflict),
+                        }
+                    } else {
+                        Err(ChunkAuthError::ManifestInvalid)
+                    }
+                }
+                m::Trailer::Cont { conts, frags } => {
+                    let c = m::cont_commit(&hdr, unit);
+                    match fr.fit(seq, &c) {
+                        m::Fit::Verified => {
+                            fr.install_cont(seq, &c, conts.into_iter().chain(frags));
+                            self.verified.fetch_add(1, Ordering::Relaxed);
+                            Err(ChunkAuthError::Continuation)
+                        }
+                        m::Fit::Mismatch => Err(ChunkAuthError::CommitmentMismatch),
+                        m::Fit::Gone | m::Fit::Hold => Err(ChunkAuthError::ManifestMissing),
+                    }
+                }
+                m::Trailer::Covered => {
+                    let f = m::frag_commit(&hdr, aead);
+                    match fr.fit(seq, &f) {
+                        // A covered fragment carries no clock of its own: the
+                        // frame's is the head's.
+                        m::Fit::Verified => Ok(0),
+                        m::Fit::Mismatch => Err(ChunkAuthError::CommitmentMismatch),
+                        m::Fit::Gone | m::Fit::Hold => Err(ChunkAuthError::ManifestMissing),
+                    }
+                }
+                m::Trailer::Stripped { f0, manifest, sig } => {
+                    if m::verify(key, &m::manifest_msg(&hdr, &manifest, &f0), &sig) {
+                        Err(ChunkAuthError::StrippedHead)
+                    } else {
+                        Err(ChunkAuthError::ManifestInvalid)
+                    }
+                }
+            }
+        };
+        match verdict {
+            Ok(source_ms) => Ok((aead.to_vec(), source_ms)),
+            Err(e) => refuse(e),
+        }
+    }
+}
+
+/// v45.1 — a chunk's clear header as on the wire (`45.1-frame-auth.md` §5).
+#[must_use]
+pub fn header52(inner: &InnerSealed) -> crate::transport::av_manifest::Header52 {
+    let mut h = [0u8; 52];
+    h[..32].copy_from_slice(&inner.stream_id().0);
+    h[32..40].copy_from_slice(&inner.epoch().0.to_be_bytes());
+    h[40..48].copy_from_slice(&inner.chunk_seq().0.to_be_bytes());
+    let l = inner.layer();
+    h[48] = inner.codec_id();
+    h[49] = l.spatial;
+    h[50] = l.temporal;
+    h[51] = l.quality;
+    h
 }
 
 #[cfg(test)]
 #[path = "av_chunk_auth/tests.rs"]
 mod tests;
+
+/// v45.1 (`45.1-frame-auth.md` §5.5) — what one frame comes to in a manifest
+/// epoch: the chunks in `chunk_seq` order (the head, its continuations, the
+/// covered fragments), each with its trailer.
+pub type ManifestFrame = Vec<InnerSealed>;
+
+/// v45.1 — cut and seal one frame in manifest mode. `budget` is the leg's
+/// per-chunk plaintext budget in per-chunk terms (the v2 trailer's 72 bytes
+/// already off), so a covered fragment carries 71 more bytes of frame and
+/// the head carries the commitments. `seal_next` seals one plaintext at the
+/// stream's next `chunk_seq` (the publisher's, under its lock, so the frame's
+/// chunks are consecutive). A frame that fits one chunk is a single.
+///
+/// # Errors
+/// `None` when the frame is over [`crate::transport::av_call::frame::MAX_FRAME_BYTES`]
+/// or needs more than `MAX_FRAME_FRAGMENTS` chunks; a sealing or signing
+/// failure as its own error.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn seal_manifest_frame<E>(
+    signer: &ChunkSigner,
+    mut seal_next: impl FnMut(&[u8]) -> Result<InnerSealed, E>,
+    frame: &[u8],
+    budget: usize,
+    frame_seq: u32,
+    flags: u8,
+    source_ms: u64,
+) -> Result<Option<ManifestFrame>, ManifestSealError<E>> {
+    use crate::transport::av_call::frame::{
+        marker, FRAGMENT_MARKER_LEN, MAX_FRAME_BYTES, MAX_FRAME_FRAGMENTS,
+    };
+    use crate::transport::av_manifest as m;
+    if frame.len() > MAX_FRAME_BYTES {
+        return Ok(None);
+    }
+    // The room each chunk has for its inner AEAD and its trailer.
+    let space = budget + m::TAG_LEN + CHUNK_TRAILER_LEN;
+    let single_room = space.saturating_sub(m::TAG_LEN + m::SINGLE_FIXED + FRAGMENT_MARKER_LEN);
+    let covered_room = space.saturating_sub(m::TAG_LEN + 1 + FRAGMENT_MARKER_LEN);
+    let cont_cap = space.saturating_sub(m::TAG_LEN + m::CONT_FIXED) / 16;
+    let head_fixed = m::TAG_LEN + m::HEAD_FIXED + FRAGMENT_MARKER_LEN;
+    let head_cap = space.saturating_sub(head_fixed) / 16;
+    let finish = |inner: &InnerSealed, ct: Vec<u8>| {
+        crate::transport::realtime_av::inner_sealed_from_parts(
+            inner.stream_id(),
+            inner.epoch(),
+            inner.chunk_seq(),
+            inner.codec_id(),
+            inner.layer(),
+            ct,
+        )
+    };
+    if frame.len() <= single_room {
+        let mut p = marker(0, 1, frame_seq).to_vec();
+        p.extend_from_slice(frame);
+        let inner = seal_next(&p).map_err(ManifestSealError::Seal)?;
+        let hdr = header52(&inner);
+        let aead = inner.inner_ciphertext().to_vec();
+        let f0 = m::frag_commit(&hdr, &aead);
+        let man = m::single_manifest(source_ms, frame_seq, flags);
+        let sig = signer
+            .sign_manifest(&m::manifest_msg(&hdr, &man, &f0))
+            .map_err(ManifestSealError::Sign)?;
+        let mut ct = aead;
+        ct.extend_from_slice(&m::encode(&m::Trailer::Single {
+            source_ms,
+            frame_seq,
+            flags,
+            sig,
+        }));
+        return Ok(Some(vec![finish(&inner, ct)]));
+    }
+    // The fewest fragments whose head and covered rooms hold the frame.
+    let mut plan = None;
+    for n in 2..=MAX_FRAME_FRAGMENTS {
+        let Some(lay) = m::layout(n, head_cap, cont_cap) else {
+            return Ok(None);
+        };
+        let x = lay[0].0.len() + lay[0].1.len();
+        let head_room = space.saturating_sub(head_fixed + 16 * x);
+        if lay.len() + n > MAX_FRAME_FRAGMENTS {
+            return Ok(None);
+        }
+        if head_room + (n - 1) * covered_room >= frame.len() {
+            plan = Some((n, lay, head_room));
+            break;
+        }
+    }
+    let Some((n, lay, head_room)) = plan else {
+        return Ok(None);
+    };
+    let n16 = u16::try_from(n).map_err(|_| ManifestSealError::TooLarge)?;
+    let conts = lay.len() - 1;
+    // Fragment 0's data, then each covered fragment's.
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(n);
+    let (first, mut rest) = frame.split_at(head_room.min(frame.len()));
+    parts.push(first);
+    for _ in 1..n {
+        let (a, b) = rest.split_at(covered_room.min(rest.len()));
+        parts.push(a);
+        rest = b;
+    }
+    // Seal in chunk_seq order: the head's fragment 0, the continuations
+    // (an empty plaintext each), the covered fragments.
+    let mut p0 = marker(0, n16, frame_seq).to_vec();
+    p0.extend_from_slice(parts[0]);
+    let head = seal_next(&p0).map_err(ManifestSealError::Seal)?;
+    let cont_inners: Vec<InnerSealed> = (0..conts)
+        .map(|_| seal_next(&[]).map_err(ManifestSealError::Seal))
+        .collect::<Result<_, _>>()?;
+    let mut covered: Vec<InnerSealed> = Vec::with_capacity(n - 1);
+    for (j, part) in parts.iter().enumerate().skip(1) {
+        let mut p = marker(u16::try_from(j).unwrap_or(u16::MAX), n16, frame_seq).to_vec();
+        p.extend_from_slice(part);
+        covered.push(seal_next(&p).map_err(ManifestSealError::Seal)?);
+    }
+    let f_of: Vec<m::Commit> = covered
+        .iter()
+        .map(|x| m::frag_commit(&header52(x), x.inner_ciphertext()))
+        .collect();
+    // Continuations deepest first: a child's commitment goes into its parent.
+    let mut cont_units: Vec<Vec<u8>> = vec![Vec::new(); conts + 1];
+    let mut c_of: Vec<m::Commit> = vec![[0; 16]; conts + 1];
+    for node in (1..=conts).rev() {
+        let inner = &cont_inners[node - 1];
+        let mut unit = inner.inner_ciphertext().to_vec();
+        unit.extend_from_slice(&m::encode(&m::Trailer::Cont {
+            conts: lay[node].0.iter().map(|c| c_of[*c]).collect(),
+            frags: lay[node].1.iter().map(|f| f_of[*f - 1]).collect(),
+        }));
+        c_of[node] = m::cont_commit(&header52(inner), &unit);
+        cont_units[node] = unit;
+    }
+    let man = m::Manifest {
+        n: n16,
+        m_total: u16::try_from(conts).map_err(|_| ManifestSealError::TooLarge)?,
+        source_ms,
+        frame_seq,
+        flags,
+        conts: lay[0].0.iter().map(|c| c_of[*c]).collect(),
+        frags: lay[0].1.iter().map(|f| f_of[*f - 1]).collect(),
+    };
+    let hdr = header52(&head);
+    let f0 = m::frag_commit(&hdr, head.inner_ciphertext());
+    let sig = signer
+        .sign_manifest(&m::manifest_msg(&hdr, &man, &f0))
+        .map_err(ManifestSealError::Sign)?;
+    let mut head_ct = head.inner_ciphertext().to_vec();
+    head_ct.extend_from_slice(&m::encode(&m::Trailer::Head { manifest: man, sig }));
+    let mut out = Vec::with_capacity(1 + conts + n - 1);
+    out.push(finish(&head, head_ct));
+    for (i, inner) in cont_inners.iter().enumerate() {
+        out.push(finish(inner, std::mem::take(&mut cont_units[i + 1])));
+    }
+    for x in &covered {
+        let mut ct = x.inner_ciphertext().to_vec();
+        ct.push(m::KIND_COVERED);
+        out.push(finish(x, ct));
+    }
+    Ok(Some(out))
+}
+
+/// Why [`seal_manifest_frame`] failed.
+#[derive(Debug)]
+pub enum ManifestSealError<E> {
+    /// The caller's seal.
+    Seal(E),
+    /// The chunk key's signature.
+    Sign(ChunkKeyError),
+    /// A count past its field.
+    TooLarge,
+}

@@ -1685,6 +1685,17 @@ impl ReorderWindow {
         self.push_inner(frame, now, Some((leg, clean_since)))
     }
 
+    /// v45.1 (frame-auth §6.1) — the slot `key` of `stream` carries nothing
+    /// to hand out (a verified continuation): passed like a released one.
+    pub fn pass(&mut self, stream: StreamId, key: (u64, u64), now: Instant) -> Vec<ReceivedFrame> {
+        let w = self.streams.entry(stream).or_insert_with(StreamWindow::new);
+        let next = *w.next.get_or_insert((key.0, 0));
+        if key >= next {
+            w.ahead.insert(key);
+        }
+        self.drain(stream, now)
+    }
+
     /// v45.1 §e.1 — this node NACKed a gap on a leg carrying `stream`: hold
     /// the stream's next gap up to `hold` (never past
     /// [`REORDER_WINDOW_MAX`]) instead of the window alone, and release the
@@ -2047,6 +2058,9 @@ struct Heard {
     /// v45.1 §e.1 — this node NACKed a gap on `leg` right before this chunk:
     /// how long the stream's next gap is held as recovering.
     recover: Option<Duration>,
+    /// v45.1 (frame-auth §6.1) — a verified continuation: the window passes
+    /// its slot, nothing is handed out.
+    noop: bool,
 }
 
 struct Shared {
@@ -5074,15 +5088,14 @@ fn take_media_caps(shared: &Shared, peer: &str, timed: bool, datagrams: bool) {
     }
 }
 
-async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: bool) {
-    let rtt = leg_rtt_ms(shared, peer);
-    let decoded = decode_c3(bytes, peer);
-    // v45.1 — a keyframe request for one of this node's own streams reads
-    // what it last published on that class and layer (before the ALM lock:
-    // the two are never held together).
-    // A relay's ask up names its OWN newest frame on the key, never the
-    // child's (CC 5.3.3 condition 4).
-    let (published_last, received_last) = match &decoded {
+/// v45.1 — for a keyframe request: what this node last published on its
+/// class and layer, and the newest it took there (read before the ALM lock:
+/// the two are never held together).
+fn keyframe_reads(
+    shared: &Shared,
+    decoded: &Result<WireFrame, crate::transport::realtime_av_alm::controller::wire::WireError>,
+) -> (Option<u32>, Option<u32>) {
+    match decoded {
         Ok(WireFrame::Keyframe(r)) => (
             Shared::lock(&shared.frame_seqs)
                 .get(&(r.stream, r.codec_id, r.layer))
@@ -5092,7 +5105,18 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
                 .copied(),
         ),
         _ => (None, None),
-    };
+    }
+}
+
+async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: bool) {
+    let rtt = leg_rtt_ms(shared, peer);
+    let decoded = decode_c3(bytes, peer);
+    // v45.1 — a keyframe request for one of this node's own streams reads
+    // what it last published on that class and layer (before the ALM lock:
+    // the two are never held together).
+    // A relay's ask up names its OWN newest frame on the key, never the
+    // child's (CC 5.3.3 condition 4).
+    let (published_last, received_last) = keyframe_reads(shared, &decoded);
     let mut raised = None;
     let mut nack_in = None;
     let mut recv_in = None;
@@ -5281,7 +5305,7 @@ async fn pump(
             if age > MEDIA_STALE_BUDGET && !BindingAssembler::is_part(&frame.bytes) {
                 let _ = gap.report(1);
                 stale_skipped += 1;
-                tally(shared, link_id, peer, |t| t.on_lag_skipped());
+                tally(shared, link_id, peer, recv::LinkTally::on_lag_skipped);
                 Shared::lock(&shared.alm).counts.stale_dropped += 1;
                 shared.count(crate::observability::AV_FRAME_STALE_DROPPED);
                 continue;
@@ -5369,6 +5393,49 @@ async fn pump(
         // stream's publisher can have made it.
         let (publisher, inner, source_ms) = match shared.auth.check_timed(&signed) {
             Ok(checked) => checked,
+            // v45.1 (frame-auth §6.1) — a verified continuation is forwarded
+            // and never handed out: the window passes its slot. A verified
+            // stripped head is neither (call-path's standby rule decides).
+            Err(e) if e.is_benign() => {
+                if e == crate::transport::av_chunk_auth::ChunkAuthError::Continuation {
+                    let publisher = shared
+                        .auth
+                        .bound(stream, signed.epoch())
+                        .map(|b| b.publisher.to_string())
+                        .unwrap_or_default();
+                    let job = ForwardJob {
+                        stream,
+                        link_stream: own_stream,
+                        publisher,
+                        base_or_audio: is_base_or_audio(signed.codec_id(), signed.layer()),
+                    };
+                    forward(shared, &signed, peer, &job).await;
+                    let key = (signed.epoch().0, signed.chunk_seq().0);
+                    proofs.insert(stream, (key, link_losses));
+                    let pass = Heard {
+                        frame: ReceivedFrame {
+                            publisher: job.publisher.clone(),
+                            stream,
+                            epoch: signed.epoch(),
+                            chunk_seq: signed.chunk_seq(),
+                            codec_id: signed.codec_id(),
+                            layer: signed.layer(),
+                            bytes: Vec::new(),
+                            frame_seq: None,
+                            source_ts_ms: 0,
+                        },
+                        at,
+                        leg: link_id,
+                        clean_since: None,
+                        recover,
+                        noop: true,
+                    };
+                    if shared.heard_tx.send(pass).await.is_err() {
+                        break;
+                    }
+                }
+                continue;
+            }
             Err(e) => {
                 let refusal = e.refusal();
                 shared.count(if e.is_forged() {
@@ -5464,6 +5531,7 @@ async fn pump(
             leg: link_id,
             clean_since,
             recover,
+            noop: false,
         };
         if shared.heard_tx.send(heard).await.is_err() {
             break;
@@ -6129,8 +6197,13 @@ fn send_recv_reports(shared: &Shared) {
         }
         let mut t = Shared::lock(&shared.recv_tallies);
         t.iter_mut()
+            // A report rides a datagram: only to a peer whose leviculum
+            // takes them (one without #102 drops a datagram unread), never
+            // the Channel.
             .filter(|(link, (peer, _))| {
-                a.has_cap(peer, CAP_RECV) && shared.transport.av_link_carries_datagrams(link)
+                a.has_cap(peer, CAP_RECV)
+                    && a.takes_datagrams(peer)
+                    && shared.transport.av_link_carries_datagrams(link)
             })
             .filter_map(|(link, (peer, tally))| {
                 tally
@@ -6141,7 +6214,7 @@ fn send_recv_reports(shared: &Shared) {
     };
     for (peer, frame) in due {
         let sender = Shared::lock(&shared.in_senders).get(&peer).cloned();
-        let ok = sender.is_some_and(|s| s.send_datagram(&frame).is_ok());
+        let ok = sender.is_some_and(|s| s.send_report_datagram(&frame).is_ok());
         shared.count(if ok {
             crate::observability::ALM_RECV_SENT
         } else {
@@ -6255,6 +6328,9 @@ fn take_heard(window: &mut ReorderWindow, h: Heard) -> Vec<ReceivedFrame> {
     if let Some(hold) = h.recover {
         window.recovering(h.frame.stream, hold, h.at);
     }
+    if h.noop {
+        return window.pass(h.frame.stream, (h.frame.epoch.0, h.frame.chunk_seq.0), h.at);
+    }
     window.push_on(h.frame, h.at, h.leg, h.clean_since)
 }
 
@@ -6284,7 +6360,12 @@ async fn reorder_loop(
             Some(deadline) => {
                 tokio::select! {
                     h = heard.recv() => match h {
-                        Some(h) => take_heard(&mut window, h),
+                        Some(h) => {
+                            if h.noop {
+                                frames_of.pass(h.frame.stream, h.frame.layer, h.frame.chunk_seq.0);
+                            }
+                            take_heard(&mut window, h)
+                        }
                         None => return,
                     },
                     () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
@@ -6293,7 +6374,12 @@ async fn reorder_loop(
                 }
             }
             None => match heard.recv().await {
-                Some(h) => take_heard(&mut window, h),
+                Some(h) => {
+                    if h.noop {
+                        frames_of.pass(h.frame.stream, h.frame.layer, h.frame.chunk_seq.0);
+                    }
+                    take_heard(&mut window, h)
+                }
                 None => return,
             },
         };

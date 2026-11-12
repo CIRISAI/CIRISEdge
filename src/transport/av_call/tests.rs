@@ -548,6 +548,7 @@ fn attendance_binding(
         kind: 0,
         framing: 0,
         explicit_v2: false,
+        v3: None,
     }
 }
 
@@ -1529,4 +1530,21 @@ fn audio_behind_audio_sent_ahead_is_late() {
     // The slots of 4 (late) and 5 (ahead) are passed, never counted missing.
     assert_eq!(keys(&w.push(video_frame(S1, 1, 6), t)), vec![(1, 6)]);
     assert_eq!(w.counts().skipped, 1);
+}
+
+/// v45.1 (frame-auth §6.1) — a verified continuation's slot is passed: the
+/// fragment behind it is released at once, nothing is handed out for it,
+/// and nothing is counted skipped.
+#[test]
+fn a_continuation_slot_is_passed_not_waited_for() {
+    let mut w = ReorderWindow::new();
+    let t = Instant::now();
+    assert_eq!(keys(&w.push(video_frame(S1, 1, 0), t)), vec![(1, 0)]);
+    assert!(w.pass(S1, (1, 1), t).is_empty(), "nothing handed out");
+    assert_eq!(keys(&w.push(video_frame(S1, 1, 2), t)), vec![(1, 2)]);
+    // Passed before its predecessor arrives: still in order.
+    assert!(w.pass(S1, (1, 4), t).is_empty());
+    assert_eq!(keys(&w.push(video_frame(S1, 1, 3), t)), vec![(1, 3)]);
+    assert_eq!(keys(&w.push(video_frame(S1, 1, 5), t)), vec![(1, 5)]);
+    assert_eq!((w.counts().skipped, w.counts().released), (0, 4));
 }

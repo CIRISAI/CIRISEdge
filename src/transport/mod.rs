@@ -282,6 +282,11 @@ pub mod av_call;
 #[cfg(feature = "_reticulum-module")]
 pub mod av_chunk_auth;
 
+/// v45.1 — per-frame source authentication: the signed frame manifest
+/// (pure parts; binding v3 selects it).
+#[cfg(feature = "_reticulum-module")]
+pub mod av_manifest;
+
 /// §24 NAT-traversal — store-and-forward queue for asleep mobile
 /// edges (CIRISEdge#169). CEG-native (the Scope-B queue: byte-exact
 /// signed CEG envelopes); pairs with Reticulum Transport-node mode

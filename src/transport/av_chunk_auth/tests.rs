@@ -222,6 +222,7 @@ async fn a_member_holding_the_dek_cannot_forge_the_publishers_chunks() {
         kind: 0,
         framing: 0,
         explicit_v2: false,
+        v3: None,
     };
     let (ed, pq) = crate::identity::sign_bound_hybrid(&b, &lie.signed_bytes(), "lie")
         .await
@@ -606,6 +607,7 @@ fn binding_parse_enforces_both_signature_lengths() {
         kind: 0,
         framing: 0,
         explicit_v2: false,
+        v3: None,
     };
     assert!(StreamKeyBinding::from_bytes(&good.to_bytes()).is_ok());
     for len in [1, ML_DSA_65_SIG_LEN - 1, ML_DSA_65_SIG_LEN + 1] {
@@ -659,6 +661,7 @@ fn kat_v2(v2: Option<V2Members>) -> StreamKeyBinding {
         kind,
         framing,
         explicit_v2,
+        v3: None,
     }
 }
 
@@ -1103,6 +1106,7 @@ fn binding_for(
         kind: 0,
         framing: 0,
         explicit_v2: false,
+        v3: None,
     }
 }
 
@@ -1397,5 +1401,461 @@ async fn framed_chunk_kats_with_the_shipping_trailer() {
             b"kat-frame".to_vec(),
             b"kat-frag-frame-012345678901234".to_vec()
         ]
+    );
+}
+
+/// v45.1 (`45.1-frame-auth.md` §5.1) — the v3 binding: v2's body with
+/// version 3, then `auth` and `upgrade` (and `first_seq ‖ prev_key` with
+/// it), signed under its own label; it round-trips, and every value outside
+/// the spec is malformed. Framing 2 (marked audio) only in a v3 binding.
+#[test]
+fn binding_v3_layout_and_refusals() {
+    let codecs = CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map");
+    let v2 = kat_v2(v2m(codecs));
+    let mut v3 = v2.clone();
+    v3.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: None,
+    });
+    assert_eq!(v3.version(), BINDING_VERSION_V3);
+    let body2 = v2.to_bytes();
+    let body3 = v3.to_bytes();
+    let sigs = 2 + 64 + 2 + ML_DSA_65_SIG_LEN;
+    let (b2, _) = body2.split_at(body2.len() - sigs);
+    let (b3, _) = body3.split_at(body3.len() - sigs);
+    assert_eq!(b3[0], BINDING_VERSION_V3);
+    assert_eq!(&b3[1..b2.len()], &b2[1..], "every v2 member, in v2's order");
+    assert_eq!(&b3[b2.len()..], &[AUTH_MANIFEST, 0], "auth, then upgrade 0");
+    let signed = v3.signed_bytes();
+    assert!(signed.starts_with(b"ciris-edge:av-stream-key:v3"));
+    assert_eq!(&signed[27..], b3, "label then body");
+    assert_ne!(
+        v2.signed_bytes()[..27],
+        signed[..27],
+        "a v3 body never verifies as v2"
+    );
+    assert_eq!(StreamKeyBinding::from_bytes(&body3), Ok(v3.clone()));
+
+    // The upgrade form.
+    let mut up = v3.clone();
+    up.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((40, [0x0c; 32])),
+    });
+    let w = up.to_bytes();
+    let (b, _) = w.split_at(w.len() - sigs);
+    assert_eq!(&b[b2.len()..b2.len() + 2], &[AUTH_MANIFEST, 1]);
+    assert_eq!(&b[b2.len() + 2..b2.len() + 10], &40u64.to_be_bytes());
+    assert_eq!(&b[b2.len() + 10..], &[0x0c; 32]);
+    assert_eq!(StreamKeyBinding::from_bytes(&w), Ok(up.clone()));
+
+    // Refusals: auth 2, upgrade 2, prev_key = chunk_key, framing 2 in v2,
+    // a trailing byte.
+    let at = |w: &[u8], off: usize, v: u8| {
+        let mut x = w.to_vec();
+        x[off] = v;
+        x
+    };
+    let auth_at = b2.len();
+    assert!(StreamKeyBinding::from_bytes(&at(&body3, auth_at, 2)).is_err());
+    assert!(StreamKeyBinding::from_bytes(&at(&body3, auth_at + 1, 2)).is_err());
+    let mut same = up.clone();
+    same.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((40, same.chunk_key)),
+    });
+    assert_eq!(
+        StreamKeyBinding::from_bytes(&same.to_bytes()),
+        Err(BindingError::Malformed("upgrade to the same key"))
+    );
+    let mut marked = v2.clone();
+    marked.framing = FRAMING_AUDIO_MARKED;
+    assert_eq!(
+        StreamKeyBinding::from_bytes(&marked.to_bytes()),
+        Err(BindingError::Malformed("framing"))
+    );
+    let mut marked3 = v3.clone();
+    marked3.framing = FRAMING_AUDIO_MARKED;
+    assert_eq!(
+        StreamKeyBinding::from_bytes(&marked3.to_bytes()),
+        Ok(marked3.clone())
+    );
+    let mut t = body3.clone();
+    t.push(0);
+    assert!(StreamKeyBinding::from_bytes(&t).is_err());
+}
+
+fn video_chunk(key: &ChunkSigner, stream: StreamId, seq: u64) -> InnerSealed {
+    let inner = seal_av_inner(
+        b"\x00\x00\x00\x01\x00\x00\x00\x00frame",
+        &dek(),
+        stream,
+        Epoch(3),
+        ChunkSeq(seq),
+        0x04,
+        ChunkLayer::BASE,
+    )
+    .unwrap();
+    key.sign(&inner).expect("sign")
+}
+
+/// v45.1 (frame-auth §5.1, §9) — the in-epoch upgrade at the verifier.
+/// Chunk 39 under `key0` per chunk verifies; from `first_seq` 40 the epoch
+/// is `key1`'s: a `key0` chunk at 40 is refused, a `key1` audio chunk
+/// verifies, a `key1` video chunk in the manifest mode is refused until the
+/// manifest path is wired (nothing unverified passes). The v2 binding
+/// replayed after it changes nothing; a second v3 with other bytes, a
+/// `prev_key` other than the key held, and a `first_seq` at or below a chunk
+/// already verified are `av_binding_upgrade_conflict`.
+#[test]
+fn the_in_epoch_upgrade_splits_the_epoch_at_first_seq() {
+    let auth = ChunkAuth::new(ROOM);
+    let n = [31u8; 32];
+    let stream = call_stream_id(ROOM, A, &n);
+    let key0 = ChunkSigner::from_seed(stream, Epoch(3), [0x0c; 32]);
+    let key1 = ChunkSigner::from_seed(stream, Epoch(3), [0x0d; 32]);
+    let v2 = binding_for(stream, n, key0.public(), None);
+    auth.install(&v2, Arc::new(v2.to_bytes())).expect("v2");
+    for seq in 0..=10 {
+        assert!(auth.check(&video_chunk(&key0, stream, seq)).is_ok());
+    }
+    let mut up = binding_for(stream, n, key1.public(), None);
+    up.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((10, key0.public())),
+    });
+    assert_eq!(
+        auth.install(&up, Arc::new(up.to_bytes())),
+        Err(BindingError::UpgradeConflict(
+            "first_seq at or below a chunk verified under prev_key"
+        )),
+        "10 was already verified under key0"
+    );
+    let mut wrong = up.clone();
+    wrong.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((40, [0x77; 32])),
+    });
+    assert_eq!(
+        auth.install(&wrong, Arc::new(wrong.to_bytes()))
+            .unwrap_err()
+            .refusal()
+            .as_str(),
+        "av_binding_upgrade_conflict"
+    );
+    up.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((40, key0.public())),
+    });
+    auth.install(&up, Arc::new(up.to_bytes()))
+        .expect("the upgrade");
+    assert!(
+        auth.check(&video_chunk(&key0, stream, 39)).is_ok(),
+        "below F: key0"
+    );
+    let refused = auth.check(&video_chunk(&key0, stream, 40)).unwrap_err();
+    assert!(
+        refused.is_forged() || refused == ChunkAuthError::ManifestMissing,
+        "from F: a v2-trailer video chunk is refused in the manifest mode: {refused:?}"
+    );
+    assert!(
+        auth.check(&key1.sign(&seal(stream, 3, 41, b"opus")).unwrap())
+            .is_ok(),
+        "audio keeps the per-chunk trailer, under key1"
+    );
+    assert_eq!(
+        auth.check(&key0.sign(&seal(stream, 3, 42, b"opus")).unwrap())
+            .unwrap_err(),
+        ChunkAuthError::TrailerInvalid,
+        "key0 signs nothing from F on"
+    );
+    // The v2 binding replayed: Known, nothing moves.
+    auth.install(&v2, Arc::new(v2.to_bytes())).expect("known");
+    assert!(auth
+        .check(&key1.sign(&seal(stream, 3, 43, b"opus")).unwrap())
+        .is_ok());
+    // A second v3 with other bytes.
+    let mut other = up.clone();
+    other.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: Some((50, key0.public())),
+    });
+    assert_eq!(
+        auth.install(&other, Arc::new(other.to_bytes())),
+        Err(BindingError::UpgradeConflict("a second v3 binding"))
+    );
+    // The same v3 again: nothing.
+    auth.install(&up, Arc::new(up.to_bytes()))
+        .expect("same bytes");
+    assert_eq!(
+        AvAuthRefusal::ChunkModeMismatch.as_str(),
+        "av_chunk_mode_mismatch"
+    );
+}
+
+/// v45.1 (frame-auth §6.1) — a manifest epoch at the verifier: a head signed
+/// over `F0` verifies and installs its frame, and each covered fragment
+/// verifies with one hash; a fragment with one byte flipped is
+/// `av_chunk_commitment_mismatch`; a head under another key is
+/// `av_chunk_manifest_invalid`; a fragment before its head is
+/// `av_chunk_manifest_missing` (the hold is not wired); a single verifies.
+#[test]
+fn a_manifest_epoch_verifies_heads_and_covered_fragments() {
+    use crate::transport::av_manifest as m;
+    let n = [41u8; 32];
+    let stream = call_stream_id(ROOM, A, &n);
+    let key = ChunkSigner::from_seed(stream, Epoch(3), [0x0d; 32]);
+    let other = ChunkSigner::from_seed(stream, Epoch(3), [0x0f; 32]);
+    let bind = |auth: &ChunkAuth| {
+        let mut b = binding_for(stream, n, key.public(), None);
+        b.v3 = Some(V3Members {
+            auth: AUTH_MANIFEST,
+            upgrade: None,
+        });
+        auth.install(&b, Arc::new(b.to_bytes())).expect("v3");
+    };
+    let frag = |seq: u64, body: &[u8]| -> InnerSealed {
+        seal_av_inner(
+            body,
+            &dek(),
+            stream,
+            Epoch(3),
+            ChunkSeq(seq),
+            0x04,
+            ChunkLayer::BASE,
+        )
+        .unwrap()
+    };
+    let with = |inner: &InnerSealed, ct: Vec<u8>| relabel_ct(inner, ct);
+    // A frame of three fragments at 40, 41, 42.
+    let f: Vec<InnerSealed> = (0..3u64)
+        .map(|i| {
+            frag(
+                40 + i,
+                &[0u8, u8::try_from(i).unwrap(), 0, 3, 0, 0, 0, 0, 9, 9, 9],
+            )
+        })
+        .collect();
+    let commits: Vec<m::Commit> = f[1..]
+        .iter()
+        .map(|x| m::frag_commit(&header52(x), x.inner_ciphertext()))
+        .collect();
+    let man = m::Manifest {
+        n: 3,
+        m_total: 0,
+        source_ms: 1_790_000_000_000,
+        frame_seq: 0,
+        flags: m::FLAG_SWITCH_POINT,
+        conts: vec![],
+        frags: commits,
+    };
+    let head_for = |signer: &ChunkSigner| {
+        let f0 = m::frag_commit(&header52(&f[0]), f[0].inner_ciphertext());
+        let sig = signer
+            .sign_manifest(&m::manifest_msg(&header52(&f[0]), &man, &f0))
+            .unwrap();
+        let mut ct = f[0].inner_ciphertext().to_vec();
+        ct.extend_from_slice(&m::encode(&m::Trailer::Head {
+            manifest: man.clone(),
+            sig,
+        }));
+        with(&f[0], ct)
+    };
+    let covered = |x: &InnerSealed| {
+        let mut ct = x.inner_ciphertext().to_vec();
+        ct.push(m::KIND_COVERED);
+        with(x, ct)
+    };
+
+    let auth = ChunkAuth::new(ROOM);
+    bind(&auth);
+    let (_, opened, ms) = auth.check_timed(&head_for(&key)).expect("the head");
+    assert_eq!(
+        opened.inner_ciphertext(),
+        f[0].inner_ciphertext(),
+        "fragment 0"
+    );
+    assert_eq!(ms, 1_790_000_000_000);
+    for x in &f[1..] {
+        let (_, opened, _) = auth.check_timed(&covered(x)).expect("covered");
+        assert_eq!(opened.inner_ciphertext(), x.inner_ciphertext());
+    }
+    let mut flipped = covered(&f[2]).inner_ciphertext().to_vec();
+    flipped[0] ^= 1;
+    assert_eq!(
+        auth.check_timed(&with(&f[2], flipped)).unwrap_err(),
+        ChunkAuthError::CommitmentMismatch
+    );
+
+    let fresh = ChunkAuth::new(ROOM);
+    bind(&fresh);
+    assert_eq!(
+        fresh.check_timed(&covered(&f[1])).unwrap_err(),
+        ChunkAuthError::ManifestMissing,
+        "before its head"
+    );
+    assert_eq!(
+        fresh.check_timed(&head_for(&other)).unwrap_err(),
+        ChunkAuthError::ManifestInvalid
+    );
+    assert_eq!(fresh.counts().verified, 0, "nothing passed");
+}
+
+fn relabel_ct(inner: &InnerSealed, ct: Vec<u8>) -> InnerSealed {
+    inner_sealed_from_parts(
+        inner.stream_id(),
+        inner.epoch(),
+        inner.chunk_seq(),
+        inner.codec_id(),
+        inner.layer(),
+        ct,
+    )
+}
+
+/// v45.1 (frame-auth §5.5, §12 `fewer_datagrams_per_frame`) — a frame cut
+/// and sealed in manifest mode checks chunk by chunk at a verifier holding
+/// the v3 binding (continuations are passed, never handed out) and
+/// reassembles whole; at the base budget (246) a 30,940 B frame is 107
+/// chunks against 130 per-chunk, a 700 B frame a head and 2 covered, a
+/// 200 B frame a single.
+#[test]
+fn a_manifest_frame_cuts_signs_and_verifies_whole() {
+    use crate::transport::av_call::frame::Reassembler;
+    use crate::transport::av_call::ReceivedFrame;
+    let n = [43u8; 32];
+    let stream = call_stream_id(ROOM, A, &n);
+    let key = ChunkSigner::from_seed(stream, Epoch(3), [0x0d; 32]);
+    let auth = ChunkAuth::new(ROOM);
+    let mut b = binding_for(stream, n, key.public(), None);
+    b.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: None,
+    });
+    auth.install(&b, Arc::new(b.to_bytes())).expect("v3");
+    let mut seq = 100u64;
+    for (len, want) in [
+        (200usize, 1usize),
+        (700, 3),
+        (5_000, 0),
+        (30_940, 107),
+        (100_000, 0),
+    ] {
+        let frame: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let first = seq;
+        let chunks = seal_manifest_frame(
+            &key,
+            |p: &[u8]| {
+                let x = seal_av_inner(
+                    p,
+                    &dek(),
+                    stream,
+                    Epoch(3),
+                    ChunkSeq(seq),
+                    0x04,
+                    ChunkLayer::BASE,
+                );
+                seq += 1;
+                x
+            },
+            &frame,
+            246,
+            7,
+            crate::transport::av_manifest::FLAG_SWITCH_POINT,
+            1_790_000_000_000,
+        )
+        .expect("seals")
+        .expect("fits");
+        if want > 0 {
+            assert_eq!(chunks.len(), want, "{len} B");
+        }
+        assert_eq!(
+            chunks.iter().map(|c| c.chunk_seq().0).collect::<Vec<_>>(),
+            (first..seq).collect::<Vec<_>>(),
+            "consecutive"
+        );
+        let mut r = Reassembler::default();
+        let mut whole = None;
+        for c in &chunks {
+            match auth.check_timed(c) {
+                Ok((_, opened, _)) => {
+                    let pt = open_av_inner(&opened, &dek()).expect("opens");
+                    let out = r.push(ReceivedFrame {
+                        publisher: A.to_owned(),
+                        stream,
+                        epoch: Epoch(3),
+                        chunk_seq: c.chunk_seq(),
+                        codec_id: 0x04,
+                        layer: ChunkLayer::BASE,
+                        bytes: pt,
+                        frame_seq: None,
+                        source_ts_ms: 0,
+                    });
+                    assert!(out.refused.is_empty(), "{len} B: {:?}", out.refused);
+                    whole = whole.or(out.frame);
+                }
+                Err(ChunkAuthError::Continuation) => r.pass(c.chunk_seq().0),
+                Err(e) => panic!("{len} B: chunk {} refused {e:?}", c.chunk_seq().0),
+            }
+        }
+        let whole = whole.expect("a whole frame");
+        assert!(whole.bytes == frame, "{len} B: the frame, byte for byte");
+        assert_eq!(whole.frame_seq, Some(7));
+    }
+}
+
+/// v45.1 — the v3-manifest verifier for `stream` under `key`.
+fn manifest_auth(stream: StreamId, nonce: [u8; 32], key: &ChunkSigner) -> ChunkAuth {
+    let auth = ChunkAuth::new(ROOM);
+    let mut b = binding_for(stream, nonce, key.public(), None);
+    b.v3 = Some(V3Members {
+        auth: AUTH_MANIFEST,
+        upgrade: None,
+    });
+    auth.install(&b, Arc::new(b.to_bytes())).expect("v3");
+    auth
+}
+
+/// v45.1 (frame-auth §5.3) — a one-chunk frame in a manifest epoch is a
+/// single: signed over its own `F0`, it verifies alone; under another key it
+/// is `av_chunk_manifest_invalid`.
+#[test]
+fn a_single_verifies_in_a_manifest_epoch() {
+    use crate::transport::av_manifest as m;
+    let n = [42u8; 32];
+    let stream = call_stream_id(ROOM, A, &n);
+    let key = ChunkSigner::from_seed(stream, Epoch(3), [0x0d; 32]);
+    let other = ChunkSigner::from_seed(stream, Epoch(3), [0x0f; 32]);
+    let auth = manifest_auth(stream, n, &key);
+    let one = seal_av_inner(
+        &[0, 0, 0, 1, 0, 0, 0, 1, 7],
+        &dek(),
+        stream,
+        Epoch(3),
+        ChunkSeq(50),
+        0x04,
+        ChunkLayer::BASE,
+    )
+    .unwrap();
+    let f0 = m::frag_commit(&header52(&one), one.inner_ciphertext());
+    let sman = m::single_manifest(5, 1, 0);
+    let single = |signer: &ChunkSigner| {
+        let sig = signer
+            .sign_manifest(&m::manifest_msg(&header52(&one), &sman, &f0))
+            .unwrap();
+        let mut ct = one.inner_ciphertext().to_vec();
+        ct.extend_from_slice(&m::encode(&m::Trailer::Single {
+            source_ms: 5,
+            frame_seq: 1,
+            flags: 0,
+            sig,
+        }));
+        relabel_ct(&one, ct)
+    };
+    let (_, opened, ms) = auth.check_timed(&single(&key)).expect("a single");
+    assert_eq!(opened.inner_ciphertext(), one.inner_ciphertext());
+    assert_eq!(ms, 5);
+    assert_eq!(
+        auth.check_timed(&single(&other)).unwrap_err(),
+        ChunkAuthError::ManifestInvalid
     );
 }
