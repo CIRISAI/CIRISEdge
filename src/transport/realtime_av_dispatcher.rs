@@ -46,7 +46,7 @@
 //! error the publisher/subscriber paths still reject structurally (they
 //! require the DEK).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use tokio::sync::mpsc;
 
@@ -537,6 +537,104 @@ struct OutboundState {
     hop_v3: bool,
     /// W27 — the last `chunk_seq` sent on this leg per `(stream, epoch)`.
     last_sent: HashMap<(StreamId, u64), u64>,
+    /// R13 — what this leg is owed, in order: control parts (bindings) the
+    /// link refused as congested, and the chunks KEYED by a binding still
+    /// owed here (they never go ahead of it).
+    owed: VecDeque<Owed>,
+    /// R13 — chunks refused as congested while the leg settles, under a key
+    /// the leg already holds: sent again from the drain, audio first, never
+    /// behind the owed control.
+    retry: VecDeque<OwedChunk>,
+    /// R13 — since when the head of this leg's owed work has made no
+    /// progress (`None` when nothing is owed).
+    owed_since: Option<std::time::Instant>,
+}
+
+/// R13 — the key a binding delivers: chunks of `stream` at `epoch` from
+/// `from_seq` on are opened under it. A chunk it keys never reaches a leg
+/// ahead of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OwedKey {
+    /// The stream.
+    pub stream: StreamId,
+    /// The epoch.
+    pub epoch: u64,
+    /// The first `chunk_seq` it keys (0 for an epoch's first binding; an
+    /// in-epoch upgrade's first sequence).
+    pub from_seq: u64,
+}
+
+impl OwedKey {
+    fn keys(&self, inner: &InnerSealed) -> bool {
+        inner.stream_id() == self.stream
+            && inner.epoch().0 == self.epoch
+            && inner.chunk_seq().0 >= self.from_seq
+    }
+}
+
+/// R13 — one chunk owed to a leg.
+struct OwedChunk {
+    inner: InnerSealed,
+    at: std::time::Instant,
+    audio: bool,
+}
+
+/// R13 — one item of a leg's owed queue.
+enum Owed {
+    /// A control frame (a binding part), and the key its binding delivers.
+    Control {
+        frame: Vec<u8>,
+        key: Option<OwedKey>,
+    },
+    /// A chunk keyed by a binding ahead of it in the queue.
+    Chunk(OwedChunk),
+}
+
+/// R13 — the most chunks one leg is owed (queued behind its binding plus
+/// waiting to retry): the receiver's per-link hold bound (frame-auth §6.2),
+/// so a leg is never owed more than its receiver would hold.
+pub const OWED_MAX_CHUNKS: usize = 256;
+
+/// R13 — the owed queues' gauge (cumulative but `legs` and `chunks`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwedGauge {
+    /// Legs owed anything now.
+    pub legs: usize,
+    /// Chunks owed now, all legs.
+    pub chunks: usize,
+    /// The most chunks one leg was ever owed.
+    pub high_water: usize,
+    /// Video chunks dropped from an owed queue (full or aged past the
+    /// receiver's stale budget).
+    pub dropped_video: u64,
+    /// Audio chunks dropped from an owed queue.
+    pub dropped_audio: u64,
+    /// Owed work dropped because its leg's member left.
+    pub dropped_departed: u64,
+    /// Owed chunks the drain sent.
+    pub drained: u64,
+}
+
+/// R13 — what one drain did.
+#[derive(Default)]
+pub struct DrainReport {
+    /// Each chunk the drain sent, with the leg, counter and wire bytes.
+    pub sent: Vec<(InnerSealed, PeerKeyId, u64, u64)>,
+    /// Video chunks dropped: `(leg, stream, codec_id, layer)` (the leg needs
+    /// a switch point there).
+    pub dropped_video: Vec<(
+        PeerKeyId,
+        StreamId,
+        u8,
+        crate::transport::realtime_av::ChunkLayer,
+    )>,
+    /// Legs whose owed head made no progress for the stalled-leg rule
+    /// (`direct_path::direct_leg_stalled`).
+    pub stalled: Vec<PeerKeyId>,
+    /// Legs that are gone (pruned).
+    pub gone: Vec<PeerKeyId>,
+    /// Whether anything is still owed.
+    pub pending: bool,
 }
 
 /// W27 — most `(stream, epoch)` entries one leg tracks for its delta (past
@@ -544,6 +642,83 @@ struct OutboundState {
 const MAX_HOP_V3_KEYS: usize = 64;
 
 impl OutboundState {
+    /// R13 — whether a binding still owed here keys `inner`.
+    fn owed_key_for(&self, inner: &InnerSealed) -> bool {
+        self.owed.iter().any(|o| match o {
+            Owed::Control { key: Some(k), .. } => k.keys(inner),
+            _ => false,
+        })
+    }
+
+    /// R13 — chunks owed here now.
+    fn owed_chunks(&self) -> usize {
+        self.retry.len()
+            + self
+                .owed
+                .iter()
+                .filter(|o| matches!(o, Owed::Chunk(_)))
+                .count()
+    }
+
+    fn is_owed(&self) -> bool {
+        !self.owed.is_empty() || !self.retry.is_empty()
+    }
+
+    /// R13 — make room for one more owed chunk: drop video before audio,
+    /// oldest first. What was dropped, if anything.
+    fn shed_one(&mut self) -> Option<OwedChunk> {
+        let video_retry = self.retry.iter().position(|c| !c.audio);
+        let video_owed = self
+            .owed
+            .iter()
+            .position(|o| matches!(o, Owed::Chunk(c) if !c.audio));
+        let pick_retry = match (video_retry, video_owed) {
+            (Some(r), Some(o)) => {
+                let (Some(rc), Some(Owed::Chunk(oc))) = (self.retry.get(r), self.owed.get(o))
+                else {
+                    return None;
+                };
+                Some(rc.at <= oc.at)
+            }
+            (Some(_), None) => Some(true),
+            (None, Some(_)) => Some(false),
+            (None, None) => None,
+        };
+        match pick_retry {
+            Some(true) => video_retry.and_then(|r| self.retry.remove(r)),
+            Some(false) => video_owed.and_then(|o| match self.owed.remove(o) {
+                Some(Owed::Chunk(c)) => Some(c),
+                _ => None,
+            }),
+            None => {
+                // Audio only: the oldest.
+                let a_retry = self.retry.front().map(|c| c.at);
+                let a_owed = self.owed.iter().find_map(|o| match o {
+                    Owed::Chunk(c) => Some(c.at),
+                    Owed::Control { .. } => None,
+                });
+                match (a_retry, a_owed) {
+                    (Some(r), Some(o)) if o < r => {
+                        let i = self.owed.iter().position(|o| matches!(o, Owed::Chunk(_)))?;
+                        match self.owed.remove(i) {
+                            Some(Owed::Chunk(c)) => Some(c),
+                            _ => None,
+                        }
+                    }
+                    (Some(_), _) => self.retry.pop_front(),
+                    (None, Some(_)) => {
+                        let i = self.owed.iter().position(|o| matches!(o, Owed::Chunk(_)))?;
+                        match self.owed.remove(i) {
+                            Some(Owed::Chunk(c)) => Some(c),
+                            _ => None,
+                        }
+                    }
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
     /// W27 — the delta for `inner` on this leg (0 when it is the first of
     /// its `(stream, epoch)` here or not past the last: no claim).
     fn delta_for(&self, inner: &InnerSealed, unsent: Option<u64>) -> u16 {
@@ -644,6 +819,10 @@ pub enum LegSend {
     Gone,
     /// The send failed (`Congested`, `ChunkTooLarge`, or a send error).
     Failed(AvDispatcherError),
+    /// R13 — owed to the leg: behind a binding it is still owed, or retried
+    /// from the drain after a congested refusal while it settles. Neither
+    /// sent nor lost (no loss window or meter reads it).
+    Queued,
 }
 
 /// Wire-driver for realtime A/V publisher / relay / subscriber paths.
@@ -682,9 +861,370 @@ pub struct AvDispatcher {
     /// sealed but not yet sent while a paced frame waits: a later chunk of
     /// the stream that goes out first claims no hop-v3 delta.
     unsent: HashMap<(StreamId, u64), u64>,
+    /// R13 — whether a congested chunk or control part is owed to its leg
+    /// (and sent from [`Self::drain_owed`]) instead of waited out with a
+    /// sleep in the send loop. Off unless the owner drains.
+    owed_mode: bool,
+    /// R13 — the owed queues' cumulative counts.
+    owed_gauge: OwedGauge,
+    /// R13 test seam — legs whose every send reads as congested.
+    test_congested: HashSet<PeerKeyId>,
+    /// R13 — video the fan-out dropped from a full owed queue, for
+    /// [`Self::take_owed_video_drops`].
+    owed_video_drops: Vec<(
+        PeerKeyId,
+        StreamId,
+        u8,
+        crate::transport::realtime_av::ChunkLayer,
+    )>,
 }
 
 impl AvDispatcher {
+    /// R13 — owe congested work to its leg instead of sleeping on it in the
+    /// send loop; the owner then runs [`Self::drain_owed`].
+    pub fn set_owed_mode(&mut self, on: bool) {
+        self.owed_mode = on;
+    }
+
+    /// R13 test seam — every send on `subscriber`'s leg reads as congested
+    /// (`on`), or not.
+    #[doc(hidden)]
+    pub fn set_congested_for_test(&mut self, subscriber: &PeerKeyId, on: bool) {
+        if on {
+            self.test_congested.insert(subscriber.clone());
+        } else {
+            self.test_congested.remove(subscriber);
+        }
+    }
+
+    /// R13 — the owed queues now and their cumulative counts.
+    #[must_use]
+    pub fn owed_gauge(&self) -> OwedGauge {
+        let mut g = self.owed_gauge;
+        g.legs = self.subscribers.values().filter(|s| s.is_owed()).count();
+        g.chunks = self
+            .subscribers
+            .values()
+            .map(OutboundState::owed_chunks)
+            .sum();
+        g
+    }
+
+    /// R13 — whether any leg is owed anything.
+    #[must_use]
+    pub fn has_owed(&self) -> bool {
+        self.subscribers.values().any(OutboundState::is_owed)
+    }
+
+    /// R13 — owe `chunk` to `state`, keeping the leg within
+    /// [`OWED_MAX_CHUNKS`]: video goes before audio, oldest first. A
+    /// dropped video chunk is reported (its leg needs a switch point).
+    fn owe_chunk(
+        gauge: &mut OwedGauge,
+        dropped_video: &mut Vec<(
+            PeerKeyId,
+            StreamId,
+            u8,
+            crate::transport::realtime_av::ChunkLayer,
+        )>,
+        who: &PeerKeyId,
+        state: &mut OutboundState,
+        chunk: OwedChunk,
+        behind_key: bool,
+    ) {
+        while state.owed_chunks() >= OWED_MAX_CHUNKS {
+            let Some(d) = state.shed_one() else { break };
+            Self::count_drop(gauge, dropped_video, who, &d);
+        }
+        if behind_key {
+            state.owed.push_back(Owed::Chunk(chunk));
+        } else {
+            state.retry.push_back(chunk);
+        }
+        state.owed_since.get_or_insert_with(std::time::Instant::now);
+        gauge.high_water = gauge.high_water.max(state.owed_chunks());
+    }
+
+    fn count_drop(
+        gauge: &mut OwedGauge,
+        dropped_video: &mut Vec<(
+            PeerKeyId,
+            StreamId,
+            u8,
+            crate::transport::realtime_av::ChunkLayer,
+        )>,
+        who: &PeerKeyId,
+        d: &OwedChunk,
+    ) {
+        if d.audio {
+            gauge.dropped_audio += 1;
+        } else {
+            gauge.dropped_video += 1;
+            dropped_video.push((
+                who.clone(),
+                d.inner.stream_id(),
+                d.inner.codec_id(),
+                d.inner.layer(),
+            ));
+        }
+    }
+
+    /// R13 — video chunks the fan-out dropped from a full owed queue since
+    /// the last call, taken: `(leg, stream, codec_id, layer)`.
+    pub fn take_owed_video_drops(
+        &mut self,
+    ) -> Vec<(
+        PeerKeyId,
+        StreamId,
+        u8,
+        crate::transport::realtime_av::ChunkLayer,
+    )> {
+        std::mem::take(&mut self.owed_video_drops)
+    }
+
+    /// R13 — send control frames to every leg but `except`, never waiting:
+    /// a leg already owed anything gets them queued behind it; otherwise
+    /// each part goes now, and from the first the link refuses as congested
+    /// on, the rest are owed to the leg (with `key`, so the chunks it keys
+    /// wait behind it). A gone leg is pruned.
+    pub async fn send_control_owed(
+        &mut self,
+        except: &[PeerKeyId],
+        frames_for: &(dyn Fn(Option<usize>) -> Vec<Vec<u8>> + Send + Sync),
+        key: Option<OwedKey>,
+    ) -> Vec<(PeerKeyId, LegSend)> {
+        let mut report = Vec::with_capacity(self.subscribers.len());
+        let mut gone = Vec::new();
+        for (subscriber, state) in &mut self.subscribers {
+            if except.contains(subscriber) {
+                continue;
+            }
+            let frames = frames_for(state.sender.message_limit());
+            if frames.is_empty() {
+                continue;
+            }
+            state.settle_until = Some(std::time::Instant::now() + CONTROL_SETTLE);
+            let congested = self.test_congested.contains(subscriber);
+            let mut leg = LegSend::Sent;
+            let mut owe_from = None;
+            if !state.owed.is_empty() {
+                owe_from = Some(0);
+            } else {
+                for (i, frame) in frames.iter().enumerate() {
+                    let sent = if congested {
+                        Err(AvDispatcherError::Congested)
+                    } else {
+                        state.sender.send(frame).await
+                    };
+                    match sent {
+                        Ok(()) => {}
+                        Err(AvDispatcherError::Congested) => {
+                            owe_from = Some(i);
+                            break;
+                        }
+                        Err(AvDispatcherError::LinkGone(_)) => {
+                            gone.push(subscriber.clone());
+                            leg = LegSend::Gone;
+                            break;
+                        }
+                        Err(e) => {
+                            leg = LegSend::Failed(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(from) = owe_from {
+                for frame in frames.into_iter().skip(from) {
+                    state.owed.push_back(Owed::Control { frame, key });
+                }
+                state.owed_since.get_or_insert_with(std::time::Instant::now);
+                leg = LegSend::Queued;
+            }
+            report.push((subscriber.clone(), leg));
+        }
+        for subscriber in &gone {
+            self.subscribers.remove(subscriber);
+        }
+        report
+    }
+
+    /// R13 — send what each leg is owed, never waiting: per leg, owed audio
+    /// retries, then the owed queue in order (control parts and the chunks
+    /// they key), then owed video retries, each tried once, stopping at the
+    /// leg's first congested refusal. A chunk older than `stale` is dropped
+    /// unsent (the receiver would drop it by age). A leg whose member
+    /// `is_member` no longer names is cut, unsent. A leg whose owed head made
+    /// no progress for the stalled-leg rule is reported.
+    pub async fn drain_owed(
+        &mut self,
+        stale: std::time::Duration,
+        is_member: &(dyn Fn(&PeerKeyId) -> bool + Send + Sync),
+    ) -> DrainReport {
+        let mut report = DrainReport::default();
+        let now = std::time::Instant::now();
+        for (subscriber, state) in &mut self.subscribers {
+            if !state.is_owed() {
+                continue;
+            }
+            // The roll cuts a departed member's queue under the lock; this
+            // is the drain's own check, before every send.
+            if !is_member(subscriber) {
+                let n = state.owed.len() + state.retry.len();
+                state.owed.clear();
+                state.retry.clear();
+                state.owed_since = None;
+                self.owed_gauge.dropped_departed += n as u64;
+                continue;
+            }
+            // Age first: what the receiver would drop is not sent.
+            let mut dv = Vec::new();
+            let gauge = &mut self.owed_gauge;
+            state.retry.retain(|c| {
+                let keep = now.duration_since(c.at) <= stale;
+                if !keep {
+                    Self::count_drop(gauge, &mut dv, subscriber, c);
+                }
+                keep
+            });
+            state.owed.retain(|o| match o {
+                Owed::Chunk(c) => {
+                    let keep = now.duration_since(c.at) <= stale;
+                    if !keep {
+                        Self::count_drop(gauge, &mut dv, subscriber, c);
+                    }
+                    keep
+                }
+                Owed::Control { .. } => true,
+            });
+            report.dropped_video.extend(dv);
+            let congested_seam = self.test_congested.contains(subscriber);
+            let mut progressed = false;
+            let mut blocked = false;
+            let mut gone = false;
+            // Audio retries first, then the owed queue, then video retries.
+            let mut order: Vec<u8> = vec![0, 1, 2];
+            for phase in order.drain(..) {
+                if blocked || gone {
+                    break;
+                }
+                loop {
+                    let item: Option<Result<(Vec<u8>, Option<OwedKey>), OwedChunk>> = match phase {
+                        0 => {
+                            let i = state.retry.iter().position(|c| c.audio);
+                            i.and_then(|i| state.retry.remove(i)).map(Err)
+                        }
+                        1 => state.owed.pop_front().map(|o| match o {
+                            Owed::Control { frame, key } => Ok((frame, key)),
+                            Owed::Chunk(c) => Err(c),
+                        }),
+                        _ => state.retry.pop_front().map(Err),
+                    };
+                    let Some(item) = item else { break };
+                    match item {
+                        Ok((frame, key)) => {
+                            let sent = if congested_seam {
+                                Err(AvDispatcherError::Congested)
+                            } else {
+                                state.sender.send(&frame).await
+                            };
+                            match sent {
+                                Ok(()) => progressed = true,
+                                Err(AvDispatcherError::Congested) => {
+                                    // Back at the head, key and all.
+                                    blocked = true;
+                                    state.owed.push_front(Owed::Control { frame, key });
+                                    break;
+                                }
+                                Err(AvDispatcherError::LinkGone(_)) => {
+                                    gone = true;
+                                    break;
+                                }
+                                Err(_) => progressed = true,
+                            }
+                        }
+                        Err(chunk) => {
+                            let link_seq = state.next_link_seq;
+                            let unsent = self
+                                .unsent
+                                .get(&(chunk.inner.stream_id(), chunk.inner.epoch().0))
+                                .copied();
+                            let Ok((mut wire, v3)) = state.wire_for(&chunk.inner, link_seq, unsent)
+                            else {
+                                continue;
+                            };
+                            let mut sent = if congested_seam {
+                                Err(AvDispatcherError::Congested)
+                            } else {
+                                state.sender.send_media(&wire).await
+                            };
+                            if v3 && matches!(sent, Err(AvDispatcherError::ChunkTooLarge(_))) {
+                                if let Ok(w) = OutboundState::wire_v45(
+                                    &state.transit_key,
+                                    &state.link_id,
+                                    &chunk.inner,
+                                    link_seq,
+                                ) {
+                                    wire = w;
+                                    sent = state.sender.send_media(&wire).await;
+                                }
+                            }
+                            match sent {
+                                Ok(()) => {
+                                    progressed = true;
+                                    state.note_sent(&chunk.inner);
+                                    state.next_link_seq = state.next_link_seq.wrapping_add(1);
+                                    state.burns = 0;
+                                    state.last_media = Some(now);
+                                    self.owed_gauge.drained += 1;
+                                    report.sent.push((
+                                        chunk.inner,
+                                        subscriber.clone(),
+                                        link_seq,
+                                        wire.len() as u64,
+                                    ));
+                                }
+                                Err(AvDispatcherError::Congested) => {
+                                    blocked = true;
+                                    match phase {
+                                        1 => state.owed.push_front(Owed::Chunk(chunk)),
+                                        _ => state.retry.push_front(chunk),
+                                    }
+                                    break;
+                                }
+                                Err(AvDispatcherError::LinkGone(_)) => {
+                                    gone = true;
+                                    break;
+                                }
+                                Err(AvDispatcherError::ChunkTooLarge(_)) => {}
+                                Err(_) => {
+                                    state.next_link_seq = state.next_link_seq.wrapping_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if gone {
+                report.gone.push(subscriber.clone());
+                continue;
+            }
+            if !state.is_owed() {
+                state.owed_since = None;
+            } else if progressed {
+                state.owed_since = Some(now);
+            } else if state.owed_since.is_some_and(|since| {
+                crate::transport::direct_path::direct_leg_stalled(0, now.duration_since(since))
+            }) {
+                report.stalled.push(subscriber.clone());
+            }
+        }
+        for subscriber in &report.gone {
+            self.subscribers.remove(subscriber);
+        }
+        report.pending = self.has_owed();
+        report
+    }
     /// v45.1 (lead's R1) — mark `(stream, epoch)`'s chunks from `from` on
     /// as sealed and not yet sent (`None`: all sent).
     pub fn set_unsent(&mut self, stream: StreamId, epoch: u64, from: Option<u64>) {
@@ -765,6 +1305,9 @@ impl AvDispatcher {
                     burns: 0,
                     hop_v3: false,
                     last_sent: HashMap::new(),
+                    owed: VecDeque::new(),
+                    retry: VecDeque::new(),
+                    owed_since: None,
                 },
             );
         }
@@ -778,6 +1321,10 @@ impl AvDispatcher {
             link_seqs: crate::transport::realtime_av::LinkSeqLedger::default(),
             sent_counters: Vec::new(),
             unsent: HashMap::new(),
+            owed_mode: false,
+            owed_gauge: OwedGauge::default(),
+            test_congested: HashSet::new(),
+            owed_video_drops: Vec::new(),
         })
     }
 
@@ -1106,6 +1653,24 @@ impl AvDispatcher {
                 report.push((subscriber.clone(), LegSend::FilteredByPolicy));
                 continue;
             }
+            // R13 — a chunk keyed by a binding this leg is still owed never
+            // goes ahead of it.
+            if self.owed_mode && state.owed_key_for(inner) {
+                Self::owe_chunk(
+                    &mut self.owed_gauge,
+                    &mut self.owed_video_drops,
+                    subscriber,
+                    state,
+                    OwedChunk {
+                        inner: inner.clone(),
+                        at: std::time::Instant::now(),
+                        audio: inner.codec_id() == crate::transport::realtime_av::CODEC_OPAQUE,
+                    },
+                    true,
+                );
+                report.push((subscriber.clone(), LegSend::Queued));
+                continue;
+            }
             let link_seq = state.next_link_seq;
             let unsent = self
                 .unsent
@@ -1131,14 +1696,39 @@ impl AvDispatcher {
                 state.settle_until = Some(state.settle_until.map_or(until, |u| u.max(until)));
             }
             state.last_media = Some(now);
-            let mut sent = state.sender.send_media(&wire).await;
-            while matches!(sent, Err(AvDispatcherError::Congested))
-                && state
-                    .settle_until
+            let mut sent = if self.test_congested.contains(subscriber) {
+                Err(AvDispatcherError::Congested)
+            } else {
+                state.sender.send_media(&wire).await
+            };
+            let settling = |st: &OutboundState| {
+                st.settle_until
                     .is_some_and(|until| std::time::Instant::now() < until)
-            {
-                tokio::time::sleep(SETTLE_RETRY).await;
-                sent = state.sender.send_media(&wire).await;
+            };
+            if self.owed_mode {
+                // R13 — a settling leg's congested chunk is owed to it and
+                // sent from the drain: nothing sleeps in the send loop.
+                if matches!(sent, Err(AvDispatcherError::Congested)) && settling(state) {
+                    Self::owe_chunk(
+                        &mut self.owed_gauge,
+                        &mut self.owed_video_drops,
+                        subscriber,
+                        state,
+                        OwedChunk {
+                            inner: inner.clone(),
+                            at: now,
+                            audio: inner.codec_id() == crate::transport::realtime_av::CODEC_OPAQUE,
+                        },
+                        false,
+                    );
+                    report.push((subscriber.clone(), LegSend::Queued));
+                    continue;
+                }
+            } else {
+                while matches!(sent, Err(AvDispatcherError::Congested)) && settling(state) {
+                    tokio::time::sleep(SETTLE_RETRY).await;
+                    sent = state.sender.send_media(&wire).await;
+                }
             }
             // W27 — a v3 chunk the leg cannot carry (3 bytes over its limit,
             // a frame cut before the leg turned v3) goes in the v45.0.0
@@ -1432,6 +2022,9 @@ impl AvDispatcher {
                 burns: 0,
                 hop_v3: false,
                 last_sent: HashMap::new(),
+                owed: VecDeque::new(),
+                retry: VecDeque::new(),
+                owed_since: None,
             },
         );
         Ok(())
@@ -1453,6 +2046,7 @@ impl AvDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn stream(seed: u8) -> StreamId {
         StreamId([seed; 32])
@@ -1628,6 +2222,198 @@ mod tests {
             link_id: name.as_bytes().to_vec(),
             outbound_send: Box::new(RefusingSender { err }),
         }
+    }
+
+    /// R13 — a chunk of `stream` at epoch 1, `codec`, `seq`.
+    fn chunk_of(dek: &EpochDek, stream_id: StreamId, codec: u8, seq: u64) -> InnerSealed {
+        seal_av_inner(
+            &[0x42; 32],
+            dek,
+            stream_id,
+            Epoch(1),
+            ChunkSeq(seq),
+            codec,
+            ChunkLayer::BASE,
+        )
+        .expect("inner seal")
+    }
+
+    fn owed_pair() -> (
+        AvDispatcher,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let (tx_x, rx_x) = mpsc::unbounded_channel();
+        let (tx_y, rx_y) = mpsc::unbounded_channel();
+        let mut d = publisher_over(vec![healthy("x", tx_x), healthy("y", tx_y)]);
+        d.set_owed_mode(true);
+        (d, rx_x, rx_y)
+    }
+
+    fn drained(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<Vec<u8>> {
+        let mut v = Vec::new();
+        while let Ok(f) = rx.try_recv() {
+            v.push(f);
+        }
+        v
+    }
+
+    const BINDING_PART: &[u8] = b"PART-OF-THE-BINDING";
+
+    /// R13 — on a congested leg a binding is OWED, never waited out, and
+    /// only the chunks it keys wait behind it: a chunk of another stream (a
+    /// share's binding is owed, the camera's audio is not keyed by it) goes
+    /// out as today (retried from the drain while the leg settles, audio
+    /// first), and the uncongested leg gets everything at once. On the
+    /// congested leg the binding arrives before any chunk it keys.
+    #[tokio::test]
+    async fn only_what_a_binding_keys_waits_behind_it_on_a_congested_leg() {
+        let dek = EpochDek::from_bytes(dek_bytes());
+        let (mut d, mut rx_x, mut rx_y) = owed_pair();
+        let share = stream(9);
+        let camera = stream(8);
+        let key = OwedKey {
+            stream: share,
+            epoch: 1,
+            from_seq: 0,
+        };
+        d.set_congested_for_test(&"x".to_owned(), true);
+        let r = d
+            .send_control_owed(&[], &|_| vec![BINDING_PART.to_vec(); 3], Some(key))
+            .await;
+        for (who, leg) in &r {
+            match who.as_str() {
+                "x" => assert!(matches!(leg, LegSend::Queued), "x is owed it"),
+                _ => assert!(matches!(leg, LegSend::Sent), "y got it"),
+            }
+        }
+        // The share's video is keyed by the owed binding: queued on x.
+        let video = chunk_of(&dek, share, 0x04, 0);
+        let r = d.publish_inner_report(&video).await.expect("fan-out");
+        assert!(r
+            .iter()
+            .any(|(w, l)| w == "x" && matches!(l, LegSend::Queued)));
+        // The camera's audio is not keyed by it: tried now (congested, the
+        // leg settles), owed as a retry, never behind the binding.
+        let audio = chunk_of(&dek, camera, CODEC_OPAQUE, 0);
+        let r = d.publish_inner_report(&audio).await.expect("fan-out");
+        assert!(r
+            .iter()
+            .any(|(w, l)| w == "x" && matches!(l, LegSend::Queued)));
+        assert_eq!(
+            drained(&mut rx_y).len(),
+            3 + 2,
+            "y: the binding and both chunks"
+        );
+        assert!(drained(&mut rx_x).is_empty(), "x: nothing yet");
+        let g = d.owed_gauge();
+        assert_eq!((g.legs, g.chunks), (1, 2));
+        // Congestion clears: the drain sends the audio retry FIRST, then the
+        // binding, then the chunk it keys.
+        d.set_congested_for_test(&"x".to_owned(), false);
+        let rep = d.drain_owed(Duration::from_millis(800), &|_| true).await;
+        assert!(!rep.pending);
+        let got = drained(&mut rx_x);
+        assert_eq!(got.len(), 5);
+        let opened = |w: &[u8], c: u64| {
+            let sealed = SealedAvChunk::from_bytes(w).expect("a chunk");
+            crate::transport::realtime_av::open_av_outer(&sealed, &[0x31; 32], b"x", c)
+                .expect("opens")
+                .stream_id()
+        };
+        assert_eq!(opened(&got[0], 0), camera, "audio first");
+        assert!(
+            got[1..4].iter().all(|f| f == BINDING_PART),
+            "then the binding"
+        );
+        assert_eq!(opened(&got[4], 1), share, "then the chunk it keys");
+        assert_eq!(d.owed_gauge().drained, 2);
+    }
+
+    /// R13 — the drain checks membership before every send: a leg whose
+    /// member left is cut, unsent, counted. Mutation (no check): x gets the
+    /// binding and the chunk.
+    #[tokio::test]
+    async fn the_drain_never_sends_a_departed_members_owed_work() {
+        let dek = EpochDek::from_bytes(dek_bytes());
+        let (mut d, mut rx_x, _rx_y) = owed_pair();
+        let key = OwedKey {
+            stream: stream(8),
+            epoch: 1,
+            from_seq: 0,
+        };
+        d.set_congested_for_test(&"x".to_owned(), true);
+        let _ = d
+            .send_control_owed(&[], &|_| vec![BINDING_PART.to_vec()], Some(key))
+            .await;
+        let _ = d
+            .publish_inner_report(&chunk_of(&dek, stream(8), 0x04, 0))
+            .await
+            .expect("fan-out");
+        d.set_congested_for_test(&"x".to_owned(), false);
+        let rep = d
+            .drain_owed(Duration::from_millis(800), &|m: &String| m != "x")
+            .await;
+        assert!(!rep.pending);
+        assert!(
+            drained(&mut rx_x).is_empty(),
+            "nothing reaches a departed member"
+        );
+        assert_eq!(d.owed_gauge().dropped_departed, 2);
+    }
+
+    /// R13 — an owed queue is bounded by count and age: full, it drops video
+    /// before audio, oldest first, and reports the video (its leg needs a
+    /// switch point); a chunk past the receiver's stale budget is dropped
+    /// unsent.
+    #[tokio::test]
+    async fn an_owed_queue_drops_video_before_audio_and_stale_before_sending() {
+        let dek = EpochDek::from_bytes(dek_bytes());
+        let (mut d, mut rx_x, _rx_y) = owed_pair();
+        let key = OwedKey {
+            stream: stream(8),
+            epoch: 1,
+            from_seq: 0,
+        };
+        d.set_congested_for_test(&"x".to_owned(), true);
+        let _ = d
+            .send_control_owed(&[], &|_| vec![BINDING_PART.to_vec()], Some(key))
+            .await;
+        // One video, then audio to the bound: the video goes first.
+        let _ = d
+            .publish_inner_report(&chunk_of(&dek, stream(8), 0x04, 0))
+            .await
+            .expect("fan-out");
+        for seq in 1..=OWED_MAX_CHUNKS as u64 {
+            let _ = d
+                .publish_inner_report(&chunk_of(&dek, stream(8), CODEC_OPAQUE, seq))
+                .await
+                .expect("fan-out");
+        }
+        let g = d.owed_gauge();
+        assert_eq!(g.chunks, OWED_MAX_CHUNKS);
+        assert_eq!((g.dropped_video, g.dropped_audio), (1, 0));
+        let drops = d.take_owed_video_drops();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].0, "x");
+        // One more: now the oldest audio goes.
+        let _ = d
+            .publish_inner_report(&chunk_of(&dek, stream(8), CODEC_OPAQUE, 999))
+            .await
+            .expect("fan-out");
+        assert_eq!(d.owed_gauge().dropped_audio, 1);
+        // Stale: past the budget, nothing is sent but the binding.
+        d.set_congested_for_test(&"x".to_owned(), false);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let rep = d.drain_owed(Duration::from_millis(1), &|_| true).await;
+        assert!(!rep.pending);
+        let got = drained(&mut rx_x);
+        assert_eq!(got, vec![BINDING_PART.to_vec()], "only the binding went");
+        assert_eq!(
+            d.owed_gauge().dropped_audio,
+            1 + OWED_MAX_CHUNKS as u64,
+            "every owed audio aged out"
+        );
     }
 
     /// W27 — a v3 leg's chunks open only as hop layout v3 (the format byte

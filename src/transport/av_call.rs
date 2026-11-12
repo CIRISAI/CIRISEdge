@@ -411,6 +411,10 @@ pub enum LegOutcome {
     Gone,
     /// Any other send failure.
     Failed(String),
+    /// R13 — owed to the leg: queued behind a binding it is still owed, or
+    /// retried from the owed drain after a congested refusal while it
+    /// settled. Not a loss.
+    Queued,
 }
 
 /// What [`Call::publish`] did.
@@ -2115,6 +2119,9 @@ struct OutLeg {
     /// The leg's media settings: timed, and (leviculum#102) whether media
     /// rides datagrams, which sets the carrier the budget follows.
     media: Arc<crate::transport::realtime_av_runtime::MediaTtl>,
+    /// The leg's direct (punched) anchor, read before its sender moved into
+    /// the dispatcher: what the stalled-leg rule's fall-back needs.
+    anchor: Option<[u8; 16]>,
 }
 
 /// One copy of a frame, on its way to the reorder window.
@@ -2143,6 +2150,8 @@ struct Shared {
     transport: Arc<ReticulumTransport>,
     lifecycle: Arc<ScopeLifecycle>,
     publisher: Mutex<Publisher>,
+    /// R13 — woken when a send left a leg owed anything ([`owed_loop`]).
+    owed_notify: tokio::sync::Notify,
     keys: KeyRing,
     out_legs: StdMutex<HashMap<String, OutLeg>>,
     dialling: StdMutex<HashMap<String, Instant>>,
@@ -3032,7 +3041,14 @@ impl Call {
             room_group: room_group.clone(),
             transport,
             lifecycle,
-            publisher: Mutex::new(publisher),
+            publisher: Mutex::new({
+                let mut publisher = publisher;
+                // R13 — congested work is owed to its leg and drained by
+                // `owed_loop`, never slept on under this lock.
+                publisher.dispatcher_mut().set_owed_mode(true);
+                publisher
+            }),
+            owed_notify: tokio::sync::Notify::new(),
             keys: KeyRing {
                 room_group,
                 held: StdMutex::new(HashMap::new()),
@@ -3144,6 +3160,7 @@ impl Call {
                 Arc::clone(&counts),
             )),
             tokio::spawn(watch_loop(Arc::clone(&shared))),
+            tokio::spawn(owed_loop(Arc::clone(&shared))),
         ];
         reconcile_legs(&shared);
         let call = Self {
@@ -3827,6 +3844,37 @@ impl Call {
             .relay_inner_report(inner, &exclude)
             .await
             .is_ok_and(|r| r.iter().any(|(_, leg)| matches!(leg, LegSend::Sent)))
+    }
+
+    /// R13 — the owed queues (`realtime_av_dispatcher::OwedGauge`): legs
+    /// owed anything now, chunks owed now, the most one leg was ever owed,
+    /// and what was dropped from them (video, audio, a departed member's) or
+    /// drained. None of it is link loss: no loss window or uplink meter
+    /// reads it.
+    pub async fn owed_gauge(&self) -> crate::transport::realtime_av_dispatcher::OwedGauge {
+        self.inner
+            .shared
+            .publisher
+            .lock()
+            .await
+            .dispatcher_mut()
+            .owed_gauge()
+    }
+
+    /// R13 test seam: every send on this node's leg to `member` reads as
+    /// congested while `on` (what it is owed waits in its owed queue).
+    #[doc(hidden)]
+    pub async fn congest_leg_for_test(&self, member: &str, on: bool) {
+        self.inner
+            .shared
+            .publisher
+            .lock()
+            .await
+            .dispatcher_mut()
+            .set_congested_for_test(&member.to_owned(), on);
+        if !on {
+            self.inner.shared.owed_notify.notify_one();
+        }
     }
 
     /// Test seam: re-send this stream's binding on every leg now, as the
@@ -4690,15 +4738,45 @@ async fn send_bindings_on(
                 .filter(|l| !a.sends_binding_v2_to(l))
                 .collect::<Vec<_>>()
         };
-        publisher
+        let report = publisher
             .dispatcher_mut()
-            .send_control_report(&not_v2, &|limit| StreamKeyBinding::parts(v2, limit))
+            .send_control_owed(
+                &not_v2,
+                &|limit| StreamKeyBinding::parts(v2, limit),
+                owed_key_of(v2),
+            )
             .await;
+        note_owed(shared, &report);
     }
-    publisher
+    // R13 — never waited out under the lock: a congested leg is owed the
+    // rest, and the chunks this binding keys wait behind it on that leg.
+    let report = publisher
         .dispatcher_mut()
-        .send_control_report(&[], &|limit| StreamKeyBinding::parts(wire, limit))
+        .send_control_owed(
+            &[],
+            &|limit| StreamKeyBinding::parts(wire, limit),
+            owed_key_of(wire),
+        )
         .await;
+    note_owed(shared, &report);
+}
+
+/// R13 — the key a binding's wire delivers: its stream and epoch, from its
+/// in-epoch upgrade's first sequence (0 otherwise).
+fn owed_key_of(wire: &[u8]) -> Option<crate::transport::realtime_av_dispatcher::OwedKey> {
+    let b = StreamKeyBinding::from_bytes(wire).ok()?;
+    Some(crate::transport::realtime_av_dispatcher::OwedKey {
+        stream: b.stream,
+        epoch: b.epoch.0,
+        from_seq: b.v3.and_then(|v| v.upgrade).map_or(0, |(first, _)| first),
+    })
+}
+
+/// R13 — wake the owed drain when a send left anything owed.
+fn note_owed(shared: &Shared, report: &[(String, LegSend)]) {
+    if report.iter().any(|(_, l)| matches!(l, LegSend::Queued)) {
+        shared.owed_notify.notify_one();
+    }
 }
 
 /// v45 — roll one share to epoch `to`: its new DEK and chunk key, bound on
@@ -5088,7 +5166,7 @@ async fn send_pieces(
         let publisher: &mut Publisher = held.as_mut().expect("held");
         let mut exclude: Vec<String> = outcome
             .iter()
-            .filter(|(_, o)| **o != LegOutcome::Delivered)
+            .filter(|(_, o)| !matches!(o, LegOutcome::Delivered | LegOutcome::Queued))
             .map(|(p, _)| p.clone())
             .collect();
         // Only once the window has measured a gap (two rounds in): before
@@ -5110,7 +5188,7 @@ async fn send_pieces(
         .await?;
         for (peer, o) in legs {
             match outcome.get(&peer) {
-                Some(prev) if *prev != LegOutcome::Delivered => {}
+                Some(prev) if !matches!(prev, LegOutcome::Delivered | LegOutcome::Queued) => {}
                 _ => {
                     outcome.insert(peer, o);
                 }
@@ -5178,6 +5256,7 @@ async fn send_own_chunk(
         .map_err(|e| CallError::Plumbing(e.to_string()))?;
     note_sent_for_nack(shared, publisher.dispatcher_mut(), inner, wire_len);
     note_leg_outcomes(shared, publisher.dispatcher_mut(), &report, wire_len);
+    note_owed(shared, &report);
     Shared::lock(&shared.alm).on_own_published_on(stream, wire_len, base_or_audio);
     shared.published.fetch_add(1, Ordering::Relaxed);
     Ok(report
@@ -5201,6 +5280,7 @@ fn leg_outcome(leg: LegSend) -> LegOutcome {
         LegSend::Failed(AvDispatcherError::Congested) => LegOutcome::Congested,
         LegSend::Failed(AvDispatcherError::ChunkTooLarge(_)) => LegOutcome::TooLarge,
         LegSend::Failed(e) => LegOutcome::Failed(e.to_string()),
+        LegSend::Queued => LegOutcome::Queued,
     }
 }
 
@@ -5605,6 +5685,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
     let seal_key = link.transit.seal_key();
     let link_id = link.link_id;
     let media_ttl = link.sender.media_ttl();
+    let anchor = link.sender.direct_anchor();
     let leg_inbound = link.inbound;
     // R13 — the bindings go out on the new link BEFORE the publisher lock:
     // a fresh Channel window takes ~10 parts per binding at a few per RTT,
@@ -5695,6 +5776,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
             link_id,
             channel_limit,
             media: Arc::clone(&media_ttl),
+            anchor,
         },
     );
     // ALM C5 — media to a peer that takes timed frames rides them; one that
@@ -6676,46 +6758,45 @@ async fn send_binding_paced(
     except: &[String],
     gap: Option<Duration>,
 ) {
+    // R13 — nothing waits: a congested leg is owed the rest of the binding
+    // (and, when this binding keys chunks, those chunks wait behind it on
+    // that leg), sent from the owed drain.
+    let key = owed_key_of(wire);
+    let Some(gap) = gap else {
+        let report = shared
+            .publisher
+            .lock()
+            .await
+            .dispatcher_mut()
+            .send_control_owed(except, &|limit| StreamKeyBinding::parts(wire, limit), key)
+            .await;
+        note_owed(shared, &report);
+        return;
+    };
     for i in 0.. {
         let more = AtomicBool::new(false);
-        // R13 — a congested leg is retried with the lock let go: one fresh
-        // leg's full window no longer holds every publish behind it.
-        let mut skip: Vec<String> = except.to_vec();
-        let until = tokio::time::Instant::now() + PACED_PART_BUDGET;
-        loop {
-            let report = shared
-                .publisher
-                .lock()
-                .await
-                .dispatcher_mut()
-                .send_control_once(&skip, &|limit| {
+        let report = shared
+            .publisher
+            .lock()
+            .await
+            .dispatcher_mut()
+            .send_control_owed(
+                except,
+                &|limit| {
                     let part = StreamKeyBinding::parts(wire, limit).into_iter().nth(i);
                     if part.is_some() {
                         more.store(true, Ordering::Relaxed);
                     }
                     part.into_iter().collect()
-                })
-                .await;
-            let mut congested = false;
-            for (leg, sent) in report {
-                if matches!(sent, LegSend::Failed(AvDispatcherError::Congested)) {
-                    congested = true;
-                } else {
-                    skip.push(leg);
-                }
-            }
-            if !congested || tokio::time::Instant::now() >= until {
-                break;
-            }
-            tokio::time::sleep(PATIENT_RETRY).await;
-        }
+                },
+                key,
+            )
+            .await;
+        note_owed(shared, &report);
         if !more.load(Ordering::Relaxed) {
             return;
         }
-        match gap {
-            Some(gap) => tokio::time::sleep(gap).await,
-            None => tokio::task::yield_now().await,
-        }
+        tokio::time::sleep(gap).await;
     }
 }
 
@@ -6745,10 +6826,6 @@ async fn control_to(shared: &Arc<Shared>, peer: &str, frame: &[u8]) -> Option<Le
         }
     }
 }
-
-/// R13 — how long one paced binding part keeps retrying a congested leg
-/// (the dispatcher's own control retry: 20 tries 10 ms apart).
-const PACED_PART_BUDGET: Duration = Duration::from_millis(200);
 
 /// Re-send this stream's current binding on every leg (a receiver whose
 /// inbound queue dropped a part gets it again).
@@ -6952,6 +7029,7 @@ async fn forward(
     {
         note_sent_for_nack(shared, publisher.dispatcher_mut(), inner, wire_len);
         note_leg_outcomes(shared, publisher.dispatcher_mut(), &report, wire_len);
+        note_owed(shared, &report);
         let sent = report
             .iter()
             .filter(|(_, leg)| matches!(leg, LegSend::Sent))
@@ -6981,8 +7059,26 @@ fn note_sent_for_nack(
     inner: &crate::transport::realtime_av::InnerSealed,
     wire_len: u64,
 ) {
-    use crate::transport::realtime_av_alm::controller::wire::CAP_FRAGMENT_NACK;
     let counters = dispatcher.take_sent_counters();
+    index_sent(shared, inner, counters, wire_len);
+    // R13 — video a full owed queue dropped: that leg needs a switch point.
+    let dropped = dispatcher.take_owed_video_drops();
+    if !dropped.is_empty() {
+        let s = Arc::clone(shared);
+        tokio::spawn(async move { ask_switch_points(&s, dropped).await });
+    }
+}
+
+/// v45.1 §e.1 / R13 — what a fan-out (or the owed drain) put on the wire:
+/// the counters each leg carried `inner` at, indexed for RECV and, for a
+/// resendable chunk, for NACK.
+fn index_sent(
+    shared: &Arc<Shared>,
+    inner: &crate::transport::realtime_av::InnerSealed,
+    counters: Vec<(String, u64, u64)>,
+    wire_len: u64,
+) {
+    use crate::transport::realtime_av_alm::controller::wire::CAP_FRAGMENT_NACK;
     if counters.is_empty() {
         return;
     }
@@ -7585,6 +7681,119 @@ async fn announce_attendees(shared: &Arc<Shared>) {
     for key_id in fresh {
         shared.emit(CallEvent::AttendeeJoined { key_id });
     }
+}
+
+/// R13 — **the owed drain**: sends what each leg is owed (binding parts the
+/// link refused as congested and the chunks they key, and chunks refused
+/// while a leg settled), each tried once per round with the publisher lock
+/// held only for the tries, never for a wait; every [`PATIENT_RETRY`] while
+/// anything is owed, else asleep until a send owes something. A chunk past
+/// [`MEDIA_STALE_BUDGET`] (the receiver's own stale drop) is dropped unsent;
+/// a departed member's queue is cut; a leg whose owed head makes no progress
+/// for the stalled-leg rule (`direct_path::direct_leg_stalled`) is handled
+/// as that rule handles a stalled leg.
+async fn owed_loop(shared: Arc<Shared>) {
+    loop {
+        shared.owed_notify.notified().await;
+        loop {
+            if shared.ended.load(Ordering::Relaxed) {
+                return;
+            }
+            let members: std::collections::HashSet<String> =
+                Shared::lock(&shared.members).iter().cloned().collect();
+            let report = {
+                let mut p = shared.publisher.lock().await;
+                p.dispatcher_mut()
+                    .drain_owed(MEDIA_STALE_BUDGET, &|m: &String| members.contains(m))
+                    .await
+            };
+            for (inner, peer, counter, bytes) in report.sent {
+                index_sent(&shared, &inner, vec![(peer, counter, bytes)], bytes);
+            }
+            if !report.dropped_video.is_empty() {
+                ask_switch_points(&shared, report.dropped_video).await;
+            }
+            for peer in report.gone {
+                Shared::lock(&shared.out_legs).remove(&peer);
+                Shared::lock(&shared.alm).on_child_link_down(&peer);
+            }
+            for peer in report.stalled {
+                fall_back_stalled_leg(&shared, &peer).await;
+            }
+            if !report.pending {
+                break;
+            }
+            tokio::time::sleep(PATIENT_RETRY).await;
+        }
+    }
+}
+
+/// R13 — video an owed queue dropped (full, or aged past the receiver's
+/// stale budget): each `(leg, stream, codec, layer)` needs a switch point,
+/// asked for by the existing mechanism, as if the leg had asked
+/// (`KEYFRAME_REQUEST`: raised to the app for an own stream, coalesced and
+/// sent up for a relayed one).
+async fn ask_switch_points(
+    shared: &Arc<Shared>,
+    dropped: Vec<(
+        String,
+        StreamId,
+        u8,
+        crate::transport::realtime_av::ChunkLayer,
+    )>,
+) {
+    use crate::transport::realtime_av_alm::controller::wire::KeyframeRequest;
+    let mut seen = std::collections::HashSet::new();
+    for (leg, stream, codec_id, layer) in dropped {
+        if !seen.insert((leg.clone(), stream, codec_id, layer)) {
+            continue;
+        }
+        let r = KeyframeRequest {
+            stream,
+            codec_id,
+            layer,
+            since: None,
+            cold: false,
+        };
+        let published_last = Shared::lock(&shared.frame_seqs)
+            .get(&(stream, codec_id, layer))
+            .map(|next| next.wrapping_sub(1));
+        let received_last = Shared::lock(&shared.newest_frame_seq)
+            .get(&(stream, codec_id, layer))
+            .copied();
+        let (out, event) =
+            Shared::lock(&shared.alm).on_keyframe_request(&leg, r, published_last, received_last);
+        if let Some(e) = event {
+            shared.emit(e);
+        }
+        send_alm(shared, out).await;
+    }
+}
+
+/// R13 — a leg whose owed work made no progress for the stalled-leg rule:
+/// handled as that rule handles a stalled direct leg
+/// (`ReticulumTransport::fall_back_from_direct`, counted
+/// `direct_link_leg_fell_back`): its path is retired if punched and the leg
+/// closed, and the member is dialled again.
+async fn fall_back_stalled_leg(shared: &Arc<Shared>, peer: &str) {
+    let Some(leg) = Shared::lock(&shared.out_legs).remove(peer) else {
+        return;
+    };
+    tracing::info!(
+        peer = %peer,
+        link = %hex::encode(leg.link_id),
+        "call leg: owed work made no progress for the stalled-leg rule — closed (R13)"
+    );
+    shared
+        .publisher
+        .lock()
+        .await
+        .remove_subscriber(&peer.to_owned());
+    Shared::lock(&shared.alm).on_child_link_down(peer);
+    shared
+        .transport
+        .fall_back_from_direct(leg.link_id, leg.anchor)
+        .await;
 }
 
 /// Follow the room: roll when its epoch moves, keep every member's leg up.
