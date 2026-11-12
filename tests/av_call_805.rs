@@ -697,6 +697,9 @@ fn counted_loss(nodes: &[Node], calls: &[&Call]) -> u64 {
                 "av_frame_expired_late",
                 "av_frame_stale_dropped",
                 "alm_shed",
+                // A chunk whose epoch's DEK this node no longer holds (it
+                // arrived after the room rolled past it): counted, so loss.
+                "av_call_frame_no_key",
             ]
             .iter()
             .map(|label| av(&n.metrics, label))
