@@ -3207,6 +3207,9 @@ pub struct ReticulumTransport {
     /// W27 test seam: calls joined on this node send every leg hop layout v3
     /// ([`Self::set_av_hop_v3_for_test`]). False in production.
     av_hop_v3: std::sync::atomic::AtomicBool,
+    /// v45.1 frame auth test seam
+    /// ([`Self::set_av_manifest_for_test`]). False in production.
+    av_manifest: std::sync::atomic::AtomicBool,
     /// leviculum#102 — the host's A/V datagram lever
     /// ([`Self::set_av_datagrams_enabled`]). Default on.
     av_datagrams_enabled: Arc<std::sync::atomic::AtomicBool>,
@@ -4420,6 +4423,7 @@ impl ReticulumTransport {
             av_datagram_fold: Arc::default(),
             av_caps_withheld: std::sync::atomic::AtomicU32::new(0),
             av_hop_v3: std::sync::atomic::AtomicBool::new(false),
+            av_manifest: std::sync::atomic::AtomicBool::new(false),
             av_datagrams_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             av_layer_requests: std::sync::atomic::AtomicBool::new(false),
             av_dialed_peer: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -6222,6 +6226,24 @@ impl ReticulumTransport {
     pub fn set_av_hop_v3_for_test(&self, on: bool) {
         self.av_hop_v3
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// v45.1 frame-auth test seam — calls joined on this node from now on
+    /// bind every epoch's chunk key with a v3 binding in manifest mode
+    /// (`45.1-frame-auth.md` §5.1, `auth = 1`) and send only it, as if every
+    /// member had said CAPS bit 10; their video goes out in manifest form.
+    #[doc(hidden)]
+    pub fn set_av_manifest_for_test(&self, on: bool) {
+        self.av_manifest
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether [`Self::set_av_manifest_for_test`] is on (false in
+    /// production).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn av_manifest_for_test(&self) -> bool {
+        self.av_manifest.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether [`Self::set_av_hop_v3_for_test`] is on (false in production).

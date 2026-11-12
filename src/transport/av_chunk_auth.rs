@@ -1100,6 +1100,26 @@ impl StreamKeyBinding {
         chunk_key: [u8; 32],
         v2: Option<V2Members>,
     ) -> Result<Self, ChunkKeyError> {
+        Self::sign_v3(signer, room, join_nonce, stream, epoch, chunk_key, v2, None).await
+    }
+
+    /// v45.1 (`45.1-frame-auth.md` §5.1) — [`Self::sign_v2`], and with `v3`
+    /// a v3 binding (its own label, `auth`, and an in-epoch upgrade's
+    /// `first_seq` and `prev_key`).
+    ///
+    /// # Errors
+    /// As [`Self::sign`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sign_v3(
+        signer: &LocalSigner,
+        room: &str,
+        join_nonce: [u8; 32],
+        stream: StreamId,
+        epoch: Epoch,
+        chunk_key: [u8; 32],
+        v2: Option<V2Members>,
+        v3: Option<V3Members>,
+    ) -> Result<Self, ChunkKeyError> {
         let explicit_v2 = v2.is_some();
         let (codecs, replaces, end, final_seq, kind, framing) = match v2 {
             Some(m) => (
@@ -1134,7 +1154,7 @@ impl StreamKeyBinding {
             kind,
             framing,
             explicit_v2,
-            v3: None,
+            v3,
         };
         let (ed_b64, pq_b64) =
             crate::identity::sign_bound_hybrid(signer, &b.signed_bytes(), "stream key binding")
@@ -1902,34 +1922,36 @@ impl ChunkAuth {
                     upgrade,
                 },
             );
-            return Ok(());
-        }
-        let v2 = binding.version() == BINDING_VERSION_V2;
-        // The v1 and v2 encodings of one (stream, epoch) bind the same key:
-        // keep both, to forward each to the peers that take it.
-        let (mut wire_v1, mut wire_v2, mut framing) = match held.bound.get(&(stream, epoch)) {
-            Some(b) if b.key == binding.chunk_key => (b.wire.clone(), b.wire_v2.clone(), b.framing),
-            _ => (None, None, FRAMING_NONE),
-        };
-        if v2 {
-            wire_v2 = Some(wire);
-            framing = binding.framing;
         } else {
-            wire_v1 = Some(wire);
+            let v2 = binding.version() == BINDING_VERSION_V2;
+            // The v1 and v2 encodings of one (stream, epoch) bind the same key:
+            // keep both, to forward each to the peers that take it.
+            let (mut wire_v1, mut wire_v2, mut framing) = match held.bound.get(&(stream, epoch)) {
+                Some(b) if b.key == binding.chunk_key => {
+                    (b.wire.clone(), b.wire_v2.clone(), b.framing)
+                }
+                _ => (None, None, FRAMING_NONE),
+            };
+            if v2 {
+                wire_v2 = Some(wire);
+                framing = binding.framing;
+            } else {
+                wire_v1 = Some(wire);
+            }
+            held.bound.insert(
+                (stream, epoch),
+                Bound {
+                    publisher: Arc::clone(&publisher),
+                    key: binding.chunk_key,
+                    wire: wire_v1,
+                    wire_v2,
+                    framing,
+                    wire_v3: None,
+                    auth: AUTH_PER_CHUNK,
+                    upgrade: None,
+                },
+            );
         }
-        held.bound.insert(
-            (stream, epoch),
-            Bound {
-                publisher: Arc::clone(&publisher),
-                key: binding.chunk_key,
-                wire: wire_v1,
-                wire_v2,
-                framing,
-                wire_v3: None,
-                auth: AUTH_PER_CHUNK,
-                upgrade: None,
-            },
-        );
         // The two newest epochs of the stream.
         epochs.push(epoch);
         epochs.sort_unstable();
@@ -2064,6 +2086,23 @@ impl ChunkAuth {
             .get(&(stream, epoch.0))
             .filter(|b| b.wire_v2.is_some())
             .map(|b| b.framing)
+    }
+
+    /// v45.1 — the signed framing of chunk `seq` of `(stream, epoch)`: a
+    /// v3 binding's (below an in-epoch upgrade's `first_seq`, the framing
+    /// of the v1/v2 binding it upgraded), else the v2 binding's, else
+    /// `None` (no binding states one).
+    #[must_use]
+    pub fn signed_framing(&self, stream: StreamId, epoch: Epoch, seq: u64) -> Option<u8> {
+        let held = self.held();
+        let b = held.bound.get(&(stream, epoch.0))?;
+        if b.wire_v3.is_some() {
+            return Some(match b.upgrade.as_ref() {
+                Some(u) if seq < u.first_seq => u.prev_framing,
+                _ => b.framing,
+            });
+        }
+        b.wire_v2.as_ref().map(|_| b.framing)
     }
 
     /// v45 — whether any epoch of `stream` is bound here.

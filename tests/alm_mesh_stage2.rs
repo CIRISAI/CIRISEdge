@@ -1451,6 +1451,98 @@ async fn wait_view_settled(
     }
 }
 
+/// **Manifest mode, end to end** (v45.1, `45.1-frame-auth.md` §5.5, §6.1;
+/// the test seam stands for every member's CAPS bit 10). B binds its epoch
+/// with one v3 binding (`auth = 1`) and publishes a 30 KB keyframe (a
+/// switch point), then 3 KB P-frames with Opus between them. A installs the
+/// v3 binding, verifies each frame by its head's signature and every other
+/// fragment by one hash, and hands every video frame out whole and
+/// byte-identical and every audio frame as sent. The keyframe takes fewer
+/// chunks than the per-chunk cut (covered fragments carry 71 more bytes
+/// each); nothing is refused. Mutation: publish ignoring the mode (the
+/// per-chunk cut under a manifest binding), every video chunk is refused
+/// `av_chunk_mode_mismatch` and A gets no video.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn manifest_video_arrives_whole_in_fewer_chunks() {
+    use ciris_edge::transport::av_call::PublishOptions;
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    use ciris_edge::transport::realtime_av::{CODEC_OPAQUE, CODEC_TEMPORAL_LAYERED};
+    let _call = one_call().await;
+    let tag = "alm2-manifest";
+    let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    for nd in [a, b] {
+        nd.transport.set_av_manifest_for_test(true);
+    }
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&ca, 1).await;
+    let mut frames = ca.frames().expect("A's frames");
+    let budget = cb.chunk_plaintext_budget().expect("a leg is up");
+    let mut sent_video = Vec::new();
+    let mut sent_audio = Vec::new();
+    let key = cb
+        .publish_with(
+            cb.stream(),
+            video(0, 30_000),
+            PublishOptions::switch_point(),
+        )
+        .await
+        .expect("keyframe");
+    let per_chunk = 30_000usize.div_ceil(budget - 8);
+    assert!(
+        usize::from(key.fragments) < per_chunk,
+        "manifest cut: {} chunks against {per_chunk} per chunk at budget {budget}",
+        key.fragments
+    );
+    sent_video.push(video(0, 30_000).bytes);
+    for n in 1..=30u64 {
+        let f = video(n, 3_000);
+        sent_video.push(f.bytes.clone());
+        cb.publish(f).await.expect("P-frame");
+        let opus = body("opus", n);
+        sent_audio.push(opus.clone());
+        cb.publish(Frame::opaque(opus)).await.expect("audio");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    let mut got_video = Vec::new();
+    let mut got_audio = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        while got_video.len() < sent_video.len() || got_audio.len() < sent_audio.len() {
+            match frames.recv().await {
+                Some(f) if f.publisher == b.key.key_id => match f.codec_id {
+                    CODEC_OPAQUE => got_audio.push(f.bytes),
+                    CODEC_TEMPORAL_LAYERED => got_video.push(f.bytes),
+                    _ => {}
+                },
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await;
+    let auth = ca.chunk_auth_counts();
+    assert!(
+        got_video == sent_video,
+        "every video frame whole, in order: got tags {:?} of {}; auth {auth:?}; plane {:?}\n{}\n{}",
+        tags(&got_video),
+        sent_video.len(),
+        a.metrics.av_plane(),
+        call_diag("A", &ca, a),
+        call_diag("B", &cb, b),
+    );
+    assert_eq!(got_audio, sent_audio, "every audio frame as sent");
+    assert_eq!((auth.forged, auth.unbound), (0, 0), "{auth:?}");
+    assert_eq!(av(&a.metrics, "av_frame_incomplete"), 0);
+}
+
 /// **Framed video, unmarked audio** (v45, CC reading rc18): B joins with
 /// `{h264, opus}`, so its binding signs `framing = 1`. It publishes a 30 KB
 /// keyframe, then 3 KB P-frames at 30 Hz with Opus frames between them. The

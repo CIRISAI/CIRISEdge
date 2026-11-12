@@ -2236,6 +2236,13 @@ struct OwnChunkKey {
     kind: u8,
     /// v45 — its signed framing (from the codec map, [`framing_for`]).
     framing: u8,
+    /// v45.1 — its source-auth mode (`45.1-frame-auth.md` §5.1):
+    /// [`AUTH_PER_CHUNK`] (v1 and v2 bindings) or [`AUTH_MANIFEST`] (one v3
+    /// binding, video sealed as signed frame manifests).
+    ///
+    /// [`AUTH_PER_CHUNK`]: crate::transport::av_chunk_auth::AUTH_PER_CHUNK
+    /// [`AUTH_MANIFEST`]: crate::transport::av_chunk_auth::AUTH_MANIFEST
+    auth: u8,
 }
 
 /// Mint this stream's chunk key for `epoch` and bind it: a v1 binding, and a
@@ -2251,10 +2258,57 @@ async fn mint_own_key(
     codecs: Option<crate::transport::av_chunk_auth::CodecMap>,
     replaces: Option<StreamId>,
     kind: u8,
+    auth: u8,
 ) -> Result<OwnChunkKey, CallError> {
+    use crate::transport::av_chunk_auth::{V2Members, V3Members, AUTH_MANIFEST, FRAMING_FRAGMENTS};
     let framing = framing_for(codecs.as_ref());
+    // Manifest mode needs a framed stream: a frame's head and covered
+    // fragments carry the fragment marker.
+    let auth = if framing == FRAMING_FRAGMENTS {
+        auth
+    } else {
+        crate::transport::av_chunk_auth::AUTH_PER_CHUNK
+    };
     let key =
         ChunkSigner::generate(stream, epoch).map_err(|e| CallError::Plumbing(e.to_string()))?;
+    if auth == AUTH_MANIFEST {
+        // One v3 binding, sent alone: no v1 or v2 encoding of this epoch's
+        // key exists (§5.1, one mode per bound chunk key).
+        let v3 = StreamKeyBinding::sign_v3(
+            signer,
+            room,
+            join_nonce,
+            stream,
+            epoch,
+            key.public(),
+            Some(V2Members {
+                codecs,
+                replaces,
+                end: None,
+                final_seq: None,
+                kind,
+                framing,
+            }),
+            Some(V3Members {
+                auth,
+                upgrade: None,
+            }),
+        )
+        .await
+        .map_err(|e| CallError::Plumbing(e.to_string()))?;
+        return Ok(OwnChunkKey {
+            signer: key,
+            wire: Arc::new(v3.to_bytes()),
+            wire_v2: None,
+            stream,
+            join_nonce,
+            replaces,
+            codecs,
+            kind,
+            framing,
+            auth,
+        });
+    }
     let binding = StreamKeyBinding::sign(signer, room, join_nonce, stream, epoch, key.public())
         .await
         .map_err(|e| CallError::Plumbing(e.to_string()))?;
@@ -2269,7 +2323,7 @@ async fn mint_own_key(
                 stream,
                 epoch,
                 key.public(),
-                Some(crate::transport::av_chunk_auth::V2Members {
+                Some(V2Members {
                     codecs,
                     replaces,
                     end: None,
@@ -2293,7 +2347,19 @@ async fn mint_own_key(
         codecs,
         kind,
         framing,
+        auth,
     })
+}
+
+/// v45.1 — the source-auth mode this node binds a new epoch in. Manifest
+/// only under the test seam until the CAPS bit 10 rule lands
+/// (`45.1-frame-auth.md` §9).
+fn auth_for(transport: &ReticulumTransport) -> u8 {
+    if transport.av_manifest_for_test() {
+        crate::transport::av_chunk_auth::AUTH_MANIFEST
+    } else {
+        crate::transport::av_chunk_auth::AUTH_PER_CHUNK
+    }
 }
 
 /// v45 (CC reading, rc18) — a stream's framing from its codec map: framed
@@ -2685,6 +2751,7 @@ impl Call {
             opts.codecs,
             None,
             crate::transport::av_chunk_auth::STREAM_KIND_MEDIA,
+            auth_for(&transport),
         )
         .await?;
 
@@ -3246,12 +3313,11 @@ impl Call {
             (k.stream, k.framing)
         };
         let fseq = next_frame_seq(&self.inner.shared, stream, &frame);
-        let pieces = frame_pieces(&frame, framing, budget, fseq)?;
-        // The source signature, under this epoch's chunk key (swapped only
-        // under this same lock, at the roll).
-        let sealed = {
+        // The source signature, under this epoch's chunk key and mode
+        // (swapped only under this same lock, at the roll).
+        let (sealed, lens) = {
             let k = Shared::lock(&self.inner.shared.own_key);
-            seal_pieces(&mut publisher, &k.signer, &frame, &pieces)?
+            seal_frame(&mut publisher, &k, &frame, budget, fseq, opts)?
         };
         took_frame_seq(&self.inner.shared, stream, &frame, framing, fseq, opts);
         let epoch = publisher.epoch();
@@ -3262,7 +3328,7 @@ impl Call {
             &mut publisher,
             stream,
             &frame,
-            &pieces,
+            &lens,
             &sealed,
             withhold.as_ref(),
         )
@@ -3575,6 +3641,7 @@ impl Call {
             codecs,
             None,
             crate::transport::av_chunk_auth::STREAM_KIND_SHARE,
+            auth_for(&shared.transport),
         )
         .await?;
         send_bindings_on(shared, &mut publisher, &key.wire, key.wire_v2.as_ref()).await;
@@ -3632,7 +3699,7 @@ impl Call {
         // the shares lock (a roll swaps a share's epoch and key together
         // under it), sent under the primary's.
         let mut publisher = self.inner.shared.publisher.lock().await;
-        let (pieces, sealed, epoch) = {
+        let (lens, sealed, epoch) = {
             let mut shares = self.inner.shared.shares.lock().await;
             let share = shares
                 .get_mut(&stream)
@@ -3649,8 +3716,8 @@ impl Call {
                 }
             }
             let fseq = next_frame_seq(&self.inner.shared, stream, &frame);
-            let pieces = frame_pieces(&frame, share.key.framing, budget, fseq)?;
-            let sealed = seal_pieces(&mut share.publisher, &share.key.signer, &frame, &pieces)?;
+            let (sealed, lens) =
+                seal_frame(&mut share.publisher, &share.key, &frame, budget, fseq, opts)?;
             took_frame_seq(
                 &self.inner.shared,
                 stream,
@@ -3659,7 +3726,7 @@ impl Call {
                 fseq,
                 opts,
             );
-            (pieces, sealed, share.publisher.epoch())
+            (lens, sealed, share.publisher.epoch())
         };
         let chunk_seq = sealed[0].0;
         let legs = send_pieces(
@@ -3667,7 +3734,7 @@ impl Call {
             &mut publisher,
             stream,
             &frame,
-            &pieces,
+            &lens,
             &sealed,
             None,
         )
@@ -3825,6 +3892,7 @@ impl Call {
             codecs,
             Some(old),
             crate::transport::av_chunk_auth::STREAM_KIND_MEDIA,
+            auth_for(&shared.transport),
         )
         .await?;
         // Make: every leg that parses v2 learns the new stream's `replaces`
@@ -4167,6 +4235,7 @@ async fn roll_share(
         share.key.codecs,
         None,
         share.key.kind,
+        auth_for(&shared.transport),
     )
     .await?;
     let keep = share
@@ -4279,6 +4348,76 @@ fn seal_pieces(
         .collect()
 }
 
+/// v45.1 — seal and sign one frame in its stream's mode: per chunk (v45's
+/// pieces, each with the v2 trailer), or, in a manifest epoch, a video frame
+/// by the manifest cut (`45.1-frame-auth.md` §5.5: the head, its
+/// continuations, the covered fragments, one Ed25519 signature for the
+/// frame; the head's flags carry the switch point). Audio carries the v2
+/// trailer in both modes. Returns the sealed chunks and each one's
+/// plaintext length (what the wire accounting prices).
+type SealedFrame = (
+    Vec<(ChunkSeq, crate::transport::realtime_av::InnerSealed)>,
+    Vec<usize>,
+);
+
+fn seal_frame(
+    publisher: &mut Publisher,
+    key: &OwnChunkKey,
+    frame: &Frame,
+    budget: usize,
+    fseq: u32,
+    opts: PublishOptions,
+) -> Result<SealedFrame, CallError> {
+    use crate::transport::av_chunk_auth::{ManifestSealError, AUTH_MANIFEST, FRAMING_FRAGMENTS};
+    let manifest = key.auth == AUTH_MANIFEST
+        && key.framing == FRAMING_FRAGMENTS
+        && frame.codec_id != crate::transport::realtime_av::CODEC_OPAQUE;
+    if !manifest {
+        let pieces = frame_pieces(frame, key.framing, budget, fseq)?;
+        let sealed = seal_pieces(publisher, &key.signer, frame, &pieces)?;
+        return Ok((sealed, pieces.iter().map(Vec::len).collect()));
+    }
+    // The run's length is known only once cut: refuse a frame that could
+    // pass the epoch's chunk_seq ceiling before the first seal.
+    let next = publisher.next_chunk_seq().0;
+    let most = u64::try_from(frame::MAX_FRAME_FRAGMENTS).unwrap_or(u64::MAX);
+    if next.saturating_add(most) > u64::from(u32::MAX) + 1 {
+        return Err(CallError::ChunkSeqExhausted {
+            next,
+            fragments: frame::MAX_FRAME_FRAGMENTS,
+        });
+    }
+    let flags = if opts.switch_point {
+        crate::transport::av_manifest::FLAG_SWITCH_POINT
+    } else {
+        0
+    };
+    let (codec, layer) = (frame.codec_id, frame.layer);
+    let cut = crate::transport::av_chunk_auth::seal_manifest_frame(
+        &key.signer,
+        |p| publisher.seal_next(p, codec, layer).map(|(_, inner)| inner),
+        &frame.bytes,
+        budget,
+        fseq,
+        flags,
+        crate::transport::av_chunk_auth::unix_ms_now(),
+    )
+    .map_err(|e| match e {
+        ManifestSealError::Seal(e) => CallError::Plumbing(e.to_string()),
+        ManifestSealError::Sign(e) => CallError::Plumbing(e.to_string()),
+        ManifestSealError::TooLarge => CallError::FrameTooLarge {
+            bytes: frame.bytes.len(),
+            budget: frame::max_frame_len(budget),
+        },
+    })?
+    .ok_or(CallError::FrameTooLarge {
+        bytes: frame.bytes.len(),
+        budget: frame::max_frame_len(budget),
+    })?;
+    let lens = cut.iter().map(|i| i.inner_ciphertext().len()).collect();
+    Ok((cut.into_iter().map(|i| (i.chunk_seq(), i)).collect(), lens))
+}
+
 /// v45 — send one frame's sealed pieces in order. A leg that fails one
 /// fragment (congested, too large, gone) gets none of the rest: a partial
 /// frame is worth nothing. Each leg's outcome is its first failure, or
@@ -4288,12 +4427,12 @@ async fn send_pieces(
     publisher: &mut Publisher,
     stream: StreamId,
     frame: &Frame,
-    pieces: &[Vec<u8>],
+    lens: &[usize],
     sealed: &[(ChunkSeq, crate::transport::realtime_av::InnerSealed)],
     withhold: Option<&(String, u64)>,
 ) -> Result<Vec<(String, LegOutcome)>, CallError> {
     let mut outcome: BTreeMap<String, LegOutcome> = BTreeMap::new();
-    for (piece, (seq, inner)) in pieces.iter().zip(sealed) {
+    for (len, (seq, inner)) in lens.iter().zip(sealed) {
         let mut exclude: Vec<String> = outcome
             .iter()
             .filter(|(_, o)| **o != LegOutcome::Delivered)
@@ -4311,7 +4450,7 @@ async fn send_pieces(
             publisher,
             stream,
             inner,
-            (piece.len(), frame.codec_id, frame.layer),
+            (*len, frame.codec_id, frame.layer),
             exclude,
         )
         .await?;
@@ -4498,6 +4637,7 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
         codecs,
         replaces,
         crate::transport::av_chunk_auth::STREAM_KIND_MEDIA,
+        auth_for(&shared.transport),
     )
     .await?;
     let keep = publisher
@@ -6289,13 +6429,8 @@ pub const FRAMING_HOLD: Duration = REORDER_WINDOW_MAX;
 /// lack the bit. Otherwise the chunk waits. A drop here is the receiver's
 /// alone: counted, never sent to the publisher, never a reason to evict the
 /// stream (its binding and audio stand).
-fn framing_state_of(
-    shared: &Shared,
-    stream: StreamId,
-    epoch: Epoch,
-    publisher: &str,
-) -> frame::FramingState {
-    if let Some(f) = shared.auth.v2_framing(stream, epoch) {
+fn framing_state_of(shared: &Shared, f: &ReceivedFrame, publisher: &str) -> frame::FramingState {
+    if let Some(f) = shared.auth.signed_framing(f.stream, f.epoch, f.chunk_seq.0) {
         return frame::FramingState::Known(f);
     }
     let a = Shared::lock(&shared.alm);
@@ -6352,8 +6487,7 @@ async fn reorder_loop(
     // CC rc18 — a chunk released while only its stream's v1 binding is held,
     // and a v2 one may follow, waits (bounded) and is never parsed unframed.
     let mut gate = frame::FramingGate::default();
-    let framing_state =
-        |f: &ReceivedFrame| framing_state_of(&shared, f.stream, f.epoch, &f.publisher);
+    let framing_state = |f: &ReceivedFrame| framing_state_of(&shared, f, &f.publisher);
     loop {
         let next = match (window.next_deadline(), gate.next_deadline(FRAMING_HOLD)) {
             (Some(a), Some(b)) => Some(a.min(b)),
