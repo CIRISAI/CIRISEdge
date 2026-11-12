@@ -997,9 +997,13 @@ struct JoinLog {
     /// When this member first held a parent for each publisher's stream,
     /// and which.
     parent: std::collections::BTreeMap<String, (std::time::Instant, String)>,
-    frames: Vec<(std::time::Instant, String, bool)>,
+    /// (when, publisher, audio, the publisher's packet index for audio).
+    frames: Vec<(std::time::Instant, String, bool, Option<usize>)>,
     /// The most standby cells this member's own stream ever held at once.
     own_cells: usize,
+    /// When this member put out each of its own audio packets: its real
+    /// packet time is the longest gap between two.
+    own_audio: Vec<std::time::Instant>,
 }
 
 /// **R3 (lead's ruling, 2026-11-11): audio through the tree; video
@@ -1049,10 +1053,22 @@ async fn every_member_hears_every_other_s_audio_at_join() {
         tasks.push(tokio::spawn(async move {
             while let Some(f) = rx.recv().await {
                 let audio = f.codec_id == CODEC_OPAQUE;
-                l.lock()
-                    .expect("log")
-                    .frames
-                    .push((std::time::Instant::now(), f.publisher, audio));
+                // `body`: "<who>-frame-<k:04>-…".
+                let k = audio
+                    .then(|| {
+                        String::from_utf8_lossy(&f.bytes)
+                            .split('-')
+                            .nth(2)?
+                            .parse()
+                            .ok()
+                    })
+                    .flatten();
+                l.lock().expect("log").frames.push((
+                    std::time::Instant::now(),
+                    f.publisher,
+                    audio,
+                    k,
+                ));
             }
         }));
         // When each publisher's binding is installed here, when this member
@@ -1084,11 +1100,20 @@ async fn every_member_hears_every_other_s_audio_at_join() {
             }
         }));
         // It publishes from its join.
-        let (c, st, who) = (call.clone(), Arc::clone(&stop), format!("m{i}"));
+        let (c, st, who, l) = (
+            call.clone(),
+            Arc::clone(&stop),
+            format!("m{i}"),
+            Arc::clone(&log),
+        );
         tasks.push(tokio::spawn(async move {
             let mut k = 0u64;
             while !st.load(Ordering::Relaxed) {
                 let _ = c.publish(Frame::opaque(body(&who, k))).await;
+                l.lock()
+                    .expect("log")
+                    .own_audio
+                    .push(std::time::Instant::now());
                 if k.is_multiple_of(3) {
                     let _ = c
                         .publish(Frame {
@@ -1112,7 +1137,7 @@ async fn every_member_hears_every_other_s_audio_at_join() {
             let l = logs[r].lock().expect("log");
             (0..3)
                 .filter(|p| *p != r)
-                .all(|p| l.frames.iter().any(|(_, f, a)| *f == ids[p] && !*a))
+                .all(|p| l.frames.iter().any(|(_, f, a, _)| *f == ids[p] && !*a))
         })
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -1132,8 +1157,8 @@ async fn every_member_hears_every_other_s_audio_at_join() {
             let first = |audio: bool| {
                 l.frames
                     .iter()
-                    .find(|(_, f, a)| *f == ids[p] && *a == audio)
-                    .map(|(t, _, _)| *t)
+                    .find(|(_, f, a, _)| *f == ids[p] && *a == audio)
+                    .map(|(t, _, _, _)| *t)
             };
             let rtt = |m: &str| {
                 calls[r]
@@ -1147,10 +1172,14 @@ async fn every_member_hears_every_other_s_audio_at_join() {
                 t.map(|t| t.saturating_duration_since(joined).as_secs_f64())
             };
             let (audio, video) = (since(first(true)), since(first(false)));
-            let Some((admitted, parent)) = l.parent.get(&ids[p]).cloned() else {
-                late.push(format!("m{r} never held a parent for m{p}"));
-                continue;
-            };
+            // A member the publisher served inside its room (a provisional,
+            // §2.3) hears it with no subscription of its own: it was
+            // admitted when it could first open the stream, at the binding.
+            let (admitted, parent) = l
+                .parent
+                .get(&ids[p])
+                .cloned()
+                .unwrap_or_else(|| (joined, ids[p].clone()));
             let via = ids.iter().position(|i| *i == parent).map_or(9, |i| i);
             let hop_ms = if via == p { 0.0 } else { rtt(&parent) };
             let after_admit =
@@ -1159,7 +1188,23 @@ async fn every_member_hears_every_other_s_audio_at_join() {
                 report,
                 "m{r} <- m{p} via m{via}: rtt {rtt_ms:.1} ms, from binding: audio {audio:?} s, video {video:?} s; audio {after_admit:?} s after admission"
             );
-            let bound = (rtt_ms + hop_ms + 20.0) / 1000.0;
+            // One packet time: the publisher's real gap (20 ms of sleep plus
+            // its publishes) between the packet before the first one heard
+            // after admission and that one; never less than 20 ms.
+            let packet_ms = {
+                let k = l
+                    .frames
+                    .iter()
+                    .find(|(t, f, a, _)| *f == ids[p] && *a && *t >= admitted)
+                    .and_then(|(_, _, _, k)| *k);
+                let pl = logs[p].lock().expect("log");
+                k.filter(|k| *k > 0)
+                    .and_then(|k| Some((*pl.own_audio.get(k - 1)?, *pl.own_audio.get(k)?)))
+                    .map_or(20.0, |(a, b)| {
+                        (b.saturating_duration_since(a).as_secs_f64() * 1000.0).max(20.0)
+                    })
+            };
+            let bound = (rtt_ms + hop_ms + packet_ms) / 1000.0;
             if after_admit.is_none_or(|a| a > bound) {
                 late.push(format!(
                     "m{r} <- m{p}: audio {after_admit:?} s after admission > {bound:.3} s"
@@ -1182,8 +1227,14 @@ async fn every_member_hears_every_other_s_audio_at_join() {
     }
     assert!(
         late.is_empty(),
-        "{late:?}\n{report}parents {:?}",
-        calls.iter().map(Call::alm_parents).collect::<Vec<_>>()
+        "{late:?}\n{report}parents {:?}\nlogs:\n{}",
+        calls.iter().map(Call::alm_parents).collect::<Vec<_>>(),
+        calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("m{i} counts {:?}\n{}", c.alm_counts(), c.alm_log().2))
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 

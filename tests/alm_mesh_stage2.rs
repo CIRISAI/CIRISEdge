@@ -1678,6 +1678,10 @@ async fn manifest_mode_needs_every_member() {
     for nd in &nodes[..2] {
         nd.transport.set_av_manifest_for_test(true);
     }
+    // C, an edge without the bit (this build says it: withheld).
+    nodes[2].transport.set_av_caps_withheld_for_test(
+        ciris_edge::transport::realtime_av_alm::controller::wire::CAP_MANIFEST,
+    );
     let phone = || CallOptions {
         codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
         relay: true,
@@ -1854,6 +1858,13 @@ async fn framed_video_arrives_whole_and_audio_unmarked() {
     let tag = "alm2-framed";
     let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
     let (a, b) = (&nodes[0], &nodes[1]);
+    // v45.1: the per-chunk cut (v45's), so CAPS without bit 10; the
+    // manifest cut is manifest_video_arrives_whole_in_fewer_chunks.
+    for nd in [a, b] {
+        nd.transport.set_av_caps_withheld_for_test(
+            ciris_edge::transport::realtime_av_alm::controller::wire::CAP_MANIFEST,
+        );
+    }
     let phone = CallOptions {
         codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
         ..CallOptions::default()
@@ -3994,6 +4005,8 @@ struct NackRun {
     whole: bool,
     hop_v3_at_a: u64,
     incomplete: u64,
+    /// v45.1 — chunks A dropped from the manifest hold (§6.2).
+    missing: u64,
     a_sent: u64,
     b_resent: u64,
     diag: String,
@@ -4062,6 +4075,7 @@ async fn nack_run(tag: &str, lost: u64, nack: bool, hop_v3: bool) -> NackRun {
         whole,
         hop_v3_at_a: av(&a.metrics, "av_hop_v3_received"),
         incomplete: av(&a.metrics, "av_frame_incomplete"),
+        missing: av(&a.metrics, "av_chunk_manifest_missing"),
         a_sent: av(&a.metrics, "av_nack_sent"),
         b_resent: av(&b.metrics, "av_nack_resent"),
         diag: format!("{}\n{}", call_diag("A", &ca, a), call_diag("B", &cb, b)),
@@ -4096,10 +4110,15 @@ async fn a_lost_keyframe_fragment_is_resent_on_nack() {
 async fn without_nack_a_lost_fragment_loses_the_keyframe() {
     let _call = one_call().await;
     let r = nack_run("alm2-nonack", 3, false, false).await;
+    // v45.1: the room is in manifest mode (bit 10), so the three lost
+    // datagrams take the keyframe's head: its fragments wait in the hold
+    // and are dropped as missing, never begun as a frame (v45's per-chunk
+    // cut counted the same loss av_frame_incomplete once).
     assert!(
-        !r.whole && r.incomplete == 1 && r.a_sent == 0 && r.b_resent == 0,
-        "keyframe whole {}, incomplete {}, A NACKs {}, B resent {}\n{}",
+        !r.whole && r.missing > 0 && r.incomplete == 0 && r.a_sent == 0 && r.b_resent == 0,
+        "keyframe whole {}, missing {}, incomplete {}, A NACKs {}, B resent {}\n{}",
         r.whole,
+        r.missing,
         r.incomplete,
         r.a_sent,
         r.b_resent,

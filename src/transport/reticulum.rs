@@ -6229,9 +6229,10 @@ impl ReticulumTransport {
     }
 
     /// v45.1 frame-auth test seam — calls joined on this node from now on
-    /// say CAPS bit 10 (`CAP_MANIFEST`, not yet in the build's `CAPS`): a
-    /// room whose every member does binds its epochs in manifest mode
-    /// (`45.1-frame-auth.md` §9), upgrading the current one in place.
+    /// say CAPS bit 10 (`CAP_MANIFEST`; this build says it anyway, so the
+    /// seam only matters with the bit withheld). A room whose every member
+    /// says it binds its epochs in manifest mode (`45.1-frame-auth.md` §9),
+    /// upgrading the current one in place.
     #[doc(hidden)]
     pub fn set_av_manifest_for_test(&self, on: bool) {
         self.av_manifest

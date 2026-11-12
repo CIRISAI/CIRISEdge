@@ -3459,7 +3459,7 @@ impl Call {
         let fseq = next_frame_seq(&self.inner.shared, stream, &frame);
         // The source signature, under this epoch's chunk key and mode
         // (swapped only under this same lock, at the roll).
-        let (sealed, lens) = {
+        let (sealed, lens, manifest) = {
             let k = Shared::lock(&self.inner.shared.own_key);
             seal_frame(&mut publisher, &k, &frame, budget, fseq, opts)?
         };
@@ -3472,7 +3472,7 @@ impl Call {
             &mut publisher,
             stream,
             &frame,
-            &lens,
+            (&lens, manifest),
             &sealed,
             withhold.as_ref(),
         )
@@ -3865,7 +3865,7 @@ impl Call {
         // the shares lock (a roll swaps a share's epoch and key together
         // under it), sent under the primary's.
         let mut publisher = self.inner.shared.publisher.lock().await;
-        let (lens, sealed, epoch) = {
+        let (lens, sealed, epoch, manifest) = {
             let mut shares = self.inner.shared.shares.lock().await;
             let share = shares
                 .get_mut(&stream)
@@ -3882,7 +3882,7 @@ impl Call {
                 }
             }
             let fseq = next_frame_seq(&self.inner.shared, stream, &frame);
-            let (sealed, lens) =
+            let (sealed, lens, manifest) =
                 seal_frame(&mut share.publisher, &share.key, &frame, budget, fseq, opts)?;
             took_frame_seq(
                 &self.inner.shared,
@@ -3892,7 +3892,7 @@ impl Call {
                 fseq,
                 opts,
             );
-            (lens, sealed, share.publisher.epoch())
+            (lens, sealed, share.publisher.epoch(), manifest)
         };
         let chunk_seq = sealed[0].0;
         let legs = send_pieces(
@@ -3900,7 +3900,7 @@ impl Call {
             &mut publisher,
             stream,
             &frame,
-            &lens,
+            (&lens, manifest),
             &sealed,
             None,
         )
@@ -4524,6 +4524,7 @@ fn seal_pieces(
 type SealedFrame = (
     Vec<(ChunkSeq, crate::transport::realtime_av::InnerSealed)>,
     Vec<usize>,
+    bool,
 );
 
 fn seal_frame(
@@ -4541,7 +4542,7 @@ fn seal_frame(
     if !manifest {
         let pieces = frame_pieces(frame, key.framing, budget, fseq)?;
         let sealed = seal_pieces(publisher, &key.signer, frame, &pieces)?;
-        return Ok((sealed, pieces.iter().map(Vec::len).collect()));
+        return Ok((sealed, pieces.iter().map(Vec::len).collect(), false));
     }
     // The run's length is known only once cut: refuse a frame that could
     // pass the epoch's chunk_seq ceiling before the first seal.
@@ -4581,7 +4582,11 @@ fn seal_frame(
         budget: frame::max_frame_len(budget),
     })?;
     let lens = cut.iter().map(|i| i.inner_ciphertext().len()).collect();
-    Ok((cut.into_iter().map(|i| (i.chunk_seq(), i)).collect(), lens))
+    Ok((
+        cut.into_iter().map(|i| (i.chunk_seq(), i)).collect(),
+        lens,
+        true,
+    ))
 }
 
 /// v45.1 (frame-auth §8) — a continuation's second copy follows this many
@@ -4597,14 +4602,17 @@ async fn send_pieces(
     publisher: &mut Publisher,
     stream: StreamId,
     frame: &Frame,
-    lens: &[usize],
+    (lens, manifest): (&[usize], bool),
     sealed: &[(ChunkSeq, crate::transport::realtime_av::InnerSealed)],
     withhold: Option<&(String, u64)>,
 ) -> Result<Vec<(String, LegOutcome)>, CallError> {
     let mut outcome: BTreeMap<String, LegOutcome> = BTreeMap::new();
     // The head is the first chunk of a manifest frame; the seam sends it last.
     let mut order: Vec<usize> = (0..sealed.len()).collect();
-    if sealed.len() > 1
+    // A per-chunk chunk's last byte is its signature's: only a manifest
+    // frame's chunks carry a kind byte.
+    if manifest
+        && sealed.len() > 1
         && shared.test_head_last.load(Ordering::Relaxed)
         && sealed[0].1.inner_ciphertext().last() == Some(&crate::transport::av_manifest::KIND_HEAD)
     {
@@ -4614,7 +4622,9 @@ async fn send_pieces(
     // second time, after 4 further media chunks of the frame or right after
     // its last: the same inner unit, re-sealed at a new hop counter.
     let is_cont = |i: usize| {
-        sealed[i].1.inner_ciphertext().last() == Some(&crate::transport::av_manifest::KIND_CONT)
+        manifest
+            && sealed[i].1.inner_ciphertext().last()
+                == Some(&crate::transport::av_manifest::KIND_CONT)
     };
     let mut plan: Vec<(usize, bool)> = Vec::with_capacity(order.len());
     let mut due: std::collections::VecDeque<(usize, usize)> = std::collections::VecDeque::new();
@@ -7326,6 +7336,9 @@ struct LegCounters {
 
 async fn alm_tick(shared: &Arc<Shared>, sent_expired: &mut HashMap<[u8; 16], LegCounters>) {
     maybe_upgrade(shared).await;
+    // §6.2 — the hold expires on time, not only when the next chunk comes:
+    // a frame whose head was the last thing lost is dropped and counted.
+    expire_held(shared);
     let legs: Vec<(String, [u8; 16])> = Shared::lock(&shared.out_legs)
         .iter()
         .map(|(p, l)| (p.clone(), l.link_id))
