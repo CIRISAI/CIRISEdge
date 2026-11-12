@@ -2487,13 +2487,19 @@ async fn maybe_upgrade(shared: &Arc<Shared>) {
         return;
     }
     let mut publisher = shared.publisher.lock().await;
+    let t_hold = Instant::now();
     let epoch = publisher.epoch();
     if primary {
         let first = publisher.next_chunk_seq().0;
         let old = clone_key_view(&Shared::lock(&shared.own_key));
         if old.auth != AUTH_MANIFEST && old.framing == FRAMING_FRAGMENTS {
-            if let Ok(new) = upgraded_key(shared, &old, epoch, first).await {
+            let t_sign = Instant::now();
+            let upgraded = upgraded_key(shared, &old, epoch, first).await;
+            prof(shared, "upgrade.sign", t_sign);
+            if let Ok(new) = upgraded {
+                let t_send = Instant::now();
                 send_bindings_on(shared, &mut publisher, &new.wire, None).await;
+                prof(shared, "upgrade.send", t_send);
                 *Shared::lock(&shared.own_key) = new;
                 shared.count(crate::observability::AV_CALL_BINDING_UPGRADE_SENT);
             }
@@ -2512,6 +2518,7 @@ async fn maybe_upgrade(shared: &Arc<Shared>) {
             shared.count(crate::observability::AV_CALL_BINDING_UPGRADE_SENT);
         }
     }
+    prof(shared, "upgrade.hold", t_hold);
 }
 
 /// What [`upgraded_key`] reads of a key (all but its signer).
@@ -5859,13 +5866,7 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
             tokio::spawn(async move { resend_c3(&s, o).await });
             continue;
         }
-        let sent = shared
-            .publisher
-            .lock()
-            .await
-            .dispatcher_mut()
-            .send_control_to(&o.to, &o.frame)
-            .await;
+        let sent = control_to(shared, &o.to, &o.frame).await;
         let ok = if let Some(LegSend::Sent) = sent {
             true
         } else {
@@ -5902,13 +5903,7 @@ async fn resend_c3(shared: &Arc<Shared>, o: alm::Outgoing) {
     let deadline = tokio::time::Instant::now() + C3_RESEND_BUDGET;
     while tokio::time::Instant::now() < deadline && !shared.ended.load(Ordering::Relaxed) {
         tokio::time::sleep(C3_RESEND_PAUSE).await;
-        let sent = shared
-            .publisher
-            .lock()
-            .await
-            .dispatcher_mut()
-            .send_control_to(&o.to, &o.frame)
-            .await;
+        let sent = control_to(shared, &o.to, &o.frame).await;
         let mut ok = matches!(sent, Some(LegSend::Sent));
         if !ok {
             let sender = Shared::lock(&shared.in_senders).get(&o.to).cloned();
@@ -6054,13 +6049,7 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
     }
     take_media_caps(shared, peer, timed, datagrams);
     if let Some(caps) = reply {
-        let _ = shared
-            .publisher
-            .lock()
-            .await
-            .dispatcher_mut()
-            .send_control_to(&peer.to_owned(), &caps)
-            .await;
+        let _ = control_to(shared, peer, &caps).await;
     }
     // W27 — a peer that said bit 11 gets its chunks in hop layout v3.
     if hop_v3 {
@@ -6699,6 +6688,33 @@ async fn send_binding_paced(
     }
 }
 
+/// R13 — one control frame (C3, CAPS, NACK) to `peer`'s leg, as
+/// `send_control_to` sends it (five retries 10 ms apart), but with the
+/// publisher lock let go between tries: a fresh leg's full window no longer
+/// holds every publish and forward behind it.
+async fn control_to(shared: &Arc<Shared>, peer: &str, frame: &[u8]) -> Option<LegSend> {
+    const RETRIES: u32 = 5;
+    const PAUSE: Duration = Duration::from_millis(10);
+    let peer = peer.to_owned();
+    let mut tries = 0;
+    loop {
+        let sent = shared
+            .publisher
+            .lock()
+            .await
+            .dispatcher_mut()
+            .send_control_to_once(&peer, frame)
+            .await;
+        match sent {
+            Some(LegSend::Failed(AvDispatcherError::Congested)) if tries < RETRIES => {
+                tries += 1;
+                tokio::time::sleep(PAUSE).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// R13 — how long one paced binding part keeps retrying a congested leg
 /// (the dispatcher's own control retry: 20 tries 10 ms apart).
 const PACED_PART_BUDGET: Duration = Duration::from_millis(200);
@@ -6858,6 +6874,7 @@ async fn forward(
     job: &ForwardJob,
 ) {
     let mut publisher = shared.publisher.lock().await;
+    let t_hold = Instant::now();
     let legs = publisher.dispatcher_mut().subscriber_ids();
     let mut targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     {
@@ -6913,6 +6930,7 @@ async fn forward(
             shared.count(crate::observability::AV_CALL_RELAYED);
         }
     }
+    prof(shared, "fwd.hold", t_hold);
 }
 
 // ─── v45.1 §e.1: fragment NACK ──────────────────────────────────────
@@ -7053,13 +7071,7 @@ async fn nack_gap(
 /// reverse of its link. Never resent: a lost NACK is a lost resend, and the
 /// window's hold ends it.
 async fn send_nack(shared: &Arc<Shared>, peer: &str, frame: &[u8]) -> bool {
-    let sent = shared
-        .publisher
-        .lock()
-        .await
-        .dispatcher_mut()
-        .send_control_to(&peer.to_owned(), frame)
-        .await;
+    let sent = control_to(shared, peer, frame).await;
     if let Some(LegSend::Sent) = sent {
         return true;
     }

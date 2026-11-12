@@ -1000,7 +1000,26 @@ impl AvDispatcher {
         subscriber: &PeerKeyId,
         frame: &[u8],
     ) -> Option<LegSend> {
-        const TRIES: u32 = 5;
+        self.send_control_to_tries(subscriber, frame, 5).await
+    }
+
+    /// R13 — [`Self::send_control_to`] with no wait: a congested leg is
+    /// `Failed(Congested)` at once, so a caller holding the publisher lock
+    /// lets it go before trying again.
+    pub async fn send_control_to_once(
+        &mut self,
+        subscriber: &PeerKeyId,
+        frame: &[u8],
+    ) -> Option<LegSend> {
+        self.send_control_to_tries(subscriber, frame, 0).await
+    }
+
+    async fn send_control_to_tries(
+        &mut self,
+        subscriber: &PeerKeyId,
+        frame: &[u8],
+        retries: u32,
+    ) -> Option<LegSend> {
         const PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
         let state = self.subscribers.get_mut(subscriber)?;
         let mut tries = 0;
@@ -1011,7 +1030,7 @@ impl AvDispatcher {
                     state.settle_until = Some(state.settle_until.map_or(until, |u| u.max(until)));
                     return Some(LegSend::Sent);
                 }
-                Err(AvDispatcherError::Congested) if tries < TRIES => {
+                Err(AvDispatcherError::Congested) if tries < retries => {
                     tries += 1;
                     tokio::time::sleep(PAUSE).await;
                 }
