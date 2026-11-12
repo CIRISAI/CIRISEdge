@@ -1789,9 +1789,12 @@ impl ReorderWindow {
                 // (or the recovering hold).
                 let (due, holding) = w.due(first_seen);
                 if now < due {
-                    if holding && w.started {
-                        // Audio is never resent: voice does not wait on a
-                        // video repair.
+                    // Audio is never resent: voice does not wait on a video
+                    // repair. Nor on a new stream's prefix (lead's R3: a
+                    // joiner hears audio within a packet of being admitted):
+                    // the window still waits for the prefix's video, and a
+                    // prefix audio copy that comes after is late.
+                    if holding || !w.started {
                         let audio: Vec<(u64, u64)> = w
                             .buf
                             .iter()

@@ -1548,3 +1548,19 @@ fn a_continuation_slot_is_passed_not_waited_for() {
     assert_eq!(keys(&w.push(video_frame(S1, 1, 5), t)), vec![(1, 5)]);
     assert_eq!((w.counts().skipped, w.counts().released), (0, 4));
 }
+
+/// v45.1 (lead's R3) — a stream first heard mid-epoch hands its audio out at
+/// once: the window still waits for the prefix's video, and a prefix audio
+/// copy that comes after the audio handed out is late. Mutation: the first
+/// gap holds audio too, so a joiner hears nothing for a window (the R3
+/// witness measured ~110 ms after admission).
+#[test]
+fn a_new_stream_s_audio_is_not_held_for_its_prefix() {
+    let mut w = ReorderWindow::new();
+    let t = Instant::now();
+    assert_eq!(keys(&w.push(frame(S1, 1, 7), t)), vec![(1, 7)], "at once");
+    assert!(w.push(video_frame(S1, 1, 9), t).is_empty(), "video waits");
+    assert_eq!(keys(&w.push(frame(S1, 1, 10), t)), vec![(1, 10)]);
+    assert!(w.push(frame(S1, 1, 3), t).is_empty(), "prefix audio: late");
+    assert_eq!(w.counts().late, 1);
+}

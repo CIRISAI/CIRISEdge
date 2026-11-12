@@ -193,6 +193,10 @@ struct Node {
     dup_bytes: u64,
 }
 
+/// v45.1 — a receiver's per-leg tally: one past the highest hop opened,
+/// chunks opened, bytes opened (cumulative).
+type RxTally = (u64, u64, u64);
+
 /// Candidate discovery.
 #[derive(Debug, Clone, Copy)]
 pub enum Candidates {
@@ -203,6 +207,7 @@ pub enum Candidates {
 }
 
 /// The world.
+#[allow(clippy::struct_excessive_bools)] // independent switches of the world
 pub struct Sim {
     pub seed: u64,
     pub cfg: ControllerConfig,
@@ -403,7 +408,7 @@ impl Sim {
     /// v45.1 RECV, once a second: each receiver's cumulative report, folded
     /// at the leg's sender (judged = hops whose fate is known).
     fn reports(&mut self, t: u64) {
-        let mut due: Vec<((u32, u32), (u64, u64, u64))> =
+        let mut due: Vec<((u32, u32), RxTally)> =
             self.rx_tally.iter().map(|(k, v)| (*k, *v)).collect();
         due.sort_unstable();
         for ((from, to), now) in due {

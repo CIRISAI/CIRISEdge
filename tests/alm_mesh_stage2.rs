@@ -2033,11 +2033,21 @@ async fn every_leg_reports_its_path_and_mdu() {
 /// at service tier 1 (the host said `Warning`), refuses B's subscription
 /// for A's stream by name, `load_refuse:admit_closed`. A closed relay offers
 /// no room (v45), so no selector picks it: B is made to ask.
+#[allow(clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn c3_admits_and_a_closed_relay_refuses_by_name() {
     let _call = one_call().await;
     let tag = "alm2-c3";
     let (nodes, groups, _tmp) = topo(tag, 3, 3, &[(0, 1), (0, 2), (1, 2)], None).await;
+    // v45.1 (lead's R2): the v45.0.0 start rule (CAPS without CAP_RECV).
+    // The witness is A's C3 admit of B beside C, which is the forwarder that
+    // start-at-one gives A's one copy to; it tests C3 admit and the closed
+    // relay's named refusal, not admission's growth.
+    for nd in &nodes[..3] {
+        nd.transport.set_av_caps_withheld_for_test(
+            ciris_edge::transport::realtime_av_alm::controller::wire::CAP_RECV,
+        );
+    }
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let ladder = Arc::new(ciris_edge::load_ladder::SharedLadder::default());
     assert_eq!(
@@ -2532,6 +2542,17 @@ async fn a_closed_primary_link_fails_over_on_a_live_call() {
     let _call = one_call().await;
     let tag = "alm2-link-close";
     let (nodes, groups, _tmp) = topo(tag, 3, 3, &[(0, 1), (0, 2), (1, 2)], None).await;
+    // v45.1 (lead's R2): CAPS without CAP_RECV, the v45.0.0 start rule.
+    // These witnesses need B's primary to be the publisher A and its
+    // standby the relay C (two paths, one capped or lossy); start-at-one
+    // sends A's one copy to the forwarder C, so B's primary is C and A
+    // refuses B's standby ask (an unmeasured publisher admits no cell). They
+    // test the path meters' reading of layers and loss, not admission.
+    for nd in &nodes[..3] {
+        nd.transport.set_av_caps_withheld_for_test(
+            ciris_edge::transport::realtime_av_alm::controller::wire::CAP_RECV,
+        );
+    }
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
     let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
@@ -2602,6 +2623,17 @@ struct Stretch {
 }
 
 async fn layered_call(nodes: &[Node], groups: &[CohortGroup], tag: &str, load: Load) -> Layered {
+    // v45.1 (lead's R2): CAPS without CAP_RECV, the v45.0.0 start rule.
+    // These witnesses need B's primary to be the publisher A and its
+    // standby the relay C (two paths, one capped or lossy); start-at-one
+    // sends A's one copy to the forwarder C, so B's primary is C and A
+    // refuses B's standby ask (an unmeasured publisher admits no cell). They
+    // test the path meters' reading of layers and loss, not admission.
+    for nd in &nodes[..3] {
+        nd.transport.set_av_caps_withheld_for_test(
+            ciris_edge::transport::realtime_av_alm::controller::wire::CAP_RECV,
+        );
+    }
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), load).await;
     let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
@@ -3295,6 +3327,17 @@ async fn three_receivers_asking_for_one_loss_raise_one_event() {
         None,
     )
     .await;
+    // v45.1 (lead's R2): the v45.0.0 start rule (CAPS without CAP_RECV).
+    // The witness needs three direct children of P asking at once; under
+    // start-at-one P has one child until media has measured its uplink
+    // clean, and this test sets up its parents before P publishes, so the
+    // other two hold no parent (nothing measured, no trial). It tests the
+    // keyframe-ask coalescer, not admission.
+    for nd in &nodes[..4] {
+        nd.transport.set_av_caps_withheld_for_test(
+            ciris_edge::transport::realtime_av_alm::controller::wire::CAP_RECV,
+        );
+    }
     let phone = CallOptions {
         codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
         ..CallOptions::default()

@@ -1018,6 +1018,7 @@ struct JoinLog {
 #[allow(clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn every_member_hears_every_other_s_audio_at_join() {
+    use std::fmt::Write as _;
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
     let _call = one_call().await;
@@ -1062,22 +1063,23 @@ async fn every_member_hears_every_other_s_audio_at_join() {
             while !st.load(Ordering::Relaxed) {
                 let now = std::time::Instant::now();
                 let parents = c.alm_parents();
-                let cells = c
+                let own_cells = c
                     .alm_own_children()
                     .iter()
                     .filter(|(_, r)| *r == Role::Standby)
                     .count();
-                let mut l = l.lock().expect("log");
-                for p in c.bound_publishers_for_test() {
-                    l.bound.entry(p).or_insert(now);
-                }
-                for p in parents {
-                    if let (Some(publ), Some(par)) = (p.publisher, p.primary.or(p.standby)) {
-                        l.parent.entry(publ).or_insert((now, par));
+                {
+                    let mut l = l.lock().expect("log");
+                    for p in c.bound_publishers_for_test() {
+                        l.bound.entry(p).or_insert(now);
                     }
+                    for p in parents {
+                        if let (Some(publ), Some(par)) = (p.publisher, p.primary.or(p.standby)) {
+                            l.parent.entry(publ).or_insert((now, par));
+                        }
+                    }
+                    l.own_cells = l.own_cells.max(own_cells);
                 }
-                l.own_cells = l.own_cells.max(cells);
-                drop(l);
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }));
@@ -1087,7 +1089,7 @@ async fn every_member_hears_every_other_s_audio_at_join() {
             let mut k = 0u64;
             while !st.load(Ordering::Relaxed) {
                 let _ = c.publish(Frame::opaque(body(&who, k))).await;
-                if k % 3 == 0 {
+                if k.is_multiple_of(3) {
                     let _ = c
                         .publish(Frame {
                             codec_id: CODEC_AV1_SVC,
@@ -1153,9 +1155,10 @@ async fn every_member_hears_every_other_s_audio_at_join() {
             let hop_ms = if via == p { 0.0 } else { rtt(&parent) };
             let after_admit =
                 first(true).map(|t| t.saturating_duration_since(admitted).as_secs_f64());
-            report.push_str(&format!(
-                "m{r} <- m{p} via m{via}: rtt {rtt_ms:.1} ms, from binding: audio {audio:?} s, video {video:?} s; audio {after_admit:?} s after admission\n"
-            ));
+            let _ = writeln!(
+                report,
+                "m{r} <- m{p} via m{via}: rtt {rtt_ms:.1} ms, from binding: audio {audio:?} s, video {video:?} s; audio {after_admit:?} s after admission"
+            );
             let bound = (rtt_ms + hop_ms + 20.0) / 1000.0;
             if after_admit.is_none_or(|a| a > bound) {
                 late.push(format!(
@@ -1168,9 +1171,9 @@ async fn every_member_hears_every_other_s_audio_at_join() {
         }
     }
     for (i, l) in logs.iter().enumerate() {
-        let cells = l.lock().expect("log").own_cells;
-        if cells > 1 {
-            late.push(format!("m{i} held {cells} standby cells on its own stream"));
+        let held = l.lock().expect("log").own_cells;
+        if held > 1 {
+            late.push(format!("m{i} held {held} standby cells on its own stream"));
         }
     }
     eprintln!("[R3] video waits after join:\n{report}");
@@ -1206,6 +1209,17 @@ async fn a_removed_member_hears_nothing_after_the_roll() {
 async fn removed_member_call(tag: &str, leaves: Leaves) -> bool {
     let (nodes, groups, leaf_ids, _owners, _tmp) = mesh_leaves(tag, 3, leaves).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    // v45.1 (lead's R2): the v45.0.0 start rule (CAPS without CAP_RECV).
+    // No member here forwards (relay off), so under start-at-one A's one
+    // copy reaches one of B and C, and the other hears A only after A's
+    // media has measured its uplink clean and a trial admits it; the five
+    // pre-roll chunks are over by then. The witness is what a removed member
+    // hears after the roll, not admission. (Under §2.0 a room where nobody
+    // forwards reaches members past the first only by trials: §2.0.6 asks
+    // the server for relay on as the room default.)
+    for nd in [a, b, c] {
+        nd.transport.set_av_caps_withheld_for_test(CAP_RECV);
+    }
     let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
     let call_a = join(a, &groups[0], tag, CallOptions::default(), none())
         .await

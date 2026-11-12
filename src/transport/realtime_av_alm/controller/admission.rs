@@ -1123,12 +1123,11 @@ impl<P: PeerRef> Admission<P> {
         // next step starts from.
         self.trial = None;
         let committed = self.committed_bps() as f64;
-        match self.ceiling_bps {
-            Some(c) => self.ceiling_bps = Some(c.max(committed)),
-            None => {
-                self.floor_bps = committed;
-                self.probe_bps = 0.0;
-            }
+        if let Some(c) = self.ceiling_bps {
+            self.ceiling_bps = Some(c.max(committed));
+        } else {
+            self.floor_bps = committed;
+            self.probe_bps = 0.0;
         }
         log.record(
             now_ms,
@@ -1158,7 +1157,11 @@ impl<P: PeerRef> Admission<P> {
 
     /// Fold one closed egress window. Returns the subscribers shed (most
     /// recent first) when the measured limit fell below commitments.
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines
+    )]
     pub fn on_egress_window(
         &mut self,
         now_ms: u64,
@@ -1394,7 +1397,11 @@ mod tests {
     /// `audio_room` false always, the waiters are refused and hear nothing
     /// until a trial.
     #[test]
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
     fn audio_goes_ahead_of_video_within_the_uplink() {
         let cfg = ControllerConfig::interactive();
         let cells = cfg.stream_bps / cfg.role_bps(Role::Standby);

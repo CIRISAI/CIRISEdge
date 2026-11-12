@@ -2558,7 +2558,7 @@ mod tests {
         let mut m = reporting_settled(5_000, 1);
         let mut most = 0;
         m.run(25_000, 1, |m| {
-            most = most.max(m.nodes[A].own_children().len())
+            most = most.max(m.nodes[A].own_children().len());
         });
         assert_eq!(most, 1, "{}", m.nodes[A].log_tail());
         assert_eq!(m.b_parents().primary.as_deref(), Some("c"));
