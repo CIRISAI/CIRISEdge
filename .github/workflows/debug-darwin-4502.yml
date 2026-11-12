@@ -29,4 +29,4 @@ jobs:
           timeout_minutes: 75
           max_attempts: 1
           shell: bash
-          command: cargo test --features "transport-http transport-reticulum"
+          command: cargo test --no-fail-fast --features "transport-http transport-reticulum"
