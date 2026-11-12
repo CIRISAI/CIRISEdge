@@ -2131,3 +2131,352 @@ async fn a_refused_call_row_is_one_event_and_the_call_lives() {
     }
     assert_eq!(call_a.attendees().await, vec![a.key.key_id.clone()]);
 }
+
+/// v45.1 (frame-auth §12) — a manifest room for the forger witnesses: P
+/// publishes framed video (its epoch upgraded to manifest mode), R relays,
+/// C listens, and F, a member, dials R its own link naming P's stream and
+/// sends what it likes on it, sealed under that link's key and P's DEK
+/// (every member derives it) but never P's chunk key.
+struct ForgeRoom {
+    nodes: Vec<Node>,
+    calls: Vec<Call>,
+    stream: ciris_edge::transport::realtime_av::StreamId,
+    epoch: ciris_edge::transport::realtime_av::Epoch,
+    dek: ciris_edge::transport::realtime_av::EpochDek,
+    link: ciris_edge::transport::av_sink::AvLink,
+    counter: u64,
+    _tmp: tempfile::TempDir,
+}
+
+impl ForgeRoom {
+    async fn new(tag: &str) -> Self {
+        use ciris_edge::cohort_scope::CohortScope;
+        use ciris_edge::transport::av_call::{call_group_id, call_id_for_room, AuthMode};
+        use ciris_edge::transport::av_call_key::stream_epoch_dek;
+        use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+        let (nodes, groups, tmp) = mesh(tag, 4).await;
+        let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+        let mut calls = Vec::new();
+        for i in 0..4 {
+            let opts = CallOptions {
+                codecs: (i == 0)
+                    .then(|| CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+                relay: i == 1,
+                ..CallOptions::default()
+            };
+            calls.push(
+                join(&nodes[i], &groups[i], tag, opts, none())
+                    .await
+                    .expect("joins"),
+            );
+        }
+        for c in &calls {
+            wait_legs(c, 3).await;
+        }
+        let stream = calls[0].stream();
+        // P's epoch is in manifest mode at R.
+        assert!(
+            wait_until(Duration::from_secs(30), || async {
+                calls[1]
+                    .stream_auth_modes()
+                    .iter()
+                    .any(|m| m.stream == stream && matches!(m.mode, AuthMode::Manifest { .. }))
+            })
+            .await,
+            "R holds P's manifest binding: {:?}",
+            calls[1].stream_auth_modes()
+        );
+        // The tree is up: R is P's child and C hears P (through R or a
+        // trial at P), so a frame P publishes now reaches both.
+        let r_id = nodes[1].key.key_id.clone();
+        let mut k = 0u64;
+        let tree = wait_until(Duration::from_secs(60), || {
+            let (p, c) = (calls[0].clone(), calls[2].clone());
+            let r_id = r_id.clone();
+            k += 1;
+            let n = k;
+            async move {
+                let _ = p.publish(Frame::opaque(body("p", n))).await;
+                p.alm_own_children().iter().any(|(m, _)| *m == r_id)
+                    && c.alm_parents()
+                        .iter()
+                        .any(|a| a.stream == stream && a.primary.is_some())
+            }
+        })
+        .await;
+        assert!(
+            tree,
+            "R is P's child and C has a parent for P: P {:?} C {:?}",
+            calls[0].alm_own_children(),
+            calls[2].alm_parents()
+        );
+        let epoch = calls[0].epoch().await;
+        let dek = stream_epoch_dek(&groups[3], stream, epoch)
+            .await
+            .expect("a member derives every stream's DEK");
+        let room = room_of(tag);
+        let address = nodes[3]
+            .lifecycle
+            .table()
+            .send_address(
+                &CohortScope::Cohort {
+                    cohort_id: room.clone(),
+                },
+                &call_group_id(call_id_for_room(&room)),
+                &nodes[1].key.key_id,
+            )
+            .expect("R's call address");
+        let link = nodes[3]
+            .transport
+            .open_av_link(&nodes[1].key.key_id, &address)
+            .await
+            .expect("F dials R");
+        let mut room = Self {
+            nodes,
+            calls,
+            stream,
+            epoch,
+            dek,
+            link,
+            counter: 0,
+            _tmp: tmp,
+        };
+        let mut hello = b"CHLO".to_vec();
+        hello.push(1);
+        hello.extend_from_slice(&stream.0);
+        room.send_raw(hello).await;
+        room
+    }
+
+    async fn send_raw(&self, bytes: Vec<u8>) {
+        use ciris_edge::transport::realtime_av_dispatcher::{AvDispatcherError, AvLinkSender as _};
+        for _ in 0..200 {
+            match self.link.sender.send(&bytes).await {
+                Ok(()) => return,
+                Err(AvDispatcherError::Congested) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("forger send: {e}"),
+            }
+        }
+        panic!("forger send stayed congested");
+    }
+
+    /// F sends `inner` on its link to R, at its next hop counter.
+    async fn inject(&mut self, inner: &ciris_edge::transport::realtime_av::InnerSealed) {
+        use ciris_edge::transport::realtime_av::seal_av_outer;
+        let wire = seal_av_outer(
+            inner,
+            &self.link.transit.seal_key(),
+            &self.link.link_id,
+            self.counter,
+        )
+        .expect("hop seal")
+        .to_bytes();
+        self.counter += 1;
+        self.send_raw(wire).await;
+    }
+
+    /// A covered fragment of P's stream at `seq` carrying junk: P's DEK,
+    /// the manifest kind byte, no commitment P made.
+    fn junk_covered(&self, seq: u64) -> ciris_edge::transport::realtime_av::InnerSealed {
+        use ciris_edge::transport::realtime_av::{inner_sealed_from_parts, seal_av_inner};
+        let mut pt = vec![0u8, 1, 0, 2, 0, 0, 0, 0];
+        pt.extend_from_slice(b"JUNK-FROM-F");
+        let inner = seal_av_inner(
+            &pt,
+            &self.dek,
+            self.stream,
+            self.epoch,
+            ChunkSeq(seq),
+            0x04,
+            ChunkLayer::BASE,
+        )
+        .expect("sealed");
+        let mut ct = inner.inner_ciphertext().to_vec();
+        ct.push(ciris_edge::transport::av_manifest::KIND_COVERED);
+        inner_sealed_from_parts(
+            self.stream,
+            self.epoch,
+            ChunkSeq(seq),
+            0x04,
+            ChunkLayer::BASE,
+            ct,
+        )
+    }
+
+    fn av_of(&self, i: usize, label: &str) -> u64 {
+        av(&self.nodes[i].metrics, label)
+    }
+}
+
+/// A frame of P's framed video.
+fn p_frame(tag: u64, len: usize) -> Frame {
+    let mut bytes = tag.to_be_bytes().to_vec();
+    bytes.extend((0..len.saturating_sub(8)).map(|i| u8::try_from(i % 251).unwrap()));
+    Frame {
+        codec_id: ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED,
+        layer: ChunkLayer::BASE,
+        bytes,
+    }
+}
+
+/// **A relay refuses a forged fragment before forwarding it** (frame-auth
+/// §12). P → R → C, and F injects on its own link to R: a covered fragment
+/// with junk in a slot of a frame R has installed (a commitment mismatch),
+/// and a frame cut and signed under F's key (its head an invalid
+/// manifest). R refuses and counts both and forwards nothing of them: C
+/// counts no refusal of its own and hands out no junk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_relay_refuses_a_forged_fragment_before_forwarding() {
+    use ciris_edge::transport::av_chunk_auth::{seal_manifest_frame, ChunkSigner};
+    use ciris_edge::transport::realtime_av::seal_av_inner;
+    let _call = one_call().await;
+    let mut r = ForgeRoom::new("forge-frag").await;
+    let mut frames_c = r.calls[2].frames().expect("C's frames");
+    let real = r.calls[0]
+        .publish(p_frame(1, 2_000))
+        .await
+        .expect("P publishes");
+    assert!(real.fragments >= 3, "a frame of several chunks");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Junk in the real frame's second slot.
+    let slot = real.chunk_seq.0 + 1;
+    let junk = r.junk_covered(slot);
+    r.inject(&junk).await;
+    // A whole frame under F's own key.
+    let forger = ChunkSigner::generate(r.stream, r.epoch).expect("F's key");
+    let (stream, epoch, dek) = (r.stream, r.epoch, &r.dek);
+    let mut seq = real.chunk_seq.0 + 1_000;
+    let forged = seal_manifest_frame(
+        &forger,
+        |p: &[u8]| {
+            let x = seal_av_inner(p, dek, stream, epoch, ChunkSeq(seq), 0x04, ChunkLayer::BASE);
+            seq += 1;
+            x
+        },
+        b"FORGED-FRAME-OF-F-..............................................",
+        200,
+        0,
+        0,
+        1_790_000_000_000,
+    )
+    .expect("sealed")
+    .expect("fits");
+    for c in &forged {
+        r.inject(c).await;
+    }
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            r.av_of(1, "av_chunk_commitment_mismatch") >= 1
+                && r.av_of(1, "av_chunk_manifest_invalid") >= 1
+        })
+        .await,
+        "R refuses both: {:?}",
+        r.nodes[1].metrics.av_plane()
+    );
+    for label in [
+        "av_chunk_commitment_mismatch",
+        "av_chunk_manifest_invalid",
+        "av_call_frame_forged",
+    ] {
+        assert_eq!(r.av_of(2, label), 0, "C never saw it: {label}");
+    }
+    let got = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(f) = frames_c.recv().await {
+            if f.bytes.windows(4).any(|w| w == b"JUNK" || w == b"FORG") {
+                return Some(f);
+            }
+        }
+        None
+    })
+    .await;
+    assert!(!matches!(got, Ok(Some(_))), "C handed out junk: {got:?}");
+}
+
+/// **Junk never takes a dedupe slot** (frame-auth §12). F races junk
+/// covered fragments for P's next frame's slots to R ahead of the real
+/// ones: they wait in F's link's hold (no manifest yet), the real frame
+/// arrives on P's link, installs and plays whole at R and at C, and the
+/// junk is dropped as missing, never deduped against the real copies.
+/// Mutation: dedupe before the check, so the real fragments are dropped as
+/// duplicates of the junk and the frame is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn junk_never_takes_a_dedupe_slot() {
+    let _call = one_call().await;
+    let mut r = ForgeRoom::new("forge-race").await;
+    let mut frames_r = r.calls[1].frames().expect("R's frames");
+    let mut frames_c = r.calls[2].frames().expect("C's frames");
+    let next = r.calls[0].next_chunk_seq_for_test().await.0;
+    for seq in next..next + 12 {
+        let j = r.junk_covered(seq);
+        r.inject(&j).await;
+    }
+    let frame = p_frame(7, 2_000);
+    r.calls[0]
+        .publish(frame.clone())
+        .await
+        .expect("P publishes");
+    let p = r.nodes[0].key.key_id.clone();
+    for (rx, who) in [(&mut frames_r, "R"), (&mut frames_c, "C")] {
+        let whole = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(f) = rx.recv().await {
+                if f.publisher == p && f.bytes == frame.bytes {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(whole, Ok(true), "{who} plays the real frame whole");
+    }
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            r.av_of(1, "av_chunk_manifest_missing") >= 1
+        })
+        .await,
+        "the junk expired as missing: {:?}",
+        r.nodes[1].metrics.av_plane()
+    );
+}
+
+/// **The hold is bounded per link** (frame-auth §6.2, §12). F sends 1,000
+/// junk covered fragments for slots no manifest names: R's hold for F's
+/// link never passes 256 and the node's never 1,024, and P's real frame on
+/// another link still plays whole at R.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_hold_is_bounded_per_link() {
+    let _call = one_call().await;
+    let mut r = ForgeRoom::new("forge-hold").await;
+    let mut frames_r = r.calls[1].frames().expect("R's frames");
+    let far = r.calls[0].next_chunk_seq_for_test().await.0 + 100_000;
+    let mut most = (0, 0);
+    for i in 0..1_000u64 {
+        let j = r.junk_covered(far + i);
+        r.inject(&j).await;
+        if i % 50 == 0 {
+            let (total, per) = r.calls[1].manifest_hold_for_test();
+            most = (most.0.max(total), most.1.max(per));
+        }
+    }
+    let (total, per) = r.calls[1].manifest_hold_for_test();
+    most = (most.0.max(total), most.1.max(per));
+    assert!(most.1 <= 256 && most.0 <= 1_024, "hold {most:?}");
+    let frame = p_frame(9, 2_000);
+    r.calls[0]
+        .publish(frame.clone())
+        .await
+        .expect("P publishes");
+    let p = r.nodes[0].key.key_id.clone();
+    let whole = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(f) = frames_r.recv().await {
+            if f.publisher == p && f.bytes == frame.bytes {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(whole, Ok(true), "P's frame plays whole at R");
+    eprintln!("[hold-bound] most held {most:?}");
+}
