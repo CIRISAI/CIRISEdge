@@ -1929,9 +1929,11 @@ async fn audio_overtakes_a_paced_keyframe() {
         })
         .fold(0.0_f64, f64::max);
     eprintln!(
-        "[pace] keyframe paced over {paced_for:?}; audio worst {worst_ms:.1} ms of {} heard, rtt {rtt_ms:.1} ms; waited {}",
+        "[pace] keyframe paced over {paced_for:?}; audio worst {worst_ms:.1} ms of {} heard, rtt {rtt_ms:.1} ms; waited {}; B profile {:?}; A profile {:?}",
         heard.len(),
-        av(&b.metrics, "av_pace_waited")
+        av(&b.metrics, "av_pace_waited"),
+        cb.stall_profile_for_test(),
+        ca.stall_profile_for_test()
     );
     assert!(
         whole,

@@ -671,12 +671,20 @@ async fn a_room_call_behind_t_runs_over_a_punched_interface() {
     // is what proves the responder answered it. (Read right after the legs
     // came up, the responder's count raced its keying: 1 run in 6 once the
     // handshake fit one 1400-MTU message, leviculum#104.)
+    // CAPS are kept per PEER, not per link: a peer's CAPS heard on the leg
+    // it dialled (the dialler answers a responder's CAPS with its own) can
+    // set this node's datagram mode before that peer has keyed this node's
+    // leg as responder, so the responder's keying is waited for, not read.
     for (side, who) in [(&p.a, "A"), (&p.b, "B")] {
-        let seal = side.metrics.link_seal();
-        assert!(
+        let keyed = |m: &EdgeMetrics| {
+            let seal = m.link_seal();
             seal.get("link_seal_initiated").copied().unwrap_or(0) >= 1
-                && seal.get("link_seal_accepted").copied().unwrap_or(0) >= 1,
-            "{who} keyed its leg and answered the other's: {seal:?}"
+                && seal.get("link_seal_accepted").copied().unwrap_or(0) >= 1
+        };
+        assert!(
+            wait_until(Duration::from_secs(20), || async { keyed(&side.metrics) }).await,
+            "{who} keyed its leg and answered the other's: {:?}",
+            side.metrics.link_seal()
         );
     }
     // leviculum#104 — the leg is born on the punched interface, which probed
