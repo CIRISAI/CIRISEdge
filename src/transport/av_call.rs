@@ -122,6 +122,8 @@ use crate::transport::reticulum::ReticulumTransport;
 
 #[path = "av_call/alm.rs"]
 mod alm;
+#[path = "av_call/audio_marker.rs"]
+pub mod audio_marker;
 #[path = "av_call/frame.rs"]
 pub mod frame;
 #[path = "av_call/nack.rs"]
