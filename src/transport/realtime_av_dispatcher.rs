@@ -1143,10 +1143,18 @@ impl AvDispatcher {
                             // delivers is ready: it goes before the rest of
                             // the controls (a v1 copy behind a v2 holds it
                             // no longer than the v2).
+                            // The keys still owed (a handful), read once:
+                            // one pass over the queue, never one per chunk.
+                            let owed_keys: Vec<OwedKey> = state
+                                .owed
+                                .iter()
+                                .filter_map(|o| match o {
+                                    Owed::Control { key: Some(k), .. } => Some(*k),
+                                    _ => None,
+                                })
+                                .collect();
                             let ready = state.owed.iter().position(|o| match o {
-                                Owed::Chunk(c) => !state.owed.iter().any(|x| {
-                                    matches!(x, Owed::Control { key: Some(k), .. } if k.keys(&c.inner))
-                                }),
+                                Owed::Chunk(c) => !owed_keys.iter().any(|k| k.keys(&c.inner)),
                                 Owed::Control { .. } => false,
                             });
                             match ready {
