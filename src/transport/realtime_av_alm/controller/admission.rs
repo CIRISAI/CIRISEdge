@@ -1060,7 +1060,11 @@ impl<P: PeerRef> Admission<P> {
     /// child shed, the ceiling set to what was committed without it, the
     /// next trial backed off 60 s, doubling to 120 s); clean qualifying
     /// windows promote it after [`TRIAL_CLEAN_WINDOWS`].
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines
+    )]
     fn judge_trial(
         &mut self,
         now_ms: u64,
