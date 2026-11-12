@@ -4347,7 +4347,12 @@ async fn send_own_chunk(
         if alm.tier().own_call_audio_only() && !base_or_audio {
             exclude.clone_from(&legs_now);
         } else {
-            exclude.extend(alm.own_exclude_on(stream, &legs_now, base_or_audio));
+            exclude.extend(alm.own_exclude_cell(
+                stream,
+                &legs_now,
+                base_or_audio,
+                codec_id == crate::transport::realtime_av::CODEC_OPAQUE,
+            ));
         }
         // v45 — a child that asked for less gets less.
         exclude.extend(alm.layer_exclude(stream, &legs_now, codec_id, layer));

@@ -615,8 +615,14 @@ impl EgressMeter {
         }
         // Delivered bytes carry the link's own framing; commitments are
         // priced in what the call layer sends. One ratio per run converts.
+        // v45.1 (RECV) — never above 1: on a reporting leg "delivered" is
+        // what the receiver opened, so sent / delivered is the LOSS as well
+        // as the framing, and scaling by it would read the uplink's sent
+        // rate back as its capacity (a 1.2-stream village uplink measured at
+        // 1.22 streams while it shed). Below 1 it is the link's framing, as
+        // before; claiming less is the safe side.
         let to_sent_units = if deliv_b > 0 {
-            sent_b as f64 / deliv_b as f64
+            (sent_b as f64 / deliv_b as f64).min(1.0)
         } else {
             1.0
         };
@@ -706,6 +712,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// **Reported loss is not rescaled away**: 5 clean windows, then both
+    /// legs lose 40 % of what was sent (an uplink at 60 % of demand). The
+    /// ceiling is 0.75 × what was delivered, never 0.75 × what was sent.
+    /// Mutation: the unclamped sent / delivered ratio puts it at the sent
+    /// rate.
+    #[test]
+    fn reported_loss_is_not_rescaled_away() {
+        let mut m = EgressMeter::new(1_000, 0);
+        let mut capacity = None;
+        for w in 0..10u64 {
+            let lost = if w >= 5 { 20 } else { 0 };
+            reported_second(&mut m, w * 1_000, 2, 2, lost);
+            capacity = capacity.or(m.roll((w + 1) * 1_000).expect("w").capacity_bps);
+        }
+        let delivered = 2.0 * 30.0 * 400.0 * 8.0;
+        let c = capacity.expect("a verdict");
+        assert!(
+            c <= UPLINK_SAFETY_MARGIN * delivered + 1.0,
+            "{c} > 0.75 x delivered {delivered}"
+        );
     }
 
     /// **An audio-only leg at 60 ms reaches a verdict** through the

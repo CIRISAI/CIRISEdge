@@ -978,6 +978,160 @@ async fn three_member_call(tag: &str) -> bool {
     true
 }
 
+/// One member of the R3 witness: when each publisher's binding was
+/// installed here, and every frame it handed up, with when.
+#[derive(Default)]
+struct JoinLog {
+    bound: std::collections::BTreeMap<String, std::time::Instant>,
+    frames: Vec<(std::time::Instant, String, bool)>,
+}
+
+/// **R3 (lead, 2026-11-11): audio from the first chunk; video waits.** Three
+/// members join one after another, each publishing from its join: audio
+/// (`CODEC_OPAQUE`) every 20 ms and a base-layer video frame every third
+/// tick. Every leg reports (this build's `CAPS`), so each publisher's uplink
+/// starts at one child (`45.1-admission-uplink.md` §2.0) and the others
+/// wait for video on a trial or a relay. Asserted: every member hears every
+/// other's audio within one RTT plus one packet time (20 ms) of joining it,
+/// "joining it" being the instant this member installed that publisher's
+/// stream binding (before it nothing can be opened). Printed: how long each
+/// member waits for each other's video. Mutation: `own_exclude_cell`
+/// ignoring `audio` (v45.1 §2.3 as first decided: nothing past the room)
+/// leaves the third member without audio until a relay offers.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn every_member_hears_every_other_s_audio_at_join() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    let _call = one_call().await;
+    let tag = "r3";
+    let (nodes, groups, _tmp) = mesh(tag, 3).await;
+    let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut calls: Vec<Call> = Vec::new();
+    let mut logs: Vec<Arc<Mutex<JoinLog>>> = Vec::new();
+    let mut tasks = Vec::new();
+    for i in 0..3 {
+        let call = join(
+            &nodes[i],
+            &groups[i],
+            tag,
+            CallOptions {
+                relay: true,
+                ..CallOptions::default()
+            },
+            none(),
+        )
+        .await
+        .expect("joins");
+        let log = Arc::new(Mutex::new(JoinLog::default()));
+        // Its frames, as they are handed up.
+        let mut rx = call.frames().expect("frames");
+        let l = Arc::clone(&log);
+        tasks.push(tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                let audio = f.codec_id == CODEC_OPAQUE;
+                l.lock()
+                    .expect("log")
+                    .frames
+                    .push((std::time::Instant::now(), f.publisher, audio));
+            }
+        }));
+        // When each publisher's binding is installed here.
+        let (c, l, st) = (call.clone(), Arc::clone(&log), Arc::clone(&stop));
+        tasks.push(tokio::spawn(async move {
+            while !st.load(Ordering::Relaxed) {
+                let now = std::time::Instant::now();
+                for p in c.bound_publishers_for_test() {
+                    l.lock().expect("log").bound.entry(p).or_insert(now);
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }));
+        // It publishes from its join.
+        let (c, st, who) = (call.clone(), Arc::clone(&stop), format!("m{i}"));
+        tasks.push(tokio::spawn(async move {
+            let mut k = 0u64;
+            while !st.load(Ordering::Relaxed) {
+                let _ = c.publish(Frame::opaque(body(&who, k))).await;
+                if k % 3 == 0 {
+                    let _ = c
+                        .publish(Frame {
+                            codec_id: CODEC_AV1_SVC,
+                            layer: ChunkLayer::BASE,
+                            bytes: body(&format!("{who}-v"), k),
+                        })
+                        .await;
+                }
+                k += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }));
+        calls.push(call);
+        logs.push(log);
+    }
+    let ids: Vec<String> = nodes.iter().map(|n| n.key.key_id.clone()).collect();
+    // Run until every member has every other's video, or 30 s.
+    let all_video = || {
+        (0..3).all(|r| {
+            let l = logs[r].lock().expect("log");
+            (0..3)
+                .filter(|p| *p != r)
+                .all(|p| l.frames.iter().any(|(_, f, a)| *f == ids[p] && !*a))
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !all_video() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut report = String::new();
+    let mut late = Vec::new();
+    for r in 0..3 {
+        let l = logs[r].lock().expect("log");
+        for p in (0..3).filter(|p| *p != r) {
+            let Some(joined) = l.bound.get(&ids[p]).copied() else {
+                late.push(format!("m{r} never bound m{p}"));
+                continue;
+            };
+            let first = |audio: bool| {
+                l.frames
+                    .iter()
+                    .find(|(_, f, a)| *f == ids[p] && *a == audio)
+                    .map(|(t, _, _)| *t)
+            };
+            let rtt_ms = calls[r]
+                .leg_link_for_test(&ids[p])
+                .and_then(|link| nodes[r].transport.av_link_stats(&link))
+                .and_then(|st| st.srtt_ms)
+                .unwrap_or(0.0);
+            let since = |t: Option<std::time::Instant>| {
+                t.map(|t| t.saturating_duration_since(joined).as_secs_f64())
+            };
+            let (audio, video) = (since(first(true)), since(first(false)));
+            report.push_str(&format!(
+                "m{r} <- m{p}: rtt {rtt_ms:.1} ms, audio {audio:?} s, video {video:?} s\n"
+            ));
+            let bound = (rtt_ms + 20.0) / 1000.0;
+            if audio.is_none_or(|a| a > bound) {
+                late.push(format!("m{r} <- m{p}: audio {audio:?} s > {bound:.3} s"));
+            }
+            if video.is_none() {
+                late.push(format!("m{r} <- m{p}: no video in 30 s"));
+            }
+        }
+    }
+    eprintln!("[R3] video waits after join:\n{report}");
+    for t in tasks {
+        t.abort();
+    }
+    assert!(
+        late.is_empty(),
+        "{late:?}\n{report}parents {:?}",
+        calls.iter().map(Call::alm_parents).collect::<Vec<_>>()
+    );
+}
+
 /// **A3** — the room removes C: A's stream rolls; B hears the post-roll
 /// chunks and C hears none of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
