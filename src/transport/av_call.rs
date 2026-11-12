@@ -1933,9 +1933,10 @@ impl ReorderWindow {
 // ─── the receive keys ───────────────────────────────────────────────
 
 /// The DEKs a receiver holds: `(stream, epoch)` → DEK, derived from the room
-/// group while that epoch is the room's current one, kept for the current
-/// and the previous epoch (chunks in flight across a roll), dropped (and
-/// zeroized) after.
+/// group at the room's current epoch or (R9) the one it just rolled from
+/// (its seed kept at the merge, only for an epoch this node was a member
+/// of), kept for the two newest epochs (chunks in flight across a roll),
+/// dropped (and zeroized) after.
 struct KeyRing {
     room_group: CohortGroup,
     held: StdMutex<HashMap<(StreamId, u64), Arc<EpochDek>>>,
@@ -1951,18 +1952,23 @@ impl KeyRing {
         {
             return Some(Arc::clone(d));
         }
-        // Derivable only at the room's CURRENT epoch: a member who left
-        // cannot reach the new epoch, a member who joined never had the old.
+        // Derivable at the room's current epoch and the one it just rolled
+        // from (R9): a member who left cannot reach the new epoch, a member
+        // who joined never had the old.
         let dek = Arc::new(
-            stream_epoch_dek(&self.room_group, stream, epoch)
+            crate::transport::av_call_key::received_epoch_dek(&self.room_group, stream, epoch)
                 .await
-                .ok()?,
+                .ok()??,
         );
         let mut held = self
             .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        held.retain(|(_, e), _| e.saturating_add(1) >= epoch.0);
+        let newest = held.keys().map(|(_, e)| *e).max().unwrap_or(0).max(epoch.0);
+        held.retain(|(_, e), _| e.saturating_add(1) >= newest);
+        if epoch.0.saturating_add(1) < newest {
+            return None;
+        }
         held.insert((stream, epoch.0), Arc::clone(&dek));
         Some(dek)
     }

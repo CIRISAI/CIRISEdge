@@ -697,9 +697,6 @@ fn counted_loss(nodes: &[Node], calls: &[&Call]) -> u64 {
                 "av_frame_expired_late",
                 "av_frame_stale_dropped",
                 "alm_shed",
-                // A chunk whose epoch's DEK this node no longer holds (it
-                // arrived after the room rolled past it): counted, so loss.
-                "av_call_frame_no_key",
             ]
             .iter()
             .map(|label| av(&n.metrics, label))
@@ -1543,6 +1540,14 @@ async fn removed_member_call(tag: &str, leaves: Leaves) -> bool {
     }
     let post: Vec<&ReceivedFrame> = seen_b.iter().filter(|f| f.epoch > pre_epoch).collect();
     assert_eq!(post.len(), 10);
+    // R9 — B was a member of both epochs: a chunk of the old one landing
+    // after B rolled still opens (its seed was kept at the merge).
+    assert_eq!(
+        av(&b.metrics, "av_call_frame_no_key"),
+        0,
+        "B opens the epoch it just left: {:?}",
+        b.metrics.av_plane()
+    );
     // C: nothing from the new epoch, ever.
     let heard = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(f) = frames_c.recv().await {
@@ -2561,30 +2566,34 @@ async fn a_relay_refuses_a_forged_fragment_from_its_parent_before_forwarding() {
     use ciris_edge::transport::av_chunk_auth::{seal_manifest_frame, ChunkSigner};
     use ciris_edge::transport::realtime_av::seal_av_inner;
     let _call = one_call().await;
-    let r = ForgeRoom::new("forge-parent").await;
-    let (p_id, r_id) = (r.nodes[0].key.key_id.clone(), r.nodes[1].key.key_id.clone());
+    let room = ForgeRoom::new("forge-parent").await;
+    let (p_id, r_id) = (
+        room.nodes[0].key.key_id.clone(),
+        room.nodes[1].key.key_id.clone(),
+    );
     // C hears P through R (start-at-one: R, the forwarder, is P's one
     // child), so whatever R forwards of P's stream reaches C.
-    let mut k = 0u64;
+    let mut tick = 0u64;
     let through_r = wait_until(Duration::from_mins(1), || {
-        let (p, c, r_id) = (r.calls[0].clone(), r.calls[2].clone(), r_id.clone());
-        k += 1;
-        let n = k;
+        let (publisher, listener, r_id) =
+            (room.calls[0].clone(), room.calls[2].clone(), r_id.clone());
+        tick += 1;
+        let n = tick;
         async move {
-            let _ = p.publish(Frame::opaque(body("p", n))).await;
-            c.alm_parents()
-                .iter()
-                .any(|a| a.stream == p.stream() && a.primary.as_deref() == Some(r_id.as_str()))
+            let _ = publisher.publish(Frame::opaque(body("p", n))).await;
+            listener.alm_parents().iter().any(|a| {
+                a.stream == publisher.stream() && a.primary.as_deref() == Some(r_id.as_str())
+            })
         }
     })
     .await;
     assert!(
         through_r,
         "C's parent for P is R: {:?}",
-        r.calls[2].alm_parents()
+        room.calls[2].alm_parents()
     );
-    let mut frames_c = r.calls[2].frames().expect("C's frames");
-    let real = r.calls[0]
+    let mut frames_c = room.calls[2].frames().expect("C's frames");
+    let real = room.calls[0]
         .publish(p_frame(1, 2_000))
         .await
         .expect("P publishes");
@@ -2593,9 +2602,9 @@ async fn a_relay_refuses_a_forged_fragment_from_its_parent_before_forwarding() {
     // Junk in a slot R already forwarded (its forward dedupe would hide a
     // forward-before-check), and a whole frame cut and signed under a key
     // P never bound, in slots nobody used.
-    let junk = r.junk_covered(real.chunk_seq.0 + 1);
-    let forger = ChunkSigner::generate(r.stream, r.epoch).expect("a stray key");
-    let (stream, epoch, dek) = (r.stream, r.epoch, &r.dek);
+    let junk = room.junk_covered(real.chunk_seq.0 + 1);
+    let forger = ChunkSigner::generate(room.stream, room.epoch).expect("a stray key");
+    let (stream, epoch, dek) = (room.stream, room.epoch, &room.dek);
     let mut seq = real.chunk_seq.0 + 1_000;
     let forged_frame = seal_manifest_frame(
         &forger,
@@ -2614,18 +2623,18 @@ async fn a_relay_refuses_a_forged_fragment_from_its_parent_before_forwarding() {
     .expect("fits");
     for c in std::iter::once(&junk).chain(forged_frame.iter()) {
         assert!(
-            r.calls[0].inject_on_leg_for_test(&r_id, c).await,
+            room.calls[0].inject_on_leg_for_test(&r_id, c).await,
             "P's leg to R carries it"
         );
     }
     assert!(
         wait_until(Duration::from_secs(10), || async {
-            r.av_of(1, "av_chunk_commitment_mismatch") >= 1
-                && r.av_of(1, "av_chunk_manifest_invalid") >= 1
+            room.av_of(1, "av_chunk_commitment_mismatch") >= 1
+                && room.av_of(1, "av_chunk_manifest_invalid") >= 1
         })
         .await,
         "R refuses both: {:?}",
-        r.nodes[1].metrics.av_plane()
+        room.nodes[1].metrics.av_plane()
     );
     // Long enough for a forwarded copy to land at C.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2634,7 +2643,7 @@ async fn a_relay_refuses_a_forged_fragment_from_its_parent_before_forwarding() {
         "av_chunk_manifest_invalid",
         "av_call_frame_forged",
     ] {
-        assert_eq!(r.av_of(2, label), 0, "C never saw it: {label}");
+        assert_eq!(room.av_of(2, label), 0, "C never saw it: {label}");
     }
     let got = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(f) = frames_c.recv().await {

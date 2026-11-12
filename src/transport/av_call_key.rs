@@ -159,6 +159,33 @@ pub async fn stream_epoch_dek(
             current,
         });
     }
+    dek_from_seed(&seed, stream_id, epoch)
+}
+
+/// v45.1 R9 — the epoch DEK a RECEIVER opens `stream_id`'s chunks under at
+/// `epoch`: the room's current epoch, or the one the room group advanced
+/// FROM at its last merge, while this node was a member of it (chunks in
+/// flight across a roll). `Ok(None)` for any other epoch.
+///
+/// # Errors
+/// [`StreamKeyError::Room`] / [`StreamKeyError::Kdf`] on a failed export
+/// or derivation.
+pub async fn received_epoch_dek(
+    room_group: &CohortGroup,
+    stream_id: StreamId,
+    epoch: Epoch,
+) -> Result<Option<EpochDek>, StreamKeyError> {
+    match room_group.stream_key_seed_at(epoch.0).await? {
+        Some(seed) => dek_from_seed(&seed, stream_id, epoch).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn dek_from_seed(
+    seed: &crate::mls::cohort_group::CohortSecret,
+    stream_id: StreamId,
+    epoch: Epoch,
+) -> Result<EpochDek, StreamKeyError> {
     let okm = ciris_crypto::kdf::hkdf_sha256(
         seed.as_bytes(),
         &[],
@@ -249,6 +276,48 @@ mod tests {
     async fn the_dek_is_per_stream() {
         let (a, _) = room("room-call-3").await;
         assert_ne!(dek(&a, STREAM_A).await, dek(&a, STREAM_B).await);
+    }
+
+    /// R9 — a receiver still derives the epoch its room just rolled FROM
+    /// (the seed was kept at the merge), and the same DEK the publisher
+    /// used there; never an older one, never one from before it joined.
+    #[tokio::test]
+    async fn a_receiver_derives_the_epoch_it_just_left_and_no_older() {
+        let (a, b) = room("room-call-r9").await;
+        let e0 = Epoch(a.epoch().await);
+        let at_e0 = dek(&a, STREAM_A).await;
+        // b joined at e0 (its Welcome): it never held e0 - 1.
+        assert!(received_epoch_dek(&b, STREAM_A, Epoch(e0.0 - 1))
+            .await
+            .unwrap()
+            .is_none());
+        // a's rotate is b's remote commit: both roll to e0 + 1.
+        let c = a.rotate().await.unwrap();
+        let _ = b.apply_remote_commit(c.commit()).await.unwrap();
+        assert_eq!(b.epoch().await, e0.0 + 1);
+        for g in [&a, &b] {
+            let kept = received_epoch_dek(g, STREAM_A, e0)
+                .await
+                .unwrap()
+                .expect("the epoch just left");
+            assert_eq!(*kept.as_bytes(), at_e0, "the publisher's DEK at e0");
+            // A stream never seen at e0 derives too: the seed, not a cache.
+            assert!(received_epoch_dek(g, STREAM_B, e0).await.unwrap().is_some());
+        }
+        // One more roll: e0 is two back, gone.
+        let c = a.rotate().await.unwrap();
+        let _ = b.apply_remote_commit(c.commit()).await.unwrap();
+        for g in [&a, &b] {
+            assert!(received_epoch_dek(g, STREAM_A, e0).await.unwrap().is_none());
+            assert!(received_epoch_dek(g, STREAM_A, Epoch(e0.0 + 1))
+                .await
+                .unwrap()
+                .is_some());
+        }
+        // The publisher's path is unchanged: current epoch only.
+        assert!(stream_epoch_dek(&a, STREAM_A, Epoch(e0.0 + 1))
+            .await
+            .is_err());
     }
 
     /// A room commit rolls the key, and the old epoch's key is no longer

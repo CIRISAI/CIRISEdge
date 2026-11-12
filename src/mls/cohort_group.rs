@@ -1133,9 +1133,29 @@ struct CohortGroupInner {
     /// the joiner. Persisted beside every snapshot; the reference point a
     /// re-published KeyPackage is compared against (a restart signal).
     member_joins: HashMap<String, DateTime<Utc>>,
+    /// v45.1 R9 — the stream-key seed of the epoch this node just advanced
+    /// FROM, captured at the merge: a call receiver opens chunks in flight
+    /// across a roll under it (the exporter exports the current epoch
+    /// only). Held for that one previous epoch (the two newest, with the
+    /// current), only for an epoch this node was a member of, never
+    /// persisted, dropped by a contest's restore.
+    outgoing_stream_seed: Option<(u64, CohortSecret)>,
 }
 
 impl CohortGroupInner {
+    /// R9 — the current epoch's stream-key seed, read before a merge.
+    fn seed_before_merge(&self) -> (u64, Option<CohortSecret>) {
+        (self.epoch(), self.scope_secret(STREAM_DEK_LABEL).ok())
+    }
+
+    /// R9 — after a merge that moved the group from `from` to `from + 1`,
+    /// keep `from`'s seed; any other move keeps none.
+    fn advanced_from(&mut self, (from, seed): (u64, Option<CohortSecret>)) {
+        self.outgoing_stream_seed = seed
+            .filter(|_| self.epoch() == from.saturating_add(1))
+            .map(|s| (from, s));
+    }
+
     /// Current epoch as a plain `u64`.
     fn epoch(&self) -> u64 {
         self.group.epoch().as_u64()
@@ -1361,6 +1381,7 @@ impl CohortGroupInner {
             CohortGroupError::WireDecodeFailed(format!("not a protocol message: {e:?}"))
         })?;
 
+        let before = self.seed_before_merge();
         crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
             let processed = group
                 .process_message(provider, proto)
@@ -1372,7 +1393,9 @@ impl CohortGroupInner {
                 _ => Err(CohortGroupError::NotACommit),
             }
         })
-        .map_err(CohortGroupError::CryptoPanic)?
+        .map_err(CohortGroupError::CryptoPanic)??;
+        self.advanced_from(before);
+        Ok(())
     }
 
     /// Hold a future-epoch commit until its predecessors land.
@@ -1422,6 +1445,7 @@ impl CohortGroupInner {
     ) -> Result<CohortCommit, CohortGroupError> {
         let key_package_bytes = key_package_to_bytes(key_package.clone())?;
         let framed = self.epoch();
+        let before = self.seed_before_merge();
         // HPKE-encrypts the Welcome to the KeyPackage's init_key and path
         // secrets to the copath: a panic restores the pre-Add group, and
         // nothing below (claim, join map, persist) has run.
@@ -1437,6 +1461,7 @@ impl CohortGroupInner {
                 Ok::<_, CohortGroupError>(out)
             })
             .map_err(CohortGroupError::CryptoPanic)??;
+        self.advanced_from(before);
         let commit = serialize_mls_message(&commit_msg)?;
         let welcome = Some(serialize_mls_message(&welcome_msg)?);
         let claim = self.claim_local(
@@ -1460,6 +1485,7 @@ impl CohortGroupInner {
     ) -> Result<CohortCommit, CohortGroupError> {
         let idx = self.leaf_of(key_id)?;
         let framed = self.epoch();
+        let before = self.seed_before_merge();
         // Path secrets go to every copath leaf's encryption_key: a panic
         // restores the pre-Remove group before anything else has run.
         let signer = &self.signer;
@@ -1474,6 +1500,7 @@ impl CohortGroupInner {
                 Ok::<_, CohortGroupError>(out)
             })
             .map_err(CohortGroupError::CryptoPanic)??;
+        self.advanced_from(before);
         let commit = serialize_mls_message(&commit_msg)?;
         let welcome = welcome_msg.map(|m| serialize_mls_message(&m)).transpose()?;
         let claim = self.claim_local(
@@ -1491,6 +1518,7 @@ impl CohortGroupInner {
     /// Rotate the own leaf: the committer's half of [`CohortGroup::rotate_at`].
     async fn commit_rotate(&mut self, at: DateTime<Utc>) -> Result<CohortCommit, CohortGroupError> {
         let framed = self.epoch();
+        let before = self.seed_before_merge();
         // Same path-secret encryption as a Remove, same restore on panic.
         let signer = &self.signer;
         let bundle =
@@ -1504,6 +1532,7 @@ impl CohortGroupInner {
                 Ok::<_, CohortGroupError>(bundle)
             })
             .map_err(CohortGroupError::CryptoPanic)??;
+        self.advanced_from(before);
         let commit = serialize_mls_message(bundle.commit())?;
         let welcome = bundle
             .to_welcome_msg()
@@ -1547,6 +1576,8 @@ impl CohortGroupInner {
         .ok_or_else(|| CohortGroupError::SignerMissing(self.community_id.clone()))?;
         self.group = group;
         self.signer = signer;
+        // A contest swapped the branch: the kept seed may be another's.
+        self.outgoing_stream_seed = None;
         Ok(())
     }
 
@@ -1720,6 +1751,7 @@ impl CohortGroup {
                 ..EpochLedger::default()
             },
             member_joins: HashMap::from([(own_key_id.to_string(), created_at)]),
+            outgoing_stream_seed: None,
         };
 
         // Persist the genesis epoch before handing out a handle: a
@@ -1876,6 +1908,7 @@ impl CohortGroup {
             held_commits: BTreeMap::new(),
             ledger: EpochLedger::default(),
             member_joins,
+            outgoing_stream_seed: None,
         };
 
         // Persist the joined epoch before handing out a handle — same
@@ -2000,6 +2033,7 @@ impl CohortGroup {
                 own_key_id,
                 ledger,
                 member_joins,
+                outgoing_stream_seed: None,
             })),
         }))
     }
@@ -2162,6 +2196,31 @@ impl CohortGroup {
         let inner = self.inner.lock().await;
         let seed = inner.scope_secret(STREAM_DEK_LABEL)?;
         Ok((inner.epoch(), seed))
+    }
+
+    /// v45.1 R9 — the stream-key seed of `epoch`: the current epoch's, or
+    /// the one this node advanced FROM at its last merge (captured then,
+    /// while it was a member at that epoch). `None` for any older epoch,
+    /// for an epoch before this node joined, and after a restart or a
+    /// contest's restore. A call RECEIVER opens chunks in flight across a
+    /// roll under it; a publisher derives from the current epoch only.
+    ///
+    /// # Errors
+    /// [`CohortGroupError::ExportFailed`] on a corrupted group state.
+    pub async fn stream_key_seed_at(
+        &self,
+        epoch: u64,
+    ) -> Result<Option<CohortSecret>, CohortGroupError> {
+        let inner = self.inner.lock().await;
+        let current = inner.epoch();
+        if epoch == current {
+            return inner.scope_secret(STREAM_DEK_LABEL).map(Some);
+        }
+        Ok(inner
+            .outgoing_stream_seed
+            .as_ref()
+            .filter(|(from, _)| *from == epoch && from.saturating_add(1) == current)
+            .map(|(_, seed)| CohortSecret(seed.0)))
     }
 
     /// Add a member from a KeyPackage that member published, advance
