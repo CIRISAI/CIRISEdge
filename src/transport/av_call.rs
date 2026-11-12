@@ -2392,8 +2392,8 @@ async fn maybe_upgrade(shared: &Arc<Shared>) {
     }
     let primary =
         wanted(&Shared::lock(&shared.own_key)) && !shared.primary_ended.load(Ordering::Acquire);
-    let shares = shared.shares.lock().await.values().any(|s| wanted(&s.key));
-    if !primary && !shares {
+    let any_share = shared.shares.lock().await.values().any(|s| wanted(&s.key));
+    if !primary && !any_share {
         return;
     }
     let mut publisher = shared.publisher.lock().await;
@@ -2409,8 +2409,8 @@ async fn maybe_upgrade(shared: &Arc<Shared>) {
             }
         }
     }
-    let mut shares = shared.shares.lock().await;
-    for share in shares.values_mut() {
+    let mut held_shares = shared.shares.lock().await;
+    for share in held_shares.values_mut() {
         if !wanted(&share.key) || share.publisher.epoch() != epoch {
             continue;
         }
@@ -3459,7 +3459,7 @@ impl Call {
         let fseq = next_frame_seq(&self.inner.shared, stream, &frame);
         // The source signature, under this epoch's chunk key and mode
         // (swapped only under this same lock, at the roll).
-        let (sealed, lens, manifest) = {
+        let (sealed, piece_lens, manifest) = {
             let k = Shared::lock(&self.inner.shared.own_key);
             seal_frame(&mut publisher, &k, &frame, budget, fseq, opts)?
         };
@@ -3472,7 +3472,7 @@ impl Call {
             &mut publisher,
             stream,
             &frame,
-            (&lens, manifest),
+            (&piece_lens, manifest),
             &sealed,
             withhold.as_ref(),
         )
@@ -3865,7 +3865,7 @@ impl Call {
         // the shares lock (a roll swaps a share's epoch and key together
         // under it), sent under the primary's.
         let mut publisher = self.inner.shared.publisher.lock().await;
-        let (lens, sealed, epoch, manifest) = {
+        let (piece_lens, sealed, epoch, manifest) = {
             let mut shares = self.inner.shared.shares.lock().await;
             let share = shares
                 .get_mut(&stream)
@@ -3882,7 +3882,7 @@ impl Call {
                 }
             }
             let fseq = next_frame_seq(&self.inner.shared, stream, &frame);
-            let (sealed, lens, manifest) =
+            let (sealed, piece_lens, manifest) =
                 seal_frame(&mut share.publisher, &share.key, &frame, budget, fseq, opts)?;
             took_frame_seq(
                 &self.inner.shared,
@@ -3892,7 +3892,7 @@ impl Call {
                 fseq,
                 opts,
             );
-            (lens, sealed, share.publisher.epoch(), manifest)
+            (piece_lens, sealed, share.publisher.epoch(), manifest)
         };
         let chunk_seq = sealed[0].0;
         let legs = send_pieces(
@@ -3900,7 +3900,7 @@ impl Call {
             &mut publisher,
             stream,
             &frame,
-            (&lens, manifest),
+            (&piece_lens, manifest),
             &sealed,
             None,
         )
@@ -4602,7 +4602,7 @@ async fn send_pieces(
     publisher: &mut Publisher,
     stream: StreamId,
     frame: &Frame,
-    (lens, manifest): (&[usize], bool),
+    (piece_lens, manifest): (&[usize], bool),
     sealed: &[(ChunkSeq, crate::transport::realtime_av::InnerSealed)],
     withhold: Option<&(String, u64)>,
 ) -> Result<Vec<(String, LegOutcome)>, CallError> {
@@ -4641,7 +4641,7 @@ async fn send_pieces(
     }
     plan.extend(due.into_iter().map(|(_, c)| (c, true)));
     for (i, again) in plan {
-        let (len, (seq, inner)) = (&lens[i], &sealed[i]);
+        let (len, (seq, inner)) = (&piece_lens[i], &sealed[i]);
         let mut exclude: Vec<String> = outcome
             .iter()
             .filter(|(_, o)| **o != LegOutcome::Delivered)

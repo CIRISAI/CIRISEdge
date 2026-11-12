@@ -1882,8 +1882,8 @@ async fn manifest_kat_vectors() {
     let nonce = [0x07; 32];
     let epoch = Epoch(5);
     let stream = call_stream_id(KAT_ROOM, PUBLISHER, &nonce);
-    let key0 = ChunkSigner::from_seed(stream, epoch, [0x0c; 32]);
-    let key1 = ChunkSigner::from_seed(stream, epoch, [0x0d; 32]);
+    let old_key = ChunkSigner::from_seed(stream, epoch, [0x0c; 32]);
+    let new_key = ChunkSigner::from_seed(stream, epoch, [0x0d; 32]);
     let forger = ChunkSigner::from_seed(stream, epoch, [0x0f; 32]);
     let members = [PUBLISHER.to_owned()];
     let v2 = || V2Members {
@@ -1909,12 +1909,13 @@ async fn manifest_kat_vectors() {
             }),
         )
     };
-    let v3 = sign(key0.public(), None).await.unwrap();
-    let up = sign(key1.public(), Some((40, key0.public())))
+    let v3 = sign(old_key.public(), None).await.unwrap();
+    let up = sign(new_key.public(), Some((40, old_key.public())))
         .await
         .unwrap();
     let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
-    let frame = |len: usize| -> Vec<u8> { (0..len).map(|i| (i % 256) as u8).collect() };
+    let frame =
+        |len: usize| -> Vec<u8> { (0..len).map(|i| u8::try_from(i % 256).unwrap()).collect() };
     let cut = |signer: &ChunkSigner, bytes: &[u8], first: u64| {
         let mut seq = first;
         seal_manifest_frame(
@@ -1941,11 +1942,11 @@ async fn manifest_kat_vectors() {
         .unwrap()
         .unwrap()
     };
-    let f700 = cut(&key0, &frame(700), 0);
+    let f700 = cut(&old_key, &frame(700), 0);
     assert_eq!(f700.len(), 3, "a head and 2 covered fragments");
-    let f200 = cut(&key0, &frame(200), 10);
+    let f200 = cut(&old_key, &frame(200), 10);
     assert_eq!(f200.len(), 1, "a single");
-    let f5k = cut(&key0, &frame(5_000), 20);
+    let f5k = cut(&old_key, &frame(5_000), 20);
     let split = |c: &InnerSealed| {
         let unit = c.inner_ciphertext();
         let (n, t) = m::parse(unit).unwrap();
@@ -1994,7 +1995,7 @@ async fn manifest_kat_vectors() {
         ChunkLayer::BASE,
     )
     .unwrap();
-    let audio_signed = key0.sign_at(&audio, SRC).unwrap();
+    let audio_signed = old_key.sign_at(&audio, SRC).unwrap();
     let audio_trailer = &audio_signed.inner_ciphertext()[audio.inner_ciphertext().len()..];
     assert_eq!(hex::encode(audio_trailer), kat::TRAILER, "M7");
     assert_eq!(&stripped[stripped.len() - 65..stripped.len() - 1], &sig[..]);
@@ -2039,7 +2040,7 @@ async fn manifest_kat_vectors() {
     for c in &f700 {
         assert!(auth.check_timed(c).is_ok(), "valid: verified");
     }
-    let forged = cut(&forger, &frame(700), 0);
+    let forged_frame = cut(&forger, &frame(700), 0);
     let fresh = || {
         let a = ChunkAuth::new(KAT_ROOM);
         let w = Arc::new(v3.to_bytes());
@@ -2048,7 +2049,7 @@ async fn manifest_kat_vectors() {
     };
     assert_eq!(
         fresh()
-            .check_timed(&forged[0])
+            .check_timed(&forged_frame[0])
             .unwrap_err()
             .refusal()
             .as_str(),
@@ -2105,7 +2106,7 @@ async fn manifest_kat_vectors() {
         "av_chunk_unbound",
         "head re-sent as epoch 6"
     );
-    let v2_on_frag2 = key0
+    let v2_on_frag2 = old_key
         .sign_at(&relabel_ct(&f700[2], head_aead.clone()), SRC)
         .unwrap();
     let v2_verdict = fresh().check_timed(&v2_on_frag2).unwrap_err();
@@ -2116,7 +2117,7 @@ async fn manifest_kat_vectors() {
     );
     let per_chunk = ChunkAuth::new(KAT_ROOM);
     let mut b2 = kat_v2(Some(v2()));
-    b2.chunk_key = key0.public();
+    b2.chunk_key = old_key.public();
     per_chunk.install(&b2, Arc::new(b2.to_bytes())).unwrap();
     assert_eq!(
         per_chunk
@@ -2155,7 +2156,7 @@ async fn manifest_kat_vectors() {
         "av_chunk_manifest_invalid",
         "its F0 flipped"
     );
-    // Under the upgrade binding: below 40, key0 per chunk; from 40, key1.
+    // Under the upgrade binding: below 40, old_key per chunk; from 40, new_key.
     let u = ChunkAuth::new(KAT_ROOM);
     u.install(&b2, Arc::new(b2.to_bytes())).unwrap();
     assert!(matches!(
@@ -2163,20 +2164,21 @@ async fn manifest_kat_vectors() {
         BindingOutcome::Installed(_)
     ));
     let v2chunk = |seq: u64| {
-        key0.sign_at(
-            &seal_av_inner(
-                b"\x00\x00\x00\x01\x00\x00\x00\x00x",
-                &dek(),
-                stream,
-                epoch,
-                ChunkSeq(seq),
-                0x04,
-                ChunkLayer::BASE,
+        old_key
+            .sign_at(
+                &seal_av_inner(
+                    b"\x00\x00\x00\x01\x00\x00\x00\x00x",
+                    &dek(),
+                    stream,
+                    epoch,
+                    ChunkSeq(seq),
+                    0x04,
+                    ChunkLayer::BASE,
+                )
+                .unwrap(),
+                SRC,
             )
-            .unwrap(),
-            SRC,
-        )
-        .unwrap()
+            .unwrap()
     };
     assert!(
         u.check_timed(&v2chunk(39)).is_ok(),
@@ -2184,7 +2186,7 @@ async fn manifest_kat_vectors() {
     );
     let at40 = u.check_timed(&v2chunk(40)).unwrap_err();
     assert!(at40.is_forged(), "chunk 40, a 0c v2 trailer: {at40:?}");
-    let head40 = cut(&key1, &frame(200), 40);
+    let head40 = cut(&new_key, &frame(200), 40);
     assert!(u.check_timed(&head40[0]).is_ok(), "chunk 40 as a 0d single");
 }
 

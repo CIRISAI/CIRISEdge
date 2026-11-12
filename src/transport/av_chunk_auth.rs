@@ -2261,6 +2261,7 @@ impl ChunkAuth {
     /// whose frame is not installed yet is refused as missing: the hold
     /// (§6.2) is not wired, so a fragment that overtakes its head is lost,
     /// never accepted.
+    #[allow(clippy::too_many_lines)]
     fn check_manifest(
         &self,
         inner: &InnerSealed,
@@ -2352,12 +2353,13 @@ impl ChunkAuth {
                         // A covered fragment carries no clock of its own: the
                         // frame's is the head's.
                         m::Fit::Verified => Ok(0),
-                        m::Fit::Mismatch => Err(ChunkAuthError::CommitmentMismatch),
+                        // A covered fragment's commitment is never a
+                        // continuation's: a duplicate fit is not this chunk's.
+                        m::Fit::Mismatch | m::Fit::Duplicate => {
+                            Err(ChunkAuthError::CommitmentMismatch)
+                        }
                         m::Fit::Gone => Err(ChunkAuthError::ManifestMissing),
                         m::Fit::Hold => Err(ChunkAuthError::Held),
-                        // A covered fragment's commitment is never a
-                        // continuation's: not this chunk's.
-                        m::Fit::Duplicate => Err(ChunkAuthError::CommitmentMismatch),
                     }
                 }
                 m::Trailer::Stripped { f0, manifest, sig } => {

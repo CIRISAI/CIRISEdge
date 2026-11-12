@@ -1610,12 +1610,12 @@ async fn the_upgrade_plays_across_first_seq_and_keeps_frame_seq() {
     };
     for n in 0..15u64 {
         let (f, opus) = publish(n, if n == 0 { 20_000 } else { 3_000 });
-        let opts = if n == 0 {
+        let marks = if n == 0 {
             PublishOptions::switch_point()
         } else {
             PublishOptions::default()
         };
-        cb.publish_with(cb.stream(), f, opts).await.expect("video");
+        cb.publish_with(cb.stream(), f, marks).await.expect("video");
         cb.publish(Frame::opaque(opus)).await.expect("audio");
         tokio::time::sleep(Duration::from_millis(33)).await;
     }
@@ -1624,12 +1624,12 @@ async fn the_upgrade_plays_across_first_seq_and_keeps_frame_seq() {
     wait_upgraded(&ca, &cb, b).await;
     for n in 15..30u64 {
         let (f, opus) = publish(n, if n == 15 { 20_000 } else { 3_000 });
-        let opts = if n == 15 {
+        let marks = if n == 15 {
             PublishOptions::switch_point()
         } else {
             PublishOptions::default()
         };
-        cb.publish_with(cb.stream(), f, opts).await.expect("video");
+        cb.publish_with(cb.stream(), f, marks).await.expect("video");
         cb.publish(Frame::opaque(opus)).await.expect("audio");
         tokio::time::sleep(Duration::from_millis(33)).await;
     }
