@@ -6198,8 +6198,11 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
             Shared::lock(&shared.alm).counts.c3_sent += 1;
             shared.count(crate::observability::ALM_C3_SENT);
         } else if is_periodic(&o.frame) {
-            // The next offer replaces it.
-            shared.count(crate::observability::ALM_C3_SEND_FAILED);
+            // R13 — tried again a few times in its own task, as the send used
+            // to retry it in place (5 × 10 ms) before nothing could wait on
+            // the pump; past that the next offer replaces it.
+            let s = Arc::clone(shared);
+            tokio::spawn(async move { resend_periodic(&s, o).await });
         } else {
             // Everything else changes state on one side only: it must arrive,
             // and it must not hold up the pump or the watch tick waiting.
@@ -6207,6 +6210,27 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
             tokio::spawn(async move { resend_c3(&s, o).await });
         }
     }
+}
+
+/// R13 — a periodic C3 frame (an `OFFER`, a `RECV`) a congested link
+/// refused: five more tries 10 ms apart in its own task (what the send did
+/// in place before R13), then counted failed (the next one replaces it).
+async fn resend_periodic(shared: &Arc<Shared>, o: alm::Outgoing) {
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if shared.ended.load(Ordering::Relaxed) {
+            return;
+        }
+        if matches!(
+            control_to(shared, &o.to, &o.frame).await,
+            Some(LegSend::Sent)
+        ) {
+            Shared::lock(&shared.alm).counts.c3_sent += 1;
+            shared.count(crate::observability::ALM_C3_SENT);
+            return;
+        }
+    }
+    shared.count(crate::observability::ALM_C3_SEND_FAILED);
 }
 
 /// Retry a C3 frame a congested link refused, until [`C3_RESEND_BUDGET`]
