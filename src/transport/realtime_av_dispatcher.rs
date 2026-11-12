@@ -931,7 +931,27 @@ impl AvDispatcher {
         except: &[PeerKeyId],
         frames_for: &(dyn Fn(Option<usize>) -> Vec<Vec<u8>> + Send + Sync),
     ) -> Vec<(PeerKeyId, LegSend)> {
-        const CONGESTED_RETRIES: u32 = 20;
+        self.send_control_tries(except, frames_for, 20).await
+    }
+
+    /// R13 — [`Self::send_control_report`] with no wait: a congested leg is
+    /// reported `Failed(Congested)` at once, so a caller holding the
+    /// publisher lock can let it go before it tries that leg again (a
+    /// fresh leg's full window otherwise stalls every publish behind it).
+    pub async fn send_control_once(
+        &mut self,
+        except: &[PeerKeyId],
+        frames_for: &(dyn Fn(Option<usize>) -> Vec<Vec<u8>> + Send + Sync),
+    ) -> Vec<(PeerKeyId, LegSend)> {
+        self.send_control_tries(except, frames_for, 0).await
+    }
+
+    async fn send_control_tries(
+        &mut self,
+        except: &[PeerKeyId],
+        frames_for: &(dyn Fn(Option<usize>) -> Vec<Vec<u8>> + Send + Sync),
+        congested_retries: u32,
+    ) -> Vec<(PeerKeyId, LegSend)> {
         const CONGESTED_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
         let mut report = Vec::with_capacity(self.subscribers.len());
         let mut gone = Vec::new();
@@ -947,7 +967,7 @@ impl AvDispatcher {
                 loop {
                     match state.sender.send(frame).await {
                         Ok(()) => break,
-                        Err(AvDispatcherError::Congested) if tries < CONGESTED_RETRIES => {
+                        Err(AvDispatcherError::Congested) if tries < congested_retries => {
                             tries += 1;
                             tokio::time::sleep(CONGESTED_PAUSE).await;
                         }

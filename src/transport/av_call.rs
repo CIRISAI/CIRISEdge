@@ -5470,30 +5470,36 @@ fn reconcile_legs(shared: &Arc<Shared>) {
     }
 }
 
-/// R13 — how many times a dial re-reads its leg's binding set under the
-/// publisher lock before it joins the roster with the remainder still owed.
-const DIAL_BINDING_TRIES: u32 = 3;
-
-/// The bindings a new leg to `member` needs before its first chunk, v2 first
-/// (CC rc18): this stream's (while the camera lives) and every share's, and,
-/// for a relay, every binding it holds but the member's own.
+/// The bindings a new leg to `member` needs before its first chunk: every
+/// share's and, for a relay, every binding it holds but the member's own
+/// (v2 before v1, CC rc18), then this stream's LAST (while the camera
+/// lives). R13: the member opens this stream the moment its binding lands,
+/// and the leg joins the roster right after the last part, so nothing may
+/// queue between them. Its v1 copy goes only to a member that takes no v2
+/// or relays (a v2 relay keeps v1 for its v1 children), ahead of the v2.
 async fn leg_wires(shared: &Arc<Shared>, member: &str) -> Vec<Arc<Vec<u8>>> {
     // Whether the member's CAPS already came and say it takes v2. CAPS that
     // land after this read send the v2 bindings themselves
     // (`send_v2_bindings_to`, which waits for the publisher lock and then
     // finds the leg).
-    let v2_ok = Shared::lock(&shared.alm).sends_binding_v2_to(member);
+    let (v2_ok, relays) = {
+        let a = Shared::lock(&shared.alm);
+        (
+            a.sends_binding_v2_to(member),
+            a.has_cap(
+                member,
+                crate::transport::realtime_av_alm::controller::wire::CAP_RELAY,
+            ),
+        )
+    };
     let camera_live = !shared.primary_ended.load(Ordering::Acquire);
     let (own_v1, own_v2) = {
         let k = Shared::lock(&shared.own_key);
         (Arc::clone(&k.wire), k.wire_v2.clone())
     };
-    let mut v1: Vec<Arc<Vec<u8>>> = camera_live.then_some(own_v1).into_iter().collect();
-    let mut v2: Vec<Arc<Vec<u8>>> = own_v2
-        .filter(|_| camera_live && v2_ok)
-        .into_iter()
-        .collect();
-    // v45 — and every share's.
+    let mut v1: Vec<Arc<Vec<u8>>> = Vec::new();
+    let mut v2: Vec<Arc<Vec<u8>>> = Vec::new();
+    // v45 — every share's.
     for share in shared.shares.lock().await.values() {
         v1.push(Arc::clone(&share.key.wire));
         v2.extend(share.key.wire_v2.clone().filter(|_| v2_ok));
@@ -5510,6 +5516,13 @@ async fn leg_wires(shared: &Arc<Shared>, member: &str) -> Vec<Arc<Vec<u8>>> {
         }
     }
     v2.append(&mut v1);
+    if camera_live {
+        let own_v2 = own_v2.filter(|_| v2_ok);
+        if own_v2.is_none() || relays {
+            v2.push(own_v1);
+        }
+        v2.extend(own_v2);
+    }
     v2
 }
 
@@ -5559,51 +5572,43 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
     // a fresh Channel window takes ~10 parts per binding at a few per RTT,
     // and held under the lock that stalled every publish and forward for up
     // to ~0.9 s per dial. The link is on no roster yet, so no chunk can
-    // overtake its binding. Under the lock the set is read again: whatever
-    // a roll or a newly learned binding added meanwhile goes out first
-    // (bounded), and a remainder after the last try goes out paced once the
-    // leg is on the roster.
-    let mut sent: Vec<Arc<Vec<u8>>> = Vec::new();
-    let mut tries = 0u32;
-    let (mut publisher, t_hold, leftover) = loop {
-        let want = leg_wires(shared, member).await;
-        let missing: Vec<Arc<Vec<u8>>> = want
-            .into_iter()
-            .filter(|w| !sent.iter().any(|s| **s == **w))
-            .collect();
-        for wire in &missing {
-            let parts = StreamKeyBinding::parts(wire, Some(channel_limit));
-            if parts.is_empty() {
-                tracing::warn!(
-                    peer = %member,
-                    channel_limit,
-                    "call leg: the link is too small to carry a stream key binding"
-                );
+    // overtake its binding. Only the FIRST binding goes out before the leg
+    // joins the roster (this stream's, v2 when the member takes it): the
+    // member opens the stream the moment it lands, so its media must not
+    // wait on the rest (a v1 copy, shares, a relay's held bindings — about
+    // ten Channel parts each). Under the lock the set is read again and
+    // everything not yet sent, including what a roll, a share, a newly
+    // learned binding or the member's CAPS added meanwhile, goes out paced
+    // behind the leg, as `send_v2_bindings_to` does for CAPS that land later.
+    let t_sends = Instant::now();
+    let sent = leg_wires(shared, member).await;
+    for wire in &sent {
+        let parts = StreamKeyBinding::parts(wire, Some(channel_limit));
+        if parts.is_empty() {
+            tracing::warn!(
+                peer = %member,
+                channel_limit,
+                "call leg: the link is too small to carry a stream key binding"
+            );
+            let _ = shared.transport.link_teardown(&link_id).await;
+            return false;
+        }
+        for part in &parts {
+            if let Err(e) = send_patiently(&link.sender, part, deadline).await {
+                tracing::debug!(peer = %member, error = %e, "call leg: binding not sent");
                 let _ = shared.transport.link_teardown(&link_id).await;
                 return false;
             }
-            for part in &parts {
-                if let Err(e) = send_patiently(&link.sender, part, deadline).await {
-                    tracing::debug!(peer = %member, error = %e, "call leg: binding not sent");
-                    let _ = shared.transport.link_teardown(&link_id).await;
-                    return false;
-                }
-            }
         }
-        sent.extend(missing);
-        let publisher = shared.publisher.lock().await;
-        let t_hold = Instant::now();
-        let left: Vec<Arc<Vec<u8>>> = leg_wires(shared, member)
-            .await
-            .into_iter()
-            .filter(|w| !sent.iter().any(|s| **s == **w))
-            .collect();
-        if left.is_empty() || tries >= DIAL_BINDING_TRIES {
-            break (publisher, t_hold, left);
-        }
-        drop(publisher);
-        tries += 1;
-    };
+    }
+    prof(shared, "dial.sends", t_sends);
+    let mut publisher = shared.publisher.lock().await;
+    let t_hold = Instant::now();
+    let leftover: Vec<Arc<Vec<u8>>> = leg_wires(shared, member)
+        .await
+        .into_iter()
+        .filter(|w| !sent.iter().any(|s| **s == **w))
+        .collect();
     {
         if let Err(e) = publisher.add_subscriber(AvSubscriberLink {
             subscriber: member.to_owned(),
@@ -5630,18 +5635,21 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
         drop(publisher);
     }
     if !leftover.is_empty() {
-        let others: Vec<String> = shared
-            .publisher
-            .lock()
-            .await
-            .dispatcher_mut()
-            .subscriber_ids()
-            .into_iter()
-            .filter(|l| l != member)
-            .collect();
-        for w in &leftover {
-            send_binding_paced(shared, w, &others, None).await;
-        }
+        let (s, m) = (Arc::clone(shared), member.to_owned());
+        tokio::spawn(async move {
+            let others: Vec<String> = s
+                .publisher
+                .lock()
+                .await
+                .dispatcher_mut()
+                .subscriber_ids()
+                .into_iter()
+                .filter(|l| *l != m)
+                .collect();
+            for w in &leftover {
+                send_binding_paced(&s, w, &others, None).await;
+            }
+        });
     }
     Shared::lock(&shared.out_legs).insert(
         member.to_owned(),
@@ -5681,6 +5689,13 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
     true
 }
 
+/// R13 — how long a patient send waits before it tries a full Channel
+/// window again: a window frees within about one RTT, and at the former
+/// 25 ms a fresh leg's ten binding parts took ~0.26 s on a 1 ms link. The
+/// media path retries a settling leg at the same 5 ms
+/// (`realtime_av_dispatcher` `SETTLE_RETRY`).
+const PATIENT_RETRY: Duration = Duration::from_millis(5);
+
 /// Send one control frame on a fresh leg, waiting out backpressure until
 /// `deadline`.
 async fn send_patiently(
@@ -5692,7 +5707,7 @@ async fn send_patiently(
         match sender.send(bytes).await {
             Ok(()) => return Ok(()),
             Err(AvDispatcherError::Congested) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(PATIENT_RETRY).await;
             }
             Err(e) => return Err(e),
         }
@@ -6643,19 +6658,37 @@ async fn send_binding_paced(
 ) {
     for i in 0.. {
         let more = AtomicBool::new(false);
-        shared
-            .publisher
-            .lock()
-            .await
-            .dispatcher_mut()
-            .send_control_report(except, &|limit| {
-                let part = StreamKeyBinding::parts(wire, limit).into_iter().nth(i);
-                if part.is_some() {
-                    more.store(true, Ordering::Relaxed);
+        // R13 — a congested leg is retried with the lock let go: one fresh
+        // leg's full window no longer holds every publish behind it.
+        let mut skip: Vec<String> = except.to_vec();
+        let until = tokio::time::Instant::now() + PACED_PART_BUDGET;
+        loop {
+            let report = shared
+                .publisher
+                .lock()
+                .await
+                .dispatcher_mut()
+                .send_control_once(&skip, &|limit| {
+                    let part = StreamKeyBinding::parts(wire, limit).into_iter().nth(i);
+                    if part.is_some() {
+                        more.store(true, Ordering::Relaxed);
+                    }
+                    part.into_iter().collect()
+                })
+                .await;
+            let mut congested = false;
+            for (leg, sent) in report {
+                if matches!(sent, LegSend::Failed(AvDispatcherError::Congested)) {
+                    congested = true;
+                } else {
+                    skip.push(leg);
                 }
-                part.into_iter().collect()
-            })
-            .await;
+            }
+            if !congested || tokio::time::Instant::now() >= until {
+                break;
+            }
+            tokio::time::sleep(PATIENT_RETRY).await;
+        }
         if !more.load(Ordering::Relaxed) {
             return;
         }
@@ -6665,6 +6698,10 @@ async fn send_binding_paced(
         }
     }
 }
+
+/// R13 — how long one paced binding part keeps retrying a congested leg
+/// (the dispatcher's own control retry: 20 tries 10 ms apart).
+const PACED_PART_BUDGET: Duration = Duration::from_millis(200);
 
 /// Re-send this stream's current binding on every leg (a receiver whose
 /// inbound queue dropped a part gets it again).
