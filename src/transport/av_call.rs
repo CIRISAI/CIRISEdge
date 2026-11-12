@@ -4584,6 +4584,10 @@ fn seal_frame(
     Ok((cut.into_iter().map(|i| (i.chunk_seq(), i)).collect(), lens))
 }
 
+/// v45.1 (frame-auth §8) — a continuation's second copy follows this many
+/// further media chunks of its frame (inside the hold at 64 kbit/s).
+const CONT_REPEAT_AFTER: usize = 4;
+
 /// v45 — send one frame's sealed pieces in order. A leg that fails one
 /// fragment (congested, too large, gone) gets none of the rest: a partial
 /// frame is worth nothing. Each leg's outcome is its first failure, or
@@ -4606,15 +4610,37 @@ async fn send_pieces(
     {
         order.rotate_left(1);
     }
-    for (len, (seq, inner)) in order.iter().map(|i| (&lens[*i], &sealed[*i])) {
+    // v45.1 (frame-auth §5.5 step 5, §8) — each continuation goes a
+    // second time, after 4 further media chunks of the frame or right after
+    // its last: the same inner unit, re-sealed at a new hop counter.
+    let is_cont = |i: usize| {
+        sealed[i].1.inner_ciphertext().last() == Some(&crate::transport::av_manifest::KIND_CONT)
+    };
+    let mut plan: Vec<(usize, bool)> = Vec::with_capacity(order.len());
+    let mut due: std::collections::VecDeque<(usize, usize)> = std::collections::VecDeque::new();
+    for &i in &order {
+        plan.push((i, false));
+        if is_cont(i) {
+            due.push_back((plan.len() + CONT_REPEAT_AFTER, i));
+        }
+        while due.front().is_some_and(|(at, _)| *at <= plan.len()) {
+            if let Some((_, c)) = due.pop_front() {
+                plan.push((c, true));
+            }
+        }
+    }
+    plan.extend(due.into_iter().map(|(_, c)| (c, true)));
+    for (i, again) in plan {
+        let (len, (seq, inner)) = (&lens[i], &sealed[i]);
         let mut exclude: Vec<String> = outcome
             .iter()
             .filter(|(_, o)| **o != LegOutcome::Delivered)
             .map(|(p, _)| p.clone())
             .collect();
         // Only once the window has measured a gap (two rounds in): before
-        // that it runs on its prior, which this seam is not testing.
-        if let Some((peer, n)) = withhold {
+        // that it runs on its prior, which this seam is not testing. A
+        // continuation's second copy is what survives the first's loss.
+        if let Some((peer, n)) = withhold.filter(|_| !again) {
             if *n > 0 && seq.0 >= 2 * n && seq.0 % n == 0 {
                 exclude.push(peer.clone());
             }
@@ -5754,6 +5780,24 @@ async fn pump(
                             held_ms,
                         },
                     );
+                    continue;
+                }
+                // v45.1 (frame-auth §8) — the second copy of a continuation
+                // already installed: counted, passed on (a relay's children
+                // get the same two copies), its slot already passed.
+                Err(crate::transport::av_chunk_auth::ChunkAuthError::ManifestDup) => {
+                    shared.count(crate::observability::AV_CHUNK_MANIFEST_DUP);
+                    let job = ForwardJob {
+                        stream,
+                        link_stream: own_stream,
+                        publisher: shared
+                            .auth
+                            .bound(stream, signed.epoch())
+                            .map(|b| b.publisher.to_string())
+                            .unwrap_or_default(),
+                        base_or_audio: is_base_or_audio(signed.codec_id(), signed.layer()),
+                    };
+                    forward(shared, &signed, peer, &job).await;
                     continue;
                 }
                 // v45.1 (frame-auth §6.1) — a verified continuation is forwarded

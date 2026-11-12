@@ -1691,8 +1691,8 @@ fn a_manifest_epoch_verifies_heads_and_covered_fragments() {
     bind(&fresh);
     assert_eq!(
         fresh.check_timed(&covered(&f[1])).unwrap_err(),
-        ChunkAuthError::ManifestMissing,
-        "before its head"
+        ChunkAuthError::Held,
+        "before its head: held (§6.2), never accepted"
     );
     assert_eq!(
         fresh.check_timed(&head_for(&other)).unwrap_err(),

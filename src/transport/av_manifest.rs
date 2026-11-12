@@ -457,6 +457,9 @@ pub struct Installed {
     pub expect: HashSet<Commit>,
     /// Continuations not yet installed.
     pub conts_missing: usize,
+    /// Continuations installed (their commitments): a second copy of one is
+    /// a duplicate (§8, each is sent twice), never a mismatch.
+    pub conts_seen: HashSet<Commit>,
     /// The head's unit (for conflicts).
     pub head: Vec<u8>,
     /// When it was installed (ms).
@@ -480,6 +483,9 @@ pub enum Fit {
     Gone,
     /// Neither: hold it.
     Hold,
+    /// A continuation of an installed frame already installed: its second
+    /// copy (§8).
+    Duplicate,
 }
 
 /// One stream-epoch's installed frames.
@@ -523,6 +529,7 @@ impl Frames {
                 end: start + u64::from(man.m_total) + u64::from(man.n),
                 expect,
                 conts_missing: usize::from(man.m_total),
+                conts_seen: HashSet::new(),
                 head: head_unit.to_vec(),
                 at_ms: now_ms,
             },
@@ -546,6 +553,13 @@ impl Frames {
     /// Where `seq`'s chunk with commitment `c` stands.
     #[must_use]
     pub fn fit(&self, seq: u64, c: &Commit) -> Fit {
+        if self
+            .installed
+            .values()
+            .any(|f| f.conts_seen.contains(c) && (f.start..f.end).contains(&seq))
+        {
+            return Fit::Duplicate;
+        }
         for f in self.installed.values() {
             if f.expect.contains(c) && (f.start..f.end).contains(&seq) {
                 return Fit::Verified;
@@ -587,6 +601,7 @@ impl Frames {
             return false;
         };
         f.expect.remove(c);
+        f.conts_seen.insert(*c);
         f.conts_missing = f.conts_missing.saturating_sub(1);
         let mut added = 0;
         for k in commits {
@@ -1027,6 +1042,11 @@ mod tests {
             "its continuation is not in yet"
         );
         assert!(fr.install_cont(101, &[9; 16], [[2; 16]]));
+        assert_eq!(
+            fr.fit(101, &[9; 16]),
+            Fit::Duplicate,
+            "its second copy (§8) is a duplicate, never a mismatch"
+        );
         assert!(
             !fr.install_cont(101, &[9; 16], []),
             "a second copy changes nothing"

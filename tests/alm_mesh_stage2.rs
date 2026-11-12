@@ -1542,6 +1542,13 @@ async fn manifest_video_arrives_whole_in_fewer_chunks() {
     assert_eq!(got_audio, sent_audio, "every audio frame as sent");
     assert_eq!((auth.forged, auth.unbound), (0, 0), "{auth:?}");
     assert_eq!(av(&a.metrics, "av_frame_incomplete"), 0);
+    // §8: the keyframe needs continuations, each sent twice; the second
+    // copy is counted, never refused (a_duplicate_continuation_is_not_a_refusal).
+    assert!(
+        av(&a.metrics, "av_chunk_manifest_dup") >= 1,
+        "{:?}",
+        a.metrics.av_plane()
+    );
 }
 
 /// v45.1 (frame-auth §9) — wait until B, its every member having said bit
