@@ -1019,27 +1019,52 @@ struct JoinLog {
 /// publisher admits no audio-ahead cell). Printed: per pair, the seconds
 /// from installing the publisher's binding to first audio and to first
 /// video, and the parent it came through.
-#[allow(clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn every_member_hears_every_other_s_audio_at_join() {
+    let _call = one_call().await;
+    audio_at_join("r3", 3, true).await;
+}
+
+/// **R4 (lead, 2026-11-11): a room where nobody forwards is never worse
+/// than v45.0.0.** Relay off on every member (today's server default),
+/// three members: start-at-one applies only while some member offers to
+/// forward, so here each publisher keeps v45.0.0's start rule and every
+/// member hears every other's audio within one RTT plus one packet time of
+/// installing its binding. Red on the start-at-one-everywhere code (the
+/// members past the first heard nothing until trials).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn with_nobody_forwarding_three_members_hear_each_other_at_join() {
+    let _call = one_call().await;
+    audio_at_join("r4-3", 3, false).await;
+}
+
+/// R4, five members, nobody forwarding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn with_nobody_forwarding_five_members_hear_each_other_at_join() {
+    let _call = one_call().await;
+    audio_at_join("r4-5", 5, false).await;
+}
+
+/// The join witnesses' body: `n` members joining in turn, `relay` on each
+/// or not; panics with the report on any late audio or missing video.
+#[allow(clippy::too_many_lines)]
+async fn audio_at_join(tag: &str, n: usize, relay: bool) {
     use std::fmt::Write as _;
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
-    let _call = one_call().await;
-    let tag = "r3";
-    let (nodes, groups, _tmp) = mesh(tag, 3).await;
+    let (nodes, groups, _tmp) = mesh(tag, n).await;
     let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
     let stop = Arc::new(AtomicBool::new(false));
     let mut calls: Vec<Call> = Vec::new();
     let mut logs: Vec<Arc<Mutex<JoinLog>>> = Vec::new();
     let mut tasks = Vec::new();
-    for i in 0..3 {
+    for i in 0..n {
         let call = join(
             &nodes[i],
             &groups[i],
             tag,
             CallOptions {
-                relay: true,
+                relay,
                 ..CallOptions::default()
             },
             none(),
@@ -1133,9 +1158,9 @@ async fn every_member_hears_every_other_s_audio_at_join() {
     let ids: Vec<String> = nodes.iter().map(|n| n.key.key_id.clone()).collect();
     // Run until every member has every other's video, or 30 s.
     let all_video = || {
-        (0..3).all(|r| {
+        (0..n).all(|r| {
             let l = logs[r].lock().expect("log");
-            (0..3)
+            (0..n)
                 .filter(|p| *p != r)
                 .all(|p| l.frames.iter().any(|(_, f, a, _)| *f == ids[p] && !*a))
         })
@@ -1147,9 +1172,9 @@ async fn every_member_hears_every_other_s_audio_at_join() {
     stop.store(true, Ordering::Relaxed);
     let mut report = String::new();
     let mut late = Vec::new();
-    for r in 0..3 {
+    for r in 0..n {
         let l = logs[r].lock().expect("log");
-        for p in (0..3).filter(|p| *p != r) {
+        for p in (0..n).filter(|p| *p != r) {
             let Some(joined) = l.bound.get(&ids[p]).copied() else {
                 late.push(format!("m{r} never bound m{p}"));
                 continue;

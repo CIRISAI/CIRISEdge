@@ -412,6 +412,14 @@ impl AlmState {
     /// grows by trial: this node reports (RECV) and another member said it
     /// does. An uplink whose children are all v45.0.0 builds keeps today's
     /// start rule: no window of it could ever be measured.
+    ///
+    /// v45.1 (lead's R4, 2026-11-11) — and only while another member of the
+    /// room offers to forward (its `CAPS` carry `CAP_RELAY`). Start-at-one
+    /// sends one copy and lets the tree carry the rest; with nobody to carry
+    /// it the members past the first would hear nothing until trials, worse
+    /// than v45.0.0. So with no forwarder the uplink keeps v45.0.0's start
+    /// rule (every member direct, shed by measurement), and returns to it
+    /// when the last forwarder leaves.
     pub(super) fn uplink_reports(&self) -> bool {
         use crate::transport::realtime_av_alm::controller::wire::CAP_RECV;
         self.caps_bits() & CAP_RECV != 0
@@ -419,18 +427,36 @@ impl AlmState {
                 .members
                 .iter()
                 .any(|m| *m != self.me && self.has_cap(m, CAP_RECV))
+            && self.room_has_forwarder()
+    }
+
+    /// v45.1 (R4) — whether another member said it forwards.
+    pub(super) fn room_has_forwarder(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| *m != self.me && self.has_cap(m, CAP_RELAY))
     }
 
     /// v45.1 §2.0 — every admission on this uplink learns whether it
-    /// reports.
+    /// reports. Turning it off (the last forwarder left) gives the own
+    /// streams back v45.0.0's starting allowance, sized to the room.
     fn sync_reporting(&mut self) {
         let on = self.uplink_reports();
+        let was = self.own.is_reporting();
         self.own.set_reporting(on);
         for (a, _) in self.shares.values_mut() {
             a.set_reporting(on);
         }
         for a in self.relays.values_mut() {
             a.set_reporting(on);
+        }
+        if was && !on {
+            let fanout =
+                (self.members.len().saturating_sub(1) as u64).clamp(1, PUBLISHER_INITIAL_FANOUT);
+            self.own.set_probe_streams(fanout);
+            for (a, _) in self.shares.values_mut() {
+                a.set_probe_streams(fanout);
+            }
         }
     }
 
@@ -1978,8 +2004,9 @@ mod tests {
     fn reporting_room(n: usize) -> (AlmState, Vec<String>) {
         let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
         let mut a = AlmState::new("m0", s(1), &names, false, 1);
+        // Every peer forwards (R4: start-at-one needs a forwarder).
         for p in names.iter().skip(1) {
-            a.on_caps(p, CAPS_THIS_BUILD);
+            a.on_caps(p, CAPS_THIS_BUILD | CAP_RELAY);
         }
         (a, names.into_iter().skip(1).collect())
     }
@@ -2000,6 +2027,39 @@ mod tests {
         );
         let base = a.own_exclude_on(s(1), &legs, true);
         assert_eq!(base, excluded, "no video past the room, base included");
+    }
+
+    /// **R4: a room where nobody forwards keeps v45.0.0's start rule.**
+    /// Five reporting members, none offering to forward: every one is sent
+    /// the full stream at join, as v45.0.0. One says it forwards: start at
+    /// one (one provisional inside, three past it). It stops forwarding:
+    /// back to every member. Mutation: start-at-one without a forwarder,
+    /// three members hear nothing.
+    #[test]
+    fn a_room_where_nobody_forwards_keeps_the_v45_start_rule() {
+        let names: Vec<String> = (0..5).map(|i| format!("m{i}")).collect();
+        let mut a = AlmState::new("m0", s(1), &names, false, 1);
+        for p in names.iter().skip(1) {
+            a.on_caps(p, CAPS_THIS_BUILD);
+        }
+        let legs = &names[1..];
+        assert!(!a.uplink_reports(), "nobody forwards");
+        a.sync_reporting();
+        assert!(
+            a.own_exclude_on(s(1), legs, false).is_empty(),
+            "v45.0.0: all"
+        );
+        a.on_caps("m3", CAPS_THIS_BUILD | CAP_RELAY);
+        a.sync_reporting();
+        assert!(a.uplink_reports());
+        assert_eq!(a.own_exclude_on(s(1), legs, false).len(), 3, "start at one");
+        a.on_caps("m3", CAPS_THIS_BUILD);
+        a.sync_reporting();
+        assert!(!a.uplink_reports(), "the last forwarder left");
+        assert!(
+            a.own_exclude_on(s(1), legs, false).is_empty(),
+            "back to v45.0.0's rule"
+        );
     }
 
     /// A two-member call: the one peer is the first child, so it gets every
@@ -2342,7 +2402,9 @@ mod tests {
             for (i, n) in nodes.iter_mut().enumerate() {
                 for (j, peer) in NAMES.iter().enumerate() {
                     if i != j {
-                        n.on_caps(peer, caps);
+                        // C is the room's forwarder: its CAPS say so.
+                        let relay = if j == C { CAP_RELAY } else { 0 };
+                        n.on_caps(peer, caps | relay);
                     }
                 }
             }
