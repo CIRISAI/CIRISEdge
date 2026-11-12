@@ -2127,6 +2127,26 @@ impl ChunkAuth {
         b.wire_v2.as_ref().map(|_| b.framing)
     }
 
+    /// v45.1 (`45.1-frame-auth.md` §9.1) — each bound stream's newest
+    /// epoch and its mode: `(stream, epoch, auth, framing, upgrade's
+    /// first_seq)`.
+    #[must_use]
+    pub fn modes(&self) -> Vec<(StreamId, u64, u8, u8, Option<u64>)> {
+        let held = self.held();
+        let mut newest: HashMap<StreamId, u64> = HashMap::new();
+        for (s, e) in held.bound.keys() {
+            let n = newest.entry(*s).or_insert(*e);
+            *n = (*n).max(*e);
+        }
+        newest
+            .into_iter()
+            .filter_map(|(s, e)| {
+                let b = held.bound.get(&(s, e))?;
+                Some((s, e, b.auth, b.framing, b.upgrade.map(|u| u.first_seq)))
+            })
+            .collect()
+    }
+
     /// v45 — whether any epoch of `stream` is bound here.
     #[must_use]
     pub fn is_bound(&self, stream: StreamId) -> bool {

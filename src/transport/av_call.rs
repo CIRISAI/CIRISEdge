@@ -269,6 +269,43 @@ pub struct Frame {
     pub bytes: Vec<u8>,
 }
 
+/// v45.1 (`45.1-frame-auth.md` §9.1) — one stream's source-auth mode, the
+/// gauge a server reads to see a room stuck per chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamAuthMode {
+    /// The stream.
+    pub stream: StreamId,
+    /// Its current epoch here.
+    pub epoch: u64,
+    /// Its mode.
+    pub mode: AuthMode,
+    /// Call-relative ms when this mode began (0 at a receiver, which does
+    /// not see when it began).
+    pub since_ms: u64,
+}
+
+/// v45.1 §9.1 — per chunk (v1/v2 bindings) or manifest (a v3 binding).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    /// v1/v2 bindings only. At the publisher: members whose `CAPS` it has
+    /// not heard, and members heard without bit 10. At a receiver both
+    /// read `u16::MAX`.
+    PerChunk {
+        /// Members not heard yet.
+        waiting_caps: u16,
+        /// Members heard without bit 10.
+        without_bit_10: u16,
+    },
+    /// A v3 binding. `upgraded_at`: the upgrade's first chunk, `None` when
+    /// the epoch began in manifest mode.
+    Manifest {
+        /// The epoch's framing.
+        framing: u8,
+        /// The in-epoch upgrade's `first_seq`.
+        upgraded_at: Option<u64>,
+    },
+}
+
 /// v45.1 — how [`Call::publish_with`] publishes one frame. Default: as
 /// [`Call::publish`] does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2120,6 +2157,9 @@ struct Shared {
     /// v45.1 test seam ([`Call::pace_for_test`]): pace own video at this
     /// many bits/s (0: the measured rule).
     test_pace_bps: AtomicU64,
+    /// v45.1 test seam ([`Call::drop_next_head_for_test`]): manifest heads
+    /// still to leave out.
+    test_drop_heads: AtomicU64,
     /// Test seam: withhold every `n`th FORWARDED chunk (`chunk_seq % n ==
     /// 0`) from the named child's leg (loss on a relay's downstream leg).
     test_withhold_forward: StdMutex<Option<(String, u64)>>,
@@ -2255,6 +2295,10 @@ struct OwnChunkKey {
     /// [`AUTH_PER_CHUNK`]: crate::transport::av_chunk_auth::AUTH_PER_CHUNK
     /// [`AUTH_MANIFEST`]: crate::transport::av_chunk_auth::AUTH_MANIFEST
     auth: u8,
+    /// v45.1 (§9.1) — when this key's mode began, and the first chunk of an
+    /// in-epoch upgrade.
+    since: Instant,
+    upgraded_at: Option<u64>,
 }
 
 /// Mint this stream's chunk key for `epoch` and bind it: a v1 binding, and a
@@ -2319,6 +2363,8 @@ async fn mint_own_key(
             kind,
             framing,
             auth,
+            since: Instant::now(),
+            upgraded_at: None,
         });
     }
     let binding = StreamKeyBinding::sign(signer, room, join_nonce, stream, epoch, key.public())
@@ -2360,6 +2406,8 @@ async fn mint_own_key(
         kind,
         framing,
         auth,
+        since: Instant::now(),
+        upgraded_at: None,
     })
 }
 
@@ -2497,6 +2545,8 @@ async fn upgraded_key(
         kind: old.kind,
         framing: old.framing,
         auth: AUTH_MANIFEST,
+        since: Instant::now(),
+        upgraded_at: Some(first),
     })
 }
 
@@ -2956,6 +3006,7 @@ impl Call {
             test_head_last: AtomicBool::new(false),
             test_hold_upgrade: AtomicBool::new(false),
             test_pace_bps: AtomicU64::new(0),
+            test_drop_heads: AtomicU64::new(0),
             test_withhold_forward: StdMutex::new(None),
             record,
             attendee,
@@ -3652,6 +3703,100 @@ impl Call {
             .shared
             .test_head_last
             .store(on, Ordering::Relaxed);
+    }
+
+    /// v45.1 (`45.1-frame-auth.md` §9.1) — the source-auth mode of every
+    /// stream here: this node's own (primary and shares), with the members
+    /// it waits on, and every other stream it holds a binding for.
+    #[must_use]
+    pub fn stream_auth_modes(&self) -> Vec<StreamAuthMode> {
+        use crate::transport::av_chunk_auth::AUTH_MANIFEST;
+        let shared = &self.inner.shared;
+        let (waiting, without, ms_of) = {
+            let a = Shared::lock(&shared.alm);
+            let (w, wo) = a.manifest_caps_counts();
+            let t0 = a.ms_of(Instant::now());
+            (w, wo, move |at: Instant| {
+                t0.saturating_sub(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))
+            })
+        };
+        let mode_of = |k: &OwnChunkKey| {
+            if k.auth == AUTH_MANIFEST {
+                AuthMode::Manifest {
+                    framing: k.framing,
+                    upgraded_at: k.upgraded_at,
+                }
+            } else {
+                AuthMode::PerChunk {
+                    waiting_caps: waiting,
+                    without_bit_10: without,
+                }
+            }
+        };
+        let mut out = Vec::new();
+        let mut own = Vec::new();
+        {
+            let k = Shared::lock(&shared.own_key);
+            own.push(k.stream);
+            out.push(StreamAuthMode {
+                stream: k.stream,
+                epoch: k.signer.epoch().0,
+                mode: mode_of(&k),
+                since_ms: ms_of(k.since),
+            });
+        }
+        if let Ok(shares) = shared.shares.try_lock() {
+            for sh in shares.values() {
+                own.push(sh.key.stream);
+                out.push(StreamAuthMode {
+                    stream: sh.key.stream,
+                    epoch: sh.key.signer.epoch().0,
+                    mode: mode_of(&sh.key),
+                    since_ms: ms_of(sh.key.since),
+                });
+            }
+        }
+        for (stream, epoch, auth, framing, upgraded_at) in shared.auth.modes() {
+            if own.contains(&stream) {
+                continue;
+            }
+            out.push(StreamAuthMode {
+                stream,
+                epoch,
+                mode: if auth == AUTH_MANIFEST {
+                    AuthMode::Manifest {
+                        framing,
+                        upgraded_at,
+                    }
+                } else {
+                    AuthMode::PerChunk {
+                        waiting_caps: u16::MAX,
+                        without_bit_10: u16::MAX,
+                    }
+                },
+                since_ms: 0,
+            });
+        }
+        out
+    }
+
+    /// v45.1 test seam (frame-auth §6.2): what the node's manifest hold
+    /// holds now: in all, and the most under one (link, stream).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn manifest_hold_for_test(&self) -> (usize, usize) {
+        let h = Shared::lock(&self.inner.shared.manifest_hold);
+        (h.total(), h.most_per_key())
+    }
+
+    /// v45.1 test seam (frame-auth §6.2): leave out the head of each of
+    /// the next `n` manifest frames this node publishes (its fragments go).
+    #[doc(hidden)]
+    pub fn drop_next_head_for_test(&self, n: u64) {
+        self.inner
+            .shared
+            .test_drop_heads
+            .store(n, Ordering::Relaxed);
     }
 
     /// v45.1 test seam (§e.2): pace this node's own video at `bps` on each
@@ -4682,7 +4827,20 @@ async fn send_pieces(
     let mut refilled = Instant::now();
     let epoch = sealed.first().map_or(0, |(_, i)| i.epoch().0);
     let mut paced_any = false;
+    // The seam's lost head: the frame's head never leaves.
+    let drop_head = manifest
+        && sealed.len() > 1
+        && shared
+            .test_drop_heads
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok();
     for (i, again) in plan {
+        if drop_head
+            && sealed[i].1.inner_ciphertext().last()
+                == Some(&crate::transport::av_manifest::KIND_HEAD)
+        {
+            continue;
+        }
         let (len, (seq, inner)) = (&piece_lens[i], &sealed[i]);
         if let Some(rate) = pace {
             let need = *len as f64;

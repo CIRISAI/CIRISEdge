@@ -1579,7 +1579,7 @@ async fn wait_upgraded(ca: &Call, cb: &Call, b: &Node) {
 #[allow(clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_upgrade_plays_across_first_seq_and_keeps_frame_seq() {
-    use ciris_edge::transport::av_call::PublishOptions;
+    use ciris_edge::transport::av_call::{AuthMode, PublishOptions};
     use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
     use ciris_edge::transport::realtime_av::{CODEC_OPAQUE, CODEC_TEMPORAL_LAYERED};
     let _call = one_call().await;
@@ -1620,8 +1620,34 @@ async fn the_upgrade_plays_across_first_seq_and_keeps_frame_seq() {
         tokio::time::sleep(Duration::from_millis(33)).await;
     }
     assert_eq!(av(&b.metrics, "av_call_binding_upgrade_sent"), 0, "held");
+    // §9.1 gauge: per chunk, nobody waited on (both members said bit 10).
+    let own_mode = |c: &Call, s| {
+        c.stream_auth_modes()
+            .into_iter()
+            .find(|m| m.stream == s)
+            .map(|m| m.mode)
+    };
+    assert_eq!(
+        own_mode(&cb, cb.stream()),
+        Some(AuthMode::PerChunk {
+            waiting_caps: 0,
+            without_bit_10: 0
+        })
+    );
     cb.hold_upgrade_for_test(false);
     wait_upgraded(&ca, &cb, b).await;
+    let up = own_mode(&cb, cb.stream());
+    assert!(
+        matches!(
+            up,
+            Some(AuthMode::Manifest {
+                framing: 1,
+                upgraded_at: Some(_)
+            })
+        ),
+        "{up:?}"
+    );
+    assert_eq!(own_mode(&ca, cb.stream()), up, "A reads the same split");
     for n in 15..30u64 {
         let (f, opus) = publish(n, if n == 15 { 20_000 } else { 3_000 });
         let marks = if n == 15 {
@@ -1663,6 +1689,64 @@ async fn the_upgrade_plays_across_first_seq_and_keeps_frame_seq() {
     let want: Vec<Option<u32>> = (0..30u32).map(Some).collect();
     assert_eq!(seqs, want, "frame_seq unbroken across first_seq");
     assert_eq!((auth.forged, auth.unbound), (0, 0), "{auth:?}");
+}
+
+/// **A lost head's fragments expire on time while later frames keep
+/// coming** (frame-auth §6.2). B's frame 10 goes out without its head; B
+/// keeps publishing a frame every 33 ms. A holds the headless frame's
+/// fragments and drops each as missing within `HOLD_MS` + one watch tick of
+/// its arrival, although every later head releases and re-checks them.
+/// Mutation: a re-held chunk starts its hold again (the bug fixed in
+/// 8494d7f), so the later frames keep it alive and nothing is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_lost_heads_fragments_expire_while_frames_keep_coming() {
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    let _call = one_call().await;
+    let tag = "alm2-hold-time";
+    let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&ca, 1).await;
+    wait_upgraded(&ca, &cb, b).await;
+    let (_, task) = drain(&ca);
+    for n in 0..10u64 {
+        cb.publish(video(n, 3_000)).await.expect("P-frame");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    let before = av(&a.metrics, "av_chunk_manifest_missing");
+    cb.drop_next_head_for_test(1);
+    let lost = cb.publish(video(10, 3_000)).await.expect("headless");
+    let sent_at = std::time::Instant::now();
+    let want = u64::from(lost.fragments) - 1;
+    let mut dropped_at = None;
+    for n in 11..100u64 {
+        cb.publish(video(n, 3_000)).await.expect("P-frame");
+        if dropped_at.is_none() && av(&a.metrics, "av_chunk_manifest_missing") - before >= want {
+            dropped_at = Some(sent_at.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    task.abort();
+    let rtt_ms = cb
+        .leg_link_for_test(&a.key.key_id)
+        .and_then(|l| b.transport.av_link_stats(&l))
+        .and_then(|st| st.srtt_ms)
+        .unwrap_or(0.0);
+    // HOLD_MS 400 + the watch tick 250 + one frame period and the RTT.
+    let bound = Duration::from_millis(400 + 250 + 33) + Duration::from_secs_f64(rtt_ms / 1000.0);
+    eprintln!("[hold-time] {want} fragments dropped after {dropped_at:?} (bound {bound:?})");
+    assert!(
+        dropped_at.is_some_and(|d| d <= bound),
+        "the headless frame's {want} fragments dropped on time: {dropped_at:?} > {bound:?}; missing {}",
+        av(&a.metrics, "av_chunk_manifest_missing") - before
+    );
 }
 
 /// **Manifest mode needs every member** (frame-auth §9, M6): A and B say
@@ -1708,6 +1792,19 @@ async fn manifest_mode_needs_every_member() {
             "no upgrade while C has not said bit 10"
         );
     }
+    // §9.1 gauge: A's own stream is per chunk, one member without bit 10.
+    let a_mode = calls[0]
+        .stream_auth_modes()
+        .into_iter()
+        .find(|m| m.stream == calls[0].stream())
+        .map(|m| m.mode);
+    assert_eq!(
+        a_mode,
+        Some(ciris_edge::transport::av_call::AuthMode::PerChunk {
+            waiting_caps: 0,
+            without_bit_10: 1
+        })
+    );
     for c in &calls {
         let auth = c.chunk_auth_counts();
         assert!(auth.verified > 0, "{auth:?}");

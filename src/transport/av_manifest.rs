@@ -719,6 +719,12 @@ impl<K: std::hash::Hash + Eq + Clone, T> Hold<K, T> {
     pub const fn total(&self) -> usize {
         self.total
     }
+
+    /// The most held under any one key (link and stream).
+    #[must_use]
+    pub fn most_per_key(&self) -> usize {
+        self.per.values().map(VecDeque::len).max().unwrap_or(0)
+    }
 }
 
 #[cfg(test)]

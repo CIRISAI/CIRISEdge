@@ -441,6 +441,27 @@ impl AlmState {
             && self.room_has_forwarder()
     }
 
+    /// v45.1 (`45.1-frame-auth.md` §9.1) — of the other members: how many
+    /// this node has heard no `CAPS` from, and how many said `CAPS` without
+    /// bit 10.
+    pub(super) fn manifest_caps_counts(&self) -> (u16, u16) {
+        use crate::transport::realtime_av_alm::controller::wire::CAP_MANIFEST;
+        let (mut waiting, mut without) = (0u16, 0u16);
+        for m in self.members.iter().filter(|m| **m != self.me) {
+            match self.caps.get(m) {
+                None => waiting = waiting.saturating_add(1),
+                Some(c) if c & CAP_MANIFEST == 0 => without = without.saturating_add(1),
+                Some(_) => {}
+            }
+        }
+        (waiting, without)
+    }
+
+    /// Call-relative ms of `at`.
+    pub(super) fn ms_of(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.t0).as_millis()).unwrap_or(u64::MAX)
+    }
+
     /// v45.1 (R4) — whether another member said it forwards.
     pub(super) fn room_has_forwarder(&self) -> bool {
         self.members
