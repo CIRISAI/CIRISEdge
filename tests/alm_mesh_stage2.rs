@@ -1543,6 +1543,131 @@ async fn manifest_video_arrives_whole_in_fewer_chunks() {
     assert_eq!(av(&a.metrics, "av_frame_incomplete"), 0);
 }
 
+/// A two-member manifest call (the test seam on both), B publishing a
+/// keyframe then `p_frames` 3 KB P-frames with Opus between; what A handed
+/// out of B's video and audio, against what was sent.
+struct ManifestRun {
+    sent_video: Vec<Vec<u8>>,
+    got_video: Vec<Vec<u8>>,
+    sent_audio: Vec<Vec<u8>>,
+    got_audio: Vec<Vec<u8>>,
+    auth: ciris_edge::transport::av_chunk_auth::ChunkAuthCounts,
+    missing: u64,
+    diag: String,
+}
+
+async fn manifest_run(tag: &str, head_last: bool, withhold: u64, p_frames: u64) -> ManifestRun {
+    use ciris_edge::transport::av_call::PublishOptions;
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    use ciris_edge::transport::realtime_av::{CODEC_OPAQUE, CODEC_TEMPORAL_LAYERED};
+    let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    for nd in [a, b] {
+        nd.transport.set_av_manifest_for_test(true);
+    }
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&ca, 1).await;
+    cb.head_last_for_test(head_last);
+    if withhold > 0 {
+        cb.withhold_from_for_test(&a.key.key_id, withhold);
+    }
+    let mut frames = ca.frames().expect("A's frames");
+    let (mut sent_video, mut sent_audio) = (Vec::new(), Vec::new());
+    cb.publish_with(
+        cb.stream(),
+        video(0, 30_000),
+        PublishOptions::switch_point(),
+    )
+    .await
+    .expect("keyframe");
+    sent_video.push(video(0, 30_000).bytes);
+    for n in 1..=p_frames {
+        let f = video(n, 3_000);
+        sent_video.push(f.bytes.clone());
+        cb.publish(f).await.expect("P-frame");
+        let opus = body("opus", n);
+        sent_audio.push(opus.clone());
+        cb.publish(Frame::opaque(opus)).await.expect("audio");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    let (mut got_video, mut got_audio) = (Vec::new(), Vec::new());
+    // Past the hold (400 ms) and the reorder window, whatever came.
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while got_video.len() < sent_video.len() || got_audio.len() < sent_audio.len() {
+            match frames.recv().await {
+                Some(f) if f.publisher == b.key.key_id => match f.codec_id {
+                    CODEC_OPAQUE => got_audio.push(f.bytes),
+                    CODEC_TEMPORAL_LAYERED => got_video.push(f.bytes),
+                    _ => {}
+                },
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await;
+    ManifestRun {
+        sent_video,
+        got_video,
+        sent_audio,
+        got_audio,
+        auth: ca.chunk_auth_counts(),
+        missing: av(&a.metrics, "av_chunk_manifest_missing"),
+        diag: format!("{}\n{}", call_diag("A", &ca, a), call_diag("B", &cb, b)),
+    }
+}
+
+/// **A fragment before its manifest is held, then released** (frame-auth
+/// §6.2). B sends every frame's head LAST: A meets each frame's covered
+/// fragments first, holds them (never forwarded, never handed out), and
+/// releases them when the head verifies. Every frame plays whole; nothing
+/// is dropped as missing. Mutation: refuse a held chunk as missing at once
+/// (no hold), so every multi-chunk frame is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_fragment_before_its_manifest_is_held_then_released() {
+    let _call = one_call().await;
+    let r = manifest_run("alm2-hold", true, 0, 20).await;
+    assert!(
+        r.got_video == r.sent_video,
+        "every frame whole: {:?} of {}; auth {:?}; missing {}\n{}",
+        tags(&r.got_video),
+        r.sent_video.len(),
+        r.auth,
+        r.missing,
+        r.diag
+    );
+    assert_eq!(r.got_audio, r.sent_audio);
+    assert_eq!((r.missing, r.auth.forged, r.auth.unbound), (0, 0, 0));
+}
+
+/// **A fragment whose manifest never comes is dropped, never accepted**
+/// (§6.2). A's leg from B loses every 7th chunk, heads among them: their
+/// frames' fragments wait in the hold and are dropped as
+/// `av_chunk_manifest_missing` within `HOLD_MS`. No frame is handed out
+/// partial, nothing reads as forged, and every frame A hands out is
+/// byte-identical to one B sent. Mutation: accept a chunk with no
+/// installed manifest, and frames go out partial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_fragment_whose_manifest_never_comes_is_dropped() {
+    let _call = one_call().await;
+    let r = manifest_run("alm2-hold-lost", false, 7, 20).await;
+    assert!(r.missing > 0, "a head was lost: {:?}\n{}", r.auth, r.diag);
+    assert_eq!(r.auth.forged, 0, "{:?}", r.auth);
+    assert!(
+        r.got_video.iter().all(|g| r.sent_video.contains(g)),
+        "only whole frames: {:?}",
+        tags(&r.got_video)
+    );
+    assert!(r.got_video.len() < r.sent_video.len(), "frames were lost");
+}
+
 /// **Framed video, unmarked audio** (v45, CC reading rc18): B joins with
 /// `{h264, opus}`, so its binding signs `framing = 1`. It publishes a 30 KB
 /// keyframe, then 3 KB P-frames at 30 Hz with Opus frames between them. The

@@ -2105,9 +2105,15 @@ struct Shared {
     c3_reported: AtomicU64,
     /// Test seam: hold every relayed copy this long before forwarding it.
     test_relay_delay_ms: AtomicU64,
+    /// v45.1 (frame-auth §6.2) — the node's manifest hold: chunks whose
+    /// frame manifest has not verified yet, per (link, stream).
+    manifest_hold: StdMutex<crate::transport::av_manifest::Hold<([u8; 16], StreamId), Work>>,
     /// Test seam: withhold every `n`th own chunk (`chunk_seq % n == 0`) from
     /// the named member's leg (simulated loss on the direct leg).
     test_withhold: StdMutex<Option<(String, u64)>>,
+    /// v45.1 test seam ([`Call::head_last_for_test`]): send a manifest
+    /// frame's head after its other chunks.
+    test_head_last: AtomicBool,
     /// Test seam: withhold every `n`th FORWARDED chunk (`chunk_seq % n ==
     /// 0`) from the named child's leg (loss on a relay's downstream leg).
     test_withhold_forward: StdMutex<Option<(String, u64)>>,
@@ -2810,7 +2816,9 @@ impl Call {
             published: AtomicU64::new(0),
             metrics,
             test_relay_delay_ms: AtomicU64::new(0),
+            manifest_hold: StdMutex::new(crate::transport::av_manifest::Hold::default()),
             test_withhold: StdMutex::new(None),
+            test_head_last: AtomicBool::new(false),
             test_withhold_forward: StdMutex::new(None),
             record,
             attendee,
@@ -3487,6 +3495,17 @@ impl Call {
     #[doc(hidden)]
     pub async fn reannounce_for_test(&self) {
         reannounce(&self.inner.shared).await;
+    }
+
+    /// v45.1 test seam (frame-auth §6.2): send each manifest frame's head
+    /// AFTER its continuations and covered fragments, so every receiver
+    /// meets fragments before their manifest.
+    #[doc(hidden)]
+    pub fn head_last_for_test(&self, on: bool) {
+        self.inner
+            .shared
+            .test_head_last
+            .store(on, Ordering::Relaxed);
     }
 
     /// Test seam: withhold every `every`th own chunk from `member`'s leg.
@@ -4432,7 +4451,15 @@ async fn send_pieces(
     withhold: Option<&(String, u64)>,
 ) -> Result<Vec<(String, LegOutcome)>, CallError> {
     let mut outcome: BTreeMap<String, LegOutcome> = BTreeMap::new();
-    for (len, (seq, inner)) in lens.iter().zip(sealed) {
+    // The head is the first chunk of a manifest frame; the seam sends it last.
+    let mut order: Vec<usize> = (0..sealed.len()).collect();
+    if sealed.len() > 1
+        && shared.test_head_last.load(Ordering::Relaxed)
+        && sealed[0].1.inner_ciphertext().last() == Some(&crate::transport::av_manifest::KIND_HEAD)
+    {
+        order.rotate_left(1);
+    }
+    for (len, (seq, inner)) in order.iter().map(|i| (&lens[*i], &sealed[*i])) {
         let mut exclude: Vec<String> = outcome
             .iter()
             .filter(|(_, o)| **o != LegOutcome::Delivered)
@@ -5526,159 +5553,275 @@ async fn pump(
             .saturating_sub(std::mem::take(&mut stale_skipped));
         next_seq = opened_at.wrapping_add(1);
         let signed = inner;
-        let stream = signed.stream_id();
         let recover = match missed {
-            Some((from, to)) => nack_gap(shared, peer, link_id, stream, from, to).await,
+            Some((from, to)) => nack_gap(shared, peer, link_id, signed.stream_id(), from, to).await,
             None => None,
         };
-        // The source check, before anything else is done with the chunk: it
-        // must verify under the key bound to its (stream, epoch), so only the
-        // stream's publisher can have made it.
-        let (publisher, inner, source_ms) = match shared.auth.check_timed(&signed) {
-            Ok(checked) => checked,
-            // v45.1 (frame-auth §6.1) — a verified continuation is forwarded
-            // and never handed out: the window passes its slot. A verified
-            // stripped head is neither (call-path's standby rule decides).
-            Err(e) if e.is_benign() => {
-                if e == crate::transport::av_chunk_auth::ChunkAuthError::Continuation {
-                    let publisher = shared
-                        .auth
-                        .bound(stream, signed.epoch())
-                        .map(|b| b.publisher.to_string())
-                        .unwrap_or_default();
-                    let job = ForwardJob {
-                        stream,
-                        link_stream: own_stream,
-                        publisher,
-                        base_or_audio: is_base_or_audio(signed.codec_id(), signed.layer()),
-                    };
-                    forward(shared, &signed, peer, &job).await;
-                    let key = (signed.epoch().0, signed.chunk_seq().0);
-                    proofs.insert(stream, (key, link_losses));
-                    let pass = Heard {
-                        frame: ReceivedFrame {
-                            publisher: job.publisher.clone(),
-                            stream,
-                            epoch: signed.epoch(),
-                            chunk_seq: signed.chunk_seq(),
-                            codec_id: signed.codec_id(),
-                            layer: signed.layer(),
-                            bytes: Vec::new(),
-                            frame_seq: None,
-                            source_ts_ms: 0,
+        // v45.1 — this chunk, then whatever a manifest it installs releases
+        // from the hold (§6.2), each checked and handled alike.
+        expire_held(shared);
+        let mut work = std::collections::VecDeque::from([Work {
+            signed,
+            at,
+            frame_len,
+            hop_lost,
+            hop_delta,
+            recover,
+            held_ms: None,
+        }]);
+        let mut stop = false;
+        while let Some(Work {
+            signed,
+            at,
+            frame_len,
+            hop_lost,
+            hop_delta,
+            recover,
+            held_ms,
+        }) = work.pop_front()
+        {
+            let stream = signed.stream_id();
+            // The source check, before anything else is done with the chunk: it
+            // must verify under the key bound to its (stream, epoch), so only the
+            // stream's publisher can have made it.
+            let (publisher, inner, source_ms) = match shared.auth.check_timed(&signed) {
+                Ok(checked) => checked,
+                // v45.1 (frame-auth §6.2) — a covered fragment or continuation
+                // whose manifest is not installed yet: held, outside every
+                // dedupe, never forwarded or handed out, re-checked when this
+                // link installs its stream's next manifest, dropped as missing
+                // at `HOLD_MS` or on overflow. It counts as a link loss now, so
+                // no "never sent" proof (§g) spans it while it waits.
+                Err(crate::transport::av_chunk_auth::ChunkAuthError::Held) => {
+                    link_losses += 1;
+                    hold_chunk(
+                        shared,
+                        link_id,
+                        Work {
+                            signed,
+                            at,
+                            frame_len,
+                            hop_lost: 0,
+                            hop_delta: None,
+                            recover: None,
+                            held_ms,
                         },
-                        at,
-                        leg: link_id,
-                        clean_since: None,
-                        recover,
-                        noop: true,
-                    };
-                    if shared.heard_tx.send(pass).await.is_err() {
-                        break;
-                    }
+                    );
+                    continue;
                 }
-                continue;
-            }
-            Err(e) => {
-                let refusal = e.refusal();
-                shared.count(if e.is_forged() {
-                    crate::observability::AV_CALL_FRAME_FORGED
-                } else {
-                    crate::observability::AV_CALL_FRAME_UNBOUND
+                // v45.1 (frame-auth §6.1) — a verified continuation is forwarded
+                // and never handed out: the window passes its slot. A verified
+                // stripped head is neither (call-path's standby rule decides).
+                Err(e) if e.is_benign() => {
+                    if e == crate::transport::av_chunk_auth::ChunkAuthError::Continuation {
+                        let publisher = shared
+                            .auth
+                            .bound(stream, signed.epoch())
+                            .map(|b| b.publisher.to_string())
+                            .unwrap_or_default();
+                        let job = ForwardJob {
+                            stream,
+                            link_stream: own_stream,
+                            publisher,
+                            base_or_audio: is_base_or_audio(signed.codec_id(), signed.layer()),
+                        };
+                        forward(shared, &signed, peer, &job).await;
+                        let key = (signed.epoch().0, signed.chunk_seq().0);
+                        proofs.insert(stream, (key, link_losses));
+                        let pass = Heard {
+                            frame: ReceivedFrame {
+                                publisher: job.publisher.clone(),
+                                stream,
+                                epoch: signed.epoch(),
+                                chunk_seq: signed.chunk_seq(),
+                                codec_id: signed.codec_id(),
+                                layer: signed.layer(),
+                                bytes: Vec::new(),
+                                frame_seq: None,
+                                source_ts_ms: 0,
+                            },
+                            at,
+                            leg: link_id,
+                            clean_since: None,
+                            recover,
+                            noop: true,
+                        };
+                        if shared.heard_tx.send(pass).await.is_err() {
+                            stop = true;
+                            break;
+                        }
+                        work.extend(take_held(shared, link_id, stream));
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    let refusal = e.refusal();
+                    shared.count(if e.is_forged() {
+                        crate::observability::AV_CALL_FRAME_FORGED
+                    } else {
+                        crate::observability::AV_CALL_FRAME_UNBOUND
+                    });
+                    shared.count(refusal.as_str());
+                    tracing::debug!(
+                        peer = %peer,
+                        reason = %refusal,
+                        stream = %crate::transport::realtime_av::stream_label(stream),
+                        epoch = signed.epoch().0,
+                        chunk_seq = signed.chunk_seq().0,
+                        "call: a chunk not proven its stream's publisher's — dropped, not relayed"
+                    );
+                    link_losses += 1;
+                    continue;
+                }
+            };
+            // A head that just installed its frame releases what this link held.
+            work.extend(take_held(shared, link_id, stream));
+            // C1, receiver side: this path delivered this chunk.
+            let base_or_audio = is_base_or_audio(signed.codec_id(), signed.layer());
+            shared.note_first_frame();
+            Shared::lock(&shared.alm).on_chunk(
+                stream,
+                peer,
+                signed.epoch().0,
+                signed.chunk_seq().0,
+                frame_len,
+                source_ms,
+                base_or_audio,
+                hop_lost,
+            );
+            // Forward as an admitted media parent (ALM), and first-hand copies to
+            // pre-C3 members when this node relays (the legacy relay). The
+            // signature travels with the chunk.
+            let job = ForwardJob {
+                stream,
+                link_stream: own_stream,
+                publisher: publisher.to_string(),
+                base_or_audio,
+            };
+            let delay = shared.test_relay_delay_ms.load(Ordering::Relaxed);
+            if delay == 0 {
+                forward(shared, &signed, peer, &job).await;
+            } else {
+                let (s, i, p) = (Arc::clone(shared), signed.clone(), peer.to_owned());
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    forward(&s, &i, &p, &job).await;
                 });
-                shared.count(refusal.as_str());
-                tracing::debug!(
-                    peer = %peer,
-                    reason = %refusal,
-                    stream = %crate::transport::realtime_av::stream_label(stream),
-                    epoch = signed.epoch().0,
-                    chunk_seq = signed.chunk_seq().0,
-                    "call: a chunk not proven its stream's publisher's — dropped, not relayed"
-                );
+            }
+            let Some(dek) = shared.keys.dek(stream, inner.epoch()).await else {
+                shared.count(crate::observability::AV_CALL_FRAME_NO_KEY);
                 link_losses += 1;
                 continue;
+            };
+            let Ok(bytes) = open_av_inner(&inner, &dek) else {
+                shared.count(crate::observability::AV_CALL_FRAME_UNOPENED);
+                link_losses += 1;
+                continue;
+            };
+            let key = (inner.epoch().0, inner.chunk_seq().0);
+            // W27 — on a v3 chunk the hop sender says where its last chunk of
+            // this (stream, epoch) on this link was: the chunks between were
+            // never sent here, whatever the link lost. Otherwise the dense
+            // counter's proof (§g).
+            let clean_since = match hop_delta {
+                Some(d) => (d != 0 && d != crate::transport::realtime_av::HOP_V3_DELTA_FAR)
+                    .then(|| (key.0, key.1.saturating_sub(u64::from(d)))),
+                None => proofs
+                    .get(&stream)
+                    .filter(|(_, losses)| *losses == link_losses)
+                    .map(|(k, _)| *k),
+            };
+            if proofs.len() >= 64 && !proofs.contains_key(&stream) {
+                proofs.clear();
             }
-        };
-        // C1, receiver side: this path delivered this chunk.
-        let base_or_audio = is_base_or_audio(signed.codec_id(), signed.layer());
-        shared.note_first_frame();
-        Shared::lock(&shared.alm).on_chunk(
-            stream,
-            peer,
-            signed.epoch().0,
-            signed.chunk_seq().0,
-            frame_len,
-            source_ms,
-            base_or_audio,
-            hop_lost,
-        );
-        // Forward as an admitted media parent (ALM), and first-hand copies to
-        // pre-C3 members when this node relays (the legacy relay). The
-        // signature travels with the chunk.
-        let job = ForwardJob {
-            stream,
-            link_stream: own_stream,
-            publisher: publisher.to_string(),
-            base_or_audio,
-        };
-        let delay = shared.test_relay_delay_ms.load(Ordering::Relaxed);
-        if delay == 0 {
-            forward(shared, &signed, peer, &job).await;
-        } else {
-            let (s, i, p) = (Arc::clone(shared), signed.clone(), peer.to_owned());
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                forward(&s, &i, &p, &job).await;
-            });
+            proofs.insert(stream, (key, link_losses));
+            let heard = Heard {
+                frame: ReceivedFrame {
+                    publisher: publisher.to_string(),
+                    stream,
+                    epoch: inner.epoch(),
+                    chunk_seq: inner.chunk_seq(),
+                    codec_id: inner.codec_id(),
+                    layer: inner.layer(),
+                    bytes,
+                    frame_seq: None,
+                    source_ts_ms: source_ms,
+                },
+                at,
+                leg: link_id,
+                clean_since,
+                recover,
+                noop: false,
+            };
+            if shared.heard_tx.send(heard).await.is_err() {
+                stop = true;
+                break;
+            }
         }
-        let Some(dek) = shared.keys.dek(stream, inner.epoch()).await else {
-            shared.count(crate::observability::AV_CALL_FRAME_NO_KEY);
-            link_losses += 1;
-            continue;
-        };
-        let Ok(bytes) = open_av_inner(&inner, &dek) else {
-            shared.count(crate::observability::AV_CALL_FRAME_UNOPENED);
-            link_losses += 1;
-            continue;
-        };
-        let key = (inner.epoch().0, inner.chunk_seq().0);
-        // W27 — on a v3 chunk the hop sender says where its last chunk of
-        // this (stream, epoch) on this link was: the chunks between were
-        // never sent here, whatever the link lost. Otherwise the dense
-        // counter's proof (§g).
-        let clean_since = match hop_delta {
-            Some(d) => (d != 0 && d != crate::transport::realtime_av::HOP_V3_DELTA_FAR)
-                .then(|| (key.0, key.1.saturating_sub(u64::from(d)))),
-            None => proofs
-                .get(&stream)
-                .filter(|(_, losses)| *losses == link_losses)
-                .map(|(k, _)| *k),
-        };
-        if proofs.len() >= 64 && !proofs.contains_key(&stream) {
-            proofs.clear();
-        }
-        proofs.insert(stream, (key, link_losses));
-        let heard = Heard {
-            frame: ReceivedFrame {
-                publisher: publisher.to_string(),
-                stream,
-                epoch: inner.epoch(),
-                chunk_seq: inner.chunk_seq(),
-                codec_id: inner.codec_id(),
-                layer: inner.layer(),
-                bytes,
-                frame_seq: None,
-                source_ts_ms: source_ms,
-            },
-            at,
-            leg: link_id,
-            clean_since,
-            recover,
-            noop: false,
-        };
-        if shared.heard_tx.send(heard).await.is_err() {
+        if stop {
             break;
         }
+    }
+}
+
+/// v45.1 — one opened chunk on its way through the source check, or back
+/// from the manifest hold (§6.2).
+struct Work {
+    signed: crate::transport::realtime_av::InnerSealed,
+    at: Instant,
+    frame_len: u64,
+    hop_lost: u64,
+    hop_delta: Option<u16>,
+    recover: Option<Duration>,
+    /// When it first went into the hold (hold clock, ms): a chunk released
+    /// by a later manifest that still does not fit goes back with its first
+    /// time, so it expires `HOLD_MS` after it ARRIVED, not after the latest
+    /// release (a lost head's fragments were otherwise re-held by every
+    /// later frame of the stream, forever).
+    held_ms: Option<u64>,
+}
+
+/// The hold's clock (ms).
+fn hold_now_ms() -> u64 {
+    crate::transport::av_chunk_auth::unix_ms_now()
+}
+
+/// v45.1 §6.2 — a chunk dropped from the hold: its manifest never verified
+/// here. Counted once, never forwarded, never handed out.
+fn drop_held(shared: &Shared, w: &Work) {
+    let refusal = crate::transport::av_chunk_auth::AvAuthRefusal::ChunkManifestMissing;
+    shared.auth.count_missing();
+    shared.count(crate::observability::AV_CALL_FRAME_UNBOUND);
+    shared.count(refusal.as_str());
+    tracing::debug!(
+        stream = %crate::transport::realtime_av::stream_label(w.signed.stream_id()),
+        chunk_seq = w.signed.chunk_seq().0,
+        "call: a chunk's frame manifest never verified here — dropped, not relayed"
+    );
+}
+
+/// v45.1 §6.2 — hold `w` for its link and stream; what overflow evicts is
+/// dropped as missing.
+fn hold_chunk(shared: &Shared, link: [u8; 16], mut w: Work) {
+    let key = (link, w.signed.stream_id());
+    let at = *w.held_ms.get_or_insert_with(hold_now_ms);
+    let evicted = Shared::lock(&shared.manifest_hold).hold(at, &key, w);
+    for e in &evicted {
+        drop_held(shared, e);
+    }
+}
+
+/// v45.1 §6.2 — what `link` held for `stream`, to check again now that a
+/// manifest of it installed.
+fn take_held(shared: &Shared, link: [u8; 16], stream: StreamId) -> Vec<Work> {
+    Shared::lock(&shared.manifest_hold).take(&(link, stream))
+}
+
+/// v45.1 §6.2 — drop everything held past `HOLD_MS`.
+fn expire_held(shared: &Shared) {
+    let expired = Shared::lock(&shared.manifest_hold).expire(hold_now_ms());
+    for e in &expired {
+        drop_held(shared, e);
     }
 }
 

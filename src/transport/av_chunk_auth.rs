@@ -1599,6 +1599,12 @@ pub enum ChunkAuthError {
     /// v45.1 — see [`AvAuthRefusal::ChunkManifestMissing`].
     #[error("the chunk's frame manifest never verified here")]
     ManifestMissing,
+    /// v45.1 (§6.2) — a covered fragment or continuation whose frame
+    /// manifest has not verified here YET: the caller holds it and checks
+    /// it again when one installs. Not a refusal, and nothing is counted
+    /// until it is dropped ([`ChunkAuth::count_missing`]).
+    #[error("the chunk's frame manifest has not verified here yet")]
+    Held,
     /// v45.1 — see [`AvAuthRefusal::ChunkManifestConflict`].
     #[error("a second, different, signed head at one chunk_seq")]
     ManifestConflict,
@@ -1626,7 +1632,7 @@ impl ChunkAuthError {
             Self::ModeMismatch => AvAuthRefusal::ChunkModeMismatch,
             Self::ManifestInvalid => AvAuthRefusal::ChunkManifestInvalid,
             Self::CommitmentMismatch => AvAuthRefusal::ChunkCommitmentMismatch,
-            Self::ManifestMissing | Self::Continuation | Self::StrippedHead => {
+            Self::ManifestMissing | Self::Held | Self::Continuation | Self::StrippedHead => {
                 AvAuthRefusal::ChunkManifestMissing
             }
             Self::ManifestConflict => AvAuthRefusal::ChunkManifestConflict,
@@ -1637,7 +1643,7 @@ impl ChunkAuthError {
     /// continuation or a stripped head): not a refusal.
     #[must_use]
     pub const fn is_benign(self) -> bool {
-        matches!(self, Self::Continuation | Self::StrippedHead)
+        matches!(self, Self::Continuation | Self::StrippedHead | Self::Held)
     }
 
     /// Missing or invalid trailer: not the publisher's chunk.
@@ -1755,6 +1761,12 @@ impl ChunkAuth {
         self.held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// v45.1 (§6.2) — a held chunk was dropped: its manifest never
+    /// verified here. Counted as unbound, once.
+    pub fn count_missing(&self) {
+        self.unbound.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The counters so far.
@@ -2316,7 +2328,8 @@ impl ChunkAuth {
                             Err(ChunkAuthError::Continuation)
                         }
                         m::Fit::Mismatch => Err(ChunkAuthError::CommitmentMismatch),
-                        m::Fit::Gone | m::Fit::Hold => Err(ChunkAuthError::ManifestMissing),
+                        m::Fit::Gone => Err(ChunkAuthError::ManifestMissing),
+                        m::Fit::Hold => Err(ChunkAuthError::Held),
                     }
                 }
                 m::Trailer::Covered => {
@@ -2326,7 +2339,8 @@ impl ChunkAuth {
                         // frame's is the head's.
                         m::Fit::Verified => Ok(0),
                         m::Fit::Mismatch => Err(ChunkAuthError::CommitmentMismatch),
-                        m::Fit::Gone | m::Fit::Hold => Err(ChunkAuthError::ManifestMissing),
+                        m::Fit::Gone => Err(ChunkAuthError::ManifestMissing),
+                        m::Fit::Hold => Err(ChunkAuthError::Held),
                     }
                 }
                 m::Trailer::Stripped { f0, manifest, sig } => {
