@@ -975,6 +975,9 @@ pub const AV_CALL_BINDING_UPGRADE_SENT: &str = "av_call_binding_upgrade_sent";
 /// v45.1 (`45.1-frame-auth.md` §8) — a second identical copy of a verified
 /// continuation arrived (each is sent twice): not a refusal.
 pub const AV_CHUNK_MANIFEST_DUP: &str = "av_chunk_manifest_dup";
+/// v45.1 (§e.2) — a paced video frame waited for its leg's rate (the
+/// publisher lock let go meanwhile).
+pub const AV_PACE_WAITED: &str = "av_pace_waited";
 /// CIRISEdge#805 item 6 — this attendee's call row was refused; the call
 /// stays live.
 pub const AV_CALL_RECORD_REFUSED: &str = "av_call_record_refused";
@@ -2282,6 +2285,7 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_CALL_BINDING_REFUSED,
     AV_CALL_BINDING_UPGRADE_SENT,
     AV_CHUNK_MANIFEST_DUP,
+    AV_PACE_WAITED,
     AV_CALL_RECORD_REFUSED,
     AV_SENT_TIMED,
     AV_SENT_UNTIMED_FULL,

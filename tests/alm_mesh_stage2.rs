@@ -1715,6 +1715,134 @@ async fn manifest_mode_needs_every_member() {
     }
 }
 
+/// **Audio overtakes a paced keyframe** (v45.1 §e.2, lead's R1). B paces
+/// its video at 256 kbit/s on a hop-v3 leg (the seam: every leg takes v3,
+/// so a chunk sent ahead says it claims nothing). It publishes a 30 KB
+/// keyframe, about a second at that rate, while its audio goes every 20 ms.
+/// Each audio packet reaches A within one packet time plus the leg's RTT of
+/// being published, the keyframe arrives whole, and it really was paced.
+/// Mutation: keep the publisher lock while the pacer waits (no
+/// overtaking), and audio queues behind the keyframe for most of a second.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn audio_overtakes_a_paced_keyframe() {
+    use ciris_edge::transport::av_call::PublishOptions;
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    use ciris_edge::transport::realtime_av::{CODEC_OPAQUE, CODEC_TEMPORAL_LAYERED};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    let _call = one_call().await;
+    let tag = "alm2-pace";
+    let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    for nd in [a, b] {
+        nd.transport.set_av_hop_v3_for_test(true);
+    }
+    let phone = CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    };
+    let ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, phone, None).await;
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&ca, 1).await;
+    let mut frames = ca.frames().expect("A's frames");
+    // What A hands out of B's stream, stamped as it comes.
+    let heard_log: Arc<Mutex<(Vec<(usize, std::time::Instant)>, bool)>> =
+        Arc::new(Mutex::new((Vec::new(), false)));
+    let key = video(0, 30_000);
+    let reader = {
+        let (h, from, want) = (
+            Arc::clone(&heard_log),
+            b.key.key_id.clone(),
+            key.bytes.clone(),
+        );
+        tokio::spawn(async move {
+            while let Some(f) = frames.recv().await {
+                if f.publisher != from {
+                    continue;
+                }
+                let at = std::time::Instant::now();
+                match f.codec_id {
+                    CODEC_OPAQUE => {
+                        if let Some(k) = String::from_utf8_lossy(&f.bytes)
+                            .split('-')
+                            .nth(2)
+                            .and_then(|k| k.parse::<usize>().ok())
+                        {
+                            h.lock().expect("h").0.push((k, at));
+                        }
+                    }
+                    CODEC_TEMPORAL_LAYERED if f.bytes == want => h.lock().expect("h").1 = true,
+                    _ => {}
+                }
+            }
+        })
+    };
+    cb.pace_for_test(256_000);
+    let published: Arc<Mutex<Vec<std::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let audio = {
+        let (c, p, st) = (cb.clone(), Arc::clone(&published), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut k = 0u64;
+            while !st.load(Ordering::Relaxed) {
+                let at = std::time::Instant::now();
+                if c.publish(Frame::opaque(body("opus", k))).await.is_ok() {
+                    p.lock().expect("p").push(at);
+                    k += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t0 = std::time::Instant::now();
+    cb.publish_with(cb.stream(), key.clone(), PublishOptions::switch_point())
+        .await
+        .expect("keyframe");
+    let paced_for = t0.elapsed();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    stop.store(true, Ordering::Relaxed);
+    let _ = audio.await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reader.abort();
+    let (heard, whole) = heard_log.lock().expect("h").clone();
+    let rtt_ms = cb
+        .leg_link_for_test(&a.key.key_id)
+        .and_then(|l| b.transport.av_link_stats(&l))
+        .and_then(|s| s.srtt_ms)
+        .unwrap_or(0.0);
+    let sent = published.lock().expect("p").clone();
+    let worst_ms = heard
+        .iter()
+        .filter_map(|(k, at)| {
+            sent.get(*k)
+                .map(|p| at.saturating_duration_since(*p).as_secs_f64() * 1000.0)
+        })
+        .fold(0.0_f64, f64::max);
+    eprintln!(
+        "[pace] keyframe paced over {paced_for:?}; audio worst {worst_ms:.1} ms of {} heard, rtt {rtt_ms:.1} ms; waited {}",
+        heard.len(),
+        av(&b.metrics, "av_pace_waited")
+    );
+    assert!(
+        whole,
+        "the keyframe arrives whole\n{}",
+        call_diag("A", &ca, a)
+    );
+    assert!(
+        av(&b.metrics, "av_pace_waited") > 0 && paced_for > Duration::from_millis(500),
+        "the keyframe was paced: {paced_for:?}"
+    );
+    assert!(heard.len() >= 30, "audio flowed: {}", heard.len());
+    assert!(
+        worst_ms <= 20.0 + rtt_ms,
+        "audio within a packet time plus the RTT ({rtt_ms:.1} ms): worst {worst_ms:.1} ms"
+    );
+}
+
 /// A two-member manifest call (the test seam on both), B publishing a
 /// keyframe then `p_frames` 3 KB P-frames with Opus between; what A handed
 /// out of B's video and audio, against what was sent.

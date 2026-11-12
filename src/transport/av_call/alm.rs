@@ -815,6 +815,12 @@ impl AlmState {
         stream == self.own_stream || self.shares.contains_key(&stream)
     }
 
+    /// v45.1 §e.2 — this node's published rate of its primary stream
+    /// (bits/s, every layer), 0 before a window closed.
+    pub(super) fn own_full_bps(&self) -> f64 {
+        self.own_rate.full_bps
+    }
+
     /// The admission of this node's own `stream`, if it publishes it.
     fn own_admission(&self, stream: StreamId) -> Option<&Admission<String>> {
         if stream == self.own_stream {

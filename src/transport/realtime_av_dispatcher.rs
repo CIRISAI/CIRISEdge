@@ -546,8 +546,13 @@ const MAX_HOP_V3_KEYS: usize = 64;
 impl OutboundState {
     /// W27 — the delta for `inner` on this leg (0 when it is the first of
     /// its `(stream, epoch)` here or not past the last: no claim).
-    fn delta_for(&self, inner: &InnerSealed) -> u16 {
+    fn delta_for(&self, inner: &InnerSealed, unsent: Option<u64>) -> u16 {
         let seq = inner.chunk_seq().0;
+        // v45.1 (lead's R1) — a chunk overtaking its stream's paced chunks
+        // (sealed, not yet sent here) claims nothing: they WILL be sent.
+        if unsent.is_some_and(|u| seq > u) {
+            return 0;
+        }
         match self.last_sent.get(&(inner.stream_id(), inner.epoch().0)) {
             Some(last) if seq > *last => {
                 u16::try_from(seq - last).unwrap_or(crate::transport::realtime_av::HOP_V3_DELTA_FAR)
@@ -576,6 +581,7 @@ impl OutboundState {
         &self,
         inner: &InnerSealed,
         link_seq: u64,
+        unsent: Option<u64>,
     ) -> Result<(Vec<u8>, bool), AvDispatcherError> {
         if self.hop_v3 {
             let w = crate::transport::realtime_av::seal_av_outer_v3(
@@ -583,7 +589,7 @@ impl OutboundState {
                 &self.transit_key,
                 &self.link_id,
                 link_seq,
-                self.delta_for(inner),
+                self.delta_for(inner, unsent),
             )
             .map_err(|e| AvDispatcherError::ForwardFailed(e.to_string()))?;
             return Ok((w, true));
@@ -672,9 +678,33 @@ pub struct AvDispatcher {
     /// v45.1 §e.1 — the counter each leg the last fan-out sent on used, and
     /// the wire bytes it carried ([`Self::take_sent_counters`]).
     sent_counters: Vec<(PeerKeyId, u64, u64)>,
+    /// v45.1 (lead's R1) — per `(stream, epoch)`, the lowest `chunk_seq`
+    /// sealed but not yet sent while a paced frame waits: a later chunk of
+    /// the stream that goes out first claims no hop-v3 delta.
+    unsent: HashMap<(StreamId, u64), u64>,
 }
 
 impl AvDispatcher {
+    /// v45.1 (lead's R1) — mark `(stream, epoch)`'s chunks from `from` on
+    /// as sealed and not yet sent (`None`: all sent).
+    pub fn set_unsent(&mut self, stream: StreamId, epoch: u64, from: Option<u64>) {
+        match from {
+            Some(f) => {
+                self.unsent.insert((stream, epoch), f);
+            }
+            None => {
+                self.unsent.remove(&(stream, epoch));
+            }
+        }
+    }
+
+    /// v45.1 (lead's R1) — whether every leg takes hop layout v3, so a
+    /// chunk sent ahead of paced ones can say it claims nothing.
+    #[must_use]
+    pub fn all_legs_v3(&self) -> bool {
+        !self.subscribers.is_empty() && self.subscribers.values().all(|s| s.hop_v3)
+    }
+
     /// Build a dispatcher from its config.
     ///
     /// # Errors
@@ -747,6 +777,7 @@ impl AvDispatcher {
             inbound_links: config.inbound_links,
             link_seqs: crate::transport::realtime_av::LinkSeqLedger::default(),
             sent_counters: Vec::new(),
+            unsent: HashMap::new(),
         })
     }
 
@@ -1037,7 +1068,11 @@ impl AvDispatcher {
                 continue;
             }
             let link_seq = state.next_link_seq;
-            let (mut wire, v3) = state.wire_for(inner, link_seq)?;
+            let unsent = self
+                .unsent
+                .get(&(inner.stream_id(), inner.epoch().0))
+                .copied();
+            let (mut wire, v3) = state.wire_for(inner, link_seq, unsent)?;
             // The counter advances iff the bytes may have reached the wire.
             // A seal failure (above) and a send the link REFUSED before
             // taking anything — backpressure (#591) or a frame larger than
@@ -1139,7 +1174,7 @@ impl AvDispatcher {
         let link_seq = state.next_link_seq;
         // A resend is behind the leg's last chunk: its v3 delta is 0 (no
         // claim), and it moves nothing.
-        let (wire, v3) = match state.wire_for(inner, link_seq) {
+        let (wire, v3) = match state.wire_for(inner, link_seq, None) {
             Ok(w) => w,
             Err(e) => return Some(Err(e)),
         };

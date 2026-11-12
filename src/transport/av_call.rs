@@ -2117,6 +2117,9 @@ struct Shared {
     /// v45.1 test seam ([`Call::hold_upgrade_for_test`]): no in-epoch
     /// upgrade while set.
     test_hold_upgrade: AtomicBool,
+    /// v45.1 test seam ([`Call::pace_for_test`]): pace own video at this
+    /// many bits/s (0: the measured rule).
+    test_pace_bps: AtomicU64,
     /// Test seam: withhold every `n`th FORWARDED chunk (`chunk_seq % n ==
     /// 0`) from the named child's leg (loss on a relay's downstream leg).
     test_withhold_forward: StdMutex<Option<(String, u64)>>,
@@ -2952,6 +2955,7 @@ impl Call {
             test_withhold: StdMutex::new(None),
             test_head_last: AtomicBool::new(false),
             test_hold_upgrade: AtomicBool::new(false),
+            test_pace_bps: AtomicU64::new(0),
             test_withhold_forward: StdMutex::new(None),
             record,
             attendee,
@@ -3469,7 +3473,7 @@ impl Call {
         let withhold = Shared::lock(&self.inner.shared.test_withhold).clone();
         let legs = send_pieces(
             &self.inner.shared,
-            &mut publisher,
+            publisher,
             stream,
             &frame,
             (&piece_lens, manifest),
@@ -3477,7 +3481,6 @@ impl Call {
             withhold.as_ref(),
         )
         .await?;
-        drop(publisher);
         Ok(PublishReport {
             epoch,
             chunk_seq,
@@ -3642,6 +3645,16 @@ impl Call {
             .shared
             .test_head_last
             .store(on, Ordering::Relaxed);
+    }
+
+    /// v45.1 test seam (§e.2): pace this node's own video at `bps` on each
+    /// leg (0: its published rate × 1.25).
+    #[doc(hidden)]
+    pub fn pace_for_test(&self, bps: u64) {
+        self.inner
+            .shared
+            .test_pace_bps
+            .store(bps, Ordering::Relaxed);
     }
 
     /// v45.1 test seam (frame-auth §9): hold back the in-epoch upgrade to
@@ -3897,7 +3910,7 @@ impl Call {
         let chunk_seq = sealed[0].0;
         let legs = send_pieces(
             &self.inner.shared,
-            &mut publisher,
+            publisher,
             stream,
             &frame,
             (&piece_lens, manifest),
@@ -3905,7 +3918,6 @@ impl Call {
             None,
         )
         .await?;
-        drop(publisher);
         Ok(PublishReport {
             epoch,
             chunk_seq,
@@ -4599,7 +4611,7 @@ const CONT_REPEAT_AFTER: usize = 4;
 /// `Delivered`. `withhold`: the test seam's `(member, every)`.
 async fn send_pieces(
     shared: &Arc<Shared>,
-    publisher: &mut Publisher,
+    publisher: tokio::sync::MutexGuard<'_, Publisher>,
     stream: StreamId,
     frame: &Frame,
     (piece_lens, manifest): (&[usize], bool),
@@ -4640,8 +4652,54 @@ async fn send_pieces(
         }
     }
     plan.extend(due.into_iter().map(|(_, c)| (c, true)));
+    // v45.1 §e.2 (lead's R1) — pace a video frame larger than the burst at
+    // the leg's rate, and let the publisher lock go while it waits, so the
+    // stream's audio (sealed and sent by the next publish) overtakes it.
+    // Only when every leg takes hop layout v3: there a chunk sent ahead says
+    // it claims nothing (delta 0) and the receiver releases it ahead of the
+    // gap; a v45.0.0-layout receiver would read the overtaking as a proof
+    // that the paced chunks were never sent (the lead's ruling on the
+    // dormant bit 11 is asked; until then such legs go unpaced, as today).
+    let mut held = Some(publisher);
+    let pace = (frame.codec_id != crate::transport::realtime_av::CODEC_OPAQUE
+        && plan.len() > PACE_BURST_CHUNKS)
+        .then(|| pace_rate(shared))
+        .flatten()
+        .filter(|_| {
+            held.as_mut()
+                .is_some_and(|p| p.dispatcher_mut().all_legs_v3())
+        });
+    let burst = piece_lens.iter().copied().max().unwrap_or(0) as f64 * PACE_BURST_CHUNKS as f64;
+    let mut bucket = burst;
+    let mut refilled = Instant::now();
+    let epoch = sealed.first().map_or(0, |(_, i)| i.epoch().0);
+    let mut paced_any = false;
     for (i, again) in plan {
         let (len, (seq, inner)) = (&piece_lens[i], &sealed[i]);
+        if let Some(rate) = pace {
+            let need = *len as f64;
+            let now = Instant::now();
+            bucket = (bucket + now.duration_since(refilled).as_secs_f64() * rate).min(burst);
+            refilled = now;
+            if bucket < need {
+                // The rest of the frame from here is sealed and unsent.
+                if let Some(p) = held.as_mut() {
+                    p.dispatcher_mut().set_unsent(stream, epoch, Some(seq.0));
+                }
+                held = None;
+                paced_any = true;
+                shared.count(crate::observability::AV_PACE_WAITED);
+                tokio::time::sleep(Duration::from_secs_f64((need - bucket) / rate)).await;
+                let now = Instant::now();
+                bucket = (bucket + now.duration_since(refilled).as_secs_f64() * rate).min(burst);
+                refilled = now;
+            }
+            bucket -= need;
+        }
+        if held.is_none() {
+            held = Some(shared.publisher.lock().await);
+        }
+        let publisher: &mut Publisher = held.as_mut().expect("held");
         let mut exclude: Vec<String> = outcome
             .iter()
             .filter(|(_, o)| **o != LegOutcome::Delivered)
@@ -4673,7 +4731,29 @@ async fn send_pieces(
             }
         }
     }
+    if paced_any {
+        let mut p = match held {
+            Some(p) => p,
+            None => shared.publisher.lock().await,
+        };
+        p.dispatcher_mut().set_unsent(stream, epoch, None);
+    }
     Ok(outcome.into_iter().collect())
+}
+
+/// v45.1 §e.2 — the pacer's burst, in chunks of the frame (8 datagrams).
+const PACE_BURST_CHUNKS: usize = 8;
+
+/// v45.1 §e.2 — the rate (bytes/s) this node paces its own video at on each
+/// leg: the test seam's, else its published rate × 1.25 (until RECV gives
+/// datagram legs a measured ceiling); `None` before anything is measured.
+fn pace_rate(shared: &Shared) -> Option<f64> {
+    let forced = shared.test_pace_bps.load(Ordering::Relaxed);
+    if forced > 0 {
+        return Some(forced as f64 / 8.0);
+    }
+    let bps = Shared::lock(&shared.alm).own_full_bps();
+    (bps > 0.0).then_some(bps * 1.25 / 8.0)
 }
 
 /// One own chunk, sealed and signed, out on the primary publisher's legs
@@ -5931,6 +6011,17 @@ async fn pump(
                     .get(&stream)
                     .filter(|(_, losses)| *losses == link_losses)
                     .map(|(k, _)| *k),
+            };
+            // v45.1 §e.2 (lead's R1) — audio that says it claims nothing
+            // (hop-v3 delta 0) may have overtaken paced video of its
+            // stream: the window lets it out ahead of the gap, as it does
+            // audio behind a recovering one, and holds the video gap.
+            let recover = if hop_delta == Some(0)
+                && inner.codec_id() == crate::transport::realtime_av::CODEC_OPAQUE
+            {
+                recover.or(Some(REORDER_WINDOW_MAX))
+            } else {
+                recover
             };
             if proofs.len() >= 64 && !proofs.contains_key(&stream) {
                 proofs.clear();
