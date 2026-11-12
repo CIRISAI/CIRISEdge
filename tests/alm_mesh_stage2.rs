@@ -1715,6 +1715,10 @@ async fn manifest_mode_needs_every_member() {
     }
 }
 
+/// What [`audio_overtakes_a_paced_keyframe`] heard: each audio packet's
+/// index and arrival, and whether the keyframe arrived whole.
+type PaceHeard = (Vec<(usize, std::time::Instant)>, bool);
+
 /// **Audio overtakes a paced keyframe** (v45.1 §e.2, lead's R1). B paces
 /// its video at 256 kbit/s on a hop-v3 leg (the seam: every leg takes v3,
 /// so a chunk sent ahead says it claims nothing). It publishes a 30 KB
@@ -1723,7 +1727,7 @@ async fn manifest_mode_needs_every_member() {
 /// being published, the keyframe arrives whole, and it really was paced.
 /// Mutation: keep the publisher lock while the pacer waits (no
 /// overtaking), and audio queues behind the keyframe for most of a second.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn audio_overtakes_a_paced_keyframe() {
     use ciris_edge::transport::av_call::PublishOptions;
@@ -1749,8 +1753,7 @@ async fn audio_overtakes_a_paced_keyframe() {
     wait_bound(&ca, 1).await;
     let mut frames = ca.frames().expect("A's frames");
     // What A hands out of B's stream, stamped as it comes.
-    let heard_log: Arc<Mutex<(Vec<(usize, std::time::Instant)>, bool)>> =
-        Arc::new(Mutex::new((Vec::new(), false)));
+    let heard_log: Arc<Mutex<PaceHeard>> = Arc::new(Mutex::new((Vec::new(), false)));
     let key = video(0, 30_000);
     let reader = {
         let (h, from, want) = (

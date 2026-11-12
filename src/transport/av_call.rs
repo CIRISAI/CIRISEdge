@@ -4609,6 +4609,7 @@ const CONT_REPEAT_AFTER: usize = 4;
 /// fragment (congested, too large, gone) gets none of the rest: a partial
 /// frame is worth nothing. Each leg's outcome is its first failure, or
 /// `Delivered`. `withhold`: the test seam's `(member, every)`.
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 async fn send_pieces(
     shared: &Arc<Shared>,
     publisher: tokio::sync::MutexGuard<'_, Publisher>,
@@ -4747,6 +4748,7 @@ const PACE_BURST_CHUNKS: usize = 8;
 /// v45.1 §e.2 — the rate (bytes/s) this node paces its own video at on each
 /// leg: the test seam's, else its published rate × 1.25 (until RECV gives
 /// datagram legs a measured ceiling); `None` before anything is measured.
+#[allow(clippy::cast_precision_loss)]
 fn pace_rate(shared: &Shared) -> Option<f64> {
     let forced = shared.test_pace_bps.load(Ordering::Relaxed);
     if forced > 0 {
