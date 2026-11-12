@@ -1144,6 +1144,10 @@ struct CohortGroupInner {
     /// suspected exposure): a call switches its streams to it at once
     /// instead of make-before-break.
     urgent_epoch: Option<u64>,
+    /// R14 — when this node's group last moved to a new epoch (any merge),
+    /// as this node saw it: the clock a call's make-before-break bound
+    /// runs from.
+    moved_at: Option<std::time::Instant>,
 }
 
 impl CohortGroupInner {
@@ -1158,6 +1162,9 @@ impl CohortGroupInner {
         // A member the commit removed keeps nothing from it (R9 c): its
         // group is no longer active.
         let still_member = self.group.is_active();
+        if self.epoch() != from {
+            self.moved_at = Some(std::time::Instant::now());
+        }
         self.outgoing_stream_seed = seed
             .filter(|_| still_member && self.epoch() == from.saturating_add(1))
             .map(|s| (from, s, std::time::Instant::now()));
@@ -1760,6 +1767,7 @@ impl CohortGroup {
             member_joins: HashMap::from([(own_key_id.to_string(), created_at)]),
             outgoing_stream_seed: None,
             urgent_epoch: None,
+            moved_at: None,
         };
 
         // Persist the genesis epoch before handing out a handle: a
@@ -1918,6 +1926,7 @@ impl CohortGroup {
             member_joins,
             outgoing_stream_seed: None,
             urgent_epoch: None,
+            moved_at: None,
         };
 
         // Persist the joined epoch before handing out a handle — same
@@ -2044,6 +2053,7 @@ impl CohortGroup {
                 member_joins,
                 outgoing_stream_seed: None,
                 urgent_epoch: None,
+                moved_at: None,
             })),
         }))
     }
@@ -2241,6 +2251,12 @@ impl CohortGroup {
             .as_ref()
             .filter(|(from, _, _)| *from == epoch && from.saturating_add(1) == current)
             .map(|(_, seed, _)| CohortSecret(seed.0)))
+    }
+
+    /// R14 — when this node's group last moved to a new epoch, if it moved
+    /// since it was opened.
+    pub async fn moved_at(&self) -> Option<std::time::Instant> {
+        self.inner.lock().await.moved_at
     }
 
     /// R14 — whether `epoch` is one this node rotated into on an urgent ask

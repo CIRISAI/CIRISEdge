@@ -318,6 +318,49 @@ jobs:
               --test bigfile_739 -- --ignored --nocapture \
               a_256_mib_self_file_resumes_after_a_kill_quick_739
 
+  # ─── 45.1 call witnesses, optimized (R13/R14) ─────────────────────────
+  # The call witnesses with absolute packet-time bounds (the dial and
+  # relay-join stall witnesses, the strict R4 pair, the owed-queue ordering
+  # witness, the roll-bound and add witnesses, audio overtaking a paced
+  # keyframe) are `cfg_attr(debug_assertions, ignore)`: a debug build's
+  # signing and hybrid verification are CPU, not stalls. A test no lane runs
+  # is not a witness, so this lane runs both call suites optimized, where the
+  # release-only set runs as ordinary tests. On PRs and release tags only.
+  call-witness-release:
+    name: call witnesses (release)
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install libsqlite3-dev (sqlite build dep)
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: ./.github/actions/ciriscache
+        id: cachekey
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: call-witness-release
+      - name: call suites, optimized (av_call_805, alm_mesh_stage2)
+        uses: nick-fields/retry@v3
+        with:
+          # Measured locally, warm (2026-11-12): av_call_805 one test at a
+          # time 4 min, alm_mesh_stage2 two at a time 11-14 min; the rest is
+          # the release build on a cold cache.
+          timeout_minutes: 75
+          max_attempts: 2
+          retry_wait_seconds: 60
+          shell: bash
+          command: |
+            set -euo pipefail
+            # One test at a time (two for stage2): the witnesses' bounds are
+            # absolute packet times, which parallel tests on a shared runner
+            # would read as stalls.
+            cargo test --release --features "transport-reticulum" \
+              --test av_call_805 -- --test-threads=1
+            cargo test --release --features "transport-reticulum" \
+              --test alm_mesh_stage2 -- --test-threads=2
+
   # ─── test-anchor lane — the #386 ALLOW-path coverage ────────────────
   # CIRISEdge#435: `trace_serve_requires_accord_blessing_and_trusted_root` is
   # the ONLY test that can mint a genuine 2-of-3 accord co-scrub (persist

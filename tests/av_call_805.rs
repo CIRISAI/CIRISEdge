@@ -2378,15 +2378,42 @@ async fn budget_keep_refused_and_no_key_door() {
         .apply_remote_commit(up.commit())
         .await
         .expect("B applies");
-    // Paced as a call is (a burst into a fresh Channel window is refused
-    // as Congested and dropped for that leg, #591).
-    for s in 0..3u64 {
+    // R14 — the roll removed nobody: A keeps the old epoch until B holds
+    // the new key (or the bound), then its first chunk of the new epoch is
+    // chunk_seq 0. Paced as a call is (a burst into a fresh Channel window is
+    // refused as Congested and dropped for that leg, #591).
+    let pre_epoch = call_a.epoch().await;
+    let until = std::time::Instant::now()
+        + ciris_edge::transport::av_call::ROLL_SWITCH_BOUND
+        + Duration::from_millis(500);
+    let mut s = 0u64;
+    loop {
         let r = call_a
             .publish(Frame::opaque(body("a", s)))
             .await
             .expect("publish");
-        assert_eq!(r.chunk_seq, ChunkSeq(s), "the roll restarted chunk_seq");
+        if r.epoch > pre_epoch {
+            assert_eq!(r.chunk_seq, ChunkSeq(0), "the roll restarted chunk_seq");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "A switched within the bound"
+        );
+        s += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for k in 1..3u64 {
         tokio::time::sleep(Duration::from_millis(100)).await;
+        let r = call_a
+            .publish(Frame::opaque(body("a", s + k)))
+            .await
+            .expect("publish");
+        assert_eq!(
+            r.chunk_seq,
+            ChunkSeq(k),
+            "chunk_seq counts on in the new epoch"
+        );
     }
     assert!(
         collect_from(&mut frames_b, &mut seen, &a.key.key_id, 4).await,

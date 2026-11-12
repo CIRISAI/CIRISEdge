@@ -4401,6 +4401,8 @@ impl Call {
         };
         let not_v2 = legs_without_binding_v2(&self.inner.shared).await;
         send_binding_paced(&self.inner.shared, &wire, &not_v2, None, false).await;
+        let flush_from = Instant::now();
+        await_owed_drained(&self.inner.shared, END_FLUSH_CEILING).await;
         let legs: Vec<[u8; 16]> = {
             let not_v2: std::collections::HashSet<&String> = not_v2.iter().collect();
             Shared::lock(&self.inner.shared.out_legs)
@@ -4410,7 +4412,12 @@ impl Call {
                 .collect()
         };
         let marks = channel_marks(&self.inner.shared, &legs);
-        let unconfirmed = await_delivered(&self.inner.shared, &marks, END_FLUSH_CEILING).await;
+        let unconfirmed = await_delivered(
+            &self.inner.shared,
+            &marks,
+            END_FLUSH_CEILING.saturating_sub(flush_from.elapsed()),
+        )
+        .await;
         for _ in 0..unconfirmed {
             self.inner
                 .shared
@@ -4585,6 +4592,10 @@ impl Call {
                 if !wire.is_empty() {
                     send_binding_paced(&self.inner.shared, &wire, &not_v2, None, false).await;
                 }
+                // R13 — a congested leg is owed the end: it reaches the
+                // Channel from the owed drain, within the same ceiling.
+                let flush_from = Instant::now();
+                await_owed_drained(&self.inner.shared, END_FLUSH_CEILING).await;
                 // Close once each leg's Channel proved the end delivered (a
                 // datagram leg's too: the end rides its Channel).
                 let legs: Vec<[u8; 16]> = {
@@ -4596,8 +4607,12 @@ impl Call {
                         .collect()
                 };
                 let marks = channel_marks(&self.inner.shared, &legs);
-                let unconfirmed =
-                    await_delivered(&self.inner.shared, &marks, END_FLUSH_CEILING).await;
+                let unconfirmed = await_delivered(
+                    &self.inner.shared,
+                    &marks,
+                    END_FLUSH_CEILING.saturating_sub(flush_from.elapsed()),
+                )
+                .await;
                 for _ in 0..unconfirmed {
                     self.inner
                         .shared
@@ -5563,11 +5578,18 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
         shared.emit(CallEvent::MemberJoined { key_id: m });
     }
     if make_before_break {
+        // The bound runs from when this node's room group moved, not from
+        // when this call noticed.
+        let since = shared
+            .room_group
+            .moved_at()
+            .await
+            .unwrap_or_else(Instant::now);
         *Shared::lock(&shared.pending_roll) = Some(PendingRoll {
             to,
             dek,
             own_key,
-            since: Instant::now(),
+            since,
         });
         drop(publisher);
         readdress(shared, room_epoch, &members).await;
@@ -7903,6 +7925,17 @@ async fn owed_loop(shared: Arc<Shared>) {
             }
             tokio::time::sleep(owed_drain_pause(&shared, &owed_legs)).await;
         }
+    }
+}
+
+/// R13 — wait (never under the publisher lock) until no leg is owed
+/// anything, or `ceiling`: what a leave owes its legs reaches their Channels
+/// from the owed drain before the leave reads its Channel marks.
+async fn await_owed_drained(shared: &Arc<Shared>, ceiling: Duration) {
+    let until = Instant::now() + ceiling;
+    while Instant::now() < until && shared.publisher.lock().await.dispatcher_mut().has_owed() {
+        shared.owed_notify.notify_one();
+        tokio::time::sleep(PATIENT_RETRY).await;
     }
 }
 
