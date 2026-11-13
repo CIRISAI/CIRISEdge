@@ -6143,19 +6143,24 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str, cancel: &tokio::sync::Noti
         // binding that keys chunks this leg holds no key for yet (a roll or
         // an upgrade that moved this stream while the dial ran, a share, a
         // relay's held binding) holds those chunks behind it on this leg;
-        // one whose key a part already sent delivers (a v1 copy of a v2)
-        // holds nothing.
+        // one whose chunk key a part already sent delivers (a v1 copy of a
+        // v2) holds nothing. Told apart by the chunk key, not by
+        // (stream, epoch, first sequence): an upgrade at the epoch's first
+        // chunk names the same triple as the key it replaces (R18: B
+        // upgraded at chunk 0 while its dial sent the old v1, and the
+        // upgrade went out unkeyed; A counted 121 chunks forged).
         let others: Vec<String> = publisher
             .dispatcher_mut()
             .subscriber_ids()
             .into_iter()
             .filter(|l| l != member)
             .collect();
-        let mut keyed: Vec<crate::transport::realtime_av_dispatcher::OwedKey> =
-            sent.iter().filter_map(|w| owed_key_of(w)).collect();
+        let chunk_key_of = |w: &[u8]| StreamKeyBinding::from_bytes(w).ok().map(|b| b.chunk_key);
+        let mut keyed: Vec<[u8; 32]> = sent.iter().filter_map(|w| chunk_key_of(w)).collect();
         for w in &leftover {
-            let key = owed_key_of(w).filter(|k| !keyed.contains(k));
-            keyed.extend(key);
+            let new_key = chunk_key_of(w).filter(|k| !keyed.contains(k));
+            keyed.extend(new_key);
+            let key = new_key.and_then(|_| owed_key_of(w));
             let report = publisher
                 .dispatcher_mut()
                 .send_control_owed(&others, &|limit| StreamKeyBinding::parts(w, limit), key)

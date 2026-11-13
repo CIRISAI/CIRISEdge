@@ -2320,6 +2320,27 @@ async fn framed_video_arrives_whole_and_audio_unmarked() {
     // on a layer A is steadily getting.
     let b_stream = cb.stream();
     let view = wait_view_settled(&ca, b_stream).await;
+    // A frame gap counts only when both ends came in one receive view
+    // (`note_frame_seq`): the last clean frame must be taken in the view the
+    // lossy phase runs in, not the one before the stream settled.
+    let mut clean = Vec::new();
+    for n in 90..93u64 {
+        let f = video(n, 3_000);
+        clean.push(f.bytes.clone());
+        cb.publish(f).await.expect("P-frame");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(f) = frames.recv().await {
+            if f.publisher == b.key.key_id && Some(&f.bytes) == clean.last() {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(settled, Ok(true), "the last clean frame reaches A");
+    assert_eq!(ca.layer_view(b_stream), view, "still the settled view");
     cb.withhold_from_for_test(&a.key.key_id, 7);
     let mut lossy = Vec::new();
     for n in 100..130u64 {
