@@ -1379,7 +1379,8 @@ async fn a_leg_congested_past_the_bound_does_not_hold_the_roll() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
     tokio::time::sleep(
-        ROLL_SWITCH_BOUND + Duration::from_millis(500) - switched.min(ROLL_SWITCH_BOUND),
+        (ROLL_SWITCH_BOUND + Duration::from_millis(500))
+            .saturating_sub(switched.min(ROLL_SWITCH_BOUND)),
     )
     .await;
     p.congest_leg_for_test(&nodes[2].key.key_id, false).await;
@@ -2298,6 +2299,7 @@ async fn a_member_cannot_forge_another_members_stream_through_a_relay() {
 /// **A4 / A7 / A12** — a Kept stream is refused by name and the call lives
 /// on; the budget refuses one byte over BEFORE the seal; across a room roll
 /// the keep door is never touched.
+#[allow(clippy::too_many_lines)] // one call, three doors
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn budget_keep_refused_and_no_key_door() {
     let _call = one_call().await;
@@ -3336,17 +3338,18 @@ async fn a_paced_link_loses_no_periodic_c3_frame() {
     for c in &calls {
         wait_legs(c, 2).await;
     }
-    let (p, r, c) = (calls[0].clone(), calls[1].clone(), calls[2].clone());
-    let stream = p.stream();
+    let (publ, relay, listener) = (calls[0].clone(), calls[1].clone(), calls[2].clone());
+    let stream = publ.stream();
     let r_id = nodes[1].key.key_id.clone();
-    let mut k = 0u64;
+    let mut tick = 0u64;
     let through_r = wait_until(Duration::from_secs(30), || {
-        let (p, c, r_id) = (p.clone(), c.clone(), r_id.clone());
-        k += 1;
-        let n = k;
+        let (publ, listener, r_id) = (publ.clone(), listener.clone(), r_id.clone());
+        tick += 1;
+        let n = tick;
         async move {
-            let _ = p.publish(Frame::opaque(body("p", n))).await;
-            c.alm_parents()
+            let _ = publ.publish(Frame::opaque(body("p", n))).await;
+            listener
+                .alm_parents()
                 .iter()
                 .any(|a| a.stream == stream && a.primary.as_deref() == Some(r_id.as_str()))
         }
@@ -3355,11 +3358,11 @@ async fn a_paced_link_loses_no_periodic_c3_frame() {
     assert!(
         through_r,
         "C's parent for P is R: C {:?}; R lost {} periodic frames\nC log {}",
-        c.alm_parents(),
-        r.c3_periodic_lost(),
-        c.alm_log().2
+        listener.alm_parents(),
+        relay.c3_periodic_lost(),
+        listener.alm_log().2
     );
     // A few more periods with the tree up: still nothing lost.
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(r.c3_periodic_lost(), 0, "R lost a periodic C3 frame");
+    assert_eq!(relay.c3_periodic_lost(), 0, "R lost a periodic C3 frame");
 }
