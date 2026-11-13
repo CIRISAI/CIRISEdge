@@ -2,6 +2,71 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 45.0.3 — 2026-11-13
+
+**PATCH.** Pins unchanged: persist **v61.2.3** (9873c0f4), CIRISVerify v22.2.0, leviculum
+v0.34.0+ciris.3.
+
+### The defect (CIRISEdge#988)
+
+A process that loads the standalone `ciris_persist` and `ciris_edge` wheels together has two
+copies of `parking_lot`, one statically linked into each library, and each keeps its own list of
+waiting threads. Edge lifted a concrete persist backend out of `outbound_queue_capsule` and ran
+its own compiled copy of persist's store code against the store the wheel opened. When both
+libraries contended for the store's lock, a thread that went to sleep in one library's list was
+never woken by an unlock from the other: the lock was free, and the thread slept forever. It
+happens in both directions. An edge-side read can hang, and so can a persist call such as
+`Engine.lookup_public_key`. It is not limited to startup: any edge-side store call that meets
+persist-side store work can lose its wakeup.
+
+Each stall also strands one blocking-pool thread of the edge runtime that ran it. A long-running
+process can exhaust that pool (64 threads on the transport runtime by default), and every store
+call on that runtime then queues forever.
+
+Measured on v45.0.2 with persist 61.2.3, two wheels, the downstream repro run 8 processes at a
+time: 9 of 320 runs never returned from the first `dispatch_inbound_bytes`. The contention
+scenario failed 12 of 12 runs.
+
+**Who is affected:** processes that load the two standalone wheels together, such as the
+conformance suite or any pip install of both. A host that links persist and edge into one binary
+(ciris-server, `edge_node`) has one `parking_lot` and is not affected.
+
+### What this release fixes
+
+- **The verify view now runs inside persist's library.** Inbound signature verification, the
+  accord-holder read and the HTTPS mTLS / bearer key lookup go through the `directory_ops_capsule`
+  proxy (`LookupPublicKey`, `ListAccordHolders`). Those ops call the same backend methods the
+  concrete path did, and absent keys and errors still refuse. In an HTTPS-only two-wheel process
+  this was the only edge-side store call, so that configuration is fixed: 0 of 320 runs hung with
+  the repro, and 40 of 40 runs passed the contention scenario.
+- **Init refuses a persist that does not offer the verify view's ops capsule.** It never falls
+  back to the concrete backend.
+- **Edge no longer unwraps persist's tokio runtime handle.** `runtime_handle_capsule` is a
+  presence check only. Edge's tokio (1.53) used to clone a Handle laid out by the wheel's tokio
+  (1.54).
+- **A startup WARN, once, when edge and persist are separate libraries** and views remain on the
+  concrete backend. The check compares the address of persist's executor vtable in edge's copy
+  with the one the capsule carries.
+
+### What this release does NOT fix
+
+**The Reticulum rooting view, the blackhole rules and the derived-schema (edge-detection) writer
+still reach persist through the concrete backend.** Persist 61.2.3 has no ops for them. A
+two-wheel process with Reticulum on therefore remains exposed: announce rooting, route
+write-through and sweeps, the blackhole check on every send, and detection-event writes can each
+hang the same way. These views move onto persist's ops when persist 61.4.0 is adopted (tracked:
+CIRISEdge#988).
+
+### Guards and witnesses
+
+- `tests/no_concrete_persist_in_binding.rs` fails on any new concrete persist reference in the
+  binding beyond the three views tracked by #988. The views are listed by name, so moving one onto
+  ops means removing it from the list. It also fails if a module outside the single-binary host
+  list names a concrete backend.
+- `tools/scenarios/cohab_store_lock_contention.py` and `tools/two_wheel_lock_witness.sh` run the
+  two published wheels side by side under constant store contention. Every cargo test links one
+  persist and cannot see this defect.
+
 ## 45.0.2 — 2026-11-12
 
 **PATCH.** Pins: persist **v61.2.3** (9873c0f4), CIRISVerify v22.2.0, leviculum v0.34.0+ciris.3.

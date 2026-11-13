@@ -5575,6 +5575,47 @@ fn edge_tokio_handle() -> &'static tokio::runtime::Handle {
     .handle()
 }
 
+/// Whether the persist that built `executor` is a different binary from the
+/// copy of persist edge links: the two standalone wheels, where every
+/// concrete persist object edge lifts out of a capsule is run by edge's own
+/// compiled copy of persist's code (CIRISEdge#988).
+///
+/// Persist's executor capsule points at `PERSIST_EXECUTOR_VTABLE`, a non-generic
+/// `static`, and a static has exactly one address per binary. The address is
+/// equal only when the capsule came from the very copy of persist edge was
+/// linked with (one binary: tests, or a host that links both crates); any
+/// other address is another binary's copy.
+fn persist_is_a_separate_binary(
+    executor: &ciris_persist::ffi::executor_capsule::AsyncExecutor,
+) -> bool {
+    !std::ptr::eq(
+        executor.vtable,
+        &ciris_persist::ffi::executor_capsule::PERSIST_EXECUTOR_VTABLE,
+    )
+}
+
+/// CIRISEdge#988 — once per process, when edge and persist are separate
+/// binaries, name the views that still run edge's copy of persist's store code
+/// against the wheel's store. A store lock both binaries take can then sleep
+/// forever (each binary's `parking_lot` keeps its own waiter queue).
+fn warn_if_concrete_views_cross_binaries(
+    executor: &ciris_persist::ffi::executor_capsule::AsyncExecutor,
+) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if persist_is_a_separate_binary(executor)
+        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        tracing::warn!(
+            views = "rooting, blackhole_rules, derived_schema",
+            "ciris_edge and ciris_persist are separate libraries in this process, and the \
+             Reticulum rooting, blackhole and edge-detection views still run edge's own copy \
+             of persist's store code: a store lock both take can leave a thread asleep \
+             forever; inbound verify does not, it runs inside persist \
+             (tracked: CIRISEdge#988)"
+        );
+    }
+}
+
 /// Polls the wrapped future inside [`edge_tokio_handle`]'s context.
 struct EdgeTokioContext(BoxedFut);
 
@@ -7472,31 +7513,11 @@ pub fn init_edge_runtime(
              same-extension-module mode (CIRISEdge#22 / CIRISPersist#111).",
         ));
     }
-    #[allow(unsafe_code)]
-    let runtime: tokio::runtime::Handle = unsafe {
-        extract_capsule::<tokio::runtime::Handle, _, _>(
-            &engine,
-            "runtime_handle_capsule",
-            tokio::runtime::Handle::clone,
-        )?
-    };
-    // Make the persist runtime current on this thread for the rest of
-    // the init body. `enter()` returns a guard that restores the
-    // previous runtime context (or absence thereof) on Drop. The
-    // explicit `block_on` in Step 5 below DOES NOT require `enter()`
-    // to schedule, but entering ensures any future refactor introducing
-    // an intermediate `.await` (e.g. registering a transport handler
-    // task) immediately has a current runtime and does not regress to
-    // a "no reactor running" panic.
-    // CIRISPersist#320 — do NOT `runtime.enter()` here. `runtime` is
-    // persist's `tokio::runtime::Handle` from `runtime_handle_capsule`;
-    // `Handle::enter()` is edge's tokio operating on a foreign (persist-
-    // built) Handle, which sets edge's runtime-context thread-local to
-    // persist's runtime for the whole init body — a cross-cdylib tokio
-    // aliasing hazard (CIRISPersist#156/#157). All async below now goes
-    // through `run_async` (the ABI-stable executor vtable, dispatched
-    // inside persist's `.so`), so no current-runtime context is needed
-    // and entering one is actively harmful.
+    // The capsule is checked for presence only and never unwrapped: it is a
+    // raw `tokio::runtime::Handle` laid out by the wheel's tokio (1.54 at
+    // persist 61.2.3) while edge compiles against its own (1.53), so even a
+    // `Handle::clone` here would refcount a foreign layout. Nothing needs it:
+    // every async step goes through the executor capsule below.
 
     // v1.1.8 (CIRISEdge#58 / CIRISEdge#59 / CIRISPersist#157) — the
     // ABI-stable executor capsule. Pre-v3.13.0 persist exposes only
@@ -7627,6 +7648,7 @@ pub fn init_edge_runtime(
         BackendDispatch::Postgres(b) => b.clone(),
         BackendDispatch::Sqlite(b) => b.clone(),
     };
+    warn_if_concrete_views_cross_binaries(&executor);
     // v0.20.0 RC1 (CIRISEdge#51 / CIRISPersist#129) — close the
     // v0.19.6 cohabitation-deferral residual. Persist v3.5.1 shipped
     // the 7th cohabitation capsule (`trust_scoring_capsule()`), and
@@ -9179,15 +9201,6 @@ pub fn init_edge_runtime(
     #[cfg(feature = "ffi-uniffi")]
     crate::ffi::uniffi_impl::install_edge_handle(&edge_arc);
 
-    // Suppress unused-binding warning for `runtime` (persist's raw
-    // `tokio::runtime::Handle` from `runtime_handle_capsule`). As of
-    // CIRISPersist#320 it is no longer used at all: the init-body
-    // `runtime.enter()` guard and every `runtime.block_on(...)` were
-    // replaced by `run_async` on the ABI-stable executor vtable (raw
-    // cross-cdylib `Handle::block_on` deadlocks in release builds).
-    // Edge's own async runs on `transport_runtime` (built below). We
-    // keep extracting the capsule as the persist-version-floor probe.
-    let _ = runtime;
     // v2.1.0 (CIRISEdge#85 / CIRISLensCore#43) — retain a strong
     // reference to the host engine PyObject so [`PyEdge::engine`] can
     // hand it to cohabiting cdylibs. `Bound::unbind()` converts the
