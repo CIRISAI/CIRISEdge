@@ -1608,3 +1608,31 @@ fn a_new_stream_s_audio_is_not_held_for_its_prefix() {
     assert!(w.push(frame(S1, 1, 3), t).is_empty(), "prefix audio: late");
     assert_eq!(w.counts().late, 1);
 }
+
+/// R9 (a) — a kept previous-epoch DEK lives to its bound and not past it:
+/// held at the bound's last instant, dropped one tick after, and a current
+/// epoch's DEK (no bound) is never dropped.
+#[test]
+fn a_kept_previous_epoch_dek_is_dropped_at_its_bound() {
+    let s = StreamId([7; 32]);
+    let moved = Instant::now();
+    let until = moved + PREVIOUS_EPOCH_KEPT;
+    let mut held = HashMap::new();
+    held.insert(
+        (s, 4),
+        (Arc::new(EpochDek::from_bytes([4; 32])), Some(until)),
+    );
+    held.insert((s, 5), (Arc::new(EpochDek::from_bytes([5; 32])), None));
+    prune_held(&mut held, until);
+    assert!(held.contains_key(&(s, 4)), "held up to its bound");
+    prune_held(&mut held, until + Duration::from_millis(1));
+    assert!(!held.contains_key(&(s, 4)), "dropped past its bound");
+    prune_held(&mut held, until + Duration::from_secs(3600));
+    assert!(held.contains_key(&(s, 5)), "the current epoch has no bound");
+    assert_eq!(
+        PREVIOUS_EPOCH_KEPT,
+        ROLL_SWITCH_BOUND + MEDIA_STALE_BUDGET,
+        "the bound is the switch bound plus a chunk's life (2800 ms)"
+    );
+    assert_eq!(PREVIOUS_EPOCH_KEPT, Duration::from_millis(2800));
+}

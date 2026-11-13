@@ -910,6 +910,13 @@ pub const AV_LINK_OPENED: &str = "av_link_opened";
 /// A peer-opened A/V link handed to the A/V consumer (its first attributed
 /// frame).
 pub const AV_LINK_ARRIVED: &str = "av_link_arrived";
+/// v45.1 (R15) — a call dial whose wait to establish was ended because the
+/// member's leg to this node came up after its link request went out (the
+/// member's address was not yet live): dialled again at once.
+pub const AV_DIAL_SUPERSEDED: &str = "av_dial_superseded";
+/// v45.1 (R13 v) — a call dial whose member left the call while it ran: the
+/// link is closed before the leg joins the roster.
+pub const AV_DIAL_MEMBER_GONE: &str = "av_dial_member_gone";
 /// An inbound A/V frame queued for its consumer.
 pub const AV_INBOUND_DELIVERED: &str = "av_inbound_delivered";
 /// Dropped: the consumer is a full queue behind (the never-block policy).
@@ -2271,6 +2278,8 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_SEND_FAILED,
     AV_LINK_OPENED,
     AV_LINK_ARRIVED,
+    AV_DIAL_SUPERSEDED,
+    AV_DIAL_MEMBER_GONE,
     AV_INBOUND_DELIVERED,
     AV_INBOUND_DROPPED_QUEUE_FULL,
     AV_INBOUND_DROPPED_UNATTRIBUTED,

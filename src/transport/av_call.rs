@@ -1967,10 +1967,7 @@ impl KeyRing {
                 .held
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now = Instant::now();
-            // R14 / R9 — the epoch the room rolled from is kept only as long
-            // as a publisher may still send under it plus a chunk's life.
-            held.retain(|_, (_, until)| until.is_none_or(|u| now <= u));
+            prune_held(&mut held, Instant::now());
             if let Some((d, _)) = held.get(&(stream, epoch.0)) {
                 return Some(Arc::clone(d));
             }
@@ -1988,6 +1985,14 @@ impl KeyRing {
             .await
             .ok()??,
         );
+        // R9 (a) — from when this node's room group moved, not from when a
+        // chunk of the new epoch first came here.
+        let until = self
+            .room_group
+            .moved_at()
+            .await
+            .unwrap_or_else(Instant::now)
+            + PREVIOUS_EPOCH_KEPT;
         let mut held = self
             .held
             .lock()
@@ -1997,7 +2002,6 @@ impl KeyRing {
         if epoch.0.saturating_add(1) < newest {
             return None;
         }
-        let until = Instant::now() + PREVIOUS_EPOCH_KEPT;
         for ((_, e), (_, u)) in held.iter_mut() {
             if *e < newest && u.is_none() {
                 *u = Some(until);
@@ -2009,6 +2013,26 @@ impl KeyRing {
         );
         Some(dek)
     }
+
+    /// R9 (a) — drop (and zeroize, with the last holder) every kept DEK past
+    /// its bound, whether or not a chunk asks for one. Run on the watch tick.
+    fn sweep(&self) {
+        prune_held(
+            &mut self
+                .held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Instant::now(),
+        );
+    }
+}
+
+/// R14 / R9 (a) — the epoch the room rolled from is kept only as long as a
+/// publisher may still send under it plus a chunk's life
+/// ([`PREVIOUS_EPOCH_KEPT`] from the move).
+#[allow(clippy::type_complexity)]
+fn prune_held(held: &mut HashMap<(StreamId, u64), (Arc<EpochDek>, Option<Instant>)>, now: Instant) {
+    held.retain(|_, (_, until)| until.is_none_or(|u| now <= u));
 }
 
 // ─── arrivals routing ───────────────────────────────────────────────
@@ -2193,6 +2217,23 @@ struct Shared {
     out_legs: StdMutex<HashMap<String, OutLeg>>,
     dialling: StdMutex<HashMap<String, Instant>>,
     backoff: StdMutex<HashMap<String, Duration>>,
+    /// v45.1 (R15) — each dial in flight, by member: notified when an
+    /// inbound leg from that member is accepted, which ends a wait for a
+    /// link request that may have gone out before the member's address was
+    /// live.
+    dial_cancel: StdMutex<HashMap<String, (Arc<tokio::sync::Notify>, Instant)>>,
+    /// v45.1 (R15) — when an inbound leg from each member was last
+    /// accepted: a dial that failed after it started is retried at once.
+    inbound_at: StdMutex<HashMap<String, Instant>>,
+    /// Test seam: members whose leg was closed for good
+    /// ([`Call::close_leg_for_test`]); an inbound leg never re-dials them.
+    no_redial: StdMutex<std::collections::HashSet<String>>,
+    /// The room epoch this node's call addresses were last moved to.
+    addressed_epoch: AtomicU64,
+    /// R14/R15 — woken when a make-before-break roll's new key may now be
+    /// held on every leg (its bindings went out, an owed binding drained, a
+    /// leg joined): the switch is checked then, not at the next watch tick.
+    roll_check: tokio::sync::Notify,
     in_links: StdMutex<HashMap<[u8; 16], String>>,
     policies: StdMutex<HashMap<String, ReceiverLayerPolicy>>,
     members: StdMutex<Vec<String>>,
@@ -3104,6 +3145,11 @@ impl Call {
             },
             out_legs: StdMutex::new(HashMap::new()),
             dialling: StdMutex::new(HashMap::new()),
+            dial_cancel: StdMutex::new(HashMap::new()),
+            inbound_at: StdMutex::new(HashMap::new()),
+            no_redial: StdMutex::new(std::collections::HashSet::new()),
+            addressed_epoch: AtomicU64::new(0),
+            roll_check: tokio::sync::Notify::new(),
             backoff: StdMutex::new(HashMap::new()),
             in_links: StdMutex::new(HashMap::new()),
             policies: StdMutex::new(HashMap::new()),
@@ -3212,6 +3258,7 @@ impl Call {
             )),
             tokio::spawn(watch_loop(Arc::clone(&shared))),
             tokio::spawn(owed_loop(Arc::clone(&shared))),
+            tokio::spawn(roll_watch(Arc::clone(&shared))),
         ];
         reconcile_legs(&shared);
         let call = Self {
@@ -4108,10 +4155,48 @@ impl Call {
         *Shared::lock(&self.inner.shared.test_withhold_forward) = Some((member.to_owned(), every));
     }
 
+    /// Test seam (R15): put `member` in a dial backoff of an hour, as a
+    /// member whose last dial failed: only an inbound leg from it dials it
+    /// sooner.
+    #[doc(hidden)]
+    pub fn hold_dial_for_test(&self, member: &str) {
+        Shared::lock(&self.inner.shared.dialling)
+            .insert(member.to_owned(), Instant::now() + Duration::from_hours(1));
+    }
+
+    /// Test seam (R15): dial `member` now (its backoff cleared), as the
+    /// roll that follows an Add does.
+    #[doc(hidden)]
+    pub fn redial_now_for_test(&self, member: &str) {
+        let shared = &self.inner.shared;
+        if Shared::lock(&shared.dial_cancel).contains_key(member) {
+            return;
+        }
+        Shared::lock(&shared.dialling).remove(member);
+        Shared::lock(&shared.backoff).remove(member);
+        reconcile_legs(shared);
+    }
+
+    /// Test seam (R15): the room epoch this node's call addresses were last
+    /// moved to by a roll (0 before any).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn addressed_epoch_for_test(&self) -> u64 {
+        self.inner.shared.addressed_epoch.load(Ordering::Acquire)
+    }
+
+    /// Test seam (R15): whether a dial to `member` is in flight.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dial_in_flight_for_test(&self, member: &str) -> bool {
+        Shared::lock(&self.inner.shared.dial_cancel).contains_key(member)
+    }
+
     /// Test seam: close this node's leg to `member` and leave it down, as a
     /// path that really died: nothing re-dials it.
     #[doc(hidden)]
     pub async fn close_leg_for_test(&self, member: &str) {
+        Shared::lock(&self.inner.shared.no_redial).insert(member.to_owned());
         Shared::lock(&self.inner.shared.dialling)
             .insert(member.to_owned(), Instant::now() + Duration::from_hours(1));
         let link = Shared::lock(&self.inner.shared.out_legs)
@@ -5627,6 +5712,7 @@ async fn roll_if_moved(shared: &Arc<Shared>) -> Result<(), CallError> {
             "call: the room's epoch moved with nobody leaving — the new key goes out, the stream switches once every leg holds it (R14)"
         );
         reconcile_legs(shared);
+        shared.roll_check.notify_one();
         return Ok(());
     }
     let r = switch_epoch(shared, publisher, from, to, dek, own_key, true).await;
@@ -5760,6 +5846,9 @@ async fn readdress(shared: &Arc<Shared>, room_epoch: u64, members: &[String]) {
             .map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     };
+    if outcome.is_ok() {
+        shared.addressed_epoch.store(room_epoch, Ordering::Release);
+    }
     if let Err(reason) = outcome {
         *Shared::lock(&shared.state) = CallState::Degraded {
             epoch: room_epoch,
@@ -5791,20 +5880,57 @@ fn reconcile_legs(shared: &Arc<Shared>) {
             }
             dialling.insert(m.clone(), now + Duration::from_hours(1));
         }
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        Shared::lock(&shared.dial_cancel).insert(m.clone(), (Arc::clone(&cancel), Instant::now()));
         let s = Arc::clone(shared);
         tokio::spawn(async move {
-            let ok = dial_leg(&s, &m).await;
-            let mut dialling = Shared::lock(&s.dialling);
-            if ok {
-                dialling.remove(&m);
-                Shared::lock(&s.backoff).remove(&m);
-            } else {
+            let started = Instant::now();
+            let outcome = dial_leg(&s, &m, &cancel).await;
+            {
+                let mut c = Shared::lock(&s.dial_cancel);
+                if c.get(&m).is_some_and(|(n, _)| Arc::ptr_eq(n, &cancel)) {
+                    c.remove(&m);
+                }
+            }
+            // R15 — a dial that failed after the member's leg to this node
+            // came up (its address is live now) is not a member out of
+            // reach: dial again at once, never after the backoff.
+            let inbound_since = Shared::lock(&s.inbound_at)
+                .get(&m)
+                .is_some_and(|t| *t >= started)
+                && !Shared::lock(&s.no_redial).contains(&m);
+            let again = {
+                let mut dialling = Shared::lock(&s.dialling);
                 let mut backoff = Shared::lock(&s.backoff);
-                let b = backoff
-                    .get(&m)
-                    .map_or(DIAL_BACKOFF_MIN, |b| (*b * 2).min(DIAL_BACKOFF_MAX));
-                backoff.insert(m.clone(), b);
-                dialling.insert(m, Instant::now() + b);
+                match outcome {
+                    DialOutcome::Up => {
+                        dialling.remove(&m);
+                        backoff.remove(&m);
+                        false
+                    }
+                    DialOutcome::Superseded => {
+                        dialling.remove(&m);
+                        backoff.remove(&m);
+                        s.count(crate::observability::AV_DIAL_SUPERSEDED);
+                        true
+                    }
+                    DialOutcome::Failed if inbound_since => {
+                        dialling.remove(&m);
+                        backoff.remove(&m);
+                        true
+                    }
+                    DialOutcome::Failed => {
+                        let b = backoff
+                            .get(&m)
+                            .map_or(DIAL_BACKOFF_MIN, |b| (*b * 2).min(DIAL_BACKOFF_MAX));
+                        backoff.insert(m.clone(), b);
+                        dialling.insert(m, Instant::now() + b);
+                        false
+                    }
+                }
+            };
+            if again {
+                reconcile_legs(&s);
             }
         });
     }
@@ -5871,31 +5997,48 @@ async fn leg_wires(shared: &Arc<Shared>, member: &str, all: bool) -> Vec<Arc<Vec
     v2
 }
 
+/// How one dial ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialOutcome {
+    /// The leg is up.
+    Up,
+    /// It failed: retried after the backoff.
+    Failed,
+    /// R15 — its wait was ended because the member's address went live
+    /// after its link request: dialled again at once.
+    Superseded,
+}
+
 /// Dial `member`'s call address, name this stream on the new link, and put
 /// the link on the publisher's roster with its seal key.
 #[allow(clippy::too_many_lines)] // one linear dial: address, link, hello, bindings, roster, C3 reader
-async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
+async fn dial_leg(shared: &Arc<Shared>, member: &str, cancel: &tokio::sync::Notify) -> DialOutcome {
     let Some(address) =
         shared
             .lifecycle
             .table()
             .send_address(&shared.scope, &shared.group_id, member)
     else {
-        return false;
+        return DialOutcome::Failed;
     };
-    let link = match shared.transport.open_av_link(member, &address).await {
-        Ok(l) => l,
+    let link = match shared
+        .transport
+        .open_av_link_until(member, &address, cancel)
+        .await
+    {
+        Ok(Some(l)) => l,
+        Ok(None) => return DialOutcome::Superseded,
         Err(e) => {
             tracing::debug!(peer = %member, error = %e, "call leg: dial failed (will retry)");
-            return false;
+            return DialOutcome::Failed;
         }
     };
     if shared.ended.load(Ordering::Relaxed) {
         let _ = shared.transport.link_teardown(&link.link_id).await;
-        return false;
+        return DialOutcome::Failed;
     }
     let Some(channel_limit) = link.sender.channel_limit() else {
-        return false;
+        return DialOutcome::Failed;
     };
     // The stream hello: the link's first message after the transit KEX.
     let hello = encode_hello(shared.stream());
@@ -5903,7 +6046,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
     if let Err(e) = send_patiently(&link.sender, &hello, deadline).await {
         tracing::debug!(peer = %member, error = %e, "call leg: hello not sent");
         let _ = shared.transport.link_teardown(&link.link_id).await;
-        return false;
+        return DialOutcome::Failed;
     }
     let policy = Shared::lock(&shared.policies)
         .get(member)
@@ -5928,6 +6071,14 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
     // behind the leg, as `send_v2_bindings_to` does for CAPS that land later.
     let t_sends = Instant::now();
     let sent = leg_wires(shared, member, false).await;
+    // R13 (v) — read AFTER the wires: a roll updates the members before it
+    // takes the new epoch's key, so wires holding a new epoch's binding are
+    // read only once a member it removed is gone from here. A member
+    // removed meanwhile gets nothing.
+    if !Shared::lock(&shared.members).iter().any(|m| m == member) {
+        let _ = shared.transport.link_teardown(&link_id).await;
+        return DialOutcome::Failed;
+    }
     for wire in &sent {
         let parts = StreamKeyBinding::parts(wire, Some(channel_limit));
         if parts.is_empty() {
@@ -5937,18 +6088,27 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
                 "call leg: the link is too small to carry a stream key binding"
             );
             let _ = shared.transport.link_teardown(&link_id).await;
-            return false;
+            return DialOutcome::Failed;
         }
         for part in &parts {
             if let Err(e) = send_patiently(&link.sender, part, deadline).await {
                 tracing::debug!(peer = %member, error = %e, "call leg: binding not sent");
                 let _ = shared.transport.link_teardown(&link_id).await;
-                return false;
+                return DialOutcome::Failed;
             }
         }
     }
     prof(shared, "dial.sends", t_sends);
     let mut publisher = shared.publisher.lock().await;
+    // R13 (v) — the roll removes a member from the roster and the members
+    // under this lock: a member it removed while this dial ran is never put
+    // on the roster after it, so no chunk of the new epoch reaches it.
+    if !Shared::lock(&shared.members).iter().any(|m| m == member) {
+        drop(publisher);
+        shared.count(crate::observability::AV_DIAL_MEMBER_GONE);
+        let _ = shared.transport.link_teardown(&link_id).await;
+        return DialOutcome::Failed;
+    }
     let t_hold = Instant::now();
     let leftover: Vec<Arc<Vec<u8>>> = leg_wires(shared, member, true)
         .await
@@ -5963,7 +6123,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
             outbound_send: Box::new(link.sender),
         }) {
             tracing::warn!(peer = %member, error = %e, "call leg: not added");
-            return false;
+            return DialOutcome::Failed;
         }
         publisher
             .dispatcher_mut()
@@ -5977,25 +6137,36 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
         // The binding parts just filled the link's Channel window: the leg
         // settles, so the first chunks retry rather than drop.
         publisher.dispatcher_mut().settle(&member.to_owned());
+        // R13/R15 — what the leg still lacks goes out now, under the same
+        // lock that put it on the roster, one try per part (a congested leg
+        // is owed the rest), so no chunk is fanned out to it in between. A
+        // binding that keys chunks this leg holds no key for yet (a roll or
+        // an upgrade that moved this stream while the dial ran, a share, a
+        // relay's held binding) holds those chunks behind it on this leg;
+        // one whose key a part already sent delivers (a v1 copy of a v2)
+        // holds nothing.
+        let others: Vec<String> = publisher
+            .dispatcher_mut()
+            .subscriber_ids()
+            .into_iter()
+            .filter(|l| l != member)
+            .collect();
+        let mut keyed: Vec<crate::transport::realtime_av_dispatcher::OwedKey> =
+            sent.iter().filter_map(|w| owed_key_of(w)).collect();
+        for w in &leftover {
+            let key = owed_key_of(w).filter(|k| !keyed.contains(k));
+            keyed.extend(key);
+            let report = publisher
+                .dispatcher_mut()
+                .send_control_owed(&others, &|limit| StreamKeyBinding::parts(w, limit), key)
+                .await;
+            note_owed(shared, &report);
+        }
         prof(shared, "dial.hold", t_hold);
         drop(publisher);
     }
-    if !leftover.is_empty() {
-        let (s, m) = (Arc::clone(shared), member.to_owned());
-        tokio::spawn(async move {
-            let others: Vec<String> = s
-                .publisher
-                .lock()
-                .await
-                .dispatcher_mut()
-                .subscriber_ids()
-                .into_iter()
-                .filter(|l| *l != m)
-                .collect();
-            for w in &leftover {
-                send_binding_paced(&s, w, &others, None, false).await;
-            }
-        });
+    if Shared::lock(&shared.pending_roll).is_some() {
+        shared.roll_check.notify_one();
     }
     Shared::lock(&shared.out_legs).insert(
         member.to_owned(),
@@ -6033,7 +6204,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
         channel_limit,
         "call leg UP: this node's stream rides a keyed link to the member (CIRISEdge#805)"
     );
-    true
+    DialOutcome::Up
 }
 
 /// R13 — how long a patient send waits before it tries a full Channel
@@ -6061,6 +6232,49 @@ async fn send_patiently(
     }
 }
 
+/// v45.1 (R15) — a member's leg to this node was accepted, so its call
+/// address is live: a dial of this node's waiting on a link request that
+/// may have gone out before then is ended and made again, and a member in
+/// its dial backoff is dialled now.
+fn redial_on_inbound(shared: &Arc<Shared>, peer: &str, inbound_took: Duration) {
+    let accepted = Instant::now();
+    Shared::lock(&shared.inbound_at).insert(peer.to_owned(), accepted);
+    if Shared::lock(&shared.out_legs).contains_key(peer)
+        || Shared::lock(&shared.no_redial).contains(peer)
+    {
+        return;
+    }
+    let in_flight = Shared::lock(&shared.dial_cancel).get(peer).cloned();
+    if let Some((cancel, started)) = in_flight {
+        // A dial that started after this acceptance found the address live.
+        // One that started before may have sent its request while the
+        // address was not. A request that met a live address is answered
+        // within one round trip, and the member's own leg spent at least one
+        // here between its first frame and its acceptance (the transit KEX
+        // and the hello): a dial still waiting that long after the
+        // acceptance is ended. Two members dialling at once keep their links.
+        if started >= accepted {
+            return;
+        }
+        let (s, peer) = (Arc::clone(shared), peer.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep(inbound_took).await;
+            let same = Shared::lock(&s.dial_cancel)
+                .get(&peer)
+                .is_some_and(|(n, _)| Arc::ptr_eq(n, &cancel));
+            if same && !Shared::lock(&s.out_legs).contains_key(&peer) {
+                cancel.notify_waiters();
+            }
+        });
+        return;
+    }
+    let waiting = Shared::lock(&shared.dialling).remove(peer).is_some();
+    if waiting {
+        Shared::lock(&shared.backoff).remove(peer);
+        reconcile_legs(shared);
+    }
+}
+
 /// Accept every link a member dials to this node's call addresses.
 async fn accept_loop(shared: Arc<Shared>, mut arrivals: mpsc::Receiver<AvArrival>) {
     while let Some(arrival) = arrivals.recv().await {
@@ -6072,6 +6286,7 @@ async fn accept_loop(shared: Arc<Shared>, mut arrivals: mpsc::Receiver<AvArrival
 /// One member's link to this node: the transit KEX (with the claim check),
 /// the stream hello, then the pump.
 async fn serve_inbound(shared: Arc<Shared>, arrival: AvArrival) {
+    let arrived = Instant::now();
     // A refusal is named and counted by the transport.
     let Ok(accepted) = shared.transport.accept_av_arrival(arrival).await else {
         return;
@@ -6099,6 +6314,7 @@ async fn serve_inbound(shared: Arc<Shared>, arrival: AvArrival) {
         return;
     };
     Shared::lock(&shared.in_links).insert(link_id, peer.clone());
+    redial_on_inbound(&shared, &peer, arrived.elapsed());
     // ALM C3 — the responder speaks first, on the reverse direction of the
     // link it accepted: a pre-C3 dialler never reads that direction, so the
     // CAPS frame is harmless there, and a C3 dialler answers with its own.
@@ -7996,12 +8212,61 @@ async fn owed_loop(shared: Arc<Shared>) {
             for peer in report.stalled {
                 fall_back_stalled_leg(&shared, &peer).await;
             }
+            if Shared::lock(&shared.pending_roll).is_some() {
+                shared.roll_check.notify_one();
+            }
             if !report.pending {
                 break;
             }
             tokio::time::sleep(owed_drain_pause(&shared, &owed_legs)).await;
         }
     }
+}
+
+/// R14/R15 — a make-before-break roll switches the moment every leg holds
+/// its new key, not at the next watch tick: a member joining during the
+/// roll can open only the new epoch, and waited up to a tick (250 ms) for
+/// its first audio. A room that moved again, the bound and an urgent ask
+/// stay with the tick's [`roll_if_moved`].
+async fn roll_watch(shared: Arc<Shared>) {
+    loop {
+        shared.roll_check.notified().await;
+        if shared.ended.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(CallError::CallEnded(_)) = switch_if_held(&shared).await {
+            return;
+        }
+    }
+}
+
+/// [`roll_watch`]'s check: the pending roll's key owed on no leg, at the
+/// room's current epoch, switches now.
+async fn switch_if_held(shared: &Arc<Shared>) -> Result<(), CallError> {
+    let Some(to) = Shared::lock(&shared.pending_roll).as_ref().map(|p| p.to.0) else {
+        return Ok(());
+    };
+    if shared.room_group.epoch().await != to {
+        return Ok(());
+    }
+    let mut publisher = shared.publisher.lock().await;
+    let from = publisher.epoch().0;
+    let stream = Shared::lock(&shared.own_key).stream;
+    if publisher.dispatcher_mut().owes_key(stream, to) {
+        return Ok(());
+    }
+    let Some(p) = Shared::lock(&shared.pending_roll).take_if(|p| p.to.0 == to) else {
+        return Ok(());
+    };
+    shared.count(crate::observability::AV_CALL_ROLL_SWITCH_HELD);
+    tracing::info!(
+        room = %shared.room,
+        from,
+        to,
+        waited_ms = p.since.elapsed().as_millis(),
+        "call: make-before-break roll switches, every leg holds the new key (R14)"
+    );
+    switch_epoch(shared, publisher, from, p.to, p.dek, p.own_key, false).await
 }
 
 /// R13 — wait (never under the publisher lock) until no leg is owed
@@ -8127,6 +8392,7 @@ async fn watch_loop(shared: Arc<Shared>) {
         let _ = apply_pending_replace(&shared, false).await;
         alm_tick(&shared, &mut sent_expired).await;
         settle_ends(&shared);
+        shared.keys.sweep();
         check_lost(&shared);
         update_leg_states(&shared);
         update_budget(&shared);

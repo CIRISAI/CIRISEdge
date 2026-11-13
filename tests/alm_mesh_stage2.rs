@@ -2221,6 +2221,15 @@ async fn framed_video_arrives_whole_and_audio_unmarked() {
     wait_legs(&ca, 1).await;
     wait_legs(&cb, 1).await;
     wait_bound(&ca, 1).await;
+    // The leg's media mode settles first (CAPS each way): the lossy phase
+    // below is about frames on a datagram leg.
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            cb.leg_uses_datagrams(&a.key.key_id) == Some(true)
+        })
+        .await,
+        "B's leg to A rides datagrams"
+    );
     let mut frames = ca.frames().expect("A's frames");
     let budget = cb.chunk_plaintext_budget().expect("a leg is up");
     let mut sent_video = Vec::new();
@@ -2346,7 +2355,11 @@ async fn framed_video_arrives_whole_and_audio_unmarked() {
             .copied()
             .unwrap_or(0),
         dropped,
-        "each dropped base frame is exactly one frame_seq gap on (0,0,0): {lost:?}"
+        "each dropped base frame is exactly one frame_seq gap on (0,0,0): {lost:?}; \
+         {} frames after the loss\n{}\n{}",
+        after.len(),
+        call_diag("A", &ca, a),
+        call_diag("B", &cb, b),
     );
     assert!(
         lost.keys().all(|(class, _)| *class != CODEC_OPAQUE),
@@ -4596,6 +4609,22 @@ async fn nack_run(tag: &str, lost: u64, nack: bool, hop_v3: bool) -> NackRun {
         })
         .await,
         "B's leg to A rides datagrams"
+    );
+    // v45.1: with bit 10 on both sides the room is in manifest mode; the
+    // keyframe below is cut in it only once A holds the upgrade.
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            ca.stream_auth_modes().iter().any(|m| {
+                m.stream == cb.stream()
+                    && matches!(
+                        m.mode,
+                        ciris_edge::transport::av_call::AuthMode::Manifest { .. }
+                    )
+            })
+        })
+        .await,
+        "A holds B's manifest binding: {:?}",
+        ca.stream_auth_modes()
     );
     let mut frames = ca.frames().expect("A's frames");
     // A started stream: two P-frames A takes whole.

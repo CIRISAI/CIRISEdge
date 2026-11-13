@@ -4706,6 +4706,86 @@ mod tests {
             b.destination_secret().await.unwrap().as_bytes()
         );
     }
+
+    /// A founder and a joined second member of `room`.
+    async fn pair(room: &str) -> (CohortGroup, CohortGroup) {
+        let a = CohortGroup::create(open_store(), room, "node-a", 16)
+            .await
+            .unwrap();
+        let (material, kp) = mint_cohort_key_material("node-b").unwrap();
+        let add = a.add_member("node-b", kp).await.unwrap();
+        let b = CohortGroup::join(open_store(), room, material, add.welcome().unwrap(), 16)
+            .await
+            .unwrap();
+        (a, b)
+    }
+
+    /// v45.1 R9 (a) — a receiver keeps the stream-key seed of the epoch it
+    /// just advanced from for `kept_for` after the move, and not past it:
+    /// read inside the bound it is the seed that epoch exported; read past
+    /// it, nothing, and it is gone for good (zeroized), whatever bound a
+    /// later read names. The current epoch never needs it.
+    #[tokio::test]
+    async fn the_previous_epochs_stream_seed_is_kept_for_its_bound_only() {
+        let (a, b) = pair("c-r9-bound").await;
+        let (from, seed_from) = b.stream_key_seed().await.unwrap();
+        let rot = a.rotate().await.unwrap();
+        let _ = b.apply_remote_commit(rot.commit()).await.unwrap();
+        assert_eq!(b.epoch().await, from + 1);
+        let hour = std::time::Duration::from_secs(3600);
+        let kept = b
+            .stream_key_seed_at(from, hour)
+            .await
+            .unwrap()
+            .expect("inside the bound");
+        assert_eq!(kept.as_bytes(), seed_from.as_bytes());
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        assert!(
+            b.stream_key_seed_at(from, std::time::Duration::from_millis(1))
+                .await
+                .unwrap()
+                .is_none(),
+            "past the bound"
+        );
+        assert!(
+            b.stream_key_seed_at(from, hour).await.unwrap().is_none(),
+            "dropped for good"
+        );
+        assert!(b
+            .stream_key_seed_at(from + 1, hour)
+            .await
+            .unwrap()
+            .is_some());
+        // Never an epoch before this node joined.
+        assert!(b
+            .stream_key_seed_at(from - 1, hour)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// v45.1 R9 (c) — a member the commit removes captures nothing from it:
+    /// no seed is kept from the move, and the new epoch's seed is never
+    /// handed out on it. The members who stay hold the new epoch.
+    #[tokio::test]
+    async fn a_removed_member_keeps_nothing_of_the_commit_that_removes_it() {
+        let (a, b) = pair("c-r9-removed").await;
+        let before = b.epoch().await;
+        let rm = a.remove_member("node-b").await.unwrap();
+        let to = a.epoch().await;
+        assert_eq!(to, before + 1);
+        let _ = b.apply_remote_commit(rm.commit()).await;
+        let hour = std::time::Duration::from_secs(3600);
+        assert!(
+            !matches!(b.stream_key_seed_at(to, hour).await, Ok(Some(_))),
+            "the removed member derives nothing at the new epoch (its evicted group refuses the export)"
+        );
+        assert!(
+            b.inner.lock().await.outgoing_stream_seed.is_none(),
+            "nothing captured from the commit that removed it"
+        );
+        assert!(a.stream_key_seed_at(to, hour).await.unwrap().is_some());
+    }
 }
 
 // ─── CIRISEdge#604 — convergent merge of concurrent commits ──────────

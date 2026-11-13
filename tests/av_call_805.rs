@@ -3363,3 +3363,299 @@ async fn a_paced_link_loses_no_periodic_c3_frame() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(r.c3_periodic_lost(), 0, "R lost a periodic C3 frame");
 }
+
+/// R15 — which side dials first when a member joins a running call.
+#[derive(Clone, Copy, Debug)]
+enum JoinOrder {
+    /// Every existing member's dial to the joiner is out (its link request
+    /// sent) before the joiner's call (and its address) exists.
+    PublishersFirst,
+    /// The existing members hold their dials (a backoff); the joiner's own
+    /// dials reach them first.
+    JoinerFirst,
+    /// The existing members dial the instant the joiner joins.
+    Simultaneous,
+}
+
+/// From its call join, the most a joiner waits for its first audio from
+/// each existing publisher (R15): its own dial and the publisher's, each a
+/// link establish plus the transit KEX on loopback, then the binding and
+/// one packet. The v45.0.0 path waits 5 s on a link request that met no
+/// address, then a 1 s backoff (6.2 s).
+const JOIN_FIRST_AUDIO_BOUND: Duration = Duration::from_secs(1);
+
+/// R15's body: three members publish audio every 20 ms, D is added to the
+/// room mid-call and joins in `order`. Returns, per existing publisher, D's
+/// first audio from its call join and from installing that publisher's
+/// binding, and the RTT of D's leg from it.
+#[allow(clippy::too_many_lines)]
+async fn join_in_order(tag: &str, order: JoinOrder) -> Vec<(Duration, Duration, f64)> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    let (nodes, groups, _tmp) = mesh(tag, 4).await;
+    let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+    let opts = || CallOptions {
+        relay: false,
+        ..CallOptions::default()
+    };
+    let d_id = nodes[3].key.key_id.clone();
+    let rm = groups[0].remove_member(&d_id).await.expect("remove D");
+    for g in &groups[1..3] {
+        let _ = g.apply_remote_commit(rm.commit()).await.expect("applies");
+    }
+    let mut calls = Vec::new();
+    for i in 0..3 {
+        calls.push(
+            join(&nodes[i], &groups[i], tag, opts(), none())
+                .await
+                .expect("joins"),
+        );
+    }
+    for c in &calls {
+        wait_legs(c, 2).await;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut tasks = Vec::new();
+    for (i, c) in calls.iter().enumerate() {
+        let (c, st, who) = (c.clone(), Arc::clone(&stop), format!("m{i}"));
+        tasks.push(tokio::spawn(async move {
+            let mut k = 0u64;
+            while !st.load(Ordering::Relaxed) {
+                let _ = c.publish(Frame::opaque(body(&who, k))).await;
+                k += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }));
+    }
+    if let JoinOrder::JoinerFirst = order {
+        for c in &calls {
+            c.hold_dial_for_test(&d_id);
+        }
+    }
+    // Each existing member's roll, as it happens: when its addresses moved
+    // and when its stream switched to the new epoch.
+    let rolls: Arc<Mutex<Vec<(usize, &'static str, std::time::Instant)>>> = Arc::default();
+    for (i, c) in calls.iter().enumerate() {
+        let mut ev = c.events().expect("events");
+        let r = Arc::clone(&rolls);
+        tasks.push(tokio::spawn(async move {
+            while let Some(e) = ev.recv().await {
+                if matches!(e, CallEvent::EpochRolled { .. }) {
+                    r.lock()
+                        .expect("r")
+                        .push((i, "switched", std::time::Instant::now()));
+                }
+            }
+        }));
+        let (c, r, st) = (c.clone(), Arc::clone(&rolls), Arc::clone(&stop));
+        let at = c.addressed_epoch_for_test();
+        tasks.push(tokio::spawn(async move {
+            while !st.load(Ordering::Relaxed) {
+                if c.addressed_epoch_for_test() > at {
+                    r.lock()
+                        .expect("r")
+                        .push((i, "addressed", std::time::Instant::now()));
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }));
+    }
+    let (material, kp) = mint_cohort_key_material(&d_id).expect("key material");
+    let add = groups[0].add_member(&d_id, kp).await.expect("add D");
+    for g in &groups[1..3] {
+        let _ = g.apply_remote_commit(add.commit()).await.expect("applies");
+    }
+    let d_group = CohortGroup::join(
+        store(&format!("{tag}-d3")),
+        &room_of(tag),
+        material,
+        add.welcome().expect("a Welcome"),
+        16,
+    )
+    .await
+    .expect("D joins the room");
+    if let JoinOrder::JoinerFirst = order {
+        // Every existing member's address is live at the new epoch (its
+        // roll moved it), so D's dials reach them first.
+        let to = groups[0].epoch().await;
+        assert!(
+            wait_until(Duration::from_secs(10), || async {
+                calls.iter().all(|c| c.addressed_epoch_for_test() >= to)
+            })
+            .await,
+            "every existing member rolls its addresses"
+        );
+    }
+    if let JoinOrder::PublishersFirst = order {
+        // Each existing member rolls on the Add and dials D at once; its
+        // link request is out before D's call exists.
+        assert!(
+            wait_until(Duration::from_secs(10), || async {
+                calls.iter().all(|c| c.dial_in_flight_for_test(&d_id))
+            })
+            .await,
+            "every existing member dials D"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let joining = std::time::Instant::now();
+    let d = if let JoinOrder::Simultaneous = order {
+        let d = join(&nodes[3], &d_group, tag, opts(), none());
+        for c in &calls {
+            c.redial_now_for_test(&d_id);
+        }
+        d.await
+    } else {
+        join(&nodes[3], &d_group, tag, opts(), none()).await
+    }
+    .expect("D joins the call");
+    let ids: Vec<String> = nodes[..3].iter().map(|n| n.key.key_id.clone()).collect();
+    let heard: Arc<Mutex<Vec<(String, std::time::Instant)>>> = Arc::new(Mutex::new(Vec::new()));
+    let bound: Arc<Mutex<std::collections::BTreeMap<String, std::time::Instant>>> = Arc::default();
+    {
+        let mut rx = d.frames().expect("D's frames");
+        let h = Arc::clone(&heard);
+        tasks.push(tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                if f.codec_id == CODEC_OPAQUE {
+                    h.lock()
+                        .expect("h")
+                        .push((f.publisher, std::time::Instant::now()));
+                }
+            }
+        }));
+        let (dc, b, st) = (d.clone(), Arc::clone(&bound), Arc::clone(&stop));
+        tasks.push(tokio::spawn(async move {
+            while !st.load(Ordering::Relaxed) {
+                let now = std::time::Instant::now();
+                for p in dc.bound_publishers_for_test() {
+                    b.lock().expect("b").entry(p).or_insert(now);
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }));
+    }
+    let all = wait_until(Duration::from_secs(15), || async {
+        let h = heard.lock().expect("h");
+        ids.iter().all(|p| h.iter().any(|(f, _)| f == p))
+    })
+    .await;
+    stop.store(true, Ordering::Relaxed);
+    for t in tasks {
+        t.abort();
+    }
+    let mut out = Vec::new();
+    for (i, p) in ids.iter().enumerate() {
+        let first = heard
+            .lock()
+            .expect("h")
+            .iter()
+            .find(|(f, _)| f == p)
+            .map(|(_, t)| *t);
+        let rtt = d
+            .leg_link_for_test(p)
+            .and_then(|link| nodes[3].transport.av_link_stats(&link))
+            .and_then(|st| st.srtt_ms)
+            .unwrap_or(0.0);
+        let Some(first) = first else {
+            eprintln!(
+                "[R15] {tag} {order:?}: D never heard m{i} in 15 s; D plane {:?}; m{i} plane {:?}",
+                nodes[3].metrics.av_plane(),
+                nodes[i].metrics.av_plane()
+            );
+            out.push((Duration::MAX, Duration::MAX, rtt));
+            continue;
+        };
+        let from_binding = bound
+            .lock()
+            .expect("b")
+            .get(p)
+            .map_or(Duration::MAX, |b| first.saturating_duration_since(*b));
+        out.push((first.saturating_duration_since(joining), from_binding, rtt));
+    }
+    let rel = |t: std::time::Instant| {
+        if t >= joining {
+            format!("+{:.1}", t.duration_since(joining).as_secs_f64() * 1000.0)
+        } else {
+            format!("-{:.1}", joining.duration_since(t).as_secs_f64() * 1000.0)
+        }
+    };
+    let roll_log: Vec<String> = rolls
+        .lock()
+        .expect("r")
+        .iter()
+        .map(|(i, what, t)| format!("m{i} {what} {} ms", rel(*t)))
+        .collect();
+    let bound_log: Vec<String> = bound
+        .lock()
+        .expect("b")
+        .iter()
+        .filter_map(|(p, t)| {
+            let i = ids.iter().position(|x| x == p)?;
+            Some(format!("m{i} bound {} ms", rel(*t)))
+        })
+        .collect();
+    eprintln!("[R15] {tag} {order:?}: rolls (from D's join) {roll_log:?}; {bound_log:?}");
+    eprintln!(
+        "[R15] {tag} {order:?}: all heard {all}; per publisher (from join, from binding, rtt ms) {:?}; superseded dials {:?}",
+        out,
+        nodes[..3]
+            .iter()
+            .map(|n| av(&n.metrics, "av_dial_superseded"))
+            .collect::<Vec<_>>()
+    );
+    out
+}
+
+fn assert_join_bounds(order: JoinOrder, got: &[(Duration, Duration, f64)]) {
+    for (i, (from_join, from_binding, rtt)) in got.iter().enumerate() {
+        assert!(
+            *from_join <= JOIN_FIRST_AUDIO_BOUND,
+            "{order:?}: D's first audio from m{i} {from_join:?} after its join (bound {JOIN_FIRST_AUDIO_BOUND:?})"
+        );
+        // R4's bound, from the binding: one RTT plus one packet time. Not
+        // when D joins in the middle of the existing members' roll (both
+        // dial at once): the first binding D installs from a publisher is
+        // then the epoch being left, which D cannot open, and the new
+        // epoch's follows as the dial's leftover (printed, not asserted).
+        if let JoinOrder::Simultaneous = order {
+            continue;
+        }
+        let r4 = Duration::from_secs_f64((rtt + 20.0) / 1000.0);
+        assert!(
+            *from_binding <= r4,
+            "{order:?}: D's first audio from m{i} {from_binding:?} after the binding (R4 bound {r4:?})"
+        );
+    }
+}
+
+/// **R15: a joiner hears every publisher at once when the publishers dial
+/// first.** Each existing member's link request to D goes out before D's
+/// call (and its address) exists, and meets nobody. D's own dial is the
+/// news that its address is live: the waiting dial is ended and made
+/// again, not waited out for 5 s and a backoff. Red on v45.0.0's path
+/// (~6.2 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_joiner_hears_every_publisher_at_join_when_they_dial_first() {
+    let _call = one_call().await;
+    let got = join_in_order("r15-pub-first", JoinOrder::PublishersFirst).await;
+    assert_join_bounds(JoinOrder::PublishersFirst, &got);
+}
+
+/// **R15, the joiner dials first.** The existing members sit in a dial
+/// backoff when D joins: D's leg to each of them dials D back at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_joiner_hears_every_publisher_at_join_when_it_dials_first() {
+    let _call = one_call().await;
+    let got = join_in_order("r15-joiner-first", JoinOrder::JoinerFirst).await;
+    assert_join_bounds(JoinOrder::JoinerFirst, &got);
+}
+
+/// **R15, both dial at once.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_joiner_hears_every_publisher_at_join_when_both_dial_at_once() {
+    let _call = one_call().await;
+    let got = join_in_order("r15-simultaneous", JoinOrder::Simultaneous).await;
+    assert_join_bounds(JoinOrder::Simultaneous, &got);
+}

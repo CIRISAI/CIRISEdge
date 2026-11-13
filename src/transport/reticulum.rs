@@ -6097,8 +6097,40 @@ impl ReticulumTransport {
         destination_key_id: &str,
         address: &MemberAddress,
     ) -> Result<crate::transport::av_sink::AvLink, TransportError> {
-        self.open_av_link_claiming(destination_key_id, address, self.occurrence_key_id())
+        self.open_av_link_claiming(destination_key_id, address, self.occurrence_key_id(), None)
             .await
+    }
+
+    /// v45.1 (R15) — [`Self::open_av_link`], whose wait for the link to
+    /// establish ends early when `cancel` is notified (`notify_waiters`)
+    /// while it waits: the caller learnt the member's address went live
+    /// after this dial's link request went out (an inbound leg from it), so
+    /// that request may have met nobody and the wait cannot succeed.
+    /// `Ok(None)` when cancelled; the partial dial is undone and its link
+    /// closed, as on any failure after the dial registered its link.
+    ///
+    /// # Errors
+    /// As [`Self::open_av_link`].
+    pub async fn open_av_link_until(
+        &self,
+        destination_key_id: &str,
+        address: &MemberAddress,
+        cancel: &tokio::sync::Notify,
+    ) -> Result<Option<crate::transport::av_sink::AvLink>, TransportError> {
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        match self
+            .open_av_link_claiming(
+                destination_key_id,
+                address,
+                self.occurrence_key_id(),
+                Some((cancel, &cancelled)),
+            )
+            .await
+        {
+            Ok(link) => Ok(Some(link)),
+            Err(_) if cancelled.load(std::sync::atomic::Ordering::Acquire) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// CIRISEdge#805 test seam — [`Self::open_av_link`], with the transit
@@ -6112,7 +6144,7 @@ impl ReticulumTransport {
         address: &MemberAddress,
         claimed_initiator: &str,
     ) -> Result<crate::transport::av_sink::AvLink, TransportError> {
-        self.open_av_link_claiming(destination_key_id, address, claimed_initiator)
+        self.open_av_link_claiming(destination_key_id, address, claimed_initiator, None)
             .await
     }
 
@@ -6532,6 +6564,7 @@ impl ReticulumTransport {
         destination_key_id: &str,
         address: &MemberAddress,
         initiator_key_id: &str,
+        cancel: Option<(&tokio::sync::Notify, &std::sync::atomic::AtomicBool)>,
     ) -> Result<crate::transport::av_sink::AvLink, TransportError> {
         // CC 5.4.3 rc16 — a node in anonymous mode is confined to the row
         // plane: it opens no A/V leg (no call, no stream).
@@ -6596,6 +6629,7 @@ impl ReticulumTransport {
                         transport_ed25519,
                         LinkPlane::Av,
                         (&pair, initiator_key_id),
+                        cancel,
                         move |link_id| {
                             *dispatched_on_dial
                                 .lock()
@@ -13174,6 +13208,7 @@ impl DialCtx {
             transport_ed25519,
             LinkPlane::Scoped,
             (&pair, &self.own_key_id),
+            None,
             |_| {},
         )
         .await
@@ -13197,8 +13232,19 @@ impl DialCtx {
         transport_ed25519: &[u8; 32],
         plane: LinkPlane,
         keying: (&TransitKexPair, &str),
+        cancel: Option<(&tokio::sync::Notify, &std::sync::atomic::AtomicBool)>,
         before_establish: impl FnOnce(LinkId) + Send,
     ) -> Result<LinkId, TransportError> {
+        // v45.1 (R15) — registered as a waiter BEFORE the link request goes
+        // out: a notice from then on means the member's address went live
+        // after (or while) the request was sent, so it may have met nobody.
+        // A notice before this point is about a request not yet sent, which
+        // will find the address live, and is not seen.
+        let notified = cancel.map(|(n, _)| n.notified());
+        tokio::pin!(notified);
+        if let Some(n) = notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
         let signing_key = self.dial_signing_key(destination_key_id, &dest_hash, transport_ed25519);
         let (link, established) = self
             .node
@@ -13224,7 +13270,25 @@ impl DialCtx {
         // Explicit-hash destinations are never pathed (see the routability note
         // on `send_to_scoped_destination`), so this is always the
         // bootstrap-broadcast budget.
-        let outcome = with_timeout(NO_PATH_ESTABLISH_TIMEOUT, established).await;
+        let outcome = match (notified.as_mut().as_pin_mut(), cancel) {
+            (Some(n), Some((_, cancelled))) => {
+                // Biased: a link that established while the notice came is
+                // kept, never undone.
+                tokio::select! {
+                    biased;
+                    o = with_timeout(NO_PATH_ESTABLISH_TIMEOUT, established) => o,
+                    () = n => {
+                        cancelled.store(true, std::sync::atomic::Ordering::Release);
+                        return Err(TransportError::Io(format!(
+                            "A/V dial to {destination_key_id}: superseded while waiting to \
+                             establish — the member's address went live after the link \
+                             request (v45.1 R15)"
+                        )));
+                    }
+                }
+            }
+            _ => with_timeout(NO_PATH_ESTABLISH_TIMEOUT, established).await,
+        };
         if let Some(refused) =
             self.link_proof_refused(destination_key_id, &dest_hash, outcome.as_ref())
         {
