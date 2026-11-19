@@ -2,6 +2,61 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 45.1.7 — 2026-11-19
+
+**PATCH. Per-leg call telemetry for the call screen's "?" panel.** Pins unchanged: persist
+**v61.4.1** by tag (`ciris-persist==61.4.1`), CIRISVerify v22.2.0, leviculum v0.34.0+ciris.3. No
+migration, no wire change.
+
+### Added
+
+- **`call_legs`: one row per live call leg, as `ciris.edge.call.*` series.** A row is a member,
+  one stream and one media kind (`audio`, `video`, `share`), sent (this node's own stream on its
+  leg to the member) or received (the member's stream as it reaches this node). Every series
+  carries `ciris.room.id`, `ciris.call.id`, `ciris.call.member`, `ciris.call.stream_id` and
+  `ciris.media.kind`:
+  - `ciris.edge.call.path` (gauge, 1): `path` `direct` or `relayed`; `relay.key_id`, the member
+    relay that is the stream's ALM primary parent (empty when none; a transport forwarder is
+    `relayed` with an empty key); `transport`, the carrier (`datagram` or `channel`);
+    `punched`; `nat.local_type` and `nat.peer_type`, always `unknown` on 45.1.x (leviculum 0.34
+    has no NAT classification); `direction`.
+  - `ciris.edge.call.rtt` (ms, the leg link's srtt), `ciris.edge.call.bitrate` (bit/s,
+    `direction` send or recv, re-measured at most once a second).
+  - Receive rows only: `ciris.edge.call.frames_lost` (gaps in `frame_seq`),
+    `ciris.edge.call.frames_skipped` (chunks the reorder window gave up on),
+    `ciris.edge.call.jitter` (ms, RFC 3550 against the signed source timestamp) and
+    `ciris.edge.call.reorder_window` (the most chunks the window held in the last second).
+  - `ciris.edge.call.codec` (gauge, 1): `codec`, the binding's registered token for the class,
+    else the class's name. Never a peer-chosen string.
+  - In Rust, `EdgeMetricsBundle::call_legs` is `Vec<CallLegSeries>` (name, kind, UCUM unit,
+    attributes, value), ready for an OTLP data point. In Python, `metrics_snapshot()["call_legs"]`
+    is a list of `{"name", "kind", "unit", "attributes", "value"}`. The flat form (UniFFI)
+    carries the series count.
+- **Bounded:** rows are read from each live call's state when the bundle is read (a `Weak`
+  registry), so a leg's series are gone in the first snapshot after the leg or its call ends; at
+  most 64 rows (`CALL_LEG_ROWS_MAX`), with `call_legs_overflow` counting the rest. No address, IP
+  or port is ever an attribute.
+- **Off the hot path:** send bytes ride each leg's congestion entry, under the lock
+  `note_leg_outcomes` already holds; the receive side is kept in the reorder loop's own maps and
+  published once a second (the loop wakes to publish).
+
+### Privacy
+
+- `call_legs` is the third field that names peers, after `peer_reachability_ratio` and
+  `recent_withholds`, by decision: `LabelValues::CallLeg`, operator-only, live-only and capped.
+  The catalogue test pins it to that one field. `docs/TELEMETRY_CATALOGUE.md` says why.
+
+### Witnessed
+
+- The roster-relay call (`alm_mesh_stage2`): C's receive row for B's stream is `relayed` with
+  A as `relay.key_id`, and every instrument is present with the common attributes; A's row for B
+  is `direct`, unpunched; B's send row to A has a rate; every series is gone after the calls drop.
+- E4 (`av_call_nat_805`): A's send and receive rows to B read `direct`, `punched`, `datagram`;
+  both nodes' series are gone after leave.
+- Unit: the 64-row cap and its overflow count, a dropped call reporting nothing, every row
+  rendering every instrument; no attribute value parses as an IP or socket address (checked on
+  every witnessed series).
+
 ## 45.1.6 — 2026-11-18
 
 **PATCH. A call starts on every agent install, and a wrap a member refused before their roster

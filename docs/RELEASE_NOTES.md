@@ -1,5 +1,23 @@
 # CIRISEdge Release Notes
 
+# v45.1.7 — per-leg call telemetry
+
+**2026-11-19.** **PATCH.** Pins unchanged: persist v61.4.1 by tag (`ciris-persist==61.4.1`),
+CIRISVerify v22.2.0, leviculum v0.34.0+ciris.3. No wire change. Detail in CHANGELOG.md.
+
+- **`call_legs`: what each live call leg is doing, for the call screen's "?" panel.** One row
+  per member, stream and media kind, as `ciris.edge.call.*` series: path (`direct` or
+  `relayed`, the relay's key id, carrier, punched, NAT types `unknown` on 45.1.x), rtt,
+  bitrate send and receive, frames lost, chunks skipped, jitter, reorder depth and codec. Each
+  carries the room, call, member, stream and media kind. The host serves them as OTLP.
+- **Bounded:** live legs only (gone in the next snapshot after a leg or call ends), at most 64
+  rows (`call_legs_overflow` counts the rest), operator-only, no addresses. Nothing new runs per
+  chunk.
+- **Privacy:** the third field that names peers, by decision; `docs/TELEMETRY_CATALOGUE.md` says
+  why and how it is bounded.
+- **Witnessed:** a relayed leg names its relay, a punched leg reads punched, and every series
+  is gone after leave.
+
 # v45.1.6 — a call starts on every agent install, and a refused wrap is carried again
 
 **2026-11-18.** **PATCH.** Pins unchanged: persist v61.4.1 by tag (`ciris-persist==61.4.1`),
