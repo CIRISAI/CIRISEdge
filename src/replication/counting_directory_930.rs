@@ -762,21 +762,6 @@ impl FederationDirectory for CountingDirectory {
             )
             .await
     }
-    async fn adopt_genesis_reanchor(
-        &self,
-        record: SignedKeyRecord,
-        bundle: &genesis::GenesisBundle,
-    ) -> Result<(), Error> {
-        self.hit("adopt_genesis_reanchor");
-        self.inner.adopt_genesis_reanchor(record, bundle).await
-    }
-    async fn adopt_scrub_upgrade(
-        &self,
-        _record: SignedKeyRecord,
-    ) -> Result<register::AdoptScrubOutcome, Error> {
-        self.hit("adopt_scrub_upgrade");
-        self.inner.adopt_scrub_upgrade(_record).await
-    }
     async fn apply_replicated_attestation(
         &self,
         attestation: SignedAttestation,
@@ -1142,8 +1127,7 @@ impl FederationDirectory for CountingDirectory {
     async fn put_wholeness_witness(
         &self,
         witness: &ciris_verify_core::substrate::WholenessWitness,
-        sig_ed25519_b64: &str,
-        sig_ml_dsa_65_b64: Option<&str>,
+        signature: &ciris_persist::verify::sig19::Sig19,
         pqc_key_id: &str,
         ed25519_pubkey_b64: &str,
         ml_dsa_65_pubkey_b64: Option<&str>,
@@ -1153,8 +1137,7 @@ impl FederationDirectory for CountingDirectory {
         self.inner
             .put_wholeness_witness(
                 witness,
-                sig_ed25519_b64,
-                sig_ml_dsa_65_b64,
+                signature,
                 pqc_key_id,
                 ed25519_pubkey_b64,
                 ml_dsa_65_pubkey_b64,
@@ -1512,27 +1495,6 @@ impl FederationDirectory for CountingDirectory {
     fn as_dyn_directory(&self) -> &dyn FederationDirectory {
         self
     }
-    async fn attach_attestation_pqc_signature(
-        &self,
-        attestation_id: &str,
-        scrub_signature_pqc: &str,
-    ) -> Result<(), Error> {
-        self.hit("attach_attestation_pqc_signature");
-        self.inner
-            .attach_attestation_pqc_signature(attestation_id, scrub_signature_pqc)
-            .await
-    }
-    async fn attach_key_pqc_signature(
-        &self,
-        key_id: &str,
-        pubkey_ml_dsa_65_base64: &str,
-        scrub_signature_pqc: &str,
-    ) -> Result<(), Error> {
-        self.hit("attach_key_pqc_signature");
-        self.inner
-            .attach_key_pqc_signature(key_id, pubkey_ml_dsa_65_base64, scrub_signature_pqc)
-            .await
-    }
     async fn attestation_insert_local(
         &self,
         input: ciris_persist::federation::types::LocalAttestationInput,
@@ -1866,17 +1828,6 @@ impl FederationDirectory for CountingDirectory {
         self.inner
             .list_held_fountain_content(publisher_key_id)
             .await
-    }
-    async fn list_hybrid_pending_attestations(
-        &self,
-        limit: i64,
-    ) -> Result<Vec<HybridPendingRow>, Error> {
-        self.hit("list_hybrid_pending_attestations");
-        self.inner.list_hybrid_pending_attestations(limit).await
-    }
-    async fn list_hybrid_pending_keys(&self, limit: i64) -> Result<Vec<HybridPendingRow>, Error> {
-        self.hit("list_hybrid_pending_keys");
-        self.inner.list_hybrid_pending_keys(limit).await
     }
     async fn list_identity_occurrence_history_by_occurrence(
         &self,

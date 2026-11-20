@@ -1258,7 +1258,7 @@ mod tests {
         );
         let id = engine.local_derived_key_id().await.expect("derived id");
         engine
-            .register_self_federation_key("node", &id, None, serde_json::json!({}), Vec::new())
+            .register_self_federation_key("node", None, None)
             .await
             .expect("register self");
         twin.node_key_id()

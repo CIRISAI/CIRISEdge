@@ -16115,13 +16115,7 @@ pub(crate) mod tests {
             .await
             .expect("throwaway engine");
         let key_id = engine
-            .register_self_federation_key(
-                identity_type_,
-                alias,
-                None,
-                serde_json::json!({}),
-                Vec::new(),
-            )
+            .register_self_federation_key(identity_type_, None, None)
             .await
             .expect("mint a self-signed, subject-bound key record");
         ciris_persist::federation::FederationDirectory::lookup_public_key(

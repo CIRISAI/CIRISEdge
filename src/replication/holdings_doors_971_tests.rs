@@ -174,24 +174,6 @@ async fn pqc_pending_binding(dir: &SqliteBackend, owner: &str, node: &str) -> (S
     (id, pqc)
 }
 
-/// **Door: PQC completion** (`store_pqc_completion`, persist sqlite.rs:15008).
-/// The row is held and keyed BEFORE the bridge boots (the warm-up's walk keys
-/// it), so the completion replaces its hash in the set at once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn door_pqc_completion_971() {
-    let dir = store_with(&["door-pqc-o"], identity_type::USER).await;
-    ts::register_hybrid_key_as(&*dir, "door-pqc-n", "door-pqc-n", identity_type::NODE).await;
-    let (id, pqc) = pqc_pending_binding(&dir, "door-pqc-o", "door-pqc-n").await;
-    let bridge = warmed(&dir, "door-pqc-n", None).await;
-    let before = index_drain(&*dir, "Attestation").await;
-    dir.attach_attestation_pqc_signature(&id, &pqc)
-        .await
-        .expect("attach the PQC half");
-    let after = index_drain(&*dir, "Attestation").await;
-    assert_ne!(before, after, "the completion re-indexed the row");
-    assert_index_equal(&bridge, &*dir, &[], "pqc completion").await;
-}
-
 /// **Door: re-seal** (`store_planned_reseal`, persist sqlite.rs:15562). The
 /// federation-tier row re-signed with its identity unchanged (persist's
 /// `restamped` recipe, reseal_race_invariants.rs:46), held and keyed before
@@ -584,8 +566,6 @@ const OPS: usize = 200;
 struct World {
     /// Owner-binding rows held at B: (row id, owner test key).
     bindings: Vec<(String, String)>,
-    /// Bindings held with their PQC half pending: (row id, signature).
-    pqc_pending: Vec<(String, String)>,
     /// Test keys registered at B.
     keys: Vec<String>,
     /// Hashes that left the index since the last audit (a remove's).
@@ -731,7 +711,11 @@ async fn the_set_tracks_the_index_through_every_door_971() {
         let mut rng = 0x5eed_0000_u64 + seed;
         assert_tracks(&on, &off, &*b_dir, &w.removed, &format!("seed {seed} boot")).await;
         for step in 0..OPS {
-            let op = splitmix(&mut rng) % 13;
+            // Op 6 was the PQC completion, a door v62 removes (earlier-form
+            // hybrid rows are gone; edition-2 rows are composite at the door).
+            // Its number is skipped so the other ops keep their share.
+            let op = splitmix(&mut rng) % 12;
+            let op = if op >= 6 { op + 1 } else { op };
             let pick = usize::try_from(splitmix(&mut rng)).unwrap_or(0);
             let label = format!("seed {seed} step {step} op {op}");
             match op {
@@ -741,19 +725,13 @@ async fn the_set_tracks_the_index_through_every_door_971() {
                     ts::register_hybrid_key_as(&*b_dir, &k, &k, identity_type::NODE).await;
                     w.keys.push(k);
                 }
-                // An owner binding through `put_attestation`, PQC-pending half the time.
+                // An owner binding through `put_attestation`.
                 1 => {
                     let node = w.fresh(seed, "node");
                     ts::register_hybrid_key_as(&*b_dir, &node, &node, identity_type::NODE).await;
                     w.keys.push(node.clone());
                     let id = uuid::Uuid::new_v4().to_string();
-                    let mut row = ts::owner_binding_attestation(&id, &owner, &node);
-                    if pick % 2 == 0 {
-                        if let Some(pqc) = row.scrub_signature_pqc.clone() {
-                            row.pqc_completed_at = None;
-                            w.pqc_pending.push((id.clone(), pqc));
-                        }
-                    }
+                    let row = ts::owner_binding_attestation(&id, &owner, &node);
                     b_dir
                         .put_attestation(SignedAttestation { attestation: row })
                         .await
@@ -858,24 +836,9 @@ async fn the_set_tracks_the_index_through_every_door_971() {
                         .await
                         .unwrap_or_else(|e| panic!("{label}: holder claim: {e:?}"));
                 }
-                // A PQC completion.
-                6 => {
-                    if !w.pqc_pending.is_empty() {
-                        let (id, pqc) = w.pqc_pending.swap_remove(pick % w.pqc_pending.len());
-                        b_dir
-                            .attach_attestation_pqc_signature(&id, &pqc)
-                            .await
-                            .unwrap_or_else(|e| panic!("{label}: pqc completion: {e}"));
-                    }
-                }
-                // A re-seal of a held, PQC-complete binding.
+                // A re-seal of a held binding.
                 7 => {
-                    let complete: Vec<&(String, String)> = w
-                        .bindings
-                        .iter()
-                        .filter(|(id, _)| !w.pqc_pending.iter().any(|(p, _)| p == id))
-                        .collect();
-                    if let Some((id, attester)) = complete.get(pick % complete.len().max(1)) {
+                    if let Some((id, attester)) = w.bindings.get(pick % w.bindings.len().max(1)) {
                         if let Some(stored) = b_dir.get_attestation(id).await.expect("read") {
                             let mut r = stored.clone();
                             r.attestation_envelope["restamped"] = serde_json::json!(step);
@@ -941,7 +904,6 @@ async fn the_set_tracks_the_index_through_every_door_971() {
                 10 | 11 => {
                     if !w.bindings.is_empty() {
                         let (id, _) = w.bindings.swap_remove(pick % w.bindings.len());
-                        w.pqc_pending.retain(|(p, _)| *p != id);
                         let before = index_drain(&*b_dir, "Attestation").await;
                         if op == 10 {
                             b_dir

@@ -484,10 +484,16 @@ where
         .map_err(|e| format!("lookup {me}: {e}"))?
         .is_none()
     {
-        engine
-            .register_self_federation_key("node", &me, None, serde_json::json!({}), Vec::new())
+        // v62: the record's identity is its key; there is no caller id.
+        let registered = engine
+            .register_self_federation_key("node", None, None)
             .await
             .map_err(|e| format!("register {me} as this node's federation key: {e}"))?;
+        if registered != me {
+            return Err(format!(
+                "persist registered {registered}, not this engine's derived key {me}"
+            ));
+        }
     }
 
     let kem = backend
@@ -579,12 +585,25 @@ where
     };
 
     if let Some(valid_until) = publish {
-        engine
-            .publish_self_occurrence(identity_key_id, device_class, valid_until)
+        // v62 (CC 3.3.6): the bind needs the AUTHOR's voice too. Edge holds
+        // no member signer yet (the v62 member-key swap brings it), so an
+        // author other than this node comes back as a draft, not a row.
+        // TODO(v62 major): hand `author_draft` to the member's signer.
+        let bind = engine
+            .publish_self_occurrence(identity_key_id, device_class, valid_until, None)
             .await
             .map_err(|e| {
                 format!("publish this node's content-only occurrence {me} (CIRISPersist#851): {e}")
             })?;
+        if !bind.landed {
+            tracing::warn!(
+                identity = identity_key_id,
+                occurrence = %me,
+                row_id = %bind.row_id,
+                author_draft = bind.author_draft.is_some(),
+                "occurrence bind waits for the author's voice"
+            );
+        }
     }
     match &outcome {
         Provisioned::Created => tracing::info!(
@@ -762,7 +781,7 @@ mod tests {
         let expiry = chrono::DateTime::from_timestamp(expiry.timestamp(), 0).expect("ts");
         node.store
             .engine()
-            .publish_self_occurrence(&alice.key_id, device_class::SERVER, Some(expiry))
+            .publish_self_occurrence(&alice.key_id, device_class::SERVER, Some(expiry), None)
             .await
             .expect("an operator sets an expiry");
         let (_, outcome) = provision_engine_occurrence(
