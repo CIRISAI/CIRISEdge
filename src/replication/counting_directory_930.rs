@@ -1091,13 +1091,6 @@ impl FederationDirectory for CountingDirectory {
             .put_identity_occurrence_revocation_local(revocation)
             .await
     }
-    async fn put_lineage_head_cosign(
-        &self,
-        cosign: lineage_witness::LineageHeadCosign,
-    ) -> Result<lineage_witness::LineageCosignOutcome, Error> {
-        self.hit("put_lineage_head_cosign");
-        self.inner.put_lineage_head_cosign(cosign).await
-    }
     async fn put_touch_claim(
         &self,
         claim: &types::SignedTouchClaim,
@@ -2194,13 +2187,6 @@ impl FederationDirectory for CountingDirectory {
     ) -> Result<register::ReplicatedKeyOutcome, Error> {
         self.hit("store_invalid_replaced_key_record");
         self.inner.store_invalid_replaced_key_record(record).await
-    }
-    async fn store_lineage_head_cosign(
-        &self,
-        cosign: &lineage_witness::LineageHeadCosign,
-    ) -> Result<bool, Error> {
-        self.hit("store_lineage_head_cosign");
-        self.inner.store_lineage_head_cosign(cosign).await
     }
     async fn store_rebound_key_record(
         &self,

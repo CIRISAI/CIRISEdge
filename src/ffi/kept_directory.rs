@@ -1389,12 +1389,6 @@ impl FederationDirectory for KeptDirectory {
             .put_identity_occurrence_revocation_local(revocation)
             .await
     }
-    async fn put_lineage_head_cosign(
-        &self,
-        cosign: lineage_witness::LineageHeadCosign,
-    ) -> Result<lineage_witness::LineageCosignOutcome, Error> {
-        self.inner.put_lineage_head_cosign(cosign).await
-    }
     async fn put_location_proof(&self, proof: SignedLocationProof) -> Result<(), Error> {
         self.inner.put_location_proof(proof).await
     }
@@ -1676,12 +1670,6 @@ impl FederationDirectory for KeptDirectory {
         record: SignedKeyRecord,
     ) -> Result<register::ReplicatedKeyOutcome, Error> {
         self.inner.store_invalid_replaced_key_record(record).await
-    }
-    async fn store_lineage_head_cosign(
-        &self,
-        cosign: &lineage_witness::LineageHeadCosign,
-    ) -> Result<bool, Error> {
-        self.inner.store_lineage_head_cosign(cosign).await
     }
     async fn store_rebound_key_record(
         &self,
