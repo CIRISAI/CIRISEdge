@@ -158,22 +158,6 @@ async fn door_holder_claim_971() {
     assert_index_equal(&bridge, &*dir, &[], "holder claim: second holder").await;
 }
 
-/// An owner binding signed with persist test keys, its PQC half not yet
-/// attached; returns the row id and the PQC signature to attach.
-async fn pqc_pending_binding(dir: &SqliteBackend, owner: &str, node: &str) -> (String, String) {
-    let id = uuid::Uuid::new_v4().to_string();
-    let mut row = ts::owner_binding_attestation(&id, owner, node);
-    let pqc = row
-        .scrub_signature_pqc
-        .clone()
-        .expect("the fixture row is hybrid-signed");
-    row.pqc_completed_at = None;
-    dir.put_attestation(SignedAttestation { attestation: row })
-        .await
-        .expect("admit the binding, PQC pending");
-    (id, pqc)
-}
-
 /// **Door: re-seal** (`store_planned_reseal`, persist sqlite.rs:15562). The
 /// federation-tier row re-signed with its identity unchanged (persist's
 /// `restamped` recipe, reseal_race_invariants.rs:46), held and keyed before
@@ -347,144 +331,14 @@ async fn removes_converge_at_the_audit_971() {
     assert_index_equal(&bridge, &*dir, &[], "removes, after the audit").await;
 }
 
-/// **The retired-carrier class (condition 2).** A held row whose type is a
-/// retired carrier (`holds_bytes:*`) is in the index and never on the serve
-/// cursor. A PQC completion of it is not refused by type, re-stamps it and
-/// re-indexes it under a new hash, which no feed sees: the set keeps the old
-/// hash and lacks the new one until the audit (at most
-/// [`super::holdings_index::DEFAULT_AUDIT_EVERY`]). The missing direction is
-/// waste, and the seat shows it: a peer's offer of the new hash is wanted,
-/// its apply is a `Duplicate`, and `duplicate_unheld` moves. The audit then
-/// repairs both hashes (`drift_missing` 1, `drift_extra` 1).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retired_carrier_row_rewritten_is_repaired_by_the_audit_971() {
-    let dir = store_with(&["door-ret-o"], identity_type::USER).await;
-    ts::register_hybrid_key_as(&*dir, "door-ret-n", "door-ret-n", identity_type::NODE).await;
-    let (id, pqc) = pqc_pending_binding(&dir, "door-ret-o", "door-ret-n").await;
-    dir.test_seam_set_attestation_type(&id, "holds_bytes:v1", None)
-        .await
-        .expect("retire the row's type");
-    let metrics = obs::EdgeMetrics::new();
-    let bridge = warmed(&dir, "door-ret-n", Some(metrics.clone())).await;
-    let before = index_drain(&*dir, "Attestation").await;
-
-    dir.attach_attestation_pqc_signature(&id, &pqc)
-        .await
-        .expect("the completion is not refused by type");
-    let after = index_drain(&*dir, "Attestation").await;
-    let new: Vec<[u8; 32]> = after.difference(&before).copied().collect();
-    assert_eq!(new.len(), 1, "one new hash for the rewritten row");
-
-    // Between audits the new hash is wanted: the missing direction.
-    let offered = vec![EnvelopeRef {
-        envelope_hash: new[0],
-        seq: 0,
-    }];
-    assert_eq!(
-        bridge
-            .holdings_want(EnvelopeKind::Attestation, &offered)
-            .await,
-        vec![new[0]],
-        "the set lacks the rewritten hash until the audit"
-    );
-    // The peer's delivery of those bytes is a Duplicate the seat counts. (If
-    // persist refuses a retired type at the apply door before its dedup, the
-    // seat's signal is that refusal instead; the first run says which, and
-    // this assertion follows it.)
-    let row = dir.get_attestation(&id).await.expect("read").expect("held");
-    let bytes = serde_json::to_vec(&row).expect("encode");
-    let _ = bridge
-        .apply_envelope_bytes(EnvelopeKind::Attestation, &bytes, Some("door-ret-peer"))
-        .await;
-    assert_eq!(
-        counter(&metrics, obs::HOLDINGS_DUPLICATE_UNHELD[0]),
-        1,
-        "duplicate_unheld shows the hole on the seat"
-    );
-
-    bridge.holdings_audit_due_now();
-    let _ = bridge.holdings_want(EnvelopeKind::Attestation, &[]).await;
-    assert_eq!(counter(&metrics, obs::HOLDINGS_DRIFT_MISSING[0]), 1);
-    assert_eq!(counter(&metrics, obs::HOLDINGS_DRIFT_EXTRA[0]), 1);
-    assert_index_equal(&bridge, &*dir, &[], "retired class, after the audit").await;
-}
-
-/// Seat load 2026-11-13 (P2) — **a `Duplicate` of a ref the set lacks is
-/// not wanted again.** The same rewritten row as the retired-carrier case: a
-/// peer offers the new hash, the seat wants it, persist answers `Duplicate`.
-/// Before P2 nothing stopped the next round wanting it again (a `Duplicate`
-/// clears the refusal backoff), so the row crossed the wire once a round
-/// until the audit. After the apply the ref is remembered as held; an audit
-/// that finds a held hash gone forgets it.
-///
-/// Mutation that turns it red: drop the `held_equivalent.note` calls in
-/// `holdings_write_through`'s `Duplicate` arm.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_duplicate_of_an_unheld_ref_is_not_wanted_again_seat_load() {
-    let dir = store_with(&["dup-p2-o"], identity_type::USER).await;
-    ts::register_hybrid_key_as(&*dir, "dup-p2-n", "dup-p2-n", identity_type::NODE).await;
-    let (id, pqc) = pqc_pending_binding(&dir, "dup-p2-o", "dup-p2-n").await;
-    dir.test_seam_set_attestation_type(&id, "holds_bytes:v1", None)
-        .await
-        .expect("retire the row's type");
-    let metrics = obs::EdgeMetrics::new();
-    let bridge = warmed(&dir, "dup-p2-n", Some(metrics.clone())).await;
-    let before = index_drain(&*dir, "Attestation").await;
-    dir.attach_attestation_pqc_signature(&id, &pqc)
-        .await
-        .expect("the completion is not refused by type");
-    let after = index_drain(&*dir, "Attestation").await;
-    let new: Vec<[u8; 32]> = after.difference(&before).copied().collect();
-    assert_eq!(new.len(), 1, "one new hash for the rewritten row");
-    let offered = vec![EnvelopeRef {
-        envelope_hash: new[0],
-        seq: 0,
-    }];
-    assert_eq!(
-        bridge
-            .holdings_want(EnvelopeKind::Attestation, &offered)
-            .await,
-        vec![new[0]],
-        "wanted once: the set lacks the rewritten hash"
-    );
-    let row = dir.get_attestation(&id).await.expect("read").expect("held");
-    let bytes = serde_json::to_vec(&row).expect("encode");
-    let outcome = bridge
-        .apply_envelope_bytes(EnvelopeKind::Attestation, &bytes, Some("dup-p2-peer"))
-        .await;
-    assert!(
-        matches!(outcome, crate::replication::ApplyOutcome::Duplicate),
-        "persist settles it as held: {outcome:?}"
-    );
-    assert!(
-        bridge
-            .holdings_want(EnvelopeKind::Attestation, &offered)
-            .await
-            .is_empty(),
-        "after the Duplicate the ref is held, so the next round does not want it"
-    );
-    assert!(bridge.held_equivalent_refs() >= 1);
-
-    // The audit repairs the index (the old hash is gone: drift_extra 1) and
-    // forgets every remembered ref; the new hash is in the index now, so it
-    // is still not wanted.
-    bridge.holdings_audit_due_now();
-    let _ = bridge.holdings_want(EnvelopeKind::Attestation, &[]).await;
-    assert_eq!(counter(&metrics, obs::HOLDINGS_DRIFT_EXTRA[0]), 1);
-    assert_eq!(
-        bridge.held_equivalent_refs(),
-        0,
-        "an audit with extra forgets them"
-    );
-    assert!(counter(&metrics, obs::HELD_EQUIVALENT_FORGOTTEN) >= 1);
-    assert!(
-        bridge
-            .holdings_want(EnvelopeKind::Attestation, &offered)
-            .await
-            .is_empty(),
-        "held by the index now"
-    );
-}
+// v62 retired two witnesses here (persist's reading at v62-int3 fc76bff6,
+// sqlite and pg): the retired-carrier audit repair, and the P2 "a Duplicate
+// of an unheld ref is not wanted again". Both needed a held row whose index
+// hash changes with no cursor event, and only the PQC-completion door did
+// that. v62 removes it. Every remaining rewrite (enter_mesh,
+// store_planned_reseal) re-stamps admitted_at, and the store is rebuilt at
+// upgrade, so the off-cursor drift class is closed by construction. The
+// held-equivalent memory keeps its witness in cosign_1252_tests.
 
 /// Seat load 2026-11-13 (P3) — **a peer re-pushing a held row costs no
 /// persist call.** The seat holds the binding; a peer pushes its exact bytes

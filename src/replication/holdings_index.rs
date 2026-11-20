@@ -83,14 +83,11 @@
 //! refuses those types at every door that WRITES a row (`registry.rs`,
 //! "refuses at EVERY door"), so after boot no door can add one; the boot drain
 //! seeds the ones the index already holds, and the cursor never names them.
-//! Two doors can REWRITE one, because neither checks the row type: a PQC
-//! completion (`attach_attestation_pqc_signature` → `store_pqc_completion`)
-//! and a re-seal (`store_planned_reseal`). Each re-stamps the row and
-//! re-indexes it under a new hash the cursor filters out, so the set keeps the
-//! old hash and lacks the new one until the next audit (at most
-//! [`DEFAULT_AUDIT_EVERY`]): a `Duplicate` once if a peer offers the new hash
-//! (counted `duplicate_unheld`), then two hashes of drift the audit repairs.
-//! Witness: `a_retired_carrier_row_rewritten_is_repaired_by_the_audit_971`.
+//! Before v62, two doors could REWRITE one off the cursor (the PQC
+//! completion and a re-seal), leaving two hashes of drift for the audit. v62
+//! closes the class by construction: the store is rebuilt at upgrade, so no
+//! retired-type row is held, and the PQC-completion door is gone (persist's
+//! reading at v62-int3, sqlite and pg). The audit stays as the backstop.
 //! For every other row the predicate is equal. `holdings_index_971_tests` witnesses the
 //! equality by a differential run (index vs drain, at every step of a random
 //! sequence over every door edge can drive).
@@ -117,7 +114,6 @@
 //! | `enter_mesh` (7590) | a promotion | cursor (re-stamped) | `door_promotion_971` |
 //! | `index_holder_claim` (2834) from `store_planned_blob`, `store_holding_claim` | `put_blob_signing`, `put_holding_claim` | cursor | `door_holder_claim_971` |
 //! | `index_holder_claim` (2834) from `store_planned_announcement` | none: reachable only from persist's own tests | cursor | none possible from edge |
-//! | `store_pqc_completion` (15008) | `attach_attestation_pqc_signature` | cursor (re-stamped) | `door_pqc_completion_971`; retired class above |
 //! | `store_planned_reseal` (15562) | `reseal_attestation_v31` | cursor (re-stamped) | `door_reseal_971` |
 //! | `link_group_plane_row` → `index_plane_row` (23199) | `put_family`, `put_community`, `supersede_group_row` | cursor | `door_group_plane_link_971` |
 //! | `store_planned_consent_role` → `index_stored_key_row` (26501) | `set_consent_role` | none needed: the key row's bytes omit the role, the hash is unchanged | `door_consent_role_971` |
