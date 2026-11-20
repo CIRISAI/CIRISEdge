@@ -725,7 +725,7 @@ async fn a_100_mib_self_file_streams_on_the_owners_other_device_by_chunk_and_by_
         | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+        other => {
             panic!("the self file must cross: {other:?}")
         }
     };

@@ -113,8 +113,7 @@ async fn door_promotion_971() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn door_holder_claim_971() {
     use ciris_persist::federation::blobs::{BlobBody, BlobStorage as _};
-    use ciris_persist::federation::holding_claim::{sign_holding_claim, ClaimScope};
-    use ciris_persist::federation::types::cohort_scope::CryptoTier;
+    use ciris_persist::federation::holding_claim::emit_holding_claim;
     use sha2::Digest as _;
     let dir = store_with(&["door-hold-h", "door-hold-p"], identity_type::NODE).await;
     let h = ts::local_signer("door-hold-h");
@@ -140,21 +139,12 @@ async fn door_holder_claim_971() {
     .expect("the commons store-and-claim");
     assert_index_equal(&bridge, &*dir, &[], "holder claim: first holder").await;
 
-    let scope = ClaimScope::of_content(CryptoTier::Plaintext, cohort_scope::FEDERATION, None)
-        .expect("scope");
-    let claim = sign_holding_claim(
-        &p,
-        &sha,
-        uuid::Uuid::new_v4(),
-        chrono::Utc::now(),
-        u64::try_from(body.len()).expect("fits"),
-        &scope,
-    )
-    .await
-    .expect("sign the claim");
-    dir.put_holding_claim(&sha, claim, &scope)
+    // v62 (T2-fix10/11, CC 6.1.3): a claim is the holder's one composite
+    // `custody` statement, through the statement door.
+    let outcome = emit_holding_claim(&*dir, &p, &sha, chrono::Utc::now())
         .await
         .expect("the second holder's claim");
+    assert!(outcome.emitted(), "the second holder claims: {outcome:?}");
     assert_index_equal(&bridge, &*dir, &[], "holder claim: second holder").await;
 }
 

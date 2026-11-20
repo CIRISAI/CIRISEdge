@@ -2572,7 +2572,7 @@ async fn a_self_rows_pull_asks_the_authors_nodes_and_never_the_claim_index() {
         | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        awaiting @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+        awaiting => {
             panic!(
                 "the file did not cross into the self room — a node's own self row is its \
                  own producer, so ProducerAuthority must place it without an actor: {awaiting:?}"
@@ -3397,7 +3397,7 @@ async fn a_sealed_self_chunk_dag_pulled_by_the_owners_other_device_reads_back_wh
         | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+        other => {
             panic!("the self file must cross: {other:?}")
         }
     };
@@ -4625,7 +4625,7 @@ async fn a_file_is_authored_by_its_person_and_withdrawn_from_their_other_device(
         | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+        other => {
             panic!("crossed: {other:?}")
         }
     };
@@ -4769,7 +4769,7 @@ async fn a_file_is_authored_by_its_person_and_withdrawn_from_their_other_device(
         | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+        other => {
             panic!("crossed: {other:?}")
         }
     };
@@ -4886,7 +4886,7 @@ async fn an_owners_withdraw_of_a_node_authored_file_lists_as_withdrawn() {
             | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
                 attestation_id.clone()
             }
-            other @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+            other => {
                 panic!("crossed: {other:?}")
             }
         };
@@ -6370,7 +6370,7 @@ async fn a_community_chunk_dag_is_pulled_holder_to_holder_under_the_rooms_dek() 
         | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+        other => {
             panic!("the community file must cross: {other:?}")
         }
     };
@@ -7061,7 +7061,7 @@ async fn a_room_chunk_bound_to_the_community_epoch_is_refused_at_adopt_and_remed
         | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+        other => {
             panic!("the room file must cross: {other:?}")
         }
     };
@@ -7356,7 +7356,7 @@ async fn a_pull_under_disk_pressure_books_its_store_refusal_by_name() {
         | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+        other => {
             panic!("the room file must cross: {other:?}")
         }
     };

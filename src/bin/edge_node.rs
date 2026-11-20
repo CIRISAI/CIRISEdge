@@ -3457,7 +3457,9 @@ async fn share_in_room(
     .await?;
     match crossing.shared {
         Shared::Placed { .. } | Shared::AlreadyThere { .. } => Ok(crossing.shared),
-        Shared::AwaitingActor { .. } => Err(format!("{:?}", crossing.shared)),
+        Shared::AwaitingActor { .. } | Shared::AwaitingVoices { .. } => {
+            Err(format!("{:?}", crossing.shared))
+        }
     }
 }
 

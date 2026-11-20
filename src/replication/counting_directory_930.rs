@@ -864,10 +864,6 @@ impl FederationDirectory for CountingDirectory {
         self.hit("cosign_receipt");
         self.inner.cosign_receipt(quorum_key).await
     }
-    async fn delete_legacy_goal(&self, goal_id: &str) -> Result<(), Error> {
-        self.hit("delete_legacy_goal");
-        self.inner.delete_legacy_goal(goal_id).await
-    }
     async fn drop_cosign_rows(&self, quorum_key: &str) -> Result<u64, Error> {
         self.hit("drop_cosign_rows");
         self.inner.drop_cosign_rows(quorum_key).await
@@ -915,10 +911,6 @@ impl FederationDirectory for CountingDirectory {
     async fn last_witness_epoch_for_peer(&self, peer_id: &str) -> Result<Option<u64>, Error> {
         self.hit("last_witness_epoch_for_peer");
         self.inner.last_witness_epoch_for_peer(peer_id).await
-    }
-    async fn legacy_goals(&self) -> Result<Vec<LegacyGoal>, Error> {
-        self.hit("legacy_goals");
-        self.inner.legacy_goals().await
     }
     async fn list_cosign_aliases(&self, quorum_key: &str) -> Result<Vec<(String, String)>, Error> {
         self.hit("list_cosign_aliases");
@@ -995,17 +987,6 @@ impl FederationDirectory for CountingDirectory {
     ) -> Result<Option<steward_purge::PurgeExecution>, Error> {
         self.hit("purge_execution");
         self.inner.purge_execution(notice_id).await
-    }
-    async fn purge_genesis_delegation_row_v31(
-        &self,
-        attestation_id: &str,
-        expected_persist_row_hash: &str,
-        authority: &genesis::bundle::GenesisPurgeAuthority<'_>,
-    ) -> Result<bool, Error> {
-        self.hit("purge_genesis_delegation_row_v31");
-        self.inner
-            .purge_genesis_delegation_row_v31(attestation_id, expected_persist_row_hash, authority)
-            .await
     }
     async fn purge_mark_finalized(
         &self,
@@ -2095,33 +2076,6 @@ impl FederationDirectory for CountingDirectory {
     async fn project_key_grant_row(&self, row: &Attestation) -> Result<(), Error> {
         self.hit("project_key_grant_row");
         self.inner.project_key_grant_row(row).await
-    }
-    async fn put_accord_decision(
-        &self,
-        decision: ciris_verify_core::accord_live_quorum::AccordDecision,
-    ) -> Result<(), Error> {
-        self.hit("put_accord_decision");
-        self.inner.put_accord_decision(decision).await
-    }
-    async fn put_accord_participation(
-        &self,
-        participation: ciris_verify_core::accord_live_quorum::AccordParticipation,
-        standing_roster: &[ciris_verify_core::threshold::ThresholdMember],
-    ) -> Result<(), Error> {
-        self.hit("put_accord_participation");
-        self.inner
-            .put_accord_participation(participation, standing_roster)
-            .await
-    }
-    async fn put_accord_proposal(
-        &self,
-        proposal: ciris_verify_core::accord_live_quorum::AccordProposal,
-        authority_signature: Option<serde_json::Value>,
-    ) -> Result<(), Error> {
-        self.hit("put_accord_proposal");
-        self.inner
-            .put_accord_proposal(proposal, authority_signature)
-            .await
     }
     async fn put_attestation_with_origin(
         &self,

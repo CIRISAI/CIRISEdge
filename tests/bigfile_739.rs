@@ -904,7 +904,7 @@ async fn publish_on(a: &Node, owner: &Ident, total: u64) -> Published {
         | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+        other => {
             panic!("the self file must cross: {other:?}")
         }
     };

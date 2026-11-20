@@ -559,7 +559,7 @@ async fn publish_len(author: &Node, room: &ScopeRoom, seed: u32, len: usize) -> 
         Shared::Placed { attestation_id } | Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ Shared::AwaitingActor { .. } => panic!("the file must cross: {other:?}"),
+        other => panic!("the file must cross: {other:?}"),
     };
     let row = author
         .dir

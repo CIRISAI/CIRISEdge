@@ -408,7 +408,7 @@ pub(crate) async fn publish_self_file_seeded(author: &Node, owner: &Ident, seed:
         Shared::Placed { attestation_id } | Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ Shared::AwaitingActor { .. } => panic!("the file must cross: {other:?}"),
+        other => panic!("the file must cross: {other:?}"),
     };
     let row = author
         .dir

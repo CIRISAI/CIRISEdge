@@ -918,7 +918,7 @@ async fn publish(p1: &Member, p: &Ident, len: usize, seed: u32, name: &str) -> F
         Shared::Placed { attestation_id } | Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ Shared::AwaitingActor { .. } => panic!("the family file must cross: {other:?}"),
+        other => panic!("the family file must cross: {other:?}"),
     };
     let row = p1
         .node

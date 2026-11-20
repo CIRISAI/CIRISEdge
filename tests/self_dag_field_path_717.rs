@@ -669,7 +669,7 @@ async fn a_self_files_chunks_arrive_on_the_owners_other_device_through_the_real_
         | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+        other => {
             panic!("the self file must cross: {other:?}")
         }
     };
@@ -1184,7 +1184,7 @@ async fn publish_on(
         | ciris_edge::replication::attestation_bind::Shared::AlreadyThere { attestation_id } => {
             attestation_id.clone()
         }
-        other @ ciris_edge::replication::attestation_bind::Shared::AwaitingActor { .. } => {
+        other => {
             panic!("{name} must cross: {other:?}")
         }
     };

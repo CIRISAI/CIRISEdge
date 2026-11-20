@@ -905,6 +905,19 @@ pub enum Shared {
     /// hand (nothing to co-scrub), or it needs widening and only the actor can
     /// author a `supersedes`. Typed, never a silent stay-local.
     AwaitingActor { attestation_id: String, age_ms: i64 },
+    /// v62 (persist `MeshCrossingOutcome::Held`, CC 2.6.1.9): the widening
+    /// restatement was admitted but is HELD at the statement door. Its family
+    /// names second signers who have not voiced it yet (`reason`, e.g.
+    /// `count_short`). Nothing crossed. They find it with `held_rows_for`, and
+    /// it seats once their voices land. This is not the actor's pen, so it is
+    /// not [`Self::AwaitingActor`].
+    AwaitingVoices {
+        attestation_id: String,
+        prior_attestation_id: String,
+        reason: String,
+        /// The held detail, as persist's gate words it.
+        detail: String,
+    },
 }
 
 /// **What a crossing did, and what crossed.**
@@ -1344,6 +1357,17 @@ fn summarize(entered: &MeshCrossingOutcome, widened: Option<&MeshCrossingOutcome
         } => Shared::AwaitingActor {
             attestation_id: attestation_id.clone(),
             age_ms: *age_ms,
+        },
+        O::Held {
+            attestation_id,
+            prior_attestation_id,
+            reason,
+            detail,
+        } => Shared::AwaitingVoices {
+            attestation_id: attestation_id.clone(),
+            prior_attestation_id: prior_attestation_id.clone(),
+            reason: reason.clone(),
+            detail: detail.clone(),
         },
     }
 }
