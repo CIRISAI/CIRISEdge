@@ -51,7 +51,7 @@ use tokio::time::Instant;
 
 use super::reticulum::{identity_of_transport, named_dest_of_transport, store_claim_roots_here};
 use crate::observability as obs;
-use crate::verify::{BindingCursors, HybridPolicy, LiveTransportBinding, RootingDirectory};
+use crate::verify::{BindingCursors, LiveTransportBinding, RootingDirectory};
 
 /// How long a pass works before it stops at the next row. Well inside the
 /// 30 s tick, and leaves the store most of each tick.
@@ -222,7 +222,7 @@ impl StandingRefresh {
     pub(crate) async fn pass(
         self: Arc<Self>,
         rooting: Arc<dyn RootingDirectory>,
-        policy: HybridPolicy,
+        reader: Arc<str>,
         metrics: Option<crate::observability::EdgeMetrics>,
     ) -> PassEnd {
         let book = |label: &'static str, n: u64| {
@@ -244,7 +244,7 @@ impl StandingRefresh {
         let deadline = began + PASS_BUDGET;
         let cut = tokio::time::timeout(
             PASS_BOUND,
-            self.run_pass(rooting.as_ref(), policy, deadline, &book),
+            self.run_pass(rooting.as_ref(), &reader, deadline, &book),
         )
         .await;
         let end = cut.unwrap_or(PassEnd::Cut);
@@ -274,11 +274,11 @@ impl StandingRefresh {
     pub(crate) async fn boot(
         self: Arc<Self>,
         rooting: Arc<dyn RootingDirectory>,
-        policy: HybridPolicy,
+        reader: Arc<str>,
         metrics: Option<crate::observability::EdgeMetrics>,
     ) {
         while Arc::clone(&self)
-            .pass(Arc::clone(&rooting), policy, metrics.clone())
+            .pass(Arc::clone(&rooting), Arc::clone(&reader), metrics.clone())
             .await
             == PassEnd::OutOfBudget
         {}
@@ -343,7 +343,7 @@ impl StandingRefresh {
         &self,
         walk: &mut Walk,
         rooting: &dyn RootingDirectory,
-        policy: HybridPolicy,
+        reader: &str,
         row: &LiveTransportBinding,
         changed: bool,
     ) {
@@ -365,7 +365,7 @@ impl StandingRefresh {
             rooted
         } else {
             let rooted = matches!(row.provenance, BindingProvenance::Rooted)
-                && store_claim_roots_here(rooting, key, policy).await;
+                && store_claim_roots_here(rooting, reader, key).await;
             if !rooted
                 && !rooting
                     .hybrid_transport_binding_exists(key, row.dest_hash)
@@ -393,7 +393,7 @@ impl StandingRefresh {
         &self,
         walk: &mut Walk,
         rooting: &dyn RootingDirectory,
-        policy: HybridPolicy,
+        reader: &str,
         key: &str,
     ) {
         if let Some(sweep) = &mut walk.sweep {
@@ -409,14 +409,14 @@ impl StandingRefresh {
             walk.unproven.remove(key);
         }
         for row in &rows {
-            self.judge(walk, rooting, policy, row, true).await;
+            self.judge(walk, rooting, reader, row, true).await;
         }
     }
 
     async fn run_pass(
         &self,
         rooting: &dyn RootingDirectory,
-        policy: HybridPolicy,
+        reader: &str,
         deadline: Instant,
         book: &(impl Fn(&'static str, u64) + Sync),
     ) -> PassEnd {
@@ -450,12 +450,12 @@ impl StandingRefresh {
             if Instant::now() >= deadline {
                 return PassEnd::OutOfBudget;
             }
-            self.rejudge(walk, rooting, policy, &key).await;
+            self.rejudge(walk, rooting, reader, &key).await;
             walk.pending.pop_front();
             walk.queued.remove(&key);
             book(obs::PERSISTED_STANDING_CHANGES_JUDGED, 1);
         }
-        self.sweep_behind(walk, rooting, policy, deadline, book)
+        self.sweep_behind(walk, rooting, reader, deadline, book)
             .await
     }
 
@@ -501,7 +501,7 @@ impl StandingRefresh {
         &self,
         walk: &mut Walk,
         rooting: &dyn RootingDirectory,
-        policy: HybridPolicy,
+        reader: &str,
         deadline: Instant,
         book: &(impl Fn(&'static str, u64) + Sync),
     ) -> PassEnd {
@@ -532,7 +532,7 @@ impl StandingRefresh {
             let Some(row) = walk.sweep.as_mut().and_then(|s| s.rows.pop_front()) else {
                 break;
             };
-            self.judge(walk, rooting, policy, &row, false).await;
+            self.judge(walk, rooting, reader, &row, false).await;
             book(obs::PERSISTED_STANDING_ROWS_WALKED, 1);
         }
         if let Some(sweep) = walk.sweep.take() {

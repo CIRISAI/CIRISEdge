@@ -34,8 +34,7 @@ use crate::outbound::{
 use crate::reachability::{record_if_tracking, AttemptOutcome, ReachabilityTracker};
 use crate::transport::{InboundFrame, Transport, TransportError, TransportSendOutcome};
 use crate::verify::{
-    AccordHolderKey, HybridPolicy, VerifiedEnvelope, VerifyDirectory, VerifyError, VerifyOutcome,
-    VerifyPipeline,
+    AccordHolderKey, VerifiedEnvelope, VerifyDirectory, VerifyError, VerifyOutcome, VerifyPipeline,
 };
 
 // ─── Public configuration ───────────────────────────────────────────
@@ -285,11 +284,6 @@ pub struct CanonicalBootstrapPeer {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct EdgeConfig {
-    /// Consumer-side hybrid PQC acceptance policy (OQ-11). Only
-    /// [`HybridPolicy::Strict`] is accepted (CIRISEdge#957, CC 5.3.2.4.3.1):
-    /// [`EdgeBuilder::build`] refuses any other with `verify_policy_violation`.
-    /// The field stays until persist v62 removes the argument.
-    pub hybrid_policy: HybridPolicy,
     /// Replay-window width (AV-3, OQ-08). Default 5 minutes.
     pub replay_window_seconds: u64,
     /// Replay-window capacity (AV-12). Default 100k.
@@ -579,7 +573,6 @@ pub struct EdgeConfig {
 impl Default for EdgeConfig {
     fn default() -> Self {
         Self {
-            hybrid_policy: HybridPolicy::Strict,
             replay_window_seconds: 300,
             max_replay_entries: 100_000,
             max_body_bytes: 8 * 1024 * 1024,
@@ -1803,29 +1796,18 @@ pub async fn reseed_canonical_bootstrap_peers(
     Ok(())
 }
 
-/// CIRISEdge#281 — the `key_id`s of persist's **baked canonical genesis
-/// serve-nodes** (`canonical_genesis_bundle().serve_nodes`, persist
-/// v23.0.0+/CIRISPersist#551 — the `GenesisBundle` successor of the
-/// v13.1.0 `canonical_genesis_records()` slice). This is the zero-config
-/// canonical recognition base [`EdgeBuilder::build`] unions into
-/// [`Edge::is_canonical_peer`] when
+/// CIRISEdge#281 — the identity-refs of the **serve seats of the genesis in
+/// force**, the zero-config canonical recognition base [`EdgeBuilder::build`]
+/// unions into [`Edge::is_canonical_peer`] when
 /// [`EdgeConfig::baked_canonical_genesis_enabled`] is `true`.
 ///
-/// Read-only projection of the baked bundle — edge does NOT reseed these
-/// through [`reseed_canonical_bootstrap_peers`] (which writes
-/// `identity_type = "agent"` rows): the directory rows for baked
-/// canonicals are seeded by persist itself at engine boot
-/// (`seed_canonical_servers`, through the 2-of-3 accord admission gate),
-/// which is strictly stronger provenance. Empty iff the baked bundle
-/// carries no serve-nodes (the pre-v23.1.0 placeholder era) — in which
-/// case everything degrades to the pre-#281 operator-only behavior.
+/// persist v62 bakes no bundle into the binary: the genesis is a directory
+/// read. This returns the snapshot [`crate::genesis_seats::refresh_genesis_seats`]
+/// last loaded (empty before the first refresh, and on a pre-genesis v62.0
+/// node), so a sync caller never blocks. The name is kept for its callers.
 #[must_use]
 pub fn baked_canonical_genesis_ids() -> Vec<String> {
-    ciris_persist::federation::genesis::canonical_genesis_bundle()
-        .serve_nodes
-        .iter()
-        .map(|sr| sr.record.key_id.clone())
-        .collect()
+    crate::genesis_seats::genesis_seats().seat_ids()
 }
 
 /// CIRISEdge#661 — may this runtime seed the BAKED production canonical dials?
@@ -1893,17 +1875,12 @@ mod baked_dial_gate_tests {
     }
 }
 
-/// CIRISEdge#281 — the **accord-attested TCP dial set** carried by
-/// persist's baked canonical genesis bundle: every `kind == "ip"`
-/// [`TransportHint`](ciris_persist::federation::types::TransportHint)
-/// embedded in a baked serve-node's signed `registration_envelope`
-/// (CIRISPersist#381 `KeyRecord::transport_hints`), parsed to
-/// `(key_id, SocketAddr)`. This is the static half of the zero-config
-/// dial plane: it needs NO engine handle and NO seeded directory, so a
-/// direct Rust consumer (or the pyo3 init when persist's
-/// `canonical_bootstrap_hints()` pyfn is unavailable) can still dial the
-/// canonical mesh cold. Hints that fail `SocketAddr` parse are skipped
-/// with a warning (a malformed baked hint must not brick init).
+/// CIRISEdge#281 — the **signed TCP dial set** of the genesis in force: each
+/// serve seat's signed `dial_hints` (CC 3.3.6.1, Verify 23.4.0), the tcp
+/// hints whose host is an IP literal, as `(seat identity-ref, SocketAddr)`.
+/// The static half of the zero-config dial plane, read from the snapshot
+/// [`crate::genesis_seats::refresh_genesis_seats`] last loaded (empty on a
+/// pre-genesis v62.0 node: no dials, the node stays up).
 ///
 /// Callers composing a dial set MUST subtract #377-retired canonicals
 /// (see [`Edge::refresh_canonical_retirements`] /
@@ -1911,30 +1888,7 @@ mod baked_dial_gate_tests {
 /// canonical stops being dialed as canonical.
 #[must_use]
 pub fn baked_canonical_ip_dials() -> Vec<(String, std::net::SocketAddr)> {
-    ciris_persist::federation::genesis::canonical_genesis_bundle()
-        .serve_nodes
-        .iter()
-        .flat_map(|sr| {
-            let key_id = sr.record.key_id.clone();
-            sr.record
-                .transport_hints()
-                .into_iter()
-                .filter(|h| h.kind == "ip")
-                .filter_map(
-                    move |h| match h.destination.parse::<std::net::SocketAddr>() {
-                        Ok(addr) => Some((key_id.clone(), addr)),
-                        Err(e) => {
-                            tracing::warn!(
-                                key_id = %key_id,
-                                destination = %h.destination,
-                                "baked canonical ip hint is not a valid SocketAddr, skipping: {e}"
-                            );
-                            None
-                        }
-                    },
-                )
-        })
-        .collect()
+    crate::genesis_seats::genesis_seats().ip_dials()
 }
 
 /// 45.1.6 — `signer` as this node's signer: refused when a Reticulum
@@ -9219,12 +9173,6 @@ impl EdgeBuilder {
         if self.transports.is_empty() {
             return Err(EdgeError::Config("no transport configured".into()));
         }
-        // CIRISEdge#957 / CIRISPersist#1233 (CC 5.3.2.4.3.1): hybrid-required
-        // is the only verifier policy. Persist refuses any other at its verify
-        // doors; refusing it here too means an edge never builds with a policy
-        // that would refuse every inbound envelope at verify time.
-        crate::verify::require_strict_policy(self.config.hybrid_policy)
-            .map_err(EdgeError::Config)?;
         // 45.1.6 — a node signer that is not the node the transport is.
         #[cfg(feature = "_reticulum-module")]
         let node_signer = match self.node_signer {
@@ -9240,7 +9188,6 @@ impl EdgeBuilder {
         let verify = Arc::new(
             VerifyPipeline::new(
                 directory,
-                self.config.hybrid_policy,
                 signer.key_id.clone(),
                 self.config.max_body_bytes,
                 self.config.replay_window_seconds,
@@ -10263,7 +10210,6 @@ async fn verify_accord_carrier(
                 &sig.key_id,
                 &sig.signature_ed25519_base64,
                 sig.signature_ml_dsa_65_base64.as_deref(),
-                HybridPolicy::Strict,
                 None,
             )
             .await;

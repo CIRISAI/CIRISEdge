@@ -92,7 +92,9 @@ use ciris_persist::federation::types::{cohort_scope, SignedTouchClaim, SignerFor
 use ciris_persist::federation::FederationDirectory;
 use ciris_persist::prelude::ceg_produce_canonicalize;
 use ciris_verify_core::threshold::ThresholdSignature;
-use ciris_verify_core::transport_binding::TransportBindingSignature;
+// persist v62: the wire-only stand-in for Verify's retired pair container
+// (serde-identical); every persist door refuses the earlier form by name.
+use ciris_persist::federation::types::RetiredPairSignature as TransportBindingSignature;
 
 use crate::identity::LocalSigner;
 use crate::reachability::ReachabilityTracker;

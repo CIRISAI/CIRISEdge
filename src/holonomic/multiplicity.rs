@@ -120,13 +120,13 @@ pub fn multiplicity_similarity_threshold_milli(corpus_kind: &str) -> u64 {
 /// populate `AggregationMetaV1` v3 (CIRISEdge#325).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContentMultiplicity {
-    /// Per-member content mass, index-aligned with the input members and
-    /// summing to `1.0`: each member's share of total content energy, measured
-    /// as its normalized L1 norm over the resample basis. This makes the masses
+    /// Per-member integer content mass `w_i`, index-aligned with the input
+    /// members: its L1 norm over the resample basis (CC 6.1.2.3; the producer
+    /// commits `mass_to_fixed(w_i, Σw)`). This makes the masses
     /// a **measured output of the fold**, not the aggregator's own accounting —
     /// so `n_eff` (inverse-Simpson over these) and `mass_commitment` are both
     /// auditable from held evidence.
-    pub member_masses: Vec<f64>,
+    pub member_masses: Vec<u64>,
     /// The size of the largest cluster of members whose pairwise content
     /// similarity exceeds the `corpus_kind`-pinned threshold. `1` for a fold of
     /// mutually-distinct members; `≈ N_dup` when `N_dup` near-duplicates are
@@ -205,27 +205,15 @@ pub fn content_multiplicity(
         .map(|m| resample_nearest(m, max_len))
         .collect();
 
-    // Per-member masses: normalized L1 norm (content energy share). The sums are
-    // exact u64; the f64 conversion produces a VALUE (a mass fraction), never a
-    // decision — the clustering that feeds the signed multiplicity is
-    // integer-only (see `members_are_similar`). Masses are in turn committed via
-    // the fixed-point `mass_to_fixed` (1e6) before signing, so the wire is not
-    // f64-sensitive either.
-    #[allow(clippy::cast_precision_loss)]
-    let member_masses: Vec<f64> = {
-        let norms: Vec<u64> = resampled
-            .iter()
-            .map(|m| m.iter().map(|b| u64::from(*b)).sum())
-            .collect();
-        let total: u64 = norms.iter().sum();
-        if total == 0 {
-            // All-zero payloads: fall back to a uniform (balanced) mass split so
-            // n_eff reflects the honest fan-in rather than dividing by zero.
-            vec![1.0 / n as f64; n]
-        } else {
-            norms.iter().map(|w| *w as f64 / total as f64).collect()
-        }
-    };
+    // Per-member content masses w_i: the exact u64 L1 norm over the resample
+    // basis (CC 6.1.2.3). The producer commits them as `mass_to_fixed(w_i, W)`
+    // and computes n_eff over those integers, so no real number enters the
+    // signed surface. An all-zero fold has n_eff = 0 and fails closed (CC
+    // 6.1.2.3); it is never rebalanced to a uniform split.
+    let member_masses: Vec<u64> = resampled
+        .iter()
+        .map(|m| m.iter().map(|b| u64::from(*b)).sum())
+        .collect();
 
     // Similarity graph → largest connected component (union-find).
     let threshold_milli = multiplicity_similarity_threshold_milli(corpus_kind);

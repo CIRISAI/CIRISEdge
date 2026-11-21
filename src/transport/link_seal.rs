@@ -118,7 +118,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ciris_crypto::transit_kex::TransitRole;
+use ciris_crypto::transit::Role as TransitRole;
 use ciris_persist::federation::self_at_login::TransitKexPair;
 use leviculum_std::NodeEvent;
 use zeroize::Zeroizing;

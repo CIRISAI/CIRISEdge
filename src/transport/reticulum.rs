@@ -127,7 +127,7 @@ use crate::transport::identity_model::{
 #[cfg(feature = "lxmf")]
 use crate::transport::lxmf_serve::ServeOutcome;
 use crate::verify::{
-    HybridPolicy, ProvenanceChain, RootingDirectory, RootingRejection, RootingVerdict,
+    CannotTellYet, NotRootedReason, PeerRooting, ProvenanceChain, RootingDirectory,
 };
 use ciris_persist::federation::self_at_login::TransitKexPair;
 
@@ -2936,10 +2936,6 @@ pub struct ReticulumTransport {
     /// transport then resolves peers only via the out-of-band
     /// [`PeerResolver`]. Required to close AV-42 on the announce path.
     rooting: Option<Arc<dyn RootingDirectory>>,
-    /// Consumer-side hybrid PQC acceptance policy applied to a rooted
-    /// peer's provenance chain (CIRISEdge#15 step 4). Mirrors the
-    /// `HybridPolicy` edge's verify pipeline runs.
-    hybrid_policy: HybridPolicy,
     /// CIRISEdge#205 (AV-42 Phase 4) — RNS destination-hash binding
     /// enforcement posture on the announce cold-start path.
     transport_binding_enforcement: TransportBindingEnforcement,
@@ -3367,10 +3363,6 @@ pub struct ReticulumAuth {
     /// Independent of `rooting`; consulted by `send` after the
     /// rooted announce map.
     pub resolver: Option<Arc<dyn PeerResolver>>,
-    /// Consumer-side hybrid PQC policy applied to a rooted peer's
-    /// provenance chain. [`Default`] is [`HybridPolicy::Strict`] —
-    /// the production posture, matching `EdgeConfig::default`.
-    pub hybrid_policy: HybridPolicy,
     /// CIRISEdge#205 (AV-42 Phase 4) — RNS destination-hash binding
     /// enforcement on the announce cold-start path. [`Default`] is
     /// [`TransportBindingEnforcement::Advisory`] (no behavior change); the
@@ -3474,7 +3466,6 @@ impl Default for ReticulumAuth {
             signer: None,
             rooting: None,
             resolver: None,
-            hybrid_policy: HybridPolicy::Strict,
             transport_binding_enforcement: TransportBindingEnforcement::Advisory,
             bundle_save_gate: crate::bundle_gate::BundleSaveGateMode::Off,
             event_bus: None,
@@ -3640,7 +3631,6 @@ impl ReticulumTransport {
             signer,
             rooting,
             resolver,
-            hybrid_policy,
             transport_binding_enforcement,
             bundle_save_gate,
             event_bus,
@@ -3650,10 +3640,6 @@ impl ReticulumTransport {
             own_build_bundle,
             own_owner_binding,
         } = auth;
-        // CIRISEdge#957 / CIRISPersist#1233 (CC 5.3.2.4.3.1): the announce and
-        // store-heal rooting judge every chain hybrid-required; a transport is
-        // never built with another policy.
-        crate::verify::require_strict_policy(hybrid_policy).map_err(TransportError::Config)?;
 
         // v3.1.0 (CIRISEdge#99) — when the host wired a
         // `TransportIdentityKeystore`, load/adopt/generate via the
@@ -3739,12 +3725,13 @@ impl ReticulumTransport {
         // offered it. This is the bootstrap answer, with an empty directory;
         // the listener keeps it to the active roster from here on.
         {
-            let seated: std::collections::HashSet<String> =
-                ciris_persist::federation::genesis::canonical_genesis_bundle()
-                    .serve_nodes
-                    .iter()
-                    .map(|sr| sr.record.key_id.clone())
-                    .collect();
+            // persist v62: the genesis is a directory read; this is the
+            // snapshot `genesis_seats::refresh_genesis_seats` last loaded
+            // (empty pre-genesis).
+            let seated: std::collections::HashSet<String> = crate::genesis_seats::genesis_seats()
+                .seat_ids()
+                .into_iter()
+                .collect();
             let own = seated.contains(&config.local_key_id);
             shapers.set_seats(seated, own);
         }
@@ -4379,7 +4366,6 @@ impl ReticulumTransport {
             test_publish_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             resolver,
             rooting,
-            hybrid_policy,
             transport_binding_enforcement,
             bundle_save_gate,
             peer_bundles: Arc::new(crate::bundle_gate::PeerBundleStore::new()),
@@ -11660,7 +11646,6 @@ impl ReticulumTransport {
             event_bus: self.event_bus.clone(),
             reachability: self.reachability.clone(),
             peer_bundles: Arc::clone(&self.peer_bundles),
-            hybrid_policy: self.hybrid_policy,
             transport_binding_enforcement: self.transport_binding_enforcement,
             bundle_save_gate: self.bundle_save_gate,
             local_key_id: Arc::from(self.occurrence_key_id()),
@@ -11706,7 +11691,7 @@ impl ReticulumTransport {
         if let Some(rooting) = self.rooting.clone() {
             let boot = tokio::spawn(Arc::clone(&self.persisted_standing).boot(
                 rooting,
-                self.hybrid_policy,
+                Arc::from(self.occurrence_key_id()),
                 self.metrics.get().cloned(),
             ));
             if tokio::time::timeout(PERSISTED_STANDING_BOOT_BUDGET, boot)
@@ -11730,7 +11715,6 @@ impl ReticulumTransport {
             sent_resource_progress: &self.sent_resource_progress,
             sink,
             rooting: self.rooting.as_deref(),
-            hybrid_policy: self.hybrid_policy,
             binding_cache: &self.binding_cache,
             announce_tx: &announce_tx,
             announce_priority_tx: &announce_priority_tx,
@@ -11848,7 +11832,7 @@ impl ReticulumTransport {
                         }
                         tokio::spawn(Arc::clone(&self.persisted_standing).pass(
                             rooting,
-                            self.hybrid_policy,
+                            Arc::from(self.occurrence_key_id()),
                             self.metrics.get().cloned(),
                         ));
                     }
@@ -14677,7 +14661,6 @@ struct AnnounceCtx {
     event_bus: Option<Arc<crate::events::EventBus>>,
     reachability: Option<Arc<ReachabilityTracker>>,
     peer_bundles: Arc<crate::bundle_gate::PeerBundleStore>,
-    hybrid_policy: HybridPolicy,
     transport_binding_enforcement: TransportBindingEnforcement,
     bundle_save_gate: crate::bundle_gate::BundleSaveGateMode,
     /// CIRISEdge#786 — this node's own key id: the bundle gate asks persist's
@@ -14771,9 +14754,6 @@ struct EventCtx<'a> {
     /// Persist directory adapter for the authenticated cold-start
     /// path; `None` → announces are dropped (no rooting possible).
     rooting: Option<&'a dyn RootingDirectory>,
-    /// v19.0.0 — the transport's hybrid policy, so the durable-store heal can
-    /// re-derive rootedness under the same policy the announce path applies.
-    hybrid_policy: HybridPolicy,
     /// CIRISEdge#482 item 2 — per-`(peer, dest)` hybrid-binding memo, borrowed
     /// from the owning transport; see [`binding_exists_cached`].
     binding_cache: &'a BindingCache,
@@ -19655,16 +19635,28 @@ enum RouteSupersession {
 /// The old denylist mapped it to `owns_key=true`, letting a transient directory
 /// error during a hostile announce defeat the CRITICAL-1 verified-only
 /// supersession gate and hijack a Rooted peer's route.
-fn owns_key_from_rooting_rejection(rejection: &RootingRejection) -> bool {
-    matches!(
-        rejection,
-        RootingRejection::BrokenProvenanceLink { .. }
-            | RootingRejection::UnsignedProvenanceLink { .. }
-            | RootingRejection::NotRootedAtSteward { .. }
-            | RootingRejection::TerminusNotInAnchor { .. }
-            | RootingRejection::CycleDetected { .. }
-            | RootingRejection::OverDepth { .. }
-    )
+fn owns_key_from_rooting_rejection(verdict: &PeerRooting) -> bool {
+    // persist v62 `peer_rooting` order: genesis → the reader's own record →
+    // the peer's key (`UnknownKey`, liveness, then the claimed half against
+    // the live record: `PubkeyMismatch`) → conferrals → roots. A `NotRooted`
+    // reason from AFTER the claim matched proves the announcer's key is the
+    // record's (the same allowlist shape as the retired walk's). Every wait
+    // (`CannotTellYet`) and every pre-match reason proves nothing: fail-closed.
+    match verdict {
+        PeerRooting::Rooted { .. } | PeerRooting::Stalled { .. } => true,
+        PeerRooting::NotRooted { reason } => matches!(
+            reason,
+            NotRootedReason::NoConferral { .. }
+                | NotRootedReason::NoAcceptanceEdge { .. }
+                | NotRootedReason::EdgeOrCharterWithdrawn { .. }
+                | NotRootedReason::CharterMissingCommitmentOrScope { .. }
+                | NotRootedReason::RootChainNotRooted { .. }
+                | NotRootedReason::HeadDewitnessed { .. }
+                | NotRootedReason::HeadStale { .. }
+                | NotRootedReason::LineageFrozen { .. }
+        ),
+        PeerRooting::CannotTellYet { .. } => false,
+    }
 }
 
 /// Decide whether an incoming announce supersedes the cached route for its
@@ -20010,16 +20002,33 @@ enum DivergenceHeal {
 /// than a fresh announce would. Fail-closed on any read failure.
 pub(super) async fn store_claim_roots_here(
     rooting: &dyn RootingDirectory,
+    reader_node: &str,
     key_id: &str,
-    policy: HybridPolicy,
 ) -> bool {
+    use base64::Engine as _;
     let Some(registered) = rooting.registered_pubkey_ed25519_base64(key_id).await else {
         return false;
     };
-    match rooting.root_binding(key_id, &registered).await {
-        RootingVerdict::Confirmed { chain } => hybrid_policy_accepts(policy, &chain),
-        RootingVerdict::Rejected { .. } => false,
-    }
+    let Some(half) = base64::engine::general_purpose::STANDARD
+        .decode(registered.as_bytes())
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+    else {
+        return false;
+    };
+    // persist v62: the edition-2 standing verdict, read for THIS node. Only a
+    // verdict under which the federation tier may cross confers Rooted.
+    matches!(
+        rooting
+            .peer_rooting(reader_node, key_id, half, now_unix_ms())
+            .await,
+        Ok(v) if v.federation_tier_may_cross()
+    )
+}
+
+/// POSIX milliseconds now, the instant persist's verdicts are read at.
+fn now_unix_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
 /// CIRISEdge#432 — attribution-failure handler: attempt the live-map divergence
@@ -20082,7 +20091,7 @@ async fn heal_or_report_attribution_miss(
         // whose chain does not root here is not laundered.
         if matches!(decision, Some(DivergenceHeal::Upgrade)) {
             let roots_here = match ctx.rooting {
-                Some(rooting) => store_claim_roots_here(rooting, key_id, ctx.hybrid_policy).await,
+                Some(rooting) => store_claim_roots_here(rooting, ctx.local_key_id, key_id).await,
                 None => false,
             };
             if roots_here {
@@ -20597,6 +20606,8 @@ async fn process_peer_bundle_frame(
     gate: crate::bundle_gate::BundleSaveGateMode,
 ) -> PeerBundleOutcome {
     use PeerBundleOutcome::Refused;
+    // The one-motion upgrade waits on the bundle chain port (`bundle_gate_not_ported`).
+    let _ = gate;
 
     let Some(bundle_bytes) = crate::transport::peer_bundle_frame::decode(frame) else {
         return Refused(PeerBundleRefusal::Malformed("not a CBND v1 frame"));
@@ -20654,26 +20665,6 @@ async fn process_peer_bundle_frame(
             // #437 gate — but NO upgrade happens now (fail-closed).
             Refused(PeerBundleRefusal::VerifyRefused(refusal))
         }
-        crate::bundle_gate::BundleGateVerdict::Verified(verdict) => {
-            bundles.note_verified(
-                key_id,
-                crate::bundle_gate::sha256_of(bundle_bytes),
-                reader_key_id,
-                &verdict,
-            );
-            commit_one_motion_upgrade(
-                key_id,
-                reader_key_id,
-                link_identity_hash,
-                link_dest16,
-                peers,
-                bundles,
-                rooting,
-                gate,
-                &verdict,
-            )
-            .await
-        }
     }
 }
 
@@ -20694,6 +20685,7 @@ async fn process_peer_bundle_frame(
 ///
 /// [`gated_save_provenance`]: crate::bundle_gate::gated_save_provenance
 #[allow(clippy::too_many_arguments)] // the one-motion writer takes exactly the upgrade's operands
+#[allow(dead_code)] // no bundle verifies until the bundle chain is ported (`bundle_gate_not_ported`)
 async fn commit_one_motion_upgrade(
     key_id: &str,
     reader_key_id: &str,
@@ -20703,7 +20695,6 @@ async fn commit_one_motion_upgrade(
     bundles: &crate::bundle_gate::PeerBundleStore,
     rooting: &dyn RootingDirectory,
     gate: crate::bundle_gate::BundleSaveGateMode,
-    verdict: &ciris_verify_core::build_attestation_bundle::BundleVerdict,
 ) -> PeerBundleOutcome {
     use ciris_persist::federation::self_at_login::BindingProvenance::Rooted;
     let upgraded = {
@@ -20747,10 +20738,6 @@ async fn commit_one_motion_upgrade(
         .await;
     tracing::info!(
         key_id,
-        target = %verdict.build.target,
-        build_id = %verdict.build.build_id,
-        binary_version = %verdict.build.binary_version,
-        transparency = ?verdict.transparency,
         already_passed,
         "first-contact rooting: link-borne build-attestation bundle VERIFIED against \
          the announced commitment + directory pins — Advisory→Rooted in ONE motion \
@@ -21397,126 +21384,66 @@ async fn resolve_announce_cold_start(announce: AnnounceView, ctx: &AnnounceCtx) 
         }
     }
 
-    // Step 2 — root the federation key against the persist directory.
+    // Step 2 — the peer's standing FOR THIS NODE (persist v62 `peer_rooting`,
+    // CC 3.2 T8 / 5.3.4), with the announce's claimed Ed25519 half as the
+    // claim: an identity match against the peer's live `key:record`. It
+    // CLASSIFIES, it does not gate (CIRISEdge#301, CC 3.3): a self-consistent
+    // announce is admitted either way; only a crypto failure drops it.
     let verdict = rooting
-        .root_binding(
+        .peer_rooting(
+            &ctx.local_key_id,
             &key_id,
-            &base64::engine::general_purpose::STANDARD
-                .encode(attestation.federation_pubkey_ed25519),
+            attestation.federation_pubkey_ed25519,
+            now_unix_ms(),
         )
         .await;
-    // CIRISEdge#301 — `root_binding` CLASSIFIES the binding, it does NOT gate
-    // it (CC 3.3: authorization is consumer-policy, not wire). The AV-42 `dest_hash` crypto check already ran upstream
-    // (`verify_destination_hash`, terminal); a `Rejected` here is a TRUST verdict
-    // (unknown key / not-rooted-at-steward / genesis-unseeded / transient
-    // directory error), never a crypto failure. Per CC 3.3 a self-consistent
-    // announce is ADMITTED + recorded + KEX'd as a routing hint (`advisory`),
-    // NEVER dropped — only genuine crypto/structural failures are terminal. This
-    // is where a fresh peer FIRST-ROOTS: the binding is recorded on connect and
-    // #411/#299 persist + boot-load it. Trust is composed downstream (content
-    // gate, CC 6 N1); the manifest-validation-gated KEX (attest a trust-root-
-    // blessed build before the record is durably saved) is the post-CIRISServer-
-    // 0.6 follow-on tracked up the centipede.
-    // CIRISEdge#1004 — the fourth value: the announce proved ownership on its
-    // own (see the `UnknownKeyId` note in the Rejected arm).
-    let (chain_opt, provenance, owns_key, owns_by_fingerprint) = match verdict {
-        RootingVerdict::Confirmed { chain } => {
-            // ROOTED — verify the attestation against the directory-CONFIRMED
-            // Ed25519 (never the wire claim), then apply the hybrid PQC policy.
-            if !attestation_verifies_against_chain(
-                &attestation,
-                &chain,
-                &key_id,
-                announce.public_key(),
-            ) {
-                return;
-            }
-            if !hybrid_policy_accepts(ctx.hybrid_policy, &chain) {
-                tracing::warn!(
-                    key_id = %key_id,
-                    policy = ?ctx.hybrid_policy,
-                    "announce rejected: rooted provenance chain is hybrid-pending under Strict policy",
-                );
-                return;
-            }
-            (
-                Some(chain),
-                ciris_persist::federation::self_at_login::BindingProvenance::Rooted,
-                // Confirmed ⇒ the claimed pubkey matched the directory row AND the
-                // chain rooted at a pinned steward — the announcer provably owns
-                // the key bound to `key_id`.
-                true,
-                false,
-            )
-        }
-        RootingVerdict::Rejected { rejection } => {
-            // ADVISORY admit (CC 3.3, admit-not-drop). The federation key did not root in the
-            // local directory, but the announce is self-consistent. Verify the
-            // attestation SELF-signature against the CLAIMED federation key — the
-            // crypto floor (proves the announcer controls the key it claims); a
-            // forged self-claim is a crypto failure → dropped. On success, admit
-            // as an advisory routing hint (authority NOT established) — never drop.
-            if !attestation_self_verifies(&attestation, &key_id, announce.public_key()) {
-                return;
-            }
-            // CIRISEdge#336 (belt-heal correctness) — does this Advisory announce
-            // PROVE ownership of the key the directory binds to `key_id`? persist's
-            // `root_binding` checks in order: key_id exists (else `UnknownKeyId`),
-            // claimed pubkey matches the row (else `PubkeyMismatch`), THEN walks the
-            // chain to a steward. So a rejection that is neither `UnknownKeyId` nor
-            // `PubkeyMismatch` means the claimed pubkey MATCHED the directory row —
-            // and `attestation_self_verifies` (above) proved the announcer controls
-            // that key. That is the OWNER re-announcing (its route just isn't
-            // steward-rooted here), NOT a spoof. This is the routing≠trust
-            // distinction one level up: an identity spoof (`PubkeyMismatch`) can
-            // never reroute a Rooted peer, but a mere trust-chain gap must not block
-            // the owner from healing its OWN routing dest — which is exactly the
-            // boot-prime (#238 Rooted, epoch 0, explicit dest) → genuine-announce
-            // (Advisory, named dest) heal that #336 depends on.
-            // SECURITY (v16 review): owns_key is an ALLOWLIST of post-pubkey-match
-            // rejections — a lookup `DirectoryError` (or any pre-match rejection)
-            // does NOT prove the announcer owns the key, so it is fail-closed here.
-            let owns_key = owns_key_from_rooting_rejection(&rejection);
-            // CIRISEdge#1004 — with NO directory row for the key
-            // (`UnknownKeyId`) the directory has nothing to compare, but the
-            // announce can still prove ownership on its own: the claimed key
-            // id's fingerprint is the claimed pubkey's, and the attestation
-            // self-verified under that pubkey (above). That is Stage 1's #636
-            // proof, which every first-seen bind already rests on. Without it a
-            // brand-new node that came back on a second transport identity
-            // before its Key row landed could not prove it owns the key, lost
-            // to its own first (Advisory) bind at equal epoch, and every link
-            // from the new identity was torn down before the #402 carve-out
-            // could land the Key row. It needs the federation PRIVATE key, so a
-            // spoofer who knows only the key id gains nothing; and it is
-            // applied only over an entry that is not Rooted (below), so
-            // CRITICAL-1 (#337) is unchanged.
-            let owns_by_fingerprint = matches!(rejection, RootingRejection::UnknownKeyId { .. })
-                && key_id_binds_pubkey(&key_id, &attestation.federation_pubkey_ed25519);
-            // CIRISEdge#337 §4 — advisory admits are attacker-floodable (mint
-            // unlimited self-signed keypairs). DEBUG, not INFO: the always-on
-            // admit signal is the THROTTLED `peer_admitted_log` point-1 line
-            // below; this per-admit detail must not flood the default stream.
+    // The crypto floor for every arm: the attestation self-verifies under the
+    // claimed key. For a Rooted verdict that key is the record's (persist
+    // matched it), so this is the directory-confirmed check.
+    if !attestation_self_verifies(&attestation, &key_id, announce.public_key()) {
+        return;
+    }
+    let (chain_opt, provenance, owns_key, owns_by_fingerprint) = match &verdict {
+        Ok(v) if v.federation_tier_may_cross() => (
+            None,
+            ciris_persist::federation::self_at_login::BindingProvenance::Rooted,
+            true,
+            false,
+        ),
+        _ => {
+            // ADVISORY admit (CC 3.3, admit-not-drop). `owns_key` is an
+            // ALLOWLIST of post-key-match verdicts (v16 review: a read failure
+            // or a wait proves nothing, fail-closed).
+            let owns_key = verdict.as_ref().is_ok_and(owns_key_from_rooting_rejection);
+            // CIRISEdge#1004 — with NO record held for the key the directory
+            // has nothing to compare, but the announce proves ownership on its
+            // own when the claimed key id is the claimed pubkey's fingerprint.
+            let owns_by_fingerprint =
+                matches!(
+                    &verdict,
+                    Ok(PeerRooting::CannotTellYet {
+                        missing: CannotTellYet::KeyRecordNotHeld { .. }
+                    })
+                ) && key_id_binds_pubkey(&key_id, &attestation.federation_pubkey_ed25519);
+            let reason = match &verdict {
+                Ok(v) => v.as_str().to_owned(),
+                Err(e) => format!("peer_rooting_read_failed: {e}"),
+            };
             tracing::debug!(
                 av = "AV-42",
                 key_id = %key_id,
-                reason = rejection.kind(),
+                reason = %reason,
                 owns_key,
                 "announce ADMITTED as advisory (authenticated binding per CC 3.3.6.2; \
                  not conferred — recorded + KEX'd, not dropped)"
             );
-            // CIRISEdge#659 observability ask 1 — an operator never learned WHY a
-            // peer is Advisory (`UnknownKeyId` vs `NotRootedAtSteward` is the whole
-            // story of CIRISServer#632). One throttled WARN per key names the
-            // rejection kind; the per-key throttle keeps a self-signed-key flood
-            // (CIRISEdge#337 §4) from turning it into one line per announce.
             if let crate::log_throttle::ThrottleDecision::Emit { suppressed_prev } =
                 link_attribution_miss_log().check(&format!("advisory:{key_id}"))
             {
                 tracing::warn!(
                     av = "AV-42",
                     key_id = %key_id,
-                    rooting_rejection = rejection.kind(),
+                    peer_rooting = %reason,
                     owns_key,
                     suppressed_prev,
                     "peer admitted ADVISORY — not conferred at this node. owns_key=true \
@@ -22033,54 +21960,6 @@ fn select_capacity_victim(peers: &HashMap<String, RootedPeer>) -> Option<String>
         .map(|(k, _)| k.clone())
 }
 
-/// Verify the announce attestation signature against the **Ed25519
-/// pubkey the persist directory confirmed** for `key_id` — the leaf
-/// of the rooted provenance `chain`, never the pubkey the announce
-/// claimed (CIRISEdge#15 step 3). Returns `false` (logging an AV-42
-/// event) on any failure; the caller drops the announce.
-fn attestation_verifies_against_chain(
-    attestation: &AnnounceAttestation,
-    chain: &ProvenanceChain,
-    key_id: &str,
-    announce_public_key: &[u8; 64],
-) -> bool {
-    // The rooted chain's leaf (`chain[0]`) is the queried row; its
-    // `pubkey_ed25519_base64` is the directory's confirmed pubkey.
-    // `root_binding` already proved this equals the claimed pubkey,
-    // so the chain leaf is always present and authoritative.
-    let Some(leaf) = chain.chain.first() else {
-        tracing::warn!(
-            av = "AV-42",
-            key_id,
-            "announce rejected: rooted chain has no leaf"
-        );
-        return false;
-    };
-    let confirmed_pubkey = base64::engine::general_purpose::STANDARD
-        .decode(&leaf.pubkey_ed25519_base64)
-        .ok()
-        .and_then(|b| <[u8; 32]>::try_from(b).ok());
-    let Some(confirmed_pubkey) = confirmed_pubkey else {
-        tracing::warn!(
-            av = "AV-42",
-            key_id,
-            "announce rejected: directory-confirmed pubkey is not 32-byte base64",
-        );
-        return false;
-    };
-    if let Err(e) = attestation.verify_signature(&confirmed_pubkey, announce_public_key) {
-        tracing::warn!(
-            av = "AV-42",
-            key_id,
-            error = %e,
-            "announce rejected: attestation signature did not verify \
-             against the directory-confirmed federation key",
-        );
-        return false;
-    }
-    true
-}
-
 /// CIRISEdge#301 (CC 3.3.6.2) — verify the announce attestation's
 /// **self-signature** against the **claimed** federation Ed25519 (the wire
 /// claim, `attestation.federation_pubkey_ed25519_base64`), for an ADVISORY
@@ -22089,9 +21968,9 @@ fn attestation_verifies_against_chain(
 /// self-consistent), NOT that the key is authorized — authority is the rooted
 /// chain, composed downstream. A forged self-claim (signature does not verify
 /// against its own claimed key) fails here and the announce is dropped as a
-/// genuine crypto failure. Distinct from
-/// [`attestation_verifies_against_chain`], which verifies against the
-/// directory-CONFIRMED key for a `Rooted` admit.
+/// genuine crypto failure. For a `Rooted` admit the claimed key IS the live
+/// record's Ed25519 half (persist v62 `peer_rooting` matched it), so the same
+/// check verifies against the directory-confirmed key.
 fn attestation_self_verifies(
     attestation: &AnnounceAttestation,
     key_id: &str,
@@ -22111,26 +21990,6 @@ fn attestation_self_verifies(
         return false;
     }
     true
-}
-
-/// Whether a rooted provenance `chain` is acceptable (CIRISEdge#15 step 4):
-/// every [`ProvenanceLink`] must be hybrid-complete, so a link with
-/// `pubkey_ml_dsa_65_base64 == None` or `scrub_signature_pqc == None` (a
-/// hybrid-pending row) refuses the chain.
-///
-/// CIRISEdge#957 (CC 5.3.2.4.3.1, CIRISPersist#1233): hybrid-required is the
-/// only verifier posture, so `policy` no longer selects anything. The
-/// retired `Ed25519Fallback` / `SoftFreshness` arms accepted a hybrid-pending
-/// chain; every variant now asks the same check. The transport constructor
-/// already refuses a non-`Strict` policy, so this is the second wall, not the
-/// first.
-///
-/// [`ProvenanceLink`]: crate::verify::ProvenanceLink
-fn hybrid_policy_accepts(_policy: HybridPolicy, chain: &ProvenanceChain) -> bool {
-    chain
-        .chain
-        .iter()
-        .all(|link| link.pubkey_ml_dsa_65_base64.is_some() && link.scrub_signature_pqc.is_some())
 }
 
 /// Build edge's own announce attestation app-data — the CIRISEdge#15

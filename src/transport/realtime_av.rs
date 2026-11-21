@@ -503,10 +503,21 @@ fn epoch_counter(chunk_seq: ChunkSeq) -> Result<u32, RealtimeAvError> {
 /// inner seal is the CC 5.3.3.1 STREAM nonce (`av_inner_nonce`, which needs the
 /// epoch DEK, the epoch-local counter and `last`). That switch changes the
 /// sealed bytes and lands with the A/V spine (#805), not with a pin bump, so
-/// this keeps the v19 construction byte-for-byte until then.
-#[allow(deprecated)]
+/// this keeps the v19 construction byte-for-byte until then. Verify 23
+/// removed `inner_nonce` and its domain, so the construction is rebuilt here
+/// byte-for-byte (Verify 22.2.0 `av_chunk::inner_nonce`):
+/// `SHA-256(b"CIRIS-AV-INNER-V1" ‖ stream_id[32] ‖ epoch_be8 ‖ chunk_seq_be8)[0..12]`.
 pub fn derive_inner_nonce(stream_id: StreamId, epoch: Epoch, chunk_seq: ChunkSeq) -> [u8; 12] {
-    ciris_verify_core::substrate::av_chunk::inner_nonce(&stream_id.0, epoch.0, chunk_seq.0)
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"CIRIS-AV-INNER-V1");
+    h.update(stream_id.0);
+    h.update(epoch.0.to_be_bytes());
+    h.update(chunk_seq.0.to_be_bytes());
+    let full = h.finalize();
+    let mut out = [0u8; 12];
+    out.copy_from_slice(&full[..12]);
+    out
 }
 
 /// Derive the outer-AEAD nonce per Link from `(link_id, link_seq)`.

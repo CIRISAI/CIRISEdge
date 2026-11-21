@@ -158,7 +158,7 @@ use ciris_edge::transport::reticulum::{
     ReticulumAuth, ReticulumTransport, ReticulumTransportConfig,
 };
 use ciris_edge::transport::{InboundFrame, Transport, TransportError};
-use ciris_edge::verify::{HybridPolicy, RootingDirectory};
+use ciris_edge::verify::RootingDirectory;
 use ciris_persist::encrypted_kv::XChaChaKvStore;
 use ciris_persist::federation::FederationDirectory;
 use ciris_persist::prelude::{FederationDirectorySqlite, KeyRecord, SignedKeyRecord};
@@ -2713,7 +2713,6 @@ async fn stand_up(
         signer: Some(signer),
         rooting: Some(Arc::clone(&directory) as Arc<dyn RootingDirectory>),
         resolver: None,
-        hybrid_policy: HybridPolicy::Strict,
         // CIRISEdge#727 — this node's own owner-binding rides every link it
         // dials (the owner-binding rung). A harness node is unowned unless
         // its fixture claims it, in which case the source finds the row.
@@ -2792,10 +2791,7 @@ async fn stand_up(
                     .with_revocations(Some(Arc::clone(&revocations))),
                 dir: Arc::clone(&directory),
             }))
-            .config(ciris_edge::EdgeConfig {
-                hybrid_policy: HybridPolicy::Strict,
-                ..ciris_edge::EdgeConfig::default()
-            })
+            .config(ciris_edge::EdgeConfig::default())
             .build()
             .map_err(|e| format!("build the blob-plane edge: {e}"))?,
     );

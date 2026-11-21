@@ -34,18 +34,33 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use tokio::sync::Mutex;
 
-use ciris_persist::federation::rooting::{
-    provenance_chain as persist_provenance_chain, root_binding as persist_root_binding,
+pub use ciris_persist::federation::edition2::peer_rooting::{
+    CannotTellYet, NotRootedReason, PeerRooting,
 };
-pub use ciris_persist::federation::rooting::{
-    ProvenanceChain, ProvenanceLink, RootingRejection, RootingVerdict,
-};
+use ciris_persist::federation::rooting::provenance_chain as persist_provenance_chain;
+pub use ciris_persist::federation::rooting::{ProvenanceChain, ProvenanceLink, RootingRejection};
 use ciris_persist::prelude::{
-    body_sha256 as persist_body_sha256, canonicalize_envelope_for_signing,
-    verify_hybrid_via_directory as persist_verify_hybrid_via_directory, FederationDirectory,
-    HybridVerifyError,
+    body_sha256 as persist_body_sha256, canonicalize_envelope_for_signing, FederationDirectory,
 };
-pub use ciris_persist::prelude::{HybridPolicy, VerifyOutcome};
+/// The envelope verify's outcome. persist v62 keeps this type only as the
+/// payload of its retired hybrid op; edge carries it on [`VerifiedEnvelope`]
+/// until the composite envelope lands, and nothing produces one today (see
+/// [`ENVELOPE_COMPOSITE_NOT_PORTED`]).
+pub use ciris_persist::verify::hybrid::VerifyOutcome;
+
+/// Stable refusal token: persist v62 deleted the bound-hybrid verify
+/// (`verify_hybrid_via_directory`, `HybridPolicy`); an envelope verifies under
+/// ONE composite signature (`verify_composite_via_directory`) once the
+/// envelope carries one. Until that wire change is ported every envelope is
+/// refused by name: nothing is admitted on a half.
+pub const ENVELOPE_COMPOSITE_NOT_PORTED: &str = "envelope_composite_not_ported";
+
+fn envelope_not_ported(signing_key_id: &str) -> VerifyError {
+    VerifyError::PolicyViolation(format!(
+        "{ENVELOPE_COMPOSITE_NOT_PORTED}: envelope signed by {signing_key_id} carries the retired \
+         Ed25519 + ML-DSA-65 pair; the composite envelope is not ported in this build"
+    ))
+}
 
 use crate::messages::{EdgeEnvelope, SchemaVersion};
 use crate::transport::TransportId;
@@ -58,15 +73,18 @@ use crate::transport::TransportId;
 /// or `Arc::new(PostgresBackend)` without picking edge's generics.
 #[async_trait]
 pub trait VerifyDirectory: Send + Sync + 'static {
+    /// The envelope's signature check. persist v62 deleted the bound-hybrid
+    /// verify this called (and `HybridPolicy`): every implementation in this
+    /// build refuses BY NAME ([`ENVELOPE_COMPOSITE_NOT_PORTED`]) until the
+    /// composite envelope is ported.
     async fn verify_hybrid_via_directory(
         &self,
         canonical_bytes: &[u8],
         signing_key_id: &str,
         ed25519_sig_b64: &str,
         ml_dsa_65_sig_b64: Option<&str>,
-        policy: HybridPolicy,
         row_age: Option<StdDuration>,
-    ) -> Result<VerifyOutcome, HybridVerifyError>;
+    ) -> Result<VerifyOutcome, VerifyError>;
 
     /// CIRISEdge#19 — enumerate accord-holder pubkeys for the 2-of-3
     /// multi-sig threshold check at the wire layer. Returns the rows
@@ -105,19 +123,10 @@ impl<F: FederationDirectory + Send + Sync + ?Sized + 'static> VerifyDirectory fo
         signing_key_id: &str,
         ed25519_sig_b64: &str,
         ml_dsa_65_sig_b64: Option<&str>,
-        policy: HybridPolicy,
         row_age: Option<StdDuration>,
-    ) -> Result<VerifyOutcome, HybridVerifyError> {
-        persist_verify_hybrid_via_directory(
-            self,
-            canonical_bytes,
-            signing_key_id,
-            ed25519_sig_b64,
-            ml_dsa_65_sig_b64,
-            policy,
-            row_age,
-        )
-        .await
+    ) -> Result<VerifyOutcome, VerifyError> {
+        let _ = (canonical_bytes, ed25519_sig_b64, ml_dsa_65_sig_b64, row_age);
+        Err(envelope_not_ported(signing_key_id))
     }
 
     async fn list_accord_holders(&self) -> Result<Vec<AccordHolderKey>, VerifyError> {
@@ -234,16 +243,14 @@ impl VerifyDirectory for PersistSideVerifyDirectory {
         signing_key_id: &str,
         ed25519_sig_b64: &str,
         ml_dsa_65_sig_b64: Option<&str>,
-        policy: HybridPolicy,
         row_age: Option<StdDuration>,
-    ) -> Result<VerifyOutcome, HybridVerifyError> {
+    ) -> Result<VerifyOutcome, VerifyError> {
         VerifyDirectory::verify_hybrid_via_directory(
             &*self.ops,
             canonical_bytes,
             signing_key_id,
             ed25519_sig_b64,
             ml_dsa_65_sig_b64,
-            policy,
             row_age,
         )
         .await
@@ -276,22 +283,28 @@ impl VerifyDirectory for PersistSideVerifyDirectory {
 /// are CIRISPersist#94's ratified cross-repo contract surface.
 #[async_trait]
 pub trait RootingDirectory: Send + Sync + 'static {
-    /// Root a claimed `(key_id, ed25519-pubkey)` binding against the
-    /// `federation_keys` directory — confirm the row exists, the
-    /// claimed pubkey matches it, and the recursive-provenance chain
-    /// verifies up to a steward bootstrap. Replaces TOFU.
-    async fn root_binding(
+    /// persist v62 (PR-fix1; CC 3.2 T8, CC 5.3.4): is `peer` Rooted FOR
+    /// `reader_node` (this node's identity-ref) at `at_ms`, with
+    /// `claimed_ed25519` the Ed25519 half the peer claims (compared with its
+    /// live `key:record`'s half: an identity match, never a verify)? The
+    /// edition-2 replacement for the retired `root_binding` walk. The verdict
+    /// gates only the federation tier; `NotRooted` / `CannotTellYet` are
+    /// ordinary answers. `Err` is a read failure or a reader that is not an
+    /// identity-ref.
+    async fn peer_rooting(
         &self,
-        key_id: &str,
-        claimed_pubkey_ed25519_base64: &str,
-    ) -> RootingVerdict;
+        reader_node: &str,
+        peer: &str,
+        claimed_ed25519: [u8; 32],
+        at_ms: u64,
+    ) -> Result<PeerRooting, String>;
 
     /// Assemble the recursive-provenance chain for `key_id` without
     /// the verifying verdict — the verify-consumable read.
     async fn provenance_chain(&self, key_id: &str) -> Result<ProvenanceChain, RootingRejection>;
     /// v19.0.0 (CIRISEdge#393) — the Ed25519 pubkey `key_id`'s directory row
     /// REGISTERS, base64. Lets a consumer that holds only a `key_id` (the
-    /// durable-store heal) run the same [`Self::root_binding`] walk the
+    /// durable-store heal) run the same [`Self::peer_rooting`] verdict the
     /// announce path runs, with the record's own pubkey as the claim — so
     /// rootedness is always re-derived from the chain, never read from a
     /// stored provenance tag. Default `None` (test doubles / no directory ⇒
@@ -413,24 +426,6 @@ pub trait RootingDirectory: Send + Sync + 'static {
         crate::bundle_gate::BundleGateVerdict::Refused(
             crate::bundle_gate::BundleGateRefusal::NoDirectory,
         )
-    }
-
-    /// CIRISEdge#793 — the pipeline's `infra:attest` standing NOW, from
-    /// `reader_key_id`'s trust root
-    /// ([`pipeline_blessing`](crate::bundle_gate::pipeline_blessing), both
-    /// CC 3.1.2.1 planes): what a cached bundle verdict is re-checked against
-    /// at every use. `Ok(None)` is "no standing on either plane". Default
-    /// [`BundleGateRefusal::NoDirectory`](crate::bundle_gate::BundleGateRefusal::NoDirectory)
-    /// (no directory ⇒ fail-closed).
-    async fn pipeline_standing(
-        &self,
-        _reader_key_id: &str,
-        _pipeline_key_id: &str,
-    ) -> Result<
-        Option<ciris_verify_core::manifest_contribution::PipelineBlessing>,
-        crate::bundle_gate::BundleGateRefusal,
-    > {
-        Err(crate::bundle_gate::BundleGateRefusal::NoDirectory)
     }
 
     /// CIRISEdge#406 — the CURRENT signed reticulum route stored for
@@ -925,12 +920,24 @@ fn live_binding_of(
 
 #[async_trait]
 impl<F: FederationDirectory + Send + Sync + 'static> RootingDirectory for F {
-    async fn root_binding(
+    async fn peer_rooting(
         &self,
-        key_id: &str,
-        claimed_pubkey_ed25519_base64: &str,
-    ) -> RootingVerdict {
-        persist_root_binding(self, key_id, claimed_pubkey_ed25519_base64).await
+        reader_node: &str,
+        peer: &str,
+        claimed_ed25519: [u8; 32],
+        at_ms: u64,
+    ) -> Result<PeerRooting, String> {
+        ciris_persist::federation::edition2::peer_rooting::peer_rooting(
+            self,
+            reader_node,
+            peer,
+            ciris_persist::federation::edition2::peer_rooting::ClaimedKey::Ed25519Half(
+                claimed_ed25519,
+            ),
+            at_ms,
+        )
+        .await
+        .map_err(|e| format!("peer_rooting({peer}): {e}"))
     }
 
     async fn provenance_chain(&self, key_id: &str) -> Result<ProvenanceChain, RootingRejection> {
@@ -1071,19 +1078,6 @@ impl<F: FederationDirectory + Send + Sync + 'static> RootingDirectory for F {
             .map_err(|e| format!("put_signed_transport_destination: {e}"))
     }
 
-    async fn pipeline_standing(
-        &self,
-        reader_key_id: &str,
-        pipeline_key_id: &str,
-    ) -> Result<
-        Option<ciris_verify_core::manifest_contribution::PipelineBlessing>,
-        crate::bundle_gate::BundleGateRefusal,
-    > {
-        crate::bundle_gate::pipeline_blessing(self, reader_key_id, pipeline_key_id)
-            .await
-            .map_err(|e| crate::bundle_gate::BundleGateRefusal::DirectoryUnavailable(e.to_string()))
-    }
-
     async fn verify_peer_build_bundle(
         &self,
         reader_key_id: &str,
@@ -1091,65 +1085,25 @@ impl<F: FederationDirectory + Send + Sync + 'static> RootingDirectory for F {
         bundle_bytes: &[u8],
     ) -> crate::bundle_gate::BundleGateVerdict {
         use crate::bundle_gate::{
-            bundle_pipeline_key_id, pipeline_blessing, verify_bundle_with_directory_rows,
             BundleGateRefusal as R, BundleGateVerdict as V, MAX_PEER_BUNDLE_BYTES,
         };
-        // Cheap rejects first (the verify-pipeline cost-asymmetry discipline):
-        // size cap before parse, parse before any directory round-trip.
+        // Cheap rejects first (the verify-pipeline cost-asymmetry discipline).
         if bundle_bytes.len() > MAX_PEER_BUNDLE_BYTES {
             return V::Refused(R::OversizedBundle {
                 actual: bundle_bytes.len(),
                 limit: MAX_PEER_BUNDLE_BYTES,
             });
         }
-        let Ok(bundle) =
-            serde_json::from_slice::<ciris_verify_core::ceg_outbox::SignedCegObject>(bundle_bytes)
-        else {
+        if serde_json::from_slice::<ciris_verify_core::ceg_outbox::SignedCegObject>(bundle_bytes)
+            .is_err()
+        {
             return V::Refused(R::MalformedBundle("not a JSON SignedCegObject"));
-        };
-        // The ONLY thing read from the object: the pipeline row's NAME. All
-        // pubkeys come from the directory rows below, the standing from
-        // persist's two planes.
-        let Some(pipeline_key_id) = bundle_pipeline_key_id(&bundle).map(str::to_string) else {
-            return V::Refused(R::MalformedBundle(
-                "carried manifest names no pipeline row.attesting_key_id",
-            ));
-        };
-        // Pin the presenter — the peer being saved, named by the CALLER
-        // (announce key_id), never by the bundle.
-        let presenter_row =
-            match FederationDirectory::lookup_public_key(self, presenter_key_id).await {
-                Err(e) => return V::Refused(R::DirectoryUnavailable(e.to_string())),
-                Ok(None) => {
-                    return V::Refused(R::PresenterNotInDirectory {
-                        key_id: presenter_key_id.to_string(),
-                    })
-                }
-                Ok(Some(row)) => row,
-            };
-        // Pin the pipeline row the manifest named.
-        let pipeline_row =
-            match FederationDirectory::lookup_public_key(self, &pipeline_key_id).await {
-                Err(e) => return V::Refused(R::DirectoryUnavailable(e.to_string())),
-                Ok(None) => {
-                    return V::Refused(R::PipelineNotInDirectory {
-                        key_id: pipeline_key_id,
-                    })
-                }
-                Ok(Some(row)) => row,
-            };
-        // The pipeline's standing, from THIS node's trust root: the walk, then
-        // the ceremony plane (CC 3.1.2.1). Neither ⇒ refusal.
-        let blessing = match pipeline_blessing(self, reader_key_id, &pipeline_key_id).await {
-            Err(e) => return V::Refused(R::DirectoryUnavailable(e.to_string())),
-            Ok(None) => {
-                return V::Refused(R::PipelineWithoutStanding {
-                    key_id: pipeline_key_id,
-                })
-            }
-            Ok(Some(blessing)) => blessing,
-        };
-        verify_bundle_with_directory_rows(&bundle, &presenter_row, &pipeline_row, &blessing)
+        }
+        // Verify 23.4.0 removed the pair-signed bundle chain
+        // (`build_attestation_bundle`, `manifest_contribution`); its
+        // edition-2 successor is not ported, so nothing verifies.
+        let _ = (reader_key_id, presenter_key_id);
+        V::Refused(R::NotPorted)
     }
 
     async fn stored_reticulum_binding(&self, key_id: &str) -> Option<StoredTransportBinding> {
@@ -1472,10 +1426,9 @@ pub enum VerifyError {
     /// our consumer policy is `Strict`.
     #[error("hybrid-pending under strict policy")]
     PqcPendingStrictReject,
-    /// Step 7 — the pipeline was handed a verifier policy other than
-    /// [`HybridPolicy::Strict`]; persist refuses it before any lookup or
-    /// crypto (CIRISPersist#1233, CIRISEdge#957, CC 5.3.2.4.3.1). The
-    /// message leads with `verify_policy_violation`.
+    /// Step 7 — the signature form is refused by policy before any lookup
+    /// or crypto. On persist v62 this carries
+    /// [`ENVELOPE_COMPOSITE_NOT_PORTED`] (the retired pair envelope).
     #[error("{0}")]
     PolicyViolation(String),
     /// Step 6 — canonicalization round-trip failed (envelope shape
@@ -1535,7 +1488,6 @@ pub type VerifiedTrace = VerifiedEnvelope;
 /// replay window state.
 pub struct VerifyPipeline {
     directory: Arc<dyn VerifyDirectory>,
-    policy: HybridPolicy,
     self_steward_key_id: String,
     /// The node key this Edge ADVERTISES, when it differs from the signer's
     /// (a split home: the agent-embedded fold signs as the agent and peers
@@ -1550,7 +1502,6 @@ impl VerifyPipeline {
     /// `max_replay_entries` defaults to 100k per AV-12.
     pub fn new(
         directory: Arc<dyn VerifyDirectory>,
-        policy: HybridPolicy,
         self_steward_key_id: String,
         max_body_bytes: usize,
         replay_window_seconds: u64,
@@ -1558,7 +1509,6 @@ impl VerifyPipeline {
     ) -> Self {
         Self {
             directory,
-            policy,
             self_steward_key_id,
             advertised_key_id: None,
             max_body_bytes,
@@ -1668,11 +1618,9 @@ impl VerifyPipeline {
                 &envelope.signing_key_id,
                 &envelope.signature,
                 envelope.signature_pqc.as_deref(),
-                self.policy,
                 None,
             )
-            .await
-            .map_err(map_verify_error(&envelope.signing_key_id))?;
+            .await?;
 
         // Forensic join key — single-source-of-truth via persist.
         let body_hash = persist_body_sha256(&envelope.body);
@@ -1684,45 +1632,6 @@ impl VerifyPipeline {
             transport,
         })
     }
-}
-
-/// Map `HybridVerifyError` → typed `VerifyError`. The
-/// `verify_unknown_key` token is persist's stable string for
-/// directory-miss; everything else folds to `SignatureMismatch` or
-/// `VerifyUnavailable` based on shape.
-fn map_verify_error(signing_key_id: &str) -> impl FnOnce(HybridVerifyError) -> VerifyError + '_ {
-    move |e| {
-        let msg = format!("{e}");
-        // CIRISPersist#1233: typed, before the message heuristics below (its
-        // message names "Strict", which the hybrid-pending arm would claim).
-        if let HybridVerifyError::PolicyViolation { .. } = e {
-            VerifyError::PolicyViolation(msg)
-        } else if msg.contains("verify_unknown_key") {
-            VerifyError::UnknownKey(signing_key_id.to_string())
-        } else if msg.contains("HybridPendingRejected")
-            || msg.contains("hybrid-pending")
-            || msg.contains("strict")
-        {
-            VerifyError::PqcPendingStrictReject
-        } else if msg.contains("federation directory") || msg.contains("substrate") {
-            VerifyError::VerifyUnavailable(msg)
-        } else {
-            VerifyError::SignatureMismatch(msg)
-        }
-    }
-}
-
-/// CIRISEdge#957 (CC 5.3.2.4.3.1, CIRISPersist#1233) — the one check every
-/// edge door that takes a verifier policy asks: [`HybridPolicy::Strict`] or a
-/// refusal whose text leads with persist's `verify_policy_violation` token.
-/// It is persist's own `require_strict_policy`, so the two cannot disagree on
-/// which policy is accepted.
-///
-/// # Errors
-///
-/// Any policy other than `Strict`, as persist's message.
-pub fn require_strict_policy(policy: HybridPolicy) -> Result<(), String> {
-    ciris_persist::verify::hybrid::require_strict_policy(&policy).map_err(|e| e.to_string())
 }
 
 /// Bounded LRU replay-window. AV-3 closure for the on-wire portion;
@@ -1848,16 +1757,9 @@ mod tests {
             .expect("accord holders")
             .is_empty());
         assert!(
-            view.verify_hybrid_via_directory(
-                b"bytes",
-                "absent-key",
-                "AAAA",
-                Some("AAAA"),
-                HybridPolicy::Strict,
-                None,
-            )
-            .await
-            .is_err(),
+            view.verify_hybrid_via_directory(b"bytes", "absent-key", "AAAA", Some("AAAA"), None,)
+                .await
+                .is_err(),
             "an unknown key does not verify"
         );
     }

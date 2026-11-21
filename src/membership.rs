@@ -179,21 +179,25 @@ impl std::error::Error for MembershipError {}
 /// One persist emit input, stamped, hybrid-signed by `signer` and assembled —
 /// the recipe every edge emit shares (`attestation_bind::widen`'s shape).
 pub(crate) async fn sign_input(
-    mut input: ciris_persist::federation::EmitAttestationInput,
+    input: ciris_persist::federation::EmitAttestationInput,
     signer: &crate::identity::LocalSigner,
     what: &str,
 ) -> Result<Attestation, MembershipError> {
-    use ciris_persist::federation::attestation_emit;
-    let canonical =
-        attestation_emit::stamp_and_canonicalize(&mut input, &signer.key_id, chrono::Utc::now())
-            .map_err(|e| MembershipError::Other(format!("{what}: stamp: {e}")))?;
-    let sig = crate::identity::sign_hybrid_raw(signer, &canonical, what)
-        .await
-        .map_err(MembershipError::Other)?;
-    attestation_emit::assemble(signer.key_id.clone(), &canonical, sig, input)
-        .map(|(row, _)| row)
-        .map_err(|e| MembershipError::Other(format!("{what}: assemble: {e}")))
+    // persist v62 (VA-pair-signing): `attestation_emit::assemble` mints the
+    // earlier form's SHAPE only, UNSIGNED; the separate Ed25519 + ML-DSA pair
+    // is gone and a row's authority is an edition-2 statement. Until this
+    // producer moves to the statement door it refuses BY NAME rather than hand
+    // out an unsigned row (step 2 of the v62 adopt).
+    let _ = (input, signer);
+    Err(MembershipError::Other(format!(
+        "{what}: {MEMBERSHIP_ROW_EDITION2_NOT_PORTED}: the earlier-form signed row is retired in \
+         persist v62 and the edition-2 membership statement is not ported yet"
+    )))
 }
+
+/// Stable refusal token: a membership row producer that is not yet on the
+/// edition-2 statement door (persist v62).
+pub const MEMBERSHIP_ROW_EDITION2_NOT_PORTED: &str = "membership_row_edition2_not_ported";
 
 /// **Build** (do not store) a `membership:proposal:v1` row signed by
 /// `signer`: `invitee` into `group` at `role`, live until `expires_at` (at

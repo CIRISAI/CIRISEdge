@@ -142,7 +142,11 @@ pub fn unique_merkle_root(leaves: &[Vec<u8>]) -> Result<[u8; 32], RepeatedLeaf> 
     if let Some(w) = sorted.windows(2).find(|w| w[0] == w[1]) {
         return Err(RepeatedLeaf { leaf: w[0].clone() });
     }
-    Ok(compute_merkle_root(leaves))
+    // Verify 23 refuses a repeated leaf inside the shared owner too; the only
+    // refusal it can return is `duplicate_leaf`, already ruled out above.
+    compute_merkle_root(leaves).map_err(|_| RepeatedLeaf {
+        leaf: sorted.first().map(|l| (*l).clone()).unwrap_or_default(),
+    })
 }
 
 /// Locked v1 domain-separation tag for [`EquivocationProof`] signed

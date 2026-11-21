@@ -181,8 +181,7 @@ use openmls_traits::OpenMlsProvider;
 use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 use zeroize::Zeroize;
 
-use ciris_crypto::hpke::{HpkeSealed, XWingRecipientPublic, XWingRecipientSecret};
-use ciris_crypto::hybrid_kex::HybridHandshakeMsg;
+use ciris_crypto::xwing::{XWingPublicKey, XWingSecretKey};
 use ciris_crypto::MlDsa65Signer;
 
 use crate::mls::crypto_panic::{catch_crypto_panic, check_key_package_key_lengths, guard_group_op};
@@ -702,7 +701,7 @@ impl MlsSession {
         // provably carries both X-Wing halves, so there is no
         // classical-only refusal (and no partial-epoch-advance hazard)
         // left on this path.
-        let invitee_pk = xwing_public_from_kex(invitee_kex);
+        let invitee_pk = xwing_public_from_kex(invitee_kex)?;
 
         // Produce the bare openmls Commit + Welcome via the existing
         // (unsigned) path — this owns the roster mutation + epoch advance.
@@ -723,7 +722,7 @@ impl MlsSession {
 
         Ok((
             commit,
-            SignedWelcome(encode_wrapped_welcome(&wrapped)),
+            SignedWelcome(encode_wrapped_welcome(&wrapped)?),
             root,
         ))
     }
@@ -1362,36 +1361,35 @@ fn serialize_mls_message(msg: &MlsMessageOut) -> Result<Vec<u8>, MlsError> {
 
 // ─── CIRISEdge#331 (CC 5.4.4) signed-Welcome helpers ─────────────────
 
-/// Bridge a joiner's CIRIS-side KEX advertisement ([`PeerKexPubkeys`]) to
-/// the HPKE recipient public key ([`XWingRecipientPublic`], `pkR`) the
-/// §3.3 wrap seals under. Infallible since CIRISEdge#481 item 4: the
-/// advertisement type requires the ML-KEM-768 half, so the X-Wing KEM's
-/// input is complete by construction.
-fn xwing_public_from_kex(kex: &PeerKexPubkeys) -> XWingRecipientPublic {
-    XWingRecipientPublic {
-        x25519_pub: kex.x25519_pub,
-        mlkem768_pub: kex.mlkem768_pub.clone(),
-    }
+/// Stable refusal token: the A/V call's Welcome wrap is not yet on Verify
+/// 23's X-Wing HPKE. Verify 23.0.0 hard-cut the earlier X25519 + ML-KEM-768
+/// suite; an X-Wing recipient secret is made from a 32-byte seed (X-Wing
+/// §5.2), and the joiner's CIRIS KEX keys (a raw X25519 secret + an ML-KEM
+/// keypair) cannot become one. Which X-Wing key a call joiner holds is a
+/// protocol decision (step 2 of the v62 adopt).
+pub const CALL_WELCOME_XWING_NOT_PORTED: &str = "call_welcome_xwing_not_ported";
+
+fn call_welcome_not_ported(what: &str) -> MlsError {
+    MlsError::WelcomeWrapFailed(format!("{CALL_WELCOME_XWING_NOT_PORTED}: {what}"))
 }
 
-/// Bridge a joiner's own CIRIS KEX secret ([`OwnKexKeys`]) to the HPKE
-/// recipient secret ([`XWingRecipientSecret`], `skR`). Both ML-KEM-768
-/// halves (priv + pub, the latter bound into the X-Wing shared-secret
-/// salt) are required; a classical-only key is out-of-spec for 0x004D.
-fn xwing_secret_from_own(key_id: &str, own: &OwnKexKeys) -> Result<XWingRecipientSecret, MlsError> {
-    let mlkem768_priv = own
-        .mlkem768_priv
-        .clone()
-        .ok_or_else(|| MlsError::PeerLacksMlkem(key_id.to_string()))?;
-    let mlkem768_pub = own
-        .mlkem768_pub
-        .clone()
-        .ok_or_else(|| MlsError::PeerLacksMlkem(key_id.to_string()))?;
-    Ok(XWingRecipientSecret {
-        x25519_priv: own.x25519_priv,
-        mlkem768_priv,
-        mlkem768_pub,
-    })
+/// The joiner's X-Wing recipient public key. Refused by name: see
+/// [`CALL_WELCOME_XWING_NOT_PORTED`]. Runs BEFORE the roster mutation, so no
+/// epoch advances on the refusal.
+fn xwing_public_from_kex(kex: &PeerKexPubkeys) -> Result<XWingPublicKey, MlsError> {
+    let _ = kex;
+    Err(call_welcome_not_ported(
+        "the joiner advertises CIRIS KEX halves, not an X-Wing key",
+    ))
+}
+
+/// The joiner's X-Wing recipient secret. Refused by name: see
+/// [`CALL_WELCOME_XWING_NOT_PORTED`].
+fn xwing_secret_from_own(key_id: &str, own: &OwnKexKeys) -> Result<XWingSecretKey, MlsError> {
+    let _ = own;
+    Err(call_welcome_not_ported(&format!(
+        "{key_id} holds CIRIS KEX keys, not an X-Wing seed"
+    )))
 }
 
 /// Fold a wrap-side [`WelcomeWrapError`] into the MLS surface. On the
@@ -1409,6 +1407,7 @@ fn map_wrap_err(e: WelcomeWrapError) -> MlsError {
 
 /// Version tag for the [`SignedWelcome`] wire encoding. Bumped only on a
 /// wire-breaking change to [`encode_wrapped_welcome`].
+#[allow(dead_code)] // the v1 frame's codec, idle until the X-Wing frame is ported
 const SIGNED_WELCOME_WIRE_V1: u8 = 0x01;
 
 /// Append a `u32`-big-endian length prefix + `field` to `out`.
@@ -1417,6 +1416,7 @@ const SIGNED_WELCOME_WIRE_V1: u8 = 0x01;
 /// large fields (≤ a few KiB); `u32` is comfortably wide. A length that
 /// somehow exceeded `u32::MAX` would saturate — but that is unreachable
 /// for MLS/HPKE frames and asserted in debug builds.
+#[allow(dead_code)] // the v1 frame's codec, idle until the X-Wing frame is ported
 fn push_lp(out: &mut Vec<u8>, field: &[u8]) {
     debug_assert!(
         u32::try_from(field.len()).is_ok(),
@@ -1429,6 +1429,7 @@ fn push_lp(out: &mut Vec<u8>, field: &[u8]) {
 
 /// Read one `u32`-big-endian length-prefixed field from `buf` at
 /// `*cursor`, advancing the cursor past it. Fails closed on truncation.
+#[allow(dead_code)] // the v1 frame's codec, idle until the X-Wing frame is ported
 fn read_lp<'a>(buf: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], MlsError> {
     let start = *cursor;
     let len_end = start
@@ -1446,83 +1447,23 @@ fn read_lp<'a>(buf: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], MlsError> 
     Ok(&buf[len_end..field_end])
 }
 
-/// Serialize a [`WrappedWelcome`] to the self-describing [`SignedWelcome`]
-/// wire bytes. The layout is a version byte followed by length-prefixed
-/// fields in a fixed order; the 32-byte X25519 ephemeral pubkey is the
-/// one fixed-width field. `HpkeSealed` does not derive `serde`, so this
-/// is a small hand-rolled codec rather than a blanket serialization —
-/// its inverse is [`decode_wrapped_welcome`], round-trip-tested.
-fn encode_wrapped_welcome(w: &WrappedWelcome) -> Vec<u8> {
-    let enc = &w.hpke_sealed.encapsulation;
-    let mut out = Vec::new();
-    out.push(SIGNED_WELCOME_WIRE_V1);
-    push_lp(&mut out, enc.algorithm.as_bytes());
-    out.extend_from_slice(&enc.x25519_ephemeral_pub); // fixed 32 B
-    push_lp(&mut out, &enc.mlkem768_ciphertext);
-    push_lp(&mut out, &w.hpke_sealed.ciphertext);
-    push_lp(&mut out, &w.inviter_signature);
-    push_lp(&mut out, w.inviter_pk_id.as_bytes());
-    push_lp(&mut out, &w.inviter_pk_bytes);
-    out
+/// Serialize a [`WrappedWelcome`] to the [`SignedWelcome`] wire bytes.
+///
+/// The v1 layout framed the retired hybrid encapsulation (an X25519
+/// ephemeral pubkey + an ML-KEM-768 ciphertext); Verify 23's X-Wing
+/// encapsulation is one 1120-byte `ct_M ‖ ct_X`, and its frame is part of
+/// the unported call wrap. Refused by name ([`CALL_WELCOME_XWING_NOT_PORTED`]).
+fn encode_wrapped_welcome(w: &WrappedWelcome) -> Result<Vec<u8>, MlsError> {
+    let _ = w;
+    Err(call_welcome_not_ported("no X-Wing signed-welcome frame"))
 }
 
 /// Parse [`SignedWelcome`] wire bytes back into a [`WrappedWelcome`].
-/// Fails closed ([`MlsError::WelcomeWrapFailed`]) on any structural
-/// problem — wrong version, truncation, non-UTF-8 string field, wrong
-/// ephemeral-pubkey width, or trailing bytes — so a malformed frame is
-/// never handed to the crypto layer as if authenticated.
+/// Refused by name ([`CALL_WELCOME_XWING_NOT_PORTED`]): see
+/// [`encode_wrapped_welcome`]. Never hands a frame to the crypto layer.
 fn decode_wrapped_welcome(buf: &[u8]) -> Result<WrappedWelcome, MlsError> {
-    let mut cursor = 0usize;
-    let version = *buf
-        .first()
-        .ok_or_else(|| MlsError::WelcomeWrapFailed("empty signed-welcome frame".to_string()))?;
-    if version != SIGNED_WELCOME_WIRE_V1 {
-        return Err(MlsError::WelcomeWrapFailed(format!(
-            "unsupported signed-welcome wire version 0x{version:02X}"
-        )));
-    }
-    cursor += 1;
-
-    let algorithm = std::str::from_utf8(read_lp(buf, &mut cursor)?)
-        .map_err(|e| MlsError::WelcomeWrapFailed(format!("algorithm not UTF-8: {e}")))?
-        .to_string();
-
-    let eph_end = cursor
-        .checked_add(32)
-        .filter(|&e| e <= buf.len())
-        .ok_or_else(|| MlsError::WelcomeWrapFailed("truncated x25519 ephemeral pub".to_string()))?;
-    let mut x25519_ephemeral_pub = [0u8; 32];
-    x25519_ephemeral_pub.copy_from_slice(&buf[cursor..eph_end]);
-    cursor = eph_end;
-
-    let mlkem768_ciphertext = read_lp(buf, &mut cursor)?.to_vec();
-    let ciphertext = read_lp(buf, &mut cursor)?.to_vec();
-    let inviter_signature = read_lp(buf, &mut cursor)?.to_vec();
-    let inviter_pk_id = std::str::from_utf8(read_lp(buf, &mut cursor)?)
-        .map_err(|e| MlsError::WelcomeWrapFailed(format!("inviter_pk_id not UTF-8: {e}")))?
-        .to_string();
-    let inviter_pk_bytes = read_lp(buf, &mut cursor)?.to_vec();
-
-    if cursor != buf.len() {
-        return Err(MlsError::WelcomeWrapFailed(format!(
-            "trailing bytes after signed-welcome frame ({} unread)",
-            buf.len() - cursor
-        )));
-    }
-
-    Ok(WrappedWelcome {
-        hpke_sealed: HpkeSealed {
-            encapsulation: HybridHandshakeMsg {
-                algorithm,
-                x25519_ephemeral_pub,
-                mlkem768_ciphertext,
-            },
-            ciphertext,
-        },
-        inviter_signature,
-        inviter_pk_id,
-        inviter_pk_bytes,
-    })
+    let _ = buf;
+    Err(call_welcome_not_ported("no X-Wing signed-welcome frame"))
 }
 
 /// CIRISEdge#499 — derive this A/V epoch's **destination** secret,

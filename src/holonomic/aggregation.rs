@@ -147,7 +147,7 @@ pub fn assemble_tier_meta_v2(
     tier: u32,
     aggregation_algorithm_id: &str,
     source_member_ids: &[String],
-    member_masses: &[f64],
+    member_masses: &[u64],
     noise_floor_descriptor: &str,
 ) -> AggregationMetaV1 {
     assert_eq!(
@@ -155,6 +155,7 @@ pub fn assemble_tier_meta_v2(
         member_masses.len(),
         "source_member_ids and member_masses must be index-aligned"
     );
+    let committed = committed_masses(member_masses);
     assert_unique_source_ids(source_member_ids);
     let source_count =
         u32::try_from(source_member_ids.len()).expect("tier fan-in exceeds u32 wire range");
@@ -165,9 +166,9 @@ pub fn assemble_tier_meta_v2(
         tier,
         aggregation_algorithm_id: aggregation_algorithm_id.to_string(),
         source_count,
-        member_commitment: member_commitment(source_member_ids),
+        member_commitment: checked_member_commitment(source_member_ids),
         noise_floor_descriptor: noise_floor_descriptor.to_string(),
-        n_eff: effective_source_count(member_masses),
+        n_eff: checked_n_eff(&committed),
         // CIRISVerify#191 v3 fields — NEUTRAL and UNSIGNED at v2: the signing
         // preimage appends them only iff `version >= 3`, so a v2 tier's bytes
         // (and its golden vectors) are untouched. A v2 tier fails
@@ -216,7 +217,7 @@ pub fn assemble_tier_meta_v3(
     tier: u32,
     aggregation_algorithm_id: &str,
     source_member_ids: &[String],
-    member_masses: &[f64],
+    member_masses: &[u64],
     max_source_multiplicity: u32,
     noise_floor_descriptor: &str,
 ) -> AggregationMetaV1 {
@@ -229,12 +230,14 @@ pub fn assemble_tier_meta_v3(
     let source_count =
         u32::try_from(source_member_ids.len()).expect("tier fan-in exceeds u32 wire range");
 
-    // §19.7.1.3 mass commitment: Merkle root over (member_id, fixed-point mass),
-    // pinned at MASS_FIXED_POINT_SCALE = 1e6 verify-side.
+    // §19.7.1.3 mass commitment: Merkle root over (member_id, committed mass),
+    // the committed mass being `mass_to_fixed(w_i, W)` (CC 6.1.2.3), and n_eff
+    // is computed over those same integers, never over a real-valued share.
+    let committed = committed_masses(member_masses);
     let mass_leaves: Vec<(String, u64)> = source_member_ids
         .iter()
         .cloned()
-        .zip(member_masses.iter().map(|m| mass_to_fixed(*m)))
+        .zip(committed.iter().copied())
         .collect();
 
     AggregationMetaV1 {
@@ -244,12 +247,38 @@ pub fn assemble_tier_meta_v3(
         tier,
         aggregation_algorithm_id: aggregation_algorithm_id.to_string(),
         source_count,
-        member_commitment: member_commitment(source_member_ids),
+        member_commitment: checked_member_commitment(source_member_ids),
         noise_floor_descriptor: noise_floor_descriptor.to_string(),
-        n_eff: effective_source_count(member_masses),
+        n_eff: checked_n_eff(&committed),
         max_source_multiplicity,
-        mass_commitment: mass_commitment(&mass_leaves),
+        mass_commitment: mass_commitment(&mass_leaves)
+            .expect("source ids were checked unique above (CC 6.1.1)"),
     }
+}
+
+/// CC 6.1.2.3: the committed masses `m_i = mass_to_fixed(w_i, W)` of a fold,
+/// `W = Σ w_i` (saturating). `w_i` is the member's integer content mass (the
+/// L1 norm of its resampled payload).
+fn committed_masses(content_masses: &[u64]) -> Vec<u64> {
+    let total = content_masses
+        .iter()
+        .fold(0u64, |acc, w| acc.saturating_add(*w));
+    content_masses
+        .iter()
+        .map(|w| mass_to_fixed(*w, total))
+        .collect()
+}
+
+fn checked_member_commitment(source_member_ids: &[String]) -> [u8; 32] {
+    member_commitment(source_member_ids).expect("source ids were checked unique above (CC 6.1.1)")
+}
+
+/// # Panics
+///
+/// When the fold holds more than verify's per-fold source ceiling (CC 6.1.2.3),
+/// the same class as the `u32` fan-in panic above.
+fn checked_n_eff(committed: &[u64]) -> u32 {
+    effective_source_count(committed).expect("fold exceeds the CC 6.1.2.3 per-fold source ceiling")
 }
 
 #[cfg(test)]

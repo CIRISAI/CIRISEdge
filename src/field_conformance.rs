@@ -1219,24 +1219,17 @@ fn check_liveness() -> Result<(), String> {
 #[allow(clippy::similar_names)]
 fn check_welcome_wrap() -> Result<(), String> {
     use crate::mls::{unwrap_welcome, wrap_welcome, FederationDirectoryEntry, WelcomeWrapError};
-    use ciris_crypto::hpke::{XWingRecipientPublic, XWingRecipientSecret, HPKE_SUITE_ID};
-    use ciris_crypto::{ml_kem, x25519, MlDsa65Signer, MlDsa65Verifier, PqcSigner, PqcVerifier};
+    use ciris_crypto::hpke::HPKE_SUITE_ID;
+    use ciris_crypto::xwing::{XWingSecretKey, XWING_CIPHERTEXT_LEN};
+    use ciris_crypto::{MlDsa65Signer, MlDsa65Verifier, PqcSigner, PqcVerifier};
 
-    if HPKE_SUITE_ID != b"HPKE-xwing-hkdf-sha256-aes256gcm-v1" {
-        return Err("HPKE_SUITE_ID must be the section's byte literal".into());
+    // RFC 9180 §5.1: "HPKE" ‖ KEM 0x647a (X-Wing) ‖ KDF 0x0001 ‖ AEAD 0x0002.
+    if HPKE_SUITE_ID != [b'H', b'P', b'K', b'E', 0x64, 0x7a, 0x00, 0x01, 0x00, 0x02] {
+        return Err("HPKE_SUITE_ID must be the section's RFC 9180 suite id".into());
     }
     let crypto = |e: ciris_crypto::CryptoError| format!("crypto: {e}");
-    let (x_sk, x_pk) = x25519::generate_ephemeral_keypair().map_err(crypto)?;
-    let (k_sk, k_pk) = ml_kem::generate_keypair().map_err(crypto)?;
-    let invitee_pk = XWingRecipientPublic {
-        x25519_pub: x_pk,
-        mlkem768_pub: k_pk.clone(),
-    };
-    let invitee_sk = XWingRecipientSecret {
-        x25519_priv: x_sk,
-        mlkem768_priv: k_sk,
-        mlkem768_pub: k_pk,
-    };
+    let invitee_sk = XWingSecretKey::generate().map_err(crypto)?;
+    let invitee_pk = invitee_sk.public_key();
     let inviter = MlDsa65Signer::new().map_err(crypto)?;
     let inviter_pk = inviter.public_key().map_err(crypto)?;
     let directory = |pk: Vec<u8>| {
@@ -1251,13 +1244,16 @@ fn check_welcome_wrap() -> Result<(), String> {
     let wrapped = wrap_welcome(&inviter, "inviter-872", &invitee_pk, b"welcome", b"grp")
         .map_err(|e| format!("wrap: {e}"))?;
 
-    // The signature covers x25519_eph || u32_be(len(ct)) || ct, built here
-    // from the section rather than from the helper the wrap calls.
-    let enc = &wrapped.hpke_sealed.encapsulation;
-    let ct_len = u32::try_from(enc.mlkem768_ciphertext.len()).map_err(|e| e.to_string())?;
-    let mut spec = enc.x25519_ephemeral_pub.to_vec();
-    spec.extend_from_slice(&ct_len.to_be_bytes());
-    spec.extend_from_slice(&enc.mlkem768_ciphertext);
+    // The signature covers the X-Wing encapsulation `ct_M ‖ ct_X` as sent
+    // (1120 bytes, no framing), built here from the section rather than from
+    // the helper the wrap calls.
+    let spec = wrapped.hpke_sealed.encapsulation.clone();
+    if spec.len() != XWING_CIPHERTEXT_LEN {
+        return Err(format!(
+            "the encapsulation must be {XWING_CIPHERTEXT_LEN} bytes, got {}",
+            spec.len()
+        ));
+    }
     if !MlDsa65Verifier::new()
         .verify(&inviter_pk, &spec, &wrapped.inviter_signature)
         .map_err(crypto)?

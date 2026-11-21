@@ -1257,24 +1257,20 @@ impl<F: ciris_persist::federation::FederationDirectory + ?Sized> StreamKeyVerifi
         ed25519_sig_b64: &str,
         ml_dsa_65_sig_b64: &str,
     ) -> Result<(), String> {
-        use ciris_persist::prelude::{HybridPolicy, VerifyOutcome};
-        match ciris_persist::prelude::verify_hybrid_via_directory(
-            self,
-            signed,
-            key_id,
-            ed25519_sig_b64,
-            Some(ml_dsa_65_sig_b64),
-            HybridPolicy::Strict,
-            None,
-        )
-        .await
-        {
-            Ok(VerifyOutcome::HybridVerified) => Ok(()),
-            Ok(other) => Err(format!("not hybrid-verified: {other:?}")),
-            Err(e) => Err(e.to_string()),
-        }
+        // persist v62 deleted the bound-hybrid verify; a stream key binding
+        // is signed with ONE composite (Verify 23.4.0's StreamKeyBinding v2).
+        // Until that port, every binding is refused by name.
+        let _ = (signed, ed25519_sig_b64, ml_dsa_65_sig_b64, self);
+        Err(format!(
+            "{STREAM_KEY_BINDING_COMPOSITE_NOT_PORTED}: the binding from {key_id} carries the \
+             retired Ed25519 + ML-DSA-65 pair"
+        ))
     }
 }
+
+/// Stable refusal token: an A/V stream key binding is not yet verified under
+/// one composite signature (persist v62 removed the pair verify).
+pub const STREAM_KEY_BINDING_COMPOSITE_NOT_PORTED: &str = "stream_key_binding_composite_not_ported";
 
 /// [`StreamKeyVerifier`] over a shared persist directory handle (a
 /// `dyn FederationDirectory` cannot itself be made a `dyn StreamKeyVerifier`).

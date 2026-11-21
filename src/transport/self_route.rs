@@ -69,7 +69,9 @@ use ciris_persist::federation::self_at_login::{
     TRANSIT_KEX_PUBKEYS_MEMBER, TRANSIT_KEX_X25519_MEMBER,
 };
 use ciris_persist::prelude::ceg_produce_canonicalize;
-use ciris_verify_core::transport_binding::TransportBindingSignature;
+// persist v62: the wire-only stand-in for Verify's retired pair container
+// (serde-identical); every persist door refuses the earlier form by name.
+use ciris_persist::federation::types::RetiredPairSignature as TransportBindingSignature;
 
 use crate::identity::LocalSigner;
 use crate::verify::RootingDirectory;

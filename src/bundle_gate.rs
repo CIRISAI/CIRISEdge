@@ -75,16 +75,25 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
 use ciris_persist::federation::self_at_login::BindingProvenance;
-use ciris_persist::federation::trust_root::{capability_roots_to_trusted_root, ConferralPlane};
-use ciris_persist::federation::{FederationDirectory, KeyRecord as PersistKeyRecord};
-use ciris_verify_core::build_attestation_bundle::{
-    verify_build_attestation_bundle, BundleRejection, BundleVerdict, BUILD_ATTESTATION_BUNDLE_KIND,
-};
+use ciris_persist::federation::KeyRecord as PersistKeyRecord;
 use ciris_verify_core::ceg_outbox::SignedCegObject;
-use ciris_verify_core::manifest_contribution::{
-    PipelineBlessing, WalkPlane, MANIFEST_PUBLISH_SCOPE,
-};
 use ciris_verify_core::threshold::ThresholdMember;
+
+/// The `SignedCegObject.kind` of a build-attestation bundle (the value Verify
+/// ≤ 23.3 exported as `build_attestation_bundle::BUILD_ATTESTATION_BUNDLE_KIND`).
+/// Verify 23.4.0 removed the pair-signed bundle; edge keeps the kind only to
+/// shape-check what it stores.
+pub const BUILD_ATTESTATION_BUNDLE_KIND: &str = "build_attestation_bundle";
+
+/// The scope a build pipeline's standing names (CC 3.1.2.1; Verify ≤ 23.3's
+/// `manifest_contribution::MANIFEST_PUBLISH_SCOPE`).
+pub const MANIFEST_PUBLISH_SCOPE: &str = "infra:attest";
+
+/// Stable refusal token: Verify 23.4.0 removed the pair-signed build-attestation
+/// bundle (`build_attestation_bundle`, `manifest_contribution`) and its
+/// edition-2 successor is not ported, so no bundle verifies. Under the gate a
+/// refusal only ever downgrades a durable save (fail-closed).
+pub const BUNDLE_GATE_NOT_PORTED: &str = "bundle_gate_not_ported";
 
 /// Hard byte cap on a registered peer bundle. A real bundle is a presenter
 /// hybrid signature + the carried pipeline-signed manifest (+ an optional
@@ -168,31 +177,11 @@ pub enum BundleRegisterError {
     NoTransport,
 }
 
-/// One stored bundle: the raw bytes plus (when set) what the last
-/// verification of exactly these bytes established — the verdict cache. Only
-/// VERIFIED outcomes are cached; a refusal is never cached, so a late-arriving
-/// directory row (the pipeline record replicating in after registration)
-/// flips the gate on the next Rooted save rather than pinning the downgrade
-/// (the transit-gate don't-cache-refusals honesty rule, CIRISEdge#430).
+/// One stored bundle: the raw bytes. (The verdict cache went with the
+/// pair-signed bundle, Verify 23.4.0: nothing verifies, so nothing is cached.)
 #[derive(Debug, Clone)]
 struct StoredPeerBundle {
     bytes: Vec<u8>,
-    verified: Option<VerifiedBundle>,
-}
-
-/// CIRISEdge#793 — what a verification of one bundle's bytes established.
-/// The bytes-dependent work (decode, the signature chain against the pinned
-/// rows) is cached against `sha256`. The pipeline's STANDING is not a
-/// property of the bytes (CC 3.1.2.1: the reader evaluates it at use, and a
-/// withdrawal, a dropped root or a de-rooted root changes it with the bundle
-/// unchanged), so the blessing the verification ran under is kept only to be
-/// compared with a fresh [`pipeline_blessing`] at every use, and it is
-/// reader-relative: a cached verdict serves only the reader it was asked for.
-#[derive(Debug, Clone)]
-struct VerifiedBundle {
-    sha256: [u8; 32],
-    reader_key_id: String,
-    blessing: PipelineBlessing,
 }
 
 /// CIRISEdge#437 — per-peer store of presented build-attestation bundles.
@@ -243,7 +232,6 @@ impl PeerBundleStore {
             key_id.to_string(),
             StoredPeerBundle {
                 bytes: bytes.to_vec(),
-                verified: None,
             },
         );
         Ok(())
@@ -257,76 +245,6 @@ impl PeerBundleStore {
             .expect("peer bundle store poisoned")
             .get(key_id)
             .map(|b| b.bytes.clone())
-    }
-
-    /// Record that the bytes hashing to `sha256` verified for `key_id`, read
-    /// by `reader_key_id`, under the standing `verdict` names (CIRISEdge#793:
-    /// kept to be re-checked at each use, never trusted from the cache).
-    /// No-op if the stored bytes have changed since (a racing re-register
-    /// must not inherit the old bytes' verdict).
-    pub fn note_verified(
-        &self,
-        key_id: &str,
-        sha256: [u8; 32],
-        reader_key_id: &str,
-        verdict: &BundleVerdict,
-    ) {
-        let mut map = self.inner.lock().expect("peer bundle store poisoned");
-        if let Some(entry) = map.get_mut(key_id) {
-            if sha256_of(&entry.bytes) == sha256 {
-                entry.verified = Some(VerifiedBundle {
-                    sha256,
-                    reader_key_id: reader_key_id.to_owned(),
-                    blessing: PipelineBlessing {
-                        pipeline_key_id: verdict.build.attested_by.clone(),
-                        standing: verdict.build.standing.clone(),
-                    },
-                });
-            }
-        }
-    }
-
-    /// Is `key_id`'s stored bundle already verified at exactly these bytes?
-    /// The bytes' answer only — whether the pipeline still has standing is
-    /// asked at use ([`gated_save_provenance`], CIRISEdge#793).
-    #[must_use]
-    pub fn is_verified(&self, key_id: &str, sha256: [u8; 32]) -> bool {
-        self.inner
-            .lock()
-            .expect("peer bundle store poisoned")
-            .get(key_id)
-            .is_some_and(|b| b.verified.as_ref().is_some_and(|v| v.sha256 == sha256))
-    }
-
-    /// CIRISEdge#793 — the blessing `key_id`'s bundle verified under, if
-    /// these exact bytes verified for `reader_key_id`. The caller re-resolves
-    /// the standing and compares; this never answers "still has standing".
-    fn verified_blessing(
-        &self,
-        key_id: &str,
-        sha256: [u8; 32],
-        reader_key_id: &str,
-    ) -> Option<PipelineBlessing> {
-        self.inner
-            .lock()
-            .expect("peer bundle store poisoned")
-            .get(key_id)
-            .and_then(|b| b.verified.as_ref())
-            .filter(|v| v.sha256 == sha256 && v.reader_key_id == reader_key_id)
-            .map(|v| v.blessing.clone())
-    }
-
-    /// CIRISEdge#793 — drop `key_id`'s cached verdict (its pipeline lost
-    /// standing): the next use verifies from scratch.
-    fn forget_verified(&self, key_id: &str) {
-        if let Some(entry) = self
-            .inner
-            .lock()
-            .expect("peer bundle store poisoned")
-            .get_mut(key_id)
-        {
-            entry.verified = None;
-        }
     }
 
     /// Number of peers with a stored bundle.
@@ -378,8 +296,9 @@ pub enum BundleGateRefusal {
     /// A directory read failed (transient) — refuse now, retry at the next
     /// Rooted save (refusals are never cached).
     DirectoryUnavailable(String),
-    /// The pins held; verify's fail-closed chain rejected the bundle.
-    Rejected(BundleRejection),
+    /// The pair-signed bundle chain is retired (Verify 23.4.0) and its
+    /// edition-2 successor is not ported: [`BUNDLE_GATE_NOT_PORTED`].
+    NotPorted,
 }
 
 impl std::fmt::Display for BundleGateRefusal {
@@ -401,7 +320,11 @@ impl std::fmt::Display for BundleGateRefusal {
                 "pipeline key {key_id} holds infra:attest on neither standing plane"
             ),
             Self::DirectoryUnavailable(e) => write!(f, "directory unavailable: {e}"),
-            Self::Rejected(r) => write!(f, "bundle rejected: {r}"),
+            Self::NotPorted => write!(
+                f,
+                "{BUNDLE_GATE_NOT_PORTED}: the build-attestation bundle chain is not ported \
+                 (Verify 23.4.0 removed the pair-signed bundle)"
+            ),
         }
     }
 }
@@ -410,10 +333,6 @@ impl std::fmt::Display for BundleGateRefusal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum BundleGateVerdict {
-    /// The full CIRISVerify#181 chain held; the boxed [`BundleVerdict`]
-    /// carries the measurements (presenter, independently-rooted build
-    /// facts, transparency-leg result).
-    Verified(Box<BundleVerdict>),
     /// No verdict — a typed edge-side refusal or verify-side rejection.
     Refused(BundleGateRefusal),
 }
@@ -472,76 +391,6 @@ pub fn threshold_member_from_row(row: &PersistKeyRecord) -> ThresholdMember {
     }
 }
 
-/// CC 3.1.2.1 (rc6 22ea349) — does `pipeline_key_id` hold `infra:attest`,
-/// asked from `reader_key_id`'s trust root? Both standing planes, in order,
-/// and `None` only when both say no:
-///
-/// 1. persist's capability walk, `capability_roots_to_trusted_root(dir,
-///    reader, pipeline, "infra:attest")` — reader-relative: a grant from a
-///    root this node accepts. Its `AccordCoScrub` arm answers the ceremony
-///    question (the co-scrubbed role, not withdrawn) for a subject that is
-///    also a valid root, so it maps to [`PipelineBlessing::accord_role`], as
-///    CIRISRegistry's door does.
-/// 2. Only if the walk finds nothing: `admission::is_infra_attest_effective`
-///    — the accord co-scrub of `infra:attest` onto the pipeline's own key
-///    record, minus any quorum withdrawal. Not reader-relative.
-///
-/// # Errors
-///
-/// A directory read failure from either plane (transient; the caller refuses
-/// now and asks again at the next save).
-pub async fn pipeline_blessing(
-    directory: &dyn FederationDirectory,
-    reader_key_id: &str,
-    pipeline_key_id: &str,
-) -> Result<Option<PipelineBlessing>, ciris_persist::federation::Error> {
-    if let Some(grant) = capability_roots_to_trusted_root(
-        directory,
-        reader_key_id,
-        pipeline_key_id,
-        MANIFEST_PUBLISH_SCOPE,
-    )
-    .await?
-    {
-        let conferred = |plane| {
-            PipelineBlessing::conferred(
-                pipeline_key_id,
-                grant.root_key_id.clone(),
-                grant.grant_attestation_id.clone(),
-                plane,
-            )
-        };
-        return Ok(Some(match grant.conferral_plane {
-            ConferralPlane::Delegation => conferred(WalkPlane::Delegation),
-            ConferralPlane::FamilyQuorum => conferred(WalkPlane::FamilyQuorum),
-            ConferralPlane::AccordCoScrub => PipelineBlessing::accord_role(pipeline_key_id),
-        }));
-    }
-    let by_role =
-        ciris_persist::federation::admission::is_infra_attest_effective(directory, pipeline_key_id)
-            .await?;
-    Ok(by_role.then(|| PipelineBlessing::accord_role(pipeline_key_id)))
-}
-
-/// The pure verification core: verify `bundle` against directory rows and a
-/// [`PipelineBlessing`] the caller already pinned. Split from the
-/// directory-reading seam
-/// ([`crate::verify::RootingDirectory::verify_peer_build_bundle`]) so the
-/// crypto chain is unit-testable against the EXACT stored row shapes.
-pub fn verify_bundle_with_directory_rows(
-    bundle: &SignedCegObject,
-    presenter_row: &PersistKeyRecord,
-    pipeline_row: &PersistKeyRecord,
-    blessing: &PipelineBlessing,
-) -> BundleGateVerdict {
-    let presenter = threshold_member_from_row(presenter_row);
-    let pipeline_member = threshold_member_from_row(pipeline_row);
-    match verify_build_attestation_bundle(bundle, &presenter, &pipeline_member, blessing) {
-        Ok(verdict) => BundleGateVerdict::Verified(Box::new(verdict)),
-        Err(rejection) => BundleGateVerdict::Refused(BundleGateRefusal::Rejected(rejection)),
-    }
-}
-
 /// CIRISEdge#437 — the single choke the durable write-through runs its
 /// provenance through. Returns the provenance to PERSIST (the live map is
 /// never touched here — routing ≠ trust).
@@ -585,66 +434,10 @@ pub async fn gated_save_provenance(
         );
         return BindingProvenance::Advisory;
     };
-    let digest = sha256_of(&bytes);
-    if let Some(cached) = bundles.verified_blessing(key_id, digest, reader_key_id) {
-        match rooting
-            .pipeline_standing(reader_key_id, &cached.pipeline_key_id)
-            .await
-        {
-            Ok(Some(now)) if now == cached => {
-                tracing::debug!(
-                    key_id,
-                    "CIRISEdge#437 bundle_gate: cached verified bundle, standing re-checked \
-                     (CIRISEdge#793) — Rooted durable save proceeds"
-                );
-                return BindingProvenance::Rooted;
-            }
-            // The standing moved planes or roots: verify again under it.
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                bundles.forget_verified(key_id);
-                tracing::warn!(
-                    key_id,
-                    gate = mode.as_str(),
-                    pipeline = %cached.pipeline_key_id,
-                    refusal = "pipeline_without_standing",
-                    "history: CIRISEdge#793 bundle_gate: Rooted DURABLE save DOWNGRADED to Advisory — the \
-                     cached bundle's pipeline no longer holds infra:attest on either standing \
-                     plane from this node (withdrawn, or its root is no longer accepted)"
-                );
-                return BindingProvenance::Advisory;
-            }
-            Err(refusal) => {
-                tracing::warn!(
-                    key_id,
-                    gate = mode.as_str(),
-                    refusal = %refusal,
-                    "history: CIRISEdge#793 bundle_gate: Rooted DURABLE save DOWNGRADED to Advisory — the \
-                     cached bundle's standing could not be re-checked (refusals are not cached; \
-                     the next Rooted save asks again)"
-                );
-                return BindingProvenance::Advisory;
-            }
-        }
-    }
     match rooting
         .verify_peer_build_bundle(reader_key_id, key_id, &bytes)
         .await
     {
-        BundleGateVerdict::Verified(verdict) => {
-            bundles.note_verified(key_id, digest, reader_key_id, &verdict);
-            tracing::info!(
-                key_id,
-                target = %verdict.build.target,
-                build_id = %verdict.build.build_id,
-                binary_version = %verdict.build.binary_version,
-                standing = verdict.build.standing.plane_str(),
-                transparency = ?verdict.transparency,
-                "CIRISEdge#437 bundle_gate: peer bundle VERIFIED against directory pins — \
-                 Rooted durable save proceeds"
-            );
-            BindingProvenance::Rooted
-        }
         BundleGateVerdict::Refused(refusal) => {
             tracing::warn!(
                 key_id,

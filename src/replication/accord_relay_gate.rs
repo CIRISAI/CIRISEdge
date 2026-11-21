@@ -52,9 +52,9 @@
 //!
 //! ## Zero trust logic here
 //!
-//! The whole verdict is persist's — [`may_relay_accord_participation`] for an
-//! [`AccordParticipation`], [`may_relay_accord_attestation`] for an `accord:*`
-//! attestation. Seated signer AND a live `delegates_to(self → root)`. This
+//! The whole verdict is persist's — [`may_relay_accord_attestation`] for an
+//! `accord:*` attestation (the v1 accord-participation verb is retired with
+//! Verify 23.4.0's `accord_live_quorum`). Seated signer AND a live `delegates_to(self → root)`. This
 //! module resolves, caches, and enforces; it decides nothing. It does not
 //! re-derive seating, roster membership, edge existence, **or which accord a row
 //! belongs to**, and the family classification of a dimension is persist's
@@ -145,11 +145,10 @@ use std::time::{Duration, Instant};
 
 use ciris_persist::federation::admission::check_row_column_binding;
 use ciris_persist::federation::trust_root::{
-    accord_root_claim, may_relay_accord_attestation, may_relay_accord_participation,
-    AccordRootClaim, RelayRefusal as PersistRelayRefusal, RelayVerdict,
+    accord_root_claim, may_relay_accord_attestation, AccordRootClaim,
+    RelayRefusal as PersistRelayRefusal, RelayVerdict,
 };
 use ciris_persist::federation::{Attestation, FederationDirectory};
-use ciris_verify_core::accord_live_quorum::AccordParticipation;
 
 /// How long one resolved [`RelayVerdict`] stays usable before the gate
 /// re-resolves it.
@@ -320,24 +319,6 @@ pub struct AccordRelaySubject {
 }
 
 impl AccordRelaySubject {
-    /// The subject of an [`AccordParticipation`] — `family_key_id` (*"the accord
-    /// family this decision is for"*) and `member_id` (the seat), both inside
-    /// the bytes the holder's hybrid threshold signature covers
-    /// (`AccordParticipation::canonical_bytes`).
-    ///
-    /// This is the shape persist's [`may_relay_accord_participation`] was
-    /// written for, and [`AccordRelayGate::may_relay_participation`] calls that
-    /// verb rather than re-deriving the pair — this constructor exists for the
-    /// CACHE KEY, so a participation and an attestation under the same root
-    /// share one entry.
-    #[must_use]
-    pub fn of_participation(participation: &AccordParticipation) -> Self {
-        Self {
-            root_ref: participation.family_key_id.clone(),
-            signer_key_id: participation.member_id.clone(),
-        }
-    }
-
     /// The subject of an `accord:*` attestation ROW — persist's two pure gates,
     /// in persist's own order, and no edge parsing at all.
     ///
@@ -786,60 +767,6 @@ impl AccordRelayGate {
             Ok(row) => self.may_relay_row(&row, now).await,
             Err(refusal) => RelayDecision::Refused(refusal),
         }
-    }
-
-    /// **The entry point for an [`AccordParticipation`]** — persist's
-    /// [`may_relay_accord_participation`], which reads `family_key_id` and
-    /// `member_id` out of the holder's signed canonical bytes itself.
-    ///
-    /// The verb is called directly rather than fed a pair edge derived, so the
-    /// mapping object → `(root, signer)` has exactly one owner (persist).
-    /// [`AccordRelaySubject::of_participation`] supplies only the CACHE KEY, and
-    /// a test pins the two against each other.
-    ///
-    /// This is the plane CIRISPersist#731's verb was written for
-    /// ([`AccordQuorumEvidence`](ciris_persist::federation::accord_carriage::AccordQuorumEvidence),
-    /// the #474 cursor plane). Edge does not yet route that plane through this
-    /// gate — see the module report — so this is the gate's readiness for it,
-    /// not a live serve path.
-    pub async fn may_relay_participation(
-        &self,
-        participation: &AccordParticipation,
-        now: Instant,
-    ) -> RelayDecision {
-        let Some(us) = self.self_key_id.as_deref() else {
-            return RelayDecision::Refused(RelayRefusal::NoLocalIdentity);
-        };
-        let subject = AccordRelaySubject::of_participation(participation);
-        let gen_at_miss = {
-            let guard = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match guard.get_fresh(&subject, now) {
-                Some(verdict) => return decision_of(verdict),
-                None => guard.generation,
-            }
-        };
-        let verdict =
-            match may_relay_accord_participation(&*self.directory, us, participation).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(
-                        member = %participation.member_id,
-                        family = %participation.family_key_id,
-                        error = %e,
-                        "accord participation relay verdict resolve FAILED — carriage refused \
-                         as `unresolved` until the next resolve (fail-closed, workstream F)"
-                    );
-                    return RelayDecision::Refused(RelayRefusal::Unresolved);
-                }
-            };
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .commit(&subject, verdict, gen_at_miss, now);
-        decision_of(verdict)
     }
 
     /// Drop cached verdicts a state change naming `key_id` could falsify.

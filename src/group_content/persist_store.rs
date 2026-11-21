@@ -178,11 +178,12 @@ impl PersistGroupContentStore {
         )
         .await
         .map_err(|e| format!("hybrid local signer for {}: {e}", signer.key_id))?;
-        let engine = ciris_persist::Engine::from_shared_with_local(
+        let engine = ciris_persist::Engine::try_from_shared_with_local(
             backend.clone(),
             signer.classical.clone(),
             Some(Arc::new(local)),
-        );
+        )
+        .map_err(|e| format!("persist engine for {}: {e}", signer.key_id))?;
         // CIRISEdge#768 — tell the SHARED backend which key is this node
         // (persist#607). `Engine::from_shared_with_local` does not, and persist
         // otherwise learns it only inside `register_self_federation_key`, which

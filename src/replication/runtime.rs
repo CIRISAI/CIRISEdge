@@ -1967,6 +1967,14 @@ impl ReplicationRuntime {
         // common path.
         // CIRISEdge#881 — the bundle's seated serve nodes round with this node
         // on the bootstrap planes whether or not consent names any peer.
+        // persist v62: the genesis is a directory read; load the snapshot
+        // the sync readers use (absent ⇒ empty, the runtime still starts).
+        if let Err(e) = crate::genesis_seats::refresh_genesis_seats(&*directory).await {
+            tracing::warn!(
+                error = %e,
+                "genesis in force could not be read; the bundle seats stay as last read"
+            );
+        }
         let serve_nodes = crate::edge::baked_canonical_genesis_ids();
         let bundle_directory = Arc::clone(&directory);
         let (bundle_peers, bundle_skipped) = bundle_bootstrap_peers_held(

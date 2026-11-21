@@ -160,10 +160,12 @@ impl LivePeerObligations {
             directory,
             local: local.into(),
             recognised,
-            bundle_seats: ciris_persist::federation::genesis::canonical_genesis_bundle()
-                .serve_nodes
-                .iter()
-                .map(|sr| sr.record.key_id.clone())
+            // persist v62: the genesis in force, as the snapshot
+            // `genesis_seats::refresh_genesis_seats` last loaded (empty
+            // pre-genesis).
+            bundle_seats: crate::genesis_seats::genesis_seats()
+                .seat_ids()
+                .into_iter()
                 .collect(),
             send_set,
             memo: tokio::sync::Mutex::new(None),

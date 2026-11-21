@@ -104,6 +104,7 @@ pub mod emission;
 pub mod events;
 pub mod ffi;
 pub mod field_conformance;
+pub mod genesis_seats;
 pub mod handler;
 // v3.9.0 Layer 1 Task D introduced consent-decay (gated under
 // `holonomic-consent-decay`); v3.10.0 lands the four-piece holonomic
@@ -453,9 +454,9 @@ pub use transport::{
     InboundFrame, NullTransport, Transport, TransportError, TransportId, TransportSendOutcome,
 };
 pub use verify::{
-    AccordHolderKey, HybridPolicy, ProvenanceChain, ProvenanceLink, RootingDirectory,
-    RootingRejection, RootingVerdict, VerifiedEnvelope, VerifiedTrace, VerifyDirectory,
-    VerifyError, VerifyOutcome, VerifyPipeline,
+    AccordHolderKey, PeerRooting, ProvenanceChain, ProvenanceLink, RootingDirectory,
+    RootingRejection, VerifiedEnvelope, VerifiedTrace, VerifyDirectory, VerifyError, VerifyOutcome,
+    VerifyPipeline,
 };
 
 // ─── UniFFI scaffolding — v0.13.0 (CIRISEdge#36 GO) ─────────────────

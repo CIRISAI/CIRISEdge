@@ -9648,8 +9648,8 @@ impl FederationDirectoryReplicationBridge {
             }
         };
         for root in my_roots.iter().filter(|r| their_roots.contains(r)) {
-            let ours = trust_root_valid(dir, &mine, root).await;
-            let theirs_v = trust_root_valid(dir, &theirs, root).await;
+            let ours = trust_root_valid(dir, &mine, root, now).await;
+            let theirs_v = trust_root_valid(dir, &theirs, root, now).await;
             match (ours, theirs_v) {
                 (Ok(a), Ok(b)) if a.valid && b.valid => {
                     tracing::debug!(
@@ -10156,6 +10156,7 @@ impl FederationDirectoryReplicationBridge {
             local,
             peer_key_id,
             Self::SERVE_CAPABILITY,
+            chrono::Utc::now(),
         )
         .await
         {

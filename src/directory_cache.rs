@@ -124,7 +124,7 @@ pub struct DirectoryRecord {
 }
 
 /// Plain-data X-Wing public key. Mirrors
-/// [`ciris_crypto::hpke::XWingRecipientPublic`] but as
+/// [`ciris_crypto::xwing::XWingPublicKey`]'s two halves but as
 /// `Serialize`/`Deserialize` so directory entries can ride the
 /// anti-entropy stream.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -135,21 +135,16 @@ pub struct XWingPublic {
     pub mlkem768_pub: Vec<u8>,
 }
 
-impl From<XWingPublic> for ciris_crypto::hpke::XWingRecipientPublic {
-    fn from(p: XWingPublic) -> Self {
-        Self {
-            x25519_pub: p.x25519_pub,
-            mlkem768_pub: p.mlkem768_pub,
-        }
-    }
-}
-
-impl From<&XWingPublic> for ciris_crypto::hpke::XWingRecipientPublic {
-    fn from(p: &XWingPublic) -> Self {
-        Self {
-            x25519_pub: p.x25519_pub,
-            mlkem768_pub: p.mlkem768_pub.clone(),
-        }
+impl XWingPublic {
+    /// The X-Wing public key `pk_M ‖ pk_X` (draft-connolly-cfrg-xwing-kem-11)
+    /// these halves encode, the recipient Verify 23's HPKE seals to.
+    ///
+    /// # Errors
+    /// A half of the wrong length.
+    pub fn to_xwing(
+        &self,
+    ) -> Result<ciris_crypto::xwing::XWingPublicKey, ciris_crypto::CryptoError> {
+        ciris_crypto::xwing::XWingPublicKey::from_halves(&self.mlkem768_pub, &self.x25519_pub)
     }
 }
 
@@ -255,7 +250,9 @@ impl DirectoryCache {
             g.get(pk_id).map(|r| FederationDirectoryEntry {
                 pk_id: r.federation_id.clone(),
                 ml_dsa_pk: r.ml_dsa_pk.clone(),
-                x_wing_pk: r.x_wing_pk.as_ref().map(Into::into),
+                // A record whose halves are not an X-Wing key carries none:
+                // nothing seals to a key that does not parse.
+                x_wing_pk: r.x_wing_pk.as_ref().and_then(|p| p.to_xwing().ok()),
             })
         }
     }
@@ -365,8 +362,8 @@ mod tests {
             x25519_pub: [0x42; 32],
             mlkem768_pub: vec![0x11; 1184],
         };
-        let recipient: ciris_crypto::hpke::XWingRecipientPublic = (&p).into();
-        assert_eq!(recipient.x25519_pub, p.x25519_pub);
-        assert_eq!(recipient.mlkem768_pub, p.mlkem768_pub);
+        let recipient = p.to_xwing().unwrap();
+        assert_eq!(recipient.x25519(), p.x25519_pub);
+        assert_eq!(recipient.ml_kem_768(), p.mlkem768_pub.as_slice());
     }
 }

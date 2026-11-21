@@ -60,6 +60,7 @@
 //! `serde_json::Map` is alphabetical-key ordered, which is the WRONG
 //! discipline for a signed wire shape).
 
+use ciris_verify_core::substrate::preimage::Preimage;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -276,14 +277,23 @@ impl FountainHoldingClaim {
     #[must_use]
     #[allow(clippy::cast_sign_loss)] // observed_at_unix_ms is a unix-ms timestamp; i64→u64 is bit-preserving and byte-identical.
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        ciris_verify_core::substrate::fountain::FountainHoldingClaim {
-            peer_id: self.peer_id.clone(),
-            content_id: self.content_id.clone(),
-            symbol_ids: self.symbol_ids.clone(),
-            observed_at_unix_ms: self.observed_at_unix_ms as u64,
-            claim_version: self.claim_version,
+        // Verify 23 retired `substrate::fountain` (fountain is node-local in
+        // v62); the §19.3 layout it froze is rebuilt here byte-for-byte on the
+        // shared preimage builder: `u64-lp(peer_id) ‖ u64-lp(content_id) ‖
+        // u64(symbol_count) ‖ [u32(symbol_id)]*(asc) ‖ u64(observed_at_unix_ms)
+        // ‖ u32(claim_version)`.
+        let mut ids = self.symbol_ids.clone();
+        ids.sort_unstable();
+        let mut pre = Preimage::new(HOLDING_CLAIM_DOMAIN)
+            .lp_u64(self.peer_id.as_bytes())
+            .lp_u64(self.content_id.as_bytes())
+            .u64_be(ids.len() as u64);
+        for id in ids {
+            pre = pre.u32_be(id);
         }
-        .signing_preimage()
+        pre.u64_be(self.observed_at_unix_ms as u64)
+            .u32_be(self.claim_version)
+            .finish()
     }
 }
 
@@ -348,15 +358,18 @@ impl FountainCompressRequest {
     #[must_use]
     #[allow(clippy::cast_sign_loss)] // deadline_unix_ms is a unix-ms timestamp; i64→u64 is bit-preserving and byte-identical.
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        ciris_verify_core::substrate::fountain::FountainCompressRequest {
-            peer_id: self.peer_id.clone(),
-            content_id: self.content_id.clone(),
-            evicting_range_low: self.evicting_range_low,
-            evicting_range_high: self.evicting_range_high,
-            deadline_unix_ms: self.deadline_unix_ms as u64,
-            request_version: self.request_version,
-        }
-        .signing_preimage()
+        // Verify 23 retired `substrate::fountain`; the §19.3 layout, rebuilt
+        // byte-for-byte: `u64-lp(peer_id) ‖ u64-lp(content_id) ‖
+        // u32(evicting_range_low) ‖ u32(evicting_range_high) ‖
+        // u64(deadline_unix_ms) ‖ u32(request_version)`.
+        Preimage::new(COMPRESS_REQUEST_DOMAIN)
+            .lp_u64(self.peer_id.as_bytes())
+            .lp_u64(self.content_id.as_bytes())
+            .u32_be(self.evicting_range_low)
+            .u32_be(self.evicting_range_high)
+            .u64_be(self.deadline_unix_ms as u64)
+            .u32_be(self.request_version)
+            .finish()
     }
 }
 

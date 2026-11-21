@@ -16,19 +16,18 @@
 //!
 //! # HPKE parameters (pinned cross-impl)
 //!
-//! - `HPKE_SUITE_ID = b"HPKE-xwing-hkdf-sha256-aes256gcm-v1"`
-//!   ([`crate::scope_privacy::HPKE_SUITE_ID`])
-//! - KDF: HKDF-SHA256
-//! - AEAD: AES-256-GCM
-//! - KEM: X-Wing (X25519 + ML-KEM-768)
-//! - Sender auth: ML-DSA-65 over
-//!   `x25519_ephemeral_pub(32) || u32_be(len) || mlkem768_ciphertext`
+//! - RFC 9180 suite (Verify 23, CIRISVerify#324): KEM `0x647a` X-Wing
+//!   (draft-connolly-cfrg-xwing-kem-11), KDF HKDF-SHA256, AEAD AES-256-GCM
+//!   ([`ciris_crypto::hpke::HPKE_SUITE_ID`])
+//! - Sender auth: ML-DSA-65 over the 1120-byte X-Wing encapsulation
+//!   `ct_M ‖ ct_X` ([`ciris_crypto::hpke::encap_signing_bytes`], CC 5.4.4)
 //!
 //! AES-256-GCM here is **distinct** from the §2.4 / §3.1
 //! XChaCha20-Poly1305 used for symbol AEAD and envelope framing —
 //! HPKE binds AEAD = AES-256-GCM at the HPKE layer.
 
-use ciris_crypto::hpke::{self, HpkeSealed, XWingRecipientPublic, XWingRecipientSecret};
+use ciris_crypto::hpke::{self, HpkeSealed};
+use ciris_crypto::xwing::{XWingPublicKey, XWingSecretKey};
 use ciris_crypto::{CryptoError, MlDsa65Signer, MlDsa65Verifier, PqcSigner, PqcVerifier};
 
 /// HPKE `info` string used in every wrap/unwrap pair. The string
@@ -107,7 +106,7 @@ pub enum WelcomeWrapError {
 pub fn wrap_welcome(
     inviter_signer: &MlDsa65Signer,
     inviter_pk_id: &str,
-    invitee_pk: &XWingRecipientPublic,
+    invitee_pk: &XWingPublicKey,
     welcome_bytes: &[u8],
     aad: &[u8],
 ) -> Result<WrappedWelcome, WelcomeWrapError> {
@@ -117,7 +116,7 @@ pub fn wrap_welcome(
 
     // Sign the canonical encapsulation bytes with ML-DSA-65 — the
     // §3.3 sender-authentication contract.
-    let signing_bytes = hpke::encap_signing_bytes(&hpke_sealed.encapsulation);
+    let signing_bytes = hpke::encap_signing_bytes(&hpke_sealed)?;
     let inviter_signature = inviter_signer.sign(&signing_bytes)?;
     let inviter_pk_bytes = inviter_signer.public_key()?;
 
@@ -153,7 +152,7 @@ pub struct FederationDirectoryEntry {
     /// KEX input — the wrap path takes its recipient key
     /// (`invitee_pk`) as a required argument, and `PeerKexPubkeys`
     /// (#481 item 4) cannot be constructed from an absent key.
-    pub x_wing_pk: Option<XWingRecipientPublic>,
+    pub x_wing_pk: Option<XWingPublicKey>,
 }
 
 /// §3.3 Welcome unwrap. Verifies the inviter signature on
@@ -172,7 +171,7 @@ pub struct FederationDirectoryEntry {
 /// - Signature verify fail → [`WelcomeWrapError::SignatureRejected`]
 /// - HPKE open fail → [`WelcomeWrapError::Crypto`]
 pub fn unwrap_welcome<F>(
-    invitee_sk: &XWingRecipientSecret,
+    invitee_sk: &XWingSecretKey,
     wrapped: &WrappedWelcome,
     aad: &[u8],
     mut directory_lookup: F,
@@ -200,7 +199,7 @@ where
 
     // §3.3 PRECONDITION — verify the signature before open_base.
     let verifier = MlDsa65Verifier::new();
-    let signing_bytes = hpke::encap_signing_bytes(&wrapped.hpke_sealed.encapsulation);
+    let signing_bytes = hpke::encap_signing_bytes(&wrapped.hpke_sealed)?;
     let ok = verifier.verify(
         &inviter_pk_bytes,
         &signing_bytes,
@@ -219,21 +218,10 @@ where
 #[allow(clippy::similar_names)]
 mod tests {
     use super::*;
-    use ciris_crypto::{ml_kem, x25519};
 
-    fn fresh_invitee() -> (XWingRecipientPublic, XWingRecipientSecret) {
-        let (x_sk, x_pk) = x25519::generate_ephemeral_keypair().unwrap();
-        let (mlkem_sk, mlkem_pk) = ml_kem::generate_keypair().unwrap();
-        let pk = XWingRecipientPublic {
-            x25519_pub: x_pk,
-            mlkem768_pub: mlkem_pk.clone(),
-        };
-        let sk = XWingRecipientSecret {
-            x25519_priv: x_sk,
-            mlkem768_priv: mlkem_sk,
-            mlkem768_pub: mlkem_pk,
-        };
-        (pk, sk)
+    fn fresh_invitee() -> (XWingPublicKey, XWingSecretKey) {
+        let sk = XWingSecretKey::generate().unwrap();
+        (sk.public_key(), sk)
     }
 
     /// A directory lookup that resolves ANY `pk_id` to `inviter`'s registered
@@ -356,7 +344,7 @@ mod tests {
         // tampered encapsulation, so it verifies. HPKE open then
         // diverges. The §3.3 acceptance is that the unwrap fails
         // SOMEWHERE — here it fails at HPKE.
-        wrapped.hpke_sealed.encapsulation.mlkem768_ciphertext[0] ^= 0x01;
+        wrapped.hpke_sealed.encapsulation[0] ^= 0x01;
         wrapped.inviter_signature = inviter
             .sign(&hpke::encap_signing_bytes(
                 &wrapped.hpke_sealed.encapsulation,

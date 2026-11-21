@@ -75,8 +75,8 @@
 
 use std::time::Duration;
 
-use ciris_crypto::transit_kex::{
-    self, TransitHandshake, TransitKexError, TransitRole, LINK_ID_LEN, TRANSIT_KEY_LEN,
+use ciris_crypto::transit::{
+    self, Role as TransitRole, TransitError, LINK_ID_LEN, SESSION_KEY_LEN as TRANSIT_KEY_LEN,
 };
 use ciris_persist::federation::self_at_login::TransitKexPair;
 use zeroize::Zeroizing;
@@ -137,7 +137,13 @@ pub enum AvHandshakeError {
     /// The construction refused (bad key id, low-order point, malformed
     /// body, ...).
     #[error("transit KEX: {0}")]
-    Kex(TransitKexError),
+    Kex(TransitError),
+    /// Verify 23 hard-cut CTKX v1 (`transit_kex`) for CTKX v2 (`transit`,
+    /// CC 5.3.3.10: a mutual X-Wing handshake with a confirmation frame and
+    /// promotion). This build has not ported v2, so every link refuses BY
+    /// NAME and nothing is keyed another way (CC 5.3.3.5 E1).
+    #[error("{CTKX_V2_NOT_PORTED}: the CTKX v2 link handshake is not ported in this build")]
+    CtkxV2NotPorted,
     /// The handshake was addressed to another responder key.
     #[error("transit KEX handshake addressed to another responder key")]
     ResponderMismatch,
@@ -191,6 +197,7 @@ impl AvHandshakeError {
             Self::PairLookup { .. } => o::LINK_SEAL_REFUSED_LOOKUP,
             Self::Suite => o::LINK_SEAL_REFUSED_SUITE,
             Self::Kex(_) | Self::LinkIdLength(_) => o::LINK_SEAL_REFUSED_KEX,
+            Self::CtkxV2NotPorted => o::LINK_SEAL_REFUSED_CTKX_V2_NOT_PORTED,
             Self::ResponderMismatch => o::LINK_SEAL_REFUSED_RESPONDER_MISMATCH,
             Self::ClaimMismatch { .. } => o::LINK_SEAL_REFUSED_CLAIM_MISMATCH,
             Self::NotAHandshake => o::LINK_SEAL_REFUSED_NOT_A_HANDSHAKE,
@@ -202,15 +209,19 @@ impl AvHandshakeError {
     }
 }
 
-impl From<TransitKexError> for AvHandshakeError {
-    fn from(e: TransitKexError) -> Self {
+impl From<TransitError> for AvHandshakeError {
+    fn from(e: TransitError) -> Self {
         match e {
-            TransitKexError::ResponderMismatch => Self::ResponderMismatch,
-            TransitKexError::WrongIdentifier => Self::Suite,
+            TransitError::ResponderKeyIdMismatch => Self::ResponderMismatch,
+            TransitError::SuiteUnknown | TransitError::SuiteV1Refused => Self::Suite,
             other => Self::Kex(other),
         }
     }
 }
+
+/// Stable refusal token: CTKX v2 is not ported (see
+/// [`AvHandshakeError::CtkxV2NotPorted`]).
+pub const CTKX_V2_NOT_PORTED: &str = "ctkx_v2_not_ported";
 
 /// One link's transit keys, held by the end that ran the handshake in
 /// `role`. Zeroized on drop.
@@ -230,7 +241,8 @@ impl std::fmt::Debug for LinkTransit {
 }
 
 impl LinkTransit {
-    fn from_keys(keys: &transit_kex::TransitKeys, role: TransitRole) -> Self {
+    #[allow(dead_code)] // the CTKX v2 port builds a link from its session keys
+    fn from_keys(keys: &transit::SessionKeys, role: TransitRole) -> Self {
         Self {
             seal: Zeroizing::new(*keys.seal_key(role)),
             open: Zeroizing::new(*keys.open_key(role)),
@@ -452,19 +464,16 @@ pub fn initiate(
     pair: &TransitKexPair,
     frame_limit: usize,
 ) -> Result<(Vec<Vec<u8>>, LinkTransit), AvHandshakeError> {
-    let link_id = kex_link_id(link_id)?;
-    let (hs, keys) = transit_kex::initiate(
-        &link_id,
+    // Verify 23: CTKX v1 is deleted; v2 (`ciris_crypto::transit::Initiator`)
+    // is a mutual three-message handshake whose wiring is not ported yet.
+    let _ = (
+        kex_link_id(link_id)?,
         own_key_id,
         peer_key_id,
-        &pair.x25519,
-        &pair.ml_kem_768[..],
-    )?;
-    let frames = fragment(&hs.to_bytes(), frame_limit)?;
-    Ok((
-        frames,
-        LinkTransit::from_keys(&keys, TransitRole::Initiator),
-    ))
+        pair,
+        frame_limit,
+    );
+    Err(AvHandshakeError::CtkxV2NotPorted)
 }
 
 /// Dialled side: answer a reassembled handshake under this node's transit
@@ -481,20 +490,10 @@ pub fn respond(
     local_key_id: &str,
     secret: &TransitKexSecret,
 ) -> Result<(LinkTransit, String), AvHandshakeError> {
-    let link_id = kex_link_id(link_id)?;
-    let hs = TransitHandshake::from_bytes(bytes)?;
-    let keys = transit_kex::respond(
-        &link_id,
-        local_key_id,
-        secret.x25519_private(),
-        secret.ml_kem_768_dk_seed(),
-        &secret.pair().ml_kem_768[..],
-        &hs,
-    )?;
-    Ok((
-        LinkTransit::from_keys(&keys, TransitRole::Responder),
-        hs.initiator_key_id().to_owned(),
-    ))
+    // Verify 23: CTKX v1 is deleted; v2 (`ciris_crypto::transit::Responder`)
+    // is not ported yet. Refused before anything is parsed or keyed.
+    let _ = (bytes, kex_link_id(link_id)?, local_key_id, secret);
+    Err(AvHandshakeError::CtkxV2NotPorted)
 }
 
 /// The KEX authenticates only the responder: the initiator's id is a CLAIM,

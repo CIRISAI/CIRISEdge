@@ -48,9 +48,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use base64::Engine as _;
+use ciris_persist::federation::stream_receipt::DeliveryReceipt;
 use ciris_persist::federation::stream_receipt::StoredDeliveryReceipt;
-use ciris_persist::federation::stream_receipt::{receipt_signing_bytes, DeliveryReceipt};
 use ciris_persist::federation::stream_sth::{inline_blob_of_stream_id, inline_blob_stream_id};
 use ciris_persist::federation::{Attestation, BlobError, BlobStorage, FederationDirectory};
 use ciris_verify_core::transparency::SignedTreeHead;
@@ -375,12 +374,16 @@ pub async fn publish_file_sth(
     pointer: &BlobPointer,
     timestamp: chrono::DateTime<chrono::Utc>,
 ) -> Result<StreamSthClaim, String> {
-    let (stream_id, shas) = file_leaves(log, pointer).await?;
-    let sth = stream_sth_for_file(signer, &stream_id, &shas, shas.len() as u64, timestamp).await?;
-    log.put_stream_sth(sth.clone(), &signer.key_id)
-        .await
-        .map_err(|e| format!("stream {stream_id}: put_stream_sth: {e}"))?;
-    Ok(StreamSthClaim::of(&stream_id, &sth, &signer.key_id))
+    // Verify 23 / persist v62: the STH is one composite and the file row's
+    // carried form becomes the producer's `stream:head` statement (CC rc22
+    // 5.3.3.8; an inline blob publishes none, see `files::publish_stream_sth`).
+    // The chunked form is refused by name until that port.
+    let (stream_id, _shas) = file_leaves(log, pointer).await?;
+    let _ = (signer, timestamp);
+    Err(format!(
+        "{STREAM_STH_CLAIM_NOT_PORTED}: stream {stream_id}: the chunked file's `stream:head` \
+         is not ported yet"
+    ))
 }
 
 /// **The STH as the file row carries it.** Compact: the signature's two
@@ -408,23 +411,6 @@ pub struct StreamSthClaim {
 }
 
 impl StreamSthClaim {
-    /// The claim for `sth`.
-    #[must_use]
-    pub fn of(stream_id: &str, sth: &SignedTreeHead, producer_key_id: &str) -> Self {
-        let b64 = base64::engine::general_purpose::STANDARD;
-        Self {
-            stream_id: stream_id.to_owned(),
-            tree_size: sth.tree_size,
-            root_hash: hex::encode(sth.root_hash),
-            timestamp: sth
-                .timestamp
-                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-            producer_key_id: producer_key_id.to_owned(),
-            sig_ed25519: b64.encode(&sth.signature.classical.signature),
-            sig_ml_dsa_65: b64.encode(&sth.signature.pqc.signature),
-        }
-    }
-
     /// The claim a file row carries, if any.
     #[must_use]
     pub fn from_row(row: &Attestation) -> Option<Self> {
@@ -448,23 +434,16 @@ impl StreamSthClaim {
         &self,
         directory: &dyn FederationDirectory,
     ) -> Result<SignedTreeHead, String> {
-        let timestamp = chrono::DateTime::parse_from_rfc3339(&self.timestamp)
-            .map_err(|e| format!("stream_sth.timestamp: {e}"))?
-            .with_timezone(&chrono::Utc);
-        Ok(SignedTreeHead {
-            log_id: ciris_persist::federation::log_id_for_stream(&self.stream_id),
-            tree_size: self.tree_size,
-            root_hash: self.root()?,
-            timestamp,
-            signature: hybrid_from_parts(
-                directory,
-                &self.producer_key_id,
-                &self.sig_ed25519,
-                &self.sig_ml_dsa_65,
-            )
-            .await?,
-            witness_signatures: Vec::new(),
-        })
+        // Verify 23 / persist v62: an STH carries ONE composite signature; the
+        // claim's two standalone halves cannot rebuild it, and the carried
+        // form is replaced by the producer's `stream:head` statement (CC rc22
+        // 5.3.3.8). Refused by name until that port.
+        let _ = directory;
+        Err(format!(
+            "{STREAM_STH_CLAIM_NOT_PORTED}: stream {}: the earlier two-half STH claim is \
+             retired (v62: a composite `stream:head` statement)",
+            self.stream_id
+        ))
     }
 }
 
@@ -473,45 +452,6 @@ fn decode_root(hex_root: &str) -> Result<[u8; 32], String> {
         .ok()
         .and_then(|b| <[u8; 32]>::try_from(b).ok())
         .ok_or_else(|| format!("root {hex_root:?} is not 32 bytes of hex"))
-}
-
-/// A [`ciris_crypto::HybridSignature`] from its two halves and the signer's
-/// pinned public keys.
-async fn hybrid_from_parts(
-    directory: &dyn FederationDirectory,
-    key_id: &str,
-    ed_b64: &str,
-    pqc_b64: &str,
-) -> Result<ciris_crypto::HybridSignature, String> {
-    use ciris_crypto::{
-        ClassicalAlgorithm, PqcAlgorithm, SignatureMode, TaggedClassicalSignature,
-        TaggedPqcSignature, CRYPTO_KIND_CIRIS_V1,
-    };
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let record = directory
-        .lookup_public_key(key_id)
-        .await
-        .map_err(|e| format!("lookup {key_id}: {e}"))?
-        .ok_or_else(|| format!("{key_id} is not in this directory"))?;
-    let decode = |what: &str, s: &str| b64.decode(s).map_err(|e| format!("{what}: {e}"));
-    let pqc_pub = record
-        .pubkey_ml_dsa_65_base64
-        .as_deref()
-        .ok_or_else(|| format!("{key_id} has no ML-DSA-65 key"))?;
-    Ok(ciris_crypto::HybridSignature {
-        crypto_kind: CRYPTO_KIND_CIRIS_V1,
-        classical: TaggedClassicalSignature {
-            algorithm: ClassicalAlgorithm::Ed25519,
-            signature: decode("ed25519 signature", ed_b64)?,
-            public_key: decode("ed25519 key", &record.pubkey_ed25519_base64)?,
-        },
-        pqc: TaggedPqcSignature {
-            algorithm: PqcAlgorithm::MlDsa65,
-            signature: decode("ml-dsa-65 signature", pqc_b64)?,
-            public_key: decode("ml-dsa-65 key", pqc_pub)?,
-        },
-        mode: SignatureMode::HybridRequired,
-    })
 }
 
 // ─── The receipt on the wire ──────────────────────────────────────────
@@ -538,21 +478,6 @@ pub struct ReceiptClaim {
 }
 
 impl ReceiptClaim {
-    /// The claim for `receipt`.
-    #[must_use]
-    pub fn of(receipt: &DeliveryReceipt) -> Self {
-        let b64 = base64::engine::general_purpose::STANDARD;
-        Self {
-            stream_id: receipt.stream_id.clone(),
-            subscriber_key_id: receipt.subscriber_key_id.clone(),
-            epoch: receipt.epoch,
-            k: receipt.k,
-            chunk_root: hex::encode(receipt.chunk_root),
-            sig_ed25519: b64.encode(&receipt.signature.classical.signature),
-            sig_ml_dsa_65: b64.encode(&receipt.signature.pqc.signature),
-        }
-    }
-
     /// Back to persist's type.
     ///
     /// # Errors
@@ -561,25 +486,20 @@ impl ReceiptClaim {
         &self,
         directory: &dyn FederationDirectory,
     ) -> Result<DeliveryReceipt, String> {
-        Ok(DeliveryReceipt {
-            stream_id: self.stream_id.clone(),
-            subscriber_key_id: self.subscriber_key_id.clone(),
-            epoch: self.epoch,
-            k: self.k,
-            chunk_root: decode_root(&self.chunk_root)?,
-            signature: hybrid_from_parts(
-                directory,
-                &self.subscriber_key_id,
-                &self.sig_ed25519,
-                &self.sig_ml_dsa_65,
-            )
-            .await?,
-        })
+        // persist v62: a receipt is the subscriber's composite
+        // `delivery_receipt:{stream_id}` statement; two standalone halves
+        // cannot become its `composite_signature`. Refused by name.
+        let _ = directory;
+        Err(format!(
+            "{DELIVERY_RECEIPT_STATEMENT_NOT_PORTED}: receipt for stream {} by {}: the \
+             earlier two-half receipt claim is retired (v62)",
+            self.stream_id, self.subscriber_key_id
+        ))
     }
 }
 
 /// **Sign a receipt as this node** — persist's canonical bytes
-/// ([`receipt_signing_bytes`], the one spelling), the engine's hybrid signer
+/// (`receipt_signing_bytes`, the earlier spelling), the engine's hybrid signer
 /// (the node's key: the node received the bytes; CC 5.3.3.6 names the
 /// subscriber key, not the person).
 ///
@@ -593,20 +513,27 @@ pub async fn sign_receipt(
     chunk_root: [u8; 32],
     k: u64,
 ) -> Result<DeliveryReceipt, String> {
-    let bytes = receipt_signing_bytes(subscriber_key_id, stream_id, epoch, &chunk_root, k);
-    let signature = engine
-        .sign_hybrid(&bytes)
-        .await
-        .map_err(|e| format!("sign receipt: {e}"))?;
-    Ok(DeliveryReceipt {
-        stream_id: stream_id.to_owned(),
-        subscriber_key_id: subscriber_key_id.to_owned(),
-        epoch,
-        k,
-        chunk_root,
-        signature,
-    })
+    // persist v62: the receipt is the subscriber's edition-2
+    // `delivery_receipt:{stream_id}` statement (draft, composite sign, the
+    // statement door), which stores the receipt AND its row in one put. How
+    // that row reaches the file's room (the earlier receipt row rode the
+    // file's cohort) is not ported yet, so this refuses by name rather than
+    // sign a receipt nothing can carry.
+    let _ = (engine, &chunk_root);
+    Err(format!(
+        "{DELIVERY_RECEIPT_STATEMENT_NOT_PORTED}: receipt by {subscriber_key_id} for stream \
+         {stream_id} epoch {epoch} k {k}"
+    ))
 }
+
+/// Stable refusal token: the earlier two-half stream STH claim is retired
+/// (persist v62 / Verify 23: composite STH, `stream:head` statements) and its
+/// v62 form is not ported yet.
+pub const STREAM_STH_CLAIM_NOT_PORTED: &str = "stream_sth_claim_not_ported";
+
+/// Stable refusal token: the v62 delivery receipt (an edition-2
+/// `delivery_receipt:{stream_id}` statement) is not ported yet.
+pub const DELIVERY_RECEIPT_STATEMENT_NOT_PORTED: &str = "delivery_receipt_statement_not_ported";
 
 /// **Emit a receipt row** at the file row's own cohort — the room's delivered
 /// path (self → the owner's devices; family and community → their rosters,
@@ -628,24 +555,13 @@ pub async fn emit_receipt_row(
             "a receipt rides the room's delivered path; {scope:?} is not a room's scope"
         ));
     }
-    let mut envelope = serde_json::json!({
-        "dimension": receipt_dimension(&receipt.stream_id),
-        FIELD_RECEIPT: ReceiptClaim::of(receipt),
-        FIELD_FILE_ATTESTATION_ID: file_row.attestation_id,
-    });
-    for field in ["community_key_id", "family_key_id"] {
-        if let Some(v) = file_row.attestation_envelope.get(field) {
-            envelope[field] = v.clone();
-        }
-    }
-    let core = ciris_persist::federation::envelope::EnvelopeCore::from_value(envelope)
-        .map_err(|e| format!("receipt envelope: {e}"))?;
-    engine
-        .emit_attestation_self(
-            ciris_persist::federation::EmitAttestationInput::with_envelope("scores", core, scope),
-        )
-        .await
-        .map_err(|e| format!("emit receipt row: {e}"))
+    // persist v62: the receipt row is the subscriber's edition-2 statement
+    // itself, and the two-half `ReceiptClaim` this row carried is retired.
+    let _ = engine;
+    Err(format!(
+        "{DELIVERY_RECEIPT_STATEMENT_NOT_PORTED}: receipt row for stream {} (file row {})",
+        receipt.stream_id, file_row.attestation_id
+    ))
 }
 
 /// Why a receipt was not emitted on the receiving node. Each is counted.

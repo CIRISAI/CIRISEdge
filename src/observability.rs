@@ -1183,6 +1183,9 @@ pub const LINK_SEAL_REFUSED_SUITE: &str = "link_seal_refused_suite";
 /// The KEX itself failed (a crypto refusal from `ciris_crypto::transit_kex`
 /// other than a suite or responder mismatch).
 pub const LINK_SEAL_REFUSED_KEX: &str = "link_seal_refused_kex";
+/// The link's handshake is CTKX v2 (Verify 23 `transit`, CC 5.3.3.10), which
+/// this build has not ported: the link is refused, never keyed another way.
+pub const LINK_SEAL_REFUSED_CTKX_V2_NOT_PORTED: &str = "link_seal_refused_ctkx_v2_not_ported";
 /// The responder saw no complete handshake within the budget.
 pub const LINK_SEAL_REFUSED_TIMEOUT: &str = "link_seal_refused_timeout";
 /// The dialler could not send its handshake.

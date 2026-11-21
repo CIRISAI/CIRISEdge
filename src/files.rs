@@ -1115,6 +1115,12 @@ async fn publish_stream_sth(
     let Some(log) = store.stream_log() else {
         return Ok(None);
     };
+    // CC rc22 7b4a55e (5.3.3.8): an INLINE blob publishes no head and its
+    // file row carries no `stream_sth`; a receipt over it checks the leaf's
+    // own hash. Only a chunked file's stream has a head.
+    if pointer.stream_id.is_none() {
+        return Ok(None);
+    }
     let claim = crate::receipts::publish_file_sth(&*log, signers.node, pointer, asserted_at)
         .await
         .map_err(|detail| FileError::Seal {

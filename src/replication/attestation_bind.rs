@@ -1283,8 +1283,6 @@ async fn widen(
     ci: &ContextualIntegrity,
     signers: Signers<'_>,
 ) -> Result<MeshCrossingOutcome, String> {
-    use ciris_persist::federation::{attestation_emit, crossing, SignedAttestation};
-
     let signer = if prior.attesting_key_id == signers.node.key_id {
         signers.node
     } else {
@@ -1305,35 +1303,25 @@ async fn widen(
             }
         }
     };
-    // ONE instant for both the act (`widened_at`, signed — persist v40.0.0 /
-    // CIRISPersist#801) and whatever `stamp_and_canonicalize` still fills, so
-    // the placement time is recorded once while the CLAIM's `asserted_at` is
-    // carried verbatim off the prior rather than re-minted.
-    let now = chrono::Utc::now();
-    let mut input = crossing::build_widening(prior, wider, &[], now)
-        .map_err(|e| format!("build_widening({}): {e}", prior.attestation_id))?;
-    let canonical =
-        attestation_emit::stamp_and_canonicalize(&mut input, &prior.attesting_key_id, now)
-            .map_err(|e| format!("stamp widening of {}: {e}", prior.attestation_id))?;
-    let sig = crate::identity::sign_hybrid_raw(signer, &canonical, "audience widening").await?;
-    let (row, _emitted) =
-        attestation_emit::assemble(prior.attesting_key_id.clone(), &canonical, sig, input)
-            .map_err(|e| format!("assemble widening of {}: {e}", prior.attestation_id))?;
-    directory
-        .widen_audience(
-            &prior.attestation_id,
-            ci,
-            SignedAttestation { attestation: row },
-        )
-        .await
-        .map_err(|e| {
-            format!(
-                "widen_audience({} → {}): {e}",
-                prior.attestation_id,
-                wider.cohort_scope()
-            )
-        })
+    // persist v62 (P8; VA-pair-signing) DELETED the earlier-form widening this
+    // built (a JCS `supersedes` signed with a separate Ed25519 + ML-DSA-65 pair
+    // and assembled by `attestation_emit::assemble`, which now mints an
+    // UNSIGNED shape). The v62 widening is a restatement signed by the prior's
+    // actor with one composite (`crossing::widen_by_restatement`, over persist's
+    // `signing::LocalSigner`). Until edge's signer reaches that door this
+    // refuses BY NAME; the custody check above still runs first.
+    let _ = (directory, ci, signer);
+    Err(format!(
+        "{AUDIENCE_WIDENING_NOT_PORTED}: widening {} to {} needs the persist v62 \
+         restatement door, not yet ported",
+        prior.attestation_id,
+        wider.cohort_scope()
+    ))
 }
+
+/// Stable refusal token: audience widening is not yet on persist v62's
+/// restatement door.
+pub const AUDIENCE_WIDENING_NOT_PORTED: &str = "audience_widening_not_ported";
 
 fn summarize(entered: &MeshCrossingOutcome, widened: Option<&MeshCrossingOutcome>) -> Shared {
     use MeshCrossingOutcome as O;
