@@ -2307,7 +2307,17 @@ pub const RESPONDER_ROUND_OPENED_DIFF: &str = "opened_diff";
 /// member asked for and was delivered, and each delivery is booked once more
 /// by the member's next answer: `admitted` (it holds the row) or `refused`
 /// (asked again, or withheld); `gave_up` at the courier's bound.
-pub const REPLICATION_IO_LABELS: [&str; 23] = [
+/// Range fingerprints, step A (`docs/design/RANGE_FINGERPRINTS.md` §8):
+/// `summary_bytes_*`, `diff_bytes_*` and `deliver_wire_bytes_*` are the
+/// FRAMES as they crossed the transport (the CRPL preamble and the JSON
+/// included, unlike `deliver_bytes_*`). `summary_refs_built` /
+/// `summary_bytes_built` book a Summary when it is BUILT, before
+/// `transport.send`, so a listing built and never sent is visible (§11.2).
+/// The `rf_*` labels count the receiver half: fingerprint nodes received,
+/// answers given (`match`, `split`, `list`, `unable`, of which
+/// `transport_refused`), salt changes accepted, rebuilds refused, ids the
+/// match feed handed a consumer, and pending ids settled from that peer.
+pub const REPLICATION_IO_LABELS: [&str; 41] = [
     "deliver_rows_out",
     "deliver_bytes_out",
     "deliver_rows_in",
@@ -2331,7 +2341,29 @@ pub const REPLICATION_IO_LABELS: [&str; 23] = [
     "wrap_courier_admitted",
     "wrap_courier_refused",
     "wrap_courier_gave_up",
+    "summary_bytes_out",
+    "summary_bytes_in",
+    "diff_bytes_out",
+    "diff_bytes_in",
+    "deliver_wire_bytes_out",
+    "deliver_wire_bytes_in",
+    "summary_refs_built",
+    "summary_bytes_built",
+    "rf_nodes_in",
+    "rf_match",
+    "rf_split",
+    "rf_list",
+    "rf_unable",
+    "rf_transport_refused",
+    "rf_salt_changes_received",
+    "rf_rebuilds_refused",
+    "rf_match_feed_ids",
+    "rf_settled_from_peer",
 ];
+
+/// Range fingerprints, step A — the `holdings_index_gauge` label of the ids
+/// held in every receiver mirror together (`rf_mirror_ids`, design §8).
+pub const RF_MIRROR_IDS_GAUGE: &str = "rf_mirror_ids";
 /// Seat load 2026-11-13 (S0) — the classes a peer is counted under in
 /// `peer_activity`: the axis of this node's attestation send set that last
 /// resolved it (`consent`, `owner_routed`, `self_collective`, `first_contact`,

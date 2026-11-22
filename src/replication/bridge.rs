@@ -1078,6 +1078,12 @@ pub struct BridgeConfig {
     /// every subject a listing lacks, the pre-v45 behaviour. Env
     /// [`Self::KEY_PLANE_READ_BUDGET_ENV`].
     pub key_plane_read_budget: usize,
+    /// Range fingerprints, step A (`docs/design/RANGE_FINGERPRINTS.md`): the
+    /// passive receiver half. `true` (the default) answers a peer's
+    /// fingerprinted Summary on the bootstrap planes and says so in a marker;
+    /// it sends no fingerprint of its own. `false` sends and answers exactly
+    /// as 45.1.9 did. Env [`Self::RANGE_FINGERPRINTS_ANSWER_ENV`].
+    pub range_fingerprints_answer: bool,
 }
 
 impl BridgeConfig {
@@ -1238,6 +1244,11 @@ impl BridgeConfig {
     /// [`Self::key_plane_read_budget`], a positive whole number, read once at
     /// runtime assembly. Zero or unparseable is ignored with a WARN.
     pub const KEY_PLANE_READ_BUDGET_ENV: &'static str = "CIRIS_EDGE_KEY_PLANE_READ_BUDGET";
+
+    /// Range fingerprints, step A — `0`, `off` or `false` turns the passive
+    /// receiver half OFF ([`Self::range_fingerprints_answer`]). Read once at
+    /// runtime assembly.
+    pub const RANGE_FINGERPRINTS_ANSWER_ENV: &'static str = "CIRIS_EDGE_RANGE_FINGERPRINTS_ANSWER";
 }
 
 impl BridgeConfig {
@@ -1289,6 +1300,7 @@ impl Default for BridgeConfig {
             feed_probe_spacing: super::store_feed::FEED_PROBE_SPACING,
             key_plane_listing_cache: Self::default_key_plane_listing_cache(),
             key_plane_read_budget: super::key_plane_memo::KEY_PLANE_READ_BUDGET,
+            range_fingerprints_answer: true,
         }
     }
 }
@@ -3084,6 +3096,10 @@ pub struct FederationDirectoryReplicationBridge {
     /// subject and invalidated by the store's admission cursor (see
     /// [`super::key_plane_memo`]).
     key_plane_memos: super::key_plane_memo::KeyPlaneMemos,
+    /// Range fingerprints, step A — the passive receiver half
+    /// ([`super::range_fp::RfReceiver`]), `None` when the lever is off. Held
+    /// only for synchronous work, never across an await.
+    rf_receiver: Option<Mutex<super::range_fp::RfReceiver>>,
     /// CIRISEdge#971 — the receive diff's holdings as a set
     /// ([`super::holdings_index`]), fed by [`Self::store_feed`], the
     /// write-through in [`Self::apply_envelope_bytes`], and the audit.
@@ -3618,6 +3634,9 @@ impl FederationDirectoryReplicationBridge {
             first_contact_recipients: std::sync::atomic::AtomicUsize::new(0),
             sweep_gate: SweepGate::new(config.advertise_sweep_permits),
             key_plane_memos: super::key_plane_memo::KeyPlaneMemos::default(),
+            rf_receiver: config
+                .range_fingerprints_answer
+                .then(|| Mutex::new(super::range_fp::RfReceiver::new())),
             holdings_index: super::holdings_index::HoldingsIndex::new(
                 config.holdings_index,
                 config.holdings_audit_every,
@@ -4934,6 +4953,148 @@ impl FederationDirectoryReplicationBridge {
     }
 }
 
+// ─── Range fingerprints, step A: the receiver half ──────────────────
+
+impl FederationDirectoryReplicationBridge {
+    /// Range fingerprints, step A — the planes this node answers range
+    /// fingerprints on: the five bootstrap planes
+    /// ([`super::runtime::BOOTSTRAP_ROUND_PLANES`]). The Attestation plane is
+    /// step D (`docs/design/RANGE_FINGERPRINTS.md` §10.1).
+    #[must_use]
+    pub(crate) fn rf_answers_on(kind: EnvelopeKind) -> bool {
+        super::runtime::BOOTSTRAP_ROUND_PLANES.contains(&kind)
+    }
+
+    fn add_rf_io(&self, kind: EnvelopeKind, label: &'static str, n: u64) {
+        if let Some(m) = &self.metrics {
+            m.add_replication_io(kind, label, n);
+        }
+    }
+
+    /// Range fingerprints, step A — answer one fingerprinted Summary from
+    /// `peer_key_id` (design §2.3-§2.6, §3.2, §6.4). Memory only: the mirror,
+    /// the holdings index's seed family, the known-hash map. No store read.
+    fn rf_answer_summary(
+        &self,
+        peer_key_id: &str,
+        kind: EnvelopeKind,
+        remote: &super::protocol::SummaryMessage,
+        raw_want: &[[u8; 32]],
+        final_want: &[[u8; 32]],
+    ) -> Option<super::range_fp::RfDiff> {
+        use super::range_fp::{RxInput, Unable};
+        let rx = self.rf_receiver.as_ref()?;
+        if !Self::rf_answers_on(kind) {
+            return self.rf_marker_diff_inner();
+        }
+        let rf = remote.rf.as_ref()?;
+        let nodes = u64::try_from(rf.n.len() + 16 * rf.c.len()).unwrap_or(u64::MAX);
+        self.add_rf_io(kind, "rf_nodes_in", nodes);
+        // The restart seed (R24): only into an empty mirror, so the holdings
+        // family is read only then.
+        let empty = rx
+            .lock()
+            .is_ok_and(|g| g.mirror_stats(peer_key_id, kind).ids == 0);
+        let seed = if empty && !rf.transport_refused {
+            super::holdings_index::SeedFamily::of_kind(kind)
+                .and_then(|f| self.holdings_index.hashes_of_family(f))
+        } else {
+            None
+        };
+        let root_count = rf.n.iter().find(|(p, _, _)| p.is_empty()).map(|n| n.1);
+        let raw: HashSet<[u8; 32]> = raw_want.iter().copied().collect();
+        let fin: HashSet<[u8; 32]> = final_want.iter().copied().collect();
+        let page = match self.config.sweep_page_rows {
+            0 => u64::from(BridgeConfig::DEFAULT_SWEEP_PAGE_ROWS),
+            rows => u64::from(rows.min(self.config.operational_page_limit)),
+        };
+        let (ans, total) = {
+            let mut g = rx.lock().ok()?;
+            if let (Some(ids), Some(count)) = (seed.as_deref(), root_count) {
+                g.seed_from_holdings(peer_key_id, kind, ids, count);
+            }
+            // A provisional member stays only while it is still not wanted:
+            // its refusal still in backoff, or (hash-first) still known.
+            let still_settled = |h: &[u8; 32]| {
+                <Self as ReplicationDirectory>::retry_suppressed(self, kind, h)
+                    || self.known_hashes.lock().is_ok_and(|k| k.contains(kind, h))
+            };
+            let ans = g.answer(&RxInput {
+                peer: peer_key_id,
+                kind,
+                rf,
+                refs: &remote.refs,
+                raw_want: &raw,
+                final_want: &fin,
+                still_settled: &still_settled,
+                page,
+                now: Instant::now(),
+            });
+            (ans, g.mirror_total())
+        };
+        if let Some(m) = &self.metrics {
+            m.set_holdings_index_gauge(
+                crate::observability::RF_MIRROR_IDS_GAUGE,
+                u64::try_from(total).unwrap_or(u64::MAX),
+            );
+        }
+        let count = |v: &Vec<String>| u64::try_from(v.len()).unwrap_or(u64::MAX);
+        self.add_rf_io(kind, "rf_match", count(&ans.diff.m));
+        self.add_rf_io(kind, "rf_split", count(&ans.diff.s));
+        self.add_rf_io(kind, "rf_list", count(&ans.diff.l));
+        if let Some(u) = ans.diff.u.as_deref() {
+            self.add_rf_io(kind, "rf_unable", 1);
+            if u == Unable::Transport.token() {
+                self.add_rf_io(kind, "rf_transport_refused", 1);
+            }
+        }
+        if ans.salt_changed {
+            self.add_rf_io(kind, "rf_salt_changes_received", 1);
+        }
+        if ans.rebuild_refused {
+            self.add_rf_io(kind, "rf_rebuilds_refused", 1);
+        }
+        self.rf_match_feed(peer_key_id, kind, &ans.matched);
+        Some(ans.diff)
+    }
+
+    fn rf_marker_diff_inner(&self) -> Option<super::range_fp::RfDiff> {
+        self.rf_receiver
+            .is_some()
+            .then(|| super::range_fp::RfDiff::marker(super::range_fp::process_epoch(), true))
+    }
+
+    /// Range fingerprints, step A — the match feed's RECEIVER side (design
+    /// §5.7, R3). This node answered `match` on ranges of `peer`'s offer, so
+    /// `peer` offers, and holds, every id compared there. The consumer that
+    /// reads holders from rounds on this side is the known-hash holder map
+    /// (#552): each known hash in a matched range is re-heard from `peer`, so
+    /// it ages only when `peer`'s set changes. Booked as a match, never as a
+    /// Summary listing: nothing is ADDED to the known set here. The other
+    /// three consumers (the removal ledger, the proactive push, "peer lacks
+    /// nothing") read the SENDER side, which arrives with step B.
+    fn rf_match_feed(&self, peer: &str, kind: EnvelopeKind, matched: &[(String, Vec<[u8; 32]>)]) {
+        if matched.is_empty() || !self.serve_tier().holds_hash_directory() {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut refreshed = 0u64;
+        if let Ok(mut known) = self.known_hashes.lock() {
+            for (_, ids) in matched {
+                for h in ids {
+                    if known.contains(kind, h) {
+                        known.note(kind, *h, peer, now);
+                        refreshed += 1;
+                    }
+                }
+            }
+        }
+        self.add_rf_io(kind, "rf_match_feed_ids", refreshed);
+    }
+}
+
 // ─── ReplicationDirectory impl ──────────────────────────────────────
 
 #[async_trait]
@@ -5845,6 +6006,41 @@ impl ReplicationDirectory for FederationDirectoryReplicationBridge {
         if let Ok(mut c) = self.sweep_cursors.lock() {
             c.listing_delivered(&(peer_key_id.to_owned(), kind));
         }
+    }
+
+    fn rf_marker(&self, kind: EnvelopeKind) -> Option<super::range_fp::RfSummary> {
+        (self.rf_receiver.is_some() && Self::rf_answers_on(kind))
+            .then(|| super::range_fp::RfSummary::marker(super::range_fp::process_epoch(), true))
+    }
+
+    fn rf_marker_diff(&self, kind: EnvelopeKind) -> Option<super::range_fp::RfDiff> {
+        (self.rf_receiver.is_some() && Self::rf_answers_on(kind))
+            .then(|| super::range_fp::RfDiff::marker(super::range_fp::process_epoch(), true))
+    }
+
+    fn rf_answer(
+        &self,
+        peer_key_id: &str,
+        kind: EnvelopeKind,
+        remote: &super::protocol::SummaryMessage,
+        raw_want: &[[u8; 32]],
+        final_want: &[[u8; 32]],
+    ) -> Option<super::range_fp::RfDiff> {
+        self.rf_answer_summary(peer_key_id, kind, remote, raw_want, final_want)
+    }
+
+    fn rf_note_settled(&self, peer_key_id: &str, kind: EnvelopeKind, envelope_bytes: &[u8]) {
+        let Some(rx) = self.rf_receiver.as_ref() else {
+            return;
+        };
+        if !Self::rf_answers_on(kind) {
+            return;
+        }
+        let hash = super::wire_ref::envelope_ref(kind, envelope_bytes);
+        if let Ok(mut rx) = rx.lock() {
+            rx.note_settled(peer_key_id, kind, &hash);
+        }
+        self.add_rf_io(kind, "rf_settled_from_peer", 1);
     }
 
     fn listing_mark(
@@ -8968,7 +9164,8 @@ impl FederationDirectoryReplicationBridge {
                     // hashes. An unserializable row is skipped (the set lacks
                     // it: the safe direction).
                     if let Some((hash, _)) = content_hash_of(&served_row.attestation) {
-                        let record = Record::attestation(&served_row.attestation.attestation_id);
+                        let record = Record::attestation(&served_row.attestation.attestation_id)
+                            .with_family(&served_row.attestation.attestation_type);
                         if self
                             .holdings_index
                             .upsert(IndexPlane::Attestation, Some(record), hash)
@@ -9213,7 +9410,8 @@ impl FederationDirectoryReplicationBridge {
             );
             for row in &page {
                 if let Some((hash, _)) = content_hash_of(&row.attestation) {
-                    let record = Record::attestation(&row.attestation.attestation_id);
+                    let record = Record::attestation(&row.attestation.attestation_id)
+                        .with_family(&row.attestation.attestation_type);
                     self.holdings_index
                         .upsert(IndexPlane::Attestation, Some(record), hash);
                 }
@@ -30972,6 +31170,7 @@ pub(crate) mod tests {
             kind: EnvelopeKind::Attestation,
             want: listed.iter().copied().collect(),
             withheld: Vec::new(),
+            rf: None,
         });
         let out = session
             .on_message(diff, &provider, &applier, Some(ALICE_NODE))

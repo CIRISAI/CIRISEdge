@@ -573,11 +573,32 @@ impl ReplicationRegistry {
         bytes: &[u8],
         link: Option<[u8; 16]>,
     ) -> Result<RouteOutcome, RegistryError> {
-        let framed = match wire_frame::try_unwrap_framed(bytes) {
+        self.route_inbound_bytes_confidential(peer_key_id, bytes, link, false)
+            .await
+    }
+
+    /// [`Self::route_inbound_bytes_on`], saying whether the transport the frame
+    /// arrived on is confidential end to end (range fingerprints, design
+    /// §6.4, R6). A salted RF Summary that arrived over a transport that is
+    /// NOT is marked so its salt is never used: the receiver answers
+    /// `u:"transport"`. Every other caller passes `false`, the safe default.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::route_inbound_bytes`].
+    pub async fn route_inbound_bytes_confidential(
+        &self,
+        peer_key_id: &str,
+        bytes: &[u8],
+        link: Option<[u8; 16]>,
+        confidential: bool,
+    ) -> Result<RouteOutcome, RegistryError> {
+        let mut framed = match wire_frame::try_unwrap_framed(bytes) {
             Ok(Some(f)) => f,
             Ok(None) => return Ok(RouteOutcome::NotAReplicationFrame),
             Err(e) => return Err(RegistryError::Protocol(e.into())),
         };
+        super::range_fp::mark_inbound_transport(&mut framed.msg, confidential);
         if self.local_key_id() == Some(peer_key_id) {
             tracing::warn!(
                 peer = %peer_key_id,
@@ -606,6 +627,7 @@ impl ReplicationRegistry {
                         reason: ReplyDropReason::NoInitiator,
                     });
                 };
+                initiator.book_wire(&framed.msg, bytes.len(), false);
                 match initiator.deliver_reply(framed.msg, round) {
                     Ok(()) => Ok(RouteOutcome::RoutedToInitiator { kind, round }),
                     Err(ReplyRefusal::BackPressure) => Err(RegistryError::BackPressure {
@@ -637,6 +659,7 @@ impl ReplicationRegistry {
                 else {
                     return Ok(RouteOutcome::NoCoordinatorRegistered { kind });
                 };
+                responder.book_wire(&framed.msg, bytes.len(), false);
                 responder
                     .deliver_inbound_framed_on(framed.msg, meta, link)
                     .map_err(|_| RegistryError::BackPressure {
@@ -800,6 +823,7 @@ mod tests {
             status: None,
             kind: EnvelopeKind::Key,
             refs: vec![],
+            rf: None,
         });
         let framed = wrap(&msg);
 
@@ -822,6 +846,7 @@ mod tests {
             status: None,
             kind: EnvelopeKind::Attestation,
             refs: vec![],
+            rf: None,
         });
         let framed = wrap(&msg);
         let r = registry
@@ -855,6 +880,7 @@ mod tests {
             status: None,
             kind: EnvelopeKind::IdentityOccurrence,
             refs: vec![],
+            rf: None,
         });
         let framed = wrap(&msg);
         let r = registry
@@ -885,6 +911,7 @@ mod tests {
             status: None,
             kind: EnvelopeKind::Revocation,
             refs: vec![],
+            rf: None,
         });
         let framed = wrap(&msg);
         let r = registry
@@ -919,6 +946,7 @@ mod tests {
             status: None,
             kind: EnvelopeKind::Key,
             refs: vec![],
+            rf: None,
         });
         let v3 = wire_frame::wrap_at_version(&msg, 0x03);
         let r = registry.route_inbound_bytes("anyone", &v3).await;
@@ -939,6 +967,7 @@ mod tests {
             status: None,
             kind: EnvelopeKind::Key,
             refs: vec![],
+            rf: None,
         });
         let framed = wrap(&msg);
         // Fill the capacity-8 channel.
@@ -1072,6 +1101,7 @@ mod tests {
                 status: None,
                 kind: EnvelopeKind::Community,
                 refs: vec![],
+                rf: None,
             })
         }
 
@@ -1391,6 +1421,7 @@ mod tests {
                     status: None,
                     kind,
                     refs: vec![],
+                    rf: None,
                 },
             )),
             transport: TransportId::RETICULUM_RS,

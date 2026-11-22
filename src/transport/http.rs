@@ -500,6 +500,17 @@ impl Transport for HttpsTransport {
         TransportId::HTTP
     }
 
+    /// Range fingerprints (R6): only a peer whose configured target is an
+    /// `https` URL. A plain `http` target configured on this transport is not
+    /// confidential, whatever the transport's name.
+    fn confidential_to(&self, peer: &str) -> bool {
+        self.peer_urls.get(peer).is_some_and(|url| {
+            url.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("https://")
+        })
+    }
+
     async fn send(
         &self,
         destination_key_id: &str,
