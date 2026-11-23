@@ -332,7 +332,7 @@ pub trait ReplicationDirectory: Send + Sync {
 
     /// Range fingerprints, step A — [`super::summary::StateProvider::rf_answer`],
     /// for the Summary `peer_key_id` sent.
-    fn rf_answer(
+    async fn rf_answer(
         &self,
         _peer_key_id: &str,
         _kind: EnvelopeKind,
@@ -519,20 +519,22 @@ impl StateProvider for DirectoryStateAdapter {
         self.inner.rf_marker_diff(kind)
     }
 
-    fn rf_answer(
+    async fn rf_answer(
         &self,
         kind: EnvelopeKind,
         remote: &super::protocol::SummaryMessage,
         raw_want: &[[u8; 32]],
         final_want: &[[u8; 32]],
     ) -> Option<super::range_fp::RfDiff> {
-        self.inner.rf_answer(
-            self.peer_key_id.as_deref()?,
-            kind,
-            remote,
-            raw_want,
-            final_want,
-        )
+        self.inner
+            .rf_answer(
+                self.peer_key_id.as_deref()?,
+                kind,
+                remote,
+                raw_want,
+                final_want,
+            )
+            .await
     }
 
     fn rf_note_settled(&self, kind: EnvelopeKind, envelope_bytes: &[u8]) {

@@ -928,7 +928,7 @@ impl Session {
         // Range fingerprints, step A: answer the Summary's fingerprints, or
         // say this node answers them (design §2.3, §6.1).
         let rf = match rf_raw_want.as_deref() {
-            Some(raw) => provider.rf_answer(self.kind, remote, raw, &want),
+            Some(raw) => provider.rf_answer(self.kind, remote, raw, &want).await,
             None => provider.rf_marker_diff(self.kind),
         };
         let mut outbound = Vec::new();

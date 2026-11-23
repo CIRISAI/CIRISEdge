@@ -4940,14 +4940,6 @@ mod tests {
         )
     }
 
-    /// CIRISEdge#962 — the lane is read from the frame the field produces:
-    /// the real `wire_frame` wrappers (v1 and the v3 round frame) and the
-    /// edge's envelope order. Bootstrap planes in any verb, a Deliver of
-    /// consent grants, owner bindings and their withdrawals and recants, and a
-    /// key registration are contact; an attestation page that mixes in other
-    /// rows, a supersede, a Summary of the attestation plane, chat, the onion
-    /// and junk are sync.
-    /// Mutation: drop the retraction class → a grant's withdrawal reads sync.
     /// Range fingerprints, step A (design §12.3, witness 13): a Deliver whose
     /// bodies ride the compact `eb` member is classed by those bodies, as its
     /// JSON twin is. The classifier decodes through
@@ -5000,7 +4992,7 @@ mod tests {
             Lane::Contact,
             "the JSON twin"
         );
-        assert_eq!(Lane::of(&compact(&[chat.clone()])), Lane::Sync);
+        assert_eq!(Lane::of(&compact(std::slice::from_ref(&chat))), Lane::Sync);
         assert_eq!(
             Lane::of(&compact(&[consent, chat])),
             Lane::Sync,
@@ -5008,6 +5000,14 @@ mod tests {
         );
     }
 
+    /// CIRISEdge#962 — the lane is read from the frame the field produces:
+    /// the real `wire_frame` wrappers (v1 and the v3 round frame) and the
+    /// edge's envelope order. Bootstrap planes in any verb, a Deliver of
+    /// consent grants, owner bindings and their withdrawals and recants, and a
+    /// key registration are contact; an attestation page that mixes in other
+    /// rows, a supersede, a Summary of the attestation plane, chat, the onion
+    /// and junk are sync.
+    /// Mutation: drop the retraction class → a grant's withdrawal reads sync.
     #[test]
     #[allow(clippy::too_many_lines)] // one table of frames and their lanes
     fn the_lane_is_read_off_the_frame() {

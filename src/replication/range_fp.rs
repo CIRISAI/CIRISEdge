@@ -1,7 +1,6 @@
 //! **Range fingerprints, step A: the construction, the wire, and the passive
-//! receiver half** (`docs/design/RANGE_FINGERPRINTS.md`, branch
-//! `design/range-fingerprints`; the bytes are `FSD/REPLICATION_WIRE_FORMAT_V1.md`
-//! §3.4.2).
+//! receiver half** (`docs/design/RANGE_FINGERPRINTS.md`; the bytes are
+//! `FSD/REPLICATION_WIRE_FORMAT_V1.md` §3.4.2).
 //!
 //! This module is PURE: no directory, no transport, no clock (every `now` is
 //! passed in). The bridge owns one [`RfReceiver`] and feeds it what a Session
@@ -22,17 +21,31 @@
 //!   `l` / `u`) bound to the Summary's `(sid, st)` (R10, R17).
 //!
 //! This node never SENDS a fingerprint in step A. It answers them, and it says
-//! that it answers them (the marker, [`RfReceiver::marker_diff`]).
+//! that it answers them (the markers, [`RfSummary::marker`], [`RfDiff::marker`]).
 //!
 //! ## The receiver's set, as built here
 //!
-//! `T_B(A) = settled_B ∩ M_B(A)` (design §2.4). An id enters the mirror only
-//! when it is settled at this node: held (`held`), or not wanted for a reason
-//! that ends (a refusal in backoff, a hash-first known hash), which enters as
-//! PROVISIONAL with an expiry and leaves when it expires. A wanted id waits in
-//! `pending` and enters when it is admitted from that peer. The safety rule
-//! needs only `T_B ⊆ settled_B`; every rule here leans toward a smaller T_B
-//! (a listing) rather than a larger one (a hidden row).
+//! `T_B(A) = settled_B ∩ M_B(A)` (design §2.4). An id A lists enters the
+//! mirror only when it is settled at this node:
+//!
+//! - **held**: it is not in the receive diff, and not merely held as an
+//!   equivalent — it stays;
+//! - **provisional**: not wanted for a reason that ends — a refusal in backoff
+//!   (#544), a hash-first known hash (#552), a #1252 held-equivalent. It stays
+//!   exactly as long as that reason holds: every provisional member is asked
+//!   again ([`RxInput::still_settled`]) before any sum, so `T_B ⊆ settled_B`
+//!   holds at every compare, not merely within some window;
+//! - **wanted**: it waits in `pending` and enters when it is admitted from that
+//!   peer ([`RfReceiver::note_settled`]). A fake id is never admitted, so it
+//!   never takes a mirror slot (R21, N6). Pending ids have their own node-wide
+//!   budget and expire, so they can never push an honest pair to `u:"cap"`.
+//!
+//! On the removal planes (`Revocation`, `IdentityOccurrenceRevocation`) the
+//! settled set is the holdings only (R13): a refused, known or equivalent
+//! revocation never enters, so a range holding one never matches.
+//!
+//! The safety rule needs only `T_B ⊆ settled_B`; every rule here leans toward a
+//! smaller `T_B` (a listing) rather than a larger one (a hidden row).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,10 +69,13 @@ pub const NODE_TAG: &[u8; 16] = b"CIRIS-RF-v1/node";
 pub const SALT_TAG_TAG: &[u8; 15] = b"CIRIS-RF-v1/tag";
 
 /// A range listed with at most this many rows is answered `list` (design §2.3).
-pub const RF_LIST_ROWS: u32 = 16;
-/// A receiver evaluates at most this many entries of `n` and `pk` together
-/// (design §6.4, R24: `pk` counts against the node cap).
-pub const RX_MAX_NODES: usize = 128;
+pub const RF_LIST_ROWS: u64 = 16;
+/// A receiver evaluates at most this many nodes in `n` (design §6.4); `lc`
+/// names ranges that also stand as nodes, so it is held to the same bound.
+pub const RX_MAX_NODES: usize = 64;
+/// A receiver honours at most this many parked ranges (`pk`), the sender's
+/// `RF_MAX_PARKED` (design §2.6, R24).
+pub const RX_MAX_PARKED: usize = 64;
 /// A receiver evaluates at most this many split records (`c`); the 16
 /// children inside each count only here (re-review N5).
 pub const RX_MAX_SPLITS: usize = 16;
@@ -71,22 +87,34 @@ pub const RF_SALT_MIN_AGE: Duration = Duration::from_mins(10);
 pub const RF_REBUILD_TOKENS: f64 = 3.0;
 /// Rebuild bucket: one token back per this long.
 pub const RF_REBUILD_REFILL: Duration = Duration::from_mins(20);
-/// Node-wide concurrent rebuilds (one per peer at most).
-pub const RF_REBUILD_SLOTS: usize = 2;
-/// Mirror cap per `(peer, plane)`.
+/// Mirror cap per `(peer, plane)` (design §3.2).
 pub const RF_MIRROR_CAP_PAIR: usize = 262_144;
-/// Mirror cap node-wide, in ids. Each id is 32 B of payload in a `BTreeSet`
-/// whose node overhead roughly doubles it, so 524,288 ids keep the mirrors
-/// near the design's 32 MiB in real bytes, not only in payload. PENDING ids
-/// count against this cap too.
-pub const RF_MIRROR_CAP_NODE: usize = 524_288;
+/// Mirror cap node-wide, in ids. An id is a 32-byte hash in a `BTreeSet`,
+/// about 55 bytes with the tree's own overhead, so 458,752 ids are ~24 MiB;
+/// with [`RF_PENDING_CAP_NODE`] and the bucket sums the receiver stays near
+/// the design's 32 MiB node-wide in REAL bytes, not only in payload.
+pub const RF_MIRROR_CAP_NODE: usize = 458_752;
 /// Pending (listed, wanted, not yet admitted) ids kept per `(peer, plane)`.
-pub const RF_PENDING_CAP: usize = 4_096;
-/// A provisional entry (a refusal in backoff, a hash-first known hash) is
-/// re-judged after this long (design §3.2).
-pub const RF_PROVISIONAL_TTL: Duration = Duration::from_mins(5);
-/// `lc` ordering memory per `(peer, plane)`.
-pub const RF_LC_MEMORY: usize = 4_096;
+pub const RF_PENDING_CAP_PAIR: usize = 4_096;
+/// Pending ids kept node-wide. A budget of their own: a peer listing made-up
+/// ids fills at most this, never the mirror's (N6, witness 33).
+pub const RF_PENDING_CAP_NODE: usize = 65_536;
+/// A pending id that was not admitted within this long is forgotten: its
+/// Deliver was lost or deferred, and it enters on its next listing instead.
+pub const RF_PENDING_TTL: Duration = Duration::from_mins(5);
+/// Peers whose receiver state is kept; past it the least recently heard is
+/// forgotten, which costs that peer one descent, never a row.
+pub const RF_MAX_PEERS: usize = 1_024;
+/// Below this many ids a mirror keeps no bucket sums and sums on demand (at
+/// most this many hashes a node), so a peer with a handful of rows costs no
+/// 10 KiB array.
+pub const RF_SUMS_MIN_IDS: usize = 1_024;
+/// `lc` ordering memory per `(peer, plane)`; past it the oldest entry is
+/// dropped and its `sid` becomes a floor no older `lc` may pass.
+pub const RF_LC_MEMORY: usize = 64;
+/// Match-feed memory per `(peer, plane)`: the fingerprint last booked per
+/// matched prefix (design §5.7: once per change).
+pub const RF_FED_MEMORY: usize = 64;
 
 // ─── The construction ───────────────────────────────────────────────────
 
@@ -98,44 +126,44 @@ pub struct Acc {
 }
 
 impl Acc {
+    fn limb(e: &[u8; 32], i: usize) -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&e[i * 8..i * 8 + 8]);
+        u64::from_le_bytes(b)
+    }
+
     /// Add one element value (little-endian 256-bit).
     pub fn add(&mut self, e: &[u8; 32]) {
-        let mut carry = 0u128;
+        let mut carry = false;
         for i in 0..4 {
-            let limb = u64::from_le_bytes(e[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
-            let s = u128::from(self.limbs[i]) + u128::from(limb) + carry;
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                self.limbs[i] = s as u64;
-            }
-            carry = s >> 64;
+            let (s1, c1) = self.limbs[i].overflowing_add(Self::limb(e, i));
+            let (s2, c2) = s1.overflowing_add(u64::from(carry));
+            self.limbs[i] = s2;
+            carry = c1 || c2;
         }
         self.count = self.count.wrapping_add(1);
     }
 
     /// Subtract one element value.
     pub fn sub(&mut self, e: &[u8; 32]) {
-        let mut borrow = 0u64;
+        let mut borrow = false;
         for i in 0..4 {
-            let limb = u64::from_le_bytes(e[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
-            let (d1, b1) = self.limbs[i].overflowing_sub(limb);
-            let (d2, b2) = d1.overflowing_sub(borrow);
+            let (d1, b1) = self.limbs[i].overflowing_sub(Self::limb(e, i));
+            let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
             self.limbs[i] = d2;
-            borrow = u64::from(b1 || b2);
+            borrow = b1 || b2;
         }
         self.count = self.count.wrapping_sub(1);
     }
 
     /// Fold another accumulator in.
     pub fn merge(&mut self, other: &Acc) {
-        let mut carry = 0u128;
+        let mut carry = false;
         for i in 0..4 {
-            let s = u128::from(self.limbs[i]) + u128::from(other.limbs[i]) + carry;
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                self.limbs[i] = s as u64;
-            }
-            carry = s >> 64;
+            let (s1, c1) = self.limbs[i].overflowing_add(other.limbs[i]);
+            let (s2, c2) = s1.overflowing_add(u64::from(carry));
+            self.limbs[i] = s2;
+            carry = c1 || c2;
         }
         self.count = self.count.wrapping_add(other.count);
     }
@@ -205,7 +233,7 @@ pub fn valid_prefix(prefix: &str) -> bool {
 
 fn nibble(x: &[u8; 32], i: usize) -> u8 {
     let b = x[i / 2];
-    if i % 2 == 0 {
+    if i.is_multiple_of(2) {
         b >> 4
     } else {
         b & 0x0f
@@ -236,7 +264,7 @@ pub fn prefix_bounds(prefix: &str) -> ([u8; 32], Option<[u8; 32]>) {
     let pack = |nib: &[u8]| -> [u8; 32] {
         let mut out = [0u8; 32];
         for (i, v) in nib.iter().enumerate() {
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 out[i / 2] |= v << 4;
             } else {
                 out[i / 2] |= v;
@@ -276,27 +304,34 @@ fn range_of<'a>(
     }
 }
 
+/// `a` is newer than `b` in wrapping `u32` sequence order.
+#[must_use]
+pub fn sid_newer(a: u32, b: u32) -> bool {
+    a != b && a.wrapping_sub(b) < (1u32 << 31)
+}
+
 // ─── The wire ───────────────────────────────────────────────────────────
 
-/// `rf` members a reader could not parse (design §2.5, `rf_parse_failed`).
+/// `rf` members a reader could not parse or could not read (an unknown `v`
+/// or `a`, a malformed salt or prefix): design §2.5, `rf_parse_failed`.
 pub static RF_PARSE_FAILED: AtomicU64 = AtomicU64::new(0);
 /// Compact members a reader could not decode.
 pub static RF_COMPACT_DECODE_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Lenient `rf` parsing: a shape this build does not understand reads as no
-/// `rf`, counted, never as a failed message (design §2.5, re-review 14).
+/// `rf`, counted, never as a failed message (design §2.5, finding 14).
 pub(crate) fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
     let v: Option<serde_json::Value> = Option::deserialize(d)?;
-    Ok(v.and_then(|v| match serde_json::from_value::<T>(v) {
-        Ok(t) => Some(t),
-        Err(_) => {
-            RF_PARSE_FAILED.fetch_add(1, Ordering::Relaxed);
-            None
-        }
+    Ok(v.and_then(|v| {
+        serde_json::from_value::<T>(v)
+            .inspect_err(|_| {
+                RF_PARSE_FAILED.fetch_add(1, Ordering::Relaxed);
+            })
+            .ok()
     }))
 }
 
@@ -305,7 +340,7 @@ pub type WireNode = (String, u64, String);
 /// One packed split record: `[parent, [16 counts], 16 × 32 hex]`.
 pub type WireSplit = (String, Vec<u64>, String);
 
-/// The `rf` member of a `Summary` (FSD §3.4.2).
+/// The `rf` member of a `Summary` (FSD §3.4.2), or a marker (`v`, `ep`, `e`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RfSummary {
     pub v: u8,
@@ -354,7 +389,7 @@ impl RfSummary {
     }
 }
 
-/// The `rf` member of a `Diff` (FSD §3.4.2).
+/// The `rf` member of a `Diff` (FSD §3.4.2): an answer, or a marker.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RfDiff {
     pub v: u8,
@@ -389,19 +424,20 @@ impl RfDiff {
     }
 }
 
-/// The reasons a receiver answers `u` (design §2.5).
+/// The reasons a receiver answers `u` (design §2.5; FSD §3.4.2's five tokens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unable {
+    /// The holdings index for the plane is not `Ready` (R8).
+    Unbooted,
+    /// A salt change refused (same `ep`, too soon), or a Summary under a salt
+    /// this plane has already moved past.
+    Salt,
+    /// The Summary exceeds the node caps, or the mirror is at its cap.
+    Cap,
+    /// The rebuild bucket is exhausted.
+    Busy,
     /// The salt arrived over a non-confidential transport.
     Transport,
-    /// A salt change refused (same `ep`, too soon).
-    Salt,
-    /// The Summary exceeds the node cap, or the mirror is at its cap.
-    Cap,
-    /// The rebuild bucket or the node-wide slots are exhausted.
-    Busy,
-    /// A malformed member (bad salt, bad prefix).
-    Malformed,
 }
 
 impl Unable {
@@ -409,11 +445,11 @@ impl Unable {
     #[must_use]
     pub const fn token(self) -> &'static str {
         match self {
-            Self::Transport => "transport",
+            Self::Unbooted => "unbooted",
             Self::Salt => "salt",
             Self::Cap => "cap",
             Self::Busy => "busy",
-            Self::Malformed => "malformed",
+            Self::Transport => "transport",
         }
     }
 }
@@ -428,9 +464,13 @@ fn b64() -> base64::engine::GeneralPurpose {
 #[must_use]
 pub fn decode_compact_hashes(s: &str) -> Vec<[u8; 32]> {
     match b64().decode(s.as_bytes()) {
-        Ok(bytes) if bytes.len() % 32 == 0 => bytes
+        Ok(bytes) if bytes.len().is_multiple_of(32) => bytes
             .chunks_exact(32)
-            .map(|c| c.try_into().expect("32 bytes"))
+            .map(|c| {
+                let mut h = [0u8; 32];
+                h.copy_from_slice(c);
+                h
+            })
             .collect(),
         _ => {
             RF_COMPACT_DECODE_FAILED.fetch_add(1, Ordering::Relaxed);
@@ -439,14 +479,15 @@ pub fn decode_compact_hashes(s: &str) -> Vec<[u8; 32]> {
     }
 }
 
-/// Encode a hash list in the compact form (tests and step B).
+/// Encode a hash list in the compact form (tests, and step B's sender).
 #[must_use]
 pub fn encode_compact_hashes(hashes: &[[u8; 32]]) -> String {
     let flat: Vec<u8> = hashes.iter().flatten().copied().collect();
     b64().encode(flat)
 }
 
-/// Decode one compact body (`eb`).
+/// Decode one compact body (`eb`). A malformed body decodes to nothing,
+/// counted.
 #[must_use]
 pub fn decode_compact_body(s: &str) -> Option<Vec<u8>> {
     let out = b64().decode(s.as_bytes()).ok();
@@ -456,7 +497,7 @@ pub fn decode_compact_body(s: &str) -> Option<Vec<u8>> {
     out
 }
 
-/// Encode one body in the compact form (tests and step B).
+/// Encode one body in the compact form (tests, and step B's sender).
 #[must_use]
 pub fn encode_compact_body(body: &[u8]) -> String {
     b64().encode(body)
@@ -469,14 +510,14 @@ pub fn decode_salt(s: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
-/// Encode a salt (tests and step B).
+/// Encode a salt (tests, and step B's sender).
 #[must_use]
 pub fn encode_salt(salt: &[u8; 32]) -> String {
     b64().encode(salt)
 }
 
 /// This process's random 64-bit epoch, drawn once from the OS CSPRNG
-/// (design §6.4).
+/// (design §6.4). It is no secret: it rides in every marker.
 #[must_use]
 pub fn process_epoch() -> &'static str {
     static EP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -496,9 +537,9 @@ pub fn process_epoch() -> &'static str {
 ///   is E1-sealed.
 /// - HTTP: only when the operator declares the listener confidential with
 ///   [`HTTP_LISTENER_CONFIDENTIAL_ENV`]. The inbound `TransportId` is `http`
-///   for plain and TLS listeners alike, so a listener behind a TLS front end,
-///   or one terminating TLS itself, is declared so; an undeclared one is
-///   refused.
+///   for plain and TLS listeners alike, so every HTTP inbound is refused
+///   unless declared; telling a TLS listener from a plain one inbound is
+///   CIRISEdge#1027.
 /// - Everything else (packet radio, serial, I2P, anything new): no. The
 ///   default is the refusal.
 #[must_use]
@@ -531,59 +572,138 @@ pub const HTTP_LISTENER_CONFIDENTIAL_ENV: &str = "CIRIS_EDGE_HTTP_LISTENER_CONFI
 
 fn http_listener_confidential() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| {
-        std::env::var(HTTP_LISTENER_CONFIDENTIAL_ENV)
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-    })
+    *FLAG.get_or_init(|| std::env::var(HTTP_LISTENER_CONFIDENTIAL_ENV).is_ok_and(|v| flag_on(&v)))
+}
+
+/// `1`, `on` or `true`, any case, surrounding space ignored.
+#[must_use]
+pub(crate) fn flag_on(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
 }
 
 // ─── The receiver ───────────────────────────────────────────────────────
 
-/// What the Session hands the receiver for one inbound fingerprinted Summary.
+/// What the bridge hands the receiver for one inbound fingerprinted Summary.
 pub struct RxInput<'a> {
     pub peer: &'a str,
     pub kind: EnvelopeKind,
     pub rf: &'a RfSummary,
     pub refs: &'a [EnvelopeRef],
-    /// The receive diff before refusal suppression and hash-first learning.
+    /// The receive diff before refusal suppression and hash-first learning
+    /// (after the #1252 held-equivalent filter).
     pub raw_want: &'a HashSet<[u8; 32]>,
     /// The want this node actually sends.
     pub final_want: &'a HashSet<[u8; 32]>,
-    /// Is a PROVISIONAL member still not wanted (its refusal still in
-    /// backoff, its known hash still known)? Asked of every provisional
-    /// member before any sum, so `T_B ⊆ settled_B` holds exactly at compare
-    /// time, not only within the TTL.
+    /// Is this id held only as a #1252 equivalent of another ref? Such an id
+    /// is settled provisionally, never as a holding.
+    pub held_equivalent: &'a dyn Fn(&[u8; 32]) -> bool,
+    /// Is a PROVISIONAL member still not wanted (its refusal still in backoff,
+    /// its known hash still known, its equivalent still remembered)? Asked of
+    /// every provisional member before any sum, so `T_B ⊆ settled_B` holds
+    /// exactly at compare time.
     pub still_settled: &'a dyn Fn(&[u8; 32]) -> bool,
+    /// Whether the plane's holdings index may answer (`Ready`). Otherwise the
+    /// answer is `u:"unbooted"` (R8).
+    pub ready: bool,
+    /// This node's holdings on the plane, offered for the restart seed (R24)
+    /// when [`RfReceiver::wants_seed`] said so; `None` otherwise.
+    pub seed: Option<&'a [[u8; 32]]>,
+    /// Whether a match-feed consumer exists on this node (the known-hash
+    /// holder map is non-empty): only then are matched ids materialised.
+    pub feed: bool,
     /// The effective page (a `list` answer is never given above it).
     pub page: u64,
     pub now: Instant,
+}
+
+/// What one answer did, for the counters.
+#[allow(clippy::struct_excessive_bools)] // one flag per counter label, independent
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RxFlags {
+    /// The `rf` member could not be read: the Diff carries a plain marker.
+    pub not_understood: bool,
+    /// The answer was `u`, and why.
+    pub unable: Option<Unable>,
+    /// `u:"cap"` because a mirror reached its cap (`rf_mirror_capped`).
+    pub mirror_capped: bool,
+    /// A new salt was accepted (`rf_salt_changes_received`).
+    pub salt_changed: bool,
+    /// A bucket rebuild ran over the mirror (`rf_peersums_built`, receiver).
+    pub rebuilt: bool,
+    /// Ids the restart seed put into the mirror.
+    pub seeded: usize,
 }
 
 /// The receiver's answer, and the match feed's receiver-side events.
 #[derive(Debug, Default)]
 pub struct RxAnswer {
     pub diff: RfDiff,
-    /// `(prefix, ids)` for each `match` this answer gave: the compared
-    /// snapshot `T_B ∩ p − H` (design §5.7, R3).
+    /// `(prefix, ids)` for each `match` this answer gave whose compared set
+    /// changed since it was last booked: the compared snapshot `T_B ∩ p − H`
+    /// (design §5.7, R3). Empty unless [`RxInput::feed`].
     pub matched: Vec<(String, Vec<[u8; 32]>)>,
-    /// Whether this answer accepted a new salt (counted).
-    pub salt_changed: bool,
-    /// Whether a rebuild was refused (counted).
-    pub rebuild_refused: bool,
+    pub flags: RxFlags,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    /// Held: enters and stays.
+    Held,
+    /// Not wanted for a reason that ends: enters, re-checked before every sum.
+    Provisional,
+    /// Wanted: pending until admitted from this peer.
+    Wanted,
+    /// Not wanted and not held, on a removal plane (R13): never enters.
+    Skip,
+}
+
+/// The removal planes, where the settled set is the holdings only (R13).
+#[must_use]
+pub fn is_removal_plane(kind: EnvelopeKind) -> bool {
+    matches!(
+        kind,
+        EnvelopeKind::Revocation | EnvelopeKind::IdentityOccurrenceRevocation
+    )
+}
+
+/// The planes whose rows are listed with no per-peer filter, so a receiver may
+/// seed its mirror from its own holdings after a restart (design §3.2, R24).
+#[must_use]
+pub fn is_public_seed_plane(kind: EnvelopeKind) -> bool {
+    matches!(
+        kind,
+        EnvelopeKind::Key | EnvelopeKind::Revocation | EnvelopeKind::IdentityOccurrenceRevocation
+    )
+}
+
+/// The bucket sums of one mirror under one accepted salt.
+#[derive(Debug)]
+struct Sums {
+    generation: u64,
+    salt: [u8; 32],
+    buckets: Box<[Acc; 256]>,
 }
 
 #[derive(Debug, Default)]
 struct PlaneRx {
-    /// `T_B(A)`: ids in the mirror, all settled when they entered.
+    /// `M_B(A)`: ids the peer listed that this node settled.
     ids: BTreeSet<[u8; 32]>,
-    /// Provisional members and when they are re-judged.
-    provisional: HashMap<[u8; 32], Instant>,
-    /// Listed and wanted, not yet admitted.
-    pending: HashSet<[u8; 32]>,
-    /// The `sid` of the last `lc` applied per prefix.
+    /// The members settled only provisionally.
+    provisional: HashSet<[u8; 32]>,
+    /// Listed and wanted, not yet admitted, with when they are forgotten.
+    pending: HashMap<[u8; 32], Instant>,
+    /// The salt generation this plane is answered under.
+    generation: Option<u64>,
+    /// Level-2 bucket sums over `ids` (only past [`RF_SUMS_MIN_IDS`]).
+    sums: Option<Sums>,
+    /// The `sid` of the last `lc` applied per prefix, and the floor below
+    /// which no `lc` applies (the newest `sid` ever dropped from the map).
     lc_sids: HashMap<String, u32>,
-    /// Level-2 bucket sums over `ids` under the accepted salt.
-    sums: Option<([u8; 32], Box<[Acc; 256]>)>,
+    lc_floor: Option<u32>,
+    /// The fingerprint last booked into the match feed per prefix.
+    fed: HashMap<String, [u8; 16]>,
+    /// The restart seed was considered under the current `ep`.
+    seed_tried: bool,
 }
 
 impl PlaneRx {
@@ -595,8 +715,8 @@ impl PlaneRx {
         if !self.ids.insert(x) {
             return false;
         }
-        if let Some((salt, b)) = self.sums.as_mut() {
-            b[Self::bucket(&x)].add(&elem(salt, &x));
+        if let Some(s) = self.sums.as_mut() {
+            s.buckets[Self::bucket(&x)].add(&elem(&s.salt, &x));
         }
         true
     }
@@ -606,96 +726,172 @@ impl PlaneRx {
         if !self.ids.remove(x) {
             return false;
         }
-        if let Some((salt, b)) = self.sums.as_mut() {
-            b[Self::bucket(x)].sub(&elem(salt, x));
+        if let Some(s) = self.sums.as_mut() {
+            s.buckets[Self::bucket(x)].sub(&elem(&s.salt, x));
         }
         true
     }
 
-    fn rebuild(&mut self, salt: [u8; 32]) {
-        let mut b: Box<[Acc; 256]> = Box::new([Acc::default(); 256]);
-        for x in &self.ids {
-            b[Self::bucket(x)].add(&elem(&salt, x));
+    /// Bring the bucket sums to `(generation, salt)`: built when the mirror is
+    /// large enough to need them, dropped when it is not. Returns whether a
+    /// full salted pass ran.
+    fn ensure_sums(&mut self, generation: u64, salt: &[u8; 32]) -> bool {
+        self.generation = Some(generation);
+        if self.ids.len() < RF_SUMS_MIN_IDS {
+            self.sums = None;
+            return false;
         }
-        self.sums = Some((salt, b));
+        if self
+            .sums
+            .as_ref()
+            .is_some_and(|s| s.generation == generation)
+        {
+            return false;
+        }
+        let mut buckets: Box<[Acc; 256]> = Box::new([Acc::default(); 256]);
+        for x in &self.ids {
+            buckets[Self::bucket(x)].add(&elem(salt, x));
+        }
+        self.sums = Some(Sums {
+            generation,
+            salt: *salt,
+            buckets,
+        });
+        true
     }
 
-    /// The accumulator of `ids ∩ prefix`, minus `exclude` and minus every
-    /// parked range nested in `prefix`.
-    fn acc(
-        &self,
-        salt: &[u8; 32],
-        prefix: &str,
-        exclude: &HashSet<[u8; 32]>,
-        pk: &[String],
-    ) -> Acc {
+    /// The sum of `ids ∩ prefix` under `salt`, from the buckets when they
+    /// cover the prefix, else hashed.
+    fn base(&self, salt: &[u8; 32], prefix: &str) -> Acc {
         let mut acc = Acc::default();
-        match (prefix.len(), self.sums.as_ref()) {
-            (0, Some((s, b))) if s == salt => b.iter().for_each(|a| acc.merge(a)),
-            (1, Some((s, b))) if s == salt => {
+        let sums = self.sums.as_ref().filter(|s| s.salt == *salt);
+        match (prefix.len(), sums) {
+            (0, Some(s)) => s.buckets.iter().for_each(|a| acc.merge(a)),
+            (1, Some(s)) => {
+                let first = usize::from(hex_val(prefix.as_bytes()[0])) << 4;
+                s.buckets[first..first + 16]
+                    .iter()
+                    .for_each(|a| acc.merge(a));
+            }
+            (2, Some(s)) => {
                 let (lo, _) = prefix_bounds(prefix);
-                let first = usize::from(lo[0]);
-                b[first..first + 16].iter().for_each(|a| acc.merge(a));
+                acc.merge(&s.buckets[usize::from(lo[0])]);
             }
-            (2, Some((s, b))) if s == salt => {
-                let (lo, _) = prefix_bounds(prefix);
-                acc.merge(&b[usize::from(lo[0])]);
-            }
-            _ => range_of(&self.ids, prefix).for_each(|x| acc.add(&elem(salt, x))),
-        }
-        for x in exclude {
-            if in_prefix(x, prefix) && self.ids.contains(x) {
-                acc.sub(&elem(salt, x));
-            }
-        }
-        for p in pk {
-            if p.len() > prefix.len() && p.starts_with(prefix) {
-                for x in range_of(&self.ids, p) {
-                    if !exclude.contains(x) {
-                        acc.sub(&elem(salt, x));
-                    }
+            _ => {
+                for x in range_of(&self.ids, prefix) {
+                    acc.add(&elem(salt, x));
                 }
             }
         }
         acc
     }
 
-    fn ids_in(&self, prefix: &str, exclude: &HashSet<[u8; 32]>, pk: &[String]) -> Vec<[u8; 32]> {
+    /// The accumulator of `ids ∩ prefix`, minus the head rows and minus every
+    /// parked range (FSD §3.4.2's `S`). `pk` is normalised: no entry lies
+    /// inside another.
+    fn acc(&self, salt: &[u8; 32], prefix: &str, head: &[[u8; 32]], pk: &[String]) -> Acc {
+        // A node inside (or equal to) a parked range sums nothing.
+        if pk.iter().any(|p| prefix.starts_with(p.as_str())) {
+            return Acc::default();
+        }
+        let nested: Vec<&String> = pk
+            .iter()
+            .filter(|p| p.len() > prefix.len() && p.starts_with(prefix))
+            .collect();
+        let mut acc = self.base(salt, prefix);
+        for x in head {
+            if in_prefix(x, prefix) && !nested.iter().any(|p| in_prefix(x, p)) {
+                acc.sub(&elem(salt, x));
+            }
+        }
+        for p in nested {
+            for x in range_of(&self.ids, p) {
+                acc.sub(&elem(salt, x));
+            }
+        }
+        acc
+    }
+
+    /// The compared ids of a node: `ids ∩ prefix − H − pk`.
+    fn ids_in(&self, prefix: &str, head: &HashSet<[u8; 32]>, pk: &[String]) -> Vec<[u8; 32]> {
         range_of(&self.ids, prefix)
-            .filter(|x| !exclude.contains(*x))
-            .filter(|x| {
-                !pk.iter()
-                    .any(|p| p.len() > prefix.len() && p.starts_with(prefix) && in_prefix(x, p))
-            })
+            .filter(|x| !head.contains(*x) && !pk.iter().any(|p| in_prefix(x, p)))
             .copied()
             .collect()
+    }
+
+    /// May an `lc` of `prefix` at `sid` replace its range?
+    fn lc_applies(&self, prefix: &str, sid: u32) -> bool {
+        self.lc_floor.is_none_or(|f| sid_newer(sid, f))
+            && self
+                .lc_sids
+                .get(prefix)
+                .is_none_or(|last| sid_newer(sid, *last))
+    }
+
+    fn lc_record(&mut self, prefix: &str, sid: u32) {
+        if !self.lc_sids.contains_key(prefix) && self.lc_sids.len() >= RF_LC_MEMORY {
+            // Drop the oldest; nothing older than it may apply from now on.
+            let oldest = self
+                .lc_sids
+                .iter()
+                .min_by(|a, b| {
+                    if sid_newer(*a.1, *b.1) {
+                        std::cmp::Ordering::Greater
+                    } else if a.1 == b.1 {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        std::cmp::Ordering::Less
+                    }
+                })
+                .map(|(p, s)| (p.clone(), *s));
+            if let Some((p, s)) = oldest {
+                self.lc_sids.remove(&p);
+                if self.lc_floor.is_none_or(|f| sid_newer(s, f)) {
+                    self.lc_floor = Some(s);
+                }
+            }
+        }
+        self.lc_sids.insert(prefix.to_owned(), sid);
+    }
+
+    /// A new `ep`: the sender restarted, and its `sid`s start afresh.
+    fn new_epoch(&mut self) {
+        self.lc_sids.clear();
+        self.lc_floor = None;
+        self.seed_tried = false;
     }
 }
 
 #[derive(Debug)]
 struct PeerRx {
-    salt: Option<[u8; 32]>,
+    /// The salt in use, and the one before it (a plane the sender has not yet
+    /// moved to the new salt is still answered under the old), each with its
+    /// generation.
+    current: Option<([u8; 32], u64)>,
+    previous: Option<([u8; 32], u64)>,
     ep: Option<String>,
     salt_at: Option<Instant>,
     tokens: f64,
     tokens_at: Option<Instant>,
+    last_seen: Instant,
     planes: HashMap<EnvelopeKind, PlaneRx>,
 }
 
-impl Default for PeerRx {
-    fn default() -> Self {
+impl PeerRx {
+    fn new(now: Instant) -> Self {
         Self {
-            salt: None,
+            current: None,
+            previous: None,
             ep: None,
             salt_at: None,
             tokens: RF_REBUILD_TOKENS,
             tokens_at: None,
+            last_seen: now,
             planes: HashMap::new(),
         }
     }
-}
 
-impl PeerRx {
     fn refill(&mut self, now: Instant) {
         if let Some(at) = self.tokens_at {
             let gained =
@@ -704,20 +900,31 @@ impl PeerRx {
         }
         self.tokens_at = Some(now);
     }
+
+    fn ids(&self) -> usize {
+        self.planes.values().map(|p| p.ids.len()).sum()
+    }
+
+    fn pending(&self) -> usize {
+        self.planes.values().map(|p| p.pending.len()).sum()
+    }
 }
 
 /// The receiver half (design §3.2, §6.4). One per node, behind the bridge's
-/// lock.
+/// lock. Every answer runs inside one call, so a rebuild never waits on
+/// another: at most one runs node-wide, within the design's two slots.
 #[derive(Debug, Default)]
 pub struct RfReceiver {
     peers: HashMap<String, PeerRx>,
-    /// Ids held in every mirror together (the node-wide cap).
+    /// Ids held in every mirror together (the node-wide mirror cap).
     mirror_total: usize,
-    /// Peers holding one of the node-wide rebuild slots right now.
-    rebuilding: HashSet<String>,
+    /// Pending ids node-wide (their own budget).
+    pending_total: usize,
+    /// The salt generation counter.
+    next_generation: u64,
 }
 
-/// What happened to one `(peer, plane)` mirror, for gauges.
+/// One `(peer, plane)` mirror's size, for tests and gauges.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MirrorStats {
     pub ids: usize,
@@ -738,7 +945,19 @@ impl RfReceiver {
         self.mirror_total
     }
 
-    /// One `(peer, plane)` mirror's size (tests and gauges).
+    /// Pending ids node-wide.
+    #[must_use]
+    pub fn pending_total(&self) -> usize {
+        self.pending_total
+    }
+
+    /// Peers with receiver state.
+    #[must_use]
+    pub fn peers(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// One `(peer, plane)` mirror's size.
     #[must_use]
     pub fn mirror_stats(&self, peer: &str, kind: EnvelopeKind) -> MirrorStats {
         self.peers
@@ -751,7 +970,7 @@ impl RfReceiver {
             })
     }
 
-    /// Does `(peer, plane)` hold `x` in its mirror (tests)?
+    /// Does `(peer, plane)` hold `x` in its mirror?
     #[must_use]
     pub fn mirror_contains(&self, peer: &str, kind: EnvelopeKind, x: &[u8; 32]) -> bool {
         self.peers
@@ -760,82 +979,75 @@ impl RfReceiver {
             .is_some_and(|m| m.ids.contains(x))
     }
 
-    /// The public-plane holdings seed after a restart (design §3.2, R24):
-    /// only when the mirror is empty, only on `Key` / `Revocation` /
-    /// `IdentityOccurrenceRevocation`, only from HOLDINGS (never the wider
-    /// settled set), and only when the sender's root count is at least half of
-    /// them. Returns how many ids were seeded.
-    pub fn seed_from_holdings(
-        &mut self,
-        peer: &str,
-        kind: EnvelopeKind,
-        holdings: &[[u8; 32]],
-        sender_root_count: u64,
-    ) -> usize {
-        if !matches!(
-            kind,
-            EnvelopeKind::Key
-                | EnvelopeKind::Revocation
-                | EnvelopeKind::IdentityOccurrenceRevocation
-        ) {
-            return 0;
-        }
-        let half = u64::try_from(holdings.len() / 2).unwrap_or(u64::MAX);
-        if sender_root_count < half {
-            return 0;
-        }
-        let room_pair = RF_MIRROR_CAP_PAIR;
-        let room_node = RF_MIRROR_CAP_NODE.saturating_sub(self.mirror_total);
-        let plane = self
-            .peers
-            .entry(peer.to_owned())
-            .or_default()
-            .planes
-            .entry(kind)
-            .or_default();
-        if !plane.ids.is_empty() {
-            return 0;
-        }
-        let mut n = 0usize;
-        for x in holdings.iter().take(room_pair.min(room_node)) {
-            if plane.insert(*x) {
-                n += 1;
-            }
-        }
-        self.mirror_total += n;
-        n
+    /// Should the bridge offer its holdings for the restart seed on this
+    /// Summary (design §3.2, R24)? Only on a public plane, only into an empty
+    /// mirror, and once per sender `ep`, so the holdings are read at most once
+    /// per peer session, never every round.
+    #[must_use]
+    pub fn wants_seed(&self, peer: &str, kind: EnvelopeKind) -> bool {
+        is_public_seed_plane(kind)
+            && self
+                .peers
+                .get(peer)
+                .and_then(|p| p.planes.get(&kind))
+                .is_none_or(|m| m.ids.is_empty() && !m.seed_tried)
     }
 
     /// A row from `peer` on `kind` was admitted or found held: a pending id
-    /// enters the mirror (R21).
-    pub fn note_settled(&mut self, peer: &str, kind: EnvelopeKind, x: &[u8; 32]) {
+    /// enters the mirror (R21). `refs` are the refs the body may have been
+    /// listed under (its act ref and its plain ref). Returns whether one did.
+    pub fn note_settled(&mut self, peer: &str, kind: EnvelopeKind, refs: &[[u8; 32]]) -> bool {
         let Some(plane) = self
             .peers
             .get_mut(peer)
             .and_then(|p| p.planes.get_mut(&kind))
         else {
-            return;
+            return false;
         };
-        // A pending id already counts against the node cap: moving it into
-        // the mirror changes nothing in the total.
-        if plane.pending.remove(x) {
-            if !(plane.ids.len() < RF_MIRROR_CAP_PAIR && plane.insert(*x)) {
-                self.mirror_total = self.mirror_total.saturating_sub(1);
+        let mut entered = false;
+        for x in refs {
+            if plane.pending.remove(x).is_none() {
+                continue;
             }
+            self.pending_total = self.pending_total.saturating_sub(1);
+            if plane.ids.len() < RF_MIRROR_CAP_PAIR
+                && self.mirror_total < RF_MIRROR_CAP_NODE
+                && plane.insert(*x)
+            {
+                self.mirror_total += 1;
+                entered = true;
+            }
+        }
+        entered
+    }
+
+    /// Forget a peer (evicted, or its key revoked or rotated).
+    pub fn forget_peer(&mut self, peer: &str) {
+        if let Some(p) = self.peers.remove(peer) {
+            self.mirror_total = self.mirror_total.saturating_sub(p.ids());
+            self.pending_total = self.pending_total.saturating_sub(p.pending());
         }
     }
 
-    /// Forget a peer (its key was revoked or rotated, or it was evicted).
-    pub fn forget_peer(&mut self, peer: &str) {
-        if let Some(p) = self.peers.remove(peer) {
-            let n: usize = p
-                .planes
-                .values()
-                .map(|m| m.ids.len() + m.pending.len())
-                .sum();
-            self.mirror_total = self.mirror_total.saturating_sub(n);
+    /// The peer's entry, making room by forgetting the least recently heard
+    /// peer when the table is full.
+    fn peer_entry(&mut self, peer: &str, now: Instant) -> &mut PeerRx {
+        if !self.peers.contains_key(peer) && self.peers.len() >= RF_MAX_PEERS {
+            let stalest = self
+                .peers
+                .iter()
+                .min_by_key(|(_, p)| p.last_seen)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = stalest {
+                self.forget_peer(&k);
+            }
         }
-        self.rebuilding.remove(peer);
+        let p = self
+            .peers
+            .entry(peer.to_owned())
+            .or_insert_with(|| PeerRx::new(now));
+        p.last_seen = now;
+        p
     }
 
     /// Answer one fingerprinted Summary (design §2.3-§2.6, §3.2, §6.4).
@@ -847,134 +1059,174 @@ impl RfReceiver {
                 v: RF_VERSION,
                 ep: Some(process_epoch().to_owned()),
                 e: Some(1),
-                sid: rf.sid,
                 ..RfDiff::default()
             },
             ..RxAnswer::default()
         };
-        let unable = |out: &mut RxAnswer, why: Unable| {
-            out.diff.u = Some(why.token().to_owned());
-            out.diff.m.clear();
-            out.diff.s.clear();
-            out.diff.l.clear();
-        };
-        // The salt, and the transport it came over, first: a salt we may not
-        // use is not looked at again.
-        if rf.transport_refused {
-            unable(&mut out, Unable::Transport);
-            return out;
-        }
-        let Some(salt) = rf.salt.as_deref().and_then(decode_salt) else {
-            unable(&mut out, Unable::Malformed);
-            return out;
-        };
-        out.diff.st = Some(hex::encode(salt_tag(&salt)));
-        if rf.n.len() + rf.pk.len() > RX_MAX_NODES || rf.c.len() > RX_MAX_SPLITS {
-            unable(&mut out, Unable::Cap);
-            return out;
-        }
-        let all_prefixes_valid = rf.n.iter().all(|(p, _, _)| valid_prefix(p))
+        // ── A member this build cannot read is no `rf` (design §2.5): the
+        //    Diff carries the plain marker, and the sender reads that as a
+        //    downgrade, never as an answer.
+        let salt = rf.salt.as_deref().and_then(decode_salt);
+        let readable = rf.v == RF_VERSION
+            && rf.a == Some(ALG_SALTED_SUM)
+            && rf.sid.is_some()
+            && salt.is_some()
+            && rf.n.iter().all(|(p, _, _)| valid_prefix(p))
             && rf.c.iter().all(|(p, counts, fps)| {
                 valid_prefix(p)
                     && p.len() < MAX_PREFIX_LEN
                     && counts.len() == 16
                     && fps.len() == 16 * 32
-                    && fps.bytes().all(|b| b.is_ascii_hexdigit())
+                    && fps
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
             && rf.lc.iter().all(|p| valid_prefix(p))
             && rf.pk.iter().all(|p| valid_prefix(p));
-        if !all_prefixes_valid {
-            unable(&mut out, Unable::Malformed);
+        let (Some(salt), Some(sid), true) = (salt, rf.sid, readable) else {
+            RF_PARSE_FAILED.fetch_add(1, Ordering::Relaxed);
+            out.flags.not_understood = true;
+            return out;
+        };
+        out.diff.sid = Some(sid);
+        out.diff.st = Some(hex::encode(salt_tag(&salt)));
+        let unable = |out: &mut RxAnswer, why: Unable| {
+            out.diff.u = Some(why.token().to_owned());
+            out.diff.m.clear();
+            out.diff.s.clear();
+            out.diff.l.clear();
+            out.matched.clear();
+            out.flags.unable = Some(why);
+        };
+        // ── The transport first: a salt we may not use is not looked at again.
+        if rf.transport_refused {
+            unable(&mut out, Unable::Transport);
+            return out;
+        }
+        if rf.n.len() > RX_MAX_NODES
+            || rf.lc.len() > RX_MAX_NODES
+            || rf.pk.len() > RX_MAX_PARKED
+            || rf.c.len() > RX_MAX_SPLITS
+        {
+            unable(&mut out, Unable::Cap);
+            return out;
+        }
+        if !input.ready {
+            unable(&mut out, Unable::Unbooted);
             return out;
         }
         // ── Salt acceptance (design §6.4, R16).
         let now = input.now;
-        let peer = self.peers.entry(input.peer.to_owned()).or_default();
+        let next_generation = self.next_generation;
+        let peer = self.peer_entry(input.peer, now);
         peer.refill(now);
-        let fresh_salt = peer.salt != Some(salt);
-        if fresh_salt {
-            let accept = match (&peer.salt, &peer.ep, &rf.ep) {
-                (None, _, _) => true,
-                (Some(_), Some(old), Some(new)) if old != new => true,
-                (Some(_), _, _) => peer
-                    .salt_at
-                    .is_some_and(|at| now.saturating_duration_since(at) >= RF_SALT_MIN_AGE),
-            };
-            if !accept {
-                unable(&mut out, Unable::Salt);
-                return out;
+        let new_ep = peer.ep.is_some() && rf.ep.is_some() && peer.ep != rf.ep;
+        let generation = match (peer.current, peer.previous) {
+            (Some((s, g)), _) if s == salt => g,
+            (_, Some((s, g))) if s == salt => g,
+            (current, _) => {
+                let accept = current.is_none()
+                    || new_ep
+                    || peer
+                        .salt_at
+                        .is_some_and(|at| now.saturating_duration_since(at) >= RF_SALT_MIN_AGE);
+                if !accept {
+                    unable(&mut out, Unable::Salt);
+                    return out;
+                }
+                if peer.tokens < 1.0 {
+                    unable(&mut out, Unable::Busy);
+                    return out;
+                }
+                peer.tokens -= 1.0;
+                peer.previous = current;
+                peer.current = Some((salt, next_generation));
+                peer.salt_at = Some(now);
+                out.flags.salt_changed = true;
+                next_generation
             }
-            if peer.tokens < 1.0 {
-                out.rebuild_refused = true;
-                unable(&mut out, Unable::Busy);
-                return out;
-            }
-            let slot_free = self.rebuilding.len() < RF_REBUILD_SLOTS;
-            if !slot_free {
-                out.rebuild_refused = true;
-                unable(&mut out, Unable::Busy);
-                return out;
-            }
-            peer.tokens -= 1.0;
-            peer.salt = Some(salt);
-            peer.ep.clone_from(&rf.ep);
-            peer.salt_at = Some(now);
-            out.salt_changed = true;
-            // The rebuild runs inside this call: the slot is held for it.
-            self.rebuilding.insert(input.peer.to_owned());
+        };
+        if out.flags.salt_changed {
+            self.next_generation += 1;
         }
-        let peer = self.peers.get_mut(input.peer).expect("inserted above");
-        let mirror_total = &mut self.mirror_total;
+        let peer = self.peers.get_mut(input.peer).expect("entered above");
+        if rf.ep.is_some() && peer.ep != rf.ep {
+            // A restarted sender (or the first we hear of it): its `sid`s
+            // start afresh, so no older ordering applies.
+            peer.ep.clone_from(&rf.ep);
+            peer.planes.values_mut().for_each(PlaneRx::new_epoch);
+        }
         let plane = peer.planes.entry(input.kind).or_default();
-        // ── Provisional entries past their time leave (design §3.2).
-        let expired: Vec<[u8; 32]> = plane
+        if plane.generation.is_some_and(|g| g > generation) {
+            // This plane already moved past that salt: an old Summary.
+            unable(&mut out, Unable::Salt);
+            return out;
+        }
+        let mirror_total = &mut self.mirror_total;
+        let pending_total = &mut self.pending_total;
+        // ── Provisional members whose reason ended leave, before any sum;
+        //    pending ids past their time are forgotten.
+        let ended: Vec<[u8; 32]> = plane
             .provisional
             .iter()
-            .filter(|(x, at)| now >= **at || !(input.still_settled)(x))
-            .map(|(x, _)| *x)
+            .filter(|x| !(input.still_settled)(x))
+            .copied()
             .collect();
-        for x in expired {
+        for x in ended {
             if plane.remove(&x) {
                 *mirror_total = mirror_total.saturating_sub(1);
             }
         }
-        if plane.sums.as_ref().is_none_or(|(s, _)| *s != salt) {
-            plane.rebuild(salt);
+        let before = plane.pending.len();
+        plane.pending.retain(|_, until| now < *until);
+        *pending_total = pending_total.saturating_sub(before - plane.pending.len());
+        // ── The restart seed (R24): holdings only, into an empty mirror, under
+        //    the half rule, once per `ep`.
+        if let Some(holdings) = input.seed {
+            if is_public_seed_plane(input.kind) && plane.ids.is_empty() && !plane.seed_tried {
+                plane.seed_tried = true;
+                let root_count = rf.n.iter().find(|(p, _, _)| p.is_empty()).map(|n| n.1);
+                let half = u64::try_from(holdings.len() / 2).unwrap_or(u64::MAX);
+                if root_count.is_some_and(|c| c >= half) {
+                    let room =
+                        RF_MIRROR_CAP_PAIR.min(RF_MIRROR_CAP_NODE.saturating_sub(*mirror_total));
+                    for x in holdings.iter().take(room) {
+                        if plane.insert(*x) {
+                            *mirror_total += 1;
+                            out.flags.seeded += 1;
+                        }
+                    }
+                }
+            }
         }
-        self.rebuilding.remove(input.peer);
         // ── Mirror maintenance (R21; `lc` ordered by `sid`).
-        let sid = rf.sid.unwrap_or(0);
-        let lc: Vec<&String> = rf
-            .lc
-            .iter()
-            .filter(|p| {
-                plane
-                    .lc_sids
-                    .get(p.as_str())
-                    .is_none_or(|last| sid_newer(sid, *last))
-            })
-            .collect();
+        let removal = is_removal_plane(input.kind);
         let settle = |x: &[u8; 32]| -> Settle {
             if !input.raw_want.contains(x) {
-                Settle::Held
-            } else if !input.final_want.contains(x) {
-                Settle::Provisional
-            } else {
+                if !(input.held_equivalent)(x) {
+                    Settle::Held
+                } else if removal {
+                    Settle::Skip
+                } else {
+                    Settle::Provisional
+                }
+            } else if input.final_want.contains(x) {
                 Settle::Wanted
+            } else if removal {
+                Settle::Skip
+            } else {
+                Settle::Provisional
             }
         };
-        let mut capped = false;
-        for p in &lc {
-            let listed: Vec<[u8; 32]> = input
+        let applied_lc: Vec<&String> = rf.lc.iter().filter(|p| plane.lc_applies(p, sid)).collect();
+        for p in &applied_lc {
+            let keep: HashSet<[u8; 32]> = input
                 .refs
                 .iter()
                 .map(|r| r.envelope_hash)
-                .filter(|x| in_prefix(x, p))
-                .collect();
-            let keep: HashSet<[u8; 32]> = listed
-                .iter()
-                .filter(|x| !matches!(settle(x), Settle::Wanted))
-                .copied()
+                .filter(|x| {
+                    in_prefix(x, p) && matches!(settle(x), Settle::Held | Settle::Provisional)
+                })
                 .collect();
             let gone: Vec<[u8; 32]> = range_of(&plane.ids, p)
                 .filter(|x| !keep.contains(*x))
@@ -986,58 +1238,80 @@ impl RfReceiver {
                 }
             }
             let before = plane.pending.len();
-            plane.pending.retain(|x| !in_prefix(x, p));
-            *mirror_total = mirror_total.saturating_sub(before - plane.pending.len());
-            if plane.lc_sids.len() >= RF_LC_MEMORY {
-                plane.lc_sids.clear();
-            }
-            plane.lc_sids.insert((*p).clone(), sid);
+            plane.pending.retain(|x, _| !in_prefix(x, p));
+            *pending_total = pending_total.saturating_sub(before - plane.pending.len());
+            plane.lc_record(p, sid);
         }
-        let stale_lc: Vec<&String> = rf.lc.iter().filter(|p| !lc.contains(p)).collect();
+        // Ranges named in an `lc` older than one already applied teach
+        // nothing: their ids could be ones A has since stopped offering.
+        let stale_lc: Vec<&String> = rf.lc.iter().filter(|p| !applied_lc.contains(p)).collect();
+        let mut capped = false;
         for r in input.refs {
             let x = r.envelope_hash;
-            // A listing older than one already applied to its range teaches
-            // nothing: its ids could be ones A has since stopped offering.
             if stale_lc.iter().any(|p| in_prefix(&x, p)) {
                 continue;
             }
             match settle(&x) {
+                Settle::Skip => {}
                 Settle::Wanted => {
-                    if plane.pending.len() < RF_PENDING_CAP
-                        && *mirror_total < RF_MIRROR_CAP_NODE
-                        && plane.pending.insert(x)
+                    if plane.pending.len() < RF_PENDING_CAP_PAIR
+                        && *pending_total < RF_PENDING_CAP_NODE
+                        && !plane.ids.contains(&x)
+                        && plane.pending.insert(x, now + RF_PENDING_TTL).is_none()
                     {
-                        *mirror_total += 1;
+                        *pending_total += 1;
                     }
                 }
-                s => {
-                    if plane.ids.contains(&x) {
-                        continue;
-                    }
-                    if plane.ids.len() >= RF_MIRROR_CAP_PAIR || *mirror_total >= RF_MIRROR_CAP_NODE
-                    {
-                        capped = true;
-                        continue;
-                    }
-                    if plane.insert(x) {
-                        *mirror_total += 1;
-                        if s == Settle::Provisional {
-                            plane.provisional.insert(x, now + RF_PROVISIONAL_TTL);
+                s @ (Settle::Held | Settle::Provisional) => {
+                    if !plane.ids.contains(&x) {
+                        if plane.ids.len() >= RF_MIRROR_CAP_PAIR
+                            || *mirror_total >= RF_MIRROR_CAP_NODE
+                        {
+                            capped = true;
+                            continue;
                         }
+                        plane.insert(x);
+                        *mirror_total += 1;
+                    }
+                    if s == Settle::Provisional {
+                        plane.provisional.insert(x);
+                    } else {
+                        plane.provisional.remove(&x);
                     }
                 }
             }
         }
         if capped {
+            out.flags.mirror_capped = true;
             unable(&mut out, Unable::Cap);
             return out;
         }
-        // ── The answers. H = this Summary's head rows (refs under no `lc`).
-        let head: HashSet<[u8; 32]> = input
+        out.flags.rebuilt = plane.ensure_sums(generation, &salt);
+        // ── The answers. H = this Summary's head rows (refs under no `lc`);
+        //    only those in the mirror change a sum.
+        let head_set: HashSet<[u8; 32]> = input
             .refs
             .iter()
             .map(|r| r.envelope_hash)
             .filter(|x| !rf.lc.iter().any(|p| in_prefix(x, p)))
+            .collect();
+        let head: Vec<[u8; 32]> = head_set
+            .iter()
+            .filter(|x| plane.ids.contains(*x))
+            .copied()
+            .collect();
+        // `pk` normalised: duplicates and ranges inside another parked range
+        // removed, so nothing is subtracted twice.
+        let mut pk: Vec<String> = rf.pk.clone();
+        pk.sort();
+        pk.dedup();
+        let pk: Vec<String> = pk
+            .iter()
+            .filter(|p| {
+                !pk.iter()
+                    .any(|q| q.len() < p.len() && p.starts_with(q.as_str()))
+            })
+            .cloned()
             .collect();
         let plane_name = input.kind.as_wire_str();
         let mut nodes: Vec<(String, u64, String)> = rf.n.clone();
@@ -1052,15 +1326,21 @@ impl RfReceiver {
             }
         }
         for (prefix, count_a, fp_a) in nodes {
-            let acc = plane.acc(&salt, &prefix, &head, &rf.pk);
-            let fp_b = hex::encode(node_fp(plane_name, &prefix, &acc));
-            if fp_b == fp_a {
-                out.matched
-                    .push((prefix.clone(), plane.ids_in(&prefix, &head, &rf.pk)));
+            let acc = plane.acc(&salt, &prefix, &head, &pk);
+            let fp_b = node_fp(plane_name, &prefix, &acc);
+            if hex::encode(fp_b) == fp_a {
+                if input.feed && plane.fed.get(&prefix) != Some(&fp_b) {
+                    if plane.fed.len() >= RF_FED_MEMORY {
+                        plane.fed.clear();
+                    }
+                    plane.fed.insert(prefix.clone(), fp_b);
+                    out.matched
+                        .push((prefix.clone(), plane.ids_in(&prefix, &head_set, &pk)));
+                }
                 out.diff.m.push(prefix);
             } else if count_a > input.page {
                 out.diff.s.push(prefix);
-            } else if count_a <= u64::from(RF_LIST_ROWS) || acc.count() <= count_a / 2 {
+            } else if count_a <= RF_LIST_ROWS || acc.count() <= count_a / 2 {
                 out.diff.l.push(prefix);
             } else {
                 out.diff.s.push(prefix);
@@ -1068,19 +1348,6 @@ impl RfReceiver {
         }
         out
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Settle {
-    Held,
-    Provisional,
-    Wanted,
-}
-
-/// `a` is newer than `b` in wrapping `u32` sequence order.
-#[must_use]
-pub fn sid_newer(a: u32, b: u32) -> bool {
-    a != b && a.wrapping_sub(b) < (1u32 << 31)
 }
 
 #[cfg(test)]

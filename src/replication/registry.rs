@@ -901,6 +901,79 @@ mod tests {
         );
     }
 
+    /// Range fingerprints, step A (R6, N7, witness 17's inbound half) — **a
+    /// salted Summary that arrived over a non-confidential transport reaches
+    /// the session marked, so its salt is never used.** The default route
+    /// (every caller that does not say otherwise) is non-confidential; only a
+    /// caller that names its transport confidential lets the salt through;
+    /// a marker with no salt is never marked.
+    ///
+    /// Mutation that turns it red: drop the `mark_inbound_transport` call, or
+    /// default `route_inbound_bytes_on` to confidential.
+    #[tokio::test]
+    async fn an_unsealed_inbound_salt_is_marked_before_the_session_sees_it_rf_17() {
+        use crate::replication::range_fp::{encode_salt, inbound_is_confidential, RfSummary};
+        let registry = ReplicationRegistry::new();
+        let responder = make_responder("agent", EnvelopeKind::Key);
+        registry
+            .register("agent", EnvelopeKind::Key, Arc::clone(&responder))
+            .await;
+        let salted = |salt: bool| {
+            wrap(&ReplicationMessage::Summary(SummaryMessage {
+                status: None,
+                kind: EnvelopeKind::Key,
+                refs: vec![],
+                rf: Some(RfSummary {
+                    v: 1,
+                    a: Some(1),
+                    salt: salt.then(|| encode_salt(&[7; 32])),
+                    sid: Some(1),
+                    ..RfSummary::default()
+                }),
+            }))
+        };
+        let refused = |m: Option<ReplicationMessage>| match m {
+            Some(ReplicationMessage::Summary(s)) => s.rf.expect("rf").transport_refused,
+            other => panic!("a Summary: {other:?}"),
+        };
+        registry
+            .route_inbound_bytes("agent", &salted(true))
+            .await
+            .expect("routed");
+        assert!(
+            refused(responder.recv_inbound().await),
+            "the default is refusal"
+        );
+        registry
+            .route_inbound_bytes_confidential("agent", &salted(true), None, false)
+            .await
+            .expect("routed");
+        assert!(refused(responder.recv_inbound().await));
+        registry
+            .route_inbound_bytes_confidential("agent", &salted(true), None, true)
+            .await
+            .expect("routed");
+        assert!(!refused(responder.recv_inbound().await), "sealed: usable");
+        registry
+            .route_inbound_bytes("agent", &salted(false))
+            .await
+            .expect("routed");
+        assert!(
+            !refused(responder.recv_inbound().await),
+            "a marker exposes nothing"
+        );
+        // The inbound predicate: Reticulum yes; plain HTTP (undeclared) and
+        // the rest no.
+        assert!(inbound_is_confidential(TransportId::RETICULUM_RS));
+        assert!(inbound_is_confidential(TransportId::LEVICULUM));
+        for t in [TransportId::LORA, TransportId::SERIAL, TransportId::I2P] {
+            assert!(!inbound_is_confidential(t), "{t:?}");
+        }
+        if std::env::var(crate::replication::range_fp::HTTP_LISTENER_CONFIDENTIAL_ENV).is_err() {
+            assert!(!inbound_is_confidential(TransportId::HTTP));
+        }
+    }
+
     #[tokio::test]
     async fn route_with_correct_peer_wrong_kind_returns_no_coordinator() {
         let registry = ReplicationRegistry::new();

@@ -393,7 +393,7 @@ pub trait StateProvider: Send + Sync {
     /// Summary. `raw_want` is the receive diff before refusal suppression and
     /// hash-first learning, `final_want` the want this node sends. In memory
     /// only (the receiver half reads no store).
-    fn rf_answer(
+    async fn rf_answer(
         &self,
         _kind: EnvelopeKind,
         _remote: &SummaryMessage,

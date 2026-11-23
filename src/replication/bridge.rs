@@ -3586,6 +3586,7 @@ impl FederationDirectoryReplicationBridge {
     }
 
     /// Construct with explicit configuration, **v1-only**.
+    #[allow(clippy::too_many_lines)] // one struct literal: every field's first state
     pub fn with_config(
         directory: Arc<dyn FederationDirectory>,
         cohort: CohortProvider,
@@ -3634,9 +3635,7 @@ impl FederationDirectoryReplicationBridge {
             first_contact_recipients: std::sync::atomic::AtomicUsize::new(0),
             sweep_gate: SweepGate::new(config.advertise_sweep_permits),
             key_plane_memos: super::key_plane_memo::KeyPlaneMemos::default(),
-            rf_receiver: config
-                .range_fingerprints_answer
-                .then(|| Mutex::new(super::range_fp::RfReceiver::new())),
+            rf_receiver: config.range_fingerprints_answer.then(Mutex::default),
             holdings_index: super::holdings_index::HoldingsIndex::new(
                 config.holdings_index,
                 config.holdings_audit_every,
@@ -4971,10 +4970,32 @@ impl FederationDirectoryReplicationBridge {
         }
     }
 
+    /// Range fingerprints, step A — this node's HOLDINGS on a public plane,
+    /// for the receiver's restart seed (design §3.2, R24): the holdings
+    /// index's rows of that plane's family, never the wider settled set.
+    /// `IdentityOccurrenceRevocation` has none: its rows are `withdraws`,
+    /// whose type alone cannot tell an occurrence's withdrawal from a consent
+    /// grant's, so seeding it from a family would put non-public rows into a
+    /// mirror. It is listed once instead.
+    fn rf_seed_holdings(&self, kind: EnvelopeKind) -> Option<Vec<[u8; 32]>> {
+        super::holdings_index::SeedFamily::of_kind(kind)
+            .and_then(|f| self.holdings_index.hashes_of_family(f))
+    }
+
+    /// Range fingerprints, step A — is the plane's holdings index `Ready`, so
+    /// the receiver may answer (R8)? Otherwise `u:"unbooted"`.
+    fn rf_holdings_ready(&self, kind: EnvelopeKind) -> bool {
+        self.holdings_index.enabled()
+            && super::holdings_index::IndexPlane::of_kind(kind).is_some_and(|p| {
+                self.holdings_index.status(p) == super::holdings_index::Status::Ready
+            })
+    }
+
     /// Range fingerprints, step A — answer one fingerprinted Summary from
     /// `peer_key_id` (design §2.3-§2.6, §3.2, §6.4). Memory only: the mirror,
-    /// the holdings index's seed family, the known-hash map. No store read.
-    fn rf_answer_summary(
+    /// the holdings index, the refusal backoff, the known-hash and
+    /// held-equivalent maps. No store read.
+    async fn rf_answer_summary(
         &self,
         peer_key_id: &str,
         kind: EnvelopeKind,
@@ -4982,42 +5003,38 @@ impl FederationDirectoryReplicationBridge {
         raw_want: &[[u8; 32]],
         final_want: &[[u8; 32]],
     ) -> Option<super::range_fp::RfDiff> {
-        use super::range_fp::{RxInput, Unable};
+        use super::range_fp::RxInput;
         let rx = self.rf_receiver.as_ref()?;
         if !Self::rf_answers_on(kind) {
-            return self.rf_marker_diff_inner();
+            return None;
         }
         let rf = remote.rf.as_ref()?;
-        let nodes = u64::try_from(rf.n.len() + 16 * rf.c.len()).unwrap_or(u64::MAX);
-        self.add_rf_io(kind, "rf_nodes_in", nodes);
-        // The restart seed (R24): only into an empty mirror, so the holdings
-        // family is read only then.
-        let empty = rx
-            .lock()
-            .is_ok_and(|g| g.mirror_stats(peer_key_id, kind).ids == 0);
-        let seed = if empty && !rf.transport_refused {
-            super::holdings_index::SeedFamily::of_kind(kind)
-                .and_then(|f| self.holdings_index.hashes_of_family(f))
+        let page = u64::from(self.sweep_page_budget().await);
+        let ready = self.rf_holdings_ready(kind);
+        let seed = if ready
+            && !rf.transport_refused
+            && rx.lock().is_ok_and(|g| g.wants_seed(peer_key_id, kind))
+        {
+            self.rf_seed_holdings(kind)
         } else {
             None
         };
-        let root_count = rf.n.iter().find(|(p, _, _)| p.is_empty()).map(|n| n.1);
         let raw: HashSet<[u8; 32]> = raw_want.iter().copied().collect();
         let fin: HashSet<[u8; 32]> = final_want.iter().copied().collect();
-        let page = match self.config.sweep_page_rows {
-            0 => u64::from(BridgeConfig::DEFAULT_SWEEP_PAGE_ROWS),
-            rows => u64::from(rows.min(self.config.operational_page_limit)),
-        };
-        let (ans, total) = {
+        let (ans, mirror_ids, pending_ids) = {
             let mut g = rx.lock().ok()?;
-            if let (Some(ids), Some(count)) = (seed.as_deref(), root_count) {
-                g.seed_from_holdings(peer_key_id, kind, ids, count);
-            }
-            // A provisional member stays only while it is still not wanted:
-            // its refusal still in backoff, or (hash-first) still known.
+            let known = self.known_hashes.lock().ok()?;
+            let held_equivalent = |h: &[u8; 32]| self.held_equivalent.contains(h);
+            // A provisional member stays only while it is still not wanted.
+            // Probed without `retry_suppressed`'s side effects: that books a
+            // suppressed WANT, and this is no want.
+            let now = Instant::now();
             let still_settled = |h: &[u8; 32]| {
-                <Self as ReplicationDirectory>::retry_suppressed(self, kind, h)
-                    || self.known_hashes.lock().is_ok_and(|k| k.contains(kind, h))
+                self.refusal_backoff.suppressed_at(kind, h, now)
+                    || (kind == EnvelopeKind::TransportDestination
+                        && self.stale_routes.suppressed_at(kind, h, now))
+                    || known.contains(kind, h)
+                    || self.held_equivalent.contains(h)
             };
             let ans = g.answer(&RxInput {
                 peer: peer_key_id,
@@ -5026,41 +5043,85 @@ impl FederationDirectoryReplicationBridge {
                 refs: &remote.refs,
                 raw_want: &raw,
                 final_want: &fin,
+                held_equivalent: &held_equivalent,
                 still_settled: &still_settled,
+                ready,
+                seed: seed.as_deref(),
+                feed: !known.is_empty(),
                 page,
-                now: Instant::now(),
+                now,
             });
-            (ans, g.mirror_total())
+            (ans, g.mirror_total(), g.pending_total())
         };
-        if let Some(m) = &self.metrics {
-            m.set_holdings_index_gauge(
-                crate::observability::RF_MIRROR_IDS_GAUGE,
-                u64::try_from(total).unwrap_or(u64::MAX),
-            );
+        self.rf_book_answer(kind, rf, &ans, mirror_ids, pending_ids);
+        if ans.flags.not_understood {
+            return self.rf_marker_diff_inner(kind);
         }
-        let count = |v: &Vec<String>| u64::try_from(v.len()).unwrap_or(u64::MAX);
-        self.add_rf_io(kind, "rf_match", count(&ans.diff.m));
-        self.add_rf_io(kind, "rf_split", count(&ans.diff.s));
-        self.add_rf_io(kind, "rf_list", count(&ans.diff.l));
-        if let Some(u) = ans.diff.u.as_deref() {
-            self.add_rf_io(kind, "rf_unable", 1);
-            if u == Unable::Transport.token() {
-                self.add_rf_io(kind, "rf_transport_refused", 1);
-            }
+        if ans.flags.unable.is_none() {
+            self.rf_match_feed(peer_key_id, kind, &ans.matched);
         }
-        if ans.salt_changed {
-            self.add_rf_io(kind, "rf_salt_changes_received", 1);
-        }
-        if ans.rebuild_refused {
-            self.add_rf_io(kind, "rf_rebuilds_refused", 1);
-        }
-        self.rf_match_feed(peer_key_id, kind, &ans.matched);
         Some(ans.diff)
     }
 
-    fn rf_marker_diff_inner(&self) -> Option<super::range_fp::RfDiff> {
-        self.rf_receiver
-            .is_some()
+    /// Range fingerprints, step A — the receiver's counters and gauges for
+    /// one answer (design §8). Closed labels only; no peer, salt or address.
+    fn rf_book_answer(
+        &self,
+        kind: EnvelopeKind,
+        rf: &super::range_fp::RfSummary,
+        ans: &super::range_fp::RxAnswer,
+        mirror_ids: usize,
+        pending_ids: usize,
+    ) {
+        use super::range_fp::Unable;
+        let Some(m) = &self.metrics else {
+            return;
+        };
+        let n = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
+        m.set_holdings_index_gauge(crate::observability::RF_MIRROR_IDS_GAUGE, n(mirror_ids));
+        m.set_holdings_index_gauge(crate::observability::RF_PENDING_IDS_GAUGE, n(pending_ids));
+        m.set_holdings_index_gauge(
+            crate::observability::RF_PARSE_FAILED_GAUGE,
+            super::range_fp::RF_PARSE_FAILED.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        if ans.flags.not_understood {
+            m.add_replication_io(kind, "rf_not_understood", 1);
+            return;
+        }
+        m.add_replication_io(kind, "rf_nodes_in", n(rf.n.len() + 16 * rf.c.len()));
+        m.add_replication_io(kind, "rf_match", n(ans.diff.m.len()));
+        m.add_replication_io(kind, "rf_split", n(ans.diff.s.len()));
+        m.add_replication_io(kind, "rf_list", n(ans.diff.l.len()));
+        m.add_replication_io(kind, "rf_seeded", n(ans.flags.seeded));
+        if ans.flags.salt_changed {
+            m.add_replication_io(kind, "rf_salt_changes_received", 1);
+        }
+        if ans.flags.rebuilt {
+            m.add_replication_io(kind, "rf_peersums_built", 1);
+        }
+        if let Some(why) = ans.flags.unable {
+            m.add_replication_io(kind, "rf_unable", 1);
+            let label = match why {
+                Unable::Unbooted => "rf_receiver_unbooted",
+                Unable::Salt => "rf_salt_refused",
+                Unable::Cap if ans.flags.mirror_capped => "rf_mirror_capped",
+                Unable::Cap => "rf_answers_cap",
+                Unable::Busy => "rf_rebuilds_refused",
+                Unable::Transport => "rf_transport_refused",
+            };
+            m.add_replication_io(kind, label, 1);
+        }
+    }
+
+    /// The refusal memory, for witnesses that seed a refusal the way the
+    /// apply choke records one.
+    #[cfg(test)]
+    pub(crate) fn refusal_backoff_for_tests(&self) -> &RefusalBackoff {
+        &self.refusal_backoff
+    }
+
+    fn rf_marker_diff_inner(&self, kind: EnvelopeKind) -> Option<super::range_fp::RfDiff> {
+        (self.rf_receiver.is_some() && Self::rf_answers_on(kind))
             .then(|| super::range_fp::RfDiff::marker(super::range_fp::process_epoch(), true))
     }
 
@@ -5068,13 +5129,15 @@ impl FederationDirectoryReplicationBridge {
     /// §5.7, R3). This node answered `match` on ranges of `peer`'s offer, so
     /// `peer` offers, and holds, every id compared there. The consumer that
     /// reads holders from rounds on this side is the known-hash holder map
-    /// (#552): each known hash in a matched range is re-heard from `peer`, so
-    /// it ages only when `peer`'s set changes. Booked as a match, never as a
-    /// Summary listing: nothing is ADDED to the known set here. The other
+    /// (#552): each known hash in a matched range whose holder is `peer` is
+    /// re-heard from it, so it ages only when `peer`'s set changes. Booked as
+    /// a match, never as a Summary listing: nothing is ADDED to the known set
+    /// and no holder is changed here. The receiver fires once per change of
+    /// the matched set ([`super::range_fp::RxAnswer::matched`]). The other
     /// three consumers (the removal ledger, the proactive push, "peer lacks
     /// nothing") read the SENDER side, which arrives with step B.
     fn rf_match_feed(&self, peer: &str, kind: EnvelopeKind, matched: &[(String, Vec<[u8; 32]>)]) {
-        if matched.is_empty() || !self.serve_tier().holds_hash_directory() {
+        if matched.is_empty() {
             return;
         }
         let now = std::time::SystemTime::now()
@@ -5084,7 +5147,7 @@ impl FederationDirectoryReplicationBridge {
         if let Ok(mut known) = self.known_hashes.lock() {
             for (_, ids) in matched {
                 for h in ids {
-                    if known.contains(kind, h) {
+                    if known.holder(kind, h) == Some(peer) {
                         known.note(kind, *h, peer, now);
                         refreshed += 1;
                     }
@@ -6014,11 +6077,10 @@ impl ReplicationDirectory for FederationDirectoryReplicationBridge {
     }
 
     fn rf_marker_diff(&self, kind: EnvelopeKind) -> Option<super::range_fp::RfDiff> {
-        (self.rf_receiver.is_some() && Self::rf_answers_on(kind))
-            .then(|| super::range_fp::RfDiff::marker(super::range_fp::process_epoch(), true))
+        self.rf_marker_diff_inner(kind)
     }
 
-    fn rf_answer(
+    async fn rf_answer(
         &self,
         peer_key_id: &str,
         kind: EnvelopeKind,
@@ -6027,6 +6089,7 @@ impl ReplicationDirectory for FederationDirectoryReplicationBridge {
         final_want: &[[u8; 32]],
     ) -> Option<super::range_fp::RfDiff> {
         self.rf_answer_summary(peer_key_id, kind, remote, raw_want, final_want)
+            .await
     }
 
     fn rf_note_settled(&self, peer_key_id: &str, kind: EnvelopeKind, envelope_bytes: &[u8]) {
@@ -6036,11 +6099,18 @@ impl ReplicationDirectory for FederationDirectoryReplicationBridge {
         if !Self::rf_answers_on(kind) {
             return;
         }
-        let hash = super::wire_ref::envelope_ref(kind, envelope_bytes);
-        if let Ok(mut rx) = rx.lock() {
-            rx.note_settled(peer_key_id, kind, &hash);
+        // The body may have been listed under its act ref or its plain ref
+        // (persist #1252): a pending id under either enters.
+        let refs = [
+            super::wire_ref::envelope_ref(kind, envelope_bytes),
+            super::wire_ref::plain_ref(envelope_bytes),
+        ];
+        if rx
+            .lock()
+            .is_ok_and(|mut g| g.note_settled(peer_key_id, kind, &refs))
+        {
+            self.add_rf_io(kind, "rf_settled_from_peer", 1);
         }
-        self.add_rf_io(kind, "rf_settled_from_peer", 1);
     }
 
     fn listing_mark(

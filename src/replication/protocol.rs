@@ -914,6 +914,7 @@ impl ReplicationMessage {
     /// never sends them. A frame without any of the four keys pays one byte
     /// scan.
     fn decode_compact(&mut self, bytes: &[u8]) {
+        use super::range_fp::{decode_compact_body, decode_compact_hashes};
         #[derive(serde::Deserialize)]
         struct Compact {
             #[serde(default)]
@@ -925,14 +926,7 @@ impl ReplicationMessage {
             #[serde(default)]
             eb: Option<Vec<String>>,
         }
-        const KEYS: [&[u8]; 4] = [b"\"rh\":", b"\"wh\":", b"\"xh\":", b"\"eb\":"];
-        if !KEYS.iter().any(|k| bytes.windows(k.len()).any(|w| w == *k)) {
-            return;
-        }
-        let Ok(c) = serde_json::from_slice::<Compact>(bytes) else {
-            return;
-        };
-        use super::range_fp::{decode_compact_body, decode_compact_hashes};
+        /// `extra`'s hashes appended to `into`, each once.
         fn merge(into: &mut Vec<[u8; 32]>, extra: Option<&String>) {
             if let Some(s) = extra {
                 let have: std::collections::HashSet<[u8; 32]> = into.iter().copied().collect();
@@ -943,6 +937,19 @@ impl ReplicationMessage {
                 );
             }
         }
+        // One pass over the frame for `"rh":`, `"wh":`, `"xh":` or `"eb":`.
+        let present = bytes.windows(5).any(|w| {
+            w[0] == b'"'
+                && matches!(&w[1..3], b"rh" | b"wh" | b"xh" | b"eb")
+                && w[3] == b'"'
+                && w[4] == b':'
+        });
+        if !present {
+            return;
+        }
+        let Ok(c) = serde_json::from_slice::<Compact>(bytes) else {
+            return;
+        };
         match self {
             Self::Summary(m) => {
                 if let Some(s) = c.rh.as_ref() {

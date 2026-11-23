@@ -728,8 +728,6 @@ impl HoldingsIndex {
         }
     }
 
-    /// The route subjects the set holds a current hash for (the future
-    /// stranger view's input; see the module docs).
     /// Range fingerprints, step A — every held hash of one seed family, when
     /// the set may answer (design §3.2, R24: the receiver's restart seed is
     /// HOLDINGS only). `None` when the plane is not `Ready`.
@@ -748,6 +746,8 @@ impl HoldingsIndex {
         })
     }
 
+    /// The route subjects the set holds a current hash for (the future
+    /// stranger view's input; see the module docs).
     #[cfg(test)]
     pub(crate) fn route_subject(&self, hash: &[u8; 32]) -> Option<String> {
         let s = self.plane(IndexPlane::TransportDestination).read().ok()?;

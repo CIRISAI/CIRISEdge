@@ -36,6 +36,28 @@ use crate::replication::{
     ReplicationMessage, ReplicationOutcome, Session, SessionRole, SummaryMessage,
 };
 
+/// The `Summary` an old (pre-RF) build decodes: no `rf` member at all.
+#[derive(serde::Deserialize)]
+struct PreRfSummary {
+    kind: EnvelopeKind,
+    refs: Vec<EnvelopeRef>,
+}
+
+/// The `Diff` an old build decodes.
+#[derive(serde::Deserialize)]
+struct PreRfDiff {
+    kind: EnvelopeKind,
+    want: Vec<[u8; 32]>,
+}
+
+/// An old build's message enum, for the two verbs that carry `rf`.
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum PreRf {
+    Summary(PreRfSummary),
+    Diff(PreRfDiff),
+}
+
 const PLANES: [EnvelopeKind; 3] = [
     EnvelopeKind::Key,
     EnvelopeKind::IdentityOccurrence,
@@ -237,31 +259,96 @@ async fn a_mixed_old_new_pair_converges_and_the_marker_is_inert_rf_a() {
         let (with, _, total) = rf_markers(&old_msgs);
         assert!(total > 0);
         assert_eq!(with, 0, "the old side carries nothing");
-        // An old node's reader: the new node's Summary, decoded by the
-        // pre-RF shape, keeps its refs.
-        #[derive(serde::Deserialize)]
-        struct PreRfSummary {
-            kind: EnvelopeKind,
-            refs: Vec<EnvelopeRef>,
+        // An old node's reader: the new node's Summary and Diff, decoded by
+        // the pre-RF shapes, keep their refs and want.
+        for m in &new_msgs {
+            match (m, serde_json::from_slice::<PreRf>(&m.to_bytes())) {
+                (ReplicationMessage::Summary(s), Ok(PreRf::Summary(old))) => {
+                    assert_eq!((old.kind, &old.refs), (s.kind, &s.refs));
+                }
+                (ReplicationMessage::Diff(d), Ok(PreRf::Diff(old))) => {
+                    assert_eq!((old.kind, &old.want), (d.kind, &d.want));
+                }
+                (ReplicationMessage::Summary(_) | ReplicationMessage::Diff(_), other) => {
+                    panic!(
+                        "an old reader parses every new-side frame: {:?}",
+                        other.err()
+                    );
+                }
+                _ => {}
+            }
         }
-        #[derive(serde::Deserialize)]
-        #[serde(tag = "type", rename_all = "snake_case")]
-        enum PreRf {
-            Summary(PreRfSummary),
+        // A new receiver against an old sender: its Diffs answer nothing (no
+        // `sid`, no answers), they only say it answers.
+        for m in &new_msgs {
+            if let ReplicationMessage::Diff(d) = m {
+                let rf = d.rf.as_ref().expect("the marker");
+                assert!(
+                    rf.sid.is_none() && rf.m.is_empty() && rf.u.is_none(),
+                    "{rf:?}"
+                );
+                assert_eq!(rf.e, Some(1));
+            }
         }
-        let summary = new_msgs
-            .iter()
+    }
+}
+
+/// **An old peer ignores `rf`** (design §6.1, decision 3: speculation is
+/// harmless). A node with the receiver half off, handed a FINGERPRINTED
+/// Summary, answers it exactly as it answers the same Summary without `rf`:
+/// the same `want`, and no `rf` member of its own, which is the downgrade the
+/// sender reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_peer_answers_a_fingerprinted_summary_as_a_plain_one_rf_a() {
+    let a = NodeA::build("rfa-old-peer", 0xa1).await;
+    let b_ident = Ident::mint("node-b-rfa-old-peer", "node", 0xa6).await;
+    let b_dir = substrate().await;
+    hold(&b_dir, &b_ident).await;
+    let a_bridge = node_a_bridge(&a, false);
+    let old = bridge_with(
+        &b_dir,
+        b_ident.key_id(),
+        vec![b_ident.key_id().to_owned()],
+        false,
+    );
+    let offer: Vec<[u8; 32]> = a_bridge
+        .list_envelope_refs_for_peer(EnvelopeKind::Key, Some(b_ident.key_id()))
+        .await
+        .into_iter()
+        .map(|r| r.envelope_hash)
+        .collect();
+    assert!(!offer.is_empty());
+    let dir_b: Arc<dyn ReplicationDirectory> = Arc::clone(&old) as _;
+    let prov = DirectoryStateAdapter::new(Arc::clone(&dir_b)).with_peer(a.n.key_id());
+    let app = MutableDirectoryStateAdapter::new(Arc::clone(&dir_b));
+    let mut sender = RefSender {
+        salt: [0x44; 32],
+        sid: 9,
+    };
+    let fingerprinted = sender.summary(EnvelopeKind::Key, &offer, &[""]);
+    let plain = SummaryMessage {
+        rf: None,
+        ..fingerprinted.clone()
+    };
+    let mut answers = Vec::new();
+    for summary in [fingerprinted, plain] {
+        let mut s = Session::new(SessionRole::Responder, EnvelopeKind::Key);
+        let msg = ReplicationMessage::from_bytes(&ReplicationMessage::Summary(summary).to_bytes())
+            .expect("decodes");
+        let diff = messages(s.on_message(msg, &prov, &app, Some(a.n.key_id())).await)
+            .into_iter()
             .find_map(|m| match m {
-                ReplicationMessage::Summary(s) => Some(s.clone()),
+                ReplicationMessage::Diff(d) => Some(d),
                 _ => None,
             })
-            .expect("a new-side Summary");
-        let bytes = ReplicationMessage::Summary(summary.clone()).to_bytes();
-        let PreRf::Summary(old) =
-            serde_json::from_slice::<PreRf>(&bytes).expect("an old reader parses it");
-        assert_eq!(old.kind, summary.kind);
-        assert_eq!(old.refs, summary.refs);
+            .expect("a Diff");
+        assert!(diff.rf.is_none(), "an old peer says nothing about rf");
+        let mut want = diff.want;
+        want.sort_unstable();
+        answers.push(want);
     }
+    assert!(!answers[0].is_empty(), "B lacks A's rows: it wants them");
+    assert_eq!(answers[0], answers[1], "the fingerprints change nothing");
 }
 
 /// A reference SENDER for one plane: fingerprints over exactly `offer`
@@ -275,7 +362,9 @@ impl RefSender {
     fn summary(&mut self, kind: EnvelopeKind, offer: &[[u8; 32]], lc: &[&str]) -> SummaryMessage {
         self.sid += 1;
         let mut acc = Acc::default();
-        offer.iter().for_each(|x| acc.add(&elem(&self.salt, x)));
+        for x in offer {
+            acc.add(&elem(&self.salt, x));
+        }
         let fp = hex::encode(node_fp(kind.as_wire_str(), "", &acc));
         let mut refs = Vec::new();
         for p in lc {
@@ -410,6 +499,101 @@ async fn a_real_bridge_answers_from_its_listed_mirror_rf_a() {
     );
 }
 
+/// **A refusal whose backoff ends mid-window is wanted at the next compare**,
+/// over a real bridge and the real `Session`: the refusal sits in the
+/// bridge's own refusal memory, exactly where the apply choke records one, and
+/// the receive diff, its suppression and the answer are the field's. While
+/// the refusal is in backoff the row is settled provisionally and the root
+/// matches; once its window has passed, the very next Summary's root differs,
+/// and the next listing wants the row.
+///
+/// Mutation that turns it red: drop the bridge's refusal probe from
+/// `still_settled` (the row would stay matched past its window).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_whose_backoff_ends_is_wanted_at_the_next_compare_rf_a() {
+    use crate::replication::RetryDisposition;
+    use std::time::{Duration, Instant};
+    let a = NodeA::build("rfa-backoff", 0xb1).await;
+    let b_ident = Ident::mint("node-b-rfa-backoff", "node", 0xb6).await;
+    let b_dir = substrate().await;
+    hold(&b_dir, &b_ident).await;
+    let a_bridge = node_a_bridge(&a, false);
+    let b = bridge_with(
+        &b_dir,
+        b_ident.key_id(),
+        vec![b_ident.key_id().to_owned()],
+        true,
+    );
+    for _ in 0..2 {
+        for kind in PLANES {
+            round_on_the_wire(kind, &a_bridge, a.n.key_id(), &b, b_ident.key_id()).await;
+        }
+    }
+    b_holds_a(&b_dir, &a).await;
+    let mut offer: Vec<[u8; 32]> = a_bridge
+        .list_envelope_refs_for_peer(EnvelopeKind::Key, Some(b_ident.key_id()))
+        .await
+        .into_iter()
+        .map(|r| r.envelope_hash)
+        .collect();
+    // One row B does not hold, refused by B a moment ago.
+    let refused = [0xd7; 32];
+    offer.push(refused);
+    b.refusal_backoff_for_tests().record_at(
+        EnvelopeKind::Key,
+        refused,
+        RetryDisposition::Transient,
+        Instant::now(),
+    );
+    let dir_b: Arc<dyn ReplicationDirectory> = Arc::clone(&b) as _;
+    let prov_b = DirectoryStateAdapter::new(Arc::clone(&dir_b)).with_peer(a.n.key_id());
+    let app_b = MutableDirectoryStateAdapter::new(Arc::clone(&dir_b));
+    let mut sender = RefSender {
+        salt: [0x6b; 32],
+        sid: 300,
+    };
+    let answer = |summary: SummaryMessage| {
+        let (prov_b, app_b) = (&prov_b, &app_b);
+        let a_id = a.n.key_id().to_owned();
+        async move {
+            let mut sb = Session::new(SessionRole::Responder, EnvelopeKind::Key);
+            let msg =
+                ReplicationMessage::from_bytes(&ReplicationMessage::Summary(summary).to_bytes())
+                    .expect("decodes");
+            let diff = messages(sb.on_message(msg, prov_b, app_b, Some(&a_id)).await)
+                .into_iter()
+                .find_map(|m| match m {
+                    ReplicationMessage::Diff(d) => Some(d),
+                    _ => None,
+                })
+                .expect("a Diff");
+            (diff.rf.expect("an answer"), diff.want)
+        }
+    };
+    let (rf, want) = answer(sender.summary(EnvelopeKind::Key, &offer, &[""])).await;
+    assert_eq!(rf.m, vec![String::new()], "in backoff: settled: {rf:?}");
+    assert!(!want.contains(&refused), "and not asked for");
+    let (rf, _) = answer(sender.summary(EnvelopeKind::Key, &offer, &[])).await;
+    assert_eq!(rf.m, vec![String::new()], "still in backoff: still matched");
+    // The window passes (the entry stays, its `retry_at` behind us).
+    let memory = b.refusal_backoff_for_tests();
+    let _ = memory.take(EnvelopeKind::Key, &refused);
+    memory.record_at(
+        EnvelopeKind::Key,
+        refused,
+        RetryDisposition::Transient,
+        Instant::now()
+            .checked_sub(Duration::from_mins(10))
+            .expect("the host has been up ten minutes"),
+    );
+    assert!(memory.contains(EnvelopeKind::Key, &refused));
+    let (rf, _) = answer(sender.summary(EnvelopeKind::Key, &offer, &[])).await;
+    assert!(rf.m.is_empty(), "the next compare differs: {rf:?}");
+    assert_eq!(rf.l, vec![String::new()]);
+    let (_, want) = answer(sender.summary(EnvelopeKind::Key, &offer, &[""])).await;
+    assert_eq!(want, vec![refused], "listed again, it is wanted");
+}
+
 /// **R6 / N7 — a salt that arrived over a non-confidential transport is never
 /// used** (witness 17's inbound half). The registry marks the Summary; the
 /// receiver answers `u:"transport"` and learns nothing.
@@ -450,17 +634,63 @@ async fn a_salt_over_a_non_confidential_transport_is_refused_rf_a_17() {
             .await,
     ));
     assert!(rf.u.is_none(), "{rf:?}");
-    // The inbound predicate: Reticulum yes, plain HTTP and the rest no.
-    use crate::transport::TransportId;
-    assert!(super::range_fp::inbound_is_confidential(
-        TransportId::RETICULUM_RS
-    ));
-    assert!(super::range_fp::inbound_is_confidential(
-        TransportId::LEVICULUM
-    ));
-    for t in [TransportId::LORA, TransportId::SERIAL, TransportId::I2P] {
-        assert!(!super::range_fp::inbound_is_confidential(t), "{t:?}");
+}
+
+/// **The `rf` members round-trip, nested, after `kind`** (design §2.5,
+/// witness 4): a full fingerprinted `Summary.rf` and a full `Diff.rf` answer
+/// survive the wire byte for byte; `kind` precedes `rf` in the frame, so the
+/// lane classifier's 256-byte head still finds it; `v`, `a` and `salt` never
+/// appear at top level.
+#[test]
+fn rf_members_round_trip_nested_after_kind_rf_a_4() {
+    use super::range_fp::RfDiff;
+    let summary = ReplicationMessage::Summary(SummaryMessage {
+        status: None,
+        kind: EnvelopeKind::IdentityOccurrence,
+        refs: vec![EnvelopeRef {
+            envelope_hash: [3; 32],
+            seq: 9,
+        }],
+        rf: Some(RfSummary {
+            v: RF_VERSION,
+            a: Some(ALG_SALTED_SUM),
+            ep: Some("AAAAAAAAAAA".into()),
+            e: None,
+            salt: Some(encode_salt(&[1; 32])),
+            sid: Some(2_974_410_118),
+            n: vec![(String::new(), 33_012, "ab".repeat(16))],
+            c: vec![("3f".into(), vec![1; 16], "cd".repeat(16 * 16))],
+            lc: vec!["3f2a".into()],
+            pk: vec!["7c01".into()],
+            transport_refused: false,
+        }),
+    });
+    let bytes = summary.to_bytes();
+    assert_eq!(ReplicationMessage::from_bytes(&bytes).unwrap(), summary);
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.find("\"kind\"").unwrap() < text.find("\"rf\"").unwrap());
+    let top: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for k in ["v", "a", "salt", "sid"] {
+        assert!(top.get(k).is_none(), "`{k}` stays nested");
     }
+    let diff = ReplicationMessage::Diff(crate::replication::DiffMessage {
+        kind: EnvelopeKind::Key,
+        want: vec![[4; 32]],
+        withheld: Vec::new(),
+        rf: Some(RfDiff {
+            v: RF_VERSION,
+            sid: Some(7),
+            st: Some("5b816966".into()),
+            m: vec![String::new()],
+            s: vec!["3f".into()],
+            l: vec!["3f2a".into()],
+            ..RfDiff::default()
+        }),
+    });
+    assert_eq!(
+        ReplicationMessage::from_bytes(&diff.to_bytes()).unwrap(),
+        diff
+    );
 }
 
 /// **The compact members decode into the fields every consumer reads**
