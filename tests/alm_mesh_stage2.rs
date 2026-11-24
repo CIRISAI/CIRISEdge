@@ -4201,8 +4201,13 @@ async fn a_capped_publishers_kept_child_lost_mid_cap_is_recovered() {
     if torn != 0 {
         failed.push(format!("links torn down besides the forced one: {torn}"));
     }
-    if peak_after > KEPT_CHILD_PEAK_QUEUE {
-        failed.push(format!("peak queue after the kill {peak_after:?}"));
+    // What was queued at the kill plus ONE leg's setup (link, PQC transit
+    // KEX, hello, bindings: ~1 s at the cap): serial redial adds no more.
+    let peak_bound = queue_at_kill + KEPT_CHILD_SETUP_QUEUE;
+    if peak_after > peak_bound {
+        failed.push(format!(
+            "peak queue after the kill {peak_after:?} over {peak_bound:?}"
+        ));
     }
     eprintln!("[G8K] kept child lost mid-cap: {context}; failed {failed:?}");
     eprintln!("[G8KL] P alm_log: {:?}", cp.alm_log().2);
@@ -4214,10 +4219,9 @@ async fn a_capped_publishers_kept_child_lost_mid_cap_is_recovered() {
     drop(cp);
 }
 
-/// G8 — the queue after the kill: what was queued (drained to ~1 s by then)
-/// plus ONE leg's setup (link, PQC transit KEX, hello, bindings: ~1 s at the
-/// cap), with serial redial; every leg at once was ~1 s each on top.
-const KEPT_CHILD_PEAK_QUEUE: Duration = Duration::from_secs(3);
+/// G8 — what one leg's setup (link, PQC transit KEX, hello, bindings) adds
+/// to the queue at the cap: serial redial allows one in flight.
+const KEPT_CHILD_SETUP_QUEUE: Duration = Duration::from_secs(1);
 
 /// **45.2.0 — no calls on a shaped-only node** (Eric 2026-11-06: live A/V
 /// rides unshaped links only). Node `S` sets `require_shaped_links`:
