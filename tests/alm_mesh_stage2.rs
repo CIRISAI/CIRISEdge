@@ -3416,6 +3416,26 @@ async fn a_serve_seat_in_the_room_never_relays() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert_eq!(cs.relay_status(), (false, 0));
+    // Asked outright, the seat refuses: B sends it a relay SUBSCRIBE for C's
+    // stream (as a stale or misbehaving member would).
+    let sub = encode(
+        cc.stream(),
+        &ControlMsg::Subscribe(SubscribeRequest {
+            subscriber: b.key.key_id.clone(),
+            role: Role::Primary,
+            forward_capable: false,
+            layers: None,
+        }),
+    );
+    cb.send_c3_for_test(&seat.key.key_id, sub).await;
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            av(&seat.metrics, "relay_serve_seat") >= 1
+        })
+        .await,
+        "the seat refuses a relay SUBSCRIBE by name: {:?}",
+        seat.metrics.av_plane()
+    );
     assert!(cs.relayed_to().is_empty(), "{:?}", cs.relayed_to());
     assert_eq!(cs.alm_counts().forwarded, 0);
 }
@@ -3548,6 +3568,18 @@ async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
     let exhausted_before: u64 = nodes.iter().map(|n| channel_exhausted(&n.metrics)).sum();
     let torn_before: u64 = nodes.iter().map(|n| torn_down(&n.metrics)).sum();
     uplink.cap_kbit(copy_kbit * 13 / 10);
+    // Each link's close is logged on target `ciris_edge::link_close` (debug)
+    // with its node, direction, plane, peer and reason; this line is the
+    // origin its times are read from, and the names map key ids to roles.
+    tracing::info!(
+        target: "ciris_edge::link_close",
+        names = ?nodes
+            .iter()
+            .zip(["P", "A", "B", "C", "T"])
+            .map(|(n, r)| (r, n.key.key_id.clone()))
+            .collect::<Vec<_>>(),
+        "G8 cap on"
+    );
     // When the first link is torn down after the cap, on P and on its peers
     // (the matrix: every node, 1.6-2.2 s after cap_on).
     let cap_on = tokio::time::Instant::now();
