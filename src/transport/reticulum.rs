@@ -7828,24 +7828,51 @@ impl ReticulumTransport {
     #[doc(hidden)]
     #[must_use]
     pub fn av_dialed_links_for_test(&self) -> Vec<(String, [u8; 16], u64, Option<usize>)> {
+        self.av_links_for_test()
+            .into_iter()
+            .filter(|l| l.dialled)
+            .map(|l| (l.peer, l.link, l.datagram_bytes, l.interface))
+            .collect()
+    }
+
+    /// G8 diagnostic seam — every A/V link this node holds (dialled, and the
+    /// ones members dialled here), with leviculum's Channel counters.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn av_links_for_test(&self) -> Vec<AvLinkDiag> {
         let attached: HashMap<LinkId, Option<usize>> = self
             .node
             .link_list()
             .into_iter()
             .map(|l| (l.link_id, l.interface_index))
             .collect();
-        self.av_dialed_peer
+        let dialled: HashMap<LinkId, String> = self
+            .av_dialed_peer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(l, p)| {
-                let sent = self.node.link_datagram_stats(l).map_or(0, |d| d.sent_bytes);
-                (
-                    p.clone(),
-                    l.into_bytes(),
-                    sent,
-                    attached.get(l).copied().flatten(),
-                )
+            .clone();
+        let mut ids: Vec<LinkId> = dialled.keys().copied().collect();
+        for l in self.av_sink.link_ids() {
+            if !ids.contains(&l) {
+                ids.push(l);
+            }
+        }
+        ids.into_iter()
+            .map(|l| {
+                let st = self.node.link_stats(&l);
+                AvLinkDiag {
+                    peer: dialled.get(&l).cloned().unwrap_or_else(|| "in".to_owned()),
+                    link: l.into_bytes(),
+                    dialled: dialled.contains_key(&l),
+                    datagram_bytes: self
+                        .node
+                        .link_datagram_stats(&l)
+                        .map_or(0, |d| d.sent_bytes),
+                    interface: attached.get(&l).copied().flatten(),
+                    retransmits: st.as_ref().map_or(0, |s| s.retransmits()),
+                    retransmitted_bytes: st.as_ref().map_or(0, |s| s.retransmitted_bytes()),
+                    outstanding: st.as_ref().map_or(0, |s| s.tx_ring_size()),
+                }
             })
             .collect()
     }
@@ -13255,6 +13282,21 @@ fn resource_concluded(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(hash)
         .is_some_and(|at| at.elapsed() < INBOUND_TRANSFER_STALL)
+}
+
+/// G8 diagnostic — one A/V link as [`ReticulumTransport::av_links_for_test`]
+/// reads it.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct AvLinkDiag {
+    pub peer: String,
+    pub link: [u8; 16],
+    pub dialled: bool,
+    pub datagram_bytes: u64,
+    pub interface: Option<usize>,
+    pub retransmits: u64,
+    pub retransmitted_bytes: u64,
+    pub outstanding: usize,
 }
 
 /// G8 C — whether a link attached to `attached` rode the punched interface

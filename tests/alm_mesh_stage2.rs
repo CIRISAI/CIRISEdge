@@ -3699,6 +3699,8 @@ async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
     let diag = async {
         let mut prev_plane: std::collections::BTreeMap<String, u64> =
             p.metrics.snapshot().transport_wire_bytes_out_total;
+        let mut prev_rtx: std::collections::HashMap<([u8; 16], u8), u64> =
+            std::collections::HashMap::new();
         let mut prev_leg: std::collections::HashMap<[u8; 16], u64> = p
             .transport
             .av_dialed_links_for_test()
@@ -3748,6 +3750,33 @@ async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
                     iface,
                     d * 8 * 2 / 1000
                 ));
+            }
+            // leviculum's Channel retransmits per A/V link (kbit/s of
+            // retransmitted bytes, retransmits, outstanding messages).
+            for l in p.transport.av_links_for_test() {
+                let key = (l.link, 1u8);
+                let d = l
+                    .retransmitted_bytes
+                    .saturating_sub(prev_rtx.get(&key).copied().unwrap_or(0));
+                let n = l
+                    .retransmits
+                    .saturating_sub(prev_rtx.get(&(l.link, 2)).copied().unwrap_or(0));
+                prev_rtx.insert(key, l.retransmitted_bytes);
+                prev_rtx.insert((l.link, 2), l.retransmits);
+                if d > 0 || l.outstanding > 0 {
+                    row.push(format!(
+                        "rtx{}[{}]={}k/{}n/{}out",
+                        if l.dialled {
+                            format!("->{}", role(&l.peer))
+                        } else {
+                            "<-".to_owned()
+                        },
+                        &hex::encode(l.link)[..4],
+                        d * 8 * 2 / 1000,
+                        n,
+                        l.outstanding
+                    ));
+                }
             }
             eprintln!(
                 "[G8D] t={t:.2} queue {:?} kbit/s: {}",
@@ -3952,6 +3981,138 @@ async fn a_call_that_starts_on_a_capped_uplink_keeps_every_link() {
     drop(listeners);
     drop(cp);
 }
+
+/// **G8 — the kept child of a capped publisher is lost mid-cap** (the
+/// model's T1/S3 case): the capped witness's room and cap; 12 s into the cap
+/// P's leg to its one direct child is torn down. Then: every listener has a
+/// parent again and P has a primary within [`KEPT_CHILD_RECOVER_BOUND`], no
+/// other link is torn down, and the queue the redial and re-parenting add
+/// stays bounded (serial redial: one leg setup in flight).
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_capped_publishers_kept_child_lost_mid_cap_is_recovered() {
+    let _call = one_call().await;
+    let tag = "alm2-capkill";
+    let uplink = CappedUplink::new();
+    let (nodes, groups, _tmp) = topo_capped(
+        tag,
+        5,
+        4,
+        &[
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 2),
+            (1, 3),
+            (2, 3),
+            (0, 4),
+            (1, 4),
+            (2, 4),
+            (3, 4),
+        ],
+        Some(4),
+        Some((0, Arc::clone(&uplink))),
+    )
+    .await;
+    let p = &nodes[0];
+    let mut cp = join_loaded(p, &groups[0], tag, relay_opts(), None).await;
+    let mut listeners = Vec::new();
+    for (i, g) in groups.iter().enumerate().skip(1) {
+        listeners.push(join_loaded(&nodes[i], g, tag, relay_opts(), None).await);
+    }
+    wait_legs(&cp, 3).await;
+    for l in &listeners {
+        wait_legs(l, 3).await;
+    }
+    let heard_of = count_frames_from(&mut listeners, &p.key.key_id);
+    let seq = publish_capped_for(&mut cp, 3, 0).await;
+    let frame = cp.chunk_plaintext_budget().unwrap_or(240).min(600) as u64;
+    let copy_kbit = (frame + 170) * 8 * 30 / 1000;
+    let torn_before: u64 = nodes.iter().map(|n| torn_down(&n.metrics)).sum();
+    uplink.cap_kbit(copy_kbit * 13 / 10);
+    tracing::info!(
+        target: "ciris_edge::link_close",
+        names = ?nodes
+            .iter()
+            .zip(["P", "A", "B", "C", "T"])
+            .map(|(n, r)| (r, n.key.key_id.clone()))
+            .collect::<Vec<_>>(),
+        "G8 cap on"
+    );
+    let stream = cp.stream();
+    let p_key = p.key.key_id.clone();
+    let ctl = async {
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let kept = listeners
+            .iter()
+            .position(|l| primary_for(l, stream).as_deref() == Some(p_key.as_str()));
+        let _ = uplink.take_peak();
+        let killed_at = tokio::time::Instant::now();
+        if let Some(i) = kept {
+            let key = nodes[i + 1].key.key_id.clone();
+            for (peer, l, _, _) in p.transport.av_dialed_links_for_test() {
+                if peer == key {
+                    let _ = p.transport.link_teardown(&l).await;
+                }
+            }
+        }
+        let mut back = None;
+        // Recovery is judged only once the torn child has noticed (its
+        // parent is no longer P); before that the old state reads healthy.
+        let mut noticed = false;
+        while killed_at.elapsed() < Duration::from_secs(13) {
+            let parents: Vec<Option<String>> =
+                listeners.iter().map(|l| primary_for(l, stream)).collect();
+            if let Some(i) = kept {
+                noticed |= parents[i].as_deref() != Some(p_key.as_str());
+            }
+            let p_has_primary = parents.iter().any(|x| x.as_deref() == Some(p_key.as_str()));
+            if noticed && parents.iter().all(Option::is_some) && p_has_primary && back.is_none() {
+                back = Some(killed_at.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        (kept, back, uplink.take_peak())
+    };
+    let ((sent, _lat), (kept, back, peak_after)) =
+        tokio::join!(publish_timed_for(&mut cp, 25, seq), ctl);
+    let torn: u64 = nodes.iter().map(|n| torn_down(&n.metrics)).sum::<u64>() - torn_before;
+    let heard = heard_of.read();
+    let parents: Vec<Option<String>> = listeners.iter().map(|l| primary_for(l, stream)).collect();
+    let context = format!(
+        "kept child {kept:?}; back after {back:?}; peak queue after the kill {peak_after:?}; \
+         torn {torn}; parents {parents:?}; P children {:?}; heard {heard:?} of {sent}",
+        cp.alm_own_children()
+    );
+    let mut failed: Vec<String> = Vec::new();
+    if kept.is_none() {
+        failed.push("no listener had P as its primary 12 s into the cap".to_owned());
+    }
+    if back.is_none_or(|b| b > KEPT_CHILD_RECOVER_BOUND) {
+        failed.push(format!("not recovered within {KEPT_CHILD_RECOVER_BOUND:?}"));
+    }
+    if torn != 0 {
+        failed.push(format!("links torn down besides the forced one: {torn}"));
+    }
+    if peak_after > KEPT_CHILD_PEAK_QUEUE {
+        failed.push(format!("peak queue after the kill {peak_after:?}"));
+    }
+    eprintln!("[G8K] kept child lost mid-cap: {context}; failed {failed:?}");
+    assert!(failed.is_empty(), "{failed:?}: {context}");
+    drop(listeners);
+    drop(cp);
+}
+
+/// G8 — from the kept child's leg torn to every listener parented and P with
+/// a primary: the torn child fails over at once (T1), P admits a primary
+/// with none (S3) and redials one leg at a time; one leg setup (~1 s of
+/// queue at the cap) + one offer period (1 s) + a subscribe and its admit
+/// through the remaining queue (~1 s) + the 250 ms poll.
+const KEPT_CHILD_RECOVER_BOUND: Duration = Duration::from_secs(5);
+/// G8 — the queue after the kill: what was queued (drained to ~1 s by then)
+/// plus ONE leg's setup (link, PQC transit KEX, hello, bindings: ~1 s at the
+/// cap), with serial redial; every leg at once was ~1 s each on top.
+const KEPT_CHILD_PEAK_QUEUE: Duration = Duration::from_secs(3);
 
 /// **45.2.0 — no calls on a shaped-only node** (Eric 2026-11-06: live A/V
 /// rides unshaped links only). Node `S` sets `require_shaped_links`:
