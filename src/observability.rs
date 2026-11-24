@@ -1114,6 +1114,9 @@ pub const AV_CHUNK_PARKED_REPLACED: &str = "av_chunk_parked_replaced";
 /// G8 C — a call leg waiting out a failed dial's backoff dialled at once
 /// because the member's direct path came up.
 pub const AV_LEG_REDIAL_ON_DIRECT_PATH: &str = "av_leg_redial_on_direct_path";
+/// A verified chunk passed on to leviculum as evidence that its publisher's
+/// node is alive (the peer-evidence hold), on one A/V link to that node.
+pub const AV_PEER_EVIDENCE_NOTED: &str = "av_peer_evidence_noted";
 /// 45.2.0 — a call or A/V link refused on a shaped-only node: live A/V rides
 /// unshaped links only (Eric 2026-11-06).
 pub const SHAPED_ONLY_NO_MEDIA: &str = "shaped_only_no_media";
@@ -2998,6 +3001,7 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_CHUNK_PARKED_SENT,
     AV_CHUNK_PARKED_REPLACED,
     AV_LEG_REDIAL_ON_DIRECT_PATH,
+    AV_PEER_EVIDENCE_NOTED,
     SHAPED_ONLY_NO_MEDIA,
     AV_CALL_ENDED_MEDIA_REFUSED,
     ALM_FORWARDED,

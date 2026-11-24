@@ -363,6 +363,12 @@ impl CappedUplink {
         })
     }
 
+    /// How long a byte handed over now waits to leave.
+    async fn queue_now(&self) -> Duration {
+        let next = *self.next_free.lock().await;
+        next.saturating_duration_since(tokio::time::Instant::now())
+    }
+
     /// The peak queue delay so far, and reset it.
     fn take_peak(&self) -> Duration {
         Duration::from_micros(self.peak_us.swap(0, Ordering::SeqCst))
@@ -3675,7 +3681,83 @@ async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
     };
     let capped_from = seq;
     let _ = uplink.take_peak();
-    let (seq, capped_lat) = publish_timed_for(&mut cp, 30, seq).await;
+    // G8 diagnostic: every 500 ms from the cap, P's outbound bytes by plane
+    // (the wire ledger) and by dialled A/V leg (datagram bytes), the queue
+    // delay now, and each listener's parent as it changes.
+    let stream = cp.stream();
+    let roles: Vec<(String, &str)> = nodes
+        .iter()
+        .zip(["P", "A", "B", "C", "T"])
+        .map(|(n, r)| (n.key.key_id.clone(), r))
+        .collect();
+    let role = |k: &str| {
+        roles
+            .iter()
+            .find(|(id, _)| id == k)
+            .map_or("?", |(_, r)| *r)
+    };
+    let diag = async {
+        let mut prev_plane: std::collections::BTreeMap<String, u64> =
+            p.metrics.snapshot().transport_wire_bytes_out_total;
+        let mut prev_leg: std::collections::HashMap<[u8; 16], u64> = p
+            .transport
+            .av_dialed_links_for_test()
+            .into_iter()
+            .map(|(_, l, b, _)| (l, b))
+            .collect();
+        let mut parents: Vec<Option<String>> =
+            listeners.iter().map(|l| primary_for(l, stream)).collect();
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut n = 0u32;
+        let end = cap_on + Duration::from_secs(30);
+        while tokio::time::Instant::now() < end {
+            tick.tick().await;
+            n += 1;
+            let t = cap_on.elapsed().as_secs_f64();
+            for (i, l) in listeners.iter().enumerate() {
+                let now = primary_for(l, stream);
+                if now != parents[i] {
+                    eprintln!(
+                        "[G8D] t={t:.2} listener {} parent {} -> {}",
+                        ["A", "B", "C"][i],
+                        parents[i].as_deref().map_or("none", |k| role(k)),
+                        now.as_deref().map_or("none", |k| role(k))
+                    );
+                    parents[i] = now;
+                }
+            }
+            if n % 2 != 0 {
+                continue;
+            }
+            let plane = p.metrics.snapshot().transport_wire_bytes_out_total;
+            let mut row: Vec<String> = plane
+                .iter()
+                .filter_map(|(k, v)| {
+                    let d = v.saturating_sub(prev_plane.get(k).copied().unwrap_or(0));
+                    (d > 0).then(|| format!("{k}={}", d * 8 * 2 / 1000))
+                })
+                .collect();
+            prev_plane = plane;
+            for (peer, l, b, iface) in p.transport.av_dialed_links_for_test() {
+                let d = b.saturating_sub(prev_leg.get(&l).copied().unwrap_or(0));
+                prev_leg.insert(l, b);
+                row.push(format!(
+                    "leg->{}[{}]{:?}={}",
+                    role(&peer),
+                    &hex::encode(l)[..4],
+                    iface,
+                    d * 8 * 2 / 1000
+                ));
+            }
+            eprintln!(
+                "[G8D] t={t:.2} queue {:?} kbit/s: {}",
+                uplink.queue_now().await,
+                row.join(" ")
+            );
+        }
+    };
+    let ((seq, capped_lat), ()) = tokio::join!(publish_timed_for(&mut cp, 30, seq), diag);
+    eprintln!("[G8D] end of cap: queue {:?}", uplink.queue_now().await);
     sampler.abort();
     let peak = uplink.take_peak();
     let sent = seq - capped_from;

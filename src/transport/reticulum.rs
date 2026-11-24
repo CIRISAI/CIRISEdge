@@ -7426,6 +7426,16 @@ impl ReticulumTransport {
         })
     }
 
+    /// Peer evidence (leviculum peer-evidence hold): edge has just verified
+    /// cryptographic proof that the party at the far end of A/V link `link`
+    /// is alive now (a chunk signed by that member's node). Leviculum holds
+    /// the link's teardown on it, bounded by the stale time. `false` for an
+    /// unknown or closed link. Takes leviculum's core lock: callers rate-limit
+    /// and never call it under the call's publisher lock.
+    pub fn note_av_peer_evidence(&self, link: &[u8; 16]) -> bool {
+        self.node.note_peer_evidence(&LinkId::new(*link))
+    }
+
     /// leviculum#102 — one A/V link's datagram counters (sent, received,
     /// refused, replayed, late, shed at the sink), or `None` when leviculum no
     /// longer holds the link.
@@ -7810,6 +7820,33 @@ impl ReticulumTransport {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+
+    /// G8 diagnostic seam — every A/V link this node dialled: `(peer, link,
+    /// datagram bytes sent, attached interface)`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn av_dialed_links_for_test(&self) -> Vec<(String, [u8; 16], u64, Option<usize>)> {
+        let attached: HashMap<LinkId, Option<usize>> = self
+            .node
+            .link_list()
+            .into_iter()
+            .map(|l| (l.link_id, l.interface_index))
+            .collect();
+        self.av_dialed_peer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(l, p)| {
+                let sent = self.node.link_datagram_stats(l).map_or(0, |d| d.sent_bytes);
+                (
+                    p.clone(),
+                    l.into_bytes(),
+                    sent,
+                    attached.get(l).copied().flatten(),
+                )
+            })
+            .collect()
     }
 
     /// Seat-tier test seam — name the serve seats and whether this node is one
