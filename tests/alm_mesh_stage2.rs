@@ -3701,6 +3701,9 @@ async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
             p.metrics.snapshot().transport_wire_bytes_out_total;
         let mut prev_rtx: std::collections::HashMap<([u8; 16], u8), u64> =
             std::collections::HashMap::new();
+        ciris_edge::transport::realtime_av_runtime::send_diag::enable();
+        let mut prev_kind: std::collections::HashMap<([u8; 16], &'static str), (u64, u64)> =
+            std::collections::HashMap::new();
         let mut prev_leg: std::collections::HashMap<[u8; 16], u64> = p
             .transport
             .av_dialed_links_for_test()
@@ -3778,6 +3781,34 @@ async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
                     ));
                 }
             }
+            // Edge-sealed bytes by frame kind on P's own A/V links, summed
+            // over them: kbit/s taken / refused this bin.
+            let p_links: Vec<[u8; 16]> = p
+                .transport
+                .av_links_for_test()
+                .into_iter()
+                .map(|l| l.link)
+                .collect();
+            let mut by_kind: std::collections::BTreeMap<&'static str, (u64, u64)> =
+                std::collections::BTreeMap::new();
+            for (l, k, sent_b, refused_b) in
+                ciris_edge::transport::realtime_av_runtime::send_diag::snapshot(
+                    p.transport.send_diag_tag(),
+                )
+            {
+                let before = prev_kind
+                    .insert((l, k), (sent_b, refused_b))
+                    .unwrap_or((0, 0));
+                let e = by_kind.entry(k).or_insert((0, 0));
+                e.0 += sent_b.saturating_sub(before.0);
+                e.1 += refused_b.saturating_sub(before.1);
+            }
+            let kinds: Vec<String> = by_kind
+                .iter()
+                .filter(|(_, (a, b))| *a + *b > 0)
+                .map(|(k, (a, b))| format!("{k}={}/{}r", a * 8 * 2 / 1000, b * 8 * 2 / 1000))
+                .collect();
+            eprintln!("[G8K] t={t:.2} kinds kbit/s: {}", kinds.join(" "));
             eprintln!(
                 "[G8D] t={t:.2} queue {:?} kbit/s: {}",
                 uplink.queue_now().await,

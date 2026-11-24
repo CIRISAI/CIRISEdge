@@ -7835,6 +7835,14 @@ impl ReticulumTransport {
             .collect()
     }
 
+    /// G8 diagnostic seam — this node's tag in
+    /// [`crate::transport::realtime_av_runtime::send_diag`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn send_diag_tag(&self) -> usize {
+        Arc::as_ptr(&self.seals) as usize
+    }
+
     /// G8 diagnostic seam — every A/V link this node holds (dialled, and the
     /// ones members dialled here), with leviculum's Channel counters.
     #[doc(hidden)]
