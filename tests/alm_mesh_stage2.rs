@@ -4091,9 +4091,31 @@ async fn a_capped_publishers_kept_child_lost_mid_cap_is_recovered() {
         // Recovery is judged only once the torn child has noticed (its
         // parent is no longer P); before that the old state reads healthy.
         let mut noticed = false;
+        let role_of = |k: &Option<String>| {
+            k.as_deref().map_or("none".to_owned(), |k| {
+                nodes
+                    .iter()
+                    .zip(["P", "A", "B", "C", "T"])
+                    .find(|(n, _)| n.key.key_id == k)
+                    .map_or("?".to_owned(), |(_, r)| (*r).to_owned())
+            })
+        };
+        let mut last: Vec<Option<String>> = vec![None; listeners.len()];
         while killed_at.elapsed() < Duration::from_secs(13) {
             let parents: Vec<Option<String>> =
                 listeners.iter().map(|l| primary_for(l, stream)).collect();
+            for (i, p_now) in parents.iter().enumerate() {
+                if *p_now != last[i] {
+                    eprintln!(
+                        "[G8KT] +{:.2}s listener {} parent {} -> {}",
+                        killed_at.elapsed().as_secs_f64(),
+                        ["A", "B", "C"][i],
+                        role_of(&last[i]),
+                        role_of(p_now)
+                    );
+                    last[i] = p_now.clone();
+                }
+            }
             if let Some(i) = kept {
                 noticed |= parents[i].as_deref() != Some(p_key.as_str());
             }
@@ -4129,6 +4151,10 @@ async fn a_capped_publishers_kept_child_lost_mid_cap_is_recovered() {
         failed.push(format!("peak queue after the kill {peak_after:?}"));
     }
     eprintln!("[G8K] kept child lost mid-cap: {context}; failed {failed:?}");
+    eprintln!("[G8KL] P alm_log: {:?}", cp.alm_log().2);
+    for (i, l) in listeners.iter().enumerate() {
+        eprintln!("[G8KL] {} alm_log: {:?}", ["A", "B", "C"][i], l.alm_log().2);
+    }
     assert!(failed.is_empty(), "{failed:?}: {context}");
     drop(listeners);
     drop(cp);
