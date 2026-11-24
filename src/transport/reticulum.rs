@@ -7888,6 +7888,8 @@ impl ReticulumTransport {
                     retransmits: st.as_ref().map_or(0, |s| s.retransmits()),
                     retransmitted_bytes: st.as_ref().map_or(0, |s| s.retransmitted_bytes()),
                     outstanding: st.as_ref().map_or(0, |s| s.tx_ring_size()),
+                    busy_rejections: st.as_ref().map_or(0, |s| s.busy_rejections()),
+                    pacing_rejections: st.as_ref().map_or(0, |s| s.pacing_rejections()),
                 }
             })
             .collect()
@@ -13316,6 +13318,10 @@ pub struct AvLinkDiag {
     pub retransmits: u64,
     pub retransmitted_bytes: u64,
     pub outstanding: usize,
+    /// Channel sends refused: the window full (`Busy`) / the pacing gate
+    /// (`PacingDelay`), since the link came up.
+    pub busy_rejections: u64,
+    pub pacing_rejections: u64,
 }
 
 /// G8 C — whether a link attached to `attached` rode the punched interface

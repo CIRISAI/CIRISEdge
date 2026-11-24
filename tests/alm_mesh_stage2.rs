@@ -3733,6 +3733,18 @@ async fn every_pair_keeps_both_legs_uncapped() {
         .map(|(a, b)| a.saturating_sub(*b))
         .collect();
     eprintln!("[LEGS] C3 frames given up on, per node, over 20 s: {c3_lost:?}");
+    eprintln!(
+        "[LEGS] Channel refusals (busy, pacing) per node, live links: {:?}",
+        nodes
+            .iter()
+            .map(
+                |n| n.transport.av_links_for_test().iter().fold((0, 0), |a, l| (
+                    a.0 + l.busy_rejections,
+                    a.1 + l.pacing_rejections
+                ))
+            )
+            .collect::<Vec<(u64, u64)>>()
+    );
     if c3_lost.iter().any(|n| *n > 0) {
         failed.push(format!("C3 frames given up on, per node: {c3_lost:?}"));
     }
@@ -3951,6 +3963,20 @@ async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
                         l.outstanding
                     ));
                 }
+            }
+            // Channel sends refused on P's A/V links this bin: window full
+            // (busy) / pacing gate.
+            {
+                let (mut b, mut pz) = (0u64, 0u64);
+                for l in p.transport.av_links_for_test() {
+                    let pb = prev_rtx.insert((l.link, 3), l.busy_rejections).unwrap_or(0);
+                    let pp = prev_rtx
+                        .insert((l.link, 4), l.pacing_rejections)
+                        .unwrap_or(0);
+                    b += l.busy_rejections.saturating_sub(pb);
+                    pz += l.pacing_rejections.saturating_sub(pp);
+                }
+                row.push(format!("rej={b}b/{pz}p"));
             }
             // Edge-sealed bytes by frame kind on P's own A/V links, summed
             // over them: kbit/s taken / refused this bin.
