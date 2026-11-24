@@ -1860,6 +1860,9 @@ struct Shared {
     /// G8 — rung when a fan-out parks a chunk: the flusher retries it with
     /// the publisher lock taken briefly, never inside `publish`.
     parked_wake: tokio::sync::Notify,
+    /// G8 C — members whose direct path came up while a leg dial to them was
+    /// in flight: if that dial fails, it is retried at once.
+    path_up_mid_dial: StdMutex<std::collections::HashSet<String>>,
     /// G8 — the legs (by peer) whose oldest unproved Channel message is
     /// backlogged ([`alm::UPLINK_BACKLOG_MS`]): their periodic offers are
     /// held until it is proved.
@@ -2571,6 +2574,7 @@ impl Call {
             leg_rates: StdMutex::new(HashMap::new()),
             queue_age_ms: AtomicU64::new(0),
             parked_wake: tokio::sync::Notify::new(),
+            path_up_mid_dial: StdMutex::new(std::collections::HashSet::new()),
             backlogged_legs: StdMutex::new(std::collections::HashSet::new()),
             load,
             setup_began: std::time::Instant::now(),
@@ -2615,6 +2619,7 @@ impl Call {
             )),
             tokio::spawn(watch_loop(Arc::clone(&shared))),
             tokio::spawn(flush_parked_loop(Arc::clone(&shared))),
+            tokio::spawn(redial_on_direct_path(Arc::clone(&shared))),
         ];
         reconcile_legs(&shared);
         Ok(Self {
@@ -4260,6 +4265,61 @@ async fn readdress(shared: &Arc<Shared>, room_epoch: u64, members: &[String]) {
     }
 }
 
+/// G8 C — a member's direct path just came up (a punch, or a re-punch after
+/// the link that held the old one closed): if this node has no leg to it and
+/// is only waiting out a failed dial's backoff, dial now. A leg whose punched
+/// interface went with its link failed its redials while no path stood (the
+/// backoff doubled 1 s → 8 s), and would otherwise wait the rest of it with
+/// the new path already up (CIRISEdge 45.2.0: 15.5 s from close to direct).
+/// A dial in flight is left alone.
+async fn redial_on_direct_path(shared: Arc<Shared>) {
+    use crate::transport::direct_path::DirectPathEvent;
+    let mut events = shared.transport.subscribe_direct_path_events();
+    loop {
+        let peer = match events.recv().await {
+            Ok(DirectPathEvent::Established {
+                peer: Some(peer), ..
+            }) => peer,
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        };
+        if shared.ended.load(Ordering::Relaxed) {
+            return;
+        }
+        if !Shared::lock(&shared.members).contains(&peer)
+            || Shared::lock(&shared.out_legs).contains_key(&peer)
+        {
+            continue;
+        }
+        let now = Instant::now();
+        let waiting_backoff = {
+            let mut dialling = Shared::lock(&shared.dialling);
+            // A dial in flight holds its entry an hour ahead; a backoff at
+            // most DIAL_BACKOFF_MAX.
+            let until = dialling.get(&peer).copied();
+            let backing_off = until.is_some_and(|u| u > now && u <= now + DIAL_BACKOFF_MAX);
+            if backing_off {
+                dialling.remove(&peer);
+            } else if until.is_some_and(|u| u > now + DIAL_BACKOFF_MAX) {
+                // In flight: it may have started before the path stood and
+                // fail on that ("no route"); if it does, it redials at once
+                // instead of backing off (reconcile_legs).
+                Shared::lock(&shared.path_up_mid_dial).insert(peer.clone());
+            }
+            backing_off
+        };
+        if waiting_backoff {
+            Shared::lock(&shared.backoff).remove(&peer);
+            tracing::debug!(
+                peer = %peer,
+                "call leg: a direct path came up while the leg waited out a dial backoff; dialling now (G8 C)"
+            );
+            shared.count(crate::observability::AV_LEG_REDIAL_ON_DIRECT_PATH);
+            reconcile_legs(&shared);
+        }
+    }
+}
+
 /// Dial every member this node has no leg to (and is not already dialling,
 /// and has not just failed to reach).
 fn reconcile_legs(shared: &Arc<Shared>) {
@@ -4286,6 +4346,16 @@ fn reconcile_legs(shared: &Arc<Shared>) {
             if ok {
                 dialling.remove(&m);
                 Shared::lock(&s.backoff).remove(&m);
+                Shared::lock(&s.path_up_mid_dial).remove(&m);
+            } else if Shared::lock(&s.path_up_mid_dial).remove(&m) {
+                // G8 C — the member's direct path came up while this dial was
+                // in flight (it started with no path and failed on that):
+                // dial again now, not after the backoff (measured 12.6 s
+                // with the path already up). Once per path-up.
+                dialling.remove(&m);
+                drop(dialling);
+                s.count(crate::observability::AV_LEG_REDIAL_ON_DIRECT_PATH);
+                reconcile_legs(&s);
             } else {
                 let mut backoff = Shared::lock(&s.backoff);
                 let b = backoff
@@ -4683,9 +4753,10 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
         if !Shared::lock(&shared.alm).speaks_c3(&o.to) {
             continue;
         }
-        // G8 — a periodic offer to a backlogged leg would only queue behind
-        // it and spend its Channel's retry budget; the next one replaces it.
-        if is_periodic(&o.frame) && Shared::lock(&shared.backlogged_legs).contains(&o.to) {
+        // G8 / row D1 — a periodic offer to a backlogged leg would only queue
+        // behind it and spend its Channel's retry budget; the next one
+        // replaces it. Any other leg keeps the normal cadence.
+        if offer_held(&o.frame, &o.to, &Shared::lock(&shared.backlogged_legs)) {
             shared.count(crate::observability::ALM_OFFER_HELD_BACKLOG);
             continue;
         }
@@ -4733,6 +4804,14 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
             tokio::spawn(async move { resend_c3(&s, o).await });
         }
     }
+}
+
+/// G8 / row D1 — whether a C3 frame to `to` is held: a periodic OFFER to a
+/// leg whose oldest unproved Channel message is backlogged. Nothing else,
+/// and never a leg with nothing outstanding (the verdict being latched does
+/// not matter here).
+fn offer_held(frame: &[u8], to: &str, backlogged: &std::collections::HashSet<String>) -> bool {
+    is_periodic(frame) && backlogged.contains(to)
 }
 
 /// Retry a C3 frame a congested link refused, until [`C3_RESEND_BUDGET`]

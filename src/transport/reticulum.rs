@@ -13219,6 +13219,35 @@ fn resource_concluded(
         .is_some_and(|at| at.elapsed() < INBOUND_TRANSFER_STALL)
 }
 
+/// G8 C — whether a link attached to `attached` rode the punched interface
+/// `released`: only a link known to be on exactly it. A link whose interface
+/// leviculum no longer names is left to its own retries rather than risk a
+/// healthy path.
+const fn on_released_interface(attached: Option<usize>, released: usize) -> bool {
+    matches!(attached, Some(i) if i == released)
+}
+
+#[cfg(test)]
+mod released_interface_tests {
+    use super::on_released_interface;
+
+    /// G8 C — a release closes only the A/V links attached to the released
+    /// punched interface: a link on another interface (a LAN path to the
+    /// same peer) or of unknown attachment is left up.
+    #[test]
+    fn only_a_link_on_the_released_interface_is_closed() {
+        assert!(on_released_interface(Some(3), 3));
+        assert!(
+            !on_released_interface(Some(1), 3),
+            "another interface stays up"
+        );
+        assert!(
+            !on_released_interface(None, 3),
+            "unknown attachment stays up"
+        );
+    }
+}
+
 /// CIRISEdge#853 (Codex round two on #854) — is `link_id` a pooled lane, in
 /// either pool family (identity `reusable_dialed_link` or scoped
 /// `reusable_scoped_link`)? A linear scan over the pools' lanes: both are small
@@ -19661,11 +19690,14 @@ async fn handle_event(event: NodeEvent, ctx: &EventCtx<'_>) {
             ctx.alm_links.forget(&link_id.into_bytes());
             // G8 — the punched interface goes with its link: forget the
             // peer's direct path so its next dial proposes at once.
-            if let Some(peer) = ctx
-                .direct_paths
-                .tracker()
-                .link_closed(link_id, std::time::Instant::now())
-            {
+            // Bound first: the tracker's std guard must not live across the
+            // path request's await below.
+            let (released, released_iface) = {
+                let mut t = ctx.direct_paths.tracker();
+                let iface = t.interface_of_link(link_id);
+                (t.link_closed(link_id, std::time::Instant::now()), iface)
+            };
+            if let Some(peer) = released {
                 tracing::info!(
                     peer = %peer,
                     link = %hex::encode(link_id.as_bytes()),
@@ -19675,6 +19707,63 @@ async fn handle_event(event: NodeEvent, ctx: &EventCtx<'_>) {
                 );
                 if let Some(m) = ctx.metrics {
                     m.inc_direct_link(crate::observability::DIRECT_LINK_RELEASED_LINK_CLOSED);
+                }
+                // G8 C — the route to the peer's announced destination rode
+                // the punched interface and is gone with it: the next dial
+                // (the call leg's redial, which proposes the new punch) met
+                // "no route" and its backoff until an announce came back
+                // (14 s measured). Ask for the relayed path now.
+                let dest = ctx.peers.lock().await.get(&peer).map(|r| r.peer.dest_hash);
+                if let Some(dest) = dest {
+                    if let Err(e) = ctx.node.request_path(&dest).await {
+                        tracing::debug!(peer = %peer, error = %e, "path request after a direct-path release not sent");
+                    } else if let Some(m) = ctx.metrics {
+                        m.inc_direct_link(
+                            crate::observability::DIRECT_LINK_RELEASED_PATH_REQUESTED,
+                        );
+                    }
+                }
+                // G8 C — released punched interface ∧ an A/V link this node
+                // dialled to the peer is attached to THAT interface → close
+                // it now; never a link on any other interface (a LAN path to
+                // the same peer stays up). Such a link is dead with the
+                // interface, but an idle one waits out its Channel's retries
+                // before anyone knows (2-10 s measured); closed, the call's
+                // leg redials at once (its redial proposes the new punch).
+                // The peer's own release closes the ones it dialled here.
+                let dialled: Vec<LinkId> = ctx
+                    .av_dialed_peer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .filter(|(_, p)| **p == peer)
+                    .map(|(l, _)| *l)
+                    .collect();
+                let av_links: Vec<LinkId> = match released_iface {
+                    Some(iface) if !dialled.is_empty() => {
+                        let attached: HashMap<LinkId, Option<usize>> = ctx
+                            .node
+                            .link_list()
+                            .into_iter()
+                            .map(|l| (l.link_id, l.interface_index))
+                            .collect();
+                        dialled
+                            .into_iter()
+                            .filter(|l| {
+                                on_released_interface(attached.get(l).copied().flatten(), iface)
+                            })
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
+                for l in av_links {
+                    let closed = ctx.node.close_link(&l).await;
+                    tracing::info!(
+                        peer = %peer,
+                        link = %hex::encode(l.as_bytes()),
+                        closed = ?closed,
+                        "an A/V link on the released punched interface closed with it (G8 C)"
+                    );
                 }
             }
             if pooled {
