@@ -4126,6 +4126,7 @@ async fn a_capped_publishers_kept_child_lost_mid_cap_is_recovered() {
             .iter()
             .position(|l| primary_for(l, stream).as_deref() == Some(p_key.as_str()));
         let _ = uplink.take_peak();
+        let queue_at_kill = uplink.queue_now().await;
         let killed_at = tokio::time::Instant::now();
         if let Some(i) = kept {
             let key = nodes[i + 1].key.key_id.clone();
@@ -4173,9 +4174,9 @@ async fn a_capped_publishers_kept_child_lost_mid_cap_is_recovered() {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        (kept, back, uplink.take_peak())
+        (kept, back, uplink.take_peak(), queue_at_kill)
     };
-    let ((sent, _lat), (kept, back, peak_after)) =
+    let ((sent, _lat), (kept, back, peak_after, queue_at_kill)) =
         tokio::join!(publish_timed_for(&mut cp, 25, seq), ctl);
     let torn: u64 = nodes.iter().map(|n| torn_down(&n.metrics)).sum::<u64>() - torn_before;
     let heard = heard_of.read();
@@ -4189,8 +4190,13 @@ async fn a_capped_publishers_kept_child_lost_mid_cap_is_recovered() {
     if kept.is_none() {
         failed.push("no listener had P as its primary 12 s into the cap".to_owned());
     }
-    if back.is_none_or(|b| b > KEPT_CHILD_RECOVER_BOUND) {
-        failed.push(format!("not recovered within {KEPT_CHILD_RECOVER_BOUND:?}"));
+    // The mechanism's bound: the torn leg's close reaches the child through
+    // P's queue, then the re-subscribe's ADMIT crosses it again: two queue
+    // crossings + one offer period + one watch tick.
+    let bound = queue_at_kill * 2 + Duration::from_secs(1) + Duration::from_millis(250);
+    eprintln!("[G8K] queue at the kill {queue_at_kill:?}; recovery bound {bound:?}");
+    if back.is_none_or(|b| b > bound) {
+        failed.push(format!("not recovered within {bound:?}"));
     }
     if torn != 0 {
         failed.push(format!("links torn down besides the forced one: {torn}"));
@@ -4208,12 +4214,6 @@ async fn a_capped_publishers_kept_child_lost_mid_cap_is_recovered() {
     drop(cp);
 }
 
-/// G8 — from the kept child's leg torn to every listener parented and P with
-/// a primary: the torn child fails over at once (T1), P admits a primary
-/// with none (S3) and redials one leg at a time; one leg setup (~1 s of
-/// queue at the cap) + one offer period (1 s) + a subscribe and its admit
-/// through the remaining queue (~1 s) + the 250 ms poll.
-const KEPT_CHILD_RECOVER_BOUND: Duration = Duration::from_secs(5);
 /// G8 — the queue after the kill: what was queued (drained to ~1 s by then)
 /// plus ONE leg's setup (link, PQC transit KEX, hello, bindings: ~1 s at the
 /// cap), with serial redial; every leg at once was ~1 s each on top.
