@@ -7416,6 +7416,7 @@ impl ReticulumTransport {
             bytes_delivered: st.bytes_delivered(),
             srtt_ms: st.srtt_ms(),
             min_rtt_ms: st.min_rtt_ms(),
+            learned_srtt_ms: st.learned_srtt_ms(),
             busy_rejections: st.busy_rejections(),
             pacing_rejections: st.pacing_rejections(),
             window: st.window(),
