@@ -3593,7 +3593,7 @@ async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
         "copy {copy_kbit} kbit/s; sent {sent}; heard {heard:?}; parents {parents:?}; P children {:?}; P counts {:?}; \
          ChannelExhausted {exhausted}; torn {torn}; first teardown after the cap (P, A, B, C, T) {:?}; P legs {:?}",
         cp.alm_own_children(),
-        cp.alm_counts(),
+        (cp.alm_counts(), av(&p.metrics, "alm_uplink_stall")),
         first_torn.lock().expect("first").clone(),
         cp.legs()
     );
