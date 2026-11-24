@@ -1867,6 +1867,8 @@ struct Shared {
     evidence_at: StdMutex<HashMap<[u8; 16], Instant>>,
     /// G8 — re-announce rounds skipped in a row, per leg.
     reannounce_skipped: StdMutex<HashMap<String, u32>>,
+    /// G8 pacing — a re-announce is in flight.
+    reannounce_running: AtomicBool,
     /// G8 — the legs (by peer) whose oldest unproved Channel message is
     /// backlogged ([`alm::UPLINK_BACKLOG_MS`]): their periodic offers are
     /// held until it is proved.
@@ -2581,6 +2583,7 @@ impl Call {
             path_up_mid_dial: StdMutex::new(std::collections::HashSet::new()),
             evidence_at: StdMutex::new(HashMap::new()),
             reannounce_skipped: StdMutex::new(HashMap::new()),
+            reannounce_running: AtomicBool::new(false),
             backlogged_legs: StdMutex::new(std::collections::HashSet::new()),
             load,
             setup_began: std::time::Instant::now(),
@@ -3974,6 +3977,7 @@ async fn send_own_chunk(
     let wire_len = u64::try_from(plaintext_len + AV_CHUNK_WIRE_OVERHEAD + CHUNK_TRAILER_LEN)
         .unwrap_or(u64::MAX);
     let legs_now = publisher.dispatcher_mut().subscriber_ids();
+    exclude.extend(stalled_channel_legs(shared, &legs_now));
     {
         let alm = Shared::lock(&shared.alm);
         if alm.tier().own_call_audio_only() && !base_or_audio {
@@ -4326,14 +4330,82 @@ async fn redial_on_direct_path(shared: Arc<Shared>) {
     }
 }
 
+/// G8 serial redial — what [`reconcile_legs`] does with one member that has
+/// no leg and no dial pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedialGate {
+    /// Dial now.
+    Dial,
+    /// Not this tick: the one setup a stalled uplink allows is in flight.
+    Wait,
+    /// Hold the dial for the probe hold.
+    Defer,
+}
+
+/// G8 serial redial, the transitions. Each leg setup pushes the link, the
+/// PQC transit KEX, a hello and ~10 binding parts through this node's uplink
+/// (~1 s of queue at a capped uplink); after a teardown every leg used to
+/// redial at once (the 18.95 s peak).
+/// - verdict latched ∧ legs down → at most ONE setup in flight (the kept
+///   child first: [`reconcile_legs`] orders it first);
+/// - the member is heard through a relay (every stream it publishes has a
+///   primary other than it) ∧ (verdict latched ∨ this node publishes
+///   nothing, so the leg would carry no media of its own) → redial deferred
+///   by [`alm::STALL_PROBE_HOLD_MS`]: a listener that lost its leg to a
+///   shed publisher pushes no setup through that publisher's queue;
+/// - otherwise dial (an unstalled uplink dials all at once, as before).
+fn redial_gate(
+    stalled: bool,
+    publishing: bool,
+    in_flight: usize,
+    heard_through_relay: bool,
+) -> RedialGate {
+    if heard_through_relay && (stalled || !publishing) {
+        RedialGate::Defer
+    } else if !stalled {
+        RedialGate::Dial
+    } else if in_flight >= 1 {
+        RedialGate::Wait
+    } else {
+        RedialGate::Dial
+    }
+}
+
 /// Dial every member this node has no leg to (and is not already dialling,
 /// and has not just failed to reach).
 fn reconcile_legs(shared: &Arc<Shared>) {
     if shared.ended.load(Ordering::Relaxed) {
         return;
     }
-    let members: Vec<String> = Shared::lock(&shared.members).clone();
+    let mut members: Vec<String> = Shared::lock(&shared.members).clone();
     let now = Instant::now();
+    // G8 serial redial: what the ALM says about this node's uplink and the
+    // members it can already hear through a relay.
+    let (stalled, publishing, kept, relayed): (bool, bool, Vec<String>, Vec<String>) = {
+        let a = Shared::lock(&shared.alm);
+        let kept = a.own_children().into_iter().map(|(p, _)| p).collect();
+        let relayed = members
+            .iter()
+            .filter(|m| {
+                let streams = a.streams_of(m);
+                !streams.is_empty()
+                    && streams
+                        .iter()
+                        .all(|s| a.primary_of(*s).is_some_and(|p| p != **m))
+            })
+            .cloned()
+            .collect();
+        (a.uplink_stalled(), a.publishing(), kept, relayed)
+    };
+    // The kept child first.
+    members.sort_by_key(|m| !kept.contains(m));
+    let mut in_flight = {
+        let dialling = Shared::lock(&shared.dialling);
+        dialling
+            .values()
+            .filter(|u| **u > now + DIAL_BACKOFF_MAX)
+            .count()
+    };
     for m in members {
         if m == shared.own || Shared::lock(&shared.out_legs).contains_key(&m) {
             continue;
@@ -4343,7 +4415,22 @@ fn reconcile_legs(shared: &Arc<Shared>) {
             if dialling.get(&m).is_some_and(|until| *until > now) {
                 continue;
             }
+            match redial_gate(stalled, publishing, in_flight, relayed.contains(&m)) {
+                RedialGate::Dial => {}
+                RedialGate::Wait => continue,
+                RedialGate::Defer => {
+                    // Heard through a relay: no reason to push a setup
+                    // through this uplink now; try again after the hold.
+                    dialling.insert(
+                        m.clone(),
+                        now + Duration::from_millis(alm::STALL_PROBE_HOLD_MS),
+                    );
+                    shared.count(crate::observability::AV_LEG_REDIAL_DEFERRED);
+                    continue;
+                }
+            }
             dialling.insert(m.clone(), now + Duration::from_hours(1));
+            in_flight += 1;
         }
         let s = Arc::clone(shared);
         tokio::spawn(async move {
@@ -4688,6 +4775,22 @@ fn is_base_or_audio(codec_id: u8, layer: ChunkLayer) -> bool {
     codec_id == crate::transport::realtime_av::CODEC_OPAQUE || layer == ChunkLayer::BASE
 }
 
+/// Row E3 — latched stall verdict ∧ a leg whose media rides the reliable
+/// Channel (no datagram capability yet, e.g. a fresh leg before the peer's
+/// CAPS) → that leg gets no media until it has datagrams: a Channel media
+/// frame on a queued uplink is retransmitted into the same queue. Never on
+/// an unstalled uplink (the Channel fallback serves a pre-datagram peer).
+fn stalled_channel_legs(shared: &Arc<Shared>, legs: &[String]) -> Vec<String> {
+    if !Shared::lock(&shared.alm).uplink_stalled() {
+        return Vec::new();
+    }
+    let ttl = Shared::lock(&shared.leg_ttl);
+    legs.iter()
+        .filter(|l| !ttl.get(*l).is_some_and(|t| t.uses_datagrams()))
+        .cloned()
+        .collect()
+}
+
 /// C1 and C5 on one fan-out's report: every leg's outcome feeds the egress
 /// meter, and a leg that stays congested is shed to the base layer until it
 /// runs clean (the host's own policy is the cap it is restored to).
@@ -4759,13 +4862,16 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
         if !Shared::lock(&shared.alm).speaks_c3(&o.to) {
             continue;
         }
-        // G8 / row D1 — a periodic offer to a backlogged leg would only queue
-        // behind it and spend its Channel's retry budget; the next one
-        // replaces it. Any other leg keeps the normal cadence.
-        if offer_held(&o.frame, &o.to, &Shared::lock(&shared.backlogged_legs)) {
-            shared.count(crate::observability::ALM_OFFER_HELD_BACKLOG);
-            continue;
-        }
+        // F14a — no offer is held on any leg, backlogged or not: the ~1 s
+        // offer is each leg's fresh Channel message, and leviculum's learned
+        // retry ladder applies only to a message with fresh evidence since
+        // its first send. A held leg went quiet, so the next message on it (a
+        // shed, an admit) ran the cold ladder behind the queue and the link
+        // died (P's kept child, a silent listener, on 9035988aa). Both sides
+        // keep it: P offers its stream on its leg to each member, and every
+        // member offers its own on its leg toward each node, the one it
+        // receives from included. The bulky repeat (the binding re-announce)
+        // is the one held (reannounce_held_legs).
         let refused_by_seam = !is_periodic(&o.frame)
             && shared
                 .test_fail_c3
@@ -4863,14 +4969,6 @@ fn note_publisher_evidence(shared: &Arc<Shared>, publisher: &str) {
             shared.count(crate::observability::AV_PEER_EVIDENCE_NOTED);
         }
     }
-}
-
-/// G8 / row D1 — whether a C3 frame to `to` is held: a periodic OFFER to a
-/// leg whose oldest unproved Channel message is backlogged. Nothing else,
-/// and never a leg with nothing outstanding (the verdict being latched does
-/// not matter here).
-fn offer_held(frame: &[u8], to: &str, backlogged: &std::collections::HashSet<String>) -> bool {
-    is_periodic(frame) && backlogged.contains(to)
 }
 
 /// Retry a C3 frame a congested link refused, until [`C3_RESEND_BUDGET`]
@@ -5024,7 +5122,14 @@ async fn out_leg_reader(
         .is_some_and(|l| l.link_id != link_id);
     if !replaced {
         Shared::lock(&shared.out_legs).remove(&peer);
-        Shared::lock(&shared.alm).on_child_link_down(&peer);
+        let mut a = Shared::lock(&shared.alm);
+        a.on_child_link_down(&peer);
+        // Row T1 — this node's OWN leg toward a member it receives a stream
+        // from is torn → that parent is lost: fail over now, as when its
+        // media leg closes (the two die together on a congested uplink, but
+        // which close lands first is not ours to pick; waiting for the
+        // other one left a listener on a parent that heard nothing).
+        a.on_parent_link_down(&peer);
     }
 }
 
@@ -5277,7 +5382,12 @@ async fn take_binding(shared: &Arc<Shared>, peer: &str, wire: &[u8]) {
 /// value reads as queue delay for seconds. The egress meter takes that for
 /// the uplink, on a schedule, so a measured ceiling never goes stale. A
 /// binding nobody lost can arrive half a second later.
-pub const REANNOUNCE_PART_GAP: Duration = Duration::from_millis(50);
+///
+/// G8 pacing: one part per leg per second, so a re-announce trickles
+/// across its period instead of landing as one burst in front of media,
+/// proofs and offers (~10 parts × 2 bindings per leg at the base MTU were
+/// ~3 s of queue on a capped uplink when sent within 0.5 s).
+pub const REANNOUNCE_PART_GAP: Duration = Duration::from_secs(1);
 
 /// Send a binding's parts on every leg but `except`, ONE PART PER HOLD of the
 /// publisher lock. A binding is about ten Channel messages on a base-MTU link;
@@ -5335,6 +5445,19 @@ async fn send_binding_paced(
 /// Re-send this stream's current binding on every leg (a receiver whose
 /// inbound queue dropped a part gets it again).
 async fn reannounce(shared: &Arc<Shared>) {
+    // G8 pacing — never more than one re-announce in flight: a paced one
+    // can outlast BINDING_REANNOUNCE, and the next round then waits.
+    if shared.reannounce_running.swap(true, Ordering::AcqRel) {
+        shared.count(crate::observability::AV_BINDING_REANNOUNCE_HELD);
+        return;
+    }
+    struct Running<'a>(&'a AtomicBool);
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _running = Running(&shared.reannounce_running);
     let (wire, wire_v2) = {
         let k = Shared::lock(&shared.own_key);
         (Arc::clone(&k.wire), k.wire_v2.clone())
@@ -5583,7 +5706,12 @@ async fn forward(
     if targets.is_empty() {
         return;
     }
-    let exclude: Vec<String> = legs.into_iter().filter(|l| !targets.contains(l)).collect();
+    let mut exclude: Vec<String> = legs
+        .iter()
+        .filter(|l| !targets.contains(*l))
+        .cloned()
+        .collect();
+    exclude.extend(stalled_channel_legs(shared, &legs));
     let wire_len =
         u64::try_from(inner.inner_ciphertext().len() + AV_CHUNK_WIRE_OVERHEAD).unwrap_or(u64::MAX);
     if let Ok(report) = publisher

@@ -1120,6 +1120,9 @@ pub const AV_PEER_EVIDENCE_NOTED: &str = "av_peer_evidence_noted";
 /// G8 — a periodic stream-key binding re-announce skipped on one leg: the
 /// uplink stall verdict held or the leg was backlogged.
 pub const AV_BINDING_REANNOUNCE_HELD: &str = "av_binding_reannounce_held";
+/// G8 serial redial — a leg redial deferred: this node's uplink stall
+/// verdict holds and the member is heard through a relay.
+pub const AV_LEG_REDIAL_DEFERRED: &str = "av_leg_redial_deferred";
 /// 45.2.0 — a call or A/V link refused on a shaped-only node: live A/V rides
 /// unshaped links only (Eric 2026-11-06).
 pub const SHAPED_ONLY_NO_MEDIA: &str = "shaped_only_no_media";
@@ -3006,6 +3009,7 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_LEG_REDIAL_ON_DIRECT_PATH,
     AV_PEER_EVIDENCE_NOTED,
     AV_BINDING_REANNOUNCE_HELD,
+    AV_LEG_REDIAL_DEFERRED,
     SHAPED_ONLY_NO_MEDIA,
     AV_CALL_ENDED_MEDIA_REFUSED,
     ALM_FORWARDED,
