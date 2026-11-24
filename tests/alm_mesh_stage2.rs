@@ -4983,6 +4983,34 @@ async fn a_receiver_whose_own_downlink_is_slow_does_not_move() {
     for (i, g) in groups.iter().enumerate() {
         calls.push(join_loaded(&nodes[i], g, tag, relay_opts(), None).await);
     }
+    // The rank precondition, made to hold before any tree forms: some
+    // publisher ranks another member below R (else R would merely be the
+    // spared lowest-ranked child everywhere). Ranks are a hash of each
+    // stream id, which a join draws from a fresh nonce: when R ranks lowest
+    // under all three streams (1 run in 27), publisher 1 joins again, until
+    // it holds; then it is asserted.
+    let rank_ok = |calls: &[Call]| {
+        (1..=3usize).any(|p| {
+            let st = calls[p].stream();
+            (1..=3usize)
+                .filter(|i| *i != p)
+                .any(|i| rank_of(st, &nodes[i].key.key_id) < rank_of(st, &r.key.key_id))
+        })
+    };
+    let mut rejoins = 0;
+    while !rank_ok(&calls) && rejoins < 20 {
+        let old = calls.remove(1);
+        let _ = old.leave().await;
+        calls.insert(
+            1,
+            join_loaded(&nodes[1], &groups[1], tag, relay_opts(), None).await,
+        );
+        rejoins += 1;
+    }
+    assert!(
+        rank_ok(&calls),
+        "setup: some publisher ranks a member below R ({rejoins} re-joins)"
+    );
     for c in &calls {
         wait_legs(c, 3).await;
     }
