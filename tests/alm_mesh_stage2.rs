@@ -4641,7 +4641,11 @@ async fn a_capped_publishers_children_move_themselves_and_come_back() {
                     pz
                 ));
             }
-            eprintln!("[CBK] lift+{sec}s node {ni}: {}", row.join(" | "));
+            eprintln!(
+                "[CBK] lift+{sec}s node {ni}: inbound dropped queue full {} | {}",
+                av(&n.metrics, "av_inbound_dropped_queue_full"),
+                row.join(" | ")
+            );
         }
     }
 
