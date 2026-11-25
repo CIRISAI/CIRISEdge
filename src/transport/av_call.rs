@@ -5086,10 +5086,14 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
                 None => (false, format!("{out_leg}; no in link")),
             }
         };
+        let leg_link = Shared::lock(&shared.out_legs)
+            .get(&o.to)
+            .map(|l| hex::encode(&l.link_id[..2]));
         tracing::debug!(
             target: "ciris_edge::c3_tx",
             node = %shared.own,
             peer = %o.to,
+            leg_link = ?leg_link,
             kind = crate::transport::realtime_av_runtime::send_diag::kind_of(&o.frame),
             ok,
             via = if via_leg { "own leg" } else { "in-link" },
@@ -5455,6 +5459,15 @@ async fn out_leg_reader(
             return;
         }
         if is_control_frame(&f.bytes) {
+            tracing::debug!(
+                target: "ciris_edge::c3_rx",
+                node = %shared.own,
+                peer = %peer,
+                link = %hex::encode(&link_id[..2]),
+                path = "own leg reader",
+                kind = crate::transport::realtime_av_runtime::send_diag::kind_of(&f.bytes),
+                "C3 link"
+            );
             handle_c3(&shared, &peer, &f.bytes, true).await;
         }
     }
@@ -5547,6 +5560,15 @@ async fn pump(
         let dropped = gap.report(frame.dropped_before);
         // ALM C3 — a control frame takes no hop counter either.
         if is_control_frame(&frame.bytes) {
+            tracing::debug!(
+                target: "ciris_edge::c3_rx",
+                node = %shared.own,
+                peer = %peer,
+                link = %hex::encode(&link_id[..2]),
+                path = "in-link pump",
+                kind = crate::transport::realtime_av_runtime::send_diag::kind_of(&frame.bytes),
+                "C3 link"
+            );
             handle_c3(shared, peer, &frame.bytes, false).await;
             pump_slow(shared, peer, "handle_c3", at);
             continue;
