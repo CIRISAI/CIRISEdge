@@ -4607,6 +4607,7 @@ async fn a_capped_publishers_children_move_themselves_and_come_back() {
     // in that second), per node.
     let mut prev: std::collections::HashMap<([u8; 16], u8), u64> = std::collections::HashMap::new();
     let mut seq_l = seq;
+    eprintln!("[CBK] P stream {:02x}{:02x}", stream.0[0], stream.0[1]);
     for sec in 0..(RETURN_BOUND.as_secs() + 10) {
         seq_l = publish_looking(&mut cp, &listeners, &uplink, cap_on, 1, seq_l, &mut lifted).await;
         for (ni, n) in nodes.iter().enumerate().take(4) {

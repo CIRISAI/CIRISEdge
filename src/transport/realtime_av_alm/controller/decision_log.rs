@@ -60,6 +60,9 @@ pub struct DecisionLog {
     tail_cap: usize,
     counters: BTreeMap<DecisionKind, u64>,
     buf: Vec<u8>,
+    /// MEASURE: a label for the records that follow (the stream), shown in
+    /// the tail only; never hashed.
+    context: Option<String>,
 }
 
 impl Default for DecisionLog {
@@ -79,6 +82,7 @@ impl DecisionLog {
             tail_cap,
             counters: BTreeMap::new(),
             buf: Vec::with_capacity(128),
+            context: None,
         }
     }
 
@@ -128,10 +132,16 @@ impl DecisionLog {
             if self.tail.len() == self.tail_cap {
                 self.tail.pop_front();
             }
+            let ctx = self.context.as_deref().unwrap_or("-");
             self.tail.push_back(format!(
-                "t={at_ms} node={node:?} {kind:?} subj={subject:?} v={value} ({reason})"
+                "t={at_ms} node={node:?} [{ctx}] {kind:?} subj={subject:?} v={value} ({reason})"
             ));
         }
+    }
+
+    /// MEASURE: label the records that follow in the tail (never hashed).
+    pub fn set_context(&mut self, context: Option<String>) {
+        self.context = context;
     }
 
     /// The running hash over every record so far.

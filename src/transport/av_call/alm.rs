@@ -893,7 +893,8 @@ impl AlmState {
     pub(super) fn on_parent_link_down(&mut self, peer: &str) {
         let now = self.now_ms();
         let p = peer.to_owned();
-        for s in self.sels.values_mut() {
+        for (st, s) in &mut self.sels {
+            self.log.set_context(Some(stream_label(*st)));
             s.on_link_down(now, &p, &mut self.log);
         }
     }
@@ -1457,6 +1458,7 @@ impl AlmState {
     ) -> Vec<Outgoing> {
         let now = self.now_ms();
         let stream = f.stream;
+        self.log.set_context(Some(stream_label(stream)));
         self.counts.c3_received += 1;
         self.label(crate::observability::ALM_C3_RECEIVED);
         let mut out = Vec::new();
@@ -1939,6 +1941,7 @@ impl AlmState {
         // every decision (the simultaneous-failover loop).
         let streams: Vec<StreamId> = self.sels.keys().copied().collect();
         for s in streams {
+            self.log.set_context(Some(stream_label(s)));
             let has_children = self
                 .relays
                 .get(&s)
@@ -5064,4 +5067,9 @@ mod tests {
             );
         }
     }
+}
+
+/// MEASURE: a short label for a stream in the decision log's tail.
+fn stream_label(s: StreamId) -> String {
+    format!("{:02x}{:02x}", s.0[0], s.0[1])
 }
