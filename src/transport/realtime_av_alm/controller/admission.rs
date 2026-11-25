@@ -972,6 +972,14 @@ impl<P: PeerRef> Admission<P> {
             }
         }
         self.demand = true;
+        log.record(
+            now_ms,
+            &self.me,
+            DecisionKind::Ceiling,
+            Some(&req.subscriber),
+            (committed + need) as i64,
+            "demand set by refusal",
+        );
         self.refuse(now_ms, req, RefuseReason::Capacity, rng, log)
     }
 
@@ -1064,6 +1072,14 @@ impl<P: PeerRef> Admission<P> {
                 let carried = w.sent_bps * MEASURED_MARGIN;
                 if carried > c {
                     self.ceiling_bps = Some(carried);
+                    log.record(
+                        now_ms,
+                        &self.me,
+                        DecisionKind::Ceiling,
+                        None,
+                        carried as i64,
+                        "carried",
+                    );
                 }
                 // Additive increase (Eric, 2026-11-10): a clean window in
                 // which someone is waiting (a capacity refusal since the

@@ -418,7 +418,7 @@ impl AlmState {
             cfg,
             t0: Instant::now(),
             rng: SplitMix64(seed),
-            log: DecisionLog::new(64),
+            log: DecisionLog::new(6000),
             own_stream,
             own,
             shares: BTreeMap::new(),
