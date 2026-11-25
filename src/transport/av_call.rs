@@ -5063,6 +5063,8 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
         if matches!(sent, Some(LegSend::Gone) | None) {
             out_leg_gone(shared, &o.to);
         }
+        // MEASURE: which link carried a must-arrive frame.
+        let via_leg = matches!(sent, Some(LegSend::Sent));
         let (ok, why) = if let Some(LegSend::Sent) = sent {
             (true, String::new())
         } else {
@@ -5084,6 +5086,15 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
                 None => (false, format!("{out_leg}; no in link")),
             }
         };
+        tracing::debug!(
+            target: "ciris_edge::c3_tx",
+            node = %shared.own,
+            peer = %o.to,
+            kind = crate::transport::realtime_av_runtime::send_diag::kind_of(&o.frame),
+            ok,
+            via = if via_leg { "own leg" } else { "in-link" },
+            "C3 out"
+        );
         if !ok {
             tracing::debug!(
                 target: "ciris_edge::c3_fail",
