@@ -1860,6 +1860,7 @@ impl AlmState {
             let ext = self.external_except(s);
             let a = self.relays.get_mut(&s).expect("present");
             a.set_external_committed(ext);
+            self.log.set_context(Some(stream_label(s)));
             for p in a.on_egress_window(now, &w, &mut self.log) {
                 shed.push((s, p));
             }
@@ -1870,6 +1871,7 @@ impl AlmState {
         if self.uplink_stall {
             own_w.capacity_bps = Some(one + self.cfg.reserve_bps as f64 + ext as f64);
         }
+        self.log.set_context(Some(stream_label(self.own_stream)));
         for p in self.own.on_egress_window(now, &own_w, &mut self.log) {
             shed.push((self.own_stream, p));
         }
