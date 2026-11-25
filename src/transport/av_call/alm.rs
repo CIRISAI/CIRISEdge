@@ -246,6 +246,11 @@ pub(super) struct AlmState {
     me: String,
     cfg: ControllerConfig,
     t0: Instant,
+    /// Test-only: the simulated clock (ms since the call began) a sim World
+    /// sets each step; `None` reads the wall clock. Compiled out of release
+    /// builds, so the production clock path is unchanged.
+    #[cfg(test)]
+    sim_clock_ms: Option<u64>,
     rng: SplitMix64,
     log: DecisionLog,
     own_stream: StreamId,
@@ -417,6 +422,8 @@ impl AlmState {
             egress: EgressMeter::new(cfg.meter_window_ms, cfg.congestion_queue_ms),
             cfg,
             t0: Instant::now(),
+            #[cfg(test)]
+            sim_clock_ms: None,
             rng: SplitMix64(seed),
             log: DecisionLog::new(64),
             own_stream,
@@ -709,7 +716,23 @@ impl AlmState {
     }
 
     /// The call's monotonic clock (ms).
+    /// Unix ms now: the wall clock, or in a sim the simulated clock past
+    /// [`SIM_EPOCH_MS`] (test builds only).
+    // `self` is read only in test builds (the sim clock).
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn wall_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(ms) = self.sim_clock_ms {
+            return SIM_EPOCH_MS + ms;
+        }
+        crate::transport::av_chunk_auth::unix_ms_now()
+    }
+
     pub(super) fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(ms) = self.sim_clock_ms {
+            return ms;
+        }
         u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
@@ -1313,7 +1336,7 @@ impl AlmState {
             *newest = epoch;
             self.labels.push(crate::observability::ALM_EPOCH_RESYNC);
         }
-        let wall = crate::transport::av_chunk_auth::unix_ms_now();
+        let wall = self.wall_ms();
         let offset = wall as i64 - source_ms as i64;
         // RM1: a better floor wins at once; only an on-time sample
         // re-anchors an old one (drift), never a queued one.
@@ -2402,6 +2425,10 @@ impl AlmState {
         self.label(e.token());
     }
 }
+
+/// Test-only: the Unix ms a sim's clock 0 stands for.
+#[cfg(test)]
+const SIM_EPOCH_MS: u64 = 1_700_000_000_000;
 
 /// The decision log's name for a stream: its id's first two bytes, hex.
 fn stream_label(s: StreamId) -> String {
@@ -4799,11 +4826,29 @@ mod tests {
 
         impl World {
             pub(super) fn new() -> Self {
+                Self::with_seed(0)
+            }
+
+            /// A world whose every node's randomness derives from `seed`
+            /// (0 is the seeds every witness used before), on the simulated
+            /// clock.
+            pub(super) fn with_seed(seed: u64) -> Self {
                 let roster: Vec<String> = NAMES.iter().map(|n| (*n).to_owned()).collect();
                 let streams = [s(1), s(2), s(3), s(4)];
                 let mut nodes: Vec<AlmState> = (0..N)
-                    .map(|i| AlmState::new(NAMES[i], streams[i], &roster, true, i as u64 + 1))
+                    .map(|i| {
+                        AlmState::new(
+                            NAMES[i],
+                            streams[i],
+                            &roster,
+                            true,
+                            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i as u64 + 1),
+                        )
+                    })
                     .collect();
+                for n in &mut nodes {
+                    n.sim_clock_ms = Some(0);
+                }
                 for (i, n) in nodes.iter_mut().enumerate() {
                     for (j, peer) in NAMES.iter().enumerate() {
                         if i != j {
@@ -4953,17 +4998,17 @@ mod tests {
             fn step(&mut self) {
                 self.now += STEP_MS;
                 self.steps += 1;
+                // The simulated clock: every node reads `now`, never the
+                // wall clock (host load used to leak into every timing).
                 for n in &mut self.nodes {
-                    n.t0 =
-                        n.t0.checked_sub(Duration::from_millis(STEP_MS))
-                            .expect("the clock is past the shift");
+                    n.sim_clock_ms = Some(self.now);
                 }
                 if self.now >= self.window_start + 1_000 {
                     self.window_start = self.now;
                     self.window_bytes = [0; N];
                 }
                 self.release_held();
-                let at = crate::transport::av_chunk_auth::unix_ms_now();
+                let at = SIM_EPOCH_MS + self.now;
                 for i in 0..N {
                     let seq = self.seq[i];
                     self.seq[i] += 1;
@@ -5013,6 +5058,14 @@ mod tests {
                 self.nodes.iter().map(|n| n.counts.shed).sum()
             }
 
+            /// Every node's decision-log hash and record count.
+            pub(super) fn hashes(&self) -> Vec<(String, u64)> {
+                self.nodes
+                    .iter()
+                    .map(|n| (n.log_hash(), n.log_len()))
+                    .collect()
+            }
+
             pub(super) fn shed_by(&self, i: usize) -> u64 {
                 self.nodes[i].counts.shed
             }
@@ -5049,6 +5102,31 @@ mod tests {
             }
         }
 
+        /// The sim is deterministic: the same seed gives byte-identical
+        /// decision logs (every node's chained hash) from two worlds in one
+        /// process, whatever the host's load, with a cap that sheds and
+        /// lifts. Each world's maps hash with their own random keys, so a
+        /// decision that hung on hash order would differ here. Mutation
+        /// (2ba6adb): the nodes read the wall clock, and host compute time
+        /// leaked into every timing.
+        #[test]
+        fn the_sim_is_deterministic_per_seed() {
+            let run = |seed| {
+                let mut w = World::with_seed(seed);
+                w.run_until(20_000);
+                w.cap[0] = Some(STREAM_BYTES_PER_S * 5 / 2);
+                w.run_until(50_000);
+                w.cap[0] = None;
+                w.run_until(70_000);
+                w.hashes()
+            };
+            for seed in [0u64, 7] {
+                let (h1, h2) = (run(seed), run(seed));
+                eprintln!("[SIMDET] seed {seed}: {h1:?}");
+                assert_eq!(h1, h2, "seed {seed}: two runs differ");
+            }
+        }
+
         /// A real cap sheds, and recovers once lifted: `a`'s uplink carries
         /// two and a half streams from 20 s to 50 s (it owes three). `a`
         /// sheds; within the bound after the lift every member hears `a`'s
@@ -5056,9 +5134,19 @@ mod tests {
         /// stale (60-240 s), nobody asked, and the shed members stayed shed.
         #[test]
         fn n4_a_rate_cap_sheds_and_recovers_within_the_bound() {
+            let (h, tail) = n4_rate_cap_heard(0);
+            assert!(
+                h >= 0.999,
+                "a's stream heard {h} 20 s after the lift\n{tail}"
+            );
+        }
+
+        /// The n4 scenario on `seed`: how much of `a`'s stream its worst
+        /// listener hears from 20 s after the lift, and the logs.
+        fn n4_rate_cap_heard(seed: u64) -> (f64, String) {
             /// Lift to whole again, at most.
             const BOUND_MS: u64 = 20_000;
-            let mut w = World::new();
+            let mut w = World::with_seed(seed);
             w.run_until(20_000);
             assert_eq!(w.shed_by(0), 0, "the premise: no shed before the cap");
             w.cap[0] = Some(STREAM_BYTES_PER_S * 5 / 2);
@@ -5066,12 +5154,25 @@ mod tests {
             assert!(w.shed_by(0) > 0, "a real cap sheds\n{}", w.tail());
             w.cap[0] = None;
             w.run_until(50_000 + BOUND_MS + 20_000);
-            let h = w.worst_heard(0, 50_000 + BOUND_MS, 50_000 + BOUND_MS + 18_000);
-            assert!(
-                h >= 0.999,
-                "a's stream heard {h} from {BOUND_MS} ms after the lift\n{}",
-                w.tail()
-            );
+            (
+                w.worst_heard(0, 50_000 + BOUND_MS, 50_000 + BOUND_MS + 18_000),
+                w.tail(),
+            )
+        }
+
+        /// MEASURE: n4 over 30 seeds (`cargo test ... n4_seed_sweep --
+        /// --ignored --nocapture`): the seeds that fail name themselves.
+        #[test]
+        #[ignore = "a measurement: 30 seeds of the n4 scenario"]
+        fn n4_seed_sweep() {
+            let mut failing = Vec::new();
+            for seed in 0..30u64 {
+                let (h, _) = n4_rate_cap_heard(seed);
+                if h < 0.999 {
+                    failing.push((seed, h));
+                }
+            }
+            eprintln!("[N4SWEEP] failing seeds of 30: {failing:?}");
         }
     }
 }
