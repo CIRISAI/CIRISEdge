@@ -148,6 +148,12 @@ impl DecisionLog {
         self.stream = stream;
     }
 
+    /// The stream the records now concern, as set by [`Self::set_stream`].
+    #[must_use]
+    pub fn stream(&self) -> &str {
+        self.stream.as_deref().unwrap_or("-")
+    }
+
     /// The running hash over every record so far.
     #[must_use]
     pub fn hash(&self) -> [u8; 32] {

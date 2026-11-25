@@ -611,9 +611,48 @@ impl<P: PeerRef> ParentSelector<P> {
         }
     }
 
+    /// MEASURE: this node's view of `p` for the ADMIT/REFUSE fate trace.
+    fn fate_view(&self, now_ms: u64, p: &P) -> String {
+        let c = self.cands.get(p);
+        format!(
+            "link={:?} health={:?} abandoned_ago={:?} backoff_left={:?} primary={:?} standby={:?}",
+            c.map(|c| c.link),
+            c.map(|c| c.health.state()),
+            c.and_then(|c| c.abandoned_at_ms)
+                .map(|t| now_ms.saturating_sub(t)),
+            c.map(|c| c.backoff_until.saturating_sub(now_ms)),
+            self.primary,
+            self.standby,
+        )
+    }
+
     /// The forwarder `from` answered a subscribe.
-    #[allow(clippy::too_many_lines)]
     pub fn on_decision(
+        &mut self,
+        now_ms: u64,
+        from: &P,
+        decision: &AdmitDecision,
+        rng: &mut dyn JitterSource,
+        log: &mut DecisionLog,
+    ) -> Vec<SelectorAction<P>> {
+        let before = self.fate_view(now_ms, from);
+        let out = self.on_decision_inner(now_ms, from, decision, rng, log);
+        tracing::debug!(
+            target: "ciris_edge::admit_fate",
+            stream = log.stream(),
+            me = ?self.me,
+            from = ?from,
+            ?decision,
+            before = %before,
+            after = %self.fate_view(now_ms, from),
+            actions = ?out,
+            "ADMIT/REFUSE taken in"
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn on_decision_inner(
         &mut self,
         now_ms: u64,
         from: &P,

@@ -1634,7 +1634,18 @@ impl AlmState {
                         s.on_decision(now, &peer.to_owned(), &d, &mut self.rng, &mut self.log),
                         s.take_late_moved(),
                     ),
-                    None => (Vec::new(), false),
+                    None => {
+                        // MEASURE: an answer for a stream this node holds no
+                        // selector for.
+                        tracing::debug!(
+                            target: "ciris_edge::admit_fate",
+                            me = %self.me,
+                            from = %peer,
+                            decision = ?d,
+                            "ADMIT/REFUSE taken in: no selector for this stream"
+                        );
+                        (Vec::new(), false)
+                    }
                 };
                 if late {
                     // RM3: switched on the relay's admit; the publisher is
