@@ -5494,6 +5494,21 @@ fn leg_lost(shared: &Arc<Shared>, peer: &str) {
 }
 
 #[allow(clippy::too_many_lines)] // one linear per-frame sequence: part, open, source check, relay, deliver
+/// MEASURE: a pump step that held this link's frames back over 200 ms.
+fn pump_slow(shared: &Arc<Shared>, peer: &str, step: &'static str, since: Instant) {
+    let ms = since.elapsed().as_millis();
+    if ms >= 200 {
+        tracing::debug!(
+            target: "ciris_edge::pump_slow",
+            node = %shared.own,
+            peer = %peer,
+            step,
+            ms,
+            "pump step slow"
+        );
+    }
+}
+
 async fn pump(
     shared: &Arc<Shared>,
     peer: &str,
@@ -5522,6 +5537,7 @@ async fn pump(
         // ALM C3 — a control frame takes no hop counter either.
         if is_control_frame(&frame.bytes) {
             handle_c3(shared, peer, &frame.bytes, false).await;
+            pump_slow(shared, peer, "handle_c3", at);
             continue;
         }
         // ALM C5 — media past its budget is dropped by AGE, oldest first,
@@ -5553,7 +5569,9 @@ async fn pump(
                 continue;
             }
             Part::Complete(wire) => {
+                let t = Instant::now();
                 take_binding(shared, peer, &wire).await;
+                pump_slow(shared, peer, "take_binding", t);
                 continue;
             }
         }
@@ -5636,7 +5654,9 @@ async fn pump(
         };
         let delay = shared.test_relay_delay_ms.load(Ordering::Relaxed);
         if delay == 0 {
+            let t = Instant::now();
             forward(shared, &signed, peer, &job).await;
+            pump_slow(shared, peer, "forward", t);
         } else {
             let (s, i, p) = (Arc::clone(shared), signed.clone(), peer.to_owned());
             tokio::spawn(async move {
@@ -5644,7 +5664,10 @@ async fn pump(
                 forward(&s, &i, &p, &job).await;
             });
         }
-        let Some(dek) = shared.keys.dek(stream, inner.epoch()).await else {
+        let t = Instant::now();
+        let dek = shared.keys.dek(stream, inner.epoch()).await;
+        pump_slow(shared, peer, "keys.dek", t);
+        let Some(dek) = dek else {
             shared.count(crate::observability::AV_CALL_FRAME_NO_KEY);
             continue;
         };
@@ -5666,9 +5689,11 @@ async fn pump(
             },
             at,
         };
+        let t = Instant::now();
         if shared.heard_tx.send(heard).await.is_err() {
             break;
         }
+        pump_slow(shared, peer, "heard_tx.send", t);
     }
 }
 

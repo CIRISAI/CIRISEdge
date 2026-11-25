@@ -4607,7 +4607,8 @@ async fn a_capped_publishers_children_move_themselves_and_come_back() {
     // MEASURE: every A/V link's Channel state, each second after the lift
     // (srtt, learned srtt, min rtt, window, tx ring; busy / pacing refusals
     // in that second), per node.
-    let mut prev: std::collections::HashMap<([u8; 16], u8), u64> = std::collections::HashMap::new();
+    let mut prev: std::collections::HashMap<(usize, [u8; 16], u8), u64> =
+        std::collections::HashMap::new();
     let mut seq_l = seq;
     for sec in 0..(RETURN_BOUND.as_secs() + 10) {
         seq_l = publish_looking(&mut cp, &listeners, &uplink, cap_on, 1, seq_l, &mut lifted).await;
@@ -4617,12 +4618,14 @@ async fn a_capped_publishers_children_move_themselves_and_come_back() {
                 let Some(st) = n.transport.av_link_stats(&l.link) else {
                     continue;
                 };
-                let b = st
-                    .busy_rejections
-                    .saturating_sub(prev.insert((l.link, 0), st.busy_rejections).unwrap_or(0));
-                let pz = st
-                    .pacing_rejections
-                    .saturating_sub(prev.insert((l.link, 1), st.pacing_rejections).unwrap_or(0));
+                let b = st.busy_rejections.saturating_sub(
+                    prev.insert((ni, l.link, 0), st.busy_rejections)
+                        .unwrap_or(0),
+                );
+                let pz = st.pacing_rejections.saturating_sub(
+                    prev.insert((ni, l.link, 1), st.pacing_rejections)
+                        .unwrap_or(0),
+                );
                 row.push(format!(
                     "{}{}[{}] srtt={:.0} lsrtt={:.0} min={} w={}/{} ring={} busy+{} pace+{}",
                     if l.dialled { "->" } else { "<-" },
