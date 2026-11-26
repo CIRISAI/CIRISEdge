@@ -1472,7 +1472,9 @@ impl AlmState {
     /// C1, receiver side: a verified chunk of `stream` from `from`.
     /// `source_ms` is the publisher's signed timestamp; latency is measured
     /// above the fastest delivery seen for the stream, so clock offset
-    /// between the hosts cancels.
+    /// between the hosts cancels. Returns that latency (ms above the RM1
+    /// floor; `None` for this node's own stream): 45.3 row AGE drops a chunk
+    /// whose latency is past [`super::MEDIA_STALE_BUDGET`].
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_wrap,
@@ -1488,9 +1490,9 @@ impl AlmState {
         source_ms: u64,
         base_or_audio: bool,
         hop_lost: u64,
-    ) {
+    ) -> Option<i64> {
         if self.is_own(stream) {
-            return;
+            return None;
         }
         let now = self.now_ms();
         let newest = self.epochs.entry(stream).or_insert(epoch);
@@ -1502,18 +1504,20 @@ impl AlmState {
         let offset = wall as i64 - source_ms as i64;
         // RM1: a better floor wins at once; only an on-time sample
         // re-anchors an old one (drift), never a queued one.
-        let latency = self
+        let latency_ms = self
             .min_offset
             .entry(stream)
             .or_insert_with(|| LatencyFloor::new(offset, now))
-            .sample(offset, now) as f64;
+            .sample(offset, now);
+        #[allow(clippy::cast_precision_loss)]
+        let latency = latency_ms as f64;
         // RM2: per path, so the publisher's own delivery is read alone.
         self.readings
             .entry((stream, from.to_owned()))
             .or_default()
             .push(now, latency);
         let Some(sel) = self.sels.get_mut(&stream) else {
-            return;
+            return Some(latency_ms);
         };
         let role = sel
             .subscriptions()
@@ -1541,6 +1545,7 @@ impl AlmState {
                 .or_default()
                 .add(bytes, base_or_audio);
         }
+        Some(latency_ms)
     }
 
     /// What every admission on this uplink but `stream`'s commits (bits/s):

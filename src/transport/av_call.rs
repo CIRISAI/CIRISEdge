@@ -134,6 +134,20 @@ pub use alm::{AlmCounts, AlmParents, RelayedTo, CANONICAL_AV_FALLBACK};
 /// (oldest first) before it is opened: twice [`REORDER_WINDOW_MAX`], past
 /// which the reorder window would skip it anyway.
 pub const MEDIA_STALE_BUDGET: Duration = Duration::from_millis(800);
+/// 45.3 row AGE — whether a media chunk whose latency reads `latency_ms`
+/// above its stream's RM1 floor is stale: past [`MEDIA_STALE_BUDGET`]. The
+/// floor is the least `wall − source_ts` this receiver has seen for the
+/// stream and only ever falls on a better sample (RM1), so a ±5 min skew
+/// between the hosts (CC 2.6.7) is in the floor, not the latency. A stream
+/// that is ALREADY late when this receiver first hears it reads its late
+/// offset as the floor until one faster chunk arrives: such media passes
+/// (it is not known stale) until then. Each receiver keeps its own floor: a
+/// relay's never travels.
+fn is_stale_end_to_end(latency_ms: Option<i64>) -> bool {
+    let budget = i64::try_from(MEDIA_STALE_BUDGET.as_millis()).unwrap_or(i64::MAX);
+    latency_ms.is_some_and(|l| l > budget)
+}
+
 /// ALM C5 — consecutive congested sends before a leg is shed to the base
 /// layer.
 const LEG_SHED_AFTER: u32 = 3;
@@ -5787,7 +5801,7 @@ async fn pump(
         // C1, receiver side: this path delivered this chunk.
         let base_or_audio = is_base_or_audio(signed.codec_id(), signed.layer());
         shared.note_first_frame();
-        Shared::lock(&shared.alm).on_chunk(
+        let latency_ms = Shared::lock(&shared.alm).on_chunk(
             stream,
             peer,
             signed.epoch().0,
@@ -5797,6 +5811,17 @@ async fn pump(
             base_or_audio,
             hop_lost,
         );
+        // 45.3 row AGE — media judged END TO END: past the stream's RM1
+        // floor (its fastest delivery seen, so clock skew between the hosts
+        // cancels) by more than the budget, it is stale whatever path or
+        // queue made it so. Dropped and counted like a per-hop stale chunk,
+        // never delivered and never relayed on. The per-hop queue test above
+        // stands beside it.
+        if is_stale_end_to_end(latency_ms) {
+            Shared::lock(&shared.alm).counts.stale_dropped += 1;
+            shared.count(crate::observability::AV_FRAME_STALE_DROPPED);
+            continue;
+        }
         // Forward as an admitted media parent (ALM), and first-hand copies to
         // pre-C3 members when this node relays (the legacy relay). The
         // signature travels with the chunk.
