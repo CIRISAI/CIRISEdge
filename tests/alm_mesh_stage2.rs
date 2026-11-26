@@ -521,10 +521,81 @@ struct NetemUplink {
     sent_packets: AtomicU64,
     sent_bytes: AtomicU64,
     backlog_bytes: AtomicU64,
+    /// The packet limit (default [`NETEM_LIMIT_PACKETS`]).
+    limit: AtomicU64,
+    /// What the node handed the shaper since the last
+    /// [`NetemUplink::take_classes`], by [`rns_class`] and link.
+    classes: std::sync::Mutex<ClassMap>,
 }
 
-/// netem's `limit`: the packets its queue holds.
+/// What a node handed its shaper, by [`rns_class`] and link.
+type ClassMap = std::collections::HashMap<(&'static str, Option<[u8; 16]>), ClassCount>;
+
+/// One class's share of what a node handed its shaper.
+#[derive(Debug, Clone, Copy, Default)]
+struct ClassCount {
+    packets: u64,
+    bytes: u64,
+    dropped: u64,
+}
+
+/// netem's `limit`: the packets its queue holds (the server's 1000).
 const NETEM_LIMIT_PACKETS: usize = 1000;
+
+/// The class of one HDLC-framed RNS packet (IFAC off, as in the harness), and
+/// the link it rides when its destination is a link: packet type, then
+/// context (leviculum `packet.rs`; `0xF0` is +ciris Datagram, the media lane).
+fn rns_class(frame: &[u8]) -> (&'static str, Option<[u8; 16]>) {
+    let mut b = Vec::with_capacity(48);
+    let mut esc = false;
+    for &x in frame {
+        if b.len() >= 48 {
+            break;
+        }
+        match (esc, x) {
+            (_, 0x7E) => {}
+            (false, 0x7D) => esc = true,
+            (true, _) => {
+                b.push(x ^ 0x20);
+                esc = false;
+            }
+            (false, _) => b.push(x),
+        }
+    }
+    let Some(&flags) = b.first() else {
+        return ("empty", None);
+    };
+    if flags & 0x80 != 0 {
+        return ("ifac", None);
+    }
+    let header_2 = flags & 0x40 != 0;
+    let dest_at = if header_2 { 18 } else { 2 };
+    let ctx = b.get(dest_at + 16).copied();
+    let link = if (flags >> 2) & 0x03 == 0x03 {
+        b.get(dest_at..dest_at + 16)
+            .and_then(|d| <[u8; 16]>::try_from(d).ok())
+    } else {
+        None
+    };
+    let class = match (flags & 0x03, ctx) {
+        (0x01, _) => "announce",
+        (0x02, _) => "link_request",
+        (0x03, Some(0xFF)) => "lrproof",
+        (0x03, _) => "proof",
+        (_, Some(0xF0)) => "media_datagram",
+        (_, Some(0x0E)) => "channel",
+        (_, Some(0xFA)) => "keepalive",
+        (_, Some(0x01..=0x07)) => "resource",
+        (_, Some(0x09)) => "request",
+        (_, Some(0x0A)) => "response",
+        (_, Some(0xFB)) => "link_identify",
+        (_, Some(0xFC)) => "link_close",
+        (_, Some(0xFE)) => "lrrtt",
+        (_, Some(0x00)) => "data",
+        _ => "data_other",
+    };
+    (class, link)
+}
 /// What netem's rate counts on top of an RNS packet: IPv4 (20) + UDP (8).
 const NETEM_OVERHEAD_BYTES: u64 = 28;
 
@@ -552,6 +623,8 @@ impl NetemUplink {
             sent_packets: AtomicU64::new(0),
             sent_bytes: AtomicU64::new(0),
             backlog_bytes: AtomicU64::new(0),
+            limit: AtomicU64::new(NETEM_LIMIT_PACKETS as u64),
+            classes: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         let d = Arc::clone(&u);
         tokio::spawn(async move { d.drain().await });
@@ -574,9 +647,19 @@ impl NetemUplink {
     /// capped queue is full.
     fn push(&self, conn: u64, pkt: Vec<u8>) {
         let capped = self.bytes_per_s.load(Ordering::SeqCst) > 0;
+        let key = rns_class(&pkt);
+        let limit = usize::try_from(self.limit.load(Ordering::SeqCst)).unwrap_or(usize::MAX);
         {
             let mut q = self.q.lock().expect("q");
-            if capped && q.len() >= NETEM_LIMIT_PACKETS {
+            let full = capped && q.len() >= limit;
+            {
+                let mut c = self.classes.lock().expect("classes");
+                let e = c.entry(key).or_default();
+                e.packets += 1;
+                e.bytes += pkt.len() as u64;
+                e.dropped += u64::from(full);
+            }
+            if full {
                 self.dropped.fetch_add(1, Ordering::SeqCst);
                 return;
             }
@@ -618,6 +701,16 @@ impl NetemUplink {
                 let _ = tx.send(pkt);
             }
         }
+    }
+
+    /// What the node handed the shaper since the last call, by class and link.
+    fn take_classes(&self) -> ClassMap {
+        std::mem::take(&mut *self.classes.lock().expect("classes"))
+    }
+
+    /// Hold at most `packets` (netem's `limit`).
+    fn set_limit(&self, packets: u64) {
+        self.limit.store(packets, Ordering::SeqCst);
     }
 
     /// The counters now (cumulative, and the backlog).
@@ -6104,12 +6197,28 @@ async fn late_joiners_in_a_room_where_nobody_relays_hear_everyone() {
 
 // ─── 45.3: the whole-uplink cap, as the server matrix applies it ─────────
 
+/// One second of [`whole_uplink_cap`]'s samples.
+struct UplinkSecond {
+    s: u64,
+    shaper: NetemSecond,
+    /// Per node: (exhausted, timeout, stale) closes, cumulative.
+    torn: Vec<Vec<u64>>,
+    /// What m0 handed its shaper this second, by class and link.
+    classes: ClassMap,
+    /// m0's `av_send_congested` and `alm_c3_send_failed`, cumulative.
+    congested: u64,
+    c3_failed: u64,
+}
+
 /// What one [`whole_uplink_cap`] run measured.
 struct UplinkCapRun {
     /// Per listener: the fraction of m0's frames heard, over the cap.
     capped: Vec<f64>,
     /// Per listener: over the cap's first 10 s.
     first_10s: Vec<f64>,
+    /// Per listener: the fraction of m0's frames heard within 800 ms of
+    /// being published, over the cap after a 10 s settle.
+    capped_fresh: Vec<f64>,
     /// Per listener: after the lift (from 2 s after it).
     lifted: Vec<f64>,
     /// Per listener: the longest gap between m0's frames under the cap.
@@ -6191,6 +6300,17 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
     let frame = calls[0].chunk_plaintext_budget().unwrap_or(240).min(600);
     let copy_kbit = (frame as u64 + 170 + NETEM_OVERHEAD_BYTES) * 8 * 30 / 1000;
     let cap_kbit = copy_kbit * SERVER_CAP_KBIT / SERVER_COPY_KBIT;
+    // The FIFO's limit scaled by the same ratio as the rate: a full queue is
+    // the same SECONDS as the server's 1000 packets at 300 kbit/s (control,
+    // proof and keepalive packets keep their size here, so 1000 packets at
+    // the scaled rate were ~1.7x the server's seconds).
+    let limit = NETEM_LIMIT_PACKETS as u64 * cap_kbit / SERVER_CAP_KBIT;
+    uplink.set_limit(limit);
+    // m0's own host reads its frames, as a real host does.
+    let m0_drain = {
+        let mut rx = calls[0].frames().expect("m0's frames");
+        tokio::spawn(async move { while rx.recv().await.is_some() {} })
+    };
     // Every listener's arrivals of m0's frames: (seq, when).
     let arrivals: Vec<Arc<std::sync::Mutex<Vec<(u64, tokio::time::Instant)>>>> =
         (1..n).map(|_| Arc::default()).collect();
@@ -6214,12 +6334,15 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
     // The publishers: every member, 30 Hz; m0's send instants by seq. Every
     // 250 ms the listeners' parents for m0's stream are read.
     let sent_at: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>> = Arc::default();
+    // m0's own view each second: (t, legs, direct children, relayed-to, tier).
+    let m0_view: Arc<std::sync::Mutex<Vec<(u64, usize, usize, usize, String)>>> = Arc::default();
     let parents_log: Arc<std::sync::Mutex<Vec<(Duration, usize, Option<String>)>>> = Arc::default();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let t0 = tokio::time::Instant::now();
     let publisher = {
         let sent_at = Arc::clone(&sent_at);
         let parents_log = Arc::clone(&parents_log);
+        let m0_view = Arc::clone(&m0_view);
         let stop = Arc::clone(&stop);
         let names: Vec<String> = nodes.iter().map(|x| x.key.key_id.clone()).collect();
         tokio::spawn(async move {
@@ -6238,6 +6361,16 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
                             .push(tokio::time::Instant::now());
                     }
                     let _ = c.publish(Frame::opaque(b)).await;
+                }
+                if seq.is_multiple_of(30) {
+                    let c = &calls[0];
+                    m0_view.lock().expect("view").push((
+                        t0.elapsed().as_secs(),
+                        c.legs().len(),
+                        c.alm_own_children().len(),
+                        c.relayed_to().len(),
+                        format!("{:?}", c.service_tier()),
+                    ));
                 }
                 if seq.is_multiple_of(8) {
                     for (k, c) in calls.iter().enumerate().skip(1) {
@@ -6264,8 +6397,12 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
         let up = Arc::clone(&uplink);
         let ms: Vec<EdgeMetrics> = nodes.iter().map(|x| x.metrics.clone()).collect();
         let stop = Arc::clone(&stop);
+        let t = Arc::clone(&nodes[0].transport);
+        let names: Vec<String> = nodes.iter().map(|x| x.key.key_id.clone()).collect();
         tokio::spawn(async move {
-            let mut rows: Vec<(u64, NetemSecond, Vec<Vec<u64>>)> = Vec::new();
+            let mut rows: Vec<UplinkSecond> = Vec::new();
+            let mut labels: std::collections::HashMap<[u8; 16], String> =
+                std::collections::HashMap::new();
             let mut s = 0u64;
             while !stop.load(Ordering::SeqCst) {
                 tokio::time::sleep_until(t0 + Duration::from_secs(s + 1)).await;
@@ -6274,9 +6411,35 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
                     .iter()
                     .map(|m| reasons.iter().map(|r| closed_by(m, r)).collect())
                     .collect();
-                rows.push((s, up.read(), torn));
+                // m0's links by plane, the A/V ones it dialled by member.
+                let role = |k: &str| {
+                    names
+                        .iter()
+                        .position(|x| x == k)
+                        .map_or_else(|| k.to_owned(), |i| format!("m{i}"))
+                };
+                for (link, plane, dialled) in t.link_planes_for_test().await {
+                    labels.entry(link).or_insert_with(|| {
+                        format!("{}{}", plane.as_str(), if dialled { ">" } else { "<" })
+                    });
+                }
+                for d in t.av_links_for_test() {
+                    if d.dialled {
+                        labels.insert(d.link, format!("av>{}", role(&d.peer)));
+                    }
+                }
+                let plane = ms[0].av_plane();
+                let get = |k: &str| plane.get(k).copied().unwrap_or(0);
+                rows.push(UplinkSecond {
+                    s,
+                    shaper: up.read(),
+                    torn,
+                    classes: up.take_classes(),
+                    congested: get("av_send_congested"),
+                    c3_failed: get("alm_c3_send_failed"),
+                });
             }
-            rows
+            (rows, labels)
         })
     };
     tokio::time::sleep(BASELINE).await;
@@ -6300,7 +6463,8 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
     tokio::time::sleep(AFTER_LIFT).await;
     stop.store(true, Ordering::SeqCst);
     let calls = publisher.await.expect("publisher");
-    let rows = sampler.await.expect("sampler");
+    let (rows, labels) = sampler.await.expect("sampler");
+    m0_drain.abort();
     tokio::time::sleep(Duration::from_secs(2)).await;
     for r in &recorders {
         r.abort();
@@ -6329,6 +6493,7 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
     };
     let mut capped = Vec::new();
     let mut first_10s = Vec::new();
+    let mut capped_fresh = Vec::new();
     let mut lifted = Vec::new();
     let mut longest_gap = Vec::new();
     let mut table = String::from("[W] heard fraction of m0's frames by send second (cap on at ");
@@ -6343,6 +6508,17 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
         let got: std::collections::BTreeSet<u64> = a.iter().map(|(s, _)| *s).collect();
         capped.push(frac(&got, cap_on, cap_off));
         first_10s.push(frac(&got, cap_on, cap_on + Duration::from_secs(10)));
+        {
+            let mut fresh: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+            for (seq, t) in &a {
+                if let Some(at) = usize::try_from(*seq).ok().and_then(|i| sent.get(i)) {
+                    if t.saturating_duration_since(*at) <= MEDIA_FRESH {
+                        fresh.insert(*seq);
+                    }
+                }
+            }
+            capped_fresh.push(frac(&fresh, cap_on + Duration::from_secs(10), cap_off));
+        }
         lifted.push(frac(
             &got,
             cap_off + Duration::from_secs(2),
@@ -6439,7 +6615,10 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
     eprint!("{table}");
     let mut prev = NetemSecond::default();
     let mut prev_torn: Vec<Vec<u64>> = Vec::new();
-    for (s, c, torn) in &rows {
+    for UplinkSecond {
+        s, shaper: c, torn, ..
+    } in &rows
+    {
         let torn_delta: Vec<Vec<u64>> = torn
             .iter()
             .enumerate()
@@ -6473,6 +6652,87 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
         prev = *c;
         prev_torn.clone_from(torn);
     }
+    // What m0 handed its shaper each second, by class (bytes/s, packets/s,
+    // dropped), media split per link; and m0's own view on the same axis.
+    let view = m0_view.lock().expect("view").clone();
+    let mut prev_cong = 0u64;
+    let mut prev_fail = 0u64;
+    for r in &rows {
+        let mut by_class: std::collections::BTreeMap<&str, ClassCount> =
+            std::collections::BTreeMap::new();
+        let mut media: Vec<(String, ClassCount)> = Vec::new();
+        let mut by_plane: std::collections::BTreeMap<String, ClassCount> =
+            std::collections::BTreeMap::new();
+        for ((class, link), n) in &r.classes {
+            let e = by_class.entry(class).or_default();
+            e.packets += n.packets;
+            e.bytes += n.bytes;
+            e.dropped += n.dropped;
+            let label = link.map_or_else(
+                || "-".to_owned(),
+                |l| {
+                    labels
+                        .get(&l)
+                        .cloned()
+                        .unwrap_or_else(|| format!("?{}", hex::encode(&l[..3])))
+                },
+            );
+            let p = by_plane
+                .entry(format!(
+                    "{class}@{}",
+                    label
+                        .split('>')
+                        .next()
+                        .unwrap_or(&label)
+                        .split('<')
+                        .next()
+                        .unwrap_or(&label)
+                ))
+                .or_default();
+            p.packets += n.packets;
+            p.bytes += n.bytes;
+            if *class == "media_datagram" {
+                media.push((label, *n));
+            }
+        }
+        media.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut line = format!("[W] class s={:3}", r.s);
+        let mut total = ClassCount::default();
+        for (class, n) in &by_class {
+            total.packets += n.packets;
+            total.bytes += n.bytes;
+            total.dropped += n.dropped;
+            let _ = write!(line, " {class} {}B/{}p/{}d", n.bytes, n.packets, n.dropped);
+        }
+        let _ = write!(
+            line,
+            " | total {}B {}p {}d | media",
+            total.bytes, total.packets, total.dropped
+        );
+        for (l, n) in &media {
+            let _ = write!(line, " {l}:{}p", n.packets);
+        }
+        let _ = write!(line, " | by plane");
+        for (k, n) in &by_plane {
+            let _ = write!(line, " {k}:{}B", n.bytes);
+        }
+        if let Some(v) = view.iter().find(|v| v.0 == r.s) {
+            let _ = write!(
+                line,
+                " | m0 legs {} children {} relayed_to {} tier {}",
+                v.1, v.2, v.3, v.4
+            );
+        }
+        let _ = write!(
+            line,
+            " | congested {} c3_failed {}",
+            r.congested - prev_cong,
+            r.c3_failed - prev_fail
+        );
+        prev_cong = r.congested;
+        prev_fail = r.c3_failed;
+        eprintln!("{line}");
+    }
     for (t, k, p) in parents_log.lock().expect("parents").iter() {
         eprintln!(
             "[W] parent {t:?} m{k} -> {}",
@@ -6498,12 +6758,13 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
         delta(&plane_cap, &plane_end)
     );
     eprintln!(
-        "[W] capped {capped:.3?}; first 10 s {first_10s:.3?}; lifted {lifted:.3?}; longest gap {longest_gap:?}; torn under the cap {torn_under_cap}"
+        "[W] capped {capped:.3?}; within 800 ms after a 10 s settle {capped_fresh:.3?}; first 10 s {first_10s:.3?}; lifted {lifted:.3?}; longest gap {longest_gap:?}; torn under the cap {torn_under_cap}"
     );
     drop(calls);
     UplinkCapRun {
         capped,
         first_10s,
+        capped_fresh,
         lifted,
         longest_gap,
         torn_under_cap,
@@ -6511,13 +6772,25 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
     }
 }
 
-/// The server matrix's bars for a capped cell.
+/// 45.3 — how late a frame may land and still count as heard in time (the
+/// receiver's media budget, `av_call::MEDIA_STALE_BUDGET`).
+const MEDIA_FRESH: Duration = Duration::from_millis(800);
+
+/// The server matrix's bars for a capped cell, plus 45.3's latency bar.
 fn uplink_cap_bars(r: &UplinkCapRun) -> Vec<String> {
     let mut failed = Vec::new();
     for (k, f) in r.capped.iter().enumerate() {
         if *f < 0.9 {
             failed.push(format!(
                 "m{} heard {f:.3} of m0 over the cap (bar 0.9)",
+                k + 1
+            ));
+        }
+    }
+    for (k, f) in r.capped_fresh.iter().enumerate() {
+        if *f < 0.9 {
+            failed.push(format!(
+                "m{} heard {f:.3} of m0 within {MEDIA_FRESH:?} over the cap after a 10 s settle (bar 0.9)",
                 k + 1
             ));
         }
