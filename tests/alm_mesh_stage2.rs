@@ -6521,7 +6521,7 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
                             "{:?} drain {:?} budget {:?}",
                             c.service_tier(),
                             c.uplink_drain(),
-                            c.media_budget_bps().map(|b| b.round())
+                            c.media_budget_bps().map(f64::round)
                         ),
                     ));
                 }
