@@ -12,11 +12,15 @@
 //! oldest unproved Channel message's age from its send, past the RTT floor,
 //! least over every leg). Rate control is delay-based AIMD:
 //! - over [`MD_ABOVE_MS`]: `R ← R × MD_FACTOR`, at most once per
-//!   [`MD_EVERY_MS`] (the reading lags the queue by its own depth: a
-//!   decrease every tick would collapse `R` while the queue already drains);
+//!   `max(MD_EVERY_MS, backlog)`: a cut shows in the reading only once the
+//!   queue ahead of it has drained, so a second cut sooner than that cuts
+//!   for the same queue twice (the bench: cutting every 500 ms swung the
+//!   FIFO 0 → 3.4 s → 0 every ~12 s);
 //! - under [`AI_BELOW_MS`]: `R ← R + max(AI_FLOOR_BPS, R / AI_DIVISOR)` per
-//!   reading (about a doubling every 2.5 s, so a lifted cap is found in
-//!   seconds, not minutes);
+//!   reading, about 13 % a second: slow, because the reading lags the queue
+//!   by a second or more and a fast climb overshoots before it shows; and
+//!   once the backlog has read clear for [`FAST_AFTER_MS`], `R / 8` per
+//!   reading (a doubling in ~1.5 s), so a lifted cap is found in seconds;
 //! - between: hold.
 //!
 //! No budget is in force until the first reading over [`MD_ABOVE_MS`]
@@ -47,9 +51,13 @@ pub const MD_FACTOR: f64 = 0.7;
 /// At most one decrease this often (ms).
 pub const MD_EVERY_MS: u64 = 500;
 /// The additive increase per reading: the larger of this...
-pub const AI_FLOOR_BPS: f64 = 16_000.0;
+pub const AI_FLOOR_BPS: f64 = 8_000.0;
 /// ...and `R` over this.
-pub const AI_DIVISOR: f64 = 8.0;
+pub const AI_DIVISOR: f64 = 32.0;
+/// Clear this long, the increase is `R / FAST_DIVISOR` a reading.
+pub const FAST_AFTER_MS: u64 = 5_000;
+/// The fast increase's divisor.
+pub const FAST_DIVISOR: f64 = 8.0;
 /// `R` never goes under this: control and one 60 ms audio copy.
 pub const MIN_BPS: f64 = 64_000.0;
 /// The bucket's depth, as time at `R`.
@@ -127,7 +135,7 @@ impl BudgetCore {
             self.clear_since = None;
             let due = self
                 .last_md_ms
-                .is_none_or(|t| now_ms.saturating_sub(t) >= MD_EVERY_MS);
+                .is_none_or(|t| now_ms.saturating_sub(t) >= MD_EVERY_MS.max(b));
             if due {
                 let from = self.rate.unwrap_or_else(|| self.used_bps.max(MIN_BPS));
                 self.rate = Some((from * MD_FACTOR).max(MIN_BPS));
@@ -144,6 +152,8 @@ impl BudgetCore {
                 {
                     self.rate = None;
                     self.tokens = 0.0;
+                } else if now_ms.saturating_sub(since) >= FAST_AFTER_MS {
+                    self.rate = Some(r + r / FAST_DIVISOR);
                 } else {
                     self.rate = Some(r + (r / AI_DIVISOR).max(AI_FLOOR_BPS));
                 }
@@ -295,12 +305,16 @@ mod tests {
         b.observe(1_100, Some(1_000));
         let r0 = b.rate_bps().unwrap();
         assert!(r0 > 500_000.0, "{r0}");
-        b.observe(1_350, Some(1_000));
-        assert_eq!(b.rate_bps(), Some(r0), "one decrease per 500 ms");
         b.observe(1_600, Some(1_000));
+        assert_eq!(
+            b.rate_bps(),
+            Some(r0),
+            "one decrease per queue's depth (1 s)"
+        );
+        b.observe(2_100, Some(1_000));
         assert!(b.rate_bps().unwrap() < r0);
-        for t in (1_850..20_000).step_by(250) {
-            b.observe(t, Some(9_000));
+        for t in (2_350..20_000).step_by(250) {
+            b.observe(t, Some(1_000));
         }
         assert_eq!(b.rate_bps(), Some(MIN_BPS));
         b.observe(20_000, Some(200));
@@ -315,7 +329,7 @@ mod tests {
         }
         assert!(b.rate_bps().is_some(), "climbed, not lifted");
         assert!(
-            t - 20_250 <= 6_000,
+            t - 20_250 <= 10_000,
             "found 600 kbit/s again in {} ms",
             t - 20_250
         );
