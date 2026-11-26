@@ -345,6 +345,8 @@ pub(super) struct AlmState {
     uplink_stall_seen_ms: Option<u64>,
     /// 45.3 row DR — [`UplinkDrain`].
     drain: UplinkDrain,
+    /// Test seam: row DR off (the backlog is still read).
+    drain_off_for_test: bool,
     /// G8 — frames made between ticks (the shed on a stall's rise), sent
     /// with the next tick's.
     pending_out: Vec<Outgoing>,
@@ -586,6 +588,7 @@ impl AlmState {
             uplink_stall: false,
             uplink_stall_seen_ms: None,
             drain: UplinkDrain::default(),
+            drain_off_for_test: false,
             pending_out: Vec::new(),
             offered_at: BTreeMap::new(),
             own_published_ms: BTreeMap::new(),
@@ -610,11 +613,21 @@ impl AlmState {
     /// 45.3 row DR — fold this tick's uplink backlog reading ([`UplinkDrain`]).
     pub(super) fn observe_uplink_backlog(&mut self, backlog_ms: Option<u64>) -> Option<bool> {
         let now = self.now_ms();
+        if self.drain_off_for_test {
+            self.drain = UplinkDrain::default();
+            self.drain.backlog_ms = backlog_ms;
+            return None;
+        }
         let changed = self.drain.observe(now, backlog_ms);
         if changed == Some(true) {
             self.label(crate::observability::ALM_DRAIN_ENTERED);
         }
         changed
+    }
+
+    /// Test seam: turn row DR off (`true`) or back on.
+    pub(super) fn set_drain_off_for_test(&mut self, off: bool) {
+        self.drain_off_for_test = off;
     }
 
     /// 45.3 row DR — whether this node withholds media now.

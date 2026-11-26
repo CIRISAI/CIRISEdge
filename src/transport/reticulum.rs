@@ -2881,6 +2881,11 @@ pub struct ReticulumTransport {
     /// live calls, once one exists. It owns the A/V arrivals; `None` inside
     /// means another consumer took them first.
     av_call_router: std::sync::OnceLock<Option<Arc<crate::transport::av_call::CallRouter>>>,
+    /// 45.3 row DR — how many calls on this node are draining a backlogged
+    /// uplink now ([`Self::note_call_drain`]), and the wake for bulk sends
+    /// waiting on them ([`Self::yield_to_call_drain`]).
+    call_drains: std::sync::atomic::AtomicU64,
+    call_drain_clear: tokio::sync::Notify,
     /// CC 5.3.3.5 E1 test seam — the next identity dial identifies its link
     /// only after its first sealed frames have gone out. `false` in production.
     test_identify_last: Arc<std::sync::atomic::AtomicBool>,
@@ -4399,6 +4404,8 @@ impl ReticulumTransport {
             homed: Arc::new(std::sync::Mutex::new(HashMap::new())),
             homed_events: tokio::sync::broadcast::channel(16).0,
             av_call_router: std::sync::OnceLock::new(),
+            call_drains: std::sync::atomic::AtomicU64::new(0),
+            call_drain_clear: tokio::sync::Notify::new(),
             test_identify_last: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deferred_handshake_part: Arc::new(std::sync::Mutex::new(HashMap::new())),
             test_binding_key_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -8727,6 +8734,52 @@ impl ReticulumTransport {
         Some(token)
     }
 
+    /// 45.3 row DR — a call on this node began (`true`) or ended (`false`)
+    /// draining a backlogged uplink.
+    pub fn note_call_drain(&self, on: bool) {
+        if on {
+            self.call_drains
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            let left = self
+                .call_drains
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |v| Some(v.saturating_sub(1)),
+                )
+                .map_or(0, |v| v.saturating_sub(1));
+            if left == 0 {
+                self.call_drain_clear.notify_waiters();
+            }
+        }
+    }
+
+    /// 45.3 row DR — an identity-plane send (an envelope: replication rounds
+    /// and replies, chat, anything not call control or call media) waits
+    /// while a call drains this node's backlogged uplink, so the bulk does
+    /// not take the room the withheld video freed. Deferred, never dropped:
+    /// at most [`CALL_DRAIN_BULK_YIELD_MAX`], under a replication round's
+    /// 10 s timeout, so a peer waiting on an answer is late, not timed out.
+    pub(crate) async fn yield_to_call_drain(&self) {
+        if self.call_drains.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return;
+        }
+        if let Some(m) = self.metrics.get() {
+            m.inc_av_plane(crate::observability::AV_BULK_DEFERRED_DRAIN);
+        }
+        let deadline = tokio::time::Instant::now() + CALL_DRAIN_BULK_YIELD_MAX;
+        while self.call_drains.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            let wake = self.call_drain_clear.notified();
+            if self.call_drains.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, wake).await.is_err() {
+                break;
+            }
+        }
+    }
+
     /// 45.2.0 — [`Self::media_refusal`] without counting: a live call reads
     /// it every watch tick to end itself on a mid-call switch.
     #[must_use]
@@ -11738,6 +11791,9 @@ impl Transport for ReticulumTransport {
         destination_key_id: &str,
         envelope_bytes: &[u8],
     ) -> Result<TransportSendOutcome, TransportError> {
+        // 45.3 row DR — identity-plane bulk yields to a call draining a
+        // backlogged uplink.
+        self.yield_to_call_drain().await;
         // Lifecycle — refused while suspended, cancelled if a suspend lands.
         self.lifecycle
             .guard(self.send_live(destination_key_id, envelope_bytes))
@@ -11750,6 +11806,7 @@ impl Transport for ReticulumTransport {
         path: &crate::transport::ReplyPath,
         envelope_bytes: &[u8],
     ) -> Result<TransportSendOutcome, TransportError> {
+        self.yield_to_call_drain().await;
         self.lifecycle
             .guard(self.send_on_reply_path_live(destination_key_id, path, envelope_bytes))
             .await
@@ -11761,6 +11818,7 @@ impl Transport for ReticulumTransport {
         path: &crate::transport::ReplyPath,
         envelope_bytes: &[u8],
     ) -> Result<TransportSendOutcome, TransportError> {
+        self.yield_to_call_drain().await;
         self.lifecycle
             .guard(self.send_on_reply_path_only_live(destination_key_id, path, envelope_bytes))
             .await
@@ -13396,6 +13454,11 @@ pub struct AvLinkDiag {
     pub busy_rejections: u64,
     pub pacing_rejections: u64,
 }
+
+/// 45.3 row DR — the longest an identity-plane send waits on a call's drain
+/// ([`ReticulumTransport::yield_to_call_drain`]): under the replication
+/// round's 10 s timeout.
+pub const CALL_DRAIN_BULK_YIELD_MAX: Duration = Duration::from_secs(8);
 
 /// G8 C — whether a link attached to `attached` rode the punched interface
 /// `released`: only a link known to be on exactly it. A link whose interface

@@ -526,6 +526,9 @@ struct NetemUplink {
     /// Media datagrams handed to the shaper (cumulative packets, bytes).
     media_packets: AtomicU64,
     media_bytes: AtomicU64,
+    /// Audio datagrams (cumulative packets, wire bytes with the overhead).
+    audio_packets: AtomicU64,
+    audio_bytes: AtomicU64,
     /// What the node handed the shaper since the last
     /// [`NetemUplink::take_classes`], by [`rns_class`] and link.
     classes: std::sync::Mutex<ClassMap>,
@@ -629,6 +632,8 @@ impl NetemUplink {
             limit: AtomicU64::new(NETEM_LIMIT_PACKETS as u64),
             media_packets: AtomicU64::new(0),
             media_bytes: AtomicU64::new(0),
+            audio_packets: AtomicU64::new(0),
+            audio_bytes: AtomicU64::new(0),
             classes: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         let d = Arc::clone(&u);
@@ -652,7 +657,10 @@ impl NetemUplink {
     /// capped queue is full.
     fn push(&self, conn: u64, pkt: Vec<u8>) {
         let capped = self.bytes_per_s.load(Ordering::SeqCst) > 0;
-        let key = rns_class(&pkt);
+        let mut key = rns_class(&pkt);
+        if key.0 == "media_datagram" && pkt.len() < AUDIO_PACKET_MAX {
+            key.0 = "media_audio";
+        }
         let limit = usize::try_from(self.limit.load(Ordering::SeqCst)).unwrap_or(usize::MAX);
         {
             let mut q = self.q.lock().expect("q");
@@ -668,6 +676,10 @@ impl NetemUplink {
                 self.media_packets.fetch_add(1, Ordering::SeqCst);
                 self.media_bytes
                     .fetch_add(pkt.len() as u64, Ordering::SeqCst);
+            } else if key.0 == "media_audio" {
+                self.audio_packets.fetch_add(1, Ordering::SeqCst);
+                self.audio_bytes
+                    .fetch_add(pkt.len() as u64 + NETEM_OVERHEAD_BYTES, Ordering::SeqCst);
             }
             if full {
                 self.dropped.fetch_add(1, Ordering::SeqCst);
@@ -723,6 +735,14 @@ impl NetemUplink {
         (
             self.media_packets.load(Ordering::SeqCst),
             self.media_bytes.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Audio datagrams handed to the shaper so far: (wire bytes, packets).
+    fn audio_totals(&self) -> (u64, u64) {
+        (
+            self.audio_bytes.load(Ordering::SeqCst),
+            self.audio_packets.load(Ordering::SeqCst),
         )
     }
 
@@ -6253,6 +6273,14 @@ struct UplinkCapRun {
     torn_under_cap: u64,
     /// The cap applied (kbit/s), and the server's it stands for.
     cap_kbit: u64,
+    /// Per listener: m0's audio heard within 800 ms after a 2 s settle.
+    audio_fresh: Vec<f64>,
+    /// Per listener: the longest audio gap after the settle.
+    audio_gap: Vec<Duration>,
+    /// Per listener: of m0's video frames delivered, the share within 800 ms.
+    video_fresh_of_delivered: Vec<f64>,
+    /// Per listener: the longest video gap after the settle.
+    video_gap: Vec<Duration>,
 }
 
 /// The frame sequence number `body("w", seq)` carries.
@@ -6337,6 +6365,8 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     }
     for c in &calls {
         wait_legs(c, n - 1).await;
+        // The bench's no-drain baseline, on demand.
+        c.set_drain_off_for_test(std::env::var_os("W_NO_DRAIN").is_some());
     }
     // Both bindings from every member (v2 carries the framing).
     for c in &calls {
@@ -6354,16 +6384,24 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     // Every listener's arrivals of m0's frames: (seq, when).
     let arrivals: Vec<Arc<std::sync::Mutex<Vec<(u64, tokio::time::Instant)>>>> =
         (1..n).map(|_| Arc::default()).collect();
+    let audio_arrivals: Vec<Arc<std::sync::Mutex<Vec<(u64, tokio::time::Instant)>>>> =
+        (1..n).map(|_| Arc::default()).collect();
     let mut recorders = Vec::new();
     for (k, c) in calls.iter_mut().enumerate().skip(1) {
         let mut rx = c.frames().expect("frames");
         let log = Arc::clone(&arrivals[k - 1]);
+        let alog = Arc::clone(&audio_arrivals[k - 1]);
         let from = m0.clone();
         recorders.push(tokio::spawn(async move {
             while let Some(f) = rx.recv().await {
                 if f.publisher == from {
                     if let Some(s) = seq_of(&f.bytes) {
-                        log.lock()
+                        let to = if f.codec_id == ciris_edge::transport::realtime_av::CODEC_OPAQUE {
+                            &alog
+                        } else {
+                            &log
+                        };
+                        to.lock()
                             .expect("arrivals")
                             .push((s, tokio::time::Instant::now()));
                     }
@@ -6374,6 +6412,7 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     // The publishers: every member, 30 Hz; m0's send instants by seq. Every
     // 250 ms the listeners' parents for m0's stream are read.
     let sent_at: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>> = Arc::default();
+    let audio_sent_at: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>> = Arc::default();
     // m0's own view each second: (t, legs, direct children, relayed-to, tier).
     let m0_view: Arc<std::sync::Mutex<Vec<(u64, usize, usize, usize, String)>>> = Arc::default();
     let parents_log: Arc<std::sync::Mutex<Vec<(Duration, usize, Option<String>)>>> = Arc::default();
@@ -6381,16 +6420,35 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     let t0 = tokio::time::Instant::now();
     let publisher = {
         let sent_at = Arc::clone(&sent_at);
+        let audio_sent_at = Arc::clone(&audio_sent_at);
         let parents_log = Arc::clone(&parents_log);
         let m0_view = Arc::clone(&m0_view);
         let stop = Arc::clone(&stop);
         let names: Vec<String> = nodes.iter().map(|x| x.key.key_id.clone()).collect();
         tokio::spawn(async move {
             let mut seq = 0u64;
+            let mut aseq = 0u64;
             let mut last: Vec<Option<String>> = vec![None; calls.len()];
-            let mut tick = tokio::time::interval(FRAME_INTERVAL);
+            let mut next_video = tokio::time::Instant::now();
+            let mut audio_due = next_video;
             while !stop.load(Ordering::SeqCst) {
-                tick.tick().await;
+                // m0's audio between the video ticks: one Opus packet every
+                // AUDIO_EVERY, as a host packetizes it.
+                if audio_due < next_video {
+                    tokio::time::sleep_until(audio_due).await;
+                    let mut a = body("a", aseq);
+                    a.resize(AUDIO_BYTES, b'.');
+                    audio_sent_at
+                        .lock()
+                        .expect("audio sent")
+                        .push(tokio::time::Instant::now());
+                    let _ = calls[0].publish(Frame::opaque(a)).await;
+                    aseq += 1;
+                    audio_due += AUDIO_EVERY;
+                    continue;
+                }
+                tokio::time::sleep_until(next_video).await;
+                next_video += FRAME_INTERVAL;
                 for (i, c) in calls.iter_mut().enumerate() {
                     let mut b = body(if i == 0 { "w" } else { "o" }, seq);
                     b.resize(frame, b'.');
@@ -6730,6 +6788,131 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         }
     }
     eprint!("{lat_table}");
+    // 45.3 — the split bars. Audio: every m0 audio packet sent from 2 s into
+    // the cap to its end, heard within 800 ms, and the longest audio gap.
+    // Video: of the frames DELIVERED (sent over the same span), the share
+    // within 800 ms, the longest video gap, and the video delivered against
+    // what the cap leaves after non-media.
+    let settle_from = cap_on + Duration::from_secs(2);
+    let asent = audio_sent_at.lock().expect("audio sent").clone();
+    let mut audio_fresh = Vec::new();
+    let mut audio_gap = Vec::new();
+    let mut video_fresh_of_delivered = Vec::new();
+    let mut video_gap = Vec::new();
+    let mut video_fps = Vec::new();
+    let gap_over = |times: &mut Vec<tokio::time::Instant>| {
+        times.sort();
+        let mut gap = Duration::ZERO;
+        let mut prev = t0 + settle_from;
+        for t in times.iter() {
+            gap = gap.max(t.saturating_duration_since(prev));
+            prev = *t;
+        }
+        gap.max((t0 + cap_off).saturating_duration_since(prev))
+    };
+    for (va, aa) in arrivals.iter().zip(&audio_arrivals) {
+        let aa = aa.lock().expect("audio").clone();
+        let want: Vec<usize> = (0..asent.len())
+            .filter(|i| {
+                let t = asent[*i].duration_since(t0);
+                t >= settle_from && t < cap_off
+            })
+            .collect();
+        let mut first: std::collections::BTreeMap<u64, tokio::time::Instant> =
+            std::collections::BTreeMap::new();
+        for (s, t) in &aa {
+            first.entry(*s).or_insert(*t);
+        }
+        let fresh = want
+            .iter()
+            .filter(|i| {
+                first
+                    .get(&(**i as u64))
+                    .is_some_and(|t| t.saturating_duration_since(asent[**i]) <= MEDIA_FRESH)
+            })
+            .count();
+        audio_fresh.push(fresh as f64 / want.len().max(1) as f64);
+        let mut at: Vec<tokio::time::Instant> = first
+            .values()
+            .copied()
+            .filter(|t| {
+                let d = t.duration_since(t0);
+                d >= settle_from && d < cap_off
+            })
+            .collect();
+        audio_gap.push(gap_over(&mut at));
+        let va = va.lock().expect("video").clone();
+        let mut vfirst: std::collections::BTreeMap<u64, tokio::time::Instant> =
+            std::collections::BTreeMap::new();
+        for (s, t) in &va {
+            vfirst.entry(*s).or_insert(*t);
+        }
+        let delivered: Vec<(usize, tokio::time::Instant)> = vfirst
+            .iter()
+            .filter_map(|(s, t)| usize::try_from(*s).ok().map(|i| (i, *t)))
+            .filter(|(i, _)| {
+                sent.get(*i).is_some_and(|st| {
+                    let d = st.duration_since(t0);
+                    d >= settle_from && d < cap_off
+                })
+            })
+            .collect();
+        let in_time = delivered
+            .iter()
+            .filter(|(i, t)| t.saturating_duration_since(sent[*i]) <= MEDIA_FRESH)
+            .count();
+        video_fresh_of_delivered.push(if delivered.is_empty() {
+            0.0
+        } else {
+            in_time as f64 / delivered.len() as f64
+        });
+        let span = cap_off.saturating_sub(settle_from).as_secs_f64().max(1.0);
+        video_fps.push(delivered.len() as f64 / span);
+        let mut vt: Vec<tokio::time::Instant> = delivered.iter().map(|(_, t)| *t).collect();
+        video_gap.push(gap_over(&mut vt));
+    }
+    // What the cap leaves after non-media, over the cap after the settle.
+    let mut nonmedia_bytes = 0u64;
+    let mut audio_bytes = 0u64;
+    let mut audio_pkts = 0u64;
+    let mut video_bytes = 0u64;
+    let mut secs = 0u64;
+    for r in rows.iter().filter(|r| {
+        let d = Duration::from_secs(r.s);
+        d > settle_from && d <= cap_off
+    }) {
+        secs += 1;
+        for ((class, _), c) in &r.classes {
+            let wire = c.bytes + c.packets * NETEM_OVERHEAD_BYTES;
+            match *class {
+                "media_audio" => {
+                    audio_bytes += wire;
+                    audio_pkts += c.packets;
+                }
+                "media_datagram" => video_bytes += wire,
+                _ => nonmedia_bytes += wire,
+            }
+        }
+    }
+    let per_s = |b: u64| b as f64 * 8.0 / 1000.0 / secs.max(1) as f64;
+    let (aw_bytes, aw_pkts) = uplink.audio_totals();
+    let audio_pkt = aw_bytes as f64 / aw_pkts.max(1) as f64;
+    eprintln!(
+        "[W] audio: within 800 ms after a 2 s settle {audio_fresh:.3?}; longest audio gap {audio_gap:?}; one audio copy on the wire {audio_pkt:.0} B a packet, {:.1} kbit/s at {} packets/s (payload {AUDIO_BYTES} B)",
+        audio_pkt * 8.0 * (1000.0 / AUDIO_EVERY.as_millis() as f64) / 1000.0,
+        1000 / AUDIO_EVERY.as_millis(),
+    );
+    eprintln!(
+        "[W] video: delivered within 800 ms {video_fresh_of_delivered:.3?}; longest video gap after the settle {video_gap:?}; delivered {video_fps:.1?} frames/s of 30"
+    );
+    eprintln!(
+        "[W] m0's uplink over the cap after the settle: non-media {:.1} kbit/s, audio {:.1} kbit/s ({:.1} pkt/s), video {:.1} kbit/s; the cap leaves {:.1} kbit/s after non-media",
+        per_s(nonmedia_bytes),
+        per_s(audio_bytes),
+        audio_pkts as f64 / secs.max(1) as f64,
+        per_s(video_bytes),
+        cap_kbit as f64 - per_s(nonmedia_bytes),
+    );
     for (s, want) in per_sec_sent.iter().enumerate() {
         let _ = write!(table, "[W] {s:3} ");
         for l in &per_listener_secs {
@@ -6917,8 +7100,20 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         longest_gap,
         torn_under_cap,
         cap_kbit,
+        audio_fresh,
+        audio_gap,
+        video_fresh_of_delivered,
+        video_gap,
     }
 }
+
+/// 45.3 — m0's audio: one Opus packet per 20 ms, 60 B (24 kbit/s), as a
+/// host packetizes it.
+const AUDIO_EVERY: Duration = Duration::from_millis(20);
+const AUDIO_BYTES: usize = 60;
+/// A media datagram this short on m0's wire is audio (the shaper cannot read
+/// the sealed codec): audio packets are ~300 B, video ~500 B here.
+const AUDIO_PACKET_MAX: usize = 420;
 
 /// 45.3 — how late a frame may land and still count as heard in time (the
 /// receiver's media budget, `av_call::MEDIA_STALE_BUDGET`).
@@ -6933,25 +7128,30 @@ const W_BULK_KBIT_SERVER: u64 = 90;
 /// The server matrix's bars for a capped cell, plus 45.3's latency bar.
 fn uplink_cap_bars(r: &UplinkCapRun) -> Vec<String> {
     let mut failed = Vec::new();
-    for (k, f) in r.capped.iter().enumerate() {
-        if *f < 0.9 {
+    for (k, f) in r.audio_fresh.iter().enumerate() {
+        if *f < 0.95 {
             failed.push(format!(
-                "m{} heard {f:.3} of m0 over the cap (bar 0.9)",
+                "m{}: audio {f:.3} within {MEDIA_FRESH:?} after a 2 s settle (bar 0.95)",
                 k + 1
             ));
         }
     }
-    for (k, f) in r.capped_fresh.iter().enumerate() {
-        if *f < 0.9 {
+    for (k, g) in r.audio_gap.iter().enumerate() {
+        if *g > Duration::from_secs(1) {
+            failed.push(format!("m{}: audio gap {g:?} (bar 1 s)", k + 1));
+        }
+    }
+    for (k, f) in r.video_fresh_of_delivered.iter().enumerate() {
+        if *f < 0.95 {
             failed.push(format!(
-                "m{} heard {f:.3} of m0 within {MEDIA_FRESH:?} over the cap after a 10 s settle (bar 0.9)",
+                "m{}: {f:.3} of the video delivered within {MEDIA_FRESH:?} (bar 0.95)",
                 k + 1
             ));
         }
     }
-    for (k, g) in r.longest_gap.iter().enumerate() {
-        if *g > Duration::from_secs(5) {
-            failed.push(format!("m{} gap {g:?} under the cap (bar 5 s)", k + 1));
+    for (k, g) in r.video_gap.iter().enumerate() {
+        if *g > Duration::from_secs(2) {
+            failed.push(format!("m{}: video gap {g:?} (target 2 s)", k + 1));
         }
     }
     if r.torn_under_cap != 0 {
@@ -6983,8 +7183,11 @@ async fn six_members_hear_a_publisher_whose_whole_uplink_is_capped() {
     let failed = uplink_cap_bars(&r);
     assert!(
         failed.is_empty(),
-        "W6 at {} kbit/s: {failed:?}; first 10 s {:.3?}",
+        "W6 at {} kbit/s: {failed:?}; heard {:.3?} (within 800 ms {:.3?}, longest gap {:?}); first 10 s {:.3?}",
         r.cap_kbit,
+        r.capped,
+        r.capped_fresh,
+        r.longest_gap,
         r.first_10s
     );
 }
@@ -7000,8 +7203,11 @@ async fn four_members_hear_a_publisher_whose_whole_uplink_is_capped() {
     let failed = uplink_cap_bars(&r);
     assert!(
         failed.is_empty(),
-        "W4 at {} kbit/s: {failed:?}; first 10 s {:.3?}",
+        "W4 at {} kbit/s: {failed:?}; heard {:.3?} (within 800 ms {:.3?}, longest gap {:?}); first 10 s {:.3?}",
         r.cap_kbit,
+        r.capped,
+        r.capped_fresh,
+        r.longest_gap,
         r.first_10s
     );
 }

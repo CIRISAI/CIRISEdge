@@ -2414,6 +2414,10 @@ impl Shared {
         if self.summary_done.swap(true, Ordering::Relaxed) {
             return;
         }
+        // 45.3 row DR — an ended call drains nothing: release the bulk.
+        if Self::lock(&self.alm).draining() {
+            self.transport.note_call_drain(false);
+        }
         let setup_open = !self.setup_done.swap(true, Ordering::Relaxed);
         if let Some(m) = &self.metrics {
             if setup_open {
@@ -2961,6 +2965,12 @@ impl Call {
     #[must_use]
     pub fn service_tier(&self) -> crate::load_ladder::ServiceTier {
         Shared::lock(&self.shared.alm).tier()
+    }
+
+    /// Test seam: row DR off (the bench's no-drain baseline).
+    #[doc(hidden)]
+    pub fn set_drain_off_for_test(&self, off: bool) {
+        Shared::lock(&self.shared.alm).set_drain_off_for_test(off);
     }
 
     /// 45.3 row DR — whether this call withholds media but audio now (its
@@ -4111,19 +4121,22 @@ async fn send_pieces(
 
 /// 45.3 row DR — read the uplink backlog this tick and fold it into the
 /// drain: per leg, the oldest unproved Channel message's age FROM ITS SEND
-/// ([`alm::SendClock`]) past the leg's RTT floor; the reading is the least of
-/// the kept legs' (a backlog every kept leg sees is the uplink's, one slow
-/// peer is not), or of every measurable leg when no leg is kept; `None` when
-/// no message is outstanding on any of them.
+/// ([`alm::SendClock`]) past the leg's RTT floor; the reading is the LEAST
+/// over every leg with something outstanding, and only with at least
+/// [`alm::UPLINK_STALL_LEGS`] of them (the stall verdict's rule). A leg's
+/// age is a round trip: it reads high when THIS node's uplink queues, and
+/// equally when the PEER's does (its proofs wait behind its own queue), so
+/// one slow leg is that peer, and only a backlog every leg sees is this
+/// node's uplink. (Reading the kept leg alone, every member of a room whose
+/// publisher was capped read the publisher's queue as its own and drained.)
+/// `None` when fewer legs than that have anything outstanding.
 fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
-    let kept = Shared::lock(&shared.alm).kept_legs();
     let now = Shared::lock(&shared.alm).now_ms();
-    let mut kept_ages: Vec<u64> = Vec::new();
     let mut all_ages: Vec<u64> = Vec::new();
     {
         let mut clocks = Shared::lock(&shared.send_clocks);
         clocks.retain(|l, _| legs.iter().any(|(_, x)| x == l));
-        for (peer, link) in legs {
+        for (_, link) in legs {
             let Some(st) = shared.transport.av_link_stats(link) else {
                 continue;
             };
@@ -4137,19 +4150,24 @@ fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
             let Some(age) = clock.age_of(now, oldest) else {
                 continue;
             };
-            let over = age.saturating_sub(st.min_rtt_ms.unwrap_or(0));
-            all_ages.push(over);
-            if kept.contains(peer) {
-                kept_ages.push(over);
-            }
+            all_ages.push(age.saturating_sub(st.min_rtt_ms.unwrap_or(0)));
         }
     }
-    let reading = if kept_ages.is_empty() {
+    // Entering needs the uplink's verdict (every leg, at least two). Once
+    // draining, the kept leg's own reading counts alone: it carries an
+    // outstanding message every tick, while the other legs' offers are at
+    // the liveness minimum and go unmeasured as the queue shrinks.
+    let draining = Shared::lock(&shared.alm).draining();
+    let reading = if all_ages.len() >= alm::UPLINK_STALL_LEGS || (draining && !all_ages.is_empty())
+    {
         all_ages.into_iter().min()
     } else {
-        kept_ages.into_iter().min()
+        None
     };
     let changed = Shared::lock(&shared.alm).observe_uplink_backlog(reading);
+    if let Some(on) = changed {
+        shared.transport.note_call_drain(on);
+    }
     if let Some(m) = &shared.metrics {
         m.telemetry.set_uplink_backlog_ms(reading.unwrap_or(0));
     }
@@ -5529,6 +5547,17 @@ async fn send_offers_paced(shared: &Arc<Shared>, frames: Vec<alm::Outgoing>) {
 /// own leg answers with its own (`reply_caps`); a peer that takes timed
 /// frames gets its media timed from now on.
 async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: bool) {
+    tracing::debug!(
+        target: "ciris_edge::c3_rx",
+        node = %shared.own,
+        peer = %peer,
+        kind = crate::transport::realtime_av_runtime::send_diag::kind_of(bytes),
+        stream = %match decode_c3(bytes, peer) {
+            Ok(WireFrame::Control(cf)) => crate::transport::realtime_av::stream_label(cf.stream),
+            _ => String::new(),
+        },
+        "C3 received"
+    );
     let rtt = leg_rtt_ms(shared, peer);
     let (out, reply, timed, datagrams, binding_v2) = {
         let mut a = Shared::lock(&shared.alm);
