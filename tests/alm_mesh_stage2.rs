@@ -6373,6 +6373,62 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
         }
         per_listener_secs.push(secs);
     }
+    // Delivery latency: when the test took each frame out, minus when m0
+    // published it; per 10 s of send time, per listener. A frame never heard
+    // counts against every "within" column.
+    let mut lat_table = String::from(
+        "[W] latency by 10 s of m0's send time: listener window heard <=800ms <=1s <=2s p50 p95 max\n",
+    );
+    let windows = (last_sec / 10 + 1) as usize;
+    for (k, a) in arrivals.iter().enumerate() {
+        let a = a.lock().expect("arrivals").clone();
+        let mut first: std::collections::BTreeMap<u64, tokio::time::Instant> =
+            std::collections::BTreeMap::new();
+        for (s, t) in &a {
+            first.entry(*s).or_insert(*t);
+        }
+        for w in 0..windows {
+            let from = Duration::from_secs(w as u64 * 10);
+            let to = from + Duration::from_secs(10);
+            let idx: Vec<usize> = (0..sent.len())
+                .filter(|i| in_window(*i, from, to))
+                .collect();
+            if idx.is_empty() {
+                continue;
+            }
+            let mut lats: Vec<Duration> = idx
+                .iter()
+                .filter_map(|i| {
+                    first
+                        .get(&(*i as u64))
+                        .map(|t| t.saturating_duration_since(sent[*i]))
+                })
+                .collect();
+            lats.sort();
+            let total = idx.len() as f64;
+            let within = |b: Duration| lats.iter().filter(|l| **l <= b).count() as f64 / total;
+            let q = |p: usize| {
+                lats.get((lats.len() * p / 100).min(lats.len().saturating_sub(1)))
+                    .copied()
+                    .unwrap_or_default()
+            };
+            let _ = writeln!(
+                lat_table,
+                "[W] m{} {:3}-{:3}s heard {:.3} {:.3} {:.3} {:.3} p50 {:?} p95 {:?} max {:?}",
+                k + 1,
+                w * 10,
+                w * 10 + 10,
+                lats.len() as f64 / total,
+                within(Duration::from_millis(800)),
+                within(Duration::from_secs(1)),
+                within(Duration::from_secs(2)),
+                q(50),
+                q(95),
+                lats.last().copied().unwrap_or_default(),
+            );
+        }
+    }
+    eprint!("{lat_table}");
     for (s, want) in per_sec_sent.iter().enumerate() {
         let _ = write!(table, "[W] {s:3} ");
         for l in &per_listener_secs {
