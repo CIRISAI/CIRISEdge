@@ -529,6 +529,9 @@ struct NetemUplink {
     /// Audio datagrams (cumulative packets, wire bytes with the overhead).
     audio_packets: AtomicU64,
     audio_bytes: AtomicU64,
+    /// The same for 60 ms audio packets (≥ 390 B).
+    audio_long_packets: AtomicU64,
+    audio_long_bytes: AtomicU64,
     /// What the node handed the shaper since the last
     /// [`NetemUplink::take_classes`], by [`rns_class`] and link.
     classes: std::sync::Mutex<ClassMap>,
@@ -634,6 +637,8 @@ impl NetemUplink {
             media_bytes: AtomicU64::new(0),
             audio_packets: AtomicU64::new(0),
             audio_bytes: AtomicU64::new(0),
+            audio_long_packets: AtomicU64::new(0),
+            audio_long_bytes: AtomicU64::new(0),
             classes: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         let d = Arc::clone(&u);
@@ -677,9 +682,13 @@ impl NetemUplink {
                 self.media_bytes
                     .fetch_add(pkt.len() as u64, Ordering::SeqCst);
             } else if key.0 == "media_audio" {
-                self.audio_packets.fetch_add(1, Ordering::SeqCst);
-                self.audio_bytes
-                    .fetch_add(pkt.len() as u64 + NETEM_OVERHEAD_BYTES, Ordering::SeqCst);
+                let (p, b) = if pkt.len() >= 390 {
+                    (&self.audio_long_packets, &self.audio_long_bytes)
+                } else {
+                    (&self.audio_packets, &self.audio_bytes)
+                };
+                p.fetch_add(1, Ordering::SeqCst);
+                b.fetch_add(pkt.len() as u64 + NETEM_OVERHEAD_BYTES, Ordering::SeqCst);
             }
             if full {
                 self.dropped.fetch_add(1, Ordering::SeqCst);
@@ -738,11 +747,18 @@ impl NetemUplink {
         )
     }
 
-    /// Audio datagrams handed to the shaper so far: (wire bytes, packets).
-    fn audio_totals(&self) -> (u64, u64) {
+    /// Audio datagrams handed to the shaper so far: (wire bytes, packets),
+    /// 20 ms ones and 60 ms ones.
+    fn audio_totals(&self) -> ((u64, u64), (u64, u64)) {
         (
-            self.audio_bytes.load(Ordering::SeqCst),
-            self.audio_packets.load(Ordering::SeqCst),
+            (
+                self.audio_bytes.load(Ordering::SeqCst),
+                self.audio_packets.load(Ordering::SeqCst),
+            ),
+            (
+                self.audio_long_bytes.load(Ordering::SeqCst),
+                self.audio_long_packets.load(Ordering::SeqCst),
+            ),
         )
     }
 
@@ -6428,6 +6444,8 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         tokio::spawn(async move {
             let mut seq = 0u64;
             let mut aseq = 0u64;
+            let mut long_audio = false;
+            let mut long_audio_packets = 0u64;
             let mut last: Vec<Option<String>> = vec![None; calls.len()];
             let mut next_video = tokio::time::Instant::now();
             let mut audio_due = next_video;
@@ -6436,15 +6454,34 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
                 // AUDIO_EVERY, as a host packetizes it.
                 if audio_due < next_video {
                     tokio::time::sleep_until(audio_due).await;
+                    // The host's congested-mode packetization: 60 ms Opus
+                    // packets (one ~180 B chunk) while the node's media
+                    // budget is under what 20 ms audio costs, 20 ms again
+                    // once it is well over (CC rc23: one codec packet, one
+                    // chunk, any frame length that fits).
+                    let budget = calls[0].media_budget_bps();
+                    if budget.is_some_and(|b| b < AUDIO_20MS_WIRE_BPS * 1.2) {
+                        long_audio = true;
+                    } else if budget.is_none_or(|b| b > AUDIO_20MS_WIRE_BPS * 2.0) {
+                        long_audio = false;
+                    }
+                    let (bytes, every) = if long_audio {
+                        (AUDIO_BYTES * 3, AUDIO_EVERY * 3)
+                    } else {
+                        (AUDIO_BYTES, AUDIO_EVERY)
+                    };
                     let mut a = body("a", aseq);
-                    a.resize(AUDIO_BYTES, b'.');
+                    a.resize(bytes, b'.');
                     audio_sent_at
                         .lock()
                         .expect("audio sent")
                         .push(tokio::time::Instant::now());
                     let _ = calls[0].publish(Frame::opaque(a)).await;
                     aseq += 1;
-                    audio_due += AUDIO_EVERY;
+                    audio_due += every;
+                    if long_audio {
+                        long_audio_packets += 1;
+                    }
                     continue;
                 }
                 tokio::time::sleep_until(next_video).await;
@@ -6499,6 +6536,7 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
                 }
                 seq += 1;
             }
+            eprintln!("[W] m0 sent {long_audio_packets} audio packets at 60 ms of {aseq}");
             calls
         })
     };
@@ -6906,12 +6944,13 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         }
     }
     let per_s = |b: u64| b as f64 * 8.0 / 1000.0 / secs.max(1) as f64;
-    let (aw_bytes, aw_pkts) = uplink.audio_totals();
-    let audio_pkt = aw_bytes as f64 / aw_pkts.max(1) as f64;
+    let ((short_bytes, short_pkts), (long_bytes, long_pkts)) = uplink.audio_totals();
+    let audio_pkt = short_bytes as f64 / short_pkts.max(1) as f64;
+    let long_pkt = long_bytes as f64 / long_pkts.max(1) as f64;
     eprintln!(
-        "[W] audio: within 800 ms after a 2 s settle {audio_fresh:.3?}; longest audio gap {audio_gap:?}; one audio copy on the wire {audio_pkt:.0} B a packet, {:.1} kbit/s at {} packets/s (payload {AUDIO_BYTES} B)",
-        audio_pkt * 8.0 * (1000.0 / AUDIO_EVERY.as_millis() as f64) / 1000.0,
-        1000 / AUDIO_EVERY.as_millis(),
+        "[W] audio: within 800 ms after a 2 s settle {audio_fresh:.3?}; longest audio gap {audio_gap:?}; one audio copy on the wire: 20 ms {audio_pkt:.0} B a packet = {:.1} kbit/s ({short_pkts} packets), 60 ms {long_pkt:.0} B = {:.1} kbit/s ({long_pkts} packets)",
+        audio_pkt * 8.0 * 50.0 / 1000.0,
+        long_pkt * 8.0 * (50.0 / 3.0) / 1000.0,
     );
     eprintln!(
         "[W] video: delivered within 800 ms {video_fresh_of_delivered:.3?}; longest video gap after the settle {video_gap:?}; delivered {video_fps:.1?} frames/s of 30"
@@ -7123,8 +7162,12 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
 const AUDIO_EVERY: Duration = Duration::from_millis(20);
 const AUDIO_BYTES: usize = 60;
 /// A media datagram this short on m0's wire is audio (the shaper cannot read
-/// the sealed codec): audio packets are ~300 B, video ~500 B here.
-const AUDIO_PACKET_MAX: usize = 420;
+/// the sealed codec): a 20 ms audio packet is ~327 B and a 60 ms one ~447 B
+/// before IP/UDP, a video fragment ~500 B.
+const AUDIO_PACKET_MAX: usize = 480;
+/// What one 20 ms audio copy costs on the wire (bits/s, measured: 355 B a
+/// packet with IP/UDP, 50 a second).
+const AUDIO_20MS_WIRE_BPS: f64 = 142_000.0;
 
 /// 45.3 — how late a frame may land and still count as heard in time (the
 /// receiver's media budget, `av_call::MEDIA_STALE_BUDGET`).
