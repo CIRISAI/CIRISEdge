@@ -12,7 +12,7 @@
 //! oldest unproved Channel message's age from its send, past the RTT floor,
 //! least over every leg). Rate control is delay-based AIMD:
 //! - over [`MD_ABOVE_MS`]: `R ← R × MD_FACTOR`, at most once per
-//!   `max(MD_EVERY_MS, backlog)`: a cut shows in the reading only once the
+//!   the backlog's depth, clamped to `[MD_EVERY_MS, MD_SPACING_MAX_MS]`: a cut shows in the reading only once the
 //!   queue ahead of it has drained, so a second cut sooner than that cuts
 //!   for the same queue twice (the bench: cutting every 500 ms swung the
 //!   FIFO 0 → 3.4 s → 0 every ~12 s);
@@ -50,6 +50,9 @@ pub const AI_BELOW_MS: u64 = 100;
 pub const MD_FACTOR: f64 = 0.7;
 /// At most one decrease this often (ms).
 pub const MD_EVERY_MS: u64 = 500;
+/// The longest wait between two cuts, however deep the reading: a deep
+/// first burst (12 s on the bench) must still be cut down in seconds.
+pub const MD_SPACING_MAX_MS: u64 = 1_000;
 /// The additive increase per reading: the larger of this...
 pub const AI_FLOOR_BPS: f64 = 8_000.0;
 /// ...and `R` over this.
@@ -133,9 +136,9 @@ impl BudgetCore {
         let b = backlog_ms.unwrap_or(0);
         if b > MD_ABOVE_MS {
             self.clear_since = None;
-            let due = self
-                .last_md_ms
-                .is_none_or(|t| now_ms.saturating_sub(t) >= MD_EVERY_MS.max(b));
+            let due = self.last_md_ms.is_none_or(|t| {
+                now_ms.saturating_sub(t) >= b.clamp(MD_EVERY_MS, MD_SPACING_MAX_MS)
+            });
             if due {
                 let from = self.rate.unwrap_or_else(|| self.used_bps.max(MIN_BPS));
                 self.rate = Some((from * MD_FACTOR).max(MIN_BPS));
