@@ -6517,7 +6517,12 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
                         c.legs().len(),
                         c.alm_own_children().len(),
                         c.relayed_to().len(),
-                        format!("{:?} drain {:?}", c.service_tier(), c.uplink_drain()),
+                        format!(
+                            "{:?} drain {:?} budget {:?}",
+                            c.service_tier(),
+                            c.uplink_drain(),
+                            c.media_budget_bps().map(|b| b.round())
+                        ),
                     ));
                 }
                 if seq.is_multiple_of(8) {
@@ -6630,15 +6635,15 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     // (b) The server's non-media that this harness lacks (replication rounds
     // and replies on the identity links): `bulk_kbit_server` of the server's
     // 300 kbit/s, scaled to this cap, sent from m0 to every member on its
-    // identity link in 2 KB envelopes (Resources) on a fixed clock, up to
-    // BULK_IN_FLIGHT per member at once (a self-clocked sender collapsed to
-    // ~10 kbit/s behind the queue, the server's replication does not). From
-    // the cap on.
+    // identity link in 2 KB envelopes (Resources) on a fixed clock, one at
+    // a time per member as edge's replication rounds are. From the cap on.
     let bulk_kbit = bulk_kbit_server * cap_kbit / SERVER_CAP_KBIT;
     let mut bulk = Vec::new();
     if bulk_kbit > 0 {
         const BULK_BYTES: usize = 2048;
-        const BULK_IN_FLIGHT: u64 = 8;
+        // One transfer at a time per member: edge's replication runs one
+        // round per peer at once.
+        const BULK_IN_FLIGHT: u64 = 1;
         let per_peer_bps = bulk_kbit * 1000 / (n as u64 - 1);
         let every = Duration::from_micros(BULK_BYTES as u64 * 8 * 1_000_000 / per_peer_bps.max(1));
         for peer in nodes.iter().skip(1) {
@@ -6674,7 +6679,11 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     );
     let plane_base = nodes[0].metrics.av_plane();
     let torn_before: u64 = nodes.iter().map(|x| torn_down(&x.metrics)).sum();
-    uplink.cap_kbit(cap_kbit);
+    // The uncapped control: every phase as it is, with no cap.
+    let no_cap = std::env::var_os("W_NO_CAP").is_some();
+    if !no_cap {
+        uplink.cap_kbit(cap_kbit);
+    }
     let cap_on = t0.elapsed();
     tracing::info!(
         target: "ciris_edge::link_close",
