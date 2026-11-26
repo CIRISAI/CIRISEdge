@@ -523,6 +523,9 @@ struct NetemUplink {
     backlog_bytes: AtomicU64,
     /// The packet limit (default [`NETEM_LIMIT_PACKETS`]).
     limit: AtomicU64,
+    /// Media datagrams handed to the shaper (cumulative packets, bytes).
+    media_packets: AtomicU64,
+    media_bytes: AtomicU64,
     /// What the node handed the shaper since the last
     /// [`NetemUplink::take_classes`], by [`rns_class`] and link.
     classes: std::sync::Mutex<ClassMap>,
@@ -624,6 +627,8 @@ impl NetemUplink {
             sent_bytes: AtomicU64::new(0),
             backlog_bytes: AtomicU64::new(0),
             limit: AtomicU64::new(NETEM_LIMIT_PACKETS as u64),
+            media_packets: AtomicU64::new(0),
+            media_bytes: AtomicU64::new(0),
             classes: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         let d = Arc::clone(&u);
@@ -658,6 +663,11 @@ impl NetemUplink {
                 e.packets += 1;
                 e.bytes += pkt.len() as u64;
                 e.dropped += u64::from(full);
+            }
+            if key.0 == "media_datagram" {
+                self.media_packets.fetch_add(1, Ordering::SeqCst);
+                self.media_bytes
+                    .fetch_add(pkt.len() as u64, Ordering::SeqCst);
             }
             if full {
                 self.dropped.fetch_add(1, Ordering::SeqCst);
@@ -706,6 +716,14 @@ impl NetemUplink {
     /// What the node handed the shaper since the last call, by class and link.
     fn take_classes(&self) -> ClassMap {
         std::mem::take(&mut *self.classes.lock().expect("classes"))
+    }
+
+    /// Media datagrams handed to the shaper so far: (packets, bytes).
+    fn media_totals(&self) -> (u64, u64) {
+        (
+            self.media_packets.load(Ordering::SeqCst),
+            self.media_bytes.load(Ordering::SeqCst),
+        )
     }
 
     /// Hold at most `packets` (netem's `limit`).
@@ -6208,7 +6226,15 @@ struct UplinkSecond {
     /// m0's `av_send_congested` and `alm_c3_send_failed`, cumulative.
     congested: u64,
     c3_failed: u64,
+    /// m0's `alm_c3_received`, and every node's `alm_c3_sent`, cumulative.
+    c3_received: u64,
+    c3_sent: Vec<u64>,
+    /// m0's own A/V legs now: (member, srtt, learned srtt, min rtt, tx ring).
+    rtt: Vec<LegRtt>,
 }
+
+/// One of m0's legs: (member, srtt, learned srtt, min rtt, tx ring).
+type LegRtt = (String, Option<f64>, Option<f64>, Option<u64>, usize);
 
 /// What one [`whole_uplink_cap`] run measured.
 struct UplinkCapRun {
@@ -6266,7 +6292,7 @@ fn seq_of(bytes: &[u8]) -> Option<u64> {
     clippy::cast_possible_truncation,
     clippy::type_complexity
 )]
-async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
+async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64) -> UplinkCapRun {
     const SERVER_CAP_KBIT: u64 = 300;
     const SERVER_COPY_KBIT: u64 = 190;
     const BASELINE: Duration = Duration::from_secs(15);
@@ -6298,14 +6324,6 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
     let m0 = nodes[0].key.key_id.clone();
     let m0_stream = calls[0].stream();
     let frame = calls[0].chunk_plaintext_budget().unwrap_or(240).min(600);
-    let copy_kbit = (frame as u64 + 170 + NETEM_OVERHEAD_BYTES) * 8 * 30 / 1000;
-    let cap_kbit = copy_kbit * SERVER_CAP_KBIT / SERVER_COPY_KBIT;
-    // The FIFO's limit scaled by the same ratio as the rate: a full queue is
-    // the same SECONDS as the server's 1000 packets at 300 kbit/s (control,
-    // proof and keepalive packets keep their size here, so 1000 packets at
-    // the scaled rate were ~1.7x the server's seconds).
-    let limit = NETEM_LIMIT_PACKETS as u64 * cap_kbit / SERVER_CAP_KBIT;
-    uplink.set_limit(limit);
     // m0's own host reads its frames, as a real host does.
     let m0_drain = {
         let mut rx = calls[0].frames().expect("m0's frames");
@@ -6423,11 +6441,22 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
                         format!("{}{}", plane.as_str(), if dialled { ">" } else { "<" })
                     });
                 }
+                let mut rtt = Vec::new();
                 for d in t.av_links_for_test() {
                     if d.dialled {
                         labels.insert(d.link, format!("av>{}", role(&d.peer)));
+                        if let Some(st) = t.av_link_stats(&d.link) {
+                            rtt.push((
+                                role(&d.peer),
+                                st.srtt_ms,
+                                st.learned_srtt_ms,
+                                st.min_rtt_ms,
+                                st.tx_ring,
+                            ));
+                        }
                     }
                 }
+                rtt.sort_by(|a, b| a.0.cmp(&b.0));
                 let plane = ms[0].av_plane();
                 let get = |k: &str| plane.get(k).copied().unwrap_or(0);
                 rows.push(UplinkSecond {
@@ -6437,12 +6466,61 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
                     classes: up.take_classes(),
                     congested: get("av_send_congested"),
                     c3_failed: get("alm_c3_send_failed"),
+                    c3_received: get("alm_c3_received"),
+                    c3_sent: ms
+                        .iter()
+                        .map(|m| m.av_plane().get("alm_c3_sent").copied().unwrap_or(0))
+                        .collect(),
+                    rtt,
                 });
             }
             (rows, labels)
         })
     };
-    tokio::time::sleep(BASELINE).await;
+    // The cap from what one copy MEASURES on the wire in the baseline's last
+    // 5 s: the mean media packet (+ netem's 28 B) at the stream's 30 Hz. The
+    // server's cell is 300 kbit/s for a ~190 kbit/s copy; the same ratio here.
+    tokio::time::sleep(BASELINE.saturating_sub(Duration::from_secs(5))).await;
+    let (p1, b1) = uplink.media_totals();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (p2, b2) = uplink.media_totals();
+    let per_packet = (b2 - b1) / (p2 - p1).max(1) + NETEM_OVERHEAD_BYTES;
+    let copy_kbit = per_packet * 30 * 8 / 1000;
+    let cap_kbit = copy_kbit * SERVER_CAP_KBIT / SERVER_COPY_KBIT;
+    // The FIFO's limit scaled by the same ratio as the rate: a full queue is
+    // the same SECONDS as the server's 1000 packets at 300 kbit/s (control,
+    // proof and keepalive packets keep their size here, so 1000 packets at
+    // the scaled rate were ~1.7x the server's seconds).
+    let limit = NETEM_LIMIT_PACKETS as u64 * cap_kbit / SERVER_CAP_KBIT;
+    uplink.set_limit(limit);
+    // (b) The server's non-media that this harness lacks (replication rounds
+    // and replies on the identity links): `bulk_kbit_server` of the server's
+    // 300 kbit/s, scaled to this cap, sent from m0 to every member on its
+    // identity link in 2 KB envelopes (Resources), each sender self-clocked
+    // as a round is (the next send waits for the last). From the cap on.
+    let bulk_kbit = bulk_kbit_server * cap_kbit / SERVER_CAP_KBIT;
+    let mut bulk = Vec::new();
+    if bulk_kbit > 0 {
+        const BULK_BYTES: usize = 2048;
+        let per_peer_bps = bulk_kbit * 1000 / (n as u64 - 1);
+        let every = Duration::from_micros(BULK_BYTES as u64 * 8 * 1_000_000 / per_peer_bps.max(1));
+        for peer in nodes.iter().skip(1) {
+            let t = Arc::clone(&nodes[0].transport);
+            let to = peer.key.key_id.clone();
+            let stop = Arc::clone(&stop);
+            bulk.push(tokio::spawn(async move {
+                let blob = vec![0x42u8; BULK_BYTES];
+                while !stop.load(Ordering::SeqCst) {
+                    let next = tokio::time::Instant::now() + every;
+                    let _ = t.send(&to, &blob).await;
+                    tokio::time::sleep_until(next).await;
+                }
+            }));
+        }
+    }
+    eprintln!(
+        "[W] measured copy {copy_kbit} kbit/s ({per_packet} B a media packet on the wire); cap {cap_kbit} kbit/s; limit {limit} packets; bulk {bulk_kbit} kbit/s"
+    );
     let plane_base = nodes[0].metrics.av_plane();
     let torn_before: u64 = nodes.iter().map(|x| torn_down(&x.metrics)).sum();
     uplink.cap_kbit(cap_kbit);
@@ -6464,6 +6542,9 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
     stop.store(true, Ordering::SeqCst);
     let calls = publisher.await.expect("publisher");
     let (rows, labels) = sampler.await.expect("sampler");
+    for b in &bulk {
+        b.abort();
+    }
     m0_drain.abort();
     tokio::time::sleep(Duration::from_secs(2)).await;
     for r in &recorders {
@@ -6657,6 +6738,8 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
     let view = m0_view.lock().expect("view").clone();
     let mut prev_cong = 0u64;
     let mut prev_fail = 0u64;
+    let mut prev_recv = 0u64;
+    let mut prev_sent: Vec<u64> = Vec::new();
     for r in &rows {
         let mut by_class: std::collections::BTreeMap<&str, ClassCount> =
             std::collections::BTreeMap::new();
@@ -6731,6 +6814,27 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
         );
         prev_cong = r.congested;
         prev_fail = r.c3_failed;
+        let _ = write!(line, " | c3 in {}", r.c3_received - prev_recv);
+        let _ = write!(line, " | c3 sent by node");
+        for (i, x) in r.c3_sent.iter().enumerate() {
+            let _ = write!(
+                line,
+                " m{i}:{}",
+                x - prev_sent.get(i).copied().unwrap_or(*x)
+            );
+        }
+        prev_recv = r.c3_received;
+        prev_sent.clone_from(&r.c3_sent);
+        let _ = write!(line, " | m0 legs rtt");
+        for (m, srtt, learned, min, ring) in &r.rtt {
+            let _ = write!(
+                line,
+                " {m}:srtt {} learned {} min {} ring {ring}",
+                srtt.map_or("-".to_owned(), |x| format!("{x:.0}")),
+                learned.map_or("-".to_owned(), |x| format!("{x:.0}")),
+                min.map_or("-".to_owned(), |x| x.to_string()),
+            );
+        }
         eprintln!("{line}");
     }
     for (t, k, p) in parents_log.lock().expect("parents").iter() {
@@ -6775,6 +6879,12 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
 /// 45.3 — how late a frame may land and still count as heard in time (the
 /// receiver's media budget, `av_call::MEDIA_STALE_BUDGET`).
 const MEDIA_FRESH: Duration = Duration::from_millis(800);
+
+/// (b) The replication/identity load m0 adds, in the server's kbit/s (scaled
+/// to the cap): the server's 130-150 kbit/s of non-media less what the
+/// harness's own control, proofs and announces already offer (~25-45 kbit/s
+/// at this cap, i.e. ~40-65 of the server's).
+const W_BULK_KBIT_SERVER: u64 = 90;
 
 /// The server matrix's bars for a capped cell, plus 45.3's latency bar.
 fn uplink_cap_bars(r: &UplinkCapRun) -> Vec<String> {
@@ -6825,7 +6935,7 @@ fn uplink_cap_bars(r: &UplinkCapRun) -> Vec<String> {
 #[ignore = "45.3 witness, red until the whole-uplink fixes: a 2-minute capped run, on a quiet box"]
 async fn six_members_hear_a_publisher_whose_whole_uplink_is_capped() {
     let _call = one_call().await;
-    let r = whole_uplink_cap("w6-uplink", 6, 90).await;
+    let r = whole_uplink_cap("w6-uplink", 6, 90, W_BULK_KBIT_SERVER).await;
     let failed = uplink_cap_bars(&r);
     assert!(
         failed.is_empty(),
@@ -6842,7 +6952,7 @@ async fn six_members_hear_a_publisher_whose_whole_uplink_is_capped() {
 #[ignore = "45.3 witness control: a 2-minute capped run, on a quiet box"]
 async fn four_members_hear_a_publisher_whose_whole_uplink_is_capped() {
     let _call = one_call().await;
-    let r = whole_uplink_cap("w4-uplink", 4, 90).await;
+    let r = whole_uplink_cap("w4-uplink", 4, 90, W_BULK_KBIT_SERVER).await;
     let failed = uplink_cap_bars(&r);
     assert!(
         failed.is_empty(),
