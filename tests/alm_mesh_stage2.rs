@@ -494,10 +494,216 @@ async fn capped_listener(port: u16, uplink: Arc<CappedUplink>) -> u16 {
     front
 }
 
+/// 45.3 — a node's WHOLE uplink as the server matrix shapes it: `tc qdisc
+/// netem rate {cap}kbit limit 1000` on the node's interface. ONE FIFO for
+/// everything the node sends on every link (media, C3 control, identity and
+/// replication traffic, Channel proofs), drained at a byte rate, holding at
+/// most [`NETEM_LIMIT_PACKETS`] packets and TAIL-DROPPING a packet that
+/// finds it full; a packet's delay is the queue ahead of it over the rate.
+///
+/// A packet here is one RNS packet: the in-process links are TCP, so the
+/// pipe splits the node's byte stream at its HDLC frame boundaries (leviculum
+/// frames every packet `0x7E … 0x7E`, nothing inside escapes to a raw flag)
+/// and queues each frame as one packet, as the matrix's UDP and punched links
+/// carry one RNS packet per datagram. A dropped frame is gone, as a dropped
+/// datagram is: TCP's own retransmission would hide the loss the matrix
+/// sees. Each packet is charged its bytes plus [`NETEM_OVERHEAD_BYTES`] (the
+/// IP and UDP headers netem's rate counts). What others send the node passes
+/// at once. Test-only; off (no rate, no limit, no delay) until capped.
+struct NetemUplink {
+    bytes_per_s: AtomicU64,
+    q: std::sync::Mutex<std::collections::VecDeque<(u64, Vec<u8>)>>,
+    wake: tokio::sync::Notify,
+    conns: std::sync::Mutex<std::collections::HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>,
+    next_conn: AtomicU64,
+    enqueued: AtomicU64,
+    dropped: AtomicU64,
+    sent_packets: AtomicU64,
+    sent_bytes: AtomicU64,
+    backlog_bytes: AtomicU64,
+}
+
+/// netem's `limit`: the packets its queue holds.
+const NETEM_LIMIT_PACKETS: usize = 1000;
+/// What netem's rate counts on top of an RNS packet: IPv4 (20) + UDP (8).
+const NETEM_OVERHEAD_BYTES: u64 = 28;
+
+/// One second of a [`NetemUplink`]'s counters.
+#[derive(Debug, Clone, Copy, Default)]
+struct NetemSecond {
+    enqueued: u64,
+    dropped: u64,
+    sent_packets: u64,
+    sent_bytes: u64,
+    backlog_packets: u64,
+    backlog_bytes: u64,
+}
+
+impl NetemUplink {
+    fn new() -> Arc<Self> {
+        let u = Arc::new(Self {
+            bytes_per_s: AtomicU64::new(0),
+            q: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            wake: tokio::sync::Notify::new(),
+            conns: std::sync::Mutex::new(std::collections::HashMap::new()),
+            next_conn: AtomicU64::new(0),
+            enqueued: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            sent_packets: AtomicU64::new(0),
+            sent_bytes: AtomicU64::new(0),
+            backlog_bytes: AtomicU64::new(0),
+        });
+        let d = Arc::clone(&u);
+        tokio::spawn(async move { d.drain().await });
+        u
+    }
+
+    /// Cap the uplink at `kbit` (0: lift; what is queued then leaves at once).
+    fn cap_kbit(&self, kbit: u64) {
+        self.bytes_per_s.store(kbit * 1000 / 8, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    fn register(&self, tx: mpsc::UnboundedSender<Vec<u8>>) -> u64 {
+        let id = self.next_conn.fetch_add(1, Ordering::SeqCst);
+        self.conns.lock().expect("conns").insert(id, tx);
+        id
+    }
+
+    /// One packet the node sends on `conn`: queued, or tail-dropped when the
+    /// capped queue is full.
+    fn push(&self, conn: u64, pkt: Vec<u8>) {
+        let capped = self.bytes_per_s.load(Ordering::SeqCst) > 0;
+        {
+            let mut q = self.q.lock().expect("q");
+            if capped && q.len() >= NETEM_LIMIT_PACKETS {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            self.backlog_bytes
+                .fetch_add(pkt.len() as u64, Ordering::SeqCst);
+            q.push_back((conn, pkt));
+        }
+        self.enqueued.fetch_add(1, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    /// The one drain: head first, each packet leaving after its
+    /// transmission time at the rate (none uncapped).
+    async fn drain(self: Arc<Self>) {
+        let mut next_free = tokio::time::Instant::now();
+        loop {
+            let head = self.q.lock().expect("q").pop_front();
+            let Some((conn, pkt)) = head else {
+                self.wake.notified().await;
+                continue;
+            };
+            let rate = self.bytes_per_s.load(Ordering::SeqCst);
+            let now = tokio::time::Instant::now();
+            if let Some(us) =
+                ((pkt.len() as u64 + NETEM_OVERHEAD_BYTES) * 1_000_000).checked_div(rate)
+            {
+                next_free = next_free.max(now) + Duration::from_micros(us);
+                tokio::time::sleep_until(next_free).await;
+            } else {
+                next_free = now;
+            }
+            self.backlog_bytes
+                .fetch_sub(pkt.len() as u64, Ordering::SeqCst);
+            self.sent_packets.fetch_add(1, Ordering::SeqCst);
+            self.sent_bytes
+                .fetch_add(pkt.len() as u64 + NETEM_OVERHEAD_BYTES, Ordering::SeqCst);
+            let tx = self.conns.lock().expect("conns").get(&conn).cloned();
+            if let Some(tx) = tx {
+                let _ = tx.send(pkt);
+            }
+        }
+    }
+
+    /// The counters now (cumulative, and the backlog).
+    fn read(&self) -> NetemSecond {
+        NetemSecond {
+            enqueued: self.enqueued.load(Ordering::SeqCst),
+            dropped: self.dropped.load(Ordering::SeqCst),
+            sent_packets: self.sent_packets.load(Ordering::SeqCst),
+            sent_bytes: self.sent_bytes.load(Ordering::SeqCst),
+            backlog_packets: self.q.lock().expect("q").len() as u64,
+            backlog_bytes: self.backlog_bytes.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// Split `buf` (appended to `carry`) into whole HDLC-framed packets: a
+/// packet ends at a `0x7E` that follows at least one non-flag byte, and
+/// carries every byte since the last packet's end, its opening flag
+/// included, so the stream the peer reads is byte-identical when nothing
+/// is dropped.
+fn hdlc_packets(carry: &mut Vec<u8>, buf: &[u8]) -> Vec<Vec<u8>> {
+    const FLAG: u8 = 0x7E;
+    let mut out = Vec::new();
+    for &b in buf {
+        carry.push(b);
+        if b == FLAG && carry.iter().rev().skip(1).any(|x| *x != FLAG) {
+            out.push(std::mem::take(carry));
+        }
+    }
+    out
+}
+
+/// A pipe in front of `port`'s listener whose return direction (the node's
+/// sends) rides `uplink`, packet by packet. Returns the port to dial instead.
+async fn netem_listener(port: u16, uplink: Arc<NetemUplink>) -> u16 {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the netem pipe");
+    let front = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(node) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+                continue;
+            };
+            let _ = client.set_nodelay(true);
+            let _ = node.set_nodelay(true);
+            let (mut client_rx, mut client_tx) = client.into_split();
+            let (mut node_rx, mut node_tx) = node.into_split();
+            // The node's downlink: unshaped.
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut client_rx, &mut node_tx).await;
+            });
+            let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let conn = uplink.register(tx);
+            let up = Arc::clone(&uplink);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let mut carry = Vec::new();
+                while let Ok(n) = node_rx.read(&mut buf).await {
+                    if n == 0 {
+                        return;
+                    }
+                    for pkt in hdlc_packets(&mut carry, &buf[..n]) {
+                        up.push(conn, pkt);
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(bytes) = rx.recv().await {
+                    if client_tx.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    front
+}
+
 /// [`topo`], with node `capped.0`'s uplink a [`CappedUplink`]: every node that
 /// dials it reaches it through [`capped_listener`]. The capped node must dial
 /// nobody (its own outbound connections would bypass the cap).
-#[allow(clippy::too_many_lines)] // `topo`'s body plus the capped pipe
 async fn topo_capped(
     tag: &str,
     n: usize,
@@ -505,6 +711,37 @@ async fn topo_capped(
     dials: &[(usize, usize)],
     canonical: Option<usize>,
     capped: Option<(usize, Arc<CappedUplink>)>,
+) -> (Vec<Node>, Vec<CohortGroup>, tempfile::TempDir) {
+    topo_shaped(
+        tag,
+        n,
+        members,
+        dials,
+        canonical,
+        capped.map(|(c, u)| (c, Shaper::Fluid(u))),
+    )
+    .await
+}
+
+/// The bottleneck in front of a capped node's egress.
+#[derive(Clone)]
+enum Shaper {
+    /// [`CappedUplink`]: a byte rate, no queue limit, nothing dropped.
+    Fluid(Arc<CappedUplink>),
+    /// [`NetemUplink`]: the server matrix's shaper (rate + a packet FIFO
+    /// that tail-drops).
+    Netem(Arc<NetemUplink>),
+}
+
+/// [`topo_capped`] with any [`Shaper`].
+#[allow(clippy::too_many_lines)] // `topo`'s body plus the capped pipe
+async fn topo_shaped(
+    tag: &str,
+    n: usize,
+    members: usize,
+    dials: &[(usize, usize)],
+    canonical: Option<usize>,
+    capped: Option<(usize, Shaper)>,
 ) -> (Vec<Node>, Vec<CohortGroup>, tempfile::TempDir) {
     init_tracing();
     if let Some((c, _)) = &capped {
@@ -537,8 +774,12 @@ async fn topo_capped(
             match &capped {
                 Some((c, uplink)) if c == a => {
                     if capped_port.is_none() {
-                        capped_port =
-                            Some(capped_listener(nodes[*a].port, Arc::clone(uplink)).await);
+                        capped_port = Some(match uplink {
+                            Shaper::Fluid(u) => {
+                                capped_listener(nodes[*a].port, Arc::clone(u)).await
+                            }
+                            Shaper::Netem(u) => netem_listener(nodes[*a].port, Arc::clone(u)).await,
+                        });
                     }
                     peers.push(capped_port.expect("the capped pipe"));
                 }
@@ -5859,4 +6100,437 @@ async fn late_joiners_in_a_room_where_nobody_relays_hear_everyone() {
         eprintln!("{}", room.logs());
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+// ─── 45.3: the whole-uplink cap, as the server matrix applies it ─────────
+
+/// What one [`whole_uplink_cap`] run measured.
+struct UplinkCapRun {
+    /// Per listener: the fraction of m0's frames heard, over the cap.
+    capped: Vec<f64>,
+    /// Per listener: over the cap's first 10 s.
+    first_10s: Vec<f64>,
+    /// Per listener: after the lift (from 2 s after it).
+    lifted: Vec<f64>,
+    /// Per listener: the longest gap between m0's frames under the cap.
+    longest_gap: Vec<Duration>,
+    /// Links torn down (exhausted/timeout/stale) under the cap, every node.
+    torn_under_cap: u64,
+    /// The cap applied (kbit/s), and the server's it stands for.
+    cap_kbit: u64,
+}
+
+/// The frame sequence number `body("w", seq)` carries.
+fn seq_of(bytes: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(bytes.get(..32)?.split(|b| *b == b'.').next()?).ok()?;
+    let rest = s.split("-frame-").nth(1)?;
+    rest.split('-').next()?.parse().ok()
+}
+
+/// **45.3 — the server matrix's capped-uplink cell, in process.** `n`
+/// members in a full mesh, every one publishing (600 B frames, or the leg's
+/// budget, at 30 Hz) with relay on. After a settled baseline m0's WHOLE
+/// uplink ([`NetemUplink`]: one FIFO for everything it sends, 1000 packets,
+/// tail drop) is capped for `cap_s` seconds, then lifted. The cap is the
+/// server's 300 kbit/s scaled by this leg's copy rate to the server's (~190
+/// kbit/s a copy): the same number of copies fit.
+///
+/// Recorded per second and printed: each listener's fraction of m0's frames
+/// heard (by the second m0 SENT them), the shaper's counters, every listener's
+/// parent for m0's stream when it changes, each node's link teardowns by
+/// reason (run with `RUST_LOG=ciris_edge::link_close=debug` for each close's
+/// plane and peer), and m0's `av_plane` deltas per phase.
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::type_complexity
+)]
+async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
+    const SERVER_CAP_KBIT: u64 = 300;
+    const SERVER_COPY_KBIT: u64 = 190;
+    const BASELINE: Duration = Duration::from_secs(15);
+    const AFTER_LIFT: Duration = Duration::from_secs(20);
+    let uplink = NetemUplink::new();
+    let mut dials = Vec::new();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            // (i, j): node j dials node i, so m0 dials nobody.
+            dials.push((i, j));
+        }
+    }
+    let (nodes, groups, _tmp) = topo_shaped(
+        tag,
+        n,
+        n,
+        &dials,
+        None,
+        Some((0, Shaper::Netem(Arc::clone(&uplink)))),
+    )
+    .await;
+    let mut calls = Vec::new();
+    for (i, g) in groups.iter().enumerate() {
+        calls.push(join_loaded(&nodes[i], g, tag, relay_opts(), None).await);
+    }
+    for c in &calls {
+        wait_legs(c, n - 1).await;
+    }
+    let m0 = nodes[0].key.key_id.clone();
+    let m0_stream = calls[0].stream();
+    let frame = calls[0].chunk_plaintext_budget().unwrap_or(240).min(600);
+    let copy_kbit = (frame as u64 + 170 + NETEM_OVERHEAD_BYTES) * 8 * 30 / 1000;
+    let cap_kbit = copy_kbit * SERVER_CAP_KBIT / SERVER_COPY_KBIT;
+    // Every listener's arrivals of m0's frames: (seq, when).
+    let arrivals: Vec<Arc<std::sync::Mutex<Vec<(u64, tokio::time::Instant)>>>> =
+        (1..n).map(|_| Arc::default()).collect();
+    let mut recorders = Vec::new();
+    for (k, c) in calls.iter_mut().enumerate().skip(1) {
+        let mut rx = c.frames().expect("frames");
+        let log = Arc::clone(&arrivals[k - 1]);
+        let from = m0.clone();
+        recorders.push(tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                if f.publisher == from {
+                    if let Some(s) = seq_of(&f.bytes) {
+                        log.lock()
+                            .expect("arrivals")
+                            .push((s, tokio::time::Instant::now()));
+                    }
+                }
+            }
+        }));
+    }
+    // The publishers: every member, 30 Hz; m0's send instants by seq. Every
+    // 250 ms the listeners' parents for m0's stream are read.
+    let sent_at: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>> = Arc::default();
+    let parents_log: Arc<std::sync::Mutex<Vec<(Duration, usize, Option<String>)>>> = Arc::default();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t0 = tokio::time::Instant::now();
+    let publisher = {
+        let sent_at = Arc::clone(&sent_at);
+        let parents_log = Arc::clone(&parents_log);
+        let stop = Arc::clone(&stop);
+        let names: Vec<String> = nodes.iter().map(|x| x.key.key_id.clone()).collect();
+        tokio::spawn(async move {
+            let mut seq = 0u64;
+            let mut last: Vec<Option<String>> = vec![None; calls.len()];
+            let mut tick = tokio::time::interval(FRAME_INTERVAL);
+            while !stop.load(Ordering::SeqCst) {
+                tick.tick().await;
+                for (i, c) in calls.iter_mut().enumerate() {
+                    let mut b = body(if i == 0 { "w" } else { "o" }, seq);
+                    b.resize(frame, b'.');
+                    if i == 0 {
+                        sent_at
+                            .lock()
+                            .expect("sent")
+                            .push(tokio::time::Instant::now());
+                    }
+                    let _ = c.publish(Frame::opaque(b)).await;
+                }
+                if seq.is_multiple_of(8) {
+                    for (k, c) in calls.iter().enumerate().skip(1) {
+                        let p = primary_for(c, m0_stream);
+                        if p != last[k] {
+                            let role = p.as_ref().and_then(|p| names.iter().position(|x| x == p));
+                            parents_log.lock().expect("parents").push((
+                                t0.elapsed(),
+                                k,
+                                role.map(|r| format!("m{r}")),
+                            ));
+                            last[k].clone_from(&p);
+                        }
+                    }
+                }
+                seq += 1;
+            }
+            calls
+        })
+    };
+    // Per-second samples: the shaper, every node's teardowns by reason.
+    let reasons = ["channel_exhausted", "timeout", "stale"];
+    let sampler = {
+        let up = Arc::clone(&uplink);
+        let ms: Vec<EdgeMetrics> = nodes.iter().map(|x| x.metrics.clone()).collect();
+        let stop = Arc::clone(&stop);
+        tokio::spawn(async move {
+            let mut rows: Vec<(u64, NetemSecond, Vec<Vec<u64>>)> = Vec::new();
+            let mut s = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                tokio::time::sleep_until(t0 + Duration::from_secs(s + 1)).await;
+                s += 1;
+                let torn = ms
+                    .iter()
+                    .map(|m| reasons.iter().map(|r| closed_by(m, r)).collect())
+                    .collect();
+                rows.push((s, up.read(), torn));
+            }
+            rows
+        })
+    };
+    tokio::time::sleep(BASELINE).await;
+    let plane_base = nodes[0].metrics.av_plane();
+    let torn_before: u64 = nodes.iter().map(|x| torn_down(&x.metrics)).sum();
+    uplink.cap_kbit(cap_kbit);
+    let cap_on = t0.elapsed();
+    tracing::info!(
+        target: "ciris_edge::link_close",
+        names = ?nodes.iter().enumerate().map(|(i, x)| (format!("m{i}"), x.key.key_id.clone())).collect::<Vec<_>>(),
+        cap_kbit,
+        "W cap on"
+    );
+    tokio::time::sleep(Duration::from_secs(cap_s)).await;
+    let torn_under_cap: u64 =
+        nodes.iter().map(|x| torn_down(&x.metrics)).sum::<u64>() - torn_before;
+    let plane_cap = nodes[0].metrics.av_plane();
+    uplink.cap_kbit(0);
+    let cap_off = t0.elapsed();
+    tracing::info!(target: "ciris_edge::link_close", "W cap off");
+    tokio::time::sleep(AFTER_LIFT).await;
+    stop.store(true, Ordering::SeqCst);
+    let calls = publisher.await.expect("publisher");
+    let rows = sampler.await.expect("sampler");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for r in &recorders {
+        r.abort();
+    }
+    let plane_end = nodes[0].metrics.av_plane();
+    // Per listener, per second m0 sent in: the fraction heard.
+    let sent = sent_at.lock().expect("sent").clone();
+    let sec_of = |i: usize| sent[i].duration_since(t0).as_secs();
+    let last_sec = sent.last().map_or(0, |t| t.duration_since(t0).as_secs());
+    let mut per_sec_sent = vec![0u64; last_sec as usize + 1];
+    for i in 0..sent.len() {
+        per_sec_sent[sec_of(i) as usize] += 1;
+    }
+    let in_window = |i: usize, from: Duration, to: Duration| {
+        let t = sent[i].duration_since(t0);
+        t >= from && t < to
+    };
+    let frac = |got: &std::collections::BTreeSet<u64>, from: Duration, to: Duration| {
+        let want: Vec<usize> = (0..sent.len())
+            .filter(|i| in_window(*i, from, to))
+            .collect();
+        if want.is_empty() {
+            return 1.0;
+        }
+        want.iter().filter(|i| got.contains(&(**i as u64))).count() as f64 / want.len() as f64
+    };
+    let mut capped = Vec::new();
+    let mut first_10s = Vec::new();
+    let mut lifted = Vec::new();
+    let mut longest_gap = Vec::new();
+    let mut table = String::from("[W] heard fraction of m0's frames by send second (cap on at ");
+    let _ = write!(table, "{cap_on:?}, off at {cap_off:?}; cap {cap_kbit} kbit/s for the server's {SERVER_CAP_KBIT}, copy {copy_kbit} kbit/s here)\n[W] s   ");
+    for k in 1..n {
+        let _ = write!(table, " m{k}  ");
+    }
+    table.push('\n');
+    let mut per_listener_secs: Vec<Vec<u64>> = Vec::new();
+    for a in &arrivals {
+        let a = a.lock().expect("arrivals").clone();
+        let got: std::collections::BTreeSet<u64> = a.iter().map(|(s, _)| *s).collect();
+        capped.push(frac(&got, cap_on, cap_off));
+        first_10s.push(frac(&got, cap_on, cap_on + Duration::from_secs(10)));
+        lifted.push(frac(
+            &got,
+            cap_off + Duration::from_secs(2),
+            cap_off + AFTER_LIFT.saturating_sub(Duration::from_secs(1)),
+        ));
+        let mut times: Vec<tokio::time::Instant> = a
+            .iter()
+            .map(|(_, t)| *t)
+            .filter(|t| {
+                let d = t.duration_since(t0);
+                d >= cap_on && d < cap_off
+            })
+            .collect();
+        times.sort();
+        let mut gap = Duration::ZERO;
+        let mut prev = t0 + cap_on;
+        for t in times {
+            gap = gap.max(t.duration_since(prev));
+            prev = t;
+        }
+        gap = gap.max((t0 + cap_off).saturating_duration_since(prev));
+        longest_gap.push(gap);
+        let mut secs = vec![0u64; per_sec_sent.len()];
+        for s in &got {
+            if let Some(i) = usize::try_from(*s).ok().filter(|i| *i < sent.len()) {
+                secs[sec_of(i) as usize] += 1;
+            }
+        }
+        per_listener_secs.push(secs);
+    }
+    for (s, want) in per_sec_sent.iter().enumerate() {
+        let _ = write!(table, "[W] {s:3} ");
+        for l in &per_listener_secs {
+            let _ = write!(table, " {:.2}", l[s] as f64 / (*want).max(1) as f64);
+        }
+        table.push('\n');
+    }
+    eprint!("{table}");
+    let mut prev = NetemSecond::default();
+    let mut prev_torn: Vec<Vec<u64>> = Vec::new();
+    for (s, c, torn) in &rows {
+        let torn_delta: Vec<Vec<u64>> = torn
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                v.iter()
+                    .enumerate()
+                    .map(|(j, x)| x - prev_torn.get(i).map_or(*x, |p| p[j]))
+                    .collect()
+            })
+            .collect();
+        let any_torn = torn_delta.iter().flatten().any(|x| *x > 0);
+        eprintln!(
+            "[W] shaper s={s:3} enq {:4} drop {:4} sent {:4} pkts {:7} B backlog {:4} pkts {:7} B{}",
+            c.enqueued - prev.enqueued,
+            c.dropped - prev.dropped,
+            c.sent_packets - prev.sent_packets,
+            c.sent_bytes - prev.sent_bytes,
+            c.backlog_packets,
+            c.backlog_bytes,
+            if any_torn {
+                format!("  TORN (exhausted, timeout, stale) per node {torn_delta:?}")
+            } else {
+                String::new()
+            }
+        );
+        prev = *c;
+        prev_torn.clone_from(torn);
+    }
+    for (t, k, p) in parents_log.lock().expect("parents").iter() {
+        eprintln!(
+            "[W] parent {t:?} m{k} -> {}",
+            p.as_deref().unwrap_or("none")
+        );
+    }
+    let delta = |a: &std::collections::HashMap<String, u64>,
+                 b: &std::collections::HashMap<String, u64>| {
+        let mut v: Vec<(String, u64)> = b
+            .iter()
+            .map(|(k, x)| (k.clone(), x - a.get(k).copied().unwrap_or(0)))
+            .filter(|(_, x)| *x > 0)
+            .collect();
+        v.sort();
+        v
+    };
+    eprintln!(
+        "[W] m0 av_plane under the cap: {:?}",
+        delta(&plane_base, &plane_cap)
+    );
+    eprintln!(
+        "[W] m0 av_plane after the lift: {:?}",
+        delta(&plane_cap, &plane_end)
+    );
+    eprintln!(
+        "[W] capped {capped:.3?}; first 10 s {first_10s:.3?}; lifted {lifted:.3?}; longest gap {longest_gap:?}; torn under the cap {torn_under_cap}"
+    );
+    drop(calls);
+    UplinkCapRun {
+        capped,
+        first_10s,
+        lifted,
+        longest_gap,
+        torn_under_cap,
+        cap_kbit,
+    }
+}
+
+/// The server matrix's bars for a capped cell.
+fn uplink_cap_bars(r: &UplinkCapRun) -> Vec<String> {
+    let mut failed = Vec::new();
+    for (k, f) in r.capped.iter().enumerate() {
+        if *f < 0.9 {
+            failed.push(format!(
+                "m{} heard {f:.3} of m0 over the cap (bar 0.9)",
+                k + 1
+            ));
+        }
+    }
+    for (k, g) in r.longest_gap.iter().enumerate() {
+        if *g > Duration::from_secs(5) {
+            failed.push(format!("m{} gap {g:?} under the cap (bar 5 s)", k + 1));
+        }
+    }
+    if r.torn_under_cap != 0 {
+        failed.push(format!(
+            "{} links torn down under the cap (bar 0)",
+            r.torn_under_cap
+        ));
+    }
+    for (k, f) in r.lifted.iter().enumerate() {
+        if *f < 0.99 {
+            failed.push(format!("m{} heard {f:.3} after the lift (bar 0.99)", k + 1));
+        }
+    }
+    failed
+}
+
+/// **45.3 W6** — six members, every one publishing, relay on; m0's whole
+/// uplink capped at the server's 300 kbit/s (scaled, see
+/// [`whole_uplink_cap`]) for 90 s, then lifted. The server's bars: each
+/// listener hears ≥ 0.9 of m0 over the cap, no gap over 5 s, no link torn
+/// down under the cap, ≥ 0.99 after the lift. RED on v45.2.1 as the server
+/// sees it (N=6/300: 0.81, teardowns from ~+10 s, the first 10 s at
+/// 0.12-0.14). A 2-minute run on a quiet box: `--ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "45.3 witness, red until the whole-uplink fixes: a 2-minute capped run, on a quiet box"]
+async fn six_members_hear_a_publisher_whose_whole_uplink_is_capped() {
+    let _call = one_call().await;
+    let r = whole_uplink_cap("w6-uplink", 6, 90).await;
+    let failed = uplink_cap_bars(&r);
+    assert!(
+        failed.is_empty(),
+        "W6 at {} kbit/s: {failed:?}; first 10 s {:.3?}",
+        r.cap_kbit,
+        r.first_10s
+    );
+}
+
+/// **45.3 W4** — [`six_members_hear_a_publisher_whose_whole_uplink_is_capped`]
+/// at four members: the control (the server's N=4/300 passes at 0.96), so a
+/// red W6 is the six members, not the shaper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "45.3 witness control: a 2-minute capped run, on a quiet box"]
+async fn four_members_hear_a_publisher_whose_whole_uplink_is_capped() {
+    let _call = one_call().await;
+    let r = whole_uplink_cap("w4-uplink", 4, 90).await;
+    let failed = uplink_cap_bars(&r);
+    assert!(
+        failed.is_empty(),
+        "W4 at {} kbit/s: {failed:?}; first 10 s {:.3?}",
+        r.cap_kbit,
+        r.first_10s
+    );
+}
+
+/// [`hdlc_packets`] cuts a leviculum TCP stream at its frame ends, keeps
+/// every byte (the stream is byte-identical when nothing drops), and carries
+/// a frame split across reads.
+#[test]
+fn the_netem_pipe_cuts_the_stream_at_hdlc_frames_and_keeps_every_byte() {
+    let stream: Vec<u8> = [
+        &[0x7E, 1, 2, 0x7D, 0x5E, 3, 0x7E][..],
+        &[0x7E, 4, 0x7E][..],
+        &[0x7E, 0x7E, 5, 6, 0x7E][..],
+    ]
+    .concat();
+    let mut carry = Vec::new();
+    let mut got = Vec::new();
+    for piece in stream.chunks(4) {
+        got.extend(hdlc_packets(&mut carry, piece));
+    }
+    assert!(carry.is_empty(), "nothing left over: {carry:?}");
+    assert_eq!(
+        got,
+        vec![
+            vec![0x7E, 1, 2, 0x7D, 0x5E, 3, 0x7E],
+            vec![0x7E, 4, 0x7E],
+            vec![0x7E, 0x7E, 5, 6, 0x7E],
+        ]
+    );
+    assert_eq!(got.concat(), stream);
 }
