@@ -6131,9 +6131,20 @@ fn seq_of(bytes: &[u8]) -> Option<u64> {
 /// members in a full mesh, every one publishing (600 B frames, or the leg's
 /// budget, at 30 Hz) with relay on. After a settled baseline m0's WHOLE
 /// uplink ([`NetemUplink`]: one FIFO for everything it sends, 1000 packets,
-/// tail drop) is capped for `cap_s` seconds, then lifted. The cap is the
-/// server's 300 kbit/s scaled by this leg's copy rate to the server's (~190
-/// kbit/s a copy): the same number of copies fit.
+/// tail drop) is capped for `cap_s` seconds, then lifted.
+///
+/// **The kbit/s here are NOT the server's.** This harness's links are
+/// loopback TCP with a link MDU of 431 B, so a frame is the leg's budget
+/// (~246 B), not 600 B in one datagram, and one copy of a stream costs about
+/// 107 kbit/s on the wire here against ~190 kbit/s on the server. The cap is
+/// the server's 300 kbit/s scaled by that ratio (~168 kbit/s), so the same
+/// number of copies fit (1.58), and a copy is the same 30 packets/s, so the
+/// 1000-packet FIFO is a similar depth in seconds. [`NetemUplink`] cuts the
+/// TCP stream at its frame ends and tail-drops whole frames, as netem drops
+/// whole datagrams on the server's UDP links.
+///
+/// Known gap: no punched (UDP) interfaces in this harness, so an interface
+/// lost behind the queue (and its links with it) cannot show here.
 ///
 /// Recorded per second and printed: each listener's fraction of m0's frames
 /// heard (by the second m0 SENT them), the shaper's counters, every listener's
@@ -6384,14 +6395,19 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64) -> UplinkCapRun {
             })
             .collect();
         let any_torn = torn_delta.iter().flatten().any(|x| *x > 0);
+        // The backlog in seconds at the cap rate (what a packet queued now
+        // waits: the shed notice's delay). Rows outside the cap read it at
+        // the cap rate too.
+        let cap_rate = cap_kbit * 1000 / 8;
         eprintln!(
-            "[W] shaper s={s:3} enq {:4} drop {:4} sent {:4} pkts {:7} B backlog {:4} pkts {:7} B{}",
+            "[W] shaper s={s:3} enq {:4} drop {:4} sent {:4} pkts {:7} B backlog {:4} pkts {:7} B {:6.2} s{}",
             c.enqueued - prev.enqueued,
             c.dropped - prev.dropped,
             c.sent_packets - prev.sent_packets,
             c.sent_bytes - prev.sent_bytes,
             c.backlog_packets,
             c.backlog_bytes,
+            (c.backlog_bytes + c.backlog_packets * NETEM_OVERHEAD_BYTES) as f64 / cap_rate.max(1) as f64,
             if any_torn {
                 format!("  TORN (exhausted, timeout, stale) per node {torn_delta:?}")
             } else {
