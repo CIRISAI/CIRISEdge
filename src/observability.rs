@@ -1123,6 +1123,10 @@ pub const AV_CHUNK_WITHHELD_DRAIN: &str = "av_chunk_withheld_drain";
 /// 45.3 row DR — an identity-plane send (an envelope) that waited on a call
 /// draining this node's backlogged uplink.
 pub const AV_BULK_DEFERRED_DRAIN: &str = "av_bulk_deferred_drain";
+/// 45.3 row STALE — one media chunk (own or relayed, audio included) not
+/// handed to a backlogged uplink because it would reach its receivers past
+/// their media budget.
+pub const AV_CHUNK_DROPPED_STALE_AT_SENDER: &str = "av_chunk_dropped_stale_at_sender";
 /// G8 — a periodic offer not sent on a leg whose oldest unproved Channel
 /// message has waited past its floor by `UPLINK_BACKLOG_MS`: it would only
 /// queue behind the backlog and spend that link's retry budget.
@@ -3059,6 +3063,7 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     ALM_DRAIN_ENTERED,
     AV_CHUNK_WITHHELD_DRAIN,
     AV_BULK_DEFERRED_DRAIN,
+    AV_CHUNK_DROPPED_STALE_AT_SENDER,
     ALM_OFFER_HELD_BACKLOG,
     ALM_DEPARTURE_CONGESTION,
     ALM_LATE_MOVE,

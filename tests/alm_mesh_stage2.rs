@@ -6451,7 +6451,15 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
                 next_video += FRAME_INTERVAL;
                 for (i, c) in calls.iter_mut().enumerate() {
                     let mut b = body(if i == 0 { "w" } else { "o" }, seq);
-                    b.resize(frame, b'.');
+                    // One fragment, then two: 1.5 packets a frame.
+                    b.resize(
+                        if seq.is_multiple_of(2) {
+                            frame
+                        } else {
+                            2 * frame - 16
+                        },
+                        b'.',
+                    );
                     let b = Frame {
                         codec_id: ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED,
                         layer: ChunkLayer::BASE,
@@ -6570,13 +6578,16 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     tokio::time::sleep(Duration::from_secs(5)).await;
     let (p2, b2) = uplink.media_totals();
     let per_packet = (b2 - b1) / (p2 - p1).max(1) + NETEM_OVERHEAD_BYTES;
-    let copy_kbit = per_packet * 30 * 8 / 1000;
-    let cap_kbit = copy_kbit * SERVER_CAP_KBIT / SERVER_COPY_KBIT;
-    // The FIFO's limit scaled by the same ratio as the rate: a full queue is
-    // the same SECONDS as the server's 1000 packets at 300 kbit/s (control,
-    // proof and keepalive packets keep their size here, so 1000 packets at
-    // the scaled rate were ~1.7x the server's seconds).
-    let limit = NETEM_LIMIT_PACKETS as u64 * cap_kbit / SERVER_CAP_KBIT;
+    // A copy: 1.5 video packets a frame at 30 Hz (frames alternate one and
+    // two fragments, so a copy is ~190 kbit/s, the server's codec's).
+    let copy_kbit = per_packet * 45 * 8 / 1000;
+    let _ = SERVER_COPY_KBIT;
+    // The server's cell as it is: 300 kbit/s, 1000 packets. Audio and
+    // control cost what they cost per packet whatever the cap, so the cap is
+    // NOT scaled (scaled, one audio copy was 71 % of it, against 47 % on the
+    // server).
+    let cap_kbit = SERVER_CAP_KBIT;
+    let limit = NETEM_LIMIT_PACKETS as u64;
     uplink.set_limit(limit);
     // (b) The server's non-media that this harness lacks (replication rounds
     // and replies on the identity links): `bulk_kbit_server` of the server's

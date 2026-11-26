@@ -304,7 +304,10 @@ counts handshakes whose link closed in the queue: they cost no crypto.
    second.
 2. `alm_drain_entered` in `av_plane` counts drain episodes;
    `av_chunk_withheld_drain` counts the media chunks held back. Control is
-   never withheld.
+   never withheld. Over 800 ms, `av_chunk_dropped_stale_at_sender` counts
+   media (audio included) not sent because it would arrive stale (row
+   STALE); `av_bulk_deferred_drain` counts identity-plane sends that waited
+   on a drain.
 3. The INFO lines "A/V uplink backlogged" and "A/V uplink drained" mark each
    episode.
 

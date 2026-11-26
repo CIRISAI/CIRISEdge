@@ -2967,7 +2967,7 @@ impl Call {
         Shared::lock(&self.shared.alm).tier()
     }
 
-    /// Test seam: row DR off (the bench's no-drain baseline).
+    /// Test seam: rows DR, STALE and AGE off (the bench's baseline).
     #[doc(hidden)]
     pub fn set_drain_off_for_test(&self, off: bool) {
         Shared::lock(&self.shared.alm).set_drain_off_for_test(off);
@@ -4185,11 +4185,20 @@ fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
     }
 }
 
-/// 45.3 row DR — what the drain still sends: audio (codec-opaque chunks)
-/// only. A base-layer video chunk is video: on a single-layer stream base is
-/// all of it, and passing it would drain nothing.
-fn drain_withholds(shared: &Shared, codec_id: u8) -> bool {
-    codec_id != crate::transport::realtime_av::CODEC_OPAQUE && Shared::lock(&shared.alm).draining()
+/// 45.3 rows STALE and DR — whether a media chunk of `codec_id` is held
+/// back from the uplink now, and why (its counter): past the receivers'
+/// budget nothing is sent (row STALE, audio included); while draining, only
+/// audio (codec-opaque) is (row DR: a base-layer video chunk is video, and on
+/// a single-layer stream base is all of it). Control never comes here.
+fn media_held_back(shared: &Shared, codec_id: u8) -> Option<&'static str> {
+    let a = Shared::lock(&shared.alm);
+    if a.sends_stale() {
+        Some(crate::observability::AV_CHUNK_DROPPED_STALE_AT_SENDER)
+    } else if codec_id != crate::transport::realtime_av::CODEC_OPAQUE && a.draining() {
+        Some(crate::observability::AV_CHUNK_WITHHELD_DRAIN)
+    } else {
+        None
+    }
 }
 
 /// One own chunk, sealed and signed, out on the primary publisher's legs
@@ -4211,8 +4220,8 @@ async fn send_own_chunk(
         .unwrap_or(u64::MAX);
     let legs_now = publisher.dispatcher_mut().subscriber_ids();
     exclude.extend(stalled_channel_legs(shared, &legs_now));
-    if drain_withholds(shared, codec_id) {
-        shared.count(crate::observability::AV_CHUNK_WITHHELD_DRAIN);
+    if let Some(why) = media_held_back(shared, codec_id) {
+        shared.count(why);
         exclude.clone_from(&legs_now);
     }
     {
@@ -5846,7 +5855,7 @@ async fn pump(
         // queue made it so. Dropped and counted like a per-hop stale chunk,
         // never delivered and never relayed on. The per-hop queue test above
         // stands beside it.
-        if is_stale_end_to_end(latency_ms) {
+        if is_stale_end_to_end(latency_ms) && !Shared::lock(&shared.alm).queue_rules_off() {
             Shared::lock(&shared.alm).counts.stale_dropped += 1;
             shared.count(crate::observability::AV_FRAME_STALE_DROPPED);
             continue;
@@ -6344,9 +6353,10 @@ async fn forward(
     if targets.is_empty() {
         return;
     }
-    // 45.3 row DR — a relay on a backlogged uplink forwards audio only too.
-    if drain_withholds(shared, inner.codec_id()) {
-        shared.count(crate::observability::AV_CHUNK_WITHHELD_DRAIN);
+    // 45.3 rows STALE and DR — a relay on a backlogged uplink holds back
+    // what its own media would be.
+    if let Some(why) = media_held_back(shared, inner.codec_id()) {
+        shared.count(why);
         return;
     }
     let mut exclude: Vec<String> = legs
