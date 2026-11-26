@@ -8758,9 +8758,12 @@ impl ReticulumTransport {
     /// 45.3 row DR — an identity-plane send (an envelope: replication rounds
     /// and replies, chat, anything not call control or call media) waits
     /// while a call drains this node's backlogged uplink, so the bulk does
-    /// not take the room the withheld video freed. Deferred, never dropped:
-    /// at most [`CALL_DRAIN_BULK_YIELD_MAX`], under a replication round's
-    /// 10 s timeout, so a peer waiting on an answer is late, not timed out.
+    /// not take the room the withheld video freed. Deferred, never dropped,
+    /// for as long as the drain lasts: a bound let the deferred sends out in
+    /// bursts every bound (8 s held the bench's bulk at ~75 kbit/s under a
+    /// whole-cap drain, more than it sent unheld). The cost: a peer waiting
+    /// on a reply past its 10 s replication round timeout abandons that
+    /// round and retries it after its backoff, once the call drains.
     pub(crate) async fn yield_to_call_drain(&self) {
         if self.call_drains.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             return;
@@ -8768,13 +8771,18 @@ impl ReticulumTransport {
         if let Some(m) = self.metrics.get() {
             m.inc_av_plane(crate::observability::AV_BULK_DEFERRED_DRAIN);
         }
-        let deadline = tokio::time::Instant::now() + CALL_DRAIN_BULK_YIELD_MAX;
+        let deadline = tokio::time::Instant::now() + CALL_DRAIN_BULK_SAFETY;
         while self.call_drains.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             let wake = self.call_drain_clear.notified();
             if self.call_drains.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 break;
             }
             if tokio::time::timeout_at(deadline, wake).await.is_err() {
+                tracing::warn!(
+                    drains = self.call_drains.load(std::sync::atomic::Ordering::SeqCst),
+                    "an identity-plane send waited a minute on a call's drain; sent anyway \
+                     (a drain count that never returns to zero would hold every send) (45.3)"
+                );
                 break;
             }
         }
@@ -13455,10 +13463,10 @@ pub struct AvLinkDiag {
     pub pacing_rejections: u64,
 }
 
-/// 45.3 row DR — the longest an identity-plane send waits on a call's drain
-/// ([`ReticulumTransport::yield_to_call_drain`]): under the replication
-/// round's 10 s timeout.
-pub const CALL_DRAIN_BULK_YIELD_MAX: Duration = Duration::from_secs(8);
+/// 45.3 row DR — the safety net on [`ReticulumTransport::yield_to_call_drain`]:
+/// not a pacing bound (a send waits for the drain to end), only what keeps a
+/// drain count that never came back to zero from holding every send.
+pub const CALL_DRAIN_BULK_SAFETY: Duration = Duration::from_mins(1);
 
 /// G8 C — whether a link attached to `attached` rode the punched interface
 /// `released`: only a link known to be on exactly it. A link whose interface
