@@ -1890,6 +1890,8 @@ struct Shared {
     /// ALM C5 — the oldest frame age seen in the inbound queues this window
     /// (ms), for the ladder's `edge:av_queue_age` signal.
     queue_age_ms: AtomicU64,
+    /// 45.3 row DR — each out leg's [`alm::SendClock`].
+    send_clocks: StdMutex<HashMap<[u8; 16], alm::SendClock>>,
     /// G8 — rung when a fan-out parks a chunk: the flusher retries it with
     /// the publisher lock taken briefly, never inside `publish`.
     parked_wake: tokio::sync::Notify,
@@ -2674,6 +2676,7 @@ impl Call {
             own_share_codecs: StdMutex::new(HashMap::new()),
             leg_rates: StdMutex::new(HashMap::new()),
             queue_age_ms: AtomicU64::new(0),
+            send_clocks: StdMutex::new(HashMap::new()),
             parked_wake: tokio::sync::Notify::new(),
             path_up_mid_dial: StdMutex::new(std::collections::HashSet::new()),
             evidence_at: StdMutex::new(HashMap::new()),
@@ -2944,6 +2947,15 @@ impl Call {
     #[must_use]
     pub fn service_tier(&self) -> crate::load_ladder::ServiceTier {
         Shared::lock(&self.shared.alm).tier()
+    }
+
+    /// 45.3 row DR — whether this call withholds media but audio now (its
+    /// uplink reads backlogged), and the last backlog reading (ms past the
+    /// RTT floor, `None` when nothing was outstanding).
+    #[must_use]
+    pub fn uplink_drain(&self) -> (bool, Option<u64>) {
+        let a = Shared::lock(&self.shared.alm);
+        (a.draining(), a.uplink_backlog_ms())
     }
 
     /// Every leg this node has, with what carries it (a punched direct UDP
@@ -4083,6 +4095,71 @@ async fn send_pieces(
     Ok(outcome.into_iter().collect())
 }
 
+/// 45.3 row DR — read the uplink backlog this tick and fold it into the
+/// drain: per leg, the oldest unproved Channel message's age FROM ITS SEND
+/// ([`alm::SendClock`]) past the leg's RTT floor; the reading is the least of
+/// the kept legs' (a backlog every kept leg sees is the uplink's, one slow
+/// peer is not), or of every measurable leg when no leg is kept; `None` when
+/// no message is outstanding on any of them.
+fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
+    let kept = Shared::lock(&shared.alm).kept_legs();
+    let now = Shared::lock(&shared.alm).now_ms();
+    let mut kept_ages: Vec<u64> = Vec::new();
+    let mut all_ages: Vec<u64> = Vec::new();
+    {
+        let mut clocks = Shared::lock(&shared.send_clocks);
+        clocks.retain(|l, _| legs.iter().any(|(_, x)| x == l));
+        for (peer, link) in legs {
+            let Some(st) = shared.transport.av_link_stats(link) else {
+                continue;
+            };
+            let clock = clocks.entry(*link).or_default();
+            if let Some(last) = st.last_sent_seq {
+                clock.note(now, last);
+            }
+            let Some(oldest) = st.oldest_unacked_seq else {
+                continue;
+            };
+            let Some(age) = clock.age_of(now, oldest) else {
+                continue;
+            };
+            let over = age.saturating_sub(st.min_rtt_ms.unwrap_or(0));
+            all_ages.push(over);
+            if kept.contains(peer) {
+                kept_ages.push(over);
+            }
+        }
+    }
+    let reading = if kept_ages.is_empty() {
+        all_ages.into_iter().min()
+    } else {
+        kept_ages.into_iter().min()
+    };
+    let changed = Shared::lock(&shared.alm).observe_uplink_backlog(reading);
+    if let Some(m) = &shared.metrics {
+        m.telemetry.set_uplink_backlog_ms(reading.unwrap_or(0));
+    }
+    match changed {
+        Some(true) => tracing::info!(
+            node = %shared.own,
+            backlog_ms = reading.unwrap_or(0),
+            "A/V uplink backlogged: withholding media but audio until it drains (45.3 row DR)"
+        ),
+        Some(false) => tracing::info!(
+            node = %shared.own,
+            "A/V uplink drained: media resumes (45.3 row DR)"
+        ),
+        None => {}
+    }
+}
+
+/// 45.3 row DR — what the drain still sends: audio (codec-opaque chunks)
+/// only. A base-layer video chunk is video: on a single-layer stream base is
+/// all of it, and passing it would drain nothing.
+fn drain_withholds(shared: &Shared, codec_id: u8) -> bool {
+    codec_id != crate::transport::realtime_av::CODEC_OPAQUE && Shared::lock(&shared.alm).draining()
+}
+
 /// One own chunk, sealed and signed, out on the primary publisher's legs
 /// (v45: the primary's or a share's; a share has no legs of its own). ALM:
 /// `stream` goes only to the members that hold a commitment on it (a
@@ -4102,6 +4179,10 @@ async fn send_own_chunk(
         .unwrap_or(u64::MAX);
     let legs_now = publisher.dispatcher_mut().subscriber_ids();
     exclude.extend(stalled_channel_legs(shared, &legs_now));
+    if drain_withholds(shared, codec_id) {
+        shared.count(crate::observability::AV_CHUNK_WITHHELD_DRAIN);
+        exclude.clone_from(&legs_now);
+    }
     {
         let alm = Shared::lock(&shared.alm);
         if alm.tier().own_call_audio_only() && !base_or_audio {
@@ -6209,6 +6290,11 @@ async fn forward(
     if targets.is_empty() {
         return;
     }
+    // 45.3 row DR — a relay on a backlogged uplink forwards audio only too.
+    if drain_withholds(shared, inner.codec_id()) {
+        shared.count(crate::observability::AV_CHUNK_WITHHELD_DRAIN);
+        return;
+    }
     let mut exclude: Vec<String> = legs
         .iter()
         .filter(|l| !targets.contains(*l))
@@ -6818,6 +6904,7 @@ async fn alm_tick(
         }
     }
     unproved.retain(|l, _| legs.iter().any(|(_, x)| x == l));
+    uplink_backlog(shared, &legs);
     {
         let ins: Vec<[u8; 16]> = Shared::lock(&shared.in_links).keys().copied().collect();
         Shared::lock(&shared.evidence_at)

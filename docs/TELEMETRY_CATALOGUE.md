@@ -295,6 +295,19 @@ counts handshakes whose link closed in the queue: they cost no crypto.
 7. `Call.alm_log()` in Python returns the hash, the count and the tail while the
    call lives. The tail names peers: it is for the owner's session only.
 
+### Why did this call's video stop while audio went on?
+
+1. `alm_uplink_backlog_ms` is the uplink backlog this node reads on its kept
+   legs: the oldest unproved Channel message, aged from its send, past the
+   leg's RTT floor. At or over 400 the call drains (45.3 row DR): it sends
+   only audio, its own and relayed, until the reading stays under 200 for a
+   second.
+2. `alm_drain_entered` in `av_plane` counts drain episodes;
+   `av_chunk_withheld_drain` counts the media chunks held back. Control is
+   never withheld.
+3. The INFO lines "A/V uplink backlogged" and "A/V uplink drained" mark each
+   episode.
+
 ### Why is this call at another epoch than its room?
 
 1. A call runs at its room group's stored head (45.3). Each watch tick (250 ms)
@@ -606,6 +619,7 @@ address.
 | `direct_link_proposing` | `ciris.edge.direct_link.proposing` | gauge | count | operator-only |
 | `alm_active_calls` | `ciris.edge.alm.active_calls` | gauge | count | operator-only |
 | `alm_c3_peers` | `ciris.edge.alm.c3_peers` | gauge | count | operator-only |
+| `alm_uplink_backlog_ms` | `ciris.edge.alm.uplink_backlog` | gauge | milliseconds | operator-only |
 | `decision_row_unheard_total` | `ciris.edge.decision_row.unheard` | counter | count | operator-only |
 | `decision_row_subscribers` | `ciris.edge.decision_row.subscribers` | gauge | count | operator-only |
 | `group_backfill_rows_read_total` | `ciris.edge.group_backfill.rows_read` | counter | count | operator-only |

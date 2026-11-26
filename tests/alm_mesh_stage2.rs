@@ -6317,16 +6317,35 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         Some((0, Shaper::Netem(Arc::clone(&uplink)))),
     )
     .await;
+    // Every member publishes VIDEO (framed, single-layer base) with a codec
+    // map, as a camera does: the drain (45.3 row DR) withholds video and
+    // passes audio, and a stream of codec-opaque frames reads as audio.
+    let camera = || CallOptions {
+        relay: true,
+        codecs: Some(
+            ciris_edge::transport::av_chunk_auth::CodecMap::new([
+                ciris_edge::transport::av_chunk_auth::CodecToken::Opus,
+                ciris_edge::transport::av_chunk_auth::CodecToken::H264,
+            ])
+            .expect("map"),
+        ),
+        ..CallOptions::default()
+    };
     let mut calls = Vec::new();
     for (i, g) in groups.iter().enumerate() {
-        calls.push(join_loaded(&nodes[i], g, tag, relay_opts(), None).await);
+        calls.push(join_loaded(&nodes[i], g, tag, camera(), None).await);
     }
     for c in &calls {
         wait_legs(c, n - 1).await;
     }
+    // Both bindings from every member (v2 carries the framing).
+    for c in &calls {
+        wait_bound(c, 2 * (n as u64 - 1)).await;
+    }
     let m0 = nodes[0].key.key_id.clone();
     let m0_stream = calls[0].stream();
-    let frame = calls[0].chunk_plaintext_budget().unwrap_or(240).min(600);
+    // One fragment a frame: the budget less the framing marker.
+    let frame = calls[0].chunk_plaintext_budget().unwrap_or(240).min(600) - 8;
     // m0's own host reads its frames, as a real host does.
     let m0_drain = {
         let mut rx = calls[0].frames().expect("m0's frames");
@@ -6375,13 +6394,18 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
                 for (i, c) in calls.iter_mut().enumerate() {
                     let mut b = body(if i == 0 { "w" } else { "o" }, seq);
                     b.resize(frame, b'.');
+                    let b = Frame {
+                        codec_id: ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED,
+                        layer: ChunkLayer::BASE,
+                        bytes: b,
+                    };
                     if i == 0 {
                         sent_at
                             .lock()
                             .expect("sent")
                             .push(tokio::time::Instant::now());
                     }
-                    let _ = c.publish(Frame::opaque(b)).await;
+                    let _ = c.publish(b).await;
                 }
                 if seq.is_multiple_of(30) {
                     let c = &calls[0];
@@ -6390,7 +6414,7 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
                         c.legs().len(),
                         c.alm_own_children().len(),
                         c.relayed_to().len(),
-                        format!("{:?}", c.service_tier()),
+                        format!("{:?} drain {:?}", c.service_tier(), c.uplink_drain()),
                     ));
                 }
                 if seq.is_multiple_of(8) {
