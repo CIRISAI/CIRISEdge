@@ -6270,13 +6270,16 @@ fn seq_of(bytes: &[u8]) -> Option<u64> {
 ///
 /// **The kbit/s here are NOT the server's.** This harness's links are
 /// loopback TCP with a link MDU of 431 B, so a frame is the leg's budget
-/// (~246 B), not 600 B in one datagram, and one copy of a stream costs about
-/// 107 kbit/s on the wire here against ~190 kbit/s on the server. The cap is
-/// the server's 300 kbit/s scaled by that ratio (~168 kbit/s), so the same
-/// number of copies fit (1.58), and a copy is the same 30 packets/s, so the
-/// 1000-packet FIFO is a similar depth in seconds. [`NetemUplink`] cuts the
-/// TCP stream at its frame ends and tail-drops whole frames, as netem drops
-/// whole datagrams on the server's UDP links.
+/// (246 B), not 600 B in one datagram. One copy is MEASURED in the
+/// baseline's last 5 s (a media packet is ~532 B on the wire with netem's
+/// 28 B, so ~127 kbit/s against ~190 on the server), and the cap is the
+/// server's 300 kbit/s scaled by that ratio (~200 kbit/s), so the same
+/// number of copies fit (1.58). The FIFO limit is scaled the same way
+/// (~666 packets), so a full queue is the server's seconds. [`NetemUplink`]
+/// cuts the TCP stream at its frame ends and tail-drops whole frames, as
+/// netem drops whole datagrams on the server's UDP links. The server's
+/// replication load, which this harness lacks, is added as identity-link
+/// bulk ([`W_BULK_KBIT_SERVER`]).
 ///
 /// Known gap: no punched (UDP) interfaces in this harness, so an interface
 /// lost behind the queue (and its links with it) cannot show here.
