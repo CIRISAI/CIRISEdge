@@ -630,11 +630,6 @@ impl AlmState {
         self.drain_off_for_test = off;
     }
 
-    /// Whether the queue rules (DR, STALE, AGE) are off (a test seam).
-    pub(super) fn queue_rules_off(&self) -> bool {
-        self.drain_off_for_test
-    }
-
     /// 45.3 row DR — whether this node withholds media now.
     pub(super) fn draining(&self) -> bool {
         self.drain.active()
