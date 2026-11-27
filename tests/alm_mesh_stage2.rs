@@ -6889,7 +6889,14 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
                         Arc::clone(&in_flight),
                     );
                     tokio::spawn(async move {
-                        let _ = t.send(&to, &blob).await;
+                        // Bulk replication rows (chat, scores): edge classes
+                        // them BULK from their row family; this stand-in says
+                        // so itself (an unclassed send is FIRST).
+                        let _ = ciris_edge::transport::egress_budget::sending_as(
+                            ciris_edge::transport::egress_budget::SendClass::Bulk,
+                            t.send(&to, &blob),
+                        )
+                        .await;
                         f.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
