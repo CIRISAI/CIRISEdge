@@ -4894,9 +4894,15 @@ async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
 
 /// 45.3 — the share of the direct child's fresh frames each relayed listener
 /// must get after the settle in
-/// [`a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed`].
-/// PROVISIONAL (0.0 = report only) until a run's numbers set it.
-const RELAYED_FRESH_SHARE: f64 = 0.0;
+/// [`a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed`]. The
+/// relayed ones hear the same copy one hop later, so they lose only what the
+/// relay's extra hop drops or turns stale: on this bench, 13 runs (10 alone,
+/// 3 under `taskset -c 0`), the worst relayed listener got 0.964 of the
+/// direct child's count (541 of 561 over 28.4 s settled) and the median
+/// about 0.99. 0.9 is about three times the worst shortfall seen: a relay
+/// whose hop pushes a tenth of the direct child's fresh frames past the
+/// budget is not relaying the one copy the cap carries.
+const RELAYED_FRESH_SHARE: f64 = 0.9;
 
 /// **G8 slow start — a call that STARTS on a capped uplink.** The same
 /// room and cap as [`a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed`]

@@ -1690,6 +1690,18 @@ impl AlmState {
         self.sync_upstream(s);
     }
 
+    /// 45.3 row AGE — a received frame of `stream` stamped `source_ms` by its
+    /// publisher: how far above the stream's RM1 floor it is NOW (`None`
+    /// before the stream's first chunk set a floor). Read at hand-out to the
+    /// host: what the pump passed can still go stale waiting on its other
+    /// fragments or the reorder window.
+    pub(super) fn latency_now(&self, stream: StreamId, source_ms: u64) -> Option<i64> {
+        let floor = self.min_offset.get(&stream)?.floor();
+        #[allow(clippy::cast_possible_wrap)]
+        let offset = crate::transport::av_chunk_auth::unix_ms_now() as i64 - source_ms as i64;
+        Some(offset.saturating_sub(floor))
+    }
+
     /// 45.3 row AGE — a chunk of `stream` was dropped here as stale end to
     /// end, `latency_ms` above its floor.
     pub(super) fn note_stale_end_to_end(&mut self, stream: StreamId, latency_ms: i64) {

@@ -6645,10 +6645,28 @@ async fn reorder_loop(
         if rx_pub.take_due(now) {
             legs::publish_rx(&shared, &mut rx, &mut window, &frames_of, now);
         }
+        // 45.3 row AGE at presentation: a whole frame is judged again as it
+        // is handed out. The pump judged each chunk on arrival; a frame
+        // waiting on its other fragments or the reorder window can pass that
+        // and still reach the host stale (837-918 ms above the floor on the
+        // capped bench), and the host is never handed stale media.
+        let stale_now: Vec<bool> = {
+            let a = Shared::lock(&shared.alm);
+            let off = a.queue_rules_off();
+            whole
+                .iter()
+                .map(|f| !off && is_stale_end_to_end(a.latency_now(f.stream, f.source_ts_ms)))
+                .collect()
+        };
         // Delivery to the host is lossy by design: a host that is not
         // reading loses the newest whole frames, counted, and this stage
         // (and every pump behind it) never waits on it.
-        for f in whole {
+        for (f, stale) in whole.into_iter().zip(stale_now) {
+            if stale {
+                Shared::lock(&shared.alm).counts.stale_dropped += 1;
+                shared.count(crate::observability::AV_FRAME_STALE_DROPPED);
+                continue;
+            }
             match frames.try_send(f) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
