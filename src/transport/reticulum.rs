@@ -8744,13 +8744,25 @@ impl ReticulumTransport {
     /// and after control, audio and video. No budget in force, no wait. A
     /// peer waiting on a reply past its 10 s replication round timeout under
     /// a long cap abandons that round and retries it after its backoff.
-    async fn wait_egress_bulk(&self, bytes: usize) {
+    /// 45.3 — an identity-plane send under the egress budget, by its class
+    /// ([`crate::transport::egress_budget::current_send_class`]): FIRST is
+    /// charged like call control and never held; BULK waits its turn within
+    /// the floor.
+    async fn wait_egress(&self, bytes: usize) {
+        use crate::transport::egress_budget::{current_send_class, Class, SendClass};
         // An envelope rides a Resource or Channel parts: ~15 % more on the
         // wire, plus a packet header per MDU.
         let wire = bytes + bytes / 7 + 64;
-        if self.egress_budget.wait_bulk(wire).await {
-            if let Some(m) = self.metrics.get() {
-                m.inc_av_plane(crate::observability::AV_BULK_DEFERRED_DRAIN);
+        match current_send_class() {
+            SendClass::First => {
+                let _ = self.egress_budget.take(Class::Control, wire);
+            }
+            SendClass::Bulk => {
+                if self.egress_budget.wait_bulk(wire).await {
+                    if let Some(m) = self.metrics.get() {
+                        m.inc_av_plane(crate::observability::AV_BULK_DEFERRED_DRAIN);
+                    }
+                }
             }
         }
     }
@@ -11766,8 +11778,8 @@ impl Transport for ReticulumTransport {
         destination_key_id: &str,
         envelope_bytes: &[u8],
     ) -> Result<TransportSendOutcome, TransportError> {
-        // 45.3 — identity-plane sends are bulk under the egress budget.
-        self.wait_egress_bulk(envelope_bytes.len()).await;
+        // 45.3 — identity-plane sends under the egress budget, by class.
+        self.wait_egress(envelope_bytes.len()).await;
         // Lifecycle — refused while suspended, cancelled if a suspend lands.
         self.lifecycle
             .guard(self.send_live(destination_key_id, envelope_bytes))
@@ -11780,7 +11792,7 @@ impl Transport for ReticulumTransport {
         path: &crate::transport::ReplyPath,
         envelope_bytes: &[u8],
     ) -> Result<TransportSendOutcome, TransportError> {
-        self.wait_egress_bulk(envelope_bytes.len()).await;
+        self.wait_egress(envelope_bytes.len()).await;
         self.lifecycle
             .guard(self.send_on_reply_path_live(destination_key_id, path, envelope_bytes))
             .await
@@ -11792,7 +11804,7 @@ impl Transport for ReticulumTransport {
         path: &crate::transport::ReplyPath,
         envelope_bytes: &[u8],
     ) -> Result<TransportSendOutcome, TransportError> {
-        self.wait_egress_bulk(envelope_bytes.len()).await;
+        self.wait_egress(envelope_bytes.len()).await;
         self.lifecycle
             .guard(self.send_on_reply_path_only_live(destination_key_id, path, envelope_bytes))
             .await

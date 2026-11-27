@@ -130,19 +130,31 @@ mod legs;
 mod rxmove;
 pub use alm::{AlmCounts, AlmParents, RelayedTo, CANONICAL_AV_FALLBACK};
 
-/// ALM C5 — media older than this in the inbound queue is dropped by age
-/// (oldest first) before it is opened: twice [`REORDER_WINDOW_MAX`], past
-/// which the reorder window would skip it anyway.
+/// **The live-media staleness budget** (CC's text names it; 800 ms): live
+/// media older than this is of no use to a listener. Row AGE (receivers and
+/// relays: never delivered, never relayed on), row STALE (the sender: never
+/// handed to the uplink), and ALM C5 (the inbound queue, dropped oldest
+/// first before it is opened: twice [`REORDER_WINDOW_MAX`], past which the
+/// reorder window would skip it anyway) all judge against it.
+///
+/// Scope (CC review): AGE and STALE apply on the LIVE PUSH path, for
+/// presentation, and to profile-0 (live) streams only. A stored chunk read
+/// back later is not judged by it, and a profile-1 (accountable) stream is
+/// exempt when edge publishes one; edge publishes no stream profile today,
+/// so every stream it carries is profile 0.
 pub const MEDIA_STALE_BUDGET: Duration = Duration::from_millis(800);
 /// 45.3 row AGE — whether a media chunk whose latency reads `latency_ms`
-/// above its stream's RM1 floor is stale: past [`MEDIA_STALE_BUDGET`]. The
-/// floor is the least `wall − source_ts` this receiver has seen for the
-/// stream and only ever falls on a better sample (RM1), so a ±5 min skew
-/// between the hosts (CC 2.6.7) is in the floor, not the latency. A stream
-/// that is ALREADY late when this receiver first hears it reads its late
-/// offset as the floor until one faster chunk arrives: such media passes
-/// (it is not known stale) until then. Each receiver keeps its own floor: a
-/// relay's never travels.
+/// above its AGE floor is stale: past [`MEDIA_STALE_BUDGET`]. The floor is
+/// the least `wall − source_ts` this receiver has seen for the stream IN
+/// THIS EPOCH (CC review: the floor's lifetime is one (stream, epoch), so a
+/// floor taught wrong, by a publisher clock that stepped for one chunk,
+/// lasts at most to the next roll) and only ever falls on a better sample
+/// (RM1, with its drift re-anchor), so a ±5 min skew between the hosts (CC
+/// 2.6.7) is in the floor, not the latency. A stream that is ALREADY late
+/// when this receiver first hears it in an epoch reads its late offset as
+/// the floor until one faster chunk arrives: such media passes (it is not
+/// known stale) until then. Each receiver keeps its own floor: a relay's
+/// never travels.
 fn is_stale_end_to_end(latency_ms: Option<i64>) -> bool {
     let budget = i64::try_from(MEDIA_STALE_BUDGET.as_millis()).unwrap_or(i64::MAX);
     latency_ms.is_some_and(|l| l > budget)
@@ -6655,7 +6667,9 @@ async fn reorder_loop(
             let off = a.queue_rules_off();
             whole
                 .iter()
-                .map(|f| !off && is_stale_end_to_end(a.latency_now(f.stream, f.source_ts_ms)))
+                .map(|f| {
+                    !off && is_stale_end_to_end(a.latency_now(f.stream, f.epoch.0, f.source_ts_ms))
+                })
                 .collect()
         };
         // Delivery to the host is lossy by design: a host that is not

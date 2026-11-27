@@ -36,6 +36,19 @@
 //! [`BULK_RESERVE_MS`] (room kept for both): so under a short budget bulk
 //! waits first, then video, and audio last.
 //!
+//! **The floor** (CC review): strict priority starved bulk (it waited up to
+//! a minute, then went as a burst). Bulk now has its own share of `R`:
+//! [`FLOOR_SHARE`] of it, at least [`FLOOR_MIN_BPS`], paced by a second
+//! bucket ([`FLOOR_DEPTH_MS`] deep). A bulk send goes when the main bucket
+//! has room above the bulk reserve OR the floor bucket is not in debt; either
+//! way its bits come out of the main bucket too, so the media classes yield
+//! that share. Bulk waiters are served in order, and a bulk send never
+//! waits past the floor's pace, so nothing is held to be released at once.
+//!
+//! **The send class** (CC review): an identity-plane send is FIRST class
+//! (charged like control, never held) unless the code that built it knows
+//! it is bulk and says so ([`sending_as`]); a send with no class is FIRST.
+//!
 //! Pure state with the clock passed in ([`BudgetCore`]); [`EgressBudget`] is
 //! its shared, wall-clocked wrapper.
 
@@ -69,6 +82,12 @@ pub const DEPTH_MS: f64 = 250.0;
 pub const VIDEO_RESERVE_MS: f64 = 40.0;
 /// Bulk needs this much: audio's and video's room.
 pub const BULK_RESERVE_MS: f64 = 120.0;
+/// The bulk floor: this share of `R`...
+pub const FLOOR_SHARE: f64 = 0.10;
+/// ...and never under this (bits/s).
+pub const FLOOR_MIN_BPS: f64 = 8_000.0;
+/// The floor bucket's depth, as time at the floor's rate.
+pub const FLOOR_DEPTH_MS: f64 = 100.0;
 /// The budget is lifted after the backlog reads clear this long...
 pub const LIFT_AFTER_MS: u64 = 3_000;
 /// ...while edge used less than this share of it.
@@ -83,8 +102,34 @@ pub enum Class {
     Audio,
     /// Every other media chunk.
     Video,
-    /// Identity-plane envelopes (replication, chat, everything else).
+    /// Identity-plane envelopes positively known to be bulk (replication
+    /// rows outside the FIRST families, chat, file transfer).
     Bulk,
+}
+
+/// 45.3 (CC review) — an identity-plane send's class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendClass {
+    /// Never held: charged and counted like call control. The default.
+    First,
+    /// Waits on the budget, within the floor.
+    Bulk,
+}
+
+tokio::task_local! {
+    static SEND_CLASS: SendClass;
+}
+
+/// Run `send` as a `class` send: the transport reads it at the send.
+pub async fn sending_as<F: std::future::Future>(class: SendClass, send: F) -> F::Output {
+    SEND_CLASS.scope(class, send).await
+}
+
+/// The class of the send in progress: what [`sending_as`] said, else FIRST
+/// (a send nobody classed is never filed as bulk).
+#[must_use]
+pub fn current_send_class() -> SendClass {
+    SEND_CLASS.try_with(|c| *c).unwrap_or(SendClass::First)
 }
 
 /// The budget's pure state.
@@ -107,6 +152,8 @@ pub struct BudgetCore {
     /// window, and the window's use lags it).
     win_rate: Option<f64>,
     used_against: Option<f64>,
+    /// The floor bucket (bits); refilled at the floor's rate.
+    floor_tokens: f64,
 }
 
 #[allow(clippy::cast_precision_loss)] // ms spans and bits, far under 2^52
@@ -125,6 +172,8 @@ impl BudgetCore {
         if let Some(r) = self.rate {
             let dt = now_ms.saturating_sub(self.at_ms) as f64 / 1_000.0;
             self.tokens = (self.tokens + r * dt).min(r * DEPTH_MS / 1_000.0);
+            let f = Self::floor_of(r);
+            self.floor_tokens = (self.floor_tokens + f * dt).min(f * FLOOR_DEPTH_MS / 1_000.0);
         }
         self.at_ms = now_ms;
     }
@@ -174,11 +223,16 @@ impl BudgetCore {
             (None, _) | (_, Class::Control) => true,
             (Some(r), Class::Audio) => self.tokens >= 0.0 || self.tokens + r * 0.02 >= bits,
             (Some(r), Class::Video) => self.tokens - bits >= r * VIDEO_RESERVE_MS / 1_000.0,
-            (Some(r), Class::Bulk) => self.tokens - bits >= r * BULK_RESERVE_MS / 1_000.0,
+            (Some(r), Class::Bulk) => {
+                self.tokens - bits >= r * BULK_RESERVE_MS / 1_000.0 || self.floor_tokens >= 0.0
+            }
         };
         if ok {
             if self.rate.is_some() {
                 self.tokens -= bits;
+                if class == Class::Bulk {
+                    self.floor_tokens -= bits;
+                }
             }
             self.win_bits += bits;
             if class == Class::Control {
@@ -194,6 +248,12 @@ impl BudgetCore {
         self.rate
     }
 
+    /// The bulk floor under a rate `r` (bits/s).
+    #[must_use]
+    pub fn floor_of(r: f64) -> f64 {
+        (r * FLOOR_SHARE).max(FLOOR_MIN_BPS)
+    }
+
     /// What the rate leaves media after control (bits/s), `None` when no
     /// budget is in force.
     #[must_use]
@@ -207,6 +267,8 @@ impl BudgetCore {
 pub struct EgressBudget {
     t0: Instant,
     core: Mutex<BudgetCore>,
+    /// Bulk waiters, served in arrival order (tokio's mutex is FIFO).
+    bulk_queue: tokio::sync::Mutex<()>,
 }
 
 impl Default for EgressBudget {
@@ -214,13 +276,10 @@ impl Default for EgressBudget {
         Self {
             t0: Instant::now(),
             core: Mutex::new(BudgetCore::default()),
+            bulk_queue: tokio::sync::Mutex::new(()),
         }
     }
 }
-
-/// How long a bulk send waits on the budget at most: the safety net that
-/// keeps a budget stuck at its floor from holding every envelope.
-pub const BULK_WAIT_MAX: Duration = Duration::from_mins(1);
 
 impl EgressBudget {
     fn now_ms(&self) -> u64 {
@@ -247,17 +306,14 @@ impl EgressBudget {
         self.core().take(now, class, bits)
     }
 
-    /// A bulk send of `bytes`: waits until the budget serves it, paced at the
-    /// budget's rate (never released as a burst), at most [`BULK_WAIT_MAX`].
-    /// Returns whether it waited.
+    /// A bulk send of `bytes`: waits, in arrival order, until the budget
+    /// serves it. The floor always serves it within its pace, so there is no
+    /// give-up and nothing goes as a burst. Returns whether it waited.
     pub async fn wait_bulk(&self, bytes: usize) -> bool {
-        let deadline = tokio::time::Instant::now() + BULK_WAIT_MAX;
+        let _turn = self.bulk_queue.lock().await;
         let mut waited = false;
         while !self.take(Class::Bulk, bytes) {
             waited = true;
-            if tokio::time::Instant::now() >= deadline {
-                return waited;
-            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         waited
@@ -361,16 +417,68 @@ mod tests {
         );
         assert!(!b.take(10_000, Class::Audio, 2_000.0));
         assert!(!b.take(10_000, Class::Video, 4_000.0));
-        assert!(!b.take(10_000, Class::Bulk, 4_000.0));
-        // Refill to a full bucket: audio and video fit, bulk past both.
-        let full_after = 10_000 + 2_000 + (100_000.0 / r * 1_000.0) as u64;
+        // Bulk's floor serves one send (it is not in debt), then holds it.
+        assert!(b.take(10_000, Class::Bulk, 4_000.0), "the floor");
+        assert!(!b.take(10_000, Class::Bulk, 4_000.0), "the floor in debt");
+        // Refill to a full bucket: audio and video fit, bulk past both is
+        // held while the floor is still repaying (one more floor send first).
+        let full_after = 10_000 + 2_000 + (104_000.0 / r * 1_000.0) as u64;
         assert!(b.take(full_after, Class::Audio, 2_000.0));
         assert!(b.take(full_after, Class::Video, 4_000.0));
-        let left = r * DEPTH_MS / 1_000.0 - 6_000.0;
+        let _ = b.take(full_after, Class::Bulk, 40_000.0);
+        let left = r * DEPTH_MS / 1_000.0 - 6_000.0 - 40_000.0;
         assert!(!b.take(
             full_after,
             Class::Bulk,
             left - r * BULK_RESERVE_MS / 1_000.0 + 1.0
         ));
+    }
+
+    /// CC review — the floor: under a budget media fills, bulk still gets
+    /// its share (FLOOR_SHARE of R, at least FLOOR_MIN_BPS), paced, never
+    /// more than the floor's depth at once, and media yields that share.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn bulk_gets_its_floor_under_full_media_and_never_bursts() {
+        let mut b = BudgetCore::default();
+        b.observe(0, Some(1_000));
+        for t in (500..10_000).step_by(500) {
+            b.observe(t, Some(1_000));
+        }
+        let r = b.rate_bps().unwrap();
+        let floor = BudgetCore::floor_of(r);
+        // 20 s: video offered at twice R, bulk offered 1 kB every 5 ms.
+        let (mut bulk_bits, mut video_bits) = (0.0, 0.0);
+        let mut most_in_100ms: f64 = 0.0;
+        let mut window: std::collections::VecDeque<(u64, f64)> = Default::default();
+        for t in (10_000..30_000u64).step_by(5) {
+            if t % 10 == 0 && b.take(t, Class::Video, r * 2.0 / 100.0) {
+                video_bits += r * 2.0 / 100.0;
+            }
+            if b.take(t, Class::Bulk, 8_000.0) {
+                bulk_bits += 8_000.0;
+                window.push_back((t, 8_000.0));
+            }
+            while window.front().is_some_and(|(w, _)| t - w >= 100) {
+                window.pop_front();
+            }
+            most_in_100ms = most_in_100ms.max(window.iter().map(|(_, x)| x).sum());
+        }
+        let bulk_bps = bulk_bits / 20.0;
+        let video_bps = video_bits / 20.0;
+        assert!(
+            bulk_bps >= floor * 0.9,
+            "bulk {bulk_bps} under its floor {floor}"
+        );
+        assert!(
+            bulk_bps + video_bps <= r * 1.05,
+            "together within R: {bulk_bps} + {video_bps} vs {r}"
+        );
+        // Never a burst: at most the floor's depth plus one send in any
+        // 100 ms beyond its pace.
+        assert!(
+            most_in_100ms <= floor * 0.1 + floor * FLOOR_DEPTH_MS / 1_000.0 + 8_000.0,
+            "{most_in_100ms} in 100 ms at a floor of {floor}"
+        );
     }
 }
