@@ -18,6 +18,16 @@ serves a facilitator now answers there. If the port stays closed, probers do wor
 observer: on leviculum v0.34.0+ciris.4, an observer that resolves but never answers also turns
 off the own-evidence spray fallback.
 
+## One address predicate
+
+Direct links now read one predicate wherever they decide anything: a known peer that shares a room
+with this node or that it names as a contact, and this node not anonymous. Proposals, answers and
+each link's escalation use it, and it is re-read when standing changes. A link whose peer no longer
+passes goes back to its relayed path.
+
+**Behaviour change:** `direct_link_accept = identified_only` now behaves as `room_peers`. The
+setting stays accepted.
+
 ## Peer reach
 
 `Edge::peer_reach(node_key_id)` answers whether this node can reach a peer now, and how: `Live`,

@@ -2834,6 +2834,15 @@ pub const DIRECT_LINK_OBSERVERS_TWO: &str = "direct_link_observers:two";
 /// v45.3 — a proposal whose probe had the first observer only: no NAT class,
 /// no predicted ports, the spray only on leviculum's own-evidence fallback.
 pub const DIRECT_LINK_OBSERVERS_ONE: &str = "direct_link_observers:one";
+/// v45.3 — a proposal not made: the peer does not pass the address
+/// predicate (no room shared, not a contact).
+pub const DIRECT_LINK_SKIPPED_NO_STANDING: &str = "direct_link_skipped_no_standing";
+/// v45.3 — a direct link moved back to its relayed path: its peer no longer
+/// passes the address predicate.
+pub const DIRECT_LINK_RETIRED_NO_STANDING: &str = "direct_link_retired_no_standing";
+/// v45.3 — leviculum's pending background re-proposals dropped, on a peer's
+/// lost standing.
+pub const DIRECT_LINK_RETRIES_DROPPED: &str = "direct_link_retries_dropped";
 /// v45.3 — a probe saw no NAT (fed by leviculum ciris.5's probe summary;
 /// zero on the v0.34.0+ciris.4 pin).
 pub const DIRECT_LINK_NAT_NO_NAT: &str = "direct_link_nat:no_nat";
@@ -3011,6 +3020,9 @@ pub const DIRECT_LINK_LABELS: &[&str] = &[
     DIRECT_LINK_YIELD_EXPIRED,
     DIRECT_LINK_OBSERVERS_TWO,
     DIRECT_LINK_OBSERVERS_ONE,
+    DIRECT_LINK_SKIPPED_NO_STANDING,
+    DIRECT_LINK_RETIRED_NO_STANDING,
+    DIRECT_LINK_RETRIES_DROPPED,
     DIRECT_LINK_NAT_NO_NAT,
     DIRECT_LINK_NAT_ENDPOINT_INDEPENDENT,
     DIRECT_LINK_NAT_ENDPOINT_DEPENDENT,

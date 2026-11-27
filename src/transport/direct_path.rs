@@ -218,10 +218,9 @@ pub enum DirectAccept {
     /// The operator override: refuse every peer's upgrade request
     /// (leviculum's REJECT, reason POLICY).
     Off,
-    /// Accept from ANY peer whose identity is known on the link: leviculum's
-    /// node-wide `IdentifiedOnly`. **Discloses this node's public address to
-    /// every identified link peer that asks**, not only room peers. For tests
-    /// and an explicit operator choice, never a default.
+    /// Kept for the API. Since v45.3 it follows the one address predicate,
+    /// as [`Self::RoomPeers`] does: a known peer that shares a room with this
+    /// node or that it names as a contact, never while anonymous.
     IdentifiedOnly,
 }
 
@@ -486,10 +485,10 @@ impl DirectLinksConfig {
         // set every field edge chooses.
         let mut settings = leviculum_std::direct_link::DirectLinkSettings::default();
         settings.policy = match self.accept {
-            // Asked per request, answered by `should_accept_direct`.
-            DirectAccept::RoomPeers => DirectLinkPolicy::AskHost,
+            // Asked per request, answered by `should_accept_direct`. v45.3:
+            // `identified_only` is asked too, under the same predicate.
+            DirectAccept::RoomPeers | DirectAccept::IdentifiedOnly => DirectLinkPolicy::AskHost,
             DirectAccept::Off => DirectLinkPolicy::Reject,
-            DirectAccept::IdentifiedOnly => DirectLinkPolicy::IdentifiedOnly,
         };
         // Named, whether or not this node proposes: since leviculum
         // v0.34.0+ciris.4 a node ANSWERS a proposal only by probing a
@@ -658,9 +657,10 @@ fn retry_base(failure: Failure, attempts: u32) -> DirectRetry {
 #[must_use]
 pub const fn accepts_direct(accept: DirectAccept, shares_room: bool) -> bool {
     match accept {
-        DirectAccept::RoomPeers => shares_room,
+        // v45.3 — one address predicate on both sides: `identified_only`
+        // follows the room/contact rule, as `room_peers` does.
+        DirectAccept::RoomPeers | DirectAccept::IdentifiedOnly => shares_room,
         DirectAccept::Off => false,
-        DirectAccept::IdentifiedOnly => true,
     }
 }
 
@@ -677,12 +677,17 @@ pub const DIRECT_STANDING_WAIT: Duration =
 pub const DIRECT_STANDING_POLL: Duration = Duration::from_millis(50);
 
 /// Whether a request is held for standing rather than answered now: only
-/// under [`DirectAccept::RoomPeers`], only from a peer the link is attributed
-/// to, and only while that peer has no standing. `Off` and `IdentifiedOnly`
-/// do not read standing; an unattributed link can never earn it.
+/// under [`DirectAccept::RoomPeers`] (or `IdentifiedOnly`, which follows it),
+/// only from a peer the link is attributed to, and only while that peer has
+/// no standing. `Off` does not read standing; an unattributed link can never
+/// earn it.
 #[must_use]
 pub const fn waits_for_standing(accept: DirectAccept, peer_known: bool, shares_room: bool) -> bool {
-    matches!(accept, DirectAccept::RoomPeers) && peer_known && !shares_room
+    matches!(
+        accept,
+        DirectAccept::RoomPeers | DirectAccept::IdentifiedOnly
+    ) && peer_known
+        && !shares_room
 }
 
 /// The `direct_link` metric label of a failure.
@@ -1425,6 +1430,12 @@ pub(crate) struct DirectPaths {
     local_nat: std::sync::Mutex<Option<crate::transport::media_path::NatReport>>,
     /// v45.3 — this node's last probe summary ([`Self::note_probe`]).
     last_probe: std::sync::Mutex<Option<ProbeSummary>>,
+    /// v45.3 — the escalation answer last handed leviculum per link
+    /// (`set_direct_link_escalation`), so a change is seen as one.
+    escalation: std::sync::Mutex<HashMap<LinkId, bool>>,
+    /// v45.3 — a peer's standing may have changed (a room, a contact, the
+    /// tier): the event loop re-reads the address predicate on every link.
+    standing: tokio::sync::Notify,
     /// Test seam: refuse every peer's direct-link request (REJECT `POLICY`),
     /// whatever the accept rule says.
     refuse_for_test: std::sync::atomic::AtomicBool,
@@ -1448,6 +1459,8 @@ impl DirectPaths {
             yielding: std::sync::Mutex::new(HashMap::new()),
             local_nat: std::sync::Mutex::new(None),
             last_probe: std::sync::Mutex::new(None),
+            escalation: std::sync::Mutex::new(HashMap::new()),
+            standing: tokio::sync::Notify::new(),
             refuse_for_test: std::sync::atomic::AtomicBool::new(false),
             refuse_peers_for_test: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
@@ -1510,6 +1523,42 @@ impl DirectPaths {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// v45.3 — record the escalation answer handed leviculum for `link`;
+    /// returns the one before it.
+    pub(crate) fn note_escalation(&self, link: LinkId, allowed: bool) -> Option<bool> {
+        self.escalation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(link, allowed)
+    }
+
+    /// v45.3 — forget a closed link's escalation answer.
+    pub(crate) fn forget_escalation(&self, link: &LinkId) {
+        self.escalation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(link);
+    }
+
+    /// v45.3 — the escalation answer last handed leviculum for `link`.
+    pub(crate) fn escalation_of(&self, link: &LinkId) -> Option<bool> {
+        self.escalation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(link)
+            .copied()
+    }
+
+    /// v45.3 — a peer's standing may have changed: wake the re-read.
+    pub(crate) fn notify_standing(&self) {
+        self.standing.notify_one();
+    }
+
+    /// v45.3 — resolves when [`Self::notify_standing`] was called.
+    pub(crate) async fn standing_changed(&self) {
+        self.standing.notified().await;
+    }
+
     /// Test seam: refuse every direct-link request while set.
     pub(crate) fn set_refuse_for_test(&self, refuse: bool) {
         self.refuse_for_test
@@ -1570,14 +1619,17 @@ impl DirectPaths {
     /// peer by its NODE key id (on sending a request, and on accepting one).
     /// `false` when the set is full ([`DIRECT_CONTACTS_MAX`]).
     pub(crate) fn allow_contact(&self, node_key_id: &str) -> bool {
-        let mut contacts = self
-            .contacts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if contacts.len() >= DIRECT_CONTACTS_MAX && !contacts.contains(node_key_id) {
-            return false;
+        {
+            let mut contacts = self
+                .contacts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if contacts.len() >= DIRECT_CONTACTS_MAX && !contacts.contains(node_key_id) {
+                return false;
+            }
+            contacts.insert(node_key_id.to_owned());
         }
-        contacts.insert(node_key_id.to_owned());
+        self.notify_standing();
         true
     }
 
@@ -1587,6 +1639,7 @@ impl DirectPaths {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(node_key_id);
+        self.notify_standing();
     }
 
     /// Whether `peer` is a consented contact.
@@ -1865,10 +1918,8 @@ mod tests {
             accept: DirectAccept::IdentifiedOnly,
             ..c
         };
-        assert_eq!(
-            c.leviculum_settings().policy,
-            DirectLinkPolicy::IdentifiedOnly
-        );
+        // v45.3 — asked per request, under the same predicate.
+        assert_eq!(c.leviculum_settings().policy, DirectLinkPolicy::AskHost);
     }
 
     #[test]
@@ -1876,7 +1927,9 @@ mod tests {
         assert!(accepts_direct(DirectAccept::RoomPeers, true));
         assert!(!accepts_direct(DirectAccept::RoomPeers, false));
         assert!(!accepts_direct(DirectAccept::Off, true));
-        assert!(accepts_direct(DirectAccept::IdentifiedOnly, false));
+        // v45.3 — `identified_only` follows the room/contact rule.
+        assert!(!accepts_direct(DirectAccept::IdentifiedOnly, false));
+        assert!(accepts_direct(DirectAccept::IdentifiedOnly, true));
     }
 
     /// Only a known peer with no standing yet, under `RoomPeers`, is held; the
@@ -1887,7 +1940,7 @@ mod tests {
         assert!(!waits_for_standing(DirectAccept::RoomPeers, true, true));
         assert!(!waits_for_standing(DirectAccept::RoomPeers, false, false));
         assert!(!waits_for_standing(DirectAccept::Off, true, false));
-        assert!(!waits_for_standing(
+        assert!(waits_for_standing(
             DirectAccept::IdentifiedOnly,
             true,
             false

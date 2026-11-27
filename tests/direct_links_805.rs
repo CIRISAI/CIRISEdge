@@ -110,7 +110,9 @@ fn init_tracing() {
     // reader: on the v0.34.0+ciris.4 pin nothing but the tracing line
     // carries the NAT class, so edge itself has no production reader of it.
     let diag = DiagCapture.with_filter(
-        tracing_subscriber::filter::Targets::new().with_target(DIAG_TARGET, tracing::Level::INFO),
+        tracing_subscriber::filter::Targets::new()
+            .with_target(DIAG_TARGET, tracing::Level::INFO)
+            .with_target("leviculum_core", tracing::Level::INFO),
     );
     let _ = tracing_subscriber::registry()
         .with(fmt)
@@ -139,11 +141,22 @@ impl tracing::field::Visit for DiagFields {
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DiagCapture {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        if event.metadata().target() != DIAG_TARGET {
+        let target = event.metadata().target();
+        if target != DIAG_TARGET && !target.starts_with("leviculum_core") {
             return;
         }
         let mut fields = DiagFields(Vec::new());
         event.record(&mut fields);
+        // Of leviculum's own lines only a proposal is kept: the witness of a
+        // background re-proposal.
+        if target != DIAG_TARGET
+            && !fields
+                .0
+                .iter()
+                .any(|(n, v)| n == "message" && v == "direct link: proposing")
+        {
+            return;
+        }
         DIAG_LINES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -160,6 +173,21 @@ fn probe_lines_mapping(mapping: &str) -> usize {
         .filter(|f| {
             let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
             get("event") == Some("probe") && get("mapping") == Some(mapping)
+        })
+        .count()
+}
+
+/// leviculum's `direct link: proposing` lines seen so far for `link`.
+fn proposing_lines(link: [u8; 16]) -> usize {
+    let want = hex::encode(link);
+    DIAG_LINES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|f| {
+            f.iter()
+                .any(|(n, v)| n == "message" && v == "direct link: proposing")
+                && f.iter().any(|(n, v)| n == "link" && *v == want)
         })
         .count()
 }
@@ -633,7 +661,10 @@ async fn trio_shaped(
     // A placeholder second observer is `T`'s second port; one a test named
     // (an unreachable one) is kept.
     let fill = |c: DirectLinksConfig| DirectLinksConfig {
-        facilitator: c.facilitator.map(|_| facilitator.clone()),
+        // A placeholder facilitator is `T`'s; one a test named is kept.
+        facilitator: c
+            .facilitator
+            .map(|f| if f.is_empty() { facilitator.clone() } else { f }),
         facilitator2: c.facilitator2.map(|f2| {
             if f2.is_empty() {
                 second_observer.clone()
@@ -2778,6 +2809,185 @@ async fn a_silent_second_observer_keeps_the_fallback_spray_453() {
         "a silent second observer decides the spray as no second observer does"
     );
     assert!(dl(&p.a.metrics, "direct_link_second_observer_silent") >= 1);
+    drop(silent);
+}
+
+// ─── v45.3: one address predicate on both sides ────────────────────────
+
+/// The call's group id on the scope table (`open_call`'s stream).
+fn call_group() -> String {
+    let stream = StreamId(sha2::Sha256::digest(b"av-stream-805-direct").into());
+    av_addressing::stream_group_id(stream)
+}
+
+/// [`answerer`] on the `identified_only` accept setting.
+fn identified_only_answerer() -> DirectLinksConfig {
+    DirectLinksConfig {
+        accept: DirectAccept::IdentifiedOnly,
+        ..answerer()
+    }
+}
+
+/// **v45.3** — `identified_only` follows the room/contact rule: B on it,
+/// sharing no room with A and not naming A a contact, refuses A's proposal
+/// (A names B a contact, so A proposes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identified_only_refuses_a_stranger_453() {
+    let mut p = trio("i453", proposer(), identified_only_answerer()).await;
+    assert!(p.a.transport.allow_direct_contact(&p.b.key.key_id));
+    assert!(!p.b.transport.should_accept_direct(&p.a.key.key_id));
+    p.a.transport
+        .send(&p.b.key.key_id, b"stranger-453")
+        .await
+        .expect("A's send to B ships through T");
+    let asked = next_event(&mut p.b.events, Duration::from_secs(20), |e| {
+        matches!(e, DirectPathEvent::Requested { .. })
+    })
+    .await
+    .expect("B is asked: identified_only is answered by edge");
+    assert!(
+        matches!(
+            asked,
+            DirectPathEvent::Requested {
+                accepted: false,
+                ..
+            }
+        ),
+        "B refuses a stranger: {asked:?}"
+    );
+    assert_eq!(dl(&p.b.metrics, "direct_link_request_refused"), 1);
+    assert_eq!(p.b.metrics.direct_links_active(), 0);
+    assert_eq!(p.a.metrics.direct_links_active(), 0);
+}
+
+/// Bring A↔B direct over a room send; the identity link.
+async fn direct_over_a_room(p: &mut Trio) -> [u8; 16] {
+    p.a.transport
+        .send(&p.b.key.key_id, b"room-453")
+        .await
+        .expect("A's send to B ships through T");
+    let up = next_event(&mut p.a.events, Duration::from_secs(20), |e| {
+        matches!(e, DirectPathEvent::Established { .. })
+    })
+    .await
+    .expect("the link comes up direct");
+    let DirectPathEvent::Established { link_id, .. } = up else {
+        unreachable!()
+    };
+    link_id
+}
+
+/// **v45.3, the answering side** — a direct link's escalation is the address
+/// predicate on both ends (true for room peers), and it is re-read when
+/// standing ends: B leaves the room, so B hands leviculum `false` for the
+/// link and moves it back onto the relay, and A sees the direct path lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_leaves_the_room_loses_the_direct_path_on_both_ends_453() {
+    let mut p = trio("l453", proposer(), answerer()).await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    let link = direct_over_a_room(&mut p).await;
+    let b_has = wait_until(Duration::from_secs(5), || async {
+        p.b.transport.direct_link_escalation_for_test(link) == Some(true)
+    })
+    .await;
+    assert!(b_has, "B's escalation on the link is the predicate's true");
+    assert_eq!(
+        p.a.transport.direct_link_escalation_for_test(link),
+        Some(true)
+    );
+
+    let _ = p.b.lifecycle.leave(&scope(), &call_group());
+    assert!(!p.b.transport.should_accept_direct(&p.a.key.key_id));
+    let lost = next_event(&mut p.a.events, Duration::from_secs(10), |e| {
+        matches!(e, DirectPathEvent::Lost { .. })
+    })
+    .await;
+    assert!(lost.is_some(), "A sees the direct path lost");
+    assert_eq!(
+        p.b.transport.direct_link_escalation_for_test(link),
+        Some(false)
+    );
+    assert_eq!(dl(&p.b.metrics, "direct_link_retired_no_standing"), 1);
+    assert!(p.b.transport.direct_link_interface(link).is_none());
+}
+
+/// **v45.3, the proposing side** — the anonymous tier activating is a
+/// standing change: A hands leviculum `false` for its direct link, moves it
+/// back onto the relay, and turns leviculum's background re-proposal off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anonymous_initiator_gives_up_its_direct_path_453() {
+    let mut p = trio("t453", proposer(), answerer()).await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    let link = direct_over_a_room(&mut p).await;
+    assert!(p.a.transport.direct_link_retry_enabled());
+    anonymous(&p.a);
+    p.a.transport.onion_refresh();
+    let gone = wait_until(Duration::from_secs(10), || async {
+        p.a.transport.direct_link_interface(link).is_none()
+    })
+    .await;
+    assert!(gone, "A moved the link back onto the relay");
+    assert_eq!(
+        p.a.transport.direct_link_escalation_for_test(link),
+        Some(false)
+    );
+    assert_eq!(dl(&p.a.metrics, "direct_link_retired_no_standing"), 1);
+    assert!(
+        !p.a.transport.direct_link_retry_enabled(),
+        "no background re-proposal while anonymous"
+    );
+}
+
+/// **v45.3, the background re-proposal** — A's proposal fails on its probe
+/// (its facilitator never answers), which leviculum re-proposes after its
+/// first backoff (60 s, up to a quarter more). A then leaves the room: its
+/// standing toward B ends, the pending re-proposal is dropped, and nothing
+/// proposes on the link past the backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_standing_stops_the_background_re_proposal_453() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the silent facilitator");
+    let silent_at = format!("127.0.0.1:{}", silent.local_addr().expect("addr").port());
+    let mut p = trio(
+        "b453",
+        DirectLinksConfig {
+            facilitator: Some(silent_at),
+            ..proposer()
+        },
+        answerer(),
+    )
+    .await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    p.a.transport
+        .send(&p.b.key.key_id, b"probe-fails-453")
+        .await
+        .expect("A's send to B ships through T");
+    let failed = next_event(&mut p.a.events, Duration::from_secs(20), |e| {
+        matches!(e, DirectPathEvent::Failed { .. })
+    })
+    .await
+    .expect("the proposal fails on its probe");
+    let DirectPathEvent::Failed { link_id: link, .. } = failed else {
+        unreachable!()
+    };
+    assert_eq!(proposing_lines(link), 1, "one proposal so far");
+
+    let _ = p.a.lifecycle.leave(&scope(), &call_group());
+    let dropped = wait_until(Duration::from_secs(5), || async {
+        dl(&p.a.metrics, "direct_link_retries_dropped") >= 1
+    })
+    .await;
+    assert!(dropped, "the lost standing dropped the pending re-proposal");
+    assert_eq!(
+        p.a.transport.direct_link_escalation_for_test(link),
+        Some(false)
+    );
+    // leviculum's first backoff, jittered up to a quarter more, and margin.
+    tokio::time::sleep(Duration::from_secs(80)).await;
+    assert_eq!(
+        proposing_lines(link),
+        1,
+        "nothing re-proposed on the link after the standing ended"
+    );
     drop(silent);
 }
 
