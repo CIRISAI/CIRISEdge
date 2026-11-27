@@ -10800,7 +10800,8 @@ impl ReticulumTransport {
     ///
     /// 1. no live attributed identity-plane link to it ([`Self::live_link_to`],
     ///    the reverse path's own lookup, CIRISEdge#353), so nothing the peer
-    ///    opened can carry the frame;
+    ///    opened can carry the frame, and (v45.3) no live link this node
+    ///    dialled to it ([`Self::live_dialled_link_to`]);
     /// 2. no dial candidate this node holds a path to, so no dial can leave
     ///    (a pathed one with no pair is still dialled: E1's pre-seal route
     ///    fetch, `dial_transit_pair`);
@@ -10832,9 +10833,16 @@ impl ReticulumTransport {
         candidates: &[DialCandidate],
         site: crate::read_caller::Site,
     ) -> (Option<LinkId>, crate::transport::peer_reach::ReachFacts) {
-        let live = self
+        // The peer's own link to this node first (the reverse path, #353),
+        // else one this node dialled to it that is still up: either carries
+        // a frame now, so neither direction is "no live link".
+        let live = match self
             .live_link_to(destination_key_id, LinkPlane::Identity)
-            .await;
+            .await
+        {
+            Some(id) => Some(id),
+            None => self.live_dialled_link_to(candidates).await,
+        };
         // In memory (leviculum's path table), so read whether or not a live
         // link answered.
         let has_path = candidates.iter().any(|c| self.node.has_path(&c.dest_hash));
@@ -10867,6 +10875,22 @@ impl ReticulumTransport {
                 transit_pair,
             },
         )
+    }
+
+    /// v45.3 — an identity link THIS node dialled to one of `candidates` that
+    /// leviculum still holds up and the stall guard has not judged dead
+    /// (the pool, `reusable_dialed_link`). [`Self::live_link_to`]
+    /// sees only links the peer dialled.
+    async fn live_dialled_link_to(&self, candidates: &[DialCandidate]) -> Option<LinkId> {
+        let pools = self.reusable_dialed_link.lock().await;
+        candidates
+            .iter()
+            .filter_map(|c| pools.get(&c.dest_hash))
+            .flatten()
+            .copied()
+            .find(|id| {
+                self.node.link_is_established(id) && !self.stall_guard.is_dead(&id.into_bytes())
+            })
     }
 
     /// v45.3 — **whether this node can reach `node_key_id` now, and how**
