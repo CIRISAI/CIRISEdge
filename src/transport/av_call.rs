@@ -5639,17 +5639,6 @@ async fn send_offers_paced(shared: &Arc<Shared>, frames: Vec<alm::Outgoing>) {
 /// own leg answers with its own (`reply_caps`); a peer that takes timed
 /// frames gets its media timed from now on.
 async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: bool) {
-    tracing::debug!(
-        target: "ciris_edge::c3_rx",
-        node = %shared.own,
-        peer = %peer,
-        kind = crate::transport::realtime_av_runtime::send_diag::kind_of(bytes),
-        stream = %match decode_c3(bytes, peer) {
-            Ok(WireFrame::Control(cf)) => crate::transport::realtime_av::stream_label(cf.stream),
-            _ => String::new(),
-        },
-        "C3 received"
-    );
     let rtt = leg_rtt_ms(shared, peer);
     let (out, reply, timed, datagrams, binding_v2) = {
         let mut a = Shared::lock(&shared.alm);
