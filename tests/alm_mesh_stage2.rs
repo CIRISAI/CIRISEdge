@@ -6362,8 +6362,8 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     )
     .await;
     // Every member publishes VIDEO (framed, single-layer base) with a codec
-    // map, as a camera does: the drain (45.3 row DR) withholds video and
-    // passes audio, and a stream of codec-opaque frames reads as audio.
+    // map, as a camera does: video and audio are told apart by the codec (a
+    // stream of codec-opaque frames reads as audio).
     let camera = || CallOptions {
         relay: true,
         codecs: Some(
@@ -6381,8 +6381,6 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     }
     for c in &calls {
         wait_legs(c, n - 1).await;
-        // The bench's no-drain baseline, on demand.
-        c.set_drain_off_for_test(std::env::var_os("W_NO_DRAIN").is_some());
     }
     // Both bindings from every member (v2 carries the framing).
     for c in &calls {
@@ -6496,7 +6494,7 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
                         c.legs().len(),
                         c.alm_own_children().len(),
                         c.relayed_to().len(),
-                        format!("{:?} drain {:?}", c.service_tier(), c.uplink_drain()),
+                        format!("{:?}", c.service_tier()),
                     ));
                 }
                 if seq.is_multiple_of(8) {
