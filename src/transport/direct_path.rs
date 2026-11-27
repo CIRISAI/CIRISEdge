@@ -293,8 +293,19 @@ pub struct DirectLinksConfig {
     /// already a one-hop neighbour proposes on the identity link to it
     /// (CC 5.4.6), as does a send to a room peer over a transport node.
     pub facilitator: Option<String>,
+    /// v45.3 — the SECOND observer this node probes, from the same session
+    /// socket, to classify its NAT (`host:port`, leviculum's `facilitator2`).
+    /// Without one leviculum classifies nothing: no predicted ports, and the
+    /// birthday spray only on its own-evidence fallback. `None` here is
+    /// filled by the resolvers ([`Self::resolve_bundle_facilitator`],
+    /// [`Self::resolve_facilitator`]) for a first observer known to serve
+    /// the second port, the bundle's canonical at its dial port + 1
+    /// ([`second_observer_of`]); a host may name one itself.
+    pub facilitator2: Option<String>,
     /// Run a facilitator on this UDP port (a reachable node: a canonical or
-    /// any transport node with a public address).
+    /// any transport node with a public address). A node that serves one
+    /// also answers on the next UDP port, the second observer a prober
+    /// derives from its dial (v45.3; `facilitator_second_port`).
     pub serve_facilitator: Option<u16>,
     /// Who this node accepts an upgrade from ([`DirectAccept`]; default room
     /// peers only).
@@ -355,9 +366,14 @@ impl DirectLinksConfig {
         match self.proposing {
             Proposing::Off => {
                 self.facilitator = None;
+                self.facilitator2 = None;
                 tracing::info!("direct links: proposing OFF by the operator's setting");
             }
-            Proposing::On if self.facilitator.is_some() => {}
+            Proposing::On if self.facilitator.is_some() => {
+                if baked_dials_allowed {
+                    self = self.with_second_observer(Self::bundle_facilitator().as_deref());
+                }
+            }
             Proposing::On if !baked_dials_allowed => {
                 tracing::warn!(
                     "direct links: proposing on but no facilitator resolved: the baked \
@@ -366,6 +382,7 @@ impl DirectLinksConfig {
             }
             Proposing::On => {
                 self.facilitator = Self::bundle_facilitator();
+                self = self.with_second_observer(Self::bundle_facilitator().as_deref());
                 // No address in a log line: the source is the whole story.
                 if self.facilitator.is_some() {
                     tracing::info!(
@@ -405,7 +422,8 @@ impl DirectLinksConfig {
         if out.facilitator.is_some() {
             tracing::info!(
                 source = source.as_str(),
-                "direct links: facilitator resolved"
+                second_observer = out.facilitator2.is_some(),
+                "direct links: first observer (facilitator) resolved"
             );
         } else {
             tracing::info!(
@@ -429,17 +447,30 @@ impl DirectLinksConfig {
     ) -> (Self, FacilitatorSource) {
         if self.proposing == Proposing::Off {
             self.facilitator = None;
+            self.facilitator2 = None;
             return (self, FacilitatorSource::ProposingOff);
         }
         if self.facilitator.is_some() {
+            // A host-named first observer that IS the bundle's canonical
+            // serves the second port too; any other is not known to.
+            if baked_dials_allowed && self.facilitator2.is_none() {
+                self = self.with_second_observer(bundle().as_deref());
+            }
             return (self, FacilitatorSource::Host);
         }
         if baked_dials_allowed {
             if let Some(f) = bundle() {
                 self.facilitator = Some(f);
+                let first = self.facilitator.clone();
+                self = self.with_second_observer(first.as_deref());
                 return (self, FacilitatorSource::Bundle);
             }
         }
+        // A bootstrap peer's facilitator gets no second observer: an older
+        // peer answers on its dial port only, and on leviculum
+        // v0.34.0+ciris.4 a second observer that resolves but never answers
+        // turns off the own-evidence birthday fallback (direct_link.rs, the
+        // N1d gate), which is worse than having none.
         if let Some(first) = bootstrap.first() {
             self.facilitator = Some(first.to_string());
             return (self, FacilitatorSource::Bootstrap);
@@ -470,8 +501,59 @@ impl DirectLinksConfig {
         settings.facilitator.clone_from(&self.facilitator);
         settings.protocol = ProbeProtocol::Rnsp;
         settings.facilitator_port = self.serve_facilitator;
+        // v45.3 — the second observer, probed from the same session socket:
+        // two mappings of one socket toward two observers classify the NAT
+        // (no NAT / endpoint-independent / endpoint-dependent), which is what
+        // lets leviculum predict ports and open the birthday spray on
+        // two-observer evidence. Only alongside a first observer.
+        settings.facilitator2 = if self.facilitator.is_some() {
+            self.facilitator2.clone()
+        } else {
+            None
+        };
+        settings.protocol2 = ProbeProtocol::Rnsp;
+        // A serve seat answers on its dial port + 1 as well: the second
+        // observer every prober of it derives (UDP, probes only).
+        settings.facilitator_second_port = self.serve_facilitator.is_some();
         settings
     }
+
+    /// v45.3 — name the second observer from `known_second_port_host`, the
+    /// one first observer known to answer on its dial port + 1 (the bundle's
+    /// canonical): when this node's first observer is that host and no
+    /// second observer is named yet, the second is its dial port + 1. Anything
+    /// else is left as it is.
+    #[must_use]
+    pub fn with_second_observer(mut self, known_second_port_host: Option<&str>) -> Self {
+        if self.facilitator2.is_some() {
+            return self;
+        }
+        if let (Some(first), Some(known)) = (self.facilitator.as_deref(), known_second_port_host) {
+            if first == known {
+                self.facilitator2 = second_observer_of(first);
+            }
+        }
+        self
+    }
+
+    /// v45.3 — whether this node probes a second observer.
+    #[must_use]
+    pub fn has_second_observer(&self) -> bool {
+        self.facilitator.is_some() && self.facilitator2.is_some()
+    }
+}
+
+/// v45.3 — the second observer a facilitator at `dial` (`host:port`) answers
+/// as: the same host, the next UDP port. `None` for a `dial` with no port, or
+/// at port 65535.
+#[must_use]
+pub fn second_observer_of(dial: &str) -> Option<String> {
+    let (host, port) = dial.rsplit_once(':')?;
+    let next = port.parse::<u16>().ok()?.checked_add(1)?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{host}:{next}"))
 }
 
 /// When a peer may be proposed to again, after a proposal ended without a
@@ -1193,6 +1275,133 @@ pub enum DirectPath {
     Unavailable { reason: &'static str },
 }
 
+/// v45.3 — the NAT mapping one probe saw (leviculum's `NatClass`, private
+/// on v0.34.0+ciris.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeMapping {
+    /// The first observer saw the socket's own address.
+    NoNat,
+    /// Both observers saw the same mapping.
+    EndpointIndependent,
+    /// The two observers saw different mappings (two ports on one host: a
+    /// port-dependent mapping).
+    EndpointDependent,
+    /// Not decidable: no second observer, or it did not answer.
+    Unknown,
+}
+
+/// v45.3 — on what evidence the probe opened the birthday spray
+/// (leviculum's `EdmEvidence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SprayEvidence {
+    /// The mapping moved between the two observers.
+    TwoObserver,
+    /// No observer could tell; the node's own allocation probes look random.
+    FallbackSilenceRandom,
+    /// Nothing says the NAT is random: no spray.
+    None,
+}
+
+/// v45.3 — **one probe's summary**, the shape of leviculum ciris.5's
+/// `NodeEvent::DirectLinkProbed` (agreed with the fork; not on the
+/// v0.34.0+ciris.4 pin). Adopting ciris.5 is a `From` for the event and one
+/// event-loop arm calling [`DirectPaths::note_probe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeSummary {
+    /// The identity link the probe ran for.
+    pub link: LinkId,
+    /// The mapping it saw.
+    pub mapping: ProbeMapping,
+    /// The spray's evidence.
+    pub evidence: SprayEvidence,
+    /// Predicted ports advertised (the "q" signal).
+    pub predicted: u8,
+    /// The birthday spray was advertised (the "b" signal).
+    pub birthday: bool,
+    /// A second observer was probed AND answered on this probe.
+    pub second_observer_answered: bool,
+}
+
+impl ProbeSummary {
+    /// The `direct_link` keys one summary counts.
+    #[must_use]
+    pub fn labels(&self) -> Vec<&'static str> {
+        use crate::observability as o;
+        let mut out = vec![match self.mapping {
+            ProbeMapping::NoNat => o::DIRECT_LINK_NAT_NO_NAT,
+            ProbeMapping::EndpointIndependent => o::DIRECT_LINK_NAT_ENDPOINT_INDEPENDENT,
+            ProbeMapping::EndpointDependent => o::DIRECT_LINK_NAT_ENDPOINT_DEPENDENT,
+            ProbeMapping::Unknown => o::DIRECT_LINK_NAT_UNKNOWN,
+        }];
+        if self.predicted > 0 {
+            out.push(o::DIRECT_LINK_PORTS_PREDICTED);
+        }
+        if self.birthday {
+            out.push(match self.evidence {
+                SprayEvidence::TwoObserver => o::DIRECT_LINK_SPRAY_TWO_OBSERVER,
+                SprayEvidence::FallbackSilenceRandom | SprayEvidence::None => {
+                    o::DIRECT_LINK_SPRAY_FALLBACK
+                }
+            });
+        }
+        if !self.second_observer_answered {
+            out.push(o::DIRECT_LINK_SECOND_OBSERVER_SILENT);
+        }
+        out
+    }
+
+    /// The NAT this probe measured, as edge reports it; `None` when it
+    /// measured nothing (`Unknown` mapping and no evidence).
+    #[must_use]
+    pub fn nat_report(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<crate::transport::media_path::NatReport> {
+        use crate::transport::media_path::{
+            AddressFamily, NatAllocation, NatEvidence, NatFiltering, NatMapping, NatReport,
+            RouterMapping,
+        };
+        let mapping = match self.mapping {
+            ProbeMapping::NoNat => NatMapping::None,
+            ProbeMapping::EndpointIndependent => NatMapping::EndpointIndependent,
+            ProbeMapping::EndpointDependent => NatMapping::AddressAndPortDependent,
+            ProbeMapping::Unknown => NatMapping::Unknown,
+        };
+        let evidence = if self.second_observer_answered {
+            NatEvidence::TwoObserver
+        } else if self.evidence == SprayEvidence::FallbackSilenceRandom {
+            NatEvidence::OwnEvidence
+        } else {
+            NatEvidence::None
+        };
+        if mapping == NatMapping::Unknown && evidence == NatEvidence::None {
+            return None;
+        }
+        let allocation = if self.mapping == ProbeMapping::NoNat {
+            NatAllocation::Preserving
+        } else if self.predicted > 0 {
+            NatAllocation::Sequential
+        } else if self.birthday {
+            NatAllocation::Random
+        } else {
+            NatAllocation::Unknown
+        };
+        Some(NatReport::new(
+            mapping,
+            allocation,
+            // leviculum runs no filtering test.
+            NatFiltering::Unknown,
+            None,
+            RouterMapping::NotTried,
+            // The facilitator is probed over IPv4 first; the summary does
+            // not name the family.
+            AddressFamily::V4,
+            evidence,
+            now,
+        ))
+    }
+}
+
 /// CIRISEdge#805 item 8 — the transport's direct-path state: the knob, the
 /// tracker, the dials waiting on a proposal, the event broadcast, and the
 /// anchored identity links.
@@ -1214,6 +1423,8 @@ pub(crate) struct DirectPaths {
     /// v0.34.0+ciris.3 pin: leviculum measures nothing yet. Its probe
     /// summary (`direct_link_diag` `event = "probe"`) will fill it.
     local_nat: std::sync::Mutex<Option<crate::transport::media_path::NatReport>>,
+    /// v45.3 — this node's last probe summary ([`Self::note_probe`]).
+    last_probe: std::sync::Mutex<Option<ProbeSummary>>,
     /// Test seam: refuse every peer's direct-link request (REJECT `POLICY`),
     /// whatever the accept rule says.
     refuse_for_test: std::sync::atomic::AtomicBool,
@@ -1236,6 +1447,7 @@ impl DirectPaths {
             contacts: std::sync::Mutex::new(std::collections::HashSet::new()),
             yielding: std::sync::Mutex::new(HashMap::new()),
             local_nat: std::sync::Mutex::new(None),
+            last_probe: std::sync::Mutex::new(None),
             refuse_for_test: std::sync::atomic::AtomicBool::new(false),
             refuse_peers_for_test: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
@@ -1257,6 +1469,45 @@ impl DirectPaths {
             .local_nat
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+    }
+
+    /// v45.3 — **the one reader of leviculum's probe summary**: count it by
+    /// NAT class, predictions and spray evidence, keep it as this node's last
+    /// probe, and record the NAT it measured ([`Self::note_local_nat`]).
+    ///
+    /// Nothing calls it on the leviculum v0.34.0+ciris.4 pin: the summary is
+    /// a tracing line there, and a tracing line is not an input edge reads.
+    /// ciris.5's `NodeEvent::DirectLinkProbed` feeds it through
+    /// [`ProbeSummary`], one arm in the event loop; until then its counters
+    /// stay registered at zero.
+    #[allow(dead_code)] // fed by leviculum ciris.5's DirectLinkProbed
+    pub(crate) fn note_probe(
+        &self,
+        summary: ProbeSummary,
+        metrics: Option<&crate::observability::EdgeMetrics>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        if let Some(m) = metrics {
+            for label in summary.labels() {
+                m.inc_direct_link(label);
+            }
+        }
+        *self
+            .last_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summary);
+        if let Some(report) = summary.nat_report(now) {
+            self.note_local_nat(report);
+        }
+    }
+
+    /// v45.3 — this node's last probe summary ([`Self::note_probe`]); `None`
+    /// on the v0.34.0+ciris.4 pin, which hands edge none.
+    pub(crate) fn last_probe(&self) -> Option<ProbeSummary> {
+        *self
+            .last_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Test seam: refuse every direct-link request while set.
@@ -1987,6 +2238,209 @@ mod tests {
             Duration::ZERO
         ));
         assert!(direct_leg_stalled(0, DIRECT_LEG_NO_PROGRESS));
+    }
+
+    /// v45.3 — the probe summary's reader: each summary counts its NAT class,
+    /// its predictions, its spray by evidence and a silent second observer,
+    /// is kept as the last probe, and records the NAT it measured. A probe
+    /// that measured nothing records no NAT. Exact inputs: the fields of
+    /// leviculum ciris.5's `DirectLinkProbed`.
+    #[test]
+    fn a_probe_summary_is_counted_kept_and_recorded() {
+        use crate::observability as o;
+        use crate::transport::media_path::{NatAllocation, NatEvidence, NatMapping};
+        let now = chrono::DateTime::from_timestamp_millis(1_790_000_000_000).expect("instant");
+        let paths = DirectPaths::new(DirectLinksConfig::default());
+        let metrics = crate::observability::EdgeMetrics::default();
+        assert_eq!(paths.last_probe(), None);
+        // Endpoint-dependent, steady steps: ports predicted, no spray.
+        let steady = ProbeSummary {
+            link: link(1),
+            mapping: ProbeMapping::EndpointDependent,
+            evidence: SprayEvidence::None,
+            predicted: 4,
+            birthday: false,
+            second_observer_answered: true,
+        };
+        paths.note_probe(steady, Some(&metrics), now);
+        let dl = |l: &str| metrics.direct_link().get(l).copied().unwrap_or(0);
+        assert_eq!(dl(o::DIRECT_LINK_NAT_ENDPOINT_DEPENDENT), 1);
+        assert_eq!(dl(o::DIRECT_LINK_PORTS_PREDICTED), 1);
+        assert_eq!(dl(o::DIRECT_LINK_SPRAY_TWO_OBSERVER), 0);
+        assert_eq!(dl(o::DIRECT_LINK_SECOND_OBSERVER_SILENT), 0);
+        assert_eq!(paths.last_probe(), Some(steady));
+        let nat = paths.local_nat().expect("recorded");
+        assert_eq!(nat.mapping, NatMapping::AddressAndPortDependent);
+        assert_eq!(nat.allocation, NatAllocation::Sequential);
+        assert_eq!(nat.evidence, NatEvidence::TwoObserver);
+        // Endpoint-dependent at random: the spray on two-observer evidence.
+        paths.note_probe(
+            ProbeSummary {
+                predicted: 0,
+                birthday: true,
+                evidence: SprayEvidence::TwoObserver,
+                ..steady
+            },
+            Some(&metrics),
+            now,
+        );
+        assert_eq!(dl(o::DIRECT_LINK_SPRAY_TWO_OBSERVER), 1);
+        assert_eq!(
+            paths.local_nat().expect("recorded").allocation,
+            NatAllocation::Random
+        );
+        // A silent second observer, the fallback spray on own evidence.
+        let fallback = ProbeSummary {
+            link: link(2),
+            mapping: ProbeMapping::Unknown,
+            evidence: SprayEvidence::FallbackSilenceRandom,
+            predicted: 0,
+            birthday: true,
+            second_observer_answered: false,
+        };
+        paths.note_probe(fallback, Some(&metrics), now);
+        assert_eq!(dl(o::DIRECT_LINK_NAT_UNKNOWN), 1);
+        assert_eq!(dl(o::DIRECT_LINK_SPRAY_FALLBACK), 1);
+        assert_eq!(dl(o::DIRECT_LINK_SECOND_OBSERVER_SILENT), 1);
+        assert_eq!(
+            paths.local_nat().expect("recorded").evidence,
+            NatEvidence::OwnEvidence
+        );
+        // Nothing measured: counted and kept, no NAT recorded over the last.
+        let nothing = ProbeSummary {
+            link: link(3),
+            mapping: ProbeMapping::Unknown,
+            evidence: SprayEvidence::None,
+            predicted: 0,
+            birthday: false,
+            second_observer_answered: false,
+        };
+        assert_eq!(nothing.nat_report(now), None);
+        paths.note_probe(nothing, Some(&metrics), now);
+        assert_eq!(dl(o::DIRECT_LINK_NAT_UNKNOWN), 2);
+        assert_eq!(paths.last_probe(), Some(nothing));
+        assert_eq!(
+            paths.local_nat().expect("the last measured").evidence,
+            NatEvidence::OwnEvidence
+        );
+        // No NAT.
+        let open = ProbeSummary {
+            mapping: ProbeMapping::NoNat,
+            ..nothing
+        };
+        let r = open.nat_report(now).expect("measured");
+        assert_eq!(
+            (r.mapping, r.allocation),
+            (NatMapping::None, NatAllocation::Preserving)
+        );
+        for s in [steady, fallback, nothing, open] {
+            for l in s.labels() {
+                assert!(o::DIRECT_LINK_LABELS.contains(&l), "{l} registered");
+            }
+        }
+    }
+
+    /// v45.3 — the second observer: the bundle's canonical at the port after
+    /// its dial port, named only for a first observer known to serve it (the bundle's,
+    /// or a host-named one equal to it), never for a bootstrap peer's; handed
+    /// to leviculum only beside a first observer; and a serve seat answers on
+    /// the second port. Mutation: deriving it for the bootstrap source, or
+    /// leaving `facilitator_second_port` false on a serve seat, fails here.
+    #[test]
+    fn the_second_observer_is_the_canonicals_next_port_and_a_serve_seat_answers_it() {
+        assert_eq!(
+            second_observer_of("192.0.2.7:4242").as_deref(),
+            Some("192.0.2.7:4243")
+        );
+        assert_eq!(
+            second_observer_of("[2001:db8::1]:4242").as_deref(),
+            Some("[2001:db8::1]:4243")
+        );
+        assert_eq!(second_observer_of("192.0.2.7:65535"), None);
+        assert_eq!(second_observer_of("no-port"), None);
+        assert_eq!(second_observer_of(":4242"), None);
+
+        let canonical = "192.0.2.7:4242";
+        let boot: Vec<std::net::SocketAddr> = vec!["198.51.100.3:4242".parse().unwrap()];
+        // The bundle's: both observers.
+        let (d, src) = DirectLinksConfig::default().resolve_facilitator_from(
+            true,
+            || Some(canonical.to_owned()),
+            &boot,
+        );
+        assert_eq!(src, FacilitatorSource::Bundle);
+        assert_eq!(d.facilitator2.as_deref(), Some("192.0.2.7:4243"));
+        assert!(d.has_second_observer());
+        let s = d.leviculum_settings();
+        assert_eq!(s.facilitator2.as_deref(), Some("192.0.2.7:4243"));
+        assert_eq!(s.protocol2, ProbeProtocol::Rnsp);
+        assert!(!s.facilitator_second_port, "a prober serves nothing");
+        // A host-named first observer that is the canonical: both.
+        let (d, src) = DirectLinksConfig {
+            facilitator: Some(canonical.to_owned()),
+            ..DirectLinksConfig::default()
+        }
+        .resolve_facilitator_from(true, || Some(canonical.to_owned()), &boot);
+        assert_eq!(src, FacilitatorSource::Host);
+        assert_eq!(d.facilitator2.as_deref(), Some("192.0.2.7:4243"));
+        // A host-named one that is not: the first alone.
+        let (d, _) = DirectLinksConfig {
+            facilitator: Some("203.0.113.9:4242".to_owned()),
+            ..DirectLinksConfig::default()
+        }
+        .resolve_facilitator_from(true, || Some(canonical.to_owned()), &boot);
+        assert_eq!(d.facilitator2, None);
+        assert!(!d.has_second_observer());
+        // A host-named second observer is kept.
+        let (d, _) = DirectLinksConfig {
+            facilitator: Some("203.0.113.9:4242".to_owned()),
+            facilitator2: Some("203.0.113.9:5000".to_owned()),
+            ..DirectLinksConfig::default()
+        }
+        .resolve_facilitator_from(true, || Some(canonical.to_owned()), &boot);
+        assert_eq!(d.facilitator2.as_deref(), Some("203.0.113.9:5000"));
+        // A bootstrap peer's: the first alone (an older peer answers on its
+        // dial port only).
+        let (d, src) = DirectLinksConfig::default().resolve_facilitator_from(false, || None, &boot);
+        assert_eq!(src, FacilitatorSource::Bootstrap);
+        assert_eq!(d.facilitator2, None);
+        assert_eq!(d.leviculum_settings().facilitator2, None);
+        // Off: neither.
+        let (d, _) = DirectLinksConfig {
+            proposing: Proposing::Off,
+            facilitator: Some(canonical.to_owned()),
+            facilitator2: Some("192.0.2.7:4243".to_owned()),
+            ..DirectLinksConfig::default()
+        }
+        .resolve_facilitator_from(true, || Some(canonical.to_owned()), &boot);
+        assert_eq!((d.facilitator, d.facilitator2), (None, None));
+        // A second observer with no first is never handed to leviculum.
+        let orphan = DirectLinksConfig {
+            facilitator2: Some("192.0.2.7:4243".to_owned()),
+            ..DirectLinksConfig::default()
+        };
+        assert!(!orphan.has_second_observer());
+        assert_eq!(orphan.leviculum_settings().facilitator2, None);
+        // A serve seat answers on its second port.
+        let seat = DirectLinksConfig {
+            serve_facilitator: Some(4242),
+            ..DirectLinksConfig::default()
+        }
+        .leviculum_settings();
+        assert_eq!(seat.facilitator_port, Some(4242));
+        assert!(seat.facilitator_second_port);
+        // The bundle resolver names it too.
+        let on = DirectLinksConfig::default().resolve_bundle_facilitator(true);
+        let bundle = DirectLinksConfig::bundle_facilitator().expect("a baked serve node");
+        assert_eq!(on.facilitator2, second_observer_of(&bundle));
+        assert!(on.has_second_observer());
+        assert_eq!(
+            DirectLinksConfig::default()
+                .resolve_bundle_facilitator(false)
+                .facilitator2,
+            None,
+            "the #661 gate names neither observer"
+        );
     }
 
     /// v45.1.7 — an agent-style (PyO3) node under a test trust root, with

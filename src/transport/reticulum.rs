@@ -3933,7 +3933,11 @@ impl ReticulumTransport {
             proposing = ?config.direct_links.proposing,
             // Whether, never where: no address in a log line.
             facilitator_named = config.direct_links.facilitator.is_some(),
+            // v45.3 — by role: whether this node probes a second observer to
+            // classify its NAT, and whether it answers as one.
+            second_observer = config.direct_links.has_second_observer(),
             serves_facilitator = config.direct_links.serve_facilitator.is_some(),
+            serves_second_observer = config.direct_links.serve_facilitator.is_some(),
             accept = ?config.direct_links.accept,
             "reticulum direct links (CIRISEdge#805 item 8, leviculum#70)"
         );
@@ -7385,6 +7389,15 @@ impl ReticulumTransport {
         self.direct_paths.local_nat()
     }
 
+    /// v45.3 — this node's last direct-link probe summary (NAT class, spray
+    /// evidence, whether the second observer answered). `None` on the
+    /// leviculum v0.34.0+ciris.4 pin, which hands edge none; ciris.5's
+    /// `DirectLinkProbed` fills it.
+    #[must_use]
+    pub fn last_probe_summary(&self) -> Option<crate::transport::direct_path::ProbeSummary> {
+        self.direct_paths.last_probe()
+    }
+
     /// v45.1 — the technique a standing direct path to `peer` rides, if
     /// one stands: a punched interface is `direct_reflexive` (leviculum does
     /// not say which candidate won on this pin), else `None`.
@@ -10798,28 +10811,102 @@ impl ReticulumTransport {
     /// A pair read that ERRORS is not "no pair": the answer is `false` and the
     /// send runs as before. Nothing here is counted or changed.
     async fn undialable_now(&self, destination_key_id: &str, candidates: &[DialCandidate]) -> bool {
-        if self
-            .live_link_to(destination_key_id, LinkPlane::Identity)
-            .await
-            .is_some()
-        {
-            return false;
-        }
-        if candidates.iter().any(|c| self.node.has_path(&c.dest_hash)) {
-            return false;
-        }
-        // CIRISEdge#971 — the pair read runs before every round toward a peer
-        // with no live link or path; it is booked under its own caller label,
-        // not `other`.
-        let pair = crate::read_caller::scoped(
+        self.reach_facts(
+            destination_key_id,
+            candidates,
             crate::read_caller::Site::RoundCarriable,
-            self.seals
-                .resolve_pair(self.rooting.as_deref(), destination_key_id, None),
         )
-        .await;
-        matches!(
-            pair,
-            Err(crate::transport::av_transit_handshake::AvHandshakeError::NoTransitPair { .. })
+        .await
+        .1
+        .undialable()
+    }
+
+    /// **The facts behind [`Self::undialable_now`] and [`Self::peer_reach`]**,
+    /// read once, in the #971 order: the live attributed identity-plane link
+    /// (returned beside the facts), a path to any of `candidates`, and the
+    /// transit-pair read only when neither answers. The pair read is booked
+    /// under `site`.
+    async fn reach_facts(
+        &self,
+        destination_key_id: &str,
+        candidates: &[DialCandidate],
+        site: crate::read_caller::Site,
+    ) -> (Option<LinkId>, crate::transport::peer_reach::ReachFacts) {
+        let live = self
+            .live_link_to(destination_key_id, LinkPlane::Identity)
+            .await;
+        // In memory (leviculum's path table), so read whether or not a live
+        // link answered.
+        let has_path = candidates.iter().any(|c| self.node.has_path(&c.dest_hash));
+        let transit_pair = if live.is_none() && !has_path {
+            // CIRISEdge#971 — the pair read runs before every round toward a
+            // peer with no live link or path; it is booked under its own
+            // caller label, not `other`.
+            let pair = crate::read_caller::scoped(
+                site,
+                self.seals
+                    .resolve_pair(self.rooting.as_deref(), destination_key_id, None),
+            )
+            .await;
+            match pair {
+                Ok(_) => Some(true),
+                Err(crate::transport::av_transit_handshake::AvHandshakeError::NoTransitPair {
+                    ..
+                }) => Some(false),
+                // A pair read that ERRORS is not "no pair".
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        (
+            live,
+            crate::transport::peer_reach::ReachFacts {
+                live_link: live.is_some(),
+                has_path,
+                transit_pair,
+            },
+        )
+    }
+
+    /// v45.3 — **whether this node can reach `node_key_id` now, and how**
+    /// ([`crate::transport::peer_reach::PeerReach`]): the #971 facts
+    /// ([`Self::reach_facts`], so `Unreachable` is exactly
+    /// [`Self::undialable_now`]), the live link's last inbound age and
+    /// whether it rides a punched interface (leviculum's `direct` state), and
+    /// the fewest hops to a dial candidate. Its store reads are booked under
+    /// `edge.transport.peer_reach`.
+    pub async fn peer_reach(&self, node_key_id: &str) -> crate::transport::peer_reach::PeerReach {
+        let site = crate::read_caller::Site::PeerReach;
+        let candidates =
+            crate::read_caller::scoped(site, self.resolve_dial_candidates(node_key_id)).await;
+        let (live, facts) = self.reach_facts(node_key_id, &candidates, site).await;
+        let hops = candidates
+            .iter()
+            .filter_map(|c| self.node.hops_to(&c.dest_hash))
+            .min();
+        let last_inbound_ms_ago = match live {
+            Some(id) => {
+                let stamp = self
+                    .link_last_inbound_at
+                    .lock()
+                    .await
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(0);
+                crate::transport::peer_reach::inbound_ms_ago(
+                    stamp,
+                    u64::try_from(chrono::Utc::now().timestamp().max(0)).unwrap_or(0),
+                )
+            }
+            None => None,
+        };
+        let direct = live.is_some_and(|id| self.node.direct_link_interface(&id).is_some());
+        crate::transport::peer_reach::PeerReach::from_facts(
+            &facts,
+            last_inbound_ms_ago,
+            hops,
+            direct,
         )
     }
 
@@ -15636,10 +15723,20 @@ async fn dispatch_proposal(
         });
     }
     count(crate::observability::DIRECT_LINK_PROPOSED);
+    // v45.3 — with a second observer the probe can classify this node's NAT
+    // (ports predicted, the spray on two-observer evidence); with the first
+    // alone it cannot.
+    let second_observer = direct_paths.config.has_second_observer();
+    count(if second_observer {
+        crate::observability::DIRECT_LINK_OBSERVERS_TWO
+    } else {
+        crate::observability::DIRECT_LINK_OBSERVERS_ONE
+    });
     tracing::info!(
         key_id = %peer,
         link = %hex::encode(link.as_bytes()),
         channel_limit_before = ?before,
+        second_observer,
         "direct path: PROPOSED on the identity link to a call member or room peer \
          (CIRISEdge#805 item 8, #915)"
     );

@@ -2,6 +2,27 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 45.3.0 — unreleased
+
+### Added
+- Direct links probe a second NAT observer: the bundle's canonical at its dial port + 1
+  (`DirectLinksConfig::facilitator2`, filled by the resolvers for the bundle's canonical, or a
+  host-named facilitator that is it; never for a bootstrap peer's). With two observers leviculum
+  classifies this node's NAT, predicts ports and opens the birthday spray on two-observer evidence.
+  A node that serves a facilitator also answers on its dial port + 1. Proposals are counted
+  `direct_link_observers:two` / `direct_link_observers:one`.
+- `Edge::peer_reach(node_key_id)` (PyO3 `peer_reach`, UniFFI `peer_reach`): `Live` / `Dialable` /
+  `Unreachable` / `Unknown`, the live link's last inbound age, path and hops, the transit pair, and
+  whether the link is direct. `Unreachable` is the CIRISEdge#971 undialable check, now one
+  function (`transport::peer_reach`) for both callers. Its store reads are booked as
+  `edge.transport.peer_reach`.
+
+### Operators
+- **The bridge / bundle host must publish its dial port + 1 over UDP** (the second observer) and
+  allow it in the firewall, e.g. `ufw allow <dial port + 1>/udp`, next to the dial port's own UDP
+  rule. If that port is closed, probers lose more than the NAT class: on leviculum v0.34.0+ciris.4
+  an observer that resolves but never answers also turns off the own-evidence spray fallback.
+
 ## 45.2.1 — 2026-11-25
 
 **PATCH. A call follows its room's group; every build lane compiles.** Pins unchanged.

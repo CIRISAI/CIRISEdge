@@ -1,5 +1,30 @@
 # CIRISEdge Release Notes
 
+# v45.3.0 — (unreleased)
+
+## The second NAT observer
+
+Direct links now probe two observers from the same socket: the facilitator, and the same host at
+its dial port + 1. Two mappings of one socket tell leviculum what NAT this node is behind (no NAT,
+endpoint-independent, endpoint-dependent), which is what it needs to predict ports and to open the
+birthday spray on two-observer evidence. Until now edge named one observer, so nothing was
+classified and the spray ran only on leviculum's own-evidence fallback. The second observer is
+named only for the bundle's canonical (or a host-named facilitator that is it). A bootstrap peer's
+facilitator gets none, because an older peer does not answer on the next port.
+
+**Bridge / bundle host: publish your dial port + 1 over UDP and allow it in the firewall**
+(`ufw allow <dial port + 1>/udp`, beside the existing UDP rule for the dial port). Every node that
+serves a facilitator now answers there. If the port stays closed, probers do worse than with one
+observer: on leviculum v0.34.0+ciris.4, an observer that resolves but never answers also turns
+off the own-evidence spray fallback.
+
+## Peer reach
+
+`Edge::peer_reach(node_key_id)` answers whether this node can reach a peer now, and how: `Live`,
+`Dialable`, `Unreachable` (exactly the #971 undialable check) or `Unknown`. It also gives the
+link's last inbound age, the path and its hops, the transit pair, and whether the link is direct.
+It is exposed through PyO3 and UniFFI.
+
 # v45.2.1 — a call follows its room, and every build lane compiles
 
 **2026-11-25.** **PATCH.** Pins unchanged: persist v61.4.4, CIRISVerify v22.2.4, leviculum

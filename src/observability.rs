@@ -2828,6 +2828,32 @@ pub const DIRECT_LINK_OFF_PROPOSING_OFF: &str = "direct_link_off:proposing_off";
 pub const DIRECT_LINK_OFF_NO_FACILITATOR: &str = "direct_link_off:no_facilitator";
 /// A yielded proposal's wait ran out and this end proposed after all.
 pub const DIRECT_LINK_YIELD_EXPIRED: &str = "direct_link_yield_expired";
+/// v45.3 — a proposal whose probe had a second observer to classify this
+/// node's NAT with.
+pub const DIRECT_LINK_OBSERVERS_TWO: &str = "direct_link_observers:two";
+/// v45.3 — a proposal whose probe had the first observer only: no NAT class,
+/// no predicted ports, the spray only on leviculum's own-evidence fallback.
+pub const DIRECT_LINK_OBSERVERS_ONE: &str = "direct_link_observers:one";
+/// v45.3 — a probe saw no NAT (fed by leviculum ciris.5's probe summary;
+/// zero on the v0.34.0+ciris.4 pin).
+pub const DIRECT_LINK_NAT_NO_NAT: &str = "direct_link_nat:no_nat";
+/// v45.3 — a probe saw an endpoint-independent mapping (ciris.5).
+pub const DIRECT_LINK_NAT_ENDPOINT_INDEPENDENT: &str = "direct_link_nat:endpoint_independent";
+/// v45.3 — a probe saw an endpoint-dependent mapping (ciris.5).
+pub const DIRECT_LINK_NAT_ENDPOINT_DEPENDENT: &str = "direct_link_nat:endpoint_dependent";
+/// v45.3 — a probe could not classify the NAT (ciris.5).
+pub const DIRECT_LINK_NAT_UNKNOWN: &str = "direct_link_nat:unknown";
+/// v45.3 — a probe advertised predicted ports (ciris.5).
+pub const DIRECT_LINK_PORTS_PREDICTED: &str = "direct_link_ports_predicted";
+/// v45.3 — a probe opened the birthday spray on two-observer evidence
+/// (ciris.5).
+pub const DIRECT_LINK_SPRAY_TWO_OBSERVER: &str = "direct_link_spray:two_observer";
+/// v45.3 — a probe opened the birthday spray on its own evidence, the
+/// fallback (ciris.5).
+pub const DIRECT_LINK_SPRAY_FALLBACK: &str = "direct_link_spray:fallback";
+/// v45.3 — a probe's second observer was not probed or did not answer
+/// (ciris.5).
+pub const DIRECT_LINK_SECOND_OBSERVER_SILENT: &str = "direct_link_second_observer_silent";
 
 /// The `link_shaping_agreed` key of `class`.
 #[must_use]
@@ -2983,6 +3009,16 @@ pub const DIRECT_LINK_LABELS: &[&str] = &[
     DIRECT_LINK_OFF_PROPOSING_OFF,
     DIRECT_LINK_OFF_NO_FACILITATOR,
     DIRECT_LINK_YIELD_EXPIRED,
+    DIRECT_LINK_OBSERVERS_TWO,
+    DIRECT_LINK_OBSERVERS_ONE,
+    DIRECT_LINK_NAT_NO_NAT,
+    DIRECT_LINK_NAT_ENDPOINT_INDEPENDENT,
+    DIRECT_LINK_NAT_ENDPOINT_DEPENDENT,
+    DIRECT_LINK_NAT_UNKNOWN,
+    DIRECT_LINK_PORTS_PREDICTED,
+    DIRECT_LINK_SPRAY_TWO_OBSERVER,
+    DIRECT_LINK_SPRAY_FALLBACK,
+    DIRECT_LINK_SECOND_OBSERVER_SILENT,
 ];
 /// Every `av_plane` key.
 pub const AV_PLANE_LABELS: &[&str] = &[

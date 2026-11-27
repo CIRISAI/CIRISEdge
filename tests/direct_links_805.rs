@@ -55,6 +55,7 @@ use ciris_edge::transport::direct_path::{
     DirectAccept, DirectLinksConfig, DirectPathEvent, DirectPathState, Proposing,
 };
 use ciris_edge::transport::federation_session::{OwnKexKeys, PeerKexPubkeys};
+use ciris_edge::transport::peer_reach::ReachState;
 use ciris_edge::transport::realtime_av::{
     seal_av_inner, ChunkLayer, ChunkSeq, Epoch, EpochDek, InnerSealed, StreamId, CODEC_OPAQUE,
 };
@@ -96,13 +97,111 @@ fn free_udp_port() -> u16 {
 }
 
 fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    use tracing_subscriber::Layer as _;
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_test_writer()
+        .with_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "warn,ciris_edge=info".into()),
-        )
-        .with_test_writer()
+        );
+    // v45.3 — leviculum's probe summary, kept for the NAT witnesses. A TEST
+    // reader: on the v0.34.0+ciris.4 pin nothing but the tracing line
+    // carries the NAT class, so edge itself has no production reader of it.
+    let diag = DiagCapture.with_filter(
+        tracing_subscriber::filter::Targets::new().with_target(DIAG_TARGET, tracing::Level::INFO),
+    );
+    let _ = tracing_subscriber::registry()
+        .with(fmt)
+        .with(diag)
         .try_init();
+}
+
+/// leviculum's direct-link diagnostic target (`DIRECT_LINK_DIAG_TARGET`).
+const DIAG_TARGET: &str = leviculum_core::node::DIRECT_LINK_DIAG_TARGET;
+
+/// Every `direct_link_diag` line this test binary has seen, as fields.
+static DIAG_LINES: std::sync::Mutex<Vec<Vec<(String, String)>>> = std::sync::Mutex::new(Vec::new());
+
+struct DiagCapture;
+
+struct DiagFields(Vec<(String, String)>);
+
+impl tracing::field::Visit for DiagFields {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.push((field.name().to_owned(), value.to_owned()));
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push((field.name().to_owned(), format!("{value:?}")));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DiagCapture {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() != DIAG_TARGET {
+            return;
+        }
+        let mut fields = DiagFields(Vec::new());
+        event.record(&mut fields);
+        DIAG_LINES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(fields.0);
+    }
+}
+
+/// The `event = "probe"` summaries seen so far whose `mapping` is `mapping`.
+fn probe_lines_mapping(mapping: &str) -> usize {
+    DIAG_LINES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|f| {
+            let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+            get("event") == Some("probe") && get("mapping") == Some(mapping)
+        })
+        .count()
+}
+
+/// Whether a STUN Binding sent to `port` on loopback is answered (a
+/// leviculum facilitator answers STUN as well as RNSP).
+async fn stun_answers(port: u16) -> bool {
+    use leviculum_core::direct_link::wire::{parse_stun_binding_response, stun_binding_request};
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind a prober");
+    let mut txn = [0u8; 12];
+    txn[..2].copy_from_slice(&port.to_be_bytes());
+    txn[2] = 0x45;
+    let request = stun_binding_request(&txn);
+    let mut buf = [0u8; 576];
+    for _ in 0..3 {
+        let _ = sock.send_to(&request, ("127.0.0.1", port)).await;
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(500), sock.recv_from(&mut buf)).await
+        {
+            if parse_stun_binding_response(&buf[..n], &txn).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether nothing holds UDP `port` on any IPv4 address.
+fn udp_port_free(port: u16) -> bool {
+    std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok()
+}
+
+/// A UDP port whose next port was free too, when drawn.
+fn free_udp_pair() -> u16 {
+    loop {
+        let p = free_udp_port();
+        if p < u16::MAX && udp_port_free(p) && udp_port_free(p + 1) {
+            return p;
+        }
+    }
 }
 
 /// A production-shaped identity (as `av_spine_live_node_805`): a hybrid
@@ -245,12 +344,24 @@ async fn send_patiently(sender: &impl AvLinkSender, bytes: &[u8]) -> Result<(), 
 ///
 /// On ports of its own. A port [`free_port`] named can be taken before the
 /// bind, by anything on the host, so an address in use is a redraw.
+///
+/// v45.3 — `T` is both observers, as the canonical is: its facilitator on
+/// `f_port` and its second probe port on `f_port + 1`. Both are checked to
+/// answer before `T` is handed out (a facilitator that cannot bind only logs).
 async fn transport_node_on_free_ports() -> (ReticulumNode, u16, u16) {
     let mut left = 8;
     loop {
-        let (t_port, f_port) = (free_port(), free_udp_port());
+        let (t_port, f_port) = (free_port(), free_udp_pair());
         match try_transport_node(t_port, f_port).await {
-            Ok(node) => return (node, t_port, f_port),
+            Ok(node) if stun_answers(f_port).await && stun_answers(f_port + 1).await => {
+                return (node, t_port, f_port);
+            }
+            Ok(mut node) if left > 0 => {
+                left -= 1;
+                let _ = node.stop().await;
+                tracing::debug!("T's observer ports were taken, redrawing");
+            }
+            Ok(_) => panic!("T's two observers never both answered"),
             Err(e) if left > 0 => {
                 left -= 1;
                 tracing::debug!("T's ports were taken, redrawing: {e}");
@@ -265,6 +376,7 @@ async fn try_transport_node(tcp_port: u16, facilitator_port: u16) -> Result<Reti
     // `DirectLinkSettings` is #[non_exhaustive]: from its default.
     let mut facilitator = leviculum_std::direct_link::DirectLinkSettings::default();
     facilitator.facilitator_port = Some(facilitator_port);
+    facilitator.facilitator_second_port = true;
     let mut node = ReticulumNodeBuilder::new()
         .enable_transport(true)
         .add_interface_config(leviculum_std::config::InterfaceConfig {
@@ -517,8 +629,18 @@ async fn trio_shaped(
         None => t_port,
     };
     let facilitator = format!("127.0.0.1:{f_port}");
+    let second_observer = format!("127.0.0.1:{}", f_port + 1);
+    // A placeholder second observer is `T`'s second port; one a test named
+    // (an unreachable one) is kept.
     let fill = |c: DirectLinksConfig| DirectLinksConfig {
         facilitator: c.facilitator.map(|_| facilitator.clone()),
+        facilitator2: c.facilitator2.map(|f2| {
+            if f2.is_empty() {
+                second_observer.clone()
+            } else {
+                f2
+            }
+        }),
         ..c
     };
 
@@ -2449,6 +2571,214 @@ async fn a_send_to_a_room_peer_brings_the_link_direct_915() {
         .send(&p.b.key.key_id, b"room-915-3")
         .await
         .expect("a send with T gone rides the punched interface");
+}
+
+// ─── v45.3: the second NAT observer ─────────────────────────────────────
+
+/// [`proposer`] with the second observer (`T`'s second port, in `trio`).
+fn proposer_two_observers() -> DirectLinksConfig {
+    DirectLinksConfig {
+        facilitator2: Some(String::new()),
+        ..proposer()
+    }
+}
+
+/// [`answerer`] with the second observer (`T`'s second port, in `trio`).
+fn answerer_two_observers() -> DirectLinksConfig {
+    DirectLinksConfig {
+        facilitator2: Some(String::new()),
+        ..answerer()
+    }
+}
+
+/// **v45.3 (a)** — with two observers the probe classifies this node's NAT.
+/// On loopback there is no NAT, but leviculum never counts a loopback
+/// address as a host candidate, so the first observer's answer alone cannot
+/// tell: it is the SAME mapping seen by the second observer that classifies
+/// it `endpoint_independent`. With one observer the same probe says
+/// `unknown` (the fail-before: every pre-45.3 punch). The link still comes
+/// up direct, and the proposal is counted as a two-observer one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_observers_classify_the_nat_453() {
+    let mut p = trio("o453", proposer_two_observers(), answerer_two_observers()).await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    // Before any send: B is pathed through T (two hops), with no live link.
+    let relayed = p.a.transport.peer_reach(&p.b.key.key_id).await;
+    assert_eq!(relayed.state, ReachState::Dialable, "{relayed:?}");
+    assert!(relayed.has_path && !relayed.live_link && !relayed.direct);
+    assert_eq!(relayed.path_hops, Some(2), "through T");
+    let before = probe_lines_mapping("endpoint_independent");
+    p.a.transport
+        .send(&p.b.key.key_id, b"two-observers-453")
+        .await
+        .expect("A's send to B ships through T");
+    let up = next_event(&mut p.a.events, Duration::from_secs(20), |e| {
+        matches!(e, DirectPathEvent::Established { .. })
+    })
+    .await;
+    assert!(up.is_some(), "the link comes up direct with two observers");
+    // v45.3 `peer_reach`: live, on the punched interface.
+    let direct = p.a.transport.peer_reach(&p.b.key.key_id).await;
+    assert_eq!(direct.state, ReachState::Live, "{direct:?}");
+    assert!(direct.live_link && direct.direct, "{direct:?}");
+    assert_eq!(
+        direct.transit_pair, None,
+        "a live link answers before the pair"
+    );
+    assert_eq!(dl(&p.a.metrics, "direct_link_proposed"), 1);
+    assert_eq!(dl(&p.a.metrics, "direct_link_observers:two"), 1);
+    assert_eq!(dl(&p.a.metrics, "direct_link_observers:one"), 0);
+    // Both ends probed (the answerer probes its own facilitator), each with
+    // two observers.
+    let classified = wait_until(Duration::from_secs(5), || async {
+        probe_lines_mapping("endpoint_independent") >= before + 2
+    })
+    .await;
+    assert!(
+        classified,
+        "each end's probe classified its mapping endpoint_independent ({} new lines)",
+        probe_lines_mapping("endpoint_independent") - before
+    );
+}
+
+/// **v45.3 (b)** — a serve seat (an edge node serving a facilitator) answers
+/// on its dial port AND the next one, the second observer its probers
+/// derive. Before 45.3 edge never set `facilitator_second_port`, and the next
+/// port was silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serve_seat_answers_as_the_second_observer_453() {
+    init_tracing();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for attempt in 0..8 {
+        let f_port = free_udp_pair();
+        let key = Ident::new(&format!("node-seat-453-{attempt}"), 0x3a).await;
+        let dir = directory_with(vec![key.record().await]).await;
+        let seat = side_cfg(key, &dir, &tmp.path().join(format!("seat{attempt}")), |c| {
+            c.with_direct_links(DirectLinksConfig {
+                serve_facilitator: Some(f_port),
+                ..DirectLinksConfig::default()
+            })
+        })
+        .await;
+        if !stun_answers(f_port).await {
+            // The first port was taken before the seat bound it: redraw.
+            assert!(!udp_port_free(f_port), "the seat serves its first port");
+            continue;
+        }
+        if stun_answers(f_port + 1).await {
+            drop(seat);
+            return;
+        }
+        // Silent on the next port: a bug unless something else holds it.
+        assert!(
+            !udp_port_free(f_port + 1),
+            "the serve seat does not answer as the second observer"
+        );
+    }
+    panic!("no free pair of observer ports in 8 draws");
+}
+
+/// **v45.3 (c), the bound** — a second observer that never answers (a bound
+/// socket that reads nothing) costs the probe its bounded wait and nothing
+/// more: the link still comes up direct within the one-observer budget, and
+/// the proposal is counted as a two-observer one. True on v0.34.0+ciris.4.
+/// The spray decision is [`a_silent_second_observer_keeps_the_fallback_spray_453`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_second_observer_costs_no_hang_453() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the silent observer");
+    let silent_at = format!("127.0.0.1:{}", silent.local_addr().expect("addr").port());
+    let named = |c: DirectLinksConfig| DirectLinksConfig {
+        facilitator2: Some(silent_at.clone()),
+        ..c
+    };
+    let mut p = trio("s453", named(proposer()), named(answerer())).await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    p.a.transport
+        .send(&p.b.key.key_id, b"silent-observer-453")
+        .await
+        .expect("A's send to B ships through T");
+    let up = next_event(&mut p.a.events, Duration::from_secs(20), |e| {
+        matches!(e, DirectPathEvent::Established { .. })
+    })
+    .await;
+    assert!(
+        up.is_some(),
+        "a silent second observer does not stop the link coming up direct in the budget"
+    );
+    assert_eq!(dl(&p.a.metrics, "direct_link_observers:two"), 1);
+    drop(silent);
+}
+
+/// **v45.3 (c), the spray** — a second observer that never answers degrades
+/// the probe to exactly the one-observer probe: the same spray decision
+/// (birthday and its evidence) as a node with no second observer, the
+/// observer counted silent. That is the own-evidence fallback kept.
+///
+/// On v0.34.0+ciris.4 this does not hold: a second observer that RESOLVES
+/// turns the fallback off whether or not it answers (leviculum
+/// direct_link.rs, the N1d gate), and edge gets no probe summary to read.
+/// Loopback has no NAT, so both runs decide "no spray"; the witness is the
+/// equality and `second_observer_answered`, which ciris.5's
+/// `DirectLinkProbed` carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs leviculum ciris.5 (unanswered observer keeps the fallback)"]
+async fn a_silent_second_observer_keeps_the_fallback_spray_453() {
+    // The baseline: one observer.
+    let mut one = trio("f453a", proposer(), answerer()).await;
+    let (_spine1, _b1) = open_call(&one).await;
+    one.a
+        .transport
+        .send(&one.b.key.key_id, b"one-observer-453")
+        .await
+        .expect("the baseline send");
+    assert!(
+        next_event(&mut one.a.events, Duration::from_secs(20), |e| {
+            matches!(e, DirectPathEvent::Established { .. })
+        })
+        .await
+        .is_some(),
+        "the baseline comes up direct"
+    );
+    let baseline = one
+        .a
+        .transport
+        .last_probe_summary()
+        .expect("the baseline probe's summary");
+    assert!(!baseline.second_observer_answered);
+
+    // A silent second observer.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the silent observer");
+    let silent_at = format!("127.0.0.1:{}", silent.local_addr().expect("addr").port());
+    let named = |c: DirectLinksConfig| DirectLinksConfig {
+        facilitator2: Some(silent_at.clone()),
+        ..c
+    };
+    let mut p = trio("f453b", named(proposer()), named(answerer())).await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    p.a.transport
+        .send(&p.b.key.key_id, b"silent-observer-spray-453")
+        .await
+        .expect("A's send to B ships through T");
+    assert!(
+        next_event(&mut p.a.events, Duration::from_secs(20), |e| {
+            matches!(e, DirectPathEvent::Established { .. })
+        })
+        .await
+        .is_some(),
+        "the link comes up direct"
+    );
+    let probed =
+        p.a.transport
+            .last_probe_summary()
+            .expect("the probe's summary");
+    assert!(!probed.second_observer_answered, "the observer was silent");
+    assert_eq!(
+        (probed.birthday, probed.evidence),
+        (baseline.birthday, baseline.evidence),
+        "a silent second observer decides the spray as no second observer does"
+    );
+    assert!(dl(&p.a.metrics, "direct_link_second_observer_silent") >= 1);
+    drop(silent);
 }
 
 /// **#915** — a send to a peer this node shares NO room with proposes
