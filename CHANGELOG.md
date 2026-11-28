@@ -14,9 +14,19 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   (1.1 Mbit/s to 177 kbit/s), went congested and shed its children: listeners parentless for tens
   of seconds while capped, and half their video lost after the lift. A call with one leg still
   reads it.
-- A budget clear for 1 s lifts outright (`LIFT_FORCE_MS`). It lifted only when under-used, which a
-  budget binding its own media never is, so after a cap it climbed from ~100 kbit/s in small
-  steps.
+- The egress budget's rate control follows model R35 (`budget_sim.py`): it cuts when the backlog
+  reads over 200 ms (was 400) to 0.95 of the uplink's delivery rate, estimated from the backlog's
+  slope over the last second (used / (1 + queue-delay growth)), not to 0.7 of the rate; with no
+  history yet, by 0.7. Clear for 250 ms it probes up 10 % a reading. No forced lift: one that
+  fired inside a held cap made the sawtooth the server matrix measured (capped 0.035 at N=4/300 on
+  a candidate). It still lifts when clear and under-used. Model: capped heard within 800 ms
+  0.79 / 0.77 / 0.63 / 0.62 at N=4/6 x 300/250 kbit (0.71 / 0.69 / 0.56 / 0.51 before), back to
+  demand within 0-1.5 s of a lift.
+
+### Known
+- A direct child's report of what it received of its parent's stream (accepted by CC as
+  advisory, for the parent's own rate only) would let the budget reach the model's best set
+  (0.80 / 0.78 / 0.66 / 0.63, back within 0.75 s); it is the next cut.
 
 ## 45.3.0
 

@@ -5,7 +5,9 @@
 A relay in a call with a capped publisher read the publisher's slow confirmations as its own
 uplink backlog, throttled itself and dropped its listeners; after the cap lifted, budgets climbed
 back slowly. Now a node needs two of its links to agree before it calls its own uplink backed up,
-and a budget that has been clear for a second lifts. Found by the server's call matrix.
+and the budget cuts to just under what the uplink delivers (estimated from how fast the
+backlog grows) and probes back up quickly, instead of sawtoothing far below the cap. Found by the
+server's call matrix; tuned on model R35.
 
 # v45.3.0 — calls through a capped uplink stay live and come back
 

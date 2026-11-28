@@ -10,17 +10,18 @@
 //!
 //! The signal is the call's uplink backlog (`av_call::uplink_backlog`: the
 //! oldest unproved Channel message's age from its send, past the RTT floor,
-//! least over every leg). Rate control is delay-based AIMD:
-//! - over [`MD_ABOVE_MS`]: `R ← R × MD_FACTOR`, at most once per
+//! least over every leg). Rate control is delay-based (45.3.1, model R35):
+//! - over [`MD_ABOVE_MS`]: `R ← CUT_TO_DELIVERED × the uplink's delivery
+//!   rate`, estimated from the backlog's slope over the last second (used /
+//!   (1 + queue-delay growth)), `R × MD_FACTOR` with no history yet; at most once per
 //!   the backlog's depth, clamped to `[MD_EVERY_MS, MD_SPACING_MAX_MS]`: a cut shows in the reading only once the
 //!   queue ahead of it has drained, so a second cut sooner than that cuts
 //!   for the same queue twice (the bench: cutting every 500 ms swung the
 //!   FIFO 0 → 3.4 s → 0 every ~12 s);
-//! - under [`AI_BELOW_MS`]: `R ← R + max(AI_FLOOR_BPS, R / AI_DIVISOR)` per
-//!   reading, about 13 % a second: slow, because the reading lags the queue
-//!   by a second or more and a fast climb overshoots before it shows; and
-//!   once the backlog has read clear for [`FAST_AFTER_MS`], `R / 8` per
-//!   reading (a doubling in ~1.5 s), so a lifted cap is found in seconds;
+//! - under [`AI_BELOW_MS`]: `R ← R + max(AI_FLOOR_BPS, R / AI_DIVISOR)` for
+//!   the first [`PROBE_AFTER_MS`], then `R × PROBE_FACTOR` a reading, so a
+//!   lifted cap is found within about 1.5 s and a held one is probed near
+//!   what gets through (no forced lift: it fired inside a held cap);
 //! - between: hold.
 //!
 //! No budget is in force until the first reading over [`MD_ABOVE_MS`]
@@ -55,8 +56,10 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Decrease while the backlog reads over this (ms): the stall bound.
-pub const MD_ABOVE_MS: u64 = 400;
+/// Decrease while the backlog reads over this (ms). 45.3.1 (model R35,
+/// `budget_sim.py`): 200, not the 400 stall bound: cutting at 400 let the
+/// queue reach the stale budget before the cut bit.
+pub const MD_ABOVE_MS: u64 = 200;
 /// Increase while the backlog reads under this (ms).
 pub const AI_BELOW_MS: u64 = 100;
 /// The multiplicative decrease.
@@ -70,10 +73,6 @@ pub const MD_SPACING_MAX_MS: u64 = 1_000;
 pub const AI_FLOOR_BPS: f64 = 8_000.0;
 /// ...and `R` over this.
 pub const AI_DIVISOR: f64 = 32.0;
-/// Clear this long, the increase is `R / FAST_DIVISOR` a reading.
-pub const FAST_AFTER_MS: u64 = 5_000;
-/// The fast increase's divisor.
-pub const FAST_DIVISOR: f64 = 8.0;
 /// `R` never goes under this: control and one 60 ms audio copy.
 pub const MIN_BPS: f64 = 64_000.0;
 /// The bucket's depth, as time at `R`.
@@ -92,11 +91,16 @@ pub const FLOOR_DEPTH_MS: f64 = 100.0;
 pub const LIFT_AFTER_MS: u64 = 3_000;
 /// ...while edge used less than this share of it.
 pub const LIFT_USE_RATIO: f64 = 0.6;
-/// 45.3.1 — clear this long (ms), the budget lifts whatever its use: after a
-/// cap lifts the server matrix needs the stream back within about a second
-/// (lifted ≥ 0.99 over a minute); if the uplink still cannot carry it, the
-/// backlog returns within a round trip and the next cut starts from use.
-pub const LIFT_FORCE_MS: u64 = 1_000;
+/// 45.3.1 (R35) — a cut sets `R` to this share of the uplink's estimated
+/// delivery rate, not a fixed fraction of `R`: the cut lands just under the
+/// cap instead of sawtoothing far below it (×0.7 of `R`, plus a forced lift
+/// that fired inside a held cap, sat at 187 ± 47 kbit/s under 300).
+pub const CUT_TO_DELIVERED: f64 = 0.95;
+/// 45.3.1 (R35) — clear this long (ms), the rate probes upward...
+pub const PROBE_AFTER_MS: u64 = 250;
+/// ...by this factor a reading: under a held cap the probe stays near what
+/// gets through; after a lift it reaches demand within about 1.5 s.
+pub const PROBE_FACTOR: f64 = 1.1;
 
 /// What a send is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +182,8 @@ pub struct BudgetCore {
     used_against: Option<f64>,
     /// The floor bucket (bits); refilled at the floor's rate.
     floor_tokens: f64,
+    /// R35 — the last second's backlog readings `(ms, backlog ms)`.
+    readings: std::collections::VecDeque<(u64, u64)>,
 }
 
 #[allow(clippy::cast_precision_loss)] // ms spans and bits, far under 2^52
@@ -207,6 +213,17 @@ impl BudgetCore {
     pub fn observe(&mut self, now_ms: u64, backlog_ms: Option<u64>) {
         self.refill(now_ms);
         let b = backlog_ms.unwrap_or(0);
+        // R35 — the queue delay's growth over the last second: the uplink's
+        // delivery rate is what was used over (1 + that growth), the backlog
+        // reading's own slope standing in for a delivery signal media lacks.
+        self.readings.push_back((now_ms, b));
+        while self
+            .readings
+            .front()
+            .is_some_and(|(t, _)| now_ms.saturating_sub(*t) > 1_000)
+        {
+            self.readings.pop_front();
+        }
         if b > MD_ABOVE_MS {
             self.clear_since = None;
             let due = self.last_md_ms.is_none_or(|t| {
@@ -214,7 +231,10 @@ impl BudgetCore {
             });
             if due {
                 let from = self.rate.unwrap_or_else(|| self.used_bps.max(MIN_BPS));
-                self.rate = Some((from * MD_FACTOR).max(MIN_BPS));
+                let cut = self
+                    .delivered_estimate()
+                    .map_or(from * MD_FACTOR, |d| d * CUT_TO_DELIVERED);
+                self.rate = Some(cut.min(from).max(MIN_BPS));
                 self.last_md_ms = Some(now_ms);
                 self.tokens = self.tokens.min(0.0);
             }
@@ -225,17 +245,14 @@ impl BudgetCore {
                 let unused = self
                     .used_against
                     .is_some_and(|was| self.used_bps < was * LIFT_USE_RATIO);
-                // 45.3.1 — a budget that binds its own media reads "used" for
-                // ever, so it lifted only through slow additive steps: after a
-                // cap lifted the server matrix held video at ~100 kbit/s for
-                // the whole minute. Clear for LIFT_FORCE_MS it lifts anyway;
-                // if the uplink still cannot carry it, the backlog says so and
-                // the next cut starts from what was used.
-                if (clear_for >= LIFT_AFTER_MS && unused) || clear_for >= LIFT_FORCE_MS {
+                if clear_for >= LIFT_AFTER_MS && unused {
                     self.rate = None;
                     self.tokens = 0.0;
-                } else if now_ms.saturating_sub(since) >= FAST_AFTER_MS {
-                    self.rate = Some(r + r / FAST_DIVISOR);
+                } else if clear_for >= PROBE_AFTER_MS {
+                    // R35 — no forced lift (it fired inside a held cap and
+                    // made the sawtooth): a probe, quick enough to find the
+                    // stream again after a lift.
+                    self.rate = Some(r * PROBE_FACTOR);
                 } else {
                     self.rate = Some(r + (r / AI_DIVISOR).max(AI_FLOOR_BPS));
                 }
@@ -243,6 +260,21 @@ impl BudgetCore {
         } else {
             self.clear_since = None;
         }
+    }
+
+    /// R35 — the uplink's delivery rate estimated from the backlog's slope:
+    /// queued delay growing by `g` seconds a second means it delivers
+    /// `used / (1 + g)`. `None` with too short a history or no use measured.
+    #[allow(clippy::cast_precision_loss)]
+    fn delivered_estimate(&self) -> Option<f64> {
+        let (t0, b0) = *self.readings.front()?;
+        let (t1, b1) = *self.readings.back()?;
+        let span = t1.saturating_sub(t0);
+        if span < 500 || self.used_bps <= 0.0 {
+            return None;
+        }
+        let growth = (b1 as f64 - b0 as f64) / span as f64;
+        Some(self.used_bps / (1.0 + growth.max(-0.5)))
     }
 
     /// Take `bits` for a send of `class` now, if the budget serves it.
@@ -427,23 +459,23 @@ mod tests {
     }
 
     /// Uncapped there is no budget and nothing is held; the first reading
-    /// over the bound starts one from what edge was sending, decreased.
+    /// over the bound starts one from what edge was sending, decreased (with
+    /// no slope history yet, by MD_FACTOR).
     #[test]
-    fn no_budget_until_the_backlog_reads_over_400_ms() {
+    fn no_budget_until_the_backlog_reads_over_the_bound() {
         let mut b = BudgetCore::default();
         for t in (0..2_000).step_by(10) {
             assert!(b.take(t, Class::Bulk, 8_000.0));
         }
         b.observe(2_000, Some(50));
         assert_eq!(b.rate_bps(), None);
-        b.observe(2_250, Some(401));
+        b.observe(2_250, Some(MD_ABOVE_MS + 1));
         let r = b.rate_bps().expect("a budget");
         assert!((r - 800_000.0 * MD_FACTOR).abs() < 1.0, "{r}");
     }
 
     /// While the backlog reads high the rate falls, once per MD_EVERY_MS,
-    /// never under the floor; clear, it climbs; lifted once clear and unused,
-    /// or clear for LIFT_FORCE_MS whatever its use (45.3.1).
+    /// never under the floor; clear, it climbs; lifted once clear and unused.
     #[test]
     fn the_rate_falls_while_backlogged_climbs_when_clear_and_lifts_when_unused() {
         let mut b = BudgetCore::default();
@@ -476,18 +508,47 @@ mod tests {
             t += 250;
             assert!(t < 40_000);
         }
-        // 45.3.1 — clear and in use, it climbs to 600 kbit/s or, clear for
-        // LIFT_FORCE_MS, lifts outright; either way within LIFT_FORCE_MS.
+        // 45.3.1 (R35) — clear and in use, it probes up ×PROBE_FACTOR a
+        // reading: from the floor to 600 kbit/s in about six seconds (after a
+        // real lift it starts near demand, and is back within ~1.5 s).
+        assert!(b.rate_bps().is_some(), "climbed, not lifted");
         assert!(
-            t - 20_250 <= LIFT_FORCE_MS + 250,
-            "back to 600 kbit/s or lifted in {} ms",
+            t - 20_250 <= 7_000,
+            "found 600 kbit/s again in {} ms",
             t - 20_250
         );
-        // Clear for long enough: lifted whatever its use.
-        for t in (t..t + LIFT_FORCE_MS + 500).step_by(250) {
+        // Clear and unused for LIFT_AFTER_MS: lifted.
+        for t in (t..t + LIFT_AFTER_MS + 2_000).step_by(250) {
             b.observe(t, None);
         }
         assert_eq!(b.rate_bps(), None);
+    }
+
+    /// R35 (`budget_sim.py`) — a cut lands near what the uplink delivers,
+    /// read from the backlog's slope: the queue delay growing 0.5 s a second
+    /// under 900 kbit/s of use means the uplink delivers ~600 kbit/s, and the
+    /// cut sets R to 0.95 of that, not 0.7 of R. Mutation: cutting by
+    /// MD_FACTOR alone lands at 630 kbit/s and sawtooths under the cap.
+    #[test]
+    fn a_cut_lands_just_under_what_the_uplink_delivers() {
+        let mut b = BudgetCore::default();
+        for t in (0..2_000).step_by(10) {
+            assert!(b.take(t, Class::Video, 9_000.0));
+            match t {
+                1_000 => b.observe(t, Some(50)),
+                1_500 => b.observe(t, Some(150)),
+                _ => {}
+            }
+        }
+        b.observe(2_000, Some(MD_ABOVE_MS + 300));
+        let r = b.rate_bps().expect("a budget");
+        let growth = (f64::from(u32::try_from(MD_ABOVE_MS).unwrap()) + 300.0 - 50.0) / 1_000.0;
+        let delivered = b.used_bps / (1.0 + growth);
+        assert!(
+            (r - delivered * CUT_TO_DELIVERED).abs() < 1.0,
+            "{r} vs {}",
+            delivered * CUT_TO_DELIVERED
+        );
     }
 
     /// Under a short budget control is always taken, audio before video,
