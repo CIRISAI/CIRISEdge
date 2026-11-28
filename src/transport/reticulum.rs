@@ -8749,13 +8749,23 @@ impl ReticulumTransport {
     /// charged like call control and never held; BULK waits its turn within
     /// the floor.
     async fn wait_egress(&self, bytes: usize) {
-        use crate::transport::egress_budget::{current_send_class, Class, SendClass};
+        use crate::transport::egress_budget::{
+            current_send_class, current_send_family, Class, SendClass,
+        };
         // An envelope rides a Resource or Channel parts: ~15 % more on the
         // wire, plus a packet header per MDU.
         let wire = bytes + bytes / 7 + 64;
         match current_send_class() {
             SendClass::First => {
                 let _ = self.egress_budget.take(Class::Control, wire);
+                // 45.3 — what rides FIRST, by family prefix.
+                if let Some(m) = self.metrics.get() {
+                    m.add_av_plane(
+                        current_send_family()
+                            .unwrap_or(crate::observability::AV_FIRST_BYTES_UNCLASSED),
+                        u64::try_from(wire).unwrap_or(u64::MAX),
+                    );
+                }
             }
             SendClass::Bulk => {
                 if self.egress_budget.wait_bulk(wire).await {

@@ -4187,20 +4187,56 @@ async fn send_pieces(
     Ok(outcome.into_iter().collect())
 }
 
-/// 45.3 row DR — read the uplink backlog this tick and fold it into the
-/// drain: per leg, the oldest unproved Channel message's age FROM ITS SEND
-/// ([`alm::SendClock`]) past the leg's RTT floor; the reading is the LEAST
-/// over every leg with something outstanding, and only with at least
-/// [`alm::UPLINK_STALL_LEGS`] of them (the stall verdict's rule). A leg's
-/// age is a round trip: it reads high when THIS node's uplink queues, and
-/// equally when the PEER's does (its proofs wait behind its own queue), so
-/// one slow leg is that peer, and only a backlog every leg sees is this
-/// node's uplink. (Reading the kept leg alone, every member of a room whose
-/// publisher was capped read the publisher's queue as its own and drained.)
-/// `None` when fewer legs than that have anything outstanding.
-fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
+/// 45.3 rows DR / G8 — one out leg's send clock this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegBacklog {
+    /// Something is unproved: the oldest message's age FROM ITS SEND (ms)
+    /// and the leg's RTT floor.
+    Outstanding { age_ms: u64, floor_ms: u64 },
+    /// Nothing unproved, and the leg sent within
+    /// [`UPLINK_CLEAR_EVIDENCE_MS`]: this uplink delivered to it.
+    Clear,
+    /// Nothing unproved and nothing sent lately: no evidence either way.
+    Idle,
+}
+
+/// 45.3 row DR — how recent a leg's last send must be for "nothing
+/// unproved" to say this uplink is clear (the drain's own clear span).
+const UPLINK_CLEAR_EVIDENCE_MS: u64 = 1_000;
+
+/// 45.3 rows DR / STALE / budget — **the uplink backlog reading** from the
+/// legs' send clocks: the LEAST over every leg with traffic, a leg that
+/// proved everything it sent lately reading 0. A leg's age is a round trip
+/// (it reads high when this node's uplink queues, and equally when the
+/// PEER's does), so with two legs or more one slow peer is out-read by a leg
+/// this uplink serves in time; with ONE leg with traffic (a two-person call,
+/// or one leg busy while the others are idle) that leg's reading is the
+/// only evidence there is, and it is used (45.3 model R25: before, the
+/// reading needed two outstanding legs and a two-person call never drained,
+/// held STALE media or engaged the budget). The same rule ends a drain: the
+/// other legs' liveness offers, proved in time, read 0, so a kept child
+/// whose OWN uplink is slow cannot hold the drain on once this uplink is
+/// clear (R25's lasso). `None` with no leg with traffic.
+fn backlog_reading(legs: &[LegBacklog]) -> Option<u64> {
+    legs.iter()
+        .filter_map(|l| match *l {
+            LegBacklog::Outstanding { age_ms, floor_ms } => Some(age_ms.saturating_sub(floor_ms)),
+            LegBacklog::Clear => Some(0),
+            LegBacklog::Idle => None,
+        })
+        .min()
+}
+
+/// 45.3 row DR — read the uplink backlog this tick from every out leg's
+/// send clock ([`alm::SendClock`], [`backlog_reading`]) and fold it into the
+/// drain, row STALE and the egress budget. Returns each leg's send clock,
+/// which the G8 verdict reads too.
+fn uplink_backlog(
+    shared: &Arc<Shared>,
+    legs: &[(String, [u8; 16])],
+) -> HashMap<[u8; 16], LegBacklog> {
     let now = Shared::lock(&shared.alm).now_ms();
-    let mut all_ages: Vec<u64> = Vec::new();
+    let mut per_leg: HashMap<[u8; 16], LegBacklog> = HashMap::new();
     {
         let mut clocks = Shared::lock(&shared.send_clocks);
         clocks.retain(|l, _| legs.iter().any(|(_, x)| x == l));
@@ -4212,26 +4248,27 @@ fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
             if let Some(last) = st.last_sent_seq {
                 clock.note(now, last);
             }
-            let Some(oldest) = st.oldest_unacked_seq else {
-                continue;
+            let leg = match st.oldest_unacked_seq {
+                Some(oldest) => match clock.age_of(now, oldest) {
+                    Some(age_ms) => LegBacklog::Outstanding {
+                        age_ms,
+                        floor_ms: st.min_rtt_ms.unwrap_or(0),
+                    },
+                    None => LegBacklog::Idle,
+                },
+                None if clock
+                    .last_send_ms()
+                    .is_some_and(|t| now.saturating_sub(t) <= UPLINK_CLEAR_EVIDENCE_MS) =>
+                {
+                    LegBacklog::Clear
+                }
+                None => LegBacklog::Idle,
             };
-            let Some(age) = clock.age_of(now, oldest) else {
-                continue;
-            };
-            all_ages.push(age.saturating_sub(st.min_rtt_ms.unwrap_or(0)));
+            per_leg.insert(*link, leg);
         }
     }
-    // Entering needs the uplink's verdict (every leg, at least two). Once
-    // draining, the kept leg's own reading counts alone: it carries an
-    // outstanding message every tick, while the other legs' offers are at
-    // the liveness minimum and go unmeasured as the queue shrinks.
-    let draining = Shared::lock(&shared.alm).draining();
-    let reading = if all_ages.len() >= alm::UPLINK_STALL_LEGS || (draining && !all_ages.is_empty())
-    {
-        all_ages.into_iter().min()
-    } else {
-        None
-    };
+    let readings: Vec<LegBacklog> = per_leg.values().copied().collect();
+    let reading = backlog_reading(&readings);
     let changed = Shared::lock(&shared.alm).observe_uplink_backlog(reading);
     let budget = shared.transport.egress_budget();
     budget.observe(reading);
@@ -4255,6 +4292,7 @@ fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
         ),
         None => {}
     }
+    per_leg
 }
 
 /// 45.3 row STALE — whether a media chunk is held back because it would
@@ -6831,7 +6869,6 @@ async fn watch_loop(shared: Arc<Shared>) {
     let mut tick = tokio::time::interval(WATCH_TICK);
     let mut n: u64 = 0;
     let mut sent_expired: HashMap<[u8; 16], LegCounters> = HashMap::new();
-    let mut unproved: HashMap<[u8; 16], (u16, Instant)> = HashMap::new();
     let mut roll_failure: Option<(String, Instant)> = None;
     loop {
         tick.tick().await;
@@ -6858,7 +6895,7 @@ async fn watch_loop(shared: Arc<Shared>) {
         }
         reconcile_legs(&shared);
         let _ = apply_pending_replace(&shared, false).await;
-        alm_tick(&shared, &mut sent_expired, &mut unproved).await;
+        alm_tick(&shared, &mut sent_expired).await;
         settle_ends(&shared);
         check_lost(&shared);
     }
@@ -7089,50 +7126,32 @@ struct LegCounters {
 }
 
 #[allow(clippy::too_many_lines)] // the watch tick's ALM pass, in order
-async fn alm_tick(
-    shared: &Arc<Shared>,
-    sent_expired: &mut HashMap<[u8; 16], LegCounters>,
-    unproved: &mut HashMap<[u8; 16], (u16, Instant)>,
-) {
+async fn alm_tick(shared: &Arc<Shared>, sent_expired: &mut HashMap<[u8; 16], LegCounters>) {
     let legs: Vec<(String, [u8; 16])> = Shared::lock(&shared.out_legs)
         .iter()
         .map(|(p, l)| (p.clone(), l.link_id))
         .collect();
-    // G8 — how long each leg's oldest unproved Channel message has waited.
-    let now = Instant::now();
+    // G8 — how long each leg's oldest unproved Channel message has waited,
+    // FROM ITS SEND (the send clock, 45.3 model R24: the verdict's own
+    // "oldest since" age restarted whenever an older message was proved, so
+    // under a standing queue it read near zero).
+    let clocks = uplink_backlog(shared, &legs);
     let mut stalled_legs = 0usize;
     let mut measurable = 0usize;
     let mut backlogged: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut worst_ms = 0u64;
     for (peer, link) in &legs {
-        let st = shared.transport.av_link_stats(link);
-        match st.and_then(|st| st.oldest_unacked_seq) {
-            Some(seq) => {
-                measurable += 1;
-                let (since, carried) = match unproved.get(link) {
-                    Some((s, t)) if *s == seq => (*t, true),
-                    _ => {
-                        unproved.insert(*link, (seq, now));
-                        (now, false)
-                    }
-                };
-                let age = u64::try_from(now.duration_since(since).as_millis()).unwrap_or(u64::MAX);
-                worst_ms = worst_ms.max(age);
-                if age >= alm::UPLINK_STALL_MS {
-                    stalled_legs += 1;
-                }
-                let floor = st.and_then(|st| st.min_rtt_ms).unwrap_or(0);
-                if carried && age.saturating_sub(floor) >= alm::UPLINK_BACKLOG_MS {
-                    backlogged.insert(peer.clone());
-                }
+        if let Some(LegBacklog::Outstanding { age_ms, floor_ms }) = clocks.get(link) {
+            measurable += 1;
+            worst_ms = worst_ms.max(*age_ms);
+            if *age_ms >= alm::UPLINK_STALL_MS {
+                stalled_legs += 1;
             }
-            None => {
-                unproved.remove(link);
+            if age_ms.saturating_sub(*floor_ms) >= alm::UPLINK_BACKLOG_MS {
+                backlogged.insert(peer.clone());
             }
         }
     }
-    unproved.retain(|l, _| legs.iter().any(|(_, x)| x == l));
-    uplink_backlog(shared, &legs);
     {
         let ins: Vec<[u8; 16]> = Shared::lock(&shared.in_links).keys().copied().collect();
         Shared::lock(&shared.evidence_at)

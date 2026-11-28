@@ -1193,3 +1193,78 @@ fn a_keyframe_is_wanted_once_per_resume_of_held_video() {
         "the next resume"
     );
 }
+
+// ─── 45.3 model R24/R25: the backlog reading and the drain ──────────────
+
+const fn out(age_ms: u64, floor_ms: u64) -> LegBacklog {
+    LegBacklog::Outstanding { age_ms, floor_ms }
+}
+
+/// **R25, one leg** — a two-person call's one leg, or one busy leg beside
+/// idle ones, is read: before, the reading needed two outstanding legs and
+/// a two-person call never drained, held STALE media or engaged the budget.
+/// One slow leg beside a leg this uplink serves in time is still that peer
+/// (OnePeerIsNotOwn): the clear leg reads 0.
+#[test]
+fn one_leg_with_traffic_is_read_and_one_slow_peer_is_not_this_uplink() {
+    assert_eq!(backlog_reading(&[out(900, 50)]), Some(850));
+    assert_eq!(
+        backlog_reading(&[out(900, 50), LegBacklog::Idle, LegBacklog::Idle]),
+        Some(850)
+    );
+    assert_eq!(backlog_reading(&[out(900, 50), LegBacklog::Clear]), Some(0));
+    assert_eq!(backlog_reading(&[out(900, 50), out(700, 0)]), Some(700));
+    assert_eq!(backlog_reading(&[LegBacklog::Idle]), None);
+    assert_eq!(backlog_reading(&[]), None);
+    // A one-leg backlog over the bound starts the drain, and STALE reads it.
+    let mut d = alm::UplinkDrain::default();
+    assert_eq!(d.observe(0, backlog_reading(&[out(1_000, 50)])), Some(true));
+    assert!(alm::stale_at_sender(d.backlog_ms()));
+}
+
+/// **R25, the lasso** — draining, the kept child's own uplink is slow (its
+/// proofs come back 400 ms late every tick) while this uplink is clear (the
+/// other legs prove their liveness offers in time). The drain ends within
+/// its clear span: the reading is over every leg, not the kept one alone.
+#[test]
+fn a_slow_kept_child_does_not_hold_the_drain_once_this_uplink_is_clear() {
+    let mut d = alm::UplinkDrain::default();
+    assert_eq!(
+        d.observe(0, backlog_reading(&[out(900, 0), out(800, 0)])),
+        Some(true)
+    );
+    let mut ended_at = None;
+    for t in (100..5_000).step_by(100) {
+        let r = backlog_reading(&[out(400, 0), LegBacklog::Clear, LegBacklog::Clear]);
+        if d.observe(t, r) == Some(false) {
+            ended_at = Some(t);
+            break;
+        }
+    }
+    assert!(
+        ended_at.is_some_and(|t| t <= 100 + alm::DRAIN_CLEAR_MS + 100),
+        "the drain ended at {ended_at:?}"
+    );
+    // The kept leg alone (the rule before): it never ends.
+    let mut d = alm::UplinkDrain::default();
+    let _ = d.observe(0, Some(900));
+    for t in (100..5_000).step_by(100) {
+        assert_ne!(d.observe(t, backlog_reading(&[out(400, 0)])), Some(false));
+    }
+}
+
+/// **R24** — G8 reads the send clock: the oldest unproved message's age is
+/// from ITS send, so proving an older one does not restart it (the verdict's
+/// own "oldest since" age did, and read near zero under a standing queue).
+#[test]
+fn the_send_clock_age_does_not_restart_when_an_older_message_is_proved() {
+    let mut c = alm::SendClock::default();
+    c.note(0, 1);
+    c.note(100, 2);
+    c.note(200, 3);
+    // At 300 the oldest unproved is 1: sent at 0.
+    assert_eq!(c.age_of(300, 1), Some(300));
+    // 1 is proved; the oldest is now 2, sent at 100: 400 at t=500, not 0.
+    assert_eq!(c.age_of(500, 2), Some(400));
+    assert_eq!(c.last_send_ms(), Some(200));
+}

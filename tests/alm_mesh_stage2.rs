@@ -7850,3 +7850,50 @@ fn the_netem_pipe_cuts_the_stream_at_hdlc_frames_and_keeps_every_byte() {
     );
     assert_eq!(got.concat(), stream);
 }
+
+/// **45.3 model R25, a two-person call** — A's uplink capped at half of one
+/// copy of its media: with one leg, the backlog is still read, so the drain
+/// starts, STALE media is dropped at the sender and the egress budget comes
+/// into force. Before, `uplink_backlog` needed two outstanding legs, read
+/// `None` for ever in a two-person call, and none of the three engaged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_two_person_call_under_a_capped_uplink_engages_stale_and_the_budget() {
+    let _call = one_call().await;
+    let tag = "alm2-cap2";
+    let uplink = CappedUplink::new();
+    let (nodes, groups, _tmp) =
+        topo_capped(tag, 2, 2, &[(0, 1)], None, Some((0, Arc::clone(&uplink)))).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&cb, 1).await;
+    let size = ca.chunk_plaintext_budget().unwrap_or(240).min(600);
+    let copy_kbit = (u64::try_from(size).unwrap_or(600) + 170) * 8 * 30 / 1000;
+    uplink.cap_kbit(copy_kbit / 2);
+    let mut budget_seen = false;
+    let end = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut seq = 0;
+    while tokio::time::Instant::now() < end {
+        let mut f = body("a", seq);
+        f.resize(size, b'.');
+        let _ = ca.publish(Frame::opaque(f)).await;
+        budget_seen |= ca.media_budget_bps().is_some();
+        seq += 1;
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    let (drained, stale) = (
+        av(&a.metrics, "alm_drain_entered"),
+        av(&a.metrics, "av_chunk_dropped_stale_at_sender"),
+    );
+    eprintln!(
+        "[R25] two-person capped: copy {copy_kbit} kbit/s, sent {seq}, drain {drained}, \
+         stale at sender {stale}, budget seen {budget_seen}"
+    );
+    assert!(drained >= 1, "the drain started on the one leg");
+    assert!(stale > 0, "STALE media was dropped at the sender");
+    assert!(budget_seen, "the egress budget came into force");
+    drop(cb);
+    drop(ca);
+}
