@@ -1967,6 +1967,9 @@ struct Shared {
     /// Test seam: this many must-arrive C3 frames fail their FIRST send, as
     /// a congested link refuses them (their resends are untouched).
     test_fail_c3: AtomicU64,
+    /// 45.3 (R29) — per own stream, the highest `chunk_seq` sealed so far
+    /// (held or sent): what its backlog stamp names.
+    sealed_through: StdMutex<HashMap<StreamId, u64>>,
 }
 
 /// This node's stream (it changes only at `Call::replace_stream`), its chunk
@@ -2733,6 +2736,7 @@ impl Call {
             c3_reported: AtomicU64::new(0),
             test_stall_until: StdMutex::new(None),
             test_fail_c3: AtomicU64::new(0),
+            sealed_through: StdMutex::new(HashMap::new()),
         });
         if let KeepOutcome::Refused(refused) = keep {
             shared.emit(CallEvent::KeepRefused {
@@ -4156,6 +4160,11 @@ async fn send_pieces(
         !admitted
     };
     for (piece, (seq, inner)) in pieces.iter().zip(sealed) {
+        {
+            let mut through = Shared::lock(&shared.sealed_through);
+            let t = through.entry(stream).or_insert(seq.0);
+            *t = (*t).max(seq.0);
+        }
         if held {
             continue;
         }
@@ -4190,6 +4199,30 @@ async fn send_pieces(
         }
     }
     Ok(outcome.into_iter().collect())
+}
+
+/// 45.3 (R29 OFFER-AS-LIFE) — while this node's own uplink is past the
+/// stale budget its own stream's offers carry its signed backlog word (the
+/// chunk key of the stream's epoch signs it): the only thing that excuses
+/// its children's silence. Under the budget, none.
+fn stamp_own_backlog(shared: &Arc<Shared>, reading: Option<u64>) {
+    let budget = u64::try_from(MEDIA_STALE_BUDGET.as_millis()).unwrap_or(u64::MAX);
+    let frame = reading.filter(|b| *b > budget).and_then(|backlog| {
+        let key = Shared::lock(&shared.own_key);
+        let through = Shared::lock(&shared.sealed_through)
+            .get(&key.stream)
+            .copied()
+            .unwrap_or(0);
+        key.signer
+            .stamp_backlog(
+                crate::transport::av_chunk_auth::unix_ms_now(),
+                u32::try_from(backlog).unwrap_or(u32::MAX),
+                through,
+            )
+            .ok()
+            .map(|st| crate::transport::realtime_av_alm::controller::wire::encode_stamp(&st))
+    });
+    Shared::lock(&shared.alm).set_own_stamp(frame);
 }
 
 /// 45.3 row DR — read the uplink backlog this tick and fold it into the
@@ -4250,6 +4283,7 @@ fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
     let budget = shared.transport.egress_budget();
     budget.observe(reading);
     shared.transport.follow_egress_budget();
+    stamp_own_backlog(shared, reading);
     if let Some(m) = &shared.metrics {
         m.telemetry.set_uplink_backlog_ms(reading.unwrap_or(0));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -5713,6 +5747,40 @@ async fn send_offers_paced(shared: &Arc<Shared>, frames: Vec<alm::Outgoing>) {
     }
 }
 
+/// 45.3 (R29 OFFER-AS-LIFE) — a backlog STAMP heard from `peer`: checked as
+/// a chunk is (the stream's bound chunk key, not behind the highest chunk
+/// verified), its age judged net of the backlog it declares, with the
+/// publisher's clock offset cancelled by the stream's latency floor (raw
+/// when no floor is confirmed yet). A stamp that fails is dropped and
+/// counted with the chunks; one that holds goes to the selector and, for a
+/// relay, on to its children byte for byte.
+fn on_backlog_stamp(
+    shared: &Arc<Shared>,
+    peer: &str,
+    frame: &[u8],
+    st: &crate::transport::av_chunk_auth::BacklogStamp,
+) {
+    if shared.auth.check_stamp(st).is_err() {
+        shared.count(crate::observability::AV_BACKLOG_STAMP_REFUSED);
+        return;
+    }
+    let mut a = Shared::lock(&shared.alm);
+    #[allow(clippy::cast_possible_wrap)]
+    let age = a
+        .stamp_age_ms(st.stream, st.epoch, st.sent_ms)
+        .unwrap_or_else(|| {
+            crate::transport::av_chunk_auth::unix_ms_now() as i64 - st.sent_ms as i64
+        });
+    let net = u64::try_from(age.saturating_sub(i64::from(st.backlog_ms))).unwrap_or(0);
+    a.on_stamp(
+        peer,
+        st.stream,
+        frame.to_vec(),
+        u64::from(st.backlog_ms),
+        net,
+    );
+}
+
 /// One C3 frame from `peer`. A dialler hearing the responder's CAPS on its
 /// own leg answers with its own (`reply_caps`); a peer that takes timed
 /// frames gets its media timed from now on.
@@ -5767,6 +5835,11 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
                     bump_layer_view(shared, cf.stream);
                 }
                 (a.on_control(peer, cf, rtt), None, false, false, false)
+            }
+            Ok(WireFrame::Stamp(st)) => {
+                drop(a);
+                on_backlog_stamp(shared, peer, bytes, &st);
+                return;
             }
             Err(e) => {
                 a.note_malformed(e);

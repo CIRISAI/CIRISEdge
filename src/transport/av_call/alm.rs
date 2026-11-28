@@ -289,6 +289,15 @@ pub(super) struct AlmState {
     /// the last drop is kept, since a later, less-late drop then hides an
     /// earlier, later one still inside the window.
     stale_seen: BTreeMap<StreamId, StaleWindow>,
+    /// 45.3 (R29) — this node's own stream's backlog STAMP frame while its
+    /// uplink is past the stale budget (set by the call each watch tick,
+    /// cleared when the backlog is under it): sent with its offers to every
+    /// C3 peer that takes stamps.
+    own_stamp: Option<Vec<u8>>,
+    /// 45.3 (R29) — per relayed stream, the latest STAMP frame this node
+    /// verified, with when: forwarded byte for byte with its offers of that
+    /// stream while within offer-as-life's life.
+    relayed_stamps: BTreeMap<StreamId, (u64, Vec<u8>)>,
     /// Row ProbeAfterDrain — out legs that cannot read as drained now: their
     /// queue gauge is unmeasured (no `min_rtt` yet, or right after a path
     /// move) or a Channel message is still outstanding on them.
@@ -586,6 +595,8 @@ impl AlmState {
             last_primary: BTreeMap::new(),
             leg_queue_ms: BTreeMap::new(),
             stale_seen: BTreeMap::new(),
+            own_stamp: None,
+            relayed_stamps: BTreeMap::new(),
             leg_busy: BTreeSet::new(),
             members: members.to_vec(),
             tier: ServiceTier::FullOps,
@@ -1006,6 +1017,46 @@ impl AlmState {
         self.caps
             .get(peer)
             .is_some_and(|c| c & CAP_LINK_DATAGRAMS != 0)
+    }
+
+    /// 45.3 (R29) — whether `peer` takes backlog STAMP frames.
+    pub(super) fn takes_stamps(&self, peer: &str) -> bool {
+        self.caps
+            .get(peer)
+            .is_some_and(|c| c & wire::CAP_BACKLOG_STAMP != 0)
+    }
+
+    /// 45.3 (R29) — this node's own stream's STAMP frame for its offers, or
+    /// none (its uplink is under the stale budget).
+    pub(super) fn set_own_stamp(&mut self, frame: Option<Vec<u8>>) {
+        self.own_stamp = frame;
+    }
+
+    /// 45.3 (R29) — `peer` carried a publisher's backlog stamp for `stream`
+    /// that the call verified (`frame` is its STAMP frame, as received),
+    /// `net_age_ms` old net of its declared `backlog_ms`. The selector
+    /// learns it; a relay keeps the frame to forward with its own offers.
+    pub(super) fn on_stamp(
+        &mut self,
+        peer: &str,
+        stream: StreamId,
+        frame: Vec<u8>,
+        backlog_ms: u64,
+        net_age_ms: u64,
+    ) {
+        let now = self.now_ms();
+        if let Some(sel) = self.sels.get_mut(&stream) {
+            sel.on_backlog_stamp(now, &peer.to_owned(), backlog_ms, net_age_ms);
+        }
+        self.relayed_stamps.insert(stream, (now, frame));
+    }
+
+    /// 45.3 (R29) — the latency floor's view of a stamp `sent_ms` by the
+    /// publisher of `stream` at `epoch`: how far above the stream's floor it
+    /// is now (the publisher's clock offset cancelled), `None` with no
+    /// confirmed floor yet.
+    pub(super) fn stamp_age_ms(&self, stream: StreamId, epoch: u64, sent_ms: u64) -> Option<i64> {
+        self.latency_now(stream, epoch, sent_ms)
     }
 
     /// The decision log's chained hash (hex).
@@ -2090,6 +2141,7 @@ impl AlmState {
         self.late_moved.remove(&old);
         self.late_noted.remove(&old);
         self.stale_seen.remove(&old);
+        self.relayed_stamps.remove(&old);
         self.last_primary.remove(&old);
         self.told_publisher.remove(&old);
         self.draining_parent.remove(&old);
@@ -2456,6 +2508,32 @@ impl AlmState {
                         to: peer.clone(),
                         frame: f.clone(),
                     });
+                }
+                // R29 — the publisher's signed backlog word goes with the
+                // offers: its own while backlogged; a relay's, byte for
+                // byte, the latest it verified of each stream it offers.
+                if self.takes_stamps(peer) {
+                    if let Some(f) = &self.own_stamp {
+                        out.push(Outgoing {
+                            to: peer.clone(),
+                            frame: f.clone(),
+                        });
+                    }
+                    for (s, skip, _) in &relay_offers {
+                        if skip.contains(peer) {
+                            continue;
+                        }
+                        if let Some((at, f)) = self.relayed_stamps.get(s) {
+                            if now.saturating_sub(*at)
+                                <= crate::transport::realtime_av_alm::controller::selector::OFFER_IS_LIFE_MS
+                            {
+                                out.push(Outgoing {
+                                    to: peer.clone(),
+                                    frame: f.clone(),
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2908,6 +2986,16 @@ mod tests {
                     to.on_caps(from, c);
                 }
                 WireFrame::Control(cf) => out.extend(to.on_control(from, cf, 20.0)),
+                // The sim's stamps are taken as verified, fresh when heard.
+                WireFrame::Stamp(st) => {
+                    to.on_stamp(
+                        from,
+                        st.stream,
+                        f.frame.clone(),
+                        u64::from(st.backlog_ms),
+                        0,
+                    );
+                }
             }
         }
         out
@@ -4495,6 +4583,10 @@ mod tests {
                             q.push_back((to, r));
                         }
                     }
+                    WireFrame::Stamp(st) => {
+                        let b = u64::from(st.backlog_ms);
+                        self.nodes[to].on_stamp(NAMES[from], st.stream, o.frame.clone(), b, 0);
+                    }
                 }
             }
         }
@@ -5503,6 +5595,10 @@ mod tests {
                             for r in self.nodes[to].on_control(NAMES[from], cf, 20.0) {
                                 q.push_back((to, r));
                             }
+                        }
+                        WireFrame::Stamp(st) => {
+                            let b = u64::from(st.backlog_ms);
+                            self.nodes[to].on_stamp(NAMES[from], st.stream, o.frame.clone(), b, 0);
                         }
                     }
                 }

@@ -132,6 +132,11 @@ struct Cand<P> {
     /// offer (offer-as-life): a path owes chunks only from then on, as it
     /// owes them only from a stream's resume.
     excused_at_ms: Option<u64>,
+    /// 45.3 (R29) — the publisher's signed backlog word this candidate last
+    /// carried, verified by the caller: `(seen at, its net age then, the
+    /// declared backlog)`, all ms. The only thing that excuses this
+    /// candidate's silence, or owes it a first-chunk grace.
+    stamp: Option<(u64, u64, u64)>,
 }
 
 /// One chunk as a path delivered it.
@@ -450,6 +455,7 @@ impl<P: PeerRef> ParentSelector<P> {
             offer_at_ms: now_ms,
             abandoned_at_ms: None,
             excused_at_ms: None,
+            stamp: None,
         })
     }
 
@@ -497,6 +503,21 @@ impl<P: PeerRef> ParentSelector<P> {
                     "offer",
                 );
             }
+        }
+    }
+
+    /// 45.3 (R29 OFFER-AS-LIFE) — candidate `from` carried the publisher's
+    /// signed backlog stamp, which the caller verified (bound chunk key, not
+    /// behind the highest verified chunk): it declares `backlog_ms`, and was
+    /// `net_age_ms` old net of that backlog when heard (its age by the
+    /// publisher's clock, the stream's floor offset cancelled, less the
+    /// declared backlog). While it stays within [`OFFER_IS_LIFE_MS`] net and
+    /// declares more than [`STALE_UPSTREAM_MS`], the candidate's silence is
+    /// excused; a new subscription's first chunk is owed its backlog. A
+    /// relay's own word (its offer's `upstream_latency_ms`) excuses nothing.
+    pub fn on_backlog_stamp(&mut self, now_ms: u64, from: &P, backlog_ms: u64, net_age_ms: u64) {
+        if let Some(c) = self.cands.get_mut(from) {
+            c.stamp = Some((now_ms, net_age_ms, backlog_ms));
         }
     }
 
@@ -1339,9 +1360,17 @@ impl<P: PeerRef> ParentSelector<P> {
             // publisher's backlog dipped under the budget). A parent that
             // offers a fresh stream and sends nothing is a black hole, and
             // is failed over as before.
-            let excused = c.offer.as_ref().is_some_and(|o| {
-                o.forwarding && u64::from(o.upstream_latency_ms) > STALE_UPSTREAM_MS
-            }) && now_ms.saturating_sub(c.offer_at_ms) <= OFFER_IS_LIFE_MS;
+            // R29 — only the publisher's signed word, fresh net of the
+            // backlog it declares, excuses: a relay that claims a late
+            // upstream and sends nothing is failed over within the silence
+            // bound (the lying relay; `OfferAsLife.tla`).
+            let stamp_backlog = c.stamp.and_then(|(seen, age, backlog)| {
+                (now_ms.saturating_sub(seen).saturating_add(age) <= OFFER_IS_LIFE_MS)
+                    .then_some(backlog)
+            });
+            let excused = c.offer.as_ref().is_some_and(|o| o.forwarding)
+                && stamp_backlog.is_some_and(|b| b > STALE_UPSTREAM_MS)
+                && now_ms.saturating_sub(c.offer_at_ms) <= OFFER_IS_LIFE_MS;
             if excused && c.link.subscribed() {
                 c.excused_at_ms = Some(now_ms);
             }
@@ -1379,11 +1408,10 @@ impl<P: PeerRef> ParentSelector<P> {
                     .meter
                     .last_arrival_ms()
                     .is_none_or(|a| a < c.subscribed_at);
+                // R29 — the grace is the publisher's signed backlog, never a
+                // relay's advertised latency (a liar kept 5 s past the bound).
                 let grace = if first_owed {
-                    c.offer
-                        .as_ref()
-                        .map_or(0, |o| u64::from(o.upstream_latency_ms))
-                        .min(down_silence_ms)
+                    stamp_backlog.unwrap_or(0).min(down_silence_ms)
                 } else {
                     0
                 };
@@ -2309,6 +2337,7 @@ mod tests {
             t += 250;
             if t % 1_000 == 0 {
                 s.on_offer(t, late(&cfg), 20.0, &mut log);
+                s.on_backlog_stamp(t, &2, 3_000, 0);
             }
             let _ = s.tick(t, &mut rng, &mut log);
             assert_eq!(s.state_of(&2), Some(PeerState::Available), "at {t}");
@@ -2352,6 +2381,7 @@ mod tests {
         while e.primary().is_none() && et < 10_000 {
             if et % 1_000 == 0 {
                 e.on_offer(et, late(&cfg), 20.0, &mut log);
+                e.on_backlog_stamp(et, &2, 3_000, 0);
             }
             for a in e.tick(et, &mut rng, &mut log) {
                 if let SelectorAction::Subscribe { parent, role } = a {
@@ -2367,6 +2397,7 @@ mod tests {
             et += 250;
             if et % 1_000 == 0 {
                 e.on_offer(et, late(&cfg), 20.0, &mut log);
+                e.on_backlog_stamp(et, &2, 3_000, 0);
             }
             let _ = e.tick(et, &mut rng, &mut log);
         }
@@ -2387,11 +2418,44 @@ mod tests {
             }
             let _ = e.tick(et, &mut rng, &mut log);
             assert!(
-                et <= ended + cfg.down_silence_ms + 250,
+                et <= ended + OFFER_IS_LIFE_MS + cfg.down_silence_ms + 250,
                 "silence after the excuse is seen: failed over (at {et})"
             );
         }
         assert_ne!(e.state_of(&2), Some(PeerState::Available));
+        // R29 — a LYING relay: offers that claim a late upstream, no
+        // publisher stamp, no media. Its own word excuses nothing: failed
+        // over within the silence bound, as a black hole is. Mutation: the
+        // excuse read from the offer's upstream_latency_ms (45.3 before
+        // R29) keeps it Available for ever.
+        let mut l = ParentSelector::new(1u32, cfg.clone(), false);
+        l.set_members([1u32, 2]);
+        let mut lt = 0;
+        while l.primary().is_none() && lt < 10_000 {
+            if lt % 1_000 == 0 {
+                l.on_offer(lt, late(&cfg), 20.0, &mut log);
+            }
+            for a in l.tick(lt, &mut rng, &mut log) {
+                if let SelectorAction::Subscribe { parent, role } = a {
+                    let d = AdmitDecision::Admit { role };
+                    let _ = l.on_decision(lt, &parent, &d, &mut rng, &mut log);
+                }
+            }
+            lt += 250;
+        }
+        l.on_chunk(lt, &2, at(1, false, 100, 5.0));
+        let lie_from = lt;
+        while l.state_of(&2) == Some(PeerState::Available) {
+            lt += 250;
+            if lt % 1_000 == 0 {
+                l.on_offer(lt, late(&cfg), 20.0, &mut log);
+            }
+            let _ = l.tick(lt, &mut rng, &mut log);
+            assert!(
+                lt <= lie_from + cfg.down_silence_ms + 250,
+                "a lying relay is failed over within the bound (at {lt})"
+            );
+        }
         // The offers stop: failed over within the offer's life plus the
         // silence bound (Suspected drops a primary with no standby to wait
         // on; it never reaches Down unsubscribed).
