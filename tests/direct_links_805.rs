@@ -2991,6 +2991,126 @@ async fn a_lost_standing_stops_the_background_re_proposal_453() {
     drop(silent);
 }
 
+// ─── v45.3 model R30: the predicate re-read at every step ───────────────
+
+/// **R30 (RetrySettled)** — A's proposal is still running (its probe toward
+/// a facilitator that never answers) when A's standing toward B ends. The
+/// proposal then fails, and leviculum re-arms its retry for it as it
+/// fails. Nothing proposes on the link past the retry's backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposal_failing_after_the_standing_ended_is_not_retried_453() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the silent facilitator");
+    let silent_at = format!("127.0.0.1:{}", silent.local_addr().expect("addr").port());
+    let mut p = trio(
+        "r453",
+        DirectLinksConfig {
+            facilitator: Some(silent_at),
+            ..proposer()
+        },
+        answerer(),
+    )
+    .await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    p.a.transport
+        .send(&p.b.key.key_id, b"in-flight-453")
+        .await
+        .expect("A's send to B ships through T");
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            dl(&p.a.metrics, "direct_link_proposed") == 1
+        })
+        .await,
+        "A proposed"
+    );
+    // The standing ends while the probe is still waiting on its answers.
+    let _ = p.a.lifecycle.leave(&scope(), &call_group());
+    let failed = next_event(&mut p.a.events, Duration::from_secs(20), |e| {
+        matches!(e, DirectPathEvent::Failed { .. })
+    })
+    .await
+    .expect("the proposal fails on its probe, after the standing ended");
+    let DirectPathEvent::Failed { link_id: link, .. } = failed else {
+        unreachable!()
+    };
+    assert_eq!(proposing_lines(link), 1, "one proposal so far");
+    // leviculum's first backoff, jittered up to a quarter more, and margin.
+    tokio::time::sleep(Duration::from_secs(80)).await;
+    assert_eq!(
+        proposing_lines(link),
+        1,
+        "nothing re-proposed on the link after the standing ended"
+    );
+    drop(silent);
+}
+
+/// **R30 (going direct is a standing event)** — B accepts A's proposal,
+/// then leaves the room while the session is still punching (B's signals
+/// reach A late). When the link goes direct anyway, B moves it back onto the
+/// relay at once, not at the next cadence recheck (off here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_goes_direct_after_the_standing_ended_is_retired_at_once_453() {
+    let held = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut p = trio_uplink(
+        "d453",
+        proposer(),
+        answerer(),
+        None,
+        Some(Arc::clone(&held)),
+    )
+    .await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    p.b.transport.set_standing_recheck_off_for_test(true);
+    held.store(800, std::sync::atomic::Ordering::Relaxed);
+    p.a.transport
+        .send(&p.b.key.key_id, b"slow-session-453")
+        .await
+        .expect("A's send to B ships through T");
+    let asked = next_event(&mut p.b.events, Duration::from_secs(30), |e| {
+        matches!(e, DirectPathEvent::Requested { accepted: true, .. })
+    })
+    .await
+    .expect("B accepts A's proposal");
+    let DirectPathEvent::Requested { link_id: link, .. } = asked else {
+        unreachable!()
+    };
+    let _ = p.b.lifecycle.leave(&scope(), &call_group());
+    // The session goes direct anyway (the witness needs it to).
+    let _up = next_event(&mut p.b.events, Duration::from_secs(30), |e| {
+        matches!(e, DirectPathEvent::Established { .. })
+    })
+    .await
+    .expect("the session still goes direct");
+    let retired = wait_until(Duration::from_secs(2), || async {
+        p.b.transport.direct_link_interface(link).is_none()
+    })
+    .await;
+    assert!(retired, "B moved the link back onto the relay at once");
+    assert_eq!(dl(&p.b.metrics, "direct_link_retired_no_standing"), 1);
+}
+
+/// **R30 (a silent tier switch)** — A's anonymous tier turns on through the
+/// tier's own state (its policy, deal and relays' liveness), with no call
+/// that tells the transport. A moves its direct link back onto the relay at
+/// once, not at the next cadence recheck (off here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_that_turns_on_by_itself_retires_the_direct_path_at_once_453() {
+    let mut p = trio("q453", proposer(), answerer()).await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    let link = direct_over_a_room(&mut p).await;
+    p.a.transport.set_standing_recheck_off_for_test(true);
+    anonymous(&p.a);
+    let gone = wait_until(Duration::from_secs(2), || async {
+        p.a.transport.direct_link_interface(link).is_none()
+    })
+    .await;
+    assert!(gone, "A moved the link back onto the relay at once");
+    assert_eq!(
+        p.a.transport.direct_link_escalation_for_test(link),
+        Some(false)
+    );
+    assert!(!p.a.transport.direct_link_retry_enabled());
+}
+
 /// **#915** — a send to a peer this node shares NO room with proposes
 /// nothing: a proposal reveals this node's public address.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

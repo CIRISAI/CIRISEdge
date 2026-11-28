@@ -7656,6 +7656,12 @@ impl ReticulumTransport {
         }
     }
 
+    /// v45.3 test seam — turn the address predicate's cadence recheck off
+    /// (`true`), so only standing-change events re-read it.
+    pub fn set_standing_recheck_off_for_test(&self, off: bool) {
+        self.direct_paths.set_recheck_off_for_test(off);
+    }
+
     /// v45.3 test seam — the escalation answer this node last handed
     /// leviculum for `link` (`set_direct_link_escalation`), if any.
     #[must_use]
@@ -10928,7 +10934,16 @@ impl ReticulumTransport {
                 }
             }
         }
-        let mut lost = false;
+        // Proposals of this node's that ended without a direct path since the
+        // last pass: leviculum re-arms its retry for them when they end, so a
+        // link among them whose peer fails the predicate has its retry
+        // cleared now, whatever the predicate read before (level, not edge).
+        let failed = self.direct_paths.take_failed();
+        let mut lost = failed.iter().any(|l| {
+            links.get(l).is_none_or(|peer| {
+                may_show_address(table, &self.direct_paths, &self.onion, peer).is_err()
+            })
+        });
         for (link, peer) in links {
             if !self.node.link_is_established(&link) {
                 self.direct_paths.forget_escalation(&link);
@@ -12673,6 +12688,8 @@ impl ReticulumTransport {
         standing_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // A room joined or left moves the scope table's generation.
         let mut table_changes = self.scope_addresses.get().map(|t| t.changes());
+        // The anonymous tier turning on or off, from wherever it changes.
+        let mut reveal_changes = self.onion.reveal_changes();
         // v44 — off this loop, so a wedged event never holds the ladder, and
         // it ends with this run, so a parked node holds no timer.
         let node_tick = tokio::spawn(run_node_tick(self.node_tick()));
@@ -12714,7 +12731,10 @@ impl ReticulumTransport {
                 () = self.direct_paths.standing_changed() => {
                     self.reconcile_direct_standing().await;
                 }
-                _ = standing_tick.tick() => {
+                _ = standing_tick.tick(), if !self.direct_paths.recheck_off_for_test() => {
+                    self.reconcile_direct_standing().await;
+                }
+                Ok(()) = reveal_changes.changed() => {
                     self.reconcile_direct_standing().await;
                 }
                 Some(()) = async {
@@ -12858,6 +12878,8 @@ impl ReticulumTransport {
                         NodeEvent::LinkEstablished { .. }
                             | NodeEvent::LinkIdentified { .. }
                             | NodeEvent::LinkClosed { .. }
+                            | NodeEvent::DirectLinkEstablished { .. }
+                            | NodeEvent::DirectLinkFailed { .. }
                     );
                     handle_event(event, &ctx).await;
                     observe(label, began);
@@ -20841,6 +20863,10 @@ async fn direct_link_failed(
         proposed,
         "direct link FAILED: the link keeps its relayed path (CIRISEdge#805 item 8)"
     );
+    if proposed {
+        // This node's proposal: leviculum may hold a retry for it now.
+        ctx.direct_paths.note_failed(link_id);
+    }
     ctx.direct_paths.resolve(
         link_id,
         crate::transport::direct_path::DirectOutcome::Failed(failure),

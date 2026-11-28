@@ -1436,6 +1436,11 @@ pub(crate) struct DirectPaths {
     /// v45.3 — a peer's standing may have changed (a room, a contact, the
     /// tier): the event loop re-reads the address predicate on every link.
     standing: tokio::sync::Notify,
+    /// v45.3 — this node's proposals that ended without a direct path since
+    /// the predicate was last re-read.
+    failed: std::sync::Mutex<std::collections::HashSet<LinkId>>,
+    /// Test seam: the predicate's cadence recheck is off.
+    recheck_off_for_test: std::sync::atomic::AtomicBool,
     /// Test seam: refuse every peer's direct-link request (REJECT `POLICY`),
     /// whatever the accept rule says.
     refuse_for_test: std::sync::atomic::AtomicBool,
@@ -1461,6 +1466,8 @@ impl DirectPaths {
             last_probe: std::sync::Mutex::new(None),
             escalation: std::sync::Mutex::new(HashMap::new()),
             standing: tokio::sync::Notify::new(),
+            failed: std::sync::Mutex::new(std::collections::HashSet::new()),
+            recheck_off_for_test: std::sync::atomic::AtomicBool::new(false),
             refuse_for_test: std::sync::atomic::AtomicBool::new(false),
             refuse_peers_for_test: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
@@ -1547,6 +1554,36 @@ impl DirectPaths {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(link)
             .copied()
+    }
+
+    /// v45.3 — this node's proposal on `link` ended without a direct path.
+    pub(crate) fn note_failed(&self, link: LinkId) {
+        self.failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(link);
+    }
+
+    /// v45.3 — the proposals that failed since the last call.
+    pub(crate) fn take_failed(&self) -> std::collections::HashSet<LinkId> {
+        std::mem::take(
+            &mut *self
+                .failed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Test seam: turn the predicate's cadence recheck off.
+    pub(crate) fn set_recheck_off_for_test(&self, off: bool) {
+        self.recheck_off_for_test
+            .store(off, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the predicate's cadence recheck is off (a test seam).
+    pub(crate) fn recheck_off_for_test(&self) -> bool {
+        self.recheck_off_for_test
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// v45.3 — a peer's standing may have changed: wake the re-read.
