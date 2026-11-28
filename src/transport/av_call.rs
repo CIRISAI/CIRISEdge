@@ -4260,20 +4260,53 @@ fn stamp_own_backlog(shared: &Arc<Shared>) {
     Shared::lock(&shared.alm).set_own_stamp(frame);
 }
 
-/// 45.3 row DR — read the uplink backlog this tick and fold it into the
-/// drain: per leg, the oldest unproved Channel message's age FROM ITS SEND
-/// ([`alm::SendClock`]) past the leg's RTT floor; the reading is the LEAST
-/// over every leg with something outstanding, and only with at least
-/// [`alm::UPLINK_STALL_LEGS`] of them (the stall verdict's rule). A leg's
-/// age is a round trip: it reads high when THIS node's uplink queues, and
-/// equally when the PEER's does (its proofs wait behind its own queue), so
-/// one slow leg is that peer, and only a backlog every leg sees is this
-/// node's uplink. (Reading the kept leg alone, every member of a room whose
-/// publisher was capped read the publisher's queue as its own and drained.)
-/// `None` when fewer legs than that have anything outstanding.
+/// 45.3 rows DR / G8 — one out leg's send clock this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegBacklog {
+    /// Something is unproved: the oldest message's age FROM ITS SEND (ms)
+    /// and the leg's RTT floor.
+    Outstanding { age_ms: u64, floor_ms: u64 },
+    /// Nothing unproved, and the leg sent within
+    /// [`UPLINK_CLEAR_EVIDENCE_MS`]: this uplink delivered to it.
+    Clear,
+    /// Nothing unproved and nothing sent lately: no evidence either way.
+    Idle,
+}
+
+/// 45.3 row DR — how recent a leg's last send must be for "nothing
+/// unproved" to say this uplink is clear (the drain's own clear span).
+const UPLINK_CLEAR_EVIDENCE_MS: u64 = 1_000;
+
+/// 45.3 rows DR / STALE / budget — **the uplink backlog reading** from the
+/// legs' send clocks: the LEAST over every leg with traffic, a leg that
+/// proved everything it sent lately reading 0. A leg's age is a round trip
+/// (it reads high when this node's uplink queues, and equally when the
+/// PEER's does), so with two legs or more one slow peer is out-read by a leg
+/// this uplink serves in time; with ONE leg with traffic (a two-person call,
+/// or one leg busy while the others are idle) that leg's reading is the
+/// only evidence there is, and it is used (45.3 model R25: before, the
+/// reading needed two outstanding legs and a two-person call never drained,
+/// held STALE media or engaged the budget). The same rule ends a drain: the
+/// other legs' liveness offers, proved in time, read 0, so a kept child
+/// whose OWN uplink is slow cannot hold the drain on once this uplink is
+/// clear (R25's lasso). `None` with no leg with traffic.
+fn backlog_reading(legs: &[LegBacklog]) -> Option<u64> {
+    legs.iter()
+        .filter_map(|l| match *l {
+            LegBacklog::Outstanding { age_ms, floor_ms } => Some(age_ms.saturating_sub(floor_ms)),
+            LegBacklog::Clear => Some(0),
+            LegBacklog::Idle => None,
+        })
+        .min()
+}
+
+/// 45.3 row DR — read the uplink backlog this tick from every out leg's
+/// send clock ([`alm::SendClock`], [`backlog_reading`]: the `inferred`
+/// reading) and from the own egress scheduler's queue (`direct`), and fold
+/// the later of the two into the drain, row STALE and the egress budget.
 fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
     let now = Shared::lock(&shared.alm).now_ms();
-    let mut all_ages: Vec<u64> = Vec::new();
+    let mut per_leg: Vec<LegBacklog> = Vec::new();
     {
         let mut clocks = Shared::lock(&shared.send_clocks);
         clocks.retain(|l, _| legs.iter().any(|(_, x)| x == l));
@@ -4285,26 +4318,27 @@ fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
             if let Some(last) = st.last_sent_seq {
                 clock.note(now, last);
             }
-            let Some(oldest) = st.oldest_unacked_seq else {
-                continue;
-            };
-            let Some(age) = clock.age_of(now, oldest) else {
-                continue;
-            };
-            all_ages.push(age.saturating_sub(st.min_rtt_ms.unwrap_or(0)));
+            per_leg.push(match st.oldest_unacked_seq {
+                Some(oldest) => match clock.age_of(now, oldest) {
+                    Some(age_ms) => LegBacklog::Outstanding {
+                        age_ms,
+                        floor_ms: st.min_rtt_ms.unwrap_or(0),
+                    },
+                    None => LegBacklog::Idle,
+                },
+                None if clock
+                    .last_send_ms()
+                    .is_some_and(|t| now.saturating_sub(t) <= UPLINK_CLEAR_EVIDENCE_MS) =>
+                {
+                    LegBacklog::Clear
+                }
+                None => LegBacklog::Idle,
+            });
         }
     }
-    // Entering needs the uplink's verdict (every leg, at least two). Once
-    // draining, the kept leg's own reading counts alone: it carries an
-    // outstanding message every tick, while the other legs' offers are at
-    // the liveness minimum and go unmeasured as the queue shrinks.
-    let draining = Shared::lock(&shared.alm).draining();
-    let inferred = if all_ages.len() >= alm::UPLINK_STALL_LEGS || (draining && !all_ages.is_empty())
-    {
-        all_ages.into_iter().min()
-    } else {
-        None
-    };
+    // One leg with traffic is read, and a drain ends on every leg's
+    // evidence, not the kept leg's alone (45.3 model R25).
+    let inferred = backlog_reading(&per_leg);
     // 45.3 (leviculum ciris.5) — the own egress scheduler's queue, read
     // directly, whatever the number of legs; the send clock still sees the
     // kernel's FIFO and the path behind it. The later of the two is the
