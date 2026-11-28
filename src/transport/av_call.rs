@@ -4227,17 +4227,28 @@ fn stamp_own_backlog(shared: &Arc<Shared>) {
     // the word declared is the most the queue held within the last
     // offer-as-life span plus that backlog, so a relay still dropping them as
     // stale keeps its excuse until they have drained (and not past it).
-    let word = {
+    let (word, withholding) = {
         let a = Shared::lock(&shared.alm);
         let now = a.now_ms();
         let w = a.own_queue_word_ms();
         let mut held = Shared::lock(&shared.own_word_window);
         held.note(now, w);
-        held.max_within(
+        let word = held.max_within(
             now,
             crate::transport::realtime_av_alm::controller::selector::OFFER_IS_LIFE_MS
                 .saturating_add(budget),
-        )
+        );
+        (word, a.withholding_media())
+    };
+    // R31 SelfStamp — while this node withholds any of its own media
+    // (stalled, draining, or STALE) its children hear no chunk to excuse
+    // them by: it stamps, declaring at least past the budget, since the
+    // media it holds back would be stale (only it can sign this word, and
+    // it concerns only its own stream).
+    let word = if withholding {
+        word.max(budget + 1)
+    } else {
+        word
     };
     let frame = Some(word)
         .filter(|b| *b > STAMP_FROM_MS)
@@ -6186,19 +6197,20 @@ async fn pump(
             base_or_audio,
         };
         if is_stale_end_to_end(latency_ms) && !Shared::lock(&shared.alm).queue_rules_off() {
-            let mut a = Shared::lock(&shared.alm);
-            a.counts.stale_dropped += 1;
             // R31 — a stale chunk is the publisher's signed word that its
             // media is late: `peer` is excused by it, and one a period goes on
             // to this node's children as theirs (never delivered there either:
             // it is stale by their floor too).
-            let witness = a.note_stale_end_to_end(
-                stream,
-                peer,
-                signed.chunk_seq().0,
-                latency_ms.unwrap_or_default(),
-            );
-            drop(a);
+            let witness = {
+                let mut a = Shared::lock(&shared.alm);
+                a.counts.stale_dropped += 1;
+                a.note_stale_end_to_end(
+                    stream,
+                    peer,
+                    signed.chunk_seq().0,
+                    latency_ms.unwrap_or_default(),
+                )
+            };
             shared.count(crate::observability::AV_FRAME_STALE_DROPPED);
             if witness {
                 shared.count(crate::observability::AV_STALE_WITNESS_FORWARDED);

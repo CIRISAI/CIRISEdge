@@ -551,10 +551,11 @@ impl<P: PeerRef> ParentSelector<P> {
     /// the media it excuses, as a stamp in the same queue does.
     pub fn on_stale_witness(&mut self, now_ms: u64, from: &P) {
         if let Some(c) = self.cands.get_mut(from) {
-            let lapsed = c
-                .stale_at
-                .is_none_or(|at| now_ms.saturating_sub(at) > OFFER_IS_LIFE_MS);
-            if lapsed || c.stale_since.is_none() {
+            // The stale-only budget restarts only on a delivered chunk
+            // (`on_chunk` clears it), never on a lapse: a relay sending one
+            // witness every 3.5 s otherwise restarted its 5 s run each time
+            // and was held for ever (R32 RoomBuilt.tla, LiarOnlyBound).
+            if c.stale_since.is_none() {
                 c.stale_since = Some(now_ms);
             }
             c.stale_at = Some(now_ms);
@@ -2536,6 +2537,50 @@ mod tests {
             );
         }
         assert_ne!(s.state_of(&2), Some(PeerState::Available));
+    }
+
+    /// 45.3 R31/R32 — a relay that manufactures stale chunks (holds fresh
+    /// ones, forwards them late) and delivers nothing is excused by them for
+    /// at most STALE_ONLY_EXCUSE_MS in all until it delivers: witnessing
+    /// every 3.5 s it is still failed over within that plus the silence
+    /// bound. Mutation: restarting the run on a lapse (45.3 before R32)
+    /// holds it for ever.
+    #[test]
+    fn a_relay_living_on_stale_chunks_alone_is_failed_over() {
+        let cfg = ControllerConfig::interactive();
+        let mut s = ParentSelector::new(1u32, cfg.clone(), false);
+        s.set_members([1u32, 2]);
+        let mut rng = SplitMix64(13);
+        let mut log = DecisionLog::default();
+        let mut t = 0;
+        while s.primary().is_none() && t < 10_000 {
+            if t % 1_000 == 0 {
+                s.on_offer(t, offer(2, 4, &cfg), 20.0, &mut log);
+            }
+            for a in s.tick(t, &mut rng, &mut log) {
+                if let SelectorAction::Subscribe { parent, role } = a {
+                    let d = AdmitDecision::Admit { role };
+                    let _ = s.on_decision(t, &parent, &d, &mut rng, &mut log);
+                }
+            }
+            t += 250;
+        }
+        s.on_chunk(t, &2, at(1, false, 100, 5.0));
+        let from = t;
+        while s.state_of(&2) == Some(PeerState::Available) {
+            t += 250;
+            if t % 1_000 == 0 {
+                s.on_offer(t, offer(2, 4, &cfg), 20.0, &mut log);
+            }
+            if (t - from) % 3_500 == 0 {
+                s.on_stale_witness(t, &2);
+            }
+            let _ = s.tick(t, &mut rng, &mut log);
+            assert!(
+                t <= from + STALE_ONLY_EXCUSE_MS + OFFER_IS_LIFE_MS + cfg.down_silence_ms + 250,
+                "a relay living on stale chunks is failed over (at {t})"
+            );
+        }
     }
 
     /// #945 item 3: a standby promoted to primary owes nothing from before

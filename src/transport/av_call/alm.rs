@@ -299,6 +299,8 @@ pub(super) struct AlmState {
     /// cleared when the backlog is under it): sent with its offers to every
     /// C3 peer that takes stamps.
     own_stamp: Option<Vec<u8>>,
+    /// 45.3 (R31) — when the own stamp last went out (call ms).
+    last_stamp_ms: u64,
     /// 45.3 (R29) — per relayed stream, the latest STAMP frame this node
     /// verified, with when: forwarded byte for byte with its offers of that
     /// stream while within offer-as-life's life.
@@ -614,6 +616,7 @@ impl AlmState {
             leg_queue_ms: BTreeMap::new(),
             stale_seen: BTreeMap::new(),
             own_stamp: None,
+            last_stamp_ms: 0,
             relayed_stamps: BTreeMap::new(),
             witness_seq: BTreeMap::new(),
             witness_sent_at: BTreeMap::new(),
@@ -1037,6 +1040,12 @@ impl AlmState {
         self.caps
             .get(peer)
             .is_some_and(|c| c & CAP_LINK_DATAGRAMS != 0)
+    }
+
+    /// 45.3 (R31 SelfStamp) — whether this node is withholding any of its
+    /// own media now: its uplink stalled, a drain on, or row STALE dropping.
+    pub(super) fn withholding_media(&self) -> bool {
+        self.uplink_stall || self.drain.active() || self.sends_stale()
     }
 
     /// 45.3 (R29) — whether `peer` takes backlog STAMP frames.
@@ -2577,12 +2586,6 @@ impl AlmState {
                 // offers: its own while backlogged; a relay's, byte for
                 // byte, the latest it verified of each stream it offers.
                 if self.takes_stamps(peer) {
-                    if let Some(f) = &self.own_stamp {
-                        out.push(Outgoing {
-                            to: peer.clone(),
-                            frame: f.clone(),
-                        });
-                    }
                     for (s, skip, _) in &relay_offers {
                         if skip.contains(peer) {
                             continue;
@@ -2597,6 +2600,26 @@ impl AlmState {
                                 });
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // 45.3 (R31 SelfStamp) — the own stamp goes to every C3 member that
+        // takes stamps each offer period, whatever the stalled offer cadence:
+        // a standby, or a member this node withholds media from, hears its
+        // publisher's word at the 1 s cadence (`RoomStamps.tla`
+        // StandbyKept: at the stalled non-child cadence a moved listener's
+        // standby went Down and it never came back).
+        if now.saturating_sub(self.last_stamp_ms) >= OFFER_EVERY_MS || self.last_stamp_ms == 0 {
+            if let Some(f) = self.own_stamp.clone() {
+                self.last_stamp_ms = now.max(1);
+                for peer in c3_legs {
+                    if self.members.iter().any(|m| m == peer) && self.takes_stamps(peer) {
+                        out.push(Outgoing {
+                            to: peer.clone(),
+                            frame: f.clone(),
+                        });
                     }
                 }
             }
@@ -3060,7 +3083,7 @@ mod tests {
                         st.stream,
                         f.frame.clone(),
                         u64::from(st.backlog_ms),
-                        0,
+                        Some(0),
                     );
                 }
             }
