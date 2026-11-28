@@ -118,11 +118,30 @@ pub enum SendClass {
 
 tokio::task_local! {
     static SEND_CLASS: SendClass;
+    static SEND_FAMILY: &'static str;
 }
 
 /// Run `send` as a `class` send: the transport reads it at the send.
 pub async fn sending_as<F: std::future::Future>(class: SendClass, send: F) -> F::Output {
     SEND_CLASS.scope(class, send).await
+}
+
+/// [`sending_as`], naming the send's family: the `av_plane` label its bytes
+/// are counted under when it rides FIRST (a family prefix, never content).
+pub async fn sending_as_family<F: std::future::Future>(
+    class: SendClass,
+    family: &'static str,
+    send: F,
+) -> F::Output {
+    SEND_CLASS
+        .scope(class, SEND_FAMILY.scope(family, send))
+        .await
+}
+
+/// The family of the send in progress, as [`sending_as_family`] named it.
+#[must_use]
+pub fn current_send_family() -> Option<&'static str> {
+    SEND_FAMILY.try_with(|f| *f).ok()
 }
 
 /// The class of the send in progress: what [`sending_as`] said, else FIRST
