@@ -1131,6 +1131,38 @@ pub const AV_BACKLOG_STAMP_REFUSED: &str = "av_backlog_stamp_refused";
 /// 45.3 (R31) — a stale chunk a relay forwarded on to its children as their
 /// witness that the publisher's media is late (one a stream per period).
 pub const AV_STALE_WITNESS_FORWARDED: &str = "av_stale_witness_forwarded";
+/// 45.3 — FIRST-class bytes on the wire, family `accord`.
+pub const AV_FIRST_BYTES_ACCORD: &str = "first_bytes:accord";
+/// 45.3 — FIRST-class bytes on the wire, family `membership`.
+pub const AV_FIRST_BYTES_MEMBERSHIP: &str = "first_bytes:membership";
+/// 45.3 — FIRST-class bytes on the wire, family `key_grant`.
+pub const AV_FIRST_BYTES_KEY_GRANT: &str = "first_bytes:key_grant";
+/// 45.3 — FIRST-class bytes on the wire, family `key`.
+pub const AV_FIRST_BYTES_KEY: &str = "first_bytes:key";
+/// 45.3 — FIRST-class bytes on the wire, family `session`.
+pub const AV_FIRST_BYTES_SESSION: &str = "first_bytes:session";
+/// 45.3 — FIRST-class bytes on the wire, family `consent`.
+pub const AV_FIRST_BYTES_CONSENT: &str = "first_bytes:consent";
+/// 45.3 — FIRST-class bytes on the wire, family `moderation`.
+pub const AV_FIRST_BYTES_MODERATION: &str = "first_bytes:moderation";
+/// 45.3 — FIRST-class bytes on the wire, family `revocation`.
+pub const AV_FIRST_BYTES_REVOCATION: &str = "first_bytes:revocation";
+/// 45.3 — FIRST-class bytes on the wire, family `recants`.
+pub const AV_FIRST_BYTES_RECANTS: &str = "first_bytes:recants";
+/// 45.3 — FIRST-class bytes on the wire, family `withdraws`.
+pub const AV_FIRST_BYTES_WITHDRAWS: &str = "first_bytes:withdraws";
+/// 45.3 — FIRST-class bytes on the wire, family `duty`.
+pub const AV_FIRST_BYTES_DUTY: &str = "first_bytes:duty";
+/// 45.3 — FIRST-class bytes on the wire, family `ownership`.
+pub const AV_FIRST_BYTES_OWNERSHIP: &str = "first_bytes:ownership";
+/// 45.3 — FIRST-class bytes on the wire, family `unknown_dimension`.
+pub const AV_FIRST_BYTES_UNKNOWN_DIMENSION: &str = "first_bytes:unknown_dimension";
+/// 45.3 — FIRST-class bytes on the wire, family `other_kind`.
+pub const AV_FIRST_BYTES_OTHER_KIND: &str = "first_bytes:other_kind";
+/// 45.3 — FIRST-class bytes on the wire, family `ephemeral_reply`.
+pub const AV_FIRST_BYTES_EPHEMERAL_REPLY: &str = "first_bytes:ephemeral_reply";
+/// 45.3 — FIRST-class bytes on the wire, a send no caller classed (FIRST by default).
+pub const AV_FIRST_BYTES_UNCLASSED: &str = "first_bytes:unclassed";
 /// 45.3 — a media frame (own: every fragment; relayed: one chunk) the egress
 /// budget did not admit, so not sent.
 pub const AV_FRAME_HELD_BUDGET: &str = "av_frame_held_budget";
@@ -3079,6 +3111,22 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     EGRESS_FIRST_ON_RESOURCE,
     AV_BACKLOG_STAMP_REFUSED,
     AV_STALE_WITNESS_FORWARDED,
+    AV_FIRST_BYTES_ACCORD,
+    AV_FIRST_BYTES_MEMBERSHIP,
+    AV_FIRST_BYTES_KEY_GRANT,
+    AV_FIRST_BYTES_KEY,
+    AV_FIRST_BYTES_SESSION,
+    AV_FIRST_BYTES_CONSENT,
+    AV_FIRST_BYTES_MODERATION,
+    AV_FIRST_BYTES_REVOCATION,
+    AV_FIRST_BYTES_RECANTS,
+    AV_FIRST_BYTES_WITHDRAWS,
+    AV_FIRST_BYTES_DUTY,
+    AV_FIRST_BYTES_OWNERSHIP,
+    AV_FIRST_BYTES_UNKNOWN_DIMENSION,
+    AV_FIRST_BYTES_OTHER_KIND,
+    AV_FIRST_BYTES_EPHEMERAL_REPLY,
+    AV_FIRST_BYTES_UNCLASSED,
     AV_FRAME_HELD_BUDGET,
     AV_VIDEO_KEYFRAME_WANTED,
     AV_CHUNK_DROPPED_STALE_AT_SENDER,

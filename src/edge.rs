@@ -8652,8 +8652,9 @@ async fn dispatch_inbound(
                     } else {
                         crate::transport::egress_budget::SendClass::First
                     };
-                    crate::transport::egress_budget::sending_as(
+                    crate::transport::egress_budget::sending_as_family(
                         class,
+                        crate::observability::AV_FIRST_BYTES_EPHEMERAL_REPLY,
                         ship_typed_ephemeral_reply(
                             reply_transport,
                             signer,
