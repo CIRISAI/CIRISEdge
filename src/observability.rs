@@ -2871,6 +2871,15 @@ pub const DIRECT_LINK_OFF_PROPOSING_OFF: &str = "direct_link_off:proposing_off";
 pub const DIRECT_LINK_OFF_NO_FACILITATOR: &str = "direct_link_off:no_facilitator";
 /// A yielded proposal's wait ran out and this end proposed after all.
 pub const DIRECT_LINK_YIELD_EXPIRED: &str = "direct_link_yield_expired";
+/// v45.3 — a proposal not made: the peer does not pass the address
+/// predicate (no room shared, not a contact).
+pub const DIRECT_LINK_SKIPPED_NO_STANDING: &str = "direct_link_skipped_no_standing";
+/// v45.3 — a direct link moved back to its relayed path: its peer no longer
+/// passes the address predicate.
+pub const DIRECT_LINK_RETIRED_NO_STANDING: &str = "direct_link_retired_no_standing";
+/// v45.3 — leviculum's pending background re-proposals dropped, on a peer's
+/// lost standing.
+pub const DIRECT_LINK_RETRIES_DROPPED: &str = "direct_link_retries_dropped";
 
 /// The `link_shaping_agreed` key of `class`.
 #[must_use]
@@ -3026,6 +3035,9 @@ pub const DIRECT_LINK_LABELS: &[&str] = &[
     DIRECT_LINK_OFF_PROPOSING_OFF,
     DIRECT_LINK_OFF_NO_FACILITATOR,
     DIRECT_LINK_YIELD_EXPIRED,
+    DIRECT_LINK_SKIPPED_NO_STANDING,
+    DIRECT_LINK_RETIRED_NO_STANDING,
+    DIRECT_LINK_RETRIES_DROPPED,
 ];
 /// Every `av_plane` key.
 pub const AV_PLANE_LABELS: &[&str] = &[

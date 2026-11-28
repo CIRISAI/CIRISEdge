@@ -41,6 +41,16 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   undialable". Its store reads are booked as `edge.transport.peer_reach`.
 
 ### Changed
+- One address predicate on both sides of a direct link: a known peer that shares a room with this
+  node or that it names as a contact, and this node not anonymous. Every proposal, every answer
+  and each link's escalation read it. It is re-read on every standing change (a room joined or
+  left, a contact added or withdrawn, the tier turning on or off, a link up, attributed, closed,
+  gone direct or failed) and on a 5 s cadence. A link whose peer no longer passes moves back to
+  its relayed path (`direct_link_retired_no_standing`), and pending background re-proposals are
+  dropped (`direct_link_retries_dropped`); `direct_link_skipped_no_standing` counts a proposal
+  not made.
+- **Behaviour change:** `direct_link_accept = identified_only` now follows the room/contact rule,
+  as `room_peers` does. The setting is kept for the API.
 - `undialable_now` (CIRISEdge#971) counts a live link this node dialled as a live identity link,
   so a peer with one is no longer "undialable".
 

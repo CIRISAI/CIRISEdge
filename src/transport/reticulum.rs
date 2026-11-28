@@ -4293,6 +4293,10 @@ impl ReticulumTransport {
         if !direct_link_retry {
             node.set_direct_link_retry(false);
         }
+        if config.direct_links.accept == crate::transport::direct_path::DirectAccept::IdentifiedOnly
+        {
+            tracing::info!("direct links: identified_only now follows the room/contact rule");
+        }
 
         // Take the single event receiver before starting, then start
         // the event loop. `listen` claims the stashed receiver.
@@ -7332,6 +7336,7 @@ impl ReticulumTransport {
                 &self.node,
                 &self.direct_paths,
                 &self.onion,
+                self.scope_addresses.get().map(AsRef::as_ref),
                 self.metrics.get(),
                 destination_key_id,
                 link,
@@ -7381,6 +7386,7 @@ impl ReticulumTransport {
                 &node,
                 &direct_paths,
                 &onion,
+                table.as_deref(),
                 metrics.as_ref(),
                 &peer,
                 link,
@@ -7406,12 +7412,16 @@ impl ReticulumTransport {
         {
             return false;
         }
-        // CIRISEdge#1028 — an anonymous node accepts no upgrade.
-        self.onion.may_reveal_address().is_ok()
-            && crate::transport::direct_path::accepts_direct(
-                self.direct_paths.config.accept,
-                self.direct_standing(peer_key_id),
-            )
+        // v45.3 — the one address predicate (CIRISEdge#1028's anonymous
+        // check inside it), under the operator's accept switch.
+        let shows = may_show_address(
+            self.scope_addresses.get().map(AsRef::as_ref),
+            &self.direct_paths,
+            &self.onion,
+            peer_key_id,
+        )
+        .is_ok();
+        crate::transport::direct_path::accepts_direct(self.direct_paths.config.accept, shows)
     }
 
     /// v45.1 — this node's last NAT measurement
@@ -7669,6 +7679,19 @@ impl ReticulumTransport {
             Err(DirectPath::Unavailable { reason }) => reason.to_owned(),
             Err(other) => format!("{other:?}"),
         }
+    }
+
+    /// v45.3 test seam — turn the address predicate's cadence recheck off
+    /// (`true`), so only standing-change events re-read it.
+    pub fn set_standing_recheck_off_for_test(&self, off: bool) {
+        self.direct_paths.set_recheck_off_for_test(off);
+    }
+
+    /// v45.3 test seam — the escalation answer this node last handed
+    /// leviculum for `link` (`set_direct_link_escalation`), if any.
+    #[must_use]
+    pub fn direct_link_escalation_for_test(&self, link: [u8; 16]) -> Option<bool> {
+        self.direct_paths.escalation_of(&LinkId::new(link))
     }
 
     /// v44 — whether leviculum re-proposes this node's failed direct links in
@@ -9050,6 +9073,8 @@ impl ReticulumTransport {
     pub fn onion_refresh(&self) {
         self.shapers.set_layer_peers(self.onion.layer_peers());
         self.shapers.set_relay_offering(self.onion.relay_offering());
+        // The tier is in the address predicate.
+        self.direct_paths.notify_standing();
     }
 
     /// CC 5.4.3 referrals — the free slots `peer` last reported here.
@@ -10972,6 +10997,97 @@ impl ReticulumTransport {
         )
     }
 
+    /// v45.3 — **re-read the address predicate on every link** with a known
+    /// peer ([`may_show_address`]) and hand leviculum the answer as the link's
+    /// escalation (`set_direct_link_escalation`), when it changed. A link
+    /// whose peer no longer passes is moved off its direct interface
+    /// (`retire_direct_link`), and pending background re-proposals are
+    /// dropped; leviculum's retry runs only while this node proposes and is
+    /// not anonymous. No store read: the table, the contacts and the tier are
+    /// in memory.
+    pub(crate) async fn reconcile_direct_standing(&self) {
+        let config = &self.direct_paths.config;
+        if config.accept == crate::transport::direct_path::DirectAccept::Off && !config.proposes() {
+            return;
+        }
+        let table = self.scope_addresses.get().map(AsRef::as_ref);
+        let mut links: HashMap<LinkId, String> = self.link_to_peer_key_id.lock().await.clone();
+        {
+            let dialled = self.dialed_link_dest.lock().await;
+            if !dialled.is_empty() {
+                let by_dest: HashMap<DestinationHash, String> = self
+                    .peers
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|(k, p)| (p.peer.dest_hash, k.clone()))
+                    .collect();
+                for (link, dest) in dialled.iter() {
+                    if let Some(peer) = by_dest.get(dest) {
+                        links.entry(*link).or_insert_with(|| peer.clone());
+                    }
+                }
+            }
+        }
+        // Proposals of this node's that ended without a direct path since the
+        // last pass: leviculum re-arms its retry for them when they end, so a
+        // link among them whose peer fails the predicate has its retry
+        // cleared now, whatever the predicate read before (level, not edge).
+        let failed = self.direct_paths.take_failed();
+        let mut lost = failed.iter().any(|l| {
+            links.get(l).is_none_or(|peer| {
+                may_show_address(table, &self.direct_paths, &self.onion, peer).is_err()
+            })
+        });
+        for (link, peer) in links {
+            if !self.node.link_is_established(&link) {
+                self.direct_paths.forget_escalation(&link);
+                continue;
+            }
+            let shows = may_show_address(table, &self.direct_paths, &self.onion, &peer).is_ok();
+            let before = self.direct_paths.note_escalation(link, shows);
+            if before != Some(shows) {
+                self.node.set_direct_link_escalation(&link, Some(shows));
+            }
+            if shows {
+                continue;
+            }
+            lost |= before == Some(true);
+            if self.node.direct_link_interface(&link).is_some()
+                && self.node.retire_direct_link(&link).await.is_ok()
+            {
+                if let Some(m) = self.metrics.get() {
+                    m.inc_direct_link(crate::observability::DIRECT_LINK_RETIRED_NO_STANDING);
+                }
+                tracing::info!(
+                    key_id = %peer,
+                    link = %hex::encode(link.as_bytes()),
+                    "direct path: retired, the address predicate no longer holds (CC 5.4.6)"
+                );
+            }
+        }
+        // leviculum's background re-proposal: on only while this node
+        // proposes and is not anonymous. Turning it off drops every pending
+        // retry (there is no per-link cancel on v0.34.0+ciris.4), so a lost
+        // standing drops them and turns it back on; edge's own sends and
+        // dials still propose, under the predicate, to the peers that keep it.
+        let want = config.proposes() && self.onion.may_reveal_address().is_ok();
+        let had = self
+            .direct_link_retry
+            .swap(want, std::sync::atomic::Ordering::Relaxed);
+        if lost || had != want {
+            self.node.set_direct_link_retry(false);
+            if want {
+                self.node.set_direct_link_retry(true);
+            }
+            if lost {
+                if let Some(m) = self.metrics.get() {
+                    m.inc_direct_link(crate::observability::DIRECT_LINK_RETRIES_DROPPED);
+                }
+            }
+        }
+    }
+
     /// v45.3 — an identity link THIS node dialled to one of `candidates` that
     /// leviculum still holds up and the stall guard has not judged dead
     /// (the pool, `reusable_dialed_link`). [`Self::live_link_to`]
@@ -12153,6 +12269,11 @@ impl Transport for ReticulumTransport {
 /// How often the event loop stamps its liveness.
 const HEARTBEAT: Duration = Duration::from_secs(1);
 
+/// v45.3 — how often the event loop re-reads the address predicate on every
+/// link without a standing-change call (the tier can change with its relays'
+/// liveness). Rooms, contacts and the host's tier switch wake it at once.
+const DIRECT_STANDING_RECHECK: Duration = Duration::from_secs(5);
+
 /// How often the node tick runs: the ladder's window.
 const NODE_TICK: Duration = Duration::from_secs(1);
 
@@ -12669,6 +12790,12 @@ impl ReticulumTransport {
         // event: an age that follows the frames would be a clock of them.
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut standing_tick = tokio::time::interval(DIRECT_STANDING_RECHECK);
+        standing_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // A room joined or left moves the scope table's generation.
+        let mut table_changes = self.scope_addresses.get().map(|t| t.changes());
+        // The anonymous tier turning on or off, from wherever it changes.
+        let mut reveal_changes = self.onion.reveal_changes();
         // v44 — off this loop, so a wedged event never holds the ladder, and
         // it ends with this run, so a parked node holds no timer.
         let node_tick = tokio::spawn(run_node_tick(self.node_tick()));
@@ -12703,6 +12830,26 @@ impl ReticulumTransport {
                     if let Some(m) = ctx.metrics {
                         m.telemetry.beat(LoopName::Event);
                     }
+                }
+                // v45.3 — the address predicate re-read on every link: on a
+                // standing change (room, contact, tier), and on a cadence for
+                // what changes without a call (the tier's relays).
+                () = self.direct_paths.standing_changed() => {
+                    self.reconcile_direct_standing().await;
+                }
+                _ = standing_tick.tick(), if !self.direct_paths.recheck_off_for_test() => {
+                    self.reconcile_direct_standing().await;
+                }
+                Ok(()) = reveal_changes.changed() => {
+                    self.reconcile_direct_standing().await;
+                }
+                Some(()) = async {
+                    match table_changes.as_mut() {
+                        Some(rx) => rx.changed().await.ok(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.reconcile_direct_standing().await;
                 }
                 _ = attribution_tick.tick(), if ctx.seals.any_awaiting_attribution()
                     || ctx.seals.any_deferred() => {
@@ -12832,8 +12979,21 @@ impl ReticulumTransport {
                             tokio::time::sleep(delay).await;
                         }
                     }
+                    let standing_event = matches!(
+                        event,
+                        NodeEvent::LinkEstablished { .. }
+                            | NodeEvent::LinkIdentified { .. }
+                            | NodeEvent::LinkClosed { .. }
+                            | NodeEvent::DirectLinkEstablished { .. }
+                            | NodeEvent::DirectLinkFailed { .. }
+                    );
                     handle_event(event, &ctx).await;
                     observe(label, began);
+                    // v45.3 — a link came up, was attributed or closed: its
+                    // escalation is set (or forgotten) from the predicate.
+                    if standing_event {
+                        self.direct_paths.notify_standing();
+                    }
                     if let Some((link_id, up)) = direct_move {
                         let dial = self.dial_ctx();
                         tokio::spawn(async move {
@@ -15833,10 +15993,12 @@ struct AnnounceCtx {
 /// place an anonymous node ([`crate::onion::runtime::OnionRuntime::may_reveal_address`])
 /// is stopped: nothing is sent, so leviculum opens no session and probes no
 /// facilitator, and the peer is backed off as for a refused proposal.
+#[allow(clippy::too_many_arguments)] // the predicate's inputs, then the proposal's
 async fn dispatch_proposal(
     node: &ReticulumNode,
     direct_paths: &crate::transport::direct_path::DirectPaths,
     onion: &crate::onion::runtime::OnionRuntime,
+    table: Option<&ScopeAddressTable>,
     metrics: Option<&crate::observability::EdgeMetrics>,
     peer: &str,
     link: LinkId,
@@ -15850,17 +16012,27 @@ async fn dispatch_proposal(
             m.inc_direct_link(label);
         }
     };
-    if let Err(token) = onion.may_reveal_address() {
-        onion.count(token);
+    // v45.3 — the one address predicate.
+    if let Err(token) = may_show_address(table, direct_paths, onion, peer) {
+        if token == crate::observability::DIRECT_LINK_SKIPPED_NO_STANDING {
+            count(token);
+        } else {
+            onion.count(token);
+        }
         direct_paths.tracker().propose_refused(peer, link, now);
         tracing::debug!(
             link = %hex::encode(link.as_bytes()),
-            "direct path: not proposing — this node's Anonymous Tier is active (CC 5.4.6)"
+            reason = token,
+            "direct path: not proposing (CC 5.4.6)"
         );
         return Err(crate::transport::direct_path::DirectPath::Unavailable {
             reason: "propose_refused",
         });
     }
+    // The link's escalation follows the same predicate, set before the
+    // session it governs (the event loop re-reads it on standing change).
+    node.set_direct_link_escalation(&link, Some(true));
+    direct_paths.note_escalation(link, true);
     // Registered BEFORE the dispatch, so the outcome cannot precede the
     // registration.
     let rx = direct_paths.wait_for(link);
@@ -15897,6 +16069,24 @@ fn direct_standing(
     peer: &str,
 ) -> bool {
     table.is_some_and(|t| t.shares_group_with(peer)) || direct_paths.is_contact(peer)
+}
+
+/// v45.3 — **the one address predicate**, read for every proposal, every
+/// answer and every link's escalation: a known peer that shares a room with
+/// this node or that it names as a contact, and this node not anonymous.
+/// `Err` is the refusal's token.
+fn may_show_address(
+    table: Option<&ScopeAddressTable>,
+    direct_paths: &crate::transport::direct_path::DirectPaths,
+    onion: &crate::onion::runtime::OnionRuntime,
+    peer: &str,
+) -> Result<(), &'static str> {
+    onion.may_reveal_address()?;
+    if direct_standing(table, direct_paths, peer) {
+        Ok(())
+    } else {
+        Err(crate::observability::DIRECT_LINK_SKIPPED_NO_STANDING)
+    }
 }
 
 struct EventCtx<'a> {
@@ -20152,6 +20342,7 @@ async fn handle_event(event: NodeEvent, ctx: &EventCtx<'_>) {
                 // `vanished`, by the next reconciliation pass (#853).
                 return;
             }
+            ctx.direct_paths.forget_escalation(&link_id);
             // Every per-link map lets go; the close is counted under its
             // reason, on its side (CIRISEdge#853), unless this node's own
             // teardown already counted it.
@@ -20742,6 +20933,9 @@ async fn direct_link_requested(ctx: &EventCtx<'_>, link_id: LinkId) {
             link_id: link_id.into_bytes(),
             accepted,
         });
+        // v45.3 — the link's escalation is the same answer.
+        node.set_direct_link_escalation(&link_id, Some(accepted));
+        direct_paths.note_escalation(link_id, accepted);
         let answer = if accepted {
             node.accept_direct_link(&link_id).await
         } else {
@@ -20797,6 +20991,10 @@ async fn direct_link_failed(
         proposed,
         "direct link FAILED: the link keeps its relayed path (CIRISEdge#805 item 8)"
     );
+    if proposed {
+        // This node's proposal: leviculum may hold a retry for it now.
+        ctx.direct_paths.note_failed(link_id);
+    }
     ctx.direct_paths.resolve(
         link_id,
         crate::transport::direct_path::DirectOutcome::Failed(failure),
@@ -28813,8 +29011,12 @@ impl crate::scope_lifecycle::ScopedDestinationSink for ReticulumTransport {
         address: &MemberAddress,
         scope: &crate::cohort_scope::CohortScope,
     ) -> Result<(), String> {
-        self.register_scoped_destination(address, scope)
-            .map_err(|e| e.to_string())
+        let out = self
+            .register_scoped_destination(address, scope)
+            .map_err(|e| e.to_string());
+        // A room's addresses moved: a peer's standing may have.
+        self.direct_paths.notify_standing();
+        out
     }
 
     fn retire(
@@ -28822,8 +29024,11 @@ impl crate::scope_lifecycle::ScopedDestinationSink for ReticulumTransport {
         address: &MemberAddress,
         scope: &crate::cohort_scope::CohortScope,
     ) -> Result<(), String> {
-        self.retire_scoped_destination(address, scope)
-            .map_err(|e| e.to_string())
+        let out = self
+            .retire_scoped_destination(address, scope)
+            .map_err(|e| e.to_string());
+        self.direct_paths.notify_standing();
+        out
     }
 }
 

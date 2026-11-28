@@ -21,6 +21,10 @@ Not yet released. Detail in CHANGELOG.md.
 - **Known:** on a capped uplink audio still misses its bar; the next step is scheduling inside
   the Reticulum layer itself.
 
+- **One address rule for direct links:** a node proposes, answers and escalates a direct path
+  only with a known peer that shares a room with it or that it names as a contact, and never
+  while anonymous, and it re-reads the rule whenever that standing changes. **Behaviour change:**
+  `direct_link_accept = identified_only` now behaves as `room_peers`.
 - **Peer reach.** `Edge::peer_reach(node_key_id)` answers whether this node can reach a peer
   now, and how: `Live`, `Dialable`, `Unreachable` (exactly the #971 undialable check) or
   `Unknown`, with the link's last inbound age, the path and its hops, the transit pair, and
