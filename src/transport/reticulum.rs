@@ -931,9 +931,15 @@ fn scheduler_class() -> leviculum_std::EgressClass {
 }
 
 /// 45.3 (leviculum ciris.5) — the transport's egress scheduler is paced this
-/// much above the egress budget's rate: the budget is what edge admits, the
-/// scheduler only keeps the kernel's FIFO short behind it.
-const EGRESS_PACE_OVER_BUDGET: f64 = 1.10;
+/// much above the egress budget's rate. The budget is what edge admits; the
+/// scheduler keeps its class order and media head-drop and bounds the
+/// kernel's FIFO behind it, and must never bind first. At 1.10× it did: its
+/// own queue (control, proofs, link setup and frames edge does not charge)
+/// read as this uplink's backlog, the budget cut on it, and the call never
+/// came back after the cap lifted (the come-back mesh witness, the
+/// admission ceiling stuck at "congested"). At 2× all three capped
+/// witnesses pass.
+const EGRESS_PACE_OVER_BUDGET: f64 = 2.0;
 
 /// A send refused because the frame is over the Channel's limit (leviculum
 /// 0.34 says so; it used to read `LinkFailed`). The link is alive: its MDU
