@@ -490,9 +490,9 @@ pub use ffi::uniffi_types::{
     EdgeBindingsError, EdgeBlackholeEntry, EdgeErrorEvent, EdgeInFlightAnnounce, EdgeLinkDirection,
     EdgeLinkHandle, EdgeLinkInfo, EdgeLinkState, EdgeMetricsSnapshot, EdgeNetworkEvent,
     EdgePathEntry, EdgePeerFilter, EdgePeerHandle, EdgePeerHealth, EdgePeerInfo, EdgePeerPolicy,
-    EdgePeerTrust, EdgeProbeResult, EdgeRateEntry, EdgeReverseEntry, EdgeRoutingPathEntry,
-    EdgeTransportHandle, EdgeTransportHealth, EdgeTransportInfo, EdgeTransportSpec,
-    EdgeTransportStats, EdgeTunnelInfo,
+    EdgePeerReach, EdgePeerTrust, EdgeProbeResult, EdgeRateEntry, EdgeReachState, EdgeReverseEntry,
+    EdgeRoutingPathEntry, EdgeTransportHandle, EdgeTransportHealth, EdgeTransportInfo,
+    EdgeTransportSpec, EdgeTransportStats, EdgeTunnelInfo,
 };
 #[cfg(feature = "ffi-uniffi")]
 pub use ffi::uniffi_types::{
@@ -534,8 +534,8 @@ pub use ffi::uniffi_impl_routing::{
     routing_announce_table, routing_blackhole_add, routing_blackhole_list,
     routing_blackhole_prune_expired, routing_blackhole_remove, routing_path_drop,
     routing_path_drop_via, routing_path_request, routing_path_table, routing_path_to,
-    routing_rate_table, routing_reverse_table, routing_transport_id, routing_transport_uptime,
-    routing_tunnels,
+    routing_peer_reach, routing_rate_table, routing_reverse_table, routing_transport_id,
+    routing_transport_uptime, routing_tunnels,
 };
 #[cfg(feature = "ffi-uniffi")]
 pub use ffi::uniffi_impl_shaping::{

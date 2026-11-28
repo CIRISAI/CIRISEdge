@@ -2515,6 +2515,39 @@ async fn a_send_to_a_room_peer_brings_the_link_direct_915() {
         .expect("a send with T gone rides the punched interface");
 }
 
+/// **45.3 PeerReach** — A's view of B through `T`: before any link A holds a
+/// path to B's announce and B's transit pair (its signed route row), so B is
+/// `Dialable`; once A's send to B ships, the link is attributed and live, so
+/// B is `Live` with a recent inbound; a key A knows nothing of is
+/// `Unreachable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_reach_reads_dialable_then_live_and_a_stranger_unreachable() {
+    use ciris_edge::transport::reticulum::ReachState;
+    let p = trio("reach", proposer(), answerer()).await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    let before = p.a.transport.peer_reach(&p.b.key.key_id).await;
+    assert_eq!(before.state, ReachState::Dialable, "{before:?}");
+    assert!(before.has_path && !before.live_link, "{before:?}");
+    assert_eq!(before.transit_pair, Some(true), "{before:?}");
+    assert!(before.path_hops.is_some_and(|h| h >= 1), "{before:?}");
+    p.a.transport
+        .send(&p.b.key.key_id, b"reach-1")
+        .await
+        .expect("A's send to B");
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            p.a.transport.peer_reach(&p.b.key.key_id).await.state == ReachState::Live
+        })
+        .await,
+        "the link A's send rode is live: {:?}",
+        p.a.transport.peer_reach(&p.b.key.key_id).await
+    );
+    let live = p.a.transport.peer_reach(&p.b.key.key_id).await;
+    assert!(live.live_link, "{live:?}");
+    let stranger = p.a.transport.peer_reach("a-key-nobody-holds").await;
+    assert_eq!(stranger.state, ReachState::Unreachable, "{stranger:?}");
+}
+
 /// **45.3 — the second NAT observer** (Eric, 11-22: the canonical's UDP port
 /// dial + 1). `T` answers probes on its facilitator port and the next one.
 /// A room peer pair that probes both classifies its NAT: the probe

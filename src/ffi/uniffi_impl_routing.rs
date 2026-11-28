@@ -363,3 +363,37 @@ where
         rt.block_on(fut)
     }
 }
+
+// ─── 45.3 peer reach ────────────────────────────────────────────────
+
+/// 45.3 — this node's view of whether it can reach `node_key_id` now
+/// (`ReticulumTransport::peer_reach`). Read-only.
+pub fn routing_peer_reach(
+    node_key_id: String,
+) -> Result<crate::EdgePeerReach, crate::EdgeBindingsError> {
+    #[cfg(feature = "_reticulum-module")]
+    {
+        use crate::transport::reticulum::ReachState;
+        let transport = current_reticulum()?;
+        let r = block_on(async move { Ok(transport.peer_reach(&node_key_id).await) })?;
+        Ok(crate::EdgePeerReach {
+            state: match r.state {
+                ReachState::Live => crate::EdgeReachState::Live,
+                ReachState::Dialable => crate::EdgeReachState::Dialable,
+                ReachState::Unreachable => crate::EdgeReachState::Unreachable,
+                ReachState::Unknown => crate::EdgeReachState::Unknown,
+            },
+            live_link: r.live_link,
+            last_inbound_ms_ago: r.last_inbound_ms_ago,
+            has_path: r.has_path,
+            path_hops: r.path_hops,
+            transit_pair: r.transit_pair,
+            direct: r.direct,
+        })
+    }
+    #[cfg(not(feature = "_reticulum-module"))]
+    {
+        let _ = node_key_id;
+        Err(crate::EdgeBindingsError::Unsupported)
+    }
+}

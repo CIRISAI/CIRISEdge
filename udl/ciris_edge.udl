@@ -245,6 +245,11 @@ namespace ciris_edge {
     [Throws=EdgeBindingsError]
     sequence<EdgeReverseEntry> routing_reverse_table();
 
+    // 45.3 — this node's view of whether it can reach a node now (Live,
+    // Dialable, Unreachable, Unknown) and the facts behind it. Read-only.
+    [Throws=EdgeBindingsError]
+    EdgePeerReach routing_peer_reach(string node_key_id);
+
     // v44 (CC 5.4.3 / 5.4.6) — link shaping and the Anonymous Tier for the
     // mobile host. The host reports its device facts whenever they change
     // (Wi-Fi <-> cellular, plugged in <-> battery); the shaping class and the
@@ -506,6 +511,25 @@ dictionary EdgeRoutingPathEntry {
     bytes next_hop;
     string last_seen_at;
     string expires_at;
+};
+
+// 45.3 — `routing_peer_reach`'s verdict.
+enum EdgeReachState {
+    "Live",
+    "Dialable",
+    "Unreachable",
+    "Unknown",
+};
+
+// 45.3 — `routing_peer_reach`: never an address.
+dictionary EdgePeerReach {
+    EdgeReachState state;
+    boolean live_link;
+    u64? last_inbound_ms_ago;
+    boolean has_path;
+    u8? path_hops;
+    boolean? transit_pair;
+    boolean direct;
 };
 
 dictionary EdgeBlackholeEntry {

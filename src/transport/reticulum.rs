@@ -10838,6 +10838,84 @@ impl ReticulumTransport {
         )
     }
 
+    /// **45.3 (agreed with the server) — this node's view of whether it can
+    /// reach `node_key_id` now** ([`PeerReach`]). Read-only: no store writes,
+    /// nothing counted or changed; the candidate and pair reads are booked
+    /// under the round's own caller label (`round_carriable`), as
+    /// [`Self::undialable_now`]'s are.
+    ///
+    /// - `Live`: a link to that node attributed to it, identity or A/V plane,
+    ///   that leviculum still holds `Active` (inside the link's own stale
+    ///   bound) and the stall guard has not judged dead.
+    /// - `Unreachable`: exactly [`Self::undialable_now`] (#971): no live
+    ///   identity link, no dial candidate with a path, no transit pair.
+    /// - `Unknown`: not live, and the pair read errored.
+    /// - `Dialable`: otherwise: no live link, and a dial would leave (a path
+    ///   to a dial candidate, a transit pair, or both: `has_path` and
+    ///   `transit_pair` say which; a pathed candidate with no pair is still
+    ///   dialled, E1's pre-seal route fetch).
+    pub async fn peer_reach(&self, node_key_id: &str) -> PeerReach {
+        let link = match self.live_link_to(node_key_id, LinkPlane::Identity).await {
+            Some(l) => Some(l),
+            None => self.live_link_to(node_key_id, LinkPlane::Av).await,
+        };
+        let last_inbound_ms_ago = match link {
+            Some(l) => {
+                let at = self.link_last_inbound_at.lock().await.get(&l).copied();
+                let now = u64::try_from(chrono::Utc::now().timestamp().max(0)).unwrap_or(0);
+                at.map(|t| now.saturating_sub(t).saturating_mul(1_000))
+            }
+            None => None,
+        };
+        let candidates = crate::read_caller::scoped(
+            crate::read_caller::Site::RoundCarriable,
+            self.resolve_dial_candidates(node_key_id),
+        )
+        .await;
+        let has_path = candidates.iter().any(|c| self.node.has_path(&c.dest_hash));
+        let path_hops = candidates
+            .iter()
+            .filter_map(|c| self.node.hops_to(&c.dest_hash))
+            .min();
+        let direct = self.direct_path_kind(node_key_id).is_some();
+        let pair_read = || async {
+            let pair = crate::read_caller::scoped(
+                crate::read_caller::Site::RoundCarriable,
+                self.seals
+                    .resolve_pair(self.rooting.as_deref(), node_key_id, None),
+            )
+            .await;
+            match pair {
+                Ok(_) => Some(true),
+                Err(crate::transport::av_transit_handshake::AvHandshakeError::NoTransitPair {
+                    ..
+                }) => Some(false),
+                Err(_) => None,
+            }
+        };
+        let (state, transit_pair) = if link.is_some() {
+            (ReachState::Live, pair_read().await)
+        } else if self.undialable_now(node_key_id, &candidates).await {
+            // No live identity link, no pathed candidate, no pair (an A/V
+            // link alone would have read Live above).
+            (ReachState::Unreachable, Some(false))
+        } else {
+            match pair_read().await {
+                None => (ReachState::Unknown, None),
+                pair => (ReachState::Dialable, pair),
+            }
+        };
+        PeerReach {
+            state,
+            live_link: link.is_some(),
+            last_inbound_ms_ago,
+            has_path,
+            path_hops,
+            transit_pair,
+            direct,
+        }
+    }
+
     /// [`Self::undialable_now`] over this peer's own dial candidates: the
     /// round-start hint. Its candidate read is booked with the pair read.
     async fn undialable(&self, destination_key_id: &str) -> bool {
@@ -15849,6 +15927,41 @@ impl EventCtx<'_> {
             shapers: self.shapers,
         }
     }
+}
+
+/// 45.3 — [`ReticulumTransport::peer_reach`]'s answer: this node's view of
+/// one node's reach now. Never an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerReach {
+    /// The verdict.
+    pub state: ReachState,
+    /// A live link to that node, identity or A/V plane.
+    pub live_link: bool,
+    /// How long ago that link last carried a frame from it (ms, to the
+    /// second); `None` with no live link or no frame seen on it.
+    pub last_inbound_ms_ago: Option<u64>,
+    /// A path to one of its dial candidates.
+    pub has_path: bool,
+    /// The fewest hops to one of its dial candidates.
+    pub path_hops: Option<u8>,
+    /// A transit pair authenticated to it; `None` when the read errored (or,
+    /// with a live link, when it did).
+    pub transit_pair: Option<bool>,
+    /// A standing direct (punched) path to it.
+    pub direct: bool,
+}
+
+/// 45.3 — [`PeerReach::state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReachState {
+    /// A live attributed link to it.
+    Live,
+    /// No live link; a dial would leave.
+    Dialable,
+    /// No live link, no pathed candidate, no transit pair (#971).
+    Unreachable,
+    /// Not live, and the transit-pair read errored.
+    Unknown,
 }
 
 /// CIRISEdge#728 — the plane a Reticulum link belongs to, decided ONCE at
@@ -29144,6 +29257,99 @@ mod wire_link_id_tests {
 /// CIRISEdge#971 — the round-start reach check's store reads run under the
 /// `edge.transport.carriable` caller label, so the seat's persist callers do
 /// not file them as unattributed.
+#[cfg(test)]
+mod peer_reach_45_3 {
+    use super::*;
+
+    /// A rooting directory with no binding for anyone whose transit-pair
+    /// read answers none, or faults.
+    struct PairRooting {
+        fault: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl RootingDirectory for PairRooting {
+        async fn root_binding(&self, key_id: &str, _claimed: &str) -> RootingVerdict {
+            RootingVerdict::Rejected {
+                rejection: RootingRejection::UnknownKeyId {
+                    key_id: key_id.to_owned(),
+                },
+            }
+        }
+        async fn provenance_chain(
+            &self,
+            key_id: &str,
+        ) -> Result<ProvenanceChain, RootingRejection> {
+            Err(RootingRejection::UnknownKeyId {
+                key_id: key_id.to_owned(),
+            })
+        }
+        async fn transit_kex_pair_for(
+            &self,
+            _key_id: &str,
+        ) -> Result<Option<TransitKexPair>, String> {
+            if self.fault {
+                Err("a directory fault".to_owned())
+            } else {
+                Ok(None)
+            }
+        }
+        async fn self_signed_transit_pair_for(
+            &self,
+            _key_id: &str,
+        ) -> Result<Option<TransitKexPair>, String> {
+            if self.fault {
+                Err("a directory fault".to_owned())
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    async fn transport(fault: bool) -> (ReticulumTransport, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = ReticulumTransportConfig::new(dir.path().join("t.id"), "edge-reach");
+        config.listen_addr = "127.0.0.1:0".parse().expect("addr");
+        let t = ReticulumTransport::new(
+            config,
+            ReticulumAuth {
+                rooting: Some(Arc::new(PairRooting { fault }) as Arc<dyn RootingDirectory>),
+                ..ReticulumAuth::default()
+            },
+        )
+        .await
+        .expect("transport");
+        (t, dir)
+    }
+
+    /// 45.3 PeerReach — a node with no link, no path and no transit pair is
+    /// `Unreachable`, exactly #971's `undialable_now`; when the pair read
+    /// faults it is `Unknown` (a fault is not "no pair"). Read-only: the
+    /// answer is the same asked twice. Live and Dialable are witnessed on a
+    /// loopback mesh (`direct_links_805`).
+    #[tokio::test]
+    async fn an_unknown_peer_is_unreachable_and_a_faulting_pair_read_is_unknown() {
+        let (t, _dir) = transport(false).await;
+        let r = t.peer_reach("peer-reach-nobody").await;
+        assert_eq!(r.state, ReachState::Unreachable, "{r:?}");
+        assert!(!r.live_link && !r.has_path && !r.direct);
+        assert_eq!(
+            (r.path_hops, r.transit_pair, r.last_inbound_ms_ago),
+            (None, Some(false), None)
+        );
+        assert!(t.undialable("peer-reach-nobody").await, "the same rule");
+        assert_eq!(t.peer_reach("peer-reach-nobody").await, r, "read-only");
+        let (t, _dir) = transport(true).await;
+        let r = t.peer_reach("peer-reach-nobody").await;
+        assert_eq!(r.state, ReachState::Unknown, "{r:?}");
+        assert_eq!(r.transit_pair, None);
+        assert!(
+            !t.undialable("peer-reach-nobody").await,
+            "a fault is not no pair"
+        );
+    }
+}
+
 #[cfg(test)]
 mod round_carriable_caller_971 {
     use super::*;

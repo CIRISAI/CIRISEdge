@@ -2543,6 +2543,22 @@ impl Edge {
         self.reticulum_transport.as_ref()?.local_nat_report()
     }
 
+    /// 45.3 — this node's view of whether it can reach `node_key_id` now
+    /// ([`crate::transport::reticulum::ReticulumTransport::peer_reach`]).
+    /// `None` with no Reticulum transport.
+    #[cfg(feature = "_reticulum-module")]
+    pub async fn peer_reach(
+        &self,
+        node_key_id: &str,
+    ) -> Option<crate::transport::reticulum::PeerReach> {
+        Some(
+            self.reticulum_transport
+                .as_ref()?
+                .peer_reach(node_key_id)
+                .await,
+        )
+    }
+
     /// E8 — what this node knows of `peer`'s shaping (§3.1): whether it
     /// shapes, as far as it has answered an offer here.
     #[cfg(feature = "_reticulum-module")]

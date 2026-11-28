@@ -271,6 +271,29 @@ pub struct EdgeRoutingPathEntry {
     pub expires_at: String,
 }
 
+/// 45.3 — `routing_peer_reach`'s verdict
+/// ([`crate::transport::reticulum::ReachState`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeReachState {
+    Live,
+    Dialable,
+    Unreachable,
+    Unknown,
+}
+
+/// 45.3 — `routing_peer_reach`
+/// ([`crate::transport::reticulum::PeerReach`]): never an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgePeerReach {
+    pub state: EdgeReachState,
+    pub live_link: bool,
+    pub last_inbound_ms_ago: Option<u64>,
+    pub has_path: bool,
+    pub path_hops: Option<u8>,
+    pub transit_pair: Option<bool>,
+    pub direct: bool,
+}
+
 /// Operator-configured deny-list entry. `identity_hash` is the 16-byte
 /// Reticulum identity hash of the blocked peer; `until` is the optional
 /// RFC-3339 expiry (`None` → permanent until `blackhole_remove`);
