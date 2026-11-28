@@ -205,9 +205,19 @@ struct Node {
     transport: Arc<ReticulumTransport>,
     metrics: EdgeMetrics,
     lifecycle: Arc<ScopeLifecycle>,
+    /// Identity-plane frames this node received that carry [`PROBE_MARKER`]:
+    /// when, and the bytes.
+    probes: ProbeLog,
     _edge: ciris_edge::Edge,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
+
+/// What a probe envelope starts with (the 45.3 FIRST-class witness).
+const PROBE_MARKER: &[u8] = b"W1PROBE:";
+/// Bulk envelopes queued ahead of each probe.
+const PROBE_FILLERS: usize = 10;
+/// Probe envelopes a node heard: when, and the bytes.
+type ProbeLog = Arc<std::sync::Mutex<Vec<(tokio::time::Instant, Vec<u8>)>>>;
 
 async fn node(
     key: Ident,
@@ -275,11 +285,22 @@ async fn node(
     ));
     let (tx, mut rx) = mpsc::channel::<InboundFrame>(256);
     let listener = Arc::clone(&transport);
+    let probes: ProbeLog = Arc::default();
+    let heard = Arc::clone(&probes);
     let tasks = vec![
         tokio::spawn(async move {
             let _ = listener.listen(tx).await;
         }),
-        tokio::spawn(async move { while rx.recv().await.is_some() {} }),
+        tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                if f.envelope_bytes.starts_with(PROBE_MARKER) {
+                    heard
+                        .lock()
+                        .expect("probes")
+                        .push((tokio::time::Instant::now(), f.envelope_bytes));
+                }
+            }
+        }),
     ];
     Node {
         key,
@@ -288,6 +309,7 @@ async fn node(
         transport,
         metrics,
         lifecycle,
+        probes,
         _edge: edge,
         _tasks: tasks,
     }
@@ -4044,10 +4066,13 @@ fn count_frames_from(listeners: &mut [Call], publisher: &str) -> FrameCounts {
     FrameCounts { counts, tasks }
 }
 
+/// One listener's arrivals: each frame's seq and when it was handed out.
+type ArrivalLog = Arc<std::sync::Mutex<Vec<(u64, tokio::time::Instant)>>>;
+
 /// Every frame each of `listeners` hears from `publisher`: its seq (the
 /// `body` prefix) and when it was handed out, recorded as it arrives.
 struct FrameArrivals {
-    got: Vec<Arc<std::sync::Mutex<Vec<(u64, tokio::time::Instant)>>>>,
+    got: Vec<ArrivalLog>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -4073,7 +4098,7 @@ fn record_frames_from(listeners: &mut [Call], publisher: &str) -> FrameArrivals 
     let mut tasks = Vec::new();
     for l in listeners.iter_mut() {
         let mut rx = l.frames().expect("frames");
-        let g: Arc<std::sync::Mutex<Vec<(u64, tokio::time::Instant)>>> = Arc::default();
+        let g: ArrivalLog = Arc::default();
         let w = Arc::clone(&g);
         let from = publisher.to_owned();
         tasks.push(tokio::spawn(async move {
@@ -4576,7 +4601,11 @@ async fn a_member_whose_host_reads_nothing_still_relays_to_its_child() {
 /// and everyone keeps hearing `P` at about the one-copy rate. What must not
 /// happen (CIRISEdge 45.1.9 matrix, leviculum#113): every link of `P`
 /// torn down by Channel retry exhaustion within ~2 s of the cap.
-#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::cast_precision_loss
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
     let _call = one_call().await;
@@ -4722,7 +4751,7 @@ async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
         .map(|(_, _, d)| *d)
         .max()
         .unwrap_or_default();
-    let capped_at: std::collections::HashMap<u64, tokio::time::Instant> =
+    let sent_in_cap: std::collections::HashMap<u64, tokio::time::Instant> =
         capped_stamps.iter().map(|(q, t, _)| (*q, *t)).collect();
     let exhausted: u64 = nodes
         .iter()
@@ -4759,7 +4788,7 @@ async fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
         let mine: Vec<(Duration, tokio::time::Instant)> = g
             .iter()
             .filter_map(|(q, at)| {
-                capped_at
+                sent_in_cap
                     .get(q)
                     .map(|t| (at.saturating_duration_since(*t), *at))
             })
@@ -6519,6 +6548,121 @@ struct UplinkCapRun {
     video_fresh_of_delivered: Vec<f64>,
     /// Per listener: the longest video gap after the settle.
     video_gap: Vec<Duration>,
+    /// Per listener: the longest gap in DECODABLE video after the settle (a
+    /// frame decodes if it is a keyframe or follows the last decoded one).
+    video_decoded_gap: Vec<Duration>,
+    /// `CallEvent::KeyframeWanted` events m0's host saw, and whether it
+    /// honoured them.
+    keyframe_events: (u64, bool),
+    /// 45.3 (CC review, FIRST class) — a room removal and a chat row of the
+    /// same size, sent m0 → m1 at one instant: before the cap...
+    probe_uncapped: FirstProbe,
+    /// ...and mid-cap, while m0's budget is in force and holding video.
+    probe_capped: FirstProbe,
+}
+
+/// One FIRST-vs-BULK probe: each envelope's class (from edge's own
+/// classifier), its delivery time (`None`: not heard within the wait), the
+/// uplink FIFO's queue time at the send, and m0's held-video count across it.
+#[derive(Debug, Clone, Default)]
+struct FirstProbe {
+    removal_class: Option<ciris_edge::transport::egress_budget::SendClass>,
+    chat_class: Option<ciris_edge::transport::egress_budget::SendClass>,
+    removal: Option<Duration>,
+    chat: Option<Duration>,
+    fifo_ms: u64,
+    budget_bps: Option<f64>,
+    video_held: (u64, u64),
+}
+
+/// The probe: a `membership:removal` Deliver and a `chat:` Deliver, each
+/// classed by `ciris_edge::replication::egress_class::class_of` and sent by
+/// `from` under that class at one instant, padded to one size; heard on
+/// `to`'s identity plane. `cap_kbit` turns the FIFO's backlog into time.
+async fn first_probe(
+    from: &Node,
+    to: &Node,
+    uplink: &NetemUplink,
+    cap_kbit: u64,
+    tag: &str,
+) -> FirstProbe {
+    use ciris_edge::replication::egress_class::class_of;
+    use ciris_edge::replication::protocol::{DeliverMessage, EnvelopeKind, ReplicationMessage};
+    const SIZE: usize = 1_200;
+    let deliver = |dimension: &str| {
+        ReplicationMessage::Deliver(DeliverMessage {
+            kind: EnvelopeKind::Attestation,
+            envelopes: vec![serde_json::to_vec(&serde_json::json!({
+                "attestation_id": "probe",
+                "attestation_type": "membership",
+                "attestation_envelope": {"dimension": dimension},
+            }))
+            .expect("row")],
+        })
+    };
+    let removal_class = class_of(&deliver("membership:removal:v1"));
+    let chat_class = class_of(&deliver("chat:message:v1"));
+    let bytes = |what: &str| {
+        let mut b = PROBE_MARKER.to_vec();
+        b.extend_from_slice(format!("{tag}:{what}:").as_bytes());
+        b.resize(SIZE, b'.');
+        b
+    };
+    let held = |n: &Node| av(&n.metrics, "av_frame_held_budget");
+    let held0 = held(from);
+    let budget_bps = from.transport.egress_budget().rate_bps();
+    let q = uplink.read();
+    let fifo_ms = (q.backlog_bytes * 8).checked_div(cap_kbit).unwrap_or(0);
+    // Bulk already waiting: ten envelopes of the same size queued ahead, as
+    // a replication round's rows would be. A removal filed as bulk would
+    // wait behind them; the chat row does.
+    for k in 0..PROBE_FILLERS {
+        let t = Arc::clone(&from.transport);
+        let dest = to.key.key_id.clone();
+        let b = bytes(&format!("filler{k}"));
+        tokio::spawn(async move {
+            let _ = ciris_edge::transport::egress_budget::sending_as(
+                ciris_edge::transport::egress_budget::SendClass::Bulk,
+                t.send(&dest, &b),
+            )
+            .await;
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let sent = tokio::time::Instant::now();
+    for (what, class) in [("removal", removal_class), ("chat", chat_class)] {
+        let t = Arc::clone(&from.transport);
+        let dest = to.key.key_id.clone();
+        let b = bytes(what);
+        tokio::spawn(async move {
+            let _ =
+                ciris_edge::transport::egress_budget::sending_as(class, t.send(&dest, &b)).await;
+        });
+    }
+    let heard = |what: &str| {
+        let want = format!("{tag}:{what}:");
+        to.probes
+            .lock()
+            .expect("probes")
+            .iter()
+            .find(|(_, b)| b[PROBE_MARKER.len()..].starts_with(want.as_bytes()))
+            .map(|(at, _)| at.saturating_duration_since(sent))
+    };
+    let until = sent + Duration::from_secs(30);
+    while tokio::time::Instant::now() < until
+        && (heard("removal").is_none() || heard("chat").is_none())
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    FirstProbe {
+        removal_class: Some(removal_class),
+        chat_class: Some(chat_class),
+        removal: heard("removal"),
+        chat: heard("chat"),
+        fifo_ms,
+        budget_bps,
+        video_held: (held0, held(from)),
+    }
 }
 
 /// The frame sequence number `body("w", seq)` carries.
@@ -6584,8 +6728,8 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     )
     .await;
     // Every member publishes VIDEO (framed, single-layer base) with a codec
-    // map, as a camera does: the drain (45.3 row DR) withholds video and
-    // passes audio, and a stream of codec-opaque frames reads as audio.
+    // map, as a camera does: video and audio are told apart by the codec (a
+    // stream of codec-opaque frames reads as audio).
     let camera = || CallOptions {
         relay: true,
         codecs: Some(
@@ -6624,21 +6768,25 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         (1..n).map(|_| Arc::default()).collect();
     let audio_arrivals: Vec<Arc<std::sync::Mutex<Vec<(u64, tokio::time::Instant)>>>> =
         (1..n).map(|_| Arc::default()).collect();
+    // Every listener's m0 keyframes heard (by seq): the decoder model.
+    let keyframes_heard: Vec<Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>> =
+        (1..n).map(|_| Arc::default()).collect();
     let mut recorders = Vec::new();
     for (k, c) in calls.iter_mut().enumerate().skip(1) {
         let mut rx = c.frames().expect("frames");
         let log = Arc::clone(&arrivals[k - 1]);
         let alog = Arc::clone(&audio_arrivals[k - 1]);
+        let klog = Arc::clone(&keyframes_heard[k - 1]);
         let from = m0.clone();
         recorders.push(tokio::spawn(async move {
             while let Some(f) = rx.recv().await {
                 if f.publisher == from {
                     if let Some(s) = seq_of(&f.bytes) {
-                        let to = if f.codec_id == ciris_edge::transport::realtime_av::CODEC_OPAQUE {
-                            &alog
-                        } else {
-                            &log
-                        };
+                        let audio = f.codec_id == ciris_edge::transport::realtime_av::CODEC_OPAQUE;
+                        if !audio && f.bytes.starts_with(b"k-") {
+                            klog.lock().expect("keyframes").insert(s);
+                        }
+                        let to = if audio { &alog } else { &log };
                         to.lock()
                             .expect("arrivals")
                             .push((s, tokio::time::Instant::now()));
@@ -6656,7 +6804,31 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     let parents_log: Arc<std::sync::Mutex<Vec<(Duration, usize, Option<String>)>>> = Arc::default();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let t0 = tokio::time::Instant::now();
+    // 45.3 — m0's host honours CallEvent::KeyframeWanted: its next video
+    // frame is a keyframe (W_KEYFRAME_IGNORE: it does not, and only the GOP
+    // brings one).
+    let keyframe_due = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let keyframe_events = Arc::new(AtomicU64::new(0));
+    let honour_keyframes = std::env::var_os("W_KEYFRAME_IGNORE").is_none();
+    let m0_events = {
+        let mut ev = calls[0].events().expect("m0's events");
+        let (due, count) = (Arc::clone(&keyframe_due), Arc::clone(&keyframe_events));
+        tokio::spawn(async move {
+            while let Some(e) = ev.recv().await {
+                if matches!(
+                    e,
+                    ciris_edge::transport::av_call::CallEvent::KeyframeWanted { .. }
+                ) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if honour_keyframes {
+                        due.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        })
+    };
     let publisher = {
+        let keyframe_due = Arc::clone(&keyframe_due);
         let sent_at = Arc::clone(&sent_at);
         let audio_sent_at = Arc::clone(&audio_sent_at);
         let parents_log = Arc::clone(&parents_log);
@@ -6708,11 +6880,25 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
                 }
                 tokio::time::sleep_until(next_video).await;
                 next_video += FRAME_INTERVAL;
+                // m0's keyframes: one a GOP, and the next frame after a
+                // KeyframeWanted the host honours; two fragments each.
+                let key = seq.is_multiple_of(KEYFRAME_EVERY)
+                    || keyframe_due.swap(false, Ordering::SeqCst);
                 for (i, c) in calls.iter_mut().enumerate() {
-                    let mut b = body(if i == 0 { "w" } else { "o" }, seq);
+                    let m0_key = i == 0 && key;
+                    let mut b = body(
+                        if m0_key {
+                            "k"
+                        } else if i == 0 {
+                            "w"
+                        } else {
+                            "o"
+                        },
+                        seq,
+                    );
                     // One fragment, then two: 1.5 packets a frame.
                     b.resize(
-                        if seq.is_multiple_of(2) {
+                        if seq.is_multiple_of(2) && !m0_key {
                             frame
                         } else {
                             2 * frame - 16
@@ -6843,6 +7029,7 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     tokio::time::sleep(Duration::from_secs(5)).await;
     let (p2, b2) = uplink.media_totals();
     let per_packet = (b2 - b1) / (p2 - p1).max(1) + NETEM_OVERHEAD_BYTES;
+    let probe_uncapped = first_probe(&nodes[0], &nodes[1], &uplink, 0, "uncapped").await;
     // A copy: 1.5 video packets a frame at 30 Hz (frames alternate one and
     // two fragments, so a copy is ~190 kbit/s, the server's codec's).
     let copy_kbit = per_packet * 45 * 8 / 1000;
@@ -6920,7 +7107,22 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         cap_kbit,
         "W cap on"
     );
-    tokio::time::sleep(Duration::from_secs(cap_s)).await;
+    // Mid-cap, once m0's budget is in force and holding video: the probe.
+    let cap_end = tokio::time::Instant::now() + Duration::from_secs(cap_s);
+    tokio::time::sleep(Duration::from_secs(cap_s / 2)).await;
+    let mut probe_capped = FirstProbe::default();
+    let held_at = av(&nodes[0].metrics, "av_frame_held_budget");
+    while tokio::time::Instant::now() + Duration::from_secs(10) < cap_end {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if !no_cap
+            && nodes[0].transport.egress_budget().rate_bps().is_some()
+            && av(&nodes[0].metrics, "av_frame_held_budget") > held_at
+        {
+            probe_capped = first_probe(&nodes[0], &nodes[1], &uplink, cap_kbit, "capped").await;
+            break;
+        }
+    }
+    tokio::time::sleep_until(cap_end).await;
     let torn_under_cap: u64 =
         nodes.iter().map(|x| torn_down(&x.metrics)).sum::<u64>() - torn_before;
     let plane_cap = nodes[0].metrics.av_plane();
@@ -6930,6 +7132,7 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     tokio::time::sleep(AFTER_LIFT).await;
     stop.store(true, Ordering::SeqCst);
     let calls = publisher.await.expect("publisher");
+    m0_events.abort();
     let (rows, labels) = sampler.await.expect("sampler");
     for b in &bulk {
         b.abort();
@@ -7086,6 +7289,8 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
     let mut audio_gap = Vec::new();
     let mut video_fresh_of_delivered = Vec::new();
     let mut video_gap = Vec::new();
+    let mut video_decoded_gap: Vec<Duration> = Vec::new();
+    let mut resume_waits: Vec<Duration> = Vec::new();
     let mut video_fps = Vec::new();
     let gap_over = |times: &mut Vec<tokio::time::Instant>| {
         times.sort();
@@ -7157,6 +7362,44 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         video_fps.push(delivered.len() as f64 / span);
         let mut vt: Vec<tokio::time::Instant> = delivered.iter().map(|(_, t)| *t).collect();
         video_gap.push(gap_over(&mut vt));
+        // The decoder model: a frame decodes if it is a keyframe or the next
+        // frame after the last one decoded (each frame refers to the one
+        // before); a gap leaves video frozen until the next keyframe.
+        let keys = keyframes_heard[video_decoded_gap.len()]
+            .lock()
+            .expect("keyframes")
+            .clone();
+        let mut by_arrival: Vec<(tokio::time::Instant, u64)> =
+            vfirst.iter().map(|(s, t)| (*t, *s)).collect();
+        by_arrival.sort();
+        let mut last: Option<u64> = None;
+        let mut decoded: Vec<tokio::time::Instant> = Vec::new();
+        // Each resume: delivery back after a gap over 200 ms, until the
+        // first decodable frame (the picture stays frozen meanwhile).
+        let mut prev_arrival: Option<tokio::time::Instant> = None;
+        let mut resumed_at: Option<tokio::time::Instant> = None;
+        for (t, s) in by_arrival {
+            let d = t.duration_since(t0);
+            let in_cap = d >= settle_from && d < cap_off;
+            if in_cap
+                && prev_arrival
+                    .is_some_and(|p| t.saturating_duration_since(p) > Duration::from_millis(200))
+                && resumed_at.is_none()
+            {
+                resumed_at = Some(t);
+            }
+            prev_arrival = Some(t);
+            if keys.contains(&s) || last.is_some_and(|l| s == l + 1) {
+                last = Some(s);
+                if let Some(r) = resumed_at.take() {
+                    resume_waits.push(t.saturating_duration_since(r));
+                }
+                if in_cap {
+                    decoded.push(t);
+                }
+            }
+        }
+        video_decoded_gap.push(gap_over(&mut decoded));
     }
     // What the cap leaves after non-media, over the cap after the settle.
     let mut nonmedia_bytes = 0u64;
@@ -7380,6 +7623,21 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         "[W] capped {capped:.3?}; within 800 ms after a 10 s settle {capped_fresh:.3?}; first 10 s {first_10s:.3?}; lifted {lifted:.3?}; longest gap {longest_gap:?}; torn under the cap {torn_under_cap}"
     );
     drop(calls);
+    eprintln!("[W] FIRST probe uncapped {probe_uncapped:?}; capped {probe_capped:?}");
+    resume_waits.sort();
+    let rq = |q: usize| {
+        resume_waits
+            .get((resume_waits.len() * q / 100).min(resume_waits.len().saturating_sub(1)))
+            .copied()
+    };
+    eprintln!(
+        "[W] keyframes: {} KeyframeWanted at m0, honoured {honour_keyframes}; {} resumes after a >200 ms gap, frozen until decodable p50 {:?} p95 {:?} max {:?}; longest decodable-video gap after the settle {video_decoded_gap:?}; longest delivered-video gap {video_gap:?}",
+        keyframe_events.load(Ordering::SeqCst),
+        resume_waits.len(),
+        rq(50),
+        rq(95),
+        resume_waits.last()
+    );
     UplinkCapRun {
         capped,
         first_10s,
@@ -7392,8 +7650,69 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         audio_gap,
         video_fresh_of_delivered,
         video_gap,
+        video_decoded_gap,
+        keyframe_events: (keyframe_events.load(Ordering::SeqCst), honour_keyframes),
+        probe_uncapped,
+        probe_capped,
     }
 }
+
+/// **45.3 (CC review) — a room removal leaves at once while video is held.**
+/// The faithful whole-uplink bench (4 members, m0 capped at 300 kbit/s for
+/// 40 s, bulk on the identity links). Mid-cap, while m0's budget is in force
+/// and holding video, m0 sends m1 a `membership:removal` Deliver and a
+/// `chat:` Deliver of one size at one instant, each classed by edge's own
+/// classifier. The removal is FIRST: edge never holds it, so all it waits on
+/// is the uplink's own FIFO. A 1.2 kB envelope is a Resource and crosses the
+/// capped uplink twice (its advertisement, then its parts after m1's
+/// request), so it must arrive within twice the FIFO's time at the send,
+/// plus the same envelope's uncapped delivery and [`FIRST_PROBE_SLACK`]; and
+/// before the chat row, which is BULK and waits behind the
+/// [`PROBE_FILLERS`] bulk envelopes queued ahead of both. Mutation: the
+/// removal filed as bulk waits behind them too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_room_removal_leaves_at_once_while_video_is_held() {
+    use ciris_edge::transport::egress_budget::SendClass;
+    let _call = one_call().await;
+    let r = whole_uplink_cap("w4-first", 4, 40, W_BULK_KBIT_SERVER).await;
+    let (u, c) = (&r.probe_uncapped, &r.probe_capped);
+    eprintln!("[FIRST] uncapped {u:?}; capped {c:?}");
+    assert_eq!(
+        c.removal_class,
+        Some(SendClass::First),
+        "a removal is FIRST"
+    );
+    assert_eq!(c.chat_class, Some(SendClass::Bulk), "a chat row is BULK");
+    assert!(
+        c.budget_bps.is_some(),
+        "the probe ran under a budget: {c:?}"
+    );
+    assert!(
+        c.video_held.1 > c.video_held.0,
+        "video was being held across the probe: {c:?}"
+    );
+    let base = u.removal.expect("the uncapped removal arrived");
+    let got = c.removal.expect("the capped removal arrived");
+    let bound = base + Duration::from_millis(2 * c.fifo_ms) + FIRST_PROBE_SLACK;
+    assert!(
+        got <= bound,
+        "the removal took {got:?} under the cap, bound {bound:?} (uncapped {base:?} + 2 x FIFO {} ms + slack)",
+        c.fifo_ms
+    );
+    let chat = c.chat.expect("the capped chat row arrived");
+    assert!(
+        got < chat,
+        "the removal ({got:?}) left ahead of the bulk queued before it (the chat row: {chat:?})"
+    );
+}
+
+/// The removal's allowance past its two FIFO crossings and its uncapped
+/// delivery: the FIFO grows between the crossings (it is read once, at the
+/// send) and the receiver's request rides m1's own uplink.
+const FIRST_PROBE_SLACK: Duration = Duration::from_millis(500);
+
+/// m0's GOP: a keyframe every this many video frames (2 s at 30 Hz).
+const KEYFRAME_EVERY: u64 = 60;
 
 /// 45.3 — m0's audio: one Opus packet per 20 ms, 60 B (24 kbit/s), as a
 /// host packetizes it.

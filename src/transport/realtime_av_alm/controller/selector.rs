@@ -2275,6 +2275,7 @@ mod tests {
     /// charged at once: the parent owes chunks from then. A parent offering
     /// an on-time upstream and sending nothing is a black hole: failed over.
     #[test]
+    #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
     fn a_parent_that_still_offers_is_alive_and_one_that_stops_is_not() {
         let cfg = ControllerConfig::interactive();
         let mut s = ParentSelector::new(1u32, cfg.clone(), false);

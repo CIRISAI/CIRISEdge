@@ -450,7 +450,7 @@ mod tests {
         // 20 s: video offered at twice R, bulk offered 1 kB every 5 ms.
         let (mut bulk_bits, mut video_bits) = (0.0, 0.0);
         let mut most_in_100ms: f64 = 0.0;
-        let mut window: std::collections::VecDeque<(u64, f64)> = Default::default();
+        let mut window: std::collections::VecDeque<(u64, f64)> = std::collections::VecDeque::new();
         for t in (10_000..30_000u64).step_by(5) {
             if t % 10 == 0 && b.take(t, Class::Video, r * 2.0 / 100.0) {
                 video_bits += r * 2.0 / 100.0;

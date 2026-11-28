@@ -3112,6 +3112,42 @@ mod tests {
         a
     }
 
+    /// 45.3 fixes (a) and (b). (a) A draining uplink (row DR) is a stalled
+    /// one, with no detection of the verdict's own: under a standing queue
+    /// the verdict stops detecting within seconds. (b) A stalled node sends
+    /// no relay offers (it relays one stream's room at most), while its own
+    /// stream's offer, each leg's liveness, goes on. Mutations: (a) the drain
+    /// not counted, the verdict reads unstalled; (b) the filter gone, stream
+    /// 7 is offered from a stalled uplink (4 of m0's 5 offers a second under
+    /// the W6 cap).
+    #[test]
+    fn a_draining_uplink_is_stalled_and_offers_nothing_it_relays() {
+        let mut a = relaying_a();
+        let legs = ["b".to_owned(), "c".to_owned()];
+        let offers = |out: &[Outgoing], st: StreamId| {
+            out.iter()
+                .filter(|o| {
+                    matches!(
+                        decode(&o.frame, "a"),
+                        Ok(WireFrame::Control(ControlFrame { stream, msg: ControlMsg::Offer(_) })) if stream == st
+                    )
+                })
+                .count()
+        };
+        a.t0 = a.t0.checked_sub(Duration::from_secs(2)).expect("clock");
+        let out = a.tick(&legs);
+        assert!(offers(&out, s(7)) > 0, "a healthy relay offers: {out:?}");
+        // The backlog reads past the drain's entry bound.
+        let _ = a.observe_uplink_backlog(Some(DRAIN_ENTER_MS + 100));
+        assert!(a.draining());
+        a.set_uplink_stall(false);
+        assert!(a.uplink_stalled(), "(a) draining is stalled");
+        a.t0 = a.t0.checked_sub(Duration::from_secs(2)).expect("clock");
+        let out = a.tick(&legs);
+        assert_eq!(offers(&out, s(7)), 0, "(b) no relay offer while stalled");
+        assert!(offers(&out, s(1)) > 0, "the own stream's offer goes on");
+    }
+
     fn sheds(out: &[Outgoing]) -> Vec<(String, ShedReason)> {
         out.iter()
             .filter_map(|o| match decode(&o.frame, "a") {
