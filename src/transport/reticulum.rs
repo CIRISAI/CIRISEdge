@@ -7427,6 +7427,14 @@ impl ReticulumTransport {
         self.direct_paths.local_nat()
     }
 
+    /// v45.3 — this node's last direct-link probe summary (NAT class, spray
+    /// evidence, whether the second observer answered); `None` before the
+    /// first probe.
+    #[must_use]
+    pub fn last_probe_summary(&self) -> Option<crate::transport::direct_path::ProbeSummary> {
+        self.direct_paths.last_probe()
+    }
+
     /// v45.1 — the technique a standing direct path to `peer` rides, if
     /// one stands: a punched interface is `direct_reflexive` (leviculum does
     /// not say which candidate won on this pin), else `None`.
@@ -12282,7 +12290,8 @@ fn event_label(event: &NodeEvent) -> EventLabel {
         NodeEvent::DirectLinkEstablished { .. }
         | NodeEvent::DirectLinkRequested { .. }
         | NodeEvent::DirectLinkFailed { .. }
-        | NodeEvent::DirectLinkLost { .. } => EventLabel::DirectLink,
+        | NodeEvent::DirectLinkLost { .. }
+        | NodeEvent::DirectLinkProbed { .. } => EventLabel::DirectLink,
         NodeEvent::PeerCongested { .. } => EventLabel::PeerCongested,
         _ => EventLabel::Other,
     }
@@ -20701,14 +20710,40 @@ async fn handle_event(event: NodeEvent, ctx: &EventCtx<'_>) {
                 });
         }
         // CIRISEdge#805 item 8 — direct links (leviculum#70).
-        // 45.3 (ciris.5) — `punch` (the punch's counts) is read by the
-        // probe adapter, not here.
+        // 45.3 (ciris.5) — the punch's counts, then the outcome.
         NodeEvent::DirectLinkEstablished {
             link_id,
             interface_index,
             proposed,
+            punch,
             ..
-        } => direct_link_established(ctx, link_id, interface_index, proposed).await,
+        } => {
+            note_punch(ctx, &punch);
+            direct_link_established(ctx, link_id, interface_index, proposed).await;
+        }
+        // 45.3 (ciris.5) — what this side's probe found its NAT to be:
+        // classes and counts only.
+        NodeEvent::DirectLinkProbed {
+            link_id,
+            mapping,
+            evidence,
+            predicted,
+            birthday,
+            second_observer_answered,
+        } => {
+            ctx.direct_paths.note_probe(
+                crate::transport::direct_path::ProbeSummary::from_probed(
+                    link_id,
+                    mapping,
+                    evidence,
+                    predicted,
+                    birthday,
+                    second_observer_answered,
+                ),
+                ctx.metrics,
+                chrono::Utc::now(),
+            );
+        }
         NodeEvent::DirectLinkRequested { link_id, .. } => {
             direct_link_requested(ctx, link_id).await;
         }
@@ -20716,14 +20751,27 @@ async fn handle_event(event: NodeEvent, ctx: &EventCtx<'_>) {
             link_id,
             failure,
             proposed,
+            punch,
             ..
-        } => direct_link_failed(ctx, link_id, failure, proposed).await,
+        } => {
+            note_punch(ctx, &punch);
+            direct_link_failed(ctx, link_id, failure, proposed).await;
+        }
         NodeEvent::DirectLinkLost {
             link_id,
             interface_index,
         } => direct_link_lost(ctx, link_id, interface_index).await,
         other => {
             tracing::trace!(event = ?other, "unhandled Reticulum event");
+        }
+    }
+}
+
+/// v45.3 — a punch's counts into the `direct_link` ledger.
+fn note_punch(ctx: &EventCtx<'_>, punch: &leviculum_core::direct_link::PunchCounts) {
+    if let Some(m) = ctx.metrics {
+        for (label, n) in crate::transport::direct_path::punch_labels(punch) {
+            m.add_direct_link(label, n);
         }
     }
 }

@@ -2842,6 +2842,29 @@ pub const DIRECT_LINK_RETIRED_NO_STANDING: &str = "direct_link_retired_no_standi
 /// v45.3 — leviculum's pending background re-proposals dropped, on a peer's
 /// lost standing.
 pub const DIRECT_LINK_RETRIES_DROPPED: &str = "direct_link_retries_dropped";
+/// v45.3 — a probe saw no NAT (leviculum's `DirectLinkProbed`).
+pub const DIRECT_LINK_NAT_NO_NAT: &str = "direct_link_nat:no_nat";
+/// v45.3 — a probe saw an endpoint-independent mapping.
+pub const DIRECT_LINK_NAT_ENDPOINT_INDEPENDENT: &str = "direct_link_nat:endpoint_independent";
+/// v45.3 — a probe saw an endpoint-dependent mapping.
+pub const DIRECT_LINK_NAT_ENDPOINT_DEPENDENT: &str = "direct_link_nat:endpoint_dependent";
+/// v45.3 — a probe could not classify the NAT.
+pub const DIRECT_LINK_NAT_UNKNOWN: &str = "direct_link_nat:unknown";
+/// v45.3 — a probe advertised predicted ports.
+pub const DIRECT_LINK_PORTS_PREDICTED: &str = "direct_link_ports_predicted";
+/// v45.3 — a probe opened the birthday spray on two-observer evidence.
+pub const DIRECT_LINK_SPRAY_TWO_OBSERVER: &str = "direct_link_spray:two_observer";
+/// v45.3 — a probe opened the birthday spray on its own evidence (the
+/// fallback).
+pub const DIRECT_LINK_SPRAY_FALLBACK: &str = "direct_link_spray:fallback";
+/// v45.3 — a probe's second observer was not probed or did not answer.
+pub const DIRECT_LINK_SECOND_OBSERVER_SILENT: &str = "direct_link_second_observer_silent";
+/// v45.3 — knocks a punch sent (to predicted ports and the spray), summed.
+pub const DIRECT_LINK_PUNCH_KNOCKS: &str = "direct_link_punch:knocks";
+/// v45.3 — random ports a punch sprayed, summed.
+pub const DIRECT_LINK_PUNCH_SPRAYED_PORTS: &str = "direct_link_punch:sprayed_ports";
+/// v45.3 — birthday sockets a punch opened, summed.
+pub const DIRECT_LINK_PUNCH_BIRTHDAY_SOCKETS: &str = "direct_link_punch:birthday_sockets";
 
 /// The `link_shaping_agreed` key of `class`.
 #[must_use]
@@ -3000,6 +3023,17 @@ pub const DIRECT_LINK_LABELS: &[&str] = &[
     DIRECT_LINK_SKIPPED_NO_STANDING,
     DIRECT_LINK_RETIRED_NO_STANDING,
     DIRECT_LINK_RETRIES_DROPPED,
+    DIRECT_LINK_NAT_NO_NAT,
+    DIRECT_LINK_NAT_ENDPOINT_INDEPENDENT,
+    DIRECT_LINK_NAT_ENDPOINT_DEPENDENT,
+    DIRECT_LINK_NAT_UNKNOWN,
+    DIRECT_LINK_PORTS_PREDICTED,
+    DIRECT_LINK_SPRAY_TWO_OBSERVER,
+    DIRECT_LINK_SPRAY_FALLBACK,
+    DIRECT_LINK_SECOND_OBSERVER_SILENT,
+    DIRECT_LINK_PUNCH_KNOCKS,
+    DIRECT_LINK_PUNCH_SPRAYED_PORTS,
+    DIRECT_LINK_PUNCH_BIRTHDAY_SOCKETS,
 ];
 /// Every `av_plane` key.
 pub const AV_PLANE_LABELS: &[&str] = &[
@@ -4467,6 +4501,16 @@ impl EdgeMetrics {
     /// `DIRECT_LINK_*` label.
     pub fn inc_direct_link(&self, label: &'static str) {
         *self.direct_link.write().entry(label).or_insert(0) += 1;
+    }
+
+    /// v45.3 — add `n` under one `direct_link` key (a punch's counts).
+    /// Adding 0 is a no-op.
+    pub fn add_direct_link(&self, label: &'static str, n: u64) {
+        if n > 0 {
+            let mut m = self.direct_link.write();
+            let v = m.entry(label).or_insert(0);
+            *v = v.saturating_add(n);
+        }
     }
 
     /// CIRISEdge#805 item 8 — the direct-link ledger by label.

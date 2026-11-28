@@ -638,9 +638,15 @@ async fn trio_shaped(
             .facilitator
             .map(|f| if f.is_empty() { facilitator.clone() } else { f }),
         // A placeholder second observer is T's derived one.
-        facilitator2: c.facilitator2.map(|_| {
-            ciris_edge::transport::direct_path::second_observer_of(&facilitator)
-                .expect("T's next port")
+        // A placeholder second observer is T's derived one; one a test named
+        // (a silent one) is kept.
+        facilitator2: c.facilitator2.map(|f2| {
+            if f2.is_empty() {
+                ciris_edge::transport::direct_path::second_observer_of(&facilitator)
+                    .expect("T's next port")
+            } else {
+                f2
+            }
         }),
         ..c
     };
@@ -2961,6 +2967,75 @@ async fn a_tier_that_turns_on_by_itself_retires_the_direct_path_at_once_453() {
         Some(false)
     );
     assert!(!p.a.transport.direct_link_retry_enabled());
+}
+
+/// **v45.3 (c), the spray** — a second observer that never answers degrades
+/// the probe to exactly the one-observer probe: the same spray decision
+/// (birthday and its evidence) as a node with no second observer, the
+/// observer counted silent. That is the own-evidence fallback kept.
+///
+/// Loopback has no NAT, so both runs decide "no spray"; the witness is the
+/// equality and `second_observer_answered`, from leviculum's
+/// `DirectLinkProbed` (v0.34.0+ciris.5, which keeps the fallback when the
+/// second observer does not answer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_second_observer_keeps_the_fallback_spray() {
+    // The baseline: one observer.
+    let mut one = trio("f453a", proposer(), answerer()).await;
+    let (_spine1, _b1) = open_call(&one).await;
+    one.a
+        .transport
+        .send(&one.b.key.key_id, b"one-observer-453")
+        .await
+        .expect("the baseline send");
+    assert!(
+        next_event(&mut one.a.events, Duration::from_secs(20), |e| {
+            matches!(e, DirectPathEvent::Established { .. })
+        })
+        .await
+        .is_some(),
+        "the baseline comes up direct"
+    );
+    let baseline = one
+        .a
+        .transport
+        .last_probe_summary()
+        .expect("the baseline probe's summary");
+    assert!(!baseline.second_observer_answered);
+
+    // A silent second observer.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the silent observer");
+    let silent_at = format!("127.0.0.1:{}", silent.local_addr().expect("addr").port());
+    let named = |c: DirectLinksConfig| DirectLinksConfig {
+        facilitator2: Some(silent_at.clone()),
+        ..c
+    };
+    let mut p = trio("f453b", named(proposer()), named(answerer())).await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    p.a.transport
+        .send(&p.b.key.key_id, b"silent-observer-spray-453")
+        .await
+        .expect("A's send to B ships through T");
+    assert!(
+        next_event(&mut p.a.events, Duration::from_secs(20), |e| {
+            matches!(e, DirectPathEvent::Established { .. })
+        })
+        .await
+        .is_some(),
+        "the link comes up direct"
+    );
+    let probed =
+        p.a.transport
+            .last_probe_summary()
+            .expect("the probe's summary");
+    assert!(!probed.second_observer_answered, "the observer was silent");
+    assert_eq!(
+        (probed.birthday, probed.evidence),
+        (baseline.birthday, baseline.evidence),
+        "a silent second observer decides the spray as no second observer does"
+    );
+    assert!(dl(&p.a.metrics, "direct_link_second_observer_silent") >= 1);
+    drop(silent);
 }
 
 /// **#915** — a send to a peer this node shares NO room with proposes

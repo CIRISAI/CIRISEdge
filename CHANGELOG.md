@@ -40,6 +40,12 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   function (`transport::peer_reach`) for both callers; `Dialable` is "not live and not
   undialable". Its store reads are booked as `edge.transport.peer_reach`.
 
+- Each direct-link probe's findings reach edge (leviculum `DirectLinkProbed`, v0.34.0+ciris.5):
+  counted by NAT class (`direct_link_nat:*`), predicted ports, spray evidence
+  (`direct_link_spray:*`) and a silent second observer, kept as `last_probe_summary()`, and
+  recorded as the node's `local_nat_report()`. A punch's knocks, sprayed ports and birthday
+  sockets are summed under `direct_link_punch:*`. Classes and counts only.
+
 ### Changed
 - One address predicate on both sides of a direct link: a known peer that shares a room with this
   node or that it names as a contact, and this node not anonymous. Every proposal, every answer

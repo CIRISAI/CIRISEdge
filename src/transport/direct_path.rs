@@ -1247,6 +1247,194 @@ pub enum DirectPath {
     Unavailable { reason: &'static str },
 }
 
+/// v45.3 — the NAT mapping one probe saw (leviculum's `NatClass`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeMapping {
+    /// The first observer saw the socket's own address.
+    NoNat,
+    /// Both observers saw the same mapping.
+    EndpointIndependent,
+    /// The two observers saw different mappings (two ports on one host: a
+    /// port-dependent mapping).
+    EndpointDependent,
+    /// Not decidable: no second observer, or it did not answer.
+    Unknown,
+}
+
+/// v45.3 — on what evidence the probe opened the birthday spray
+/// (leviculum's `EdmEvidence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SprayEvidence {
+    /// The mapping moved between the two observers.
+    TwoObserver,
+    /// No observer could tell; the node's own allocation probes look random.
+    FallbackSilenceRandom,
+    /// Nothing says the NAT is random: no spray.
+    None,
+}
+
+/// v45.3 — **one probe's summary**: leviculum's `NodeEvent::DirectLinkProbed`
+/// (v0.34.0+ciris.5), classes and counts only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeSummary {
+    /// The identity link the probe ran for.
+    pub link: LinkId,
+    /// The mapping it saw.
+    pub mapping: ProbeMapping,
+    /// The spray's evidence.
+    pub evidence: SprayEvidence,
+    /// Predicted ports advertised (the "q" signal).
+    pub predicted: u8,
+    /// The birthday spray was advertised (the "b" signal).
+    pub birthday: bool,
+    /// A second observer was probed AND answered on this probe.
+    pub second_observer_answered: bool,
+}
+
+impl ProbeSummary {
+    /// The `direct_link` keys one summary counts.
+    #[must_use]
+    pub fn labels(&self) -> Vec<&'static str> {
+        use crate::observability as o;
+        let mut out = vec![match self.mapping {
+            ProbeMapping::NoNat => o::DIRECT_LINK_NAT_NO_NAT,
+            ProbeMapping::EndpointIndependent => o::DIRECT_LINK_NAT_ENDPOINT_INDEPENDENT,
+            ProbeMapping::EndpointDependent => o::DIRECT_LINK_NAT_ENDPOINT_DEPENDENT,
+            ProbeMapping::Unknown => o::DIRECT_LINK_NAT_UNKNOWN,
+        }];
+        if self.predicted > 0 {
+            out.push(o::DIRECT_LINK_PORTS_PREDICTED);
+        }
+        if self.birthday {
+            out.push(match self.evidence {
+                SprayEvidence::TwoObserver => o::DIRECT_LINK_SPRAY_TWO_OBSERVER,
+                SprayEvidence::FallbackSilenceRandom | SprayEvidence::None => {
+                    o::DIRECT_LINK_SPRAY_FALLBACK
+                }
+            });
+        }
+        if !self.second_observer_answered {
+            out.push(o::DIRECT_LINK_SECOND_OBSERVER_SILENT);
+        }
+        out
+    }
+
+    /// The NAT this probe measured, as edge reports it; `None` when it
+    /// measured nothing (`Unknown` mapping and no evidence).
+    #[must_use]
+    pub fn nat_report(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<crate::transport::media_path::NatReport> {
+        use crate::transport::media_path::{
+            AddressFamily, NatAllocation, NatEvidence, NatFiltering, NatMapping, NatReport,
+            RouterMapping,
+        };
+        let mapping = match self.mapping {
+            ProbeMapping::NoNat => NatMapping::None,
+            ProbeMapping::EndpointIndependent => NatMapping::EndpointIndependent,
+            ProbeMapping::EndpointDependent => NatMapping::AddressAndPortDependent,
+            ProbeMapping::Unknown => NatMapping::Unknown,
+        };
+        let evidence = if self.second_observer_answered {
+            NatEvidence::TwoObserver
+        } else if self.evidence == SprayEvidence::FallbackSilenceRandom {
+            NatEvidence::OwnEvidence
+        } else {
+            NatEvidence::None
+        };
+        if mapping == NatMapping::Unknown && evidence == NatEvidence::None {
+            return None;
+        }
+        let allocation = if self.mapping == ProbeMapping::NoNat {
+            NatAllocation::Preserving
+        } else if self.predicted > 0 {
+            NatAllocation::Sequential
+        } else if self.birthday {
+            NatAllocation::Random
+        } else {
+            NatAllocation::Unknown
+        };
+        Some(NatReport::new(
+            mapping,
+            allocation,
+            // leviculum runs no filtering test.
+            NatFiltering::Unknown,
+            None,
+            RouterMapping::NotTried,
+            // The facilitator is probed over IPv4 first; the summary does
+            // not name the family.
+            AddressFamily::V4,
+            evidence,
+            now,
+        ))
+    }
+}
+
+impl From<leviculum_core::direct_link::NatClass> for ProbeMapping {
+    fn from(c: leviculum_core::direct_link::NatClass) -> Self {
+        use leviculum_core::direct_link::NatClass;
+        match c {
+            NatClass::NoNat => Self::NoNat,
+            NatClass::EndpointIndependent => Self::EndpointIndependent,
+            NatClass::EndpointDependent => Self::EndpointDependent,
+            NatClass::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<leviculum_core::direct_link::EdmEvidence> for SprayEvidence {
+    fn from(e: leviculum_core::direct_link::EdmEvidence) -> Self {
+        use leviculum_core::direct_link::EdmEvidence;
+        match e {
+            EdmEvidence::TwoObserver => Self::TwoObserver,
+            EdmEvidence::FallbackSilenceRandom => Self::FallbackSilenceRandom,
+            EdmEvidence::None => Self::None,
+        }
+    }
+}
+
+impl ProbeSummary {
+    /// The summary of a `DirectLinkProbed` event's fields.
+    #[must_use]
+    pub fn from_probed(
+        link: LinkId,
+        mapping: leviculum_core::direct_link::NatClass,
+        evidence: leviculum_core::direct_link::EdmEvidence,
+        predicted: u8,
+        birthday: bool,
+        second_observer_answered: bool,
+    ) -> Self {
+        Self {
+            link,
+            mapping: mapping.into(),
+            evidence: evidence.into(),
+            predicted,
+            birthday,
+            second_observer_answered,
+        }
+    }
+}
+
+/// v45.3 — a punch's counts beyond its plain punches (leviculum's
+/// `PunchCounts` on `DirectLinkEstablished` / `DirectLinkFailed`), as
+/// `(direct_link key, count)`: knocks, sprayed ports and birthday sockets.
+#[must_use]
+pub fn punch_labels(p: &leviculum_core::direct_link::PunchCounts) -> [(&'static str, u64); 3] {
+    use crate::observability as o;
+    [
+        (o::DIRECT_LINK_PUNCH_KNOCKS, u64::from(p.knocks)),
+        (
+            o::DIRECT_LINK_PUNCH_SPRAYED_PORTS,
+            u64::from(p.sprayed_ports),
+        ),
+        (
+            o::DIRECT_LINK_PUNCH_BIRTHDAY_SOCKETS,
+            u64::from(p.birthday_sockets),
+        ),
+    ]
+}
+
 /// CIRISEdge#805 item 8 — the transport's direct-path state: the knob, the
 /// tracker, the dials waiting on a proposal, the event broadcast, and the
 /// anchored identity links.
@@ -1268,6 +1456,8 @@ pub(crate) struct DirectPaths {
     /// v0.34.0+ciris.3 pin: leviculum measures nothing yet. Its probe
     /// summary (`direct_link_diag` `event = "probe"`) will fill it.
     local_nat: std::sync::Mutex<Option<crate::transport::media_path::NatReport>>,
+    /// v45.3 — this node's last probe summary ([`Self::note_probe`]).
+    last_probe: std::sync::Mutex<Option<ProbeSummary>>,
     /// v45.3 — the escalation answer last handed leviculum per link
     /// (`set_direct_link_escalation`), so a change is seen as one.
     escalation: std::sync::Mutex<HashMap<LinkId, bool>>,
@@ -1301,6 +1491,7 @@ impl DirectPaths {
             contacts: std::sync::Mutex::new(std::collections::HashSet::new()),
             yielding: std::sync::Mutex::new(HashMap::new()),
             local_nat: std::sync::Mutex::new(None),
+            last_probe: std::sync::Mutex::new(None),
             escalation: std::sync::Mutex::new(HashMap::new()),
             standing: tokio::sync::Notify::new(),
             failed: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1318,14 +1509,47 @@ impl DirectPaths {
             .clone()
     }
 
-    /// v45.1 — record this node's NAT measurement. The leviculum probe
-    /// summary's consumer calls it; nothing does on this pin.
-    #[allow(dead_code)] // the leviculum diagnostic that feeds it is not on the pin
+    /// v45.1 — record this node's NAT measurement ([`Self::note_probe`]).
     pub(crate) fn note_local_nat(&self, report: crate::transport::media_path::NatReport) {
         *self
             .local_nat
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+    }
+
+    /// v45.3 — **the one reader of leviculum's probe summary**: count it by
+    /// NAT class, predictions and spray evidence, keep it as this node's last
+    /// probe, and record the NAT it measured ([`Self::note_local_nat`]).
+    ///
+    /// Fed by leviculum's `NodeEvent::DirectLinkProbed` (v0.34.0+ciris.5),
+    /// through [`ProbeSummary::from_probed`].
+    pub(crate) fn note_probe(
+        &self,
+        summary: ProbeSummary,
+        metrics: Option<&crate::observability::EdgeMetrics>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        if let Some(m) = metrics {
+            for label in summary.labels() {
+                m.inc_direct_link(label);
+            }
+        }
+        *self
+            .last_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summary);
+        if let Some(report) = summary.nat_report(now) {
+            self.note_local_nat(report);
+        }
+    }
+
+    /// v45.3 — this node's last probe summary ([`Self::note_probe`]); `None`
+    /// before the first probe.
+    pub(crate) fn last_probe(&self) -> Option<ProbeSummary> {
+        *self
+            .last_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// v45.3 — record the escalation answer handed leviculum for `link`;
@@ -2183,6 +2407,106 @@ mod tests {
         );
         let (d, src) = DirectLinksConfig::default().resolve_facilitator_from(false, || None, &[]);
         assert_eq!((src, d.facilitator), (FacilitatorSource::None, None));
+    }
+
+    /// v45.3 — the probe summary's reader: each summary counts its NAT class,
+    /// its predictions, its spray by evidence and a silent second observer,
+    /// is kept as the last probe, and records the NAT it measured. A probe
+    /// that measured nothing records no NAT. Exact inputs: the fields of
+    /// leviculum ciris.5's `DirectLinkProbed`.
+    #[test]
+    fn a_probe_summary_is_counted_kept_and_recorded() {
+        use crate::observability as o;
+        use crate::transport::media_path::{NatAllocation, NatEvidence, NatMapping};
+        let now = chrono::DateTime::from_timestamp_millis(1_790_000_000_000).expect("instant");
+        let paths = DirectPaths::new(DirectLinksConfig::default());
+        let metrics = crate::observability::EdgeMetrics::default();
+        assert_eq!(paths.last_probe(), None);
+        // Endpoint-dependent, steady steps: ports predicted, no spray.
+        let steady = ProbeSummary {
+            link: link(1),
+            mapping: ProbeMapping::EndpointDependent,
+            evidence: SprayEvidence::None,
+            predicted: 4,
+            birthday: false,
+            second_observer_answered: true,
+        };
+        paths.note_probe(steady, Some(&metrics), now);
+        let dl = |l: &str| metrics.direct_link().get(l).copied().unwrap_or(0);
+        assert_eq!(dl(o::DIRECT_LINK_NAT_ENDPOINT_DEPENDENT), 1);
+        assert_eq!(dl(o::DIRECT_LINK_PORTS_PREDICTED), 1);
+        assert_eq!(dl(o::DIRECT_LINK_SPRAY_TWO_OBSERVER), 0);
+        assert_eq!(dl(o::DIRECT_LINK_SECOND_OBSERVER_SILENT), 0);
+        assert_eq!(paths.last_probe(), Some(steady));
+        let nat = paths.local_nat().expect("recorded");
+        assert_eq!(nat.mapping, NatMapping::AddressAndPortDependent);
+        assert_eq!(nat.allocation, NatAllocation::Sequential);
+        assert_eq!(nat.evidence, NatEvidence::TwoObserver);
+        // Endpoint-dependent at random: the spray on two-observer evidence.
+        paths.note_probe(
+            ProbeSummary {
+                predicted: 0,
+                birthday: true,
+                evidence: SprayEvidence::TwoObserver,
+                ..steady
+            },
+            Some(&metrics),
+            now,
+        );
+        assert_eq!(dl(o::DIRECT_LINK_SPRAY_TWO_OBSERVER), 1);
+        assert_eq!(
+            paths.local_nat().expect("recorded").allocation,
+            NatAllocation::Random
+        );
+        // A silent second observer, the fallback spray on own evidence.
+        let fallback = ProbeSummary {
+            link: link(2),
+            mapping: ProbeMapping::Unknown,
+            evidence: SprayEvidence::FallbackSilenceRandom,
+            predicted: 0,
+            birthday: true,
+            second_observer_answered: false,
+        };
+        paths.note_probe(fallback, Some(&metrics), now);
+        assert_eq!(dl(o::DIRECT_LINK_NAT_UNKNOWN), 1);
+        assert_eq!(dl(o::DIRECT_LINK_SPRAY_FALLBACK), 1);
+        assert_eq!(dl(o::DIRECT_LINK_SECOND_OBSERVER_SILENT), 1);
+        assert_eq!(
+            paths.local_nat().expect("recorded").evidence,
+            NatEvidence::OwnEvidence
+        );
+        // Nothing measured: counted and kept, no NAT recorded over the last.
+        let nothing = ProbeSummary {
+            link: link(3),
+            mapping: ProbeMapping::Unknown,
+            evidence: SprayEvidence::None,
+            predicted: 0,
+            birthday: false,
+            second_observer_answered: false,
+        };
+        assert_eq!(nothing.nat_report(now), None);
+        paths.note_probe(nothing, Some(&metrics), now);
+        assert_eq!(dl(o::DIRECT_LINK_NAT_UNKNOWN), 2);
+        assert_eq!(paths.last_probe(), Some(nothing));
+        assert_eq!(
+            paths.local_nat().expect("the last measured").evidence,
+            NatEvidence::OwnEvidence
+        );
+        // No NAT.
+        let open = ProbeSummary {
+            mapping: ProbeMapping::NoNat,
+            ..nothing
+        };
+        let r = open.nat_report(now).expect("measured");
+        assert_eq!(
+            (r.mapping, r.allocation),
+            (NatMapping::None, NatAllocation::Preserving)
+        );
+        for s in [steady, fallback, nothing, open] {
+            for l in s.labels() {
+                assert!(o::DIRECT_LINK_LABELS.contains(&l), "{l} registered");
+            }
+        }
     }
 
     /// 45.3 (Eric, 11-22) — the second NAT observer: the bundle's facilitator
