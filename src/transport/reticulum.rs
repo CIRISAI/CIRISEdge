@@ -10895,7 +10895,8 @@ impl ReticulumTransport {
     ///
     /// 1. no live attributed identity-plane link to it ([`Self::live_link_to`],
     ///    the reverse path's own lookup, CIRISEdge#353), so nothing the peer
-    ///    opened can carry the frame;
+    ///    opened can carry the frame, and (v45.3) no live link this node
+    ///    dialled to it ([`Self::live_dialled_link_to`]);
     /// 2. no dial candidate this node holds a path to, so no dial can leave
     ///    (a pathed one with no pair is still dialled: E1's pre-seal route
     ///    fetch, `dial_transit_pair`);
@@ -10906,28 +10907,125 @@ impl ReticulumTransport {
     /// A pair read that ERRORS is not "no pair": the answer is `false` and the
     /// send runs as before. Nothing here is counted or changed.
     async fn undialable_now(&self, destination_key_id: &str, candidates: &[DialCandidate]) -> bool {
-        if self
+        self.reach_facts(
+            destination_key_id,
+            candidates,
+            crate::read_caller::Site::RoundCarriable,
+        )
+        .await
+        .1
+        .undialable()
+    }
+
+    /// **The facts behind [`Self::undialable_now`] and [`Self::peer_reach`]**,
+    /// read once, in the #971 order: the live attributed identity-plane link
+    /// (returned beside the facts), a path to any of `candidates`, and the
+    /// transit-pair read only when neither answers. The pair read is booked
+    /// under `site`.
+    async fn reach_facts(
+        &self,
+        destination_key_id: &str,
+        candidates: &[DialCandidate],
+        site: crate::read_caller::Site,
+    ) -> (Option<LinkId>, crate::transport::peer_reach::ReachFacts) {
+        // The peer's own link to this node first (the reverse path, #353),
+        // else one this node dialled to it that is still up: either carries
+        // a frame now, so neither direction is "no live link".
+        let live = match self
             .live_link_to(destination_key_id, LinkPlane::Identity)
             .await
-            .is_some()
         {
-            return false;
-        }
-        if candidates.iter().any(|c| self.node.has_path(&c.dest_hash)) {
-            return false;
-        }
-        // CIRISEdge#971 — the pair read runs before every round toward a peer
-        // with no live link or path; it is booked under its own caller label,
-        // not `other`.
-        let pair = crate::read_caller::scoped(
-            crate::read_caller::Site::RoundCarriable,
-            self.seals
-                .resolve_pair(self.rooting.as_deref(), destination_key_id, None),
+            Some(id) => Some(id),
+            None => self.live_dialled_link_to(candidates).await,
+        };
+        // In memory (leviculum's path table), so read whether or not a live
+        // link answered.
+        let has_path = candidates.iter().any(|c| self.node.has_path(&c.dest_hash));
+        let transit_pair = if live.is_none() && !has_path {
+            // CIRISEdge#971 — the pair read runs before every round toward a
+            // peer with no live link or path; it is booked under its own
+            // caller label, not `other`.
+            let pair = crate::read_caller::scoped(
+                site,
+                self.seals
+                    .resolve_pair(self.rooting.as_deref(), destination_key_id, None),
+            )
+            .await;
+            match pair {
+                Ok(_) => Some(true),
+                Err(crate::transport::av_transit_handshake::AvHandshakeError::NoTransitPair {
+                    ..
+                }) => Some(false),
+                // A pair read that ERRORS is not "no pair".
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        (
+            live,
+            crate::transport::peer_reach::ReachFacts {
+                live_link: live.is_some(),
+                has_path,
+                transit_pair,
+            },
         )
-        .await;
-        matches!(
-            pair,
-            Err(crate::transport::av_transit_handshake::AvHandshakeError::NoTransitPair { .. })
+    }
+
+    /// v45.3 — an identity link THIS node dialled to one of `candidates` that
+    /// leviculum still holds up and the stall guard has not judged dead
+    /// (the pool, `reusable_dialed_link`). [`Self::live_link_to`]
+    /// sees only links the peer dialled.
+    async fn live_dialled_link_to(&self, candidates: &[DialCandidate]) -> Option<LinkId> {
+        let pools = self.reusable_dialed_link.lock().await;
+        candidates
+            .iter()
+            .filter_map(|c| pools.get(&c.dest_hash))
+            .flatten()
+            .copied()
+            .find(|id| {
+                self.node.link_is_established(id) && !self.stall_guard.is_dead(&id.into_bytes())
+            })
+    }
+
+    /// v45.3 — **whether this node can reach `node_key_id` now, and how**
+    /// ([`crate::transport::peer_reach::PeerReach`]): the #971 facts
+    /// ([`Self::reach_facts`], so `Unreachable` is exactly
+    /// [`Self::undialable_now`]), the live link's last inbound age and
+    /// whether it rides a punched interface (leviculum's `direct` state), and
+    /// the fewest hops to a dial candidate. Its store reads are booked under
+    /// `edge.transport.peer_reach`.
+    pub async fn peer_reach(&self, node_key_id: &str) -> crate::transport::peer_reach::PeerReach {
+        let site = crate::read_caller::Site::PeerReach;
+        let candidates =
+            crate::read_caller::scoped(site, self.resolve_dial_candidates(node_key_id)).await;
+        let (live, facts) = self.reach_facts(node_key_id, &candidates, site).await;
+        let hops = candidates
+            .iter()
+            .filter_map(|c| self.node.hops_to(&c.dest_hash))
+            .min();
+        let last_inbound_ms_ago = match live {
+            Some(id) => {
+                let stamp = self
+                    .link_last_inbound_at
+                    .lock()
+                    .await
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(0);
+                crate::transport::peer_reach::inbound_ms_ago(
+                    stamp,
+                    u64::try_from(chrono::Utc::now().timestamp().max(0)).unwrap_or(0),
+                )
+            }
+            None => None,
+        };
+        let direct = live.is_some_and(|id| self.node.direct_link_interface(&id).is_some());
+        crate::transport::peer_reach::PeerReach::from_facts(
+            &facts,
+            last_inbound_ms_ago,
+            hops,
+            direct,
         )
     }
 
