@@ -21,6 +21,11 @@ Not yet released. Detail in CHANGELOG.md.
 - **Known:** on a capped uplink audio still misses its bar; the next step is scheduling inside
   the Reticulum layer itself.
 
+- **Peer reach.** `Edge::peer_reach(node_key_id)` answers whether this node can reach a peer
+  now, and how: `Live`, `Dialable`, `Unreachable` (exactly the #971 undialable check) or
+  `Unknown`, with the link's last inbound age, the path and its hops, the transit pair, and
+  whether the link is direct. Exposed through PyO3 and UniFFI.
+
 # v45.2.1 — a call follows its room, and every build lane compiles
 
 **2026-11-25.** **PATCH.** Pins unchanged: persist v61.4.4, CIRISVerify v22.2.4, leviculum

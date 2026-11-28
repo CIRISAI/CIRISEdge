@@ -2574,6 +2574,37 @@ async fn a_second_observer_on_the_facilitators_next_port_classifies_the_nat() {
     );
 }
 
+/// **v45.3 `peer_reach`** — before any send B is pathed through `T` with no
+/// live link (Dialable, two hops); once a room send has brought the link
+/// direct, B is Live over a punched interface, and the pair is not read
+/// (the live link answers first).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_reach_reads_dialable_then_live_and_direct() {
+    use ciris_edge::transport::peer_reach::ReachState;
+    let mut p = trio("pr453", proposer(), answerer()).await;
+    let (_spine, _b_addr) = open_call(&p).await;
+    let relayed = p.a.transport.peer_reach(&p.b.key.key_id).await;
+    assert_eq!(relayed.state, ReachState::Dialable, "{relayed:?}");
+    assert!(relayed.has_path && !relayed.live_link && !relayed.direct);
+    assert_eq!(relayed.path_hops, Some(2), "through T");
+    p.a.transport
+        .send(&p.b.key.key_id, b"reach-453")
+        .await
+        .expect("A's send to B ships through T");
+    let up = next_event(&mut p.a.events, Duration::from_secs(20), |e| {
+        matches!(e, DirectPathEvent::Established { .. })
+    })
+    .await;
+    assert!(up.is_some(), "the link comes up direct");
+    let direct = p.a.transport.peer_reach(&p.b.key.key_id).await;
+    assert_eq!(direct.state, ReachState::Live, "{direct:?}");
+    assert!(direct.live_link && direct.direct, "{direct:?}");
+    assert_eq!(
+        direct.transit_pair, None,
+        "a live link answers before the pair"
+    );
+}
+
 /// **#915** — a send to a peer this node shares NO room with proposes
 /// nothing: a proposal reveals this node's public address.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

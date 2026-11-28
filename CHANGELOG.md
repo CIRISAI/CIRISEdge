@@ -34,6 +34,16 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   host-named facilitator has none unless the host names one (`DirectLinksConfig::facilitator2`).
   A serve node of the bundle that serves a facilitator answers on that second port.
 
+- `Edge::peer_reach(node_key_id)` (PyO3 `peer_reach`, UniFFI `peer_reach`): `Live` / `Dialable` /
+  `Unreachable` / `Unknown`, the live link's last inbound age, path and hops, the transit pair, and
+  whether the link is direct. `Unreachable` is the CIRISEdge#971 undialable check, now one
+  function (`transport::peer_reach`) for both callers; `Dialable` is "not live and not
+  undialable". Its store reads are booked as `edge.transport.peer_reach`.
+
+### Changed
+- `undialable_now` (CIRISEdge#971) counts a live link this node dialled as a live identity link,
+  so a peer with one is no longer "undialable".
+
 ### Fixed
 - A backlogged uplink counts as stalled (the verdict lapsed under a standing queue), and a
   stalled node sends no relay offers.
