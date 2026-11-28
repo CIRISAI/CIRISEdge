@@ -1,8 +1,8 @@
 # CIRISEdge Release Notes
 
-# Unreleased — 45.3 (in progress): a capped uplink sends what will arrive in time
+# v45.3.0 — calls through a capped uplink stay live and come back
 
-Not yet released. Detail in CHANGELOG.md.
+Detail in CHANGELOG.md. Builds on leviculum v0.34.0+ciris.5; persist and Verify unchanged.
 
 - **A node reads its own uplink's backlog** and keeps one sending budget for everything it
   sends: call control first and never held, then audio, then video, then everything else. Room
@@ -18,8 +18,20 @@ Not yet released. Detail in CHANGELOG.md.
 - **More NATs connect directly:** a node now learns what kind of NAT it is behind from two
   observers on the canonical (its dial port and the next one), so the direct-path punch can aim.
   The canonical must publish and allow that second UDP port.
-- **Known:** on a capped uplink audio still misses its bar; the next step is scheduling inside
-  the Reticulum layer itself.
+- **A relay is kept only on the publisher's own word.** When a publisher's uplink queues, its
+  relays have nothing fresh to pass on; a listener keeps such a relay only while the publisher's
+  signed word says its media is late (a signed backlog stamp, or a stale chunk the publisher
+  signed). A relay's own claim counts for nothing, so a relay that lies about its upstream and
+  sends nothing is dropped within the usual silence bound, and one that holds media back to make
+  it look stale is dropped within seconds. Listeners that moved to a relay come back to the
+  publisher once its uplink clears.
+- **Scheduling inside the Reticulum layer** (leviculum ciris.5): control and removals leave
+  before media, audio before video, stale media is dropped in the queue, and bulk keeps a share.
+- **Logs that say why:** `RUST_LOG=ciris_edge::alm_decision=debug,ciris_edge::stamp=debug`
+  shows every relay decision and every backlog stamp (key ids only).
+- **Known:** audio on a capped uplink is not yet re-measured with the scheduler; a publisher
+  clock that steps back and stays reads late until the room's key changes; a small bulk row
+  behind large transfers waits for them at the bulk share.
 
 - **One address rule for direct links:** a node proposes, answers and escalates a direct path
   only with a known peer that shares a room with it or that it names as a contact, and never
