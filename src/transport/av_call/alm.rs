@@ -431,9 +431,11 @@ pub(super) fn stale_at_sender(backlog_ms: Option<u64>) -> bool {
 }
 
 /// **45.3 row DR — the drain.** Transition: observable, the uplink backlog
-/// (the oldest unproved Channel message's age past its leg's RTT floor on
-/// the kept leg(s), from its SEND, measured each watch tick; `None` when no
-/// message is outstanding, which reads as drained); state, whether media is
+/// (the least over the legs with traffic of the oldest unproved Channel
+/// message's age past its leg's RTT floor, from its SEND, a leg that proved
+/// everything it sent lately reading 0, and the own egress queue's age,
+/// measured each watch tick; `None` when nothing has traffic, which reads as
+/// drained); state, whether media is
 /// withheld; action, enter at [`DRAIN_ENTER_MS`], leave once the backlog
 /// has read under [`DRAIN_LEAVE_MS`] for [`DRAIN_CLEAR_MS`]; must never,
 /// withhold control (the rule is applied to media sends only), or leave on a
@@ -513,6 +515,11 @@ impl SendClock {
                 self.marks.pop_front();
             }
         }
+    }
+
+    /// When this leg's newest send was first read (call ms), if ever.
+    pub(super) fn last_send_ms(&self) -> Option<u64> {
+        self.marks.back().map(|(t, _)| *t)
     }
 
     /// How long ago the message `oldest` left (ms), at least: from the first
