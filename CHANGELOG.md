@@ -35,6 +35,14 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   A serve node of the bundle that serves a facilitator answers on that second port.
 
 ### Fixed
+- A two-person call (one leg) reads its uplink backlog: the drain, row STALE and the egress
+  budget engage there too. A drain ends once every leg's send clock says this uplink is clear,
+  so a kept child with a slow uplink of its own cannot hold it on (45.3 model R25).
+- The bulk floor is debited only by the sends it serves, so its debt is bounded and bulk waits
+  at most one floor refill behind media (R28).
+- The G8 stall verdict reads each leg's send clock, from the message's send (R24).
+- `withdraws`, `duty:` and `ownership:` rows ride FIRST. FIRST bytes are counted by family
+  prefix (`first_bytes:*`, prefix only).
 - A backlogged uplink counts as stalled (the verdict lapsed under a standing queue), and a
   stalled node sends no relay offers.
 
