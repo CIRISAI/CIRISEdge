@@ -1251,3 +1251,19 @@ fn a_slow_kept_child_does_not_hold_the_drain_once_this_uplink_is_clear() {
         assert_ne!(d.observe(t, backlog_reading(&[out(400, 0)])), Some(false));
     }
 }
+
+/// **R24** — G8 reads the send clock: the oldest unproved message's age is
+/// from ITS send, so proving an older one does not restart it (the verdict's
+/// own "oldest since" age did, and read near zero under a standing queue).
+#[test]
+fn the_send_clock_age_does_not_restart_when_an_older_message_is_proved() {
+    let mut c = alm::SendClock::default();
+    c.note(0, 1);
+    c.note(100, 2);
+    c.note(200, 3);
+    // At 300 the oldest unproved is 1: sent at 0.
+    assert_eq!(c.age_of(300, 1), Some(300));
+    // 1 is proved; the oldest is now 2, sent at 100: 400 at t=500, not 0.
+    assert_eq!(c.age_of(500, 2), Some(400));
+    assert_eq!(c.last_send_ms(), Some(200));
+}

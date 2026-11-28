@@ -4236,9 +4236,13 @@ fn backlog_reading(legs: &[LegBacklog]) -> Option<u64> {
 /// send clock ([`alm::SendClock`], [`backlog_reading`]: the `inferred`
 /// reading) and from the own egress scheduler's queue (`direct`), and fold
 /// the later of the two into the drain, row STALE and the egress budget.
-fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
+/// Returns each leg's send clock, which the G8 verdict reads too.
+fn uplink_backlog(
+    shared: &Arc<Shared>,
+    legs: &[(String, [u8; 16])],
+) -> HashMap<[u8; 16], LegBacklog> {
     let now = Shared::lock(&shared.alm).now_ms();
-    let mut per_leg: Vec<LegBacklog> = Vec::new();
+    let mut per_leg: HashMap<[u8; 16], LegBacklog> = HashMap::new();
     {
         let mut clocks = Shared::lock(&shared.send_clocks);
         clocks.retain(|l, _| legs.iter().any(|(_, x)| x == l));
@@ -4250,7 +4254,7 @@ fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
             if let Some(last) = st.last_sent_seq {
                 clock.note(now, last);
             }
-            per_leg.push(match st.oldest_unacked_seq {
+            let leg = match st.oldest_unacked_seq {
                 Some(oldest) => match clock.age_of(now, oldest) {
                     Some(age_ms) => LegBacklog::Outstanding {
                         age_ms,
@@ -4265,12 +4269,14 @@ fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
                     LegBacklog::Clear
                 }
                 None => LegBacklog::Idle,
-            });
+            };
+            per_leg.insert(*link, leg);
         }
     }
     // One leg with traffic is read, and a drain ends on every leg's
     // evidence, not the kept leg's alone (45.3 model R25).
-    let inferred = backlog_reading(&per_leg);
+    let readings: Vec<LegBacklog> = per_leg.values().copied().collect();
+    let inferred = backlog_reading(&readings);
     // 45.3 (leviculum ciris.5) — the own egress scheduler's queue, read
     // directly, whatever the number of legs; the send clock still sees the
     // kernel's FIFO and the path behind it. The later of the two is the
@@ -4304,6 +4310,7 @@ fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
         ),
         None => {}
     }
+    per_leg
 }
 
 /// 45.3 row STALE — whether a media chunk is held back because it would
@@ -6907,7 +6914,6 @@ async fn watch_loop(shared: Arc<Shared>) {
     let mut tick = tokio::time::interval(WATCH_TICK);
     let mut n: u64 = 0;
     let mut sent_expired: HashMap<[u8; 16], LegCounters> = HashMap::new();
-    let mut unproved: HashMap<[u8; 16], (u16, Instant)> = HashMap::new();
     let mut roll_failure: Option<(String, Instant)> = None;
     loop {
         tick.tick().await;
@@ -6934,7 +6940,7 @@ async fn watch_loop(shared: Arc<Shared>) {
         }
         reconcile_legs(&shared);
         let _ = apply_pending_replace(&shared, false).await;
-        alm_tick(&shared, &mut sent_expired, &mut unproved).await;
+        alm_tick(&shared, &mut sent_expired).await;
         settle_ends(&shared);
         check_lost(&shared);
     }
@@ -7165,50 +7171,32 @@ struct LegCounters {
 }
 
 #[allow(clippy::too_many_lines)] // the watch tick's ALM pass, in order
-async fn alm_tick(
-    shared: &Arc<Shared>,
-    sent_expired: &mut HashMap<[u8; 16], LegCounters>,
-    unproved: &mut HashMap<[u8; 16], (u16, Instant)>,
-) {
+async fn alm_tick(shared: &Arc<Shared>, sent_expired: &mut HashMap<[u8; 16], LegCounters>) {
     let legs: Vec<(String, [u8; 16])> = Shared::lock(&shared.out_legs)
         .iter()
         .map(|(p, l)| (p.clone(), l.link_id))
         .collect();
-    // G8 — how long each leg's oldest unproved Channel message has waited.
-    let now = Instant::now();
+    // G8 — how long each leg's oldest unproved Channel message has waited,
+    // FROM ITS SEND (the send clock, 45.3 model R24: the verdict's own
+    // "oldest since" age restarted whenever an older message was proved, so
+    // under a standing queue it read near zero).
+    let clocks = uplink_backlog(shared, &legs);
     let mut stalled_legs = 0usize;
     let mut measurable = 0usize;
     let mut backlogged: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut worst_ms = 0u64;
     for (peer, link) in &legs {
-        let st = shared.transport.av_link_stats(link);
-        match st.and_then(|st| st.oldest_unacked_seq) {
-            Some(seq) => {
-                measurable += 1;
-                let (since, carried) = match unproved.get(link) {
-                    Some((s, t)) if *s == seq => (*t, true),
-                    _ => {
-                        unproved.insert(*link, (seq, now));
-                        (now, false)
-                    }
-                };
-                let age = u64::try_from(now.duration_since(since).as_millis()).unwrap_or(u64::MAX);
-                worst_ms = worst_ms.max(age);
-                if age >= alm::UPLINK_STALL_MS {
-                    stalled_legs += 1;
-                }
-                let floor = st.and_then(|st| st.min_rtt_ms).unwrap_or(0);
-                if carried && age.saturating_sub(floor) >= alm::UPLINK_BACKLOG_MS {
-                    backlogged.insert(peer.clone());
-                }
+        if let Some(LegBacklog::Outstanding { age_ms, floor_ms }) = clocks.get(link) {
+            measurable += 1;
+            worst_ms = worst_ms.max(*age_ms);
+            if *age_ms >= alm::UPLINK_STALL_MS {
+                stalled_legs += 1;
             }
-            None => {
-                unproved.remove(link);
+            if age_ms.saturating_sub(*floor_ms) >= alm::UPLINK_BACKLOG_MS {
+                backlogged.insert(peer.clone());
             }
         }
     }
-    unproved.retain(|l, _| legs.iter().any(|(_, x)| x == l));
-    uplink_backlog(shared, &legs);
     {
         let ins: Vec<[u8; 16]> = Shared::lock(&shared.in_links).keys().copied().collect();
         Shared::lock(&shared.evidence_at)
