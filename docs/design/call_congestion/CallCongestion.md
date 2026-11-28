@@ -669,6 +669,22 @@ The setup:
 
   The rate holds at the cap (307 ± 29 kbit/s at 300). Goodput is 0.91–0.96 of the cap, nothing is delivered late after the cap's first 5 s, and the rate reaches demand within 0.75 s of the lift.
 - **The dependency.** Media datagrams prove nothing, so this needs the kept child's received rate, or C estimated from the backlog's slope. The slope estimate, cutting by 0.85 at 200 ms with a ×1.1 probe after 250 ms, gets within 0.02–0.04 of the best set but lifts in up to 1.5 s.
+- **The estimators edge already has** (`compare_estimators.py`). Each runs under the best shape, with the probe capped at 1.2 × the estimate. Each cell is heard / goodput / late / time to lift:
+
+  | Estimator | 300/N4 | 250/N6 |
+  |---|---|---|
+  | leviculum `bytes_delivered` on the kept leg | 0.80 / 0.96 / 0 / 0.5 s | 0.63 / 0.91 / 0 / 0.75 s |
+  | `EgressWindow.capacity_bps` | 0.72 / 0.86 / 0 / 14 s | 0.52 / 0.75 / 2.9 % / 8.3 s |
+  | slope of the send-clock reading | 0.78 / 0.94 / 0 / 4.8 s | 0.62 / 0.89 / 0 / 4.8 s |
+
+  - `bytes_delivered` matches the ideal. It is a true delivered rate only on a timed-Channel leg; on a datagram leg edge counts accepted bytes as delivered.
+  - `capacity_bps` exists only after 3 or more refusing windows, and it is 0.75 × the p10.
+- **TLC** (`EgressBudget.tla`, Ctl):
+  - `asbuilt451`, with the 1 s forced lift:
+    - NeverLiftedUnderCap **FAILS** (684,844 states, depth 10): the budget lifts during the held cap.
+    - AgeBound **FAILS** when the budget first engages (18,477 states, depth 6): the first cut waits for 400 ms.
+    - FirstWireWait, AudioBeforeVideo, VideoBeforeBulk, BulkWaitBound, WithinRate, QueueBounded and BulkServed pass (1,662,441 states, depth 17).
+  - `best`: FirstWireWait, AudioBeforeVideo and VideoBeforeBulk pass (801,641 states). The other invariants were stopped before they finished.
 - **Onset lateness (0.1–1.9 %)** is the cap's first seconds, before any budget is in force. STALE and AGE handle it at the receivers.
 
 ## Decision table

@@ -52,7 +52,13 @@ class Params:
         self.stale = 0.8
         self.cut_from = "rate"          # "rate" (as built) | "delivered"
         self.deliv_frac = 0.9           # cut_from=delivered: R <- frac x delivered rate
-        self.ai_target = None           # None | "delivered": AI capped at delivered x 1.1
+        self.ai_target = None           # None | "delivered": AI capped at delivered x ai_cap
+        self.ai_cap = 1.1
+        self.est = "ideal"              # the delivered-rate estimator behind "delivered":
+                                        # "ideal" (bytes leaving the FIFO), "proved" (leviculum
+                                        # bytes_delivered: counted at proof time on the kept leg),
+                                        # "verdict" (EgressWindow.capacity_bps: 0.75 x p10 over
+                                        # refusal windows, >= 5 windows, >= 3 refusing), "slope"
         self.__dict__.update(kw)
 
 
@@ -76,6 +82,10 @@ def run(p, cap, n, seed=0):
     next_ctrl = 0.0
     next_watch = WATCH
     reading = None
+    proved_d = deque()           # (proof time, bits): bytes_delivered as leviculum counts it
+    windows = deque()            # 1 s windows: (delivered bits, refused?) for "verdict"
+    w_deliv = 0.0
+    w_refused = False
     hist_read = deque()          # (t, reading) over the last second, for "slope"
     stats = dict(cap_ok=0, cap_frames=0, cap_late=0, cap_drop_budget=0, cap_drop_stale=0,
                  lift_t=None, max_age_deliv=0.0, rates=[], ages=[], lift_ok=0, lift_frames=0)
@@ -134,6 +144,7 @@ def run(p, cap, n, seed=0):
                 q.popleft()
                 age = t + DT - head[0] + 0.025
                 deliv.append((t, head[3]))
+                proved_d.append((t + RETURN + 0.025, head[3]))
                 if head[2] == "m":
                     if phase == "cap":
                         if age <= p.stale:
@@ -154,6 +165,8 @@ def run(p, cap, n, seed=0):
                 outstanding.popleft()
         while deliv and deliv[0][0] < t - 1.0:
             deliv.popleft()
+        while proved_d and proved_d[0][0] < t - 1.0 - RETURN - 0.025:
+            proved_d.popleft()
         # observe, once a watch tick
         if t >= next_watch:
             next_watch += WATCH
@@ -165,14 +178,38 @@ def run(p, cap, n, seed=0):
             while hist_read and hist_read[0][0] < t - 1.0:
                 hist_read.popleft()
             delivered_bps = sum(x[1] for x in deliv)
-            if p.cut_from == "slope" or p.ai_target == "slope":
+            if p.est == "proved":
+                delivered_bps = sum(x[1] for x in proved_d if t - 1.0 <= x[0] <= t)
+            # the meter's 1 s windows, for "verdict": a window refuses when the
+            # Channel's window is full (the queue past 300 ms) or STALE dropped
+            w_deliv += 0
+            if b > 0.3:
+                w_refused = True
+            if abs((t % 1.0)) < WATCH / 2:
+                windows.append((sum(x[1] for x in deliv), w_refused))
+                w_refused = False
+                while len(windows) > 30:
+                    windows.popleft()
+            if p.est == "verdict":
+                delivered_bps = None
+                if len(windows) >= 5:
+                    ws = list(windows)
+                    for start in range(0, len(ws) - 3 + 1):
+                        run_ = ws[start:]
+                        ref = [d for d, r in run_ if r]
+                        if len(ref) >= 3 and len(ref) >= 0.05 * len(run_):
+                            ref.sort()
+                            rank = max(1, -(-len(ref) // 10))
+                            delivered_bps = 0.75 * ref[rank - 1] / 0.9   # / deliv_frac: the
+                            break                                       # verdict is the target
+            if p.cut_from == "slope" or p.ai_target == "slope" or p.est == "slope":
                 # no new signal: C ~ sent / (1 + the queue delay's growth per s)
                 g = (b - hist_read[0][1]) / max(t - hist_read[0][0], WATCH)
                 delivered_bps = used_bps / (1.0 + max(g, 0.0)) if used_bps else 0.0
             if b > p.md_above:
                 clear_since = None
                 if last_md is None or t - last_md >= min(max(b, p.md_every), p.md_max):
-                    if p.cut_from in ("delivered", "slope") and rate is not None:
+                    if p.cut_from in ("delivered", "slope") and rate is not None and delivered_bps is not None:
                         new = max(delivered_bps * p.deliv_frac, p.min_bps)
                         rate = min(rate, new) if rate is not None else new
                     else:
@@ -193,8 +230,8 @@ def run(p, cap, n, seed=0):
                         rate = rate + rate / p.fast_div
                     else:
                         rate = rate + max(rate / p.ai_div, p.ai_floor)
-                    if p.ai_target in ("delivered", "slope") and rate is not None:
-                        rate = min(rate, max(delivered_bps * 1.1, p.min_bps))
+                    if p.ai_target in ("delivered", "slope") and rate is not None and delivered_bps is not None:
+                        rate = min(rate, max(delivered_bps * p.ai_cap, p.min_bps))
             else:
                 clear_since = None
             if phase == "cap":

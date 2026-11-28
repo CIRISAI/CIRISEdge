@@ -31,12 +31,15 @@
 EXTENDS Integers
 
 CONSTANTS C, RMin, RMax, VMax, S, Floor, LMax, FastT, LiftT, WMax, KWire,
+          Ctl,          \* "r28" (as modelled in R28) | "asbuilt451" (+ the 1 s forced lift) |
+                        \* "best" (R35: cut to 0.9 x delivered at >= 200 ms; no lift; after
+                        \* 250 ms clear x1.5 a reading, capped at 1.2 x delivered)
           FloorDebit,   \* "all" (as built: every bulk take debits the floor) | "floor_only"
           DebtMax       \* the model clamps the floor's debt here (finite state)
 
-VARIABLES rate, tok, ftok, q, mdAge, clearAge, used, bwait, bage, ev
+VARIABLES rate, tok, ftok, q, mdAge, clearAge, used, bwait, bage, ev, dlv, onset
 
-vars == <<rate, tok, ftok, q, mdAge, clearAge, used, bwait, bage, ev>>
+vars == <<rate, tok, ftok, q, mdAge, clearAge, used, bwait, bage, ev, dlv, onset>>
 None == 0
 Max(a, b) == IF a > b THEN a ELSE b
 Min(a, b) == IF a < b THEN a ELSE b
@@ -44,6 +47,7 @@ FloorOf(r) == Max(r \div 10, 1)
 Backlog == q \div C                     \* ticks of wait ahead in the FIFO
 
 Init == /\ rate = None /\ tok = 0 /\ ftok = 0 /\ q = 0 /\ mdAge = 4 /\ clearAge = 0
+        /\ dlv = 0 /\ onset = TRUE
         /\ used = 0 /\ bwait = FALSE /\ bage = 0
         /\ ev = [ctl |-> 0, aud |-> FALSE, audSent |-> FALSE, vid |-> 0, vidSent |-> 0,
                  bulkMain |-> FALSE, bulkFloor |-> FALSE, qAtCtl |-> 0, sent |-> 0, r |-> 0]
@@ -53,10 +57,17 @@ Tick ==
   \E k \in 0..1, a \in BOOLEAN, v \in 0..VMax, nb \in BOOLEAN :
     LET b   == Backlog
         \* ---- observe
-        md  == b >= 2 /\ (mdAge >= Max(2, Min(b, 4)))   \* > 400 ms; spacing 500 ms..1 s
+        md  == IF Ctl = "best" THEN b >= 1 /\ mdAge >= 2       \* >= 200 ms (1 tick ~ 250 ms)
+               ELSE b >= 2 /\ (mdAge >= Max(2, Min(b, 4)))   \* > 400 ms; spacing 500 ms..1 s
         clr == q * 5 < C * 2                            \* < 100 ms
         ca  == IF clr THEN Min(clearAge + 1, Max(FastT, LiftT)) ELSE 0
-        r1  == IF md THEN Max(RMin, ((IF rate = None THEN Max(used, RMin) ELSE rate) * 7) \div 10)
+        r1  == IF Ctl = "best" THEN
+                    (IF md THEN Max(RMin, (Max(dlv, 1) * 9) \div 10)
+                     ELSE IF clr /\ rate /= None /\ ca >= 1
+                          THEN Min(RMax, Min(rate + Max(1, rate \div 2), Max(RMin, (dlv * 6) \div 5)))
+                     ELSE rate)
+               ELSE IF md THEN Max(RMin, ((IF rate = None THEN Max(used, RMin) ELSE rate) * 7) \div 10)
+               ELSE IF Ctl = "asbuilt451" /\ clr /\ rate /= None /\ ca >= 4 THEN None
                ELSE IF clr /\ rate /= None THEN
                     (IF ca >= LiftT /\ used * 10 < rate * 6 THEN None
                      ELSE IF ca >= FastT THEN Min(RMax, rate + Max(1, rate \div 8))
@@ -89,6 +100,8 @@ Tick ==
        /\ mdAge' = IF md THEN 1 ELSE Min(mdAge + 1, 4)
        /\ clearAge' = ca
        /\ used' = sent
+       /\ dlv' = Min(q + sent, C)                      \* what the uplink delivered this tick
+       /\ onset' = (onset /\ r1 = None)
        /\ bwait' = (bw /\ ~bOK)
        /\ bage' = IF bw /\ ~bOK THEN Min(bage + 1, WMax + 1) ELSE 0
        /\ ev' = [ctl |-> k, aud |-> a, audSent |-> aOK, vid |-> v, vidSent |-> vOK,
@@ -116,6 +129,11 @@ BulkServed == bwait ~> ~bwait
 WithinRate == ev.r /= None => ev.sent <= ev.r + S + 1
 \* The FIFO stays bounded (the budget keeps the queue short).
 QueueBounded == q < LMax
+\* Once a budget has been in force (past the onset), the FIFO's wait stays
+\* under the 800 ms budget: nothing handed the uplink arrives stale.
+AgeBound == ~onset => q < 3 * C + C \div 5
+\* Oscillation: once in force, the budget is never lifted under the held cap.
+NeverLiftedUnderCap == ~onset => rate /= None
 \* The floor's debt stays within one bulk send.
 FloorDebtBounded == ftok > -DebtMax
 =============================================================================

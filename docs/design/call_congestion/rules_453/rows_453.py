@@ -52,7 +52,7 @@ def register(add, B, S):
                 invs=["TypeOK", "LivesAfterRoll"])
     # ---------------------------------------------------------------- R28
     eb = dict(C=4, RMin=2, RMax=8, VMax=4, S=2, LMax=24, FastT=8, LiftT=12,
-              WMax=3, KWire=3, DebtMax=8, FloorDebit=S("all"))
+              WMax=3, KWire=3, DebtMax=8, FloorDebit=S("all"), Ctl=S("r28"))
     for deb in ("all", "floor_only"):
         add(f"R28-budget-{deb}", "EgressBudget", dict(eb, Floor=B(True), FloorDebit=S(deb)),
             invs=["TypeOK", "FirstWireWait", "AudioBeforeVideo", "VideoBeforeBulk",
@@ -148,3 +148,10 @@ def register(add, B, S):
     # ---------------------------------------------------------------- R34
     for rule in ("asbuilt", "moversFirst", "keepSpared"):
         add(f"R34-{rule}", "ShedMovers", dict(Rule=S(rule)), invs=["MoversParented"])
+    # ---------------------------------------------------------------- R35 (TLC)
+    for ctl in ("asbuilt451", "best"):
+        add(f"R35-{ctl}", "EgressBudget", dict(eb, Floor=B(True), FloorDebit=S("floor_only"),
+            Ctl=S(ctl), KWire=5),
+            invs=["TypeOK", "FirstWireWait", "AudioBeforeVideo", "VideoBeforeBulk",
+                  "BulkWaitBound", "WithinRate", "QueueBounded", "AgeBound",
+                  "NeverLiftedUnderCap"], props=["BulkServed"])
