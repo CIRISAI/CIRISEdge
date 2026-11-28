@@ -112,7 +112,8 @@ use crate::transport::realtime_av::{
     StreamId, AV_CHUNK_WIRE_OVERHEAD,
 };
 use crate::transport::realtime_av_alm::controller::wire::{
-    collides_with_control_frame, decode as decode_c3, is_control_frame, is_periodic, WireFrame,
+    collides_with_control_frame, decode as decode_c3, is_control_frame, is_periodic, is_stamp,
+    WireFrame,
 };
 use crate::transport::realtime_av_dispatcher::{
     open_hop_outer, AvDispatcherError, AvLinkReceiver as _, AvLinkSender as _, AvSubscriberLink,
@@ -1970,6 +1971,9 @@ struct Shared {
     /// 45.3 (R29) — per own stream, the highest `chunk_seq` sealed so far
     /// (held or sent): what its backlog stamp names.
     sealed_through: StdMutex<HashMap<StreamId, u64>>,
+    /// 45.3 (R29) — this node's own queue word over a window, for the most
+    /// its stamp declares.
+    own_word_window: StdMutex<alm::StaleWindow>,
 }
 
 /// This node's stream (it changes only at `Call::replace_stream`), its chunk
@@ -2737,6 +2741,7 @@ impl Call {
             test_stall_until: StdMutex::new(None),
             test_fail_c3: AtomicU64::new(0),
             sealed_through: StdMutex::new(HashMap::new()),
+            own_word_window: StdMutex::new(alm::StaleWindow::default()),
         });
         if let KeepOutcome::Refused(refused) = keep {
             shared.emit(CallEvent::KeepRefused {
@@ -4201,27 +4206,57 @@ async fn send_pieces(
     Ok(outcome.into_iter().collect())
 }
 
+/// 45.3 (R29) — the backlog from which a publisher stamps its offers. A
+/// child reads its parent late at 300 ms (`rxmove::LATE_MS`) and moves to a
+/// relay; the relay is then silent until its upstream's queue drains (it
+/// forwards nothing stale), and only the publisher's word may grant that
+/// first chunk its grace. Stamping from 800 ms left the move uncovered for
+/// the second or more the queue took to grow past the budget and the stamp
+/// to cross it (the mesh witness: children failed their new relay 2.5 s
+/// after the move, before its first stamp). The excuse itself still needs a
+/// stamp declaring more than the stale budget.
+const STAMP_FROM_MS: u64 = 300;
+
 /// 45.3 (R29 OFFER-AS-LIFE) — while this node's own uplink is past the
 /// stale budget its own stream's offers carry its signed backlog word (the
 /// chunk key of the stream's epoch signs it): the only thing that excuses
 /// its children's silence. Under the budget, none.
-fn stamp_own_backlog(shared: &Arc<Shared>, reading: Option<u64>) {
+fn stamp_own_backlog(shared: &Arc<Shared>) {
     let budget = u64::try_from(MEDIA_STALE_BUDGET.as_millis()).unwrap_or(u64::MAX);
-    let frame = reading.filter(|b| *b > budget).and_then(|backlog| {
-        let key = Shared::lock(&shared.own_key);
-        let through = Shared::lock(&shared.sealed_through)
-            .get(&key.stream)
-            .copied()
-            .unwrap_or(0);
-        key.signer
-            .stamp_backlog(
-                crate::transport::av_chunk_auth::unix_ms_now(),
-                u32::try_from(backlog).unwrap_or(u32::MAX),
-                through,
-            )
-            .ok()
-            .map(|st| crate::transport::realtime_av_alm::controller::wire::encode_stamp(&st))
-    });
+    // The chunks still in flight were queued when the backlog was higher:
+    // the word declared is the most the queue held within the last
+    // offer-as-life span plus that backlog, so a relay still dropping them as
+    // stale keeps its excuse until they have drained (and not past it).
+    let word = {
+        let a = Shared::lock(&shared.alm);
+        let now = a.now_ms();
+        let w = a.own_queue_word_ms();
+        let mut held = Shared::lock(&shared.own_word_window);
+        held.note(now, w);
+        held.max_within(
+            now,
+            crate::transport::realtime_av_alm::controller::selector::OFFER_IS_LIFE_MS
+                .saturating_add(budget),
+        )
+    };
+    let frame = Some(word)
+        .filter(|b| *b > STAMP_FROM_MS)
+        .and_then(|backlog| {
+            let key = Shared::lock(&shared.own_key);
+            let through = Shared::lock(&shared.sealed_through)
+                .get(&key.stream)
+                .copied()
+                .unwrap_or(0);
+            key.signer
+                .stamp_backlog(
+                    crate::transport::av_chunk_auth::unix_ms_now(),
+                    u32::try_from(backlog).unwrap_or(u32::MAX),
+                    through,
+                )
+                .ok()
+                .map(|st| crate::transport::realtime_av_alm::controller::wire::encode_stamp(&st))
+        });
+    tracing::debug!(target: "ciris_edge::stamp", node = %shared.own, word, stamped = frame.is_some(), "own backlog");
     Shared::lock(&shared.alm).set_own_stamp(frame);
 }
 
@@ -4283,7 +4318,7 @@ fn uplink_backlog(shared: &Arc<Shared>, legs: &[(String, [u8; 16])]) {
     let budget = shared.transport.egress_budget();
     budget.observe(reading);
     shared.transport.follow_egress_budget();
-    stamp_own_backlog(shared, reading);
+    stamp_own_backlog(shared);
     if let Some(m) = &shared.metrics {
         m.telemetry.set_uplink_backlog_ms(reading.unwrap_or(0));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -5430,7 +5465,8 @@ async fn send_alm(shared: &Arc<Shared>, out: Vec<alm::Outgoing>) {
         if !Shared::lock(&shared.alm).speaks_c3(&o.to) {
             continue;
         }
-        if is_periodic(&o.frame) {
+        // 45.3 — a stamp goes in order with the period's offers, after them.
+        if is_periodic(&o.frame) || is_stamp(&o.frame) {
             offers.entry(o.to.clone()).or_default().push(o);
             continue;
         }
@@ -5760,18 +5796,19 @@ fn on_backlog_stamp(
     frame: &[u8],
     st: &crate::transport::av_chunk_auth::BacklogStamp,
 ) {
-    if shared.auth.check_stamp(st).is_err() {
+    if let Err(e) = shared.auth.check_stamp(st) {
         shared.count(crate::observability::AV_BACKLOG_STAMP_REFUSED);
+        tracing::debug!(target: "ciris_edge::stamp", node = %shared.own, peer = %peer, error = %e, "stamp refused");
         return;
     }
     let mut a = Shared::lock(&shared.alm);
-    #[allow(clippy::cast_possible_wrap)]
-    let age = a
-        .stamp_age_ms(st.stream, st.epoch, st.sent_ms)
-        .unwrap_or_else(|| {
-            crate::transport::av_chunk_auth::unix_ms_now() as i64 - st.sent_ms as i64
-        });
-    let net = u64::try_from(age.saturating_sub(i64::from(st.backlog_ms))).unwrap_or(0);
+    // No floor yet (nothing of the stream heard): the stamp is not judged
+    // for freshness, it excuses nothing, and it owes a first chunk its
+    // backlog only (`OfferAsLife.tla` "graceraw").
+    let age = a.stamp_age_ms(st.stream, st.epoch, st.sent_ms);
+    let net =
+        age.map(|age| u64::try_from(age.saturating_sub(i64::from(st.backlog_ms))).unwrap_or(0));
+    tracing::debug!(target: "ciris_edge::stamp", node = %shared.own, peer = %peer, ?age, backlog = st.backlog_ms, ?net, "stamp heard");
     a.on_stamp(
         peer,
         st.stream,
@@ -6101,23 +6138,36 @@ async fn pump(
         // queue made it so. Dropped and counted like a per-hop stale chunk,
         // never delivered and never relayed on. The per-hop queue test above
         // stands beside it.
-        if is_stale_end_to_end(latency_ms) && !Shared::lock(&shared.alm).queue_rules_off() {
-            let mut a = Shared::lock(&shared.alm);
-            a.counts.stale_dropped += 1;
-            a.note_stale_end_to_end(stream, latency_ms.unwrap_or_default());
-            drop(a);
-            shared.count(crate::observability::AV_FRAME_STALE_DROPPED);
-            continue;
-        }
-        // Forward as an admitted media parent (ALM), and first-hand copies to
-        // pre-C3 members when this node relays (the legacy relay). The
-        // signature travels with the chunk.
         let job = ForwardJob {
             stream,
             link_stream: own_stream,
             publisher: publisher.to_string(),
             base_or_audio,
         };
+        if is_stale_end_to_end(latency_ms) && !Shared::lock(&shared.alm).queue_rules_off() {
+            let mut a = Shared::lock(&shared.alm);
+            a.counts.stale_dropped += 1;
+            // R31 — a stale chunk is the publisher's signed word that its
+            // media is late: `peer` is excused by it, and one a period goes on
+            // to this node's children as theirs (never delivered there either:
+            // it is stale by their floor too).
+            let witness = a.note_stale_end_to_end(
+                stream,
+                peer,
+                signed.chunk_seq().0,
+                latency_ms.unwrap_or_default(),
+            );
+            drop(a);
+            shared.count(crate::observability::AV_FRAME_STALE_DROPPED);
+            if witness {
+                shared.count(crate::observability::AV_STALE_WITNESS_FORWARDED);
+                forward(shared, &signed, peer, &job).await;
+            }
+            continue;
+        }
+        // Forward as an admitted media parent (ALM), and first-hand copies to
+        // pre-C3 members when this node relays (the legacy relay). The
+        // signature travels with the chunk.
         let delay = shared.test_relay_delay_ms.load(Ordering::Relaxed);
         if delay == 0 {
             forward(shared, &signed, peer, &job).await;

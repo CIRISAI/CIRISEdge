@@ -133,10 +133,19 @@ struct Cand<P> {
     /// owes them only from a stream's resume.
     excused_at_ms: Option<u64>,
     /// 45.3 (R29) — the publisher's signed backlog word this candidate last
-    /// carried, verified by the caller: `(seen at, its net age then, the
-    /// declared backlog)`, all ms. The only thing that excuses this
-    /// candidate's silence, or owes it a first-chunk grace.
-    stamp: Option<(u64, u64, u64)>,
+    /// carried, verified by the caller: `(seen at, its net age then — `None`
+    /// when this node had no latency floor to judge it by — the declared
+    /// backlog)`, all ms. The only thing that excuses this candidate's
+    /// silence, or owes it a first-chunk grace.
+    stamp: Option<(u64, Option<u64>, u64)>,
+    /// 45.3 (R31) — when this candidate last carried a stale chunk of the
+    /// stream (verified, new by seq, within the cap): the publisher's own
+    /// signed media, late. Excuses its silence for [`OFFER_IS_LIFE_MS`].
+    stale_at: Option<u64>,
+    /// 45.3 (R31) — when this candidate's current run of stale-chunk
+    /// excuses began (cleared when it delivers or the run lapses): stale
+    /// chunks alone excuse for at most [`STALE_ONLY_EXCUSE_MS`] of it.
+    stale_since: Option<u64>,
 }
 
 /// One chunk as a path delivered it.
@@ -456,6 +465,8 @@ impl<P: PeerRef> ParentSelector<P> {
             abandoned_at_ms: None,
             excused_at_ms: None,
             stamp: None,
+            stale_at: None,
+            stale_since: None,
         })
     }
 
@@ -513,11 +524,40 @@ impl<P: PeerRef> ParentSelector<P> {
     /// publisher's clock, the stream's floor offset cancelled, less the
     /// declared backlog). While it stays within [`OFFER_IS_LIFE_MS`] net and
     /// declares more than [`STALE_UPSTREAM_MS`], the candidate's silence is
-    /// excused; a new subscription's first chunk is owed its backlog. A
-    /// relay's own word (its offer's `upstream_latency_ms`) excuses nothing.
-    pub fn on_backlog_stamp(&mut self, now_ms: u64, from: &P, backlog_ms: u64, net_age_ms: u64) {
+    /// excused; a new subscription's first chunk is owed its backlog. With no
+    /// floor to judge it by (`net_age_ms` `None`: nothing of the stream
+    /// heard yet) it excuses nothing, but a first chunk is still owed its
+    /// backlog (`OfferAsLife.tla` "graceraw": a liar gains one grace of at
+    /// most `down_silence_ms`, once). A relay's own word (its offer's
+    /// `upstream_latency_ms`) excuses nothing.
+    pub fn on_backlog_stamp(
+        &mut self,
+        now_ms: u64,
+        from: &P,
+        backlog_ms: u64,
+        net_age_ms: Option<u64>,
+    ) {
         if let Some(c) = self.cands.get_mut(from) {
             c.stamp = Some((now_ms, net_age_ms, backlog_ms));
+        }
+    }
+
+    /// 45.3 (R31 `RoomStamps.tla`) — candidate `from` carried a chunk of the
+    /// stream that the caller verified as the publisher's and judged stale
+    /// end to end (new by seq, within the cap). A stale chunk is the
+    /// publisher's signed word that its media is late, so the candidate's
+    /// silence is excused for [`OFFER_IS_LIFE_MS`]: it is forwarding nothing
+    /// because nothing fresh exists. It never reaches the candidate before
+    /// the media it excuses, as a stamp in the same queue does.
+    pub fn on_stale_witness(&mut self, now_ms: u64, from: &P) {
+        if let Some(c) = self.cands.get_mut(from) {
+            let lapsed = c
+                .stale_at
+                .is_none_or(|at| now_ms.saturating_sub(at) > OFFER_IS_LIFE_MS);
+            if lapsed || c.stale_since.is_none() {
+                c.stale_since = Some(now_ms);
+            }
+            c.stale_at = Some(now_ms);
         }
     }
 
@@ -541,6 +581,8 @@ impl<P: PeerRef> ParentSelector<P> {
         let Some(c) = self.cands.get_mut(from) else {
             return;
         };
+        // R31 — a delivered chunk ends any run of stale-chunk excuses.
+        c.stale_since = None;
         if !c.link.subscribed() {
             return;
         }
@@ -1365,11 +1407,30 @@ impl<P: PeerRef> ParentSelector<P> {
             // upstream and sends nothing is failed over within the silence
             // bound (the lying relay; `OfferAsLife.tla`).
             let stamp_backlog = c.stamp.and_then(|(seen, age, backlog)| {
-                (now_ms.saturating_sub(seen).saturating_add(age) <= OFFER_IS_LIFE_MS)
-                    .then_some(backlog)
+                age.is_some_and(|age| {
+                    now_ms.saturating_sub(seen).saturating_add(age) <= OFFER_IS_LIFE_MS
+                })
+                .then_some(backlog)
             });
+            // The first chunk's grace: a fresh stamp's backlog, or, with no
+            // floor yet to judge one by, the stamp's backlog unjudged.
+            let grace_backlog = stamp_backlog.or_else(|| {
+                c.stamp
+                    .and_then(|(_, age, backlog)| age.is_none().then_some(backlog))
+            });
+            // R31 (CC) — stale chunks alone excuse only as long as an honest
+            // publisher's first stamp takes to arrive: a relay that holds
+            // fresh chunks to make them stale cannot make the stamp, so past
+            // that only a stamp declaring the backlog excuses.
+            let stamped = stamp_backlog.is_some_and(|b| b > STALE_UPSTREAM_MS);
+            let stale_witness = c
+                .stale_at
+                .is_some_and(|at| now_ms.saturating_sub(at) <= OFFER_IS_LIFE_MS)
+                && (stamped
+                    || c.stale_since
+                        .is_some_and(|t| now_ms.saturating_sub(t) <= STALE_ONLY_EXCUSE_MS));
             let excused = c.offer.as_ref().is_some_and(|o| o.forwarding)
-                && stamp_backlog.is_some_and(|b| b > STALE_UPSTREAM_MS)
+                && (stamped || stale_witness)
                 && now_ms.saturating_sub(c.offer_at_ms) <= OFFER_IS_LIFE_MS;
             if excused && c.link.subscribed() {
                 c.excused_at_ms = Some(now_ms);
@@ -1411,7 +1472,7 @@ impl<P: PeerRef> ParentSelector<P> {
                 // R29 — the grace is the publisher's signed backlog, never a
                 // relay's advertised latency (a liar kept 5 s past the bound).
                 let grace = if first_owed {
-                    stamp_backlog.unwrap_or(0).min(down_silence_ms)
+                    grace_backlog.unwrap_or(0).min(down_silence_ms)
                 } else {
                     0
                 };
@@ -1857,6 +1918,12 @@ pub const OFFER_IS_LIFE_MS: u64 = 2_500;
 /// 45.3 — an upstream this late (ms) has nothing a receiver keeps: the
 /// receivers' media budget (`av_call::MEDIA_STALE_BUDGET`).
 pub const STALE_UPSTREAM_MS: u64 = 800;
+/// 45.3 (R31, CC) — the longest stale chunks alone excuse a parent's
+/// silence: an honest publisher's first stamp crosses its own queue in about
+/// 3.75 s (the composed model's trace), so with margin 5 s; past it, only a
+/// stamp declaring the backlog excuses (a relay holding fresh chunks to make
+/// them stale cannot make one).
+pub const STALE_ONLY_EXCUSE_MS: u64 = 5_000;
 
 #[cfg(test)]
 mod tests {
@@ -2337,7 +2404,7 @@ mod tests {
             t += 250;
             if t % 1_000 == 0 {
                 s.on_offer(t, late(&cfg), 20.0, &mut log);
-                s.on_backlog_stamp(t, &2, 3_000, 0);
+                s.on_backlog_stamp(t, &2, 3_000, Some(0));
             }
             let _ = s.tick(t, &mut rng, &mut log);
             assert_eq!(s.state_of(&2), Some(PeerState::Available), "at {t}");
@@ -2381,7 +2448,7 @@ mod tests {
         while e.primary().is_none() && et < 10_000 {
             if et % 1_000 == 0 {
                 e.on_offer(et, late(&cfg), 20.0, &mut log);
-                e.on_backlog_stamp(et, &2, 3_000, 0);
+                e.on_backlog_stamp(et, &2, 3_000, Some(0));
             }
             for a in e.tick(et, &mut rng, &mut log) {
                 if let SelectorAction::Subscribe { parent, role } = a {
@@ -2397,7 +2464,7 @@ mod tests {
             et += 250;
             if et % 1_000 == 0 {
                 e.on_offer(et, late(&cfg), 20.0, &mut log);
-                e.on_backlog_stamp(et, &2, 3_000, 0);
+                e.on_backlog_stamp(et, &2, 3_000, Some(0));
             }
             let _ = e.tick(et, &mut rng, &mut log);
         }

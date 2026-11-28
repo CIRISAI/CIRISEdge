@@ -143,12 +143,20 @@ pub fn is_control_frame(frame: &[u8]) -> bool {
     frame.len() >= HEADER_LEN && frame[..4] == CONTROL_MAGIC && frame[4] == CONTROL_VERSION
 }
 
-/// Whether `frame` is one a periodic resend replaces (an `OFFER`, or a
-/// `STAMP`: the next one supersedes it): every other kind changes state on
-/// one side only and must arrive.
+/// Whether `frame` is one a periodic resend replaces (an `OFFER`): every
+/// other kind changes state on one side only and must arrive.
 #[must_use]
 pub fn is_periodic(frame: &[u8]) -> bool {
-    frame.len() > 5 && (frame[5] == KIND_OFFER || frame[5] == KIND_STAMP)
+    frame.len() > 5 && frame[5] == KIND_OFFER
+}
+
+/// 45.3 — whether `frame` is a `STAMP`: sent with a period's offers, the
+/// next one superseding it, but never standing in for an offer (an offer is
+/// each leg's liveness and the drain's outstanding message; a stamp is
+/// neither).
+#[must_use]
+pub fn is_stamp(frame: &[u8]) -> bool {
+    frame.len() > 5 && frame[5] == KIND_STAMP
 }
 
 /// A decoded C3 frame.
@@ -756,8 +764,8 @@ mod tests {
     }
 
     /// 45.3 R29 — a STAMP frame carries the stamp's bytes unaltered (a relay
-    /// forwards it byte for byte) and is periodic (the next supersedes it);
-    /// a truncated one is malformed.
+    /// forwards it byte for byte); it is not an offer (it never stands in for
+    /// a leg's liveness offer); a truncated one is malformed.
     #[test]
     fn a_stamp_frame_round_trips_byte_for_byte() {
         let key = crate::transport::av_chunk_auth::ChunkSigner::generate(
@@ -767,7 +775,7 @@ mod tests {
         .unwrap();
         let st = key.stamp_backlog(42, 1_200, 7).unwrap();
         let f = encode_stamp(&st);
-        assert!(is_control_frame(&f) && is_periodic(&f));
+        assert!(is_control_frame(&f) && is_stamp(&f) && !is_periodic(&f));
         assert_eq!(decode(&f, "peer-a"), Ok(WireFrame::Stamp(st.clone())));
         assert_eq!(&f[HEADER_LEN..], st.to_bytes().as_slice());
         assert_eq!(

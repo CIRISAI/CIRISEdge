@@ -50,6 +50,11 @@ use crate::transport::realtime_av_alm::controller::{
 };
 
 /// How often a forwarder offers each stream it can serve.
+/// 45.3 (R31) — the latest a stale chunk may be (ms above the stream's
+/// floor) and still excuse its carrier's silence: past it, a relay could be
+/// living on a stock of old chunks long after the publisher recovered.
+pub(super) const STALE_WITNESS_CAP_MS: u64 = 6_000;
+
 pub(super) const OFFER_EVERY_MS: u64 = 1_000;
 /// The publisher's starting probe allowance, in streams (G8 slow start): an
 /// unmeasured uplink takes two copies first (a three-person room is the full
@@ -298,6 +303,12 @@ pub(super) struct AlmState {
     /// verified, with when: forwarded byte for byte with its offers of that
     /// stream while within offer-as-life's life.
     relayed_stamps: BTreeMap<StreamId, (u64, Vec<u8>)>,
+    /// 45.3 (R31) — per received stream, the highest seq of a stale chunk
+    /// taken as an excuse: each is usable once.
+    witness_seq: BTreeMap<StreamId, u64>,
+    /// 45.3 (R31) — per received stream, when a stale chunk was last
+    /// forwarded on as this node's children's witness.
+    witness_sent_at: BTreeMap<StreamId, u64>,
     /// Row ProbeAfterDrain — out legs that cannot read as drained now: their
     /// queue gauge is unmeasured (no `min_rtt` yet, or right after a path
     /// move) or a Channel message is still outstanding on them.
@@ -597,6 +608,8 @@ impl AlmState {
             stale_seen: BTreeMap::new(),
             own_stamp: None,
             relayed_stamps: BTreeMap::new(),
+            witness_seq: BTreeMap::new(),
+            witness_sent_at: BTreeMap::new(),
             leg_busy: BTreeSet::new(),
             members: members.to_vec(),
             tier: ServiceTier::FullOps,
@@ -1042,7 +1055,7 @@ impl AlmState {
         stream: StreamId,
         frame: Vec<u8>,
         backlog_ms: u64,
-        net_age_ms: u64,
+        net_age_ms: Option<u64>,
     ) {
         let now = self.now_ms();
         if let Some(sel) = self.sels.get_mut(&stream) {
@@ -1053,10 +1066,15 @@ impl AlmState {
 
     /// 45.3 (R29) — the latency floor's view of a stamp `sent_ms` by the
     /// publisher of `stream` at `epoch`: how far above the stream's floor it
-    /// is now (the publisher's clock offset cancelled), `None` with no
-    /// confirmed floor yet.
+    /// is now (the publisher's clock offset cancelled): the epoch's AGE
+    /// floor, else the stream's RM1 floor, `None` with neither confirmed.
     pub(super) fn stamp_age_ms(&self, stream: StreamId, epoch: u64, sent_ms: u64) -> Option<i64> {
-        self.latency_now(stream, epoch, sent_ms)
+        self.latency_now(stream, epoch, sent_ms).or_else(|| {
+            let floor = self.min_offset.get(&stream)?.confirmed()?;
+            #[allow(clippy::cast_possible_wrap)]
+            let offset = crate::transport::av_chunk_auth::unix_ms_now() as i64 - sent_ms as i64;
+            Some(offset.saturating_sub(floor))
+        })
     }
 
     /// The decision log's chained hash (hex).
@@ -1636,6 +1654,14 @@ impl AlmState {
             .entry((stream, from.to_owned()))
             .or_default()
             .push(now, latency);
+        // R31 (CC) — a stale chunk is not an arrival: it delivers nothing,
+        // so it never resets its carrier's silence (a relay that held fresh
+        // chunks to make them stale would otherwise never be silent). It is
+        // the publisher's word that its media is late, which excuses the
+        // silence only by the rule's own bound (`note_stale_end_to_end`).
+        if super::is_stale_end_to_end(Some(age_ms)) && !self.queue_rules_off() {
+            return Some(age_ms);
+        }
         let Some(sel) = self.sels.get_mut(&stream) else {
             return Some(age_ms);
         };
@@ -1774,11 +1800,40 @@ impl AlmState {
 
     /// 45.3 row AGE — a chunk of `stream` was dropped here as stale end to
     /// end, `latency_ms` above its floor.
-    pub(super) fn note_stale_end_to_end(&mut self, stream: StreamId, latency_ms: i64) {
+    ///
+    /// R31 (`RoomStamps.tla`) — the dropped chunk is the publisher's signed
+    /// word that its media is late (it verified under the stream's chunk
+    /// key): `from` is excused by it, if it is new by `seq` and not past
+    /// [`STALE_WITNESS_CAP_MS`] late. Returns whether to forward it on to
+    /// this node's children as theirs: one a stream per offer period.
+    pub(super) fn note_stale_end_to_end(
+        &mut self,
+        stream: StreamId,
+        from: &str,
+        seq: u64,
+        latency_ms: i64,
+    ) -> bool {
         let now = self.now_ms();
         let l = u64::try_from(latency_ms).unwrap_or(0);
         self.stale_seen.entry(stream).or_default().note(now, l);
+        let fresh_seq = self.witness_seq.get(&stream).is_none_or(|last| seq > *last);
+        let usable = fresh_seq && l <= STALE_WITNESS_CAP_MS;
+        if usable {
+            self.witness_seq.insert(stream, seq);
+            if let Some(sel) = self.sels.get_mut(&stream) {
+                sel.on_stale_witness(now, &from.to_owned());
+            }
+        }
         self.sync_upstream(stream);
+        let due = self
+            .witness_sent_at
+            .get(&stream)
+            .is_none_or(|at| now.saturating_sub(*at) >= OFFER_EVERY_MS);
+        if usable && due {
+            self.witness_sent_at.insert(stream, now);
+            return true;
+        }
+        false
     }
 
     fn sync_upstream(&mut self, stream: StreamId) {
@@ -2142,6 +2197,8 @@ impl AlmState {
         self.late_noted.remove(&old);
         self.stale_seen.remove(&old);
         self.relayed_stamps.remove(&old);
+        self.witness_seq.remove(&old);
+        self.witness_sent_at.remove(&old);
         self.last_primary.remove(&old);
         self.told_publisher.remove(&old);
         self.draining_parent.remove(&old);
@@ -2591,8 +2648,12 @@ impl AlmState {
     /// latency is its own uplink queue (what a child admitted now waits for
     /// its first chunk; the child's selector owes a new subscription that
     /// much before calling it silent), its headroom in nominal units.
-    fn own_offer_frame(&self) -> Vec<u8> {
-        let mut own_offer = self.own.offer();
+    /// 45.3 — this node's own uplink queue as its own offer states it: the
+    /// most queued of its legs' gauges, or the send clock's backlog,
+    /// whichever is later (ms). While draining, the legs carry little and
+    /// the send clock can read zero; the legs' queue gauges still read the
+    /// FIFO. This is also the backlog its signed stamp declares (R29).
+    pub(super) fn own_queue_word_ms(&self) -> u64 {
         let queued = self
             .leg_queue_ms
             .values()
@@ -2600,18 +2661,17 @@ impl AlmState {
             .fold(0.0_f64, f64::max)
             .clamp(0.0, f64::from(u32::MAX));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            own_offer.upstream_latency_ms =
-                own_offer.upstream_latency_ms.max(queued.round() as u32);
-        }
-        // 45.3 — the uplink's backlog (the send clock) is the queue too: a
-        // publisher past the stale budget sends no media (STALE), and its
-        // offer saying so is what keeps its children from reading that
-        // silence as death (the selector's offer-as-life rule).
-        let backlog = self
-            .uplink_backlog_ms()
-            .map_or(0, |b| u32::try_from(b).unwrap_or(u32::MAX));
-        own_offer.upstream_latency_ms = own_offer.upstream_latency_ms.max(backlog);
+        let queued = queued.round() as u64;
+        queued.max(self.uplink_backlog_ms().unwrap_or(0))
+    }
+
+    fn own_offer_frame(&self) -> Vec<u8> {
+        let mut own_offer = self.own.offer();
+        // 45.3 — the uplink's queue (its legs' gauges, the send clock) is
+        // the upstream latency a child admitted now waits for: a publisher
+        // past the stale budget sends no media (STALE).
+        let word = u32::try_from(self.own_queue_word_ms()).unwrap_or(u32::MAX);
+        own_offer.upstream_latency_ms = own_offer.upstream_latency_ms.max(word);
         own_offer.headroom_bps = self.nominal(own_offer.headroom_bps, &self.own_rate);
         own_offer.forwarder_headroom_bps =
             self.nominal(own_offer.forwarder_headroom_bps, &self.own_rate);
@@ -2847,11 +2907,11 @@ fn stream_label(s: StreamId) -> String {
 /// fall front to back, because a drop at least as late as those behind it
 /// replaces them (they can never be the maximum again while it is held).
 #[derive(Debug, Default)]
-struct StaleWindow(VecDeque<(u64, u64)>);
+pub(super) struct StaleWindow(VecDeque<(u64, u64)>);
 
 impl StaleWindow {
     /// A drop at `now`, `latency_ms` above the stream's floor.
-    fn note(&mut self, now: u64, latency_ms: u64) {
+    pub(super) fn note(&mut self, now: u64, latency_ms: u64) {
         while self.0.back().is_some_and(|&(_, l)| l <= latency_ms) {
             self.0.pop_back();
         }
@@ -2859,7 +2919,7 @@ impl StaleWindow {
     }
 
     /// The most late drop no older than `window_ms` at `now`; 0 for none.
-    fn max_within(&mut self, now: u64, window_ms: u64) -> u64 {
+    pub(super) fn max_within(&mut self, now: u64, window_ms: u64) -> u64 {
         while self
             .0
             .front()
@@ -4585,7 +4645,13 @@ mod tests {
                     }
                     WireFrame::Stamp(st) => {
                         let b = u64::from(st.backlog_ms);
-                        self.nodes[to].on_stamp(NAMES[from], st.stream, o.frame.clone(), b, 0);
+                        self.nodes[to].on_stamp(
+                            NAMES[from],
+                            st.stream,
+                            o.frame.clone(),
+                            b,
+                            Some(0),
+                        );
                     }
                 }
             }
@@ -5598,7 +5664,13 @@ mod tests {
                         }
                         WireFrame::Stamp(st) => {
                             let b = u64::from(st.backlog_ms);
-                            self.nodes[to].on_stamp(NAMES[from], st.stream, o.frame.clone(), b, 0);
+                            self.nodes[to].on_stamp(
+                                NAMES[from],
+                                st.stream,
+                                o.frame.clone(),
+                                b,
+                                Some(0),
+                            );
                         }
                     }
                 }
