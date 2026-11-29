@@ -205,8 +205,19 @@ The model's arithmetic (S5) and the Constitution's reading (2026-11-29) settle i
   relay verifies every chunk.
 - **At 20 ms nothing fits.** With P1 to P3, overhead before authentication is 75 B and A4
   allowed 160 B; redundancy that meets A3 leaves 5 to 25 B for a 64 B signature.
-- **At 40 ms it fits:** P1 to P3, the per-chunk signature, a 16 kbit/s payload and a half-rate
-  redundant copy, about 264 B per 40 ms, 52.8 kbit/s, delivery 0.9975 at 5 % loss.
+- **At 40 ms it fits, more narrowly than first stated.** The first figure (264 B, 16 kbit/s
+  voice, 52.8 kbit/s) was the whole packet and assumed P1's 7 B header. Under the 52 B header
+  the Constitution fixes, that shape is 260 B of plaintext and does not fit the 244 B budget.
+  What fits (model S5.5, arithmetic): **12 kbit/s voice with a half-rate copy inside the
+  chunk, 230 B of plaintext, 55.8 kbit/s with P2 and P3, delivery 0.9975 at 5 % independent
+  loss.** Without P2 and P3 it is 69.6 kbit/s, so A4 at 40 ms needs them. A redundant copy
+  sent as its own chunk pays the header and trailer again and meets A4 nowhere. Under bursty
+  loss (mean burst 3) one copy gives 0.967; only deep redundancy (DRED, 16 kbit/s, exactly
+  244 B, an assumed 24 B per chunk) reaches 0.98. At 20 ms A4 fails in every shape; at 30 ms
+  it misses by about 4 kbit/s; at 60 ms there is no room for redundancy.
+- **P1 is not open as written.** It replaced the 52 B header with a short handle. The
+  Constitution reads the header as fixed. Whether a handle bound by a row may stand for it is
+  a question put to the Constitution; until it answers, the header is 52 B.
 - **The Constitution:** frame duration is the transport's choice. 5.3.3 fixes the header, one
   chunk per link payload, the 72 B trailer on every chunk and the plaintext budget (the
   link's channel limit less 156 B: 244 B at an MTU of 500). It fixes no media time per chunk,
@@ -218,8 +229,9 @@ The model's arithmetic (S5) and the Constitution's reading (2026-11-29) settle i
   from it (CC 5.3.3.7). And the frame's plaintext stays within 244 B at the base MTU: the
   264 B figure is to be confirmed as the whole packet, not the plaintext.
 
-Still open: the audio staleness bound (400 ms in A1 to A3) is one of the rulings owed, and the
-conversational figure of 150 ms argues for a tighter one; 40 ms framing costs 20 ms of it.
+Still open: the audio staleness bound (400 ms in A1 to A3) is one of the rulings owed. At 40 ms
+with one copy the one-way delay is about 130 ms over one hop and 180 ms over two, so a bound
+near the conversational 150 ms would favour 20 to 30 ms framing and move the cost to A4.
 
 ## 5. The tree
 
