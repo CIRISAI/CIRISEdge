@@ -164,22 +164,24 @@ others, park it, or drop it.
 ## 4. The asks
 
 Each is stated as: what edge needs, the answer it maps to, and who consumes it. "Cut" is where
-edge needs it: 46.0 (removals and fixes), 46.1 (the collapses), or later.
+edge takes it. **46 is a long-term support line on persist v61.4.x (steward, 2026-11-29): the
+shift to persist v62 and the kernel is 47.** So nothing in 46.x depends on an ask; where a 46
+fix touches the same ground, it is done inside edge and marked for replacement in 47.
 
 | # | Ask | Kernel answer | In 0.5.0 by its documents | Cut |
 |---|---|---|---|---|
-| **K1** | `route(row, party)` and `audience(row)` as crate functions, with the six outcomes, and settle whether node routing is the kernel's or persist's | `audience`, `missing`, placement | Placement and audience: yes. `route`: not stated | 46.1 |
-| **K2** | Answers that carry a version and what they read, reachable by edge through persist, so the hot path holds a table per scope and swaps it whole | the held view | The held view exists. The table for edge is an ask of persist | 46.0 for attribution, 46.1 for the rest |
-| **K3** | Attribution for the receive path: for a link's peer key and a flow handle, is this sender bound to this stream, in memory | `stands`, the key view | Mechanism yes; the binding view is an ask | 46.0 |
-| **K4** | The consent peer set as the one source of "what moves to this peer", and relay consent (a carrier that has said yes) as standing | `consent::peer_set`, `may_send`, `replication_set`; `stands` | Peer set: yes. Relay consent as a seat: an ask | 46.1 |
-| **K5** | Custody: which always-on node holds for a member, and who may deposit and fetch | `Relay{custody}`; `stands` over the replication grant | Not stated | later (member mailbox) |
-| **K6** | A stream's chunk key and its epochs: valid now, and "current plus previous" | `key_end`, the key view | Key view: yes. The key plane and private-room bindings: not covered | 46.1 |
-| **K7** | A call as rows: open, ended, who has left, the `alert` field | `state`, `window` | Windows from the policy table: yes. Call rows: an ask | 46.1 |
-| **K8** | What the node must emit and when it is due: custody acknowledgements, receipts, a seated node's announce | `owed`; the effect list | Present by name; not read | 46.1 |
-| **K9** | Tables for what binds both ends: the first-class and bulk family lists as a placement cell, and each shared bound (the media stale bound, the stamp excuse, the liveness thresholds) as a constant | table cells, `constants.tsv` | Table reading: yes. Edge's lists and bounds are not in the tables | 46.0 for the class lists |
-| **K10** | Observation rows as testimony: deny-only weight, counted only across several distinct owners, a cap per reporter | `tally` over registered families | Families registered; the rule is an ask | later |
-| **K11** | Refusals by name: the missing row and who could sign it, in the same reason and token form as admission | `may`, `missing` | Yes | 46.0 |
-| **K12** | The relay read for the anonymous route: neighbours by hash, one per owner, age from the witnessed head, the period | a fold, `window` | No; waits on Constitution text | later |
+| **K1** | `route(row, party)` and `audience(row)` as crate functions, with the six outcomes, and settle whether node routing is the kernel's or persist's | `audience`, `missing`, placement | Placement and audience: yes. `route`: not stated | 47 |
+| **K2** | Answers that carry a version and what they read, reachable by edge through persist, so the hot path holds a table per scope and swaps it whole | the held view | The held view exists. The table for edge is an ask of persist | 47 (46.0 holds its own table, section 7) |
+| **K3** | Attribution for the receive path: for a link's peer key and a flow handle, is this sender bound to this stream, in memory | `stands`, the key view | Mechanism yes; the binding view is an ask | 47 (46.0 reads the rows itself, off the loop) |
+| **K4** | The consent peer set as the one source of "what moves to this peer", and relay consent (a carrier that has said yes) as standing | `consent::peer_set`, `may_send`, `replication_set`; `stands` | Peer set: yes. Relay consent as a seat: an ask | 47 |
+| **K5** | Custody: which always-on node holds for a member, and who may deposit and fetch | `Relay{custody}`; `stands` over the replication grant | Not stated | after 47 (member mailbox) |
+| **K6** | A stream's chunk key and its epochs: valid now, and "current plus previous" | `key_end`, the key view | Key view: yes. The key plane and private-room bindings: not covered | 47 |
+| **K7** | A call as rows: open, ended, who has left, the `alert` field | `state`, `window` | Windows from the policy table: yes. Call rows: an ask | 47 |
+| **K8** | What the node must emit and when it is due: custody acknowledgements, receipts, a seated node's announce | `owed`; the effect list | Present by name; not read | 47 |
+| **K9** | Tables for what binds both ends: the first-class and bulk family lists as a placement cell, and each shared bound (the media stale bound, the stamp excuse, the liveness thresholds) as a constant | table cells, `constants.tsv` | Table reading: yes. Edge's lists and bounds are not in the tables | 47 (46.0 keeps the lists as edge constants) |
+| **K10** | Observation rows as testimony: deny-only weight, counted only across several distinct owners, a cap per reporter | `tally` over registered families | Families registered; the rule is an ask | after 47 |
+| **K11** | Refusals by name: the missing row and who could sign it, in the same reason and token form as admission | `may`, `missing` | Yes | 47 (46.0 names its refusals as today) |
+| **K12** | The relay read for the anonymous route: neighbours by hash, one per owner, age from the witnessed head, the period | a fold, `window` | No; waits on Constitution text | after 47 |
 
 **Not asked, because it is not the kernel's:** the path estimate, the pacer, loss recovery,
 fragmenting, the receive queue, seals and per-link counters, link and peer liveness, the dial
@@ -261,14 +263,14 @@ schedules.
 
 ## 7. Order
 
-1. Edge delivers the census (section 6). No box needed.
+1. Edge delivers the census (section 6). Done.
 2. The kernel and persist settle K1's open line and say which asks fit the release after 0.5.0.
-3. 46.0 uses only what 0.5.0 and persist's current release give: K3 by the interface persist
-   can offer now, K9's class lists as edge constants marked for the table, K11.
-4. 46.1 takes the collapses: `route` in place of edge's selectors, the outbound queue derived,
-   one lapse-and-quota table.
+3. **46.x (long-term support, persist v61.4.x) takes nothing from this document.** Its fixes
+   are edge's own: the receive path holds its attribution verdicts itself and reads the route
+   rows off the loop; the class lists stay edge constants; refusals keep their present names.
+   46.1 collapses only what is inside edge (the estimate, the pacer, the shared parts).
+4. **47 is the adopt:** persist v62 on the kernel, the current signed-row form, `may_receive`
+   and `audience_nodes` with kernel calls behind them, then `route` in place of edge's
+   selectors as the kernel provides it, the outbound queue derived, one lapse-and-quota table.
 5. The member mailbox, observation testimony and the anonymous route follow their own
-   dependencies (`TRANSPORT_PRIMITIVES.md` section 7).
-
-Edge reaches the kernel through persist. Most of this lands when persist's kernel adoption
-does, not when the kernel tags.
+   dependencies (`TRANSPORT_PRIMITIVES.md` section 7), after 47.
