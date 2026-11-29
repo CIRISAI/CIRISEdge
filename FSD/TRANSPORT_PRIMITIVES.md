@@ -326,8 +326,14 @@ One pure function per primitive, with the kernel's discipline: no I/O, no clock 
 cryptography, no allocation it does not bound.
 
 ```
-step(state, event) -> (state', commands)
+handle_<input>(now, input)        an event in
+poll_transmit(buf) -> Option<..>   a unit out, into the caller's buffer
+poll_output() -> Option<Command>   any other command out
+poll_timeout() -> Option<Instant>  when to call back
+handle_timeout(now)                the timer fired
 ```
+
+In the specs this is `Step(state, event)` giving the new state and the outputs.
 
 Edge and leviculum are the shell: they turn the wire, the store and the kernel into events, and
 carry out the commands. `BudgetCore` in `egress_budget.rs` already has this shape. The receive
@@ -488,6 +494,42 @@ JSON envelope; the envelope's replacement is designed against `ceg-row/2` and la
 persist and verify adoption; and the transport rules already on the Constitution's worklist
 (D-02 the stamp, D-03 removal stops a publisher's chunks, D-04 public viewers, D-05 the link
 path) are written with the wire shapes this plan fixes.
+
+### 9.5 What the prior art changes (2026-11-29)
+
+From `docs/research/TRANSPORT_CORE_PRIOR_ART_2026-11-29.md`. Its sources were read as
+abstracts, documentation and summaries, not full texts; each claim is tagged there, and what
+could not be verified is listed at its end. Treated as direction, to be confirmed as each is
+adopted.
+
+1. **Use the interface the field settled on, not a new one.** Sans-I/O QUIC, WebRTC and TCP/IP
+   cores converged on four calls: `handle_*(now, input)`, `poll_transmit(buf)` into a buffer
+   the caller owns, `poll_timeout() -> Option<Instant>`, and `handle_timeout(now)`. Section 8.2's
+   `step` is written in that form. Two rules come with it: after every input the shell drains
+   the outputs until the core answers with a timeout; and randomness is seeded from the event
+   log, or a replay diverges.
+2. **Trace validation works when the spec has one action per logged event** and all
+   nondeterminism sits in the environment. That is the shape of section 8.3. Added: every
+   invariant is paired with a reachability property ("this state is sometimes reached"), so an
+   invariant cannot hold because nothing happened; and the kernel's inputs are logged, so the
+   spec recomputes a verdict and never reads the answer from the log.
+3. **The lineage of section 9 is application-level framing, not fused layers.** Fusing layers
+   into one loop was tried and bought little. What worked is parsing once into metadata that
+   later stages trust by type. The stages stay separate; the result is shared.
+4. **One controller and one scheduler per path, the deadline checked once, at dequeue.** Any
+   other limiter becomes an input to that scheduler, not a second queue. Declaring needs per
+   message has standards precedent (the IETF's transport services architecture).
+5. **Kernel answers reach the hot path as tables, not as a cache filled on demand.** A table
+   per scope, built ahead and swapped whole, with a version on every verdict. A cache filled
+   by lookups can be churned by whoever chooses the lookups. A revocation must be able to stop
+   what is already in flight, which is `StandingChanged` reaching every stage that holds a
+   bound unit.
+6. **A handle on the wire names an immutable signed record, and is retired explicitly.**
+   Compression contexts that both ends infer drift apart; a handle bound by a row does not.
+7. **Deny-only testimony is necessary and not sufficient.** A report that can only lower still
+   lets a false report exclude an honest peer. Added to `Feedback` and `Tree`: a denial counts
+   only across several distinct owners, each reporter is capped, and the environment includes
+   a reporter that files false denials.
 
 ## 10. Risks named now
 
