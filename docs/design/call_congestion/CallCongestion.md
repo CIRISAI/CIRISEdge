@@ -738,6 +738,260 @@ The proposed capped bar is 0.59 / 0.50 / 0.47 / 0.38, and lifted ≥ 0.99.
 
 TLC on `EgressBudget.tla` with `Ctl = "pick"`, at grace priority low: FirstWireWait, AudioBeforeVideo, VideoBeforeBulk, BulkWaitBound, WithinRate, QueueBounded, AgeBound, NeverLiftedUnderCap and BulkServed all pass (1,163,241 states, 29,081 distinct, depth 21–22).
 
+## Prior art (2026-11-29)
+
+Web research for `FSD/CALLS_SOTA.md` and `FSD/TRANSPORT_PRIMITIVES.md`. Every query was generic.
+
+Tags:
+- **[P]**: read in the primary source (paper, RFC, official docs or code).
+- **[Pa]**: primary abstract or excerpt only.
+- **[S]**: secondhand (survey, forum, press).
+- **[M]**: background knowledge, not rechecked.
+- **[calc]**: our own arithmetic.
+
+Verdicts are for this design. Each item gives the source, the mechanism and published numbers, then the verdict.
+
+### 1. Peer-relayed group delivery (P-TREE)
+
+- **End System Multicast, live deployment** (Chu et al., USENIX ATC 2004) [P]
+  - Single-source tree, bandwidth first and delay second; a joining node probes about 30 members.
+  - Capacity was self-reported, and only about half were truthful.
+  - Groups of 10–280. Spare-capacity index about 4 at a conference, falling to about 1 once NAT is counted (76 % of hosts were behind NAT).
+  - A leaving parent keeps forwarding for 5 s.
+  - **ADAPT:** measure capacity rather than trusting a report, count NAT reachability as capacity, and keep the parent forwarding through a hand-off.
+- **SplitStream** (Castro et al., SOSP 2003) [P]
+  - The stream is split into k stripes, each with its own tree. A node is interior in only one stripe tree.
+  - At 40,000 nodes and k = 16: average link stress 20.5, against 16 for IP multicast.
+  - After 25 % of nodes failed, everyone had all 16 stripes within 60 s.
+  - The same forest carries erasure-coded files.
+  - **ADAPT:** striping fixes a single tree's load concentration and single point of failure.
+- **Narada** [Pa], **Scribe** [P], **NICE** [Pa]: **AVOID.** They pay O(N²) mesh cost, ignore capacity, or pick forwarders by position.
+- **Overcast** (OSDI 2000) [Pa]: a joiner descends the tree while bandwidth to the root holds. **ADAPT** the join-by-measurement rule.
+- **Bullet** (SOSP 2003) [Pa]: a tree plus a mesh, with up to 2× a tree's bandwidth. **ADAPT for blobs:** push along the tree, pull to repair.
+- **Liu, Zhang-Shen, Jiang, Rexford, Chiang** (SIGMETRICS 2008) [P]
+  - The maximum rate is min(S, (S + ΣU)/N).
+  - The minimum source load is max(r, N·r − ΣU), achieved by depth-2 trees.
+  - With bounded fan-out, depth trades against source load.
+  - **ADOPT as the feasibility test:** a publisher sends one copy if and only if the relays' summed spare uplink is at least (N−1)·r. With every member publishing, that budget is shared across all the trees.
+- **Mutualcast** (MSR 2004) [Pa] and **Celerity** (JSAC 2013) [P]
+  - Each source packs several delay-bounded 2-hop trees, with per-link congestion control.
+  - Celerity: about 2× Simulcast on a 4-node testbed, a 200 ms bound met, about 50 s to 95 % of optimum.
+  - After a link failure Celerity lost half its rate, because its 2-hop limit forbade the 3-hop path it needed.
+  - **ADOPT** per-link rate control and joint tree packing. Celerity's failure supports depth 3.
+- **Shi & Turner** (INFOCOM 2002) [Pa]: degree-bounded minimum-diameter trees are NP-hard. **ADOPT** the heuristic that keeps spare degree free; it suits a warm-standby slot.
+- **CoolStreaming** [Pa], **PPLive** [Pa], **mTreebone** [Pa]
+  - CoolStreaming's pure pull was replaced by parent push, because pulling every block cost too much delay.
+  - Mesh quality rests on a few stable nodes, so mTreebone builds a push tree over the stable ones.
+  - **AVOID pure pull for live media. ADOPT** stability, alongside capacity, as a relay criterion.
+- **Group A/V without a server, in practice**
+  - WebRTC full mesh: about 4–6 [S].
+  - Element Call full mesh: "about eight, the absolute maximum" before it moved to a server [P].
+  - Jami: a host mixes the streams, up to 25 recommended [P].
+  - Briar, Berty, Quiet: no group calls [S/M].
+  - Session: one-to-one only [Pa].
+  - Keet: topology unpublished [S].
+  - **No published serverless peer-relayed group A/V exceeds about 8–25 members.** The 50 and 1000 targets have no precedent.
+- **Recovery after failure** (published systems): 5–30 s to detect, then a rejoin through a pool of spare capacity. **None keeps a pre-arranged warm standby.**
+
+### 2. Real-time congestion control (P-EST, P-FEED)
+
+- **GCC** (draft-ietf-rmcat-gcc) [P]
+  - The delay change between 5 ms bursts goes through a Kalman filter, with an adaptive threshold (12.5 ms, clamped 6–600 ms).
+  - Increase is up to 8 %/s. Decrease is to 0.85 × the *measured incoming* rate. The estimate is capped at 1.5 × incoming.
+  - Carlucci et al. (MMSys 2016) [P]: capacity steps every 50 s; 84 % utilisation; queuing delay median 20 ms and p95 195 ms; **about 25 s to reach a raised capacity.**
+  - **ADAPT:** cut from the measured received rate; use additive increase near the last cut.
+- **Transport-wide feedback** (draft-holmer) and **RFC 8888** [P]
+  - Per-packet arrival times go back to the sender at a 50–200 ms cadence.
+  - RFC 8888 notes that a receiver can lie, and suggests checking it by dropping a packet on purpose.
+  - **ADAPT:** the report should carry arrival times, not only a rate.
+- **NADA** (RFC 8698) [P]
+  - Ramps the received rate by up to 1.5× while every delay sample in the last 500 ms is under 10 ms.
+  - ns-3 [P, arXiv 1809.00304]: 80–99 % utilisation, against GCC 57–89 % and SCReAM 43–88 %. At 5 % loss it falls to 14 %.
+  - **ADAPT** the ramp-up when the queue is empty.
+- **SCReAM** (RFC 8298) [P]: keeps the **sender queue's delay separate** from the network's (queue size ÷ rate; above 20 ms the target rate is scaled by 0.95). **ADOPT** the split.
+- **BBR v3** (draft-ietf-ccwg-bbr) [P]: a sample taken while application-limited may only raise the estimate. **ADOPT that rule. AVOID** its ProbeRTT and its 1.25× probing inside a 400 ms budget.
+- **libwebrtc's probe controller** [P, source]
+  - Probes at 3× and then 6× at start-up.
+  - Probes at 2× the estimate every 5 s while application-limited.
+  - After a drop, probes at 85 % of the pre-drop rate.
+  - **ADOPT:** step-up recovery needs probes; plain increase takes about 25 s.
+- **Salsify** (NSDI 2018) [P]
+  - A "grace period" field keeps the sender's own idle time out of the capacity reading. Each frame is sized to keep the queue under about 100 ms.
+  - LTE trace: p95 end-to-end 449 ms, where WebRTC is 10.5× worse.
+  - **ADAPT** both rules.
+- **Sprout** [P], **Copa** [P]
+  - Sprout sets a delay-quantile target.
+  - Copa's test "did my queue empty in the last 5 RTTs" separates self-congestion from a competitor.
+  - **ADAPT** the test.
+- **RFC 8867 / RFC 8868** [P]: the step shapes are 1.0 → 2.5 → 0.6 → 1.0 times a reference rate, at 40, 60 and 80 s. **The RFCs set no numeric thresholds.** Numbers exist only in papers.
+- **Relays (SFUs)** [S/M; LiveKit docs P]
+  - Every SFU terminates congestion control per hop.
+  - The hops couple only through layer selection driven by each subscriber's estimate.
+  - LiveKit has no pacer at the relay.
+  - **ADOPT** per-hop control coupled by layers.
+
+### 3. One controller for media and bulk (P-EST, P-PACE)
+
+- **Coupled CC** (RFC 8699) [P]: one aggregate rate, split by priority. Only the conservative variant (a proportional cut, then a 2-RTT freeze) lowers delay. **ADAPT.**
+- **LEDBAT** (RFC 6817) [P] and **LEDBAT++** [P]
+  - LEDBAT targets 100 ms of extra delay, has a latecomer advantage, and may not yield to VoIP.
+  - LEDBAT++: 60 ms target, slower increase, and a periodic slowdown that re-reads the base delay.
+  - **ADAPT** for bulk inside the one pacer.
+- **Lower-effort class** (RFC 8622) [P]: bulk may starve. **ADOPT** the semantics.
+- **Who runs one controller** [M]
+  - libwebrtc: one estimate and one pacer for RTP, but the data channel (SCTP) keeps its own controller. Hence RFC 8699.
+  - QUIC: one controller per connection.
+  - **The literature merges P-EST across all flows on a path. It regrets keeping the data channel separate.**
+
+### 4. Lying receivers (P-FEED, Feedback × Estimate)
+
+- **Savage et al.** (CCR 1999) [P]: ACK division, duplicate ACKs and optimistic ACKs, fixed with a nonce the receiver must echo.
+- **Optimistic ACK as denial of service** (CCS 2005) [S]: amplification up to about 3×10⁷.
+- **ECN nonce**: moved to Historic (RFC 8311) [P].
+- **QUIC** (RFC 9000 §21.4) [P]: skipped packet numbers detect a lying acknowledger.
+- **TFMCC** (RFC 4654) [P]
+  - The sender follows the slowest receiver.
+  - An inflating liar affects the rate only when it is the sole receiver.
+  - An under-reporter cannot hurt the network but can make the session useless.
+  - **ADOPT, applied per branch:** a child's report should steer only that child's branch (its layers), not the uplink estimate every child shares.
+
+### 5. Source authentication and the packet (P-AUTH, P-CTX, P-SEAL)
+
+- **TESLA** (RFC 4082; SRTP profile RFC 4383) [P]
+  - A per-interval MAC, with the key disclosed d intervals later; a lost key is recoverable from a later one.
+  - 38 B in the RFC 4383 profile, about 25 B lean [calc]. Tolerates any loss.
+  - The delay is at least 2 intervals plus path latency plus clock skew, and relays must forward before verifying.
+  - **ADAPT** only where relay paths stay under about 60 ms.
+- **Gennaro–Rohatgi** [S], **EMSS** [P/S], **augmented chain / piggybacking** [S]
+  - Gennaro–Rohatgi breaks on one loss.
+  - EMSS: about 22 B at 98.7 %, but 1–3 s of delay at 50 packets/s.
+  - **AVOID.**
+- **SAIDA** (Park et al.) [P]
+  - An IDA-coded signature over a block.
+  - At n = 5, m = 4: about 36 B, a 0.977 decode at 5 % independent loss, 100–167 ms of delay [calc].
+  - One forged piece poisons the block.
+  - **ADAPT with caution.**
+- **Wong–Lam Merkle** [P]: about 99 B at n = 4. **AVOID.**
+- **SFrame early draft's amortised signature** [P]: signed truncated tags, which Isobe–Ito–Minematsu (ESORICS 2021) broke [S]. **AVOID** signing short tags.
+- **Ed25519 per packet** [P, SUPERCOP Pi 5]
+  - Verify takes about 100 µs on a Cortex-A76.
+  - 10 senders × 50 packets/s cost about 5 % of a core [calc].
+  - **ADOPT as the baseline; its cost is bytes, not CPU.**
+- **SFrame** (RFC 9605) [P]
+  - Header 1–6 B; tag 4, 8, 10 or 16 B.
+  - §7.2: any member can forge.
+  - **ADOPT** the header shape. Keep tags of 8 B or more (short tags are attackable [S]).
+- **MoQ secure objects** [P]: the nonce is derived from object IDs, so no counter goes on the wire. **ADAPT.**
+- **Discord DAVE** [P]: a trailer of at least about 12 B; any member can forge; the server gates by transport identity. **AVOID** as an authentication model.
+- **Zoom E2EE** [P]: impersonation inside a meeting is out of scope. **Signal group calls** [P]: per-sender keys that every member holds. **PERC** (RFC 8723) [P]: double encryption, +32–36 B, no sender authentication.
+- **No deployed group-media system authenticates the sender per frame against other members. Per-chunk signatures go beyond the state of the art.**
+- **Leanest honest packet** [calc]
+  - 1–2 B handle, 2–3 B sequence (nonce derived from it), 8–16 B end-to-end tag, plus source authentication of 64 B Ed25519, about 25 B TESLA, or 30–40 B for small-block signing.
+  - Drop the per-hop tag where the link already seals.
+  - That gives **about 75–85 B with Ed25519, or 37–45 B with TESLA**, against 258 B today.
+
+### 6. Post-quantum for real-time media
+
+- Signal PQXDH/SPQR [S], Apple PQ3 [P], Zoom (Kyber-768) [S], MLS PQ suites with X-Wing [S]: PQ appears **only in the key agreement**. Packets are symmetric only, and authentication stays classical (PQ3 signs with P-256).
+- No PQ signatures per packet anywhere: ML-DSA-44 is about 2.4 KB [S].
+- **ADOPT:** a hybrid or PQ signature on the binding record only.
+
+### 7. Formal models
+
+- **CCAC** (SIGCOMM 2021) [P]
+  - A "path server" that keeps the average rate but may delay any packet up to D.
+  - Under it, Z3 found AIMD halving twice (about 50 % utilisation), Copa near zero over a **chain** of jittery elements, and a BBR probe that never finds spare capacity.
+  - **ADOPT the jittery path element as the network in our TLA+**, since a relay tree is that chain.
+- **Starvation** (SIGCOMM 2022) [S]: delay-convergent controllers can starve when delay variation not caused by congestion exceeds twice their equilibrium delay range. **The one estimate needs a non-delay fallback.**
+- **CCmatic** (NSDI 2024) [S]: synthesis plus impossibility results. **ADAPT.**
+- **MaceMC** (NSDI 2007) [P]
+  - 52 bugs, 31 of them liveness. 12 were in an overlay tree, including **a reset node becoming the child of two parents**.
+  - A stale SYN resynced a reopened connection; the fix was a monotonic connection ID.
+  - **ADOPT** "eventually exactly one parent" and epoch IDs as properties.
+- **Ivy QUIC** [S]: spec-driven wire testing. **ADAPT.**
+- **Google's TLA+ for routing** (CAV 2026) [Pa]: state projection to measure coverage. **ADOPT.**
+- **ICE / NAT traversal**: no formal model found beyond an SDL study [S]. **A gap: ours would be new.**
+
+### 8. Audio under loss (P-LOSS)
+
+- **Opus LBRR**
+  - Covers one frame, at about 2/3 of the main rate, and is reactive [P/S].
+  - Needs at least 19 kbit/s at 10 % loss [S].
+  - **AVOID as the main tool.**
+- **RED** (RFC 2198, Chrome) [S]
+  - At 20 % random loss, concealment falls from 18 % to 4 % with one copy and 0.7 % with two.
+  - A relay can strip copies per receiver.
+  - **ADOPT** distance 1–2, chosen by loss.
+- **DRED** (draft-ietf-mlcodec-opus-dred) [P]: up to about 1 s of history at about 1/50 of the bitrate, best for bursts. **ADOPT behind a flag.**
+- **NACK/RTX**: only while the time left exceeds an RTT, and per hop. **ADAPT.**
+- **Microsoft Satin, Meta MLow** [S]: cheap codecs that pay for their own redundancy.
+- **Frame size** [calc]
+  - 40 B of IPv4/UDP/RTP headers cost 16 kbit/s at 20 ms and 5.3 kbit/s at 60 ms.
+  - On our ~258 B, 20 ms framing spends about 103 kbit/s on overhead.
+  - 40–60 ms framing with RED-1 costs about the same as bare 20 ms.
+
+### 9. Real-time events (P-FLOW, P-LOSS)
+
+- **Snapshot interpolation and delta-to-acknowledged-baseline** (Fiedler) [S]: newest wins, with deltas against what the receiver acknowledged. **ADOPT.** It needs per-receiver acknowledgement state at each relay.
+- **GameNetworkingSockets lanes** [S]: strict priority, then weighted fair queueing within a priority. **ADOPT** for P-PACE.
+- **SCTP partial reliability / WebRTC data channels** (RFC 3758, 8831) [S]: a lifetime *or* a retransmit limit, set per channel. **ADAPT:** we want both, per message.
+- **DTP** (draft-shi-quic-dtp, expired) [S]: drops by finish time against deadline. **ADAPT** for the pacer.
+- **MoQ transport** (draft 20) [P]
+  - Track, group, subgroup and object.
+  - Priority by subscriber, then publisher, then group order.
+  - An object timeout and a subgroup timeout. The smaller nonzero value wins.
+  - **Relays enforce the timeouts and do not pass them upstream.**
+  - **ADOPT nearly as written.**
+- **Latency targets**
+  - ITU-T G.114: 150 ms one-way for most applications; 400 ms is a planning ceiling, not a quality target [P summary].
+  - Haptics: 1–10 ms. VR motion-to-photon: 10–20 ms [S].
+  - Cloud gaming input-to-display: 75–180 ms [S].
+
+### 10. A per-flow QoS vocabulary (P-FLOW)
+
+- **Deadline**
+  - TAPS `msgLifetime` (RFC 9622) [P] is only a hint.
+  - MoQ timeouts are enforced at relays [P].
+  - DDS `LIFESPAN` matches [S]. DDS's `DEADLINE` means an update period, a trap.
+- **Delivery**
+  - TAPS reliability + ordering covers in order and any order.
+  - DDS KEEP_LAST depth 1 is the cleanest "newest wins".
+- **Adaptivity**: only TAPS's capacity profile (scavenger, low-latency, constant-rate, capacity-seeking) comes near.
+- **Fan-out**: TAPS multicast, MoQ relays and DDS publish-subscribe.
+- **Missing everywhere**
+  - "Target-following" adaptivity.
+  - One record holding all four needs.
+  - How a deadline divides across relay hops.
+- **ADOPT** our four-need record, with MoQ's enforcement and DDS's newest-wins meaning.
+
+### 11. Group distribution of blobs (P-TREE, P-LOSS)
+
+- **Kumar–Ross bound** [S]: T ≥ max(F/u_s, F/d_min, NF/(u_s + Σu_i)). The origin uploads F once only when peers cover the rest; this is the same condition as Liu et al.
+- **Avalanche** [Pa]: network coding gives 20–30 % over coding only at the server, and 2–3× over uncoded blocks. **ADAPT:** a fountain code at the origin only.
+- **SplitStream for files** [P]: 13.5× less peak load than a server.
+- **IPFS Bitswap** [S/P]: median about 8 s, with a 1 s wait before the DHT. **AVOID** as a latency model.
+- **Hypercore** [P docs]: a sparse, signed, append-only log; no published time-to-all. **ADAPT.**
+- **BitTorrent** [M]: rarest-first, plus super-seeding (each piece once from the origin).
+- **One distribution mechanism, two modes**
+  - SplitStream, Overcast and Bullet carry media and bulk on one overlay [P/Pa].
+  - LiveKit carries data and files on its media path, chunked [P].
+  - The literature's regret is single-mode systems that went hybrid (CoolStreaming).
+  - **Recommendation:** one P-TREE (topology, estimate, pacer) with two delivery modes: push for media and events, pull for blobs (content-addressed, from any holder, at LEDBAT-like priority).
+
+### 12. Merge or split, per primitive
+
+| Primitive | Literature says | Why |
+|---|---|---|
+| P-EST | **Merge** across all flows on a path. Split the **sender-queue reading** from the **network reading**. | QUIC and libwebrtc use one controller; SCReAM keeps the two readings apart; the field showed the pacer queue read as backlog. |
+| P-PACE | **Merge**: strict classes, weighted fair queueing within a class, deadline drops. | GameNetworkingSockets, DTP, MoQ |
+| P-FEED | One format (per-packet arrival times), direct hop only. | Transport-wide CC, RFC 8888 |
+| P-LIVE / P-FEED | **Keep separate**: liveness reads feedback but owns the excuse logic. | No source merges them. |
+| P-LOSS | **Split by delivery kind** under one interface: redundancy (RED/DRED) for deadline flows, resend for reliable flows. | Audio practice; SCTP partial reliability |
+| P-TREE | **One topology, two delivery modes** (push, pull). | SplitStream, Bullet, CoolStreaming's regret |
+| P-AUTH / P-SEAL | Keep apart: the seal is symmetric per hop and end to end; authentication is the source's signature. Drop the per-hop tag where the link already seals. | PERC's double tag is the overhead to avoid. |
+| P-CTX | **Adopt as its own primitive.** | SFrame and MoQ both derive the nonce and context from IDs. |
+| P-ADMIT | Gains the **Liu et al. feasibility test** (Σ spare ≥ (N−1)·r) for the tree. | |
+
 ## Decision table
 
 Each row is one input a node actually has. It gives the state the row applies in, the action, the model action that does it, and where the code does it, or should. Paths are relative to the worktrees in the brief:
