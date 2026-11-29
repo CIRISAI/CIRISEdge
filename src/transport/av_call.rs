@@ -5874,7 +5874,15 @@ fn on_backlog_stamp(
     st: &crate::transport::av_chunk_auth::BacklogStamp,
 ) {
     if let Err(e) = shared.auth.check_stamp(st) {
-        shared.count(crate::observability::AV_BACKLOG_STAMP_REFUSED);
+        // 45.4 — a stamp merely superseded by chunks already verified is
+        // its own outcome, not a refusal of a forgery.
+        shared.count(
+            if e == crate::transport::av_chunk_auth::ChunkAuthError::StampBehind {
+                crate::observability::AV_BACKLOG_STAMP_BEHIND
+            } else {
+                crate::observability::AV_BACKLOG_STAMP_REFUSED
+            },
+        );
         tracing::debug!(target: "ciris_edge::stamp", node = %shared.own, peer = %peer, error = %e, "stamp refused");
         return;
     }
@@ -5889,6 +5897,7 @@ fn on_backlog_stamp(
     a.on_stamp(
         peer,
         st.stream,
+        (st.epoch, st.last_sealed_seq),
         frame.to_vec(),
         u64::from(st.backlog_ms),
         net,
@@ -6767,6 +6776,9 @@ async fn forward(
         {
             let mut a = Shared::lock(&shared.alm);
             a.counts.forwarded += sent as u64;
+            if sent > 0 {
+                a.note_forwarded_seq(job.stream, inner.epoch().0, inner.chunk_seq().0);
+            }
             for (child, leg) in &report {
                 if matches!(leg, LegSend::Sent) {
                     a.note_relayed(child, job.stream, wire_len);

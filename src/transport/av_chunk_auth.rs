@@ -580,11 +580,14 @@ pub enum AvAuthRefusal {
     ChunkClassUndecodable,
     /// A chunk whose `chunk_seq` is past its stream's signed `final_seq`.
     ChunkPastEnd,
+    /// 45.4 — a backlog stamp that verifies but is behind the highest chunk
+    /// verified of its `(stream, epoch)`: superseded, not forged.
+    StampBehind,
 }
 
 impl AvAuthRefusal {
     /// Every token, in declaration order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::BindingPartMalformed,
         Self::BindingMalformed,
         Self::BindingOtherRoom,
@@ -600,6 +603,7 @@ impl AvAuthRefusal {
         Self::ChunkClassUnlisted,
         Self::ChunkClassUndecodable,
         Self::ChunkPastEnd,
+        Self::StampBehind,
     ];
 
     /// The token's stable spelling.
@@ -621,6 +625,7 @@ impl AvAuthRefusal {
             Self::ChunkClassUnlisted => "av_chunk_class_unlisted",
             Self::ChunkClassUndecodable => "av_chunk_class_undecodable",
             Self::ChunkPastEnd => "av_chunk_past_end",
+            Self::StampBehind => "av_backlog_stamp_behind",
         }
     }
 }
@@ -1559,6 +1564,13 @@ pub enum ChunkAuthError {
     /// The chunk's `chunk_seq` is past its stream's signed `final_seq`.
     #[error("the chunk is past its stream's signed end")]
     PastEnd,
+    /// 45.4 — a backlog stamp under the bound key whose `last_sealed_seq` is
+    /// below the highest chunk verified of its `(stream, epoch)`: the
+    /// publisher's word, superseded by chunks already here (a relay's
+    /// re-forward of its latest stamp while chunks flow, or a replay across a
+    /// gap). Dropped, and never counted as forged.
+    #[error("backlog stamp is behind the highest chunk verified of its stream")]
+    StampBehind,
 }
 
 impl ChunkAuthError {
@@ -1572,6 +1584,7 @@ impl ChunkAuthError {
             Self::ClassUnlisted => AvAuthRefusal::ChunkClassUnlisted,
             Self::ClassUndecodable => AvAuthRefusal::ChunkClassUndecodable,
             Self::PastEnd => AvAuthRefusal::ChunkPastEnd,
+            Self::StampBehind => AvAuthRefusal::StampBehind,
         }
     }
 
@@ -1603,6 +1616,9 @@ pub struct ChunkAuthCounts {
     /// Signed ends whose `final_seq` this receiver never received up to:
     /// a tail dropped on the way (v45).
     pub truncated: u64,
+    /// 45.4 — backlog stamps that verified but were behind the highest chunk
+    /// verified (superseded, not forged).
+    pub stamps_behind: u64,
 }
 
 #[derive(Default)]
@@ -1655,6 +1671,7 @@ pub struct ChunkAuth {
     undecodable: AtomicU64,
     past_end: AtomicU64,
     truncated: AtomicU64,
+    stamps_behind: AtomicU64,
 }
 
 impl ChunkAuth {
@@ -1672,6 +1689,7 @@ impl ChunkAuth {
             undecodable: AtomicU64::new(0),
             past_end: AtomicU64::new(0),
             truncated: AtomicU64::new(0),
+            stamps_behind: AtomicU64::new(0),
         }
     }
 
@@ -1693,6 +1711,7 @@ impl ChunkAuth {
             undecodable: self.undecodable.load(Ordering::Relaxed),
             past_end: self.past_end.load(Ordering::Relaxed),
             truncated: self.truncated.load(Ordering::Relaxed),
+            stamps_behind: self.stamps_behind.load(Ordering::Relaxed),
         }
     }
 
@@ -1915,11 +1934,13 @@ impl ChunkAuth {
     /// included) is `Unbound`; a bad signature is `TrailerInvalid`; a stamp
     /// for a stretch of the stream already behind what this node verified
     /// (its `last_sealed_seq` under the highest verified chunk) is refused
-    /// as `TrailerInvalid` too, so a stamp cannot be replayed across a gap.
-    /// Each refusal is counted with the chunks'.
+    /// as `StampBehind` (45.4: superseded, counted apart from `forged`), so
+    /// a stamp cannot be replayed across a gap. Unbound and forged stamps
+    /// are counted with the chunks'.
     ///
     /// # Errors
-    /// [`ChunkAuthError::Unbound`] or [`ChunkAuthError::TrailerInvalid`].
+    /// [`ChunkAuthError::Unbound`], [`ChunkAuthError::TrailerInvalid`] or
+    /// [`ChunkAuthError::StampBehind`].
     pub fn check_stamp(&self, stamp: &BacklogStamp) -> Result<Arc<str>, ChunkAuthError> {
         let Some(bound) = self.bound(stamp.stream, Epoch(stamp.epoch)) else {
             self.unbound.fetch_add(1, Ordering::Relaxed);
@@ -1933,9 +1954,17 @@ impl ChunkAuth {
             .highest
             .get(&(stamp.stream, stamp.epoch))
             .is_some_and(|h| stamp.last_sealed_seq < *h);
-        if !ok || behind {
+        if !ok {
             self.forged.fetch_add(1, Ordering::Relaxed);
             return Err(ChunkAuthError::TrailerInvalid);
+        }
+        // 45.4 — a stamp the publisher did sign, merely superseded by chunks
+        // verified since: its own outcome and counter, never `forged` (field
+        // nodes read hundreds of "forged" from relays re-forwarding their
+        // latest stamp while chunks flowed).
+        if behind {
+            self.stamps_behind.fetch_add(1, Ordering::Relaxed);
+            return Err(ChunkAuthError::StampBehind);
         }
         Ok(bound.publisher)
     }
