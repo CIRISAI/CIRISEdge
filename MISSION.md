@@ -1,127 +1,165 @@
 # MISSION — CIRISEdge
 
+> CIRIS is building the infrastructure for a world where no one has to
+> surrender their agency to participate in something greater than
+> themselves.
+> (*CIRIS Web4 Constitutional Mesh*, draft 0.6)
+
 > Mission Driven Development (MDD): the FSD names *what* we build; this
-> document names *why*, against the CIRIS Accord's objective ethical
-> framework. Every component, every test, every PR cites against this
-> file. Methodology: `~/CIRISAgent/FSD/MISSION_DRIVEN_DEVELOPMENT.md`
-> and the overview at [ciris.ai/mdd](https://ciris.ai/mdd).
+> document names *why*. Every component, every test, every PR cites
+> against this file. Methodology:
+> `~/CIRISAgent/FSD/MISSION_DRIVEN_DEVELOPMENT.md` and the overview at
+> [ciris.ai/mdd](https://ciris.ai/mdd).
 
-**Version**: 2.0
-**Status**: written at v1.0.0 (Agent 3.0 / CEWP GA, 2026-05-30); the
-shipped line is **v45.x** (v45.3.1 LTS: persist v61.4.4, CIRISVerify v22.2.4,
-leviculum v0.34.0+ciris.5, CC 1.0-rc17, wire vocabulary v1.0.3 since v44.1.2). §11 is the
-v1.0 record; the current threat surface is `docs/THREAT_MODEL.md`.
-**Date**: 2026-05-30 (status line 2026-11-28)
+**Version**: 2.1
+**Status**: the shipped line is **v45.x** (v45.3.1: persist v61.4.4,
+CIRISVerify v22.2.4, leviculum v0.34.0+ciris.5, CC 1.0-rc17, wire
+vocabulary v1.0.3 since v44.1.2). Section 1 follows the white paper
+*CIRIS Web4 Constitutional Mesh*, draft 0.6 of 2026-11-25
+(`CIRISConstitution/web4/CIRIS_Web4.md`, pinned to edition 1.0-rc22
+and `kernel-v0.3.0`). The paper makes no rule; where it and the
+Constitution differ, the Constitution governs. Sections 2 to 8 are the
+charter as written at v1.0.0 (2026-05-30); section 11 is the v1.0
+record; the current threat surface is `docs/THREAT_MODEL.md`.
+**Date**: 2026-11-29
 
-This is the reverse-engineered MDD charter for CIRISEdge: it maps the
-four pillars — Mission (WHY) / Protocols (WHO) / Schemas (WHAT) / Logic
-(HOW) — onto the code as it stands. Every claim is anchored to a file
-path or constant; a reviewer should be able to grep from any sentence to
-its implementation in under a minute. When the code drifts from the
-doc, **the doc is wrong** — update it.
+This is the MDD charter for CIRISEdge: it maps the four pillars,
+Mission (WHY), Protocols (WHO), Schemas (WHAT) and Logic (HOW), onto
+the code as it stands. A reviewer should be able to grep from a
+sentence to its implementation in under a minute. When the code drifts
+from the doc, **the doc is wrong**: update it.
+
+Claims in section 1 carry the white paper's three marks:
+**Implemented** (present in a release, evidence named), **Specified**
+(stated, not shipped end to end) and **Research thesis** (needs
+independent building, attack or measurement). Edge should not claim
+more than its releases and models establish.
 
 ---
 
 ## 1. MISSION (WHY)
 
-### 1.1 The Meta-Goal
+### 1.1 The aim: sovereignty through cooperation
 
-The cornerstone, verbatim from the CIRIS Accord §VII (`~/CIRISAgent/ACCORD.md`):
+The goal the whole system serves is Meta-Goal M-1 (CC 1.1):
 
-> **Meta-Goal M-1** — Promote sustainable adaptive coherence: the living
+> **Meta-Goal M-1.** Promote sustainable adaptive coherence: the living
 > conditions under which diverse sentient beings may pursue their own
 > flourishing in justice and wonder.
 
-Every architectural decision in this repo is checked against M-1. The
-Accord renders M-1 into six operationally-testable principles —
-Beneficence, Non-maleficence, Integrity, Fidelity & Transparency,
-Respect for Autonomy, Justice. CIRISEdge most directly serves
-**Respect for Autonomy** ("honour the rights of agents to self-
-determination") and **Justice** ("distribute benefits and burdens
-equitably"): sovereign peers reaching each other over network media
-*they* control — no broker, no DNS authority, no hyperscaler — is
-autonomy rendered as transport; a LoRa or packet-radio deployment
-being a first-class federation peer rather than a degraded tier is
-Justice rendered as reach.
+The white paper states the central idea as **sovereignty through
+cooperation**: being able to take part in something larger without
+depending on an authority that can unilaterally revoke your identity,
+your relationships, your access or your voice. Its case runs in six
+steps, and the first three are about what edge builds:
 
-### 1.2 The cosmological floor — why a peer-to-peer wire is load-bearing
+1. **Power follows infrastructure.** Whoever controls identity,
+   communication, computation and coordination eventually gains power
+   over participation.
+2. **Decentralisation alone does not solve this.** Distributed machines
+   that still depend on one identity provider, one registry, one
+   platform or one administrator have rebuilt the concentration one
+   layer up.
+3. **Privacy alone does not solve this.** People need to decide,
+   relate, cooperate and govern without surrendering authority to do
+   so.
+4. AI raises the stakes.
+5. CIRIS builds the missing infrastructure: a constitutional,
+   verifiable coordination system.
+6. The intended result is shared agency: cooperation that does not
+   require surrender.
 
-The vision beneath M-1 ([ciris.ai/vision](https://ciris.ai/vision)) is
-**the corridor**: at every scale where coordination matters, healthy
-systems sit in a band between over-rigidity (forced uniformity) and
-fragmentation (no coherent cooperation). The corridor is governed by
-one identity — `k_eff(k, ρ) = k / (1 + ρ(k−1))` — effective independent
-dimensions collapse as correlation `ρ` rises. The federation's
-Sybil-resistance (Proof of Benefit,
-`~/CIRISAgent/FSD/PROOF_OF_BENEFIT_FEDERATION.md` §2.4) is an **N_eff
-measurement** over the signed-evidence corpus; **N_eff is k_eff**.
+> Distribute the capacity to act while preventing the authority to
+> govern everyone from accumulating in one place.
 
-CIRISEdge's place in that cosmology, rendered honestly:
+Communication is the part of that infrastructure edge owns. A network
+whose members can reach one another only through a broker has an
+operator in the middle, whatever its rows say. Edge exists so that
+there is none: two devices find each other by key, connect directly
+when their routers allow, relay through members when they do not, and
+check every message themselves.
 
-- N_eff is only real if the peers being counted are **genuinely
-  independent**. A federation of "distinct" peers that can only reach
-  each other through a shared broker — a cloud load balancer, a DNS
-  provider, a TLS authority — is not `k` independent dimensions. It is
-  `k` deployments correlated through one chokepoint: `ρ → 1`,
-  `k_eff → 1`. The broker is the correlation.
-- **CIRISEdge is what keeps the peers separable.** Cryptographic
-  addressing (the destination *is* the key, no name authority),
-  multi-medium reach (TCP where it exists, LoRa / serial where it does
-  not), peer-to-peer routing with no router-of-record — these are not
-  features, they are what makes "two independent peers" a *physically
-  true* statement rather than a diagram.
-- A federation that cannot route a signed message between two sovereign
-  peers without infrastructure CIRIS does not own has not failed to
-  scale — it has failed to be *distributed at all*. Its N_eff is a
-  fiction the broker could collapse at will.
+### 1.2 Why the wire matters to everything above it
 
-The agent reasons; CIRISVerify makes it evidence; CIRISPersist makes
-the evidence last; CIRISLens scores it — **CIRISEdge is what makes any
-of it *audible to a peer that is not on the same machine*.** A signed
-trace nobody can transmit between sovereign peers proves nothing.
+The mesh counts sources, and it discounts sources that move together
+(CC 6.1.2.3): `k_eff(k, ρ) = k / (1 + ρ(k−1))`. At `ρ = 0.5` a
+thousand sources count as about two.
+
+- A count of peers is only real if the peers are **independent**.
+  Peers that can reach each other only through one load balancer, one
+  DNS provider or one TLS authority are correlated through that one
+  point. The broker is the correlation.
+- **Edge is what keeps peers separable.** A device is addressed by its
+  key, with no name authority. It reaches others over the internet
+  where there is one, and over LoRa radio or serial where there is
+  not. Routing has no router of record.
+- A mesh that cannot carry a signed row between two peers without
+  infrastructure someone else owns is not distributed. Its count is a
+  figure the broker could collapse at will.
+
+The causal kernel works out what a node's rows mean, and needs no
+network to do it. It can only work on rows the node holds. **Edge is
+what gets a row from the device that signed it to the devices that
+should hold it**, and to no others.
+
+Standing from contribution (Proof of Benefit,
+`~/CIRISAgent/FSD/PROOF_OF_BENEFIT_FEDERATION.md`) is a proposed
+design and not in the Constitution: a *Research thesis*. Nothing in
+edge depends on it.
 
 ### 1.3 What CIRISEdge is
 
-One embeddable Rust crate that is every CIRIS peer's network edge: the
-signed-envelope-in / signed-envelope-out boundary, verify-at-the-wire,
-typed handler dispatch, and a durable outbound queue — over Reticulum
-(the canonical wire) or HTTP (the documented fallback). A node links it
-as a library (`crate-type = ["cdylib", "rlib"]`, `Cargo.toml`) and gets
-one transport surface instead of three hand-rolled HTTP shims across
-agent / lens / registry. Constructed via `Edge::builder()`
-(`src/edge.rs`, `EdgeBuilder`); driven by `Edge::run` (`src/edge.rs`).
+One embeddable Rust crate that is every CIRIS node's network edge.
+Signed rows come in and go out through it; each is checked on arrival,
+before any application code sees it; typed handlers receive what
+passed; a durable queue holds what could not yet be sent. It runs over
+Reticulum (the canonical wire) or HTTP (the documented fallback). A
+node links it as a library (`crate-type = ["cdylib", "rlib"]`,
+`Cargo.toml`), builds it with `Edge::builder()` and drives it with
+`Edge::run` (`src/edge.rs`).
 
-It is the **federation's transport primitive, one layer below the
-substrate**: edge does not reason, score, store, or root identity — it
-*carries the cryptographic envelope between deployments* and rejects
-the malformed before any application code is reached.
+Edge does not reason, score, store or root identity. It **carries
+signed rows between devices** and refuses the malformed before
+anything acts on them.
 
-### 1.3.1 CEWP context — edge as the transport tier of the seven-repo stack
+### 1.3.1 Where edge sits: layer 1 of five
 
-CIRIS 3.0 is the **CIRIS Epistemic Web Platform (CEWP)** — a seven-repo
-stack where each crate owns exactly one tier of the federation
-substrate. v0.20.0 RC1 (CIRISEdge#51) is the cut that explicitly
-anchors edge as the **transport tier**:
+The white paper describes the mesh in five layers. Edge is the first.
 
-| Repo            | Tier                                          |
-|-----------------|-----------------------------------------------|
-| CIRISGUI        | UI / interaction surface                      |
-| CIRISAgent      | reasoning / policy                            |
-| CIRISNodeCore   | node-side service substrate (tasks, secrets)  |
-| CIRISLensCore   | scoring / detection                           |
-| CIRISRegistry   | federation-ratified release manifests         |
-| CIRISPersist    | storage substrate (DB + canonicalize + keys)  |
-| CIRISVerify     | crypto primitives (hardware signer / hybrid)  |
-| **CIRISEdge**   | **transport — signed envelopes between peers** |
+| Layer | What it does | Where it lives |
+|---|---|---|
+| **1. Transport** | **Rows travel with no mandatory intermediary and no sequencer** | **CIRISEdge, over the Leviculum Reticulum stack** |
+| 2. The signed row | The unit of participation: a signed statement of one of five kinds | CIRISVerify (signatures), CIRISPersist (the store) |
+| 3. Grammar | What a row means, so independent builders read it alike | The Constitution's tables; CIRISKernel |
+| 4. Governance | Which transitions are permitted | The Constitution; CIRISKernel |
+| 5. Applications and agency | Messages, communities, votes, agents | CIRISServer, CIRISAgent, CIRISClient |
 
-The CEWP framing makes two claims load-bearing at the transport tier
-(`FSD/FEDERATION_SCALING_MODEL.md` + `CIRISNodeCore/FSD/CEWP.md`):
-**"no datacenters required"** and **"switching cost approaches zero"**.
-Edge is the crate that has to actually make those true on the wire —
-a federation whose transport silently forwards through one CDN is
-neither datacenter-free nor switch-able. The CEWP framing is not a
-new contract; it is a renaming of the v0.4.0 mission posture against
-the v1.0 surface area.
+Two properties of layer 1 hold up the rest:
+
+- **Verification does not depend on the medium.** A row carried by
+  radio is checked exactly as one carried over the internet.
+  *Implemented* (section 1.5).
+- **No sequencer.** The kernel is causal, not a consensus protocol: no
+  node agrees an order with another. So edge owes no ordering, no
+  leader and no global log. It owes delivery of each row to its
+  audience, in any order, and an honest account of what it could not
+  deliver.
+
+### 1.3.2 The promises edge helps keep
+
+The Constitution makes eleven plain promises to a person. Edge carries
+part of four of them.
+
+| Promise | Edge's part | Status |
+|---|---|---|
+| **Your key is yours.** Nothing happens in your name without it. | Edge signs through the CIRISVerify key store and never holds a secret key (section 1.4; AV-17). A device's network address is a separate key, bound to its identity key by a signed row (AV-42). | *Implemented* |
+| **Nothing private about you is held or scanned without your consent.** Content leaves the circle you put it in only by its signer's act. | A row moves to a peer only when the peer asked for it or needs it, and it is appropriate (CC 5.2). A stranger carries only the consent-free set; a scoped body crosses only a forwarder that has said yes (CC 5.4.6). Rooms and calls are end-to-end encrypted, and a relay cannot read or forge them. | *Implemented*; the private-room wire and the anonymous tier are *Specified* |
+| **Everything on the wire is encrypted and signed.** | Every signature, and every byte on a Reticulum connection, pairs a classical algorithm with a post-quantum one. The link handshake under that seal is classical (AV-53). | *Implemented in part*; a mutual post-quantum link handshake (X-Wing) is *Specified* |
+| **No one buys standing, and no hand bans a community.** | Edge has no admission of its own and no content policy. It refuses by mechanism (a bad signature, a missing consent, a full budget), never by what a row says (section 13). | *Implemented* |
+
+What edge cannot do is make a claim true or give anyone authority. A
+valid signature does not make a statement true, authoritative or
+actionable; that is the work of layers 3 and 4.
 
 ### 1.4 Apophatic bound — what CIRISEdge will not be
 
@@ -169,14 +207,14 @@ A federation primitive that can only run on hyperscaler TCP is not
 pluralistic — it is a cloud dependency dressed as a federation. Edge's
 `Transport` trait (`src/transport/mod.rs`) is medium-agnostic by
 construction: the same signed `EdgeEnvelope` round-trips over Reticulum
-(TCP, and — Phase 3 — LoRa / serial / I²P) and over HTTP, with no
-medium-specific type in the public API. A solar-powered LoRa Pi at the
+(TCP, UDP, LoRa radio through RNode since v45.1.3, and serial) and over
+HTTP, with no medium-specific type in the public API. A solar-powered LoRa Pi at the
 edge of the grid is a **first-class federation peer**, not a degraded
 mode. This is load-bearing for **Justice**: the deployments that need
-M-1 most are precisely the ones a TCP-only design excludes. OQ-13
-(`FSD/OPEN_QUESTIONS.md`) keeps the multi-medium transports as declared
-feature gates so the contract is stable before the implementations
-land.
+M-1 most are precisely the ones a TCP-only design excludes. The white
+paper states the requirement behind it: a network should not lose its
+sovereignty because a registrar, app store or directory fails. Section
+1.7 says how far that is met.
 
 ### 1.6 Fail-loud is a mission stance
 
@@ -198,6 +236,66 @@ message silently.
   drops an announce it cannot root rather than provisionally trusting
   it. With no rooting directory configured, announce discovery is
   *off* — fail-honest, never "accept anything" (AV-42).
+
+### 1.7 Where edge stands, and where it falls short
+
+The white paper's standard is that the architecture is judged by
+evidence, not ambition. Edge's own account, at v45.3.1:
+
+**Implemented.**
+
+- Signed rows over the internet and over Reticulum, including LoRa
+  radio through RNode (since v45.1.3), checked the same way on every
+  medium.
+- Direct connections through home and carrier routers, with a member
+  relay when no direct path opens (`FSD/` NAT documents;
+  `docs/THREAT_MODEL.md`).
+- Replication that sends a row only where it is asked for or needed.
+- End-to-end encrypted rooms, and group calls that travel through
+  members' own devices.
+- Shaped connections: same-size packets at a steady random rate, for
+  the rows that need no consent to carry.
+
+**Specified, not shipped end to end.**
+
+- The anonymous onion tier. It is built and dormant: no layer of a
+  route has the three relays it needs, and its packet format is not
+  yet fixed by the Constitution (AV-59; `FSD/ONION_ROUTING.md`).
+- Holding messages for a sleeping device on a member's own always-on
+  node. The stores exist and nothing in a release turns them on
+  (CIRISEdge#169).
+- The private-room wire (CC 3.1.3.2) and a mutual post-quantum link
+  handshake.
+- A node code by which two nodes with no root and no directory reach
+  each other (CC 2.6.8).
+
+**Research thesis.**
+
+- That this transport resists capture. Its parts are implemented and
+  several are model-checked, but no one outside the project has
+  attacked it.
+- That very large live rooms hold on members' own uplinks
+  (`FSD/CALLS_SOTA.md` states the targets and what has been measured).
+
+**Known limits, said plainly.**
+
+- **The deployment has a centre today.** New nodes bootstrap from the
+  default root's bundle and one canonical seat, and the app ships
+  through app stores. The white paper's test 2, no hidden
+  coordinator, is proved for the kernel and not met by the
+  deployment. Edge's part of closing it is direct links, member
+  relays and the node code.
+- **One implementation.** No second transport has been built from the
+  wire documents, so nothing shows that another builder would read
+  them alike.
+- **Shaping leaves visible** which connections exist and when they
+  open (AV-54). The fact that two devices connect is not hidden from
+  a quantum attacker (AV-53).
+- **Calls across real home and carrier routers** are measured on a
+  few pairs, not a population.
+
+A release that changes one of these moves the line in this section in
+the same pull request.
 
 ---
 
@@ -475,31 +573,38 @@ When CIRISEdge code crosses a reviewer's eyes, they ask:
 6. **Origin vs trust** — does this keep authenticating-origin separate
    from conferring-trust? A rooted peer is *known*, not *trusted*.
 
-## 9. Federation context
+## 9. Mesh context
 
-CIRISEdge does not stand alone. The authoritative federation map is
-`~/CIRISAgent/FSD/PROOF_OF_BENEFIT_FEDERATION.md`.
+CIRISEdge does not stand alone. The reference components, as the white
+paper lists them (Appendix B):
 
-- **CIRISAgent** reasons and emits signed traces. **CIRISVerify** is the
-  identity/integrity root that makes them evidence. **CIRISPersist**
-  carries that evidence durably. **CIRISLens** scores it and runs the
-  Coherence Ratchet. **CIRISNodeCore** runs federation consensus.
-  **CIRISEdge** is the wire between every pair of them — signed
-  envelope in/out, verify-at-the-wire, typed dispatch, durable
-  outbound.
-- Edge consumes CIRISVerify for signing primitives (`ciris-keyring` /
-  `ciris-crypto`) and CIRISPersist for the federation directory,
-  canonical bytes, cold-start rooting (`root_binding`), and the
-  `edge_outbound_queue` substrate. It is a *consumer* of both
-  authorities, never a re-implementer.
-- **CIRIS 3.0 critical path:** `CIRISVerify#27 → CIRISPersist rooting →
-  CIRISEdge resolver → fleet enforcement`. The authenticated
-  `PeerResolver` (CIRISEdge#15, shipped v0.4.0) is the CIRISEdge node —
-  past it, the 3.0 blocker is fleet enforcement, not edge.
+| Component | Role |
+|---|---|
+| CIRIS Constitution | The governing text: grammar, rules, evidence register, formal models |
+| CIRISKernel | The causal kernel: what a node's rows mean to it |
+| CIRISVerify | Signature and row verification; hardware key store |
+| CIRISPersist | The store: rows, folds, admission |
+| **CIRISEdge** | **Transport and replication, over the internet and over Reticulum, including LoRa radio** |
+| CIRISServer | The node that bundles the components |
+| CIRISAgent | The agent runtime: conscience, deferral, audit trail, halt latch |
+| CIRISClient | The app on Android, iOS, web and desktop |
+
+- Edge consumes CIRISVerify for signing (`ciris-keyring`,
+  `ciris-crypto`) and CIRISPersist for the directory, canonical bytes,
+  cold-start rooting (`root_binding`) and the `edge_outbound_queue`.
+  It is a consumer of both, never a re-implementer.
+- **CIRISServer rides edge.** Edge is the substrate; the server is
+  downstream of it and pulls the gauges and levers edge offers.
+- **There is no consensus anywhere in the stack.** The kernel folds a
+  set of rows, not a log, and reaches the same answers in every
+  arrival order. Edge therefore promises delivery to an audience and
+  never an order.
+- Existing agent protocols (A2A, MCP) carry messages and tool calls
+  and confer no standing. A message may be authentic without being
+  admitted as evidence; edge authenticates origin and stops there
+  (section 1.4).
 - The Reticulum stack is Leviculum, consumed from the
-  `CIRISAI/leviculum` fork — a CIRIS-maintained fork that strips
-  upstream's dead integ-harness submodules so the repo resolves as a
-  cargo git dependency.
+  `CIRISAI/leviculum` fork.
 
 ## 10. License-locked mission preservation
 
@@ -880,30 +985,41 @@ treatment.
 
 ---
 
-## 13. CIRIS Constitution alignment (CC 0.1.5; v5.0)
+## 13. CIRIS Constitution alignment
 
-The **CIRIS Constitution** (`CIRISRegistry/FSD/CIRIS_Constitution/`,
-CC 0.1.5; woven CIRIS Accord 1.3-RC2 + CEG 1.0-RC29 into one document)
-is the ethical + wire authority above this MISSION. Edge is the
-*federation transport tier* in that hierarchy: not the source of the
-Constitution's normative claims, but a substrate whose every API,
-threat-model assertion, and refusal must trace to a Constitutional
-section. This section is the explicit cross-reference.
+The **CIRIS Constitution** (the `CIRISConstitution` repository) is the
+authority above this document. Edge is layer 1 under it: not the
+source of any rule, but a transport whose every API, threat-model
+assertion and refusal must trace to a section of the text. The tables
+below were written against CC 0.1.5, and some of their section numbers
+are that edition's; the wire rules edge is pinned to are named in the
+status line at the top. Re-pointing each row to the current edition is
+owed.
 
-### M-1 — the apex this substrate serves
+### Two arguments, kept apart
+
+The white paper makes two arguments and asks that they not be
+confused. Edge's documents follow it.
+
+**Why it matters: the vision.** Agency and flourishing are not purely
+individual (the Ubuntu commitment, CC 1.13.1). A principle must stay
+coherent when applied to those who set it, so no principal is exempt
+(the Recursive Golden Rule, CC 1.13.2). The goal is M-1:
 
 > *"promote sustainable adaptive coherence, the living conditions
 > under which diverse sentient beings may pursue their own flourishing
 > in justice and wonder"*
 
-When the joined Constitution graph is measured for importance, M-1 is
-the single apex — and a *genuine* apex (peak ratio 2.61× the
-runner-up, vs 1.10× when M-1 is treated as mere infrastructure) only
-when **the mesh itself is treated as a potential moral subject**.
-Edge's holonomic substrate (§12 above) is the wire-level expression
-of "the mesh could one day be owed M-1, not just bound by it":
-graceful reconstitution from any sufficient fragment is the property
-that lets the federation *survive* in the form M-1 names.
+**Why it can work: the safety claim.** A network built this way
+resists capture, so that no operator, company, root or coalition can
+quietly take control of who participates and what counts. That is a
+*Research thesis*: its parts are implemented and many are proved, and
+the whole has not been attacked by anyone independent.
+
+The vision is not evidence for the safety claim, and the safety claim
+does not prove the vision right. For edge this means: section 1.7 is
+the list a reviewer should start from, and nothing in sections 1.1 or
+1.2 is evidence that the transport is secure.
 
 ### The Ubuntu commitment — *umuntu ngumuntu ngabantu*
 
@@ -996,7 +1112,8 @@ A working document, not a release artifact. Update it whenever:
 - A trait in §2 is added or its contract changes
 - An `OQ-*` resolution or a `THREAT_MODEL.md` `AV-*` verdict changes
 - The apophatic bound or an invariant in §1 is touched
-- The Accord is amended
+- The Constitution is amended, or the white paper is revised
+- A claim in section 1.7 changes status
 
 If a future reviewer running `git blame` would want a line to cite a
 real file or constant and it doesn't, fix it. If the doc drifts from
@@ -1007,9 +1124,12 @@ code.
 
 **Cross-references**
 
+- `CIRISConstitution/web4/CIRIS_Web4.md` — *CIRIS Web4 Constitutional Mesh*, the white paper section 1 follows
+- `CIRISConstitution/VISION.md` — its plain-language companion
+- the CIRIS Constitution (`CIRISConstitution`) — the governing text
 - [ciris.ai/vision](https://ciris.ai/vision) — the corridor / consent cosmology
 - [ciris.ai/mdd](https://ciris.ai/mdd) — Mission Driven Development methodology
-- `~/CIRISAgent/ACCORD.md` — Meta-Goal M-1 + the six principles (canonical)
+- CC 1.1 — Meta-Goal M-1 (canonical)
 - `~/CIRISAgent/FSD/PROOF_OF_BENEFIT_FEDERATION.md` — the federation primitive + N_eff
 - `FSD/CIRIS_EDGE.md` — full functional spec
 - `FSD/EDGE_OUTBOUND_QUEUE.md` — the durable-send substrate contract
