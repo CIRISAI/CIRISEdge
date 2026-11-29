@@ -1158,6 +1158,85 @@ pub const AV_FIRST_BYTES_DUTY: &str = "first_bytes:duty";
 pub const AV_FIRST_BYTES_OWNERSHIP: &str = "first_bytes:ownership";
 /// 45.3 — FIRST-class bytes on the wire, family `unknown_dimension`.
 pub const AV_FIRST_BYTES_UNKNOWN_DIMENSION: &str = "first_bytes:unknown_dimension";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `cosign:`.
+pub const AV_FIRST_BYTES_STEM_COSIGN: &str = "first_bytes:cosign";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `group:roster:`.
+pub const AV_FIRST_BYTES_STEM_GROUP_ROSTER: &str = "first_bytes:group_roster";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `holds_bytes:`.
+pub const AV_FIRST_BYTES_STEM_HOLDS_BYTES: &str = "first_bytes:holds_bytes";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `custody:`.
+pub const AV_FIRST_BYTES_STEM_CUSTODY: &str = "first_bytes:custody";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `delivery_receipt:`.
+pub const AV_FIRST_BYTES_STEM_DELIVERY_RECEIPT: &str = "first_bytes:delivery_receipt";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `identity:occurrence_revocation:`.
+pub const AV_FIRST_BYTES_STEM_IDENTITY_OCCURRENCE_REVOCATION: &str =
+    "first_bytes:identity_occurrence_revocation";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `identity:occurrence:`.
+pub const AV_FIRST_BYTES_STEM_IDENTITY_OCCURRENCE: &str = "first_bytes:identity_occurrence";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `identity:canonical_binding:`.
+pub const AV_FIRST_BYTES_STEM_IDENTITY_CANONICAL_BINDING: &str =
+    "first_bytes:identity_canonical_binding";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `self:delegates_to:`.
+pub const AV_FIRST_BYTES_STEM_SELF_DELEGATES_TO: &str = "first_bytes:self_delegates_to";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `transport:reachability:`.
+pub const AV_FIRST_BYTES_STEM_TRANSPORT_REACHABILITY: &str = "first_bytes:transport_reachability";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `transport:canonical_rebind:`.
+pub const AV_FIRST_BYTES_STEM_TRANSPORT_CANONICAL_REBIND: &str =
+    "first_bytes:transport_canonical_rebind";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `key_boundary:`.
+pub const AV_FIRST_BYTES_STEM_KEY_BOUNDARY: &str = "first_bytes:key_boundary";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `community:listing:`.
+pub const AV_FIRST_BYTES_STEM_COMMUNITY_LISTING: &str = "first_bytes:community_listing";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `quarantine:`.
+pub const AV_FIRST_BYTES_STEM_QUARANTINE: &str = "first_bytes:quarantine";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `ledger:`.
+pub const AV_FIRST_BYTES_STEM_LEDGER: &str = "first_bytes:ledger";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `credits:`.
+pub const AV_FIRST_BYTES_STEM_CREDITS: &str = "first_bytes:credits";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `capacity_assurance:`.
+pub const AV_FIRST_BYTES_STEM_CAPACITY_ASSURANCE: &str = "first_bytes:capacity_assurance";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `trace_summary:`.
+pub const AV_FIRST_BYTES_STEM_TRACE_SUMMARY: &str = "first_bytes:trace_summary";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `identity_amendment:`.
+pub const AV_FIRST_BYTES_STEM_IDENTITY_AMENDMENT: &str = "first_bytes:identity_amendment";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `deferral:`.
+pub const AV_FIRST_BYTES_STEM_DEFERRAL: &str = "first_bytes:deferral";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `wa_adjudication:`.
+pub const AV_FIRST_BYTES_STEM_WA_ADJUDICATION: &str = "first_bytes:wa_adjudication";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `mesh_config:`.
+pub const AV_FIRST_BYTES_STEM_MESH_CONFIG: &str = "first_bytes:mesh_config";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `takedown_notice:`.
+pub const AV_FIRST_BYTES_STEM_TAKEDOWN_NOTICE: &str = "first_bytes:takedown_notice";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `licensure:`.
+pub const AV_FIRST_BYTES_STEM_LICENSURE: &str = "first_bytes:licensure";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `config:`.
+pub const AV_FIRST_BYTES_STEM_CONFIG: &str = "first_bytes:config";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `goal:`.
+pub const AV_FIRST_BYTES_STEM_GOAL: &str = "first_bytes:goal";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `hard_case:`.
+pub const AV_FIRST_BYTES_STEM_HARD_CASE: &str = "first_bytes:hard_case";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `detection:`.
+pub const AV_FIRST_BYTES_STEM_DETECTION: &str = "first_bytes:detection";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `settlement:`.
+pub const AV_FIRST_BYTES_STEM_SETTLEMENT: &str = "first_bytes:settlement";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `census:`.
+pub const AV_FIRST_BYTES_STEM_CENSUS: &str = "first_bytes:census";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `ballot:`.
+pub const AV_FIRST_BYTES_STEM_BALLOT: &str = "first_bytes:ballot";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `observation:`.
+pub const AV_FIRST_BYTES_STEM_OBSERVATION: &str = "first_bytes:observation";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `lineage_witness:`.
+pub const AV_FIRST_BYTES_STEM_LINEAGE_WITNESS: &str = "first_bytes:lineage_witness";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `collection:`.
+pub const AV_FIRST_BYTES_STEM_COLLECTION: &str = "first_bytes:collection";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `device:label`.
+pub const AV_FIRST_BYTES_STEM_DEVICE_LABEL: &str = "first_bytes:device_label";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `rendezvous:`.
+pub const AV_FIRST_BYTES_STEM_RENDEZVOUS: &str = "first_bytes:rendezvous";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `peer_reachability:`.
+pub const AV_FIRST_BYTES_STEM_PEER_REACHABILITY: &str = "first_bytes:peer_reachability";
+/// 45.4 — FIRST bytes of rows under the unplaced stem `delivery:`.
+pub const AV_FIRST_BYTES_STEM_DELIVERY: &str = "first_bytes:delivery";
 /// 45.3 — FIRST-class bytes on the wire, family `other_kind`.
 pub const AV_FIRST_BYTES_OTHER_KIND: &str = "first_bytes:other_kind";
 /// 45.3 — FIRST-class bytes on the wire, family `ephemeral_reply`.
@@ -3172,6 +3251,44 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_FIRST_BYTES_DUTY,
     AV_FIRST_BYTES_OWNERSHIP,
     AV_FIRST_BYTES_UNKNOWN_DIMENSION,
+    AV_FIRST_BYTES_STEM_COSIGN,
+    AV_FIRST_BYTES_STEM_GROUP_ROSTER,
+    AV_FIRST_BYTES_STEM_HOLDS_BYTES,
+    AV_FIRST_BYTES_STEM_CUSTODY,
+    AV_FIRST_BYTES_STEM_DELIVERY_RECEIPT,
+    AV_FIRST_BYTES_STEM_IDENTITY_OCCURRENCE_REVOCATION,
+    AV_FIRST_BYTES_STEM_IDENTITY_OCCURRENCE,
+    AV_FIRST_BYTES_STEM_IDENTITY_CANONICAL_BINDING,
+    AV_FIRST_BYTES_STEM_SELF_DELEGATES_TO,
+    AV_FIRST_BYTES_STEM_TRANSPORT_REACHABILITY,
+    AV_FIRST_BYTES_STEM_TRANSPORT_CANONICAL_REBIND,
+    AV_FIRST_BYTES_STEM_KEY_BOUNDARY,
+    AV_FIRST_BYTES_STEM_COMMUNITY_LISTING,
+    AV_FIRST_BYTES_STEM_QUARANTINE,
+    AV_FIRST_BYTES_STEM_LEDGER,
+    AV_FIRST_BYTES_STEM_CREDITS,
+    AV_FIRST_BYTES_STEM_CAPACITY_ASSURANCE,
+    AV_FIRST_BYTES_STEM_TRACE_SUMMARY,
+    AV_FIRST_BYTES_STEM_IDENTITY_AMENDMENT,
+    AV_FIRST_BYTES_STEM_DEFERRAL,
+    AV_FIRST_BYTES_STEM_WA_ADJUDICATION,
+    AV_FIRST_BYTES_STEM_MESH_CONFIG,
+    AV_FIRST_BYTES_STEM_TAKEDOWN_NOTICE,
+    AV_FIRST_BYTES_STEM_LICENSURE,
+    AV_FIRST_BYTES_STEM_CONFIG,
+    AV_FIRST_BYTES_STEM_GOAL,
+    AV_FIRST_BYTES_STEM_HARD_CASE,
+    AV_FIRST_BYTES_STEM_DETECTION,
+    AV_FIRST_BYTES_STEM_SETTLEMENT,
+    AV_FIRST_BYTES_STEM_CENSUS,
+    AV_FIRST_BYTES_STEM_BALLOT,
+    AV_FIRST_BYTES_STEM_OBSERVATION,
+    AV_FIRST_BYTES_STEM_LINEAGE_WITNESS,
+    AV_FIRST_BYTES_STEM_COLLECTION,
+    AV_FIRST_BYTES_STEM_DEVICE_LABEL,
+    AV_FIRST_BYTES_STEM_RENDEZVOUS,
+    AV_FIRST_BYTES_STEM_PEER_REACHABILITY,
+    AV_FIRST_BYTES_STEM_DELIVERY,
     AV_FIRST_BYTES_OTHER_KIND,
     AV_FIRST_BYTES_EPHEMERAL_REPLY,
     AV_FIRST_BYTES_UNCLASSED,
