@@ -396,6 +396,12 @@ pub(super) struct AlmState {
     /// [`UPLINK_STALL_LATCH_MS`] past it (the stalled legs' links can die,
     /// and their detection with them, before the queue has drained).
     uplink_stall_seen_ms: Option<u64>,
+    /// 45.4 — this node sheds and admits no relay work: see
+    /// [`Self::update_relay_hold`].
+    relay_hold: bool,
+    /// 45.4 — the call's egress budget is in force (its rate set), as the
+    /// watch tick last read it.
+    budget_in_force: bool,
     /// 45.3 row DR — [`UplinkDrain`].
     drain: UplinkDrain,
     /// Test seam: rows DR, STALE and AGE off (the backlog is still read).
@@ -669,6 +675,8 @@ impl AlmState {
             relayed: BTreeMap::new(),
             uplink_stall: false,
             uplink_stall_seen_ms: None,
+            relay_hold: false,
+            budget_in_force: false,
             drain: UplinkDrain::default(),
             drain_off_for_test: false,
             pending_out: Vec::new(),
@@ -772,6 +780,7 @@ impl AlmState {
             .is_some_and(|t| now.saturating_sub(t) < UPLINK_STALL_LATCH_MS);
         let rose = stalled && !self.uplink_stall;
         self.uplink_stall = stalled;
+        self.update_relay_hold();
         if detected {
             // No upward re-probe until a hold past the last detection.
             let until = now.saturating_add(STALL_PROBE_HOLD_MS);
@@ -799,6 +808,88 @@ impl AlmState {
             };
             let out = self.fold_egress_window(now, w);
             self.pending_out.extend(out);
+        }
+    }
+
+    /// 45.4 — the watch tick's reading of the egress budget: in force (its
+    /// rate set) or not.
+    pub(super) fn set_budget_in_force(&mut self, on: bool) {
+        self.budget_in_force = on;
+        self.update_relay_hold();
+    }
+
+    /// 45.4 — whether this node holds all relay work now.
+    pub(super) fn relay_held(&self) -> bool {
+        self.relay_hold
+    }
+
+    /// Whether relay admissions are closed now: by the service tier, or by
+    /// the relay hold.
+    fn relay_admit_closed(&self) -> bool {
+        !self.tier.admits_new_relay_work() || self.relay_hold
+    }
+
+    /// **45.4 — a node whose own uplink is held relays nothing.** Forwarding
+    /// other members' streams on an uplink that cannot carry this node's own
+    /// is the load that halves a capped publisher's cap (the 45.3.1 field
+    /// matrix: 1.5–5 relayed chunks/s while capped), and another member can
+    /// carry it.
+    ///
+    /// The trigger is the STALL VERDICT (`uplink_stall`: a backlog on two
+    /// legs, or the drain), and the hold lasts while the EGRESS BUDGET that
+    /// backlog set is in force. Entering on the verdict, not on the budget
+    /// alone: one reading over the budget's 200 ms engages it, and shedding
+    /// every relay child on a transient would move them for nothing; the
+    /// verdict is two legs' evidence, and the predicate the offers already
+    /// stop on. Holding past the verdict, through the budget: under a held
+    /// cap the verdict lapses whenever the queue drains (the drain leaves
+    /// after a second clear, the latch 2 s later) while the cap is still
+    /// there, and re-admitting relay children then rebuilds the queue they
+    /// left (the field's regrow sawtooth). The budget lifts only after the
+    /// backlog has read clear for its `LIFT_AFTER_MS` while under-used: that
+    /// is the clear span the hold waits out, so it does not thrash. With no
+    /// budget ever in force, the hold ends with the verdict, as before.
+    ///
+    /// While it holds: every relay child (and every drain) is shed AT ONCE
+    /// with the stall's SHED (`OverCommitted`, so each fails over), every
+    /// relay admission is closed, and no relay offer goes out.
+    fn update_relay_hold(&mut self) {
+        let hold = self.uplink_stall || (self.relay_hold && self.budget_in_force);
+        let changed = hold != self.relay_hold;
+        self.relay_hold = hold;
+        if changed {
+            let closed = self.relay_admit_closed();
+            for a in self.relays.values_mut() {
+                a.set_admit_closed(closed);
+            }
+        }
+        if !hold {
+            return;
+        }
+        let now = self.now_ms();
+        let mut shed = Vec::new();
+        for (stream, a) in &mut self.relays {
+            if a.forwarding_to().is_empty() {
+                continue;
+            }
+            self.log.set_stream(Some(stream_label(*stream)));
+            for p in a.shed_all_now(now, ShedReason::OverCommitted, &mut self.log) {
+                shed.push((*stream, p));
+            }
+        }
+        for (stream, p) in shed {
+            self.counts.shed += 1;
+            self.label(crate::observability::ALM_SHED);
+            self.label(crate::observability::ALM_RELAY_HOLD_SHED);
+            self.pending_out.push(Outgoing {
+                to: p,
+                frame: encode(
+                    stream,
+                    &ControlMsg::Shed {
+                        reason: ShedReason::OverCommitted,
+                    },
+                ),
+            });
         }
     }
 
@@ -879,7 +970,7 @@ impl AlmState {
         }
         let mut out = Vec::new();
         if on {
-            let closed = !self.tier.admits_new_relay_work();
+            let closed = self.relay_admit_closed();
             for a in self.relays.values_mut() {
                 a.set_admit_closed(closed);
             }
@@ -1228,12 +1319,13 @@ impl AlmState {
         }
         let now = self.now_ms();
         self.tier = tier;
+        let closed = self.relay_admit_closed();
         self.events
             .push(super::CallEvent::LoadTier { tier: tier.as_u8() });
         let mut out = Vec::new();
         let mut shed_frames = Vec::new();
         for (stream, a) in &mut self.relays {
-            a.set_admit_closed(!tier.admits_new_relay_work());
+            a.set_admit_closed(closed);
             if tier.sheds_relayed_audio() {
                 self.log.set_stream(Some(stream_label(*stream)));
                 for p in a.shed_all_draining(now, ShedReason::LoadShed, &mut self.log) {
@@ -1640,6 +1732,10 @@ impl AlmState {
         legs: &[String],
         base_or_audio: bool,
     ) -> Option<Vec<String>> {
+        // 45.4 — a held uplink forwards nothing of anyone else's.
+        if self.relay_hold {
+            return None;
+        }
         let adm = self.relays.get(&stream)?;
         let sel = self.sels.get(&stream)?;
         let from_parent =
@@ -1861,7 +1957,7 @@ impl AlmState {
         let (full, audio) = self.rates.get(&s).cloned().unwrap_or_default().costs();
         a.set_role_costs(full, audio);
         a.set_members(self.members.iter().cloned());
-        a.set_admit_closed(!self.tier.admits_new_relay_work());
+        a.set_admit_closed(self.relay_admit_closed());
         a.set_shed_on_verdict_only(true);
         self.relays.insert(s, a);
         self.sync_upstream(s);
@@ -2593,7 +2689,9 @@ impl AlmState {
                 // offer, and its own stream's offer is each leg's liveness
                 // (F14a). Offered anyway they were 4 of the 5 offers a second
                 // m0 sent every member under the W6 cap.
-                .filter(|(_, a)| self.relay_capable && a.forwarding() && !self.uplink_stall)
+                .filter(|(_, a)| {
+                    self.relay_capable && a.forwarding() && !self.uplink_stall && !self.relay_hold
+                })
                 .map(|(s, a)| {
                     let mut o = a.offer();
                     let rate = self.rates.get(s).cloned().unwrap_or_default();
@@ -3530,6 +3628,61 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// 45.4 — a node whose own uplink is held relays nothing. On the stall
+    /// verdict every relay child is shed AT ONCE (told `OverCommitted`, so
+    /// it fails over; no make-before-break drain is left forwarding), every
+    /// relay admission closes, and nothing is forwarded. The hold outlives
+    /// the verdict while the egress budget is in force (a held cap's verdict
+    /// lapses each time its queue drains), and ends when the budget lifts;
+    /// with no budget, it ends with the verdict. Mutations: shedding with
+    /// `shed_all_draining` leaves both children forwarded; holding on the
+    /// verdict alone reopens admission at the first lapse.
+    #[test]
+    fn a_held_uplink_sheds_its_relay_children_and_admits_none_until_the_budget_lifts() {
+        let mut a = relaying_a();
+        a.sim_now_ms = Some(10_000);
+        assert_eq!(a.relaying_for(), 2);
+        a.set_budget_in_force(true);
+        assert!(!a.relay_held(), "a budget alone holds nothing");
+        assert!(!a.relays[&s(7)].admit_closed());
+        a.set_uplink_stall(true);
+        assert!(a.relay_held());
+        let mut shed = sheds(&a.pending_out);
+        shed.sort();
+        assert_eq!(
+            shed,
+            vec![
+                ("b".to_owned(), ShedReason::OverCommitted),
+                ("c".to_owned(), ShedReason::OverCommitted)
+            ]
+        );
+        assert!(a.relay_children(s(7)).is_empty(), "nothing left forwarded");
+        assert!(a.relays[&s(7)].admit_closed(), "admits none");
+        assert!(a
+            .labels
+            .contains(&crate::observability::ALM_RELAY_HOLD_SHED));
+        assert!(a
+            .forward_exclude(s(7), 1, 1, "x", "x", &["b".to_owned()], true)
+            .is_none());
+        // The verdict lapses (no detection past the latch, no drain), the
+        // budget still in force: still held.
+        a.sim_now_ms = Some(10_000 + UPLINK_STALL_LATCH_MS + 1);
+        a.set_uplink_stall(false);
+        assert!(!a.uplink_stalled());
+        assert!(a.relay_held(), "held through the budget");
+        assert!(a.relays[&s(7)].admit_closed());
+        // The budget lifts (its own clear span passed): released.
+        a.set_budget_in_force(false);
+        assert!(!a.relay_held());
+        assert!(!a.relays[&s(7)].admit_closed(), "admission reopens");
+        // With no budget at all, the hold ends with the verdict.
+        a.set_uplink_stall(true);
+        assert!(a.relay_held());
+        a.sim_now_ms = Some(20_000 + UPLINK_STALL_LATCH_MS);
+        a.set_uplink_stall(false);
+        assert!(!a.relay_held());
     }
 
     /// Calls cut — `set_relay(false)` mid-call: every child is shed
