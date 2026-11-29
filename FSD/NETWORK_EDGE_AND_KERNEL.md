@@ -209,7 +209,55 @@ constraint: retryable unless the kernel says never.
 
 ## 6. The census
 
-To be filled.
+Taken 2026-11-29, read-only, over the v45.3.1 source: about 265 sites where edge decides
+whether something goes to, is accepted from, or is kept for a party (183 as table rows, the
+rest summarised by slice). Rows came from five parallel readers and were not all re-read. The
+full table is held on a local branch and is not published until its candidate gaps are
+triaged; persist and the kernel read it in place. What it shows, by structure:
+
+**1. Persist's audience answer is asked in three places only.** The replication bridge, the
+wrap courier, and the first-party check for key grants. The transport, `edge.rs`, the blob
+swarm and calls each decide audience from something else: the scope address table, the group's
+MLS leaves, a scope carried in a policy blob, or a list the host supplies.
+
+**2. Around persist's answer, replication adds its own conditions.** Before it: the node's own
+projection, a pause, quarantine, the accord relay rule, the send-set reach, and a first-contact
+narrowing. After it: a rooted floor with three carve-outs, serve capability, the producer's
+recipient capability, and per-recipient trace consent. One site bypasses it for a first party.
+A subject pull skips it except for key grants.
+
+**3. The same question is asked in several places with different code.**
+
+| Question | Separate implementations |
+|---|---|
+| Is this peer rooted with us | Three, with different rules (owners and a validity check; raw keys and no validity check; the announce chain and post-quantum links) |
+| May this route row go to this peer | Five sites: fetch, advertise for the publish set, advertise for relayable third-party routes, and two in the transport |
+| Who is in this group | Seven: persist's group-plane answer, the scope address table, projection recipients, a roster walk, MLS leaves with owners, the older call stack's member check, a policy-blob scope |
+| Is this my own node | Four |
+| Has this subject consented | Seven |
+| Is this node a seat | Four |
+| First contact from a stranger | Five doors, each with its own budget or shape |
+| Is this blob withdrawn | Three |
+
+Advertise and fetch also apply their gates in different orders, so a row several gates refuse
+is recorded under a different first reason on each path.
+
+**4. About ninety sites read only rows, a peer key and instants.** These are the direct
+candidates to become a `route` call (list A).
+
+**5. About ninety more read local state that changes whether something may go** (list B): a
+memo's lifetime, a host-supplied list, a flag, a cap, whether a gate or table is installed.
+Each is a rule stated nowhere but in edge. Some are deliberate and documented staged states
+(a gate that is off until a table is installed, and says so once in the log). Each is to be
+classed as: a rule for the Constitution to state, storage (a quota or a lapse), or a defect.
+
+**6. Terminal refusals** (list D) are listed per site for the retryable-refusal audit.
+
+**What it changes in the asks.** K1 is larger than "replace the replication selectors": the
+blob swarm, calls and the transport never ask persist at all, so `route` has four more
+callers than section 4 assumed. The group-membership row of the table above is the strongest
+single case for one answer (K4, K6). The "rooted" row is a defect to fix whatever the kernel
+schedules.
 
 ## 7. Order
 
