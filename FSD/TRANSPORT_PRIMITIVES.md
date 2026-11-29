@@ -477,6 +477,9 @@ What follows for the transport:
 3. **A row's names are the transport's keys.** The statement id and the row id are what
    replication asks for, what a receipt names and what a verification answer is cached under.
    The transport invents no identifier of its own for a row.
+   One caution from CIRISVerify (v23.8.0): the unprotected header is not part of either id, so
+   two statements that differ only there share one id. A transport that de-duplicates by id
+   must decide what it does with the second, and must never rewrite a header in passing.
 4. **Erasable members and disclosures travel beside the statement,** outside the signed bytes,
    as the draft states. The frame has a place for them.
 5. **What the transport itself signs for others is a row of a registered family** (an
