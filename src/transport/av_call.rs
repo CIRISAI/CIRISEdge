@@ -218,6 +218,19 @@ const DIAL_BACKOFF_MIN: Duration = Duration::from_secs(1);
 const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(8);
 /// How long a publisher's link may take to name its stream.
 const HELLO_BUDGET: Duration = Duration::from_secs(10);
+/// 46.0 (model `LinkPath.tla`: `AtMostOneLeg`, `OneLegAtEnd`, `NoWastedLink`,
+/// `StuckIsRaced`, `StuckAlwaysRaced`) — a member that dials this node proves
+/// its call address stands NOW,
+/// so this node's own dial to it, if it has been in flight at least this
+/// long, may be stuck on the no-path establish timeout from before the
+/// address stood (5 s at an early joiner's setup) and a second dial races
+/// it. A dial younger than this is not stuck: on a path that stands, a link,
+/// its transit KEX and the hello take well under a second (about 100 ms on
+/// loopback, a few hundred on a phone's cellular uplink). Racing it only
+/// loses: the loser's link and its PQC transit KEX are wasted, it closes with
+/// no hello, and the member reads "the link named no stream" (the iOS QA
+/// run on v45.3.1, two members joining together).
+const RACE_AFTER_IN_FLIGHT: Duration = Duration::from_secs(1);
 /// Calls cut — how long a member with no direct path waits for the mesh to
 /// relay it before `MediaPathFailed` fires: an offer each second, a subscribe
 /// and its admit, and the selector's first choice, with margin.
@@ -1958,6 +1971,14 @@ struct Shared {
     /// dialled this node meanwhile, so its call address stands, and the first
     /// dial may be waiting out a no-path establish timeout from before it did.
     racing_dial: StdMutex<std::collections::HashSet<String>>,
+    /// 46.0 — when each leg dial in flight began ([`RACE_AFTER_IN_FLIGHT`]).
+    dial_started: StdMutex<HashMap<String, Instant>>,
+    /// 46.0 — members that dialled this node while its own dial to them was
+    /// young: the race is owed, and runs when that dial turns
+    /// [`RACE_AFTER_IN_FLIGHT`] old if it is still in flight (model
+    /// `LinkPath.tla`, `StuckAlwaysRaced`: without it an early joiner whose
+    /// dial has no path waits out the whole establish timeout).
+    racing_owed: StdMutex<std::collections::HashSet<String>>,
     /// ALM C3 — must-arrive frames (answers, subscribes) a link refused,
     /// per member, in order: one worker per member retries the front, and a
     /// newer frame queues behind it. Independent retries reordered answers
@@ -2742,6 +2763,8 @@ impl Call {
             path_up_mid_dial: StdMutex::new(std::collections::HashSet::new()),
             evidence_at: StdMutex::new(HashMap::new()),
             racing_dial: StdMutex::new(std::collections::HashSet::new()),
+            dial_started: StdMutex::new(HashMap::new()),
+            racing_owed: StdMutex::new(std::collections::HashSet::new()),
             c3_pending: StdMutex::new(HashMap::new()),
             lost_legs: StdMutex::new(std::collections::HashSet::new()),
             reannounce_skipped: StdMutex::new(HashMap::new()),
@@ -4911,7 +4934,40 @@ fn dial_now_if_backing_off(shared: &Arc<Shared>, peer: &str, why: &'static str) 
                 // the dial in flight may sit out the whole no-path establish
                 // timeout from before it did (5 s at every early joiner's
                 // setup). A second dial races it; the loser closes its link.
+                // Not a young dial, which is not stuck (`RACE_AFTER_IN_FLIGHT`);
+                // a roll races whatever the age: the dial in flight was aimed
+                // at the previous epoch's address.
+                let started = Shared::lock(&shared.dial_started).get(&peer).copied();
+                let young = why == RACE_ON_INBOUND
+                    && started
+                        .is_some_and(|at| now.saturating_duration_since(at) < RACE_AFTER_IN_FLIGHT);
+                if young {
+                    shared.count(crate::observability::AV_LEG_RACE_SKIPPED_YOUNG);
+                    // The race is owed: if the same dial is still in flight
+                    // when it turns `RACE_AFTER_IN_FLIGHT` old it is stuck,
+                    // and nothing else would come back to race it.
+                    if let (Some(at), true) = (
+                        started,
+                        Shared::lock(&shared.racing_owed).insert(peer.clone()),
+                    ) {
+                        let s = Arc::clone(shared);
+                        let m = peer.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                                at + RACE_AFTER_IN_FLIGHT,
+                            ))
+                            .await;
+                            Shared::lock(&s.racing_owed).remove(&m);
+                            let same_dial =
+                                Shared::lock(&s.dial_started).get(&m).copied() == Some(at);
+                            if same_dial {
+                                dial_now_if_backing_off(&s, &m, RACE_ON_INBOUND);
+                            }
+                        });
+                    }
+                }
                 if (why == RACE_ON_INBOUND || why == RACE_ON_ROLL)
+                    && !young
                     && Shared::lock(&shared.racing_dial).insert(peer.clone())
                 {
                     let s = Arc::clone(shared);
@@ -5058,11 +5114,13 @@ fn reconcile_legs(shared: &Arc<Shared>) {
                 }
             }
             dialling.insert(m.clone(), now + Duration::from_hours(1));
+            Shared::lock(&shared.dial_started).insert(m.clone(), now);
             in_flight += 1;
         }
         let s = Arc::clone(shared);
         tokio::spawn(async move {
             let ok = dial_leg(&s, &m).await;
+            Shared::lock(&s.dial_started).remove(&m);
             let mut dialling = Shared::lock(&s.dialling);
             if ok {
                 dialling.remove(&m);
@@ -5094,6 +5152,12 @@ fn reconcile_legs(shared: &Arc<Shared>) {
 /// the link on the publisher's roster with its seal key.
 #[allow(clippy::too_many_lines)] // one linear dial: address, link, hello, bindings, roster, C3 reader
 async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
+    // A leg another dial stood up meanwhile (a race, or the dial this one
+    // raced) needs no link: opening one costs a link setup and a transit KEX
+    // and ends in a teardown with no hello.
+    if Shared::lock(&shared.out_legs).contains_key(member) {
+        return true;
+    }
     let Some(address) =
         shared
             .lifecycle
