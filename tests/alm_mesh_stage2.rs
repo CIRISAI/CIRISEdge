@@ -1149,6 +1149,156 @@ async fn join_loaded(
     .expect("join")
 }
 
+/// **45.4 — a capped publisher stops relaying, and its relay children move.**
+/// P publishes and relays Q's stream to A, which has no leg to Q; B (a leg
+/// to Q and to A) turns relaying on, so A has somewhere to go. P's uplink is
+/// then capped at 1.3 copies of one stream while P and Q both publish. P
+/// stops forwarding Q's stream within `STOP_BOUND` of the cap (the stall
+/// verdict, at most ~1.45 s on this leg's evidence, plus its watch tick)
+/// and forwards none of it for the rest of the cap, though the verdict
+/// lapses whenever P's one kept copy drains its queue (the hold lasts while
+/// the budget is in force). A re-parents to B, never parentless for more
+/// than the bound the pump witness holds (`PARENTLESS_MAX`, 1.5 s), and
+/// hears Q's stream again.
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_capped_publisher_stops_relaying_and_its_relay_children_move() {
+    const STOP_BOUND: Duration = Duration::from_secs(3);
+    const PARENTLESS_MAX: Duration = Duration::from_millis(1500);
+    const CAP: Duration = Duration::from_secs(20);
+    let _call = one_call().await;
+    let tag = "alm2-relayhold";
+    let uplink = CappedUplink::new();
+    // 0 = P (capped), 1 = Q, 2 = A, 3 = B. A and Q share no leg.
+    let (nodes, groups, _tmp) = topo_capped(
+        tag,
+        4,
+        4,
+        &[(0, 1), (0, 2), (0, 3), (1, 3), (2, 3)],
+        None,
+        Some((0, Arc::clone(&uplink))),
+    )
+    .await;
+    let (p, q, a) = (&nodes[0], &nodes[1], &nodes[2]);
+    let mut cp = join_loaded(p, &groups[0], tag, relay_opts(), None).await;
+    let mut cq = join_loaded(q, &groups[1], tag, CallOptions::default(), None).await;
+    let ca = join_loaded(a, &groups[2], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(&nodes[3], &groups[3], tag, CallOptions::default(), None).await;
+    wait_legs(&cp, 3).await;
+    wait_legs(&cq, 2).await;
+    wait_legs(&ca, 2).await;
+    wait_legs(&cb, 3).await;
+    let x = cq.stream();
+    let pid = p.key.key_id.clone();
+    let bid = nodes[3].key.key_id.clone();
+    // Q's frames at A, counted as they arrive.
+    let mut a_calls = vec![ca];
+    let heard = count_frames_from(&mut a_calls, &q.key.key_id);
+    let ca = &a_calls[0];
+    let (szp, szq) = (
+        cp.chunk_plaintext_budget().unwrap_or(240).min(600),
+        cq.chunk_plaintext_budget().unwrap_or(240).min(600),
+    );
+    let frames = |seq: &mut u64| {
+        let mut bp = body("p", *seq);
+        bp.resize(szp, b'.');
+        let mut bq = body("q", *seq);
+        bq.resize(szq, b'.');
+        *seq += 1;
+        (bp, bq)
+    };
+    let mut seq = 0u64;
+    // Both publish, 30 Hz, until A hears Q's stream through P.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let through_p = loop {
+        let (bp, bq) = frames(&mut seq);
+        let _ = cp.publish(Frame::opaque(bp)).await;
+        let _ = cq.publish(Frame::opaque(bq)).await;
+        tokio::time::sleep(Duration::from_millis(33)).await;
+        if primary_for(ca, x).as_deref() == Some(pid.as_str()) && cp.alm_counts().forwarded > 0 {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+    };
+    assert!(
+        through_p,
+        "A hears Q through P: {:?}; P's log {:?}",
+        ca.alm_parents(),
+        cp.alm_log()
+    );
+    // B offers relay: A's way round.
+    cb.set_relay(true).await;
+    let end = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < end {
+        let (bp, bq) = frames(&mut seq);
+        let _ = cp.publish(Frame::opaque(bp)).await;
+        let _ = cq.publish(Frame::opaque(bq)).await;
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    // The cap: 1.3 copies of one stream (as the shed witness).
+    let copy_kbit = (szp as u64 + 170) * 8 * 30 / 1000;
+    uplink.cap_kbit(copy_kbit * 13 / 10);
+    let cap_on = tokio::time::Instant::now();
+    let mut last_forward: Option<Duration> = None;
+    let mut forwarded = cp.alm_counts().forwarded;
+    let mut parentless_since: Option<tokio::time::Instant> = None;
+    let mut longest_parentless = Duration::ZERO;
+    let mut heard_late = None;
+    let mut k = 0u64;
+    while cap_on.elapsed() < CAP {
+        let (bp, bq) = frames(&mut seq);
+        let _ = cp.publish(Frame::opaque(bp)).await;
+        let _ = cq.publish(Frame::opaque(bq)).await;
+        tokio::time::sleep(Duration::from_millis(33)).await;
+        k += 1;
+        if k % 3 != 0 {
+            continue;
+        }
+        let f = cp.alm_counts().forwarded;
+        if f > forwarded {
+            last_forward = Some(cap_on.elapsed());
+            forwarded = f;
+        }
+        match (primary_for(ca, x), parentless_since) {
+            (None, None) => parentless_since = Some(tokio::time::Instant::now()),
+            (None, Some(t)) => longest_parentless = longest_parentless.max(t.elapsed()),
+            (Some(_), _) => parentless_since = None,
+        }
+        if heard_late.is_none() && cap_on.elapsed() + Duration::from_secs(5) >= CAP {
+            heard_late = Some(heard.read()[0]);
+        }
+    }
+    let heard_late = heard_late.unwrap_or_default();
+    let heard_end = heard.read()[0];
+    let parent = primary_for(ca, x);
+    let context = format!(
+        "last forward {last_forward:?} after the cap; P held {}; longest parentless \
+         {longest_parentless:?}; A's parent is B {}, is P {}; A heard Q {heard_late} then \
+         {heard_end}; P counts {:?}; P stall {}; relay-hold sheds {}",
+        cp.relay_held(),
+        parent.as_deref() == Some(bid.as_str()),
+        parent.as_deref() == Some(pid.as_str()),
+        cp.alm_counts(),
+        av(&p.metrics, "alm_uplink_stall"),
+        av(&p.metrics, "relay_shed:uplink_held"),
+    );
+    eprintln!("[relay hold] {context}");
+    assert!(
+        last_forward.is_none_or(|t| t <= STOP_BOUND),
+        "P forwarded Q's stream past the bound: {context}"
+    );
+    assert!(
+        longest_parentless <= PARENTLESS_MAX,
+        "A parentless too long: {context}"
+    );
+    assert_eq!(parent.as_deref(), Some(bid.as_str()), "{context}");
+    assert!(heard_end > heard_late, "A hears Q through B: {context}");
+    drop(heard);
+    drop(a_calls);
+}
+
 fn relay_opts() -> CallOptions {
     CallOptions {
         relay: true,

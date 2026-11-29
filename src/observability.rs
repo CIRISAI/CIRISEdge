@@ -1108,6 +1108,10 @@ pub const ALM_SHED: &str = "alm_shed";
 /// ALM C2 — a child shed because this node turned relaying off
 /// (`Call::set_relay(false)`). The wire says `relay_shed:upstream_lost`.
 pub const ALM_RELAY_OFF_SHED: &str = "relay_shed:relay_off";
+/// 45.4 — a relay child shed because this node's own uplink is held (the
+/// stall verdict rose, and the egress budget it set is still in force). The
+/// wire says `relay_shed:over_committed`.
+pub const ALM_RELAY_HOLD_SHED: &str = "relay_shed:uplink_held";
 /// G8 — this node's uplink stalled: its legs' Channels held messages
 /// unproved past `UPLINK_STALL_MS` on two legs or more. Counted on the rise.
 pub const ALM_UPLINK_STALL: &str = "alm_uplink_stall";
@@ -3199,6 +3203,7 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     ALM_REFUSE_SERVE_SEAT,
     ALM_SHED,
     ALM_RELAY_OFF_SHED,
+    ALM_RELAY_HOLD_SHED,
     ALM_UPLINK_STALL,
     ALM_DRAIN_ENTERED,
     AV_BULK_DEFERRED_DRAIN,

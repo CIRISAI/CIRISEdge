@@ -2995,6 +2995,13 @@ impl Call {
         (a.relay_capable(), a.relaying_for())
     }
 
+    /// 45.4 — whether this node holds all relay work now: its uplink's
+    /// stall verdict rose and the egress budget it set is still in force.
+    #[must_use]
+    pub fn relay_held(&self) -> bool {
+        Shared::lock(&self.shared.alm).relay_held()
+    }
+
     /// ALM stage 2 — what the controller counted on this call.
     #[must_use]
     pub fn alm_counts(&self) -> AlmCounts {
@@ -4417,6 +4424,9 @@ fn uplink_backlog(
     let budget = shared.transport.egress_budget();
     budget.observe(reading);
     shared.transport.follow_egress_budget();
+    // 45.4 — the relay hold lasts while the budget the backlog set is in
+    // force (`AlmState::update_relay_hold`).
+    Shared::lock(&shared.alm).set_budget_in_force(budget.rate_bps().is_some());
     stamp_own_backlog(shared);
     if let Some(m) = &shared.metrics {
         m.telemetry.set_uplink_backlog_ms(reading.unwrap_or(0));
