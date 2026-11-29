@@ -935,6 +935,56 @@ fn scheduler_class() -> leviculum_std::EgressClass {
 /// witnesses pass.
 const EGRESS_PACE_OVER_BUDGET: f64 = 2.0;
 
+/// 45.4 (item 8) — the rate the egress scheduler carries that the budget
+/// does not admit as media: every class but audio and video (call control,
+/// proofs, link setup, announces, bulk), bits/s over the last second.
+#[derive(Debug, Default)]
+struct UnbudgetedRate {
+    /// The last sample: when, and the non-media bytes sent so far.
+    last: Option<(std::time::Instant, u64)>,
+    /// The rate (bits/s), smoothed over about a second.
+    bps: f64,
+}
+
+impl UnbudgetedRate {
+    /// Fold the scheduler's cumulative non-media bytes `sent` at `now`.
+    #[allow(clippy::cast_precision_loss)]
+    fn fold(&mut self, now: std::time::Instant, sent: u64) -> f64 {
+        if let Some((t, b)) = self.last {
+            let dt = now.saturating_duration_since(t).as_secs_f64();
+            if dt > 0.0 {
+                let inst = sent.saturating_sub(b) as f64 * 8.0 / dt;
+                let a = (dt / 1.0).min(1.0);
+                self.bps += a * (inst - self.bps);
+            }
+        }
+        self.last = Some((now, sent));
+        self.bps
+    }
+}
+
+/// 45.4 (items 6, 8; model R35b) — the scheduler's pacing rate for the
+/// budget `rate` (bits/s), the measured `unbudgeted` load, and whether the
+/// backlog reads clear. Never at R: the scheduler's own queue then reads as
+/// the uplink's (the budget cut on it and never lifted). At 2 × (R + the
+/// load the budget does not admit as media), so the pacer never binds
+/// before the budget does at N = 6; and unpaced while the backlog reads
+/// clear (the budget is probing; a pacer then only adds a queue of its own).
+#[must_use]
+pub(crate) fn egress_pace_bps(
+    rate: Option<f64>,
+    unbudgeted_bps: f64,
+    reads_clear: bool,
+) -> Option<u64> {
+    let r = rate?;
+    if reads_clear {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let paced = (EGRESS_PACE_OVER_BUDGET * (r + unbudgeted_bps.max(0.0))).round() as u64;
+    Some(paced.max(leviculum_std::egress::MIN_RATE_BPS))
+}
+
 /// A send refused because the frame is over the Channel's limit (leviculum
 /// 0.34 says so; it used to read `LinkFailed`). The link is alive: its MDU
 /// shrank under a frame cut earlier, on a move to a direct path.
@@ -2906,6 +2956,12 @@ pub struct ReticulumTransport {
     av_call_router: std::sync::OnceLock<Option<Arc<crate::transport::av_call::CallRouter>>>,
     /// 45.3 — [`Self::egress_budget`].
     egress_budget: crate::transport::egress_budget::EgressBudget,
+    /// 45.4 — the scheduler's unbudgeted (non-media) send rate, measured
+    /// at each [`Self::follow_egress_budget`].
+    egress_unbudgeted: std::sync::Mutex<UnbudgetedRate>,
+    /// Test seam — a pacing rate (bits/s) set in place of the budget's; 0
+    /// is none.
+    egress_pace_for_test: std::sync::atomic::AtomicU64,
     /// CC 5.3.3.5 E1 test seam — the next identity dial identifies its link
     /// only after its first sealed frames have gone out. `false` in production.
     test_identify_last: Arc<std::sync::atomic::AtomicBool>,
@@ -4444,6 +4500,8 @@ impl ReticulumTransport {
             homed_events: tokio::sync::broadcast::channel(16).0,
             av_call_router: std::sync::OnceLock::new(),
             egress_budget: crate::transport::egress_budget::EgressBudget::default(),
+            egress_unbudgeted: std::sync::Mutex::new(UnbudgetedRate::default()),
+            egress_pace_for_test: std::sync::atomic::AtomicU64::new(0),
             test_identify_last: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deferred_handshake_part: Arc::new(std::sync::Mutex::new(HashMap::new())),
             test_binding_key_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -8808,11 +8866,29 @@ impl ReticulumTransport {
     /// [`crate::transport::av_call::MEDIA_STALE_BUDGET`]).
     pub fn follow_egress_budget(&self) {
         use crate::transport::egress_budget as eb;
-        let rate = self.egress_budget.rate_bps().map(|r| {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let paced = (r * EGRESS_PACE_OVER_BUDGET).round() as u64;
-            paced.max(leviculum_std::egress::MIN_RATE_BPS)
-        });
+        use leviculum_std::EgressClass as C;
+        let stats = self.node.egress_stats();
+        let nonmedia: u64 = [C::Control, C::Proof, C::LinkSetup, C::Announce, C::Bulk]
+            .into_iter()
+            .map(|c| stats.class(c).sent_bytes)
+            .sum();
+        let unbudgeted = self
+            .egress_unbudgeted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fold(std::time::Instant::now(), nonmedia);
+        let forced = self
+            .egress_pace_for_test
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let rate = if forced > 0 {
+            Some(forced)
+        } else {
+            egress_pace_bps(
+                self.egress_budget.rate_bps(),
+                unbudgeted,
+                self.egress_budget.reads_clear(),
+            )
+        };
         if self.node.egress_rate() != rate {
             self.node.set_egress_rate(rate);
         }
@@ -8831,6 +8907,38 @@ impl ReticulumTransport {
             self.node
                 .set_egress_media_age_bound(kind, crate::transport::av_call::MEDIA_STALE_BUDGET);
         }
+    }
+
+    /// 45.4 (item 6) — how long a Control-class frame (call control, and
+    /// timed media on a Channel leg) waits in this node's own egress
+    /// scheduler now (ms), `None` while no rate is set: the part of a Channel
+    /// message's send-clock age that is this node's own pacer, not the
+    /// uplink.
+    #[must_use]
+    pub fn egress_control_queue_age_ms(&self) -> Option<u64> {
+        self.node.egress_rate()?;
+        Some(
+            self.node
+                .egress_depth()
+                .class(leviculum_std::EgressClass::Control)
+                .oldest_age_ms,
+        )
+    }
+
+    /// 45.4 (item 7) — whether this node's egress scheduler paces now (a
+    /// rate set): its own refusals are then the pacer's, not the uplink's.
+    #[must_use]
+    pub fn egress_paced(&self) -> bool {
+        self.node.egress_rate().is_some()
+    }
+
+    /// Test seam — pace the egress scheduler at `bps` whatever the budget
+    /// says (`None`: follow the budget again).
+    #[doc(hidden)]
+    pub fn set_egress_pace_for_test(&self, bps: Option<u64>) {
+        self.egress_pace_for_test
+            .store(bps.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        self.follow_egress_budget();
     }
 
     /// 45.3 (leviculum ciris.5) — the age of the oldest frame this node's

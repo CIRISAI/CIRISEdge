@@ -8048,6 +8048,64 @@ fn the_netem_pipe_cuts_the_stream_at_hdlc_frames_and_keeps_every_byte() {
 /// starts, STALE media is dropped at the sender and the egress budget comes
 /// into force. Before, `uplink_backlog` needed two outstanding legs, read
 /// `None` for ever in a two-person call, and none of the three engaged.
+/// **45.4 (item 6) — the node's own pacer is not its uplink's backlog.** A
+/// two-person call on an UNCAPPED uplink, with the egress scheduler forced
+/// to pace under the media's demand (half a copy): the scheduler's own
+/// queue fills and head-drops, but the backlog reading, aged from the wire
+/// hand-off, stays clear, so no drain starts and the budget, if it ever
+/// engages, has lifted by the end. Fails before: 45.3.1 max-ed the
+/// scheduler's queue (up to its 800 ms media bound) into the reading, the
+/// budget cut on it and held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn the_own_pacer_is_not_read_as_the_uplinks_backlog() {
+    let _call = one_call().await;
+    let tag = "alm2-pacer";
+    let (nodes, groups, _tmp) = topo(tag, 2, 2, &[(0, 1)], None).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let mut ca = join_loaded(a, &groups[0], tag, CallOptions::default(), None).await;
+    let cb = join_loaded(b, &groups[1], tag, CallOptions::default(), None).await;
+    wait_legs(&ca, 1).await;
+    wait_legs(&cb, 1).await;
+    wait_bound(&cb, 1).await;
+    let size = ca.chunk_plaintext_budget().unwrap_or(240).min(600);
+    let copy_bps = (u64::try_from(size).unwrap_or(600) + 170) * 8 * 30;
+    a.transport.set_egress_pace_for_test(Some(copy_bps / 2));
+    let mut seq = 0;
+    let mut in_force_at_end = false;
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(15) {
+        let mut f = body("a", seq);
+        f.resize(size, b'.');
+        let _ = ca.publish(Frame::opaque(f)).await;
+        seq += 1;
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    // The pacer released: the budget must lift on its own clear span.
+    a.transport.set_egress_pace_for_test(None);
+    let settle = tokio::time::Instant::now();
+    while settle.elapsed() < Duration::from_secs(6) {
+        let mut f = body("a", seq);
+        f.resize(size, b'.');
+        let _ = ca.publish(Frame::opaque(f)).await;
+        seq += 1;
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    in_force_at_end |= ca.media_budget_bps().is_some();
+    let drained = av(&a.metrics, "alm_drain_entered");
+    let context = format!(
+        "sent {seq}; drain {drained}; budget at the end {:?}",
+        ca.media_budget_bps(),
+    );
+    eprintln!("[pacer] {context}");
+    assert_eq!(drained, 0, "the own pacer started a drain: {context}");
+    assert!(
+        !in_force_at_end,
+        "the budget held on the own pacer: {context}"
+    );
+    drop(cb);
+    drop(ca);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_two_person_call_under_a_capped_uplink_engages_stale_and_the_budget() {
     let _call = one_call().await;

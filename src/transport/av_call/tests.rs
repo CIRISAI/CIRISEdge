@@ -1199,6 +1199,62 @@ const fn out(age_ms: u64, floor_ms: u64) -> LegBacklog {
     LegBacklog::Outstanding { age_ms, floor_ms }
 }
 
+/// **45.4 (items 6, 8) — the backlog is aged from the wire, and the pacer
+/// never binds at R.** A Channel message that waited in this node's own
+/// scheduler reads that wait off its age: under a pacer holding the queue
+/// (300 ms of control wait) and an uncapped uplink (a 40 ms RTT), the
+/// reading stays clear, and a budget in force sees nothing over its cut
+/// bound, probes up and lifts once under-used for its clear span. Fails
+/// before: 45.3.1 read the 340 ms age (and max-ed the scheduler's own
+/// queue in), cut on it, and never lifted. The pace: none without a
+/// budget, none while the backlog reads clear, else 2 × (R + the
+/// unbudgeted load), never R.
+#[test]
+fn the_backlog_is_read_net_of_the_own_scheduler_and_the_budget_lifts() {
+    use crate::transport::egress_budget as eb;
+    use crate::transport::reticulum::egress_pace_bps;
+    assert_eq!(net_of_scheduler(340, 300), 40);
+    assert_eq!(net_of_scheduler(100, 300), 0);
+    let reading = || backlog_reading(&[out(net_of_scheduler(340, 300), 40), LegBacklog::Clear]);
+    assert_eq!(reading(), Some(0));
+    let mut b = eb::BudgetCore::default();
+    // A budget in force (a cap that has since lifted): 500 kbit/s, used
+    // well under it.
+    b.observe(0, Some(1_000));
+    assert!(b.rate_bps().is_some());
+    let mut lifted_at = None;
+    for t in (250..20_000u64).step_by(250) {
+        let _ = b.take(t, eb::Class::Video, 1_000.0);
+        b.observe(t, reading());
+        assert!(b.reads_clear());
+        if b.rate_bps().is_none() {
+            lifted_at = Some(t);
+            break;
+        }
+    }
+    let at = lifted_at.expect("the budget lifts");
+    assert!(at <= 250 + eb::LIFT_AFTER_MS + 2_000, "lifted at {at} ms");
+    // The pace.
+    assert_eq!(egress_pace_bps(None, 50_000.0, false), None);
+    assert_eq!(egress_pace_bps(Some(300_000.0), 50_000.0, true), None);
+    assert_eq!(
+        egress_pace_bps(Some(300_000.0), 50_000.0, false),
+        Some(700_000)
+    );
+}
+
+/// **45.4 (item 7) — a pacer's refusal is not the uplink's.** A datagram
+/// refused while the scheduler paces is the node's own queue; unpaced, or
+/// on a Channel leg (its window of unproved messages), the uplink's.
+/// Fails before: 45.3.1 fed every refusal to the meter.
+#[test]
+fn a_pacer_refusal_is_kept_out_of_the_uplink_meter() {
+    assert!(!refusal_is_the_uplinks(true, true));
+    assert!(refusal_is_the_uplinks(true, false));
+    assert!(refusal_is_the_uplinks(false, true));
+    assert!(refusal_is_the_uplinks(false, false));
+}
+
 /// **R25, one leg** — a two-person call's one leg is read: before, the
 /// reading needed two outstanding legs and a two-person call never drained,
 /// held STALE media or engaged the budget. With two legs or more it needs
