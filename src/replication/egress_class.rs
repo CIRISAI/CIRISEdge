@@ -69,6 +69,149 @@ pub const FIRST_FAMILIES: &[(&str, &str)] = &[
     ("ownership:", crate::observability::AV_FIRST_BYTES_OWNERSHIP),
 ];
 
+/// 45.4 — the stems edge sees on the wire that neither class list names,
+/// each counted under its own `first_bytes:<stem>` label (a FIXED table:
+/// the prefix only, never a row's content, so the label set is bounded). A
+/// row under none of these, and in neither list, is
+/// `first_bytes:unknown_dimension`. Counting only: the class of every stem
+/// here is FIRST (what edge cannot place), unchanged.
+pub const UNPLACED_STEMS: &[(&str, &str)] = &[
+    ("cosign:", crate::observability::AV_FIRST_BYTES_STEM_COSIGN),
+    (
+        "group:roster:",
+        crate::observability::AV_FIRST_BYTES_STEM_GROUP_ROSTER,
+    ),
+    (
+        "holds_bytes:",
+        crate::observability::AV_FIRST_BYTES_STEM_HOLDS_BYTES,
+    ),
+    (
+        "custody:",
+        crate::observability::AV_FIRST_BYTES_STEM_CUSTODY,
+    ),
+    (
+        "delivery_receipt:",
+        crate::observability::AV_FIRST_BYTES_STEM_DELIVERY_RECEIPT,
+    ),
+    (
+        "identity:occurrence_revocation:",
+        crate::observability::AV_FIRST_BYTES_STEM_IDENTITY_OCCURRENCE_REVOCATION,
+    ),
+    (
+        "identity:occurrence:",
+        crate::observability::AV_FIRST_BYTES_STEM_IDENTITY_OCCURRENCE,
+    ),
+    (
+        "identity:canonical_binding:",
+        crate::observability::AV_FIRST_BYTES_STEM_IDENTITY_CANONICAL_BINDING,
+    ),
+    (
+        "self:delegates_to:",
+        crate::observability::AV_FIRST_BYTES_STEM_SELF_DELEGATES_TO,
+    ),
+    (
+        "transport:reachability:",
+        crate::observability::AV_FIRST_BYTES_STEM_TRANSPORT_REACHABILITY,
+    ),
+    (
+        "transport:canonical_rebind:",
+        crate::observability::AV_FIRST_BYTES_STEM_TRANSPORT_CANONICAL_REBIND,
+    ),
+    (
+        "key_boundary:",
+        crate::observability::AV_FIRST_BYTES_STEM_KEY_BOUNDARY,
+    ),
+    (
+        "community:listing:",
+        crate::observability::AV_FIRST_BYTES_STEM_COMMUNITY_LISTING,
+    ),
+    (
+        "quarantine:",
+        crate::observability::AV_FIRST_BYTES_STEM_QUARANTINE,
+    ),
+    ("ledger:", crate::observability::AV_FIRST_BYTES_STEM_LEDGER),
+    (
+        "credits:",
+        crate::observability::AV_FIRST_BYTES_STEM_CREDITS,
+    ),
+    (
+        "capacity_assurance:",
+        crate::observability::AV_FIRST_BYTES_STEM_CAPACITY_ASSURANCE,
+    ),
+    (
+        "trace_summary:",
+        crate::observability::AV_FIRST_BYTES_STEM_TRACE_SUMMARY,
+    ),
+    (
+        "identity_amendment:",
+        crate::observability::AV_FIRST_BYTES_STEM_IDENTITY_AMENDMENT,
+    ),
+    (
+        "deferral:",
+        crate::observability::AV_FIRST_BYTES_STEM_DEFERRAL,
+    ),
+    (
+        "wa_adjudication:",
+        crate::observability::AV_FIRST_BYTES_STEM_WA_ADJUDICATION,
+    ),
+    (
+        "mesh_config:",
+        crate::observability::AV_FIRST_BYTES_STEM_MESH_CONFIG,
+    ),
+    (
+        "takedown_notice:",
+        crate::observability::AV_FIRST_BYTES_STEM_TAKEDOWN_NOTICE,
+    ),
+    (
+        "licensure:",
+        crate::observability::AV_FIRST_BYTES_STEM_LICENSURE,
+    ),
+    ("config:", crate::observability::AV_FIRST_BYTES_STEM_CONFIG),
+    ("goal:", crate::observability::AV_FIRST_BYTES_STEM_GOAL),
+    (
+        "hard_case:",
+        crate::observability::AV_FIRST_BYTES_STEM_HARD_CASE,
+    ),
+    (
+        "detection:",
+        crate::observability::AV_FIRST_BYTES_STEM_DETECTION,
+    ),
+    (
+        "settlement:",
+        crate::observability::AV_FIRST_BYTES_STEM_SETTLEMENT,
+    ),
+    ("census:", crate::observability::AV_FIRST_BYTES_STEM_CENSUS),
+    ("ballot:", crate::observability::AV_FIRST_BYTES_STEM_BALLOT),
+    (
+        "observation:",
+        crate::observability::AV_FIRST_BYTES_STEM_OBSERVATION,
+    ),
+    (
+        "lineage_witness:",
+        crate::observability::AV_FIRST_BYTES_STEM_LINEAGE_WITNESS,
+    ),
+    (
+        "collection:",
+        crate::observability::AV_FIRST_BYTES_STEM_COLLECTION,
+    ),
+    (
+        "device:label",
+        crate::observability::AV_FIRST_BYTES_STEM_DEVICE_LABEL,
+    ),
+    (
+        "rendezvous:",
+        crate::observability::AV_FIRST_BYTES_STEM_RENDEZVOUS,
+    ),
+    (
+        "peer_reachability:",
+        crate::observability::AV_FIRST_BYTES_STEM_PEER_REACHABILITY,
+    ),
+    (
+        "delivery:",
+        crate::observability::AV_FIRST_BYTES_STEM_DELIVERY,
+    ),
+];
+
 /// Dimension prefixes positively known to be BULK: conversation and its
 /// history, file holdings, and the scoring, capacity and health planes.
 pub const BULK_PREFIXES: &[&str] = &[
@@ -153,9 +296,23 @@ pub fn class_of(msg: &ReplicationMessage) -> SendClass {
     }
 }
 
+/// 45.4 — the `av_plane` label of a dimension in neither class list: its
+/// [`UNPLACED_STEMS`] label, else `first_bytes:unknown_dimension`.
+#[must_use]
+pub fn stem_label(dimension: &str) -> &'static str {
+    UNPLACED_STEMS
+        .iter()
+        .find(|(p, _)| dimension.starts_with(p))
+        .map_or(
+            crate::observability::AV_FIRST_BYTES_UNKNOWN_DIMENSION,
+            |(_, l)| l,
+        )
+}
+
 /// 45.3 — the `av_plane` label a FIRST message's bytes are counted under:
-/// the family prefix of its first FIRST row (an Attestation Deliver), or
-/// `first_bytes:unknown_dimension` for a row edge cannot place, or
+/// the family prefix of its first FIRST row (an Attestation Deliver), the
+/// [`UNPLACED_STEMS`] label of a row edge cannot place (45.4), else
+/// `first_bytes:unknown_dimension`, or
 /// `first_bytes:other_kind` for a non-Attestation kind. Prefix labels only.
 #[must_use]
 pub fn family_of(msg: &ReplicationMessage) -> &'static str {
@@ -173,7 +330,7 @@ pub fn family_of(msg: &ReplicationMessage) -> &'static str {
                     return label;
                 }
                 if !BULK_PREFIXES.iter().any(|p| dim.starts_with(p)) {
-                    return crate::observability::AV_FIRST_BYTES_UNKNOWN_DIMENSION;
+                    return stem_label(&dim);
                 }
             }
             crate::observability::AV_FIRST_BYTES_UNKNOWN_DIMENSION
@@ -284,5 +441,58 @@ mod tests {
             })),
             crate::observability::AV_FIRST_BYTES_OTHER_KIND
         );
+    }
+
+    /// 45.4 — a row in neither list is counted by its stem from the fixed
+    /// table, prefix only; a stem outside the table stays
+    /// `unknown_dimension`; the class of each is still FIRST (counting
+    /// only). Every stem label is a registered `av_plane` key, distinct, and
+    /// no table stem is a FIRST or BULK prefix (a stem placed by a class list
+    /// is never counted here). Fails before: every such row read
+    /// `unknown_dimension`.
+    #[test]
+    fn an_unplaced_row_is_counted_by_its_stem() {
+        let cases = [
+            ("cosign:signature:v1", "first_bytes:cosign"),
+            ("group:roster:v1", "first_bytes:group_roster"),
+            ("holds_bytes:sha256:0a", "first_bytes:holds_bytes"),
+            ("custody:ack:v1", "first_bytes:custody"),
+            ("delivery_receipt:abc:v1", "first_bytes:delivery_receipt"),
+            ("delivery:x", "first_bytes:delivery"),
+            (
+                "identity:occurrence_revocation:v1",
+                "first_bytes:identity_occurrence_revocation",
+            ),
+            ("identity:occurrence:v1", "first_bytes:identity_occurrence"),
+            ("self:delegates_to:v1", "first_bytes:self_delegates_to"),
+            ("key_boundary:self:v1", "first_bytes:key_boundary"),
+            ("trace_summary:x:v1", "first_bytes:trace_summary"),
+            ("capacity_assurance:x", "first_bytes:capacity_assurance"),
+            ("device:label", "first_bytes:device_label"),
+        ];
+        for (dim, label) in cases {
+            assert_eq!(family_of(&deliver(&[dim])), label, "{dim}");
+            assert_eq!(class_of(&deliver(&[dim])), SendClass::First, "{dim}");
+        }
+        assert_eq!(
+            family_of(&deliver(&["zzz:new_family:v1"])),
+            crate::observability::AV_FIRST_BYTES_UNKNOWN_DIMENSION
+        );
+        let mut labels: Vec<&str> = UNPLACED_STEMS.iter().map(|(_, l)| *l).collect();
+        for l in &labels {
+            assert!(crate::observability::AV_PLANE_LABELS.contains(l), "{l}");
+        }
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), UNPLACED_STEMS.len(), "labels distinct");
+        for (p, _) in UNPLACED_STEMS {
+            assert!(
+                !FIRST_PREFIXES
+                    .iter()
+                    .chain(BULK_PREFIXES)
+                    .any(|q| p.starts_with(q)),
+                "{p} is placed by a class list"
+            );
+        }
     }
 }
