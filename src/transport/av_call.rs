@@ -3019,6 +3019,12 @@ impl Call {
         Shared::lock(&self.shared.alm).tier()
     }
 
+    /// Test seam: the 45.4 sender fixes off (the bench's before).
+    #[doc(hidden)]
+    pub fn set_tx_fixes_off_for_test(&self, off: bool) {
+        Shared::lock(&self.shared.alm).set_tx_fixes_off_for_test(off);
+    }
+
     /// Test seam: rows DR, STALE and AGE off (the bench's baseline).
     #[doc(hidden)]
     pub fn set_drain_off_for_test(&self, off: bool) {

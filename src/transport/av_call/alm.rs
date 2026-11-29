@@ -402,6 +402,9 @@ pub(super) struct AlmState {
     /// 45.4 — the call's egress budget is in force (its rate set), as the
     /// watch tick last read it.
     budget_in_force: bool,
+    /// Test seam: the 45.4 sender fixes (the relay hold, the onset probe)
+    /// off, for the bench's before/after.
+    tx_fixes_off_for_test: bool,
     /// 45.3 row DR — [`UplinkDrain`].
     drain: UplinkDrain,
     /// Test seam: rows DR, STALE and AGE off (the backlog is still read).
@@ -677,6 +680,7 @@ impl AlmState {
             uplink_stall_seen_ms: None,
             relay_hold: false,
             budget_in_force: false,
+            tx_fixes_off_for_test: false,
             drain: UplinkDrain::default(),
             drain_off_for_test: false,
             pending_out: Vec::new(),
@@ -715,6 +719,12 @@ impl AlmState {
         changed
     }
 
+    /// Test seam: the 45.4 sender fixes off (`true`) or back on.
+    pub(super) fn set_tx_fixes_off_for_test(&mut self, off: bool) {
+        self.tx_fixes_off_for_test = off;
+        self.update_relay_hold();
+    }
+
     /// Test seam: turn rows DR, STALE and AGE off (`true`) or back on.
     pub(super) fn set_drain_off_for_test(&mut self, off: bool) {
         self.drain_off_for_test = off;
@@ -739,6 +749,24 @@ impl AlmState {
     /// 45.3 row DR — the last uplink backlog reading.
     pub(super) fn uplink_backlog_ms(&self) -> Option<u64> {
         self.drain.backlog_ms()
+    }
+
+    /// 45.4 (item 2a) — the legs the onset probe times: with two primary
+    /// children of the own stream or more on datagram legs, the first
+    /// [`UPLINK_STALL_LEGS`] of them in order; else none.
+    pub(super) fn onset_probe_legs(&self) -> Vec<String> {
+        let mut legs: Vec<String> = self
+            .own_children()
+            .into_iter()
+            .filter(|(p, r)| *r == Role::Primary && self.takes_datagrams(p))
+            .map(|(p, _)| p)
+            .collect();
+        if legs.len() < 2 {
+            return Vec::new();
+        }
+        legs.sort();
+        legs.truncate(UPLINK_STALL_LEGS);
+        legs
     }
 
     /// 45.3 row DR — who the backlog is read on: the members this node's own
@@ -854,7 +882,8 @@ impl AlmState {
     /// with the stall's SHED (`OverCommitted`, so each fails over), every
     /// relay admission is closed, and no relay offer goes out.
     fn update_relay_hold(&mut self) {
-        let hold = self.uplink_stall || (self.relay_hold && self.budget_in_force);
+        let hold = !self.tx_fixes_off_for_test
+            && (self.uplink_stall || (self.relay_hold && self.budget_in_force));
         let changed = hold != self.relay_hold;
         self.relay_hold = hold;
         if changed {
@@ -2839,6 +2868,35 @@ impl AlmState {
             }
         }
 
+        // 45.4 (item 2a) — the onset probe. While this node fans its own
+        // stream out to two primary children or more on DATAGRAM legs (which
+        // prove nothing) and its uplink is not stalled, the own OFFER goes
+        // every watch tick to the first [`UPLINK_STALL_LEGS`] of them (a
+        // stable choice, so each leg's send clock is continuous): the G8
+        // verdict needs a timed message on two legs to age, and the 1 s
+        // offers alone left a cap that landed mid-call unseen for up to
+        // ~1.45 s while N-1 copies queued (the 45.3.1 field: 1.2 s, 6-15 s of
+        // queue). Control-class, like every C3 frame. Once shed to one child,
+        // or stalled (the DR row's own probe takes over), it stops.
+        if !self.uplink_stall && !self.tx_fixes_off_for_test {
+            let probe = self.onset_probe_legs();
+            if !probe.is_empty() {
+                let frame = self.own_offer_frame();
+                for peer in probe {
+                    if c3_legs.contains(&peer)
+                        && !out
+                            .iter()
+                            .any(|o| o.to == peer && wire::is_periodic(&o.frame))
+                    {
+                        out.push(Outgoing {
+                            to: peer,
+                            frame: frame.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
         // Calls cut — a relay turned off keeps forwarding to its draining
         // children until each unsubscribes or its drain passes; then the
         // emptied admission goes.
@@ -3628,6 +3686,79 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// 45.4 (item 2a) — the onset probe: fanning out to two primary children
+    /// or more on datagram legs, the own OFFER goes to two of them every
+    /// watch tick (not once a second), so a cap landing mid-call is timed
+    /// within a tick; to one child, on Channel legs only, or stalled, it does
+    /// not. Mutation: the probe removed, the ticks between offers carry no
+    /// offer and the per-tick count fails.
+    #[test]
+    fn a_fanned_out_publisher_times_two_datagram_legs_every_tick() {
+        let roster: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let mut a = AlmState::new("a", s(1), &roster, false, 1);
+        a.sim_now_ms = Some(1_000);
+        let mut rng = SplitMix64(3);
+        let mut log = DecisionLog::default();
+        for p in ["b", "c", "d"] {
+            a.on_caps(p, CAPS_THIS_BUILD);
+            let _ = a.own.request(
+                0,
+                &SubscribeRequest {
+                    subscriber: p.into(),
+                    role: Role::Primary,
+                    forward_capable: false,
+                    layers: None,
+                },
+                &mut rng,
+                &mut log,
+            );
+        }
+        assert_eq!(a.onset_probe_legs(), vec!["b".to_owned(), "c".to_owned()]);
+        let legs: Vec<String> = ["b", "c", "d"].map(String::from).to_vec();
+        let own_offers = |out: &[Outgoing], to: &str| {
+            out.iter()
+                .filter(|o| {
+                    o.to == to
+                        && matches!(
+                            decode(&o.frame, "a"),
+                            Ok(WireFrame::Control(ControlFrame { stream, msg: ControlMsg::Offer(_) })) if stream == s(1)
+                        )
+                })
+                .count()
+        };
+        let _ = a.tick(&legs);
+        let (mut b, mut d) = (0, 0);
+        for k in 1..=3u64 {
+            a.sim_now_ms = Some(1_000 + 250 * k);
+            let out = a.tick(&legs);
+            b += own_offers(&out, "b");
+            d += own_offers(&out, "d");
+        }
+        assert_eq!(b, 3, "every tick between the 1 s offers");
+        assert_eq!(d, 0, "two legs only");
+        // Stalled: the probe stops (the DR row probes its kept legs).
+        a.uplink_stall = true;
+        assert!(a.onset_probe_legs().len() == 2);
+        // One datagram child: nothing to time.
+        let mut one = AlmState::new("a", s(1), &roster, false, 1);
+        one.on_caps("b", CAPS_THIS_BUILD);
+        one.on_caps("c", CAP_C3_V1 | CAP_TIMED_FRAMES);
+        for p in ["b", "c"] {
+            let _ = one.own.request(
+                0,
+                &SubscribeRequest {
+                    subscriber: p.into(),
+                    role: Role::Primary,
+                    forward_capable: false,
+                    layers: None,
+                },
+                &mut rng,
+                &mut log,
+            );
+        }
+        assert!(one.onset_probe_legs().is_empty(), "one datagram leg");
     }
 
     /// 45.4 — a node whose own uplink is held relays nothing. On the stall
