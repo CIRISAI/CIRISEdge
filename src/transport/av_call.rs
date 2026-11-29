@@ -4349,6 +4349,13 @@ fn backlog_reading(legs: &[LegBacklog]) -> Option<u64> {
     read.into_iter().min()
 }
 
+/// 45.4 (item 6) — a Channel message's send-clock age less what it waits in
+/// this node's own egress scheduler (its Control-class queue now): the age
+/// from the wire hand-off. Never below zero.
+fn net_of_scheduler(age_ms: u64, scheduler_ms: u64) -> u64 {
+    age_ms.saturating_sub(scheduler_ms)
+}
+
 /// 45.3 row DR — read the uplink backlog this tick from every out leg's
 /// send clock ([`alm::SendClock`], [`backlog_reading`]: the `inferred`
 /// reading) and from the own egress scheduler's queue (`direct`), and fold
@@ -4360,6 +4367,9 @@ fn uplink_backlog(
 ) -> HashMap<[u8; 16], LegBacklog> {
     let now = Shared::lock(&shared.alm).now_ms();
     let mut per_leg: HashMap<[u8; 16], LegBacklog> = HashMap::new();
+    // 45.4 (item 6) — what of a Channel message's age is this node's own
+    // pacer: the backlog is aged from the WIRE hand-off, not edge's send.
+    let sched_ms = shared.transport.egress_control_queue_age_ms().unwrap_or(0);
     {
         let mut clocks = Shared::lock(&shared.send_clocks);
         clocks.retain(|l, _| legs.iter().any(|(_, x)| x == l));
@@ -4374,7 +4384,7 @@ fn uplink_backlog(
             let leg = match st.oldest_unacked_seq {
                 Some(oldest) => match clock.age_of(now, oldest) {
                     Some(age_ms) => LegBacklog::Outstanding {
-                        age_ms,
+                        age_ms: net_of_scheduler(age_ms, sched_ms),
                         floor_ms: st.min_rtt_ms.unwrap_or(0),
                     },
                     None => LegBacklog::Idle,
@@ -4394,15 +4404,24 @@ fn uplink_backlog(
     // evidence, not the kept leg's alone (45.3 model R25).
     let readings: Vec<LegBacklog> = per_leg.values().copied().collect();
     let inferred = backlog_reading(&readings);
-    // 45.3 (leviculum ciris.5) — the own egress scheduler's queue, read
-    // directly, whatever the number of legs; the send clock still sees the
-    // kernel's FIFO and the path behind it. The later of the two is the
-    // backlog.
-    let direct = shared.transport.egress_own_queue_age_ms();
-    let reading = match (inferred, direct) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
+    // 45.4 (item 6) — the own egress scheduler's queue is OURS, not the
+    // uplink's: it is no longer max-ed into the reading (45.3.1 did, and a
+    // scheduler paced at 2R under the budget read as backlog, so the budget
+    // never read clear and R never lifted). Nor does it drive the drain or
+    // STALE: the scheduler head-drops its own media past the stale budget
+    // (`set_egress_media_age_bound`), so media it holds never arrives stale,
+    // and withholding own media for the node's own pacer would feed the loop.
+    let reading = inferred;
+    if tracing::enabled!(target: "ciris_edge::stamp", tracing::Level::DEBUG) {
+        tracing::debug!(
+            target: "ciris_edge::stamp",
+            node = %shared.own,
+            ?reading,
+            scheduler_ms = ?shared.transport.egress_own_queue_age_ms(),
+            control_wait_ms = sched_ms,
+            "uplink backlog net of the own scheduler"
+        );
+    }
     let changed = Shared::lock(&shared.alm).observe_uplink_backlog(reading);
     let budget = shared.transport.egress_budget();
     budget.observe(reading);
@@ -5501,6 +5520,7 @@ fn note_leg_outcomes(
     if report.iter().any(|(_, l)| matches!(l, LegSend::Parked)) {
         shared.parked_wake.notify_one();
     }
+    let paced = shared.transport.egress_paced();
     let ttl = Shared::lock(&shared.leg_ttl);
     let mut alm = Shared::lock(&shared.alm);
     let mut cong = Shared::lock(&shared.leg_cong);
@@ -5530,7 +5550,16 @@ fn note_leg_outcomes(
             }
             LegSend::Failed(AvDispatcherError::Congested) => {
                 shared.count(crate::observability::AV_CHUNK_DROPPED_CONGESTED);
-                alm.on_dropped(wire_len);
+                // 45.4 (item 7) — a datagram refused under a pacing rate is
+                // the own scheduler's refusal (its class queue full), not
+                // the uplink's: kept out of the egress meter's capacity
+                // verdict, which it held "congested" for 26 s after a lift.
+                let datagram = ttl.get(peer).is_some_and(|t| t.uses_datagrams());
+                if refusal_is_the_uplinks(datagram, paced) {
+                    alm.on_dropped(wire_len);
+                } else {
+                    shared.count(crate::observability::AV_CHUNK_REFUSED_BY_PACER);
+                }
                 e.clean = 0;
                 e.congested = e.congested.saturating_add(1);
                 if !e.shed && e.congested >= LEG_SHED_AFTER {
@@ -5543,6 +5572,16 @@ fn note_leg_outcomes(
             _ => {}
         }
     }
+}
+
+/// 45.4 (item 7) — whether a `Congested` refusal is evidence about the
+/// uplink. With a pacing rate set, leviculum's scheduler takes a datagram
+/// (Ok, queued) and refuses one only when its own class queue is full: that
+/// is this node's pacer. Unpaced, a refusal is the interface's (the
+/// datagram shed, the breaker), and a Channel's is its window of unproved
+/// messages: both the uplink's.
+const fn refusal_is_the_uplinks(datagram_leg: bool, paced: bool) -> bool {
+    !(datagram_leg && paced)
 }
 
 /// Send ALM C3 frames: on this node's own leg to the member when it has

@@ -1136,6 +1136,10 @@ pub const AV_BACKLOG_STAMP_REFUSED: &str = "av_backlog_stamp_refused";
 /// highest chunk verified of its stream: superseded, not forged, and not
 /// counted under [`AV_BACKLOG_STAMP_REFUSED`].
 pub const AV_BACKLOG_STAMP_BEHIND: &str = "av_backlog_stamp_behind";
+/// 45.4 — a media datagram the own egress scheduler refused under a pacing
+/// rate (its class queue full): the node's own pacer, kept out of the
+/// uplink meter.
+pub const AV_CHUNK_REFUSED_BY_PACER: &str = "av_chunk_refused_by_pacer";
 /// 45.3 (R31) — a stale chunk a relay forwarded on to its children as their
 /// witness that the publisher's media is late (one a stream per period).
 pub const AV_STALE_WITNESS_FORWARDED: &str = "av_stale_witness_forwarded";
@@ -3179,6 +3183,7 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     EGRESS_FIRST_ON_RESOURCE,
     AV_BACKLOG_STAMP_REFUSED,
     AV_BACKLOG_STAMP_BEHIND,
+    AV_CHUNK_REFUSED_BY_PACER,
     AV_STALE_WITNESS_FORWARDED,
     AV_FIRST_BYTES_ACCORD,
     AV_FIRST_BYTES_MEMBERSHIP,

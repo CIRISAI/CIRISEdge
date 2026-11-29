@@ -320,6 +320,13 @@ impl BudgetCore {
         self.rate
     }
 
+    /// 45.4 — whether the last backlog reading was clear (under
+    /// [`AI_BELOW_MS`]): the budget probes, and nothing needs pacing.
+    #[must_use]
+    pub fn reads_clear(&self) -> bool {
+        self.readings.back().is_none_or(|(_, b)| *b < AI_BELOW_MS)
+    }
+
     /// The bulk floor under a rate `r` (bits/s).
     #[must_use]
     pub fn floor_of(r: f64) -> f64 {
@@ -402,6 +409,12 @@ impl EgressBudget {
     #[must_use]
     pub fn media_bps(&self) -> Option<f64> {
         self.core().media_bps()
+    }
+
+    /// 45.4 — [`BudgetCore::reads_clear`].
+    #[must_use]
+    pub fn reads_clear(&self) -> bool {
+        self.core().reads_clear()
     }
 }
 
