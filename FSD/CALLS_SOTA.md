@@ -1,4 +1,4 @@
-# Calls at the state of the art
+# Real-time transport at the state of the art (worked out on calls)
 
 **Status:** design, locked for modelling 2026-11-29. Nothing here is built until the model rows in
 section 11 pass and the items marked *needs a ruling* are ruled.
@@ -26,6 +26,65 @@ behaviour and measured with the RFC 8867 (RMCAT) evaluation shapes.
 | **C3** | A constrained member uploads about one copy of its own media plus control. It relays nothing. |
 | **C4** | Ring, decline and call control never wait behind media. |
 | **Scale** | A room of at least 6, everyone publishing video, meets V1 to V3 on 2 Mbit/s uplinks. A slow receiver never costs the sender its link. |
+
+### 1.1 Calls are the hard case, not the scope
+
+Steward, 2026-11-29: audio and video are the crux this design is worked out on, and every part
+of it must apply to everything edge carries. Nothing below may be built as a call-only
+mechanism. The same estimate, pacer, tree, envelope and feedback serve three kinds of traffic,
+told apart by what each needs, not by what it is:
+
+| Kind | Examples | Needs | What "late" means |
+|---|---|---|---|
+| **Live media** | Call audio and video, screen share, a live stream | A deadline per unit; loss is tolerable, lateness is not; the rate can adapt at the source | Dropped at its deadline |
+| **Real-time events** | Game state, input, remote control, presence, cursors, sensor readings | Small, frequent, a deadline of tens of milliseconds; some must all arrive in order (commands), some only the newest matters (state) | Superseded by the next, or delivered late but in order, by its declared kind |
+| **Blobs and records** | Files, chat, replication, kept recordings | Every byte arrives; no deadline, but a fair share and a fast finish when the path is free | Never dropped; it waits |
+
+So each flow declares four things, and the machinery reads only these:
+
+1. **Deadline**: none, or milliseconds from send.
+2. **Delivery**: all in order, all in any order, or newest wins.
+3. **Adaptivity**: fixed rate, adapts to a target, or elastic (takes what is free).
+4. **Fan-out**: one recipient, or a group (which is what the tree is for).
+
+What that means for each section:
+
+- **Estimate (6).** One per member's uplink, shared by every flow on it, calls or not. A file
+  transfer and a call on the same uplink are governed by the same estimate; the transfer is the
+  elastic flow that yields.
+- **Pacer (6.2).** Orders by deadline and delivery kind, not by "audio" and "video": control,
+  then deadline flows by their deadline, then elastic flows, each elastic flow with its floor.
+  The stale drop is the deadline; a flow with none is never dropped.
+- **Telling the source (6.3).** `TargetBitrate` is the general signal for any adaptive flow: a
+  game lowers its tick rate, a screen share its frame rate, a file transfer its window.
+- **Tree (5).** Any group flow is distributed over the capacity-first tree: a live stream, a
+  game's state to its players, and a blob to the members who want it (the swarm is the same
+  problem with no deadline). A constrained member uploads one copy of whatever it originates.
+- **Packet (4).** Context comes from the signed record for every kind of content: a blob
+  chunk's context is its descriptor, an event stream's is its binding. The lean header and the
+  seal stack are one design, not a media format.
+- **Feedback (6.1).** Any receiver of any flow reports arrival timing to its sender; the
+  lower-only rule is the same.
+- **Loss protection (7).** Chosen by delivery kind: redundancy or a fast resend for deadline
+  flows, the existing reliable transfer for the rest.
+
+The targets in the table above are stated for calls because that is where they are hardest.
+The equivalents for the other kinds are in section 1.2 and are gated the same way.
+
+### 1.2 Targets for the other kinds
+
+| | Target |
+|---|---|
+| **E1** | Real-time events (64 to 256 B, 20 to 60 a second): 0.99 within 100 ms end to end on an uncapped path of up to two relay hops; under a cap, within 150 ms from 1 s after the step. |
+| **E2** | An in-order event flow never reorders and never silently loses; a newest-wins flow never delivers an older state after a newer one. |
+| **E3** | Event overhead at most 48 B a message beyond its payload. |
+| **B1** | A blob transfer alone on a path uses at least 0.9 of what the path carries, within 5 s of starting. |
+| **B2** | A blob transfer beside a call or an event flow on the same uplink never costs them A1, A2 or E1; it takes what is left and at least its floor. |
+| **B3** | A blob to a group of N costs its origin about one upload, not N. |
+| **B4** | When a cap lifts or a call ends, a waiting transfer reaches 0.9 of the path within 5 s. |
+
+These numbers are the lead's first proposal, to be corrected by the prior-art search and the
+model, and ruled by the steward.
 
 A1 and A2 hold from 1 s after a capacity step. The first second is measured and reported, not
 gated (ruled 2026-11-29): the queue that fills is the operating system's, past edge, and edge
@@ -265,6 +324,9 @@ invariants. Rows:
 | **S6 SCALE** | 6 members all publishing video on 2 Mbit/s uplinks: per-member upload, per-stream target rate | V1 to V3 |
 | **S7 LIAR** | One lying child under the 6.4 rule, with timing feedback | The stated limit holds |
 | **S8 SLOW RECEIVER** | A receiver whose loop stalls 2 s every 3 s | The sender's leg lives; audio continues |
+| **S9 CLASSES** | One uplink carrying a call, an event flow and a blob transfer at once, through the same estimate and pacer | A1, A2, E1 and B2 together; B1 and B4 when the others stop |
+| **S10 EVENTS** | In-order and newest-wins event flows over two relay hops, with loss and a cap step | E1 and E2; E3 from the packet of section 4 |
+| **S11 GROUP BLOB** | A blob to N members over the capacity-first tree against the swarm as built | B3; every member completes; a constrained origin uploads about one copy |
 | **T1 to T4 (TLC)** | Control never behind media; delivered age within bound; bulk served; no lift under a held cap; no relay duty on a constrained member | No counterexample at the stated bounds |
 
 Each row reports the nearest achievable number where a target cannot be met, and compares with
