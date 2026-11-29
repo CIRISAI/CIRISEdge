@@ -1,182 +1,438 @@
-# Prior art: pure transport cores, two-tier decision, spec = code shape, packets are packets
+# Prior art for pure transport cores: what to copy, what failed
 
-Tags: [P] primary source read (here: official docs/paper pages via search snippets of the primary page), [Pa] abstract/summary only, [S] secondhand, [M] my memory, not re-verified this session. Snippet-level reads are tagged [Pa] unless the snippet was the normative doc text itself. Nothing was read in full text; treat every [M] as needing a check before it is cited.
+## How to read this
 
-## Bottom line (what the prior art teaches)
+Every claim carries a tag:
 
-1. The fast-tier shape is converged, not novel. Every mature Rust sans-I/O core (quinn-proto, str0m, webrtc-rs `rtc`, smoltcp, Firezone's relay/connlib) uses the same four verbs: **input(event, now)**, **poll_transmit / poll_output**, **poll_timeout -> Option<Instant>**, **handle_timeout(now)**. Time is always a parameter. A timer is never a callback; it is "the earliest Instant I next want to be woken", recomputed after every input. Adopt that exact shape; do not invent `step(state,event)->(state',cmds)` as a different signature. It is the same thing with the command list replaced by a drain loop, which matters for zero-alloc hot paths (quinn passes in a caller-owned buffer).
-2. Many small cores side by side in one process need one rule above all: **drain-after-mutate**. str0m makes it a hard invariant (every mutation must be followed by draining `poll_output` until `Output::Timeout`) [Pa]. Without it, commands from core A get interleaved with inputs to core B in an order the spec never modelled, and trace replay diverges.
-3. Trace validation works when the spec is written as **"Next = disjunction of named actions, each one = one logged event"**, with the environment separated, and fails when the spec is more abstract than the code's observable steps (MongoDB 2020). The design in B is exactly the shape the successful cases (CCF, Kuppe et al., Datadog FETCh, AWS PObserve) converged on. The main risk is cost per new mechanism, not feasibility.
-4. "Layering done once" has a cautionary history. Clark–Tennenhouse ILP (fusing per-byte passes) lost; ALF (framing units the application can use, so each layer acts on whole units) won and is the root of RTP, QUIC frames, and MoQ objects. Read C as ALF plus "seal once per trust boundary", not as ILP. Do not fuse layers. Make each layer's output a typed, already-verified unit that the next layer cannot re-verify, because it gets no raw bytes.
-5. One controller per path for all classes is the QUIC/WebRTC norm. Priority and deadlines are scheduler inputs, not more pacers. Three pacers in series is the known anti-pattern. Each pacer's queue hides the others' backpressure, and the media deadline is checked against whichever queue it is stuck in.
-6. Deny-only testimony is the right rule, and the literature says why it is not enough on its own: self-reported capacity is trivially inflated (Tor); peer-measured capacity needs a trusted fraction and still leaks a measurement fingerprint; libp2p keeps scores strictly local and never gossips them. A deny-only report can still be used to attack someone (getting honest peers excluded), so it needs a cost, a scope, and a decay.
+- [P] primary source read directly (docs, spec, RFC page).
+- [Pa] primary source, abstract or summary only.
+- [S] secondhand (blog, review, forum, fork docs).
+- [M] from memory. Not checked in this session.
 
----
+No paper was read in full text. Pages were read through search excerpts. A [P] tag means the excerpt was the normative text itself. Treat every [M] as needing a check before it is cited outside this team. The "Could not verify" section at the end lists the weakest points.
 
-## 1. Sans-I/O / functional-core protocol implementations
+Design labels used below:
 
-**Python sans-io (h11, h2, wsproto)** [M]. Manifesto at sans-io.readthedocs.io (Cory Benfield, "Building Protocol Libraries The Right Way", PyCon 2016). h11 shape: `conn.receive_data(bytes)`; `conn.next_event() -> Event | NEED_DATA | PAUSED`; `conn.send(event) -> bytes`. h2 shape: `conn.receive_data(bytes) -> [events]`, `conn.data_to_send() -> bytes`. Neither takes a clock. h2 leaves timers (keepalive, settings ACK timeout) entirely to the caller, and that is the known gap: **a sans-io lib with no time input pushes protocol timing into every shell, and the shells disagree.** The Rust generation fixed this by passing `now` in. h11's `PAUSED` state is how backpressure works: the core refuses to emit more events until the caller acknowledges a state transition. h11 also deliberately keeps one connection per object and no multiplexing, which keeps the core trivially simple.
-
-**quinn-proto (QUIC)** [P docs.rs]. "Fully deterministic implementation of QUIC protocol logic. It contains no networking code and does not get any relevant timestamps from the operating system." Shape:
-- `Endpoint::handle(now, remote, local_ip, ecn, data: BytesMut, buf) -> Option<DatagramEvent>` routes an inbound datagram to a connection, or yields a response/new connection.
-- `Connection::handle_event(ConnectionEvent)` (endpoint -> connection), `poll_endpoint_events()` (connection -> endpoint). Two cores talk to each other through typed events, never by shared state. This is the precedent for "cores compose via events".
-- `poll_transmit(now, max_datagrams, buf: &mut Vec<u8>) -> Option<Transmit>`. The caller owns the buffer, `max_datagrams` enables GSO batching, and the buffer must fit the path's largest known packet.
-- `poll_timeout() -> Option<Instant>`, `handle_timeout(now)`. "Spurious extra calls will simply no-op and therefore are safe."
-- `poll() -> Option<Event>` for application events. Streams use `send_stream(id).write(..)` and `recv_stream(id).read(..)`, whose error is `Blocked`, and that is how backpressure crosses the boundary.
-- Documented polling order: transmit, then timeout, then endpoint events, then app events. The only hard dependency is that timeout follows transmit (sending arms timers) [S via ant-quic fork docs].
-- The quinn maintainer reports the approach "has worked very well" [S Reddit thread].
-
-**str0m (WebRTC, sans-I/O)** [Pa docs.rs README]. `rtc.poll_output() -> Output::{Transmit, Event, Timeout(Instant)}`; `rtc.handle_input(Input::{Timeout(now), Receive(now, datagram)})`. Hard invariant: drain `poll_output` to `Timeout` after every mutation (handle_input or a media `Writer::write`). An already-past timeout is handled by feeding `Input::Timeout(now)` straight away. str0m is one object for ICE + DTLS + SRTP + SCTP + RTP/RTCP, including its own pacer and BWE. It is the direct precedent for one core owning all media classes on a path. Webrtc-rs's later `rtc` crate is separate and uses quinn-like verbs (`handle_read`, `poll_write`, `poll_timeout`, `handle_timeout`) [Pa].
-
-**smoltcp** [M]. `Interface::poll(timestamp, &mut device, &mut sockets) -> bool` and `poll_delay(timestamp, &sockets) -> Option<Duration>`. Time is a `smoltcp::time::Instant` the caller supplies. The `Device` trait hands out `RxToken`/`TxToken` whose `consume(|buf| ..)` gives zero-copy access to a driver buffer, which is how buffers cross the boundary without allocation. Socket buffers are caller-provided storage (`SocketBuffer::new(&mut [u8])`), so every queue bound is visible and static. What it teaches: a token-based zero-copy handoff, and caller-owned storage as the backpressure bound. Known limits [M]: a single `poll` that drives everything costs O(sockets) per call, and the API went through several breaking reshapes (SocketSet to SocketStorage/handles), so expect to change the interface at least once.
-
-**Firezone (WireGuard/ICE relay + client "connlib")** [Pa blog]. Rust core components are "pure, synchronous state machines" with no side effects. They frame it as dependency inversion: the core's output abstraction is a `Transmit`. Their argument: no async in the core means no `Send`/lifetime pain, deterministic tests, and many cores multiplexed on one event loop. They are the closest production analogue to "an overlay node is many small cores behind one shell".
-
-**What they regret / pitfalls** (mostly [M], reported in community discussion):
-- **Timer coalescing has to be designed.** With N cores, the shell keeps a min over N `poll_timeout`s. Fine for one connection, a hot spot at thousands. Mitigate by keeping a wheel/heap in the shell keyed by each core's last reported deadline, and only re-querying a core after it was touched (another reason for drain-after-mutate).
-- **Allocations at the boundary.** Returning `Vec<Command>` per step costs allocation per packet. quinn and smoltcp both hand in buffers instead. If you keep `-> (state', commands)` in the spec, implement it as `&mut self` plus a caller-owned output sink.
-- **"Pure" is pure modulo crypto and RNG.** quinn takes its RNG seed and crypto session as injected trait objects. For replay, the RNG must be seeded from the event log, and crypto must be either deterministic or recorded as event inputs. Design point A already says no crypto in the slow tier. The fast tier will need it (sealing), so treat seal/open results as commands/events or as deterministic functions of logged inputs.
-- **Errors vs. events.** The cores that worked expose terminal conditions as events (`ConnectionLost`), not as `Result::Err` from `step`, so the shell never has to guess whether state advanced.
-
-## 2. Deterministic simulation testing and replay
-
-- **FoundationDB** [M] (Will Wilson, "Testing Distributed Systems w/ Deterministic Simulation", Strange Loop 2014; SIGMOD 2021 FDB paper). Single-threaded actor model (Flow), all I/O, time and randomness behind interfaces with simulated versions, one seed reproduces a run, plus aggressive fault injection ("buggify"). They built the simulator *before* the database. The lesson: simulability comes from the I/O-free core plus one seeded RNG plus simulated time, and has to be designed in from the start.
-- **TigerBeetle VOPR** [M]. A whole cluster in one process with a seeded PRNG, simulated network/storage/clock faults, and time compression. Liveness and safety checkers run after each tick. Static allocation makes memory deterministic too. It runs continuously on a fleet.
-- **Antithesis** [M]. Deterministic hypervisor that makes *arbitrary* software deterministic, so the code itself need not be. A sans-I/O core gets the same property cheaply and in-process.
-- **Jepsen** [M] is the opposite approach: black-box, real clocks, real network, no replay, with history checkers (Knossos, Elle). It complements DST and is not a substitute, because it finds bugs in the shell and the OS that DST of the core cannot see.
-- **Rust tooling** [M]: *turmoil* (tokio-compatible simulated network and hosts, one thread), *madsim* (replaces tokio/std time/net/rand at compile time via cfg), *shuttle* (randomized concurrency testing, from AWS ShardStore [Pa]), *loom* (exhaustive C11-memory-model permutations of small concurrent kernels). With a pure core plus shell, the core needs no turmoil/madsim at all; those tools test the shell. Loom/shuttle are for the shell's queues and channels.
-- **Dropbox Nucleus sync engine** [M] ("Testing sync at Dropbox", 2020). They rewrote sync so the core is single-threaded and deterministic, with CanopyCheck (randomized planner tests against a model) and Trinity (whole-engine random testing with a mocked filesystem/network, seed-reproducible). Their explicit lesson: the rewrite into a deterministic core is what made the testing possible.
-- **AWS ShardStore** (SOSP'21) [Pa]. The executable reference model in Rust *is* the spec, and property-based tests compare the model and the implementation at every step. Shuttle covers concurrency, and the approach is run on every commit. They report 16 issues prevented [S]. The relevance: a lightweight alternative or complement to TLA+, where the model shares the implementation's types and lives in its repo, so it cannot drift silently.
-
-**What makes a core simulable:** (a) no ambient clock, (b) one injectable seeded RNG, (c) no threads inside the core, (d) all I/O as events/commands, (e) bounded or caller-owned memory, (f) a total order over inputs that can be logged. A–C of the design give (a), (c) and (d). Also make sure of (b), and that the slow-tier verdicts arriving as events are logged with the other inputs, or a replay diverges on the bridge.
-
-**Costs:** sim fidelity (the shell and kernel are not simulated), keeping simulated environments honest (an over-friendly sim network hides bugs), and the up-front discipline. FoundationDB and TigerBeetle both say it pays back early.
-
-## 3. Spec-to-code correspondence
-
-- **Kuppe/Cirstea/Merz trace validation** (SEFM 2024, arXiv 2404.16075) [Pa]. The implementation logs JSON events. A trace spec extends the original spec, and each log line constrains which action fires. **Traces may be partial**, recording only some variables or only deltas, and TLC searches for hidden-variable values. "Found mismatches in every case." Partial logging is what keeps the instrumentation cost low.
-- **CCF, "Smart Casual Verification"** (NSDI 2025, Howard, Kuppe et al.) [Pa]. Trace validation of a production Raft variant. Traces come from the existing test suite, not from production. Six bugs were found, and it runs in CI. Gathering production traces was hard, so they use test traces.
-- **etcd-raft** [M]. Trace validation of etcd's raft library along the same lines (Kuppe and others, 2023–24, with the trace-logging hooks merged into etcd-io/raft). Not verified this session.
-- **MongoDB, "eXtreme Modelling in Practice"** (VLDB 2020) [Pa + M]. Trace checking of the server against RaftMongo.tla was judged **impractical**. The reasons I remember from the paper/blog [M]: the spec was much more abstract than the code (spec actions were atomic, the implementation's were not); logging a consistent global state needed cross-node snapshots and locking that perturbed timing; and the marginal cost per *new* spec stayed high. Model-based **test generation** for Realm Sync (operational transform) succeeded, with 100% branch coverage [Pa blog]. The 2024 MongoDB blog "Conformance Checking at MongoDB" revisits this and reports better results with modern tooling and more code-shaped specs [Pa].
-  **Lesson for B:** the failure was a spec abstraction mismatch plus global-state logging. A per-mechanism Step operator over *local* events, logged by a single-threaded core, removes both causes. Keep each spec local to one core, model the environment explicitly, and never require a global snapshot.
-- **Datadog FETCh** [Pa]. Compiles TLA+ into Rust runtime monitors: "one function per action in Next", with a precondition check and then a state update per event, fed from production logs. They also use it to catch *spec drift*. Their incident: conflicting placements persisted in production for about a year. They describe a pipeline of TLA+ invariants to Stateright, DST, Kani and staging telemetry, with DST as the primary layer [Pa]. This is the nearest precedent to B, including running the conformance check on recorded production traces.
-- **AWS P / PObserve** [Pa]. P models communicating state machines. PObserve (2023) checks service logs against P specs in testing *and production*. CACM 2025, Brooker & Desai, "Systems Correctness Practices at AWS".
-- **Modelator / Apalache-based MBT** (Informal Systems, Tendermint light client) [M]. Model-generated abstract tests driven through a thin per-step adapter. It was archived later; the tooling cost was the problem. **Quint** is the current successor-style syntax [M].
-- **Ivy for QUIC** (McMillan & Zuck, SIGCOMM 2019 "Formal specification and testing of QUIC") [M]. The spec doubles as a compositional tester that generates adversarial wire traffic against real implementations and found bugs in several QUIC stacks. A spec of the *environment side* is itself a test generator, which supports keeping the env separate in B.
-- **PGo** (PlusCal/MPCal to Go, UBC) [M]. Compiles specs to code. Its "archetypes" separate the protocol from the environment ("mapping macros") in the same way B does.
-- **Refinement-proof systems** [M]. IronFleet (Dafny, SOSP'15), Verdi (Coq, PLDI'15), and Verus (Rust, e.g. the verified-storage and Anvil work). All of them share B's key structure: the implementation is a state machine whose step refines a spec step, with I/O in a trusted shell or "event-handler" loop. The proof burden is large. Their structure is worth copying even without the proofs.
-- **Stateright** [P docs]. A Rust actor library where the model-checked actor *is* the deployable actor (a UDP+JSON runtime). It has pluggable network semantics (lossy/duplicating vs ordered), "always"/"sometimes" properties (liveness experimental), and a linearizability checker. It is the cheapest way to model-check the actual Step code exhaustively at small scope, alongside TLA+.
-
-**Spec structure that makes trace validation practical:**
-1. Next is a disjunction of named actions, and each action corresponds 1:1 to a loggable event kind. Command emission is a variable (an output queue) the trace can check.
-2. Environment nondeterminism (loss, reorder, timer firing, slow-tier verdict arrival) lives only in env actions, never inside core actions. Core actions are deterministic given the event.
-3. Log events plus the minimal state deltas needed; let the checker infer the rest (Kuppe partial traces).
-4. A state-mapping function from implementation state to spec variables is written once per core and tested itself.
-5. Time is an event field, not a spec variable that advances freely.
-
-**Pitfalls:**
-- **Vacuous invariants.** Pair every `always P` with a `sometimes Q` reachability property (Stateright makes this first-class) and with mutation tests (break the code and check the trace check fails).
-- **Over-abstract environments.** An env that never reorders or never delivers a verdict late makes a TOCTOU bug unreachable. Make env actions at least as permissive as the real shell.
-- **Oracle inputs.** If the trace spec reads a value it should have derived (e.g. it takes "verdict = allow" from the log instead of computing it from slow-tier state), validation becomes tautological. Log slow-tier *inputs* (row set digests) and let the spec recompute, at least in CI.
-- **Too much logging.** Logging every variable perturbs timing (the MongoDB problem) and costs on the hot path. Log events, not state.
-
-## 4. Layering done once
-
-- **Clark & Tennenhouse, "Architectural Considerations for a New Generation of Protocols"** (SIGCOMM 1990) [M]. Two ideas. **ALF**: the application's data unit (ADU) is the unit of framing, loss and recovery, so a lost packet costs one ADU and not the stream. **ILP**: fuse the per-byte manipulations of all layers (checksum, encryption, copy, presentation conversion) into one loop. ALF succeeded (RTP, QUIC STREAM/DATAGRAM frames, MoQ objects, SFrame frames). ILP mostly did not. Braun & Diot (ToN 1996) [Pa] measured at most about 30% fewer memory accesses and no cache-miss improvement over a careful non-ILP implementation. Gains were workload-dependent and complexity was high. Ahlgren et al. reached similar conclusions [Pa]. Since then, offloads (AES-NI, checksum offload, GSO/GRO) removed most of the per-byte cost that ILP fused. **Lesson:** the win in C is *removing redundant work* (one seal per boundary, one fragmenter, one deadline check), not *fusing loops*. Do not try to make one function do framing+seal+pace in one pass.
-- **x-kernel** (Hutchinson & Peterson 1991) [M]. Protocols are objects with uniform interfaces, plus a message abstraction with zero-copy header push/pop. Composing many fine-grained layers was cheap only because the message abstraction avoided copies. Its follow-on lesson (Scout, paths) was to precompute the per-flow chain of layers once, then run that fixed path per packet. That is the "context from a record" idea applied to the stack itself.
-- **Click** (Kohler et al., TOCS 2000) [M]. Elements with push/pull ports. Queues are explicit elements, and a pull scheduler sits downstream of the queue. Most relevant lesson: **backpressure is only correct where queues are explicit and few**. Click made every queue visible in the graph. Three pacers in series is three hidden queues.
-- **VPP / FD.io** [M]. Graph nodes process *vectors* of packets (up to 256) per node visit, which amortizes i-cache misses. Each node does one job and sets next-node per packet. Packet metadata (buffer opaque fields) carries already-parsed offsets and results, so later nodes never re-parse. This is the direct precedent for "hand a clean typed result to the next layer".
-- **Parse, don't validate** (Alexis King 2019) [M] and typestate. In Rust: `Unsealed<T>` produced only by the opener, `Fresh<T>` only by the deadline stage, `Authorized<T>` only by the verdict cache. Constructors are private to the module that does the check, so a later layer *cannot* re-check (it receives no raw bytes) and *cannot* skip the check (it cannot fabricate the type). Zero-copy parsers in this style: `etherparse` slices, smoltcp's `wire::*Packet<&[u8]>` wrappers, `zerocopy`'s `Ref<B, T>` [M].
-
-**Encryption placement: sealed once per trust boundary** [M unless noted]
-- **QUIC** (RFC 9001): one packet-protection layer replaces TLS records over TCP. The handshake runs over CRYPTO frames inside QUIC packets, so the TLS record layer is not used, and header protection is a separate cheap mask over the same keys. That is one seal per hop. TLS-over-TCP-over-VPN seals two or three times at the same boundary, and QUIC was designed to avoid it.
-- **SRTP + DTLS-SRTP** (RFC 5764): DTLS only does the key exchange. Media is sealed once by SRTP, not by DTLS records too.
-- **SFrame** (RFC 9605): end-to-end media sealing for SFUs. The hop layer (SRTP/QUIC) still exists, so there are two seals but at *different* boundaries (E2E vs hop). The SFU can route on unsealed metadata without decrypting. The header is a KID (key id) plus CTR, compact varints that point at keys established out of band (MLS). This is exactly "context from a record, short handle on the wire".
-- **MoQ Transport** (draft-ietf-moq-transport) [M]: relays see object headers (track alias, group/object ids, priority) and payloads are opaque. E2E encryption is left to SFrame-like schemes, and the hop is QUIC. A **track alias** is a short integer bound by a SUBSCRIBE exchange to a full track name, so it is a per-session handle for a declared context.
-- **MLS** (RFC 9420/9750): group key agreement, with the Delivery Service separated from the Authentication Service. The DS orders and forwards but never decrypts. Application messages are sealed once with the epoch secret. Running over a sealed hop gives two seals at two boundaries, which is fine.
-- **Noise**: one handshake pattern gives one transport cipher state per session. Composing Noise inside another Noise at the same hop is a common double-seal mistake in overlays.
-- **The rule they all share:** one seal per trust boundary crossed (hop, relay, end-to-end), and each layer's keys belong to exactly one boundary. If two layers share an endpoint pair, one of them is redundant. Applied to "three sealed layers per hop": at most one should be hop-scoped, at most one end-to-end, and a third is justified only by a distinct boundary such as a relay or group.
-
-**Header compression by context** [M]
-- **ROHC** (RFC 5795/3095): compressor and decompressor keep a context per flow, and the wire carries a CID plus deltas. It is famously fragile under loss because the context desynchronises, which is why it has explicit repair and feedback modes. Lesson: **a handle is only as good as the agreement on what it refers to. Make the referenced record immutable and content-addressed so it cannot desync.**
-- **QUIC connection IDs**: an opaque routing handle that replaces the 5-tuple, issued via NEW_CONNECTION_ID with sequence numbers and retire_prior_to. That gives a handle lifecycle with explicit retirement, which is the precedent for handle expiry and rotation.
-- **6LoWPAN IPHC** (RFC 6282): fields inferred from link-layer context or from shared context IDs (CID 0–15).
-- **MoQ track alias** and **SFrame KID**, as above.
-- **Common lesson:** an immutable signed record plus a short handle bound to it plus explicit retirement removes ROHC's desync failure mode. A handle that points to mutable context is the ROHC trap.
-
-## 5. One scheduler / congestion controller for all classes on a path
-
-- **QUIC**: congestion control is per path, per connection, and covers streams and DATAGRAMs (RFC 9221; datagrams are congestion-controlled but not retransmitted) [M]. Stream scheduling is application-defined. **RFC 9218** Extensible Priorities gives urgency 0–7 plus an incremental flag, signalled by the client and applied by the sender's single scheduler [M]. Within one controller, the scheduler decides what goes into the next allowed packet.
-- **WebRTC (libwebrtc PacedSender / TaskQueuePacedSender)** [M]: one pacer per transport (one BWE, GCC/transport-cc), with priority order audio > retransmissions > video > FEC > padding. Audio was historically allowed to bypass pacing. One budget, one queue, class-ordered. str0m implements the same idea in its single core [Pa].
-- **Deadline-aware transport**: Deadline-aware QUIC/"DTP" proposals and drafts (e.g. draft-shi-quic-dtp, academic "Deadline-aware Transport Protocol") [M], plus partially reliable SCTP (RFC 3758 timed reliability). The common design: a deadline is an attribute on the unit, the single scheduler drops expired units at dequeue time, and nobody else checks it. That is the answer to "seven deadline checks on one media unit": check once, at the last point before the wire (dequeue), and optionally once at admission to avoid queuing dead units.
-- **TAPS** (RFC 9621 architecture, 9622 API, 9623 implementation, Jan 2025) [P]: the application declares Selection Properties (reliability, ordering, preserve-msg-boundaries, congestion control, ...) and Message Properties (lifetime, priority, ordered, safely-replayable, capacity profile) on each message. The implementation chooses protocol and path and races candidates. "Message lifetime" and "msgPriority" are exactly the per-unit deadline/priority attributes a single scheduler consumes [M for property names]. TAPS is the normative precedent for "the app declares needs, the transport picks the mechanism". Uptake is limited in practice (Apple Network.framework is the main deployed implementation) [M].
-- **L4S / SCReAM / BBR** [M]: SCReAM (RFC 8298) is a media controller that itself schedules across streams with priorities, so it is one controller for many streams. BBR models the path as one bottleneck and paces everything at one rate. L4S dual-queue separates *classes by queue at the bottleneck*, not by sender-side pacer. Both support one sender-side controller and pacer per path, with class as an input.
-- **Lesson for the three pacers:** one per-path controller (rate + cwnd) and one scheduler with class priority + deadline + fairness inputs. Every other "pacer" turns into a *policy input* (shaping caps per class or tier become token-bucket limits *inside* the one scheduler, not queues in front of it). Shaping for traffic-analysis resistance (constant-rate cover) is a separate concern and the only legitimate reason for a second rate, and then it must be the *only* rate for that tier.
-
-## 6. The two-tier split
-
-**Convergent deterministic state functions (slow tier)** [M]
-- **CRDTs / Automerge / local-first** (Kleppmann et al. 2019): state = f(set of ops), order-independent by construction. Automerge and Yjs keep the op log and materialize views. Known cost: history growth and compaction. Grow-only sets need a story for compaction or snapshots that keeps the "same answer" property (signed checkpoints that commit to the set prefix).
-- **Matrix state resolution v2**: deterministic resolution over a DAG of signed state events (power levels, membership, join rules). The same event set gives the same state. History lesson: v1 had state resets and was exploitable, and v2 added auth chains, a reverse-topological power ordering and mainline ordering. In 2025 there was a further revision (room v12 / "Hydra", after security issues found in v2) [M, verify]. **Lesson: a convergent authorization function over adversarial signed rows is hard to get right. Fuzz it with permutations of the same set (the property is order-independence) and model-check it.**
-- **Secure Scuttlebutt**: append-only signed per-author feeds, with replication by feed and sequence number. A lesson in cost: replicating full feeds does not scale, and partial replication / meta-feeds came late.
-- **Keyhive / Beehive** (Ink & Switch, 2024–25) [M]: convergent capabilities for local-first, with a delegation graph as CRDT-ish signed ops, revocation as ops, and group key agreement ("BeeKEM") derived from the capability state. This is the closest analogue to a slow tier deciding membership/authority/consent. It is concurrency-aware revocation: they confront "concurrent revoke vs. use" explicitly and resolve it deterministically.
-- **Capability/authorization logics**: SPKI/SDSI (RFC 2693; name resolution and 5-tuple reduction are pure functions over certificates), **Biscuit** (Datalog facts/rules/checks; the authorizer is a pure evaluation over token blocks plus ambient facts; offline attenuation), **UCAN** (chained JWT/DAG-CBOR delegations; validation is a pure chain walk; revocation needs out-of-band revocation records), **Zanzibar** (relation tuples plus a userset rewrite language; **zookies** are consistency tokens that say how fresh a check must be, to solve the "new enemy" problem). **Zookies are the precise precedent for "verdict landed" freshness**: a fast-path decision carries the snapshot at which it was computed, and content written after a revocation demands a check at least that fresh. Datalog policy engines (Datalog/Soufflé-based, OPA/Rego, Cedar) show that a pure, terminating authorization function is evaluable in microseconds and is a good fit for being cached by the fast tier.
-- **MLS group state vs. delivery service** (RFC 9750 architecture): the group state machine is a deterministic function of the ordered commits. The DS only orders and forwards. **Note the difference:** MLS needs a *total order* of commits (fork resolution is a DS responsibility), whereas a grow-only set needs none. If any slow-tier decision needs "latest" semantics (key rotation epoch), it is not order-free and needs a declared tie-break.
-
-**Control plane / data plane, slow path / fast path** [M]
-- **Routers**: the RIB (slow, control plane) compiles a FIB (fast). Cache invalidation is by *recompile and atomic swap*, not per-entry TTL. Software routers tried "route caches" (Linux IPv4 route cache, removed in 3.6 because of DoS by cache churn, and Cisco fast switching vs. CEF) and moved to *precomputed full tables*. **Lesson: a demand-filled verdict cache can be churned by an attacker. Prefer a precompiled full verdict table per active scope, swapped atomically when the slow-tier answer changes.**
-- **OpenFlow / SDN**: reactive flow setup (first packet to the controller) was abandoned in practice for proactive rule installation, because of controller latency and DoS. Ethane/OpenFlow consistency papers (Reitblatt et al., "Abstractions for Network Update", SIGCOMM 2012) introduced *per-packet consistent updates* (versioned rules: each packet is handled entirely by the old policy or entirely by the new one). That is the precedent for tagging each fast-path decision with the slow-tier version it used.
-- **P4 / PISA**: match-action tables populated by the control plane via P4Runtime, with an atomic batch-write API. The data plane cannot invent entries.
-- **Failure modes**: stale authorization after revocation (the window equals propagation plus cache lifetime), TOCTOU between check and use (checked at link setup, used for hours), cache churn DoS, and split-brain where two caches hold different versions. Standard mitigations: (1) bound verdict lifetime explicitly and make the bound part of the spec, (2) push revocation as a priority event that preempts (the "verdict landed" event must be able to *tear down* in-flight state, not just gate new units), (3) a version or zookie on every cached verdict, (4) check at the *use* point that matters, which is admission to the scheduler, not link setup.
-
-## 7. Local measurements as signed testimony
-
-- **Tor bandwidth** [Pa]: TorFlow and sbws measure relays from a few vantage points. Relays can detect measurement and game it. Self-reported "observed bandwidth" was trivially inflatable. The PeerFlow paper reports an adversary with little bandwidth can get honest relays removed or gain up to 420x their fair share of traffic under the old scheme. **PeerFlow** (PETS 2017): relays report peer-observed traffic, and the adversary's gain is bounded only if a fraction of the weight sits on trusted relays. Convergence is slow. **FlashFlow** (2020/21): trusted teams saturate a relay, with inflation bounded to 1.33x. **TorMult** (2023) shows measurement traffic is still distinguishable. Tor's real protection is the *bandwidth authorities being a small trusted set whose medians are taken* (dir-spec voting) [M]. **Lessons:** self-testimony must never raise trust. Peer testimony needs a trusted anchor fraction *and* aggregation by median/trimmed mean. Measurement that can be told apart from normal traffic can be gamed.
-- **BitTorrent tit-for-tat** [M]: purely local, direct-reciprocity measurement, never shared. BitTyrant (NSDI 2007) showed strategic clients can game it. Shared-reputation schemes for BitTorrent (EigenTrust, P2P reputation systems in general) suffered collusion and Sybil attacks.
-- **libp2p gossipsub v1.1 peer scoring** [P spec snippet]: scores are computed locally from your own observations and **are not shared**. P7 is a quadratic behavioural penalty above a threshold. Weights must be negative for penalties. The 2020 Least Authority audit rated scoring a high risk (score leakage) [Pa]. A later CVE: a peer kept a positive score while not forwarding [Pa]. **The deliberate design choice not to share scores is the strongest prior art for treating testimony as narrowly as possible.** If testimony *is* shared, gossipsub's experience suggests treating received testimony as a local P-term (an input to *my* score with my own weight and decay), never as someone else's verdict.
-- **I2P peer profiling** [M]: local profiles (speed, capacity, integration, failure) drive tunnel peer selection, and they are not shared, for the same reason.
-- **Helium Proof-of-Coverage** [Pa/S]: witnessed beacons as testimony of location and coverage were gamed by co-located spoofing rigs and collusion rings. The defence became a *centrally maintained denylist* plus heuristics (same-day onboarding, same owner, implausibly high RSSI/SNR). The denylist cannot invalidate individual witness receipts without breaking consensus [Pa]. **Lesson:** testimony that *earns* something (rewards, standing) attracts collusion, and the fix ended up being a centralized trust override. Deny-only testimony that earns nothing has no reward to farm, which is a strong reason to keep the "never grant" rule absolute.
-- **Deny-only in the literature** [M]: negative-only reputation (e.g. "complaints-based" trust, Aberer & Despotovic 2001, and certificate-revocation-style "only revocation propagates") resists ballot-stuffing but is vulnerable to **badmouthing**: colluders file false negatives to exclude honest nodes, the Tor "kick out honest relays" result. Standard countermeasures: per-reporter weighting by the reporter's own standing, a cap on the impact any one reporter can have on any one subject, a requirement for independent reporters (k-of-n distinct owners), decay, and scoping the effect to the reporter's own routing decisions unless corroborated. Your "may deny, never grant" rule is a necessary condition, not a sufficient one. The spec should include an adversary that files false denies and a property bounding the damage (e.g. "no honest node is excluded from a scope by reports from fewer than k distinct owners").
+- **A** = two tiers (slow pure fold over signed rows; fast pure `step` cores; bridge of verdicts in and testimony out).
+- **B** = spec shape equals code shape (TLA+ Step operator, separate environment, trace conformance, replay).
+- **C** = packets are packets (one hot path, each layer does its own work once, one seal per boundary, context by handle).
 
 ---
 
-## Mapping back to the design
+## Topic 1. Sans-I/O protocol cores
 
-| Design element | Strongest precedent | Adjustment the precedent suggests |
+### (a) Closest precedents and what they converged on
+
+| Project | Input | Output | Time | Timers | Backpressure and buffers |
+|---|---|---|---|---|---|
+| h11 (Python HTTP/1.1) [M] | `receive_data(bytes)` | `next_event()` returns an event, `NEED_DATA` or `PAUSED`; `send(event)` returns bytes | none | none; caller owns them | `PAUSED` state stops output until the caller acts |
+| h2 (Python HTTP/2) [M] | `receive_data(bytes)` returns events | `data_to_send()` returns bytes | none | none; caller owns them | flow-control windows exposed as calls |
+| quinn-proto (QUIC, Rust) [P] | `Endpoint::handle(now, remote, local_ip, ecn, data, buf)`; `Connection::handle_event(ev)` | `poll_transmit(now, max_datagrams, &mut buf) -> Option<Transmit>`; `poll_endpoint_events()`; `poll() -> Option<Event>` | passed in as `now` | `poll_timeout() -> Option<Instant>`; `handle_timeout(now)` | caller-owned buffer; stream write returns `Blocked` |
+| str0m (WebRTC, Rust) [Pa] | `handle_input(Input::Receive(now, d) / Input::Timeout(now))` | `poll_output() -> Output::{Transmit, Event, Timeout(Instant)}` | passed in | `Output::Timeout` is the next wake | drain rule (below) |
+| webrtc-rs `rtc` (Rust) [Pa] | `handle_read`, `handle_timeout` | `poll_write`, `poll_timeout` | passed in | quinn style | quinn style |
+| smoltcp (TCP/IP, Rust) [M] | `Interface::poll(timestamp, device, sockets)` | device `TxToken::consume(|buf| ..)` | passed in | `poll_delay(timestamp, sockets) -> Option<Duration>` | caller-provided socket storage; zero-copy Rx/Tx tokens |
+| Firezone relay and client (Rust) [Pa] | events in | a `Transmit` type out | passed in | wake deadline | "pure, synchronous state machines" |
+
+What they all converged on:
+
+1. Four verbs: put an event in, poll for transmits, poll for app events, ask for the next wake time.
+2. Time is always an argument. The core never reads a clock.
+3. A timer is not a callback. It is "the earliest Instant I next want to be woken", recomputed after every input. Extra wake calls are safe no-ops (quinn says so in its docs) [P].
+4. Output is drained by polling, not returned as a list. This lets the caller hand in buffers and avoid an allocation per packet.
+5. Cores talk to each other through typed events, never shared state. quinn's endpoint and connection exchange `EndpointEvent` and `ConnectionEvent` [P].
+6. str0m adds a hard rule: after every mutation, drain `poll_output` until it returns `Timeout`, before the next mutation [Pa].
+
+### (b) What they regret or what failed
+
+- The Python libraries took no clock. Every caller rebuilt keepalive and timeout logic, and the callers disagreed [M]. The Rust generation fixed this by passing `now` in.
+- Returning a `Vec` of commands per step costs allocations on the hot path. quinn and smoltcp take caller buffers instead [P quinn, M smoltcp].
+- smoltcp reshaped its socket-set API more than once [M]. Expect to change the boundary at least once.
+- "Pure" is pure apart from crypto and randomness. quinn takes its RNG and crypto session as injected objects [M]. If they are not seeded or logged, replay diverges.
+- With many cores, the shell has to take the minimum over many `poll_timeout` results. That becomes a hot spot unless the shell keeps a timer heap and only re-asks a core it just touched [M].
+- Terminal conditions work best as events (`ConnectionLost`), not as `Err` from the step, so the shell never has to guess whether state moved [M].
+
+### (c) What it means for the design
+
+| Part | Verdict | One line |
 |---|---|---|
-| A fast tier `step(state,event)` | quinn-proto / str0m / smoltcp verbs | Use `handle_*(now, ..)`, `poll_transmit(buf)`, `poll_timeout()`; make drain-after-mutate a hard invariant; caller-owned buffers; seeded RNG as an input |
-| A slow tier pure fold over signed rows | Biscuit/Datalog, Keyhive, Matrix state res | Fuzz order-independence directly; give each verdict a version/zookie; anything needing "latest" needs a declared tie-break |
-| A bridge: verdicts as events | RIB to FIB, SDN consistent updates, Zanzibar zookies | Precompile per-scope verdict tables and swap atomically; revocation preempts in-flight state; spec bounds the staleness window |
-| A testimony deny-only | gossipsub (local-only scores), Tor (median of trusted measurers) | Add k-distinct-owner and per-reporter caps; model the false-deny adversary |
-| B spec = Step + Env + properties | CCF/Kuppe trace validation, Datadog FETCh, PObserve, Stateright | One action per logged event kind, partial traces, env holds all nondeterminism, add "sometimes" properties against vacuity; log slow-tier inputs, not outputs |
-| C one hot path | ALF (not ILP), VPP metadata, typestate | Remove redundant stages instead of fusing; checks produce types later layers cannot forge or re-run |
-| C seal once per boundary | QUIC vs TLS/TCP, SRTP+DTLS, SFrame+hop, MLS DS | Name the boundary for each seal; two seals sharing an endpoint pair means one goes |
-| C context by handle | SFrame KID, MoQ alias, QUIC CID, ROHC (anti) | Handle points to an immutable signed record; explicit retirement; never mutable context |
-| C one pacer | WebRTC pacer, QUIC single cc, SCReAM, TAPS message lifetime/priority | One controller+scheduler per path; deadline checked once at dequeue (plus optional admission); shaping becomes token buckets inside it |
+| A, fast tier signature | Adapt | Keep `step(state,event)->(state',cmds)` in the spec, but implement it as quinn's verbs with a caller-owned output sink. |
+| A, timers | Adopt | One `poll_timeout() -> Option<Instant>` per core; the shell keeps the heap. |
+| A, many cores in one process | Adopt | str0m's drain-after-mutate rule as a hard invariant. |
+| A, crypto and RNG in the fast tier | Adapt | Seed the RNG from the event log; treat seal and open as deterministic functions of logged inputs. |
+| B, replay | Adopt | Log exactly the inputs to the four verbs, including `now`. |
+| C, buffers | Adopt | Caller-owned buffers and zero-copy tokens across the boundary (quinn, smoltcp). |
 
-## Could not verify this session
+---
 
-- Exact wording and the exact list of reasons in the MongoDB 2020 trace-checking failure (I have the conclusion [Pa]; the reasons are [M]).
-- etcd-raft trace validation details and merge status [M].
-- Matrix room v12 / state-res revision details [M].
-- TAPS property names (`msgLifetime`, `msgPriority`, `capacityProfile`) are from memory of RFC 9622; the RFCs' existence and scope are [P].
-- Firezone post's specific regrets; only its thesis was seen [Pa].
-- The smoltcp current API names (they have changed across versions) [M].
-- The Braun–Diot numbers come from the abstract only [Pa].
+## Topic 2. Deterministic simulation testing and replay
 
-## Sources consulted
-- quinn-proto Connection docs: https://docs.rs/quinn-proto/latest/quinn_proto/struct.Connection.html
-- str0m README: https://docs.rs/crate/str0m/0.23.0 ; webrtc-rs rtc: https://docs.rs/crate/rtc/0.21.1
-- Firezone sans-IO: https://firezone.dev/blog/sans-io
-- Cirstea, Kuppe, Loillier, Merz, Validating Traces...: https://arxiv.org/abs/2404.16075
-- Smart Casual Verification of CCF (NSDI'25): https://www.usenix.org/conference/nsdi25/presentation/howard ; https://arxiv.org/abs/2406.17455
-- eXtreme Modelling in Practice: https://arxiv.org/abs/2006.00915 ; MongoDB conformance blog: https://www.mongodb.com/company/blog/engineering/conformance-checking-at-mongodb-testing-our-code-matches-our-tla-specs ; https://emptysqua.re/blog/extreme-modelling-in-practice/
-- Datadog FETCh: https://www.datadoghq.com/blog/engineering/continuous-formal-spec-validation
-- P / PObserve: https://p-org.github.io/P/advanced/pobserve/pobserve ; CACM Brooker & Desai: https://cacm.acm.org/practice/systems-correctness-practices-at-amazon-web-services
-- ShardStore SOSP'21: https://www.cs.utexas.edu/~bornholt/papers/shardstore-sosp21.pdf
-- Stateright: https://docs.rs/crate/stateright/latest
-- TAPS: https://www.rfc-editor.org/rfc/rfc9621.html , https://www.rfc-editor.org/rfc/rfc9622.html , https://www.rfc-editor.org/rfc/rfc9623.html
-- Braun & Diot ILP: https://link.springer.com/content/pdf/10.1007/978-0-387-34986-2_13.pdf
-- PeerFlow: https://www.petsymposium.org/popets/2017/popets-2017-0017.php ; FlashFlow: https://arxiv.org/abs/2004.09583 ; TorMult: https://arxiv.org/pdf/2307.08550
-- gossipsub v1.1 spec: https://github.com/libp2p/specs/blob/master/pubsub/gossipsub/gossipsub-v1.1.md
-- Helium denylist / HIP-66: https://www.github.com/helium/denylist ; https://www.github.com/helium/HIP/blob/main/0066-trust-score-and-denylist-convenience.md
+### (a) Closest precedents and what they converged on
+
+| System | What is simulated | How determinism is obtained | Notes |
+|---|---|---|---|
+| FoundationDB [M] | network, disk, time, whole cluster | single-threaded actor model (Flow); all I/O, time and randomness behind interfaces; one seed per run; "buggify" fault injection | simulator built before the database |
+| TigerBeetle VOPR [M] | cluster, network, storage, clock faults | seeded PRNG, simulated time, static memory allocation | runs nonstop on a fleet; checks safety and liveness each tick |
+| Antithesis [M] | arbitrary software | deterministic hypervisor | code itself need not be deterministic |
+| Jepsen [M] | nothing; real system | none; black box, real clocks | history checkers (Knossos, Elle); no replay |
+| Dropbox Nucleus [M] | filesystem, network | sync engine rewritten as a single-threaded deterministic core; CanopyCheck and Trinity random testing, seed-reproducible | the rewrite is what made testing possible |
+| AWS ShardStore (SOSP 2021) [Pa] | key-value storage node | executable reference model in Rust is the spec; property tests compare model and code at every step; Shuttle for concurrency | 16 issues kept out of production [S]; checked on every commit [Pa] |
+| Rust tools [M] | turmoil: simulated hosts and network for tokio; madsim: swaps tokio, time, net and rand at build time; shuttle: random concurrency schedules; loom: exhaustive memory-model permutations of small kernels | | |
+
+What makes a core simulable, by consensus:
+
+1. No ambient clock.
+2. One injected, seeded RNG.
+3. No threads inside the core.
+4. All I/O as events in and commands out.
+5. Bounded or caller-owned memory.
+6. A total order over inputs that can be logged.
+
+### (b) What they regret or what failed
+
+- Simulator fidelity. The shell, kernel and real network are not simulated. Jepsen-style real-world tests still find bugs that simulation cannot [M].
+- A friendly simulated network hides bugs. The simulator has to be at least as hostile as reality [M].
+- The discipline has to come first. FoundationDB and Dropbox both say retrofitting is the expensive path [M].
+- Concurrency bugs live in the shell, not the core. Those need loom or shuttle, not simulation of the core [M].
+
+### (c) What it means for the design
+
+| Part | Verdict | One line |
+|---|---|---|
+| A, fast tier | Adopt | Pure cores need no turmoil or madsim; drive them straight from a seeded event list. |
+| A, bridge | Adopt | Log slow-tier verdicts as ordinary input events, or replay diverges at the bridge. |
+| A, shell | Adopt | Use loom or shuttle for the shell's queues and channels; use turmoil for shell integration. |
+| B, replay | Adopt | Every failure ships with its event log and seed. |
+| B, reference model | Adapt | A ShardStore-style Rust reference model per core is a cheap partner to TLA+ and lives in the same repo. |
+| All | Avoid | Do not trust a green simulator alone; keep real-network tests for the shell. |
+
+---
+
+## Topic 3. Spec-to-code correspondence
+
+### (a) Closest precedents and what they converged on
+
+| Work | Spec language | How code is tied to spec | Result |
+|---|---|---|---|
+| Cirstea, Kuppe, Loillier, Merz (SEFM 2024) [Pa] | TLA+ | code logs JSON events; a trace spec extends the original; each log line constrains which action fires; traces may be partial (some variables, deltas only); TLC fills in the rest | mismatches found in every system tried |
+| CCF "Smart Casual Verification" (NSDI 2025) [Pa] | TLA+ | same method on a production Raft variant; traces from the existing test suite | six bugs found; runs in CI |
+| etcd-raft trace validation [M] | TLA+ | trace hooks in the raft library, same method | not verified this session |
+| MongoDB "eXtreme Modelling in Practice" (VLDB 2020) [Pa] | TLA+ | trace checking of the server against a Raft spec | judged impractical; test generation for Realm Sync succeeded with 100% branch coverage [Pa] |
+| MongoDB conformance blog (later) [Pa] | TLA+ | revisits the method with newer tools | better results reported |
+| Datadog FETCh [Pa] | TLA+ compiled to Rust monitors | one function per action in Next; check precondition then apply update; fed from production logs | also used to catch spec drift; motivating bug lived in production for about a year |
+| AWS P and PObserve [Pa] | P (communicating state machines) | PObserve checks service logs against P specs in testing and production | in use at S3, DynamoDB and others |
+| Modelator / Apalache MBT [M] | TLA+ | model generates abstract tests; a thin adapter drives the code per step | tooling cost was high; project later archived |
+| Ivy for QUIC (SIGCOMM 2019) [M] | Ivy | spec of the environment side acts as an adversarial traffic generator against real stacks | found bugs in several QUIC stacks |
+| PGo [M] | PlusCal / Modular PlusCal | spec compiled to Go; "archetypes" split protocol from environment | |
+| IronFleet, Verdi, Verus [M] | Dafny, Coq, Rust | proofs that the implementation step refines the spec step; I/O in a trusted shell | high proof cost |
+| Stateright [P] | Rust | the model-checked actor is the deployed actor (UDP+JSON runtime); pluggable network semantics; "always" and "sometimes" properties; linearizability checker | liveness checks marked experimental |
+
+The spec structure that makes trace validation practical:
+
+1. `Next` is a list of named actions, and each action matches one kind of logged event.
+2. Commands the core emits are a spec variable (an output queue) that the trace can check.
+3. All nondeterminism (loss, reorder, timer firing, late verdicts) lives in environment actions. Core actions are deterministic given the event.
+4. Log events plus minimal state deltas. Let the checker infer hidden values.
+5. One state-mapping function from code state to spec variables, written once per core and tested itself.
+6. Time is a field on the event, not a free-running spec variable.
+
+### (b) What they regret or what failed
+
+- MongoDB 2020. Why it failed, from memory [M]: the spec was more abstract than the code (spec steps atomic, code steps not); logging a consistent state needed snapshots across nodes plus locking, which changed timing; the cost per new spec stayed high. The conclusion itself is [Pa].
+- CCF could not easily collect production traces and used test traces instead [Pa].
+- Modelator-style generation cost too much to keep up [M].
+- Known pitfalls across all of them [M]:
+  - Vacuous invariants. A property that can never be tested passes forever.
+  - Environments that are too kind. If the env never reorders, a time-of-check bug is unreachable.
+  - Oracle inputs. If the trace spec reads a verdict from the log instead of computing it, the check proves nothing.
+  - Too much logging. Logging all state slows the hot path and shifts timing.
+
+### (c) What it means for the design
+
+| Part | Verdict | One line |
+|---|---|---|
+| B, Step + Env + properties | Adopt | This is exactly the shape the successful cases use (Kuppe, CCF, FETCh, PObserve). |
+| B, one spec per core over local events | Adopt | Removes both causes of the MongoDB failure. |
+| B, partial traces | Adopt | Log events and deltas, not whole state. |
+| B, vacuity | Adopt | Pair every "always" with a "sometimes" (Stateright style) and run mutation tests. |
+| B, slow-tier verdicts in traces | Adapt | Log the slow tier's inputs (row-set digest) in CI so the spec recomputes the verdict. |
+| B, exhaustive check of real code | Adopt | Stateright on the actual `step` at small scope, next to TLA+. |
+| B, production trace checking | Adapt | FETCh-style compiled monitors on sampled production logs; test traces in CI first. |
+| B, global snapshots | Avoid | Never require a cross-node consistent snapshot in a trace. |
+
+---
+
+## Topic 4. Layering done once
+
+### (a) Closest precedents and what they converged on
+
+**Framing and layer structure**
+
+| Precedent | Structure | What stuck |
+|---|---|---|
+| Clark and Tennenhouse 1990, ALF [M] | the application's data unit is the unit of framing, loss and recovery | won: RTP, QUIC frames, MoQ objects, SFrame frames |
+| Clark and Tennenhouse 1990, ILP [M] | fuse every layer's per-byte work into one loop | mostly lost (see b) |
+| x-kernel, then Scout "paths" [M] | protocols as objects; zero-copy header push and pop; later, the chain of layers per flow is computed once and reused | precomputed per-flow path |
+| Click modular router [M] | elements with push and pull ports; every queue is an explicit element | explicit, few queues |
+| VPP / FD.io [M] | graph nodes process vectors of up to 256 packets; per-packet metadata carries parsed offsets and results | no later node re-parses |
+| "Parse, don't validate" and typestate [M] | a check returns a new type only the checker can build | a later layer cannot skip or redo a check |
+| Zero-copy parsers [M] | smoltcp `wire::*Packet<&[u8]>`, etherparse slices, zerocopy `Ref<B,T>` | typed views over bytes, no copy |
+
+**Where each protocol seals**
+
+| Protocol | Hop seal | End-to-end seal | Rule it follows |
+|---|---|---|---|
+| QUIC, RFC 9001 [M] | one packet-protection layer; TLS record layer not used; header protection is a cheap mask | none | one seal per hop, unlike TLS over TCP over a VPN |
+| SRTP with DTLS-SRTP, RFC 5764 [M] | SRTP seals media | none | DTLS only does key exchange; media is not sealed twice |
+| SFrame, RFC 9605 [M] | the hop layer below (SRTP or QUIC) | SFrame seals each frame | two seals, two different boundaries; the relay routes without decrypting |
+| MoQ Transport draft [M] | QUIC | left to SFrame-like schemes | relays see headers, not payloads |
+| MLS, RFC 9420 and 9750 [M] | the transport below | epoch keys seal app messages once | delivery service orders and forwards, never decrypts |
+| Noise [M] | one cipher state per session | | nesting Noise inside Noise at the same hop is a common overlay mistake |
+
+**Context by handle**
+
+| Precedent | Handle on the wire | What it points to | Lifecycle |
+|---|---|---|---|
+| ROHC, RFC 3095 and 5795 [M] | context ID plus deltas | mutable per-flow context | breaks under loss; needs repair and feedback modes |
+| QUIC connection IDs [M] | opaque CID | the connection | issued by `NEW_CONNECTION_ID` with sequence numbers; retired by `retire_prior_to` |
+| 6LoWPAN IPHC, RFC 6282 [M] | context ID 0 to 15 | shared prefix context | configured out of band |
+| MoQ track alias [M] | small integer | full track name, bound by a subscribe exchange | per session |
+| SFrame KID and CTR [M] | key ID plus counter (varints) | a key set up out of band, for example by MLS | rotated by the key schedule |
+
+### (b) What they regret or what failed
+
+- ILP. Braun and Diot (1996) measured up to about 30% fewer memory accesses and no cache-miss gain over a careful layered build. Gains depended on the workload, and complexity rose [Pa]. Ahlgren and colleagues reached similar conclusions [Pa]. Hardware offloads (AES-NI, checksum offload, GSO and GRO) later removed most of the per-byte cost ILP was fusing [M].
+- ROHC. Mutable shared context drifts out of sync on loss. Much of the RFC is repair machinery [M].
+- Click. Hidden or extra queues broke backpressure and caused drops in the wrong place. The fix was to make queues explicit and few [M].
+- x-kernel. Many fine layers were only cheap because of the zero-copy message type. Without it, per-layer overhead dominated [M].
+- Overlays that nest a full secure channel inside another at the same hop pay twice for no gain [M].
+
+### (c) What it means for the design
+
+| Part | Verdict | One line |
+|---|---|---|
+| C, one hot path | Adapt | Take ALF, not ILP: remove redundant stages; do not fuse layers into one loop. |
+| C, no re-parse or re-check | Adopt | VPP-style metadata plus typestate: `Unsealed<T>`, `Fresh<T>`, `Authorized<T>` built only by the stage that checks. |
+| C, one seal per boundary | Adopt | Name the boundary each seal serves; two seals with the same endpoints means one goes. |
+| C, context from a signed record | Adopt | SFrame KID, MoQ alias and QUIC CID all show a short handle bound to out-of-band context. |
+| C, handle lifecycle | Adopt | QUIC CID sequence numbers and retirement. |
+| C, mutable context | Avoid | The ROHC trap. The handle must point at an immutable, content-addressed record. |
+| C, five fragmenters | Adopt | One fragmenter at the one layer that knows the path MTU, as QUIC does. |
+| C, queues | Adopt | Click's lesson: every queue explicit, as few as possible. |
+
+---
+
+## Topic 5. One scheduler and congestion controller per path
+
+### (a) Closest precedents and what they converged on
+
+| Precedent | Structure | Classes handled |
+|---|---|---|
+| QUIC, RFC 9000 and 9002 [M] | one congestion controller per path per connection | all streams and control frames |
+| QUIC DATAGRAM, RFC 9221 [M] | datagrams under the same controller; never retransmitted | unreliable media and events |
+| Extensible Priorities, RFC 9218 [M] | urgency 0 to 7 plus an incremental flag; the sender's single scheduler applies it | per stream |
+| libwebrtc pacer [M] | one pacer per transport, one bandwidth estimate (GCC, transport-cc); fixed class order: audio, retransmits, video, FEC, padding | all media and data on the transport |
+| str0m [Pa] | pacer and bandwidth estimate inside the one core | all media on the connection |
+| SCReAM, RFC 8298 [M] | one media congestion controller that schedules across streams with priorities | multiple media streams |
+| BBR [M] | one model of the bottleneck; one pacing rate | everything on the flow |
+| L4S [M] | separates classes by queue at the bottleneck, not by extra sender pacers | classic vs scalable traffic |
+| PR-SCTP, RFC 3758; deadline-aware QUIC drafts and DTP papers [M] | deadline is an attribute of the unit; the scheduler drops expired units at dequeue | timed reliability |
+| TAPS, RFC 9621, 9622, 9623 (Jan 2025) [P] | the app declares needs per connection and per message; the system picks protocol and path; async, event-driven API | all |
+| TAPS message properties [M] | lifetime, priority, ordered, safely replayable, capacity profile | per message |
+
+What they converged on:
+
+1. One rate and window per path.
+2. One scheduler that picks the next unit, using class priority, deadline and fairness as inputs.
+3. A deadline checked at dequeue, so a dead unit never reaches the wire.
+4. Classes are inputs to the scheduler, not separate pacers.
+
+### (b) What they regret or what failed
+
+- libwebrtc historically let audio skip the pacer, which made the budget leak [M].
+- Several pacers or controllers on one path fight each other. Each queue hides the others' backpressure [M].
+- HTTP/2's dependency-tree priorities were too complex and were dropped for RFC 9218's simpler scheme [M].
+- TAPS has limited uptake. Apple's Network.framework is the main deployed implementation [M].
+
+### (c) What it means for the design
+
+| Part | Verdict | One line |
+|---|---|---|
+| C, three pacers | Adopt | One controller and one scheduler per path, as in QUIC and libwebrtc. |
+| C, seven deadline checks | Adopt | Check once at dequeue, optionally once at admission to avoid queuing dead units. |
+| C, traffic tiers and shaping caps | Adapt | Turn each other pacer into a token bucket inside the one scheduler, not a queue in front of it. |
+| C, priorities | Adopt | RFC 9218's urgency plus incremental is enough; avoid dependency trees. |
+| C, app declares needs | Adopt | TAPS message properties (lifetime, priority, capacity profile) as the scheduler's per-unit inputs. |
+| A, fast tier | Adopt | The scheduler is one more pure core with `poll_timeout` for the next send time. |
+| C, cover traffic | Avoid | A second rate is only justified for traffic-analysis cover, and then it must be the only rate for that tier. |
+
+---
+
+## Topic 6. The two-tier split
+
+### (a) Closest precedents and what they converged on
+
+**Deterministic state functions (slow tier)**
+
+| Precedent | State function | Order |
+|---|---|---|
+| CRDTs, Automerge, local-first [M] | state = f(set of ops) | independent by construction |
+| Matrix state resolution v2 [M] | deterministic resolution over a DAG of signed state events (power, membership, join rules) | same event set, same state |
+| Secure Scuttlebutt [M] | append-only signed per-author feeds | per feed |
+| Keyhive and Beehive (Ink & Switch) [M] | delegation graph as signed ops; revocation as ops; group keys derived from capability state | concurrency-aware revocation |
+| SPKI / SDSI, RFC 2693 [M] | name resolution and tuple reduction as pure functions over certificates | independent |
+| Biscuit [M] | Datalog facts, rules and checks; the authorizer is a pure evaluation of token blocks plus ambient facts | independent |
+| UCAN [M] | chained delegations; validation is a pure chain walk | independent; revocation needs separate records |
+| Zanzibar [M] | relation tuples plus rewrite rules; zookies say how fresh a check must be | snapshot per check |
+| Cedar, OPA/Rego [M] | pure, terminating policy evaluation in microseconds | independent |
+| MLS group state vs delivery service [M] | group state is a deterministic function of ordered commits | needs a total order |
+
+**Control plane and data plane (bridge)**
+
+| Precedent | How the fast path holds slow-path answers | How it is invalidated |
+|---|---|---|
+| Router RIB and FIB [M] | the control plane compiles a full forwarding table | recompile and swap atomically |
+| Linux IPv4 route cache (removed in 3.6), Cisco fast switching vs CEF [M] | demand-filled cache | was churned by attackers; replaced by precomputed full tables |
+| OpenFlow, reactive vs proactive [M] | first packet goes to the controller (reactive) | abandoned in practice for proactive install |
+| Consistent network updates, Reitblatt et al. SIGCOMM 2012 [M] | rules tagged with a policy version | each packet sees old policy or new, never a mix |
+| P4 and P4Runtime [M] | match-action tables written by the control plane | atomic batch writes; data plane cannot invent entries |
+| Zanzibar zookies [M] | check result tied to a snapshot | content written after a revoke demands a check at least that fresh |
+
+### (b) What they regret or what failed
+
+- Matrix state resolution v1 had state resets and was exploitable. v2 added auth chains and new orderings [M]. I recall a further revision in 2025 after more security issues, but did not verify it [M].
+- Scuttlebutt full-feed replication did not scale. Partial replication came late [M].
+- CRDT and op-log systems need history compaction. Naive compaction breaks "same set, same answer" [M].
+- Demand-filled verdict caches were churned by attackers (Linux route cache) [M].
+- Reactive SDN was too slow and too easy to flood [M].
+- Common failures on the fast path [M]:
+  - Stale authority after revocation. The window is propagation time plus cache lifetime.
+  - Time of check vs time of use. Checked at link setup, used for hours.
+  - Split brain. Two caches hold two versions.
+- UCAN needs revocation records outside the chain. Pure chain checks alone cannot revoke [M].
+- MLS needs a total order of commits. A grow-only set with no order cannot express "latest epoch" without a tie-break [M].
+
+### (c) What it means for the design
+
+| Part | Verdict | One line |
+|---|---|---|
+| A, slow tier as a pure fold | Adopt | Biscuit, SPKI, Cedar and Keyhive show pure authorization functions are fast and cacheable. |
+| A, order independence | Adopt | Test it directly: fuzz the fold with permutations of the same row set (Matrix's lesson). |
+| A, "latest" semantics | Adapt | Anything like key epochs needs a declared, deterministic tie-break (the MLS lesson). |
+| A, compaction | Adapt | Signed checkpoints that commit to the set they summarise. |
+| A, bridge as verdict events | Adapt | Precompile a full verdict table per active scope and swap it atomically (RIB to FIB), rather than caching on demand. |
+| A, verdict freshness | Adopt | Tag every fast-path decision with the slow-tier version it used (zookies, consistent updates). |
+| A, revocation | Adopt | A "verdict landed" revoke must tear down in-flight state, not only gate new units. |
+| A, where to check | Adopt | Check at admission to the scheduler, the point of use, not only at link setup. |
+| A, reactive first-packet lookups | Avoid | The reactive-SDN and route-cache failures. |
+| B, bridge spec | Adopt | Put the staleness window in the spec as a bounded property. |
+
+---
+
+## What to copy (one page)
+
+1. **quinn-proto's verbs for every fast-tier core.** `handle_*(now, ..)`, `poll_transmit(now, max, &mut buf) -> Option<Transmit>`, `poll() -> Option<Event>`, `poll_timeout() -> Option<Instant>`, `handle_timeout(now)`. Extra wakes are no-ops.
+2. **str0m's drain rule.** After every mutation, drain output until `Timeout` before the next mutation.
+3. **quinn's core-to-core events.** Cores exchange typed events (`EndpointEvent` / `ConnectionEvent` style). No shared mutable state.
+4. **smoltcp's buffer handoff.** Zero-copy Rx and Tx tokens with `consume(|buf| ..)`, and caller-owned storage as the queue bound.
+5. **FoundationDB's simulability list.** No clock, one seeded RNG, no threads in the core, I/O as events, bounded memory, logged total order of inputs.
+6. **Kuppe-style trace specs.** `Next` as named actions, one per log event kind; partial traces; env holds all nondeterminism; time as an event field.
+7. **Datadog FETCh's monitor shape.** One Rust function per spec action: check the precondition, apply the update, flag a mismatch. Run on test traces in CI and on sampled production logs.
+8. **Stateright for the real code.** Model-check the actual `step` at small scope with "always" and "sometimes" properties and a hostile network setting.
+9. **ShardStore's reference model.** A Rust model per core, compared step by step with property tests, in the same repo.
+10. **VPP metadata plus typestate.** Each stage writes its result into typed metadata. Later stages receive a type they cannot forge and no raw bytes to re-check.
+11. **Seal map.** QUIC's one hop seal, SFrame's one end-to-end seal with KID and CTR, MLS's delivery service that never decrypts.
+12. **QUIC connection-ID lifecycle for handles.** Sequence numbers, `retire_prior_to`, explicit retirement.
+13. **libwebrtc pacer and RFC 9218 priorities.** One pacer per path; class order; urgency 0 to 7 plus incremental.
+14. **Deadline at dequeue.** PR-SCTP and deadline-aware QUIC: one check, at the last point before the wire.
+15. **TAPS message properties.** Lifetime, priority, capacity profile as the per-unit declaration the scheduler reads.
+16. **RIB to FIB swap plus version tags.** A precompiled verdict table per scope, swapped atomically, each decision tagged with the slow-tier version (zookies, Reitblatt consistent updates).
+
+## Where we would be alone
+
+I found no precedent for these parts. Each may still exist somewhere I did not look.
+
+1. **A slow tier that is a grow-only set with no ordering at all, also deciding consent and entitlement for a live media transport.** Keyhive is closest but targets documents, not transport admission. Matrix decides membership but needs a DAG order.
+2. **The fast tier emitting rate-limited signed testimony back into the slow tier as rows.** Routers and SDN send telemetry to the control plane, but it is not signed, and it does not join the same convergent set the policy reads.
+3. **A TLA+ Step operator per transport mechanism, with trace conformance, across a whole overlay transport.** CCF, etcd and MongoDB did this for consensus. Ivy did it for QUIC as a tester, not as the implementation's contract. I found no transport stack where every mechanism has a step spec that the code is checked against.
+4. **"Packets are packets" across live media, events and bulk replication on one hot path in an overlay mesh.** QUIC and WebRTC unify classes on one path to one peer. I found no overlay that unifies relay, replication and media under one path scheduler and one seal map.
+5. **Context-by-handle where the handle points at a signed record in a convergent set,** rather than at state negotiated per session (QUIC CID, MoQ alias) or keys from a key schedule (SFrame KID).
+
+## Five strongest objections from the literature
+
+1. **The spec may be too costly per mechanism (MongoDB 2020, Modelator).** Trace checking was judged impractical when the per-spec cost stayed high. One spec per mechanism multiplies that cost. Answer: keep each spec local, log deltas only, and generate monitors (FETCh style). This still has to be shown to stay cheap.
+2. **Removing layers can cost more than it saves (ILP, Braun and Diot 1996).** Integrating layer work brought small, workload-dependent gains and real complexity. Answer: C should only remove redundant work, not fuse layers. If C turns into fusing, this objection holds.
+3. **Fast-path caches of slow-path verdicts go stale and get churned (route caches, reactive SDN, time of check vs use).** Every system that cached authority on the fast path had to bound staleness and fight churn. Revocation latency is the open risk in the bridge. Answer: precompiled tables, version tags, a revoke that tears down in-flight state, and a bounded staleness property in the spec.
+4. **Order-free convergent authority is hard to get right under attack (Matrix state resolution v1 and later fixes).** A deterministic fold over adversarial signed rows had exploitable edge cases for years. "Same set, same answer" does not by itself mean "right answer". Answer: permutation fuzzing, model checking the fold, and explicit tie-breaks for anything ordered.
+5. **Simulation and trace checks only cover the core (Jepsen vs DST, CCF's trace source).** The bugs that remain sit in the shell, the OS and the real network, and production traces are hard to collect. A pure core with a green spec can still ship a broken system. Answer: keep real-network tests and shell concurrency tests (loom, shuttle), and treat production trace sampling as a goal, not a given.
+
+---
+
+## Could not verify
+
+- Why MongoDB's 2020 trace checking failed. The conclusion is [Pa]. The reasons listed are [M].
+- etcd-raft trace validation: details and merge status [M].
+- The 2025 Matrix state-resolution revision [M].
+- TAPS message-property names (lifetime, priority, capacity profile). The RFCs and their scope are [P]. The names are [M].
+- Firezone's specific regrets. Only its thesis was seen [Pa].
+- Current smoltcp API names [M]. They have changed between versions.
+- Braun and Diot figures come from the abstract only [Pa].
+- quinn's polling order comes from a fork's docs (ant-quic) [S], not quinn's own.
+- Every row tagged [M] in the tables above.
+
+## Sources
+
+| Tag | Source |
+|---|---|
+| [P] | quinn-proto `Connection` docs: https://docs.rs/quinn-proto/latest/quinn_proto/struct.Connection.html |
+| [S] | ant-quic fork docs (polling order): https://docs.rs/ant-quic/0.1.1/ant_quic/struct.Connection.html |
+| [Pa] | str0m README and docs: https://docs.rs/crate/str0m/0.23.0 |
+| [Pa] | webrtc-rs `rtc` crate: https://docs.rs/crate/rtc/0.21.1 |
+| [Pa] | Firezone, "sans-IO: The secret to effective Rust for network services": https://firezone.dev/blog/sans-io |
+| [S] | r/rust discussion of the Firezone post (quinn maintainer comment) |
+| [M] | sans-io manifesto and h11/h2 docs: https://sans-io.readthedocs.io |
+| [M] | smoltcp docs: https://docs.rs/smoltcp |
+| [M] | FoundationDB simulation (Wilson, Strange Loop 2014; SIGMOD 2021 paper) |
+| [M] | TigerBeetle VOPR docs |
+| [M] | Dropbox, "Testing sync at Dropbox" (2020) |
+| [M] | turmoil, madsim, shuttle, loom crate docs |
+| [Pa] | Bornholt et al., ShardStore, SOSP 2021: https://www.cs.utexas.edu/~bornholt/papers/shardstore-sosp21.pdf |
+| [Pa] | Cirstea, Kuppe, Loillier, Merz, "Validating Traces of Distributed Programs Against TLA+ Specifications": https://arxiv.org/abs/2404.16075 |
+| [Pa] | Howard, Kuppe et al., "Smart Casual Verification of CCF", NSDI 2025: https://www.usenix.org/conference/nsdi25/presentation/howard |
+| [Pa] | Davis, Hirschhorn, Schvimer, "eXtreme Modelling in Practice", VLDB 2020: https://arxiv.org/abs/2006.00915 |
+| [Pa] | MongoDB, "Conformance Checking at MongoDB": https://www.mongodb.com/company/blog/engineering/conformance-checking-at-mongodb-testing-our-code-matches-our-tla-specs |
+| [S] | Davis, "Two attempts to compare a TLA+ spec with a C++ implementation": https://emptysqua.re/blog/extreme-modelling-in-practice/ |
+| [Pa] | Datadog FETCh: https://www.datadoghq.com/blog/engineering/continuous-formal-spec-validation |
+| [Pa] | P language and PObserve: https://p-org.github.io/P/advanced/pobserve/pobserve |
+| [Pa] | Brooker and Desai, "Systems Correctness Practices at AWS", CACM 2025: https://cacm.acm.org/practice/systems-correctness-practices-at-amazon-web-services |
+| [P] | Stateright docs: https://docs.rs/crate/stateright/latest |
+| [M] | McMillan and Zuck, "Formal Specification and Testing of QUIC", SIGCOMM 2019 |
+| [M] | PGo / Modular PlusCal (UBC) |
+| [M] | IronFleet (SOSP 2015), Verdi (PLDI 2015), Verus |
+| [M] | Modelator, Apalache, Quint (Informal Systems) |
+| [M] | Clark and Tennenhouse, "Architectural Considerations for a New Generation of Protocols", SIGCOMM 1990 |
+| [Pa] | Braun and Diot, ILP study, IEEE/ACM ToN 1996: https://link.springer.com/content/pdf/10.1007/978-0-387-34986-2_13.pdf |
+| [Pa] | Ahlgren, Björkman, Gunningberg, ILP review (aggregator abstract) |
+| [M] | Hutchinson and Peterson, x-kernel (1991); Scout paths |
+| [M] | Kohler et al., Click modular router, TOCS 2000 |
+| [M] | FD.io VPP documentation |
+| [M] | King, "Parse, don't validate" (2019) |
+| [M] | RFC 9000, 9001, 9002, 9221 (QUIC, QUIC-TLS, recovery, datagrams) |
+| [M] | RFC 9218 Extensible Priorities |
+| [M] | RFC 5764 DTLS-SRTP; RFC 9605 SFrame; RFC 9420 and 9750 MLS |
+| [M] | draft-ietf-moq-transport |
+| [M] | Noise Protocol Framework spec |
+| [M] | RFC 3095 and 5795 ROHC; RFC 6282 6LoWPAN IPHC |
+| [M] | libwebrtc pacer (PacedSender) source and design notes |
+| [M] | RFC 8298 SCReAM; BBR papers; L4S RFC 9330 to 9332 |
+| [M] | RFC 3758 PR-SCTP; deadline-aware QUIC drafts and DTP papers |
+| [P] | RFC 9621 TAPS architecture: https://www.rfc-editor.org/rfc/rfc9621.html |
+| [P] | RFC 9622 TAPS API: https://www.rfc-editor.org/rfc/rfc9622.html |
+| [P] | RFC 9623 TAPS implementation: https://www.rfc-editor.org/rfc/rfc9623.html |
+| [M] | Kleppmann et al., "Local-first software" (2019); Automerge |
+| [M] | Matrix state resolution v2 spec |
+| [M] | Secure Scuttlebutt protocol guide |
+| [M] | Ink & Switch, Keyhive / Beehive notes |
+| [M] | RFC 2693 SPKI; Biscuit spec; UCAN spec; Cedar; OPA/Rego |
+| [M] | Pang et al., "Zanzibar", USENIX ATC 2019 |
+| [M] | Reitblatt et al., "Abstractions for Network Update", SIGCOMM 2012 |
+| [M] | P4Runtime spec; Linux 3.6 IPv4 route cache removal; Cisco CEF |

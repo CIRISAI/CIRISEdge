@@ -531,6 +531,22 @@ adopted.
    only across several distinct owners, each reporter is capped, and the environment includes
    a reporter that files false denials.
 
+**Where the search found no precedent.** An unordered grow-only set deciding admission to a
+media transport; signed testimony from the fast tier written back into that set; a step spec
+for every transport mechanism with the code checked against it; one hot path for media, events
+and replication over an overlay mesh; handles that name rows of a convergent set. These are
+the parts to test hardest, since nobody else's experience covers them.
+
+**The strongest objections, each with what answers it here.**
+
+| Objection | Answer, or its absence |
+|---|---|
+| A spec for every mechanism may cost more than it returns | One spec per core over local events, the shape that has worked; the cost is real and is watched per primitive |
+| "Packets are packets" becoming fused layers buys nothing | The stages stay separate (9.5 item 3); only results are shared |
+| Fast-path verdicts go stale and can be churned | Versioned tables swapped whole; a revocation stops what is in flight (9.5 item 5) |
+| Order-free convergent authority is hard to get right | The kernel's proofs and its any-order runs; it is the kernel's risk, and the fast tier inherits it |
+| Simulation and trace checks cover the core, not the shell | Not answered by this plan. The shell keeps its mesh witnesses and field runs, and stays thin |
+
 ## 10. Risks named now
 
 - **Generalising too early.** A primitive is admitted to the final list only if at least two
