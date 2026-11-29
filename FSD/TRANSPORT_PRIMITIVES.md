@@ -121,7 +121,8 @@ primitive in its Level 0 form, for the numbers: every target of `CALLS_SOTA.md` 
 
 ### Order of work
 
-1. The prior-art search (in hand) and the inventory of today's mechanisms (in hand).
+1. The prior-art search (in hand) and the inventory of today's mechanisms (done, section 5).
+   The shared parts of section 5.1 and the deletions of section 5.2 come before Level 0 code.
 2. Level 0 in dependency order. The specs for the pieces shipping first in 45.3.2 (`Receive`,
    `Estimate`, `Pacer`, `Liveness`'s stamp counting, `Tree`'s relay shed, `LinkPath`'s dial
    race, `Feedback`'s report) are written first, in their general form, not as call patches.
@@ -130,23 +131,65 @@ primitive in its Level 0 form, for the numbers: every target of `CALLS_SOTA.md` 
 5. Code, primitive by primitive, in dependency order, each replacing what the inventory lists
    against it.
 
-## 5. What exists today (to be filled from the inventory)
+## 5. What exists today
 
-An inventory of every estimator, pacer, limiter, recovery scheme, feedback path, fan-out
-scheme, liveness check, envelope and deadline in edge and in leviculum is being taken. This
-section will hold, per primitive: the mechanisms that implement it today, on which traffic,
-with which constants, and which of them overlap. Known before the inventory:
+The full inventory is [`TRANSPORT_INVENTORY.md`](TRANSPORT_INVENTORY.md) (edge at 1949c70d,
+leviculum v0.34.0+ciris.5). Its counts, by primitive:
 
-| Primitive | Implemented today by (at least) |
+| Primitive | Today | The seam |
+|---|---|---|
+| P-EST | Seven capacity figures (the egress budget's rate, the egress meter, an older estimator with the same algorithm, the admission ceiling, the shaper's rate by class, the forward meters, leviculum's airtime and window tiers). Four readings of uplink backlog. Five verdicts of "congested". Eight round-trip estimators. | None of the seven feeds another. The general budget is fed **only** by a call's backlog: with no call up, nothing measures the uplink. |
+| P-PACE | Three pacers in series on every identity send (edge's budget, leviculum's scheduler at twice that rate, the Channel's window and pacer), a fourth on shaped sends. Three priority schemes with three different classifiers. The bulk floor enforced twice. | Shaper emissions, onion sends, scoped-lease sends and HTTP are never charged. A reply-path fallback is charged twice. A forwarded chunk is charged more than an own chunk. |
+| P-LOSS | Five fragmenters and three reassemblers with different eviction. Two resend layers on one refused frame. Two blob fetch loops that already differ on a soft miss. | Fragmenting is stacked: edge's over the Channel, which leviculum may carry in a Resource. |
+| P-FEED | Channel proofs (read twice by edge), offers, stamps, replication and custody acknowledgements, three receipt ledgers. | leviculum already exposes the oldest unacknowledged sequence per link. Only the call reads proof age. |
+| P-TREE | Four selectors: the call's, the older A/V stack's, the blob swarm's `pick_peer`, replication's "every peer on the plane". Separate rankings for referrals, dial candidates, the reply link and relays. | Replication fan-out is flat. Only the call has relay duty with admission. |
+| P-LIVE | About ten judges of whether a link or peer is alive, three reachability estimators and three negative caches. | Only the call has suspect and down with hysteresis. "Three in a row" is written three times. |
+| P-SEAL | Three sealed layers per media chunk per hop (hop seal, link seal, the transport's token). Four or five sequence counters per link. About ten dedupe and replay windows. | The hop seal and the link seal come from the same key agreement and keep separate counters. |
+| P-RECV | Different overflow rules for the media queue (drop newest) and the identity queue (block). Three age checks on arriving media with one constant. | The receive loop awaits storage (the 45.3.1 field break). |
+| P-SRC | Keyframe and video-unavailable events for calls. Tier, levers and shaping status for the rest. | No per-flow rate target exists anywhere. |
+| P-ADMIT | About twelve token buckets and window limiters. `rate_limit.rs`, written to be the one limiter, has three callers and no transport caller. | |
+| Deadlines | Four age bounds on outgoing media, three on incoming. The values 250 ms, 400 ms, 800 ms, 2 s, 5 s, 10 s and 30 s each stand for between five and thirty unrelated bounds. | Edge overrides leviculum's floor (8000 against 4000 bit/s) and media age bound from its own constants. |
+
+### 5.1 What the inventory changes in the candidate list
+
+1. **A layer of shared parts sits under the primitives.** More than fifteen backoffs with five
+   jitter rules, about twelve buckets, about ten replay and dedupe windows, five fragmenters,
+   eight round-trip estimators and three copies of one smoothing constant are not primitives.
+   They are parts: `Bucket`, `Backoff`, `Window` (replay and dedupe), `Fragmenter`, `Smoother`.
+   Each is written once and the primitives are built from them. They need property tests, not
+   TLA+, except `Fragmenter` with `Window`, which carry safety rules.
+2. **P-PACE needs an accounting rule the candidate did not state:** every unit that leaves is
+   charged once, at its wire size, whatever path it took. Three of the defects above break it.
+   It becomes an invariant of `Pacer.tla`, with the as-built variant showing each.
+3. **P-EST must be fed by all traffic.** The estimate cannot live in the call. This settles
+   part of review question 6 early: the reading is taken where every send passes.
+4. **Deadline is one field of P-FLOW, checked at named points.** Seven age checks on one media
+   unit become: once at the source, once at each pacer, once at hand-out. `Flow.tla` states
+   where a deadline is checked and that no other point may drop.
+5. **P-SRC is new work for everything.** No traffic has a rate target today, so there is nothing
+   to merge, only to build once.
+
+### 5.2 To delete before modelling
+
+Not modelled, because it is not kept. Each is re-read and confirmed unused before removal:
+
+- The older A/V stack (spine, relay forwarder, leg choice, heal, join, capacity, the older
+  capacity estimator, delivered accounting, transit gate), reachable only from tests, the
+  Python binding and two call sites.
+- `PeerBackoff`; the fragmenter's own resend scheme; the unused replay window in addressing;
+  the direct-leg stall functions; the fountain codec and concealment on the call path.
+- Decided separately, since they are features and not duplicates: store-and-forward, the LXMF
+  propagation client, the onion liveness feeder (wired only in tests today).
+
+### 5.3 Defects found, to go to the model first
+
+| Defect | Spec that must show it |
 |---|---|
-| P-EST | The egress budget; the send clock and uplink backlog; the path meter and egress meter; the admission ceiling and probe; leviculum's link statistics; link shaping's rate; the swarm's own rates |
-| P-PACE | leviculum's egress scheduler; leviculum's Channel pacing; the egress budget's buckets and bulk floor; the link shaper; the durable outbound queue; the offer pacing in the call |
-| P-LOSS | Channel retransmission; Resource transfer; frame fragmentation and the reorder window; fountain coding for media; fountain coding for blobs; anti-entropy |
-| P-FEED | Channel proofs; offers; backlog stamps; the receive report (drafted); replication acknowledgements; custody acknowledgements; delivery receipts |
-| P-TREE | The call's tree (selector, admission, receiver moves); the blob swarm's holders; replication's peer sets; the onion layer deal |
-| P-LIVE | The link stall guard; the tree's peer health and offer-as-life; `peer_reach`; no-route backoff |
-| P-SEAL | The end-to-end chunk seal; the hop seal; the E1 link seal; the transport's link token |
-| P-CTX | Stream ids and bindings; blob descriptors; scope addressing |
+| A reply-path fallback pays the budget twice | `Pacer.tla`, charged-once |
+| Shaper, onion, scoped-lease and HTTP sends are never charged | `Pacer.tla`, charged-once; `Estimate.tla`, all traffic |
+| A forwarded chunk is charged 16 to 88 bytes more than an own chunk; four formulas for one chunk's wire cost | `Pacer.tla`, wire size; one cost function from `Envelope.tla` |
+| The general budget has no reading without a call | `Estimate.tla` |
+| The bulk floor is enforced in two places from two defaults | `Pacer.tla`; review question 6 |
 
 ## 6. The architecture review
 
