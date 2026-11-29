@@ -2,6 +2,32 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 45.3.1
+
+**A member no longer reads a capped peer's queue as its own.** Found by the server's av_mesh matrix
+(Docker, netem cap on one publisher).
+
+### Fixed
+- With two legs or more the uplink backlog reading needs two with evidence (a leg counts as
+  clear if it sent within 4 s, was 1 s). On 45.3.0 a relay whose other legs carried only the
+  once-a-second offers read the capped publisher's slow proofs as its own backlog, cut its budget
+  (1.1 Mbit/s to 177 kbit/s), went congested and shed its children: listeners parentless for tens
+  of seconds while capped, and half their video lost after the lift. A call with one leg still
+  reads it.
+- The egress budget's rate control follows model R35 (`budget_sim.py`): it cuts when the backlog
+  reads over 200 ms (was 400) to 0.95 of the uplink's delivery rate, estimated from the backlog's
+  slope over the last second (used / (1 + queue-delay growth)), not to 0.7 of the rate; with no
+  history yet, by 0.7. Clear for 250 ms it probes up 10 % a reading. No forced lift: one that
+  fired inside a held cap made the sawtooth the server matrix measured (capped 0.035 at N=4/300 on
+  a candidate). It still lifts when clear and under-used. Model: capped heard within 800 ms
+  0.79 / 0.77 / 0.63 / 0.62 at N=4/6 x 300/250 kbit (0.71 / 0.69 / 0.56 / 0.51 before), back to
+  demand within 0-1.5 s of a lift.
+
+### Known
+- A direct child's report of what it received of its parent's stream (accepted by CC as
+  advisory, for the parent's own rate only) would let the budget reach the model's best set
+  (0.80 / 0.78 / 0.66 / 0.63, back within 0.75 s); it is the next cut.
+
 ## 45.3.0
 
 **Calls through a capped uplink stay live and come back.** One additive C3 frame (`STAMP`,
