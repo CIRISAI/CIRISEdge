@@ -424,3 +424,19 @@ These rules are stated nowhere but in edge.
 - **Media allowed:** T43 / V10 `media_refusal` vs V29 `media_refused_now`. V47 mesh pause is read on the runtime path only, not by av_call.
 - **Unknown scope:** B4 / B5, B24, B51, each behind the same table-installed switch in separate code.
 - **NotMember token:** used for both real non-membership (V32) and `max_children` overflow (V33).
+
+---
+
+## Triage of the candidate gaps (lead session, 2026-11-29, each read in the source at v45.3.1)
+
+| Candidate | Read at | Verdict | Class |
+|---|---|---|---|
+| E16 delegation gate bypassed with no directory | `edge.rs:8060-8118` | Deliberate and documented: the gate is opt-in, default off, and "substrate not wired" bypasses. Not a new gap | Staged state |
+| B5 no scope table means every blob is served | `blob_swarm/scope.rs:845-865` | Deliberate and documented ("production rides it"), warns once, pinned by a test | Staged state |
+| R5 / T18 / T34 route rows offered outside the announce gate | `replication/bridge.rs:8905-8970` | Deliberate: CC 5.3.4 / 3.3.6.2 says a held signed route is relayed, or two nodes that only hear announces can never seal. The fetch gate still withholds an unannounced node's row. What is offered to a stranger is the row's reference, not the row. The real defect is a mismatch: such a row is advertised and then refused on fetch, which costs asks and books refusals | Inefficiency; no disclosure of the route found. The transport sites T18 and T34 were not re-read |
+| B48 past the register cap a withdrawn blob is still served | `blob_swarm/revocation.rs:40-47, 89-92, 228-262`; `persist_source.rs:409-428` | Confirmed, and documented as intended: at 65,536 tracked blobs the register stops indexing, the blob reads `Unknown`, and `Unknown` is served ("fail-closed toward retention"), with a WARN. So on a node past the cap a withdrawal that the register could not index does not stop serving from this path | A stated residual on a consent rule (CC 2.3). To put to the Constitution: is "serve" the right direction at the cap |
+| B25 / B26 one holder's "Withdrawn" ends the pull everywhere | `blob_swarm/pull.rs:1074-1088`; `blob_swarm/mod.rs:1396-1407`; rationale at `persist_source.rs:409-417` | Confirmed. The puller matches the words "Withdrawn" or "Revoked" in one holder's miss reason, ends the pull with no retry, and asks no other holder. The reason is the peer's unauthenticated word; no withdrawal row is required as proof | **A real availability weakness:** one holder that lies (or is wrong) denies the blob to the puller. Not a disclosure. Fix: a denial needs proof (the withdrawal row, checked locally) or it is that holder's miss and the next holder is asked |
+| V5 a call keeps a stale member list if the owner read fails | `transport/av_call.rs:4607-4628` | Confirmed and documented in the function's comment. A removed member stays in the list while reads fail; an added member is not yet in it. The room's key roll still cuts a removed member off from content. Logged at WARN only, no counter, no bound on how long | A stated residual. Wants a counter and a bound |
+
+Not re-read: E18, R11, T18, T34. None of the six read is a disclosure of content to a party
+outside its audience.
