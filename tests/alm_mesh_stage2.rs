@@ -6709,6 +6709,10 @@ struct UplinkCapRun {
     probe_uncapped: FirstProbe,
     /// ...and mid-cap, while m0's budget is in force and holding video.
     probe_capped: FirstProbe,
+    /// 45.4 — how long after the cap m0's stall verdict rose (its shed).
+    onset_shed: Option<Duration>,
+    /// 45.4 — the deepest m0's FIFO got over the cap (s at the cap rate).
+    onset_max_fifo_s: f64,
 }
 
 /// One FIRST-vs-BULK probe: each envelope's class (from edge's own
@@ -6899,6 +6903,8 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         wait_legs(c, n - 1).await;
         // The bench's no-drain baseline, on demand.
         c.set_drain_off_for_test(std::env::var_os("W_NO_DRAIN").is_some());
+        // The 45.4 sender fixes off, on demand: the before of a before/after.
+        c.set_tx_fixes_off_for_test(std::env::var_os("W_NO_45_4").is_some());
     }
     // Both bindings from every member (v2 carries the framing).
     for c in &calls {
@@ -7257,6 +7263,32 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         cap_kbit,
         "W cap on"
     );
+    // 45.4 (item 2) — the onset: how long until m0's stall verdict rises
+    // (its shed), and the deepest its FIFO gets over the cap (s at the cap
+    // rate), sampled every 50 ms.
+    let onset = {
+        let m = nodes[0].metrics.clone();
+        let up = Arc::clone(&uplink);
+        let stall0 = av(&m, "alm_uplink_stall");
+        let at = tokio::time::Instant::now();
+        let cap_rate = (cap_kbit * 1000 / 8).max(1);
+        let span = Duration::from_secs(cap_s);
+        tokio::spawn(async move {
+            let mut shed: Option<Duration> = None;
+            let mut max_s = 0.0f64;
+            while at.elapsed() < span {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if shed.is_none() && av(&m, "alm_uplink_stall") > stall0 {
+                    shed = Some(at.elapsed());
+                }
+                let q = up.read();
+                let s = (q.backlog_bytes + q.backlog_packets * NETEM_OVERHEAD_BYTES) as f64
+                    / cap_rate as f64;
+                max_s = max_s.max(s);
+            }
+            (shed, max_s)
+        })
+    };
     // Mid-cap, once m0's budget is in force and holding video: the probe.
     let cap_end = tokio::time::Instant::now() + Duration::from_secs(cap_s);
     tokio::time::sleep(Duration::from_secs(cap_s / 2)).await;
@@ -7273,6 +7305,10 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         }
     }
     tokio::time::sleep_until(cap_end).await;
+    let (onset_shed, onset_max_fifo_s) = onset.await.unwrap_or((None, 0.0));
+    eprintln!(
+        "[W] onset: m0's stall verdict (its shed) {onset_shed:?} after the cap; deepest FIFO over the cap {onset_max_fifo_s:.2} s"
+    );
     let torn_under_cap: u64 =
         nodes.iter().map(|x| torn_down(&x.metrics)).sum::<u64>() - torn_before;
     let plane_cap = nodes[0].metrics.av_plane();
@@ -7789,6 +7825,8 @@ async fn whole_uplink_cap(tag: &str, n: usize, cap_s: u64, bulk_kbit_server: u64
         resume_waits.last()
     );
     UplinkCapRun {
+        onset_shed,
+        onset_max_fifo_s,
         capped,
         first_10s,
         capped_fresh,
