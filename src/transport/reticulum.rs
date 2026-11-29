@@ -11038,6 +11038,18 @@ impl ReticulumTransport {
                 may_show_address(table, &self.direct_paths, &self.onion, peer).is_err()
             })
         });
+        // leviculum's background re-proposal: on only while this node
+        // proposes and is not anonymous. It is turned off BEFORE any link is
+        // retired below: a link seen back on its relay because this node went
+        // anonymous must never be seen with re-proposal still on (retiring
+        // awaits, and the flag was set after it).
+        let want = config.proposes() && self.onion.may_reveal_address().is_ok();
+        let had = self
+            .direct_link_retry
+            .swap(want, std::sync::atomic::Ordering::Relaxed);
+        if had != want {
+            self.node.set_direct_link_retry(want);
+        }
         for (link, peer) in links {
             if !self.node.link_is_established(&link) {
                 self.direct_paths.forget_escalation(&link);
@@ -11065,24 +11077,17 @@ impl ReticulumTransport {
                 );
             }
         }
-        // leviculum's background re-proposal: on only while this node
-        // proposes and is not anonymous. Turning it off drops every pending
-        // retry (there is no per-link cancel on v0.34.0+ciris.4), so a lost
-        // standing drops them and turns it back on; edge's own sends and
-        // dials still propose, under the predicate, to the peers that keep it.
-        let want = config.proposes() && self.onion.may_reveal_address().is_ok();
-        let had = self
-            .direct_link_retry
-            .swap(want, std::sync::atomic::Ordering::Relaxed);
-        if lost || had != want {
+        // Turning re-proposal off drops every pending retry (there is no
+        // per-link cancel on v0.34.0+ciris.4), so a lost standing drops them
+        // and turns it back on; edge's own sends and dials still propose,
+        // under the predicate, to the peers that keep it.
+        if lost {
             self.node.set_direct_link_retry(false);
             if want {
                 self.node.set_direct_link_retry(true);
             }
-            if lost {
-                if let Some(m) = self.metrics.get() {
-                    m.inc_direct_link(crate::observability::DIRECT_LINK_RETRIES_DROPPED);
-                }
+            if let Some(m) = self.metrics.get() {
+                m.inc_direct_link(crate::observability::DIRECT_LINK_RETRIES_DROPPED);
             }
         }
     }
