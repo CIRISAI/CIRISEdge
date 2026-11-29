@@ -54,11 +54,8 @@
 //!    [`WithholdReason::LxmfRetentionExpired`] notice. A propagation node
 //!    that dropped third-party mail silently would be indistinguishable
 //!    from one that never received it.
-//! 4. **Full means refuse, not evict.** Every other bounded store in edge
-//!    (notably [`crate::transport::store_and_forward`]) evicts oldest-first
-//!    to admit. This one **refuses**, and that difference is the security
-//!    property: store-and-forward queues *this node's own* outbound
-//!    envelopes, where there is no third party to harm, whereas evicting
+//! 4. **Full means refuse, not evict.** This store **refuses** when full,
+//!    and that is the security property: evicting
 //!    here would let an attacker flush a victim's pending mail with junk
 //!    uploads — turning a capacity bound into a censorship lever.
 //!
@@ -186,9 +183,8 @@ impl Default for LxmfServeLimits {
     /// budget rather than invented: the per-transfer sizes are
     /// `leviculum-lxmf`'s own [`PROPAGATION_LIMIT_KB`] (Python
     /// `LXMRouter.PROPAGATION_LIMIT`), and the store budget, per-destination
-    /// depth and retention window match
-    /// [`crate::transport::store_and_forward`]'s defaults so an operator
-    /// running both planes reasons about one set of numbers.
+    /// depth and retention window are those the retired store-and-forward
+    /// queue used (256 per destination, 64 MiB, 7 days).
     fn default() -> Self {
         let propagation_limit_bytes =
             usize::try_from(PROPAGATION_LIMIT_KB * 1000).unwrap_or(256 * 1000);

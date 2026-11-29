@@ -828,7 +828,7 @@ async fn send_fragments_on_channel(
     let total = fragments.len();
     // CC 5.4.3 — on a shaped link every fragment goes to the link's shaper
     // and leaves at the next Poisson fires (the fragments were cut to the
-    // shaped body size by `send_mdu`). Queued is sent, for this outcome: the
+    // shaped body size by `send_mdu`). Enqueued is sent, for this outcome: the
     // Channel still sequences and retransmits each frame.
     if let Some(shaper) = shapers.get(link_id.into_bytes()) {
         return match shaper.enqueue(lane, fragments.to_vec()) {
@@ -3370,17 +3370,6 @@ pub struct ReticulumTransport {
     /// Monotonic via `std::time::Instant`; transport replacement
     /// rebases the counter, which is the documented contract.
     started_at: std::time::Instant,
-    /// CIRISEdge#169 (§24 NAT-traversal) — optional store-and-forward
-    /// queue. `None` (the default) leaves `send` live-only regardless
-    /// of the per-send delivery mode. When wired (public fabric
-    /// nodes), a [`PendingDelivery::PendingOrLive`] send to an
-    /// unreachable destination is queued here instead of erroring.
-    /// Set via [`Self::with_store_and_forward`].
-    store_and_forward: Option<Arc<dyn crate::transport::store_and_forward::StoreAndForward>>,
-    /// CIRISEdge#169 — default per-send delivery discipline. Live-only
-    /// unless overridden. `send` consults this for every send (the
-    /// `Transport` trait has no per-call delivery arg in v5.0).
-    delivery: crate::transport::PendingDelivery,
 }
 
 /// Internal registry entry behind [`ReticulumTransport::interface_specs`].
@@ -4529,8 +4518,6 @@ impl ReticulumTransport {
             blackhole_cache: std::sync::Mutex::new((0, None)),
             binding_cache: std::sync::Mutex::new(HashMap::new()),
             started_at: std::time::Instant::now(),
-            store_and_forward: None,
-            delivery: crate::transport::PendingDelivery::LiveOnly,
         })
     }
 
@@ -5371,22 +5358,6 @@ impl ReticulumTransport {
         bundle_bytes: &[u8],
     ) -> Result<(), crate::bundle_gate::BundleRegisterError> {
         self.peer_bundles.register(key_id, bundle_bytes)
-    }
-
-    /// CIRISEdge#169 (§24 NAT-traversal) — wire a store-and-forward
-    /// queue and set the default per-send delivery discipline. A
-    /// public fabric node calls this with [`PendingDelivery::PendingOrLive`]
-    /// so sends to currently-unreachable destinations are queued for
-    /// the destination's wake-up fetch instead of failing.
-    #[must_use]
-    pub fn with_store_and_forward(
-        mut self,
-        queue: Arc<dyn crate::transport::store_and_forward::StoreAndForward>,
-        delivery: crate::transport::PendingDelivery,
-    ) -> Self {
-        self.store_and_forward = Some(queue);
-        self.delivery = delivery;
-        self
     }
 
     /// CIRISEdge#24 — snapshot every registered interface's typed
@@ -10201,7 +10172,7 @@ impl ReticulumTransport {
     /// provenance as the dest — a stale cache must not lend its key to a
     /// freshly-computed dest, or the link proof fails confusingly).
     /// Deduped by dest hash, first source wins. Empty ⇒ the peer is unrooted
-    /// and unresolvable (caller's existing store-and-forward / WARN branch).
+    /// and unresolvable (the caller answers no-route).
     async fn resolve_dial_candidates(&self, destination_key_id: &str) -> Vec<DialCandidate> {
         let mut out: Vec<DialCandidate> = Vec::with_capacity(3);
         if let Some(rooted) = self.peers.lock().await.get(destination_key_id) {
@@ -13128,33 +13099,6 @@ impl ReticulumTransport {
                  announce has not been received. This send cannot address the \
                  peer; anti-entropy will not converge until it roots."
             );
-            // §24 NAT-traversal (CIRISEdge#169): an unreachable
-            // destination under `PendingOrLive` with a wired queue is
-            // stored for the destination's wake-up fetch rather than
-            // failed. Admission-time hybrid-PQC verification is the
-            // operator's concern; the queued bytes are the byte-exact
-            // signed envelope, carried verbatim.
-            //
-            // Never a replication frame: it belongs to a round that is over
-            // by any wake-up, and anti-entropy catches the peer up on its
-            // return. Queued, it cost the round its no-route answer (`Queued`
-            // reads as sent, so every plane waited out its reply and swept
-            // again at full cadence), and took the slot of a message the
-            // queue is there for (CIRISEdge#794).
-            if self.delivery == crate::transport::PendingDelivery::PendingOrLive
-                && !is_replication_frame(envelope_bytes)
-            {
-                if let Some(saf) = &self.store_and_forward {
-                    saf.queue(destination_key_id, envelope_bytes)
-                        .map_err(|e| TransportError::Io(format!("store-and-forward queue: {e}")))?;
-                    tracing::info!(
-                        destination_key_id,
-                        "replication/send: unrooted target queued for \
-                         store-and-forward wake-up fetch (§24)"
-                    );
-                    return Ok(TransportSendOutcome::Queued);
-                }
-            }
             self.persisted_standing.note_unaddressed(destination_key_id);
             return Err(TransportError::NoDialCandidate {
                 key_id: destination_key_id.to_owned(),
@@ -28503,26 +28447,17 @@ mod scope_native_addressing_tests {
         .expect("bare transport")
     }
 
-    /// What a server's round met, on the real send path: `PendingOrLive` with
-    /// a queue, and a peer with no candidate. A replication frame is answered
-    /// no-route and queues nothing; a signed envelope still waits for the
-    /// wake-up. Before: both queued, the round read `Queued` as sent and waited
-    /// out its reply, so the peer never backed off (CIRISEdge#794).
+    /// A send to a peer with no candidate is answered no-route, whatever the
+    /// bytes. Nothing is held for it: a row for an absent member reaches that
+    /// member's own node by replication, and the durable queue retries the
+    /// node's own sends. Before 46.0.0 a store-and-forward queue took a signed
+    /// envelope here, the durable queue recorded it delivered, and nothing
+    /// ever drained it (CIRISEdge#794, #169).
     #[tokio::test]
-    async fn a_replication_frame_to_no_candidate_is_no_route_and_never_queued() {
+    async fn a_send_to_no_candidate_is_no_route_and_nothing_is_held() {
         use crate::replication::protocol::{EnvelopeKind, ReplicationMessage, SummaryMessage};
-        use crate::transport::store_and_forward::{
-            MemoryStoreAndForward, StoreAndForward, StoreAndForwardConfig,
-        };
         let dir = tempfile::tempdir().expect("tempdir");
-        let queue: Arc<dyn StoreAndForward> =
-            Arc::new(MemoryStoreAndForward::new(StoreAndForwardConfig::default()));
-        let transport = bare_transport(dir.path(), "local-key")
-            .await
-            .with_store_and_forward(
-                Arc::clone(&queue),
-                crate::transport::PendingDelivery::PendingOrLive,
-            );
+        let transport = bare_transport(dir.path(), "local-key").await;
         let frame =
             crate::replication::wire_frame::wrap(&ReplicationMessage::Summary(SummaryMessage {
                 status: None,
@@ -28535,14 +28470,11 @@ mod scope_native_addressing_tests {
             matches!(sent, Err(TransportError::NoDialCandidate { .. })),
             "{sent:?}"
         );
-        assert_eq!(queue.pending_count("nobody"), 0, "the frame was not queued");
-
-        let queued = Transport::send(&transport, "nobody", b"{\"signed\":true}").await;
+        let envelope = Transport::send(&transport, "nobody", b"{\"signed\":true}").await;
         assert!(
-            matches!(queued, Ok(TransportSendOutcome::Queued)),
-            "{queued:?}"
+            matches!(envelope, Err(TransportError::NoDialCandidate { .. })),
+            "{envelope:?}"
         );
-        assert_eq!(queue.pending_count("nobody"), 1, "the envelope still waits");
     }
 
     /// A host's prime is a route arriving: a peer in the no-route backoff has

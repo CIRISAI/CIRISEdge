@@ -3001,12 +3001,7 @@ impl Edge {
         let outcome = match send_result {
             Ok(o) => {
                 let attempt_outcome = match &o {
-                    // §24 NAT-traversal (#169): a queued send accepted
-                    // the bytes for later wake-up fetch — treat as a
-                    // successful attempt for reachability accounting.
-                    TransportSendOutcome::Delivered | TransportSendOutcome::Queued => {
-                        AttemptOutcome::SendSuccess
-                    }
+                    TransportSendOutcome::Delivered => AttemptOutcome::SendSuccess,
                     TransportSendOutcome::Reject { class, .. } => AttemptOutcome::SendFailure {
                         error_class: class.clone(),
                     },
@@ -3020,10 +3015,7 @@ impl Edge {
                 // bump the sent counter on a successful delivery. A
                 // `Reject` arm counts as a send_failure with the
                 // peer-reported class.
-                if matches!(
-                    &o,
-                    TransportSendOutcome::Delivered | TransportSendOutcome::Queued
-                ) {
+                if matches!(&o, TransportSendOutcome::Delivered) {
                     self.metrics.add_bytes_out(transport.id(), envelope_size);
                     self.metrics.inc_sent(&M::TYPE);
                 } else if let TransportSendOutcome::Reject { class, .. } = &o {
@@ -3074,19 +3066,6 @@ impl Edge {
             TransportSendOutcome::Reject { class, detail } => {
                 self.retire_ephemeral_waiter(waiter.as_ref());
                 Err(EdgeError::Unreachable(format!("reject {class}: {detail}")))
-            }
-            // §24 NAT-traversal (#169): a store-and-forward queue is a
-            // durable-tier concept; ephemeral request-response cannot
-            // observe a wake-up-fetch delivery, so a queued send on the
-            // ephemeral path is a config error (callers wanting
-            // store-and-forward use the durable path).
-            TransportSendOutcome::Queued => {
-                self.retire_ephemeral_waiter(waiter.as_ref());
-                Err(EdgeError::Config(
-                    "store-and-forward queued send is not valid on the ephemeral \
-                     request-response path (use send_durable)"
-                        .into(),
-                ))
             }
         }
     }
@@ -3146,7 +3125,7 @@ impl Edge {
     }
 
     /// Phase 2 — retire an in-flight waiter on a non-success send exit
-    /// (transport error / wire reject / store-and-forward queue). Same
+    /// (transport error / wire reject). Same
     /// discipline as `send_opaque_request`'s failure arms.
     fn retire_ephemeral_waiter(&self, waiter: Option<&([u8; 32], oneshot::Receiver<Vec<u8>>)>) {
         if let Some((correlation, _)) = waiter {

@@ -4,10 +4,9 @@
 //! This is the LXMF-wire half of the §24 NAT-traversal set: when an
 //! opportunistic direct link to a mobile edge fails because the mobile
 //! is asleep, delivery falls back to an **LXMF propagation node** — the
-//! message parks on the node and the client pulls it on wake. It pairs
-//! with edge's CEG-native queue in [`crate::transport::store_and_forward`]
-//! (the same #169, "Scope B"): that primitive queues byte-exact signed
-//! CEG envelopes; this module speaks the actual LXMF propagation wire so
+//! message parks on the node and the client pulls it on wake. (The
+//! CEG-native queue that once paired with it, "Scope B" of the same #169,
+//! was retired in 46.0.0.) This module speaks the actual LXMF propagation wire so
 //! edge interoperates with the wider Reticulum/LXMF (Sideband, `lxmd`)
 //! propagation fabric.
 //!
@@ -138,7 +137,7 @@ pub use leviculum_lxmf::PROPAGATION_ASPECT;
 pub const DEFAULT_STAMP_COST: u8 = 8;
 
 /// Default capacity cap for an in-memory propagation store (64 MiB),
-/// matching the Scope-B [`crate::transport::store_and_forward`] budget.
+/// the budget the retired store-and-forward queue used.
 pub const DEFAULT_STORE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Errors surfaced by the edge LXMF propagation seams.

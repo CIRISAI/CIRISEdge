@@ -2,6 +2,29 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased (46.0.0)
+
+**The store-and-forward queue is removed.** It took a signed envelope for a peer with no route,
+the durable queue recorded that envelope as delivered, and nothing ever drained it. A server
+turned it on by default, so such an envelope was lost. A row for an absent member now has one
+path: replication to that member's own always-on node (not yet built), and the durable queue's
+own retry for a node's own sends.
+
+### Removed (API break)
+- `transport::store_and_forward` (`StoreAndForward`, `MemoryStoreAndForward`,
+  `StoreAndForwardConfig`), `ReticulumTransport::with_store_and_forward`,
+  `transport::PendingDelivery`, `TransportSendOutcome::Queued`, and the Python class
+  `StoreAndForward`.
+
+### Changed
+- A send to a peer with no dial candidate is answered `NoDialCandidate` whatever the bytes.
+  A durable row stays in the queue and is retried; before, on a node with the queue wired, it
+  was marked delivered.
+
+### For hosts
+- Remove the `with_store_and_forward` call and any `store_and_forward` setting. Nothing replaces
+  them.
+
 ## 45.3.1
 
 **A member no longer reads a capped peer's queue as its own.** Found by the server's av_mesh matrix

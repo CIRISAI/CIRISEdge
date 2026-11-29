@@ -588,10 +588,7 @@ pub enum WithholdReason {
     /// REFUSED rather than admitted by evicting. Refusing is the security
     /// property: a node that evicted to admit would let an attacker flush
     /// a victim's pending mail with junk uploads, turning a capacity bound
-    /// into a censorship lever. Contrast
-    /// [`crate::transport::store_and_forward`], which DOES evict
-    /// oldest-first — it queues this node's OWN outbound envelopes, where
-    /// there is no third party to censor.
+    /// into a censorship lever.
     LxmfMailboxFull,
     /// #169 — a parked message reached the retention window without being
     /// collected and was evicted undelivered. The bounded-retention

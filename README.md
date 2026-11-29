@@ -155,8 +155,10 @@ is in the [threat model](docs/THREAT_MODEL.md) (cited below by item, e.g. AV-53)
   needs; its packet format is not yet fixed by the Constitution; an anonymous
   device takes no calls (AV-59).
 - **Shaping leaves visible** which connections exist and when they open (AV-54).
-- **Holding messages for sleeping devices** is off unless a server turns it on
-  ([`store_and_forward.rs`](src/transport/store_and_forward.rs)).
+- **Holding messages for a sleeping device** is not built. The design is a
+  member's own always-on node that receives the room's rows by ordinary
+  replication, with a pull from it on wake. The earlier store-and-forward
+  queue was removed in 46.0.0: it never drained.
 
 ## How it works
 
