@@ -1864,6 +1864,35 @@ The spec is `Envelope.tla`, in Step + Env form, with variants `lowbits`, `neares
 | 60 | 7 | 12 | LBRR d1 | 226 B | 36.7 / 45.9 | yes |
 
 
+#### ShedLiveness.tla: a shed relay child's view of the shedder (46.0) [TLC]
+
+**Question.** After the relay hold sheds S's relay children, S's offers reach them at the non-child cadence: 2 s, up to 3.5 s. Offer-as-life is 2.5 s. Does a former child C, still receiving S's own stream through another parent P2, ever judge S, or P2, dead? And how long until C knows when S really dies?
+
+**Spec.**
+- `Step` is C's selector core, as coded on work/46.0 (`selector.rs`).
+  - S stays a candidate while its last offer is within `down_silence` (5 s).
+  - P2, subscribed, goes Suspected after 1.5 s of media silence and Down after 5 s, unless its silence is excused. Excused means P2's offer is within 2.5 s and carries S's stamp verified within 2.5 s.
+- `Env` contains S (capped: its media is late or dropped, nondeterministically), P2 (S's own child, so S's stamps reach it each second, and its offers reach C each second carrying the latest stamp), and S's death at a chosen time or never.
+- Variants:
+  - `coded`: 2–3.5 s from the shed, `alm.rs` `update_relay_hold` and the offer loop.
+  - `grace`: 1 s for 5 s after the shed.
+  - `prehold`: 1 s, the baseline.
+
+**Results** (up to 170,225 distinct states, depth 45, i.e. 11 s):
+
+| property (reach pair) | coded | grace | prehold |
+|---|---|---|---|
+| NoFalseDeathAfterShed (ReachShedLong) | pass | pass | pass |
+| ReachGapPastLife: S's offer gap exceeds 2.5 s | **violated (reached)** | violated (after the grace) | not reached |
+| DeadDetectedWithin 4 s (ReachDeath) | **FAIL** | **FAIL** | **FAIL** |
+| DeadDetectedWithin 5 s | pass | pass | pass |
+
+**(a) The as-coded variant does not fail.** No false death is judged, although the offer gap past 2.5 s is reached. The 2.5 s window applies only to the offers of a *subscribed* parent, as the excuse for its media silence. A shed child is no longer subscribed to S. Its own-stream parent P2's excuse rides P2's own 1 s offers, carrying S's stamp, which reaches P2 at 1 s because P2 is S's own child. S's own offers to the shed child matter only for candidacy, and that window is 5 s, longer than the 3.5 s maximum gap.
+
+The candidate is not blocked on this count. **The condition it rests on:** every node S receives from, or forwards S's own stream to, keeps the 1 s cadence. That is the F14a set in the offer loop. If an own-stream child were ever counted as a non-child, (a) would fail.
+
+**(b) Detection by the selector is unchanged:** within 5 s of S's death in every variant, and not within 4 s in any. The leg-level detection is a different matter. It is the gap between Channel messages plus the retry ladder, and is not modelled here. On a shed child's leg it is up to 3.5 s plus the ladder, against 1 s plus the ladder before the hold: **at most 2.5 s later** [calc]. The grace variant buys back that 2.5 s only for its grace period.
+
 ## Decision table
 
 Each row is one input a node actually has. It gives the state the row applies in, the action, the model action that does it, and where the code does it, or should. Paths are relative to the worktrees in the brief:

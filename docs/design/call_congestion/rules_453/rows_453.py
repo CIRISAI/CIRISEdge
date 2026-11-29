@@ -355,3 +355,10 @@ def register(add, B, S):
         add(f"SX-{v}", "Envelope", dict(Variant=S(v), K=3, StaleT=2, Reorder=1, FullEvery=3, MaxSeq=10, H=12),
             invs=["TypeOK", "RebuildIsIdentity", "NoGuess", "NonceNeverReused", "FullHeaderAlwaysAccepted",
                   "ReachWrap", "ReachReorder", "ReachLongLoss", "ReachUnresolved", "ReachFull", "ReachRoll"])
+    # ------------------------------------------------- 46.0: ShedLiveness.tla (a shed child's view)
+    sl = dict(ShedAt=4, Grace=20, Suspect=6, Down=20, Life=10, H=44)
+    for v in ("coded", "grace", "prehold"):
+        for b in (16, 20, 21, 24):
+            add(f"SS-{v}-b{b}", "ShedLiveness", dict(sl, Variant=S(v), Bound=b),
+                invs=["TypeOK", "DeadDetectedWithin"] + (["NoFalseDeathAfterShed", "ReachShedLong",
+                      "ReachGapPastLife", "ReachDeath"] if b == 21 else []))
