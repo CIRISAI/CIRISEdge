@@ -687,6 +687,43 @@ The setup:
   - `best`: FirstWireWait, AudioBeforeVideo and VideoBeforeBulk pass (801,641 states). The other invariants were stopped before they finished.
 - **Onset lateness (0.1–1.9 %)** is the cap's first seconds, before any budget is in force. STALE and AGE handle it at the receivers.
 
+### R35b BUDGET, calibrated to the field (45.3.1 server matrix)
+
+The field heard×within-800 was 0.46 / 0.22 / 0.17 / 0.09 (N4/300, N6/300, N4/250, N6/250), against 0.71–0.51 in the first sim. The t4531 report.json files (qdisc series, snapshots) and node logs give three causes the first sim lacked:
+1. **P's other uplink load.** During the drain (2–13 s), with no own media sent, netem still took 83–147 kbit/s. Its parts:
+   - relayed copies of other members' streams (1.5–5.1 chunks/s);
+   - C3 (9–14 frames/s);
+   - FIRST identity rows (13–25 kbit/s, 22 of them `unknown_dimension` at N6).
+2. **The onset burst.** P uploads 0.9–2.0 Mbit/s for 1.2 s before G8 sheds, so the netem queue reaches 209–486 KB (6–15 s) and every listener hears nothing for about 12 s. At N6/250 the budget then cuts by ×0.7 per second down from 3.1 Mbit/s.
+3. **The leviculum scheduler at 2 R**, see below.
+
+With these as room mode (N−1 + N−2 copies until G8, a copy regrown after 5 s drained, other load 60 kbit/s at N4 and 100 kbit/s at N6), the sim gives 0.47 / 0.24 / 0.27 / 0.12. With the scheduler stage it gives 0.46 / 0.28 / 0.29 / 0.10. The ceiling is (cap − other) / 360 kbit/s.
+
+**Relayed stamps.** Every node counts hundreds of `av_backlog_stamp_refused` as `forged`. `check_stamp` (`av_chunk_auth.rs:1923-1940`) returns "does not verify", and counts it as forged, for a stamp that is only behind the highest chunk. Relays re-forward their last stamp while chunks flow, which produces these. Split Behind from Forged.
+
+**Child report** (`child_report.py`, best shape, probe cap 2 × delivered, means over 6 phase seeds; the second number is the worst seed's lifted-phase heard):
+
+| Controller | 4/300 | 6/300 | 4/250 | 6/250 |
+|---|---|---|---|---|
+| as built | 0.47 / 0.983 | 0.24 / 0.987 | 0.27 / 0.984 | 0.12 / 0.986 |
+| ideal | 0.59 / 0.996 | 0.43 / 0.992 | 0.45 / 0.992 | 0.28 / 0.989 |
+| report 1 s, kept child | 0.54 / 0.991 | 0.37 / 0.979 | 0.40 / 0.986 | 0.17 / 0.944 |
+| report 250 ms, kept child | 0.56 / 0.992 | 0.38 / 0.991 | 0.42 / 0.981 | 0.24 / 0.989 |
+| report 250 ms, lower-only | 0.53 / 0.987 | 0.37 / 0.989 | 0.40 / 0.990 | 0.22 / 0.980 |
+
+- **The liar.** With MAX, and with kept-only when the kept child lies, the liar steers the budget up (2–4 % late). MIN is steered by a sole liar. Lower-only is never steered above the delay signal: its late share stays 0.6–2.5 %, held by the delay cut.
+- **Cadence.** A 1 s report fails the lifted bar at N6, so the report needs a 250 ms frame.
+
+**N6/250's lifted phase (0.842).** For 26 s after the lift, P's admission ceiling stays "congested" at 21–40 kbit/s. It re-opens ("drained", 360 kbit/s) only at +26 s.
+- The ceiling is the meter's verdict: 0.75 × the p10 of delivered over refusing windows in a 30 s span.
+- The refusals are leviculum's own Congested. Its scheduler is paced at 2 R, with R left at 97–117 kbit/s from the cap, while P's unbudgeted load and its media all pass through it.
+- The backlog reading is aged from the Channel send, so the scheduler's queue also reads as uplink backlog, and the budget's 1 s clear never comes.
+
+**The scheduler at R or 2 R** (sim stage: control first, media head-dropped past 800 ms):
+- Aged from the Channel send, as built, every N6 case collapses, even at 2 R. At 1 R every case collapses.
+- Aged from the wire (the scheduler's hand-off to the kernel), at 2 R, as built gives 0.46 / 0.28 / 0.29 / 0.10, the field's numbers. At 1 R it loses 0.07–0.13 of heard, and at 1.25 R it loses 0.02–0.04.
+- **So keep 2 R or more.** Age the backlog from the wire. Pace at 2 × (R + the unbudgeted load), or leave it unpaced while the reading is clear. Do not count scheduler refusals as uplink refusals in the verdict. Judge the child report against bytes sent on the wire.
+
 ## Decision table
 
 Each row is one input a node actually has. It gives the state the row applies in, the action, the model action that does it, and where the code does it, or should. Paths are relative to the worktrees in the brief:

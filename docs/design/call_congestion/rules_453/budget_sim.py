@@ -54,6 +54,27 @@ class Params:
         self.deliv_frac = 0.9           # cut_from=delivered: R <- frac x delivered rate
         self.ai_target = None           # None | "delivered": AI capped at delivered x ai_cap
         self.ai_cap = 1.1
+        self.room = False               # R35b: the room as the field runs it: P uploads its own
+                                        # N-1 copies plus relayed copies until G8 sheds to one
+                                        # direct child, and its admission re-grows copies after
+                                        # the uplink reads drained for regrow_s
+        self.relay_copies = None        # relayed copies before the shed (default N-2)
+        self.regrow_s = 5.0
+        self.other_bps = 0.0            # R35b: P's other uplink load in the cap, never held by
+                                        # the budget (relayed copies, C3, FIRST identity rows,
+                                        # resources): ~140 kbit/s offered in the field's drain
+        self.pace = None                # R35c: leviculum's scheduler between edge and the kernel
+                                        # FIFO, paced at pace x R (None: no scheduler stage);
+                                        # control first, media head-dropped past 800 ms
+        self.pace_when_clear = True
+        self.read_from = "channel"      # "channel" (as built: aged from the Channel send, so the
+                                        # scheduler's own queue reads as backlog) | "wire" (aged
+                                        # from when the scheduler hands it to the kernel)     # False: unpaced while the reading is clear (< 100 ms)
+        self.copies = None              # fixed direct-child copies (no room dynamics)
+        self.report_every = 1.0         # est="child": the child's received-rate report cadence
+        self.agg = "kept"               # "kept" | "max" | "min" | "loweronly" over direct children
+        self.liar = False               # one direct child reports what it was sent
+        self.liar_copy = 1              # which: 0 = the kept child, 1 = a sibling
         self.est = "ideal"              # the delivered-rate estimator behind "delivered":
                                         # "ideal" (bytes leaving the FIFO), "proved" (leviculum
                                         # bytes_delivered: counted at proof time on the kept leg),
@@ -78,10 +99,22 @@ def run(p, cap, n, seed=0):
     deliv = deque()              # (t, bits) media+ctrl delivered, last 1 s
     outstanding = deque()        # control send times, not yet proved
     proved_at = deque()          # (prove time, send time)
-    next_frame = 0.0
-    next_ctrl = 0.0
-    next_watch = WATCH
+    import random
+    rng = random.Random(seed)
+    next_frame = rng.random() / FPS            # phases differ run to run
+    next_ctrl = rng.random() * WATCH
+    next_watch = WATCH + rng.random() * WATCH
     reading = None
+    base_copies = (n - 1) + (n - 2 if p.relay_copies is None else p.relay_copies)
+    copies = base_copies if p.room else (p.copies or 1)
+    drained_since = None
+    sheds = 0
+    rx_copy = {0: deque(), 1: deque()}   # (t, bits) delivered per direct child copy
+    tx_copy = {0: deque(), 1: deque()}   # (t, bits) sent per copy
+    reports = {0: None, 1: None}         # (heard at, rate) as P last heard it
+    next_report = 0.0
+    pq = deque()                 # leviculum's scheduler queue (R35c)
+    pcredit = 0.0
     proved_d = deque()           # (proof time, bits): bytes_delivered as leviculum counts it
     windows = deque()            # 1 s windows: (delivered bits, refused?) for "verdict"
     w_deliv = 0.0
@@ -90,7 +123,7 @@ def run(p, cap, n, seed=0):
     stats = dict(cap_ok=0, cap_frames=0, cap_late=0, cap_drop_budget=0, cap_drop_stale=0,
                  lift_t=None, max_age_deliv=0.0, rates=[], ages=[], lift_ok=0, lift_frames=0)
     total = BASE + CAPPED + LIFTED
-    ctrl_bps = n * CTRL_PER_MEMBER
+    ctrl_bps = n * CTRL_PER_MEMBER + p.other_bps
     while t < total:
         capped = BASE <= t < BASE + CAPPED
         c = cap if capped else UNCAPPED
@@ -108,8 +141,9 @@ def run(p, cap, n, seed=0):
         # control: never held, one message a watch tick on the kept leg
         if t >= next_ctrl:
             bits = ctrl_bps * WATCH
-            q.append([t, bits, "c", bits])
-            outstanding.append(t)
+            (pq if p.pace else q).append([t, bits, "c", bits])
+            if not (p.pace and p.read_from == "wire"):
+                outstanding.append(t)
             if rate is not None:
                 tokens -= bits
             win_bits += bits
@@ -125,14 +159,46 @@ def run(p, cap, n, seed=0):
                 if phase == "cap":
                     stats["cap_drop_stale"] += 1
             else:
-                ok = rate is None or tokens - FRAME_BITS >= rate * p.video_reserve
-                if ok:
-                    if rate is not None:
-                        tokens -= FRAME_BITS
-                    win_bits += FRAME_BITS
-                    q.append([t, FRAME_BITS, "m", FRAME_BITS])
-                elif phase == "cap":
-                    stats["cap_drop_budget"] += 1
+                for k in range(copies):        # copy 0 is the kept child's: the one heard
+                    ok = rate is None or tokens - FRAME_BITS >= rate * p.video_reserve
+                    if ok:
+                        if rate is not None:
+                            tokens -= FRAME_BITS
+                        win_bits += FRAME_BITS
+                        (pq if p.pace else q).append([t, FRAME_BITS, "m" if k == 0 else ("y" if k == 1 else "x"), FRAME_BITS])
+                        if k in tx_copy:
+                            tx_copy[k].append((t, FRAME_BITS))
+                    elif phase == "cap" and k == 0:
+                        stats["cap_drop_budget"] += 1
+        # leviculum's scheduler: paced at pace x R, control first, media past
+        # its age bound dropped at the head; unpaced with no budget
+        if p.pace:
+            clear_now = reading is None or reading < 0.1
+            unpaced = rate is None or (not p.pace_when_clear and clear_now)
+            proom = 1e18 if unpaced else p.pace * rate * DT + pcredit
+            ctrl_items = [x for x in pq if x[2] == "c"]
+            media_items = [x for x in pq if x[2] != "c"]
+            out = []
+            for x in ctrl_items + media_items:
+                if x[2] != "c" and t - x[0] > p.stale:
+                    continue                      # head-drop by age
+                if proom >= x[3]:
+                    proom -= x[3]
+                    out.append(x)
+                else:
+                    break
+            sent_ids = set(id(x) for x in out)
+            pq = deque(x for x in pq if id(x) not in sent_ids and not (x[2] != "c" and t - x[0] > p.stale))
+            if not unpaced:
+                head = pq[0][3] if pq else 12_000      # bank no more than the next item needs
+                pcredit = min(proom, max(head, 12_000))
+            else:
+                pcredit = 0.0
+            for x in out:
+                if x[2] == "c" and p.read_from == "wire":
+                    x[0] = t                          # aged from the wire
+                    outstanding.append(t)
+                q.append(x)
         # the uplink drains
         room = c * DT
         while q and room > 0:
@@ -144,6 +210,8 @@ def run(p, cap, n, seed=0):
                 q.popleft()
                 age = t + DT - head[0] + 0.025
                 deliv.append((t, head[3]))
+                if head[2] in ("m", "y"):
+                    rx_copy[0 if head[2] == "m" else 1].append((t, head[3]))
                 proved_d.append((t + RETURN + 0.025, head[3]))
                 if head[2] == "m":
                     if phase == "cap":
@@ -175,9 +243,46 @@ def run(p, cap, n, seed=0):
                 reading = 0.0
             b = reading or 0.0
             hist_read.append((t, b))
+            if p.room:
+                # G8: a stall (>= 400 ms) sheds to one direct child; drained
+                # (< 100 ms) for regrow_s, admission re-grows a copy
+                if b >= 0.4 and copies > 1:
+                    copies = 1
+                    sheds += 1
+                    drained_since = None
+                elif b < 0.1:
+                    if drained_since is None:
+                        drained_since = t
+                    elif t - drained_since >= p.regrow_s and copies < base_copies:
+                        copies += 1
+                        drained_since = t
+                else:
+                    drained_since = None
             while hist_read and hist_read[0][0] < t - 1.0:
                 hist_read.popleft()
             delivered_bps = sum(x[1] for x in deliv)
+            if p.est == "child":
+                win = max(p.report_every, 0.25)      # the child reports over its own period
+                for k in (0, 1):
+                    while rx_copy[k] and rx_copy[k][0][0] < t - win:
+                        rx_copy[k].popleft()
+                    while tx_copy[k] and tx_copy[k][0][0] < t - win:
+                        tx_copy[k].popleft()
+                if t >= next_report:
+                    next_report += p.report_every
+                    for k in (0, 1):
+                        sent_k = sum(x[1] for x in tx_copy[k])
+                        got_k = sum(x[1] for x in rx_copy[k])
+                        val = sent_k if (p.liar and k == p.liar_copy) else got_k
+                        reports[k] = (t, min(val, sent_k))   # believe no more than was sent
+                vals = [reports[k][1] / max(sum(x[1] for x in tx_copy[k]), 1.0)
+                        for k in (0, 1) if reports[k] is not None and tx_copy[k]]
+                if p.agg == "kept":
+                    vals = vals[:1]
+                frac = None
+                if vals:
+                    frac = max(vals) if p.agg in ("max", "loweronly") else min(vals)
+                delivered_bps = used_bps * min(frac, 1.0) if frac is not None else None
             if p.est == "proved":
                 delivered_bps = sum(x[1] for x in proved_d if t - 1.0 <= x[0] <= t)
             # the meter's 1 s windows, for "verdict": a window refuses when the
@@ -209,7 +314,12 @@ def run(p, cap, n, seed=0):
             if b > p.md_above:
                 clear_since = None
                 if last_md is None or t - last_md >= min(max(b, p.md_every), p.md_max):
-                    if p.cut_from in ("delivered", "slope") and rate is not None and delivered_bps is not None:
+                    if p.agg == "loweronly" and p.est == "child":
+                        base = rate if rate is not None else max(used_bps, p.min_bps)
+                        rate = max(base * p.md_factor, p.min_bps)
+                        if delivered_bps is not None:
+                            rate = max(min(rate, delivered_bps * p.deliv_frac), p.min_bps)
+                    elif p.cut_from in ("delivered", "slope") and rate is not None and delivered_bps is not None:
                         new = max(delivered_bps * p.deliv_frac, p.min_bps)
                         rate = min(rate, new) if rate is not None else new
                     else:
@@ -230,7 +340,10 @@ def run(p, cap, n, seed=0):
                         rate = rate + rate / p.fast_div
                     else:
                         rate = rate + max(rate / p.ai_div, p.ai_floor)
-                    if p.ai_target in ("delivered", "slope") and rate is not None and delivered_bps is not None:
+                    if p.agg == "loweronly" and p.est == "child":
+                        if rate is not None and delivered_bps is not None:   # only ever lowers
+                            rate = max(min(rate, delivered_bps * p.ai_cap), p.min_bps)
+                    elif p.ai_target in ("delivered", "slope") and rate is not None and delivered_bps is not None:
                         rate = min(rate, max(delivered_bps * p.ai_cap, p.min_bps))
             else:
                 clear_since = None
@@ -258,6 +371,7 @@ def run(p, cap, n, seed=0):
         rate_mean=statistics.mean(rates) if rates else 0,
         rate_sd=statistics.pstdev(rates) if rates else 0,
         unbudgeted=sum(1 for r in stats["rates"] if r < 0) / max(1, len(stats["rates"])),
+        sheds=sheds,
     )
 
 
