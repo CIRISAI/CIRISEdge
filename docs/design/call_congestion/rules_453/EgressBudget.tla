@@ -33,7 +33,10 @@ EXTENDS Integers
 CONSTANTS C, RMin, RMax, VMax, S, Floor, LMax, FastT, LiftT, WMax, KWire,
           Ctl,          \* "r28" (as modelled in R28) | "asbuilt451" (+ the 1 s forced lift) |
                         \* "best" (R35: cut to 0.9 x delivered at >= 200 ms; no lift; after
-                        \* 250 ms clear x1.5 a reading, capped at 1.2 x delivered)
+                        \* 250 ms clear x1.5 a reading, capped at 1.2 x delivered) |
+                        \* "pick" (R35b: lower-only — the delay cut x0.7 at >= 200 ms, never
+                        \* above 0.95 x the child-reported delivered rate; no forced lift;
+                        \* after 250 ms clear x1.5 a reading, never above 2 x delivered)
           FloorDebit,   \* "all" (as built: every bulk take debits the floor) | "floor_only"
           DebtMax       \* the model clamps the floor's debt here (finite state)
 
@@ -57,11 +60,17 @@ Tick ==
   \E k \in 0..1, a \in BOOLEAN, v \in 0..VMax, nb \in BOOLEAN :
     LET b   == Backlog
         \* ---- observe
-        md  == IF Ctl = "best" THEN b >= 1 /\ mdAge >= 2       \* >= 200 ms (1 tick ~ 250 ms)
+        md  == IF Ctl \in {"best", "pick"} THEN b >= 1 /\ mdAge >= 2   \* >= 200 ms (1 tick ~ 250 ms)
                ELSE b >= 2 /\ (mdAge >= Max(2, Min(b, 4)))   \* > 400 ms; spacing 500 ms..1 s
         clr == q * 5 < C * 2                            \* < 100 ms
         ca  == IF clr THEN Min(clearAge + 1, Max(FastT, LiftT)) ELSE 0
-        r1  == IF Ctl = "best" THEN
+        r1  == IF Ctl = "pick" THEN
+                    (IF md THEN Max(RMin, Min(((IF rate = None THEN Max(used, RMin) ELSE rate) * 7) \div 10,
+                                              (Max(dlv, 1) * 19) \div 20))
+                     ELSE IF clr /\ rate /= None /\ ca >= 1
+                          THEN Min(RMax, Min(rate + Max(1, rate \div 2), Max(RMin, dlv * 2)))
+                     ELSE rate)
+               ELSE IF Ctl = "best" THEN
                     (IF md THEN Max(RMin, (Max(dlv, 1) * 9) \div 10)
                      ELSE IF clr /\ rate /= None /\ ca >= 1
                           THEN Min(RMax, Min(rate + Max(1, rate \div 2), Max(RMin, (dlv * 6) \div 5)))

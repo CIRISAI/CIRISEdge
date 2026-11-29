@@ -67,6 +67,7 @@ class Params:
                                         # FIFO, paced at pace x R (None: no scheduler stage);
                                         # control first, media head-dropped past 800 ms
         self.pace_when_clear = True
+        self.pace_plus_other = False    # pace at pace x (R + the unbudgeted load)
         self.read_from = "channel"      # "channel" (as built: aged from the Channel send, so the
                                         # scheduler's own queue reads as backlog) | "wire" (aged
                                         # from when the scheduler hands it to the kernel)     # False: unpaced while the reading is clear (< 100 ms)
@@ -166,7 +167,7 @@ def run(p, cap, n, seed=0):
                             tokens -= FRAME_BITS
                         win_bits += FRAME_BITS
                         (pq if p.pace else q).append([t, FRAME_BITS, "m" if k == 0 else ("y" if k == 1 else "x"), FRAME_BITS])
-                        if k in tx_copy:
+                        if k in tx_copy and not p.pace:
                             tx_copy[k].append((t, FRAME_BITS))
                     elif phase == "cap" and k == 0:
                         stats["cap_drop_budget"] += 1
@@ -175,7 +176,8 @@ def run(p, cap, n, seed=0):
         if p.pace:
             clear_now = reading is None or reading < 0.1
             unpaced = rate is None or (not p.pace_when_clear and clear_now)
-            proom = 1e18 if unpaced else p.pace * rate * DT + pcredit
+            prate = p.pace * (rate + (p.other_bps if p.pace_plus_other else 0.0)) if rate is not None else 0
+            proom = 1e18 if unpaced else prate * DT + pcredit
             ctrl_items = [x for x in pq if x[2] == "c"]
             media_items = [x for x in pq if x[2] != "c"]
             out = []
@@ -195,6 +197,8 @@ def run(p, cap, n, seed=0):
             else:
                 pcredit = 0.0
             for x in out:
+                if x[2] in ("m", "y"):
+                    tx_copy[0 if x[2] == "m" else 1].append((t, x[3]))   # sent = on the wire
                 if x[2] == "c" and p.read_from == "wire":
                     x[0] = t                          # aged from the wire
                     outstanding.append(t)

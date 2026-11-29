@@ -149,7 +149,7 @@ def register(add, B, S):
     for rule in ("asbuilt", "moversFirst", "keepSpared"):
         add(f"R34-{rule}", "ShedMovers", dict(Rule=S(rule)), invs=["MoversParented"])
     # ---------------------------------------------------------------- R35 (TLC)
-    for ctl in ("asbuilt451", "best"):
+    for ctl in ("asbuilt451", "best", "pick"):
         add(f"R35-{ctl}", "EgressBudget", dict(eb, Floor=B(True), FloorDebit=S("floor_only"),
             Ctl=S(ctl), KWire=5),
             invs=["TypeOK", "FirstWireWait", "AudioBeforeVideo", "VideoBeforeBulk",

@@ -724,6 +724,20 @@ With these as room mode (N−1 + N−2 copies until G8, a copy regrown after 5 s
 - Aged from the wire (the scheduler's hand-off to the kernel), at 2 R, as built gives 0.46 / 0.28 / 0.29 / 0.10, the field's numbers. At 1 R it loses 0.07–0.13 of heard, and at 1.25 R it loses 0.02–0.04.
 - **So keep 2 R or more.** Age the backlog from the wire. Pace at 2 × (R + the unbudgeted load), or leave it unpaced while the reading is clear. Do not count scheduler refusals as uplink refusals in the verdict. Judge the child report against bytes sent on the wire.
 
+**R35b, the pick.** The full combination below (`budget_sim.py`, room mode, 6 phase seeds) gives capped heard×within-800 of 0.62 / 0.53 / 0.49 / 0.40 at 4/300, 6/300, 4/250 and 6/250. The worst seed's lifted-phase heard is 0.997 / 0.996 / 0.994 / 0.990, and the late share is ≤ 0.7 %. The same fixes with an ideal signal reach 0.67 / 0.58 / 0.53 / 0.43.
+
+The combination:
+1. Age the backlog from the wire.
+2. Pace at 2 × (R + the unbudgeted load), unpaced while clear.
+3. Scheduler refusals stay out of the verdict.
+4. The child report, lower-only, every 250 ms, judged against wire-sent bytes. The cut is to 0.95 × the reported delivered rate. The probe is ×1.5 after 250 ms clear, capped at 2 × delivered.
+5. No forced lift.
+6. P sheds all relay work under its own cap.
+
+The proposed capped bar is 0.59 / 0.50 / 0.47 / 0.38, and lifted ≥ 0.99.
+
+TLC on `EgressBudget.tla` with `Ctl = "pick"`, at grace priority low: FirstWireWait, AudioBeforeVideo, VideoBeforeBulk, BulkWaitBound, WithinRate, QueueBounded, AgeBound, NeverLiftedUnderCap and BulkServed all pass (1,163,241 states, 29,081 distinct, depth 21–22).
+
 ## Decision table
 
 Each row is one input a node actually has. It gives the state the row applies in, the action, the model action that does it, and where the code does it, or should. Paths are relative to the worktrees in the brief:
