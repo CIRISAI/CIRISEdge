@@ -1810,6 +1810,60 @@ A 150 ms staleness ruling would therefore favour 20–30 ms framing and push the
 | 60 | LBRR d1 | own-chunk | 230 + 185 (52+16+90+45+72) | yes | 68.4 / 86.8 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 0.9950 | 0.9350 / 0.9344 | 100 ms | 170 ms |
 | 60 | DRED | in-chunk | 254 (52+16+90+24+72) | **no** | 40.4 / 49.6 | 1.0000 / 0.9975 | 0.9901 / 0.9667 | 1.0000 / 0.9950 | 0.9807 / 0.9344 | 280 ms | 350 ms |
 
+#### S5.6 P1 as a link encoding (CC 4.4): the rebuild rule, the handle, the refusals, and the bytes
+
+The spec is `Envelope.tla`, in Step + Env form, with variants `lowbits`, `nearest`, `arrival` and `spec`. It is written, and **not yet TLC-checked**; its rows (SX-*) are queued. The earlier framing/cost spec moved to `EnvelopeCost.tla`.
+
+**(1) The `chunk_seq` rebuild rule** (exact).
+- A compact chunk carries the low K bits of `chunk_seq`.
+- The receiving end rebuilds the value congruent to those bits (mod 2^K) that is nearest to *last + 1*, where *last* is the highest `chunk_seq` it has accepted for that stream and epoch. This is RFC 9000's packet-number rule.
+- The rule is exact whenever the true value lies within 2^(K−1) − 1 of last + 1.
+- **The clock guard** makes that hold under any loss. The binding fixes the frame duration, so a stream sends at most one chunk a frame. If more than StaleT has passed since *last* was accepted, a compact chunk is refused (`compact_seq_stale`), and the sender's next full header resynchronises.
+- With StaleT + Reorder < 2^(K−1) frames, no loss burst and no reordering within Reorder can mis-rebuild.
+- The sender sends a full header for the first chunk of an epoch, after any pause, and at least every FullEvery chunks.
+- **Window stated** [calc]. At 40 ms, StaleT 2 s (50 frames) plus 200 ms of reordering (5 frames) needs K = 7 (64 > 55). At 20 and 30 ms it needs K = 8.
+- **The variants that mis-rebuild:**
+  - `lowbits` (replace the low bits of *last*) is wrong at a wrap with reordering.
+  - `nearest` without the clock guard is wrong after a loss burst of 2^(K−1) or more chunks.
+
+**(2) Where the handle is fixed.**
+- It is **derived, not assigned**: handle = H(binding_id, link_id) mod 2^8, computed by both ends from records both already hold. So it needs no control frame and no row beside the binding.
+- A binding re-announced unchanged keeps its handle. A changed binding is a new binding_id, so it gets a new handle.
+- If two held bindings collide on one link, neither travels compact there. Both ends see the collision, so there is nothing to negotiate.
+- An epoch roll does not change the handle. One parity bit selects the current or the previous epoch, both held for the overlap.
+- The `arrival` variant (each end numbers handles in the order it learned the bindings) is the one that can disagree, and it should fail RebuildIsIdentity and NoGuess.
+
+**(3) Refusal names:** `handle_unresolved`, `handle_collides`, `epoch_not_held`, `compact_seq_stale`, `header_malformed`. Each is refused by name and never guessed. A link without the handle always takes the full 52 B header (FullHeaderAlwaysAccepted).
+
+**Properties, each with a reach pair:**
+- RebuildIsIdentity (ReachWrap, ReachReorder, ReachLongLoss)
+- NoGuess (ReachUnresolved)
+- NonceNeverReused
+- FullHeaderAlwaysAccepted (ReachFull)
+- the epoch roll (ReachRoll)
+
+**The bytes** [calc].
+- The compact header on the link is a form byte (so that length never selects a layout), a 1 B handle, and 1 B of parity plus 7 seq bits: **3 B in place of 52**.
+- The trailer, the end-to-end tag and what the signature covers are unchanged. The receiver signs nothing new; it rebuilds the 52 B before any check.
+- At 40 ms the compact encoding admits **16 kbit/s voice with a half-rate in-chunk copy: 211 B of plaintext, 52.0 kbit/s with P2+P3** (65.8 without). With DRED it admits up to 24 kbit/s (235 B, 56.8 kbit/s).
+- At 30 ms, 12–16 kbit/s with one copy meets A4 (55–61 kbit/s); the 2 B seq field is then 8 bits (+1 B).
+- At 20 ms A4 still fails (at least 74 kbit/s).
+
+| framing | K bits needed | voice kbit/s | redundancy | plaintext | wire kbit/s P2+P3 / today | A4 (<=64, P2+P3) |
+|---|---|---|---|---|---|---|
+| 20 | 8 | 12 | LBRR d1 | 136 B | 74.0 / 101.6 | no |
+| 30 | 8 | 12 | LBRR d1 | 158 B | 55.2 / 73.6 | yes |
+| 40 | 7 | 12 | LBRR d1 | 181 B | 46.0 / 59.8 | yes |
+| 40 | 7 | 12 | RED d1 | 211 B | 52.0 / 65.8 | yes |
+| 40 | 7 | 12 | DRED | 175 B | 44.8 / 58.6 | yes |
+| 40 | 7 | 16 | LBRR d1 | 211 B | 52.0 / 65.8 | yes |
+| 40 | 7 | 16 | DRED | 195 B | 48.8 / 62.6 | yes |
+| 40 | 7 | 20 | LBRR d1 | 241 B | 58.0 / 71.8 | yes |
+| 40 | 7 | 20 | DRED | 215 B | 52.8 / 66.6 | yes |
+| 40 | 7 | 24 | DRED | 235 B | 56.8 / 70.6 | yes |
+| 60 | 7 | 12 | LBRR d1 | 226 B | 36.7 / 45.9 | yes |
+
+
 ## Decision table
 
 Each row is one input a node actually has. It gives the state the row applies in, the action, the model action that does it, and where the code does it, or should. Paths are relative to the worktrees in the brief:

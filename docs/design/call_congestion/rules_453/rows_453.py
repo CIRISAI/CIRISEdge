@@ -315,7 +315,7 @@ def register(add, B, S):
                   "ReachBehind", "ReachSilent", "ReachRoll"])
     # ------------------------------------------------- S-ENV Envelope.tla (Step + Env)
     for v in ("shipped4531", "cutthrough", "spec"):
-        add(f"SN-{v}", "Envelope", dict(Variant=S(v), Hdr=56, Sig=72, Mtu=402, Lens="{60, 1200}",
+        add(f"SN-{v}", "EnvelopeCost", dict(Variant=S(v), Hdr=56, Sig=72, Mtu=402, Lens="{60, 1200}",
             Paths='{"own", "forwarded"}', MaxUnits=2),
             invs=["TypeOK", "ChargedIsWire", "NoUnverifiedForward", "GenuineNotDropped",
                   "ReachForwardedPath", "ReachFragmented", "ReachForge", "ReachForward"])
@@ -340,3 +340,18 @@ def register(add, B, S):
     for rule in ("asspecified", "fixed"):
         add(f"SC-{rule}", "Classes", dict(LabelRule=S(rule)),
             invs=["TypeOK", "OrdersAgree", "Pairs", "LabelNamesFamily", "ReachBothLists", "ReachQuirk"])
+    # ------------------------------------------------- 46.0: DirectStanding.tla (P-PATH, direct path)
+    for v in ("shipped4531", "spec"):
+        add(f"SD-{v}", "DirectStanding", dict(Variant=S(v), H=8),
+            invs=["TypeOK", "RetryOffBeforeRetire", "NoReproposeWithheld", "ReachRetired"])
+    # ------------------------------------------------- 46.0: Receive with several checks in flight
+    # reads up to 2 s (8 ticks), the lost-check bound 1 s; the store may hold several reads at once
+    for v in ("newest", "spec"):
+        add(f"SRm-{v}", "Receive", dict(rc, Variant=S(v), Hold=B(True), ReadMax=8, H=34),
+            invs=["TypeOK", "NoCheckStarvation", "NoDeliveryPastRevocation", "InOrder",
+                  "ReachLost", "ReachRevoked", "ReachReplay"])
+    # ------------------------------------------------- Envelope.tla: P1 as a link encoding (CC 4.4)
+    for v in ("lowbits", "nearest", "arrival", "spec"):
+        add(f"SX-{v}", "Envelope", dict(Variant=S(v), K=3, StaleT=2, Reorder=1, FullEvery=3, MaxSeq=10, H=12),
+            invs=["TypeOK", "RebuildIsIdentity", "NoGuess", "NonceNeverReused", "FullHeaderAlwaysAccepted",
+                  "ReachWrap", "ReachReorder", "ReachLongLoss", "ReachUnresolved", "ReachFull", "ReachRoll"])

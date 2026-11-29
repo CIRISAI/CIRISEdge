@@ -333,3 +333,45 @@ def table(rate_kbps=16):
 if __name__ == "__main__":
     for rate in (16, 12, 24):
         table(rate)
+
+
+# ================================================================ S5.6 the sweep with P1 as a link encoding
+# Compact form on a link whose ends hold the binding: a form byte (length must
+# not select a layout), a 1-byte derived handle, 1 byte = epoch parity (1 bit)
+# + the low 7 bits of chunk_seq: 3 B in place of 52. K = 7 is the smallest
+# that keeps the rebuild exact at 40 ms framing with a 2 s staleness guard and
+# 200 ms of reordering: 2^(K-1) = 64 > 50 + 5 frames (Envelope.tla's rule).
+HDR_COMPACT = 3
+
+
+def k_needed(frame_ms, stale_ms=2000, reorder_ms=200):
+    need = stale_ms // frame_ms + reorder_ms // frame_ms + 1
+    k = 1
+    while 2 ** (k - 1) <= need:
+        k += 1
+    return k
+
+
+def best_compact(frame_ms, hdr=HDR_COMPACT):
+    rows = []
+    for rate in (12, 16, 20, 24, 32):
+        pl = rate * frame_ms // 8
+        for name, extra in (("none", 0), ("LBRR d1", pl // 2), ("RED d1", pl), ("DRED", 24)):
+            pt = hdr + TAG + pl + extra + TRL
+            if pt <= PT_LIMIT:
+                rows.append((rate, name, pt, (pt + LINK_P23) * 8 / frame_ms, (pt + LINK_TODAY) * 8 / frame_ms))
+    return rows
+
+
+def compact_table():
+    print("\nS5.6 with the compact link encoding (3 B header on the link), every chunk signed")
+    print("| framing | K bits needed | voice kbit/s | redundancy | plaintext | wire kbit/s P2+P3 / today | A4 (<=64, P2+P3) |")
+    print("|---|---|---|---|---|---|---|")
+    for fr in (20, 30, 40, 60):
+        for rate, name, pt, k23, kt in best_compact(fr):
+            if name in ("LBRR d1", "DRED", "RED d1"):
+                print(f"| {fr} | {k_needed(fr)} | {rate} | {name} | {pt} B | {k23:.1f} / {kt:.1f} | {'yes' if k23 <= 64 else 'no'} |")
+
+
+if __name__ == "__main__":
+    compact_table()

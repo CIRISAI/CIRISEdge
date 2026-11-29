@@ -24,7 +24,11 @@
                       than CHECK_RETRY (5 s) ago is in flight; land() takes
                       only the newest generation, never older than the
                       verdict. It does not read StandingChanged.
-     StepSpec         StepDraft, plus: a check is presumed lost after
+     StepNewest       the 46.0 start rule with the draft's landing rule (only
+                      the newest check applies)
+     StepSpec         (= av_attribution.rs on work/46.0: AV_VERDICT_CHECK_LOST,
+                      land() compares read_at, no generation) StepDraft, plus:
+                      a check is presumed lost after
                       RetryAfterFail (1 s); land() takes any check not older
                       than the verdict (no generation rule, so slow reads
                       cannot starve); verdicts carry the kernel's version and
@@ -50,7 +54,7 @@ Init0 == [verdict |-> "none", readAt |-> Never, version |-> 0,
           inline |-> FALSE]                            \* shipped: awaiting an inline read
 
 CanStart(s, now, v) ==
-  s.check.at = Never \/ now - s.check.at >= (IF v = "spec" THEN RetryAfterFail ELSE CheckRetry)
+  s.check.at = Never \/ now - s.check.at >= (IF v \in {"spec", "newest"} THEN RetryAfterFail ELSE CheckRetry)
 
 \* the unit of this event, by the verdict as it stands
 OnUnit(s, e, v) ==
@@ -77,7 +81,7 @@ OnLanded(s, e, v) ==
   LET newest == e.gen = s.check.gen
       older  == s.readAt /= Never /\ e.readStarted < s.readAt
       oldVer == v = "spec" /\ e.version < s.version
-      apply  == ~s.closed /\ ~older /\ ~oldVer /\ (v = "spec" \/ newest)
+      apply  == ~s.closed /\ ~older /\ ~oldVer /\ (v = "spec" \/ newest)   \* draft, newest: only the newest check
       revoke == ~e.attributed /\ s.everAttr
       s1     == [s EXCEPT !.verdict = IF e.attributed THEN "attr" ELSE "ref",
                           !.readAt = e.readStarted, !.version = Max(s.version, e.version),
@@ -130,8 +134,16 @@ StepSpec(s, e) ==
     [] e.k = "VerdictLanded"   -> OnLanded(s, e, "spec")
     [] e.k = "StandingChanged" -> OnStanding(s, e, "spec")
     [] OTHER                   -> [s |-> s, out |-> <<>>]
+\* the 46.0 start rule (lost after 1 s) with the draft's landing rule (only
+\* the newest check applies): the variant 46.0 replaced
+StepNewest(s, e) ==
+  CASE e.k = "UnitArrived"     -> OnUnit(s, e, "newest")
+    [] e.k = "VerdictLanded"   -> OnLanded(s, e, "newest")
+    [] e.k = "StandingChanged" -> OnStanding(s, e, "newest")
+    [] OTHER                   -> [s |-> s, out |-> <<>>]
 Step(s, e) == CASE Variant = "shipped4531" -> StepShipped4531(s, e)
                 [] Variant = "draft"       -> StepDraft(s, e)
+                [] Variant = "newest"      -> StepNewest(s, e)
                 [] OTHER                   -> StepSpec(s, e)
 
 \* ================================================================ the world

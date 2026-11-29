@@ -1,151 +1,242 @@
 ------------------------------- MODULE Envelope -------------------------------
-(* P-SEAL / P-AUTH framing, in the shape of FSD section 8.3: Step per variant,
-   Env with one action per kind of event, properties each paired with a
+(* The P1 LINK ENCODING of a chunk (CC's shape, FSD/CALLS_SOTA.md 4.4), in
+   the shape of FSD section 8.3: two cores (the link's sending end, which
+   encodes, and its receiving end, which rebuilds), each a Step per variant;
+   Env with one action per kind of event; properties each paired with a
    reachability check (Reach*: expected to be VIOLATED).
 
-   ONE wire-cost function for every unit on every path, used by the Pacer's
-   Charge and the Estimate's hand-off; ONE fragmenter; a relay forwards only
-   what it verified. S5's numbers are envelope_calc.py; this checks safety.
+   The chunk stays one object with its 52 B header (stream id 32, epoch 8,
+   chunk_seq 8, codec+layer 4). On a link whose two ends hold the stream's
+   signed binding it MAY travel compact: a handle, an epoch parity bit and
+   the low K bits of chunk_seq; codec+layer are fixed by the binding. The
+   receiving end rebuilds the identical 52 bytes before any check.
 
-   Sender core.  Event UnitOffered(now, id, len, path)
-                 Commands Frame(id, part, parts, bytes), Charge(bytes)
-   Relay core.   Event FrameArrived(now, id, part, parts, bytes, sig_ok)
-                 Commands Forward(id, part), Drop(id, name)
-   Receiver.     Event FrameArrived(...)   Commands Deliver(id, len)
+   Where the handle is fixed (the model's answer to CC's question 2):
+     the handle is DERIVED, by both ends, from records both hold:
+       handle = H(binding_id, link_id) mod 2^HB
+     so it needs no control frame and no extra row; a binding re-announced
+     unchanged keeps its handle; a changed binding is a new binding_id and so
+     a new handle. If two held bindings collide on one link, neither travels
+     compact on that link (both ends see the collision; nothing to agree).
+     An epoch roll does not change the handle: the epoch parity bit selects
+     between the current and the previous epoch, both held for the overlap.
 
-   Variants:
-     Shipped4531  four cost formulas: a forwarded unit is charged its wire
-                  size plus a per-path surcharge (16..88 B) the link never
-                  sends (the inventory: "four formulas for one chunk's wire
-                  cost"); reassembly keyed by the part index only, so two
-                  units in flight at once join wrongly and fail their check
-     CutThrough   one cost function, keyed reassembly, but a relay forwards
-                  each part as it arrives, before the unit's signature is
-                  checked (a plausible latency shortcut)
-     Spec         one cost function; reassembly keyed by (id, part); a
-                  relay forwards a unit's parts only once the whole unit has
-                  arrived and verified
+   The chunk_seq rebuild (question 1), exact:
+     seq = the value congruent to the K carried bits (mod 2^K) nearest to
+           last + 1, where `last` is the highest chunk_seq this end has
+           accepted for that stream and epoch (RFC 9000's packet-number rule);
+     exact whenever the true seq lies within 2^(K-1) - 1 of last + 1;
+     guarded by the clock: the binding fixes the frame duration, so the
+     stream sends at most one chunk a frame; if more than StaleT frames have
+     passed since `last` was accepted, a compact chunk is refused
+     (compact_seq_stale) and the sender's next full header resynchronises;
+     StaleT + Reorder < 2^(K-1) makes the rule exact under any loss and any
+     reordering up to Reorder frames. The sender sends a full header for the
+     first chunk of an epoch, after any pause, and at least every FullEvery
+     chunks.
 
-   Sizes: Hdr = P1-P3 per-frame overhead (B), Sig = the per-unit signature,
-   Mtu = the datagram budget for one frame's bytes.                          *)
-EXTENDS Integers, Sequences, FiniteSets
+   Refusal names (question 3): handle_unresolved, handle_collides,
+   epoch_not_held, compact_seq_stale, header_malformed (never guessed).
 
-CONSTANTS Variant, Hdr, Sig, Mtu, Lens, Paths, MaxUnits
+   Variants (the rebuild rule):
+     "lowbits"   replace the low K bits of `last` (no nearest): mis-rebuilds
+                 at a wrap with reordering
+     "nearest"   the nearest rule without the clock guard: mis-rebuilds after
+                 a loss burst of 2^(K-1) chunks or more
+     "arrival"   handles assigned by each end in the order it learned the
+                 bindings (not derived): the ends can disagree
+     "spec"      derived handles, the nearest rule, the clock guard
+   One step = one frame (40 ms).                                            *)
+EXTENDS Integers, Sequences, FiniteSets, TLC
 
+CONSTANTS Variant, K, StaleT, Reorder, FullEvery, MaxSeq, H
+
+M == 2 ^ K
+Half == 2 ^ (K - 1)
+Streams == {1, 2}
 Max(a, b) == IF a > b THEN a ELSE b
-Min(a, b) == IF a < b THEN a ELSE b
-Room == Mtu - Hdr                                   \* payload bytes one frame carries
-Parts(len) == (len + Sig + Room - 1) \div Room       \* the signature rides in the unit
-PartLen(len, i) == Min(Room, len + Sig - (i - 1) * Room)
-Wire(len, i) == Hdr + PartLen(len, i)                \* THE wire-cost function
-Surcharge(p) == CASE p = "forwarded" -> 48 [] p = "replyFallback" -> 16 [] OTHER -> 0
+Abs(x) == IF x < 0 THEN -x ELSE x
 
-\* ---------------------------------------------------------------- sender
-SendWith(e, v) ==
-  LET n == Parts(e.len) IN
-  [s |-> 0,
-   out |-> [i \in 1..(2 * n) |->
-              IF i % 2 = 1
-              THEN [k |-> "Frame", id |-> e.id, part |-> (i + 1) \div 2, parts |-> n,
-                    bytes |-> Wire(e.len, (i + 1) \div 2)]
-              ELSE [k |-> "Charge", bytes |-> Wire(e.len, i \div 2)
-                                         + (IF v = "shipped4531" THEN Surcharge(e.path) ELSE 0)]]]
+\* the derived handle (both ends compute it): streams 1 and 2 may collide on a
+\* link, chosen by Env through the link id
+Derived(st, collide) == IF collide THEN 0 ELSE st
 
-RECURSIVE SetToSeqR(_)
-SetToSeqR(S) == IF S = {} THEN <<>> ELSE LET x == CHOOSE y \in S : TRUE IN <<x>> \o SetToSeqR(S \ {x})
-SetToSeq(S) == SetToSeqR(S)
+\* ---------------------------------------------------------------- receiving end
+RecvInit == [held |-> {}, order |-> <<>>, last |-> [x \in {} |-> 0], lastAt |-> [x \in {} |-> 0],
+             epoch |-> [st \in Streams |-> 1]]
 
-\* ---------------------------------------------------------------- relay
-\* the relay holds parts keyed by (id, part), or by part only (shipped's
-\* slip); once a key set is whole it checks the unit's signature over the
-\* joined bytes: genuine only if every part is genuine AND from one unit
-R0 == [got |-> {}]
-KeyId(e, v) == IF v = "shipped4531" THEN 0 ELSE e.id
-RelayWith(s, e, v) ==
-  LET got2  == s.got \cup {[kid |-> KeyId(e, v), part |-> e.part, id |-> e.id, sig |-> e.sig_ok]}
-      mine  == {g \in got2 : g.kid = KeyId(e, v)}
-      whole == Cardinality({g.part : g \in mine}) = e.parts
-      ok    == whole /\ (\A g \in mine : g.sig) /\ (\A g, h \in mine : g.id = h.id)
-      fwdAll == SetToSeq(mine)
-  IN CASE v = "cutthrough" ->
-            [s |-> [s EXCEPT !.got = IF whole THEN got2 \ mine ELSE got2],
-             out |-> <<[k |-> "Forward", id |-> e.id, part |-> e.part]>>]
-       [] ok -> [s |-> [s EXCEPT !.got = got2 \ mine],
-                 out |-> [i \in 1..Len(fwdAll) |-> [k |-> "Forward", id |-> fwdAll[i].id, part |-> fwdAll[i].part]]]
-       [] whole -> [s |-> [s EXCEPT !.got = got2 \ mine],
-                    out |-> [i \in 1..Len(fwdAll) |-> [k |-> "Drop", id |-> fwdAll[i].id, name |-> "unverified"]]]
-       [] OTHER -> [s |-> [s EXCEPT !.got = got2], out |-> <<>>]
+\* the handle table this end would use
+Resolve(s, h, v, collide) ==
+  IF v = "arrival"
+  THEN IF h \in 1..Len(s.order) THEN {s.order[h]} ELSE {}
+  ELSE {st \in s.held : Derived(st, collide) = h}
 
-SenderStep(e) == SendWith(e, Variant)
-RelayStep(s, e) == RelayWith(s, e, Variant)
+Nearest(bits, last) ==
+  LET cands == {last + 1 + d : d \in (-Half + 1)..Half} IN
+  CHOOSE c \in cands : c % M = bits
 
-\* ---------------------------------------------------------------- the world
-VARIABLES relay, next, inflight,   \* frames on the wire to the relay: set of records
-          charged, sentWire, fwdUnverified, mixed, forgedIds, obs
-vars == <<relay, next, inflight, charged, sentWire, fwdUnverified, mixed, forgedIds, obs>>
+RebuildWith(s, e, v) ==
+  IF e.form = "full"
+  THEN \* a full header is taken as it is (and resynchronises)
+       LET key == <<e.stream, e.epoch>> IN
+       [s |-> [s EXCEPT !.last = [x \in DOMAIN s.last \cup {key} |->
+                                     IF x = key THEN Max(e.seq, IF key \in DOMAIN s.last THEN s.last[key] ELSE 0)
+                                     ELSE s.last[x]],
+                        !.lastAt = [x \in DOMAIN s.lastAt \cup {key} |-> IF x = key THEN e.now ELSE s.lastAt[x]]],
+        out |-> <<[k |-> "Rebuilt", stream |-> e.stream, epoch |-> e.epoch, seq |-> e.seq]>>]
+  ELSE LET sts == Resolve(s, e.handle, v, e.collide) IN
+       IF sts = {} THEN [s |-> s, out |-> <<[k |-> "Refuse", name |-> "handle_unresolved"]>>]
+       ELSE IF Cardinality(sts) > 1 /\ v /= "arrival"
+       THEN [s |-> s, out |-> <<[k |-> "Refuse", name |-> "handle_collides"]>>]
+       ELSE LET st  == CHOOSE x \in sts : TRUE
+                ep  == IF s.epoch[st] % 2 = e.parity THEN s.epoch[st]
+                       ELSE IF s.epoch[st] > 1 THEN s.epoch[st] - 1 ELSE 0
+                key == <<st, ep>>
+            IN IF ep = 0 \/ key \notin DOMAIN s.last
+               THEN [s |-> s, out |-> <<[k |-> "Refuse", name |-> "epoch_not_held"]>>]
+               ELSE IF v = "spec" /\ e.now - s.lastAt[key] > StaleT
+               THEN [s |-> s, out |-> <<[k |-> "Refuse", name |-> "compact_seq_stale"]>>]
+               ELSE LET last == s.last[key]
+                        sq   == IF v = "lowbits" THEN (last \div M) * M + e.bits
+                                ELSE Nearest(e.bits, last)
+                    IN [s |-> [s EXCEPT !.last[key] = Max(last, sq), !.lastAt[key] = e.now],
+                        out |-> <<[k |-> "Rebuilt", stream |-> st, epoch |-> ep, seq |-> sq]>>]
 
-Init == /\ relay = R0 /\ next = 1 /\ inflight = {} /\ charged = 0 /\ sentWire = 0
-        /\ fwdUnverified = FALSE /\ mixed = FALSE /\ forgedIds = {}
-        /\ obs = [fragmented |-> FALSE, forwarded |-> FALSE, forged |-> FALSE, overMtu |-> FALSE,
-                  fwdSeen |-> FALSE]
+RecvBinding(s, e) ==
+  [s |-> [s EXCEPT !.held = s.held \cup {e.stream},
+                   !.order = IF \E i \in 1..Len(s.order) : s.order[i] = e.stream THEN s.order
+                             ELSE Append(s.order, e.stream),
+                   !.epoch[e.stream] = Max(s.epoch[e.stream], e.epoch)],
+   out |-> <<>>]
 
-SumBytes(out, kind) == LET RECURSIVE S(_) S(i) == IF i > Len(out) THEN 0
-                           ELSE (IF out[i].k = kind THEN out[i].bytes ELSE 0) + S(i + 1) IN S(1)
+RecvStep(s, e) ==
+  CASE e.k = "ChunkOnLink" -> RebuildWith(s, e, Variant)
+    [] e.k = "BindingHeld" -> RecvBinding(s, e)
+    [] OTHER -> [s |-> s, out |-> <<>>]
 
-\* the host offers a unit; the sender frames and charges it
-EnvOffer == /\ next <= MaxUnits
-            /\ \E len \in Lens, path \in Paths :
-                 LET r == SenderStep([k |-> "UnitOffered", now |-> 0, id |-> next, len |-> len, path |-> path]) IN
-                 /\ inflight' = inflight \cup {[id |-> next, part |-> r.out[i].part, parts |-> r.out[i].parts,
-                                               bytes |-> r.out[i].bytes, sig_ok |-> TRUE] :
-                                               i \in {j \in 1..Len(r.out) : r.out[j].k = "Frame"}}
-                 /\ charged' = charged + SumBytes(r.out, "Charge")
-                 /\ sentWire' = sentWire + SumBytes(r.out, "Frame")
-                 /\ obs' = [obs EXCEPT !.fragmented = obs.fragmented \/ Parts(len) > 1,
-                                       !.forwarded = obs.forwarded \/ path = "forwarded",
-                                       !.overMtu = obs.overMtu \/ (\E i \in 1..Len(r.out) :
-                                                     r.out[i].k = "Frame" /\ r.out[i].bytes > Mtu)]
-            /\ next' = next + 1
-            /\ UNCHANGED <<relay, fwdUnverified, mixed, forgedIds>>
+\* ---------------------------------------------------------------- sending end
+\* it encodes compact only when the receiver holds the binding (it learned so
+\* from the binding exchange), no collision, not the first of an epoch, not
+\* after a pause, and not the FullEvery-th
+SendInit == [sinceFull |-> [st \in Streams |-> 0], order |-> <<>>]
+EncodeWith(s, e, v) ==
+  LET compactOK == e.peerHolds /\ ~(e.collide /\ v /= "arrival") /\ ~e.firstOfEpoch /\ ~e.afterPause
+                   /\ s.sinceFull[e.stream] + 1 < FullEvery
+      h == IF v = "arrival"
+           THEN CHOOSE i \in 1..Len(s.order) : s.order[i] = e.stream
+           ELSE Derived(e.stream, e.collide)
+  IN IF compactOK /\ (v /= "arrival" \/ \E i \in 1..Len(s.order) : s.order[i] = e.stream)
+     THEN [s |-> [s EXCEPT !.sinceFull[e.stream] = s.sinceFull[e.stream] + 1],
+           out |-> <<[k |-> "Send", form |-> "compact", handle |-> h, parity |-> e.epoch % 2,
+                      bits |-> e.seq % M]>>]
+     ELSE [s |-> [s EXCEPT !.sinceFull[e.stream] = 0],
+           out |-> <<[k |-> "Send", form |-> "full"]>>]
+SendStep(s, e) ==
+  CASE e.k = "Chunk"       -> EncodeWith(s, e, Variant)
+    [] e.k = "BindingHeld" -> [s |-> [s EXCEPT !.order = IF \E i \in 1..Len(s.order) : s.order[i] = e.stream
+                                                         THEN s.order ELSE Append(s.order, e.stream)],
+                               out |-> <<>>]
+    [] OTHER -> [s |-> s, out |-> <<>>]
 
-\* an attacker alters one frame of a unit in flight (its signature then fails)
-EnvForge == /\ ~obs.forged /\ inflight /= {}
-            /\ \E f \in inflight :
-                 /\ inflight' = (inflight \ {f}) \cup {[f EXCEPT !.sig_ok = FALSE]}
-                 /\ forgedIds' = {f.id}
-                 /\ obs' = [obs EXCEPT !.forged = TRUE]
-            /\ UNCHANGED <<relay, next, charged, sentWire, fwdUnverified, mixed>>
+\* ================================================================ the world
+VARIABLES snd, rcv, t, seq, ep, paused, collide, recvHolds, wire, obs
+vars == <<snd, rcv, t, seq, ep, paused, collide, recvHolds, wire, obs>>
 
-\* a frame reaches the relay, in any order
-EnvArrive == \E f \in inflight :
-  LET r  == RelayStep(relay, [k |-> "FrameArrived", now |-> 0, id |-> f.id, part |-> f.part,
-                              parts |-> f.parts, bytes |-> f.bytes, sig_ok |-> f.sig_ok])
-      fw == {r.out[i].id : i \in {j \in 1..Len(r.out) : r.out[j].k = "Forward"}}
-      dr == {r.out[i].id : i \in {j \in 1..Len(r.out) : r.out[j].k = "Drop"}}
-  IN /\ relay' = r.s /\ inflight' = inflight \ {f}
-     \* forwarded: a unit someone altered, or a unit with parts still on the wire
-     /\ fwdUnverified' = (fwdUnverified \/ (\E u \in fw : u \in forgedIds)
-                                         \/ (\E u \in fw : \E g \in inflight \ {f} : g.id = u))
-     \* dropped as unverified although nobody altered it
-     /\ mixed' = (mixed \/ (\E u \in dr : u \notin forgedIds))
-     /\ obs' = [obs EXCEPT !.fwdSeen = obs.fwdSeen \/ fw /= {}]
-     /\ UNCHANGED <<next, charged, sentWire, forgedIds>>
+Obs0 == [wrong |-> FALSE, wrongStream |-> FALSE, reuse |-> FALSE, rebuilt |-> {},
+         wrapped |-> FALSE, reordered |-> FALSE, longLoss |-> FALSE, unresolved |-> FALSE,
+         fullOnly |-> FALSE, fullRefused |-> FALSE, lostRun |-> 0, rolled |-> FALSE]
 
-Next == EnvOffer \/ EnvForge \/ EnvArrive
+Init == /\ snd = SendInit /\ rcv = RecvInit /\ t = 0 /\ seq = [st \in Streams |-> 0]
+        /\ ep = [st \in Streams |-> 1] /\ paused = FALSE /\ collide \in BOOLEAN /\ recvHolds = {}
+        /\ wire = {} /\ obs = Obs0
+
+\* ---- one Env action per kind of event
+\* each end learns a stream's binding, in an order Env chooses per end
+EnvBindingRecv == \E st \in Streams \ rcv.held :
+                    /\ st \notin recvHolds
+                    /\ rcv' = RecvStep(rcv, [k |-> "BindingHeld", now |-> t, stream |-> st, epoch |-> ep[st]]).s
+                    /\ recvHolds' = recvHolds \cup {st}
+                    /\ UNCHANGED <<snd, t, seq, ep, paused, collide, wire, obs>>
+EnvBindingSend == \E st \in Streams :
+                    /\ \A i \in 1..Len(snd.order) : snd.order[i] /= st
+                    /\ snd' = SendStep(snd, [k |-> "BindingHeld", now |-> t, stream |-> st]).s
+                    /\ UNCHANGED <<rcv, t, seq, ep, paused, collide, recvHolds, wire, obs>>
+\* the receiving end forgets a binding (it expired, or the end restarted) while
+\* the sending end still believes it is held
+EnvBindingDrop == /\ rcv.held /= {} /\ ~obs.unresolved
+                  /\ \E st \in rcv.held :
+                       rcv' = [rcv EXCEPT !.held = rcv.held \ {st}]
+                  /\ UNCHANGED <<snd, t, seq, ep, paused, collide, recvHolds, wire, obs>>
+\* the epoch rolls for stream 1: its new binding is held by both ends
+EnvEpochRolled == /\ ep[1] = 1 /\ seq[1] >= 2 /\ 1 \in recvHolds
+                  /\ ep' = [ep EXCEPT ![1] = 2] /\ seq' = [seq EXCEPT ![1] = 0]
+                  /\ rcv' = RecvStep(rcv, [k |-> "BindingHeld", now |-> t, stream |-> 1, epoch |-> 2]).s
+                  /\ obs' = [obs EXCEPT !.rolled = TRUE]
+                  /\ UNCHANGED <<snd, t, paused, collide, recvHolds, wire>>
+\* a frame: one stream sends its next chunk (or the source pauses)
+EnvChunk == /\ t < H
+            /\ \E st \in Streams, pause \in BOOLEAN :
+               IF pause THEN /\ paused' = TRUE /\ t' = t + 1
+                             /\ UNCHANGED <<snd, rcv, seq, ep, collide, recvHolds, wire, obs>>
+               ELSE
+               /\ seq[st] < MaxSeq
+               /\ LET n  == seq[st] + 1
+                      r  == SendStep(snd, [k |-> "Chunk", now |-> t, stream |-> st, epoch |-> ep[st], seq |-> n,
+                                           peerHolds |-> st \in recvHolds, collide |-> collide,
+                                           firstOfEpoch |-> n = 1, afterPause |-> paused])
+                      c  == r.out[1]
+                  IN /\ snd' = r.s
+                     /\ wire' = wire \cup {[c EXCEPT !.k = "ChunkOnLink"] @@ [stream |-> st, epoch |-> ep[st],
+                                            seq |-> n, sentAt |-> t, collide |-> collide]}
+                     /\ seq' = [seq EXCEPT ![st] = n]
+                     /\ obs' = [obs EXCEPT !.wrapped = obs.wrapped \/ n >= M]
+               /\ paused' = FALSE /\ t' = t + 1
+               /\ UNCHANGED <<rcv, ep, collide, recvHolds>>
+\* the link delivers a chunk within Reorder frames, in any order, or loses it
+EnvDeliver == \E c \in wire :
+  /\ t - c.sentAt <= Reorder
+  /\ LET e == [k |-> "ChunkOnLink", now |-> t, form |-> c.form,
+               handle |-> IF c.form = "compact" THEN c.handle ELSE 0,
+               parity |-> IF c.form = "compact" THEN c.parity ELSE 0,
+               bits |-> IF c.form = "compact" THEN c.bits ELSE 0,
+               collide |-> c.collide, stream |-> c.stream, epoch |-> c.epoch, seq |-> c.seq]
+         r == RecvStep(rcv, e)
+         o == r.out[1]
+     IN /\ rcv' = r.s /\ wire' = wire \ {c}
+        /\ obs' = [obs EXCEPT
+             !.wrong = obs.wrong \/ (o.k = "Rebuilt" /\ (o.seq /= c.seq \/ o.epoch /= c.epoch)),
+             !.wrongStream = obs.wrongStream \/ (o.k = "Rebuilt" /\ o.stream /= c.stream),
+             !.reuse = obs.reuse \/ (o.k = "Rebuilt" /\ \E x \in obs.rebuilt :
+                                       x[1] = o.stream /\ x[2] = o.epoch /\ x[3] = o.seq /\ x[4] /= <<c.stream, c.seq>>),
+             !.rebuilt = obs.rebuilt \cup (IF o.k = "Rebuilt" THEN {<<o.stream, o.epoch, o.seq, <<c.stream, c.seq>>>>} ELSE {}),
+             !.reordered = obs.reordered \/ (\E d \in wire : d.stream = c.stream /\ d.seq < c.seq),
+             !.unresolved = obs.unresolved \/ (o.k = "Refuse" /\ o.name = "handle_unresolved"),
+             !.fullRefused = obs.fullRefused \/ (c.form = "full" /\ o.k = "Refuse"),
+             !.fullOnly = obs.fullOnly \/ (c.form = "full" /\ o.k = "Rebuilt"),
+             !.lostRun = 0]
+  /\ UNCHANGED <<snd, t, seq, ep, paused, collide, recvHolds>>
+\* a chunk older than the reorder window is lost
+EnvLose == \E c \in wire :
+  /\ wire' = wire \ {c}
+  /\ obs' = [obs EXCEPT !.lostRun = obs.lostRun + 1, !.longLoss = obs.longLoss \/ obs.lostRun + 1 >= Half]
+  /\ UNCHANGED <<snd, rcv, t, seq, ep, paused, collide, recvHolds>>
+
+Next == EnvBindingRecv \/ EnvBindingDrop \/ EnvBindingSend \/ EnvEpochRolled \/ EnvChunk \/ EnvDeliver \/ EnvLose
 Spec == Init /\ [][Next]_vars
 
-TypeOK == charged >= 0
-\* one wire-cost function: what the budget is charged is what the link sends
-ChargedIsWire       == charged = sentWire
-ReachForwardedPath  == ~obs.forwarded
-\* (every frame fits one datagram by the construction of Wire: an assertion
-\* in the contract, not a checked property)
-FitsDatagram        == ~obs.overMtu
-ReachFragmented     == ~obs.fragmented
-\* a relay forwards nothing it has not verified whole
-NoUnverifiedForward == ~fwdUnverified
-ReachForge          == ~obs.forged
-\* a genuine unit is never dropped as unverified (parts of two units joined)
-GenuineNotDropped   == ~mixed
-ReachForward        == ~obs.fwdSeen
+TypeOK == t <= H
+\* the rebuilt header (stream, epoch, chunk_seq) is what the sender sealed
+RebuildIsIdentity        == ~obs.wrong /\ ~obs.wrongStream
+ReachWrap                == ~obs.wrapped
+ReachReorder             == ~obs.reordered
+ReachLongLoss            == ~obs.longLoss
+\* an unresolved handle is refused by name, never guessed
+NoGuess                  == ~obs.wrongStream
+ReachUnresolved          == ~obs.unresolved
+\* no two distinct chunks rebuild to one chunk_seq in an epoch
+NonceNeverReused         == ~obs.reuse
+\* a full header is always accepted
+FullHeaderAlwaysAccepted == ~obs.fullRefused
+ReachFull                == ~obs.fullOnly
+ReachRoll                == ~obs.rolled
 =============================================================================
