@@ -1253,7 +1253,7 @@ async fn a_capped_publisher_stops_relaying_and_its_relay_children_move() {
         let _ = cq.publish(Frame::opaque(bq)).await;
         tokio::time::sleep(Duration::from_millis(33)).await;
         k += 1;
-        if k % 3 != 0 {
+        if !k.is_multiple_of(3) {
             continue;
         }
         let f = cp.alm_counts().forwarded;
