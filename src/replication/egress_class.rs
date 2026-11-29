@@ -35,10 +35,10 @@ pub const FIRST_PREFIXES: &[&str] = &[
     "consent:",
     "moderation:",
     "revocation:",
-    "recants",
+    "recants:",
     // 45.3 (constitution ruling): a withdrawal, a duty and an ownership row
     // change who holds or answers for what; they do not wait behind media.
-    "withdraws",
+    "withdraws:",
     "duty:",
     "ownership:",
     // 45.4 (constitution ruling on the unplaced stems): a room's roster, a
@@ -75,8 +75,8 @@ pub const FIRST_FAMILIES: &[(&str, &str)] = &[
         "revocation:",
         crate::observability::AV_FIRST_BYTES_REVOCATION,
     ),
-    ("recants", crate::observability::AV_FIRST_BYTES_RECANTS),
-    ("withdraws", crate::observability::AV_FIRST_BYTES_WITHDRAWS),
+    ("recants:", crate::observability::AV_FIRST_BYTES_RECANTS),
+    ("withdraws:", crate::observability::AV_FIRST_BYTES_WITHDRAWS),
     ("duty:", crate::observability::AV_FIRST_BYTES_DUTY),
     ("ownership:", crate::observability::AV_FIRST_BYTES_OWNERSHIP),
     (
@@ -173,7 +173,7 @@ pub const UNPLACED_STEMS: &[(&str, &str)] = &[
 pub const BULK_PREFIXES: &[&str] = &[
     "chat:",
     "file:",
-    "supersedes",
+    "supersedes:",
     "scores:",
     "trust:",
     "capacity:",
@@ -296,19 +296,29 @@ pub fn stem_label(dimension: &str) -> &'static str {
 pub fn family_of(msg: &ReplicationMessage) -> &'static str {
     match msg {
         ReplicationMessage::Deliver(d) if d.kind == EnvelopeKind::Attestation => {
-            for e in &d.envelopes {
-                let dim = serde_json::from_slice::<RowDimension>(e)
-                    .ok()
-                    .and_then(|r| r.attestation_envelope)
-                    .and_then(|a| a.dimension);
-                let Some(dim) = dim else {
-                    return crate::observability::AV_FIRST_BYTES_UNKNOWN_DIMENSION;
-                };
+            // Two passes (model `Classes.tla`, `LabelNamesFamily`): a FIRST
+            // family anywhere in the message names the label; only then the
+            // first unplaced stem; only then unknown. One pass returned at
+            // the first row it could not parse or place, and counted a
+            // message that carried a FIRST row under the wrong label.
+            let dims: Vec<Option<String>> = d
+                .envelopes
+                .iter()
+                .map(|e| {
+                    serde_json::from_slice::<RowDimension>(e)
+                        .ok()
+                        .and_then(|r| r.attestation_envelope)
+                        .and_then(|a| a.dimension)
+                })
+                .collect();
+            for dim in dims.iter().flatten() {
                 if let Some((_, label)) = FIRST_FAMILIES.iter().find(|(p, _)| dim.starts_with(p)) {
                     return label;
                 }
+            }
+            for dim in dims.iter().flatten() {
                 if !BULK_PREFIXES.iter().any(|p| dim.starts_with(p)) {
-                    return stem_label(&dim);
+                    return stem_label(dim);
                 }
             }
             crate::observability::AV_FIRST_BYTES_UNKNOWN_DIMENSION
