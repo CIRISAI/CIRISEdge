@@ -3615,7 +3615,19 @@ mod tests {
         a.t0 = a.t0.checked_sub(Duration::from_secs(2)).expect("clock");
         let out = a.tick(&legs);
         assert_eq!(offers(&out, s(7)), 0, "(b) no relay offer while stalled");
-        assert!(offers(&out, s(1)) > 0, "the own stream's offer goes on");
+        // 46.0 — the stall now sheds this node's relay children at once (the
+        // relay hold), so b and c hold no commitment here and hear the own
+        // stream's offer at the non-child cadence (rows B1b, B2), no longer
+        // at a child's 1 s. It still goes on: within the longest non-child
+        // interval of the last one.
+        let mut own = offers(&out, s(1));
+        a.t0 =
+            a.t0.checked_sub(Duration::from_millis(STALL_NONCHILD_OFFER_MAX_MS))
+                .expect("clock");
+        let out = a.tick(&legs);
+        own += offers(&out, s(1));
+        assert_eq!(offers(&out, s(7)), 0, "(b) still no relay offer");
+        assert!(own > 0, "the own stream's offer goes on");
     }
 
     fn sheds(out: &[Outgoing]) -> Vec<(String, ShedReason)> {
