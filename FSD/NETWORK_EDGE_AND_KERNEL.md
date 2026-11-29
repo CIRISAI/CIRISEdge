@@ -75,6 +75,31 @@ delivered).
 | The key plane and private-room bindings are not covered by the crate | `ADOPTING.md` |
 | Placement is unstated for 156 of 184 families, which take the default | `KERNEL_SEAMS.md` 5.9a |
 
+**Persist's reading of this section (2026-11-29; read-only, persist is spun down).**
+
+- The seams design is the line: who may have a row is the kernel's. The release plan's sentence
+  records what 0.5.0 lacks and will be reworded.
+- The seams design predates the kernel crate in its present form. Its `route` signature is a
+  proposal the census is checked against, not a type that can be imported.
+- What v62 stands on: placement and audience per row and the consent peer set. No `route`, no
+  relay, park or discard outcomes, no key plane or private-room bindings. Persist will not
+  fill that gap with a fold of its own. So in v62 edge calls the same persist doors as today
+  (`may_receive`, `audience_nodes`), whose bodies become crate calls, and gets audience yes or
+  no; park stays what it is today.
+- For rows, v62 has one statement table: the statement as received, lookup columns and the
+  node's first-held instant, with no verdict stored. The lapse-and-quota table, custody relay
+  and blobs under the same answer do not land in v62. Custody claims, holding claims and the
+  durability deficit are on persist's delete list with no owner yet settled between kernel,
+  Verify and persist.
+- "Edge keeps no store" is agreed as the target. Persist does not want a stored outbound queue
+  for rows; derived is the right shape. Removing the table is a host-surface change and needs
+  the steward.
+- **A caution for the census:** a held row may be offered whenever its peer is reachable. A
+  parked row that lapses and is offered again gets a new first-held instant, and past its own
+  instant plus the window it needs a vouch to count. The two cases are kept apart.
+- Before the consent peer set is relied on as "what moves to this peer", confirm with the
+  kernel what set the host is expected to pass as peers.
+
 ## 3. One storage primitive
 
 **The question (steward):** can everything be replaced by a simpler universal storage
@@ -132,7 +157,7 @@ others, park it, or drop it.
 
 1. Persist owns it. Edge has no store and gains none.
 2. `route` exists as a kernel function (ask K1).
-3. Edge's durable send for a row becomes "make sure it is held, then let offering do the rest".
+3. (Not in v62; needs the steward, as a host-surface change.) Edge's durable send for a row becomes "make sure it is held, then let offering do the rest".
    The outbound queue stays only for what is not a row, until that is gone.
 4. A blob's audience is read from its naming row by the kernel (asks K4, K5).
 
