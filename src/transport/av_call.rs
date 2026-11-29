@@ -5135,6 +5135,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
     // A racing dial (`racing_dial`) already stood the leg up: this link is
     // not needed.
     if Shared::lock(&shared.out_legs).contains_key(member) {
+        shared.count(crate::observability::AV_LEG_RACE_LOSER);
         let _ = shared.transport.link_teardown(&link.link_id).await;
         return true;
     }
@@ -5203,6 +5204,7 @@ async fn dial_leg(shared: &Arc<Shared>, member: &str) -> bool {
         // finds a leg already standing closes its own link.
         if Shared::lock(&shared.out_legs).contains_key(member) {
             drop(publisher);
+            shared.count(crate::observability::AV_LEG_RACE_LOSER);
             let _ = shared.transport.link_teardown(&link_id).await;
             return true;
         }
@@ -5394,6 +5396,7 @@ async fn serve_inbound(shared: Arc<Shared>, arrival: AvArrival) {
         .and_then(|b| decode_hello(&b))
     else {
         tracing::warn!(peer = %peer, "call: the link named no stream — closed");
+        shared.count(crate::observability::AV_CALL_LINK_NAMED_NO_STREAM);
         let _ = shared.transport.link_teardown(&link_id).await;
         return;
     };

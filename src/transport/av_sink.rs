@@ -203,7 +203,14 @@ pub struct AvSink {
         std::sync::Mutex<Option<(std::time::Duration, std::time::Duration, std::time::Instant)>>,
     arrivals_tx: mpsc::Sender<AvArrival>,
     arrivals_rx: Mutex<Option<mpsc::Receiver<AvArrival>>>,
+    /// Test seam — `(lag, links)`: an A/V link a peer dialled after the seam
+    /// was set reads as unattributed for `lag` from its establishment (the
+    /// responder's binding landing after the dialler's keying). `None` in
+    /// production.
+    attribution_lag: AttributionLag,
 }
+
+type AttributionLag = Mutex<Option<(std::time::Duration, HashMap<LinkId, std::time::Instant>)>>;
 
 /// The sink's per-link state, under ONE lock so a link moves from "dropped
 /// before arrival" to "arrived" atomically.
@@ -273,7 +280,43 @@ impl AvSink {
             loop_hold: std::sync::Mutex::new(None),
             arrivals_tx,
             arrivals_rx: Mutex::new(Some(arrivals_rx)),
+            attribution_lag: Mutex::new(None),
         }
+    }
+
+    /// Test seam — every A/V link a peer dials from now on reads as
+    /// unattributed for `lag` after it is established (`Duration::ZERO`
+    /// ends it).
+    pub(crate) fn set_attribution_lag(&self, lag: std::time::Duration) {
+        *self
+            .attribution_lag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (!lag.is_zero()).then(|| (lag, HashMap::new()));
+    }
+
+    /// Test seam — a peer-dialled A/V link was established now
+    /// ([`Self::set_attribution_lag`]).
+    pub(crate) fn note_link_for_attribution_lag(&self, link_id: LinkId) {
+        if let Some((_, links)) = self
+            .attribution_lag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            links.insert(link_id, std::time::Instant::now());
+        }
+    }
+
+    /// Test seam — whether `link_id` still reads as unattributed
+    /// ([`Self::set_attribution_lag`]). Always `false` in production.
+    pub(crate) fn attribution_lagging(&self, link_id: LinkId) -> bool {
+        self.attribution_lag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(lag, links)| links.get(&link_id).map(|at| at.elapsed() < *lag))
+            .unwrap_or(false)
     }
 
     /// Take the receiver of peer-opened A/V links. Once: the A/V plane has

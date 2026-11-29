@@ -1205,6 +1205,40 @@ pub const AV_LEG_REDIAL_DEFERRED: &str = "av_leg_redial_deferred";
 /// 45.2.0 — a send found this node's own leg to a member gone (the link no
 /// longer held): the leg is dropped from the call's legs so it is redialled.
 pub const AV_LEG_GONE_ON_SEND: &str = "av_leg_gone_on_send";
+/// 45.4 — a leg dial that found the leg already standing after it opened its
+/// link (a second dial raced the first): its link closed with no hello, and
+/// the member's end of it read "the link named no stream". Each one costs a
+/// link setup and a transit KEX.
+pub const AV_LEG_RACE_LOSER: &str = "av_leg_race_loser";
+/// 45.4 — a member dialled this node while this node's own dial to it was
+/// still young (under `RACE_AFTER_IN_FLIGHT`): no second dial was raced.
+pub const AV_LEG_RACE_SKIPPED_YOUNG: &str = "av_leg_race_skipped_young_dial";
+/// 45.4 — a member's link to this node carried no stream hello within the
+/// budget (or its hello was lost before the sink): the link was closed.
+pub const AV_CALL_LINK_NAMED_NO_STREAM: &str = "av_call_link_named_no_stream";
+/// 45.4 — a Channel A/V frame on a link whose identity is proven but which no
+/// binding names yet, held for the link's attribution (bounded in frames,
+/// bytes and time, as the envelope path holds).
+pub const AV_INBOUND_HELD_FOR_ATTRIBUTION: &str = "av_inbound_held_for_attribution";
+/// 45.4 — a Channel A/V frame that did not fit the attribution hold: the hold
+/// is discarded and the link refused.
+pub const AV_INBOUND_HOLD_REFUSED: &str = "av_inbound_hold_refused";
+/// 45.4 — a Channel A/V frame held while its link's attribution check runs
+/// off the event loop (the link's first check, or a verdict past its serve
+/// bound); replayed in order when the check lands.
+pub const AV_INBOUND_HELD_VERDICT_PENDING: &str = "av_inbound_held_verdict_pending";
+/// 45.4 — an A/V frame dropped while its link's attribution check runs: a
+/// datagram (live media is never held), or a Channel frame past the hold's
+/// bound. Counted on the link's hop counter.
+pub const AV_INBOUND_DROPPED_VERDICT_PENDING: &str = "av_inbound_dropped_verdict_pending";
+/// 45.4 — an A/V link's attribution check landed back on the event loop.
+pub const AV_VERDICT_CHECKED: &str = "av_verdict_checked";
+/// 45.4 — an A/V frame delivered under a verdict older than the refresh
+/// point while its refresh ran off the loop (stale-while-revalidate).
+pub const AV_VERDICT_SERVED_STALE: &str = "av_verdict_served_stale";
+/// 45.4 — an A/V link whose refreshed check refused the peer it had
+/// attributed: the link is closed.
+pub const AV_ATTRIBUTION_REVOKED: &str = "av_attribution_revoked";
 /// 45.2.0 — a call or A/V link refused on a shaped-only node: live A/V rides
 /// unshaped links only (Eric 2026-11-06).
 pub const SHAPED_ONLY_NO_MEDIA: &str = "shaped_only_no_media";
@@ -3151,6 +3185,16 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_BINDING_REANNOUNCE_HELD,
     AV_LEG_REDIAL_DEFERRED,
     AV_LEG_GONE_ON_SEND,
+    AV_LEG_RACE_LOSER,
+    AV_LEG_RACE_SKIPPED_YOUNG,
+    AV_CALL_LINK_NAMED_NO_STREAM,
+    AV_INBOUND_HELD_FOR_ATTRIBUTION,
+    AV_INBOUND_HOLD_REFUSED,
+    AV_INBOUND_HELD_VERDICT_PENDING,
+    AV_INBOUND_DROPPED_VERDICT_PENDING,
+    AV_VERDICT_CHECKED,
+    AV_VERDICT_SERVED_STALE,
+    AV_ATTRIBUTION_REVOKED,
     SHAPED_ONLY_NO_MEDIA,
     AV_CALL_ENDED_MEDIA_REFUSED,
     AV_CALL_ROOM_FOLLOWED_STORE,
@@ -5368,6 +5412,14 @@ impl EdgeMetrics {
             .write()
             .entry(outcome)
             .or_insert(0) += 1;
+    }
+
+    /// 45.4 test seam — whether `link`'s responder link-up is still being
+    /// timed (no application frame has ended it yet).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn responder_link_up_pending_for_test(&self, link: [u8; 16]) -> bool {
+        self.responder_link_up_pending.read().contains_key(&link)
     }
 
     /// CIRISEdge#853 — end every link-up older than

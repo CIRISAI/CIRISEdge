@@ -7875,6 +7875,15 @@ impl ReticulumTransport {
             .copied()
     }
 
+    /// 45.4 test seam — every A/V link a peer dials to this node from now on
+    /// reads as unattributed for `lag` after it is established: the binding
+    /// that names the dialler lands after its keying (`Duration::ZERO` ends
+    /// it).
+    #[doc(hidden)]
+    pub fn lag_av_attribution_for_test(&self, lag: Duration) {
+        self.av_sink.set_attribution_lag(lag);
+    }
+
     /// CIRISEdge#805 test seam — A/V links this node dialled whose attribution
     /// record is held.
     #[doc(hidden)]
@@ -17722,6 +17731,11 @@ async fn release_held(ctx: &EventCtx<'_>, link_id: LinkId) {
 /// link as first contact. `None` for a link whose identity is unproven or
 /// that no binding names.
 async fn link_attribution_now(ctx: &EventCtx<'_>, link_id: LinkId) -> Option<String> {
+    if ctx.av_sink.attribution_lagging(link_id) {
+        // Test seam only (`lag_av_attribution_for_test`): the binding that
+        // names this link has not landed yet.
+        return None;
+    }
     if let Some(key_id) = ctx.link_to_peer_key_id.lock().await.get(&link_id).cloned() {
         return Some(key_id);
     }
@@ -19702,6 +19716,10 @@ async fn handle_event(event: NodeEvent, ctx: &EventCtx<'_>) {
             // CIRISEdge#1025 — an A/V link's frames are counted `av`.
             if plane == LinkPlane::Av {
                 ctx.seals.mark_av(link_id.into_bytes());
+                if !is_initiator {
+                    // Test seam only (`lag_av_attribution_for_test`).
+                    ctx.av_sink.note_link_for_attribution_lag(link_id);
+                }
             }
             let _ = ctx.node.set_resource_strategy(&link_id, strategy);
             // CIRISEdge#32 (v0.14.0) — record establish time for the
