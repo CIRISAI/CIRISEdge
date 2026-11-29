@@ -19626,7 +19626,13 @@ async fn handle_onion_frame(ctx: &EventCtx<'_>, link_id: LinkId, data: &[u8]) {
     let now = u64::try_from(chrono::Utc::now().timestamp().max(0)).unwrap_or(0);
     let period = crate::transport::onion_layers::period_of(now);
     let body = &data[crate::onion::relay::ONION_FRAME_MAGIC.len()..];
-    match ctx.onion.accept_inbound(body, on_shaped_link, period) {
+    match ctx.onion.accept_inbound(
+        body,
+        link_id.into_bytes(),
+        on_shaped_link,
+        period,
+        std::time::Instant::now(),
+    ) {
         Err(token) => drop_inbound(
             Some(link_id),
             token,
@@ -19671,15 +19677,29 @@ async fn handle_onion_frame(ctx: &EventCtx<'_>, link_id: LinkId, data: &[u8]) {
                 });
             });
         }
-        Ok(RelayAction::Store { payload }) => ctx.onion.push_exit(payload),
-        Ok(RelayAction::Mailbox { .. }) => {
-            ctx.onion.count(tokens::EXIT_PENDING_PERSIST);
-            drop_inbound(
-                Some(link_id),
-                tokens::EXIT_PENDING_PERSIST,
-                "a rendezvous mailbox deposit; persist has no mailbox door yet (tracked: CIRISPersist#1149)",
-            );
-        }
+        // The exit holds nothing (model `Route.tla`: `ExitHoldsNothing`,
+        // `ExitNeverTrims`): the row goes to the store's door now, or is
+        // refused by name. The door verifies it, not the exit.
+        Ok(RelayAction::Store { payload }) => match ctx.onion.exit_door() {
+            None => {
+                ctx.onion.count(tokens::EXIT_NO_DOOR);
+                drop_inbound(
+                    Some(link_id),
+                    tokens::EXIT_NO_DOOR,
+                    "a final onion packet on a node with no store door for the exit; refused, not held",
+                );
+            }
+            Some(door) => {
+                let onion = Arc::clone(ctx.onion);
+                tokio::spawn(async move {
+                    onion.count(if door.hand(payload).await {
+                        tokens::EXIT_HANDED
+                    } else {
+                        tokens::EXIT_STORE_REFUSED
+                    });
+                });
+            }
+        },
     }
 }
 

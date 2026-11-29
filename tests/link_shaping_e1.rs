@@ -3088,6 +3088,26 @@ fn onion_relay_on(
     key
 }
 
+/// A store door that keeps what the exit hands it, and takes every row.
+#[derive(Debug, Default)]
+struct CollectingDoor(std::sync::Mutex<Vec<Vec<u8>>>);
+
+impl CollectingDoor {
+    fn rows(&self) -> Vec<Vec<u8>> {
+        self.0.lock().expect("door").clone()
+    }
+}
+
+impl ciris_edge::onion::runtime::ExitDoor for CollectingDoor {
+    fn hand(
+        &self,
+        row: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+        self.0.lock().expect("door").push(row);
+        Box::pin(async { true })
+    }
+}
+
 /// **CC 5.4.3 × 5.4.6 — an onion packet crosses a 1,400 B shaped link in
 /// fragments and arrives intact.** An onion packet is a fixed 15,296 B
 /// (`onion::packet::PACKET`); at the TCP channel payload MDU it rode one
@@ -3174,19 +3194,23 @@ async fn an_onion_packet_crosses_a_1400_byte_shaped_link_in_fragments_and_arrive
             Some((dest_a, key_a.clone()))
         }
     };
+    // The exit hands a final packet's row to this door and holds nothing.
+    let door = Arc::new(CollectingDoor::default());
+    t.a.transport.onion().set_exit_door(Some(
+        Arc::clone(&door) as Arc<dyn ciris_edge::onion::runtime::ExitDoor>
+    ));
     let real_before = t.b.shaping("link_shaping_frames_real");
     let payload = marked(b"ONION-PAYLOAD-", 1_000);
     t.b.transport
         .onion_publish(&payload, &resolve)
         .await
         .expect("published on the shaped first hop");
-    let mut exits = Vec::new();
     let stored = wait_until(Duration::from_mins(1), || {
-        exits.extend(t.a.transport.onion().take_exits());
-        let done = !exits.is_empty();
+        let done = !door.rows().is_empty();
         async move { done }
     })
     .await;
+    let exits = door.rows();
     assert!(
         stored,
         "the packet reached its exit through three fragmented crossings: A {:?} B {:?}",

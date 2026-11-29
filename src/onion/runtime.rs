@@ -21,7 +21,6 @@ use crate::transport::onion_layers::{LayerDeal, LAYERS};
 use crate::transport::onion_liveness::{Availability, LivenessEvidence, LivenessFold};
 
 /// How many stored publications wait for persist's exit door.
-pub const EXIT_QUEUE_BOUND: usize = 64;
 
 /// What the client shows about the tier (counts only, never an identity).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -58,6 +57,19 @@ struct State {
     relay: Option<Arc<OnionRelay>>,
 }
 
+/// **The exit's door** (model `Route.tla`: `ExitNeverTrims`,
+/// `ExitHoldsNothing`; CC 5.4.6 as read 2026-11-29): where the last hop hands
+/// a final packet's row. The exit checks the packet and holds nothing; the
+/// store's ordinary door verifies the row and admits or refuses it. On
+/// v45.3.1 the exit kept a queue of 64 and dropped its oldest entry when full.
+pub trait ExitDoor: Send + Sync + std::fmt::Debug {
+    /// Hand `row` to the store. `true` when the store took it.
+    fn hand(
+        &self,
+        row: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+}
+
 /// The node's tier.
 #[derive(Debug)]
 pub struct OnionRuntime {
@@ -66,7 +78,9 @@ pub struct OnionRuntime {
     device: RwLock<DeviceState>,
     state: Mutex<State>,
     counters: Mutex<HashMap<&'static str, u64>>,
-    exits: Mutex<VecDeque<Vec<u8>>>,
+    /// Where a final packet's row is handed ([`ExitDoor`]). `None`: a final
+    /// packet is refused by name. Nothing is ever queued here.
+    exit_door: Mutex<Option<Arc<dyn ExitDoor>>>,
     /// v45.3 — whether this node may reveal its address
     /// ([`Self::may_reveal_address`]), announced on every change a mutation
     /// makes, so the direct-link address predicate is re-read at once.
@@ -87,7 +101,7 @@ impl OnionRuntime {
             device: RwLock::new(device),
             state: Mutex::new(State::default()),
             counters: Mutex::new(HashMap::new()),
-            exits: Mutex::new(VecDeque::new()),
+            exit_door: Mutex::new(None),
             reveal: tokio::sync::watch::channel(true).0,
         }
     }
@@ -307,15 +321,17 @@ impl OnionRuntime {
     pub fn accept_inbound(
         &self,
         pkt: &[u8],
+        link: [u8; 16],
         link_shaped: bool,
         now_period: u64,
+        now: std::time::Instant,
     ) -> Result<RelayAction, &'static str> {
         let out = self.relaying().and_then(|()| {
             let relay = lock(&self.state)
                 .relay
                 .clone()
                 .ok_or(tokens::NO_VALID_HOP_KEY)?;
-            relay.accept(pkt, link_shaped, now_period)
+            relay.accept_on(pkt, link, link_shaped, now_period, now)
         });
         if let Err(t) = out {
             self.count(t);
@@ -323,22 +339,15 @@ impl OnionRuntime {
         out
     }
 
-    /// A stored publication waits for persist's exit door (bounded; the
-    /// oldest goes first).
-    pub fn push_exit(&self, payload: Vec<u8>) {
-        let mut q = lock(&self.exits);
-        if q.len() >= EXIT_QUEUE_BOUND {
-            q.pop_front();
-        }
-        q.push_back(payload);
-        drop(q);
-        self.count(tokens::EXIT_PENDING_PERSIST);
+    /// Install (or remove) the door a final packet's row is handed to.
+    pub fn set_exit_door(&self, door: Option<Arc<dyn ExitDoor>>) {
+        *lock(&self.exit_door) = door;
     }
 
-    /// Take the waiting publications.
+    /// The exit's door, if one is installed.
     #[must_use]
-    pub fn take_exits(&self) -> Vec<Vec<u8>> {
-        lock(&self.exits).drain(..).collect()
+    pub fn exit_door(&self) -> Option<Arc<dyn ExitDoor>> {
+        lock(&self.exit_door).clone()
     }
 
     /// The client's view.
@@ -406,7 +415,8 @@ mod tests {
         )));
         assert_eq!(rt.tier(), Err(tokens::NOT_OPTED_IN));
         assert_eq!(
-            rt.accept_inbound(b"x", true, 5).unwrap_err(),
+            rt.accept_inbound(b"x", [0; 16], true, 5, std::time::Instant::now())
+                .unwrap_err(),
             tokens::RELAY_DORMANT
         );
         assert!(rt.layer_peers().is_empty());
@@ -448,14 +458,19 @@ mod tests {
         };
         let (a, b) = (pkt(), pkt());
         assert!(matches!(
-            rt.accept_inbound(&a, true, 5),
+            rt.accept_inbound(&a, [0; 16], true, 5, std::time::Instant::now()),
             Ok(RelayAction::Store { .. })
         ));
         assert_eq!(
-            rt.accept_inbound(&b, true, 5).unwrap_err(),
+            rt.accept_inbound(&b, [0; 16], true, 5, std::time::Instant::now())
+                .unwrap_err(),
             tokens::REPLAY_SET_FULL
         );
-        assert_eq!(rt.accept_inbound(&a, true, 5).unwrap_err(), tokens::REPLAY);
+        assert_eq!(
+            rt.accept_inbound(&a, [0; 16], true, 5, std::time::Instant::now())
+                .unwrap_err(),
+            tokens::REPLAY
+        );
         let c = rt.counters();
         assert_eq!(c[tokens::REPLAY_SET_FULL], 1);
         assert_eq!(c[tokens::REPLAY], 1);
@@ -483,7 +498,8 @@ mod tests {
         assert_eq!(rt.relaying(), Ok(()));
         assert_eq!(rt.media_allowed(), Err(tokens::ANONYMOUS_NO_MEDIA));
         assert_eq!(
-            rt.accept_inbound(b"x", false, 5).unwrap_err(),
+            rt.accept_inbound(b"x", [0; 16], false, 5, std::time::Instant::now())
+                .unwrap_err(),
             tokens::UNSHAPED_LINK
         );
         let peers = rt.layer_peers();

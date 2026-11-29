@@ -3,16 +3,29 @@
 //! the transport hands in the packet and whether its link is shaped, and
 //! gets back what to do or a refusal token.
 //!
-//! The acceptance order (`docs/onion_packet_wire.md` §5):
-//! 1. the link is shaped, else [`tokens::UNSHAPED_LINK`] — before any
+//! The acceptance order, to the model `Route.tla` (`StepSpec`; branch
+//! `model/45.3-rules`), whose properties `ResendAfterHold`, `ReplayRefused`,
+//! `RatesBeforeDecap`, `NoMailboxIn46` and `RefusalsCounted` it holds and the
+//! v45.3.1 order fails:
+//! 1. the link is shaped, else [`tokens::UNSHAPED_LINK`]: before any
 //!    cryptography (an unshaped link carries no onion packet);
-//! 2. the packet peels under the current hop key or, for one period of
+//! 2. the link is within its rate, else [`tokens::RATE_LIMITED`]: also
+//!    before any cryptography ([`RATE_PER_LINK_PER_WINDOW`]);
+//! 3. the packet peels under the current hop key or, for one period of
 //!    rotation overlap, the previous one ([`packet::peel`]'s refusals);
-//! 3. its period is this one or the last, else [`tokens::PERIOD_MISMATCH`];
-//! 4. its encapsulation is new within two periods, else [`tokens::REPLAY`],
+//! 4. its period is this one or the last, else [`tokens::PERIOD_MISMATCH`];
+//! 5. its encapsulation is new within two periods, else [`tokens::REPLAY`],
 //!    and there is room for it in this period's replay set, else
 //!    [`tokens::REPLAY_SET_FULL`] ([`REPLAY_BOUND`]);
-//! 5. a forward fits under the hold bound, else [`tokens::HOLD_DEFERRED`].
+//! 6. by kind: a final packet's payload is well formed, else
+//!    [`tokens::EXIT_MALFORMED`]; a mailbox deposit or fetch is refused
+//!    ([`tokens::MAILBOX_UNSUPPORTED`], [`tokens::FETCH_UNSUPPORTED`]); a
+//!    forward fits under the hold bound, else [`tokens::HOLD_DEFERRED`].
+//!
+//! **The replay tag is kept only for a packet that was accepted** (a forward
+//! or a final hand-off). On v45.3.1 it was inserted at step 5, before the
+//! hold check, so a packet deferred for the hold could never be sent again:
+//! its resend read as a replay.
 //!
 //! **The replay set is a hold** (CIRISEdge#955; CC 5.3.3.5 E1 rule 9: what a
 //! node holds is bounded, refuses on overflow by name and never trims). Hop
@@ -25,10 +38,10 @@
 //! process bound derived from what the shaped links can legitimately carry,
 //! not a lever.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::packet::{self, HopSecret, FLAG_FETCH, FLAG_FINAL, FLAG_MAILBOX};
 use super::tokens;
@@ -82,6 +95,45 @@ const _: () = assert!(
             * crate::transport::link_shaping::NODE_CAP_LINKS as u64
 );
 
+/// The window a link's onion packets are counted over.
+pub const RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// The most onion packets one link may deliver in a [`RATE_WINDOW`]: what the
+/// highest class a shaped link is agreed at can carry in that time
+/// (`link_shaping::SEAT_BYTES_PER_S`, 33,000 B/s) ÷ the fixed packet size,
+/// rounded up: **22**. The same input as [`REPLAY_BOUND`], so the two agree:
+/// eight links at this rate fill the replay set in about one period. It
+/// over-counts what a lower class can send, so it errs toward admitting.
+#[allow(clippy::cast_possible_truncation)] // 22 fits
+pub const RATE_PER_LINK_PER_WINDOW: u32 = ((REPLAY_ADMITTED_BYTES_PER_S / 8)
+    * RATE_WINDOW.as_secs())
+.div_ceil(packet::PACKET as u64) as u32;
+
+const _: () = assert!(RATE_PER_LINK_PER_WINDOW == 22);
+
+/// Onion packets counted per link over the current [`RATE_WINDOW`]. A window
+/// that has ended carries nothing forward, so it is dropped; the table holds
+/// one entry per link that sent in the last window.
+#[derive(Debug, Default)]
+struct LinkRates {
+    windows: HashMap<[u8; 16], (Instant, u32)>,
+}
+
+impl LinkRates {
+    /// Count one packet on `link` at `now`: `false` when the link is over
+    /// its share for this window.
+    fn admit(&mut self, link: [u8; 16], now: Instant) -> bool {
+        self.windows
+            .retain(|_, (start, _)| now.saturating_duration_since(*start) < RATE_WINDOW);
+        let (_, n) = self.windows.entry(link).or_insert((now, 0));
+        if *n >= RATE_PER_LINK_PER_WINDOW {
+            return false;
+        }
+        *n += 1;
+        true
+    }
+}
+
 /// How many packets a relay holds waiting out their delay (FSD §6).
 pub const DEFAULT_HOLD_BOUND: usize = 256;
 /// The longest delay a relay honours; a longer one is clamped.
@@ -102,17 +154,11 @@ pub enum RelayAction {
         /// The hold slot.
         hold: HoldSlot,
     },
-    /// The final hop of a publication: store the payload (CC 5.4.6 item 2).
+    /// The final hop of a publication: hand the payload to the store's door
+    /// (CC 5.4.6 item 2). The relay holds nothing.
     Store {
         /// The publication bytes.
         payload: Vec<u8>,
-    },
-    /// The rendezvous seat: keep the body under the mailbox (CC 5.4.6 item 6).
-    Mailbox {
-        /// The body, still under the receiver's private layers.
-        body: Vec<u8>,
-        /// The packet is a fetch, not a deposit.
-        fetch: bool,
     },
 }
 
@@ -146,13 +192,15 @@ impl ReplaySet {
         }
     }
 
-    /// Admit `tag` seen in `period`.
+    /// Whether `tag`, seen in `period`, is new and there is room for it.
+    /// Nothing is kept: [`Self::commit`] keeps it, once the packet is
+    /// accepted.
     ///
     /// # Errors
     /// [`tokens::REPLAY`] when the tag is held (this period or the last);
     /// [`tokens::REPLAY_SET_FULL`] when this period already holds `bound`
     /// tags. Nothing held is ever evicted to make room.
-    fn insert(&mut self, tag: [u8; 32], period: u64) -> Result<(), &'static str> {
+    fn check(&mut self, tag: &[u8; 32], period: u64) -> Result<(), &'static str> {
         if period > self.period {
             if period == self.period + 1 {
                 self.previous = std::mem::take(&mut self.current);
@@ -162,14 +210,18 @@ impl ReplaySet {
             }
             self.period = period;
         }
-        if self.current.contains(&tag) || self.previous.contains(&tag) {
+        if self.current.contains(tag) || self.previous.contains(tag) {
             return Err(tokens::REPLAY);
         }
         if self.current.len() >= self.bound {
             return Err(tokens::REPLAY_SET_FULL);
         }
-        self.current.insert(tag);
         Ok(())
+    }
+
+    /// Keep `tag` (after [`Self::check`], under the same lock).
+    fn commit(&mut self, tag: [u8; 32]) {
+        self.current.insert(tag);
     }
 
     /// Tags held, this period and the last.
@@ -183,6 +235,7 @@ pub struct OnionRelay {
     current: HopSecret,
     previous: Option<HopSecret>,
     replay: Mutex<ReplaySet>,
+    rates: Mutex<LinkRates>,
     held: Arc<AtomicUsize>,
     hold_bound: usize,
 }
@@ -210,6 +263,7 @@ impl OnionRelay {
             current,
             previous,
             replay: Mutex::new(ReplaySet::new(REPLAY_BOUND)),
+            rates: Mutex::new(LinkRates::default()),
             held: Arc::new(AtomicUsize::new(0)),
             hold_bound: DEFAULT_HOLD_BOUND,
         }
@@ -254,18 +308,29 @@ impl OnionRelay {
         self.held.load(Ordering::Acquire)
     }
 
-    /// One packet that arrived on a link (`link_shaped`) in `now_period`.
+    /// One packet that arrived on `link` (shaped or not) in `now_period`, at
+    /// `now`.
     ///
     /// # Errors
     /// A refusal token, in the acceptance order of the module docs.
-    pub fn accept(
+    pub fn accept_on(
         &self,
         pkt: &[u8],
+        link: [u8; 16],
         link_shaped: bool,
         now_period: u64,
+        now: Instant,
     ) -> Result<RelayAction, &'static str> {
         if !link_shaped {
             return Err(tokens::UNSHAPED_LINK);
+        }
+        if !self
+            .rates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit(link, now)
+        {
+            return Err(tokens::RATE_LIMITED);
         }
         let peeled = match packet::peel(&self.current, pkt) {
             Err(packet::OnionError::HeaderOpenFailed) if self.previous.is_some() => {
@@ -278,33 +343,55 @@ impl OnionRelay {
         if p != low32(now_period) && p != low32(now_period.wrapping_sub(1)) {
             return Err(tokens::PERIOD_MISMATCH);
         }
-        self.replay
+        // One lock from the check to the commit: two copies of one packet
+        // arriving together cannot both pass.
+        let mut replay = self
+            .replay
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(peeled.replay_tag, now_period)?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        replay.check(&peeled.replay_tag, now_period)?;
         let flags = peeled.block.flags;
         if flags & FLAG_FINAL != 0 {
-            return Ok(RelayAction::Store {
-                payload: peeled.payload().map_err(|e| e.label())?,
-            });
+            let payload = peeled.payload().map_err(|_| tokens::EXIT_MALFORMED)?;
+            replay.commit(peeled.replay_tag);
+            return Ok(RelayAction::Store { payload });
         }
         if flags & FLAG_MAILBOX != 0 {
-            return Ok(RelayAction::Mailbox {
-                body: peeled.body().to_vec(),
-                fetch: flags & FLAG_FETCH != 0,
+            return Err(if flags & FLAG_FETCH != 0 {
+                tokens::FETCH_UNSUPPORTED
+            } else {
+                tokens::MAILBOX_UNSUPPORTED
             });
         }
         let prev = self.held.fetch_add(1, Ordering::AcqRel);
         let hold = HoldSlot(Arc::clone(&self.held));
         if prev >= self.hold_bound {
+            // Dropping `hold` releases the slot; the tag is not kept, so the
+            // sender's resend is not a replay.
             return Err(tokens::HOLD_DEFERRED);
         }
+        replay.commit(peeled.replay_tag);
         Ok(RelayAction::Forward {
             next_dest: peeled.block.next_dest,
             delay: Duration::from_millis(u64::from(peeled.block.delay_ms)).min(MAX_HOLD_DELAY),
             packet: peeled.packet,
             hold,
         })
+    }
+
+    /// [`Self::accept_on`] at the present instant, each call on a link of its
+    /// own, so a test of the other steps never meets the per-link rate.
+    #[cfg(test)]
+    pub(crate) fn accept(
+        &self,
+        pkt: &[u8],
+        link_shaped: bool,
+        now_period: u64,
+    ) -> Result<RelayAction, &'static str> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut link = [0u8; 16];
+        link[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+        self.accept_on(pkt, link, link_shaped, now_period, Instant::now())
     }
 }
 
@@ -544,5 +631,98 @@ mod tests {
             relay.accept(&p, true, 10),
             Ok(RelayAction::Store { .. })
         ));
+    }
+    /// `RatesBeforeDecap` (model `Route.tla`): a link over its share for the
+    /// window is refused by name BEFORE the packet is decapsulated, so a
+    /// flood on one link costs no cryptography past its share; another link
+    /// is not charged for it, and the share returns with the next window.
+    /// Mutation: the rate check after `peel` answers the 23rd junk packet
+    /// with the peel's refusal.
+    #[test]
+    fn a_link_over_its_rate_is_refused_before_any_decapsulation() {
+        let relay = OnionRelay::new(relay(1), None);
+        let (a, b) = ([1u8; 16], [2u8; 16]);
+        let t0 = Instant::now();
+        for _ in 0..RATE_PER_LINK_PER_WINDOW {
+            let refused = relay.accept_on(b"junk", a, true, 10, t0).unwrap_err();
+            assert_ne!(refused, tokens::RATE_LIMITED, "within the share: {refused}");
+        }
+        assert_eq!(
+            relay.accept_on(b"junk", a, true, 10, t0).unwrap_err(),
+            tokens::RATE_LIMITED
+        );
+        // A well-formed packet on the flooded link is refused the same way.
+        let r = self::relay(1);
+        assert_eq!(
+            relay
+                .accept_on(&pkt(&r, 10, true), a, true, 10, t0)
+                .unwrap_err(),
+            tokens::RATE_LIMITED
+        );
+        // Another link has its own share.
+        assert!(relay.accept_on(&pkt(&r, 10, true), b, true, 10, t0).is_ok());
+        // The next window: the flooded link is served again.
+        assert!(relay
+            .accept_on(&pkt(&r, 10, true), a, true, 10, t0 + RATE_WINDOW)
+            .is_ok());
+    }
+
+    /// `ResendAfterHold` (model `Route.tla`): a packet deferred because the
+    /// hold is full keeps no replay tag, so the same packet is accepted once
+    /// the hold has room; once accepted, it is a replay. Mutation: keeping
+    /// the tag before the hold check (the v45.3.1 order) answers the resend
+    /// `onion_replay`.
+    #[test]
+    fn a_packet_deferred_for_the_hold_can_be_sent_again() {
+        let r = self::relay(1);
+        let relay = OnionRelay::new(self::relay(1), None).with_hold_bound(1);
+        let (first, second) = (pkt(&r, 10, false), pkt(&r, 10, false));
+        let held = relay.accept(&first, true, 10).expect("the hold has room");
+        assert_eq!(
+            relay.accept(&second, true, 10).unwrap_err(),
+            tokens::HOLD_DEFERRED
+        );
+        drop(held);
+        assert!(
+            matches!(
+                relay.accept(&second, true, 10),
+                Ok(RelayAction::Forward { .. })
+            ),
+            "the deferred packet is accepted when sent again"
+        );
+        assert_eq!(relay.accept(&second, true, 10).unwrap_err(), tokens::REPLAY);
+    }
+
+    /// `NoMailboxIn46` (model `Route.tla`): a mailbox deposit and a fetch are
+    /// refused by name and nothing of them is kept, a replay tag included.
+    #[test]
+    fn a_mailbox_deposit_and_a_fetch_are_refused_by_name() {
+        let r = self::relay(1);
+        let relay = OnionRelay::new(self::relay(1), None);
+        for (flags, token) in [
+            (FLAG_MAILBOX, tokens::MAILBOX_UNSUPPORTED),
+            (FLAG_MAILBOX | FLAG_FETCH, tokens::FETCH_UNSUPPORTED),
+        ] {
+            let p = build_packet(
+                &[HopSpec {
+                    key: r.public().clone(),
+                    block: RoutingBlock {
+                        next_dest: [0; 16],
+                        flags,
+                        delay_ms: 0,
+                        period: 10,
+                    },
+                }],
+                b"p",
+            )
+            .unwrap();
+            assert_eq!(relay.accept(&p, true, 10).unwrap_err(), token);
+            assert_eq!(
+                relay.accept(&p, true, 10).unwrap_err(),
+                token,
+                "no tag was kept"
+            );
+        }
+        assert_eq!(relay.replay_tags_held(), 0);
     }
 }

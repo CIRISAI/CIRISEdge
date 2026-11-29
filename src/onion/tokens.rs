@@ -35,8 +35,32 @@ pub const REPLAY: &str = "onion_replay";
 /// (`relay::REPLAY_BOUND`); a new packet is refused, no held tag is evicted
 /// (CC 5.3.3.5 E1 rule 9: a hold refuses on overflow by name, never trims).
 pub const REPLAY_SET_FULL: &str = "onion_replay_set_full";
-/// The relay already holds its bound of packets waiting out their delay.
+/// The relay already holds its bound of packets waiting out their delay. The
+/// packet's replay tag is not kept, so the sender may send it again.
 pub const HOLD_DEFERRED: &str = "onion_hold_deferred";
+/// This link already delivered its share of onion packets in the current
+/// window ([`super::relay::RATE_PER_LINK_PER_WINDOW`]). Checked before any
+/// decapsulation (CC 5.3.3.5 E1 rule 9: the receiver's rates run before
+/// expensive work).
+pub const RATE_LIMITED: &str = "onion_rate_limited";
+/// A final packet whose payload is not well formed (its zero bytes or its
+/// length bound).
+pub const EXIT_MALFORMED: &str = "onion_exit_malformed";
+/// A mailbox deposit. Only a seat holds a mailbox and none is built in 46
+/// (CC 5.4.6 item 6): refused, never held.
+pub const MAILBOX_UNSUPPORTED: &str = "onion_mailbox_unsupported";
+/// A mailbox fetch, refused for the same reason.
+pub const FETCH_UNSUPPORTED: &str = "onion_fetch_unsupported";
+/// A node in anonymous mode is not a relay (CC 5.4.6 item 1: it "proxies
+/// nothing and relays nothing under its dedicated identity").
+pub const ANONYMOUS_NOT_RELAY: &str = "onion_anonymous_not_relay";
+/// A final packet's row handed to the store's door (an outcome, counted).
+pub const EXIT_HANDED: &str = "onion_exit_handed";
+/// The store's door refused a final packet's row.
+pub const EXIT_STORE_REFUSED: &str = "onion_exit_store_refused";
+/// A final packet arrived on a node with no store door installed: the row
+/// is refused, never held.
+pub const EXIT_NO_DOOR: &str = "onion_exit_no_door";
 /// A packet forwarded onto the next hop's shaped link (an outcome, counted).
 pub const FORWARDED: &str = "onion_forwarded";
 /// A packet this node published onto its first hop's shaped link (counted).
