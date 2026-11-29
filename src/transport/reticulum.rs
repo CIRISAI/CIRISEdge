@@ -17913,6 +17913,11 @@ async fn deliver_attributed_av(
             .await
             .insert(link_id, now_secs);
     }
+    // An attributed frame ends the link's link-up `ok`, as it does on the
+    // envelope path. On v45.3.1 the A/V path never ended it, so every A/V
+    // link a peer opened read as "carried no application frame" until the
+    // 30 s window counted it `timeout`.
+    note_link_up_frame(ctx.metrics, link_id, data.is_some());
     // CIRISEdge#853 — an A/V link whose `LinkEstablished` was lost is
     // recovered here too, so it is tracked and reapable like any other.
     recover_unknown_link(ctx, link_id).await;
