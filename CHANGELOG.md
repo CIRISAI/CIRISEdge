@@ -2,6 +2,31 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased — next
+
+### Fixed
+- A publisher's backlog stamp that verifies but is behind the highest chunk verified of its stream
+  is its own outcome (`StampBehind`, counted `av_backlog_stamp_behind`), no longer a forgery: field
+  nodes counted hundreds of "forged" from relays re-forwarding their latest stamp while chunks
+  flowed. A relay stops forwarding a stamp once it has forwarded a chunk past it.
+
+### Changed
+- Identity-plane egress classes, per the constitution's ruling on the stems edge could not place:
+  FIRST adds `group:roster:`, `quarantine:`, `key_boundary:`, `identity:occurrence_revocation:`,
+  `transport:canonical_rebind:`, `takedown_notice:`, `self:delegates_to:` and `chat:call:` (it wins
+  over BULK `chat:`); BULK adds `cosign:`, `holds_bytes:`, `custody:ack:`, `delivery_receipt:`,
+  `identity:occurrence:`, `identity:canonical_binding:`, `transport:reachability:`,
+  `community:listing:`, `ledger:`, `credits:`, `capacity_assurance:`, `trace_summary:`, `census:`,
+  `observation:`, `peer_reachability:`, `rendezvous:` and `device:label`. Everything else edge cannot
+  place stays FIRST.
+- Limit: with `cosign:` BULK, a counted act's voices wait at the bulk floor on a capped uplink, so a
+  counted removal or admission concludes later there. That is safe: nothing concludes wrongly, and
+  every lone act that ends something is FIRST.
+
+### Added
+- FIRST bytes of a row in neither class list are counted by its family stem from a fixed table
+  (`first_bytes:<stem>`, prefix only); `first_bytes:unknown_dimension` is left for stems outside it.
+
 ## 45.3.1
 
 **A member no longer reads a capped peer's queue as its own.** Found by the server's av_mesh matrix
