@@ -736,6 +736,44 @@ impl<P: PeerRef> Admission<P> {
         shed
     }
 
+    /// 45.4 — shed every commitment AND every drain at once, most recent
+    /// first: nothing more is sent to any of them (no make-before-break: the
+    /// uplink that would carry the drain is the one that is full). Returns
+    /// the shed subscribers, each once.
+    pub fn shed_all_now(
+        &mut self,
+        now_ms: u64,
+        reason: super::ShedReason,
+        log: &mut DecisionLog,
+    ) -> Vec<P> {
+        let mut order: Vec<(P, u64)> = self
+            .ledger
+            .iter()
+            .map(|(p, c)| (p.clone(), c.order))
+            .collect();
+        order.sort_by_key(|(_, o)| std::cmp::Reverse(*o));
+        let mut shed: Vec<P> = order.into_iter().map(|(p, _)| p).collect();
+        for p in self.draining.keys() {
+            if !shed.contains(p) {
+                shed.push(p.clone());
+            }
+        }
+        self.ledger.clear();
+        self.draining.clear();
+        for p in &shed {
+            self.shed_at.insert(p.clone(), now_ms);
+            log.record(
+                now_ms,
+                &self.me,
+                DecisionKind::Shed,
+                Some(p),
+                i64::from(reason.code()),
+                reason.token(),
+            );
+        }
+        shed
+    }
+
     /// Update this relay's view of its own upstream (from its selector).
     pub fn set_upstream(
         &mut self,
