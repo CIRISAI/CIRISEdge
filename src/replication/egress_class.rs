@@ -41,6 +41,18 @@ pub const FIRST_PREFIXES: &[&str] = &[
     "withdraws",
     "duty:",
     "ownership:",
+    // 45.4 (constitution ruling on the unplaced stems): a room's roster, a
+    // quarantine, a key boundary, an occurrence's revocation, a canonical
+    // rebind, a takedown notice, a delegation, and a call's attendance row
+    // (it wins over BULK `chat:`: FIRST is read first).
+    "group:roster:",
+    "quarantine:",
+    "key_boundary:",
+    "identity:occurrence_revocation:",
+    "transport:canonical_rebind:",
+    "takedown_notice:",
+    "self:delegates_to:",
+    "chat:call:",
 ];
 
 /// 45.3 — the `av_plane` label FIRST bytes are counted under, per
@@ -67,81 +79,46 @@ pub const FIRST_FAMILIES: &[(&str, &str)] = &[
     ("withdraws", crate::observability::AV_FIRST_BYTES_WITHDRAWS),
     ("duty:", crate::observability::AV_FIRST_BYTES_DUTY),
     ("ownership:", crate::observability::AV_FIRST_BYTES_OWNERSHIP),
-];
-
-/// 45.4 — the stems edge sees on the wire that neither class list names,
-/// each counted under its own `first_bytes:<stem>` label (a FIXED table:
-/// the prefix only, never a row's content, so the label set is bounded). A
-/// row under none of these, and in neither list, is
-/// `first_bytes:unknown_dimension`. Counting only: the class of every stem
-/// here is FIRST (what edge cannot place), unchanged.
-pub const UNPLACED_STEMS: &[(&str, &str)] = &[
-    ("cosign:", crate::observability::AV_FIRST_BYTES_STEM_COSIGN),
     (
         "group:roster:",
         crate::observability::AV_FIRST_BYTES_STEM_GROUP_ROSTER,
     ),
     (
-        "holds_bytes:",
-        crate::observability::AV_FIRST_BYTES_STEM_HOLDS_BYTES,
-    ),
-    (
-        "custody:",
-        crate::observability::AV_FIRST_BYTES_STEM_CUSTODY,
-    ),
-    (
-        "delivery_receipt:",
-        crate::observability::AV_FIRST_BYTES_STEM_DELIVERY_RECEIPT,
-    ),
-    (
-        "identity:occurrence_revocation:",
-        crate::observability::AV_FIRST_BYTES_STEM_IDENTITY_OCCURRENCE_REVOCATION,
-    ),
-    (
-        "identity:occurrence:",
-        crate::observability::AV_FIRST_BYTES_STEM_IDENTITY_OCCURRENCE,
-    ),
-    (
-        "identity:canonical_binding:",
-        crate::observability::AV_FIRST_BYTES_STEM_IDENTITY_CANONICAL_BINDING,
-    ),
-    (
-        "self:delegates_to:",
-        crate::observability::AV_FIRST_BYTES_STEM_SELF_DELEGATES_TO,
-    ),
-    (
-        "transport:reachability:",
-        crate::observability::AV_FIRST_BYTES_STEM_TRANSPORT_REACHABILITY,
-    ),
-    (
-        "transport:canonical_rebind:",
-        crate::observability::AV_FIRST_BYTES_STEM_TRANSPORT_CANONICAL_REBIND,
+        "quarantine:",
+        crate::observability::AV_FIRST_BYTES_STEM_QUARANTINE,
     ),
     (
         "key_boundary:",
         crate::observability::AV_FIRST_BYTES_STEM_KEY_BOUNDARY,
     ),
     (
-        "community:listing:",
-        crate::observability::AV_FIRST_BYTES_STEM_COMMUNITY_LISTING,
+        "identity:occurrence_revocation:",
+        crate::observability::AV_FIRST_BYTES_STEM_IDENTITY_OCCURRENCE_REVOCATION,
     ),
     (
-        "quarantine:",
-        crate::observability::AV_FIRST_BYTES_STEM_QUARANTINE,
-    ),
-    ("ledger:", crate::observability::AV_FIRST_BYTES_STEM_LEDGER),
-    (
-        "credits:",
-        crate::observability::AV_FIRST_BYTES_STEM_CREDITS,
+        "transport:canonical_rebind:",
+        crate::observability::AV_FIRST_BYTES_STEM_TRANSPORT_CANONICAL_REBIND,
     ),
     (
-        "capacity_assurance:",
-        crate::observability::AV_FIRST_BYTES_STEM_CAPACITY_ASSURANCE,
+        "takedown_notice:",
+        crate::observability::AV_FIRST_BYTES_STEM_TAKEDOWN_NOTICE,
     ),
     (
-        "trace_summary:",
-        crate::observability::AV_FIRST_BYTES_STEM_TRACE_SUMMARY,
+        "self:delegates_to:",
+        crate::observability::AV_FIRST_BYTES_STEM_SELF_DELEGATES_TO,
     ),
+    (
+        "chat:call:",
+        crate::observability::AV_FIRST_BYTES_STEM_CHAT_CALL,
+    ),
+];
+
+/// 45.4 — the registered stems neither class list names (the constitution
+/// left them unknown, so FIRST), each counted under its own
+/// `first_bytes:<stem>` label (a FIXED table: the prefix only, never a
+/// row's content, so the label set is bounded). A row under none of these,
+/// and in neither list, is `first_bytes:unknown_dimension`. Counting only.
+pub const UNPLACED_STEMS: &[(&str, &str)] = &[
     (
         "identity_amendment:",
         crate::observability::AV_FIRST_BYTES_STEM_IDENTITY_AMENDMENT,
@@ -157,10 +134,6 @@ pub const UNPLACED_STEMS: &[(&str, &str)] = &[
     (
         "mesh_config:",
         crate::observability::AV_FIRST_BYTES_STEM_MESH_CONFIG,
-    ),
-    (
-        "takedown_notice:",
-        crate::observability::AV_FIRST_BYTES_STEM_TAKEDOWN_NOTICE,
     ),
     (
         "licensure:",
@@ -180,12 +153,7 @@ pub const UNPLACED_STEMS: &[(&str, &str)] = &[
         "settlement:",
         crate::observability::AV_FIRST_BYTES_STEM_SETTLEMENT,
     ),
-    ("census:", crate::observability::AV_FIRST_BYTES_STEM_CENSUS),
     ("ballot:", crate::observability::AV_FIRST_BYTES_STEM_BALLOT),
-    (
-        "observation:",
-        crate::observability::AV_FIRST_BYTES_STEM_OBSERVATION,
-    ),
     (
         "lineage_witness:",
         crate::observability::AV_FIRST_BYTES_STEM_LINEAGE_WITNESS,
@@ -193,18 +161,6 @@ pub const UNPLACED_STEMS: &[(&str, &str)] = &[
     (
         "collection:",
         crate::observability::AV_FIRST_BYTES_STEM_COLLECTION,
-    ),
-    (
-        "device:label",
-        crate::observability::AV_FIRST_BYTES_STEM_DEVICE_LABEL,
-    ),
-    (
-        "rendezvous:",
-        crate::observability::AV_FIRST_BYTES_STEM_RENDEZVOUS,
-    ),
-    (
-        "peer_reachability:",
-        crate::observability::AV_FIRST_BYTES_STEM_PEER_REACHABILITY,
     ),
     (
         "delivery:",
@@ -226,6 +182,28 @@ pub const BULK_PREFIXES: &[&str] = &[
     "provenance:build_manifest:",
     "trace:",
     "objection:",
+    // 45.4 (constitution ruling on the unplaced stems). LIMIT: with
+    // `cosign:` BULK, a counted act's voices wait at the bulk floor on a
+    // capped uplink, so a counted removal or admission concludes later
+    // there. That is safe: nothing concludes wrongly, and every lone act
+    // that ends something is FIRST.
+    "cosign:",
+    "holds_bytes:",
+    "custody:ack:",
+    "delivery_receipt:",
+    "identity:occurrence:",
+    "identity:canonical_binding:",
+    "transport:reachability:",
+    "community:listing:",
+    "ledger:",
+    "credits:",
+    "capacity_assurance:",
+    "trace_summary:",
+    "census:",
+    "observation:",
+    "peer_reachability:",
+    "rendezvous:",
+    "device:label",
 ];
 
 /// The class of one Attestation row's dimension.
@@ -453,22 +431,13 @@ mod tests {
     #[test]
     fn an_unplaced_row_is_counted_by_its_stem() {
         let cases = [
-            ("cosign:signature:v1", "first_bytes:cosign"),
-            ("group:roster:v1", "first_bytes:group_roster"),
-            ("holds_bytes:sha256:0a", "first_bytes:holds_bytes"),
-            ("custody:ack:v1", "first_bytes:custody"),
-            ("delivery_receipt:abc:v1", "first_bytes:delivery_receipt"),
+            ("identity_amendment:v1", "first_bytes:identity_amendment"),
+            ("deferral:request:v1", "first_bytes:deferral"),
+            ("wa_adjudication:petition:v1", "first_bytes:wa_adjudication"),
+            ("mesh_config:x:v1", "first_bytes:mesh_config"),
+            ("config:x", "first_bytes:config"),
+            ("ballot:tally:x", "first_bytes:ballot"),
             ("delivery:x", "first_bytes:delivery"),
-            (
-                "identity:occurrence_revocation:v1",
-                "first_bytes:identity_occurrence_revocation",
-            ),
-            ("identity:occurrence:v1", "first_bytes:identity_occurrence"),
-            ("self:delegates_to:v1", "first_bytes:self_delegates_to"),
-            ("key_boundary:self:v1", "first_bytes:key_boundary"),
-            ("trace_summary:x:v1", "first_bytes:trace_summary"),
-            ("capacity_assurance:x", "first_bytes:capacity_assurance"),
-            ("device:label", "first_bytes:device_label"),
         ];
         for (dim, label) in cases {
             assert_eq!(family_of(&deliver(&[dim])), label, "{dim}");
@@ -493,6 +462,93 @@ mod tests {
                     .any(|q| p.starts_with(q)),
                 "{p} is placed by a class list"
             );
+        }
+    }
+
+    /// 45.4 (constitution ruling) — every prefix the ruling placed rides its
+    /// class, FIRST rows labelled by family; and the prefix traps: `chat:call:`
+    /// wins over BULK `chat:`, `identity:occurrence_revocation:` is not
+    /// caught by BULK `identity:occurrence:`, and `key_boundary:`,
+    /// `trace_summary:`, `capacity_assurance:` and `content:` are not taken
+    /// for `key:`, `trace:`, `capacity:` and `content_class:`. Fails before:
+    /// every one of these read FIRST as unknown.
+    #[test]
+    fn the_ruled_stems_ride_their_class() {
+        let first = [
+            ("group:roster:v1", "first_bytes:group_roster"),
+            ("quarantine:withheld:v1", "first_bytes:quarantine"),
+            ("key_boundary:self:v1", "first_bytes:key_boundary"),
+            (
+                "identity:occurrence_revocation:v1",
+                "first_bytes:identity_occurrence_revocation",
+            ),
+            (
+                "transport:canonical_rebind:v1",
+                "first_bytes:transport_canonical_rebind",
+            ),
+            ("takedown_notice:x:v1", "first_bytes:takedown_notice"),
+            ("self:delegates_to:v1", "first_bytes:self_delegates_to"),
+            (
+                "self:delegates_to:agent_occurrence:v1",
+                "first_bytes:self_delegates_to",
+            ),
+            ("chat:call:v1", "first_bytes:chat_call"),
+        ];
+        for (dim, label) in first {
+            assert_eq!(class_of_dimension(dim), SendClass::First, "{dim}");
+            assert_eq!(class_of(&deliver(&[dim])), SendClass::First, "{dim}");
+            assert_eq!(family_of(&deliver(&[dim])), label, "{dim}");
+            assert_eq!(
+                class_of(&deliver(&["chat:message:v1", dim])),
+                SendClass::First,
+                "{dim} among bulk rows"
+            );
+        }
+        let bulk = [
+            "cosign:signature:v1",
+            "cosign:pending:v1",
+            "holds_bytes:sha256:0a1b",
+            "custody:ack:v1",
+            "delivery_receipt:abc:v1",
+            "identity:occurrence:v1",
+            "identity:canonical_binding:abc",
+            "transport:reachability:v1",
+            "community:listing:v1",
+            "ledger:head:hours:v1",
+            "credits:x:v1",
+            "capacity_assurance:reversible_pending:d:v1",
+            "trace_summary:x:v1",
+            "census:share:x",
+            "observation:reachability:v1",
+            "peer_reachability:x",
+            "rendezvous:route:v1",
+            "device:label",
+        ];
+        for dim in bulk {
+            assert_eq!(class_of_dimension(dim), SendClass::Bulk, "{dim}");
+            assert_eq!(class_of(&deliver(&[dim])), SendClass::Bulk, "{dim}");
+        }
+        // The traps.
+        assert_eq!(class_of_dimension("chat:message:v1"), SendClass::Bulk);
+        assert_eq!(class_of_dimension("chat:callx"), SendClass::Bulk);
+        assert_eq!(class_of_dimension("custody:other:v1"), SendClass::First);
+        assert_eq!(class_of_dimension("transport:other:v1"), SendClass::First);
+        assert_eq!(
+            class_of_dimension("content:established:v1"),
+            SendClass::First
+        );
+        assert_eq!(
+            family_of(&deliver(&["content:established:v1"])),
+            crate::observability::AV_FIRST_BYTES_UNKNOWN_DIMENSION
+        );
+        // Registered stems the ruling left unknown stay FIRST.
+        for dim in [
+            "identity_amendment:v1",
+            "deferral:request:v1",
+            "goal:x",
+            "licensure:x",
+        ] {
+            assert_eq!(class_of_dimension(dim), SendClass::First, "{dim}");
         }
     }
 }
