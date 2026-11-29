@@ -1893,6 +1893,88 @@ The candidate is not blocked on this count. **The condition it rests on:** every
 
 **(b) Detection by the selector is unchanged:** within 5 s of S's death in every variant, and not within 4 s in any. The leg-level detection is a different matter. It is the gap between Channel messages plus the retry ladder, and is not modelled here. On a shed child's leg it is up to 3.5 s plus the ladder, against 1 s plus the ladder before the hold: **at most 2.5 s later** [calc]. The grace variant buys back that 2.5 s only for its grace period.
 
+#### The onion tier for 46: Route.tla, RouteWalk.tla, RouteProbe.tla, RoutePublish.tla (written; TLC queued)
+
+These are built to the Constitution's reading of 2026-11-29 (`FSD/TRANSPORT_PRIMITIVES.md` 7.3) in Step + Env form. Every property is paired with a reach invariant that is expected to be violated. **None of them is TLC-checked yet**: the box is reserved for persist, and the rows (RA-, RW-, RP-, RU-) are queued.
+
+**Route.tla: the relay accept order, the exit, and the anonymous node.**
+- Accept order, step by step:
+  1. shaped link;
+  2. receiver rate per link;
+  3. peel;
+  4. period;
+  5. replay CHECK;
+  6. forward to the hold, or the exit for a final packet;
+  7. replay COMMIT on accept.
+- Exit:
+  - a final packet: check the zero bytes and the bound, hand to the store's ordinary door, hold nothing;
+  - mailbox and fetch: refused by name;
+  - every refusal and every door answer is counted.
+- Anonymous node: refuses every relay packet by name.
+- As-built variant:
+  - relay.rs inserts the replay tag before the hold and checks no rate before the peel;
+  - runtime.rs:328 queues exits and evicts the oldest;
+  - relay_decision lets a tier-active node relay;
+  - RelayAction::Mailbox is accepted.
+- Properties: ResendAfterHold, ReplayRefused, RatesBeforeDecap, ExitNeverTrims, ExitHoldsNothing, RefusalsCounted, NoMailboxIn46, AnonymousNeverRelays.
+
+**RouteWalk.tla: who relays, the hop key, the walk, the floor.**
+- Who relays is decided by held rows only: an announced transport_destination, owner-bound, and a valid hop key. An unowned node is never placed. A node keyed by its transit pair carries no valid hop key, and the `transitkey` variant shows it excluded.
+- The walk:
+  - guard: sticky, from the sender's own consented relay contacts, not under the floor;
+  - hop 2: outside the rooms served, a seat only as last resort;
+  - hop 3: from the fold;
+  - one relay per owner, never the sender;
+  - re-chosen each period, except the guard, which changes only when it stops answering.
+- Floor: ≥ 3 answering relays at positions 2 and 3, counted before the choice. Below it the sender gets `onion_no_guard`, `onion_floor_hop2` or `onion_floor_hop3`, never a non-anonymous send.
+- Variants: `deal` (pick_route over the layer deal), `transitkey`, `walk`.
+- **Smallest population** [arithmetic, to be confirmed by the population rows]: the sender's guard (one answering consented contact) plus three answering relays of three further distinct owners. At least two of those three must sit outside the rooms the sender serves; the seat can be the third, as last resort. One seat plus k relay-offering contacts suffices when k ≥ 3 and at least two of the other contacts serve no room the sender serves. One seat plus three contacts that all share the sender's rooms does not: hop 2 then has only the seat.
+- **The properties the layer deal should fail**, for CC: GuardSticky (the deal re-deals hop 1 each period) and GuardFromOwnContacts (hop 1 comes from a hashed layer, not the sender's own contacts). Hop2OutsideRooms also fails, since the deal has no room rule. Traces to follow from TLC.
+
+**RouteProbe.tla: liveness from the sender's own probes.**
+- The probe is the ruled default cover packet: a route that returns through the guard to the sender.
+- A hop learns only its route neighbours.
+- Properties: NoRelayBothEnds, OnlyGuardSeesSource.
+- Variants:
+  - `echo` (the sender dials each hop) should fail both properties;
+  - `returnh3` (the cover comes home from h3) should fail both;
+  - `cover` should pass.
+- What a probe reveals:
+  - to the guard, the sender (which it already knows);
+  - to h2, the guard and h3;
+  - to h3, h2 and the guard: nothing about either end.
+
+**RoutePublish.tla: PublishDelivers.**
+- A unit reaches the exit's hand-off, or the sender is told `onion_publish_failed`, within MaxTries × AckWait.
+- The acknowledgement is the door's answer, sent back along a reply block for the sender's own return route.
+- Each retry takes a fresh route.
+- Properties: PublishDelivers, SenderLearns, ToldTruthfully, RetriesBounded, FreshRoutePerRetry.
+- Variants: `fireforget` (as built) should fail PublishDelivers; `sameroute` should fail FreshRoutePerRetry; `spec` should pass.
+
+**Proposed refusal tokens** (edge's to choose; for registration):
+
+| where | tokens |
+|---|---|
+| accept order | `onion_unshaped_link`, `onion_rate_limited`, `onion_header_open_failed`, `onion_period_mismatch`, `onion_replay`, `onion_hold_deferred` |
+| exit | `onion_exit_malformed`, `onion_exit_store_refused`, `onion_mailbox_unsupported`, `onion_fetch_unsupported`; counter `onion_exit_handed` |
+| anonymous node | `onion_anonymous_not_relay` |
+| route source | `onion_no_guard`, `onion_floor_hop2`, `onion_floor_hop3`; `onion_no_valid_hop_key` and `onion_unowned` as the reasons a candidate is not placed |
+| publish | `onion_publish_failed` |
+
+**Code contract.**
+
+| model | Rust |
+|---|---|
+| `Route.StepSpec` | `OnionRelay::accept` (relay.rs:261) in the ruled order: a per-link onion rate check before `packet::peel`; `replay.contains` before the hold; `replay.insert` only on `RelayAction::Forward` or `Store` |
+| `HoldCap` | `hold_bound` |
+| exit | `OnionRuntime::push_exit` (runtime.rs:328) replaced by a hand-off to the store door that returns its answer; no `exits` queue and no `EXIT_QUEUE_BOUND` |
+| mailbox / fetch | `RelayAction::Mailbox` becomes a refusal |
+| anonymous node | `policy::relay_decision` returns `onion_anonymous_not_relay` when `OnionPolicy::enabled` |
+| `RouteWalk.StepWalk` | replaces `sender::pick_route` with a walk over the relay set built from held rows (`onion_layers::is_relay` reading the `transport_destination` row, owner binding and hop key, persist#1181) and the sender's guard state; the layer deal (`LayerDeal`, `cap_factor`) is retired |
+| `LAYER_FLOOR` | per drawn position |
+| `RouteProbe` | `onion_liveness::LivenessFold::observe(relay, ProbeHome)` fed only by cover packets that come home through the guard; no hop echo |
+| `RoutePublish.StepSpec` | a publish state machine beside `sender::build_publication` (reply block, AckWait, MaxTries, a fresh route per retry), told by `onion_publish_failed` |
+
 ## Decision table
 
 Each row is one input a node actually has. It gives the state the row applies in, the action, the model action that does it, and where the code does it, or should. Paths are relative to the worktrees in the brief:

@@ -325,17 +325,6 @@ def register(add, B, S):
             invs=["TypeOK", "NeverTrims", "NoLiveHeld", "GrantGated", "RevocationStopsDeposits",
                   "DeliveredMeansFetched", "DrainOnWake", "InOrderDrain",
                   "ReachFull", "ReachLiveOffered", "ReachStranger", "ReachRevoked", "ReachWake"])
-    # ------------------------------------------------- S-ROUTE Route.tla (Step + Env)
-    for acc in ("shipped", "spec"):
-        add(f"SO-accept-{acc}", "Route", dict(Accept=S(acc), Choose=S("walk"), HoldCap=1, RateCap=2,
-            MaxPkts=6, Periods=1),
-            invs=["TypeOK", "ResendAfterHold", "ReplayRefused", "RatesBeforeDecap",
-                  "ReachResend", "ReachReplay", "ReachFlood"])
-    for ch in ("deal", "cache", "walk"):
-        add(f"SO-choose-{ch}", "Route", dict(Accept=S("spec"), Choose=S(ch), HoldCap=1, RateCap=2,
-            MaxPkts=5, Periods=3),
-            invs=["TypeOK", "GuardSticky", "NoReuseAcrossPeriods", "Hop2OutsideRooms",
-                  "ReachGuardStanding", "ReachRoll", "ReachRouted"])
     # ------------------------------------------------- S-CLASS Classes.tla (pure function + reach pairs)
     for rule in ("asspecified", "fixed"):
         add(f"SC-{rule}", "Classes", dict(LabelRule=S(rule)),
@@ -362,3 +351,29 @@ def register(add, B, S):
             add(f"SS-{v}-b{b}", "ShedLiveness", dict(sl, Variant=S(v), Bound=b),
                 invs=["TypeOK", "DeadDetectedWithin"] + (["NoFalseDeathAfterShed", "ReachShedLong",
                       "ReachGapPastLife", "ReachDeath"] if b == 21 else []))
+    # ------------------------------------------------- Route.tla (relay accept order, exit, anonymous)
+    for v in ("shipped", "spec"):
+        add(f"RA-{v}", "Route", dict(Variant=S(v), HoldCap=1, RateCap=2, ExitCap=2, MaxPkts=5),
+            invs=["TypeOK", "ResendAfterHold", "ReplayRefused", "RatesBeforeDecap", "ExitNeverTrims",
+                  "ExitHoldsNothing", "RefusalsCounted", "NoMailboxIn46", "AnonymousNeverRelays",
+                  "ReachResend", "ReachReplay", "ReachFlood", "ReachExitBusy", "ReachFinal",
+                  "ReachRefusal", "ReachMailbox", "ReachAnonymous"])
+    # ------------------------------------------------- RouteWalk.tla (the walk, the floor, who relays)
+    for v in ("deal", "transitkey", "walk"):
+        for pop in ("full", "large"):
+            add(f"RW-{v}-{pop}", "RouteWalk", dict(Variant=S(v), Pop=S(pop), Periods=3, MaxSends=5),
+                invs=["TypeOK", "OneRelayPerOwner", "NeverTheSender", "NoInvalidHopKeyPlaced", "NoUnownedRelay",
+                      "GuardFromOwnContacts", "GuardSticky", "Hop2OutsideRooms", "NoReuseAcrossPeriods",
+                      "ReachGuardUpAcrossRoll", "ReachRoll", "ReachRouted", "ReachUnavailable", "ReachSeatLastResort"])
+    for pop in ("seat+2", "seat+3in"):
+        add(f"RW-walk-{pop}", "RouteWalk", dict(Variant=S("walk"), Pop=S(pop), Periods=2, MaxSends=4),
+            invs=["TypeOK", "ReachRouted", "ReachUnavailable"])
+    # ------------------------------------------------- RouteProbe.tla, RoutePublish.tla
+    for v in ("echo", "returnh3", "cover"):
+        add(f"RP-{v}", "RouteProbe", dict(Variant=S(v), Relays='{"a", "b", "c"}', Guard=S("g"), Periods=2),
+            invs=["TypeOK", "NoRelayBothEnds", "OnlyGuardSeesSource", "ReachProbed", "ReachExitKnowsDst"])
+    for v in ("fireforget", "sameroute", "spec"):
+        add(f"RU-{v}", "RoutePublish", dict(Variant=S(v), MaxTries=3, AckWait=2, Bound=8,
+            Routes='{"r1", "r2", "r3"}', H=9),
+            invs=["TypeOK", "PublishDelivers", "SenderLearns", "ToldTruthfully", "RetriesBounded",
+                  "FreshRoutePerRetry", "ReachLoss", "ReachRetry"])

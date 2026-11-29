@@ -135,10 +135,10 @@ def tlc(outdir, run, cfgtext, module, extra=()):
     cfg = os.path.join(outdir, run + ".cfg")
     open(cfg, "w").write(cfgtext)
     env = dict(os.environ, GRACE_SCHED_OWNER="edge",
-               GRACE_SCHED_KIND="edge: call rules TLC", GRACE_SCHED_PEAK_GB=os.environ.get("RULES_PEAK_GB", "3"),
+               GRACE_SCHED_KIND=os.environ.get("RULES_KIND", "edge: call rules TLC"), GRACE_SCHED_PEAK_GB=os.environ.get("RULES_PEAK_GB", "3"),
                GRACE_SCHED_PRIORITY=os.environ.get("RULES_PRIORITY", "low"))
     cmd = ["timeout", str(CAP_SECS), "nice", "-n", "19", "ionice", "-c3", GUARD,
-           "java", "-Xmx2g", "-Xss64m", "-XX:+UseParallelGC", "-cp", JAR, "tlc2.TLC",
+           "java", "-Xmx" + os.environ.get("RULES_XMX", "2g"), "-Xss64m", "-XX:+UseParallelGC", "-cp", JAR, "tlc2.TLC",
            "-workers", "2", *extra, "-config", cfg,
            "-metadir", os.path.join(outdir, run + ".states"),
            os.path.join(outdir, module + ".tla")]
