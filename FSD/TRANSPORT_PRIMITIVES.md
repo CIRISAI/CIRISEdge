@@ -399,7 +399,97 @@ code is written from them.
 The vocabulary is fixed when the restated specs agree on it: an event or command that only
 one spec uses, and no property needs, is removed.
 
-## 9. Risks named now
+## 9. Packets are packets: one hot path each way
+
+Added 2026-11-29 (steward: "packets are packets, each layer should do ONLY the requisite and
+hand off the clean results to the next via DRY HOT paths").
+
+### 9.1 The rule
+
+There is one path in and one path out, used by every kind of traffic. Each layer does the one
+job that is its own and hands the next a typed result. A layer never repeats work an earlier
+layer finished, and never reaches back for what an earlier layer discarded.
+
+- **Parse once, and carry the proof in the type.** A stage takes the previous stage's output
+  type and nothing else. Code that holds an `Attributed` unit cannot ask whether it is
+  attributed.
+- **Seal once per trust boundary.** One seal for the hop, one for the ends. Never two layers
+  over the same bytes at the same boundary.
+- **Verify once.** A signature is checked where the bytes first arrive, over the bytes received,
+  and the answer travels with the unit.
+- **One deadline, checked at named points:** the source, the pacer, the hand-out.
+- **One fragmenter, one pacer, one charge** per unit at its wire size.
+- **Context by handle.** What a unit means comes from a signed row both ends hold. The unit
+  carries a short handle, never the row.
+
+### 9.2 The stages
+
+**In.**
+
+| Stage | Its one job | Hands on | Must not |
+|---|---|---|---|
+| 0. Link (leviculum) | Frames on a link, in the link's delivery mode | bytes on a link and lane | Seal again what stage 1 seals |
+| 1. Hop seal | Open the one seal for this hop; reject a replay | `Opened {link, bytes}` | Know what the bytes are |
+| 2. Frame | Reassemble | `Unit {handle, seq, bytes}` | Verify or attribute |
+| 3. Context | Handle to flow, from the kernel's held view, in memory | `Bound {flow, needs, publisher key}` | Read storage; wait |
+| 4. Authenticate | A media or event unit: the publisher's key over the unit. A row: the composite signature over the bytes received, once per statement id | `Authentic {unit}` or `Row {statement id}` | Decrypt content it only forwards |
+| 5. Deliver | Deadline and order by the flow's needs; then the host, the store's door, or the next hop | `Deliver`, `Admit`, `Forward` | Re-check age, signature or membership |
+
+A relay branches after stage 4: it forwards the unit byte for byte under the next hop's seal
+and never opens the end-to-end seal.
+
+**Out** is the mirror: declared needs, end-to-end seal and source signature (once), frame,
+pacer (one charge), hop seal, link.
+
+### 9.3 What collapses onto the stages (from the inventory)
+
+| Stage | Today | After |
+|---|---|---|
+| 1 | Hop seal on media, link seal on every frame, and the link's own token: three sealed layers | One hop seal |
+| 2 | Five fragmenters, three reassemblers | One |
+| 3 | A cache with a store read behind it, awaited in the loop; four or five sequence counters per link | A held view; one sequence per flow |
+| 4 | Epoch retention written three times; attribution checked at several depths | Once |
+| 5 | Three age checks in, four out; two overflow rules | One deadline; one rule per delivery kind |
+| out | Three pacers in series; four wire-cost formulas; about seven stages on a replication send | One pacer, one cost function |
+
+### 9.4 The signed object, and what the transport owes it
+
+The row is the Constitution's signed statement in its current form: `ceg-row/2`, a
+`COSE_Sign1` over deterministically encoded CBOR, with the composite ML-DSA-65 and Ed25519
+signature (`draft-moore-scitt-ciris-ceg`, frozen at -04; the list for -05 is the Constitution's
+worklist item D-01 and changes no field the transport reads).
+
+What follows for the transport:
+
+1. **A row is carried as the bytes its signer produced.** The draft's rule is that a verifier
+   checks the bytes it received, never a re-encoding. The transport never decodes and
+   re-encodes a row, and never wraps a row in a second signature. Its framing is outside the
+   signed bytes.
+2. **A row is heavy by construction.** The composite signature alone is 3,373 bytes and a key
+   is 1,984. So a row is never a per-packet thing: a media or event unit refers to rows by
+   handle, and is authenticated by a short-lived key that a row binds.
+3. **A row's names are the transport's keys.** The statement id and the row id are what
+   replication asks for, what a receipt names and what a verification answer is cached under.
+   The transport invents no identifier of its own for a row.
+4. **Erasable members and disclosures travel beside the statement,** outside the signed bytes,
+   as the draft states. The frame has a place for them.
+5. **What the transport itself signs for others is a row of a registered family** (an
+   observation, a reachability claim), not a format of its own. What it signs only for the
+   hop or the call (a stamp, a report, a chunk) is not a row and stays small.
+6. **Refusals use the draft's reason and token rules,** so a transport refusal and an admission
+   refusal read alike.
+
+**Where edge stands.** Edge reads no `ceg-row/2` today: it has no CBOR or COSE path, it pins
+CIRISVerify v22.2.4 (the reader of the current form shipped in v23) and persist v61.4.4 (its
+adoption of the current form is v62). Edge's typed messages still ride a signed JSON envelope,
+which is the earlier form the draft calls retired. Replication frames are not signed by edge
+and carry rows as given, which is the right shape. So: nothing built for 46 may deepen the
+JSON envelope; the envelope's replacement is designed against `ceg-row/2` and lands with the
+persist and verify adoption; and the transport rules already on the Constitution's worklist
+(D-02 the stamp, D-03 removal stops a publisher's chunks, D-04 public viewers, D-05 the link
+path) are written with the wire shapes this plan fixes.
+
+## 10. Risks named now
 
 - **Generalising too early.** A primitive is admitted to the final list only if at least two
   kinds of traffic use it in a model that passes.
