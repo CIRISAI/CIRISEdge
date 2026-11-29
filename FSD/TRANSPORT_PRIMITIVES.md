@@ -291,6 +291,48 @@ LXMF is kept only if interoperation with stock LXMF apps is wanted. If so it ado
 leviculum's propagation node in place of edge's own, fixes the key mismatch, and needs a
 request lane on a shaped link.
 
+### 7.3 The anonymous tier in 46 (steward, 2026-11-29: "onion fully wired in this release")
+
+The Constitution's reading, same day, against CC 5.4.6, CC 3.3.6.2 and the rulings on its
+issue 202. 46 is a long-term support line on persist v61.4.x.
+
+**What "fully wired" can be in 46: the relay plane.** Every owned, announced node is a real
+relay; routes, liveness, the exit and the witnesses exist. Publication end to end follows only
+if persist's pseudonym door (CIRISPersist#1149) lands on v61.4. Rooms are the next cut.
+
+**Two findings that bound it.**
+- Publication is not complete without #1149: a publication through the tier is signed by a
+  pseudonym key whose record travels inline, never by the node's identity (5.4.6 item 9), so
+  with no door for a pseudonym's row the exit has nothing admissible to hand over.
+- Under the text "using the tier and being anonymous are one thing", and a client that cannot
+  carry rooms through the tier lists the mode and does not enable it. So a 46 that carried
+  publication only would have no user. Enabling a publish-only mode is a text change and the
+  steward's choice; the Constitution has put it to him.
+
+**The eight answers.**
+
+| # | Point | Ruling for 46 |
+|---|---|---|
+| 1 | Scope | The relay plane fully wired; publication if #1149 lands; rooms named as the next cut. Publish-only mode: with the steward |
+| 2 | Route | **Build the walk; it is the text**, not ahead of it. Sticky guard as the first hop, a pinned second hop for a mailbox, other hops from the fold filtered by own probes, owner age, one relay per owner, no cap. The layer-and-deal sentences are residue. The floor: at least three answering relays at each hop position drawn from the fold; the guard is the sender's own and is not under the floor. Cite `CLM-onion-layer-deal` |
+| 3 | Who relays | A node whose signed `transport_destination` row is live and announced and whose identity is owner-bound under an accepted lineage, seats included. An unowned node never. "Who" is a function of held rows; the handshake's capacity answers only "whether in this period". Without the opt-out marker, an opted-out node refuses the packet and reports no relay capacity: a named limit of 46 |
+| 4 | Hop key | **A condition.** The transit pair as hop key is outside the text (CC 3.3.6.2: the hop key is distinct from every other key on the row; one that is not is no valid hop key). It also fixes the wire on a long-term line: a 46 relay keyed by its transit pair could not be a hop for a later sender. So the hop-key read of CIRISPersist#1181 is the first thing asked of persist on v61.4. If it cannot land, 46's relay work is witness-only and no node is placed |
+| 5 | An anonymous node | Is not a relay. Refuses by name. Edge chooses the tokens and sends them for registration |
+| 6 | The exit | For a final packet: check the zero bytes and the bound, hand the row to the store's ordinary door, hold nothing, refuse anything else by name. The door verifies, not the exit. Mailbox and fetch are refused by name in 46 (only a seat holds a mailbox), so no targeted delivery and no contact with an anonymous peer: a named limit |
+| 7 | Liveness | Local evidence only, never a row. An anonymous node never dials or echoes a hop other than its guard, so its only probe is a packet through a route. Suggested: the default cover packet is the probe (a cover packet whose route returns to the sender), so probing costs nothing beyond cover. An announced relay measures its own standing links directly |
+| 8 | The client | Under the text, lists anonymous mode and does not enable it. It may say the node relays for the tier by default, with the cost and the off switch |
+
+Edge may build 2, 3, 5, 6 and 7 as ruled. 4 is a condition on persist. 1 and 8 wait on the
+steward.
+
+**Edge's build list for 46, in model order** (`Route.tla` first):
+the relay accept order (rates before decapsulation; a deferred packet keeps its tag); the exit
+rule; an anonymous node refusing relay work; the relay set from held rows; the walk with a
+sticky guard and the floor per position; cover as probe; the diallers for standing relay
+links; the per-period refresh; shaped frames charged once; the tokens; witnesses over at least
+five real nodes. The publish verb and its acknowledgement are built and stay unreachable from
+a client until scope is settled.
+
 ## 8. Two tiers of decision, and the shape every spec takes
 
 Added 2026-11-29 (steward: observation events; "this should fall cleanly out of the enhanced
