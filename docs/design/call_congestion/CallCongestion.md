@@ -1560,6 +1560,127 @@ Up to 503,120 distinct states, depth 16. OneRelayPerOwner is enforced in the cho
 | `guard` / `route` / `routePeriod` | the sender's route state, new |
 | witnesses | `ResendAfterHold`, `ReplayRefused`, `ShapedOnly`, `RatesBeforeDecap`, `GuardSticky`, `NoReuseAcrossPeriods`, `Hop2OutsideRooms` |
 
+### Level 0 restated: Step + Env + paired properties (FSD sections 8.3 and 9.5)
+
+Every spec in this section follows the same three-part shape:
+
+1. **`Step(s, e)`**: a pure operator from the core's own state record and one event to `[s |-> new state, out |-> commands]`. It has no primed variables and does not read the world. Each variant is its own operator (`StepShipped4531`, `StepDraft`, `StepSpec`). Where the variants share code, the operator takes the variant's rule set as a constant argument (`StepWith(s, e, "spec")`); the code implements one variant, so there is no switch in Rust.
+2. **`Env`**: one action per kind of logged event. All nondeterminism lives here, including arrival order within an instant.
+3. **Properties of the composition.** Each one can fail, and each is paired with a reachability invariant `Reach*` that TLC is **expected to violate**. That violation is the proof that the state the property guards was reached, so a pass is not vacuous.
+
+Time is in milliseconds, and each event carries its `now`. That maps onto the `handle_<input>(now, input)` / `poll_*` / `handle_timeout(now)` interface: one `Step` call is one `handle_*` call, its `out` is what `poll_transmit` and `poll_output` drain, and `Tick` is `handle_timeout`.
+
+The M-row scenario models are kept, renamed (`EstimateScn`, `PacerScn`, `ReceiveScn`, `TreeScn`, `LinkPathScn`, `FeedbackScn`), so every earlier row still reproduces.
+
+#### Estimate.tla (P-EST): restated, TLC-checked
+
+**Core state** (the Rust struct): `rate, readings, lastMd, clearSince, lastProbe, winStart, winBits, usedBps, winRate, usedAgainst, tickBits, lastBits, outq (unproved timed units: id, start), floor, rep (per child: f, w, at), lastCap`.
+
+**Events in.**
+- `Tick(now)`
+- `UnitOffered(now, id, cls, len)`
+- `UnitHandedOff(now, id, cls, len)`
+- `UnitProved(now, id)`
+- `ReportArrived(now, child, wire, expected)`
+
+**Commands out.** `SetRate(r)`.
+
+The core is per node and is fed by every unit handed off, so the reading and the rate exist with no call up.
+
+**Env.**
+- The world clock drains the kernel FIFO at the cap and stamps each timed unit's proof with the instant inside the tick at which it drained. That world step is not a logged event.
+- The other actions each produce one event:
+  - the core's `Tick`;
+  - a control unit entering the scheduler (`UnitOffered`), then leaving it after its scheduler wait (`UnitHandedOff`);
+  - media handed off;
+  - a proof;
+  - a child's report, 0.5 s late. Child 3 is honest, silent, or a false denier that reports 0.
+- The cap is 256 kbit/s from 0.5 s or 1.5 s to 8 s; demand is about twice the cap. The run lasts 19 s.
+
+**Variants.**
+- `StepShipped4531`: `egress_budget.rs` line for line, with the reading as built: it ages a timed unit from the send clock, which includes the scheduler's wait.
+- `StepPick35b`: the R35b pick, its delivered rate the sum of the children's fresh reports.
+- `StepSpec`: the revised pick.
+  - It ages from the hand-off to the socket.
+  - A no-op cut does not stamp. There is no cut while the backlog has been falling over the last second.
+  - The cut is 0.95 × the slope estimate, less the standing queue spread over 1 s, bounded by 0.95 × f × use. Here f is the **second-highest** fresh reported fraction, so a denial counts only across two distinct children.
+  - Once the reading is clear again, R returns at once to 0.95 × the delivery rate the cut measured. It then probes ×1.1 a reading below that rate and +max(1, R/32) above it.
+  - The lift comes after 3 s clear, either when app-limited or when R has probed to 2 × the delivery rate the cut measured (a probe that sees the cap is gone). This answers M3's open item.
+
+| property (reach pair) | shipped4531 | pick35b | spec |
+|---|---|---|---|
+| FirstCutFromUse (ReachFirstCut) | pass; **FAIL** with free FIFO order | pass; **FAIL** free order | pass |
+| NoOpCutNoStamp (ReachOverInForce) | **FAIL** | pass; **FAIL** free order | pass |
+| NoFallWhileClear (ReachClearInForce) | pass | **FAIL** | pass |
+| NotPinned, a child silent or denying (ReachDenial) | pass | **FAIL** | pass |
+| LiftsAfterCap (ReachLift) | pass | **FAIL** (never lifts; its ReachLift is not violated) | pass |
+| NoLiftUnderCap (ReachLift) | pass | pass | pass |
+| AgeBound: settled, wait < 2 ticks (ReachSettled) | **FAIL** | **FAIL** (honest children) | pass |
+| NoFalseBacklog: the reading counts no scheduler wait (ReachSchedWait) | **FAIL** (scheduler wait 0.5 s) | (see run) | pass |
+| DetectWithin1s (ReachCut) | pass; **FAIL** free order | pass; **FAIL** free order | pass; **FAIL** free order |
+
+The `spec` column passes in every Env (honest, silent, denying), with 4,176–5,639,171 distinct states and depth up to 682 events. Every reach pair the spec's properties need is violated (reached) in the spec's own runs. ReachDenial is reached only where a child denies, and ReachSchedWait only in the scheduler-wait rows.
+
+**Findings.**
+- **Control ahead of media at the socket is a requirement, not an optimisation.** With control and media free to enter the kernel FIFO in either order, the timed unit can sit behind the tick's media, and detection takes more than 1 s in every variant. The spec gets its 1 s only with control first. That is Pacer.tla's strict class order, so DetectWithin1s holds only in the Level 1 composition with the Pacer, not in this spec alone.
+- **The 0.95 × delivered cut leaves a standing queue** (shipped: 4 s of queue that drains a few percent a second). The drain term and the restore-to-delivered rule fix it. Probing ×1.1 above the cap overshoots by 40 % before the reading sees it, so above the measured rate the spec probes additively.
+- **The reading's resolution.** Units are handed off at ticks, so an age moves in 250 ms steps. AgeBound is therefore two ticks (500 ms), not 400 ms; a finer bound needs a finer clock in Env.
+
+**Code contract** (`egress_budget.rs` + the reading):
+
+| model | Rust |
+|---|---|
+| `TickWith` | `BudgetCore::observe(now, reading)` |
+| `HandOff` | `charge(len)` at the socket hand-off |
+| `Offered` (shipped only) | the send clock as built |
+| `Proved` | the proof path's RTT sample |
+| `Report` | REPORT 0x09 |
+| `lastCap` | new `last_delivered_bps` |
+| `SecondF` | the second-highest fresh child fraction |
+| `restore` | `R = CUT_TO_DELIVERED × last_delivered_bps` on clear |
+| witnesses | the property names; the reach pairs are the witnesses' "reached" assertions |
+
+#### Written in this shape, not yet TLC-checked
+
+| spec | variants | properties (each with its reach pair) |
+|---|---|---|
+| `Pacer.tla` | shipped4531 (take at arrival, 2R pace after it, per-path charge table, frozen floor debt), spec (one pacer, class queues served strictly at the tick, deadline at dequeue, bulk in 4 kbit units, floor reset, charged once) | AudioNotStarvedByLower and VideoNotStarvedByBulk (counterfactual shadow cores), FreshBudgetClean, PacerNotBottleneck, ChargedOnce, NoLateTransmit, WithinRate |
+| `Receive.tla` | shipped4531 (inline store read), draft (rx 286179e5), spec (lost after 1 s, any not-older landing, versioned verdicts, StandingChanged stops units in flight) | LoopNeverBlocks, NoDeliveryPastRevocation, RevocationStopsInFlight, InOrder, HoldBounded, NoWaitWithoutFailure, NoCheckStarvation |
+| `Tree.tla` | shipped4531, spec (relay hold; StandingChanged sheds; a denial counts once per reporter, and two distinct owners move the parent) | NoRelayUnderHeldCap, NoThrash, RevocationStopsForwarding, HonestParentKept (a reporter files false denials), DeadParentLeft, ReleaseBounded |
+| `LinkPath.tla` | shipped4531, draft, spec (owed race) | AtMostOneLeg, NoWastedLink, StuckAlwaysRaced, OneLegAtEnd |
+| `Feedback.tla` (child side) | frame, spec (wire units) | NoPhantomLoss |
+| `Liveness.tla` | shipped4531, seqonly (a plausible slip), spec | ForgedMeansBadSignature, NoOvertakenForward, ExcuseNotWithheld (no longer TRUE: seqonly fails it after a roll) |
+
+#### S5 ENVELOPE: the arithmetic (exact enumeration, `rules_453/envelope_calc.py`)
+
+Layer bytes are FSD 4.1's, with P1's header at 7 B. A 20 ms audio packet with a 60 B payload is:
+
+| packet | bytes | rate |
+|---|---|---|
+| today | 318 B | 127 kbit/s |
+| P1 | 273 B | 109 kbit/s |
+| P1+P2 | 220 B | 88 kbit/s |
+| P1–P3 | 204 B | 82 kbit/s |
+
+**P4's chain under loss.** Packet 1 of each span is the anchor and carries the signature over the head of the chain. Every packet carries L links forward. A packet verifies only if a chain of packets that arrived links it to the anchor. The table gives delivery at 5 % independent loss:
+
+| shape | span 2 | span 5 | span 10 |
+|---|---|---|---|
+| L = 1, no redundancy | 0.926 | 0.860 | 0.762 |
+| L = 2, no redundancy | 0.926 | 0.911 | 0.901 |
+| L = 1, RED | 0.973 | 0.903 | 0.801 |
+| L = 2, RED | 0.973 | 0.956 | 0.946 |
+
+**No P4 shape meets A3 (0.98 at 5 % loss), even with RED.** The anchor's own loss takes the whole span, and the chain multiplies the rest.
+
+**A3 and A4 together at 20 ms framing: nothing fits.** At 20 ms, A4 allows 160 B a packet. P1–P3 leave 75 B of non-payload overhead before any authentication. Any redundancy that A3 needs then leaves at most about 5–25 B for authentication, and no scheme fits in that: not a per-chunk signature, not a chain, not a doubled hash list.
+
+**At 40 ms framing it fits without P4.** P1–P3, a per-chunk signature, an 80 B (16 kbit/s) payload and a half-rate in-band redundant copy (LBRR) give 264 B per 40 ms: 52.8 kbit/s, with delivery 0.9975 at 5 % loss and no hold. With a 120 B (24 kbit/s) payload, only a doubled hash list (the anchor carries the span's hashes, sent twice) fits. That costs a 120–360 ms hold at the publisher, which eats most of A3's 400 ms.
+
+This is the FSD's fallback case: A4 must be restated at 40 ms framing or the bitrate budget raised. P4 as ruled-on does not rescue it. **This goes back to the steward.** The model's recommendation is P1–P3 plus a per-chunk signature plus LBRR at 40 ms. That keeps per-chunk verification, so a relay still forwards nothing it has not verified.
+
+`Envelope.tla` (the Step form: one wire-cost function for the Pacer and the Estimate, fragmenter and reassembly safety, "a relay forwards nothing unverified") is not yet written.
+
 ## Decision table
 
 Each row is one input a node actually has. It gives the state the row applies in, the action, the model action that does it, and where the code does it, or should. Paths are relative to the worktrees in the brief:

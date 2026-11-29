@@ -159,46 +159,46 @@ def register(add, B, S):
     rv = dict(RefreshAfter=4, ServeMax=12, CheckRetry=20, RetryAfterFail=4, ReadMax=6, HoldMax=256, H=28)
     for mode in ("asbuilt", "spec", "fixed"):
         for hold in (True, False):
-            add(f"M1-{mode}-hold{int(hold)}", "Receive", dict(rv, Mode=S(mode), Hold=B(hold)),
+            add(f"M1-{mode}-hold{int(hold)}", "ReceiveScn", dict(rv, Mode=S(mode), Hold=B(hold)),
                 invs=["TypeOK", "LoopNeverBlocks", "NoDeliveryPastRevocation", "InOrder",
                       "HoldBounded", "NoCheckStarvation", "NoWaitWithoutFailure"])
     # ------------------------------------------------- M2 LinkPath.tla (P-PATH)
     for mode in ("asbuilt", "spec", "fixed"):
-        add(f"M2-{mode}", "LinkPath", dict(Mode=S(mode), RaceAfter=4, NoPath=20, Setups="{2, 3, 4}", H=26),
+        add(f"M2-{mode}", "LinkPathScn", dict(Mode=S(mode), RaceAfter=4, NoPath=20, Setups="{2, 3, 4}", H=26),
             invs=["TypeOK", "AtMostOneLeg", "OneLegAtEnd", "NoWastedLink", "StuckIsRaced",
                   "StuckAlwaysRaced"])
         # a slow but standing path (1.5 s, a phone's uplink at its worst)
-        add(f"M2slow-{mode}", "LinkPath", dict(Mode=S(mode), RaceAfter=4, NoPath=20, Setups="{2, 6}", H=26),
+        add(f"M2slow-{mode}", "LinkPathScn", dict(Mode=S(mode), RaceAfter=4, NoPath=20, Setups="{2, 6}", H=26),
             invs=["TypeOK", "AtMostOneLeg", "NoWastedLink"])
     # ------------------------------------------------- M3 Tree.tla (P-TREE)
     for mode in ("asbuilt", "spec"):
-        add(f"M3-{mode}", "Tree", dict(Mode=S(mode), K=3, Latch=8, LiftT=12, Admit=4,
+        add(f"M3-{mode}", "TreeScn", dict(Mode=S(mode), K=3, Latch=8, LiftT=12, Admit=4,
             CapFrom=2, CapTo=40, H=82),
             invs=["TypeOK", "NoRelayUnderHeldCap", "NoThrash", "ReleaseBounded", "QueueBounded"])
     # ------------------------------------------------- M4/M5 Estimate.tla (P-EST)
     for mode in ("asbuilt", "spec", "exact"):
         for cut in ("slope", "onecopy", "report"):
-            add(f"M45-{mode}-{cut}", "Estimate", dict(Mode=S(mode), FirstCut=S(cut), Fan=35,
+            add(f"M45-{mode}-{cut}", "EstimateScn", dict(Mode=S(mode), FirstCut=S(cut), Fan=35,
                 Cap=3, OneCopy=5, SchedMax=3, OQB=60, H=16),
                 invs=["TypeOK", "DetectWithin1s", "UnderCapWithin2s", "UnderCapInTwoCuts",
                       "NoFalseBacklog", "OnsetQueueBounded"])
             # calm uplink (no cap binds): only the scheduler's queue swings;
             # does the reading stay under 400 ms (the "now" approximation)?
-            add(f"M45c-{mode}-{cut}", "Estimate", dict(Mode=S(mode), FirstCut=S(cut), Fan=1,
+            add(f"M45c-{mode}-{cut}", "EstimateScn", dict(Mode=S(mode), FirstCut=S(cut), Fan=1,
                 Cap=3, OneCopy=5, SchedMax=3, OQB=60, H=10),
                 invs=["TypeOK", "NoFalseBacklog"])
             # the onset flood's peak, per first-cut rule (the smallest OQB that passes)
             if mode == "exact":
                 for oqb in (55, 60, 65, 70, 75, 80, 85):
-                    add(f"M45q-{cut}-oqb{oqb}", "Estimate", dict(Mode=S(mode), FirstCut=S(cut),
+                    add(f"M45q-{cut}-oqb{oqb}", "EstimateScn", dict(Mode=S(mode), FirstCut=S(cut),
                         Fan=35, Cap=3, OneCopy=5, SchedMax=3, OQB=oqb, H=16),
                         invs=["TypeOK", "OnsetQueueBounded"])
     # ------------------------------------------------- M6 Feedback.tla (P-FEED)
     fb = dict(Cap=25, Demand="{10, 40}", RMin=6, RMax=40, OverPct=55, H=18)
     for qb in (20, 30, 40):
-        add(f"M6-none-qb{qb}", "Feedback", dict(fb, Apply=S("none"), Units=S("same"), Liar=B(False), QB=qb),
+        add(f"M6-none-qb{qb}", "FeedbackScn", dict(fb, Apply=S("none"), Units=S("same"), Liar=B(False), QB=qb),
             invs=["TypeOK", "QueueWithin"])
-    add("M6-none-same-liar0", "Feedback", dict(fb, Apply=S("none"), Units=S("same"), Liar=B(False), QB=40),
+    add("M6-none-same-liar0", "FeedbackScn", dict(fb, Apply=S("none"), Units=S("same"), Liar=B(False), QB=40),
         invs=["TypeOK", "NoSpuriousCut", "NoAppLimitedCollapse"])
     for apply_ in ("continuous", "cut", "gcc"):
         for units in ("same", "frame"):
@@ -212,12 +212,12 @@ def register(add, B, S):
             invs=["TypeOK", "LabelNamesFamily"])
     # ------------------------------------------------- M5 Pacer.tla (P-PACE)
     for mode in ("asbuilt", "spec"):
-        add(f"M5-{mode}", "Pacer", dict(Mode=S(mode), RSet="{2, 4, 8}", USet="{0, 2, 6}",
+        add(f"M5-{mode}", "PacerScn", dict(Mode=S(mode), RSet="{2, 4, 8}", USet="{0, 2, 6}",
             PQB=6, H=12),
             invs=["TypeOK", "PacerNotBottleneck", "RefusalsNotFed", "ControlFirst", "ChargedOnce"])
     # ------------------------------------------------- M8 Liveness.tla (P-LIVE)
     for mode in ("asbuilt", "spec"):
-        add(f"M8-{mode}", "Liveness", dict(Mode=S(mode), Forge=B(True), MaxSeq=3, Epochs=2, H=10),
+        add(f"M8-{mode}", "LivenessScn", dict(Mode=S(mode), Forge=B(True), MaxSeq=3, Epochs=2, H=10),
             invs=["TypeOK", "ForgedMeansBadSignature", "NoOvertakenForward"])
     # ------------------------------------------------- E1 EstimateRate.tla (P-EST, the rate)
     er = dict(MinR=4, CapU=16, Big=64, WantHi=30, WantLo=4, CapTo=64, PauseLen=16,
@@ -254,3 +254,62 @@ def register(add, B, S):
         add(f"E4-choose-{ch}", "Route", dict(Accept=S("spec"), Choose=S(ch), HoldCap=1, RateCap=2,
             MaxPkts=5, Periods=3),
             invs=["TypeOK", "GuardSticky", "NoReuseAcrossPeriods", "OneRelayPerOwner", "Hop2OutsideRooms"])
+    # ------------------------------------------------- S-EST Estimate.tla (Step + Env)
+    es = dict(MinR=4, CapU=16, Big=64, Want=29, CapTo=32, SwSet="{0}", ReportLag=2, OrderFree=B(False), H=76)
+    est_invs = ["TypeOK", "FirstCutFromUse", "NoOpCutNoStamp", "NoFallWhileClear", "NotPinned",
+                "LiftsAfterCap", "NoLiftUnderCap", "AgeBound", "NoFalseBacklog", "DetectWithin1s"]
+    est_reach = ["ReachFirstCut", "ReachOverInForce", "ReachClearInForce", "ReachDenial", "ReachLift",
+                 "ReachSettled", "ReachSchedWait", "ReachCut"]
+    for v in ("shipped4531", "pick35b", "spec"):
+        for liar in ("none", "deny", "silent"):
+            add(f"SE-{v}-{liar}", "Estimate", dict(es, Variant=S(v), Liar=S(liar)),
+                invs=est_invs + est_reach)
+        # the scheduler's wait swings (0 or 500 ms) on a calm uplink: the reading's clock
+        add(f"SEsw-{v}", "Estimate", dict(es, Variant=S(v), Liar=S("none"), SwSet="{0, 500}", CapTo=3, H=24),
+            invs=["TypeOK", "NoFalseBacklog", "ReachSchedWait"])
+        # the FIFO order of control and media free, over the onset and the settle (6 s)
+        add(f"SEord-{v}", "Estimate", dict(es, Variant=S(v), Liar=S("deny"), OrderFree=B(True), H=24),
+            invs=["TypeOK", "FirstCutFromUse", "NoOpCutNoStamp", "NoFallWhileClear", "NotPinned",
+                  "DetectWithin1s", "ReachFirstCut", "ReachCut", "ReachDenial"])
+    for v in ("shipped4531", "spec"):
+        add(f"SEtrace-{v}", "Estimate", dict(es, Variant=S(v), Liar=S("none")), invs=["TypeOK", "EndTrace"])
+    # ------------------------------------------------- S-PACE Pacer.tla (Step + Env)
+    pc = dict(R=64, BulkSizes="{40, 320}", CtlSizes="{0, 80, 400}", EngageAt=1, LiftAt=5,
+              ReengageAt=7, H=9)
+    for v, frag in (("shipped4531", 320), ("spec", 40)):
+        add(f"SP-{v}", "Pacer", dict(pc, Variant=S(v), FragMax=frag),
+            invs=["TypeOK", "AudioNotStarvedByLower", "VideoNotStarvedByBulk", "FreshBudgetClean",
+                  "PacerNotBottleneck", "ChargedOnce", "NoLateTransmit", "WithinRate",
+                  "ReachAudioContention", "ReachReengage", "ReachBudgetBinds", "ReachForwarded"])
+    # ------------------------------------------------- S-RECV Receive.tla (Step + Env)
+    rc = dict(RefreshAfter=4, ServeMax=12, CheckRetry=20, RetryAfterFail=4, HoldMax=256, ReadMax=6,
+              PushDelay=1, H=26)
+    for v in ("shipped4531", "draft", "spec"):
+        for hold in (True, False):
+            add(f"SR-{v}-hold{int(hold)}", "Receive", dict(rc, Variant=S(v), Hold=B(hold)),
+                invs=["TypeOK", "LoopNeverBlocks", "NoDeliveryPastRevocation", "RevocationStopsInFlight",
+                      "InOrder", "HoldBounded", "NoWaitWithoutFailure", "NoCheckStarvation",
+                      "ReachMiss", "ReachRevoked", "ReachPush", "ReachReplay", "ReachHeld", "ReachLost"])
+    # ------------------------------------------------- S-TREE Tree.tla (Step + Env)
+    for v in ("shipped4531", "spec"):
+        add(f"ST-{v}", "Tree", dict(Variant=S(v), K=3, Latch=8, Admit=4, CapFrom=2, CapTo=40,
+            LiftAfter=16, H=84),
+            invs=["TypeOK", "NoRelayUnderHeldCap", "NoThrash", "RevocationStopsForwarding",
+                  "HonestParentKept", "DeadParentLeft", "ReleaseBounded",
+                  "ReachVerdict", "ReachShed", "ReachRevokedChild", "ReachFalseDenial", "ReachFail",
+                  "ReachRelease"])
+    # ------------------------------------------------- S-PATH LinkPath.tla (Step + Env)
+    for v in ("shipped4531", "draft", "spec"):
+        for name, setups in (("", "{2, 3, 4}"), ("slow", "{2, 6}")):
+            add(f"SL{name}-{v}", "LinkPath", dict(Variant=S(v), RaceAfter=4, NoPath=20, Setups=setups, H=26),
+                invs=["TypeOK", "AtMostOneLeg", "NoWastedLink", "StuckAlwaysRaced", "OneLegAtEnd",
+                      "ReachTwoDials", "ReachStuck", "ReachLeg"])
+    # ------------------------------------------------- S-FEED Feedback.tla (child side, Step + Env)
+    for v in ("frame", "spec"):
+        add(f"SF-{v}", "Feedback", dict(Variant=S(v), Overhead=45, H=6),
+            invs=["TypeOK", "NoPhantomLoss", "ReachReport", "ReachLoss"])
+    # ------------------------------------------------- S-LIVE Liveness.tla (Step + Env)
+    for v in ("shipped4531", "seqonly", "spec"):
+        add(f"SV-{v}", "Liveness", dict(Variant=S(v), MaxSeq=3, Epochs=2, H=14),
+            invs=["TypeOK", "ForgedMeansBadSignature", "NoOvertakenForward", "ExcuseNotWithheld",
+                  "ReachBehind", "ReachSilent", "ReachRoll"])
