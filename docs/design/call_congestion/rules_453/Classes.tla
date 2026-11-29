@@ -60,5 +60,15 @@ Label(m) == IF LabelRule = "fixed" /\ \E i \in 1..Len(m) : m[i] = "firstfam" THE
             ELSE LabelAs(m, 1)
 \* the label names the FIRST family whenever the message carries one
 LabelNamesFamily == (\E i \in 1..Len(msg) : msg[i] = "firstfam") => Label(msg) = "family"
-TypeOK == OrdersAgree /\ Pairs
+TypeOK == msg \in UNION { [1..n -> Kinds] : n \in 1..3 }
+\* ---- in the shape of FSD 8.3: the classifier is a pure function of one
+\* event, Step(s, UnitOffered(dims)) = [s, <<Classed(class, label)>>]; it has
+\* no state, so Step is ClassAsSpecified / Label applied to the event, and Env
+\* is the choice of msg above (every message of up to three rows).
+StepSpec(s, e)  == [s |-> s, out |-> <<[k |-> "Classed", label |-> Label(e.msg)]>>]
+\* reach pairs (expected to be VIOLATED): a dimension both lists match (so the
+\* order matters), and a message whose first row is not FIRST but carries one
+ReachBothLists == ~(\E d \in Dims : Matches(FirstP, d) /= {} /\ Matches(BulkP, d) /= {})
+ReachQuirk     == ~(Len(msg) >= 2 /\ msg[1] \in {"unparsed", "unplaced"}
+                    /\ \E i \in 2..Len(msg) : msg[i] = "firstfam")
 =============================================================================

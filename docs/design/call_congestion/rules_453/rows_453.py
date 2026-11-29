@@ -242,16 +242,16 @@ def register(add, B, S):
                   "WithinRate", "BulkWaitBound"])
     # ------------------------------------------------- E3 Hold.tla (P-HOLD)
     for mode in ("onionExit", "saf", "lxmfServe", "spec"):
-        add(f"E3-{mode}", "Hold", dict(Mode=S(mode), Cap=2, MaxDep=4, DrainBy=3),
+        add(f"E3-{mode}", "HoldScn", dict(Mode=S(mode), Cap=2, MaxDep=4, DrainBy=3),
             invs=["TypeOK", "NeverTrims", "RefusedByName", "NoLiveHeld", "GrantGated",
                   "DeliveredMeansFetched", "DrainOnWake", "InOrderDrain"])
     # ------------------------------------------------- E4 Route.tla (P-ROUTE)
     for acc in ("asbuilt", "spec"):
-        add(f"E4-accept-{acc}", "Route", dict(Accept=S(acc), Choose=S("walk"), HoldCap=1, RateCap=2,
+        add(f"E4-accept-{acc}", "RouteScn", dict(Accept=S(acc), Choose=S("walk"), HoldCap=1, RateCap=2,
             MaxPkts=6, Periods=1),
             invs=["TypeOK", "ResendAfterHold", "ReplayRefused", "ShapedOnly", "RatesBeforeDecap"])
     for ch in ("deal", "cache", "walk"):
-        add(f"E4-choose-{ch}", "Route", dict(Accept=S("spec"), Choose=S(ch), HoldCap=1, RateCap=2,
+        add(f"E4-choose-{ch}", "RouteScn", dict(Accept=S("spec"), Choose=S(ch), HoldCap=1, RateCap=2,
             MaxPkts=5, Periods=3),
             invs=["TypeOK", "GuardSticky", "NoReuseAcrossPeriods", "OneRelayPerOwner", "Hop2OutsideRooms"])
     # ------------------------------------------------- S-EST Estimate.tla (Step + Env)
@@ -313,3 +313,30 @@ def register(add, B, S):
         add(f"SV-{v}", "Liveness", dict(Variant=S(v), MaxSeq=3, Epochs=2, H=14),
             invs=["TypeOK", "ForgedMeansBadSignature", "NoOvertakenForward", "ExcuseNotWithheld",
                   "ReachBehind", "ReachSilent", "ReachRoll"])
+    # ------------------------------------------------- S-ENV Envelope.tla (Step + Env)
+    for v in ("shipped4531", "cutthrough", "spec"):
+        add(f"SN-{v}", "Envelope", dict(Variant=S(v), Hdr=56, Sig=72, Mtu=402, Lens="{60, 1200}",
+            Paths='{"own", "forwarded"}', MaxUnits=2),
+            invs=["TypeOK", "ChargedIsWire", "NoUnverifiedForward", "GenuineNotDropped",
+                  "ReachForwardedPath", "ReachFragmented", "ReachForge", "ReachForward"])
+    # ------------------------------------------------- S-HOLD Hold.tla (Step + Env)
+    for v in ("onionexit", "saf", "lxmf", "spec"):
+        add(f"SH-{v}", "Hold", dict(Variant=S(v), Cap=2, MaxDep=4, DrainBy=3),
+            invs=["TypeOK", "NeverTrims", "NoLiveHeld", "GrantGated", "RevocationStopsDeposits",
+                  "DeliveredMeansFetched", "DrainOnWake", "InOrderDrain",
+                  "ReachFull", "ReachLiveOffered", "ReachStranger", "ReachRevoked", "ReachWake"])
+    # ------------------------------------------------- S-ROUTE Route.tla (Step + Env)
+    for acc in ("shipped", "spec"):
+        add(f"SO-accept-{acc}", "Route", dict(Accept=S(acc), Choose=S("walk"), HoldCap=1, RateCap=2,
+            MaxPkts=6, Periods=1),
+            invs=["TypeOK", "ResendAfterHold", "ReplayRefused", "RatesBeforeDecap",
+                  "ReachResend", "ReachReplay", "ReachFlood"])
+    for ch in ("deal", "cache", "walk"):
+        add(f"SO-choose-{ch}", "Route", dict(Accept=S("spec"), Choose=S(ch), HoldCap=1, RateCap=2,
+            MaxPkts=5, Periods=3),
+            invs=["TypeOK", "GuardSticky", "NoReuseAcrossPeriods", "Hop2OutsideRooms",
+                  "ReachGuardStanding", "ReachRoll", "ReachRouted"])
+    # ------------------------------------------------- S-CLASS Classes.tla (pure function + reach pairs)
+    for rule in ("asspecified", "fixed"):
+        add(f"SC-{rule}", "Classes", dict(LabelRule=S(rule)),
+            invs=["TypeOK", "OrdersAgree", "Pairs", "LabelNamesFamily", "ReachBothLists", "ReachQuirk"])

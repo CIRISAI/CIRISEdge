@@ -1,160 +1,172 @@
 --------------------------------- MODULE Route ---------------------------------
-(* P-ROUTE (Level 0): a multi-hop one-way route. Two parts, one module:
+(* P-ROUTE in the shape of FSD section 8.3: two cores (the relay's accept
+   order, the sender's route choice), each a Step per variant; Env with one
+   action per kind of event; properties each paired with a reachability
+   check (Reach*: expected to be VIOLATED).
 
-   (A) THE RELAY'S ACCEPT ORDER, one relay, packets from one link.
-       Spec order (FSD/TRANSPORT_PRIMITIVES.md section 7, 597b89ac):
-         shaped-link check -> receiver rates -> decapsulate -> period ->
-         replay CHECK -> hold -> replay COMMIT (only once accepted)
-       As built (src/onion/relay.rs accept, 260-310): shaped -> decapsulate
-         (peel, X-Wing) -> period -> replay INSERT (:281) -> hold (:297);
-         nothing onion-specific limits the rate before the peel.
-       Packets: fresh ones, an exact resend of one refused at the hold (the
-       same bytes, the same replay tag), a true replay of one accepted, a
-       stale period, and frames on an unshaped link. The hold frees a slot
-       nondeterministically (a forwarded packet's delay ends).
+   Relay core.   Events: PacketArrived(now, tag, shaped, period, kind), HoldFreed(now),
+                         Tick(now) (the receiver's rate window rolls)
+                 Commands: Accept(tag) / Refuse(tag, name); Peel(tag) marks the
+                 expensive decapsulation
+     StepShipped  src/onion/relay.rs accept: shaped -> peel -> period ->
+                  replay INSERT (:281) -> hold (:297); no rate check
+     StepSpec     shaped -> receiver rate -> peel -> period -> replay CHECK
+                  -> hold -> replay COMMIT on accept
+   Sender core.  Events: PeriodRolled(now, p), StandingChanged(now, relay, stands, version),
+                         SendWanted(now)
+                 Commands: Route(g, h2, h3)
+     StepDeal     the superseded layer deal, reduced to what differs: a fresh
+                  hop 1 each period; hop 2 not kept out of the rooms
+     StepCache    the walk, the route reused until it fails
+     StepWalk     the rulings on CIRISConstitution#202: sticky guard from the
+                  sender's consented contacts; hop 2 outside the rooms served;
+                  one relay per owner; re-chosen each period              *)
+EXTENDS Integers, FiniteSets, Sequences
 
-   (B) THE SENDER'S ROUTE CHOICE (the rulings on CIRISConstitution#202,
-       FSD/ONION_ROOMS_MODEL.md 1143-1153): a walk over standing shaped
-       links. Hop 1 is a sticky guard from the sender's own consented relay
-       contacts; hop 2 is outside every room the sender serves; one relay
-       per owner; a route decision is not reused across periods.
-       Variants: "walk" (the ruling) | "deal" (the superseded layer deal,
-       reduced to what differs here: a fresh hop 1 each period, and hop 2
-       not kept out of the sender's rooms, a rule the ruling added) |
-       "cache" (the walk, but the route is reused until it fails).
+CONSTANTS Accept, Choose, HoldCap, RateCap, MaxPkts, Periods
 
-   The flow's needs enter only as a parameter of (A): a unit that may wait
-   (deadline "none") may sit in the hold; that is all the relay reads.      *)
-EXTENDS Naturals, FiniteSets
+\* ---------------------------------------------------------------- relay core
+RelayInit == [seen |-> {}, held |-> 0, admitted |-> 0]
+RelayWith(s, e, v) ==
+  CASE e.k = "Tick"      -> [s |-> [s EXCEPT !.admitted = 0], out |-> <<>>]
+    [] e.k = "HoldFreed" -> [s |-> [s EXCEPT !.held = IF s.held > 0 THEN s.held - 1 ELSE 0], out |-> <<>>]
+    [] e.k = "PacketArrived" ->
+       LET rateOK == v = "shipped" \/ s.admitted < RateCap
+           peel   == e.shaped /\ rateOK
+           pOK    == peel /\ e.period
+           isRep  == e.tag \in s.seen
+           early  == v = "shipped" /\ pOK /\ ~isRep             \* :281, before the hold
+           holdOK == pOK /\ ~isRep /\ s.held < HoldCap
+           why    == CASE ~e.shaped -> "unshaped_link" [] ~rateOK -> "rate"
+                        [] ~e.period -> "period_mismatch" [] isRep -> "replay" [] OTHER -> "hold_deferred"
+       IN [s |-> [s EXCEPT !.seen = IF holdOK \/ early THEN s.seen \cup {e.tag} ELSE s.seen,
+                           !.held = IF holdOK THEN s.held + 1 ELSE s.held,
+                           !.admitted = IF e.shaped THEN s.admitted + 1 ELSE s.admitted],
+           out |-> (IF peel THEN <<[k |-> "Peel", tag |-> e.tag]>> ELSE <<>>)
+                   \o <<IF holdOK THEN [k |-> "Accept", tag |-> e.tag]
+                        ELSE [k |-> "Refuse", tag |-> e.tag, name |-> why]>>]
+    [] OTHER -> [s |-> s, out |-> <<>>]
 
-CONSTANTS Accept,     \* "asbuilt" | "spec"
-          Choose,     \* "walk" | "deal" | "cache"
-          HoldCap, RateCap, MaxPkts, Periods
-
-VARIABLES \* (A) the relay
-          step, seen, held, inLink, decaps, admittedNow, resendRefused, replayAccepted,
-          unshapedAccepted, overRateDecap, refusedAtHold,
-          \* (B) the sender
-          period, guard, route, routePeriod, guardChanges, reusedAcross, sameOwner, hop2InRoom,
-          standing
-
-vars == <<step, seen, held, inLink, decaps, admittedNow, resendRefused, replayAccepted,
-          unshapedAccepted, overRateDecap, refusedAtHold,
-          period, guard, route, routePeriod, guardChanges, reusedAcross, sameOwner, hop2InRoom,
-          standing>>
-
-\* ---- (B) the relay population: name -> owner; room membership; contacts
+\* ---------------------------------------------------------------- sender core
 Relays   == {"g1", "g2", "r1", "r2", "r3"}
-Owner(x) == CASE x = "g1" -> "o1" [] x = "g2" -> "o2" [] x = "r1" -> "o3"
-              [] x = "r2" -> "o3" [] OTHER -> "o4"          \* r1 and r2 share an owner
-Contacts == {"g1", "g2"}                                    \* the sender's consented relay contacts
-InRoom   == {"r3"}                                          \* r3 sits in a room the sender serves
-None == "none"
+Owner(x) == CASE x = "g1" -> "o1" [] x = "g2" -> "o2" [] x = "r1" -> "o3" [] x = "r2" -> "o3" [] OTHER -> "o4"
+Contacts == {"g1", "g2"}
+InRoom   == {"r3"}
+SendInit == [period |-> 1, guard |-> "none", route |-> <<>>, routePeriod |-> 0, standing |-> Relays, version |-> 0]
 
-Init == /\ step = 0 /\ seen = {} /\ held = 0 /\ inLink = 0 /\ decaps = 0 /\ admittedNow = 0
-        /\ resendRefused = FALSE /\ replayAccepted = FALSE /\ unshapedAccepted = FALSE
-        /\ overRateDecap = FALSE /\ refusedAtHold = {}
-        /\ period = 1 /\ guard = None /\ route = <<>> /\ routePeriod = 0 /\ guardChanges = 0
-        /\ reusedAcross = FALSE /\ sameOwner = FALSE /\ hop2InRoom = FALSE
-        /\ standing \in {Relays, Relays \ {"g1"}}           \* the first guard may be down
+SenderWith(s, e, v) ==
+  CASE e.k = "PeriodRolled" -> [s |-> [s EXCEPT !.period = e.p], out |-> <<>>]
+    [] e.k = "StandingChanged" ->
+         IF e.version < s.version THEN [s |-> s, out |-> <<>>]
+         ELSE [s |-> [s EXCEPT !.standing = IF e.stands THEN s.standing \cup {e.relay} ELSE s.standing \ {e.relay},
+                               !.version = e.version], out |-> <<>>]
+    [] e.k = "SendWanted" ->
+         LET reuse == s.route /= <<>> /\ (v = "cache" \/ s.routePeriod = s.period)
+                      /\ \A x \in {s.route[1], s.route[2], s.route[3]} : x \in s.standing
+             gOK   == s.guard \in s.standing
+             gs    == IF v = "deal" /\ s.routePeriod /= s.period THEN {x \in Contacts : x \in s.standing}
+                      ELSE IF gOK THEN {s.guard} ELSE {x \in Contacts : x \in s.standing}
+             h2s   == IF v = "deal" THEN s.standing ELSE s.standing \ InRoom
+             \* deterministic choice (the core is a function): the least eligible
+             ch    == {<<g, h2, h3>> \in gs \X h2s \X s.standing :
+                         Cardinality({g, h2, h3}) = 3 /\ Cardinality({Owner(g), Owner(h2), Owner(h3)}) = 3}
+             pick  == IF ch = {} THEN <<>>
+                      ELSE CHOOSE c \in ch : \A d \in ch : c[1] <= d[1] /\ (c[1] = d[1] => c[2] <= d[2])
+         IN IF reuse THEN [s |-> s, out |-> <<[k |-> "Route", r |-> s.route, fresh |-> FALSE]>>]
+            ELSE IF pick = <<>> THEN [s |-> s, out |-> <<>>]
+            ELSE [s |-> [s EXCEPT !.route = pick, !.routePeriod = s.period, !.guard = pick[1]],
+                  out |-> <<[k |-> "Route", r |-> pick, fresh |-> TRUE]>>]
+    [] OTHER -> [s |-> s, out |-> <<>>]
 
-\* ------------------------------------------------------------ (A) the relay
-\* one packet: tag = its replay tag (a fresh id, or one seen before)
-Arrive ==
-  /\ step < MaxPkts
+RelayStep(s, e)  == RelayWith(s, e, Accept)
+SenderStep(s, e) == SenderWith(s, e, Choose)
+
+\* ================================================================ the world
+VARIABLES relay, sender, n, refusedAtHold, obs
+vars == <<relay, sender, n, refusedAtHold, obs>>
+
+Obs0 == [resendRefused |-> FALSE, resendSeen |-> FALSE, replayAccepted |-> FALSE, replaySeen |-> FALSE,
+         overRatePeel |-> FALSE, floodSeen |-> FALSE, unshapedAccepted |-> FALSE,
+         guardChanged |-> FALSE, guardStanding |-> FALSE, reusedAcross |-> FALSE, rolledSeen |-> FALSE,
+         hop2InRoom |-> FALSE, routed |-> FALSE]
+
+Init == /\ relay = RelayInit /\ sender = SendInit /\ n = 0 /\ refusedAtHold = {} /\ obs = Obs0
+
+Has(out, kind) == \E i \in 1..Len(out) : out[i].k = kind
+
+\* (A) one action per kind of relay event
+EnvPacket ==
+  /\ n < MaxPkts
   /\ \E kind \in {"fresh", "resend", "replay", "stale", "unshaped"} :
-     LET fresh  == step + 1
-         tag    == CASE kind = "resend" /\ refusedAtHold /= {} -> CHOOSE x \in refusedAtHold : TRUE
-                     [] kind = "replay" /\ seen /= {}         -> CHOOSE x \in seen : TRUE
-                     [] OTHER                                  -> fresh
-         shaped == kind /= "unshaped"
-         rateOK == admittedNow < RateCap                       \* the receiver's rate for this link
-         rates  == Accept = "spec"
-         \* the stages in order; each later stage runs only if all before passed
-         s1     == shaped
-         s2     == s1 /\ (~rates \/ rateOK)
-         dec    == s2                                         \* the peel runs
-         s3     == dec /\ kind /= "stale"
-         isRep  == tag \in seen
-         commitEarly == Accept = "asbuilt" /\ s3 /\ ~isRep     \* :281 inserts before the hold
-         s4     == s3 /\ ~isRep
-         s5     == s4 /\ held < HoldCap
-     IN /\ decaps' = decaps + (IF dec THEN 1 ELSE 0)
-        /\ admittedNow' = admittedNow + (IF s1 THEN 1 ELSE 0)
-        /\ overRateDecap' = (overRateDecap \/ (dec /\ ~rateOK))
-        /\ seen' = IF s5 \/ commitEarly THEN seen \cup {tag} ELSE seen
-        /\ held' = IF s5 THEN held + 1 ELSE held
-        /\ refusedAtHold' = IF s4 /\ ~s5 THEN refusedAtHold \cup {tag}
-                            ELSE IF s5 THEN refusedAtHold \ {tag} ELSE refusedAtHold
-        \* a resend of a packet refused at the hold, refused as a replay
-        /\ resendRefused' = (resendRefused \/ (kind = "resend" /\ tag \in refusedAtHold
-                                                /\ s3 /\ isRep /\ held < HoldCap))
-        /\ replayAccepted' = (replayAccepted \/ (kind = "replay" /\ tag \in seen /\ s5))
-        /\ unshapedAccepted' = (unshapedAccepted \/ (~shaped /\ s5))
-        /\ step' = step + 1
-        /\ UNCHANGED <<inLink, period, guard, route, routePeriod, guardChanges, reusedAcross,
-                       sameOwner, hop2InRoom, standing>>
+     LET tag == CASE kind = "resend" /\ refusedAtHold /= {} -> CHOOSE x \in refusedAtHold : TRUE
+                  [] kind = "replay" /\ relay.seen /= {}  -> CHOOSE x \in relay.seen : TRUE
+                  [] OTHER                                 -> n + 1
+         e   == [k |-> "PacketArrived", now |-> n, tag |-> tag, shaped |-> kind /= "unshaped",
+                 period |-> kind /= "stale", kind |-> kind]
+         r   == RelayStep(relay, e)
+         acc == Has(r.out, "Accept")
+         ref == IF r.out[Len(r.out)].k = "Refuse" THEN r.out[Len(r.out)].name ELSE "none"
+     IN /\ relay' = r.s
+        /\ refusedAtHold' = IF ref = "hold_deferred" THEN refusedAtHold \cup {tag}
+                            ELSE IF acc THEN refusedAtHold \ {tag} ELSE refusedAtHold
+        /\ obs' = [obs EXCEPT
+             !.resendSeen = obs.resendSeen \/ (kind = "resend" /\ tag \in refusedAtHold),
+             !.resendRefused = obs.resendRefused \/ (kind = "resend" /\ tag \in refusedAtHold /\ ref = "replay"
+                                                    /\ relay.held < HoldCap),
+             !.replaySeen = obs.replaySeen \/ (kind = "replay" /\ tag \in relay.seen),
+             !.replayAccepted = obs.replayAccepted \/ (kind = "replay" /\ tag \in relay.seen /\ acc),
+             !.floodSeen = obs.floodSeen \/ relay.admitted >= RateCap,
+             !.overRatePeel = obs.overRatePeel \/ (Has(r.out, "Peel") /\ relay.admitted >= RateCap),
+             !.unshapedAccepted = obs.unshapedAccepted \/ (kind = "unshaped" /\ acc)]
+  /\ n' = n + 1
+  /\ UNCHANGED sender
+EnvHoldFreed == /\ relay.held > 0
+                /\ relay' = RelayStep(relay, [k |-> "HoldFreed", now |-> n]).s
+                /\ UNCHANGED <<sender, n, refusedAtHold, obs>>
+EnvRateTick == /\ relay.admitted > 0
+               /\ relay' = RelayStep(relay, [k |-> "Tick", now |-> n]).s
+               /\ UNCHANGED <<sender, n, refusedAtHold, obs>>
 
-\* a held packet's delay ends (a slot frees); the rate window rolls
-Free == /\ held > 0 /\ held' = held - 1
-        /\ UNCHANGED <<step, seen, inLink, decaps, admittedNow, resendRefused, replayAccepted,
-                       unshapedAccepted, overRateDecap, refusedAtHold,
-                       period, guard, route, routePeriod, guardChanges, reusedAcross,
-                       sameOwner, hop2InRoom, standing>>
-RollRate == /\ admittedNow > 0 /\ admittedNow' = 0
-            /\ UNCHANGED <<step, seen, held, inLink, decaps, resendRefused, replayAccepted,
-                           unshapedAccepted, overRateDecap, refusedAtHold,
-                           period, guard, route, routePeriod, guardChanges, reusedAcross,
-                           sameOwner, hop2InRoom, standing>>
+\* (B) one action per kind of sender event
+EnvRoll == /\ sender.period < Periods
+           /\ sender' = SenderStep(sender, [k |-> "PeriodRolled", now |-> n, p |-> sender.period + 1]).s
+           /\ obs' = [obs EXCEPT !.rolledSeen = TRUE]
+           /\ UNCHANGED <<relay, n, refusedAtHold>>
+EnvStanding == /\ sender.version < 2
+               /\ \E st \in BOOLEAN :
+                    sender' = SenderStep(sender, [k |-> "StandingChanged", now |-> n, relay |-> "g1",
+                                                  stands |-> st, version |-> sender.version + 1]).s
+               /\ UNCHANGED <<relay, n, refusedAtHold, obs>>
+EnvSend == /\ n < MaxPkts
+           /\ LET r == SenderStep(sender, [k |-> "SendWanted", now |-> n]) IN
+              /\ sender' = r.s
+              /\ obs' = IF r.out = <<>> THEN obs ELSE
+                        LET rt == r.out[1].r IN
+                        [obs EXCEPT
+                          !.routed = TRUE,
+                          !.guardStanding = obs.guardStanding \/ (sender.guard /= "none" /\ sender.guard \in sender.standing
+                                                                 /\ sender.routePeriod /= sender.period),
+                          !.guardChanged = obs.guardChanged \/ (sender.guard /= "none" /\ sender.guard \in sender.standing
+                                                               /\ rt[1] /= sender.guard),
+                          !.reusedAcross = obs.reusedAcross \/ (~r.out[1].fresh /\ sender.routePeriod /= sender.period),
+                          !.hop2InRoom = obs.hop2InRoom \/ rt[2] \in InRoom]
+           /\ n' = n + 1
+           /\ UNCHANGED <<relay, refusedAtHold>>
 
-\* ------------------------------------------------------------ (B) the sender
-Eligible2 == {x \in Relays : x \in standing /\ x \notin InRoom}
-Send ==
-  /\ step < MaxPkts
-  /\ LET reuse   == route /= <<>> /\ (Choose = "cache" \/ routePeriod = period)
-         gOK     == guard /= None /\ guard \in standing
-         newG    == IF Choose = "deal" /\ routePeriod /= period THEN {x \in Contacts : x \in standing}
-                    ELSE IF gOK THEN {guard} ELSE {x \in Contacts : x \in standing}
-     IN IF reuse THEN
-          /\ reusedAcross' = (reusedAcross \/ routePeriod /= period)
-          /\ UNCHANGED <<guard, route, routePeriod, guardChanges, sameOwner, hop2InRoom>>
-        ELSE \E g \in newG, h2 \in (IF Choose = "deal" THEN standing ELSE Eligible2), h3 \in Relays :
-          /\ h3 \in standing /\ h2 /= g /\ h3 /= g /\ h3 /= h2
-          \* one relay per owner (all variants)
-          /\ Cardinality({Owner(g), Owner(h2), Owner(h3)}) = 3
-          /\ route' = <<g, h2, h3>> /\ routePeriod' = period
-          /\ guard' = g
-          /\ guardChanges' = guardChanges + (IF guard /= None /\ g /= guard /\ guard \in standing THEN 1 ELSE 0)
-          /\ sameOwner' = (sameOwner \/ Cardinality({Owner(g), Owner(h2), Owner(h3)}) < 3)
-          /\ hop2InRoom' = (hop2InRoom \/ h2 \in InRoom)
-          /\ UNCHANGED reusedAcross
-  /\ step' = step + 1
-  /\ UNCHANGED <<seen, held, inLink, decaps, admittedNow, resendRefused, replayAccepted,
-                 unshapedAccepted, overRateDecap, refusedAtHold, period, standing>>
-
-Roll == /\ period < Periods /\ period' = period + 1
-        /\ \E st \in {Relays, Relays \ {"g1"}} : standing' = st     \* a relay may go down
-        /\ UNCHANGED <<step, seen, held, inLink, decaps, admittedNow, resendRefused, replayAccepted,
-                       unshapedAccepted, overRateDecap, refusedAtHold,
-                       guard, route, routePeriod, guardChanges, reusedAcross, sameOwner, hop2InRoom>>
-
-Next == Arrive \/ Free \/ RollRate \/ Send \/ Roll
+Next == EnvPacket \/ EnvHoldFreed \/ EnvRateTick \/ EnvRoll \/ EnvStanding \/ EnvSend
 Spec == Init /\ [][Next]_vars
 
-TypeOK == held <= HoldCap
-\* (A) a packet refused at the hold can be resent and is not refused as a replay
-ResendAfterHold == ~resendRefused
-\* (A) a true replay is never accepted
-ReplayRefused == ~replayAccepted
-\* (A) nothing is accepted on an unshaped link
-ShapedOnly == ~unshapedAccepted
-\* (A) the receiver's rates run before the peel: no decapsulation past the rate
-RatesBeforeDecap == ~overRateDecap
-\* (B) the guard changes only when it is no longer standing
-GuardSticky == guardChanges = 0
-\* (B) a route decision is not reused across periods
-NoReuseAcrossPeriods == ~reusedAcross
-\* (B) one relay per owner; hop 2 outside every room the sender serves
-OneRelayPerOwner == ~sameOwner
-Hop2OutsideRooms == ~hop2InRoom
+TypeOK == relay.held <= HoldCap
+ResendAfterHold   == ~obs.resendRefused
+ReachResend       == ~obs.resendSeen
+ReplayRefused     == ~obs.replayAccepted
+ReachReplay       == ~obs.replaySeen
+RatesBeforeDecap  == ~obs.overRatePeel
+ReachFlood        == ~obs.floodSeen
+GuardSticky       == ~obs.guardChanged
+ReachGuardStanding == ~obs.guardStanding
+NoReuseAcrossPeriods == ~obs.reusedAcross
+ReachRoll         == ~obs.rolledSeen
+Hop2OutsideRooms  == ~obs.hop2InRoom
+ReachRouted       == ~obs.routed
 =============================================================================

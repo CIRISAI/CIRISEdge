@@ -1,110 +1,155 @@
 --------------------------------- MODULE Hold ---------------------------------
-(* P-HOLD (Level 0): a node N holds sealed units for one absent recipient O
-   (asleep) and hands them over when O wakes. FSD/TRANSPORT_PRIMITIVES.md
-   section 7 (design/calls-sota 597b89ac).
+(* P-HOLD in the shape of FSD section 8.3: Step per variant, Env with one
+   action per kind of event, properties each paired with a reachability
+   check (Reach*: expected to be VIOLATED).
 
-   The flow's needs are parameters of each deposit, never a media kind:
-     deadline: "none" (may wait for the wake) | "short" (live: a unit past
-               its deadline is worthless; it must never be held)
-   Depositors: "granted" (holds the owner's replication grant) | "stranger".
-   The sender of each unit keeps a status: pending, held, refused(reason),
-   delivered. "delivered" means O fetched it, nothing less.
+   A holder N keeps sealed units for one absent owner O. The flow's needs
+   are a parameter of each deposit (deadline "none" | "short").
+
+   Events in:   DepositArrived(now, id, depositor, deadline)
+                StandingChanged(now, depositor, stands, version)  (the owner's replication grant)
+                OwnerWoke(now)
+                FetchAcked(now, id)                             (O received it)
+   Commands:    Held(id), Refuse(id, name), Hand(id) (to O), Delivered(id) (to the sender)
 
    Variants:
-     "onionExit"  src/onion/runtime.rs:328 push_exit: at EXIT_QUEUE_BOUND the
-                  oldest is popped to admit the new one; no grant check, no
-                  deadline check (a stored publication waits for persist).
-     "saf"        src/transport/store_and_forward.rs + src/outbound.rs:592:
-                  per-destination cap, newest wins (evict oldest); the sender
-                  marks the row delivered on Queued; nothing drains on wake.
-     "lxmfServe"  src/transport/lxmf_serve.rs: refuses when full (by name),
-                  but the roster, the upload and the requester are keyed on
-                  different hashes, so a fetch finds nothing.
-     "spec"       refuse by name when full, never trim; refuse a short-
-                  deadline unit by name; deposit only with the owner's grant;
-                  fetch only by the owner; delivered only on fetch; drain on
-                  wake, oldest first.
+     StepOnionExit  src/onion/runtime.rs:328: at the bound the oldest is
+                    popped; no grant or deadline check; drains on wake
+     StepSaf        store_and_forward.rs + outbound.rs:592: newest wins;
+                    Delivered reported at the deposit; no drain on wake
+     StepLxmf       lxmf_serve.rs: refuses when full; the fetch is keyed on
+                    a different hash, so the wake finds nothing (grant and
+                    deadline checks ASSUMED absent, from the FSD audit)
+     StepSpec       refuse by name when full, never trim; refuse a short-
+                    deadline unit; deposits only under a standing grant (the
+                    kernel's versioned push); Hand on wake, oldest first;
+                    Delivered only on FetchAcked                          *)
+EXTENDS Integers, Sequences, FiniteSets
 
-   One step = one event. Bounds are small: Cap units held, MaxDep deposits. *)
-EXTENDS Naturals, Sequences, FiniteSets
+CONSTANTS Variant, Cap, MaxDep, DrainBy
 
-CONSTANTS Mode, Cap, MaxDep, DrainBy
+Init0 == [held |-> <<>>, granted |-> {"g"}, version |-> 0, awake |-> FALSE]
 
-VARIABLES held,      \* Seq of deposit ids, oldest first
-          dep,       \* id -> [who, deadline]
-          status,    \* id -> "pending" | "held" | "refused" | "delivered"
-          reason,    \* id -> the refusal's name ("" if none)
-          fetched,   \* Seq of ids O received, in order
-          awake, wokeAt, steps, nDep, trimmed, strangerHeld, liveHeld
+Without(q, id) == SelectSeq(q, LAMBDA x : x /= id)
 
-vars == <<held, dep, status, reason, fetched, awake, wokeAt, steps, nDep, trimmed, strangerHeld, liveHeld>>
-Ids == 1..MaxDep
-Never == 1000
+DepositWith(s, e, v) ==
+  LET full   == Len(s.held) >= Cap
+      evict  == full /\ v \in {"onionexit", "saf"}
+      noGrant == v = "spec" /\ e.depositor \notin s.granted
+      live   == v = "spec" /\ e.deadline = "short"
+      refuse == noGrant \/ live \/ (full /\ ~evict)
+      why    == IF noGrant THEN "no_grant" ELSE IF live THEN "deadline_flow_not_held" ELSE "hold_full"
+      base   == IF evict THEN Tail(s.held) ELSE s.held
+  IN IF refuse THEN [s |-> s, out |-> <<[k |-> "Refuse", id |-> e.id, name |-> why]>>]
+     ELSE [s |-> [s EXCEPT !.held = Append(base, e.id)],
+           out |-> <<[k |-> "Held", id |-> e.id]>>
+                   \o (IF v = "saf" THEN <<[k |-> "Delivered", id |-> e.id]>> ELSE <<>>)]
 
-Init == /\ held = <<>> /\ dep = [i \in Ids |-> [who |-> "none", deadline |-> "none"]]
-        /\ status = [i \in Ids |-> "pending"] /\ reason = [i \in Ids |-> ""]
-        /\ fetched = <<>> /\ awake = FALSE /\ wokeAt = Never /\ steps = 0 /\ nDep = 0
-        /\ trimmed = FALSE /\ strangerHeld = FALSE /\ liveHeld = FALSE
+StandingWith(s, e, v) ==
+  IF e.version < s.version THEN [s |-> s, out |-> <<>>]
+  ELSE [s |-> [s EXCEPT !.granted = IF e.stands THEN s.granted \cup {e.depositor}
+                                    ELSE s.granted \ {e.depositor},
+                        !.version = e.version], out |-> <<>>]
 
-Grants == Mode = "spec"                 \* only the spec checks the owner's grant
-Deposit ==
-  /\ nDep < MaxDep /\ ~awake
-  /\ \E who \in {"granted", "stranger"}, dl \in {"none", "short"} :
-     LET id     == nDep + 1
-         noGrant == Grants /\ who /= "granted"
-         live    == Mode = "spec" /\ dl = "short"
-         full    == Len(held) >= Cap
-         evict   == full /\ Mode \in {"onionExit", "saf"}
-         refuse  == noGrant \/ live \/ (full /\ ~evict)
-         why     == IF noGrant THEN "no_grant" ELSE IF live THEN "deadline_flow_not_held"
-                    ELSE IF full THEN "hold_full" ELSE ""
-         base    == IF evict THEN Tail(held) ELSE held
-     IN /\ dep' = [dep EXCEPT ![id] = [who |-> who, deadline |-> dl]]
-        /\ held' = IF refuse THEN held ELSE Append(base, id)
-        /\ status' = [status EXCEPT ![id] = IF refuse THEN "refused"
-                                           ELSE IF Mode = "saf" THEN "delivered" ELSE "held"]
-        /\ reason' = [reason EXCEPT ![id] = why]
-        /\ trimmed' = (trimmed \/ evict)
-        /\ strangerHeld' = (strangerHeld \/ (~refuse /\ who = "stranger"))
-        /\ liveHeld' = (liveHeld \/ (~refuse /\ dl = "short"))
-        /\ nDep' = id
-        /\ UNCHANGED <<fetched, awake, wokeAt>>
+WokeWith(s, e, v) ==
+  [s |-> [s EXCEPT !.awake = TRUE],
+   out |-> IF v \in {"onionexit", "spec"} /\ s.held /= <<>>
+           THEN <<[k |-> "Hand", id |-> Head(s.held)]>> ELSE <<>>]
 
-Wake == /\ ~awake /\ awake' = TRUE /\ wokeAt' = steps
-        /\ UNCHANGED <<held, dep, status, reason, fetched, nDep, trimmed, strangerHeld, liveHeld>>
+AckWith(s, e, v) ==
+  IF \E i \in 1..Len(s.held) : s.held[i] = e.id
+  THEN LET h2 == Without(s.held, e.id) IN
+       [s |-> [s EXCEPT !.held = h2],
+        out |-> <<[k |-> "Delivered", id |-> e.id]>>
+                \o (IF h2 /= <<>> THEN <<[k |-> "Hand", id |-> Head(h2)]>> ELSE <<>>)]
+  ELSE [s |-> s, out |-> <<>>]
 
-\* O fetches the oldest held unit (spec, onionExit: the exit door drains; the
-\* lxmfServe key mismatch finds nothing; saf has no drain)
-Fetch == /\ awake /\ held /= <<>> /\ Mode \in {"spec", "onionExit"}
-         /\ LET id == Head(held) IN
-            /\ held' = Tail(held) /\ fetched' = Append(fetched, id)
-            /\ status' = [status EXCEPT ![id] = "delivered"]
-         /\ UNCHANGED <<dep, reason, awake, wokeAt, nDep, trimmed, strangerHeld, liveHeld>>
+StepWith(s, e, v) ==
+  CASE e.k = "DepositArrived"  -> DepositWith(s, e, v)
+    [] e.k = "StandingChanged" -> StandingWith(s, e, v)
+    [] e.k = "OwnerWoke"       -> WokeWith(s, e, v)
+    [] e.k = "FetchAcked"      -> AckWith(s, e, v)
+    [] OTHER                   -> [s |-> s, out |-> <<>>]
+StepOnionExit(s, e) == StepWith(s, e, "onionexit")
+StepSaf(s, e)       == StepWith(s, e, "saf")
+StepLxmf(s, e)      == StepWith(s, e, "lxmf")
+StepSpec(s, e)      == StepWith(s, e, "spec")
+Step(s, e) == CASE Variant = "onionexit" -> StepOnionExit(s, e)
+                [] Variant = "saf"       -> StepSaf(s, e)
+                [] Variant = "lxmf"      -> StepLxmf(s, e)
+                [] OTHER                 -> StepSpec(s, e)
 
-Idle == UNCHANGED <<held, dep, status, reason, fetched, awake, wokeAt, nDep, trimmed, strangerHeld, liveHeld>>
+\* ================================================================ the world
+VARIABLES core, steps, nDep, dep, handed, fetched, delivered, wokeAt, revokedAt, obs
+vars == <<core, steps, nDep, dep, handed, fetched, delivered, wokeAt, revokedAt, obs>>
 
-Next == /\ steps < MaxDep + Cap + DrainBy + 2
-        \* awake with units held and a drain that runs: the drain takes the step
-        /\ IF awake /\ held /= <<>> /\ Mode \in {"spec", "onionExit"} THEN Fetch
-           ELSE (Deposit \/ Wake \/ Idle)
-        /\ steps' = steps + 1
+Obs0 == [trimmed |-> FALSE, liveHeld |-> FALSE, strangerHeld |-> FALSE, fullSeen |-> FALSE,
+         liveOffered |-> FALSE, strangerOffered |-> FALSE, revokedHeld |-> FALSE, revokedSeen |-> FALSE]
 
+Init == /\ core = Init0 /\ steps = 0 /\ nDep = 0 /\ dep = [i \in {} |-> [who |-> "g", dl |-> "none"]]
+        /\ handed = {} /\ fetched = <<>> /\ delivered = {} /\ wokeAt = -1 /\ revokedAt = -1 /\ obs = Obs0
+
+Ids(out, kind) == {out[i].id : i \in {j \in 1..Len(out) : out[j].k = kind}}
+
+Carry(r, e) ==
+  /\ core' = r.s
+  /\ handed' = handed \cup Ids(r.out, "Hand")
+  /\ delivered' = delivered \cup Ids(r.out, "Delivered")
+  /\ obs' = [obs EXCEPT
+       !.trimmed = obs.trimmed \/ (\E i \in 1..Len(core.held) : \A j \in 1..Len(r.s.held) : r.s.held[j] /= core.held[i])
+                                   /\ e.k = "DepositArrived",
+       !.fullSeen = obs.fullSeen \/ Len(core.held) >= Cap,
+       !.liveHeld = obs.liveHeld \/ (e.k = "DepositArrived" /\ e.deadline = "short" /\ Ids(r.out, "Held") /= {}),
+       !.liveOffered = obs.liveOffered \/ (e.k = "DepositArrived" /\ e.deadline = "short"),
+       !.strangerHeld = obs.strangerHeld \/ (e.k = "DepositArrived" /\ e.depositor = "x" /\ Ids(r.out, "Held") /= {}),
+       !.strangerOffered = obs.strangerOffered \/ (e.k = "DepositArrived" /\ e.depositor = "x"),
+       !.revokedHeld = obs.revokedHeld \/ (e.k = "DepositArrived" /\ e.depositor = "g" /\ revokedAt >= 0
+                                           /\ Ids(r.out, "Held") /= {}),
+       !.revokedSeen = obs.revokedSeen \/ revokedAt >= 0]
+
+\* ---- one Env action per kind of event
+EnvDeposit == /\ nDep < MaxDep /\ wokeAt < 0
+              /\ \E who \in {"g", "x"}, dl \in {"none", "short"} :
+                   LET e == [k |-> "DepositArrived", now |-> steps, id |-> nDep + 1, depositor |-> who, deadline |-> dl] IN
+                   /\ Carry(Step(core, e), e)
+                   /\ dep' = [i \in DOMAIN dep \cup {nDep + 1} |-> IF i = nDep + 1 THEN [who |-> who, dl |-> dl] ELSE dep[i]]
+              /\ nDep' = nDep + 1 /\ steps' = steps + 1
+              /\ UNCHANGED <<fetched, wokeAt, revokedAt>>
+EnvRevoke == /\ revokedAt < 0 /\ wokeAt < 0
+             /\ LET e == [k |-> "StandingChanged", now |-> steps, depositor |-> "g", stands |-> FALSE, version |-> 1] IN
+                Carry(Step(core, e), e)
+             /\ revokedAt' = steps /\ steps' = steps + 1
+             /\ UNCHANGED <<nDep, dep, fetched, wokeAt>>
+EnvWake == /\ wokeAt < 0
+           /\ LET e == [k |-> "OwnerWoke", now |-> steps] IN Carry(Step(core, e), e)
+           /\ wokeAt' = steps /\ steps' = steps + 1
+           /\ UNCHANGED <<nDep, dep, fetched, revokedAt>>
+\* O fetches what was handed to it and acknowledges
+EnvAck == /\ \E id \in handed \ {fetched[i] : i \in 1..Len(fetched)} :
+               LET e == [k |-> "FetchAcked", now |-> steps, id |-> id] IN
+               /\ Carry(Step(core, e), e)
+               /\ fetched' = Append(fetched, id)
+          /\ steps' = steps + 1
+          /\ UNCHANGED <<nDep, dep, wokeAt, revokedAt>>
+
+Next == EnvDeposit \/ EnvRevoke \/ EnvWake \/ EnvAck
 Spec == Init /\ [][Next]_vars
 
-TypeOK == Len(held) <= Cap
-\* the hold never trims: a unit leaves it only by being fetched
-NeverTrims == ~trimmed
-\* every refusal carries its name
-RefusedByName == \A i \in Ids : status[i] = "refused" => reason[i] /= ""
-\* a short-deadline (live) unit is never held
-NoLiveHeld == ~liveHeld
-\* deposits are admitted by the owner's replication grant
-GrantGated == ~strangerHeld
-\* delivered means O fetched it
-DeliveredMeansFetched == \A i \in Ids : status[i] = "delivered" =>
-                             \E k \in 1..Len(fetched) : fetched[k] = i
-\* drain on wake: DrainBy steps after the wake, nothing held is left
-DrainOnWake == (awake /\ steps >= wokeAt + DrainBy) => held = <<>>
-\* the drain hands units over oldest first
+Fetched == {fetched[i] : i \in 1..Len(fetched)}
+TypeOK == Len(core.held) <= Cap
+NeverTrims            == ~obs.trimmed
+ReachFull             == ~obs.fullSeen
+NoLiveHeld            == ~obs.liveHeld
+ReachLiveOffered      == ~obs.liveOffered
+GrantGated            == ~obs.strangerHeld
+ReachStranger         == ~obs.strangerOffered
+\* a revoked grant stops deposits from that depositor at once
+RevocationStopsDeposits == ~obs.revokedHeld
+ReachRevoked          == ~obs.revokedSeen
+DeliveredMeansFetched == delivered \subseteq Fetched
+\* drain on wake: once O is awake and has acknowledged all it was handed,
+\* nothing is left held for it
+DrainOnWake == (wokeAt >= 0 /\ handed \subseteq Fetched) => core.held = <<>>
+ReachWake             == wokeAt < 0
 InOrderDrain == \A a, b \in 1..Len(fetched) : a < b => fetched[a] < fetched[b]
 =============================================================================
