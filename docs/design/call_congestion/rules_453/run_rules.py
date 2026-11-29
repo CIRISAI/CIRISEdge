@@ -26,7 +26,35 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 JAR = os.path.expanduser("~/.cache/ciris-kernel/tla2tools-1.7.4.jar")
 GUARD = os.path.expanduser("~/CIRISGrace/bin/cargo_guard.sh")
-CAP_SECS = 1800
+# Hard per-run limits (2026-11-29, the box's owner): a small spec 5 min, a
+# row marked large=True 20 min; a run past it is reported TIMED OUT, never
+# left running. The limit covers grace's admission too, which is why a run is
+# submitted only when NOTHING is waiting in grace (QueueClear below): an
+# admitted small job still reserves headroom and can starve a large one.
+CAP_SMALL = int(os.environ.get("RULES_CAP_SMALL", 300))
+CAP_LARGE = int(os.environ.get("RULES_CAP_LARGE", 1200))
+GRACE_DIR = os.path.expanduser("~/CIRISGrace")
+
+
+def queue_clear():
+    """True when grace shows no job waiting (of any owner)."""
+    try:
+        out = subprocess.run(["python3", "-m", "grace.sched", "status"], cwd=GRACE_DIR,
+                             env=dict(os.environ, PYTHONPATH=GRACE_DIR), capture_output=True,
+                             text=True, timeout=60).stdout
+    except Exception:
+        return False
+    if "waiting:" not in out:
+        return False
+    waiting = out.split("waiting:", 1)[1]
+    return not any(l.strip() and not l.startswith("box") for l in waiting.splitlines()
+                   if l.startswith("  "))
+
+
+def wait_for_clear_queue():
+    import time
+    while not queue_clear():
+        time.sleep(30)
 
 
 def B(x):
@@ -51,9 +79,9 @@ def oal(kind, rule, **kw):
 SCEN = []
 
 
-def add(name, module, consts, invs=(), props=()):
+def add(name, module, consts, invs=(), props=(), large=False):
     SCEN.append(dict(name=name, module=module, consts=consts,
-                     invs=list(invs), props=list(props)))
+                     invs=list(invs), props=list(props), large=large))
 
 
 # The lying relay, publisher never late (nothing to excuse).
@@ -131,13 +159,15 @@ def cfg_text(s, inv=None, prop=None):
     return "\n".join(lines) + "\n"
 
 
-def tlc(outdir, run, cfgtext, module, extra=()):
+def tlc(outdir, run, cfgtext, module, extra=(), large=False):
+    wait_for_clear_queue()
+    cap = CAP_LARGE if large else CAP_SMALL
     cfg = os.path.join(outdir, run + ".cfg")
     open(cfg, "w").write(cfgtext)
     env = dict(os.environ, GRACE_SCHED_OWNER="edge",
                GRACE_SCHED_KIND=os.environ.get("RULES_KIND", "edge: call rules TLC"), GRACE_SCHED_PEAK_GB=os.environ.get("RULES_PEAK_GB", "3"),
                GRACE_SCHED_PRIORITY=os.environ.get("RULES_PRIORITY", "low"))
-    cmd = ["timeout", str(CAP_SECS), "nice", "-n", "19", "ionice", "-c3", GUARD,
+    cmd = ["timeout", "-k", "10", str(cap), "nice", "-n", "19", "ionice", "-c3", GUARD,
            "java", "-Xmx" + os.environ.get("RULES_XMX", "2g"), "-Xss64m", "-XX:+UseParallelGC", "-cp", JAR, "tlc2.TLC",
            "-workers", "2", *extra, "-config", cfg,
            "-metadir", os.path.join(outdir, run + ".states"),
@@ -148,6 +178,9 @@ def tlc(outdir, run, cfgtext, module, extra=()):
     text = open(log).read()
     shutil.rmtree(os.path.join(outdir, run + ".states"), ignore_errors=True)
     res = dict(run=run, rc=rc)
+    if rc == 124 or rc == 137:
+        res["verdict"] = f"TIMED OUT ({cap} s)"
+        return res
     m = re.findall(r"(\d+) states generated, (\d+) distinct states found", text)
     if m:
         res["states"], res["distinct"] = int(m[-1][0]), int(m[-1][1])
@@ -190,7 +223,9 @@ def main():
                 if "--inv" in sys.argv and inv != sys.argv[sys.argv.index("--inv") + 1]:
                     continue
                 run = f'{s["name"]}.{inv}'
-                r = tlc(outdir, run, cfg_text(s, inv="TypeOK " + inv), s["module"])
+                r = tlc(outdir, run, cfg_text(s, inv="TypeOK " + inv), s["module"],
+                        large=s.get("large", False) or bool(os.environ.get("RULES_LARGE_RE")
+                                                            and re.search(os.environ["RULES_LARGE_RE"], s["name"])))
                 r["checked"] = inv
                 results.append(r)
                 print(json.dumps(r), flush=True)

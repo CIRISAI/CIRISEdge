@@ -340,10 +340,18 @@ def register(add, B, S):
             invs=["TypeOK", "NoCheckStarvation", "NoDeliveryPastRevocation", "InOrder",
                   "ReachLost", "ReachRevoked", "ReachReplay"])
     # ------------------------------------------------- Envelope.tla: P1 as a link encoding (CC 4.4)
-    for v in ("lowbits", "nearest", "arrival", "spec"):
-        add(f"SX-{v}", "Envelope", dict(Variant=S(v), K=3, StaleT=2, Reorder=1, FullEvery=3, MaxSeq=10, H=12),
-            invs=["TypeOK", "RebuildIsIdentity", "NoGuess", "NonceNeverReused", "FullHeaderAlwaysAccepted",
-                  "ReachWrap", "ReachReorder", "ReachLongLoss", "ReachUnresolved", "ReachFull", "ReachRoll"])
+    # the seq rule: one stream (no handle question), a wrap at 8, 10 chunks
+    for v in ("lowbits", "nearest", "spec"):
+        add(f"SX-seq-{v}", "Envelope", dict(Variant=S(v), K=3, StaleT=2, Reorder=1, FullEvery=3, MaxSeq=10,
+            H=12, Streams="{1}"),
+            invs=["TypeOK", "RebuildIsIdentity", "NonceNeverReused", "FullHeaderAlwaysAccepted",
+                  "ReachWrap", "ReachReorder", "ReachLongLoss", "ReachFull", "ReachRoll"])
+    # the handle: two streams, three chunks each (no wrap)
+    for v in ("arrival", "spec"):
+        add(f"SX-handle-{v}", "Envelope", dict(Variant=S(v), K=3, StaleT=2, Reorder=1, FullEvery=3, MaxSeq=3,
+            H=7, Streams="{1, 2}"),
+            invs=["TypeOK", "RebuildIsIdentity", "NoGuess", "FullHeaderAlwaysAccepted",
+                  "ReachUnresolved", "ReachFull"])
     # ------------------------------------------------- 46.0: ShedLiveness.tla (a shed child's view)
     sl = dict(ShedAt=4, Grace=20, Suspect=6, Down=20, Life=10, H=44)
     for v in ("coded", "grace", "prehold"):
@@ -377,3 +385,9 @@ def register(add, B, S):
             Routes='{"r1", "r2", "r3"}', H=9),
             invs=["TypeOK", "PublishDelivers", "SenderLearns", "ToldTruthfully", "RetriesBounded",
                   "FreshRoutePerRetry", "ReachLoss", "ReachRetry"])
+    # ------------------------------------------------- 46.0: LinkPath with RACE_AFTER_IN_FLIGHT 500 ms
+    for v in ("draft", "spec"):
+        for ra in (2, 4):
+            for name, setups in (("lo", "{1, 2}"), ("ph", "{2, 3, 4}")):
+                add(f"SL2-{v}-ra{ra}-{name}", "LinkPath", dict(Variant=S(v), RaceAfter=ra, NoPath=20, Setups=setups, H=26),
+                    invs=["TypeOK", "LegsUpWithin1s", "NoWastedLink", "ReachStuck"])

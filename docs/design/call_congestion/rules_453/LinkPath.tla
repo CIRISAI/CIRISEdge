@@ -25,7 +25,7 @@
 
    A completed dial installs the leg if there is none; otherwise its link
    closes with no hello (CloseLink "duplicate"). One step = 250 ms.          *)
-EXTENDS Integers, FiniteSets
+EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS Variant, RaceAfter, NoPath, Setups, H
 
@@ -147,5 +147,8 @@ ReachTwoDials  == ~obs.twoInFlight
 StuckAlwaysRaced == (obs.stuckSeen /\ t >= NoPath /\ rollAt > H) => core.raced
 ReachStuck     == ~obs.stuckSeen
 OneLegAtEnd    == (t = H) => core.leg /= 0
+\* 46.0 (RACE_AFTER_IN_FLIGHT 500 ms): a stuck dial raced by B's inbound has
+\* the leg up within 1 s (4 ticks) of the inbound (the mesh witness's bound)
+LegsUpWithin1s == (obs.stuckSeen /\ rollAt > H /\ inboundAt < NoPath /\ t >= inboundAt + 4) => core.leg /= 0
 ReachLeg       == core.leg = 0
 =============================================================================

@@ -44,7 +44,8 @@ Nodes == CASE Pop = "seat+2" -> {"s", "c1", "c2", "u1"}
            [] Pop = "large" -> {"s", "c1", "c2", "c3", "r1", "r2", "r3", "r4", "r5", "r6", "t1"}
            [] OTHER -> {"s", "c1", "c2", "c3", "r1", "u1", "t1"}
 Idx(x) == CASE x = "s" -> 0 [] x = "c1" -> 1 [] x = "c2" -> 2 [] x = "c3" -> 3 [] x = "r1" -> 4
-             [] x = "r2" -> 5 [] x = "r3" -> 6 [] x = "r4" -> 7 [] x = "r5" -> 8 [] x = "r6" -> 9 [] OTHER -> 10
+             [] x = "r2" -> 5 [] x = "r3" -> 6 [] x = "r4" -> 7 [] x = "r5" -> 8 [] x = "r6" -> 9
+             [] x = "t1" -> 10 [] OTHER -> 11
 Owner(x)    == CASE x = "c1" -> "o1" [] x = "c2" -> "o2" [] x = "c3" -> "o3" [] x = "r1" -> "o3"
                  [] x = "s" -> "seat" [] x = "u1" -> "none" [] x = "t1" -> "o4" [] OTHER -> x
 Seat(x)     == x = "s"
@@ -62,7 +63,7 @@ Init0 == [period |-> 1, guard |-> "none", routePeriod |-> 0, route |-> <<>>,
 \* the layer deal: a hash of the period deals each relay into one of three layers
 Deal(x, p) == ((Idx(x) + p) % 3) + 1
 
-Least(S) == CHOOSE x \in S : \A y \in S : x <= y      \* (the code draws at random,
+Least(S) == CHOOSE x \in S : \A y \in S : Idx(x) <= Idx(y)   \* (the code draws at random,
                                                         \* seeded from the log)
 WalkWith(s, v) ==
   LET R     == {x \in Nodes : IsRelay(x, v) /\ s.answering[x]}

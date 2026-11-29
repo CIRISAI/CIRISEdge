@@ -26,14 +26,18 @@ EXTENDS Integers, Sequences, FiniteSets
 CONSTANTS Variant, MaxTries, AckWait, Bound, Routes, H
 
 \* ---------------------------------------------------------------- the core
-Init0 == [unit |-> 0, attempt |-> 0, sentAt |-> 0, route |-> "none", used |-> {}, done |-> FALSE]
+Init0 == [unit |-> 0, attempt |-> 0, sentAt |-> 0, wantedAt |-> 0, route |-> "none", used |-> {}, done |-> FALSE]
 
 SendOn(s, now, rt) ==
   [s |-> [s EXCEPT !.attempt = s.attempt + 1, !.sentAt = now, !.route = rt, !.used = s.used \cup {rt}],
    out |-> <<[k |-> "Send", unit |-> s.unit, attempt |-> s.attempt + 1, route |-> rt]>>]
 
 StepWith(s, e, v) ==
-  CASE e.k = "PublishWanted" -> [s |-> [s EXCEPT !.unit = e.unit], out |-> <<[k |-> "NeedRoute"]>>]
+  CASE e.k = "PublishWanted" -> [s |-> [s EXCEPT !.unit = e.unit, !.wantedAt = e.now], out |-> <<[k |-> "NeedRoute"]>>]
+    \* no route came within AckWait of the request (the route source is below its floor)
+    [] e.k = "Tick" /\ ~s.done /\ v /= "fireforget" /\ s.unit /= 0 /\ s.attempt = 0 /\ e.now - s.wantedAt >= AckWait ->
+         [s |-> [s EXCEPT !.done = TRUE],
+          out |-> <<[k |-> "Told", unit |-> s.unit, outcome |-> "onion_publish_failed"]>>]
     [] e.k = "RouteGiven" /\ ~s.done /\ s.attempt = 0 -> SendOn(s, e.now, e.route)
     [] e.k = "AckArrived" /\ ~s.done /\ v /= "fireforget" ->
          [s |-> [s EXCEPT !.done = TRUE], out |-> <<[k |-> "Told", unit |-> s.unit, outcome |-> e.outcome]>>]

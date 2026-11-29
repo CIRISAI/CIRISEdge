@@ -49,11 +49,10 @@
    One step = one frame (40 ms).                                            *)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
-CONSTANTS Variant, K, StaleT, Reorder, FullEvery, MaxSeq, H
+CONSTANTS Variant, K, StaleT, Reorder, FullEvery, MaxSeq, H, Streams
 
 M == 2 ^ K
 Half == 2 ^ (K - 1)
-Streams == {1, 2}
 Max(a, b) == IF a > b THEN a ELSE b
 Abs(x) == IF x < 0 THEN -x ELSE x
 
@@ -142,12 +141,12 @@ SendStep(s, e) ==
 VARIABLES snd, rcv, t, seq, ep, paused, collide, recvHolds, wire, obs
 vars == <<snd, rcv, t, seq, ep, paused, collide, recvHolds, wire, obs>>
 
-Obs0 == [wrong |-> FALSE, wrongStream |-> FALSE, reuse |-> FALSE, rebuilt |-> {},
+Obs0 == [wrong |-> FALSE, wrongStream |-> FALSE, reuse |-> FALSE,
          wrapped |-> FALSE, reordered |-> FALSE, longLoss |-> FALSE, unresolved |-> FALSE,
          fullOnly |-> FALSE, fullRefused |-> FALSE, lostRun |-> 0, rolled |-> FALSE]
 
 Init == /\ snd = SendInit /\ rcv = RecvInit /\ t = 0 /\ seq = [st \in Streams |-> 0]
-        /\ ep = [st \in Streams |-> 1] /\ paused = FALSE /\ collide \in BOOLEAN /\ recvHolds = {}
+        /\ ep = [st \in Streams |-> 1] /\ paused = FALSE /\ collide \in (IF Cardinality(Streams) > 1 THEN BOOLEAN ELSE {FALSE}) /\ recvHolds = {}
         /\ wire = {} /\ obs = Obs0
 
 \* ---- one Env action per kind of event
@@ -175,9 +174,11 @@ EnvEpochRolled == /\ ep[1] = 1 /\ seq[1] >= 2 /\ 1 \in recvHolds
                   /\ UNCHANGED <<snd, t, paused, collide, recvHolds, wire>>
 \* a frame: one stream sends its next chunk (or the source pauses)
 EnvChunk == /\ t < H
+            \* the link has lost whatever is older than the reorder window
             /\ \E st \in Streams, pause \in BOOLEAN :
                IF pause THEN /\ paused' = TRUE /\ t' = t + 1
-                             /\ UNCHANGED <<snd, rcv, seq, ep, collide, recvHolds, wire, obs>>
+                             /\ wire' = {c \in wire : t + 1 - c.sentAt <= Reorder}
+                             /\ UNCHANGED <<snd, rcv, seq, ep, collide, recvHolds, obs>>
                ELSE
                /\ seq[st] < MaxSeq
                /\ LET n  == seq[st] + 1
@@ -186,7 +187,8 @@ EnvChunk == /\ t < H
                                            firstOfEpoch |-> n = 1, afterPause |-> paused])
                       c  == r.out[1]
                   IN /\ snd' = r.s
-                     /\ wire' = wire \cup {[c EXCEPT !.k = "ChunkOnLink"] @@ [stream |-> st, epoch |-> ep[st],
+                     /\ wire' = {d \in wire : t + 1 - d.sentAt <= Reorder}
+                                \cup {[c EXCEPT !.k = "ChunkOnLink"] @@ [stream |-> st, epoch |-> ep[st],
                                             seq |-> n, sentAt |-> t, collide |-> collide]}
                      /\ seq' = [seq EXCEPT ![st] = n]
                      /\ obs' = [obs EXCEPT !.wrapped = obs.wrapped \/ n >= M]
@@ -206,9 +208,10 @@ EnvDeliver == \E c \in wire :
         /\ obs' = [obs EXCEPT
              !.wrong = obs.wrong \/ (o.k = "Rebuilt" /\ (o.seq /= c.seq \/ o.epoch /= c.epoch)),
              !.wrongStream = obs.wrongStream \/ (o.k = "Rebuilt" /\ o.stream /= c.stream),
-             !.reuse = obs.reuse \/ (o.k = "Rebuilt" /\ \E x \in obs.rebuilt :
-                                       x[1] = o.stream /\ x[2] = o.epoch /\ x[3] = o.seq /\ x[4] /= <<c.stream, c.seq>>),
-             !.rebuilt = obs.rebuilt \cup (IF o.k = "Rebuilt" THEN {<<o.stream, o.epoch, o.seq, <<c.stream, c.seq>>>>} ELSE {}),
+             \* a wrong rebuild onto a chunk_seq the stream uses in that epoch (every
+             \* value 1..MaxSeq is, or will be, a real chunk's): two chunks, one nonce
+             !.reuse = obs.reuse \/ (o.k = "Rebuilt" /\ o.seq >= 1 /\ o.seq <= MaxSeq
+                                     /\ <<o.stream, o.epoch, o.seq>> /= <<c.stream, c.epoch, c.seq>>),
              !.reordered = obs.reordered \/ (\E d \in wire : d.stream = c.stream /\ d.seq < c.seq),
              !.unresolved = obs.unresolved \/ (o.k = "Refuse" /\ o.name = "handle_unresolved"),
              !.fullRefused = obs.fullRefused \/ (c.form = "full" /\ o.k = "Refuse"),
