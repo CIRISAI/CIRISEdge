@@ -97,6 +97,9 @@ closed_set!(
         Other = "other",
         /// A keying outcome applied, with the frames that waited on it.
         KeyingApplied = "keying_applied",
+        /// An A/V attribution check landing from off the loop, with the
+        /// frames that waited on it.
+        AvVerdict = "av_verdict",
         /// The attribution and deferred-handshake tick.
         AttributionTick = "attribution_tick",
         /// The link-pool and inbound reapers.

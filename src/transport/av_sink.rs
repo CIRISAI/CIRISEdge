@@ -208,6 +208,8 @@ pub struct AvSink {
     /// responder's binding landing after the dialler's keying). `None` in
     /// production.
     attribution_lag: AttributionLag,
+    /// The per-link attribution verdicts the event loop serves from.
+    verdicts: crate::transport::av_attribution::AvVerdicts,
 }
 
 type AttributionLag = Mutex<Option<(std::time::Duration, HashMap<LinkId, std::time::Instant>)>>;
@@ -281,7 +283,14 @@ impl AvSink {
             arrivals_tx,
             arrivals_rx: Mutex::new(Some(arrivals_rx)),
             attribution_lag: Mutex::new(None),
+            verdicts: crate::transport::av_attribution::AvVerdicts::default(),
         }
+    }
+
+    /// The per-link attribution verdicts
+    /// ([`crate::transport::av_attribution`]).
+    pub(crate) fn verdicts(&self) -> &crate::transport::av_attribution::AvVerdicts {
+        &self.verdicts
     }
 
     /// Test seam — every A/V link a peer dials from now on reads as
@@ -537,6 +546,8 @@ impl AvSink {
         links.queues.remove(link_id);
         links.dropped_before_arrival.remove(link_id);
         links.datagram_highest.remove(link_id);
+        drop(links);
+        self.verdicts.forget(link_id);
     }
 
     /// leviculum#102 — the A/V links the sink routes for (claimed or

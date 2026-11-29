@@ -104,6 +104,11 @@ pub mod av_call_key;
 /// transport's A/V sink, fed from the same event loop replication uses.
 #[cfg(feature = "_reticulum-module")]
 pub mod av_sink;
+
+/// The A/V plane's per-link attribution verdicts, read by the event loop and
+/// refreshed off it (model `Receive.tla`).
+#[cfg(feature = "_reticulum-module")]
+pub mod av_attribution;
 /// The A/V spine (CIRISEdge#499) — the integrating runtime that drives
 /// ONE call from join to media to heal. Owns the publisher, the relay
 /// and the scope-address lifecycle *together*, so an MLS epoch can never

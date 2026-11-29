@@ -1217,11 +1217,30 @@ const BLACKHOLE_CACHE_TTL: Duration = Duration::from_secs(2);
 /// security-relevant direction — see the `binding_cache` field docblock.
 const BINDING_CACHE_TTL: Duration = Duration::from_secs(3);
 
+/// 46.0 — a cached binding verdict younger than this is served with no
+/// refresh; past it (and inside [`BINDING_CACHE_TTL`]) it is still served while
+/// ONE refresh reads the directory off the event loop. A read of up to
+/// `BINDING_CACHE_TTL - BINDING_CACHE_REFRESH_AFTER` (2 s) then lands before
+/// the verdict expires, so a peer that keeps sending never waits on it.
+const BINDING_CACHE_REFRESH_AFTER: Duration = Duration::from_secs(1);
+
 /// CIRISEdge#482 item 2 — the memo backing [`binding_exists_cached`]. Keyed by
-/// the COMPLETE input to `hybrid_transport_binding_exists` — `(key_id, dest)` —
-/// mapping to `(verdict, fetched_at)`. A plain `std::sync::Mutex` (guard never
-/// held across an `.await`, keeping the inbound path #217-safe).
-type BindingCache = std::sync::Mutex<HashMap<(String, [u8; 16]), (bool, std::time::Instant)>>;
+/// the COMPLETE input to `hybrid_transport_binding_exists` — `(key_id, dest)`.
+/// A plain `std::sync::Mutex` (guard never held across an `.await`, keeping the
+/// inbound path #217-safe); an `Arc` so a refresh spawned off the event loop
+/// can write it back.
+type BindingCache = std::sync::Mutex<HashMap<(String, [u8; 16]), BindingMemo>>;
+
+/// One cached binding verdict ([`BindingCache`]).
+#[derive(Debug, Clone, Copy)]
+struct BindingMemo {
+    verdict: bool,
+    /// When the read that produced it BEGAN: the verdict's age, and so the
+    /// revocation bound, runs from here, whatever the read took.
+    read_at: std::time::Instant,
+    /// A refresh is reading the directory off the loop.
+    refreshing: bool,
+}
 
 /// CIRISEdge#482 item 5 — the deny-list snapshot cache: `(generation,
 /// Option<(fetched_at, rows)>)`. The generation is bumped on local
@@ -3364,7 +3383,7 @@ pub struct ReticulumTransport {
     /// CIRISEdge#482 item 2 — per-`(peer, dest)` hybrid-binding memo consulted
     /// on the inbound attribution path (once-per-frame directory lookup → one
     /// query per TTL window). See [`binding_exists_cached`].
-    binding_cache: BindingCache,
+    binding_cache: Arc<BindingCache>,
     /// CIRISEdge#33 (v0.15.0) — process-wall-clock instant the
     /// transport was constructed. Backs `routing_transport_uptime`.
     /// Monotonic via `std::time::Instant`; transport replacement
@@ -4516,7 +4535,7 @@ impl ReticulumTransport {
             scoped_pool_bypass: std::sync::atomic::AtomicBool::new(false),
             blackhole: blackhole_rules,
             blackhole_cache: std::sync::Mutex::new((0, None)),
-            binding_cache: std::sync::Mutex::new(HashMap::new()),
+            binding_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             started_at: std::time::Instant::now(),
         })
     }
@@ -12719,6 +12738,7 @@ impl ReticulumTransport {
             sent_resource_progress: &self.sent_resource_progress,
             sink,
             rooting: self.rooting.as_deref(),
+            rooting_arc: self.rooting.as_ref(),
             hybrid_policy: self.hybrid_policy,
             binding_cache: &self.binding_cache,
             announce_tx: &announce_tx,
@@ -12766,6 +12786,8 @@ impl ReticulumTransport {
             onion: &self.onion,
         };
         let mut keying_done = self.keying_done.lock().await;
+        // 46.0 — the A/V plane's attribution checks, landing from off the loop.
+        let mut av_verdicts = self.av_sink.verdicts().receiver().await;
         // v44 — the event loop's liveness, on its own cadence and never per
         // event: an age that follows the frames would be a clock of them.
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
@@ -12793,6 +12815,9 @@ impl ReticulumTransport {
                     while let Ok(done) = keying_done.try_recv() {
                         apply_keying(done, &ctx).await;
                     }
+                    while let Ok(landed) = av_verdicts.try_recv() {
+                        apply_av_verdict(&ctx, landed).await;
+                    }
                     while let Ok(event) = events.try_recv() {
                         handle_event(event, &ctx).await;
                     }
@@ -12805,6 +12830,11 @@ impl ReticulumTransport {
                     let began = std::time::Instant::now();
                     apply_keying(done, &ctx).await;
                     observe(EventLabel::KeyingApplied, began);
+                }
+                Some(landed) = av_verdicts.recv() => {
+                    let began = std::time::Instant::now();
+                    apply_av_verdict(&ctx, landed).await;
+                    observe(EventLabel::AvVerdict, began);
                 }
                 _ = heartbeat.tick() => {
                     if let Some(m) = ctx.metrics {
@@ -16025,7 +16055,7 @@ struct EventCtx<'a> {
     local_key_id: &'a str,
     /// Pre-seal route fetch test seam — see `ReticulumTransport::route_answer_override`.
     route_answer_override: &'a std::sync::Mutex<Option<RouteAnswerOverride>>,
-    peers: &'a Mutex<HashMap<String, RootedPeer>>,
+    peers: &'a Arc<Mutex<HashMap<String, RootedPeer>>>,
     established_links: &'a Mutex<HashSet<LinkId>>,
     /// CIRISEdge#353b/v13.6.1 — sender-side resource transfer progress (see the
     /// field of the same name on [`ReticulumTransport`]).
@@ -16034,12 +16064,15 @@ struct EventCtx<'a> {
     /// Persist directory adapter for the authenticated cold-start
     /// path; `None` → announces are dropped (no rooting possible).
     rooting: Option<&'a dyn RootingDirectory>,
+    /// 46.0 — the same directory as an `Arc`, so the A/V plane's attribution
+    /// check can run off the event loop ([`spawn_av_check`]).
+    rooting_arc: Option<&'a Arc<dyn RootingDirectory>>,
     /// v19.0.0 — the transport's hybrid policy, so the durable-store heal can
     /// re-derive rootedness under the same policy the announce path applies.
     hybrid_policy: HybridPolicy,
     /// CIRISEdge#482 item 2 — per-`(peer, dest)` hybrid-binding memo, borrowed
     /// from the owning transport; see [`binding_exists_cached`].
-    binding_cache: &'a BindingCache,
+    binding_cache: &'a Arc<BindingCache>,
     /// CIRISEdge#482 item 3 — hand-off channel to the announce cold-start
     /// worker. The `AnnounceReceived` arm `try_send`s here instead of running
     /// [`resolve_announce_cold_start`] inline on the EventReceiver task.
@@ -16171,7 +16204,58 @@ struct EventCtx<'a> {
     onion: &'a Arc<crate::onion::runtime::OnionRuntime>,
 }
 
+/// 46.0 — what THE attribution gate ([`gate_attribution`]) reads: the peers
+/// map, the rooting directory and its binding memo, the hybrid policy. One
+/// borrowed shape, so the envelope path (on the loop) and the A/V plane's
+/// check (off it) run the same function.
+#[derive(Clone, Copy)]
+struct GateDeps<'a> {
+    peers: &'a Mutex<HashMap<String, RootedPeer>>,
+    rooting: Option<&'a Arc<dyn RootingDirectory>>,
+    binding_cache: &'a Arc<BindingCache>,
+    hybrid_policy: HybridPolicy,
+}
+
+/// 46.0 — [`GateDeps`], owned, for a task off the event loop.
+struct OwnedGateDeps {
+    peers: Arc<Mutex<HashMap<String, RootedPeer>>>,
+    rooting: Option<Arc<dyn RootingDirectory>>,
+    binding_cache: Arc<BindingCache>,
+    hybrid_policy: HybridPolicy,
+}
+
+impl OwnedGateDeps {
+    fn deps(&self) -> GateDeps<'_> {
+        GateDeps {
+            peers: &self.peers,
+            rooting: self.rooting.as_ref(),
+            binding_cache: &self.binding_cache,
+            hybrid_policy: self.hybrid_policy,
+        }
+    }
+}
+
 impl EventCtx<'_> {
+    /// 46.0 — the attribution gate's inputs, borrowed.
+    fn gate_deps(&self) -> GateDeps<'_> {
+        GateDeps {
+            peers: self.peers,
+            rooting: self.rooting_arc,
+            binding_cache: self.binding_cache,
+            hybrid_policy: self.hybrid_policy,
+        }
+    }
+
+    /// 46.0 — the attribution gate's inputs, owned (a task off the loop).
+    fn owned_gate_deps(&self) -> OwnedGateDeps {
+        OwnedGateDeps {
+            peers: Arc::clone(self.peers),
+            rooting: self.rooting_arc.cloned(),
+            binding_cache: Arc::clone(self.binding_cache),
+            hybrid_policy: self.hybrid_policy,
+        }
+    }
+
     /// CIRISEdge#853 — the per-link maps a close clears.
     fn link_book(&self) -> LinkBook<'_> {
         LinkBook {
@@ -16465,44 +16549,90 @@ fn resolve_link_attribution(
 /// so a short-TTL memo collapses that to one directory query per
 /// [`BINDING_CACHE_TTL`] window (the hot receive path this optimizes).
 ///
+/// 46.0 — **stale-while-revalidate.** A verdict past
+/// [`BINDING_CACHE_REFRESH_AFTER`] is still served while one refresh reads the
+/// directory in a spawned task, so a peer that keeps sending never waits on a
+/// slow read inside the event loop's turn (the iOS receiver's 0.3–2 s reads
+/// stood the whole loop still once per window). Only a miss or an EXPIRED
+/// verdict reads inline. `fresh` reads the directory now whatever the memo
+/// holds: the A/V plane's off-loop check ([`spawn_av_check`]), whose verdict
+/// must be as new as its read.
+///
 /// `(key_id, dest)` is the COMPLETE input to `hybrid_transport_binding_exists`,
 /// so the cache key is exact: a re-key (new `key_id`) or re-home (new `dest`)
-/// changes the key and misses, re-querying live. **Staleness bound**: a binding
-/// *revocation* (persist supports subject-revoked bindings) propagates to this
-/// gate within one TTL window — bounded, and additive to the rooting
-/// directory's own federation-propagation latency, not the sole delay. The
-/// window is deliberately tight (seconds) because a stale `true` is the
+/// changes the key and misses, re-querying live. **Staleness bound**: a verdict
+/// is served at most [`BINDING_CACHE_TTL`] after the START of the read that
+/// produced it, so a binding *revocation* (persist supports subject-revoked
+/// bindings) that lands in this node's store at `R` stops attribution here by
+/// `R + BINDING_CACHE_TTL` — bounded, and additive to the rooting directory's
+/// own federation-propagation latency, not the sole delay. The window is
+/// deliberately tight (seconds) because a stale `true` is the
 /// security-relevant direction on this load-bearing E3 attribution gate; a
 /// stale `false` is fail-closed (a just-rooted peer is briefly not attributed,
 /// then self-heals on the next window).
 async fn binding_exists_cached(
+    cache: &Arc<BindingCache>,
+    rooting: &Arc<dyn RootingDirectory>,
+    key_id: &str,
+    dest: [u8; 16],
+    fresh: bool,
+) -> bool {
+    if !fresh {
+        let now = std::time::Instant::now();
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(memo) = guard.get_mut(&(key_id.to_string(), dest)) {
+            let age = now.saturating_duration_since(memo.read_at);
+            if age < BINDING_CACHE_REFRESH_AFTER {
+                return memo.verdict;
+            }
+            if age < BINDING_CACHE_TTL {
+                if !memo.refreshing {
+                    memo.refreshing = true;
+                    let (cache, rooting, key_id) =
+                        (Arc::clone(cache), Arc::clone(rooting), key_id.to_owned());
+                    tokio::spawn(crate::read_caller::scoped(
+                        crate::read_caller::Site::TransportAttribution,
+                        async move {
+                            read_binding(&cache, &*rooting, &key_id, dest).await;
+                        },
+                    ));
+                }
+                return memo.verdict;
+            }
+        }
+    }
+    read_binding(cache, &**rooting, key_id, dest).await
+}
+
+/// Read `(key_id, dest)`'s binding from the directory and memo it, stamped
+/// with the read's START. A slower read that lands after a newer one leaves
+/// the newer verdict.
+async fn read_binding(
     cache: &BindingCache,
     rooting: &dyn RootingDirectory,
     key_id: &str,
     dest: [u8; 16],
 ) -> bool {
-    {
-        let guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((verdict, at)) = guard.get(&(key_id.to_string(), dest)) {
-            if at.elapsed() < BINDING_CACHE_TTL {
-                return *verdict;
-            }
-        }
-    }
+    let read_at = std::time::Instant::now();
     let verdict = rooting.hybrid_transport_binding_exists(key_id, dest).await;
-    {
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Bound memory: prune expired entries before inserting. The live set is
-        // naturally bounded by the rooted-peer population (item 1 gates entry to
-        // this check), but departed peers must not accumulate.
-        guard.retain(|_, (_, at)| at.elapsed() < BINDING_CACHE_TTL);
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Bound memory: prune expired entries before inserting. The live set is
+    // naturally bounded by the rooted-peer population (item 1 gates entry to
+    // this check), but departed peers must not accumulate.
+    guard.retain(|_, m| m.read_at.elapsed() < BINDING_CACHE_TTL);
+    let key = (key_id.to_string(), dest);
+    if guard.get(&key).is_none_or(|m| m.read_at <= read_at) {
         guard.insert(
-            (key_id.to_string(), dest),
-            (verdict, std::time::Instant::now()),
+            key,
+            BindingMemo {
+                verdict,
+                read_at,
+                refreshing: false,
+            },
         );
     }
     verdict
@@ -17129,7 +17259,7 @@ async fn attribute_and_deliver(
         Some(key_id) => {
             crate::read_caller::scoped(
                 crate::read_caller::Site::TransportAttribution,
-                gate_attribution(ctx, link_id, key_id),
+                gate_attribution(ctx.gate_deps(), link_id, key_id, false),
             )
             .await
         }
@@ -17264,9 +17394,10 @@ fn note_link_up_frame(
 /// from `attribute_and_deliver` so the A/V plane (CIRISEdge#805) gates its
 /// links through the SAME function rather than a copy that could drift.
 async fn gate_attribution(
-    ctx: &EventCtx<'_>,
+    ctx: GateDeps<'_>,
     link_id: LinkId,
     key_id: String,
+    fresh: bool,
 ) -> Option<crate::transport::SourceKeyId> {
     // Item 1 — owns_key (CIRISEdge#659: provenance is NOT consulted; a
     // self-signed production agent that owns its key is attributable, and
@@ -17293,7 +17424,7 @@ async fn gate_attribution(
     // directory (can't prove the hybrid route ⇒ not attributable).
     let gated = match (item1, dest, ctx.rooting) {
         (Some(sid), Some(d), Some(rooting)) => {
-            if binding_exists_cached(ctx.binding_cache, rooting, &key_id, d).await {
+            if binding_exists_cached(ctx.binding_cache, rooting, &key_id, d, fresh).await {
                 Some(sid)
             } else if let crate::log_throttle::ThrottleDecision::Emit { suppressed_prev } =
                 link_attribution_miss_log().check(key_id.as_str())
@@ -17304,7 +17435,7 @@ async fn gate_attribution(
                 // failure classes ("no row has reached me" vs "the row
                 // names a different dest") were indistinguishable from
                 // this line alone. Read on the throttled path only.
-                let held_signed_route = describe_held_route(rooting, &key_id).await;
+                let held_signed_route = describe_held_route(&**rooting, &key_id).await;
                 tracing::warn!(
                     link = ?link_id,
                     peer = %key_id,
@@ -17385,7 +17516,8 @@ async fn gate_attribution(
         // upgrade the live entry in place (a one-peer mid-session boot
         // prime — exactly the motion a process restart performs) and
         // attribute THIS frame.
-        heal_or_report_attribution_miss(ctx, &key_id, resolved, link_id, suppressed_prev).await
+        heal_or_report_attribution_miss(ctx, &key_id, resolved, link_id, suppressed_prev, fresh)
+            .await
     } else {
         None
     };
@@ -17423,6 +17555,16 @@ fn av_sink_drop_log() -> &'static crate::log_throttle::LogThrottle {
         .get_or_init(|| crate::log_throttle::LogThrottle::new(5, Duration::from_mins(1), 256))
 }
 
+/// 46.0 — the lane an A/V frame arrived on: the link's Channel (ordered,
+/// proofed: a hello, a binding part, C3 control, media on a Channel leg) or an
+/// unordered datagram (live media only). A Channel frame may wait for its
+/// link's attribution; a datagram never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AvLane {
+    Channel,
+    Datagram,
+}
+
 /// CIRISEdge#805 item 4 — **one inbound frame on an A/V link.**
 ///
 /// Reached only from the `InboundPlaneRoute::Av` arm, i.e. only for a link
@@ -17434,6 +17576,17 @@ fn av_sink_drop_log() -> &'static crate::log_throttle::LogThrottle {
 /// [`crate::transport::av_sink::AvSink`]: never awaited on, never blocking
 /// the loop replication shares.
 ///
+/// 46.0 — **the gate never runs in the loop's turn.** The link's verdict is
+/// kept per link ([`crate::transport::av_attribution`]): served while fresh,
+/// served and refreshed off the loop while stale, and not served at all past
+/// its bound or before the link's first check has landed. Such a frame waits
+/// (Channel) or is dropped and counted on the hop (datagram); the check's
+/// result comes back to the loop ([`apply_av_verdict`]), which replays what
+/// waited. A link whose identity is proven but which no binding names yet
+/// holds its Channel frames for attribution, as the envelope path does
+/// (`LinkSeals::hold_for_attribution`), so a dialler's hello is not lost to
+/// the order its binding and its keying landed in.
+///
 /// There is no reassembly and no envelope parse here: an A/V chunk is one
 /// Channel message by construction (CIRISEdge#720 refuses a larger one at
 /// send), and the frame is opaque until the consumer opens it.
@@ -17444,75 +17597,306 @@ fn av_sink_drop_log() -> &'static crate::log_throttle::LogThrottle {
 /// arrives. The link's claimed initiator is held to the attributed peer here
 /// too: a frame from a link whose claim contradicts it is refused and the link
 /// closed.
-// The claim check and the keyed-link hand-off (CC 5.3.3.5 E1) took it past
-// clippy's cap; the body is one gate-then-deliver sequence and splitting it
-// would separate the gate from the delivery it guards.
+// The claim check, the keyed-link hand-off (CC 5.3.3.5 E1) and the two holds
+// took it past clippy's cap; the body is one resolve-then-judge sequence and
+// splitting it would separate the gate from the delivery it guards.
 #[allow(clippy::too_many_lines)]
 async fn deliver_av_frame(
     ctx: &EventCtx<'_>,
     link_id: LinkId,
     dest: Option<DestinationHash>,
     data: Option<Vec<u8>>,
+    lane: AvLane,
+) {
+    use crate::transport::av_attribution::Lookup;
+    let count = |label: &'static str| {
+        if let Some(m) = ctx.metrics {
+            m.inc_av_plane(label);
+        }
+    };
+    let verdicts = ctx.av_sink.verdicts();
+    // The key this link's verdict is for: resolved once, at the link's first
+    // frame, so later frames take no lock and read no directory to find it.
+    let candidate = if let Some(key_id) = verdicts.key_of(link_id).filter(|k| !k.is_empty()) {
+        Some(key_id)
+    } else {
+        // The same identified fact the envelope path reads (CC 5.3.3.5
+        // E1): a binding that landed after the identify attributes the
+        // link now.
+        let identified = link_attribution_now(ctx, link_id).await;
+        let candidate = match identified {
+            Some(k) => Some(k),
+            None => ctx
+                .av_dialed_peer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&link_id)
+                .cloned(),
+        };
+        if claim_contradicted(ctx, link_id, candidate.as_deref()).await {
+            // choke-ok: `claim_contradicted` names the refusal through
+            // `drop_inbound` and closes the link.
+            return;
+        }
+        candidate
+    };
+    // Frames already wait for this link's attribution: this one queues behind
+    // them, so the link's Channel frames are delivered in order.
+    let behind_held = lane == AvLane::Channel
+        && data.is_some()
+        && ctx.seals.awaits_attribution(link_id.into_bytes());
+    let key_id = match candidate {
+        // CIRISEdge#621's rule holds on this plane too: a link's source is
+        // never this node.
+        Some(key_id) if key_id == ctx.local_key_id => None,
+        Some(key_id) if !behind_held => Some(key_id),
+        _ => {
+            if data.is_none() {
+                // choke-ok: no frame was dropped — a keyed link whose peer is
+                // not attributable YET is handed over once its identify lands
+                // (the `LinkIdentified` arm) or its first frame passes the gate.
+                return;
+            }
+            let identified_unattributed = lane == AvLane::Channel
+                && (behind_held
+                    || (candidate.is_none() && ctx.node.get_remote_identity(&link_id).is_some()));
+            if let (true, Some(frame)) = (identified_unattributed, data.as_ref()) {
+                // The link's identity is proven but no binding names it yet
+                // (the dialler's binding landing after its keying): the frame
+                // waits for the attribution, bounded in frames, bytes and time
+                // (`release_held` replays it, or refuses the link at the
+                // budget).
+                match ctx.seals.hold_for_attribution(
+                    link_id.into_bytes(),
+                    frame.clone(),
+                    crate::transport::link_seal::SealRefusal::FirstContactOnly,
+                ) {
+                    Ok(()) => {
+                        count(crate::observability::AV_INBOUND_HELD_FOR_ATTRIBUTION);
+                        tracing::debug!(
+                            link = ?link_id,
+                            "A/V frame held: the link's identity is proven but no binding \
+                             names it yet; replayed when it attributes"
+                        );
+                    }
+                    Err(refusal) => {
+                        count(crate::observability::AV_INBOUND_HOLD_REFUSED);
+                        drop_inbound(Some(link_id), refusal.label(), &refusal.to_string());
+                        seal_teardown(ctx, link_id, &refusal).await;
+                    }
+                }
+                // choke-ok: held for attribution (replayed through this path,
+                // or refused by name at the budget), or refused by name here.
+                return;
+            }
+            drop_av_unattributed(ctx, link_id, dest, data.as_ref().map_or(0, Vec::len), 1);
+            // choke-ok: counted and named by `drop_av_unattributed`.
+            return;
+        }
+    };
+    let Some(key_id) = key_id else {
+        if data.is_some() {
+            drop_av_unattributed(ctx, link_id, dest, data.as_ref().map_or(0, Vec::len), 1);
+        }
+        // choke-ok: an own-key link is refused by name above, or there was no
+        // frame to drop.
+        return;
+    };
+    match verdicts.lookup(link_id, &key_id, std::time::Instant::now()) {
+        Lookup::Serve { peer, stale, check } => {
+            if let Some(ticket) = check {
+                spawn_av_check(ctx, link_id, ticket);
+            }
+            if stale {
+                count(crate::observability::AV_VERDICT_SERVED_STALE);
+            }
+            deliver_attributed_av(ctx, link_id, dest, data, peer).await;
+        }
+        Lookup::Refused { check } => {
+            if let Some(ticket) = check {
+                spawn_av_check(ctx, link_id, ticket);
+            }
+            if data.is_some() {
+                drop_av_unattributed(ctx, link_id, dest, data.as_ref().map_or(0, Vec::len), 1);
+            }
+        }
+        Lookup::Wait { check } => {
+            if let Some(ticket) = check {
+                spawn_av_check(ctx, link_id, ticket);
+            }
+            let had_frame = data.is_some();
+            if lane == AvLane::Datagram {
+                count(crate::observability::AV_INBOUND_DROPPED_VERDICT_PENDING);
+                datagram_drop_debug(
+                    link_id,
+                    crate::observability::AV_INBOUND_DROPPED_VERDICT_PENDING,
+                    "an A/V datagram on a link whose attribution check is running; live \
+                     media is not held, dropped and counted on the hop",
+                );
+                ctx.av_sink.note_dropped_before_sink(link_id);
+                return;
+            }
+            if verdicts.hold(link_id, data) {
+                if had_frame {
+                    count(crate::observability::AV_INBOUND_HELD_VERDICT_PENDING);
+                }
+                // choke-ok: held for the link's check, replayed in order by
+                // `apply_av_verdict` when it lands (or dropped by name there).
+                return;
+            }
+            if had_frame {
+                count(crate::observability::AV_INBOUND_DROPPED_VERDICT_PENDING);
+                drop_inbound(
+                    Some(link_id),
+                    crate::observability::AV_INBOUND_DROPPED_VERDICT_PENDING,
+                    "an A/V frame on a link whose attribution check is running did not fit \
+                     the link's bounded wait; dropped and counted on the hop",
+                );
+                ctx.av_sink.note_dropped_before_sink(link_id);
+            }
+        }
+    }
+}
+
+/// `n` A/V frames (the last `bytes` long) on `link_id` whose peer did not pass
+/// the #393 gate: counted, named, and counted on the link's hop counter.
+fn drop_av_unattributed(
+    ctx: &EventCtx<'_>,
+    link_id: LinkId,
+    dest: Option<DestinationHash>,
+    bytes: usize,
+    n: u64,
+) {
+    if n == 0 {
+        return;
+    }
+    if let Some(m) = ctx.metrics {
+        m.add_av_plane(DROP_AV_FRAME_UNATTRIBUTED, n);
+    }
+    let detail = format!(
+        "{n} A/V frame(s) (the last {bytes} bytes) on link={link_id:?} dest={} whose peer did \
+         not pass the #393 gate (no LinkIdentified peer and no own dial, or not Rooted∧owns_key \
+         with a hybrid-bound route); not delivered to the A/V sink",
+        dest.map_or_else(|| "-".to_owned(), |d| hex::encode(d.into_bytes())),
+    );
+    drop_inbound(Some(link_id), DROP_AV_FRAME_UNATTRIBUTED, &detail);
+    // Each frame consumed a counter on the sender's side: count it, so the
+    // next ADMITTED frame on this link reports the gap and the consumer's hop
+    // counter skips past it once the binding recovers (Codex on #813).
+    for _ in 0..n {
+        ctx.av_sink.note_dropped_before_sink(link_id);
+    }
+}
+
+/// 46.0 — run THE attribution gate for `link_id`'s `ticket` in a task of its
+/// own, off the event loop, and send the verdict back to it
+/// ([`apply_av_verdict`]). The read is fresh: the verdict's age is its read's.
+fn spawn_av_check(
+    ctx: &EventCtx<'_>,
+    link_id: LinkId,
+    ticket: crate::transport::av_attribution::CheckTicket,
+) {
+    let deps = ctx.owned_gate_deps();
+    let landed = ctx.av_sink.verdicts().sender();
+    tokio::spawn(async move {
+        let read_at = std::time::Instant::now();
+        let verdict = crate::read_caller::scoped(
+            crate::read_caller::Site::TransportAttribution,
+            gate_attribution(deps.deps(), link_id, ticket.key_id.clone(), true),
+        )
+        .await;
+        let _ = landed.send(crate::transport::av_attribution::AvVerdictLanded {
+            link_id,
+            key_id: ticket.key_id,
+            read_at,
+            verdict,
+        });
+    });
+}
+
+static AV_REVOKED_LOG: std::sync::OnceLock<crate::log_throttle::LogThrottle> =
+    std::sync::OnceLock::new();
+
+/// 46.0 — apply one A/V attribution check on the event loop: record the
+/// verdict, replay in order what waited for it, drop what waited by name on a
+/// refusal, and close a link whose peer no longer passes.
+async fn apply_av_verdict(
+    ctx: &EventCtx<'_>,
+    landed: crate::transport::av_attribution::AvVerdictLanded,
+) {
+    use crate::transport::av_attribution::Landed;
+    let crate::transport::av_attribution::AvVerdictLanded {
+        link_id,
+        key_id,
+        read_at,
+        verdict,
+    } = landed;
+    if let Some(m) = ctx.metrics {
+        m.inc_av_plane(crate::observability::AV_VERDICT_CHECKED);
+    }
+    match ctx
+        .av_sink
+        .verdicts()
+        .land(link_id, &key_id, read_at, verdict)
+    {
+        Landed::Ignored => {}
+        Landed::Attributed(held) => {
+            if held.is_empty() {
+                return;
+            }
+            let (dest, _) = resolve_inbound_link(ctx, &link_id).await;
+            for frame in held {
+                deliver_av_frame(ctx, link_id, dest, frame, AvLane::Channel).await;
+            }
+        }
+        Landed::Refused { held, revoked } => {
+            let (dest, _) = resolve_inbound_link(ctx, &link_id).await;
+            drop_av_unattributed(
+                ctx,
+                link_id,
+                dest,
+                0,
+                u64::try_from(held).unwrap_or(u64::MAX),
+            );
+            if revoked {
+                if let Some(m) = ctx.metrics {
+                    m.inc_av_plane(crate::observability::AV_ATTRIBUTION_REVOKED);
+                }
+                if let crate::log_throttle::ThrottleDecision::Emit { suppressed_prev } =
+                    AV_REVOKED_LOG
+                        .get_or_init(|| {
+                            crate::log_throttle::LogThrottle::new(5, Duration::from_mins(1), 256)
+                        })
+                        .check(&key_id)
+                {
+                    tracing::warn!(
+                        link = ?link_id,
+                        peer = %key_id,
+                        suppressed_prev,
+                        "A/V link closed: a refreshed attribution check refused the peer it \
+                         was delivering for (its binding no longer holds)"
+                    );
+                }
+                let _ = ctx.node.close_link(&link_id).await;
+            }
+        }
+    }
+}
+
+/// One A/V frame (or the keyed-link hand-off) whose link passed the gate as
+/// `peer`: stamp the link live, end its link-up, and hand it to the sink.
+async fn deliver_attributed_av(
+    ctx: &EventCtx<'_>,
+    link_id: LinkId,
+    dest: Option<DestinationHash>,
+    data: Option<Vec<u8>>,
+    peer: crate::transport::SourceKeyId,
 ) {
     use crate::transport::av_sink::AvDelivery;
     let count = |label: &'static str| {
         if let Some(m) = ctx.metrics {
             m.inc_av_plane(label);
         }
-    };
-    // The same identified fact the envelope path reads (CC 5.3.3.5 E1): a
-    // binding that landed after the identify attributes the link now.
-    let identified = link_attribution_now(ctx, link_id).await;
-    let candidate = match identified {
-        Some(k) => Some(k),
-        None => ctx
-            .av_dialed_peer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&link_id)
-            .cloned(),
-    };
-    if claim_contradicted(ctx, link_id, candidate.as_deref()).await {
-        // choke-ok: `claim_contradicted` names the refusal through
-        // `drop_inbound` and closes the link.
-        return;
-    }
-    let gated = match candidate {
-        // CIRISEdge#621's rule holds on this plane too: a link's source is
-        // never this node.
-        Some(key_id) if key_id == ctx.local_key_id => None,
-        Some(key_id) => {
-            crate::read_caller::scoped(
-                crate::read_caller::Site::TransportAttribution,
-                gate_attribution(ctx, link_id, key_id),
-            )
-            .await
-        }
-        None => None,
-    };
-    let Some(peer) = gated else {
-        if data.is_none() {
-            // choke-ok: no frame was dropped — a keyed link whose peer is not
-            // attributable YET is handed over once its identify lands (the
-            // `LinkIdentified` arm) or its first frame passes the gate.
-            return;
-        }
-        count(DROP_AV_FRAME_UNATTRIBUTED);
-        let detail = format!(
-            "an A/V frame ({} bytes) on link={link_id:?} dest={} whose peer did not pass the \
-             #393 gate (no LinkIdentified peer and no own dial, or not Rooted∧owns_key with a \
-             hybrid-bound route); not delivered to the A/V sink (CIRISEdge#805)",
-            data.as_ref().map_or(0, Vec::len),
-            dest.map_or_else(|| "-".to_owned(), |d| hex::encode(d.into_bytes())),
-        );
-        drop_inbound(Some(link_id), DROP_AV_FRAME_UNATTRIBUTED, &detail);
-        // The frame consumed a counter on the sender's side: count it, so the
-        // next ADMITTED frame on this link reports the gap and the consumer's
-        // hop counter skips past it once the binding recovers (Codex on #813).
-        if data.is_some() {
-            ctx.av_sink.note_dropped_before_sink(link_id);
-        }
-        return;
     };
     // CIRISEdge#353 / #853 — an attributed A/V frame is proof the peer is alive
     // on THIS link right now: stamp it, exactly as `attribute_and_deliver`
@@ -17923,6 +18307,8 @@ async fn reattribute_to_corroborated_claim(
     }
     ctx.seals.bind_peer(link_id.into_bytes(), &key_id);
     ctx.link_to_peer_key_id.lock().await.insert(link_id, key_id);
+    // 46.0 — an A/V verdict was for the key the link had: judge it again.
+    ctx.av_sink.verdicts().reset(link_id);
     true
 }
 
@@ -17943,7 +18329,7 @@ async fn route_now(ctx: &EventCtx<'_>, link_id: LinkId, is_resource: bool, data:
             attribute_and_deliver(ctx, link_id, dest, plane, data).await;
         }
         InboundPlaneRoute::Av if !is_resource => {
-            deliver_av_frame(ctx, link_id, dest, Some(data)).await;
+            deliver_av_frame(ctx, link_id, dest, Some(data), AvLane::Channel).await;
         }
         InboundPlaneRoute::Av => {
             if let Some(m) = ctx.metrics {
@@ -18051,7 +18437,7 @@ async fn route_datagram(ctx: &EventCtx<'_>, link_id: LinkId, sequence: u32, data
         ctx.av_sink.note_dropped_before_sink(link_id);
         return;
     }
-    deliver_av_frame(ctx, link_id, dest, Some(plain)).await;
+    deliver_av_frame(ctx, link_id, dest, Some(plain), AvLane::Datagram).await;
 }
 
 /// CC 5.3.3.5 E1 — record a link a PEER dialled as awaiting its handshake
@@ -19612,7 +19998,7 @@ async fn link_keyed(ctx: &EventCtx<'_>, link_id: LinkId, claimed: String) {
             bound_keyed_strangers(ctx, link_id).await;
             spawn_first_words(ctx, link_id);
         }
-        LinkPlane::Av => deliver_av_frame(ctx, link_id, dest, None).await,
+        LinkPlane::Av => deliver_av_frame(ctx, link_id, dest, None, AvLane::Channel).await,
         LinkPlane::Scoped => {}
     }
 }
@@ -19898,7 +20284,7 @@ async fn handle_event(event: NodeEvent, ctx: &EventCtx<'_>) {
                 {
                     let (dest, plane) = resolve_inbound_link(ctx, &link_id).await;
                     if plane == LinkPlane::Av {
-                        deliver_av_frame(ctx, link_id, dest, None).await;
+                        deliver_av_frame(ctx, link_id, dest, None, AvLane::Channel).await;
                     }
                 }
             }
@@ -21520,7 +21906,7 @@ pub(super) async fn store_claim_roots_here(
 // argument depends on (decide → re-root → upgrade → report).
 #[allow(clippy::too_many_lines)]
 async fn heal_or_report_attribution_miss(
-    ctx: &EventCtx<'_>,
+    ctx: GateDeps<'_>,
     key_id: &str,
     resolved: Option<(
         ciris_persist::federation::self_at_login::BindingProvenance,
@@ -21529,6 +21915,7 @@ async fn heal_or_report_attribution_miss(
     )>,
     link_id: LinkId,
     suppressed_prev: u64,
+    fresh: bool,
 ) -> Option<crate::transport::SourceKeyId> {
     use ciris_persist::federation::self_at_login::BindingProvenance::Rooted;
     let stored = match ctx.rooting {
@@ -21566,7 +21953,9 @@ async fn heal_or_report_attribution_miss(
         // whose chain does not root here is not laundered.
         if matches!(decision, Some(DivergenceHeal::Upgrade)) {
             let roots_here = match ctx.rooting {
-                Some(rooting) => store_claim_roots_here(rooting, key_id, ctx.hybrid_policy).await,
+                Some(rooting) => {
+                    store_claim_roots_here(&**rooting, key_id, ctx.hybrid_policy).await
+                }
                 None => false,
             };
             if roots_here {
@@ -21598,7 +21987,7 @@ async fn heal_or_report_attribution_miss(
                 );
                 // Item 2 still applies — the heal upgrades item 1 only.
                 if let (Some(d), Some(rooting)) = (dest16, ctx.rooting) {
-                    if binding_exists_cached(ctx.binding_cache, rooting, key_id, d).await {
+                    if binding_exists_cached(ctx.binding_cache, rooting, key_id, d, fresh).await {
                         return crate::transport::SourceKeyId::from_attributed_binding(
                             key_id.to_string(),
                             true,
