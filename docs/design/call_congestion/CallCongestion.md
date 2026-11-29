@@ -1679,7 +1679,136 @@ Layer bytes are FSD 4.1's, with P1's header at 7 B. A 20 ms audio packet with a 
 
 This is the FSD's fallback case: A4 must be restated at 40 ms framing or the bitrate budget raised. P4 as ruled-on does not rescue it. **This goes back to the steward.** The model's recommendation is P1–P3 plus a per-chunk signature plus LBRR at 40 ms. That keeps per-chunk verification, so a relay still forwards nothing it has not verified.
 
+*Corrected by S5.5 below:* the 264 B figure assumed P1's 7 B header. Under the 52 B header CC fixed, the same shape is 260 B of plaintext and does not fit 244 B. The complete set at 40 ms is 12 kbit/s voice with the half-rate copy inside the chunk.
+
 `Envelope.tla` (the Step form: one wire-cost function for the Pacer and the Estimate, fragmenter and reassembly safety, "a relay forwards nothing unverified") is not yet written.
+
+#### S5.5 Audio framing sweep under CC 5.3.3 as ruled (2026-11-29) [calc]
+
+**Fixed by CC.**
+- The 52 B chunk header (so no P1).
+- One chunk per link payload.
+- The 72 B trailer (timestamp and signature) on every chunk, verified by every relay.
+- The chunk's plaintext at most the channel limit less 156 B: 244 B at MTU 500.
+
+So authentication is the per-chunk signature in every row. The chain and TESLA rows are dropped, and "what a relay verifies" is every chunk throughout.
+
+**Plaintext and wire.**
+- Plaintext = header 52 + end-to-end tag 16 + payload + in-chunk redundancy + trailer 72.
+- Wire = plaintext + E1 25 + framing 24 (the "P2+P3" column), or also + token 53 + old hop seal 16 (the "today" column). CC did not rule P2 or P3.
+
+**Assumptions** (inputs, not results):
+- voice payload 16 kbit/s (table a) or 12 kbit/s (table b) is acceptable voice;
+- loss is 5 % independent, or bursty (Gilbert, mean burst 3 packets, 5 % mean);
+- one-way latency 50 ms a hop;
+- per-hop repair = one link retransmit costing a 100 ms RTT (it escapes a burst with probability 1/3);
+- DRED adds 24 B a chunk and recovers from any later chunk inside the deadline.
+
+**Column meanings.**
+- Delivery = the fraction of chunks heard within 400 or 200 ms of capture: from the chunk's own packet, or from a later packet carrying its copy, if that packet arrives within the deadline.
+- Added delay = framing − 20 ms + the look-back the recovery needs (the playout buffer).
+- One-way = framing + look-back + one hop.
+
+**Answers to the two CC conditions.**
+1. **The 264 B was the whole packet,** with P1's 7 B header. Under the ruled 52 B header, 40 ms at 16 kbit/s with an in-chunk half-rate copy is **260 B of plaintext: it does not fit 244 B.** Each framing's plaintext is in the tables below.
+2. **Placement.** In-chunk (codec-level: Opus LBRR/RED/DRED inside the plaintext) costs only the copy's bytes. As a chunk of its own (its own `chunk_seq`, header and trailer) every copy pays 52 + 16 + 72 = 140 B again. That roughly doubles the rate: 40 ms, 16 kbit/s, half-rate copy is 99.6 kbit/s with P2+P3, against 61.8 in-chunk (which does not fit). The own-chunk placement meets A4 nowhere with redundancy.
+
+**Best legal shape per framing** (16 kbit/s unless stated; fits 244 B; P2+P3 wire):
+
+| framing | shape | plaintext | kbit/s | 5 % iid within 400 ms (and 200 ms) | 5 % bursty, 400 ms | 2 hops iid, no repair / repair | one-way |
+|---|---|---|---|---|---|---|---|
+| 20 ms | LBRR in-chunk | 200 B | 99.6 | 0.9975 (0.9975) | 0.967 | 0.9905 / 1.000 | 90 ms |
+| 30 ms | 12 kbit/s, LBRR in-chunk | 207 B | 68.3 | 0.9975 (0.9975) | 0.967 | 0.9905 / 1.000 | 110 ms |
+| 40 ms | **12 kbit/s, LBRR in-chunk** | 230 B | **55.8** | 0.9975 (0.9975) | 0.967 | 0.9905 / 1.000 | 130 ms |
+| 40 ms | 16 kbit/s, DRED in-chunk (if 24 B) | 244 B | 58.6 | 1.000 (0.9999) | 0.997 | 1.000 / 1.000 | 130–370 ms (look-back) |
+| 60 ms | 12 kbit/s, no redundancy (nothing else fits) | 230 B | 37.2 | 0.950 | 0.950 | 0.9025 / 0.995 | 110 ms |
+
+**Which targets hold** (A1/A2's 0.99 within 400 ms is read here as a per-link loss budget; their cells need S3):
+- **20 ms.** A3 holds (0.9975). A4 fails everywhere: at least 87.6 kbit/s even with no redundancy. Smallest change: A4 at 20 ms raised to about 100 kbit/s with P2+P3 (about 128 without).
+- **30 ms.** A3 holds. A4 fails by 4 kbit/s (68.3 at 12 kbit/s). Smallest change: A4 to 70 kbit/s, or accept 12 kbit/s voice.
+- **40 ms (the restated A4).** A3 and A4 both hold only at 12 kbit/s voice with an in-chunk half-rate copy and P2+P3: 230 B, 55.8 kbit/s. At 16 kbit/s the in-chunk copy overflows 244 B. Without P2+P3 it is 69.6 kbit/s, so **A4 at 40 ms needs P2+P3** (or A4 at about 70 kbit/s). DRED at 16 kbit/s fits exactly at 244 B and holds A3 even under bursty loss, but only on the 24 B assumption and with a deep playout buffer.
+- **60 ms.** 16 kbit/s does not fit even bare (260 B). At 12 kbit/s there is no room for redundancy, so A3 fails (0.95).
+- **Bursty loss.** Bursty 5 % (mean burst 3) breaks A3 for every one-copy scheme (0.967). Only distance 1 and 2, or DRED, reach 0.98, and at 40 ms none of those fits in-chunk except DRED.
+- **Two relay hops.** Two hops at 5 % each, without per-hop repair, give 0.9905 with one copy. A retransmit per hop restores 1.000 at iid but costs 100 ms a hop.
+
+**The 150 ms conversational figure** (ITU-T G.114's one-way preference).
+- 20 and 30 ms rows: one-way 90–110 ms on one hop, inside 150.
+- 40 ms with one copy: 130 ms on one hop. A second hop (+50) takes it to 180 ms, and per-hop repair to about 380 ms.
+- So at 40 ms, 150 ms holds for one hop, no repair. DRED's depth and any repair are incompatible with it.
+
+A 150 ms staleness ruling would therefore favour 20–30 ms framing and push the cost onto A4. A 400 ms ruling leaves 40 ms with one in-chunk copy as the leanest complete set.
+
+**Table S5.5a, 16 kbit/s voice**, every chunk signed (CC 5.3.3), relay verifies every chunk
+| framing | redundancy | placement | plaintext per chunk (hdr+tag+payload+red+trailer) | fits 244 | wire kbit/s P2+P3 / today | 1 hop iid 400/200 | 1 hop burst 400/200 | 2 hops iid 400 (no repair / repair) | 2 hops burst 400 (no repair / repair) | added delay vs 20 ms | one-way est. |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 20 | none | - | 180 (52+16+40+0+72) | yes | 91.6 / 119.2 | 0.9500 / 0.9500 | 0.9500 / 0.9500 | 0.9025 / 0.9950 | 0.9025 / 0.9344 | 0 ms | 70 ms |
+| 20 | RED d1 | in-chunk | 220 (52+16+40+40+72) | yes | 107.6 / 135.2 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 20 ms | 90 ms |
+| 20 | RED d1 | own-chunk | 180 + 180 (52+16+40+40+72) | yes | 183.2 / 238.4 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 20 ms | 90 ms |
+| 20 | RED d1+d2 | in-chunk | 260 (52+16+40+80+72) | **no** | 123.6 / 151.2 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9709 | 40 ms | 110 ms |
+| 20 | RED d1+d2 | own-chunk | 180 + 180 + 180 (52+16+40+80+72) | yes | 274.8 / 357.6 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9709 | 40 ms | 110 ms |
+| 20 | LBRR d1 | in-chunk | 200 (52+16+40+20+72) | yes | 99.6 / 127.2 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 20 ms | 90 ms |
+| 20 | LBRR d1 | own-chunk | 180 + 160 (52+16+40+20+72) | yes | 175.2 / 230.4 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 20 ms | 90 ms |
+| 20 | DRED | in-chunk | 204 (52+16+40+24+72) | yes | 101.2 / 128.8 | 1.0000 / 1.0000 | 0.9999 / 0.9956 | 1.0000 / 1.0000 | 0.9997 / 0.9871 | 320 ms | 390 ms |
+| 30 | none | - | 200 (52+16+60+0+72) | yes | 66.4 / 84.8 | 0.9500 / 0.9500 | 0.9500 / 0.9500 | 0.9025 / 0.9950 | 0.9025 / 0.9344 | 10 ms | 80 ms |
+| 30 | RED d1 | in-chunk | 260 (52+16+60+60+72) | **no** | 82.4 / 100.8 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 40 ms | 110 ms |
+| 30 | RED d1 | own-chunk | 200 + 200 (52+16+60+60+72) | yes | 132.8 / 169.6 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 40 ms | 110 ms |
+| 30 | RED d1+d2 | in-chunk | 320 (52+16+60+120+72) | **no** | 98.4 / 116.8 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9709 | 70 ms | 140 ms |
+| 30 | RED d1+d2 | own-chunk | 200 + 200 + 200 (52+16+60+120+72) | yes | 199.2 / 254.4 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9709 | 70 ms | 140 ms |
+| 30 | LBRR d1 | in-chunk | 230 (52+16+60+30+72) | yes | 74.4 / 92.8 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 40 ms | 110 ms |
+| 30 | LBRR d1 | own-chunk | 200 + 170 (52+16+60+30+72) | yes | 124.8 / 161.6 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 40 ms | 110 ms |
+| 30 | DRED | in-chunk | 224 (52+16+60+24+72) | yes | 72.8 / 91.2 | 1.0000 / 1.0000 | 0.9991 / 0.9901 | 1.0000 / 1.0000 | 0.9975 / 0.9709 | 310 ms | 380 ms |
+| 40 | none | - | 220 (52+16+80+0+72) | yes | 53.8 / 67.6 | 0.9500 / 0.9500 | 0.9500 / 0.9500 | 0.9025 / 0.9950 | 0.9025 / 0.9344 | 20 ms | 90 ms |
+| 40 | RED d1 | in-chunk | 300 (52+16+80+80+72) | **no** | 69.8 / 83.6 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 60 ms | 130 ms |
+| 40 | RED d1 | own-chunk | 220 + 220 (52+16+80+80+72) | yes | 107.6 / 135.2 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 60 ms | 130 ms |
+| 40 | RED d1+d2 | in-chunk | 380 (52+16+80+160+72) | **no** | 85.8 / 99.6 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9563 | 100 ms | 170 ms |
+| 40 | RED d1+d2 | own-chunk | 220 + 220 + 220 (52+16+80+160+72) | yes | 161.4 / 202.8 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9563 | 100 ms | 170 ms |
+| 40 | LBRR d1 | in-chunk | 260 (52+16+80+40+72) | **no** | 61.8 / 75.6 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 60 ms | 130 ms |
+| 40 | LBRR d1 | own-chunk | 220 + 180 (52+16+80+40+72) | yes | 99.6 / 127.2 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 60 ms | 130 ms |
+| 40 | DRED | in-chunk | 244 (52+16+80+24+72) | yes | 58.6 / 72.4 | 1.0000 / 0.9999 | 0.9971 / 0.9778 | 1.0000 / 1.0000 | 0.9914 / 0.9563 | 300 ms | 370 ms |
+| 60 | none | - | 260 (52+16+120+0+72) | **no** | 41.2 / 50.4 | 0.9500 / 0.9500 | 0.9500 / 0.9500 | 0.9025 / 0.9950 | 0.9025 / 0.9344 | 40 ms | 110 ms |
+| 60 | RED d1 | in-chunk | 380 (52+16+120+120+72) | **no** | 57.2 / 66.4 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 0.9950 | 0.9350 / 0.9344 | 100 ms | 170 ms |
+| 60 | RED d1 | own-chunk | 260 + 260 (52+16+120+120+72) | **no** | 82.4 / 100.8 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 0.9950 | 0.9350 / 0.9344 | 100 ms | 170 ms |
+| 60 | RED d1+d2 | in-chunk | 500 (52+16+120+240+72) | **no** | 73.2 / 82.4 | 0.9999 / 0.9975 | 0.9778 / 0.9667 | 0.9991 / 0.9950 | 0.9567 / 0.9344 | 160 ms | 230 ms |
+| 60 | RED d1+d2 | own-chunk | 260 + 260 + 260 (52+16+120+240+72) | **no** | 123.6 / 151.2 | 0.9999 / 0.9975 | 0.9778 / 0.9667 | 0.9991 / 0.9950 | 0.9567 / 0.9344 | 160 ms | 230 ms |
+| 60 | LBRR d1 | in-chunk | 320 (52+16+120+60+72) | **no** | 49.2 / 58.4 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 0.9950 | 0.9350 / 0.9344 | 100 ms | 170 ms |
+| 60 | LBRR d1 | own-chunk | 260 + 200 (52+16+120+60+72) | **no** | 74.4 / 92.8 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 0.9950 | 0.9350 / 0.9344 | 100 ms | 170 ms |
+| 60 | DRED | in-chunk | 284 (52+16+120+24+72) | **no** | 44.4 / 53.6 | 1.0000 / 0.9975 | 0.9901 / 0.9667 | 1.0000 / 0.9950 | 0.9807 / 0.9344 | 280 ms | 350 ms |
+
+**Table S5.5b, 12 kbit/s voice**, every chunk signed (CC 5.3.3), relay verifies every chunk
+| framing | redundancy | placement | plaintext per chunk (hdr+tag+payload+red+trailer) | fits 244 | wire kbit/s P2+P3 / today | 1 hop iid 400/200 | 1 hop burst 400/200 | 2 hops iid 400 (no repair / repair) | 2 hops burst 400 (no repair / repair) | added delay vs 20 ms | one-way est. |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 20 | none | - | 170 (52+16+30+0+72) | yes | 87.6 / 115.2 | 0.9500 / 0.9500 | 0.9500 / 0.9500 | 0.9025 / 0.9950 | 0.9025 / 0.9344 | 0 ms | 70 ms |
+| 20 | RED d1 | in-chunk | 200 (52+16+30+30+72) | yes | 99.6 / 127.2 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 20 ms | 90 ms |
+| 20 | RED d1 | own-chunk | 170 + 170 (52+16+30+30+72) | yes | 175.2 / 230.4 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 20 ms | 90 ms |
+| 20 | RED d1+d2 | in-chunk | 230 (52+16+30+60+72) | yes | 111.6 / 139.2 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9709 | 40 ms | 110 ms |
+| 20 | RED d1+d2 | own-chunk | 170 + 170 + 170 (52+16+30+60+72) | yes | 262.8 / 345.6 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9709 | 40 ms | 110 ms |
+| 20 | LBRR d1 | in-chunk | 185 (52+16+30+15+72) | yes | 93.6 / 121.2 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 20 ms | 90 ms |
+| 20 | LBRR d1 | own-chunk | 170 + 155 (52+16+30+15+72) | yes | 169.2 / 224.4 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 20 ms | 90 ms |
+| 20 | DRED | in-chunk | 194 (52+16+30+24+72) | yes | 97.2 / 124.8 | 1.0000 / 1.0000 | 0.9999 / 0.9956 | 1.0000 / 1.0000 | 0.9997 / 0.9871 | 320 ms | 390 ms |
+| 30 | none | - | 185 (52+16+45+0+72) | yes | 62.4 / 80.8 | 0.9500 / 0.9500 | 0.9500 / 0.9500 | 0.9025 / 0.9950 | 0.9025 / 0.9344 | 10 ms | 80 ms |
+| 30 | RED d1 | in-chunk | 230 (52+16+45+45+72) | yes | 74.4 / 92.8 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 40 ms | 110 ms |
+| 30 | RED d1 | own-chunk | 185 + 185 (52+16+45+45+72) | yes | 124.8 / 161.6 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 40 ms | 110 ms |
+| 30 | RED d1+d2 | in-chunk | 275 (52+16+45+90+72) | **no** | 86.4 / 104.8 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9709 | 70 ms | 140 ms |
+| 30 | RED d1+d2 | own-chunk | 185 + 185 + 185 (52+16+45+90+72) | yes | 187.2 / 242.4 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9709 | 70 ms | 140 ms |
+| 30 | LBRR d1 | in-chunk | 207 (52+16+45+22+72) | yes | 68.3 / 86.7 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 40 ms | 110 ms |
+| 30 | LBRR d1 | own-chunk | 185 + 162 (52+16+45+22+72) | yes | 118.7 / 155.5 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 40 ms | 110 ms |
+| 30 | DRED | in-chunk | 209 (52+16+45+24+72) | yes | 68.8 / 87.2 | 1.0000 / 1.0000 | 0.9991 / 0.9901 | 1.0000 / 1.0000 | 0.9975 / 0.9709 | 310 ms | 380 ms |
+| 40 | none | - | 200 (52+16+60+0+72) | yes | 49.8 / 63.6 | 0.9500 / 0.9500 | 0.9500 / 0.9500 | 0.9025 / 0.9950 | 0.9025 / 0.9344 | 20 ms | 90 ms |
+| 40 | RED d1 | in-chunk | 260 (52+16+60+60+72) | **no** | 61.8 / 75.6 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 60 ms | 130 ms |
+| 40 | RED d1 | own-chunk | 200 + 200 (52+16+60+60+72) | yes | 99.6 / 127.2 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 60 ms | 130 ms |
+| 40 | RED d1+d2 | in-chunk | 320 (52+16+60+120+72) | **no** | 73.8 / 87.6 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9563 | 100 ms | 170 ms |
+| 40 | RED d1+d2 | own-chunk | 200 + 200 + 200 (52+16+60+120+72) | yes | 149.4 / 190.8 | 0.9999 / 0.9999 | 0.9778 / 0.9778 | 0.9991 / 1.0000 | 0.9567 / 0.9563 | 100 ms | 170 ms |
+| 40 | LBRR d1 | in-chunk | 230 (52+16+60+30+72) | yes | 55.8 / 69.6 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 60 ms | 130 ms |
+| 40 | LBRR d1 | own-chunk | 200 + 170 (52+16+60+30+72) | yes | 93.6 / 121.2 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 1.0000 | 0.9350 / 0.9563 | 60 ms | 130 ms |
+| 40 | DRED | in-chunk | 224 (52+16+60+24+72) | yes | 54.6 / 68.4 | 1.0000 / 0.9999 | 0.9971 / 0.9778 | 1.0000 / 1.0000 | 0.9914 / 0.9563 | 300 ms | 370 ms |
+| 60 | none | - | 230 (52+16+90+0+72) | yes | 37.2 / 46.4 | 0.9500 / 0.9500 | 0.9500 / 0.9500 | 0.9025 / 0.9950 | 0.9025 / 0.9344 | 40 ms | 110 ms |
+| 60 | RED d1 | in-chunk | 320 (52+16+90+90+72) | **no** | 49.2 / 58.4 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 0.9950 | 0.9350 / 0.9344 | 100 ms | 170 ms |
+| 60 | RED d1 | own-chunk | 230 + 230 (52+16+90+90+72) | yes | 74.4 / 92.8 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 0.9950 | 0.9350 / 0.9344 | 100 ms | 170 ms |
+| 60 | RED d1+d2 | in-chunk | 410 (52+16+90+180+72) | **no** | 61.2 / 70.4 | 0.9999 / 0.9975 | 0.9778 / 0.9667 | 0.9991 / 0.9950 | 0.9567 / 0.9344 | 160 ms | 230 ms |
+| 60 | RED d1+d2 | own-chunk | 230 + 230 + 230 (52+16+90+180+72) | yes | 111.6 / 139.2 | 0.9999 / 0.9975 | 0.9778 / 0.9667 | 0.9991 / 0.9950 | 0.9567 / 0.9344 | 160 ms | 230 ms |
+| 60 | LBRR d1 | in-chunk | 275 (52+16+90+45+72) | **no** | 43.2 / 52.4 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 0.9950 | 0.9350 / 0.9344 | 100 ms | 170 ms |
+| 60 | LBRR d1 | own-chunk | 230 + 185 (52+16+90+45+72) | yes | 68.4 / 86.8 | 0.9975 / 0.9975 | 0.9667 / 0.9667 | 0.9905 / 0.9950 | 0.9350 / 0.9344 | 100 ms | 170 ms |
+| 60 | DRED | in-chunk | 254 (52+16+90+24+72) | **no** | 40.4 / 49.6 | 1.0000 / 0.9975 | 0.9901 / 0.9667 | 1.0000 / 0.9950 | 0.9807 / 0.9344 | 280 ms | 350 ms |
 
 ## Decision table
 

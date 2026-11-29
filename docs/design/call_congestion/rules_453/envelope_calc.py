@@ -183,3 +183,153 @@ def search():
 
 if __name__ == "__main__":
     search()
+
+
+# ================================================================ S5.5 the framing sweep (CC's fixed layers)
+# CC 5.3.3 as ruled 2026-11-29: the 52 B chunk header is fixed (no P1), one
+# chunk per link payload, the 72 B trailer (source timestamp + signature) on
+# every chunk, verified by every relay, and the frame's PLAINTEXT within the
+# link's channel limit less 156 B (244 B at MTU 500). The end-to-end tag (16)
+# is inside that plaintext. On the wire the link adds E1 (25) and framing
+# (24), plus the transport token (53) and the old hop seal (16) unless P2/P3.
+#
+# Assumptions (stated, not measured): voice payload bitrate 16 kbit/s (12 and
+# 24 shown); per-hop one-way network latency 50 ms; per-hop repair = one
+# link-level retransmit costing one hop RTT (100 ms); DRED adds 24 B a chunk
+# and recovers any lost chunk from any later chunk within 1 s; the decoder
+# holds a chunk for as long as its recovery needs (the look-back).
+
+PT_LIMIT = 244
+LINK_P23 = 25 + 24
+LINK_TODAY = 25 + 24 + 53 + 16
+HDR = 52
+TRL = 72
+TAG = 16
+HOP_MS = 50
+RTT_MS = 100
+
+# redundancy: (name, carriers as distances, extra payload bytes as a function of the payload)
+REDS = [
+    ("none",      (),            lambda pl, fr: 0),
+    ("RED d1",    (1,),          lambda pl, fr: pl),
+    ("RED d1+d2", (1, 2),        lambda pl, fr: 2 * pl),
+    ("LBRR d1",   (1,),          lambda pl, fr: pl // 2),
+    ("DRED",      tuple(range(1, 51)), lambda pl, fr: 24),
+]
+
+
+def gilbert(p_loss, burst):
+    """good->bad q, bad->bad r with mean burst `burst` and stationary loss p_loss."""
+    r = 1 - 1 / burst
+    q = (1 - r) * p_loss / (1 - p_loss)
+    return q, r
+
+
+def p_all_lost(offsets, model):
+    """P(every packet at these offsets (sorted, from 0) is lost)."""
+    if model[0] == "iid":
+        p = model[1]
+        return p ** len(offsets)
+    _, q, r = model
+    pl = q / (q + 1 - r)                      # stationary
+    # Markov chain over packet indices 0..max; track P(state, all needed lost so far)
+    need = set(offsets)
+    good, bad = 1 - pl, pl
+    if 0 in need:
+        good = 0.0
+    for i in range(1, max(offsets) + 1):
+        g2 = good * (1 - q) + bad * (1 - r)
+        b2 = good * q + bad * r
+        good, bad = g2, b2
+        if i in need:
+            good = 0.0
+    return good + bad
+
+
+def compose(model, hops, repair):
+    """the per-packet end-to-end loss model over `hops` hops (bursty hops are
+    approximated by a Gilbert chain with the composed mean loss and the same
+    mean burst; repair turns each hop's loss p into p^2)."""
+    if model[0] == "iid":
+        p = model[1]
+        ph = p * p if repair else p
+        return ("iid", 1 - (1 - ph) ** hops)
+    _, p, burst = model
+    ph = p * p if repair else p             # a retransmit after a hop RTT escapes a short burst only partly:
+    if repair:                              # in a burst of mean 3 the retry is lost with prob r
+        q, r = gilbert(p, burst)
+        ph = p * r
+    pe = 1 - (1 - ph) ** hops
+    q, r = gilbert(pe, burst)
+    return ("ge", q, r)
+
+
+def delivery(carriers, frame_ms, model, deadline_ms, hops, repair):
+    """fraction of chunks heard within the deadline: own packet, or a carrier
+    at distance d (arriving d frames later) within the deadline."""
+    base = frame_ms + hops * HOP_MS + (hops * RTT_MS if repair else 0)
+    offs = [0] + [d for d in carriers if base + d * frame_ms <= deadline_ms]
+    if base > deadline_ms:
+        return 0.0
+    return 1 - p_all_lost(sorted(offs), model)
+
+
+def lookback(carriers, frame_ms, deadline_ms, hops, repair):
+    base = frame_ms + hops * HOP_MS + (hops * RTT_MS if repair else 0)
+    usable = [d for d in carriers if base + d * frame_ms <= deadline_ms]
+    return (max(usable) if usable else 0) * frame_ms
+
+
+def sweep(rate_kbps=16):
+    rows = []
+    for fr in (20, 30, 40, 60):
+        pl = rate_kbps * fr // 8
+        for name, car, extra in REDS:
+            for place in (("in-chunk", "own-chunk") if name != "none" else ("-",)):
+                ex = extra(pl, fr)
+                if place == "own-chunk" and name == "DRED":
+                    continue
+                if place == "own-chunk":
+                    copies = len(car) if name != "LBRR d1" else 1
+                    pt_main = HDR + TAG + pl + TRL
+                    pt_red = HDR + TAG + (ex // max(1, copies)) + TRL
+                    pts = [pt_main] + [pt_red] * copies
+                else:
+                    pts = [HDR + TAG + pl + ex + TRL]
+                fits = all(x <= PT_LIMIT for x in pts)
+                wire23 = sum(x + LINK_P23 for x in pts)
+                wiret = sum(x + LINK_TODAY for x in pts)
+                cells = []
+                for model in (("iid", 0.05), ("ge", 0.05, 3)):
+                    for dl in (400, 200):
+                        mdl = model if model[0] == "iid" else ("ge",) + gilbert(0.05, 3)
+                        d1 = delivery(car, fr, mdl, dl, 1, False)
+                        d2 = delivery(car, fr, compose(model, 2, False), dl, 2, False)
+                        d2r = delivery(car, fr, compose(model, 2, True), dl, 2, True)
+                        cells.append((d1, d2, d2r))
+                lb = lookback(car, fr, 400, 1, False)
+                rows.append(dict(fr=fr, red=name, place=place, pl=pl, ex=ex, pts=pts, fits=fits,
+                                 kb23=wire23 * 8 / fr, kbt=wiret * 8 / fr, cells=cells,
+                                 delay=fr - 20 + lb, oneway=fr + lb + HOP_MS))
+    return rows
+
+
+def table(rate_kbps=16):
+    rows = sweep(rate_kbps)
+    print(f"\nS5.5 framing sweep, {rate_kbps} kbit/s voice, every chunk signed (CC 5.3.3), relay verifies every chunk")
+    print("| framing | redundancy | placement | plaintext per chunk (hdr+tag+payload+red+trailer) | fits 244 | wire kbit/s P2+P3 / today "
+          "| 1 hop iid 400/200 | 1 hop burst 400/200 | 2 hops iid 400 (no repair / repair) | 2 hops burst 400 (no repair / repair) "
+          "| added delay vs 20 ms | one-way est. |")
+    print("|" + "---|" * 12)
+    for r in rows:
+        (i4, i2, b4, b2) = r["cells"]
+        pt = " + ".join(str(x) for x in r["pts"])
+        print(f"| {r['fr']} | {r['red']} | {r['place']} | {pt} (52+16+{r['pl']}+{r['ex']}+72) | "
+              f"{'yes' if r['fits'] else '**no**'} | {r['kb23']:.1f} / {r['kbt']:.1f} | "
+              f"{i4[0]:.4f} / {i2[0]:.4f} | {b4[0]:.4f} / {b2[0]:.4f} | {i4[1]:.4f} / {i4[2]:.4f} | "
+              f"{b4[1]:.4f} / {b4[2]:.4f} | {r['delay']} ms | {r['oneway']} ms |")
+
+
+if __name__ == "__main__":
+    for rate in (16, 12, 24):
+        table(rate)
