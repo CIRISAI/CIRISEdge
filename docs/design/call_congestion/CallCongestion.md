@@ -1893,9 +1893,21 @@ The candidate is not blocked on this count. **The condition it rests on:** every
 
 **(b) Detection by the selector is unchanged:** within 5 s of S's death in every variant, and not within 4 s in any. The leg-level detection is a different matter. It is the gap between Channel messages plus the retry ladder, and is not modelled here. On a shed child's leg it is up to 3.5 s plus the ladder, against 1 s plus the ladder before the hold: **at most 2.5 s later** [calc]. The grace variant buys back that 2.5 s only for its grace period.
 
-#### The onion tier for 46: Route.tla, RouteWalk.tla, RouteProbe.tla, RoutePublish.tla (written; TLC queued)
+#### The onion tier for 46: Route.tla, RouteWalk.tla, RouteProbe.tla, RoutePublish.tla
 
-These are built to the Constitution's reading of 2026-11-29 (`FSD/TRANSPORT_PRIMITIVES.md` 7.3) in Step + Env form. Every property is paired with a reach invariant that is expected to be violated. **None of them is TLC-checked yet**: the box is reserved for persist, and the rows (RA-, RW-, RP-, RU-) are queued.
+These are built to the Constitution's reading of 2026-11-29 (`FSD/TRANSPORT_PRIMITIVES.md` 7.3) in Step + Env form. Every property is paired with a reach invariant that is expected to be violated. **TLC status (2026-11-29).**
+- **Route.tla is checked.** The spec passes all eight properties (117,611 distinct states, depth 15). The shipped variant fails six:
+  - ResendAfterHold, depth 5;
+  - RatesBeforeDecap, depth 4;
+  - ExitNeverTrims, depth 4;
+  - ExitHoldsNothing, depth 3;
+  - NoMailboxIn46, depth 3;
+  - AnonymousNeverRelays, depth 4.
+
+  It passes ReplayRefused and RefusalsCounted. Every reach pair is violated in both variants.
+- **RouteProbe.tla is checked.** `cover` passes both properties. `echo` and `returnh3` fail NoRelayBothEnds (depth 3) and OnlyGuardSeesSource (depth 2).
+- **RoutePublish.tla is checked for two variants.** `fireforget` fails PublishDelivers and SenderLearns. `sameroute` fails FreshRoutePerRetry. The `spec` row is to be rerun after the no-route fix.
+- **RouteWalk.tla is not yet checked;** it is queued.
 
 **Route.tla: the relay accept order, the exit, and the anonymous node.**
 - Accept order, step by step:
