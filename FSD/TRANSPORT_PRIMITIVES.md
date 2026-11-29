@@ -291,7 +291,115 @@ LXMF is kept only if interoperation with stock LXMF apps is wanted. If so it ado
 leviculum's propagation node in place of edge's own, fixes the key mismatch, and needs a
 request lane on a shaped link.
 
-## 8. Risks named now
+## 8. Two tiers of decision, and the shape every spec takes
+
+Added 2026-11-29 (steward: observation events; "this should fall cleanly out of the enhanced
+formalizations").
+
+### 8.1 The line
+
+A decision is the kernel's when two honest nodes holding the same signed rows must reach the
+same answer. It is the transport's when it depends on what only this node observed: bytes,
+timing, a link's behaviour. The kernel's guarantee (the same rows give the same answer in any
+arrival order) holds because it reads nothing else, so a measurement cannot enter it as a
+measurement. It can enter as an event that has been written down.
+
+| | Slow tier: the causal kernel | Fast tier: the transport core |
+|---|---|---|
+| Input | Signed rows, the node's key, the clock for windows | An ordered stream of local observation events, each with the node's own instant |
+| Order | Any arrival order gives the same answer | The order is the information |
+| Kept | A grow-only set, purged when settled | A bounded window; nothing is stored or served |
+| Others' word | A row by a named key | Testimony: it may lower, never raise |
+| Checked by | Lean, and the kernel's models | TLA+ and the calibrated simulation |
+| Decides | Who is in the room, who may publish and under which key, what a peer is entitled to and lacks, who has consented to relay or to hold, whether a call is open, what the node owes, the constants that bind both ends | When and how fast to send, what to drop at its deadline, which parent, when to shed, when a link is dead, how to recover a loss |
+
+Outside both: the I/O itself and the cryptography.
+
+**The bridge.** The fast tier reads the kernel's answers as events (a member joined, a key
+ended, relay consent stands). It emits rate-limited summaries as signed observation rows in the
+registered families (`observation:`, `peer_reachability:`, `capacity_assurance:`), which the
+kernel counts as testimony with deny-only weight.
+
+### 8.2 The transport core
+
+One pure function per primitive, with the kernel's discipline: no I/O, no clock of its own, no
+cryptography, no allocation it does not bound.
+
+```
+step(state, event) -> (state', commands)
+```
+
+Edge and leviculum are the shell: they turn the wire, the store and the kernel into events, and
+carry out the commands. `BudgetCore` in `egress_budget.rs` already has this shape. The receive
+gate, the selector and the pacer do not.
+
+What this gives: the code of a primitive is the transition function of its spec; a field
+failure is an event log that replays to the same decisions; and a recorded run is checked
+against the spec (trace conformance) in CI.
+
+### 8.3 The shape of a spec
+
+Every Level 0 spec is written in three parts, so the code falls out of it.
+
+1. **`Step(s, e)`**: a pure operator from the primitive's own state and one event to the new
+   state and a sequence of commands. No primed variables, no reference to the world's state, no
+   variant switch inside it. Each variant is its own operator (`StepShipped4531`, `StepSpec`).
+   This operator is the code contract.
+2. **`Env`**: the world, as separate actions that produce events and consume commands: a path
+   with a cap, a store with a latency, peers that lie or go silent. The world's variables are
+   not visible to `Step` except through events.
+3. **Properties** of the composed system, each able to fail, each with the variant that fails
+   it. No property is `TRUE`, and none is true by the construction of the step.
+
+Level 1 is then the product of several `Step` operators over shared events and commands, with
+no rewriting.
+
+**Where the first eight specs stand (d610ae53).** They reproduce the field failures and their
+fixed forms pass, which is what they were written to show. They are scenario models: one
+`Tick` action holds the world and the controller together, the variants are a switch inside
+it, and some inputs are oracles (the first child report is the cap itself). One property is
+`TRUE` (`Liveness.tla`, `ExcuseNotWithheld`). They are restated in the shape above before any
+code is written from them.
+
+### 8.4 The event and command vocabulary (first draft, from the eight specs)
+
+**Events in.**
+
+| Event | From | Used by |
+|---|---|---|
+| `Tick(now)` | the shell's timer | all |
+| `UnitOffered(flow, class, len, deadline)` | the host or a forwarder | P-PACE, P-SRC |
+| `UnitHandedOff(id, class, len, sched_wait)` | the socket hand-off | P-EST, P-PACE |
+| `UnitProved(id)` | the link's proof | P-EST, P-LIVE |
+| `SendRefused(id, by)` (the pacer or the link) | the scheduler | P-PACE, P-EST (never as congestion) |
+| `UnitArrived(link, flow, seq, len, sent_stamp)` | the wire | P-RECV, P-FEED |
+| `ReportArrived(child, wire_bytes, span)` | a direct child | P-EST (lower-only, at cuts) |
+| `OfferArrived(peer, backlog_word)` | a peer | P-LIVE, P-TREE |
+| `StampArrived(publisher, epoch, seq, sig_ok)` | a publisher, direct or relayed | P-LIVE |
+| `DialStarted / DialOpened / DialNoPath(peer)` | leviculum | P-PATH |
+| `LinkOpened(peer, inbound) / LinkClosed(link, why)` | leviculum | P-PATH, P-LIVE |
+| `EpochRolled(group)` | the key schedule | P-PATH, P-CTX |
+| `VerdictLanded(key, attributed, read_started)` / `CheckLost(key)` | the kernel's held view, through the store | P-RECV |
+| `StandingChanged(key, relation, stands)` | the kernel | P-TREE, P-ADMIT, P-HOLD |
+
+**Commands out.**
+
+| Command | Carried out by |
+|---|---|
+| `Deliver(unit)`, `Hold(unit)`, `Drop(unit, name)` | the receive path |
+| `StartCheck(key)` | the store, off the loop |
+| `Dial(peer)`, `CloseLink(link, name)` | leviculum |
+| `SetRate(r or none)`, `SetPace(p or none)`, `Charge(len)` | the pacer |
+| `Admit(child)`, `Shed(child)`, `Move(parent)` | the tree |
+| `SendReport(parent, wire_bytes, span)`, `SendStamp`, `Forward(stamp)` | the wire |
+| `Target(flow, bps)`, `Resync(flow)` | the host |
+| `Refuse(name)`, `Count(name)` | telemetry |
+| `Observe(family, subject, value)` (a signed summary, rate-limited) | the kernel, as a row |
+
+The vocabulary is fixed when the restated specs agree on it: an event or command that only
+one spec uses, and no property needs, is removed.
+
+## 9. Risks named now
 
 - **Generalising too early.** A primitive is admitted to the final list only if at least two
   kinds of traffic use it in a model that passes.
