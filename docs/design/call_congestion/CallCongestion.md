@@ -992,6 +992,349 @@ Verdicts are for this design. Each item gives the source, the mechanism and publ
 | P-CTX | **Adopt as its own primitive.** | SFrame and MoQ both derive the nonce and context from IDs. |
 | P-ADMIT | Gains the **Liu et al. feasibility test** (Σ spare ≥ (N−1)·r) for the tree. | |
 
+## Calls at the state of the art (S1–S8)
+
+The method follows the 2026-11-29 ruling: every piece gets a formal TLA+ spec with TLC-checked properties before any code, and the simulation stays for the numbers. The specs follow the primitives of `FSD/TRANSPORT_PRIMITIVES.md`:
+
+| row | spec | primitive |
+|---|---|---|
+| M1 | `Receive.tla` | P-RECV |
+| M2 | `LinkPath.tla` | P-PATH |
+| M3 | `Tree.tla` | P-TREE |
+| M4 + M5 reading | `Estimate.tla` | P-EST |
+| M5 pacer | `Pacer.tla` | P-PACE |
+| M6 | `Feedback.tla` | P-FEED × P-EST |
+| M7 | `Classes.tla` | P-PACE's classifier |
+| M8 | `Liveness.tla` | P-LIVE |
+
+Every spec:
+- takes the flow's declared needs (deadline, delivery, adaptivity, fan-out) as parameters, never "audio" or "video";
+- flags any call-only state;
+- ends with (a) its interface, (b) its named invariants, (c) the as-built variant failing where the field failed, and (d) a code contract.
+
+Constants and variables in the contract are named 1:1 with the Rust they become, and property names double as witness names. A later disagreement between code and model comes back as a trace, and is reproduced in the spec first.
+
+All runs used TLC 2.19 through the grace scheduler at priority low with a 1 GB declared peak, one job at a time, one invariant per run (`run_rules.py --split`, rows in `rows_453.py`). Step = 250 ms unless stated.
+
+### Level 0 primitive specs (M1–M8)
+
+#### M1 Receive.tla (P-RECV): the receive loop's attribution gate
+
+**Spec.** One link, one flow, the attribution gate on its receive path. The flow's needs enter as `Hold`:
+- `Hold = TRUE`: units may wait (delivery ordered or any, with no deadline shorter than a check). They are held while the verdict is pending and replayed in order.
+- `Hold = FALSE`: a short deadline and newest-wins delivery. Units are dropped and counted while pending.
+
+Read latency (0.25–1.5 s) and loss (a check that never lands) are nondeterministic, and the store revokes the peer at a chosen tick. Call-only state: none.
+
+**Variants.**
+- `asbuilt` (v45.3.1): a cache miss awaits the store read inside the loop (`deliver_av_frame → gate_attribution → binding_exists_cached`).
+- `spec` (rx 286179e5, `av_attribution.rs.draft`): the verdict is (peer | refused, read_at = when the read started).
+  - age < REFRESH_AFTER (1 s): serve.
+  - Up to SERVE_MAX (3 s): serve stale and start one refresh.
+  - Past that, or none: Wait.
+  - `start_check` refuses while a check started less than CHECK_RETRY (5 s) ago is in flight, and `land()` clears it.
+  - Land rules: only the newest check for the current key applies, never one older than the verdict. Attributed → replay. Refused → drop the held units. Refused after attributed → revocation (the link closes).
+- `fixed`: `spec`, except that a check is presumed lost after RetryAfterFail = 1 s, not 5 s.
+
+| property | asbuilt | spec | fixed |
+|---|---|---|---|
+| LoopNeverBlocks (no loop turn longer than one tick) | **FAIL**, depth 2 | pass | pass |
+| NoDeliveryPastRevocation (nothing served at or after R + SERVE_MAX) | pass | pass | pass |
+| InOrder (each unit once, in order) | pass | pass | pass |
+| HoldBounded | pass | pass | pass |
+| NoWaitWithoutFailure (all checks land → never in Wait past SERVE_MAX + one read) | pass | pass | pass |
+| NoCheckStarvation (one lost refresh → Wait at most until max(REFRESH_AFTER, read) + max(retry, read) + read) | pass | **FAIL**, depth 20 | pass |
+
+States: asbuilt 18,593 / 73,301 distinct (Hold true / false); spec 78,010 / 298,910; fixed 134,980 / 1,431,494. Depth 29 (7 s).
+
+**The spec's trace (NoCheckStarvation).**
+1. The first check lands at 0.25 s.
+2. The refresh at 1 s is lost.
+3. The verdict stops being served at 3 s.
+4. The next check may start only at 1 + 5 = 6 s.
+
+So one lost read costs **at least 3 s of Wait** on a healthy link. Channel units fill the 256-unit hold (video at about 100 parts/s fills it in about 2.5 s), and datagrams are dropped. The hole is CHECK_RETRY > SERVE_MAX − REFRESH_AFTER (5 s > 2 s).
+
+**Fix.** Presume a check lost after `SERVE_MAX − REFRESH_AFTER − (a typical read)` (1 s at most; the model uses 1 s).
+
+**Second hazard, and the fix's precondition.** With the retry under the longest read (about 2 s on the iOS receiver), the rule "only the newest generation applies" lets every slow check be superseded before it lands, so the link starves. `land()` must instead accept any check for the current key whose `read_at` is not older than the verdict's. The revocation bound is unchanged: it runs from read start either way. The model has one check in flight at a time, so this hazard is argued here rather than checked.
+
+**The two named exceptions in the loop turn (can they stall?).**
+1. **First-frame candidate resolve** (`link_attribution_now`, reticulum.rs:17789). It takes `link_to_peer_key_id.lock().await` and `peers.lock().await`, both tokio mutexes; 40 sites take `peers`, the announce worker among them. A turn waits as long as any holder keeps the guard. It stalls the loop only if some holder keeps `peers` across an await; that is not checked here and needs a grep of the 40 sites.
+2. **Tie read** (`choose_attribution`, :17892). With more than one candidate (#888), it awaits `registered_identity_type(k)`, **a store read per candidate, inside the loop**. This is exactly the as-built failure (LoopNeverBlocks, 0.3–2 s on iOS), once per link at its first frame, when two keys bind one identity. It can stall. Fix: move the tie into the spawned check, so that the first frame takes `Wait` like any other miss.
+
+**FIX 4 (the envelope-path hold: 32 frames, 5 s budget)** [calc on link_seal.rs:161, 213]. The hold refuses the link at whichever comes first: 32 held frames, the bytes cap (8 MiB + seal), or 5 s.
+- The control frames that make a link attributable (`CANN`, `CBND`) are consumed before the hold, so the binding's own parts do not occupy it. That holds only if the binding arrives as those control frames. If it arrives as replication envelopes, the parts are held behind the attribution they would create, and the link is refused at the bound whatever its timing.
+- With the parts not held, at about 10 frames/s of hello and control, 32 frames trip at 3.2 s, before the 5 s budget.
+- If the about 19 parts of v1 + v2 bindings (about 3.4 KB each, in about 400 B parts) did count, 32 trips at about 1.3 s of lag.
+
+Recommendation: bound this hold by bytes and time only. The frame cap becomes rate × budget + parts + margin (about 80), and a test pins which frames the binding rides.
+
+**The unconfirmed hypothesis** (receiver stall → data-plane overflow → proofs withheld → sender ChannelExhausted) is a composition of M1 with leviculum's Channel window. It is kept for Level 1 (M1 ∘ the Channel) and not claimed here. This level shows only its first link: the as-built loop is blocked for a whole read.
+
+**(a) Interface.** Reads: the store's binding (via the spawned check) and the clock. Offers: `deliver(unit)` in order, a drop count by name, and `closed` (revocation).
+
+**(d) Code contract.**
+
+| model | Rust |
+|---|---|
+| `RefreshAfter`, `ServeMax`, `CheckRetry` | `AV_VERDICT_REFRESH_AFTER`, `AV_VERDICT_SERVE_MAX`, `AV_VERDICT_CHECK_RETRY` |
+| `RetryAfterFail` | the new lost-check bound |
+| `HoldMax` | `AV_PENDING_FRAMES_MAX` (bytes: `AV_PENDING_BYTES_MAX`) |
+| `verdict` / `readAt` | `Entry::verdict = (Option<SourceKeyId>, Instant)` |
+| `check` | `Entry::check` (generation, start) |
+| `lastCheck` | `Entry::check`'s start (cleared by `land`) |
+| `held` | `Entry::pending` |
+| `everAttr` | `Entry::ever_attributed` |
+| `serve` / `stale` / `wait` | `Lookup::Serve { stale }` / `Lookup::Wait` |
+| `lands` (newest, not older) | `AvVerdicts::land` |
+| `blocked` | must stay 0: no await on the loop |
+| witnesses | `LoopNeverBlocks`, `NoDeliveryPastRevocation`, `InOrder`, `HoldBounded`, `NoWaitWithoutFailure`, `NoCheckStarvation` |
+
+#### M2 LinkPath.tla (P-PATH): the dial race
+
+**Spec.** One ordered member pair (A's out leg to B), A's first dial, and the second dial a race may start. A dial opens its link when it starts. When it completes (KEX and hello), it installs the out leg if none exists; otherwise its link closes with no hello (wasted). A dial aimed at the old epoch's address (after a roll) never completes. A dial with no path waits out the 5 s timeout. The flow's needs do not enter, because a leg carries every flow. Call-only state: the roll (an epoch change of the member's call address).
+
+**Variants.**
+- `asbuilt` (av_call.rs:4914): an inbound races at any age, and `dial_leg` opens without a re-check.
+- `spec` (rx fix3): RACE_ON_INBOUND races only when the own dial is at least RACE_AFTER_IN_FLIGHT (1 s) old; RACE_ON_ROLL races at any age; `dial_leg` re-checks `out_legs` before opening.
+- `fixed`: `spec`, plus an inbound seen while the dial was young is remembered (`owed`) and races when the dial turns 1 s.
+
+| property | asbuilt | spec | fixed |
+|---|---|---|---|
+| AtMostOneLeg | pass | pass | pass |
+| OneLegAtEnd | pass | pass | pass |
+| NoWastedLink (no link opened and closed with no hello, except under a roll) | **FAIL**, depth 4 | pass | pass |
+| StuckIsRaced (a stuck dial is raced by an inbound at age ≥ 1 s) | pass | pass | pass |
+| StuckAlwaysRaced (… by an inbound at any age) | pass | **FAIL**, depth 21 | pass |
+| NoWastedLink, slow path (a standing path that takes 1.5 s) | **FAIL** d4 | **FAIL** d8 | **FAIL** d8 |
+
+About 20,000 distinct states each, depth 27 (6.5 s).
+
+**Traces.**
+- **asbuilt.** Two members join together: B dials A at t = 0 while A's dial is in flight. The race opens a second link, both complete at 0.5 s, and one closes with no hello. That is the iOS QA run's "the link named no stream".
+- **spec.** A's dial has no path (it will time out at 5 s), and B dials in at t = 0, while A's dial is young. The draft skips the race, and nothing reminds it later, so A waits out the full 5 s. That is the failure fix 3 was written for, reached by the early-joiner case.
+
+**The fixed rule.** Remember the young-inbound trigger and race when the dial reaches 1 s. Then both properties hold. In Rust: `racing_owed: HashSet<member>`, set when `young` skips; the dial driver's 250 ms tick races it once `dial_started` is 1 s old and the dial is still in flight.
+
+**The slow path (a design limit, not a draft bug).** Age cannot tell a stuck dial from a slow one. On a standing path that takes 1.5 s (a phone's cellular uplink at its worst), the 1 s race opens a second link and one is wasted, in every variant. **Recommendation:** race on the dial's own state ("no path yet": the dial is still waiting on a path request), not on its age. With that signal the age rule is unnecessary, and the slow case passes by construction. Until leviculum exposes it, 1 s is the right trade: one wasted link on a slow path, against a 5 s stall on a stuck one.
+
+**(a) Interface.** Reads: `out_legs`, `dial_started`, the inbound and roll triggers. Offers: at most one out leg per ordered pair; `wasted` is a counter (`AV_LEG_RACE_SKIPPED_YOUNG` and the wasted-link count).
+
+**(d) Code contract.**
+
+| model | Rust |
+|---|---|
+| `RaceAfter` | `RACE_AFTER_IN_FLIGHT` |
+| `NoPath` | the leviculum establish timeout (5 s) |
+| `d1` / `d2` | the dial in flight / the racing dial (`racing_dial` set) |
+| `d.start` | `dial_started[m]` |
+| `Young` | `young` |
+| `opens == race ∧ l2 = 0` | the `out_legs` re-check at the top of `dial_leg` |
+| `owed` | `racing_owed` (new) |
+| witnesses | `AtMostOneLeg`, `OneLegAtEnd`, `NoWastedLink`, `StuckIsRaced`, `StuckAlwaysRaced` |
+
+#### M3 Tree.tla (P-TREE, the relay-duty part): relay hold under the node's own cap
+
+**Spec.** One member N with K relay children of other members' group flows. The flow's needs enter only as fan-out = group; the rule is the same for media, events and blobs. The uplink is one FIFO drained at the cap. Under the budget, N's own flows fit the cap with no relay load, and each relay child adds one copy. The stall verdict is a reading of 400 ms or more, latched for 2 s. The budget comes into force at the first reading over 200 ms and lifts only after 3 s clear while under-used, so it never lifts while the cap binds. Re-admission is one child per second while admission is open. Call-only state: none.
+
+**Variants.** `asbuilt` (v45.3.1): the verdict sheds when it rises, and admission reopens as soon as the latch lapses. `spec` (tx 6abcd1c3, `update_relay_hold`): `hold' = stall ∨ (hold ∧ budget_in_force)`. While held, every relay child is shed, none is admitted and no relay offer goes out.
+
+| property | asbuilt | spec |
+|---|---|---|
+| NoRelayUnderHeldCap (a member found constrained holds no relay child for the rest of the cap) | **FAIL**, depth 14 | pass |
+| NoThrash (one shed episode per cap) | **FAIL**, depth 20 | pass |
+| ReleaseBounded (all K children back within lift + latch + K·Admit after the cap ends) | pass | pass |
+| QueueBounded (q ≤ 2K + 4) | pass | pass |
+
+83 distinct states, depth 83. Cap from t = 0.5 s to t = 10 s; horizon 20.5 s.
+
+**Answers.**
+- *Does the as-built verdict lapse and re-admit under a held cap?* Yes. The TLC trace: the shed at 0.75 s drains the queue by 1.75 s, and the latch lapses at 3.25 s with the cap still on. One child is re-admitted at 3.25 s and a second at 4.25 s. The queue reaches 500 ms at 4.75 s and everything is shed again. That is a cycle of about 4 s for as long as the cap holds, and it is the field's relay flapping.
+- *Does the hold stop it without thrashing?* Yes. While the budget is in force there is one shed episode per cap, and release comes within 3 s (lift) + 2 s (latch) + K·1 s after the cap ends.
+- **Open item (the lift rule).** The hold's release inherits the budget's lift rule, which is "3 s clear **and under-used**". With target-following own flows (a source that fills whatever rate it is given), the budget is never under-used, so it never lifts and the relay duty never comes back. The model gets "under-used" from an oracle (`~Capped`). Before code, the lift rule needs a probe that can see the cap is gone; the M6 probe is the candidate. Until then, ReleaseBounded holds only for app-limited own flows.
+
+**(a) Interface.** Reads: `stall` (P-EST's latched verdict) and `budget_in_force` (P-EST). Offers: `hold` and the relay-child count, to P-ADMIT (no admission while held) and to the offer path (no relay offer while held).
+
+**(d) Code contract.**
+
+| model | Rust |
+|---|---|
+| `hold` | `Alm::relay_hold` (alm.rs `update_relay_hold`) |
+| `Stall` / `latchAge`, `Latch = 8` | the stall verdict and its 2 s latch |
+| `bif` | `budget_in_force` |
+| `kids` | the relay children count in the ALM table |
+| `Admit` | the re-admission spacing (1 s) |
+| `NoRelayUnderHeldCap`, `NoThrash`, `ReleaseBounded` | witness names |
+
+#### M4 + M5 reading Estimate.tla (P-EST): onset probe, the first cut, the wire-aged reading
+
+**Spec.** One uplink: the scheduler's queue (in process), then the kernel FIFO the path drains at the cap.
+- The reading is the age of the oldest unproved timed message, less the RTT floor.
+- The estimate is per uplink and fed by every unit on it. No flow is named, so it exists with no call up.
+- Units are about 90 kbit/s. Before the first cut the node sends 35 + 1 units against a cap of 3 (the field's 3.15 Mbit/s into 250 kbit/s, 12× over).
+- One copy of the own flow plus control is 5 units.
+- The scheduler's control queue (0..0.75 s) is chosen freely each tick.
+- A reading of 400 ms or more cuts, and each tick still over cuts again by ×10/19.
+
+Call-only state: none.
+
+**Variants.**
+- `Mode`:
+  - `asbuilt`: an offer once a second and no proof for datagram media, so a reading exists only from the offers, and the scheduler's wait is part of it.
+  - `spec` (tx 63eac7dc + a4afb865): a timed message to the first two children every tick (the onset probe), and reading = age − the scheduler's Control-class oldest age **now**.
+  - `exact`: age − the measured message's **own** scheduler wait, stamped at its hand-off to the socket.
+- `FirstCut`:
+  - `slope` (R35b: C_est = used / (1 + g), g saturating at 1, × 0.95);
+  - `onecopy` (straight to one copy + control);
+  - `report` (the first child report: the cap).
+
+| property | asbuilt | spec | exact |
+|---|---|---|---|
+| DetectWithin1s (onset) | pass | pass | pass |
+| UnderCapWithin2s | pass | pass | pass |
+| UnderCapInTwoCuts | slope **FAIL** (d4); onecopy, report pass | same | same |
+| NoFalseBacklog, onset (the kernel queue is there) | pass | pass | pass |
+| **NoFalseBacklog, calm uplink** (no cap binds; only the scheduler swings) | **FAIL** (d3–4) | **FAIL** (d3) | pass |
+| Onset peak (kernel FIFO, units) | — | — | slope > 85 (still rising at 87 at 1 s); onecopy and report ≤ 70 (65 fails, 70 passes) |
+
+245 distinct states, depth 17 (4 s).
+
+**Answers.**
+- **M4: which first cut gets under the cap in one or two cuts?** `report` gets there in one cut, because the child report *is* the cap, and `onecopy` in two (5 → 2). `slope` needs four (36 → 18 → 9 → 4 → 2): ×10/19 per cut is the saturated slope's theory, and the field saw about 7 because g < 1 below saturation. **Recommendation:** first cut to one copy + control at the verdict's rise, then the first report's bound replaces it as soon as it lands.
+- **The flood before the first cut dominates the queue.** Both onecopy and report peak at about 66–70 units, which is 5.5 s of queue at the cap. At 12× over, each 250 ms tick before the first cut adds 33 units (2.75 s). The probe's value is the tick it saves. The first-cut rule changes the peak only by the tail: slope adds 20 or more units more.
+- **M5: can the "now" approximation mis-read?** **Yes**, in both directions, by the scheduler's swing over one message's life. The TLC trace on a calm uplink: a message leaves with 0.5 s of scheduler wait, and by the time it is read the scheduler has drained. The reading is 500 ms with an empty kernel queue, and the node cuts to 1 unit for nothing (C2 broken). The reverse swing under-reads and delays detection. `exact` passes everything. **Recommendation:** stamp each timed message's scheduler wait at hand-off (`sent_at_socket − enqueued_at`) and subtract that message's own figure. That costs one `Instant` per timed message.
+
+**(a) Interface.** Reads: every unit's `charge(wire_len)` (M5 pacer, Envelope) and each timed message's proof or ack time with its own scheduler wait. Offers one **reading** and one **rate R** per uplink, readable with no call up, as the single figure behind the budget, the relay hold (M3), the pacer (M5) and the report bound (M6). The inventory's seven capacity figures and four backlog readings collapse to these two.
+
+**(d) Code contract.**
+
+| model | Rust |
+|---|---|
+| `kq` | the kernel queue (unobserved; the witness reads it from the harness) |
+| `rate` | the egress budget R |
+| `Reading(...)` | `wire_age = age − own_sched_wait` (per timed message) |
+| `probeOn` | the onset probe (tx 63eac7dc), every tick while fanned out to ≥ 2 own primary children on datagram legs |
+| `estC` (onecopy) | the first-cut target `one_copy + control` |
+| witnesses | `DetectWithin1s`, `UnderCapInTwoCuts`, `NoFalseBacklog`, `OnsetQueueBounded` |
+
+#### M5 Pacer.tla (P-PACE): the pacer is never the bottleneck; charged once
+
+**Spec.** Units of every flow pass one pacer. Budgeted units arrive at rate R and unbudgeted units at rate U (control, proofs, link setup, and the paths the budget never sees). The EWMA moves halfway each tick. Classes leave strictly in order, control first; the classifier is M7. Each unit takes one path out of own, forwarded, replyFallback, shaper, onion, scopedLease and http, and is charged on that path. Call-only state: none.
+
+**Variants.** `asbuilt` (v45.3.1, reticulum.rs:936, 8813, av_call.rs:5515): pace = 2·R while a budget is in force, and every Congested refusal feeds the meter. Charges are own 1, forwarded 2, replyFallback 2, and shaper, onion, scopedLease and http 0. `spec` (tx a4afb865 plus the inventory): no pace when the reading is clear, else pace = 2·(R + EWMA(U)). A refusal by the pacer itself is not fed to the meter, and every path is charged exactly once.
+
+| property | asbuilt | spec |
+|---|---|---|
+| PacerNotBottleneck (the pacer queue ≤ PQB = 6 units) | **FAIL**, depth 3 (R = 2, U = 6: 8 units arrive against a pace of 4) | pass, 4,452 distinct |
+| RefusalsNotFed | **FAIL**, depth 2 | pass |
+| ControlFirst | pass (strict classes by construction) | pass |
+| ChargedOnce | **FAIL** at init (forwarded, replyFallback = 2; shaper, onion, scopedLease, http = 0) | pass |
+
+**Answers.**
+- 2·R paces unbudgeted traffic as if it were budgeted. Once U > R the pacer is the bottleneck, and its refusals read as the uplink's.
+- The draft's 2·(R + EWMA(U)) passes. The EWMA lags one step, and the slack factor 2 covers a halving.
+- **Charged once.** Every path must reach the meter through one call at its wire size; Envelope.tla (S5) will own that function. The as-built extra charge on forwarded chunks and reply fallback overstates usage, so the budget cuts early. The uncharged paths understate it, so the estimate never sees them.
+
+**(a) Interface.** Reads: R (P-EST), the reading-clear flag (P-EST) and the unit's class (M7). Offers: the pace, plus a refusal that is tagged as the pacer's own and never fed to the meter. It also feeds one `charge(wire_len)` per unit to P-EST.
+
+**(d) Code contract.**
+
+| model | Rust |
+|---|---|
+| `Pace(r, e, clr)` | the pace computed in the scheduler (reticulum.rs:936) |
+| `ewma` | the unbudgeted-class EWMA |
+| `readingClear` | the reading < 100 ms |
+| `fedRefusals` | the Congested arm at av_call.rs:5515 (must not feed a pacer refusal) |
+| `Charge(p) = 1` | one `meter.charge(wire_len)` call per unit per path, from Envelope's wire-cost function |
+| `PacerNotBottleneck`, `RefusalsNotFed`, `ChargedOnce` | witnesses |
+
+#### M6 Feedback.tla (P-FEED × P-EST): child report REPORT 0x09, lower-only
+
+**Spec.** One sender, its uplink FIFO drained at Cap, and one direct child that reports every 250 ms what it received of the sender's own flows. The source is either target-following or app-limited (it wants 10 or 40). The delay rule cuts by ×0.7 at a reading of 200 ms or more. The probe is ×1.5 after 250 ms clear, capped at 2× delivered. Call-only state: none. The report is per hop and per flow, keyed by the sender's own flows.
+
+**Variants.**
+- `Apply`: `none` (the delay rule alone; this is the liar yardstick), `continuous` (R ← min(R, bound) every tick), `cut` (the bound applies only at a delay cut; the draft) or `gcc` (the bound at cuts and always R ≤ 1.5× delivered; app-limited samples may only raise).
+- `Units`: `same` or `frame` (the child counts frame bytes, the parent wire bytes; framing is 55 % of wire).
+- `Liar`: the child reports f = 1.
+
+| Apply / Units / Liar | NoSpuriousCut | NoAppLimitedCollapse | QueueWithin 40 |
+|---|---|---|---|
+| none / same / honest | pass | pass | pass (worst queue is between 30 and 40: 30 fails, 40 passes) |
+| continuous / same / honest | **FAIL** d2 | **FAIL** d2 | pass |
+| continuous / any / liar | **FAIL** d2 | **FAIL** d2 | pass |
+| cut / same / honest | pass | pass | pass |
+| cut / same / liar | pass | pass | pass |
+| cut / frame / honest | **FAIL** d9 | **FAIL** d2 | pass |
+| gcc / same / honest | pass | pass | pass |
+| gcc / same / liar | pass | pass | pass |
+| gcc / frame / honest | **FAIL** d3 | **FAIL** d2 | pass |
+
+18 ticks (4.5 s); up to 4,369 distinct states per run.
+
+**Answers.**
+- **(a) Continuous min or at-cut-only?** At-cut-only. Continuous min fails on the first tick: an app-limited phase (want 10 under R = 40) bounds R to 0.95 × 10, so the idle or audio-only phase drags the rate down, and the next burst is held for no reason.
+- **(b) Probe ×1.5 up to 2× delivered, or lower-only?** The `gcc` variant (the bound at cuts, R ≤ 1.5× delivered otherwise, app-limited samples only raise) passes everything the draft passes. It also caps how far R can float above what the path proved. Recommendation: adopt it. It is what GCC and BBR do (prior art §2).
+- **(b) The liar limit, stated truthfully.** A child that reports f = 1 never makes the queue worse than no report at all: every variant stays within the delay rule's own worst. It also never causes a spurious cut. What a liar removes is the report's help (cutting to what was actually delivered); it adds no harm. The limit holds only because the report is lower-only at cuts. Under `continuous` the liar is no worse either, but `continuous` fails on its own.
+- **(c) Pro-rating by node media drop share.** Not modelled here, because it needs two children. Error bound [calc]: pro-rating a node-wide drop share s onto one child, whose true share is s_i, misstates that child's f by s − s_i. That error is bounded by the largest share difference between children, and it is zero only when drops are uniform. A per-link API (a drop count per child link, from the pacer's per-link queue) removes it, and the cost is one counter per link. Recommendation: the per-link counter.
+- **(d) Units: frame length vs wire length?** **Wire length on both ends.** With frame bytes at the child, the per-packet overhead reads as 45 % loss. The 2× delivered probe ceiling then becomes a cut on a clear uplink (NoSpuriousCut fails at depth 3 under gcc and depth 9 under cut), and app-limited collapse follows. The child must add back the per-packet overhead from Envelope's wire-cost function, the same function the pacer charges with (S5).
+
+**(a) Interface.** Reads: the REPORT (f per own flow, wire units) and P-EST's reading. Offers: the bound on R at a cut, and the ceiling R ≤ 1.5× delivered.
+
+**(d) Code contract.**
+
+| model | Rust |
+|---|---|
+| `f100`, `dEst` | the REPORT 0x09 fraction × wire bytes sent to that child |
+| `bound` | `0.95 · f · used` |
+| `rDelay` | the delay rule (×0.7 at ≥ 200 ms; ×1.5 probe after 250 ms clear) |
+| `Apply = "gcc"` | the bound at cuts, and `R ≤ 1.5 · delivered` outside them unless app-limited |
+| `Units = "same"` | both ends count `wire_len` (Envelope) |
+| `NoSpuriousCut`, `NoAppLimitedCollapse`, `QueueWithin` | witnesses |
+
+#### M7 Classes.tla (P-PACE's classifier): class lists and the label
+
+**Spec.** The lists are generated from tx 45d5a637 `egress_class.rs`: 20 FIRST prefixes and 28 BULK prefixes, split at ':' into tokens. Call-only state: `chat:call:` (it is a family, not a flow kind).
+
+| property | as specified | fixed |
+|---|---|---|
+| OrdersAgree (FIRST-first equals longest-prefix on every listed dimension, plus one unknown) | pass | pass |
+| Pairs (chat:call FIRST, chat:msg BULK, identity:occurrence_revocation FIRST, identity:occurrence BULK, unknown FIRST) | pass | pass |
+| LabelNamesFamily (a message that carries a FIRST row is labelled by its family) | **FAIL** | pass |
+
+**Answers.**
+- *FIRST checked first?* Yes, and it is safe. FIRST-first and longest-prefix agree on every entry. The only pair where the order matters is `chat:call:` under BULK `chat:`, and FIRST-first gets it right.
+- `identity:occurrence_revocation:` vs `identity:occurrence:` is safe only because both carry a trailing ':'.
+- Two FIRST entries have no trailing ':' (`recants`, `withdraws`), and one BULK entry has none (`supersedes`). With `starts_with` they also match a longer word (`recantsX`). That is harmless today (no such dimension exists), but each should gain its ':'. The model's token matching cannot see this case.
+- *The label quirk.* `family_of` returns at the first row it cannot parse ("unknown") or the first unplaced row ("stem"), even when a FIRST row follows. The message's bytes are then counted under the wrong label. The class is unaffected: an unplaced row is FIRST anyway. Fixed rule: the first FIRST row anywhere in the message names the label; otherwise the first unplaced stem; otherwise unknown.
+
+**(d) Code contract.** `ClassAsSpecified` is `class_of_dimension` (egress_class.rs:211-219). `Label` (fixed) is `family_of` (296-318), with the loop split into two passes: FIRST families first, then stems. `OrdersAgree`, `Pairs` and `LabelNamesFamily` are the unit-test names.
+
+#### M8 Liveness.tla (P-LIVE): stamp behind ≠ forged
+
+**Spec.** A publisher emits units (epoch, seq) and a signed stamp (epoch, last_sealed_seq). A relay forwards units and re-forwards its latest verified stamp each period. A child checks the signature first, then "behind". An attacker may inject one stamp with a bad signature. Call-only state: none (any group flow with a liveness excuse).
+
+| property | asbuilt (av_chunk_auth.rs:1923-1940) | spec (tx dec1b4bc) |
+|---|---|---|
+| ForgedMeansBadSignature (the forged count equals the bad signatures) | **FAIL**, depth 5: a stamp re-forwarded after units overtook it is counted forged | pass (750 distinct) |
+| NoOvertakenForward (the relay never forwards a stamp its own forwarded units passed, comparing (epoch, last_sealed_seq) lexicographically) | **FAIL**, depth 4 | pass |
+
+**Answers.**
+- Signature first, then behind → `StampBehind`; that rule makes the forged counter mean "bad signature" exactly.
+- The relay rule "forward iff fresh and not overtaken" stops the counter's main as-built source. It loses no excuse, because a stamp that is overtaken is superseded by the units themselves.
+- A roll compares lexicographically: a new epoch's stamp (e+1, 0) is never overtaken by units of epoch e.
+
+**(d) Code contract.**
+
+| model | Rust |
+|---|---|
+| `rStamp` | the relay's latest verified stamp |
+| `rFwd` | the (epoch, seq) of the last unit it forwarded |
+| `Lt` | the lexicographic compare |
+| `behindCnt` | `StampBehind` |
+| `forgedCnt` | the forged counter, bumped on a bad signature only |
+| `ForgedMeansBadSignature`, `NoOvertakenForward` | witnesses |
+
 ## Decision table
 
 Each row is one input a node actually has. It gives the state the row applies in, the action, the model action that does it, and where the code does it, or should. Paths are relative to the worktrees in the brief:

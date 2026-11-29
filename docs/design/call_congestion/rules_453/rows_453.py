@@ -155,3 +155,67 @@ def register(add, B, S):
             invs=["TypeOK", "FirstWireWait", "AudioBeforeVideo", "VideoBeforeBulk",
                   "BulkWaitBound", "WithinRate", "QueueBounded", "AgeBound",
                   "NeverLiftedUnderCap"], props=["BulkServed"])
+    # ------------------------------------------------- M1 Receive.tla (P-RECV)
+    rv = dict(RefreshAfter=4, ServeMax=12, CheckRetry=20, RetryAfterFail=4, ReadMax=6, HoldMax=256, H=28)
+    for mode in ("asbuilt", "spec", "fixed"):
+        for hold in (True, False):
+            add(f"M1-{mode}-hold{int(hold)}", "Receive", dict(rv, Mode=S(mode), Hold=B(hold)),
+                invs=["TypeOK", "LoopNeverBlocks", "NoDeliveryPastRevocation", "InOrder",
+                      "HoldBounded", "NoCheckStarvation", "NoWaitWithoutFailure"])
+    # ------------------------------------------------- M2 LinkPath.tla (P-PATH)
+    for mode in ("asbuilt", "spec", "fixed"):
+        add(f"M2-{mode}", "LinkPath", dict(Mode=S(mode), RaceAfter=4, NoPath=20, Setups="{2, 3, 4}", H=26),
+            invs=["TypeOK", "AtMostOneLeg", "OneLegAtEnd", "NoWastedLink", "StuckIsRaced",
+                  "StuckAlwaysRaced"])
+        # a slow but standing path (1.5 s, a phone's uplink at its worst)
+        add(f"M2slow-{mode}", "LinkPath", dict(Mode=S(mode), RaceAfter=4, NoPath=20, Setups="{2, 6}", H=26),
+            invs=["TypeOK", "AtMostOneLeg", "NoWastedLink"])
+    # ------------------------------------------------- M3 Tree.tla (P-TREE)
+    for mode in ("asbuilt", "spec"):
+        add(f"M3-{mode}", "Tree", dict(Mode=S(mode), K=3, Latch=8, LiftT=12, Admit=4,
+            CapFrom=2, CapTo=40, H=82),
+            invs=["TypeOK", "NoRelayUnderHeldCap", "NoThrash", "ReleaseBounded", "QueueBounded"])
+    # ------------------------------------------------- M4/M5 Estimate.tla (P-EST)
+    for mode in ("asbuilt", "spec", "exact"):
+        for cut in ("slope", "onecopy", "report"):
+            add(f"M45-{mode}-{cut}", "Estimate", dict(Mode=S(mode), FirstCut=S(cut), Fan=35,
+                Cap=3, OneCopy=5, SchedMax=3, OQB=60, H=16),
+                invs=["TypeOK", "DetectWithin1s", "UnderCapWithin2s", "UnderCapInTwoCuts",
+                      "NoFalseBacklog", "OnsetQueueBounded"])
+            # calm uplink (no cap binds): only the scheduler's queue swings;
+            # does the reading stay under 400 ms (the "now" approximation)?
+            add(f"M45c-{mode}-{cut}", "Estimate", dict(Mode=S(mode), FirstCut=S(cut), Fan=1,
+                Cap=3, OneCopy=5, SchedMax=3, OQB=60, H=10),
+                invs=["TypeOK", "NoFalseBacklog"])
+            # the onset flood's peak, per first-cut rule (the smallest OQB that passes)
+            if mode == "exact":
+                for oqb in (55, 60, 65, 70, 75, 80, 85):
+                    add(f"M45q-{cut}-oqb{oqb}", "Estimate", dict(Mode=S(mode), FirstCut=S(cut),
+                        Fan=35, Cap=3, OneCopy=5, SchedMax=3, OQB=oqb, H=16),
+                        invs=["TypeOK", "OnsetQueueBounded"])
+    # ------------------------------------------------- M6 Feedback.tla (P-FEED)
+    fb = dict(Cap=25, Demand="{10, 40}", RMin=6, RMax=40, OverPct=55, H=18)
+    for qb in (20, 30, 40):
+        add(f"M6-none-qb{qb}", "Feedback", dict(fb, Apply=S("none"), Units=S("same"), Liar=B(False), QB=qb),
+            invs=["TypeOK", "QueueWithin"])
+    add("M6-none-same-liar0", "Feedback", dict(fb, Apply=S("none"), Units=S("same"), Liar=B(False), QB=40),
+        invs=["TypeOK", "NoSpuriousCut", "NoAppLimitedCollapse"])
+    for apply_ in ("continuous", "cut", "gcc"):
+        for units in ("same", "frame"):
+            for liar in (False, True):
+                add(f"M6-{apply_}-{units}-liar{int(liar)}", "Feedback",
+                    dict(fb, Apply=S(apply_), Units=S(units), Liar=B(liar), QB=40),
+                    invs=["TypeOK", "NoSpuriousCut", "NoAppLimitedCollapse", "QueueWithin"])
+    # ------------------------------------------------- M7 Classes.tla (P-PACE classifier)
+    for rule in ("asspecified", "fixed"):
+        add(f"M7-{rule}", "Classes", dict(LabelRule=S(rule)),
+            invs=["TypeOK", "LabelNamesFamily"])
+    # ------------------------------------------------- M5 Pacer.tla (P-PACE)
+    for mode in ("asbuilt", "spec"):
+        add(f"M5-{mode}", "Pacer", dict(Mode=S(mode), RSet="{2, 4, 8}", USet="{0, 2, 6}",
+            PQB=6, H=12),
+            invs=["TypeOK", "PacerNotBottleneck", "RefusalsNotFed", "ControlFirst", "ChargedOnce"])
+    # ------------------------------------------------- M8 Liveness.tla (P-LIVE)
+    for mode in ("asbuilt", "spec"):
+        add(f"M8-{mode}", "Liveness", dict(Mode=S(mode), Forge=B(True), MaxSeq=3, Epochs=2, H=10),
+            invs=["TypeOK", "ForgedMeansBadSignature", "NoOvertakenForward"])
