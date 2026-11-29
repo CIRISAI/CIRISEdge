@@ -215,9 +215,27 @@ The model's arithmetic (S5) and the Constitution's reading (2026-11-29) settle i
   loss (mean burst 3) one copy gives 0.967; only deep redundancy (DRED, 16 kbit/s, exactly
   244 B, an assumed 24 B per chunk) reaches 0.98. At 20 ms A4 fails in every shape; at 30 ms
   it misses by about 4 kbit/s; at 60 ms there is no room for redundancy.
-- **P1 is not open as written.** It replaced the 52 B header with a short handle. The
-  Constitution reads the header as fixed. Whether a handle bound by a row may stand for it is
-  a question put to the Constitution; until it answers, the header is 52 B.
+- **P1 needs a text change, and the Constitution has given the shape it would write**
+  (2026-11-29; derived, not yet text). The header is fixed as bytes on the wire today
+  ("a wire shorter than 52 bytes is refused as malformed"; "length does not select a
+  layout"). P1 becomes a **link encoding**, not a new chunk:
+  - The chunk stays one object with its 52 B header (a live chunk is stored as it was, and a
+    stored chunk can be served into a call).
+  - On a link whose two ends hold the stream's signed binding, a chunk MAY travel as a handle
+    plus the fields the binding does not fix. The receiving end rebuilds the identical 52 B
+    header before any check; the seal, the trailer check, storage and onward relay all read
+    the rebuilt chunk byte for byte.
+  - The handle is link-local and fixed by a signed record both ends hold, never by an unsigned
+    control frame. A handle that does not resolve is refused, never guessed.
+  - `chunk_seq` must be recoverable exactly (the inner nonce derives from it). A truncated
+    counter needs a stated rule that rebuilds it without ambiguity across loss and reordering.
+  - What the trailer signature covers does not change.
+  - It is per link, never per stream: a relay forwarding onto a link without the handle sends
+    the full header.
+
+  Owed to the Constitution from the model before it writes the text: the rebuild rule for
+  `chunk_seq`, where the handle is fixed (a member of the binding or a row beside it), and
+  the refusal names. Until then the header is 52 B on the wire.
 - **The Constitution:** frame duration is the transport's choice. 5.3.3 fixes the header, one
   chunk per link payload, the 72 B trailer on every chunk and the plaintext budget (the
   link's channel limit less 156 B: 244 B at an MTU of 500). It fixes no media time per chunk,
