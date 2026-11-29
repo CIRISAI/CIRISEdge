@@ -278,6 +278,19 @@ async fn node_on(
     peers: &[u16],
     forwards: bool,
 ) -> Node {
+    let rooting = Arc::clone(&dir) as Arc<dyn RootingDirectory>;
+    node_rooted(key, dir, base, peers, forwards, rooting).await
+}
+
+/// [`node_on`], its transport rooting through `rooting`.
+async fn node_rooted(
+    key: Ident,
+    dir: Arc<SqliteBackend>,
+    base: &std::path::Path,
+    peers: &[u16],
+    forwards: bool,
+    rooting: Arc<dyn RootingDirectory>,
+) -> Node {
     let mut transport = None;
     let mut port = 0;
     for _ in 0..16 {
@@ -292,7 +305,7 @@ async fn node_on(
             .collect();
         let auth = ReticulumAuth {
             signer: Some(key.signer()),
-            rooting: Some(Arc::clone(&dir) as Arc<dyn RootingDirectory>),
+            rooting: Some(Arc::clone(&rooting)),
             resolver: None,
             hybrid_policy: ciris_edge::HybridPolicy::Strict,
             blackhole_rules: Some(
@@ -438,7 +451,6 @@ async fn mesh_with(
     (nodes, groups, tmp)
 }
 
-#[allow(clippy::too_many_lines)] // the mesh, the routes, the room, in one sequence
 async fn mesh_inner(
     tag: &str,
     n: usize,
@@ -451,6 +463,38 @@ async fn mesh_inner(
     Vec<Ident>,
     tempfile::TempDir,
 ) {
+    let (nodes, groups, leaf_ids, owners, _slows, tmp) =
+        mesh_inner_with(tag, n, late, leaves, false).await;
+    (nodes, groups, leaf_ids, owners, tmp)
+}
+
+/// [`mesh`], every node's transport rooting through a [`SlowBindings`]
+/// (inert until armed), returned in node order.
+async fn mesh_slow(
+    tag: &str,
+    n: usize,
+) -> (
+    Vec<Node>,
+    Vec<CohortGroup>,
+    Vec<Arc<SlowBindings>>,
+    tempfile::TempDir,
+) {
+    let (nodes, groups, _, _, slows, tmp) =
+        mesh_inner_with(tag, n, false, Leaves::Nodes, true).await;
+    (nodes, groups, slows, tmp)
+}
+
+type MeshParts = (
+    Vec<Node>,
+    Vec<CohortGroup>,
+    Vec<String>,
+    Vec<Ident>,
+    Vec<Arc<SlowBindings>>,
+    tempfile::TempDir,
+);
+
+#[allow(clippy::too_many_lines)] // the mesh, the routes, the room, in one sequence
+async fn mesh_inner_with(tag: &str, n: usize, late: bool, leaves: Leaves, slow: bool) -> MeshParts {
     init_tracing();
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut keys = Vec::new();
@@ -484,6 +528,7 @@ async fn mesh_inner(
         }
     }
     let mut nodes: Vec<Node> = Vec::new();
+    let mut slows: Vec<Arc<SlowBindings>> = Vec::new();
     for (i, key) in keys.into_iter().enumerate() {
         let dir = directory_with(records.clone()).await;
         for b in &bindings {
@@ -504,13 +549,21 @@ async fn mesh_inner(
             tokio::time::sleep(Duration::from_secs(7)).await;
         }
         let forwards = late && i == 1;
+        let rooting: Arc<dyn RootingDirectory> = if slow {
+            let s = Arc::new(SlowBindings::new(Arc::clone(&dir)));
+            slows.push(Arc::clone(&s));
+            s
+        } else {
+            Arc::clone(&dir) as Arc<dyn RootingDirectory>
+        };
         nodes.push(
-            node_on(
+            node_rooted(
                 key,
                 dir,
                 &tmp.path().join(format!("n{i}")),
                 &peers,
                 forwards,
+                rooting,
             )
             .await,
         );
@@ -584,7 +637,7 @@ async fn mesh_inner(
         .expect("join from the Welcome");
         groups.push(joined);
     }
-    (nodes, groups, leaf_ids, owners, tmp)
+    (nodes, groups, leaf_ids, owners, slows, tmp)
 }
 
 fn room_of(tag: &str) -> String {
@@ -2025,4 +2078,490 @@ async fn a_member_whose_chat_applies_an_add_after_it_joined_the_call_rolls_and_e
         "[e453b] rolled {rolled:?} after the commit; every leg up {:?} after it",
         applied.elapsed()
     );
+}
+
+// ── 45.4 receive side (the iOS QA break on v45.3.1) ─────────────────────────
+
+/// A rooting directory that is the node's own, except that, once armed, its
+/// `hybrid_transport_binding_exists` takes `delay` first: the slow persist
+/// read the iOS receiver logged (single event-loop turns of 0.3–2 s). Every
+/// other method passes straight through, so nothing else changes.
+struct SlowBindings {
+    dir: Arc<SqliteBackend>,
+    delay_ms: AtomicU64,
+    delayed_reads: AtomicU64,
+}
+
+impl SlowBindings {
+    fn new(dir: Arc<SqliteBackend>) -> Self {
+        Self {
+            dir,
+            delay_ms: AtomicU64::new(0),
+            delayed_reads: AtomicU64::new(0),
+        }
+    }
+    fn arm(&self, delay: Duration) {
+        self.delay_ms.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+    }
+    fn delayed_reads(&self) -> u64 {
+        self.delayed_reads.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl RootingDirectory for SlowBindings {
+    async fn root_binding(
+        &self,
+        key_id: &str,
+        claimed: &str,
+    ) -> ciris_edge::verify::RootingVerdict {
+        RootingDirectory::root_binding(&*self.dir, key_id, claimed).await
+    }
+    async fn provenance_chain(
+        &self,
+        key_id: &str,
+    ) -> Result<ciris_edge::verify::ProvenanceChain, ciris_edge::verify::RootingRejection> {
+        RootingDirectory::provenance_chain(&*self.dir, key_id).await
+    }
+    async fn registered_pubkey_ed25519_base64(&self, key_id: &str) -> Option<String> {
+        RootingDirectory::registered_pubkey_ed25519_base64(&*self.dir, key_id).await
+    }
+    async fn registered_pubkey_ml_dsa_65_base64(&self, key_id: &str) -> Option<String> {
+        RootingDirectory::registered_pubkey_ml_dsa_65_base64(&*self.dir, key_id).await
+    }
+    async fn registered_identity_type(&self, key_id: &str) -> Option<String> {
+        RootingDirectory::registered_identity_type(&*self.dir, key_id).await
+    }
+    async fn persist_transport_binding(
+        &self,
+        key_id: &str,
+        dest_hash: [u8; 16],
+        transport_pubkey: [u8; 64],
+        provenance: ciris_persist::federation::self_at_login::BindingProvenance,
+        epoch: u64,
+    ) {
+        RootingDirectory::persist_transport_binding(
+            &*self.dir,
+            key_id,
+            dest_hash,
+            transport_pubkey,
+            provenance,
+            epoch,
+        )
+        .await;
+    }
+    async fn record_announced_peer(
+        &self,
+        key_id: &str,
+        ed: &str,
+        mldsa: Option<&str>,
+        identity_type: Option<&str>,
+        last_seen: chrono::DateTime<chrono::Utc>,
+    ) {
+        RootingDirectory::record_announced_peer(
+            &*self.dir,
+            key_id,
+            ed,
+            mldsa,
+            identity_type,
+            last_seen,
+        )
+        .await;
+    }
+    async fn hybrid_transport_binding_exists(&self, key_id: &str, dest_hash: [u8; 16]) -> bool {
+        let ms = self.delay_ms.load(Ordering::SeqCst);
+        if ms > 0 {
+            self.delayed_reads.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        RootingDirectory::hybrid_transport_binding_exists(&*self.dir, key_id, dest_hash).await
+    }
+    async fn verify_peer_build_bundle(
+        &self,
+        reader: &str,
+        presenter: &str,
+        bundle: &[u8],
+    ) -> ciris_edge::bundle_gate::BundleGateVerdict {
+        RootingDirectory::verify_peer_build_bundle(&*self.dir, reader, presenter, bundle).await
+    }
+    async fn pipeline_standing(
+        &self,
+        reader: &str,
+        pipeline: &str,
+    ) -> Result<
+        Option<ciris_verify_core::manifest_contribution::PipelineBlessing>,
+        ciris_edge::bundle_gate::BundleGateRefusal,
+    > {
+        RootingDirectory::pipeline_standing(&*self.dir, reader, pipeline).await
+    }
+    async fn signed_reticulum_route(
+        &self,
+        key_id: &str,
+    ) -> Result<Option<ciris_persist::federation::self_at_login::SignedTransportDestination>, String>
+    {
+        RootingDirectory::signed_reticulum_route(&*self.dir, key_id).await
+    }
+    async fn transit_kex_pair_for(
+        &self,
+        key_id: &str,
+    ) -> Result<Option<ciris_persist::federation::self_at_login::TransitKexPair>, String> {
+        RootingDirectory::transit_kex_pair_for(&*self.dir, key_id).await
+    }
+    async fn self_signed_transit_pair_for(
+        &self,
+        key_id: &str,
+    ) -> Result<Option<ciris_persist::federation::self_at_login::TransitKexPair>, String> {
+        RootingDirectory::self_signed_transit_pair_for(&*self.dir, key_id).await
+    }
+    async fn node_announced(&self, node: &str) -> Result<bool, String> {
+        RootingDirectory::node_announced(&*self.dir, node).await
+    }
+    async fn own_key_record_row(&self, key_id: &str) -> Result<Option<Attestation>, String> {
+        RootingDirectory::own_key_record_row(&*self.dir, key_id).await
+    }
+    async fn admit_key_record_row(&self, row: &Attestation) -> Result<(), String> {
+        RootingDirectory::admit_key_record_row(&*self.dir, row).await
+    }
+    async fn put_signed_transport_destination(
+        &self,
+        signed: &ciris_persist::federation::self_at_login::SignedTransportDestination,
+    ) -> Result<ciris_persist::federation::self_at_login::TransportDestinationApplyOutcome, String>
+    {
+        RootingDirectory::put_signed_transport_destination(&*self.dir, signed).await
+    }
+    async fn stored_reticulum_binding(
+        &self,
+        key_id: &str,
+    ) -> Option<ciris_edge::verify::StoredTransportBinding> {
+        RootingDirectory::stored_reticulum_binding(&*self.dir, key_id).await
+    }
+    async fn live_binding_rows(
+        &self,
+    ) -> Result<Vec<ciris_edge::verify::LiveTransportBinding>, String> {
+        RootingDirectory::live_binding_rows(&*self.dir).await
+    }
+    async fn live_bindings_of(
+        &self,
+        key_id: &str,
+    ) -> Result<Vec<ciris_edge::verify::LiveTransportBinding>, String> {
+        RootingDirectory::live_bindings_of(&*self.dir, key_id).await
+    }
+    async fn binding_stands(&self, row: &ciris_edge::verify::LiveTransportBinding) -> bool {
+        RootingDirectory::binding_stands(&*self.dir, row).await
+    }
+    async fn binding_changes(
+        &self,
+        cursors: &mut ciris_edge::verify::BindingCursors,
+        page: u32,
+    ) -> Result<ciris_edge::verify::BindingChanges, String> {
+        RootingDirectory::binding_changes(&*self.dir, cursors, page).await
+    }
+}
+
+/// A video frame of `len` bytes tagged `n` (the alm_mesh_stage2 shape): on a
+/// framed stream, several fragments.
+fn video_frame(n: u64, len: usize) -> Frame {
+    let mut bytes = n.to_be_bytes().to_vec();
+    bytes.extend((0..len.saturating_sub(8)).map(|i| u8::try_from(i % 251).unwrap()));
+    Frame {
+        codec_id: ciris_edge::transport::realtime_av::CODEC_TEMPORAL_LAYERED,
+        layer: ChunkLayer::BASE,
+        bytes,
+    }
+}
+
+/// A phone's codecs: its video stream is framed (fragments).
+fn phone_opts() -> CallOptions {
+    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
+    CallOptions {
+        codecs: Some(CodecMap::new([CodecToken::Opus, CodecToken::H264]).expect("map")),
+        ..CallOptions::default()
+    }
+}
+
+/// Links either side closed `ChannelExhausted`.
+fn channel_exhausted(m: &EdgeMetrics) -> u64 {
+    m.inbound_link_closed_by_reason()
+        .get("channel_exhausted")
+        .copied()
+        .unwrap_or(0)
+        + m.outbound_link_closed_by_reason()
+            .get("channel_exhausted")
+            .copied()
+            .unwrap_or(0)
+}
+
+/// The read the iOS receiver waited on, delayed past a frame interval.
+const SLOW_BINDING_READ: Duration = Duration::from_millis(1500);
+
+/// **45.4 FIX 1 — a slow directory read never holds the A/V receive path.**
+/// A two-person call at video rate (30 frames/s, each frame several
+/// fragments) for 10 s, with the RECEIVER's
+/// `RootingDirectory::hybrid_transport_binding_exists` taking 1.5 s. The A/V
+/// gate's verdict is served from its cache and refreshed off the event loop,
+/// so: no link of the call closes `ChannelExhausted`, the receiver drops no
+/// frame as stale, every frame arrives, and no two arrivals are a second
+/// apart. On v45.3.1 the read ran on the loop once per cache window, the
+/// loop stood still for 1.5 s, and the frames behind it arrived stale.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_video_rate_call_survives_a_slow_binding_read_on_the_receiver() {
+    let _call = one_call().await;
+    let tag = "rx-slow-binding";
+    let (nodes, groups, slows, _tmp) = mesh_slow(tag, 2).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+    let mut call_a = join(a, &groups[0], tag, CallOptions::default(), none())
+        .await
+        .expect("A joins");
+    let mut call_b = join(b, &groups[1], tag, phone_opts(), none())
+        .await
+        .expect("B joins");
+    wait_legs(&call_a, 1).await;
+    wait_legs(&call_b, 1).await;
+    // B's v1 and v2 bindings (v2 carries the framing).
+    wait_bound(&call_a, 2).await;
+    wait_bound(&call_b, 1).await;
+    let mut frames = call_a.frames().expect("A's frames");
+    let exhausted_before = channel_exhausted(&a.metrics) + channel_exhausted(&b.metrics);
+    let stale_before = av(&a.metrics, "av_frame_stale_dropped");
+    // A is the receiver; its binding read is slow from here on.
+    slows[0].arm(SLOW_BINDING_READ);
+    let from = b.key.key_id.clone();
+    let collector = tokio::spawn(async move {
+        let mut at: Vec<(u64, tokio::time::Instant)> = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(16), async {
+            while let Some(f) = frames.recv().await {
+                if f.publisher == from {
+                    let mut tag = [0u8; 8];
+                    tag.copy_from_slice(&f.bytes[..8]);
+                    at.push((u64::from_be_bytes(tag), tokio::time::Instant::now()));
+                    if at.len() >= 300 {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        at
+    });
+    let began = tokio::time::Instant::now();
+    let mut fragments = 0u16;
+    for n in 0..300u64 {
+        // A little audio from A too, so both directions of the leg are live.
+        if n % 3 == 0 {
+            let _ = call_a.publish(Frame::opaque(body("a", n))).await;
+        }
+        let report = call_b
+            .publish(video_frame(n, 3_000))
+            .await
+            .expect("B publishes");
+        fragments = fragments.max(report.fragments);
+        tokio::time::sleep_until(began + Duration::from_millis(33 * (n + 1))).await;
+    }
+    let arrivals = collector.await.expect("the collector");
+    slows[0].arm(Duration::ZERO);
+    let delayed = slows[0].delayed_reads();
+    let exhausted =
+        channel_exhausted(&a.metrics) + channel_exhausted(&b.metrics) - exhausted_before;
+    let stale = av(&a.metrics, "av_frame_stale_dropped") - stale_before;
+    let longest_gap = arrivals
+        .windows(2)
+        .map(|w| w[1].1.duration_since(w[0].1))
+        .max()
+        .unwrap_or(Duration::MAX);
+    let first_late = arrivals
+        .first()
+        .map_or(Duration::MAX, |(_, t)| t.duration_since(began));
+    let mut plane: Vec<(String, u64)> = a.metrics.av_plane().into_iter().collect();
+    plane.sort();
+    let diag = format!(
+        "fragments/frame {fragments}; delayed reads {delayed}; ChannelExhausted {exhausted}; \
+         stale {stale}; arrived {} of 300; first after {first_late:?}; longest gap \
+         {longest_gap:?}; A's legs {:?}; B's legs {:?}; A's plane {plane:?}",
+        arrivals.len(),
+        call_a.legs(),
+        call_b.legs(),
+    );
+    assert!(fragments > 1, "a video frame is several fragments: {diag}");
+    assert!(
+        delayed > 0,
+        "the receiver's binding read was slow while the media ran: {diag}"
+    );
+    assert_eq!(
+        exhausted, 0,
+        "no link of the call ran out of Channel: {diag}"
+    );
+    assert_eq!(stale, 0, "the receiver dropped nothing as stale: {diag}");
+    assert_eq!(arrivals.len(), 300, "every frame arrived: {diag}");
+    assert!(
+        longest_gap < Duration::from_secs(1) && first_late < Duration::from_secs(1),
+        "media arrived throughout the 10 s: {diag}"
+    );
+    assert_eq!(call_a.state(), CallState::Live, "{diag}");
+    assert_eq!(call_b.state(), CallState::Live, "{diag}");
+}
+
+/// **45.4 FIX 2 — an A/V responder link that carries frames ends its
+/// link-up `ok`.** Each of the two members dials the other, so each holds
+/// one A/V link the other opened; once frames ride it its link-up is over.
+/// On v45.3.1 the A/V delivery path never ended it, and every A/V responder
+/// link read as "carried no application frame" until the 30 s window
+/// counted it `timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn an_av_responder_link_carrying_frames_ends_its_link_up_ok() {
+    let _call = one_call().await;
+    let tag = "rx-link-up";
+    let (nodes, groups, _tmp) = mesh(tag, 2).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+    let mut call_a = join(a, &groups[0], tag, CallOptions::default(), none())
+        .await
+        .expect("A joins");
+    let mut call_b = join(b, &groups[1], tag, CallOptions::default(), none())
+        .await
+        .expect("B joins");
+    wait_legs(&call_a, 1).await;
+    wait_legs(&call_b, 1).await;
+    wait_bound(&call_a, 1).await;
+    wait_bound(&call_b, 1).await;
+    let mut frames_a = call_a.frames().expect("A's frames");
+    let mut frames_b = call_b.frames().expect("B's frames");
+    for s in 0..10u64 {
+        call_a
+            .publish(Frame::opaque(body("a", s)))
+            .await
+            .expect("A publishes");
+        call_b
+            .publish(Frame::opaque(body("b", s)))
+            .await
+            .expect("B publishes");
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    let (mut seen_a, mut seen_b) = (Vec::new(), Vec::new());
+    assert!(collect_from(&mut frames_a, &mut seen_a, &b.key.key_id, 10).await);
+    assert!(collect_from(&mut frames_b, &mut seen_b, &a.key.key_id, 10).await);
+    for nd in [a, b] {
+        let inbound: Vec<[u8; 16]> = nd
+            .transport
+            .av_links_for_test()
+            .into_iter()
+            .filter(|l| !l.dialled)
+            .map(|l| l.link)
+            .collect();
+        assert!(!inbound.is_empty(), "a member dialled this node");
+        for link in inbound {
+            assert!(
+                !nd.metrics.responder_link_up_pending_for_test(link),
+                "the A/V link a member opened here carried frames, so its link-up ended: \
+                 {}; outcomes {:?}",
+                hex::encode(link),
+                nd.metrics.responder_link_up_total()
+            );
+        }
+        assert_eq!(
+            nd.metrics.responder_link_up_total().get("timeout").copied(),
+            Some(0),
+            "no link-up timed out"
+        );
+    }
+}
+
+/// **45.4 FIX 3 — two members joining at once dial one leg each.** Each
+/// member's own dial is in flight when the other's dial lands; a second dial
+/// raced to it lost (its link closed with no hello, a wasted link setup and
+/// transit KEX), and the far end logged "the link named no stream". Counted,
+/// not scraped: no race loser and no stream-less link on either side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn two_members_joining_at_once_dial_one_leg_each() {
+    let _call = one_call().await;
+    let tag = "rx-join-race";
+    let (nodes, groups, _tmp) = mesh(tag, 2).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+    let (call_a, call_b) = tokio::join!(
+        join(a, &groups[0], tag, CallOptions::default(), none()),
+        join(b, &groups[1], tag, CallOptions::default(), none()),
+    );
+    let (call_a, call_b) = (call_a.expect("A joins"), call_b.expect("B joins"));
+    wait_legs(&call_a, 1).await;
+    wait_legs(&call_b, 1).await;
+    wait_bound(&call_a, 1).await;
+    wait_bound(&call_b, 1).await;
+    // Past any dial still in flight at the legs' coming up.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for (who, nd) in [("A", a), ("B", b)] {
+        assert_eq!(
+            av(&nd.metrics, "av_leg_race_loser"),
+            0,
+            "{who}: no leg dial lost a race: {:?}",
+            nd.metrics.av_plane()
+        );
+        assert_eq!(
+            av(&nd.metrics, "av_call_link_named_no_stream"),
+            0,
+            "{who}: every link a member opened here named its stream: {:?}",
+            nd.metrics.av_plane()
+        );
+        assert_eq!(
+            av(&nd.metrics, "av_link_opened"),
+            1,
+            "{who}: one A/V link dialled: {:?}",
+            nd.metrics.av_plane()
+        );
+    }
+    assert_eq!(call_a.state(), CallState::Live);
+    assert_eq!(call_b.state(), CallState::Live);
+}
+
+/// **45.4 FIX 4 — a hello that arrives before its link is attributed waits
+/// for it.** The responder's binding for the dialler lands a second after
+/// the dialler keyed the link. The dialler's stream hello (and its binding
+/// parts) arrive on a link whose identity is proven but which no binding
+/// names yet; they are held, as the envelope path holds such frames, and
+/// served in order once the link attributes. The leg comes up the first
+/// time. On v45.3.1 they were dropped, the responder read "the link named
+/// no stream" and closed it, and the dialler redialled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_hello_before_attribution_waits_and_the_leg_comes_up_first_time() {
+    let _call = one_call().await;
+    let tag = "rx-hello-held";
+    let (nodes, groups, _tmp) = mesh(tag, 2).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    // A is the responder whose attribution lags.
+    a.transport
+        .lag_av_attribution_for_test(Duration::from_secs(1));
+    let none = || Arc::new(CountingRegistrar::default()) as Arc<dyn StreamDekRegistrar>;
+    let call_a = join(a, &groups[0], tag, CallOptions::default(), none())
+        .await
+        .expect("A joins");
+    let call_b = join(b, &groups[1], tag, CallOptions::default(), none())
+        .await
+        .expect("B joins");
+    wait_legs(&call_a, 1).await;
+    wait_legs(&call_b, 1).await;
+    wait_bound(&call_a, 1).await;
+    wait_bound(&call_b, 1).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    a.transport.lag_av_attribution_for_test(Duration::ZERO);
+    let diag = format!("A {:?}; B {:?}", a.metrics.av_plane(), b.metrics.av_plane());
+    assert!(
+        av(&a.metrics, "av_inbound_held_for_attribution") > 0,
+        "B's first frames reached A before A could attribute the link, and waited: {diag}"
+    );
+    assert_eq!(
+        av(&a.metrics, "av_call_link_named_no_stream"),
+        0,
+        "A served B's hello: {diag}"
+    );
+    assert_eq!(
+        av(&b.metrics, "av_link_opened"),
+        1,
+        "B's leg to A came up the first time: {diag}"
+    );
+    assert_eq!(call_a.state(), CallState::Live);
+    assert_eq!(call_b.state(), CallState::Live);
 }
