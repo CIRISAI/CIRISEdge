@@ -17,7 +17,7 @@ behaviour and measured with the RFC 8867 (RMCAT) evaluation shapes.
 | **A1** | Audio (20 ms frames): every listener hears at least 0.99 of each publisher within 400 ms end to end, in every cell (4 and 6 members; uncapped, 300 kbit/s and 250 kbit/s on one publisher's uplink). |
 | **A2** | Audio p95 end to end at most 400 ms in steady state; no gap over 500 ms. |
 | **A3** | With 5 % random loss on one link: at least 0.98 of audio within 400 ms. |
-| **A4** | Audio costs at most 64 kbit/s per copy on the wire at 20 ms framing. |
+| **A4** | Audio costs at most 64 kbit/s per copy on the wire at 40 ms framing, every chunk signed. (Restated 2026-11-29 from 20 ms: see section 4.4.) |
 | **V1** | Under a cap, video adapts at the source (layer, resolution or frame rate). No freeze over 2 s; what arrives is within 800 ms. |
 | **V2** | A keyframe request is answered within 1 s. |
 | **V3** | After a cap lifts, full quality again within 5 s. |
@@ -195,6 +195,32 @@ forwards nothing it cannot verify. Under P4:
 The model decides the span and the chain shape against A3 and A4 together. If no shape meets
 both, A4 is met with P1 to P3 at 40 ms framing or is restated; that goes back to the steward.
 
+### 4.4 Outcome: P4 is dropped and audio is framed at 40 ms
+
+The model's arithmetic (S5) and the Constitution's reading (2026-11-29) settle it.
+
+- **No chain meets A3.** Signing every k-th chunk and chaining the rest delivers 0.76 to 0.93
+  at 5 % loss, and at most 0.973 with a redundant copy: losing the signed packet loses its
+  span. P4 is dropped. CC 5.3.3.5 stands as written: every chunk carries its signature and a
+  relay verifies every chunk.
+- **At 20 ms nothing fits.** With P1 to P3, overhead before authentication is 75 B and A4
+  allowed 160 B; redundancy that meets A3 leaves 5 to 25 B for a 64 B signature.
+- **At 40 ms it fits:** P1 to P3, the per-chunk signature, a 16 kbit/s payload and a half-rate
+  redundant copy, about 264 B per 40 ms, 52.8 kbit/s, delivery 0.9975 at 5 % loss.
+- **The Constitution:** frame duration is the transport's choice. 5.3.3 fixes the header, one
+  chunk per link payload, the 72 B trailer on every chunk and the plaintext budget (the
+  link's channel limit less 156 B: 244 B at an MTU of 500). It fixes no media time per chunk,
+  no overhead ratio and no delay bound, and it will not add one. A different authentication
+  for audio is not open.
+- **Two conditions from the text.** The redundant copy is either inside the chunk's plaintext
+  (codec-level, which the text does not see) or a chunk of its own with its own `chunk_seq`
+  and trailer; never a second chunk under a used `chunk_seq`, since the inner nonce derives
+  from it (CC 5.3.3.7). And the frame's plaintext stays within 244 B at the base MTU: the
+  264 B figure is to be confirmed as the whole packet, not the plaintext.
+
+Still open: the audio staleness bound (400 ms in A1 to A3) is one of the rulings owed, and the
+conversational figure of 150 ms argues for a tighter one; 40 ms framing costs 20 ms of it.
+
 ## 5. The tree
 
 ### 5.1 Capacity first
@@ -275,7 +301,7 @@ to the floor.
   a few milliseconds apart on the same leg; a second leg for audio through the warm standby;
   or a negative acknowledgement and resend when the round trip is under 150 ms.
 - Its own stale bound (6.2).
-- 20 ms framing stays the default. 60 ms is not the answer to A4.
+- 40 ms framing is the default (section 4.4). 60 ms is not the answer to A4.
 
 ## 8. The receive path
 
