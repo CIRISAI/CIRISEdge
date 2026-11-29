@@ -1447,13 +1447,13 @@ async fn a_backlog_stamp_verifies_under_the_bound_key_and_nothing_else_does() {
         ChunkAuthError::Unbound
     );
     // Behind what this node verified: chunk 5 arrived, a stamp naming 4 is
-    // a replay from before it.
+    // a replay from before it (45.4: its own outcome, not a forgery).
     let inner = seal(stream, 3, 5, b"a-5");
     let _ = auth.check(&key.sign(&inner).unwrap()).expect("chunk 5");
     assert_eq!(
         auth.check_stamp(&key.stamp_backlog(2_000, 2_500, 4).unwrap())
             .unwrap_err(),
-        ChunkAuthError::TrailerInvalid
+        ChunkAuthError::StampBehind
     );
     assert!(auth
         .check_stamp(&key.stamp_backlog(2_000, 2_500, 5).unwrap())
@@ -1462,4 +1462,55 @@ async fn a_backlog_stamp_verifies_under_the_bound_key_and_nothing_else_does() {
         BacklogStamp::from_bytes(&wire[1..]).is_none(),
         "one byte short"
     );
+}
+
+/// **45.4 — a stamp merely behind is not a forgery.** A stamp the publisher
+/// signed whose `last_sealed_seq` is under the highest chunk verified (a
+/// relay re-forwarding its latest stamp while chunks flow) is refused as
+/// `StampBehind` and counted under `stamps_behind`, and `forged` does not
+/// move; a minted stamp that is ALSO behind is still forged (the signature is
+/// judged first). Its refusal token is `av_backlog_stamp_behind`. Fails
+/// before: 45.3.1 returned `TrailerInvalid` and bumped `forged` for every
+/// behind stamp.
+#[tokio::test]
+async fn a_backlog_stamp_behind_is_counted_apart_from_forged() {
+    let a = signer(A, 1);
+    let keys = Keys::of(&[&a]).await;
+    let auth = ChunkAuth::new(ROOM);
+    let nonce = [7; 32];
+    let stream = call_stream_id(ROOM, A, &nonce);
+    let key = ChunkSigner::generate(stream, Epoch(3)).unwrap();
+    assert!(matches!(
+        bind(&auth, &keys, &a, nonce, 3, key.public()).await,
+        BindingOutcome::Installed(_)
+    ));
+    for seq in 0..=20 {
+        let inner = seal(stream, 3, seq, b"a");
+        let _ = auth.check(&key.sign(&inner).unwrap()).expect("chunk");
+    }
+    let before = auth.counts();
+    let behind = key.stamp_backlog(2_000, 2_500, 12).unwrap();
+    for _ in 0..50 {
+        let e = auth.check_stamp(&behind).unwrap_err();
+        assert_eq!(e, ChunkAuthError::StampBehind);
+        assert!(!e.is_forged());
+        assert_eq!(e.refusal().as_str(), "av_backlog_stamp_behind");
+    }
+    let after = auth.counts();
+    assert_eq!(after.forged, before.forged, "behind is not forged");
+    assert_eq!(after.stamps_behind, before.stamps_behind + 50);
+    // A minted stamp, behind as well: the signature decides, it is forged.
+    let other = ChunkSigner::generate(stream, Epoch(3)).unwrap();
+    assert_eq!(
+        auth.check_stamp(&other.stamp_backlog(2_000, 2_500, 12).unwrap())
+            .unwrap_err(),
+        ChunkAuthError::TrailerInvalid
+    );
+    let last = auth.counts();
+    assert_eq!(last.forged, after.forged + 1);
+    assert_eq!(last.stamps_behind, after.stamps_behind);
+    // At the highest verified: it stands.
+    assert!(auth
+        .check_stamp(&key.stamp_backlog(2_000, 2_500, 20).unwrap())
+        .is_ok());
 }

@@ -139,6 +139,17 @@ pub(super) struct Outgoing {
     pub frame: Vec<u8>,
 }
 
+/// 45.3 (R29) — a relayed stream's latest verified STAMP frame.
+#[derive(Debug, Clone)]
+struct RelayedStamp {
+    /// When it was verified here (call ms).
+    at_ms: u64,
+    /// The STAMP frame, byte for byte as received.
+    frame: Vec<u8>,
+    /// 45.4 — its `(epoch, last_sealed_seq)`.
+    sealed: (u64, u64),
+}
+
 /// A stream's measured rate: bits/s over 1 s windows, EWMA.
 #[derive(Debug, Clone, Default)]
 struct Rate {
@@ -303,8 +314,13 @@ pub(super) struct AlmState {
     last_stamp_ms: u64,
     /// 45.3 (R29) — per relayed stream, the latest STAMP frame this node
     /// verified, with when: forwarded byte for byte with its offers of that
-    /// stream while within offer-as-life's life.
-    relayed_stamps: BTreeMap<StreamId, (u64, Vec<u8>)>,
+    /// stream while within offer-as-life's life. 45.4: with the stamp's
+    /// `(epoch, last_sealed_seq)`, so a relay stops forwarding it once it
+    /// has forwarded chunks past it.
+    relayed_stamps: BTreeMap<StreamId, RelayedStamp>,
+    /// 45.4 — per relayed stream, the highest `(epoch, chunk_seq)` this node
+    /// forwarded to any child.
+    forwarded_high: BTreeMap<StreamId, (u64, u64)>,
     /// 45.3 (R31) — per received stream, the highest seq of a stale chunk
     /// taken as an excuse: each is usable once.
     witness_seq: BTreeMap<StreamId, u64>,
@@ -621,6 +637,7 @@ impl AlmState {
             own_stamp: None,
             last_stamp_ms: 0,
             relayed_stamps: BTreeMap::new(),
+            forwarded_high: BTreeMap::new(),
             witness_seq: BTreeMap::new(),
             witness_sent_at: BTreeMap::new(),
             own_relay_offers: BTreeMap::new(),
@@ -1069,10 +1086,12 @@ impl AlmState {
     /// that the call verified (`frame` is its STAMP frame, as received),
     /// `net_age_ms` old net of its declared `backlog_ms`. The selector
     /// learns it; a relay keeps the frame to forward with its own offers.
+    /// `sealed` is the stamp's `(epoch, last_sealed_seq)`.
     pub(super) fn on_stamp(
         &mut self,
         peer: &str,
         stream: StreamId,
+        sealed: (u64, u64),
         frame: Vec<u8>,
         backlog_ms: u64,
         net_age_ms: Option<u64>,
@@ -1081,7 +1100,49 @@ impl AlmState {
         if let Some(sel) = self.sels.get_mut(&stream) {
             sel.on_backlog_stamp(now, &peer.to_owned(), backlog_ms, net_age_ms);
         }
-        self.relayed_stamps.insert(stream, (now, frame));
+        self.relayed_stamps.insert(
+            stream,
+            RelayedStamp {
+                at_ms: now,
+                frame,
+                sealed,
+            },
+        );
+    }
+
+    /// 45.4 — this node forwarded chunk `(epoch, chunk_seq)` of `stream` to
+    /// at least one child.
+    pub(super) fn note_forwarded_seq(&mut self, stream: StreamId, epoch: u64, chunk_seq: u64) {
+        let e = self
+            .forwarded_high
+            .entry(stream)
+            .or_insert((epoch, chunk_seq));
+        if (epoch, chunk_seq) > *e {
+            *e = (epoch, chunk_seq);
+        }
+    }
+
+    /// 45.4 — the relayed stamp of `stream` to forward with its offers now:
+    /// one verified within offer-as-life's life, and not superseded by a
+    /// chunk this node already forwarded past its `last_sealed_seq`. Such a
+    /// stamp is behind at every child that got that chunk (its receiver
+    /// refuses it, `ChunkAuthError::StampBehind`), and chunks flowing are
+    /// the life it would have claimed.
+    fn relayed_stamp_to_forward(&self, stream: StreamId, now: u64) -> Option<&Vec<u8>> {
+        let st = self.relayed_stamps.get(&stream)?;
+        if now.saturating_sub(st.at_ms)
+            > crate::transport::realtime_av_alm::controller::selector::OFFER_IS_LIFE_MS
+        {
+            return None;
+        }
+        if self
+            .forwarded_high
+            .get(&stream)
+            .is_some_and(|fwd| *fwd > st.sealed)
+        {
+            return None;
+        }
+        Some(&st.frame)
     }
 
     /// 45.3 (R29) — the latency floor's view of a stamp `sent_ms` by the
@@ -2238,6 +2299,7 @@ impl AlmState {
         self.late_noted.remove(&old);
         self.stale_seen.remove(&old);
         self.relayed_stamps.remove(&old);
+        self.forwarded_high.remove(&old);
         self.witness_seq.remove(&old);
         self.witness_sent_at.remove(&old);
         self.last_primary.remove(&old);
@@ -2627,15 +2689,11 @@ impl AlmState {
                         if skip.contains(peer) {
                             continue;
                         }
-                        if let Some((at, f)) = self.relayed_stamps.get(s) {
-                            if now.saturating_sub(*at)
-                                <= crate::transport::realtime_av_alm::controller::selector::OFFER_IS_LIFE_MS
-                            {
-                                out.push(Outgoing {
-                                    to: peer.clone(),
-                                    frame: f.clone(),
-                                });
-                            }
+                        if let Some(f) = self.relayed_stamp_to_forward(*s, now) {
+                            out.push(Outgoing {
+                                to: peer.clone(),
+                                frame: f.clone(),
+                            });
                         }
                     }
                 }
@@ -3104,6 +3162,53 @@ mod tests {
         vec!["a".into(), "b".into(), "c".into()]
     }
 
+    /// 45.4 — a relay forwards a publisher's stamp only until it has
+    /// forwarded a chunk past the stamp's `last_sealed_seq`: from then on
+    /// every child that got that chunk would refuse the stamp as behind
+    /// (field nodes counted hundreds of these as "forged"). A newer stamp
+    /// forwards again; so does one of a later epoch than the chunks; the
+    /// life bound still holds. Mutation: dropping the forwarded check keeps
+    /// forwarding the superseded stamp and fails the second assertion.
+    #[test]
+    fn a_relay_stops_forwarding_a_stamp_once_it_forwarded_chunks_past_it() {
+        let life = crate::transport::realtime_av_alm::controller::selector::OFFER_IS_LIFE_MS;
+        let mut a = AlmState::new("b", s(2), &roster(), true, 1);
+        a.sim_now_ms = Some(1_000);
+        let x = s(1);
+        a.on_stamp("a", x, (3, 10), b"stamp-10".to_vec(), 900, Some(0));
+        a.note_forwarded_seq(x, 3, 10);
+        assert_eq!(
+            a.relayed_stamp_to_forward(x, 1_000).map(Vec::as_slice),
+            Some(&b"stamp-10"[..]),
+            "chunks up to the stamp's own seq: it still stands"
+        );
+        a.note_forwarded_seq(x, 3, 11);
+        assert_eq!(
+            a.relayed_stamp_to_forward(x, 1_000),
+            None,
+            "a chunk past it went on: the stamp is behind at the child"
+        );
+        a.note_forwarded_seq(x, 3, 7);
+        assert_eq!(a.forwarded_high.get(&x), Some(&(3, 11)), "highest kept");
+        a.on_stamp("a", x, (3, 12), b"stamp-12".to_vec(), 900, Some(0));
+        assert_eq!(
+            a.relayed_stamp_to_forward(x, 1_000).map(Vec::as_slice),
+            Some(&b"stamp-12"[..]),
+            "a newer stamp forwards again"
+        );
+        a.on_stamp("a", x, (4, 0), b"stamp-e4".to_vec(), 900, Some(0));
+        a.note_forwarded_seq(x, 4, 0);
+        assert!(a.relayed_stamp_to_forward(x, 1_000).is_some(), "new epoch");
+        a.note_forwarded_seq(x, 4, 1);
+        assert!(a.relayed_stamp_to_forward(x, 1_000).is_none());
+        a.on_stamp("a", x, (4, 9), b"stamp-e4-9".to_vec(), 900, Some(0));
+        assert!(a.relayed_stamp_to_forward(x, 1_000 + life).is_some());
+        assert!(
+            a.relayed_stamp_to_forward(x, 1_001 + life).is_none(),
+            "past offer-as-life's life"
+        );
+    }
+
     fn deliver(to: &mut AlmState, from: &str, frames: &[Outgoing]) -> Vec<Outgoing> {
         let mut out = Vec::new();
         let me = to.me.clone();
@@ -3118,6 +3223,7 @@ mod tests {
                     to.on_stamp(
                         from,
                         st.stream,
+                        (st.epoch, st.last_sealed_seq),
                         f.frame.clone(),
                         u64::from(st.backlog_ms),
                         Some(0),
@@ -4715,6 +4821,7 @@ mod tests {
                         self.nodes[to].on_stamp(
                             NAMES[from],
                             st.stream,
+                            (st.epoch, st.last_sealed_seq),
                             o.frame.clone(),
                             b,
                             Some(0),
@@ -5734,6 +5841,7 @@ mod tests {
                             self.nodes[to].on_stamp(
                                 NAMES[from],
                                 st.stream,
+                                (st.epoch, st.last_sealed_seq),
                                 o.frame.clone(),
                                 b,
                                 Some(0),

@@ -1125,6 +1125,10 @@ pub const EGRESS_FIRST_ON_RESOURCE: &str = "egress_first_on_resource";
 /// 45.3 (R29) — a publisher's backlog STAMP refused: under no bound chunk
 /// key, a bad signature, or behind the highest chunk verified.
 pub const AV_BACKLOG_STAMP_REFUSED: &str = "av_backlog_stamp_refused";
+/// 45.4 — a publisher's backlog STAMP that verified but was behind the
+/// highest chunk verified of its stream: superseded, not forged, and not
+/// counted under [`AV_BACKLOG_STAMP_REFUSED`].
+pub const AV_BACKLOG_STAMP_BEHIND: &str = "av_backlog_stamp_behind";
 /// 45.3 (R31) — a stale chunk a relay forwarded on to its children as their
 /// witness that the publisher's media is late (one a stream per period).
 pub const AV_STALE_WITNESS_FORWARDED: &str = "av_stale_witness_forwarded";
@@ -3153,6 +3157,7 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_BULK_DEFERRED_DRAIN,
     EGRESS_FIRST_ON_RESOURCE,
     AV_BACKLOG_STAMP_REFUSED,
+    AV_BACKLOG_STAMP_BEHIND,
     AV_STALE_WITNESS_FORWARDED,
     AV_FIRST_BYTES_ACCORD,
     AV_FIRST_BYTES_MEMBERSHIP,
