@@ -230,7 +230,14 @@ const HELLO_BUDGET: Duration = Duration::from_secs(10);
 /// loses: the loser's link and its PQC transit KEX are wasted, it closes with
 /// no hello, and the member reads "the link named no stream" (the iOS QA
 /// run on v45.3.1, two members joining together).
-const RACE_AFTER_IN_FLIGHT: Duration = Duration::from_secs(1);
+///
+/// 500 ms, not the 1 s first chosen: the mesh witness
+/// `every_pair_keeps_both_legs_uncapped` holds every pair to both legs within
+/// 1 s of the last join, and a stuck dial raced at 1 s came up at 1.1 s. Age
+/// cannot tell a stuck dial from a slow one (the model's stated limit), so
+/// this is a trade: a dial on a standing path slower than 500 ms is raced and
+/// one link is wasted, against a stuck dial stalling a leg for 500 ms.
+const RACE_AFTER_IN_FLIGHT: Duration = Duration::from_millis(500);
 /// Calls cut — how long a member with no direct path waits for the mesh to
 /// relay it before `MediaPathFailed` fires: an offer each second, a subscribe
 /// and its admit, and the selector's first choice, with margin.
