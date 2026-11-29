@@ -10,7 +10,7 @@
 //! [`tokens::ANONYMOUS_NO_MEDIA`]). The client shows
 //! [`OnionStatus::confines_media`] at opt-in.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::policy::{relay_decision, small_set, tier_decision, OnionPolicy};
