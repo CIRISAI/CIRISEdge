@@ -1335,6 +1335,231 @@ Call-only state: none.
 | `forgedCnt` | the forged counter, bumped on a bad signature only |
 | `ForgedMeansBadSignature`, `NoOvertakenForward` | witnesses |
 
+### Level 0, second set: the R35 pick restated, the shipped controller, and P-HOLD / P-ROUTE (E1–E4)
+
+The external review of `EgressBudget.tla` (`rules_453/reviews/2026-11-29-egress-budget-external-review.md`) found that no variant of that spec was the controller shipped in v45.3.1, and that four of its invariants could not fail. `EgressBudget.tla` and its R28–R35b rows stay as history. They are superseded here by two specs, one per half of the budget:
+- `EstimateRate.tla` (P-EST, the rate) contains a variant that **is** the shipped code (`asbuilt4531`), the R35b pick as first written, and the revised pick.
+- `PacerBucket.tla` (P-PACE, the bucket) lets callers arrive in any order within a tick, as `take()` is called concurrently in the code.
+
+The reading half of P-EST stays in `Estimate.tla` (M4/M5), and the pace half of P-PACE stays in `Pacer.tla` (M5). The split keeps the M runs reproducible; at Level 1 the halves compose through one variable each, the reading and R.
+
+Every invariant below fails for at least one variant, so none of them is true by construction.
+
+#### E1 EstimateRate.tla (P-EST, the rate): the shipped controller fails; the revised pick passes
+
+**Spec.** One uplink, one budget for the node. Every unit draws on R: a target-following source up to Want (480 kbit/s, about twice the cap; 64 kbit/s during a pause), plus control, which is never held (one unit a tick, or 0–3 with `Jitter`). The cap is 256 kbit/s from 0.5 s or 1.5 s (both are explored: inside and after the first closed second) until 16 s, then 1 Mbit/s. An optional pause of 4 s (muted video) starts at 6 s or 10 s. The reading is the wait of the unit sent one tick before (one step of lag).
+
+Scale: 1 unit a tick = 16 kbit/s.
+- MIN_BPS = 4 units, the cap = 16.
+- AI's 8 kbit/s floor rounds up to one unit (2× the code's).
+- The 1 s window, the slope over the last second's readings and every timer are in milliseconds, as in the code.
+
+**Variants.**
+- `asbuilt4531`: `egress_budget.rs` at v45.3.1, line for line.
+  - The order is refill, then observe.
+  - Over 200 ms it cuts at most once per clamp(b, 500 ms, 1 s), to max(MIN, min(from, 0.95 × slope estimate)), or from × 0.7 without history. `from` is the last closed second's use. The cut stamps its time even when it is a no-op.
+  - Under 100 ms, `clear_since` is set at the first clear reading. It lifts after 3 s clear while use < 0.6 × `used_against`; otherwise it probes ×1.1 after 250 ms clear, and below that adds max(AI, R/32).
+- `pick35b`: the pick as first written, with its delivered rate made real. That rate is the children's reports of their own copies: per child, lagged 0.5 s, and 0 once a child stops reporting (the `alm.rs` stub). The cut is ×0.7, bounded by 0.95 × reported. When clear, R is set to min(1.5 R, 2 × reported). It has no lift.
+- `pick`: the code's slope cut (the sender's own estimate: reports steer the branch, never the uplink), with five changes:
+  1. A no-op cut does not stamp.
+  2. `from` and the slope use the most recent use (the last tick, the open window or the closed one).
+  3. The cut drains the standing queue: 0.95 × delivered less the queued backlog spread over 1 s.
+  4. Clear never lowers R; there is one probe per 250 ms of time.
+  5. The lift is the code's, except that it never fires while the last tick's sends are back at 0.6 R or more.
+
+| property | asbuilt4531 | pick35b | pick |
+|---|---|---|---|
+| FirstCutFromUse (the first cut is not to the floor for want of a closed window) | **FAIL** d5 | **FAIL** d5 | pass |
+| NoOpCutNoStamp (a cut that changes nothing does not delay the next) | **FAIL** d13 | pass | pass |
+| NoFallWhileClear (R never falls while the backlog reads clear) | pass | **FAIL** d8 | pass |
+| NotPinned (under the cap, clear, source wanting more: R not under half the cap for 3 s) | pass | **FAIL** d17 | pass |
+| NoLiftWhileBinding (no lift once the source wants more than the cap again) | pass | pass | pass |
+| LiftsAfterCap (R = None by 10 s after the cap ends) | pass | **FAIL** d105 (never lifts) | pass |
+| AgeBound (settled under the cap, outside 4 s after an onset or a pause, the wait < 400 ms) | **FAIL** d24 (with jitter) | pass | pass |
+
+`pick` holds across 276,894 distinct states with jitter (depth 107, 26.5 s). The runs without jitter are deterministic up to the onset and pause choices (214–642 distinct).
+
+**What the failures are.**
+- **asbuilt4531, FirstCutFromUse.** An onset inside the first second, before any window has closed, cuts from MIN_BPS, because `used_bps` is 0 (review claim 7).
+- **asbuilt4531, NoOpCutNoStamp.** With the backlog over 200 ms but falling, the slope estimate returns up to 2 × used. The cut changes nothing but stamps `last_md_ms`, so the next real cut waits 0.5–1 s (claim 9).
+- **asbuilt4531, AgeBound, the new finding.** A cut to 0.95 × delivered lands the rate at the cap and leaves the standing queue where it was. With control jitter the trace sits at 640 ms of queue, draining 1 unit a tick (5 %), about 13 s to clear. The pick's drain term (BBR's drain phase in one line) clears it in about 1 s, and the probe climbs back within 2.5 s.
+- **pick35b, NoFallWhileClear and NotPinned.** These are the review's claim 2, formally. A quiet or silent child makes "2 × reported" a cut while clear, and a child that stops reporting pins the node near MIN.
+- **pick35b, LiftsAfterCap.** It never lifts (claim 3).
+
+**NeverLiftedUnderCap is dropped, by design.** With the source app-limited under a held cap, nothing distinguishes the cap from no cap, so both `asbuilt4531` and `pick` lift. That is right while demand is below the cap. What must hold instead is NoLiftWhileBinding (no lift once demand has come back), and that passes. When demand returns after a lift, the cost is one re-onset (M4's flood, small at 2× the cap).
+
+**The review's other points, against E1.**
+- Refill and observe order (claim 6): E1 refills first, as the code does.
+- AgeBound read after the drain (claim 11): E1 measures the wait the last unit sent each tick will see, so the error is at most one tick (250 ms) on the short side.
+- Not modelled: several calls calling `observe` on the one budget (claim 9's open part). E1 has one reading a tick. A second caller doubles the ×1.1 per tick; the pick's probe spacing in time removes that.
+
+**(a) Interface.** Reads: the reading (from `Estimate.tla`, one per uplink) and every unit's charge (from `Pacer.tla`'s charged-once rule). Offers: R or None, one per node.
+
+**(d) Code contract** (`egress_budget.rs`):
+
+| model | Rust |
+|---|---|
+| `rate` | `BudgetCore::rate` |
+| `readings` | `readings` |
+| `lastMd` | `last_md_ms` |
+| `clearSince` | `clear_since` |
+| `winStart` / `winBits` / `usedBps` / `winRate` / `usedAgainst` | the same names |
+| `lastProbe` | new: `last_probe_ms` |
+| `lastSent` | new: the last reading interval's bits |
+| `Est` | `delivered_estimate` |
+| `cutTo` (pick) | `(d × CUT_TO_DELIVERED − backlog × d / DRAIN_MS).min(from).max(MIN_BPS)`, new `DRAIN_MS = 1000` |
+| `noop` | no stamp when `cut >= rate` |
+| `refilled` | no lift while the last interval's use ≥ `LIFT_USE_RATIO × R` |
+| witnesses | `FirstCutFromUse`, `NoOpCutNoStamp`, `NoFallWhileClear`, `NotPinned`, `NoLiftWhileBinding`, `LiftsAfterCap`, `AgeBound` |
+
+#### E2 PacerBucket.tla (P-PACE, the bucket): arrival order breaks the reserves; strict order plus small bulk units holds them
+
+**Spec.** The take rules of `egress_budget.rs` (282–315) and its refill (189–207), at an exact scale: 1 unit = 100 bit, and R = 64 kbit/s, so the 40 ms and 120 ms reserves and the 20 ms audio borrow are all non-zero (review claim 8).
+
+The classes are named by their needs:
+- control: never held;
+- audio: a deadline flow, small units, newest-wins;
+- video: a deadline flow, larger units;
+- bulk: reliable, waits, served in order, with a floor.
+
+The budget comes into force at 0.25 s, lifts at 1.5 s and comes back at 2 s.
+
+Each tick: control 0 or 8 kbit, audio 0 or 1 frame (2 kbit), video 0 or 1 unit (1,200 B), and a new bulk transfer of 4 or 32 kbit when none waits.
+
+The two "not starved by" properties are **counterfactual**. A shadow bucket takes the same refills and the same higher-class takes, but none of the lower classes'. A unit refused for real but served in the shadow was refused because of a lower class. So the properties cannot be true by construction (review claims 4 and 10).
+
+**Variants.**
+- `Order`: `arrival` (the code: callers in any order within a tick) | `strict` (classes leave in priority order: Pacer.tla's strict classes).
+- `Lift`: `frozen` (the code: on a lift the floor debt is kept and not refilled) | `reset`.
+- `FragMax`: the bulk unit handed over: whole (the code) or at most 4 kbit.
+
+| property | asbuilt (arrival, frozen, whole) | strict, frozen, whole | **spec** (strict, reset, 4 kbit) | arrival, reset, 4 kbit |
+|---|---|---|---|---|
+| AudioNotStarvedByLower | **FAIL** d4 | **FAIL** d5 | pass | **FAIL** d4 |
+| VideoNotStarvedByBulk | **FAIL** d4 | **FAIL** d4 | pass | **FAIL** d4 |
+| FreshBudgetClean (a budget that comes into force starts with no floor debt) | **FAIL** d10 | **FAIL** d10 | pass | pass |
+| WithinRate (beyond control: R plus the bucket plus one bulk unit) | pass | pass | pass | pass |
+| BulkWaitBound (the head waiter goes within 2 s) | pass* | pass* | pass | pass |
+
+Distinct states: asbuilt 106,490; arrival/reset 43,218; strict 7,434; spec 625 (strict order removes the permutations). Depth 12 (3 s).
+
+*Within the 3 s horizon. A 32 kbit floor send leaves 32 kbit of floor debt, which takes 4 s to repay at 8 kbit/s, so the next waiter's wait is past this horizon. The arithmetic stands in for the check: with whole transfers, BulkWaitBound would fail at a 5 s horizon.
+
+**The traces.**
+- **Arrival order** (claim 4, formal). Video takes first and leaves its 40 ms reserve. Control (never held) then drives the bucket to −1.6 kbit, and the audio frame behind them is refused. The shadow without the video serves it.
+- **Strict order with whole transfers** (cross-tick). A 32 kbit bulk transfer goes via the floor and drives the main bucket to −16 kbit. The next tick's refill (16 kbit) does not cover it, so audio (and, separately, video) is refused although media never touched that room.
+- **Frozen floor debt** (claim 6). The debt from before a lift is still there when the budget comes back, so the first bulk send after re-engage waits for an old debt.
+
+**What the spec needs.**
+1. **Strict classes at the take, not arrival order.** This is Pacer.tla's strict-class rule; the take must sit behind the pacer's class queues, not be called by each sender.
+2. **Bulk handed over in units of at most 4 kbit** (500 B at 64 kbit/s, about 60 ms of R). This is the "sizes passed to `wait_bulk`" item the review left open. The 4 kbit figure is the model's; the rule is a floor unit ≤ 20 ms of R plus one tick of refill.
+3. **Reset the floor bucket on a lift.**
+
+WithinRate passes in all variants: the floor's debt is bounded by one unit, as the code's comment says.
+
+**(a) Interface.** Reads: R (E1), each unit's class (Classes.tla) and its wire size (Envelope, S5). Offers: served or refused per unit; a bulk waiter queue in order.
+
+**(d) Code contract.**
+
+| model | Rust |
+|---|---|
+| `tok` | `tokens` |
+| `ftok` | `floor_tokens` |
+| `Per` / `Depth` / `VRes` / `BRes` / `ABor` | `DEPTH_MS`, `VIDEO_RESERVE_MS`, `BULK_RESERVE_MS`, the 20 ms borrow |
+| `FloorPer` / `FloorDepth` | `floor_of`, `FLOOR_DEPTH_MS` |
+| `Frag` | the new bulk unit bound in `wait_bulk` |
+| `Lift = "reset"` | `floor_tokens = 0.0` on lift |
+| `Order = "strict"` | the take is done by the pacer's class scheduler |
+| witnesses | `AudioNotStarvedByLower`, `VideoNotStarvedByBulk`, `FreshBudgetClean`, `WithinRate`, `BulkWaitBound` |
+
+#### E3 Hold.tla (P-HOLD): holding a sealed unit for an absent recipient
+
+**Spec.** A node N holds units for one sleeping recipient O and hands them over when O wakes. Each deposit carries its flow's needs (deadline `none` | `short`) and its depositor (`granted` with the owner's replication grant, or a `stranger`). The sender of each unit keeps a status: pending, held, refused(name), delivered. Delivered means O fetched it. Cap = 2 units, 4 deposits.
+
+**Variants.**
+- `onionExit` (src/onion/runtime.rs:328): evicts the oldest at the bound. No grant or deadline check.
+- `saf` (store_and_forward.rs + outbound.rs:592): newest wins (evict oldest). The sender marks the row delivered on `Queued`, and nothing drains.
+- `lxmfServe`: refuses when full, but the roster, the upload and the requester are keyed on three hashes, so a fetch finds nothing. **Assumed** from the audit (FSD §7.1): no grant or deadline check, not read in code.
+- `spec`: the P-HOLD row. Refuse by name when full, never trim; refuse a short-deadline unit by name; deposit only with the grant; delivered only on fetch; drain on wake, oldest first.
+
+| property | onionExit | saf | lxmfServe | spec |
+|---|---|---|---|---|
+| NeverTrims | **FAIL** d4 | **FAIL** d4 | pass | pass |
+| RefusedByName | pass | pass | pass | pass |
+| NoLiveHeld | **FAIL** d3 | **FAIL** d3 | **FAIL** d3 | pass |
+| GrantGated | **FAIL** d3 | **FAIL** d3 | **FAIL** d3 | pass |
+| DeliveredMeansFetched | pass | **FAIL** d2 | pass | pass |
+| DrainOnWake | pass | **FAIL** d5 | **FAIL** d5 | pass |
+| InOrderDrain | pass | pass | pass | pass |
+
+13,318 distinct states each, depth 12.
+
+**Answers.**
+- The three stores break the row in three different ways. Their bounds are the same and their full rules are opposite, so neither full rule can be kept as it is.
+- `saf`'s DeliveredMeansFetched failure is the "Queued reported delivered" defect, at depth 2.
+- The `spec` row is what a mailbox (a member's own always-on node, under the 2026-11-01 ruling) must do. Deposits arrive by ordinary replication, which already carries the grant, so GrantGated costs no new check there.
+
+**(a) Interface.** Reads: the owner's replication grant (persist P5 mailbox placement) and each unit's deadline (P-FLOW). Offers: held, or refused(name), to the sender; delivered only after the fetch; a drain on wake.
+
+**(d) Code contract.**
+
+| model | Rust |
+|---|---|
+| `held` | the mailbox queue per recipient |
+| `reason` | the refusal token names: `hold_full`, `deadline_flow_not_held`, `no_grant` |
+| `status = "delivered"` | set only from the fetch's ack (not from `TransportSendOutcome::Queued`) |
+| `Fetch` | the pull on wake, oldest first |
+| witnesses | `NeverTrims`, `RefusedByName`, `NoLiveHeld`, `GrantGated`, `DeliveredMeansFetched`, `DrainOnWake`, `InOrderDrain` |
+
+The exit queue's `push_exit` must refuse by name at `EXIT_QUEUE_BOUND`, not `pop_front`.
+
+#### E4 Route.tla (P-ROUTE): relay accept order and the walk with a sticky guard
+
+**(A) The relay's accept order.** Packets on one link: fresh ones, an exact resend of one refused at the hold, a true replay, a stale period, and frames on an unshaped link. The hold frees a slot nondeterministically, and the receiver's rate window rolls.
+- `asbuilt` (relay.rs accept): shaped → peel → period → replay **insert** (:281) → hold (:297). There is no rate check before the peel.
+- `spec`: shaped → receiver rates → peel → period → replay **check** → hold → replay **commit** once accepted.
+
+| property | asbuilt | spec |
+|---|---|---|
+| ResendAfterHold (a packet refused at the hold, resent when there is room, is not refused as a replay) | **FAIL** d5 | pass |
+| ReplayRefused | pass | pass |
+| ShapedOnly | pass | pass |
+| RatesBeforeDecap (no peel past the receiver's rate) | **FAIL** d4 | pass |
+
+302,344 / 126,464 distinct states, depth 16. ShapedOnly and ReplayRefused pass in both; they guard checks the code already has.
+
+**(B) The sender's route choice** (rulings on CIRISConstitution#202, ONION_ROOMS_MODEL.md 1143–1153). Five relays in three owners, two consented contacts, one relay inside a room the sender serves. Relays go down at a period roll.
+- `walk`: the ruling.
+- `deal`: reduced to what differs here: a fresh hop 1 each period, and hop 2 not kept out of the rooms.
+- `cache`: the walk, reusing the route until it fails.
+
+| property | deal | cache | walk |
+|---|---|---|---|
+| GuardSticky (hop 1 changes only when it stops standing) | **FAIL** d4 | pass | pass |
+| NoReuseAcrossPeriods | pass | **FAIL** d4 | pass |
+| Hop2OutsideRooms | **FAIL** d2 | pass | pass |
+| OneRelayPerOwner | pass | pass | pass |
+
+Up to 503,120 distinct states, depth 16. OneRelayPerOwner is enforced in the choice itself in all three variants, so it is a contract assertion, not a falsifiable check.
+
+**Answers.**
+- Commit the replay tag only on accept, so a deferred packet can be resent.
+- Put a per-link receiver rate before the peel. One X-Wing decapsulation per packet is the expensive step, and an unshaped flood reaches it as built.
+- The walk keeps hop 1 across periods, and re-chooses hops 2 and 3 each period.
+
+**(a) Interface.** (A) reads `link_shaped`, the receiver's per-link rate (P-ADMIT) and the period. It offers Forward / Store / Mailbox or a named refusal. (B) reads the standing shaped links (P-LIVE, own probes), the consented contacts, the rooms served and owners (the fold's relay read, persist P6). It offers one route per period.
+
+**(d) Code contract.**
+
+| model | Rust |
+|---|---|
+| `seen` | the replay set (`self.replay`) |
+| `commitEarly` | must be gone: `insert` moves after the hold check |
+| `rateOK` | a new per-link onion rate check at the top of `accept` |
+| `held` / `HoldCap` | `self.held` / `hold_bound` |
+| `guard` / `route` / `routePeriod` | the sender's route state, new |
+| witnesses | `ResendAfterHold`, `ReplayRefused`, `ShapedOnly`, `RatesBeforeDecap`, `GuardSticky`, `NoReuseAcrossPeriods`, `Hop2OutsideRooms` |
+
 ## Decision table
 
 Each row is one input a node actually has. It gives the state the row applies in, the action, the model action that does it, and where the code does it, or should. Paths are relative to the worktrees in the brief:

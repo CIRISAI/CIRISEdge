@@ -219,3 +219,38 @@ def register(add, B, S):
     for mode in ("asbuilt", "spec"):
         add(f"M8-{mode}", "Liveness", dict(Mode=S(mode), Forge=B(True), MaxSeq=3, Epochs=2, H=10),
             invs=["TypeOK", "ForgedMeansBadSignature", "NoOvertakenForward"])
+    # ------------------------------------------------- E1 EstimateRate.tla (P-EST, the rate)
+    er = dict(MinR=4, CapU=16, Big=64, WantHi=30, WantLo=4, CapTo=64, PauseLen=16,
+              ReportLag=2, LiftBy=40, SettleT=16, PinT=12, H=106)
+    for ctl in ("asbuilt4531", "pick35b", "pick"):
+        for pause in (False, True):
+            add(f"E1-{ctl}-pause{int(pause)}", "EstimateRate", dict(er, Ctl=S(ctl), Pause=B(pause), Jitter=B(False)),
+                invs=["TypeOK", "FirstCutFromUse", "NoOpCutNoStamp", "NoFallWhileClear", "NotPinned",
+                      "NoLiftWhileBinding", "LiftsAfterCap", "AgeBound"])
+    for ctl in ("asbuilt4531", "pick35b", "pick"):
+        add(f"E1trace-{ctl}", "EstimateRate", dict(er, Ctl=S(ctl), Pause=B(True), Jitter=B(False)), invs=["TypeOK", "EndTrace"])
+    for ctl in ("asbuilt4531", "pick"):
+        add(f"E1j-{ctl}", "EstimateRate", dict(er, Ctl=S(ctl), Pause=B(True), Jitter=B(True)),
+            invs=["TypeOK", "FirstCutFromUse", "NoOpCutNoStamp", "NoFallWhileClear", "NotPinned",
+                  "NoLiftWhileBinding", "LiftsAfterCap", "AgeBound"])
+    # ------------------------------------------------- E2 PacerBucket.tla (P-PACE, the bucket)
+    pb = dict(R=64, BulkSizes="{40, 320}", EngageAt=1, LiftAt=6, ReengageAt=8, WMax=8, H=11)
+    for name, order, lift, frag in (("asbuilt", "arrival", "frozen", 320), ("strict", "strict", "frozen", 320),
+                                    ("spec", "strict", "reset", 40), ("specarrival", "arrival", "reset", 40)):
+        add(f"E2-{name}", "PacerBucket", dict(pb, Order=S(order), Lift=S(lift), FragMax=frag),
+            invs=["TypeOK", "AudioNotStarvedByLower", "VideoNotStarvedByBulk", "FreshBudgetClean",
+                  "WithinRate", "BulkWaitBound"])
+    # ------------------------------------------------- E3 Hold.tla (P-HOLD)
+    for mode in ("onionExit", "saf", "lxmfServe", "spec"):
+        add(f"E3-{mode}", "Hold", dict(Mode=S(mode), Cap=2, MaxDep=4, DrainBy=3),
+            invs=["TypeOK", "NeverTrims", "RefusedByName", "NoLiveHeld", "GrantGated",
+                  "DeliveredMeansFetched", "DrainOnWake", "InOrderDrain"])
+    # ------------------------------------------------- E4 Route.tla (P-ROUTE)
+    for acc in ("asbuilt", "spec"):
+        add(f"E4-accept-{acc}", "Route", dict(Accept=S(acc), Choose=S("walk"), HoldCap=1, RateCap=2,
+            MaxPkts=6, Periods=1),
+            invs=["TypeOK", "ResendAfterHold", "ReplayRefused", "ShapedOnly", "RatesBeforeDecap"])
+    for ch in ("deal", "cache", "walk"):
+        add(f"E4-choose-{ch}", "Route", dict(Accept=S("spec"), Choose=S(ch), HoldCap=1, RateCap=2,
+            MaxPkts=5, Periods=3),
+            invs=["TypeOK", "GuardSticky", "NoReuseAcrossPeriods", "OneRelayPerOwner", "Hop2OutsideRooms"])
