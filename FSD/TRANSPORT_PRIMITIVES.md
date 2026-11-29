@@ -221,7 +221,77 @@ The review's record: the final primitive table, the refinement results, the mapp
 existing mechanism and constant, and the build order. It is a section of this document, and
 the steward rules on it before code.
 
-## 7. Risks named now
+## 7. Deferred delivery and the anonymous tier
+
+Added 2026-11-29 after an audit of the onion tier, LXMF and store-and-forward at v45.3.1. All
+three are built in part and none runs in a release. They ride the shaped tier, so they join this
+plan as two more candidates and are modelled before they are wired.
+
+| # | Primitive | Decides | Reads | Must never |
+|---|---|---|---|---|
+| **P-HOLD** | Hold for an absent recipient | What a node keeps for a peer that is asleep, for how long, and who may deposit and fetch. | The owner's replication grant; P-ADMIT | Trim silently (it refuses by name when full); hold live media; report a unit delivered while it only sits in the hold |
+| **P-ROUTE** | Multi-hop one-way route | Which relays carry a unit so that no one relay learns both ends. | The fold's relay read; the node's own probes; P-LIVE | Carry on an unshaped link; do expensive work before the receiver's rates; reuse a route decision across periods |
+
+P-HOLD is needed by P-FLOW's delivery kinds (a fifth: deliver when the recipient wakes).
+P-ROUTE stands beside P-TREE: both answer "who carries this", one for a group flow, one for a
+unit that must not show its ends. Review question 2 tests whether they are one primitive.
+
+### 7.1 What the audit found
+
+**Holding for a sleeper.** Three stores with the same bounds (64 MiB, 256 per destination, 7
+days) and opposite rules when full: store-and-forward evicts, the LXMF serve store refuses.
+
+- Store-and-forward refuses replication frames, so it cannot hold a room row. Nothing drains
+  it. Wired as it is, the durable queue would mark a row delivered while the bytes sat in
+  memory. It is retired, not wired.
+- The LXMF serve path has no caller, cannot ride a shaped link (a request off the Channel
+  tears a shaped link down), and keys the roster, the upload and the requester on three
+  different hashes. leviculum now ships the host role that edge's module duplicates.
+- Under the ruling of 2026-11-01 (a sleeper's mailbox is a member's own always-on node), a
+  room row reaches the mailbox by ordinary replication, which already rides shaped links.
+  Missing: mailbox placement and admission (persist P3, P5), a pull from the mailbox first on
+  wake, and push-to-wake.
+
+**The onion tier.** The per-hop machinery works and is tested over a real shaped link. Nothing
+in a release feeds it: no deal, no liveness evidence, no hop-key resolver, no caller, no
+dialer for relay links, and no door at the exit. The floor of three relays per layer cannot
+be met with one seat. The rulings of 2026-11-04 (CIRISConstitution#202) replace the layer
+deal with a walk over standing shaped links with a sticky guard hop, so wiring the deal
+would build what is already superseded.
+
+**Defects, to the model first.**
+
+| Defect | Spec |
+|---|---|
+| The exit queue evicts its oldest at 64, against the rule that a hold refuses by name and never trims | `Hold.tla` |
+| A deferred packet burns its replay tag before the hold check, so a resend is refused as a replay | `Route.tla` |
+| Nothing onion-specific limits rate before decapsulation | `Route.tla` with `Admit.tla` |
+| Every shaped frame, real or cover, leaves uncharged | `Pacer.tla`, charged-once |
+| Store-and-forward reports `Queued` as delivered | `Hold.tla` |
+
+### 7.2 Order, by what each piece waits on
+
+The build order is `ONION_ROOMS_MODEL.md` section H. Stated against this plan:
+
+1. **Edge alone, now (model, then code):** `Hold.tla` and `Route.tla` (relay accept order,
+   replay and hold, exit, walk with guard); the three defects above that are edge's; shaped
+   frames charged once; own probes feeding liveness (E4); the node rule refused by name (E7,
+   once C3 is text); retire store-and-forward; install the `formal/onion_layers` CI lane or
+   retire it with the deal.
+2. **Waits on the Constitution's text:** C1 to C6 and C8 (scope opens to private rooms, a
+   scoped body inside an onion body, the member receive point, one-way room sync, the walk and
+   guard in place of the cap, the packet pinned).
+3. **Waits on persist:** P1 (hop-key reader, rendezvous and pseudonym gate), P2 (room-row
+   door with no link peer), P3 to P5 (deficit read, version vector, mailbox placement), P6
+   (the fold's relay read).
+4. **Then edge:** the walk and guards (E1, E3) on P6; one-way room sync (E5) on P2 and P4;
+   the member mailbox and pull on wake (E6) on P5; witnesses (E9).
+
+LXMF is kept only if interoperation with stock LXMF apps is wanted. If so it adopts
+leviculum's propagation node in place of edge's own, fixes the key mismatch, and needs a
+request lane on a shaped link.
+
+## 8. Risks named now
 
 - **Generalising too early.** A primitive is admitted to the final list only if at least two
   kinds of traffic use it in a model that passes.
