@@ -10,6 +10,29 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   nodes counted hundreds of "forged" from relays re-forwarding their latest stamp while chunks
   flowed. A relay stops forwarding a stamp once it has forwarded a chunk past it.
 
+- A node whose own uplink is held relays nothing: on the stall verdict every relay child is shed
+  at once (told `over_committed`, so it fails over), relay admission closes and no relay offer
+  goes out, until the egress budget that backlog set lifts (`relay_shed:uplink_held`). A capped
+  publisher was still relaying 1.5–5 chunks/s.
+- The onset probe: a publisher fanning out to two primary children or more on datagram legs sends
+  its own OFFER on two of them every watch tick, so a cap landing mid-call is timed within a tick
+  (the 1 s offers alone left it unseen for up to ~1.45 s while N−1 copies queued).
+- The uplink backlog is aged from the wire hand-off: a Channel message's age less its wait in the
+  own egress scheduler, and the scheduler's own queue is no longer read as the uplink's backlog (it
+  kept the budget from ever reading clear after a cap lifted).
+- A datagram the own scheduler refuses while it paces is the pacer's refusal
+  (`av_chunk_refused_by_pacer`), kept out of the uplink meter's capacity verdict (it held the
+  admission ceiling congested for 26 s after a lift).
+- The scheduler paces at 2 × (R + its unbudgeted non-media rate), and not at all while the backlog
+  reads clear.
+
+### Added
+- C3 `REPORT` (0x09) and `CAP_RX_REPORT` (bit 7): a direct child's received rate of its parent's
+  own stream, every 250 ms (`docs/alm_calm_wire.md`). LOWER-ONLY at the parent: a cut lands at
+  most at 0.95 of the best fresh child's delivered fraction times what the wire carried, and a
+  clear budget with a fresh report probes ×1.5 up to twice that; no report over 1 s old is used,
+  and a report never makes a budget or touches admission, shedding or ranking.
+
 ### Changed
 - Identity-plane egress classes, per the constitution's ruling on the stems edge could not place:
   FIRST adds `group:roster:`, `quarantine:`, `key_boundary:`, `identity:occurrence_revocation:`,

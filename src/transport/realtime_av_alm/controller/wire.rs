@@ -24,7 +24,19 @@
 //!                   ‖ n u8 ‖ n × (len u16_be ‖ utf8 key id)   (ancestry, root first)
 //! STAMP       0x08  a publisher's signed backlog stamp, 124 bytes
 //!                   (`av_chunk_auth::BacklogStamp`; 45.3, R29 OFFER-AS-LIFE)
+//! REPORT      0x09  stream[32] ‖ window_ms u16_be ‖ bytes_received u32_be
+//!                   ‖ highest_chunk_seq u64_be                    (45.4)
 //! ```
+//!
+//! **REPORT** (45.4, the child received-rate report; CC-approved, advisory
+//! and LOWER-ONLY): a direct child tells its parent, for the parent's OWN
+//! stream only, what it received of it over the last `window_ms`. Sent every
+//! 250 ms while the child receives the stream directly from its publisher,
+//! only to a peer whose `CAPS` carry [`CAP_RX_REPORT`]; never for a relayed
+//! stream and never forwarded. The parent may only lower its egress budget
+//! with it (`egress_budget`), never raise it past the delay rule's, create a
+//! budget, or change admission, shedding, ranking or the offer-as-life
+//! excuse.
 //!
 //! **STAMP** (45.3) is sent only to a peer whose `CAPS` carry
 //! [`CAP_BACKLOG_STAMP`]: by the publisher with its offers while its own
@@ -105,10 +117,18 @@ pub const CAP_BINDING_V2: u32 = 1 << 5;
 /// only thing that excuses a parent's silence.
 pub const CAP_BACKLOG_STAMP: u32 = 1 << 6;
 
+/// It sends and reads `REPORT` frames (45.4): a direct child's received
+/// rate of its parent's own stream.
+pub const CAP_RX_REPORT: u32 = 1 << 7;
+
 /// What this build advertises (relay added per call; `CAP_LAYER_REQUEST`
 /// only behind the host's lever).
-pub const CAPS_THIS_BUILD: u32 =
-    CAP_C3_V1 | CAP_TIMED_FRAMES | CAP_LINK_DATAGRAMS | CAP_BINDING_V2 | CAP_BACKLOG_STAMP;
+pub const CAPS_THIS_BUILD: u32 = CAP_C3_V1
+    | CAP_TIMED_FRAMES
+    | CAP_LINK_DATAGRAMS
+    | CAP_BINDING_V2
+    | CAP_BACKLOG_STAMP
+    | CAP_RX_REPORT;
 
 const KIND_CAPS: u8 = 0x01;
 const KIND_SUBSCRIBE: u8 = 0x02;
@@ -118,6 +138,32 @@ const KIND_REFUSE: u8 = 0x05;
 const KIND_SHED: u8 = 0x06;
 const KIND_OFFER: u8 = 0x07;
 const KIND_STAMP: u8 = 0x08;
+const KIND_REPORT: u8 = 0x09;
+
+/// 45.4 — a `REPORT`'s body: what a direct child received of `stream` (its
+/// parent's own) over the last `window_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxReport {
+    /// The parent's own stream.
+    pub stream: StreamId,
+    /// The window the counts cover (ms).
+    pub window_ms: u16,
+    /// Bytes of the stream's chunks received in it.
+    pub bytes_received: u32,
+    /// The highest `chunk_seq` of the stream received so far.
+    pub highest_seq: u64,
+}
+
+/// 45.4 — encode a `REPORT` frame.
+#[must_use]
+pub fn encode_report(r: &RxReport) -> Vec<u8> {
+    let mut v = header(KIND_REPORT, 46);
+    v.extend_from_slice(&r.stream.0);
+    v.extend_from_slice(&r.window_ms.to_be_bytes());
+    v.extend_from_slice(&r.bytes_received.to_be_bytes());
+    v.extend_from_slice(&r.highest_seq.to_be_bytes());
+    v
+}
 
 /// `SUBSCRIBE` flags: the requester can forward.
 const SUB_FORWARD_CAPABLE: u8 = 1 << 0;
@@ -170,6 +216,8 @@ pub enum WireFrame {
     /// checks it against the stream's bound chunk key.
     #[cfg(feature = "_reticulum-module")]
     Stamp(crate::transport::av_chunk_auth::BacklogStamp),
+    /// 45.4 — a direct child's received-rate report.
+    Report(RxReport),
 }
 
 /// Why a frame was refused.
@@ -476,6 +524,12 @@ pub fn decode(frame: &[u8], peer: &str) -> Result<WireFrame, WireError> {
             )
             .ok_or(WireError::Malformed)?,
         ),
+        KIND_REPORT => WireFrame::Report(RxReport {
+            stream: r.stream()?,
+            window_ms: r.u16()?,
+            bytes_received: r.u32()?,
+            highest_seq: r.u64()?,
+        }),
         k => return Err(WireError::UnknownKind(k)),
     };
     r.end()?;
@@ -787,5 +841,47 @@ mod tests {
             Err(WireError::Malformed)
         );
         assert_ne!(CAPS_THIS_BUILD & CAP_BACKLOG_STAMP, 0);
+    }
+
+    /// 45.4 — a REPORT frame round-trips in every feature lane (it needs no
+    /// chunk auth), is 52 bytes with this layout, is neither an offer nor a
+    /// stamp, and a truncated or over-long one is malformed. The capability
+    /// bit is a fresh bit, advertised by this build.
+    #[test]
+    fn a_report_frame_round_trips() {
+        let r = RxReport {
+            stream: s(),
+            window_ms: 250,
+            bytes_received: 0x0102_0304,
+            highest_seq: 0x0A0B_0C0D_0E0F_1011,
+        };
+        let f = encode_report(&r);
+        assert_eq!(f.len(), 52);
+        let mut want = b"CALM\x01\x09".to_vec();
+        want.extend_from_slice(&[7u8; 32]);
+        want.extend_from_slice(&[0x00, 0xFA, 0x01, 0x02, 0x03, 0x04]);
+        want.extend_from_slice(&[0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11]);
+        assert_eq!(f, want, "KAT");
+        assert_eq!(decode(&f, "peer-a"), Ok(WireFrame::Report(r)));
+        assert!(is_control_frame(&f) && !is_periodic(&f) && !is_stamp(&f));
+        assert_eq!(
+            decode(&f[..f.len() - 1], "peer-a"),
+            Err(WireError::Malformed)
+        );
+        let mut long = f.clone();
+        long.push(0);
+        assert_eq!(decode(&long, "peer-a"), Err(WireError::Malformed));
+        assert_ne!(CAPS_THIS_BUILD & CAP_RX_REPORT, 0);
+        for old in [
+            CAP_C3_V1,
+            CAP_TIMED_FRAMES,
+            CAP_RELAY,
+            CAP_LINK_DATAGRAMS,
+            CAP_LAYER_REQUEST,
+            CAP_BINDING_V2,
+            CAP_BACKLOG_STAMP,
+        ] {
+            assert_eq!(old & CAP_RX_REPORT, 0);
+        }
     }
 }
