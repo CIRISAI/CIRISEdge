@@ -4424,6 +4424,18 @@ fn uplink_backlog(
     }
     let changed = Shared::lock(&shared.alm).observe_uplink_backlog(reading);
     let budget = shared.transport.egress_budget();
+    // 45.4 (item 3, with item 9) — the children's reports, as the uplink's
+    // delivered rate: the best fresh delivered fraction times what the wire
+    // carried (the scheduler's sent bytes, never what edge admitted, so the
+    // pacer's head-drops do not read as loss).
+    let rates = shared.transport.sample_egress_rates();
+    let delivered = {
+        let mut a = Shared::lock(&shared.alm);
+        a.set_media_drop_fraction(rates.media_drop_fraction);
+        a.reported_delivered_fraction()
+            .map(|f| f * rates.wire_sent_bps)
+    };
+    budget.set_reported_delivered(delivered);
     budget.observe(reading);
     shared.transport.follow_egress_budget();
     // 45.4 — the relay hold lasts while the budget the backlog set is in
@@ -5535,6 +5547,9 @@ fn note_leg_outcomes(
                 // v45.1.7 — the leg's send bytes, per own (stream, class).
                 if let Some((stream, class, payload)) = own_sent {
                     e.note_own_sent((stream, class), payload, now);
+                    // 45.4 — what this child was handed of the own stream,
+                    // read against its REPORT.
+                    alm.note_own_sent_to(peer, wire_len);
                 }
                 e.congested = 0;
                 e.clean = e.clean.saturating_add(1);
@@ -6018,6 +6033,12 @@ async fn handle_c3(shared: &Arc<Shared>, peer: &str, bytes: &[u8], reply_caps: b
                 drop(a);
                 on_backlog_stamp(shared, peer, bytes, &st);
                 return;
+            }
+            // 45.4 — a direct child's received-rate report: bookkeeping
+            // for the egress budget's lower-only bound, nothing sent back.
+            Ok(WireFrame::Report(r)) => {
+                a.on_rx_report(peer, &r);
+                (Vec::new(), None, false, false, false)
             }
             Err(e) => {
                 a.note_malformed(e);

@@ -139,6 +139,24 @@ pub(super) struct Outgoing {
     pub frame: Vec<u8>,
 }
 
+/// 45.4 — how often a direct child reports what it received of its
+/// parent's own stream (the model: a 1 s report fails the lifted bar at
+/// N = 6).
+pub(super) const RX_REPORT_EVERY_MS: u64 = 250;
+/// 45.4 — a report older than this is ignored (the budget falls back to the
+/// delay rule alone).
+pub(super) const RX_REPORT_FRESH_MS: u64 = 1_000;
+/// 45.4 — how long the parent keeps what it sent each child.
+const SENT_HISTORY_MS: u64 = 2_000;
+
+/// 45.4 — a direct child's open report window for one stream.
+#[derive(Debug, Clone, Copy)]
+struct RxWindow {
+    start_ms: u64,
+    bytes: u64,
+    highest: u64,
+}
+
 /// 45.3 (R29) — a relayed stream's latest verified STAMP frame.
 #[derive(Debug, Clone)]
 struct RelayedStamp {
@@ -321,6 +339,23 @@ pub(super) struct AlmState {
     /// 45.4 — per relayed stream, the highest `(epoch, chunk_seq)` this node
     /// forwarded to any child.
     forwarded_high: BTreeMap<StreamId, (u64, u64)>,
+    /// 45.4 (child) — per stream heard directly from its publisher, the
+    /// report window open now.
+    rx_windows: BTreeMap<StreamId, RxWindow>,
+    /// Tests only: streams read as received directly from the publisher.
+    #[cfg(test)]
+    direct_for_test: BTreeSet<StreamId>,
+    /// 45.4 (parent) — per direct child, what this node handed it of its own
+    /// streams: `(call ms, bytes)`, the last [`SENT_HISTORY_MS`].
+    own_sent_to: BTreeMap<String, VecDeque<(u64, u64)>>,
+    /// 45.4 (parent) — per direct child, its last report's delivered
+    /// fraction (what it received over what was put on the wire to it, at
+    /// most 1) and when it came.
+    child_reports: BTreeMap<String, (u64, f64)>,
+    /// 45.4 (parent) — the share of media the own scheduler dropped over the
+    /// last tick (its head-drops by age), so what was handed a child less
+    /// that is what the wire carried to it (item 9).
+    media_drop_fraction: f64,
     /// 45.3 (R31) — per received stream, the highest seq of a stale chunk
     /// taken as an excuse: each is usable once.
     witness_seq: BTreeMap<StreamId, u64>,
@@ -647,6 +682,12 @@ impl AlmState {
             last_stamp_ms: 0,
             relayed_stamps: BTreeMap::new(),
             forwarded_high: BTreeMap::new(),
+            rx_windows: BTreeMap::new(),
+            #[cfg(test)]
+            direct_for_test: BTreeSet::new(),
+            own_sent_to: BTreeMap::new(),
+            child_reports: BTreeMap::new(),
+            media_drop_fraction: 0.0,
             witness_seq: BTreeMap::new(),
             witness_sent_at: BTreeMap::new(),
             own_relay_offers: BTreeMap::new(),
@@ -1228,6 +1269,139 @@ impl AlmState {
                 sealed,
             },
         );
+    }
+
+    /// 45.4 — whether `peer` sends and reads `REPORT` frames.
+    pub(super) fn takes_rx_reports(&self, peer: &str) -> bool {
+        self.caps
+            .get(peer)
+            .is_some_and(|c| c & wire::CAP_RX_REPORT != 0)
+    }
+
+    /// 45.4 (child) — a chunk of `stream` from `from`: counted into the
+    /// report window when `from` is the stream's publisher (a direct child
+    /// reports its parent's OWN stream only, never a relayed one).
+    fn note_rx_for_report(&mut self, now: u64, stream: StreamId, from: &str, seq: u64, bytes: u64) {
+        if self.publisher_of.get(&stream).is_none_or(|p| p != from) {
+            return;
+        }
+        let w = self.rx_windows.entry(stream).or_insert(RxWindow {
+            start_ms: now,
+            bytes: 0,
+            highest: seq,
+        });
+        w.bytes = w.bytes.saturating_add(bytes);
+        w.highest = w.highest.max(seq);
+    }
+
+    /// 45.4 (child) — the `REPORT`s due now: one per stream this node
+    /// receives DIRECTLY from its publisher (the publisher its primary),
+    /// every [`RX_REPORT_EVERY_MS`], to a publisher that takes them. A
+    /// window of a stream heard otherwise is dropped unsent.
+    fn rx_reports_due(&mut self, now: u64) -> Vec<Outgoing> {
+        let mut out = Vec::new();
+        let streams: Vec<StreamId> = self.rx_windows.keys().copied().collect();
+        for s in streams {
+            let w = self.rx_windows[&s];
+            let span = now.saturating_sub(w.start_ms);
+            if span < RX_REPORT_EVERY_MS {
+                continue;
+            }
+            let Some(publisher) = self.publisher_of.get(&s).cloned() else {
+                self.rx_windows.remove(&s);
+                continue;
+            };
+            let direct = self
+                .sels
+                .get(&s)
+                .and_then(|sel| sel.primary())
+                .is_some_and(|p| *p == publisher);
+            #[cfg(test)]
+            let direct = direct || self.direct_for_test.contains(&s);
+            if direct && self.takes_rx_reports(&publisher) && self.members.contains(&publisher) {
+                out.push(Outgoing {
+                    to: publisher,
+                    frame: wire::encode_report(&wire::RxReport {
+                        stream: s,
+                        window_ms: u16::try_from(span).unwrap_or(u16::MAX),
+                        bytes_received: u32::try_from(w.bytes).unwrap_or(u32::MAX),
+                        highest_seq: w.highest,
+                    }),
+                });
+            }
+            self.rx_windows.insert(
+                s,
+                RxWindow {
+                    start_ms: now,
+                    bytes: 0,
+                    highest: w.highest,
+                },
+            );
+        }
+        out
+    }
+
+    /// 45.4 (parent) — this node handed `bytes` of its own stream to `child`.
+    pub(super) fn note_own_sent_to(&mut self, child: &str, bytes: u64) {
+        let now = self.now_ms();
+        let h = self.own_sent_to.entry(child.to_owned()).or_default();
+        h.push_back((now, bytes));
+        while h
+            .front()
+            .is_some_and(|(t, _)| now.saturating_sub(*t) > SENT_HISTORY_MS)
+        {
+            h.pop_front();
+        }
+    }
+
+    /// 45.4 (parent) — the share of media the own scheduler dropped lately.
+    pub(super) fn set_media_drop_fraction(&mut self, f: f64) {
+        self.media_drop_fraction = f.clamp(0.0, 1.0);
+    }
+
+    /// 45.4 (parent) — `peer`'s `REPORT`. Believed only from a direct child
+    /// of this node's own stream, and never above what the wire carried to
+    /// it over the same window (what was handed it, less the scheduler's
+    /// share of drops): its delivered fraction, at most 1.
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn on_rx_report(&mut self, peer: &str, r: &wire::RxReport) {
+        if !self.is_own(r.stream)
+            || !self
+                .own_children_of(r.stream)
+                .iter()
+                .any(|(p, _)| p == peer)
+        {
+            return;
+        }
+        let now = self.now_ms();
+        let window = u64::from(r.window_ms).max(1);
+        let handed: u64 = self.own_sent_to.get(peer).map_or(0, |h| {
+            h.iter()
+                .filter(|(t, _)| now.saturating_sub(*t) <= window)
+                .map(|(_, b)| *b)
+                .sum()
+        });
+        let wire = handed as f64 * (1.0 - self.media_drop_fraction);
+        if wire <= 0.0 {
+            return;
+        }
+        let f = (f64::from(r.bytes_received) / wire).min(1.0);
+        self.child_reports.insert(peer.to_owned(), (now, f));
+    }
+
+    /// 45.4 (parent) — the best delivered fraction a fresh report from a
+    /// direct child gives (the most any child got of what was sent it),
+    /// `None` with no report under [`RX_REPORT_FRESH_MS`] old.
+    pub(super) fn reported_delivered_fraction(&self) -> Option<f64> {
+        let now = self.now_ms();
+        let own: Vec<String> = self.own_children().into_iter().map(|(p, _)| p).collect();
+        self.child_reports
+            .iter()
+            .filter(|(p, (at, _))| {
+                now.saturating_sub(*at) <= RX_REPORT_FRESH_MS && own.contains(*p)
+            })
+            .map(|(_, (_, f))| *f)
+            .reduce(f64::max)
     }
 
     /// 45.4 — this node forwarded chunk `(epoch, chunk_seq)` of `stream` to
@@ -1829,6 +2003,7 @@ impl AlmState {
             return None;
         }
         let now = self.now_ms();
+        self.note_rx_for_report(now, stream, from, seq, bytes);
         let newest = self.epochs.entry(stream).or_insert(epoch);
         if epoch > *newest {
             *newest = epoch;
@@ -2425,6 +2600,7 @@ impl AlmState {
         self.stale_seen.remove(&old);
         self.relayed_stamps.remove(&old);
         self.forwarded_high.remove(&old);
+        self.rx_windows.remove(&old);
         self.witness_seq.remove(&old);
         self.witness_sent_at.remove(&old);
         self.last_primary.remove(&old);
@@ -2867,6 +3043,9 @@ impl AlmState {
                 }
             }
         }
+
+        // 45.4 — a direct child's received-rate reports.
+        out.extend(self.rx_reports_due(now));
 
         // 45.4 (item 2a) — the onset probe. While this node fans its own
         // stream out to two primary children or more on DATAGRAM legs (which
@@ -3375,6 +3554,7 @@ mod tests {
                 }
                 WireFrame::Control(cf) => out.extend(to.on_control(from, cf, 20.0)),
                 // The sim's stamps are taken as verified, fresh when heard.
+                WireFrame::Report(r) => to.on_rx_report(from, &r),
                 WireFrame::Stamp(st) => {
                     to.on_stamp(
                         from,
@@ -3686,6 +3866,87 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// **45.4 (item 3) — the child report.** A child that receives a stream
+    /// DIRECTLY from its publisher reports it every 250 ms, to a publisher
+    /// that takes reports; one hearing it through a relay sends nothing. At
+    /// the parent a report is believed only from a direct child of its OWN
+    /// stream, never above what was put on the wire to that child over the
+    /// window (less the scheduler's share of drops), and is no report after
+    /// 1 s. Mutations: dropping the `min(1.0)` lets a liar report more than
+    /// was sent; dropping the direct-child check believes a stranger.
+    #[test]
+    fn a_direct_child_reports_its_parents_stream_and_the_parent_believes_no_more_than_it_sent() {
+        let roster: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        // The child, b: hears a's stream (s(1)) directly.
+        let mut b = AlmState::new("b", s(2), &roster, false, 1);
+        b.sim_now_ms = Some(1_000);
+        b.on_caps("a", CAPS_THIS_BUILD);
+        b.publisher_of.insert(s(1), "a".into());
+        b.note_rx_for_report(1_000, s(1), "a", 7, 4_000);
+        b.note_rx_for_report(1_100, s(1), "c", 8, 9_999);
+        // Not yet b's primary: nothing goes.
+        assert!(b.rx_reports_due(1_300).is_empty());
+        // The window restarted; the next one, with a as b's primary.
+        b.direct_for_test.insert(s(1));
+        b.note_rx_for_report(1_400, s(1), "a", 9, 4_000);
+        assert!(b.rx_reports_due(1_500).is_empty(), "under 250 ms");
+        let out = b.rx_reports_due(1_600);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, "a");
+        assert!(matches!(
+            decode(&out[0].frame, "b"),
+            Ok(WireFrame::Report(r)) if r.stream == s(1) && r.bytes_received == 4_000 && r.highest_seq == 9 && r.window_ms == 300
+        ));
+        // A publisher without the bit gets none.
+        b.on_caps("a", CAP_C3_V1 | CAP_TIMED_FRAMES);
+        b.note_rx_for_report(1_700, s(1), "a", 10, 4_000);
+        assert!(b.rx_reports_due(1_900).is_empty(), "no CAP_RX_REPORT");
+        // The parent, a: c is not a child; b is, and was sent 8_000 bytes.
+        let mut a = AlmState::new("a", s(1), &roster, false, 1);
+        a.sim_now_ms = Some(5_000);
+        let mut rng = SplitMix64(3);
+        let mut log = DecisionLog::default();
+        let _ = a.own.request(
+            0,
+            &SubscribeRequest {
+                subscriber: "b".into(),
+                role: Role::Primary,
+                forward_capable: false,
+                layers: None,
+            },
+            &mut rng,
+            &mut log,
+        );
+        a.note_own_sent_to("b", 4_000);
+        a.note_own_sent_to("b", 4_000);
+        let report = |bytes: u32| wire::RxReport {
+            stream: s(1),
+            window_ms: 250,
+            bytes_received: bytes,
+            highest_seq: 1,
+        };
+        a.on_rx_report("c", &report(8_000));
+        assert_eq!(a.reported_delivered_fraction(), None, "not a child");
+        let mut other = report(8_000);
+        other.stream = s(9);
+        a.on_rx_report("b", &other);
+        assert_eq!(a.reported_delivered_fraction(), None, "not the own stream");
+        a.on_rx_report("b", &report(80_000));
+        assert_eq!(
+            a.reported_delivered_fraction(),
+            Some(1.0),
+            "no more than sent"
+        );
+        a.on_rx_report("b", &report(2_000));
+        assert_eq!(a.reported_delivered_fraction(), Some(0.25));
+        // The scheduler dropped half its media: the wire carried 4_000.
+        a.set_media_drop_fraction(0.5);
+        a.on_rx_report("b", &report(2_000));
+        assert_eq!(a.reported_delivered_fraction(), Some(0.5));
+        a.sim_now_ms = Some(5_000 + RX_REPORT_FRESH_MS + 1);
+        assert_eq!(a.reported_delivered_fraction(), None, "stale");
     }
 
     /// 45.4 (item 2a) — the onset probe: fanning out to two primary children
@@ -5100,6 +5361,7 @@ mod tests {
                             q.push_back((to, r));
                         }
                     }
+                    WireFrame::Report(r) => self.nodes[to].on_rx_report(NAMES[from], &r),
                     WireFrame::Stamp(st) => {
                         let b = u64::from(st.backlog_ms);
                         self.nodes[to].on_stamp(
@@ -6119,6 +6381,9 @@ mod tests {
                             for r in self.nodes[to].on_control(NAMES[from], cf, 20.0) {
                                 q.push_back((to, r));
                             }
+                        }
+                        WireFrame::Report(r) => {
+                            self.nodes[to].on_rx_report(NAMES[from], &r);
                         }
                         WireFrame::Stamp(st) => {
                             let b = u64::from(st.backlog_ms);

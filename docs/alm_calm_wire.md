@@ -66,6 +66,8 @@ only; `role_code`, `wire.rs:136`). Any other role byte is malformed.
 | `REFUSE` | `0x05` | `stream[32] ‖ reason u8 ‖ retry_after_ms u32` | 43 |
 | `SHED` | `0x06` | `stream[32] ‖ reason u8` | 39 |
 | `OFFER` | `0x07` | `stream[32] ‖ depth u8 ‖ forwarding u8 ‖ headroom_bps u64 ‖ forwarder_headroom_bps u64 ‖ upstream_latency_ms u32 ‖ n u8 ‖ n × (len u16 ‖ utf8 key id)` | 64 + Σ(2 + len) |
+| `STAMP` | `0x08` | a publisher's signed backlog stamp (`av_chunk_auth::BacklogStamp`, 45.3) | 130 |
+| `REPORT` | `0x09` | `stream[32] ‖ window_ms u16 ‖ bytes_received u32 ‖ highest_chunk_seq u64` (45.4) | 52 |
 
 The kind constants are at `wire.rs:61–67`. The encoder is `encode` /
 `encode_caps` (`wire.rs:153`, `:162`) and the decoder is `decode`
@@ -93,9 +95,13 @@ Field rules (enforced at decode):
     names the codec, `docs/av_chunk_auth_wire.md` §1.8). A publisher sends v2
     only to a peer with it, and v1 to every peer.
 
+  - bit 6 (45.3): this node takes `STAMP` frames.
+  - bit 7 (45.4): this node sends and reads `REPORT` frames. A child sends
+    one only to a publisher that set it.
+
   Unknown bits are ignored, so a build that predates a bit reads this
   build's `CAPS` exactly as before and never uses what the bit offers. This
-  build sends `0b10_1011`, or `0b10_1111` when it relays, plus bit 4 behind
+  build sends `0b1110_1011`, or `0b1110_1111` when it relays, plus bit 4 behind
   the lever (`CAPS_THIS_BUILD`, `wire.rs`).
 - **SUBSCRIBE** `flags`: bit 0 means the requester can itself forward
   (`forward_capable`). Bit 1 (v45) means a layer cap follows: `mode u8`,
@@ -126,6 +132,31 @@ Field rules (enforced at decode):
     key id is `1 ≤ len ≤ 256` (`MAX_KEY_ID_LEN`, `wire.rs:72`) and valid
     UTF-8 (`wire.rs:332–341`). An encoder truncates silently to these bounds; a
     decoder refuses an over-long count or entry.
+- **REPORT** (45.4, the child received-rate report; CC-approved as advisory,
+  LOWER-ONLY). All integers big-endian.
+  - Who sends: a DIRECT child of a stream's publisher, for that publisher's
+    own stream only, while it receives the stream directly from the
+    publisher (the publisher is its primary). Every 250 ms; `window_ms` is
+    the span the counts cover (saturating at `u16::MAX`). Never for a
+    relayed stream, never forwarded, never to a peer without bit 7.
+  - `bytes_received`: the bytes of the stream's chunks the child received in
+    the window (saturating at `u32::MAX`); `highest_chunk_seq`: the highest
+    `chunk_seq` of the stream received so far.
+  - What the parent may do with it: only LOWER its egress budget's cut below
+    what the delay rule alone sets, and only while a budget is in force. Its
+    delivered fraction is `min(1, bytes_received / what the wire carried to
+    that child over the window)` (what it was handed, less the own
+    scheduler's share of media drops: never what edge admitted, or the
+    pacer's head-drops would read as loss); the uplink's delivered rate is
+    the best fresh direct child's fraction times what the scheduler sent. A
+    cut lands at most at 0.95 of it; a clear budget with a fresh report
+    probes ×1.5 a reading up to twice it (×1.1 with none). A report from a
+    peer that is not a direct child of the parent's own stream is ignored; a
+    report older than 1 s is none, and the budget is exactly the delay rule.
+    It never creates a budget and never touches admission, shedding,
+    ranking or the offer-as-life excuse.
+  - Class: call control (FIRST), charged to the budget like other control.
+  - A frame of the wrong length is malformed.
 - **Trailing bytes** after a complete body make the frame malformed
   (`r.end()`, `wire.rs:359`).
 

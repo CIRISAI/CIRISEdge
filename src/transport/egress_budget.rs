@@ -96,6 +96,16 @@ pub const LIFT_USE_RATIO: f64 = 0.6;
 /// cap instead of sawtoothing far below it (×0.7 of `R`, plus a forced lift
 /// that fired inside a held cap, sat at 187 ± 47 kbit/s under 300).
 pub const CUT_TO_DELIVERED: f64 = 0.95;
+/// 45.4 (item 3, the child report; model R35b's pick) — a cut lands at
+/// most this share of the reported delivered rate (the best direct child's
+/// delivered fraction times what the wire carried)...
+pub const REPORT_CUT_TO_DELIVERED: f64 = 0.95;
+/// ...a clear budget with a fresh report probes by this factor a reading...
+pub const REPORT_PROBE_FACTOR: f64 = 1.5;
+/// ...up to this multiple of the reported delivered rate...
+pub const REPORT_PROBE_CAP: f64 = 2.0;
+/// ...and a report this old (ms) is no report: the delay rule alone.
+pub const REPORT_FRESH_MS: u64 = 1_000;
 /// 45.3.1 (R35) — clear this long (ms), the rate probes upward...
 pub const PROBE_AFTER_MS: u64 = 250;
 /// ...by this factor a reading: under a held cap the probe stays near what
@@ -184,6 +194,9 @@ pub struct BudgetCore {
     floor_tokens: f64,
     /// R35 — the last second's backlog readings `(ms, backlog ms)`.
     readings: std::collections::VecDeque<(u64, u64)>,
+    /// 45.4 — the children's reported delivered rate (bits/s) and when it
+    /// was set.
+    reported: Option<(u64, f64)>,
 }
 
 #[allow(clippy::cast_precision_loss)] // ms spans and bits, far under 2^52
@@ -231,9 +244,16 @@ impl BudgetCore {
             });
             if due {
                 let from = self.rate.unwrap_or_else(|| self.used_bps.max(MIN_BPS));
-                let cut = self
+                let mut cut = self
                     .delivered_estimate()
                     .map_or(from * MD_FACTOR, |d| d * CUT_TO_DELIVERED);
+                // 45.4 — LOWER-ONLY: the report can only bring a cut lower,
+                // and only of a budget already in force (it never makes one).
+                if self.rate.is_some() {
+                    if let Some(d) = self.fresh_reported(now_ms) {
+                        cut = cut.min(d * REPORT_CUT_TO_DELIVERED);
+                    }
+                }
                 self.rate = Some(cut.min(from).max(MIN_BPS));
                 self.last_md_ms = Some(now_ms);
                 self.tokens = self.tokens.min(0.0);
@@ -251,8 +271,14 @@ impl BudgetCore {
                 } else if clear_for >= PROBE_AFTER_MS {
                     // R35 — no forced lift (it fired inside a held cap and
                     // made the sawtooth): a probe, quick enough to find the
-                    // stream again after a lift.
-                    self.rate = Some(r * PROBE_FACTOR);
+                    // stream again after a lift. 45.4: with a fresh report,
+                    // ×1.5 a reading up to twice what the children say gets
+                    // through (never below today's step's start, R); with
+                    // none, today's ×1.1.
+                    self.rate = Some(match self.fresh_reported(now_ms) {
+                        Some(d) => (r * REPORT_PROBE_FACTOR).min(d * REPORT_PROBE_CAP).max(r),
+                        None => r * PROBE_FACTOR,
+                    });
                 } else {
                     self.rate = Some(r + (r / AI_DIVISOR).max(AI_FLOOR_BPS));
                 }
@@ -260,6 +286,22 @@ impl BudgetCore {
         } else {
             self.clear_since = None;
         }
+    }
+
+    /// 45.4 — set the children's reported delivered rate (bits/s) now, or
+    /// none (no fresh report).
+    pub fn set_reported_delivered(&mut self, now_ms: u64, bps: Option<f64>) {
+        self.reported = bps
+            .filter(|b| b.is_finite() && *b >= 0.0)
+            .map(|b| (now_ms, b));
+    }
+
+    /// 45.4 — the reported delivered rate, if set within
+    /// [`REPORT_FRESH_MS`].
+    fn fresh_reported(&self, now_ms: u64) -> Option<f64> {
+        self.reported
+            .filter(|(at, _)| now_ms.saturating_sub(*at) <= REPORT_FRESH_MS)
+            .map(|(_, b)| b)
     }
 
     /// R35 — the uplink's delivery rate estimated from the backlog's slope:
@@ -409,6 +451,12 @@ impl EgressBudget {
     #[must_use]
     pub fn media_bps(&self) -> Option<f64> {
         self.core().media_bps()
+    }
+
+    /// 45.4 — [`BudgetCore::set_reported_delivered`], now.
+    pub fn set_reported_delivered(&self, bps: Option<f64>) {
+        let now = self.now_ms();
+        self.core().set_reported_delivered(now, bps);
     }
 
     /// 45.4 — [`BudgetCore::reads_clear`].
@@ -644,6 +692,108 @@ mod tests {
         assert!(
             most_in_100ms <= floor * 0.1 + floor * FLOOR_DEPTH_MS / 1_000.0 + 8_000.0,
             "{most_in_100ms} in 100 ms at a floor of {floor}"
+        );
+    }
+
+    /// A budget in force, 1 Mbit/s used, the backlog read clear for the
+    /// last second, then over the cut bound: the delay rule's cut.
+    fn engaged(reported: Option<f64>) -> BudgetCore {
+        let mut b = BudgetCore::default();
+        // Use over a second, so `used_bps` is measured.
+        for t in (0..=1_000u64).step_by(10) {
+            let _ = b.take(t, Class::Control, 10_000.0);
+        }
+        b.observe(1_000, Some(0));
+        b.observe(1_250, Some(900));
+        assert!(b.rate_bps().is_some(), "in force");
+        for t in (1_250..=2_250u64).step_by(10) {
+            let _ = b.take(t, Class::Control, 10_000.0);
+        }
+        b.set_reported_delivered(2_250, reported);
+        b.observe(2_250, Some(900));
+        b
+    }
+
+    /// **45.4 (item 3) — the report is LOWER-ONLY.** A liar's report (far
+    /// above what was sent) leaves the cut exactly the delay rule's; an
+    /// under-reporter (nothing received) lowers it only to the floor; a
+    /// stale report (over 1 s) is no report; and a report never creates a
+    /// budget (with none in force the first cut is the delay rule's, report
+    /// or not). Mutation: `max` for `min` lets the liar raise the cut.
+    #[test]
+    fn a_report_only_lowers_the_budget_and_never_makes_one() {
+        let delay = engaged(None).rate_bps().expect("cut");
+        let liar = engaged(Some(1e9)).rate_bps().expect("cut");
+        assert!(
+            (liar - delay).abs() < 1.0,
+            "liar {liar} vs the delay rule {delay}"
+        );
+        let under = engaged(Some(0.0)).rate_bps().expect("cut");
+        assert!((under - MIN_BPS).abs() < 1.0, "to the floor: {under}");
+        let lower = engaged(Some(delay / 2.0)).rate_bps().expect("cut");
+        assert!(
+            (lower - (delay / 2.0 * REPORT_CUT_TO_DELIVERED).max(MIN_BPS)).abs() < 1.0,
+            "{lower}"
+        );
+        // Stale: set 1.5 s before the cut.
+        let mut b = BudgetCore::default();
+        for t in (0..=1_000u64).step_by(10) {
+            let _ = b.take(t, Class::Control, 10_000.0);
+        }
+        b.observe(1_000, Some(0));
+        b.observe(1_250, Some(900));
+        for t in (1_250..=2_250u64).step_by(10) {
+            let _ = b.take(t, Class::Control, 10_000.0);
+        }
+        b.set_reported_delivered(750, Some(0.0));
+        b.observe(2_250, Some(900));
+        assert!((b.rate_bps().unwrap() - delay).abs() < 1.0, "stale ignored");
+        // Never creates: the first cut, a report of nothing beside it.
+        let first = |r: Option<f64>| {
+            let mut b = BudgetCore::default();
+            for t in (0..=1_000u64).step_by(10) {
+                let _ = b.take(t, Class::Control, 10_000.0);
+            }
+            b.observe(1_000, Some(0));
+            b.set_reported_delivered(1_250, r);
+            b.observe(1_250, Some(900));
+            b.rate_bps()
+        };
+        assert_eq!(first(Some(0.0)), first(None));
+        let mut none = BudgetCore::default();
+        none.set_reported_delivered(0, Some(0.0));
+        none.observe(0, Some(0));
+        none.observe(250, Some(50));
+        assert_eq!(none.rate_bps(), None, "no budget from a report");
+    }
+
+    /// 45.4 (model R35b's pick) — clear, with a fresh report, the probe is
+    /// ×1.5 a reading up to twice the reported delivered rate (never down);
+    /// with none, today's ×1.1. An over-reporter gets no more than a child
+    /// that received everything sent it (the fraction is capped at 1
+    /// upstream, so `d` is at most what the wire carried).
+    #[test]
+    fn a_clear_budget_with_a_report_probes_by_half_up_to_twice_delivered() {
+        let probe = |reported: Option<f64>| {
+            let mut b = engaged(None);
+            let r0 = b.rate_bps().unwrap();
+            b.set_reported_delivered(2_300, reported);
+            b.observe(2_300, Some(0));
+            b.observe(2_600, Some(0));
+            (r0, b.rate_bps().unwrap())
+        };
+        let (r0, plain) = probe(None);
+        let after_ai = |r: f64| r + (r / AI_DIVISOR).max(AI_FLOOR_BPS);
+        assert!((plain - after_ai(r0) * PROBE_FACTOR).abs() < 1.0, "{plain}");
+        let (_, wide) = probe(Some(10.0 * r0));
+        assert!(
+            (wide - after_ai(r0) * REPORT_PROBE_FACTOR).abs() < 1.0,
+            "{wide}"
+        );
+        let (_, capped) = probe(Some(0.6 * r0));
+        assert!(
+            (capped - (0.6 * r0 * REPORT_PROBE_CAP).max(after_ai(r0))).abs() < 1.0,
+            "{capped}"
         );
     }
 }

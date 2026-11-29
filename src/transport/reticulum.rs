@@ -935,31 +935,49 @@ fn scheduler_class() -> leviculum_std::EgressClass {
 /// witnesses pass.
 const EGRESS_PACE_OVER_BUDGET: f64 = 2.0;
 
-/// 45.4 (item 8) — the rate the egress scheduler carries that the budget
-/// does not admit as media: every class but audio and video (call control,
-/// proofs, link setup, announces, bulk), bits/s over the last second.
-#[derive(Debug, Default)]
-struct UnbudgetedRate {
-    /// The last sample: when, and the non-media bytes sent so far.
-    last: Option<(std::time::Instant, u64)>,
-    /// The rate (bits/s), smoothed over about a second.
-    bps: f64,
+/// 45.4 (items 8, 9) — what the egress scheduler carried, per second over
+/// about the last second: everything (the WIRE's sent bytes), what the
+/// budget does not admit as media (call control, proofs, link setup,
+/// announces, bulk), and the share of media it dropped (head-drops by age).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EgressRates {
+    /// Every class's sent bits/s.
+    pub wire_sent_bps: f64,
+    /// The non-media classes' sent bits/s.
+    pub unbudgeted_bps: f64,
+    /// Media dropped over media handed, over the last sample.
+    pub media_drop_fraction: f64,
 }
 
-impl UnbudgetedRate {
-    /// Fold the scheduler's cumulative non-media bytes `sent` at `now`.
+#[derive(Debug, Default)]
+struct EgressRateSampler {
+    /// The last sample: when, and the cumulative (all sent, non-media sent,
+    /// media sent, media dropped) bytes.
+    last: Option<(std::time::Instant, [u64; 4])>,
+    rates: EgressRates,
+}
+
+impl EgressRateSampler {
     #[allow(clippy::cast_precision_loss)]
-    fn fold(&mut self, now: std::time::Instant, sent: u64) -> f64 {
+    fn fold(&mut self, now: std::time::Instant, totals: [u64; 4]) -> EgressRates {
         if let Some((t, b)) = self.last {
             let dt = now.saturating_duration_since(t).as_secs_f64();
             if dt > 0.0 {
-                let inst = sent.saturating_sub(b) as f64 * 8.0 / dt;
-                let a = (dt / 1.0).min(1.0);
-                self.bps += a * (inst - self.bps);
+                let rate = |i: usize| totals[i].saturating_sub(b[i]) as f64 * 8.0 / dt;
+                let a = dt.min(1.0);
+                self.rates.wire_sent_bps += a * (rate(0) - self.rates.wire_sent_bps);
+                self.rates.unbudgeted_bps += a * (rate(1) - self.rates.unbudgeted_bps);
+                let sent = totals[2].saturating_sub(b[2]) as f64;
+                let dropped = totals[3].saturating_sub(b[3]) as f64;
+                self.rates.media_drop_fraction = if sent + dropped > 0.0 {
+                    dropped / (sent + dropped)
+                } else {
+                    0.0
+                };
             }
         }
-        self.last = Some((now, sent));
-        self.bps
+        self.last = Some((now, totals));
+        self.rates
     }
 }
 
@@ -2956,9 +2974,8 @@ pub struct ReticulumTransport {
     av_call_router: std::sync::OnceLock<Option<Arc<crate::transport::av_call::CallRouter>>>,
     /// 45.3 — [`Self::egress_budget`].
     egress_budget: crate::transport::egress_budget::EgressBudget,
-    /// 45.4 — the scheduler's unbudgeted (non-media) send rate, measured
-    /// at each [`Self::follow_egress_budget`].
-    egress_unbudgeted: std::sync::Mutex<UnbudgetedRate>,
+    /// 45.4 — the scheduler's carried rates ([`Self::sample_egress_rates`]).
+    egress_rates: std::sync::Mutex<EgressRateSampler>,
     /// Test seam — a pacing rate (bits/s) set in place of the budget's; 0
     /// is none.
     egress_pace_for_test: std::sync::atomic::AtomicU64,
@@ -4500,7 +4517,7 @@ impl ReticulumTransport {
             homed_events: tokio::sync::broadcast::channel(16).0,
             av_call_router: std::sync::OnceLock::new(),
             egress_budget: crate::transport::egress_budget::EgressBudget::default(),
-            egress_unbudgeted: std::sync::Mutex::new(UnbudgetedRate::default()),
+            egress_rates: std::sync::Mutex::new(EgressRateSampler::default()),
             egress_pace_for_test: std::sync::atomic::AtomicU64::new(0),
             test_identify_last: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deferred_handshake_part: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -8866,17 +8883,12 @@ impl ReticulumTransport {
     /// [`crate::transport::av_call::MEDIA_STALE_BUDGET`]).
     pub fn follow_egress_budget(&self) {
         use crate::transport::egress_budget as eb;
-        use leviculum_std::EgressClass as C;
-        let stats = self.node.egress_stats();
-        let nonmedia: u64 = [C::Control, C::Proof, C::LinkSetup, C::Announce, C::Bulk]
-            .into_iter()
-            .map(|c| stats.class(c).sent_bytes)
-            .sum();
         let unbudgeted = self
-            .egress_unbudgeted
+            .egress_rates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fold(std::time::Instant::now(), nonmedia);
+            .rates
+            .unbudgeted_bps;
         let forced = self
             .egress_pace_for_test
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -8923,6 +8935,26 @@ impl ReticulumTransport {
                 .class(leviculum_std::EgressClass::Control)
                 .oldest_age_ms,
         )
+    }
+
+    /// 45.4 — sample what the egress scheduler carried since the last call
+    /// (a call's watch tick): [`EgressRates`].
+    pub fn sample_egress_rates(&self) -> EgressRates {
+        use leviculum_std::EgressClass as C;
+        let stats = self.node.egress_stats();
+        let sent = |cs: &[C]| cs.iter().map(|c| stats.class(*c).sent_bytes).sum::<u64>();
+        let media = [C::Audio, C::Video];
+        let nonmedia = [C::Control, C::Proof, C::LinkSetup, C::Announce, C::Bulk];
+        let totals = [
+            sent(&media) + sent(&nonmedia),
+            sent(&nonmedia),
+            sent(&media),
+            media.iter().map(|c| stats.class(*c).dropped_bytes).sum(),
+        ];
+        self.egress_rates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fold(std::time::Instant::now(), totals)
     }
 
     /// 45.4 (item 7) — whether this node's egress scheduler paces now (a
