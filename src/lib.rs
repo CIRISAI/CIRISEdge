@@ -81,6 +81,8 @@ pub mod runtime_budget;
 /// CIRISPersist#1261).
 #[doc(hidden)]
 pub mod store_open;
+/// The one narrow port to the storage engine, and an in-memory store behind it.
+pub mod store_port;
 /// v44 — the operator's telemetry: the catalogue, lock-free histograms and
 /// gauges, and shaping's windowed ledger (`docs/TELEMETRY_CATALOGUE.md`).
 pub mod telemetry;
