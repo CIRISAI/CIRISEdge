@@ -1832,12 +1832,15 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     // closed as the duplicate: its set goes out only once the dial policy has
     // kept it. The first link always sends at once, so a survivor always has
     // its set sent, and a lone link (the common case) is unchanged.
-    let accord_deferred = destination.is_some_and(|d| {
-        sh.lock()
-            .links
-            .iter()
-            .any(|(h, i)| *h != link && i.destination == Some(d))
-    });
+    // Only a link this end has already attributed can defer: an unattributed
+    // link (a stranger's) gets no keep verdict, so its gate would never open.
+    let accord_deferred = keyed_peer.is_some()
+        && destination.is_some_and(|d| {
+            sh.lock()
+                .links
+                .iter()
+                .any(|(h, i)| *h != link && i.destination == Some(d))
+        });
     if !accord_deferred {
         send_accord_first(&sh, link, &frames_out).await;
         if let Some(r) = release_tx.take() {
