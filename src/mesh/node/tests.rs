@@ -165,6 +165,7 @@ fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshCon
         verifier: Arc::new(FakeVerifier),
         own_key_record: Arc::from(key_record),
         clock: Arc::new(crate::mesh::driver::SystemClock::new()),
+        announced: true,
     }
 }
 
@@ -331,10 +332,16 @@ async fn node_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let mut at_b = vec![];
+    let mut at_c = vec![];
+    for r in &rows {
+        at_b.push(holds(&t.b, r).await);
+        at_c.push(holds(&t.c, r).await);
+    }
     for r in &rows {
         assert!(
             holds(&t.c, r).await,
-            "missing {}\nA {:?}\n{:?}\nB {:?}\n{:?}\nC {:?}\n{:?}",
+            "at b {at_b:?} at c {at_c:?} missing {}\nA {:?}\n{:?}\nB {:?}\n{:?}\nC {:?}\n{:?}",
             String::from_utf8_lossy(r),
             t.ma.metrics_snapshot(),
             t.ma.peers(),
@@ -384,7 +391,7 @@ async fn node_a_pinned_node_refuses_to_start_on_each_kind_of_mismatch() {
     // A different transit key in the stored route.
     let s = spec(&net, "p3", 0x13);
     let mut r = s.route.clone();
-    r.transit_xwing_pubkey = Box::new(SoftStatic::from_seed(&[5; 32]).public());
+    *r.transit_xwing_pubkey = SoftStatic::from_seed(&[5; 32]).public();
     s.store.set_node_route(s.me.clone(), r.clone());
     assert_eq!(
         pinned_token(Mesh::start(pinned_cfg(&s, r.row_id.0)).await),
@@ -596,7 +603,7 @@ async fn node_metrics_sum_every_layer() {
     eventually("c holds it", || async { holds(&t.c, b"metric-row").await }).await;
     let m = t.mb.metrics_snapshot();
     assert!(
-        m.get("mesh_peer_promoted").copied().unwrap_or(0) >= 1,
+        m.get("mesh_peer_apply_admitted").copied().unwrap_or(0) >= 1,
         "{m:?}"
     );
     assert!(
