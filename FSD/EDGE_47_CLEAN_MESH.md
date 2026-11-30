@@ -215,6 +215,28 @@ envelope, typed messages, replication and gate chain are deleted whole. First re
 plain: each side advertises its feed to a peer from a cursor, filtered by the store's answer. A
 range fingerprint to avoid re-advertising after a restart is owed, not day one.
 
+### 5.2 What returns before the 47.0 tag, and in what order
+
+Steward, 2026-11-29: every feature comes back. Revision 1 deleted them with the old driver; they
+are rebuilt on the new link layer, with the 46 candidate (`138f5afa`) as the reference, not
+restored as they were (the old code is threaded through the envelope, the old key exchange and
+the v61 store). Section 3's "out" column is superseded by this list for everything but the
+retired items (the HTTP transport, the LXMF node, store-and-forward, the Python and UniFFI
+bindings, the signed JSON envelope).
+
+1. **Field hardening the old driver carried**: a seated canonical always announces; contact
+   information is live, never last-stamped; a dead link is reaped on both sides; the link-storm
+   and dial-claim guards; the seal's before-keys hold bound.
+2. **Shaping**: identity, consent and chat ride the shaped tier, so day-one chat needs it. A
+   layer between the seal and the link layer, with the load ladder and levers wired to it.
+3. **NAT and direct links**: one-sided punch and the facilitator the host names.
+4. **Interfaces beyond TCP.**
+5. **Calls** and the budget controller (after the tag unless they are ready).
+6. **Onion**: 47.1.
+
+A feature ledger from every document and FSD, with one status per feature and nothing
+unaccounted, is the check that this list is complete (section 8, when it lands).
+
 ## 6. What "done" is for 47.0
 
 - No `serde_json` and no canonicalisation call on any path between nodes or into a signature.
