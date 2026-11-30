@@ -32,8 +32,8 @@ pub const PAIRING_CODE_LABEL: &str = "CEG-pairing-code/1";
 pub const DEFAULT_WORDS: u8 = 5;
 /// Fewest words accepted.
 pub const MIN_WORDS: u8 = 1;
-/// Most words accepted: 23 x 11 = 253 bits, within the 256-bit digest.
-pub const MAX_WORDS: u8 = 23;
+/// Most words accepted: 22 x 11 = 242 bits, every read inside the digest.
+pub const MAX_WORDS: u8 = 22;
 /// Default digit count: six digits is about 19.93 bits.
 pub const DEFAULT_DIGITS: u8 = 6;
 /// Fewest digits accepted.
@@ -45,7 +45,7 @@ pub const MAX_DIGITS: u8 = 19;
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingCodeError {
     /// `words` outside `MIN_WORDS..=MAX_WORDS`.
-    #[error("pairing code words must be in 1..=23, got {0}")]
+    #[error("pairing code words must be in 1..=22, got {0}")]
     WordsOutOfRange(u8),
     /// `digits` outside `MIN_DIGITS..=MAX_DIGITS`.
     #[error("pairing code digits must be in 1..=19, got {0}")]
@@ -84,7 +84,7 @@ pub fn pairing_digits(a: &[u8; 32], b: &[u8; 32], digits: u8) -> Result<String, 
 /// The code as `words` words of the BIP-39 English list.
 ///
 /// # Errors
-/// [`PairingCodeError::WordsOutOfRange`] outside `1..=23`.
+/// [`PairingCodeError::WordsOutOfRange`] outside `1..=22`.
 pub fn pairing_words(
     a: &[u8; 32],
     b: &[u8; 32],
@@ -98,11 +98,10 @@ pub fn pairing_words(
     for i in 0..usize::from(words) {
         let bit_offset = i * 11;
         let byte = bit_offset / 8;
-        // 23 words use 253 bits: the last read ends inside byte 31, so the
-        // third byte of its window is past the digest and reads as zero (the
-        // old code indexed it and panicked at 23 words).
-        let at = |k: usize| u32::from(d.get(k).copied().unwrap_or(0));
-        let chunk = (at(byte) << 16) | (at(byte + 1) << 8) | at(byte + 2);
+        // 22 words use 242 bits: the last read starts at byte 28 and its
+        // 3-byte window ends at byte 30, inside the 32-byte digest.
+        let chunk =
+            (u32::from(d[byte]) << 16) | (u32::from(d[byte + 1]) << 8) | u32::from(d[byte + 2]);
         let shift = 24 - 11 - (bit_offset % 8);
         out.push(ENGLISH[((chunk >> shift) & 0x7FF) as usize]);
     }
@@ -225,13 +224,13 @@ mod tests {
             Err(PairingCodeError::WordsOutOfRange(0))
         );
         assert_eq!(
-            pairing_words(&pub_a(), &pub_b(), 24),
-            Err(PairingCodeError::WordsOutOfRange(24))
+            pairing_words(&pub_a(), &pub_b(), 23),
+            Err(PairingCodeError::WordsOutOfRange(23))
         );
         assert_eq!(pairing_words(&pub_a(), &pub_b(), 1).map(|w| w.len()), Ok(1));
         assert_eq!(
-            pairing_words(&pub_a(), &pub_b(), 23).map(|w| w.len()),
-            Ok(23)
+            pairing_words(&pub_a(), &pub_b(), 22).map(|w| w.len()),
+            Ok(22)
         );
     }
 
