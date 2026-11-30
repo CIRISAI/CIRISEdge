@@ -463,7 +463,6 @@ pub struct TelemetrySnapshot {
     pub forward_packets_per_second: u64,
     pub forward_bits_per_second: u64,
     pub shaping_enabled: u64,
-    pub av_datagrams_enabled: u64,
     pub shaping_links: HashMap<String, u64>,
     pub shaping_free_slots: u64,
     pub shaping_seat_roster_age_seconds: f64,
@@ -475,7 +474,6 @@ pub struct TelemetrySnapshot {
     pub leviculum_shed_packets: u64,
     pub direct_link_proposing: u64,
     pub alm_active_calls: u64,
-    pub alm_c3_peers: u64,
     pub alm_uplink_backlog_ms: u64,
     pub alm_media_budget_bps: u64,
     pub decision_row_unheard_total: HashMap<String, u64>,
@@ -544,7 +542,6 @@ pub struct EdgeTelemetry {
     forward_pps: AtomicU64,
     forward_bps: AtomicU64,
     shaping_enabled: AtomicU64,
-    av_datagrams_enabled: AtomicU64,
     shaping_links_counted: AtomicU64,
     shaping_links_seat: AtomicU64,
     shaping_free_slots: AtomicU64,
@@ -557,7 +554,6 @@ pub struct EdgeTelemetry {
     leviculum_shed_packets: AtomicU64,
     direct_link_proposing: AtomicU64,
     alm_active_calls: AtomicU64,
-    alm_c3_peers: AtomicU64,
     alm_uplink_backlog_ms: AtomicU64,
     alm_media_budget_bps: AtomicU64,
     decision_row_unheard: [AtomicU64; DECISION_ROW_KINDS.len()],
@@ -596,7 +592,6 @@ impl Default for EdgeTelemetry {
             forward_pps: AtomicU64::new(0),
             forward_bps: AtomicU64::new(0),
             shaping_enabled: AtomicU64::new(0),
-            av_datagrams_enabled: AtomicU64::new(1),
             shaping_links_counted: AtomicU64::new(0),
             shaping_links_seat: AtomicU64::new(0),
             shaping_free_slots: AtomicU64::new(0),
@@ -608,7 +603,6 @@ impl Default for EdgeTelemetry {
             leviculum_shed_packets: AtomicU64::new(0),
             direct_link_proposing: AtomicU64::new(0),
             alm_active_calls: AtomicU64::new(0),
-            alm_c3_peers: AtomicU64::new(0),
             alm_uplink_backlog_ms: AtomicU64::new(0),
             alm_media_budget_bps: AtomicU64::new(0),
             decision_row_unheard: arr(),
@@ -779,13 +773,6 @@ impl EdgeTelemetry {
             .store(u64::from(free_slots), Ordering::Relaxed);
     }
 
-    /// leviculum#102 — whether new A/V legs may use unordered datagrams (the
-    /// host's `set_av_datagrams_enabled` lever).
-    pub fn set_av_datagrams_enabled(&self, enabled: bool) {
-        self.av_datagrams_enabled
-            .store(u64::from(enabled), Ordering::Relaxed);
-    }
-
     /// The seat roster was read just now.
     pub fn note_seat_roster_read(&self) {
         self.seat_roster_read_at_ms
@@ -820,24 +807,12 @@ impl EdgeTelemetry {
         self.alm_active_calls.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A call ended, taking its `c3_peers` with it.
-    pub fn call_ended(&self, c3_peers: u64) {
-        let dec = |a: &AtomicU64, by: u64| {
-            let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(by))
-            });
-        };
-        dec(&self.alm_active_calls, 1);
-        dec(&self.alm_c3_peers, c3_peers);
-    }
-
-    /// A call's C3-speaking members went from `before` to `after`.
-    pub fn move_c3_peers(&self, before: u64, after: u64) {
-        self.alm_c3_peers.fetch_add(after, Ordering::Relaxed);
+    /// A call ended.
+    pub fn call_ended(&self) {
         let _ = self
-            .alm_c3_peers
+            .alm_active_calls
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(before))
+                Some(v.saturating_sub(1))
             });
     }
 
@@ -979,7 +954,6 @@ impl EdgeTelemetry {
             forward_packets_per_second: self.forward_pps.load(Ordering::Relaxed),
             forward_bits_per_second: self.forward_bps.load(Ordering::Relaxed),
             shaping_enabled: self.shaping_enabled.load(Ordering::Relaxed),
-            av_datagrams_enabled: self.av_datagrams_enabled.load(Ordering::Relaxed),
             shaping_links: HashMap::from([
                 (
                     "counted".to_string(),
@@ -1009,7 +983,6 @@ impl EdgeTelemetry {
             leviculum_shed_packets: self.leviculum_shed_packets.load(Ordering::Relaxed),
             direct_link_proposing: self.direct_link_proposing.load(Ordering::Relaxed),
             alm_active_calls: self.alm_active_calls.load(Ordering::Relaxed),
-            alm_c3_peers: self.alm_c3_peers.load(Ordering::Relaxed),
             alm_uplink_backlog_ms: self.alm_uplink_backlog_ms.load(Ordering::Relaxed),
             alm_media_budget_bps: self.alm_media_budget_bps.load(Ordering::Relaxed),
             decision_row_unheard_total: counter_family(
@@ -1237,7 +1210,6 @@ pub const TELEMETRY_CATALOGUE: &[TelemetrySpec] = &[
     spec("forward_packets_per_second", "ciris.edge.forward.packets", Gauge, Count, None, "Packets forwarded per second, over the last reading."),
     spec("forward_bits_per_second", "ciris.edge.forward.bits", Gauge, Count, None, "Bits forwarded per second, over the last reading."),
     spec("shaping_enabled", "ciris.edge.shaping.enabled", Gauge, Count, None, "1 when this node offers shaping. 0 explains a silent `link_shaping` family."),
-    spec("av_datagrams_enabled", "ciris.edge.av.datagrams.enabled", Gauge, Count, None, "1 when new A/V legs may carry media as unordered link datagrams (leviculum#102; the host's `set_av_datagrams_enabled` lever, default on). 0 explains `av_sent_datagram_fallback` on legs whose peer takes datagrams."),
     spec("shaping_links", "ciris.edge.shaping.links", Gauge, Count, closed("kind", SHAPING_LINK_KINDS), "Shaped links: those that count toward the bound, and seat links."),
     spec("shaping_free_slots", "ciris.edge.shaping.free_slots", Gauge, Count, None, "Slots a new peer could take here."),
     spec("shaping_seat_roster_age_seconds", "ciris.edge.shaping.seat_roster.age", Gauge, Seconds, None, "Age of the last roster read that worked. -1: none has."),
@@ -1249,7 +1221,6 @@ pub const TELEMETRY_CATALOGUE: &[TelemetrySpec] = &[
     spec("leviculum_shed_packets", "ciris.edge.leviculum.shed.packets", Counter, Count, None, "Bridges `leviculum.shed.packets`: packets shed by a per-peer breaker."),
     spec("direct_link_proposing", "ciris.edge.direct_link.proposing", Gauge, Count, None, "1 when this node proposes direct links. 0 explains a silent `direct_link` family."),
     spec("alm_active_calls", "ciris.edge.alm.active_calls", Gauge, Count, None, "Calls live on this node. 0 explains a silent ALM."),
-    spec("alm_c3_peers", "ciris.edge.alm.c3_peers", Gauge, Count, None, "Call members that speak C3, across live calls."),
     spec("alm_uplink_backlog_ms", "ciris.edge.alm.uplink_backlog", Gauge, Milliseconds, None, "The newest call watch tick's uplink backlog: its kept legs' oldest unproved Channel message, aged from its send, past the RTT floor. Over 400 the node's egress budget decreases; under 100 it increases (45.3)."),
     spec("alm_media_budget_bps", "ciris.edge.alm.media_budget", Gauge, BitsPerSecond, None, "What the node's egress budget leaves call media after control, the rate a host's encoder sizes itself to; 0 while no budget is in force (45.3)."),
     spec("decision_row_unheard_total", "ciris.edge.decision_row.unheard", Counter, Count, closed("kind", &DECISION_ROW_KINDS), "Decision-row events with no receiver."),

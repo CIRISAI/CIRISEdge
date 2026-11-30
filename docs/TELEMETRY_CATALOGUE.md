@@ -567,7 +567,6 @@ address.
 | `forward_packets_per_second` | `ciris.edge.forward.packets` | gauge | count | operator-only |
 | `forward_bits_per_second` | `ciris.edge.forward.bits` | gauge | count | operator-only |
 | `shaping_enabled` | `ciris.edge.shaping.enabled` | gauge | count | operator-only |
-| `av_datagrams_enabled` | `ciris.edge.av.datagrams.enabled` | gauge | count | operator-only |
 | `shaping_links` | `ciris.edge.shaping.links` | gauge | count | operator-only |
 | `shaping_free_slots` | `ciris.edge.shaping.free_slots` | gauge | count | operator-only |
 | `shaping_seat_roster_age_seconds` | `ciris.edge.shaping.seat_roster.age` | gauge | seconds | operator-only |
@@ -579,7 +578,6 @@ address.
 | `leviculum_shed_packets` | `ciris.edge.leviculum.shed.packets` | counter | count | operator-only |
 | `direct_link_proposing` | `ciris.edge.direct_link.proposing` | gauge | count | operator-only |
 | `alm_active_calls` | `ciris.edge.alm.active_calls` | gauge | count | operator-only |
-| `alm_c3_peers` | `ciris.edge.alm.c3_peers` | gauge | count | operator-only |
 | `alm_uplink_backlog_ms` | `ciris.edge.alm.uplink_backlog` | gauge | milliseconds | operator-only |
 | `alm_media_budget_bps` | `ciris.edge.alm.media_budget` | gauge | bits/s | operator-only |
 | `decision_row_unheard_total` | `ciris.edge.decision_row.unheard` | counter | count | operator-only |

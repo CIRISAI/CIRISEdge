@@ -153,13 +153,8 @@ pub const AV_FRAME_STALE_DROPPED: &str = "av_frame_stale_dropped";
 // ─── leviculum#102 — unordered link datagrams, `av_plane` labels ─────
 
 /// leviculum#102 — a media frame sent as an unordered link datagram
-/// (`LinkHandle::try_send_unordered`) to a peer whose C3 `CAPS` carried
-/// `CAP_LINK_DATAGRAMS`.
+/// (`LinkHandle::try_send_unordered`).
 pub const AV_SENT_DATAGRAM: &str = "av_sent_datagram";
-/// leviculum#102 — a media frame sent on the link's Channel (timed or not)
-/// because the peer has not said it takes datagrams: an older edge, a peer
-/// whose `CAPS` has not arrived yet, or a link outside a call.
-pub const AV_SENT_DATAGRAM_FALLBACK: &str = "av_sent_datagram_fallback";
 /// leviculum#102 — datagrams an interface had no room for and shed
 /// (`DropReason::DatagramShed`), never retried. Node-wide, folded from
 /// leviculum's transport stats.
@@ -1189,7 +1184,6 @@ pub const AV_PLANE_LABELS: &[&str] = &[
     AV_FRAME_EXPIRED_LATE,
     AV_FRAME_STALE_DROPPED,
     AV_SENT_DATAGRAM,
-    AV_SENT_DATAGRAM_FALLBACK,
     AV_DATAGRAM_SHED,
     AV_DATAGRAM_SHED_SINK,
     AV_DATAGRAM_LATE,
@@ -2567,7 +2561,6 @@ impl EdgeMetrics {
             forward_packets_per_second: t.forward_packets_per_second,
             forward_bits_per_second: t.forward_bits_per_second,
             shaping_enabled: t.shaping_enabled,
-            av_datagrams_enabled: t.av_datagrams_enabled,
             shaping_links: t.shaping_links,
             shaping_free_slots: t.shaping_free_slots,
             shaping_seat_roster_age_seconds: t.shaping_seat_roster_age_seconds,
@@ -2579,7 +2572,6 @@ impl EdgeMetrics {
             leviculum_shed_packets: t.leviculum_shed_packets,
             direct_link_proposing: t.direct_link_proposing,
             alm_active_calls: t.alm_active_calls,
-            alm_c3_peers: t.alm_c3_peers,
             alm_uplink_backlog_ms: t.alm_uplink_backlog_ms,
             alm_media_budget_bps: t.alm_media_budget_bps,
             decision_row_unheard_total: t.decision_row_unheard_total,
@@ -2902,8 +2894,6 @@ pub struct EdgeMetricsBundle {
     pub forward_bits_per_second: u64,
     /// v44 — see [`crate::telemetry::TELEMETRY_CATALOGUE`].
     pub shaping_enabled: u64,
-    /// leviculum#102 — see [`crate::telemetry::TELEMETRY_CATALOGUE`].
-    pub av_datagrams_enabled: u64,
     /// v44 — see [`crate::telemetry::TELEMETRY_CATALOGUE`].
     pub shaping_links: HashMap<String, u64>,
     /// v44 — see [`crate::telemetry::TELEMETRY_CATALOGUE`].
@@ -2926,8 +2916,6 @@ pub struct EdgeMetricsBundle {
     pub direct_link_proposing: u64,
     /// v44 — see [`crate::telemetry::TELEMETRY_CATALOGUE`].
     pub alm_active_calls: u64,
-    /// v44 — see [`crate::telemetry::TELEMETRY_CATALOGUE`].
-    pub alm_c3_peers: u64,
     /// 45.3 — see [`crate::telemetry::TELEMETRY_CATALOGUE`].
     pub alm_uplink_backlog_ms: u64,
     /// 45.3 — see [`crate::telemetry::TELEMETRY_CATALOGUE`].
@@ -3213,12 +3201,10 @@ impl EdgeMetricsBundle {
             ),
             ("forward_bits_per_second", self.forward_bits_per_second),
             ("shaping_enabled", self.shaping_enabled),
-            ("av_datagrams_enabled", self.av_datagrams_enabled),
             ("shaping_free_slots", self.shaping_free_slots),
             ("leviculum_shed_packets", self.leviculum_shed_packets),
             ("direct_link_proposing", self.direct_link_proposing),
             ("alm_active_calls", self.alm_active_calls),
-            ("alm_c3_peers", self.alm_c3_peers),
             ("alm_uplink_backlog_ms", self.alm_uplink_backlog_ms),
             ("alm_media_budget_bps", self.alm_media_budget_bps),
             ("decision_row_subscribers", self.decision_row_subscribers),
@@ -3407,7 +3393,6 @@ edge_metrics_bundle_fields!(
     forward_packets_per_second,
     forward_bits_per_second,
     shaping_enabled,
-    av_datagrams_enabled,
     shaping_links,
     shaping_free_slots,
     shaping_seat_roster_age_seconds,
@@ -3419,7 +3404,6 @@ edge_metrics_bundle_fields!(
     leviculum_shed_packets,
     direct_link_proposing,
     alm_active_calls,
-    alm_c3_peers,
     alm_uplink_backlog_ms,
     alm_media_budget_bps,
     decision_row_unheard_total,
