@@ -1091,6 +1091,14 @@ async fn node_the_accord_set_goes_both_ways_first_even_to_an_unattributed_end() 
     // B never learned A's route, so the link is unattributed at B for good:
     // its accord rows came through the unattributed door.
     assert!(!mb.knows_peer(&a.me));
+    // The unattributed path counts what the session path counts for the same
+    // set: two rows and one object received and applied.
+    let totals = mb.metrics_totals();
+    let n = |t: &str| totals.get(t).copied().unwrap_or(0);
+    assert_eq!(n("mesh_accord_row_received"), 2, "{totals:?}");
+    assert_eq!(n("mesh_accord_row_applied"), 2, "{totals:?}");
+    assert_eq!(n("mesh_accord_object_received"), 1, "{totals:?}");
+    assert_eq!(n("mesh_accord_object_applied"), 1, "{totals:?}");
     // In the order given.
     let order = |s: &Spec, rows: &[&[u8]]| -> Vec<usize> {
         let page = futures::executor::block_on(s.store.since(None, 1000)).unwrap();
