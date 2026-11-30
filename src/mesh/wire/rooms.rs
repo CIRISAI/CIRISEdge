@@ -173,7 +173,7 @@ pub enum RoomsOut {
 
 #[derive(Default)]
 struct Wire {
-    /// Room -> time of the first removal in the open window.
+    /// Room -> the time its mint is due (first removal + the coalescing window).
     pending: BTreeMap<String, u64>,
     /// Room -> archive window in ms (`None` retains for ever).
     archive: BTreeMap<String, Option<u64>>,
@@ -272,16 +272,15 @@ impl RoomsWire {
                 Recipient::RoomKey { key, .. } => self.rooms.grant_to_room_key(handle, key).await,
                 Recipient::Device { keys, .. } => self.rooms.grant_to_device(handle, keys).await,
             };
-            match made {
-                Ok(grant) => out.grants.push(GrantOut {
+            if let Ok(grant) = made {
+                out.grants.push(GrantOut {
                     recipient: r.id().to_owned(),
                     name: name.clone(),
                     grant,
-                }),
-                Err(_) => {
-                    out.excluded.push(self.rooms.recipient_excluded(r.id()));
-                    self.w().bump("rooms_recipient_excluded");
-                }
+                });
+            } else {
+                out.excluded.push(self.rooms.recipient_excluded(r.id()));
+                self.w().bump("rooms_recipient_excluded");
             }
         }
         out
@@ -429,11 +428,12 @@ impl RoomsWire {
         let mut w = self.w();
         w.bump("rooms_removal_noted");
         if w.pending.len() >= self.cfg.max_pending && !w.pending.contains_key(&room.0) {
-            // Over the bound: due at once (the earliest possible time).
-            w.pending.insert(room.0.clone(), 0);
+            // Over the bound: due at the next tick.
+            w.pending.insert(room.0.clone(), now_ms);
             w.bump("rooms_pending_full");
         } else {
-            w.pending.entry(room.0.clone()).or_insert(now_ms);
+            let due_at = now_ms.saturating_add(self.cfg.coalesce_ms);
+            w.pending.entry(room.0.clone()).or_insert(due_at);
         }
         Ok(())
     }
@@ -463,7 +463,7 @@ impl RoomsWire {
             let due: Vec<String> = w
                 .pending
                 .iter()
-                .filter(|(_, first)| now_ms >= first.saturating_add(self.cfg.coalesce_ms))
+                .filter(|(_, due_at)| now_ms >= **due_at)
                 .map(|(r, _)| r.clone())
                 .collect();
             for r in due {
@@ -557,7 +557,7 @@ mod tests {
         let (w, _) = wire().await;
         let (_sk, r) = room_recipient("seat-1");
         let (_, round) = w
-            .mint_for_recipients(&room(), 0, &[r.clone()])
+            .mint_for_recipients(&room(), 0, std::slice::from_ref(&r))
             .await
             .unwrap();
         assert_eq!(round.grants.len(), 1);
@@ -598,7 +598,7 @@ mod tests {
     async fn a_mint_before_the_window_ends_cancels_the_mint_due() {
         let (w, _) = wire().await;
         let (_sk, r) = room_recipient("seat");
-        w.mint_for_recipients(&room(), 0, &[r.clone()])
+        w.mint_for_recipients(&room(), 0, std::slice::from_ref(&r))
             .await
             .unwrap();
         w.note_removal(&room(), 100).await.unwrap();
@@ -610,7 +610,7 @@ mod tests {
     async fn an_admission_grants_only_the_current_key_and_rotates_nothing() {
         let (w, _) = wire().await;
         let (_sk, old) = room_recipient("old-member");
-        w.mint_for_recipients(&room(), 0, &[old.clone()])
+        w.mint_for_recipients(&room(), 0, std::slice::from_ref(&old))
             .await
             .unwrap();
         w.note_removal(&room(), 10).await.unwrap();
@@ -711,7 +711,7 @@ mod tests {
     async fn past_epoch_keys_are_deleted_after_the_archive_window_on_the_tick() {
         let (w, s) = wire().await;
         let (_sk, r) = room_recipient("seat");
-        w.mint_for_recipients(&room(), 1_000, &[r.clone()])
+        w.mint_for_recipients(&room(), 1_000, std::slice::from_ref(&r))
             .await
             .unwrap();
         w.note_removal(&room(), 1_100).await.unwrap();
