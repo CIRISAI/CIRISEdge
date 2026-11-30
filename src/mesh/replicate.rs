@@ -202,6 +202,9 @@ pub const TOKEN_ACCORD_OBJECT_REFUSED: &str = "mesh_accord_object_refused";
 pub const TOKEN_ACCORD_OBJECT_DROPPED: &str = "mesh_accord_object_dropped";
 /// Count: an accord object past the window's bounds was dropped.
 pub const TOKEN_ACCORD_OBJECT_OVER_BOUND: &str = "mesh_accord_object_over_bound";
+/// Count: the store answered for an accord object the session no longer
+/// holds (the window was cleared first).
+pub const TOKEN_ACCORD_OBJECT_ORPHAN_ANSWER: &str = "mesh_accord_object_orphan_answer";
 /// Count: an `Object` frame outside the first-frames window was dropped.
 pub const TOKEN_ACCORD_OBJECT_OUTSIDE_WINDOW: &str = "mesh_accord_object_outside_window";
 /// Count: a `Have` carried a class byte above 2; it was read as 2.
@@ -2239,6 +2242,10 @@ impl PeerSession {
 
     fn on_applied_object(&mut self, id: ObjectId, outcome: &PutOutcome, a: &mut Vec<Action>) {
         let Some(pos) = self.accord_objs.iter().position(|o| o.id == id) else {
+            // An answer for an object this session no longer holds (its link
+            // went down and the window was cleared). Counted, so a missing
+            // `applied` can be told from a store that never answered.
+            count(a, TOKEN_ACCORD_OBJECT_ORPHAN_ANSWER);
             return;
         };
         let kept = matches!(
@@ -5253,5 +5260,49 @@ mod tests {
             token: TOKEN_ROW_UNSOLICITED
         }));
         assert!(!acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+    }
+
+    /// With the store's newer door a bundle that arrives before its cited rows
+    /// is KEPT (answered Held) and completes by itself. That is applied, like a
+    /// Held row: counted once, never offered again, and not dropped at the
+    /// window's end. Property: AccordReachesAStranger.
+    #[test]
+    fn an_object_answered_held_is_counted_applied_once_and_never_offered_again() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let f = object_frame(7, &[b"bundle"]);
+        offer(&mut s, &f, 1);
+        let held = PutOutcome::Held {
+            waiting_on: crate::store_port::WaitKind::MissingRow(RowId([9; 32])),
+        };
+        let acts = s.on(Event::AppliedObject {
+            object_id: ObjectId([7; 32]),
+            outcome: held,
+        });
+        assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_APPLIED), 1);
+        // A row is admitted later: the object is not offered again.
+        offer(&mut s, &accord_row(1, 20), 2);
+        let mut id1 = [0u8; 32];
+        id1[..4].copy_from_slice(&1u32.to_be_bytes());
+        let acts = s.on(Event::Applied {
+            statement_id: StatementId(id1),
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(!acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+        // The window ends: no final offer and no drop.
+        let have = Frame::Have { entries: vec![] };
+        let acts = s.on(Event::Frame {
+            frame: &have,
+            now_ms: 3,
+        });
+        assert!(!acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+        assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_DROPPED), 0);
+        // A stray second answer is orphaned, not a second applied.
+        let acts = s.on(Event::AppliedObject {
+            object_id: ObjectId([7; 32]),
+            outcome: PutOutcome::Admitted,
+        });
+        assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_APPLIED), 0);
+        assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_ORPHAN_ANSWER), 1);
     }
 }
