@@ -42,6 +42,10 @@ jobs:
         run: cargo clippy --all-targets --features transport-reticulum -- -D warnings
       - name: cargo clippy (three features + rooms-mls)
         run: cargo clippy --all-targets --features "transport-reticulum mesh-harness test-anchor rooms-mls" -- -D warnings
+      - name: cargo doc (warnings are errors)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --features "transport-reticulum mesh-harness test-anchor"
 
   test:
     name: lib tests
