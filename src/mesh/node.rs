@@ -59,7 +59,7 @@ use super::driver::{
 use super::frame::{Frame, Status};
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
-use super::link::{Destination, LinkError, LinkHandle, LinkLayer, PathKind};
+use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
 use super::metrics::Recorder;
 use super::peer::{
     run_links_full, Inbound, LinkMedia, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats,
@@ -190,6 +190,13 @@ pub struct MeshConfig {
     pub own_key_record: Arc<[u8]>,
     /// The time source.
     pub clock: Arc<dyn Clock>,
+    /// The link layer's idle timeout, when it has one (the Reticulum layer
+    /// does; the in-memory one does not). A link carrying nothing for this
+    /// long is reaped, so it must exceed replication's longest quiet
+    /// interval: [`Mesh::start`] refuses a layer whose bound is shorter
+    /// ([`MeshError::IdleTimeoutTooShort`]), since a quiet healthy link would
+    /// be reaped and redialled every cycle.
+    pub layer_idle_timeout: Option<Duration>,
     /// True for an announced node, which hands its hello set to any dialler
     /// as a plain `Hello`. False for an unannounced node (its route is for
     /// its owner's devices): it keys only a dialler that holds its route.
@@ -232,6 +239,10 @@ pub enum MeshError {
     /// The node is shutting down.
     #[error("mesh node: shutting down")]
     Shutdown,
+    /// The layer's idle timeout does not cover replication's longest quiet
+    /// interval.
+    #[error("mesh node: the layer's idle timeout is shorter than replication's quiet interval")]
+    IdleTimeoutTooShort,
     /// A consumer of that name is registered.
     #[error("mesh node: consumer already registered")]
     ConsumerExists,
@@ -254,6 +265,7 @@ impl MeshError {
             Self::Timeout => "mesh_node_timeout",
             Self::Shutdown => "mesh_node_shutdown",
             Self::ConsumerExists => "mesh_node_consumer_exists",
+            Self::IdleTimeoutTooShort => "mesh_node_idle_timeout_too_short",
         }
     }
 }
@@ -505,7 +517,13 @@ impl Mesh {
             own_key_record,
             clock,
             announced,
+            layer_idle_timeout,
         } = cfg;
+        if let Some(idle) = layer_idle_timeout {
+            if !idle_covers(idle, driver.replicate.readvertise_max_ms) {
+                return Err(MeshError::IdleTimeoutTooShort);
+            }
+        }
         let own_policy = link_keys.own_route;
         let static_key = link_keys.transit.resolve()?;
         let own_destination = layer.own_destination();
@@ -728,13 +746,20 @@ async fn dial_loop(
                         .insert(destination, tokio::time::Instant::now());
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move {
-                        let ok = sh2
-                            .layer
-                            .dial(&Destination { hash: destination })
-                            .await
-                            .is_ok();
-                        if !ok {
+                        let result = dial_keyed(&sh2, destination).await;
+                        let ok = result.is_ok();
+                        if let Err(e) = &result {
                             sh2.rec.count(TOKEN_DIAL_FAILED, Scope::Node);
+                            if matches!(e, LinkError::IdentityMismatch) {
+                                // The route row's keys do not make the
+                                // destination: a refusal, named and counted.
+                                // It is a failed dial like any other, so the
+                                // policy backs off and the route is read
+                                // again at the next try.
+                                sh2.rec.refused(e.token(), Scope::Node);
+                            } else {
+                                sh2.rec.count(e.token(), Scope::Node);
+                            }
                         }
                         sh2.dial_event(DialEvent::DialResult {
                             destination,
@@ -770,6 +795,61 @@ async fn dial_loop(
     }
 }
 
+/// Dial a destination with the Reticulum keys of its route row when the store
+/// holds one, so no announce need have been heard; a plain dial otherwise.
+/// Keys that do not make the destination are
+/// [`LinkError::IdentityMismatch`] and nothing is sent.
+async fn dial_keyed(sh: &Shared, destination: [u8; 16]) -> Result<LinkHandle, LinkError> {
+    let to = Destination { hash: destination };
+    let keys = match sh.store.node_at(&destination).await {
+        Ok(Some(node)) => sh
+            .store
+            .node_route(&node)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| PeerKeys {
+                reticulum_x25519: r.reticulum_x25519_pubkey,
+                reticulum_ed25519: r.reticulum_ed25519_pubkey,
+            }),
+        _ => None,
+    };
+    match keys {
+        Some(k) => sh.layer.dial_with_identity(&to, &k).await,
+        None => sh.layer.dial(&to).await,
+    }
+}
+
+/// Whether an idle bound covers the longest keepalive: the Reticulum layer's
+/// own rule where it exists, the same arithmetic where it does not.
+#[cfg(feature = "transport-reticulum")]
+fn idle_covers(idle: Duration, longest_keepalive_ms: u64) -> bool {
+    super::rns::idle_timeout_covers(idle, longest_keepalive_ms)
+}
+
+/// The layer's rule, restated for a build without the Reticulum layer: the
+/// bound must exceed the keepalive by twice the reaper's cadence (a quarter of
+/// the bound, within 250 ms and 30 s).
+#[cfg(not(feature = "transport-reticulum"))]
+fn idle_covers(idle: Duration, longest_keepalive_ms: u64) -> bool {
+    let tick = (idle / 4).clamp(Duration::from_millis(250), Duration::from_secs(30));
+    idle >= Duration::from_millis(longest_keepalive_ms).saturating_add(tick * 2)
+}
+
+/// The dial policy's event for a link that closed, by the layer's reason.
+/// The idle reaper and this node's own close are not failures and start no
+/// backoff; the peer's close, the stall guard, a vanished link and an
+/// unknown reason follow the failure path (a link that died young is one).
+#[must_use]
+pub fn close_event(reason: Option<CloseReason>, link: LinkHandle, now_ms: u64) -> DialEvent {
+    match reason {
+        Some(CloseReason::IdleReap | CloseReason::LocalClose) => {
+            DialEvent::LinkClosedClean { link, now_ms }
+        }
+        _ => DialEvent::LinkClosed { link, now_ms },
+    }
+}
+
 /// One keyed link, from hand-up to close.
 #[allow(clippy::too_many_lines)] // one select loop with its set-up
 async fn link_task(sh: Arc<Shared>, up: LinkUp) {
@@ -784,6 +864,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         mut state,
         media,
         transcript,
+        closed,
     } = up;
     // Handed to the link stream once, when the link is attributed; kept for
     // the life of the link until then.
@@ -921,11 +1002,12 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             link,
         });
     }
+    let reason = *closed.borrow();
+    if let Some(r) = reason {
+        sh.rec.count(r.token(), sh.scope_of(link));
+    }
     if attributed.is_some() {
-        sh.dial_event(DialEvent::LinkClosed {
-            link,
-            now_ms: sh.clock.now_ms(),
-        });
+        sh.dial_event(close_event(reason, link, sh.clock.now_ms()));
     } else if let (true, Some(destination)) = (initiator, destination) {
         // Keyed, never attributed: the dialled raw link is over.
         sh.dial_event(DialEvent::RawLinkClosed {
@@ -1308,11 +1390,10 @@ impl MeshHandle {
         let (out, transcript) = if let Some((_, out, tr)) = self.keyed_link_to(&target) {
             (out, tr)
         } else {
-            let handle =
-                tokio::time::timeout_at(deadline, sh.layer.dial(&Destination { hash: target }))
-                    .await
-                    .map_err(|_| MeshError::NoLink)?
-                    .map_err(MeshError::Dial)?;
+            let handle = tokio::time::timeout_at(deadline, dial_keyed(sh, target))
+                .await
+                .map_err(|_| MeshError::NoLink)?
+                .map_err(MeshError::Dial)?;
             *opened = Some(handle);
             loop {
                 let found = sh

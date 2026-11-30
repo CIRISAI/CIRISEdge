@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 
 use sha2::{Digest, Sha256};
@@ -18,7 +18,7 @@ use crate::mesh::driver::ManualClock;
 use crate::mesh::handshake::{SoftStatic, StaticDecap};
 use crate::mesh::keys::StaticKeySource;
 use crate::mesh::link::mem::{MemLink, MemNet};
-use crate::mesh::link::LinkEvent;
+use crate::mesh::link::{LinkEvent, PeerKeys};
 use crate::mesh::replicate::ReplicateConfig;
 use crate::store_port::mem::{IdRule, MemStore};
 use crate::store_port::{Audience, NodeRoute, Statement};
@@ -124,7 +124,13 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
         dest,
         seed,
         store,
-        layer: net.node(dest),
+        layer: net.node_with_keys(
+            dest,
+            PeerKeys {
+                reticulum_x25519: [1; 32],
+                reticulum_ed25519: [2; 32],
+            },
+        ),
         route,
     }
 }
@@ -211,6 +217,7 @@ fn config_scaled(
         own_key_record: Arc::from(key_record),
         clock: Arc::new(crate::mesh::driver::SystemClock::new()),
         announced: true,
+        layer_idle_timeout: None,
     }
 }
 
@@ -1245,4 +1252,142 @@ async fn node_a_forced_crossing_starts_one_session_per_surviving_link() {
     assert_eq!(started(&mb), 1, "{:?}", mb.metrics_totals());
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch an idle reap or a local close that starts a failure backoff,
+/// or a failure that does not: every reason maps to the event the dial
+/// policy needs.
+#[test]
+fn node_each_close_reason_maps_to_its_dial_event() {
+    use crate::mesh::dialer::DialEvent as E;
+    let l = LinkHandle(7);
+    let clean = |r| matches!(close_event(Some(r), l, 5), E::LinkClosedClean { .. });
+    assert!(clean(CloseReason::IdleReap));
+    assert!(clean(CloseReason::LocalClose));
+    for r in [
+        CloseReason::PeerClosed,
+        CloseReason::StallGuard,
+        CloseReason::Vanished,
+        CloseReason::Unknown,
+    ] {
+        assert!(!clean(r), "{r:?} is a failure");
+    }
+    // A close the layer did not explain follows the failure path.
+    assert!(matches!(close_event(None, l, 5), E::LinkClosed { .. }));
+}
+
+/// A link layer that records how it was dialled, and can answer a keyed dial
+/// with `IdentityMismatch`.
+struct DialRec {
+    inner: Arc<MemLink>,
+    keyed: StdMutex<Vec<([u8; 16], PeerKeys)>>,
+    plain: AtomicUsize,
+    mismatch: AtomicBool,
+}
+
+#[async_trait]
+impl LinkLayer for DialRec {
+    async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        self.plain.fetch_add(1, Ordering::SeqCst);
+        self.inner.dial(to).await
+    }
+    async fn dial_with_identity(
+        &self,
+        to: &Destination,
+        keys: &PeerKeys,
+    ) -> Result<LinkHandle, LinkError> {
+        self.keyed.lock().unwrap().push((to.hash, *keys));
+        if self.mismatch.load(Ordering::SeqCst) {
+            return Err(LinkError::IdentityMismatch);
+        }
+        self.inner.dial(to).await
+    }
+    async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.send(link, bytes).await
+    }
+    async fn close(&self, link: LinkHandle) {
+        self.inner.close(link).await;
+    }
+    fn part_size(&self, link: LinkHandle) -> usize {
+        self.inner.part_size(link)
+    }
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.announce(app_data).await
+    }
+    fn own_destination(&self) -> [u8; 16] {
+        self.inner.own_destination()
+    }
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        self.inner.take_events()
+    }
+}
+
+/// Would catch a dial that ignores the route row's Reticulum keys, and a key
+/// mismatch that is retried at once or hidden: A holds B's route, so its dial
+/// carries both keys; when the layer says they do not make the destination,
+/// the outcome is named, counted as a refusal, and not retried in a tight loop.
+#[tokio::test]
+async fn node_a_dial_carries_the_route_rows_keys_and_a_mismatch_is_named() {
+    let net = MemNet::new(91);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let rec = Arc::new(DialRec {
+        inner: a.layer.clone(),
+        keyed: StdMutex::new(vec![]),
+        plain: AtomicUsize::new(0),
+        mismatch: AtomicBool::new(true),
+    });
+    let ma = Mesh::start(config(&a, rec.clone(), vec![b.dest]))
+        .await
+        .unwrap();
+    let _mb = start(&b, vec![]).await;
+    eventually("a dialled with the keys", || async {
+        !rec.keyed.lock().unwrap().is_empty()
+    })
+    .await;
+    let (dest, keys) = rec.keyed.lock().unwrap()[0];
+    assert_eq!(dest, b.dest);
+    assert_eq!(keys.reticulum_x25519, b.route.reticulum_x25519_pubkey);
+    assert_eq!(keys.reticulum_ed25519, b.route.reticulum_ed25519_pubkey);
+    assert_eq!(rec.plain.load(Ordering::SeqCst), 0, "no plain dial");
+    eventually("the mismatch is counted as a refusal", || async {
+        ma.refusal_totals().contains_key("link_identity_mismatch")
+    })
+    .await;
+    // Backed off: not a tight loop of retries.
+    let n = rec.keyed.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(rec.keyed.lock().unwrap().len() <= n + 1);
+    // With the keys right it comes up.
+    rec.mismatch.store(false, Ordering::SeqCst);
+    eventually("attributed after the keys are right", || async {
+        ma.knows_peer(&b.me)
+    })
+    .await;
+}
+
+/// Would catch a node that starts on a layer whose idle reaper would close a
+/// healthy quiet link every cycle: start refuses it, by name, and accepts a
+/// bound that covers replication's longest quiet interval.
+#[tokio::test]
+async fn node_start_refuses_an_idle_timeout_shorter_than_replications_quiet_interval() {
+    let net = MemNet::new(92);
+    let a = spec(&net, "a", 0xa1);
+    let mut c = config(&a, a.layer.clone(), vec![]);
+    c.driver.replicate.readvertise_max_ms = 600_000;
+    c.layer_idle_timeout = Some(Duration::from_mins(5));
+    assert!(matches!(
+        Mesh::start(c).await,
+        Err(MeshError::IdleTimeoutTooShort)
+    ));
+    let mut c = config(&a, a.layer.clone(), vec![]);
+    c.driver.replicate.readvertise_max_ms = 600_000;
+    c.layer_idle_timeout = Some(Duration::from_mins(15));
+    let m = Mesh::start(c).await.unwrap();
+    m.shutdown(Duration::from_secs(1)).await;
+    assert_eq!(
+        MeshError::IdleTimeoutTooShort.token(),
+        "mesh_node_idle_timeout_too_short"
+    );
 }

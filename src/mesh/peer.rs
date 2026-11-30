@@ -137,7 +137,7 @@ use super::handshake::{
     Attribution, InitiatorHandshake, InitiatorStep, LinkId, Mode, PromotionStep,
     ResponderHandshake, ResponderStep, Role, SessionKeys, StaticDecap, STATIC_PUBLIC_LEN,
 };
-use super::link::{Datagram, LinkError, LinkEvent, LinkHandle, LinkLayer};
+use super::link::{CloseReason, Datagram, LinkError, LinkEvent, LinkHandle, LinkLayer};
 use super::media::{
     media_endpoint_with_gate, GateState, MediaGate, MediaIn, MediaOutcome, MediaPort, MediaSink,
     SharedSeal, MEDIA_IN_CAPACITY,
@@ -1578,6 +1578,9 @@ pub struct LinkUp {
     /// The link's handshake transcript hash, kept current by the driver (it
     /// changes at a promotion). The signing context of a join request.
     pub transcript: watch::Receiver<Option<[u8; 32]>>,
+    /// Why the layer closed the link, once it has. `None` while the link
+    /// lives, and after a close this end made without the layer saying why.
+    pub closed: watch::Receiver<Option<CloseReason>>,
     /// Frames that arrived, in order. Closed when the link is.
     pub frames_in: mpsc::Receiver<Inbound>,
     /// Frames to seal and send. Dropping it does not close the link.
@@ -1608,6 +1611,8 @@ impl RunError {
 
 enum Input {
     Data(Vec<u8>),
+    /// The layer closed the link, and said why.
+    Closed(CloseReason),
 }
 
 enum Owned {
@@ -1842,6 +1847,8 @@ pub async fn run_links_full(
                     frames_in: None,
                     state_tx: None,
                     transcript_tx: None,
+                    reason_tx: None,
+                    reason: None,
                     done: false,
                     shutdown: shutdown_rx.clone(),
                     notes: notes.clone(),
@@ -1875,10 +1882,14 @@ pub async fn run_links_full(
                     Some(Ok(())) | None => {}
                 }
             }
-            LinkEvent::Closed { link, .. } => {
+            LinkEvent::Closed { link, reason } => {
+                // The reason goes in last, without waiting; if the queue is
+                // full the sender is dropped and the task ends without one.
                 // Dropping the sender ends the task after it has read what is
                 // already queued.
-                tasks.remove(&link);
+                if let Some(tx) = tasks.remove(&link) {
+                    let _ = tx.try_send(Input::Closed(reason));
+                }
             }
             LinkEvent::Announce {
                 destination,
@@ -1936,6 +1947,8 @@ struct LinkTask {
     frames_in: Option<mpsc::Sender<Inbound>>,
     state_tx: Option<watch::Sender<LinkState>>,
     transcript_tx: Option<watch::Sender<Option<[u8; 32]>>>,
+    reason_tx: Option<watch::Sender<Option<CloseReason>>>,
+    reason: Option<CloseReason>,
     done: bool,
     shutdown: Option<watch::Receiver<bool>>,
     notes: Option<mpsc::Sender<LinkNote>>,
@@ -1977,6 +1990,11 @@ impl LinkTask {
                 }
                 input = rx.recv() => match input {
                     Some(Input::Data(b)) => self.pump(Owned::Message(b), start, &mut out_rx).await,
+                    Some(Input::Closed(reason)) => {
+                        self.set_reason(reason);
+                        self.pump(Owned::Closed, start, &mut out_rx).await;
+                        break;
+                    }
                     None => {
                         self.pump(Owned::Closed, start, &mut out_rx).await;
                         break;
@@ -2077,6 +2095,14 @@ impl LinkTask {
                     }
                 }
             }
+        }
+    }
+
+    /// Remember why the layer closed the link, and tell whoever watches.
+    fn set_reason(&mut self, reason: CloseReason) {
+        self.reason = Some(reason);
+        if let Some(tx) = &self.reason_tx {
+            tx.send_replace(Some(reason));
         }
     }
 
@@ -2244,6 +2270,8 @@ impl LinkTask {
         let (state_tx, state_rx) = watch::channel(self.session.state().clone());
         self.frames_in = Some(in_tx);
         self.state_tx = Some(state_tx);
+        let (reason_tx, reason_rx) = watch::channel(self.reason);
+        self.reason_tx = Some(reason_tx);
         let (tr_tx, tr_rx) = watch::channel(self.session.transcript());
         self.transcript_tx = Some(tr_tx);
         *out_rx = Some(rx);
@@ -2280,6 +2308,7 @@ impl LinkTask {
             initiator: self.session.is_initiator(),
             link_id: self.session.link_id().map(|l| l.0),
             transcript: tr_rx,
+            closed: reason_rx,
             frames_in: in_rx,
             frames_out: out_tx,
             state: state_rx,
