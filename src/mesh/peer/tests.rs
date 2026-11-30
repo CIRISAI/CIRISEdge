@@ -1387,3 +1387,121 @@ async fn peer_media_gate_opens_at_mutual_attribution_and_shuts_at_close() {
         Err(MediaSendError::NotReady | MediaSendError::Closed)
     ));
 }
+
+fn spawn_node_admit(net: &MemNet, t: &Tn, admit: crate::mesh::admit::AdmitConfig) -> Dn {
+    let layer = net.node(t.dest);
+    let (tx, ups) = mpsc::channel(8);
+    let stats = Arc::new(PeerStats::default());
+    let l: Arc<dyn LinkLayer> = layer.clone();
+    let st: Arc<dyn StorePort> = t.store.clone();
+    tokio::spawn(run_links_full(
+        t.ident.clone(),
+        l,
+        st,
+        tx,
+        SessionConfig::default(),
+        stats.clone(),
+        RunOptions {
+            admit: Some(admit),
+            ..RunOptions::default()
+        },
+    ));
+    Dn { layer, stats, ups }
+}
+
+async fn counted(d: &Dn, token: &str) -> bool {
+    for _ in 0..120 {
+        if d.stats.get(token) > 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+/// Would catch a raw-link table with no cap: past `max_raw_links` the oldest
+/// raw link is closed and counted.
+#[tokio::test]
+async fn peer_admission_closes_the_oldest_raw_link_past_the_cap() {
+    use crate::mesh::admit::{AdmitConfig, TOKEN_RAW_FULL};
+    let net = MemNet::new(31);
+    let b = tn("b", 0xb2);
+    let db = spawn_node_admit(
+        &net,
+        &b,
+        AdmitConfig {
+            max_raw_links: 2,
+            ..AdmitConfig::default()
+        },
+    );
+    let mut bare = vec![];
+    for i in 0..3u8 {
+        let x = net.node([0x40 + i; 16]);
+        x.dial(&Destination { hash: b.dest }).await.unwrap();
+        bare.push(x);
+    }
+    assert!(counted(&db, TOKEN_RAW_FULL).await);
+    assert_eq!(db.stats.get(TOKEN_RAW_FULL), 1);
+}
+
+/// Would catch a keyed but unattributed link that lives for ever: it closes
+/// at its lifetime, by name.
+#[tokio::test]
+async fn peer_admission_closes_an_unattributed_link_at_its_lifetime() {
+    use crate::mesh::admit::{AdmitConfig, TOKEN_UNATTRIBUTED_TTL};
+    let net = MemNet::new(32);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    // B never learns A: the link stays keyed and unattributed at B.
+    let b_dest = b.dest;
+    let mut da = spawn_node(&net, &a);
+    let db = spawn_node_admit(
+        &net,
+        &b,
+        AdmitConfig {
+            unattributed_ttl_ms: 600,
+            ..AdmitConfig::default()
+        },
+    );
+    da.layer.dial(&Destination { hash: b_dest }).await.unwrap();
+    let ua = next_up(&mut da).await;
+    assert!(counted(&db, TOKEN_UNATTRIBUTED_TTL).await);
+    // The dialler sees its link go.
+    let mut ua = ua;
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        while ua.frames_in.recv().await.is_some() {}
+    })
+    .await;
+    assert!(closed.is_ok());
+}
+
+/// Would catch a proven key that is never charged: with one handshake per
+/// window allowed, the second is closed by name after it verifies.
+#[tokio::test]
+async fn peer_admission_charges_the_proven_key_not_the_claimed_one() {
+    use crate::mesh::admit::{AdmitConfig, TOKEN_KEY_WINDOW};
+    let net = MemNet::new(33);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let b_dest = b.dest;
+    let mut da = spawn_node(&net, &a);
+    let db = spawn_node_admit(
+        &net,
+        &b,
+        AdmitConfig {
+            per_stranger_key: 1,
+            per_standing_key: 1,
+            window_ms: 600_000,
+            ..AdmitConfig::default()
+        },
+    );
+    let to_b = Destination { hash: b_dest };
+    let l1 = da.layer.dial(&to_b).await.unwrap();
+    let mut u1 = next_up(&mut da).await;
+    attributed(&mut u1).await;
+    da.layer.close(l1).await;
+    da.layer.dial(&to_b).await.unwrap();
+    assert!(counted(&db, TOKEN_KEY_WINDOW).await);
+    assert_eq!(db.stats.get(TOKEN_KEY_WINDOW), 1);
+}

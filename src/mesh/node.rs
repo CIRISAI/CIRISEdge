@@ -50,6 +50,7 @@ use rand::RngCore;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
+use super::admit::AdmitConfig;
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{run_peer, AdmittedWake, Clock, Counters, DriverConfig, PeerChannels};
 use super::frame::{Frame, Status};
@@ -142,6 +143,8 @@ pub struct MeshConfig {
     pub session: SessionConfig,
     /// The request door's limits.
     pub request_door: RequestDoorConfig,
+    /// The node-wide admission limits for link bring-up.
+    pub admit: AdmitConfig,
     /// Signs this node's requests.
     pub signer: Arc<dyn RequestSigner>,
     /// Checks the proof of requests this node receives.
@@ -365,6 +368,7 @@ impl Mesh {
             driver,
             session,
             request_door,
+            admit,
             signer,
             verifier,
             own_key_record,
@@ -447,6 +451,7 @@ impl Mesh {
                 shutdown: Some(shutdown_rx.clone()),
                 events: Some(events),
                 datagrams: None,
+                admit: Some(admit),
             };
             let (layer, store) = (layer.clone(), store.clone());
             let cfg = session;

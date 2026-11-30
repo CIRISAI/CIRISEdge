@@ -128,6 +128,7 @@ use rand::{RngCore, SeedableRng};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
+use super::admit::{Admission, AdmitAction, AdmitConfig, AdmitEvent};
 use super::frame::{
     is_mesh_frame, EncodeError, Frame, HelloStatement, RowId as FrameRowId, HELLO_MAGIC,
     MAX_HELLO_LEN, MAX_HELLO_STATEMENTS,
@@ -447,6 +448,15 @@ pub enum SessionAction {
         /// The attributed peer, if any.
         peer: Option<PeerRef>,
     },
+    /// The handshake's confirmation verified: `key` is PROVEN. `standing` is
+    /// true when this node holds a route for it. The admission core charges
+    /// the proven key, never a claimed one.
+    Verified {
+        /// The proven key.
+        key: PeerRef,
+        /// Whether the store held a route for it.
+        standing: bool,
+    },
     /// A decoded frame for the layer above.
     Deliver {
         /// The attribution in force when the frame arrived.
@@ -573,6 +583,24 @@ impl LinkSession {
     #[must_use]
     pub fn peer_destination(&self) -> Option<[u8; 16]> {
         self.peer_dest
+    }
+
+    /// Whether `bytes` is the first handshake part this dialled end sees, so
+    /// the admission core can be asked before any decapsulation runs.
+    #[must_use]
+    pub fn is_first_handshake_part(&self, bytes: &[u8]) -> bool {
+        !self.initiator
+            && self.link_open_seen
+            && self.parts.is_empty()
+            && self.seal.is_none()
+            && bytes.starts_with(&FRAMING_MAGIC[..])
+    }
+
+    /// Whether the dialled end has finished the decapsulation step (it holds
+    /// an answer), or the link is closed.
+    #[must_use]
+    pub fn handshake_settled(&self) -> bool {
+        self.rhs.is_some() || matches!(self.state, LinkState::Closed { .. })
     }
 
     /// The link's seal, shared with the media path, once the link is keyed.
@@ -1044,7 +1072,11 @@ impl LinkSession {
         match rhs.confirm(plaintext) {
             Err(e) => self.fail(e.token()),
             Ok(Attribution::Initiator(kid)) => {
-                let mut out = self.attribute(&kid);
+                let mut out = vec![SessionAction::Verified {
+                    key: PeerRef::new(&kid),
+                    standing: true,
+                }];
+                out.extend(self.attribute(&kid));
                 self.gate.set(GateState::Open);
                 self.unannounced_hello(&mut out);
                 out
@@ -1115,7 +1147,13 @@ impl LinkSession {
                     seal.with(LinkSeal::retire_previous);
                 }
                 self.rekeyed = true;
-                let mut out = vec![Self::count("mesh_peer_promoted")];
+                let mut out = vec![
+                    SessionAction::Verified {
+                        key: PeerRef::new(&kid),
+                        standing: true,
+                    },
+                    Self::count("mesh_peer_promoted"),
+                ];
                 out.extend(self.attribute(&kid));
                 self.gate.set(GateState::Open);
                 out
@@ -1395,6 +1433,53 @@ pub struct LinkMedia {
 
 type Sinks = Arc<Mutex<std::collections::HashMap<LinkHandle, MediaSink>>>;
 
+/// The node-wide admission core, shared by every link task. Each call is one
+/// short hold of the lock; a `Close` it orders is carried out here.
+pub struct AdmissionGate {
+    adm: Mutex<Admission>,
+    layer: Arc<dyn LinkLayer>,
+    epoch: tokio::time::Instant,
+    stats: Arc<PeerStats>,
+}
+
+impl std::fmt::Debug for AdmissionGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdmissionGate { .. }")
+    }
+}
+
+impl AdmissionGate {
+    fn new(cfg: AdmitConfig, layer: Arc<dyn LinkLayer>, stats: Arc<PeerStats>) -> Arc<Self> {
+        Arc::new(Self {
+            adm: Mutex::new(Admission::new(cfg)),
+            layer,
+            epoch: tokio::time::Instant::now(),
+            stats,
+        })
+    }
+
+    /// Apply one event. Every link ordered closed is closed, counted under
+    /// its link, and returned.
+    fn step(&self, f: impl FnOnce(u64) -> AdmitEvent) -> Vec<LinkHandle> {
+        let now = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let actions = self
+            .adm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on(f(now));
+        let mut closed = Vec::new();
+        for a in actions {
+            if let AdmitAction::Close { link, token } = a {
+                self.stats.bump_scoped(token, Scope::Link(link));
+                let layer = self.layer.clone();
+                tokio::spawn(async move { layer.close(link).await });
+                closed.push(link);
+            }
+        }
+        closed
+    }
+}
+
 /// A keyed link handed to the layer above.
 #[derive(Debug)]
 pub struct LinkUp {
@@ -1609,6 +1694,8 @@ pub struct RunOptions {
     /// The layer's datagram stream, if the caller already took it. When
     /// `None` the loop takes it from the layer itself.
     pub datagrams: Option<mpsc::Receiver<Datagram>>,
+    /// Limits of the node-wide admission core. `None` runs without one.
+    pub admit: Option<AdmitConfig>,
 }
 
 /// [`run_links_with`] with announces forwarded and a shutdown signal. When it
@@ -1616,6 +1703,7 @@ pub struct RunOptions {
 ///
 /// # Errors
 /// [`RunError::EventsTaken`].
+#[allow(clippy::too_many_lines)] // one event loop with its arms
 pub async fn run_links_full(
     node: Arc<NodeIdentity>,
     layer: Arc<dyn LinkLayer>,
@@ -1632,7 +1720,11 @@ pub async fn run_links_full(
         shutdown,
         events,
         datagrams,
+        admit,
     } = opts;
+    let gate = admit.map(|c| AdmissionGate::new(c, layer.clone(), stats.clone()));
+    let mut admit_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    admit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut datagrams = datagrams.or_else(|| layer.take_datagrams());
     let sinks: Sinks = Sinks::default();
     let mut events = match events {
@@ -1654,6 +1746,12 @@ pub async fn run_links_full(
                 }
                 continue;
             }
+            _ = admit_tick.tick() => {
+                if let Some(g) = &gate {
+                    g.step(|now_ms| AdmitEvent::Tick { now_ms });
+                }
+                continue;
+            }
             () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
         };
         let Some(ev) = ev else { return Ok(()) };
@@ -1664,6 +1762,15 @@ pub async fn run_links_full(
                 initiator,
                 peer_destination,
             } => {
+                if let Some(g) = &gate {
+                    // Past the raw-link cap the oldest raw link is closed,
+                    // which may be this one.
+                    if g.step(|now_ms| AdmitEvent::RawUp { link, now_ms })
+                        .contains(&link)
+                    {
+                        continue;
+                    }
+                }
                 let (tx, rx) = mpsc::channel(cfg.link_queue.max(1));
                 tasks.insert(link, tx);
                 let t = LinkTask {
@@ -1680,6 +1787,11 @@ pub async fn run_links_full(
                     notes: notes.clone(),
                     dialled: if initiator { peer_destination } else { None },
                     sinks: sinks.clone(),
+                    gate: gate.clone(),
+                    adm_keyed: false,
+                    adm_attributed: false,
+                    adm_started: false,
+                    adm_done: false,
                 };
                 set.spawn(t.run(initiator, peer_destination, rx));
             }
@@ -1741,6 +1853,8 @@ async fn wait_shutdown(rx: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
+// The bools are independent progress marks of one task.
+#[allow(clippy::struct_excessive_bools)]
 struct LinkTask {
     session: LinkSession,
     layer: Arc<dyn LinkLayer>,
@@ -1755,6 +1869,11 @@ struct LinkTask {
     notes: Option<mpsc::Sender<LinkNote>>,
     dialled: Option<[u8; 16]>,
     sinks: Sinks,
+    gate: Option<Arc<AdmissionGate>>,
+    adm_keyed: bool,
+    adm_attributed: bool,
+    adm_started: bool,
+    adm_done: bool,
 }
 
 impl LinkTask {
@@ -1807,6 +1926,10 @@ impl LinkTask {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.link);
         self.stats.link_closed(self.link);
+        if let Some(g) = &self.gate {
+            let link = self.link;
+            g.step(|_| AdmitEvent::Closed { link });
+        }
         if self.frames_in.is_none() {
             if let (Some(destination), Some(tx)) = (self.dialled, &self.notes) {
                 let _ = tx.try_send(LinkNote::RawClosed { destination });
@@ -1871,6 +1994,18 @@ impl LinkTask {
         queue.push_back(first);
         while let Some(ev) = queue.pop_front() {
             let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let (Owned::Message(b), Some(g)) = (&ev, &self.gate) {
+                if !self.adm_started && self.session.is_first_handshake_part(b) {
+                    self.adm_started = true;
+                    let link = self.link;
+                    if g.step(|now_ms| AdmitEvent::HandshakeStart { link, now_ms })
+                        .contains(&link)
+                    {
+                        self.done = true;
+                        return;
+                    }
+                }
+            }
             let actions = match &ev {
                 Owned::Up {
                     initiator,
@@ -1886,11 +2021,33 @@ impl LinkTask {
                 Owned::Tick => self.session.on(SessionEvent::Tick { now_ms }),
                 Owned::Closed => self.session.on(SessionEvent::Closed),
             };
+            if self.adm_started && !self.adm_done && self.session.handshake_settled() {
+                self.adm_done = true;
+                if let Some(g) = &self.gate {
+                    let link = self.link;
+                    g.step(|_| AdmitEvent::HandshakeDone { link });
+                }
+            }
             for a in actions {
                 match a {
                     SessionAction::SendRaw(b) => {
                         if self.layer.send(self.link, b).await.is_err() {
                             self.done = true;
+                        }
+                    }
+                    SessionAction::Verified { key, standing } => {
+                        if let Some(g) = &self.gate {
+                            let link = self.link;
+                            if g.step(|now_ms| AdmitEvent::Verified {
+                                link,
+                                key,
+                                standing,
+                                now_ms,
+                            })
+                            .contains(&link)
+                            {
+                                self.done = true;
+                            }
                         }
                     }
                     SessionAction::Close { token } => {
@@ -1903,7 +2060,10 @@ impl LinkTask {
                         let answer = self.ask(q).await;
                         queue.push_back(Owned::Store(answer));
                     }
-                    SessionAction::Ready { peer } => self.ready(peer, out_rx).await,
+                    SessionAction::Ready { peer } => {
+                        self.admit_ready(peer.is_some());
+                        self.ready(peer, out_rx).await;
+                    }
                     SessionAction::Deliver { peer, frame } => {
                         if let Some(tx) = &self.frames_in {
                             if tx.try_send(Inbound { peer, frame }).is_err() {
@@ -1920,6 +2080,29 @@ impl LinkTask {
             if self.done {
                 return;
             }
+        }
+    }
+
+    /// Tell the admission core the link is keyed, or that a keyed
+    /// unattributed link was attributed.
+    fn admit_ready(&mut self, attributed: bool) {
+        let Some(g) = &self.gate else { return };
+        let link = self.link;
+        if !self.adm_keyed {
+            self.adm_keyed = true;
+            self.adm_attributed = attributed;
+            if g.step(|now_ms| AdmitEvent::Keyed {
+                link,
+                attributed,
+                now_ms,
+            })
+            .contains(&link)
+            {
+                self.done = true;
+            }
+        } else if attributed && !self.adm_attributed {
+            self.adm_attributed = true;
+            g.step(|_| AdmitEvent::Promoted { link });
         }
     }
 

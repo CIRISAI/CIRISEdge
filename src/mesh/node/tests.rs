@@ -166,6 +166,7 @@ fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshCon
         driver: driver_cfg(5, fast()),
         session: SessionConfig::default(),
         request_door: RequestDoorConfig::default(),
+        admit: AdmitConfig::default(),
         signer: Arc::new(FakeSigner(key_record.clone())),
         verifier: Arc::new(FakeVerifier),
         own_key_record: Arc::from(key_record),
