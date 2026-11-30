@@ -763,6 +763,24 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// May `peer` be sent each of these statements? One answer per id, in
+    /// the same order, one store read for the page. Asked every time.
+    async fn may_receive_many(
+        &self,
+        peer: &PeerRef,
+        ids: &[StatementId],
+    ) -> Result<Vec<MayReceive>, PortError> {
+        // The default asks one at a time, in order, so a store with no batch
+        // read behaves as it always did. A store that can answer a page in one
+        // read overrides this. One answer per id, in the same order; a wait
+        // stays a wait.
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.may_receive(peer, id).await?);
+        }
+        Ok(out)
+    }
+
     /// Whether `peer` may be sent the statement `id`. Asked every time.
     ///
     /// Waits on: persist `ask::audience::may_receive` (answers yes or a wait; no `No` at this pin). The default answers `Unavailable` (a wait), never a

@@ -36,7 +36,9 @@ use tokio::sync::{mpsc, watch};
 
 use super::frame::Frame;
 use super::replicate::{Action, Event, PeerSession, ReplicateConfig};
-use crate::store_port::{PeerRef, PortError, PutOutcome, StorePort};
+use crate::store_port::{
+    MayReceive, PeerRef, PortError, PutOutcome, StatementId, StorePort, WaitKind,
+};
 
 /// Count: the store was unavailable and the call was repeated.
 pub const TOKEN_STORE_UNAVAILABLE: &str = "mesh_driver_store_unavailable";
@@ -441,6 +443,24 @@ impl Driver {
                     return Ok(Vec::new());
                 }
                 self.read_feed(class, cursor, limit).await.map(|e| vec![e])
+            }
+            Action::AskMayReceiveMany { items } => {
+                // ONE store call for the whole page.
+                let ids: Vec<StatementId> = items.iter().map(|(i, _)| *i).collect();
+                let got = self.ctx.retry(|| s.may_receive_many(&peer, &ids)).await?;
+                // One answer per id. A store that answers short is read as
+                // "cannot say yet" for the rest: a wait, never a No.
+                let mut got = got.into_iter();
+                let answers = items
+                    .into_iter()
+                    .map(|(i, r)| {
+                        let ans = got.next().unwrap_or_else(|| {
+                            MayReceive::Waiting(WaitKind::Other(Arc::from("batch_answer_short")))
+                        });
+                        (i, r, ans)
+                    })
+                    .collect();
+                Ok(vec![Event::MayReceiveMany { answers }])
             }
             Action::AskMayReceive {
                 statement_id,
