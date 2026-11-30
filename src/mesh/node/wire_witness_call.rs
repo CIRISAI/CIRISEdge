@@ -55,6 +55,7 @@ use crate::call::types::{
     CallId, CodecClass, KeyName as CallKeyName, Layer, LayerPolicy, ReceivedFrame, StreamId,
 };
 use crate::mesh::frame::Frame;
+use crate::mesh::handshake::StaticDecap as _;
 use crate::mesh::node::{Mesh, MeshHandle};
 use crate::mesh::wire::call::{
     token as call_token, CallWireConfig, CallWireError, JoinOutcome, JoinSpec, MemberVerdict,

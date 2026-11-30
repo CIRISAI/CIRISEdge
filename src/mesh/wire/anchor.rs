@@ -1331,7 +1331,7 @@ mod tests {
         let layer = Names(w.a.clone());
         let e = w
             .hook
-            .dial_contact_code(&layer, &w.store, &code(), T0, WALL)
+            .dial_contact_code(&layer, &w.store, &code(), T0, AT_MS)
             .await
             .unwrap_err();
         assert_eq!(e, DialError::Link(LinkError::IdentityMismatch));
