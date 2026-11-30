@@ -190,6 +190,9 @@ pub const TOKEN_ACCORD_BUDGET_STATEMENTS: &str = "mesh_accord_budget_statements"
 /// Count: an accord frame from an unattributed link dropped because the
 /// node-wide budget for buffered accord bytes was spent.
 pub const TOKEN_ACCORD_BUDGET_BYTES: &str = "mesh_accord_budget_bytes";
+/// Count: a held-check answer arrived for an intake the session no longer holds
+/// (its window was cleared first).
+pub const TOKEN_ACCORD_INTAKE_ORPHAN: &str = "mesh_accord_intake_orphan";
 /// Count: an accord `Object` frame arrived in the first-frames window and was
 /// handed to the store's `apply_object`.
 pub const TOKEN_ACCORD_OBJECT_RECEIVED: &str = "mesh_accord_object_received";
@@ -2022,6 +2025,7 @@ impl PeerSession {
         a: &mut Vec<Action>,
     ) {
         let Some((pos, idx)) = self.intake_pos(token) else {
+            count(a, TOKEN_ACCORD_INTAKE_ORPHAN);
             return;
         };
         if self.accord_intakes[pos].held[idx].is_some() {
@@ -2040,6 +2044,7 @@ impl PeerSession {
 
     fn on_accord_has(&mut self, token: u64, has: bool, a: &mut Vec<Action>) {
         let Some((pos, idx)) = self.intake_pos(token) else {
+            count(a, TOKEN_ACCORD_INTAKE_ORPHAN);
             return;
         };
         if self.accord_intakes[pos].held[idx].is_some() {
