@@ -95,7 +95,7 @@ pub const RECIPIENT_LEN: usize = 32;
 /// Longest sealed envelope, in bytes.
 pub const MAX_SEALED_LEN: usize = 16 * 1024;
 /// Longest lifetime a sealed envelope may claim, in seconds.
-pub const MAX_SEALED_TTL_S: u32 = 3600;
+pub const MAX_SEALED_TTL_S: u32 = 7200;
 /// Most hops a sealed envelope may have taken.
 pub const MAX_SEALED_HOPS: u8 = 2;
 /// Most recipient ids in one `SealedRecipients` frame.
