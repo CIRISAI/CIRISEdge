@@ -26,6 +26,9 @@ serde       = { version = "1", features = ["derive"] }
 serde_json  = "1"
 chrono      = { version = "0.4", features = ["serde"] }
 sha2        = "0.10"
+# The per-hop media seal key (CIRIS-E1-HOP-SEAL-V1) is one HKDF-SHA256 expand;
+# 0.12 is the version ciris-crypto already pins.
+hkdf        = { version = "0.12", default-features = false }
 # Bytes as base64 in the MLS lift's serde forms (src/rooms/mls/group.rs) and in the runtime's key-id decode.
 base64      = "0.22"
 hex         = "0.4"
