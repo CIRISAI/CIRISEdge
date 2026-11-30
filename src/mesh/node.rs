@@ -1000,6 +1000,7 @@ impl Mesh {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one event loop with its arms
 async fn dial_loop(
     sh: Arc<Shared>,
     mut dialer: Dialer,
@@ -1358,6 +1359,8 @@ fn link_facts(sh: &Shared, link: LinkHandle, destination: Option<[u8; 16]>) -> L
 /// What the direct-link wire tells the runtime: a path change goes to the dial
 /// policy (not a close, no backoff); a re-profile is counted here (the
 /// replication session and the media port read the part size live).
+// The pump hands each notice over; the match takes it apart by value.
+#[allow(clippy::needless_pass_by_value)]
 fn direct_notice(sh: &Arc<Shared>, n: DirectNotice) {
     match n {
         DirectNotice::PathIs { link, path } => {

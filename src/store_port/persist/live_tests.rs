@@ -1155,6 +1155,7 @@ async fn node_one_node_starts_on_the_persist_adapter() {
 /// Two such nodes, each dialling the other. Prints the trace: each node's
 /// counters, what each store holds, and the first refusal or wait token.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one witness, read top to bottom
 async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() {
     let net = MemNet::new(2);
     let (a, b) = (real_node(0xc1).await, real_node(0xc2).await);
