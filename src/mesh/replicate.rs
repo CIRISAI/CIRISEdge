@@ -602,6 +602,12 @@ impl PeerSession {
         self.readv_interval = self.cfg.readvertise_ms;
         self.readv_due = self.now.saturating_add(self.readv_interval);
         self.set_more_all();
+        // Pages advertised on an earlier link and not yet repeated may have
+        // died with it (a `Have` has no acknowledgement). Advertise them again
+        // on this link, whether or not `LinkDown` was fed for the old one.
+        if let Some((_, before)) = self.unrefreshed {
+            self.rewind(before, a);
+        }
         self.feed_inflight = false;
         self.reading = None;
         self.page = None;
@@ -665,6 +671,16 @@ impl PeerSession {
             && self.now.saturating_sub(self.drop_rewind_at) >= self.cfg.readvertise_ms
         {
             self.rewind_due = true;
+        }
+        // A fresh page is repeated once soon (`readvertise_ms` after it went
+        // out), whatever the pass interval has grown to: its first copy may
+        // have gone into a link that was closed a moment later.
+        if self.page.is_none() && !self.feed_inflight {
+            if let Some((at, before)) = self.unrefreshed {
+                if self.now.saturating_sub(at) >= self.cfg.readvertise_ms {
+                    self.rewind(before, a);
+                }
+            }
         }
         // Re-advertise every advertised page again and again, at a doubling
         // interval capped at `readvertise_max_ms`, for as long as the session
@@ -3004,5 +3020,114 @@ mod tests {
         assert!(acts.contains(&Action::Count {
             token: TOKEN_FEED_CLASS_UNAVAILABLE
         }));
+    }
+
+    /// Play a store with the given feed items against the session: answer
+    /// every read and every ask (all `Yes`), and return every action seen.
+    fn play(s: &mut PeerSession, items: &[FeedItem], first: Vec<Action>) -> Vec<Action> {
+        let mut seen = Vec::new();
+        let mut queue: VecDeque<Action> = first.into();
+        while let Some(act) = queue.pop_front() {
+            match &act {
+                Action::ReadFeed {
+                    class,
+                    cursor,
+                    limit,
+                } => {
+                    let mut it = items
+                        .iter()
+                        .filter(|i| class.is_none_or(|c| i.class == c))
+                        .filter(|i| cursor.is_none_or(|c| i.cursor > c))
+                        .copied();
+                    let page: Vec<FeedItem> = it.by_ref().take(*limit).collect();
+                    let more = it.next().is_some();
+                    queue.extend(s.on(Event::FeedPage { items: page, more }));
+                }
+                Action::AskMayReceive {
+                    statement_id,
+                    row_id,
+                } => queue.extend(s.on(Event::MayReceive {
+                    statement_id: *statement_id,
+                    row_id: *row_id,
+                    answer: MayReceive::Yes,
+                })),
+                _ => {}
+            }
+            seen.push(act);
+        }
+        seen
+    }
+
+    fn first_have_ids(acts: &[Action]) -> Vec<u8> {
+        classed(acts)
+            .into_iter()
+            .find_map(|(_, f)| match f {
+                Frame::Have { entries } => Some(entries.iter().map(|e| e.id.0[0]).collect()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Catches a cursor that stays past a page whose `Have` died with its
+    /// link: a Have is sent, the link goes down before any answer, a new link
+    /// comes up, and its first Have names those rows.
+    /// Property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_have_lost_with_its_link_is_sent_again_on_the_next_link() {
+        let items = vec![item(1, 2), item(2, 2)];
+        let mut s = PeerSession::new(peer_a(), fast());
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        let acts = play(&mut s, &items, first);
+        assert_eq!(first_have_ids(&acts), vec![1, 2]);
+        // No Want, no Has: the link dies, a new one comes up.
+        s.on(Event::LinkDown);
+        let up = s.on(Event::LinkUp { now_ms: 100 });
+        let acts = play(&mut s, &items, up);
+        assert_eq!(first_have_ids(&acts), vec![1, 2], "{acts:?}");
+    }
+
+    /// Catches a session that is moved to a new link without being told the
+    /// old one went down (a duplicate-link tie-break closed it): the new
+    /// link's `LinkUp` alone re-advertises the pages not yet repeated.
+    /// Property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_new_link_re_advertises_even_when_no_link_down_was_fed() {
+        let items = vec![item(1, 2), item(2, 2)];
+        let mut s = PeerSession::new(peer_a(), fast());
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        play(&mut s, &items, first);
+        let up = s.on(Event::LinkUp { now_ms: 50 });
+        let acts = play(&mut s, &items, up);
+        assert_eq!(first_have_ids(&acts), vec![1, 2], "{acts:?}");
+    }
+
+    /// Catches a fresh page that waits for the long pass interval: with no
+    /// link event at all, it is repeated `readvertise_ms` after it went out,
+    /// even when the pass interval has grown to its cap.
+    /// Property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_fresh_page_is_repeated_soon_even_when_the_pass_interval_has_grown() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        play(&mut s, &[item(1, 2)], first);
+        // Let the passes run until the interval is at its cap (8 s here).
+        let mut now = 0;
+        for _ in 0..12 {
+            now += 8_000;
+            let acts = s.on(Event::Tick { now_ms: now });
+            play(&mut s, &[item(1, 2)], acts);
+        }
+        // A new row is admitted and advertised.
+        let items = vec![item(1, 2), item(2, 2)];
+        let acts = s.on(Event::StoreChanged);
+        let acts = play(&mut s, &items, acts);
+        assert!(first_have_ids(&acts).contains(&2));
+        // Nothing else happens, no link event. After readvertise_ms (2 s) the
+        // fresh page is repeated, far sooner than the 8 s pass interval.
+        let acts = s.on(Event::Tick {
+            now_ms: now + 2_000,
+        });
+        let acts = play(&mut s, &items, acts);
+        assert!(first_have_ids(&acts).contains(&2), "{acts:?}");
     }
 }
