@@ -41,7 +41,15 @@ open questions, and the build split.
    attribution, raw-closed, direct events, network change) to pure cores it owns. Build that hub once
    (Group 1 H-T9) and let Groups 2 (T6) and 3 (T5) add their arms to it.
 
-Suggested order across groups: Group 1 H-T1/H-T4/H-T6/H-T7/H-T11, Group 2 T1/T4, Group 3 T1/T2/T4
+9. **The formal models govern.** Section M (at the end) maps every rule to the TLA+ spec and property
+   that covers it, or marks it NO MODEL with the property and wrong variant a new spec must check;
+   lists the twelve places a spec overrides the design or the old code (three already applied: H9, H13,
+   new H19; three are changes to Group 2: chat on the Contact lane, the referral asks the audience,
+   oversize rows are not advertised on a shaped link); and puts the spec tasks M-0..M-6 before the
+   build tasks they gate. M-0 (TLC-check Dialer, LinkBringUp, RequestDoor, RowCarrier, Replication,
+   written but unchecked) comes first.
+
+Suggested order across groups (superseded by M.5 where they differ): Group 1 H-T1/H-T4/H-T6/H-T7/H-T11, Group 2 T1/T4, Group 3 T1/T2/T4
 start at once; then the `rns.rs` tasks in sequence (H-T2, H-T3, H-T5, Group 3 T3, never two at once on
 one file); then the hub (H-T9), Group 3 T5, Group 2 T6; witnesses last.
 
@@ -481,10 +489,15 @@ H8. **Node-wide admission for bring-up.**
   waits at most 30 s for its reply (plan 3.1), so 120 s leaves room for one request and its reply.
   `mesh_admit_unattributed_ttl`.
 
-H9. **Bounded decapsulation.**
+H9. **Bounded decapsulation** (revised to `RequestDoor.tla`'s ruled order; see section M).
 - Handshake decapsulations run under a node-wide permit pool of max(1, min(4, cores / 2)).
-- Per 10 s window: responder handshakes admitted node-wide, 256 with no stored route for the claimed
-  key and 2048 with one; per claimed key, 16 and 64.
+- **Before the handshake verifies**, only identity-free limits apply: one handshake per link, and a
+  node-wide window of 256 responder handshakes per 10 s.
+- **After the confirmation verifies**, the proven key is charged: 16 handshakes per 10 s for a key
+  with no stored route, 64 for one with a route.
+- A claimed but unproven key id selects the route to encapsulate to and nothing else. It is never
+  charged and never picks a larger pool. Charging it would let a forger spend an honest key's quota
+  (the `code` variant `RequestDoor.tla` rules wrong).
 - A handshake refused by the window, or not given a permit within its handshake deadline, closes its
   link (`mesh_admit_handshake_refused`). The dialler's backoff (H6) takes over.
 
@@ -505,9 +518,13 @@ and no path, request a path and wait at most 3 s for it (at most once per 20 s p
 tracked). Then dial with 5 s, because only a one-hop neighbour can answer. With no identity known, the
 dial is `Unreachable` at once.
 
-H13. **Reassembly is bounded.** Each link holds at most one partial message, of at most `MAX_MESSAGE`
-(2 MiB). A new message's first fragment discards a partial one (`link_reassembly_torn`). Partial bytes
-node-wide are at most 32 MiB, and the oldest partial is evicted. A `const` assert holds `MAX_MESSAGE`
+H13. **Reassembly is bounded** (revised to `EnvelopeCost.tla`'s keyed reassembly; see section M).
+- Reassembly is keyed by `(msg_id, index)`, never by arrival order.
+- Each link holds at most 2 partial messages, each at most `MAX_MESSAGE` (2 MiB). A third `msg_id`
+  evicts that link's oldest partial (`link_reassembly_torn`).
+- Partial bytes node-wide are at most 32 MiB, and the oldest partial node-wide is evicted.
+- The send gate allows one message in flight per link, so 2 leaves room for one torn message and its
+  successor, and a genuine message is never dropped (`GenuineNotDropped`). A `const` assert holds `MAX_MESSAGE`
 at or above `MAX_STATEMENT_LEN` plus the `Row` frame header.
 
 H14. **No guard across an await.**
@@ -532,6 +549,15 @@ carries. `explicit_destination` is deleted.
 
 H18. **A send failure closes.** When `LinkTask` stops because a send failed, it closes the link through
 the layer, so the dialler sees `LinkClosed` and both tables let go.
+
+H19. **Duplicates resolve to one link at both ends** (from `Dialer.tla`'s `spec` variant, missed in
+the first draft).
+- Two attributed links to one peer whose dialler differs: keep the one whose dialler has the lower
+  destination hash (as now).
+- Two links with the same dialler: keep the one with the lower `LinkId`. That is the id both ends
+  derive from `CLNK` (`peer.rs` `link_id`), so both ends make the same choice. The code's "first
+  attributed stays" is dropped: the two ends can disagree on it.
+- `DialEvent::LinkAttributed` therefore carries the derived `LinkId`.
 
 ## (c) The new design
 
@@ -1870,3 +1896,193 @@ Mesh witnesses (`tests/mesh_direct.rs`): T is a bare leviculum node with transpo
 | T10 | Shaper one-hop rule (D17) consuming `PathIs` | Group 2's shaper | T5 and Group 2 |
 
 T1, T4 and T2 start at once. T3 and T6 follow T1. T5 joins them. T7 can run beside T5. T8 is last. T9 and T10 belong to the other groups and only consume `PathIs`, `Retire` and `StalledDirect`.
+
+---
+
+# M. Grounding in the formal models
+
+The specs are in `/home/emoore/CIRISEdge-callmodel/docs/design/call_congestion/rules_453/`. I read the
+listing and every spec's header comment and property definitions, plus `rows_453.py` (the run
+matrix). I did not run TLC. This section is read-only like the rest.
+
+## M.0 Check status today
+
+- **Checked, `DirectStanding.tla` (rows `SD-*`).** A run's `rules.md` sits in this session's scratchpad
+  at `s3/out`:
+  - `SD-shipped4531` fails `RetryOffBeforeRetire` and `NoReproposeWithheld`.
+  - `SD-spec` passes both.
+  - `ReachRetired` is violated in both, as a Reach check should be.
+- **Not checked yet: `Dialer`, `LinkBringUp`, `RequestDoor`, `RowCarrier`, `Replication`.** The commit
+  that wrote them (`0da5d9e0`, CIRISEdge-callmodel) says "None of these is TLC-checked yet".
+  - A Dialer run was in progress at `r47e/out` when I looked. Its first logs show `DL-code` violating
+    `NoDialWithRawLink` and `NoMutualDuplicateClose`.
+  - That is the expected verdict for the `code` variant, and it independently confirms the raw-link
+    double dial in F4.
+- **Rule for every gate below:** a spec gates a build task only once its `spec` variant passes and
+  its wrong variant fails under TLC. Until then the gate is "spec written", not "spec checked".
+
+## M.1 Where a spec and the design or old code disagree (the spec wins)
+
+Each item has been applied to the rules above, or is stated here as a change to make in the named
+group.
+
+1. **Same-dialler duplicates (`Dialer.tla`, `linkid`/`spec` variants, `BothEndsKeepTheSameLink`).**
+   The code keeps the first-attributed link, and the two ends can disagree. My first draft missed
+   this. It is now **H19**: keep the lower `LinkId`.
+2. **A raw link is state, not a time window (`Dialer.tla` `rawguard`, `NoDialWithRawLink`).** This
+   agrees with H6 and confirms it. The code's 1 s grace is the wrong variant.
+3. **An announce never clears a pending delay (`Dialer.tla` `BackoffNotBypassed`; `bypass` is wrong).**
+   H3's `NetworkChanged` clears backoffs, and the spec does not cover that event.
+   - Hearing an announce must not clear backoff.
+   - `NetworkChanged` is a separate, local event, coalesced to at most one per
+     `announce_min_gap_ms`.
+   - It needs a model extension (M.2, H3) before H-T6 ships it.
+4. **A per-key budget is charged only on a verified key (`RequestDoor.tla` ruled `spec`,
+   `HonestNotStarvedByForgery`; the `code` variant charges before the signature).** My first H9
+   charged handshakes per claimed key before proof. **H9 is revised**: before verification, only
+   per-link and node-wide limits apply.
+5. **Reassembly is keyed by (id, part) (`EnvelopeCost.tla` `GenuineNotDropped`; `Shipped4531` keyed by
+   part only).** My first H13, "a new message discards the partial", relies on one message in flight.
+   **H13 is revised**: keyed by message id, 2 partials per link.
+6. **Chat is never queued behind bulk (`BulkPacers.tla` `chatfirst`, `ChatWithin`).** Group 2 c.7 gives
+   rows the store's class, with `Chat` "only for e.1". On a shaped link the Sync lane is the bulk
+   queue. **Change in Group 2:** `RowClass::Chat` rides the Contact lane, under S13's 3:1 bound.
+7. **A row reaches a peer only after the audience is asked, at serve time (`Replication.tla`
+   `NoRowSentOutsideItsAudience`; `derive` is wrong).** Group 2's `CSHR` referral carries key records
+   and route rows to a refused dialler without asking the store. **Change in Group 2 (S19):** each
+   statement in a referral is included only on `may_receive(peer, id) == Yes`. `No` and `Waiting` omit
+   it, and the referral entry is dropped if its route row is omitted. Plan rule 4.
+8. **Every advertised row arrives or is refused (`Replication.tla`
+   `EveryAdvertisedRowEventuallyArrivesOrIsRefused`; a Miss is never given up in `spec`).** Group 2
+   answers a statement over 64 KiB on a shaped link with `Miss`, so the peer re-wants it forever.
+   **Change in Group 2 (S14):** a statement that a link cannot carry is not advertised on that link. It
+   goes in a `Have` only on a link that can carry it (the bulk link, if e.1/e.2 rule one in).
+9. **Every path is charged once at its wire size (`Pacer.tla` `StepSpec`, `EnvelopeCost.tla`
+   `ChargedIsWire`).** The shipped shaper path was charged 0 (the `Pacer.tla` header, TRANSPORT_INVENTORY
+   finding 2).
+   - **Group 2 T11 is required whenever the egress budget is wired.** Cells are charged at
+     `cell + 26` bytes of seal, plus the packet overhead from the one wire-cost function.
+   - Cells are never held. They are the `ctl` class in `PacerBucket.tla` terms, as `FirstNeverHeld`
+     requires, because holding them would publish load.
+10. **Old code against `DirectStanding.tla`.** v45.3.1 swapped the retry flag after the retire and
+    fails. The spec swaps it before. Group 3 D6 removes leviculum's background retry, so the ordering
+    has nothing left to act on. The spec's ordering stays the rule if that retry is ever turned back on.
+11. **Old code against `PunchTrust.tla`.**
+    - `asbuilt` (no reconcile, no per-link escalation, retry forever) is the wrong code. `fixed` is the
+      base.
+    - The proposed `FailNotify` fix (level-triggered: re-check after a failed session) is what Group 3
+      D5's "ask the predicate again before every retry" implements.
+    - `TierNotify` matters only in 47.1, when the anonymous tier exists.
+    - `DirectNotify` ("a link going direct is a standing event") is not in Group 3. Adopt it: on
+      `DirectUp`, re-ask standing for that peer.
+12. **Fair eviction against oldest-first (not a spec).** `rate_limit.rs`'s rule D2 is "charge the
+    largest source, never the newest arrival and never the oldest entry". H8 closes the oldest raw link
+    and the oldest unattributed link. A raw link has no source identity to charge, so oldest-first,
+    bounded by the 15 s handshake deadline, is the only identity-free choice. This is a design choice
+    with no spec behind it. `LinkAdmission.tla` (M.2) must check it against a flood.
+
+## M.2 Group 1, rule by rule
+
+"Gate: spec first" marks rules that touch attribution, keying, who may receive a row, or a wait
+against a refusal. "Periphery" marks rules that may be built first and modelled alongside.
+
+| Rule | Covered by | Gate |
+|---|---|---|
+| H1 always announce | **NO MODEL.** `Dialer.tla` has only `ReachAnnounce`. New property `AnnounceNotSuppressed` (in Dialer): every started node announces within `announce_every` and after each attributed link, gap-coalesced. Wrong variant `seatgated`: no announce while owned or pinned. | Periphery |
+| H2 live Hello | **NO MODEL.** `LinkBringUp.tla` fixes R's Hello routes as a set. Extend it with a route supersession at R: `HelloIsCurrent` (the route D resolves from R's Hello is R's current one), with `EveryHonestFirstContactAttributes` still holding across a rotation. Wrong variant `boothello`: R hands its boot-time set, D keys to a retired transit key, and the honest first contact never attributes. | **Spec first** (attribution) |
+| H3 no stamped location, `NetworkChanged` | `Dialer.tla` `BackoffNotBypassed` covers announces (M.1 item 3). **NO MODEL** for the new event: `NetworkChangeRedialsOncePerGap`. Wrong variant `everychange`: each change clears every backoff, which redials in a storm on a flapping interface. | Periphery |
+| H4 both ends reap | **NO MODEL.** New `LinkReap.tla`: two ends, keepalives that hold the link, stamps on data, reaper passes at each end, a lost close event. Properties: `BothEndsRelease` (an idle link is closed at both ends within `idle + 2 * cadence`, whoever dialled); `NoReapMidMessage`; `NoGhostRecord` (a record whose node link is gone is removed within the 2 s grace). Wrong variants: `initiatoronly` (#819 before #853) and `oneobservation`. | Periphery |
+| H5 the pump never waits | The class is `Receive.tla` `LoopNeverBlocks` (the A/V receive path: `Shipped4531` reads the store inside the loop). **NO MODEL** for the mesh pump: `EventPump.tla`, properties `PumpNeverBlocks` and `NoControlEventLostWhileOneLinkStalls`. Wrong variant `awaitclosed`: `run_links` awaits a per-link send (`peer.rs:1376`). | Periphery |
+| H6 a raw link counts | `Dialer.tla` `NoDialWithRawLink` (`rawguard`/`spec`; `code` fails, per the `r47e` partial run). Extension **NO MODEL**: `RawFailureBacksOff` (a raw link closed before attribution increments failures). Wrong variant: the spec as written, which leaves failures alone on a raw close. | **Spec first** (dial versus attribution) |
+| H7 only a stable link forgives | **NO MODEL, and it extends the spec.** `Dialer.tla`'s `spec` variant resets failures at `LinkAttributed` (`Dialer.tla` line 54), with no property on it. New property `FlappingPeerBacksOff`: a peer whose links close within `stable_ms` of attribution is redialled at non-decreasing delays up to the maximum. Wrong variant: the current `spec` (reset at attribution). | **Spec first** |
+| H8 admission caps | **NO MODEL.** New `LinkAdmission.tla`: raw and unattributed tables with a flood of k links. Properties `HonestFirstContactCompletesUnderFlood` (a stranger whose handshake finishes within its deadline is admitted) and `TablesBounded`. Wrong variants `refusenewest` (lockout by the flood) and `unbounded`. Settles M.1 item 12. | **Spec first** (keying) |
+| H9 bounded decapsulation | `RequestDoor.tla`'s ordering rule (M.1 item 4) by analogy, not instance. **NO MODEL** for the handshake: `HandshakeDoor.tla`, the RequestDoor shape over a handshake. Properties `HonestNotStarvedByClaim` and `DecapsBoundedPerWindow`. Wrong variant `claimcharge`: the first draft of H9. | **Spec first** (keying) |
+| H10 replication starts at `Attributed` | Safety: `LinkBringUp.tla` `NoFrameDeliveredBeforeAttributed`, `NoRowFrameLostAtFirstContact`. **NO MODEL** for the local half: extend LinkBringUp's "layer above at D" with `NoRowRefusedLocally`. Wrong variant `startatready`: replication starts on the first `Ready`, before the promotion. | **Spec first** (attribution) |
+| H11 stall guard | **NO MODEL.** New `LinkStall.tla`, porting `link_stall.rs`'s `stall_step`. Properties `NoStallOnLandingLink` (a link landing at least one fragment per send, or with peer evidence within 2 s, is never declared dead); `DeadLinkDetectedWithin` (30 s plus one send); `DirectRetiredBeforeClose`. Wrong variants `perfragment` (today's `rns.rs` plus `peer.rs`: one 3 s fragment timeout ends the session) and `nopeeralive`. `SendClock.tla` (ages from the send) is the model for the 30 s clock. | Periphery |
+| H12 dial patience | **NO MODEL.** `LinkPath.tla`'s no-path timeout is the A/V analogue. Property `NoPathDialFailsFast`. Wrong variant `flat`: 10 s everywhere. Low value; a test is enough. | Periphery |
+| H13 bounded reassembly | `EnvelopeCost.tla` `GenuineNotDropped`, `RowCarrier.tla` `BytesUnchanged`. Extension **NO MODEL**: `ReassemblyBounded` (node-wide at most the budget). Wrong variant `perlinkfull`: 32 MiB per link, today's `rns.rs:266`. | Periphery |
+| H14 source gates | Not a protocol property: enforced by the source gate and the lint. | Periphery |
+| H15 suspend closes first | **NO MODEL.** `NoLinkOutlivesSuspendAtPeer` (in `LinkReap.tla`). Wrong variant `stoponly`. | Periphery |
+| H16 layer limits | Configuration; tests only. | Periphery |
+| H17 one destination | `LinkBringUp.tla` `NoLinkKeyedToAnotherNodesRoute`, `AttributionMatchesTheKeyHolder` (the route used is the dialled destination's). Extend it: `ReachableAtAnnounced`. Wrong variant `explicit`: own destination is not the announced hash, and `EveryHonestFirstContactAttributes` fails. | **Spec first** (attribution); the deletion itself is safe meanwhile |
+| H18 a send failure closes | **NO MODEL.** `NoOrphanLink` (in `LinkReap.tla`). Wrong variant `taskends`: `peer.rs:1440`. | Periphery |
+| H19 same-dialler tie-break | `Dialer.tla` `BothEndsKeepTheSameLink`, `NoMutualDuplicateClose` (`linkid`/`spec`). | **Spec first** (attributed links) |
+
+## M.3 Group 2, rule by rule
+
+No shaping spec exists. I checked the listing (no `Shaper`, `Shaping`, `Cell` or `Cover` module) and
+the run matrix. `Route.tla` reads "shaped" only as an input flag for onion accept, so 47.1 will need
+`is_shaped(link)` from Group 2.
+
+| Rule | Covered by | Gate |
+|---|---|---|
+| S1 one plane per link | **NO MODEL**; a test only. | Periphery |
+| S2 one hop | **NO MODEL.** `ShapedImpliesOneHop`, in Group 3's `DirectLinks.tla` (M.4). Wrong variant `keepondown`: a shaped link survives `DirectDown`. | Periphery |
+| S3 both directions or neither; S11, S12 negotiation | **NO MODEL.** Extend `LinkBringUp.tla` with the `CSHO` step after attribution. Properties `BothDirectionsOrNeither`, `NoBareFrameAfterSwitch`, `NoRowBeforeShapingResolves`, and `NoFrameDeliveredBeforeAttributed` kept. Wrong variants `transition` (46's 10 s bare-frame window) and `unansweredunshaped`. | **Spec first** (it changes bring-up and attribution order) |
+| S4, S5 constant cell, Poisson schedule | **NO MODEL.** New `Shaper.tla`. Property `ScheduleIndependentOfPayload`: the (time, length) trace is a function of the seed and the clock alone. TLC checks determinism; the distribution stays with the KS tests (Group 2 tests 5, 6, 29, 30). Wrong variant `sendonenqueue`: a queued body moves the timer. | Periphery |
+| S6 real-cell budget | **NO MODEL.** `RealWithinBudget`, at most ceil(ρλW) real cells per window (in `Shaper.tla`). Wrong variant `nobudget`. `EgressBudget.tla` `WithinRate` is the analogue. | Periphery |
+| S7, S8 classes, seat | **NO MODEL.** The seat proof reads the store; a `Waiting` seat answer runs at the lower class. `SeatOnlyWhenProved`. Wrong variant `seatbyoffer`. | Periphery (no refusal follows a wait) |
+| S9 bound | **NO MODEL.** New `ShapingBook.tla`: `BoundHeld` (at most 8 non-seat links). Wrong variant `divide`: cap ÷ N, the dropped `DivideNoFloor`. | Periphery |
+| S10 offered, never refused | **NO MODEL.** `AskedNeverRefused` (in `ShapingBook.tla`). Wrong variant `refuseasked`. | Periphery |
+| S13 two lanes | `Classes.tla` covers "a family edge cannot place is FIRST" (`OrdersAgree`, `Pairs`). The classifier moves to the store's `send_class`, but the property stands. `BulkPacers.tla` `ChatWithin` puts chat on Contact (M.1 item 6). **NO MODEL** for the 3:1 run bound: `SyncNotStarvedByContact` (in `Shaper.tla`). Wrong variant `strict`: contact by strict priority, as `Pacer.tla`'s strict order would do, starving sync. | Periphery |
+| S14 row size | `Replication.tla` `EveryAdvertisedRowEventuallyArrivesOrIsRefused` (M.1 item 8). New variant in Replication: `advertisethenmiss`, which should fail. | **Spec first** (a wait against a refusal) |
+| S15 bounded queues | **NO MODEL.** `NoQueuedMessageDropped`: a full lane is back-pressure, a `Waiting` to the producer, never a drop. Wrong variant `droponfull`. `Hold.tla` `NeverTrims` is the same principle for held units. | **Spec first** (a wait against a refusal) |
+| S16 load | **NO MODEL.** `ShapingBook.tla`: `NoRateChangeUnderLoad`, `SeatOwnUnresolvedNeverShed` (a failed obligation read sheds nothing). Wrong variants `thincover` and `shedunresolved`. | **Spec first** (a store read that fails must not become a shed) |
+| S17 real-idle | **NO MODEL.** `CoverRenewsNothing` (in `Shaper.tla`). Wrong variant `anybytes`. `ShedLiveness.tla` `NoFalseDeathAfterShed` is the call-side analogue, not an instance. | Periphery |
+| S18 runtime class change | **NO MODEL**; a test only. | Periphery |
+| S19 referral | `Replication.tla` `NoRowSentOutsideItsAudience` (M.1 item 7); `RowCarrier.tla` `BytesUnchanged`, `NoSecondSignature` for the carried statements. | **Spec first** (who may receive a row) |
+| S20 facts bounded | Tests only. | Periphery |
+| S21 timers follow the gap | **NO MODEL.** `Replication.tla` abstracts time. `NoWantTimeoutOnHealthyShapedLink`. Wrong variant `fixed20s`. | Periphery |
+| T11 cells charged once | `Pacer.tla` `StepSpec` and `EnvelopeCost.tla` `ChargedIsWire` (M.1 item 9); `PacerBucket.tla`/`EgressBudget.tla` `FirstNeverHeld`. | Periphery |
+
+## M.4 Group 3, rule by rule
+
+| Rule | Covered by | Gate |
+|---|---|---|
+| D1 one address predicate | `PunchTrust.tla` (`fixed`): `NoEscalationWhileFalse`, `NoProposalWhileAnonymous`, `GatesEqual`, `GatesEqualAlways`. **NO MODEL** for a third answer: the store's `Waiting`. Extend PunchTrust with `Waiting` and add `WaitNeverShowsAddress`. Wrong variant `waitasyes`. | **Spec first** (a wait against a refusal) |
+| D2 propose only on a forwarded, attributed link | Attribution from `LinkBringUp.tla`; the "forwarded" condition is a test. | Periphery |
+| D3, D4 glare, one proposal in flight | Leviculum's own `DirectLinkPunch.tla` owns REJECT_BUSY (cited in `PunchTrust.tla`'s header; not in this directory). **NO MODEL** edge-side: `OneProposalPerPair`. Wrong variant `bothpropose`. | Periphery |
+| D5 retries | `PunchTrust.tla` `RetryStops`, `RetrySettled` (a retry fires only while the predicate holds), with the `FailNotify` re-check (M.1 item 11). The schedule's numbers are tests. | Periphery, once D1's spec stands |
+| D6 leviculum retry off for good | `DirectStanding.tla` `RetryOffBeforeRetire`, `NoReproposeWithheld`; checked, `spec` passes and `shipped4531` fails. **Extend it** with variant `coreowns` (leviculum retry constant off; the edge core's retry timer re-reads the predicate) and check `NoReproposeWithheld`. Wrong variant `coreowns-cached`: the core retries on the predicate cached at the failure. | **Spec first**: the extension must pass before T2 ships the core |
+| D7 accepting with a hold | **NO MODEL, and a real wait-against-refusal problem.** A request held for `Waiting` is rejected at 4 s, inside leviculum's 5 s. The proposer then reads `Rejected` and doubles its backoff toward 30 min, which is a wait booked as a refusal, the #920 shape. Rule: reject a `Waiting` request with a distinct `Rejected(code)` meaning "not yet", which the proposer treats like `Glare` (retry at the base, no doubling). Property `WaitNotBackedOffAsRefusal` (in PunchTrust). Wrong variant `waitasno`. | **Spec first** |
+| D8 escalation equals the predicate | `PunchTrust.tla` `NoEscalationWhileFalse`, `EscalationSettled`. | Covered |
+| D9 retire on lost standing | `PunchTrust.tla` `DirectBound`, `DirectSettled`; `DirectStanding.tla` `ReachRetired`. `Receive.tla` `NoDeliveryPastRevocation` is the same rule on the A/V path. Adopt `DirectNotify` (M.1 item 11). | Covered |
+| D10 upgrade guard, `PathChanged` | **NO MODEL.** `UpgradeGuard.tla`: `NoMessageLostAcrossMove`. Wrong variant `noguard`: cut at the old MDU, so the moved link refuses the fragments. The resend re-seals under a new counter, and `RowCarrier.tla` `BytesUnchanged` must still hold for the statement inside. | Periphery |
+| D11 a dead direct path returns to the relay | `LinkStall.tla` `DirectRetiredBeforeClose` (M.2, H11). | Periphery |
+| D12, D13 link closed; MDU only falls | Tests. | Periphery |
+| D14, D15 facilitator | Configuration; no model. | Periphery |
+| D16 one link per peer, direct beats relayed | `Dialer.tla` `BothEndsKeepTheSameLink`. **Extend** `KeepNew` with the path. Wrong variant `localpath`: each end ranks by its own path view before the two-sided commit, so the ends can disagree. | **Spec first** (attributed-link choice) |
+| D17 shaping is one hop | `ShapedImpliesOneHop` (M.3, S2), in a new `DirectLinks.tla` that composes the core with `PunchTrust`'s predicate. | Periphery |
+| D18 bounds | Tests. | Periphery |
+
+## M.5 The build order with the spec work first
+
+Spec tasks (`M-*`) gate the build tasks named. "Checked" means the `spec` variant passes and the wrong
+variant fails under TLC, run through `rules_453/run_rules.py` (grace scheduler, 5 min or 20 min caps).
+
+| # | Spec task | Gates |
+|---|---|---|
+| M-0 | TLC-check what is written and unchecked: `Dialer`, `LinkBringUp`, `RequestDoor`, `RowCarrier`, `Replication` | Everything below that names them |
+| M-1 | `Dialer.tla` extensions: `RawFailureBacksOff`, `FlappingPeerBacksOff`, `NetworkChangeRedialsOncePerGap`, `AnnounceNotSuppressed`, D16's path tie-break | H-T6, Group 3 T6 |
+| M-2 | `LinkBringUp.tla` extensions: `HelloIsCurrent`, `NoRowRefusedLocally`, `ReachableAtAnnounced`, then the `CSHO` step (`BothDirectionsOrNeither`, `NoBareFrameAfterSwitch`, `NoRowBeforeShapingResolves`) | H-T8 (live Hello), H-T9 (start at `Attributed`), H-T1's deletion of `explicit_destination` (may go ahead; its witness waits), Group 2 T6 |
+| M-3 | `HandshakeDoor.tla` (H9) and `LinkAdmission.tla` (H8) | H-T7, and H-T8's admission wiring |
+| M-4 | `Replication.tla` variants `advertisethenmiss` (S14), the referral audience (S19), and `NoQueuedMessageDropped` (S15) | Group 2 T7, T9 |
+| M-5 | `ShapingBook.tla` `SeatOwnUnresolvedNeverShed` (S16's wait clause) | Group 2 T8 |
+| M-6 | `PunchTrust.tla` with `Waiting` (`WaitNeverShowsAddress`, `WaitNotBackedOffAsRefusal`) and `DirectNotify` adopted; `DirectStanding.tla` `coreowns` | Group 3 T2, T4, T5 |
+
+Periphery is built first and modelled alongside. Build tasks may start before their spec exists:
+- `LinkReap.tla` beside H-T2 and H-T10;
+- `LinkStall.tla` beside H-T5;
+- `EventPump.tla` beside H-T8's pump change;
+- `Shaper.tla` and the rest of `ShapingBook.tla` beside Group 2 T2 and T3;
+- `UpgradeGuard.tla` beside Group 3 T3;
+- `DirectLinks.tla` beside Group 3 T2.
+
+Revised critical path:
+- **M-0** first.
+- **In parallel:** M-1 with H-T6; M-3 with H-T7; M-6 with Group 3 T2.
+- **Then** M-2 with H-T8 and H-T9, which is the hub.
+- **Then** M-4 and M-5 with Group 2 T6 to T9.
+- **Witnesses last.**
+
+H-T1, H-T4, H-T11 and Group 2 T1 and T5 do not wait on any spec.
