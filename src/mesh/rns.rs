@@ -44,7 +44,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -119,8 +119,14 @@ pub struct RnsConfig {
     pub bootstrap: Vec<SocketAddr>,
     /// A link with no traffic for this long is closed.
     pub idle_timeout: Duration,
-    /// How long a dial waits for the link.
-    pub dial_timeout: Duration,
+    /// How long a dial waits for the link when a path to the peer is held.
+    pub dial_timeout_with_path: Duration,
+    /// How long a dial waits when no path is held, after the path seek: a
+    /// link request with no path is a broadcast, so only a one-hop neighbour
+    /// can answer.
+    pub dial_timeout_no_path: Duration,
+    /// How long a dial with no path waits for a path request to be answered.
+    pub path_seek_budget: Duration,
     /// Whether this node forwards for others.
     pub enable_transport: bool,
     /// Link keepalive, seconds, clamped to [5, 360]. Default 30: leviculum's
@@ -192,7 +198,8 @@ pub const DEFAULT_LAYER_MAX_LINKS: usize = 64 + 1_024 + 512 + 64;
 
 impl RnsConfig {
     /// A config with the defaults: no interfaces, a 5-minute idle timeout, a
-    /// 10-second dial timeout, no forwarding.
+    /// 30-second dial with a path and a 3 + 5-second one without, no
+    /// forwarding.
     #[must_use]
     pub fn new(identity: RnsIdentity, app_name: &str, aspects: &[&str]) -> Self {
         Self {
@@ -202,7 +209,9 @@ impl RnsConfig {
             listen: Vec::new(),
             bootstrap: Vec::new(),
             idle_timeout: Duration::from_mins(5),
-            dial_timeout: Duration::from_secs(10),
+            dial_timeout_with_path: Duration::from_secs(30),
+            dial_timeout_no_path: Duration::from_secs(5),
+            path_seek_budget: Duration::from_secs(3),
             enable_transport: false,
             link_keepalive_secs: 30,
             control_channel_capacity: None,
@@ -316,7 +325,21 @@ fn load_with_keystore(
 
 struct Rec {
     id: LinkId,
+    /// The last traffic either way: every inbound message and every fragment
+    /// that landed on a send.
     last: Instant,
+    /// The stamp the previous reaper pass found idle: a link closes only on
+    /// the second consecutive pass that sees the same stamp.
+    idle_seen: Option<Instant>,
+    /// The first pass that found the node no longer holds this link.
+    gone_since: Option<Instant>,
+    /// Which end dialled, known the moment a dial returns, before any event.
+    initiator: Option<bool>,
+    /// The destination this node dialled, known at the same moment.
+    peer_destination: Option<[u8; 16]>,
+    /// The other id this link has been called: an establishment retry can
+    /// leave a dialled link under a fresh wire id.
+    alt: Option<LinkId>,
     reasm: Reassembler,
     up_sent: bool,
     /// Held across one whole message, so messages never interleave.
@@ -344,6 +367,11 @@ impl Table {
             Rec {
                 id,
                 last: Instant::now(),
+                idle_seen: None,
+                gone_since: None,
+                initiator: None,
+                peer_destination: None,
+                alt: None,
                 reasm: Reassembler::new(),
                 up_sent: false,
                 send_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -354,13 +382,158 @@ impl Table {
 
     fn remove(&mut self, id: &LinkId) -> Option<u64> {
         let h = self.by_id.remove(id)?;
-        self.by_handle.remove(&h);
+        if let Some(rec) = self.by_handle.remove(&h) {
+            // Every name the link had goes with it.
+            self.by_id.remove(&rec.id);
+            if let Some(alt) = rec.alt {
+                self.by_id.remove(&alt);
+            }
+        }
         Some(h)
+    }
+
+    /// Record a dialled link under its wire id, and under the id it was
+    /// connected with when they differ, so an event under either finds the
+    /// one record. The dial's own knowledge (it dialled, and whom) is kept
+    /// on the record. Returns the handle.
+    fn register_dialled(&mut self, connect_id: LinkId, wire_id: LinkId, dest: [u8; 16]) -> u64 {
+        let by_wire = self.by_id.get(&wire_id).copied();
+        let by_connect = self.by_id.get(&connect_id).copied();
+        let h = match (by_wire, by_connect) {
+            (Some(w), Some(c)) if w != c => {
+                // An event made a second record under the old id: one link, one record.
+                self.by_handle.remove(&c);
+                w
+            }
+            (Some(w), _) => w,
+            (None, Some(c)) => c,
+            (None, None) => self.ensure(wire_id),
+        };
+        self.by_id.insert(wire_id, h);
+        self.by_id.insert(connect_id, h);
+        if let Some(rec) = self.by_handle.get_mut(&h) {
+            rec.id = wire_id;
+            rec.alt = (connect_id != wire_id).then_some(connect_id);
+            rec.initiator = Some(true);
+            rec.peer_destination = Some(dest);
+        }
+        h
     }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How long a dial may take, by what is known about the path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialTimeouts {
+    /// With a path held.
+    pub with_path: Duration,
+    /// With none, after the seek.
+    pub no_path: Duration,
+    /// How long to wait for a path request to be answered.
+    pub seek: Duration,
+}
+
+/// What a dial does first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialPlan {
+    /// No identity is known for the destination: nothing to dial.
+    Unreachable,
+    /// Dial now and wait this long.
+    Dial(Duration),
+    /// Ask for a path first. Afterwards the dial waits `with_path` if one
+    /// arrived and `no_path` if not ([`DialTimeouts::after_seek`]).
+    SeekFirst,
+}
+
+impl DialTimeouts {
+    /// The first step of a dial.
+    #[must_use]
+    pub fn plan(&self, identity_known: bool, has_path: bool) -> DialPlan {
+        if !identity_known {
+            DialPlan::Unreachable
+        } else if has_path {
+            DialPlan::Dial(self.with_path)
+        } else {
+            DialPlan::SeekFirst
+        }
+    }
+
+    /// How long to wait for the link once the seek is over.
+    #[must_use]
+    pub fn after_seek(&self, found_path: bool) -> Duration {
+        if found_path {
+            self.with_path
+        } else {
+            self.no_path
+        }
+    }
+}
+
+/// One path request per destination per this long, whatever is dialling: a
+/// path request is a broadcast, so a retry loop at a dead peer must not make
+/// one per dial.
+pub const PATH_SEEK_MIN_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Path requests remembered at once. A full memo drops the older half: the
+/// only cost of forgetting one is an early repeat.
+pub const PATH_SEEK_TRACKED: usize = 1_024;
+
+/// The memo of path requests.
+#[derive(Debug, Default)]
+pub struct PathSeeks {
+    asked: HashMap<[u8; 16], Instant>,
+}
+
+/// What the memo says about one seek.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeekClaim {
+    /// Whether to send a path request now.
+    pub ask: bool,
+    /// How long to wait for the answer: the full budget after a new ask, the
+    /// rest of the budget behind an ask still in flight, none behind an old
+    /// unanswered one.
+    pub wait: Duration,
+}
+
+impl PathSeeks {
+    /// Claim a seek for `dest` at `now`.
+    pub fn claim(&mut self, dest: [u8; 16], now: Instant, budget: Duration) -> SeekClaim {
+        if self.asked.len() >= PATH_SEEK_TRACKED {
+            let mut ages: Vec<Instant> = self.asked.values().copied().collect();
+            ages.sort_unstable();
+            if let Some(cut) = ages.get(ages.len() / 2).copied() {
+                self.asked.retain(|_, at| *at > cut);
+            }
+        }
+        match self.asked.get(&dest).copied() {
+            Some(at) if now.saturating_duration_since(at) < PATH_SEEK_MIN_INTERVAL => SeekClaim {
+                ask: false,
+                wait: (at + budget).saturating_duration_since(now),
+            },
+            _ => {
+                self.asked.insert(dest, now);
+                SeekClaim {
+                    ask: true,
+                    wait: budget,
+                }
+            }
+        }
+    }
+
+    /// Destinations remembered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.asked.len()
+    }
+
+    /// Whether nothing is remembered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.asked.is_empty()
+    }
 }
 
 struct Inner {
@@ -372,8 +545,47 @@ struct Inner {
     dgram_tx: mpsc::Sender<Datagram>,
     dgram_shed: AtomicU64,
     dgram_unknown: AtomicU64,
-    cfg_dial_timeout: Duration,
+    dial_timeouts: DialTimeouts,
+    seeks: Mutex<PathSeeks>,
     limits: LayerLimits,
+    idle: Duration,
+    counters: AtomicCounters,
+    /// Test seam: drop `LinkClosed` events, as a full control plane would.
+    swallow_closed: AtomicBool,
+    /// Test seam: wait this many milliseconds before each fragment, to make
+    /// a send slow.
+    fragment_delay_ms: AtomicU64,
+    /// Test seam: drop `LinkEstablished` events, as a full control plane
+    /// would.
+    swallow_established: AtomicBool,
+}
+
+#[derive(Default)]
+struct AtomicCounters {
+    vanished: AtomicU64,
+    control_overflow: AtomicU64,
+    idle_reaped: AtomicU64,
+}
+
+/// What the reaper and the event pump counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayerCounters {
+    /// Records dropped because the node no longer held the link
+    /// (`link_vanished`).
+    pub vanished: u64,
+    /// Control-plane overflow markers seen (`link_control_overflow`).
+    pub control_overflow: u64,
+    /// Links closed for being idle (`link_idle_reaped`).
+    pub idle_reaped: u64,
+}
+
+/// How long a record whose link the node has dropped is kept before the layer
+/// lets go and reports it closed.
+pub const VANISH_GRACE: Duration = Duration::from_secs(2);
+
+/// The reaper's cadence for an idle bound: a quarter of it, within [250 ms, 30 s].
+fn reaper_interval(idle: Duration) -> Duration {
+    (idle / 4).clamp(Duration::from_millis(250), Duration::from_secs(30))
 }
 
 /// What the datagram path dropped, by cause.
@@ -476,8 +688,18 @@ impl RnsLink {
             dgram_tx,
             dgram_shed: AtomicU64::new(0),
             dgram_unknown: AtomicU64::new(0),
-            cfg_dial_timeout: config.dial_timeout,
+            dial_timeouts: DialTimeouts {
+                with_path: config.dial_timeout_with_path,
+                no_path: config.dial_timeout_no_path,
+                seek: config.path_seek_budget,
+            },
+            seeks: Mutex::new(PathSeeks::default()),
             limits,
+            idle: config.idle_timeout,
+            counters: AtomicCounters::default(),
+            swallow_closed: AtomicBool::new(false),
+            fragment_delay_ms: AtomicU64::new(0),
+            swallow_established: AtomicBool::new(false),
         });
         let loop_inner = Arc::clone(&inner);
         let event_task = tokio::spawn(async move {
@@ -488,10 +710,12 @@ impl RnsLink {
         let reap_inner = Arc::clone(&inner);
         let idle = config.idle_timeout;
         let reap_task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval((idle / 4).max(Duration::from_millis(50)));
+            let mut tick = tokio::time::interval(reaper_interval(idle));
             loop {
                 tick.tick().await;
-                reap_inner.reap(idle).await;
+                reap_inner
+                    .reap_pass(Instant::now(), idle, VANISH_GRACE)
+                    .await;
             }
         });
         Ok(Self {
@@ -532,13 +756,24 @@ impl RnsLink {
         destination: [u8; 16],
         signing_key: &[u8; 32],
     ) -> Result<LinkHandle, LinkError> {
-        self.inner.dial(destination, signing_key).await
+        self.inner.dial(destination, signing_key, true).await
     }
 
     /// The limits the node was built with.
     #[must_use]
     pub fn layer_limits(&self) -> LayerLimits {
         self.inner.limits
+    }
+
+    /// What the reaper and the event pump counted.
+    #[must_use]
+    pub fn counters(&self) -> LayerCounters {
+        let c = &self.inner.counters;
+        LayerCounters {
+            vanished: c.vanished.load(Ordering::Relaxed),
+            control_overflow: c.control_overflow.load(Ordering::Relaxed),
+            idle_reaped: c.idle_reaped.load(Ordering::Relaxed),
+        }
     }
 
     /// What the datagram path has dropped so far.
@@ -568,15 +803,48 @@ impl Inner {
         let _ = self.tx.send(ev).await;
     }
 
-    async fn dial(&self, dest: [u8; 16], key: &[u8; 32]) -> Result<LinkHandle, LinkError> {
+    /// Ask for a path to `dest` (at most once per [`PATH_SEEK_MIN_INTERVAL`])
+    /// and wait up to the budget for it. Returns whether a path is held.
+    async fn seek_path(&self, hash: &DestinationHash) -> bool {
+        let claim =
+            lock(&self.seeks).claim(hash.into_bytes(), Instant::now(), self.dial_timeouts.seek);
+        if claim.ask {
+            if let Err(e) = self.node.request_path(hash).await {
+                tracing::debug!(error = %e, "path request not sent");
+            }
+        }
+        let until = Instant::now() + claim.wait;
+        while !self.node.has_path(hash) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.node.has_path(hash)
+    }
+
+    async fn dial(
+        &self,
+        dest: [u8; 16],
+        key: &[u8; 32],
+        identity_known: bool,
+    ) -> Result<LinkHandle, LinkError> {
         let hash = DestinationHash::new(dest);
+        let timeout = match self
+            .dial_timeouts
+            .plan(identity_known, self.node.has_path(&hash))
+        {
+            DialPlan::Unreachable => return Err(LinkError::Unreachable),
+            DialPlan::Dial(t) => t,
+            DialPlan::SeekFirst => {
+                let found = self.seek_path(&hash).await;
+                self.dial_timeouts.after_seek(found)
+            }
+        };
         let (node_link, established) = self
             .node
             .connect_awaited(&hash, key)
             .await
             .map_err(|e| layer("connect", e))?;
         let connect_id = *node_link.link_id();
-        match tokio::time::timeout(self.cfg_dial_timeout, established).await {
+        match tokio::time::timeout(timeout, established).await {
             Err(_) => {
                 let _ = self.node.close_link(&connect_id).await;
                 return Err(LinkError::DialTimeout);
@@ -584,9 +852,28 @@ impl Inner {
             Ok(Err(e)) => return Err(layer("dial", e)),
             Ok(Ok(())) => {}
         }
-        // An establishment retry can leave the link under a fresh wire id.
-        let id = self.node.wire_link_id(&connect_id).unwrap_or(connect_id);
-        let h = lock(&self.table).ensure(id);
+        // An establishment retry can leave the link under a fresh wire id. The
+        // record is made here, with what the dial knows, before any event.
+        let wire_id = self.node.wire_link_id(&connect_id).unwrap_or(connect_id);
+        let (h, first) = {
+            let mut t = lock(&self.table);
+            let h = t.register_dialled(connect_id, wire_id, dest);
+            let first = t.by_handle.get_mut(&h).is_some_and(|r| {
+                let first = !r.up_sent;
+                r.up_sent = true;
+                first
+            });
+            (h, first)
+        };
+        if first {
+            // The dial knows the link is up even if its event was lost.
+            self.emit(LinkEvent::Up {
+                link: LinkHandle(h),
+                initiator: true,
+                peer_destination: Some(dest),
+            })
+            .await;
+        }
         Ok(LinkHandle(h))
     }
 
@@ -604,21 +891,28 @@ impl Inner {
                 is_initiator,
                 destination_hash,
             } => {
+                if self.swallow_established.load(Ordering::Relaxed) {
+                    return;
+                }
                 let up = {
                     let mut t = lock(&self.table);
                     let h = t.ensure(link_id);
                     t.by_handle.get_mut(&h).and_then(|r| {
                         let first = !r.up_sent;
                         r.up_sent = true;
-                        first.then_some(h)
+                        // What the dial recorded beats what the event says.
+                        let initiator = r.initiator.unwrap_or(is_initiator);
+                        let peer = r
+                            .peer_destination
+                            .or_else(|| is_initiator.then(|| destination_hash.into_bytes()));
+                        first.then_some((h, initiator, peer))
                     })
                 };
-                if let Some(h) = up {
+                if let Some((h, initiator, peer_destination)) = up {
                     self.emit(LinkEvent::Up {
                         link: LinkHandle(h),
-                        initiator: is_initiator,
-                        // The event names the dialled destination on both ends.
-                        peer_destination: is_initiator.then(|| destination_hash.into_bytes()),
+                        initiator,
+                        peer_destination,
                     })
                     .await;
                 }
@@ -627,7 +921,19 @@ impl Inner {
             | NodeEvent::LinkDataReceived { link_id, data } => {
                 self.on_data(link_id, &data).await;
             }
+            NodeEvent::ControlPlaneOverflow { .. } => {
+                // Control events were lost: a close may be among them. Look at
+                // every link now rather than at the next tick.
+                self.counters
+                    .control_overflow
+                    .fetch_add(1, Ordering::Relaxed);
+                self.reap_pass(Instant::now(), self.idle, VANISH_GRACE)
+                    .await;
+            }
             NodeEvent::LinkClosed { link_id, .. } => {
+                if self.swallow_closed.load(Ordering::Relaxed) {
+                    return;
+                }
                 let gone = lock(&self.table).remove(&link_id);
                 if let Some(h) = gone {
                     self.emit(LinkEvent::Closed {
@@ -674,7 +980,7 @@ impl Inner {
         if data.is_empty() {
             return;
         }
-        let (handle, whole, announce_up) = {
+        let (handle, whole, announce_up, who) = {
             let mut t = lock(&self.table);
             let h = t.ensure(link_id);
             let Some(rec) = t.by_handle.get_mut(&h) else {
@@ -683,14 +989,19 @@ impl Inner {
             rec.last = Instant::now();
             let first = !rec.up_sent;
             rec.up_sent = true;
-            (h, rec.reasm.accept(data), first)
+            (
+                h,
+                rec.reasm.accept(data),
+                first,
+                (rec.initiator.unwrap_or(false), rec.peer_destination),
+            )
         };
         if announce_up {
             // Data on a link whose establishment event was lost: say it is up.
             self.emit(LinkEvent::Up {
                 link: LinkHandle(handle),
-                initiator: false,
-                peer_destination: None,
+                initiator: who.0,
+                peer_destination: who.1,
             })
             .await;
         }
@@ -703,18 +1014,67 @@ impl Inner {
         }
     }
 
-    async fn reap(&self, idle: Duration) {
-        let stale: Vec<(u64, LinkId)> = lock(&self.table)
+    /// One reaper pass at `now`.
+    ///
+    /// First it reconciles: a record whose link the node no longer holds is
+    /// dropped once that has been true for `grace`, and reported closed. Then
+    /// it reaps the idle: a link with no traffic for `idle` closes on the
+    /// SECOND consecutive pass that sees the same stamp, so a message still
+    /// queued in the layer's data plane cannot be reaped under.
+    async fn reap_pass(&self, now: Instant, idle: Duration, grace: Duration) {
+        let snapshot: Vec<(u64, LinkId)> = lock(&self.table)
             .by_handle
             .iter()
-            .filter(|(_, r)| r.last.elapsed() >= idle)
             .map(|(h, r)| (*h, r.id))
             .collect();
-        for (h, id) in stale {
-            lock(&self.table).remove(&id);
-            let _ = self.node.close_link(&id).await;
+        // The node answers outside the table lock.
+        let held: Vec<bool> = snapshot
+            .iter()
+            .map(|(_, id)| self.node.link_is_established(id))
+            .collect();
+        let mut vanished = Vec::new();
+        let mut idle_closed = Vec::new();
+        {
+            let mut t = lock(&self.table);
+            for ((h, id), live) in snapshot.iter().zip(held) {
+                let Some(r) = t.by_handle.get_mut(h) else {
+                    continue;
+                };
+                if r.id != *id {
+                    continue;
+                }
+                if !live {
+                    let since = *r.gone_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= grace {
+                        vanished.push((*h, *id));
+                    }
+                    continue;
+                }
+                r.gone_since = None;
+                if now.saturating_duration_since(r.last) < idle {
+                    r.idle_seen = None;
+                } else if r.idle_seen == Some(r.last) {
+                    idle_closed.push((*h, *id));
+                } else {
+                    r.idle_seen = Some(r.last);
+                }
+            }
+            for (_, id) in vanished.iter().chain(&idle_closed) {
+                t.remove(id);
+            }
+        }
+        for (h, _) in &vanished {
+            self.counters.vanished.fetch_add(1, Ordering::Relaxed);
             self.emit(LinkEvent::Closed {
-                link: LinkHandle(h),
+                link: LinkHandle(*h),
+            })
+            .await;
+        }
+        for (h, id) in &idle_closed {
+            self.counters.idle_reaped.fetch_add(1, Ordering::Relaxed);
+            let _ = self.node.close_link(id).await;
+            self.emit(LinkEvent::Closed {
+                link: LinkHandle(*h),
             })
             .await;
         }
@@ -732,7 +1092,7 @@ impl LinkLayer for RnsLink {
             .ok_or(LinkError::Unreachable)?;
         let mut key = [0u8; 32];
         key.copy_from_slice(&identity.public_key_bytes()[32..64]);
-        self.inner.dial(to.hash, &key).await
+        self.inner.dial(to.hash, &key, true).await
     }
 
     async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
@@ -762,8 +1122,18 @@ impl LinkLayer for RnsLink {
         // One message at a time per link: fragments of two never interleave.
         let _turn = gate.lock().await;
         for frag in &fragments {
+            let slow = self.inner.fragment_delay_ms.load(Ordering::Relaxed);
+            if slow > 0 {
+                tokio::time::sleep(Duration::from_millis(slow)).await;
+            }
             match tokio::time::timeout(FRAGMENT_SEND_TIMEOUT, handle.send(frag)).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    // A landed fragment is traffic: a long message is never
+                    // reaped as idle part-way through.
+                    if let Some(rec) = lock(&self.inner.table).by_handle.get_mut(&link.0) {
+                        rec.last = Instant::now();
+                    }
+                }
                 Ok(Err(_)) => return Err(LinkError::Closed),
                 Err(_) => return Err(LinkError::SendStalled),
             }

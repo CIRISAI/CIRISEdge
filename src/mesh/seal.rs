@@ -54,6 +54,10 @@ pub use ciris_crypto::transit::Lane;
 
 use super::handshake::{LinkId, Role, SessionKeys};
 
+/// The bytes a sealed frame adds to its plaintext: version, phase, counter and
+/// tag.
+pub const SEAL_FRAME_OVERHEAD: usize = SEAL_OVERHEAD;
+
 /// The default largest frame accepted or produced, in bytes (4 MiB).
 pub const DEFAULT_MAX_FRAME: usize = 4 * 1024 * 1024;
 
@@ -154,6 +158,15 @@ impl From<FrameError> for SealError {
     }
 }
 
+/// Why [`LinkSeal::seal_with`] did not send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealWithError<E> {
+    /// The seal refused.
+    Seal(SealError),
+    /// The send closure refused. No counter was consumed.
+    Send(E),
+}
+
 const fn lane_index(lane: Lane) -> usize {
     lane.as_u8() as usize - 1
 }
@@ -213,30 +226,56 @@ impl LinkSeal {
     /// [`SealError::CounterExhausted`] before a counter could wrap, and
     /// [`SealError::PlaintextTooLarge`].
     pub fn seal(&mut self, lane: Lane, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        let (frame, counter) = self.build(lane, plaintext)?;
+        self.next[lane_index(lane)] = Some(counter + 1);
+        Ok(frame)
+    }
+
+    /// Seal one frame on `lane` and hand it to `send`, and consume the
+    /// counter only if `send` succeeds.
+    ///
+    /// For a layer that numbers its own units (a datagram's sequence): when
+    /// `send` refuses, the frame never left the node, so its counter is
+    /// reused and nothing is skipped. The caller holds the seal across the
+    /// whole call, so the counter and the layer's sequence advance together.
+    /// `send` MUST NOT have put the frame on the wire when it returns `Err`.
+    ///
+    /// # Errors
+    /// [`SealWithError::Seal`] as [`Self::seal`]; [`SealWithError::Send`] with
+    /// `send`'s own error.
+    pub fn seal_with<T, E>(
+        &mut self,
+        lane: Lane,
+        plaintext: &[u8],
+        send: impl FnOnce(&[u8]) -> Result<T, E>,
+    ) -> Result<T, SealWithError<E>> {
+        let (frame, counter) = self.build(lane, plaintext).map_err(SealWithError::Seal)?;
+        let out = send(&frame).map_err(SealWithError::Send)?;
+        self.next[lane_index(lane)] = Some(counter + 1);
+        Ok(out)
+    }
+
+    /// The next frame on `lane`, and the counter it used. Consumes nothing.
+    fn build(&mut self, lane: Lane, plaintext: &[u8]) -> Result<(Vec<u8>, u64), SealError> {
         if plaintext.len().saturating_add(SEAL_OVERHEAD) > self.max_frame {
             return Err(SealError::PlaintextTooLarge);
         }
         let i = lane_index(lane);
         let counter = match self.next[i] {
-            // `u64::MAX` is never used, so the increment below cannot wrap.
+            // `u64::MAX` is never used, so the increment cannot wrap.
             Some(c) if c < u64::MAX => c,
             _ => {
                 self.next[i] = None;
                 return Err(SealError::CounterExhausted);
             }
         };
-        self.next[i] = Some(counter + 1);
         let (key, phase) = match &self.send1 {
             Some(k) => (k, PHASE_PROMOTED),
             None => (&self.send0, 0),
         };
-        Ok(seal_frame(
-            key,
-            &self.link_id,
-            lane,
-            phase,
+        Ok((
+            seal_frame(key, &self.link_id, lane, phase, counter, plaintext),
             counter,
-            plaintext,
         ))
     }
 
