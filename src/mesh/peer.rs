@@ -137,6 +137,7 @@ use super::handshake::{
     ResponderHandshake, ResponderStep, Role, SessionKeys, StaticDecap, STATIC_PUBLIC_LEN,
 };
 use super::link::{LinkEvent, LinkHandle, LinkLayer};
+use super::metrics::{Recorder, Scope};
 use super::seal::{Lane, LinkSeal, SealError};
 use crate::store_port::{PeerRef, PortError, PutOutcome, RowId, StorePort};
 
@@ -1274,9 +1275,34 @@ fn allowed_unattributed(f: &Frame) -> bool {
 #[derive(Debug, Default)]
 pub struct PeerStats {
     counts: Mutex<BTreeMap<&'static str, u64>>,
+    rec: Option<Arc<Recorder>>,
 }
 
 impl PeerStats {
+    /// Stats that also record every count, with its scope, in `rec`.
+    #[must_use]
+    pub fn with_recorder(rec: Arc<Recorder>) -> Self {
+        Self {
+            counts: Mutex::new(BTreeMap::new()),
+            rec: Some(rec),
+        }
+    }
+
+    /// Count one event in a scope.
+    pub fn bump_scoped(&self, token: &'static str, scope: Scope) {
+        self.bump(token);
+        if let Some(r) = &self.rec {
+            r.count(token, scope);
+        }
+    }
+
+    /// A link ended: its scoped entries fold into the node after a while.
+    pub fn link_closed(&self, link: LinkHandle) {
+        if let Some(r) = &self.rec {
+            r.link_closed(link);
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<&'static str, u64>> {
         self.counts
             .lock()
@@ -1588,7 +1614,7 @@ pub async fn run_links_full(
                 match tasks.get(&link).map(|tx| tx.try_send(Input::Data(bytes))) {
                     Some(Err(mpsc::error::TrySendError::Full(_))) => {
                         tasks.remove(&link);
-                        stats.bump("mesh_peer_link_backlogged");
+                        stats.bump_scoped("mesh_peer_link_backlogged", Scope::Link(link));
                         let layer = layer.clone();
                         set.spawn(async move { layer.close(link).await });
                     }
@@ -1691,11 +1717,17 @@ impl LinkTask {
             }
         }
         self.publish_state();
+        self.stats.link_closed(self.link);
         if self.frames_in.is_none() {
             if let (Some(destination), Some(tx)) = (self.dialled, &self.notes) {
                 let _ = tx.try_send(LinkNote::RawClosed { destination });
             }
         }
+    }
+
+    fn bump(&self, token: &'static str) {
+        self.stats
+            .bump_scoped(token, Scope::of(self.link, self.session.peer()));
     }
 
     async fn send_frame(&mut self, f: &Frame) {
@@ -1706,10 +1738,10 @@ impl LinkTask {
                 }
             }
             Err(e) => {
-                self.stats.bump(e.token());
+                self.bump(e.token());
                 if let PeerError::Seal(s) = &e {
                     if s.closes_link() {
-                        self.stats.bump("mesh_peer_send_seal_failed");
+                        self.bump("mesh_peer_send_seal_failed");
                         self.layer.close(self.link).await;
                         self.done = true;
                     }
@@ -1735,7 +1767,7 @@ impl LinkTask {
     async fn ask(&self, q: StoreQuery) -> StoreAnswer {
         let (answer, extra) = answer_query(self.store.as_ref(), q).await;
         for t in extra {
-            self.stats.bump(t);
+            self.bump(t);
         }
         answer
     }
@@ -1773,7 +1805,7 @@ impl LinkTask {
                         }
                     }
                     SessionAction::Close { token } => {
-                        self.stats.bump(token);
+                        self.bump(token);
                         tracing::debug!(token, "mesh peer: closing link");
                         self.layer.close(self.link).await;
                         self.done = true;
@@ -1786,13 +1818,13 @@ impl LinkTask {
                     SessionAction::Deliver { peer, frame } => {
                         if let Some(tx) = &self.frames_in {
                             if tx.try_send(Inbound { peer, frame }).is_err() {
-                                self.stats.bump("mesh_peer_inbound_backlog");
+                                self.bump("mesh_peer_inbound_backlog");
                                 self.layer.close(self.link).await;
                                 self.done = true;
                             }
                         }
                     }
-                    SessionAction::Count { token } => self.stats.bump(token),
+                    SessionAction::Count { token } => self.bump(token),
                 }
             }
             self.publish_state();
@@ -1823,7 +1855,7 @@ impl LinkTask {
             state: state_rx,
         };
         if self.up.send(handed).await.is_err() {
-            self.stats.bump("mesh_peer_no_listener");
+            self.bump("mesh_peer_no_listener");
         }
     }
 }

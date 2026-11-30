@@ -11,6 +11,7 @@ pub mod handshake;
 pub mod keys;
 pub mod link;
 pub mod media;
+pub mod metrics;
 pub mod node;
 pub mod peer;
 pub mod replicate;
@@ -19,4 +20,5 @@ pub mod request;
 pub mod rns;
 pub mod seal;
 
+pub use metrics::{Scope, TelemetryEvent};
 pub use node::{Mesh, MeshConfig, MeshHandle};

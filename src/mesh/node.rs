@@ -55,6 +55,7 @@ use super::driver::{run_peer, AdmittedWake, Clock, Counters, DriverConfig, PeerC
 use super::frame::{Frame, Status};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{Destination, LinkError, LinkHandle, LinkLayer};
+use super::metrics::{Recorder, Scope, TelemetryEvent};
 use super::peer::{
     run_links_full, Inbound, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats, RunOptions,
     SessionConfig,
@@ -252,8 +253,8 @@ struct Shared {
     verifier: Arc<dyn ProofVerifier + Send + Sync>,
     own_key_record: Arc<[u8]>,
     driver_cfg: DriverConfig,
-    counters: Arc<Counters>,
-    peer_stats: Arc<PeerStats>,
+    host_counters: Arc<Counters>,
+    rec: Arc<Recorder>,
     admitted: Arc<AdmittedWake>,
     changed: Arc<AdmittedWake>,
     links_changed: watch::Sender<u64>,
@@ -286,6 +287,14 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.retain(|h| !h.is_finished());
         g.push(h);
+    }
+
+    /// The scope of a link: its peer when attributed, else the link.
+    fn scope_of(&self, link: LinkHandle) -> Scope {
+        match self.lock().links.get(&link).map(|i| i.state.clone()) {
+            Some(LinkState::Attributed { peer }) => Scope::Peer(peer),
+            _ => Scope::Link(link),
+        }
     }
 
     fn bump_links(&self) {
@@ -399,8 +408,9 @@ impl Mesh {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (dial_tx, dial_rx) = mpsc::unbounded_channel();
         let (links_changed, _) = watch::channel(0u64);
-        let counters = Arc::clone(&driver.counters);
-        let peer_stats = Arc::new(PeerStats::default());
+        let host_counters = Arc::clone(&driver.counters);
+        let rec = Arc::new(Recorder::new(clock.clone()));
+        let peer_stats = Arc::new(PeerStats::with_recorder(Arc::clone(&rec)));
         let sh = Arc::new(Shared {
             layer: layer.clone(),
             store: store.clone(),
@@ -409,8 +419,8 @@ impl Mesh {
             verifier,
             own_key_record,
             driver_cfg: driver,
-            counters,
-            peer_stats: peer_stats.clone(),
+            host_counters,
+            rec,
             admitted: Arc::new(AdmittedWake::new()),
             changed: Arc::new(AdmittedWake::new()),
             links_changed,
@@ -439,13 +449,13 @@ impl Mesh {
             };
             let (layer, store) = (layer.clone(), store.clone());
             let cfg = session;
-            let counters = Arc::clone(&sh.counters);
+            let rec = Arc::clone(&sh.rec);
             sh.spawn(async move {
                 if run_links_full(identity, layer, store, up_tx, cfg, peer_stats, opts)
                     .await
                     .is_err()
                 {
-                    counters.add("mesh_node_run_links_failed");
+                    rec.count("mesh_node_run_links_failed", Scope::Node);
                 }
             });
         }
@@ -461,7 +471,7 @@ impl Mesh {
                             Some(up) => {
                                 let sh3 = Arc::clone(&sh2);
                                 if sh2.is_shutdown() {
-                                    sh2.counters.add(TOKEN_LINK_DROPPED);
+                                    sh2.rec.count(TOKEN_LINK_DROPPED, Scope::Node);
                                 } else {
                                     sh2.spawn(link_task(sh3, up));
                                 }
@@ -542,7 +552,10 @@ async fn dial_loop(
                     now_ms: sh.clock.now_ms(),
                 }),
             },
-            _ = ticker.tick() => dialer.on(DialEvent::Tick { now_ms: sh.clock.now_ms() }),
+            _ = ticker.tick() => {
+                sh.rec.sweep();
+                dialer.on(DialEvent::Tick { now_ms: sh.clock.now_ms() })
+            }
         };
         for a in actions {
             match a {
@@ -555,7 +568,7 @@ async fn dial_loop(
                             .await
                             .is_ok();
                         if !ok {
-                            sh2.counters.add(TOKEN_DIAL_FAILED);
+                            sh2.rec.count(TOKEN_DIAL_FAILED, Scope::Node);
                         }
                         sh2.dial_event(DialEvent::DialResult {
                             destination,
@@ -565,7 +578,7 @@ async fn dial_loop(
                     });
                 }
                 DialAction::CloseLink { link, token } => {
-                    sh.counters.add(token);
+                    sh.rec.count(token, sh.scope_of(link));
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move { sh2.layer.close(link).await });
                 }
@@ -576,7 +589,7 @@ async fn dial_loop(
                     });
                 }
                 DialAction::WakeAt { .. } => {}
-                DialAction::Count { token } => sh.counters.add(token),
+                DialAction::Count { token } => sh.rec.count(token, Scope::Node),
             }
         }
     }
@@ -688,7 +701,7 @@ fn start_replication(
     frames_out: mpsc::Sender<Frame>,
 ) {
     let resume = sh.lock().sessions.remove(&peer);
-    sh.counters.add(TOKEN_REPL_STARTED);
+    sh.rec.count(TOKEN_REPL_STARTED, Scope::Peer(peer.clone()));
     let sh2 = Arc::clone(sh);
     sh.spawn(async move {
         let ch = PeerChannels {
@@ -696,18 +709,30 @@ fn start_replication(
             frames_in,
             frames_out,
         };
+        // The driver's counts carry this peer; the host's own counters get
+        // them too.
+        let mut dcfg = sh2.driver_cfg.clone();
+        let (rec, host, scope) = (
+            Arc::clone(&sh2.rec),
+            Arc::clone(&sh2.host_counters),
+            Scope::Peer(peer.clone()),
+        );
+        dcfg.counters = Arc::new(Counters::forwarding(Arc::new(move |token| {
+            host.add(token);
+            rec.count(token, scope.clone());
+        })));
         let session = run_peer(
             ch,
             Arc::clone(&sh2.store),
             sh2.changed.subscribe(),
             Arc::clone(&sh2.admitted),
             Arc::clone(&sh2.clock),
-            sh2.driver_cfg.clone(),
+            dcfg,
             resume,
             sh2.shutdown_tx.subscribe(),
         )
         .await;
-        sh2.counters.add(TOKEN_REPL_ENDED);
+        sh2.rec.count(TOKEN_REPL_ENDED, Scope::Peer(peer.clone()));
         sh2.lock().sessions.insert(peer, session);
     });
 }
@@ -732,7 +757,7 @@ fn route_inbound(sh: &Arc<Shared>, link: LinkHandle, repl: &mpsc::Sender<Frame>,
         _ => {
             // Replication frames only flow on an attributed link.
             if peer.is_some() && repl.try_send(frame).is_err() {
-                sh.counters.add(TOKEN_REPL_BACKLOG);
+                sh.rec.count(TOKEN_REPL_BACKLOG, sh.scope_of(link));
             }
         }
     }
@@ -743,10 +768,10 @@ fn send_on(sh: &Arc<Shared>, link: LinkHandle, frame: Frame) {
     match out {
         Some(out) => {
             if out.try_send(frame).is_err() {
-                sh.counters.add(TOKEN_RESPONSE_DROPPED);
+                sh.rec.count(TOKEN_RESPONSE_DROPPED, sh.scope_of(link));
             }
         }
-        None => sh.counters.add(TOKEN_RESPONSE_DROPPED),
+        None => sh.rec.count(TOKEN_RESPONSE_DROPPED, Scope::Link(link)),
     }
 }
 
@@ -758,7 +783,7 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
     };
     match decision {
         RequestDecision::Refused { token, respond } => {
-            sh.counters.add(token);
+            sh.rec.count(token, sh.scope_of(link));
             if let Some(f) = respond {
                 send_on(sh, link, f);
             }
@@ -791,7 +816,7 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                 let now = sh2.clock.now_ms();
                 let mut answer = sh2.lock().door.answer(&request_id, status, body, now);
                 if answer.is_err() {
-                    sh2.counters.add(TOKEN_ANSWER_TOO_LARGE);
+                    sh2.rec.count(TOKEN_ANSWER_TOO_LARGE, sh2.scope_of(link));
                     answer = sh2.lock().door.answer(
                         &request_id,
                         Status::Refused("answer_too_large".to_owned()),
@@ -1005,15 +1030,25 @@ impl MeshHandle {
                 .any(|i| matches!(&i.state, LinkState::Attributed { peer: p } if p == peer))
     }
 
-    /// Every counter from every layer, summed by token.
+    /// Every counter from every layer, by token and scope. The table is
+    /// bounded (see [`super::metrics`]).
     #[must_use]
-    pub fn metrics_snapshot(&self) -> BTreeMap<&'static str, u64> {
-        let mut m = self.sh.counters.snapshot();
-        for (k, v) in self.sh.peer_stats.snapshot() {
-            let e = m.entry(k).or_insert(0);
-            *e = e.saturating_add(v);
-        }
-        m
+    pub fn metrics_snapshot(&self) -> BTreeMap<(&'static str, Scope), u64> {
+        self.sh.rec.snapshot()
+    }
+
+    /// Every counter summed over its scopes.
+    #[must_use]
+    pub fn metrics_totals(&self) -> BTreeMap<&'static str, u64> {
+        self.sh.rec.totals()
+    }
+
+    /// The stream of refusals, `{ token, scope, at_ms }`. It can be taken
+    /// once. The transport never waits on it: a full queue drops the event
+    /// and counts `mesh_telemetry_events_dropped`.
+    #[must_use]
+    pub fn events(&self) -> Option<mpsc::Receiver<TelemetryEvent>> {
+        self.sh.rec.take_events()
     }
 
     /// This node's destination hash.
