@@ -400,6 +400,16 @@ impl<P: PeerRef> ParentSelector<P> {
             .map(|(p, _)| p)
     }
 
+    /// Whether candidate `p`'s last offer is within `down_silence_ms` of
+    /// `now_ms`: past it the candidate is read as gone (ShedLiveness.tla's
+    /// `sGone`). `false` for an unknown candidate.
+    #[must_use]
+    pub fn offer_fresh(&self, now_ms: u64, p: &P) -> bool {
+        self.cands
+            .get(p)
+            .is_some_and(|c| now_ms.saturating_sub(c.offer_at_ms) <= self.cfg.down_silence_ms)
+    }
+
     /// The health of candidate `p`.
     #[must_use]
     pub fn state_of(&self, p: &P) -> Option<PeerState> {
@@ -2362,7 +2372,9 @@ mod tests {
         );
     }
 
-    /// 45.3 — a parent that keeps OFFERING a stream whose upstream it reports
+    /// **`OfferAsLife.tla` `NeverFailsOver` (honest) and `OffersStopBound`**,
+    /// and the black hole's failover. 45.3 — a parent that keeps OFFERING a
+    /// stream whose upstream it reports
     /// past the stale budget, while its media for it is silent (a relay
     /// dropping its upstream's stale media), is not failed over; once its
     /// offers stop, the silence counts and it is failed over within the
@@ -2539,7 +2551,8 @@ mod tests {
         assert_ne!(s.state_of(&2), Some(PeerState::Available));
     }
 
-    /// 45.3 R31/R32 — a relay that manufactures stale chunks (holds fresh
+    /// **`OfferAsLife.tla` `LiarWithinDown`**. 45.3 R31/R32 — a relay that
+    /// manufactures stale chunks (holds fresh
     /// ones, forwards them late) and delivers nothing is excused by them for
     /// at most STALE_ONLY_EXCUSE_MS in all until it delivers: witnessing
     /// every 3.5 s it is still failed over within that plus the silence

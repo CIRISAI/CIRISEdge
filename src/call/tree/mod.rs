@@ -77,10 +77,14 @@ pub mod ids;
 pub mod msg;
 pub mod path_meter;
 pub mod peer_state;
+mod room;
+mod rxmove;
 pub mod selector;
 
 #[cfg(test)]
 mod closed_loop_sim;
+#[cfg(test)]
+mod witnesses;
 
 pub use admission::{hash_rank, Admission, ClassPolicy, Commitment, ForwarderKind};
 pub use decision_log::{DecisionKind, DecisionLog};
@@ -89,6 +93,10 @@ pub use peer_state::{PeerHealth, PeerState};
 pub use selector::{ParentSelector, PathChunk, SelectorAction, UpstreamView};
 
 pub use ids::{stream_label, Layer, LayerPolicy, MemberIx, StreamId, CODEC_OPAQUE};
+pub use room::{
+    is_stale_end_to_end, AlmCounts, AlmParents, Hashes, RelayedTo, RoomTree, RosterEntry,
+    RosterView, TreeConfig, TreeEvent, TreeIn, TreeOut, MEDIA_STALE_BUDGET, TICK_MS,
+};
 
 /// Silence from a parent after which it is suspected: one and a half
 /// heartbeat periods (the old heal module's `PARENT_SILENCE_HEAL_MS`).

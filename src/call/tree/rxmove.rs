@@ -6,8 +6,7 @@
 //! call's [`super::alm::AlmState`] owns one of each per stream (or per
 //! stream and path) and asks them on every chunk and every watch tick.
 
-use crate::transport::realtime_av::StreamId;
-use crate::transport::realtime_av_alm::controller::hash_rank;
+use super::{hash_rank, MemberIx, StreamId};
 
 /// RM1 — the floor is re-anchored upward at most this often (the hosts'
 /// clocks drift; a floor that never rises would read drift as queueing).
@@ -190,16 +189,16 @@ impl Reading {
 
 /// RM4 — `member`'s rank on `stream` ([`hash_rank`]), with the key as the
 /// tie-break: the order a publisher's shed and every receiver share.
-pub(super) fn rank(stream: StreamId, member: &str) -> (u64, String) {
-    (hash_rank(&stream.0, &member.to_owned()), member.to_owned())
+pub(super) fn rank(stream: StreamId, member: MemberIx) -> (u64, MemberIx) {
+    (hash_rank(&stream.0, &member), member)
 }
 
 /// RM4 — the lowest-ranked of `members` on `stream`.
-pub(super) fn lowest<'a>(
+pub(super) fn lowest(
     stream: StreamId,
-    members: impl IntoIterator<Item = &'a String>,
-) -> Option<&'a String> {
-    members.into_iter().min_by_key(|m| rank(stream, m))
+    members: impl IntoIterator<Item = MemberIx>,
+) -> Option<MemberIx> {
+    members.into_iter().min_by_key(|m| rank(stream, *m))
 }
 
 /// RM4 — whether `me` is spared on `stream`: it is the lowest-ranked of the
@@ -208,12 +207,12 @@ pub(super) fn lowest<'a>(
 /// ancestry; state, this node is a direct child; action, a spared node never
 /// moves on late media (the publisher's shed keeps exactly it); must never,
 /// spare on a stale offer (the caller passes only fresh ones).
-pub(super) fn spared(stream: StreamId, me: &str, directs: &[String]) -> bool {
+pub(super) fn spared(stream: StreamId, me: MemberIx, directs: &[MemberIx]) -> bool {
     let mine = rank(stream, me);
     directs
         .iter()
-        .filter(|d| d.as_str() != me)
-        .all(|d| rank(stream, d) > mine)
+        .filter(|d| **d != me)
+        .all(|d| rank(stream, *d) > mine)
 }
 
 #[cfg(test)]
@@ -321,10 +320,17 @@ mod tests {
     #[test]
     fn exactly_the_lowest_ranked_child_is_spared() {
         let s = StreamId([3; 32]);
-        let kids: Vec<String> = ["k1", "k2", "k3", "k4"].map(String::from).to_vec();
-        let spared_ones: Vec<&String> = kids.iter().filter(|k| spared(s, k, &kids)).collect();
-        assert_eq!(spared_ones, vec![lowest(s, &kids).expect("four")]);
+        let kids: Vec<MemberIx> = vec![1, 2, 3, 4];
+        let spared_ones: Vec<MemberIx> = kids
+            .iter()
+            .copied()
+            .filter(|k| spared(s, *k, &kids))
+            .collect();
+        assert_eq!(
+            spared_ones,
+            vec![lowest(s, kids.iter().copied()).expect("four")]
+        );
         // Alone (no offer seen), a direct child is spared: it may be the one.
-        assert!(spared(s, "k2", &[]));
+        assert!(spared(s, 2, &[]));
     }
 }

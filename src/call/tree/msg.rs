@@ -17,6 +17,26 @@ pub const STAMP_LEN: usize = 124;
 /// The most ancestors an OFFER names (depth is at most 3).
 pub const MAX_ANCESTORS: usize = 3;
 
+/// The wire length of an OFFER with no ancestors: `ver ‖ kind ‖ stream 32 ‖
+/// depth ‖ flags ‖ headroom 8 ‖ fwd_headroom 8 ‖ latency 4 ‖ age 4 ‖ n`.
+pub const OFFER_BASE_LEN: usize = 2 + 32 + 1 + 1 + 8 + 8 + 4 + 4 + 1;
+
+/// The length of `f` on the wire (`ver ‖ kind ‖ body`), for the arithmetic
+/// that budgets control traffic. A binding is its own length plus the header.
+#[must_use]
+pub fn wire_len(f: &CallFrameOwned) -> usize {
+    match f {
+        CallFrameOwned::Binding(b) => 2 + b.len(),
+        // stream ‖ role ‖ flags ‖ three maxima; stream ‖ reason ‖ retry_after.
+        CallFrameOwned::Subscribe(_) | CallFrameOwned::Refuse(_) => 2 + 32 + 5,
+        CallFrameOwned::Unsubscribe(_) => 2 + 32,
+        // stream ‖ role; stream ‖ reason.
+        CallFrameOwned::Admit(..) | CallFrameOwned::Shed(_) => 2 + 32 + 1,
+        CallFrameOwned::Offer(o) => OFFER_BASE_LEN + 16 * o.ancestors.len(),
+        CallFrameOwned::Stamp(_) => 2 + STAMP_LEN,
+    }
+}
+
 /// An ancestor on the wire: the first 16 bytes of `SHA-256(key id)`.
 pub type AncestorHash = [u8; 16];
 
