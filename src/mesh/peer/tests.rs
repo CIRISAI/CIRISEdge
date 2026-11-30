@@ -304,21 +304,20 @@ fn peer_link_open_frame_has_golden_bytes_and_strict_decoding() {
     assert!(decode_link_open(&ver).is_err());
 }
 
-/// Would catch a link id that is not the stated hash, or that ignores one of
-/// its three inputs or their order.
+/// Would catch a link id that is not the stated labelled hash, or that
+/// ignores one of its three inputs or their order. The known answer is the
+/// one minted independently for nonce 0x00.., dialler 0x10.., dialled 0x20..
 #[test]
-fn peer_link_id_is_the_stated_hash_of_both_destinations_and_the_nonce() {
-    let (d, e, n) = ([1u8; 16], [2u8; 16], [3u8; 16]);
-    let mut h = Sha256::new();
-    h.update(b"ciris-edge/mesh-link/v1");
-    h.update(d);
-    h.update(e);
-    h.update(n);
-    let full = h.finalize();
-    assert_eq!(&link_id(&d, &e, &n).0[..], &full[..16]);
-    assert_ne!(link_id(&e, &d, &n), link_id(&d, &e, &n));
-    assert_ne!(link_id(&d, &e, &[4; 16]), link_id(&d, &e, &n));
-    assert_ne!(link_id(&d, &[5; 16], &n), link_id(&d, &e, &n));
+fn peer_link_id_is_the_labelled_cde_hash_with_its_known_answer() {
+    let seq = |from: u8| -> [u8; 16] { std::array::from_fn(|i| from + i as u8) };
+    let (n, d, e) = (seq(0x00), seq(0x10), seq(0x20));
+    let id = link_id(&n, &d, &e);
+    let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, "d0032d64aff484a46b44c5a223fd2b96");
+    assert_ne!(link_id(&n, &e, &d), id);
+    assert_ne!(link_id(&d, &n, &e), id);
+    assert_ne!(link_id(&[4; 16], &d, &e), id);
+    assert_ne!(link_id(&n, &d, &[5; 16]), id);
 }
 
 // ------------------------------------------------------- bring-up, pairs

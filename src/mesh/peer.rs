@@ -105,6 +105,13 @@
 //! 6. Hello statements are applied in order and the store's outcomes are
 //!    counted, never interpreted.
 //!
+//! # Accepted wire
+//!
+//! Two frames of this module are accepted wire, fixed by the specification's
+//! authors: the hello set's magic `CMHL` (see [`super::frame`]) and the
+//! 37-byte `CLNK` link-open frame below. The link id is labelled
+//! `CEG-link-id/1` ([`link_id`]).
+//!
 //! # The link-open frame
 //!
 //! `CLNK`, version `0x01`, a 16-byte nonce, the dialler's 16-byte destination
@@ -145,7 +152,7 @@ pub const DEFAULT_PROMOTION_TIMEOUT_MS: u64 = 15_000;
 /// The peer a statement is applied `from` before the link is attributed.
 pub const UNATTRIBUTED_PEER: &str = "link:unattributed";
 
-const LINK_ID_LABEL: &[u8] = b"ciris-edge/mesh-link/v1";
+const LINK_ID_LABEL: &str = "CEG-link-id/1";
 const INBOUND_CAPACITY: usize = 256;
 const OUTBOUND_CAPACITY: usize = 256;
 const TASK_BACKLOG: usize = 1024;
@@ -190,19 +197,21 @@ impl PeerError {
     }
 }
 
-/// The link id both ends derive: the first 16 bytes of SHA-256 over
-/// `"ciris-edge/mesh-link/v1"`, the dialler's destination (`from`), the
-/// dialled destination (`to`) and the dialler's nonce.
+/// The link id both ends derive: the first 16 bytes of
+/// `SHA-256(CDE(["CEG-link-id/1", nonce, dialler, dialled]))`, an array of
+/// one text and three 16-byte strings, encoded with `ciris_verify_core::cde`.
 ///
 /// The link layer's own handle differs at each end, so it cannot be used.
 #[must_use]
-pub fn link_id(from: &[u8; 16], to: &[u8; 16], nonce: &[u8; 16]) -> LinkId {
-    let mut h = Sha256::new();
-    h.update(LINK_ID_LABEL);
-    h.update(from);
-    h.update(to);
-    h.update(nonce);
-    let d = h.finalize();
+pub fn link_id(nonce: &[u8; 16], dialler: &[u8; 16], dialled: &[u8; 16]) -> LinkId {
+    use ciris_verify_core::cde::{encode, Value};
+    let v = Value::Array(vec![
+        Value::Text(LINK_ID_LABEL.to_owned()),
+        Value::Bytes(nonce.to_vec()),
+        Value::Bytes(dialler.to_vec()),
+        Value::Bytes(dialled.to_vec()),
+    ]);
+    let d = Sha256::digest(encode(&v));
     let mut id = [0u8; 16];
     id.copy_from_slice(&d[..16]);
     LinkId(id)
@@ -679,7 +688,7 @@ impl LinkSession {
         };
         let mut nonce = [0u8; 16];
         self.rng.fill_bytes(&mut nonce);
-        self.link_id = Some(link_id(&self.node.destination, &dialled, &nonce));
+        self.link_id = Some(link_id(&nonce, &self.node.destination, &dialled));
         out.push(SessionAction::SendRaw(
             encode_link_open(&nonce, &self.node.destination).to_vec(),
         ));
@@ -744,7 +753,7 @@ impl LinkSession {
         }
         self.peer_dest = Some(dialler);
         self.link_open_seen = true;
-        self.link_id = Some(link_id(&dialler, &self.node.destination, &nonce));
+        self.link_id = Some(link_id(&nonce, &dialler, &self.node.destination));
         Vec::new()
     }
 
