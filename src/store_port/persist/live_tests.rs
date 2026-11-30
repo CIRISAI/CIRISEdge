@@ -1233,20 +1233,7 @@ async fn two_nodes_exchange(seeds: (u8, u8), net_seed: u64, a_dials_b: bool, b_d
             served.items.iter().any(|i| i.object_id.is_some()),
             "and it includes the bundle"
         );
-        for item in &served.items {
-            assert!(
-                at_node.store.has(&item.statement_id).await.unwrap(),
-                "{who} holds every statement the other serves ({})",
-                item.kind
-            );
-            let got = at_node
-                .store
-                .get(&item.statement_id)
-                .await
-                .unwrap()
-                .expect("held statement reads back");
-            assert_eq!(&*got.bytes, &*item.bytes, "byte for byte ({})", item.kind);
-        }
+        holds_what_is_served(&at_node.store, &served, who).await;
     }
     for t in [&ta, &tb] {
         assert_eq!(
@@ -1345,11 +1332,46 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
 /// closes one link; on the merged runtime the accord set is sent once, on the
 /// link that is then closed, so none is received on the survivor (counts:
 /// accord rows/objects sent, none received, replication started once and
-/// skipped once). Ignored until the runtime sends the accord set on the
-/// surviving link; NOT weakened.
+/// skipped once). It fails until the runtime sends the accord set on the
+/// surviving link; it is NOT ignored and NOT weakened (the runtime owner's to
+/// fix).
 #[tokio::test]
 async fn node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set() {
     two_nodes_exchange((0xc3, 0xc4), 3, true, true).await;
+}
+
+/// Every statement of `served` is held by `at`, byte for byte, read through
+/// the adapter: a row by `get`, and a bundle statement (a signed object, which
+/// `get` does not return: it has no row id) by `has` and by the bytes `at`'s
+/// own `accord_set` then serves under the same statement id.
+async fn holds_what_is_served(at: &PersistStore, served: &crate::store_port::AccordSet, who: &str) {
+    let mine: BTreeMap<StatementId, Arc<[u8]>> = at
+        .accord_set(64, 262_144)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| (i.statement_id, i.bytes))
+        .collect();
+    for item in &served.items {
+        assert!(
+            at.has(&item.statement_id).await.unwrap(),
+            "{who} holds every statement served ({})",
+            item.kind
+        );
+        let bytes: Arc<[u8]> = if item.object_id.is_some() {
+            mine.get(&item.statement_id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{who} serves the object statement ({})", item.kind))
+        } else {
+            at.get(&item.statement_id)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{who} reads back the row ({})", item.kind))
+                .bytes
+        };
+        assert_eq!(&*bytes, &*item.bytes, "byte for byte ({})", item.kind);
+    }
 }
 
 /// The object id of the genesis bundle a store serves in its accord set, from
@@ -1426,15 +1448,7 @@ async fn node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_me
         served.items.iter().any(|i| i.object_id.is_some()),
         "A serves the bundle"
     );
-    for item in &served.items {
-        let got = b
-            .store
-            .get(&item.statement_id)
-            .await
-            .unwrap()
-            .unwrap_or_else(|| panic!("B holds every statement A serves ({})", item.kind));
-        assert_eq!(&*got.bytes, &*item.bytes, "byte for byte ({})", item.kind);
-    }
+    holds_what_is_served(&b.store, &served, "b").await;
     assert!(
         in_force(&b.store).await.contains(&oid),
         "genesis_in_force on B reports the bundle: rooted by A over the mesh"
