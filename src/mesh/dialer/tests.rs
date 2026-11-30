@@ -53,9 +53,20 @@ fn cfg() -> DialerConfig {
 }
 
 fn attr(dest: u8, link: u64, initiator: bool, now_ms: u64) -> DialEvent {
+    attr_id(
+        dest,
+        link,
+        [u8::try_from(link).unwrap_or(0); 16],
+        initiator,
+        now_ms,
+    )
+}
+
+fn attr_id(dest: u8, link: u64, link_id: [u8; 16], initiator: bool, now_ms: u64) -> DialEvent {
     DialEvent::LinkAttributed {
         destination: d(dest),
         link: LinkHandle(link),
+        link_id,
         initiator,
         now_ms,
     }
@@ -370,14 +381,97 @@ fn every_call_names_the_earliest_pending_timer_and_none_when_idle() {
     assert!(wake(&a).is_some());
 }
 
-/// Catches the rule 1 tie: both links dialled by the same end keep the first.
+/// Catches two ends that disagree when the SAME end dialled both links: the
+/// lower link id, known to both, is kept at both ends, in both orders.
 #[test]
-fn two_links_dialled_by_the_same_end_keep_the_first_attributed() {
+fn two_links_dialled_by_the_same_end_keep_the_lower_link_id_at_both_ends() {
+    let (low, high) = ([1u8; 16], [2u8; 16]);
+    for order in [[0usize, 1], [1, 0]] {
+        // Node 1 dialled both. At node 1 the handles are 10 (low id), 11 (high).
+        // At node 2 they are 20 (low id), 21 (high).
+        let mut a = Dialer::new(d(1), cfg());
+        let mut b = Dialer::new(d(2), cfg());
+        let a_evs = [attr_id(2, 10, low, true, 5), attr_id(2, 11, high, true, 5)];
+        let b_evs = [
+            attr_id(1, 20, low, false, 5),
+            attr_id(1, 21, high, false, 5),
+        ];
+        for i in order {
+            a.on(a_evs[i]);
+            b.on(b_evs[i]);
+        }
+        assert_eq!(a.links(), vec![(LinkHandle(10), d(2))], "{order:?}");
+        assert_eq!(b.links(), vec![(LinkHandle(20), d(1))], "{order:?}");
+    }
+}
+
+/// Catches the trace that killed both links: a dial whose bring-up outlasts
+/// every timer must never be dialled a second time.
+#[test]
+fn a_raw_link_is_never_dialled_again_however_long_bring_up_takes() {
     let mut x = Dialer::new(d(1), cfg());
-    x.on(attr(2, 10, true, 1));
-    let a = x.on(attr(2, 11, true, 2));
-    assert_eq!(closes(&a), vec![(LinkHandle(11), DUPLICATE_LINK)]);
-    assert_eq!(x.links(), vec![(LinkHandle(10), d(2))]);
+    assert_eq!(dials(&x.on(heard(2, 0))), vec![d(2)]);
+    x.on(DialEvent::DialResult {
+        destination: d(2),
+        ok: true,
+        now_ms: 10,
+    });
+    // Far past the redial delay, the announce interval and the backoff cap.
+    for t in [2_000, 100_000, 400_000, 10_000_000, 1_000_000_000] {
+        let a = x.on(DialEvent::Tick { now_ms: t });
+        assert!(dials(&a).is_empty(), "dialled again at {t}");
+        x.on(heard(2, t));
+        let a = x.on(DialEvent::WantPeer { destination: d(2) });
+        assert!(dials(&a).is_empty(), "dialled again at {t} after a want");
+    }
+    // No timer waits on a raw destination.
+    let a = x.on(DialEvent::Tick {
+        now_ms: 1_000_000_001,
+    });
+    assert!(wake(&a).is_none_or(|w| w > 1_000_000_001));
+    // Attribution ends the raw state.
+    x.on(attr(2, 1, true, 1_000_000_002));
+    assert!(dials(&x.on(DialEvent::Tick {
+        now_ms: 2_000_000_000
+    }))
+    .is_empty());
+}
+
+/// Catches a raw link that closes before attribution and is either never
+/// redialled or redialled at once.
+#[test]
+fn a_raw_link_closed_before_attribution_is_a_failed_dial_with_a_backed_off_redial() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(heard(2, 0));
+    x.on(DialEvent::DialResult {
+        destination: d(2),
+        ok: true,
+        now_ms: 10,
+    });
+    let a = x.on(DialEvent::RawLinkClosed {
+        destination: d(2),
+        now_ms: 5_000,
+    });
+    assert!(dials(&a).is_empty());
+    let w = wake(&a).expect("a redial is pending");
+    assert!((5_000 + 800..=5_000 + 1_200).contains(&w), "{w}");
+    assert_eq!(dials(&x.on(DialEvent::Tick { now_ms: w })), vec![d(2)]);
+    // A second one backs off longer; a stray close with no raw link does nothing.
+    x.on(DialEvent::DialResult {
+        destination: d(2),
+        ok: true,
+        now_ms: w,
+    });
+    let a = x.on(DialEvent::RawLinkClosed {
+        destination: d(2),
+        now_ms: w,
+    });
+    assert!(wake(&a).unwrap() - w >= 1_600);
+    let a = x.on(DialEvent::RawLinkClosed {
+        destination: d(2),
+        now_ms: w + 1,
+    });
+    assert!(dials(&a).is_empty());
 }
 
 /// Catches a closed link that is never redialled, or redialled with no wait.

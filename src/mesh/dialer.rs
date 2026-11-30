@@ -8,10 +8,11 @@
 //!
 //! 1. **One link per peer.** When two attributed links to one destination
 //!    exist (both ends dialled at once), both ends close the same one without
-//!    talking: the link whose dialler has the lower destination hash (compared
-//!    as 16 bytes) is kept. If both links were dialled by the same end, the
-//!    one attributed first is kept; the two ends can disagree on that, and the
-//!    surviving link is then whichever closes last.
+//!    talking. If the two links have different diallers, the link whose
+//!    dialler has the lower destination hash (compared as 16 bytes) is kept. If
+//!    the same end dialled both (a second dial raced the first), the link with
+//!    the lower `link_id` is kept; bring-up derives that id identically at
+//!    both ends, so both agree. Equal ids keep the one attributed first.
 //! 2. **No self-dials, no double dials.** A destination with a link or a dial
 //!    in flight is not dialled. At most `max_dials_in_flight` run at once.
 //!    Preferred destinations go first, then wanted ones, then announced ones,
@@ -37,9 +38,11 @@
 //! 7. **One wake.** Every call returns a [`DialAction::WakeAt`] for the
 //!    earliest pending timer, and none when nothing is pending.
 //!
-//! A dial whose result is `ok` is followed by `redial_min_ms` of grace in
-//! which the destination is not dialled again: its link is raw until the
-//! handshake attributes it.
+//! A dial whose result is `ok` leaves the destination `Raw`: a link exists but
+//! is not attributed yet. A raw destination is never dialled, however long
+//! bring-up takes (this is state, not a time window). It leaves that state when
+//! its link is attributed, or on [`DialEvent::RawLinkClosed`], which counts as
+//! a failed dial. Inbound raw links are unknown here until attributed.
 
 use std::collections::HashMap;
 
@@ -136,8 +139,18 @@ pub enum DialEvent {
         destination: [u8; 16],
         /// The link.
         link: LinkHandle,
+        /// The id bring-up derived for the link, the same at both ends.
+        link_id: [u8; 16],
         /// Whether this node dialled it.
         initiator: bool,
+        /// Now.
+        now_ms: u64,
+    },
+    /// The raw link of a successful dial closed, or bring-up timed out,
+    /// before the link was attributed.
+    RawLinkClosed {
+        /// The dialled destination.
+        destination: [u8; 16],
         /// Now.
         now_ms: u64,
     },
@@ -189,7 +202,7 @@ pub enum DialAction {
     },
 }
 
-// Four independent facts about one destination, not a state machine.
+// Five independent facts about one destination, not a state machine.
 #[allow(clippy::struct_excessive_bools)]
 struct Peer {
     prefer: bool,
@@ -200,6 +213,7 @@ struct Peer {
     next_try: u64,
     in_flight: bool,
     dropped: bool,
+    raw: bool,
     linked: u32,
 }
 
@@ -214,6 +228,7 @@ impl Peer {
             next_try: 0,
             in_flight: false,
             dropped: false,
+            raw: false,
             linked: 0,
         }
     }
@@ -232,6 +247,7 @@ impl Peer {
 struct Link {
     dest: [u8; 16],
     initiator: bool,
+    wire_id: [u8; 16],
     wanted_seq: u64,
     attributed_seq: u64,
 }
@@ -337,11 +353,24 @@ impl Dialer {
             DialEvent::LinkAttributed {
                 destination,
                 link,
+                link_id,
                 initiator,
                 now_ms,
             } => {
                 self.now = now_ms;
-                self.attributed(destination, link, initiator, &mut out);
+                self.attributed(destination, link, link_id, initiator, &mut out);
+            }
+            DialEvent::RawLinkClosed {
+                destination,
+                now_ms,
+            } => {
+                self.now = now_ms;
+                if self.peers.get(&destination).is_some_and(|p| p.raw) {
+                    if let Some(p) = self.peers.get_mut(&destination) {
+                        p.raw = false;
+                    }
+                    self.failed(destination, &mut out);
+                }
             }
             DialEvent::LinkClosed { link, now_ms } => {
                 self.now = now_ms;
@@ -399,7 +428,7 @@ impl Dialer {
         let victim = self
             .peers
             .iter()
-            .filter(|(_, p)| !p.prefer && !p.in_flight && p.linked == 0)
+            .filter(|(_, p)| !p.prefer && !p.in_flight && !p.raw && p.linked == 0)
             .min_by_key(|(_, p)| (p.wanted, p.touch))
             .map(|(d, _)| *d);
         match victim {
@@ -458,22 +487,26 @@ impl Dialer {
     }
 
     fn dial_result(&mut self, dest: [u8; 16], ok: bool, out: &mut Vec<DialAction>) {
-        let Some(fails) = self.peers.get(&dest).map(|p| p.fails) else {
+        let Some(p) = self.peers.get_mut(&dest) else {
             return;
         };
-        let now = self.now;
+        p.in_flight = false;
         if ok {
-            let grace = self.cfg.redial_min_ms;
-            if let Some(p) = self.peers.get_mut(&dest) {
-                p.in_flight = false;
-                p.next_try = now.saturating_add(grace);
-            }
+            // A raw link exists: no new dial until it is attributed or closed.
+            p.raw = true;
             return;
         }
-        let fails = fails + 1;
+        self.failed(dest, out);
+    }
+
+    /// One more consecutive failure for `dest`: back off, or give up.
+    fn failed(&mut self, dest: [u8; 16], out: &mut Vec<DialAction>) {
+        let Some(fails) = self.peers.get(&dest).map(|p| p.fails + 1) else {
+            return;
+        };
         let delay = self.backoff(fails - 1);
+        let now = self.now;
         if let Some(p) = self.peers.get_mut(&dest) {
-            p.in_flight = false;
             p.fails = fails;
             if !p.prefer && fails >= GIVE_UP_AFTER {
                 p.dropped = true;
@@ -505,6 +538,7 @@ impl Dialer {
         &mut self,
         dest: [u8; 16],
         link: LinkHandle,
+        link_id: [u8; 16],
         initiator: bool,
         out: &mut Vec<DialAction>,
     ) {
@@ -514,6 +548,7 @@ impl Dialer {
         let new = Link {
             dest,
             initiator,
+            wire_id: link_id,
             wanted_seq: self.seq,
             attributed_seq: self.seq,
         };
@@ -529,7 +564,13 @@ impl Dialer {
                 continue;
             };
             let (d_old, d_new) = (self.dialler(old), self.dialler(&new));
-            let new_wins = d_new < d_old;
+            let new_wins = if d_new == d_old {
+                // The same end dialled both: the lower link id, which both
+                // ends know; equal ids keep the first.
+                new.wire_id < old.wire_id
+            } else {
+                d_new < d_old
+            };
             if new_wins {
                 self.remove_link(h);
                 out.push(DialAction::CloseLink {
@@ -554,6 +595,7 @@ impl Dialer {
             p.fails = 0;
             p.dropped = false;
             p.in_flight = false;
+            p.raw = false;
             p.linked += 1;
         }
         self.links.insert(link, new);
@@ -639,6 +681,7 @@ impl Dialer {
                 .filter(|(d, p)| {
                     **d != self.own
                         && !p.in_flight
+                        && !p.raw
                         && !p.dropped
                         && p.linked == 0
                         && p.next_try <= now
@@ -671,6 +714,7 @@ impl Dialer {
         for (d, p) in &self.peers {
             if *d != self.own
                 && !p.in_flight
+                && !p.raw
                 && !p.dropped
                 && p.linked == 0
                 && p.next_try > self.now
