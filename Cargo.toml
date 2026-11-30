@@ -472,7 +472,7 @@ publish = false
 # 45.1.7: persist v61.4.2 (tag; commit 213a1c86): the capsule proxy routes 34 FederationDirectory methods it refused before
 # (list_live_consent_grants_by among them); wire-compatible, DIRECTORY_ABI_VERSION 13, DirectoryOp variants appended. No migration.
 # 45.3.0: leviculum v0.34.0+ciris.5 by tag; persist and Verify unchanged. 45.2.1: no pin moved. 45.2.0: leviculum v0.34.0+ciris.4 by tag; persist and Verify unchanged. 45.1.10: persist v61.4.4 (tag; commit 5ef264f3) moves every Verify pin to v22.2.4. 45.1.9: persist v61.4.3 (tag; commit 157ee52c): MAX_CALLER_LABELS 32 -> 128 and TelemetrySnapshot.caller_label_refusals; telemetry only. No migration.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "97314e9911d9483ef59fef77c2dbfc2fb256af3d", features = ["sqlite", "encrypted-kv", "host"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "a7854619e3e2d32f215240aeca3b612aa65fdc21", features = ["sqlite", "encrypted-kv", "host"] }
 # Keyring — Ed25519 + ML-DSA-65 hardware/software signers used by
 # Edge::send and Edge::send_durable to sign outbound envelopes.
 # v0.13.0 — bumped to v4.0.0 in lockstep with persist v3.0.0. Both
@@ -1227,7 +1227,7 @@ async-trait        = "0.1"
 # two `ciris-verify-core` cdylibs — the empty-stdout SIGSEGV class).
 # v38.6.0 (CIRISPersist#774) — held in lockstep with the runtime pin above
 # through the RC-adopt and back onto `tag`. These two move together, always.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "97314e9911d9483ef59fef77c2dbfc2fb256af3d", features = ["sqlite", "cirisnode", "classify", "scrub", "encrypted-kv", "test-anchor", "host"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "a7854619e3e2d32f215240aeca3b612aa65fdc21", features = ["sqlite", "cirisnode", "classify", "scrub", "encrypted-kv", "test-anchor", "host"] }
 
 [lints.rust]
 # v0.9.2 (CIRISEdge#22 cohabitation) — relaxed from `forbid` to `deny`.
