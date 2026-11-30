@@ -773,12 +773,9 @@ async fn store_port_live_the_accord_set_is_the_bundle_then_what_it_cites() {
         raw.lacks.len(),
         raw.cited_other.len()
     );
-    let out = live.store.accord_set_impl(64, 262_144).await.unwrap();
-    println!(
-        "store_port_live ACCORD out by_kind={:?} items={}",
-        out.by_kind,
-        out.items.len()
-    );
+    let out = live.store.accord_set(64, 262_144).await.unwrap();
+    let by = |k: &str| out.items.iter().filter(|i| &*i.kind == k).count();
+    println!("store_port_live ACCORD out items={}", out.items.len());
     assert_eq!(out.items.len(), raw.items.len());
     assert!(out
         .items
@@ -789,13 +786,13 @@ async fn store_port_live_the_accord_set_is_the_bundle_then_what_it_cites() {
         out.items.windows(2).all(|w| w[0].rank <= w[1].rank),
         "rank 0 before rank 1"
     );
-    assert_eq!(out.by_kind[0], 3, "the bundle's three statements");
+    assert_eq!(by("bundle"), 3, "the bundle's three statements");
     assert!(
         kinds[..3].iter().all(|k| *k == AccordKind::Bundle),
         "the bundle first"
     );
-    assert_eq!(out.by_kind[1], 4, "its four cited key records");
-    assert_eq!(out.by_kind[2], 1, "the seat binding");
+    assert_eq!(by("cited_record"), 4, "its four cited key records");
+    assert_eq!(by("cited_binding"), 1, "the seat binding");
     assert!(!out.truncated);
 }
 
@@ -804,15 +801,185 @@ async fn store_port_live_the_accord_set_is_the_bundle_then_what_it_cites() {
 #[tokio::test]
 async fn store_port_live_a_bound_under_the_bundle_returns_no_partial_bundle() {
     let live = open(0xa3).await;
-    let out = live.store.accord_set_impl(2, 262_144).await.unwrap();
+    let out = live.store.accord_set(2, 262_144).await.unwrap();
     println!(
-        "store_port_live ACCORD bound 2: items={} by_kind={:?} truncated={} not_included={}",
+        "store_port_live ACCORD bound 2: items={} truncated={} not_included={}",
         out.items.len(),
-        out.by_kind,
         out.truncated,
-        out.not_included
+        out.not_included_count
     );
-    assert_eq!(out.by_kind[0], 0, "no part of the bundle");
+    assert!(
+        out.items.iter().all(|i| &*i.kind != "bundle"),
+        "no part of the bundle"
+    );
     assert!(out.truncated);
-    assert!(out.not_included >= 1);
+    assert!(out.not_included_count >= 1);
+}
+
+// ---- a bundle carried across engines; the start-up reads; a class 2 row --
+
+/// A store on an engine that imports NO genesis at open, so what it holds it
+/// was handed.
+async fn open_pre_genesis(seed_byte: u8) -> Live {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let seed = dir.path().join("seed.bin");
+    let pqc = dir.path().join("pqc.bin");
+    std::fs::write(&seed, [seed_byte; 32]).unwrap();
+    std::fs::write(&pqc, [seed_byte.wrapping_add(100); 32]).unwrap();
+    let signer = Arc::new(
+        LocalSigner::from_config(&LocalSignerConfig {
+            key_id: format!("live-pre-{seed_byte}"),
+            key_path: seed,
+            pqc_key_id: Some(format!("live-pre-pqc-{seed_byte}")),
+            pqc_key_path: Some(pqc),
+        })
+        .expect("signer"),
+    );
+    let dsn = format!("sqlite:///{}", dir.path().join("store.db").display());
+    let engine = Engine::with_signer_pre_genesis(signer, &dsn)
+        .await
+        .expect("pre-genesis engine opens");
+    Live {
+        store: PersistStore::new(Arc::new(engine)),
+        dir,
+    }
+}
+
+/// Engine A's accord set is applied, item by item in order, to an engine B
+/// that holds no genesis, exactly as the receiving session does: `apply(from,
+/// bytes, row)` with the statement id standing in as the row id of a bundle.
+/// Prints the outcome per item kind. B starts empty, so what it admits it was
+/// handed; what it cannot show is whether a bundle is admitted when the
+/// statements arrive in another order or from a second source.
+#[tokio::test]
+async fn store_port_live_an_accord_set_applies_to_an_engine_with_no_genesis() {
+    let a = open(0xb0).await;
+    let b = open_pre_genesis(0xb1).await;
+    assert!(
+        whole_feed(&b.store, 100).await.is_empty(),
+        "B holds nothing at open"
+    );
+    let set = a.store.accord_set(64, 262_144).await.unwrap();
+    let from = PeerRef::new("urn:test:engine-a");
+    let mut tally: BTreeMap<String, usize> = BTreeMap::new();
+    for item in &set.items {
+        let row = item.row_id.unwrap_or(RowId(item.statement_id.0));
+        let out = b.store.apply(&from, item.bytes.clone(), row).await;
+        let label = match &out {
+            Ok(PutOutcome::Admitted) => "Admitted".to_string(),
+            Ok(PutOutcome::AlreadyHeld) => "AlreadyHeld".to_string(),
+            Ok(PutOutcome::Held { waiting_on }) => format!("Held({waiting_on:?})"),
+            Ok(PutOutcome::Waiting { on }) => format!("Waiting({on:?})"),
+            Ok(PutOutcome::Refused { name, retryable }) => {
+                format!("Refused({name}, retryable={retryable})")
+            }
+            Err(e) => format!("PortError({e})"),
+        };
+        println!("store_port_live ACCORD-CARRY {} -> {label}", item.kind);
+        *tally.entry(format!("{} {label}", item.kind)).or_default() += 1;
+    }
+    println!("store_port_live ACCORD-CARRY TALLY {tally:?}");
+    let after = b.store.accord_set(64, 262_144).await.unwrap();
+    println!(
+        "store_port_live ACCORD-CARRY B now serves {} items (A served {})",
+        after.items.len(),
+        set.items.len()
+    );
+}
+
+/// The reads `Mesh::start` makes before its first task spawns (at f681f9f0:
+/// `node_route(me, wall)` and the own route's statements), then the verbs the
+/// first link session asks, in the order it asks them. The first
+/// `Unavailable`, if any, is printed.
+#[tokio::test]
+async fn store_port_live_the_start_up_reads_succeed_on_a_node_with_its_own_route() {
+    use crate::mesh::accord::{MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS};
+    let n = node_with_own_route(0xb2).await;
+    let me = PeerRef::new(&n.key);
+    let wall = i64::try_from(n.asserted_ms).unwrap() + 1_000;
+    let mut first_unavailable: Option<&str> = None;
+    let mut note = |verb: &'static str, ok: bool| {
+        println!(
+            "store_port_live START {verb}: {}",
+            if ok { "answered" } else { "UNAVAILABLE" }
+        );
+        if !ok && first_unavailable.is_none() {
+            first_unavailable = Some(verb);
+        }
+    };
+    // 1. What `start` reads: the own route, and its statements for the hello.
+    let r = n.live.store.node_route(&me, wall).await;
+    let RouteAnswer::Usable { route, .. } = r.as_ref().expect("node_route answered").clone() else {
+        panic!("own route not usable: {r:?}");
+    };
+    note("node_route(me)", r.is_ok());
+    assert!(!route.statements.is_empty(), "the hello has statements");
+    assert!(route.statements.iter().all(|s| !s.bytes.is_empty()));
+    // 2. What the first link session asks of the store.
+    let store = &n.live.store;
+    note(
+        "accord_set",
+        store
+            .accord_set(MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES)
+            .await
+            .is_ok(),
+    );
+    note(
+        "node_at(own destination)",
+        store.node_at(&route.destination_hash, wall).await.is_ok(),
+    );
+    note("since(None)", store.since(None, 100).await.is_ok());
+    let page = store.since(None, 100).await.unwrap();
+    let first = page.items.first().expect("a feed item");
+    note("get", store.get(&first.statement_id).await.is_ok());
+    note("has", store.has(&first.statement_id).await.is_ok());
+    note(
+        "may_receive",
+        store
+            .may_receive(&PeerRef::new("urn:test:peer"), &first.statement_id)
+            .await
+            .is_ok(),
+    );
+    note(
+        "held_reason",
+        store.held_reason(&first.row_id).await.is_ok(),
+    );
+    note(
+        "routes_changed_since",
+        store.routes_changed_since(None, 100).await.is_ok(),
+    );
+    println!("store_port_live START first Unavailable: {first_unavailable:?}");
+    assert_eq!(first_unavailable, None);
+}
+
+/// A row the feed classes as 2 ("everything else"): the engine's own
+/// `emit_attestation_self` of a health score, beside the class 0 key record.
+#[tokio::test]
+#[ignore = "persist cefb94ef: emit_attestation_self states no head and is refused act_names_no_head"]
+async fn store_port_live_an_emitted_score_row_is_feed_class_2() {
+    use ciris_persist::federation::envelope::EnvelopeCore;
+    use ciris_persist::federation::types::{attestation_type, cohort_scope};
+    use ciris_persist::federation::EmitAttestationInput;
+    let (live, _signer) = open_composite(0xb3).await;
+    live.store
+        .engine
+        .register_self_federation_key("node", None, None)
+        .await
+        .expect("key record");
+    let input = EmitAttestationInput::with_envelope(
+        attestation_type::SCORES,
+        EnvelopeCore::from_value(serde_json::json!({ "dimension": "health:liveness:v1" }))
+            .expect("an envelope"),
+        cohort_scope::FEDERATION,
+    );
+    let emitted = live.store.engine.emit_attestation_self(input).await;
+    println!("store_port_live CLASS emit -> {emitted:?}");
+    let feed = whole_feed(&live.store, 1000).await;
+    let mut tally = BTreeMap::new();
+    for i in &feed {
+        *tally.entry(i.class).or_insert(0usize) += 1;
+    }
+    println!("store_port_live CLASS TALLY after emit {tally:?}");
+    assert!(tally.contains_key(&0));
+    assert!(tally.contains_key(&2), "{tally:?}");
 }

@@ -52,10 +52,11 @@ use ciris_persist::federation::edition2::store::{ServedStatement, StatementCurso
 use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 
 use super::{
-    AdoptItem, AdoptOutcome, Audience, BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders,
-    MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, Page, PeerRef, PlanStep, PortError,
-    Published, PutOutcome, ReadAnswer, RefusalName, RouteAnswer, RouteWait, RowId, Statement,
-    StatementId, StorePort, WaitKind, WriteOutcome,
+    AccordItem as PortAccordItem, AccordSet as PortAccordSet, AdoptItem, AdoptOutcome, Audience,
+    BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders, MayReceive, MayServe, MayShow,
+    NodeAtAnswer, NodeRoute, Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer,
+    RefusalName, RouteAnswer, RouteWait, RowId, Statement, StatementId, StorePort, WaitKind,
+    WriteOutcome,
 };
 
 /// The most statements the engine serves in one page, less one, so a page
@@ -80,6 +81,7 @@ pub struct PersistStore {
     route_unusable: AtomicU64,
     audience_waits: AtomicU64,
     audience_lacks: AtomicU64,
+    cited_other: AtomicU64,
     destination_ambiguous: AtomicU64,
 }
 
@@ -98,6 +100,9 @@ pub struct PersistCounters {
     pub store_port_audience_waits: u64,
     /// Rows those waits named, in all.
     pub store_port_audience_lacks: u64,
+    /// Rows an accord bundle cites that are neither a key record nor a route
+    /// binding. The port's accord type has no field for them.
+    pub store_port_accord_cited_other: u64,
     /// Destination reads that found more than one node. Never picked.
     pub store_port_destination_ambiguous: u64,
 }
@@ -112,6 +117,7 @@ impl PersistStore {
             route_unusable: AtomicU64::new(0),
             audience_waits: AtomicU64::new(0),
             audience_lacks: AtomicU64::new(0),
+            cited_other: AtomicU64::new(0),
             destination_ambiguous: AtomicU64::new(0),
         }
     }
@@ -124,6 +130,7 @@ impl PersistStore {
             store_port_route_unusable: self.route_unusable.load(Ordering::Relaxed),
             store_port_audience_waits: self.audience_waits.load(Ordering::Relaxed),
             store_port_audience_lacks: self.audience_lacks.load(Ordering::Relaxed),
+            store_port_accord_cited_other: self.cited_other.load(Ordering::Relaxed),
             store_port_destination_ambiguous: self.destination_ambiguous.load(Ordering::Relaxed),
         }
     }
@@ -381,84 +388,44 @@ fn audience_error(e: &AudienceError) -> PortError {
     }
 }
 
-/// One statement of the accord set, as the port carries it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AccordOutItem {
-    /// The statement's id.
-    pub statement_id: StatementId,
-    /// Its row id; `None` for a signed object (a bundle voice).
-    pub row_id: Option<RowId>,
-    /// The statement as held.
-    pub bytes: Arc<[u8]>,
-    /// 0 for a bundle or halt, 1 for the rest.
-    pub rank: u8,
-}
-
-/// The accord set, as the port carries it. The counts are for telemetry
-/// only: nothing here names a row or a kind.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AccordOut {
-    /// The statements, in the engine's verification order.
-    pub items: Vec<AccordOutItem>,
-    /// Some of the set did not fit the bounds.
-    pub truncated: bool,
-    /// Rows or objects that did not fit.
-    pub not_included: usize,
-    /// Cited rows the engine does not hold.
-    pub lacks: usize,
-    /// Cited rows that are neither a key record nor a route binding.
-    pub cited_other: usize,
-    /// Items by kind: bundle, cited record, cited binding, accord row.
-    pub by_kind: [usize; 4],
-}
-
-/// Map the engine's accord set. Order and bytes are kept as given.
-pub fn accord_out(set: &AccordSet) -> AccordOut {
-    let mut out = AccordOut {
-        truncated: set.truncated,
-        not_included: set.not_included_count,
-        lacks: set.lacks.len(),
-        cited_other: set.cited_other.len(),
-        ..AccordOut::default()
-    };
-    for i in &set.items {
-        out.by_kind[match i.kind {
-            AccordKind::Bundle => 0,
-            AccordKind::CitedRecord => 1,
-            AccordKind::CitedBinding => 2,
-            AccordKind::AccordRow => 3,
-        }] += 1;
-        out.items.push(AccordOutItem {
-            statement_id: StatementId(i.statement_id),
-            row_id: i.row.map(|r| RowId(r.0)),
-            bytes: Arc::from(&i.bytes[..]),
-            rank: i.rank,
-        });
+/// The fixed token for an accord item's kind (telemetry only).
+fn kind_token(k: AccordKind) -> &'static str {
+    match k {
+        AccordKind::Bundle => "bundle",
+        AccordKind::CitedRecord => "cited_record",
+        AccordKind::CitedBinding => "cited_binding",
+        AccordKind::AccordRow => "accord_row",
     }
-    out
+}
+
+/// Map the engine's accord set onto the port's. Order and bytes are kept as
+/// given. `not_included` is folded into its count. `cited_other` has no home
+/// in the port type: it is counted in `cited_other` (the adapter's counter),
+/// not carried.
+pub fn accord_out(set: &AccordSet, cited_other: &AtomicU64) -> PortAccordSet {
+    cited_other.fetch_add(set.cited_other.len() as u64, Ordering::Relaxed);
+    PortAccordSet {
+        items: set
+            .items
+            .iter()
+            .map(|i| PortAccordItem {
+                statement_id: StatementId(i.statement_id),
+                row_id: i.row.map(|r| RowId(r.0)),
+                bytes: Arc::from(&i.bytes[..]),
+                rank: i.rank,
+                kind: Arc::from(kind_token(i.kind)),
+            })
+            .collect(),
+        truncated: set.truncated,
+        not_included_count: set.not_included_count,
+        lacks: set.lacks.iter().map(|r| RowId(r.0)).collect(),
+    }
 }
 
 fn accord_error(e: &AccordError) -> PortError {
     match e {
         AccordError::Directory(d) => port_error(d),
         other => PortError::Corrupt(format!("accord set: {other}")),
-    }
-}
-
-impl PersistStore {
-    /// The statements a stranger must be handed first, within the bounds.
-    /// Not yet the trait method: the trait's shape is being unified, and this
-    /// is the body it will forward to.
-    pub async fn accord_set_impl(
-        &self,
-        max_statements: usize,
-        max_bytes: usize,
-    ) -> Result<AccordOut, PortError> {
-        let dir = self.dir();
-        let set = accord_set(dir.as_ref(), max_statements, max_bytes)
-            .await
-            .map_err(|e| accord_error(&e))?;
-        Ok(accord_out(&set))
     }
 }
 
@@ -920,6 +887,18 @@ impl StorePort for PersistStore {
         Ok(Some((StatementId(s), RowId(r.0))))
     }
 
+    async fn accord_set(
+        &self,
+        max_statements: usize,
+        max_bytes: usize,
+    ) -> Result<PortAccordSet, PortError> {
+        let dir = self.dir();
+        let set = accord_set(dir.as_ref(), max_statements, max_bytes)
+            .await
+            .map_err(|e| accord_error(&e))?;
+        Ok(accord_out(&set, &self.cited_other))
+    }
+
     async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError> {
         let dir = self.dir();
         match route_of_node(dir.as_ref(), &node.0, at_ms, None).await {
@@ -1329,7 +1308,8 @@ mod store_port_persist_tests {
             cited_other: vec![EngineRowId([9; 32])],
             lacks: vec![EngineRowId([8; 32]), EngineRowId([7; 32])],
         };
-        let out = accord_out(&set);
+        let other = AtomicU64::new(0);
+        let out = accord_out(&set, &other);
         assert_eq!(
             out.items
                 .iter()
@@ -1341,15 +1321,14 @@ mod store_port_persist_tests {
         assert_eq!(out.items[1].row_id, Some(RowId([2; 32])));
         assert_eq!(&*out.items[2].bytes, &[3, 3, 3]);
         assert_eq!(
-            (
-                out.truncated,
-                out.not_included,
-                out.lacks,
-                out.cited_other,
-                out.by_kind
-            ),
-            (true, 4, 2, 1, [1, 1, 1, 0])
+            out.items.iter().map(|i| &*i.kind).collect::<Vec<_>>(),
+            vec!["bundle", "cited_record", "cited_binding"]
         );
+        assert_eq!(
+            (out.truncated, out.not_included_count, out.lacks.len()),
+            (true, 4, 2)
+        );
+        assert_eq!(other.load(Ordering::Relaxed), 1);
     }
 
     /// Breaks if a wait on rows is read as "not a member", or a member loses
