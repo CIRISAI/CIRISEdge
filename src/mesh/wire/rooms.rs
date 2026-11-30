@@ -173,7 +173,7 @@ pub enum RoomsOut {
 
 #[derive(Default)]
 struct Wire {
-    /// Room -> time of the first removal in the open window.
+    /// Room -> the time its mint is due (first removal + the coalescing window).
     pending: BTreeMap<String, u64>,
     /// Room -> archive window in ms (`None` retains for ever).
     archive: BTreeMap<String, Option<u64>>,
@@ -428,11 +428,12 @@ impl RoomsWire {
         let mut w = self.w();
         w.bump("rooms_removal_noted");
         if w.pending.len() >= self.cfg.max_pending && !w.pending.contains_key(&room.0) {
-            // Over the bound: due at once (the earliest possible time).
-            w.pending.insert(room.0.clone(), 0);
+            // Over the bound: due at the next tick.
+            w.pending.insert(room.0.clone(), now_ms);
             w.bump("rooms_pending_full");
         } else {
-            w.pending.entry(room.0.clone()).or_insert(now_ms);
+            let due_at = now_ms.saturating_add(self.cfg.coalesce_ms);
+            w.pending.entry(room.0.clone()).or_insert(due_at);
         }
         Ok(())
     }
@@ -462,7 +463,7 @@ impl RoomsWire {
             let due: Vec<String> = w
                 .pending
                 .iter()
-                .filter(|(_, first)| now_ms >= first.saturating_add(self.cfg.coalesce_ms))
+                .filter(|(_, due_at)| now_ms >= **due_at)
                 .map(|(r, _)| r.clone())
                 .collect();
             for r in due {

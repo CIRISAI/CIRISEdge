@@ -2450,6 +2450,13 @@ impl MeshHandle {
             )
             .await
             .map(|d: Dialled| d.link)
+            .inspect_err(|e| {
+                // HOOKUP anchor: a refused dial is a refusal in the runtime's
+                // totals too (a wait is not).
+                if let DialError::Link(le) = e {
+                    sh.rec.refused(le.token(), Scope::Node);
+                }
+            })
     }
 
     /// What the contact-code dials have to tell the host (waits, keying,

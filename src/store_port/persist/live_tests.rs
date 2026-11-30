@@ -994,94 +994,6 @@ impl ProofVerifier for NoVerifier {
     }
 }
 
-/// A node on a real engine: its key, its destination, its link seed and the
-/// store the mesh runs on.
-struct RealNode {
-    store: Arc<PersistStore>,
-    _dir: tempfile::TempDir,
-    key: String,
-    dest: [u8; 16],
-    seed: [u8; 32],
-    record: Vec<u8>,
-    route: Vec<u8>,
-}
-
-/// A node with its own key record and route row from the engine's producers,
-/// whose route states the REAL static link key of `seed` as its transit key
-/// and a destination derived from its transport keys.
-async fn real_node(seed_byte: u8) -> RealNode {
-    let (live, signer) = open_composite(seed_byte).await;
-    let key = live
-        .store
-        .engine
-        .register_self_federation_key("node", None, None)
-        .await
-        .expect("key record");
-    let dir = live.store.engine.federation_directory();
-    let record = dir
-        .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, &key)
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    let link_seed = [seed_byte; 32];
-    let transit = SoftStatic::from_seed(&link_seed).public().to_vec();
-    let (x, ed) = (vec![seed_byte; 32], vec![seed_byte.wrapping_add(1); 32]);
-    let dest = ciris_verify_core::transport_binding::compute_destination_hash(
-        "ciris.federation",
-        &["serve".to_string()],
-        &x,
-        &ed,
-    )
-    .expect("destination derives");
-    let terms = BindTerms {
-        author: key.clone(),
-        identity_key_id: key.clone(),
-        occurrence_key_id: key.clone(),
-        device_class: "server".into(),
-        asserted_at_ms: now_ms(),
-        transport: Some(BindTransport {
-            reticulum_x25519_pubkey: x,
-            reticulum_ed25519_pubkey: ed,
-            app_name: "ciris.federation".into(),
-            aspects: vec!["serve".into()],
-            transit_xwing_pubkey: Some(transit),
-            onion_hop_xwing_pubkey: None,
-        }),
-        head: Some(EngineRow::of_statement(&record).unwrap()),
-        ..Default::default()
-    };
-    let out = publish_bind(dir.as_ref(), Some(&signer), Some(&signer), &terms)
-        .await
-        .unwrap_or_else(|e| panic!("publish_bind: {} / {e}", e.kind()));
-    assert!(out.landed);
-    let Live { store, dir: tmp } = live;
-    RealNode {
-        store: Arc::new(store),
-        _dir: tmp,
-        key,
-        dest,
-        seed: link_seed,
-        record,
-        route: out.own_voice.unwrap(),
-    }
-}
-
-/// The 32-byte thumbprint inside an identity reference
-/// (`urn:ietf:params:oauth:ckt:sha-256:<base64url>`): how the reference is
-/// formed from a key thumbprint, read back. The tree has no other reader.
-fn thumbprint_of_ref(key: &str) -> [u8; 32] {
-    use base64::Engine as _;
-    let rest = key
-        .strip_prefix("urn:ietf:params:oauth:ckt:sha-256:")
-        .expect("the node key is an identity reference");
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(rest)
-        .expect("the thumbprint is base64url");
-    <[u8; 32]>::try_from(bytes.as_slice()).expect("the thumbprint is 32 bytes")
-}
-
 fn mesh_config(
     n: &RealNode,
     layer: Arc<dyn crate::mesh::link::LinkLayer>,
@@ -1091,7 +1003,7 @@ fn mesh_config(
         store: n.store.clone(),
         layer,
         me: PeerRef::new(&n.key),
-        own_kid: thumbprint_of_ref(&n.key),
+        own_kid: n.kid,
         link_keys: NodeLinkKeys {
             transit: StaticKeySource::Seed(Zeroizing::new(n.seed)),
             onion_hop: None,
@@ -1201,18 +1113,38 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
             t.keys().all(|k| !k.contains("refus")),
             "no refusal of any kind: {t:?}"
         );
-        // `accord_frames_to_send_first` has no production caller in this tree
-        // (only the driver's own tests call it): no accord frame goes out after
-        // the handshake. This flips when the runtime sends them first.
-        assert!(
-            t.keys().all(|k| !k.starts_with("mesh_accord_")),
-            "no post-handshake accord frame token: {t:?}"
-        );
-        // The genesis bundle has no row id, so the hello skips and COUNTS it.
-        assert!(
-            t.get("mesh_peer_accord_no_row_id").copied().unwrap_or(0) >= 1,
-            "{t:?}"
-        );
+        // The runtime sends the accord set after the handshake: its rows as
+        // Row frames and the genesis bundle whole as one object frame. Each
+        // end sends and receives them, and its REAL store keeps them: the
+        // genesis both engines already hold is `already held`, the object
+        // goes through `apply_object` and is applied. Nothing is dropped,
+        // refused, left outside the window or over a bound.
+        for token in [
+            "mesh_accord_window_opened",
+            "mesh_accord_row_sent",
+            "mesh_accord_row_received",
+            "mesh_accord_object_sent",
+            "mesh_accord_object_received",
+            "mesh_accord_object_applied",
+        ] {
+            assert!(
+                t.get(token).copied().unwrap_or(0) >= 1,
+                "{token} expected: {t:?}"
+            );
+        }
+        for token in [
+            "mesh_accord_row_not_kept",
+            "mesh_accord_row_over_bound",
+            "mesh_accord_object_dropped",
+            "mesh_accord_object_outside_window",
+            "mesh_accord_object_over_bound",
+            "mesh_accord_object_refused",
+            "mesh_accord_object_too_large",
+            "mesh_accord_unavailable",
+            "mesh_accord_truncated",
+        ] {
+            assert_eq!(t.get(token).copied().unwrap_or(0), 0, "{token}: {t:?}");
+        }
     }
     let mut feeds = Vec::new();
     for (at_node, other) in [(&a, &b), (&b, &a)] {

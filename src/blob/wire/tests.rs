@@ -383,11 +383,37 @@ fn truncated_trailing_unknown_magic_and_version_are_refused() {
     assert_eq!(BlobFrame::peek_magic(b"CBPC\x01"), Some(BLOB_PIECE_MAGIC));
 }
 
-/// The four magics collide with no mesh frame magic.
+/// The four blob magics collide with no OTHER mesh frame magic, and since the
+/// codec is folded into `mesh::frame::Frame` they ARE mesh frame magics:
+/// `is_mesh_frame` answers true for each, so the link layer routes them.
 #[test]
-fn the_blob_magics_collide_with_no_mesh_magic() {
-    for m in ALL_BLOB_MAGICS {
-        assert!(!crate::mesh::frame::is_mesh_frame(&m), "{m:?}");
+fn the_blob_magics_collide_with_no_other_mesh_magic_and_are_mesh_frame_magics() {
+    use crate::mesh::frame as f;
+    let others = [
+        f::HELLO_MAGIC,
+        f::HAVE_MAGIC,
+        f::WANT_MAGIC,
+        f::ROW_MAGIC,
+        f::MISS_MAGIC,
+        f::REQUEST_MAGIC,
+        f::RESPONSE_MAGIC,
+        f::CALL_MAGIC,
+        f::OBJECT_MAGIC,
+        f::SEALED_MAGIC,
+        f::SEALED_ACK_MAGIC,
+        f::SEALED_RECIPIENTS_MAGIC,
+    ];
+    for (i, m) in ALL_BLOB_MAGICS.iter().enumerate() {
+        assert!(
+            !others.contains(m),
+            "{m:?} collides with another mesh magic"
+        );
+        assert!(f::is_mesh_frame(m), "{m:?} is a mesh frame magic");
+        assert_eq!(
+            ALL_BLOB_MAGICS.iter().filter(|x| *x == m).count(),
+            1,
+            "blob magic {i} is unique"
+        );
     }
 }
 
