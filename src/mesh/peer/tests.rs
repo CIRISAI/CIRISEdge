@@ -334,12 +334,20 @@ async fn peer_first_contact_attributes_both_ends_and_frames_cross() {
     ));
     let m = p.a.seal_frame(&have()).unwrap();
     p.feed(Side::B, SessionEvent::Message(&m)).await;
+    let m = p.b.seal_frame(&have()).unwrap();
+    p.feed(Side::A, SessionEvent::Message(&m)).await;
     let m = p.b.seal_frame(&request()).unwrap();
     p.feed(Side::A, SessionEvent::Message(&m)).await;
+    // Nothing was dropped as unattributed at either end.
+    assert_eq!(p.counted(Side::A, "mesh_peer_unattributed_frame"), 0);
+    assert_eq!(p.counted(Side::B, "mesh_peer_unattributed_frame"), 0);
     assert_eq!(delivered(&p, Side::B), vec![(Some(a.me.clone()), have())]);
     assert_eq!(
         delivered(&p, Side::A),
-        vec![(Some(b.me.clone()), request())]
+        vec![
+            (Some(b.me.clone()), have()),
+            (Some(b.me.clone()), request())
+        ]
     );
 }
 
@@ -596,8 +604,10 @@ async fn peer_unattributed_link_refuses_have_and_delivers_request_marked() {
     p.up().await;
     p.settle().await;
     assert_eq!(p.b.state(), &LinkState::KeyedUnattributed);
-    assert_eq!(p.a.state(), &LinkState::Attributed { peer: b.me.clone() });
-    let m = p.a.seal_frame(&have()).unwrap();
+    assert_eq!(p.a.state(), &LinkState::KeyedUnattributed);
+    // A hostile dialler seals a Have by hand; a real one cannot (see the
+    // not-yet-attributed test).
+    let m = p.a.seal_bytes(&have().encode().unwrap()).unwrap();
     p.feed(Side::B, SessionEvent::Message(&m)).await;
     assert_eq!(p.counted(Side::B, "mesh_peer_unattributed_frame"), 1);
     assert!(delivered(&p, Side::B).is_empty());
@@ -784,7 +794,7 @@ async fn peer_driver_first_contact_both_ways_over_the_link_layer() {
     da.layer.dial(&Destination { hash: b_dest }).await.unwrap();
     let mut ua = next_up(&mut da).await;
     let mut ub = next_up(&mut db).await;
-    assert_eq!(ua.peer, Some(b_me.clone()));
+    assert_eq!(ua.peer, None);
     assert_eq!(attributed(&mut ua).await, b_me);
     assert_eq!(attributed(&mut ub).await, a_me);
     ua.frames_out.send(have()).await.unwrap();
@@ -940,4 +950,34 @@ async fn peer_driver_three_nodes_two_links_each_attributed_to_the_right_peer() {
     assert_eq!(recv_frame(&mut uc).await.frame, have());
     assert!(for_a.frames_in.try_recv().is_err());
     assert!(for_c.frames_in.try_recv().is_err());
+}
+
+/// Would catch a dialler that lets row frames be sealed before the far end can
+/// accept them, and one that waits forever for a promotion that never comes.
+#[tokio::test]
+async fn peer_dialler_cannot_send_rows_until_promoted_and_times_out_if_never() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    // B cannot admit A's route, so it never promotes.
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    assert_eq!(p.a.state(), &LinkState::KeyedUnattributed);
+    assert_eq!(p.a.seal_frame(&have()), Err(PeerError::NotYetAttributed));
+    assert_eq!(
+        PeerError::NotYetAttributed.token(),
+        "mesh_peer_not_yet_attributed"
+    );
+    assert!(p.a.seal_frame(&request()).is_ok());
+    assert!(p.a.on(SessionEvent::Tick { now_ms: 14_999 }).is_empty());
+    let acts = p.a.on(SessionEvent::Tick { now_ms: 15_000 });
+    assert!(matches!(
+        acts.as_slice(),
+        [SessionAction::Close {
+            token: "mesh_peer_promotion_timeout"
+        }]
+    ));
+    // And on the happy path the same frame seals once promoted.
+    let (_a, _b, mut q) = first_contact().await;
+    assert!(q.a.seal_frame(&have()).is_ok());
 }

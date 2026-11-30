@@ -50,10 +50,18 @@
 //! confirmation does. A first-contact link is keyed but unattributed until
 //! then.
 //!
-//! At the dialling end the link is attributed to the responder as soon as the
-//! handshake's `Keyed` step returns. Only the holder of the responder's static
-//! key could have answered, and the route row binds that key to the
-//! destination that was dialled. Both ends expose the same [`LinkState`].
+//! At the dialling end the peer is known as soon as the handshake's `Keyed`
+//! step returns: only the holder of the responder's static key could have
+//! answered, and the route row binds that key to the destination that was
+//! dialled. But the dialler's state reaches `Attributed` only when the far end
+//! can accept rows: in mutual mode at `Keyed`; in first-contact mode after the
+//! promotion was processed, the link re-keyed and the new confirmation sent.
+//! Until then the dialler is `KeyedUnattributed` and [`LinkSession::seal_frame`]
+//! refuses everything but `Hello`, `Request` and `Response`
+//! (`mesh_peer_not_yet_attributed`), so no row frame is dropped at the far
+//! end. A responder that never promotes leaves the dialler waiting; it closes at
+//! `promotion_timeout_ms` (`mesh_peer_promotion_timeout`). Both ends expose the
+//! same [`LinkState`].
 //!
 //! # How the sync lookup meets the async store
 //!
@@ -132,6 +140,8 @@ pub const LINK_OPEN_VERSION: u8 = 0x01;
 pub const LINK_OPEN_LEN: usize = 4 + 1 + 16 + 16;
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
+/// The default promotion deadline, in milliseconds.
+pub const DEFAULT_PROMOTION_TIMEOUT_MS: u64 = 15_000;
 /// The peer a statement is applied `from` before the link is attributed.
 pub const UNATTRIBUTED_PEER: &str = "link:unattributed";
 
@@ -147,6 +157,10 @@ pub enum PeerError {
     /// The link is not keyed yet, or is closed.
     #[error("mesh peer: link is not keyed")]
     NotKeyed,
+    /// The dialling end is keyed but the far end cannot accept this frame
+    /// until the promotion has finished.
+    #[error("mesh peer: link is not yet attributed at the far end")]
+    NotYetAttributed,
     /// A frame kind that an unattributed link may not send or receive.
     #[error("mesh peer: frame refused on an unattributed link")]
     UnattributedFrame,
@@ -167,6 +181,7 @@ impl PeerError {
     pub fn token(&self) -> &'static str {
         match self {
             Self::NotKeyed => "mesh_peer_not_keyed",
+            Self::NotYetAttributed => "mesh_peer_not_yet_attributed",
             Self::UnattributedFrame => "mesh_peer_unattributed_frame",
             Self::LinkOpenMalformed => "mesh_peer_link_open_malformed",
             Self::Encode(e) => e.token(),
@@ -252,12 +267,16 @@ impl std::fmt::Debug for NodeIdentity {
 pub struct SessionConfig {
     /// How long a link may take to become keyed, from `Up`.
     pub handshake_timeout_ms: u64,
+    /// How long a first-contact dialler may stay keyed but unattributed,
+    /// from the moment it was keyed, waiting for the promotion.
+    pub promotion_timeout_ms: u64,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
+            promotion_timeout_ms: DEFAULT_PROMOTION_TIMEOUT_MS,
         }
     }
 }
@@ -429,6 +448,8 @@ pub struct LinkSession {
     peer_dest: Option<[u8; 16]>,
     part_size: usize,
     up_ms: u64,
+    now_ms: u64,
+    keyed_ms: u64,
     pending: Option<Pending>,
     link_id: Option<LinkId>,
     link_open_seen: bool,
@@ -475,6 +496,8 @@ impl LinkSession {
             peer_dest: None,
             part_size: 0,
             up_ms: 0,
+            now_ms: 0,
+            keyed_ms: 0,
             pending: None,
             link_id: None,
             link_open_seen: false,
@@ -521,7 +544,11 @@ impl LinkSession {
             return Err(PeerError::NotKeyed);
         }
         if self.peer.is_none() && !allowed_unattributed(f) {
-            return Err(PeerError::UnattributedFrame);
+            return Err(if self.initiator {
+                PeerError::NotYetAttributed
+            } else {
+                PeerError::UnattributedFrame
+            });
         }
         let bytes = f.encode().map_err(PeerError::Encode)?;
         self.seal_bytes(&bytes)
@@ -604,6 +631,7 @@ impl LinkSession {
         self.peer_dest = peer_destination;
         self.part_size = part_size;
         self.up_ms = now_ms;
+        self.now_ms = now_ms;
         let mut out = Vec::new();
         if !initiator {
             self.state = LinkState::Handshaking;
@@ -631,6 +659,13 @@ impl LinkSession {
     }
 
     fn on_tick(&mut self, now_ms: u64) -> Vec<SessionAction> {
+        self.now_ms = now_ms;
+        if self.initiator
+            && matches!(self.state, LinkState::KeyedUnattributed)
+            && now_ms.saturating_sub(self.keyed_ms) >= self.cfg.promotion_timeout_ms
+        {
+            return self.fail("mesh_peer_promotion_timeout");
+        }
         let unkeyed = matches!(
             self.state,
             LinkState::AwaitingHello | LinkState::Handshaking
@@ -760,9 +795,17 @@ impl LinkSession {
         };
         self.seal = Some(LinkSeal::new(&keys, Role::Initiator, link_id));
         self.mode = Some(mode);
-        self.peer = Some(peer.clone());
-        self.state = LinkState::Attributed { peer: peer.clone() };
-        let mut out = vec![SessionAction::Ready { peer: Some(peer) }];
+        self.keyed_ms = self.now_ms;
+        // Mutual: the far end attributed us at the confirmation. First
+        // contact: only after the promotion, so rows are never sent early.
+        let mut out = if mode == Mode::Mutual {
+            self.peer = Some(peer.clone());
+            self.state = LinkState::Attributed { peer: peer.clone() };
+            vec![SessionAction::Ready { peer: Some(peer) }]
+        } else {
+            self.state = LinkState::KeyedUnattributed;
+            vec![SessionAction::Ready { peer: None }]
+        };
         // The confirmation is the first sealed frame, then the hello set.
         match self.seal_bytes(&confirm_frame_plaintext) {
             Ok(b) => out.push(SessionAction::SendRaw(b)),
@@ -809,7 +852,15 @@ impl LinkSession {
         self.rekeyed = true;
         self.mode = Some(Mode::Mutual);
         match self.seal_bytes(&confirm_frame_plaintext) {
-            Ok(b) => vec![Self::count("mesh_peer_promoted"), SessionAction::SendRaw(b)],
+            Ok(b) => {
+                let mut out = vec![Self::count("mesh_peer_promoted"), SessionAction::SendRaw(b)];
+                if let Some(peer) = self.claimed.clone() {
+                    self.peer = Some(peer.clone());
+                    self.state = LinkState::Attributed { peer: peer.clone() };
+                    out.push(SessionAction::Ready { peer: Some(peer) });
+                }
+                out
+            }
             Err(e) => self.fail(e.token()),
         }
     }
