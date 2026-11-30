@@ -815,13 +815,9 @@ mod tests {
         let naks = build_naks(&msg_id, &missing, MDU);
         assert_eq!(naks.len(), 1, "5 indices fit one NAK at a 431 B MDU");
         let nak = &naks[0];
-        // A NAK is neither a whole frame (`CRPL`) nor a data fragment (`CFRG`).
+        // A NAK is not a data fragment (`CFRG`).
         assert!(is_nak(nak));
         assert!(!is_fragment(nak));
-        assert_ne!(
-            &nak[..4],
-            &crate::replication::wire_frame::REPLICATION_FRAME_MAGIC
-        );
         let (got_id, got_missing) = parse_nak(nak).expect("well-formed NAK parses");
         assert_eq!(got_id, msg_id);
         assert_eq!(

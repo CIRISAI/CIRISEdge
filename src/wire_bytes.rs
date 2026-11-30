@@ -808,36 +808,4 @@ mod tests {
         f.fold(&w, [(1, WireTransport::Tcp, 4, 30)]);
         assert_eq!(w.interface_total(WireDir::In, WireTransport::Tcp), 161);
     }
-
-    #[cfg(feature = "_reticulum-module")]
-    #[test]
-    fn tags_match_their_owning_modules() {
-        use crate::transport as t;
-        assert_eq!(
-            tag::REPLICATION,
-            crate::replication::wire_frame::REPLICATION_FRAME_MAGIC
-        );
-        assert_eq!(tag::FRAGMENT, t::frame_fragment::FRAGMENT_MAGIC);
-        assert_eq!(tag::NAK, t::frame_fragment::NAK_MAGIC);
-        assert_eq!(
-            tag::FRAGMENT_HEADER_LEN,
-            t::frame_fragment::FRAGMENT_HEADER_LEN
-        );
-        assert_eq!(tag::HANDSHAKE, t::av_transit_handshake::HANDSHAKE_MAGIC);
-        assert_eq!(tag::ROUTE_REQUEST, t::route_fetch::ROUTE_REQUEST_MAGIC);
-        assert_eq!(tag::ROUTE_ANSWER, t::route_fetch::ROUTE_ANSWER_MAGIC);
-        assert_eq!(tag::SHAPING_OFFER, t::link_shaping::OFFER_MAGIC);
-        assert_eq!(tag::SHAPED_FRAME, t::link_shaping::FRAME_MAGIC);
-        assert_eq!(tag::SHAPING_CAP, t::link_shaping::CAP_MAGIC);
-        assert_eq!(tag::REFERRAL, t::shaping_referral::REFERRAL_MAGIC);
-        assert_eq!(tag::ANNOUNCE, t::announce_frame::ANNOUNCE_FRAME_MAGIC);
-        assert_eq!(tag::PEER_BUNDLE, t::peer_bundle_frame::PEER_BUNDLE_MAGIC);
-        assert_eq!(tag::ONION, crate::onion::relay::ONION_FRAME_MAGIC);
-        assert_eq!(tag::AV_HELLO, t::av_call::STREAM_HELLO_MAGIC);
-        assert_eq!(tag::AV_BINDING, t::av_chunk_auth::BINDING_PART_MAGIC);
-        assert_eq!(
-            tag::AV_CONTROL,
-            t::realtime_av_alm::controller::wire::CONTROL_MAGIC
-        );
-    }
 }

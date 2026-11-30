@@ -981,14 +981,26 @@ mod tests {
         assert_eq!(l.tier(), ServiceTier::ChatAndContacts);
     }
 
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        #[allow(clippy::cast_precision_loss)]
+        fn unit(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            (z >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
     /// LS3's input: pressure around the Warning threshold at 0.2 Hz with
     /// ±10 % noise for 900 s (a noisy sample that lands below the threshold
     /// reads Normal), sampled every second.
     fn ls3_run(cfg: LadderConfig) -> Vec<TierChange> {
         let mut l = LoadLadder::new(cfg);
-        let mut rng = crate::transport::realtime_av_alm::controller::SplitMix64(42);
+        let mut rng = SplitMix64(42);
         for t in 0..900u64 {
-            use crate::transport::realtime_av_alm::controller::JitterSource;
             #[allow(clippy::cast_precision_loss)]
             let phase = (t as f64 * 0.2 * std::f64::consts::TAU).sin();
             let level = 1.0 + 0.05 * phase + 0.1 * (rng.unit() - 0.5);

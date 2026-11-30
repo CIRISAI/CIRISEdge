@@ -245,11 +245,6 @@ fn every_label_constant_is_in_its_family_list() {
 
 #[test]
 fn the_refusal_class_list_is_the_enum_and_the_decision_list_too() {
-    use crate::replication::bridge::ApplyRefusalClass;
-    for class in ApplyRefusalClass::ALL {
-        assert!(REFUSAL_CLASSES.contains(&class.as_str()), "{class:?}");
-    }
-    assert_eq!(ApplyRefusalClass::ALL.len() + 1, REFUSAL_CLASSES.len());
     for (kind, _) in crate::decision_rows::DecisionRowKind::PREFIXES {
         assert!(DECISION_ROW_KINDS.contains(&kind.as_str()), "{kind:?}");
     }
@@ -446,33 +441,6 @@ fn a_pulled_lever_is_a_gauge_and_a_counter() {
     w.rose("load_lever_level.bulk");
     w.rose("load_lever_lease_seconds.bulk");
     w.rose("load_lever_changes_total.bulk:host");
-}
-
-#[cfg(feature = "_reticulum-module")]
-#[test]
-fn a_forward_reading_is_gauges_and_counters() {
-    let m = crate::observability::EdgeMetrics::default();
-    let w = Witness::of(&m);
-    m.telemetry.set_forward(
-        crate::transport::relay_tier::ForwardCounts {
-            admitted: 3,
-            refused_capacity: 2,
-            live: 1,
-        },
-        &crate::transport::relay_tier::ForwardLoad {
-            pps: 9.0,
-            bps: 90.0,
-            ..Default::default()
-        },
-    );
-    w.rose("forward_links_live");
-    w.rose("forward_admitted_total");
-    w.rose(&format!(
-        "forward_refusals_total.{}",
-        crate::observability::FORWARD_REFUSED_CAPACITY
-    ));
-    w.rose("forward_packets_per_second");
-    w.rose("forward_bits_per_second");
 }
 
 #[test]

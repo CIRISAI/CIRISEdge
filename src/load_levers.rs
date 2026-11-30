@@ -32,8 +32,8 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::envelope_kind::EnvelopeKind;
 use crate::load_ladder::{PeerObligation, PeerObligations};
-use crate::replication::EnvelopeKind;
 
 /// The top step of every lever. Each step halves a cost, so the top is ⅛.
 pub const MAX_LEVEL: u8 = 3;

@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use crate::envelope_kind::EnvelopeKind;
 use crate::observability::{self as obs, HistogramSnapshot};
-use crate::replication::EnvelopeKind;
 
 #[path = "telemetry/call_legs.rs"]
 pub mod call_legs;
@@ -870,24 +870,6 @@ impl EdgeTelemetry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(format!("{to}:{cause}"))
             .or_insert(0) += 1;
-    }
-
-    /// What this node forwards for others, from its one-second reading.
-    #[cfg(feature = "_reticulum-module")]
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    pub fn set_forward(
-        &self,
-        counts: crate::transport::relay_tier::ForwardCounts,
-        load: &crate::transport::relay_tier::ForwardLoad,
-    ) {
-        self.forward_links_live
-            .store(counts.live, Ordering::Relaxed);
-        self.forward_admitted
-            .store(counts.admitted, Ordering::Relaxed);
-        self.forward_refused_capacity
-            .store(counts.refused_capacity, Ordering::Relaxed);
-        self.forward_pps.store(load.pps as u64, Ordering::Relaxed);
-        self.forward_bps.store(load.bps as u64, Ordering::Relaxed);
     }
 
     /// CIRISEdge#968 — one page of a late joiner's group-history backfill:

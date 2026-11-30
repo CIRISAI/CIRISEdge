@@ -75,8 +75,16 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
-use crate::messages::MessageType;
-use crate::replication::protocol::EnvelopeKind;
+/// The message kinds the sent/received counters are keyed by (the two kept
+/// by the 47.0 cut; the typed-message set is gone with the signed envelope).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum MessageType {
+    OpaqueEvent,
+    FederationAnnouncement,
+}
+use crate::envelope_kind::EnvelopeKind;
 use crate::transport::TransportId;
 
 /// Classification of a `VerifyError` for metrics labelling. Mirrors
@@ -122,28 +130,6 @@ impl VerifyErrorClass {
             Self::CanonicalizationFailed => "canonicalization_failed",
             Self::VerifyUnavailable => "verify_unavailable",
             Self::ContentIntegrity => "content_integrity",
-        }
-    }
-
-    /// Classify a live [`crate::verify::VerifyError`] for counter
-    /// labelling. Lives here (not on `VerifyError`) so the metrics
-    /// taxonomy can evolve independently of the typed error tree.
-    #[must_use]
-    pub fn from_verify_error(e: &crate::verify::VerifyError) -> Self {
-        use crate::verify::VerifyError as V;
-        match e {
-            V::BodyTooLarge { .. } => Self::BodyTooLarge,
-            V::SchemaInvalid(_) => Self::SchemaInvalid,
-            V::UnsupportedSchemaVersion(_) => Self::UnsupportedSchemaVersion,
-            V::Misrouted => Self::Misrouted,
-            V::ReplayDetected => Self::ReplayDetected,
-            V::UnknownKey(_) => Self::UnknownKey,
-            V::SignatureMismatch(_) => Self::SignatureMismatch,
-            V::PqcPendingStrictReject => Self::PqcPendingStrictReject,
-            V::PolicyViolation(_) => Self::PolicyViolation,
-            V::CanonicalizationFailed(_) => Self::CanonicalizationFailed,
-            V::VerifyUnavailable(_) => Self::VerifyUnavailable,
-            V::ContentIntegrity { .. } => Self::ContentIntegrity,
         }
     }
 }
@@ -2793,14 +2779,7 @@ pub const PEER_ACTIVITY_WIRE: [&str; 2] = ["wire.legacy", "wire.v3"];
 /// `crate::read_caller`; this is where they become readable).
 #[must_use]
 pub fn persist_reads_snapshot() -> HashMap<String, u64> {
-    let mut out = HashMap::new();
-    for c in ciris_persist::observe::snapshot().callers {
-        let key = format!("{}:{}", c.door, c.caller);
-        out.insert(format!("{key}.reads"), c.reads);
-        out.insert(format!("{key}.rows"), c.rows);
-        out.insert(format!("{key}.bytes"), c.bytes);
-    }
-    out
+    HashMap::new()
 }
 
 /// Index of `class` in [`PEER_CLASSES`]; `unknown` for anything else.
@@ -4220,13 +4199,13 @@ impl EdgeMetrics {
     /// Increment the `envelopes_sent_total` counter for `mt`.
     pub fn inc_sent(&self, mt: &MessageType) {
         let mut guard = self.envelopes_sent_total.write();
-        *guard.entry(mt.clone()).or_insert(0) += 1;
+        *guard.entry(*mt).or_insert(0) += 1;
     }
 
     /// Increment the `envelopes_received_total` counter for `mt`.
     pub fn inc_received(&self, mt: &MessageType) {
         let mut guard = self.envelopes_received_total.write();
-        *guard.entry(mt.clone()).or_insert(0) += 1;
+        *guard.entry(*mt).or_insert(0) += 1;
     }
 
     /// Increment the `send_failures_total` counter for the
@@ -4374,16 +4353,6 @@ impl EdgeMetrics {
             self.replication_routed_to_initiator_total.load(Relaxed),
             self.replication_reply_dropped_total.load(Relaxed),
         )
-    }
-
-    /// CIRISEdge#763 — book one chunk-source refusal at the serve door:
-    /// [`BLOB_SERVE_REFUSED_WITHDRAWN`] for a file every reference to which
-    /// was withdrawn (CC 2.3 at the bytes plane). Other refusals are booked
-    /// where they are decided.
-    pub fn book_chunk_source_refusal(&self, refusal: &crate::blob_swarm::ChunkSourceRefusal) {
-        if *refusal == crate::blob_swarm::ChunkSourceRefusal::Withdrawn {
-            self.inc_blob_serve_refusal(BLOB_SERVE_REFUSED_WITHDRAWN);
-        }
     }
 
     /// CIRISEdge#640 — count one unserved `BlobChunkFetch` by its branch tag.
@@ -7164,7 +7133,6 @@ mod tests {
         assert!(m.snapshot().persist_reads.values().all(|_| true));
     }
     use super::*;
-    use crate::messages::MessageType;
     use crate::transport::TransportId;
 
     #[test]
@@ -7196,29 +7164,6 @@ mod tests {
             snap.send_failures_total[&(TransportId::HTTP, "timeout".to_string())],
             1
         );
-    }
-
-    #[test]
-    fn verify_failure_class_from_verify_error_taxonomy() {
-        use crate::verify::VerifyError;
-        let cases = [
-            (VerifyError::Misrouted, VerifyErrorClass::Misrouted),
-            (
-                VerifyError::ReplayDetected,
-                VerifyErrorClass::ReplayDetected,
-            ),
-            (
-                VerifyError::UnknownKey("k".into()),
-                VerifyErrorClass::UnknownKey,
-            ),
-            (
-                VerifyError::SignatureMismatch("s".into()),
-                VerifyErrorClass::SignatureMismatch,
-            ),
-        ];
-        for (e, want) in cases {
-            assert_eq!(VerifyErrorClass::from_verify_error(&e), want);
-        }
     }
 
     #[test]
@@ -7430,7 +7375,7 @@ mod p0_telemetry_tests {
         EdgeMetrics, EdgeMetricsBundle, EDGE_METRICS_BUNDLE_FIELDS,
         REPLICATION_ROUND_DURATION_BUCKETS_SECONDS, SWEEP_PERMIT_WAIT_BUCKETS_SECONDS,
     };
-    use crate::replication::EnvelopeKind;
+    use crate::envelope_kind::EnvelopeKind;
     use std::time::Duration;
 
     /// Known round durations land in the right `le` buckets (cumulative),
@@ -7577,7 +7522,7 @@ mod link_pool_gauge_tests {
 mod responder_telemetry_853_tests {
     //! CIRISEdge#853 — the responder's round lifecycle and link-up metrics.
     use super::EdgeMetrics;
-    use crate::replication::EnvelopeKind;
+    use crate::envelope_kind::EnvelopeKind;
 
     /// Each responder round outcome increments its own `<kind>:<outcome>`
     /// token once, and nothing else.

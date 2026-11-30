@@ -472,7 +472,7 @@ publish = false
 # 45.1.7: persist v61.4.2 (tag; commit 213a1c86): the capsule proxy routes 34 FederationDirectory methods it refused before
 # (list_live_consent_grants_by among them); wire-compatible, DIRECTORY_ABI_VERSION 13, DirectoryOp variants appended. No migration.
 # 45.3.0: leviculum v0.34.0+ciris.5 by tag; persist and Verify unchanged. 45.2.1: no pin moved. 45.2.0: leviculum v0.34.0+ciris.4 by tag; persist and Verify unchanged. 45.1.10: persist v61.4.4 (tag; commit 5ef264f3) moves every Verify pin to v22.2.4. 45.1.9: persist v61.4.3 (tag; commit 157ee52c): MAX_CALLER_LABELS 32 -> 128 and TelemetrySnapshot.caller_label_refusals; telemetry only. No migration.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v61.4.4", version = "61", features = ["sqlite", "encrypted-kv"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "b4f1a919b25a3b46bf7bdd7252ff074d03fc03f5", features = ["sqlite", "encrypted-kv", "host"] }
 # Keyring — Ed25519 + ML-DSA-65 hardware/software signers used by
 # Edge::send and Edge::send_durable to sign outbound envelopes.
 # v0.13.0 — bumped to v4.0.0 in lockstep with persist v3.0.0. Both
@@ -496,8 +496,8 @@ ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v61.4.
 # moved to v4.4.2, and a mixed v4.2.0/v4.4.2 graph produces two
 # distinct trait-object vtables that the trait-bound check in
 # `Arc<dyn HardwareSigner>` cannot reconcile.
-ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4", version = "22", features = ["software", "pqc-ml-dsa"] }
-ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4", version = "22", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "aes-gcm", "xchacha", "hpke", "scope-privacy", "hmac", "kdf", "transit-kex"] }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.8.0", version = "23", features = ["software", "pqc-ml-dsa"] }
+ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.8.0", version = "23", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "aes-gcm", "xchacha", "hpke", "scope-privacy", "hmac", "kdf"] }
 # v2.0.0 (CIRISEdge#65 v2 wire cycle) — direct dep on ciris-verify-core
 # for `jcs::canonicalize` (the v2 `envelope_hash` basis per FSD §3.2.2:
 # `sha256(JCS(Signed*Record))`) + `threshold::ThresholdMember` (the
@@ -506,7 +506,7 @@ ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4
 # edge's to define"); the v2 wire-hash basis flips to JCS in lockstep
 # with CEG 1.0-RC2 §3.2.2 / §5.6.8.13. v5.1.0 is the lockstep
 # substrate floor with persist v5.1.1 (operational-data admit surface).
-ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4", version = "22" }
+ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.8.0", version = "23" }
 
 # Async runtime
 tokio       = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
@@ -929,16 +929,6 @@ time           = { version = ">=0.3, <0.3.48", default-features = false }
 # SOURCE BREAK edge adopted: `DirectLinkEstablished`/`Failed` carry `punch`.
 leviculum-core ={ git = "https://github.com/CIRISAI/leviculum", tag = "v0.34.0+ciris.5", version = "0.34", optional = true }
 leviculum-std  = { git = "https://github.com/CIRISAI/leviculum", tag = "v0.34.0+ciris.5", version = "0.34", optional = true }
-# v15.20.0 (CIRISEdge#169) — LXMF store-and-forward propagation. The
-# `leviculum-lxmf` workspace member (same pinned tag) ships the whole
-# LXMF wire protocol: propagation-node discovery/upload/`/get` codecs,
-# the client `PropagationTransport`, the `MemoryLxmfStorage` bounded
-# store, and the `stamp`/`ticket` proof-of-work anti-spam cost. It is
-# `no_std + alloc` and depends only on `leviculum-core`. Default
-# features keep `pow` on (the stamp/ticket cost we validate at
-# admission). Gated behind the `lxmf` feature — see the `[features]`
-# block. Edge INTEGRATES this crate's protocol; it never reimplements it.
-leviculum-lxmf = { git = "https://github.com/CIRISAI/leviculum", tag = "v0.34.0+ciris.5", version = "0.34", optional = true }
 
 # v0.11.0 (CIRISEdge#31) — Identity FFI QR codec. `qrcodegen` is the
 # canonical pure-Rust QR encoder (Apache-2.0, no_std, zero unsafe in
@@ -946,16 +936,6 @@ leviculum-lxmf = { git = "https://github.com/CIRISAI/leviculum", tag = "v0.34.0+
 # generation; the import side parses the structured envelope we
 # packed in via `serde_json` and does not require pixel decoding.
 
-# v0.11.0 (CIRISEdge#34) — Async iterator bridge. `pyo3-async-runtimes`
-# is the successor to `pyo3-asyncio` (renamed in 0.21+); pinned to
-# 0.28 to match the `pyo3` 0.28 pin. Provides the
-# `future_into_py` + `tokio::future_into_py` shims that turn a Rust
-# `Future` into a Python `asyncio.Future`. The `subscribe_*`
-# pymethods return a pyclass implementing `__aiter__` / `__anext__`;
-# `__anext__` constructs a Python awaitable from a
-# `tokio::sync::broadcast::Receiver::recv()` future via this crate.
-# Gated under `pyo3` (only the AsyncIterator surface needs it).
-pyo3-async-runtimes = { version = "0.29", optional = true, features = ["tokio-runtime"] }
 
 # v0.11.0 (CIRISEdge#35) — Stub generator dependency. Runtime-side
 # helpers used by `#[gen_stub_pyclass]` / `#[gen_stub_pymethods]` /
@@ -975,26 +955,6 @@ pyo3-async-runtimes = { version = "0.29", optional = true, features = ["tokio-ru
 # and CI's stub-drift gate is satisfied as long as it doesn't regenerate.
 # pyo3-stub-gen = { version = "0.22", optional = true, default-features = false }
 
-# v0.13.0 (CIRISEdge#36 / #25 / #26 / #31 reads / #28 snapshot reads) —
-# UniFFI bindings generator. The spike's NO-GO carve-out keeps PyO3 for
-# `init_edge_runtime` (PyCapsule cohabitation, Bound<PyAny>), Tier 2
-# GIL-drainer callbacks, AsyncIterator event stream, and `set_local_display_name` +
-# QR import/export (Bound<PyAny> + complex Python-side state). Everything
-# else — Transport mgmt (#25), Peer mgmt (#26), Identity reads (#31), and
-# Observability snapshot reads (#28) — moves under UniFFI so the same UDL
-# produces Python + Kotlin Multiplatform + Swift bindings from one source.
-#
-# Pinned to 0.31.1 — the version the spike validated. The companion
-# `uniffi_build` (build-script side) generates the Rust-side scaffolding
-# from `udl/ciris_edge.udl`.
-#
-# Licenses (verified against deny.toml § licenses.allow):
-#   uniffi 0.31.x        — Apache-2.0 / MIT
-#   uniffi_core          — Apache-2.0 / MIT
-#   uniffi_macros        — Apache-2.0 / MIT
-#   askama (transitive)  — Apache-2.0 / MIT
-#   weedle2 (transitive) — Apache-2.0 / MIT
-uniffi = { version = "=0.31.1", optional = true, features = ["build", "cli", "bindgen"] }
 
 # ─── Optional transports — gated per OQ-02, OQ-07, OQ-13 ────────────
 # Implementations land in subsequent commits; features declared now so
@@ -1131,35 +1091,8 @@ transport-reticulum             = [
     "transport-reticulum-i2p",
     "dep:leviculum-std",
     "dep:leviculum-core",
-    # CIRISEdge#169 — LXMF store-and-forward propagation rides on the
-    # Reticulum wire, so the umbrella pulls it in and CI exercises it in
-    # every `transport-reticulum` build. Standalone consumers can also
-    # enable just `lxmf` for the codecs without the full interface set.
-    "lxmf",
 ]
 
-# CIRISEdge#169 — LXMF propagated delivery (0x03): store-and-forward for
-# asleep/backgrounded NAT'd mobile edges. A fabric node (CIRISServer)
-# operates a propagation node; the mobile pulls its mailbox on wake.
-# Pulls `leviculum-lxmf` (the whole protocol) + `leviculum-core` (for the
-# public `full_hash` transient-ID primitive). See
-# `src/transport/lxmf_propagation.rs`.
-#
-# NOTE: intentionally does NOT force `_reticulum-module`. The seam is
-# transport-agnostic (leviculum-lxmf's propagation wire is codec +
-# request/response bytes, driven by edge's existing Reticulum
-# request/response primitives) and is not yet referenced from the
-# `_reticulum-module`-gated reticulum.rs, so pulling `_reticulum-module`
-# would only make `cargo check --features lxmf` require a concrete
-# interface sub-feature for no gain. The `transport-reticulum` umbrella
-# (and `pyo3` transitively) co-enable `lxmf` WITH the full reticulum
-# build, so CI exercises the seam under real Reticulum. When the reticulum
-# event loop wires the client/host in, that wiring is gated
-# `all(_reticulum-module, lxmf)`.
-lxmf = [
-    "dep:leviculum-lxmf",
-    "dep:leviculum-core",
-]
 transport-reticulum-auto        = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
 transport-reticulum-tcp-server  = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
 transport-reticulum-tcp-client  = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
@@ -1205,163 +1138,21 @@ codec-av1              = ["dep:rav1e", "dep:dav1d"]
 codec-opus             = ["dep:opus"]
 codec-default          = ["codec-fountain", "codec-av1", "codec-opus"]
 
-# pyo3 — Python bindings for the lens FastAPI cutover (Phase 1)
-# and the agent Python pipeline (Phase 2). Same FFI-shell discipline
-# persist uses (CIRISPersist src/ffi/pyo3.rs); abi3 single-wheel
-# per-(os,arch) ships via maturin.
-#
-# v0.5.0 — turns on `ciris-persist/pyo3` so `init_edge_runtime`
-# (the CIRIS 3.0 cohabitation constructor, CIRISEdge#16) can reach
-# `ciris_persist::ffi::pyo3::PyEngine` Rust-side. persist's `pyo3`
-# feature also implies `postgres`; that is intentional — the
-# cohabiting agent's `PyEngine` may carry either backend variant of
-# `BackendDispatch` and edge must match both at runtime.
-# `pyo3` implies `transport-reticulum` — the cohabitation `init_edge_runtime`
-# (and its module-private imports) is the whole point of the Python surface,
-# and Reticulum is the canonical cohabitation wire (MISSION §1.4). Without
-# this, the maturin wheel build (`features = ["pyo3"]` per pyproject) leaves
-# the reticulum-gated items unused and `-D warnings` fails the build.
-pyo3                  = [
-    "_pyffi",
-    "dep:pyo3",
-    "dep:pyo3-async-runtimes",
-    # CIRISEdge#814 — `ciris_edge.init_logging()`: a Python host otherwise
-    # never sees an edge log line (no subscriber is ever installed).
-    "dep:tracing-subscriber",
-    # v3.0.0 — `dep:pyo3-stub-gen` dropped pending the upstream 0.29
-    # release. See the commented-out `pyo3-stub-gen = ...` block above
-    # for the full rationale + the no-op shape this leaves in
-    # `src/ffi/pyo3.rs` and `src/bin/stub_gen.rs`.
-    "ciris-persist/pyo3",
-    "transport-reticulum",
-    # v0.13.0 — wheel builds get the UniFFI surface by default. Per the
-    # spike's GO decision (CIRISEdge#36): the Python wheel exposes BOTH
-    # `from ciris_edge import PyEdge` (PyO3 entry + Tier 2 GIL-drainer
-    # callbacks + AsyncIterator event stream) AND
-    # `from ciris_edge.uniffi_bindings import peer_list, transport_list, ...`
-    # (UniFFI-bundled #25 + #26 + #31 reads + #28 snapshot reads).
-    # Mobile / native consumers can still build pure-UniFFI by enabling
-    # only `ffi-uniffi`; that lane is a strict subset of the wheel-build
-    # symbol set so the .so name and bindings are stable.
-    "ffi-uniffi",
-]
 
-# v8.1.x (CIRISPersist#328) — postgres-free PyEngine FFI. Identical to
-# `pyo3` above EXCEPT it points at persist's `pyo3-sqlite` variant
-# instead of `pyo3`. persist's `pyo3` force-includes `postgres`, which
-# pulls `dep:openssl` → openssl-sys; `pyo3-sqlite` is `["dep:pyo3"]`
-# only (sqlite backend), so this feature produces a wheel with ZERO
-# openssl in its dep tree. Used by the Windows wheel matrix entry
-# (ci.yml `pyo3-wheel`) so Windows no longer needs the vcpkg static
-# OpenSSL install step. Edge carries NO hard code dep on persist's
-# postgres backend (all `postgres` refs in `src/` are doc comments;
-# live backends are Memory/Sqlite), so this is a pure feature swap —
-# the produced PyEdge surface is byte-identical, minus the postgres
-# `BackendDispatch` runtime arm the sqlite-only wheel never matches.
-# iOS/Android PyO3 lanes can adopt this too and drop their vendored-
-# openssl cross-compile builds.
-# CIRISEdge#824 — the binding code compiles under `_pyffi`, which BOTH Python
-# features enable. Before this, every gate named `pyo3`, so a `pyo3-sqlite`
-# wheel (Windows, Android) carried the pyo3 dependency and none of the module:
-# no `PyInit_ciris_edge`, and `import ciris_edge` failed. Internal: enable
-# `pyo3` or `pyo3-sqlite`, never `_pyffi` alone.
-_pyffi                = ["dep:tracing-log"]
 
-pyo3-sqlite           = [
-    "_pyffi",
-    "dep:pyo3",
-    "dep:pyo3-async-runtimes",
-    "dep:tracing-subscriber",
-    "ciris-persist/pyo3-sqlite",
-    "transport-reticulum",
-    "ffi-uniffi",
-]
 
-# v0.13.0 (CIRISEdge#36 GO) — UniFFI bindings surface. Generates the
-# Rust-side scaffolding from `udl/ciris_edge.udl` at build time via
-# `build.rs` (which invokes `uniffi::generate_scaffolding`). The
-# language-side bindings (`bindings/python/ciris_edge.py` +
-# `bindings/kotlin/ai/ciris/edge/ciris_edge.kt` +
-# `bindings/swift/ciris_edge.swift`) are committed to the repo so
-# consumers don't need `uniffi-bindgen` on their build host; a CI
-# drift gate (`.github/workflows/ci.yml` job `uniffi-drift`)
-# regenerates them and `git diff --exit-code`s the three files.
-ffi-uniffi            = ["dep:uniffi"]
 
-# v0.7.0 (CIRISEdge#17) — `extension-module` split out of the `pyo3`
-# feature, mirroring CIRISPersist's discipline (persist v2.0.6+).
-# `pyo3/extension-module` tells PyO3 not to link libpython, which is
-# correct for wheel builds (the host interpreter provides the symbols
-# at import time) but breaks `cargo test --features pyo3` because tests
-# need to link libpython for in-process Python-from-Rust embedding.
-# Wheel builds invoke `--features "pyo3 extension-module"`; test +
-# lint builds invoke `--features pyo3` and link libpython normally.
-# pyproject.toml's `[tool.maturin]` features list adds the extra flag.
-extension-module      = ["pyo3?/extension-module"]
 
-# v0.13.0 (CIRISEdge#36 GO) — UniFFI build-script side. The companion
-# `uniffi` runtime dep provides the runtime scaffolding; this build-deps
-# pin gives `build.rs` access to `uniffi::generate_scaffolding` against
-# `udl/ciris_edge.udl`. Pinned to 0.31.1 — UniFFI requires matched
-# versions across the build/runtime boundary; mismatch produces a
-# "uniffi version skew" link error.
-#
-# Note: `[build-dependencies]` ignores Cargo features, so this is
-# always pulled. The build script itself short-circuits via
-# `cargo:rerun-if-env-changed=CARGO_FEATURE_FFI_UNIFFI` and a runtime
-# feature check; non-uniffi builds compile a no-op `build.rs` body so
-# the only overhead is the build-time crate compile (one-time).
-[build-dependencies]
-uniffi = { version = "=0.31.1", features = ["build"] }
 
-[dependencies.pyo3]
-version  = "0.29"
-# v0.7.0 (CIRISEdge#17) — `abi3-py310`, not `abi3-py311`. Chaquopy
-# bundles Python 3.10 (Android mobile cohabitation, CIRISPersist#96–99
-# precedent); abi3 is forward-compatible so a py310-tagged wheel runs
-# on 3.11 / 3.12 / 3.13 too — bumping the floor down is purely an
-# expansion of compatibility, not a regression for the existing PyPI
-# consumers. `extension-module` removed from this list — it's now its
-# own top-level feature (see above).
-features = ["abi3-py310"]
-optional = true
 
 [lib]
 # v0.1.0-pre1 — explicit crate-type so maturin can build the PyO3
 # extension AND `cargo test` / downstream `cargo` consumers still
 # get the `rlib`. Mirrors CIRISPersist Cargo.toml.
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
-# Build-manifest extras emitter — mirrors CIRISPersist's
-# `emit_persist_extras` and CIRISLens's `emit_lens_extras.py`.
-# Invoked by `.github/workflows/ci.yml::build-manifest` to produce
-# the EdgeExtras JSON that ciris-build-sign embeds in the signed
-# BuildManifest (OQ-12 closure).
-[[bin]]
-name = "emit_edge_extras"
-path = "src/bin/emit_edge_extras.rs"
 
-# v0.11.0 (CIRISEdge#35) — pyo3-stub-gen driver. Walks the inventory of
-# `#[gen_stub_pyclass]` / `#[gen_stub_pymethods]` / `#[gen_stub_pyfunction]`
-# items registered at link time and writes `python/ciris_edge/__init__.pyi`.
-# Required-features = ["pyo3"] so the stub-gen helpers are linked in.
-# CI gate: `cargo run --features pyo3 --bin stub_gen && git diff --exit-code python/ciris_edge/__init__.pyi`.
-[[bin]]
-name = "stub_gen"
-path = "src/bin/stub_gen.rs"
-required-features = ["pyo3"]
 
-# v0.13.0 (CIRISEdge#36 GO) — local UniFFI bindgen driver. UniFFI 0.31
-# no longer publishes a standalone `uniffi-bindgen` CLI on crates.io;
-# the recommended pattern is each project compiles its own tiny driver
-# that calls `uniffi::uniffi_bindgen_main()`. Invoked by the CI drift
-# gate (`.github/workflows/ci.yml::uniffi-drift`) to regenerate
-# `bindings/{python,kotlin,swift}/` and assert the result matches the
-# committed files (`git diff --exit-code`).
-[[bin]]
-name = "uniffi_bindgen_cli"
-path = "src/bin/uniffi_bindgen_cli.rs"
-required-features = ["ffi-uniffi"]
 
 # ─── Criterion benches (docs/BENCHMARKS.md) ─────────────────────────
 #
@@ -1395,131 +1186,6 @@ required-features = ["ffi-uniffi"]
 # calibration.rs verbatim (shared substrate ⇒ shared noise model). Runs
 # FIRST in the workflow. See benches/calibration.rs for the anchor names +
 # the "do not touch the inner loops" invariant.
-[[bench]]
-name = "calibration"
-harness = false
-
-# CIRISEdge#461 — DETERMINISTIC instruction-count lane (iai-callgrind / Valgrind
-# Callgrind). Zero runner variance → the precise, actionable regression gate that
-# wall-clock benches on shared runners cannot be. Requires valgrind + a
-# version-matched `iai-callgrind-runner` at RUN time (CI installs both); it
-# COMPILES without them, so the -D-warnings bench-compile gate covers it.
-[[bench]]
-name = "icount"
-harness = false
-
-[[bench]]
-name = "envelope_canonicalize"
-harness = false
-
-[[bench]]
-name = "envelope_verify"
-harness = false
-
-[[bench]]
-name = "dispatch_inbound"
-harness = false
-
-[[bench]]
-name = "outbound_enqueue"
-harness = false
-
-[[bench]]
-name = "accord_threshold_verify"
-harness = false
-
-[[bench]]
-name = "steward_fanout"
-harness = false
-
-[[bench]]
-name = "content_fetch_roundtrip"
-harness = false
-
-[[bench]]
-name = "inline_text_pipeline"
-harness = false
-
-[[bench]]
-name = "subscription_throughput"
-harness = false
-required-features = ["pyo3"]
-
-[[bench]]
-name = "transport_reticulum_loopback"
-harness = false
-required-features = ["transport-reticulum"]
-
-# CIRISEdge#369 — makes the leviculum#29 node-lock contention story visible at
-# edge's seam: outbound resource latency under a concurrent inbound flood
-# (quiescent vs N-flooder). TREND-ONLY (wall-time concurrency, not icount-able;
-# #461). Acceptance = the flood/quiescent ratio separates leviculum v0.14.0 from
-# v0.15.0 (the local A/B). NOT yet in the bench.yml run list.
-[[bench]]
-name = "transport_reticulum_inbound_contention"
-harness = false
-required-features = ["transport-reticulum"]
-
-# CIRISEdge#438 — real-codec half of the fountain survival-floor oracle
-# (decode-success d(m) curve + availability×decode composite + decode/
-# encode wall-clock). Requires the RaptorQ wrap layer; NOT yet in the
-# bench.yml run list nor ci.yml's benches-job feature set (see #438).
-[[bench]]
-name = "fountain_reconstruction"
-harness = false
-required-features = ["codec-fountain"]
-
-# v3.8.0 Layer 4 bench A (CIRISEdge#122 + #128) — sender CPU as a
-# function of mesh size N, frame size, and codec/layer configuration.
-# Three variants: naive seal_av_chunk × N (v3.7.0 baseline);
-# seal_av_inner × 1 + seal_av_outer × N (#122 fan-out split, ~1.93×
-# empirical win at N=64, 16 KiB — within noise of the substrate's
-# claimed ~1.98× headline at N=50); plan_layered + inner + outer for
-# admitted only (#128 layer policy composed with #122).
-[[bench]]
-name = "realtime_av_fanout"
-harness = false
-required-features = ["transport-reticulum"]
-
-# v3.8.0 Layer 4 bench B (CIRISEdge#129) — membership-change rekey
-# bench. Two groups: flat_unicast_rewrap (simulates the v3.7.x
-# baseline: one hybrid X25519+ML-KEM-768 KEX + AES-256-GCM wrap +
-# wire encode per remaining member) and mls_rekey
-# (AvSession::advance_epoch over the integrated MLS-backed surface
-# at openmls 0.8.1 ciphersuite 0x004D). Parameter sweep:
-# N ∈ {2, 8, 32, 128, 512, 2048} × {Join, Leave}. Empirical
-# crossover between N=32 and N=128 under SENDER-CPU-unicast (the
-# worst case for MLS). The MLS receiver-side O(log N) win +
-# multicast amortization show up in realtime_av_relay.rs (L4-C).
-[[bench]]
-name = "realtime_av_rekey"
-harness = false
-required-features = ["transport-reticulum"]
-
-# v3.8.0 Layer 4 bench C (CIRISEdge#66). Measures the realtime A/V
-# SFU relay end-to-end: per-subscriber fan-out cost, layer-policy
-# filter overhead, set_policy per-call cost, and the mesh-vs-relay
-# crossover. Mesh-vs-relay group splits into 3 sub-benches
-# (relay_publisher, relay_relay, relay_outer_only) so the crossover
-# can be read empirically.
-[[bench]]
-name = "realtime_av_relay"
-harness = false
-required-features = ["transport-reticulum"]
-
-# v3.8.0 holographic-mesh end-to-end bench (CIRISEdge#128 + ALM
-# composition validation). Measures the full substrate-level round-
-# trip: a 64 KiB frame decomposed into 4 × 16 KiB sub-streams at MDC
-# depth 2, fanned through 4 sub-stream relay trees, reassembled by a
-# receiver running 4 parallel MultiParentSubscription instances.
-# Empirical: 64 KiB round-trip 32.8 µs (1900 MB/s); proportional-
-# fidelity property holds (~5.2 µs per added sub-stream); planner
-# picks 4 distinct primaries across the 4 sub-stream paths.
-[[bench]]
-name = "realtime_av_mdc_substrate"
-harness = false
-required-features = ["transport-reticulum"]
-
 [dev-dependencies]
 # `test-util`: paused-clock lib tests (the CIRISEdge#794 backoff schedule).
 tokio    = { version = "1", features = ["full", "test-util"] }
@@ -1561,7 +1227,7 @@ async-trait        = "0.1"
 # two `ciris-verify-core` cdylibs — the empty-stdout SIGSEGV class).
 # v38.6.0 (CIRISPersist#774) — held in lockstep with the runtime pin above
 # through the RC-adopt and back onto `tag`. These two move together, always.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v61.4.4", version = "61", features = ["sqlite", "cirisnode", "classify", "scrub", "encrypted-kv", "test-anchor"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "b4f1a919b25a3b46bf7bdd7252ff074d03fc03f5", features = ["sqlite", "cirisnode", "classify", "scrub", "encrypted-kv", "test-anchor", "host"] }
 
 [lints.rust]
 # v0.9.2 (CIRISEdge#22 cohabitation) — relaxed from `forbid` to `deny`.
@@ -1652,11 +1318,3 @@ opt-level = 3
 # whether real occurrences deliver real media across a real network while
 # the roster changes. `required-features` because it needs a live
 # Reticulum transport to be a real node at all.
-[[bin]]
-name = "edge_node"
-path = "src/bin/edge_node.rs"
-# `test-anchor` too: the mesh roots every node under a SYNTHETIC trust root, and
-# `genesis::test_anchor_genesis_records` is compile-fenced behind that feature.
-# Without it the harness could not root a single peer, so requiring it states a
-# fact rather than adding a constraint.
-required-features = ["transport-reticulum", "mesh-harness", "test-anchor"]

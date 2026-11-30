@@ -91,16 +91,6 @@ pub const MAX_BLOCKING_ENV: &str = "CIRIS_RUNTIME_MAX_BLOCKING_THREADS";
 /// concurrent-SQL ceiling and 16x below tokio's default.
 pub const DEFAULT_MAX_BLOCKING_THREADS: usize = 32;
 
-// CIRISEdge#740 — a full round fan-out (the scheduler's default bound) must
-// still leave persist's 8 readers + 1 writer a pool slot each. Checked at
-// compile time: moving either constant past this line is a build failure.
-const _: () = assert!(
-    DEFAULT_MAX_BLOCKING_THREADS
-        - crate::replication::SchedulerConfig::DEFAULT_MAX_CONCURRENT_ROUNDS
-        > 8,
-    "a full fan-out must still leave persist's 8 readers + 1 writer a slot each",
-);
-
 /// Hard floor on the blocking pool — see the module docs on wedging.
 /// Covers persist's 9 concurrent connections plus a worker's worth of
 /// FFI `block_in_place` replacements, with room to spare.
@@ -283,29 +273,6 @@ mod tests {
         assert!(
             MIN_MAX_BLOCKING_THREADS >= persist_connections + widest_worker_count,
             "the floor must clear persist's connections plus block_in_place replacements",
-        );
-    }
-
-    /// CIRISEdge#740 — the scheduler's round bound is derived from THIS
-    /// budget's default, and it must leave persist's connections room on the
-    /// same pool: rounds may take at most half.
-    #[test]
-    fn the_default_round_bound_leaves_persist_half_the_default_pool() {
-        use crate::replication::SchedulerConfig;
-        assert_eq!(
-            SchedulerConfig::DEFAULT_MAX_CONCURRENT_ROUNDS,
-            DEFAULT_MAX_BLOCKING_THREADS / 2,
-        );
-        assert_eq!(SchedulerConfig::max_concurrent_rounds_for(32), 16);
-        assert_eq!(
-            SchedulerConfig::max_concurrent_rounds_for(1),
-            1,
-            "never zero"
-        );
-        assert_eq!(
-            SchedulerConfig::max_concurrent_rounds_for(0),
-            1,
-            "never zero"
         );
     }
 
