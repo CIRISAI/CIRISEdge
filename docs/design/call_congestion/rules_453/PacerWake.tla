@@ -23,9 +23,17 @@
      video 800 ms; control and bulk have none)
 
    Variants (how the wake is named when the head cannot go yet):
-     "spec"      the earliest of: the time the head fits (ceiling division;
-                 never, when the bucket's depth cannot hold it), the floor's
-                 time (bulk), and the head's deadline drop
+     "spec"      the poll tries every class in order (as PacerBucket's spec
+                 serves a, then v, then b): the first class whose head is
+                 past its deadline (Drop) or fits (Send) is served; else the
+                 wake is the MINIMUM over all heads of each head's earliest
+                 of: the time it fits (ceiling division; never, when the
+                 bucket's depth cannot hold it), the floor's time (bulk), and
+                 its deadline drop (the code on s47 after its 20 ms cap fix)
+     "toponly"   the same rule for the top class's head only (the first
+                 PacerWake spec)
+     "cap20"     spec, but every wake capped at now + 20 ms (the code before
+                 its fix)
      "floordiv"  the same with floor division: a deficit under one ms of
                  refill names Wake(now)
      "mainonly"  the main bucket's time only: no depth cap, no floor, no
@@ -90,7 +98,29 @@ WaitFor(u, s, now) ==
 Top(s) == IF s.q["aud"] /= <<>> THEN "aud" ELSE IF s.q["vid"] /= <<>> THEN "vid"
           ELSE IF s.q["bulk"] /= <<>> THEN "bulk" ELSE "none"
 
+\* spec: the first class (in order) whose head is stale or fits; "none" if none
+Ready(s1, now) ==
+  LET ok(c) == s1.q[c] /= <<>> /\ (now > Head(s1.q[c]).dl
+                                   \/ Take(c, Head(s1.q[c]).b, s1.tok, s1.ftok, s1.rate)[1])
+  IN IF ok("aud") THEN "aud" ELSE IF ok("vid") THEN "vid" ELSE IF ok("bulk") THEN "bulk" ELSE "none"
+HeadWait(s1, c, now) == IF s1.q[c] = <<>> THEN Inf ELSE WaitFor(Head(s1.q[c]), s1, now)
+AllWait(s1, now) == Min(HeadWait(s1, "aud", now), Min(HeadWait(s1, "vid", now), HeadWait(s1, "bulk", now)))
+Cap(w) == IF Variant = "cap20" THEN Min(w, 20) ELSE w
+Serve(s1, c, now) ==
+  LET u == Head(s1.q[c]) IN
+  IF now > u.dl
+  THEN [s |-> [s1 EXCEPT !.q[c] = Tail(s1.q[c])], out |-> [k |-> "Drop", cls |-> c, why |-> "pace_stale"]]
+  ELSE LET tk == Take(c, u.b, s1.tok, s1.ftok, s1.rate) IN
+       [s |-> [s1 EXCEPT !.tok = tk[2], !.ftok = tk[3], !.q[c] = Tail(s1.q[c])], out |-> [k |-> "Send", cls |-> c]]
+PollAll(s, now) ==
+  LET s1 == Refill(s, now) c == Ready(s1, now) IN
+  IF c /= "none" THEN Serve(s1, c, now)
+  ELSE IF Top(s1) = "none" THEN [s |-> s1, out |-> [k |-> "Idle"]]
+  ELSE LET w == Cap(AllWait(s1, now)) IN
+       [s |-> s1, out |-> [k |-> "Wake", at |-> IF w >= Inf THEN Inf ELSE now + w]]
+
 Step(s, e) ==
+  IF e.k = "Poll" /\ Variant \in {"spec", "cap20"} THEN PollAll(s, e.now) ELSE
   CASE e.k = "Offer" /\ e.cls = "ctl" ->            \* never held: out at once, charged
          LET s1 == Refill(s, e.now) IN
          [s |-> [s1 EXCEPT !.tok = IF s1.rate = 0 THEN 0 ELSE s1.tok - Bits("ctl")],

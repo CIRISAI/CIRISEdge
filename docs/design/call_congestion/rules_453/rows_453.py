@@ -237,9 +237,17 @@ def register(add, B, S):
     pb = dict(R=64, BulkSizes="{40, 320}", EngageAt=1, LiftAt=6, ReengageAt=8, WMax=8, H=11)
     for name, order, lift, frag in (("asbuilt", "arrival", "frozen", 320), ("strict", "strict", "frozen", 320),
                                     ("spec", "strict", "reset", 40), ("specarrival", "arrival", "reset", 40)):
-        add(f"E2-{name}", "PacerBucket", dict(pb, Order=S(order), Lift=S(lift), FragMax=frag),
+        add(f"E2-{name}", "PacerBucket", dict(pb, Order=S(order), Lift=S(lift), FragMax=frag,
+                                               Blob=B(False), BlobRule=S("run"), RunMax=3, BlobSizes="{40}"),
             invs=["TypeOK", "AudioNotStarvedByLower", "VideoNotStarvedByBulk", "FreshBudgetClean",
                   "WithinRate", "BulkWaitBound"])
+    # 47.0: the blob class (file pieces) below bulk, with the 3:1 run rule
+    for rule in ("bulkfirst", "run"):
+        add(f"E2blob-{rule}", "PacerBucket", dict(pb, Order=S("strict"), Lift=S("reset"), FragMax=40,
+                                                  Blob=B(True), BlobRule=S(rule), RunMax=3, BlobSizes="{40, 120}",
+                                                  BulkSizes="{40, 320}", H=12),
+            invs=["TypeOK", "AudioNotStarvedByLower", "VideoNotStarvedByBulk", "FreshBudgetClean",
+                  "BlobNotStarvedByRows", "ReachBlobWaits"])
     # ------------------------------------------------- E3 Hold.tla (P-HOLD)
     for mode in ("onionExit", "saf", "lxmfServe", "spec"):
         add(f"E3-{mode}", "HoldScn", dict(Mode=S(mode), Cap=2, MaxDep=4, DrainBy=3),
@@ -282,11 +290,37 @@ def register(add, B, S):
                   "PacerNotBottleneck", "ChargedOnce", "NoLateTransmit", "WithinRate",
                   "ReachAudioContention", "ReachReengage", "ReachBudgetBinds", "ReachForwarded"])
     # ------------------------------------------------- 47.0 PacerWake.tla (mesh::pace, poll and wake)
-    for v in ("floordiv", "mainonly", "idle", "spec"):
+    for v in ("floordiv", "mainonly", "idle", "cap20", "toponly", "spec"):
         add(f"PW-{v}", "PacerWake", dict(Variant=S(v), Rates="{64, 16}", MaxOffers=3, MaxObs=2, QCap=2,
             Steps="{50}", H=700),
             invs=["TypeOK", "PacerAlwaysProgressesOrSleeps", "WakeIsProductive", "NoEndlessSleep",
                   "ReachWake", "ReachTimerFired", "ReachStaleDrop", "ReachFloorSend", "ReachLowRate"])
+    # ------------------------------------------------- 47.0 RequiredFirst.tla (replication class 0 first)
+    for v in ("fifo", "classed", "spec"):
+        add(f"RF-{v}", "RequiredFirst", dict(Variant=S(v), Classes="<<1, 2, 1, 0>>", Cap=2, H=24),
+            invs=["TypeOK", "RequiredBeforeAnyWalk", "NeverHeldBehindLower",
+                  "ReachLateZero", "ReachFullLower", "ReachDelivered"])
+    # ------------------------------------------------- 47.0 PieceGate.tla (blob tickets)
+    # at the code's ratio (node gate half the queue) the refusal is unreachable;
+    # the stress row puts the queue under the gate so every path is exercised
+    for v in ("leakrefuse", "evict", "spec"):
+        for name, q in (("ratio", 4), ("stress", 1)):
+            add(f"PG-{v}-{name}", "PieceGate", dict(Variant=S(v), PerLink=2, PerNode=3, QCap=q, MaxAsks=6),
+                invs=["TypeOK", "TicketsBounded", "TicketsExact", "NoDoubleRelease", "PieceNeverEvicted",
+                      "ReachRefused", "ReachGateFull"])
+    # ------------------------------------------------- 47.0 Mailbox.tla (sealed envelopes)
+    for v in ("evict", "holdroom", "code", "keep"):
+        add(f"MB-{v}", "Mailbox", dict(Variant=S(v), K=3, PerR=2, Total=3, SeenCap=2, MaxHold=4,
+            MaxFill=3, H=8),
+            invs=["TypeOK", "FloodNeverEvictsOthers", "RoomBodyNeverHeld", "RoomBodyNeverFromStranger",
+                  "DeliveredAtMostOnce", "ReachFloodRefused", "ReachForgotten", "ReachBusyRefusal",
+                  "ReachDelivered"])
+    # ------------------------------------------------- 47.0 ResolveScope.tla (hidden groups)
+    for v in ("query", "announce", "regpeer", "spec"):
+        add(f"RS-{v}", "ResolveScope", dict(Variant=S(v), Peers='{"p1", "p2"}', Keys='{"k1", "k2"}',
+            MaxEvents=6),
+            invs=["TypeOK", "ResolveEmitsNothing", "IncompleteIsHonestMiss", "ResolvesWhenComplete",
+                  "ReachMiss", "ReachResolved", "ReachRoll"])
     # ------------------------------------------------- S-RECV Receive.tla (Step + Env)
     rc = dict(RefreshAfter=4, ServeMax=12, CheckRetry=20, RetryAfterFail=4, HoldMax=256, ReadMax=6,
               PushDelay=1, H=26)
@@ -299,11 +333,11 @@ def register(add, B, S):
     # ------------------------------------------------- S-TREE Tree.tla (Step + Env)
     for v in ("shipped4531", "spec"):
         add(f"ST-{v}", "Tree", dict(Variant=S(v), K=3, Latch=8, Admit=4, CapFrom=2, CapTo=40,
-            LiftAfter=16, H=84),
+            LiftAfter=16, CeilStale=12, HoldDown=4, H=104),
             invs=["TypeOK", "NoRelayUnderHeldCap", "NoThrash", "RevocationStopsForwarding",
-                  "HonestParentKept", "DeadParentLeft", "ReleaseBounded",
+                  "HonestParentKept", "DeadParentLeft", "ReleaseBounded", "NoClosedRefusalAfterHold",
                   "ReachVerdict", "ReachShed", "ReachRevokedChild", "ReachFalseDenial", "ReachFail",
-                  "ReachRelease"])
+                  "ReachRelease", "ReachRoomRefusal"])
     # ------------------------------------------------- S-PATH LinkPath.tla (Step + Env)
     for v in ("shipped4531", "draft", "spec"):
         for name, setups in (("", "{2, 3, 4}"), ("slow", "{2, 6}")):
@@ -372,9 +406,12 @@ def register(add, B, S):
     sl = dict(ShedAt=4, Grace=20, Suspect=6, Down=20, Life=10, H=44)
     for v in ("coded", "grace", "prehold"):
         for b in (16, 20, 21, 24):
-            add(f"SS-{v}-b{b}", "ShedLiveness", dict(sl, Variant=S(v), Bound=b),
+            add(f"SS-{v}-b{b}", "ShedLiveness", dict(sl, Variant=S(v), Bound=b, IdleAware=B(True)),
                 invs=["TypeOK", "DeadDetectedWithin"] + (["NoFalseDeathAfterShed", "ReachShedLong",
                       "ReachGapPastLife", "ReachDeath"] if b == 21 else []))
+    # the pre-47 silence rule (no idle awareness), as the contrast
+    add("SS-coded-b21-silence", "ShedLiveness", dict(sl, Variant=S("coded"), Bound=21, IdleAware=B(False)),
+        invs=["TypeOK", "DeadDetectedWithin", "NoFalseDeathAfterShed"])
     # ------------------------------------------------- Route.tla (relay accept order, exit, anonymous)
     for v in ("shipped", "spec"):
         add(f"RA-{v}", "Route", dict(Variant=S(v), HoldCap=1, RateCap=2, ExitCap=2, MaxPkts=5),

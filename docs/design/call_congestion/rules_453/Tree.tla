@@ -28,20 +28,31 @@
                       more is forwarded to it; a denial counts once per
                       reporter per window, and the parent moves only on
                       denials from two distinct owners.
+                      47.0 (s47/tree e5243591, admission.rs CEILING_STALE_MS):
+                      a shed leaves a learned admission ceiling (here: the
+                      relay children N can carry, 0 at the shed). After the
+                      hold ends an ask is refused for ROOM (never as a closed
+                      relay) while the children are at the ceiling; a clean
+                      window with a refused ask waiting raises it by one; it
+                      is forgotten CeilStale ticks after the last congested
+                      verdict. A child that was shed waits its own HoldDown
+                      ticks before it asks the shedder again.
 
    Scale: one tick = 250 ms. The uplink is one FIFO of q ticks of wait,
    drained one tick a tick under the cap: N's own flows fit under the
    budget, each relay child adds a copy.                                   *)
 EXTENDS Integers, FiniteSets, Sequences
 
-CONSTANTS Variant, K, Latch, Admit, CapFrom, CapTo, LiftAfter, H
+CONSTANTS Variant, K, Latch, Admit, CapFrom, CapTo, LiftAfter, CeilStale, HoldDown, H
+NoCeil == -1
 
 Kids == 1..K
 Max(a, b) == IF a > b THEN a ELSE b
 
 \* ================================================================ the core
 Init0 == [kids |-> {}, latchUntil |-> -1, bif |-> FALSE, hold |-> FALSE, lastAdmit |-> -100,
-          revoked |-> {}, version |-> 0, denials |-> {}, deniedBy |-> {}, parent |-> "p1"]
+          revoked |-> {}, version |-> 0, denials |-> {}, deniedBy |-> {}, parent |-> "p1",
+          ceil |-> NoCeil, congAt |-> -100, waiting |-> FALSE]
 
 Stalled(s, now) == now < s.latchUntil
 
@@ -49,7 +60,17 @@ TickS(s, e, v) ==
   LET stall == Stalled(s, e.now)
       hold2 == IF v = "spec" THEN stall \/ (s.hold /\ s.bif) ELSE stall
       shed  == IF v = "spec" THEN hold2 /\ s.kids /= {} ELSE (stall /\ ~s.hold /\ s.kids /= {})
+      sp    == v = "spec"
+      \* the ceiling: learned at the shed, raised by one on a clean window (1 s)
+      \* with an ask refused for room, forgotten CeilStale ticks after congestion
+      congAt2 == IF sp /\ stall THEN e.now ELSE s.congAt
+      ceil1 == IF sp /\ shed THEN 0
+               ELSE IF sp /\ s.ceil /= NoCeil /\ e.now - congAt2 >= CeilStale * 250 THEN NoCeil
+               ELSE IF sp /\ s.ceil /= NoCeil /\ e.now % 1000 = 0 /\ ~stall /\ s.waiting THEN s.ceil + 1
+               ELSE s.ceil
   IN [s |-> [s EXCEPT !.hold = hold2, !.kids = IF shed THEN {} ELSE s.kids,
+                      !.ceil = ceil1, !.congAt = congAt2,
+                      !.waiting = IF e.now % 1000 = 0 THEN FALSE ELSE s.waiting,
                       \* the denial window rolls each second
                       !.denials = IF e.now % 1000 = 0 THEN {} ELSE s.denials,
                       !.deniedBy = IF e.now % 1000 = 0 THEN {} ELSE s.deniedBy],
@@ -62,11 +83,15 @@ Backlog(s, e) ==
 RateS(s, e) == [s |-> [s EXCEPT !.bif = (e.r /= 0)], out |-> <<>>]
 
 Asked(s, e, v) ==
-  LET open == ~s.hold /\ ~Stalled(s, e.now) /\ e.now - s.lastAdmit >= Admit * 250
+  LET closed == s.hold \/ Stalled(s, e.now)
+      room   == v = "spec" /\ s.ceil /= NoCeil /\ Cardinality(s.kids) >= s.ceil
+      open == ~closed /\ ~room /\ e.now - s.lastAdmit >= Admit * 250
               /\ e.child \notin s.kids
               /\ (IF v = "spec" THEN e.child \notin s.revoked ELSE e.consented)
   IN IF open THEN [s |-> [s EXCEPT !.kids = s.kids \cup {e.child}, !.lastAdmit = e.now],
                    out |-> <<[k |-> "Admit", child |-> e.child]>>]
+     ELSE IF closed THEN [s |-> s, out |-> <<[k |-> "Refuse", child |-> e.child, why |-> "closed"]>>]
+     ELSE IF room THEN [s |-> [s EXCEPT !.waiting = TRUE], out |-> <<[k |-> "Refuse", child |-> e.child, why |-> "room"]>>]
      ELSE [s |-> s, out |-> <<>>]
 
 Standing(s, e, v) ==
@@ -108,20 +133,20 @@ StepSpec(s, e)        == StepWith(s, e, "spec")
 Step(s, e) == IF Variant = "shipped4531" THEN StepShipped4531(s, e) ELSE StepSpec(s, e)
 
 \* ================================================================ the world
-VARIABLES core, t, q, revokeAt, failAt, pend, budget, parentAt, liarSpoke, obs
+VARIABLES core, t, q, revokeAt, failAt, pend, budget, parentAt, liarSpoke, obs, shedT
 
-vars == <<core, t, q, revokeAt, failAt, pend, budget, parentAt, liarSpoke, obs>>
+vars == <<core, t, q, revokeAt, failAt, pend, budget, parentAt, liarSpoke, obs, shedT>>
 Capped == CapFrom <= t /\ t < CapTo
 \* the budget P-EST would hold: in force from the first reading past 200 ms,
 \* lifted LiftAfter ticks after the cap ends (Estimate.tla's lift)
 InForce(tt, was) == IF tt >= CapTo + LiftAfter THEN FALSE ELSE was \/ (tt >= CapFrom /\ q >= 1)
 
 Obs0 == [verdict |-> FALSE, sheds |-> 0, shedSeen |-> FALSE, fwdRevoked |-> FALSE,
-         movedHonest |-> FALSE]
+         movedHonest |-> FALSE, closedAfterHold |-> FALSE, roomRefused |-> FALSE]
 
 Init == /\ core = Init0 /\ t = 0 /\ q = 0 /\ revokeAt \in {6, 30, H + 1} /\ failAt \in {20, H + 1}
         /\ pend = {"backlog", "rate", "ask", "standing", "unit", "deny"} /\ obs = Obs0
-        /\ budget = FALSE /\ parentAt = "p1" /\ liarSpoke = FALSE
+        /\ budget = FALSE /\ parentAt = "p1" /\ liarSpoke = FALSE /\ shedT = -100
 
 Feed(e) == LET r == Step(core, e) IN
   /\ core' = r.s
@@ -132,7 +157,11 @@ Feed(e) == LET r == Step(core, e) IN
                                            /\ r.out[i].child = 1 /\ t >= revokeAt + 1),
        !.movedHonest = obs.movedHonest \/ ((\E i \in 1..Len(r.out) : r.out[i].k = "Move")
                                            /\ core.parent = "p1" /\ t < failAt),
-       !.verdict = obs.verdict \/ (Capped /\ Stalled(r.s, t * 250))]
+       !.verdict = obs.verdict \/ (Capped /\ Stalled(r.s, t * 250)),
+       !.closedAfterHold = obs.closedAfterHold \/ (\E i \in 1..Len(r.out) : r.out[i].k = "Refuse"
+                               /\ r.out[i].why = "closed" /\ t >= CapTo + LiftAfter + Latch + 2),
+       !.roomRefused = obs.roomRefused \/ (\E i \in 1..Len(r.out) : r.out[i].k = "Refuse" /\ r.out[i].why = "room")]
+  /\ shedT' = IF core.kids /= {} /\ r.s.kids = {} /\ e.k = "Tick" THEN t ELSE shedT
 
 \* ---- one Env action per kind of event (all of an instant's, in any order)
 EnvTick ==
@@ -157,18 +186,20 @@ EnvRate == /\ "rate" \in pend
 
 EnvAsk == /\ "ask" \in pend
           \* the shell's admission reads the store: consent as it stands now
+          \* a shed child holds down HoldDown ticks before it asks the shedder again
+          /\ t >= shedT + HoldDown
           /\ \E c \in Kids \ core.kids :
                Feed([k |-> "ChildAsked", now |-> t * 250, child |-> c,
                      consented |-> ~(c = 1 /\ t >= revokeAt)])
           /\ pend' = pend \ {"ask"} /\ UNCHANGED <<t, q, revokeAt, failAt, budget, parentAt, liarSpoke>>
 EnvNoAsk == /\ "ask" \in pend /\ pend' = pend \ {"ask"}
-            /\ UNCHANGED <<core, t, q, revokeAt, failAt, obs, budget, parentAt, liarSpoke>>
+            /\ UNCHANGED <<core, t, q, revokeAt, failAt, obs, budget, parentAt, liarSpoke, shedT>>
 
 EnvStanding == /\ "standing" \in pend
                /\ IF t = revokeAt
                   THEN Feed([k |-> "StandingChanged", now |-> t * 250, child |-> 1, stands |-> FALSE,
                              version |-> 1])
-                  ELSE UNCHANGED <<core, obs>>
+                  ELSE UNCHANGED <<core, obs, shedT>>
                /\ pend' = pend \ {"standing"} /\ UNCHANGED <<t, q, revokeAt, failAt, budget, parentAt, liarSpoke>>
 
 EnvUnit == /\ "unit" \in pend
@@ -179,13 +210,13 @@ EnvUnit == /\ "unit" \in pend
 \* r3 (owner C) files false denials at any time
 EnvDeny == /\ "deny" \in pend
            /\ \E rep \in {"r1", "r2", "r3", "none"} :
-                /\ CASE rep = "none" -> UNCHANGED <<core, obs>>
+                /\ CASE rep = "none" -> UNCHANGED <<core, obs, shedT>>
                      [] rep = "r3"   -> Feed([k |-> "DenialArrived", now |-> t * 250, reporter |-> "r3", owner |-> "C"])
                      \* the honest deny only while N's parent is the one that failed
                      [] t >= failAt /\ core.parent = "p1" ->
                                         Feed([k |-> "DenialArrived", now |-> t * 250, reporter |-> rep,
                                               owner |-> IF rep = "r1" THEN "A" ELSE "B"])
-                     [] OTHER        -> UNCHANGED <<core, obs>>
+                     [] OTHER        -> UNCHANGED <<core, obs, shedT>>
                 /\ liarSpoke' = (liarSpoke \/ rep = "r3")
            /\ pend' = pend \ {"deny"} /\ UNCHANGED <<t, q, revokeAt, failAt, budget, parentAt>>
 
@@ -209,7 +240,13 @@ ReachFalseDenial    == ~liarSpoke
 \* a parent that really failed (two owners deny) is left within 2 s
 DeadParentLeft      == (t >= failAt + 8) => core.parent /= "p1"
 ReachFail           == ~(t >= failAt + 8)
-\* relay duty comes back after the cap and the budget's lift
-ReleaseBounded      == (t >= CapTo + LiftAfter + Latch + K * Admit + 4) => core.kids /= {}
-ReachRelease        == ~(t >= CapTo + LiftAfter + Latch + K * Admit + 4)
+\* relay duty comes back after the cap, the budget's lift, the ceiling's life
+\* (47.0: the learned ceiling stands CeilStale after the last congestion) and
+\* the shed children's own hold-down
+Back == CapTo + LiftAfter + Latch + CeilStale + HoldDown + K * Admit + 4
+ReleaseBounded      == (t >= Back) => core.kids /= {}
+ReachRelease        == ~(t >= Back)
+\* after the hold, an ask is refused for room, never as a closed relay
+NoClosedRefusalAfterHold == ~obs.closedAfterHold
+ReachRoomRefusal    == ~obs.roomRefused
 =============================================================================
