@@ -330,7 +330,7 @@ not return in edge. The ledger's rows for them read RETIRED.
 | JSON wire forms for key boundary and cohort scope | Naming a row's scope on the envelope | The same members on the row, and the store's audience answer |
 | The role-matrix gauntlet, the field-conformance harness, the counting directory | Test instruments for the old mesh | Each module's tests, the formal models, the cross-artifact conformance suite |
 | The holonomic set, in edge only | The census, the wholeness witness, the source-count gate, consent decay (Part 6) | Nothing yet. Required by the text; its functions over rows are kernel candidates for the steward to schedule. The old code and its conformance vectors stay reachable at `138f5afa` |
-| The probe-pattern observer, in edge for 47.0 | Detecting an adversary's probing | Nothing yet. Registered in the text: it returns later or the text changes; that choice is still the steward's |
+| The probe-pattern observer, in edge | Detecting an adversary's probing | Ruled by the steward: detection is required and lives in the server's lens crate over all the telemetry. Edge exposes typed telemetry for it (every refusal by its registered name, rate hits, the link or peer where known) and holds no detection logic |
 
 Not retired, though once listed: the Poisson emission discipline (it is link shaping's schedule
 and returns with shaping) and the seeder bridge (it moves to the host surface).
