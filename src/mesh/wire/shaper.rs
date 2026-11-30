@@ -13,6 +13,18 @@
 //! `Hello` never rides (it is sent before shaping resolves) and `Call`
 //! frames and media never ride (the audio and video planes are other links).
 //!
+//! DEFAULT FOR 47.0: OFF. `MeshConfig.shaping` is `Option<ShapingPolicy>` and
+//! the default is `None`: no `ShapeWire` is built, no `CSHO` is sent, and every
+//! link runs unshaped. Why: negotiation is a wire exchange (the dialler's offer
+//! is the first sealed frame after `Attributed`, and a missing answer closes
+//! the link in 10 s), so a peer that does not run it would be closed on. The
+//! open questions (whether chat rides a shaped link on day one, the plane byte
+//! that keeps bulk and A/V off a shaped link, negotiation on an unattributed
+//! link) are not ruled. The host turns shaping on for the whole fleet in one
+//! release by passing `Some(policy)`; with `Some`, every identity-plane link
+//! negotiates, an off-by-default policy (`offers_by_default: false`) answering
+//! `off` at once.
+//!
 //! RUNTIME HOOKUP
 //! ==============
 //! Nothing here edits `node.rs` or `peer.rs`. The runtime owner makes these
@@ -32,6 +44,9 @@
 //!    `facts` is `PeerFacts { seat, obligation }` from the store verbs
 //!    `seat_of(peer)` and `obligation_of(peer)` (not in the port yet: pass
 //!    `PeerFacts::UNRESOLVED` until they are, which sheds nothing).
+//!    Use `keyed_from(&up, layer.part_size(up.link), facts)` on `LinkOut::Up`
+//!    and `ShapeInput::Closed` on `LinkOut::Down`. A path change calls
+//!    `path_changed(link, layer.path_of(link, dest))`; feed what it returns.
 //! 3. Offers. Each `ShapeOut::SendControl { link, bytes }` is one `CSHO`
 //!    (the slot report `CSHC` rides inside cells and never comes out here).
 //!    Seal it on `Lane::Channel` as one message and send it. Each inbound
@@ -89,9 +104,10 @@ use std::sync::Arc;
 
 use crate::load_ladder::ServiceTier;
 use crate::mesh::frame::Frame;
-use crate::mesh::link::LinkHandle;
+use crate::mesh::link::{LinkHandle, PathKind};
+use crate::mesh::node::AttributedLink;
 use crate::mesh::shape::book::{BookAction, BookEvent, PeerFacts, ShapingBook, ShapingPolicy};
-use crate::mesh::shape::cell::{SlotReport, SLOTS_MAGIC};
+use crate::mesh::shape::cell::{OfferKind, Sender, ShapeOffer, SlotReport, SLOTS_MAGIC};
 use crate::mesh::shape::shaper::{
     Shaper, ShaperAction, ShaperConfig, ShaperEvent, TOKEN_LANE_FULL,
 };
@@ -142,6 +158,46 @@ pub fn lane_of(frame: &Frame, row: Option<RowLane>) -> Option<CellLane> {
         }),
         Frame::Hello { .. } | Frame::Call { .. } => None,
     }
+}
+
+/// True when the path is one hop: the only paths a link may be shaped on.
+/// `Unknown` is not direct, so nothing is shaped on a guess.
+pub fn is_direct(path: PathKind) -> bool {
+    matches!(path, PathKind::Neighbour | PathKind::Direct)
+}
+
+/// The `Keyed` input for a link that just became attributed.
+///
+/// `part_size` is `LinkLayer::part_size(up.link)`; `facts` is the store's
+/// answer (`PeerFacts::UNRESOLVED` until the verbs exist). The plane is
+/// identity: the caller must not call this for any other plane.
+pub fn keyed_from(up: &AttributedLink, part_size: usize, facts: PeerFacts) -> ShapeInput {
+    ShapeInput::Keyed {
+        link: up.link,
+        peer: Some(up.peer.clone()),
+        initiator: up.initiator,
+        part_size,
+        direct: is_direct(up.path),
+        identity_plane: true,
+        facts,
+    }
+}
+
+/// The input a path change calls for: a shaped link whose path is no longer
+/// one hop closes. `None` for any other change.
+pub fn path_changed(link: LinkHandle, now: PathKind) -> Option<ShapeInput> {
+    (!is_direct(now)).then_some(ShapeInput::DirectLost { link })
+}
+
+/// An `off` answer to a dialler's `CSHO`, for a node that runs no book. The
+/// default (shaping `None`) never needs it; it is for a node that wants to
+/// answer an offer without shaping. `None` when the bytes are not an offer.
+pub fn off_answer(offer: &[u8]) -> Option<Vec<u8>> {
+    ShapeOffer::decode(offer, Sender::Dialler).ok()?;
+    ShapeOffer::off(OfferKind::Answer)
+        .encode()
+        .ok()
+        .map(|b| b.to_vec())
 }
 
 /// Produces a fresh 32-byte seed for each shaper.
@@ -883,6 +939,26 @@ mod tests {
                 token: TOKEN_CELL_UNSHAPED
             }]
         );
+    }
+
+    /// Catches a path rule that shapes on a guess, a path change that does not
+    /// close a shaped link, and an off answer to anything but an offer.
+    #[test]
+    fn only_one_hop_paths_are_shapeable_and_a_forwarded_path_closes() {
+        assert!(is_direct(PathKind::Neighbour) && is_direct(PathKind::Direct));
+        assert!(!is_direct(PathKind::Unknown));
+        assert!(!is_direct(PathKind::Forwarded { hops: 2 }));
+        assert!(path_changed(LinkHandle(1), PathKind::Direct).is_none());
+        assert!(matches!(
+            path_changed(LinkHandle(1), PathKind::Forwarded { hops: 1 }),
+            Some(ShapeInput::DirectLost { .. })
+        ));
+        let mut a = ShapeWire::new(policy(), [1; 32], seed_fn(1));
+        let offer = control(&keyed(&mut a, 1, true, 0)).remove(0);
+        let ans = off_answer(&offer).unwrap();
+        assert_eq!(ans.len(), 20);
+        assert!(off_answer(&ans).is_none(), "an answer is not an offer");
+        assert!(off_answer(&[1, 2, 3]).is_none());
     }
 
     /// Catches a closed link that keeps its shaper or its wake.
