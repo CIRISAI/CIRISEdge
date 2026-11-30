@@ -38,8 +38,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ciris_crypto::hpke::{self, HpkeSealed};
+use ciris_crypto::key_grant::{self, KeyGrantWrapV2, KEY_GRANT_ALGORITHM_V2};
 use ciris_crypto::xwing::{XWingPublicKey, XWingSecretKey, XWING_CIPHERTEXT_LEN};
 use ciris_verify_core::cde::{self, Value};
+use ciris_verify_core::edition2::room::{
+    open_room_wrap, seal_room_wrap, RoomError, RoomSealed, ROOM_WRAP_ALGORITHM,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::store::{RoomStateStore, StoreFault};
@@ -52,6 +56,8 @@ pub const MAX_KEYS_PER_NAME: usize = 8;
 pub const MAX_NAMES_PER_ROOM: usize = 256;
 /// Own newest mints that are never evicted.
 pub const PROTECTED_OWN_MINTS: usize = 8;
+/// Most rooms loaded eagerly at open.
+pub const MAX_LOADED_ROOMS: usize = 4096;
 
 const NS: &str = "rooms/keys";
 const MAGIC: &[u8; 4] = b"RKY1";
@@ -122,6 +128,78 @@ pub trait Decap {
 impl Decap for XWingSecretKey {
     fn open(&self, sealed: &HpkeSealed, info: &[u8]) -> Option<Vec<u8>> {
         hpke::open_base(self, sealed, info, b"").ok()
+    }
+}
+
+/// A grant row's key material and algorithm string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    /// The `wrap_algorithm` string.
+    pub algorithm: &'static str,
+    /// The `wrapped_dek` bytes.
+    pub wrapped_dek: Vec<u8>,
+}
+
+/// A device's content-KEM public keys (its occurrence row's `encryption_pubkeys`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceKemKeys {
+    /// X25519, 32 bytes.
+    pub x25519: [u8; 32],
+    /// ML-KEM-768 encapsulation key, 1184 bytes.
+    pub ml_kem_768: Box<[u8; 1184]>,
+}
+
+impl std::fmt::Debug for DeviceKemKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceKemKeys(..)")
+    }
+}
+
+/// A device's content-KEM secrets, HKDF-derived from its Ed25519 seed by
+/// `ciris_crypto::self_enc` (same seed, same keys). Zeroed on drop.
+pub struct DeviceKemSecrets {
+    x25519_secret: [u8; 32],
+    ml_kem_dk_seed: Vec<u8>,
+    public: DeviceKemKeys,
+}
+
+impl std::fmt::Debug for DeviceKemSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceKemSecrets(<redacted>)")
+    }
+}
+
+impl Drop for DeviceKemSecrets {
+    fn drop(&mut self) {
+        self.x25519_secret.zeroize();
+        self.ml_kem_dk_seed.zeroize();
+    }
+}
+
+impl DeviceKemSecrets {
+    /// Derive from an Ed25519 seed.
+    ///
+    /// # Errors
+    /// ML-KEM key generation failure.
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, RoomsError> {
+        let (x25519_secret, x25519) = ciris_crypto::self_enc::derive_self_enc_x25519(seed);
+        let (ml_kem_dk_seed, ek) = ciris_crypto::self_enc::derive_self_enc_mlkem768(seed)
+            .map_err(|e| RoomsError::Crypto(e.to_string()))?;
+        let ml_kem_768: Box<[u8; 1184]> = ek
+            .try_into()
+            .map(Box::new)
+            .map_err(|_| RoomsError::Crypto("ml-kem key length".into()))?;
+        Ok(Self {
+            x25519_secret,
+            ml_kem_dk_seed,
+            public: DeviceKemKeys { x25519, ml_kem_768 },
+        })
+    }
+
+    /// The public halves.
+    #[must_use]
+    pub fn public(&self) -> &DeviceKemKeys {
+        &self.public
     }
 }
 
@@ -202,6 +280,12 @@ pub enum RoomsError {
         /// Given.
         got: usize,
     },
+    /// A room-key wrap whose plaintext is not the sealed map (e.g. a bare key).
+    #[error("not a room wrap: plaintext is not a room-sealed map")]
+    NotARoomWrap,
+    /// The room wrap opened but carries no key.
+    #[error("room wrap carries no key")]
+    NoKeyInWrap,
     /// The stored state did not decode.
     #[error("stored key state is corrupt")]
     StateCorrupt,
@@ -249,6 +333,7 @@ pub struct Rooms {
     #[allow(clippy::struct_field_names)]
     rooms: Mutex<HashMap<String, RoomKeys>>,
     gate: tokio::sync::Mutex<()>,
+    unloaded: usize,
 }
 
 impl std::fmt::Debug for Rooms {
@@ -330,13 +415,34 @@ fn seal_with_nonce(
 }
 
 impl Rooms {
-    /// Open over a store, loading every stored room's keys.
+    /// Open over a store, loading the keys of the first [`MAX_LOADED_ROOMS`] stored
+    /// rooms by key order. Rooms beyond that are counted
+    /// ([`Rooms::unloaded_rooms`]) and loaded on demand by the async entry points
+    /// (`mint`, `install_*`, `require_fresh_epoch`, [`Rooms::ensure_loaded`],
+    /// [`Rooms::open_loaded`]). The sync `open`, `grant_to_*`, `seal` and
+    /// `stream_dek` see only loaded rooms.
     ///
     /// # Errors
     /// A store fault or corrupt stored state.
     pub async fn open_store(state: Arc<dyn RoomStateStore>) -> Result<Rooms, RoomsError> {
+        Self::open_store_bounded(state, MAX_LOADED_ROOMS).await
+    }
+
+    /// As [`Rooms::open_store`] with an explicit bound on eagerly loaded rooms.
+    ///
+    /// # Errors
+    /// As `open_store`.
+    pub async fn open_store_bounded(
+        state: Arc<dyn RoomStateStore>,
+        max_rooms: usize,
+    ) -> Result<Rooms, RoomsError> {
         let mut rooms = HashMap::new();
+        let mut unloaded = 0usize;
         for (k, v) in state.list(NS, b"").await? {
+            if rooms.len() >= max_rooms {
+                unloaded += 1;
+                continue;
+            }
             let room = String::from_utf8(k).map_err(|_| RoomsError::StateCorrupt)?;
             rooms.insert(room, decode(&v)?);
         }
@@ -344,7 +450,38 @@ impl Rooms {
             state,
             rooms: Mutex::new(rooms),
             gate: tokio::sync::Mutex::new(()),
+            unloaded,
         })
+    }
+
+    /// How many stored rooms were left unloaded at open (they load on demand).
+    #[must_use]
+    pub fn unloaded_rooms(&self) -> usize {
+        self.unloaded
+    }
+
+    /// Load a room's keys from the store if they are not loaded yet.
+    ///
+    /// # Errors
+    /// A store fault or corrupt stored state.
+    pub async fn ensure_loaded(&self, room: &RoomId) -> Result<(), RoomsError> {
+        self.load(room).await
+    }
+
+    /// [`Rooms::open`], loading the room on demand first.
+    ///
+    /// # Errors
+    /// As `open`, plus load faults.
+    pub async fn open_loaded(
+        &self,
+        name: &KeyName,
+        author: &str,
+        kid: &[u8; 32],
+        sealed: &[u8],
+        aad: &[u8],
+    ) -> Result<OpenOutcome, RoomsError> {
+        self.load(&name.room).await?;
+        self.open(name, author, kid, sealed, aad)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, RoomKeys>> {
@@ -501,44 +638,134 @@ impl Rooms {
         None
     }
 
-    /// The `wrapped_dek` bytes granting a held key to `recipient`.
+    fn held_key(&self, handle: &KeyHandle) -> Result<Zeroizing<[u8; 32]>, RoomsError> {
+        self.with_entry(handle, |_, _, e| e.key.clone())
+            .ok_or(RoomsError::KeyNotHeld)
+    }
+
+    /// Grant a held key to a ROOM KEY (private rooms). The library's wrap
+    /// (`edition2::room::seal_room_wrap`): HPKE base over X-Wing, info
+    /// `CEG-room-wrap/2`, empty aad, plaintext = the deterministic encoding of
+    /// `RoomSealed { dek: Some(key), .. }`; `wrapped_dek = enc(1120) || ct`.
     ///
     /// # Errors
     /// [`RoomsError::KeyNotHeld`] or a crypto fault.
-    pub fn grant_for(
+    pub fn grant_to_room_key(
         &self,
         handle: &KeyHandle,
-        recipient: &RecipientKey,
-        info: &[u8],
-    ) -> Result<Vec<u8>, RoomsError> {
-        let key = self
-            .with_entry(handle, |_, _, e| e.key.clone())
-            .ok_or(RoomsError::KeyNotHeld)?;
-        wrap(recipient, info, &key[..])
+        recipient_xwing: &[u8; 1216],
+    ) -> Result<Grant, RoomsError> {
+        let key = self.held_key(handle)?;
+        let sealed = RoomSealed {
+            dek: Some(*key),
+            ..RoomSealed::default()
+        };
+        let wrapped_dek = seal_room_wrap(recipient_xwing, &sealed)
+            .map_err(|e| RoomsError::Crypto(e.token().to_owned()))?;
+        Ok(Grant {
+            algorithm: ROOM_WRAP_ALGORITHM,
+            wrapped_dek,
+        })
     }
 
-    /// Install a grant addressed to this node: the key becomes held under `name`.
+    /// Install a grant to this node's room key; the key becomes held under
+    /// `name`. Returns the other members of the opened `RoomSealed` (a binding's
+    /// claim, challenge, confirmation: the host's) with the key removed.
     ///
     /// # Errors
-    /// Bounds, malformed wrap, store.
-    pub async fn install_grant(
+    /// [`RoomsError::NotARoomWrap`] when the plaintext is not the sealed map (the
+    /// old bare-key form), [`RoomsError::NoKeyInWrap`], bounds, store.
+    pub async fn install_room_grant(
         &self,
         name: &KeyName,
         wrapped: &[u8],
-        mine: &dyn Decap,
-        info: &[u8],
+        mine: &XWingSecretKey,
+    ) -> Result<(Installed, RoomSealed), RoomsError> {
+        if name.epoch == 0 {
+            return Err(RoomsError::EpochZero);
+        }
+        let mut opened = match open_room_wrap(mine, wrapped) {
+            Ok(o) => o,
+            Err(RoomError::Open) => return Ok((Installed::NotForMe, RoomSealed::default())),
+            Err(RoomError::Encoding) => return Err(RoomsError::NotARoomWrap),
+            Err(e) => return Err(RoomsError::Crypto(e.token().to_owned())),
+        };
+        let mut key = opened.dek.take().ok_or(RoomsError::NoKeyInWrap)?;
+        let out = self.store_installed(name, key).await;
+        key.zeroize();
+        Ok((out?, opened))
+    }
+
+    /// Grant a held key to a DEVICE's content-KEM keys (identity rooms), by the
+    /// library's `key_grant::wrap_dek_for_recipient_v2`. That function takes no
+    /// context parameter, so none is taken here. `wrapped_dek` =
+    /// `ephemeral_x25519(32) || ml_kem_ct(1088) || nonce(12) || aead(32+16)`: the
+    /// library has no byte form for the struct, so this concatenation is ours.
+    ///
+    /// # Errors
+    /// [`RoomsError::KeyNotHeld`] or a crypto fault.
+    pub fn grant_to_device(
+        &self,
+        handle: &KeyHandle,
+        recipient: &DeviceKemKeys,
+    ) -> Result<Grant, RoomsError> {
+        let key = self.held_key(handle)?;
+        let w = key_grant::wrap_dek_for_recipient_v2(
+            &recipient.x25519,
+            &recipient.ml_kem_768[..],
+            &key,
+        )
+        .map_err(|e| RoomsError::Crypto(format!("{e:?}")))?;
+        let mut out = w.ephemeral_x25519_public_key.to_vec();
+        out.extend(&w.ml_kem_ciphertext);
+        out.extend(w.nonce);
+        out.extend(&w.ciphertext);
+        Ok(Grant {
+            algorithm: KEY_GRANT_ALGORITHM_V2,
+            wrapped_dek: out,
+        })
+    }
+
+    /// Install a device grant opened with this device's content-KEM secrets.
+    ///
+    /// # Errors
+    /// [`RoomsError::Malformed`] for a wrong-length wrap, bounds, store.
+    pub async fn install_device_grant(
+        &self,
+        name: &KeyName,
+        wrapped: &[u8],
+        mine: &DeviceKemSecrets,
     ) -> Result<Installed, RoomsError> {
         if name.epoch == 0 {
             return Err(RoomsError::EpochZero);
         }
-        let sealed = split_wrapped(wrapped)?;
-        let Some(pt) = mine.open(&sealed, info) else {
+        if wrapped.len() != 32 + 1088 + 12 + 48 {
+            return Err(RoomsError::Malformed("device wrap length"));
+        }
+        let w = KeyGrantWrapV2 {
+            ephemeral_x25519_public_key: wrapped[..32].try_into().expect("32"),
+            ml_kem_ciphertext: wrapped[32..1120].to_vec(),
+            nonce: wrapped[1120..1132].try_into().expect("12"),
+            ciphertext: wrapped[1132..].to_vec(),
+        };
+        let Ok(mut key) = key_grant::unwrap_dek_v2(
+            &mine.x25519_secret,
+            &mine.ml_kem_dk_seed,
+            &mine.public.ml_kem_768[..],
+            &w,
+        ) else {
             return Ok(Installed::NotForMe);
         };
-        let pt = Zeroizing::new(pt);
-        let Ok(key) = <[u8; 32]>::try_from(pt.as_slice()) else {
-            return Ok(Installed::NotForMe);
-        };
+        let out = self.store_installed(name, key).await;
+        key.zeroize();
+        out
+    }
+
+    async fn store_installed(
+        &self,
+        name: &KeyName,
+        key: [u8; 32],
+    ) -> Result<Installed, RoomsError> {
         self.load(&name.room).await?;
         let out = self.insert(&name.room, &name.minter, name.epoch, key, false)?;
         if matches!(out, Installed::New(_)) {
@@ -865,8 +1092,34 @@ fn decode(mut b: &[u8]) -> Result<RoomKeys, RoomsError> {
 mod tests {
     use super::*;
     use crate::rooms::store::MemoryRoomStateStore;
+    use ciris_verify_core::edition2::room::ROOM_WRAP_INFO;
 
     const INFO: &[u8] = b"test-wrap-info";
+
+    async fn install(r: &Rooms, n: &KeyName, w: &[u8], sk: &XWingSecretKey) -> Installed {
+        r.install_room_grant(n, w, sk).await.unwrap().0
+    }
+
+    trait RoomsExt {
+        async fn install_grant(
+            &self,
+            name: &KeyName,
+            w: &[u8],
+            sk: &XWingSecretKey,
+            _info: &[u8],
+        ) -> Result<Installed, RoomsError>;
+    }
+    impl RoomsExt for Rooms {
+        async fn install_grant(
+            &self,
+            name: &KeyName,
+            w: &[u8],
+            sk: &XWingSecretKey,
+            _info: &[u8],
+        ) -> Result<Installed, RoomsError> {
+            Ok(self.install_room_grant(name, w, sk).await?.0)
+        }
+    }
     const KID: [u8; 32] = [0x40; 32];
 
     fn room() -> RoomId {
@@ -894,9 +1147,9 @@ mod tests {
         let (b, _) = fresh().await;
         let (sk, pk) = keypair();
         let (name, h) = a.mint(&room(), "alice", 1).await.unwrap();
-        let w = a.grant_for(&h, &pk, INFO).unwrap();
-        assert_eq!(w.len(), 1120 + 32 + 16);
-        let Installed::New(hb) = b.install_grant(&name, &w, &sk, INFO).await.unwrap() else {
+        let w = a.grant_to_room_key(&h, &pk.0).unwrap().wrapped_dek;
+        assert_eq!(w.len(), 1120 + 39 + 16, "enc + sealed map + tag");
+        let Installed::New(hb) = install(&b, &name, &w, &sk).await else {
             panic!()
         };
         let s = a.seal(&h, "alice", &KID, b"hi", &aad()).unwrap();
@@ -909,7 +1162,7 @@ mod tests {
             OpenOutcome::Wait => panic!(),
         }
         assert!(matches!(
-            b.install_grant(&name, &w, &sk, INFO).await.unwrap(),
+            install(&b, &name, &w, &sk).await,
             Installed::AlreadyHeld(_)
         ));
     }
@@ -921,11 +1174,8 @@ mod tests {
         let (_sk, pk) = keypair();
         let (other, _) = keypair();
         let (name, h) = a.mint(&room(), "alice", 1).await.unwrap();
-        let w = a.grant_for(&h, &pk, INFO).unwrap();
-        assert_eq!(
-            b.install_grant(&name, &w, &other, INFO).await.unwrap(),
-            Installed::NotForMe
-        );
+        let w = a.grant_to_room_key(&h, &pk.0).unwrap().wrapped_dek;
+        assert_eq!(install(&b, &name, &w, &other).await, Installed::NotForMe);
         assert!(!b.holds(&name));
     }
 
@@ -940,9 +1190,14 @@ mod tests {
             b.open(&name, "alice", &KID, &s.sealed, &aad()).unwrap(),
             OpenOutcome::Wait
         );
-        b.install_grant(&name, &a.grant_for(&h, &pk, INFO).unwrap(), &sk, INFO)
-            .await
-            .unwrap();
+        b.install_grant(
+            &name,
+            &a.grant_to_room_key(&h, &pk.0).unwrap().wrapped_dek,
+            &sk,
+            INFO,
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             b.open(&name, "alice", &KID, &s.sealed, &aad()).unwrap(),
             OpenOutcome::Plain { .. }
@@ -979,8 +1234,8 @@ mod tests {
             (),
         );
         let (sk, pk) = keypair();
-        let w = a.grant_for(&h, &pk, INFO).unwrap();
-        a.install_grant(&n2, &w, &sk, INFO).await.unwrap();
+        let w = a.grant_to_room_key(&h, &pk.0).unwrap().wrapped_dek;
+        install(&a, &n2, &w, &sk).await;
         assert!(!ok(&n2, "alice", &KID, &aad(), &s.sealed));
         assert_eq!(
             a.open_or_fail(&name, "bob", &KID, &s.sealed, &aad()),
@@ -1018,17 +1273,27 @@ mod tests {
         let (name, h1) = a.mint(&room(), "alice", 2).await.unwrap();
         let (_, h2) = a.mint(&room(), "alice", 2).await.unwrap();
         let s2 = a.seal(&h2, "alice", &KID, b"two", &aad()).unwrap();
-        c.install_grant(&name, &a.grant_for(&h1, &pk, INFO).unwrap(), &sk, INFO)
-            .await
-            .unwrap();
+        c.install_grant(
+            &name,
+            &a.grant_to_room_key(&h1, &pk.0).unwrap().wrapped_dek,
+            &sk,
+            INFO,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             c.open(&name, "alice", &KID, &s2.sealed, &aad()).unwrap(),
             OpenOutcome::Wait,
             "held keys, none authenticates: still Wait"
         );
-        c.install_grant(&name, &a.grant_for(&h2, &pk, INFO).unwrap(), &sk, INFO)
-            .await
-            .unwrap();
+        c.install_grant(
+            &name,
+            &a.grant_to_room_key(&h2, &pk.0).unwrap().wrapped_dek,
+            &sk,
+            INFO,
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             c.open(&name, "alice", &KID, &s2.sealed, &aad()).unwrap(),
             OpenOutcome::Plain { .. }
@@ -1076,9 +1341,14 @@ mod tests {
         let (sk_r, pk_r) = keypair();
         let (n1, h1) = a.mint(&room(), "alice", 1).await.unwrap();
         for (r, sk, pk) in [(&staying, &sk_s, &pk_s), (&removed, &sk_r, &pk_r)] {
-            r.install_grant(&n1, &a.grant_for(&h1, pk, INFO).unwrap(), sk, INFO)
-                .await
-                .unwrap();
+            r.install_grant(
+                &n1,
+                &a.grant_to_room_key(&h1, &pk.0).unwrap().wrapped_dek,
+                sk,
+                INFO,
+            )
+            .await
+            .unwrap();
         }
         let old = a.seal(&h1, "alice", &KID, b"old", &aad()).unwrap();
         a.require_fresh_epoch(&room()).await.unwrap();
@@ -1091,12 +1361,9 @@ mod tests {
             OpenOutcome::Plain { .. }
         ));
         let (n2, h2) = a.mint(&room(), "alice", 2).await.unwrap();
-        let w = a.grant_for(&h2, &pk_s, INFO).unwrap();
-        staying.install_grant(&n2, &w, &sk_s, INFO).await.unwrap();
-        assert_eq!(
-            removed.install_grant(&n2, &w, &sk_r, INFO).await.unwrap(),
-            Installed::NotForMe
-        );
+        let w = a.grant_to_room_key(&h2, &pk_s.0).unwrap().wrapped_dek;
+        install(&staying, &n2, &w, &sk_s).await;
+        assert_eq!(install(&removed, &n2, &w, &sk_r).await, Installed::NotForMe);
         let new = a.seal(&h2, "alice", &KID, b"new", &aad()).unwrap();
         assert!(matches!(
             staying
@@ -1136,7 +1403,9 @@ mod tests {
         let Installed::New(hi) = a2
             .install_grant(
                 &n2,
-                &b.grant_for(&h2, &RecipientKey::of(&sk), INFO).unwrap(),
+                &b.grant_to_room_key(&h2, &RecipientKey::of(&sk).0)
+                    .unwrap()
+                    .wrapped_dek,
                 &sk,
                 INFO,
             )
@@ -1240,6 +1509,171 @@ mod tests {
         assert!(out.contains("redacted"));
         let k = a.with_entry(&h, |_, _, e| e.key.to_vec()).unwrap();
         assert!(!out.contains(&hex::encode(k)));
+    }
+
+    struct Fixed(Vec<u8>);
+    impl rand::RngCore for Fixed {
+        fn next_u32(&mut self) -> u32 {
+            unimplemented!()
+        }
+        fn next_u64(&mut self) -> u64 {
+            unimplemented!()
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            let rest = self.0.split_off(dest.len());
+            dest.copy_from_slice(&self.0);
+            self.0 = rest;
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+    impl rand::CryptoRng for Fixed {}
+
+    /// The library's `room_wrap` vector `wrap_dek_only`
+    /// (CIRISVerify v23.8.1, private_room_v1.json): opens, and reproduces.
+    #[tokio::test]
+    async fn the_librarys_room_wrap_vector_opens_and_reproduces() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("vectors/room_wrap_dek_only.json")).unwrap();
+        let h = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+        let sk = XWingSecretKey::from_seed(h("kem_seed_hex").try_into().unwrap());
+        let (r, _) = fresh().await;
+        let name = KeyName {
+            room: room(),
+            minter: "m".into(),
+            epoch: 1,
+        };
+        let (inst, rest) = r
+            .install_room_grant(&name, &h("sealed_hex"), &sk)
+            .await
+            .unwrap();
+        let Installed::New(hd) = inst else { panic!() };
+        assert_eq!(rest, RoomSealed::default());
+        let key = r.held_key(&hd).unwrap();
+        assert_eq!(key.to_vec(), h("dek_hex"));
+        let sealed = RoomSealed {
+            dek: Some(h("dek_hex").try_into().unwrap()),
+            ..RoomSealed::default()
+        };
+        let again = ciris_verify_core::edition2::room::seal_room_wrap_with_rng(
+            &h("kem_key_hex"),
+            &sealed,
+            &mut Fixed(h("eseed_hex")),
+        )
+        .unwrap();
+        assert_eq!(again, h("sealed_hex"));
+    }
+
+    #[tokio::test]
+    async fn a_bare_key_room_wrap_is_refused_by_name() {
+        let (r, _) = fresh().await;
+        let (sk, pk) = keypair();
+        let bare = Rooms::seal_to(&pk, ROOM_WRAP_INFO.as_bytes(), &[7u8; 32]).unwrap();
+        let name = KeyName {
+            room: room(),
+            minter: "m".into(),
+            epoch: 1,
+        };
+        assert_eq!(
+            r.install_room_grant(&name, &bare, &sk).await.unwrap_err(),
+            RoomsError::NotARoomWrap
+        );
+        assert!(!r.holds(&name));
+    }
+
+    #[tokio::test]
+    async fn a_room_grant_carries_the_hosts_other_flows_back() {
+        let (a, _) = fresh().await;
+        let (sk, pk) = keypair();
+        let (name, h) = a.mint(&room(), "alice", 1).await.unwrap();
+        let g = a.grant_to_room_key(&h, &pk.0).unwrap();
+        assert_eq!(g.algorithm, "xwing_hpke_aes256_gcm_hkdf_sha256");
+        let flows = RoomSealed {
+            dek: Some(*a.held_key(&h).unwrap()),
+            challenge: Some(vec![9; 1120]),
+            ..RoomSealed::default()
+        };
+        let w = seal_room_wrap(&pk.0[..], &flows).unwrap();
+        let (b, _) = fresh().await;
+        let (_, rest) = b.install_room_grant(&name, &w, &sk).await.unwrap();
+        assert_eq!(rest.challenge, Some(vec![9; 1120]));
+        assert_eq!(rest.dek, None);
+    }
+
+    #[tokio::test]
+    async fn a_device_grant_round_trips_and_only_that_device_opens_it() {
+        let (a, _) = fresh().await;
+        let (b, _) = fresh().await;
+        let dev = DeviceKemSecrets::from_seed(&[0x42; 32]).unwrap();
+        let other = DeviceKemSecrets::from_seed(&[0x11; 32]).unwrap();
+        let (name, h) = a.mint(&room(), "alice", 1).await.unwrap();
+        let g = a.grant_to_device(&h, dev.public()).unwrap();
+        assert_eq!(g.algorithm, "x25519_mlkem768_aes256_gcm_hkdf_sha256");
+        assert_eq!(
+            b.install_device_grant(&name, &g.wrapped_dek, &other)
+                .await
+                .unwrap(),
+            Installed::NotForMe
+        );
+        let Installed::New(hb) = b
+            .install_device_grant(&name, &g.wrapped_dek, &dev)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(*b.held_key(&hb).unwrap(), *a.held_key(&h).unwrap());
+        let mut bad = g.wrapped_dek.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            b.install_device_grant(&name, &bad, &dev).await.unwrap(),
+            Installed::NotForMe
+        );
+        assert!(matches!(
+            b.install_device_grant(&name, &bad[..10], &dev).await,
+            Err(RoomsError::Malformed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn keys_are_usable_after_a_restart_with_no_other_call() {
+        let (a, s) = fresh().await;
+        let (name, h) = a.mint(&room(), "alice", 1).await.unwrap();
+        let sealed = a.seal(&h, "alice", &KID, b"before", &aad()).unwrap();
+        drop(a);
+        let b = rooms_over(&s).await;
+        assert!(matches!(
+            b.open(&name, "alice", &KID, &sealed.sealed, &aad())
+                .unwrap(),
+            OpenOutcome::Plain { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn rooms_beyond_the_bound_load_on_demand() {
+        let (a, s) = fresh().await;
+        let r1 = RoomId("r1".into());
+        let r2 = RoomId("r2".into());
+        let (_, h1) = a.mint(&r1, "alice", 1).await.unwrap();
+        let (n2, h2) = a.mint(&r2, "alice", 1).await.unwrap();
+        let s2 = a.seal(&h2, "alice", &KID, b"two", &aad()).unwrap();
+        let _ = h1;
+        drop(a);
+        let b = Rooms::open_store_bounded(s.clone(), 1).await.unwrap();
+        assert_eq!(b.unloaded_rooms(), 1);
+        assert_eq!(
+            b.open(&n2, "alice", &KID, &s2.sealed, &aad()).unwrap(),
+            OpenOutcome::Wait,
+            "sync open sees only loaded rooms"
+        );
+        assert!(matches!(
+            b.open_loaded(&n2, "alice", &KID, &s2.sealed, &aad())
+                .await
+                .unwrap(),
+            OpenOutcome::Plain { .. }
+        ));
     }
 
     fn hx(b: &[u8]) -> String {
