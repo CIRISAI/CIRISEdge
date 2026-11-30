@@ -137,12 +137,18 @@ fn learn(at: &Spec, of: &Spec) {
 }
 
 fn fast() -> ReplicateConfig {
+    fast_scaled(1)
+}
+
+/// The fast timers times `k`: for a network whose round trip is longer than
+/// the stock want timeout, the timers must scale with it.
+fn fast_scaled(k: u64) -> ReplicateConfig {
     ReplicateConfig {
-        readvertise_ms: 200,
-        want_timeout_ms: 300,
-        waiting_retry_ms: 20,
-        min_retry_ms: 10,
-        max_retry_ms: 50,
+        readvertise_ms: 200 * k,
+        want_timeout_ms: 300 * k,
+        waiting_retry_ms: 20 * k,
+        min_retry_ms: 10 * k,
+        max_retry_ms: 50 * k,
         ..ReplicateConfig::default()
     }
 }
@@ -157,6 +163,15 @@ fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
 }
 
 fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshConfig {
+    config_scaled(s, layer, prefer, 1)
+}
+
+fn config_scaled(
+    s: &Spec,
+    layer: Arc<dyn LinkLayer>,
+    prefer: Vec<[u8; 16]>,
+    scale: u64,
+) -> MeshConfig {
     let key_record = format!("key-record:{}", s.name).into_bytes();
     MeshConfig {
         store: s.store.clone(),
@@ -175,7 +190,7 @@ fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshCon
             announce_every_ms: 1 << 40,
             ..DialerConfig::default()
         },
-        driver: driver_cfg(5, fast()),
+        driver: driver_cfg(5, fast_scaled(scale)),
         session: SessionConfig::default(),
         request_door: RequestDoorConfig::default(),
         admit: AdmitConfig::default(),
@@ -237,7 +252,16 @@ struct ThreeNodes {
 
 /// A and C prefer B; A and C are partitioned from each other.
 async fn three() -> ThreeNodes {
+    three_with(None, 1).await
+}
+
+/// [`three`] on a network where every message takes `latency_ms` to
+/// `latency_ms + 50`, with the replication timers scaled by `scale`.
+async fn three_with(latency_ms: Option<u64>, scale: u64) -> ThreeNodes {
     let net = MemNet::new(7);
+    if let Some(ms) = latency_ms {
+        net.delay_ms(ms..=ms + 50);
+    }
     let (a, b, c) = (
         spec(&net, "a", 0xa1),
         spec(&net, "b", 0xb2),
@@ -250,9 +274,12 @@ async fn three() -> ThreeNodes {
     learn(&a, &c);
     learn(&c, &a);
     net.partition(a.dest, c.dest, true);
-    let ma = start(&a, vec![b.dest]).await;
-    let mb = start(&b, vec![]).await;
-    let mc = start(&c, vec![b.dest]).await;
+    let go = |s: &Spec, prefer: Vec<[u8; 16]>| {
+        Mesh::start(config_scaled(s, s.layer.clone(), prefer, scale))
+    };
+    let ma = go(&a, vec![b.dest]).await.unwrap();
+    let mb = go(&b, vec![]).await.unwrap();
+    let mc = go(&c, vec![b.dest]).await.unwrap();
     eventually("a and c attributed to b", || async {
         ma.knows_peer(&b.me) && mc.knows_peer(&b.me) && mb.knows_peer(&a.me) && mb.knows_peer(&c.me)
     })
@@ -326,11 +353,9 @@ async fn node_three_nodes_rows_audiences_and_held_rows_converge_without_refusals
     }
 }
 
-/// Would catch a node that loses its place when a link drops: the link is
-/// dropped mid-exchange and every row still arrives.
-#[tokio::test]
-async fn node_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
-    let t = three().await;
+/// Put six rows at A, drop the A-B link after the third, and wait until C
+/// holds all six, polling every 50 ms up to `polls` times.
+async fn drop_and_converge(t: ThreeNodes, polls: u32) {
     let rows: Vec<Vec<u8>> = (0..6)
         .map(|i| format!("drop-row-{i}").into_bytes())
         .collect();
@@ -340,7 +365,7 @@ async fn node_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
             t.net.set_drop_link(t.a.dest, t.b.dest);
         }
     }
-    for _ in 0..300 {
+    for _ in 0..polls {
         let mut all = true;
         for r in &rows {
             all &= holds(&t.c, r).await;
@@ -373,6 +398,29 @@ async fn node_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
     for m in [t.ma, t.mb, t.mc] {
         m.shutdown(Duration::from_secs(2)).await;
     }
+}
+
+/// Would catch a node that loses its place when a link drops: the link is
+/// dropped mid-exchange and every row still arrives.
+#[tokio::test]
+async fn node_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
+    // Stock timers, no latency: 300 polls of 50 ms is 15 s.
+    drop_and_converge(three().await, 300).await;
+}
+
+/// The same drop on a network where each message takes 150 to 200 ms.
+///
+/// The replication timers scale by 8 so the want timeout (2.4 s) is longer
+/// than a round trip (at most 0.4 s plus processing). The wait follows from
+/// them: bring-up is about six messages each way (at most 2.4 s), the redial
+/// backoff is at most 0.2 s, a lost Have is advertised again within one
+/// repeating pass of 1.6 s, and a row crosses a relay in three messages
+/// (Have, Want, Row: at most 0.6 s) twice (A to B, B to C). Two missed passes
+/// and two relays: 2.4 + 0.2 + 2 * 1.6 + 2 * 0.6 = 7 s. The wait is 40 s
+/// (800 polls of 50 ms), a margin of five and a half times, not an open end.
+#[tokio::test]
+async fn node_under_150ms_latency_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
+    drop_and_converge(three_with(Some(150), 8).await, 800).await;
 }
 
 fn pinned_cfg(s: &Spec, row_id: [u8; 32]) -> MeshConfig {
