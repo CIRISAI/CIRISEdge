@@ -1455,8 +1455,19 @@ impl LinkSession {
                             frame: f,
                         }]
                     }
+                    // A stranger's sealed envelope is the mailbox's to judge, and
+                    // it does not end the accord window.
+                    Frame::Sealed { .. } => vec![SessionAction::Deliver {
+                        peer: None,
+                        frame: f,
+                    }],
                     other => {
-                        if !matches!(other, Frame::Row { .. } | Frame::Object { .. }) {
+                        // The window closes on the peer's first Have, Want or
+                        // Miss, and on nothing else.
+                        if matches!(
+                            other,
+                            Frame::Have { .. } | Frame::Want { .. } | Frame::Miss { .. }
+                        ) {
                             self.accord_window_open = false;
                         }
                         vec![Self::refused("mesh_peer_unattributed_frame")]
