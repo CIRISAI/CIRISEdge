@@ -1792,6 +1792,8 @@ pub async fn run_links_with(
         events: None,
         datagrams: None,
         admit: None,
+        direct: None,
+        anchors: None,
     };
     run_links_full(node, layer, store, up, cfg, stats, opts).await
 }
