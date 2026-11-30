@@ -222,8 +222,15 @@ pub struct WireConfig {
     /// The node-wide budget for accord intake from links that are not
     /// attributed ([`wire::accord_budget`](super::wire::accord_budget)).
     pub accord_budget: AccordBudgetConfig,
-    /// The direct-link wire's settings. `None` keeps the layer's own refusal
-    /// of an unanswered proposal ([`wire::direct`](super::wire::direct)).
+    /// The direct-link wire's settings. ON by default (NAT traversal): a
+    /// forwarded, attributed link is proposed on. With no facilitator (the
+    /// layer cannot propose) a proposal is refused by the layer and counted
+    /// `direct_propose_refused`, never an error; when the store cannot say who
+    /// may be shown an address (`Unavailable`) the core reads a wait, proposes
+    /// nothing and answers a request `NotYet`, counted
+    /// `direct_request_not_yet`. `None` (the host turns it off) keeps the
+    /// layer's own refusal of an unanswered proposal
+    /// ([`wire::direct`](super::wire::direct)).
     pub direct: Option<DirectWireConfig>,
     /// The pairing code's settings ([`wire::pairing`](super::wire::pairing)).
     pub pairing: PairingConfig,
@@ -258,7 +265,7 @@ impl Default for WireConfig {
     fn default() -> Self {
         Self {
             accord_budget: AccordBudgetConfig::default(),
-            direct: None,
+            direct: Some(DirectWireConfig::default()),
             pairing: PairingConfig::default(),
             code_dial_owner_wait_ms: DEFAULT_OWNER_WAIT_MS,
             code_dials_max: DEFAULT_MAX_DIALS,
