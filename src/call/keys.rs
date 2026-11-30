@@ -139,6 +139,34 @@ impl OwnKeys {
     }
 }
 
+/// A [`CallKeys`] over the room-key store: the real derivation (HKDF over the
+/// publisher's own epoch key with the deterministic-CBOR info
+/// `["CEG-stream-dek/1", room group id, minter, epoch, stream_id]`, the store's
+/// known answer). The name's minter is the PUBLISHER device.
+pub struct RoomsKeys(pub std::sync::Arc<crate::rooms::keys::Rooms>);
+
+impl RoomsKeys {
+    fn rooms_name(key: &KeyName) -> crate::rooms::keys::KeyName {
+        crate::rooms::keys::KeyName {
+            room: crate::rooms::keys::RoomId(key.room.to_string()),
+            minter: key.minter.0.to_string(),
+            epoch: key.epoch,
+        }
+    }
+}
+
+impl CallKeys for RoomsKeys {
+    fn stream_dek(&self, key: &KeyName, stream: &StreamId) -> Option<StreamDek> {
+        let handle = *self.0.keys_under(&Self::rooms_name(key)).first()?;
+        let dek = self.0.stream_dek(&handle, &stream.0).ok()?;
+        Some(StreamDek::new(*dek.as_bytes()))
+    }
+
+    fn holds(&self, key: &KeyName) -> bool {
+        self.0.holds(&Self::rooms_name(key))
+    }
+}
+
 /// The label of a stream key's derivation.
 pub const STREAM_DEK_LABEL: &[u8] = b"CEG-stream-dek/1";
 
@@ -439,5 +467,59 @@ mod tests {
             .stream_dek(&k, &sid(1))
             .unwrap();
         assert_eq!(format!("{dek:?}"), "StreamDek(..)");
+    }
+
+    /// The room-key store's known answer (`the_stream_dek_has_this_known_answer`,
+    /// seed 00..1f, room "room-group-id-1", minter "bob@example", epoch 7, stream
+    /// id 80..9f) is what the call derives through `RoomsKeys`.
+    #[tokio::test]
+    async fn the_calls_stream_key_through_the_room_store_is_the_known_answer() {
+        use crate::rooms::keys::{KeyName as RoomKeyName, RoomId, Rooms};
+        use crate::rooms::store::MemoryRoomStateStore;
+        use ciris_crypto::xwing::XWingSecretKey;
+        use ciris_verify_core::edition2::room::{seal_room_wrap, RoomSealed};
+
+        let rooms = Rooms::open_store(Arc::new(MemoryRoomStateStore::new()))
+            .await
+            .unwrap();
+        let sk = XWingSecretKey::generate().unwrap();
+        let wrapped = seal_room_wrap(
+            &sk.public_key().as_bytes()[..],
+            &RoomSealed {
+                dek: Some(std::array::from_fn(|i| u8::try_from(i).unwrap())),
+                ..RoomSealed::default()
+            },
+        )
+        .unwrap();
+        let rn = RoomKeyName {
+            room: RoomId("room-group-id-1".into()),
+            minter: "bob@example".into(),
+            epoch: 7,
+        };
+        rooms
+            .install_room_grant(&rn, &wrapped, &sk, 0)
+            .await
+            .unwrap();
+        let keys = RoomsKeys(Arc::new(rooms));
+        let name = KeyName {
+            room: Arc::from("room-group-id-1"),
+            minter: PeerRef::new("bob@example"),
+            epoch: 7,
+        };
+        let stream = StreamId(std::array::from_fn(|i| 0x80 + u8::try_from(i).unwrap()));
+        assert!(keys.holds(&name));
+        let got = keys.stream_dek(&name, &stream).unwrap();
+        let want: [u8; 32] =
+            hex::decode("c7d62b54ba07d5d065dc2bf81e07de679bd3edc64f1edc278801475765b66c6d")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        assert_eq!(probe(&got), probe(&StreamDek::new(want)));
+        // A different publisher's name, or an epoch not held, is a wait.
+        let other = KeyName {
+            minter: PeerRef::new("carol@example"),
+            ..name.clone()
+        };
+        assert!(!keys.holds(&other) && keys.stream_dek(&other, &stream).is_none());
     }
 }
