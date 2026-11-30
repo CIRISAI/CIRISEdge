@@ -41,6 +41,10 @@
 //! or `CNAK` magic would be read as a fragment, so [`RnsLink::send`] refuses
 //! one. Handshake parts (`CTKX`) and sealed frames (`0x02`) never do.
 
+mod iface;
+
+pub use iface::{AutoConfig, IfacConfig, InterfaceConfig, RNodeConfig, SerialLine};
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -60,7 +64,7 @@ use tokio::time::Instant;
 
 use super::link::{
     Datagram, DatagramError, Destination, DirectFailure, LinkError, LinkEvent, LinkHandle,
-    LinkLayer, PathKind, MAX_MESSAGE,
+    LinkLayer, LinkProfile, PathKind, MAX_MESSAGE,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
@@ -118,6 +122,11 @@ pub struct RnsConfig {
     pub listen: Vec<SocketAddr>,
     /// TCP client interfaces to connect out on.
     pub bootstrap: Vec<SocketAddr>,
+    /// Every other interface: UDP, auto-discovery, a local instance, RNode,
+    /// serial, KISS, AX.25 KISS, a pipe, I2P, and TCP with its transit and
+    /// IFAC options. `listen` and `bootstrap` are conveniences that expand
+    /// to plain TCP entries ahead of these.
+    pub interfaces: Vec<InterfaceConfig>,
     /// A link with no traffic for this long is closed.
     pub idle_timeout: Duration,
     /// How long a dial waits for the link when a path to the peer is held.
@@ -248,6 +257,28 @@ impl LayerLimits {
 pub const DEFAULT_LAYER_MAX_LINKS: usize = 64 + 1_024 + 512 + 64;
 
 impl RnsConfig {
+    /// Every interface the node runs, in order: the `listen` servers, the
+    /// `bootstrap` clients, then `interfaces`.
+    #[must_use]
+    pub fn all_interfaces(&self) -> Vec<InterfaceConfig> {
+        let mut v: Vec<InterfaceConfig> = self
+            .listen
+            .iter()
+            .map(|a| InterfaceConfig::TcpServer {
+                listen: *a,
+                transit: None,
+                ifac: None,
+            })
+            .collect();
+        v.extend(self.bootstrap.iter().map(|a| InterfaceConfig::TcpClient {
+            target: *a,
+            transit: None,
+            ifac: None,
+        }));
+        v.extend(self.interfaces.iter().cloned());
+        v
+    }
+
     /// A config with the defaults: no interfaces, a 5-minute idle timeout, a
     /// 30-second dial with a path and a 3 + 5-second one without, no
     /// forwarding.
@@ -259,6 +290,7 @@ impl RnsConfig {
             aspects: aspects.iter().map(|a| (*a).to_owned()).collect(),
             listen: Vec::new(),
             bootstrap: Vec::new(),
+            interfaces: Vec::new(),
             idle_timeout: Duration::from_mins(5),
             dial_timeout_with_path: Duration::from_secs(30),
             dial_timeout_no_path: Duration::from_secs(5),
@@ -719,7 +751,7 @@ impl RnsLink {
             &config,
             std::env::var(CONTROL_CHANNEL_CAPACITY_ENV).ok().as_deref(),
         );
-        let builder = node_builder(&config, &identity, &limits);
+        let builder = node_builder(&config, &identity, &limits)?;
         let mut node = builder.build().await.map_err(|e| layer("node build", e))?;
 
         let aspects: Vec<&str> = config.aspects.iter().map(String::as_str).collect();
@@ -891,7 +923,11 @@ fn node_builder(
     config: &RnsConfig,
     identity: &Identity,
     limits: &LayerLimits,
-) -> ReticulumNodeBuilder {
+) -> Result<ReticulumNodeBuilder, LinkError> {
+    let all = config.all_interfaces();
+    for i in &all {
+        i.validate().map_err(LinkError::Interface)?;
+    }
     let storage = match &config.identity {
         RnsIdentity::File { path } | RnsIdentity::Keystore { path, .. } => path
             .parent()
@@ -912,13 +948,13 @@ fn node_builder(
     if let Some(d) = &config.direct {
         builder = builder.direct_link(direct_settings(d));
     }
-    for addr in &config.listen {
-        builder = builder.add_tcp_server(*addr);
+    let mut shared = iface::Shared::default();
+    for i in &all {
+        builder = i
+            .apply(builder, &mut shared)
+            .map_err(LinkError::Interface)?;
     }
-    for addr in &config.bootstrap {
-        builder = builder.add_tcp_client(*addr);
-    }
-    builder
+    Ok(builder)
 }
 
 /// Leviculum's direct-link settings from ours.
@@ -1629,6 +1665,35 @@ impl LinkLayer for RnsLink {
     fn set_upgrade_guard(&self, link: LinkHandle, on: bool) {
         if let Some(rec) = lock(&self.inner.table).by_handle.get_mut(&link.0) {
             rec.guard_until = on.then(|| Instant::now() + UPGRADE_GUARD_BOUND);
+        }
+    }
+
+    fn link_profile(&self, link: LinkHandle) -> LinkProfile {
+        use leviculum_core::traits::InterfaceKind as K;
+        let mtu = self.part_size(link);
+        let node = &self.inner.node;
+        let iface = self.id_of(link).and_then(|id| {
+            let idx = node
+                .link_list()
+                .into_iter()
+                .find(|l| l.link_id == id || l.wire_link_id == id)?
+                .interface_index?;
+            node.interface_stats()
+                .into_iter()
+                .find(|s| s.interface_id.0 == idx)
+        });
+        match iface {
+            Some(s) => LinkProfile {
+                bitrate_bps: s.configured_bitrate.map(u64::from),
+                mtu,
+                // A radio cannot send and receive at once.
+                half_duplex: matches!(s.kind, K::Rnode | K::Kiss),
+            },
+            None => LinkProfile {
+                bitrate_bps: None,
+                mtu,
+                half_duplex: false,
+            },
         }
     }
 
