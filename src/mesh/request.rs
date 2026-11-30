@@ -13,7 +13,7 @@
 //!
 //! The order of checks on receipt is fixed, cheap ones first so a flood never
 //! reaches the expensive one: the per-link rate, the node-wide ceiling on
-//! pending requests, a repeated request id, the signature, the
+//! pending requests, a repeated request id, the host's gate, the signature, the
 //! per-sender-key rate, and last the one-pending-per-key rule. The key rate is charged on the key id the verifier
 //! returned, never on bytes the sender merely claims: a key record is public,
 //! so a rate charged before the signature would let anyone spend a victim's
@@ -178,13 +178,46 @@ fn charge<K: Hash + Eq + Clone>(
     entry.1 <= limit
 }
 
-#[allow(clippy::unnecessary_wraps)]
-fn busy(request_id: [u8; 16]) -> Option<Frame> {
-    Some(Frame::Response {
+/// `Busy` for an attributed peer, nothing for a stranger (CC 5.4.6: a
+/// stranger's refused request is answered with silence).
+fn busy(attributed: bool, request_id: [u8; 16]) -> Option<Frame> {
+    attributed.then(|| Frame::Response {
         request_id,
         status: Status::Busy,
         payload: Vec::new(),
     })
+}
+
+/// The answer to a host-gate refusal: the host's own token as a `Refused`
+/// name to an attributed peer (`Busy` if the token is not a legal name),
+/// nothing to a stranger.
+fn gate_refusal(attributed: bool, request_id: [u8; 16], token: &str) -> Option<Frame> {
+    if !attributed {
+        return None;
+    }
+    let f = Frame::Response {
+        request_id,
+        status: Status::Refused(token.to_owned()),
+        payload: Vec::new(),
+    };
+    if f.encode().is_ok() {
+        Some(f)
+    } else {
+        busy(true, request_id)
+    }
+}
+
+/// What the host's gate says about a request, asked after the link-rate,
+/// ceiling and repeated-id checks and before the signature (#1059).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateVerdict {
+    /// Carry on.
+    Allow,
+    /// Divide this link's per-window allowance by the multiplier (at least
+    /// one request still fits).
+    Slow(u8),
+    /// Refuse with this token. Silence to a stranger.
+    Refuse(&'static str),
 }
 
 fn silent(token: &'static str) -> RequestDecision {
@@ -209,7 +242,11 @@ impl RequestDoor {
 
     /// A request arrived on `link`. `frame` must be a `Request`. `transcript`
     /// is THIS link's handshake transcript hash: the proof must cover it, so a
-    /// request signed for another link verifies to nothing here.
+    /// request signed for another link verifies to nothing here. `attributed`
+    /// is whether the link is attributed to a known peer: on an unattributed
+    /// link a refusal of any kind answers NOTHING (its token is still
+    /// returned, so it is counted). `gate` is the host's verdict, asked after
+    /// the link-rate, ceiling and repeated-id checks and before the signature.
     ///
     /// Before the signature only the per-link rate, the pending ceiling and
     /// the repeated-id check apply, and a refusal there may answer `Busy` and
@@ -217,11 +254,14 @@ impl RequestDoor {
     /// request is charged to its sender's key id, and over its budget it is
     /// refused with `Busy`. A request refused by any rate still costs its
     /// link's or key's budget.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_request(
         &mut self,
         link: LinkHandle,
         frame: &Frame,
         transcript: &[u8; 32],
+        attributed: bool,
+        gate: GateVerdict,
         now_ms: u64,
         verifier: &dyn ProofVerifier,
     ) -> RequestDecision {
@@ -245,18 +285,38 @@ impl RequestDoor {
         ) {
             return RequestDecision::Refused {
                 token: TOKEN_RATE_LINK,
-                respond: busy(*request_id),
+                respond: busy(attributed, *request_id),
             };
         }
         self.expire(now_ms);
         if self.pending.len() >= self.cfg.max_pending {
             return RequestDecision::Refused {
                 token: TOKEN_PENDING_FULL,
-                respond: busy(*request_id),
+                respond: busy(attributed, *request_id),
             };
         }
         if self.pending.contains_key(request_id) {
             return silent(TOKEN_DUPLICATE_ID);
+        }
+        match gate {
+            GateVerdict::Allow => {}
+            GateVerdict::Slow(mult) => {
+                // This link's allowance divided by the multiplier, at least
+                // one: the request just charged already counts in its total.
+                let allowance = (self.cfg.per_link_per_window / u32::from(mult.max(1))).max(1);
+                if self.links.get(&link).is_some_and(|e| e.1 > allowance) {
+                    return RequestDecision::Refused {
+                        token: TOKEN_RATE_LINK,
+                        respond: busy(attributed, *request_id),
+                    };
+                }
+            }
+            GateVerdict::Refuse(token) => {
+                return RequestDecision::Refused {
+                    token,
+                    respond: gate_refusal(attributed, *request_id, token),
+                };
+            }
         }
         let preimage = join_proof_preimage(
             request_id,
@@ -277,7 +337,7 @@ impl RequestDoor {
         ) {
             return RequestDecision::Refused {
                 token: TOKEN_RATE_KEY,
-                respond: busy(*request_id),
+                respond: busy(attributed, *request_id),
             };
         }
         // One pending request per verified sender key: a second is refused and
@@ -290,7 +350,7 @@ impl RequestDoor {
         {
             return RequestDecision::Refused {
                 token: TOKEN_KEY_PENDING,
-                respond: busy(*request_id),
+                respond: busy(attributed, *request_id),
             };
         }
         self.pending.insert(
@@ -602,7 +662,7 @@ mod tests {
             now_ms: u64,
             v: &dyn ProofVerifier,
         ) -> RequestDecision {
-            self.on_request(link, frame, &T, now_ms, v)
+            self.on_request(link, frame, &T, true, GateVerdict::Allow, now_ms, v)
         }
     }
 
@@ -970,7 +1030,15 @@ mod tests {
         let mut d = door(big());
         let other = [0x56; 32];
         assert_eq!(
-            d.on_request(L1, &req(1, 1, b"good"), &other, 0, &v),
+            d.on_request(
+                L1,
+                &req(1, 1, b"good"),
+                &other,
+                true,
+                GateVerdict::Allow,
+                0,
+                &v
+            ),
             RequestDecision::Refused {
                 token: TOKEN_BAD_PROOF,
                 respond: None
@@ -979,7 +1047,7 @@ mod tests {
         assert_eq!(d.pending(), 0);
         // On its own link's transcript the same request is delivered.
         assert_eq!(
-            token(&d.on_request(L1, &req(1, 1, b"good"), &T, 1, &v)),
+            token(&d.on_request(L1, &req(1, 1, b"good"), &T, true, GateVerdict::Allow, 1, &v)),
             "delivered"
         );
     }
@@ -1027,6 +1095,261 @@ mod tests {
             TOKEN_KEY_PENDING
         );
         assert_eq!(token(&d.go(L1, &req(7, 9, b"good"), 2000, &v)), "delivered");
+    }
+
+    fn on(
+        d: &mut RequestDoor,
+        link: LinkHandle,
+        f: &Frame,
+        attributed: bool,
+        gate: GateVerdict,
+        now: u64,
+        v: &dyn ProofVerifier,
+    ) -> RequestDecision {
+        d.on_request(link, f, &T, attributed, gate, now, v)
+    }
+
+    /// Catches a door that answers a stranger's refused request: on an
+    /// unattributed link every refusal that used to answer `Busy` (link rate,
+    /// pending ceiling, key rate, key pending) answers nothing, and the token
+    /// is still returned so it is counted. An attributed peer still gets
+    /// `Busy`.
+    #[test]
+    fn a_stranger_gets_silence_for_every_refusal_and_an_attributed_peer_gets_busy() {
+        let v = Fake::new();
+        for attributed in [false, true] {
+            let want = |id: u8| {
+                attributed.then(|| Frame::Response {
+                    request_id: [id; 16],
+                    status: Status::Busy,
+                    payload: vec![],
+                })
+            };
+            let allow = GateVerdict::Allow;
+            // Link rate.
+            let mut d = door(RequestDoorConfig {
+                per_link_per_window: 1,
+                ..big()
+            });
+            on(&mut d, L1, &req(1, 1, b"good"), attributed, allow, 0, &v);
+            assert_eq!(
+                on(&mut d, L1, &req(2, 2, b"good"), attributed, allow, 0, &v),
+                RequestDecision::Refused {
+                    token: TOKEN_RATE_LINK,
+                    respond: want(2)
+                }
+            );
+            // Pending ceiling.
+            let mut d = door(RequestDoorConfig {
+                max_pending: 1,
+                ..big()
+            });
+            on(&mut d, L1, &req(1, 1, b"good"), attributed, allow, 0, &v);
+            assert_eq!(
+                on(&mut d, L1, &req(2, 2, b"good"), attributed, allow, 0, &v),
+                RequestDecision::Refused {
+                    token: TOKEN_PENDING_FULL,
+                    respond: want(2)
+                }
+            );
+            // Key rate.
+            let mut d = door(RequestDoorConfig {
+                per_key_per_window: 1,
+                ..big()
+            });
+            on(&mut d, L1, &req(1, 1, b"good"), attributed, allow, 0, &v);
+            d.answer(&[1; 16], Status::Ok, vec![], 0).unwrap();
+            assert_eq!(
+                on(&mut d, L1, &req(2, 1, b"good"), attributed, allow, 0, &v),
+                RequestDecision::Refused {
+                    token: TOKEN_RATE_KEY,
+                    respond: want(2)
+                }
+            );
+            // Key pending.
+            let mut d = door(big());
+            on(&mut d, L1, &req(1, 1, b"good"), attributed, allow, 0, &v);
+            assert_eq!(
+                on(&mut d, L1, &req(2, 1, b"good"), attributed, allow, 0, &v),
+                RequestDecision::Refused {
+                    token: TOKEN_KEY_PENDING,
+                    respond: want(2)
+                }
+            );
+        }
+    }
+
+    /// Catches a stranger's request that is refused for lack of an
+    /// attribution rather than served: a stranger's verified request IS
+    /// delivered (the door gates on proof, the host decides the rest).
+    #[test]
+    fn a_strangers_verified_request_is_still_delivered() {
+        let v = Fake::new();
+        let mut d = door(big());
+        assert_eq!(
+            token(&on(
+                &mut d,
+                L1,
+                &req(1, 1, b"good"),
+                false,
+                GateVerdict::Allow,
+                0,
+                &v
+            )),
+            "delivered"
+        );
+    }
+
+    /// The gate: asked after the link rate and the ceiling, before the
+    /// signature. `Refuse` counts its token, answers a stranger nothing and
+    /// an attributed peer with `Refused(token)`, and never reaches the
+    /// verifier.
+    #[test]
+    fn the_gate_refuses_after_the_cheap_checks_and_before_the_signature() {
+        let v = Fake::new();
+        let refuse = GateVerdict::Refuse("host_gate_closed");
+        let mut d = door(big());
+        assert_eq!(
+            on(&mut d, L1, &req(1, 1, b"good"), false, refuse, 0, &v),
+            RequestDecision::Refused {
+                token: "host_gate_closed",
+                respond: None
+            }
+        );
+        assert_eq!(
+            on(&mut d, L1, &req(2, 1, b"good"), true, refuse, 0, &v),
+            RequestDecision::Refused {
+                token: "host_gate_closed",
+                respond: Some(Frame::Response {
+                    request_id: [2; 16],
+                    status: Status::Refused("host_gate_closed".into()),
+                    payload: vec![]
+                })
+            }
+        );
+        assert_eq!(v.calls.get(), 0, "the signature is never checked");
+        assert_eq!(d.pending(), 0);
+        // After the link rate and the ceiling: those tokens win.
+        let mut d = door(RequestDoorConfig {
+            per_link_per_window: 1,
+            ..big()
+        });
+        on(
+            &mut d,
+            L1,
+            &req(1, 1, b"good"),
+            true,
+            GateVerdict::Allow,
+            0,
+            &v,
+        );
+        assert_eq!(
+            token(&on(&mut d, L1, &req(2, 2, b"good"), true, refuse, 0, &v)),
+            TOKEN_RATE_LINK
+        );
+        let mut d = door(RequestDoorConfig {
+            max_pending: 1,
+            ..big()
+        });
+        on(
+            &mut d,
+            L1,
+            &req(1, 1, b"good"),
+            true,
+            GateVerdict::Allow,
+            0,
+            &v,
+        );
+        assert_eq!(
+            token(&on(&mut d, L1, &req(2, 2, b"good"), true, refuse, 0, &v)),
+            TOKEN_PENDING_FULL
+        );
+        // A token that is not a legal refusal name answers Busy, never a
+        // frame that cannot be sent.
+        let mut d = door(big());
+        assert!(matches!(
+            on(
+                &mut d,
+                L1,
+                &req(1, 1, b"good"),
+                true,
+                GateVerdict::Refuse("Bad Token"),
+                0,
+                &v
+            ),
+            RequestDecision::Refused {
+                respond: Some(Frame::Response {
+                    status: Status::Busy,
+                    ..
+                }),
+                ..
+            }
+        ));
+    }
+
+    /// `Slow(m)` divides this link's per-window allowance by `m` (at least
+    /// one request still fits), and never reaches the verifier for the
+    /// refused ones.
+    #[test]
+    fn slow_divides_the_links_allowance() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            per_link_per_window: 6,
+            ..big()
+        });
+        let mut outcomes = Vec::new();
+        for i in 0..6u8 {
+            // Distinct keys: only the link allowance is in play.
+            let dec = on(
+                &mut d,
+                L1,
+                &req(i + 1, i + 1, b"good"),
+                true,
+                GateVerdict::Slow(3),
+                0,
+                &v,
+            );
+            outcomes.push(token(&dec));
+        }
+        assert_eq!(
+            outcomes,
+            [
+                "delivered",
+                "delivered",
+                TOKEN_RATE_LINK,
+                TOKEN_RATE_LINK,
+                TOKEN_RATE_LINK,
+                TOKEN_RATE_LINK
+            ],
+            "6 / 3 = 2 allowed"
+        );
+        assert_eq!(v.calls.get(), 2);
+        // Slow(255) still lets one through; another link is unaffected.
+        let mut d = door(big());
+        assert_eq!(
+            token(&on(
+                &mut d,
+                L1,
+                &req(1, 1, b"good"),
+                true,
+                GateVerdict::Slow(255),
+                0,
+                &v
+            )),
+            "delivered"
+        );
+        assert_eq!(
+            token(&on(
+                &mut d,
+                L2,
+                &req(2, 2, b"good"),
+                true,
+                GateVerdict::Allow,
+                0,
+                &v
+            )),
+            "delivered"
+        );
     }
 
     /// Catches an answer that silently drops an over-long payload, or one that
