@@ -93,6 +93,9 @@ const REPLICATION_REFUSALS: &[&str] = &[
     super::replicate::TOKEN_SERVE_OVERFLOW,
     super::replicate::TOKEN_SERVE_TOO_LARGE,
 ];
+/// Count: a link was attributed and the dial policy ordered it closed, so no
+/// replication session was started on it.
+pub const TOKEN_REPL_SKIPPED: &str = "mesh_node_repl_skipped";
 /// Count: a replication task started on an attributed link.
 pub const TOKEN_REPL_STARTED: &str = "mesh_node_repl_started";
 /// Count: a replication task ended.
@@ -115,6 +118,9 @@ pub const NO_HANDLER: &str = "no_handler";
 const DIAL_TICK_MS: u64 = 100;
 const REPL_CHANNEL: usize = 256;
 const LINKS_QUEUE: usize = 64;
+/// A dial this recent makes a link to the same destination a possible
+/// crossing (the handshake deadline).
+const CROSSING_WINDOW: Duration = Duration::from_secs(15);
 
 /// Signs a request's proof preimage with the node key.
 pub trait RequestSigner: Send + Sync {
@@ -361,6 +367,9 @@ struct Inner {
     handlers: HashMap<u32, Arc<dyn RequestHandler>>,
     sessions: HashMap<PeerRef, PeerSession>,
     consumers: Vec<Consumer>,
+    /// A link just attributed waits here for the dial policy's verdict: true
+    /// when the policy keeps it, false when it orders it closed.
+    verdicts: HashMap<LinkHandle, oneshot::Sender<bool>>,
 }
 
 struct Shared {
@@ -376,6 +385,10 @@ struct Shared {
     admitted: Arc<AdmittedWake>,
     changed: Arc<AdmittedWake>,
     links_changed: watch::Sender<u64>,
+    /// When this node last started a dial to each destination, for spotting a
+    /// crossing.
+    recent_dials: Mutex<HashMap<[u8; 16], tokio::time::Instant>>,
+    crossing_settle: Duration,
     links_out: mpsc::Sender<LinkOut>,
     links_rx: Mutex<Option<mpsc::Receiver<LinkOut>>>,
     dial_tx: mpsc::UnboundedSender<DialEvent>,
@@ -547,6 +560,8 @@ impl Mesh {
             admitted: Arc::new(AdmittedWake::new()),
             changed: Arc::new(AdmittedWake::new()),
             links_changed,
+            recent_dials: Mutex::new(HashMap::new()),
+            crossing_settle: Duration::from_millis(session.crossing_settle_ms),
             links_out,
             links_rx: Mutex::new(Some(links_rx)),
             dial_tx,
@@ -559,6 +574,7 @@ impl Mesh {
                 handlers: HashMap::new(),
                 sessions: HashMap::new(),
                 consumers: Vec::new(),
+                verdicts: HashMap::new(),
             }),
             handles: Mutex::new(Vec::new()),
         });
@@ -667,7 +683,24 @@ async fn dial_loop(
                 continue;
             }
             ev = dial_rx.recv() => match ev {
-                Some(ev) => dialer.on(ev),
+                Some(ev) => {
+                    let attributed = match &ev {
+                        DialEvent::LinkAttributed { link, .. } => Some(*link),
+                        _ => None,
+                    };
+                    let acts = dialer.on(ev);
+                    if let Some(l) = attributed {
+                        // The verdict for the link just attributed: kept unless
+                        // the policy ordered this very link closed.
+                        let keep = !acts.iter().any(|a| {
+                            matches!(a, DialAction::CloseLink { link, .. } if *link == l)
+                        });
+                        if let Some(tx) = sh.lock().verdicts.remove(&l) {
+                            let _ = tx.send(keep);
+                        }
+                    }
+                    acts
+                }
                 None => return,
             },
             Some(note) = ann_rx.recv() => match note {
@@ -689,6 +722,10 @@ async fn dial_loop(
             match a {
                 DialAction::Dial { destination } => {
                     sh.rec.count(TOKEN_DIAL_STARTED, Scope::Node);
+                    sh.recent_dials
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(destination, tokio::time::Instant::now());
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move {
                         let ok = sh2
@@ -791,7 +828,22 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         if let (LinkState::Attributed { peer }, None) = (&s, &*attributed) {
             *attributed = Some(peer.clone());
             sh.rec.attributed(link, peer);
-            if let Some(d) = destination {
+            // The dial policy hears of the link first. A session starts only
+            // on a link the policy keeps: the loser of a crossing never gets
+            // one.
+            // A link that may cross another (we dialled this destination
+            // within one handshake window) also waits a settle period, so the
+            // policy has seen both before a session starts.
+            let crossing = destination.is_some_and(|d| {
+                sh.recent_dials
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&d)
+                    .is_some_and(|t| t.elapsed() < CROSSING_WINDOW)
+            });
+            let verdict = destination.map(|d| {
+                let (tx, rx) = oneshot::channel();
+                sh.lock().verdicts.insert(link, tx);
                 sh.dial_event(DialEvent::LinkAttributed {
                     destination: d,
                     link,
@@ -799,9 +851,28 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     initiator,
                     now_ms: sh.clock.now_ms(),
                 });
-            }
+                rx
+            });
             if let Some(rx) = repl_rx.take() {
-                start_replication(sh, peer.clone(), rx, frames_out.clone());
+                match verdict {
+                    None => start_replication(sh, peer.clone(), rx, frames_out.clone()),
+                    Some(v) => {
+                        let (sh2, peer2, out2) = (Arc::clone(sh), peer.clone(), frames_out.clone());
+                        sh.spawn(async move {
+                            let keep = v.await.unwrap_or(false);
+                            if keep && crossing {
+                                tokio::time::sleep(sh2.crossing_settle).await;
+                            }
+                            // The policy may have closed it while we waited.
+                            let alive = sh2.lock().links.contains_key(&link);
+                            if keep && alive {
+                                start_replication(&sh2, peer2, rx, out2);
+                            } else {
+                                sh2.rec.count(TOKEN_REPL_SKIPPED, sh2.scope_of(link));
+                            }
+                        });
+                    }
+                }
             }
             let up = AttributedLink {
                 peer: peer.clone(),

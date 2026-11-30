@@ -198,7 +198,12 @@ fn config_scaled(
             ..DialerConfig::default()
         },
         driver: driver_cfg(5, fast_scaled(scale)),
-        session: SessionConfig::default(),
+        session: SessionConfig {
+            // Off by default: most witnesses want a session the moment a link
+            // is attributed. The crossing witness turns it on.
+            crossing_settle_ms: 0,
+            ..SessionConfig::default()
+        },
         request_door: RequestDoorConfig::default(),
         admit: AdmitConfig::default(),
         signer: Arc::new(FakeSigner(key_record.clone())),
@@ -1192,6 +1197,52 @@ async fn node_a_full_close_link_consumer_closes_its_link() {
     .await;
     assert!(down.is_ok(), "the link was not closed");
     assert!(mb.metrics_totals()["mesh_node_consumer_full"] >= 1);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+fn started(m: &MeshHandle) -> u64 {
+    m.metrics_totals()
+        .get("mesh_node_repl_started")
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Would catch a session started on a crossing link the dial policy then
+/// closes: A and B both prefer each other, so both dial at once. After the
+/// tie-break each node has one surviving link and has started one session,
+/// and every attributed link the policy closed was counted as skipped.
+#[tokio::test]
+async fn node_a_forced_crossing_starts_one_session_per_surviving_link() {
+    let net = MemNet::new(81);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let with_settle = |s: &Spec, prefer| {
+        let mut c = config(s, s.layer.clone(), prefer);
+        c.session.crossing_settle_ms = 400;
+        Mesh::start(c)
+    };
+    let ma = with_settle(&a, vec![b.dest]).await.unwrap();
+    let mb = with_settle(&b, vec![a.dest]).await.unwrap();
+    // The settle is 400 ms: wait for both sessions, then check none was
+    // started on a link that did not survive.
+    eventually("each node started its session", || async {
+        started(&ma) >= 1 && started(&mb) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(ma.peers().len(), 1);
+    assert_eq!(mb.peers().len(), 1);
+    let dups = |m: &MeshHandle| {
+        m.metrics_totals()
+            .get("mesh_dial_duplicate_link")
+            .copied()
+            .unwrap_or(0)
+    };
+    assert!(dups(&ma) + dups(&mb) > 0, "no crossing happened");
+    assert_eq!(started(&ma), 1, "{:?}", ma.metrics_totals());
+    assert_eq!(started(&mb), 1, "{:?}", mb.metrics_totals());
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }

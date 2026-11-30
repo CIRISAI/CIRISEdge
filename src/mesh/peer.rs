@@ -304,6 +304,11 @@ pub struct SessionConfig {
     /// Messages one link may have queued for its task. A link over it is
     /// closed (`mesh_peer_link_backlogged`); the event loop never waits.
     pub link_queue: usize,
+    /// How long a link that may cross another (this node dialled the same
+    /// destination a moment ago) waits after it is attributed, before a
+    /// replication session starts on it, so the dial policy can close the
+    /// loser first. The runtime reads it; the bring-up does not.
+    pub crossing_settle_ms: u64,
 }
 
 impl Default for SessionConfig {
@@ -312,6 +317,7 @@ impl Default for SessionConfig {
             handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
             promotion_timeout_ms: DEFAULT_PROMOTION_TIMEOUT_MS,
             link_queue: TASK_BACKLOG,
+            crossing_settle_ms: 1_000,
         }
     }
 }
