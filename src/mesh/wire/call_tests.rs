@@ -50,7 +50,9 @@ const ROOM: &str = "room-wire";
 const BASE_MS: u64 = 1_000_000_000;
 
 fn seed_of(name: &str) -> u8 {
-    name.bytes().fold(7u8, |a, b| a.wrapping_mul(31).wrapping_add(b)) | 1
+    name.bytes()
+        .fold(7u8, |a, b| a.wrapping_mul(31).wrapping_add(b))
+        | 1
 }
 
 fn composite(name: &str) -> CompositeSigningKey {
@@ -434,7 +436,8 @@ impl World {
 
 async fn drain(w: &CallWire) -> Vec<ReceivedFrame> {
     let mut v = Vec::new();
-    while let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(60), w.next_call_frame()).await
+    while let Ok(Some(f)) =
+        tokio::time::timeout(Duration::from_millis(60), w.next_call_frame()).await
     {
         v.push(f);
     }
@@ -489,7 +492,11 @@ async fn a_lost_datagram_is_never_resent_and_the_hop_resyncs_past_it() {
     w.talk(0, sa, "m", 6).await;
     tokio::time::sleep(Duration::from_millis(900)).await;
     let heard = texts(&drain(&w.nodes[1].wire).await);
-    assert_eq!(heard, series("m", 1..6), "the first chunk was lost, the rest opened");
+    assert_eq!(
+        heard,
+        series("m", 1..6),
+        "the first chunk was lost, the rest opened"
+    );
     assert_eq!(w.nodes[1].wire.count("av_hop_open_failed"), 0);
 }
 
@@ -508,7 +515,10 @@ async fn a_member_cannot_forge_another_members_stream_through_a_relay() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     w.say(0, sa, "real");
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(texts(&drain(&w.nodes[1].wire).await), vec!["real".to_owned()]);
+    assert_eq!(
+        texts(&drain(&w.nodes[1].wire).await),
+        vec!["real".to_owned()]
+    );
     // Carol builds a chunk of alice's stream under alice's key, signed by herself.
     let keys = RoomsKeys(Arc::clone(&w.nodes[2].rooms));
     let dek = keys.stream_dek(&call_key("alice", 1), &sa).unwrap();
@@ -549,16 +559,28 @@ async fn a_member_cannot_forge_another_members_stream_through_a_relay() {
         deadline_ms: Some(units[0].deadline_ms),
         lane: CallLane::Datagram,
     };
-    let sent = hop.send(now, &unit, &MediaAdapter(end.port.clone())).unwrap();
+    let sent = hop
+        .send(now, &unit, &MediaAdapter(end.port.clone()))
+        .unwrap();
     assert_eq!(sent, HopSent::Sent);
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(w.nodes[1].wire.count("call_chunk_unsolicited"), 1, "dropped at the first hop");
-    assert!(drain(&w.nodes[1].wire).await.is_empty(), "nothing was delivered");
+    assert_eq!(
+        w.nodes[1].wire.count("call_chunk_unsolicited"),
+        1,
+        "dropped at the first hop"
+    );
+    assert!(
+        drain(&w.nodes[1].wire).await.is_empty(),
+        "nothing was delivered"
+    );
     assert_eq!(w.nodes[1].wire.count("call_chunk_forwarded"), 0);
     // Alice is still heard.
     w.say(0, sa, "still real");
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(texts(&drain(&w.nodes[1].wire).await), vec!["still real".to_owned()]);
+    assert_eq!(
+        texts(&drain(&w.nodes[1].wire).await),
+        vec!["still real".to_owned()]
+    );
 }
 
 /// A member removed mid-call. First its crypto: the publishers roll under new
@@ -576,8 +598,14 @@ async fn a_removed_member_hears_nothing_after_the_roll() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     w.talk(0, sa, "before", 4).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(texts(&drain(&w.nodes[2].wire).await), series("before", 0..4));
-    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("before", 0..4));
+    assert_eq!(
+        texts(&drain(&w.nodes[2].wire).await),
+        series("before", 0..4)
+    );
+    assert_eq!(
+        texts(&drain(&w.nodes[1].wire).await),
+        series("before", 0..4)
+    );
     // Alice and bob mint under epoch 2 and grant it to each other, not to carol.
     w.mint_and_grant(0, 2, &[2], &[0, 1, 2]).await;
     w.mint_and_grant(1, 2, &[2], &[0, 1, 2]).await;
@@ -591,9 +619,18 @@ async fn a_removed_member_hears_nothing_after_the_roll() {
     w.talk(0, sa, "after", 4).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("after", 0..4));
-    assert!(drain(&w.nodes[2].wire).await.is_empty(), "carol heard nothing new");
-    assert!(w.nodes[2].wire.count("call_key_not_held") >= 4, "she could not open it");
-    assert!(!w.holds(2, "alice", 2) && w.holds(2, "alice", 1), "and still holds the old key");
+    assert!(
+        drain(&w.nodes[2].wire).await.is_empty(),
+        "carol heard nothing new"
+    );
+    assert!(
+        w.nodes[2].wire.count("call_key_not_held") >= 4,
+        "she could not open it"
+    );
+    assert!(
+        !w.holds(2, "alice", 2) && w.holds(2, "alice", 1),
+        "and still holds the old key"
+    );
     // The roster drops carol: nothing more is sent her way at all.
     let stay = Roster {
         version: 2,
@@ -603,11 +640,16 @@ async fn a_removed_member_hears_nothing_after_the_roll() {
         w.nodes[i].wire.call_roster_changed(stay.clone()).unwrap();
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let before = w.nodes[2].wire.count("call_key_not_held") + w.nodes[2].wire.count("av_chunk_unbound");
+    let before =
+        w.nodes[2].wire.count("call_key_not_held") + w.nodes[2].wire.count("av_chunk_unbound");
     w.talk(0, sa, "gone", 3).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let after = w.nodes[2].wire.count("call_key_not_held") + w.nodes[2].wire.count("av_chunk_unbound");
-    assert_eq!(before, after, "no datagram reached carol after the roster dropped her");
+    let after =
+        w.nodes[2].wire.count("call_key_not_held") + w.nodes[2].wire.count("av_chunk_unbound");
+    assert_eq!(
+        before, after,
+        "no datagram reached carol after the roster dropped her"
+    );
     assert!(texts(&drain(&w.nodes[1].wire).await).contains(&"gone-2".to_owned()));
 }
 
@@ -657,9 +699,20 @@ async fn a_member_unreachable_directly_is_heard_through_a_relay_that_holds_no_ke
     w.talk(0, sa, "relayed", 10).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let heard = texts(&drain(&w.nodes[2].wire).await);
-    assert_eq!(heard, series("relayed", 0..10), "carol opened what bob carried");
-    assert!(drain(&w.nodes[1].wire).await.is_empty(), "bob delivered nothing");
-    assert_eq!(w.nodes[1].wire.count("call_key_not_held"), 0, "and never looked a key up");
+    assert_eq!(
+        heard,
+        series("relayed", 0..10),
+        "carol opened what bob carried"
+    );
+    assert!(
+        drain(&w.nodes[1].wire).await.is_empty(),
+        "bob delivered nothing"
+    );
+    assert_eq!(
+        w.nodes[1].wire.count("call_key_not_held"),
+        0,
+        "and never looked a key up"
+    );
     assert!(!w.holds(1, "alice", 1), "he holds no key of alice's");
 }
 
@@ -767,5 +820,8 @@ async fn a_link_attributed_after_the_start_joins_the_call_and_a_stranger_does_no
     assert_eq!(w.nodes[0].wire.count(token::FRAME_UNKNOWN_LINK), 1);
     // Ending the call ends it once.
     w.nodes[0].wire.end_call().unwrap();
-    assert_eq!(w.nodes[0].wire.end_call().unwrap_err(), CallWireError::NoCall);
+    assert_eq!(
+        w.nodes[0].wire.end_call().unwrap_err(),
+        CallWireError::NoCall
+    );
 }

@@ -1746,6 +1746,8 @@ pub async fn run_links_with(
         notes: None,
         shutdown: None,
         events: None,
+        datagrams: None,
+        admit: None,
     };
     run_links_full(node, layer, store, up, cfg, stats, opts).await
 }
@@ -1931,7 +1933,9 @@ pub async fn run_links_full(
                 stats.refuse_scoped("mesh_peer_direct_declined", Scope::Link(link));
                 let layer = layer.clone();
                 set.spawn(async move {
-                    let _ = layer.answer_direct(link, false).await;
+                    let _ = layer
+                        .answer_direct(link, super::link::DirectAnswer::Reject)
+                        .await;
                 });
             }
             // The rest of the direct-path surface is not driven here: counted.

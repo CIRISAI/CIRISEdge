@@ -13,11 +13,16 @@ use crate::mesh::link::{Destination, DirectFailure, LinkError};
 use crate::store_port::mem::{IdRule, MemStore};
 use crate::store_port::{MayShow, PortError, WaitKind};
 
+#[derive(Debug)]
 struct TClock(tokio::time::Instant);
 
 impl Clock for TClock {
     fn now_ms(&self) -> u64 {
         u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn wall_ms(&self) -> i64 {
+        i64::try_from(self.now_ms()).unwrap_or(i64::MAX)
     }
 }
 
@@ -65,7 +70,12 @@ impl LinkLayer for Fake {
         }
         Ok(())
     }
-    async fn answer_direct(&self, link: LinkHandle, accept: bool) -> Result<(), LinkError> {
+    async fn answer_direct(
+        &self,
+        link: LinkHandle,
+        accept: crate::mesh::link::DirectAnswer,
+    ) -> Result<(), LinkError> {
+        let accept = accept == crate::mesh::link::DirectAnswer::Accept;
         self.log(format!("answer {} {accept}", link.0));
         Ok(())
     }

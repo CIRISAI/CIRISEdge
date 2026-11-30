@@ -15,11 +15,16 @@ use crate::mesh::pace::{MemEgress, PacerTask};
 use crate::store_port::mem::{IdRule, MemStore};
 use crate::store_port::Audience;
 
+#[derive(Debug)]
 struct TClock(Instant);
 
 impl Clock for TClock {
     fn now_ms(&self) -> u64 {
         u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn wall_ms(&self) -> i64 {
+        i64::try_from(self.now_ms()).unwrap_or(i64::MAX)
     }
 }
 

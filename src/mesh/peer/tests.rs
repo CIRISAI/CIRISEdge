@@ -1465,8 +1465,12 @@ fn spawn_node_admit(net: &MemNet, t: &Tn, admit: crate::mesh::admit::AdmitConfig
         SessionConfig::default(),
         stats.clone(),
         RunOptions {
+            wall: Arc::new(crate::mesh::driver::ManualClock::with_wall(0, NOW_MS)),
+            notes: None,
+            shutdown: None,
+            events: None,
+            datagrams: None,
             admit: Some(admit),
-            ..RunOptions::default()
         },
     ));
     Dn { layer, stats, ups }
@@ -1702,7 +1706,12 @@ impl LinkLayer for Seam {
         });
         Some(rx)
     }
-    async fn answer_direct(&self, link: LinkHandle, accept: bool) -> Result<(), LinkError> {
+    async fn answer_direct(
+        &self,
+        link: LinkHandle,
+        accept: crate::mesh::link::DirectAnswer,
+    ) -> Result<(), LinkError> {
+        let accept = accept == crate::mesh::link::DirectAnswer::Accept;
         self.answers.lock().unwrap().push((link, accept));
         Ok(())
     }
@@ -1720,6 +1729,7 @@ fn spawn_on(layer: &Arc<Seam>, t: &Tn) -> Dn {
         tx,
         SessionConfig::default(),
         stats.clone(),
+        Arc::new(crate::mesh::driver::ManualClock::with_wall(0, NOW_MS)),
     ));
     Dn {
         layer: layer.inner.clone(),

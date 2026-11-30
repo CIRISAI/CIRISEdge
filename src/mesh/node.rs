@@ -1049,7 +1049,8 @@ fn route_other(
                 from: PeerRef::new(super::peer::UNATTRIBUTED_PEER),
                 rows: vec![(row, bytes)],
             };
-            let (ans, extra) = super::peer::answer_query(sh2.store.as_ref(), q).await;
+            let (ans, extra) =
+                super::peer::answer_query(sh2.store.as_ref(), q, sh2.clock.wall_ms()).await;
             let scope = sh2.scope_of(link);
             for t in extra {
                 sh2.rec.count(t, scope.clone());

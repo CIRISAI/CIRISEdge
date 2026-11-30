@@ -35,6 +35,7 @@ mod rns_witness;
 pub mod seal;
 pub mod shape;
 pub mod stall;
+pub mod wire;
 
 pub use gauge::{GateVerdict, Scope, TelemetryEvent};
 pub use node::{Mesh, MeshConfig, MeshHandle};

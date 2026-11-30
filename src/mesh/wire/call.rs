@@ -182,11 +182,8 @@ pub trait RoomMembers: Send + Sync + 'static {
     /// # Errors
     /// `PortError::Unavailable` when the store cannot answer now: the caller
     /// waits, it never refuses.
-    async fn room_member(
-        &self,
-        room: &RoomRef,
-        peer: &PeerRef,
-    ) -> Result<MemberVerdict, PortError>;
+    async fn room_member(&self, room: &RoomRef, peer: &PeerRef)
+        -> Result<MemberVerdict, PortError>;
 }
 
 // ------------------------------------------------------------------ the config
@@ -402,7 +399,10 @@ struct CallPaceSink {
 #[async_trait]
 impl PaceSink for CallPaceSink {
     async fn send(&self, item: Queued) {
-        let call = lock(&self.shared.state).active.as_ref().map(|a| a.call.clone());
+        let call = lock(&self.shared.state)
+            .active
+            .as_ref()
+            .map(|a| a.call.clone());
         let Some(call) = call else {
             self.shared.bump(token::RELEASED_NO_CALL);
             return;
@@ -566,7 +566,10 @@ impl CallWire {
     }
 
     fn call(&self) -> Option<Call> {
-        lock(&self.shared.state).active.as_ref().map(|a| a.call.clone())
+        lock(&self.shared.state)
+            .active
+            .as_ref()
+            .map(|a| a.call.clone())
     }
 
     fn need_call(&self) -> Result<Call, CallWireError> {
@@ -904,7 +907,9 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError`].
     pub fn unpublish_track(&self, stream: StreamId) -> Result<(), CallWireError> {
-        self.need_call()?.unpublish(stream).map_err(CallWireError::Call)
+        self.need_call()?
+            .unpublish(stream)
+            .map_err(CallWireError::Call)
     }
 
     /// One encoded frame of an own stream. Never waits.
@@ -936,7 +941,9 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError`].
     pub fn unsubscribe_track(&self, stream: StreamId) -> Result<(), CallWireError> {
-        self.need_call()?.unsubscribe(stream).map_err(CallWireError::Call)
+        self.need_call()?
+            .unsubscribe(stream)
+            .map_err(CallWireError::Call)
     }
 
     /// The host names a new key for this node's own streams.

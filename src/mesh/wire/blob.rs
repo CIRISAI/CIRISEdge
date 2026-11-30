@@ -1146,7 +1146,7 @@ impl BlobWireTask {
                 let s = self.serve_in(ServeIn::Want {
                     from: peer.clone(),
                     link,
-                    row: RowId(row_id.0),
+                    row: row_id,
                     wants: &wants,
                 });
                 self.run_serve(s);
@@ -1299,9 +1299,12 @@ impl BlobWireTask {
     fn run_serve(&mut self, outs: Vec<ServeOut>) {
         for o in outs {
             match o {
-                ServeOut::AskMayServe { ask, peer, row, id } => {
-                    self.job(Job::Ask { ask, peer, row, id })
-                }
+                ServeOut::AskMayServe { ask, peer, row, id } => self.job(Job::Ask {
+                    ask,
+                    peer,
+                    row: RowId(row.0),
+                    id,
+                }),
                 ServeOut::Read { read, id } => self.job(Job::Read { read, id }),
                 ServeOut::Offer {
                     link,

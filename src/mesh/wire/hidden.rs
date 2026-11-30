@@ -268,7 +268,12 @@ impl Hidden {
         for gone in known.difference(&listed) {
             if let Some(id) = inner.ids.remove(gone) {
                 inner.rev.remove(&id);
-                self.feed(&mut inner, now_ms, ScopeIn::KeyDropped { handle: id }, &mut report);
+                self.feed(
+                    &mut inner,
+                    now_ms,
+                    ScopeIn::KeyDropped { handle: id },
+                    &mut report,
+                );
             }
         }
         for k in held {
@@ -454,7 +459,10 @@ mod tests {
         assert!(links.registered.lock().expect("lock").is_empty());
         let a = scope_address(&[1; 32], "r", "me", 1, "me").expect("derives");
         assert_eq!(h.admit(&a), Admission::Unknown);
-        assert_eq!(h.resolve("r", &PeerRef::new("p"), 0), HiddenResolve::Miss(Miss::NoKey));
+        assert_eq!(
+            h.resolve("r", &PeerRef::new("p"), 0),
+            HiddenResolve::Miss(Miss::NoKey)
+        );
         assert_eq!(h.poll_timeout(), None);
     }
 

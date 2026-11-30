@@ -143,7 +143,7 @@ use crate::mesh::direct::{
     REJECT_NOT_YET,
 };
 use crate::mesh::driver::Clock;
-use crate::mesh::link::{LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind};
+use crate::mesh::link::{DirectAnswer, LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind};
 use crate::store_port::{PeerRef, StorePort};
 
 /// The sink for a count: the runtime passes its recorder.
@@ -316,7 +316,7 @@ impl DirectWire {
                     (self.count)(REQUEST_REFUSED_DIRECT);
                     let layer = Arc::clone(&self.layer);
                     tokio::spawn(async move {
-                        let _ = layer.answer_direct(link, false).await;
+                        let _ = layer.answer_direct(link, DirectAnswer::Reject).await;
                     });
                 }
             }
@@ -550,7 +550,11 @@ impl DirectWireTask {
                 if verdict == Verdict::NotYet {
                     (self.count)(NOT_YET_AS_REJECT);
                 }
-                let accept = verdict == Verdict::Accept;
+                let accept = if verdict == Verdict::Accept {
+                    DirectAnswer::Accept
+                } else {
+                    DirectAnswer::Reject
+                };
                 let layer = Arc::clone(&self.layer);
                 let count = Arc::clone(&self.count);
                 self.jobs.spawn(async move {
