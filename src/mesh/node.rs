@@ -72,9 +72,15 @@ use super::request::{
     StartError,
 };
 use super::wire::accord_budget::AccordBudgetHook;
+use super::wire::anchor::{
+    AnchorConfig, CodeAnchors, CodeDialNotice, DialError, Dialled, DEFAULT_MAX_DIALS,
+    DEFAULT_OWNER_WAIT_MS,
+};
 use super::wire::direct::{CountFn, DirectNotice, DirectWire, DirectWireConfig};
 use super::wire::pairing::{PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent};
-use crate::store_port::{PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort};
+use crate::store_port::{
+    ContactCode, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
+};
 
 /// Count: a frame for replication was dropped because its task is behind.
 pub const TOKEN_REPL_BACKLOG: &str = "mesh_node_repl_backlog";
@@ -165,7 +171,6 @@ pub trait RequestHandler: Send + Sync {
 /// The settings of the cores wired into the runtime under `mesh::wire`. Every
 /// field has a default that matches what each core's `RUNTIME HOOKUP` block
 /// names, so a host that sets nothing gets the documented behaviour.
-#[derive(Default)]
 pub struct WireConfig {
     /// The node-wide budget for accord intake from links that are not
     /// attributed ([`wire::accord_budget`](super::wire::accord_budget)).
@@ -175,6 +180,23 @@ pub struct WireConfig {
     pub direct: Option<DirectWireConfig>,
     /// The pairing code's settings ([`wire::pairing`](super::wire::pairing)).
     pub pairing: PairingConfig,
+    /// How long a code dial waits for the owner's rows, in milliseconds
+    /// ([`wire::anchor`](super::wire::anchor)).
+    pub code_dial_owner_wait_ms: u64,
+    /// Most code dials kept at once.
+    pub code_dials_max: usize,
+}
+
+impl Default for WireConfig {
+    fn default() -> Self {
+        Self {
+            accord_budget: AccordBudgetConfig::default(),
+            direct: None,
+            pairing: PairingConfig::default(),
+            code_dial_owner_wait_ms: DEFAULT_OWNER_WAIT_MS,
+            code_dials_max: DEFAULT_MAX_DIALS,
+        }
+    }
 }
 
 /// Everything [`Mesh::start`] needs.
@@ -440,6 +462,7 @@ struct Shared {
     /// crossing.
     accord_budget: AccordBudgetHook,
     direct: Option<Arc<DirectWire>>,
+    anchors: Arc<CodeAnchors>,
     own_kid: [u8; 32],
     pairing: Mutex<PairingBook>,
     pairing_tx: mpsc::Sender<PairingEvent>,
@@ -648,6 +671,13 @@ impl Mesh {
             }
             None => (None, None),
         };
+        // HOOKUP anchor: the book of contact-code dials in flight.
+        let anchors = {
+            let mut c = AnchorConfig::new(session.handshake_timeout_ms);
+            c.owner_wait_ms = wire.code_dial_owner_wait_ms;
+            c.max_dials = wire.code_dials_max;
+            Arc::new(CodeAnchors::new(c))
+        };
         let sh = Arc::new(Shared {
             layer: layer.clone(),
             store: store.clone(),
@@ -663,6 +693,7 @@ impl Mesh {
             links_changed,
             accord_budget: AccordBudgetHook::new(wire.accord_budget),
             direct: direct.clone(),
+            anchors: Arc::clone(&anchors),
             own_kid,
             pairing: Mutex::new(PairingBook::new(wire.pairing)),
             pairing_tx,
@@ -700,6 +731,7 @@ impl Mesh {
                 datagrams: None,
                 admit: Some(admit),
                 direct: direct.clone().map(super::peer::DirectSink),
+                anchors: Some(super::peer::AnchorSink(Arc::clone(&sh.anchors))),
             };
             let (layer, store) = (layer.clone(), store.clone());
             let cfg = session;
@@ -1916,6 +1948,34 @@ impl MeshHandle {
     #[must_use]
     pub fn metrics_totals(&self) -> BTreeMap<&'static str, u64> {
         self.sh.rec.totals()
+    }
+
+    /// Dial a contact code. The dial is registered with the book before this
+    /// returns, so the plain Hello that follows is held until the store has
+    /// said the code's node and route are the ones the code names.
+    ///
+    /// # Errors
+    /// [`DialError::Waiting`] is a named wait, never a refusal: report it and
+    /// call again. [`DialError::Refused`] and [`DialError::Link`] name why not.
+    pub async fn dial_contact_code(&self, code: &ContactCode) -> Result<LinkHandle, DialError> {
+        let sh = &self.sh;
+        sh.anchors
+            .dial_contact_code(
+                sh.layer.as_ref(),
+                sh.store.as_ref(),
+                code,
+                sh.clock.now_ms(),
+                sh.clock.wall_ms(),
+            )
+            .await
+            .map(|d: Dialled| d.link)
+    }
+
+    /// What the contact-code dials have to tell the host (waits, keying,
+    /// closes). Taken, so each is read once.
+    #[must_use]
+    pub fn code_dial_notices(&self) -> Vec<CodeDialNotice> {
+        self.sh.anchors.take_notices()
     }
 
     /// The pairing code a keyed, unattributed link shows, for the host to put

@@ -658,6 +658,19 @@ impl LinkSession {
         self.gate.clone()
     }
 
+    /// The statements of the plain Hello this dialling end is about to take,
+    /// if `bytes` is it (the first, at the dialling end, before the keying).
+    #[must_use]
+    pub fn peek_plain_hello(&self, bytes: &[u8]) -> Option<Vec<(RowId, Arc<[u8]>)>> {
+        if !self.initiator || self.plain_hello_seen || !bytes.starts_with(&HELLO_MAGIC) {
+            return None;
+        }
+        match Frame::decode(bytes) {
+            Ok(Frame::Hello { statements }) => Some(hello_rows(statements)),
+            _ => None,
+        }
+    }
+
     /// The peer the handshake named: a claim until the link is attributed.
     #[must_use]
     pub fn claimed_peer(&self) -> Option<&PeerRef> {
@@ -1498,6 +1511,16 @@ pub struct Inbound {
     pub frame: Frame,
 }
 
+/// What the code-dial book decided about a plain Hello.
+enum CodeGate {
+    /// Use it as an ordinary Hello.
+    Feed,
+    /// Hold it: nothing of it is applied or used yet.
+    Held,
+    /// The link was closed.
+    Closed,
+}
+
 /// The scope of a link: its peer when attributed, else the link.
 #[must_use]
 pub fn scope_of(link: LinkHandle, peer: Option<&PeerRef>) -> Scope {
@@ -1813,6 +1836,19 @@ pub struct RunOptions {
     /// The direct-link wire, which takes the layer's four direct events.
     /// `None`: a proposal is refused at once and the rest are counted.
     pub direct: Option<DirectSink>,
+    /// Contact-code dials in flight. `None`: no dial is a code dial.
+    pub anchors: Option<AnchorSink>,
+}
+
+/// The contact-code dial book, as the link loop holds it (a newtype so the
+/// options stay `Debug`).
+#[derive(Clone)]
+pub struct AnchorSink(pub Arc<super::wire::anchor::CodeAnchors>);
+
+impl std::fmt::Debug for AnchorSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AnchorSink { .. }")
+    }
 }
 
 /// The direct-link wire, as the link loop holds it (a newtype so the options
@@ -1851,6 +1887,7 @@ pub async fn run_links_full(
         datagrams,
         admit,
         direct,
+        anchors,
     } = opts;
     let gate = admit.map(|c| AdmissionGate::new(c, layer.clone(), stats.clone()));
     let mut admit_tick = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -1926,6 +1963,9 @@ pub async fn run_links_full(
                     adm_started: false,
                     adm_done: false,
                     wall: wall.clone(),
+                    anchors: anchors.clone(),
+                    held_hello: None,
+                    hello_released: false,
                 };
                 set.spawn(t.run(initiator, peer_destination, rx));
             }
@@ -2039,6 +2079,11 @@ struct LinkTask {
     adm_started: bool,
     adm_done: bool,
     wall: Arc<dyn Clock>,
+    anchors: Option<AnchorSink>,
+    /// A plain Hello a code dial holds until the store answers.
+    held_hello: Option<Vec<u8>>,
+    /// The held Hello was let through: do not ask again.
+    hello_released: bool,
 }
 
 impl LinkTask {
@@ -2096,6 +2141,10 @@ impl LinkTask {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.link);
         self.stats.link_closed(self.link);
+        // HOOKUP anchor: the link closed.
+        if let Some(a) = &self.anchors {
+            a.0.on_closed(self.link);
+        }
         if let Some(g) = &self.gate {
             let link = self.link;
             g.step(|_| AdmitEvent::Closed { link });
@@ -2178,6 +2227,58 @@ impl LinkTask {
         }
     }
 
+    /// Ask the code-dial book whether this link's plain Hello may be used.
+    async fn code_gate(
+        &mut self,
+        a: &super::wire::anchor::CodeAnchors,
+        rows: Vec<(RowId, Arc<[u8]>)>,
+    ) -> CodeGate {
+        use super::wire::anchor::Verdict as V;
+        let now = self.wall.now_ms();
+        let v = a
+            .on_hello(
+                self.store.as_ref(),
+                self.link,
+                self.session.peer_destination(),
+                rows,
+                now,
+            )
+            .await;
+        match v {
+            V::NotCodeDial | V::Proceed { .. } | V::Settled { .. } | V::NoOwnerCheck => {
+                CodeGate::Feed
+            }
+            V::Hold { .. } | V::Redeliver { .. } => CodeGate::Held,
+            V::Close { token } => {
+                self.refuse(token);
+                self.layer.close(self.link).await;
+                self.done = true;
+                CodeGate::Closed
+            }
+        }
+    }
+
+    /// The link just keyed: a code dial must have keyed to the code's node and
+    /// to no other. True when the link was closed.
+    async fn code_keyed(&mut self) -> bool {
+        use super::wire::anchor::Verdict as V;
+        let (Some(a), Some(claimed)) = (self.anchors.clone(), self.session.claimed_peer().cloned())
+        else {
+            return false;
+        };
+        if !self.session.is_initiator() {
+            return false;
+        }
+        let now = self.wall.now_ms();
+        if let V::Close { token } = a.0.on_keyed(self.link, &claimed, now) {
+            self.refuse(token);
+            self.layer.close(self.link).await;
+            self.done = true;
+            return true;
+        }
+        false
+    }
+
     /// Remember why the layer closed the link, and tell whoever watches.
     fn set_reason(&mut self, reason: CloseReason) {
         self.reason = Some(reason);
@@ -2241,6 +2342,36 @@ impl LinkTask {
                     }
                 }
             }
+            // HOOKUP anchor: a plain Hello at a code dial waits for the store.
+            if let (Owned::Message(b), Some(a)) = (&ev, self.anchors.clone()) {
+                if !self.hello_released {
+                    if let Some(rows) = self.session.peek_plain_hello(b) {
+                        match self.code_gate(&a.0, rows).await {
+                            CodeGate::Feed => {}
+                            CodeGate::Held => {
+                                self.held_hello = Some(b.clone());
+                                continue;
+                            }
+                            CodeGate::Closed => return,
+                        }
+                    }
+                }
+            }
+            if let (Owned::Tick, Some(a), Some(held)) =
+                (&ev, self.anchors.clone(), self.held_hello.clone())
+            {
+                if let Some(rows) = self.session.peek_plain_hello(&held) {
+                    match self.code_gate(&a.0, rows).await {
+                        CodeGate::Feed => {
+                            self.held_hello = None;
+                            self.hello_released = true;
+                            queue.push_front(Owned::Message(held));
+                        }
+                        CodeGate::Held => {}
+                        CodeGate::Closed => return,
+                    }
+                }
+            }
             if !matches!(ev, Owned::Up { .. }) {
                 self.session.set_part_size(self.layer.part_size(self.link));
             }
@@ -2295,6 +2426,10 @@ impl LinkTask {
                         queue.push_back(Owned::Store(answer));
                     }
                     SessionAction::Ready { peer } => {
+                        // HOOKUP anchor: a code dial must key to the code's node.
+                        if self.code_keyed().await {
+                            return;
+                        }
                         self.admit_ready(peer.is_some());
                         self.ready(peer, out_rx).await;
                     }
