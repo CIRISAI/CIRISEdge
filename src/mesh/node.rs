@@ -243,6 +243,11 @@ pub struct WireConfig {
     /// `None`: deliveries are counted and nothing more, and the preferred
     /// peers are the only forwarders.
     pub mail_host: Option<Arc<dyn MailHost>>,
+    /// The shaper switch. OFF (`false`) in 47.0: every link is unshaped and
+    /// the link-open frame is the unchanged 37-byte `CLNK` v1 (no plane byte
+    /// is sent, so the wire is exactly what it was). ON is refused at start by
+    /// name until the runtime carries shaped links.
+    pub shaper: bool,
 }
 
 impl Default for WireConfig {
@@ -262,6 +267,7 @@ impl Default for WireConfig {
             owned: false,
             mailbox_hold_opt_out: false,
             mail_host: None,
+            shaper: false,
         }
     }
 }
@@ -365,6 +371,11 @@ pub enum MeshError {
     /// The rooms' sealed key state could not be opened.
     #[error("mesh node: room state could not be opened: {0}")]
     RoomsOpen(String),
+    /// The shaper was switched on, and the runtime does not carry shaped
+    /// links in this release. The node does not start on a switch it would
+    /// ignore.
+    #[error("mesh node: the shaper is not wired in this release")]
+    ShaperNotWired,
     /// The layer's idle timeout does not cover replication's longest quiet
     /// interval.
     #[error("mesh node: the layer's idle timeout is shorter than replication's quiet interval")]
@@ -394,6 +405,7 @@ impl MeshError {
             Self::Timeout => "mesh_node_timeout",
             Self::Shutdown => "mesh_node_shutdown",
             Self::RoomsOpen(_) => "mesh_node_rooms_open",
+            Self::ShaperNotWired => "mesh_node_shaper_not_wired",
             Self::ConsumerExists => "mesh_node_consumer_exists",
             Self::IdleTimeoutTooShort => "mesh_node_idle_timeout_too_short",
         }
@@ -733,6 +745,9 @@ impl Mesh {
         let (links_changed, _) = watch::channel(0u64);
         let (links_out, links_rx) = mpsc::channel(LINKS_QUEUE);
         let (pairing_tx, pairing_rx) = mpsc::channel(PAIRING_QUEUE);
+        if wire.shaper {
+            return Err(MeshError::ShaperNotWired);
+        }
         let (mail_cmd, mail_cmd_rx) = mpsc::channel::<MailInput>(MAIL_CMDS);
         let prefer_for_mail = prefer.clone();
         let host_counters = Arc::clone(&driver.counters);
