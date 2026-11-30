@@ -473,12 +473,11 @@ impl Driver {
                 // waited out (that would hold the whole window) and the frame is
                 // never dropped for it. The statement is treated as not known to
                 // be held and goes to the door, which judges it.
-                let ids = match s.id_of(&bytes).await {
-                    Ok(ids) => ids,
-                    Err(_) => {
-                        self.ctx.counters.add(TOKEN_ACCORD_CHECK_FAILED);
-                        None
-                    }
+                let ids = if let Ok(ids) = s.id_of(&bytes).await {
+                    ids
+                } else {
+                    self.ctx.counters.add(TOKEN_ACCORD_CHECK_FAILED);
+                    None
                 };
                 Ok(vec![Event::AccordIdOf { token, ids }])
             }
@@ -488,12 +487,11 @@ impl Driver {
             } => {
                 // Best effort, as above: a failed check means "not known to be
                 // held", so the statement goes to the door.
-                let has = match s.has(&statement_id).await {
-                    Ok(h) => h,
-                    Err(_) => {
-                        self.ctx.counters.add(TOKEN_ACCORD_CHECK_FAILED);
-                        false
-                    }
+                let has = if let Ok(h) = s.has(&statement_id).await {
+                    h
+                } else {
+                    self.ctx.counters.add(TOKEN_ACCORD_CHECK_FAILED);
+                    false
                 };
                 Ok(vec![Event::AccordHas { token, has }])
             }
