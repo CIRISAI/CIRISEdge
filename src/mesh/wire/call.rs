@@ -266,6 +266,10 @@ pub enum CallWireError {
     /// This node is not a member of the room.
     #[error("not a member of the room")]
     NotAMember,
+    /// This node holds no call, and says why by name: it only shapes
+    /// (shaped-only) or is in anonymous mode.
+    #[error("this node holds no call: {0}")]
+    Refused(&'static str),
     /// The core refused the start.
     #[error("the call core refused: {0}")]
     Core(CoreError),
@@ -281,6 +285,7 @@ impl CallWireError {
             CallWireError::AlreadyInACall => token::ALREADY_IN_A_CALL,
             CallWireError::NoCall => token::NO_CALL,
             CallWireError::NotAMember => token::NOT_A_MEMBER,
+            CallWireError::Refused(t) => t,
             CallWireError::Core(e) => e.token(),
             CallWireError::Call(_) => "call_refused",
         }
@@ -511,6 +516,7 @@ pub trait MediaLinks: Send + Sync {
 struct Shared {
     cfg: CallWireConfig,
     media_links: Mutex<Option<Arc<dyn MediaLinks>>>,
+    refusal: Mutex<Option<&'static str>>,
     wanted: Mutex<std::collections::HashSet<PeerRef>>,
     state: Mutex<State>,
     pacer: Arc<Mutex<Option<PacerHandle>>>,
@@ -547,6 +553,7 @@ impl CallWire {
             shared: Arc::new(Shared {
                 cfg,
                 media_links: Mutex::new(None),
+                refusal: Mutex::new(None),
                 wanted: Mutex::new(std::collections::HashSet::new()),
                 state: Mutex::new(State::default()),
                 pacer: Arc::new(Mutex::new(None)),
@@ -556,6 +563,12 @@ impl CallWire {
                 counts: Mutex::new(BTreeMap::new()),
             }),
         }
+    }
+
+    /// This node holds no call, for this stable reason: every start is refused
+    /// by that name.
+    pub fn refuse_calls(&self, why: &'static str) {
+        *lock(&self.shared.refusal) = Some(why);
     }
 
     /// How the call asks for media-plane links. Without it the call rides the
@@ -635,6 +648,10 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError`].
     pub async fn join(&self, spec: JoinSpec) -> Result<JoinOutcome, CallWireError> {
+        if let Some(why) = *lock(&self.shared.refusal) {
+            self.shared.bump(why);
+            return Err(CallWireError::Refused(why));
+        }
         {
             let g = lock(&self.shared.state);
             if g.active.is_some() || g.pending.is_some() {

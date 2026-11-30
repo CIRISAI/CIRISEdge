@@ -102,7 +102,8 @@ use crate::blob::wire::piece_max as blob_piece_max;
 use crate::blob::{LinkFacts, RoomRef};
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::{
-    ContactCode, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
+    ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId,
+    StorePort,
 };
 
 /// Count: a frame for replication was dropped because its task is behind.
@@ -784,6 +785,7 @@ impl Mesh {
         let (links_out, links_rx) = mpsc::channel(LINKS_QUEUE);
         let (pairing_tx, pairing_rx) = mpsc::channel(PAIRING_QUEUE);
         session.shaping = shaping.is_some();
+        let own_shaped_only = shaping.as_ref().is_some_and(|p| p.shaped_only);
         let (shape_tx, shape_cmd_rx) = match &shaping {
             Some(_) => {
                 let (t, r) = mpsc::channel::<ShapeCmd>(SHAPE_CMDS);
@@ -972,6 +974,9 @@ impl Mesh {
             }
             if let Some(ccfg) = wire.call.take() {
                 let cw = CallWire::new(ccfg);
+                if own_shaped_only {
+                    cw.refuse_calls("call_refused_shaped_only");
+                }
                 cw.set_pacer(phandle);
                 if sh.media_plane {
                     cw.set_media_links(Arc::new(RuntimeMedia {
@@ -1823,6 +1828,9 @@ const NO_MEDIA_FOR: Duration = Duration::from_secs(600);
 /// Media link dials that fail before attribution, before a peer is taken to
 /// be one that cannot open a media link.
 const MEDIA_FAILS_TO_FALLBACK: u32 = 2;
+/// A media link this end dialled that ends sooner than this after it came up
+/// is a failed dial.
+const MEDIA_EARLY_CLOSE_MS: u64 = 5_000;
 
 /// An identity link kept for a call to a peer that cannot open a media link.
 struct Stashed {
@@ -1843,6 +1851,9 @@ struct MediaState {
     dialling: HashMap<[u8; 16], tokio::time::Instant>,
     /// Failed dials in a row, and when to try next.
     fails: HashMap<[u8; 16], (u32, tokio::time::Instant)>,
+    /// When each destination's media link was first seen up (a link that
+    /// stays up long enough clears its failed dials).
+    up_since: HashMap<[u8; 16], tokio::time::Instant>,
     /// Peers that cannot open a media link, until.
     no_media: HashMap<[u8; 16], tokio::time::Instant>,
 }
@@ -1979,8 +1990,13 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 st.last_used.insert(*d, now);
                 if table.link_to(d).is_some() || *d == own {
                     st.dialling.remove(d);
+                    let since = *st.up_since.entry(*d).or_insert(now);
+                    if now.duration_since(since) >= Duration::from_millis(MEDIA_EARLY_CLOSE_MS) {
+                        st.fails.remove(d);
+                    }
                     continue;
                 }
+                st.up_since.remove(d);
                 if st.dialling.contains_key(d) || st.no_media.contains_key(d) {
                     continue;
                 }
@@ -2059,6 +2075,25 @@ fn media_dial_failed(sh: &Arc<Shared>, dest: [u8; 16]) {
     }
 }
 
+/// Why a bulk-plane link is refused at open, if it is: a stable token.
+async fn media_open_refusal(
+    sh: &Arc<Shared>,
+    initiator: bool,
+    peer: &PeerRef,
+) -> Option<&'static str> {
+    if !sh.media_plane {
+        return Some("mesh_media_refused_off");
+    }
+    if initiator {
+        return None;
+    }
+    match sh.store.may_show_address(peer).await {
+        Ok(MayShow::Yes) => None,
+        Ok(MayShow::No) => Some("mesh_media_refused_stranger"),
+        Ok(MayShow::Waiting(_)) | Err(_) => Some("mesh_media_wait_standing"),
+    }
+}
+
 /// One media-plane link, from hand-up to close. It carries call frames and
 /// media datagrams only, takes no part in the dial policy, replication, the
 /// accord set, the mailbox, blobs or shaping, and has one per peer.
@@ -2079,13 +2114,14 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     let mut media = media;
     let mut shutdown = sh.shutdown_tx.subscribe();
     let current = state.borrow().clone();
+    let since_ms = sh.clock.now_ms();
     sh.lock().links.insert(
         link,
         LinkInfo {
             destination,
             claimed,
             state: current.clone(),
-            since_ms: sh.clock.now_ms(),
+            since_ms,
             out: frames_out.clone(),
             transcript,
             plane: PLANE_MEDIA,
@@ -2098,6 +2134,16 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     loop {
         if let (LinkState::Attributed { peer }, false) = (&cur, attributed) {
             attributed = true;
+            // A node that carries no media plane refuses a bulk link at open,
+            // by name; a responder also refuses one from a key that shares no
+            // room or contact with it (the store's standing read; a store that
+            // cannot say yet is a wait, never a guess).
+            if let Some(token) = media_open_refusal(&sh, initiator, peer).await {
+                sh.rec.count(token, Scope::Link(link));
+                let sh2 = Arc::clone(&sh);
+                sh.spawn(async move { sh2.layer.close(link).await });
+                break;
+            }
             match (destination, link_id, media.take()) {
                 (Some(dest), Some(lid), Some(m)) => {
                     let verdict = sh
@@ -2125,7 +2171,6 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 st.dialling.remove(&dest);
-                                st.fails.remove(&dest);
                                 st.last_used.insert(dest, tokio::time::Instant::now());
                             }
                             // The call sees a member's link go down before the
@@ -2203,8 +2248,21 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     if let Some(c) = sh.call.get() {
         c.on_link_closed(link);
     }
-    if let (true, false, Some(d)) = (initiator, attributed, destination) {
-        media_dial_failed(&sh, d);
+    // A dial this end made counts as failed when the link ended before it
+    // was attributed, or soon after (a peer that refuses a bulk link at open
+    // closes it once it is up) and no other media link to that peer took
+    // its place (a crossing loser is not a failure).
+    if let (true, Some(d)) = (initiator, destination) {
+        let replaced = sh
+            .media
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .link_to(&d)
+            .is_some();
+        let early = sh.clock.now_ms().saturating_sub(since_ms) < MEDIA_EARLY_CLOSE_MS;
+        if !replaced && (!attributed || early) {
+            media_dial_failed(&sh, d);
+        }
     }
 }
 

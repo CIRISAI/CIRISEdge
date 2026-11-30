@@ -171,6 +171,11 @@ pub const PLANE_IDENTITY: u8 = 0;
 /// nothing else, and is never offered shaping. Opened on demand beside the
 /// identity link, one per peer.
 pub const PLANE_MEDIA: u8 = 1;
+/// The bulk plane's value in the link-open frame (the Constitution fixes no
+/// value; edge assigns it here and the Constitution records it): the same
+/// byte as [`PLANE_MEDIA`]. Plane 0 is the identity (shaped) plane, 1 the
+/// unshaped bulk plane. 47.0 carries calls and media on it.
+pub const PLANE_BULK: u8 = PLANE_MEDIA;
 /// Refusal token: a frame other than a call frame on a media-plane link.
 pub const TOKEN_MEDIA_PLANE_FRAME: &str = "mesh_peer_media_plane_frame";
 /// The default bring-up deadline, in milliseconds.
