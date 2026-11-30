@@ -20,3 +20,9 @@ pub struct LinkFacts {
     /// True on a shaped link, which carries no blob frames.
     pub shaped: bool,
 }
+pub mod pull;
+
+/// Which room a pull is for, so the hub can choose the identity or scoped
+/// carrier for a link to a holder. Opaque here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RoomRef(pub [u8; 32]);
