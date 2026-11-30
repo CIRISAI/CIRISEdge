@@ -2067,6 +2067,7 @@ impl PeerSession {
             | Frame::Sealed { .. }
             | Frame::SealedAck { .. }
             | Frame::SealedRecipients { .. }
+            | Frame::Blob(_)
             | Frame::Call { .. } => {
                 count(a, TOKEN_FRAME_IGNORED);
             }
