@@ -2326,19 +2326,16 @@ async fn accord_worker(sh: Arc<Shared>, link: LinkHandle, mut rx: mpsc::Receiver
                 () = tokio::time::sleep(ACCORD_RETRY) => None,
             }
         };
-        let progressed = match item {
-            Some(item) => {
-                if accord_intake_unattributed(Arc::clone(&sh), link, item.clone(), true).await {
-                    waiting.push(item);
-                    false
-                } else {
-                    true
-                }
-            }
-            None => {
-                passes += 1;
+        let progressed = if let Some(item) = item {
+            if accord_intake_unattributed(Arc::clone(&sh), link, item.clone(), true).await {
+                waiting.push(item);
+                false
+            } else {
                 true
             }
+        } else {
+            passes += 1;
+            true
         };
         if progressed && !waiting.is_empty() {
             let mut still = Vec::new();
