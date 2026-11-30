@@ -61,6 +61,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use super::accord::AccordBudget;
 use super::frame::{self, Frame, MAX_IDS_PER_FRAME, MAX_STATEMENT_LEN};
 use crate::store_port::{
     Cursor, FeedItem, MayReceive, ObjectId, PeerRef, PutOutcome, RowId, Statement, StatementId,
@@ -149,6 +150,16 @@ pub const TOKEN_WANT_AFTER_WAIT: &str = "mesh_want_after_wait";
 /// (the new door keeps it and admits it by itself), so it was not wanted
 /// again.
 pub const TOKEN_ROW_WAIT_KEPT: &str = "mesh_row_wait_kept";
+/// Count (by amount): accord statements the store already held, found by a
+/// check that verifies no signature (`id_of`, then `has`). They never reach the
+/// store's door and are not charged to the accord budget.
+pub const TOKEN_ACCORD_ALREADY_HELD: &str = "mesh_accord_already_held";
+/// Count (by amount): accord statements from an unattributed link dropped
+/// because the node-wide accord budget for the window was spent.
+pub const TOKEN_ACCORD_BUDGET_STATEMENTS: &str = "mesh_accord_budget_statements";
+/// Count: an accord frame from an unattributed link dropped because the
+/// node-wide budget for buffered accord bytes was spent.
+pub const TOKEN_ACCORD_BUDGET_BYTES: &str = "mesh_accord_budget_bytes";
 /// Count: an accord `Object` frame arrived in the first-frames window and was
 /// handed to the store's `apply_object`.
 pub const TOKEN_ACCORD_OBJECT_RECEIVED: &str = "mesh_accord_object_received";
@@ -321,6 +332,21 @@ pub enum Event<'a> {
         /// What the store did.
         outcome: PutOutcome,
     },
+    /// The answer to `Action::AccordIdOf`: the ids the store computes for the
+    /// bytes (`None`: not a well-formed statement; the door will judge it).
+    AccordIdOf {
+        /// The token the action carried.
+        token: u64,
+        /// The statement and row ids the store computes.
+        ids: Option<(StatementId, RowId)>,
+    },
+    /// The answer to `Action::AccordHas`.
+    AccordHas {
+        /// The token the action carried.
+        token: u64,
+        /// Whether the store already holds the statement.
+        has: bool,
+    },
     /// The answer to `Action::ApplyObject`.
     AppliedObject {
         /// The object applied.
@@ -387,6 +413,23 @@ pub enum Action {
         statement_id: StatementId,
         /// The bytes, untouched.
         bytes: Arc<[u8]>,
+    },
+    /// Ask the store what ids it computes for these bytes without admitting
+    /// them (a hash, no signature check), and feed back `Event::AccordIdOf`.
+    AccordIdOf {
+        /// Names the statement; echoed in the answer.
+        token: u64,
+        /// The statement bytes.
+        bytes: Arc<[u8]>,
+    },
+    /// Ask the store whether it already holds this statement (found by
+    /// `AccordIdOf`, never the sender's claim), and feed back
+    /// `Event::AccordHas`.
+    AccordHas {
+        /// The token of the `AccordIdOf` this follows.
+        token: u64,
+        /// The statement.
+        statement_id: StatementId,
     },
     /// Offer these statements to the store as ONE object received from the
     /// peer, and feed back `Event::AppliedObject`.
@@ -486,6 +529,14 @@ struct Owed {
     tried_at: u64,
 }
 
+impl Drop for PeerSession {
+    fn drop(&mut self) {
+        // Give back the accord bytes this session still holds in the shared
+        // budget.
+        self.clear_accord_state();
+    }
+}
+
 /// An accord row received in the window, kept until it is resolved.
 #[derive(Debug)]
 struct AccordRow {
@@ -493,6 +544,8 @@ struct AccordRow {
     id: StatementId,
     bytes: Arc<[u8]>,
     inflight: bool,
+    /// Bytes reserved from the node-wide accord budget (0 with none).
+    reserved: usize,
 }
 
 /// An accord object received in the window, kept until it is resolved.
@@ -501,6 +554,37 @@ struct AccordObj {
     id: ObjectId,
     statements: Vec<Arc<[u8]>>,
     inflight: bool,
+    /// Bytes reserved from the node-wide accord budget (0 with none).
+    reserved: usize,
+}
+
+/// What an accord intake carries.
+#[derive(Debug)]
+enum IntakeItem {
+    Row {
+        row_id: RowId,
+        id: StatementId,
+        bytes: Arc<[u8]>,
+    },
+    Object {
+        id: ObjectId,
+        statements: Vec<Arc<[u8]>>,
+    },
+}
+
+/// An accord row or object whose held check is at the store: before it goes
+/// to the door the store is asked, per statement, what its id is and whether
+/// it already holds it.
+#[derive(Debug)]
+struct Intake {
+    key: u64,
+    item: IntakeItem,
+    /// Per statement: `Some(true)` held, `Some(false)` not held, `None` unknown.
+    held: Vec<Option<bool>>,
+    pending: usize,
+    reserved: usize,
+    count: usize,
+    total: usize,
 }
 
 #[derive(Debug)]
@@ -579,6 +663,11 @@ pub struct PeerSession {
     accord_bytes: usize,
     accord_rows_buf: Vec<AccordRow>,
     accord_objs: Vec<AccordObj>,
+    accord_intakes: Vec<Intake>,
+    accord_key: u64,
+    /// Present on a session for an UNATTRIBUTED link: the node-wide budget
+    /// that bounds accord intake from strangers. Absent on an attributed link.
+    accord_budget: Option<Arc<AccordBudget>>,
     page: Option<PageState>,
     retry: BTreeMap<StatementId, WaitItem>,
     asks: BTreeMap<StatementId, VecDeque<Purpose>>,
@@ -650,6 +739,9 @@ impl PeerSession {
             accord_bytes: 0,
             accord_rows_buf: Vec::new(),
             accord_objs: Vec::new(),
+            accord_intakes: Vec::new(),
+            accord_key: 0,
+            accord_budget: None,
             page: None,
             retry: BTreeMap::new(),
             asks: BTreeMap::new(),
@@ -740,6 +832,8 @@ impl PeerSession {
                 statement_id,
                 outcome,
             } => self.on_applied(statement_id, &outcome, &mut a),
+            Event::AccordIdOf { token, ids } => self.on_accord_idof(token, ids, &mut a),
+            Event::AccordHas { token, has } => self.on_accord_has(token, has, &mut a),
             Event::AppliedObject { object_id, outcome } => {
                 self.on_applied_object(object_id, &outcome, &mut a);
             }
@@ -762,8 +856,7 @@ impl PeerSession {
         count(a, TOKEN_ACCORD_WINDOW_OPENED);
         self.accord_rows = 0;
         self.accord_bytes = 0;
-        self.accord_rows_buf.clear();
-        self.accord_objs.clear();
+        self.clear_accord_state();
         self.readv_interval = self.cfg.readvertise_ms;
         self.readv_due = self.now.saturating_add(self.readv_interval);
         self.set_more_all();
@@ -784,6 +877,9 @@ impl PeerSession {
     }
 
     fn link_down(&mut self, a: &mut Vec<Action>) {
+        // What a dead link's window still held is released; a new link opens
+        // its own window.
+        self.clear_accord_state();
         self.link_up = false;
         self.wanted.clear();
         self.checking.clear();
@@ -1656,7 +1752,8 @@ impl PeerSession {
     }
 
     /// A `Row` nobody asked for. In the first-frames window it is an accord
-    /// row, bounded and handed to the store's door; otherwise it is dropped.
+    /// row: bounded, checked against the store (is it already held?), and only
+    /// then handed to the store's door; otherwise it is dropped.
     fn on_accord_row(
         &mut self,
         row_id: frame::RowId,
@@ -1674,24 +1771,28 @@ impl PeerSession {
             count(a, TOKEN_ACCORD_ROW_OVER_BOUND);
             return;
         }
+        let Some(reserved) = self.reserve_accord_bytes(statement.len()) else {
+            count(a, TOKEN_ACCORD_BUDGET_BYTES);
+            return;
+        };
         self.accord_rows += 1;
         self.accord_bytes += statement.len();
-        self.accord_rows_buf.push(AccordRow {
-            row_id: row_from_wire(row_id),
-            id,
-            bytes: Arc::clone(statement),
-            inflight: true,
-        });
         count(a, TOKEN_ACCORD_ROW_RECEIVED);
-        a.push(Action::Apply {
-            row_id: row_from_wire(row_id),
-            statement_id: id,
-            bytes: Arc::clone(statement),
-        });
+        self.start_intake(
+            IntakeItem::Row {
+                row_id: row_from_wire(row_id),
+                id,
+                bytes: Arc::clone(statement),
+            },
+            vec![Arc::clone(statement)],
+            reserved,
+            a,
+        );
     }
 
-    /// An accord `Object` frame. In the first-frames window it is handed to
-    /// the store's `apply_object`; otherwise it is dropped and counted.
+    /// An accord `Object` frame. In the first-frames window it is bounded,
+    /// checked against the store, and handed to `apply_object`; otherwise it is
+    /// dropped and counted.
     fn on_accord_object(
         &mut self,
         object_id: frame::ObjectId,
@@ -1705,24 +1806,221 @@ impl PeerSession {
         let bytes: usize = statements.iter().map(|b| b.len()).sum();
         if self.accord_rows.saturating_add(statements.len()) > super::accord::MAX_ACCORD_STATEMENTS
             || self.accord_bytes.saturating_add(bytes) > super::accord::MAX_ACCORD_BYTES
-            || self.accord_objs.len() >= MAX_ACCORD_BUFFERED
+            || self.accord_objs.len()
+                + self
+                    .accord_intakes
+                    .iter()
+                    .filter(|i| matches!(i.item, IntakeItem::Object { .. }))
+                    .count()
+                >= MAX_ACCORD_BUFFERED
         {
             count(a, TOKEN_ACCORD_OBJECT_OVER_BOUND);
             return;
         }
+        let Some(reserved) = self.reserve_accord_bytes(bytes) else {
+            count(a, TOKEN_ACCORD_BUDGET_BYTES);
+            return;
+        };
         self.accord_rows += statements.len();
         self.accord_bytes += bytes;
-        let id = ObjectId(object_id.0);
-        self.accord_objs.push(AccordObj {
-            id,
-            statements: statements.to_vec(),
-            inflight: true,
-        });
         count(a, TOKEN_ACCORD_OBJECT_RECEIVED);
-        a.push(Action::ApplyObject {
-            object_id: id,
-            statements: statements.to_vec(),
+        self.start_intake(
+            IntakeItem::Object {
+                id: ObjectId(object_id.0),
+                statements: statements.to_vec(),
+            },
+            statements.to_vec(),
+            reserved,
+            a,
+        );
+    }
+
+    /// Reserve `n` bytes from the node-wide accord budget, if this session has
+    /// one (an unattributed link). `Some(n)` is what to release later; `None`
+    /// means the budget is spent.
+    fn reserve_accord_bytes(&mut self, n: usize) -> Option<usize> {
+        match &self.accord_budget {
+            Some(b) => b.try_reserve_bytes(n).then_some(n),
+            None => Some(0),
+        }
+    }
+
+    fn release_reserved(&mut self, n: usize) {
+        if n > 0 {
+            if let Some(b) = &self.accord_budget {
+                b.release_bytes(n);
+            }
+        }
+    }
+
+    /// Give back everything the window holds: intakes, buffered rows and
+    /// objects, and the bytes they reserved.
+    fn clear_accord_state(&mut self) {
+        let mut freed: usize = self.accord_intakes.iter().map(|i| i.reserved).sum();
+        freed += self
+            .accord_rows_buf
+            .iter()
+            .map(|r| r.reserved)
+            .sum::<usize>();
+        freed += self.accord_objs.iter().map(|o| o.reserved).sum::<usize>();
+        self.accord_intakes.clear();
+        self.accord_rows_buf.clear();
+        self.accord_objs.clear();
+        self.release_reserved(freed);
+    }
+
+    /// Install (or remove) the node-wide accord budget. A session for an
+    /// UNATTRIBUTED link gets the budget the runtime shares across all such
+    /// sessions; a session for an attributed link gets `None`.
+    pub fn set_accord_budget(&mut self, budget: Option<Arc<AccordBudget>>) {
+        self.clear_accord_state();
+        self.accord_budget = budget;
+    }
+
+    /// Ask the store, for each statement, what its id is. Nothing goes to the
+    /// door until the answers say it is not held.
+    fn start_intake(
+        &mut self,
+        item: IntakeItem,
+        statements: Vec<Arc<[u8]>>,
+        reserved: usize,
+        a: &mut Vec<Action>,
+    ) {
+        let key = self.accord_key;
+        self.accord_key = self.accord_key.wrapping_add(1);
+        let n = statements.len();
+        let total: usize = statements.iter().map(|b| b.len()).sum();
+        for (i, b) in statements.iter().enumerate() {
+            a.push(Action::AccordIdOf {
+                token: (key << 8) | (i as u64 & 0xff),
+                bytes: Arc::clone(b),
+            });
+        }
+        self.accord_intakes.push(Intake {
+            key,
+            item,
+            held: vec![None; n],
+            pending: n,
+            reserved,
+            count: n,
+            total,
         });
+    }
+
+    fn intake_pos(&self, token: u64) -> Option<(usize, usize)> {
+        let key = token >> 8;
+        let idx = (token & 0xff) as usize;
+        let pos = self.accord_intakes.iter().position(|i| i.key == key)?;
+        (idx < self.accord_intakes[pos].held.len()).then_some((pos, idx))
+    }
+
+    fn on_accord_idof(
+        &mut self,
+        token: u64,
+        ids: Option<(StatementId, RowId)>,
+        a: &mut Vec<Action>,
+    ) {
+        let Some((pos, idx)) = self.intake_pos(token) else {
+            return;
+        };
+        if self.accord_intakes[pos].held[idx].is_some() {
+            return;
+        }
+        match ids {
+            Some((statement_id, _)) => a.push(Action::AccordHas {
+                token,
+                statement_id,
+            }),
+            // The store cannot name it: not held as far as it knows; the door
+            // will judge it.
+            None => self.intake_answered(pos, idx, false, a),
+        }
+    }
+
+    fn on_accord_has(&mut self, token: u64, has: bool, a: &mut Vec<Action>) {
+        let Some((pos, idx)) = self.intake_pos(token) else {
+            return;
+        };
+        if self.accord_intakes[pos].held[idx].is_some() {
+            return;
+        }
+        self.intake_answered(pos, idx, has, a);
+    }
+
+    fn intake_answered(&mut self, pos: usize, idx: usize, held: bool, a: &mut Vec<Action>) {
+        let it = &mut self.accord_intakes[pos];
+        it.held[idx] = Some(held);
+        it.pending = it.pending.saturating_sub(1);
+        if it.pending == 0 {
+            let it = self.accord_intakes.remove(pos);
+            self.finish_intake(it, a);
+        }
+    }
+
+    /// A statement that never reached the door gives back its place in the
+    /// window's counts and its reserved bytes.
+    fn refund_intake(&mut self, count_n: usize, total: usize, reserved: usize) {
+        self.accord_rows = self.accord_rows.saturating_sub(count_n);
+        self.accord_bytes = self.accord_bytes.saturating_sub(total);
+        self.release_reserved(reserved);
+    }
+
+    /// The held check is done. Held: nothing goes to the door, nothing is
+    /// charged, and what waits on it is offered again. Not held: charge the
+    /// node-wide budget (an unattributed link), then hand it to the door.
+    fn finish_intake(&mut self, it: Intake, a: &mut Vec<Action>) {
+        let (count_n, total, reserved) = (it.count, it.total, it.reserved);
+        if it.held.iter().all(|h| *h == Some(true)) {
+            a.push(Action::CountBy {
+                token: TOKEN_ACCORD_ALREADY_HELD,
+                n: it.count as u64,
+            });
+            self.refund_intake(count_n, total, reserved);
+            // What is held may be what a waiter cites.
+            self.reoffer_accord_objects(a);
+            self.reoffer_accord_rows(a);
+            self.sweep_accord_window(a);
+            return;
+        }
+        if let Some(b) = &self.accord_budget {
+            if !b.try_charge_statements(self.now, it.count) {
+                a.push(Action::CountBy {
+                    token: TOKEN_ACCORD_BUDGET_STATEMENTS,
+                    n: it.count as u64,
+                });
+                self.refund_intake(count_n, total, reserved);
+                self.sweep_accord_window(a);
+                return;
+            }
+        }
+        match it.item {
+            IntakeItem::Row { row_id, id, bytes } => {
+                self.accord_rows_buf.push(AccordRow {
+                    row_id,
+                    id,
+                    bytes: Arc::clone(&bytes),
+                    inflight: true,
+                    reserved: it.reserved,
+                });
+                a.push(Action::Apply {
+                    row_id,
+                    statement_id: id,
+                    bytes,
+                });
+            }
+            IntakeItem::Object { id, statements } => {
+                self.accord_objs.push(AccordObj {
+                    id,
+                    statements: statements.clone(),
+                    inflight: true,
+                    reserved: it.reserved,
+                });
+                a.push(Action::ApplyObject {
+                    object_id: id,
+                    statements,
+                });
+            }
+        }
     }
 
     /// Offer every accord object that is waiting once more.
@@ -1754,7 +2052,8 @@ impl PeerSession {
 
     /// True while any accord row or object is at the store, unanswered.
     fn accord_in_flight(&self) -> bool {
-        self.accord_rows_buf.iter().any(|r| r.inflight)
+        !self.accord_intakes.is_empty()
+            || self.accord_rows_buf.iter().any(|r| r.inflight)
             || self.accord_objs.iter().any(|o| o.inflight)
     }
 
@@ -1766,12 +2065,16 @@ impl PeerSession {
         if self.accord_open || self.accord_in_flight() {
             return;
         }
-        for _ in self.accord_objs.drain(..) {
+        let mut freed = 0usize;
+        for o in self.accord_objs.drain(..) {
+            freed += o.reserved;
             count(a, TOKEN_ACCORD_OBJECT_DROPPED);
         }
-        for _ in self.accord_rows_buf.drain(..) {
+        for r in self.accord_rows_buf.drain(..) {
+            freed += r.reserved;
             count(a, TOKEN_ACCORD_ROW_NOT_KEPT);
         }
+        self.release_reserved(freed);
     }
 
     fn on_accord_row_applied(&mut self, pos: usize, outcome: &PutOutcome, a: &mut Vec<Action>) {
@@ -1788,7 +2091,8 @@ impl PeerSession {
                 }
         );
         if kept {
-            self.accord_rows_buf.remove(pos);
+            let r = self.accord_rows_buf.remove(pos);
+            self.release_reserved(r.reserved);
             count(a, TOKEN_ACCORD_ROW_APPLIED);
             // A row that is in may be what a waiting object cites, final
             // waiters included.
@@ -1796,7 +2100,8 @@ impl PeerSession {
         } else if retryable {
             self.accord_rows_buf[pos].inflight = false;
         } else {
-            self.accord_rows_buf.remove(pos);
+            let r = self.accord_rows_buf.remove(pos);
+            self.release_reserved(r.reserved);
             count(a, TOKEN_ACCORD_ROW_NOT_KEPT);
         }
         self.sweep_accord_window(a);
@@ -1819,7 +2124,8 @@ impl PeerSession {
                 }
         );
         if kept {
-            self.accord_objs.remove(pos);
+            let o = self.accord_objs.remove(pos);
+            self.release_reserved(o.reserved);
             count(a, TOKEN_ACCORD_OBJECT_APPLIED);
             // The rows that waited may have been waiting for this object,
             // final waiters included.
@@ -1827,7 +2133,8 @@ impl PeerSession {
         } else if retryable {
             self.accord_objs[pos].inflight = false;
         } else {
-            self.accord_objs.remove(pos);
+            let o = self.accord_objs.remove(pos);
+            self.release_reserved(o.reserved);
             count(a, TOKEN_ACCORD_OBJECT_REFUSED);
         }
         self.sweep_accord_window(a);
@@ -2388,6 +2695,17 @@ mod tests {
                         },
                     );
                     self.feed(who, Event::StoreChanged);
+                }
+                Action::AccordIdOf { token, bytes } => {
+                    let ids = block_on(store.id_of(&bytes)).unwrap();
+                    self.feed(who, Event::AccordIdOf { token, ids });
+                }
+                Action::AccordHas {
+                    token,
+                    statement_id,
+                } => {
+                    let has = block_on(store.has(&statement_id)).unwrap();
+                    self.feed(who, Event::AccordHas { token, has });
                 }
                 Action::ApplyObject {
                     object_id,
@@ -3774,10 +4092,7 @@ mod tests {
             statement: Arc::from(vec![n; 4]),
         };
         let f = row(1);
-        let acts = s.on(Event::Frame {
-            frame: &f,
-            now_ms: 1,
-        });
+        let acts = offer(&mut s, &f, 1);
         assert!(acts
             .iter()
             .any(|a| matches!(a, Action::Apply { statement_id, .. } if statement_id.0[0] == 1)));
@@ -3798,10 +4113,7 @@ mod tests {
             now_ms: 2,
         });
         let f = row(2);
-        let acts = s.on(Event::Frame {
-            frame: &f,
-            now_ms: 3,
-        });
+        let acts = offer(&mut s, &f, 3);
         assert!(!acts.iter().any(|a| matches!(a, Action::Apply { .. })));
         assert!(acts.contains(&Action::Count {
             token: TOKEN_ROW_UNSOLICITED
@@ -3822,10 +4134,7 @@ mod tests {
                 statement_id: frame::StatementId([n; 32]),
                 statement: Arc::from(vec![n; 4]),
             };
-            let acts = s.on(Event::Frame {
-                frame: &f,
-                now_ms: 1,
-            });
+            let acts = offer(&mut s, &f, 1);
             applied += acts
                 .iter()
                 .filter(|a| matches!(a, Action::Apply { .. }))
@@ -4041,6 +4350,22 @@ mod tests {
         }
     }
 
+    /// Feed an accord frame and answer the store's held check as a store that
+    /// cannot name the statement (`None`): the item is not held and goes to the
+    /// door. Returns every action seen.
+    fn offer(s: &mut PeerSession, f: &Frame, now_ms: u64) -> Vec<Action> {
+        let mut all = s.on(Event::Frame { frame: f, now_ms });
+        let mut i = 0;
+        while i < all.len() {
+            if let Action::AccordIdOf { token, .. } = all[i] {
+                let more = s.on(Event::AccordIdOf { token, ids: None });
+                all.extend(more);
+            }
+            i += 1;
+        }
+        all
+    }
+
     fn object_frame(n: u8, parts: &[&[u8]]) -> Frame {
         Frame::Object {
             object_id: frame::ObjectId([n; 32]),
@@ -4057,10 +4382,7 @@ mod tests {
         let mut s = PeerSession::new(peer_a(), fast());
         s.on(Event::LinkUp { now_ms: 0 });
         let f = object_frame(7, &[b"one", b"two"]);
-        let acts = s.on(Event::Frame {
-            frame: &f,
-            now_ms: 1,
-        });
+        let acts = offer(&mut s, &f, 1);
         assert!(acts
             .iter()
             .any(|a| matches!(a, Action::ApplyObject { statements, .. } if statements.len() == 2)));
@@ -4078,10 +4400,7 @@ mod tests {
             statement_id: frame::StatementId([1; 32]),
             statement: Arc::from(&b"cited"[..]),
         };
-        s.on(Event::Frame {
-            frame: &row,
-            now_ms: 2,
-        });
+        offer(&mut s, &row, 2);
         let acts = s.on(Event::Applied {
             statement_id: StatementId([1; 32]),
             outcome: PutOutcome::Admitted,
@@ -4123,10 +4442,7 @@ mod tests {
             statement_id: frame::StatementId([1; 32]),
             statement: Arc::from(&b"needs the bundle"[..]),
         };
-        s.on(Event::Frame {
-            frame: &row,
-            now_ms: 1,
-        });
+        offer(&mut s, &row, 1);
         s.on(Event::Applied {
             statement_id: StatementId([1; 32]),
             outcome: PutOutcome::Waiting {
@@ -4134,10 +4450,7 @@ mod tests {
             },
         });
         let f = object_frame(7, &[b"bundle"]);
-        s.on(Event::Frame {
-            frame: &f,
-            now_ms: 2,
-        });
+        offer(&mut s, &f, 2);
         let acts = s.on(Event::AppliedObject {
             object_id: ObjectId([7; 32]),
             outcome: PutOutcome::Admitted,
@@ -4150,10 +4463,7 @@ mod tests {
         }));
         // A terminal refusal.
         let g = object_frame(8, &[b"bad bundle"]);
-        s.on(Event::Frame {
-            frame: &g,
-            now_ms: 3,
-        });
+        offer(&mut s, &g, 3);
         let acts = s.on(Event::AppliedObject {
             object_id: ObjectId([8; 32]),
             outcome: PutOutcome::Refused {
@@ -4171,10 +4481,7 @@ mod tests {
             now_ms: 4,
         });
         let late = object_frame(9, &[b"late"]);
-        let acts = s.on(Event::Frame {
-            frame: &late,
-            now_ms: 5,
-        });
+        let acts = offer(&mut s, &late, 5);
         assert!(acts.contains(&Action::Count {
             token: TOKEN_ACCORD_OBJECT_OUTSIDE_WINDOW
         }));
@@ -4252,10 +4559,7 @@ mod tests {
         };
         // The object is offered and waits.
         let f = object_frame(7, &[b"bundle"]);
-        s.on(Event::Frame {
-            frame: &f,
-            now_ms: 1,
-        });
+        offer(&mut s, &f, 1);
         s.on(Event::AppliedObject {
             object_id: oid,
             outcome: wait.clone(),
@@ -4266,10 +4570,7 @@ mod tests {
             statement_id: frame::StatementId([1; 32]),
             statement: Arc::from(&b"cited"[..]),
         };
-        s.on(Event::Frame {
-            frame: &row,
-            now_ms: 2,
-        });
+        offer(&mut s, &row, 2);
         // The window closes: the object's final offer goes out.
         let have = Frame::Have { entries: vec![] };
         let acts = s.on(Event::Frame {
@@ -4320,10 +4621,7 @@ mod tests {
                 statement_id: frame::StatementId([n; 32]),
                 statement: Arc::from(vec![n; 4]),
             };
-            s.on(Event::Frame {
-                frame: &f,
-                now_ms: 1,
-            });
+            offer(&mut s, &f, 1);
         }
         s.on(Event::LinkDown);
         assert!(opened(&s.on(Event::LinkUp { now_ms: 2 })));
@@ -4332,13 +4630,202 @@ mod tests {
             statement_id: frame::StatementId([200; 32]),
             statement: Arc::from(&b"new link"[..]),
         };
-        let acts = s.on(Event::Frame {
-            frame: &f,
-            now_ms: 3,
-        });
+        let acts = offer(&mut s, &f, 3);
         assert!(
             acts.iter().any(|a| matches!(a, Action::Apply { .. })),
             "fresh counts"
         );
+    }
+
+    fn budget(statements: u32, bytes: usize) -> Arc<crate::mesh::accord::AccordBudget> {
+        Arc::new(crate::mesh::accord::AccordBudget::new(
+            crate::mesh::accord::AccordBudgetConfig {
+                statements_per_window: statements,
+                window_ms: 10_000,
+                max_buffered_bytes: bytes,
+            },
+        ))
+    }
+
+    fn accord_row(n: u32, len: usize) -> Frame {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        Frame::Row {
+            row_id: frame::RowId(id),
+            statement_id: frame::StatementId(id),
+            statement: Arc::from(vec![(n & 0xff) as u8; len]),
+        }
+    }
+
+    fn doors(acts: &[Action]) -> usize {
+        acts.iter()
+            .map(|a| match a {
+                Action::Apply { .. } => 1,
+                Action::ApplyObject { statements, .. } => statements.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn counted(acts: &[Action], token: &'static str) -> u64 {
+        acts.iter()
+            .map(|a| match a {
+                Action::CountBy { token: t, n } if *t == token => *n,
+                Action::Count { token: t } if *t == token => 1,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// 600 unattributed sessions each offer 64 not-held statements in one
+    /// window: the door sees at most the node-wide budget, and honest
+    /// attributed intake in the same window is unaffected.
+    /// Property: AccordIntakeBounded.
+    #[test]
+    fn six_hundred_unattributed_sessions_reach_the_door_only_up_to_the_node_wide_budget() {
+        let b = budget(128, 1 << 30);
+        let mut at_door = 0usize;
+        let mut dropped = 0u64;
+        let mut keep = Vec::new();
+        for k in 0..600u32 {
+            let mut s = PeerSession::new(PeerRef::new(&format!("urn:stranger:{k}")), fast());
+            s.set_accord_budget(Some(Arc::clone(&b)));
+            s.on(Event::LinkUp { now_ms: 0 });
+            for n in 0..64u32 {
+                let acts = offer(&mut s, &accord_row(k * 100 + n, 100), 1);
+                at_door += doors(&acts);
+                dropped += counted(&acts, TOKEN_ACCORD_BUDGET_STATEMENTS);
+            }
+            keep.push(s);
+        }
+        assert_eq!(
+            at_door, 128,
+            "at most A statements reach the door per window"
+        );
+        assert_eq!(dropped, 600 * 64 - 128);
+        assert_eq!(b.statements_in_window(1), 128);
+        // Honest intake on attributed links (no budget) in the same window.
+        for k in 0..5u32 {
+            let mut s = PeerSession::new(PeerRef::new(&format!("urn:honest:{k}")), fast());
+            s.on(Event::LinkUp { now_ms: 0 });
+            let mut n_door = 0;
+            for n in 0..64u32 {
+                n_door += doors(&offer(&mut s, &accord_row(100_000 + k * 100 + n, 100), 1));
+            }
+            assert_eq!(n_door, 64, "an attributed link is not charged");
+        }
+        // The next window opens the budget again.
+        let mut s = PeerSession::new(PeerRef::new("urn:stranger:late"), fast());
+        s.set_accord_budget(Some(Arc::clone(&b)));
+        s.on(Event::LinkUp { now_ms: 20_000 });
+        assert_eq!(doors(&offer(&mut s, &accord_row(900_000, 100), 20_000)), 1);
+    }
+
+    /// An accord statement the store already holds never reaches the door, is
+    /// not charged to the budget, and gives its place in the window back.
+    /// Property: AccordIntakeBounded.
+    #[test]
+    fn a_statement_the_store_already_holds_never_reaches_the_door_and_is_not_charged() {
+        let b = budget(128, 1 << 30);
+        let mut s = PeerSession::new(PeerRef::new("urn:stranger"), fast());
+        s.set_accord_budget(Some(Arc::clone(&b)));
+        s.on(Event::LinkUp { now_ms: 0 });
+        let mut held_count = 0u64;
+        // 64 rows the store holds: fill the window's count, then give it back.
+        for n in 0..64u32 {
+            let f = accord_row(n, 100);
+            let mut all = s.on(Event::Frame {
+                frame: &f,
+                now_ms: 1,
+            });
+            let mut i = 0;
+            while i < all.len() {
+                match all[i].clone() {
+                    Action::AccordIdOf { token, .. } => {
+                        let sid = StatementId([n as u8; 32]);
+                        let more = s.on(Event::AccordIdOf {
+                            token,
+                            ids: Some((sid, RowId([n as u8; 32]))),
+                        });
+                        all.extend(more);
+                    }
+                    Action::AccordHas { token, .. } => {
+                        let more = s.on(Event::AccordHas { token, has: true });
+                        all.extend(more);
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            assert_eq!(doors(&all), 0, "a held statement never reaches the door");
+            held_count += counted(&all, TOKEN_ACCORD_ALREADY_HELD);
+        }
+        assert_eq!(held_count, 64);
+        assert_eq!(
+            b.statements_in_window(1),
+            0,
+            "held statements are not charged"
+        );
+        assert_eq!(b.bytes_in_use(), 0, "and their bytes are given back");
+        // The window's counts were given back: a new, not-held row is taken.
+        let acts = offer(&mut s, &accord_row(1_000, 100), 2);
+        assert_eq!(doors(&acts), 1);
+    }
+
+    /// Buffered accord bytes across unattributed sessions never exceed the
+    /// node-wide bound, the frame is dropped and counted, the link is not
+    /// closed, and a dropped session gives its bytes back.
+    /// Property: AccordIntakeBounded.
+    #[test]
+    fn buffered_accord_bytes_across_sessions_never_exceed_the_node_wide_bound() {
+        let bound = 4 * 1024 * 1024;
+        let b = budget(1_000_000, bound);
+        let mut sessions = Vec::new();
+        let mut refused = 0u64;
+        for k in 0..30u32 {
+            let mut s = PeerSession::new(PeerRef::new(&format!("urn:stranger:{k}")), fast());
+            s.set_accord_budget(Some(Arc::clone(&b)));
+            s.on(Event::LinkUp { now_ms: 0 });
+            // One object of 200 KiB; the store never answers, so it stays
+            // buffered.
+            let f = Frame::Object {
+                object_id: frame::ObjectId([k as u8; 32]),
+                statements: vec![Arc::from(vec![k as u8; 200 * 1024])],
+            };
+            let acts = s.on(Event::Frame {
+                frame: &f,
+                now_ms: 1,
+            });
+            refused += counted(&acts, TOKEN_ACCORD_BUDGET_BYTES);
+            assert!(b.bytes_in_use() <= bound, "{}", b.bytes_in_use());
+            sessions.push(s);
+        }
+        // 20 x 200 KiB fit in 4 MiB; the other 10 are dropped and counted.
+        assert_eq!(refused, 10);
+        assert_eq!(b.bytes_in_use(), 20 * 200 * 1024);
+        drop(sessions);
+        assert_eq!(
+            b.bytes_in_use(),
+            0,
+            "a dropped session gives its bytes back"
+        );
+    }
+
+    /// A window's close or a dead link gives the reserved bytes back too.
+    /// Property: AccordIntakeBounded.
+    #[test]
+    fn a_link_that_goes_down_gives_its_accord_bytes_back() {
+        let b = budget(1_000, 1 << 20);
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.set_accord_budget(Some(Arc::clone(&b)));
+        s.on(Event::LinkUp { now_ms: 0 });
+        let acts = s.on(Event::Frame {
+            frame: &accord_row(1, 1000),
+            now_ms: 1,
+        });
+        assert!(acts.iter().any(|a| matches!(a, Action::AccordIdOf { .. })));
+        assert_eq!(b.bytes_in_use(), 1000);
+        s.on(Event::LinkDown);
+        assert_eq!(b.bytes_in_use(), 0);
     }
 }

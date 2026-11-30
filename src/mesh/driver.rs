@@ -398,6 +398,18 @@ impl Driver {
                     found,
                 }])
             }
+            Action::AccordIdOf { token, bytes } => {
+                // A hash: the store names the statement without admitting it.
+                let ids = self.ctx.retry(|| s.id_of(&bytes)).await?;
+                Ok(vec![Event::AccordIdOf { token, ids }])
+            }
+            Action::AccordHas {
+                token,
+                statement_id,
+            } => {
+                let has = self.ctx.retry(|| s.has(&statement_id)).await?;
+                Ok(vec![Event::AccordHas { token, has }])
+            }
             Action::ApplyObject {
                 object_id,
                 statements,
@@ -1642,6 +1654,27 @@ mod tests {
             b.counters
                 .get(crate::mesh::replicate::TOKEN_ACCORD_OBJECT_APPLIED),
             1
+        );
+    }
+
+    /// Honest intake costs the door nothing: every node holds the accord set,
+    /// so what the sender offers is already held and never reaches the door.
+    /// Property: AccordIntakeBounded.
+    #[tokio::test]
+    async fn an_accord_set_the_receiver_already_holds_never_reaches_its_door() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        a.mem
+            .set_accord_items(&[(0, b"halt order"), (1, b"roster confirmation")]);
+        for st in [&b"halt order"[..], b"roster confirmation"] {
+            futures::executor::block_on(b.mem.put(Arc::from(st), None)).unwrap();
+        }
+        let before = b.mem.counters().applies;
+        deliver_accord(&a, &b).await;
+        assert_eq!(b.mem.counters().applies, before, "the door was not called");
+        assert_eq!(
+            b.counters
+                .get(crate::mesh::replicate::TOKEN_ACCORD_ALREADY_HELD),
+            2
         );
     }
 }
