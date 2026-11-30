@@ -1204,18 +1204,38 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
             t.keys().all(|k| !k.contains("refus")),
             "no refusal of any kind: {t:?}"
         );
-        // `accord_frames_to_send_first` has no production caller in this tree
-        // (only the driver's own tests call it): no accord frame goes out after
-        // the handshake. This flips when the runtime sends them first.
-        assert!(
-            t.keys().all(|k| !k.starts_with("mesh_accord_")),
-            "no post-handshake accord frame token: {t:?}"
-        );
-        // The genesis bundle has no row id, so the hello skips and COUNTS it.
-        assert!(
-            t.get("mesh_peer_accord_no_row_id").copied().unwrap_or(0) >= 1,
-            "{t:?}"
-        );
+        // The runtime sends the accord set after the handshake: its rows as
+        // Row frames and the genesis bundle whole as one object frame. Each
+        // end sends and receives them, and its REAL store keeps them: the
+        // genesis both engines already hold is `already held`, the object
+        // goes through `apply_object` and is applied. Nothing is dropped,
+        // refused, left outside the window or over a bound.
+        for token in [
+            "mesh_accord_window_opened",
+            "mesh_accord_row_sent",
+            "mesh_accord_row_received",
+            "mesh_accord_object_sent",
+            "mesh_accord_object_received",
+            "mesh_accord_object_applied",
+        ] {
+            assert!(
+                t.get(token).copied().unwrap_or(0) >= 1,
+                "{token} expected: {t:?}"
+            );
+        }
+        for token in [
+            "mesh_accord_row_not_kept",
+            "mesh_accord_row_over_bound",
+            "mesh_accord_object_dropped",
+            "mesh_accord_object_outside_window",
+            "mesh_accord_object_over_bound",
+            "mesh_accord_object_refused",
+            "mesh_accord_object_too_large",
+            "mesh_accord_unavailable",
+            "mesh_accord_truncated",
+        ] {
+            assert_eq!(t.get(token).copied().unwrap_or(0), 0, "{token}: {t:?}");
+        }
     }
     let mut feeds = Vec::new();
     for (at_node, other) in [(&a, &b), (&b, &a)] {
