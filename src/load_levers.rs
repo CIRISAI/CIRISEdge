@@ -18,8 +18,7 @@
 //!   a lever does can be retried, and a release leaves no backlog of re-dials.
 //!
 //! What stays served at every level is the minimum viable role, and no lever
-//! can name it: forwarding, subject Pulls, announces, and the rounds of
-//! [`EnvelopeKind::walk_stretches`] false. A round owed to a peer
+//! can name it: forwarding, subject Pulls and announces. A round owed to a peer
 //! ([`PeerObligation`]) keeps its cadence too.
 //!
 //! The clock is tokio's, so a paused runtime can drive a lease in a test, and
@@ -32,7 +31,6 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::envelope_kind::EnvelopeKind;
 use crate::load_ladder::{PeerObligation, PeerObligations};
 
 /// The top step of every lever. Each step halves a cost, so the top is ⅛.
@@ -51,14 +49,12 @@ pub const PAGE_FLOOR: u32 = 32;
 /// One of the host's levers. See `FSD/CIRIS_MESH.md` §7.7 for what each costs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShedLever {
-    /// The anti-entropy walk: cadence ticks of the planes
-    /// [`EnvelopeKind::walk_stretches`] names, toward peers owed nothing, run
-    /// at ×2 per level. Kicks are untouched.
+    /// The replication cadence toward peers owed nothing: ticks run at ×2
+    /// per level. Kicks are untouched.
     Walk,
     /// The Attestation advertise page, ½ per level, down to [`PAGE_FLOOR`].
     Page,
-    /// The blob puller's concurrent pulls, ½ per level, never below one, and
-    /// the durability pass at ×2 per level.
+    /// The blob puller's concurrent pulls, ½ per level, never below one.
     Bulk,
 }
 
@@ -317,13 +313,12 @@ impl LoadLevers {
             .clone()
     }
 
-    /// The factor on the cadence of `kind` toward `peer`: 1 unless the walk
-    /// lever is pulled, the plane stretches, and the peer is owed nothing on a
-    /// complete read. The read is made only with the lever pulled, and a read
+    /// The factor on the cadence toward `peer`: 1 unless the walk
+    /// lever is pulled and the peer is owed nothing on a complete read. The read is made only with the lever pulled, and a read
     /// that failed stretches nothing ([`PeerObligation::Unresolved`]).
-    pub async fn walk_stretch(&self, kind: EnvelopeKind, peer: &str) -> u32 {
+    pub async fn walk_stretch(&self, peer: &str) -> u32 {
         let level = self.level(ShedLever::Walk);
-        if level == 0 || !kind.walk_stretches() {
+        if level == 0 {
             return 1;
         }
         let Some(reader) = self.obligations.get() else {
@@ -346,12 +341,6 @@ impl LoadLevers {
     #[must_use]
     pub fn bulk_in_flight(&self, max: usize) -> usize {
         (max >> self.level(ShedLever::Bulk)).max(1)
-    }
-
-    /// Run the durability pass on every nth of its ticks.
-    #[must_use]
-    pub fn durability_every(&self) -> u64 {
-        1 << self.level(ShedLever::Bulk)
     }
 }
 
@@ -456,7 +445,6 @@ mod tests {
         assert_eq!(levers.page_budget(500), 62);
         assert_eq!(levers.page_budget(100), PAGE_FLOOR);
         assert_eq!(levers.page_budget(10), 10, "never above what was asked");
-        assert_eq!(levers.durability_every(), 8);
     }
 
     #[test]
@@ -464,7 +452,6 @@ mod tests {
         let levers = LoadLevers::default();
         assert_eq!(levers.bulk_in_flight(4), 4);
         assert_eq!(levers.page_budget(500), 500);
-        assert_eq!(levers.durability_every(), 1);
     }
 
     #[derive(Debug)]
@@ -477,7 +464,7 @@ mod tests {
         }
     }
 
-    async fn walk_at_top(owes: Option<PeerObligation>, kind: EnvelopeKind) -> u32 {
+    async fn walk_at_top(owes: Option<PeerObligation>) -> u32 {
         let levers = LoadLevers::default();
         levers.set_steps(Duration::ZERO, Duration::ZERO);
         if let Some(o) = owes {
@@ -486,41 +473,17 @@ mod tests {
         for _ in 0..4 {
             levers.pull(ShedLever::Walk, MAX_LEVEL, LEASE_MAX);
         }
-        levers.walk_stretch(kind, "peer").await
+        levers.walk_stretch("peer").await
     }
 
     #[tokio::test]
     async fn the_walk_stretches_only_ordinary_rounds_to_peers_owed_nothing() {
         use PeerObligation as O;
-        let a = EnvelopeKind::Attestation;
-        assert_eq!(walk_at_top(Some(O::Ordinary), a).await, 8);
+        assert_eq!(walk_at_top(Some(O::Ordinary)).await, 8);
         for owed in [O::OwnDevice, O::Seat, O::SendSet, O::Unresolved] {
-            assert_eq!(walk_at_top(Some(owed), a).await, 1, "{owed:?}");
+            assert_eq!(walk_at_top(Some(owed)).await, 1, "{owed:?}");
         }
-        assert_eq!(walk_at_top(None, a).await, 1, "no read, nothing stretched");
-    }
-
-    /// The first-contact set never stretches, at the top step, for anyone.
-    #[tokio::test]
-    async fn the_minimum_viable_role_keeps_its_cadence_at_the_top_step() {
-        for kind in EnvelopeKind::ALL {
-            let expect = if kind.walk_stretches() { 8 } else { 1 };
-            assert_eq!(
-                walk_at_top(Some(PeerObligation::Ordinary), kind).await,
-                expect,
-                "{kind:?}"
-            );
-        }
-        for kind in [
-            EnvelopeKind::Key,
-            EnvelopeKind::IdentityOccurrence,
-            EnvelopeKind::Revocation,
-            EnvelopeKind::IdentityOccurrenceRevocation,
-            EnvelopeKind::Family,
-            EnvelopeKind::Community,
-        ] {
-            assert!(!kind.walk_stretches(), "{kind:?}");
-        }
+        assert_eq!(walk_at_top(None).await, 1, "no read, nothing stretched");
     }
 
     #[test]

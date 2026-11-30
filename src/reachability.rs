@@ -2,14 +2,8 @@
 //!
 //! Tracks delivery success per `(peer_key_id, TransportId)` tuple via
 //! in-process ring-buffer counters bounded by a rolling time window.
-//! Precursor to CIRISEdge#22 Tier 3's `peer_reachability` pymethod —
-//! that surface (the Python `dict[str, float]` of medium → ratio) is
-//! NOT exposed in this scope; the sibling agent's FFI bundle (#31 +
-//! #34 + #35) owns `src/ffi/pyo3.rs`. This module exposes the public
-//! Rust API + `Arc<ReachabilityTracker>` on [`crate::Edge`] so that
-//! the pyo3 consumer in v0.16.0 can call [`ReachabilityTracker::snapshot`]
-//! / [`ReachabilityTracker::snapshot_all`] and shape the result into
-//! a `PyDict` without re-implementing the bookkeeping.
+//! The surface a host reads: [`ReachabilityTracker::snapshot`] /
+//! [`ReachabilityTracker::snapshot_all`].
 //!
 //! # Consumer contract (locked surface for #22 Tier 3 / v0.16.0)
 //!
@@ -31,17 +25,10 @@
 //! working with which peers. Without measurement, "adaptive" is
 //! aspirational.
 //!
-//! # Hook sites (for cross-reference)
+//! # Hook sites
 //!
-//! - `src/edge.rs::Edge::send` — ephemeral send-path completion.
-//! - `src/edge.rs::dispatch_one_with_tracker` (outbound) — durable
-//!   queue dispatcher: Delivered → success, Reject/Err → failure
-//!   (a Delivered terminal in the durable queue is the strongest
-//!   evidence outside of an explicit DeliveryAttestation).
-//! - `src/edge.rs::dispatch_inbound` — when a verified
-//!   [`crate::MessageType::DeliveryAttestation`] envelope names a
-//!   peer, that's the strongest evidence (the peer cryptographically
-//!   confirmed receipt) — records `AttestationReceived`.
+//! - The send path: completion of a send records `SendSuccess` or
+//!   `SendFailure`.
 //! - `src/transport/reticulum.rs::resolve_announce_cold_start` —
 //!   when a peer's announce attestation roots successfully, records
 //!   `AnnounceReceived` (passive, lower-weight evidence: the peer is
@@ -67,49 +54,29 @@ use crate::transport::TransportId;
 
 /// One observed delivery outcome for a `(peer, medium)` tuple.
 ///
-/// The variants are the four wire-shaped evidence classes plus the
-/// two passive-evidence classes:
+/// The variants are the two wire-shaped evidence classes plus the
+/// passive-evidence class:
 ///
-/// 1. **`SendSuccess`** — `Transport::send` returned `Ok(Delivered)`
-///    on an ephemeral send. The transport accepted the bytes; the
-///    peer MAY or may not have actually processed them (no
-///    DeliveryAttestation for ephemeral sends).
+/// 1. **`SendSuccess`** — `Transport::send` returned `Ok(Delivered)`.
+///    The transport accepted the bytes; the peer MAY or may not have
+///    actually processed them.
 /// 2. **`SendFailure`** — `Transport::send` returned `Err(_)` or
 ///    `Ok(Reject)`. Carries the typed error class so the snapshot's
 ///    `last_error_class` surfaces the most recent failure category to
 ///    the Trust Topology drilldown.
-/// 3. **`DurableDelivered`** — a durable queue row transitioned to
-///    `Delivered` (FSD/EDGE_OUTBOUND_QUEUE.md §4). Stronger than
-///    `SendSuccess` because the durable dispatcher only marks
-///    Delivered after the transport-tier ack (Reticulum: ResourceCompleted
-///    on sender side).
-/// 4. **`DurableAbandoned`** — a durable queue row transitioned to
-///    `Abandoned` (max_attempts or ttl_expired). Carries the reason
-///    string for the same diagnostic surface as `SendFailure`.
-/// 5. **`AttestationReceived`** — the strongest evidence class. The
-///    peer cryptographically confirmed delivery via a
-///    `DeliveryAttestation` envelope. Counts as both an attempt and
-///    a success.
-/// 6. **`AnnounceReceived`** — the weakest evidence class. The peer
+/// 3. **`AnnounceReceived`** — the weakest evidence class. The peer
 ///    is on the air (its announce attestation rooted) but no delivery
 ///    has been confirmed. Counts as an attempt+success so a peer that
 ///    is reachable but has had no traffic still shows reachable; if
 ///    real traffic is failing the failure outcomes will outweigh.
 #[derive(Debug, Clone)]
 pub enum AttemptOutcome {
-    /// `Transport::send` returned `Ok(Delivered)` on an ephemeral send.
+    /// `Transport::send` returned `Ok(Delivered)`.
     SendSuccess,
     /// `Transport::send` returned `Err(_)` or `Ok(Reject)`. The
-    /// `error_class` is the [`crate::TransportError`] variant name or
+    /// `error_class` is the [`crate::transport::TransportError`] variant name or
     /// the reject class string.
     SendFailure { error_class: String },
-    /// Durable queue row → `Delivered` terminal.
-    DurableDelivered,
-    /// Durable queue row → `Abandoned` terminal.
-    DurableAbandoned { reason: String },
-    /// Peer cryptographically confirmed receipt via
-    /// `DeliveryAttestation`. Strongest evidence.
-    AttestationReceived,
     /// Peer's announce attestation rooted successfully. Weakest
     /// evidence — proof of liveness, not of delivery.
     AnnounceReceived,
@@ -122,10 +89,7 @@ impl AttemptOutcome {
     /// `AnnounceReceived` signal) is evidence of reachability.
     #[must_use]
     pub fn is_success(&self) -> bool {
-        !matches!(
-            self,
-            Self::SendFailure { .. } | Self::DurableAbandoned { .. }
-        )
+        !matches!(self, Self::SendFailure { .. })
     }
 
     /// Diagnostic string for the `last_error_class` field on
@@ -137,7 +101,6 @@ impl AttemptOutcome {
     pub fn error_class(&self) -> Option<String> {
         match self {
             Self::SendFailure { error_class } => Some(error_class.clone()),
-            Self::DurableAbandoned { reason } => Some(reason.clone()),
             _ => None,
         }
     }
@@ -154,8 +117,7 @@ pub struct PeerMediumReachability {
     pub peer_key_id: String,
     pub transport_id: TransportId,
     /// Rolling window the counters cover, in seconds. Matches
-    /// [`crate::EdgeConfig::reachability_window_seconds`] at tracker
-    /// construction time.
+    /// the tracker's construction-time window.
     pub window_seconds: u64,
     pub attempts: u64,
     pub successes: u64,
@@ -356,8 +318,7 @@ struct TrackerKey {
 
 impl ReachabilityTracker {
     /// Construct a tracker with the supplied rolling window in seconds.
-    /// Mirrors [`crate::EdgeConfig::reachability_window_seconds`]
-    /// (default 300s = 5min).
+    /// The default window is 300s (5 min).
     #[must_use]
     pub fn new(window_seconds: u64) -> Self {
         Self {
@@ -410,9 +371,6 @@ impl ReachabilityTracker {
     /// `peer_key_id` in the rolling window. Empty map → no measurement
     /// for this peer.
     ///
-    /// Consumer surface (CIRISEdge#22 Tier 3): the pyo3 method
-    /// `peer_reachability(key_id)` calls this and shapes the result
-    /// into `dict[str, float]` keyed by `TransportId::name()`.
     #[must_use]
     pub fn snapshot(&self, peer_key_id: &str) -> HashMap<TransportId, PeerMediumReachability> {
         let now = Utc::now();
@@ -457,8 +415,7 @@ impl ReachabilityTracker {
     /// every medium for `peer_key_id` within the rolling window, or `None`
     /// if the tracker holds no liveness evidence for the peer. A successful
     /// [`AttemptOutcome`] is a witnessed liveness event; the touch-claim
-    /// producer ([`crate::touch_claim::TouchClaimProducer::produce_witness_touch_from_tracker`])
-    /// floors a `witness_touch`'s `fresh_as_of` from this instant. Read-only
+    /// producer floors a `witness_touch`'s `fresh_as_of` from this instant. Read-only
     /// — composes [`Self::snapshot`], mutates nothing.
     #[must_use]
     pub fn last_liveness(&self, peer_key_id: &str) -> Option<DateTime<Utc>> {
@@ -506,7 +463,7 @@ mod tests {
     fn ratio_zero_when_no_attempts() {
         let snap = PeerMediumReachability {
             peer_key_id: TEST_PEER.into(),
-            transport_id: TransportId::HTTP,
+            transport_id: TransportId::LEVICULUM,
             window_seconds: TEST_WINDOW,
             attempts: 0,
             successes: 0,
@@ -521,26 +478,32 @@ mod tests {
     fn ratio_correct_for_mixed_outcomes() {
         // 3 success / 4 attempts → 0.75
         let tracker = ReachabilityTracker::new(TEST_WINDOW);
-        tracker.record_attempt(TEST_PEER, TransportId::HTTP, AttemptOutcome::SendSuccess);
         tracker.record_attempt(
             TEST_PEER,
-            TransportId::HTTP,
-            AttemptOutcome::DurableDelivered,
+            TransportId::LEVICULUM,
+            AttemptOutcome::SendSuccess,
         );
         tracker.record_attempt(
             TEST_PEER,
-            TransportId::HTTP,
+            TransportId::LEVICULUM,
+            AttemptOutcome::SendSuccess,
+        );
+        tracker.record_attempt(
+            TEST_PEER,
+            TransportId::LEVICULUM,
             AttemptOutcome::SendFailure {
                 error_class: "unreachable".into(),
             },
         );
         tracker.record_attempt(
             TEST_PEER,
-            TransportId::HTTP,
-            AttemptOutcome::AttestationReceived,
+            TransportId::LEVICULUM,
+            AttemptOutcome::AnnounceReceived,
         );
         let snap = tracker.snapshot(TEST_PEER);
-        let entry = snap.get(&TransportId::HTTP).expect("http entry present");
+        let entry = snap
+            .get(&TransportId::LEVICULUM)
+            .expect("leviculum entry present");
         assert_eq!(entry.attempts, 4);
         assert_eq!(entry.successes, 3);
         assert!((entry.ratio() - 0.75).abs() < 1e-9);
@@ -550,9 +513,13 @@ mod tests {
     fn record_attempt_increments_attempts_and_conditionally_successes() {
         let tracker = ReachabilityTracker::new(TEST_WINDOW);
         // One success.
-        tracker.record_attempt(TEST_PEER, TransportId::HTTP, AttemptOutcome::SendSuccess);
+        tracker.record_attempt(
+            TEST_PEER,
+            TransportId::LEVICULUM,
+            AttemptOutcome::SendSuccess,
+        );
         let snap = tracker.snapshot(TEST_PEER);
-        let entry = snap.get(&TransportId::HTTP).unwrap();
+        let entry = snap.get(&TransportId::LEVICULUM).unwrap();
         assert_eq!(entry.attempts, 1);
         assert_eq!(entry.successes, 1);
         assert!(entry.last_success_at.is_some());
@@ -563,13 +530,13 @@ mod tests {
         // last_error_class surfaces.
         tracker.record_attempt(
             TEST_PEER,
-            TransportId::HTTP,
+            TransportId::LEVICULUM,
             AttemptOutcome::SendFailure {
                 error_class: "timeout".into(),
             },
         );
         let snap = tracker.snapshot(TEST_PEER);
-        let entry = snap.get(&TransportId::HTTP).unwrap();
+        let entry = snap.get(&TransportId::LEVICULUM).unwrap();
         assert_eq!(entry.attempts, 2);
         assert_eq!(entry.successes, 1);
         assert_eq!(entry.last_error_class.as_deref(), Some("timeout"));
@@ -578,26 +545,34 @@ mod tests {
     #[test]
     fn separate_peers_separate_buckets() {
         let tracker = ReachabilityTracker::new(TEST_WINDOW);
-        tracker.record_attempt("peer-a", TransportId::HTTP, AttemptOutcome::SendSuccess);
+        tracker.record_attempt(
+            "peer-a",
+            TransportId::LEVICULUM,
+            AttemptOutcome::SendSuccess,
+        );
         tracker.record_attempt(
             "peer-b",
-            TransportId::HTTP,
+            TransportId::LEVICULUM,
             AttemptOutcome::SendFailure {
                 error_class: "unreachable".into(),
             },
         );
         let snap_a = tracker.snapshot("peer-a");
         let snap_b = tracker.snapshot("peer-b");
-        assert_eq!(snap_a.get(&TransportId::HTTP).unwrap().attempts, 1);
-        assert_eq!(snap_a.get(&TransportId::HTTP).unwrap().successes, 1);
-        assert_eq!(snap_b.get(&TransportId::HTTP).unwrap().attempts, 1);
-        assert_eq!(snap_b.get(&TransportId::HTTP).unwrap().successes, 0);
+        assert_eq!(snap_a.get(&TransportId::LEVICULUM).unwrap().attempts, 1);
+        assert_eq!(snap_a.get(&TransportId::LEVICULUM).unwrap().successes, 1);
+        assert_eq!(snap_b.get(&TransportId::LEVICULUM).unwrap().attempts, 1);
+        assert_eq!(snap_b.get(&TransportId::LEVICULUM).unwrap().successes, 0);
     }
 
     #[test]
     fn separate_mediums_separate_buckets() {
         let tracker = ReachabilityTracker::new(TEST_WINDOW);
-        tracker.record_attempt(TEST_PEER, TransportId::HTTP, AttemptOutcome::SendSuccess);
+        tracker.record_attempt(
+            TEST_PEER,
+            TransportId::LEVICULUM,
+            AttemptOutcome::SendSuccess,
+        );
         tracker.record_attempt(
             TEST_PEER,
             TransportId::RETICULUM_RS,
@@ -607,7 +582,7 @@ mod tests {
         );
         let snap = tracker.snapshot(TEST_PEER);
         assert_eq!(snap.len(), 2);
-        assert_eq!(snap.get(&TransportId::HTTP).unwrap().successes, 1);
+        assert_eq!(snap.get(&TransportId::LEVICULUM).unwrap().successes, 1);
         assert_eq!(snap.get(&TransportId::RETICULUM_RS).unwrap().successes, 0);
     }
 
@@ -619,21 +594,21 @@ mod tests {
         // Old success — should age out.
         tracker.record_attempt_at(
             TEST_PEER,
-            TransportId::HTTP,
+            TransportId::LEVICULUM,
             AttemptOutcome::SendSuccess,
             two_hours_ago,
         );
         // Recent failure — should remain.
         tracker.record_attempt_at(
             TEST_PEER,
-            TransportId::HTTP,
+            TransportId::LEVICULUM,
             AttemptOutcome::SendFailure {
                 error_class: "io".into(),
             },
             now,
         );
         let snap = tracker.snapshot(TEST_PEER);
-        let entry = snap.get(&TransportId::HTTP).unwrap();
+        let entry = snap.get(&TransportId::LEVICULUM).unwrap();
         // Old success is evicted: attempts == 1 (the recent failure
         // only), successes == 0.
         assert_eq!(entry.attempts, 1);
@@ -644,7 +619,11 @@ mod tests {
     #[test]
     fn snapshot_all_returns_every_observed_tuple() {
         let tracker = ReachabilityTracker::new(TEST_WINDOW);
-        tracker.record_attempt("peer-a", TransportId::HTTP, AttemptOutcome::SendSuccess);
+        tracker.record_attempt(
+            "peer-a",
+            TransportId::LEVICULUM,
+            AttemptOutcome::SendSuccess,
+        );
         tracker.record_attempt(
             "peer-b",
             TransportId::RETICULUM_RS,
@@ -652,17 +631,17 @@ mod tests {
         );
         let all = tracker.snapshot_all();
         assert_eq!(all.len(), 2);
-        let mut seen_a_http = false;
+        let mut seen_a_leviculum = false;
         let mut seen_b_ret = false;
         for snap in all {
-            if snap.peer_key_id == "peer-a" && snap.transport_id == TransportId::HTTP {
-                seen_a_http = true;
+            if snap.peer_key_id == "peer-a" && snap.transport_id == TransportId::LEVICULUM {
+                seen_a_leviculum = true;
             }
             if snap.peer_key_id == "peer-b" && snap.transport_id == TransportId::RETICULUM_RS {
                 seen_b_ret = true;
             }
         }
-        assert!(seen_a_http);
+        assert!(seen_a_leviculum);
         assert!(seen_b_ret);
     }
 
@@ -682,39 +661,6 @@ mod tests {
         assert_eq!(entry.attempts, 1);
         assert_eq!(entry.successes, 1);
         assert!((entry.ratio() - 1.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn durable_abandoned_records_reason_as_error_class() {
-        let tracker = ReachabilityTracker::new(TEST_WINDOW);
-        tracker.record_attempt(
-            TEST_PEER,
-            TransportId::HTTP,
-            AttemptOutcome::DurableAbandoned {
-                reason: "ttl_expired".into(),
-            },
-        );
-        let snap = tracker.snapshot(TEST_PEER);
-        let entry = snap.get(&TransportId::HTTP).unwrap();
-        assert_eq!(entry.attempts, 1);
-        assert_eq!(entry.successes, 0);
-        assert_eq!(entry.last_error_class.as_deref(), Some("ttl_expired"));
-    }
-
-    #[test]
-    fn attestation_received_counts_as_attempt_and_success() {
-        let tracker = ReachabilityTracker::new(TEST_WINDOW);
-        tracker.record_attempt(
-            TEST_PEER,
-            TransportId::HTTP,
-            AttemptOutcome::AttestationReceived,
-        );
-        let snap = tracker.snapshot(TEST_PEER);
-        let entry = snap.get(&TransportId::HTTP).unwrap();
-        assert_eq!(entry.attempts, 1);
-        assert_eq!(entry.successes, 1);
-        assert!((entry.ratio() - 1.0).abs() < f64::EPSILON);
-        assert!(entry.last_error_class.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -739,7 +685,7 @@ mod tests {
                     };
                     // All tasks pound the same (peer, medium) tuple so
                     // the lock is genuinely contested.
-                    t.record_attempt(TEST_PEER, TransportId::HTTP, outcome);
+                    t.record_attempt(TEST_PEER, TransportId::LEVICULUM, outcome);
                 }
             }));
         }
@@ -747,7 +693,9 @@ mod tests {
             h.await.expect("task panicked");
         }
         let snap = tracker.snapshot(TEST_PEER);
-        let entry = snap.get(&TransportId::HTTP).expect("http entry present");
+        let entry = snap
+            .get(&TransportId::LEVICULUM)
+            .expect("leviculum entry present");
         // 100 tasks × 100 records each = 10_000 attempts.
         // 50 even-id tasks × 100 successes each = 5_000 successes.
         assert_eq!(entry.attempts, 10_000);
@@ -765,7 +713,7 @@ mod tests {
         record_if_tracking(
             none,
             TEST_PEER,
-            TransportId::HTTP,
+            TransportId::LEVICULUM,
             AttemptOutcome::SendSuccess,
         );
         // Survives without panic — the only contract.
@@ -774,13 +722,13 @@ mod tests {
         record_if_tracking(
             Some(&tracker),
             TEST_PEER,
-            TransportId::HTTP,
+            TransportId::LEVICULUM,
             AttemptOutcome::SendSuccess,
         );
         assert_eq!(
             tracker
                 .snapshot(TEST_PEER)
-                .get(&TransportId::HTTP)
+                .get(&TransportId::LEVICULUM)
                 .unwrap()
                 .attempts,
             1
@@ -793,10 +741,14 @@ mod tests {
         // cap. Should drop the oldest and keep at most MAX_ENTRIES.
         let tracker = ReachabilityTracker::new(TEST_WINDOW);
         for _ in 0..20_000 {
-            tracker.record_attempt(TEST_PEER, TransportId::HTTP, AttemptOutcome::SendSuccess);
+            tracker.record_attempt(
+                TEST_PEER,
+                TransportId::LEVICULUM,
+                AttemptOutcome::SendSuccess,
+            );
         }
         let snap = tracker.snapshot(TEST_PEER);
-        let entry = snap.get(&TransportId::HTTP).unwrap();
+        let entry = snap.get(&TransportId::LEVICULUM).unwrap();
         // attempts must be at most the ring cap. The count can be a
         // few off if amortized time-eviction kicked too (it shouldn't
         // here — everything's "now"), but the cap is the load-bearing
