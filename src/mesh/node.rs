@@ -57,10 +57,13 @@ use super::driver::{
     accord_frames_to_send_first, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
     PeerChannels,
 };
-use super::frame::{Frame, Status, MAX_HELLO_LEN, MAX_HELLO_STATEMENTS};
+use super::frame::{
+    Frame, SealedScope, Status, MAX_HELLO_LEN, MAX_HELLO_STATEMENTS, RECIPIENT_LEN,
+};
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
+use super::mailbox::SendOutcome;
 use super::metrics::Recorder;
 use super::pace::{EgressPort, PaceSink, PacerTask, PieceGate, Queued};
 use super::peer::PaceRoutes;
@@ -73,6 +76,7 @@ use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
     StartError,
 };
+use super::shape::book::ShapingPolicy;
 use super::wire::accord_budget::AccordBudgetHook;
 use super::wire::anchor::{
     AnchorConfig, CodeAnchors, CodeDialNotice, DialError, Dialled, DEFAULT_MAX_DIALS,
@@ -84,6 +88,9 @@ use super::wire::blob::{
 use super::wire::call::{CallLinkInput, CallWire, CallWireConfig};
 use super::wire::direct::{CountFn, DirectNotice, DirectWire, DirectWireConfig};
 use super::wire::hidden::{HeldKey, Hidden, HiddenReport, HiddenResolve};
+use super::wire::mailbox::{
+    MailHost, MailInput, MailWire, SenderOf as MailSenderOf, MAIL_CONSUMER,
+};
 use super::wire::pacer::{LinkPacers, PacerConfig, PacerStats};
 use super::wire::pairing::{PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent};
 use super::wire::rooms::{RoomsOut, RoomsWire, RoomsWireConfig};
@@ -153,6 +160,8 @@ pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
 /// The one request kind the pairing hold applies to: the device-join request
 /// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
 pub const JOIN_REQUEST_KIND: u32 = 2;
+const MAIL_CMDS: usize = 256;
+const MAIL_LIVE_EVERY: Duration = Duration::from_secs(1);
 const CALL_RETRY: Duration = Duration::from_secs(2);
 /// A dial this recent makes a link to the same destination a possible
 /// crossing (the handshake deadline).
@@ -226,6 +235,10 @@ pub struct WireConfig {
     pub blob: Option<BlobWireConfig>,
     /// The call. `None`: no call ([`wire::call`](super::wire::call)).
     pub call: Option<CallWireConfig>,
+    /// The host's side of the mailbox: delivery, outcomes, who may carry.
+    /// `None`: deliveries are counted and nothing more, and the preferred
+    /// peers are the only forwarders.
+    pub mail_host: Option<Arc<dyn MailHost>>,
 }
 
 impl Default for WireConfig {
@@ -242,6 +255,7 @@ impl Default for WireConfig {
             rooms: RoomsWireConfig::default(),
             blob: None,
             call: None,
+            mail_host: None,
         }
     }
 }
@@ -292,6 +306,17 @@ pub struct MeshConfig {
     /// as a plain `Hello`. False for an unannounced node (its route is for
     /// its owner's devices): it keys only a dialler that holds its route.
     pub announced: bool,
+    /// The host holds an owner binding for this node (not the same as
+    /// `announced`): an owned node holds mail for others unless it opts out;
+    /// an unowned node never does.
+    pub owned: bool,
+    /// An owned node's opt-out from holding mail.
+    pub mail_opt_out: bool,
+    /// The shaping policy. `None` (the default in 47.0): no shaper is built,
+    /// no `CSHO` is sent, every link runs unshaped, and link-open is
+    /// unchanged (no plane byte is needed while off). `Some` is refused at
+    /// start by name until the runtime carries shaped links.
+    pub shaping: Option<ShapingPolicy>,
 }
 
 /// Every refusal of the runtime. [`Self::token`] is the telemetry name.
@@ -345,6 +370,11 @@ pub enum MeshError {
     /// The rooms' sealed key state could not be opened.
     #[error("mesh node: room state could not be opened: {0}")]
     RoomsOpen(String),
+    /// The shaper was switched on, and the runtime does not carry shaped
+    /// links in this release. The node does not start on a switch it would
+    /// ignore.
+    #[error("mesh node: the shaper is not wired in this release")]
+    ShaperNotWired,
     /// The layer's idle timeout does not cover replication's longest quiet
     /// interval.
     #[error("mesh node: the layer's idle timeout is shorter than replication's quiet interval")]
@@ -374,6 +404,7 @@ impl MeshError {
             Self::Timeout => "mesh_node_timeout",
             Self::Shutdown => "mesh_node_shutdown",
             Self::RoomsOpen(_) => "mesh_node_rooms_open",
+            Self::ShaperNotWired => "mesh_node_shaper_not_wired",
             Self::ConsumerExists => "mesh_node_consumer_exists",
             Self::IdleTimeoutTooShort => "mesh_node_idle_timeout_too_short",
         }
@@ -517,6 +548,7 @@ struct Shared {
     direct: Option<Arc<DirectWire>>,
     anchors: Arc<CodeAnchors>,
     hidden: Option<Arc<Hidden>>,
+    mail_cmd: mpsc::Sender<MailInput>,
     blob: OnceLock<Arc<BlobWire>>,
     blobs: OnceLock<Blobs>,
     call: OnceLock<Arc<CallWire>>,
@@ -649,6 +681,9 @@ impl Mesh {
             own_key_record,
             clock,
             announced,
+            owned,
+            mail_opt_out,
+            shaping,
             layer_idle_timeout,
         } = cfg;
         if let Some(idle) = layer_idle_timeout {
@@ -712,6 +747,11 @@ impl Mesh {
         let (links_changed, _) = watch::channel(0u64);
         let (links_out, links_rx) = mpsc::channel(LINKS_QUEUE);
         let (pairing_tx, pairing_rx) = mpsc::channel(PAIRING_QUEUE);
+        if shaping.is_some() {
+            return Err(MeshError::ShaperNotWired);
+        }
+        let (mail_cmd, mail_cmd_rx) = mpsc::channel::<MailInput>(MAIL_CMDS);
+        let prefer_for_mail = prefer.clone();
         let host_counters = Arc::clone(&driver.counters);
         let rec = Arc::new(Recorder::new(clock.clone()));
         let peer_stats = Arc::new(PeerStats::with_recorder(Arc::clone(&rec)));
@@ -768,6 +808,7 @@ impl Mesh {
             direct: direct.clone(),
             anchors: Arc::clone(&anchors),
             hidden: wire.hidden.clone(),
+            mail_cmd,
             blob: OnceLock::new(),
             blobs: OnceLock::new(),
             call: OnceLock::new(),
@@ -899,6 +940,30 @@ impl Mesh {
                     }
                 });
             }
+        }
+        // HOOKUP mailbox: the consumer, the host, and the one task that owns the
+        // wire. ON for every node; it holds only on an owned node.
+        {
+            let (tx, rx) = mpsc::channel(MAIL_CONSUMER.capacity);
+            sh.lock().consumers.push(Consumer {
+                spec: MAIL_CONSUMER,
+                tx,
+            });
+            let sh_s = Arc::clone(&sh);
+            let sender_of: MailSenderOf =
+                Arc::new(move |l| sh_s.lock().links.get(&l).map(|i| i.out.clone()));
+            let host: Arc<dyn MailHost> = Arc::new(RuntimeMailHost {
+                sh: Arc::clone(&sh),
+                inner: wire.mail_host.take(),
+                prefer: prefer_for_mail,
+            });
+            sh.spawn(mail_loop(
+                Arc::clone(&sh),
+                MailWire::for_node(owned, mail_opt_out, sender_of, host),
+                rx,
+                mail_cmd_rx,
+                shutdown_rx.clone(),
+            ));
         }
         // HOOKUP rooms: expiry sweeps and mint-due events, once a second.
         if let Some(r) = sh.rooms.clone() {
@@ -1244,6 +1309,89 @@ async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 }
             }
         }
+    }
+}
+
+/// The mailbox's host: the embedding host's words where it gave any, and the
+/// runtime's own where it did not (counts, and the preferred peers as the
+/// forwarders).
+struct RuntimeMailHost {
+    sh: Arc<Shared>,
+    inner: Option<Arc<dyn MailHost>>,
+    prefer: Vec<[u8; 16]>,
+}
+
+impl MailHost for RuntimeMailHost {
+    fn deliver(&self, id: [u8; 16], recipient: [u8; RECIPIENT_LEN], bytes: Arc<[u8]>) {
+        match &self.inner {
+            Some(h) => h.deliver(id, recipient, bytes),
+            None => self
+                .sh
+                .rec
+                .count("mesh_mail_delivered_no_host", Scope::Node),
+        }
+    }
+
+    fn outcome(&self, id: [u8; 16], outcome: SendOutcome) {
+        if let Some(h) = &self.inner {
+            h.outcome(id, outcome);
+        }
+    }
+
+    fn count(&self, token: &'static str) {
+        self.sh.rec.count(token, Scope::Node);
+    }
+
+    fn is_forwarder(&self, peer: &PeerRef) -> bool {
+        if let Some(h) = &self.inner {
+            return h.is_forwarder(peer);
+        }
+        self.sh.lock().links.values().any(|i| {
+            matches!(&i.state, LinkState::Attributed { peer: p } if p == peer)
+                && i.destination.is_some_and(|d| self.prefer.contains(&d))
+        })
+    }
+
+    fn is_carrier(&self, peer: &PeerRef) -> bool {
+        self.inner.as_ref().is_some_and(|h| h.is_carrier(peer))
+    }
+}
+
+/// The one task that owns the mailbox wire: frames from its consumer, the
+/// host's commands, the live link set every second, and the core's own wake.
+async fn mail_loop(
+    sh: Arc<Shared>,
+    mut wire: MailWire,
+    mut routed: mpsc::Receiver<Routed>,
+    mut cmds: mpsc::Receiver<MailInput>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut live = tokio::time::interval(MAIL_LIVE_EVERY);
+    live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let now = sh.clock.now_ms();
+        let sleep = wire.next_wake().map_or(MAIL_LIVE_EVERY, |at| {
+            Duration::from_millis(at.saturating_sub(now))
+        });
+        let input = tokio::select! {
+            r = routed.recv() => match r { Some(r) => MailInput::Routed(r), None => return },
+            c = cmds.recv() => match c { Some(c) => c, None => return },
+            _ = live.tick() => {
+                MailInput::Live(sh.lock().links.keys().copied().collect())
+            }
+            () = tokio::time::sleep(sleep) => MailInput::Tick,
+            () = wait_true(&mut shutdown) => return,
+        };
+        let now = sh.clock.now_ms();
+        wire.handle(input, now);
+        // The store's `room_member` is not served at this pin: every ask is
+        // answered Unknown (asked again later), so nothing is announced on a
+        // guess.
+        let asks = wire.membership_asks(now);
+        wire.answer_unknown(&asks, now);
+        // HOOKUP mailbox rooms: `wire.sync_rooms(held, now)` belongs here once
+        // `Rooms::room_ids()` exists and a RoomId maps to its thumbprint; until
+        // then no room id is held, so none is announced.
     }
 }
 
@@ -2567,6 +2715,62 @@ impl MeshHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// The frame queue of a link, attributed or not: what the mailbox sends a
+    /// stranger's `SealedAck` on.
+    #[must_use]
+    pub fn frame_sender(&self, link: LinkHandle) -> Option<mpsc::Sender<Frame>> {
+        self.sh.lock().links.get(&link).map(|i| i.out.clone())
+    }
+
+    /// Send a sealed envelope through the mailbox. It reaches the recipient's
+    /// node, or a forwarder that holds it; the host hears the outcome.
+    ///
+    /// # Errors
+    /// [`MeshError::Shutdown`] when the node is stopping or its mailbox queue
+    /// is full.
+    pub fn send_sealed(
+        &self,
+        id: [u8; 16],
+        recipient: [u8; RECIPIENT_LEN],
+        ttl_s: u32,
+        scope: SealedScope,
+        bytes: Arc<[u8]>,
+    ) -> Result<(), MeshError> {
+        self.mail_input(MailInput::Send {
+            id,
+            recipient,
+            ttl_s,
+            scope,
+            bytes,
+        })
+    }
+
+    /// The identity-key recipient ids this node answers for.
+    ///
+    /// # Errors
+    /// As [`Self::send_sealed`].
+    pub fn set_identity_recipients(&self, ids: Vec<[u8; RECIPIENT_LEN]>) -> Result<(), MeshError> {
+        self.mail_input(MailInput::Identities(ids))
+    }
+
+    /// The room-key recipient ids this node answers for.
+    ///
+    /// # Errors
+    /// As [`Self::send_sealed`].
+    pub fn set_room_recipients(&self, ids: Vec<[u8; RECIPIENT_LEN]>) -> Result<(), MeshError> {
+        self.mail_input(MailInput::Rooms(ids))
+    }
+
+    fn mail_input(&self, input: MailInput) -> Result<(), MeshError> {
+        if self.sh.is_shutdown() {
+            return Err(MeshError::Shutdown);
+        }
+        self.sh
+            .mail_cmd
+            .try_send(input)
+            .map_err(|_| MeshError::Shutdown)
     }
 
     /// The blob plane's host handle: `publish`, `pull`, `reader`,
