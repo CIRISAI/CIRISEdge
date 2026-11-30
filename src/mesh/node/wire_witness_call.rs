@@ -14,7 +14,7 @@
 //! at a value), each bounded in virtual time with the arithmetic beside it.
 //!
 //! This is a child of `node::tests` (see the `mod` line in the report), so it
-//! uses that file's `Spec`, `spec`, `learn`, `config_scaled` and `next_link`
+//! uses that file's `Spec`, `spec`, `learn`, `config_scaled` and `AttributedLink`
 //! as they are. Each test is named for the property it witnesses.
 //!
 //! What stands in for the store: a table of membership answers the test edits.
@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use async_trait::async_trait;
@@ -43,8 +44,8 @@ use ciris_crypto::composite::CompositeSigningKey;
 use ciris_crypto::xwing::XWingSecretKey;
 
 use super::{
-    ckt_urn, learn, next_link, sha, IdRule, MemStore, NodeRoute, PeerKeys, RowId, SoftStatic, Spec,
-    Statement,
+    ckt_urn, learn, sha, AttributedLink, IdRule, LinkOut, MemStore, NodeRoute, PeerKeys, RowId,
+    SoftStatic, Spec, Statement,
 };
 use crate::call::api::{Clock as _, TokioClock};
 use crate::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
@@ -503,6 +504,53 @@ async fn talk_until(
     got
 }
 
+/// Every close the runtime counted on any node, by its token, for a failure
+/// message.
+fn closes(c: &Cast) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (i, m) in c.meshes.iter().enumerate() {
+        for t in [
+            "mesh_dial_duplicate_link",
+            "mesh_dial_evicted",
+            "mesh_dial_full",
+            "mesh_admit_unattributed_ttl",
+        ] {
+            let _ = write!(out, "[node {i} {t} {:?}]", super::scoped(m, t));
+        }
+    }
+    out
+}
+
+/// The one live link on `lx` once the dials have settled. Two nodes that can
+/// each dial the other cross, and the dial policy closes the loser
+/// (`mesh_dial_duplicate_link`, dialer.rs:660-665), so the first `Up` may be
+/// the loser. This follows every `Up` and `Down` and returns when exactly one
+/// link is live and a half second of virtual time brought no event. Bound:
+/// 30 s of virtual time; a crossing settles in a few in-memory round trips.
+async fn surviving_link(lx: &mut mpsc::Receiver<LinkOut>, c: &Cast) -> AttributedLink {
+    let mut live: Vec<AttributedLink> = Vec::new();
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(500), lx.recv()).await {
+            Ok(Some(LinkOut::Up(u))) => live.push(*u),
+            Ok(Some(LinkOut::Down { link, .. })) => live.retain(|l| l.link != link),
+            Ok(None) => panic!("the link stream closed"),
+            Err(_) => {
+                if live.len() == 1 {
+                    return live.pop().unwrap();
+                }
+            }
+        }
+        assert!(
+            Instant::now() < end,
+            "{} live links after 30 s: {}",
+            live.len(),
+            closes(c)
+        );
+    }
+}
+
 async fn stop(c: Cast) {
     for m in c.meshes {
         m.shutdown(Duration::from_secs(2)).await;
@@ -623,7 +671,8 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
     .await;
     attributed(&c, &[(0, 1), (0, 2)]).await;
     let mut lx = c.meshes[2].links().unwrap();
-    let ux = next_link(&mut lx).await;
+    // The stranger's one link to alice, once crossing dials have settled.
+    let ux = surviving_link(&mut lx, &c).await;
     for i in 0..2 {
         assert_eq!(
             c.meshes[i]
@@ -653,12 +702,22 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
         count(&c.meshes[0], call_token::LINK_NOT_ON_ROSTER) >= 1
     })
     .await;
+    // The send is well inside a link's lifetime: the case has used the dial,
+    // the joins and at most the 30 s `surviving_link` bound (plus its 50 ms
+    // polls) of virtual time, against the 120 s an unattributed link may live
+    // (`AdmitConfig::unattributed_ttl_ms`, admit.rs:86); this link is
+    // attributed at both ends in any case.
+    assert!(
+        !ux.frames_out.is_closed(),
+        "the stranger's link was closed before it sent: {}",
+        closes(&c)
+    );
     ux.frames_out
         .send(Frame::Call {
             bytes: vec![0xC1; 48],
         })
         .await
-        .unwrap();
+        .expect("the stranger's one live link takes its frame");
     until("alice refuses the stranger's frame", 30, || async {
         count(&c.meshes[0], call_token::FRAME_NO_CALL) >= 1
     })
