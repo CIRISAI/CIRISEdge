@@ -75,13 +75,14 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
   and the sealed state store over the engine (`store_port::persist::SealedKv`).
 - The Reticulum link layer (`mesh::rns`) with both-end idle reaping, the stall guard, path-aware
   dial patience, set layer limits, link datagrams and `path_of`.
-- Built with their own tests and not yet driven by the runtime (each has a `RUNTIME HOOKUP`
-  block in `src/mesh/wire/`): calls (wire, source authentication with the version 3 stream
-  binding, send and receive pipelines, the call core and handle, the relay tree, the egress
-  budget and pacer), the blob plane for large files, the mailbox for sealed envelopes, link
-  shaping (cells and the shaper), the direct-link policy, hidden groups (off by default), the
-  contact-code dial check, the pairing code, and room keys with their grants and chat seal.
-  `docs/FEATURES.md` gives each feature's state.
+- Wired into the runtime through the hookups in `src/mesh/wire/`, several on only when the host
+  configures them: calls (wire, source authentication with the version 3 stream binding, send
+  and receive pipelines, the call core and handle, the relay tree), the egress budget and the
+  per-link pacer, the blob plane for large files, the mailbox for sealed envelopes, link shaping
+  (the shaper and the shaping book; off by default), direct links, hidden groups (off by
+  default), the contact-code dial check, the pairing code, room keys with their grants and chat
+  seal, the node-wide accord intake budget, and per-link replication counters.
+  `docs/FEATURES.md` gives each feature's state; `docs/TELEMETRY.md` lists the counters.
 
 ### For hosts
 - **A Rust crate only.** 47.0.0 is consumed by git tag. It has no Android, iOS, xcframework,
@@ -97,26 +98,58 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
   anchor is never taken from a peer.
 - **Sealed state** that edge keeps opens with `SealedKv::open(&store, path)`, under the
   engine's content root; `SealedKv::custody` reports the custody class for the host's log.
-- **`MeshConfig`** needs `own_kid` (the node key's 32-byte thumbprint, the recipient every join
-  request to it must name), `own_key_record` (the key record statement), `me`, `link_keys`
-  (`NodeLinkKeys { transit, onion_hop, own_route }`, with `StaticKeySource::{EdgeCustody, Seed,
-  Custody}` and `OwnRoute::{Publish, Pinned { row_id }}`), `clock`, `admit`, `announced`,
-  `signer`, `verifier`, `prefer`, and the dialer, driver, session and request-door settings.
+  `SealedKv` is the `RoomStateStore` a host passes as `WireConfig::room_state`.
+- **`MeshConfig`** fields: `store`, `layer`, `me`, `own_kid` (the node key's 32-byte
+  thumbprint, the recipient every join request to it must name), `own_key_record`,
+  `link_keys` (`NodeLinkKeys { transit, onion_hop, own_route }`, with
+  `StaticKeySource::{EdgeCustody, Seed, Custody}` and `OwnRoute::{Publish, Pinned { row_id }}`),
+  `prefer`, `dialer`, `driver`, `session`, `request_door`, `admit`, `wire`, `signer`,
+  `verifier`, `clock`, `layer_idle_timeout` (the link layer's idle bound, when it has one),
+  `announced`, `owned` (the host holds an owner binding: an owned node holds mail for others),
+  `mail_opt_out` (an owned node's opt-out from holding mail) and `shaping` (`None`, the default,
+  is off).
+- **`WireConfig`** (the `wire` field; its default turns the optional parts off):
+  `accord_budget`, `direct` (`None`: no direct links), `pairing`, `code_dial_owner_wait_ms`,
+  `code_dials_max`, `hidden` (`None`: off), `pacer`, `room_state` (`None`: no rooms wire),
+  `rooms`, `blob` (`None`: no blob plane), `call` (`None`: no call) and `mail_host` (the host's
+  side of the mailbox).
 - **The clock** is `SystemClock::with_wall_base(wall_ms)`: the host reads the system clock once
   and passes the POSIX milliseconds. Nothing below the host reads the system clock.
   `SystemClock::new()` starts the wall instant at zero and is for tests.
+- **`MeshHandle`** methods: `on_request`, `request`, `register_consumer`, `links`,
+  `set_gate` / `clear_gate`, `admitted`, `store_changed`, `peers`, `knows_peer`,
+  `metrics_snapshot` / `metrics_totals` / `refusal_totals`, `events`, `own_destination`,
+  `shutdown`; rooms: `rooms`, `rooms_events`; hidden groups: `hidden_sync_room`,
+  `hidden_leave_room`, `hidden_resolve`; contact codes: `dial_contact_code` (a `DialError::Waiting`
+  is a named wait, call again), `code_dial_notices`; pairing: `pairing_code`, `confirm_pairing`,
+  `deny_pairing`, `pairing_events`; shaping: `shaped_links`; mail: `send_sealed`,
+  `set_identity_recipients`, `set_room_recipients`, `frame_sender`; blobs: `blobs` (a `Blobs`
+  handle with `publish`, `pull`, `reader`, `own_reader`, `received_by`); calls: `call` (a
+  `CallWire` with `join`, `end_call`, `publish_track`, `push_media`, `subscribe_track` and the
+  rest); and `pacer_stats`, `direct_links`, `accord_budget_bytes`.
+- **A sealed envelope for the members of a room** is one envelope per recipient member's room
+  key, each addressed to that key's 32-byte kid, sent with `SealedScope::RoomBody`. A room key
+  is one long-lived key pair per device per room; an epoch key is the symmetric key a writing
+  device mints per epoch and has no kid. The host supplies its own room-key kids, from the
+  store's key records, to `MeshHandle::set_room_recipients`, and edge announces them only on
+  member links.
+- **Shaping is a fleet decision.** Both ends must set `MeshConfig::shaping`; a peer with it off
+  proceeds unshaped.
 - **`Mesh::start` refuses** with `MeshError::OwnRouteMissing` (no own route under `Publish`),
   `MeshError::OwnRouteWaiting` (the route waits on rows the store lacks; its token and count
   say which), `MeshError::OwnRouteContested` (several rows contest the route),
   `MeshError::OwnHelloSetOverBound` (the statements a stranger needs exceed the hello bounds; it
   is never truncated), `MeshError::PinnedMismatch` (a pinned route differs, named by its token),
-  `MeshError::Key` (the link key cannot be resolved), `MeshError::Store` (the store failed) and
-  `MeshError::EventsTaken`.
+  `MeshError::IdleTimeoutTooShort` (`layer_idle_timeout` does not cover replication's longest
+  quiet interval, so a quiet healthy link would be reaped every cycle), `MeshError::RoomsOpen`
+  (the rooms' sealed key state could not be opened), `MeshError::Key` (the link key cannot be
+  resolved), `MeshError::Store` (the store failed) and `MeshError::EventsTaken`.
 - **Test and harness types.** `MemStore` (`store_port::mem`), `MemNet` and `MemLink`
-  (`mesh::link::mem`), `ManualClock` (`mesh::driver`), `FixedKeys` (`call::keys`) and `MemoryRoomStateStore`
-  (`rooms::store`) are
-  compiled only in tests and under the `mesh-harness` feature. A production host uses none of
-  them.
+  (`mesh::link::mem`), `ManualClock` (`mesh::driver`), `FixedKeys` (`call::keys`) and
+  `MemoryRoomStateStore` (`rooms::store`) are compiled only in tests and under the
+  `mesh-harness` feature. A production host uses none of them.
+- **The persist pin.** The tree is pinned to persist `v62/present` at `38155d63` as a working
+  pin; 47.0.0 is tagged on persist's v62.0 tag.
 - Remove every use of the removed items above; nothing replaces the store-and-forward queue,
   the HTTP transport or the bindings.
 
