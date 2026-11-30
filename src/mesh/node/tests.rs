@@ -1429,12 +1429,12 @@ async fn node_the_blob_plane_is_present_only_when_configured_and_starts_and_stop
     let off = start(&a, vec![]).await;
     assert!(off.blobs().is_none());
     assert!(off.call().is_none());
-    off.shutdown().await;
+    off.shutdown(Duration::from_secs(2)).await;
 
     let b = spec(&net, "blob-b", 0xB2);
     let mut cfg = config(&b, b.layer.clone(), vec![]);
     cfg.wire.blob = Some(crate::mesh::wire::blob::BlobWireConfig::default());
     let on = Mesh::start(cfg).await.unwrap();
     assert!(on.blobs().is_some());
-    on.shutdown().await;
+    on.shutdown(Duration::from_secs(2)).await;
 }
