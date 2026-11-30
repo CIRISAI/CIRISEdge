@@ -187,6 +187,7 @@ impl World {
                 members: members.clone(),
                 signer: Arc::new(composite(name)),
                 clock: clock.clone(),
+                seed: Some(u64::try_from(i).unwrap() + 1),
             });
             let (pacer, handle) = PacerTask::new(Arc::new(NoEgress), wire.pace_sink());
             tokio::spawn(pacer.run());

@@ -20,7 +20,7 @@
 //!   Source times are on this clock, so it is the wall clock.
 //!
 //! **Construction** in `Mesh::start`, after the pacer exists:
-//! 1. `let wire = CallWire::new(CallWireConfig { me, keys, members, signer, clock })`.
+//! 1. `let wire = CallWire::new(CallWireConfig { me, keys, members, signer, clock, seed })`.
 //! 2. `wire.set_pacer(pacer_handle.clone())` with the node's one `PacerHandle`.
 //! 3. In the node's `PaceSink` router: items of lane `Datagram` whose link is a call
 //!    link go to `wire.pace_sink()`; everything else goes where it went before.
@@ -200,6 +200,8 @@ pub struct CallWireConfig {
     pub signer: Arc<dyn BindingSigner + Send + Sync>,
     /// The call's clock: the wall clock.
     pub clock: Arc<dyn CallClock>,
+    /// The seed of the call's own choices. `None`: from the OS. A test names one.
+    pub seed: Option<u64>,
 }
 
 /// What the host gives to start a call.
@@ -655,7 +657,7 @@ impl CallWire {
 
     fn start(&self, spec: JoinSpec) -> Result<(), CallWireError> {
         let cfg = &self.shared.cfg;
-        let seed = rand::rngs::OsRng.next_u64();
+        let seed = cfg.seed.unwrap_or_else(|| rand::rngs::OsRng.next_u64());
         let start = CallStart {
             room: spec.room.clone(),
             call_id: spec.call_id,

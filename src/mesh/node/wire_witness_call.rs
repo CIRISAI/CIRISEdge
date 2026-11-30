@@ -4,6 +4,15 @@
 //! endpoints and link seals, the node's one pacer, and the runtime's own
 //! routing of `Frame::Call` and its two-second retry of a waiting start.
 //!
+//! Time is virtual. Every test runs on paused tokio time (`test-util` is in the
+//! dev-dependencies already), so the runtime's 2 s retry, the call driver's
+//! ticks and the tree controller's timers advance the moment every task is
+//! idle, deterministically. The mesh runtime's own clock and the call's clock
+//! are both read off tokio's clock (`PausedClock`, `TokioClock`): the stock
+//! `driver::SystemClock` reads `std::time::Instant` and would not move.
+//! Waits are on events (a link known, a reach, a frame handed over, a counter
+//! at a value), each bounded in virtual time with the arithmetic beside it.
+//!
 //! This is a child of `node::tests` (see the `mod` line in the report), so it
 //! uses that file's `Spec`, `spec`, `learn`, `config_scaled` and `next_link`
 //! as they are. Each test is named for the property it witnesses.
@@ -25,7 +34,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use async_trait::async_trait;
 use ciris_crypto::composite::CompositeSigningKey;
@@ -35,7 +46,7 @@ use super::{
     ckt_urn, learn, next_link, sha, IdRule, MemStore, NodeRoute, PeerKeys, RowId, SoftStatic, Spec,
     Statement,
 };
-use crate::call::api::{Clock as _, SystemClock as CallSystemClock};
+use crate::call::api::{Clock as _, TokioClock};
 use crate::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
 use crate::call::core::{Roster, RosterMember};
 use crate::call::keys::RoomsKeys;
@@ -173,7 +184,27 @@ struct Person {
     table: Arc<Table>,
 }
 
+/// The mesh runtime's clock, read off tokio's clock so a paused runtime has a
+/// paused (and exactly advancing) mesh clock.
+#[derive(Debug)]
+struct PausedClock {
+    start: Instant,
+}
+
+impl crate::mesh::driver::Clock for PausedClock {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn wall_ms(&self) -> i64 {
+        1_700_000_000_000_i64
+            .saturating_add(i64::try_from(self.start.elapsed().as_millis()).unwrap_or(i64::MAX))
+    }
+}
+
 struct Cast {
+    /// The call's clock, one for the whole cast so source times agree.
+    clock: Arc<TokioClock>,
     people: Vec<Person>,
     meshes: Vec<MeshHandle>,
     _net: crate::mesh::link::mem::MemNet,
@@ -311,22 +342,29 @@ async fn cast(
             .collect();
         mint_grant(&people, m, 1, &to).await;
     }
+    let clock = Arc::new(TokioClock::new(1_700_000_000_000));
     let mut meshes = Vec::new();
     for (i, p) in people.iter().enumerate() {
         let dial = prefer[i].map(|j| people[j].s.dest).into_iter().collect();
         let mut cfg = super::config_scaled(&p.s, p.s.layer.clone(), dial, 1);
+        cfg.clock = Arc::new(PausedClock {
+            start: Instant::now(),
+        });
         if with_call[i] {
             cfg.wire.call = Some(CallWireConfig {
                 me: p.s.me.clone(),
                 keys: Arc::new(RoomsKeys(Arc::clone(&p.rooms))),
                 members: p.table.clone(),
                 signer: Arc::new(composite(p.s.name)),
-                clock: Arc::new(CallSystemClock),
+                clock: clock.clone(),
+                // A fixed seed: the tree controller's choices do not depend on the OS.
+                seed: Some(u64::try_from(i).unwrap() + 1),
             });
         }
         meshes.push(Mesh::start(cfg).await.unwrap());
     }
     Cast {
+        clock,
         people,
         meshes,
         _net: net,
@@ -372,6 +410,8 @@ fn count(m: &MeshHandle, token: &str) -> u64 {
 /// Every node in `pairs` knows the other.
 async fn attributed(c: &Cast, pairs: &[(usize, usize)]) {
     for &(a, b) in pairs {
+        // The dialer redials every 50 to 200 ms (`config_scaled`) and the
+        // handshake is a few in-memory hops: 30 s is at least 150 redials.
         until("attributed", 30, || async {
             c.meshes[a].knows_peer(&c.people[b].s.me) && c.meshes[b].knows_peer(&c.people[a].s.me)
         })
@@ -380,6 +420,8 @@ async fn attributed(c: &Cast, pairs: &[(usize, usize)]) {
 }
 
 async fn reaches(c: &Cast, from: usize, to: usize) {
+    // A link comes into the call at the next driver tick (at most 250 ms) and
+    // the reach read answers at once: 30 s is 120 ticks.
     until("the call reaches", 30, || async {
         c.meshes[from]
             .call()
@@ -414,7 +456,7 @@ fn say(c: &Cast, i: usize, stream: StreamId, text: &str) {
                 codec: CodecClass::Opaque,
                 layer: Layer::BASE,
                 bytes: text.as_bytes().to_vec(),
-                capture_ms: CallSystemClock.now_ms(),
+                capture_ms: c.clock.now_ms(),
             },
         )
         .unwrap();
@@ -473,7 +515,7 @@ async fn stop(c: Cast) {
 /// A's own epoch key and none under B's. When A rolls to epoch 2 and grants it,
 /// B is handed epoch 2; when A rolls to an epoch it never grants, B is handed
 /// nothing new and counts the missing key by name.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn node_two_members_a_call_carries_the_publishers_chunks_under_the_publishers_own_epoch_key()
 {
     let c = cast(
@@ -509,6 +551,8 @@ async fn node_two_members_a_call_carries_the_publishers_chunks_under_the_publish
     reaches(&c, 0, 1).await;
     reaches(&c, 1, 0).await;
     let sa = publish(&c, 0).await;
+    // 40 s of virtual time is 1,000 frames at 40 ms; the first needs the
+    // binding (one control tick, 250 ms) and a subscription (another).
     let got = talk_until(&c, 0, sa, 1, 6, 40, |f| f.stream == sa).await;
     assert!(got.len() >= 6, "B was handed A's frames");
     for f in &got {
@@ -552,6 +596,8 @@ async fn node_two_members_a_call_carries_the_publishers_chunks_under_the_publish
         .use_call_key(call_key(a, 3))
         .unwrap();
     let before = count(&c.meshes[1], "call_key_not_held");
+    // A negative: 6 s of virtual time (150 frames) in which nothing may
+    // arrive, far past the 250 ms a granted epoch took above.
     let got = talk_until(&c, 0, sa, 1, 1, 6, |f| f.epoch == 3).await;
     assert!(got.is_empty(), "no frame at an epoch B holds no key for");
     assert!(count(&c.meshes[1], "call_key_not_held") > before);
@@ -563,7 +609,7 @@ async fn node_two_members_a_call_carries_the_publishers_chunks_under_the_publish
 /// roster is refused where it starts (the store says not a member, by name),
 /// and what it sends on its link to a member is counted and never handed to
 /// the host.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name() {
     let c = cast(
         &["alice", "bob", "xavier"],
@@ -629,7 +675,7 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
 /// with no `room_member` read the start is a named wait, not a refusal; the
 /// runtime asks again on its own timer, and when the store can answer the call
 /// starts.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn node_on_the_real_adapters_answer_a_call_start_is_the_named_wait() {
     let c = cast(
         &["alice", "bob"],
@@ -657,6 +703,8 @@ async fn node_on_the_real_adapters_answer_a_call_start_is_the_named_wait() {
         })
     );
     // Two of the runtime's retries pass: still a wait, never a refusal.
+    // Two retries of the runtime's 2 s timer, and a second more: a start that
+    // waits must still be waiting, which no event can show.
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(a.start_pending());
     assert_eq!(a.count(call_token::START_WAITING), 1);
@@ -665,6 +713,7 @@ async fn node_on_the_real_adapters_answer_a_call_start_is_the_named_wait() {
     assert_eq!(a.call_reach().await.unwrap_err(), CallWireError::NoCall);
     // The store can answer: the runtime's own retry starts the call.
     c.people[0].table.no_read.store(false, Ordering::SeqCst);
+    // The runtime asks every 2 s: the next ask is at most 2 s away; 30 s is 15.
     until("the waiting start starts", 30, || async {
         !a.start_pending()
     })
@@ -679,7 +728,7 @@ async fn node_on_the_real_adapters_answer_a_call_start_is_the_named_wait() {
 /// other, B can reach both and was never granted A's key. C is handed A's
 /// frames through B, B is handed none (it holds no key to open them), and C
 /// has no link to A.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn node_three_members_the_far_member_hears_through_the_relay_that_holds_no_key() {
     let c = cast(
         &["alice", "bob", "carol"],
@@ -705,6 +754,9 @@ async fn node_three_members_the_far_member_hears_through_the_relay_that_holds_no
     reaches(&c, 0, 1).await;
     reaches(&c, 2, 1).await;
     let sa = publish(&c, 0).await;
+    // Carol has one reachable member (bob), so the controller has one choice.
+    // Its timers: a publisher ask every 2 s, three asks, a 3 s request timeout
+    // and a 1 s offer cadence give about 10 s; 90 s of virtual time is 9x that.
     let got = talk_until(&c, 0, sa, 2, 5, 90, |f| f.stream == sa).await;
     assert!(got.len() >= 5, "C was handed A's frames through B");
     assert!(got
