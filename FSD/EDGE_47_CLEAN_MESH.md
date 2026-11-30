@@ -266,6 +266,14 @@ the bundle and for a route row that states no scope.
   given. A bundle is an object, admitted whole, and only under an anchor the node already has,
   never one taken from a peer's frame.
 
+- **A sealed envelope for a room's members is one envelope per recipient room key** (CC 3.1.3.2,
+  2.6.1.11), each addressed to that room key's 32-byte kid and sealed to its X-Wing public key;
+  never one envelope addressed to the sender's own kid, which would be a common identifier for the
+  room. A node announces, to member links only, the kids of its own room keys, one per private
+  room it is in. A room key is one long-lived key pair per device per room and has a kid; an
+  epoch key is the symmetric key a writing device mints per epoch, has no kid, and is never an
+  address.
+
 Where the store's `may_receive` does not answer yes, its answer is a wait, and edge sends
 nothing on a guess. At persist `cefb94ef` it answers yes for nothing a real producer writes.
 
