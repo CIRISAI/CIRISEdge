@@ -462,3 +462,211 @@ async fn store_port_live_the_route_change_feed_pages_and_resumes() {
     assert!(peers.is_empty());
     assert_eq!(again, cur);
 }
+
+// ---- a node's own key record and route, produced by the engine ---------
+
+use ciris_persist::federation::edition2::names::RowId as EngineRow;
+use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms, BindTransport};
+
+/// An open engine with a COMPOSITE signer (Ed25519 and ML-DSA-65 from seed
+/// files), which the engine's own producers need.
+async fn open_composite(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let seed = dir.path().join("seed.bin");
+    let pqc = dir.path().join("pqc.bin");
+    std::fs::write(&seed, [seed_byte; 32]).unwrap();
+    std::fs::write(&pqc, [seed_byte.wrapping_add(100); 32]).unwrap();
+    let signer = Arc::new(
+        LocalSigner::from_config(&LocalSignerConfig {
+            key_id: format!("live-composite-{seed_byte}"),
+            key_path: seed,
+            pqc_key_id: Some(format!("live-pqc-{seed_byte}")),
+            pqc_key_path: Some(pqc),
+        })
+        .expect("composite signer"),
+    );
+    let dsn = format!("sqlite:///{}", dir.path().join("store.db").display());
+    let engine = Engine::with_signer(signer.clone(), &dsn)
+        .await
+        .expect("engine opens");
+    (
+        Live {
+            store: PersistStore::new(Arc::new(engine)),
+            dir,
+        },
+        signer,
+    )
+}
+
+/// A node with its own key record and route row, both produced by the
+/// engine's own producers (edge builds no row).
+struct OwnRoute {
+    live: Live,
+    key: String,
+    record: Vec<u8>,
+    route: Vec<u8>,
+    asserted_ms: u64,
+}
+
+async fn node_with_own_route(seed_byte: u8) -> OwnRoute {
+    let (live, signer) = open_composite(seed_byte).await;
+    let key = live
+        .store
+        .engine
+        .register_self_federation_key("node", None, None)
+        .await
+        .expect("the engine's own key record");
+    let dir = live.store.engine.federation_directory();
+    let record = dir
+        .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, &key)
+        .await
+        .expect("read the key record")
+        .into_iter()
+        .next()
+        .expect("the key record is held");
+    let head = EngineRow::of_statement(&record).expect("the record is a row");
+    let asserted_ms = now_ms();
+    let xw = |m: u32, a: u32| -> Vec<u8> {
+        (0..1216u32)
+            .map(|i| u8::try_from((i * m + a) % 251).unwrap())
+            .collect()
+    };
+    let terms = BindTerms {
+        author: key.clone(),
+        identity_key_id: key.clone(),
+        occurrence_key_id: key.clone(),
+        device_class: "server".into(),
+        asserted_at_ms: asserted_ms,
+        transport: Some(BindTransport {
+            reticulum_x25519_pubkey: vec![0x31; 32],
+            reticulum_ed25519_pubkey: vec![0x32; 32],
+            app_name: "ciris.federation".into(),
+            aspects: vec!["serve".into()],
+            transit_xwing_pubkey: Some(xw(7, 1)),
+            onion_hop_xwing_pubkey: Some(xw(11, 3)),
+        }),
+        head: Some(head),
+        dial_hints: vec![ciris_verify_core::edition2::fedcode::Hint::Tcp {
+            host: "203.0.113.7".into(),
+            port: 4242,
+        }],
+        ..Default::default()
+    };
+    let out = publish_bind(dir.as_ref(), Some(&signer), Some(&signer), &terms)
+        .await
+        .unwrap_or_else(|e| panic!("publish_bind: {} / {e}", e.kind()));
+    assert!(out.landed, "the engine's own route landed");
+    OwnRoute {
+        live,
+        key,
+        record,
+        route: out.own_voice.expect("the self pair's one statement"),
+        asserted_ms,
+    }
+}
+
+/// `Mesh::start`'s first read: a node's own route, through the adapter, is
+/// in force at an instant inside its life.
+#[tokio::test]
+async fn store_port_live_a_node_with_its_own_route_reads_in_force() {
+    let n = node_with_own_route(0x90).await;
+    let me = PeerRef::new(&n.key);
+    let ans = n
+        .live
+        .store
+        .node_route(&me, i64::try_from(n.asserted_ms).unwrap() + 1_000)
+        .await
+        .unwrap();
+    let RouteAnswer::Usable { route, pinned } = ans else {
+        panic!("own route not usable: {ans:?}");
+    };
+    assert!(!pinned);
+    assert_eq!(route.reticulum_x25519_pubkey, [0x31; 32]);
+    assert_eq!(
+        route
+            .statements
+            .iter()
+            .map(|s| &*s.bytes)
+            .collect::<Vec<_>>(),
+        vec![&n.route[..]]
+    );
+}
+
+/// Two engines, the adapter's `put` only. B holds genesis alone. The key
+/// record then the route row: both kept, and B reads A's route in force.
+#[tokio::test]
+async fn store_port_live_a_route_carries_to_a_second_engine_record_first() {
+    let a = node_with_own_route(0x91).await;
+    let (b, _) = open_composite(0x92).await;
+    let o1 = b.store.put(Arc::from(&a.record[..]), None).await;
+    println!("store_port_live CARRY record-first: record -> {o1:?}");
+    let o2 = b.store.put(Arc::from(&a.route[..]), None).await;
+    println!("store_port_live CARRY record-first: route -> {o2:?}");
+    assert!(matches!(o1, Ok(PutOutcome::Admitted)), "{o1:?}");
+    assert!(matches!(o2, Ok(PutOutcome::Admitted)), "{o2:?}");
+    let ans = b
+        .store
+        .node_route(
+            &PeerRef::new(&a.key),
+            i64::try_from(a.asserted_ms).unwrap() + 1_000,
+        )
+        .await
+        .unwrap();
+    println!(
+        "store_port_live CARRY record-first: B reads A's route -> InForce? {}",
+        matches!(ans, RouteAnswer::Usable { .. })
+    );
+    assert!(
+        matches!(ans, RouteAnswer::Usable { pinned: false, .. }),
+        "{ans:?}"
+    );
+}
+
+/// Reverse order: the route row first is a wait (never a refusal that would
+/// stop a retry), is not kept, and is admitted when offered again after the
+/// record lands.
+#[tokio::test]
+async fn store_port_live_a_route_before_its_record_waits_then_is_admitted() {
+    let a = node_with_own_route(0x93).await;
+    let (b, _) = open_composite(0x94).await;
+    let first = b.store.put(Arc::from(&a.route[..]), None).await;
+    println!("store_port_live CARRY route-first: route -> {first:?}");
+    let route_row = EngineRow::of_statement(&a.route)
+        .map(|r| RowId(r.0))
+        .unwrap();
+    println!(
+        "store_port_live CARRY route-first: held after the wait? {} / held_reason {:?}",
+        b.store
+            .has(&b.store.id_of(&a.route).await.unwrap().unwrap().0)
+            .await
+            .unwrap(),
+        b.store.held_reason(&route_row).await.unwrap()
+    );
+    match &first {
+        Ok(PutOutcome::Refused {
+            retryable: false,
+            name,
+        }) => {
+            panic!("REFUSED (terminal) route-first: {name}")
+        }
+        other => assert!(matches!(other, Ok(PutOutcome::Waiting { .. })), "{other:?}"),
+    }
+    let rec = b.store.put(Arc::from(&a.record[..]), None).await;
+    println!("store_port_live CARRY route-first: record -> {rec:?}");
+    assert!(matches!(rec, Ok(PutOutcome::Admitted)), "{rec:?}");
+    let again = b.store.put(Arc::from(&a.route[..]), None).await;
+    println!("store_port_live CARRY route-first: route again -> {again:?}");
+    assert!(
+        matches!(again, Ok(PutOutcome::Admitted | PutOutcome::AlreadyHeld)),
+        "{again:?}"
+    );
+    let ans = b
+        .store
+        .node_route(
+            &PeerRef::new(&a.key),
+            i64::try_from(a.asserted_ms).unwrap() + 1_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ans, RouteAnswer::Usable { .. }), "{ans:?}");
+}
