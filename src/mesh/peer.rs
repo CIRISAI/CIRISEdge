@@ -139,7 +139,9 @@ use super::handshake::{
 use super::link::{LinkEvent, LinkHandle, LinkLayer};
 use super::metrics::{Recorder, Scope};
 use super::seal::{Lane, LinkSeal, SealError};
-use crate::store_port::{PeerRef, PortError, PutOutcome, RowId, StorePort};
+use crate::store_port::{
+    NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
+};
 
 /// Magic of the link-open frame.
 pub const LINK_OPEN_MAGIC: [u8; 4] = *b"CLNK";
@@ -1408,17 +1410,37 @@ enum Owned {
     Closed,
 }
 
+/// The wall-clock instant, in POSIX milliseconds, that a route read decides
+/// at. Read here, at the I/O shell, and passed down: the store never reads a
+/// clock, and the session core has none.
+pub fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 /// Answer one store query. The statements of an `Apply` go in order; each
 /// outcome becomes one counter token and none is interpreted.
 pub async fn answer_query(
     store: &dyn StorePort,
     q: StoreQuery,
+    at_ms: i64,
 ) -> (StoreAnswer, Vec<&'static str>) {
     let mut extra = Vec::new();
     let answer = match q {
-        StoreQuery::Resolve { destination } => match store.node_at(&destination).await {
-            Ok(Some(node)) => StoreAnswer::Resolved(route_of(store, &node, &mut extra).await),
-            Ok(None) => StoreAnswer::Resolved(None),
+        StoreQuery::Resolve { destination } => match store.node_at(&destination, at_ms).await {
+            Ok(NodeAtAnswer::One(node)) => {
+                StoreAnswer::Resolved(route_of(store, &node, at_ms, &mut extra).await)
+            }
+            Ok(NodeAtAnswer::None) => StoreAnswer::Resolved(None),
+            Ok(NodeAtAnswer::Ambiguous(_)) => {
+                extra.push("mesh_peer_destination_ambiguous");
+                StoreAnswer::Resolved(None)
+            }
+            Ok(NodeAtAnswer::Waiting(_)) => {
+                extra.push("mesh_peer_route_waiting");
+                StoreAnswer::Resolved(None)
+            }
             Err(_) => {
                 extra.push("mesh_peer_store_unavailable");
                 StoreAnswer::Resolved(None)
@@ -1449,7 +1471,7 @@ pub async fn answer_query(
             }
         }
         StoreQuery::Route { node } => {
-            StoreAnswer::Resolved(route_of(store, &node, &mut extra).await)
+            StoreAnswer::Resolved(route_of(store, &node, at_ms, &mut extra).await)
         }
         StoreQuery::Apply { from, rows } => {
             let mut tokens = Vec::with_capacity(rows.len());
@@ -1474,15 +1496,24 @@ pub async fn answer_query(
 async fn route_of(
     store: &dyn StorePort,
     node: &PeerRef,
+    at_ms: i64,
     extra: &mut Vec<&'static str>,
 ) -> Option<ResolvedRoute> {
-    match store.node_route(node).await {
-        Ok(Some(r)) => Some(ResolvedRoute {
+    match store.node_route(node, at_ms).await {
+        Ok(RouteAnswer::Usable { route: r, .. }) => Some(ResolvedRoute {
             peer: node.clone(),
             destination_hash: r.destination_hash,
             transit: r.transit_xwing_pubkey,
         }),
-        Ok(None) => None,
+        Ok(RouteAnswer::NoRoute) => None,
+        Ok(RouteAnswer::Contested(_)) => {
+            extra.push("mesh_peer_route_contested");
+            None
+        }
+        Ok(RouteAnswer::Waiting(_)) => {
+            extra.push("mesh_peer_route_waiting");
+            None
+        }
         Err(_) => {
             extra.push("mesh_peer_store_unavailable");
             None
@@ -1798,7 +1829,7 @@ impl LinkTask {
     }
 
     async fn ask(&self, q: StoreQuery) -> StoreAnswer {
-        let (answer, extra) = answer_query(self.store.as_ref(), q).await;
+        let (answer, extra) = answer_query(self.store.as_ref(), q, wall_now_ms()).await;
         for t in extra {
             self.bump(t);
         }

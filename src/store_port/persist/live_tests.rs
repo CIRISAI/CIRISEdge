@@ -8,6 +8,7 @@ use std::sync::Arc;
 use ciris_persist::signing::{LocalSigner, LocalSignerConfig};
 
 use super::*;
+use crate::store_port::{NodeAtAnswer, RouteAnswer};
 
 /// An open engine and the directory that holds its file.
 struct Live {
@@ -199,18 +200,6 @@ async fn store_port_live_the_unbuilt_verbs_are_unavailable() {
         Err(PortError::Unavailable(_))
     ));
     assert!(matches!(
-        live.store.node_route(&peer).await,
-        Err(PortError::Unavailable(_))
-    ));
-    assert!(matches!(
-        live.store.routes_changed_since(None, 10).await,
-        Err(PortError::Unavailable(_))
-    ));
-    assert!(matches!(
-        live.store.node_at_impl(&[0; 16]).await,
-        Err(PortError::Unavailable(_))
-    ));
-    assert!(matches!(
         live.store.may_show_address(&peer).await,
         Err(PortError::Unavailable(_))
     ));
@@ -257,4 +246,219 @@ async fn store_port_live_the_sealed_store_survives_a_reopen() {
     kv.delete(b"room:1").await.unwrap();
     kv.delete(b"room:1").await.unwrap();
     assert_eq!(kv.get(b"room:1").await.unwrap(), None);
+}
+
+/// With no route rows held: a node has no route, no node is at a
+/// destination, and the change feed is empty and keeps its cursor.
+#[tokio::test]
+async fn store_port_live_an_empty_route_book_answers_none() {
+    let live = open(0x79).await;
+    let node = PeerRef::new("urn:ietf:params:oauth:ckt:sha-256:nobody");
+    assert_eq!(
+        live.store.node_route(&node, 1_000).await.unwrap(),
+        RouteAnswer::NoRoute
+    );
+    assert_eq!(
+        live.store.node_at(&[7; 16], 1_000).await.unwrap(),
+        NodeAtAnswer::None
+    );
+    // The baked genesis may carry route changes of its own; what must hold is
+    // that the feed ends and its cursor then yields nothing more.
+    let (_, next) = live.store.routes_changed_since(None, 1000).await.unwrap();
+    let (peers, again) = live.store.routes_changed_since(next, 1000).await.unwrap();
+    assert!(peers.is_empty());
+    assert_eq!(again, next);
+}
+
+/// The engine's own `feed_item` names and classes every row statement of the
+/// fresh feed; the class is 0, 1 or 2 and is printed with its row id.
+#[tokio::test]
+async fn store_port_live_feed_items_carry_the_engines_class() {
+    let live = open(0x7a).await;
+    let feed = whole_feed(&live.store, 1000).await;
+    let mut tally = BTreeMap::new();
+    for item in &feed {
+        assert!(item.class <= 2);
+        *tally.entry(item.class).or_insert(0usize) += 1;
+    }
+    println!("store_port_live CLASS TALLY {tally:?}");
+}
+
+// ---- real route rows, through the adapter -------------------------------
+
+use ciris_persist::federation::edition2::fixture_occurrence::{put_bind, BindOptions};
+use ciris_persist::federation::edition2::fixture_switch::{key_record, kid};
+use ciris_verify_core::cde::{self, Value};
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn map(mut m: Vec<(&str, Value)>) -> Value {
+    m.sort_by_key(|(k, _)| cde::encode(&Value::Text((*k).to_owned())));
+    Value::Map(
+        m.into_iter()
+            .map(|(k, v)| (Value::Text(k.to_owned()), v))
+            .collect(),
+    )
+}
+
+/// The destination hash a route stating these keys derives.
+fn destination_of(x: &[u8; 32], ed: &[u8; 32]) -> [u8; 16] {
+    ciris_verify_core::transport_binding::compute_destination_hash(
+        "ciris",
+        &["edge".to_string()],
+        x,
+        ed,
+    )
+    .expect("destination derives")
+}
+
+/// A node's key record and a route bind (self pair) stating the keys
+/// `net` (so two nodes with one `net` share a destination). Returns the node
+/// key and its bind's asserted instant.
+async fn publish_route(
+    live: &Live,
+    seed: &str,
+    net: u8,
+    valid_until_ms: Option<u64>,
+) -> (String, u64) {
+    let rec = live
+        .store
+        .put(Arc::from(key_record(seed, &["user"])), None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(rec, PutOutcome::Admitted | PutOutcome::AlreadyHeld),
+        "{rec:?}"
+    );
+    let (x, ed) = ([net; 32], [net.wrapping_add(1); 32]);
+    let asserted = now_ms();
+    let opts = BindOptions {
+        asserted_at_ms: asserted,
+        valid_until_ms,
+        extra: vec![
+            (
+                "transport_destination",
+                map(vec![
+                    ("reticulum_x25519_pubkey", Value::Bytes(x.to_vec())),
+                    ("reticulum_ed25519_pubkey", Value::Bytes(ed.to_vec())),
+                    ("app_name", Value::Text("ciris".into())),
+                    ("aspects", Value::Array(vec![Value::Text("edge".into())])),
+                    (
+                        "destination_hash",
+                        Value::Bytes(destination_of(&x, &ed).to_vec()),
+                    ),
+                ]),
+            ),
+            (
+                "transit_xwing_pubkey",
+                Value::Bytes(vec![net.wrapping_add(100); 1216]),
+            ),
+        ],
+        head: None,
+        further_heads: vec![],
+    };
+    let dir = live.store.engine.federation_directory();
+    put_bind(dir.as_ref(), seed, seed, seed, "server", &opts)
+        .await
+        .unwrap_or_else(|e| panic!("the route bind of {seed} is refused: {} / {e}", e.kind()));
+    (kid(seed), asserted)
+}
+
+/// A published route row reads InForce at an instant inside its life, with
+/// the keys and the transit key it states and its statements' bytes.
+#[tokio::test]
+async fn store_port_live_a_published_route_is_in_force_inside_its_life() {
+    let live = open(0x80).await;
+    let (node, at) = publish_route(&live, "route-a", 11, None).await;
+    let ans = live
+        .store
+        .node_route(&PeerRef::new(&node), i64::try_from(at).unwrap() + 1_000)
+        .await
+        .unwrap();
+    let RouteAnswer::Usable { route, pinned } = ans else {
+        panic!("not usable: {ans:?}");
+    };
+    assert!(!pinned);
+    assert_eq!(route.destination_hash, destination_of(&[11; 32], &[12; 32]));
+    assert_eq!(route.reticulum_x25519_pubkey, [11; 32]);
+    assert_eq!(&route.transit_xwing_pubkey[..4], &[111; 4]);
+    assert!(!route.statements.is_empty());
+    for st in &route.statements {
+        assert_eq!(
+            live.store.id_of(&st.bytes).await.unwrap().unwrap().0,
+            st.statement_id
+        );
+    }
+}
+
+/// A route read after the row's `valid_until` is not usable.
+#[tokio::test]
+async fn store_port_live_an_expired_route_has_no_route() {
+    let live = open(0x81).await;
+    let (node, at) = publish_route(&live, "route-b", 21, Some(now_ms() + 5_000)).await;
+    let n = PeerRef::new(&node);
+    let inside = i64::try_from(at).unwrap() + 1_000;
+    assert!(matches!(
+        live.store.node_route(&n, inside).await.unwrap(),
+        RouteAnswer::Usable { .. }
+    ));
+    let after = i64::try_from(at).unwrap() + 3_600_000;
+    let late = live.store.node_route(&n, after).await.unwrap();
+    println!("store_port_live EXPIRED {late:?}");
+    assert!(!matches!(late, RouteAnswer::Usable { .. }));
+
+    // A revoked node key has no route: NOT tested. The engine's own
+    // fixture `key_revocation` is refused at this rev (`malformed:dimension`),
+    // so no revocation row can be built from a dependant.
+}
+
+/// Two nodes stating one destination both come back, unpicked.
+#[tokio::test]
+async fn store_port_live_two_nodes_at_one_destination_are_both_returned() {
+    let live = open(0x82).await;
+    let (a, at) = publish_route(&live, "route-d", 41, None).await;
+    let (b, _) = publish_route(&live, "route-e", 41, None).await;
+    let dest = destination_of(&[41; 32], &[42; 32]);
+    let got = live
+        .store
+        .node_at(&dest, i64::try_from(at).unwrap() + 1_000)
+        .await
+        .unwrap();
+    let mut want = vec![PeerRef::new(&a), PeerRef::new(&b)];
+    want.sort();
+    assert_eq!(got, NodeAtAnswer::Ambiguous(want));
+    assert_eq!(live.store.counters().store_port_destination_ambiguous, 1);
+}
+
+/// The route change feed pages without a gap or a lost node, and its cursor
+/// resumes to an empty page.
+#[tokio::test]
+async fn store_port_live_the_route_change_feed_pages_and_resumes() {
+    let live = open(0x83).await;
+    let (a, _) = publish_route(&live, "route-f", 51, None).await;
+    let (b, _) = publish_route(&live, "route-g", 61, None).await;
+    let mut seen: Vec<PeerRef> = Vec::new();
+    let mut cur = None;
+    for _ in 0..200 {
+        let (peers, next) = live.store.routes_changed_since(cur, 1).await.unwrap();
+        if next == cur {
+            break;
+        }
+        seen.extend(peers);
+        cur = next;
+    }
+    for n in [&a, &b] {
+        assert!(seen.contains(&PeerRef::new(n)), "{n} was lost");
+    }
+    let (peers, again) = live.store.routes_changed_since(cur, 1000).await.unwrap();
+    assert!(peers.is_empty());
+    assert_eq!(again, cur);
 }

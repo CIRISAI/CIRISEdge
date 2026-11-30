@@ -565,7 +565,7 @@ mod tests {
     use crate::mesh::replicate::TOKEN_ROW_REFUSED;
     use crate::store_port::mem::{IdRule, MemStore};
     use crate::store_port::{
-        Audience, Cursor, MayReceive, NodeRoute, Page, RowId, Statement, StatementId, StorePort,
+        Audience, Cursor, MayReceive, Page, RowId, Statement, StatementId, StorePort,
     };
     use async_trait::async_trait;
     use std::collections::BTreeSet;
@@ -870,11 +870,19 @@ mod tests {
         async fn id_of(&self, bytes: &[u8]) -> Result<Option<(StatementId, RowId)>, PortError> {
             self.inner.id_of(bytes).await
         }
-        async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
-            self.inner.node_route(node).await
+        async fn node_route(
+            &self,
+            node: &PeerRef,
+            at_ms: i64,
+        ) -> Result<crate::store_port::RouteAnswer, PortError> {
+            self.inner.node_route(node, at_ms).await
         }
-        async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
-            self.inner.node_at(destination).await
+        async fn node_at(
+            &self,
+            destination: &[u8; 16],
+            at_ms: i64,
+        ) -> Result<crate::store_port::NodeAtAnswer, PortError> {
+            self.inner.node_at(destination, at_ms).await
         }
         async fn blob_plan(&self, row: &RowId) -> Result<crate::store_port::PlanStep, PortError> {
             self.inner.blob_plan(row).await

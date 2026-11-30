@@ -453,6 +453,49 @@ pub struct NodeRoute {
     pub statements: Vec<Statement>,
 }
 
+/// Why a route answer waits. A fixed token and a count: no row ids, names or
+/// addresses, so it is safe for telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RouteWait {
+    /// A fixed token: `undecided` (the store cannot conclude with what it
+    /// holds) or `waiting_on_rows` (it lacks rows).
+    pub token: &'static str,
+    /// How many rows or nodes it waits on (0 when not named).
+    pub count: usize,
+}
+
+/// The store's answer to "what is this node's route at this instant".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteAnswer {
+    /// A route to use. `pinned` says a seat pins it.
+    Usable {
+        /// The route.
+        route: NodeRoute,
+        /// Whether it is the seat's pinned binding.
+        pinned: bool,
+    },
+    /// No route is in force.
+    NoRoute,
+    /// Several bindings contest it (the count); none is usable and none was
+    /// chosen.
+    Contested(usize),
+    /// The store cannot say yet. Ask again later; this is not `NoRoute`.
+    Waiting(RouteWait),
+}
+
+/// The store's answer to "which node is at this destination".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeAtAnswer {
+    /// No node is in force there.
+    None,
+    /// Exactly one.
+    One(PeerRef),
+    /// More than one node states the destination; none was picked.
+    Ambiguous(Vec<PeerRef>),
+    /// The store cannot say yet; not `None`.
+    Waiting(RouteWait),
+}
+
 /// A hello's statements, each with its row id.
 pub type HelloSet = Vec<(RowId, Arc<[u8]>)>;
 
@@ -695,8 +738,10 @@ pub trait StorePort: Send + Sync + 'static {
     /// `None`: not a well-formed statement.
     async fn id_of(&self, bytes: &[u8]) -> Result<Option<(StatementId, RowId)>, PortError>;
 
-    /// The route the store holds for a node, if any.
-    async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError>;
+    /// The route in force for a node at the caller's instant `at_ms` (POSIX
+    /// milliseconds, stated by the caller; the store never reads a clock).
+    /// A wait is [`RouteAnswer::Waiting`], never `NoRoute`.
+    async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError>;
 
     /// The statements a stranger must be handed first on a new link, in
     /// order: the bundle and holder records the receiver needs to verify,
@@ -707,8 +752,11 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable("accord_set not provided".to_owned()))
     }
 
-    /// The node whose live route row carries this destination hash, if any.
-    async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError>;
+    /// The node(s) in force at this destination hash at the caller's instant
+    /// `at_ms` (POSIX milliseconds). More than one is
+    /// [`NodeAtAnswer::Ambiguous`] and none is picked; a wait is
+    /// [`NodeAtAnswer::Waiting`], never `None`.
+    async fn node_at(&self, destination: &[u8; 16], at_ms: i64) -> Result<NodeAtAnswer, PortError>;
 
     /// Nodes whose route changed after `cursor` (`None`: from the start), at
     /// most `limit` changes, and the cursor to pass next (the input cursor

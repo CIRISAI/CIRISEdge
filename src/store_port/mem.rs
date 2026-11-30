@@ -20,9 +20,9 @@ mod blob;
 use super::HelloSet;
 use super::{
     AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter, ChunkEntry, ContactCode,
-    Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeRoute, OwnerOutcome,
-    Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RowId,
-    Statement, StatementId, StorePort, WaitKind, WriteOutcome,
+    Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute,
+    OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer,
+    RefusalName, RouteAnswer, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -733,8 +733,18 @@ impl StorePort for MemStore {
         Ok(derive(self.rule, bytes))
     }
 
-    async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
-        Ok(self.lock().routes.get(node).cloned())
+    async fn node_route(&self, node: &PeerRef, _at_ms: i64) -> Result<RouteAnswer, PortError> {
+        // The in-memory store holds one route per node and gives it no
+        // lifetime, so the instant does not matter here.
+        Ok(self
+            .lock()
+            .routes
+            .get(node)
+            .cloned()
+            .map_or(RouteAnswer::NoRoute, |route| RouteAnswer::Usable {
+                route,
+                pinned: false,
+            }))
     }
 
     async fn accord_set(&self) -> Result<Vec<Statement>, PortError> {
@@ -800,19 +810,24 @@ impl StorePort for MemStore {
         out.ok_or_else(|| PortError::Unavailable("no owner answer programmed".into()))
     }
 
-    async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
+    async fn node_at(
+        &self,
+        destination: &[u8; 16],
+        _at_ms: i64,
+    ) -> Result<NodeAtAnswer, PortError> {
         let g = self.lock();
-        let mut hit: Option<&PeerRef> = None;
-        for (node, route) in &g.routes {
-            if &route.destination_hash == destination {
-                // Two nodes on one hash is ambiguous: name neither.
-                if hit.is_some() {
-                    return Ok(None);
-                }
-                hit = Some(node);
-            }
-        }
-        Ok(hit.cloned())
+        let mut hits: Vec<PeerRef> = g
+            .routes
+            .iter()
+            .filter(|(_, r)| &r.destination_hash == destination)
+            .map(|(n, _)| n.clone())
+            .collect();
+        hits.sort();
+        Ok(match hits.len() {
+            0 => NodeAtAnswer::None,
+            1 => NodeAtAnswer::One(hits.remove(0)),
+            _ => NodeAtAnswer::Ambiguous(hits),
+        })
     }
 
     async fn routes_changed_since(
@@ -1160,10 +1175,16 @@ mod store_port_tests {
             statements: Vec::new(),
         };
         let (n1, n2) = (peer("n1"), peer("n2"));
-        assert!(s.node_route(&n1).await.unwrap().is_none());
+        assert_eq!(s.node_route(&n1, 0).await.unwrap(), RouteAnswer::NoRoute);
         s.set_node_route(n1.clone(), route(1));
         s.set_node_route(n2.clone(), route(2));
-        assert_eq!(s.node_route(&n1).await.unwrap(), Some(route(1)));
+        assert_eq!(
+            s.node_route(&n1, 0).await.unwrap(),
+            RouteAnswer::Usable {
+                route: route(1),
+                pinned: false
+            }
+        );
         let (peers, cur) = s.routes_changed_since(None, 1).await.unwrap();
         assert_eq!(peers, vec![n1.clone()]);
         let (peers, cur) = s.routes_changed_since(cur, 10).await.unwrap();

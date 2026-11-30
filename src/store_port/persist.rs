@@ -16,7 +16,7 @@
 //! | `since` | `FederationDirectory::edition2_statements_since` |
 //! | `held_reason` | `Engine::edition2_held_reason` |
 //! | `id_of` | `receipts::statement_id_of` and `RowId::of_statement` (pure) |
-//! | `may_receive`, `may_show_address`, `audience`, `node_route`, `routes_changed_since`, `node_at_impl`, and every blob verb (`blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`, `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`, `write_part`, `finish_blob`, `abort_blob`, `received_by`) | not built at this pin: `Unavailable` |
+//! | `may_receive`, `may_show_address`, `audience`, and every blob verb (`blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`, `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`, `write_part`, `finish_blob`, `abort_blob`, `received_by`) | not built at this pin: `Unavailable` |
 //!
 //! Row ids the engine does not hand back beside a statement are computed by
 //! the engine's own pure function `RowId::of_statement` from the statement's
@@ -34,6 +34,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ciris_persist::ask::reads::{
+    feed_item, node_routes_changed_since, NodesAt, ReadError, RouteAnswer as EngineRoute,
+};
+use ciris_persist::ask::route::{NodeRoute as EngineNodeRoute, RouteChange};
+use ciris_persist::ask::route_read::{nodes_at, route_of_node, RouteReadError};
 use ciris_persist::encrypted_kv::{EncryptedKVStore, KVError, XChaChaKvStore};
 use ciris_persist::engine::Engine;
 use ciris_persist::federation::edition2::ingest::{ReplicatedStatementOutcome, StatementOutcome};
@@ -44,9 +49,9 @@ use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 
 use super::{
     AdoptItem, AdoptOutcome, Audience, BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders,
-    MayReceive, MayServe, MayShow, NodeRoute, Page, PeerRef, PlanStep, PortError, Published,
-    PutOutcome, ReadAnswer, RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
-    WriteOutcome,
+    MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, Page, PeerRef, PlanStep, PortError,
+    Published, PutOutcome, ReadAnswer, RefusalName, RouteAnswer, RouteWait, RowId, Statement,
+    StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// The most statements the engine serves in one page, less one, so a page
@@ -165,61 +170,6 @@ impl SealedKv {
     }
 }
 
-/// What the engine's `node_route` read will answer, one to one with the rule
-/// engine (not built at the pinned rev; a stand-in for hand-built values).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RouteReading {
-    /// The route in force.
-    InForce(NodeRoute),
-    /// The route a seat pins.
-    Pinned(NodeRoute),
-    /// Several rows contest the route; the engine does not pick.
-    Contested(Vec<RowId>),
-    /// No route held.
-    None,
-    /// The rule engine cannot decide until this row is held.
-    Undecided(RowId),
-}
-
-/// The port's answer to "what is this node's route". `Waiting` is a wait,
-/// never "none".
-///
-/// Integration: `StorePort::node_route` returns
-/// `Result<RouteAnswer, PortError>` instead of `Result<Option<NodeRoute>, _>`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RouteAnswer {
-    /// A route to use; `pinned` says a seat pins it, so it can be checked.
-    Usable {
-        /// The route.
-        route: NodeRoute,
-        /// Whether it is the pinned one.
-        pinned: bool,
-    },
-    /// No route is held.
-    NoRoute,
-    /// Several rows contest it; none was chosen.
-    Contested,
-    /// Waiting on a row to be held.
-    Waiting(WaitKind),
-}
-
-/// The nodes in force at a destination hash, as the engine will list them.
-pub type NodeAtReading = Vec<PeerRef>;
-
-/// The port's answer to "which node is at this destination".
-///
-/// Integration: `StorePort::node_at` returns `Result<NodeAtAnswer, PortError>`
-/// instead of `Result<Option<PeerRef>, _>`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NodeAtAnswer {
-    /// No node is in force there.
-    None,
-    /// Exactly one.
-    One(PeerRef),
-    /// More than one (the count); none was chosen.
-    Ambiguous(usize),
-}
-
 /// What the engine's `room_member(room, key)` read will answer (a stand-in
 /// for hand-built values).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,36 +213,137 @@ pub enum RoomMember {
     Waiting(Vec<WaitKind>),
 }
 
-/// Map a route read; `Contested` is counted and never resolved to one row.
-pub fn route_from(r: RouteReading, contested: &AtomicU64) -> RouteAnswer {
-    match r {
-        RouteReading::InForce(route) => RouteAnswer::Usable {
+/// What a route read means for the port, before the route's statements are
+/// fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteClass {
+    /// A usable route (`pinned`: the seat's binding).
+    Usable {
+        /// The engine's route.
+        route: Box<EngineNodeRoute>,
+        /// Whether a seat pins it.
+        pinned: bool,
+    },
+    /// No route in force.
+    NoRoute,
+    /// This many bindings contest it; none is usable.
+    Contested(usize),
+    /// The engine cannot say yet.
+    Waiting(RouteWait),
+}
+
+/// Classify the rule engine's answer one to one. Nothing is picked.
+pub fn route_class(a: EngineRoute) -> RouteClass {
+    match a {
+        EngineRoute::None => RouteClass::NoRoute,
+        EngineRoute::InForce(_, route) => RouteClass::Usable {
             route,
             pinned: false,
         },
-        RouteReading::Pinned(route) => RouteAnswer::Usable {
+        EngineRoute::Pinned(_, route) => RouteClass::Usable {
             route,
             pinned: true,
         },
-        RouteReading::Contested(_) => {
-            contested.fetch_add(1, Ordering::Relaxed);
-            RouteAnswer::Contested
-        }
-        RouteReading::None => RouteAnswer::NoRoute,
-        RouteReading::Undecided(row) => RouteAnswer::Waiting(WaitKind::MissingRow(row)),
+        EngineRoute::Contested(rows) => RouteClass::Contested(rows.len()),
+        EngineRoute::Undecided(_) => RouteClass::Waiting(RouteWait {
+            token: "undecided",
+            count: 1,
+        }),
     }
 }
 
-/// Map a destination read; more than one node is counted and never picked.
-pub fn node_at_from(mut nodes: NodeAtReading, ambiguous: &AtomicU64) -> NodeAtAnswer {
-    match nodes.len() {
+/// A route-read error that is a wait, as a fixed token and a count; `None`
+/// when it is a failure.
+pub fn route_wait_of(e: &RouteReadError) -> Option<RouteWait> {
+    match e {
+        RouteReadError::Waiting { lacks } => Some(RouteWait {
+            token: "waiting_on_rows",
+            count: lacks.len(),
+        }),
+        RouteReadError::Undecided { row, .. } => Some(RouteWait {
+            token: "undecided",
+            count: usize::from(row.is_some()),
+        }),
+        _ => None,
+    }
+}
+
+fn read_error(e: &ReadError) -> PortError {
+    match e {
+        ReadError::Directory(d) => port_error(d),
+        other => PortError::Corrupt(format!("route read: {other}")),
+    }
+}
+
+fn route_read_error(e: &RouteReadError) -> PortError {
+    match e {
+        RouteReadError::Read(r) => read_error(r),
+        other => PortError::Corrupt(format!("route read: {other}")),
+    }
+}
+
+/// Map the engine's nodes-at-a-destination answer. A node that waits makes
+/// the whole answer a wait (it might also be at the destination); more than
+/// one node in force is `Ambiguous` and counted, never picked. Nodes whose
+/// bindings are contested are not usable and are not named.
+pub fn nodes_answer(n: &NodesAt, ambiguous: &AtomicU64) -> NodeAtAnswer {
+    if !n.undecided.is_empty() {
+        return NodeAtAnswer::Waiting(RouteWait {
+            token: "undecided",
+            count: n.undecided.len(),
+        });
+    }
+    let mut peers: Vec<PeerRef> = n
+        .in_force
+        .iter()
+        .map(|h| PeerRef::new(&h.node_key))
+        .collect();
+    peers.sort();
+    peers.dedup();
+    match peers.len() {
         0 => NodeAtAnswer::None,
-        1 => nodes.pop().map_or(NodeAtAnswer::None, NodeAtAnswer::One),
-        n => {
+        1 => NodeAtAnswer::One(peers.remove(0)),
+        _ => {
             ambiguous.fetch_add(1, Ordering::Relaxed);
-            NodeAtAnswer::Ambiguous(n)
+            NodeAtAnswer::Ambiguous(peers)
         }
     }
+}
+
+/// The nodes a page of route changes names, once each, in feed order.
+pub fn changed_peers(changes: &[(EngineRowId, RouteChange)]) -> Vec<PeerRef> {
+    let mut out: Vec<PeerRef> = Vec::new();
+    for (_, c) in changes {
+        let key = match c {
+            RouteChange::Published { node_key }
+            | RouteChange::Superseded { node_key, .. }
+            | RouteChange::Withdrawn { node_key, .. } => node_key,
+        };
+        let p = PeerRef::new(key);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The port's route, from the engine's and the statements it names.
+pub fn port_route(r: &EngineNodeRoute, statements: Vec<Statement>) -> Result<NodeRoute, PortError> {
+    let Some(transit) = r.transit_xwing_pubkey.clone() else {
+        return Err(PortError::Unavailable(
+            "store_port: the route row carries no transit key".into(),
+        ));
+    };
+    Ok(NodeRoute {
+        reticulum_x25519_pubkey: r.reticulum_x25519_pubkey,
+        reticulum_ed25519_pubkey: r.reticulum_ed25519_pubkey,
+        destination_hash: r.destination_hash,
+        app_name: r.app_name.clone(),
+        aspects: r.aspects.clone(),
+        transit_xwing_pubkey: transit,
+        row_id: RowId(r.row_id.0),
+        statements,
+    })
 }
 
 /// Map a membership read; a wait is never "not a member".
@@ -315,16 +366,6 @@ pub fn member_from(r: MemberReading) -> RoomMember {
 }
 
 impl PersistStore {
-    /// Map a `node_route` read (not wired until the engine answers it).
-    pub fn route_answer(&self, r: RouteReading) -> RouteAnswer {
-        route_from(r, &self.route_contested)
-    }
-
-    /// Map a `node_at` read (not wired until the engine answers it).
-    pub fn node_at_answer(&self, r: NodeAtReading) -> NodeAtAnswer {
-        node_at_from(r, &self.destination_ambiguous)
-    }
-
     /// The membership of a key in a room. Not built at this pin.
     pub async fn room_member_impl(
         &self,
@@ -424,35 +465,51 @@ fn row_of(bytes: &[u8]) -> Option<RowId> {
     EngineRowId::of_statement(bytes).map(|r| RowId(r.0))
 }
 
-/// The feed item for a served statement; `None` when it is not a row
-/// statement (no row id).
-pub fn feed_item_of(s: &ServedStatement) -> Option<FeedItem> {
-    Some(FeedItem {
-        cursor: Cursor {
-            admitted_us: s.cursor.admitted_us,
-            statement_id: s.cursor.statement_id,
-        },
-        statement_id: StatementId(s.cursor.statement_id),
-        row_id: row_of(&s.bytes)?,
-        // The engine hands back no serving class at this pin: the last class,
-        // "everything else", so no row is served ahead of another by a guess.
-        class: 2,
-    })
+/// The feed item for a served statement, named and classed by the engine's
+/// own `feed_item`. `Ok(None)` when it is a signed object, not a row (it has
+/// no row id and no class); a statement that does not decode is a named
+/// error, never a default class.
+pub fn feed_item_of(s: &ServedStatement) -> Result<Option<FeedItem>, PortError> {
+    match feed_item(&s.bytes) {
+        Ok(fi) => Ok(Some(FeedItem {
+            cursor: Cursor {
+                admitted_us: s.cursor.admitted_us,
+                statement_id: s.cursor.statement_id,
+            },
+            statement_id: StatementId(fi.statement_id),
+            row_id: RowId(fi.row.0),
+            class: fi.class as u8,
+        })),
+        Err(ReadError::NotARowStatement) => Ok(None),
+        Err(e) => Err(PortError::Corrupt(format!(
+            "feed statement {} does not read: {e}",
+            StatementId(s.cursor.statement_id)
+        ))),
+    }
 }
 
 impl PersistStore {
-    /// The node whose route has this destination hash. Not built at this
-    /// pin: the engine has no read from a destination hash to a node, and
-    /// the route decode (`ask::route::route_of`) needs a presented row whose
-    /// liveness (supersedes, withdraws) the rule crate decides, which no
-    /// store read hands back. Never answered from a guess.
-    ///
-    /// The trait's `node_at` forwards here.
-    pub async fn node_at_impl(
-        &self,
-        _destination: &[u8; 16],
-    ) -> Result<Option<PeerRef>, PortError> {
-        unavailable("node_at")
+    /// Fetch a route's statements and build the port's route.
+    async fn route_with_statements(&self, r: &EngineNodeRoute) -> Result<NodeRoute, PortError> {
+        let mut statements = Vec::with_capacity(r.statements.len());
+        for st in &r.statements {
+            let Some(bytes) = self
+                .dir()
+                .edition2_statement(&st.statement_id)
+                .await
+                .map_err(|e| port_error(&e))?
+            else {
+                return Err(PortError::Corrupt(
+                    "store_port: a route names a statement the store does not hold".into(),
+                ));
+            };
+            statements.push(Statement {
+                statement_id: StatementId(st.statement_id),
+                row_id: RowId(r.row_id.0),
+                bytes: Arc::from(bytes),
+            });
+        }
+        port_route(r, statements)
     }
 
     async fn finish(&self, r: Result<Mapped, EngineError>) -> Result<PutOutcome, PortError> {
@@ -563,7 +620,7 @@ impl StorePort for PersistStore {
             let reached_end = served.len() <= room;
             for s in served.iter().take(room) {
                 from = Some(s.cursor);
-                match feed_item_of(s) {
+                match feed_item_of(s)? {
                     Some(item) => items.push(item),
                     None => {
                         self.non_row_skipped.fetch_add(1, Ordering::Relaxed);
@@ -703,20 +760,63 @@ impl StorePort for PersistStore {
         Ok(Some((StatementId(s), RowId(r.0))))
     }
 
-    async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
-        self.node_at_impl(destination).await
+    async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError> {
+        let dir = self.dir();
+        match route_of_node(dir.as_ref(), &node.0, at_ms, None).await {
+            Ok(a) => match route_class(a) {
+                RouteClass::Usable { route, pinned } => Ok(RouteAnswer::Usable {
+                    route: self.route_with_statements(&route).await?,
+                    pinned,
+                }),
+                RouteClass::NoRoute => Ok(RouteAnswer::NoRoute),
+                RouteClass::Contested(n) => {
+                    self.route_contested.fetch_add(1, Ordering::Relaxed);
+                    Ok(RouteAnswer::Contested(n))
+                }
+                RouteClass::Waiting(w) => Ok(RouteAnswer::Waiting(w)),
+            },
+            Err(e) => route_wait_of(&e).map_or_else(
+                || Err(route_read_error(&e)),
+                |w| Ok(RouteAnswer::Waiting(w)),
+            ),
+        }
     }
 
-    async fn node_route(&self, _node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
-        unavailable("node_route")
+    async fn node_at(&self, destination: &[u8; 16], at_ms: i64) -> Result<NodeAtAnswer, PortError> {
+        let dir = self.dir();
+        match nodes_at(dir.as_ref(), *destination, at_ms, None).await {
+            Ok(n) => Ok(nodes_answer(&n, &self.destination_ambiguous)),
+            Err(e) => route_wait_of(&e).map_or_else(
+                || Err(route_read_error(&e)),
+                |w| Ok(NodeAtAnswer::Waiting(w)),
+            ),
+        }
     }
 
     async fn routes_changed_since(
         &self,
-        _cursor: Option<Cursor>,
-        _limit: usize,
+        cursor: Option<Cursor>,
+        limit: usize,
     ) -> Result<(Vec<PeerRef>, Option<Cursor>), PortError> {
-        unavailable("routes_changed_since")
+        let from = cursor.map(|c| StatementCursor {
+            admitted_us: c.admitted_us,
+            statement_id: c.statement_id,
+        });
+        let page = node_routes_changed_since(
+            self.dir().as_ref(),
+            from.as_ref(),
+            u32::try_from(limit).unwrap_or(u32::MAX),
+        )
+        .await
+        .map_err(|e| read_error(&e))?;
+        let next = page
+            .next
+            .map(|c| Cursor {
+                admitted_us: c.admitted_us,
+                statement_id: c.statement_id,
+            })
+            .or(cursor);
+        Ok((changed_peers(&page.changes), next))
     }
 }
 
@@ -817,7 +917,7 @@ mod store_port_persist_tests {
             },
             bytes: vec![0xde, 0xad],
         };
-        assert!(feed_item_of(&junk).is_none());
+        assert!(feed_item_of(&junk).unwrap().is_none());
         assert!(row_of(&[0xde, 0xad]).is_none());
     }
 
@@ -843,64 +943,178 @@ mod store_port_persist_tests {
         ));
     }
 
-    fn route(n: u8) -> NodeRoute {
-        NodeRoute {
+    fn engine_route(n: u8, transit: bool) -> EngineNodeRoute {
+        EngineNodeRoute {
+            node_key: format!("node-{n}"),
+            identity: "id".into(),
+            device_class: "server".into(),
             reticulum_x25519_pubkey: [n; 32],
             reticulum_ed25519_pubkey: [n; 32],
             destination_hash: [n; 16],
             app_name: "a".into(),
-            aspects: vec![],
-            transit_xwing_pubkey: Box::new([n; 1216]),
-            row_id: RowId([n; 32]),
+            aspects: vec!["x".into()],
+            transit_xwing_pubkey: transit.then(|| Box::new([n; 1216])),
+            onion_hop_xwing_pubkey: None,
+            onion_relay_opt_out: false,
+            hop_key_ignored_under_opt_out: false,
+            onion_relay_malformed: false,
+            dial_hints: None,
+            dial_hints_malformed: false,
+            head: EngineRowId([0; 32]),
+            row_id: EngineRowId([n; 32]),
             statements: vec![],
+            asserted_at_ms: 0,
+            valid_until_ms: None,
         }
     }
 
     /// Breaks if a contested route is picked, an undecided one is read as
     /// none, or a pinned route loses its flag.
     #[test]
-    fn store_port_persist_route_reading_maps_one_to_one() {
-        let n = AtomicU64::new(0);
+    fn store_port_persist_route_answer_maps_one_to_one() {
+        let r = || Box::new(engine_route(1, true));
+        let id = EngineRowId([5; 32]);
         assert_eq!(
-            route_from(RouteReading::InForce(route(1)), &n),
-            RouteAnswer::Usable {
-                route: route(1),
+            route_class(EngineRoute::InForce(id, r())),
+            RouteClass::Usable {
+                route: r(),
                 pinned: false
             }
         );
         assert_eq!(
-            route_from(RouteReading::Pinned(route(2)), &n),
-            RouteAnswer::Usable {
-                route: route(2),
+            route_class(EngineRoute::Pinned(id, r())),
+            RouteClass::Usable {
+                route: r(),
                 pinned: true
             }
         );
-        assert_eq!(route_from(RouteReading::None, &n), RouteAnswer::NoRoute);
+        assert_eq!(route_class(EngineRoute::None), RouteClass::NoRoute);
         assert_eq!(
-            route_from(RouteReading::Undecided(RowId([9; 32])), &n),
-            RouteAnswer::Waiting(WaitKind::MissingRow(RowId([9; 32])))
+            route_class(EngineRoute::Contested([id, EngineRowId([6; 32])].into())),
+            RouteClass::Contested(2)
         );
-        assert_eq!(n.load(Ordering::Relaxed), 0);
-        let c = RouteReading::Contested(vec![RowId([1; 32]), RowId([2; 32])]);
-        assert_eq!(route_from(c.clone(), &n), RouteAnswer::Contested);
-        assert_eq!(route_from(c, &n), RouteAnswer::Contested);
-        assert_eq!(n.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            route_class(EngineRoute::Undecided(id)),
+            RouteClass::Waiting(RouteWait {
+                token: "undecided",
+                count: 1
+            })
+        );
+    }
+
+    /// Breaks if a wait error is read as a failure, a failure as a wait, or a
+    /// wait token carries a name.
+    #[test]
+    fn store_port_persist_route_read_waits_are_tokens_and_counts() {
+        let w = RouteReadError::Waiting {
+            lacks: vec![EngineRowId([1; 32]), EngineRowId([2; 32])],
+        };
+        assert_eq!(
+            route_wait_of(&w),
+            Some(RouteWait {
+                token: "waiting_on_rows",
+                count: 2
+            })
+        );
+        let u = RouteReadError::Undecided {
+            what: "a withdrawal by a stranger".into(),
+            row: None,
+        };
+        assert_eq!(
+            route_wait_of(&u),
+            Some(RouteWait {
+                token: "undecided",
+                count: 0
+            })
+        );
+        let bad = RouteReadError::Present {
+            row: None,
+            why: "x".into(),
+        };
+        assert_eq!(route_wait_of(&bad), None);
+        assert!(matches!(route_read_error(&bad), PortError::Corrupt(_)));
+    }
+
+    /// Breaks if a route without a transit key is given a made-up one.
+    #[test]
+    fn store_port_persist_a_route_without_a_transit_key_is_an_error() {
+        assert!(matches!(
+            port_route(&engine_route(1, false), vec![]),
+            Err(PortError::Unavailable(_))
+        ));
+        let ok = port_route(&engine_route(3, true), vec![]).unwrap();
+        assert_eq!((ok.row_id, ok.destination_hash), (RowId([3; 32]), [3; 16]));
+    }
+
+    fn hit(n: u8) -> ciris_persist::ask::reads::NodeAtHit {
+        ciris_persist::ask::reads::NodeAtHit {
+            node_key: format!("node-{n}"),
+            row: EngineRowId([n; 32]),
+            route: Box::new(engine_route(n, true)),
+            pinned: false,
+        }
     }
 
     /// Breaks if zero, one or many nodes at a destination are mapped wrong,
-    /// or if many are not counted and left unpicked.
+    /// if many are not counted and left unpicked, or if a waiting node is
+    /// read as absent.
     #[test]
-    fn store_port_persist_destination_reading_never_picks() {
-        let n = AtomicU64::new(0);
-        let (a, b) = (PeerRef::new("a"), PeerRef::new("b"));
-        assert_eq!(node_at_from(vec![], &n), NodeAtAnswer::None);
+    fn store_port_persist_destination_answer_never_picks() {
+        let c = AtomicU64::new(0);
+        let mut n = NodesAt::default();
+        assert_eq!(nodes_answer(&n, &c), NodeAtAnswer::None);
+        n.in_force.push(hit(1));
         assert_eq!(
-            node_at_from(vec![a.clone()], &n),
-            NodeAtAnswer::One(a.clone())
+            nodes_answer(&n, &c),
+            NodeAtAnswer::One(PeerRef::new("node-1"))
         );
-        assert_eq!(n.load(Ordering::Relaxed), 0);
-        assert_eq!(node_at_from(vec![a, b], &n), NodeAtAnswer::Ambiguous(2));
-        assert_eq!(n.load(Ordering::Relaxed), 1);
+        assert_eq!(c.load(Ordering::Relaxed), 0);
+        n.in_force.push(hit(2));
+        assert_eq!(
+            nodes_answer(&n, &c),
+            NodeAtAnswer::Ambiguous(vec![PeerRef::new("node-1"), PeerRef::new("node-2")])
+        );
+        assert_eq!(c.load(Ordering::Relaxed), 1);
+        n.undecided.push(("node-3".into(), EngineRowId([9; 32])));
+        assert_eq!(
+            nodes_answer(&n, &c),
+            NodeAtAnswer::Waiting(RouteWait {
+                token: "undecided",
+                count: 1
+            })
+        );
+    }
+
+    /// Breaks if a node changed twice on a page is named twice.
+    #[test]
+    fn store_port_persist_changed_peers_are_named_once() {
+        let id = EngineRowId([1; 32]);
+        let ch = vec![
+            (
+                id,
+                RouteChange::Published {
+                    node_key: "a".into(),
+                },
+            ),
+            (
+                id,
+                RouteChange::Withdrawn {
+                    node_key: "b".into(),
+                    target: id,
+                },
+            ),
+            (
+                id,
+                RouteChange::Superseded {
+                    node_key: "a".into(),
+                    previous: id,
+                },
+            ),
+        ];
+        assert_eq!(
+            changed_peers(&ch),
+            vec![PeerRef::new("a"), PeerRef::new("b")]
+        );
     }
 
     /// Breaks if a wait on rows is read as "not a member", or a member loses

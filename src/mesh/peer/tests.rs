@@ -161,7 +161,7 @@ impl Pair {
                     },
                     SessionAction::AskStore(q) => {
                         let store = if side == Side::A { &self.sa } else { &self.sb };
-                        let (ans, extra) = answer_query(store.as_ref(), q).await;
+                        let (ans, extra) = answer_query(store.as_ref(), q, 0).await;
                         let mut more: Vec<SessionAction> = extra
                             .into_iter()
                             .map(|t| SessionAction::Count { token: t })
@@ -408,7 +408,10 @@ async fn peer_a_hello_with_another_nodes_route_does_not_key_the_link() {
         .iter()
         .any(|x| matches!(x, SessionAction::Ready { .. })));
     // A held C's route, applied from the Hello, but never used it.
-    assert!(a.store.node_route(&c.me).await.unwrap().is_some());
+    assert!(matches!(
+        a.store.node_route(&c.me, 0).await.unwrap(),
+        crate::store_port::RouteAnswer::Usable { .. }
+    ));
     // Nothing but the link-open frame ever left A.
     assert!(p.counted(Side::A, "mesh_peer_apply_admitted") >= 1);
 }
@@ -720,6 +723,7 @@ async fn peer_hello_statements_are_applied_in_order_and_each_outcome_counted() {
             from: PeerRef::new(UNATTRIBUTED_PEER),
             rows,
         },
+        0,
     )
     .await;
     assert_eq!(
@@ -1126,8 +1130,12 @@ impl StorePort for Gate {
     ) -> Result<Option<(crate::store_port::StatementId, RowId)>, PortError> {
         self.inner.id_of(b).await
     }
-    async fn node_route(&self, n: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
-        self.inner.node_route(n).await
+    async fn node_route(
+        &self,
+        n: &PeerRef,
+        at_ms: i64,
+    ) -> Result<crate::store_port::RouteAnswer, PortError> {
+        self.inner.node_route(n, at_ms).await
     }
     async fn may_show_address(
         &self,
@@ -1218,8 +1226,12 @@ impl StorePort for Gate {
     async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
         self.inner.received_by(row).await
     }
-    async fn node_at(&self, d: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
-        self.inner.node_at(d).await
+    async fn node_at(
+        &self,
+        d: &[u8; 16],
+        at_ms: i64,
+    ) -> Result<crate::store_port::NodeAtAnswer, PortError> {
+        self.inner.node_at(d, at_ms).await
     }
     async fn routes_changed_since(
         &self,
@@ -1371,7 +1383,7 @@ async fn peer_the_accord_read_is_bounded_and_the_overflow_counted() {
     let rows: Vec<Vec<u8>> = (0..70).map(|i| format!("r{i}").into_bytes()).collect();
     let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
     s.set_accord(&refs);
-    let (ans, _) = answer_query(&s, StoreQuery::Accord).await;
+    let (ans, _) = answer_query(&s, StoreQuery::Accord, 0).await;
     let StoreAnswer::Accord { rows, overflow } = ans else {
         panic!("accord answer");
     };

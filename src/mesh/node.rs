@@ -66,7 +66,7 @@ use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
     StartError,
 };
-use crate::store_port::{PeerRef, PortError, RowId, StorePort};
+use crate::store_port::{PeerRef, PortError, RouteAnswer, RowId, StorePort};
 
 /// Count: a frame for replication was dropped because its task is behind.
 pub const TOKEN_REPL_BACKLOG: &str = "mesh_node_repl_backlog";
@@ -383,7 +383,15 @@ impl Mesh {
         let own_policy = link_keys.own_route;
         let static_key = link_keys.transit.resolve()?;
         let own_destination = layer.own_destination();
-        let route = store.node_route(&me).await?;
+        let route = match store.node_route(&me, super::peer::wall_now_ms()).await? {
+            RouteAnswer::Usable { route, .. } => Some(route),
+            RouteAnswer::NoRoute => None,
+            // A wait or a contest is not "no route": the node does not
+            // start on a guess.
+            RouteAnswer::Contested(_) | RouteAnswer::Waiting(_) => {
+                return Err(MeshError::OwnRouteMissing);
+            }
+        };
         match (own_policy, route.as_ref()) {
             (OwnRoute::Pinned { .. }, None) => {
                 return Err(MeshError::PinnedMismatch("own_route_pinned_missing"));
