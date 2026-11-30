@@ -63,6 +63,11 @@ impl Recorder {
         self.lock().add(token, scope);
     }
 
+    /// Count `n` of `token` in `scope` in one step (bytes, ids). Not a refusal.
+    pub fn count_by(&self, token: &'static str, scope: Scope, n: u64) {
+        self.lock().add_by(token, scope, n);
+    }
+
     /// Count a refusal in `scope` and offer it to the refusal feed. The
     /// caller is the core that refused something: this is called exactly
     /// where a refusal happened and nowhere else.

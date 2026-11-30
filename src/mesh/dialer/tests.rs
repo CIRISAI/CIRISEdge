@@ -835,3 +835,28 @@ fn at_capacity_a_relayed_link_is_evicted_before_a_direct_one_of_the_same_want() 
     let kept: Vec<u64> = x.links().iter().map(|(h, _)| h.0).collect();
     assert_eq!(kept, vec![20, 50, 60, 90]);
 }
+
+/// A link the layer's reaper (or this node) closed is not a failure, however
+/// young: after three young failures a clean close redials at the base delay,
+/// with the count forgiven (the next young death starts from the base).
+#[test]
+fn a_clean_close_of_a_young_link_is_no_failure_and_starts_no_backoff() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(heard(2, 0));
+    let mut now = 0u64;
+    for i in 0..3u64 {
+        x.on(dial_ok(2, now));
+        x.on(attr(2, i + 1, true, now));
+        let a = x.on(closed(i + 1, now + 10));
+        now = wake(&a).unwrap();
+        x.on(DialEvent::Tick { now_ms: now });
+    }
+    x.on(dial_ok(2, now));
+    x.on(attr(2, 10, true, now));
+    let a = x.on(DialEvent::LinkClosedClean {
+        link: LinkHandle(10),
+        now_ms: now + 10,
+    });
+    let w = wake(&a).unwrap() - (now + 10);
+    assert!((800..=1_200).contains(&w), "base delay, got {w}");
+}
