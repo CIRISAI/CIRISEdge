@@ -2148,6 +2148,8 @@ enum AccordItem {
 async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: AccordItem) {
     use super::replicate::{
         TOKEN_ACCORD_ALREADY_HELD, TOKEN_ACCORD_BUDGET_BYTES, TOKEN_ACCORD_BUDGET_STATEMENTS,
+        TOKEN_ACCORD_OBJECT_APPLIED, TOKEN_ACCORD_OBJECT_RECEIVED, TOKEN_ACCORD_OBJECT_REFUSED,
+        TOKEN_ACCORD_ROW_RECEIVED,
     };
     let scope = sh.scope_of(link);
     let statements: Vec<Arc<[u8]>> = match &item {
@@ -2171,6 +2173,15 @@ async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: Acc
             b.release_bytes(n);
         }
     };
+    // The same counters the replication session bumps for the same set, so an
+    // operator reads one meaning whichever path carried it.
+    sh.rec.count(
+        match &item {
+            AccordItem::Row(..) => TOKEN_ACCORD_ROW_RECEIVED,
+            AccordItem::Object(_) => TOKEN_ACCORD_OBJECT_RECEIVED,
+        },
+        scope.clone(),
+    );
     // Held check: no signature work, a hash and a lookup.
     let mut all_held = true;
     for b in &statements {
@@ -2209,6 +2220,7 @@ async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: Acc
                 sh.rec.count(t, scope.clone());
             }
             if let super::peer::StoreAnswer::Applied { tokens } = ans {
+                sh.rec.count(accord_row_outcome(&tokens), scope.clone());
                 for t in tokens {
                     if t == super::peer::TOKEN_APPLY_REFUSED {
                         sh.rec.refused(t, scope.clone());
@@ -2220,14 +2232,36 @@ async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: Acc
         }
         AccordItem::Object(statements) => match sh.store.apply_object(&from, &statements).await {
             Ok(PutOutcome::Refused { .. }) => {
+                sh.rec.count(TOKEN_ACCORD_OBJECT_REFUSED, scope.clone());
                 sh.rec.refused(super::peer::TOKEN_APPLY_REFUSED, scope);
             }
-            Ok(PutOutcome::Admitted) => sh.rec.count("mesh_peer_apply_admitted", scope),
+            Ok(PutOutcome::Admitted | PutOutcome::AlreadyHeld) => {
+                sh.rec.count(TOKEN_ACCORD_OBJECT_APPLIED, scope.clone());
+                sh.rec.count("mesh_peer_apply_admitted", scope);
+            }
             Ok(_) => sh.rec.count("mesh_peer_apply_not_admitted", scope),
             Err(_) => sh.rec.count("mesh_peer_store_unavailable", scope),
         },
     }
     release(reserved);
+}
+
+/// The session's word for what became of an accord row, read off the store
+/// door's tokens: kept (admitted, already held, held) is applied; anything
+/// else is not kept.
+fn accord_row_outcome(tokens: &[&'static str]) -> &'static str {
+    use super::replicate::{TOKEN_ACCORD_ROW_APPLIED, TOKEN_ACCORD_ROW_NOT_KEPT};
+    let kept = tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "mesh_peer_apply_admitted" | "mesh_peer_apply_already_held" | "mesh_peer_apply_held"
+        )
+    });
+    if kept {
+        TOKEN_ACCORD_ROW_APPLIED
+    } else {
+        TOKEN_ACCORD_ROW_NOT_KEPT
+    }
 }
 
 /// A frame that is not a request or a response: a registered consumer
