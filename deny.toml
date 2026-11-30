@@ -8,12 +8,6 @@ all-features = true
 [licenses]
 allow = [
     "MIT",
-    # MIT-0 (MIT No Attribution) — strictly more permissive than MIT
-    # (no attribution requirement); AGPL-compatible. Transitive via
-    # ciris-persist v2.7.0's jsonschema dep (CIRISPersist#102 Ask 4
-    # envelope-schema admission): `borrow-or-share` → `fluent-uri` →
-    # `referencing` → `jsonschema` → persist. Same rationale persist's
-    # own deny.toml documents.
     "MIT-0",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -31,237 +25,62 @@ allow = [
     "GPL-3.0",
     "GPL-3.0-or-later",
     "CC0-1.0",
-    # webpki-roots 0.26+ — CDLA-Permissive-2.0 (Linux Foundation's
-    # Community Data License Agreement, permissive variant). AGPL-
-    # compatible: distribution permitted, no patent-grant requirement,
-    # attribution preserved. Transitive via ciris-verify-core's
-    # reqwest/ureq stack — same finding persist v0.1.9 documented.
+    # webpki-roots (via ciris-verify-core's HTTP stack).
     "CDLA-Permissive-2.0",
-    # bzip2 — the bzip2/libbzip2 license (BSD-style, permissive: use,
-    # redistribution, and modification permitted with attribution; no
-    # copyleft). AGPL-compatible. Transitive via the Leviculum
-    # Reticulum stack (reticulum-core resource-layer compression).
+    # bzip2 (via the Leviculum resource-layer compression).
     "bzip2-1.0.6",
-    # MIT-0 — "MIT No Attribution" (OSI-approved, strictly more
-    # permissive than MIT: no attribution requirement). AGPL-compatible.
-    # Transitive via persist v2.7.0's jsonschema admission gates
-    # (CIRISEdge#20 persist bump) → fluent-uri → borrow-or-share.
-    "MIT-0",
-    # v3.10.1 (CIRISEdge#133 codec wiring) — NCSA license, OSI-approved
-    # (University of Illinois/NCSA Open Source License). Permissive,
-    # functionally equivalent to MIT + BSD-3-Clause merged; explicitly
-    # AGPL-compatible. Transitive via rav1e → libfuzzer-sys (fuzz-
-    # harness dev-dep; ships in zero production binaries).
-    "NCSA",
 ]
 confidence-threshold = 0.85
 
 [bans]
-# v0.1.0-pre1 — `allow` not `warn` because cargo-deny's bans check
-# treats `warn` as a hard fail despite the docs. Edge's tree pulls
-# duplicate transitive deps via the secret-service / zbus / pyo3 /
-# axum stacks (mostly two-versions splits across async-io,
-# async-lock, base64, getrandom, hashbrown, etc.) — all transitive
-# through ciris-keyring + the web-stack additions, none on edge's
-# verify hot path. Dedup pass when the dep tree stabilizes.
-# TODO: flip back to "warn" or "deny" once the upstream stacks
-# converge on single versions of the common transitives.
+# `allow` not `warn`: cargo-deny's bans check treats `warn` as a hard fail.
+# The tree carries two-version splits through ciris-keyring's secret-service
+# and zbus stacks; none is on edge's hot path.
 multiple-versions = "allow"
 wildcards         = "deny"
 
 [advisories]
 yanked = "warn"
-# Inherited ignores from CIRISPersist's deny.toml — same dep tree, same
-# transitive-only exposure. None of these advisories touch CIRISEdge's
-# verify-and-dispatch hot path (persist owns the DB / DNS / TLS
-# surfaces).
+# None of these touches edge's hot path; persist and verify own the DB, DNS
+# and TLS surfaces.
 ignore = [
-    # curve25519-dalek 4.1.3, AVX-512 backend scalar multiplication
-    # (RUSTSEC-2026-0620). In 4.0.0 to 4.1.3 that backend exists only on a
-    # nightly compiler; this workspace pins an exact stable toolchain
-    # (rust-toolchain.toml), so the affected code is never built. No 4.x
-    # release carries a fix, and ed25519-dalek 2.2 and x25519-dalek 2.0.1
-    # (through CIRISVerify, leviculum and openmls) require ^4. The 5.x copy
-    # in this tree is at 5.1.0, which is fixed. Remove when those dependents
-    # move to dalek 5.
+    # curve25519-dalek 4.1.3, AVX-512 backend: exists only on a nightly
+    # compiler, and this workspace pins a stable toolchain. No 4.x release
+    # carries a fix and ed25519-dalek 2.2 / x25519-dalek 2.0.1 (through
+    # CIRISVerify, leviculum and openmls) require ^4. Remove when those move
+    # to dalek 5.
     "RUSTSEC-2026-0620",
     "RUSTSEC-2024-0388",  # derivative unmaintained (via ciris-keyring TPM derive stack)
-    "RUSTSEC-2024-0384",  # instant unmaintained (Phase 3 Reticulum may obsolete)
-
-    # rustls / webpki / DNS branch — transitive via ciris-verify-core's
-    # verification stack. Persist's deny.toml documents the rationale;
-    # edge inherits.
-    "RUSTSEC-2026-0119",  # hickory-proto DNS encoding O(n²); edge has no DNS encode path
-    "RUSTSEC-2026-0118",  # hickory-proto NSEC3 closest-encloser DNSSEC-validation loop;
-                          # unreachable — hickory is pulled for DoH only (feature
-                          # "https-ring"), NOT the dnssec-validation feature, so the
-                          # NSEC3 proof path is never invoked. No patched 0.25.x exists
-                          # (unaffected >= 0.26.0-beta.1); clears when verify bumps hickory.
-    # v45.0.0 — four hickory-proto advisories published 2026-09-03 (patched
-    # only in >= 0.26.2; no patched 0.25.x). Unreachable: no Rust source in
-    # ciris-edge, ciris-persist v61.2.2 or ciris-verify v22.2.0 (7146fa4)
-    # names hickory_resolver or hickory_proto. verify declares
-    # hickory-resolver 0.25 but its dns.rs is gone, and `cargo tree -i
-    # hickory-resolver` shows ciris-verify-core as its only dependent (reqwest
-    # does not pull it). Clears when verify drops or bumps the dependency.
-    "RUSTSEC-2026-0487",  # SVCB/HTTPS alpn text-parse panic (zone-file text only)
-    "RUSTSEC-2026-0489",  # SVCB/HTTPS lone-quote text-parse panic (zone-file text only)
-    "RUSTSEC-2026-0490",  # zone-file lexer 4096-char token panic (zone-file text only)
-    "RUSTSEC-2026-0491",  # header-count Vec::with_capacity amplification on DNS decode;
-                          # no DNS message is decoded anywhere in the tree
-    # v45.0.2 — five hickory DNSSEC advisories published 2026-11-12 (patched
-    # only in hickory-net >= 0.26.2; no patched 0.25.x). Unreachable twice
-    # over: the tree enables no dnssec-* feature on hickory-proto or
-    # hickory-resolver (cargo metadata: __https, __tls, https-ring, tls-ring,
-    # tokio, webpki-roots, system-config, std), so no DNSSEC validation code
-    # is compiled in; and, as above, no source in edge, persist v61.2.3 or
-    # verify v22.2.0 calls the resolver. Clears with CIRISVerify#335/#336.
-    "RUSTSEC-2026-0504",  # inverted NSEC3 comparison in DNSSEC validation
-    "RUSTSEC-2026-0505",  # NSEC3 owner names not checked against the zone
-    "RUSTSEC-2026-0511",  # NXDOMAIN accepted for a proven empty non-terminal
-    "RUSTSEC-2026-0512",  # an unrelated signed RRset accepted as the answer
-    "RUSTSEC-2026-0514",  # lookup returned records that failed DNSSEC validation
-    # persist 61.4.0 adopt — three more of the same class, published after
-    # v45.0.2 (patched only in hickory-net >= 0.26.2). Same grounds: no
-    # dnssec-* feature is enabled on hickory-proto or hickory-resolver in this
-    # tree (cargo metadata, at the 61.4.0 pin), and nothing calls the resolver.
-    "RUSTSEC-2026-0530",  # parent-side NSEC at a zone cut accepted as nonexistence proof
-    "RUSTSEC-2026-0531",  # child-side NSEC/NSEC3 accepted as proof of no DS record
-    "RUSTSEC-2026-0532",  # parent-side NSEC3 at a zone cut accepted as nonexistence proof
-    # 45.1.6 — three more of the same class (published 2026-11-17/18), same
-    # grounds re-checked at this tree (`cargo tree -i hickory-proto -e
-    # features`: __https, https-ring only; no dnssec-* feature), and nothing
-    # calls the resolver. Clears when verify >= 22.2.1 (hickory removed) is
-    # adopted with persist's re-pin in the refactor cut.
-    "RUSTSEC-2026-0549",  # NSEC3 NODATA at a zone apex accepted without a matching NSEC3
-    "RUSTSEC-2026-0550",  # unsigned NSEC/NSEC3 record used in a nonexistence proof
-    "RUSTSEC-2026-0551",  # records of another DNS class marked secure without validation
-    # 45.1.6 — chrono flagged unmaintained (an informational advisory, no
-    # vulnerability). chrono is used across edge, persist and verify for
-    # timestamps; replacing it is a cross-repo change for the refactor cut
-    # (persist v62's Clock seam), not an LTS patch.
+    "RUSTSEC-2024-0384",  # instant unmaintained
+    # chrono flagged unmaintained (informational); used across edge, persist
+    # and verify, so replacing it is a cross-repo change.
     "RUSTSEC-2026-0543",  # chrono unmaintained
-    "RUSTSEC-2025-0134",  # rustls-pemfile unmaintained
     "RUSTSEC-2026-0098",  # rustls-webpki URI-name constraint (no URI SAN validation here)
     "RUSTSEC-2026-0099",  # rustls-webpki wildcard-DNS constraint (no name-constraint certs)
     "RUSTSEC-2026-0104",  # rustls-webpki CRL parse panic (no CRL parsing here)
-
-    # persist v58 / verify 20.2.0 — mirrors persist's v58 rationale (5de50ebc).
-    # zip 7.x extraction: all three advisories are in `ZipArchive::extract` /
-    # `ZipStreamReader::extract`. zip reaches edge only via ciris-verify-core,
-    # whose sole use (`security::wheel::read_wheel_identity`) reads named
-    # dist-info entries into memory under a size cap and never extracts; edge
-    # does not call it. Clears when verify moves zip to >= 9.
+    # zip extraction: reaches edge only via ciris-verify-core, which reads
+    # named entries under a size cap and never extracts.
     "RUSTSEC-2026-0367",  # zip extract preserves SUID/SGID bits
     "RUSTSEC-2026-0368",  # zip extract creates out-of-tree symlinks
     "RUSTSEC-2026-0369",  # zip extract applies permissions through symlinks
-    # zbus 3.x name/value crates unmaintained (merged into zbus 6). Transitive
-    # via ciris-keyring -> secret-service -> zbus; maintenance gap only, no
-    # vulnerability. Clears when keyring's secret-service moves to zbus >= 6.
+    # zbus 3.x name/value crates unmaintained, via ciris-keyring -> secret-service.
     "RUSTSEC-2026-0370",  # zvariant unmaintained
     "RUSTSEC-2026-0371",  # zbus_names unmaintained
     "RUSTSEC-2026-0372",  # zvariant_derive unmaintained
-
-    # v43.1.0 — two advisories published 2026-10-20.
-    # RUSTSEC-2026-0381 (bundled roots trust distrusted emSign intermediates):
-    # webpki-roots 1.x is upgraded to the fixed 1.0.10. The flagged 0.26.11 is
-    # the compatibility shim whose ONLY dependency is webpki-roots 1.0.10, so
-    # the roots it serves are already the fixed set; it is flagged by version
-    # number alone (reached via ciris-verify-core / hickory-proto). Clears when
-    # verify drops the 0.26 shim.
     "RUSTSEC-2026-0381",  # webpki-roots 0.26 shim; data is 1.0.10 (fixed)
-    # RUSTSEC-2026-0374: basic-toml unmaintained, reached only via
-    # uniffi_bindgen → askama_derive (build-time binding generation, the
-    # ffi-uniffi feature); maintenance gap, no vulnerability.
-    "RUSTSEC-2026-0374",  # basic-toml unmaintained (uniffi_bindgen build tool)
-    # v43.1.2 — three advisories published 2026-10-24. RUSTSEC-2026-0385
-    # (ctutils) and RUSTSEC-2026-0386 (tokio AsyncFd) are FIXED by lockfile
-    # patch bumps (ctutils 0.4.5, tokio 1.53.3), as is RUSTSEC-2026-0387 for
-    # crypto-bigint 0.7 (0.7.7). RUSTSEC-2026-0387 stays for crypto-bigint
-    # 0.5.5 alone: it is reached only through elliptic-curve 0.13 (k256 / p256
-    # in CIRISVerify's ciris-crypto and ciris-keyring, and openmls's basic
-    # credential), and no fixed 0.5.x exists; it clears when verify moves to
-    # elliptic-curve 0.14. The same 0.5.5 shipped in v43.1.1. Tracked:
-    # CIRISEdge#890.
-    "RUSTSEC-2026-0387",  # crypto-bigint 0.5.5 via elliptic-curve 0.13 (no 0.5 fix)
-
-    # v0.11.0 — `unic-*` family unmaintained. Transitive via
-    # `pyo3-stub-gen` → `askama` → `unic-emoji-char` (Unicode emoji
-    # property tables). The crates are read-only Unicode data; the
-    # maintenance gap doesn't expose us to a vulnerability path. They
-    # ship in dev-deps (stub_gen bin) only, not the production wheel.
-    "RUSTSEC-2025-0075",  # unic-* unmaintained
-    "RUSTSEC-2025-0080",  # unic-* unmaintained
-    "RUSTSEC-2025-0081",  # unic-* unmaintained
-    "RUSTSEC-2025-0090",  # unic-* unmaintained
-    "RUSTSEC-2025-0098",  # unic-* unmaintained
-    "RUSTSEC-2025-0100",  # unic-* unmaintained
-
-    # bincode 1.3.3 unmaintained — NOT a vulnerability. The bincode team
-    # permanently ceased development after a doxxing/harassment incident and
-    # consider 1.3.3 a COMPLETE version needing no updates ("No safe upgrade is
-    # available" because none is needed). Transitive DEV-ONLY via
-    # `iai-callgrind v0.16.1` (the CIRISEdge#461 deterministic instruction-count
-    # bench harness); it never ships in any wheel or transport binary. Clears if
-    # the icount harness migrates to gungraun (the post-rename iai successor).
-    "RUSTSEC-2025-0141",  # bincode 1.3.3 unmaintained (dev-only, via iai-callgrind)
-
-    # v3.0.0 (CIRISEdge#89) — the pyo3 0.28 → 0.29 family lockstep
-    # landed. RUSTSEC-2026-0176 + RUSTSEC-2026-0177 are GONE from the
-    # tree (pyo3 0.29 ships both fixes); the ignores that lived here
-    # since v2.1.1 are removed. If `cargo deny check advisories`
-    # surfaces either again, something regressed the substrate pin.
-
-    # The libcrux advisories once ignored here (RUSTSEC-2026-0073/0075/0124,
-    # 0207-0212) and RUSTSEC-2026-0330/0331 (libcrux-kem X-Wing short-input
-    # panic) are GONE: CIRISEdge#822 moved openmls_libcrux_crypto onto
-    # hpke-rs 0.8 / libcrux-kem 0.0.10 (the CIRISAI/openmls fork Cargo.toml
-    # declares). If any resurfaces, the fork pin regressed.
-    "RUSTSEC-2026-0173",  # proc-macro-error2 unmaintained.
-    # Build-time dev-dep only (procedural-macro support crate); ships
-    # in zero production binaries. Pulled transitively via openmls's
-    # macro stack. Migration to manyhow / proc-macro2-diagnostics is
-    # openmls-upstream's call.
-
-    # v3.10.0 (CIRISEdge#133 codec wiring + #134/#135/#136/#137 holonomic
-    # substrate) — opus + rav1e transitives pulled by the v3.9.0 codec
-    # cut surface two unmaintained advisories. Both are build-time /
-    # non-exploitable; documented here rather than carrying the bump
-    # blocker upstream.
-    "RUSTSEC-2026-0150",  # audiopus_sys (transitive: opus 0.3 → audiopus
-    # 0.3 → audiopus_sys 0.2.2). Upstream is unmaintained — last commit
-    # 5 years ago; CMake-4.0 incompatibility flagged. NOT exploitable:
-    # audiopus_sys is a build-time bindgen wrapper around libopus. We
-    # bundle libopus statically into the wheel sidecar (same discipline
-    # persist uses for libsqlite3 at v3.5.3); the bindgen surface is
-    # invoked once at compile time and never touches network or
-    # attacker-controlled bytes. No safe upgrade is available per the
-    # advisory; the codec ecosystem hasn't reconverged on a
-    # post-audiopus_sys binding yet. Bench when one ships.
-    "RUSTSEC-2024-0436",  # paste 1.0.15 (transitive: rav1e 0.8 → paste).
-    # `paste` is dtolnay's procedural-macro-helper crate; the author
-    # archived the repo and announced no longer maintaining it.
-    # NOT exploitable: paste is a procedural-macro support crate,
-    # build-time only, ships in zero production binaries. The drop-in
-    # replacement `pastey` requires rav1e upstream to migrate; tracking
-    # https://github.com/xiph/rav1e/issues for a paste→pastey swap.
+    # crypto-bigint 0.5.5 via elliptic-curve 0.13 (k256 / p256 in CIRISVerify
+    # and openmls's basic credential); no fixed 0.5.x exists.
+    "RUSTSEC-2026-0387",  # crypto-bigint 0.5.5 (no 0.5 fix)
+    "RUSTSEC-2026-0173",  # proc-macro-error2 unmaintained (openmls's macro stack)
 ]
 
 [sources]
 unknown-registry = "deny"
 unknown-git      = "warn"
-# v0.1.0-pre1 — persist + verify ship as `publish = false` Rust
-# crates pulled via git tag. allow-list explicitly until they're on
-# crates.io (or a private registry).
+# persist, verify, leviculum and the openmls fork are git dependencies.
 allow-git = [
     "https://github.com/CIRISAI/CIRISPersist",
     "https://github.com/CIRISAI/CIRISVerify",
-    # v3.7.0 (CIRISEdge#62 Reticulum) — leviculum is CIRIS's reticulum
-    # implementation fork (`reticulum-core` + `reticulum-std`). Tracked
-    # by exact rev pin in Cargo.toml; ships as the Reticulum transport
-    # substrate's canonical wire.
     "https://github.com/CIRISAI/leviculum",
-    # CIRISEdge#822 — openmls_libcrux_crypto 0.3.1+ciris.1 (hpke-rs 0.8 /
-    # libcrux-kem 0.0.10 backport for openmls 0.8.1), edge's direct git dep.
     "https://github.com/CIRISAI/openmls",
 ]
