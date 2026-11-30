@@ -776,8 +776,7 @@ async fn store_port_live_the_genesis_seat_binding_and_cited_records_may_be_recei
             }
             // Nothing is asserted about a bundle statement: a bundle travels as
             // one object through the accord set. Observed only (printed above).
-            AccordKind::Bundle => {}
-            AccordKind::AccordRow => {}
+            AccordKind::Bundle | AccordKind::AccordRow => {}
         }
     }
     assert!(yes >= 1, "the genesis holds cited rows");
