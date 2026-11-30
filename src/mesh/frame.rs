@@ -12,19 +12,27 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Length of every id, in bytes. Statement ids and row ids are both exactly this long.
 pub const ID_LEN: usize = 32;
 /// Most ids in one `Have`, `Want` or `Miss` frame.
 pub const MAX_IDS_PER_FRAME: usize = 512;
-/// Longest statement, in bytes.
-pub const MAX_STATEMENT_LEN: usize = 1 << 20;
+/// Longest statement, in bytes: 1 MiB plus 16 KiB.
+///
+/// The specification bounds a row's PAYLOAD at 1 MiB; the extra 16 KiB is for
+/// the statement's signatures and headers around it. A `Hello` statement may
+/// be this large too, but a `Hello` as a whole stays within [`MAX_HELLO_LEN`]
+/// (a single maximal statement need not fit a `Hello`: the hello set is small
+/// public rows, and a larger statement travels as a `Row`).
+pub const MAX_STATEMENT_LEN: usize = (1 << 20) + 16 * 1024;
 /// Longest key record statement, in bytes.
 pub const MAX_KEY_RECORD_LEN: usize = 16 * 1024;
 /// Longest opaque request or response payload, in bytes.
 pub const MAX_OPAQUE_PAYLOAD: usize = 8 * 1024;
+/// Longest `Call` frame body, in bytes: a whole 8,192-byte stream key binding
+/// and its message prefix, with room to spare.
+pub const MAX_CALL_FRAME_LEN: usize = 8192 + 16;
 /// Longest request proof, in bytes.
 pub const MAX_PROOF_LEN: usize = 8 * 1024;
 /// Longest recipient key id in a request proof preimage, in bytes.
@@ -36,6 +44,16 @@ pub const MAX_NAME_LEN: usize = 64;
 pub const MAX_HELLO_STATEMENTS: usize = 32;
 /// Most statement bytes in one `Hello` frame, summed over its statements.
 pub const MAX_HELLO_LEN: usize = 256 * 1024;
+
+/// The bytes a `Row` frame adds around its statement: magic, version, the row
+/// id, the statement id and the length field.
+pub const ROW_FRAME_OVERHEAD: usize = 4 + 1 + ID_LEN + ID_LEN + 4;
+
+// The largest statement and its row header must fit one link message.
+const _: () = assert!(
+    MAX_STATEMENT_LEN + ROW_FRAME_OVERHEAD <= super::link::MAX_MESSAGE,
+    "the largest statement plus its Row header must fit one link message"
+);
 
 /// The version byte every frame carries.
 pub const FRAME_VERSION: u8 = 0x01;
@@ -57,11 +75,33 @@ pub const MISS_MAGIC: [u8; 4] = *b"CMIS";
 pub const REQUEST_MAGIC: [u8; 4] = *b"CREQ";
 /// Magic of a `Response` frame.
 pub const RESPONSE_MAGIC: [u8; 4] = *b"CRSP";
+/// Magic of a `Call` frame.
+pub const CALL_MAGIC: [u8; 4] = *b"CCAL";
 
-/// Domain label that opens a request proof preimage.
-pub const REQUEST_PROOF_LABEL: &[u8] = b"ciris-edge/mesh-request/v1";
+/// Magic of a `Sealed` frame.
+pub const SEALED_MAGIC: [u8; 4] = *b"CSEV";
+/// Magic of a `SealedAck` frame.
+pub const SEALED_ACK_MAGIC: [u8; 4] = *b"CSEA";
+/// Magic of a `SealedRecipients` frame.
+pub const SEALED_RECIPIENTS_MAGIC: [u8; 4] = *b"CSER";
 
-const ALL_MAGICS: [[u8; 4]; 7] = [
+/// A recipient id is the 32-byte thumbprint of a key. For a
+/// `Stranger` envelope it is the thumbprint of the recipient's IDENTITY key (it
+/// does not change when a device rotates its encryption key). For a `RoomBody`
+/// it is the thumbprint of the ROOM key.
+///
+/// Length of a recipient id, in bytes: the thumbprint of the recipient's key.
+pub const RECIPIENT_LEN: usize = 32;
+/// Longest sealed envelope, in bytes.
+pub const MAX_SEALED_LEN: usize = 16 * 1024;
+/// Longest lifetime a sealed envelope may claim, in seconds.
+pub const MAX_SEALED_TTL_S: u32 = 3600;
+/// Most hops a sealed envelope may have taken.
+pub const MAX_SEALED_HOPS: u8 = 2;
+/// Most recipient ids in one `SealedRecipients` frame.
+pub const MAX_RECIPIENTS_PER_FRAME: usize = 64;
+
+const ALL_MAGICS: [[u8; 4]; 11] = [
     HELLO_MAGIC,
     HAVE_MAGIC,
     WANT_MAGIC,
@@ -69,6 +109,10 @@ const ALL_MAGICS: [[u8; 4]; 7] = [
     MISS_MAGIC,
     REQUEST_MAGIC,
     RESPONSE_MAGIC,
+    SEALED_MAGIC,
+    SEALED_ACK_MAGIC,
+    SEALED_RECIPIENTS_MAGIC,
+    CALL_MAGIC,
 ];
 
 /// The id of one signed statement: exactly 32 bytes.
@@ -118,8 +162,73 @@ pub enum Status {
     Busy,
 }
 
+/// What a sealed envelope is for. It decides who may carry it and whether it
+/// may be held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealedScope {
+    /// A contact request or its acceptance, an invitation or its answer, a key
+    /// wrap. The recipient id is an identity key thumbprint. A stranger may
+    /// hand it in, and a holding forwarder may hold it. Wire byte 0.
+    Stranger,
+    /// A transient message to the members of a room, such as a call ring. The
+    /// recipient id is a room key thumbprint. Never accepted from a stranger,
+    /// never held. Wire byte 1.
+    RoomBody,
+}
+
+impl SealedScope {
+    fn byte(self) -> u8 {
+        match self {
+            SealedScope::Stranger => 0,
+            SealedScope::RoomBody => 1,
+        }
+    }
+
+    fn from_byte(b: u8) -> Result<Self, DecodeError> {
+        match b {
+            0 => Ok(SealedScope::Stranger),
+            1 => Ok(SealedScope::RoomBody),
+            _ => Err(DecodeError::BadScope),
+        }
+    }
+}
+
+/// What a node says about a sealed envelope it was handed. No reason is
+/// carried, on purpose: a refusal must not tell a stranger why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealedStatus {
+    /// The envelope reached a recipient this node answers for. Wire byte 0.
+    Delivered,
+    /// The envelope is held or was passed on. Wire byte 1.
+    Held,
+    /// The envelope was not taken. Wire byte 2.
+    Refused,
+}
+
+impl SealedStatus {
+    fn byte(self) -> u8 {
+        match self {
+            SealedStatus::Delivered => 0,
+            SealedStatus::Held => 1,
+            SealedStatus::Refused => 2,
+        }
+    }
+
+    fn from_byte(b: u8) -> Result<Self, DecodeError> {
+        match b {
+            0 => Ok(SealedStatus::Delivered),
+            1 => Ok(SealedStatus::Held),
+            2 => Ok(SealedStatus::Refused),
+            _ => Err(DecodeError::BadStatus),
+        }
+    }
+}
+
 /// One mesh frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is written by hand so a sealed envelope's bytes are never printed:
+/// they show as a length only.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Frame {
     /// The first frame on a link: the statements the receiver needs so
     /// nothing waits. Order is significant and is preserved. The sender lists
@@ -172,7 +281,7 @@ pub enum Frame {
         key_record: Arc<[u8]>,
         /// An opaque payload, possibly empty.
         payload: Vec<u8>,
-        /// The signature over `request_proof_preimage`. Never empty.
+        /// The signature over `join_proof::join_proof_preimage`. Never empty.
         proof: Vec<u8>,
     },
     /// The answer to a `Request`.
@@ -184,6 +293,126 @@ pub enum Frame {
         /// An opaque payload, possibly empty.
         payload: Vec<u8>,
     },
+    /// A sealed envelope: ciphertext from one party to one recipient key.
+    /// Nobody signs it and nobody on the way can read it; this module never
+    /// looks inside `bytes`.
+    Sealed {
+        /// Names the envelope, for duplicate suppression and for the ack.
+        id: [u8; 16],
+        /// The thumbprint of the recipient's key.
+        recipient: [u8; RECIPIENT_LEN],
+        /// The remaining lifetime in seconds, `1..=MAX_SEALED_TTL_S`.
+        ttl_s: u32,
+        /// How many hops the envelope has taken, `0..=MAX_SEALED_HOPS`.
+        hops: u8,
+        /// What the envelope is for.
+        scope: SealedScope,
+        /// The sealed bytes, one to `MAX_SEALED_LEN`.
+        bytes: Arc<[u8]>,
+    },
+    /// The answer to a `Sealed`.
+    SealedAck {
+        /// The id of the envelope this answers.
+        id: [u8; 16],
+        /// What became of it.
+        status: SealedStatus,
+    },
+    /// "I answer for these recipient ids." Sent by a node on an attributed
+    /// link; it replaces the previous set for that link.
+    SealedRecipients {
+        /// Up to `MAX_RECIPIENTS_PER_FRAME` ids, no repeats.
+        recipients: Vec<[u8; RECIPIENT_LEN]>,
+    },
+    /// One call message, carried whole and reliable. This module never looks
+    /// inside it: the call layer owns the layout.
+    Call {
+        /// One to `MAX_CALL_FRAME_LEN` bytes.
+        bytes: Vec<u8>,
+    },
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Frame::Hello { statements } => f
+                .debug_struct("Hello")
+                .field("statements", statements)
+                .finish(),
+            Frame::Have { entries } => f.debug_struct("Have").field("entries", entries).finish(),
+            Frame::Want { ids } => f.debug_struct("Want").field("ids", ids).finish(),
+            Frame::Row {
+                row_id,
+                statement_id,
+                statement,
+            } => f
+                .debug_struct("Row")
+                .field("row_id", row_id)
+                .field("statement_id", statement_id)
+                .field("statement", statement)
+                .finish(),
+            Frame::Miss {
+                ids,
+                retry_after_ms,
+            } => f
+                .debug_struct("Miss")
+                .field("ids", ids)
+                .field("retry_after_ms", retry_after_ms)
+                .finish(),
+            Frame::Request {
+                request_id,
+                kind,
+                key_record,
+                payload,
+                proof,
+            } => f
+                .debug_struct("Request")
+                .field("request_id", request_id)
+                .field("kind", kind)
+                .field("key_record", key_record)
+                .field("payload", payload)
+                .field("proof", proof)
+                .finish(),
+            Frame::Response {
+                request_id,
+                status,
+                payload,
+            } => f
+                .debug_struct("Response")
+                .field("request_id", request_id)
+                .field("status", status)
+                .field("payload", payload)
+                .finish(),
+            Frame::Sealed {
+                id,
+                recipient,
+                ttl_s,
+                hops,
+                scope,
+                bytes,
+            } => f
+                .debug_struct("Sealed")
+                .field("id", id)
+                .field("recipient", recipient)
+                .field("ttl_s", ttl_s)
+                .field("hops", hops)
+                .field("scope", scope)
+                .field("bytes_len", &bytes.len())
+                .finish(),
+            Frame::SealedAck { id, status } => f
+                .debug_struct("SealedAck")
+                .field("id", id)
+                .field("status", status)
+                .finish(),
+            Frame::SealedRecipients { recipients } => f
+                .debug_struct("SealedRecipients")
+                .field("recipients", recipients)
+                .finish(),
+            Frame::Call { bytes } => f
+                .debug_struct("Call")
+                .field("bytes_len", &bytes.len())
+                .finish(),
+        }
+    }
 }
 
 /// Why a frame was refused on encode. Nothing this node sends is refused by
@@ -208,6 +437,12 @@ pub enum EncodeError {
     /// A refusal name has a byte outside lowercase letters, digits and underscore.
     #[error("mesh frame refusal name is not allowed")]
     BadName,
+    /// A sealed envelope's lifetime is zero or over `MAX_SEALED_TTL_S`.
+    #[error("mesh frame sealed ttl is not allowed")]
+    BadTtl,
+    /// A sealed envelope has more than `MAX_SEALED_HOPS` hops.
+    #[error("mesh frame sealed hops are over the limit")]
+    BadHops,
 }
 
 /// Why a buffer was refused on decode.
@@ -247,6 +482,15 @@ pub enum DecodeError {
     /// letters, digits and underscore.
     #[error("mesh frame refusal name is not allowed")]
     BadName,
+    /// A sealed envelope's lifetime is zero or over `MAX_SEALED_TTL_S`.
+    #[error("mesh frame sealed ttl is not allowed")]
+    BadTtl,
+    /// A sealed envelope has more than `MAX_SEALED_HOPS` hops.
+    #[error("mesh frame sealed hops are over the limit")]
+    BadHops,
+    /// A sealed envelope's scope byte is not 0 or 1.
+    #[error("mesh frame sealed scope is not allowed")]
+    BadScope,
 }
 
 impl DecodeError {
@@ -262,6 +506,9 @@ impl DecodeError {
             DecodeError::RepeatedId => "mesh_frame_repeated_id",
             DecodeError::BadStatus => "mesh_frame_bad_status",
             DecodeError::BadName => "mesh_frame_bad_name",
+            DecodeError::BadTtl => "mesh_frame_bad_ttl",
+            DecodeError::BadHops => "mesh_frame_bad_hops",
+            DecodeError::BadScope => "mesh_frame_bad_scope",
         }
     }
 }
@@ -274,40 +521,10 @@ impl EncodeError {
             EncodeError::EmptyField { .. } => "mesh_frame_empty_field",
             EncodeError::RepeatedId => "mesh_frame_repeated_id",
             EncodeError::BadName => "mesh_frame_bad_name",
+            EncodeError::BadTtl => "mesh_frame_bad_ttl",
+            EncodeError::BadHops => "mesh_frame_bad_hops",
         }
     }
-}
-
-/// The bytes the sender's node key signs for a `Request`.
-///
-/// Layout: the ASCII label `ciris-edge/mesh-request/v1`, a zero byte, the
-/// 16-byte request id, `kind` as a big-endian u32, a u16 length and the
-/// recipient key id bytes, then the SHA-256 of the payload (32 bytes).
-///
-/// The label makes a signature over this preimage useless for any other
-/// purpose, because no other signed structure starts with it. A recipient key
-/// id that is empty or longer than `MAX_KEY_ID_LEN` is refused, never cut, so
-/// two different ids can never sign the same bytes.
-pub fn request_proof_preimage(
-    request_id: &[u8; 16],
-    kind: u32,
-    recipient_key_id: &str,
-    payload: &[u8],
-) -> Result<Vec<u8>, EncodeError> {
-    let key = recipient_key_id.as_bytes();
-    check_len(key.len(), MAX_KEY_ID_LEN, true, "recipient_key_id")?;
-    let key_len = u16::try_from(key.len()).map_err(|_| EncodeError::OverLimit {
-        field: "recipient_key_id",
-    })?;
-    let mut out = Vec::with_capacity(REQUEST_PROOF_LABEL.len() + 1 + 16 + 4 + 2 + key.len() + 32);
-    out.extend_from_slice(REQUEST_PROOF_LABEL);
-    out.push(0);
-    out.extend_from_slice(request_id);
-    out.extend_from_slice(&kind.to_be_bytes());
-    out.extend_from_slice(&key_len.to_be_bytes());
-    out.extend_from_slice(key);
-    out.extend_from_slice(&Sha256::digest(payload));
-    Ok(out)
 }
 
 /// True when `byte` may appear in a refusal name.
@@ -423,6 +640,7 @@ impl Frame {
         result
     }
 
+    #[allow(clippy::too_many_lines)]
     fn write_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         match self {
             Frame::Hello { statements } => {
@@ -515,6 +733,61 @@ impl Frame {
                 }
                 put_blob16(out, payload, MAX_OPAQUE_PAYLOAD, false, "payload")?;
             }
+            Frame::Sealed {
+                id,
+                recipient,
+                ttl_s,
+                hops,
+                scope,
+                bytes,
+            } => {
+                if *ttl_s == 0 || *ttl_s > MAX_SEALED_TTL_S {
+                    return Err(EncodeError::BadTtl);
+                }
+                if *hops > MAX_SEALED_HOPS {
+                    return Err(EncodeError::BadHops);
+                }
+                check_len(bytes.len(), MAX_SEALED_LEN, true, "sealed")?;
+                put_header(out, SEALED_MAGIC);
+                out.extend_from_slice(id);
+                out.extend_from_slice(recipient);
+                out.extend_from_slice(&ttl_s.to_be_bytes());
+                out.push(*hops);
+                out.push(scope.byte());
+                put_blob32(out, bytes, MAX_SEALED_LEN, true, "sealed")?;
+            }
+            Frame::SealedAck { id, status } => {
+                put_header(out, SEALED_ACK_MAGIC);
+                out.extend_from_slice(id);
+                out.push(status.byte());
+            }
+            Frame::SealedRecipients { recipients } => {
+                if recipients.len() > MAX_RECIPIENTS_PER_FRAME {
+                    return Err(EncodeError::OverLimit {
+                        field: "recipients",
+                    });
+                }
+                let count =
+                    u16::try_from(recipients.len()).map_err(|_| EncodeError::OverLimit {
+                        field: "recipients",
+                    })?;
+                let mut seen: HashSet<&[u8; RECIPIENT_LEN]> =
+                    HashSet::with_capacity(recipients.len());
+                for r in recipients {
+                    if !seen.insert(r) {
+                        return Err(EncodeError::RepeatedId);
+                    }
+                }
+                put_header(out, SEALED_RECIPIENTS_MAGIC);
+                out.extend_from_slice(&count.to_be_bytes());
+                for r in recipients {
+                    out.extend_from_slice(r);
+                }
+            }
+            Frame::Call { bytes } => {
+                put_header(out, CALL_MAGIC);
+                put_blob16(out, bytes, MAX_CALL_FRAME_LEN, true, "call")?;
+            }
         }
         Ok(())
     }
@@ -537,10 +810,15 @@ impl Frame {
             Frame::Miss { .. } => "mesh_miss",
             Frame::Request { .. } => "mesh_request",
             Frame::Response { .. } => "mesh_response",
+            Frame::Sealed { .. } => "mesh_sealed",
+            Frame::SealedAck { .. } => "mesh_sealed_ack",
+            Frame::SealedRecipients { .. } => "mesh_sealed_recipients",
+            Frame::Call { .. } => "mesh_call",
         }
     }
 
     /// Decode exactly one frame from the whole buffer.
+    #[allow(clippy::too_many_lines)]
     pub fn decode(bytes: &[u8]) -> Result<Frame, DecodeError> {
         let mut cur = Cursor { rest: bytes };
         let magic: [u8; 4] = cur
@@ -613,6 +891,54 @@ impl Frame {
                     payload,
                 }
             }
+            SEALED_MAGIC => {
+                let id = cur.request_id()?;
+                let recipient = cur.id32()?;
+                let ttl_s = cur.u32()?;
+                if ttl_s == 0 || ttl_s > MAX_SEALED_TTL_S {
+                    return Err(DecodeError::BadTtl);
+                }
+                let hops = cur.u8()?;
+                if hops > MAX_SEALED_HOPS {
+                    return Err(DecodeError::BadHops);
+                }
+                let scope = SealedScope::from_byte(cur.u8()?)?;
+                let bytes = cur.blob32(MAX_SEALED_LEN, true, "sealed")?;
+                Frame::Sealed {
+                    id,
+                    recipient,
+                    ttl_s,
+                    hops,
+                    scope,
+                    bytes,
+                }
+            }
+            SEALED_ACK_MAGIC => {
+                let id = cur.request_id()?;
+                let status = SealedStatus::from_byte(cur.u8()?)?;
+                Frame::SealedAck { id, status }
+            }
+            SEALED_RECIPIENTS_MAGIC => {
+                let count = usize::from(cur.u16()?);
+                if count > MAX_RECIPIENTS_PER_FRAME {
+                    return Err(DecodeError::OverLimit {
+                        field: "recipients",
+                    });
+                }
+                let mut recipients = Vec::with_capacity(count.min(cur.rest.len() / RECIPIENT_LEN));
+                let mut seen: HashSet<[u8; RECIPIENT_LEN]> = HashSet::new();
+                for _ in 0..count {
+                    let r = cur.id32()?;
+                    if !seen.insert(r) {
+                        return Err(DecodeError::RepeatedId);
+                    }
+                    recipients.push(r);
+                }
+                Frame::SealedRecipients { recipients }
+            }
+            CALL_MAGIC => Frame::Call {
+                bytes: cur.blob16(MAX_CALL_FRAME_LEN, true, "call")?,
+            },
             _ => return Err(DecodeError::UnknownMagic),
         };
         if !cur.rest.is_empty() {
@@ -789,6 +1115,10 @@ impl<'a> Cursor<'a> {
 // ------------------------------------------------------------------ tests
 
 #[cfg(test)]
+#[path = "frame_call_tests.rs"]
+mod call_tests;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
@@ -892,7 +1222,41 @@ mod tests {
                 status: Status::Busy,
                 payload: vec![],
             },
+            Frame::Sealed {
+                id: [0x31; 16],
+                recipient: [0x32; 32],
+                ttl_s: 60,
+                hops: 1,
+                scope: SealedScope::RoomBody,
+                bytes: arc(&[1, 2, 3]),
+            },
+            Frame::SealedAck {
+                id: [0x33; 16],
+                status: SealedStatus::Held,
+            },
+            Frame::SealedRecipients {
+                recipients: vec![[1; 32], [2; 32]],
+            },
         ]
+    }
+
+    /// Catches a statement bound that drifts from the specification: a row's
+    /// payload is 1 MiB, and the bound adds 16 KiB for signatures and headers.
+    /// A `Row` carries a statement of exactly that length and one more is
+    /// refused; a `Hello` cannot carry it (its total is `MAX_HELLO_LEN`).
+    #[test]
+    fn the_statement_bound_is_one_mib_plus_sixteen_kib() {
+        assert_eq!(MAX_STATEMENT_LEN, 1_048_576 + 16_384);
+        let full = Frame::Row {
+            row_id: rid(1),
+            statement_id: sid(1),
+            statement: arc(&vec![7; MAX_STATEMENT_LEN]),
+        };
+        let bytes = full.encode().unwrap();
+        assert_eq!(Frame::decode(&bytes).unwrap(), full);
+        over_limit_enc(&Frame::Hello {
+            statements: vec![hs(1, &vec![1; MAX_STATEMENT_LEN])],
+        });
     }
 
     /// Frames at the minimum size and at every limit exactly.
@@ -942,6 +1306,28 @@ mod tests {
                 status: Status::Refused("a".repeat(MAX_NAME_LEN)),
                 payload: vec![8; MAX_OPAQUE_PAYLOAD],
             },
+            Frame::Sealed {
+                id: [0xFF; 16],
+                recipient: [0xFF; 32],
+                ttl_s: MAX_SEALED_TTL_S,
+                hops: MAX_SEALED_HOPS,
+                scope: SealedScope::RoomBody,
+                bytes: arc(&vec![9; MAX_SEALED_LEN]),
+            },
+            Frame::Sealed {
+                id: [0; 16],
+                recipient: [0; 32],
+                ttl_s: 1,
+                hops: 0,
+                scope: SealedScope::Stranger,
+                bytes: arc(&[1]),
+            },
+            Frame::SealedRecipients {
+                recipients: (0..MAX_RECIPIENTS_PER_FRAME)
+                    .map(|i| [u8::try_from(i).unwrap(); 32])
+                    .collect(),
+            },
+            Frame::SealedRecipients { recipients: vec![] },
         ]
     }
 
@@ -1367,74 +1753,43 @@ mod tests {
                 },
                 [&b"CRSP"[..], &[0x01], &[0x22; 16], &[2, 0, 0]].concat(),
             ),
+            (
+                Frame::Sealed {
+                    id: [0x31; 16],
+                    recipient: [0x32; 32],
+                    ttl_s: 60,
+                    hops: 1,
+                    scope: SealedScope::RoomBody,
+                    bytes: arc(&[7, 8]),
+                },
+                [
+                    &b"CSEV"[..],
+                    &[0x01],
+                    &[0x31; 16],
+                    &[0x32; 32],
+                    &[0, 0, 0, 60, 1, 1],
+                    &[0, 0, 0, 2, 7, 8],
+                ]
+                .concat(),
+            ),
+            (
+                Frame::SealedAck {
+                    id: [0x33; 16],
+                    status: SealedStatus::Refused,
+                },
+                [&b"CSEA"[..], &[0x01], &[0x33; 16], &[2]].concat(),
+            ),
+            (
+                Frame::SealedRecipients {
+                    recipients: vec![[1; 32], [2; 32]],
+                },
+                [&b"CSER"[..], &[0x01, 0, 2], &[1; 32], &[2; 32]].concat(),
+            ),
         ];
         for (f, golden) in cases {
             assert_eq!(f.encode().unwrap(), golden, "{}", f.kind_name());
             assert_eq!(Frame::decode(&golden).unwrap(), f);
         }
-    }
-
-    fn hex(s: &str) -> Vec<u8> {
-        (0..s.len() / 2)
-            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
-            .collect()
-    }
-
-    /// Catches a change to the preimage layout, or an input that the
-    /// signature would not cover.
-    #[test]
-    fn the_request_proof_preimage_is_exact_and_covers_every_input() {
-        let rq = [0x33u8; 16];
-        let got = request_proof_preimage(&rq, 5, "abc", b"hello").unwrap();
-        let want = [
-            &b"ciris-edge/mesh-request/v1"[..],
-            &[0],
-            &[0x33; 16],
-            &[0, 0, 0, 5],
-            &[0, 3, b'a', b'b', b'c'],
-            &hex("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"),
-        ]
-        .concat();
-        assert_eq!(got, want);
-        let mut rq2 = rq;
-        rq2[15] ^= 1;
-        assert_ne!(
-            got,
-            request_proof_preimage(&rq2, 5, "abc", b"hello").unwrap()
-        );
-        assert_ne!(
-            got,
-            request_proof_preimage(&rq, 6, "abc", b"hello").unwrap()
-        );
-        assert_ne!(
-            got,
-            request_proof_preimage(&rq, 5, "abd", b"hello").unwrap()
-        );
-        assert_ne!(
-            got,
-            request_proof_preimage(&rq, 5, "abc", b"hellp").unwrap()
-        );
-        assert!(request_proof_preimage(&rq, 5, &"k".repeat(MAX_KEY_ID_LEN), b"").is_ok());
-    }
-
-    /// Catches a preimage that cuts or accepts a recipient key id it should
-    /// refuse, which would let two ids sign the same bytes.
-    #[test]
-    fn a_proof_preimage_refuses_an_empty_or_over_long_key_id_instead_of_cutting_it() {
-        let rq = [0u8; 16];
-        assert_eq!(
-            request_proof_preimage(&rq, 0, "", b""),
-            Err(EncodeError::EmptyField {
-                field: "recipient_key_id"
-            })
-        );
-        let long = "k".repeat(MAX_KEY_ID_LEN + 1);
-        assert_eq!(
-            request_proof_preimage(&rq, 0, &long, b""),
-            Err(EncodeError::OverLimit {
-                field: "recipient_key_id"
-            })
-        );
     }
 
     /// Catches an unknown magic or version being let through, and the
@@ -1491,6 +1846,115 @@ mod tests {
         }
     }
 
+    /// Catches a sealed frame that lets through a zero or long lifetime, too
+    /// many hops, an empty or long body, an unknown ack byte, or a repeated
+    /// or over-long recipient list.
+    #[test]
+    fn sealed_frames_refuse_every_out_of_range_field() {
+        let sealed = |ttl_s: u32, hops: u8, len: usize| Frame::Sealed {
+            id: [1; 16],
+            recipient: [2; 32],
+            ttl_s,
+            hops,
+            scope: SealedScope::Stranger,
+            bytes: arc(&vec![3; len]),
+        };
+        assert_eq!(sealed(0, 0, 1).encode(), Err(EncodeError::BadTtl));
+        assert_eq!(
+            sealed(MAX_SEALED_TTL_S + 1, 0, 1).encode(),
+            Err(EncodeError::BadTtl)
+        );
+        assert_eq!(
+            sealed(1, MAX_SEALED_HOPS + 1, 1).encode(),
+            Err(EncodeError::BadHops)
+        );
+        assert!(matches!(
+            sealed(1, 0, 0).encode(),
+            Err(EncodeError::EmptyField { .. })
+        ));
+        assert!(matches!(
+            sealed(1, 0, MAX_SEALED_LEN + 1).encode(),
+            Err(EncodeError::OverLimit { .. })
+        ));
+        let good = sealed(60, 1, 2).encode().unwrap();
+        // ttl at bytes 53..57, hops at 57, scope at 58, length at 59..63.
+        let mut b = good.clone();
+        b[53..57].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(Frame::decode(&b), Err(DecodeError::BadTtl));
+        b[53..57].copy_from_slice(&(MAX_SEALED_TTL_S + 1).to_be_bytes());
+        assert_eq!(Frame::decode(&b), Err(DecodeError::BadTtl));
+        let mut b = good.clone();
+        b[57] = MAX_SEALED_HOPS + 1;
+        assert_eq!(Frame::decode(&b), Err(DecodeError::BadHops));
+        let mut b = good.clone();
+        for bad in 2..=255u8 {
+            b[58] = bad;
+            assert_eq!(Frame::decode(&b), Err(DecodeError::BadScope));
+        }
+        let mut b = good.clone();
+        b[59..63].copy_from_slice(&0u32.to_be_bytes());
+        b.truncate(63);
+        assert!(matches!(
+            Frame::decode(&b),
+            Err(DecodeError::EmptyField { .. })
+        ));
+        let mut b = good.clone();
+        b[59..63].copy_from_slice(&u32::try_from(MAX_SEALED_LEN + 1).unwrap().to_be_bytes());
+        assert!(matches!(
+            Frame::decode(&b),
+            Err(DecodeError::OverLimit { .. })
+        ));
+        let mut b = good;
+        b.push(0);
+        assert_eq!(Frame::decode(&b), Err(DecodeError::TrailingBytes));
+
+        let ack = Frame::SealedAck {
+            id: [4; 16],
+            status: SealedStatus::Delivered,
+        }
+        .encode()
+        .unwrap();
+        for bad in 3..=255u8 {
+            let mut b = ack.clone();
+            *b.last_mut().unwrap() = bad;
+            assert_eq!(Frame::decode(&b), Err(DecodeError::BadStatus));
+        }
+
+        let dup = Frame::SealedRecipients {
+            recipients: vec![[1; 32], [1; 32]],
+        };
+        assert_eq!(dup.encode(), Err(EncodeError::RepeatedId));
+        let many = Frame::SealedRecipients {
+            recipients: (0..=MAX_RECIPIENTS_PER_FRAME)
+                .map(|i| [u8::try_from(i).unwrap(); 32])
+                .collect(),
+        };
+        assert!(matches!(many.encode(), Err(EncodeError::OverLimit { .. })));
+        let mut raw = [&b"CSER"[..], &[0x01, 0, 2], &[1; 32], &[1; 32]].concat();
+        assert_eq!(Frame::decode(&raw), Err(DecodeError::RepeatedId));
+        raw = [&b"CSER"[..], &[0x01, 0, 65]].concat();
+        assert!(matches!(
+            Frame::decode(&raw),
+            Err(DecodeError::OverLimit { .. })
+        ));
+    }
+
+    /// Catches a `Debug` that prints a sealed envelope's bytes.
+    #[test]
+    fn a_sealed_frame_debug_never_shows_its_bytes() {
+        let f = Frame::Sealed {
+            id: [1; 16],
+            recipient: [2; 32],
+            ttl_s: 5,
+            hops: 0,
+            scope: SealedScope::Stranger,
+            bytes: arc(&[0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD]),
+        };
+        let text = format!("{f:?}");
+        assert!(text.contains("bytes_len: 6"));
+        assert!(!text.contains("222") && !text.contains("173"));
+    }
+
     /// Catches a decoder that panics on arbitrary input.
     #[test]
     fn twenty_thousand_pseudo_random_byte_strings_never_panic_the_decoder() {
@@ -1509,6 +1973,20 @@ mod tests {
             }
             let _ = Frame::decode(&buf);
         }
+    }
+
+    /// Catches a Row overhead constant that drifts from the encoder, or a
+    /// largest statement that no longer fits one link message (H13, test 35).
+    #[test]
+    fn the_largest_statement_plus_its_row_frame_header_fits_one_link_message() {
+        let f = Frame::Row {
+            row_id: RowId([1; ID_LEN]),
+            statement_id: StatementId([2; ID_LEN]),
+            statement: arc(&vec![3; MAX_STATEMENT_LEN]),
+        };
+        let bytes = f.encode().unwrap();
+        assert_eq!(bytes.len(), MAX_STATEMENT_LEN + ROW_FRAME_OVERHEAD);
+        assert!(bytes.len() <= crate::mesh::link::MAX_MESSAGE);
     }
 
     /// Catches a codec that clamps or rejects a class byte it does not know:
@@ -1602,6 +2080,37 @@ mod tests {
                         request_id,
                         status,
                         payload
+                    }),
+                (
+                    any::<[u8; 16]>(),
+                    any::<[u8; 32]>(),
+                    1..=MAX_SEALED_TTL_S,
+                    0..=MAX_SEALED_HOPS,
+                    prop_oneof![Just(SealedScope::Stranger), Just(SealedScope::RoomBody)],
+                    arb_bytes(MAX_SEALED_LEN, 1)
+                )
+                    .prop_map(|(id, recipient, ttl_s, hops, scope, b)| {
+                        Frame::Sealed {
+                            id,
+                            recipient,
+                            ttl_s,
+                            hops,
+                            scope,
+                            bytes: Arc::from(b),
+                        }
+                    }),
+                (
+                    any::<[u8; 16]>(),
+                    prop_oneof![
+                        Just(SealedStatus::Delivered),
+                        Just(SealedStatus::Held),
+                        Just(SealedStatus::Refused)
+                    ]
+                )
+                    .prop_map(|(id, status)| Frame::SealedAck { id, status }),
+                proptest::collection::hash_set(any::<[u8; 32]>(), 0..=MAX_RECIPIENTS_PER_FRAME)
+                    .prop_map(|s| Frame::SealedRecipients {
+                        recipients: s.into_iter().collect()
                     }),
             ]
         }

@@ -1,0 +1,1480 @@
+//! The call wire: one chunk per datagram, and the reliable control frames.
+//!
+//! Two shapes live here, and both are fixed binary. There is no JSON and no
+//! serde. All integers are big-endian. A decoder checks every length against its
+//! limit and against the bytes that remain before it takes anything.
+//!
+//! **A chunk** rides alone in one link datagram, byte for byte as the older
+//! wire had it:
+//!
+//! ```text
+//! off  len  field
+//! 0    32   stream_id
+//! 32   8    epoch         the room key's epoch number
+//! 40   8    chunk_seq     (from 0 in each epoch)
+//! 48   1    codec_id      0x01 scalable, 0x04 temporal-layered, 0xFF opaque
+//! 49   1    spatial
+//! 50   1    temporal
+//! 51   1    quality
+//! 52   n    outer hop AEAD over (inner ciphertext with tag || 72-byte trailer),
+//!           with its 16-byte tag
+//! ```
+//!
+//! The trailer is `source_ms u64 || Ed25519 signature 64`. There is no form
+//! byte. The header is not an AEAD input.
+//!
+//! **A control message** rides whole and reliable inside `Frame::Call`:
+//! `version 0x01 || kind || body`, with one fixed body layout per kind.
+
+use thiserror::Error;
+
+use super::types::{CodecClass, Layer, RefuseReason, Role, ShedReason, StreamId};
+
+/// Bytes of a chunk header.
+pub const HEADER_LEN: usize = 52;
+/// Bytes of the trailer: the source time and the signature.
+pub const TRAILER_LEN: usize = 72;
+/// Bytes of the AEAD tag each seal ends in.
+pub const TAG_LEN: usize = 16;
+/// Bytes a chunk adds to its media: header, two tags and the trailer.
+pub const CHUNK_OVERHEAD: usize = HEADER_LEN + TAG_LEN + TAG_LEN + TRAILER_LEN;
+/// The plaintext of the link seal's datagram lane at the base MTU. Every chunk
+/// is cut to this, never to the current link's size, so a relay can forward it
+/// onto any link unchanged.
+pub const BASE_CHUNK_PLAINTEXT: usize = 401;
+/// The media bytes one chunk carries at the base budget.
+pub const BASE_FRAME_BUDGET: usize = BASE_CHUNK_PLAINTEXT - CHUNK_OVERHEAD;
+/// The shortest chunk: a header and two tags (an empty media frame, no trailer
+/// room is checked here; the trailer is checked after the outer open).
+pub const MIN_CHUNK_LEN: usize = HEADER_LEN + 2 * TAG_LEN;
+/// The longest chunk, which is the base plaintext.
+pub const MAX_CHUNK_LEN: usize = BASE_CHUNK_PLAINTEXT;
+/// The shortest outer plaintext: an inner tag and the trailer.
+pub const MIN_OPENED_LEN: usize = TAG_LEN + TRAILER_LEN;
+
+/// The version byte of a control message.
+pub const CALL_VERSION: u8 = 0x01;
+/// The longest control message, which is the longest `Frame::Call` body.
+pub const MAX_CALL_MESSAGE: usize = crate::mesh::frame::MAX_CALL_FRAME_LEN;
+/// Bytes a control message adds before its body: the version and the kind.
+pub const CALL_PREFIX_LEN: usize = 2;
+/// The longest binding a `Binding` message carries.
+pub const MAX_BINDING_LEN: usize = 8192;
+const _: () = assert!(MAX_BINDING_LEN + CALL_PREFIX_LEN <= MAX_CALL_MESSAGE);
+/// Bytes of a backlog stamp.
+pub const STAMP_LEN: usize = 124;
+/// The most ancestors an OFFER names (depth is at most 3).
+pub const MAX_ANCESTORS: usize = 3;
+
+const KIND_BINDING: u8 = 0x01;
+const KIND_SUBSCRIBE: u8 = 0x02;
+const KIND_UNSUBSCRIBE: u8 = 0x03;
+const KIND_ADMIT: u8 = 0x04;
+const KIND_REFUSE: u8 = 0x05;
+const KIND_SHED: u8 = 0x06;
+const KIND_OFFER: u8 = 0x07;
+const KIND_STAMP: u8 = 0x08;
+
+/// Why a chunk or a control message was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum WireError {
+    /// The chunk is shorter than a header and two tags.
+    #[error("call chunk is too short")]
+    ChunkTooShort,
+    /// The chunk is longer than the base plaintext.
+    #[error("call chunk is too long")]
+    ChunkTooLong,
+    /// A header field is off its rule: an unknown codec byte, or a layer the
+    /// codec class may not carry.
+    #[error("call chunk header field {field} is malformed")]
+    HeaderMalformed {
+        /// Which field.
+        field: &'static str,
+    },
+    /// The control message ends before its body does.
+    #[error("call message is truncated")]
+    Truncated,
+    /// Bytes remain after the control message.
+    #[error("call message has trailing bytes")]
+    TrailingBytes,
+    /// The version byte is not 0x01.
+    #[error("call message version is unknown")]
+    VersionUnknown,
+    /// The kind byte is not one this build knows.
+    #[error("call message kind is unknown")]
+    KindUnknown,
+    /// A length or count is over its limit.
+    #[error("call message field {field} is over its limit")]
+    OverLimit {
+        /// Which field.
+        field: &'static str,
+    },
+    /// A field that must not be empty is empty.
+    #[error("call message field {field} is empty")]
+    EmptyField {
+        /// Which field.
+        field: &'static str,
+    },
+    /// A field holds a value off its rule: a reserved bit set, or an unknown
+    /// role or reason byte.
+    #[error("call message field {field} is not allowed")]
+    FieldInvalid {
+        /// Which field.
+        field: &'static str,
+    },
+}
+
+impl WireError {
+    /// A stable lowercase token for telemetry.
+    pub const fn token(&self) -> &'static str {
+        match self {
+            WireError::ChunkTooShort => "call_chunk_too_short",
+            WireError::ChunkTooLong => "call_chunk_too_long",
+            WireError::HeaderMalformed { .. } => "call_header_malformed",
+            WireError::Truncated => "call_message_truncated",
+            WireError::TrailingBytes => "call_message_trailing_bytes",
+            WireError::VersionUnknown => "call_message_version_unknown",
+            WireError::KindUnknown => "call_message_kind_unknown",
+            WireError::OverLimit { .. } => "call_message_over_limit",
+            WireError::EmptyField { .. } => "call_message_empty_field",
+            WireError::FieldInvalid { .. } => "call_message_field_invalid",
+        }
+    }
+}
+
+// ---------------------------------------------------------------- chunks
+
+/// The header of a chunk, parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkHeader {
+    /// The stream the chunk belongs to.
+    pub stream: StreamId,
+    /// The epoch of the room key the chunk is sealed under.
+    pub epoch: u64,
+    /// The chunk's number in its epoch, from 0.
+    pub seq: u64,
+    /// The layer class.
+    pub codec: CodecClass,
+    /// The layer cell.
+    pub layer: Layer,
+}
+
+/// A chunk parsed once. Holding one proves the layout checks passed.
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkRef<'a> {
+    /// The parsed header.
+    pub header: ChunkHeader,
+    /// The 52 header bytes as they arrived.
+    pub header_bytes: &'a [u8; HEADER_LEN],
+    /// The outer ciphertext with its tag. At least 32 bytes.
+    pub sealed: &'a [u8],
+}
+
+/// Parse one chunk. The proof that the layout checks passed is the returned type.
+///
+/// The checks run in this order: the length, the codec byte, the layer rule.
+pub fn parse_chunk(bytes: &[u8]) -> Result<ChunkRef<'_>, WireError> {
+    if bytes.len() < MIN_CHUNK_LEN {
+        return Err(WireError::ChunkTooShort);
+    }
+    if bytes.len() > MAX_CHUNK_LEN {
+        return Err(WireError::ChunkTooLong);
+    }
+    let (head, sealed) = bytes.split_at(HEADER_LEN);
+    let header_bytes: &[u8; HEADER_LEN] = head.try_into().map_err(|_| WireError::ChunkTooShort)?;
+    let mut cur = Reader { rest: head };
+    let stream = StreamId(cur.array32()?);
+    let epoch = cur.u64()?;
+    let seq = cur.u64()?;
+    let codec =
+        CodecClass::from_byte(cur.u8()?).ok_or(WireError::HeaderMalformed { field: "codec" })?;
+    let layer = Layer {
+        spatial: cur.u8()?,
+        temporal: cur.u8()?,
+        quality: cur.u8()?,
+    };
+    if !codec.allows(layer) {
+        return Err(WireError::HeaderMalformed { field: "layer" });
+    }
+    Ok(ChunkRef {
+        header: ChunkHeader {
+            stream,
+            epoch,
+            seq,
+            codec,
+            layer,
+        },
+        header_bytes,
+        sealed,
+    })
+}
+
+/// Write the 52 header bytes of `h`. The header is not checked; use
+/// [`write_chunk`] to refuse a header the parser would refuse.
+pub fn write_header(h: &ChunkHeader, out: &mut [u8; HEADER_LEN]) {
+    let mut at = 0usize;
+    let mut put = |src: &[u8]| {
+        if let Some(dst) = out.get_mut(at..at + src.len()) {
+            dst.copy_from_slice(src);
+        }
+        at += src.len();
+    };
+    put(&h.stream.0);
+    put(&h.epoch.to_be_bytes());
+    put(&h.seq.to_be_bytes());
+    put(&[
+        h.codec.byte(),
+        h.layer.spatial,
+        h.layer.temporal,
+        h.layer.quality,
+    ]);
+}
+
+/// Append one whole chunk: the header and the outer ciphertext.
+///
+/// It refuses what [`parse_chunk`] would refuse, so nothing this node sends is
+/// refused by an honest receiver. On an error nothing is left appended.
+pub fn write_chunk(h: &ChunkHeader, sealed: &[u8], out: &mut Vec<u8>) -> Result<(), WireError> {
+    if !h.codec.allows(h.layer) {
+        return Err(WireError::HeaderMalformed { field: "layer" });
+    }
+    if sealed.len() < 2 * TAG_LEN {
+        return Err(WireError::ChunkTooShort);
+    }
+    if HEADER_LEN + sealed.len() > MAX_CHUNK_LEN {
+        return Err(WireError::ChunkTooLong);
+    }
+    let mut head = [0u8; HEADER_LEN];
+    write_header(h, &mut head);
+    out.extend_from_slice(&head);
+    out.extend_from_slice(sealed);
+    Ok(())
+}
+
+/// Split what the outer open returned into the inner ciphertext and the
+/// trailer. `None` when it is too short to hold an inner tag and a trailer.
+pub fn split_opened(opened: &[u8]) -> Option<(&[u8], &[u8; TRAILER_LEN])> {
+    if opened.len() < MIN_OPENED_LEN {
+        return None;
+    }
+    let (inner, tail) = opened.split_at(opened.len() - TRAILER_LEN);
+    Some((inner, tail.try_into().ok()?))
+}
+
+/// The publisher's source time in milliseconds, from a trailer.
+pub fn trailer_source_ms(t: &[u8; TRAILER_LEN]) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(t.get(..8).unwrap_or(&[0u8; 8]));
+    u64::from_be_bytes(b)
+}
+
+/// The 64-byte signature in a trailer.
+pub fn trailer_signature(t: &[u8; TRAILER_LEN]) -> [u8; 64] {
+    let mut s = [0u8; 64];
+    s.copy_from_slice(t.get(8..).unwrap_or(&[0u8; 64]));
+    s
+}
+
+// ----------------------------------------------------------- control frames
+
+/// The wire length of an OFFER with no ancestors: `ver || kind || stream 32 ||
+/// depth || flags || headroom 8 || fwd_headroom 8 || latency 4 || age 4 || n`.
+pub const OFFER_BASE_LEN: usize = 2 + 32 + 1 + 1 + 8 + 8 + 4 + 4 + 1;
+
+/// The length of `f` on the wire (`ver ‖ kind ‖ body`), for the arithmetic
+/// that budgets control traffic. A binding is its own length plus the header.
+#[must_use]
+pub fn wire_len(f: &CallFrameOwned) -> usize {
+    match f {
+        CallFrameOwned::Binding(b) => 2 + b.len(),
+        // stream ‖ role ‖ flags ‖ three maxima; stream ‖ reason ‖ retry_after.
+        CallFrameOwned::Subscribe(_) | CallFrameOwned::Refuse(_) => 2 + 32 + 5,
+        CallFrameOwned::Unsubscribe(_) => 2 + 32,
+        // stream ‖ role; stream ‖ reason.
+        CallFrameOwned::Admit(..) | CallFrameOwned::Shed(_) => 2 + 32 + 1,
+        CallFrameOwned::Offer(o) => OFFER_BASE_LEN + 16 * o.ancestors.len(),
+        CallFrameOwned::Stamp(_) => 2 + STAMP_LEN,
+    }
+}
+
+/// An ancestor on the wire: the first 16 bytes of `SHA-256(key id)`.
+pub type AncestorHash = [u8; 16];
+
+/// SUBSCRIBE `flags` bit 0: the requester can itself forward (it may use the
+/// forwarder reserve).
+pub const SUBSCRIBE_FORWARD_CAPABLE: u8 = 0b0000_0001;
+
+/// OFFER `flags` bit 0: this member offers to relay (policy; the old RELAY
+/// capability bit).
+pub const OFFER_RELAYS: u8 = 0b0000_0001;
+/// OFFER `flags` bit 1: this member is itself receiving the stream
+/// (always set for its publisher).
+pub const OFFER_FORWARDING: u8 = 0b0000_0010;
+
+/// Kind 0x02: ask a parent for a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subscribe {
+    /// The stream.
+    pub stream: StreamId,
+    /// Primary (the full stream) or standby (the warm audio-only copy).
+    pub role: Role,
+    /// [`SUBSCRIBE_FORWARD_CAPABLE`] and reserved bits (zero).
+    pub flags: u8,
+    /// The most spatial layer the requester takes (255 with the others: all).
+    pub max_spatial: u8,
+    /// The most temporal layer.
+    pub max_temporal: u8,
+    /// The most quality layer.
+    pub max_quality: u8,
+}
+
+/// Kind 0x05: a parent's refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refuse {
+    /// The stream.
+    pub stream: StreamId,
+    /// Why.
+    pub reason: RefuseReason,
+    /// Do not ask again before this many ms.
+    pub retry_after_ms: u32,
+}
+
+/// Kind 0x06: a parent drops a child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shed {
+    /// The stream.
+    pub stream: StreamId,
+    /// Why.
+    pub reason: ShedReason,
+}
+
+/// Kind 0x07: a forwarder's periodic advertisement of a stream it serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    /// The stream.
+    pub stream: StreamId,
+    /// The offerer's depth (the publisher is 0).
+    pub depth: u8,
+    /// [`OFFER_RELAYS`] | [`OFFER_FORWARDING`].
+    pub flags: u8,
+    /// Admission headroom for a new primary (bits/s); 0 is full.
+    pub headroom_bps: u64,
+    /// The headroom a forward-capable primary could get.
+    pub fwd_headroom_bps: u64,
+    /// Latency from the publisher to the offerer (ms).
+    pub upstream_latency_ms: u32,
+    /// Age of the uplink estimate the headroom was computed from (ms).
+    pub estimate_age_ms: u32,
+    /// The offerer's ancestry, root first, at most [`MAX_ANCESTORS`].
+    pub ancestors: Vec<AncestorHash>,
+}
+
+/// One control frame, borrowed from the bytes it was decoded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallFrame<'a> {
+    /// Kind 0x01: a whole hybrid-signed binding. The tree never reads it.
+    Binding(&'a [u8]),
+    /// Kind 0x02.
+    Subscribe(Subscribe),
+    /// Kind 0x03.
+    Unsubscribe(StreamId),
+    /// Kind 0x04.
+    Admit(StreamId, Role),
+    /// Kind 0x05.
+    Refuse(Refuse),
+    /// Kind 0x06.
+    Shed(Shed),
+    /// Kind 0x07.
+    Offer(Offer),
+    /// Kind 0x08: a backlog stamp, forwarded byte for byte.
+    Stamp(&'a [u8; STAMP_LEN]),
+}
+
+/// The owned form, for what the tree sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallFrameOwned {
+    /// Kind 0x01.
+    Binding(Vec<u8>),
+    /// Kind 0x02.
+    Subscribe(Subscribe),
+    /// Kind 0x03.
+    Unsubscribe(StreamId),
+    /// Kind 0x04.
+    Admit(StreamId, Role),
+    /// Kind 0x05.
+    Refuse(Refuse),
+    /// Kind 0x06.
+    Shed(Shed),
+    /// Kind 0x07.
+    Offer(Offer),
+    /// Kind 0x08.
+    Stamp(Box<[u8; STAMP_LEN]>),
+}
+
+impl CallFrameOwned {
+    /// The borrowed view.
+    #[must_use]
+    pub fn as_frame(&self) -> CallFrame<'_> {
+        match self {
+            Self::Binding(b) => CallFrame::Binding(b),
+            Self::Subscribe(s) => CallFrame::Subscribe(*s),
+            Self::Unsubscribe(s) => CallFrame::Unsubscribe(*s),
+            Self::Admit(s, r) => CallFrame::Admit(*s, *r),
+            Self::Refuse(r) => CallFrame::Refuse(*r),
+            Self::Shed(s) => CallFrame::Shed(*s),
+            Self::Offer(o) => CallFrame::Offer(o.clone()),
+            Self::Stamp(b) => CallFrame::Stamp(b),
+        }
+    }
+}
+
+impl CallFrame<'_> {
+    /// A fixed lowercase token naming the kind, for telemetry.
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            CallFrame::Binding(_) => "call_binding",
+            CallFrame::Subscribe(_) => "call_subscribe",
+            CallFrame::Unsubscribe(_) => "call_unsubscribe",
+            CallFrame::Admit(..) => "call_admit",
+            CallFrame::Refuse(_) => "call_refuse",
+            CallFrame::Shed(_) => "call_shed",
+            CallFrame::Offer(_) => "call_offer",
+            CallFrame::Stamp(_) => "call_stamp",
+        }
+    }
+
+    /// The owned form.
+    #[must_use]
+    pub fn to_owned_frame(&self) -> CallFrameOwned {
+        match self {
+            Self::Binding(b) => CallFrameOwned::Binding(b.to_vec()),
+            Self::Subscribe(s) => CallFrameOwned::Subscribe(*s),
+            Self::Unsubscribe(s) => CallFrameOwned::Unsubscribe(*s),
+            Self::Admit(s, r) => CallFrameOwned::Admit(*s, *r),
+            Self::Refuse(r) => CallFrameOwned::Refuse(*r),
+            Self::Shed(s) => CallFrameOwned::Shed(*s),
+            Self::Offer(o) => CallFrameOwned::Offer(o.clone()),
+            Self::Stamp(b) => CallFrameOwned::Stamp(Box::new(**b)),
+        }
+    }
+}
+
+/// The fields of a backlog stamp, read off its 124 bytes. This is layout
+/// only: the signature is the auth layer's to verify against the stream's
+/// bound chunk key before a stamp reaches the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StampFields {
+    /// The stream.
+    pub stream: StreamId,
+    /// Its epoch.
+    pub epoch: u64,
+    /// The publisher's clock when it stamped (UNIX ms).
+    pub sent_ms: u64,
+    /// Its uplink backlog then (ms).
+    pub backlog_ms: u32,
+    /// The highest chunk_seq it had sealed then.
+    pub last_sealed_seq: u64,
+}
+
+impl StampFields {
+    /// Read the fields.
+    #[must_use]
+    pub fn read(b: &[u8; STAMP_LEN]) -> Self {
+        let u64_at = |i: usize| {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(&b[i..i + 8]);
+            u64::from_be_bytes(a)
+        };
+        let mut stream = [0u8; 32];
+        stream.copy_from_slice(&b[..32]);
+        let mut bl = [0u8; 4];
+        bl.copy_from_slice(&b[48..52]);
+        Self {
+            stream: StreamId(stream),
+            epoch: u64_at(32),
+            sent_ms: u64_at(40),
+            backlog_ms: u32::from_be_bytes(bl),
+            last_sealed_seq: u64_at(52),
+        }
+    }
+
+    /// Write the fields with an all-zero signature (tests, and the auth
+    /// layer's own signing builds on the same layout).
+    #[must_use]
+    pub fn write_unsigned(&self) -> [u8; STAMP_LEN] {
+        let mut v = [0u8; STAMP_LEN];
+        v[..32].copy_from_slice(&self.stream.0);
+        v[32..40].copy_from_slice(&self.epoch.to_be_bytes());
+        v[40..48].copy_from_slice(&self.sent_ms.to_be_bytes());
+        v[48..52].copy_from_slice(&self.backlog_ms.to_be_bytes());
+        v[52..60].copy_from_slice(&self.last_sealed_seq.to_be_bytes());
+        v
+    }
+}
+
+/// Append the encoding of `f`. It refuses a value that breaks a limit, so
+/// nothing this node sends is refused by an honest decoder. On an error nothing
+/// is left appended.
+pub fn encode(f: &CallFrame<'_>, out: &mut Vec<u8>) -> Result<(), WireError> {
+    let start = out.len();
+    let result = write_frame(f, out);
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
+}
+
+fn prefix(out: &mut Vec<u8>, kind: u8) {
+    out.push(CALL_VERSION);
+    out.push(kind);
+}
+
+fn write_frame(f: &CallFrame<'_>, out: &mut Vec<u8>) -> Result<(), WireError> {
+    match f {
+        CallFrame::Binding(b) => {
+            if b.is_empty() {
+                return Err(WireError::EmptyField { field: "binding" });
+            }
+            if b.len() > MAX_BINDING_LEN {
+                return Err(WireError::OverLimit { field: "binding" });
+            }
+            prefix(out, KIND_BINDING);
+            out.extend_from_slice(b);
+        }
+        CallFrame::Subscribe(s) => {
+            prefix(out, KIND_SUBSCRIBE);
+            out.extend_from_slice(&s.stream.0);
+            out.push(s.role.code());
+            if s.flags & !SUBSCRIBE_FORWARD_CAPABLE != 0 {
+                return Err(WireError::FieldInvalid { field: "flags" });
+            }
+            out.push(s.flags);
+            out.push(s.max_spatial);
+            out.push(s.max_temporal);
+            out.push(s.max_quality);
+        }
+        CallFrame::Unsubscribe(s) => {
+            prefix(out, KIND_UNSUBSCRIBE);
+            out.extend_from_slice(&s.0);
+        }
+        CallFrame::Admit(s, r) => {
+            prefix(out, KIND_ADMIT);
+            out.extend_from_slice(&s.0);
+            out.push(r.code());
+        }
+        CallFrame::Refuse(r) => {
+            prefix(out, KIND_REFUSE);
+            out.extend_from_slice(&r.stream.0);
+            out.push(r.reason.code());
+            out.extend_from_slice(&r.retry_after_ms.to_be_bytes());
+        }
+        CallFrame::Shed(sh) => {
+            prefix(out, KIND_SHED);
+            out.extend_from_slice(&sh.stream.0);
+            out.push(sh.reason.code());
+        }
+        CallFrame::Offer(o) => {
+            if o.ancestors.len() > MAX_ANCESTORS {
+                return Err(WireError::OverLimit { field: "ancestry" });
+            }
+            if o.flags & !(OFFER_RELAYS | OFFER_FORWARDING) != 0 {
+                return Err(WireError::FieldInvalid { field: "flags" });
+            }
+            let n = u8::try_from(o.ancestors.len())
+                .map_err(|_| WireError::OverLimit { field: "ancestry" })?;
+            prefix(out, KIND_OFFER);
+            out.extend_from_slice(&o.stream.0);
+            out.push(o.depth);
+            out.push(o.flags);
+            out.extend_from_slice(&o.headroom_bps.to_be_bytes());
+            out.extend_from_slice(&o.fwd_headroom_bps.to_be_bytes());
+            out.extend_from_slice(&o.upstream_latency_ms.to_be_bytes());
+            out.extend_from_slice(&o.estimate_age_ms.to_be_bytes());
+            out.push(n);
+            for a in &o.ancestors {
+                out.extend_from_slice(a);
+            }
+        }
+        CallFrame::Stamp(s) => {
+            prefix(out, KIND_STAMP);
+            out.extend_from_slice(&s[..]);
+        }
+    }
+    Ok(())
+}
+
+/// Decode exactly one control message from the whole buffer.
+#[allow(clippy::too_many_lines)] // one arm per kind, in wire order, in one place
+pub fn decode(bytes: &[u8]) -> Result<CallFrame<'_>, WireError> {
+    if bytes.len() > MAX_CALL_MESSAGE {
+        return Err(WireError::OverLimit { field: "message" });
+    }
+    let mut cur = Reader { rest: bytes };
+    if cur.u8()? != CALL_VERSION {
+        return Err(WireError::VersionUnknown);
+    }
+    let frame = match cur.u8()? {
+        KIND_BINDING => {
+            if cur.rest.is_empty() {
+                return Err(WireError::EmptyField { field: "binding" });
+            }
+            if cur.rest.len() > MAX_BINDING_LEN {
+                return Err(WireError::OverLimit { field: "binding" });
+            }
+            let b = cur.rest;
+            cur.rest = &[];
+            CallFrame::Binding(b)
+        }
+        KIND_SUBSCRIBE => {
+            let stream = StreamId(cur.array32()?);
+            let role =
+                Role::from_code(cur.u8()?).ok_or(WireError::FieldInvalid { field: "role" })?;
+            let flags = cur.u8()?;
+            if flags & !SUBSCRIBE_FORWARD_CAPABLE != 0 {
+                return Err(WireError::FieldInvalid { field: "flags" });
+            }
+            CallFrame::Subscribe(Subscribe {
+                stream,
+                role,
+                flags,
+                max_spatial: cur.u8()?,
+                max_temporal: cur.u8()?,
+                max_quality: cur.u8()?,
+            })
+        }
+        KIND_UNSUBSCRIBE => CallFrame::Unsubscribe(StreamId(cur.array32()?)),
+        KIND_ADMIT => {
+            let stream = StreamId(cur.array32()?);
+            let role =
+                Role::from_code(cur.u8()?).ok_or(WireError::FieldInvalid { field: "role" })?;
+            CallFrame::Admit(stream, role)
+        }
+        KIND_REFUSE => {
+            let stream = StreamId(cur.array32()?);
+            let reason = RefuseReason::from_code(cur.u8()?)
+                .ok_or(WireError::FieldInvalid { field: "reason" })?;
+            CallFrame::Refuse(Refuse {
+                stream,
+                reason,
+                retry_after_ms: cur.u32()?,
+            })
+        }
+        KIND_SHED => {
+            let stream = StreamId(cur.array32()?);
+            let reason = ShedReason::from_code(cur.u8()?)
+                .ok_or(WireError::FieldInvalid { field: "reason" })?;
+            CallFrame::Shed(Shed { stream, reason })
+        }
+        KIND_OFFER => {
+            let stream = StreamId(cur.array32()?);
+            let depth = cur.u8()?;
+            let flags = cur.u8()?;
+            if flags & !(OFFER_RELAYS | OFFER_FORWARDING) != 0 {
+                return Err(WireError::FieldInvalid { field: "flags" });
+            }
+            let headroom_bps = cur.u64()?;
+            let fwd_headroom_bps = cur.u64()?;
+            let upstream_latency_ms = cur.u32()?;
+            let estimate_age_ms = cur.u32()?;
+            let n = usize::from(cur.u8()?);
+            if n > MAX_ANCESTORS {
+                return Err(WireError::OverLimit { field: "ancestry" });
+            }
+            let mut ancestors = Vec::with_capacity(n);
+            for _ in 0..n {
+                ancestors.push(cur.array16()?);
+            }
+            CallFrame::Offer(Offer {
+                stream,
+                depth,
+                flags,
+                headroom_bps,
+                fwd_headroom_bps,
+                upstream_latency_ms,
+                estimate_age_ms,
+                ancestors,
+            })
+        }
+        KIND_STAMP => {
+            let b = cur.take(STAMP_LEN)?;
+            CallFrame::Stamp(b.try_into().map_err(|_| WireError::Truncated)?)
+        }
+        _ => return Err(WireError::KindUnknown),
+    };
+    if !cur.rest.is_empty() {
+        return Err(WireError::TrailingBytes);
+    }
+    Ok(frame)
+}
+
+/// The kind byte of an encoded control message, without decoding it.
+pub fn peek_kind(bytes: &[u8]) -> Option<u8> {
+    match bytes {
+        [CALL_VERSION, kind, ..] => Some(*kind),
+        _ => None,
+    }
+}
+
+// ----------------------------------------------------------------- reading
+
+/// A forward-only reader. It returns `Truncated` rather than slicing past the end.
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
+        let head = self.rest.get(..n).ok_or(WireError::Truncated)?;
+        self.rest = self.rest.get(n..).ok_or(WireError::Truncated)?;
+        Ok(head)
+    }
+
+    fn u8(&mut self) -> Result<u8, WireError> {
+        self.take(1)?.first().copied().ok_or(WireError::Truncated)
+    }
+
+    fn u32(&mut self) -> Result<u32, WireError> {
+        let b: [u8; 4] = self.take(4)?.try_into().map_err(|_| WireError::Truncated)?;
+        Ok(u32::from_be_bytes(b))
+    }
+
+    fn u64(&mut self) -> Result<u64, WireError> {
+        let b: [u8; 8] = self.take(8)?.try_into().map_err(|_| WireError::Truncated)?;
+        Ok(u64::from_be_bytes(b))
+    }
+
+    fn array16(&mut self) -> Result<[u8; 16], WireError> {
+        self.take(16)?.try_into().map_err(|_| WireError::Truncated)
+    }
+
+    fn array32(&mut self) -> Result<[u8; 32], WireError> {
+        self.take(32)?.try_into().map_err(|_| WireError::Truncated)
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn sid(n: u8) -> StreamId {
+        StreamId([n; 32])
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn all_frames() -> Vec<CallFrame<'static>> {
+        static STAMP: [u8; STAMP_LEN] = [0x77; STAMP_LEN];
+        vec![
+            CallFrame::Binding(&[1, 2, 3]),
+            CallFrame::Subscribe(Subscribe {
+                stream: sid(2),
+                role: Role::Standby,
+                flags: SUBSCRIBE_FORWARD_CAPABLE,
+                max_spatial: 1,
+                max_temporal: 2,
+                max_quality: 0,
+            }),
+            CallFrame::Subscribe(Subscribe {
+                stream: sid(2),
+                role: Role::Primary,
+                flags: 0,
+                max_spatial: 255,
+                max_temporal: 255,
+                max_quality: 255,
+            }),
+            CallFrame::Unsubscribe(sid(3)),
+            CallFrame::Admit(sid(4), Role::Primary),
+            CallFrame::Refuse(Refuse {
+                stream: sid(5),
+                reason: RefuseReason::DepthLimit,
+                retry_after_ms: 1234,
+            }),
+            CallFrame::Shed(Shed {
+                stream: sid(6),
+                reason: ShedReason::Preempted,
+            }),
+            CallFrame::Offer(Offer {
+                stream: sid(7),
+                depth: 1,
+                flags: OFFER_RELAYS,
+                headroom_bps: 5_000_000,
+                fwd_headroom_bps: 3_000_000,
+                upstream_latency_ms: 90,
+                estimate_age_ms: 400,
+                ancestors: vec![[0x11; 16], [0x22; 16]],
+            }),
+            CallFrame::Offer(Offer {
+                stream: sid(7),
+                depth: 0,
+                flags: OFFER_FORWARDING,
+                headroom_bps: 0,
+                fwd_headroom_bps: 0,
+                upstream_latency_ms: 0,
+                estimate_age_ms: 0,
+                ancestors: vec![],
+            }),
+            CallFrame::Stamp(&STAMP),
+        ]
+    }
+
+    fn enc(f: &CallFrame<'_>) -> Vec<u8> {
+        let mut v = Vec::new();
+        encode(f, &mut v).unwrap();
+        v
+    }
+
+    // ---- chunks
+
+    fn header(codec: CodecClass, layer: Layer) -> ChunkHeader {
+        ChunkHeader {
+            stream: sid(0xA1),
+            epoch: 0x0102_0304_0506_0708,
+            seq: 0x1112_1314_1516_1718,
+            codec,
+            layer,
+        }
+    }
+
+    fn chunk(h: &ChunkHeader, sealed: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_chunk(h, sealed, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn the_budget_arithmetic_is_the_designs() {
+        assert_eq!(HEADER_LEN, 32 + 8 + 8 + 4);
+        assert_eq!(CHUNK_OVERHEAD, 156);
+        assert_eq!(BASE_FRAME_BUDGET, 245);
+        assert_eq!(MIN_CHUNK_LEN, 84);
+        assert_eq!(MAX_BINDING_LEN, 8192);
+        assert_eq!(MAX_CALL_MESSAGE, 8208);
+    }
+
+    #[test]
+    fn the_header_golden_bytes_are_exact() {
+        let h = header(
+            CodecClass::Svc,
+            Layer {
+                spatial: 2,
+                temporal: 3,
+                quality: 1,
+            },
+        );
+        let mut out = [0u8; HEADER_LEN];
+        write_header(&h, &mut out);
+        let want: Vec<u8> = [
+            &[0xA1; 32][..],
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
+            &[0x01, 2, 3, 1],
+        ]
+        .concat();
+        assert_eq!(out.to_vec(), want);
+    }
+
+    #[test]
+    fn a_whole_chunk_has_exact_golden_bytes_and_parses_back() {
+        let h = header(CodecClass::Opaque, Layer::BASE);
+        let bytes = chunk(&h, &[0xC3u8; 40]);
+        let want: Vec<u8> = [
+            &[0xA1; 32][..],
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
+            &[0xFF, 0, 0, 0],
+            &[0xC3; 40],
+        ]
+        .concat();
+        assert_eq!(bytes, want);
+        let c = parse_chunk(&bytes).unwrap();
+        assert_eq!(c.header, h);
+        assert_eq!(c.sealed, &[0xC3u8; 40][..]);
+        assert_eq!(c.header_bytes.as_slice(), &bytes[..HEADER_LEN]);
+    }
+
+    #[test]
+    fn the_trailer_splits_off_an_opened_chunk() {
+        let mut opened = vec![0x11u8; 30];
+        let mut t = [0x5Au8; TRAILER_LEN];
+        t[..8].copy_from_slice(&1_790_000_000_000u64.to_be_bytes());
+        opened.extend_from_slice(&t);
+        let (inner, trailer) = split_opened(&opened).unwrap();
+        assert_eq!(inner, &[0x11u8; 30][..]);
+        assert_eq!(trailer, &t);
+        assert_eq!(trailer_source_ms(trailer), 1_790_000_000_000);
+        assert_eq!(trailer_signature(trailer), [0x5A; 64]);
+        assert!(split_opened(&opened[..MIN_OPENED_LEN - 1]).is_none());
+        assert!(split_opened(&opened[..MIN_OPENED_LEN]).is_some());
+        assert!(split_opened(&[]).is_none());
+    }
+
+    #[test]
+    fn every_codec_class_round_trips_at_the_shortest_and_the_longest_chunk() {
+        let layers = [
+            (
+                CodecClass::Svc,
+                Layer {
+                    spatial: 2,
+                    temporal: 3,
+                    quality: 1,
+                },
+            ),
+            (
+                CodecClass::TemporalLayered,
+                Layer {
+                    spatial: 0,
+                    temporal: 2,
+                    quality: 0,
+                },
+            ),
+            (CodecClass::Opaque, Layer::BASE),
+        ];
+        for (codec, layer) in layers {
+            let h = header(codec, layer);
+            for n in [2 * TAG_LEN, MAX_CHUNK_LEN - HEADER_LEN] {
+                let bytes = chunk(&h, &vec![0xEE; n]);
+                assert_eq!(parse_chunk(&bytes).unwrap().header, h);
+            }
+        }
+    }
+
+    #[test]
+    fn a_length_error_is_refused_by_name_at_each_edge() {
+        let h = header(CodecClass::Opaque, Layer::BASE);
+        let ok = chunk(&h, &[1u8; 40]);
+        for cut in 0..MIN_CHUNK_LEN {
+            assert_eq!(
+                parse_chunk(&ok[..cut]).unwrap_err(),
+                WireError::ChunkTooShort,
+                "{cut}"
+            );
+        }
+        let mut out = vec![9u8];
+        assert_eq!(
+            write_chunk(&h, &[0u8; 31], &mut out).unwrap_err(),
+            WireError::ChunkTooShort
+        );
+        assert_eq!(out, vec![9u8]);
+        let mut long = chunk(&h, &vec![1u8; MAX_CHUNK_LEN - HEADER_LEN]);
+        assert!(parse_chunk(&long).is_ok());
+        long.push(0);
+        let e = parse_chunk(&long).unwrap_err();
+        assert_eq!(e, WireError::ChunkTooLong);
+        assert_eq!(e.token(), "call_chunk_too_long");
+        assert!(write_chunk(
+            &h,
+            &vec![1u8; MAX_CHUNK_LEN - HEADER_LEN + 1],
+            &mut Vec::new()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_header_with_an_opaque_codec_and_a_nonzero_layer_is_refused() {
+        let bytes = chunk(&header(CodecClass::Opaque, Layer::BASE), &[1u8; 40]);
+        for at in [49usize, 50, 51] {
+            let mut b = bytes.clone();
+            b[at] = 1;
+            let e = parse_chunk(&b).unwrap_err();
+            assert_eq!(e, WireError::HeaderMalformed { field: "layer" });
+            assert_eq!(e.token(), "call_header_malformed");
+        }
+        let bad = header(
+            CodecClass::Opaque,
+            Layer {
+                spatial: 0,
+                temporal: 1,
+                quality: 0,
+            },
+        );
+        let mut out = vec![9u8];
+        assert!(write_chunk(&bad, &[0u8; 40], &mut out).is_err());
+        assert_eq!(out, vec![9u8], "nothing is left appended");
+    }
+
+    #[test]
+    fn a_temporal_layered_header_must_have_spatial_and_quality_zero() {
+        let mut b = chunk(
+            &header(
+                CodecClass::TemporalLayered,
+                Layer {
+                    spatial: 0,
+                    temporal: 3,
+                    quality: 0,
+                },
+            ),
+            &[1u8; 40],
+        );
+        assert!(parse_chunk(&b).is_ok());
+        for at in [49usize, 51] {
+            let mut c = b.clone();
+            c[at] = 1;
+            assert_eq!(
+                parse_chunk(&c).unwrap_err(),
+                WireError::HeaderMalformed { field: "layer" }
+            );
+        }
+        b[48] = 0x01;
+        b[49] = 1;
+        assert!(
+            parse_chunk(&b).is_ok(),
+            "the same layer is fine for a scalable stream"
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_reserved_codec_byte_is_refused() {
+        let good = chunk(&header(CodecClass::Svc, Layer::BASE), &[1u8; 40]);
+        for codec in [0x00u8, 0x02, 0x03, 0x05, 0x7F, 0xFE] {
+            let mut b = good.clone();
+            b[48] = codec;
+            assert_eq!(
+                parse_chunk(&b).unwrap_err(),
+                WireError::HeaderMalformed { field: "codec" },
+                "{codec:#04x}"
+            );
+        }
+    }
+
+    // ---- control frames
+
+    #[test]
+    fn every_control_frame_round_trips() {
+        for f in all_frames() {
+            let bytes = enc(&f);
+            assert_eq!(decode(&bytes).unwrap(), f, "{}", f.kind_name());
+            assert_eq!(peek_kind(&bytes), Some(bytes[1]));
+            assert_eq!(f.to_owned_frame().as_frame(), f);
+        }
+    }
+
+    #[test]
+    fn control_golden_bytes_are_exact() {
+        let stamp = [0x77u8; STAMP_LEN];
+        let cases: Vec<(CallFrame<'_>, Vec<u8>)> = vec![
+            (CallFrame::Binding(&[1, 2, 3]), vec![0x01, 0x01, 1, 2, 3]),
+            (
+                CallFrame::Subscribe(Subscribe {
+                    stream: sid(2),
+                    role: Role::Standby,
+                    flags: SUBSCRIBE_FORWARD_CAPABLE,
+                    max_spatial: 1,
+                    max_temporal: 2,
+                    max_quality: 3,
+                }),
+                [&[0x01, 0x02][..], &[2; 32], &[1, 1, 1, 2, 3]].concat(),
+            ),
+            (
+                CallFrame::Unsubscribe(sid(3)),
+                [&[0x01, 0x03][..], &[3; 32]].concat(),
+            ),
+            (
+                CallFrame::Admit(sid(4), Role::Primary),
+                [&[0x01, 0x04][..], &[4; 32], &[0]].concat(),
+            ),
+            (
+                CallFrame::Refuse(Refuse {
+                    stream: sid(5),
+                    reason: RefuseReason::DepthLimit,
+                    retry_after_ms: 1234,
+                }),
+                [&[0x01, 0x05][..], &[5; 32], &[2], &[0, 0, 4, 0xD2]].concat(),
+            ),
+            (
+                CallFrame::Shed(Shed {
+                    stream: sid(6),
+                    reason: ShedReason::Preempted,
+                }),
+                [&[0x01, 0x06][..], &[6; 32], &[2]].concat(),
+            ),
+            (
+                CallFrame::Offer(Offer {
+                    stream: sid(7),
+                    depth: 1,
+                    flags: OFFER_RELAYS | OFFER_FORWARDING,
+                    headroom_bps: 0x0102_0304_0506_0708,
+                    fwd_headroom_bps: 9,
+                    upstream_latency_ms: 90,
+                    estimate_age_ms: 400,
+                    ancestors: vec![[0x11; 16], [0x22; 16]],
+                }),
+                [
+                    &[0x01, 0x07][..],
+                    &[7; 32],
+                    &[1, 0b11],
+                    &[1, 2, 3, 4, 5, 6, 7, 8],
+                    &[0, 0, 0, 0, 0, 0, 0, 9],
+                    &[0, 0, 0, 90],
+                    &[0, 0, 1, 0x90],
+                    &[2],
+                    &[0x11; 16],
+                    &[0x22; 16],
+                ]
+                .concat(),
+            ),
+            (
+                CallFrame::Stamp(&stamp),
+                [&[0x01, 0x08][..], &[0x77; STAMP_LEN]].concat(),
+            ),
+        ];
+        for (f, golden) in cases {
+            assert_eq!(enc(&f), golden, "{}", f.kind_name());
+            assert_eq!(decode(&golden).unwrap(), f);
+        }
+    }
+
+    #[test]
+    fn every_prefix_of_every_frame_is_refused_without_a_panic() {
+        for f in all_frames() {
+            let bytes = enc(&f);
+            for cut in 0..bytes.len() {
+                let r = decode(&bytes[..cut]);
+                // A binding is the whole rest, so any non-empty body parses.
+                if matches!(f, CallFrame::Binding(_)) && cut > CALL_PREFIX_LEN {
+                    continue;
+                }
+                assert!(r.is_err(), "{} cut at {cut}", f.kind_name());
+            }
+        }
+    }
+
+    #[test]
+    fn a_trailing_byte_is_refused_on_every_fixed_frame() {
+        for f in all_frames() {
+            if matches!(f, CallFrame::Binding(_)) {
+                continue;
+            }
+            let mut bytes = enc(&f);
+            bytes.push(0);
+            assert_eq!(decode(&bytes).unwrap_err(), WireError::TrailingBytes);
+        }
+    }
+
+    #[test]
+    fn a_wrong_version_or_kind_is_refused_by_name() {
+        let mut b = enc(&CallFrame::Unsubscribe(sid(3)));
+        b[0] = 0x02;
+        let e = decode(&b).unwrap_err();
+        assert_eq!(e, WireError::VersionUnknown);
+        assert_eq!(e.token(), "call_message_version_unknown");
+        for kind in [0x00u8, 0x09, 0x0A, 0xFF] {
+            let mut b = enc(&CallFrame::Unsubscribe(sid(3)));
+            b[1] = kind;
+            assert_eq!(decode(&b).unwrap_err(), WireError::KindUnknown);
+        }
+        assert_eq!(decode(&[]).unwrap_err(), WireError::Truncated);
+        assert_eq!(decode(&[0x01]).unwrap_err(), WireError::Truncated);
+    }
+
+    #[test]
+    fn an_offer_with_more_than_three_ancestors_is_refused_both_ways() {
+        let mk = |n: usize| Offer {
+            stream: sid(7),
+            depth: 2,
+            flags: OFFER_RELAYS,
+            headroom_bps: 1,
+            fwd_headroom_bps: 1,
+            upstream_latency_ms: 1,
+            estimate_age_ms: 1,
+            ancestors: vec![[9u8; 16]; n],
+        };
+        let mut out = vec![0xEEu8];
+        let e = encode(&CallFrame::Offer(mk(4)), &mut out).unwrap_err();
+        assert_eq!(e, WireError::OverLimit { field: "ancestry" });
+        assert_eq!(e.token(), "call_message_over_limit");
+        assert_eq!(out, vec![0xEE], "nothing is left appended");
+        let three = enc(&CallFrame::Offer(mk(3)));
+        assert!(decode(&three).is_ok());
+        // Hand-built: the count byte says 4 and four ancestors follow.
+        let mut four = enc(&CallFrame::Offer(mk(3)));
+        let count_at = 2 + 32 + 1 + 1 + 8 + 8 + 4 + 4;
+        four[count_at] = 4;
+        four.extend_from_slice(&[9u8; 16]);
+        assert_eq!(
+            decode(&four).unwrap_err(),
+            WireError::OverLimit { field: "ancestry" }
+        );
+    }
+
+    #[test]
+    fn reserved_flag_bits_and_unknown_role_and_reason_bytes_are_refused() {
+        let sub = enc(&all_frames()[1]);
+        let flags_at = 2 + 32 + 1;
+        for bit in 1..8u8 {
+            let mut b = sub.clone();
+            b[flags_at] |= 1 << bit;
+            assert_eq!(
+                decode(&b).unwrap_err(),
+                WireError::FieldInvalid { field: "flags" }
+            );
+        }
+        let mut b = sub.clone();
+        b[2 + 32] = 2;
+        assert_eq!(
+            decode(&b).unwrap_err(),
+            WireError::FieldInvalid { field: "role" }
+        );
+        let mut b = enc(&CallFrame::Refuse(Refuse {
+            stream: sid(1),
+            reason: RefuseReason::Loop,
+            retry_after_ms: 0,
+        }));
+        b[2 + 32] = 7;
+        assert_eq!(
+            decode(&b).unwrap_err(),
+            WireError::FieldInvalid { field: "reason" }
+        );
+        let mut b = enc(&CallFrame::Shed(Shed {
+            stream: sid(1),
+            reason: ShedReason::LoadShed,
+        }));
+        b[2 + 32] = 4;
+        assert_eq!(
+            decode(&b).unwrap_err(),
+            WireError::FieldInvalid { field: "reason" }
+        );
+        let offer = enc(&all_frames()[7]);
+        let mut b = offer.clone();
+        b[2 + 32 + 1] |= 0b100;
+        assert_eq!(
+            decode(&b).unwrap_err(),
+            WireError::FieldInvalid { field: "flags" }
+        );
+    }
+
+    #[test]
+    fn a_binding_is_bounded_and_never_empty() {
+        let mut out = Vec::new();
+        assert_eq!(
+            encode(&CallFrame::Binding(&[]), &mut out).unwrap_err(),
+            WireError::EmptyField { field: "binding" }
+        );
+        let big = vec![7u8; MAX_BINDING_LEN];
+        encode(&CallFrame::Binding(&big), &mut out).unwrap();
+        assert_eq!(out.len(), MAX_BINDING_LEN + CALL_PREFIX_LEN);
+        assert_eq!(decode(&out).unwrap(), CallFrame::Binding(&big));
+        let over = vec![7u8; MAX_BINDING_LEN + 1];
+        let mut out2 = Vec::new();
+        assert_eq!(
+            encode(&CallFrame::Binding(&over), &mut out2).unwrap_err(),
+            WireError::OverLimit { field: "binding" }
+        );
+        assert!(out2.is_empty());
+        let mut hand = vec![0x01, 0x01];
+        hand.extend_from_slice(&over);
+        assert_eq!(
+            decode(&hand).unwrap_err(),
+            WireError::OverLimit { field: "binding" }
+        );
+        assert_eq!(
+            decode(&[0x01, 0x01]).unwrap_err(),
+            WireError::EmptyField { field: "binding" }
+        );
+    }
+
+    #[test]
+    fn every_error_token_is_distinct_lowercase_snake_case() {
+        let errs = [
+            WireError::ChunkTooShort,
+            WireError::ChunkTooLong,
+            WireError::HeaderMalformed { field: "x" },
+            WireError::Truncated,
+            WireError::TrailingBytes,
+            WireError::VersionUnknown,
+            WireError::KindUnknown,
+            WireError::OverLimit { field: "x" },
+            WireError::EmptyField { field: "x" },
+            WireError::FieldInvalid { field: "x" },
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for e in errs {
+            let t = e.token();
+            assert!(t.starts_with("call_"), "{t}");
+            assert!(t
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+            assert!(seen.insert(t), "{t} repeats");
+        }
+    }
+
+    // ---- fuzz
+
+    #[test]
+    fn fifty_thousand_pseudo_random_byte_strings_never_panic_either_decoder() {
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..50_000usize {
+            let len = usize::try_from(xorshift(&mut s) % 480).unwrap();
+            let mut buf: Vec<u8> = (0..len)
+                .map(|_| xorshift(&mut s).to_be_bytes()[0])
+                .collect();
+            if i % 3 == 0 && buf.len() > 52 {
+                buf[48] = [0x01, 0x04, 0xFF][(i / 3) % 3];
+            }
+            if i % 3 == 1 && buf.len() >= 2 {
+                buf[0] = CALL_VERSION;
+                buf[1] = u8::try_from(1 + (i / 3) % 8).unwrap();
+            }
+            let _ = parse_chunk(&buf);
+            let _ = decode(&buf);
+        }
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_stream() -> impl Strategy<Value = StreamId> {
+            any::<[u8; 32]>().prop_map(StreamId)
+        }
+
+        fn arb_offer() -> impl Strategy<Value = Offer> {
+            (
+                arb_stream(),
+                any::<u8>(),
+                0u8..4,
+                any::<u64>(),
+                any::<u64>(),
+                any::<u32>(),
+                any::<u32>(),
+                proptest::collection::vec(any::<[u8; 16]>(), 0..=MAX_ANCESTORS),
+            )
+                .prop_map(|(stream, depth, flags, h, f, u, e, ancestors)| Offer {
+                    stream,
+                    depth,
+                    flags,
+                    headroom_bps: h,
+                    fwd_headroom_bps: f,
+                    upstream_latency_ms: u,
+                    estimate_age_ms: e,
+                    ancestors,
+                })
+        }
+
+        fn arb_owned() -> impl Strategy<Value = CallFrameOwned> {
+            prop_oneof![
+                proptest::collection::vec(any::<u8>(), 1..600).prop_map(CallFrameOwned::Binding),
+                (
+                    arb_stream(),
+                    any::<bool>(),
+                    0u8..2,
+                    any::<u8>(),
+                    any::<u8>(),
+                    any::<u8>()
+                )
+                    .prop_map(|(stream, standby, flags, a, b, c)| {
+                        CallFrameOwned::Subscribe(Subscribe {
+                            stream,
+                            role: if standby {
+                                Role::Standby
+                            } else {
+                                Role::Primary
+                            },
+                            flags,
+                            max_spatial: a,
+                            max_temporal: b,
+                            max_quality: c,
+                        })
+                    }),
+                arb_stream().prop_map(CallFrameOwned::Unsubscribe),
+                (arb_stream(), any::<bool>()).prop_map(|(s, b)| CallFrameOwned::Admit(
+                    s,
+                    if b { Role::Standby } else { Role::Primary }
+                )),
+                (arb_stream(), 0u8..7, any::<u32>()).prop_map(|(stream, r, retry_after_ms)| {
+                    CallFrameOwned::Refuse(Refuse {
+                        stream,
+                        reason: RefuseReason::from_code(r).unwrap(),
+                        retry_after_ms,
+                    })
+                }),
+                (arb_stream(), 0u8..4).prop_map(|(stream, r)| CallFrameOwned::Shed(Shed {
+                    stream,
+                    reason: ShedReason::from_code(r).unwrap(),
+                })),
+                arb_offer().prop_map(CallFrameOwned::Offer),
+                proptest::collection::vec(any::<u8>(), STAMP_LEN).prop_map(|v| {
+                    let mut a = [0u8; STAMP_LEN];
+                    a.copy_from_slice(&v);
+                    CallFrameOwned::Stamp(Box::new(a))
+                }),
+            ]
+        }
+
+        fn arb_header() -> impl Strategy<Value = ChunkHeader> {
+            (
+                arb_stream(),
+                any::<u64>(),
+                any::<u64>(),
+                prop_oneof![
+                    (any::<u8>(), any::<u8>(), any::<u8>()).prop_map(|(s, t, q)| (
+                        CodecClass::Svc,
+                        Layer {
+                            spatial: s,
+                            temporal: t,
+                            quality: q
+                        }
+                    )),
+                    any::<u8>().prop_map(|t| (
+                        CodecClass::TemporalLayered,
+                        Layer {
+                            spatial: 0,
+                            temporal: t,
+                            quality: 0
+                        }
+                    )),
+                    Just((CodecClass::Opaque, Layer::BASE)),
+                ],
+            )
+                .prop_map(|(stream, epoch, seq, (codec, layer))| ChunkHeader {
+                    stream,
+                    epoch,
+                    seq,
+                    codec,
+                    layer,
+                })
+        }
+
+        proptest! {
+            /// Catches any in-limit control frame that does not survive a round trip.
+            #[test]
+            fn decode_of_encode_is_the_identity(f in arb_owned()) {
+                let frame = f.as_frame();
+                let mut bytes = Vec::new();
+                encode(&frame, &mut bytes).unwrap();
+                prop_assert_eq!(decode(&bytes).unwrap(), frame);
+            }
+
+            /// Catches a chunk that does not survive write then parse.
+            #[test]
+            fn parse_of_write_is_the_identity(
+                h in arb_header(),
+                sealed in proptest::collection::vec(any::<u8>(), (2 * TAG_LEN)..=(MAX_CHUNK_LEN - HEADER_LEN)),
+            ) {
+                let mut bytes = Vec::new();
+                write_chunk(&h, &sealed, &mut bytes).unwrap();
+                let c = parse_chunk(&bytes).unwrap();
+                prop_assert_eq!(c.header, h);
+                prop_assert_eq!(c.sealed, &sealed[..]);
+            }
+
+            /// Catches a decoder that panics on arbitrary bytes.
+            #[test]
+            fn neither_decoder_panics_on_arbitrary_bytes(
+                b in proptest::collection::vec(any::<u8>(), 0..480)
+            ) {
+                let _ = parse_chunk(&b);
+                let _ = decode(&b);
+            }
+        }
+    }
+}

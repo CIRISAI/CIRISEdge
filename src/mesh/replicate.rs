@@ -118,6 +118,16 @@ pub const TOKEN_READVERTISE_IDS: &str = "mesh_readvertise_ids";
 /// an episode ends when the next re-advertise pass asks for the per-class feed
 /// again.
 pub const TOKEN_FEED_CLASS_UNAVAILABLE: &str = "mesh_feed_class_unavailable";
+/// Count: an accord `Row` arrived in the first frames, before the peer's first
+/// `Have`, and was handed to the store's door.
+pub const TOKEN_ACCORD_ROW_RECEIVED: &str = "mesh_accord_row_received";
+/// Count: an accord `Row` arrived past the accord bounds and was dropped.
+pub const TOKEN_ACCORD_ROW_OVER_BOUND: &str = "mesh_accord_row_over_bound";
+/// Count: the store kept an accord `Row` (admitted, already held or held).
+pub const TOKEN_ACCORD_ROW_APPLIED: &str = "mesh_accord_row_applied";
+/// Count: the store did not keep an accord `Row` (waiting or refused); normal
+/// replication carries it later if it can.
+pub const TOKEN_ACCORD_ROW_NOT_KEPT: &str = "mesh_accord_row_not_kept";
 /// Count: a `Have` carried a class byte above 2; it was read as 2.
 pub const TOKEN_HAVE_CLASS_UNKNOWN: &str = "mesh_have_class_unknown";
 /// Count: a frame that is not part of replication reached the session.
@@ -455,6 +465,12 @@ pub struct PeerSession {
     reading: Option<u8>,
     hw_class: [Option<Cursor>; 3],
     feed_inflight: bool,
+    /// True from `LinkUp` until the peer's first `Have`, `Want` or `Miss`:
+    /// the window in which its accord `Row` frames are accepted unasked.
+    accord_open: bool,
+    accord_rows: usize,
+    accord_bytes: usize,
+    accord_pending: BTreeSet<StatementId>,
     page: Option<PageState>,
     retry: BTreeMap<StatementId, WaitItem>,
     asks: BTreeMap<StatementId, VecDeque<Purpose>>,
@@ -506,6 +522,10 @@ impl PeerSession {
             reading: None,
             hw_class: [None; 3],
             feed_inflight: false,
+            accord_open: false,
+            accord_rows: 0,
+            accord_bytes: 0,
+            accord_pending: BTreeSet::new(),
             page: None,
             retry: BTreeMap::new(),
             asks: BTreeMap::new(),
@@ -599,6 +619,10 @@ impl PeerSession {
     fn link_up(&mut self, now_ms: u64, a: &mut Vec<Action>) {
         self.now = self.now.max(now_ms);
         self.link_up = true;
+        self.accord_open = true;
+        self.accord_rows = 0;
+        self.accord_bytes = 0;
+        self.accord_pending.clear();
         self.readv_interval = self.cfg.readvertise_ms;
         self.readv_due = self.now.saturating_add(self.readv_interval);
         self.set_more_all();
@@ -1284,7 +1308,7 @@ impl PeerSession {
     ) {
         let id = from_wire(&statement_id);
         let Some(w) = self.wanted.get_mut(&id) else {
-            count(a, TOKEN_ROW_UNSOLICITED);
+            self.on_accord_row(row_id, id, statement, a);
             return;
         };
         if !w.applying.is_empty() {
@@ -1302,7 +1326,52 @@ impl PeerSession {
         });
     }
 
+    /// A `Row` nobody asked for. In the first-frames window it is an accord
+    /// row, bounded and handed to the store's door; otherwise it is dropped.
+    fn on_accord_row(
+        &mut self,
+        row_id: frame::RowId,
+        id: StatementId,
+        statement: &Arc<[u8]>,
+        a: &mut Vec<Action>,
+    ) {
+        if !self.accord_open {
+            count(a, TOKEN_ROW_UNSOLICITED);
+            return;
+        }
+        if self.accord_rows >= super::accord::MAX_ACCORD_STATEMENTS
+            || self.accord_bytes.saturating_add(statement.len()) > super::accord::MAX_ACCORD_BYTES
+        {
+            count(a, TOKEN_ACCORD_ROW_OVER_BOUND);
+            return;
+        }
+        self.accord_rows += 1;
+        self.accord_bytes += statement.len();
+        self.accord_pending.insert(id);
+        count(a, TOKEN_ACCORD_ROW_RECEIVED);
+        a.push(Action::Apply {
+            row_id: row_from_wire(row_id),
+            statement_id: id,
+            bytes: Arc::clone(statement),
+        });
+    }
+
     fn on_applied(&mut self, id: StatementId, outcome: &PutOutcome, a: &mut Vec<Action>) {
+        if self.accord_pending.remove(&id) && !self.wanted.contains_key(&id) {
+            let kept = matches!(
+                outcome,
+                PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. }
+            );
+            count(
+                a,
+                if kept {
+                    TOKEN_ACCORD_ROW_APPLIED
+                } else {
+                    TOKEN_ACCORD_ROW_NOT_KEPT
+                },
+            );
+            return;
+        }
         let Some(w) = self.wanted.get_mut(&id) else {
             return;
         };
@@ -1491,8 +1560,14 @@ impl PeerSession {
             return;
         }
         match frame {
-            Frame::Have { entries } => self.on_have(entries, a),
-            Frame::Want { ids } => self.on_want(ids, a),
+            Frame::Have { entries } => {
+                self.accord_open = false;
+                self.on_have(entries, a);
+            }
+            Frame::Want { ids } => {
+                self.accord_open = false;
+                self.on_want(ids, a);
+            }
             Frame::Row {
                 row_id,
                 statement_id,
@@ -1501,8 +1576,17 @@ impl PeerSession {
             Frame::Miss {
                 ids,
                 retry_after_ms,
-            } => self.on_miss(ids, *retry_after_ms, a),
-            Frame::Hello { .. } | Frame::Request { .. } | Frame::Response { .. } => {
+            } => {
+                self.accord_open = false;
+                self.on_miss(ids, *retry_after_ms, a);
+            }
+            Frame::Hello { .. }
+            | Frame::Request { .. }
+            | Frame::Response { .. }
+            | Frame::Sealed { .. }
+            | Frame::SealedAck { .. }
+            | Frame::SealedRecipients { .. }
+            | Frame::Call { .. } => {
                 count(a, TOKEN_FRAME_IGNORED);
             }
         }
@@ -2111,6 +2195,12 @@ mod tests {
     fn an_unsolicited_row_is_not_applied() {
         let mut s = PeerSession::new(peer_a(), fast());
         s.on(Event::LinkUp { now_ms: 0 });
+        // After the peer's first Have the first-frames (accord) window is shut.
+        let have = Frame::Have { entries: vec![] };
+        s.on(Event::Frame {
+            frame: &have,
+            now_ms: 0,
+        });
         let f = Frame::Row {
             row_id: frame::RowId([1; 32]),
             statement_id: frame::StatementId([2; 32]),
@@ -3129,5 +3219,97 @@ mod tests {
         });
         let acts = play(&mut s, &items, acts);
         assert!(first_have_ids(&acts).contains(&2), "{acts:?}");
+    }
+
+    /// Catches accord rows that are dropped as unsolicited in the first-frames
+    /// window, or accepted after it, or accepted without bound. Property:
+    /// the accord set rides the first frames and is applied at the store's
+    /// door only (CIRISEdge#1039).
+    #[test]
+    fn accord_rows_are_applied_before_the_first_have_and_unsolicited_rows_after_it_are_not() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let row = |n: u8| Frame::Row {
+            row_id: frame::RowId([n; 32]),
+            statement_id: frame::StatementId([n; 32]),
+            statement: Arc::from(vec![n; 4]),
+        };
+        let f = row(1);
+        let acts = s.on(Event::Frame {
+            frame: &f,
+            now_ms: 1,
+        });
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::Apply { statement_id, .. } if statement_id.0[0] == 1)));
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_ROW_RECEIVED
+        }));
+        let acts = s.on(Event::Applied {
+            statement_id: StatementId([1; 32]),
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_ROW_APPLIED
+        }));
+        // The peer's first Have closes the window.
+        let have = Frame::Have { entries: vec![] };
+        s.on(Event::Frame {
+            frame: &have,
+            now_ms: 2,
+        });
+        let f = row(2);
+        let acts = s.on(Event::Frame {
+            frame: &f,
+            now_ms: 3,
+        });
+        assert!(!acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ROW_UNSOLICITED
+        }));
+    }
+
+    /// Catches an accord window with no bound: past 64 rows they are dropped
+    /// and counted, and a refused one is counted as not kept.
+    #[test]
+    fn accord_rows_past_the_bound_are_dropped_and_counted() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let mut applied = 0;
+        let mut over = 0;
+        for n in 0..70u8 {
+            let f = Frame::Row {
+                row_id: frame::RowId([n; 32]),
+                statement_id: frame::StatementId([n; 32]),
+                statement: Arc::from(vec![n; 4]),
+            };
+            let acts = s.on(Event::Frame {
+                frame: &f,
+                now_ms: 1,
+            });
+            applied += acts
+                .iter()
+                .filter(|a| matches!(a, Action::Apply { .. }))
+                .count();
+            over += acts
+                .iter()
+                .filter(|a| {
+                    **a == Action::Count {
+                        token: TOKEN_ACCORD_ROW_OVER_BOUND,
+                    }
+                })
+                .count();
+        }
+        assert_eq!((applied, over), (64, 6));
+        let acts = s.on(Event::Applied {
+            statement_id: StatementId([3; 32]),
+            outcome: PutOutcome::Refused {
+                name: crate::store_port::RefusalName::new("bad"),
+                retryable: false,
+            },
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_ROW_NOT_KEPT
+        }));
     }
 }
