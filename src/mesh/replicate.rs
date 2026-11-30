@@ -1977,21 +1977,14 @@ impl PeerSession {
             });
             self.refund_intake(count_n, total, reserved);
             // What is held may be what a waiter cites.
-            self.reoffer_accord_objects(a);
-            self.reoffer_accord_rows(a);
+            self.reoffer_accord_waiters(a);
             self.sweep_accord_window(a);
             return;
         }
-        if let Some(b) = &self.accord_budget {
-            if !b.try_charge_statements(self.now, it.count) {
-                a.push(Action::CountBy {
-                    token: TOKEN_ACCORD_BUDGET_STATEMENTS,
-                    n: it.count as u64,
-                });
-                self.refund_intake(count_n, total, reserved);
-                self.sweep_accord_window(a);
-                return;
-            }
+        if !self.charge_door(it.count, a) {
+            self.refund_intake(count_n, total, reserved);
+            self.sweep_accord_window(a);
+            return;
         }
         match it.item {
             IntakeItem::Row { row_id, id, bytes } => {
@@ -2023,30 +2016,69 @@ impl PeerSession {
         }
     }
 
-    /// Offer every accord object that is waiting once more.
-    fn reoffer_accord_objects(&mut self, a: &mut Vec<Action>) {
-        for o in &mut self.accord_objs {
-            if !o.inflight {
-                o.inflight = true;
-                a.push(Action::ApplyObject {
-                    object_id: o.id,
-                    statements: o.statements.clone(),
-                });
+    /// Charge `n` door calls to the node-wide accord budget, if this session
+    /// has one (an unattributed link). EVERY door call counts, re-offers
+    /// included. False means the budget is spent; the refusal is counted.
+    fn charge_door(&self, n: usize, a: &mut Vec<Action>) -> bool {
+        match &self.accord_budget {
+            Some(b) => {
+                if b.try_charge_statements(self.now, n) {
+                    true
+                } else {
+                    a.push(Action::CountBy {
+                        token: TOKEN_ACCORD_BUDGET_STATEMENTS,
+                        n: n as u64,
+                    });
+                    false
+                }
             }
+            None => true,
         }
     }
 
-    /// Offer every accord row that answered a wait once more.
-    fn reoffer_accord_rows(&mut self, a: &mut Vec<Action>) {
-        for r in &mut self.accord_rows_buf {
-            if !r.inflight {
-                r.inflight = true;
-                a.push(Action::Apply {
-                    row_id: r.row_id,
-                    statement_id: r.id,
-                    bytes: Arc::clone(&r.bytes),
-                });
+    /// Admitting any accord item (a row or an object) re-offers EVERY waiter,
+    /// of both kinds: a row may wait on a row (a binding on the key record that
+    /// signs it) as well as on an object. A re-offer the budget refuses leaves
+    /// the waiter in the buffer; the sweep drops it, counted, once nothing of
+    /// the window is at the store.
+    fn reoffer_accord_waiters(&mut self, a: &mut Vec<Action>) {
+        let objs: Vec<usize> = self
+            .accord_objs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| !o.inflight)
+            .map(|(i, _)| i)
+            .collect();
+        for i in objs {
+            let n = self.accord_objs[i].statements.len();
+            if !self.charge_door(n, a) {
+                continue;
             }
+            let o = &mut self.accord_objs[i];
+            o.inflight = true;
+            a.push(Action::ApplyObject {
+                object_id: o.id,
+                statements: o.statements.clone(),
+            });
+        }
+        let rows: Vec<usize> = self
+            .accord_rows_buf
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.inflight)
+            .map(|(i, _)| i)
+            .collect();
+        for i in rows {
+            if !self.charge_door(1, a) {
+                continue;
+            }
+            let r = &mut self.accord_rows_buf[i];
+            r.inflight = true;
+            a.push(Action::Apply {
+                row_id: r.row_id,
+                statement_id: r.id,
+                bytes: Arc::clone(&r.bytes),
+            });
         }
     }
 
@@ -2094,9 +2126,9 @@ impl PeerSession {
             let r = self.accord_rows_buf.remove(pos);
             self.release_reserved(r.reserved);
             count(a, TOKEN_ACCORD_ROW_APPLIED);
-            // A row that is in may be what a waiting object cites, final
-            // waiters included.
-            self.reoffer_accord_objects(a);
+            // A row that is in may be what a waiting object OR row cites,
+            // final waiters included.
+            self.reoffer_accord_waiters(a);
         } else if retryable {
             self.accord_rows_buf[pos].inflight = false;
         } else {
@@ -2127,9 +2159,9 @@ impl PeerSession {
             let o = self.accord_objs.remove(pos);
             self.release_reserved(o.reserved);
             count(a, TOKEN_ACCORD_OBJECT_APPLIED);
-            // The rows that waited may have been waiting for this object,
-            // final waiters included.
-            self.reoffer_accord_rows(a);
+            // What waited may have been waiting for this object, of either
+            // kind, final waiters included.
+            self.reoffer_accord_waiters(a);
         } else if retryable {
             self.accord_objs[pos].inflight = false;
         } else {
@@ -2150,25 +2182,10 @@ impl PeerSession {
             return;
         }
         self.accord_open = false;
-        for o in &mut self.accord_objs {
-            if !o.inflight {
-                o.inflight = true;
-                a.push(Action::ApplyObject {
-                    object_id: o.id,
-                    statements: o.statements.clone(),
-                });
-            }
-        }
-        for r in &mut self.accord_rows_buf {
-            if !r.inflight {
-                r.inflight = true;
-                a.push(Action::Apply {
-                    row_id: r.row_id,
-                    statement_id: r.id,
-                    bytes: Arc::clone(&r.bytes),
-                });
-            }
-        }
+        self.reoffer_accord_waiters(a);
+        // If the budget refused every final offer nothing is at the store: what
+        // still waits has had its chance.
+        self.sweep_accord_window(a);
     }
 
     fn on_applied(&mut self, id: StatementId, outcome: &PutOutcome, a: &mut Vec<Action>) {
@@ -4826,6 +4843,95 @@ mod tests {
         assert!(acts.iter().any(|a| matches!(a, Action::AccordIdOf { .. })));
         assert_eq!(b.bytes_in_use(), 1000);
         s.on(Event::LinkDown);
+        assert_eq!(b.bytes_in_use(), 0);
+    }
+
+    /// A row waits on another ROW in the same window: a binding signed by a key
+    /// whose record is in the same set, answered out of order by the store. The
+    /// admission of the record re-offers the binding and it ends held.
+    /// Property: AccordReachesAStranger.
+    #[test]
+    fn a_row_waiting_on_a_row_is_offered_again_when_that_row_is_admitted() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let record = accord_row(1, 20);
+        let binding = accord_row(2, 20);
+        offer(&mut s, &record, 1);
+        offer(&mut s, &binding, 1);
+        let wait = PutOutcome::Waiting {
+            on: crate::store_port::WaitKind::MissingKey("signer".into()),
+        };
+        let id = |n: u32| {
+            let mut v = [0u8; 32];
+            v[..4].copy_from_slice(&n.to_be_bytes());
+            StatementId(v)
+        };
+        // The signed row's answer arrives first, as a wait.
+        s.on(Event::Applied {
+            statement_id: id(2),
+            outcome: wait,
+        });
+        // Then the record is admitted: the binding is offered again.
+        let acts = s.on(Event::Applied {
+            statement_id: id(1),
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, Action::Apply { statement_id, .. } if *statement_id == id(2))),
+            "{acts:?}"
+        );
+        let acts = s.on(Event::Applied {
+            statement_id: id(2),
+            outcome: PutOutcome::Admitted,
+        });
+        assert_eq!(counted(&acts, TOKEN_ACCORD_ROW_APPLIED), 1);
+    }
+
+    /// Every door call from an unattributed link is charged, re-offers
+    /// included. A re-offer the budget refuses leaves the waiter in the
+    /// buffer; once the window closed and nothing is at the store it is
+    /// dropped, counted. Property: AccordIntakeBounded.
+    #[test]
+    fn a_re_offer_is_charged_and_one_the_budget_refuses_waits_for_the_sweep() {
+        let b = budget(2, 1 << 20);
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.set_accord_budget(Some(Arc::clone(&b)));
+        s.on(Event::LinkUp { now_ms: 0 });
+        // Two first offers: an object (charge 1) and a row (charge 1).
+        let obj = object_frame(7, &[b"bundle"]);
+        offer(&mut s, &obj, 1);
+        offer(&mut s, &accord_row(1, 20), 1);
+        assert_eq!(b.statements_in_window(1), 2);
+        s.on(Event::AppliedObject {
+            object_id: ObjectId([7; 32]),
+            outcome: PutOutcome::Waiting {
+                on: crate::store_port::WaitKind::MissingRow(RowId([9; 32])),
+            },
+        });
+        // The row is admitted: the re-offer of the object needs a third door
+        // call, and the budget says no. The object stays buffered.
+        let mut id1 = [0u8; 32];
+        id1[..4].copy_from_slice(&1u32.to_be_bytes());
+        let acts = s.on(Event::Applied {
+            statement_id: StatementId(id1),
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(!acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+        assert_eq!(counted(&acts, TOKEN_ACCORD_BUDGET_STATEMENTS), 1);
+        assert_eq!(
+            b.statements_in_window(1),
+            2,
+            "a refused call is not charged"
+        );
+        // The window closes: the final offer is refused too, nothing is at the
+        // store, so the waiter is dropped and counted.
+        let have = Frame::Have { entries: vec![] };
+        let acts = s.on(Event::Frame {
+            frame: &have,
+            now_ms: 2,
+        });
+        assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_DROPPED), 1);
         assert_eq!(b.bytes_in_use(), 0);
     }
 }

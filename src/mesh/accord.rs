@@ -81,8 +81,9 @@ impl Default for AccordBudgetConfig {
 ///
 /// # Worst case with the defaults
 ///
-/// * Door calls (a composite signature check each): at most 128 statements per
-///   10 s, that is 12.8 per second, from every stranger together. The honest
+/// * Door calls (a composite signature check each): at most A = 128 per 10 s
+///   node-wide, from every stranger together, re-offers included (every call to
+///   the door is charged, not only the first offer), that is 12.8 per second. The honest
 ///   case costs none: a statement the store already holds never reaches the
 ///   door (see `mesh_accord_already_held`).
 /// * Bytes held by accord intake from strangers, all sessions together: at
@@ -122,8 +123,8 @@ impl AccordBudget {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Charge `n` not-held statements that are about to go to the door, in the
-    /// fixed window of `now_ms`. All or nothing: false means none were charged.
+    /// Charge `n` statements that are about to go to the door (a first offer or
+    /// a re-offer), in the fixed window of `now_ms`. All or nothing: false means none were charged.
     pub fn try_charge_statements(&self, now_ms: u64, n: usize) -> bool {
         let mut g = self.lock();
         let w = now_ms / self.cfg.window_ms.max(1);
