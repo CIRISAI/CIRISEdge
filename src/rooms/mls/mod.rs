@@ -1,3 +1,5 @@
+//! Not on the day-one path. Before this is enabled: the leaf signer becomes a parameter (a member's own key, never the node's), and group ids come from the crypto library's room module.
+//!
 //! The MLS half of the room cryptography (not on the day-one path: MLS commits,
 //! Welcomes and KeyPackages have no wire form at this pin). Nothing in
 //! `rooms::{keys, seal, store}` imports this module.

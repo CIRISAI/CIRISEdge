@@ -3,5 +3,6 @@
 //! state machine and is not imported by it.
 
 pub mod keys;
+#[cfg(feature = "rooms-mls")]
 pub mod mls;
 pub mod store;

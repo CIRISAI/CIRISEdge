@@ -598,7 +598,7 @@ zeroize     = "1"
 # and the module-level discussion of the 0x004D code-point caveat
 # (provisional, not IANA-assigned) and the migration path when the
 # IETF draft RFCs.
-openmls                  = { version = "0.8.1", default-features = false }
+openmls                  = { version = "0.8.1", default-features = false, optional = true }
 # CIRISEdge#822 — libcrux-kem <= 0.0.9 panics decoding a short X-Wing public
 # key (RUSTSEC-2026-0331) or encapsulation seed (RUSTSEC-2026-0330), and a
 # peer's KeyPackage init_key reaches that decode when we seal its Welcome.
@@ -617,8 +617,8 @@ openmls                  = { version = "0.8.1", default-features = false }
 # It is the DEPENDENCY itself, not a [patch.crates-io]: a patch is honoured
 # only at the workspace root, so CIRISServer (edge as a git dep) would
 # silently resolve crates.io 0.3.1 and keep libcrux-kem 0.0.7.
-openmls_libcrux_crypto   = { git = "https://github.com/CIRISAI/openmls", tag = "openmls_libcrux_crypto-v0.3.1+ciris.1", version = "0.3.1" }
-openmls_basic_credential = { version = "0.5.0", features = ["clonable"] }
+openmls_libcrux_crypto   = { git = "https://github.com/CIRISAI/openmls", tag = "openmls_libcrux_crypto-v0.3.1+ciris.1", version = "0.3.1", optional = true }
+openmls_basic_credential = { version = "0.5.0", features = ["clonable"], optional = true }
 # CC 5.4.6 item 3 (rc16) — the onion hop KEM is X-Wing AS THE DRAFT DEFINES IT
 # (draft-connolly-cfrg-xwing-kem-06, the SHA3-256 combiner), not the stack's
 # HKDF-combined X25519+ML-KEM. libcrux-kem 0.0.10 ships it (`XWingKemDraft06`)
@@ -627,11 +627,10 @@ openmls_basic_credential = { version = "0.5.0", features = ["clonable"] }
 # combiner on the split-key path, the LIONESS body and the slot commitment
 # (src/onion/packet.rs, docs/onion_packet_wire.md). Exact pins: they move with
 # the openmls fork, never alone.
-libcrux-kem = { version = "=0.0.10" }
-libcrux-sha3 = { version = "=0.0.11" }
-openmls_traits           = { version = "0.5.0" }
-tls_codec                = { version = "0.4.2", features = ["derive"] }
-
+libcrux-kem = { version = "=0.0.10", optional = true }
+libcrux-sha3 = { version = "=0.0.11", optional = true }
+openmls_traits           = { version = "0.5.0", optional = true }
+tls_codec                = { version = "0.4.2", features = ["derive"], optional = true }
 # Packet-radio transport frame CRC (CIRISEdge#53 N2). Only pulled in
 # when `transport-packet-radio` is on — the IEEE CRC-32 is the
 # transport-layer corruption-detection contract, NOT a security MAC
@@ -962,6 +961,11 @@ leviculum-std  = { git = "https://github.com/CIRISAI/leviculum", tag = "v0.34.0+
 
 [features]
 default = []
+
+# The MLS room group (src/rooms/mls). OFF by default: group.rs still uses the node
+# key as the leaf credential, which the specification forbids; it must not be
+# reachable by accident.
+rooms-mls = ["dep:openmls", "dep:openmls_libcrux_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:tls_codec", "dep:libcrux-kem", "dep:libcrux-sha3"]
 
 # CIRISEdge#345 / CIRISPersist#449 / CIRISVerify#202 — test-anchor relaxation.
 #
