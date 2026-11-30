@@ -19,6 +19,8 @@ pub mod log_throttle;
 /// The clean mesh: frames, the link handshake and seal, the request door.
 pub mod mesh;
 pub mod observability;
+/// The Anonymous Tier: `outfox-xwing-v1` onion packets, layer dealing, liveness and carriage.
+pub mod onion;
 pub mod rate_limit;
 // Kept for the clean mesh; its callers are not wired yet.
 #[allow(dead_code)]

@@ -68,10 +68,13 @@ openmls                  = { version = "0.8.1", default-features = false, option
 # silently resolve crates.io 0.3.1 and keep libcrux-kem 0.0.7.
 openmls_libcrux_crypto   = { git = "https://github.com/CIRISAI/openmls", tag = "openmls_libcrux_crypto-v0.3.1+ciris.1", version = "0.3.1", optional = true }
 openmls_basic_credential = { version = "0.5.0", features = ["clonable"], optional = true }
-# X-Wing KEM and SHA3 for the MLS lift (src/rooms/mls); exact pins, they move with the
-# openmls fork, never alone.
-libcrux-kem = { version = "=0.0.10", optional = true }
-libcrux-sha3 = { version = "=0.0.11", optional = true }
+# X-Wing KEM and SHA3/SHAKE for the onion tier (src/onion, built in every
+# configuration: the hop key and the tier's refusals are day one) and for the
+# MLS lift (src/rooms/mls). libcrux, not ciris-crypto's X-Wing, because the
+# packet's known answers need a derandomised encapsulation that ciris-crypto
+# keeps crate-private. Exact pins: they move with the openmls fork, never alone.
+libcrux-kem = "=0.0.10"
+libcrux-sha3 = "=0.0.11"
 openmls_traits           = { version = "0.5.0", optional = true }
 tls_codec                = { version = "0.4.2", features = ["derive"], optional = true }
 # Locks and randomness; rand_chacha drives the Poisson emission schedule.
@@ -87,7 +90,7 @@ default = []
 # The MLS room group (src/rooms/mls). OFF by default: group.rs still uses the node
 # key as the leaf credential, which the specification forbids; it must not be
 # reachable by accident.
-rooms-mls = ["dep:openmls", "dep:openmls_libcrux_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:tls_codec", "dep:libcrux-kem", "dep:libcrux-sha3"]
+rooms-mls = ["dep:openmls", "dep:openmls_libcrux_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:tls_codec"]
 # Forwards the test trust-root relaxation to the one persist and verify-core; never in a release build.
 test-anchor = ["ciris-persist/test-anchor", "ciris-verify-core/test-anchor"]
 # The mesh harness log subscriber.
