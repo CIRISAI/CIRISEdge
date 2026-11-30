@@ -57,9 +57,9 @@ use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 use super::{
     AccordItem as PortAccordItem, AccordSet as PortAccordSet, AdoptItem, AdoptOutcome, Audience,
     BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders, MayReceive, MayServe, MayShow,
-    NodeAtAnswer, NodeRoute, Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer,
-    RefusalName, RouteAnswer, RouteWait, RowId, Statement, StatementId, StorePort, WaitKind,
-    WriteOutcome,
+    NodeAtAnswer, NodeRoute, ObjectId, Page, PeerRef, PlanStep, PortError, Published, PutOutcome,
+    ReadAnswer, RefusalName, RouteAnswer, RouteWait, RowId, Statement, StatementId, StorePort,
+    WaitKind, WriteOutcome,
 };
 
 /// The most statements the engine serves in one page, less one, so a page
@@ -151,6 +151,7 @@ pub struct PersistStore {
     audience_lacks: AtomicU64,
     cited_other: AtomicU64,
     hello_objects_named: AtomicU64,
+    uncounted: AtomicU64,
     destination_ambiguous: AtomicU64,
 }
 
@@ -175,6 +176,9 @@ pub struct PersistCounters {
     /// Signed objects an own route's admission set names (not sendable as
     /// rows). Expected 0 for a plain node.
     pub store_port_hello_objects_named: u64,
+    /// Held bundles the engine left out of an accord set because they do not
+    /// count on this node (counted per read).
+    pub store_port_accord_uncounted: u64,
     /// Destination reads that found more than one node. Never picked.
     pub store_port_destination_ambiguous: u64,
 }
@@ -192,6 +196,7 @@ impl PersistStore {
             audience_lacks: AtomicU64::new(0),
             cited_other: AtomicU64::new(0),
             hello_objects_named: AtomicU64::new(0),
+            uncounted: AtomicU64::new(0),
             destination_ambiguous: AtomicU64::new(0),
         }
     }
@@ -219,6 +224,7 @@ impl PersistStore {
             store_port_audience_lacks: self.audience_lacks.load(Ordering::Relaxed),
             store_port_accord_cited_other: self.cited_other.load(Ordering::Relaxed),
             store_port_hello_objects_named: self.hello_objects_named.load(Ordering::Relaxed),
+            store_port_accord_uncounted: self.uncounted.load(Ordering::Relaxed),
             store_port_destination_ambiguous: self.destination_ambiguous.load(Ordering::Relaxed),
         }
     }
@@ -487,11 +493,17 @@ fn kind_token(k: AccordKind) -> &'static str {
 }
 
 /// Map the engine's accord set onto the port's. Order and bytes are kept as
-/// given. `not_included` is folded into its count. `cited_other` has no home
-/// in the port type: it is counted in `cited_other` (the adapter's counter),
-/// not carried.
-pub fn accord_out(set: &AccordSet, cited_other: &AtomicU64) -> PortAccordSet {
+/// given; a bundle statement carries its object id and no row id. The counts
+/// (`not_included`, `lacks`, `cited_other`) are counts only. `uncounted`
+/// (held bundles that do not count on this node, left out of the items by the
+/// engine) has no port field: it is counted by the adapter, not carried.
+pub fn accord_out(
+    set: &AccordSet,
+    cited_other: &AtomicU64,
+    uncounted: &AtomicU64,
+) -> PortAccordSet {
     cited_other.fetch_add(set.cited_other.len() as u64, Ordering::Relaxed);
+    uncounted.fetch_add(set.uncounted.len() as u64, Ordering::Relaxed);
     PortAccordSet {
         items: set
             .items
@@ -499,6 +511,7 @@ pub fn accord_out(set: &AccordSet, cited_other: &AtomicU64) -> PortAccordSet {
             .map(|i| PortAccordItem {
                 statement_id: StatementId(i.statement_id),
                 row_id: i.row.map(|r| RowId(r.0)),
+                object_id: i.object_id.map(|o| ObjectId(o.0)),
                 bytes: Arc::from(&i.bytes[..]),
                 rank: i.rank,
                 kind: Arc::from(kind_token(i.kind)),
@@ -506,7 +519,9 @@ pub fn accord_out(set: &AccordSet, cited_other: &AtomicU64) -> PortAccordSet {
             .collect(),
         truncated: set.truncated,
         not_included_count: set.not_included_count,
-        lacks: set.lacks.iter().map(|r| RowId(r.0)).collect(),
+        not_included: set.not_included_count,
+        lacks: set.lacks.len(),
+        cited_other: set.cited_other.len(),
     }
 }
 
@@ -1077,7 +1092,15 @@ impl StorePort for PersistStore {
         let set = accord_set(dir.as_ref(), max_statements, max_bytes)
             .await
             .map_err(|e| accord_error(&e))?;
-        Ok(accord_out(&set, &self.cited_other))
+        Ok(accord_out(&set, &self.cited_other, &self.uncounted))
+    }
+
+    async fn apply_object(
+        &self,
+        from: &PeerRef,
+        statements: &[Arc<[u8]>],
+    ) -> Result<PutOutcome, PortError> {
+        self.apply_object_impl(from, statements).await
     }
 
     async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError> {
@@ -1497,11 +1520,16 @@ mod store_port_persist_tests {
             truncated: true,
             not_included: vec![],
             not_included_count: 4,
+            uncounted: vec![EngineRowId([5; 32])],
             cited_other: vec![EngineRowId([9; 32])],
             lacks: vec![EngineRowId([8; 32]), EngineRowId([7; 32])],
         };
         let other = AtomicU64::new(0);
-        let out = accord_out(&set, &other);
+        let unc = AtomicU64::new(0);
+        let out = accord_out(&set, &other, &unc);
+        assert_eq!(unc.load(Ordering::Relaxed), 1);
+        assert_eq!(out.items[0].object_id, Some(ObjectId([1; 32])));
+        assert_eq!(out.items[1].object_id, None);
         assert_eq!(
             out.items
                 .iter()
@@ -1517,7 +1545,7 @@ mod store_port_persist_tests {
             vec!["bundle", "cited_record", "cited_binding"]
         );
         assert_eq!(
-            (out.truncated, out.not_included_count, out.lacks.len()),
+            (out.truncated, out.not_included_count, out.lacks),
             (true, 4, 2)
         );
         assert_eq!(other.load(Ordering::Relaxed), 1);

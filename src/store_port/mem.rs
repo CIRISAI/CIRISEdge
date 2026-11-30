@@ -87,6 +87,7 @@ struct Row {
     audience: Audience,
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent test switches, not a state machine
 struct Inner {
     clock: i64,
     rows: HashMap<RowId, Row>,

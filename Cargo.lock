@@ -815,7 +815,7 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "61.4.2"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=631e068a3d198b8a6b31261b753fdb1123293517#631e068a3d198b8a6b31261b753fdb1123293517"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=c776b6cd1c983d0906cfa29da40904058e5de280#c776b6cd1c983d0906cfa29da40904058e5de280"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

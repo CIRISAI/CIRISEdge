@@ -1486,10 +1486,19 @@ async fn store_port_live_a_bundle_under_the_hosts_anchor_is_admitted_and_served(
             .await
             .unwrap();
         println!(
-            "store_port_live RAW3 after the step: accord_set {} items, {} with object id",
+            "store_port_live RAW3 after the step: engine accord_set {} items, {} with object id, {} uncounted",
             raw.items.len(),
-            raw.items.iter().filter(|i| i.object_id.is_some()).count()
+            raw.items.iter().filter(|i| i.object_id.is_some()).count(),
+            raw.uncounted.len()
         );
+        // A refused first bundle is not served: no item carries an object id,
+        // and the engine lists the one uncounted bundle.
+        assert!(raw.items.iter().all(|i| i.object_id.is_none()));
+        assert_eq!(raw.uncounted.len(), 1);
+        // The same through the adapter, counted.
+        let served = t1.accord_set(64, 262_144).await.unwrap();
+        assert!(served.items.iter().all(|i| i.object_id.is_none()));
+        assert_eq!(t1.counters().store_port_accord_uncounted, 1);
         let orig0 = statement_id_of(&list[0]);
         let flipped0 = statement_id_of(&one[0]);
         println!(
@@ -1587,6 +1596,16 @@ async fn store_port_live_a_bundle_under_the_hosts_anchor_is_admitted_and_served(
         served.items.len()
     );
     assert_eq!(bundle, 3);
+    assert!(
+        served
+            .items
+            .iter()
+            .filter(|i| i.object_id.is_some())
+            .count()
+            == 3,
+        "each bundle statement carries its object id"
+    );
+    assert_eq!(b.counters().store_port_accord_uncounted, 0);
     // A second offer is already held.
     let again = b
         .apply_object_impl(&PeerRef::new("urn:test:a"), &list)
