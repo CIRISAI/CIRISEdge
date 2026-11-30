@@ -49,6 +49,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+#[cfg(any(test, feature = "mesh-harness"))]
 use super::super::store::MemoryRoomStateStore;
 use super::super::store::{RoomStateStore, StoreFault};
 use chrono::{DateTime, Utc};
@@ -128,6 +129,7 @@ impl RoomState {
 
     /// A [`RoomState`] over a fresh [`MemoryRoomStateStore`]. **Tests only**:
     /// plaintext, process-lifetime state.
+    #[cfg(any(test, feature = "mesh-harness"))]
     #[must_use]
     pub fn in_memory_for_tests() -> Self {
         Self::new(Arc::new(MemoryRoomStateStore::new()))
