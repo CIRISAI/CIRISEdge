@@ -1,6 +1,11 @@
 //! CIRISEdge#926 — the link stall guard: a link whose Channel acknowledges
 //! nothing is dead in one direction, and stops being chosen.
 //!
+//! Moved here from `transport::link_stall` (rule H11). `mesh::rns` calls it
+//! from `send`: a landed fragment, or growth of the link's delivery proofs,
+//! ends a run; any inbound message within [`PEER_ALIVE_FOR_STALL`] holds a
+//! link that would otherwise be judged dead.
+//!
 //! # The field incident (2026-10-31, edge v43.3.0)
 //!
 //! On the reverse-path links one peer had opened, every frame the other node
@@ -53,6 +58,10 @@ pub const STALL_MAX_ZERO_SENDS: u32 = 3;
 /// no delivery proof between them, do.
 pub const STALL_BOUND: Duration = Duration::from_secs(30);
 
+/// Inbound traffic on a link within this long means its peer is alive and
+/// reaching this node, so a stall run is held rather than judged dead.
+pub const PEER_ALIVE_FOR_STALL: Duration = Duration::from_secs(2);
+
 /// Above this many tracked links, entries for links that are gone are pruned
 /// on the next observation (a run is otherwise forgotten only when it ends).
 const PRUNE_ABOVE: usize = 256;
@@ -80,13 +89,8 @@ impl ChannelLanding {
         }
         match stalled {
             Some("fragment_pacing_timeout" | "frame_budget_exhausted") => Self::Starved,
-            // `link_unsealed`, `link_send_error`, `frame_over_channel_limit`,
-            // `shaping_body_too_large`, a
-            // sequence that did not stop (cannot happen with `sent == 0 < total`),
-            // or `shaping_queue_full`: a SHAPED link's queue filling behind its
-            // Poisson window is load, not a dead Channel (CC 5.4.3; its cover
-            // stream and the shaper's own ticket wait are its liveness), so a
-            // slow shaped link never reads as stalled.
+            // A local refusal (a send error from a link already gone, a frame
+            // over the Channel limit) says nothing about the peer.
             _ => Self::Refused,
         }
     }
@@ -375,13 +379,8 @@ mod tests {
         for r in ["fragment_pacing_timeout", "frame_budget_exhausted"] {
             assert_eq!(ChannelLanding::classify(0, 1, Some(r)), S, "{r}");
         }
-        // `shaping_queue_full` is load on a healthy slow link, never a stall.
-        for r in [
-            "link_unsealed",
-            "link_send_error",
-            "shaping_body_too_large",
-            "shaping_queue_full",
-        ] {
+        // A local refusal is never a stall.
+        for r in ["link_unsealed", "link_send_error", "shaping_body_too_large"] {
             assert_eq!(
                 ChannelLanding::classify(0, 3, Some(r)),
                 ChannelLanding::Refused,

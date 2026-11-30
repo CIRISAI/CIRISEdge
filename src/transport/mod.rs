@@ -17,7 +17,6 @@ pub mod frame_fragment;
 #[allow(dead_code)]
 pub mod lifecycle;
 pub use lifecycle::SuspendReport;
-pub mod link_stall;
 
 /// Identifier for a transport instance. Used in metrics tags and
 /// structured logs ("which transport carried this message").
