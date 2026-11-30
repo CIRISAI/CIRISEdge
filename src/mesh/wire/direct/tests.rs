@@ -31,6 +31,7 @@ struct Fake {
     path: Mutex<PathKind>,
     part: AtomicUsize,
     propose_fails: AtomicBool,
+    not_yet_unsupported: AtomicBool,
 }
 
 impl Fake {
@@ -75,8 +76,17 @@ impl LinkLayer for Fake {
         link: LinkHandle,
         accept: crate::mesh::link::DirectAnswer,
     ) -> Result<(), LinkError> {
-        let accept = accept == crate::mesh::link::DirectAnswer::Accept;
-        self.log(format!("answer {} {accept}", link.0));
+        if accept == crate::mesh::link::DirectAnswer::NotYet
+            && self.not_yet_unsupported.load(Ordering::Relaxed)
+        {
+            return Err(LinkError::Unsupported);
+        }
+        let name = match accept {
+            crate::mesh::link::DirectAnswer::Accept => "accept",
+            crate::mesh::link::DirectAnswer::Reject => "reject",
+            crate::mesh::link::DirectAnswer::NotYet => "not_yet",
+        };
+        self.log(format!("answer {} {name}", link.0));
         Ok(())
     }
     async fn retire_direct(&self, link: LinkHandle) -> Result<(), LinkError> {
@@ -123,6 +133,7 @@ fn rig(core: DirectConfig, path: PathKind) -> Rig {
         path: Mutex::new(path),
         part: AtomicUsize::new(1_321),
         propose_fails: AtomicBool::new(false),
+        not_yet_unsupported: AtomicBool::new(false),
     });
     let store = Arc::new(MemStore::new(IdRule::Sha256));
     let counts: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
@@ -219,7 +230,7 @@ async fn a_request_from_a_peer_with_standing_is_accepted_with_escalation_and_gua
     pass(10).await;
     assert_eq!(
         r.calls(),
-        vec!["escalation 1 true", "guard 1 true", "answer 1 true"]
+        vec!["escalation 1 true", "guard 1 true", "answer 1 accept"]
     );
 }
 
@@ -229,13 +240,13 @@ async fn a_request_on_an_unattributed_link_is_refused_at_once() {
     let r = rig(DirectConfig::default(), FWD);
     r.wire.link_event(requested(5));
     pass(10).await;
-    assert_eq!(r.calls(), vec!["answer 5 false"]);
+    assert_eq!(r.calls(), vec!["answer 5 reject"]);
     assert_eq!(r.count("direct_request_unattributed"), 1);
 }
 
 /// `DirectStanding`/`PunchTrust`: a request held for a standing that is only
 /// waiting is answered not-yet at the 4 s deadline (inside the layer's 5 s),
-/// counted as the reject it is on the wire today. Catches an answer that
+/// answered `NotYet` (the proposer waits at the base, it is not refused). Catches an answer that
 /// comes after the layer's own refusal, or one that shows an address on a wait.
 #[tokio::test(start_paused = true)]
 async fn a_request_held_while_the_store_waits_is_answered_not_yet_inside_the_layers_5_seconds() {
@@ -250,8 +261,8 @@ async fn a_request_held_while_the_store_waits_is_answered_not_yet_inside_the_lay
     pass(3_900).await;
     assert!(r.calls().is_empty(), "held, not answered: {:?}", r.calls());
     pass(300).await;
-    assert_eq!(r.calls(), vec!["answer 1 false"]);
-    assert_eq!(r.count(NOT_YET_AS_REJECT), 1);
+    assert_eq!(r.calls(), vec!["answer 1 not_yet"]);
+    assert_eq!(r.count(NOT_YET_AS_REJECT), 0);
     assert_eq!(r.count("direct_request_not_yet"), 1);
 }
 
@@ -272,7 +283,7 @@ async fn a_held_request_is_accepted_when_the_store_says_yes_inside_the_window() 
     pass(400).await;
     assert_eq!(
         r.calls(),
-        vec!["escalation 1 true", "guard 1 true", "answer 1 true"]
+        vec!["escalation 1 true", "guard 1 true", "answer 1 accept"]
     );
 }
 
@@ -455,7 +466,7 @@ async fn with_no_facilitator_nothing_is_proposed_and_it_is_counted() {
     assert_eq!(r.count("direct_link_off_no_facilitator"), 1);
     r.wire.link_event(requested(1));
     pass(10).await;
-    assert_eq!(r.calls(), vec!["answer 1 false"]);
+    assert_eq!(r.calls(), vec!["answer 1 reject"]);
 }
 
 /// The one-sided punch (field incident 2026-10-31): one end moved and the
@@ -489,6 +500,7 @@ async fn a_request_that_cannot_be_queued_is_refused_directly() {
         path: Mutex::new(FWD),
         part: AtomicUsize::new(1_321),
         propose_fails: AtomicBool::new(false),
+        not_yet_unsupported: AtomicBool::new(false),
     });
     let counts: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&counts);
@@ -516,10 +528,29 @@ async fn a_request_that_cannot_be_queued_is_refused_directly() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    assert_eq!(calls, vec!["answer 3 false"]);
+    assert_eq!(calls, vec!["answer 3 reject"]);
     let c = counts
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     assert!(c.contains(&INBOX_FULL) && c.contains(&REQUEST_REFUSED_DIRECT));
+}
+
+/// A layer that cannot carry "not yet" changes nothing and says so; the wire
+/// then refuses the request and counts it, so the cost is visible. Catches a
+/// wire that leaves the request unanswered or hides the downgrade.
+#[tokio::test(start_paused = true)]
+async fn a_layer_that_cannot_carry_not_yet_gets_a_counted_reject_instead() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.layer.not_yet_unsupported.store(true, Ordering::Relaxed);
+    r.store.set_may_show(
+        peer(1),
+        MayShow::Waiting(WaitKind::Other(Arc::from("room"))),
+    );
+    r.wire.attributed(link(1), peer(1), false, Some(DEST));
+    pass(10).await;
+    r.wire.link_event(requested(1));
+    pass(4_300).await;
+    assert_eq!(r.calls(), vec!["answer 1 reject"]);
+    assert_eq!(r.count(NOT_YET_AS_REJECT), 1);
 }
