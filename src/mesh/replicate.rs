@@ -113,8 +113,10 @@ pub const TOKEN_READVERTISE_PASS: &str = "mesh_readvertise_pass";
 /// Count (by amount): the ids a repeating re-advertisement pass sent in
 /// `Have` frames, added as they go out.
 pub const TOKEN_READVERTISE_IDS: &str = "mesh_readvertise_ids";
-/// Count: the store has no per-class feed; the session fell back to the single
-/// feed and its within-page class order. Once per session.
+/// Count: the store has no per-class feed right now; the session fell back to
+/// the single feed and its within-page class order. Once per fallback episode:
+/// an episode ends when the next re-advertise pass asks for the per-class feed
+/// again.
 pub const TOKEN_FEED_CLASS_UNAVAILABLE: &str = "mesh_feed_class_unavailable";
 /// Count: a `Have` carried a class byte above 2; it was read as 2.
 pub const TOKEN_HAVE_CLASS_UNKNOWN: &str = "mesh_have_class_unknown";
@@ -674,6 +676,9 @@ impl PeerSession {
         {
             let from = self.readv_from;
             self.rewind(from, a);
+            // A fallback to the single feed lasts only until a pass begins:
+            // the pass asks for the per-class feed again.
+            self.per_class = true;
             self.in_pass = true;
             count(a, TOKEN_READVERTISE_PASS);
             self.readv_interval = self.readv_interval.saturating_mul(2).clamp(
@@ -2916,7 +2921,7 @@ mod tests {
     /// falls back to the single feed and its within-page order, counts the
     /// fallback once, and still converges. Property: RequiredBeforeAnyWalk.
     #[test]
-    fn a_store_without_a_class_feed_falls_back_counts_once_and_still_converges() {
+    fn a_store_without_a_class_feed_falls_back_asks_once_per_pass_and_still_converges() {
         let mut net = Net::new();
         net.n[A].store.disable_class_feed();
         net.n[B].store.disable_class_feed();
@@ -2932,10 +2937,72 @@ mod tests {
         net.settle();
         assert_eq!(net.ids(A), net.ids(B));
         assert_eq!(net.ids(B).len(), 13);
-        assert_eq!(net.count(A, TOKEN_FEED_CLASS_UNAVAILABLE), 1);
-        assert_eq!(net.count(B, TOKEN_FEED_CLASS_UNAVAILABLE), 1);
+        // One fallback to start with, then one per re-advertise pass: a pass
+        // asks again and is told again.
+        for who in [A, B] {
+            assert_eq!(
+                net.count(who, TOKEN_FEED_CLASS_UNAVAILABLE),
+                1 + net.count(who, TOKEN_READVERTISE_PASS)
+            );
+        }
         // The within-page order holds: the class 0 batch leaves first.
         let first = have_log(&net, A).remove(0);
         assert_eq!(first, vec![(zs, 0)]);
+    }
+
+    /// Catches a fallback that lasts the whole session: a store whose class
+    /// feed fails once and then recovers gets the per-class feed back when the
+    /// next re-advertise pass begins, and with it class-first order.
+    /// Property: RequiredBeforeAnyWalk.
+    #[test]
+    fn a_fallback_to_the_single_feed_ends_when_the_next_pass_asks_for_the_class_feed_again() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        let acts = s.on(Event::LinkUp { now_ms: 0 });
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::ReadFeed { class: Some(0), .. })));
+        // The store has no class feed yet.
+        let acts = s.on(Event::ClassFeedUnavailable);
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_FEED_CLASS_UNAVAILABLE
+        }));
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, Action::ReadFeed { class: None, .. })),
+            "the single feed takes over: {acts:?}"
+        );
+        // One page is advertised on the single feed, starting the pass clock.
+        let items = vec![item(1, 2), item(2, 0)];
+        s.on(Event::FeedPage {
+            items: items.clone(),
+            more: false,
+        });
+        for it in &items {
+            s.on(Event::MayReceive {
+                statement_id: it.statement_id,
+                row_id: it.row_id,
+                answer: MayReceive::Yes,
+            });
+        }
+        // Before the pass, nothing asks for a class feed.
+        let acts = s.on(Event::Tick { now_ms: 1_000 });
+        assert!(!acts
+            .iter()
+            .any(|a| matches!(a, Action::ReadFeed { class: Some(_), .. })));
+        // The pass begins: class 0 is read again (the store has recovered).
+        let acts = s.on(Event::Tick { now_ms: 2_000 });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_READVERTISE_PASS
+        }));
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, Action::ReadFeed { class: Some(0), .. })),
+            "{acts:?}"
+        );
+        // And a second failure is a second episode, counted again.
+        let acts = s.on(Event::ClassFeedUnavailable);
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_FEED_CLASS_UNAVAILABLE
+        }));
     }
 }
