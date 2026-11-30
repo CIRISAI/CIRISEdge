@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
 use super::*;
-use crate::mesh::link::InterfaceError;
+use crate::mesh::link::{CloseReason, InterfaceError};
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -185,11 +185,11 @@ async fn two_nodes_dial_exchange_messages_both_ways_and_close() {
 
     p.a.close(la).await;
     wait_for(&mut p.ea, "Closed at a", |e| {
-        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+        matches!(e, LinkEvent::Closed { link, .. } if link == la).then_some(())
     })
     .await;
     wait_for(&mut p.eb, "Closed at b", |e| {
-        matches!(e, LinkEvent::Closed { link } if link == lb).then_some(())
+        matches!(e, LinkEvent::Closed { link, .. } if link == lb).then_some(())
     })
     .await;
     assert_eq!(p.a.send(la, vec![1]).await.unwrap_err(), LinkError::Closed);
@@ -360,11 +360,11 @@ async fn a_link_carrying_only_media_is_not_reaped_as_idle() {
     assert!(p.a.datagram_mtu(la).is_some());
     // Then it goes quiet and the reaper takes it, at both ends.
     wait_for(&mut p.ea, "Closed at a", |e| {
-        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+        matches!(e, LinkEvent::Closed { link, .. } if link == la).then_some(())
     })
     .await;
     wait_for(&mut p.eb, "Closed at b", |e| {
-        matches!(e, LinkEvent::Closed { link } if link == lb).then_some(())
+        matches!(e, LinkEvent::Closed { link, .. } if link == lb).then_some(())
     })
     .await;
 }
@@ -499,14 +499,28 @@ async fn until(what: &str, mut cond: impl FnMut() -> bool) {
 async fn a_quiet_link_is_closed_at_both_ends_on_the_same_bound() {
     let mut p = pair_with_idle(Some(Duration::from_secs(1))).await;
     let (la, lb) = linked(&mut p).await;
-    wait_for(&mut p.ea, "Closed at a", |e| {
-        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    let ra = wait_for(&mut p.ea, "Closed at a", |e| match e {
+        LinkEvent::Closed { link, reason } if link == la => Some(reason),
+        _ => None,
     })
     .await;
-    wait_for(&mut p.eb, "Closed at b", |e| {
-        matches!(e, LinkEvent::Closed { link } if link == lb).then_some(())
+    let rb = wait_for(&mut p.eb, "Closed at b", |e| match e {
+        LinkEvent::Closed { link, reason } if link == lb => Some(reason),
+        _ => None,
     })
     .await;
+    // Whichever end's reaper saw it first says idle; the other may have been
+    // told by its peer first, or reaped it too.
+    assert!(
+        [ra, rb].contains(&CloseReason::IdleReap),
+        "{ra:?} {rb:?}: one end reaped it"
+    );
+    for r in [ra, rb] {
+        assert!(
+            matches!(r, CloseReason::IdleReap | CloseReason::PeerClosed),
+            "{r:?}"
+        );
+    }
     assert!(!in_table(&p.a, la) && !in_table(&p.b, lb));
     let reaped = p.a.counters().idle_reaped + p.b.counters().idle_reaped;
     assert!(reaped >= 1, "at least one end reaped it itself");
@@ -536,7 +550,7 @@ async fn a_link_is_reaped_only_on_the_second_idle_observation() {
     assert!(!in_table(&p.a, la));
     assert_eq!(p.a.counters().idle_reaped, 1);
     wait_for(&mut p.ea, "Closed", |e| {
-        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+        matches!(e, LinkEvent::Closed { link, .. } if link == la).then_some(())
     })
     .await;
 }
@@ -603,10 +617,12 @@ async fn a_link_the_node_dropped_without_an_event_is_removed_after_two_seconds()
     a.reap_pass(base + VANISH_GRACE, idle, VANISH_GRACE).await;
     assert!(!in_table(&p.a, la));
     assert_eq!(p.a.counters().vanished, 1);
-    wait_for(&mut p.ea, "Closed", |e| {
-        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    let reason = wait_for(&mut p.ea, "Closed", |e| match e {
+        LinkEvent::Closed { link, reason } if link == la => Some(reason),
+        _ => None,
     })
     .await;
+    assert_eq!(reason, CloseReason::Vanished);
 }
 
 /// H4, test 18: a control-plane overflow runs a reconciliation pass at once,
@@ -835,10 +851,12 @@ async fn a_link_that_lands_nothing_on_three_sends_is_closed_and_the_next_dial_op
             assert!(in_table(&p.a, la), "alive after {n} zero-landing sends");
         }
     }
-    wait_for(&mut p.ea, "Closed at a", |e| {
-        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    let reason = wait_for(&mut p.ea, "Closed at a", |e| match e {
+        LinkEvent::Closed { link, reason } if link == la => Some(reason),
+        _ => None,
     })
     .await;
+    assert_eq!(reason, CloseReason::StallGuard);
     assert_eq!(p.a.counters().stalled, 1);
     assert_eq!(p.a.send(la, vec![1]).await.unwrap_err(), LinkError::Closed);
     // The next dial opens a fresh link, and it works.
@@ -1587,4 +1605,216 @@ async fn two_auto_nodes_discover_each_other_over_multicast_loopback() {
     })
     .await;
     assert_eq!(got, b"found you");
+}
+
+// ---- close reasons -----------------------------------------------------------
+
+/// A close this node asks for is `LocalClose` at its end and `PeerClosed` at
+/// the other. (The other reasons are asserted where they are provoked: idle in
+/// `a_quiet_link_is_closed_at_both_ends_on_the_same_bound`, vanished in
+/// `a_link_the_node_dropped_without_an_event_is_removed_after_two_seconds`,
+/// the stall guard in the three-sends test.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_this_node_asks_for_is_local_here_and_peer_closed_there() {
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    p.a.close(la).await;
+    let ra = wait_for(&mut p.ea, "Closed at a", |e| match e {
+        LinkEvent::Closed { link, reason } if link == la => Some(reason),
+        _ => None,
+    })
+    .await;
+    let rb = wait_for(&mut p.eb, "Closed at b", |e| match e {
+        LinkEvent::Closed { link, reason } if link == lb => Some(reason),
+        _ => None,
+    })
+    .await;
+    assert_eq!(ra, CloseReason::LocalClose);
+    assert_eq!(rb, CloseReason::PeerClosed);
+    assert_eq!(ra.token(), "link_closed_local");
+    assert_eq!(rb.token(), "link_closed_peer");
+}
+
+/// The tokens are fixed, prefixed and distinct.
+#[test]
+fn the_close_reason_tokens_are_fixed_and_distinct() {
+    use CloseReason::*;
+    let all = [
+        PeerClosed, LocalClose, IdleReap, StallGuard, Vanished, Unknown,
+    ];
+    let set: std::collections::HashSet<_> = all.iter().map(CloseReason::token).collect();
+    assert_eq!(set.len(), 6);
+    assert!(set.iter().all(|t| t.starts_with("link_closed_")));
+    assert_eq!(
+        [
+            PeerClosed.token(),
+            LocalClose.token(),
+            IdleReap.token(),
+            StallGuard.token(),
+            Vanished.token(),
+            Unknown.token()
+        ],
+        [
+            "link_closed_peer",
+            "link_closed_local",
+            "link_closed_idle",
+            "link_closed_stall",
+            "link_closed_vanished",
+            "link_closed_unknown"
+        ]
+    );
+}
+
+// ---- dial with the keys from a route row -------------------------------------
+
+/// Wait until `node` has an interface online (a client connected).
+async fn interface_online(node: &RnsLink) {
+    until("an interface to come online", || {
+        node.inner.node.interface_stats().iter().any(|s| s.online)
+    })
+    .await;
+}
+
+/// A node that never announced is dialled with the keys from its route row,
+/// and a plain dial to it says `Unreachable`: the keys, not an announce, give
+/// the dialler the identity. B never announces here (the layer alone, no
+/// Mesh), and A's interface is connected before either dial, so the contrast
+/// is not a matter of timing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_never_announced_is_dialled_with_its_keys_and_a_plain_dial_is_unreachable() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (b, port) = listener(config(db.path(), None, None)).await;
+    let a = RnsLink::new(config(da.path(), None, Some(port)))
+        .await
+        .unwrap();
+    let mut eb = b.take_events().unwrap();
+    interface_online(&a).await;
+    let to = Destination {
+        hash: b.own_destination(),
+    };
+    assert!(!a.knows(to.hash), "A has heard nothing from B");
+    assert_eq!(a.dial(&to).await.unwrap_err(), LinkError::Unreachable);
+    let la = a
+        .dial_with_identity(&to, &b.own_keys())
+        .await
+        .expect("dialled with B's keys, no announce heard");
+    let lb = wait_for(&mut eb, "Up at b", |e| match e {
+        LinkEvent::Up { link, .. } => Some(link),
+        _ => None,
+    })
+    .await;
+    a.send(la, b"no announce needed".to_vec()).await.unwrap();
+    let got = wait_for(&mut eb, "the message", |e| match e {
+        LinkEvent::Data { link, bytes } if link == lb => Some(bytes),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, b"no announce needed");
+}
+
+/// Keys that do not make the destination are `IdentityMismatch` before
+/// anything is sent: another node's keys, one flipped bit in either key, the
+/// right keys for another destination hash. No link record, no link at the
+/// node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_that_do_not_make_the_destination_are_refused_before_anything_is_sent() {
+    let (da, db, dc) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (b, port) = listener(config(db.path(), None, None)).await;
+    let a = RnsLink::new(config(da.path(), None, Some(port)))
+        .await
+        .unwrap();
+    let c = RnsLink::new(config(dc.path(), None, None)).await.unwrap();
+    interface_online(&a).await;
+    let to = Destination {
+        hash: b.own_destination(),
+    };
+    let good = b.own_keys();
+    let mut flip_x = good;
+    flip_x.reticulum_x25519[0] ^= 1;
+    let mut flip_e = good;
+    flip_e.reticulum_ed25519[31] ^= 1;
+    for (what, keys, dest) in [
+        ("another node's keys", c.own_keys(), to),
+        ("a flipped x25519 bit", flip_x, to),
+        ("a flipped ed25519 bit", flip_e, to),
+        (
+            "the right keys, another destination",
+            good,
+            Destination { hash: [7; 16] },
+        ),
+    ] {
+        let e = a.dial_with_identity(&dest, &keys).await.unwrap_err();
+        assert_eq!(e, LinkError::IdentityMismatch, "{what}");
+        assert_eq!(e.token(), "link_identity_mismatch");
+    }
+    assert!(lock(&a.inner.table).by_handle.is_empty(), "no record");
+    assert!(a.inner.node.link_list().is_empty(), "no link at the node");
+}
+
+// ---- announce on interface-up ------------------------------------------------
+
+/// The rate limit of the interface-up announce: nothing announced yet, none;
+/// the first one is due; a second inside the gap is not, at the gap it is.
+#[test]
+fn the_interface_up_announce_is_rate_limited_to_one_per_gap() {
+    let t0 = Instant::now();
+    assert!(!up_announce_due(false, None, t0), "nothing to announce");
+    assert!(up_announce_due(true, None, t0), "the first");
+    assert!(!up_announce_due(
+        true,
+        Some(t0),
+        t0 + Duration::from_secs(9)
+    ));
+    assert!(up_announce_due(
+        true,
+        Some(t0),
+        t0 + INTERFACE_UP_ANNOUNCE_GAP
+    ));
+    assert_eq!(INTERFACE_UP_ANNOUNCE_GAP, Duration::from_secs(10));
+}
+
+/// A client whose announce was issued BEFORE its TCP interface connected is
+/// heard by the server once it connects, with no periodic announce at all (the
+/// layer alone, no Mesh). Catches an announce that goes nowhere and is not
+/// sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_announce_issued_before_the_interface_connected_is_heard_after_it_connects() {
+    for _ in 0..10 {
+        let port = free_port();
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // The client's target has no server yet.
+        let a = RnsLink::new(config(da.path(), None, Some(port)))
+            .await
+            .unwrap();
+        assert!(
+            !a.inner.node.interface_stats().iter().any(|s| s.online),
+            "nothing is listening, so the interface is not online"
+        );
+        a.announce(b"early".to_vec()).await.unwrap();
+        let mut cb = config(db.path(), None, None);
+        cb.listen = vec![lo(port)];
+        let Ok(b) = RnsLink::new(cb).await else {
+            continue;
+        };
+        let deadline = Instant::now() + Duration::from_mins(1);
+        while !b.knows(a.own_destination()) {
+            assert!(
+                Instant::now() < deadline,
+                "the server never heard the client's early announce"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The counter is bumped after the send, so it can trail the server's
+        // hearing by a moment.
+        until("the interface-up announce to be counted", || {
+            a.counters().iface_up_announces >= 1
+        })
+        .await;
+        return;
+    }
+    panic!("no free port for the server");
 }

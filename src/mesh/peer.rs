@@ -1639,7 +1639,7 @@ pub async fn run_links_full(
                     Some(Ok(())) | None => {}
                 }
             }
-            LinkEvent::Closed { link } => {
+            LinkEvent::Closed { link, .. } => {
                 // Dropping the sender ends the task after it has read what is
                 // already queued.
                 tasks.remove(&link);

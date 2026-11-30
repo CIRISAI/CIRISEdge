@@ -63,8 +63,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::link::{
-    Datagram, DatagramError, Destination, DirectFailure, LinkError, LinkEvent, LinkHandle,
-    LinkLayer, LinkProfile, PathKind, MAX_MESSAGE,
+    CloseReason, Datagram, DatagramError, Destination, DirectFailure, LinkError, LinkEvent,
+    LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys, MAX_MESSAGE,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
@@ -631,6 +631,9 @@ struct Inner {
     node: ReticulumNode,
     own: [u8; 16],
     named: DestinationHash,
+    identity: Identity,
+    app_name: String,
+    aspects: Vec<String>,
     table: Mutex<Table>,
     tx: mpsc::Sender<LinkEvent>,
     dgram_tx: mpsc::Sender<Datagram>,
@@ -661,6 +664,10 @@ struct Inner {
     /// The largest fragment cut so far, for the guard's witness.
     largest_fragment: AtomicUsize,
     stall: LinkStallGuard,
+    /// What this node last announced: re-sent when an interface comes up.
+    last_announce: Mutex<Option<Vec<u8>>>,
+    /// When an interface-up announce last went out.
+    last_up_announce: Mutex<Option<Instant>>,
 }
 
 #[derive(Default)]
@@ -670,6 +677,7 @@ struct AtomicCounters {
     idle_reaped: AtomicU64,
     stalled: AtomicU64,
     stall_held: AtomicU64,
+    iface_up_announces: AtomicU64,
     stall_retired_direct: AtomicU64,
     direct_unknown_link: AtomicU64,
     direct_probed: AtomicU64,
@@ -689,6 +697,8 @@ pub struct LayerCounters {
     pub stalled: u64,
     /// Stall runs held because the peer was heard from within two seconds.
     pub stall_held: u64,
+    /// Announces re-sent because an interface came up.
+    pub iface_up_announces: u64,
     /// Dead direct paths moved back onto their relayed path.
     pub stall_retired_direct: u64,
     /// Direct-link events for a link the layer does not hold.
@@ -700,6 +710,45 @@ pub struct LayerCounters {
 /// How long a record whose link the node has dropped is kept before the layer
 /// lets go and reports it closed.
 pub const VANISH_GRACE: Duration = Duration::from_secs(2);
+
+/// How often the layer looks for an interface that has come up.
+const INTERFACE_POLL: Duration = Duration::from_millis(250);
+
+/// The least time between two announces sent because an interface came up. A
+/// flapping interface cannot make this node announce more often than this;
+/// the node's own periodic announce (every five minutes in production) covers
+/// the rest.
+pub const INTERFACE_UP_ANNOUNCE_GAP: Duration = Duration::from_secs(10);
+
+/// Poll the node's interfaces and send its announce again when one comes up
+/// (leviculum has no up/down event to wait on).
+async fn interface_up_loop(inner: Arc<Inner>) {
+    let mut online: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut tick = tokio::time::interval(INTERFACE_POLL);
+    loop {
+        tick.tick().await;
+        let now_online: std::collections::HashSet<usize> = inner
+            .node
+            .interface_stats()
+            .into_iter()
+            .filter(|s| s.online)
+            .map(|s| s.interface_id.0)
+            .collect();
+        let came_up = now_online.difference(&online).next().is_some();
+        online = now_online;
+        if came_up {
+            inner.announce_on_interface_up().await;
+        }
+    }
+}
+
+/// Whether an announce is due for an interface that just came up: the node has
+/// announced something, and the last interface-up announce is at least the gap
+/// ago.
+fn up_announce_due(has_announced: bool, last: Option<Instant>, now: Instant) -> bool {
+    has_announced
+        && last.is_none_or(|l| now.saturating_duration_since(l) >= INTERFACE_UP_ANNOUNCE_GAP)
+}
 
 /// The reaper's cadence for an idle bound: a quarter of it, within [250 ms, 30 s].
 fn reaper_interval(idle: Duration) -> Duration {
@@ -782,6 +831,9 @@ impl RnsLink {
             node,
             own,
             named: named_hash,
+            identity: identity.clone(),
+            app_name: config.app_name.clone(),
+            aspects: config.aspects.clone(),
             table: Mutex::new(Table::default()),
             tx,
             dgram_tx,
@@ -804,6 +856,8 @@ impl RnsLink {
             mdu_seam: AtomicUsize::new(0),
             largest_fragment: AtomicUsize::new(0),
             stall: LinkStallGuard::default(),
+            last_announce: Mutex::new(None),
+            last_up_announce: Mutex::new(None),
         });
         let loop_inner = Arc::clone(&inner);
         let event_task = tokio::spawn(async move {
@@ -822,11 +876,16 @@ impl RnsLink {
                     .await;
             }
         });
+        // An announce sent while no interface is connected goes nowhere, and a
+        // peer would then wait a whole announce period to hear this node. So
+        // the node's last announce is sent again when an interface comes up.
+        let up_inner = Arc::clone(&inner);
+        let up_task = tokio::spawn(interface_up_loop(Arc::clone(&up_inner)));
         Ok(Self {
             inner,
             events: Mutex::new(Some(rx)),
             datagrams: Mutex::new(Some(dgram_rx)),
-            tasks: vec![event_task, reap_task],
+            tasks: vec![event_task, reap_task, up_task],
         })
     }
 
@@ -879,6 +938,20 @@ impl RnsLink {
         self.inner.limits
     }
 
+    /// This node's Reticulum public keys: what a peer needs to dial it
+    /// without an announce.
+    #[must_use]
+    pub fn own_keys(&self) -> PeerKeys {
+        let k = self.inner.identity.public_key_bytes();
+        let (mut x, mut e) = ([0u8; 32], [0u8; 32]);
+        x.copy_from_slice(&k[..32]);
+        e.copy_from_slice(&k[32..]);
+        PeerKeys {
+            reticulum_x25519: x,
+            reticulum_ed25519: e,
+        }
+    }
+
     /// What the reaper and the event pump counted.
     #[must_use]
     pub fn counters(&self) -> LayerCounters {
@@ -889,6 +962,7 @@ impl RnsLink {
             idle_reaped: c.idle_reaped.load(Ordering::Relaxed),
             stalled: c.stalled.load(Ordering::Relaxed),
             stall_held: c.stall_held.load(Ordering::Relaxed),
+            iface_up_announces: c.iface_up_announces.load(Ordering::Relaxed),
             stall_retired_direct: c.stall_retired_direct.load(Ordering::Relaxed),
             direct_unknown_link: c.direct_unknown_link.load(Ordering::Relaxed),
             direct_probed: c.direct_probed.load(Ordering::Relaxed),
@@ -975,6 +1049,18 @@ fn direct_settings(d: &RnsDirectConfig) -> leviculum_std::direct_link::DirectLin
     st.protocol2 = ProbeProtocol::Rnsp;
     st.facilitator_second_port = d.serve_second_port;
     st
+}
+
+/// Leviculum's close reason as ours. Only a close the peer made, or this node
+/// asked for, is named; a timeout, a failed proof, a stale or exhausted
+/// Channel and a removed interface are not ours to explain.
+fn map_close(r: leviculum_core::link::LinkCloseReason) -> CloseReason {
+    use leviculum_core::link::LinkCloseReason as R;
+    match r {
+        R::PeerClosed => CloseReason::PeerClosed,
+        R::Normal => CloseReason::LocalClose,
+        _ => CloseReason::Unknown,
+    }
 }
 
 /// Leviculum's failure, mapped one to one.
@@ -1129,7 +1215,9 @@ impl Inner {
                 self.reap_pass(Instant::now(), self.idle, VANISH_GRACE)
                     .await;
             }
-            NodeEvent::LinkClosed { link_id, .. } => {
+            NodeEvent::LinkClosed {
+                link_id, reason, ..
+            } => {
                 if self.swallow_closed.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1138,6 +1226,7 @@ impl Inner {
                 if let Some(h) = gone {
                     self.emit(LinkEvent::Closed {
                         link: LinkHandle(h),
+                        reason: map_close(reason),
                     })
                     .await;
                 }
@@ -1288,6 +1377,28 @@ impl Inner {
         })
     }
 
+    /// An interface came up: send the node's last announce again, once, unless
+    /// one went out for an interface within the gap.
+    async fn announce_on_interface_up(&self) {
+        let data = lock(&self.last_announce).clone();
+        let now = Instant::now();
+        let due = up_announce_due(data.is_some(), *lock(&self.last_up_announce), now);
+        let (true, Some(data)) = (due, data) else {
+            return;
+        };
+        *lock(&self.last_up_announce) = Some(now);
+        if self
+            .node
+            .announce_destination(&self.named, Some(&data))
+            .await
+            .is_ok()
+        {
+            self.counters
+                .iface_up_announces
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Feed one send's outcome to the stall guard and act on its verdict.
     ///
     /// A dead link whose peer was heard from within two seconds is held: it
@@ -1337,7 +1448,11 @@ impl Inner {
         self.stall.forget(id.as_bytes());
         let _ = self.node.close_link(&id).await;
         if removed.is_some() {
-            self.emit(LinkEvent::Closed { link }).await;
+            self.emit(LinkEvent::Closed {
+                link,
+                reason: CloseReason::StallGuard,
+            })
+            .await;
         }
     }
 
@@ -1394,6 +1509,7 @@ impl Inner {
             self.counters.vanished.fetch_add(1, Ordering::Relaxed);
             self.emit(LinkEvent::Closed {
                 link: LinkHandle(*h),
+                reason: CloseReason::Vanished,
             })
             .await;
         }
@@ -1402,6 +1518,7 @@ impl Inner {
             let _ = self.node.close_link(id).await;
             self.emit(LinkEvent::Closed {
                 link: LinkHandle(*h),
+                reason: CloseReason::IdleReap,
             })
             .await;
         }
@@ -1420,6 +1537,36 @@ impl LinkLayer for RnsLink {
         let mut key = [0u8; 32];
         key.copy_from_slice(&identity.public_key_bytes()[32..64]);
         self.inner.dial(to.hash, &key, true).await
+    }
+
+    async fn dial_with_identity(
+        &self,
+        to: &Destination,
+        keys: &PeerKeys,
+    ) -> Result<LinkHandle, LinkError> {
+        // The keys must make the destination, by the same rule the peer used
+        // to name it: identity from the two keys, destination from the
+        // application name, the aspects and the identity.
+        let mut both = [0u8; 64];
+        both[..32].copy_from_slice(&keys.reticulum_x25519);
+        both[32..].copy_from_slice(&keys.reticulum_ed25519);
+        let identity =
+            Identity::from_public_key_bytes(&both).map_err(|_| LinkError::IdentityMismatch)?;
+        let aspects: Vec<&str> = self.inner.aspects.iter().map(String::as_str).collect();
+        let derived = RnsDestination::new(
+            Some(identity),
+            Direction::Out,
+            DestinationType::Single,
+            &self.inner.app_name,
+            &aspects,
+        )
+        .map_err(|_| LinkError::IdentityMismatch)?;
+        if derived.hash().into_bytes() != to.hash {
+            return Err(LinkError::IdentityMismatch);
+        }
+        self.inner
+            .dial(to.hash, &keys.reticulum_ed25519, true)
+            .await
     }
 
     async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
@@ -1531,7 +1678,12 @@ impl LinkLayer for RnsLink {
         lock(&self.inner.table).remove(&id);
         self.inner.stall.forget(id.as_bytes());
         let _ = self.inner.node.close_link(&id).await;
-        self.inner.emit(LinkEvent::Closed { link }).await;
+        self.inner
+            .emit(LinkEvent::Closed {
+                link,
+                reason: CloseReason::LocalClose,
+            })
+            .await;
     }
 
     fn part_size(&self, link: LinkHandle) -> usize {
@@ -1541,6 +1693,7 @@ impl LinkLayer for RnsLink {
     }
 
     async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        *lock(&self.inner.last_announce) = Some(app_data.clone());
         self.inner
             .node
             .announce_destination(&self.inner.named, Some(&app_data))
