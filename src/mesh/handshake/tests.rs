@@ -986,3 +986,26 @@ fn the_upstream_known_answers_are_reproduced_through_the_driver() {
         );
     }
 }
+
+/// Catches a transcript accessor that differs between the ends, that changes
+/// between runs only by chance, or that reads before the link is keyed.
+#[test]
+fn both_ends_report_the_same_transcript_and_another_run_reports_another() {
+    let a = drive(&Params::new(Some(soft("init")), true, 400), None).expect("run a");
+    let ti = a.init.transcript().expect("keyed initiator");
+    let tr = a.resp.transcript().expect("responder");
+    assert_eq!(ti, tr, "both ends hold the same transcript");
+    let mut p = Params::new(Some(soft("init")), true, 400);
+    p.seed = 2;
+    let b = drive(&p, None).expect("run b");
+    assert_ne!(
+        b.init.transcript().expect("t"),
+        ti,
+        "another link, another transcript"
+    );
+    assert_eq!(b.init.transcript(), b.resp.transcript());
+    // First contact (possession only) reports it too.
+    let fc = drive(&Params::new(Some(soft("init")), false, 400), None).expect("first contact");
+    assert_eq!(fc.init.transcript(), fc.resp.transcript());
+    assert!(fc.init.transcript().is_some());
+}
