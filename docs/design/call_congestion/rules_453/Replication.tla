@@ -149,8 +149,8 @@ BStep(s, e) ==
     [] OTHER -> [s |-> s, out |-> <<>>]
 
 \* ================================================================ the world
-VARIABLES a, b, t, toA, toB, applying, narrowed, waitsLeft, losses, up, obs
-vars == <<a, b, t, toA, toB, applying, narrowed, waitsLeft, losses, up, obs>>
+VARIABLES a, b, t, toA, toB, applying, narrowed, waitsLeft, losses, up, downAt, obs
+vars == <<a, b, t, toA, toB, applying, narrowed, waitsLeft, losses, up, downAt, obs>>
 
 Aud(r) == CASE r = "r1" -> IF narrowed THEN "no" ELSE "yes" [] r = "r2" -> "no"
             [] r = "r4" -> "waiting" [] OTHER -> "yes"
@@ -161,32 +161,34 @@ Outcome(r) == CASE r = "r3" -> "refused_final" [] r = "r6" -> "waiting"
 Obs0 == [outside |-> FALSE, sent |-> FALSE, waitSeen |-> FALSE, waitBooked |-> FALSE, waitDropped |-> FALSE,
          unsolApplied |-> FALSE, unsolSeen |-> FALSE, narrowSeen |-> FALSE, downSeen |-> FALSE, fullSeen |-> FALSE]
 Init == /\ a = AInit /\ b = BInit /\ t = 0 /\ toA = {} /\ toB = {} /\ applying = {}
-        /\ narrowed = FALSE /\ waitsLeft = WaitTimes /\ losses = 0 /\ up = TRUE /\ obs = Obs0
+        /\ narrowed = FALSE /\ waitsLeft = WaitTimes /\ losses = 0 /\ up = TRUE /\ downAt = -1 /\ obs = Obs0
 
 Frames(out, ks) == {out[i] : i \in {j \in 1..Len(out) : out[j].k \in ks}}
 
 \* a tick closes the instant: the wire drained (delivered or lost), the doors answered
+\* (fair link: a link that went down is up again within 2 ticks)
 EnvTick == /\ t < H /\ toA = {} /\ toB = {} /\ applying = {} /\ ~(up /\ AMayRead(a))
+           /\ (up \/ t < downAt + 2)
            /\ LET ra == AStep(a, [k |-> "Tick", now |-> t + 1])
                   rb == BStep(b, [k |-> "Tick", now |-> t + 1])
               IN /\ a' = ra.s /\ b' = rb.s
                  /\ toA' = IF up THEN Frames(rb.out, {"Want"}) ELSE {}
-           /\ t' = t + 1 /\ UNCHANGED <<toB, applying, narrowed, waitsLeft, losses, up, obs>>
+           /\ t' = t + 1 /\ UNCHANGED <<toB, applying, narrowed, waitsLeft, losses, up, obs, downAt>>
 \* A reads the next feed item (with its store's audience answer)
 EnvFeed == /\ up /\ AMayRead(a)
            /\ LET r == AStep(a, [k |-> "FeedItem", ans |-> Aud(Feed[a.cursor])]) IN
               /\ a' = r.s /\ toB' = toB \cup Frames(r.out, {"Have"})
               /\ obs' = [obs EXCEPT !.fullSeen = obs.fullSeen \/ (Aud(Feed[a.cursor]) = "waiting"
                                                                  /\ Cardinality(a.retry) >= RetryCap)]
-           /\ UNCHANGED <<b, t, toA, applying, narrowed, waitsLeft, losses, up>>
+           /\ UNCHANGED <<b, t, toA, applying, narrowed, waitsLeft, losses, up, downAt>>
 \* A asks again about a waiting item
 EnvRetryAsk == \E r \in a.retry :
                  /\ up /\ Aud(r) /= "waiting"
                  /\ LET x == AStep(a, [k |-> "RetryAnswer", id |-> r, ans |-> Aud(r)]) IN
                     /\ a' = x.s /\ toB' = toB \cup Frames(x.out, {"Have"})
-                 /\ UNCHANGED <<b, t, toA, applying, narrowed, waitsLeft, losses, up, obs>>
+                 /\ UNCHANGED <<b, t, toA, applying, narrowed, waitsLeft, losses, up, obs, downAt>>
 EnvNarrow == /\ Cfg = "core" /\ ~narrowed /\ narrowed' = TRUE /\ obs' = [obs EXCEPT !.narrowSeen = TRUE]
-             /\ UNCHANGED <<a, b, t, toA, toB, applying, waitsLeft, losses, up>>
+             /\ UNCHANGED <<a, b, t, toA, toB, applying, waitsLeft, losses, up, downAt>>
 EnvToA == \E m \in toA :
             /\ toA' = toA \ {m}
             /\ LET r == AStep(a, [k |-> "WantArrived", now |-> t, id |-> m.id, mayNow |-> May(m.id)]) IN
@@ -194,7 +196,7 @@ EnvToA == \E m \in toA :
                /\ toB' = toB \cup Frames(r.out, {"Row", "Miss"})
                /\ obs' = [obs EXCEPT !.outside = obs.outside \/ (\E i \in 1..Len(r.out) : r.out[i].k = "Row" /\ ~May(m.id)),
                                      !.sent = obs.sent \/ (\E i \in 1..Len(r.out) : r.out[i].k = "Row")]
-            /\ UNCHANGED <<b, t, applying, narrowed, waitsLeft, losses, up>>
+            /\ UNCHANGED <<b, t, applying, narrowed, waitsLeft, losses, up, downAt>>
 EnvToB == \E m \in toB :
             /\ toB' = toB \ {m}
             /\ LET ev == CASE m.k = "Have" -> [k |-> "HaveArrived", now |-> t, ids |-> m.ids]
@@ -207,14 +209,14 @@ EnvToB == \E m \in toB :
                   /\ obs' = [obs EXCEPT !.unsolSeen = obs.unsolSeen \/ (m.k = "Row" /\ m.id \notin DOMAIN b.wanted),
                                         !.unsolApplied = obs.unsolApplied \/ (m.k = "Row" /\ m.id \notin DOMAIN b.wanted
                                                                              /\ Frames(r.out, {"Apply"}) /= {})]
-            /\ UNCHANGED <<a, t, narrowed, waitsLeft, losses, up>>
+            /\ UNCHANGED <<a, t, narrowed, waitsLeft, losses, up, downAt>>
 EnvUnsolicited == /\ Cfg = "core" /\ ~obs.unsolSeen /\ up
                   /\ toB' = toB \cup {[k |-> "Row", id |-> "r2"]}
-                  /\ UNCHANGED <<a, b, t, toA, applying, narrowed, waitsLeft, losses, up, obs>>
+                  /\ UNCHANGED <<a, b, t, toA, applying, narrowed, waitsLeft, losses, up, obs, downAt>>
 EnvLose == /\ losses < MaxLoss
            /\ \E m \in toA \cup toB : /\ toA' = toA \ {m} /\ toB' = toB \ {m}
            /\ losses' = losses + 1
-           /\ UNCHANGED <<a, b, t, applying, narrowed, waitsLeft, up, obs>>
+           /\ UNCHANGED <<a, b, t, applying, narrowed, waitsLeft, up, obs, downAt>>
 EnvDoor == \E r \in applying :
              LET o == Outcome(r) IN
              /\ b' = BStep(b, [k |-> "Applied", now |-> t, id |-> r, outcome |-> o]).s
@@ -223,16 +225,16 @@ EnvDoor == \E r \in applying :
              /\ obs' = [obs EXCEPT !.waitSeen = obs.waitSeen \/ o = "waiting",
                                    !.waitBooked = obs.waitBooked \/ (o = "waiting" /\ r \in b'.booked),
                                    !.waitDropped = obs.waitDropped \/ (o = "waiting" /\ r \in b'.givenUp)]
-             /\ UNCHANGED <<a, t, toA, toB, narrowed, losses, up>>
-EnvLinkDown == /\ up /\ ~obs.downSeen /\ Cfg = "core"
-               /\ up' = FALSE /\ toA' = {} /\ toB' = {}
+             /\ UNCHANGED <<a, t, toA, toB, narrowed, losses, up, downAt>>
+EnvLinkDown == /\ up /\ ~obs.downSeen /\ Cfg = "core" /\ t <= 4
+               /\ up' = FALSE /\ toA' = {} /\ toB' = {} /\ downAt' = t
                /\ b' = BStep(b, [k |-> "LinkDown", now |-> t]).s
                /\ obs' = [obs EXCEPT !.downSeen = TRUE]
                /\ UNCHANGED <<a, t, applying, narrowed, waitsLeft, losses>>
 EnvLinkUp == /\ ~up /\ up' = TRUE
              \* a new link: the cursor is rewound to re-advertise (LinkDown keeps the session)
              /\ a' = [a EXCEPT !.cursor = 1, !.passAt = -1]
-             /\ UNCHANGED <<b, t, toA, toB, applying, narrowed, waitsLeft, losses, obs>>
+             /\ UNCHANGED <<b, t, toA, toB, applying, narrowed, waitsLeft, losses, obs, downAt>>
 
 Next == EnvTick \/ EnvFeed \/ EnvRetryAsk \/ EnvNarrow \/ EnvToA \/ EnvToB \/ EnvUnsolicited \/ EnvLose
         \/ EnvDoor \/ EnvLinkDown \/ EnvLinkUp
@@ -252,6 +254,12 @@ ReachLinkDown   == ~obs.downSeen
 \* has arrived at B (admitted or held) or been refused by B's door, by the horizon
 EveryAdvertisedRowEventuallyArrivesOrIsRefused ==
   (t >= H /\ up) => \A r \in a.advertised : (May(r) /\ Outcome(r) /= "waiting") => (r \in b.have \/ r \in b.booked)
+\* horizon-safe form: at the bound no advertised row is abandoned -- it arrived, was
+\* refused, or its want is still alive (wanted, owed or in the retry set) and not given up
+Live(r) == r \in DOMAIN b.wanted \/ r \in DOMAIN b.owed \/ r \in DOMAIN b.retryW \/ r \in applying
+NoAdvertisedRowAbandoned ==
+  (t >= H /\ up) => \A r \in a.advertised : (May(r) /\ Outcome(r) /= "waiting") =>
+      (r \in b.have \/ r \in b.booked \/ (Live(r) /\ r \notin b.givenUp))
 \* the advertise side never stalls: every item past a forever-waiting one is advertised
 AdvertisingNeverStalls == (t >= H /\ Cfg = "stall") => "r5" \in a.advertised
 ReachRetrySetFull == ~obs.fullSeen

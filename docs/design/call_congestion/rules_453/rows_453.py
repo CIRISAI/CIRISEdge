@@ -398,9 +398,9 @@ def register(add, B, S):
                   "DisclosureTravelsWithItsStatement", "ReachRelayed", "ReachVariantHeader", "ReachDup",
                   "ReachDisclosure"])
     # ------------------------------------------------- 47.0: Replication.tla (replicate.rs, s47/replicate e445fd74)
-    rx = dict(Readv=3, Retry=2, MaxBack=4, MaxRetries=2, WaitTimes=2, H=16)
+    rx = dict(Readv=3, Retry=2, MaxBack=4, MaxRetries=2, WaitTimes=3, H=20)
     rx_core = ["TypeOK", "NoRowSentOutsideItsAudience", "NoRefusalBookedForAWait", "EveryWaitingIsRetried",
-               "NoUnsolicitedApply", "EveryAdvertisedRowEventuallyArrivesOrIsRefused",
+               "NoUnsolicitedApply", "EveryAdvertisedRowEventuallyArrivesOrIsRefused", "NoAdvertisedRowAbandoned",
                "ReachRowSent", "ReachNarrowed", "ReachWaiting", "ReachUnsolicited", "ReachLinkDown"]
     for v in ("code", "giveupwait", "bookwait", "applyany", "derive", "spec"):
         for loss in (1, 3):
