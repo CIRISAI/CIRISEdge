@@ -1655,6 +1655,12 @@ pub async fn run_links_full(
                     });
                 }
             }
+            // The direct-path surface is not driven here: not mine, counted
+            // and ignored. An unanswered request is refused by the layer.
+            LinkEvent::DirectRequested { .. }
+            | LinkEvent::DirectUp { .. }
+            | LinkEvent::DirectFailed { .. }
+            | LinkEvent::DirectDown { .. } => stats.bump("mesh_peer_direct_event_ignored"),
         }
     }
 }

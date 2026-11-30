@@ -740,6 +740,7 @@ dependencies = [
  "ciris-verify-core",
  "futures",
  "hex",
+ "hkdf 0.12.4",
  "leviculum-core",
  "leviculum-std",
  "libcrux-kem",
