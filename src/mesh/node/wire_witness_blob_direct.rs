@@ -18,10 +18,9 @@
 //! peers, direct_links, metrics_totals, store_changed, knows_peer}`. None is
 //! added here and neither `node.rs` nor `peer.rs` is touched.
 
-use std::time::Instant;
-
 use super::*;
 use crate::blob::pull::{ParkCause, PullEvent};
+use crate::mesh::driver::ManualClock;
 use crate::mesh::link::mem::{DirectScript, MEM_PART_SIZE};
 use crate::mesh::link::PathKind;
 use crate::mesh::wire::blob::{BlobWireConfig, PullEnd};
@@ -179,6 +178,7 @@ async fn two_with_direct(
     script: DirectScript,
     a_standing: MayShow,
     b_standing: MayShow,
+    clock: Option<&Arc<ManualClock>>,
 ) -> (Spec, Spec, MeshHandle, MeshHandle) {
     let a = spec_keyed(net, "wd-a", 0xD1, 0x41);
     let b = spec_keyed(net, "wd-b", 0xD2, 0x42);
@@ -198,13 +198,69 @@ async fn two_with_direct(
     // set before either node starts.
     a.store.set_may_show(b.me.clone(), a_standing);
     b.store.set_may_show(a.me.clone(), b_standing);
+    if let Some(c) = clock {
+        ca.clock = c.clone();
+        cb.clock = c.clone();
+    }
     let ma = Mesh::start(ca).await.unwrap();
     let mb = Mesh::start(cb).await.unwrap();
-    eventually("a and b attributed", || async {
-        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
-    })
-    .await;
+    match clock {
+        Some(c) => {
+            lockstep_until(c, "a and b attributed", || {
+                ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+            })
+            .await;
+        }
+        None => {
+            eventually("a and b attributed", || async {
+                ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+            })
+            .await;
+        }
+    }
     (a, b, ma, mb)
+}
+
+/// Move the node's manual clock and tokio's paused clock together by `ms`,
+/// then let every task run until it is idle again. Every timer of the node
+/// (the direct wire's wake, the dialler, replication) sleeps for a duration it
+/// read off the manual clock, so the two must move as one.
+async fn lockstep(clock: &ManualClock, ms: u64) {
+    clock.advance(ms);
+    tokio::time::advance(Duration::from_millis(ms)).await;
+    for _ in 0..60 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// [`lockstep`] in 5 ms steps until `f` holds, at most 20 s of node time.
+async fn lockstep_until(clock: &ManualClock, what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..4_000 {
+        if f() {
+            return;
+        }
+        lockstep(clock, 5).await;
+    }
+    panic!("never true in 20 s of node time: {what}");
+}
+
+/// The node-clock instants at which `total(m, token)` first reached 1, 2, ..
+/// `n`, found by stepping the clock one millisecond at a time.
+async fn instants_of(clock: &ManualClock, m: &MeshHandle, token: &str, n: usize) -> Vec<u64> {
+    let mut seen = total(m, token);
+    let mut at = Vec::new();
+    for _ in 0..20_000 {
+        if at.len() == n {
+            return at;
+        }
+        lockstep(clock, 1).await;
+        let now = total(m, token);
+        while seen < now {
+            seen += 1;
+            at.push(clock.now_ms());
+        }
+    }
+    panic!("{n} x {token} did not come in 20 s of node time: {at:?}");
 }
 
 fn link_to(m: &MeshHandle, peer: &PeerRef) -> LinkHandle {
@@ -231,6 +287,7 @@ async fn node_a_relayed_link_is_proposed_accepted_and_reads_direct_with_the_new_
         DirectScript::Ask,
         MayShow::No,
         MayShow::Yes,
+        None,
     )
     .await;
     let (la, lb) = (link_to(&ma, &b.me), link_to(&mb, &a.me));
@@ -274,55 +331,43 @@ async fn node_a_relayed_link_is_proposed_accepted_and_reads_direct_with_the_new_
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
-/// (2b) B's store has not said whether A may see B's address (`Waiting`). B
-/// holds A's request, then answers NOT YET. A reads that as a wait: its
-/// retries come at the BASE delay, not doubled as a refusal's would. When the
-/// store says Yes the next proposal is accepted and the link goes direct.
-/// Would catch a "not yet" sent as a plain reject (the proposer backs off by
-/// 2^n), one that is never answered inside the hold, and a wait booked as a
-/// refusal.
-#[tokio::test]
-async fn node_a_not_yet_answer_leaves_the_proposer_waiting_at_the_base_not_backed_off() {
-    let net = MemNet::new(34);
-    let core = crate::mesh::direct::DirectConfig {
+/// The base delay (400 ms) and the hold (300 ms), as the two tests below set
+/// them: no jitter, so every instant is exact.
+fn timed_core() -> crate::mesh::direct::DirectConfig {
+    crate::mesh::direct::DirectConfig {
         standing_wait_ms: 300,
         standing_poll_ms: 50,
         retry_base_ms: 400,
         retry_cap_ms: 60_000,
         jitter_pct: 0,
         ..crate::mesh::direct::DirectConfig::default()
-    };
+    }
+}
+
+/// (2b) B's store has not said whether A may see B's address (`Waiting`). B
+/// holds A's request 300 ms, then answers NOT YET. A reads that as a wait: its
+/// retries come at the BASE delay each time (the node clock is stepped by
+/// hand, so the instants are exact): every failure is 300 ms of hold plus 400
+/// ms of base after the last. When the store says Yes the next proposal is
+/// accepted and the link goes direct. Would catch a "not yet" sent as a plain
+/// reject (see the next test for what that does), one never answered inside
+/// the hold, and a wait booked as a refusal.
+#[tokio::test(start_paused = true)]
+async fn node_a_not_yet_answer_leaves_the_proposer_waiting_at_the_base_not_backed_off() {
+    let net = MemNet::new(34);
+    let clock = Arc::new(ManualClock::with_wall(0, 1_700_000_000_000));
     let (a, b, ma, mb) = two_with_direct(
         &net,
-        core,
+        timed_core(),
         DirectScript::Ask,
         MayShow::Yes,
         MayShow::Waiting(WaitKind::Other(Arc::from("room"))),
+        Some(&clock),
     )
     .await;
-    // Time the first four failures the proposer sees.
-    let mut stamps: Vec<Instant> = Vec::new();
-    let mut seen = 0u64;
-    let started = Instant::now();
-    while stamps.len() < 4 {
-        assert!(
-            started.elapsed() < Duration::from_secs(40),
-            "four not-yet failures did not come: {:?}",
-            ma.metrics_totals()
-        );
-        let n = total(&ma, "direct_failed_rejected");
-        if n > seen {
-            stamps.push(Instant::now());
-            seen = n;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let gap = |i: usize| stamps[i + 1].duration_since(stamps[i]);
-    let (first, last) = (gap(0), gap(2));
-    assert!(
-        last <= first.mul_f64(1.5) + Duration::from_millis(150),
-        "retries stay at the base, not doubled: first gap {first:?}, third {last:?}"
-    );
+    let at = instants_of(&clock, &ma, "direct_failed_rejected", 4).await;
+    let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(gaps, vec![700, 700, 700], "base each time: {at:?}");
     assert!(total(&mb, "direct_request_not_yet") >= 4);
     assert_eq!(ma.direct_links(), 0);
     assert_eq!(mb.direct_links(), 0);
@@ -330,10 +375,36 @@ async fn node_a_not_yet_answer_leaves_the_proposer_waiting_at_the_base_not_backe
     // The standing arrives: the next proposal is accepted.
     b.store.set_may_show(a.me.clone(), MayShow::Yes);
     mb.store_changed();
-    eventually("the link goes direct once B's store says yes", || async {
-        ma.direct_links() == 1 && mb.direct_links() == 1
-    })
+    lockstep_until(
+        &clock,
+        "the link goes direct once B's store says yes",
+        || ma.direct_links() == 1 && mb.direct_links() == 1,
+    )
     .await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// The contrast, same clock and same timers: when B's store says No (not
+/// Waiting), the held request is refused with a plain reject, and A DOUBLES
+/// its backoff: gaps of 300 + 400, 300 + 800, 300 + 1600. The difference
+/// between this test and the one above is the whole of the not-yet rule.
+#[tokio::test(start_paused = true)]
+async fn node_a_plain_reject_makes_the_proposer_double_its_backoff() {
+    let net = MemNet::new(37);
+    let clock = Arc::new(ManualClock::with_wall(0, 1_700_000_000_000));
+    let (_a, _b, ma, mb) = two_with_direct(
+        &net,
+        timed_core(),
+        DirectScript::Ask,
+        MayShow::Yes,
+        MayShow::No,
+        Some(&clock),
+    )
+    .await;
+    let at = instants_of(&clock, &ma, "direct_failed_rejected", 4).await;
+    let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(gaps, vec![700, 1_100, 1_900], "doubling: {at:?}");
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
@@ -350,6 +421,7 @@ async fn node_no_standing_means_no_proposal_and_the_link_stays_relayed() {
         DirectScript::Accept,
         MayShow::No,
         MayShow::No,
+        None,
     )
     .await;
     eventually("A counted the skipped proposal", || async {
