@@ -192,10 +192,6 @@ async fn store_port_live_the_unbuilt_verbs_are_unavailable() {
     let peer = PeerRef::new("urn:test:peer");
     let id = StatementId([1; 32]);
     assert!(matches!(
-        live.store.may_receive(&peer, &id).await,
-        Err(PortError::Unavailable(_))
-    ));
-    assert!(matches!(
         live.store.audience(&id).await,
         Err(PortError::Unavailable(_))
     ));
@@ -704,4 +700,119 @@ async fn store_port_live_a_route_without_a_transit_key_is_unusable() {
         .unwrap();
     assert_eq!(ans, RouteAnswer::Unusable("route_no_transit_key"));
     assert_eq!(live.store.counters().store_port_route_unusable, 1);
+}
+
+// ---- audience and the accord set, against the real genesis ---------------
+
+use ciris_persist::ask::accord::{accord_set, AccordKind};
+
+/// What the engine's audience read says of a node's own key record and
+/// route row, observed through the adapter: never a no. (At this rev neither
+/// is placed at commons, so neither answers yes; the observation is printed.)
+#[tokio::test]
+async fn store_port_live_a_nodes_own_rows_are_never_answered_no() {
+    let n = node_with_own_route(0xa0).await;
+    let stranger = PeerRef::new("urn:test:stranger");
+    for (what, bytes) in [("key record", &n.record), ("route row", &n.route)] {
+        let sid = n.live.store.id_of(bytes).await.unwrap().unwrap().0;
+        let ans = n.live.store.may_receive(&stranger, &sid).await.unwrap();
+        println!("store_port_live AUDIENCE {what} -> {ans:?}");
+        assert!(!matches!(ans, MayReceive::No(_)));
+    }
+    // A statement the store does not hold is a wait too.
+    let ans = n
+        .live
+        .store
+        .may_receive(&stranger, &StatementId([0x5a; 32]))
+        .await
+        .unwrap();
+    assert_eq!(
+        ans,
+        MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_NOT_HELD)))
+    );
+}
+
+/// The genesis seat's binding is not answered by this read: a wait by a fixed
+/// token, never a no. The bundle is a signed object, also a wait.
+#[tokio::test]
+async fn store_port_live_the_genesis_seat_binding_is_a_wait_not_a_no() {
+    let live = open(0xa1).await;
+    let dir = live.store.engine.federation_directory();
+    let set = accord_set(dir.as_ref(), 64, 262_144).await.unwrap();
+    let stranger = PeerRef::new("urn:test:stranger");
+    let mut seen = 0;
+    for i in &set.items {
+        let ans = live
+            .store
+            .may_receive(&stranger, &StatementId(i.statement_id))
+            .await
+            .unwrap();
+        println!("store_port_live AUDIENCE {:?} -> {ans:?}", i.kind);
+        if matches!(i.kind, AccordKind::CitedBinding | AccordKind::Bundle) {
+            assert!(matches!(ans, MayReceive::Waiting(_)), "{ans:?}");
+            seen += 1;
+        }
+        assert!(!matches!(ans, MayReceive::No(_)));
+    }
+    assert!(seen >= 1, "the genesis holds a bundle or a binding");
+    assert!(live.store.counters().store_port_audience_waits >= 1);
+}
+
+/// With room, the accord set is the bundle first, then its cited key records
+/// and its seat binding, rank 0 before rank 1. Kinds are read off the engine's
+/// own answer; the adapter's mapping keeps order, bytes and counts.
+#[tokio::test]
+async fn store_port_live_the_accord_set_is_the_bundle_then_what_it_cites() {
+    let live = open(0xa2).await;
+    let dir = live.store.engine.federation_directory();
+    let raw = accord_set(dir.as_ref(), 64, 262_144).await.unwrap();
+    let kinds: Vec<AccordKind> = raw.items.iter().map(|i| i.kind).collect();
+    println!(
+        "store_port_live ACCORD kinds {kinds:?} truncated={} lacks={} other={}",
+        raw.truncated,
+        raw.lacks.len(),
+        raw.cited_other.len()
+    );
+    let out = live.store.accord_set_impl(64, 262_144).await.unwrap();
+    println!(
+        "store_port_live ACCORD out by_kind={:?} items={}",
+        out.by_kind,
+        out.items.len()
+    );
+    assert_eq!(out.items.len(), raw.items.len());
+    assert!(out
+        .items
+        .iter()
+        .zip(&raw.items)
+        .all(|(a, b)| a.statement_id.0 == b.statement_id && *a.bytes == b.bytes[..]));
+    assert!(
+        out.items.windows(2).all(|w| w[0].rank <= w[1].rank),
+        "rank 0 before rank 1"
+    );
+    assert_eq!(out.by_kind[0], 3, "the bundle's three statements");
+    assert!(
+        kinds[..3].iter().all(|k| *k == AccordKind::Bundle),
+        "the bundle first"
+    );
+    assert_eq!(out.by_kind[1], 4, "its four cited key records");
+    assert_eq!(out.by_kind[2], 1, "the seat binding");
+    assert!(!out.truncated);
+}
+
+/// A statement bound under the bundle's three returns no bundle and reports
+/// what did not fit: never a partial bundle.
+#[tokio::test]
+async fn store_port_live_a_bound_under_the_bundle_returns_no_partial_bundle() {
+    let live = open(0xa3).await;
+    let out = live.store.accord_set_impl(2, 262_144).await.unwrap();
+    println!(
+        "store_port_live ACCORD bound 2: items={} by_kind={:?} truncated={} not_included={}",
+        out.items.len(),
+        out.by_kind,
+        out.truncated,
+        out.not_included
+    );
+    assert_eq!(out.by_kind[0], 0, "no part of the bundle");
+    assert!(out.truncated);
+    assert!(out.not_included >= 1);
 }

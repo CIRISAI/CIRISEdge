@@ -34,6 +34,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ciris_persist::ask::accord::{accord_set, AccordError, AccordKind, AccordSet};
+use ciris_persist::ask::audience::{
+    may_receive as engine_may_receive, AudienceError, MayReceive as EngineMayReceive,
+};
 use ciris_persist::ask::reads::{
     feed_item, node_routes_changed_since, NodesAt, ReadError, RouteAnswer as EngineRoute,
 };
@@ -58,6 +62,13 @@ use super::{
 /// of that size can ask for one more and learn whether the feed goes on.
 const PAGE_CAP: usize = 999;
 
+/// The fixed token of an audience read the engine does not answer.
+pub const AUDIENCE_UNDECIDED: &str = "audience_undecided";
+/// The fixed token of an audience read that waits on rows.
+pub const AUDIENCE_WAITING: &str = "audience_waiting_on_rows";
+/// The fixed token of a statement the store does not hold.
+pub const AUDIENCE_NOT_HELD: &str = "audience_statement_not_held";
+
 /// The fixed token of a route row that carries no transit key.
 pub const ROUTE_NO_TRANSIT_KEY: &str = "route_no_transit_key";
 
@@ -67,6 +78,8 @@ pub struct PersistStore {
     non_row_skipped: AtomicU64,
     route_contested: AtomicU64,
     route_unusable: AtomicU64,
+    audience_waits: AtomicU64,
+    audience_lacks: AtomicU64,
     destination_ambiguous: AtomicU64,
 }
 
@@ -81,6 +94,10 @@ pub struct PersistCounters {
     pub store_port_route_contested: u64,
     /// Route reads that found a route row with no transit key.
     pub store_port_route_unusable: u64,
+    /// Audience reads answered as a wait (undecided or waiting on rows).
+    pub store_port_audience_waits: u64,
+    /// Rows those waits named, in all.
+    pub store_port_audience_lacks: u64,
     /// Destination reads that found more than one node. Never picked.
     pub store_port_destination_ambiguous: u64,
 }
@@ -93,6 +110,8 @@ impl PersistStore {
             non_row_skipped: AtomicU64::new(0),
             route_contested: AtomicU64::new(0),
             route_unusable: AtomicU64::new(0),
+            audience_waits: AtomicU64::new(0),
+            audience_lacks: AtomicU64::new(0),
             destination_ambiguous: AtomicU64::new(0),
         }
     }
@@ -103,6 +122,8 @@ impl PersistStore {
             store_port_feed_non_row_skipped: self.non_row_skipped.load(Ordering::Relaxed),
             store_port_route_contested: self.route_contested.load(Ordering::Relaxed),
             store_port_route_unusable: self.route_unusable.load(Ordering::Relaxed),
+            store_port_audience_waits: self.audience_waits.load(Ordering::Relaxed),
+            store_port_audience_lacks: self.audience_lacks.load(Ordering::Relaxed),
             store_port_destination_ambiguous: self.destination_ambiguous.load(Ordering::Relaxed),
         }
     }
@@ -333,6 +354,112 @@ pub fn changed_peers(changes: &[(EngineRowId, RouteChange)]) -> Vec<PeerRef> {
         }
     }
     out
+}
+
+/// Map the engine's audience answer. There is no `No` in this version and
+/// none is made: an answer the engine does not give is a wait, by a fixed
+/// token. The count is how many rows a wait named (0 otherwise); the engine's
+/// `why` and the row ids are not kept.
+pub fn may_receive_from(a: &EngineMayReceive) -> (MayReceive, usize) {
+    match a {
+        EngineMayReceive::Yes => (MayReceive::Yes, 0),
+        EngineMayReceive::Undecided { .. } => (
+            MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_UNDECIDED))),
+            0,
+        ),
+        EngineMayReceive::Waiting { lacks } => (
+            MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_WAITING))),
+            lacks.len(),
+        ),
+    }
+}
+
+fn audience_error(e: &AudienceError) -> PortError {
+    match e {
+        AudienceError::Gather(ciris_persist::ask::rows::Error::Directory(d)) => port_error(d),
+        other => PortError::Corrupt(format!("audience read: {other}")),
+    }
+}
+
+/// One statement of the accord set, as the port carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccordOutItem {
+    /// The statement's id.
+    pub statement_id: StatementId,
+    /// Its row id; `None` for a signed object (a bundle voice).
+    pub row_id: Option<RowId>,
+    /// The statement as held.
+    pub bytes: Arc<[u8]>,
+    /// 0 for a bundle or halt, 1 for the rest.
+    pub rank: u8,
+}
+
+/// The accord set, as the port carries it. The counts are for telemetry
+/// only: nothing here names a row or a kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccordOut {
+    /// The statements, in the engine's verification order.
+    pub items: Vec<AccordOutItem>,
+    /// Some of the set did not fit the bounds.
+    pub truncated: bool,
+    /// Rows or objects that did not fit.
+    pub not_included: usize,
+    /// Cited rows the engine does not hold.
+    pub lacks: usize,
+    /// Cited rows that are neither a key record nor a route binding.
+    pub cited_other: usize,
+    /// Items by kind: bundle, cited record, cited binding, accord row.
+    pub by_kind: [usize; 4],
+}
+
+/// Map the engine's accord set. Order and bytes are kept as given.
+pub fn accord_out(set: &AccordSet) -> AccordOut {
+    let mut out = AccordOut {
+        truncated: set.truncated,
+        not_included: set.not_included_count,
+        lacks: set.lacks.len(),
+        cited_other: set.cited_other.len(),
+        ..AccordOut::default()
+    };
+    for i in &set.items {
+        out.by_kind[match i.kind {
+            AccordKind::Bundle => 0,
+            AccordKind::CitedRecord => 1,
+            AccordKind::CitedBinding => 2,
+            AccordKind::AccordRow => 3,
+        }] += 1;
+        out.items.push(AccordOutItem {
+            statement_id: StatementId(i.statement_id),
+            row_id: i.row.map(|r| RowId(r.0)),
+            bytes: Arc::from(&i.bytes[..]),
+            rank: i.rank,
+        });
+    }
+    out
+}
+
+fn accord_error(e: &AccordError) -> PortError {
+    match e {
+        AccordError::Directory(d) => port_error(d),
+        other => PortError::Corrupt(format!("accord set: {other}")),
+    }
+}
+
+impl PersistStore {
+    /// The statements a stranger must be handed first, within the bounds.
+    /// Not yet the trait method: the trait's shape is being unified, and this
+    /// is the body it will forward to.
+    pub async fn accord_set_impl(
+        &self,
+        max_statements: usize,
+        max_bytes: usize,
+    ) -> Result<AccordOut, PortError> {
+        let dir = self.dir();
+        let set = accord_set(dir.as_ref(), max_statements, max_bytes)
+            .await
+            .map_err(|e| accord_error(&e))?;
+        Ok(accord_out(&set))
+    }
 }
 
 /// The port's route, from the engine's and the statements it names. `None`
@@ -653,12 +780,37 @@ impl StorePort for PersistStore {
         Ok(held.map(|h| WaitKind::Other(Arc::from(h.reason.as_str()))))
     }
 
-    async fn may_receive(
-        &self,
-        _peer: &PeerRef,
-        _id: &StatementId,
-    ) -> Result<MayReceive, PortError> {
-        unavailable("may_receive")
+    async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError> {
+        // The engine's read is per row; the port asks per statement.
+        let Some(bytes) = self
+            .dir()
+            .edition2_statement(&id.0)
+            .await
+            .map_err(|e| port_error(&e))?
+        else {
+            return Ok(MayReceive::Waiting(WaitKind::Other(Arc::from(
+                AUDIENCE_NOT_HELD,
+            ))));
+        };
+        let Some(row) = row_of(&bytes) else {
+            // A signed object has no placement; the engine says so as an
+            // undecided answer, so it is asked the same way below.
+            self.audience_waits.fetch_add(1, Ordering::Relaxed);
+            return Ok(MayReceive::Waiting(WaitKind::Other(Arc::from(
+                AUDIENCE_UNDECIDED,
+            ))));
+        };
+        let dir = self.dir();
+        let ans = engine_may_receive(dir.as_ref(), &EngineRowId(row.0), &peer.0.to_string())
+            .await
+            .map_err(|e| audience_error(&e))?;
+        let (out, lacks) = may_receive_from(&ans);
+        if matches!(out, MayReceive::Waiting(_)) {
+            self.audience_waits.fetch_add(1, Ordering::Relaxed);
+            self.audience_lacks
+                .fetch_add(lacks as u64, Ordering::Relaxed);
+        }
+        Ok(out)
     }
 
     async fn may_show_address(&self, _peer: &PeerRef) -> Result<MayShow, PortError> {
@@ -1123,6 +1275,80 @@ mod store_port_persist_tests {
         assert_eq!(
             changed_peers(&ch),
             vec![PeerRef::new("a"), PeerRef::new("b")]
+        );
+    }
+
+    /// Breaks if an audience answer the engine does not give is made up: no
+    /// `No` is ever produced, and a wait carries a fixed token, not text.
+    #[test]
+    fn store_port_persist_audience_answers_are_yes_or_a_wait() {
+        assert_eq!(
+            may_receive_from(&EngineMayReceive::Yes),
+            (MayReceive::Yes, 0)
+        );
+        let (u, n) = may_receive_from(&EngineMayReceive::Undecided {
+            why: "secret words",
+        });
+        assert_eq!(
+            u,
+            MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_UNDECIDED)))
+        );
+        assert_eq!(n, 0);
+        let (w, n) = may_receive_from(&EngineMayReceive::Waiting {
+            lacks: vec![EngineRowId([1; 32]), EngineRowId([2; 32])],
+        });
+        assert_eq!(
+            w,
+            MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_WAITING)))
+        );
+        assert_eq!(n, 2);
+    }
+
+    /// Breaks if the accord set is reordered, a row id invented for a bundle,
+    /// or a count lost.
+    #[test]
+    fn store_port_persist_accord_set_keeps_order_bytes_and_counts() {
+        use ciris_persist::ask::accord::AccordItem;
+        let item = |n: u8, kind: AccordKind, rank: u8, row: bool| AccordItem {
+            statement_id: [n; 32],
+            row: row.then_some(EngineRowId([n; 32])),
+            object_id: (!row).then_some(EngineRowId([n; 32])),
+            bytes: vec![n; 3],
+            kind,
+            rank,
+        };
+        let set = AccordSet {
+            items: vec![
+                item(1, AccordKind::Bundle, 0, false),
+                item(2, AccordKind::CitedRecord, 1, true),
+                item(3, AccordKind::CitedBinding, 1, true),
+            ],
+            truncated: true,
+            not_included: vec![],
+            not_included_count: 4,
+            cited_other: vec![EngineRowId([9; 32])],
+            lacks: vec![EngineRowId([8; 32]), EngineRowId([7; 32])],
+        };
+        let out = accord_out(&set);
+        assert_eq!(
+            out.items
+                .iter()
+                .map(|i| i.statement_id.0[0])
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(out.items[0].row_id, None);
+        assert_eq!(out.items[1].row_id, Some(RowId([2; 32])));
+        assert_eq!(&*out.items[2].bytes, &[3, 3, 3]);
+        assert_eq!(
+            (
+                out.truncated,
+                out.not_included,
+                out.lacks,
+                out.cited_other,
+                out.by_kind
+            ),
+            (true, 4, 2, 1, [1, 1, 1, 0])
         );
     }
 
