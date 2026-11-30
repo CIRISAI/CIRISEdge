@@ -598,14 +598,27 @@ async fn store_port_live_a_node_with_its_own_route_reads_in_force() {
     };
     assert!(!pinned);
     assert_eq!(route.reticulum_x25519_pubkey, [0x31; 32]);
+    // The admission set a stranger needs: the key record first, then the route.
     assert_eq!(
         route
             .statements
             .iter()
             .map(|s| &*s.bytes)
             .collect::<Vec<_>>(),
-        vec![&n.route[..]]
+        vec![&n.record[..], &n.route[..]]
     );
+    let sizes: Vec<usize> = route.statements.iter().map(|s| s.bytes.len()).collect();
+    println!(
+        "store_port_live HELLO sizes: record {} B, route {} B, total {} B of {} B; {} statements of {}",
+        sizes[0],
+        sizes[1],
+        sizes.iter().sum::<usize>(),
+        crate::mesh::frame::MAX_HELLO_LEN,
+        sizes.len(),
+        crate::mesh::frame::MAX_HELLO_STATEMENTS
+    );
+    assert!(sizes.len() <= crate::mesh::frame::MAX_HELLO_STATEMENTS);
+    assert!(sizes.iter().sum::<usize>() <= crate::mesh::frame::MAX_HELLO_LEN);
 }
 
 /// Two engines, the adapter's `put` only. B holds genesis alone. The key
@@ -954,6 +967,7 @@ async fn store_port_live_the_start_up_reads_succeed_on_a_node_with_its_own_route
 
 // ---- the runtime on the persist adapter ------------------------------
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use crate::mesh::dialer::DialerConfig;
@@ -1142,50 +1156,67 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
     let (ta, tb) = (ma.metrics_totals(), mb.metrics_totals());
     println!("store_port_live NODE2 a metrics {ta:?}");
     println!("store_port_live NODE2 b metrics {tb:?}");
-    // What crosses TODAY, and nothing else. The hello carries the route row
-    // alone; the engine will not keep a route row before its signer's key
-    // record (`federation_attester_key_unknown`), so it is a WAIT, nothing
-    // is learned, no route is held for the dialled destination, and the link
-    // closes `mesh_peer_no_route_after_hello`. When the hello carries the key
-    // record first (or the record crosses on a yes), this test flips.
+    // The hello carries the node's own key record, then its route row (the
+    // admission set), so the stranger admits both, learns the route, and the
+    // link keys at both ends.
     assert!(
-        !keyed,
-        "no link keys: the route cannot be learned from the hello"
+        keyed,
+        "the link keys at both ends, each attributed to the other"
     );
     for t in [&ta, &tb] {
-        assert!(
-            t.get("mesh_peer_apply_waiting").copied().unwrap_or(0) >= 1,
+        assert_eq!(
+            t.get("mesh_peer_no_route_after_hello")
+                .copied()
+                .unwrap_or(0),
+            0,
             "{t:?}"
         );
         assert!(
-            t.get("mesh_peer_no_route_after_hello")
-                .copied()
-                .unwrap_or(0)
-                >= 1,
+            t.get("mesh_peer_apply_admitted").copied().unwrap_or(0) >= 2,
+            "{t:?}"
+        );
+        assert_eq!(
+            t.get("mesh_peer_apply_waiting").copied().unwrap_or(0),
+            0,
             "{t:?}"
         );
         assert!(
             t.keys().all(|k| !k.contains("refus")),
-            "a wait is not a refusal: {t:?}"
+            "no refusal of any kind: {t:?}"
+        );
+        // The genesis bundle has no row id, so the hello skips and COUNTS it.
+        assert!(
+            t.get("mesh_peer_accord_no_row_id").copied().unwrap_or(0) >= 1,
+            "{t:?}"
         );
     }
+    let mut feeds = Vec::new();
     for (at_node, other) in [(&a, &b), (&b, &a)] {
-        for bytes in [&other.route, &other.record] {
+        for bytes in [&other.record, &other.route] {
             let sid = at_node.store.id_of(bytes).await.unwrap().unwrap().0;
             assert!(
-                !at_node.store.has(&sid).await.unwrap(),
-                "nothing crossed on a wait"
+                at_node.store.has(&sid).await.unwrap(),
+                "crossed in the hello"
             );
         }
-        assert_eq!(
-            at_node
-                .store
-                .node_route(&PeerRef::new(&other.key), at)
-                .await
-                .unwrap(),
-            RouteAnswer::NoRoute
+        let route = at_node
+            .store
+            .node_route(&PeerRef::new(&other.key), at)
+            .await
+            .unwrap();
+        assert!(
+            matches!(route, RouteAnswer::Usable { pinned: false, .. }),
+            "the other's route is in force on this store: {route:?}"
         );
+        let ids: BTreeSet<StatementId> = whole_feed(&at_node.store, 1000)
+            .await
+            .into_iter()
+            .map(|i| i.statement_id)
+            .collect();
+        feeds.push(ids);
     }
+    // Nothing crossed but those: no row moved on a wait.
+    assert_eq!(feeds[0], feeds[1], "both stores hold the same statements");
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
@@ -1420,4 +1451,40 @@ async fn store_port_live_a_bundle_under_the_hosts_anchor_is_admitted_and_served(
         .await
         .unwrap();
     assert_eq!(again, PutOutcome::AlreadyHeld);
+}
+
+/// An OWNED node's own route (its identity is not its node key) has no engine
+/// read for its admission closure at this pin: the answer is the named wait,
+/// never a hello that cannot be admitted. Another node's owned route is read
+/// as its route row alone.
+#[tokio::test]
+async fn store_port_live_an_owned_own_route_waits_on_the_closure_read() {
+    use ciris_persist::ask::reads::RouteAnswer as EngineRoute;
+    use ciris_persist::ask::route_read::route_of_node;
+    let n = node_with_own_route(0xb4).await;
+    let dir = n.live.store.engine.federation_directory();
+    let at = i64::try_from(n.asserted_ms).unwrap() + 1_000;
+    let EngineRoute::InForce(_, route) =
+        route_of_node(dir.as_ref(), &n.key, at, None).await.unwrap()
+    else {
+        panic!("in force");
+    };
+    let mut owned = *route;
+    owned.identity = "urn:test:an-owner-identity".into();
+    let closure = n.live.store.admission_set_of_route(&owned).await.unwrap();
+    assert!(matches!(
+        closure,
+        Closure::Wait(RouteWait {
+            token: "own_route_closure_read_missing",
+            count: 0
+        })
+    ));
+    // The same row read as ANOTHER node's route (not this node's own key).
+    let mut theirs = owned.clone();
+    theirs.node_key = "urn:test:another-node".into();
+    let closure = n.live.store.admission_set_of_route(&theirs).await.unwrap();
+    let Closure::Route(r) = closure else {
+        panic!("another node's owned route is its row alone")
+    };
+    assert_eq!(r.statements.len(), 1);
 }

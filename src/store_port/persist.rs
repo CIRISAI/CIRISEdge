@@ -71,6 +71,19 @@ pub const AUDIENCE_WAITING: &str = "audience_waiting_on_rows";
 /// The fixed token of a statement the store does not hold.
 pub const AUDIENCE_NOT_HELD: &str = "audience_statement_not_held";
 
+/// The fixed token of a node's own key record not being held.
+pub const KEY_RECORD_NOT_HELD: &str = "route_signer_key_record_not_held";
+/// The fixed token of an owned node's own route: its admission closure (the
+/// owner's key record and the self-roster rows) has no engine read yet.
+pub const OWN_ROUTE_CLOSURE_READ_MISSING: &str = "own_route_closure_read_missing";
+
+/// What the admission set of a route came to.
+enum Closure {
+    Route(Box<NodeRoute>),
+    Unusable,
+    Wait(RouteWait),
+}
+
 /// The fixed token of a route row that carries no transit key.
 pub const ROUTE_NO_TRANSIT_KEY: &str = "route_no_transit_key";
 
@@ -644,15 +657,20 @@ impl PersistStore {
         }
     }
 
-    /// Fetch a route's statements and build the port's route.
-    async fn route_with_statements(
-        &self,
-        r: &EngineNodeRoute,
-    ) -> Result<Option<NodeRoute>, PortError> {
-        let mut statements = Vec::with_capacity(r.statements.len());
+    /// **The admission set of a route**, one private function: the ordered
+    /// statements a stranger needs to admit it. Today it assembles the SELF
+    /// pair (author = identity = occurrence): the node key's own key record(s)
+    /// from the engine's read of the key-record family, then the route row's
+    /// statements. An OWNED node's own route needs the owner identity's key
+    /// record and the self-roster rows as well; no engine read returns that
+    /// closure at this pin, so it is the named wait
+    /// `own_route_closure_read_missing`, never a set that cannot be admitted.
+    /// When persist's `route_admission_set` lands this becomes a call to it.
+    async fn admission_set_of_route(&self, r: &EngineNodeRoute) -> Result<Closure, PortError> {
+        let dir = self.dir();
+        let mut route_statements = Vec::with_capacity(r.statements.len());
         for st in &r.statements {
-            let Some(bytes) = self
-                .dir()
+            let Some(bytes) = dir
                 .edition2_statement(&st.statement_id)
                 .await
                 .map_err(|e| port_error(&e))?
@@ -661,13 +679,53 @@ impl PersistStore {
                     "store_port: a route names a statement the store does not hold".into(),
                 ));
             };
-            statements.push(Statement {
+            route_statements.push(Statement {
                 statement_id: StatementId(st.statement_id),
                 row_id: RowId(r.row_id.0),
                 bytes: Arc::from(bytes),
             });
         }
-        Ok(port_route(r, statements))
+        let own = dir.node_key_id().is_some_and(|k| k == r.node_key);
+        let mut set = Vec::new();
+        if r.identity == r.node_key {
+            let records = dir
+                .edition2_statements_about(
+                    ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY,
+                    &r.node_key,
+                )
+                .await
+                .map_err(|e| port_error(&e))?;
+            if records.is_empty() {
+                return Ok(Closure::Wait(RouteWait {
+                    token: KEY_RECORD_NOT_HELD,
+                    count: 1,
+                }));
+            }
+            for bytes in records {
+                let (Some(sid), Some(row)) =
+                    (statement_id_of(&bytes), EngineRowId::of_statement(&bytes))
+                else {
+                    return Err(PortError::Corrupt(
+                        "store_port: a held key record is not a row statement".into(),
+                    ));
+                };
+                set.push(Statement {
+                    statement_id: StatementId(sid),
+                    row_id: RowId(row.0),
+                    bytes: Arc::from(bytes),
+                });
+            }
+        } else if own {
+            return Ok(Closure::Wait(RouteWait {
+                token: OWN_ROUTE_CLOSURE_READ_MISSING,
+                count: 0,
+            }));
+        }
+        set.extend(route_statements);
+        Ok(match port_route(r, set) {
+            Some(route) => Closure::Route(Box::new(route)),
+            None => Closure::Unusable,
+        })
     }
 
     async fn finish(&self, r: Result<Mapped, EngineError>) -> Result<PutOutcome, PortError> {
@@ -960,11 +1018,16 @@ impl StorePort for PersistStore {
         match route_of_node(dir.as_ref(), &node.0, at_ms, None).await {
             Ok(a) => match route_class(a) {
                 RouteClass::Usable { route, pinned } => {
-                    if let Some(route) = self.route_with_statements(&route).await? {
-                        Ok(RouteAnswer::Usable { route, pinned })
-                    } else {
-                        self.route_unusable.fetch_add(1, Ordering::Relaxed);
-                        Ok(RouteAnswer::Unusable(ROUTE_NO_TRANSIT_KEY))
+                    match self.admission_set_of_route(&route).await? {
+                        Closure::Route(route) => Ok(RouteAnswer::Usable {
+                            route: *route,
+                            pinned,
+                        }),
+                        Closure::Unusable => {
+                            self.route_unusable.fetch_add(1, Ordering::Relaxed);
+                            Ok(RouteAnswer::Unusable(ROUTE_NO_TRANSIT_KEY))
+                        }
+                        Closure::Wait(w) => Ok(RouteAnswer::Waiting(w)),
                     }
                 }
                 RouteClass::NoRoute => Ok(RouteAnswer::NoRoute),

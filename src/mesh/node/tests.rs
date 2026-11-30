@@ -792,3 +792,30 @@ async fn node_the_telemetry_table_holds_its_bound_and_folds_closed_links() {
     assert_eq!(s.get(&("mesh_peer_x", Scope::Node)), Some(&1));
     assert!(!s.contains_key(&("mesh_peer_x", Scope::Link(LinkHandle(1)))));
 }
+
+/// Would catch a node that truncates its own hello set: 33 statements are
+/// over the bound, and the start fails by name.
+#[tokio::test]
+async fn node_an_own_hello_set_over_the_bound_refuses_start() {
+    let net = MemNet::new(11);
+    let s = spec(&net, "over", 0x77);
+    let mut route = s.route.clone();
+    route.statements = (0..=crate::mesh::frame::MAX_HELLO_STATEMENTS)
+        .map(|i| {
+            let bytes = format!("stmt-{i}");
+            let (statement_id, row_id) = s.store.ids_for(bytes.as_bytes()).unwrap();
+            Statement {
+                statement_id,
+                row_id,
+                bytes: Arc::from(bytes.as_bytes()),
+            }
+        })
+        .collect();
+    s.store.set_node_route(s.me.clone(), route);
+    let r = Mesh::start(config(&s, s.layer.clone(), vec![])).await;
+    assert!(matches!(r, Err(MeshError::OwnHelloSetOverBound)));
+    assert_eq!(
+        MeshError::OwnHelloSetOverBound.token(),
+        "mesh_node_own_hello_over_bound"
+    );
+}

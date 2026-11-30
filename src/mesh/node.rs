@@ -52,7 +52,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{run_peer, AdmittedWake, Clock, Counters, DriverConfig, PeerChannels};
-use super::frame::{Frame, Status};
+use super::frame::{Frame, Status, MAX_HELLO_LEN, MAX_HELLO_STATEMENTS};
 use super::gauge::GateVerdict;
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{Destination, LinkError, LinkHandle, LinkLayer};
@@ -177,6 +177,10 @@ pub enum MeshError {
     /// Several rows contest the own route (the count); none is usable.
     #[error("mesh node: own route is contested by {0} rows")]
     OwnRouteContested(usize),
+    /// The own hello set (the statements a stranger needs to admit the own
+    /// route) is over the frame's bounds. Never truncated: the start fails.
+    #[error("mesh node: own hello set is over the hello bounds")]
+    OwnHelloSetOverBound,
     /// A pinned own route does not match what was loaded. The token names it.
     #[error("mesh node: pinned own route mismatch: {0}")]
     PinnedMismatch(&'static str),
@@ -217,6 +221,7 @@ impl MeshError {
             Self::Store(_) => "mesh_node_store",
             Self::OwnRouteMissing => "mesh_node_own_route_missing",
             Self::OwnRouteWaiting(_) => "mesh_node_own_route_waiting",
+            Self::OwnHelloSetOverBound => "mesh_node_own_hello_over_bound",
             Self::OwnRouteContested(_) => "mesh_node_own_route_contested",
             Self::PinnedMismatch(t) => t,
             Self::EventsTaken => "mesh_node_events_taken",
@@ -423,6 +428,11 @@ impl Mesh {
                     .collect()
             })
             .unwrap_or_default();
+        if hello.len() > MAX_HELLO_STATEMENTS
+            || hello.iter().map(|(_, b)| b.len()).sum::<usize>() > MAX_HELLO_LEN
+        {
+            return Err(MeshError::OwnHelloSetOverBound);
+        }
         let identity = Arc::new(NodeIdentity {
             me: me.clone(),
             destination: own_destination,

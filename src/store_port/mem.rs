@@ -98,6 +98,10 @@ struct Inner {
     /// milliseconds; `None` is unbounded on that side.
     route_windows: HashMap<PeerRef, (Option<i64>, Option<i64>)>,
     route_hooks: Vec<RouteHook>,
+    /// Strict routes: a statement that a route hook installs a route for is
+    /// kept only when the statements the route lists BEFORE it are held, as
+    /// the real door keeps a route row only after its signer's key record.
+    strict_routes: bool,
     accord: Vec<AccordItem>,
     accord_lacks: Vec<RowId>,
     keys: std::collections::HashSet<String>,
@@ -221,6 +225,28 @@ impl Inner {
     /// Admit a statement, then install the route of every hook it matches.
     fn ingest(&mut self, rule: IdRule, bytes: Arc<[u8]>, offered: Option<RowId>) -> PutOutcome {
         let keep = bytes.clone();
+        if self.strict_routes {
+            // The first statement a matching route lists before this one that
+            // is not held: this one waits for it, and is not kept.
+            let missing = self
+                .route_hooks
+                .iter()
+                .filter(|h| keep.starts_with(&h.prefix))
+                .find_map(|h| {
+                    h.route
+                        .statements
+                        .iter()
+                        .take_while(|s| *s.bytes != *keep)
+                        .find(|s| !self.stmt_row.contains_key(&s.statement_id))
+                        .map(|s| s.row_id)
+                });
+            if let Some(row) = missing {
+                self.counters.held += 1;
+                return PutOutcome::Waiting {
+                    on: WaitKind::MissingRow(row),
+                };
+            }
+        }
         let outcome = self.ingest_one(rule, bytes, offered);
         if matches!(outcome, PutOutcome::Admitted) {
             let hits: Vec<(PeerRef, NodeRoute)> = self
@@ -347,6 +373,7 @@ impl MemStore {
                 routes: HashMap::new(),
                 route_windows: HashMap::new(),
                 route_hooks: Vec::new(),
+                strict_routes: true,
                 accord: Vec::new(),
                 accord_lacks: Vec::new(),
                 keys: std::collections::HashSet::default(),
@@ -570,6 +597,13 @@ impl MemStore {
             node,
             route,
         });
+    }
+
+    /// Turn strict routes on or off (default on). Strict: a route row applied
+    /// before the statements its route lists ahead of it (its signer's key
+    /// record) is a wait and is not kept, as the real door does.
+    pub fn set_strict_routes(&self, strict: bool) {
+        self.lock().strict_routes = strict;
     }
 
     /// Every statement kept under `row`, in arrival order.
@@ -1334,6 +1368,69 @@ mod store_port_tests {
         assert_eq!(
             s.node_at(&[3; 16], 1_500).await.unwrap(),
             NodeAtAnswer::One(n)
+        );
+    }
+
+    /// A route row applied before its signer's key record is a wait and is
+    /// not kept, as the real door does; after the record it lands and the
+    /// route reads. Breaks if the strict mode keeps the row or never lets it
+    /// land.
+    #[tokio::test]
+    async fn store_port_strict_routes_make_a_route_row_wait_for_its_key_record() {
+        let s = MemStore::new(IdRule::Sha256);
+        let (rec, row) = (b"key:n".as_slice(), b"route:n".as_slice());
+        let stmt = |b: &[u8]| {
+            let (statement_id, row_id) = s.ids_for(b).unwrap();
+            Statement {
+                statement_id,
+                row_id,
+                bytes: Arc::from(b),
+            }
+        };
+        let node = peer("n");
+        let route = NodeRoute {
+            reticulum_x25519_pubkey: [1; 32],
+            reticulum_ed25519_pubkey: [1; 32],
+            destination_hash: [1; 16],
+            app_name: "t".into(),
+            aspects: vec![],
+            transit_xwing_pubkey: Box::new([1; 1216]),
+            row_id: RowId([1; 32]),
+            statements: vec![stmt(rec), stmt(row)],
+        };
+        s.route_on_apply(row, node.clone(), route.clone());
+        let (_, rec_row) = s.ids_for(rec).unwrap();
+        let first = s.put(Arc::from(row), None).await.unwrap();
+        assert_eq!(
+            first,
+            PutOutcome::Waiting {
+                on: WaitKind::MissingRow(rec_row)
+            }
+        );
+        assert_eq!(s.node_route(&node, 0).await.unwrap(), RouteAnswer::NoRoute);
+        assert!(
+            !s.has(&s.ids_for(row).unwrap().0).await.unwrap(),
+            "not kept"
+        );
+        assert_eq!(
+            s.put(Arc::from(rec), None).await.unwrap(),
+            PutOutcome::Admitted
+        );
+        assert_eq!(
+            s.put(Arc::from(row), None).await.unwrap(),
+            PutOutcome::Admitted
+        );
+        let RouteAnswer::Usable { route: got, .. } = s.node_route(&node, 0).await.unwrap() else {
+            panic!("the route reads once its record is held");
+        };
+        assert_eq!(got.statements.len(), 2, "the record then the row");
+        // Off: the old behaviour, kept for a test that wants it.
+        let off = MemStore::new(IdRule::Sha256);
+        off.set_strict_routes(false);
+        off.route_on_apply(row, node, route);
+        assert_eq!(
+            off.put(Arc::from(row), None).await.unwrap(),
+            PutOutcome::Admitted
         );
     }
 

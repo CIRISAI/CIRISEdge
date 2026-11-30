@@ -479,7 +479,11 @@ pub struct NodeRoute {
     pub transit_xwing_pubkey: Box<[u8; 1216]>,
     /// The row the route came from.
     pub row_id: RowId,
-    /// The statements of that row.
+    /// **The ordered set a stranger needs to ADMIT this route**: the node's
+    /// own key record(s) first, then the route row's statements, bytes exactly
+    /// as stored; edge builds nothing. A node's hello carries this set. It is
+    /// at most [`crate::mesh::frame::MAX_HELLO_STATEMENTS`] statements; a
+    /// longer set is refused by name at start, never truncated.
     pub statements: Vec<Statement>,
 }
 
