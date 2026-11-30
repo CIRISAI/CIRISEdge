@@ -522,6 +522,18 @@ impl LinkSession {
         &self.state
     }
 
+    /// The peer's destination hash, once known.
+    #[must_use]
+    pub fn peer_destination(&self) -> Option<[u8; 16]> {
+        self.peer_dest
+    }
+
+    /// True at the dialling end.
+    #[must_use]
+    pub fn is_initiator(&self) -> bool {
+        self.initiator
+    }
+
     /// The attributed peer, once there is one.
     #[must_use]
     pub fn peer(&self) -> Option<&PeerRef> {
@@ -1200,6 +1212,11 @@ pub struct LinkUp {
     pub link: LinkHandle,
     /// The attribution when the link was keyed.
     pub peer: Option<PeerRef>,
+    /// The peer's destination hash, if the link layer or the link-open frame
+    /// gave it.
+    pub destination: Option<[u8; 16]>,
+    /// True when this node dialled the link.
+    pub initiator: bool,
     /// Frames that arrived, in order. Closed when the link is.
     pub frames_in: mpsc::Receiver<Inbound>,
     /// Frames to seal and send. Dropping it does not close the link.
@@ -1337,10 +1354,57 @@ pub async fn run_links_with(
     cfg: SessionConfig,
     stats: Arc<PeerStats>,
 ) -> Result<(), RunError> {
-    let mut events = layer.take_events().ok_or(RunError::EventsTaken)?;
+    run_links_full(node, layer, store, up, cfg, stats, RunOptions::default()).await
+}
+
+/// Optional wiring for [`run_links_full`].
+#[derive(Debug, Default)]
+pub struct RunOptions {
+    /// Where to send the destination of every announce the layer reports.
+    pub announces: Option<mpsc::Sender<[u8; 16]>>,
+    /// When its value becomes true every link task is stopped and the loop
+    /// returns.
+    pub shutdown: Option<watch::Receiver<bool>>,
+    /// The layer's event stream, if the caller already took it (so it can
+    /// report [`RunError::EventsTaken`] itself).
+    pub events: Option<mpsc::Receiver<LinkEvent>>,
+}
+
+/// [`run_links_with`] with announces forwarded and a shutdown signal. When it
+/// returns, the link tasks it started are aborted.
+///
+/// # Errors
+/// [`RunError::EventsTaken`].
+pub async fn run_links_full(
+    node: Arc<NodeIdentity>,
+    layer: Arc<dyn LinkLayer>,
+    store: Arc<dyn StorePort>,
+    up: mpsc::Sender<LinkUp>,
+    cfg: SessionConfig,
+    stats: Arc<PeerStats>,
+    opts: RunOptions,
+) -> Result<(), RunError> {
     let mut tasks: std::collections::HashMap<LinkHandle, mpsc::Sender<Input>> =
         std::collections::HashMap::new();
-    while let Some(ev) = events.recv().await {
+    let RunOptions {
+        announces,
+        shutdown,
+        events,
+    } = opts;
+    let mut events = match events {
+        Some(e) => e,
+        None => layer.take_events().ok_or(RunError::EventsTaken)?,
+    };
+    // Dropping the set aborts every link task.
+    let mut set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let mut shutdown_rx = shutdown;
+    loop {
+        let ev = tokio::select! {
+            ev = events.recv() => ev,
+            () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+        };
+        let Some(ev) = ev else { return Ok(()) };
+        while set.try_join_next().is_some() {}
         match ev {
             LinkEvent::Up {
                 link,
@@ -1359,8 +1423,9 @@ pub async fn run_links_with(
                     frames_in: None,
                     state_tx: None,
                     done: false,
+                    shutdown: shutdown_rx.clone(),
                 };
-                tokio::spawn(t.run(initiator, peer_destination, rx));
+                set.spawn(t.run(initiator, peer_destination, rx));
             }
             LinkEvent::Data { link, bytes } => {
                 if let Some(tx) = tasks.get(&link) {
@@ -1376,10 +1441,30 @@ pub async fn run_links_with(
                     let _ = tx.send(Input::Closed).await;
                 }
             }
-            LinkEvent::Announce { .. } => {}
+            LinkEvent::Announce { destination, .. } => {
+                if let Some(tx) = &announces {
+                    // A full channel loses an announce; announces repeat.
+                    let _ = tx.try_send(destination);
+                }
+            }
         }
     }
-    Ok(())
+}
+
+/// Resolves when the shutdown value is true; never when there is no signal
+/// or its sender is gone.
+async fn wait_shutdown(rx: &mut Option<watch::Receiver<bool>>) {
+    let Some(r) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    loop {
+        if *r.borrow() {
+            return;
+        }
+        if r.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
 }
 
 struct LinkTask {
@@ -1392,6 +1477,7 @@ struct LinkTask {
     frames_in: Option<mpsc::Sender<Inbound>>,
     state_tx: Option<watch::Sender<LinkState>>,
     done: bool,
+    shutdown: Option<watch::Receiver<bool>>,
 }
 
 impl LinkTask {
@@ -1414,8 +1500,13 @@ impl LinkTask {
             &mut out_rx,
         )
         .await;
+        let mut shutdown = self.shutdown.take();
         while !self.done {
             tokio::select! {
+                () = wait_shutdown(&mut shutdown) => {
+                    self.layer.close(self.link).await;
+                    break;
+                }
                 input = rx.recv() => match input {
                     Some(Input::Data(b)) => self.pump(Owned::Message(b), start, &mut out_rx).await,
                     Some(Input::Closed) | None => {
@@ -1550,6 +1641,8 @@ impl LinkTask {
         let handed = LinkUp {
             link: self.link,
             peer,
+            destination: self.session.peer_destination(),
+            initiator: self.session.is_initiator(),
             frames_in: in_rx,
             frames_out: out_tx,
             state: state_rx,
