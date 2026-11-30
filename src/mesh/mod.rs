@@ -5,6 +5,7 @@
 //! opaque bytes; nothing in this module looks inside one.
 
 pub mod dialer;
+pub mod direct;
 pub mod frame;
 pub mod handshake;
 pub mod keys;
