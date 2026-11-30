@@ -85,7 +85,7 @@ pub const REPLAYED: &str = "mesh_media_replayed";
 /// Drop token: a datagram of a retired key phase.
 pub const STALE_PHASE: &str = "mesh_media_stale_phase";
 /// Drop token: the inbound media queue was full.
-pub const IN_SHED: &str = "mesh_media_in_shed";
+pub const IN_SHED: &str = "mesh_media_queue_full";
 /// Refusal token: the layer had no room and nothing was sent.
 pub const CONGESTED: &str = "mesh_media_congested";
 
@@ -387,6 +387,15 @@ impl MediaPort {
             stale_phase: g(&s.stale_phase),
             in_shed: g(&s.in_shed),
         }
+    }
+
+    /// Install the keys of a promotion on the link's shared seal, as the
+    /// reliable path does ([`SharedSeal::rekey`]).
+    ///
+    /// # Errors
+    /// As [`LinkSeal::rekey`].
+    pub fn rekey(&self, new_keys: &SessionKeys, phase: u8) -> Result<(), SealError> {
+        self.seal.rekey(new_keys, phase)
     }
 
     /// The gate of this link.
