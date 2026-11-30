@@ -1421,3 +1421,20 @@ async fn node_an_own_hello_set_over_the_bound_refuses_start() {
         "mesh_node_own_hello_over_bound"
     );
 }
+
+#[tokio::test]
+async fn node_the_blob_plane_is_present_only_when_configured_and_starts_and_stops() {
+    let net = MemNet::new();
+    let a = spec(&net, "blob-a", 0xB1);
+    let off = start(&a, vec![]).await;
+    assert!(off.blobs().is_none());
+    assert!(off.call().is_none());
+    off.shutdown().await;
+
+    let b = spec(&net, "blob-b", 0xB2);
+    let mut cfg = config(&b, b.layer.clone(), vec![]);
+    cfg.wire.blob = Some(crate::mesh::wire::blob::BlobWireConfig::default());
+    let on = Mesh::start(cfg).await.unwrap();
+    assert!(on.blobs().is_some());
+    on.shutdown().await;
+}
