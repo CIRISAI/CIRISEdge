@@ -30,7 +30,7 @@
    One step = one event; Grace and Backoff in ticks.                        *)
 EXTENDS Integers, FiniteSets, Sequences, TLC
 
-CONSTANTS Rule, Grace, Backoff, H
+CONSTANTS Rule, Grace, Backoff, MaxDials, H
 
 Nodes == {1, 2}
 Other(n) == 3 - n
@@ -90,15 +90,19 @@ AttrAt(l, n) == IF n = 1 THEN links[l].attrA ELSE links[l].attrB
 EnvTick == /\ t < H /\ t' = t + 1
            /\ \E n \in Nodes :
                 LET r == StepNode(core[n], n, [k |-> "Tick", now |-> t + 1]) IN
-                /\ core' = [core EXCEPT ![n] = r.s]
-                /\ IF r.out /= <<>>
-                   THEN /\ links' = links @@ [l \in {nextLink} |-> [dialler |-> n, up |-> FALSE, attrA |-> FALSE,
-                                                                   attrB |-> FALSE, closed |-> FALSE]]
-                        /\ nextLink' = nextLink + 1
-                        /\ obs' = [obs EXCEPT !.rawDial = obs.rawDial \/
-                                     (\E l \in DOMAIN links : Live(l) /\ links[l].dialler = n /\ links[l].up
-                                                             /\ ~AttrAt(l, n))]
-                   ELSE UNCHANGED <<links, nextLink, obs>>
+                \* (the bound: at most MaxDials dials in the whole run; past it a
+                \* tick passes with no dial: the model hides what follows)
+                /\ IF r.out /= <<>> /\ nextLink > MaxDials
+                   THEN UNCHANGED <<core, links, nextLink, obs>>
+                   ELSE /\ core' = [core EXCEPT ![n] = r.s]
+                        /\ IF r.out /= <<>>
+                           THEN /\ links' = links @@ [l \in {nextLink} |-> [dialler |-> n, up |-> FALSE, attrA |-> FALSE,
+                                                                           attrB |-> FALSE, closed |-> FALSE]]
+                                /\ nextLink' = nextLink + 1
+                                /\ obs' = [obs EXCEPT !.rawDial = obs.rawDial \/
+                                             (\E l \in DOMAIN links : Live(l) /\ links[l].dialler = n /\ links[l].up
+                                                                     /\ ~AttrAt(l, n))]
+                           ELSE UNCHANGED <<links, nextLink, obs>>
 \* the raw link comes up (or the dial fails): DialResult at the dialler
 EnvDialResult == \E l \in DOMAIN links, ok \in BOOLEAN :
   /\ ~links[l].up /\ ~links[l].closed

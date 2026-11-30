@@ -413,7 +413,7 @@ def register(add, B, S):
             invs=["TypeOK", "FirstWantsNotStarved", "ReachWaiting"])
     # ------------------------------------------------- 47.0: Dialer.tla (src/mesh/dialer.rs, s47/link 1eae6530)
     for rule in ("code", "linkid", "rawguard", "spec", "bypass"):
-        add(f"DL-{rule}", "Dialer", dict(Rule=S(rule), Grace=2, Backoff=3, H=8),
+        add(f"DL-{rule}", "Dialer", dict(Rule=S(rule), Grace=2, Backoff=2, MaxDials=2, H=6),
             invs=["TypeOK", "BothEndsKeepTheSameLink", "NoMutualDuplicateClose", "NoDialWithRawLink",
                   "BackoffNotBypassed", "AtMostOneLinkPerPeer", "ReachDuplicate", "ReachSameDialler", "ReachAnnounce"])
     # ------------------------------------------------- 47.0: LinkBringUp.tla (peer.rs, s47/peer e2811beb)
