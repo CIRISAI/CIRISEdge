@@ -1326,10 +1326,10 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
 /// closes one link; on the merged runtime the accord set is sent once, on the
 /// link that is then closed, so none is received on the survivor (counts:
 /// accord rows/objects sent, none received, replication started once and
-/// skipped once). Ignored until the runtime sends the accord set on the
-/// surviving link; NOT weakened.
+/// skipped once). It fails until the runtime sends the accord set on the
+/// surviving link; it is NOT ignored and NOT weakened (the runtime owner's to
+/// fix).
 #[tokio::test]
-#[ignore = "runtime: with crossing dials the accord set goes out on the link the duplicate policy closes (s47-node)"]
 async fn node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set() {
     two_nodes_exchange((0xc3, 0xc4), 3, true, true).await;
 }
