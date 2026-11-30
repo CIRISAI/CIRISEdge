@@ -24,8 +24,11 @@
 //! - [`liveness`] — this node's own count of answering relays per layer;
 //! - [`sender`] — route choice over the deal and liveness, the publication
 //!   and the delivery onto a receiver's route;
+//! - [`carriage`] — `"CONP" ‖ packet` in shaped cells, the exact byte
+//!   budget, and what the tier may carry;
 //! - [`tokens`] — every token the tier emits.
 
+pub mod carriage;
 pub mod hop_key;
 pub mod layers;
 pub mod liveness;
