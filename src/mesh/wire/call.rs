@@ -200,6 +200,11 @@ pub struct CallWireConfig {
     pub signer: Arc<dyn BindingSigner + Send + Sync>,
     /// The call's clock: the wall clock.
     pub clock: Arc<dyn CallClock>,
+    /// The seed of the call's own choices. `None`: from the OS. A test names
+    /// one. The field exists only in test and `mesh-harness` builds: a release
+    /// host cannot set it.
+    #[cfg(any(test, feature = "mesh-harness"))]
+    pub seed: Option<u64>,
 }
 
 /// What the host gives to start a call.
@@ -655,6 +660,9 @@ impl CallWire {
 
     fn start(&self, spec: JoinSpec) -> Result<(), CallWireError> {
         let cfg = &self.shared.cfg;
+        #[cfg(any(test, feature = "mesh-harness"))]
+        let seed = cfg.seed.unwrap_or_else(|| rand::rngs::OsRng.next_u64());
+        #[cfg(not(any(test, feature = "mesh-harness")))]
         let seed = rand::rngs::OsRng.next_u64();
         let start = CallStart {
             room: spec.room.clone(),
