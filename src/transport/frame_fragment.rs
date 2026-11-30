@@ -300,10 +300,102 @@ struct Partial {
     bytes: usize,
 }
 
+/// The count token for a partial message evicted from its link because a
+/// newer message id arrived while the link already held its maximum.
+pub const LINK_REASSEMBLY_TORN: &str = "link_reassembly_torn";
+/// The count token for a partial message refused because the node-wide byte
+/// budget was spent.
+pub const LINK_REASSEMBLY_OVER_BUDGET: &str = "link_reassembly_over_budget";
+
+/// Most partial messages one link holds under [`Reassembler::for_link`]. The
+/// send gate allows one message in flight per link, so two leave room for one
+/// torn message and its successor: a genuine message is never dropped because
+/// two interleave (`GenuineNotDropped`).
+pub const MAX_PARTIALS_PER_LINK: usize = 2;
+
+/// Why a fragment was refused. The link layer turns either into a close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ReassemblyError {
+    /// The node-wide byte budget for partial messages is spent. The NEWEST
+    /// partial is refused; no other link's partial is evicted.
+    #[error("the node-wide reassembly budget is spent")]
+    OverBudget,
+    /// One message grew past the size a single message may have.
+    #[error("a partial message grew past its size limit")]
+    PartialTooLarge,
+}
+
+impl ReassemblyError {
+    /// A stable lowercase token for telemetry.
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            ReassemblyError::OverBudget => LINK_REASSEMBLY_OVER_BUDGET,
+            ReassemblyError::PartialTooLarge => "link_reassembly_too_large",
+        }
+    }
+}
+
+/// The node-wide byte budget for every link's partial messages. One per node,
+/// shared (`Arc`) with every link's [`Reassembler`]. Reserving is all or
+/// nothing and never evicts anything: over budget, the newest partial is
+/// refused.
+#[derive(Debug)]
+pub struct ReassemblyBudget {
+    limit: usize,
+    used: std::sync::atomic::AtomicUsize,
+}
+
+impl ReassemblyBudget {
+    /// The node-wide default: 32 MiB.
+    pub const DEFAULT_LIMIT: usize = MAX_IN_FLIGHT_BYTES;
+
+    /// A budget of `limit` bytes.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Bytes reserved now.
+    #[must_use]
+    pub fn used(&self) -> usize {
+        self.used.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The most bytes that may be reserved.
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn try_reserve(&self, n: usize) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.used
+            .fetch_update(SeqCst, SeqCst, |u| {
+                u.checked_add(n).filter(|total| *total <= self.limit)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, n: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _ = self
+            .used
+            .fetch_update(SeqCst, SeqCst, |u| Some(u.saturating_sub(n)));
+    }
+}
+
 /// Reassembles fragments (of possibly-interleaved frames) back into whole frames.
 /// Bounded by an LRU cap on in-flight messages so lost fragments / floods cannot
 /// grow memory without limit. Deterministic — no clock; eviction is by insertion
 /// order, which the seeded DST drives reproducibly.
+///
+/// [`Reassembler::new`] keeps the old per-instance bounds. A link uses
+/// [`Reassembler::for_link`]: at most two partials, each keyed by message id,
+/// every byte also reserved from a node-wide [`ReassemblyBudget`].
 pub struct Reassembler {
     partials: HashMap<[u8; 8], Partial>,
     order: VecDeque<[u8; 8]>,
@@ -311,6 +403,9 @@ pub struct Reassembler {
     /// Sum of every partial's `bytes` — the global reassembly budget is enforced
     /// against this so total resident memory is bounded regardless of partial count.
     in_flight_bytes: usize,
+    max_partial_bytes: usize,
+    budget: Option<std::sync::Arc<ReassemblyBudget>>,
+    torn: u64,
 }
 
 impl Reassembler {
@@ -329,6 +424,45 @@ impl Reassembler {
             order: VecDeque::new(),
             max_in_flight: max_in_flight.max(1),
             in_flight_bytes: 0,
+            max_partial_bytes: MAX_FRAME_BYTES,
+            budget: None,
+            torn: 0,
+        }
+    }
+
+    /// A reassembler for one link: at most [`MAX_PARTIALS_PER_LINK`] partial
+    /// messages of at most `max_partial_bytes` each, every byte reserved from
+    /// the node's shared `budget`. The link layer passes the same `Arc` to
+    /// every link.
+    #[must_use]
+    pub fn for_link(budget: std::sync::Arc<ReassemblyBudget>, max_partial_bytes: usize) -> Self {
+        let mut r = Self::with_capacity(MAX_PARTIALS_PER_LINK);
+        r.max_partial_bytes = max_partial_bytes.min(MAX_FRAME_BYTES);
+        r.budget = Some(budget);
+        r
+    }
+
+    /// How many partial messages were evicted because a newer message id
+    /// arrived while the link held its maximum (`link_reassembly_torn`).
+    #[must_use]
+    pub fn torn(&self) -> u64 {
+        self.torn
+    }
+
+    /// Bytes this reassembler holds in partial messages.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.in_flight_bytes
+    }
+
+    /// Remove one partial and give its bytes back, here and to the budget.
+    fn drop_partial(&mut self, id: [u8; 8]) {
+        self.order.retain(|x| *x != id);
+        if let Some(p) = self.partials.remove(&id) {
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(p.bytes);
+            if let Some(b) = &self.budget {
+                b.release(p.bytes);
+            }
         }
     }
 
@@ -337,31 +471,64 @@ impl Reassembler {
     ///   this fragment completed a frame (the reassembled bytes);
     /// - `None` — a fragment that does not yet complete its frame (buffered), or a
     ///   malformed fragment (dropped).
+    ///
+    /// A refusal (over budget, a partial too large) reads as `None` here. A link
+    /// layer that must close on a refusal uses [`Reassembler::accept_checked`].
     pub fn accept(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        self.accept_checked(packet).ok().flatten()
+    }
+
+    /// Like [`Reassembler::accept`], but a refusal is a named error, so the
+    /// link layer can close the link.
+    ///
+    /// # Errors
+    /// [`ReassemblyError::OverBudget`] when the node-wide budget cannot hold
+    /// this fragment (the partial it belongs to is dropped and nothing else is
+    /// evicted); [`ReassemblyError::PartialTooLarge`] when one message grows
+    /// past `max_partial_bytes`.
+    pub fn accept_checked(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, ReassemblyError> {
         if !is_fragment(packet) {
-            return Some(packet.to_vec()); // a whole frame — route directly
+            return Ok(Some(packet.to_vec())); // a whole frame — route directly
         }
-        let msg_id: [u8; 8] = packet[4..12].try_into().ok()?;
-        let total = u16::from_be_bytes(packet[12..14].try_into().ok()?);
-        let index = u16::from_be_bytes(packet[14..16].try_into().ok()?);
+        let (Some(msg_id), Some(total), Some(index)) = (
+            packet.get(4..12).and_then(|b| <[u8; 8]>::try_from(b).ok()),
+            packet
+                .get(12..14)
+                .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                .map(u16::from_be_bytes),
+            packet
+                .get(14..16)
+                .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                .map(u16::from_be_bytes),
+        ) else {
+            return Ok(None);
+        };
         if total == 0 || index >= total {
-            return None; // malformed
+            return Ok(None); // malformed
         }
-        let chunk = packet[FRAGMENT_HEADER_LEN..].to_vec();
+        let chunk = packet
+            .get(FRAGMENT_HEADER_LEN..)
+            .unwrap_or_default()
+            .to_vec();
         let chunk_len = chunk.len();
 
-        // Ensure the partial exists. A total mismatch across fragments of the "same"
-        // id (collision / attack) drops this frame's partial rather than reassemble
-        // corrupt bytes. (Copy the existing `total` out so no borrow is held across
-        // the removal below.)
+        // A total mismatch across fragments of the "same" id (collision /
+        // attack) drops this frame's partial rather than reassemble corrupt bytes.
         match self.partials.get(&msg_id).map(|p| p.total) {
             Some(t) if t != total => {
-                let dropped = self.partials.remove(&msg_id).map_or(0, |p| p.bytes);
-                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(dropped);
-                self.order.retain(|id| *id != msg_id);
-                return None;
+                self.drop_partial(msg_id);
+                return Ok(None);
             }
             None => {
+                // A new message id. At the per-instance cap the OLDEST partial
+                // of this link is evicted (never another link's).
+                while self.order.len() >= self.max_in_flight {
+                    let Some(oldest) = self.order.front().copied() else {
+                        break;
+                    };
+                    self.drop_partial(oldest);
+                    self.torn = self.torn.saturating_add(1);
+                }
                 self.order.push_back(msg_id);
                 self.partials.insert(
                     msg_id,
@@ -375,56 +542,70 @@ impl Reassembler {
             Some(_) => {}
         }
 
-        // Insert the chunk, maintaining byte accounting by DELTA (a resent index
-        // replaces its previous bytes, never double-counts). Copy out what the
-        // post-checks need, then the &mut is released before any removal.
-        let entry = self
-            .partials
-            .get_mut(&msg_id)
-            .expect("ensured present above");
-        let prev_len = entry.chunks.insert(index, chunk).map_or(0, |v| v.len());
+        // Insert the chunk, maintaining byte accounting by DELTA (a resent
+        // index replaces its previous bytes, never double-counts).
+        let Some(entry) = self.partials.get_mut(&msg_id) else {
+            return Ok(None);
+        };
+        let prev_len = entry.chunks.get(&index).map_or(0, Vec::len);
+        let grow = chunk_len.saturating_sub(prev_len);
+        if let Some(b) = &self.budget {
+            if grow > 0 && !b.try_reserve(grow) {
+                // The newest partial is refused; nothing older is evicted.
+                self.drop_partial(msg_id);
+                return Err(ReassemblyError::OverBudget);
+            }
+            if chunk_len < prev_len {
+                b.release(prev_len - chunk_len);
+            }
+        }
+        entry.chunks.insert(index, chunk);
         entry.bytes = entry.bytes + chunk_len - prev_len;
         let entry_bytes = entry.bytes;
         let complete = entry.chunks.len() == entry.total as usize;
         self.in_flight_bytes = self.in_flight_bytes + chunk_len - prev_len;
 
-        // SECURITY (v16 review): a single frame cannot exceed MAX_FRAME_BYTES — drop
-        // the partial if a peer streams past it (e.g. total=u16::MAX, never completes).
-        if entry_bytes > MAX_FRAME_BYTES {
-            self.partials.remove(&msg_id);
-            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(entry_bytes);
-            self.order.retain(|id| *id != msg_id);
-            return None;
+        // SECURITY (v16 review): a single frame cannot exceed its ceiling.
+        if entry_bytes > self.max_partial_bytes {
+            self.drop_partial(msg_id);
+            return if self.budget.is_some() {
+                Err(ReassemblyError::PartialTooLarge)
+            } else {
+                Ok(None)
+            };
         }
 
         if complete {
-            let mut partial = self.partials.remove(&msg_id).expect("just inserted");
-            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(partial.bytes);
+            let Some(mut partial) = self.partials.remove(&msg_id) else {
+                return Ok(None);
+            };
             self.order.retain(|id| *id != msg_id);
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(partial.bytes);
+            if let Some(b) = &self.budget {
+                b.release(partial.bytes);
+            }
             let mut frame = Vec::new();
             for i in 0..partial.total {
-                // Every index 0..total is present (len == total, indices are
-                // distinct and < total), so each `remove` yields Some.
-                frame.extend_from_slice(&partial.chunks.remove(&i)?);
+                let Some(c) = partial.chunks.remove(&i) else {
+                    return Ok(None);
+                };
+                frame.extend_from_slice(&c);
             }
-            return Some(frame);
+            return Ok(Some(frame));
         }
         self.evict_if_over_cap();
-        None
+        Ok(None)
     }
 
     fn evict_if_over_cap(&mut self) {
-        // Evict oldest partials until BOTH the count cap AND the global byte budget
-        // hold — MAX_IN_FLIGHT_BYTES is the hard bound on total resident reassembly
-        // memory regardless of how bytes are distributed across partials.
+        // Evict oldest partials until BOTH the count cap AND the instance byte
+        // bound hold. (With a node budget, the budget is checked at reserve
+        // time and never evicts.)
         while self.order.len() > self.max_in_flight || self.in_flight_bytes > MAX_IN_FLIGHT_BYTES {
-            match self.order.pop_front() {
-                Some(oldest) => {
-                    let freed = self.partials.remove(&oldest).map_or(0, |p| p.bytes);
-                    self.in_flight_bytes = self.in_flight_bytes.saturating_sub(freed);
-                }
-                None => break,
-            }
+            let Some(oldest) = self.order.front().copied() else {
+                break;
+            };
+            self.drop_partial(oldest);
         }
     }
 
@@ -455,6 +636,14 @@ impl Reassembler {
             }
         }
         out
+    }
+}
+
+impl Drop for Reassembler {
+    fn drop(&mut self) {
+        if let Some(b) = &self.budget {
+            b.release(self.in_flight_bytes);
+        }
     }
 }
 
@@ -923,5 +1112,136 @@ mod tests {
             retransmitted < total,
             "recovery re-sent {retransmitted} of {total} fragments — a SUBSET, not the whole frame",
         );
+    }
+
+    /// A fragment stream of `n` messages' worth: returns the packets of one
+    /// message of `len` bytes, minus its last fragment, so it never completes.
+    fn partial_packets(msg: u8, len: usize) -> Vec<Vec<u8>> {
+        let frame: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let mut frags = fragment(&frame, MDU).unwrap();
+        // Make the message id distinct per `msg`.
+        for f in &mut frags {
+            f[4..12].copy_from_slice(&[msg; 8]);
+        }
+        frags.pop();
+        frags
+    }
+
+    /// Catches a link that drops a genuine message when a second one
+    /// interleaves, and one that keeps more than two partials.
+    /// Property: GenuineNotDropped (H13, test 21).
+    #[test]
+    fn two_interleaved_messages_both_reassemble_and_a_third_id_tears_the_oldest() {
+        let budget = std::sync::Arc::new(ReassemblyBudget::new(1 << 20));
+        let mut r = Reassembler::for_link(budget, 64 * 1024);
+        let fa: Vec<u8> = (0..3_000u32).map(|i| (i % 7) as u8).collect();
+        let fb: Vec<u8> = (0..3_000u32).map(|i| (i % 11) as u8).collect();
+        let mut pa = fragment(&fa, MDU).unwrap();
+        let mut pb = fragment(&fb, MDU).unwrap();
+        for f in &mut pa {
+            f[4..12].copy_from_slice(&[1; 8]);
+        }
+        for f in &mut pb {
+            f[4..12].copy_from_slice(&[2; 8]);
+        }
+        let mut got = Vec::new();
+        for (x, y) in pa.iter().zip(pb.iter()) {
+            for p in [x, y] {
+                if let Some(f) = r.accept_checked(p).unwrap() {
+                    got.push(f);
+                }
+            }
+        }
+        assert_eq!(got, vec![fa, fb], "both genuine messages arrive");
+        assert_eq!(r.torn(), 0);
+        // Three distinct ids: the third evicts the first.
+        for m in 10..13u8 {
+            for p in partial_packets(m, 2_000) {
+                r.accept_checked(&p).unwrap();
+            }
+        }
+        assert_eq!(r.in_flight(), MAX_PARTIALS_PER_LINK);
+        assert_eq!(r.torn(), 1);
+    }
+
+    /// Catches a node whose many links each hold a large partial: the shared
+    /// budget refuses the newest partial with a named error and evicts nothing
+    /// of another link's. Property: ReassemblyBounded (H13, test 22).
+    #[test]
+    fn partials_across_many_links_never_hold_more_than_the_node_wide_budget() {
+        let budget = std::sync::Arc::new(ReassemblyBudget::new(100_000));
+        let mut links: Vec<Reassembler> = (0..40)
+            .map(|_| Reassembler::for_link(std::sync::Arc::clone(&budget), 2 * 1024 * 1024))
+            .collect();
+        let mut refused = 0;
+        let mut held_before_refusal = 0;
+        for (i, r) in links.iter_mut().enumerate() {
+            for p in partial_packets(u8::try_from(i).unwrap(), 20_000) {
+                match r.accept_checked(&p) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        assert_eq!(e, ReassemblyError::OverBudget);
+                        refused += 1;
+                        break;
+                    }
+                }
+                assert!(budget.used() <= budget.limit());
+            }
+            if refused == 0 {
+                held_before_refusal += r.held_bytes();
+            }
+        }
+        assert!(refused > 0, "the budget must refuse");
+        assert!(budget.used() <= 100_000);
+        // Nothing an earlier link held was taken to make room.
+        assert!(links[0].held_bytes() > 0);
+        assert!(held_before_refusal > 0);
+        let sum: usize = links.iter().map(Reassembler::held_bytes).sum();
+        assert_eq!(sum, budget.used(), "the books agree");
+        // Dropping a link gives its bytes back; a new partial then fits.
+        let before = budget.used();
+        let freed = links.remove(0).held_bytes();
+        assert_eq!(budget.used(), before - freed);
+    }
+
+    /// Catches a budget that leaks on completion, tear or a resent index.
+    #[test]
+    fn the_budget_is_given_back_on_completion_a_tear_and_a_resent_fragment() {
+        let budget = std::sync::Arc::new(ReassemblyBudget::new(1 << 20));
+        let mut r = Reassembler::for_link(std::sync::Arc::clone(&budget), 64 * 1024);
+        let frame: Vec<u8> = (0..5_000u32).map(|i| (i % 13) as u8).collect();
+        let frags = fragment(&frame, MDU).unwrap();
+        r.accept_checked(&frags[0]).unwrap();
+        let once = budget.used();
+        r.accept_checked(&frags[0]).unwrap();
+        assert_eq!(budget.used(), once, "a resent index is not charged twice");
+        for f in &frags[1..] {
+            r.accept_checked(f).unwrap();
+        }
+        assert_eq!(budget.used(), 0, "a completed message is released");
+        for m in 1..=3u8 {
+            for p in partial_packets(m, 2_000) {
+                r.accept_checked(&p).unwrap();
+            }
+        }
+        assert_eq!(budget.used(), r.held_bytes());
+        drop(r);
+        assert_eq!(budget.used(), 0, "dropping a link releases its partials");
+    }
+
+    /// Catches a per-message size ceiling that silently passes.
+    #[test]
+    fn a_partial_past_its_size_limit_is_a_named_error_on_a_link() {
+        let budget = std::sync::Arc::new(ReassemblyBudget::new(1 << 20));
+        let mut r = Reassembler::for_link(std::sync::Arc::clone(&budget), 1_000);
+        let mut err = None;
+        for p in partial_packets(1, 20_000) {
+            if let Err(e) = r.accept_checked(&p) {
+                err = Some(e);
+                break;
+            }
+        }
+        assert_eq!(err, Some(ReassemblyError::PartialTooLarge));
+        assert_eq!(budget.used(), 0);
     }
 }

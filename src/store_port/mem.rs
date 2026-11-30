@@ -38,6 +38,14 @@ pub type RefuseFn = Arc<dyn Fn(&[u8]) -> Option<(RefusalName, bool)> + Send + Sy
 /// A predicate that picks a row's audience.
 pub type AudienceFn = Arc<dyn Fn(&[u8]) -> Option<Audience> + Send + Sync>;
 
+/// A route a test installs when a statement that begins with `prefix` is
+/// admitted: the stand-in for the real store reading a route row.
+struct RouteHook {
+    prefix: Vec<u8>,
+    node: PeerRef,
+    route: NodeRoute,
+}
+
 /// Counters a test can read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
@@ -78,6 +86,7 @@ struct Inner {
     feed: BTreeMap<Cursor, FeedItem>,
     route_feed: BTreeMap<Cursor, PeerRef>,
     routes: HashMap<PeerRef, NodeRoute>,
+    route_hooks: Vec<RouteHook>,
     keys: std::collections::HashSet<String>,
     hold_ids: HashMap<RowId, WaitKind>,
     wait_ids: HashMap<RowId, WaitKind>,
@@ -170,7 +179,34 @@ impl Inner {
         );
     }
 
+    /// Admit a statement, then install the route of every hook it matches.
     fn ingest(&mut self, rule: IdRule, bytes: Arc<[u8]>, offered: Option<RowId>) -> PutOutcome {
+        let keep = bytes.clone();
+        let outcome = self.ingest_one(rule, bytes, offered);
+        if matches!(outcome, PutOutcome::Admitted) {
+            let hits: Vec<(PeerRef, NodeRoute)> = self
+                .route_hooks
+                .iter()
+                .filter(|h| keep.starts_with(&h.prefix))
+                .map(|h| (h.node.clone(), h.route.clone()))
+                .collect();
+            for (node, route) in hits {
+                self.install_route(node, route);
+            }
+        }
+        outcome
+    }
+
+    fn install_route(&mut self, node: PeerRef, route: NodeRoute) {
+        let cursor = Cursor {
+            admitted_us: self.tick(),
+            statement_id: route.row_id.0,
+        };
+        self.routes.insert(node.clone(), route);
+        self.route_feed.insert(cursor, node);
+    }
+
+    fn ingest_one(&mut self, rule: IdRule, bytes: Arc<[u8]>, offered: Option<RowId>) -> PutOutcome {
         let Some((sid, rid)) = derive(rule, &bytes) else {
             self.counters.refused += 1;
             return refused("malformed", false);
@@ -263,6 +299,7 @@ impl MemStore {
                 feed: BTreeMap::new(),
                 route_feed: BTreeMap::new(),
                 routes: HashMap::new(),
+                route_hooks: Vec::new(),
                 keys: std::collections::HashSet::default(),
                 hold_ids: HashMap::new(),
                 wait_ids: HashMap::new(),
@@ -369,13 +406,19 @@ impl MemStore {
 
     /// Set a node's route directly and bump the route change feed.
     pub fn set_node_route(&self, node: PeerRef, route: NodeRoute) {
-        let mut g = self.lock();
-        let cursor = Cursor {
-            admitted_us: g.tick(),
-            statement_id: route.row_id.0,
-        };
-        g.routes.insert(node.clone(), route);
-        g.route_feed.insert(cursor, node);
+        self.lock().install_route(node, route);
+    }
+
+    /// When a statement whose bytes begin with `prefix` is admitted, the
+    /// store then holds `route` for `node`, as the real store does when it
+    /// reads a route row. A held, refused or already-held statement installs
+    /// nothing.
+    pub fn route_on_apply(&self, prefix: &[u8], node: PeerRef, route: NodeRoute) {
+        self.lock().route_hooks.push(RouteHook {
+            prefix: prefix.to_vec(),
+            node,
+            route,
+        });
     }
 
     /// Every statement kept under `row`, in arrival order.
@@ -492,6 +535,21 @@ impl StorePort for MemStore {
 
     async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
         Ok(self.lock().routes.get(node).cloned())
+    }
+
+    async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
+        let g = self.lock();
+        let mut hit: Option<&PeerRef> = None;
+        for (node, route) in &g.routes {
+            if &route.destination_hash == destination {
+                // Two nodes on one hash is ambiguous: name neither.
+                if hit.is_some() {
+                    return Ok(None);
+                }
+                hit = Some(node);
+            }
+        }
+        Ok(hit.cloned())
     }
 
     async fn routes_changed_since(

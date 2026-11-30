@@ -4,14 +4,19 @@
 //! carries no signature of its own. A statement is a signed row held as
 //! opaque bytes; nothing in this module looks inside one.
 
+pub mod admit;
 pub mod dialer;
 pub mod driver;
 pub mod frame;
 pub mod handshake;
 pub mod keys;
 pub mod link;
+pub mod node;
+pub mod peer;
 pub mod replicate;
 pub mod request;
 #[cfg(feature = "transport-reticulum")]
 pub mod rns;
 pub mod seal;
+
+pub use node::{Mesh, MeshConfig, MeshHandle};

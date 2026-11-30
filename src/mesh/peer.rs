@@ -1,0 +1,1665 @@
+//! Link bring-up: from a raw link to a keyed, sealed, attributed one.
+//!
+//! The link layer ([`super::link`]) gives two nodes a raw link and nothing
+//! else. This module composes the parts that exist (the plain `Hello`
+//! ([`super::frame`]), the key exchange ([`super::handshake`]), the per-frame
+//! seal ([`super::seal`]) and the store's interface
+//! ([`crate::store_port`])) into the one thing the layer above needs: a link
+//! on which every frame is sealed and attributed to a known peer. It invents
+//! no cryptography and no wire format beyond the 37-byte link-open frame
+//! below.
+//!
+//! [`LinkSession`] is a state machine with no I/O and no clock. It is fed
+//! [`SessionEvent`]s and returns [`SessionAction`]s. [`run_links`] is the
+//! thin async loop that runs one session per link over a
+//! [`LinkLayer`](super::link::LinkLayer) and a [`StorePort`].
+//!
+//! # The bring-up
+//!
+//! 1. The dialled end sends its hello set as a plain `Frame::Hello` the
+//!    moment the link is up. Those rows are public and self-authenticating:
+//!    they let a stranger learn the key to encapsulate to.
+//! 2. The dialling end sends the link-open frame first (`CLNK`, below). It
+//!    asks the store which node owns the destination it dialled
+//!    ([`StorePort::node_at`]). If that node's route, with a transit key, is
+//!    held, it starts the handshake at once. Otherwise it waits for the plain
+//!    Hello, applies its statements in order, and asks again. No route then
+//!    means the link closes (`mesh_peer_no_route_after_hello`).
+//! 3. The route used MUST be the one whose destination hash equals the
+//!    destination this node dialled. That equality is what binds the route
+//!    row to the transport identity the link layer already authenticated. A
+//!    Hello that carries some other node's valid route finds no route at the
+//!    dialled destination and is not used.
+//! 4. The handshake runs on the link id both ends derive from the link-open
+//!    frame (see [`link_id`]). The dialled end looks up the claimed
+//!    initiator's route in the store.
+//! 5. Both ends build a [`LinkSeal`] and from then on every message is
+//!    sealed on [`Lane::Channel`]. The dialler's first sealed frame is the
+//!    handshake confirmation; its second is its own hello set as a sealed
+//!    `Frame::Hello`.
+//! 6. The dialled end applies that Hello, looks up the claimed peer's route
+//!    again, and if a transit key is now held on a first-contact link it
+//!    promotes: promotion parts are sealed under the OLD keys, then it
+//!    re-keys. The dialler re-keys on the promotion message and seals the new
+//!    confirmation as its first frame under the new phase.
+//!
+//! # Attribution at each end
+//!
+//! At the dialled end a link is attributed when the handshake's confirmation
+//! verifies and names the initiator (mutual mode), or when a promotion's
+//! confirmation does. A first-contact link is keyed but unattributed until
+//! then.
+//!
+//! At the dialling end the peer is known as soon as the handshake's `Keyed`
+//! step returns: only the holder of the responder's static key could have
+//! answered, and the route row binds that key to the destination that was
+//! dialled. But the dialler's state reaches `Attributed` only when the far end
+//! can accept rows: in mutual mode at `Keyed`; in first-contact mode after the
+//! promotion was processed, the link re-keyed and the new confirmation sent.
+//! Until then the dialler is `KeyedUnattributed` and [`LinkSession::seal_frame`]
+//! refuses everything but `Hello`, `Request` and `Response`
+//! (`mesh_peer_not_yet_attributed`), so no row frame is dropped at the far
+//! end. A responder that never promotes leaves the dialler waiting; it closes at
+//! `promotion_timeout_ms` (`mesh_peer_promotion_timeout`). Both ends expose the
+//! same [`LinkState`].
+//!
+//! # How the sync lookup meets the async store
+//!
+//! The handshake driver asks its initiator-static lookup from inside
+//! `accept`, as a sync closure, and only after the sealed identity has
+//! opened. The claimed initiator key id exists nowhere before that. So the
+//! dialled end calls `accept` once with a closure that records the claimed key
+//! id and returns nothing. If the closure ran, the session asks the store for
+//! that peer's route and calls `accept` again with the key it was given. The
+//! first answer is dropped unsent, and the second call draws fresh randomness.
+//! If the store holds no route the first answer is used: first contact, and
+//! promotion covers it later. A first message from an initiator with no static
+//! key never runs the closure and needs no lookup.
+//!
+//! # Rules the layer above relies on
+//!
+//! 1. No frame from a link is delivered upward until the link is keyed, and
+//!    the attribution stamped on each delivered frame is the one in force
+//!    when it arrived. Before keying only the plain Hello (dialling end, once),
+//!    the link-open frame (dialled end, once, first) and handshake parts are
+//!    accepted; anything else closes the link
+//!    (`mesh_peer_unexpected_before_keyed`). After keying, a plain message of
+//!    any kind closes the link (`mesh_peer_plain_after_keyed`).
+//! 2. A second plain Hello closes the link (`mesh_peer_second_hello`), and so
+//!    does a plain Hello at the dialled end (`mesh_peer_hello_at_dialled_end`).
+//! 3. On a keyed but unattributed link only the sealed `Hello` is handled by
+//!    the session. `Request` and `Response` are delivered upward with `peer`
+//!    `None`, because a stranger's one request is how a new device asks to be
+//!    bound. `Have`, `Want`, `Row` and `Miss` are refused: counted as
+//!    `mesh_peer_unattributed_frame` and dropped. They are dropped, not fatal,
+//!    because the dialling end is attributed at once and may send them before
+//!    the dialled end's promotion round trip has finished; they are
+//!    periodic and the peer repeats them.
+//! 4. A seal error whose `closes_link()` is true closes the link. The others
+//!    are counted and the frame is dropped.
+//! 5. Bring-up has a deadline: a link not keyed within
+//!    [`SessionConfig::handshake_timeout_ms`] of `Up` closes
+//!    (`mesh_peer_handshake_timeout`). Time comes in as a tick event. A first
+//!    contact link waiting for its promotion has no further deadline here:
+//!    the layer above owns idle links.
+//! 6. Hello statements are applied in order and the store's outcomes are
+//!    counted, never interpreted.
+//!
+//! # The link-open frame
+//!
+//! `CLNK`, version `0x01`, a 16-byte nonce, the dialler's 16-byte destination
+//! hash: exactly 37 bytes. It is private to this module (it is a raw link
+//! frame, never sealed, so it is not a [`Frame`]). The responder learns the
+//! dialler's destination from it, since `Up` at the responder may carry none.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use ciris_crypto::transit::FRAMING_MAGIC;
+use rand::rngs::StdRng;
+use rand::{RngCore, SeedableRng};
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, watch};
+
+use super::frame::{
+    is_mesh_frame, EncodeError, Frame, HelloStatement, RowId as FrameRowId, HELLO_MAGIC,
+};
+use super::handshake::{
+    Attribution, InitiatorHandshake, InitiatorStep, LinkId, Mode, PromotionStep,
+    ResponderHandshake, ResponderStep, Role, SessionKeys, StaticDecap, STATIC_PUBLIC_LEN,
+};
+use super::link::{LinkEvent, LinkHandle, LinkLayer};
+use super::seal::{Lane, LinkSeal, SealError};
+use crate::store_port::{PeerRef, PortError, PutOutcome, RowId, StorePort};
+
+/// Magic of the link-open frame.
+pub const LINK_OPEN_MAGIC: [u8; 4] = *b"CLNK";
+/// Version byte of the link-open frame.
+pub const LINK_OPEN_VERSION: u8 = 0x01;
+/// Exact length of the link-open frame: magic, version, nonce, destination.
+pub const LINK_OPEN_LEN: usize = 4 + 1 + 16 + 16;
+/// The default bring-up deadline, in milliseconds.
+pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
+/// The default promotion deadline, in milliseconds.
+pub const DEFAULT_PROMOTION_TIMEOUT_MS: u64 = 15_000;
+/// The peer a statement is applied `from` before the link is attributed.
+pub const UNATTRIBUTED_PEER: &str = "link:unattributed";
+
+const LINK_ID_LABEL: &[u8] = b"ciris-edge/mesh-link/v1";
+const INBOUND_CAPACITY: usize = 256;
+const OUTBOUND_CAPACITY: usize = 256;
+const TASK_BACKLOG: usize = 1024;
+const TICK_MS: u64 = 100;
+
+/// Every refusal of this module that a caller can see.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PeerError {
+    /// The link is not keyed yet, or is closed.
+    #[error("mesh peer: link is not keyed")]
+    NotKeyed,
+    /// The dialling end is keyed but the far end cannot accept this frame
+    /// until the promotion has finished.
+    #[error("mesh peer: link is not yet attributed at the far end")]
+    NotYetAttributed,
+    /// A frame kind that an unattributed link may not send or receive.
+    #[error("mesh peer: frame refused on an unattributed link")]
+    UnattributedFrame,
+    /// The link-open frame is not exactly the fixed shape.
+    #[error("mesh peer: link-open frame malformed")]
+    LinkOpenMalformed,
+    /// The frame could not be encoded.
+    #[error("mesh peer: frame encode refused: {0}")]
+    Encode(EncodeError),
+    /// The seal refused.
+    #[error("mesh peer: seal refused: {0}")]
+    Seal(SealError),
+}
+
+impl PeerError {
+    /// The stable telemetry token.
+    #[must_use]
+    pub fn token(&self) -> &'static str {
+        match self {
+            Self::NotKeyed => "mesh_peer_not_keyed",
+            Self::NotYetAttributed => "mesh_peer_not_yet_attributed",
+            Self::UnattributedFrame => "mesh_peer_unattributed_frame",
+            Self::LinkOpenMalformed => "mesh_peer_link_open_malformed",
+            Self::Encode(e) => e.token(),
+            Self::Seal(e) => e.token(),
+        }
+    }
+}
+
+/// The link id both ends derive: the first 16 bytes of SHA-256 over
+/// `"ciris-edge/mesh-link/v1"`, the dialler's destination (`from`), the
+/// dialled destination (`to`) and the dialler's nonce.
+///
+/// The link layer's own handle differs at each end, so it cannot be used.
+#[must_use]
+pub fn link_id(from: &[u8; 16], to: &[u8; 16], nonce: &[u8; 16]) -> LinkId {
+    let mut h = Sha256::new();
+    h.update(LINK_ID_LABEL);
+    h.update(from);
+    h.update(to);
+    h.update(nonce);
+    let d = h.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&d[..16]);
+    LinkId(id)
+}
+
+/// Encode the link-open frame.
+#[must_use]
+pub fn encode_link_open(nonce: &[u8; 16], dialler: &[u8; 16]) -> [u8; LINK_OPEN_LEN] {
+    let mut out = [0u8; LINK_OPEN_LEN];
+    out[..4].copy_from_slice(&LINK_OPEN_MAGIC);
+    out[4] = LINK_OPEN_VERSION;
+    out[5..21].copy_from_slice(nonce);
+    out[21..].copy_from_slice(dialler);
+    out
+}
+
+/// Decode the link-open frame into `(nonce, dialler destination)`. The frame
+/// must be exactly [`LINK_OPEN_LEN`] bytes with the right magic and version.
+///
+/// # Errors
+/// [`PeerError::LinkOpenMalformed`].
+pub fn decode_link_open(bytes: &[u8]) -> Result<([u8; 16], [u8; 16]), PeerError> {
+    if bytes.len() != LINK_OPEN_LEN
+        || bytes[..4] != LINK_OPEN_MAGIC
+        || bytes[4] != LINK_OPEN_VERSION
+    {
+        return Err(PeerError::LinkOpenMalformed);
+    }
+    let mut nonce = [0u8; 16];
+    let mut dest = [0u8; 16];
+    nonce.copy_from_slice(&bytes[5..21]);
+    dest.copy_from_slice(&bytes[21..]);
+    Ok((nonce, dest))
+}
+
+/// What this node is, as the bring-up needs it.
+#[derive(Clone)]
+pub struct NodeIdentity {
+    /// This node's identity reference. It is also its key id in the handshake.
+    pub me: PeerRef,
+    /// This node's destination hash on the link layer.
+    pub destination: [u8; 16],
+    /// This node's static link key.
+    pub static_key: Arc<dyn StaticDecap>,
+    /// The ordered rows that let a stranger admit this node's route row: key
+    /// record(s), roster rows, then every statement of its route row. The
+    /// caller reads them from the store; the session never builds a row.
+    pub hello: Vec<(RowId, Arc<[u8]>)>,
+}
+
+impl std::fmt::Debug for NodeIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeIdentity")
+            .field("me", &self.me)
+            .field("hello_rows", &self.hello.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Settings of a [`LinkSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// How long a link may take to become keyed, from `Up`.
+    pub handshake_timeout_ms: u64,
+    /// How long a first-contact dialler may stay keyed but unattributed,
+    /// from the moment it was keyed, waiting for the promotion.
+    pub promotion_timeout_ms: u64,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
+            promotion_timeout_ms: DEFAULT_PROMOTION_TIMEOUT_MS,
+        }
+    }
+}
+
+/// Where a link is in its bring-up. Both ends expose the same states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkState {
+    /// No `Up` yet.
+    Raw,
+    /// The dialling end is waiting for the plain Hello.
+    AwaitingHello,
+    /// The handshake is running.
+    Handshaking,
+    /// Keyed and sealed, but the peer is not known (first contact).
+    KeyedUnattributed,
+    /// Keyed, sealed and attributed to this peer.
+    Attributed {
+        /// The peer.
+        peer: PeerRef,
+    },
+    /// Closed. The token says why.
+    Closed {
+        /// The stable telemetry token.
+        token: &'static str,
+    },
+}
+
+/// A route the store holds, as the session needs it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedRoute {
+    /// The node.
+    pub peer: PeerRef,
+    /// The destination hash the route row carries.
+    pub destination_hash: [u8; 16],
+    /// The node's transit key.
+    pub transit: Box<[u8; STATIC_PUBLIC_LEN]>,
+}
+
+impl std::fmt::Debug for ResolvedRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedRoute")
+            .field("peer", &self.peer)
+            .field("destination_hash", &self.destination_hash)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A question the session asks the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreQuery {
+    /// The node whose live route carries this destination, and its route.
+    /// Answered by [`StoreAnswer::Resolved`].
+    Resolve {
+        /// The destination hash.
+        destination: [u8; 16],
+    },
+    /// This node's route. Answered by [`StoreAnswer::Resolved`].
+    Route {
+        /// The node.
+        node: PeerRef,
+    },
+    /// Apply these statements in order. Answered by [`StoreAnswer::Applied`].
+    Apply {
+        /// Who the statements came from.
+        from: PeerRef,
+        /// `(row id, statement)` in the order received.
+        rows: Vec<(RowId, Arc<[u8]>)>,
+    },
+}
+
+/// The store's answer to a [`StoreQuery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreAnswer {
+    /// A route, or none held.
+    Resolved(Option<ResolvedRoute>),
+    /// One counter token per statement applied, in order.
+    Applied {
+        /// The tokens.
+        tokens: Vec<&'static str>,
+    },
+}
+
+/// One thing a session is told.
+#[derive(Debug)]
+pub enum SessionEvent<'a> {
+    /// The raw link is up.
+    Up {
+        /// True at the dialling end.
+        initiator: bool,
+        /// The peer's destination hash, if the link layer knows it. The
+        /// dialling end needs it.
+        peer_destination: Option<[u8; 16]>,
+        /// The link's handshake part size.
+        part_size: usize,
+        /// The caller's monotonic time, in milliseconds.
+        now_ms: u64,
+    },
+    /// One whole message from the raw link.
+    Message(&'a [u8]),
+    /// The store's answer to the last [`SessionAction::AskStore`]. The caller
+    /// feeds it before any other event.
+    Store(StoreAnswer),
+    /// Time has passed.
+    Tick {
+        /// The caller's monotonic time, in milliseconds.
+        now_ms: u64,
+    },
+    /// The link layer says the link is gone.
+    Closed,
+}
+
+/// One thing a session asks its caller to do.
+#[derive(Debug)]
+pub enum SessionAction {
+    /// Send these bytes as one raw message.
+    SendRaw(Vec<u8>),
+    /// Close the link.
+    Close {
+        /// The stable telemetry token.
+        token: &'static str,
+    },
+    /// Ask the store, and feed [`SessionEvent::Store`] back.
+    AskStore(StoreQuery),
+    /// The link is keyed. `Some` when it is attributed. It repeats once, with
+    /// `Some`, when a first-contact link is promoted.
+    Ready {
+        /// The attributed peer, if any.
+        peer: Option<PeerRef>,
+    },
+    /// A decoded frame for the layer above.
+    Deliver {
+        /// The attribution in force when the frame arrived.
+        peer: Option<PeerRef>,
+        /// The frame.
+        frame: Frame,
+    },
+    /// Count this token. Nothing else happens.
+    Count {
+        /// The stable telemetry token.
+        token: &'static str,
+    },
+}
+
+enum Pending {
+    Dial,
+    PlainHelloApplied,
+    PlainHelloResolved,
+    Lookup(Box<Answered>),
+    SealedHelloApplied,
+    SealedHelloRoute,
+}
+
+struct Answered {
+    parts: Vec<Vec<u8>>,
+    keys: SessionKeys,
+    mode: Mode,
+    state: Box<ResponderHandshake>,
+}
+
+/// The bring-up of one raw link. No I/O, no clock, no store access.
+// The bools are independent progress marks of one state machine.
+#[allow(clippy::struct_excessive_bools)]
+pub struct LinkSession {
+    node: Arc<NodeIdentity>,
+    cfg: SessionConfig,
+    rng: StdRng,
+    state: LinkState,
+    initiator: bool,
+    peer_dest: Option<[u8; 16]>,
+    part_size: usize,
+    up_ms: u64,
+    now_ms: u64,
+    keyed_ms: u64,
+    pending: Option<Pending>,
+    link_id: Option<LinkId>,
+    link_open_seen: bool,
+    plain_hello_seen: bool,
+    sealed_hello_seen: bool,
+    ihs: Option<InitiatorHandshake>,
+    rhs: Option<Box<ResponderHandshake>>,
+    parts: Vec<Vec<u8>>,
+    claimed: Option<PeerRef>,
+    mode: Option<Mode>,
+    confirmed: bool,
+    promotion_sent: bool,
+    rekeyed: bool,
+    seal: Option<LinkSeal>,
+    peer: Option<PeerRef>,
+}
+
+impl std::fmt::Debug for LinkSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkSession")
+            .field("state", &self.state)
+            .field("initiator", &self.initiator)
+            .finish_non_exhaustive()
+    }
+}
+
+fn is_plain(bytes: &[u8]) -> bool {
+    bytes.starts_with(&FRAMING_MAGIC[..])
+        || bytes.starts_with(&LINK_OPEN_MAGIC)
+        || is_mesh_frame(bytes)
+}
+
+impl LinkSession {
+    /// A session for one raw link. `rng` draws the link-open nonce and every
+    /// handshake secret; seed it from the OS.
+    #[must_use]
+    pub fn new(node: Arc<NodeIdentity>, cfg: SessionConfig, rng: StdRng) -> Self {
+        Self {
+            node,
+            cfg,
+            rng,
+            state: LinkState::Raw,
+            initiator: false,
+            peer_dest: None,
+            part_size: 0,
+            up_ms: 0,
+            now_ms: 0,
+            keyed_ms: 0,
+            pending: None,
+            link_id: None,
+            link_open_seen: false,
+            plain_hello_seen: false,
+            sealed_hello_seen: false,
+            ihs: None,
+            rhs: None,
+            parts: Vec::new(),
+            claimed: None,
+            mode: None,
+            confirmed: false,
+            promotion_sent: false,
+            rekeyed: false,
+            seal: None,
+            peer: None,
+        }
+    }
+
+    /// Where the link is.
+    #[must_use]
+    pub fn state(&self) -> &LinkState {
+        &self.state
+    }
+
+    /// The peer's destination hash, once known.
+    #[must_use]
+    pub fn peer_destination(&self) -> Option<[u8; 16]> {
+        self.peer_dest
+    }
+
+    /// True at the dialling end.
+    #[must_use]
+    pub fn is_initiator(&self) -> bool {
+        self.initiator
+    }
+
+    /// The attributed peer, once there is one.
+    #[must_use]
+    pub fn peer(&self) -> Option<&PeerRef> {
+        self.peer.as_ref()
+    }
+
+    /// Seal one frame for the layer above to send on this link.
+    ///
+    /// On an unattributed link only `Hello`, `Request` and `Response` may be
+    /// sent.
+    ///
+    /// # Errors
+    /// [`PeerError::NotKeyed`], [`PeerError::UnattributedFrame`],
+    /// [`PeerError::Encode`], [`PeerError::Seal`].
+    pub fn seal_frame(&mut self, f: &Frame) -> Result<Vec<u8>, PeerError> {
+        if matches!(self.state, LinkState::Closed { .. }) {
+            return Err(PeerError::NotKeyed);
+        }
+        if self.seal.is_none() {
+            return Err(PeerError::NotKeyed);
+        }
+        if self.peer.is_none() && !allowed_unattributed(f) {
+            return Err(if self.initiator {
+                PeerError::NotYetAttributed
+            } else {
+                PeerError::UnattributedFrame
+            });
+        }
+        let bytes = f.encode().map_err(PeerError::Encode)?;
+        self.seal_bytes(&bytes)
+    }
+
+    fn seal_bytes(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PeerError> {
+        let seal = self.seal.as_mut().ok_or(PeerError::NotKeyed)?;
+        seal.seal(Lane::Channel, plaintext).map_err(PeerError::Seal)
+    }
+
+    /// Feed one event and get what to do about it. A closed session returns
+    /// nothing.
+    pub fn on(&mut self, ev: SessionEvent<'_>) -> Vec<SessionAction> {
+        if matches!(self.state, LinkState::Closed { .. }) {
+            return Vec::new();
+        }
+        match ev {
+            SessionEvent::Up {
+                initiator,
+                peer_destination,
+                part_size,
+                now_ms,
+            } => self.on_up(initiator, peer_destination, part_size, now_ms),
+            SessionEvent::Message(bytes) => self.on_message(bytes),
+            SessionEvent::Store(answer) => self.on_store(answer),
+            SessionEvent::Tick { now_ms } => self.on_tick(now_ms),
+            SessionEvent::Closed => {
+                self.drop_secrets();
+                self.state = LinkState::Closed {
+                    token: "mesh_peer_link_closed",
+                };
+                Vec::new()
+            }
+        }
+    }
+
+    fn drop_secrets(&mut self) {
+        self.seal = None;
+        self.ihs = None;
+        self.rhs = None;
+        self.pending = None;
+    }
+
+    fn fail(&mut self, token: &'static str) -> Vec<SessionAction> {
+        self.drop_secrets();
+        self.state = LinkState::Closed { token };
+        vec![SessionAction::Close { token }]
+    }
+
+    fn count(token: &'static str) -> SessionAction {
+        SessionAction::Count { token }
+    }
+
+    fn hello_bytes(&self) -> Result<Vec<u8>, EncodeError> {
+        Frame::Hello {
+            statements: self
+                .node
+                .hello
+                .iter()
+                .map(|(row, bytes)| HelloStatement {
+                    row_id: FrameRowId(row.0),
+                    statement: bytes.clone(),
+                })
+                .collect(),
+        }
+        .encode()
+    }
+
+    fn on_up(
+        &mut self,
+        initiator: bool,
+        peer_destination: Option<[u8; 16]>,
+        part_size: usize,
+        now_ms: u64,
+    ) -> Vec<SessionAction> {
+        if !matches!(self.state, LinkState::Raw) {
+            return self.fail("mesh_peer_out_of_order");
+        }
+        self.initiator = initiator;
+        self.peer_dest = peer_destination;
+        self.part_size = part_size;
+        self.up_ms = now_ms;
+        self.now_ms = now_ms;
+        let mut out = Vec::new();
+        if !initiator {
+            self.state = LinkState::Handshaking;
+            match self.hello_bytes() {
+                Ok(b) => out.push(SessionAction::SendRaw(b)),
+                Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+            }
+            return out;
+        }
+        let Some(dialled) = peer_destination else {
+            return self.fail("mesh_peer_no_destination");
+        };
+        let mut nonce = [0u8; 16];
+        self.rng.fill_bytes(&mut nonce);
+        self.link_id = Some(link_id(&self.node.destination, &dialled, &nonce));
+        out.push(SessionAction::SendRaw(
+            encode_link_open(&nonce, &self.node.destination).to_vec(),
+        ));
+        self.state = LinkState::AwaitingHello;
+        self.pending = Some(Pending::Dial);
+        out.push(SessionAction::AskStore(StoreQuery::Resolve {
+            destination: dialled,
+        }));
+        out
+    }
+
+    fn on_tick(&mut self, now_ms: u64) -> Vec<SessionAction> {
+        self.now_ms = now_ms;
+        if self.initiator
+            && matches!(self.state, LinkState::KeyedUnattributed)
+            && now_ms.saturating_sub(self.keyed_ms) >= self.cfg.promotion_timeout_ms
+        {
+            return self.fail("mesh_peer_promotion_timeout");
+        }
+        let unkeyed = matches!(
+            self.state,
+            LinkState::AwaitingHello | LinkState::Handshaking
+        );
+        if unkeyed && now_ms.saturating_sub(self.up_ms) >= self.cfg.handshake_timeout_ms {
+            return self.fail("mesh_peer_handshake_timeout");
+        }
+        Vec::new()
+    }
+
+    fn on_message(&mut self, bytes: &[u8]) -> Vec<SessionAction> {
+        if matches!(self.state, LinkState::Raw) {
+            return self.fail("mesh_peer_unexpected_before_keyed");
+        }
+        if self.seal.is_some() {
+            if is_plain(bytes) {
+                return self.fail("mesh_peer_plain_after_keyed");
+            }
+            return self.on_sealed(bytes);
+        }
+        if bytes.starts_with(&FRAMING_MAGIC[..]) {
+            self.on_part(bytes)
+        } else if bytes.starts_with(&HELLO_MAGIC) {
+            self.on_plain_hello(bytes)
+        } else if bytes.starts_with(&LINK_OPEN_MAGIC) {
+            self.on_link_open(bytes)
+        } else {
+            self.fail("mesh_peer_unexpected_before_keyed")
+        }
+    }
+
+    // ------------------------------------------------------------ plain
+
+    fn on_link_open(&mut self, bytes: &[u8]) -> Vec<SessionAction> {
+        if self.initiator || self.link_open_seen || !self.parts.is_empty() {
+            return self.fail("mesh_peer_unexpected_before_keyed");
+        }
+        let Ok((nonce, dialler)) = decode_link_open(bytes) else {
+            return self.fail("mesh_peer_link_open_malformed");
+        };
+        if self.peer_dest.is_some_and(|d| d != dialler) {
+            return self.fail("mesh_peer_link_open_mismatch");
+        }
+        self.peer_dest = Some(dialler);
+        self.link_open_seen = true;
+        self.link_id = Some(link_id(&dialler, &self.node.destination, &nonce));
+        Vec::new()
+    }
+
+    fn on_plain_hello(&mut self, bytes: &[u8]) -> Vec<SessionAction> {
+        if !self.initiator {
+            return self.fail("mesh_peer_hello_at_dialled_end");
+        }
+        if self.plain_hello_seen {
+            return self.fail("mesh_peer_second_hello");
+        }
+        self.plain_hello_seen = true;
+        let rows = match Frame::decode(bytes) {
+            Ok(Frame::Hello { statements }) => hello_rows(statements),
+            Ok(_) => return self.fail("mesh_peer_unexpected_before_keyed"),
+            Err(e) => return self.fail(e.token()),
+        };
+        self.pending = Some(Pending::PlainHelloApplied);
+        vec![SessionAction::AskStore(StoreQuery::Apply {
+            from: PeerRef::new(UNATTRIBUTED_PEER),
+            rows,
+        })]
+    }
+
+    fn on_part(&mut self, bytes: &[u8]) -> Vec<SessionAction> {
+        if self.initiator {
+            self.on_answer_part(bytes)
+        } else if !self.link_open_seen {
+            self.fail("mesh_peer_unexpected_before_keyed")
+        } else {
+            self.parts.push(bytes.to_vec());
+            self.accept_pass(None)
+        }
+    }
+
+    // --------------------------------------------------------- dialler
+
+    fn start_handshake(&mut self, route: &ResolvedRoute) -> Vec<SessionAction> {
+        let Some(link_id) = self.link_id else {
+            return self.fail("mesh_peer_out_of_order");
+        };
+        let own = self.node.me.to_string();
+        let theirs = route.peer.to_string();
+        let started = InitiatorHandshake::start(
+            link_id,
+            &own,
+            &theirs,
+            &route.transit,
+            Some(self.node.static_key.clone()),
+            self.part_size,
+            &mut self.rng,
+        );
+        match started {
+            Ok((ihs, parts)) => {
+                self.ihs = Some(ihs);
+                self.claimed = Some(route.peer.clone());
+                self.state = LinkState::Handshaking;
+                parts.into_iter().map(SessionAction::SendRaw).collect()
+            }
+            Err(e) => self.fail(e.token()),
+        }
+    }
+
+    fn on_answer_part(&mut self, bytes: &[u8]) -> Vec<SessionAction> {
+        let Some(ihs) = self.ihs.as_mut() else {
+            return self.fail("mesh_peer_unexpected_before_keyed");
+        };
+        let step = match ihs.on_parts(bytes) {
+            Ok(s) => s,
+            Err(e) => return self.fail(e.token()),
+        };
+        let InitiatorStep::Keyed {
+            keys,
+            mode,
+            confirm_frame_plaintext,
+        } = step
+        else {
+            return Vec::new();
+        };
+        let (Some(link_id), Some(peer)) = (self.link_id, self.claimed.clone()) else {
+            return self.fail("mesh_peer_out_of_order");
+        };
+        self.seal = Some(LinkSeal::new(&keys, Role::Initiator, link_id));
+        self.mode = Some(mode);
+        self.keyed_ms = self.now_ms;
+        // Mutual: the far end attributed us at the confirmation. First
+        // contact: only after the promotion, so rows are never sent early.
+        let mut out = if mode == Mode::Mutual {
+            self.peer = Some(peer.clone());
+            self.state = LinkState::Attributed { peer: peer.clone() };
+            vec![SessionAction::Ready { peer: Some(peer) }]
+        } else {
+            self.state = LinkState::KeyedUnattributed;
+            vec![SessionAction::Ready { peer: None }]
+        };
+        // The confirmation is the first sealed frame, then the hello set.
+        match self.seal_bytes(&confirm_frame_plaintext) {
+            Ok(b) => out.push(SessionAction::SendRaw(b)),
+            Err(e) => return self.fail(e.token()),
+        }
+        match self.hello_bytes() {
+            Ok(h) => match self.seal_bytes(&h) {
+                Ok(b) => out.push(SessionAction::SendRaw(b)),
+                Err(e) => return self.fail(e.token()),
+            },
+            Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+        }
+        out
+    }
+
+    fn on_promotion_part(&mut self, part: &[u8]) -> Vec<SessionAction> {
+        if self.rekeyed || self.mode != Some(Mode::FirstContact) {
+            return self.fail("mesh_peer_unexpected_promotion");
+        }
+        let Some(ihs) = self.ihs.as_mut() else {
+            return self.fail("mesh_peer_unexpected_promotion");
+        };
+        let step = match ihs.on_promotion(part) {
+            Ok(s) => s,
+            Err(e) => return self.fail(e.token()),
+        };
+        let PromotionStep::Rekeyed {
+            keys,
+            phase,
+            confirm_frame_plaintext,
+        } = step
+        else {
+            return Vec::new();
+        };
+        let Some(seal) = self.seal.as_mut() else {
+            return self.fail("mesh_peer_out_of_order");
+        };
+        if let Err(e) = seal.rekey(&keys, phase) {
+            return self.fail(e.token());
+        }
+        // Everything the responder sent under phase 0 came before the
+        // promotion message, and the link is ordered.
+        seal.retire_previous();
+        self.rekeyed = true;
+        self.mode = Some(Mode::Mutual);
+        match self.seal_bytes(&confirm_frame_plaintext) {
+            Ok(b) => {
+                let mut out = vec![Self::count("mesh_peer_promoted"), SessionAction::SendRaw(b)];
+                if let Some(peer) = self.claimed.clone() {
+                    self.peer = Some(peer.clone());
+                    self.state = LinkState::Attributed { peer: peer.clone() };
+                    out.push(SessionAction::Ready { peer: Some(peer) });
+                }
+                out
+            }
+            Err(e) => self.fail(e.token()),
+        }
+    }
+
+    // ------------------------------------------------------- responder
+
+    /// Run `accept` over the parts so far. With `held` `None` the lookup
+    /// closure records the claimed key id and answers nothing.
+    fn accept_pass(&mut self, held: Option<&[u8; STATIC_PUBLIC_LEN]>) -> Vec<SessionAction> {
+        let Some(link_id) = self.link_id else {
+            return self.fail("mesh_peer_out_of_order");
+        };
+        let me = self.node.me.to_string();
+        let mut recorded: Option<String> = None;
+        let step = ResponderHandshake::accept(
+            link_id,
+            &me,
+            &self.node.static_key,
+            |kid, _commitment| {
+                recorded = Some(kid.to_owned());
+                held.copied()
+            },
+            &self.parts[..],
+            self.part_size,
+            &mut self.rng,
+        );
+        let (parts, keys, mode, state) = match step {
+            Ok(ResponderStep::NeedMore) => return Vec::new(),
+            Ok(ResponderStep::Answer {
+                parts_to_send,
+                keys,
+                mode,
+                state,
+            }) => (parts_to_send, keys, mode, state),
+            Err(e) => return self.fail(e.token()),
+        };
+        let answered = Answered {
+            parts,
+            keys,
+            mode,
+            state,
+        };
+        match recorded {
+            // The first pass found a committed static: ask the store whether
+            // it holds that peer's route, then accept again with the key.
+            Some(kid) if held.is_none() => {
+                self.pending = Some(Pending::Lookup(Box::new(answered)));
+                vec![SessionAction::AskStore(StoreQuery::Route {
+                    node: PeerRef::new(&kid),
+                })]
+            }
+            _ => self.finish_answer(answered),
+        }
+    }
+
+    fn finish_answer(&mut self, a: Answered) -> Vec<SessionAction> {
+        let Some(link_id) = self.link_id else {
+            return self.fail("mesh_peer_out_of_order");
+        };
+        self.seal = Some(LinkSeal::new(&a.keys, Role::Responder, link_id));
+        self.claimed = Some(PeerRef::new(a.state.claimed_initiator_key_id()));
+        self.mode = Some(a.mode);
+        self.rhs = Some(a.state);
+        a.parts.into_iter().map(SessionAction::SendRaw).collect()
+    }
+
+    fn on_confirmation(&mut self, plaintext: &[u8]) -> Vec<SessionAction> {
+        let Some(rhs) = self.rhs.as_mut() else {
+            return self.fail("mesh_peer_out_of_order");
+        };
+        self.confirmed = true;
+        match rhs.confirm(plaintext) {
+            Err(e) => self.fail(e.token()),
+            Ok(Attribution::Initiator(kid)) => self.attribute(&kid),
+            Ok(Attribution::PossessionOnly) => {
+                self.state = LinkState::KeyedUnattributed;
+                vec![SessionAction::Ready { peer: None }]
+            }
+        }
+    }
+
+    fn attribute(&mut self, kid: &str) -> Vec<SessionAction> {
+        let peer = PeerRef::new(kid);
+        self.peer = Some(peer.clone());
+        self.state = LinkState::Attributed { peer: peer.clone() };
+        vec![SessionAction::Ready { peer: Some(peer) }]
+    }
+
+    fn promote(&mut self, route: &ResolvedRoute) -> Vec<SessionAction> {
+        let (Some(rhs), Some(seal)) = (self.rhs.as_mut(), self.seal.as_mut()) else {
+            return self.fail("mesh_peer_out_of_order");
+        };
+        // A refusal here leaves the link at first contact.
+        let parts = match rhs.promote(&route.transit, &mut self.rng) {
+            Ok(p) => p,
+            Err(e) => return vec![Self::count(e.token())],
+        };
+        let mut out = Vec::new();
+        // The promotion message goes under the OLD keys; then re-key.
+        for p in &parts {
+            match seal.seal(Lane::Channel, p) {
+                Ok(b) => out.push(SessionAction::SendRaw(b)),
+                Err(e) => return self.fail(e.token()),
+            }
+        }
+        if let Err(e) = seal.rekey(rhs.keys(), rhs.key_phase()) {
+            return self.fail(e.token());
+        }
+        self.promotion_sent = true;
+        out
+    }
+
+    fn on_promotion_confirmation(&mut self, plaintext: &[u8]) -> Vec<SessionAction> {
+        let Some(rhs) = self.rhs.as_mut() else {
+            return self.fail("mesh_peer_out_of_order");
+        };
+        match rhs.confirm_promotion(plaintext) {
+            Err(e) => self.fail(e.token()),
+            Ok(Attribution::PossessionOnly) => self.fail("mesh_peer_unexpected_promotion"),
+            Ok(Attribution::Initiator(kid)) => {
+                // The dialler seals in order, so every phase-0 frame arrived
+                // before this one.
+                if let Some(seal) = self.seal.as_mut() {
+                    seal.retire_previous();
+                }
+                self.rekeyed = true;
+                let mut out = vec![Self::count("mesh_peer_promoted")];
+                out.extend(self.attribute(&kid));
+                out
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- sealed
+
+    fn on_sealed(&mut self, bytes: &[u8]) -> Vec<SessionAction> {
+        let phase = bytes.get(1).copied();
+        let opened = match self.seal.as_mut() {
+            Some(seal) => seal.open(Lane::Channel, bytes),
+            None => return self.fail("mesh_peer_out_of_order"),
+        };
+        let plaintext = match opened {
+            Ok(p) => p,
+            Err(e) if e.closes_link() => return self.fail(e.token()),
+            Err(e) => return vec![Self::count(e.token())],
+        };
+        if !self.initiator {
+            if !self.confirmed {
+                return self.on_confirmation(&plaintext);
+            }
+            if self.promotion_sent && !self.rekeyed && phase == Some(1) {
+                return self.on_promotion_confirmation(&plaintext);
+            }
+        }
+        if plaintext.starts_with(&FRAMING_MAGIC[..]) {
+            return if self.initiator {
+                self.on_promotion_part(&plaintext)
+            } else {
+                self.fail("mesh_peer_unexpected_promotion")
+            };
+        }
+        self.on_frame(&plaintext)
+    }
+
+    fn on_frame(&mut self, plaintext: &[u8]) -> Vec<SessionAction> {
+        let frame = match Frame::decode(plaintext) {
+            Ok(f) => f,
+            Err(e) => return self.fail(e.token()),
+        };
+        match frame {
+            Frame::Hello { statements } => {
+                if self.initiator {
+                    return self.fail("mesh_peer_unexpected_hello");
+                }
+                if self.sealed_hello_seen {
+                    return self.fail("mesh_peer_second_hello");
+                }
+                self.sealed_hello_seen = true;
+                let from = self
+                    .peer
+                    .clone()
+                    .unwrap_or_else(|| PeerRef::new(UNATTRIBUTED_PEER));
+                self.pending = Some(Pending::SealedHelloApplied);
+                vec![SessionAction::AskStore(StoreQuery::Apply {
+                    from,
+                    rows: hello_rows(statements),
+                })]
+            }
+            f @ (Frame::Request { .. } | Frame::Response { .. }) => {
+                vec![SessionAction::Deliver {
+                    peer: self.peer.clone(),
+                    frame: f,
+                }]
+            }
+            f => {
+                if self.peer.is_some() {
+                    vec![SessionAction::Deliver {
+                        peer: self.peer.clone(),
+                        frame: f,
+                    }]
+                } else {
+                    vec![Self::count("mesh_peer_unattributed_frame")]
+                }
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- store
+
+    fn on_store(&mut self, answer: StoreAnswer) -> Vec<SessionAction> {
+        let Some(pending) = self.pending.take() else {
+            return self.fail("mesh_peer_out_of_order");
+        };
+        match (pending, answer) {
+            (Pending::Dial, StoreAnswer::Resolved(route)) => match route {
+                None => Vec::new(),
+                Some(r) => self.use_route(&r),
+            },
+            (Pending::PlainHelloApplied, StoreAnswer::Applied { tokens }) => {
+                let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::count).collect();
+                if self.ihs.is_some() {
+                    return out;
+                }
+                let Some(destination) = self.peer_dest else {
+                    return self.fail("mesh_peer_no_destination");
+                };
+                self.pending = Some(Pending::PlainHelloResolved);
+                out.push(SessionAction::AskStore(StoreQuery::Resolve { destination }));
+                out
+            }
+            (Pending::PlainHelloResolved, StoreAnswer::Resolved(route)) => match route {
+                None => self.fail("mesh_peer_no_route_after_hello"),
+                Some(r) => self.use_route(&r),
+            },
+            (Pending::Lookup(answered), StoreAnswer::Resolved(route)) => {
+                match route {
+                    // Accept again with the key; the first answer is dropped.
+                    Some(r) => self.accept_pass(Some(&r.transit)),
+                    None => self.finish_answer(*answered),
+                }
+            }
+            (Pending::SealedHelloApplied, StoreAnswer::Applied { tokens }) => {
+                let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::count).collect();
+                let can_promote = self.confirmed
+                    && !self.promotion_sent
+                    && self.peer.is_none()
+                    && self.mode == Some(Mode::FirstContact);
+                if let (true, Some(node)) = (can_promote, self.claimed.clone()) {
+                    self.pending = Some(Pending::SealedHelloRoute);
+                    out.push(SessionAction::AskStore(StoreQuery::Route { node }));
+                }
+                out
+            }
+            (Pending::SealedHelloRoute, StoreAnswer::Resolved(route)) => match route {
+                Some(r) if self.peer.is_none() => self.promote(&r),
+                _ => Vec::new(),
+            },
+            _ => self.fail("mesh_peer_out_of_order"),
+        }
+    }
+
+    /// Start the handshake with a route, if it is the route of the
+    /// destination this node dialled.
+    fn use_route(&mut self, route: &ResolvedRoute) -> Vec<SessionAction> {
+        if self.ihs.is_some() {
+            return Vec::new();
+        }
+        if self.peer_dest != Some(route.destination_hash) {
+            return self.fail("mesh_peer_route_destination_mismatch");
+        }
+        self.start_handshake(route)
+    }
+}
+
+fn hello_rows(statements: Vec<HelloStatement>) -> Vec<(RowId, Arc<[u8]>)> {
+    statements
+        .into_iter()
+        .map(|h| (RowId(h.row_id.0), h.statement))
+        .collect()
+}
+
+fn allowed_unattributed(f: &Frame) -> bool {
+    matches!(
+        f,
+        Frame::Hello { .. } | Frame::Request { .. } | Frame::Response { .. }
+    )
+}
+
+// ------------------------------------------------------------------ driver
+
+/// Counters by stable token, shared with whoever watches the links.
+#[derive(Debug, Default)]
+pub struct PeerStats {
+    counts: Mutex<BTreeMap<&'static str, u64>>,
+}
+
+impl PeerStats {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<&'static str, u64>> {
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count one event.
+    pub fn bump(&self, token: &'static str) {
+        let mut g = self.lock();
+        let c = g.entry(token).or_insert(0);
+        *c = c.saturating_add(1);
+    }
+
+    /// How many times this token was counted.
+    #[must_use]
+    pub fn get(&self, token: &str) -> u64 {
+        self.lock().get(token).copied().unwrap_or(0)
+    }
+
+    /// Every token counted so far, with its count.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(&'static str, u64)> {
+        self.lock().iter().map(|(k, v)| (*k, *v)).collect()
+    }
+}
+
+/// A frame delivered upward, with the attribution in force when it arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inbound {
+    /// The attributed peer; `None` on a first-contact link not yet promoted.
+    pub peer: Option<PeerRef>,
+    /// The frame.
+    pub frame: Frame,
+}
+
+/// A keyed link handed to the layer above.
+#[derive(Debug)]
+pub struct LinkUp {
+    /// The link layer's handle.
+    pub link: LinkHandle,
+    /// The attribution when the link was keyed.
+    pub peer: Option<PeerRef>,
+    /// The peer's destination hash, if the link layer or the link-open frame
+    /// gave it.
+    pub destination: Option<[u8; 16]>,
+    /// True when this node dialled the link.
+    pub initiator: bool,
+    /// Frames that arrived, in order. Closed when the link is.
+    pub frames_in: mpsc::Receiver<Inbound>,
+    /// Frames to seal and send. Dropping it does not close the link.
+    pub frames_out: mpsc::Sender<Frame>,
+    /// The link's state, kept current by the driver.
+    pub state: watch::Receiver<LinkState>,
+}
+
+/// Why [`run_links`] could not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RunError {
+    /// The link layer's event stream was already taken.
+    #[error("mesh peer: link layer events already taken")]
+    EventsTaken,
+}
+
+impl RunError {
+    /// The stable telemetry token.
+    #[must_use]
+    pub const fn token(&self) -> &'static str {
+        match self {
+            Self::EventsTaken => "mesh_peer_events_taken",
+        }
+    }
+}
+
+enum Input {
+    Data(Vec<u8>),
+    Closed,
+}
+
+enum Owned {
+    Up {
+        initiator: bool,
+        peer_destination: Option<[u8; 16]>,
+    },
+    Message(Vec<u8>),
+    Store(StoreAnswer),
+    Tick,
+    Closed,
+}
+
+/// Answer one store query. The statements of an `Apply` go in order; each
+/// outcome becomes one counter token and none is interpreted.
+pub async fn answer_query(
+    store: &dyn StorePort,
+    q: StoreQuery,
+) -> (StoreAnswer, Vec<&'static str>) {
+    let mut extra = Vec::new();
+    let answer = match q {
+        StoreQuery::Resolve { destination } => match store.node_at(&destination).await {
+            Ok(Some(node)) => StoreAnswer::Resolved(route_of(store, &node, &mut extra).await),
+            Ok(None) => StoreAnswer::Resolved(None),
+            Err(_) => {
+                extra.push("mesh_peer_store_unavailable");
+                StoreAnswer::Resolved(None)
+            }
+        },
+        StoreQuery::Route { node } => {
+            StoreAnswer::Resolved(route_of(store, &node, &mut extra).await)
+        }
+        StoreQuery::Apply { from, rows } => {
+            let mut tokens = Vec::with_capacity(rows.len());
+            for (row, bytes) in rows {
+                tokens.push(match store.apply(&from, bytes, row).await {
+                    Ok(PutOutcome::Admitted) => "mesh_peer_apply_admitted",
+                    Ok(PutOutcome::AlreadyHeld) => "mesh_peer_apply_already_held",
+                    Ok(PutOutcome::Held { .. }) => "mesh_peer_apply_held",
+                    Ok(PutOutcome::Refused { .. }) => "mesh_peer_apply_refused",
+                    Err(PortError::Unavailable(_) | PortError::Corrupt(_)) => {
+                        "mesh_peer_store_unavailable"
+                    }
+                });
+            }
+            StoreAnswer::Applied { tokens }
+        }
+    };
+    (answer, extra)
+}
+
+async fn route_of(
+    store: &dyn StorePort,
+    node: &PeerRef,
+    extra: &mut Vec<&'static str>,
+) -> Option<ResolvedRoute> {
+    match store.node_route(node).await {
+        Ok(Some(r)) => Some(ResolvedRoute {
+            peer: node.clone(),
+            destination_hash: r.destination_hash,
+            transit: r.transit_xwing_pubkey,
+        }),
+        Ok(None) => None,
+        Err(_) => {
+            extra.push("mesh_peer_store_unavailable");
+            None
+        }
+    }
+}
+
+/// Run sessions over a link layer and a store. See [`run_links_with`].
+///
+/// # Errors
+/// [`RunError::EventsTaken`].
+pub async fn run_links(
+    node: Arc<NodeIdentity>,
+    layer: Arc<dyn LinkLayer>,
+    store: Arc<dyn StorePort>,
+    up: mpsc::Sender<LinkUp>,
+) -> Result<(), RunError> {
+    run_links_with(
+        node,
+        layer,
+        store,
+        up,
+        SessionConfig::default(),
+        Arc::new(PeerStats::default()),
+    )
+    .await
+}
+
+/// Run one [`LinkSession`] per link until the layer's event stream ends.
+///
+/// Each link has its own task, so a slow store answer for one link never
+/// holds another. A link whose task falls more than a bounded backlog behind
+/// is closed (`mesh_peer_backlog`). A link is handed to `up` when it is
+/// keyed.
+///
+/// # Errors
+/// [`RunError::EventsTaken`].
+pub async fn run_links_with(
+    node: Arc<NodeIdentity>,
+    layer: Arc<dyn LinkLayer>,
+    store: Arc<dyn StorePort>,
+    up: mpsc::Sender<LinkUp>,
+    cfg: SessionConfig,
+    stats: Arc<PeerStats>,
+) -> Result<(), RunError> {
+    run_links_full(node, layer, store, up, cfg, stats, RunOptions::default()).await
+}
+
+/// Optional wiring for [`run_links_full`].
+#[derive(Debug, Default)]
+pub struct RunOptions {
+    /// Where to send the destination of every announce the layer reports.
+    pub announces: Option<mpsc::Sender<[u8; 16]>>,
+    /// When its value becomes true every link task is stopped and the loop
+    /// returns.
+    pub shutdown: Option<watch::Receiver<bool>>,
+    /// The layer's event stream, if the caller already took it (so it can
+    /// report [`RunError::EventsTaken`] itself).
+    pub events: Option<mpsc::Receiver<LinkEvent>>,
+}
+
+/// [`run_links_with`] with announces forwarded and a shutdown signal. When it
+/// returns, the link tasks it started are aborted.
+///
+/// # Errors
+/// [`RunError::EventsTaken`].
+pub async fn run_links_full(
+    node: Arc<NodeIdentity>,
+    layer: Arc<dyn LinkLayer>,
+    store: Arc<dyn StorePort>,
+    up: mpsc::Sender<LinkUp>,
+    cfg: SessionConfig,
+    stats: Arc<PeerStats>,
+    opts: RunOptions,
+) -> Result<(), RunError> {
+    let mut tasks: std::collections::HashMap<LinkHandle, mpsc::Sender<Input>> =
+        std::collections::HashMap::new();
+    let RunOptions {
+        announces,
+        shutdown,
+        events,
+    } = opts;
+    let mut events = match events {
+        Some(e) => e,
+        None => layer.take_events().ok_or(RunError::EventsTaken)?,
+    };
+    // Dropping the set aborts every link task.
+    let mut set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let mut shutdown_rx = shutdown;
+    loop {
+        let ev = tokio::select! {
+            ev = events.recv() => ev,
+            () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+        };
+        let Some(ev) = ev else { return Ok(()) };
+        while set.try_join_next().is_some() {}
+        match ev {
+            LinkEvent::Up {
+                link,
+                initiator,
+                peer_destination,
+            } => {
+                let (tx, rx) = mpsc::channel(TASK_BACKLOG);
+                tasks.insert(link, tx);
+                let t = LinkTask {
+                    session: LinkSession::new(node.clone(), cfg, StdRng::from_entropy()),
+                    layer: layer.clone(),
+                    store: store.clone(),
+                    stats: stats.clone(),
+                    link,
+                    up: up.clone(),
+                    frames_in: None,
+                    state_tx: None,
+                    done: false,
+                    shutdown: shutdown_rx.clone(),
+                };
+                set.spawn(t.run(initiator, peer_destination, rx));
+            }
+            LinkEvent::Data { link, bytes } => {
+                if let Some(tx) = tasks.get(&link) {
+                    if tx.try_send(Input::Data(bytes)).is_err() {
+                        tasks.remove(&link);
+                        stats.bump("mesh_peer_backlog");
+                        layer.close(link).await;
+                    }
+                }
+            }
+            LinkEvent::Closed { link } => {
+                if let Some(tx) = tasks.remove(&link) {
+                    let _ = tx.send(Input::Closed).await;
+                }
+            }
+            LinkEvent::Announce { destination, .. } => {
+                if let Some(tx) = &announces {
+                    // A full channel loses an announce; announces repeat.
+                    let _ = tx.try_send(destination);
+                }
+            }
+        }
+    }
+}
+
+/// Resolves when the shutdown value is true; never when there is no signal
+/// or its sender is gone.
+async fn wait_shutdown(rx: &mut Option<watch::Receiver<bool>>) {
+    let Some(r) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    loop {
+        if *r.borrow() {
+            return;
+        }
+        if r.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+struct LinkTask {
+    session: LinkSession,
+    layer: Arc<dyn LinkLayer>,
+    store: Arc<dyn StorePort>,
+    stats: Arc<PeerStats>,
+    link: LinkHandle,
+    up: mpsc::Sender<LinkUp>,
+    frames_in: Option<mpsc::Sender<Inbound>>,
+    state_tx: Option<watch::Sender<LinkState>>,
+    done: bool,
+    shutdown: Option<watch::Receiver<bool>>,
+}
+
+impl LinkTask {
+    async fn run(
+        mut self,
+        initiator: bool,
+        peer_destination: Option<[u8; 16]>,
+        mut rx: mpsc::Receiver<Input>,
+    ) {
+        let start = tokio::time::Instant::now();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(TICK_MS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut out_rx: Option<mpsc::Receiver<Frame>> = None;
+        self.pump(
+            Owned::Up {
+                initiator,
+                peer_destination,
+            },
+            start,
+            &mut out_rx,
+        )
+        .await;
+        let mut shutdown = self.shutdown.take();
+        while !self.done {
+            tokio::select! {
+                () = wait_shutdown(&mut shutdown) => {
+                    self.layer.close(self.link).await;
+                    break;
+                }
+                input = rx.recv() => match input {
+                    Some(Input::Data(b)) => self.pump(Owned::Message(b), start, &mut out_rx).await,
+                    Some(Input::Closed) | None => {
+                        self.pump(Owned::Closed, start, &mut out_rx).await;
+                        break;
+                    }
+                },
+                frame = recv_out(&mut out_rx) => match frame {
+                    Some(f) => self.send_frame(&f).await,
+                    None => out_rx = None,
+                },
+                _ = ticker.tick() => self.pump(Owned::Tick, start, &mut out_rx).await,
+            }
+        }
+        self.publish_state();
+    }
+
+    async fn send_frame(&mut self, f: &Frame) {
+        match self.session.seal_frame(f) {
+            Ok(bytes) => {
+                if self.layer.send(self.link, bytes).await.is_err() {
+                    self.done = true;
+                }
+            }
+            Err(e) => {
+                self.stats.bump(e.token());
+                if let PeerError::Seal(s) = &e {
+                    if s.closes_link() {
+                        self.stats.bump("mesh_peer_send_seal_failed");
+                        self.layer.close(self.link).await;
+                        self.done = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn publish_state(&self) {
+        if let Some(tx) = &self.state_tx {
+            let s = self.session.state().clone();
+            tx.send_if_modified(|cur| {
+                if *cur == s {
+                    false
+                } else {
+                    *cur = s;
+                    true
+                }
+            });
+        }
+    }
+
+    async fn ask(&self, q: StoreQuery) -> StoreAnswer {
+        let (answer, extra) = answer_query(self.store.as_ref(), q).await;
+        for t in extra {
+            self.stats.bump(t);
+        }
+        answer
+    }
+
+    async fn pump(
+        &mut self,
+        first: Owned,
+        start: tokio::time::Instant,
+        out_rx: &mut Option<mpsc::Receiver<Frame>>,
+    ) {
+        let mut queue: VecDeque<Owned> = VecDeque::new();
+        queue.push_back(first);
+        while let Some(ev) = queue.pop_front() {
+            let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let actions = match &ev {
+                Owned::Up {
+                    initiator,
+                    peer_destination,
+                } => self.session.on(SessionEvent::Up {
+                    initiator: *initiator,
+                    peer_destination: *peer_destination,
+                    part_size: self.layer.part_size(self.link),
+                    now_ms,
+                }),
+                Owned::Message(b) => self.session.on(SessionEvent::Message(b)),
+                Owned::Store(a) => self.session.on(SessionEvent::Store(a.clone())),
+                Owned::Tick => self.session.on(SessionEvent::Tick { now_ms }),
+                Owned::Closed => self.session.on(SessionEvent::Closed),
+            };
+            for a in actions {
+                match a {
+                    SessionAction::SendRaw(b) => {
+                        if self.layer.send(self.link, b).await.is_err() {
+                            self.done = true;
+                        }
+                    }
+                    SessionAction::Close { token } => {
+                        self.stats.bump(token);
+                        tracing::debug!(token, "mesh peer: closing link");
+                        self.layer.close(self.link).await;
+                        self.done = true;
+                    }
+                    SessionAction::AskStore(q) => {
+                        let answer = self.ask(q).await;
+                        queue.push_back(Owned::Store(answer));
+                    }
+                    SessionAction::Ready { peer } => self.ready(peer, out_rx).await,
+                    SessionAction::Deliver { peer, frame } => {
+                        if let Some(tx) = &self.frames_in {
+                            if tx.try_send(Inbound { peer, frame }).is_err() {
+                                self.stats.bump("mesh_peer_inbound_backlog");
+                                self.layer.close(self.link).await;
+                                self.done = true;
+                            }
+                        }
+                    }
+                    SessionAction::Count { token } => self.stats.bump(token),
+                }
+            }
+            self.publish_state();
+            if self.done {
+                return;
+            }
+        }
+    }
+
+    async fn ready(&mut self, peer: Option<PeerRef>, out_rx: &mut Option<mpsc::Receiver<Frame>>) {
+        if self.frames_in.is_some() {
+            return;
+        }
+        let (in_tx, in_rx) = mpsc::channel(INBOUND_CAPACITY);
+        let (out_tx, rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        let (state_tx, state_rx) = watch::channel(self.session.state().clone());
+        self.frames_in = Some(in_tx);
+        self.state_tx = Some(state_tx);
+        *out_rx = Some(rx);
+        let handed = LinkUp {
+            link: self.link,
+            peer,
+            destination: self.session.peer_destination(),
+            initiator: self.session.is_initiator(),
+            frames_in: in_rx,
+            frames_out: out_tx,
+            state: state_rx,
+        };
+        if self.up.send(handed).await.is_err() {
+            self.stats.bump("mesh_peer_no_listener");
+        }
+    }
+}
+
+async fn recv_out(rx: &mut Option<mpsc::Receiver<Frame>>) -> Option<Frame> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+#[path = "peer/tests.rs"]
+mod tests;

@@ -810,6 +810,9 @@ mod tests {
         async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
             self.inner.node_route(node).await
         }
+        async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
+            self.inner.node_at(destination).await
+        }
         async fn routes_changed_since(
             &self,
             cursor: Option<Cursor>,
