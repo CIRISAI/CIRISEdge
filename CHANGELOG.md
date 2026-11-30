@@ -5,7 +5,7 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 ## 47.0.0
 
 **47 is a clean mesh: no JSON and no JCS between nodes, and a signed row is opaque bytes the
-store hands over and takes back unchanged.** It is built on persist v62.0, CIRISVerify 23.8.2 and CIRISKernel 0.5.2 (through persist). No older peer is
+store hands over and takes back unchanged.** It is built on persist v62.0, CIRISVerify 23.8.2 and CIRISKernel 0.5.3. No older peer is
 supported: a 47 node does not talk to a 45 node. 46.0.0 was never tagged or released; its one
 change, the removal of the store-and-forward queue, is part of 47.0.0 and is listed below.
 
@@ -27,9 +27,9 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
   `MeshHandle` replace them.
 - **Bindings and mobile artifacts.** 47.0.0 ships as a Rust crate only (`rlib`, consumed by
   git tag). The PyO3 binding, the UniFFI layer (Kotlin, Swift) and the release jobs that built
-  Python wheels, Android libraries and the iOS framework are removed. The mobile binding layer
-  and the mobile release jobs return in 47.1, rebuilt on the `Mesh` / `MeshHandle` API; mobile
-  clients stay on the 45 line until then.
+  Python wheels, Android libraries and the iOS framework are removed. Edge ships no mobile or
+  Python assets. The server builds and publishes the mobile assets and embeds edge as a Rust
+  dependency. Edge is compiled for Android and iOS only as test lanes in CI.
 - Cargo features `transport-http`, `lxmf`, `pyo3`, `ffi-uniffi`, `transport-packet-radio`, the
   per-interface `transport-reticulum-*` sub-features, `codec-*`, `debug-tools` and
   `holonomic-consent-decay`. The features that remain are `transport-reticulum`, `rooms-mls`,
@@ -85,7 +85,8 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
 
 ### For hosts
 - **A Rust crate only.** 47.0.0 is consumed by git tag. It has no Android, iOS, xcframework,
-  Kotlin or Swift assets; its release has no assets. Mobile clients stay on the 45 line until 47.1.
+  Kotlin or Swift assets; its release has no assets. Mobile assets come from the server, which
+  embeds edge as a Rust dependency.
 - **Before `Mesh::start`, the store must hold the node's own key record and its own route
   row**, both written through persist's producers (the live tests use
   `Engine::register_self_federation_key` and `publish_bind`). The route row's transit key must

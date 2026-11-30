@@ -248,7 +248,7 @@ Today the runtime answers a direct-link proposal at once and counts it
 | # | Feature | State | Module | Witness |
 |---|---|---|---|---|
 | 15.1 | `Mesh::start` and `MeshHandle` | DRIVEN | `src/mesh/node.rs` | `node_shutdown_returns_within_its_deadline_with_links_up_and_a_send_blocked` |
-| 15.2 | Language bindings (Python, Kotlin, Swift) and mobile artifacts | ABSENT | | |
+| 15.2 | Language bindings (Python, Kotlin, Swift) and mobile artifacts (the server builds and publishes mobile assets, embedding edge as a Rust dependency) | ABSENT | | |
 | 15.3 | Peer reach and transport stats | ABSENT | | |
 | 15.4 | Suspend and resume as host verbs | ABSENT | | |
 
@@ -270,7 +270,7 @@ short-handle `Envelope` encoding. The run outputs were not read for this documen
 
 ## Known limits
 
-- `may_receive` answers yes only for key records, the seat binding and bundles (persist's answer at the pinned rev; not checked from edge's code).
+- `may_receive` (per persist) answers yes for an ordinary key record, the seat binding and the bundle.
 - Another node's route row is not replicated.
 - A not-yet direct answer cannot travel on the real link layer (CIRISEdge#1061).
 - Hidden groups are off by default.
