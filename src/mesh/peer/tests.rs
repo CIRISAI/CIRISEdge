@@ -1878,3 +1878,47 @@ async fn peer_the_part_size_is_read_afresh_so_a_promotion_follows_a_drop() {
     let cap = 150 + crate::mesh::seal::SEAL_FRAME_OVERHEAD;
     assert!(after.iter().all(|n| *n <= cap), "{after:?} over {cap}");
 }
+
+fn accord_object(n: u8) -> Frame {
+    Frame::Object {
+        object_id: crate::mesh::frame::ObjectId([n; 32]),
+        statements: vec![Arc::from(vec![n; 4])],
+    }
+}
+
+/// Would catch a stranger who can make an unattributed end take more than the
+/// window's bound of objects, or one that lets an object through after the
+/// window closed: eight objects pass, the ninth is dropped and counted, and a
+/// Have closes the window for objects too.
+#[tokio::test]
+async fn peer_an_unattributed_link_takes_at_most_eight_accord_objects_and_only_in_the_window() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    assert_eq!(p.b.state(), &LinkState::KeyedUnattributed);
+    let mut sent = 0;
+    for n in 0..12u8 {
+        if let Ok(m) = p.a.seal_frame(&accord_object(n)) {
+            sent += 1;
+            p.feed(Side::B, SessionEvent::Message(&m)).await;
+        }
+    }
+    // The sender refuses past the bound, and the receiver would too.
+    assert_eq!(sent, MAX_ACCORD_OBJECTS);
+    assert_eq!(delivered(&p, Side::B).len(), MAX_ACCORD_OBJECTS);
+    // Forge a ninth past the sender's own bound: the receiver drops it.
+    let ninth = p.a.seal_bytes(&accord_object(9).encode().unwrap()).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&ninth)).await;
+    assert_eq!(delivered(&p, Side::B).len(), MAX_ACCORD_OBJECTS);
+    assert!(p.counted(Side::B, "mesh_peer_unattributed_frame") >= 1);
+    // After the first Have, no object passes.
+    let hv = p.a.seal_bytes(&have().encode().unwrap()).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&hv)).await;
+    let late =
+        p.a.seal_bytes(&accord_object(10).encode().unwrap())
+            .unwrap();
+    p.feed(Side::B, SessionEvent::Message(&late)).await;
+    assert_eq!(delivered(&p, Side::B).len(), MAX_ACCORD_OBJECTS);
+}

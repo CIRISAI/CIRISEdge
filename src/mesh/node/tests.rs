@@ -1043,6 +1043,9 @@ async fn node_the_accord_set_goes_both_ways_first_even_to_an_unattributed_end() 
     learn(&a, &b);
     a.store
         .set_accord_items(&[(0, b"accord:a-bundle"), (1, b"accord:a-halt")]);
+    // One accord object (a bundle of two statements) beside the rows.
+    a.store
+        .add_accord_object(0, &[b"accord:a-object-1", b"accord:a-object-2"]);
     b.store.set_accord_items(&[
         (0, b"accord:b-bundle"),
         (0, b"accord:b-halt"),
@@ -1057,7 +1060,10 @@ async fn node_the_accord_set_goes_both_ways_first_even_to_an_unattributed_end() 
     })
     .await;
     eventually("b holds a's accord set", || async {
-        holds(&b, b"accord:a-bundle").await && holds(&b, b"accord:a-halt").await
+        holds(&b, b"accord:a-bundle").await
+            && holds(&b, b"accord:a-halt").await
+            && holds(&b, b"accord:a-object-1").await
+            && holds(&b, b"accord:a-object-2").await
     })
     .await;
     // B never learned A's route, so the link is unattributed at B for good:
@@ -1102,4 +1108,90 @@ async fn node_only_a_refusal_is_an_event_whatever_its_token_says() {
     assert!(!rec
         .refusal_totals()
         .contains_key("mesh_refused_in_name_only"));
+}
+
+fn is_call(f: &Frame) -> bool {
+    matches!(f, Frame::Call { .. })
+}
+
+/// Would catch a `Frame::Call` that replication swallows or that no consumer
+/// sees: a consumer registered for it gets it, with its peer, and replication
+/// is not told.
+#[tokio::test]
+async fn node_a_call_frame_reaches_its_registered_consumer() {
+    let net = MemNet::new(71);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    let mut la = ma.links().unwrap();
+    let mut calls = mb
+        .register_consumer(ConsumerSpec {
+            name: "call",
+            accepts: is_call,
+            capacity: 8,
+            when_full: WhenFull::Drop,
+        })
+        .unwrap();
+    let ua = next_link(&mut la).await;
+    let frame = Frame::Call {
+        bytes: b"call-bytes".to_vec(),
+    };
+    ua.frames_out.send(frame.clone()).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.frame, frame);
+    assert_eq!(got.peer, Some(a.me.clone()));
+    assert!(!mb.metrics_totals().contains_key("mesh_peer_no_consumer"));
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a `CloseLink` policy that only counts: a consumer whose queue
+/// is full closes the link the frame came on.
+#[tokio::test]
+async fn node_a_full_close_link_consumer_closes_its_link() {
+    let net = MemNet::new(72);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    let mut la = ma.links().unwrap();
+    let mut lb = mb.links().unwrap();
+    let _calls = mb
+        .register_consumer(ConsumerSpec {
+            name: "call",
+            accepts: is_call,
+            capacity: 1,
+            when_full: WhenFull::CloseLink,
+        })
+        .unwrap();
+    let ua = next_link(&mut la).await;
+    let ub = next_link(&mut lb).await;
+    for _ in 0..20 {
+        let _ = ua
+            .frames_out
+            .send(Frame::Call {
+                bytes: b"x".to_vec(),
+            })
+            .await;
+    }
+    let down = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(LinkOut::Down { link, .. }) = lb.recv().await {
+                if link == ub.link {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(down.is_ok(), "the link was not closed");
+    assert!(mb.metrics_totals()["mesh_node_consumer_full"] >= 1);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
 }

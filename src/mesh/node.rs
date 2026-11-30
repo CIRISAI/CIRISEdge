@@ -70,7 +70,7 @@ use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
     StartError,
 };
-use crate::store_port::{PeerRef, PortError, RowId, StorePort};
+use crate::store_port::{PeerRef, PortError, PutOutcome, RowId, StorePort};
 
 /// Count: a frame for replication was dropped because its task is behind.
 pub const TOKEN_REPL_BACKLOG: &str = "mesh_node_repl_backlog";
@@ -981,6 +981,25 @@ fn route_other(
         }
         return;
     }
+    if let (None, Frame::Object { statements, .. }) = (&peer, &frame) {
+        // An accord object from a peer that is not attributed: the store's
+        // door admits it whole or not at all.
+        let statements: Vec<Arc<[u8]>> = statements.clone();
+        let sh2 = Arc::clone(sh);
+        sh.spawn(async move {
+            let from = PeerRef::new(super::peer::UNATTRIBUTED_PEER);
+            let scope = sh2.scope_of(link);
+            match sh2.store.apply_object(&from, &statements).await {
+                Ok(PutOutcome::Refused { .. }) => {
+                    sh2.rec.refused(super::peer::TOKEN_APPLY_REFUSED, scope);
+                }
+                Ok(PutOutcome::Admitted) => sh2.rec.count("mesh_peer_apply_admitted", scope),
+                Ok(_) => sh2.rec.count("mesh_peer_apply_not_admitted", scope),
+                Err(_) => sh2.rec.count("mesh_peer_store_unavailable", scope),
+            }
+        });
+        return;
+    }
     if let (
         None,
         Frame::Row {
@@ -1016,7 +1035,11 @@ fn route_other(
     }
     if matches!(
         frame,
-        Frame::Have { .. } | Frame::Want { .. } | Frame::Row { .. } | Frame::Miss { .. }
+        Frame::Have { .. }
+            | Frame::Want { .. }
+            | Frame::Row { .. }
+            | Frame::Miss { .. }
+            | Frame::Object { .. }
     ) {
         // Replication frames only flow on an attributed link.
         if peer.is_none() {

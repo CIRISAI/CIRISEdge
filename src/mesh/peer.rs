@@ -156,6 +156,9 @@ pub const LINK_OPEN_LEN: usize = 4 + 1 + 16 + 16;
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
 /// The token a store's refusal of a statement is counted under.
 pub const TOKEN_APPLY_REFUSED: &str = "mesh_peer_apply_refused";
+/// Most accord objects an unattributed link carries each way (the replication
+/// session's own buffer limit).
+pub const MAX_ACCORD_OBJECTS: usize = 8;
 /// The default promotion deadline, in milliseconds.
 pub const DEFAULT_PROMOTION_TIMEOUT_MS: u64 = 15_000;
 /// The peer a statement is applied `from` before the link is attributed.
@@ -505,6 +508,8 @@ pub struct LinkSession {
     hello_sent_sealed: bool,
     accord_rows_in: usize,
     accord_rows_out: usize,
+    accord_objects_in: usize,
+    accord_objects_out: usize,
     accord_window_open: bool,
     ihs: Option<InitiatorHandshake>,
     rhs: Option<Box<ResponderHandshake>>,
@@ -558,6 +563,8 @@ impl LinkSession {
             hello_sent_sealed: false,
             accord_rows_in: 0,
             accord_rows_out: 0,
+            accord_objects_in: 0,
+            accord_objects_out: 0,
             accord_window_open: true,
             ihs: None,
             rhs: None,
@@ -678,10 +685,16 @@ impl LinkSession {
         // Accord rows are the one replication frame an unattributed link
         // carries: the first frames after the handshake, bounded.
         let accord_row = self.peer.is_none()
-            && matches!(f, Frame::Row { .. })
-            && self.accord_rows_out < super::accord::MAX_ACCORD_STATEMENTS;
+            && match f {
+                Frame::Row { .. } => self.accord_rows_out < super::accord::MAX_ACCORD_STATEMENTS,
+                Frame::Object { .. } => self.accord_objects_out < MAX_ACCORD_OBJECTS,
+                _ => false,
+            };
         if accord_row {
-            self.accord_rows_out += 1;
+            match f {
+                Frame::Object { .. } => self.accord_objects_out += 1,
+                _ => self.accord_rows_out += 1,
+            }
         }
         if self.peer.is_none() && !allowed_unattributed(f) && !accord_row {
             return Err(if self.initiator {
@@ -1291,8 +1304,18 @@ impl LinkSession {
                             frame: f,
                         }]
                     }
+                    Frame::Object { .. }
+                        if self.accord_window_open
+                            && self.accord_objects_in < MAX_ACCORD_OBJECTS =>
+                    {
+                        self.accord_objects_in += 1;
+                        vec![SessionAction::Deliver {
+                            peer: None,
+                            frame: f,
+                        }]
+                    }
                     other => {
-                        if !matches!(other, Frame::Row { .. }) {
+                        if !matches!(other, Frame::Row { .. } | Frame::Object { .. }) {
                             self.accord_window_open = false;
                         }
                         vec![Self::refused("mesh_peer_unattributed_frame")]
