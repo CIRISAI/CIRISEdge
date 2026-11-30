@@ -16,10 +16,8 @@ allow = [
     "ISC",
     "MPL-2.0",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "Unlicense",
     "Zlib",
-    "OpenSSL",
     "AGPL-3.0",
     "AGPL-3.0-or-later",
     "GPL-3.0",
@@ -55,19 +53,10 @@ ignore = [
     # chrono flagged unmaintained (informational); used across edge, persist
     # and verify, so replacing it is a cross-repo change.
     "RUSTSEC-2026-0543",  # chrono unmaintained
-    "RUSTSEC-2026-0098",  # rustls-webpki URI-name constraint (no URI SAN validation here)
-    "RUSTSEC-2026-0099",  # rustls-webpki wildcard-DNS constraint (no name-constraint certs)
-    "RUSTSEC-2026-0104",  # rustls-webpki CRL parse panic (no CRL parsing here)
-    # zip extraction: reaches edge only via ciris-verify-core, which reads
-    # named entries under a size cap and never extracts.
-    "RUSTSEC-2026-0367",  # zip extract preserves SUID/SGID bits
-    "RUSTSEC-2026-0368",  # zip extract creates out-of-tree symlinks
-    "RUSTSEC-2026-0369",  # zip extract applies permissions through symlinks
     # zbus 3.x name/value crates unmaintained, via ciris-keyring -> secret-service.
     "RUSTSEC-2026-0370",  # zvariant unmaintained
     "RUSTSEC-2026-0371",  # zbus_names unmaintained
     "RUSTSEC-2026-0372",  # zvariant_derive unmaintained
-    "RUSTSEC-2026-0381",  # webpki-roots 0.26 shim; data is 1.0.10 (fixed)
     # crypto-bigint 0.5.5 via elliptic-curve 0.13 (k256 / p256 in CIRISVerify
     # and openmls's basic credential); no fixed 0.5.x exists.
     "RUSTSEC-2026-0387",  # crypto-bigint 0.5.5 (no 0.5 fix)
@@ -83,4 +72,5 @@ allow-git = [
     "https://github.com/CIRISAI/CIRISVerify",
     "https://github.com/CIRISAI/leviculum",
     "https://github.com/CIRISAI/openmls",
+    "https://github.com/CIRISAI/CIRISKernel",
 ]
