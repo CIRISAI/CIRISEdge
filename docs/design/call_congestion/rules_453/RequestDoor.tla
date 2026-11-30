@@ -18,9 +18,10 @@
      "code"         as above
      "verifyfirst"  the signature is checked first (the wrong order)
      "busybadproof" a bad proof is answered Busy (the wrong answer)
-     "spec"         the per-key budget is charged on the VERIFIED key, after
-                    the signature; the pre-signature limits are the link's
-                    rate and the node-wide ceiling, and they answer nothing   *)
+     "spec"         (ruled) the per-key budget is charged on the VERIFIED key,
+                    after the signature; before it only the per-link rate and
+                    the node-wide pending ceiling apply, and a refusal there may
+                    answer Busy and nothing else                              *)
 EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS Variant, PerKey, PerLink, MaxPending, MaxReqs
@@ -43,7 +44,7 @@ DoorStep(s, e) ==
       lOK == Count(sL.links, e.link) <= PerLink
       pOK == Cardinality(s.pending) < MaxPending
       dOK == e.id \notin s.pending
-      busy == IF Variant = "spec" THEN <<>> ELSE <<[k |-> "Busy", id |-> e.id]>>
+      busy == <<[k |-> "Busy", id |-> e.id]>>        \* a refusal before the signature may answer Busy
       \* spec: the per-key budget on the verified key, after the signature
       sV  == [sL EXCEPT !.keys = Bump(sL.keys, e.keyrec)]
       vkOK == Count(sV.keys, e.keyrec) <= PerKey
@@ -66,7 +67,7 @@ VARIABLES door, n, sent, obs
 vars == <<door, n, sent, obs>>
 Init == /\ door = DInit /\ n = 0 /\ sent = {}
         /\ obs = [verifiedRefused |-> FALSE, forgedAnswered |-> FALSE, replaced |-> FALSE, uncharged |-> FALSE,
-                  honestStarved |-> FALSE, forgedSeen |-> FALSE, forgedHRec |-> FALSE, refusedSeen |-> FALSE]
+                  honestStarved |-> FALSE, forgedBeyondBusy |-> FALSE, forgedSeen |-> FALSE, forgedHRec |-> FALSE, refusedSeen |-> FALSE]
 
 Has(out, kk) == \E i \in 1..Len(out) : out[i].k = kk
 Name(out) == IF \E i \in 1..Len(out) : out[i].k = "Refused"
@@ -93,6 +94,8 @@ EnvRequest == /\ n < MaxReqs
                               !.replaced = obs.replaced \/ (reuse /\ Has(r.out, "Deliver")),
                               !.uncharged = obs.uncharged \/ (Has(r.out, "Refused") /\ Name(r.out) /= "mesh_request_duplicate_id"
                                                               /\ Count(r.s.links, e.link) <= Count(door.links, e.link)),
+                              !.forgedBeyondBusy = obs.forgedBeyondBusy \/ (who = "A" /\ (Has(r.out, "Deliver")
+                                   \/ (Has(r.out, "Busy") /\ ~refusedEarly))),
                               !.honestStarved = obs.honestStarved \/
                                    (who = "H" /\ Name(r.out) = "mesh_request_rate_key"
                                     /\ Cardinality({x \in sent : x.who = "H"}) < PerKey),
@@ -111,6 +114,9 @@ ReachRefusedEarly == ~obs.refusedSeen
 \* a forged request gets no response at all
 ForgedGetsNoResponse == ~obs.forgedAnswered
 ReachForged == ~obs.forgedSeen
+\* (ruled) a forged request gets no answer but Busy, and Busy only from a refusal
+\* before the signature
+ForgedGetsNoAnswerButBusy == ~obs.forgedBeyondBusy
 \* a pending id is never replaced
 PendingIdNeverReplaced == ~obs.replaced
 \* every table bounded

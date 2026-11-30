@@ -398,13 +398,19 @@ def register(add, B, S):
                   "DisclosureTravelsWithItsStatement", "ReachRelayed", "ReachVariantHeader", "ReachDup",
                   "ReachDisclosure"])
     # ------------------------------------------------- 47.0: Replication.tla (replicate.rs, s47/replicate e445fd74)
-    rx_invs = ["TypeOK", "NoRowSentOutsideItsAudience", "NoRefusalBookedForAWait", "EveryWaitingIsRetried",
-               "NoUnsolicitedApply", "Converges", "ReachRowSent", "ReachNarrowed", "ReachWaiting",
-               "ReachUnsolicited", "ReachLinkDown"]
+    rx = dict(Readv=3, Retry=2, MaxBack=4, MaxRetries=2, WaitTimes=2, H=16)
+    rx_core = ["TypeOK", "NoRowSentOutsideItsAudience", "NoRefusalBookedForAWait", "EveryWaitingIsRetried",
+               "NoUnsolicitedApply", "EveryAdvertisedRowEventuallyArrivesOrIsRefused",
+               "ReachRowSent", "ReachNarrowed", "ReachWaiting", "ReachUnsolicited", "ReachLinkDown"]
     for v in ("code", "giveupwait", "bookwait", "applyany", "derive", "spec"):
         for loss in (1, 3):
-            add(f"RX-{v}-loss{loss}", "Replication", dict(Variant=S(v), Readv=3, Retry=2, MaxRetries=2,
-                WaitTimes=3, MaxLoss=loss, H=16), invs=rx_invs)
+            add(f"RX-core-{v}-loss{loss}", "Replication", dict(rx, Variant=S(v), Cfg=S("core"), MaxLoss=loss,
+                RetryCap=2, MaxOwed=3), invs=rx_core)
+    for v in ("code", "spec"):
+        add(f"RX-stall-{v}", "Replication", dict(rx, Variant=S(v), Cfg=S("stall"), MaxLoss=0, RetryCap=1, MaxOwed=3),
+            invs=["TypeOK", "AdvertisingNeverStalls", "ReachRetrySetFull"])
+        add(f"RX-owed-{v}", "Replication", dict(rx, Variant=S(v), Cfg=S("owed"), MaxLoss=0, RetryCap=2, MaxOwed=1),
+            invs=["TypeOK", "FirstWantsNotStarved", "ReachWaiting"])
     # ------------------------------------------------- 47.0: Dialer.tla (src/mesh/dialer.rs, s47/link 1eae6530)
     for rule in ("code", "linkid", "rawguard", "spec", "bypass"):
         add(f"DL-{rule}", "Dialer", dict(Rule=S(rule), Grace=2, Backoff=3, H=8),
@@ -420,6 +426,7 @@ def register(add, B, S):
     # ------------------------------------------------- 47.0: RequestDoor.tla (request.rs, s47/wire a8aad4c0)
     for v in ("code", "verifyfirst", "busybadproof", "spec"):
         add(f"RQ-{v}", "RequestDoor", dict(Variant=S(v), PerKey=2, PerLink=3, MaxPending=2, MaxReqs=5),
-            invs=["TypeOK", "VerifierNotCalledForRefused", "ForgedGetsNoResponse", "PendingIdNeverReplaced",
+            invs=["TypeOK", "VerifierNotCalledForRefused", "ForgedGetsNoAnswerButBusy", "ForgedGetsNoResponse",
+                  "PendingIdNeverReplaced",
                   "TablesBounded", "RefusedStillCostsBudget", "HonestNotStarvedByForgery",
                   "ReachRefusedEarly", "ReachForged", "ReachForgedWithHRecord"])
