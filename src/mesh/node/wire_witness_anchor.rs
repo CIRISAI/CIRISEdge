@@ -221,7 +221,7 @@ where
     panic!("never true: {what}");
 }
 
-/// A's link layer: how it was dialled is recorded, and the destination the
+/// A node's link layer: it announces to nobody; how it was dialled is recorded, and the destination the
 /// layer names for a code's keys can be forced (so a key mismatch is the
 /// layer's own answer, not a missing node).
 struct Rec {
@@ -265,8 +265,11 @@ impl LinkLayer for Rec {
     fn part_size(&self, link: LinkHandle) -> usize {
         self.inner.part_size(link)
     }
-    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
-        self.inner.announce(app_data).await
+    async fn announce(&self, _app_data: Vec<u8>) -> Result<(), LinkError> {
+        // Nobody hears this node: the dial policy dials every announced
+        // destination it hears (rule 4), route known or not, and that dial
+        // would run beside the code dial. The code dial is the only way in.
+        Ok(())
     }
     fn own_destination(&self) -> [u8; 16] {
         self.inner.own_destination()
@@ -324,15 +327,17 @@ async fn world(names: Option<[u8; 16]>) -> World {
     let net = MemNet::new(5);
     let a = node(&net, "a", 0xa1, keys_of(0x11));
     let b = node(&net, "b", 0xb2, keys_of(0x22));
-    // Neither node holds the other's route: a node that does would dial the
-    // other by itself when it hears its announce, and the witnesses would
-    // see that dial beside the code dial. Each learns the other's route only
-    // by applying its hello (first contact at B, promoted once A's hello is in).
+    // Neither node holds the other's route and neither hears the other's
+    // announce (both layers swallow theirs): the dial policy dials any
+    // announced destination, and that dial would run beside the code dial.
+    // Each learns the other's route only by applying its hello (first contact
+    // at B, promoted once A's hello is in).
     learn(&b, &a);
     learn(&a, &b);
     let rec = Rec::new(a.layer.clone(), names);
+    let rec_b = Rec::new(b.layer.clone(), None);
     let ma = Mesh::start(cfg(&a, rec.clone())).await.unwrap();
-    let mb = Mesh::start(cfg(&b, b.layer.clone())).await.unwrap();
+    let mb = Mesh::start(cfg(&b, rec_b)).await.unwrap();
     World {
         a,
         b,
