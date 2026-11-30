@@ -1,0 +1,724 @@
+//! The receive pipeline: typed stages from a datagram to media for the host, and
+//! forwarding for a relay.
+//!
+//! ```text
+//! stage 1  link seq order filter, then the hop seal opened      -> inner || trailer
+//! stage 2  parse_chunk                                          -> ChunkRef
+//! stage 3  the bound key of (stream, epoch), in memory          -> Bound
+//!          who may send it: the publisher, or the parent we chose
+//! stage 4  the trailer verified under the bound chunk key       -> Authentic
+//!          -- relay branch: forward `header || inner || trailer` to the
+//!             children, re-sealed per hop by the caller; never decrypted
+//! stage 5  the inner seal opened with the publisher's key       -> media
+//!          reorder window, then frame reassembly                -> Deliver
+//! ```
+//!
+//! **Nothing here waits.** Every stage is synchronous and bounded, every table
+//! has a bound and every drop has a name (`Receive.LoopNeverBlocks`). A chunk
+//! whose binding has not arrived is dropped and counted `av_chunk_unbound`; it is
+//! not held, because the publisher re-announces its binding and the chunks behind
+//! it are already coming. A chunk whose key is not held is a wait, not a refusal:
+//! dropped and counted `call_key_not_held`.
+//!
+//! **A relay never holds a stream key.** It verifies the trailer with the bound
+//! chunk key, forwards the same inner bytes and trailer, and the caller re-seals
+//! only the hop layer. Nothing unverified is forwarded
+//! (`EnvelopeCost.NoUnverifiedForward`), and nothing stale is forwarded either
+//! (`AgeFloor.NeverForwardStale`).
+//!
+//! **Revocation.** A member the roster drops loses its bindings at once
+//! ([`Bindings::drop_member`]), so its chunks are unbound from then on
+//! (`Receive.NoDeliveryPastRevocation`).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+
+use super::auth::{Bindings, Framing};
+use super::fragment::{FrameRefusal, Reassemblers};
+use super::inner::{open_hop, HopGap, HopKey, LINK_ID_LEN};
+use super::keys::{open_chunk, CallKeys};
+use super::port::LinkId;
+use super::send::{class_of, deadline_after};
+use super::types::{Class, CodecClass, LayerPolicy, MemberIx, ReceivedFrame, RoomRef, StreamId};
+use super::wire::{parse_chunk, HEADER_LEN};
+use crate::store_port::PeerRef;
+
+/// Links a call receives on.
+pub const MAX_LINKS: usize = 64;
+/// Streams a call routes.
+pub const MAX_ROUTES: usize = 64;
+/// Children one stream forwards to.
+pub const MAX_CHILDREN: usize = 15;
+/// Member names the call can resolve.
+pub const MAX_PEERS: usize = 256;
+/// Frames waiting for the host. When the host is behind the oldest is dropped.
+pub const FRAMES_OUT: usize = 512;
+/// Chunks one stream's reorder window holds.
+pub const MAX_BUFFER_PER_STREAM: usize = 256;
+/// Streams the reorder window holds.
+pub const MAX_STREAM_WINDOWS: usize = 64;
+/// Age floors held, one per `(stream, epoch)`.
+pub const MAX_FLOORS: usize = 128;
+/// The reorder window's floor, in milliseconds.
+pub const REORDER_WINDOW_MIN_MS: u64 = 40;
+/// The reorder window's ceiling, in milliseconds.
+pub const REORDER_WINDOW_MAX_MS: u64 = 400;
+/// The relay-versus-direct gap the window assumes before it has measured one.
+pub const REORDER_GAP_PRIOR_MS: u64 = 50;
+
+const DATAGRAM_SERIAL_HALF: u32 = 0x8000_0000;
+
+// ------------------------------------------------------------ reorder window
+
+/// What the reorder window counted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReorderCounts {
+    /// Chunks released in order.
+    pub released: u64,
+    /// Chunks skipped: still missing at their deadline.
+    pub skipped: u64,
+    /// Second copies dropped.
+    pub duplicates: u64,
+    /// Copies that arrived after their slot was released or skipped.
+    pub late: u64,
+}
+
+struct StreamWindow {
+    next: Option<(u64, u64)>,
+    /// Nothing released yet: a gap before the first release is the prefix this
+    /// node joined after, waited for like any gap and not counted as a skip.
+    started: bool,
+    buf: BTreeMap<(u64, u64), (u64, ReceivedFrame, bool)>,
+    released_at: VecDeque<((u64, u64), u64)>,
+    gap_ewma_ms: u64,
+}
+
+impl StreamWindow {
+    fn new() -> Self {
+        Self {
+            next: None,
+            started: false,
+            buf: BTreeMap::new(),
+            released_at: VecDeque::new(),
+            gap_ewma_ms: REORDER_GAP_PRIOR_MS,
+        }
+    }
+
+    fn window(&self) -> u64 {
+        (self.gap_ewma_ms * 2).clamp(REORDER_WINDOW_MIN_MS, REORDER_WINDOW_MAX_MS)
+    }
+
+    /// Fast attack, slow decay, as a jitter buffer: a slower second leg widens
+    /// the window before its next copies come due.
+    fn observe_gap(&mut self, gap: u64) {
+        self.gap_ewma_ms = if gap > self.gap_ewma_ms {
+            (self.gap_ewma_ms + gap * 3) / 4
+        } else {
+            (self.gap_ewma_ms * 3 + gap) / 4
+        };
+    }
+}
+
+/// A frame released by the window, with whether its stream is framed.
+pub type Released = (ReceivedFrame, bool);
+
+/// The per-stream reorder window over the two-leg dedupe.
+///
+/// Each stream releases in `(epoch, chunk_seq)` order. A copy of a chunk already
+/// buffered or released is a duplicate (the two-leg overlap) and feeds the
+/// measured gap between a chunk's copies; the window is twice that gap, clamped
+/// to 40..=400 ms. When the next chunk is missing the window waits for it until
+/// the earliest buffered chunk is a window old, then skips it and counts the
+/// skip: it never waits out loss. Memory is bounded by what arrives inside one
+/// window, and by [`MAX_BUFFER_PER_STREAM`] and [`MAX_STREAM_WINDOWS`].
+#[derive(Default)]
+pub struct ReorderWindow {
+    streams: HashMap<StreamId, StreamWindow>,
+    counts: ReorderCounts,
+}
+
+impl ReorderWindow {
+    /// An empty window.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The counters so far.
+    pub fn counts(&self) -> ReorderCounts {
+        self.counts
+    }
+
+    /// `stream`'s current window, in milliseconds.
+    pub fn window_for(&self, stream: StreamId) -> u64 {
+        self.streams
+            .get(&stream)
+            .map_or(REORDER_GAP_PRIOR_MS * 2, StreamWindow::window)
+    }
+
+    /// Streams held.
+    pub fn streams(&self) -> usize {
+        self.streams.len()
+    }
+
+    /// Take one opened frame that arrived at `now_ms`. Returns what is now
+    /// releasable, in order, and a named drop if the frame itself was dropped.
+    pub fn push(
+        &mut self,
+        frame: ReceivedFrame,
+        framed: bool,
+        now_ms: u64,
+    ) -> (Vec<Released>, Option<&'static str>) {
+        let key = (frame.epoch, frame.chunk_seq);
+        let stream = frame.stream;
+        if !self.streams.contains_key(&stream) && self.streams.len() >= MAX_STREAM_WINDOWS {
+            return (Vec::new(), Some("call_reorder_streams_full"));
+        }
+        let w = self.streams.entry(stream).or_insert_with(StreamWindow::new);
+        // A stream starts at chunk 0 of the epoch it is first heard in: chunk
+        // numbers are epoch-local, so a first copy at `k > 0` waits a window for
+        // `0..k` (still on a slower leg), then skips past them.
+        let next = *w.next.get_or_insert((key.0, 0));
+        if key < next {
+            match w.released_at.iter().find(|(k, _)| *k == key) {
+                Some((_, first)) => {
+                    let gap = now_ms.saturating_sub(*first);
+                    w.observe_gap(gap);
+                    self.counts.duplicates += 1;
+                }
+                None => self.counts.late += 1,
+            }
+            return (Vec::new(), None);
+        }
+        if let Some((first, _, _)) = w.buf.get(&key) {
+            let gap = now_ms.saturating_sub(*first);
+            w.observe_gap(gap);
+            self.counts.duplicates += 1;
+            return (Vec::new(), None);
+        }
+        if w.buf.len() >= MAX_BUFFER_PER_STREAM {
+            return (Vec::new(), Some("call_reorder_overflow"));
+        }
+        w.buf.insert(key, (now_ms, frame, framed));
+        (self.drain(stream, now_ms), None)
+    }
+
+    /// Release what is in order for `stream`, and skip a missing chunk whose
+    /// deadline passed.
+    fn drain(&mut self, stream: StreamId, now_ms: u64) -> Vec<Released> {
+        let mut out = Vec::new();
+        let Some(w) = self.streams.get_mut(&stream) else {
+            return out;
+        };
+        while let Some(next) = w.next {
+            let Some((&head, &(first_seen, _, _))) = w.buf.iter().next() else {
+                break;
+            };
+            if head != next {
+                // The next chunk is missing: wait for it, up to the window.
+                if now_ms.saturating_sub(first_seen) < w.window() {
+                    break;
+                }
+                let skipped = if head.0 == next.0 {
+                    head.1.saturating_sub(next.1)
+                } else {
+                    1
+                };
+                if w.started {
+                    self.counts.skipped += skipped;
+                }
+                w.next = Some(head);
+                continue;
+            }
+            if let Some((seen, frame, framed)) = w.buf.remove(&head) {
+                w.started = true;
+                w.released_at.push_back((head, seen));
+                if w.released_at.len() > 512 {
+                    w.released_at.pop_front();
+                }
+                self.counts.released += 1;
+                out.push((frame, framed));
+            }
+            w.next = Some((head.0, head.1 + 1));
+        }
+        out
+    }
+
+    /// Release everything whose deadline passed by `now_ms`, every stream.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<Released> {
+        let streams: Vec<StreamId> = self.streams.keys().copied().collect();
+        let mut out = Vec::new();
+        for s in streams {
+            out.extend(self.drain(s, now_ms));
+        }
+        out
+    }
+
+    /// The earliest time a buffered gap times out, if any.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.streams
+            .values()
+            .filter_map(|w| {
+                let (&head, &(first_seen, _, _)) = w.buf.iter().next()?;
+                (Some(head) != w.next).then(|| first_seen + w.window())
+            })
+            .min()
+    }
+
+    /// Forget `stream`.
+    pub fn forget(&mut self, stream: StreamId) {
+        self.streams.remove(&stream);
+    }
+}
+
+// ----------------------------------------------------------- the host's queue
+
+/// The frames waiting for the host, bounded. When the host is behind the oldest
+/// is dropped and counted; the call never waits for it.
+#[derive(Default)]
+pub struct FrameQueue {
+    q: VecDeque<ReceivedFrame>,
+    dropped: u64,
+}
+
+impl FrameQueue {
+    /// An empty queue.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue `frame`. Returns whether the oldest was dropped to make room.
+    pub fn push(&mut self, frame: ReceivedFrame) -> bool {
+        let full = self.q.len() >= FRAMES_OUT;
+        if full {
+            self.q.pop_front();
+            self.dropped += 1;
+        }
+        self.q.push_back(frame);
+        full
+    }
+
+    /// The oldest waiting frame.
+    pub fn pop(&mut self) -> Option<ReceivedFrame> {
+        self.q.pop_front()
+    }
+
+    /// Frames waiting.
+    pub fn len(&self) -> usize {
+        self.q.len()
+    }
+
+    /// Whether none wait.
+    pub fn is_empty(&self) -> bool {
+        self.q.is_empty()
+    }
+
+    /// Frames dropped because the host was behind.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
+// ------------------------------------------------------------ the stage
+
+/// What the stage hands to its caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecvOut {
+    /// A verified chunk to send on to children: `header || inner || trailer`,
+    /// still sealed under the stream key. The caller re-seals the hop layer per
+    /// link and paces it.
+    Forward {
+        /// The child links whose layer cap admits it.
+        to: Vec<LinkId>,
+        /// The unit's bytes, shared.
+        bytes: Arc<[u8]>,
+        /// Its pacing class.
+        class: Class,
+        /// Past this, on the source clock, it is never sent.
+        deadline_ms: u64,
+    },
+    /// A frame for the host.
+    Deliver(ReceivedFrame),
+}
+
+/// One link this call receives on.
+pub struct LinkRx {
+    /// The link's attributed peer.
+    pub peer: MemberIx,
+    hop: HopKey,
+    link_id: [u8; LINK_ID_LEN],
+    next_seq: u64,
+    gap: HopGap,
+    highest: Option<u32>,
+}
+
+impl LinkRx {
+    /// A receiving link with its hop key for the open direction.
+    pub fn new(peer: MemberIx, hop: HopKey, link_id: [u8; LINK_ID_LEN]) -> Self {
+        Self {
+            peer,
+            hop,
+            link_id,
+            next_seq: 0,
+            gap: HopGap::default(),
+            highest: None,
+        }
+    }
+
+    /// The counter the next datagram is expected at.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// The link's key phase changed.
+    pub fn rekey(&mut self, hop: HopKey, next_seq: u64) {
+        self.hop = hop;
+        self.next_seq = next_seq;
+        self.gap.resolved();
+    }
+}
+
+/// A child a stream is forwarded to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Child {
+    /// The link.
+    pub link: LinkId,
+    /// What the child asked for.
+    pub policy: LayerPolicy,
+}
+
+/// What this node does with one stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Route {
+    /// The parent this node subscribed to, if any: the one peer other than the
+    /// publisher that may send the stream's chunks.
+    pub parent: Option<MemberIx>,
+    /// Open the chunks and hand them to the host.
+    pub deliver: bool,
+    /// Children to forward to.
+    pub children: Vec<Child>,
+}
+
+/// The receiving side of one call.
+pub struct ReceiveStage {
+    room: RoomRef,
+    links: HashMap<LinkId, LinkRx>,
+    routes: HashMap<StreamId, Route>,
+    peers: HashMap<MemberIx, PeerRef>,
+    floors: HashMap<(StreamId, u64), i64>,
+    floor_order: VecDeque<(StreamId, u64)>,
+    reorder: ReorderWindow,
+    reassemblers: Reassemblers,
+    counts: BTreeMap<&'static str, u64>,
+}
+
+/// Everything a datagram needs that the stage does not own.
+pub struct Ctx<'a> {
+    /// The call's bound-key table.
+    pub bindings: &'a mut Bindings,
+    /// The room-key store.
+    pub keys: &'a dyn CallKeys,
+}
+
+impl ReceiveStage {
+    /// An empty stage for the call in `room`.
+    pub fn new(room: RoomRef) -> Self {
+        Self {
+            room,
+            links: HashMap::new(),
+            routes: HashMap::new(),
+            peers: HashMap::new(),
+            floors: HashMap::new(),
+            floor_order: VecDeque::new(),
+            reorder: ReorderWindow::new(),
+            reassemblers: Reassemblers::new(),
+            counts: BTreeMap::new(),
+        }
+    }
+
+    /// How many times a token was counted.
+    pub fn count(&self, token: &str) -> u64 {
+        self.counts.get(token).copied().unwrap_or(0)
+    }
+
+    /// Every counter.
+    pub fn counts(&self) -> &BTreeMap<&'static str, u64> {
+        &self.counts
+    }
+
+    fn bump(&mut self, token: &'static str) {
+        *self.counts.entry(token).or_insert(0) += 1;
+    }
+
+    /// The reorder window's counters.
+    pub fn reorder_counts(&self) -> ReorderCounts {
+        self.reorder.counts()
+    }
+
+    /// Add a receiving link. Refused (false) when the table is full.
+    pub fn add_link(&mut self, link: LinkId, rx: LinkRx) -> bool {
+        if !self.links.contains_key(&link) && self.links.len() >= MAX_LINKS {
+            return false;
+        }
+        self.links.insert(link, rx);
+        true
+    }
+
+    /// Forget a link.
+    pub fn remove_link(&mut self, link: LinkId) {
+        self.links.remove(&link);
+        for r in self.routes.values_mut() {
+            r.children.retain(|c| c.link != link);
+        }
+    }
+
+    /// The link's state, for a witness.
+    pub fn link(&self, link: LinkId) -> Option<&LinkRx> {
+        self.links.get(&link)
+    }
+
+    /// Set what this node does with `stream`. Refused (false) when the table is
+    /// full or the route has more children than allowed.
+    pub fn set_route(&mut self, stream: StreamId, route: Route) -> bool {
+        if route.children.len() > MAX_CHILDREN
+            || (!self.routes.contains_key(&stream) && self.routes.len() >= MAX_ROUTES)
+        {
+            return false;
+        }
+        self.routes.insert(stream, route);
+        true
+    }
+
+    /// Forget a stream: its route, its window and its open frames.
+    pub fn remove_route(&mut self, stream: StreamId) {
+        self.routes.remove(&stream);
+        self.reorder.forget(stream);
+        for r in self.reassemblers.forget(stream) {
+            self.bump(r.token());
+        }
+    }
+
+    /// Name member `ix`, so a publisher's key can be found by name.
+    pub fn set_peer(&mut self, ix: MemberIx, peer: PeerRef) -> bool {
+        if !self.peers.contains_key(&ix) && self.peers.len() >= MAX_PEERS {
+            return false;
+        }
+        self.peers.insert(ix, peer);
+        true
+    }
+
+    /// Frames open in reassembly.
+    pub fn open_frames(&self) -> usize {
+        self.reassemblers.open()
+    }
+
+    /// The earliest time the reorder window needs a tick.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.reorder.next_deadline()
+    }
+
+    /// Release what the reorder window's deadlines now allow.
+    pub fn tick(&mut self, now_ms: u64, out: &mut Vec<RecvOut>) {
+        let released = self.reorder.tick(now_ms);
+        self.finish(released, out);
+    }
+
+    fn finish(&mut self, released: Vec<Released>, out: &mut Vec<RecvOut>) {
+        for (frame, framed) in released {
+            let done = self.reassemblers.push(frame, framed);
+            for r in done.refused {
+                self.bump(r.token());
+            }
+            if let Some(f) = done.frame {
+                self.bump("call_frames_delivered");
+                out.push(RecvOut::Deliver(f));
+            }
+        }
+    }
+
+    /// The stage-1 order filter: a datagram at or behind the newest is behind,
+    /// its hop counter already spent; a gap before it is frames the consumer
+    /// will never see.
+    fn order(rx: &mut LinkRx, seq: u32) -> Option<u64> {
+        let lost = match rx.highest {
+            None => 0,
+            Some(highest) => {
+                let ahead = seq.wrapping_sub(highest);
+                if ahead == 0 || ahead >= DATAGRAM_SERIAL_HALF {
+                    return None;
+                }
+                u64::from(ahead - 1)
+            }
+        };
+        rx.highest = Some(seq);
+        Some(lost)
+    }
+
+    /// Take one datagram that arrived on `link` with the link layer's sequence
+    /// number `link_seq`. Never waits, never panics, and refuses by name.
+    #[allow(clippy::too_many_lines)] // the stages, in order, in one place
+    pub fn on_datagram(
+        &mut self,
+        now_ms: u64,
+        link: LinkId,
+        link_seq: u32,
+        bytes: &[u8],
+        ctx: &mut Ctx<'_>,
+        out: &mut Vec<RecvOut>,
+    ) {
+        // Stage 1: the order filter and the hop seal.
+        let Some(rx) = self.links.get_mut(&link) else {
+            self.bump("call_link_unknown");
+            return;
+        };
+        let Some(lost) = Self::order(rx, link_seq) else {
+            self.bump("av_hop_behind");
+            return;
+        };
+        let peer = rx.peer;
+        let report = rx.gap.report(lost);
+        // Stage 2: the header.
+        let chunk = match parse_chunk(bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                self.bump(e.token());
+                return;
+            }
+        };
+        let Some(rx) = self.links.get_mut(&link) else {
+            return;
+        };
+        let Some((at, opened)) = open_hop(&rx.hop, &rx.link_id, rx.next_seq, report, chunk.sealed)
+        else {
+            self.bump("av_hop_open_failed");
+            return;
+        };
+        rx.next_seq = at + 1;
+        rx.gap.resolved();
+        let h = chunk.header;
+        // Stage 3: the bound key, and who may send this chunk.
+        let Some(bound) = ctx.bindings.bound(h.stream, h.epoch) else {
+            self.bump("av_chunk_unbound");
+            return;
+        };
+        let route = self.routes.get(&h.stream);
+        let from_parent = route.is_some_and(|r| r.parent == Some(peer));
+        if peer != bound.publisher && !from_parent {
+            self.bump("call_chunk_unsolicited");
+            return;
+        }
+        // Stage 4: the trailer.
+        let verdict = match ctx.bindings.check(&h, &opened) {
+            Ok(v) => v,
+            Err(e) => {
+                self.bump(e.token());
+                return;
+            }
+        };
+        let class = class_of(h.codec);
+        let budget = deadline_after(class);
+        // Age: the least delay seen for this stream and epoch is the floor, so a
+        // clock offset between hosts is in the floor and not in the delay.
+        let raw = i64::try_from(now_ms)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(verdict.source_ms).unwrap_or(i64::MAX));
+        let floor = self.note_floor(h.stream, h.epoch, raw);
+        let latency = raw.saturating_sub(floor);
+        if latency > i64::try_from(budget).unwrap_or(i64::MAX) {
+            self.bump("call_chunk_stale");
+            return;
+        }
+        let Some(route) = self.routes.get(&h.stream) else {
+            // No one asked for this stream here.
+            self.bump("call_chunk_no_route");
+            return;
+        };
+        // The relay branch: forward what was verified, unchanged.
+        let to: Vec<LinkId> = route
+            .children
+            .iter()
+            .filter(|c| c.link != link && c.policy.admits_chunk(h.codec, h.layer))
+            .map(|c| c.link)
+            .collect();
+        let deliver = route.deliver;
+        if !to.is_empty() {
+            let mut unit = Vec::with_capacity(HEADER_LEN + opened.len());
+            unit.extend_from_slice(chunk.header_bytes);
+            unit.extend_from_slice(&opened);
+            self.bump("call_chunk_forwarded");
+            out.push(RecvOut::Forward {
+                to,
+                bytes: Arc::from(unit),
+                class,
+                deadline_ms: verdict.source_ms.saturating_add(budget),
+            });
+        }
+        if !deliver {
+            return;
+        }
+        // Stage 5: the stream key, the inner seal, the window, the frames.
+        let Some(publisher) = self.peers.get(&verdict.publisher).cloned() else {
+            self.bump("call_publisher_unnamed");
+            return;
+        };
+        let Some((ct, _)) = super::wire::split_opened(&opened) else {
+            return;
+        };
+        let opened_inner = match open_chunk(
+            ctx.keys, &self.room, &publisher, h.stream, h.epoch, h.seq, ct,
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                self.bump(e.token());
+                return;
+            }
+        };
+        let framed = verdict.framing == Framing::Fragments && h.codec != CodecClass::Opaque;
+        let frame = ReceivedFrame {
+            publisher,
+            stream: h.stream,
+            epoch: h.epoch,
+            chunk_seq: h.seq,
+            codec: h.codec,
+            layer: h.layer,
+            source_ms: verdict.source_ms,
+            frame_seq: None,
+            last: opened_inner.last,
+            bytes: opened_inner.plaintext,
+        };
+        let (released, dropped) = self.reorder.push(frame, framed, now_ms);
+        if let Some(why) = dropped {
+            self.bump(why);
+        }
+        self.finish(released, out);
+    }
+
+    fn note_floor(&mut self, stream: StreamId, epoch: u64, raw: i64) -> i64 {
+        let key = (stream, epoch);
+        if let Some(f) = self.floors.get_mut(&key) {
+            if raw < *f {
+                *f = raw;
+            }
+            return *f;
+        }
+        if self.floors.len() >= MAX_FLOORS {
+            if let Some(old) = self.floor_order.pop_front() {
+                self.floors.remove(&old);
+            }
+        }
+        self.floors.insert(key, raw);
+        self.floor_order.push_back(key);
+        raw
+    }
+
+    /// Whether the refusal tokens of fragmentation are among the counters.
+    pub fn frame_refusals(&self) -> u64 {
+        FrameRefusal::ALL
+            .iter()
+            .map(|r| self.count(r.token()))
+            .sum()
+    }
+}
+
+#[cfg(test)]
+#[path = "recv_tests.rs"]
+mod tests;

@@ -322,6 +322,32 @@ pub enum Class {
     Bulk,
 }
 
+/// One media unit handed to the host: a whole frame (or one audio chunk), after
+/// every check and the inner open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedFrame {
+    /// Who published it.
+    pub publisher: PeerRef,
+    /// The stream.
+    pub stream: StreamId,
+    /// The epoch of the key it was sealed under.
+    pub epoch: u64,
+    /// The number of its first chunk in the epoch.
+    pub chunk_seq: u64,
+    /// The layer class.
+    pub codec: CodecClass,
+    /// The layer cell.
+    pub layer: Layer,
+    /// The publisher's signed source time, in milliseconds.
+    pub source_ms: u64,
+    /// The frame's number within its class and layer, for a framed stream.
+    pub frame_seq: Option<u32>,
+    /// The chunk was sealed as the final chunk of its epoch.
+    pub last: bool,
+    /// The media bytes.
+    pub bytes: Vec<u8>,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {

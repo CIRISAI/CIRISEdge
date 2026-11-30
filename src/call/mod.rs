@@ -9,10 +9,20 @@
 //! - [`keys`]: the room keys as the call reads them.
 //! - [`keys`]: the room keys as the call reads them.
 //! - [`auth`]: source authentication of a stream's chunks.
+//! - [`fragment`]: frame fragmentation and reassembly.
+//! - [`port`]: the two small ports (`MediaOut`, `PaceIntake`) and the hop sender.
+//! - [`send`]: the send pipeline, a frame to units in the pacer.
+//! - [`recv`]: the receive pipeline, a datagram to media and forwarding.
 //! - [`wire`]: the chunk layout and the reliable control messages.
 
 pub mod auth;
+pub mod fragment;
 pub mod inner;
 pub mod keys;
+pub mod port;
+pub mod recv;
+pub mod send;
+#[cfg(test)]
+mod testkit;
 pub mod types;
 pub mod wire;

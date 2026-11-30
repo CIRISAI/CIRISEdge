@@ -13,7 +13,7 @@
 //! one key after another.
 //!
 //! **A missing key is a wait, not a refusal.** A chunk whose key is not held
-//! (`call_epoch_not_held`) is dropped and counted, because the grant has not
+//! (`call_key_not_held`) is dropped and counted, because the grant has not
 //! arrived. The same chunk number's successors open once it does. Nothing is
 //! blamed on the sender.
 //!
@@ -58,7 +58,7 @@ impl KeyError {
     /// A stable lowercase token for telemetry.
     pub const fn token(&self) -> &'static str {
         match self {
-            KeyError::EpochNotHeld => "call_epoch_not_held",
+            KeyError::EpochNotHeld => "call_key_not_held",
             KeyError::Seal(e) => e.token(),
         }
     }
@@ -399,7 +399,7 @@ mod tests {
         .unwrap();
         let e = open_chunk(&removed, &r, &host, s, 2, 0, &after).unwrap_err();
         assert_eq!(e, KeyError::EpochNotHeld);
-        assert_eq!(e.token(), "call_epoch_not_held");
+        assert_eq!(e.token(), "call_key_not_held");
         // The old epoch's key does not open the new key's chunk either.
         assert!(open_chunk(&removed, &r, &host, s, 1, 1, &after).is_err());
     }
