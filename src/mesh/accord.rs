@@ -26,13 +26,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::frame::{Frame, RowId as WireRow, StatementId as WireStmt};
+use super::frame::{Frame, ObjectId as WireObject, RowId as WireRow, StatementId as WireStmt};
 use crate::store_port::{AccordItem, AccordSet};
 
 /// Most accord statements on a link's first frames.
-pub const MAX_ACCORD_STATEMENTS: usize = 64;
+pub const MAX_ACCORD_STATEMENTS: usize = super::frame::MAX_OBJECT_STATEMENTS;
 /// Most statement bytes of the accord set on a link's first frames.
-pub const MAX_ACCORD_BYTES: usize = 256 * 1024;
+pub const MAX_ACCORD_BYTES: usize = super::frame::MAX_OBJECT_LEN;
 /// Count (by amount): items the STORE left out to meet the bounds, as it said.
 pub const TOKEN_ACCORD_TRUNCATED: &str = "mesh_accord_truncated";
 /// Count (by amount): items the store gave beyond the bounds it was handed.
@@ -42,6 +42,11 @@ pub const TOKEN_ACCORD_STORE_OVER_BOUND: &str = "mesh_accord_store_over_bound";
 pub const TOKEN_ACCORD_STORE_EMPTY: &str = "mesh_accord_store_empty";
 /// Count (by amount): rows a bundle cites that the node does not hold.
 pub const TOKEN_ACCORD_LACKS: &str = "mesh_accord_lacks";
+/// Count (by amount): rows a bundle cites that belong to another node.
+pub const TOKEN_ACCORD_CITED_OTHER: &str = "mesh_accord_cited_other";
+/// Count: an object (a bundle) was too large for one frame and was not sent.
+/// A store fault: an object is never split.
+pub const TOKEN_ACCORD_OBJECT_TOO_LARGE: &str = "mesh_accord_object_too_large";
 /// Count: the store has no accord read; nothing was sent.
 pub const TOKEN_ACCORD_UNAVAILABLE: &str = "mesh_accord_unavailable";
 
@@ -86,6 +91,19 @@ pub fn guard_accord(set: AccordSet, max_statements: usize, max_bytes: usize) -> 
         bytes += item.bytes.len();
         items.push(item);
     }
+    // An object goes whole or not at all: if the cut fell inside one, the part
+    // already taken is not sent either.
+    if cut {
+        if let Some(oid) = items.last().and_then(|i| i.object_id) {
+            let before = items.len();
+            while items.last().is_some_and(|i| i.object_id == Some(oid)) {
+                if let Some(i) = items.pop() {
+                    bytes = bytes.saturating_sub(i.bytes.len());
+                }
+            }
+            over += (before - items.len()) as u64;
+        }
+    }
     let said = if set.truncated {
         (set.not_included_count as u64).max(1)
     } else {
@@ -99,7 +117,8 @@ pub fn guard_accord(set: AccordSet, max_statements: usize, max_bytes: usize) -> 
         (TOKEN_ACCORD_TRUNCATED, said),
         (TOKEN_ACCORD_STORE_OVER_BOUND, over),
         (TOKEN_ACCORD_STORE_EMPTY, empty),
-        (TOKEN_ACCORD_LACKS, set.lacks.len() as u64),
+        (TOKEN_ACCORD_LACKS, set.lacks as u64),
+        (TOKEN_ACCORD_CITED_OTHER, set.cited_other as u64),
     ]
     .into_iter()
     .filter(|(_, n)| *n > 0)
@@ -112,20 +131,54 @@ pub fn guard_accord(set: AccordSet, max_statements: usize, max_bytes: usize) -> 
     }
 }
 
-/// The frames to send first on a new link, in order: one `Row` frame per
-/// item. A bundle has no row; its statement id stands in as the row id it
-/// offers, and the receiving store's door decides what it is. Direction
-/// neutral: the same call at a dialler and at a dialled node.
+/// The frames to send first on a new link, in order, with what to count.
+/// Consecutive items that share an object id become ONE `Object` frame (a
+/// bundle, admitted whole); an item with a row id becomes a `Row` frame. An
+/// item with neither (the store gave no id) offers its statement id as its
+/// row id. An object is never split: one too large for a frame is not sent
+/// and is counted ([`TOKEN_ACCORD_OBJECT_TOO_LARGE`]). The store's order is
+/// kept. Direction neutral: the same call at a dialler and at a dialled node.
 #[must_use]
-pub fn accord_first_frames(plan: &AccordPlan) -> Vec<Frame> {
-    plan.items
-        .iter()
-        .map(|i| Frame::Row {
-            row_id: WireRow(i.row_id.map_or(i.statement_id.0, |r| r.0)),
-            statement_id: WireStmt(i.statement_id.0),
-            statement: Arc::clone(&i.bytes),
-        })
-        .collect()
+pub fn accord_first_frames(plan: &AccordPlan) -> (Vec<Frame>, Vec<(&'static str, u64)>) {
+    let mut frames = Vec::new();
+    let mut too_large = 0u64;
+    let mut i = 0;
+    while i < plan.items.len() {
+        let item = &plan.items[i];
+        if let (None, Some(oid)) = (item.row_id, item.object_id) {
+            let mut j = i;
+            while j < plan.items.len()
+                && plan.items[j].row_id.is_none()
+                && plan.items[j].object_id == Some(oid)
+            {
+                j += 1;
+            }
+            let group = &plan.items[i..j];
+            let frame = Frame::Object {
+                object_id: WireObject(oid.0),
+                statements: group.iter().map(|g| Arc::clone(&g.bytes)).collect(),
+            };
+            if frame.encode().is_ok() {
+                frames.push(frame);
+            } else {
+                too_large += 1;
+            }
+            i = j;
+            continue;
+        }
+        frames.push(Frame::Row {
+            row_id: WireRow(item.row_id.map_or(item.statement_id.0, |r| r.0)),
+            statement_id: WireStmt(item.statement_id.0),
+            statement: Arc::clone(&item.bytes),
+        });
+        i += 1;
+    }
+    let counts = if too_large > 0 {
+        vec![(TOKEN_ACCORD_OBJECT_TOO_LARGE, too_large)]
+    } else {
+        Vec::new()
+    };
+    (frames, counts)
 }
 
 #[cfg(test)]
@@ -139,6 +192,7 @@ mod tests {
         AccordItem {
             statement_id: StatementId([n; 32]),
             row_id: Some(RowId([n; 32])),
+            object_id: None,
             bytes: Arc::from(vec![n; len]),
             rank,
             kind: Arc::from("k"),
@@ -166,7 +220,8 @@ mod tests {
         );
         assert_eq!(ids(&plan), vec![3, 1, 2], "no sort, no rank branch");
         assert!(plan.counts.is_empty());
-        let frames = accord_first_frames(&plan);
+        let (frames, counts) = accord_first_frames(&plan);
+        assert!(counts.is_empty());
         assert_eq!(frames.len(), 3);
         assert!(matches!(&frames[0], Frame::Row { statement_id, .. } if statement_id.0[0] == 3));
     }
@@ -178,10 +233,12 @@ mod tests {
         let mut s = set(vec![item(1, 0, 10)]);
         s.truncated = true;
         s.not_included_count = 6;
-        s.lacks = vec![RowId([9; 32]), RowId([8; 32])];
+        s.lacks = 2;
+        s.cited_other = 1;
         let plan = guard_accord(s, 64, 1 << 20);
         assert!(plan.counts.contains(&(TOKEN_ACCORD_TRUNCATED, 6)));
         assert!(plan.counts.contains(&(TOKEN_ACCORD_LACKS, 2)));
+        assert!(plan.counts.contains(&(TOKEN_ACCORD_CITED_OTHER, 1)));
         assert_eq!(plan.kinds.get("k"), Some(&1));
     }
 
@@ -221,7 +278,7 @@ mod tests {
         let mut b = item(5, 0, 10);
         b.row_id = None;
         let plan = guard_accord(set(vec![b]), 64, 1 << 20);
-        let frames = accord_first_frames(&plan);
+        let (frames, _) = accord_first_frames(&plan);
         let Frame::Row {
             row_id,
             statement_id,
@@ -256,5 +313,99 @@ mod tests {
         let all = m.accord_set(100, 1 << 20).await.unwrap();
         assert_eq!(all.items.len(), 70);
         assert!(!all.truncated);
+    }
+
+    /// A row with several statements goes whole or not at all: with a
+    /// 3-statement rank 0 row and a statement bound of 2 the answer has no
+    /// rank 0 item (and no rank 1 item behind it), and says so.
+    #[tokio::test]
+    async fn a_multi_statement_row_goes_whole_or_not_at_all() {
+        let m = MemStore::new(IdRule::RowPrefix(4));
+        m.set_accord_items(&[
+            (0, b"ROW1 statement one"),
+            (0, b"ROW1 statement two"),
+            (0, b"ROW1 statement three"),
+            (1, b"ROW2 only statement"),
+        ]);
+        let got = m.accord_set(2, 1 << 20).await.unwrap();
+        assert!(got.items.is_empty(), "{:?}", got.items.len());
+        assert!(got.truncated);
+        assert_eq!(got.not_included_count, 4);
+        let all = m.accord_set(3, 1 << 20).await.unwrap();
+        assert_eq!(all.items.len(), 3, "the whole row, nothing behind it");
+        assert!(all.items.iter().all(|i| i.rank == 0));
+        let plan = guard_accord(got, 2, 1 << 20);
+        assert!(plan.counts.contains(&(TOKEN_ACCORD_TRUNCATED, 4)));
+    }
+
+    fn object_item(n: u8, oid: u8, len: usize) -> AccordItem {
+        AccordItem {
+            statement_id: StatementId([n; 32]),
+            row_id: None,
+            object_id: Some(crate::store_port::ObjectId([oid; 32])),
+            bytes: Arc::from(vec![n; len]),
+            rank: 0,
+            kind: Arc::from("bundle"),
+        }
+    }
+
+    /// Consecutive items that share an object id become ONE Object frame in
+    /// the store's order, rows stay Row frames. Property:
+    /// AccordReachesAStranger.
+    #[test]
+    fn consecutive_items_of_one_object_become_one_frame_and_the_order_is_kept() {
+        let plan = guard_accord(
+            set(vec![
+                object_item(1, 9, 10),
+                object_item(2, 9, 10),
+                object_item(3, 9, 10),
+                item(4, 1, 10),
+                object_item(5, 8, 10),
+            ]),
+            64,
+            1 << 20,
+        );
+        let (frames, counts) = accord_first_frames(&plan);
+        assert!(counts.is_empty());
+        assert_eq!(frames.len(), 3);
+        assert!(matches!(&frames[0], Frame::Object { statements, .. } if statements.len() == 3));
+        assert!(matches!(&frames[1], Frame::Row { .. }));
+        assert!(matches!(&frames[2], Frame::Object { statements, .. } if statements.len() == 1));
+        assert!(frames.iter().all(|f| f.encode().is_ok()));
+    }
+
+    /// An object over the frame bound is never split and never sent, and is
+    /// counted as a fault; the rest of the set still goes.
+    #[test]
+    fn an_object_over_the_frame_bound_is_not_sent_and_is_counted() {
+        let plan = AccordPlan {
+            items: vec![
+                object_item(1, 9, 100 * 1024),
+                object_item(2, 9, 100 * 1024),
+                object_item(3, 9, 100 * 1024),
+                item(4, 1, 10),
+            ],
+            bytes: 0,
+            counts: Vec::new(),
+            kinds: BTreeMap::new(),
+        };
+        let (frames, counts) = accord_first_frames(&plan);
+        assert_eq!(frames.len(), 1, "only the row goes");
+        assert!(matches!(&frames[0], Frame::Row { .. }));
+        assert_eq!(counts, vec![(TOKEN_ACCORD_OBJECT_TOO_LARGE, 1)]);
+    }
+
+    /// A store that cut inside an object never gets half of it sent.
+    #[test]
+    fn a_cut_inside_an_object_drops_the_part_already_taken() {
+        let items = vec![
+            item(1, 0, 10),
+            object_item(2, 9, 10),
+            object_item(3, 9, 10),
+            object_item(4, 9, 10),
+        ];
+        let plan = guard_accord(set(items), 3, 1 << 20);
+        assert_eq!(ids(&plan), vec![1], "the object was cut inside: none of it");
+        assert!(plan.counts.contains(&(TOKEN_ACCORD_STORE_OVER_BOUND, 3)));
     }
 }

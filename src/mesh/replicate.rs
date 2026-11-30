@@ -63,7 +63,7 @@ use std::sync::Arc;
 
 use super::frame::{self, Frame, MAX_IDS_PER_FRAME, MAX_STATEMENT_LEN};
 use crate::store_port::{
-    Cursor, FeedItem, MayReceive, PeerRef, PutOutcome, RowId, Statement, StatementId,
+    Cursor, FeedItem, MayReceive, ObjectId, PeerRef, PutOutcome, RowId, Statement, StatementId,
 };
 
 /// Count: an advertised-or-not decision was `No`, so nothing was sent.
@@ -128,10 +128,45 @@ pub const TOKEN_ACCORD_ROW_APPLIED: &str = "mesh_accord_row_applied";
 /// Count: the store did not keep an accord `Row` (waiting or refused); normal
 /// replication carries it later if it can.
 pub const TOKEN_ACCORD_ROW_NOT_KEPT: &str = "mesh_accord_row_not_kept";
+/// Count (by amount): ids a repeating pass sent from the YOUNG range: class 0
+/// in full, and rows added since the previous pass began.
+pub const TOKEN_READVERTISE_IDS_YOUNG: &str = "mesh_readvertise_ids_young";
+/// Count (by amount): ids a repeating pass sent from its slice of the old
+/// range (classes 1 and 2).
+pub const TOKEN_READVERTISE_IDS_SLICE: &str = "mesh_readvertise_ids_slice";
+/// Count (by amount): how many passes the last full cycle over the old range
+/// took. Fires each time every class's slice has wrapped; a gauge in effect.
+pub const TOKEN_READVERTISE_CYCLE_PASSES: &str = "mesh_readvertise_cycle_passes";
+/// Count: a statement the store answered `Waiting` for was not held when its
+/// retry came, so it was wanted again. In the not-kept mode of the old door
+/// this is the one extra want; in the kept mode (the new door) it never fires.
+pub const TOKEN_WANT_AFTER_WAIT: &str = "mesh_want_after_wait";
+/// Count: a statement the store answered `Waiting` for turned out to be held
+/// (the new door keeps it and admits it by itself), so it was not wanted
+/// again.
+pub const TOKEN_ROW_WAIT_KEPT: &str = "mesh_row_wait_kept";
+/// Count: an accord `Object` frame arrived in the first-frames window and was
+/// handed to the store's `apply_object`.
+pub const TOKEN_ACCORD_OBJECT_RECEIVED: &str = "mesh_accord_object_received";
+/// Count: the store admitted an accord object (or already held it).
+pub const TOKEN_ACCORD_OBJECT_APPLIED: &str = "mesh_accord_object_applied";
+/// Count: the store refused an accord object for good.
+pub const TOKEN_ACCORD_OBJECT_REFUSED: &str = "mesh_accord_object_refused";
+/// Count: an accord object still answered a wait at the end of the window and
+/// was dropped.
+pub const TOKEN_ACCORD_OBJECT_DROPPED: &str = "mesh_accord_object_dropped";
+/// Count: an accord object past the window's bounds was dropped.
+pub const TOKEN_ACCORD_OBJECT_OVER_BOUND: &str = "mesh_accord_object_over_bound";
+/// Count: an `Object` frame outside the first-frames window was dropped.
+pub const TOKEN_ACCORD_OBJECT_OUTSIDE_WINDOW: &str = "mesh_accord_object_outside_window";
 /// Count: a `Have` carried a class byte above 2; it was read as 2.
 pub const TOKEN_HAVE_CLASS_UNKNOWN: &str = "mesh_have_class_unknown";
 /// Count: a frame that is not part of replication reached the session.
 pub const TOKEN_FRAME_IGNORED: &str = "mesh_frame_not_replication";
+
+/// Most accord objects (and waiting accord rows) a session buffers in the
+/// first-frames window. Their bytes are already inside the accord bound.
+const MAX_ACCORD_BUFFERED: usize = 8;
 
 /// Limits and timings of one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +217,17 @@ pub struct ReplicateConfig {
     /// The interval doubles from `readvertise_ms` up to this and restarts
     /// from `readvertise_ms` after `LinkUp`. It never stops.
     pub readvertise_max_ms: u64,
+    /// Most old rows (classes 1 and 2 together) a repeating pass re-advertises
+    /// besides the young range and class 0, which are always whole. Each
+    /// pass takes one slice of the old range, from where the last slice
+    /// ended, wrapping at the end.
+    ///
+    /// With the defaults (4,096 rows, passes 600 s apart at the cap) a row
+    /// whose first copies were lost waits at most one full cycle for its next
+    /// repeat: about 100,000 / 4,096 = 25 passes, a little over four hours.
+    /// The short repeats (30 s after it first goes out, and on a new link)
+    /// still apply to every fresh row.
+    pub readvertise_slice: usize,
 }
 
 impl Default for ReplicateConfig {
@@ -206,6 +252,7 @@ impl Default for ReplicateConfig {
             serve_miss_retry_ms: 1_000,
             readvertise_ms: 30_000,
             readvertise_max_ms: 600_000,
+            readvertise_slice: 4_096,
         }
     }
 }
@@ -270,6 +317,13 @@ pub enum Event<'a> {
         /// What the store did.
         outcome: PutOutcome,
     },
+    /// The answer to `Action::ApplyObject`.
+    AppliedObject {
+        /// The object applied.
+        object_id: ObjectId,
+        /// What the store did.
+        outcome: PutOutcome,
+    },
     /// The store admitted something new, or an audience changed.
     StoreChanged,
     /// The link to the peer is down.
@@ -329,6 +383,14 @@ pub enum Action {
         statement_id: StatementId,
         /// The bytes, untouched.
         bytes: Arc<[u8]>,
+    },
+    /// Offer these statements to the store as ONE object received from the
+    /// peer, and feed back `Event::AppliedObject`.
+    ApplyObject {
+        /// The object's id.
+        object_id: ObjectId,
+        /// The statements, untouched, in the order received.
+        statements: Vec<Arc<[u8]>>,
     },
     /// Telemetry: add `n` to this token's count.
     CountBy {
@@ -391,6 +453,7 @@ struct PageState {
     classes: BTreeMap<StatementId, u8>,
     yes: Vec<(StatementId, u8)>,
     more: bool,
+    slice: bool,
 }
 
 #[derive(Debug)]
@@ -417,6 +480,25 @@ struct Owed {
     due_ms: u64,
     attempts: u32,
     tried_at: u64,
+}
+
+/// An accord row received in the window, kept until it is resolved.
+#[derive(Debug)]
+struct AccordRow {
+    row_id: RowId,
+    id: StatementId,
+    bytes: Arc<[u8]>,
+    inflight: bool,
+    final_try: bool,
+}
+
+/// An accord object received in the window, kept until it is resolved.
+#[derive(Debug)]
+struct AccordObj {
+    id: ObjectId,
+    statements: Vec<Arc<[u8]>>,
+    inflight: bool,
+    final_try: bool,
 }
 
 #[derive(Debug)]
@@ -452,6 +534,21 @@ pub struct PeerSession {
     readv_due: u64,
     readv_interval: u64,
     in_pass: bool,
+    /// Per class (1 and 2): where the next slice of the old range starts.
+    /// A `LinkUp` does not reset it, or a flapping link would never cover the
+    /// old history.
+    slice_pos: [Option<Cursor>; 3],
+    /// Per class: this pass's slice, rows left to take.
+    slice_left: [Option<usize>; 3],
+    /// Per class: where the old range ends and the young range begins this
+    /// pass (the cursor when the previous pass began).
+    young_floor: [Option<Cursor>; 3],
+    /// Per class: the cursor when the latest pass began (next pass's floor).
+    floor_next: [Option<Cursor>; 3],
+    slice_turn: u8,
+    wrapped: [bool; 3],
+    cycle_passes: u64,
+    last_cycle_passes: u64,
     #[allow(clippy::option_option)]
     drop_rewind: Option<Option<Cursor>>,
     drop_rewind_at: u64,
@@ -470,7 +567,8 @@ pub struct PeerSession {
     accord_open: bool,
     accord_rows: usize,
     accord_bytes: usize,
-    accord_pending: BTreeSet<StatementId>,
+    accord_rows_buf: Vec<AccordRow>,
+    accord_objs: Vec<AccordObj>,
     page: Option<PageState>,
     retry: BTreeMap<StatementId, WaitItem>,
     asks: BTreeMap<StatementId, VecDeque<Purpose>>,
@@ -480,6 +578,9 @@ pub struct PeerSession {
     known_order: VecDeque<StatementId>,
     // want side
     checking: BTreeMap<StatementId, u8>,
+    /// Owed statements whose retry is waiting for the store's `has`: held
+    /// (kept by the store, do nothing) or not (want it again).
+    owed_checking: BTreeMap<StatementId, (u8, u32)>,
     backlog: [VecDeque<(StatementId, u32)>; 3],
     backlog_set: BTreeSet<StatementId>,
     owed: BTreeMap<StatementId, Owed>,
@@ -511,6 +612,14 @@ impl PeerSession {
             readv_due: 0,
             readv_interval: 0,
             in_pass: false,
+            slice_pos: [None; 3],
+            slice_left: [None; 3],
+            young_floor: [None; 3],
+            floor_next: [None; 3],
+            slice_turn: 1,
+            wrapped: [false; 3],
+            cycle_passes: 0,
+            last_cycle_passes: 0,
             drop_rewind: None,
             drop_rewind_at: 0,
             rewind_due: false,
@@ -525,7 +634,8 @@ impl PeerSession {
             accord_open: false,
             accord_rows: 0,
             accord_bytes: 0,
-            accord_pending: BTreeSet::new(),
+            accord_rows_buf: Vec::new(),
+            accord_objs: Vec::new(),
             page: None,
             retry: BTreeMap::new(),
             asks: BTreeMap::new(),
@@ -534,6 +644,7 @@ impl PeerSession {
             known_class: BTreeMap::new(),
             known_order: VecDeque::new(),
             checking: BTreeMap::new(),
+            owed_checking: BTreeMap::new(),
             backlog: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             backlog_set: BTreeSet::new(),
             owed: BTreeMap::new(),
@@ -557,6 +668,12 @@ impl PeerSession {
         self.wanted.len()
     }
 
+    /// How many passes the latest full cycle over the old range took, or 0
+    /// before one has completed.
+    pub fn last_cycle_passes(&self) -> u64 {
+        self.last_cycle_passes
+    }
+
     /// How many statements are owed: the store answered `Waiting` and kept
     /// nothing, so they are wanted again later.
     pub fn owed(&self) -> usize {
@@ -577,6 +694,7 @@ impl PeerSession {
 
     fn pending_wants(&self) -> usize {
         self.checking.len()
+            + self.owed_checking.len()
             + self.backlog.iter().map(VecDeque::len).sum::<usize>()
             + self.owed.len()
     }
@@ -603,11 +721,14 @@ impl PeerSession {
                 statement_id,
                 found,
             } => self.on_statement(statement_id, found, &mut a),
-            Event::Held { statement_id, has } => self.on_held(statement_id, has),
+            Event::Held { statement_id, has } => self.on_held(statement_id, has, &mut a),
             Event::Applied {
                 statement_id,
                 outcome,
             } => self.on_applied(statement_id, &outcome, &mut a),
+            Event::AppliedObject { object_id, outcome } => {
+                self.on_applied_object(object_id, &outcome, &mut a);
+            }
             Event::StoreChanged => self.on_store_changed(&mut a),
         }
         self.finish(&mut a);
@@ -622,7 +743,8 @@ impl PeerSession {
         self.accord_open = true;
         self.accord_rows = 0;
         self.accord_bytes = 0;
-        self.accord_pending.clear();
+        self.accord_rows_buf.clear();
+        self.accord_objs.clear();
         self.readv_interval = self.cfg.readvertise_ms;
         self.readv_due = self.now.saturating_add(self.readv_interval);
         self.set_more_all();
@@ -646,6 +768,17 @@ impl PeerSession {
         self.link_up = false;
         self.wanted.clear();
         self.checking.clear();
+        for (id, (class, attempts)) in std::mem::take(&mut self.owed_checking) {
+            self.owed.insert(
+                id,
+                Owed {
+                    class,
+                    due_ms: self.now,
+                    attempts,
+                    tried_at: self.now,
+                },
+            );
+        }
         self.batches.clear();
         self.get_q.clear();
         self.serving = 0;
@@ -685,11 +818,93 @@ impl PeerSession {
         count(a, TOKEN_ADVERTISE_REWIND);
     }
 
+    /// A pass reads class 0 whole, and for classes 1 and 2 the young range
+    /// (rows past last pass's floor) whole plus ONE slice of the old range,
+    /// alternating the class that gets the slice. `cursors_now` are the class
+    /// cursors as the pass begins: they become the next pass's floors.
+    fn plan_slices(&mut self, cursors_now: [Option<Cursor>; 3]) {
+        self.cycle_passes = self.cycle_passes.saturating_add(1);
+        let floors = self.floor_next;
+        self.floor_next = cursors_now;
+        self.slice_left = [None; 3];
+        #[allow(clippy::needless_range_loop)]
+        for c in 1..3usize {
+            // Young range: from the previous pass's floor to the end. With no
+            // floor yet (the first pass) that is the whole feed.
+            self.young_floor[c] = floors[c];
+            self.cclass[c] = floors[c];
+            if floors[c].is_none() {
+                // No old range: nothing to slice, nothing left to cover.
+                self.wrapped[c] = true;
+            }
+        }
+        if self.cfg.readvertise_slice == 0 {
+            return;
+        }
+        // The class whose turn it is takes the slice, unless its old range is
+        // empty; then the other does.
+        let first = usize::from(self.slice_turn.clamp(1, 2));
+        let other = 3 - first;
+        self.slice_turn = u8::try_from(other).unwrap_or(1);
+        let pick = [first, other]
+            .into_iter()
+            .find(|c| self.young_floor[*c].is_some());
+        if let Some(c) = pick {
+            self.slice_left[c] = Some(self.cfg.readvertise_slice);
+            self.cclass[c] = self.slice_pos[c];
+        }
+    }
+
+    /// One page of a slice was read: spend its budget, and when the slice is
+    /// done (or has reached the end of the old range) jump to the young range.
+    fn finish_slice_page(
+        &mut self,
+        c: usize,
+        last: Cursor,
+        taken: usize,
+        more: bool,
+        a: &mut Vec<Action>,
+    ) {
+        let Some(left) = self.slice_left[c] else {
+            return;
+        };
+        let left = left.saturating_sub(taken);
+        let reached = !more || self.young_floor[c].is_none_or(|f| last >= f);
+        if reached {
+            self.slice_pos[c] = None;
+            self.wrapped[c] = true;
+        } else if left == 0 {
+            self.slice_pos[c] = Some(last);
+        }
+        if reached || left == 0 {
+            self.slice_left[c] = None;
+            if !reached {
+                self.cclass[c] = self.young_floor[c];
+                self.class_more[c] = true;
+                self.feed_more = true;
+            }
+            if reached && self.wrapped[1] && self.wrapped[2] {
+                self.wrapped = [false; 3];
+                self.last_cycle_passes = self.cycle_passes;
+                a.push(Action::CountBy {
+                    token: TOKEN_READVERTISE_CYCLE_PASSES,
+                    n: self.cycle_passes,
+                });
+                self.cycle_passes = 0;
+            }
+        } else {
+            self.slice_left[c] = Some(left);
+        }
+    }
+
     fn tick(&mut self, now_ms: u64, a: &mut Vec<Action>) {
         self.now = self.now.max(now_ms);
         if !self.link_up {
             return;
         }
+        // The class cursors as this tick finds them: a pass that begins now
+        // makes them the next pass's young floors.
+        let cursors_at_tick = self.cclass;
         // Items dropped from a full retry set are read again on a slow timer.
         if self.drop_rewind.is_some()
             && self.now.saturating_sub(self.drop_rewind_at) >= self.cfg.readvertise_ms
@@ -716,6 +931,9 @@ impl PeerSession {
         {
             let from = self.readv_from;
             self.rewind(from, a);
+            if self.per_class {
+                self.plan_slices(cursors_at_tick);
+            }
             // A fallback to the single feed lasts only until a pass begins:
             // the pass asks for the per-class feed again.
             self.per_class = true;
@@ -727,7 +945,7 @@ impl PeerSession {
             );
             self.readv_due = self.now.saturating_add(self.readv_interval);
         }
-        self.release_due_owed();
+        self.release_due_owed(a);
         // Wants with no answer.
         let now = self.now;
         let timeout = self.cfg.want_timeout_ms;
@@ -779,7 +997,7 @@ impl PeerSession {
     }
 
     /// Move owed statements whose time has come back to the backlog.
-    fn release_due_owed(&mut self) {
+    fn release_due_owed(&mut self, a: &mut Vec<Action>) {
         let due: Vec<StatementId> = self
             .owed
             .iter()
@@ -788,9 +1006,11 @@ impl PeerSession {
             .collect();
         for id in due {
             if let Some(o) = self.owed.remove(&id) {
-                if self.backlog_set.insert(id) {
-                    self.queue_for(o.class).push_back((id, o.attempts));
-                }
+                // The store may have kept the statement after all (the new
+                // door stores a waiting statement as held). Ask before wanting
+                // it again, so the old and the new door both stay correct.
+                self.owed_checking.insert(id, (o.class, o.attempts));
+                a.push(Action::Has { statement_id: id });
             }
         }
     }
@@ -803,7 +1023,7 @@ impl PeerSession {
         for o in self.owed.values_mut() {
             o.due_ms = o.due_ms.min(o.tried_at.saturating_add(min));
         }
-        self.release_due_owed();
+        self.release_due_owed(a);
         if self.drop_rewind.is_some() {
             let spaced = self
                 .rewind_applied_at
@@ -882,7 +1102,10 @@ impl PeerSession {
             (None, self.cursor)
         };
         let ask_room = self.cfg.max_pending_asks.saturating_sub(self.ask_total);
-        let limit = self.cfg.feed_page_limit.min(ask_room);
+        let mut limit = self.cfg.feed_page_limit.min(ask_room);
+        if let Some(left) = class.and_then(|c| self.slice_left[usize::from(c)]) {
+            limit = limit.min(left);
+        }
         if limit == 0 {
             return;
         }
@@ -918,7 +1141,16 @@ impl PeerSession {
         self.feed_inflight = false;
         let Some(last) = items.last().map(|i| i.cursor) else {
             if let Some(c) = self.reading.take() {
-                self.class_more[usize::from(c)] = false;
+                let ci = usize::from(c);
+                self.class_more[ci] = false;
+                if self.slice_left[ci].take().is_some() {
+                    // The slice found nothing left in the old range: wrap, and
+                    // go on to the young range.
+                    self.slice_pos[ci] = None;
+                    self.wrapped[ci] = true;
+                    self.cclass[ci] = self.young_floor[ci];
+                    self.class_more[ci] = true;
+                }
                 self.feed_more = self.class_more.iter().any(|m| *m);
             } else {
                 self.feed_more = false;
@@ -937,6 +1169,9 @@ impl PeerSession {
                 .collect(),
             yes: Vec::new(),
             more,
+            slice: self
+                .reading
+                .is_some_and(|c| self.slice_left[usize::from(c)].is_some()),
         });
         for item in items {
             self.ask(item.statement_id, item.row_id, Purpose::Advertise, a);
@@ -1008,12 +1243,27 @@ impl PeerSession {
         let Some(page) = self.page.take() else {
             return;
         };
-        self.out_have.extend(page.yes);
+        let yes_n = page.yes.len() as u64;
+        self.out_have.extend(page.yes.iter().copied());
         let read_class = self.reading.take();
+        if self.in_pass {
+            let n = yes_n;
+            if n > 0 {
+                let token = if page.slice {
+                    TOKEN_READVERTISE_IDS_SLICE
+                } else {
+                    TOKEN_READVERTISE_IDS_YOUNG
+                };
+                a.push(Action::CountBy { token, n });
+            }
+        }
         if let Some(c) = read_class {
             self.cclass[usize::from(c)] = Some(page.last);
             self.class_more[usize::from(c)] = page.more;
             self.feed_more = self.class_more.iter().any(|m| *m);
+            if page.slice {
+                self.finish_slice_page(usize::from(c), page.last, page.classes.len(), page.more, a);
+            }
         } else {
             self.cursor = Some(page.last);
             self.feed_more = page.more;
@@ -1126,6 +1376,7 @@ impl PeerSession {
             || self.backlog_set.contains(id)
             || self.owed.contains_key(id)
             || self.checking.contains_key(id)
+            || self.owed_checking.contains_key(id)
             || self.given_up.contains(id)
     }
 
@@ -1152,7 +1403,16 @@ impl PeerSession {
         }
     }
 
-    fn on_held(&mut self, id: StatementId, has: bool) {
+    fn on_held(&mut self, id: StatementId, has: bool, a: &mut Vec<Action>) {
+        if let Some((class, attempts)) = self.owed_checking.remove(&id) {
+            if has {
+                count(a, TOKEN_ROW_WAIT_KEPT);
+            } else if self.backlog_set.insert(id) {
+                self.queue_for(class).push_back((id, attempts));
+                count(a, TOKEN_WANT_AFTER_WAIT);
+            }
+            return;
+        }
         let Some(class) = self.checking.remove(&id) else {
             return;
         };
@@ -1347,7 +1607,13 @@ impl PeerSession {
         }
         self.accord_rows += 1;
         self.accord_bytes += statement.len();
-        self.accord_pending.insert(id);
+        self.accord_rows_buf.push(AccordRow {
+            row_id: row_from_wire(row_id),
+            id,
+            bytes: Arc::clone(statement),
+            inflight: true,
+            final_try: false,
+        });
         count(a, TOKEN_ACCORD_ROW_RECEIVED);
         a.push(Action::Apply {
             row_id: row_from_wire(row_id),
@@ -1356,21 +1622,170 @@ impl PeerSession {
         });
     }
 
-    fn on_applied(&mut self, id: StatementId, outcome: &PutOutcome, a: &mut Vec<Action>) {
-        if self.accord_pending.remove(&id) && !self.wanted.contains_key(&id) {
-            let kept = matches!(
-                outcome,
-                PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. }
-            );
-            count(
-                a,
-                if kept {
-                    TOKEN_ACCORD_ROW_APPLIED
-                } else {
-                    TOKEN_ACCORD_ROW_NOT_KEPT
-                },
-            );
+    /// An accord `Object` frame. In the first-frames window it is handed to
+    /// the store's `apply_object`; otherwise it is dropped and counted.
+    fn on_accord_object(
+        &mut self,
+        object_id: frame::ObjectId,
+        statements: &[Arc<[u8]>],
+        a: &mut Vec<Action>,
+    ) {
+        if !self.accord_open {
+            count(a, TOKEN_ACCORD_OBJECT_OUTSIDE_WINDOW);
             return;
+        }
+        let bytes: usize = statements.iter().map(|b| b.len()).sum();
+        if self.accord_rows.saturating_add(statements.len()) > super::accord::MAX_ACCORD_STATEMENTS
+            || self.accord_bytes.saturating_add(bytes) > super::accord::MAX_ACCORD_BYTES
+            || self.accord_objs.len() >= MAX_ACCORD_BUFFERED
+        {
+            count(a, TOKEN_ACCORD_OBJECT_OVER_BOUND);
+            return;
+        }
+        self.accord_rows += statements.len();
+        self.accord_bytes += bytes;
+        let id = ObjectId(object_id.0);
+        self.accord_objs.push(AccordObj {
+            id,
+            statements: statements.to_vec(),
+            inflight: true,
+            final_try: false,
+        });
+        count(a, TOKEN_ACCORD_OBJECT_RECEIVED);
+        a.push(Action::ApplyObject {
+            object_id: id,
+            statements: statements.to_vec(),
+        });
+    }
+
+    /// Offer every accord object that is waiting once more.
+    fn reoffer_accord_objects(&mut self, a: &mut Vec<Action>) {
+        for o in &mut self.accord_objs {
+            if !o.inflight && !o.final_try {
+                o.inflight = true;
+                a.push(Action::ApplyObject {
+                    object_id: o.id,
+                    statements: o.statements.clone(),
+                });
+            }
+        }
+    }
+
+    /// Offer every accord row that answered a wait once more.
+    fn reoffer_accord_rows(&mut self, a: &mut Vec<Action>) {
+        for r in &mut self.accord_rows_buf {
+            if !r.inflight && !r.final_try {
+                r.inflight = true;
+                a.push(Action::Apply {
+                    row_id: r.row_id,
+                    statement_id: r.id,
+                    bytes: Arc::clone(&r.bytes),
+                });
+            }
+        }
+    }
+
+    fn on_accord_row_applied(&mut self, pos: usize, outcome: &PutOutcome, a: &mut Vec<Action>) {
+        let kept = matches!(
+            outcome,
+            PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. }
+        );
+        let retryable = matches!(
+            outcome,
+            PutOutcome::Waiting { .. }
+                | PutOutcome::Refused {
+                    retryable: true,
+                    ..
+                }
+        );
+        if kept {
+            self.accord_rows_buf.remove(pos);
+            count(a, TOKEN_ACCORD_ROW_APPLIED);
+            // A row that is in may be what a waiting object cites.
+            self.reoffer_accord_objects(a);
+        } else if retryable && !self.accord_rows_buf[pos].final_try {
+            self.accord_rows_buf[pos].inflight = false;
+        } else {
+            self.accord_rows_buf.remove(pos);
+            count(a, TOKEN_ACCORD_ROW_NOT_KEPT);
+        }
+    }
+
+    fn on_applied_object(&mut self, id: ObjectId, outcome: &PutOutcome, a: &mut Vec<Action>) {
+        let Some(pos) = self.accord_objs.iter().position(|o| o.id == id) else {
+            return;
+        };
+        let kept = matches!(
+            outcome,
+            PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. }
+        );
+        let retryable = matches!(
+            outcome,
+            PutOutcome::Waiting { .. }
+                | PutOutcome::Refused {
+                    retryable: true,
+                    ..
+                }
+        );
+        if kept {
+            self.accord_objs.remove(pos);
+            count(a, TOKEN_ACCORD_OBJECT_APPLIED);
+            // The rows that waited may have been waiting for this object.
+            self.reoffer_accord_rows(a);
+        } else if retryable {
+            if self.accord_objs[pos].final_try {
+                self.accord_objs.remove(pos);
+                count(a, TOKEN_ACCORD_OBJECT_DROPPED);
+            } else {
+                self.accord_objs[pos].inflight = false;
+            }
+        } else {
+            self.accord_objs.remove(pos);
+            count(a, TOKEN_ACCORD_OBJECT_REFUSED);
+        }
+    }
+
+    /// The first-frames window ends (the peer's first `Have`, `Want` or
+    /// `Miss`): everything still waiting is offered one last time and then
+    /// dropped if it still waits.
+    fn close_accord_window(&mut self, a: &mut Vec<Action>) {
+        if !self.accord_open {
+            return;
+        }
+        self.accord_open = false;
+        for o in &mut self.accord_objs {
+            o.final_try = true;
+        }
+        for r in &mut self.accord_rows_buf {
+            r.final_try = true;
+        }
+        for o in &mut self.accord_objs {
+            if !o.inflight {
+                o.inflight = true;
+                a.push(Action::ApplyObject {
+                    object_id: o.id,
+                    statements: o.statements.clone(),
+                });
+            }
+        }
+        for r in &mut self.accord_rows_buf {
+            if !r.inflight {
+                r.inflight = true;
+                a.push(Action::Apply {
+                    row_id: r.row_id,
+                    statement_id: r.id,
+                    bytes: Arc::clone(&r.bytes),
+                });
+            }
+        }
+    }
+
+    fn on_applied(&mut self, id: StatementId, outcome: &PutOutcome, a: &mut Vec<Action>) {
+        if let Some(pos) = self.accord_rows_buf.iter().position(|e| e.id == id) {
+            if !self.wanted.contains_key(&id) {
+                self.on_accord_row_applied(pos, outcome, a);
+                return;
+            }
         }
         let Some(w) = self.wanted.get_mut(&id) else {
             return;
@@ -1561,11 +1976,11 @@ impl PeerSession {
         }
         match frame {
             Frame::Have { entries } => {
-                self.accord_open = false;
+                self.close_accord_window(a);
                 self.on_have(entries, a);
             }
             Frame::Want { ids } => {
-                self.accord_open = false;
+                self.close_accord_window(a);
                 self.on_want(ids, a);
             }
             Frame::Row {
@@ -1573,11 +1988,15 @@ impl PeerSession {
                 statement_id,
                 statement,
             } => self.on_row(*row_id, *statement_id, statement, a),
+            Frame::Object {
+                object_id,
+                statements,
+            } => self.on_accord_object(*object_id, statements, a),
             Frame::Miss {
                 ids,
                 retry_after_ms,
             } => {
-                self.accord_open = false;
+                self.close_accord_window(a);
                 self.on_miss(ids, *retry_after_ms, a);
             }
             Frame::Hello { .. }
@@ -1881,6 +2300,14 @@ mod tests {
                             outcome,
                         },
                     );
+                    self.feed(who, Event::StoreChanged);
+                }
+                Action::ApplyObject {
+                    object_id,
+                    statements,
+                } => {
+                    let outcome = block_on(store.apply_object(&peer, &statements)).unwrap();
+                    self.feed(who, Event::AppliedObject { object_id, outcome });
                     self.feed(who, Event::StoreChanged);
                 }
                 Action::CountBy { token, n } => {
@@ -2410,7 +2837,17 @@ mod tests {
             let mut wanted_again = false;
             for _ in 0..30 {
                 now += 500;
-                let acts = s.on(Event::Tick { now_ms: now });
+                let mut acts = s.on(Event::Tick { now_ms: now });
+                // The retry asks the store first; it does not hold the row.
+                if acts
+                    .iter()
+                    .any(|x| matches!(x, Action::Has { statement_id } if *statement_id == id))
+                {
+                    acts.extend(s.on(Event::Held {
+                        statement_id: id,
+                        has: false,
+                    }));
+                }
                 if wants_in(&acts) == 1 {
                     wanted_again = true;
                     break;
@@ -3311,5 +3748,334 @@ mod tests {
         assert!(acts.contains(&Action::Count {
             token: TOKEN_ACCORD_ROW_NOT_KEPT
         }));
+    }
+
+    fn item32(n: u32, class: u8) -> FeedItem {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        FeedItem {
+            cursor: Cursor {
+                admitted_us: i64::from(n),
+                statement_id: id,
+            },
+            statement_id: StatementId(id),
+            row_id: RowId(id),
+            class,
+        }
+    }
+
+    fn slice_cfg(slice: usize) -> ReplicateConfig {
+        ReplicateConfig {
+            readvertise_ms: 2_000,
+            readvertise_max_ms: 2_000,
+            readvertise_slice: slice,
+            ..fast()
+        }
+    }
+
+    /// The ids (as numbers) and classes a pass advertised.
+    fn pass_ids(s: &mut PeerSession, items: &[FeedItem], now: u64) -> Vec<(u32, u8)> {
+        let acts = s.on(Event::Tick { now_ms: now });
+        let acts = play(s, items, acts);
+        classed(&acts)
+            .into_iter()
+            .filter_map(|(_, f)| match f {
+                Frame::Have { entries } => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .map(|e| {
+                (
+                    u32::from_be_bytes([e.id.0[0], e.id.0[1], e.id.0[2], e.id.0[3]]),
+                    e.class,
+                )
+            })
+            .collect()
+    }
+
+    /// Start a session on `items` and run its first pass (which is whole: the
+    /// old range is empty). Returns the session and the time of the last tick.
+    fn started(items: &[FeedItem], slice: usize) -> (PeerSession, u64) {
+        let mut s = PeerSession::new(peer_a(), slice_cfg(slice));
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        play(&mut s, items, first);
+        let whole = pass_ids(&mut s, items, 2_000);
+        assert_eq!(whole.len(), items.len(), "the first pass is whole");
+        (s, 2_000)
+    }
+
+    /// Catches an old row that is never repeated: every row is re-advertised
+    /// within one full cycle of passes, each pass sends at most the slice,
+    /// and the cycle length is reported. Property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn every_old_row_is_re_advertised_within_one_full_cycle_and_a_pass_sends_at_most_a_slice() {
+        let items: Vec<FeedItem> = (1..=20).map(|n| item32(n, 2)).collect();
+        let (mut s, mut now) = started(&items, 4);
+        let mut seen = BTreeSet::new();
+        for _ in 0..5 {
+            now += 2_000;
+            let ids = pass_ids(&mut s, &items, now);
+            assert!(ids.len() <= 4, "{ids:?}");
+            seen.extend(ids.into_iter().map(|(n, _)| n));
+        }
+        assert_eq!(seen, (1..=20).collect::<BTreeSet<u32>>());
+        // 20 rows in slices of 4: the cycle takes 5 slice passes.
+        let cycle = s.last_cycle_passes();
+        assert!((5..=7).contains(&cycle), "{cycle}");
+    }
+
+    /// Catches class 0 being sliced: it is re-advertised whole in every pass.
+    /// Property: NoAdvertisedRowAbandoned, RequiredBeforeAnyWalk.
+    #[test]
+    fn class_0_is_re_advertised_in_full_in_every_pass() {
+        let mut items: Vec<FeedItem> = (1..=3).map(|n| item32(n, 0)).collect();
+        items.extend((10..=40).map(|n| item32(n, 2)));
+        let (mut s, mut now) = started(&items, 4);
+        for _ in 0..6 {
+            now += 2_000;
+            let ids = pass_ids(&mut s, &items, now);
+            let zeros: Vec<u32> = ids
+                .iter()
+                .filter(|(_, c)| *c == 0)
+                .map(|(n, _)| *n)
+                .collect();
+            assert_eq!(zeros, vec![1, 2, 3], "{ids:?}");
+            assert!(ids.len() <= 3 + 4);
+        }
+    }
+
+    /// Catches a slice position reset by a new link: a link that flaps every
+    /// pass must still cover the whole history. Property:
+    /// NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_link_that_flaps_every_pass_still_covers_the_whole_history() {
+        let items: Vec<FeedItem> = (1..=20).map(|n| item32(n, 2)).collect();
+        let (mut s, mut now) = started(&items, 4);
+        let mut seen = BTreeSet::new();
+        for _ in 0..5 {
+            s.on(Event::LinkDown);
+            now += 100;
+            let up = s.on(Event::LinkUp { now_ms: now });
+            play(&mut s, &items, up);
+            now += 2_000;
+            seen.extend(pass_ids(&mut s, &items, now).into_iter().map(|(n, _)| n));
+        }
+        assert_eq!(seen, (1..=20).collect::<BTreeSet<u32>>());
+    }
+
+    /// Catches a pass that costs O(feed): with 20,000 rows and nothing new, a
+    /// pass sends at most one slice plus class 0.
+    #[test]
+    fn with_20000_rows_and_nothing_new_a_pass_sends_at_most_a_slice_plus_class_0() {
+        let mut items: Vec<FeedItem> = (1..=5).map(|n| item32(n, 0)).collect();
+        items.extend((100..20_100).map(|n| item32(n, 2)));
+        let (mut s, mut now) = started(&items, 4_096);
+        for _ in 0..3 {
+            now += 2_000;
+            let ids = pass_ids(&mut s, &items, now);
+            assert!(ids.len() <= 4_096 + 5, "{}", ids.len());
+            assert!(ids.len() >= 5);
+        }
+    }
+
+    /// Catches rows added since the last pass waiting for the slice: the young
+    /// range is repeated whole.
+    #[test]
+    fn rows_added_since_the_last_pass_are_repeated_whole() {
+        let mut items: Vec<FeedItem> = (1..=20).map(|n| item32(n, 2)).collect();
+        let (mut s, mut now) = started(&items, 4);
+        now += 2_000;
+        pass_ids(&mut s, &items, now);
+        items.extend((21..=30).map(|n| item32(n, 2)));
+        let acts = s.on(Event::StoreChanged);
+        play(&mut s, &items, acts);
+        now += 2_000;
+        let ids: BTreeSet<u32> = pass_ids(&mut s, &items, now)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert!((21..=30).all(|n| ids.contains(&n)), "{ids:?}");
+        assert!(ids.len() <= 10 + 4, "{ids:?}");
+    }
+
+    /// Replication must be right on both sides of the store's switch: the old
+    /// door does NOT keep a waiting statement (it must be wanted again after
+    /// its dependency lands), the new door KEEPS it as held and admits it by
+    /// itself. A route row ordered before its key record ends up held in both
+    /// modes, with at most one extra Want in the not-kept mode and none in the
+    /// kept mode. Property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_waiting_route_row_ends_up_held_in_both_modes_with_at_most_one_extra_want() {
+        for kept in [false, true] {
+            let mut net = Net::new();
+            net.n[B].store.set_waiting_kept(kept);
+            let key: &[u8] = b"key record of the signer";
+            let route: &[u8] = b"route row signed by that key";
+            let key_row = net.n[A].store.ids_for(key).unwrap().1;
+            let route_row = net.n[A].store.ids_for(route).unwrap().1;
+            net.n[B]
+                .store
+                .wait_until(route_row, crate::store_port::WaitKind::MissingRow(key_row));
+            let (route_id, _) = net.put(A, route);
+            let (key_id, _) = net.put(A, key);
+            net.link_up();
+            net.run_ticks(30);
+            assert!(net.ids(B).contains(&key_id), "kept={kept}");
+            assert!(net.ids(B).contains(&route_id), "kept={kept}");
+            let held = block_on(net.n[B].store.get(&route_id)).unwrap().is_some();
+            assert!(held, "kept={kept}");
+            let wants = net.wants_naming(B, route_id);
+            let after = net.count(B, TOKEN_WANT_AFTER_WAIT);
+            if kept {
+                assert_eq!(wants, 1, "the new door keeps it: no extra want");
+                assert_eq!(after, 0);
+                assert!(net.count(B, TOKEN_ROW_WAIT_KEPT) >= 1);
+            } else {
+                assert!((1..=2).contains(&wants), "{wants}");
+                assert_eq!(after, wants - 1);
+            }
+            assert_eq!(net.count(B, TOKEN_ROW_REFUSED), 0);
+            assert_eq!(net.n[B].s.owed(), 0, "kept={kept}");
+        }
+    }
+
+    fn object_frame(n: u8, parts: &[&[u8]]) -> Frame {
+        Frame::Object {
+            object_id: frame::ObjectId([n; 32]),
+            statements: parts.iter().map(|b| Arc::from(*b)).collect(),
+        }
+    }
+
+    /// An object waits (a cited row is not held yet), the cited row arrives
+    /// and is admitted, the object is offered again and admitted. At the
+    /// window's end a still-waiting object is dropped and counted.
+    /// Property: AccordReachesAStranger.
+    #[test]
+    fn an_object_that_waits_is_offered_again_after_a_row_is_admitted_and_dropped_at_the_end() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let f = object_frame(7, &[b"one", b"two"]);
+        let acts = s.on(Event::Frame {
+            frame: &f,
+            now_ms: 1,
+        });
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::ApplyObject { statements, .. } if statements.len() == 2)));
+        let oid = ObjectId([7; 32]);
+        let wait = PutOutcome::Waiting {
+            on: crate::store_port::WaitKind::MissingRow(RowId([1; 32])),
+        };
+        s.on(Event::AppliedObject {
+            object_id: oid,
+            outcome: wait.clone(),
+        });
+        // A later accord row is admitted: the object is offered again.
+        let row = Frame::Row {
+            row_id: frame::RowId([1; 32]),
+            statement_id: frame::StatementId([1; 32]),
+            statement: Arc::from(&b"cited"[..]),
+        };
+        s.on(Event::Frame {
+            frame: &row,
+            now_ms: 2,
+        });
+        let acts = s.on(Event::Applied {
+            statement_id: StatementId([1; 32]),
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+        // It still waits; the window ends: one last offer, then dropped.
+        s.on(Event::AppliedObject {
+            object_id: oid,
+            outcome: wait.clone(),
+        });
+        let have = Frame::Have { entries: vec![] };
+        let acts = s.on(Event::Frame {
+            frame: &have,
+            now_ms: 3,
+        });
+        assert!(acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+        let acts = s.on(Event::AppliedObject {
+            object_id: oid,
+            outcome: wait,
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_OBJECT_DROPPED
+        }));
+        // Nothing is left to offer.
+        let acts = s.on(Event::StoreChanged);
+        assert!(!acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+    }
+
+    /// A row that answered a wait in the window is offered once more after an
+    /// object is admitted; a terminal refusal of an object is counted and it
+    /// is dropped; an Object after the window is dropped and counted.
+    /// Property: AccordReachesAStranger.
+    #[test]
+    fn a_waiting_row_is_offered_after_an_object_a_refused_object_is_dropped_and_a_late_one_too() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let row = Frame::Row {
+            row_id: frame::RowId([1; 32]),
+            statement_id: frame::StatementId([1; 32]),
+            statement: Arc::from(&b"needs the bundle"[..]),
+        };
+        s.on(Event::Frame {
+            frame: &row,
+            now_ms: 1,
+        });
+        s.on(Event::Applied {
+            statement_id: StatementId([1; 32]),
+            outcome: PutOutcome::Waiting {
+                on: crate::store_port::WaitKind::MissingRow(RowId([9; 32])),
+            },
+        });
+        let f = object_frame(7, &[b"bundle"]);
+        s.on(Event::Frame {
+            frame: &f,
+            now_ms: 2,
+        });
+        let acts = s.on(Event::AppliedObject {
+            object_id: ObjectId([7; 32]),
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::Apply { statement_id, .. } if statement_id.0[0] == 1)));
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_OBJECT_APPLIED
+        }));
+        // A terminal refusal.
+        let g = object_frame(8, &[b"bad bundle"]);
+        s.on(Event::Frame {
+            frame: &g,
+            now_ms: 3,
+        });
+        let acts = s.on(Event::AppliedObject {
+            object_id: ObjectId([8; 32]),
+            outcome: PutOutcome::Refused {
+                name: crate::store_port::RefusalName::new("bad"),
+                retryable: false,
+            },
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_OBJECT_REFUSED
+        }));
+        // After the window.
+        let have = Frame::Have { entries: vec![] };
+        s.on(Event::Frame {
+            frame: &have,
+            now_ms: 4,
+        });
+        let late = object_frame(9, &[b"late"]);
+        let acts = s.on(Event::Frame {
+            frame: &late,
+            now_ms: 5,
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_OBJECT_OUTSIDE_WINDOW
+        }));
+        assert!(!acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
     }
 }
