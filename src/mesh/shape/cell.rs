@@ -1465,4 +1465,92 @@ mod tests {
             }
         }
     }
+
+    fn to_hex(b: &[u8]) -> String {
+        use std::fmt::Write as _;
+        b.iter().fold(String::new(), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
+    }
+
+    struct FillEe;
+    impl RngCore for FillEe {
+        fn next_u32(&mut self) -> u32 {
+            0
+        }
+        fn next_u64(&mut self) -> u64 {
+            0
+        }
+        fn fill_bytes(&mut self, d: &mut [u8]) {
+            d.fill(0xEE);
+        }
+        fn try_fill_bytes(&mut self, d: &mut [u8]) -> Result<(), rand::Error> {
+            d.fill(0xEE);
+            Ok(())
+        }
+    }
+
+    const KAT_CELL: &str = "01010016000300020102010100030000000a0304050102000106eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const KAT_COVER: &str = "00010000eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const KAT_CSHO: &str = "4353484f01000301057800000af001f400000258";
+    const KAT_CSHC: &str = "4353484301030102";
+    const KAT_CSHR: &str = "435348520101020304010909090909090909090909090909090909090909090909090909090909090909000000020708";
+
+    /// Catches a known-answer in `SHAPING_WIRE_FORMS.md` that the code does
+    /// not produce: each form is encoded from its golden input and compared
+    /// with the literal, and the document must carry exactly that literal.
+    #[test]
+    fn the_known_answers_in_the_wire_forms_document_are_what_the_code_encodes() {
+        let doc = include_str!("../../../SHAPING_WIRE_FORMS.md");
+        let cell = ShapedCell::Data(vec![
+            Segment::whole(CellLane::Contact, vec![1, 2]),
+            Segment {
+                lane: CellLane::Sync,
+                first: true,
+                last: false,
+                total: Some(10),
+                payload: vec![3, 4, 5],
+            },
+            Segment {
+                lane: CellLane::Sync,
+                first: false,
+                last: true,
+                total: None,
+                payload: vec![6],
+            },
+        ]);
+        assert_eq!(
+            to_hex(&cell.encode(MIN_CELL_BYTES, &mut FillEe).unwrap()),
+            KAT_CELL
+        );
+        assert_eq!(
+            to_hex(
+                &ShapedCell::Cover
+                    .encode(MIN_CELL_BYTES, &mut FillEe)
+                    .unwrap()
+            ),
+            KAT_COVER
+        );
+        assert_eq!(to_hex(&good_offer().encode().unwrap()), KAT_CSHO);
+        let slots = SlotReport {
+            free_slots: 3,
+            inbound_dials: 0x0102,
+        };
+        assert_eq!(to_hex(&slots.encode()), KAT_CSHC);
+        let referral = Referral {
+            entries: vec![ReferralEntry {
+                free_slots: 2,
+                inbound_dials: 0x0304,
+                rows: vec![(RowId([9; 32]), Arc::from(vec![7u8, 8]))],
+            }],
+        };
+        assert_eq!(
+            to_hex(&referral.encode_within(MAX_REFERRAL_BYTES).unwrap().0),
+            KAT_CSHR
+        );
+        for lit in [KAT_CELL, KAT_COVER, KAT_CSHO, KAT_CSHC, KAT_CSHR] {
+            assert!(doc.contains(&format!("`{lit}`")), "document lacks {lit}");
+        }
+    }
 }
