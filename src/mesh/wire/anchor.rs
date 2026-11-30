@@ -114,7 +114,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::mesh::anchor::{
-    run_query, Anchor, AnchorAction, DialAnchor, Event, QueryAnswer, STORE_CORRUPT,
+    run_query, Anchor, AnchorAction, DialAnchor, Event, QueryAnswer, PEER_MISMATCH, STORE_CORRUPT,
 };
 use crate::mesh::link::{Destination, LinkError, LinkHandle, LinkLayer, PeerKeys};
 use crate::store_port::{
@@ -285,6 +285,10 @@ struct CodeDial {
     /// The plain hello was put to the core already. A runtime that holds the
     /// hello and offers it again is asking again, not sending a second one.
     hello_seen: bool,
+    /// The peer the link keyed to. A promotion re-keys the same link and the
+    /// runtime says so again: the same peer is the same answer, another peer
+    /// closes.
+    keyed: Option<PeerRef>,
 }
 
 #[derive(Default)]
@@ -508,6 +512,7 @@ impl CodeAnchors {
                 wake_ms: None,
                 closed: None,
                 hello_seen: false,
+                keyed: None,
             },
         );
         st.notify(Some(link), CodeDialStatus::Dialling);
@@ -575,12 +580,24 @@ impl CodeAnchors {
         if let Some((token, _)) = d.closed {
             return Verdict::Close { token };
         }
+        if let Some(k) = &d.keyed {
+            if k == peer {
+                return Verdict::Proceed { peer: peer.clone() };
+            }
+            st.close(link, PEER_MISMATCH, now_ms);
+            return Verdict::Close {
+                token: PEER_MISMATCH,
+            };
+        }
         let acts = d.anchor.on(Event::Keyed { peer: peer.clone() });
         for a in acts {
             if let AnchorAction::Close { token } = a {
                 st.close(link, token, now_ms);
                 return Verdict::Close { token };
             }
+        }
+        if let Some(d) = st.dials.get_mut(&link) {
+            d.keyed = Some(peer.clone());
         }
         st.set_status(link, CodeDialStatus::Keyed);
         Verdict::Proceed { peer: peer.clone() }
@@ -1340,5 +1357,33 @@ mod tests {
             Some(&1)
         );
         assert!(w.hook.is_empty(), "no dial is held");
+    }
+
+    /// Catches a promotion that re-keys the same link and says so again being
+    /// closed as "keyed before anchored": the same peer twice is the same
+    /// answer, and another peer is still a mismatch.
+    #[tokio::test]
+    async fn the_same_peer_keyed_twice_is_one_answer_and_another_peer_still_closes() {
+        let mut w = world();
+        let link = dialled(&mut w).await;
+        w.store
+            .program_anchor(AnchorOutcome::Anchored { peer: bob() });
+        w.hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0)
+            .await;
+        let first = w.hook.on_keyed(link, &bob(), T0 + 1);
+        assert_eq!(first, Verdict::Proceed { peer: bob() });
+        assert_eq!(
+            w.hook.on_keyed(link, &bob(), T0 + 2),
+            Verdict::Proceed { peer: bob() },
+            "a re-key of the same link"
+        );
+        assert!(w.hook.refusal_counts().is_empty());
+        assert_eq!(
+            w.hook.on_keyed(link, &carol(), T0 + 3),
+            Verdict::Close {
+                token: PEER_MISMATCH
+            }
+        );
     }
 }
