@@ -12,14 +12,17 @@ released line (see [The released line](#the-released-line)).
 
 1. 47 runs on persist v62 (candidate `76ec0c57`) and CIRISVerify 23.8.1, with a new signed-row
    form, `ceg-row/2`, carried as opaque bytes. There is no JSON between nodes.
-2. On `work/47.0`: binary frames, the link handshake and seal, link keys, the device-join
-   request door, and the store port with an in-memory store, each with tests.
-3. On unmerged `s47/*` branches: the Reticulum link layer, link bring-up, the dial policy,
-   replication, the runtime, the real-store adapter, room keys, the mailbox, and call pieces.
-4. Designed and not built: shaping, direct links, large files, hidden groups, and the field
-   hardening the old driver carried.
+2. Driven by the runtime (`Mesh::start`): the Reticulum link layer and its hardening, the
+   dial policy, link bring-up with the handshake and seal, replication (class 0 first, the
+   accord set in the first frame), the device-join door, and typed telemetry.
+3. Built with their own tests but not yet called by the runtime: the persist adapter, room
+   keys, the mailbox, calls, the shaper, the direct-link policy, the blob plane, admission and
+   the pairing code.
+4. **On the real persist store a node does not start at this revision**: the adapter serves 8
+   of the store port's 33 verbs and not the node's own route. Every runtime witness runs on the
+   in-memory store.
 5. Every feature returns before the 47.0 tag, except those the steward retired. Each one's
-   status is in [`docs/FEATURES.md`](docs/FEATURES.md).
+   state (driven, built or absent) is in [`docs/FEATURES.md`](docs/FEATURES.md).
 
 ## How the layers fit
 
@@ -51,14 +54,14 @@ released line (see [The released line](#the-released-line)).
 
 ## Cargo features
 
-Declared in `Cargo.toml` on `work/47.0`:
+Declared in `Cargo.toml`:
 
 | Feature | What it does in 47 |
 |---|---|
-| `transport-reticulum` | The Reticulum link layer over leviculum. Its seven sub-features (`-auto`, `-tcp-server`, `-tcp-client`, `-udp`, `-local`, `-rnode`, `-i2p`) are declared; only TCP is built |
+| `transport-reticulum` | The Reticulum link layer over leviculum, with every interface under this one gate: TCP server and client and UDP (traffic tested), Auto (discovery tested where the host has multicast), Local, Pipe and I2P (build only), and RNode, serial, KISS and AX.25 KISS (build only, never tested against hardware). There is no per-interface feature and no packet-radio feature |
+| `rooms-mls` | The lifted MLS room code (`src/rooms/mls/`); off by default, not on the day-one path |
 | `mesh-harness` | A tracing subscriber for harness runs |
 | `test-anchor` | The test trust anchor of persist and CIRISVerify; never in production |
-| `debug-tools`, `holonomic-consent-decay`, `transport-packet-radio`, `codec-fountain`, `codec-av1`, `codec-opus`, `codec-default` | Declared with no code behind them in 47 |
 
 The default feature set is empty.
 
