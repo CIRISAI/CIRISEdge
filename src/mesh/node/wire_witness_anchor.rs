@@ -377,7 +377,15 @@ async fn node_a_code_with_bs_keys_dials_b_with_no_route_heard_and_the_link_keys(
     })
     .await;
     let keyed = w.rec.keyed.lock().unwrap().clone();
-    assert_eq!(keyed, vec![(w.b.dest, w.b.keys)], "dialled with B's keys");
+    // Every keyed dial of B carries B's keys, and the code dial made the first.
+    // (The dial policy may redial B once the route is learned, before the code
+    // link is attributed; the duplicate-link tie-break closes the spare, so
+    // more than one keyed dial is not a fault, a dial with other keys is.)
+    assert!(!keyed.is_empty(), "no keyed dial");
+    assert!(
+        keyed.iter().all(|k| *k == (w.b.dest, w.b.keys)),
+        "dialled with B's keys: {keyed:?}"
+    );
     assert_eq!(w.rec.plain.load(Ordering::SeqCst), 0, "no plain dial");
     // The store was asked once, with B's hello, before anything was keyed.
     let calls = w.a.store.anchor_calls();
@@ -481,11 +489,24 @@ async fn node_a_store_whose_contact_code_verbs_are_unavailable_is_a_named_wait_a
     w.a.store.program_anchor(AnchorOutcome::Anchored {
         peer: w.b.me.clone(),
     });
-    eventually("the held dial goes through", || async {
-        w.ma.knows_peer(&w.b.me) && w.mb.knows_peer(&w.a.me)
-    })
-    .await;
-    done(w).await;
+    for _ in 0..600 {
+        if w.ma.knows_peer(&w.b.me) && w.mb.knows_peer(&w.a.me) {
+            return done(w).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    told(&w.ma, &mut seen);
+    panic!(
+        "the held dial never went through: status {:?}; a refusals {:?}; b refusals {:?}; \
+         a metrics {:?}; b metrics {:?}; notices {:?}; store asked {} times",
+        w.ma.sh.anchors.status(link),
+        w.ma.refusal_totals(),
+        w.mb.refusal_totals(),
+        w.ma.metrics_totals(),
+        w.mb.metrics_totals(),
+        seen,
+        w.a.store.anchor_calls().len(),
+    );
 }
 
 /// Would catch keys that do not make the destination being dialled anyway, or
