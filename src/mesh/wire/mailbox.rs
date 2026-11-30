@@ -87,6 +87,20 @@
 //!     `set_identity_recipients(Vec<[u8; 32]>)`; both write `MailInput`s to the
 //!     task's channel.
 //!
+//! PACING FOR `send_sealed`. A host that sends many envelopes must pace to
+//! these numbers, which exist to stop floods and are kept for 47.0:
+//! - at most 64 envelopes outstanding (sent and awaiting an ack)
+//!   (`max_outstanding`); the 65th gets `Outcome::NoRoute` with
+//!   `mesh_mail_outstanding_full`;
+//! - at most 20 envelopes a minute from one attributed link
+//!   (`per_link_per_window`), so a carrier or forwarder accepts no more than 20
+//!   a minute from this node over one link; the rest are refused `Refused`;
+//! - a `RoomBody` goes to up to 4 carrier links per recipient
+//!   (`max_carriers`), so N recipients make up to 4N frames.
+//! Room chat bodies are rows that replicate, not envelopes. What rides the
+//! mailbox to a whole room (invitations, binding flows) is rare, one envelope
+//! per recipient room key.
+//!
 //! Store verbs used: none by this file. `room_member` (item 7) is the
 //! runtime task's, and answers `Unknown` until the adapter serves it.
 
@@ -175,7 +189,9 @@ pub enum MailInput {
         /// The answer.
         member: Membership,
     },
-    /// The host's `send_sealed`.
+    /// The host's `send_sealed`. Pace to 64 outstanding, 20 a minute per
+    /// attributed link, and up to 4 carriers per recipient (see the pacing
+    /// note at the top of this file).
     Send {
         /// Names the envelope.
         id: [u8; 16],
