@@ -23,11 +23,18 @@
 //! 4. **Receive.** A `Row` that was not wanted is dropped and counted. A wanted
 //!    one goes to the store untouched. `Admitted` and `AlreadyHeld` free the
 //!    slot. `Held` frees the slot and books nothing against the peer.
-//!    A retryable refusal is wanted again after a backoff, up to
-//!    `max_retries`. A final refusal is counted and nothing is sent.
-//! 5. **Miss.** Free the slots and want again after the peer's hint, clamped.
+//!    A retryable refusal is wanted again after a backoff, with no cap. A final
+//!    refusal is counted and nothing is sent; it is the only thing that ends
+//!    an id for the session.
+//! 5. **Miss.** Free the slots and want again after the peer's hint, clamped,
+//!    and never give up: a `Miss` is "not available now".
 //! 6. **Timeout.** A want with no answer in `want_timeout_ms` is sent once
-//!    more, then dropped from the session.
+//!    more, then owed: wanted again with backoff for as long as the session
+//!    lives. A wanted statement is never dropped on timeout.
+//! 7. **Advertise never stalls.** When the retry set of `Waiting` items is
+//!    full, the feed keeps moving. The overflowing item is dropped from
+//!    memory and only the earliest place to read the feed again from is kept;
+//!    on `StoreChanged` and on a slow timer the feed is read again from there.
 //!
 //! The session never looks inside statement bytes and never computes an id.
 //!
@@ -81,14 +88,16 @@ pub const TOKEN_ROW_HELD: &str = "mesh_row_held";
 pub const TOKEN_ROW_REFUSED: &str = "mesh_row_refused";
 /// Count: a retryable refusal; the row will be wanted again.
 pub const TOKEN_ROW_RETRY: &str = "mesh_row_retry";
-/// Count: the retry cap was reached; the row is given up for this session.
-pub const TOKEN_ROW_GAVE_UP: &str = "mesh_row_gave_up";
+/// Count: a statement reached `max_retries` attempts. It keeps being tried at
+/// the capped backoff; this fires once, where the backoff stops doubling.
+pub const TOKEN_ROW_SLOW: &str = "mesh_row_slow";
 /// Count: a `Miss` arrived.
 pub const TOKEN_MISS_RECEIVED: &str = "mesh_miss_received";
 /// Count: a want timed out and was sent once more.
 pub const TOKEN_WANT_TIMEOUT_RETRY: &str = "mesh_want_timeout_retry";
-/// Count: a want timed out twice and was dropped from the session.
-pub const TOKEN_WANT_TIMEOUT_DROPPED: &str = "mesh_want_timeout_dropped";
+/// Count: a want timed out twice and is now owed: wanted again with backoff,
+/// for as long as the session lives.
+pub const TOKEN_WANT_TIMEOUT_OWED: &str = "mesh_want_timeout_owed";
 /// Count: a `Have` id was dropped because the backlog bound was hit.
 pub const TOKEN_HAVE_DROPPED: &str = "mesh_have_dropped";
 /// Count: a `Want` id was answered `Miss` at once because serving was full.
@@ -123,7 +132,8 @@ pub struct ReplicateConfig {
     pub max_owed: usize,
     /// Most ids remembered as given up or refused for this session.
     pub max_given_up: usize,
-    /// Retries after a retryable refusal or a `Miss` before giving up.
+    /// Attempts after which the backoff stops doubling and
+    /// `mesh_row_slow` fires once. Nothing is given up.
     pub max_retries: u32,
     /// Shortest wait before a re-want, in milliseconds.
     pub min_retry_ms: u64,
@@ -341,12 +351,6 @@ struct Owed {
     tried_at: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RetryWant {
-    due_ms: u64,
-    attempts: u32,
-}
-
 #[derive(Debug)]
 enum ServeItem {
     Getting,
@@ -362,6 +366,7 @@ struct Batch {
 
 /// The replication state for one peer link.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PeerSession {
     peer: PeerRef,
     cfg: ReplicateConfig,
@@ -371,6 +376,11 @@ pub struct PeerSession {
     cursor: Option<Cursor>,
     high_water: Option<Cursor>,
     unrefreshed: Option<(u64, Option<Cursor>)>,
+    #[allow(clippy::option_option)]
+    drop_rewind: Option<Option<Cursor>>,
+    drop_rewind_at: u64,
+    rewind_due: bool,
+    rewind_applied_at: Option<u64>,
     feed_more: bool,
     feed_inflight: bool,
     page: Option<PageState>,
@@ -382,7 +392,6 @@ pub struct PeerSession {
     checking: BTreeSet<StatementId>,
     backlog: VecDeque<(StatementId, u32)>,
     backlog_set: BTreeSet<StatementId>,
-    retry_wants: BTreeMap<StatementId, RetryWant>,
     owed: BTreeMap<StatementId, Owed>,
     wanted: BTreeMap<StatementId, WantState>,
     given_up: BTreeSet<StatementId>,
@@ -407,6 +416,10 @@ impl PeerSession {
             cursor: None,
             high_water: None,
             unrefreshed: None,
+            drop_rewind: None,
+            drop_rewind_at: 0,
+            rewind_due: false,
+            rewind_applied_at: None,
             feed_more: true,
             feed_inflight: false,
             page: None,
@@ -417,7 +430,6 @@ impl PeerSession {
             checking: BTreeSet::new(),
             backlog: VecDeque::new(),
             backlog_set: BTreeSet::new(),
-            retry_wants: BTreeMap::new(),
             owed: BTreeMap::new(),
             wanted: BTreeMap::new(),
             given_up: BTreeSet::new(),
@@ -458,7 +470,7 @@ impl PeerSession {
     }
 
     fn pending_wants(&self) -> usize {
-        self.checking.len() + self.backlog.len() + self.retry_wants.len() + self.owed.len()
+        self.checking.len() + self.backlog.len() + self.owed.len()
     }
 
     /// Feed one event; get back what to do.
@@ -533,7 +545,9 @@ impl PeerSession {
         if before < self.cursor {
             self.cursor = before;
         }
-        self.unrefreshed = None;
+        if self.unrefreshed.is_some_and(|(_, ub)| before <= ub) {
+            self.unrefreshed = None;
+        }
         self.feed_more = true;
         count(a, TOKEN_ADVERTISE_REWIND);
     }
@@ -543,25 +557,17 @@ impl PeerSession {
         if !self.link_up {
             return;
         }
+        // Items dropped from a full retry set are read again on a slow timer.
+        if self.drop_rewind.is_some()
+            && self.now.saturating_sub(self.drop_rewind_at) >= self.cfg.readvertise_ms
+        {
+            self.rewind_due = true;
+        }
         // Re-advertise the oldest fresh pages once.
         if self.page.is_none() && !self.feed_inflight {
             if let Some((at, before)) = self.unrefreshed {
                 if self.now.saturating_sub(at) >= self.cfg.readvertise_ms {
                     self.rewind(before, a);
-                }
-            }
-        }
-        // Timed re-wants that are due.
-        let due: Vec<StatementId> = self
-            .retry_wants
-            .iter()
-            .filter(|(_, r)| r.due_ms <= self.now)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in due {
-            if let Some(r) = self.retry_wants.remove(&id) {
-                if self.backlog_set.insert(id) {
-                    self.backlog.push_back((id, r.attempts));
                 }
             }
         }
@@ -581,8 +587,15 @@ impl PeerSession {
                 continue;
             };
             if w.retried {
+                let attempts = w.attempts;
                 self.wanted.remove(&id);
-                count(a, TOKEN_WANT_TIMEOUT_DROPPED);
+                let delay = backoff(
+                    self.cfg.min_retry_ms,
+                    attempts.saturating_add(1),
+                    self.cfg.max_retry_ms,
+                );
+                self.owe(id, attempts, delay, a);
+                count(a, TOKEN_WANT_TIMEOUT_OWED);
             } else {
                 w.retried = true;
                 w.sent_at = now;
@@ -620,6 +633,12 @@ impl PeerSession {
             o.due_ms = o.due_ms.min(o.tried_at.saturating_add(min));
         }
         self.release_due_owed();
+        if self.drop_rewind.is_some() {
+            let spaced = self
+                .rewind_applied_at
+                .is_none_or(|t| self.now.saturating_sub(t) >= self.cfg.min_retry_ms);
+            self.rewind_due |= spaced;
+        }
         self.feed_more = true;
         for item in self.retry.values_mut() {
             if !item.asking {
@@ -677,9 +696,8 @@ impl PeerSession {
         if !(self.link_up && self.feed_more && !self.feed_inflight && self.page.is_none()) {
             return;
         }
-        let retry_room = self.cfg.max_retry_set.saturating_sub(self.retry.len());
         let ask_room = self.cfg.max_pending_asks.saturating_sub(self.ask_total);
-        let limit = self.cfg.feed_page_limit.min(retry_room).min(ask_room);
+        let limit = self.cfg.feed_page_limit.min(ask_room);
         if limit == 0 {
             return;
         }
@@ -737,17 +755,30 @@ impl PeerSession {
         let Some(page) = self.page.as_mut() else {
             return;
         };
+        let page_before = page.before;
         match answer {
             MayReceive::Yes => page.yes.push(id),
             MayReceive::No(_) => count(a, TOKEN_ADVERTISE_WITHHELD),
             MayReceive::Waiting(_) => {
                 count(a, TOKEN_ADVERTISE_WAITING);
-                self.retry.entry(id).or_insert(WaitItem {
-                    row_id,
-                    due_ms: self.now.saturating_add(self.cfg.waiting_retry_ms),
-                    attempts: 0,
-                    asking: false,
-                });
+                if self.retry.len() >= self.cfg.max_retry_set && !self.retry.contains_key(&id) {
+                    // The retry set is full. Keep advancing; remember only the
+                    // earliest place to read the feed again from.
+                    let from = self
+                        .drop_rewind
+                        .map_or(page_before, |old| old.min(page_before));
+                    if self.drop_rewind.is_none() {
+                        self.drop_rewind_at = self.now;
+                    }
+                    self.drop_rewind = Some(from);
+                } else {
+                    self.retry.entry(id).or_insert(WaitItem {
+                        row_id,
+                        due_ms: self.now.saturating_add(self.cfg.waiting_retry_ms),
+                        attempts: 0,
+                        asking: false,
+                    });
+                }
             }
         }
         let Some(page) = self.page.as_mut() else {
@@ -818,7 +849,6 @@ impl PeerSession {
     fn known_want(&self, id: &StatementId) -> bool {
         self.wanted.contains_key(id)
             || self.backlog_set.contains(id)
-            || self.retry_wants.contains_key(id)
             || self.owed.contains_key(id)
             || self.checking.contains(id)
             || self.given_up.contains(id)
@@ -889,22 +919,22 @@ impl PeerSession {
         }
     }
 
-    /// Give up on, or schedule again, a statement that failed softly.
-    fn fail_soft(&mut self, id: StatementId, attempts: u32, delay_ms: u64, a: &mut Vec<Action>) {
+    /// Owe a statement: want it again after `delay_ms`, with no cap on the
+    /// number of tries. At `max_retries` tries the backoff stops doubling and
+    /// `mesh_row_slow` fires once.
+    fn owe(&mut self, id: StatementId, attempts: u32, delay_ms: u64, a: &mut Vec<Action>) {
         let attempts = attempts.saturating_add(1);
-        if attempts > self.cfg.max_retries {
-            self.remember_given_up(id);
-            count(a, TOKEN_ROW_GAVE_UP);
-        } else {
-            self.retry_wants.insert(
-                id,
-                RetryWant {
-                    due_ms: self.now.saturating_add(delay_ms),
-                    attempts,
-                },
-            );
-            count(a, TOKEN_ROW_RETRY);
+        if attempts == self.cfg.max_retries {
+            count(a, TOKEN_ROW_SLOW);
         }
+        self.owed.insert(
+            id,
+            Owed {
+                due_ms: self.now.saturating_add(delay_ms),
+                attempts,
+                tried_at: self.now,
+            },
+        );
     }
 
     fn remember_given_up(&mut self, id: StatementId) {
@@ -926,7 +956,13 @@ impl PeerSession {
             }
             let attempts = w.attempts;
             self.wanted.remove(&id);
-            self.fail_soft(id, attempts, delay, a);
+            let slow = backoff(
+                self.cfg.min_retry_ms,
+                attempts.saturating_add(1).min(self.cfg.max_retries.max(1)),
+                self.cfg.max_retry_ms,
+            );
+            self.owe(id, attempts, delay.max(slow), a);
+            count(a, TOKEN_ROW_RETRY);
         }
     }
 
@@ -979,16 +1015,12 @@ impl PeerSession {
                 self.wanted.remove(&id);
                 // Not kept and never a refusal: owed for as long as the
                 // session lives, with a backoff and no cap.
-                let attempts = attempts.saturating_add(1);
-                let delay = backoff(self.cfg.min_retry_ms, attempts, self.cfg.max_retry_ms);
-                self.owed.insert(
-                    id,
-                    Owed {
-                        due_ms: self.now.saturating_add(delay),
-                        attempts,
-                        tried_at: self.now,
-                    },
+                let delay = backoff(
+                    self.cfg.min_retry_ms,
+                    attempts.saturating_add(1).min(self.cfg.max_retries.max(1)),
+                    self.cfg.max_retry_ms,
                 );
+                self.owe(id, attempts, delay, a);
                 return;
             }
             PutOutcome::Refused { retryable, .. } => {
@@ -999,10 +1031,11 @@ impl PeerSession {
                 if *retryable {
                     let delay = backoff(
                         self.cfg.min_retry_ms,
-                        attempts.saturating_add(1),
+                        attempts.saturating_add(1).min(self.cfg.max_retries.max(1)),
                         self.cfg.max_retry_ms,
                     );
-                    self.fail_soft(id, attempts, delay, a);
+                    self.owe(id, attempts, delay, a);
+                    count(a, TOKEN_ROW_RETRY);
                 } else {
                     self.remember_given_up(id);
                     count(a, TOKEN_ROW_REFUSED);
@@ -1164,9 +1197,6 @@ impl PeerSession {
         }
         let mut t: Option<u64> = None;
         let mut note = |x: u64| t = Some(t.map_or(x, |y| y.min(x)));
-        for r in self.retry_wants.values() {
-            note(r.due_ms);
-        }
         for o in self.owed.values() {
             note(o.due_ms);
         }
@@ -1180,13 +1210,28 @@ impl PeerSession {
                     .saturating_add(1),
             );
         }
+        if self.drop_rewind.is_some() {
+            note(self.drop_rewind_at.saturating_add(self.cfg.readvertise_ms));
+        }
         if let Some((at, _)) = self.unrefreshed {
             note(at.saturating_add(self.cfg.readvertise_ms));
         }
         t
     }
 
+    fn apply_drop_rewind(&mut self, a: &mut Vec<Action>) {
+        if !(self.rewind_due && self.link_up && self.page.is_none() && !self.feed_inflight) {
+            return;
+        }
+        self.rewind_due = false;
+        if let Some(before) = self.drop_rewind.take() {
+            self.rewind_applied_at = Some(self.now);
+            self.rewind(before, a);
+        }
+    }
+
     fn finish(&mut self, a: &mut Vec<Action>) {
+        self.apply_drop_rewind(a);
         self.fill_slots(a);
         self.pump_feed(a);
         self.flush_haves(a);
@@ -1253,6 +1298,17 @@ mod tests {
         shuffle: bool,
         max_in_flight: [usize; 2],
         max_owed: [usize; 2],
+        rules: Vec<DropRule>,
+    }
+
+    /// Drop the frames of one kind from `from` that name `id`: let `skip`
+    /// through, then lose the next `remaining`.
+    struct DropRule {
+        from: usize,
+        want: bool,
+        id: StatementId,
+        skip: usize,
+        remaining: usize,
     }
 
     fn xorshift(state: &mut u64) -> u64 {
@@ -1305,6 +1361,7 @@ mod tests {
                 shuffle: false,
                 max_in_flight: [0, 0],
                 max_owed: [0, 0],
+                rules: Vec::new(),
             }
         }
 
@@ -1329,7 +1386,23 @@ mod tests {
                     let idx = self.sent;
                     self.sent += 1;
                     self.log.push((who, f.clone()));
-                    if self.drop_at != Some(idx) {
+                    let mut lost = self.drop_at == Some(idx);
+                    for r in &mut self.rules {
+                        let kind = match &f {
+                            Frame::Want { .. } => r.want,
+                            Frame::Have { .. } => !r.want,
+                            _ => continue,
+                        };
+                        if r.from == who && kind && names(&f, r.id) {
+                            if r.skip > 0 {
+                                r.skip -= 1;
+                            } else if r.remaining > 0 {
+                                r.remaining -= 1;
+                                lost = true;
+                            }
+                        }
+                    }
+                    if !lost {
                         self.wire.push((1 - who, f));
                     }
                 }
@@ -1578,7 +1651,8 @@ mod tests {
         assert_eq!(net.ids(B).len(), 1);
         assert!(net.count(A, TOKEN_ADVERTISE_WITHHELD) >= 1);
 
-        // Narrowed after the Have and before the Want is served.
+        // Narrowed after the Have and before the Want is served. B keeps asking
+        // (a Miss is never permanent), so run a fixed number of rounds.
         let mut net = Net::new();
         let (id, row) = net.put(A, b"was public");
         net.link_up();
@@ -1590,7 +1664,7 @@ mod tests {
             row,
             Audience::Keys(BTreeSet::from([PeerRef::new("urn:other")])),
         );
-        net.settle();
+        net.run_ticks(30);
         assert_eq!(net.rows_sent(A, id), 0);
         assert!(net.ids(B).is_empty());
         assert!(net
@@ -1780,35 +1854,173 @@ mod tests {
         assert!(net.max_in_flight[B] >= 1);
     }
 
-    /// Catches a feed reader that outruns a full retry set and drops the
-    /// items it cannot hold.
-    /// Spec: back-pressure stops the feed read; nothing owed is dropped.
+    /// Catches an advertiser that stalls behind permanently Waiting items,
+    /// or that loses them when the retry set overflows.
+    /// Spec: EveryWaitingIsRetried; advertising never stalls.
     #[test]
-    fn a_full_retry_set_stops_the_feed_read_and_loses_nothing() {
+    fn a_retry_set_full_of_waiting_items_never_stalls_advertising_and_loses_nothing() {
         let cfg = ReplicateConfig {
-            max_retry_set: 2,
-            feed_page_limit: 2,
+            max_retry_set: 3,
+            feed_page_limit: 8,
             ..fast()
         };
         let mut net = Net::with(IdRule::Sha256, cfg, fast());
         let dep = b"late dependency";
         let dep_row = net.n[A].store.ids_for(dep).unwrap().1;
-        for i in 0..4u8 {
+        for i in 0..13u8 {
             let bytes = [b'w', i, 5];
             let row = net.n[A].store.ids_for(&bytes).unwrap().1;
             net.n[A].store.hold_until(row, dep_row);
+            net.put(A, &bytes);
         }
-        for i in 0..4u8 {
-            net.put(A, &[b'w', i, 5]);
+        for i in 0..20u8 {
+            net.put(A, &[b'o', i, 6]);
         }
         net.link_up();
-        net.settle();
-        assert_eq!(net.n[A].s.waiting(), 2);
-        assert!(net.ids(B).is_empty());
+        net.run_ticks(30);
+        assert_eq!(net.ids(B).len(), 20, "the ordinary rows are advertised");
+        assert_eq!(net.n[A].s.waiting(), 3);
         net.put(A, dep);
-        net.settle();
-        assert_eq!(net.ids(B).len(), 5);
+        net.run_ticks(30);
+        assert_eq!(
+            net.ids(B).len(),
+            34,
+            "the waiting rows arrive once they can"
+        );
         assert_eq!(net.n[A].s.waiting(), 0);
+        assert!(net.count(A, TOKEN_ADVERTISE_REWIND) >= 1);
+    }
+
+    /// Catches a want that is dropped on timeout: the want, its retry and the
+    /// re-advertised Have are all lost, and the row must still arrive.
+    /// Spec: Converges under loss (Replication.tla, EnvLose); a wanted
+    /// statement is never forgotten.
+    #[test]
+    fn a_row_arrives_after_its_want_its_retry_and_its_re_advertised_have_are_lost() {
+        let mut net = Net::new();
+        let (id, _) = net.put(A, b"lost three times");
+        net.rules.push(DropRule {
+            from: B,
+            want: true,
+            id,
+            skip: 0,
+            remaining: 2,
+        });
+        net.rules.push(DropRule {
+            from: A,
+            want: false,
+            id,
+            skip: 1,
+            remaining: 1,
+        });
+        net.link_up();
+        net.settle();
+        assert!(net.ids(B).contains(&id));
+        assert_eq!(net.count(B, TOKEN_WANT_TIMEOUT_OWED), 1);
+        assert_eq!(net.n[B].s.owed(), 0);
+    }
+
+    /// Catches a Miss that is given up on: a server that answers Miss six
+    /// times and then serves must still deliver the row.
+    /// Spec: a Miss is "not available now", never permanent.
+    #[test]
+    fn a_server_that_misses_six_times_and_then_serves_still_delivers_the_row() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        let mut now = 0u64;
+        s.on(Event::LinkUp { now_ms: now });
+        let id = StatementId([5; 32]);
+        let wid = frame::StatementId([5; 32]);
+        let have = Frame::Have { ids: vec![wid] };
+        s.on(Event::Frame {
+            frame: &have,
+            now_ms: now,
+        });
+        s.on(Event::Held {
+            statement_id: id,
+            has: false,
+        });
+        let wants_in = |acts: &[Action]| {
+            acts.iter()
+                .filter(|a| matches!(a, Action::Send(Frame::Want { ids }) if ids.contains(&wid)))
+                .count()
+        };
+        let mut slow = 0;
+        for round in 0..6 {
+            let miss = Frame::Miss {
+                ids: vec![wid],
+                retry_after_ms: 100,
+            };
+            let acts = s.on(Event::Frame {
+                frame: &miss,
+                now_ms: now,
+            });
+            slow += acts
+                .iter()
+                .filter(|a| {
+                    **a == Action::Count {
+                        token: TOKEN_ROW_SLOW,
+                    }
+                })
+                .count();
+            // Tick forward until it is wanted again.
+            let mut wanted_again = false;
+            for _ in 0..30 {
+                now += 500;
+                let acts = s.on(Event::Tick { now_ms: now });
+                if wants_in(&acts) == 1 {
+                    wanted_again = true;
+                    break;
+                }
+            }
+            assert!(wanted_again, "not wanted again after miss {round}");
+        }
+        assert_eq!(slow, 1);
+        let row = Frame::Row {
+            row_id: frame::RowId([9; 32]),
+            statement_id: wid,
+            statement: Arc::from(&b"served at last"[..]),
+        };
+        let acts = s.on(Event::Frame {
+            frame: &row,
+            now_ms: now,
+        });
+        assert!(acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+        s.on(Event::Applied {
+            statement_id: id,
+            outcome: PutOutcome::Admitted,
+        });
+        assert_eq!(s.in_flight(), 0);
+        assert_eq!(s.owed(), 0);
+    }
+
+    /// Catches a retryable refusal that is given up on after `max_retries`,
+    /// and a non-retryable one that is retried or that ends other ids.
+    /// Spec: only a final refusal from this node's own store ends an id.
+    #[test]
+    fn only_a_final_refusal_ends_an_id_and_a_retryable_one_never_gives_up() {
+        let mut net = Net::new();
+        let flaky: Arc<[u8]> = Arc::from(&b"refused eight times"[..]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (t, c) = (Arc::clone(&flaky), Arc::clone(&calls));
+        net.n[B].store.refuse_when(Arc::new(move |bytes: &[u8]| {
+            (bytes == &t[..] && c.fetch_add(1, Ordering::SeqCst) < 8)
+                .then(|| (RefusalName::new("busy"), true))
+        }));
+        let (flaky_id, _) = net.put(A, &flaky);
+        let (bad, bad_row) = net.put(A, b"refused for good");
+        net.n[B].store.refuse_row(bad_row, "bad_row", false);
+        let (ok, _) = net.put(A, b"an ordinary row");
+        net.link_up();
+        net.run_ticks(60);
+        assert!(
+            net.ids(B).contains(&flaky_id),
+            "a retryable refusal is retried on"
+        );
+        assert!(net.ids(B).contains(&ok));
+        assert!(!net.ids(B).contains(&bad));
+        assert_eq!(net.count(B, TOKEN_ROW_SLOW), 1);
+        assert_eq!(net.count(B, TOKEN_ROW_REFUSED), 1);
+        assert_eq!(net.wants_naming(B, bad), 1, "a final refusal ends that id");
     }
 
     /// Catches a Miss that carries a reason, or a withheld id that looks
@@ -1884,7 +2096,7 @@ mod tests {
         assert!(net.count(B, TOKEN_ROW_WAITING) >= 1);
         assert_eq!(net.count(B, TOKEN_ROW_REFUSED), 0);
         assert_eq!(net.n[B].store.counters().refused, 0);
-        assert_eq!(net.count(B, TOKEN_ROW_GAVE_UP), 0);
+        assert_eq!(net.count(B, TOKEN_ROW_SLOW), 0);
         assert!(
             net.wants_naming(B, row_id) <= 4,
             "{}",
