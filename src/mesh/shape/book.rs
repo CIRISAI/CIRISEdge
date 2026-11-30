@@ -2332,6 +2332,19 @@ mod tests {
         assert_eq!(o.cell_bytes, 474);
     }
 
+    /// Catches a cell that does not shrink to the link's part size, or a link
+    /// too small for the smallest cell being offered shaping.
+    #[test]
+    fn the_cell_shrinks_to_the_link_part_size_and_a_tiny_link_is_unshaped() {
+        assert_eq!(ShapingBook::cell_for(10_000), Some(1_400));
+        assert_eq!(ShapingBook::cell_for(1_426), Some(1_400));
+        assert_eq!(ShapingBook::cell_for(1_425), Some(1_399));
+        assert_eq!(ShapingBook::cell_for(383), Some(357));
+        assert_eq!(ShapingBook::cell_for(122), Some(96));
+        assert_eq!(ShapingBook::cell_for(121), None);
+        assert_eq!(ShapingBook::cell_for(0), None);
+    }
+
     // ---- test 27
 
     /// Test 27. Catches a client-only node, or one whose relay offering is
