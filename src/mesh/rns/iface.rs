@@ -174,7 +174,9 @@ pub enum InterfaceConfig {
         /// How long to wait before relaunching it (5 s if `None`).
         respawn_delay_secs: Option<f64>,
     },
-    /// An I2P overlay interface through a SAM bridge.
+    /// An I2P overlay interface through a SAM bridge. It builds; no traffic
+    /// has been witnessed (the tests have no SAM bridge). The released line
+    /// only had a gate that always refused.
     I2p {
         /// Peers to dial, as `b32.i2p` addresses.
         peers: Vec<String>,

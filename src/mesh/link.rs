@@ -162,10 +162,19 @@ impl InterfaceError {
 }
 
 /// What a link rides on, for the pacer and the shaper.
+///
+/// # The contract of an unknown rate
+///
+/// `bitrate_bps` is `Some(n)` when the layer was TOLD the carrier's rate (a
+/// radio, a serial line, an interface configured with a bitrate), and `None`
+/// when it makes no claim. `None` is never read as unlimited and never as
+/// zero: a consumer with no rate to go on falls back to its own measurement
+/// (the budget's estimate from the egress queue) or to its default, exactly as
+/// it does when no budget is in force.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkProfile {
     /// The carrier's bitrate in bits per second, where the layer knows it
-    /// (a radio, a serial line). `None` for a network interface.
+    /// (a radio, a serial line). `None` is no claim: see the type's contract.
     pub bitrate_bps: Option<u64>,
     /// The largest message part the link carries without fragmenting.
     pub mtu: usize,

@@ -1463,3 +1463,128 @@ async fn a_shared_ifac_lets_two_nodes_talk_and_another_passphrase_does_not() {
         "a node without the access code heard a member"
     );
 }
+
+// ---- auto discovery over multicast loopback --------------------------------
+
+/// The first network interface this host can run IPv6 multicast on: up, not
+/// loopback, multicast-capable, with a link-local IPv6 address, and on which a
+/// datagram sent to a multicast group is received back on this host (the
+/// probe). `None` with the reason when there is none.
+fn multicast_loopback_interface() -> Result<String, String> {
+    let inet6 = std::fs::read_to_string("/proc/net/if_inet6")
+        .map_err(|e| format!("no /proc/net/if_inet6 ({e}): not Linux"))?;
+    let mut why = String::from("no interface is up with a link-local IPv6 address");
+    for line in inet6.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let (Some(addr), Some(idx), Some(name)) = (f.first(), f.get(1), f.get(5)) else {
+            continue;
+        };
+        // Leviculum adopts the same interfaces and no others: a link-local
+        // address, and not a docker, veth or bridge device.
+        if !addr.starts_with("fe80")
+            || ["docker", "veth", "br-"]
+                .iter()
+                .any(|p| name.starts_with(p))
+        {
+            continue;
+        }
+        let flags = std::fs::read_to_string(format!("/sys/class/net/{name}/flags"))
+            .ok()
+            .and_then(|t| u32::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0);
+        // IFF_UP 0x1, IFF_LOOPBACK 0x8, IFF_MULTICAST 0x1000.
+        if flags & 0x1 == 0 || flags & 0x8 != 0 || flags & 0x1000 == 0 {
+            continue;
+        }
+        let Ok(index) = u32::from_str_radix(idx, 16) else {
+            continue;
+        };
+        let group: std::net::Ipv6Addr = "ff12::c1:5ed9".parse().expect("a multicast group");
+        let probe = || -> std::io::Result<bool> {
+            let rx = std::net::UdpSocket::bind("[::]:0")?;
+            let port = rx.local_addr()?.port();
+            rx.join_multicast_v6(&group, index)?;
+            rx.set_read_timeout(Some(Duration::from_millis(500)))?;
+            let tx = std::net::UdpSocket::bind("[::]:0")?;
+            tx.set_multicast_loop_v6(true)?;
+            // The scope id picks the outgoing interface.
+            let to = std::net::SocketAddrV6::new(group, port, 0, index);
+            tx.send_to(b"probe", to)?;
+            let mut buf = [0u8; 16];
+            Ok(rx.recv_from(&mut buf).is_ok())
+        };
+        match probe() {
+            Ok(true) => return Ok((*name).to_owned()),
+            Ok(false) => why = format!("{name}: a multicast datagram was not looped back"),
+            Err(e) => why = format!("{name}: the multicast probe failed ({e})"),
+        }
+    }
+    Err(why)
+}
+
+/// Auto discovery: two nodes on one host find each other over IPv6 multicast
+/// loopback, with no address configured, and a dial then works. Runs only
+/// where multicast loopback is present; the probe says why when it is not, and
+/// prints a named skip. If the probe passes and discovery does not happen the
+/// test FAILS: that is a broken interface, not a missing capability.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_auto_nodes_discover_each_other_over_multicast_loopback() {
+    let nic = match multicast_loopback_interface() {
+        Ok(n) => n,
+        Err(why) => {
+            println!("SKIP two_auto_nodes_discover_each_other_over_multicast_loopback: {why}");
+            return;
+        }
+    };
+    // Two nodes on one host share the discovery port and the group, and each
+    // needs its OWN data port: the discovery packet tells a peer where to send.
+    // The interface also derives a unicast discovery port, `discovery + 1`.
+    let discovery = (0..50)
+        .map(|_| udp_port())
+        .find(|p| *p < u16::MAX && std::net::UdpSocket::bind(("::", *p + 1)).is_ok())
+        .expect("two consecutive free udp ports");
+    let auto = |data: u16| {
+        InterfaceConfig::Auto(AutoConfig {
+            group_id: Some(format!("ciris-edge-test-{}", std::process::id())),
+            discovery_port: Some(discovery),
+            data_port: Some(data),
+            devices: Some(nic.clone()),
+            multicast_loopback: Some(true),
+            ..AutoConfig::default()
+        })
+    };
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut ca, mut cb) = (config(da.path(), None, None), config(db.path(), None, None));
+    ca.interfaces = vec![auto(udp_port())];
+    cb.interfaces = vec![auto(udp_port())];
+    let a = RnsLink::new(ca).await.unwrap();
+    let b = RnsLink::new(cb).await.unwrap();
+    let mut eb = b.take_events().unwrap();
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !a.knows(b.own_destination()) {
+        assert!(
+            Instant::now() < deadline,
+            "multicast loopback works on {nic} (the probe passed) but the auto \
+             interfaces never discovered each other"
+        );
+        b.announce(b"auto".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let la = a
+        .dial(&Destination {
+            hash: b.own_destination(),
+        })
+        .await
+        .expect("dial over the auto interface");
+    wait_for(&mut eb, "Up at b", |e| {
+        matches!(e, LinkEvent::Up { .. }).then_some(())
+    })
+    .await;
+    a.send(la, b"found you".to_vec()).await.unwrap();
+    let got = wait_for(&mut eb, "the message", |e| match e {
+        LinkEvent::Data { bytes, .. } => Some(bytes),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, b"found you");
+}

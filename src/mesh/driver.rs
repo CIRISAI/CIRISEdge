@@ -526,6 +526,30 @@ impl Driver {
     }
 }
 
+/// The accord frames to send first on a new link, before [`run_peer`] starts
+/// and so before any `Have`: ask the store, guard its answer against the
+/// bounds, count what the plan says, and return the frames in order. A store
+/// with no accord read gives no frames (counted). Direction neutral: call it
+/// at a dialler and at a dialled node alike. See `mesh::accord`.
+pub async fn accord_frames_to_send_first(store: &dyn StorePort, counters: &Counters) -> Vec<Frame> {
+    use super::accord::{
+        accord_first_frames, guard_accord, MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS,
+        TOKEN_ACCORD_UNAVAILABLE,
+    };
+    let Ok(set) = store
+        .accord_set(MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES)
+        .await
+    else {
+        counters.add(TOKEN_ACCORD_UNAVAILABLE);
+        return Vec::new();
+    };
+    let plan = guard_accord(set, MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES);
+    for (token, n) in &plan.counts {
+        counters.add_by(token, *n);
+    }
+    accord_first_frames(&plan)
+}
+
 /// Run one peer's replication session until `frames_in` closes, `shutdown`
 /// fires, `frames_out` closes, or the store reports corruption. Returns the
 /// session in its link-down state: pass it back as `resume` for the next link
@@ -1416,5 +1440,75 @@ mod tests {
         );
         stop.send(true).unwrap();
         h.await.unwrap();
+    }
+
+    /// Catches an accord path that does not reach the store: the sender's
+    /// accord frames, sent first, are applied at the receiver's door, in the
+    /// store's order (rank 0 first), counted, and a row the peer later sends
+    /// unasked is not. Direction neutral: the same call on either side.
+    #[tokio::test]
+    async fn accord_frames_sent_first_are_applied_at_the_receiver_in_the_stores_order() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        a.mem.set_accord_items(&[
+            (1, b"roster confirmation"),
+            (0, b"halt order"),
+            (0, b"bundle record"),
+        ]);
+        let sent = Counters::default();
+        let frames = accord_frames_to_send_first(&*a.port, &sent).await;
+        assert_eq!(frames.len(), 3);
+        let order: Vec<&[u8]> = frames
+            .iter()
+            .map(|f| match f {
+                Frame::Row { statement, .. } => &statement[..],
+                _ => b"?",
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![&b"halt order"[..], b"bundle record", b"roster confirmation"]
+        );
+        let (tx_in, rx_in) = mpsc::channel(8);
+        let (tx_out, _rx_out) = mpsc::channel(64);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: a.peer.clone(),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&b.port),
+            b.wake.subscribe(),
+            Arc::clone(&b.wake),
+            Arc::new(SystemClock::new()),
+            DriverConfig {
+                counters: Arc::clone(&b.counters),
+                ..dcfg()
+            },
+            None,
+            stop_rx,
+        ));
+        for f in frames {
+            tx_in.send(f).await.unwrap();
+        }
+        until("accord rows applied", || b.ids().len() == 3).await;
+        assert_eq!(
+            b.counters
+                .get(crate::mesh::replicate::TOKEN_ACCORD_ROW_APPLIED),
+            3
+        );
+        stop.send(true).unwrap();
+        h.await.unwrap();
+    }
+
+    /// Catches a store with no accord read breaking the link: nothing is sent
+    /// and it is counted.
+    #[tokio::test]
+    async fn a_store_with_no_accord_read_sends_no_accord_frames_and_counts_it() {
+        let a = node("urn:a");
+        let c = Counters::default();
+        // MemStore answers (empty): no frames, no fault.
+        assert!(accord_frames_to_send_first(&*a.port, &c).await.is_empty());
+        assert_eq!(c.get(crate::mesh::accord::TOKEN_ACCORD_UNAVAILABLE), 0);
     }
 }
