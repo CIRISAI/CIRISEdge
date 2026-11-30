@@ -2180,6 +2180,7 @@ enum AccordItem {
 /// answer is true when the store's door is WAITING on something the item
 /// cites (a row or object not here yet), so the caller tries it again after
 /// the next item lands.
+#[allow(clippy::too_many_lines)] // one intake worker with its retry loop
 async fn accord_intake_unattributed(
     sh: Arc<Shared>,
     link: LinkHandle,
