@@ -72,6 +72,7 @@ use super::request::{
     StartError,
 };
 use super::wire::accord_budget::AccordBudgetHook;
+use super::wire::direct::{CountFn, DirectNotice, DirectWire, DirectWireConfig};
 use crate::store_port::{PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort};
 
 /// Count: a frame for replication was dropped because its task is behind.
@@ -167,6 +168,9 @@ pub struct WireConfig {
     /// The node-wide budget for accord intake from links that are not
     /// attributed ([`wire::accord_budget`](super::wire::accord_budget)).
     pub accord_budget: AccordBudgetConfig,
+    /// The direct-link wire's settings. `None` keeps the layer's own refusal
+    /// of an unanswered proposal ([`wire::direct`](super::wire::direct)).
+    pub direct: Option<DirectWireConfig>,
 }
 
 /// Everything [`Mesh::start`] needs.
@@ -429,6 +433,7 @@ struct Shared {
     /// When this node last started a dial to each destination, for spotting a
     /// crossing.
     accord_budget: AccordBudgetHook,
+    direct: Option<Arc<DirectWire>>,
     recent_dials: Mutex<HashMap<[u8; 16], tokio::time::Instant>>,
     crossing_settle: Duration,
     links_out: mpsc::Sender<LinkOut>,
@@ -613,6 +618,25 @@ impl Mesh {
         let host_counters = Arc::clone(&driver.counters);
         let rec = Arc::new(Recorder::new(clock.clone()));
         let peer_stats = Arc::new(PeerStats::with_recorder(Arc::clone(&rec)));
+        // HOOKUP direct: the wire and its task, before events are taken.
+        let (notice_tx, notice_rx) = mpsc::channel::<DirectNotice>(64);
+        let (direct, direct_task) = match wire.direct {
+            Some(c) => {
+                let counter_rec = Arc::clone(&rec);
+                let count: CountFn = Arc::new(move |t| counter_rec.count(t, Scope::Node));
+                let (w, task) = DirectWire::new(
+                    c,
+                    layer.clone(),
+                    store.clone(),
+                    clock.clone(),
+                    notice_tx,
+                    count,
+                    shutdown_tx.subscribe(),
+                );
+                (Some(Arc::new(w)), Some(task))
+            }
+            None => (None, None),
+        };
         let sh = Arc::new(Shared {
             layer: layer.clone(),
             store: store.clone(),
@@ -627,6 +651,7 @@ impl Mesh {
             changed: Arc::new(AdmittedWake::new()),
             links_changed,
             accord_budget: AccordBudgetHook::new(wire.accord_budget),
+            direct: direct.clone(),
             recent_dials: Mutex::new(HashMap::new()),
             crossing_settle: Duration::from_millis(session.crossing_settle_ms),
             links_out,
@@ -658,6 +683,7 @@ impl Mesh {
                 events: Some(events),
                 datagrams: None,
                 admit: Some(admit),
+                direct: direct.clone().map(super::peer::DirectSink),
             };
             let (layer, store) = (layer.clone(), store.clone());
             let cfg = session;
@@ -668,6 +694,26 @@ impl Mesh {
                     .is_err()
                 {
                     rec.count("mesh_node_run_links_failed", Scope::Node);
+                }
+            });
+        }
+        // HOOKUP direct: the task, and the notices it sends the runtime.
+        if let Some(task) = direct_task {
+            sh.spawn(task.run());
+        }
+        {
+            let sh2 = Arc::clone(&sh);
+            let mut sd = shutdown_rx.clone();
+            sh.spawn(async move {
+                let mut notice_rx = notice_rx;
+                loop {
+                    tokio::select! {
+                        n = notice_rx.recv() => match n {
+                            Some(n) => direct_notice(&sh2, n),
+                            None => break,
+                        },
+                        r = sd.changed() => if r.is_err() || *sd.borrow() { break },
+                    }
                 }
             });
         }
@@ -706,6 +752,10 @@ impl Mesh {
                         r = rx.changed() => {
                             if r.is_err() { break }
                             sh2.changed.bump();
+                            // HOOKUP direct: standing may have changed.
+                            if let Some(d) = &sh2.direct {
+                                d.standing_changed(None);
+                            }
                         }
                         r = sd.changed() => if r.is_err() || *sd.borrow() { break },
                     }
@@ -886,6 +936,26 @@ fn idle_covers(idle: Duration, longest_keepalive_ms: u64) -> bool {
     idle >= Duration::from_millis(longest_keepalive_ms).saturating_add(tick * 2)
 }
 
+/// What the direct-link wire tells the runtime: a path change goes to the dial
+/// policy (not a close, no backoff); a re-profile is counted here (the
+/// replication session and the media port read the part size live).
+fn direct_notice(sh: &Arc<Shared>, n: DirectNotice) {
+    match n {
+        DirectNotice::PathIs { link, path } => {
+            sh.dial_event(DialEvent::PathChanged {
+                link,
+                path,
+                now_ms: sh.clock.now_ms(),
+            });
+            sh.rec.count("mesh_node_path_changed", sh.scope_of(link));
+        }
+        DirectNotice::Reprofile { link, .. } => {
+            // HOOKUP pacer / blob: re-read the link's profile and piece size here.
+            sh.rec.count("mesh_node_reprofile", sh.scope_of(link));
+        }
+    }
+}
+
 /// The dial policy's event for a link that closed, by the layer's reason.
 /// The idle reaper and this node's own close are not failures and start no
 /// backoff; the peer's close, the stall guard, a vanished link and an
@@ -959,6 +1029,10 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         if let (LinkState::Attributed { peer }, None) = (&s, &*attributed) {
             *attributed = Some(peer.clone());
             sh.rec.attributed(link, peer);
+            // HOOKUP direct: the wire hears the link is attributed.
+            if let Some(d) = &sh.direct {
+                d.attributed(link, peer.clone(), initiator, destination);
+            }
             // The dial policy hears of the link first. A session starts only
             // on a link the policy keeps: the loser of a crossing never gets
             // one.
@@ -1051,6 +1125,10 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             peer: peer.clone(),
             link,
         });
+    }
+    // HOOKUP direct: the link closed (attributed or not).
+    if let Some(d) = &sh.direct {
+        d.closed(link);
     }
     let reason = *closed.borrow();
     if let Some(r) = reason {
@@ -1638,6 +1716,10 @@ impl MeshHandle {
     /// The host wrote a row: wake every peer session now.
     pub fn store_changed(&self) {
         self.sh.changed.bump();
+        // HOOKUP direct: standing may have changed.
+        if let Some(d) = &self.sh.direct {
+            d.standing_changed(None);
+        }
     }
 
     /// Every link that is keyed, in link order.
@@ -1684,6 +1766,12 @@ impl MeshHandle {
     #[must_use]
     pub fn metrics_totals(&self) -> BTreeMap<&'static str, u64> {
         self.sh.rec.totals()
+    }
+
+    /// Links on a punched path now (0 without the direct-link wire).
+    #[must_use]
+    pub fn direct_links(&self) -> usize {
+        self.sh.direct.as_ref().map_or(0, |d| d.direct_count())
     }
 
     /// Accord bytes held by intake from unattributed links now.

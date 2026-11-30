@@ -1800,6 +1800,20 @@ pub struct RunOptions {
     pub datagrams: Option<mpsc::Receiver<Datagram>>,
     /// Limits of the node-wide admission core. `None` runs without one.
     pub admit: Option<AdmitConfig>,
+    /// The direct-link wire, which takes the layer's four direct events.
+    /// `None`: a proposal is refused at once and the rest are counted.
+    pub direct: Option<DirectSink>,
+}
+
+/// The direct-link wire, as the link loop holds it (a newtype so the options
+/// stay `Debug`).
+#[derive(Clone)]
+pub struct DirectSink(pub Arc<super::wire::direct::DirectWire>);
+
+impl std::fmt::Debug for DirectSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectSink { .. }")
+    }
 }
 
 /// [`run_links_with`] with announces forwarded and a shutdown signal. When it
@@ -1826,6 +1840,7 @@ pub async fn run_links_full(
         events,
         datagrams,
         admit,
+        direct,
     } = opts;
     let gate = admit.map(|c| AdmissionGate::new(c, layer.clone(), stats.clone()));
     let mut admit_tick = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -1944,8 +1959,18 @@ pub async fn run_links_full(
                     });
                 }
             }
-            // Until the direct-link policy drives the layer, a proposal is
+            // HOOKUP direct: the wire decides; without one, a proposal is
             // answered with an explicit refusal now, not left to time out.
+            ev @ (LinkEvent::DirectRequested { .. }
+            | LinkEvent::DirectUp { .. }
+            | LinkEvent::DirectFailed { .. }
+            | LinkEvent::DirectDown { .. })
+                if direct.is_some() =>
+            {
+                if let Some(d) = &direct {
+                    d.0.link_event(ev);
+                }
+            }
             LinkEvent::DirectRequested { link } => {
                 stats.refuse_scoped("mesh_peer_direct_declined", Scope::Link(link));
                 let layer = layer.clone();
