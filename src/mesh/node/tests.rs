@@ -84,6 +84,13 @@ struct Spec {
 
 fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     let store = Arc::new(MemStore::new(IdRule::Sha256));
+    // A route row is never replicated (the ruled store answers a wait for
+    // it): a node learns a route only by dialling, so the witnesses cannot
+    // lean on a relay carrying a third node's route.
+    store.audience_when(Arc::new(|b: &[u8]| {
+        b.starts_with(b"route:")
+            .then(|| Audience::Keys(BTreeSet::new()))
+    }));
     let seed = sha(format!("seed-{name}").as_bytes());
     let stat = SoftStatic::from_seed(&seed);
     let dest = [dest_byte; 16];
