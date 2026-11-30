@@ -163,6 +163,9 @@ pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
 /// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
 pub const JOIN_REQUEST_KIND: u32 = 2;
 const MAIL_CMDS: usize = 256;
+/// Accord items one link may have waiting for its worker (the window's own
+/// bound is smaller).
+const ACCORD_INTAKE_QUEUE: usize = 256;
 /// Frames other senders may queue on a link behind its accord set.
 const OUTBOUND_GATE: usize = 256;
 const SHAPE_CMDS: usize = 1_024;
@@ -529,6 +532,7 @@ struct Inner {
     verdicts: HashMap<LinkHandle, oneshot::Sender<bool>>,
     /// Join requests held for the owner's pairing decision.
     held_requests: HashMap<[u8; 16], IncomingRequest>,
+    accord_tx: HashMap<LinkHandle, mpsc::Sender<AccordItem>>,
 }
 
 struct Shared {
@@ -849,6 +853,7 @@ impl Mesh {
                 consumers: Vec::new(),
                 verdicts: HashMap::new(),
                 held_requests: HashMap::new(),
+                accord_tx: HashMap::new(),
             }),
             handles: Mutex::new(Vec::new()),
         });
@@ -2002,6 +2007,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     {
         let mut g = sh.lock();
         g.links.remove(&link);
+        g.accord_tx.remove(&link);
         g.door.on_link_closed(link);
     }
     sh.bump_links();
@@ -2142,6 +2148,7 @@ fn route_inbound(sh: &Arc<Shared>, link: LinkHandle, repl: &mpsc::Sender<Frame>,
 }
 
 /// One accord item from a link that is not attributed.
+#[derive(Clone)]
 enum AccordItem {
     Row(RowId, Arc<[u8]>),
     Object(Vec<Arc<[u8]>>),
@@ -2152,7 +2159,17 @@ enum AccordItem {
 /// statement the store already holds never reaches the door (`id_of`, then
 /// `has`). A refused budget is a refusal, counted; the store's door decides
 /// the rest.
-async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: AccordItem) {
+///
+/// `first` is the item's first pass: it is counted and charged once. The
+/// answer is true when the store's door is WAITING on something the item
+/// cites (a row or object not here yet), so the caller tries it again after
+/// the next item lands.
+async fn accord_intake_unattributed(
+    sh: Arc<Shared>,
+    link: LinkHandle,
+    item: AccordItem,
+    first: bool,
+) -> bool {
     use super::replicate::{
         TOKEN_ACCORD_ALREADY_HELD, TOKEN_ACCORD_BUDGET_BYTES, TOKEN_ACCORD_BUDGET_STATEMENTS,
         TOKEN_ACCORD_OBJECT_APPLIED, TOKEN_ACCORD_OBJECT_RECEIVED, TOKEN_ACCORD_OBJECT_REFUSED,
@@ -2170,7 +2187,7 @@ async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: Acc
         Some(b) => {
             if !b.try_reserve_bytes(total) {
                 sh.rec.refused(TOKEN_ACCORD_BUDGET_BYTES, scope);
-                return;
+                return false;
             }
             total
         }
@@ -2183,13 +2200,15 @@ async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: Acc
     };
     // The same counters the replication session bumps for the same set, so an
     // operator reads one meaning whichever path carried it.
-    sh.rec.count(
-        match &item {
-            AccordItem::Row(..) => TOKEN_ACCORD_ROW_RECEIVED,
-            AccordItem::Object(_) => TOKEN_ACCORD_OBJECT_RECEIVED,
-        },
-        scope.clone(),
-    );
+    if first {
+        sh.rec.count(
+            match &item {
+                AccordItem::Row(..) => TOKEN_ACCORD_ROW_RECEIVED,
+                AccordItem::Object(_) => TOKEN_ACCORD_OBJECT_RECEIVED,
+            },
+            scope.clone(),
+        );
+    }
     // Held check: no signature work, a hash and a lookup.
     let mut all_held = true;
     for b in &statements {
@@ -2206,15 +2225,16 @@ async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: Acc
         sh.rec
             .count_by(TOKEN_ACCORD_ALREADY_HELD, scope, statements.len() as u64);
         release(reserved);
-        return;
+        return false;
     }
-    if let Some(b) = &budget {
+    if let (Some(b), true) = (&budget, first) {
         if !b.try_charge_statements(sh.clock.now_ms(), statements.len()) {
             sh.rec.refused(TOKEN_ACCORD_BUDGET_STATEMENTS, scope);
             release(reserved);
-            return;
+            return false;
         }
     }
+    let mut waiting = false;
     let from = PeerRef::new(super::peer::UNATTRIBUTED_PEER);
     match item {
         AccordItem::Row(row, bytes) => {
@@ -2228,7 +2248,10 @@ async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: Acc
                 sh.rec.count(t, scope.clone());
             }
             if let super::peer::StoreAnswer::Applied { tokens } = ans {
-                sh.rec.count(accord_row_outcome(&tokens), scope.clone());
+                waiting = tokens.contains(&"mesh_peer_apply_waiting");
+                if !waiting {
+                    sh.rec.count(accord_row_outcome(&tokens), scope.clone());
+                }
                 for t in tokens {
                     if t == super::peer::TOKEN_APPLY_REFUSED {
                         sh.rec.refused(t, scope.clone());
@@ -2247,11 +2270,54 @@ async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: Acc
                 sh.rec.count(TOKEN_ACCORD_OBJECT_APPLIED, scope.clone());
                 sh.rec.count("mesh_peer_apply_admitted", scope);
             }
+            Ok(PutOutcome::Waiting { .. }) => waiting = true,
             Ok(_) => sh.rec.count("mesh_peer_apply_not_admitted", scope),
             Err(_) => sh.rec.count("mesh_peer_store_unavailable", scope),
         },
     }
     release(reserved);
+    waiting
+}
+
+/// One link's accord items, applied in the order they arrived, one at a time:
+/// a row a bundle cites must be at the door before the bundle. An item the
+/// door answers WAITING on is tried again after the next item lands. The
+/// worker ends with the link's queue.
+async fn accord_worker(sh: Arc<Shared>, link: LinkHandle, mut rx: mpsc::Receiver<AccordItem>) {
+    let mut waiting: Vec<AccordItem> = Vec::new();
+    while let Some(item) = rx.recv().await {
+        if accord_intake_unattributed(Arc::clone(&sh), link, item.clone(), true).await {
+            waiting.push(item);
+            continue;
+        }
+        // Progress: what was waiting may be admissible now.
+        let mut still = Vec::new();
+        for w in waiting.drain(..) {
+            if accord_intake_unattributed(Arc::clone(&sh), link, w.clone(), false).await {
+                still.push(w);
+            }
+        }
+        waiting = still;
+    }
+}
+
+/// Queue an accord item for its link's worker, starting the worker with the
+/// first. A full queue is a refusal (`mesh_accord_intake_backlog`).
+fn accord_enqueue(sh: &Arc<Shared>, link: LinkHandle, item: AccordItem) {
+    // Only this link's own task routes its frames, so there is no race here.
+    let existing = sh.lock().accord_tx.get(&link).cloned();
+    let tx = if let Some(tx) = existing {
+        tx
+    } else {
+        let (tx, rx) = mpsc::channel(ACCORD_INTAKE_QUEUE);
+        sh.lock().accord_tx.insert(link, tx.clone());
+        sh.spawn(accord_worker(Arc::clone(sh), link, rx));
+        tx
+    };
+    if tx.try_send(item).is_err() {
+        sh.rec
+            .refused("mesh_accord_intake_backlog", Scope::Link(link));
+    }
 }
 
 /// The session's word for what became of an accord row, read off the store
@@ -2326,9 +2392,7 @@ fn route_other(
     // HOOKUP accord intake from a link that is not attributed: the node-wide
     // accord budget (`wire::accord_budget`), a held check, then the door.
     if let (None, Frame::Object { statements, .. }) = (&peer, &frame) {
-        let item = AccordItem::Object(statements.clone());
-        let sh2 = Arc::clone(sh);
-        sh.spawn(accord_intake_unattributed(sh2, link, item));
+        accord_enqueue(sh, link, AccordItem::Object(statements.clone()));
         return;
     }
     if let (
@@ -2338,9 +2402,11 @@ fn route_other(
         },
     ) = (&peer, &frame)
     {
-        let item = AccordItem::Row(RowId(row_id.0), Arc::clone(statement));
-        let sh2 = Arc::clone(sh);
-        sh.spawn(accord_intake_unattributed(sh2, link, item));
+        accord_enqueue(
+            sh,
+            link,
+            AccordItem::Row(RowId(row_id.0), Arc::clone(statement)),
+        );
         return;
     }
     if matches!(
