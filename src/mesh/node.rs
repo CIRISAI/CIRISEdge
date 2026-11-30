@@ -2282,16 +2282,17 @@ async fn accord_intake_unattributed(
             }
         }
         AccordItem::Object(statements) => match sh.store.apply_object(&from, &statements).await {
-            Ok(PutOutcome::Refused { .. }) => {
-                sh.rec.count(TOKEN_ACCORD_OBJECT_REFUSED, scope.clone());
-                sh.rec.refused(super::peer::TOKEN_APPLY_REFUSED, scope);
-            }
-            Ok(PutOutcome::Admitted | PutOutcome::AlreadyHeld) => {
-                sh.rec.count(TOKEN_ACCORD_OBJECT_APPLIED, scope.clone());
-                sh.rec.count("mesh_peer_apply_admitted", scope);
-            }
-            Ok(PutOutcome::Waiting { .. }) => waiting = true,
-            Ok(_) => sh.rec.count("mesh_peer_apply_not_admitted", scope),
+            Ok(out) => match accord_object_verdict(&out) {
+                ObjectVerdict::Applied => {
+                    sh.rec.count(TOKEN_ACCORD_OBJECT_APPLIED, scope.clone());
+                    sh.rec.count("mesh_peer_apply_admitted", scope);
+                }
+                ObjectVerdict::Retry => waiting = true,
+                ObjectVerdict::Refused => {
+                    sh.rec.count(TOKEN_ACCORD_OBJECT_REFUSED, scope.clone());
+                    sh.rec.refused(super::peer::TOKEN_APPLY_REFUSED, scope);
+                }
+            },
             Err(_) => sh.rec.count("mesh_peer_store_unavailable", scope),
         },
     }
@@ -2377,6 +2378,30 @@ fn accord_enqueue(sh: &Arc<Shared>, link: LinkHandle, item: AccordItem) {
     if tx.try_send(item).is_err() {
         sh.rec
             .refused("mesh_accord_intake_backlog", Scope::Link(link));
+    }
+}
+
+/// What an accord object's outcome means. The same reading as the session's:
+/// kept (admitted, already held, HELD: kept and completes by itself) is
+/// applied; the store waiting, or refusing retryably, is tried again;
+/// anything else is refused by name. Nothing is left uncounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjectVerdict {
+    Applied,
+    Retry,
+    Refused,
+}
+
+fn accord_object_verdict(out: &PutOutcome) -> ObjectVerdict {
+    match out {
+        PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. } => {
+            ObjectVerdict::Applied
+        }
+        PutOutcome::Waiting { .. }
+        | PutOutcome::Refused {
+            retryable: true, ..
+        } => ObjectVerdict::Retry,
+        PutOutcome::Refused { .. } => ObjectVerdict::Refused,
     }
 }
 

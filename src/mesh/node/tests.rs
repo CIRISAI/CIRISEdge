@@ -1797,3 +1797,34 @@ async fn node_a_forced_crossing_sends_the_accord_set_on_the_surviving_link() {
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
+
+/// Would catch an accord object outcome counted nowhere: Held is KEPT and
+/// counts applied once (it completes by itself), only a wait or a retryable
+/// refusal is tried again, and any other refusal is refused by name.
+#[test]
+fn node_an_accord_object_outcome_is_always_applied_retried_or_refused() {
+    use crate::store_port::{RefusalName, WaitKind};
+    let wait = || WaitKind::Other(Arc::from("x"));
+    let r = |retryable| PutOutcome::Refused {
+        name: RefusalName(Arc::from("n")),
+        retryable,
+    };
+    assert_eq!(
+        accord_object_verdict(&PutOutcome::Admitted),
+        ObjectVerdict::Applied
+    );
+    assert_eq!(
+        accord_object_verdict(&PutOutcome::AlreadyHeld),
+        ObjectVerdict::Applied
+    );
+    assert_eq!(
+        accord_object_verdict(&PutOutcome::Held { waiting_on: wait() }),
+        ObjectVerdict::Applied
+    );
+    assert_eq!(
+        accord_object_verdict(&PutOutcome::Waiting { on: wait() }),
+        ObjectVerdict::Retry
+    );
+    assert_eq!(accord_object_verdict(&r(true)), ObjectVerdict::Retry);
+    assert_eq!(accord_object_verdict(&r(false)), ObjectVerdict::Refused);
+}
