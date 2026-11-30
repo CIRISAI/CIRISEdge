@@ -12,6 +12,7 @@
 //! Every constant of the design lives in this file, so a ruling on an open
 //! question changes one place.
 
+pub mod book;
 pub mod cell;
 pub mod shaper;
 
