@@ -53,6 +53,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{run_peer, AdmittedWake, Clock, Counters, DriverConfig, PeerChannels};
 use super::frame::{Frame, Status};
+use super::gauge::GateVerdict;
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{Destination, LinkError, LinkHandle, LinkLayer};
 use super::peer::{
@@ -233,6 +234,8 @@ struct LinkInfo {
     state: LinkState,
     since_ms: u64,
     out: mpsc::Sender<Frame>,
+    /// The link's handshake transcript hash, current.
+    transcript: watch::Receiver<Option<[u8; 32]>>,
 }
 
 struct Inner {
@@ -418,7 +421,7 @@ impl Mesh {
             shutdown_tx,
             inner: Mutex::new(Inner {
                 links: HashMap::new(),
-                door: RequestDoor::new(request_door, me.to_string()),
+                door: RequestDoor::new(request_door, kid_thumbprint(me.0.as_ref())),
                 pending: PendingRequests::default(),
                 waiters: HashMap::new(),
                 handlers: HashMap::new(),
@@ -590,6 +593,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         destination,
         initiator,
         link_id,
+        transcript,
         mut frames_in,
         frames_out,
         mut state,
@@ -606,6 +610,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 state: current.clone(),
                 since_ms,
                 out: frames_out.clone(),
+                transcript,
             },
         );
     }
@@ -738,6 +743,23 @@ fn route_inbound(sh: &Arc<Shared>, link: LinkHandle, repl: &mpsc::Sender<Frame>,
     }
 }
 
+/// The 32-byte key thumbprint a key id names: the thumbprint inside a
+/// `urn:ietf:params:oauth:ckt:sha-256:<base64url>` id, else (a test id) the
+/// SHA-256 of the id's text. Both ends compute it from the same id.
+fn kid_thumbprint(kid: &str) -> [u8; 32] {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    const CKT: &str = "urn:ietf:params:oauth:ckt:sha-256:";
+    if let Some(rest) = kid.strip_prefix(CKT) {
+        if let Ok(b) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(rest) {
+            if let Ok(t) = <[u8; 32]>::try_from(b.as_slice()) {
+                return t;
+            }
+        }
+    }
+    Sha256::digest(kid.as_bytes()).into()
+}
+
 fn send_on(sh: &Arc<Shared>, link: LinkHandle, frame: Frame) {
     let out = sh.lock().links.get(&link).map(|i| i.out.clone());
     match out {
@@ -754,7 +776,23 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
     let now = sh.clock.now_ms();
     let decision = {
         let mut g = sh.lock();
-        g.door.on_request(link, frame, now, &*sh.verifier)
+        // The link's own transcript and state; a link with no transcript yet
+        // has no handshake to bind a proof to, and the door refuses the proof.
+        let (transcript, attributed) = g.links.get(&link).map_or(([0; 32], false), |i| {
+            (
+                (*i.transcript.borrow()).unwrap_or([0; 32]),
+                matches!(i.state, LinkState::Attributed { .. }),
+            )
+        });
+        g.door.on_request(
+            link,
+            frame,
+            &transcript,
+            attributed,
+            GateVerdict::Allow,
+            now,
+            &*sh.verifier,
+        )
     };
     match decision {
         RequestDecision::Refused { token, respond } => {
@@ -898,8 +936,8 @@ impl MeshHandle {
             return Err(MeshError::Shutdown);
         }
         let mut changes = sh.links_changed.subscribe();
-        let out = if let Some((_, out)) = self.keyed_link_to(&target) {
-            out
+        let (req_link, out) = if let Some(found) = self.keyed_link_to(&target) {
+            found
         } else {
             let handle =
                 tokio::time::timeout_at(deadline, sh.layer.dial(&Destination { hash: target }))
@@ -910,7 +948,7 @@ impl MeshHandle {
             loop {
                 let found = sh.lock().links.get(&handle).map(|i| i.out.clone());
                 if let Some(o) = found {
-                    break o;
+                    break (handle, o);
                 }
                 if sh.is_shutdown() {
                     return Err(MeshError::Shutdown);
@@ -925,6 +963,13 @@ impl MeshHandle {
         rand::rngs::OsRng.fill_bytes(&mut id);
         let now = sh.clock.now_ms();
         let (tx, rx) = oneshot::channel();
+        let transcript = sh
+            .lock()
+            .links
+            .get(&req_link)
+            .and_then(|i| *i.transcript.borrow())
+            .ok_or(MeshError::NoLink)?;
+        let recipient_thumbprint = kid_thumbprint(recipient_key_id);
         let frame = {
             let mut g = sh.lock();
             let f = g
@@ -932,9 +977,10 @@ impl MeshHandle {
                 .start(
                     id,
                     kind,
-                    recipient_key_id,
+                    &recipient_thumbprint,
                     Arc::clone(&sh.own_key_record),
                     payload,
+                    &transcript,
                     now,
                     |pre| sh.signer.sign(pre),
                 )

@@ -568,6 +568,17 @@ impl LinkSession {
         self.peer_dest
     }
 
+    /// The link's handshake transcript hash (`h3`; `h3'` after a promotion),
+    /// once keyed. The signing context of a join request.
+    #[must_use]
+    pub fn transcript(&self) -> Option<[u8; 32]> {
+        match (&self.ihs, &self.rhs) {
+            (Some(i), _) => i.transcript(),
+            (None, Some(r)) => r.transcript(),
+            (None, None) => None,
+        }
+    }
+
     /// The link id both ends derive, once known.
     #[must_use]
     pub fn link_id(&self) -> Option<LinkId> {
@@ -1327,6 +1338,9 @@ pub struct LinkUp {
     /// The id both ends derived for this link ([`link_id`]); the same at
     /// both ends.
     pub link_id: Option<[u8; 16]>,
+    /// The link's handshake transcript hash, kept current by the driver (it
+    /// changes at a promotion). The signing context of a join request.
+    pub transcript: watch::Receiver<Option<[u8; 32]>>,
     /// Frames that arrived, in order. Closed when the link is.
     pub frames_in: mpsc::Receiver<Inbound>,
     /// Frames to seal and send. Dropping it does not close the link.
@@ -1575,6 +1589,7 @@ pub async fn run_links_full(
                     up: up.clone(),
                     frames_in: None,
                     state_tx: None,
+                    transcript_tx: None,
                     done: false,
                     shutdown: shutdown_rx.clone(),
                     notes: notes.clone(),
@@ -1643,6 +1658,7 @@ struct LinkTask {
     up: mpsc::Sender<LinkUp>,
     frames_in: Option<mpsc::Sender<Inbound>>,
     state_tx: Option<watch::Sender<LinkState>>,
+    transcript_tx: Option<watch::Sender<Option<[u8; 32]>>>,
     done: bool,
     shutdown: Option<watch::Receiver<bool>>,
     notes: Option<mpsc::Sender<LinkNote>>,
@@ -1719,6 +1735,17 @@ impl LinkTask {
     }
 
     fn publish_state(&self) {
+        if let Some(tx) = &self.transcript_tx {
+            let t = self.session.transcript();
+            tx.send_if_modified(|cur| {
+                if *cur == t {
+                    false
+                } else {
+                    *cur = t;
+                    true
+                }
+            });
+        }
         if let Some(tx) = &self.state_tx {
             let s = self.session.state().clone();
             tx.send_if_modified(|cur| {
@@ -1811,6 +1838,8 @@ impl LinkTask {
         let (state_tx, state_rx) = watch::channel(self.session.state().clone());
         self.frames_in = Some(in_tx);
         self.state_tx = Some(state_tx);
+        let (transcript_tx, transcript_rx) = watch::channel(self.session.transcript());
+        self.transcript_tx = Some(transcript_tx);
         *out_rx = Some(rx);
         let handed = LinkUp {
             link: self.link,
@@ -1818,6 +1847,7 @@ impl LinkTask {
             destination: self.session.peer_destination(),
             initiator: self.session.is_initiator(),
             link_id: self.session.link_id().map(|l| l.0),
+            transcript: transcript_rx,
             frames_in: in_rx,
             frames_out: out_tx,
             state: state_rx,

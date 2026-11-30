@@ -644,7 +644,7 @@ async fn peer_a_tampered_sealed_frame_closes_the_link() {
     let last = m.len() - 1;
     m[last] ^= 1;
     p.feed(Side::B, SessionEvent::Message(&m)).await;
-    assert_eq!(closed_with(&p.b), Some("link_seal_open_failed"));
+    assert_eq!(closed_with(&p.b), Some("seal_open_failed"));
     assert!(delivered(&p, Side::B).is_empty());
 }
 
@@ -656,7 +656,7 @@ async fn peer_a_replayed_sealed_frame_is_dropped_and_the_link_survives() {
     p.feed(Side::B, SessionEvent::Message(&m)).await;
     p.feed(Side::B, SessionEvent::Message(&m)).await;
     assert_eq!(delivered(&p, Side::B).len(), 1);
-    assert_eq!(p.counted(Side::B, "link_seal_replayed"), 1);
+    assert_eq!(p.counted(Side::B, "seal_replayed"), 1);
     assert_eq!(p.b.state(), &LinkState::Attributed { peer: a.me.clone() });
     let m2 = p.a.seal_frame(&have()).unwrap();
     p.feed(Side::B, SessionEvent::Message(&m2)).await;
@@ -1125,6 +1125,95 @@ impl StorePort for Gate {
     }
     async fn node_route(&self, n: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
         self.inner.node_route(n).await
+    }
+    async fn may_show_address(
+        &self,
+        peer: &PeerRef,
+    ) -> Result<crate::store_port::MayShow, PortError> {
+        self.inner.may_show_address(peer).await
+    }
+    async fn blob_plan(&self, row: &RowId) -> Result<crate::store_port::PlanStep, PortError> {
+        self.inner.blob_plan(row).await
+    }
+    async fn plan_chunks(
+        &self,
+        row: &RowId,
+        from_seq: u32,
+        limit: u32,
+    ) -> Result<Vec<crate::store_port::ChunkEntry>, PortError> {
+        self.inner.plan_chunks(row, from_seq, limit).await
+    }
+    async fn holders_of(&self, row: &RowId) -> Result<crate::store_port::Holders, PortError> {
+        self.inner.holders_of(row).await
+    }
+    async fn has_blobs(&self, ids: &[crate::store_port::BlobId]) -> Result<Vec<bool>, PortError> {
+        self.inner.has_blobs(ids).await
+    }
+    async fn may_serve_blob(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+        id: &crate::store_port::BlobId,
+    ) -> Result<crate::store_port::MayServe, PortError> {
+        self.inner.may_serve_blob(peer, row, id).await
+    }
+    async fn get_blob(
+        &self,
+        id: &crate::store_port::BlobId,
+    ) -> Result<Option<Arc<[u8]>>, PortError> {
+        self.inner.get_blob(id).await
+    }
+    async fn adopt_blobs(
+        &self,
+        row: &RowId,
+        items: &[crate::store_port::AdoptItem],
+    ) -> Result<Vec<crate::store_port::AdoptOutcome>, PortError> {
+        self.inner.adopt_blobs(row, items).await
+    }
+    async fn owed_blobs(
+        &self,
+        after: Option<RowId>,
+        limit: usize,
+    ) -> Result<Vec<RowId>, PortError> {
+        self.inner.owed_blobs(after, limit).await
+    }
+    async fn read_plain(
+        &self,
+        row: &RowId,
+        viewer: &PeerRef,
+        offset: u64,
+        len: u32,
+    ) -> Result<crate::store_port::ReadAnswer, PortError> {
+        self.inner.read_plain(row, viewer, offset, len).await
+    }
+    async fn begin_blob(
+        &self,
+        ctx: &[u8],
+        declared_len: u64,
+    ) -> Result<Result<crate::store_port::BlobWriter, crate::store_port::RefusalName>, PortError>
+    {
+        self.inner.begin_blob(ctx, declared_len).await
+    }
+    async fn write_part(
+        &self,
+        w: crate::store_port::BlobWriter,
+        seq: u32,
+        plaintext: &[u8],
+    ) -> Result<crate::store_port::WriteOutcome, PortError> {
+        self.inner.write_part(w, seq, plaintext).await
+    }
+    async fn finish_blob(
+        &self,
+        w: crate::store_port::BlobWriter,
+    ) -> Result<Result<crate::store_port::Published, crate::store_port::RefusalName>, PortError>
+    {
+        self.inner.finish_blob(w).await
+    }
+    async fn abort_blob(&self, w: crate::store_port::BlobWriter) -> Result<(), PortError> {
+        self.inner.abort_blob(w).await
+    }
+    async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        self.inner.received_by(row).await
     }
     async fn node_at(&self, d: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
         self.inner.node_at(d).await
