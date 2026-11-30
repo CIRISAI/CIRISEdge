@@ -30,6 +30,7 @@
 //! storage failure (`Backend`, `PoolExhausted`) or an unsupported op is a
 //! `PortError::Unavailable`, not a refusal.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -37,7 +38,7 @@ use ciris_persist::engine::Engine;
 use ciris_persist::federation::edition2::ingest::{ReplicatedStatementOutcome, StatementOutcome};
 use ciris_persist::federation::edition2::names::RowId as EngineRowId;
 use ciris_persist::federation::edition2::receipts::statement_id_of;
-use ciris_persist::federation::edition2::store::StatementCursor;
+use ciris_persist::federation::edition2::store::{ServedStatement, StatementCursor};
 use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 
 use super::{
@@ -52,12 +53,32 @@ const PAGE_CAP: usize = 999;
 /// The store port over a real engine.
 pub struct PersistStore {
     engine: Arc<Engine>,
+    non_row_skipped: AtomicU64,
+}
+
+/// Counters the adapter keeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PersistCounters {
+    /// Feed statements skipped because they are not row statements (no row
+    /// id). A skipped statement at the tail of what a caller has read is
+    /// seen again, and counted again, on the next call.
+    pub store_port_feed_non_row_skipped: u64,
 }
 
 impl PersistStore {
     /// Wrap an open engine.
     pub fn new(engine: Arc<Engine>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            non_row_skipped: AtomicU64::new(0),
+        }
+    }
+
+    /// A copy of the adapter's counters.
+    pub fn counters(&self) -> PersistCounters {
+        PersistCounters {
+            store_port_feed_non_row_skipped: self.non_row_skipped.load(Ordering::Relaxed),
+        }
     }
 
     fn dir(&self) -> Arc<dyn FederationDirectory> {
@@ -124,10 +145,21 @@ pub fn refusal_from(e: &EngineError) -> Result<PutOutcome, PortError> {
         | EngineError::Unsupported { .. } => {
             Err(PortError::Unavailable(format!("{}: {e}", e.kind())))
         }
+        other if other.is_wait() => Ok(wait_outcome(refusal_name(other))),
         other => Ok(PutOutcome::Refused {
             name: RefusalName::new(refusal_name(other)),
-            retryable: other.is_wait(),
+            retryable: false,
         }),
+    }
+}
+
+/// The one place a wait (an engine `Err` whose `is_wait()` holds: not kept,
+/// offer again later) becomes a port outcome.
+fn wait_outcome(kind: &str) -> PutOutcome {
+    // 47: becomes PutOutcome::Waiting at integration
+    PutOutcome::Refused {
+        name: RefusalName::new(kind),
+        retryable: true,
     }
 }
 
@@ -141,14 +173,21 @@ fn unavailable<T>(verb: &str) -> Result<T, PortError> {
     )))
 }
 
-fn row_of(bytes: &[u8]) -> Result<RowId, PortError> {
-    EngineRowId::of_statement(bytes)
-        .map(|r| RowId(r.0))
-        .ok_or_else(|| {
-            PortError::Unavailable(
-                "store_port: a statement that is not a row statement has no row id here".into(),
-            )
-        })
+fn row_of(bytes: &[u8]) -> Option<RowId> {
+    EngineRowId::of_statement(bytes).map(|r| RowId(r.0))
+}
+
+/// The feed item for a served statement; `None` when it is not a row
+/// statement (no row id).
+pub fn feed_item_of(s: &ServedStatement) -> Option<FeedItem> {
+    Some(FeedItem {
+        cursor: Cursor {
+            admitted_us: s.cursor.admitted_us,
+            statement_id: s.cursor.statement_id,
+        },
+        statement_id: StatementId(s.cursor.statement_id),
+        row_id: row_of(&s.bytes)?,
+    })
 }
 
 impl PersistStore {
@@ -223,7 +262,9 @@ impl StorePort for PersistStore {
         else {
             return Ok(None);
         };
-        let row_id = row_of(&bytes)?;
+        let Some(row_id) = row_of(&bytes) else {
+            return Ok(None);
+        };
         Ok(Some(Statement {
             statement_id: *id,
             row_id,
@@ -254,30 +295,38 @@ impl StorePort for PersistStore {
 
     async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError> {
         let want = limit.min(PAGE_CAP);
-        let from = cursor.map(|c| StatementCursor {
+        let mut from = cursor.map(|c| StatementCursor {
             admitted_us: c.admitted_us,
             statement_id: c.statement_id,
         });
-        let fetch = u32::try_from(want + 1).unwrap_or(u32::MAX);
-        let mut served = self
-            .dir()
-            .edition2_statements_since(from.as_ref(), fetch)
-            .await
-            .map_err(|e| port_error(&e))?;
-        let more = served.len() > want;
-        served.truncate(want);
-        let mut items = Vec::with_capacity(served.len());
-        for s in served {
-            items.push(FeedItem {
-                cursor: Cursor {
-                    admitted_us: s.cursor.admitted_us,
-                    statement_id: s.cursor.statement_id,
-                },
-                statement_id: StatementId(s.cursor.statement_id),
-                row_id: row_of(&s.bytes)?,
-            });
+        let mut items: Vec<FeedItem> = Vec::new();
+        // A statement that is not a row statement is skipped and the read
+        // goes on past it, so one of them cannot stall a feed.
+        loop {
+            let room = want - items.len();
+            let fetch = u32::try_from(room + 1).unwrap_or(u32::MAX);
+            let served = self
+                .dir()
+                .edition2_statements_since(from.as_ref(), fetch)
+                .await
+                .map_err(|e| port_error(&e))?;
+            let reached_end = served.len() <= room;
+            for s in served.iter().take(room) {
+                from = Some(s.cursor);
+                match feed_item_of(s) {
+                    Some(item) => items.push(item),
+                    None => {
+                        self.non_row_skipped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            if reached_end {
+                return Ok(Page { items, more: false });
+            }
+            if items.len() >= want {
+                return Ok(Page { items, more: true });
+            }
         }
-        Ok(Page { items, more })
     }
 
     async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError> {
@@ -405,6 +454,43 @@ mod store_port_persist_tests {
                 })
             );
         }
+    }
+
+    /// Breaks if a statement that is no row statement gets a feed item (it
+    /// has no row id) instead of being skipped.
+    #[test]
+    fn store_port_persist_a_non_row_statement_has_no_feed_item() {
+        let junk = ServedStatement {
+            cursor: StatementCursor {
+                admitted_us: 5,
+                statement_id: [1; 32],
+            },
+            bytes: vec![0xde, 0xad],
+        };
+        assert!(feed_item_of(&junk).is_none());
+        assert!(row_of(&[0xde, 0xad]).is_none());
+    }
+
+    /// Breaks if a wait is decided anywhere but `wait_outcome`, or a
+    /// terminal refusal is marked retryable.
+    #[test]
+    fn store_port_persist_every_wait_goes_through_wait_outcome() {
+        let wait = EngineError::AttesterKeyUnknown {
+            attesting_key_id: "k".into(),
+            plane: "attestation",
+        };
+        assert_eq!(
+            refusal_from(&wait).unwrap(),
+            wait_outcome("federation_attester_key_unknown")
+        );
+        let terminal = EngineError::Conflict("x".into());
+        assert!(matches!(
+            refusal_from(&terminal).unwrap(),
+            PutOutcome::Refused {
+                retryable: false,
+                ..
+            }
+        ));
     }
 
     /// Breaks if a storage failure is booked as a refusal, a wait as
