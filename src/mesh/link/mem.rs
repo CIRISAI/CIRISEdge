@@ -21,8 +21,8 @@ use direct::{DirectItem, DirectState};
 pub use direct::{DirectScript, SCRIPTED_REJECT};
 
 use super::{
-    Datagram, DatagramError, Destination, LinkError, LinkEvent, LinkHandle, LinkLayer, PathKind,
-    MAX_MESSAGE,
+    CloseReason, Datagram, DatagramError, Destination, LinkError, LinkEvent, LinkHandle, LinkLayer,
+    PathKind, PeerKeys, MAX_MESSAGE,
 };
 
 /// The part size a [`MemLink`] reports.
@@ -35,7 +35,7 @@ enum Item {
     Up { initiator: bool, peer: Dest },
     Data(Vec<u8>),
     Direct(DirectItem),
-    Closed,
+    Closed(CloseReason),
 }
 
 struct Endpoint {
@@ -47,6 +47,21 @@ struct Endpoint {
 struct NodeRec {
     events: mpsc::Sender<LinkEvent>,
     dg: Arc<DgNode>,
+    keys: PeerKeys,
+}
+
+/// The keys a node made with [`MemNet::node`] has: fixed by its destination,
+/// so a test can name them without asking the node.
+#[must_use]
+pub fn default_keys(dest: [u8; 16]) -> PeerKeys {
+    let mut x = [0u8; 32];
+    x[..16].copy_from_slice(&dest);
+    x[16..].copy_from_slice(&dest);
+    let e = x.map(|b| !b);
+    PeerKeys {
+        reticulum_x25519: x,
+        reticulum_ed25519: e,
+    }
 }
 
 #[derive(Default)]
@@ -101,6 +116,13 @@ impl MemNet {
     /// Add a node with this destination hash.
     #[must_use]
     pub fn node(&self, destination: [u8; 16]) -> Arc<MemLink> {
+        self.node_with_keys(destination, default_keys(destination))
+    }
+
+    /// Add a node whose public keys are `keys`. [`LinkLayer::dial_with_identity`]
+    /// to it succeeds only with those keys.
+    #[must_use]
+    pub fn node_with_keys(&self, destination: [u8; 16], keys: PeerKeys) -> Arc<MemLink> {
         let (tx, rx) = mpsc::channel(4096);
         let cap = lock(&self.shared.dg).queue_cap;
         let (dg, dg_rx) = DgNode::new(cap);
@@ -109,6 +131,7 @@ impl MemNet {
             NodeRec {
                 events: tx,
                 dg: Arc::clone(&dg),
+                keys,
             },
         );
         tokio::spawn(datagram::run(self.shared.clone(), dg));
@@ -219,7 +242,8 @@ impl MemNet {
                 .collect()
         };
         for k in keys {
-            close_key(&self.shared, k);
+            // Forced from outside: nobody here closed it.
+            close_key(&self.shared, k, CloseReason::Unknown, CloseReason::Unknown);
         }
     }
 
@@ -281,7 +305,13 @@ fn make_endpoint(shared: &Arc<Shared>, st: &mut State, dest: Dest, peer: Key) ->
                     false,
                 ),
                 Item::Direct(d) => (d.into_event(handle), false),
-                Item::Closed => (LinkEvent::Closed { link: handle }, true),
+                Item::Closed(reason) => (
+                    LinkEvent::Closed {
+                        link: handle,
+                        reason,
+                    },
+                    true,
+                ),
             };
             if events.send(ev).await.is_err() || last {
                 break;
@@ -291,17 +321,18 @@ fn make_endpoint(shared: &Arc<Shared>, st: &mut State, dest: Dest, peer: Key) ->
     key
 }
 
-/// Remove both ends of the link `k` and tell both nodes.
-fn close_key(shared: &Shared, k: Key) {
+/// Remove both ends of the link `k` and tell both nodes: `k`'s end why it was
+/// closed (`mine`), the other end why (`theirs`).
+fn close_key(shared: &Shared, k: Key, mine: CloseReason, theirs: CloseReason) {
     let mut gone = vec![k];
     {
         let mut st = lock(&shared.state);
         let Some(e) = st.links.remove(&k) else {
             return;
         };
-        let _ = e.inbox.send(Item::Closed);
+        let _ = e.inbox.send(Item::Closed(mine));
         if let Some(p) = st.links.remove(&e.peer) {
-            let _ = p.inbox.send(Item::Closed);
+            let _ = p.inbox.send(Item::Closed(theirs));
             gone.push(e.peer);
         }
     }
@@ -353,6 +384,20 @@ impl LinkLayer for MemLink {
         Ok(LinkHandle(a.1))
     }
 
+    async fn dial_with_identity(
+        &self,
+        to: &Destination,
+        keys: &PeerKeys,
+    ) -> Result<LinkHandle, LinkError> {
+        // Nothing is sent for keys that are not the destination's.
+        let known = lock(&self.shared.state).nodes.get(&to.hash).map(|n| n.keys);
+        match known {
+            None => Err(LinkError::Unreachable),
+            Some(k) if k != *keys => Err(LinkError::IdentityMismatch),
+            Some(_) => self.dial(to).await,
+        }
+    }
+
     async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
         if bytes.len() > MAX_MESSAGE {
             return Err(LinkError::MessageTooLarge);
@@ -376,7 +421,13 @@ impl LinkLayer for MemLink {
     }
 
     async fn close(&self, link: LinkHandle) {
-        close_key(&self.shared, (self.dest, link.0));
+        // This end asked; the other end was closed by its peer.
+        close_key(
+            &self.shared,
+            (self.dest, link.0),
+            CloseReason::LocalClose,
+            CloseReason::PeerClosed,
+        );
     }
 
     fn part_size(&self, link: LinkHandle) -> usize {
@@ -618,10 +669,56 @@ mod tests {
     async fn close_gives_closed_at_both_ends() {
         let (mut p, la, lb) = linked().await;
         p.a.close(la).await;
-        assert_eq!(next(&mut p.ea).await, LinkEvent::Closed { link: la });
-        assert_eq!(next(&mut p.eb).await, LinkEvent::Closed { link: lb });
+        assert_eq!(
+            next(&mut p.ea).await,
+            LinkEvent::Closed {
+                link: la,
+                reason: CloseReason::LocalClose
+            }
+        );
+        assert_eq!(
+            next(&mut p.eb).await,
+            LinkEvent::Closed {
+                link: lb,
+                reason: CloseReason::PeerClosed
+            }
+        );
         assert_eq!(p.a.send(la, vec![1]).await.unwrap_err(), LinkError::Closed);
         assert_eq!(p.b.send(lb, vec![1]).await.unwrap_err(), LinkError::Closed);
+    }
+
+    /// Catches a keyed dial that ignores the key: the right keys connect, any
+    /// other keys are `IdentityMismatch` and nothing is sent, an unknown node
+    /// is `Unreachable`.
+    #[tokio::test]
+    async fn a_keyed_dial_checks_the_keys_against_the_registered_node() {
+        let mut p = pair_of_nodes();
+        let to = Destination { hash: [2; 16] };
+        let mut bad = default_keys([2; 16]);
+        bad.reticulum_ed25519[0] ^= 1;
+        assert_eq!(
+            p.a.dial_with_identity(&to, &bad).await.unwrap_err(),
+            LinkError::IdentityMismatch
+        );
+        assert_eq!(
+            p.a.dial_with_identity(&to, &default_keys([1; 16]))
+                .await
+                .unwrap_err(),
+            LinkError::IdentityMismatch
+        );
+        assert!(p.eb.try_recv().is_err(), "nothing reached b");
+        let nobody = Destination { hash: [9; 16] };
+        assert_eq!(
+            p.a.dial_with_identity(&nobody, &default_keys([9; 16]))
+                .await
+                .unwrap_err(),
+            LinkError::Unreachable
+        );
+        let la =
+            p.a.dial_with_identity(&to, &default_keys([2; 16]))
+                .await
+                .unwrap();
+        assert!(matches!(next(&mut p.ea).await, LinkEvent::Up { link, .. } if link == la));
     }
 
     /// Catches a drop control that leaves the link alive.
@@ -629,8 +726,15 @@ mod tests {
     async fn a_dropped_link_closes_both_ends() {
         let (mut p, la, lb) = linked().await;
         p.net.set_drop_link([1; 16], [2; 16]);
-        assert_eq!(next(&mut p.ea).await, LinkEvent::Closed { link: la });
-        assert_eq!(next(&mut p.eb).await, LinkEvent::Closed { link: lb });
+        for (rx, link) in [(&mut p.ea, la), (&mut p.eb, lb)] {
+            assert_eq!(
+                next(rx).await,
+                LinkEvent::Closed {
+                    link,
+                    reason: CloseReason::Unknown
+                }
+            );
+        }
     }
 
     /// Catches a partition that still lets a dial through, and one that never lifts.
