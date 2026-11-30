@@ -248,10 +248,7 @@ async fn put(s: &Side, m: &MeshHandle, bytes: &[u8]) {
 }
 
 fn refusals(m: &MeshHandle) -> BTreeMap<&'static str, u64> {
-    m.metrics_totals()
-        .into_iter()
-        .filter(|(k, _)| super::metrics::is_refusal(k))
-        .collect()
+    m.refusal_totals()
 }
 
 /// Both sides' state, for the failure message: where it stopped.

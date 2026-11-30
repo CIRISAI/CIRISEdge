@@ -82,6 +82,17 @@ pub const TOKEN_CONSUMER_FULL: &str = "mesh_node_consumer_full";
 pub const TOKEN_REPL_UNATTRIBUTED: &str = "mesh_node_repl_unattributed";
 /// Count: an attributed-link event was dropped because its queue was full.
 pub const TOKEN_LINKS_DROPPED: &str = "mesh_node_links_dropped";
+/// The replication tokens that are refusals: the session turned a frame or a
+/// row away. Everything else it counts is progress. Exact names, not a
+/// pattern.
+const REPLICATION_REFUSALS: &[&str] = &[
+    super::replicate::TOKEN_ROW_UNSOLICITED,
+    super::replicate::TOKEN_ROW_REFUSED,
+    super::replicate::TOKEN_ROW_HEADER_VARIANT,
+    super::replicate::TOKEN_HAVE_DROPPED,
+    super::replicate::TOKEN_SERVE_OVERFLOW,
+    super::replicate::TOKEN_SERVE_TOO_LARGE,
+];
 /// Count: a replication task started on an attributed link.
 pub const TOKEN_REPL_STARTED: &str = "mesh_node_repl_started";
 /// Count: a replication task ended.
@@ -694,7 +705,13 @@ async fn dial_loop(
                     });
                 }
                 DialAction::CloseLink { link, token } => {
-                    sh.rec.count(token, sh.scope_of(link));
+                    // A link closed because the node is full is a refusal; the
+                    // other closes (a duplicate, an eviction) are policy.
+                    if token == super::dialer::FULL {
+                        sh.rec.refused(token, sh.scope_of(link));
+                    } else {
+                        sh.rec.count(token, sh.scope_of(link));
+                    }
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move { sh2.layer.close(link).await });
                 }
@@ -882,7 +899,11 @@ fn start_replication(
         );
         dcfg.counters = Arc::new(Counters::forwarding(Arc::new(move |token| {
             host.add(token);
-            rec.count(token, scope.clone());
+            if REPLICATION_REFUSALS.contains(&token) {
+                rec.refused(token, scope.clone());
+            } else {
+                rec.count(token, scope.clone());
+            }
         })));
         let session = run_peer(
             ch,
@@ -950,7 +971,7 @@ fn route_other(
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 sh.lock().consumers.retain(|c| c.spec.name != spec.name);
-                sh.rec.count(TOKEN_NO_CONSUMER, sh.scope_of(link));
+                sh.rec.refused(TOKEN_NO_CONSUMER, sh.scope_of(link));
             }
         }
         return;
@@ -978,7 +999,11 @@ fn route_other(
             }
             if let super::peer::StoreAnswer::Applied { tokens } = ans {
                 for t in tokens {
-                    sh2.rec.count(t, scope.clone());
+                    if t == super::peer::TOKEN_APPLY_REFUSED {
+                        sh2.rec.refused(t, scope.clone());
+                    } else {
+                        sh2.rec.count(t, scope.clone());
+                    }
                 }
             }
         });
@@ -990,12 +1015,12 @@ fn route_other(
     ) {
         // Replication frames only flow on an attributed link.
         if peer.is_none() {
-            sh.rec.count(TOKEN_REPL_UNATTRIBUTED, sh.scope_of(link));
+            sh.rec.refused(TOKEN_REPL_UNATTRIBUTED, sh.scope_of(link));
         } else if repl.try_send(frame).is_err() {
             sh.rec.count(TOKEN_REPL_BACKLOG, sh.scope_of(link));
         }
     } else {
-        sh.rec.count(TOKEN_NO_CONSUMER, sh.scope_of(link));
+        sh.rec.refused(TOKEN_NO_CONSUMER, sh.scope_of(link));
     }
 }
 
@@ -1036,7 +1061,7 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
     };
     match decision {
         RequestDecision::Refused { token, respond } => {
-            sh.rec.count(token, sh.scope_of(link));
+            sh.rec.refused(token, sh.scope_of(link));
             if let Some(f) = respond {
                 send_on(sh, link, f);
             }
@@ -1362,6 +1387,12 @@ impl MeshHandle {
     #[must_use]
     pub fn metrics_totals(&self) -> BTreeMap<&'static str, u64> {
         self.sh.rec.totals()
+    }
+
+    /// Every refusal counted so far, by token, summed over scopes.
+    #[must_use]
+    pub fn refusal_totals(&self) -> BTreeMap<&'static str, u64> {
+        self.sh.rec.refusal_totals()
     }
 
     /// The stream of refusals, `{ token, scope, at_ms }`. It can be taken

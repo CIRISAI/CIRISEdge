@@ -3,7 +3,7 @@
 //! [`super::gauge`] holds the tables: [`Counters`] (bounded, scoped),
 //! [`RefusalFeed`] (bounded, never blocks) and [`GateTable`]. This module
 //! adds only what the runtime needs around them: one lock, the node's clock,
-//! the rule for which tokens are refusals, and the link life cycle (a link's
+//! and the link life cycle (a link's
 //! counts move under its peer when it is attributed, and fold into the node
 //! 60 s after it closes).
 
@@ -20,45 +20,14 @@ use super::gauge::{
 use super::link::LinkHandle;
 use crate::store_port::PeerRef;
 
-/// Substrings that make a token a refusal, and so an event on the feed.
-const REFUSAL_MARKERS: &[&str] = &[
-    "refus",
-    "mismatch",
-    "bad_proof",
-    "rate_",
-    "unexpected",
-    "unattributed_frame",
-    "malformed",
-    "timeout",
-    "plain_after_keyed",
-    "second_hello",
-    "replayed",
-    "open_failed",
-    "no_route",
-    "backlog",
-    "not_a_request",
-    "duplicate_id",
-    "pending_full",
-    "link_hs_",
-    "link_seal_",
-    "not_yet_attributed",
-    "hello_at_dialled_end",
-    "stale",
-    "mesh_admit_",
-    "mesh_gate_",
-];
-
-/// Whether a token names a refusal, and so is streamed as an event.
-#[must_use]
-pub fn is_refusal(token: &str) -> bool {
-    REFUSAL_MARKERS.iter().any(|m| token.contains(m))
-}
-
 /// The counter table, the refusal feed and the host's gate table, behind the
 /// runtime's clock.
 pub struct Recorder {
     counters: Mutex<Counters>,
     gates: Mutex<GateTable>,
+    /// Refusals by token, summed over scopes. Tokens are static names, so
+    /// this is bounded by the number of refusal kinds, not by traffic.
+    refusals: Mutex<BTreeMap<&'static str, u64>>,
     feed: RefusalFeed,
     clock: Arc<dyn Clock>,
 }
@@ -76,6 +45,7 @@ impl Recorder {
         Self {
             counters: Mutex::new(Counters::new()),
             gates: Mutex::new(GateTable::new()),
+            refusals: Mutex::new(BTreeMap::new()),
             feed: RefusalFeed::new(),
             clock,
         }
@@ -87,15 +57,33 @@ impl Recorder {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Count `token` in `scope`, and put it on the feed when it is a refusal.
+    /// Count `token` in `scope`. Nothing is put on the feed: a count is not a
+    /// refusal.
     pub fn count(&self, token: &'static str, scope: Scope) {
+        self.lock().add(token, scope);
+    }
+
+    /// Count a refusal in `scope` and offer it to the refusal feed. The
+    /// caller is the core that refused something: this is called exactly
+    /// where a refusal happened and nowhere else.
+    pub fn refused(&self, token: &'static str, scope: Scope) {
         let now = self.clock.now_ms();
-        let mut c = self.lock();
-        if is_refusal(token) {
-            record_refusal(&mut c, &self.feed, token, scope, now);
-        } else {
-            c.add(token, scope);
-        }
+        record_refusal(&mut self.lock(), &self.feed, token, scope, now);
+        let mut r = self
+            .refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = r.entry(token).or_insert(0);
+        *n = n.saturating_add(1);
+    }
+
+    /// Every refusal counted so far, by token.
+    #[must_use]
+    pub fn refusal_totals(&self) -> BTreeMap<&'static str, u64> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// A link was attributed to `peer`: its counts move under the peer.

@@ -240,11 +240,7 @@ async fn put(s: &Spec, m: &MeshHandle, bytes: &[u8]) {
 }
 
 fn refusals(m: &MeshHandle) -> u64 {
-    m.metrics_totals()
-        .iter()
-        .filter(|(k, _)| k.contains("refus"))
-        .map(|(_, v)| *v)
-        .sum()
+    m.refusal_totals().values().sum()
 }
 
 struct ThreeNodes {
@@ -811,7 +807,7 @@ async fn node_a_slow_reader_loses_events_and_never_slows_a_link() {
     for _ in 0..10_000 {
         mb.sh
             .rec
-            .count("mesh_request_bad_proof", Scope::Peer(a.me.clone()));
+            .refused("mesh_request_bad_proof", Scope::Peer(a.me.clone()));
     }
     put(&a, &ma, b"after-the-flood").await;
     eventually("b holds the row", || async {
@@ -1087,4 +1083,23 @@ async fn node_the_accord_set_goes_both_ways_first_even_to_an_unattributed_end() 
     assert!(at_b.windows(2).all(|w| w[0] < w[1]), "{at_b:?}");
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a feed that guesses what a refusal is from a token's spelling:
+/// a count never reaches the feed, even with `refus` in its name, and a
+/// refusal always does, whatever its name.
+#[tokio::test]
+async fn node_only_a_refusal_is_an_event_whatever_its_token_says() {
+    let clock = Arc::new(ManualClock::new(0));
+    let rec = crate::mesh::metrics::Recorder::new(clock);
+    let mut rx = rec.take_events().unwrap();
+    rec.count("mesh_refused_in_name_only", Scope::Node);
+    rec.refused("mesh_plain_name", Scope::Node);
+    let ev = rx.try_recv().unwrap();
+    assert_eq!(ev.token, "mesh_plain_name");
+    assert!(rx.try_recv().is_err());
+    assert_eq!(rec.refusal_totals().get("mesh_plain_name"), Some(&1));
+    assert!(!rec
+        .refusal_totals()
+        .contains_key("mesh_refused_in_name_only"));
 }

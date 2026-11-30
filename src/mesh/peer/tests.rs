@@ -231,7 +231,9 @@ impl Pair {
     fn counted(&self, side: Side, token: &str) -> usize {
         self.seen(side)
             .iter()
-            .filter(|a| matches!(a, SessionAction::Count { token: t } if *t == token))
+            .filter(|a| {
+                matches!(a, SessionAction::Count { token: t } | SessionAction::Refused { token: t } if *t == token)
+            })
             .count()
     }
 }

@@ -154,6 +154,8 @@ pub const LINK_OPEN_VERSION: u8 = 0x01;
 pub const LINK_OPEN_LEN: usize = 4 + 1 + 16 + 16;
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
+/// The token a store's refusal of a statement is counted under.
+pub const TOKEN_APPLY_REFUSED: &str = "mesh_peer_apply_refused";
 /// The default promotion deadline, in milliseconds.
 pub const DEFAULT_PROMOTION_TIMEOUT_MS: u64 = 15_000;
 /// The peer a statement is applied `from` before the link is attributed.
@@ -454,6 +456,12 @@ pub enum SessionAction {
         /// The stable telemetry token.
         token: &'static str,
     },
+    /// A frame or step was refused here and the link lives on: count it and
+    /// tell the refusal feed.
+    Refused {
+        /// The stable telemetry token.
+        token: &'static str,
+    },
 }
 
 enum Pending {
@@ -716,6 +724,20 @@ impl LinkSession {
 
     fn count(token: &'static str) -> SessionAction {
         SessionAction::Count { token }
+    }
+
+    fn refused(token: &'static str) -> SessionAction {
+        SessionAction::Refused { token }
+    }
+
+    /// An apply outcome token as the action it is: a store's refusal is a
+    /// refusal; the rest are counts.
+    fn outcome(token: &'static str) -> SessionAction {
+        if token == TOKEN_APPLY_REFUSED {
+            Self::refused(token)
+        } else {
+            Self::count(token)
+        }
     }
 
     /// The node's hello set as one `Hello` frame. It carries no accord rows
@@ -1122,7 +1144,7 @@ impl LinkSession {
         // A refusal here leaves the link at first contact.
         let parts = match rhs.promote(&route.transit, &mut self.rng) {
             Ok(p) => p,
-            Err(e) => return vec![Self::count(e.token())],
+            Err(e) => return vec![Self::refused(e.token())],
         };
         // Shut the media gate before the re-key, so no phase-1 datagram can
         // overtake the promotion message.
@@ -1181,7 +1203,7 @@ impl LinkSession {
         let plaintext = match opened {
             Ok(p) => p,
             Err(e) if e.closes_link() => return self.fail(e.token()),
-            Err(e) => return vec![Self::count(e.token())],
+            Err(e) => return vec![Self::refused(e.token())],
         };
         if !self.initiator {
             if !self.confirmed {
@@ -1253,7 +1275,7 @@ impl LinkSession {
                         if !matches!(other, Frame::Row { .. }) {
                             self.accord_window_open = false;
                         }
-                        vec![Self::count("mesh_peer_unattributed_frame")]
+                        vec![Self::refused("mesh_peer_unattributed_frame")]
                     }
                 }
             }
@@ -1272,7 +1294,7 @@ impl LinkSession {
                 Some(r) => self.use_route(&r),
             },
             (Pending::PlainHelloApplied, StoreAnswer::Applied { tokens }) => {
-                let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::count).collect();
+                let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::outcome).collect();
                 if self.ihs.is_some() {
                     return out;
                 }
@@ -1295,7 +1317,7 @@ impl LinkSession {
                 }
             }
             (Pending::SealedHelloApplied, StoreAnswer::Applied { tokens }) => {
-                let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::count).collect();
+                let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::outcome).collect();
                 let can_promote = self.confirmed
                     && !self.promotion_sent
                     && self.peer.is_none()
@@ -1365,6 +1387,14 @@ impl PeerStats {
         self.bump(token);
         if let Some(r) = &self.rec {
             r.count(token, scope);
+        }
+    }
+
+    /// Count one refusal in a scope: counted, and offered to the refusal feed.
+    pub fn refuse_scoped(&self, token: &'static str, scope: Scope) {
+        self.bump(token);
+        if let Some(r) = &self.rec {
+            r.refused(token, scope);
         }
     }
 
@@ -1471,7 +1501,7 @@ impl AdmissionGate {
         let mut closed = Vec::new();
         for a in actions {
             if let AdmitAction::Close { link, token } = a {
-                self.stats.bump_scoped(token, Scope::Link(link));
+                self.stats.refuse_scoped(token, Scope::Link(link));
                 let layer = self.layer.clone();
                 tokio::spawn(async move { layer.close(link).await });
                 closed.push(link);
@@ -1569,7 +1599,7 @@ pub async fn answer_query(
                     Ok(PutOutcome::AlreadyHeld) => "mesh_peer_apply_already_held",
                     Ok(PutOutcome::Held { .. }) => "mesh_peer_apply_held",
                     Ok(PutOutcome::Waiting { .. }) => "mesh_peer_apply_waiting",
-                    Ok(PutOutcome::Refused { .. }) => "mesh_peer_apply_refused",
+                    Ok(PutOutcome::Refused { .. }) => TOKEN_APPLY_REFUSED,
                     Err(PortError::Unavailable(_) | PortError::Corrupt(_)) => {
                         "mesh_peer_store_unavailable"
                     }
@@ -1782,7 +1812,7 @@ pub async fn run_links_full(
                 match tasks.get(&link).map(|tx| tx.try_send(Input::Data(bytes))) {
                     Some(Err(mpsc::error::TrySendError::Full(_))) => {
                         tasks.remove(&link);
-                        stats.bump_scoped("mesh_peer_link_backlogged", Scope::Link(link));
+                        stats.refuse_scoped("mesh_peer_link_backlogged", Scope::Link(link));
                         let layer = layer.clone();
                         set.spawn(async move { layer.close(link).await });
                     }
@@ -1919,6 +1949,11 @@ impl LinkTask {
         }
     }
 
+    fn refuse(&self, token: &'static str) {
+        self.stats
+            .refuse_scoped(token, scope_of(self.link, self.session.peer()));
+    }
+
     fn bump(&self, token: &'static str) {
         self.stats
             .bump_scoped(token, scope_of(self.link, self.session.peer()));
@@ -1932,7 +1967,7 @@ impl LinkTask {
                 }
             }
             Err(e) => {
-                self.bump(e.token());
+                self.refuse(e.token());
                 if let PeerError::Seal(s) = &e {
                     if s.closes_link() {
                         self.bump("mesh_peer_send_seal_failed");
@@ -2044,7 +2079,7 @@ impl LinkTask {
                         }
                     }
                     SessionAction::Close { token } => {
-                        self.bump(token);
+                        self.refuse(token);
                         tracing::debug!(token, "mesh peer: closing link");
                         self.layer.close(self.link).await;
                         self.done = true;
@@ -2060,13 +2095,14 @@ impl LinkTask {
                     SessionAction::Deliver { peer, frame } => {
                         if let Some(tx) = &self.frames_in {
                             if tx.try_send(Inbound { peer, frame }).is_err() {
-                                self.bump("mesh_peer_inbound_backlog");
+                                self.refuse("mesh_peer_inbound_backlog");
                                 self.layer.close(self.link).await;
                                 self.done = true;
                             }
                         }
                     }
                     SessionAction::Count { token } => self.bump(token),
+                    SessionAction::Refused { token } => self.refuse(token),
                 }
             }
             self.publish_state();
@@ -2163,7 +2199,12 @@ fn route_datagram(sinks: &Sinks, stats: &PeerStats, d: &Datagram) {
         .cloned();
     if let Some(sink) = sink {
         if let MediaOutcome::Dropped(token) = sink.on_datagram(d) {
-            stats.bump_scoped(token, Scope::Link(d.link));
+            // A named drop is a refusal; a shed queue is overload, not one.
+            if token == super::media::IN_SHED {
+                stats.bump_scoped(token, Scope::Link(d.link));
+            } else {
+                stats.refuse_scoped(token, Scope::Link(d.link));
+            }
         }
     }
 }
