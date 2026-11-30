@@ -193,6 +193,11 @@ pub enum MeshError {
     /// The node is shutting down.
     #[error("mesh node: shutting down")]
     Shutdown,
+    /// A key id is not an identity reference
+    /// (`urn:ietf:params:oauth:ckt:sha-256:` plus the base64url of a 32-byte
+    /// thumbprint), so no thumbprint can be taken from it.
+    #[error("mesh node: key id is not an identity reference")]
+    KeyIdNotAnIdentityRef,
 }
 
 impl MeshError {
@@ -211,6 +216,7 @@ impl MeshError {
             Self::SendFailed => "mesh_node_send_failed",
             Self::Timeout => "mesh_node_timeout",
             Self::Shutdown => "mesh_node_shutdown",
+            Self::KeyIdNotAnIdentityRef => "mesh_node_key_id_not_identity_ref",
         }
     }
 }
@@ -431,7 +437,7 @@ impl Mesh {
             shutdown_tx,
             inner: Mutex::new(Inner {
                 links: HashMap::new(),
-                door: RequestDoor::new(request_door, kid_thumbprint(me.0.as_ref())),
+                door: RequestDoor::new(request_door, kid_thumbprint(me.0.as_ref())?),
                 pending: PendingRequests::default(),
                 waiters: HashMap::new(),
                 handlers: HashMap::new(),
@@ -768,21 +774,22 @@ fn route_inbound(sh: &Arc<Shared>, link: LinkHandle, repl: &mpsc::Sender<Frame>,
     }
 }
 
-/// The 32-byte key thumbprint a key id names: the thumbprint inside a
-/// `urn:ietf:params:oauth:ckt:sha-256:<base64url>` id, else (a test id) the
-/// SHA-256 of the id's text. Both ends compute it from the same id.
-fn kid_thumbprint(kid: &str) -> [u8; 32] {
+/// The 32-byte key thumbprint inside an identity reference,
+/// `urn:ietf:params:oauth:ckt:sha-256:<base64url>`.
+///
+/// # Errors
+/// [`MeshError::KeyIdNotAnIdentityRef`] for anything else: a thumbprint is
+/// never made up from other text.
+fn kid_thumbprint(kid: &str) -> Result<[u8; 32], MeshError> {
     use base64::Engine as _;
-    use sha2::{Digest, Sha256};
     const CKT: &str = "urn:ietf:params:oauth:ckt:sha-256:";
-    if let Some(rest) = kid.strip_prefix(CKT) {
-        if let Ok(b) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(rest) {
-            if let Ok(t) = <[u8; 32]>::try_from(b.as_slice()) {
-                return t;
-            }
-        }
-    }
-    Sha256::digest(kid.as_bytes()).into()
+    let rest = kid
+        .strip_prefix(CKT)
+        .ok_or(MeshError::KeyIdNotAnIdentityRef)?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(rest)
+        .map_err(|_| MeshError::KeyIdNotAnIdentityRef)?;
+    <[u8; 32]>::try_from(b.as_slice()).map_err(|_| MeshError::KeyIdNotAnIdentityRef)
 }
 
 fn send_on(sh: &Arc<Shared>, link: LinkHandle, frame: Frame) {
@@ -908,7 +915,7 @@ impl MeshHandle {
     /// # Errors
     /// [`MeshError::Dial`], [`MeshError::NoLink`], [`MeshError::Request`],
     /// [`MeshError::SendFailed`], [`MeshError::Timeout`],
-    /// [`MeshError::Shutdown`].
+    /// [`MeshError::Shutdown`], [`MeshError::KeyIdNotAnIdentityRef`].
     pub async fn request(
         &self,
         target: [u8; 16],
@@ -994,7 +1001,7 @@ impl MeshHandle {
             .get(&req_link)
             .and_then(|i| *i.transcript.borrow())
             .ok_or(MeshError::NoLink)?;
-        let recipient_thumbprint = kid_thumbprint(recipient_key_id);
+        let recipient_thumbprint = kid_thumbprint(recipient_key_id)?;
         let frame = {
             let mut g = sh.lock();
             let f = g
