@@ -2130,6 +2130,8 @@ pub async fn run_links_full(
                     pace_slot: Arc::new(tokio::sync::Mutex::new(None)),
                     paced: false,
                     pace_open: false,
+                    held_first: None,
+                    pace_hold: false,
                     held_hello: None,
                     hello_released: false,
                     shape: shape.clone(),
@@ -2256,8 +2258,13 @@ struct LinkTask {
     pace_slot: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Queued>>>>,
     /// This link is in the pacer's table.
     paced: bool,
-    /// The first Have, Want or Miss has gone: from here frames are paced.
+    /// The first Have, Want or Miss has been handed to the pacer.
     pace_open: bool,
+    /// The first Have, Want or Miss, waiting for the pacer to release the
+    /// bulk units queued before it.
+    held_first: Option<Frame>,
+    /// A frame is held: nothing more is read from the layer above.
+    pace_hold: bool,
     /// A plain Hello a code dial holds until the store answers.
     held_hello: Option<Vec<u8>>,
     /// The held Hello was let through: do not ask again.
@@ -2409,7 +2416,7 @@ impl LinkTask {
                         break;
                     }
                 },
-                frame = recv_out(&mut out_rx), if !self.shape_hold => match frame {
+                frame = recv_out(&mut out_rx), if !self.shape_hold && !self.pace_hold => match frame {
                     Some(f) => self.send_frame(&f).await,
                     None => out_rx = None,
                 },
@@ -2422,7 +2429,10 @@ impl LinkTask {
                         self.send_paced(q).await;
                     }
                 },
-                _ = ticker.tick() => self.pump(Owned::Tick, start, &mut out_rx).await,
+                _ = ticker.tick() => {
+                    self.pump(Owned::Tick, start, &mut out_rx).await;
+                    self.release_first().await;
+                }
             }
         }
         self.publish_state();
@@ -2543,22 +2553,27 @@ impl LinkTask {
             return;
         }
         // HOOKUP pacer: a frame from the layer above is offered to the pacer
-        // as plaintext and sealed only when it is released. Until the first
-        // Have, Want or Miss has gone, frames are sealed at once and in order:
-        // the accord set is the first thing on a link, and a pacer that lets
-        // a Have pass the rows queued ahead of it would close the receiver's
-        // accord window on them.
-        let mut paced_now = self.paced;
-        if paced_now && !self.pace_open {
-            if matches!(
+        // as plaintext and sealed only when it is released. The first Have,
+        // Want or Miss is a control frame the pacer never holds, so it would
+        // pass the accord rows (bulk) still queued ahead of it and close the
+        // receiver's accord window on them. It waits, alone, until the pacer
+        // has released every bulk unit queued before it; the burst itself
+        // stays paced.
+        if self.paced
+            && !self.pace_open
+            && matches!(
                 f,
                 Frame::Have { .. } | Frame::Want { .. } | Frame::Miss { .. }
-            ) {
-                self.pace_open = true;
+            )
+        {
+            if self.bulk_queued() > 0 {
+                self.held_first = Some(f.clone());
+                self.pace_hold = true;
+                return;
             }
-            paced_now = false;
+            self.pace_open = true;
         }
-        if paced_now {
+        if self.paced {
             match self.session.prepare_frame(f) {
                 Ok(plain) => self.offer_paced(f, plain).await,
                 Err(e) => self.send_failed(&e).await,
@@ -2612,8 +2627,36 @@ impl LinkTask {
         p.wake.notify_one();
     }
 
+    /// Bulk units the pacer still holds for this link.
+    fn bulk_queued(&self) -> usize {
+        self.pacing.as_ref().map_or(0, |p| {
+            p.pacers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .queued(self.link, super::budget::Class::Bulk)
+        })
+    }
+
+    /// The held first Have, Want or Miss goes to the pacer once nothing bulk
+    /// is queued ahead of it.
+    async fn release_first(&mut self) {
+        if self.held_first.is_none() || self.bulk_queued() > 0 {
+            return;
+        }
+        if let Some(f) = self.held_first.take() {
+            self.pace_hold = false;
+            self.pace_open = true;
+            Box::pin(self.send_frame(&f)).await;
+        }
+    }
+
     /// Seal and send one unit the pacer released for this link.
     async fn send_paced(&mut self, q: Queued) {
+        self.send_paced_unit(q).await;
+        self.release_first().await;
+    }
+
+    async fn send_paced_unit(&mut self, q: Queued) {
         match q.lane {
             super::pace::Lane::Channel => match self.session.seal_plain(&q.bytes) {
                 Ok(b) => self.send_checked(b).await,
