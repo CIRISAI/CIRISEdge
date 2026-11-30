@@ -307,7 +307,7 @@ def register(add, B, S):
                          + (["ReachDied", "ReachFreshLost"] if bound == 2 else []),
                     props=(["EveryAdvertisedRowEventuallyArrives"] if bound == 2 else []))
     # ------------------------------------------------- 47.0 AccordWindow.tla (#1039 first frames)
-    for v in ("noreoffer", "nofinal", "split", "code", "fixed", "spec"):
+    for v in ("noreoffer", "nofinal", "split", "code", "fixed", "fixed2", "spec"):
         for order in ("objfirst", "rowsfirst"):
             add(f"AW-{v}-{order}", "AccordWindow", dict(Variant=S(v), Order=S(order), MaxStmts=5, MaxBuf=2,
                 MaxExtra=0, Relink=B(False)),

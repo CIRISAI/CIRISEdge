@@ -11,8 +11,9 @@
    everything still waiting once more when the window closes; what still
    waits after that is dropped.
 
-   The honest accord set here: rows X1, X2 and one object O of two
-   statements that cites X1 (the store keeps O only once X1 is held). The
+   The honest accord set here: rows X1 (a key record), X2 (the seat binding,
+   signed by X1's key: the old door keeps X2 only once X1 is held) and one
+   object O of two statements that cites X1 (kept only once X1 is held). The
    sender sends it in either order (O first, or the rows first). A hostile
    peer may add rows and objects past every bound, and frames after the
    close. The store answers each offer asynchronously, in any order. The
@@ -29,6 +30,8 @@
                   object re-offers every waiter of the other kind; a sweep drops
                   what still waits once the window is closed and nothing of it
                   is at the store
+     "fixed2"     fixed, but a kept item re-offers every waiter of BOTH kinds
+                  (a row that waits on a row is offered again when it lands)
      "spec"       as code, but a final answer that still waits is dropped only
                   when nothing else is in flight; a kept item re-offers the
                   waiting ones, final or not (the close never races an
@@ -48,6 +51,7 @@ Stmts(i) == CASE i = "O" -> 2 [] i = "BigO" -> MaxStmts + 1 [] OTHER -> 1
 \* and hostile rows are kept (hostile objects wait for ever)
 Answer(i, held) ==
   CASE i = "O" -> IF "X1" \in held THEN "kept" ELSE "waiting"
+    [] i = "X2" -> IF "X1" \in held THEN "kept" ELSE "waiting"
     [] i \in {"O1", "O2"} -> "refused"
     [] Kind(i) = "obj" -> "waiting"
     [] OTHER -> "kept"
@@ -69,7 +73,7 @@ OnFrame(s, i) ==
 \* re-offer the waiting items of kind k (final ones too under spec)
 Reoffer(s, k) ==
   LET w == {x \in DOMAIN s.buf : Kind(x) = k /\ ~s.buf[x].inflight
-                                /\ (~s.buf[x].final \/ Variant \in {"spec", "fixed"})} IN
+                                /\ (~s.buf[x].final \/ Variant \in {"spec", "fixed", "fixed2"})} IN
   <<[s EXCEPT !.buf = [x \in DOMAIN s.buf |-> IF x \in w THEN [s.buf[x] EXCEPT !.inflight = TRUE] ELSE s.buf[x]]], w>>
 
 Drop(s, i) == [s EXCEPT !.buf = [x \in DOMAIN s.buf \ {i} |-> s.buf[x]]]
@@ -78,15 +82,17 @@ OnAnswer0(s, i, ans) ==
   IF ans = "kept"
   THEN LET s1 == Drop(s, i) IN
        IF Variant = "noreoffer" THEN <<s1, {}>>
+       ELSE IF Variant \in {"fixed2", "spec"}
+            THEN LET r1 == Reoffer(s1, "obj") r2 == Reoffer(r1[1], "row") IN <<r2[1], r1[2] \cup r2[2]>>
        ELSE Reoffer(s1, IF Kind(i) = "row" THEN "obj" ELSE "row")
   ELSE IF ans = "refused" THEN <<Drop(s, i), {}>>
   ELSE \* waiting
-       IF ~s.buf[i].final \/ Variant = "fixed" THEN <<[s EXCEPT !.buf[i].inflight = FALSE], {}>>
+       IF ~s.buf[i].final \/ Variant \in {"fixed", "fixed2"} THEN <<[s EXCEPT !.buf[i].inflight = FALSE], {}>>
        ELSE IF Variant = "spec" /\ InFlight(s) \ {i} /= {} THEN <<[s EXCEPT !.buf[i].inflight = FALSE], {}>>
        ELSE <<Drop(s, i), {}>>
 
 \* 452a64ba sweep_accord_window: closed and nothing at the store -> drop the waiters
-Sweep(r) == IF Variant = "fixed" /\ ~r[1].open /\ InFlight(r[1]) = {}
+Sweep(r) == IF Variant \in {"fixed", "fixed2"} /\ ~r[1].open /\ InFlight(r[1]) = {}
             THEN <<[r[1] EXCEPT !.buf = [x \in {} |-> [inflight |-> FALSE, final |-> FALSE]]], r[2]>>
             ELSE r
 OnAnswer(s, i, ans) == Sweep(OnAnswer0(s, i, ans))

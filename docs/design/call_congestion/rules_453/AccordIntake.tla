@@ -18,7 +18,8 @@
      "nobudget"   only the per-session window
      "firstonly"  the budget charges first offers; re-offers are free
      "charged"    every door call, re-offers included, is charged; a re-offer
-                  with no budget left waits for the next window          *)
+                  the budget refuses leaves the waiter in its buffer, for the
+                  session's sweep (the intended rule)                    *)
 EXTENDS Integers, FiniteSets
 
 CONSTANTS Variant, K, A, B, PerSess, OS, MaxSends, Bound
@@ -50,7 +51,7 @@ FreshRow == /\ sends < MaxSends
                         reNow == IF free THEN re ELSE IF door + 1 + re <= A THEN re ELSE 0
                         d == door + 1 + reNow
                     IN /\ door' = d
-                       /\ deferred' = IF free \/ reNow = re THEN deferred ELSE [deferred EXCEPT ![s] = bufObjs[s]]
+                       /\ deferred' = deferred
                        /\ obs' = [Note(d) EXCEPT !.reoffered = @ \/ reNow > 0]
             /\ sends' = sends + 1 /\ held' = held + 1
             /\ UNCHANGED bufObjs
@@ -75,7 +76,7 @@ WaitObj == /\ sends < MaxSends
 Owed == LET RECURSIVE Sum(_) Sum(S) == IF S = {} THEN 0 ELSE
                  LET x == CHOOSE y \in S : TRUE IN deferred[x] * OS + Sum(S \ {x}) IN Sum(Sess)
 \* (charged: the owed re-offers go first in the new window, within its budget)
-Window == /\ door' = IF Owed > A THEN A ELSE Owed
+Window == /\ door' = 0
           /\ deferred' = [s \in Sess |-> 0]
           /\ UNCHANGED <<bufObjs, sends, held, obs>>
 
