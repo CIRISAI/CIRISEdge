@@ -27,8 +27,23 @@ pub const SEAL_OVERHEAD: usize = 26;
 pub const CELL_HEADER_LEN: usize = 4;
 /// Longest message a shaper takes: 64 KiB plus 64 bytes of frame header.
 pub const MAX_SHAPED_MESSAGE: usize = 64 * 1024 + 64;
+/// Largest file (whole size) a shaped-only node may access over shaped links:
+/// 64 KiB. Any file larger than this is refused on a shaped-only node and
+/// rides an unshaped bulk link on any other node.
+pub const MAX_SHAPED_FILE_BYTES: u64 = 64 * 1024;
 /// Most contact-lane cells in a row while the sync lane has something waiting.
 pub const CONTACT_RUN_MAX: u8 = 3;
+
+/// Seconds in the 30-day month used to quote monthly cover byte budgets.
+pub const MONTH_SECONDS: u64 = 30 * 86_400;
+/// Per-cell wire overhead added around each 1,400-byte cell on the wire:
+/// 26 B E1 seal (`SEAL_OVERHEAD`) + 107 B transport packet header + 83 B
+/// receiver proof (`docs/LINK_SHAPING_COST.md`).
+pub const WIRE_OVERHEAD_PER_CELL: u64 = 26 + 107 + 83;
+const _: () = assert!(
+    SEAL_OVERHEAD == 26,
+    "WIRE_OVERHEAD_PER_CELL assumes 26-byte E1 seal"
+);
 
 /// Longest window an agreement may name, in seconds. Capped so a peer cannot
 /// switch the budget off by naming a huge window.
@@ -125,6 +140,70 @@ impl BudgetClass {
             BudgetClass::PhoneCellular => CELLULAR_WINDOW_S,
             _ => DEFAULT_WINDOW_S,
         }
+    }
+
+    /// Stable lowercase name of this class.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BudgetClass::Off => "off",
+            BudgetClass::PhoneCellular => "phone-cellular",
+            BudgetClass::PhoneWifi => "phone-wifi",
+            BudgetClass::Home => "home",
+            BudgetClass::Server => "server",
+            BudgetClass::Seat => "seat",
+        }
+    }
+
+    /// Whether shaping is offered by default for this class: on for `Server`,
+    /// off for every other class.
+    pub const fn offers_by_default(self) -> bool {
+        matches!(self, BudgetClass::Server)
+    }
+
+    /// Mean inter-cell latency for a small row at `SHAPED_CELL_BYTES` (1,400 B),
+    /// in milliseconds: `SHAPED_CELL_BYTES * 1000 / default_bytes_per_s`.
+    ///
+    /// Gives 200 ms (`server`), 500 ms (`home`), 1,000 ms (`phone-wifi`),
+    /// 4,000 ms (`phone-cellular`), 42 ms (`seat`), and `None` for `off`.
+    pub const fn mean_latency_ms(self) -> Option<u64> {
+        let rate = self.default_bytes_per_s() as u64;
+        if rate == 0 {
+            return None;
+        }
+        Some((SHAPED_CELL_BYTES as u64 * 1_000) / rate)
+    }
+
+    /// Monthly cell-payload byte budget each way for `link_count` links over a
+    /// 30-day month (`MONTH_SECONDS = 2_592_000 s`):
+    /// `default_bytes_per_s * MONTH_SECONDS * link_count`.
+    ///
+    /// Because cover cells fill whatever real traffic leaves unused, a shaped
+    /// link always sends at its class rate in each direction.
+    pub fn monthly_cell_bytes_each_way(self, link_count: u32) -> u64 {
+        let total = u128::from(self.default_bytes_per_s())
+            .saturating_mul(u128::from(MONTH_SECONDS))
+            .saturating_mul(u128::from(link_count));
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
+
+    /// Monthly on-the-wire cover byte budget each way for `link_count` links
+    /// over a 30-day month (`MONTH_SECONDS = 2_592_000 s`), including per-cell
+    /// wire framing (`WIRE_OVERHEAD_PER_CELL = 216 B` on each 1,400 B cell:
+    /// 26 B seal + 107 B packet header + 83 B proof):
+    ///
+    /// `rate * MONTH_SECONDS * link_count * (SHAPED_CELL_BYTES + WIRE_OVERHEAD_PER_CELL) / SHAPED_CELL_BYTES`
+    ///
+    /// At `link_count = 8`, `PhoneCellular` (350 B/s) is 8,377,344,000 bytes
+    /// (about 8.4 GB a month each way).
+    pub fn monthly_cover_bytes_each_way(self, link_count: u32) -> u64 {
+        let cell = u128::from(SHAPED_CELL_BYTES);
+        let wire_cell = cell.saturating_add(u128::from(WIRE_OVERHEAD_PER_CELL));
+        let total = u128::from(self.default_bytes_per_s())
+            .saturating_mul(u128::from(MONTH_SECONDS))
+            .saturating_mul(u128::from(link_count))
+            .saturating_mul(wire_cell)
+            / cell;
+        u64::try_from(total).unwrap_or(u64::MAX)
     }
 }
 
