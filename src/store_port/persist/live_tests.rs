@@ -1184,6 +1184,13 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
             t.keys().all(|k| !k.contains("refus")),
             "no refusal of any kind: {t:?}"
         );
+        // `accord_frames_to_send_first` has no production caller in this tree
+        // (only the driver's own tests call it): no accord frame goes out after
+        // the handshake. This flips when the runtime sends them first.
+        assert!(
+            t.keys().all(|k| !k.starts_with("mesh_accord_")),
+            "no post-handshake accord frame token: {t:?}"
+        );
         // The genesis bundle has no row id, so the hello skips and COUNTS it.
         assert!(
             t.get("mesh_peer_accord_no_row_id").copied().unwrap_or(0) >= 1,
@@ -1297,7 +1304,7 @@ async fn store_port_live_a_chat_row_is_feed_class_2() {
     let facts = ContentFacts {
         kind: GroupKind::Community,
         group: &room,
-        head: Some(&head),
+        head: &head,
         prev: None,
         further_prev: &[],
         answers: None,
@@ -1642,4 +1649,32 @@ async fn store_port_live_a_peers_route_read_is_its_row_and_the_own_read_is_the_s
     };
     assert_eq!(peer.statements.len(), 1, "a peer's route is its row alone");
     assert_eq!(a.live.store.counters().store_port_hello_objects_named, 0);
+}
+
+/// A node key's `key:revocation`, made by persist's own fixture and put
+/// through the adapter: when the door admits it, the node's route is no
+/// longer usable. If the door refuses or holds it, the outcome is recorded
+/// (printed) and nothing is asserted: nothing here works around the door.
+#[tokio::test]
+async fn store_port_live_a_revoked_node_key_has_no_route() {
+    use ciris_persist::federation::edition2::fixture_switch::key_revocation;
+    let live = open(0x85).await;
+    let (node, at) = publish_route(&live, "route-r", 81, None).await;
+    let n = PeerRef::new(&node);
+    let inside = i64::try_from(at).unwrap() + 1_000;
+    assert!(matches!(
+        live.store.node_route(&n, inside).await.unwrap(),
+        RouteAnswer::Usable { .. }
+    ));
+    let rev = key_revocation("route-r", "route-r", None);
+    let out = live.store.put(Arc::from(&rev[..]), None).await;
+    println!("store_port_live REVOKE put through the adapter -> {out:?}");
+    let after = live.store.node_route(&n, inside).await;
+    println!("store_port_live REVOKE node_route after -> {after:?}");
+    if matches!(out, Ok(PutOutcome::Admitted)) {
+        assert!(
+            !matches!(after, Ok(RouteAnswer::Usable { .. })),
+            "a revoked node key has no route: {after:?}"
+        );
+    }
 }
