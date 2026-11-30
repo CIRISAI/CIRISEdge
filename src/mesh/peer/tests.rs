@@ -1473,6 +1473,7 @@ fn spawn_node_admit(net: &MemNet, t: &Tn, admit: crate::mesh::admit::AdmitConfig
             admit: Some(admit),
             direct: None,
             anchors: None,
+            pacing: None,
         },
     ));
     Dn { layer, stats, ups }

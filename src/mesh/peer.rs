@@ -2446,6 +2446,7 @@ impl LinkTask {
         answer
     }
 
+    #[allow(clippy::too_many_lines)] // one pump over the link task's inputs
     async fn pump(
         &mut self,
         first: Owned,

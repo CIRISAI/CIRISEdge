@@ -994,6 +994,98 @@ impl ProofVerifier for NoVerifier {
     }
 }
 
+/// The 32-byte thumbprint inside an identity reference
+/// (`urn:ietf:params:oauth:ckt:sha-256:` plus its base64url).
+fn thumbprint_of(id: &str) -> [u8; 32] {
+    use base64::Engine as _;
+    let tail = id
+        .strip_prefix("urn:ietf:params:oauth:ckt:sha-256:")
+        .expect("an identity reference");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(tail)
+        .expect("base64url")
+        .try_into()
+        .expect("32 bytes")
+}
+
+/// A node on a real engine: its key, its destination, its link seed and the
+/// store the mesh runs on.
+struct RealNode {
+    store: Arc<PersistStore>,
+    _dir: tempfile::TempDir,
+    key: String,
+    dest: [u8; 16],
+    seed: [u8; 32],
+    /// The 32-byte thumbprint inside the node's identity reference.
+    kid: [u8; 32],
+    record: Vec<u8>,
+    route: Vec<u8>,
+}
+
+/// A node with its own key record and route row from the engine's producers,
+/// whose route states the REAL static link key of `seed` as its transit key
+/// and a destination derived from its transport keys.
+async fn real_node(seed_byte: u8) -> RealNode {
+    let (live, signer) = open_composite(seed_byte).await;
+    let key = live
+        .store
+        .engine
+        .register_self_federation_key("node", None, None)
+        .await
+        .expect("key record");
+    let dir = live.store.engine.federation_directory();
+    let record = dir
+        .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, &key)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let link_seed = [seed_byte; 32];
+    let transit = SoftStatic::from_seed(&link_seed).public().to_vec();
+    let (x, ed) = (vec![seed_byte; 32], vec![seed_byte.wrapping_add(1); 32]);
+    let dest = ciris_verify_core::transport_binding::compute_destination_hash(
+        "ciris.federation",
+        &["serve".to_string()],
+        &x,
+        &ed,
+    )
+    .expect("destination derives");
+    let terms = BindTerms {
+        author: key.clone(),
+        identity_key_id: key.clone(),
+        occurrence_key_id: key.clone(),
+        device_class: "server".into(),
+        asserted_at_ms: now_ms(),
+        transport: Some(BindTransport {
+            reticulum_x25519_pubkey: x,
+            reticulum_ed25519_pubkey: ed,
+            app_name: "ciris.federation".into(),
+            aspects: vec!["serve".into()],
+            transit_xwing_pubkey: Some(transit),
+            onion_hop_xwing_pubkey: None,
+        }),
+        head: Some(EngineRow::of_statement(&record).unwrap()),
+        ..Default::default()
+    };
+    let out = publish_bind(dir.as_ref(), Some(&signer), Some(&signer), &terms)
+        .await
+        .unwrap_or_else(|e| panic!("publish_bind: {} / {e}", e.kind()));
+    assert!(out.landed);
+    let Live { store, dir: tmp } = live;
+    let kid = thumbprint_of(&key);
+    RealNode {
+        store: Arc::new(store),
+        _dir: tmp,
+        key,
+        dest,
+        seed: link_seed,
+        kid,
+        record,
+        route: out.own_voice.unwrap(),
+    }
+}
+
 fn mesh_config(
     n: &RealNode,
     layer: Arc<dyn crate::mesh::link::LinkLayer>,
@@ -1040,6 +1132,7 @@ fn mesh_config(
             i64::try_from(now_ms()).unwrap(),
         )),
         announced: true,
+        layer_idle_timeout: None,
     }
 }
 
@@ -1062,6 +1155,7 @@ async fn node_one_node_starts_on_the_persist_adapter() {
 /// Two such nodes, each dialling the other. Prints the trace: each node's
 /// counters, what each store holds, and the first refusal or wait token.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one witness, read top to bottom
 async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() {
     let net = MemNet::new(2);
     let (a, b) = (real_node(0xc1).await, real_node(0xc2).await);
