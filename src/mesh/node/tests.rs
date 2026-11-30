@@ -1501,3 +1501,44 @@ async fn node_a_join_request_with_no_pairing_listener_is_refused_by_name() {
     ms.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn node_a_join_request_on_an_attributed_link_is_held_until_confirm() {
+    let net = MemNet::new(5);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![a.dest]).await;
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    let mut events = mb.pairing_events().expect("taken once");
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mb.on_request(JOIN_REQUEST_KIND, rec.clone());
+    let req = ma.request(
+        b.dest,
+        &b.kid,
+        JOIN_REQUEST_KIND,
+        b"join".to_vec(),
+        Duration::from_secs(20),
+    );
+    let drive = async {
+        let link = loop {
+            match events.recv().await {
+                Some(PairingEvent::Show(c)) => break c.link,
+                Some(_) => {}
+                None => panic!("no code shown"),
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rec.0.lock().unwrap().is_empty(), "held until the confirm");
+        mb.confirm_pairing(link).await.unwrap();
+    };
+    let (r, ()) = tokio::join!(req, drive);
+    assert_eq!(r.unwrap().0, Status::Ok);
+    assert_eq!(rec.0.lock().unwrap().len(), 1);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}

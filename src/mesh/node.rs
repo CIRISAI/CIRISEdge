@@ -146,6 +146,10 @@ const ROOMS_QUEUE: usize = 64;
 /// events, so nobody can confirm it.
 pub const TOKEN_PAIRING_NO_LISTENER: &str = "mesh_pairing_no_listener";
 
+/// Refusal token: a device join arrived on a link with no pairing code (the
+/// handshake named no peer), so there is nothing to match.
+pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
+
 /// The one request kind the pairing hold applies to: the device-join request
 /// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
 pub const JOIN_REQUEST_KIND: u32 = 2;
@@ -1953,13 +1957,13 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                 key_record,
                 payload,
             };
-            // HOOKUP pairing: a device-join request (kind 2) on a link that is
-            // not attributed is ALWAYS held until the owner has matched the
-            // two screens. Any other kind, and an attributed link, is never
-            // held. The code is shown here, from the join request itself. With
+            // HOOKUP pairing: a device-join request (kind 2) is ALWAYS held
+            // until the owner has matched the two screens, attributed link or
+            // not (attribution proves who the link is with, not that the
+            // human approved this device). Any other kind is never held. The code is shown here, from the join request itself. With
             // no host listening (the receiver was never taken) nobody can
             // confirm, so the join is refused by name: it fails closed.
-            if !attributed && kind == JOIN_REQUEST_KIND {
+            if kind == JOIN_REQUEST_KIND {
                 let listens = sh
                     .pairing_rx
                     .lock()
@@ -1988,8 +1992,8 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                     // No code on this link (its handshake named no peer): the
                     // join cannot be matched, so it is refused, never run.
                     Err(PairingError::UnknownLink) => {
-                        sh.rec.refused(TOKEN_PAIRING_NO_LISTENER, sh.scope_of(link));
-                        answer_refused(sh, link, request_id, "mesh_pairing_no_code");
+                        sh.rec.refused(TOKEN_PAIRING_NO_CODE, sh.scope_of(link));
+                        answer_refused(sh, link, request_id, TOKEN_PAIRING_NO_CODE);
                         return;
                     }
                     Err(e) => {
