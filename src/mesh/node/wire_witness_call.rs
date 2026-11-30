@@ -522,18 +522,28 @@ fn closes(c: &Cast) -> String {
     out
 }
 
-/// The one live link on `lx` once the dials have settled. Two nodes that can
+/// The one live link on `lx` to `to` once the dials have settled. Two nodes that can
 /// each dial the other cross, and the dial policy closes the loser
 /// (`mesh_dial_duplicate_link`, dialer.rs:660-665), so the first `Up` may be
 /// the loser. This follows every `Up` and `Down` and returns when exactly one
 /// link is live and a half second of virtual time brought no event. Bound:
 /// 30 s of virtual time; a crossing settles in a few in-memory round trips.
-async fn surviving_link(lx: &mut mpsc::Receiver<LinkOut>, c: &Cast) -> AttributedLink {
+async fn surviving_link(
+    lx: &mut mpsc::Receiver<LinkOut>,
+    c: &Cast,
+    to: &PeerRef,
+) -> AttributedLink {
     let mut live: Vec<AttributedLink> = Vec::new();
     let end = Instant::now() + Duration::from_secs(30);
     loop {
         match tokio::time::timeout(Duration::from_millis(500), lx.recv()).await {
-            Ok(Some(LinkOut::Up(u))) => live.push(*u),
+            // Every node knows every route, so the stranger also links to
+            // bob; only the links to `to` are followed.
+            Ok(Some(LinkOut::Up(u))) => {
+                if u.peer == *to {
+                    live.push(*u);
+                }
+            }
             Ok(Some(LinkOut::Down { link, .. })) => live.retain(|l| l.link != link),
             Ok(None) => panic!("the link stream closed"),
             Err(_) => {
@@ -672,7 +682,7 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
     attributed(&c, &[(0, 1), (0, 2)]).await;
     let mut lx = c.meshes[2].links().unwrap();
     // The stranger's one link to alice, once crossing dials have settled.
-    let ux = surviving_link(&mut lx, &c).await;
+    let ux = surviving_link(&mut lx, &c, &c.people[0].s.me).await;
     for i in 0..2 {
         assert_eq!(
             c.meshes[i]
