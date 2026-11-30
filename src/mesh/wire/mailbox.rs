@@ -41,28 +41,44 @@
 //!    `sleep_until(next_wake())`, which sends `MailInput::Tick`. After every
 //!    input it calls `membership_asks(now)` and answers each ask (item 7).
 //! 7. Room membership. The core announces a room id only to a link whose
-//!    peer the store has said is a member. For each `MemberAsk` the task
-//!    reads the store (`StorePort::room_member(&room, &key)`, which does not
-//!    exist at this tree: see `store_port/persist.rs` `RoomMember`; until it
-//!    does, answer `Membership::Unknown` and nothing is announced) and sends
-//!    `MailInput::Membership { link, room, member }`. `Waiting` and any
-//!    error are `Unknown`, never `NotMember`. The peer's key is
-//!    the 32-byte thumbprint of `ask.peer`; the runtime owner resolves
-//!    `PeerRef` to that key.
-//! 8. The host. Implement [`MailHost`]: `deliver` is the host's `on_sealed`
+//!    peer the store has said is a member. `room_member` is NOT served by the
+//!    real adapter yet (`store_port/persist.rs` `room_member_impl` is
+//!    "unavailable"), so until it is: after each input call
+//!    `membership_asks(now)` and answer the whole list with
+//!    `answer_unknown(&asks, now)`. Unknown means do not announce, so no room
+//!    id leaves the node and a non-member never sees one. When the verb is
+//!    served, the task reads `StorePort::room_member(&room, &key)` for each
+//!    `MemberAsk` (the key is the 32-byte thumbprint of `ask.peer`; the
+//!    runtime owner resolves it) and sends `MailInput::Membership`. `Member`
+//!    and `NotMember` are the store's word; `Waiting` and any error are
+//!    `Unknown`, never `NotMember`.
+//! 8. Local rooms. The room recipient ids are the held rooms of `RoomsWire`
+//!    (`src/mesh/wire/rooms.rs`), as 32-byte room-key thumbprints. `Rooms` has
+//!    no list of its rooms today: add `Rooms::room_ids(&self) -> Vec<RoomId>`
+//!    (the keys of its `rooms` map, `keys.rs` `Rooms::lock`) and let the
+//!    runtime map each `RoomId` to its thumbprint. Call
+//!    `MailWire::sync_rooms(held, now)` after the runtime's room tick and after
+//!    every `install_room_grant`, `install_device_grant` and mint; it does
+//!    nothing when the set has not changed. Identity recipients (the node's own
+//!    identity-key thumbprints) go through `MailInput::Identities`.
+//! 9. The host. Implement [`MailHost`]: `deliver` is the host's `on_sealed`
 //!    handler, `outcome` reports `send_sealed`, `count` goes to
-//!    `Recorder::count(token, Scope::Link(link))` or the node scope,
-//!    and `is_forwarder` / `is_carrier` are the host's words about a peer (a
-//!    seat or preferred peer; a peer that agreed to carry room bodies).
-//! 9. `MeshConfig` gains `mailbox: MailboxConfig` (build it with
-//!    `MailboxConfig::for_node(owned, hold_opt_out)`: relay and mailbox are ON
-//!    for an owned node and never for an unowned one). `MeshHandle` gains
-//!    `send_sealed(id, recipient, ttl_s, scope, bytes)`, which writes
-//!    `MailInput::Send`, `set_identity_recipients(Vec<[u8; 32]>)` and
-//!    `set_room_recipients(Vec<[u8; 32]>)`.
+//!    `Recorder::count(token, Scope::Link(link))` or the node scope, and
+//!    `is_forwarder` / `is_carrier` are the host's words about a peer (a seat
+//!    or preferred peer; a peer that agreed to carry room bodies).
+//! 10. `owned`. `MeshConfig` gains `owned: bool` and `mail_opt_out: bool`,
+//!     both set by the HOST: `owned` is true when the host holds an owner
+//!     binding for this node (it is not `announced`: an unowned announced node
+//!     serves the pairing plane only and holds no mail). Build the wire with
+//!     `MailWire::for_node(cfg.owned, cfg.mail_opt_out, sender_of, host)`. For
+//!     an owned node relay and mailbox are ON (7,200 s, 16 KiB, 2 hops,
+//!     refuse-new when full); the opt-out turns the mailbox off. `MeshHandle`
+//!     gains `send_sealed(id, recipient, ttl_s, scope, bytes)`,
+//!     `set_identity_recipients(Vec<[u8; 32]>)`; both write `MailInput`s to the
+//!     task's channel.
 //!
 //! Store verbs used: none by this file. `room_member` (item 7) is the
-//! runtime task's.
+//! runtime task's, and answers `Unknown` until the adapter serves it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -221,6 +237,51 @@ impl MailWire {
             rooms: Vec::new(),
             asks: HashMap::new(),
             wake: None,
+        }
+    }
+
+    /// A wire for a node the host has declared owned or not. An owned node
+    /// holds mail for others unless the host opts out; an unowned node never
+    /// does. See [`MailboxConfig::for_node`].
+    pub fn for_node(
+        owned: bool,
+        mail_opt_out: bool,
+        sender_of: SenderOf,
+        host: Arc<dyn MailHost>,
+    ) -> Self {
+        Self::new(
+            MailboxConfig::for_node(owned, mail_opt_out),
+            sender_of,
+            host,
+        )
+    }
+
+    /// The room recipient ids this node holds now (from `RoomsWire`). Does
+    /// nothing when the set is the one already given.
+    pub fn sync_rooms(&mut self, held: &[[u8; RECIPIENT_LEN]], now_ms: u64) {
+        let mut want: Vec<[u8; RECIPIENT_LEN]> = held.to_vec();
+        want.sort_unstable();
+        want.dedup();
+        let mut have = self.rooms.clone();
+        have.sort_unstable();
+        if want == have {
+            return;
+        }
+        self.handle(MailInput::Rooms(want), now_ms);
+    }
+
+    /// Answer every ask `Unknown`: the store does not serve `room_member` yet,
+    /// and `Unknown` means no room id is announced to that link.
+    pub fn answer_unknown(&mut self, asks: &[MemberAsk], now_ms: u64) {
+        for ask in asks {
+            self.handle(
+                MailInput::Membership {
+                    link: ask.link,
+                    room: ask.room,
+                    member: Membership::Unknown,
+                },
+                now_ms,
+            );
         }
     }
 
@@ -645,6 +706,50 @@ mod tests {
             3,
         );
         assert_eq!(*host.outcomes.lock().unwrap(), vec![SendOutcome::Held]);
+    }
+
+    /// Catches a room set that is re-sent when unchanged, and an `Unknown`
+    /// answer that announces a room id.
+    #[test]
+    fn rooms_sync_only_on_change_and_unknown_answers_announce_nothing() {
+        let (mut w, _host, mut rxs) = wire(MailboxConfig::for_node(true, false), &[5]);
+        w.handle(routed(5, Some("peer-f"), sealed(1, 9)), 1);
+        rxs.get_mut(&5).unwrap().try_recv().unwrap();
+        w.sync_rooms(&[[8; 32], [7; 32]], 2);
+        assert_eq!(w.rooms.len(), 2);
+        w.sync_rooms(&[[7; 32], [8; 32], [8; 32]], 3);
+        assert_eq!(w.rooms.len(), 2);
+        let asks = w.membership_asks(4);
+        assert_eq!(asks.len(), 2);
+        w.answer_unknown(&asks, 5);
+        assert!(
+            rxs.get_mut(&5).unwrap().try_recv().is_err(),
+            "nothing announced"
+        );
+        assert!(w.membership_asks(6).is_empty());
+        w.sync_rooms(&[[7; 32]], 7);
+        assert_eq!(w.rooms, vec![[7; 32]]);
+    }
+
+    /// Catches an owned node whose host opted out still holding mail, and the
+    /// `for_node` constructor ignoring its inputs.
+    #[test]
+    fn an_owned_node_that_opted_out_holds_nothing_and_for_node_builds_the_wire() {
+        let (mut w, host, mut rxs) = wire(MailboxConfig::for_node(true, true), &[1]);
+        w.handle(routed(1, Some("peer-g"), sealed(1, 9)), 1);
+        let f = rxs.get_mut(&1).unwrap().try_recv().unwrap();
+        assert!(matches!(
+            f,
+            Frame::SealedAck {
+                status: crate::mesh::frame::SealedStatus::Refused,
+                ..
+            }
+        ));
+        assert!(host.counts.lock().unwrap().contains(&"mesh_mail_refused"));
+        let sender_of: SenderOf = Arc::new(|_| None);
+        let h: Arc<dyn MailHost> = host;
+        let built = MailWire::for_node(true, false, sender_of, h);
+        assert_eq!(built.core().held_bytes(), 0);
     }
 
     /// Catches the consumer taking a frame it should not.
