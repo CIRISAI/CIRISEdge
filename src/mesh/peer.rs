@@ -91,10 +91,10 @@
 //!    the session. `Request` and `Response` are delivered upward with `peer`
 //!    `None`, because a stranger's one request is how a new device asks to be
 //!    bound. `Have`, `Want`, `Row` and `Miss` are refused: counted as
-//!    `mesh_peer_unattributed_frame` and dropped. They are dropped, not fatal,
-//!    because the dialling end is attributed at once and may send them before
-//!    the dialled end's promotion round trip has finished; they are
-//!    periodic and the peer repeats them.
+//!    `mesh_peer_unattributed_frame` and dropped, not fatal. A dialling end
+//!    does not send them early: its own state reaches `Attributed` only when
+//!    the far end can accept rows, and until then [`LinkSession::seal_frame`]
+//!    refuses them (`mesh_peer_not_yet_attributed`).
 //! 4. A seal error whose `closes_link()` is true closes the link. The others
 //!    are counted and the frame is dropped.
 //! 5. Bring-up has a deadline: a link not keyed within
@@ -104,6 +104,13 @@
 //!    the layer above owns idle links.
 //! 6. Hello statements are applied in order and the store's outcomes are
 //!    counted, never interpreted.
+//!
+//! # Accepted wire
+//!
+//! Two frames of this module are accepted wire, fixed by the specification's
+//! authors: the hello set's magic `CMHL` (see [`super::frame`]) and the
+//! 37-byte `CLNK` link-open frame below. The link id is labelled
+//! `CEG-link-id/1` ([`link_id`]).
 //!
 //! # The link-open frame
 //!
@@ -123,6 +130,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::frame::{
     is_mesh_frame, EncodeError, Frame, HelloStatement, RowId as FrameRowId, HELLO_MAGIC,
+    MAX_HELLO_LEN, MAX_HELLO_STATEMENTS,
 };
 use super::handshake::{
     Attribution, InitiatorHandshake, InitiatorStep, LinkId, Mode, PromotionStep,
@@ -140,12 +148,16 @@ pub const LINK_OPEN_VERSION: u8 = 0x01;
 pub const LINK_OPEN_LEN: usize = 4 + 1 + 16 + 16;
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
+/// Most accord statements the node will take from the store for one link.
+pub const MAX_ACCORD_STATEMENTS: usize = 64;
+/// Most accord statement bytes the node will take from the store for one link.
+pub const MAX_ACCORD_BYTES: usize = 256 * 1024;
 /// The default promotion deadline, in milliseconds.
 pub const DEFAULT_PROMOTION_TIMEOUT_MS: u64 = 15_000;
 /// The peer a statement is applied `from` before the link is attributed.
 pub const UNATTRIBUTED_PEER: &str = "link:unattributed";
 
-const LINK_ID_LABEL: &[u8] = b"ciris-edge/mesh-link/v1";
+const LINK_ID_LABEL: &str = "CEG-link-id/1";
 const INBOUND_CAPACITY: usize = 256;
 const OUTBOUND_CAPACITY: usize = 256;
 const TASK_BACKLOG: usize = 1024;
@@ -190,19 +202,22 @@ impl PeerError {
     }
 }
 
-/// The link id both ends derive: the first 16 bytes of SHA-256 over
-/// `"ciris-edge/mesh-link/v1"`, the dialler's destination (`from`), the
-/// dialled destination (`to`) and the dialler's nonce.
+/// The link id both ends derive: the first 16 bytes of
+/// `SHA-256(CDE(["CEG-link-id/1", nonce, dialler, dialled]))`, an array of
+/// one text and three 16-byte strings, encoded with `ciris_verify_core::cde`.
+/// `from` is the dialler's destination and `to` the dialled one.
 ///
 /// The link layer's own handle differs at each end, so it cannot be used.
 #[must_use]
-pub fn link_id(from: &[u8; 16], to: &[u8; 16], nonce: &[u8; 16]) -> LinkId {
-    let mut h = Sha256::new();
-    h.update(LINK_ID_LABEL);
-    h.update(from);
-    h.update(to);
-    h.update(nonce);
-    let d = h.finalize();
+pub fn link_id(nonce: &[u8; 16], from: &[u8; 16], to: &[u8; 16]) -> LinkId {
+    use ciris_verify_core::cde::{encode, Value};
+    let v = Value::Array(vec![
+        Value::Text(LINK_ID_LABEL.to_owned()),
+        Value::Bytes(nonce.to_vec()),
+        Value::Bytes(from.to_vec()),
+        Value::Bytes(to.to_vec()),
+    ]);
+    let d = Sha256::digest(encode(&v));
     let mut id = [0u8; 16];
     id.copy_from_slice(&d[..16]);
     LinkId(id)
@@ -251,6 +266,12 @@ pub struct NodeIdentity {
     /// record(s), roster rows, then every statement of its route row. The
     /// caller reads them from the store; the session never builds a row.
     pub hello: Vec<(RowId, Arc<[u8]>)>,
+    /// True for an announced node: its dialled end sends the hello set as a
+    /// plain `Hello` to anyone who opens a link. False for an unannounced
+    /// node: it sends none, so only a dialler that already holds its route
+    /// can key, and it sends the hello set sealed once the peer is
+    /// attributed, so the peer can refresh.
+    pub plain_hello: bool,
 }
 
 impl std::fmt::Debug for NodeIdentity {
@@ -270,6 +291,9 @@ pub struct SessionConfig {
     /// How long a first-contact dialler may stay keyed but unattributed,
     /// from the moment it was keyed, waiting for the promotion.
     pub promotion_timeout_ms: u64,
+    /// Messages one link may have queued for its task. A link over it is
+    /// closed (`mesh_peer_link_backlogged`); the event loop never waits.
+    pub link_queue: usize,
 }
 
 impl Default for SessionConfig {
@@ -277,6 +301,7 @@ impl Default for SessionConfig {
         Self {
             handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
             promotion_timeout_ms: DEFAULT_PROMOTION_TIMEOUT_MS,
+            link_queue: TASK_BACKLOG,
         }
     }
 }
@@ -338,6 +363,9 @@ pub enum StoreQuery {
         /// The node.
         node: PeerRef,
     },
+    /// The accord set the node hands a stranger first. Answered by
+    /// [`StoreAnswer::Accord`].
+    Accord,
     /// Apply these statements in order. Answered by [`StoreAnswer::Applied`].
     Apply {
         /// Who the statements came from.
@@ -350,6 +378,14 @@ pub enum StoreQuery {
 /// The store's answer to a [`StoreQuery`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreAnswer {
+    /// The accord set, bounded to [`MAX_ACCORD_STATEMENTS`] and
+    /// [`MAX_ACCORD_BYTES`].
+    Accord {
+        /// `(row id, statement)` in the order the store gave them.
+        rows: Vec<(RowId, Arc<[u8]>)>,
+        /// True when the store gave more than the bound and the rest was cut.
+        overflow: bool,
+    },
     /// A route, or none held.
     Resolved(Option<ResolvedRoute>),
     /// One counter token per statement applied, in order.
@@ -427,6 +463,8 @@ enum Pending {
     Lookup(Box<Answered>),
     SealedHelloApplied,
     SealedHelloRoute,
+    AccordPlain,
+    AccordSealed,
 }
 
 struct Answered {
@@ -455,6 +493,7 @@ pub struct LinkSession {
     link_open_seen: bool,
     plain_hello_seen: bool,
     sealed_hello_seen: bool,
+    hello_sent_sealed: bool,
     ihs: Option<InitiatorHandshake>,
     rhs: Option<Box<ResponderHandshake>>,
     parts: Vec<Vec<u8>>,
@@ -503,6 +542,7 @@ impl LinkSession {
             link_open_seen: false,
             plain_hello_seen: false,
             sealed_hello_seen: false,
+            hello_sent_sealed: false,
             ihs: None,
             rhs: None,
             parts: Vec::new(),
@@ -516,12 +556,6 @@ impl LinkSession {
         }
     }
 
-    /// The id bring-up derived for the link, once keyed.
-    #[must_use]
-    pub fn link_id_bytes(&self) -> Option<[u8; 16]> {
-        self.link_id.map(|l| l.0)
-    }
-
     /// Where the link is.
     #[must_use]
     pub fn state(&self) -> &LinkState {
@@ -532,6 +566,12 @@ impl LinkSession {
     #[must_use]
     pub fn peer_destination(&self) -> Option<[u8; 16]> {
         self.peer_dest
+    }
+
+    /// The link id both ends derive, once known.
+    #[must_use]
+    pub fn link_id(&self) -> Option<LinkId> {
+        self.link_id
     }
 
     /// True at the dialling end.
@@ -620,19 +660,39 @@ impl LinkSession {
         SessionAction::Count { token }
     }
 
-    fn hello_bytes(&self) -> Result<Vec<u8>, EncodeError> {
-        Frame::Hello {
-            statements: self
-                .node
-                .hello
-                .iter()
-                .map(|(row, bytes)| HelloStatement {
-                    row_id: FrameRowId(row.0),
-                    statement: bytes.clone(),
-                })
-                .collect(),
+    /// The node's hello set, then as much of the accord set as the frame's
+    /// limits allow, in order. The flag says some accord rows did not fit.
+    fn hello_with(&self, accord: &[(RowId, Arc<[u8]>)]) -> (Result<Vec<u8>, EncodeError>, bool) {
+        let mut statements: Vec<HelloStatement> = self
+            .node
+            .hello
+            .iter()
+            .map(|(row, bytes)| HelloStatement {
+                row_id: FrameRowId(row.0),
+                statement: bytes.clone(),
+            })
+            .collect();
+        let mut total: usize = statements.iter().map(|s| s.statement.len()).sum();
+        let mut truncated = false;
+        for (row, bytes) in accord {
+            if statements.len() >= MAX_HELLO_STATEMENTS
+                || total.saturating_add(bytes.len()) > MAX_HELLO_LEN
+            {
+                truncated = true;
+                break;
+            }
+            total += bytes.len();
+            statements.push(HelloStatement {
+                row_id: FrameRowId(row.0),
+                statement: bytes.clone(),
+            });
         }
-        .encode()
+        (Frame::Hello { statements }.encode(), truncated)
+    }
+
+    fn ask_accord(&mut self, then: Pending) -> SessionAction {
+        self.pending = Some(then);
+        SessionAction::AskStore(StoreQuery::Accord)
     }
 
     fn on_up(
@@ -653,9 +713,10 @@ impl LinkSession {
         let mut out = Vec::new();
         if !initiator {
             self.state = LinkState::Handshaking;
-            match self.hello_bytes() {
-                Ok(b) => out.push(SessionAction::SendRaw(b)),
-                Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+            if self.node.plain_hello {
+                // The first frame the dialler sees: the hello set, then the
+                // accord set, once the store has said what it is.
+                out.push(self.ask_accord(Pending::AccordPlain));
             }
             return out;
         }
@@ -664,7 +725,7 @@ impl LinkSession {
         };
         let mut nonce = [0u8; 16];
         self.rng.fill_bytes(&mut nonce);
-        self.link_id = Some(link_id(&self.node.destination, &dialled, &nonce));
+        self.link_id = Some(link_id(&nonce, &self.node.destination, &dialled));
         out.push(SessionAction::SendRaw(
             encode_link_open(&nonce, &self.node.destination).to_vec(),
         ));
@@ -729,7 +790,7 @@ impl LinkSession {
         }
         self.peer_dest = Some(dialler);
         self.link_open_seen = true;
-        self.link_id = Some(link_id(&dialler, &self.node.destination, &nonce));
+        self.link_id = Some(link_id(&nonce, &dialler, &self.node.destination));
         Vec::new()
     }
 
@@ -829,13 +890,8 @@ impl LinkSession {
             Ok(b) => out.push(SessionAction::SendRaw(b)),
             Err(e) => return self.fail(e.token()),
         }
-        match self.hello_bytes() {
-            Ok(h) => match self.seal_bytes(&h) {
-                Ok(b) => out.push(SessionAction::SendRaw(b)),
-                Err(e) => return self.fail(e.token()),
-            },
-            Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
-        }
+        // Then its own hello set and accord set, sealed, keyed or not.
+        out.push(self.ask_accord(Pending::AccordSealed));
         out
     }
 
@@ -952,11 +1008,26 @@ impl LinkSession {
         self.confirmed = true;
         match rhs.confirm(plaintext) {
             Err(e) => self.fail(e.token()),
-            Ok(Attribution::Initiator(kid)) => self.attribute(&kid),
+            Ok(Attribution::Initiator(kid)) => {
+                let mut out = self.attribute(&kid);
+                self.unannounced_hello(&mut out);
+                out
+            }
             Ok(Attribution::PossessionOnly) => {
                 self.state = LinkState::KeyedUnattributed;
-                vec![SessionAction::Ready { peer: None }]
+                let mut out = vec![SessionAction::Ready { peer: None }];
+                self.unannounced_hello(&mut out);
+                out
             }
+        }
+    }
+
+    /// An unannounced node sends its hello and accord sets sealed, once, as
+    /// soon as the link is keyed.
+    fn unannounced_hello(&mut self, out: &mut Vec<SessionAction>) {
+        if !self.node.plain_hello && !self.hello_sent_sealed {
+            self.hello_sent_sealed = true;
+            out.push(self.ask_accord(Pending::AccordSealed));
         }
     }
 
@@ -1050,9 +1121,6 @@ impl LinkSession {
         };
         match frame {
             Frame::Hello { statements } => {
-                if self.initiator {
-                    return self.fail("mesh_peer_unexpected_hello");
-                }
                 if self.sealed_hello_seen {
                     return self.fail("mesh_peer_second_hello");
                 }
@@ -1119,6 +1187,39 @@ impl LinkSession {
                     Some(r) => self.accept_pass(Some(&r.transit)),
                     None => self.finish_answer(*answered),
                 }
+            }
+            (Pending::AccordPlain, StoreAnswer::Accord { rows, overflow }) => {
+                let (hello, truncated) = self.hello_with(&rows);
+                let mut out = Vec::new();
+                if overflow {
+                    out.push(Self::count("mesh_peer_accord_overflow"));
+                }
+                if truncated {
+                    out.push(Self::count("mesh_peer_accord_truncated"));
+                }
+                match hello {
+                    Ok(b) => out.push(SessionAction::SendRaw(b)),
+                    Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+                }
+                out
+            }
+            (Pending::AccordSealed, StoreAnswer::Accord { rows, overflow }) => {
+                let (hello, truncated) = self.hello_with(&rows);
+                let mut out = Vec::new();
+                if overflow {
+                    out.push(Self::count("mesh_peer_accord_overflow"));
+                }
+                if truncated {
+                    out.push(Self::count("mesh_peer_accord_truncated"));
+                }
+                match hello {
+                    Ok(h) => match self.seal_bytes(&h) {
+                        Ok(b) => out.push(SessionAction::SendRaw(b)),
+                        Err(e) => return self.fail(e.token()),
+                    },
+                    Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+                }
+                out
             }
             (Pending::SealedHelloApplied, StoreAnswer::Applied { tokens }) => {
                 let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::count).collect();
@@ -1221,11 +1322,11 @@ pub struct LinkUp {
     /// The peer's destination hash, if the link layer or the link-open frame
     /// gave it.
     pub destination: Option<[u8; 16]>,
-    /// The id bring-up derived for the link (the same at both ends), once
-    /// keyed.
-    pub link_id: Option<[u8; 16]>,
     /// True when this node dialled the link.
     pub initiator: bool,
+    /// The id both ends derived for this link ([`link_id`]); the same at
+    /// both ends.
+    pub link_id: Option<[u8; 16]>,
     /// Frames that arrived, in order. Closed when the link is.
     pub frames_in: mpsc::Receiver<Inbound>,
     /// Frames to seal and send. Dropping it does not close the link.
@@ -1254,7 +1355,6 @@ impl RunError {
 
 enum Input {
     Data(Vec<u8>),
-    Closed,
 }
 
 enum Owned {
@@ -1284,6 +1384,30 @@ pub async fn answer_query(
                 StoreAnswer::Resolved(None)
             }
         },
+        StoreQuery::Accord => {
+            if let Ok(all) = store.accord_set().await {
+                let mut rows = Vec::new();
+                let mut bytes = 0usize;
+                let mut overflow = false;
+                for st in all {
+                    if rows.len() >= MAX_ACCORD_STATEMENTS
+                        || bytes.saturating_add(st.bytes.len()) > MAX_ACCORD_BYTES
+                    {
+                        overflow = true;
+                        break;
+                    }
+                    bytes += st.bytes.len();
+                    rows.push((st.row_id, st.bytes));
+                }
+                StoreAnswer::Accord { rows, overflow }
+            } else {
+                extra.push("mesh_peer_accord_unavailable");
+                StoreAnswer::Accord {
+                    rows: Vec::new(),
+                    overflow: false,
+                }
+            }
+        }
         StoreQuery::Route { node } => {
             StoreAnswer::Resolved(route_of(store, &node, &mut extra).await)
         }
@@ -1351,7 +1475,7 @@ pub async fn run_links(
 ///
 /// Each link has its own task, so a slow store answer for one link never
 /// holds another. A link whose task falls more than a bounded backlog behind
-/// is closed (`mesh_peer_backlog`). A link is handed to `up` when it is
+/// is closed (`mesh_peer_link_backlogged`). A link is handed to `up` when it is
 /// keyed.
 ///
 /// # Errors
@@ -1367,11 +1491,30 @@ pub async fn run_links_with(
     run_links_full(node, layer, store, up, cfg, stats, RunOptions::default()).await
 }
 
+/// Something the link loop tells the caller besides keyed links.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkNote {
+    /// A destination announced itself.
+    Announce {
+        /// The announcing destination.
+        destination: [u8; 16],
+        /// What it announced.
+        app_data: Vec<u8>,
+    },
+    /// A link this node dialled closed, or timed out, before it was keyed.
+    RawClosed {
+        /// The dialled destination.
+        destination: [u8; 16],
+    },
+}
+
 /// Optional wiring for [`run_links_full`].
 #[derive(Debug, Default)]
 pub struct RunOptions {
-    /// Where to send the destination of every announce the layer reports.
-    pub announces: Option<mpsc::Sender<[u8; 16]>>,
+    /// Where to send what the dial policy needs: announces and raw closes.
+    /// A full channel loses a note; an announce repeats, and a lost raw close
+    /// only delays a redial.
+    pub notes: Option<mpsc::Sender<LinkNote>>,
     /// When its value becomes true every link task is stopped and the loop
     /// returns.
     pub shutdown: Option<watch::Receiver<bool>>,
@@ -1397,7 +1540,7 @@ pub async fn run_links_full(
     let mut tasks: std::collections::HashMap<LinkHandle, mpsc::Sender<Input>> =
         std::collections::HashMap::new();
     let RunOptions {
-        announces,
+        notes,
         shutdown,
         events,
     } = opts;
@@ -1421,7 +1564,7 @@ pub async fn run_links_full(
                 initiator,
                 peer_destination,
             } => {
-                let (tx, rx) = mpsc::channel(TASK_BACKLOG);
+                let (tx, rx) = mpsc::channel(cfg.link_queue.max(1));
                 tasks.insert(link, tx);
                 let t = LinkTask {
                     session: LinkSession::new(node.clone(), cfg, StdRng::from_entropy()),
@@ -1434,27 +1577,41 @@ pub async fn run_links_full(
                     state_tx: None,
                     done: false,
                     shutdown: shutdown_rx.clone(),
+                    notes: notes.clone(),
+                    dialled: if initiator { peer_destination } else { None },
                 };
                 set.spawn(t.run(initiator, peer_destination, rx));
             }
             LinkEvent::Data { link, bytes } => {
-                if let Some(tx) = tasks.get(&link) {
-                    if tx.try_send(Input::Data(bytes)).is_err() {
+                // Nothing here waits on one link: a full queue closes that
+                // link, and a finished task is forgotten.
+                match tasks.get(&link).map(|tx| tx.try_send(Input::Data(bytes))) {
+                    Some(Err(mpsc::error::TrySendError::Full(_))) => {
                         tasks.remove(&link);
-                        stats.bump("mesh_peer_backlog");
-                        layer.close(link).await;
+                        stats.bump("mesh_peer_link_backlogged");
+                        let layer = layer.clone();
+                        set.spawn(async move { layer.close(link).await });
                     }
+                    Some(Err(mpsc::error::TrySendError::Closed(_))) => {
+                        tasks.remove(&link);
+                    }
+                    Some(Ok(())) | None => {}
                 }
             }
             LinkEvent::Closed { link } => {
-                if let Some(tx) = tasks.remove(&link) {
-                    let _ = tx.send(Input::Closed).await;
-                }
+                // Dropping the sender ends the task after it has read what is
+                // already queued.
+                tasks.remove(&link);
             }
-            LinkEvent::Announce { destination, .. } => {
-                if let Some(tx) = &announces {
-                    // A full channel loses an announce; announces repeat.
-                    let _ = tx.try_send(destination);
+            LinkEvent::Announce {
+                destination,
+                app_data,
+            } => {
+                if let Some(tx) = &notes {
+                    let _ = tx.try_send(LinkNote::Announce {
+                        destination,
+                        app_data,
+                    });
                 }
             }
         }
@@ -1488,6 +1645,8 @@ struct LinkTask {
     state_tx: Option<watch::Sender<LinkState>>,
     done: bool,
     shutdown: Option<watch::Receiver<bool>>,
+    notes: Option<mpsc::Sender<LinkNote>>,
+    dialled: Option<[u8; 16]>,
 }
 
 impl LinkTask {
@@ -1519,7 +1678,7 @@ impl LinkTask {
                 }
                 input = rx.recv() => match input {
                     Some(Input::Data(b)) => self.pump(Owned::Message(b), start, &mut out_rx).await,
-                    Some(Input::Closed) | None => {
+                    None => {
                         self.pump(Owned::Closed, start, &mut out_rx).await;
                         break;
                     }
@@ -1532,6 +1691,11 @@ impl LinkTask {
             }
         }
         self.publish_state();
+        if self.frames_in.is_none() {
+            if let (Some(destination), Some(tx)) = (self.dialled, &self.notes) {
+                let _ = tx.try_send(LinkNote::RawClosed { destination });
+            }
+        }
     }
 
     async fn send_frame(&mut self, f: &Frame) {
@@ -1652,8 +1816,8 @@ impl LinkTask {
             link: self.link,
             peer,
             destination: self.session.peer_destination(),
-            link_id: self.session.link_id_bytes(),
             initiator: self.session.is_initiator(),
+            link_id: self.session.link_id().map(|l| l.0),
             frames_in: in_rx,
             frames_out: out_tx,
             state: state_rx,

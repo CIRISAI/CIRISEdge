@@ -93,6 +93,7 @@ struct Inner {
     route_feed: BTreeMap<Cursor, PeerRef>,
     routes: HashMap<PeerRef, NodeRoute>,
     route_hooks: Vec<RouteHook>,
+    accord: Vec<Arc<[u8]>>,
     keys: std::collections::HashSet<String>,
     hold_ids: HashMap<RowId, WaitKind>,
     wait_ids: HashMap<RowId, WaitKind>,
@@ -308,6 +309,7 @@ impl MemStore {
                 route_feed: BTreeMap::new(),
                 routes: HashMap::new(),
                 route_hooks: Vec::new(),
+                accord: Vec::new(),
                 keys: std::collections::HashSet::default(),
                 hold_ids: HashMap::new(),
                 wait_ids: HashMap::new(),
@@ -417,6 +419,12 @@ impl MemStore {
     /// Set a node's route directly and bump the route change feed.
     pub fn set_node_route(&self, node: PeerRef, route: NodeRoute) {
         self.lock().install_route(node, route);
+    }
+
+    /// Set what [`StorePort::accord_set`] answers: these statements, in this
+    /// order (test helper).
+    pub fn set_accord(&self, rows: &[&[u8]]) {
+        self.lock().accord = rows.iter().map(|r| Arc::from(*r)).collect();
     }
 
     /// When a statement whose bytes begin with `prefix` is admitted, the
@@ -657,6 +665,22 @@ impl StorePort for MemStore {
 
     async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
         Ok(self.lock().routes.get(node).cloned())
+    }
+
+    async fn accord_set(&self) -> Result<Vec<Statement>, PortError> {
+        let g = self.lock();
+        let out = g
+            .accord
+            .iter()
+            .filter_map(|b| {
+                derive(self.rule, b).map(|(statement_id, row_id)| Statement {
+                    statement_id,
+                    row_id,
+                    bytes: b.clone(),
+                })
+            })
+            .collect();
+        Ok(out)
     }
 
     async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {

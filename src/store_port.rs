@@ -601,6 +601,15 @@ pub trait StorePort: Send + Sync + 'static {
     /// The route the store holds for a node, if any.
     async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError>;
 
+    /// The statements a stranger must be handed first on a new link, in
+    /// order: the bundle and holder records the receiver needs to verify,
+    /// then the accord rows in force (halt, notify, drill, and the roster's
+    /// confirmation, resumption and decisions). A store that cannot say
+    /// answers [`PortError::Unavailable`].
+    async fn accord_set(&self) -> Result<Vec<Statement>, PortError> {
+        Err(PortError::Unavailable("accord_set not provided".to_owned()))
+    }
+
     /// The node whose live route row carries this destination hash, if any.
     async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError>;
 

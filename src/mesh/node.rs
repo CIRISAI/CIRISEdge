@@ -56,7 +56,8 @@ use super::frame::{Frame, Status};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{Destination, LinkError, LinkHandle, LinkLayer};
 use super::peer::{
-    run_links_full, Inbound, LinkState, LinkUp, NodeIdentity, PeerStats, RunOptions, SessionConfig,
+    run_links_full, Inbound, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats, RunOptions,
+    SessionConfig,
 };
 use super::replicate::PeerSession;
 use super::request::{
@@ -67,6 +68,10 @@ use crate::store_port::{PeerRef, PortError, RowId, StorePort};
 
 /// Count: a frame for replication was dropped because its task is behind.
 pub const TOKEN_REPL_BACKLOG: &str = "mesh_node_repl_backlog";
+/// Count: a replication task started on an attributed link.
+pub const TOKEN_REPL_STARTED: &str = "mesh_node_repl_started";
+/// Count: a replication task ended.
+pub const TOKEN_REPL_ENDED: &str = "mesh_node_repl_ended";
 /// Count: a link was handed up and dropped because the node is shutting down.
 pub const TOKEN_LINK_DROPPED: &str = "mesh_node_link_dropped";
 /// Count: a response could not be queued on its link.
@@ -144,6 +149,10 @@ pub struct MeshConfig {
     pub own_key_record: Arc<[u8]>,
     /// The time source.
     pub clock: Arc<dyn Clock>,
+    /// True for an announced node, which hands its hello set to any dialler
+    /// as a plain `Hello`. False for an unannounced node (its route is for
+    /// its owner's devices): it keys only a dialler that holds its route.
+    pub announced: bool,
 }
 
 /// Every refusal of the runtime. [`Self::token`] is the telemetry name.
@@ -335,9 +344,7 @@ impl Mesh {
     /// [`MeshError`]: a key that cannot resolve, a pinned route that does
     /// not match, a missing own route, a store failure, or a link layer whose
     /// events were already taken.
-    // The runtime is the owner's unfinished version; its start-up is one long
-    // sequence that the owner splits in the newer branch.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)] // one straight sequence of start-up steps
     pub async fn start(cfg: MeshConfig) -> Result<MeshHandle, MeshError> {
         let MeshConfig {
             store,
@@ -353,6 +360,7 @@ impl Mesh {
             verifier,
             own_key_record,
             clock,
+            announced,
         } = cfg;
         let own_policy = link_keys.own_route;
         let static_key = link_keys.transit.resolve()?;
@@ -384,6 +392,7 @@ impl Mesh {
             destination: own_destination,
             static_key,
             hello,
+            plain_hello: announced,
         });
         let events = layer.take_events().ok_or(MeshError::EventsTaken)?;
 
@@ -419,12 +428,12 @@ impl Mesh {
         });
 
         let (up_tx, up_rx) = mpsc::channel::<LinkUp>(16);
-        let (ann_tx, ann_rx) = mpsc::channel::<[u8; 16]>(256);
+        let (ann_tx, ann_rx) = mpsc::channel::<LinkNote>(256);
 
         // The link bring-up loop.
         {
             let opts = RunOptions {
-                announces: Some(ann_tx),
+                notes: Some(ann_tx),
                 shutdown: Some(shutdown_rx.clone()),
                 events: Some(events),
             };
@@ -508,7 +517,7 @@ async fn dial_loop(
     sh: Arc<Shared>,
     mut dialer: Dialer,
     mut dial_rx: mpsc::UnboundedReceiver<DialEvent>,
-    mut ann_rx: mpsc::Receiver<[u8; 16]>,
+    mut ann_rx: mpsc::Receiver<LinkNote>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut ticker = tokio::time::interval(Duration::from_millis(DIAL_TICK_MS));
@@ -523,10 +532,16 @@ async fn dial_loop(
                 Some(ev) => dialer.on(ev),
                 None => return,
             },
-            Some(destination) = ann_rx.recv() => dialer.on(DialEvent::Announce {
-                destination,
-                now_ms: sh.clock.now_ms(),
-            }),
+            Some(note) = ann_rx.recv() => match note {
+                LinkNote::Announce { destination, .. } => dialer.on(DialEvent::Announce {
+                    destination,
+                    now_ms: sh.clock.now_ms(),
+                }),
+                LinkNote::RawClosed { destination } => dialer.on(DialEvent::RawLinkClosed {
+                    destination,
+                    now_ms: sh.clock.now_ms(),
+                }),
+            },
             _ = ticker.tick() => dialer.on(DialEvent::Tick { now_ms: sh.clock.now_ms() }),
         };
         for a in actions {
@@ -573,8 +588,8 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         link,
         peer: _,
         destination,
-        link_id,
         initiator,
+        link_id,
         mut frames_in,
         frames_out,
         mut state,
@@ -612,11 +627,11 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         sh.bump_links();
         if let (LinkState::Attributed { peer }, None) = (&s, &*attributed) {
             *attributed = Some(peer.clone());
-            if let (Some(d), Some(id)) = (destination, link_id) {
+            if let Some(d) = destination {
                 sh.dial_event(DialEvent::LinkAttributed {
                     destination: d,
                     link,
-                    link_id: id,
+                    link_id: link_id.unwrap_or([0; 16]),
                     initiator,
                     now_ms: sh.clock.now_ms(),
                 });
@@ -657,6 +672,12 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             link,
             now_ms: sh.clock.now_ms(),
         });
+    } else if let (true, Some(destination)) = (initiator, destination) {
+        // Keyed, never attributed: the dialled raw link is over.
+        sh.dial_event(DialEvent::RawLinkClosed {
+            destination,
+            now_ms: sh.clock.now_ms(),
+        });
     }
 }
 
@@ -667,6 +688,7 @@ fn start_replication(
     frames_out: mpsc::Sender<Frame>,
 ) {
     let resume = sh.lock().sessions.remove(&peer);
+    sh.counters.add(TOKEN_REPL_STARTED);
     let sh2 = Arc::clone(sh);
     sh.spawn(async move {
         let ch = PeerChannels {
@@ -685,6 +707,7 @@ fn start_replication(
             sh2.shutdown_tx.subscribe(),
         )
         .await;
+        sh2.counters.add(TOKEN_REPL_ENDED);
         sh2.lock().sessions.insert(peer, session);
     });
 }
@@ -878,26 +901,24 @@ impl MeshHandle {
         let out = if let Some((_, out)) = self.keyed_link_to(&target) {
             out
         } else {
-            {
-                let handle =
-                    tokio::time::timeout_at(deadline, sh.layer.dial(&Destination { hash: target }))
-                        .await
-                        .map_err(|_| MeshError::NoLink)?
-                        .map_err(MeshError::Dial)?;
-                *opened = Some(handle);
-                loop {
-                    let found = sh.lock().links.get(&handle).map(|i| i.out.clone());
-                    if let Some(o) = found {
-                        break o;
-                    }
-                    if sh.is_shutdown() {
-                        return Err(MeshError::Shutdown);
-                    }
-                    tokio::time::timeout_at(deadline, changes.changed())
-                        .await
-                        .map_err(|_| MeshError::NoLink)?
-                        .map_err(|_| MeshError::Shutdown)?;
+            let handle =
+                tokio::time::timeout_at(deadline, sh.layer.dial(&Destination { hash: target }))
+                    .await
+                    .map_err(|_| MeshError::NoLink)?
+                    .map_err(MeshError::Dial)?;
+            *opened = Some(handle);
+            loop {
+                let found = sh.lock().links.get(&handle).map(|i| i.out.clone());
+                if let Some(o) = found {
+                    break o;
                 }
+                if sh.is_shutdown() {
+                    return Err(MeshError::Shutdown);
+                }
+                tokio::time::timeout_at(deadline, changes.changed())
+                    .await
+                    .map_err(|_| MeshError::NoLink)?
+                    .map_err(|_| MeshError::Shutdown)?;
             }
         };
         let mut id = [0u8; 16];

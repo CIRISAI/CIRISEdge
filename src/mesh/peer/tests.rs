@@ -72,6 +72,7 @@ fn tn_with_hello(name: &str, dest_byte: u8, hello: &[String]) -> Tn {
         destination: dest,
         static_key: stat,
         hello,
+        plain_hello: true,
     });
     Tn {
         name: name.to_owned(),
@@ -121,6 +122,8 @@ struct Pair {
     to_b: VecDeque<Vec<u8>>,
     seen_a: Vec<SessionAction>,
     seen_b: Vec<SessionAction>,
+    /// Every raw message the dialled end sent, in order.
+    raw_b: Vec<Vec<u8>>,
     b_dest: [u8; 16],
 }
 
@@ -135,6 +138,7 @@ impl Pair {
             to_b: VecDeque::new(),
             seen_a: vec![],
             seen_b: vec![],
+            raw_b: vec![],
             b_dest: b.dest,
         }
     }
@@ -150,7 +154,10 @@ impl Pair {
                 match act {
                     SessionAction::SendRaw(m) => match side {
                         Side::A => self.to_b.push_back(m),
-                        Side::B => self.to_a.push_back(m),
+                        Side::B => {
+                            self.raw_b.push(m.clone());
+                            self.to_a.push_back(m);
+                        }
                     },
                     SessionAction::AskStore(q) => {
                         let store = if side == Side::A { &self.sa } else { &self.sb };
@@ -297,21 +304,30 @@ fn peer_link_open_frame_has_golden_bytes_and_strict_decoding() {
     assert!(decode_link_open(&ver).is_err());
 }
 
-/// Would catch a link id that is not the stated hash, or that ignores one of
-/// its three inputs or their order.
+/// Would catch a link id that is not the stated labelled hash, or that
+/// ignores one of its three inputs or their order. The known answer is the
+/// one minted independently for nonce 0x00.., dialler 0x10.., dialled 0x20..
 #[test]
-fn peer_link_id_is_the_stated_hash_of_both_destinations_and_the_nonce() {
-    let (d, e, n) = ([1u8; 16], [2u8; 16], [3u8; 16]);
-    let mut h = Sha256::new();
-    h.update(b"ciris-edge/mesh-link/v1");
-    h.update(d);
-    h.update(e);
-    h.update(n);
-    let full = h.finalize();
-    assert_eq!(&link_id(&d, &e, &n).0[..], &full[..16]);
-    assert_ne!(link_id(&e, &d, &n), link_id(&d, &e, &n));
-    assert_ne!(link_id(&d, &e, &[4; 16]), link_id(&d, &e, &n));
-    assert_ne!(link_id(&d, &[5; 16], &n), link_id(&d, &e, &n));
+fn peer_link_id_is_the_labelled_cde_hash_with_its_known_answer() {
+    let seq = |from: u8| -> [u8; 16] {
+        let mut a = [0u8; 16];
+        for (i, b) in a.iter_mut().enumerate() {
+            *b = from + u8::try_from(i).unwrap();
+        }
+        a
+    };
+    let (n, d, e) = (seq(0x00), seq(0x10), seq(0x20));
+    let id = link_id(&n, &d, &e);
+    let hex = id.0.iter().fold(String::new(), |mut acc, b| {
+        use std::fmt::Write as _;
+        let _ = write!(acc, "{b:02x}");
+        acc
+    });
+    assert_eq!(hex, "d0032d64aff484a46b44c5a223fd2b96");
+    assert_ne!(link_id(&n, &e, &d), id);
+    assert_ne!(link_id(&d, &n, &e), id);
+    assert_ne!(link_id(&[4; 16], &d, &e), id);
+    assert_ne!(link_id(&n, &d, &[5; 16]), id);
 }
 
 // ------------------------------------------------------- bring-up, pairs
@@ -628,7 +644,7 @@ async fn peer_a_tampered_sealed_frame_closes_the_link() {
     let last = m.len() - 1;
     m[last] ^= 1;
     p.feed(Side::B, SessionEvent::Message(&m)).await;
-    assert_eq!(closed_with(&p.b), Some("seal_open_failed"));
+    assert_eq!(closed_with(&p.b), Some("link_seal_open_failed"));
     assert!(delivered(&p, Side::B).is_empty());
 }
 
@@ -640,7 +656,7 @@ async fn peer_a_replayed_sealed_frame_is_dropped_and_the_link_survives() {
     p.feed(Side::B, SessionEvent::Message(&m)).await;
     p.feed(Side::B, SessionEvent::Message(&m)).await;
     assert_eq!(delivered(&p, Side::B).len(), 1);
-    assert_eq!(p.counted(Side::B, "seal_replayed"), 1);
+    assert_eq!(p.counted(Side::B, "link_seal_replayed"), 1);
     assert_eq!(p.b.state(), &LinkState::Attributed { peer: a.me.clone() });
     let m2 = p.a.seal_frame(&have()).unwrap();
     p.feed(Side::B, SessionEvent::Message(&m2)).await;
@@ -728,17 +744,20 @@ struct Dn {
 }
 
 fn spawn_node(net: &MemNet, t: &Tn) -> Dn {
+    spawn_node_with(net, t, t.store.clone(), SessionConfig::default())
+}
+
+fn spawn_node_with(net: &MemNet, t: &Tn, store: Arc<dyn StorePort>, cfg: SessionConfig) -> Dn {
     let layer = net.node(t.dest);
     let (tx, ups) = mpsc::channel(8);
     let stats = Arc::new(PeerStats::default());
     let l: Arc<dyn LinkLayer> = layer.clone();
-    let st: Arc<dyn StorePort> = t.store.clone();
     tokio::spawn(run_links_with(
         t.ident.clone(),
         l,
-        st,
+        store,
         tx,
-        SessionConfig::default(),
+        cfg,
         stats.clone(),
     ));
     Dn { layer, stats, ups }
@@ -980,4 +999,313 @@ async fn peer_dialler_cannot_send_rows_until_promoted_and_times_out_if_never() {
     // And on the happy path the same frame seals once promoted.
     let (_a, _b, mut q) = first_contact().await;
     assert!(q.a.seal_frame(&have()).is_ok());
+}
+
+/// The same node, unannounced: it sends no plain Hello.
+fn unannounced(mut t: Tn) -> Tn {
+    let mut id = (*t.ident).clone();
+    id.plain_hello = false;
+    t.ident = Arc::new(id);
+    t
+}
+
+/// Would catch an unannounced node that hands its rows to a dialler before
+/// the link is keyed, or one that can no longer be keyed by a dialler that
+/// holds its route.
+#[tokio::test]
+async fn peer_an_unannounced_node_sends_no_row_before_keying_and_still_keys_a_dialler_with_its_route(
+) {
+    let (a, b) = (tn("a", 0xa1), unannounced(tn("b", 0xb2)));
+    know(&a, &b);
+    know(&b, &a);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    // Up at the dialled end sent nothing at all.
+    assert!(p.raw_b.is_empty());
+    p.settle().await;
+    assert_eq!(p.a.state(), &LinkState::Attributed { peer: b.me.clone() });
+    assert_eq!(p.b.state(), &LinkState::Attributed { peer: a.me.clone() });
+    // No raw message of B's carries a plain Hello or a row's bytes. The
+    // sealed Hello after attribution is the last message and is sealed.
+    for m in &p.raw_b {
+        assert!(!m.starts_with(b"CMHL"), "plain hello");
+        assert!(!m.windows(5).any(|w| w == b"key:b" || w == b"route"));
+    }
+    // The sealed Hello reached A's store.
+    let applied = ["mesh_peer_apply_admitted", "mesh_peer_apply_already_held"]
+        .iter()
+        .map(|t| p.counted(Side::A, t))
+        .sum::<usize>();
+    assert_eq!(applied, 2, "A applied B's two rows from the sealed Hello");
+}
+
+/// Would catch a dialler with no route being handed one: it learns nothing
+/// and closes at the handshake deadline.
+#[tokio::test]
+async fn peer_a_dialler_without_the_route_gets_nothing_from_an_unannounced_node() {
+    let (a, b) = (tn("a", 0xa1), unannounced(tn("b", 0xb2)));
+    learn(&a, &b);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    assert!(p.raw_b.is_empty());
+    assert_eq!(p.a.state(), &LinkState::AwaitingHello);
+    let acts = p.a.on(SessionEvent::Tick { now_ms: 15_000 });
+    assert!(matches!(
+        acts.as_slice(),
+        [SessionAction::Close {
+            token: "mesh_peer_handshake_timeout"
+        }]
+    ));
+}
+
+/// A store whose `apply` of one row never returns.
+struct Gate {
+    inner: Arc<MemStore>,
+    stuck_prefix: &'static [u8],
+}
+
+#[async_trait::async_trait]
+impl StorePort for Gate {
+    async fn put(&self, s: Arc<[u8]>, o: Option<RowId>) -> Result<PutOutcome, PortError> {
+        self.inner.put(s, o).await
+    }
+    async fn apply(&self, from: &PeerRef, s: Arc<[u8]>, o: RowId) -> Result<PutOutcome, PortError> {
+        if s.starts_with(self.stuck_prefix) {
+            std::future::pending::<()>().await;
+        }
+        self.inner.apply(from, s, o).await
+    }
+    async fn get(
+        &self,
+        id: &crate::store_port::StatementId,
+    ) -> Result<Option<crate::store_port::Statement>, PortError> {
+        self.inner.get(id).await
+    }
+    async fn has(&self, id: &crate::store_port::StatementId) -> Result<bool, PortError> {
+        self.inner.has(id).await
+    }
+    async fn statements_of(
+        &self,
+        row: &RowId,
+    ) -> Result<Vec<crate::store_port::StatementId>, PortError> {
+        self.inner.statements_of(row).await
+    }
+    async fn since(
+        &self,
+        c: Option<crate::store_port::Cursor>,
+        l: usize,
+    ) -> Result<crate::store_port::Page, PortError> {
+        self.inner.since(c, l).await
+    }
+    async fn held_reason(
+        &self,
+        row: &RowId,
+    ) -> Result<Option<crate::store_port::WaitKind>, PortError> {
+        self.inner.held_reason(row).await
+    }
+    async fn may_receive(
+        &self,
+        p: &PeerRef,
+        id: &crate::store_port::StatementId,
+    ) -> Result<crate::store_port::MayReceive, PortError> {
+        self.inner.may_receive(p, id).await
+    }
+    async fn audience(
+        &self,
+        id: &crate::store_port::StatementId,
+    ) -> Result<Option<crate::store_port::Audience>, PortError> {
+        self.inner.audience(id).await
+    }
+    async fn id_of(
+        &self,
+        b: &[u8],
+    ) -> Result<Option<(crate::store_port::StatementId, RowId)>, PortError> {
+        self.inner.id_of(b).await
+    }
+    async fn node_route(&self, n: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
+        self.inner.node_route(n).await
+    }
+    async fn node_at(&self, d: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
+        self.inner.node_at(d).await
+    }
+    async fn routes_changed_since(
+        &self,
+        c: Option<crate::store_port::Cursor>,
+        l: usize,
+    ) -> Result<(Vec<PeerRef>, Option<crate::store_port::Cursor>), PortError> {
+        self.inner.routes_changed_since(c, l).await
+    }
+}
+
+/// Would catch an event loop that waits on one link: B's task for A is stuck
+/// in the store, A floods it until its queue is full and B closes that link,
+/// and C's link to B comes up and carries a frame all the while.
+#[tokio::test]
+async fn peer_driver_a_stuck_link_does_not_delay_another_and_a_full_queue_closes_it() {
+    let net = MemNet::new(9);
+    let (a, b, c) = (tn("a", 0xa1), tn("b", 0xb2), tn("c", 0xc3));
+    know(&a, &b);
+    know(&b, &a);
+    know(&c, &b);
+    know(&b, &c);
+    let gate: Arc<dyn StorePort> = Arc::new(Gate {
+        inner: b.store.clone(),
+        stuck_prefix: b"key:a",
+    });
+    let cfg = SessionConfig {
+        link_queue: 16,
+        ..SessionConfig::default()
+    };
+    let b_dest = b.dest;
+    let (a_me, c_me) = (a.me.clone(), c.me.clone());
+    let mut db = spawn_node_with(&net, &b, gate, cfg);
+    let mut da = spawn_node(&net, &a);
+    let mut dc = spawn_node(&net, &c);
+    let to_b = Destination { hash: b_dest };
+    da.layer.dial(&to_b).await.unwrap();
+    let ua = next_up(&mut da).await;
+    // B's task for A is now stuck applying A's sealed Hello. Flood it.
+    for _ in 0..40 {
+        let _ = ua.frames_out.send(have()).await;
+    }
+    dc.layer.dial(&to_b).await.unwrap();
+    let mut uc = next_up(&mut dc).await;
+    let mut ub_c = loop {
+        let u = next_up(&mut db).await;
+        if u.destination == Some(dc.layer.own_destination()) {
+            break u;
+        }
+    };
+    assert_eq!(attributed(&mut uc).await.to_string(), b.me.to_string());
+    assert_eq!(attributed(&mut ub_c).await, c_me);
+    uc.frames_out.send(have()).await.unwrap();
+    assert_eq!(recv_frame(&mut ub_c).await.peer, Some(c_me));
+    for _ in 0..200 {
+        if db.stats.get("mesh_peer_link_backlogged") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(db.stats.get("mesh_peer_link_backlogged"), 1);
+    let _ = a_me;
+}
+
+fn stored_order(s: &MemStore) -> Vec<[u8; 32]> {
+    futures::executor::block_on(s.since(None, 1000))
+        .unwrap()
+        .items
+        .iter()
+        .map(|i| i.statement_id.0)
+        .collect()
+}
+
+fn ids_of(s: &MemStore, rows: &[&[u8]]) -> Vec<[u8; 32]> {
+    rows.iter().map(|r| s.ids_for(r).unwrap().0 .0).collect()
+}
+
+/// Would catch an accord set that is not in the first frame a stranger sees,
+/// that comes after a handshake part, or that reaches the door out of order.
+#[tokio::test]
+async fn peer_a_stranger_gets_the_accord_rows_in_the_first_frame_in_order() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    b.store.set_accord(&[b"accord:halt", b"accord:notify"]);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    // Before anything else is said, B's first message is the plain Hello.
+    assert!(p.raw_b[0].starts_with(b"CMHL"));
+    let expect = Frame::Hello {
+        statements: ["key:b", "route:b", "accord:halt", "accord:notify"]
+            .iter()
+            .map(|s| HelloStatement {
+                row_id: FrameRowId(sha(s.as_bytes())),
+                statement: Arc::from(s.as_bytes()),
+            })
+            .collect(),
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(p.raw_b[0], expect);
+    p.settle().await;
+    let want = ids_of(
+        &a.store,
+        &[b"key:b", b"route:b", b"accord:halt", b"accord:notify"],
+    );
+    assert_eq!(stored_order(&a.store), want);
+}
+
+/// Would catch a keyed but unattributed dialler whose accord rows never reach
+/// the dialled node's door.
+#[tokio::test]
+async fn peer_a_keyed_unattributed_dialler_sends_its_accord_rows_sealed() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    a.store.set_accord(&[b"accord:from-a"]);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    // B never learns A's route: the link stays unattributed at B.
+    assert_eq!(p.b.state(), &LinkState::KeyedUnattributed);
+    let want = ids_of(&b.store, &[b"key:a", b"route:a", b"accord:from-a"]);
+    assert_eq!(stored_order(&b.store), want);
+}
+
+/// Would catch an oversize accord set that is dropped whole, sent past the
+/// frame's limits, or cut without a count.
+#[tokio::test]
+async fn peer_an_oversize_accord_set_is_cut_in_order_and_counted() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    let rows: Vec<Vec<u8>> = (0..40)
+        .map(|i| format!("accord:{i:02}").into_bytes())
+        .collect();
+    let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+    b.store.set_accord(&refs);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    // Two hello rows and thirty accord rows fill the frame's 32.
+    assert_eq!(p.counted(Side::B, "mesh_peer_accord_truncated"), 1);
+    p.settle().await;
+    let mut want = vec![b"key:b".as_slice(), b"route:b"];
+    want.extend(refs.iter().take(30));
+    assert_eq!(stored_order(&a.store), ids_of(&a.store, &want));
+}
+
+/// Would catch a store's overflow past 64 statements being sent on.
+#[tokio::test]
+async fn peer_the_accord_read_is_bounded_and_the_overflow_counted() {
+    let s = MemStore::new(IdRule::Sha256);
+    let rows: Vec<Vec<u8>> = (0..70).map(|i| format!("r{i}").into_bytes()).collect();
+    let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+    s.set_accord(&refs);
+    let (ans, _) = answer_query(&s, StoreQuery::Accord).await;
+    let StoreAnswer::Accord { rows, overflow } = ans else {
+        panic!("accord answer");
+    };
+    assert_eq!(rows.len(), MAX_ACCORD_STATEMENTS);
+    assert!(overflow);
+}
+
+/// Would catch a changed Hello when there is nothing in the accord set: the
+/// bytes are the node's hello set, exactly as before.
+#[tokio::test]
+async fn peer_an_empty_accord_set_leaves_the_hello_bytes_unchanged() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    let expect = Frame::Hello {
+        statements: b
+            .ident
+            .hello
+            .iter()
+            .map(|(r, s)| HelloStatement {
+                row_id: FrameRowId(r.0),
+                statement: s.clone(),
+            })
+            .collect(),
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(p.raw_b, vec![expect]);
 }

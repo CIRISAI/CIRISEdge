@@ -165,6 +165,7 @@ fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshCon
         verifier: Arc::new(FakeVerifier),
         own_key_record: Arc::from(key_record),
         clock: Arc::new(crate::mesh::driver::SystemClock::new()),
+        announced: true,
     }
 }
 
@@ -331,10 +332,16 @@ async fn node_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let mut at_b = vec![];
+    let mut at_c = vec![];
+    for r in &rows {
+        at_b.push(holds(&t.b, r).await);
+        at_c.push(holds(&t.c, r).await);
+    }
     for r in &rows {
         assert!(
             holds(&t.c, r).await,
-            "missing {}\nA {:?}\n{:?}\nB {:?}\n{:?}\nC {:?}\n{:?}",
+            "at b {at_b:?} at c {at_c:?} missing {}\nA {:?}\n{:?}\nB {:?}\n{:?}\nC {:?}\n{:?}",
             String::from_utf8_lossy(r),
             t.ma.metrics_snapshot(),
             t.ma.peers(),
@@ -589,12 +596,6 @@ async fn node_admitted_bumps_on_replication_and_store_changed_wakes_without_a_ti
 
 /// Would catch a surface that drops a counter: the summed snapshot has the
 /// bring-up's counters beside the driver's.
-// Ignored at integration: the newer dialler (s47/link) has this node redial a
-// peer as soon as the first-contact hello taught it the peer's route, so the
-// first-contact links (1 and 3) close before their promotion and no
-// `mesh_peer_promoted` is counted. The old runtime needs its owner's update
-// to the new dialler; the assertion is unchanged and passes on s47/admit.
-#[ignore = "old runtime vs newer dialler: first-contact promotion is pre-empted; runtime owner to update"]
 #[tokio::test]
 async fn node_metrics_sum_every_layer() {
     let t = three().await;
@@ -602,7 +603,7 @@ async fn node_metrics_sum_every_layer() {
     eventually("c holds it", || async { holds(&t.c, b"metric-row").await }).await;
     let m = t.mb.metrics_snapshot();
     assert!(
-        m.get("mesh_peer_promoted").copied().unwrap_or(0) >= 1,
+        m.get("mesh_peer_apply_admitted").copied().unwrap_or(0) >= 1,
         "{m:?}"
     );
     assert!(
