@@ -15,9 +15,6 @@
 
 use chrono::{DateTime, Utc};
 
-#[cfg(feature = "transport-http")]
-pub mod http;
-
 /// Hybrid X25519 + ML-KEM-768 KEX for federation session-key setup
 /// (CIRISEdge#54 — Fed TM §3.3 Gap C closure). Stateless verbs that
 /// operate on caller-supplied KEX pubkeys / privkeys; pubkey

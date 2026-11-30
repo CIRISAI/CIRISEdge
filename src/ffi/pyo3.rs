@@ -288,18 +288,6 @@ pub struct PyEdge {
     /// in pure-Rust test contexts). Production `init_edge_runtime`
     /// always populates this with the caller-supplied engine.
     engine: Option<Py<PyAny>>,
-    /// v0.19.3 (CIRISEdge#49) — when `init_edge_runtime` was invoked
-    /// with `https_dev_self_signed=True`, this holds the
-    /// `Arc<tempfile::TempDir>` whose path carries the minted
-    /// `dev-self-signed-{key_id}-{cert,key}.pem` files. The HTTPS
-    /// listener reads those files at bind time (which happens AFTER
-    /// init_edge_runtime returns); if the TempDir Drops before then
-    /// the files vanish and rustls fails to start the server.
-    /// Lifetime is now tied to PyEdge, which lives for the duration
-    /// of the Python-owned Edge handle. `None` for non-dev paths
-    /// (operator-supplied cert paths persist independently).
-    #[cfg(feature = "transport-http")]
-    _dev_cert_tmpdir: Option<Arc<tempfile::TempDir>>,
     /// v2.4.0 (CIRISEdge#103) — shared-instance lease cleanup state.
     /// When `init_edge_runtime` won the SharedInstanceDirectory
     /// election (auto role) and spawned the heartbeat task, this
@@ -506,8 +494,6 @@ impl PyEdge {
             // need the engine field set use full `init_edge_runtime`
             // with a synthesized Python engine instead.
             engine: None,
-            #[cfg(feature = "transport-http")]
-            _dev_cert_tmpdir: None,
             #[cfg(feature = "transport-reticulum-local")]
             shared_instance_cleanup: std::sync::Mutex::new(None),
             // v7.1.0 (CIRISEdge#220) — `for_test` builds don't run
@@ -7326,13 +7312,6 @@ enum LocalInstanceRole {
     soft_freshness_window_seconds = 60,
     agent_mode = "proxy",
     canonical_bootstrap_peers = None,
-    https_listen_addr = None,
-    https_tls_cert_path = None,
-    https_tls_key_path = None,
-    https_mtls_required = false,
-    https_bearer_secret = None,
-    https_dev_self_signed = false,
-    disable_reticulum = false,
     disk_budget_bytes = None,
     trust_recursion_depth = None,
     local_instance_name = None,
@@ -7396,23 +7375,6 @@ pub fn init_edge_runtime(
     soft_freshness_window_seconds: u64,
     agent_mode: &str,
     canonical_bootstrap_peers: Option<Vec<Bound<'_, PyAny>>>,
-    // v0.19.3 (CIRISEdge#49) — cross-wheel HTTPS init surface. All
-    // six are additive optional kwargs; absence preserves the
-    // v0.19.0 Reticulum-only behaviour exactly. Validation happens
-    // in [`crate::transport::http::HttpsInitParams::parse`]; the
-    // typed `HttpsInitError` variants translate to `PyValueError`
-    // at the boundary below.
-    https_listen_addr: Option<&str>,
-    https_tls_cert_path: Option<&str>,
-    https_tls_key_path: Option<&str>,
-    https_mtls_required: bool,
-    https_bearer_secret: Option<&[u8]>,
-    https_dev_self_signed: bool,
-    // v0.19.3 — HTTPS-only deployments. When `True`, the Reticulum
-    // transport is NOT constructed; only HTTPS routes inbound +
-    // outbound. Defaults to `False` so existing Reticulum-only +
-    // Reticulum+HTTPS coexistence callers keep their behaviour.
-    disable_reticulum: bool,
     // v0.20.0 RC1 (CIRISEdge#51) — optional operator overrides for the
     // CEWP L0/L1 tier defaults. `None` → use the `AgentMode`-derived
     // default (Client = 0, Proxy = 256 GB, Server = 1 TB for
@@ -7611,55 +7573,6 @@ pub fn init_edge_runtime(
     shaping_opt_in: bool,
     shaping_opt_in_cellular: bool,
 ) -> PyResult<PyEdge> {
-    // v0.19.3 (CIRISEdge#49) — validate the HTTPS init params BEFORE
-    // any I/O. The mutual-exclusivity check (dev_self_signed vs cert
-    // paths) and the cert+key-pair check both surface as typed
-    // ValueError immediately, so the operator gets a clean diagnostic
-    // before touching persist or the Reticulum identity files.
-    //
-    // When `transport-http` is NOT compiled in, ANY https_* param
-    // being set is a hard error — the build doesn't carry the
-    // HttpsTransport surface at all.
-    #[cfg(not(feature = "transport-http"))]
-    if https_listen_addr.is_some()
-        || https_tls_cert_path.is_some()
-        || https_tls_key_path.is_some()
-        || https_mtls_required
-        || https_bearer_secret.is_some()
-        || https_dev_self_signed
-        || disable_reticulum
-    {
-        return Err(PyValueError::new_err(
-            "https_* init params (and disable_reticulum) require the transport-http \
-             feature; this wheel was built without it",
-        ));
-    }
-
-    #[cfg(feature = "transport-http")]
-    let https_init_params: Option<crate::transport::http::HttpsInitParams> = {
-        crate::transport::http::HttpsInitParams::parse(
-            https_listen_addr,
-            https_tls_cert_path,
-            https_tls_key_path,
-            https_mtls_required,
-            https_bearer_secret,
-            https_dev_self_signed,
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-    };
-
-    // v0.19.3 — `disable_reticulum=True` is only valid when an HTTPS
-    // listener was also requested. An edge with no transports at all
-    // can't dispatch anything; surface as a typed ValueError instead
-    // of silently building a dead runtime.
-    #[cfg(feature = "transport-http")]
-    if disable_reticulum && https_init_params.is_none() {
-        return Err(PyValueError::new_err(
-            "disable_reticulum=True requires https_listen_addr to be set \
-             (an edge with no transports cannot send or receive)",
-        ));
-    }
-
     // v2.3.0 (CIRISEdge#100) — validate the shared-instance params.
     // We surface typed errors here before any I/O so misconfiguration
     // is operator-visible immediately. `local_instance_role` is parsed
@@ -7676,13 +7589,6 @@ pub fn init_edge_runtime(
             )));
         }
     };
-    if local_instance_name.is_some() && disable_reticulum {
-        return Err(PyValueError::new_err(
-            "local_instance_name is set but disable_reticulum=True — \
-             shared-instance mode is a Reticulum-transport configuration \
-             and has no effect without Reticulum",
-        ));
-    }
     #[cfg(not(feature = "transport-reticulum-local"))]
     if local_instance_name.is_some() {
         return Err(PyValueError::new_err(
@@ -8876,9 +8782,6 @@ pub fn init_edge_runtime(
     // (the default), v0.19.0 behaviour is preserved exactly: we
     // build Reticulum + (optionally) HTTPS, and both are active
     // concurrently as `EdgeBuilder::transport` entries.
-    #[cfg(feature = "transport-http")]
-    let reticulum_disabled = disable_reticulum;
-    #[cfg(not(feature = "transport-http"))]
     let reticulum_disabled = false;
 
     let reticulum_transport: Option<Arc<ReticulumTransport>> = if reticulum_disabled {
@@ -9206,120 +9109,6 @@ pub fn init_edge_runtime(
             None
         };
 
-    // ── Step 5.5 (v0.19.3 / CIRISEdge#49) — HTTPS transport build.
-    //
-    // When `https_init_params` resolves to `Some`, mint the dev cert
-    // (if requested) into a tmpdir whose lifetime we extend across
-    // the rest of init, then assemble `HttpServerConfig` + wire it
-    // into an `HttpsTransport`. The transport joins the generic
-    // `EdgeBuilder::transport` list — `Edge::run`'s
-    // `dispatch_inbound` consumes the same `mpsc::Sender<InboundFrame>`
-    // sink regardless of carrier (v0.13.0 / v0.18.1 contract).
-    //
-    // mTLS path: `verify_dir` is the federation directory edge
-    // already holds; the `FederationCnVerifier` consults it at
-    // handshake time. Same Arc both verify pipeline + mTLS verifier
-    // share — operator deny-listing via `peer_set_trust(Blocked)`
-    // does NOT revoke mTLS (AV-46, documented in docs/HTTPS_DEPLOYMENT.md
-    // §2); the mTLS handshake checks `federation_keys.pubkey_ed25519_base64`,
-    // not `TrustClass`.
-    //
-    // Bearer path: when `bearer_secret` is supplied, wire it as a
-    // `BearerTokenAuth` whose directory is `verify_dir`. The
-    // shared-HMAC secret is a v0.19.3 simplification for the
-    // conformance harness — the production bearer mode signs JWTs
-    // with the federation Ed25519 key (`mint_federation_jwt`); the
-    // shared-secret path is harness-only.
-    //
-    // `_dev_cert_tmpdir` keeps the tempdir alive for the rest of
-    // init (transport `listen` borrows the cert paths; if the
-    // tempdir Drops, the files are deleted and rustls's startup
-    // load would fail). The Arc is moved into the PyEdge wrapper
-    // below so it lives for the whole Edge runtime.
-    #[cfg(feature = "transport-http")]
-    #[allow(clippy::items_after_statements)]
-    let (https_transport, https_dev_cert_tmpdir): (
-        Option<Arc<crate::transport::http::HttpsTransport>>,
-        Option<Arc<tempfile::TempDir>>,
-    ) = if let Some(params) = https_init_params {
-        use crate::transport::http::{
-            BearerTokenAuth, HttpClientConfig, HttpServerConfig, HttpsTransport,
-        };
-        use sha2::{Digest, Sha256};
-        let (cert_path, key_path, tmpdir_handle, mark_dev) = if params.dev_self_signed {
-            let tmp = tempfile::tempdir()
-                .map_err(|e| PyRuntimeError::new_err(format!("dev-cert tmpdir: {e}")))?;
-            // Deterministic seed = first 32 bytes of SHA-256 over
-            // the federation key_id + a v0.19.3-pinned constant.
-            // Avoids reusing the federation seed (AV-17) AND keeps
-            // the dev cert reproducible per (key_id, build) so
-            // conformance harness runs cross-check cleanly.
-            let mut h = Sha256::new();
-            h.update(b"ciris-edge::dev-self-signed::v1\0");
-            h.update(signer.key_id.as_bytes());
-            let digest = h.finalize();
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&digest);
-            // DNS SAN = the host portion of `https_listen_addr`. If
-            // bound to a wildcard (`0.0.0.0`), fall back to "localhost"
-            // so the harness can dial via that name.
-            let dns_san = match params.listen_addr.ip() {
-                std::net::IpAddr::V4(v4) if v4.is_unspecified() => "localhost".to_string(),
-                std::net::IpAddr::V6(v6) if v6.is_unspecified() => "localhost".to_string(),
-                ip => ip.to_string(),
-            };
-            let (cert, key) = crate::transport::http::mint_dev_self_signed_pair(
-                tmp.path(),
-                &signer.key_id,
-                &dns_san,
-                &seed,
-            )
-            .map_err(|e| PyRuntimeError::new_err(format!("mint_dev_self_signed_pair: {e}")))?;
-            (cert, key, Some(Arc::new(tmp)), true)
-        } else {
-            (
-                params
-                    .tls_cert_path
-                    .expect("validated by HttpsInitParams::parse"),
-                params
-                    .tls_key_path
-                    .expect("validated by HttpsInitParams::parse"),
-                None,
-                false,
-            )
-        };
-
-        let bearer_auth = params.bearer_secret.as_ref().map(|_| BearerTokenAuth {
-            directory: Arc::clone(&verify_dir),
-            expected_audience: None,
-        });
-
-        let mut server_config = HttpServerConfig::new(params.listen_addr, cert_path, key_path);
-        server_config.mtls_required = params.mtls_required;
-        server_config.dev_self_signed = mark_dev;
-        server_config.directory = if params.mtls_required {
-            Some(Arc::clone(&verify_dir))
-        } else {
-            None
-        };
-        server_config.bearer_auth = bearer_auth;
-
-        // No per-peer URL map at init time — the operator wires
-        // those via the routing FFI in a follow-up (v0.20.0 #50
-        // scope). HTTPS server-only at v0.19.3 closes the inbound
-        // path that #3 / #4 need.
-        let transport = HttpsTransport::new(
-            Some(server_config),
-            HttpClientConfig::default(),
-            std::collections::HashMap::new(),
-        )
-        .map_err(|e| PyRuntimeError::new_err(format!("HttpsTransport::new: {e}")))?;
-
-        (Some(Arc::new(transport)), tmpdir_handle)
-    } else {
-        (None, None)
-    };
-
     // ── Step 6: assemble the Edge. The pre-built EventBus +
     // ReachabilityTracker are shared with the Reticulum transport
     // (auth above) so #34 link / announce / interface emissions reach
@@ -9415,10 +9204,6 @@ pub fn init_edge_runtime(
         if use_node_identity {
             builder = builder.node_signer(Arc::clone(&reticulum_identity_signer));
         }
-    }
-    #[cfg(feature = "transport-http")]
-    if let Some(https_t) = https_transport {
-        builder = builder.transport(https_t as Arc<dyn crate::transport::Transport>);
     }
 
     let edge = builder
@@ -9531,8 +9316,6 @@ pub fn init_edge_runtime(
         inner: edge_arc,
         executor,
         engine: Some(engine_handle),
-        #[cfg(feature = "transport-http")]
-        _dev_cert_tmpdir: https_dev_cert_tmpdir,
         #[cfg(feature = "transport-reticulum-local")]
         shared_instance_cleanup: std::sync::Mutex::new(shared_instance_cleanup),
         transport_runtime,
@@ -12754,7 +12537,7 @@ mod tests {
 // These tests exercise the `send_inline_text` / `send_durable_inline_text`
 // / `register_inline_text_handler` / `DurableHandle` / `SubscriptionHandle`
 // pymethods end-to-end through an embedded Python interpreter. They
-// require `cargo test --features "transport-http transport-reticulum pyo3"`
+// require `cargo test --features "transport-reticulum pyo3"`
 // (NOT `extension-module` — that's wheels-only; libpython must link
 // against the test binary).
 //
@@ -12765,7 +12548,7 @@ mod tests {
 // without crashing the interpreter.
 
 #[cfg(test)]
-#[cfg(all(feature = "transport-http", feature = "transport-reticulum"))]
+#[cfg(feature = "transport-reticulum")]
 mod pyo3_tier2_tests {
     //! Tier 2 pyo3 surface tests — CIRISEdge#22, v0.9.0.
     //!
@@ -13505,13 +13288,6 @@ mod pyo3_tier2_tests {
                 60,
                 "proxy",
                 None,
-                None,       // https_listen_addr
-                None,       // https_tls_cert_path
-                None,       // https_tls_key_path
-                false,      // https_mtls_required
-                None,       // https_bearer_secret
-                false,      // https_dev_self_signed
-                false,      // disable_reticulum
                 None,       // disk_budget_bytes (v0.20.0 RC1 — use AgentMode default)
                 None,       // trust_recursion_depth (v0.20.0 RC1 — use AgentMode default)
                 None,       // local_instance_name (v2.3.0 — shared-instance disabled in this test)
@@ -13639,13 +13415,6 @@ mod pyo3_tier2_tests {
                 60,
                 "proxy",
                 None,
-                None,       // https_listen_addr
-                None,       // https_tls_cert_path
-                None,       // https_tls_key_path
-                false,      // https_mtls_required
-                None,       // https_bearer_secret
-                false,      // https_dev_self_signed
-                false,      // disable_reticulum
                 None,       // disk_budget_bytes (v0.20.0 RC1 — use AgentMode default)
                 None,       // trust_recursion_depth (v0.20.0 RC1 — use AgentMode default)
                 None,       // local_instance_name (v2.3.0)
@@ -13812,13 +13581,6 @@ mod pyo3_tier2_tests {
                 60,
                 "proxy",
                 None,
-                None,       // https_listen_addr
-                None,       // https_tls_cert_path
-                None,       // https_tls_key_path
-                false,      // https_mtls_required
-                None,       // https_bearer_secret
-                false,      // https_dev_self_signed
-                false,      // disable_reticulum
                 None,       // disk_budget_bytes (v0.20.0 RC1 — use AgentMode default)
                 None,       // trust_recursion_depth (v0.20.0 RC1 — use AgentMode default)
                 None,       // local_instance_name (v2.3.0 — shared-instance disabled in this test)
@@ -13938,13 +13700,6 @@ mod pyo3_tier2_tests {
                 60,
                 "proxy",
                 None,
-                None,       // https_listen_addr
-                None,       // https_tls_cert_path
-                None,       // https_tls_key_path
-                false,      // https_mtls_required
-                None,       // https_bearer_secret
-                false,      // https_dev_self_signed
-                false,      // disable_reticulum
                 None,       // disk_budget_bytes (v0.20.0 RC1 — use AgentMode default)
                 None,       // trust_recursion_depth (v0.20.0 RC1 — use AgentMode default)
                 None,       // local_instance_name (v2.3.0)
@@ -14224,13 +13979,6 @@ mod pyo3_tier2_tests {
                 60,
                 "proxy",
                 None,
-                None,       // https_listen_addr
-                None,       // https_tls_cert_path
-                None,       // https_tls_key_path
-                false,      // https_mtls_required
-                None,       // https_bearer_secret
-                false,      // https_dev_self_signed
-                false,      // disable_reticulum
                 None,       // disk_budget_bytes (v0.20.0 RC1 — use AgentMode default)
                 None,       // trust_recursion_depth (v0.20.0 RC1 — use AgentMode default)
                 None,       // local_instance_name (v2.3.0 — shared-instance disabled in this test)
@@ -14397,13 +14145,6 @@ mod pyo3_tier2_tests {
                 60,
                 "proxy",
                 None,
-                None,         // https_listen_addr
-                None,         // https_tls_cert_path
-                None,         // https_tls_key_path
-                false,        // https_mtls_required
-                None,         // https_bearer_secret
-                false,        // https_dev_self_signed
-                false,        // disable_reticulum — MUST build the transport to reach the gate
                 None,         // disk_budget_bytes
                 None,         // trust_recursion_depth
                 None,         // local_instance_name
@@ -14538,13 +14279,6 @@ mod pyo3_tier2_tests {
                 60,
                 "proxy",
                 None,
-                None,       // https_listen_addr
-                None,       // https_tls_cert_path
-                None,       // https_tls_key_path
-                false,      // https_mtls_required
-                None,       // https_bearer_secret
-                false,      // https_dev_self_signed
-                false,      // disable_reticulum
                 None,       // disk_budget_bytes (v0.20.0 RC1 — use AgentMode default)
                 None,       // trust_recursion_depth (v0.20.0 RC1 — use AgentMode default)
                 None,       // local_instance_name (v2.3.0 — shared-instance disabled in this test)

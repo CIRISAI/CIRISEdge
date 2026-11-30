@@ -24,7 +24,7 @@
 //! groups its own person founded to EVERY peer, so B, C and D all hold G's and
 //! F's records before any proposal exists.
 //!
-//! `cargo test --features transport-http,transport-reticulum --test group_record_reach_758`
+//! `cargo test --features transport-reticulum --test group_record_reach_758`
 #![cfg(feature = "transport-reticulum")]
 
 mod common;

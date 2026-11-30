@@ -60,10 +60,7 @@ fn build() -> Result<EdgeExtras, String> {
 /// `transport-*` Cargo feature enables a `cfg(feature = "...")` guard
 /// in `src/transport/`; we mirror those here.
 fn current_transports() -> Vec<String> {
-    let mut v = Vec::new();
-    if cfg!(feature = "transport-http") {
-        v.push("http".to_string());
-    }
+    let mut v: Vec<String> = Vec::new();
     // Future: transport-reticulum-rs, transport-leviculum, transport-lora, etc.
     v.sort();
     v

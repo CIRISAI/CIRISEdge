@@ -28,7 +28,7 @@
 //! proposal from B at the first-contact reach (`recipient_not_in_send_set`),
 //! so B never holds it.
 //!
-//! `cargo test --features transport-http,transport-reticulum --test membership_first_contact_756`
+//! `cargo test --features transport-reticulum --test membership_first_contact_756`
 #![cfg(feature = "transport-reticulum")]
 
 mod common;

@@ -163,7 +163,7 @@ Issues = "https://github.com/CIRISAI/CIRISEdge/issues"
 # call raised `ValueError: built without it` at runtime, blocking
 # CIRISConformance#3 + #4. `pyo3` already pulls `transport-reticulum`
 # transitively; the wheel now ships BOTH transports.
-features = ["pyo3", "extension-module", "transport-http"]
+features = ["pyo3", "extension-module"]
 module-name = "ciris_edge"
 # abi3-py310 — one wheel covers Python 3.10+. v0.7.0 (CIRISEdge#17)
 # dropped the py310/py311 minor-version pin so Chaquopy (bundles

@@ -2127,7 +2127,7 @@ async fn run(
 /// The table: 256 MiB by default (`CIRIS_BIGFILE_BYTES`), the ceiling, the K
 /// curve (`CIRIS_BIGFILE_K_CURVE`, default `1,4,16` plus the default K), the
 /// resume at the default K. Release only; run alone:
-/// `cargo test --release --features "transport-http transport-reticulum" --test bigfile_739 -- --ignored --nocapture a_256_mib`
+/// `cargo test --release --features "transport-reticulum" --test bigfile_739 -- --ignored --nocapture a_256_mib`
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 #[ignore = "the 256 MiB table: a release-build bench, run alone"]
 async fn a_256_mib_self_file_pulls_within_the_ceiling_and_resumes_after_a_kill_739() {
@@ -2140,7 +2140,7 @@ async fn a_256_mib_self_file_pulls_within_the_ceiling_and_resumes_after_a_kill_7
 
 /// The 2 GiB variant, run alone: the ceiling, one pull at the default K,
 /// the read-back. Refuses to start unless 3 × N + 20 GB of disk is free.
-/// `cargo test --release --features "transport-http transport-reticulum" --test bigfile_739 -- --ignored --nocapture a_2_gib`
+/// `cargo test --release --features "transport-reticulum" --test bigfile_739 -- --ignored --nocapture a_2_gib`
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 #[ignore = "2 GiB on disk and on the wire; a release-build bench, run alone"]
 async fn a_2_gib_self_file_pulls_within_the_ceiling_739() {

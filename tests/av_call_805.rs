@@ -34,7 +34,7 @@
 //!   ends their node's part at the next epoch.
 //!
 //! Requires `transport-reticulum`:
-//! `cargo test --features "transport-http transport-reticulum" --test av_call_805`
+//! `cargo test --features "transport-reticulum" --test av_call_805`
 
 #![cfg(feature = "transport-reticulum")]
 

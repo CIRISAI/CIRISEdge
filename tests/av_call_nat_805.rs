@@ -30,7 +30,7 @@
 //! loopback test cannot give.
 //!
 //! Requires `transport-reticulum`:
-//! `cargo test --features "transport-http transport-reticulum" --test av_call_nat_805`
+//! `cargo test --features "transport-reticulum" --test av_call_nat_805`
 
 #![cfg(feature = "transport-reticulum")]
 

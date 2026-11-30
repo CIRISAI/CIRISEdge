@@ -56,7 +56,7 @@ docker run -d --name conformance-pg \
 #    is meant to preserve under panic-debug. The `debug-tools` feature
 #    enables the in-process panic hook + dladdr resolution.
 maturin build --profile panic-debug \
-  --features "pyo3 extension-module transport-http debug-tools" \
+  --features "pyo3 extension-module debug-tools" \
   --skip-auditwheel \
   --strip false \
   --include-debuginfo
@@ -149,7 +149,7 @@ For a one-off cohab debug pass against an under-test wheel:
 
 ```bash
 maturin build --profile panic-debug \
-  --features "pyo3 extension-module transport-http debug-tools" \
+  --features "pyo3 extension-module debug-tools" \
   --skip-auditwheel \
   --strip false \
   --include-debuginfo

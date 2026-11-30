@@ -37,7 +37,7 @@
 //! marker list is persist's, and v53's predicate carries it); the serve side
 //! is witnessed by `bridge::a_public_group_record_is_served_to_every_peer_762`.
 //!
-//! `cargo test --features transport-http,transport-reticulum --test public_group_reach_762`
+//! `cargo test --features transport-reticulum --test public_group_reach_762`
 #![cfg(feature = "transport-reticulum")]
 
 mod common;

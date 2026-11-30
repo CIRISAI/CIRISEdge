@@ -17,7 +17,7 @@
 //! - (e) a member removed from the room after joining stays an attendee.
 //!
 //! Requires `transport-reticulum` (the call module is Reticulum-gated):
-//! `cargo test --features "transport-http transport-reticulum" --test av_call_record_805`
+//! `cargo test --features "transport-reticulum" --test av_call_record_805`
 
 #![cfg(feature = "transport-reticulum")]
 

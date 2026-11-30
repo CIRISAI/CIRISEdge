@@ -26,7 +26,7 @@
 //! publish `E`) and a consent grant `O → D` never reach `X`. And with no
 //! selector nothing about others reaches `X` at all.
 //!
-//! `cargo test --features transport-http,transport-reticulum --test relay_roster_752`
+//! `cargo test --features transport-reticulum --test relay_roster_752`
 #![cfg(feature = "transport-reticulum")]
 
 mod common;

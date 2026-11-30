@@ -34,7 +34,7 @@
 //!   uplink.
 //!
 //! Requires `transport-reticulum`:
-//! `cargo test --features "transport-http transport-reticulum" --test alm_mesh_stage2`
+//! `cargo test --features "transport-reticulum" --test alm_mesh_stage2`
 
 #![cfg(feature = "transport-reticulum")]
 
