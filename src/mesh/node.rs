@@ -2466,8 +2466,10 @@ impl MeshHandle {
             .inspect_err(|e| {
                 // HOOKUP anchor: a refused dial is a refusal in the runtime's
                 // totals too (a wait is not).
-                if let DialError::Link(le) = e {
-                    sh.rec.refused(le.token(), Scope::Node);
+                match e {
+                    DialError::Link(le) => sh.rec.refused(le.token(), Scope::Node),
+                    DialError::Refused(t) => sh.rec.refused(t, Scope::Node),
+                    DialError::Waiting(_) => {}
                 }
             })
     }
