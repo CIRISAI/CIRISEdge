@@ -17,7 +17,6 @@ use chrono::{DateTime, Utc};
 
 pub mod addressing;
 pub mod av_backpressure;
-pub mod egress_budget;
 pub mod frame_fragment;
 // Kept for the lifted transport layer, which is not wired yet.
 #[allow(dead_code)]
