@@ -43,8 +43,8 @@ use ciris_crypto::composite::CompositeSigningKey;
 use ciris_crypto::xwing::XWingSecretKey;
 
 use super::{
-    ckt_urn, learn, next_link, sha, IdRule, LinkOut, MemStore, NodeRoute, PeerKeys, RowId,
-    SoftStatic, Spec, Statement,
+    ckt_urn, learn, next_link, sha, IdRule, MemStore, NodeRoute, PeerKeys, RowId, SoftStatic, Spec,
+    Statement,
 };
 use crate::call::api::{Clock as _, TokioClock};
 use crate::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
@@ -503,6 +503,24 @@ async fn talk_until(
     got
 }
 
+/// Every close the runtime counted on any node, by its token, for a failure
+/// message.
+fn closes(c: &Cast) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (i, m) in c.meshes.iter().enumerate() {
+        for t in [
+            "mesh_dial_duplicate_link",
+            "mesh_dial_evicted",
+            "mesh_dial_full",
+            "mesh_admit_unattributed_ttl",
+        ] {
+            let _ = write!(out, "[node {i} {t} {:?}]", super::scoped(m, t));
+        }
+    }
+    out
+}
+
 async fn stop(c: Cast) {
     for m in c.meshes {
         m.shutdown(Duration::from_secs(2)).await;
@@ -624,6 +642,7 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
     attributed(&c, &[(0, 1), (0, 2)]).await;
     let mut lx = c.meshes[2].links().unwrap();
     let ux = next_link(&mut lx).await;
+    let ux_born = Instant::now();
     for i in 0..2 {
         assert_eq!(
             c.meshes[i]
@@ -653,24 +672,26 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
         count(&c.meshes[0], call_token::LINK_NOT_ON_ROSTER) >= 1
     })
     .await;
-    // The stranger sends on its newest link to alice: a link that churned
-    // since it was handed over is replaced by the next one (each wait is the
-    // stream's own 20 s bound, in virtual time).
-    let mut ux = ux;
-    loop {
-        while let Ok(ev) = lx.try_recv() {
-            if let LinkOut::Up(u) = ev {
-                ux = *u;
-            }
-        }
-        let frame = Frame::Call {
+    // The stranger's link must still be up when it sends. Admission closes a
+    // link that stays unattributed past 120 s of the mesh clock
+    // (`AdmitConfig::unattributed_ttl_ms`, admit.rs:86); this link is
+    // attributed at both ends and under 120 s old, and the assertion says
+    // which close it was if that is ever wrong.
+    assert!(
+        ux_born.elapsed() < Duration::from_secs(100),
+        "this case has used more virtual time than a link's lifetime allows"
+    );
+    assert!(
+        !ux.frames_out.is_closed(),
+        "the stranger's link was closed before it sent: {}",
+        closes(&c)
+    );
+    ux.frames_out
+        .send(Frame::Call {
             bytes: vec![0xC1; 48],
-        };
-        if ux.frames_out.send(frame).await.is_ok() {
-            break;
-        }
-        ux = next_link(&mut lx).await;
-    }
+        })
+        .await
+        .expect("the stranger's link takes its frame");
     until("alice refuses the stranger's frame", 30, || async {
         count(&c.meshes[0], call_token::FRAME_NO_CALL) >= 1
     })
