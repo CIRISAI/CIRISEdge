@@ -710,9 +710,26 @@ pub struct LayerCounters {
 /// lets go and reports it closed.
 pub const VANISH_GRACE: Duration = Duration::from_secs(2);
 
+/// A destination's full name is its application name and its aspects joined by
+/// dots, and the hash is taken over that whole name. A route row may state the
+/// same name with the dot inside the application name (`ciris.federation` with
+/// aspect `serve`), which the transport refuses as an application name. This
+/// moves every dotted part after the first into the aspects, so both spellings
+/// name one destination.
+#[must_use]
+pub fn split_name(app_name: &str, aspects: &[String]) -> (String, Vec<String>) {
+    let mut parts = app_name.split('.').filter(|p| !p.is_empty());
+    let app = parts.next().unwrap_or_default().to_owned();
+    let mut all: Vec<String> = parts.map(str::to_owned).collect();
+    all.extend(aspects.iter().cloned());
+    (app, all)
+}
+
 /// The destination hash a peer's two Reticulum keys make under an application
 /// name and aspects (`None` for keys that make no identity).
 fn derive_destination(app_name: &str, aspects: &[String], keys: &PeerKeys) -> Option<[u8; 16]> {
+    let (app_name, aspects) = split_name(app_name, aspects);
+    let (app_name, aspects) = (app_name.as_str(), aspects.as_slice());
     let mut both = [0u8; 64];
     both[..32].copy_from_slice(&keys.reticulum_x25519);
     both[32..].copy_from_slice(&keys.reticulum_ed25519);
@@ -795,12 +812,13 @@ impl RnsLink {
         let builder = node_builder(&config, &identity, &limits)?;
         let mut node = builder.build().await.map_err(|e| layer("node build", e))?;
 
-        let aspects: Vec<&str> = config.aspects.iter().map(String::as_str).collect();
+        let (own_app, own_aspects) = split_name(&config.app_name, &config.aspects);
+        let aspects: Vec<&str> = own_aspects.iter().map(String::as_str).collect();
         let mut named = RnsDestination::new(
             Some(identity.clone()),
             Direction::In,
             DestinationType::Single,
-            &config.app_name,
+            &own_app,
             &aspects,
         )
         .map_err(|e| layer("named destination", e))?;
