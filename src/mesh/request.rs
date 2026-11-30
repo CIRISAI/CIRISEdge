@@ -89,9 +89,7 @@ impl Default for RequestDoorConfig {
     }
 }
 
-/// A link, as the transport names it. Opaque to this module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LinkHandle(pub u64);
+pub use super::link::LinkHandle;
 
 /// Checks a request's proof. The door holds no signature code.
 pub trait ProofVerifier {
