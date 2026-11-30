@@ -296,6 +296,41 @@ def register(add, B, S):
             invs=["TypeOK", "AudioNotStarvedByLower", "VideoNotStarvedByBulk", "FreshBudgetClean",
                   "PacerNotBottleneck", "ChargedOnce", "NoLateTransmit", "WithinRate",
                   "ReachAudioContention", "ReachReengage", "ReachBudgetBinds", "ReachForwarded"])
+    # ------------------------------------------------- 47.0 ReplicationLink.tla (link death, silent switch)
+    # R = 2 ticks; the pass interval grows R, 2R, 4R. Bound sweeps find the tight delay.
+    for v in ("old", "fixed"):
+        for sw in ("both", "uponly", "silent"):
+            for bound in (2, 4, 8, 10):
+                add(f"RL-{v}-{sw}-b{bound}", "ReplicationLink",
+                    dict(Variant=S(v), Switch=S(sw), N=2, R=2, MaxDeaths=2, Bound=bound),
+                    invs=["TypeOK", "FreshLostResentWithinBound", "AnyLostResentWithinBound"]
+                         + (["ReachDied", "ReachFreshLost"] if bound == 2 else []),
+                    props=(["EveryAdvertisedRowEventuallyArrives"] if bound == 2 else []))
+    # ------------------------------------------------- 47.0 AccordWindow.tla (#1039 first frames)
+    for v in ("noreoffer", "nofinal", "split", "code", "spec"):
+        for order in ("objfirst", "rowsfirst"):
+            add(f"AW-{v}-{order}", "AccordWindow", dict(Variant=S(v), Order=S(order), MaxStmts=5, MaxBuf=2,
+                MaxExtra=0, Relink=B(False)),
+                invs=["TypeOK", "NoUnsolicitedApplyOutsideWindow", "WindowBounded", "AccordReachesAStranger",
+                      "WindowClosesOnce", "ReachClosed", "ReachQuiet", "ReachFinalDrop"])
+        # a hostile peer: frames past every bound, and a new link
+        add(f"AW-{v}-hostile", "AccordWindow", dict(Variant=S(v), Order=S("objfirst"), MaxStmts=5, MaxBuf=2,
+            MaxExtra=3, Relink=B(True)),
+            invs=["TypeOK", "NoUnsolicitedApplyOutsideWindow", "WindowBounded", "WindowClosesOnce", "ReachRelink"])
+    # ------------------------------------------------- 47.0 RotatingSlice.tla (#1060)
+    # two classes of Start old rows each, slice S = 2: a class gets the slice every
+    # other pass, so the expected bound is 2 * ceil(Start / S) passes (+1 for a new row)
+    for v in ("resetpos", "slice0", "single", "code"):
+        for bound in (4, 6, 7, 8):
+            add(f"RSL-{v}-b{bound}", "RotatingSlice", dict(Variant=S(v), C0=2, Start=5, S=2, MaxNew=1, Bound=bound),
+                invs=["TypeOK", "EveryRowWithinCycle", "Class0EveryPass", "IdsPerPassBounded"]
+                     + (["ReachFlap", "ReachWrap"] if bound == 4 else []))
+    # ------------------------------------------------- 47.0 WaitingPut.tla (the waiting-put contract)
+    for v in ("nohas", "giveup", "code"):
+        for mode in ("keeps", "drops"):
+            add(f"WP-{v}-{mode}", "WaitingPut", dict(Variant=S(v), Mode=S(mode), MaxRetries=3),
+                invs=["TypeOK", "OneWantPerRetry", "RetriesStopAfterDependency", "NoWantForAHeldRow", "ReachKept"],
+                props=["EndsHeld"])
     # ------------------------------------------------- 47.0 PacerWake.tla (mesh::pace, poll and wake)
     for v in ("floordiv", "mainonly", "idle", "cap20", "toponly", "spec"):
         add(f"PW-{v}", "PacerWake", dict(Variant=S(v), Rates="{64, 16}", MaxOffers=3, MaxObs=2, QCap=2,

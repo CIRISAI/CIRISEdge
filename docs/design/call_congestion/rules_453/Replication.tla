@@ -247,6 +247,11 @@ ReachNarrowed   == ~obs.narrowSeen
 NoRefusalBookedForAWait == ~obs.waitBooked
 EveryWaitingIsRetried   == ~obs.waitDropped
 ReachWaiting    == ~obs.waitSeen
+\* outside the accord window (#1039). This model has no window: every unasked Row
+\* here is outside it. The window itself (unasked accord Row and Object frames
+\* applied from link keying to the peer's first Have/Want/Miss, bounded) is
+\* AccordWindow.tla: NoUnsolicitedApplyOutsideWindow, WindowBounded,
+\* AccordReachesAStranger, WindowClosesOnce.
 NoUnsolicitedApply == ~obs.unsolApplied
 ReachUnsolicited   == ~obs.unsolSeen
 ReachLinkDown   == ~obs.downSeen
