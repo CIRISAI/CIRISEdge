@@ -70,7 +70,7 @@ pub const PROTECTED_OWN_MINTS: usize = 8;
 pub const MAX_LOADED_ROOMS: usize = 4096;
 
 const NS: &str = "rooms/keys";
-const MAGIC: &[u8; 4] = b"RKY2";
+const MAGIC: &[u8; 4] = b"RKY3";
 const CHAT_KEY_LABEL: &str = "CEG-chat-key/1";
 const STREAM_DEK_LABEL: &str = "CEG-stream-dek/1";
 
@@ -290,6 +290,10 @@ pub enum RoomsError {
         /// Given.
         got: usize,
     },
+    /// The key was minted here but no grant has been produced from it: the
+    /// write has no wrap target. Token: `write_author_has_no_wrap_target`.
+    #[error("write_author_has_no_wrap_target")]
+    NoWrapTarget,
     /// A device grant of the wrong length.
     #[error("malformed grant: wrong length")]
     MalformedGrant,
@@ -306,6 +310,21 @@ pub enum RoomsError {
     #[error(transparent)]
     Store(#[from] StoreFault),
 }
+
+impl RoomsError {
+    /// The specification's token for a named refusal, or `None`.
+    #[must_use]
+    pub fn token(&self) -> Option<&'static str> {
+        match self {
+            Self::NoWrapTarget => Some(NO_WRAP_TARGET_TOKEN),
+            _ => None,
+        }
+    }
+}
+
+/// The refusal token of a write with no wrap target.
+pub const NO_WRAP_TARGET_TOKEN: &str = "write_author_has_no_wrap_target";
+const RECIPIENT_EXCLUDED_PREFIX: &str = "hard_case:recipient_excluded:";
 
 /// A stream key. Zeroed on drop; no Debug of bytes.
 pub struct StreamDek(Zeroizing<[u8; 32]>);
@@ -333,6 +352,8 @@ struct Entry {
     minted: bool,
     order: u64,
     installed_at_ms: u64,
+    /// Grants produced from this key by THIS device (own-minted keys only).
+    grants: u32,
 }
 
 #[derive(Default)]
@@ -348,6 +369,7 @@ pub struct Rooms {
     rooms: Mutex<HashMap<String, RoomKeys>>,
     gate: tokio::sync::Mutex<()>,
     unloaded: usize,
+    excluded: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Rooms {
@@ -465,6 +487,7 @@ impl Rooms {
             rooms: Mutex::new(rooms),
             gate: tokio::sync::Mutex::new(()),
             unloaded,
+            excluded: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -603,6 +626,7 @@ impl Rooms {
             minted,
             order,
             installed_at_ms: now_ms,
+            grants: 0,
         });
         Ok(Installed::New(KeyHandle(handle)))
     }
@@ -655,6 +679,39 @@ impl Rooms {
         None
     }
 
+    /// Count one successful grant from `handle` and persist it with the key.
+    async fn record_grant(&self, handle: &KeyHandle) -> Result<(), RoomsError> {
+        let room = {
+            let mut map = self.lock();
+            let mut found = None;
+            for (room, r) in map.iter_mut() {
+                if let Some(e) = r.entries.iter_mut().find(|e| e.handle == handle.0) {
+                    e.grants = e.grants.saturating_add(1);
+                    found = Some(room.clone());
+                    break;
+                }
+            }
+            found.ok_or(RoomsError::KeyNotHeld)?
+        };
+        self.persist(&RoomId(room)).await
+    }
+
+    /// The host calls this when a grant to one recipient failed (for example the
+    /// recipient has no usable encryption key): the write proceeds for the
+    /// others, and the exclusion is reported by name. Returns exactly
+    /// `hard_case:recipient_excluded:<scope_key_id>` and counts it.
+    pub fn recipient_excluded(&self, scope_key_id: &str) -> String {
+        self.excluded
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{RECIPIENT_EXCLUDED_PREFIX}{scope_key_id}")
+    }
+
+    /// How many exclusions were reported since open.
+    #[must_use]
+    pub fn excluded_count(&self) -> u64 {
+        self.excluded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn held_key(&self, handle: &KeyHandle) -> Result<Zeroizing<[u8; 32]>, RoomsError> {
         self.with_entry(handle, |_, _, e| e.key.clone())
             .ok_or(RoomsError::KeyNotHeld)
@@ -667,7 +724,7 @@ impl Rooms {
     ///
     /// # Errors
     /// [`RoomsError::KeyNotHeld`] or a crypto fault.
-    pub fn grant_to_room_key(
+    pub async fn grant_to_room_key(
         &self,
         handle: &KeyHandle,
         recipient_xwing: &[u8; 1216],
@@ -679,6 +736,7 @@ impl Rooms {
         };
         let wrapped_dek = seal_room_wrap(recipient_xwing, &sealed)
             .map_err(|e| RoomsError::Crypto(e.token().to_owned()))?;
+        self.record_grant(handle).await?;
         Ok(Grant {
             algorithm: ROOM_WRAP_ALGORITHM,
             wrapped_dek,
@@ -722,7 +780,7 @@ impl Rooms {
     ///
     /// # Errors
     /// [`RoomsError::KeyNotHeld`] or a crypto fault.
-    pub fn grant_to_device(
+    pub async fn grant_to_device(
         &self,
         handle: &KeyHandle,
         recipient: &DeviceKemKeys,
@@ -735,6 +793,7 @@ impl Rooms {
         )
         .map_err(|e| RoomsError::Crypto(format!("{e:?}")))?;
         let out = encode_device_wrap(&w);
+        self.record_grant(handle).await?;
         Ok(Grant {
             algorithm: KEY_GRANT_ALGORITHM_V2,
             wrapped_dek: out,
@@ -785,6 +844,10 @@ impl Rooms {
     }
 
     /// Seal under a held key. Synchronous: there is no nonce state to persist.
+    /// An own-minted key with no grant recorded is refused with
+    /// [`RoomsError::NoWrapTarget`] (`write_author_has_no_wrap_target`): nothing
+    /// is sealed or stored; a key installed from another's grant is not subject
+    /// to the rule.
     ///
     /// # Errors
     /// [`RoomsError::KeyNotHeld`], [`RoomsError::EpochClosed`], RNG, crypto.
@@ -796,7 +859,35 @@ impl Rooms {
         plaintext: &[u8],
         aad: &[u8],
     ) -> Result<Sealed, RoomsError> {
-        let (room, minter, epoch, key, closed) = self
+        self.seal_checked(handle, author, kid, plaintext, aad, false)
+    }
+
+    /// As [`Rooms::seal`] but allowed under an own-minted key with no grant
+    /// recorded: for a room whose only member is the writer.
+    ///
+    /// # Errors
+    /// As `seal`, minus `NoWrapTarget`.
+    pub fn seal_alone(
+        &self,
+        handle: &KeyHandle,
+        author: &str,
+        kid: &[u8; 32],
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<Sealed, RoomsError> {
+        self.seal_checked(handle, author, kid, plaintext, aad, true)
+    }
+
+    fn seal_checked(
+        &self,
+        handle: &KeyHandle,
+        author: &str,
+        kid: &[u8; 32],
+        plaintext: &[u8],
+        aad: &[u8],
+        alone: bool,
+    ) -> Result<Sealed, RoomsError> {
+        let (room, minter, epoch, key, closed, ungranted) = self
             .with_entry(handle, |room, _, e| {
                 (
                     room.to_owned(),
@@ -804,11 +895,15 @@ impl Rooms {
                     e.epoch,
                     e.key.clone(),
                     e.closed,
+                    e.minted && e.grants == 0,
                 )
             })
             .ok_or(RoomsError::KeyNotHeld)?;
         if closed {
             return Err(RoomsError::EpochClosed);
+        }
+        if ungranted && !alone {
+            return Err(RoomsError::NoWrapTarget);
         }
         let nonce = rng::<12>()?;
         let sealed = seal_with_nonce(&key, &RoomId(room), author, kid, &nonce, plaintext, aad)?;
@@ -1118,6 +1213,7 @@ fn encode(r: &RoomKeys) -> Vec<u8> {
         o.push(u8::from(e.closed) | (u8::from(e.minted) << 1));
         o.extend_from_slice(&e.order.to_be_bytes());
         o.extend_from_slice(&e.installed_at_ms.to_be_bytes());
+        o.extend_from_slice(&e.grants.to_be_bytes());
     }
     o
 }
@@ -1147,6 +1243,7 @@ fn decode(mut b: &[u8]) -> Result<RoomKeys, RoomsError> {
         let flags = take(&mut b, 1)?[0];
         let order = u64::from_be_bytes(take(&mut b, 8)?.try_into().expect("8"));
         let installed_at_ms = u64::from_be_bytes(take(&mut b, 8)?.try_into().expect("8"));
+        let grants = u32::from_be_bytes(take(&mut b, 4)?.try_into().expect("4"));
         entries.push(Entry {
             minter,
             epoch,
@@ -1156,6 +1253,7 @@ fn decode(mut b: &[u8]) -> Result<RoomKeys, RoomsError> {
             minted: flags & 2 != 0,
             order,
             installed_at_ms,
+            grants,
         });
     }
     if !b.is_empty() {
@@ -1178,6 +1276,29 @@ mod tests {
 
     async fn install(r: &Rooms, n: &KeyName, w: &[u8], sk: &XWingSecretKey) -> Installed {
         r.install_room_grant(n, w, sk, 0).await.unwrap().0
+    }
+
+    trait MintGranted {
+        async fn mint_granted(
+            &self,
+            room: &RoomId,
+            minter: &str,
+            epoch: u64,
+            now_ms: u64,
+        ) -> Result<(KeyName, KeyHandle), RoomsError>;
+    }
+    impl MintGranted for Rooms {
+        async fn mint_granted(
+            &self,
+            room: &RoomId,
+            minter: &str,
+            epoch: u64,
+            now_ms: u64,
+        ) -> Result<(KeyName, KeyHandle), RoomsError> {
+            let (n, h) = self.mint(room, minter, epoch, now_ms).await?;
+            self.record_grant(&h).await?;
+            Ok((n, h))
+        }
     }
 
     trait RoomsExt {
@@ -1226,8 +1347,8 @@ mod tests {
         let (a, _) = fresh().await;
         let (b, _) = fresh().await;
         let (sk, pk) = keypair();
-        let (name, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
-        let w = a.grant_to_room_key(&h, &pk.0).unwrap().wrapped_dek;
+        let (name, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
+        let w = a.grant_to_room_key(&h, &pk.0).await.unwrap().wrapped_dek;
         assert_eq!(w.len(), 1120 + 39 + 16, "enc + sealed map + tag");
         let Installed::New(hb) = install(&b, &name, &w, &sk).await else {
             panic!()
@@ -1253,8 +1374,8 @@ mod tests {
         let (b, _) = fresh().await;
         let (_sk, pk) = keypair();
         let (other, _) = keypair();
-        let (name, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
-        let w = a.grant_to_room_key(&h, &pk.0).unwrap().wrapped_dek;
+        let (name, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
+        let w = a.grant_to_room_key(&h, &pk.0).await.unwrap().wrapped_dek;
         assert_eq!(install(&b, &name, &w, &other).await, Installed::NotForMe);
         assert!(!b.holds(&name));
     }
@@ -1264,7 +1385,7 @@ mod tests {
         let (a, _) = fresh().await;
         let (b, _) = fresh().await;
         let (sk, pk) = keypair();
-        let (name, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let (name, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
         let s = a.seal(&h, "alice", &KID, b"x", &aad()).unwrap();
         assert_eq!(
             b.open(&name, "alice", &KID, &s.sealed, &aad()).unwrap(),
@@ -1272,7 +1393,7 @@ mod tests {
         );
         b.install_grant(
             &name,
-            &a.grant_to_room_key(&h, &pk.0).unwrap().wrapped_dek,
+            &a.grant_to_room_key(&h, &pk.0).await.unwrap().wrapped_dek,
             &sk,
             INFO,
         )
@@ -1287,7 +1408,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_author_kid_room_aad_or_tamper_fails() {
         let (a, _) = fresh().await;
-        let (name, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let (name, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
         let s = a.seal(&h, "alice", &KID, b"x", &aad()).unwrap();
         let ok = |n: &KeyName, au: &str, kid: &[u8; 32], aad: &[u8], body: &[u8]| {
             matches!(
@@ -1314,7 +1435,7 @@ mod tests {
             (),
         );
         let (sk, pk) = keypair();
-        let w = a.grant_to_room_key(&h, &pk.0).unwrap().wrapped_dek;
+        let w = a.grant_to_room_key(&h, &pk.0).await.unwrap().wrapped_dek;
         install(&a, &n2, &w, &sk).await;
         assert!(!ok(&n2, "alice", &KID, &aad(), &s.sealed));
         assert_eq!(
@@ -1330,8 +1451,8 @@ mod tests {
     #[tokio::test]
     async fn two_keys_under_one_name_each_seal_and_open_by_name() {
         let (a, _) = fresh().await;
-        let (name, h1) = a.mint(&room(), "alice", 3, 0).await.unwrap();
-        let (_, h2) = a.mint(&room(), "alice", 3, 0).await.unwrap();
+        let (name, h1) = a.mint_granted(&room(), "alice", 3, 0).await.unwrap();
+        let (_, h2) = a.mint_granted(&room(), "alice", 3, 0).await.unwrap();
         assert_ne!(h1, h2);
         assert_eq!(a.keys_under(&name).len(), 2);
         for h in [h1, h2] {
@@ -1350,12 +1471,12 @@ mod tests {
         let (a, _) = fresh().await;
         let (c, _) = fresh().await;
         let (sk, pk) = keypair();
-        let (name, h1) = a.mint(&room(), "alice", 2, 0).await.unwrap();
-        let (_, h2) = a.mint(&room(), "alice", 2, 0).await.unwrap();
+        let (name, h1) = a.mint_granted(&room(), "alice", 2, 0).await.unwrap();
+        let (_, h2) = a.mint_granted(&room(), "alice", 2, 0).await.unwrap();
         let s2 = a.seal(&h2, "alice", &KID, b"two", &aad()).unwrap();
         c.install_grant(
             &name,
-            &a.grant_to_room_key(&h1, &pk.0).unwrap().wrapped_dek,
+            &a.grant_to_room_key(&h1, &pk.0).await.unwrap().wrapped_dek,
             &sk,
             INFO,
         )
@@ -1368,7 +1489,7 @@ mod tests {
         );
         c.install_grant(
             &name,
-            &a.grant_to_room_key(&h2, &pk.0).unwrap().wrapped_dek,
+            &a.grant_to_room_key(&h2, &pk.0).await.unwrap().wrapped_dek,
             &sk,
             INFO,
         )
@@ -1384,14 +1505,14 @@ mod tests {
     async fn the_ninth_key_under_a_name_is_refused() {
         let (a, _) = fresh().await;
         for _ in 0..MAX_KEYS_PER_NAME {
-            a.mint(&room(), "m", 1, 0).await.unwrap();
+            a.mint_granted(&room(), "m", 1, 0).await.unwrap();
         }
         assert_eq!(
-            a.mint(&room(), "m", 1, 0).await.unwrap_err(),
+            a.mint_granted(&room(), "m", 1, 0).await.unwrap_err(),
             RoomsError::TooManyKeysUnderName
         );
         assert_eq!(
-            a.mint(&room(), "m", 0, 0).await.unwrap_err(),
+            a.mint_granted(&room(), "m", 0, 0).await.unwrap_err(),
             RoomsError::EpochZero
         );
     }
@@ -1399,8 +1520,8 @@ mod tests {
     #[tokio::test]
     async fn same_epoch_different_minters_are_distinct() {
         let (a, _) = fresh().await;
-        let (n1, h1) = a.mint(&room(), "alice", 5, 0).await.unwrap();
-        let (n2, h2) = a.mint(&room(), "bob", 5, 0).await.unwrap();
+        let (n1, h1) = a.mint_granted(&room(), "alice", 5, 0).await.unwrap();
+        let (n2, h2) = a.mint_granted(&room(), "bob", 5, 0).await.unwrap();
         let s = a.seal(&h1, "alice", &KID, b"x", &aad()).unwrap();
         assert!(matches!(
             a.open(&n1, "alice", &KID, &s.sealed, &aad()).unwrap(),
@@ -1419,11 +1540,11 @@ mod tests {
         let (staying, removed) = (fresh().await.0, fresh().await.0);
         let (sk_s, pk_s) = keypair();
         let (sk_r, pk_r) = keypair();
-        let (n1, h1) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let (n1, h1) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
         for (r, sk, pk) in [(&staying, &sk_s, &pk_s), (&removed, &sk_r, &pk_r)] {
             r.install_grant(
                 &n1,
-                &a.grant_to_room_key(&h1, &pk.0).unwrap().wrapped_dek,
+                &a.grant_to_room_key(&h1, &pk.0).await.unwrap().wrapped_dek,
                 sk,
                 INFO,
             )
@@ -1440,8 +1561,8 @@ mod tests {
             a.open(&n1, "alice", &KID, &old.sealed, &aad()).unwrap(),
             OpenOutcome::Plain { .. }
         ));
-        let (n2, h2) = a.mint(&room(), "alice", 2, 0).await.unwrap();
-        let w = a.grant_to_room_key(&h2, &pk_s.0).unwrap().wrapped_dek;
+        let (n2, h2) = a.mint_granted(&room(), "alice", 2, 0).await.unwrap();
+        let w = a.grant_to_room_key(&h2, &pk_s.0).await.unwrap().wrapped_dek;
         install(&staying, &n2, &w, &sk_s).await;
         assert_eq!(install(&removed, &n2, &w, &sk_r).await, Installed::NotForMe);
         let new = a.seal(&h2, "alice", &KID, b"new", &aad()).unwrap();
@@ -1470,7 +1591,7 @@ mod tests {
         let (a, s) = fresh().await;
         let (b, _) = fresh().await;
         let (sk, pk) = keypair();
-        let (_n, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let (_n, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
         a.require_fresh_epoch(&room()).await.unwrap();
         let a2 = rooms_over(&s).await;
         let old = a2.keys_of(&room())[0].1;
@@ -1479,11 +1600,12 @@ mod tests {
             a2.seal(&old, "alice", &KID, b"x", &aad()).unwrap_err(),
             RoomsError::EpochClosed
         );
-        let (n2, h2) = b.mint(&room(), "bob", 2, 0).await.unwrap();
+        let (n2, h2) = b.mint_granted(&room(), "bob", 2, 0).await.unwrap();
         let Installed::New(hi) = a2
             .install_grant(
                 &n2,
                 &b.grant_to_room_key(&h2, &RecipientKey::of(&sk).0)
+                    .await
                     .unwrap()
                     .wrapped_dek,
                 &sk,
@@ -1501,7 +1623,7 @@ mod tests {
     #[tokio::test]
     async fn state_survives_save_and_reload_and_holds_no_nonce_counters() {
         let (a, s) = fresh().await;
-        let (name, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let (name, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
         let sealed = a.seal(&h, "alice", &KID, b"x", &aad()).unwrap();
         let before = s.get(NS, b"room-1").await.unwrap().unwrap();
         for _ in 0..50 {
@@ -1512,7 +1634,10 @@ mod tests {
             before,
             "sealing writes nothing"
         );
-        assert_eq!(before.len(), 4 + 8 + 4 + 2 + 5 + 8 + 16 + 32 + 1 + 8 + 8);
+        assert_eq!(
+            before.len(),
+            4 + 8 + 4 + 2 + 5 + 8 + 16 + 32 + 1 + 8 + 8 + 4
+        );
         let b = rooms_over(&s).await;
         assert!(matches!(
             b.open(&name, "alice", &KID, &sealed.sealed, &aad())
@@ -1524,7 +1649,7 @@ mod tests {
     #[tokio::test]
     async fn ten_thousand_seals_have_distinct_nonces_and_two_instances_interoperate() {
         let (a, s) = fresh().await;
-        let (name, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let (name, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
         let mut seen = std::collections::HashSet::new();
         for _ in 0..10_000 {
             let x = a.seal(&h, "alice", &KID, b"p", &aad()).unwrap();
@@ -1548,13 +1673,13 @@ mod tests {
     #[tokio::test]
     async fn the_chat_key_and_the_stream_dek_differ_and_names_are_bounded() {
         let (a, _) = fresh().await;
-        let (_n, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let (_n, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
         let dek = a.stream_dek(&h, &[7; 32]).unwrap();
         let key = a.with_entry(&h, |_, _, e| e.key.clone()).unwrap();
         let ck = content_key(&key, &room(), "alice", &KID).unwrap();
         assert_ne!(dek.as_bytes(), &*ck);
         for e in 1..=MAX_NAMES_PER_ROOM as u64 + 5 {
-            a.mint(&room(), "bob", e + 10, 0).await.unwrap();
+            a.mint_granted(&room(), "bob", e + 10, 0).await.unwrap();
         }
         let names: std::collections::HashSet<_> = a
             .keys_of(&room())
@@ -1583,7 +1708,7 @@ mod tests {
     #[tokio::test]
     async fn no_secret_in_debug() {
         let (a, _) = fresh().await;
-        let (_n, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let (_n, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
         let d = a.stream_dek(&h, &[0; 32]).unwrap();
         let out = format!("{d:?} {h:?} {a:?}");
         assert!(out.contains("redacted"));
@@ -1646,6 +1771,66 @@ mod tests {
         assert_eq!(again, h("sealed_hex"));
     }
 
+    /// Two more of the library's `room_wrap` cases (v23.8.1 private_room_v1.json):
+    /// `wrap_with_claim_and_occurrence` and
+    /// `wrap_with_challenge_and_confirmation`. Each opens to the vector's key,
+    /// hands every binding flow back intact, and reproduces byte for byte.
+    #[tokio::test]
+    async fn room_wraps_carrying_binding_flows_hand_every_flow_back() {
+        use ciris_verify_core::edition2::room::{BindingClaim, BindingConfirmation};
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("vectors/room_wrap_flows.json")).unwrap();
+        assert_eq!(cases.len(), 2);
+        for c in &cases {
+            let h = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();
+            let sk = XWingSecretKey::from_seed(h(&c["kem_seed_hex"]).try_into().unwrap());
+            let dek: [u8; 32] = h(&c["dek_hex"]).try_into().unwrap();
+            let mut want = RoomSealed::default();
+            if let Some(cl) = c.get("claim") {
+                want.claim = Some(BindingClaim {
+                    person: cl["person"].as_str().unwrap().to_owned(),
+                    occurrence: cl["occurrence_hex"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(h)
+                        .collect(),
+                });
+            }
+            if let Some(ch) = c.get("challenge_hex") {
+                want.challenge = Some(h(ch));
+            }
+            if let Some(cf) = c.get("confirmation") {
+                want.confirmation = Some(BindingConfirmation {
+                    enc: h(&cf["enc_hex"]),
+                    ct: h(&cf["ct_hex"]),
+                });
+            }
+            let (r, _) = fresh().await;
+            let name = KeyName {
+                room: room(),
+                minter: "m".into(),
+                epoch: 1,
+            };
+            let (inst, rest) = r
+                .install_room_grant(&name, &h(&c["sealed_hex"]), &sk, 0)
+                .await
+                .unwrap();
+            let Installed::New(hd) = inst else { panic!() };
+            assert_eq!(*r.held_key(&hd).unwrap(), dek, "{}", c["id"]);
+            assert_eq!(rest, want, "{}: every flow comes back intact", c["id"]);
+            let mut with_key = want.clone();
+            with_key.dek = Some(dek);
+            let again = ciris_verify_core::edition2::room::seal_room_wrap_with_rng(
+                &h(&c["kem_key_hex"]),
+                &with_key,
+                &mut Fixed(h(&c["eseed_hex"])),
+            )
+            .unwrap();
+            assert_eq!(again, h(&c["sealed_hex"]), "{}", c["id"]);
+        }
+    }
+
     #[tokio::test]
     async fn a_bare_key_room_wrap_is_refused_by_name() {
         let (r, _) = fresh().await;
@@ -1669,8 +1854,8 @@ mod tests {
     async fn a_room_grant_carries_the_hosts_other_flows_back() {
         let (a, _) = fresh().await;
         let (sk, pk) = keypair();
-        let (name, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
-        let g = a.grant_to_room_key(&h, &pk.0).unwrap();
+        let (name, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
+        let g = a.grant_to_room_key(&h, &pk.0).await.unwrap();
         assert_eq!(g.algorithm, "xwing_hpke_aes256_gcm_hkdf_sha256");
         let flows = RoomSealed {
             dek: Some(*a.held_key(&h).unwrap()),
@@ -1690,8 +1875,8 @@ mod tests {
         let (b, _) = fresh().await;
         let dev = DeviceKemSecrets::from_seed(&[0x42; 32]).unwrap();
         let other = DeviceKemSecrets::from_seed(&[0x11; 32]).unwrap();
-        let (name, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
-        let g = a.grant_to_device(&h, dev.public()).unwrap();
+        let (name, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
+        let g = a.grant_to_device(&h, dev.public()).await.unwrap();
         assert_eq!(g.algorithm, "x25519_mlkem768_aes256_gcm_hkdf_sha256");
         assert_eq!(
             b.install_device_grant(&name, &g.wrapped_dek, &other, 0)
@@ -1722,9 +1907,9 @@ mod tests {
     #[tokio::test]
     async fn expired_keys_no_longer_open_and_are_gone_after_reload() {
         let (a, s) = fresh().await;
-        let (n1, h1) = a.mint(&room(), "alice", 1, 1_000).await.unwrap();
-        let (n2, h2) = a.mint(&room(), "alice", 2, 5_000).await.unwrap();
-        let (_n3, _) = a.mint(&room(), "bob", 1, 100).await.unwrap();
+        let (n1, h1) = a.mint_granted(&room(), "alice", 1, 1_000).await.unwrap();
+        let (n2, h2) = a.mint_granted(&room(), "alice", 2, 5_000).await.unwrap();
+        let (_n3, _) = a.mint_granted(&room(), "bob", 1, 100).await.unwrap();
         let old = a.seal(&h1, "alice", &KID, b"old", &aad()).unwrap();
         let new = a.seal(&h2, "alice", &KID, b"new", &aad()).unwrap();
         // alice epoch 1 (t=1000) expires; alice's newest (epoch 2) and bob's
@@ -1816,8 +2001,8 @@ mod tests {
         };
         assert_eq!(*r.held_key(&h).unwrap(), key);
         let (a, _) = fresh().await;
-        let (_, ha) = a.mint(&room(), "x", 1, 0).await.unwrap();
-        let g = a.grant_to_device(&ha, dev.public()).unwrap();
+        let (_, ha) = a.mint_granted(&room(), "x", 1, 0).await.unwrap();
+        let g = a.grant_to_device(&ha, dev.public()).await.unwrap();
         assert_eq!(g.wrapped_dek.len(), DEVICE_WRAP_LEN);
         let mut short = pinned.clone();
         short.pop();
@@ -1830,9 +2015,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_key_with_no_grant_refuses_to_seal_until_granted_or_alone() {
+        let (a, s) = fresh().await;
+        let (_n, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let err = a.seal(&h, "alice", &KID, b"x", &aad()).unwrap_err();
+        assert_eq!(err, RoomsError::NoWrapTarget);
+        assert_eq!(err.token(), Some("write_author_has_no_wrap_target"));
+        // A one-member room may write, explicitly.
+        a.seal_alone(&h, "alice", &KID, b"x", &aad()).unwrap();
+        // A grant makes the ordinary seal legal, and the count survives a reload.
+        let (_, pk) = keypair();
+        a.grant_to_room_key(&h, &pk.0).await.unwrap();
+        a.seal(&h, "alice", &KID, b"x", &aad()).unwrap();
+        let b = rooms_over(&s).await;
+        let hb = b.keys_of(&room())[0].1;
+        b.seal(&hb, "alice", &KID, b"x", &aad()).unwrap();
+        // A device grant counts too.
+        let (_, h2) = a.mint(&room(), "alice", 2, 0).await.unwrap();
+        let dev = DeviceKemSecrets::from_seed(&[1; 32]).unwrap();
+        a.grant_to_device(&h2, dev.public()).await.unwrap();
+        a.seal(&h2, "alice", &KID, b"x", &aad()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_grant_is_not_counted_and_an_installed_key_is_not_subject() {
+        let (a, _) = fresh().await;
+        let (b, _) = fresh().await;
+        let (sk, pk) = keypair();
+        let (name, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let w = a.grant_to_room_key(&h, &pk.0).await.unwrap().wrapped_dek;
+        let Installed::New(hb) = install(&b, &name, &w, &sk).await else {
+            panic!()
+        };
+        // Installed from someone else's grant: no zero-grant rule.
+        b.seal(&hb, "alice", &KID, b"x", &aad()).unwrap();
+        let (_, hz) = a.mint(&room(), "alice", 2, 0).await.unwrap();
+        let bad = DeviceKemKeys {
+            x25519: [9; 32],
+            ml_kem_768: Box::new([0xff; 1184]),
+        };
+        assert!(a.grant_to_device(&hz, &bad).await.is_err());
+        assert_eq!(
+            a.seal(&hz, "alice", &KID, b"x", &aad()).unwrap_err(),
+            RoomsError::NoWrapTarget,
+            "a failed grant is not recorded"
+        );
+    }
+
+    #[test]
+    fn recipient_excluded_has_one_spelling_and_is_counted() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let a = rt.block_on(async { fresh().await.0 });
+        assert_eq!(
+            a.recipient_excluded("scope-key-7"),
+            "hard_case:recipient_excluded:scope-key-7"
+        );
+        a.recipient_excluded("x");
+        assert_eq!(a.excluded_count(), 2);
+    }
+
+    #[tokio::test]
     async fn keys_are_usable_after_a_restart_with_no_other_call() {
         let (a, s) = fresh().await;
-        let (name, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let (name, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
         let sealed = a.seal(&h, "alice", &KID, b"before", &aad()).unwrap();
         drop(a);
         let b = rooms_over(&s).await;
@@ -1848,8 +2095,8 @@ mod tests {
         let (a, s) = fresh().await;
         let r1 = RoomId("r1".into());
         let r2 = RoomId("r2".into());
-        let (_, h1) = a.mint(&r1, "alice", 1, 0).await.unwrap();
-        let (n2, h2) = a.mint(&r2, "alice", 1, 0).await.unwrap();
+        let (_, h1) = a.mint_granted(&r1, "alice", 1, 0).await.unwrap();
+        let (n2, h2) = a.mint_granted(&r2, "alice", 1, 0).await.unwrap();
         let s2 = a.seal(&h2, "alice", &KID, b"two", &aad()).unwrap();
         let _ = h1;
         drop(a);
