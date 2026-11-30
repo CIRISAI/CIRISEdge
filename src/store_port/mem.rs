@@ -93,6 +93,7 @@ struct Inner {
 
 /// The in-memory store. See the module docs.
 pub struct MemStore {
+    class_feed_off: std::sync::atomic::AtomicBool,
     rule: IdRule,
     inner: Mutex<Inner>,
 }
@@ -263,6 +264,7 @@ impl MemStore {
     /// An empty store that derives ids by `rule`, its clock at 0.
     pub fn new(rule: IdRule) -> Self {
         Self {
+            class_feed_off: std::sync::atomic::AtomicBool::new(false),
             rule,
             inner: Mutex::new(Inner {
                 clock: 0,
@@ -315,6 +317,13 @@ impl MemStore {
     /// same bytes offered again are admitted.
     pub fn wait_until(&self, row: RowId, on: WaitKind) {
         self.lock().wait_ids.insert(row, on);
+    }
+
+    /// Make `since_class` answer `Unavailable`, as a store with no per-class
+    /// feed does.
+    pub fn disable_class_feed(&self) {
+        self.class_feed_off
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Give every statement of the row `row` the serving class `class`. Set it
@@ -474,6 +483,31 @@ impl StorePort for MemStore {
         let g = self.lock();
         let lower = cursor.map_or(Unbounded, Excluded);
         let mut it = g.feed.range((lower, Unbounded)).map(|(_, v)| *v);
+        let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
+        let more = it.next().is_some();
+        Ok(Page { items, more })
+    }
+
+    async fn since_class(
+        &self,
+        class: u8,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<Page, PortError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if self
+            .class_feed_off
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PortError::Unavailable("no per-class feed".into()));
+        }
+        let g = self.lock();
+        let lower = cursor.map_or(Unbounded, Excluded);
+        let mut it = g
+            .feed
+            .range((lower, Unbounded))
+            .map(|(_, v)| *v)
+            .filter(|i| i.class == class);
         let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
         let more = it.next().is_some();
         Ok(Page { items, more })
