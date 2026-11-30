@@ -423,6 +423,36 @@ pub struct FeedItem {
     pub class: u8,
 }
 
+/// One statement of the accord set. The STORE sets `rank` and `kind` and
+/// decides the order; edge never derives either and never branches on them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccordItem {
+    /// The statement's id.
+    pub statement_id: StatementId,
+    /// The row it belongs to; `None` for a bundle, which is not a row.
+    pub row_id: Option<RowId>,
+    /// The signed statement, exactly as held.
+    pub bytes: Arc<[u8]>,
+    /// Serving rank: 0 is a bundle or a halt, higher is the rest. Opaque.
+    pub rank: u8,
+    /// What the statement is, for telemetry counts only. Opaque.
+    pub kind: Arc<str>,
+}
+
+/// The store's answer to [`StorePort::accord_set`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccordSet {
+    /// The items in serving order: rank 0 first (bundles in ancestry order,
+    /// then halts), then rank 1. A multi-statement row is whole or absent.
+    pub items: Vec<AccordItem>,
+    /// Whether the store left items out to meet the bounds it was given.
+    pub truncated: bool,
+    /// How many items it left out.
+    pub not_included_count: usize,
+    /// Rows a bundle cites that this node does not hold. Telemetry only.
+    pub lacks: Vec<RowId>,
+}
+
 /// One page of the store's feed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Page {
@@ -638,6 +668,22 @@ pub trait StorePort: Send + Sync + 'static {
     /// held rows included.
     async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError>;
 
+    /// Like [`StorePort::since`], restricted to one serving class, in the
+    /// store's order, with the caller keeping one cursor per class. The
+    /// default answers `Unavailable`: a store with no per-class read. The
+    /// caller then falls back to the single feed.
+    async fn since_class(
+        &self,
+        class: u8,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<Page, PortError> {
+        let _ = (class, cursor, limit);
+        Err(PortError::Unavailable(
+            "no per-class feed on this store".into(),
+        ))
+    }
+
     /// What a held row waits for. `None` when the row is not held or not
     /// waiting.
     async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError>;
@@ -747,12 +793,19 @@ pub trait StorePort: Send + Sync + 'static {
     /// A wait is [`RouteAnswer::Waiting`], never `NoRoute`.
     async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError>;
 
-    /// The statements a stranger must be handed first on a new link, in
-    /// order: the bundle and holder records the receiver needs to verify,
-    /// then the accord rows in force (halt, notify, drill, and the roster's
-    /// confirmation, resumption and decisions). A store that cannot say
-    /// answers [`PortError::Unavailable`].
-    async fn accord_set(&self) -> Result<Vec<Statement>, PortError> {
+    /// The accord set a node hands the other end first on a new link: the
+    /// bundle and holder records the receiver needs to verify, then the accord
+    /// rows in force. The STORE orders it (rank 0 first), keeps a
+    /// multi-statement row whole or leaves it out, and truncates to
+    /// `max_statements` and `max_bytes` without ever dropping a rank 0 item for
+    /// a rank 1 item. Edge sends the items as given and derives nothing. A
+    /// store that cannot say answers [`PortError::Unavailable`].
+    async fn accord_set(
+        &self,
+        max_statements: usize,
+        max_bytes: usize,
+    ) -> Result<AccordSet, PortError> {
+        let _ = (max_statements, max_bytes);
         Err(PortError::Unavailable("accord_set not provided".to_owned()))
     }
 

@@ -152,10 +152,7 @@ pub const LINK_OPEN_VERSION: u8 = 0x01;
 pub const LINK_OPEN_LEN: usize = 4 + 1 + 16 + 16;
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
-/// Most accord statements the node will take from the store for one link.
-pub const MAX_ACCORD_STATEMENTS: usize = 64;
-/// Most accord statement bytes the node will take from the store for one link.
-pub const MAX_ACCORD_BYTES: usize = 256 * 1024;
+pub use super::accord::{MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS};
 /// The default promotion deadline, in milliseconds.
 pub const DEFAULT_PROMOTION_TIMEOUT_MS: u64 = 15_000;
 /// The peer a statement is applied `from` before the link is attributed.
@@ -1439,19 +1436,25 @@ pub async fn answer_query(
             }
         },
         StoreQuery::Accord => {
-            if let Ok(all) = store.accord_set().await {
+            if let Ok(set) = store
+                .accord_set(MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES)
+                .await
+            {
+                let plan =
+                    super::accord::guard_accord(set, MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES);
+                let overflow = plan.counts.iter().any(|(t, _)| {
+                    *t == super::accord::TOKEN_ACCORD_TRUNCATED
+                        || *t == super::accord::TOKEN_ACCORD_STORE_OVER_BOUND
+                });
+                // A bundle has no row id, and a hello row needs one: it is
+                // skipped here and counted. (The accord frames after the
+                // handshake carry it; see `mesh::accord`.)
                 let mut rows = Vec::new();
-                let mut bytes = 0usize;
-                let mut overflow = false;
-                for st in all {
-                    if rows.len() >= MAX_ACCORD_STATEMENTS
-                        || bytes.saturating_add(st.bytes.len()) > MAX_ACCORD_BYTES
-                    {
-                        overflow = true;
-                        break;
+                for item in plan.items {
+                    match item.row_id {
+                        Some(row) => rows.push((row, item.bytes)),
+                        None => extra.push("mesh_peer_accord_no_row_id"),
                     }
-                    bytes += st.bytes.len();
-                    rows.push((st.row_id, st.bytes));
                 }
                 StoreAnswer::Accord { rows, overflow }
             } else {

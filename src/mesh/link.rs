@@ -125,6 +125,64 @@ impl DirectFailure {
     }
 }
 
+/// Why an interface could not be set up. [`Self::token`] is the telemetry name.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InterfaceError {
+    /// A device the interface opens (a serial port, an RNode) does not exist.
+    #[error("interface {interface}: device {path} does not exist")]
+    DeviceMissing {
+        /// Which kind of interface.
+        interface: &'static str,
+        /// The path that was not found.
+        path: String,
+    },
+    /// A parameter is out of range.
+    #[error("interface {interface}: {what}")]
+    Invalid {
+        /// Which kind of interface.
+        interface: &'static str,
+        /// What is wrong.
+        what: String,
+    },
+    /// Two interfaces cannot run on one node.
+    #[error("interface conflict: {0}")]
+    Conflict(&'static str),
+}
+
+impl InterfaceError {
+    /// The stable telemetry token, prefixed `link_interface_`.
+    #[must_use]
+    pub const fn token(&self) -> &'static str {
+        match self {
+            Self::DeviceMissing { .. } => "link_interface_device_missing",
+            Self::Invalid { .. } => "link_interface_invalid",
+            Self::Conflict(_) => "link_interface_conflict",
+        }
+    }
+}
+
+/// What a link rides on, for the pacer and the shaper.
+///
+/// # The contract of an unknown rate
+///
+/// `bitrate_bps` is `Some(n)` when the layer was TOLD the carrier's rate (a
+/// radio, a serial line, an interface configured with a bitrate), and `None`
+/// when it makes no claim. `None` is never read as unlimited and never as
+/// zero: a consumer with no rate to go on falls back to its own measurement
+/// (the budget's estimate from the egress queue) or to its default, exactly as
+/// it does when no budget is in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkProfile {
+    /// The carrier's bitrate in bits per second, where the layer knows it
+    /// (a radio, a serial line). `None` is no claim: see the type's contract.
+    pub bitrate_bps: Option<u64>,
+    /// The largest message part the link carries without fragmenting.
+    pub mtu: usize,
+    /// Whether the carrier is half duplex (a radio): it cannot send and
+    /// receive at once, so a quiet moment is worth keeping.
+    pub half_duplex: bool,
+}
+
 /// Every refusal of a link layer. [`Self::token`] is the telemetry name.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LinkError {
@@ -143,6 +201,9 @@ pub enum LinkError {
     /// A message over [`MAX_MESSAGE`].
     #[error("link: message too large")]
     MessageTooLarge,
+    /// An interface could not be set up.
+    #[error("link: {0}")]
+    Interface(InterfaceError),
     /// The layer does not do this (direct links, in the in-memory layer by
     /// default).
     #[error("link: unsupported")]
@@ -169,6 +230,7 @@ impl LinkError {
             Self::DialTimeout => "link_dial_timeout",
             Self::Closed => "link_closed",
             Self::MessageTooLarge => "link_message_too_large",
+            Self::Interface(e) => e.token(),
             Self::Unsupported => "link_unsupported",
             Self::PathChanged => "link_path_changed",
             Self::SendStalled => "link_send_stalled",
@@ -347,6 +409,17 @@ pub trait LinkLayer: Send + Sync + 'static {
     /// While on, new messages on `link` are cut at the direct part size, so a
     /// message cut before an upgrade moves never outgrows the moved link.
     fn set_upgrade_guard(&self, _link: LinkHandle, _on: bool) {}
+
+    /// What `link` rides on: its carrier's bitrate where known, its part
+    /// size, and whether it is half duplex. The default knows nothing of the
+    /// carrier.
+    fn link_profile(&self, link: LinkHandle) -> LinkProfile {
+        LinkProfile {
+            bitrate_bps: None,
+            mtu: self.part_size(link),
+            half_duplex: false,
+        }
+    }
 
     /// The path `link` travels now. `peer` is the destination the link
     /// reaches.

@@ -19,10 +19,11 @@ mod blob;
 
 use super::HelloSet;
 use super::{
-    AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter, ChunkEntry, ContactCode,
-    Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute,
-    OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer,
-    RefusalName, RouteAnswer, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
+    AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
+    ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow,
+    NodeAtAnswer, NodeRoute, OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published,
+    PutOutcome, ReadAnswer, RefusalName, RouteAnswer, RowId, Statement, StatementId, StorePort,
+    WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -97,7 +98,8 @@ struct Inner {
     /// milliseconds; `None` is unbounded on that side.
     route_windows: HashMap<PeerRef, (Option<i64>, Option<i64>)>,
     route_hooks: Vec<RouteHook>,
-    accord: Vec<Arc<[u8]>>,
+    accord: Vec<AccordItem>,
+    accord_lacks: Vec<RowId>,
     keys: std::collections::HashSet<String>,
     hold_ids: HashMap<RowId, WaitKind>,
     wait_ids: HashMap<RowId, WaitKind>,
@@ -130,6 +132,7 @@ struct AnchorScript {
 
 /// The in-memory store. See the module docs.
 pub struct MemStore {
+    class_feed_off: std::sync::atomic::AtomicBool,
     rule: IdRule,
     inner: Mutex<Inner>,
 }
@@ -333,6 +336,7 @@ impl MemStore {
     /// An empty store that derives ids by `rule`, its clock at 0.
     pub fn new(rule: IdRule) -> Self {
         Self {
+            class_feed_off: std::sync::atomic::AtomicBool::new(false),
             rule,
             inner: Mutex::new(Inner {
                 clock: 0,
@@ -344,6 +348,7 @@ impl MemStore {
                 route_windows: HashMap::new(),
                 route_hooks: Vec::new(),
                 accord: Vec::new(),
+                accord_lacks: Vec::new(),
                 keys: std::collections::HashSet::default(),
                 hold_ids: HashMap::new(),
                 wait_ids: HashMap::new(),
@@ -421,6 +426,13 @@ impl MemStore {
     /// same bytes offered again are admitted.
     pub fn wait_until(&self, row: RowId, on: WaitKind) {
         self.lock().wait_ids.insert(row, on);
+    }
+
+    /// Make `since_class` answer `Unavailable`, as a store with no per-class
+    /// feed does.
+    pub fn disable_class_feed(&self) {
+        self.class_feed_off
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Give every statement of the row `row` the serving class `class`. Set it
@@ -516,9 +528,36 @@ impl MemStore {
     }
 
     /// Set what [`StorePort::accord_set`] answers: these statements, in this
-    /// order (test helper).
+    /// order, every one rank 1 (test helper). Use
+    /// [`MemStore::set_accord_items`] to set ranks.
     pub fn set_accord(&self, rows: &[&[u8]]) {
-        self.lock().accord = rows.iter().map(|r| Arc::from(*r)).collect();
+        let items: Vec<(u8, &[u8])> = rows.iter().map(|r| (1, *r)).collect();
+        self.set_accord_items(&items);
+    }
+
+    /// Set the accord set as `(rank, statement)` pairs, in insertion order
+    /// (test helper). The ids come from this store's rule. The store orders
+    /// them by rank when it answers.
+    pub fn set_accord_items(&self, rows: &[(u8, &[u8])]) {
+        let items = rows
+            .iter()
+            .filter_map(|(rank, b)| {
+                derive(self.rule, b).map(|(statement_id, row_id)| AccordItem {
+                    statement_id,
+                    row_id: Some(row_id),
+                    bytes: Arc::from(*b),
+                    rank: *rank,
+                    kind: Arc::from("test"),
+                })
+            })
+            .collect();
+        self.lock().accord = items;
+    }
+
+    /// Say which rows a bundle cites that this store does not hold (test
+    /// helper for the `lacks` telemetry).
+    pub fn set_accord_lacks(&self, rows: Vec<RowId>) {
+        self.lock().accord_lacks = rows;
     }
 
     /// When a statement whose bytes begin with `prefix` is admitted, the
@@ -618,6 +657,31 @@ impl StorePort for MemStore {
         let g = self.lock();
         let lower = cursor.map_or(Unbounded, Excluded);
         let mut it = g.feed.range((lower, Unbounded)).map(|(_, v)| *v);
+        let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
+        let more = it.next().is_some();
+        Ok(Page { items, more })
+    }
+
+    async fn since_class(
+        &self,
+        class: u8,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<Page, PortError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if self
+            .class_feed_off
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PortError::Unavailable("no per-class feed".into()));
+        }
+        let g = self.lock();
+        let lower = cursor.map_or(Unbounded, Excluded);
+        let mut it = g
+            .feed
+            .range((lower, Unbounded))
+            .map(|(_, v)| *v)
+            .filter(|i| i.class == class);
         let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
         let more = it.next().is_some();
         Ok(Page { items, more })
@@ -771,20 +835,39 @@ impl StorePort for MemStore {
             }))
     }
 
-    async fn accord_set(&self) -> Result<Vec<Statement>, PortError> {
+    async fn accord_set(
+        &self,
+        max_statements: usize,
+        max_bytes: usize,
+    ) -> Result<AccordSet, PortError> {
+        // Serving order is rank, then the order set (stable). The bound cuts
+        // in that order, never dropping a lower rank for a higher one. Unlike
+        // persist, this store does not keep a multi-statement row whole: the
+        // tests that use it set single statements.
         let g = self.lock();
-        let out = g
-            .accord
-            .iter()
-            .filter_map(|b| {
-                derive(self.rule, b).map(|(statement_id, row_id)| Statement {
-                    statement_id,
-                    row_id,
-                    bytes: b.clone(),
-                })
-            })
-            .collect();
-        Ok(out)
+        let mut all: Vec<&AccordItem> = g.accord.iter().collect();
+        all.sort_by_key(|i| i.rank);
+        let mut items = Vec::new();
+        let mut bytes = 0usize;
+        let mut cut = false;
+        for it in all {
+            if cut
+                || items.len() >= max_statements
+                || bytes.saturating_add(it.bytes.len()) > max_bytes
+            {
+                cut = true;
+                continue;
+            }
+            bytes += it.bytes.len();
+            items.push(it.clone());
+        }
+        let not_included_count = g.accord.len() - items.len();
+        Ok(AccordSet {
+            truncated: not_included_count > 0,
+            not_included_count,
+            items,
+            lacks: g.accord_lacks.clone(),
+        })
     }
 
     async fn admit_dialled_hello(

@@ -113,6 +113,21 @@ pub const TOKEN_READVERTISE_PASS: &str = "mesh_readvertise_pass";
 /// Count (by amount): the ids a repeating re-advertisement pass sent in
 /// `Have` frames, added as they go out.
 pub const TOKEN_READVERTISE_IDS: &str = "mesh_readvertise_ids";
+/// Count: the store has no per-class feed right now; the session fell back to
+/// the single feed and its within-page class order. Once per fallback episode:
+/// an episode ends when the next re-advertise pass asks for the per-class feed
+/// again.
+pub const TOKEN_FEED_CLASS_UNAVAILABLE: &str = "mesh_feed_class_unavailable";
+/// Count: an accord `Row` arrived in the first frames, before the peer's first
+/// `Have`, and was handed to the store's door.
+pub const TOKEN_ACCORD_ROW_RECEIVED: &str = "mesh_accord_row_received";
+/// Count: an accord `Row` arrived past the accord bounds and was dropped.
+pub const TOKEN_ACCORD_ROW_OVER_BOUND: &str = "mesh_accord_row_over_bound";
+/// Count: the store kept an accord `Row` (admitted, already held or held).
+pub const TOKEN_ACCORD_ROW_APPLIED: &str = "mesh_accord_row_applied";
+/// Count: the store did not keep an accord `Row` (waiting or refused); normal
+/// replication carries it later if it can.
+pub const TOKEN_ACCORD_ROW_NOT_KEPT: &str = "mesh_accord_row_not_kept";
 /// Count: a `Have` carried a class byte above 2; it was read as 2.
 pub const TOKEN_HAVE_CLASS_UNKNOWN: &str = "mesh_have_class_unknown";
 /// Count: a frame that is not part of replication reached the session.
@@ -215,6 +230,9 @@ pub enum Event<'a> {
         /// The caller's clock, in milliseconds.
         now_ms: u64,
     },
+    /// The store cannot read a feed of one class (`Action::ReadFeed` with a
+    /// class): the session falls back to the single feed.
+    ClassFeedUnavailable,
     /// The answer to `Action::ReadFeed`.
     FeedPage {
         /// The items read.
@@ -272,8 +290,12 @@ pub enum Action {
         frame: Frame,
     },
     /// Read the store's feed after `cursor`, at most `limit` items, and feed
-    /// back `Event::FeedPage`.
+    /// back `Event::FeedPage`. With a `class`, read only that serving class's
+    /// feed (`since_class`); if the store cannot, feed back
+    /// `Event::ClassFeedUnavailable`.
     ReadFeed {
+        /// The serving class to read, or `None` for the single feed.
+        class: Option<u8>,
         /// Where to read from.
         cursor: Option<Cursor>,
         /// The most items to read.
@@ -436,7 +458,19 @@ pub struct PeerSession {
     rewind_due: bool,
     rewind_applied_at: Option<u64>,
     feed_more: bool,
+    /// Read one feed per serving class, class 0 to its end first.
+    per_class: bool,
+    cclass: [Option<Cursor>; 3],
+    class_more: [bool; 3],
+    reading: Option<u8>,
+    hw_class: [Option<Cursor>; 3],
     feed_inflight: bool,
+    /// True from `LinkUp` until the peer's first `Have`, `Want` or `Miss`:
+    /// the window in which its accord `Row` frames are accepted unasked.
+    accord_open: bool,
+    accord_rows: usize,
+    accord_bytes: usize,
+    accord_pending: BTreeSet<StatementId>,
     page: Option<PageState>,
     retry: BTreeMap<StatementId, WaitItem>,
     asks: BTreeMap<StatementId, VecDeque<Purpose>>,
@@ -482,7 +516,16 @@ impl PeerSession {
             rewind_due: false,
             rewind_applied_at: None,
             feed_more: true,
+            per_class: true,
+            cclass: [None; 3],
+            class_more: [true; 3],
+            reading: None,
+            hw_class: [None; 3],
             feed_inflight: false,
+            accord_open: false,
+            accord_rows: 0,
+            accord_bytes: 0,
+            accord_pending: BTreeSet::new(),
             page: None,
             retry: BTreeMap::new(),
             asks: BTreeMap::new(),
@@ -550,6 +593,7 @@ impl PeerSession {
                 self.on_frame(frame, &mut a);
             }
             Event::FeedPage { items, more } => self.on_feed_page(&items, more, &mut a),
+            Event::ClassFeedUnavailable => self.on_class_feed_unavailable(&mut a),
             Event::MayReceive {
                 statement_id,
                 row_id,
@@ -575,10 +619,21 @@ impl PeerSession {
     fn link_up(&mut self, now_ms: u64, a: &mut Vec<Action>) {
         self.now = self.now.max(now_ms);
         self.link_up = true;
+        self.accord_open = true;
+        self.accord_rows = 0;
+        self.accord_bytes = 0;
+        self.accord_pending.clear();
         self.readv_interval = self.cfg.readvertise_ms;
         self.readv_due = self.now.saturating_add(self.readv_interval);
-        self.feed_more = true;
+        self.set_more_all();
+        // Pages advertised on an earlier link and not yet repeated may have
+        // died with it (a `Have` has no acknowledgement). Advertise them again
+        // on this link, whether or not `LinkDown` was fed for the old one.
+        if let Some((_, before)) = self.unrefreshed {
+            self.rewind(before, a);
+        }
         self.feed_inflight = false;
+        self.reading = None;
         self.page = None;
         for item in self.retry.values_mut() {
             item.due_ms = self.now;
@@ -599,6 +654,7 @@ impl PeerSession {
         self.page = None;
         self.feed_inflight = false;
         self.out_have.clear();
+        self.reading = None;
         for item in self.retry.values_mut() {
             item.asking = false;
         }
@@ -607,15 +663,25 @@ impl PeerSession {
         }
     }
 
-    /// Move the cursor back to `before` so those pages are advertised again.
+    fn set_more_all(&mut self) {
+        self.feed_more = true;
+        self.class_more = [true; 3];
+    }
+
+    /// Move the cursors back to `before` so those pages are advertised again.
     fn rewind(&mut self, before: Option<Cursor>, a: &mut Vec<Action>) {
         if before < self.cursor {
             self.cursor = before;
         }
+        for c in &mut self.cclass {
+            if before < *c {
+                *c = before;
+            }
+        }
         if self.unrefreshed.is_some_and(|(_, ub)| before <= ub) {
             self.unrefreshed = None;
         }
-        self.feed_more = true;
+        self.set_more_all();
         count(a, TOKEN_ADVERTISE_REWIND);
     }
 
@@ -630,6 +696,16 @@ impl PeerSession {
         {
             self.rewind_due = true;
         }
+        // A fresh page is repeated once soon (`readvertise_ms` after it went
+        // out), whatever the pass interval has grown to: its first copy may
+        // have gone into a link that was closed a moment later.
+        if self.page.is_none() && !self.feed_inflight {
+            if let Some((at, before)) = self.unrefreshed {
+                if self.now.saturating_sub(at) >= self.cfg.readvertise_ms {
+                    self.rewind(before, a);
+                }
+            }
+        }
         // Re-advertise every advertised page again and again, at a doubling
         // interval capped at `readvertise_max_ms`, for as long as the session
         // lives. The feed is re-read and `may_receive` asked again each time.
@@ -640,6 +716,9 @@ impl PeerSession {
         {
             let from = self.readv_from;
             self.rewind(from, a);
+            // A fallback to the single feed lasts only until a pass begins:
+            // the pass asks for the per-class feed again.
+            self.per_class = true;
             self.in_pass = true;
             count(a, TOKEN_READVERTISE_PASS);
             self.readv_interval = self.readv_interval.saturating_mul(2).clamp(
@@ -731,7 +810,7 @@ impl PeerSession {
                 .is_none_or(|t| self.now.saturating_sub(t) >= self.cfg.min_retry_ms);
             self.rewind_due |= spaced;
         }
-        self.feed_more = true;
+        self.set_more_all();
         for item in self.retry.values_mut() {
             if !item.asking {
                 item.due_ms = self.now;
@@ -785,19 +864,51 @@ impl PeerSession {
     }
 
     fn pump_feed(&mut self, a: &mut Vec<Action>) {
-        if !(self.link_up && self.feed_more && !self.feed_inflight && self.page.is_none()) {
+        if !(self.link_up && !self.feed_inflight && self.page.is_none()) {
             return;
         }
+        // Class 0's feed is read to its end before any page of class 1, and
+        // class 1 before class 2; `StoreChanged` sets every class to "more", so
+        // a new class 0 row is read before the next class 2 page.
+        let (class, cursor) = if self.per_class {
+            let Some(c) = (0..3u8).find(|c| self.class_more[usize::from(*c)]) else {
+                return;
+            };
+            (Some(c), self.cclass[usize::from(c)])
+        } else {
+            if !self.feed_more {
+                return;
+            }
+            (None, self.cursor)
+        };
         let ask_room = self.cfg.max_pending_asks.saturating_sub(self.ask_total);
         let limit = self.cfg.feed_page_limit.min(ask_room);
         if limit == 0 {
             return;
         }
         self.feed_inflight = true;
+        self.reading = class;
         a.push(Action::ReadFeed {
-            cursor: self.cursor,
+            class,
+            cursor,
             limit,
         });
+    }
+
+    fn on_class_feed_unavailable(&mut self, a: &mut Vec<Action>) {
+        if !self.feed_inflight {
+            return;
+        }
+        self.feed_inflight = false;
+        self.reading = None;
+        if self.per_class {
+            self.per_class = false;
+            count(a, TOKEN_FEED_CLASS_UNAVAILABLE);
+            // The single feed starts from the least advanced class cursor, so
+            // nothing a class feed had not reached is skipped.
+            self.cursor = self.cclass.iter().copied().min().flatten();
+            self.feed_more = true;
+        }
     }
 
     fn on_feed_page(&mut self, items: &[FeedItem], more: bool, a: &mut Vec<Action>) {
@@ -806,11 +917,18 @@ impl PeerSession {
         }
         self.feed_inflight = false;
         let Some(last) = items.last().map(|i| i.cursor) else {
-            self.feed_more = false;
+            if let Some(c) = self.reading.take() {
+                self.class_more[usize::from(c)] = false;
+                self.feed_more = self.class_more.iter().any(|m| *m);
+            } else {
+                self.feed_more = false;
+            }
             return;
         };
         self.page = Some(PageState {
-            before: self.cursor,
+            before: self
+                .reading
+                .map_or(self.cursor, |c| self.cclass[usize::from(c)]),
             last,
             unresolved: items.len(),
             classes: items
@@ -891,18 +1009,34 @@ impl PeerSession {
             return;
         };
         self.out_have.extend(page.yes);
-        self.cursor = Some(page.last);
-        self.feed_more = page.more;
+        let read_class = self.reading.take();
+        if let Some(c) = read_class {
+            self.cclass[usize::from(c)] = Some(page.last);
+            self.class_more[usize::from(c)] = page.more;
+            self.feed_more = self.class_more.iter().any(|m| *m);
+        } else {
+            self.cursor = Some(page.last);
+            self.feed_more = page.more;
+        }
         if !self.readv_started {
             self.readv_started = true;
             self.readv_from = page.before;
             self.readv_interval = self.cfg.readvertise_ms;
             self.readv_due = self.now.saturating_add(self.readv_interval);
         }
-        if self.high_water.is_none_or(|h| page.last > h) {
-            self.high_water = Some(page.last);
-            if self.unrefreshed.is_none() {
-                self.unrefreshed = Some((self.now, page.before));
+        let hw = match read_class {
+            Some(c) => &mut self.hw_class[usize::from(c)],
+            None => &mut self.high_water,
+        };
+        if hw.is_none_or(|h| page.last > h) {
+            *hw = Some(page.last);
+            match &mut self.unrefreshed {
+                None => self.unrefreshed = Some((self.now, page.before)),
+                Some((_, before)) => {
+                    if page.before < *before {
+                        *before = page.before;
+                    }
+                }
             }
         }
     }
@@ -1174,7 +1308,7 @@ impl PeerSession {
     ) {
         let id = from_wire(&statement_id);
         let Some(w) = self.wanted.get_mut(&id) else {
-            count(a, TOKEN_ROW_UNSOLICITED);
+            self.on_accord_row(row_id, id, statement, a);
             return;
         };
         if !w.applying.is_empty() {
@@ -1192,7 +1326,52 @@ impl PeerSession {
         });
     }
 
+    /// A `Row` nobody asked for. In the first-frames window it is an accord
+    /// row, bounded and handed to the store's door; otherwise it is dropped.
+    fn on_accord_row(
+        &mut self,
+        row_id: frame::RowId,
+        id: StatementId,
+        statement: &Arc<[u8]>,
+        a: &mut Vec<Action>,
+    ) {
+        if !self.accord_open {
+            count(a, TOKEN_ROW_UNSOLICITED);
+            return;
+        }
+        if self.accord_rows >= super::accord::MAX_ACCORD_STATEMENTS
+            || self.accord_bytes.saturating_add(statement.len()) > super::accord::MAX_ACCORD_BYTES
+        {
+            count(a, TOKEN_ACCORD_ROW_OVER_BOUND);
+            return;
+        }
+        self.accord_rows += 1;
+        self.accord_bytes += statement.len();
+        self.accord_pending.insert(id);
+        count(a, TOKEN_ACCORD_ROW_RECEIVED);
+        a.push(Action::Apply {
+            row_id: row_from_wire(row_id),
+            statement_id: id,
+            bytes: Arc::clone(statement),
+        });
+    }
+
     fn on_applied(&mut self, id: StatementId, outcome: &PutOutcome, a: &mut Vec<Action>) {
+        if self.accord_pending.remove(&id) && !self.wanted.contains_key(&id) {
+            let kept = matches!(
+                outcome,
+                PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. }
+            );
+            count(
+                a,
+                if kept {
+                    TOKEN_ACCORD_ROW_APPLIED
+                } else {
+                    TOKEN_ACCORD_ROW_NOT_KEPT
+                },
+            );
+            return;
+        }
         let Some(w) = self.wanted.get_mut(&id) else {
             return;
         };
@@ -1381,8 +1560,14 @@ impl PeerSession {
             return;
         }
         match frame {
-            Frame::Have { entries } => self.on_have(entries, a),
-            Frame::Want { ids } => self.on_want(ids, a),
+            Frame::Have { entries } => {
+                self.accord_open = false;
+                self.on_have(entries, a);
+            }
+            Frame::Want { ids } => {
+                self.accord_open = false;
+                self.on_want(ids, a);
+            }
             Frame::Row {
                 row_id,
                 statement_id,
@@ -1391,7 +1576,10 @@ impl PeerSession {
             Frame::Miss {
                 ids,
                 retry_after_ms,
-            } => self.on_miss(ids, *retry_after_ms, a),
+            } => {
+                self.accord_open = false;
+                self.on_miss(ids, *retry_after_ms, a);
+            }
             Frame::Hello { .. }
             | Frame::Request { .. }
             | Frame::Response { .. }
@@ -1448,8 +1636,8 @@ impl PeerSession {
     fn finish(&mut self, a: &mut Vec<Action>) {
         self.apply_drop_rewind(a);
         self.fill_slots(a);
-        self.pump_feed(a);
         self.flush_haves(a);
+        self.pump_feed(a);
         if !self.feed_more && self.page.is_none() && !self.feed_inflight {
             self.in_pass = false;
         }
@@ -1625,7 +1813,24 @@ mod tests {
                         self.wire.push((1 - who, f));
                     }
                 }
-                Action::ReadFeed { cursor, limit } => {
+                Action::ReadFeed {
+                    class,
+                    cursor,
+                    limit,
+                } => {
+                    if let Some(c) = class {
+                        match block_on(store.since_class(c, cursor, limit)) {
+                            Ok(p) => self.feed(
+                                who,
+                                Event::FeedPage {
+                                    items: p.items,
+                                    more: p.more,
+                                },
+                            ),
+                            Err(_) => self.feed(who, Event::ClassFeedUnavailable),
+                        }
+                        return;
+                    }
                     let p = block_on(store.since(cursor, limit)).unwrap();
                     self.feed(
                         who,
@@ -1990,6 +2195,12 @@ mod tests {
     fn an_unsolicited_row_is_not_applied() {
         let mut s = PeerSession::new(peer_a(), fast());
         s.on(Event::LinkUp { now_ms: 0 });
+        // After the peer's first Have the first-frames (accord) window is shut.
+        let have = Frame::Have { entries: vec![] };
+        s.on(Event::Frame {
+            frame: &have,
+            now_ms: 0,
+        });
         let f = Frame::Row {
             row_id: frame::RowId([1; 32]),
             statement_id: frame::StatementId([2; 32]),
@@ -2728,5 +2939,377 @@ mod tests {
         let passes = net.count(A, TOKEN_READVERTISE_PASS);
         assert!(passes >= 3, "{passes}");
         assert_eq!(net.count(A, TOKEN_READVERTISE_IDS), 3 * passes);
+    }
+
+    fn have_log(net: &Net, from: usize) -> Vec<Vec<(StatementId, u8)>> {
+        net.log
+            .iter()
+            .filter(|(w, _)| *w == from)
+            .filter_map(|(_, f)| match f {
+                Frame::Have { entries } => Some(
+                    entries
+                        .iter()
+                        .map(|e| (from_wire(&e.id), e.class))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Catches a first sync that advertises a halt only when the cursor
+    /// reaches it: a class 0 row admitted behind 5,000 class 2 rows is the
+    /// FIRST id advertised on a new link.
+    /// Property: RequiredBeforeAnyWalk (the model owes the walk bound).
+    #[test]
+    fn a_class_0_row_behind_5000_class_2_rows_is_the_first_id_advertised() {
+        let mut net = Net::new();
+        for i in 0..5_000u16 {
+            let b = i.to_be_bytes();
+            net.put(A, &[b'k', b[0], b[1], 7]);
+        }
+        let zero: &[u8] = b"a halt, admitted last";
+        let zr = net.n[A].store.ids_for(zero).unwrap().1;
+        net.n[A].store.set_class_of_row(zr, 0);
+        let (zs, _) = net.put(A, zero);
+        net.link_up();
+        let haves = have_log(&net, A);
+        assert_eq!(haves[0], vec![(zs, 0)], "the first Have is the class 0 row");
+        assert!(haves.len() > 10, "the class 2 rows follow");
+        assert!(haves[1..].iter().all(|h| h.iter().all(|(_, c)| *c == 2)));
+    }
+
+    /// Catches a StoreChanged that waits for the class 2 feed: with class 2
+    /// pages still unread, a newly admitted class 0 row is read before the
+    /// next class 2 page. Property: RequiredBeforeAnyWalk.
+    #[test]
+    fn on_store_changed_a_new_class_0_row_is_read_before_the_next_class_2_page() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        let mut acts = s.on(Event::LinkUp { now_ms: 0 });
+        let read_class = |acts: &[Action]| {
+            acts.iter().find_map(|a| match a {
+                Action::ReadFeed { class, .. } => Some(*class),
+                _ => None,
+            })
+        };
+        assert_eq!(read_class(&acts), Some(Some(0)));
+        for want in [0u8, 1] {
+            assert_eq!(read_class(&acts), Some(Some(want)));
+            acts = s.on(Event::FeedPage {
+                items: vec![],
+                more: false,
+            });
+        }
+        assert_eq!(read_class(&acts), Some(Some(2)));
+        let items: Vec<FeedItem> = (1..=4).map(|n| item(n, 2)).collect();
+        s.on(Event::FeedPage {
+            items: items.clone(),
+            more: true,
+        });
+        // A class 0 row is admitted while the class 2 page is being answered.
+        s.on(Event::StoreChanged);
+        let mut last = Vec::new();
+        for it in &items {
+            last = s.on(Event::MayReceive {
+                statement_id: it.statement_id,
+                row_id: it.row_id,
+                answer: MayReceive::Yes,
+            });
+        }
+        assert_eq!(
+            read_class(&last),
+            Some(Some(0)),
+            "class 0 is read before the next class 2 page: {last:?}"
+        );
+    }
+
+    /// Catches a session that breaks on a store with no per-class feed: it
+    /// falls back to the single feed and its within-page order, counts the
+    /// fallback once, and still converges. Property: RequiredBeforeAnyWalk.
+    #[test]
+    fn a_store_without_a_class_feed_falls_back_asks_once_per_pass_and_still_converges() {
+        let mut net = Net::new();
+        net.n[A].store.disable_class_feed();
+        net.n[B].store.disable_class_feed();
+        let zero: &[u8] = b"an accord row";
+        let zr = net.n[A].store.ids_for(zero).unwrap().1;
+        net.n[A].store.set_class_of_row(zr, 0);
+        for i in 0..6u8 {
+            net.put(A, &[b'f', i, 1]);
+            net.put(B, &[b'g', i, 2]);
+        }
+        let (zs, _) = net.put(A, zero);
+        net.link_up();
+        net.settle();
+        assert_eq!(net.ids(A), net.ids(B));
+        assert_eq!(net.ids(B).len(), 13);
+        // One fallback to start with, then one per re-advertise pass: a pass
+        // asks again and is told again.
+        for who in [A, B] {
+            assert_eq!(
+                net.count(who, TOKEN_FEED_CLASS_UNAVAILABLE),
+                1 + net.count(who, TOKEN_READVERTISE_PASS)
+            );
+        }
+        // The within-page order holds: the class 0 batch leaves first.
+        let first = have_log(&net, A).remove(0);
+        assert_eq!(first, vec![(zs, 0)]);
+    }
+
+    /// Catches a fallback that lasts the whole session: a store whose class
+    /// feed fails once and then recovers gets the per-class feed back when the
+    /// next re-advertise pass begins, and with it class-first order.
+    /// Property: RequiredBeforeAnyWalk.
+    #[test]
+    fn a_fallback_to_the_single_feed_ends_when_the_next_pass_asks_for_the_class_feed_again() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        let acts = s.on(Event::LinkUp { now_ms: 0 });
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::ReadFeed { class: Some(0), .. })));
+        // The store has no class feed yet.
+        let acts = s.on(Event::ClassFeedUnavailable);
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_FEED_CLASS_UNAVAILABLE
+        }));
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, Action::ReadFeed { class: None, .. })),
+            "the single feed takes over: {acts:?}"
+        );
+        // One page is advertised on the single feed, starting the pass clock.
+        let items = vec![item(1, 2), item(2, 0)];
+        s.on(Event::FeedPage {
+            items: items.clone(),
+            more: false,
+        });
+        for it in &items {
+            s.on(Event::MayReceive {
+                statement_id: it.statement_id,
+                row_id: it.row_id,
+                answer: MayReceive::Yes,
+            });
+        }
+        // Before the pass, nothing asks for a class feed.
+        let acts = s.on(Event::Tick { now_ms: 1_000 });
+        assert!(!acts
+            .iter()
+            .any(|a| matches!(a, Action::ReadFeed { class: Some(_), .. })));
+        // The pass begins: class 0 is read again (the store has recovered).
+        let acts = s.on(Event::Tick { now_ms: 2_000 });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_READVERTISE_PASS
+        }));
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, Action::ReadFeed { class: Some(0), .. })),
+            "{acts:?}"
+        );
+        // And a second failure is a second episode, counted again.
+        let acts = s.on(Event::ClassFeedUnavailable);
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_FEED_CLASS_UNAVAILABLE
+        }));
+    }
+
+    /// Play a store with the given feed items against the session: answer
+    /// every read and every ask (all `Yes`), and return every action seen.
+    fn play(s: &mut PeerSession, items: &[FeedItem], first: Vec<Action>) -> Vec<Action> {
+        let mut seen = Vec::new();
+        let mut queue: VecDeque<Action> = first.into();
+        while let Some(act) = queue.pop_front() {
+            match &act {
+                Action::ReadFeed {
+                    class,
+                    cursor,
+                    limit,
+                } => {
+                    let mut it = items
+                        .iter()
+                        .filter(|i| class.is_none_or(|c| i.class == c))
+                        .filter(|i| cursor.is_none_or(|c| i.cursor > c))
+                        .copied();
+                    let page: Vec<FeedItem> = it.by_ref().take(*limit).collect();
+                    let more = it.next().is_some();
+                    queue.extend(s.on(Event::FeedPage { items: page, more }));
+                }
+                Action::AskMayReceive {
+                    statement_id,
+                    row_id,
+                } => queue.extend(s.on(Event::MayReceive {
+                    statement_id: *statement_id,
+                    row_id: *row_id,
+                    answer: MayReceive::Yes,
+                })),
+                _ => {}
+            }
+            seen.push(act);
+        }
+        seen
+    }
+
+    fn first_have_ids(acts: &[Action]) -> Vec<u8> {
+        classed(acts)
+            .into_iter()
+            .find_map(|(_, f)| match f {
+                Frame::Have { entries } => Some(entries.iter().map(|e| e.id.0[0]).collect()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Catches a cursor that stays past a page whose `Have` died with its
+    /// link: a Have is sent, the link goes down before any answer, a new link
+    /// comes up, and its first Have names those rows.
+    /// Property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_have_lost_with_its_link_is_sent_again_on_the_next_link() {
+        let items = vec![item(1, 2), item(2, 2)];
+        let mut s = PeerSession::new(peer_a(), fast());
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        let acts = play(&mut s, &items, first);
+        assert_eq!(first_have_ids(&acts), vec![1, 2]);
+        // No Want, no Has: the link dies, a new one comes up.
+        s.on(Event::LinkDown);
+        let up = s.on(Event::LinkUp { now_ms: 100 });
+        let acts = play(&mut s, &items, up);
+        assert_eq!(first_have_ids(&acts), vec![1, 2], "{acts:?}");
+    }
+
+    /// Catches a session that is moved to a new link without being told the
+    /// old one went down (a duplicate-link tie-break closed it): the new
+    /// link's `LinkUp` alone re-advertises the pages not yet repeated.
+    /// Property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_new_link_re_advertises_even_when_no_link_down_was_fed() {
+        let items = vec![item(1, 2), item(2, 2)];
+        let mut s = PeerSession::new(peer_a(), fast());
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        play(&mut s, &items, first);
+        let up = s.on(Event::LinkUp { now_ms: 50 });
+        let acts = play(&mut s, &items, up);
+        assert_eq!(first_have_ids(&acts), vec![1, 2], "{acts:?}");
+    }
+
+    /// Catches a fresh page that waits for the long pass interval: with no
+    /// link event at all, it is repeated `readvertise_ms` after it went out,
+    /// even when the pass interval has grown to its cap.
+    /// Property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_fresh_page_is_repeated_soon_even_when_the_pass_interval_has_grown() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        play(&mut s, &[item(1, 2)], first);
+        // Let the passes run until the interval is at its cap (8 s here).
+        let mut now = 0;
+        for _ in 0..12 {
+            now += 8_000;
+            let acts = s.on(Event::Tick { now_ms: now });
+            play(&mut s, &[item(1, 2)], acts);
+        }
+        // A new row is admitted and advertised.
+        let items = vec![item(1, 2), item(2, 2)];
+        let acts = s.on(Event::StoreChanged);
+        let acts = play(&mut s, &items, acts);
+        assert!(first_have_ids(&acts).contains(&2));
+        // Nothing else happens, no link event. After readvertise_ms (2 s) the
+        // fresh page is repeated, far sooner than the 8 s pass interval.
+        let acts = s.on(Event::Tick {
+            now_ms: now + 2_000,
+        });
+        let acts = play(&mut s, &items, acts);
+        assert!(first_have_ids(&acts).contains(&2), "{acts:?}");
+    }
+
+    /// Catches accord rows that are dropped as unsolicited in the first-frames
+    /// window, or accepted after it, or accepted without bound. Property:
+    /// the accord set rides the first frames and is applied at the store's
+    /// door only (CIRISEdge#1039).
+    #[test]
+    fn accord_rows_are_applied_before_the_first_have_and_unsolicited_rows_after_it_are_not() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let row = |n: u8| Frame::Row {
+            row_id: frame::RowId([n; 32]),
+            statement_id: frame::StatementId([n; 32]),
+            statement: Arc::from(vec![n; 4]),
+        };
+        let f = row(1);
+        let acts = s.on(Event::Frame {
+            frame: &f,
+            now_ms: 1,
+        });
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::Apply { statement_id, .. } if statement_id.0[0] == 1)));
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_ROW_RECEIVED
+        }));
+        let acts = s.on(Event::Applied {
+            statement_id: StatementId([1; 32]),
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_ROW_APPLIED
+        }));
+        // The peer's first Have closes the window.
+        let have = Frame::Have { entries: vec![] };
+        s.on(Event::Frame {
+            frame: &have,
+            now_ms: 2,
+        });
+        let f = row(2);
+        let acts = s.on(Event::Frame {
+            frame: &f,
+            now_ms: 3,
+        });
+        assert!(!acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ROW_UNSOLICITED
+        }));
+    }
+
+    /// Catches an accord window with no bound: past 64 rows they are dropped
+    /// and counted, and a refused one is counted as not kept.
+    #[test]
+    fn accord_rows_past_the_bound_are_dropped_and_counted() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let mut applied = 0;
+        let mut over = 0;
+        for n in 0..70u8 {
+            let f = Frame::Row {
+                row_id: frame::RowId([n; 32]),
+                statement_id: frame::StatementId([n; 32]),
+                statement: Arc::from(vec![n; 4]),
+            };
+            let acts = s.on(Event::Frame {
+                frame: &f,
+                now_ms: 1,
+            });
+            applied += acts
+                .iter()
+                .filter(|a| matches!(a, Action::Apply { .. }))
+                .count();
+            over += acts
+                .iter()
+                .filter(|a| {
+                    **a == Action::Count {
+                        token: TOKEN_ACCORD_ROW_OVER_BOUND,
+                    }
+                })
+                .count();
+        }
+        assert_eq!((applied, over), (64, 6));
+        let acts = s.on(Event::Applied {
+            statement_id: StatementId([3; 32]),
+            outcome: PutOutcome::Refused {
+                name: crate::store_port::RefusalName::new("bad"),
+                retryable: false,
+            },
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_ROW_NOT_KEPT
+        }));
     }
 }

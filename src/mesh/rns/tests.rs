@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
 use super::*;
+use crate::mesh::link::InterfaceError;
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -1081,4 +1082,509 @@ async fn path_of_reads_forwarded_through_a_transport_node_and_neighbour_to_it() 
         "{kind:?}"
     );
     let _ = saw(&mut ea, is_closed);
+}
+
+// ---- interfaces beyond TCP -------------------------------------------------
+
+fn udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .expect("bind an ephemeral udp port")
+        .local_addr()
+        .expect("local address")
+        .port()
+}
+
+fn lo(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+fn line(path: &str) -> SerialLine {
+    SerialLine::new(path)
+}
+
+fn rnode(path: &str) -> RNodeConfig {
+    RNodeConfig {
+        device_path: PathBuf::from(path),
+        freq_mhz: 868.0,
+        bw_khz: 125,
+        sf: 8,
+        cr: 5,
+        txpower_dbm: 14,
+        baud_rate: None,
+        airtime_limit_short_pct: None,
+        airtime_limit_long_pct: None,
+    }
+}
+
+/// `listen` and `bootstrap` expand to plain TCP entries ahead of `interfaces`.
+#[test]
+fn listen_and_bootstrap_expand_to_tcp_entries_ahead_of_the_interface_list() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.listen = vec![lo(1)];
+    c.bootstrap = vec![lo(2)];
+    c.interfaces = vec![InterfaceConfig::Udp {
+        listen: lo(3),
+        forward: lo(4),
+    }];
+    let all = c.all_interfaces();
+    assert_eq!(
+        all.iter().map(InterfaceConfig::kind).collect::<Vec<_>>(),
+        vec!["tcp_server", "tcp_client", "udp"]
+    );
+    assert_eq!(
+        all[0],
+        InterfaceConfig::TcpServer {
+            listen: lo(1),
+            transit: None,
+            ifac: None
+        }
+    );
+}
+
+/// A device-backed interface whose device does not exist is a NAMED error, by
+/// kind, before anything is built: the node never starts a retry loop on a
+/// port that is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_device_is_a_named_error_for_every_device_backed_interface() {
+    let missing = "/dev/ciris-no-such-port-0";
+    let ifaces = [
+        ("rnode", InterfaceConfig::RNode(rnode(missing))),
+        ("serial", InterfaceConfig::Serial(line(missing))),
+        (
+            "kiss",
+            InterfaceConfig::Kiss {
+                line: line(missing),
+                flow_control: false,
+            },
+        ),
+        (
+            "ax25_kiss",
+            InterfaceConfig::Ax25Kiss {
+                line: line(missing),
+                callsign: "N0CALL".to_owned(),
+                ssid: 1,
+                flow_control: false,
+            },
+        ),
+    ];
+    for (kind, iface) in ifaces {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path(), None, None);
+        c.interfaces = vec![iface];
+        let e = RnsLink::new(c).await.unwrap_err();
+        assert_eq!(e.token(), "link_interface_device_missing", "{kind}: {e}");
+        assert_eq!(
+            e,
+            LinkError::Interface(InterfaceError::DeviceMissing {
+                interface: kind,
+                path: missing.to_owned()
+            })
+        );
+    }
+}
+
+/// Parameters out of range are named, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parameter_out_of_range_is_a_named_error() {
+    let mut bad_sf = rnode("/dev/null");
+    bad_sf.sf = 13;
+    let mut bad_cr = rnode("/dev/null");
+    bad_cr.cr = 4;
+    let mut bad_air = rnode("/dev/null");
+    bad_air.airtime_limit_short_pct = Some(120.0);
+    let mut parity = line("/dev/null");
+    parity.parity = "X".to_owned();
+    let cases = [
+        InterfaceConfig::RNode(bad_sf),
+        InterfaceConfig::RNode(bad_cr),
+        InterfaceConfig::RNode(bad_air),
+        InterfaceConfig::Serial(parity),
+        InterfaceConfig::Ax25Kiss {
+            line: line("/dev/null"),
+            callsign: "AB".to_owned(),
+            ssid: 1,
+            flow_control: false,
+        },
+        InterfaceConfig::Ax25Kiss {
+            line: line("/dev/null"),
+            callsign: "N0CALL".to_owned(),
+            ssid: 16,
+            flow_control: false,
+        },
+        InterfaceConfig::Pipe {
+            command: "  ".to_owned(),
+            respawn_delay_secs: None,
+        },
+        InterfaceConfig::Local {
+            is_server: true,
+            instance_name: String::new(),
+        },
+    ];
+    for iface in cases {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path(), None, None);
+        c.interfaces = vec![iface.clone()];
+        let e = RnsLink::new(c).await.unwrap_err();
+        assert_eq!(e.token(), "link_interface_invalid", "{iface:?}: {e}");
+    }
+    // A node cannot serve and connect a local instance at once.
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.interfaces = vec![
+        InterfaceConfig::Local {
+            is_server: true,
+            instance_name: "ciris-conflict".to_owned(),
+        },
+        InterfaceConfig::Local {
+            is_server: false,
+            instance_name: "ciris-conflict".to_owned(),
+        },
+    ];
+    let e = RnsLink::new(c).await.unwrap_err();
+    assert_eq!(e.token(), "link_interface_conflict");
+}
+
+/// Every interface that needs no hardware builds from a config: UDP, auto
+/// discovery, a local instance, a pipe to a program, I2P, and TCP with its
+/// transit and IFAC options. Each builds in a node of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_interface_that_needs_no_hardware_builds() {
+    let ifac = IfacConfig {
+        networkname: Some("ciris-test".to_owned()),
+        passphrase: "correct horse".to_owned(),
+        ifac_size: 16,
+    };
+    let cases = vec![
+        InterfaceConfig::Udp {
+            listen: lo(udp_port()),
+            forward: lo(udp_port()),
+        },
+        InterfaceConfig::Auto(AutoConfig {
+            multicast_loopback: Some(true),
+            discovery_port: Some(udp_port()),
+            data_port: Some(udp_port()),
+            ..AutoConfig::default()
+        }),
+        InterfaceConfig::Local {
+            is_server: true,
+            instance_name: format!("ciris-edge-test-{}", std::process::id()),
+        },
+        InterfaceConfig::Pipe {
+            command: "cat".to_owned(),
+            respawn_delay_secs: Some(60.0),
+        },
+        InterfaceConfig::I2p {
+            peers: vec![],
+            connectable: false,
+        },
+        InterfaceConfig::TcpServer {
+            listen: lo(free_port()),
+            transit: Some(false),
+            ifac: None,
+        },
+        InterfaceConfig::TcpServer {
+            listen: lo(free_port()),
+            transit: None,
+            ifac: Some(ifac.clone()),
+        },
+        InterfaceConfig::TcpServer {
+            listen: lo(free_port()),
+            transit: Some(false),
+            ifac: Some(ifac.clone()),
+        },
+        InterfaceConfig::TcpClient {
+            target: lo(free_port()),
+            transit: Some(false),
+            ifac: Some(ifac),
+        },
+    ];
+    for iface in cases {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path(), None, None);
+        c.interfaces = vec![iface.clone()];
+        let n = RnsLink::new(c)
+            .await
+            .unwrap_or_else(|e| panic!("{iface:?} did not build: {e}"));
+        n.shutdown().await;
+    }
+}
+
+/// The device-backed interfaces build when their device exists. `/dev/null`
+/// stands for a port: the node builds and the driver retries opening it in
+/// the background, as it would for a modem that is unplugged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_device_backed_interfaces_build_when_the_device_exists() {
+    let cases = [
+        InterfaceConfig::RNode(rnode("/dev/null")),
+        InterfaceConfig::Serial(line("/dev/null")),
+        InterfaceConfig::Kiss {
+            line: line("/dev/null"),
+            flow_control: true,
+        },
+        InterfaceConfig::Ax25Kiss {
+            line: line("/dev/null"),
+            callsign: "N0CALL".to_owned(),
+            ssid: 1,
+            flow_control: false,
+        },
+    ];
+    for iface in cases {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path(), None, None);
+        c.interfaces = vec![iface.clone()];
+        let n = RnsLink::new(c)
+            .await
+            .unwrap_or_else(|e| panic!("{iface:?} did not build: {e}"));
+        n.shutdown().await;
+    }
+}
+
+/// Two nodes exchange a message over UDP on loopback, and the link says what
+/// it rides on (a network interface: no bitrate, not half duplex).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_nodes_exchange_a_message_over_udp_on_loopback() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (pa, pb) = (udp_port(), udp_port());
+    let mut ca = config(da.path(), None, None);
+    ca.interfaces = vec![InterfaceConfig::Udp {
+        listen: lo(pa),
+        forward: lo(pb),
+    }];
+    let mut cb = config(db.path(), None, None);
+    cb.interfaces = vec![InterfaceConfig::Udp {
+        listen: lo(pb),
+        forward: lo(pa),
+    }];
+    let a = RnsLink::new(ca).await.unwrap();
+    let b = RnsLink::new(cb).await.unwrap();
+    let mut ea = a.take_events().unwrap();
+    let mut eb = b.take_events().unwrap();
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !a.knows(b.own_destination()) {
+        assert!(Instant::now() < deadline, "the announce never crossed UDP");
+        b.announce(b"udp".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let la = a
+        .dial(&Destination {
+            hash: b.own_destination(),
+        })
+        .await
+        .expect("dial over udp");
+    let lb = wait_for(&mut eb, "Up at b", |e| match e {
+        LinkEvent::Up { link, .. } => Some(link),
+        _ => None,
+    })
+    .await;
+    let msg: Vec<u8> = (0..4_000u32)
+        .map(|i| u8::try_from(i % 241).unwrap())
+        .collect();
+    a.send(la, msg.clone()).await.unwrap();
+    let got = wait_for(&mut eb, "the message", |e| match e {
+        LinkEvent::Data { bytes, .. } => Some(bytes),
+        _ => None,
+    })
+    .await;
+    assert!(got.iter().eq(msg.iter()));
+    b.send(lb, b"and back".to_vec()).await.unwrap();
+    let back = wait_for(&mut ea, "the reply", |e| match e {
+        LinkEvent::Data { bytes, .. } => Some(bytes),
+        _ => None,
+    })
+    .await;
+    assert_eq!(back, b"and back");
+    let prof = a.link_profile(la);
+    assert_eq!(prof.mtu, a.part_size(la));
+    assert!(!prof.half_duplex);
+    assert_eq!(prof.bitrate_bps, None);
+}
+
+/// Two nodes whose TCP ports share an IFAC (member access code) talk; a node
+/// with another passphrase does not hear them. Catches an interface built
+/// without its access code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_ifac_lets_two_nodes_talk_and_another_passphrase_does_not() {
+    let ifac = |pass: &str| {
+        Some(IfacConfig {
+            networkname: Some("ciris-ifac-test".to_owned()),
+            passphrase: pass.to_owned(),
+            ifac_size: 16,
+        })
+    };
+    let (db, da, dc) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let mut port = 0;
+    let mut b = None;
+    for _ in 0..20 {
+        port = free_port();
+        let mut cb = config(db.path(), None, None);
+        cb.interfaces = vec![InterfaceConfig::TcpServer {
+            listen: lo(port),
+            transit: None,
+            ifac: ifac("right"),
+        }];
+        if let Ok(n) = RnsLink::new(cb).await {
+            b = Some(n);
+            break;
+        }
+    }
+    let b = b.expect("a free port");
+    let client = |dir: &Path, pass: &str| {
+        let mut c = config(dir, None, None);
+        c.interfaces = vec![InterfaceConfig::TcpClient {
+            target: lo(port),
+            transit: None,
+            ifac: ifac(pass),
+        }];
+        c
+    };
+    let a = RnsLink::new(client(da.path(), "right")).await.unwrap();
+    let c = RnsLink::new(client(dc.path(), "wrong")).await.unwrap();
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !a.knows(b.own_destination()) {
+        assert!(
+            Instant::now() < deadline,
+            "the member never heard the announce"
+        );
+        b.announce(b"ifac".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // The member heard it; give the outsider the same time and more.
+    for _ in 0..8 {
+        b.announce(b"ifac".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        !c.knows(b.own_destination()),
+        "a node without the access code heard a member"
+    );
+}
+
+// ---- auto discovery over multicast loopback --------------------------------
+
+/// The first network interface this host can run IPv6 multicast on: up, not
+/// loopback, multicast-capable, with a link-local IPv6 address, and on which a
+/// datagram sent to a multicast group is received back on this host (the
+/// probe). `None` with the reason when there is none.
+fn multicast_loopback_interface() -> Result<String, String> {
+    let inet6 = std::fs::read_to_string("/proc/net/if_inet6")
+        .map_err(|e| format!("no /proc/net/if_inet6 ({e}): not Linux"))?;
+    let mut why = String::from("no interface is up with a link-local IPv6 address");
+    for line in inet6.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let (Some(addr), Some(idx), Some(name)) = (f.first(), f.get(1), f.get(5)) else {
+            continue;
+        };
+        // Leviculum adopts the same interfaces and no others: a link-local
+        // address, and not a docker, veth or bridge device.
+        if !addr.starts_with("fe80")
+            || ["docker", "veth", "br-"]
+                .iter()
+                .any(|p| name.starts_with(p))
+        {
+            continue;
+        }
+        let flags = std::fs::read_to_string(format!("/sys/class/net/{name}/flags"))
+            .ok()
+            .and_then(|t| u32::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0);
+        // IFF_UP 0x1, IFF_LOOPBACK 0x8, IFF_MULTICAST 0x1000.
+        if flags & 0x1 == 0 || flags & 0x8 != 0 || flags & 0x1000 == 0 {
+            continue;
+        }
+        let Ok(index) = u32::from_str_radix(idx, 16) else {
+            continue;
+        };
+        let group: std::net::Ipv6Addr = "ff12::c1:5ed9".parse().expect("a multicast group");
+        let probe = || -> std::io::Result<bool> {
+            let rx = std::net::UdpSocket::bind("[::]:0")?;
+            let port = rx.local_addr()?.port();
+            rx.join_multicast_v6(&group, index)?;
+            rx.set_read_timeout(Some(Duration::from_millis(500)))?;
+            let tx = std::net::UdpSocket::bind("[::]:0")?;
+            tx.set_multicast_loop_v6(true)?;
+            // The scope id picks the outgoing interface.
+            let to = std::net::SocketAddrV6::new(group, port, 0, index);
+            tx.send_to(b"probe", to)?;
+            let mut buf = [0u8; 16];
+            Ok(rx.recv_from(&mut buf).is_ok())
+        };
+        match probe() {
+            Ok(true) => return Ok((*name).to_owned()),
+            Ok(false) => why = format!("{name}: a multicast datagram was not looped back"),
+            Err(e) => why = format!("{name}: the multicast probe failed ({e})"),
+        }
+    }
+    Err(why)
+}
+
+/// Auto discovery: two nodes on one host find each other over IPv6 multicast
+/// loopback, with no address configured, and a dial then works. Runs only
+/// where multicast loopback is present; the probe says why when it is not, and
+/// prints a named skip. If the probe passes and discovery does not happen the
+/// test FAILS: that is a broken interface, not a missing capability.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_auto_nodes_discover_each_other_over_multicast_loopback() {
+    let nic = match multicast_loopback_interface() {
+        Ok(n) => n,
+        Err(why) => {
+            println!("SKIP two_auto_nodes_discover_each_other_over_multicast_loopback: {why}");
+            return;
+        }
+    };
+    // Two nodes on one host share the discovery port and the group, and each
+    // needs its OWN data port: the discovery packet tells a peer where to send.
+    // The interface also derives a unicast discovery port, `discovery + 1`.
+    let discovery = (0..50)
+        .map(|_| udp_port())
+        .find(|p| *p < u16::MAX && std::net::UdpSocket::bind(("::", *p + 1)).is_ok())
+        .expect("two consecutive free udp ports");
+    let auto = |data: u16| {
+        InterfaceConfig::Auto(AutoConfig {
+            group_id: Some(format!("ciris-edge-test-{}", std::process::id())),
+            discovery_port: Some(discovery),
+            data_port: Some(data),
+            devices: Some(nic.clone()),
+            multicast_loopback: Some(true),
+            ..AutoConfig::default()
+        })
+    };
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut ca, mut cb) = (config(da.path(), None, None), config(db.path(), None, None));
+    ca.interfaces = vec![auto(udp_port())];
+    cb.interfaces = vec![auto(udp_port())];
+    let a = RnsLink::new(ca).await.unwrap();
+    let b = RnsLink::new(cb).await.unwrap();
+    let mut eb = b.take_events().unwrap();
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !a.knows(b.own_destination()) {
+        assert!(
+            Instant::now() < deadline,
+            "multicast loopback works on {nic} (the probe passed) but the auto \
+             interfaces never discovered each other"
+        );
+        b.announce(b"auto".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let la = a
+        .dial(&Destination {
+            hash: b.own_destination(),
+        })
+        .await
+        .expect("dial over the auto interface");
+    wait_for(&mut eb, "Up at b", |e| {
+        matches!(e, LinkEvent::Up { .. }).then_some(())
+    })
+    .await;
+    a.send(la, b"found you".to_vec()).await.unwrap();
+    let got = wait_for(&mut eb, "the message", |e| match e {
+        LinkEvent::Data { bytes, .. } => Some(bytes),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, b"found you");
 }

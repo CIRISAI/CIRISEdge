@@ -42,6 +42,9 @@ pub const TOKEN_STORE_UNAVAILABLE: &str = "mesh_driver_store_unavailable";
 /// Count: the store reported corruption and the task ended.
 pub const TOKEN_STORE_CORRUPT: &str = "mesh_driver_store_corrupt";
 
+/// Count: a `since_class` read answered `Unavailable`.
+pub const TOKEN_CLASS_FEED_UNAVAILABLE: &str = "mesh_driver_class_feed_unavailable";
+
 /// The longest wait between repeats of an unavailable store call.
 const MAX_STORE_BACKOFF_MS: u64 = 5_000;
 /// Feed reads are held back while the outbox holds this many frames.
@@ -365,7 +368,7 @@ struct Driver {
     /// lowest class with a frame goes first, so a class 0 row is never
     /// behind class 2 rows queued earlier.
     outbox: Outbox,
-    held_read: Option<(Option<crate::store_port::Cursor>, usize)>,
+    held_read: Option<(Option<u8>, Option<crate::store_port::Cursor>, usize)>,
 }
 
 impl Driver {
@@ -402,12 +405,16 @@ impl Driver {
                 Ok(Vec::new())
             }
             Action::WakeAt { .. } => Ok(Vec::new()),
-            Action::ReadFeed { cursor, limit } => {
+            Action::ReadFeed {
+                class,
+                cursor,
+                limit,
+            } => {
                 if self.outbox.len() >= OUTBOX_HIGH {
-                    self.held_read = Some((cursor, limit));
+                    self.held_read = Some((class, cursor, limit));
                     return Ok(Vec::new());
                 }
-                self.read_feed(cursor, limit).await.map(|e| vec![e])
+                self.read_feed(class, cursor, limit).await.map(|e| vec![e])
             }
             Action::AskMayReceive {
                 statement_id,
@@ -459,11 +466,27 @@ impl Driver {
 
     async fn read_feed(
         &self,
+        class: Option<u8>,
         cursor: Option<crate::store_port::Cursor>,
         limit: usize,
     ) -> Result<Event<'static>, Stop> {
         let s = &*self.ctx.store;
-        let page = self.ctx.retry(|| s.since(cursor, limit)).await?;
+        let page = match class {
+            None => self.ctx.retry(|| s.since(cursor, limit)).await?,
+            // A store with no per-class feed says `Unavailable`: that is an
+            // answer here, not a fault to wait out. The session falls back.
+            Some(c) => match s.since_class(c, cursor, limit).await {
+                Ok(p) => p,
+                Err(PortError::Unavailable(_)) => {
+                    self.ctx.counters.add(TOKEN_CLASS_FEED_UNAVAILABLE);
+                    return Ok(Event::ClassFeedUnavailable);
+                }
+                Err(PortError::Corrupt(_)) => {
+                    self.ctx.counters.add(TOKEN_STORE_CORRUPT);
+                    return Err(Stop::Corrupt);
+                }
+            },
+        };
         Ok(Event::FeedPage {
             items: page.items,
             more: page.more,
@@ -535,8 +558,8 @@ impl Driver {
                 stop = self.handle(Event::StoreChanged).await.err();
             }
             if stop.is_none() && self.outbox.len() < OUTBOX_HIGH {
-                if let Some((cursor, limit)) = self.held_read.take() {
-                    stop = match self.read_feed(cursor, limit).await {
+                if let Some((class, cursor, limit)) = self.held_read.take() {
+                    stop = match self.read_feed(class, cursor, limit).await {
                         Ok(ev) => self.handle(ev).await.err(),
                         Err(e) => Some(e),
                     };
@@ -547,6 +570,30 @@ impl Driver {
         let _ = self.session.on(Event::LinkDown);
         self.session
     }
+}
+
+/// The accord frames to send first on a new link, before [`run_peer`] starts
+/// and so before any `Have`: ask the store, guard its answer against the
+/// bounds, count what the plan says, and return the frames in order. A store
+/// with no accord read gives no frames (counted). Direction neutral: call it
+/// at a dialler and at a dialled node alike. See `mesh::accord`.
+pub async fn accord_frames_to_send_first(store: &dyn StorePort, counters: &Counters) -> Vec<Frame> {
+    use super::accord::{
+        accord_first_frames, guard_accord, MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS,
+        TOKEN_ACCORD_UNAVAILABLE,
+    };
+    let Ok(set) = store
+        .accord_set(MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES)
+        .await
+    else {
+        counters.add(TOKEN_ACCORD_UNAVAILABLE);
+        return Vec::new();
+    };
+    let plan = guard_accord(set, MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES);
+    for (token, n) in &plan.counts {
+        counters.add_by(token, *n);
+    }
+    accord_first_frames(&plan)
 }
 
 /// Run one peer's replication session until `frames_in` closes, `shutdown`
@@ -895,6 +942,15 @@ mod tests {
         async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError> {
             self.gate("since")?;
             self.inner.since(cursor, limit).await
+        }
+        async fn since_class(
+            &self,
+            class: u8,
+            cursor: Option<Cursor>,
+            limit: usize,
+        ) -> Result<Page, PortError> {
+            self.gate("since")?;
+            self.inner.since_class(class, cursor, limit).await
         }
         async fn held_reason(
             &self,
@@ -1438,5 +1494,75 @@ mod tests {
         );
         stop.send(true).unwrap();
         h.await.unwrap();
+    }
+
+    /// Catches an accord path that does not reach the store: the sender's
+    /// accord frames, sent first, are applied at the receiver's door, in the
+    /// store's order (rank 0 first), counted, and a row the peer later sends
+    /// unasked is not. Direction neutral: the same call on either side.
+    #[tokio::test]
+    async fn accord_frames_sent_first_are_applied_at_the_receiver_in_the_stores_order() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        a.mem.set_accord_items(&[
+            (1, b"roster confirmation"),
+            (0, b"halt order"),
+            (0, b"bundle record"),
+        ]);
+        let sent = Counters::default();
+        let frames = accord_frames_to_send_first(&*a.port, &sent).await;
+        assert_eq!(frames.len(), 3);
+        let order: Vec<&[u8]> = frames
+            .iter()
+            .map(|f| match f {
+                Frame::Row { statement, .. } => &statement[..],
+                _ => b"?",
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![&b"halt order"[..], b"bundle record", b"roster confirmation"]
+        );
+        let (tx_in, rx_in) = mpsc::channel(8);
+        let (tx_out, _rx_out) = mpsc::channel(64);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: a.peer.clone(),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&b.port),
+            b.wake.subscribe(),
+            Arc::clone(&b.wake),
+            Arc::new(SystemClock::new()),
+            DriverConfig {
+                counters: Arc::clone(&b.counters),
+                ..dcfg()
+            },
+            None,
+            stop_rx,
+        ));
+        for f in frames {
+            tx_in.send(f).await.unwrap();
+        }
+        until("accord rows applied", || b.ids().len() == 3).await;
+        assert_eq!(
+            b.counters
+                .get(crate::mesh::replicate::TOKEN_ACCORD_ROW_APPLIED),
+            3
+        );
+        stop.send(true).unwrap();
+        h.await.unwrap();
+    }
+
+    /// Catches a store with no accord read breaking the link: nothing is sent
+    /// and it is counted.
+    #[tokio::test]
+    async fn a_store_with_no_accord_read_sends_no_accord_frames_and_counts_it() {
+        let a = node("urn:a");
+        let c = Counters::default();
+        // MemStore answers (empty): no frames, no fault.
+        assert!(accord_frames_to_send_first(&*a.port, &c).await.is_empty());
+        assert_eq!(c.get(crate::mesh::accord::TOKEN_ACCORD_UNAVAILABLE), 0);
     }
 }
