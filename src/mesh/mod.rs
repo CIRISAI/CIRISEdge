@@ -5,6 +5,7 @@
 //! opaque bytes; nothing in this module looks inside one.
 
 pub mod admit;
+pub mod anchor;
 pub mod budget;
 pub mod dialer;
 pub mod direct;

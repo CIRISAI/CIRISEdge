@@ -449,6 +449,99 @@ pub struct NodeRoute {
     pub statements: Vec<Statement>,
 }
 
+/// A hello's statements, each with its row id.
+pub type HelloSet = Vec<(RowId, Arc<[u8]>)>;
+
+/// A node code a person scanned or pasted, as the host got it: opaque bytes.
+/// This library never parses one; the adapter decodes it with the engine's own
+/// decoder. The code commits to the node's key (by its kid) and carries its
+/// route hints.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ContactCode(pub Arc<[u8]>);
+
+impl ContactCode {
+    /// Wrap the code's bytes.
+    pub fn new(bytes: &[u8]) -> Self {
+        Self(Arc::from(bytes))
+    }
+}
+
+/// One transport hint of a code, opaque: the wire tag (one byte; 1 tcp, 2 udp,
+/// 3 auto, 4 rnode, 5 http, 6 i2p, 7 kiss, 8 ble, others unknown and skipped by a
+/// dialler) and its body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialHint {
+    /// The hint's type byte.
+    pub tag: u8,
+    /// The hint's body bytes.
+    pub body: Vec<u8>,
+}
+
+/// What the code said the contact is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactKind {
+    /// A person's code: the node is theirs and the owner is checked after the seal.
+    User,
+    /// A node's own code: no owner check.
+    Node,
+}
+
+/// The plain dial targets a code carries: what the link layer needs to dial.
+/// The engine records these locally (unsigned, never served) and this is what
+/// the decoded code holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialHints {
+    /// The node the code commits to.
+    pub node: PeerRef,
+    /// The node's Reticulum transport identity: X25519 (32) then Ed25519 (32).
+    pub transport_identity: Box<[u8; 64]>,
+    /// The hints, most preferred first; possibly empty.
+    pub hints: Vec<DialHint>,
+    /// The identity the code named, if any.
+    pub identity: Option<PeerRef>,
+    /// What the code said the contact is, if it said.
+    pub kind: Option<ContactKind>,
+}
+
+/// What the checked admission of a dialled node's pre-seal hello decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnchorOutcome {
+    /// The hello matches the code: the link may be keyed to THIS peer.
+    Anchored {
+        /// The code's node.
+        peer: PeerRef,
+    },
+    /// The hello does not match: the dial fails closed with this token, and
+    /// nothing the hello carried may be used. Tokens the engine names:
+    /// `code_node_key_mismatch`, `code_route_signer_mismatch`,
+    /// `code_route_carries_no_transit_key` (and the doors' own refusals).
+    Refused {
+        /// The refusal's name, as the engine spells it.
+        token: &'static str,
+    },
+    /// The store cannot decide yet. Never a refusal.
+    Waiting(WaitKind),
+}
+
+/// What the post-seal owner check of a `user` code decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerOutcome {
+    /// The owner rows were admitted; `resolved` says whether the node's one
+    /// live owner is now the code's identity.
+    Admitted {
+        /// Whether the owner resolves to the code's identity yet.
+        resolved: bool,
+    },
+    /// Refused, nothing of the owner rows stored: `code_owner_mismatch`,
+    /// `code_owner_binding_not_for_node` (or a door's own refusal).
+    Refused {
+        /// The refusal's name, as the engine spells it.
+        token: &'static str,
+    },
+    /// A voice waits on another. Never a refusal.
+    Waiting(WaitKind),
+}
+
 /// A failure of the port itself, not an answer about a row.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum PortError {
@@ -621,4 +714,35 @@ pub trait StorePort: Send + Sync + 'static {
         cursor: Option<Cursor>,
         limit: usize,
     ) -> Result<(Vec<PeerRef>, Option<Cursor>), PortError>;
+    /// **The checked admission of a dialled node's pre-seal hello** against the
+    /// contact `code` the dial started from (CC 5.3.3.10 E1 steps 5 to 9).
+    /// `statements` is the hello's set. The adapter decodes the code, picks the
+    /// node's own key record and its own `identity:occurrence` bind out of the
+    /// set, and asks the engine. Nothing is stored on a refusal.
+    async fn admit_dialled_hello(
+        &self,
+        code: &ContactCode,
+        statements: &[(RowId, Arc<[u8]>)],
+    ) -> Result<AnchorOutcome, PortError> {
+        let _ = (code, statements);
+        Err(PortError::Unavailable("admit_dialled_hello".into()))
+    }
+
+    /// The plain dial targets the code carries, recorded locally by the store.
+    async fn record_dial_hints(&self, code: &ContactCode) -> Result<DialHints, PortError> {
+        let _ = code;
+        Err(PortError::Unavailable("record_dial_hints".into()))
+    }
+
+    /// **The post-seal owner check** of a `user` code: the owner's key record
+    /// and the owner binding's voices, as the keyed link delivered them.
+    async fn admit_contact_owner(
+        &self,
+        code: &ContactCode,
+        owner_key_record: &[u8],
+        binding: &[Arc<[u8]>],
+    ) -> Result<OwnerOutcome, PortError> {
+        let _ = (code, owner_key_record, binding);
+        Err(PortError::Unavailable("admit_contact_owner".into()))
+    }
 }

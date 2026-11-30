@@ -17,11 +17,12 @@ use sha2::{Digest, Sha256};
 
 mod blob;
 
+use super::HelloSet;
 use super::{
-    AdoptItem, AdoptOutcome, Audience, BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders,
-    MayReceive, MayServe, MayShow, NodeRoute, Page, PeerRef, PlanStep, PortError, Published,
-    PutOutcome, ReadAnswer, RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
-    WriteOutcome,
+    AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter, ChunkEntry, ContactCode,
+    Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeRoute, OwnerOutcome,
+    Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RowId,
+    Statement, StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -105,6 +106,21 @@ struct Inner {
     shows: HashMap<PeerRef, Result<MayShow, PortError>>,
     counters: Counters,
     blob: blob::BlobState,
+    anchor: AnchorScript,
+}
+
+/// One recorded `admit_contact_owner` call: code, owner key record, binding.
+pub type OwnerCall = (ContactCode, Arc<[u8]>, Vec<Arc<[u8]>>);
+
+/// Programmable answers and a recorder for the contact-code verbs.
+#[derive(Default)]
+struct AnchorScript {
+    hello_answers: std::collections::VecDeque<AnchorOutcome>,
+    hello_calls: Vec<(ContactCode, HelloSet)>,
+    owner_answers: std::collections::VecDeque<OwnerOutcome>,
+    owner_calls: Vec<OwnerCall>,
+    hints: HashMap<ContactCode, DialHints>,
+    hint_calls: Vec<ContactCode>,
 }
 
 /// The in-memory store. See the module docs.
@@ -321,6 +337,7 @@ impl MemStore {
                 shows: HashMap::new(),
                 counters: Counters::default(),
                 blob: blob::BlobState::default(),
+                anchor: AnchorScript::default(),
             }),
         }
     }
@@ -329,6 +346,36 @@ impl MemStore {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Queue the next answer of `admit_dialled_hello` (the last one repeats).
+    pub fn program_anchor(&self, outcome: AnchorOutcome) {
+        self.lock().anchor.hello_answers.push_back(outcome);
+    }
+
+    /// The `admit_dialled_hello` calls so far: the code and the set offered.
+    pub fn anchor_calls(&self) -> Vec<(ContactCode, HelloSet)> {
+        self.lock().anchor.hello_calls.clone()
+    }
+
+    /// Queue the next answer of `admit_contact_owner` (the last one repeats).
+    pub fn program_owner(&self, outcome: OwnerOutcome) {
+        self.lock().anchor.owner_answers.push_back(outcome);
+    }
+
+    /// The `admit_contact_owner` calls so far.
+    pub fn owner_calls(&self) -> Vec<OwnerCall> {
+        self.lock().anchor.owner_calls.clone()
+    }
+
+    /// What `record_dial_hints` answers for `code`.
+    pub fn program_hints(&self, code: ContactCode, hints: DialHints) {
+        self.lock().anchor.hints.insert(code, hints);
+    }
+
+    /// The codes `record_dial_hints` was called with.
+    pub fn hint_calls(&self) -> Vec<ContactCode> {
+        self.lock().anchor.hint_calls.clone()
     }
 
     /// Set the injected clock; the next admission takes `us + 1`. Never moves
@@ -681,6 +728,53 @@ impl StorePort for MemStore {
             })
             .collect();
         Ok(out)
+    }
+
+    async fn admit_dialled_hello(
+        &self,
+        code: &ContactCode,
+        statements: &[(RowId, Arc<[u8]>)],
+    ) -> Result<AnchorOutcome, PortError> {
+        let mut g = self.lock();
+        g.anchor
+            .hello_calls
+            .push((code.clone(), statements.to_vec()));
+        let a = &mut g.anchor.hello_answers;
+        let out = if a.len() > 1 {
+            a.pop_front()
+        } else {
+            a.front().cloned()
+        };
+        out.ok_or_else(|| PortError::Unavailable("no anchor answer programmed".into()))
+    }
+
+    async fn record_dial_hints(&self, code: &ContactCode) -> Result<DialHints, PortError> {
+        let mut g = self.lock();
+        g.anchor.hint_calls.push(code.clone());
+        g.anchor
+            .hints
+            .get(code)
+            .cloned()
+            .ok_or_else(|| PortError::Unavailable("no dial hints programmed".into()))
+    }
+
+    async fn admit_contact_owner(
+        &self,
+        code: &ContactCode,
+        owner_key_record: &[u8],
+        binding: &[Arc<[u8]>],
+    ) -> Result<OwnerOutcome, PortError> {
+        let mut g = self.lock();
+        g.anchor
+            .owner_calls
+            .push((code.clone(), Arc::from(owner_key_record), binding.to_vec()));
+        let a = &mut g.anchor.owner_answers;
+        let out = if a.len() > 1 {
+            a.pop_front()
+        } else {
+            a.front().cloned()
+        };
+        out.ok_or_else(|| PortError::Unavailable("no owner answer programmed".into()))
     }
 
     async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
