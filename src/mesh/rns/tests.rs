@@ -16,6 +16,19 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Start `cb` listening on a free port. Another test can take a port between
+/// finding it and binding it, so a bind that fails is tried again on another.
+async fn listener(mut cb: RnsConfig) -> (RnsLink, u16) {
+    for _ in 0..20 {
+        let port = free_port();
+        cb.listen = vec![SocketAddr::from(([127, 0, 0, 1], port))];
+        if let Ok(b) = RnsLink::new(cb.clone()).await {
+            return (b, port);
+        }
+    }
+    panic!("no free port to listen on");
+}
+
 fn config(dir: &Path, listen: Option<u16>, connect: Option<u16>) -> RnsConfig {
     let mut c = RnsConfig::new(
         RnsIdentity::File {
@@ -80,13 +93,10 @@ async fn pair_with_idle(idle: Option<Duration>) -> Pair {
 /// [`pair`] with the two configs (`a`'s, `b`'s) adjusted first.
 async fn pair_with(adjust: impl FnOnce(&mut RnsConfig, &mut RnsConfig)) -> Pair {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let port = free_port();
-    let (mut cb, mut ca) = (
-        config(db.path(), Some(port), None),
-        config(da.path(), None, Some(port)),
-    );
+    let (mut cb, mut ca) = (config(db.path(), None, None), config(da.path(), None, None));
     adjust(&mut ca, &mut cb);
-    let b = RnsLink::new(cb).await.unwrap();
+    let (b, port) = listener(cb).await;
+    ca.bootstrap = vec![SocketAddr::from(([127, 0, 0, 1], port))];
     let a = RnsLink::new(ca).await.unwrap();
     let ea = a.take_events().unwrap();
     let eb = b.take_events().unwrap();
@@ -226,6 +236,33 @@ async fn a_node_keeps_its_destination_across_restarts() {
     assert_eq!(second.own_destination(), dest);
 }
 
+fn is_closed(e: &LinkEvent) -> bool {
+    matches!(e, LinkEvent::Closed { .. })
+}
+
+/// Whether any event waiting now matches `pred`. Drains them: other events (an
+/// announce) are not what a test asserts on.
+fn saw(rx: &mut Receiver<LinkEvent>, pred: impl Fn(&LinkEvent) -> bool) -> bool {
+    let mut hit = false;
+    while let Ok(e) = rx.try_recv() {
+        hit |= pred(&e);
+    }
+    hit
+}
+
+/// Whether no `Up` arrives within `d`. Other events (an announce) are fine.
+async fn no_up_within(rx: &mut Receiver<LinkEvent>, d: Duration) -> bool {
+    let until = Instant::now() + d;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, rx.recv()).await {
+            Err(_) | Ok(None) => return true,
+            Ok(Some(LinkEvent::Up { .. })) => return false,
+            Ok(Some(_)) => {}
+        }
+    }
+}
+
 /// Dial and wait for `Up` at both ends.
 async fn linked(p: &mut Pair) -> (LinkHandle, LinkHandle) {
     let la =
@@ -276,7 +313,7 @@ async fn a_datagram_reaches_take_datagrams_with_its_sequence() {
     let seqs: Vec<u32> = got.iter().map(|d| d.seq).collect();
     assert_eq!(seqs, sent, "the sequence is the sender's");
     assert!(
-        p.eb.try_recv().is_err(),
+        !saw(&mut p.eb, |e| matches!(e, LinkEvent::Data { .. })),
         "a datagram is not a reliable message"
     );
     assert_eq!(p.b.datagram_counters(), DatagramCounters::default());
@@ -317,8 +354,8 @@ async fn a_link_carrying_only_media_is_not_reaped_as_idle() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(rx.try_recv().is_ok(), "datagrams arrived");
-    assert!(p.ea.try_recv().is_err(), "the link was not closed at a");
-    assert!(p.eb.try_recv().is_err(), "the link was not closed at b");
+    assert!(!saw(&mut p.ea, is_closed), "the link was not closed at a");
+    assert!(!saw(&mut p.eb, is_closed), "the link was not closed at b");
     assert!(p.a.datagram_mtu(la).is_some());
     // Then it goes quiet and the reaper takes it, at both ends.
     wait_for(&mut p.ea, "Closed at a", |e| {
@@ -414,10 +451,7 @@ fn the_limits_are_the_designed_ones_clamped_and_resolved_in_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_built_with_a_link_cap_refuses_the_link_past_it() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let port = free_port();
-    let b = RnsLink::new(config(db.path(), Some(port), None))
-        .await
-        .unwrap();
+    let (b, port) = listener(config(db.path(), None, None)).await;
     let mut ca = config(da.path(), None, Some(port));
     ca.layer_max_links = 1;
     let a = RnsLink::new(ca).await.unwrap();
@@ -491,7 +525,7 @@ async fn a_link_is_reaped_only_on_the_second_idle_observation() {
     let a = &p.a.inner;
     a.reap_pass(at(11), idle, VANISH_GRACE).await;
     assert!(in_table(&p.a, la), "the first look only notes the stamp");
-    assert!(p.ea.try_recv().is_err());
+    assert!(!saw(&mut p.ea, is_closed));
     // Traffic between the two looks moves the stamp: still not closed.
     p.a.try_send_datagram(la, b"alive").unwrap();
     a.reap_pass(at(12), idle, VANISH_GRACE).await;
@@ -564,7 +598,7 @@ async fn a_link_the_node_dropped_without_an_event_is_removed_after_two_seconds()
     a.reap_pass(base + Duration::from_secs(1), idle, VANISH_GRACE)
         .await;
     assert!(in_table(&p.a, la), "kept inside the grace");
-    assert!(p.ea.try_recv().is_err());
+    assert!(!saw(&mut p.ea, is_closed));
     a.reap_pass(base + VANISH_GRACE, idle, VANISH_GRACE).await;
     assert!(!in_table(&p.a, la));
     assert_eq!(p.a.counters().vanished, 1);
@@ -616,9 +650,7 @@ async fn a_dial_whose_established_event_is_lost_still_reports_up_as_the_initiato
     .await;
     assert_eq!(up, (la, true, Some(p.b.own_destination())));
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), p.ea.recv())
-            .await
-            .is_err(),
+        no_up_within(&mut p.ea, Duration::from_millis(300)).await,
         "exactly one Up"
     );
 }
@@ -678,9 +710,7 @@ async fn a_late_established_event_after_a_dial_is_not_a_second_up() {
             .await;
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), p.ea.recv())
-            .await
-            .is_err(),
+        no_up_within(&mut p.ea, Duration::from_millis(300)).await,
         "no second Up"
     );
     assert_eq!(lock(&p.a.inner.table).by_handle.len(), 1);
@@ -836,7 +866,7 @@ async fn a_slow_link_that_lands_some_fragments_of_every_send_is_never_closed() {
     }
     assert!(in_table(&p.a, la), "the link lives");
     assert_eq!(p.a.counters().stalled, 0);
-    assert!(p.ea.try_recv().is_err(), "no Closed");
+    assert!(!saw(&mut p.ea, is_closed), "no Closed");
 }
 
 /// H11, test 25, properties `NoStallOnLandingLink` and `nopeeralive`: a
