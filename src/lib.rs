@@ -71,6 +71,8 @@ pub mod first_contact;
 pub mod group_content;
 /// CIRISEdge#554 — the receiver-side budget on unsolicited contact requests.
 pub mod invite_gate;
+/// The clean mesh: hop-local binary frames exchanged on a sealed link.
+pub mod mesh;
 /// CC 5.4.6 — the Anonymous Tier's packet codec (FSD/ONION_ROUTING.md).
 pub mod onion;
 pub mod rate_limit;
