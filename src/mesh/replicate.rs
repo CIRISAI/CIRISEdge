@@ -75,7 +75,9 @@ pub const TOKEN_ADVERTISE_WAITING: &str = "mesh_advertise_waiting";
 pub const TOKEN_ADVERTISE_REWIND: &str = "mesh_advertise_rewind";
 /// Count: a `Row` arrived that this session had not wanted.
 pub const TOKEN_ROW_UNSOLICITED: &str = "mesh_row_unsolicited";
-/// Count: a `Row` with the same id and the same bytes as one being applied.
+/// Count: a `Row` with the same id and the same bytes as one being applied, or
+/// a late second copy of a row this session already took (the peer served two
+/// Wants for it). Not a fault and not unsolicited.
 pub const TOKEN_ROW_DUPLICATE: &str = "mesh_row_duplicate";
 /// Count: a `Row` with the same id and different bytes; both go to the store.
 pub const TOKEN_ROW_HEADER_VARIANT: &str = "mesh_row_header_variant";
@@ -206,6 +208,10 @@ pub const TOKEN_ACCORD_OBJECT_OUTSIDE_WINDOW: &str = "mesh_accord_object_outside
 pub const TOKEN_HAVE_CLASS_UNKNOWN: &str = "mesh_have_class_unknown";
 /// Count: a frame that is not part of replication reached the session.
 pub const TOKEN_FRAME_IGNORED: &str = "mesh_frame_not_replication";
+
+/// Most ids whose row was lately taken that a session remembers, to tell a
+/// late second copy from an unsolicited row.
+const MAX_RECENT_ROWS: usize = 1_024;
 
 /// Most accord objects (and waiting accord rows) a session buffers in the
 /// first-frames window. Their bytes are already inside the accord bound.
@@ -648,6 +654,10 @@ pub struct PeerSession {
     readv_due: u64,
     readv_interval: u64,
     in_pass: bool,
+    /// Ids whose row this session took lately, so a late second copy is a
+    /// duplicate, not an unsolicited row. Bounded.
+    recent_rows: BTreeSet<StatementId>,
+    recent_order: VecDeque<StatementId>,
     /// Repeating passes begun on this session, ever.
     passes_run: u64,
     /// The single-feed pass (a store with no per-class feed): the cursor when
@@ -741,6 +751,8 @@ impl PeerSession {
             readv_due: 0,
             readv_interval: 0,
             in_pass: false,
+            recent_rows: BTreeSet::new(),
+            recent_order: VecDeque::new(),
             passes_run: 0,
             single_floor: None,
             single_floor_next: None,
@@ -1781,6 +1793,19 @@ impl PeerSession {
         }
     }
 
+    /// Remember that this session took the row for `id`, so a late second copy
+    /// is recognised. The memory is bounded; the oldest is forgotten first.
+    fn note_recent_row(&mut self, id: StatementId) {
+        if self.recent_rows.insert(id) {
+            self.recent_order.push_back(id);
+        }
+        while self.recent_order.len() > MAX_RECENT_ROWS {
+            if let Some(old) = self.recent_order.pop_front() {
+                self.recent_rows.remove(&old);
+            }
+        }
+    }
+
     fn on_row(
         &mut self,
         row_id: frame::RowId,
@@ -1790,6 +1815,13 @@ impl PeerSession {
     ) {
         let id = from_wire(&statement_id);
         let Some(w) = self.wanted.get_mut(&id) else {
+            // A second copy of a row already taken (two Wants were served: the
+            // first row was slow and the want timer sent another) is a
+            // duplicate, not unsolicited.
+            if self.recent_rows.contains(&id) {
+                count(a, TOKEN_ROW_DUPLICATE);
+                return;
+            }
             self.on_accord_row(row_id, id, statement, a);
             return;
         };
@@ -1801,6 +1833,7 @@ impl PeerSession {
             count(a, TOKEN_ROW_HEADER_VARIANT);
         }
         w.applying.push(Arc::clone(statement));
+        self.note_recent_row(id);
         a.push(Action::CountBy {
             token: TOKEN_ROW_RECEIVED,
             n: 1,
@@ -5146,5 +5179,76 @@ mod tests {
         assert_eq!(counted(&seen, TOKEN_SERVE_NO), 1);
         assert_eq!(counted(&seen, TOKEN_SERVE_WAITING), 1);
         assert_eq!(counted(&seen, TOKEN_ROW_SERVED), 0);
+    }
+
+    /// On a slow link the peer re-advertises an id (a pass, or the fresh-page
+    /// repeat) before its row lands. A Have for an id with an OUTSTANDING Want
+    /// sends no second Want, and if two rows do arrive (the session's own timer
+    /// re-wanted a slow row) the second is a duplicate, not unsolicited.
+    /// Property: NoAdvertisedRowAbandoned (a re-advertise causes no extra Want).
+    #[test]
+    fn a_re_advertised_id_with_a_want_outstanding_sends_no_second_want_and_a_late_copy_is_a_duplicate(
+    ) {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let id = StatementId([5; 32]);
+        let wid = frame::StatementId([5; 32]);
+        let have = Frame::Have {
+            entries: vec![frame::HaveEntry { id: wid, class: 2 }],
+        };
+        let wants = |acts: &[Action]| {
+            acts.iter()
+                .filter(|a| matches!(a, Action::SendClassed { frame: Frame::Want { ids }, .. } if ids.contains(&wid)))
+                .count()
+        };
+        let mut acts = s.on(Event::Frame {
+            frame: &have,
+            now_ms: 1,
+        });
+        acts.extend(s.on(Event::Held {
+            statement_id: id,
+            has: false,
+        }));
+        assert_eq!(wants(&acts), 1, "the first Have is wanted");
+        // The row is slow. The peer re-advertises the same id twice.
+        for t in [2u64, 3] {
+            let acts = s.on(Event::Frame {
+                frame: &have,
+                now_ms: t,
+            });
+            assert_eq!(wants(&acts), 0, "no second Want for an id in flight");
+            assert!(
+                !acts.iter().any(|a| matches!(a, Action::Has { .. })),
+                "and no new store check: it is already known"
+            );
+        }
+        // The row lands and is taken.
+        let row = Frame::Row {
+            row_id: frame::RowId([6; 32]),
+            statement_id: wid,
+            statement: Arc::from(&b"slow row"[..]),
+        };
+        let acts = s.on(Event::Frame {
+            frame: &row,
+            now_ms: 4,
+        });
+        assert!(acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+        s.on(Event::Applied {
+            statement_id: id,
+            outcome: PutOutcome::Admitted,
+        });
+        // A late second copy (two Wants were served) is a duplicate, not
+        // unsolicited and not applied.
+        let acts = s.on(Event::Frame {
+            frame: &row,
+            now_ms: 5,
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ROW_DUPLICATE
+        }));
+        assert!(!acts.contains(&Action::Count {
+            token: TOKEN_ROW_UNSOLICITED
+        }));
+        assert!(!acts.iter().any(|a| matches!(a, Action::Apply { .. })));
     }
 }
