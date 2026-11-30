@@ -13,12 +13,16 @@ use rand::{Rng, SeedableRng};
 use tokio::sync::mpsc;
 
 mod datagram;
+mod direct;
 
 pub use datagram::{DatagramModel, DatagramStats, BASE_DATAGRAM_MTU};
 use datagram::{DgNode, DgState};
+use direct::{DirectItem, DirectState};
+pub use direct::{DirectScript, SCRIPTED_REJECT};
 
 use super::{
-    Datagram, DatagramError, Destination, LinkError, LinkEvent, LinkHandle, LinkLayer, MAX_MESSAGE,
+    Datagram, DatagramError, Destination, LinkError, LinkEvent, LinkHandle, LinkLayer, PathKind,
+    MAX_MESSAGE,
 };
 
 /// The part size a [`MemLink`] reports.
@@ -30,6 +34,7 @@ type Key = (Dest, u64);
 enum Item {
     Up { initiator: bool, peer: Dest },
     Data(Vec<u8>),
+    Direct(DirectItem),
     Closed,
 }
 
@@ -57,6 +62,7 @@ struct Shared {
     delay: Mutex<(u64, u64)>,
     rng: Mutex<StdRng>,
     dg: Mutex<DgState>,
+    direct: Mutex<DirectState>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -87,6 +93,7 @@ impl MemNet {
                 delay: Mutex::new((0, 0)),
                 rng: Mutex::new(StdRng::seed_from_u64(seed)),
                 dg: Mutex::new(DgState::new(seed)),
+                direct: Mutex::new(DirectState::default()),
             }),
         }
     }
@@ -137,6 +144,57 @@ impl MemNet {
         let mut dg = lock(&self.shared.dg);
         dg.set_model(a, b, to.clone());
         dg.set_model(b, a, to);
+    }
+
+    /// Script what an upgrade of a link between `a` and `b` ends in, and (for
+    /// `Accept`) the part size the link has after the move.
+    pub fn script_direct(
+        &self,
+        a: [u8; 16],
+        b: [u8; 16],
+        script: DirectScript,
+        part_size_after: Option<usize>,
+    ) {
+        lock(&self.shared.direct).script(a, b, script, part_size_after);
+    }
+
+    /// What `path_of` reads for links between `a` and `b` while they are not
+    /// direct: `Forwarded { hops }`.
+    pub fn set_relayed(&self, a: [u8; 16], b: [u8; 16], hops: u8) {
+        lock(&self.shared.direct).set_relayed(a, b, hops);
+    }
+
+    /// The direct path between `a` and `b` goes down, as a punched interface
+    /// dying does: both ends get `DirectDown` and the link stays up.
+    pub fn direct_down(&self, a: [u8; 16], b: [u8; 16]) {
+        let key = {
+            let st = lock(&self.shared.state);
+            st.links
+                .iter()
+                .find(|(k, e)| k.0 == a && e.peer.0 == b)
+                .map(|(k, _)| *k)
+        };
+        if let Some(k) = key {
+            let _ = direct::retire(&self.shared, k);
+        }
+    }
+
+    /// Whether the upgrade guard is on for `link` at `node`.
+    #[must_use]
+    pub fn upgrade_guard(&self, node: [u8; 16], link: LinkHandle) -> bool {
+        lock(&self.shared.direct).guard_on(&(node, link.0))
+    }
+
+    /// The escalation decision last set for `link` at `node`.
+    #[must_use]
+    pub fn escalation(&self, node: [u8; 16], link: LinkHandle) -> Option<bool> {
+        lock(&self.shared.direct).escalation(&(node, link.0))
+    }
+
+    /// Fail the next `n` sends from `node` with `PathChanged`, as a send
+    /// that meets a path move does.
+    pub fn fail_sends_with_path_changed(&self, node: [u8; 16], n: u64) {
+        lock(&self.shared.direct).fail_sends_with_path_changed(node, n);
     }
 
     /// What `node` has seen of datagrams: the sends (and losses) counted at
@@ -222,6 +280,7 @@ fn make_endpoint(shared: &Arc<Shared>, st: &mut State, dest: Dest, peer: Key) ->
                     },
                     false,
                 ),
+                Item::Direct(d) => (d.into_event(handle), false),
                 Item::Closed => (LinkEvent::Closed { link: handle }, true),
             };
             if events.send(ev).await.is_err() || last {
@@ -298,6 +357,9 @@ impl LinkLayer for MemLink {
         if bytes.len() > MAX_MESSAGE {
             return Err(LinkError::MessageTooLarge);
         }
+        if lock(&self.shared.direct).take_path_changed(self.dest) {
+            return Err(LinkError::PathChanged);
+        }
         let st = lock(&self.shared.state);
         let peer = st
             .links
@@ -317,8 +379,43 @@ impl LinkLayer for MemLink {
         close_key(&self.shared, (self.dest, link.0));
     }
 
-    fn part_size(&self, _link: LinkHandle) -> usize {
-        MEM_PART_SIZE
+    fn part_size(&self, link: LinkHandle) -> usize {
+        let peer = lock(&self.shared.state)
+            .links
+            .get(&(self.dest, link.0))
+            .map(|e| e.peer.0);
+        peer.and_then(|p| lock(&self.shared.direct).part_size(self.dest, p))
+            .unwrap_or(MEM_PART_SIZE)
+    }
+
+    async fn propose_direct(&self, link: LinkHandle) -> Result<(), LinkError> {
+        direct::propose(&self.shared, (self.dest, link.0))
+    }
+
+    async fn answer_direct(&self, link: LinkHandle, accept: bool) -> Result<(), LinkError> {
+        direct::answer(&self.shared, (self.dest, link.0), accept)
+    }
+
+    async fn retire_direct(&self, link: LinkHandle) -> Result<(), LinkError> {
+        direct::retire(&self.shared, (self.dest, link.0))
+    }
+
+    fn set_escalation(&self, link: LinkHandle, allowed: bool) {
+        lock(&self.shared.direct).set_escalation((self.dest, link.0), allowed);
+    }
+
+    fn set_upgrade_guard(&self, link: LinkHandle, on: bool) {
+        lock(&self.shared.direct).set_guard((self.dest, link.0), on);
+    }
+
+    fn path_of(&self, link: LinkHandle, peer: [u8; 16]) -> PathKind {
+        let known = lock(&self.shared.state)
+            .links
+            .contains_key(&(self.dest, link.0));
+        if !known {
+            return PathKind::Unknown;
+        }
+        lock(&self.shared.direct).path(self.dest, peer)
     }
 
     async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
@@ -387,6 +484,9 @@ impl LinkLayer for MemLink {
 
 #[cfg(test)]
 mod dgram_tests;
+
+#[cfg(test)]
+mod direct_tests;
 
 #[cfg(test)]
 mod tests {
