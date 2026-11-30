@@ -132,6 +132,9 @@ pub enum CoreError {
     /// More attendees than a call holds.
     #[error("more than {MAX_ATTENDEES} attendees")]
     TooManyAttendees,
+    /// The system random generator failed its health check or errored.
+    #[error("the system random generator is unavailable")]
+    NoRandomness,
 }
 
 impl CoreError {
@@ -142,6 +145,7 @@ impl CoreError {
             CoreError::DuplicateMember => "call_roster_duplicate",
             CoreError::NotAMember => "call_not_a_member",
             CoreError::TooManyAttendees => "call_attendees_full",
+            CoreError::NoRandomness => "call_no_randomness",
         }
     }
 }
@@ -439,10 +443,26 @@ pub struct CallCore {
 }
 
 impl CallCore {
-    /// A core for the call `start` describes. `seed` seeds the node's own
-    /// randomness (join nonces, chunk keys, jitter); production draws it from the
-    /// operating system.
+    /// A core for the call `start` describes. In a test or `mesh-harness` build
+    /// `seed` seeds the node's own randomness (join nonces, chunk signing keys,
+    /// jitter) so a witness can repeat a run. In every other build that
+    /// randomness (the join nonce and the chunk signing keys among it) comes from
+    /// the operating system's generator through the crypto library's
+    /// health-latched RNG, so a host cannot make a stream's signing key guessable
+    /// with a weak seed. `seed` still seeds the room tree's tie-breaking, which
+    /// holds no secret.
+    ///
+    /// # Errors
+    /// The roster errors; [`CoreError::NoRandomness`] when the system RNG fails.
     pub fn new(start: CallStart, seed: u64) -> Result<Self, CoreError> {
+        #[cfg(any(test, feature = "mesh-harness"))]
+        let rng = StdRng::seed_from_u64(seed ^ 0x5eed_ca11);
+        #[cfg(not(any(test, feature = "mesh-harness")))]
+        let rng = {
+            let mut os = [0u8; 32];
+            ciris_crypto::random::fill(&mut os).map_err(|_| CoreError::NoRandomness)?;
+            StdRng::from_seed(os)
+        };
         let mut core = Self {
             room: start.room.clone(),
             call_id: start.call_id,
@@ -475,7 +495,7 @@ impl CallCore {
             subscribed: HashSet::new(),
             bound_streams: BTreeMap::new(),
             ending: Vec::new(),
-            rng: StdRng::seed_from_u64(seed ^ 0x5eed_ca11),
+            rng,
             next_announce_ms: BINDING_REANNOUNCE_MS,
             stranded_since: None,
             stranded_reported: false,

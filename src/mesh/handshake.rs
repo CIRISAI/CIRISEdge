@@ -170,7 +170,11 @@ pub trait StaticDecap: Send + Sync {
 
 /// A static key held in memory, from a 32-byte X-Wing seed.
 ///
-/// For tests and for nodes with no hardware keyring.
+/// For tests and for nodes with no hardware keyring (the software custody class's
+/// key source). The seed MUST come from the operating system's random generator
+/// or from a sealed store: it is the host's responsibility, and nothing here can
+/// check its entropy. A fixed or guessable seed makes this node's static key
+/// public.
 pub struct SoftStatic {
     secret: XWingSecretKey,
     public: [u8; STATIC_PUBLIC_LEN],
