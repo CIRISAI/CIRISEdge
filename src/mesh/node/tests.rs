@@ -1424,7 +1424,7 @@ async fn node_an_own_hello_set_over_the_bound_refuses_start() {
 
 #[tokio::test]
 async fn node_the_blob_plane_is_present_only_when_configured_and_starts_and_stops() {
-    let net = MemNet::new();
+    let net = MemNet::new(81);
     let a = spec(&net, "blob-a", 0xB1);
     let off = start(&a, vec![]).await;
     assert!(off.blobs().is_none());

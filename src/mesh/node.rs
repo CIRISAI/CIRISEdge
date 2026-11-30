@@ -91,7 +91,7 @@ use crate::blob::wire::piece_max as blob_piece_max;
 use crate::blob::{LinkFacts, RoomRef};
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::{
-    ContactCode, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
+    ContactCode, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
 };
 
 /// Count: a frame for replication was dropped because its task is behind.
@@ -1132,17 +1132,17 @@ async fn dial_loop(
 /// [`LinkError::IdentityMismatch`] and nothing is sent.
 async fn dial_keyed(sh: &Shared, destination: [u8; 16]) -> Result<LinkHandle, LinkError> {
     let to = Destination { hash: destination };
-    let keys = match sh.store.node_at(&destination).await {
-        Ok(Some(node)) => sh
-            .store
-            .node_route(&node)
-            .await
-            .ok()
-            .flatten()
-            .map(|r| PeerKeys {
-                reticulum_x25519: r.reticulum_x25519_pubkey,
-                reticulum_ed25519: r.reticulum_ed25519_pubkey,
+    // A route read decides at the wall instant. Anything but exactly one node
+    // with a usable route is a plain dial: no keys are made up.
+    let at_ms = sh.clock.wall_ms();
+    let keys = match sh.store.node_at(&destination, at_ms).await {
+        Ok(NodeAtAnswer::One(node)) => match sh.store.node_route(&node, at_ms).await {
+            Ok(RouteAnswer::Usable { route, .. }) => Some(PeerKeys {
+                reticulum_x25519: route.reticulum_x25519_pubkey,
+                reticulum_ed25519: route.reticulum_ed25519_pubkey,
             }),
+            _ => None,
+        },
         _ => None,
     };
     match keys {
