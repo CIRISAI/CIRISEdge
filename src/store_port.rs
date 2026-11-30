@@ -534,6 +534,10 @@ pub enum NodeAtAnswer {
     Waiting(RouteWait),
 }
 
+/// The fixed token of an own route whose admission set is over the hello
+/// bound ([`RouteAnswer::Unusable`]); the start fails by name, never truncates.
+pub const ROUTE_ADMISSION_TOO_LARGE: &str = "route_admission_set_too_large";
+
 /// A hello's statements, each with its row id.
 pub type HelloSet = Vec<(RowId, Arc<[u8]>)>;
 

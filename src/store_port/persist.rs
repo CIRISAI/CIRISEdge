@@ -30,6 +30,7 @@
 //! storage failure (`Backend`, `PoolExhausted`) or an unsupported op is a
 //! `PortError::Unavailable`, not a refusal.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -38,6 +39,7 @@ use ciris_persist::ask::accord::{accord_set, AccordError, AccordKind, AccordSet}
 use ciris_persist::ask::audience::{
     may_receive as engine_may_receive, AudienceError, MayReceive as EngineMayReceive,
 };
+use ciris_persist::ask::hello::{route_admission_set, AdmissionSet, HelloError};
 use ciris_persist::ask::reads::{
     feed_item, node_routes_changed_since, NodesAt, ReadError, RouteAnswer as EngineRoute,
 };
@@ -71,17 +73,68 @@ pub const AUDIENCE_WAITING: &str = "audience_waiting_on_rows";
 /// The fixed token of a statement the store does not hold.
 pub const AUDIENCE_NOT_HELD: &str = "audience_statement_not_held";
 
-/// The fixed token of a node's own key record not being held.
-pub const KEY_RECORD_NOT_HELD: &str = "route_signer_key_record_not_held";
-/// The fixed token of an owned node's own route: its admission closure (the
-/// owner's key record and the self-roster rows) has no engine read yet.
-pub const OWN_ROUTE_CLOSURE_READ_MISSING: &str = "own_route_closure_read_missing";
-
 /// What the admission set of a route came to.
 enum Closure {
     Route(Box<NodeRoute>),
     Unusable,
+    NoRoute,
+    Contested(usize),
     Wait(RouteWait),
+    TooLarge,
+}
+
+/// The fixed token of a route read that found the own route's admission set
+/// over the hello bound (never truncated).
+pub use super::ROUTE_ADMISSION_TOO_LARGE;
+
+/// The fixed token of an own route whose set depends on rows this node
+/// itself lacks.
+pub const ROUTE_ADMISSION_LACKS: &str = "route_admission_set_lacks";
+
+/// Map the engine's admission set to the port's route. A set whose `lacks`
+/// is non-empty is the wait, never a half closure. A route row with no
+/// transit key is unusable.
+fn closure_of_set(r: &EngineNodeRoute, set: &AdmissionSet) -> Closure {
+    if !set.lacks.is_empty() {
+        return Closure::Wait(RouteWait {
+            token: ROUTE_ADMISSION_LACKS,
+            count: set.lacks.len(),
+        });
+    }
+    let statements: Vec<Statement> = set
+        .statements
+        .iter()
+        .map(|i| Statement {
+            statement_id: StatementId(i.statement_id),
+            row_id: RowId(i.row.0),
+            bytes: Arc::from(&i.bytes[..]),
+        })
+        .collect();
+    match port_route(r, statements) {
+        Some(route) => Closure::Route(Box::new(route)),
+        None => Closure::Unusable,
+    }
+}
+
+/// Map the engine's refusal to build the set. No route, a contest, an
+/// undecided answer and a carried-through wait keep their kind; too large is
+/// its own answer; a failed read is a port error.
+fn closure_of_hello_error(e: &HelloError) -> Result<Closure, PortError> {
+    Ok(match e {
+        HelloError::NoRoute => Closure::NoRoute,
+        HelloError::Contested(rows) => Closure::Contested(rows.len()),
+        HelloError::Undecided(_) => Closure::Wait(RouteWait {
+            token: "undecided",
+            count: 1,
+        }),
+        HelloError::TooLarge { .. } => Closure::TooLarge,
+        HelloError::Route(re) => match route_wait_of(re) {
+            Some(w) => Closure::Wait(w),
+            None => return Err(route_read_error(re)),
+        },
+        HelloError::Directory(d) => return Err(port_error(d)),
+        other => return Err(PortError::Corrupt(format!("route admission set: {other}"))),
+    })
 }
 
 /// The fixed token of a route row that carries no transit key.
@@ -97,6 +150,7 @@ pub struct PersistStore {
     audience_waits: AtomicU64,
     audience_lacks: AtomicU64,
     cited_other: AtomicU64,
+    hello_objects_named: AtomicU64,
     destination_ambiguous: AtomicU64,
 }
 
@@ -118,6 +172,9 @@ pub struct PersistCounters {
     /// Rows an accord bundle cites that are neither a key record nor a route
     /// binding. The port's accord type has no field for them.
     pub store_port_accord_cited_other: u64,
+    /// Signed objects an own route's admission set names (not sendable as
+    /// rows). Expected 0 for a plain node.
+    pub store_port_hello_objects_named: u64,
     /// Destination reads that found more than one node. Never picked.
     pub store_port_destination_ambiguous: u64,
 }
@@ -134,6 +191,7 @@ impl PersistStore {
             audience_waits: AtomicU64::new(0),
             audience_lacks: AtomicU64::new(0),
             cited_other: AtomicU64::new(0),
+            hello_objects_named: AtomicU64::new(0),
             destination_ambiguous: AtomicU64::new(0),
         }
     }
@@ -160,6 +218,7 @@ impl PersistStore {
             store_port_audience_waits: self.audience_waits.load(Ordering::Relaxed),
             store_port_audience_lacks: self.audience_lacks.load(Ordering::Relaxed),
             store_port_accord_cited_other: self.cited_other.load(Ordering::Relaxed),
+            store_port_hello_objects_named: self.hello_objects_named.load(Ordering::Relaxed),
             store_port_destination_ambiguous: self.destination_ambiguous.load(Ordering::Relaxed),
         }
     }
@@ -681,18 +740,39 @@ impl PersistStore {
         }
     }
 
-    /// **The admission set of a route**, one private function: the ordered
-    /// statements a stranger needs to admit it. Today it assembles the SELF
-    /// pair (author = identity = occurrence): the node key's own key record(s)
-    /// from the engine's read of the key-record family, then the route row's
-    /// statements. An OWNED node's own route needs the owner identity's key
-    /// record and the self-roster rows as well; no engine read returns that
-    /// closure at this pin, so it is the named wait
-    /// `own_route_closure_read_missing`, never a set that cannot be admitted.
-    /// When persist's `route_admission_set` lands this becomes a call to it.
-    async fn admission_set_of_route(&self, r: &EngineNodeRoute) -> Result<Closure, PortError> {
+    /// **The admission set of a route**, one private function. For this
+    /// node's OWN route it is persist's `route_admission_set` read: the
+    /// ordered statements a stranger needs to admit it (the key record(s) and
+    /// whatever the route row names, then the route row), nothing assembled
+    /// here. For another node's route the statements stay what the store
+    /// holds for that route (its row), since only the own hello needs the
+    /// closure. A route row is always the node's own, so an owned node needs
+    /// no special case.
+    async fn admission_set_of_route(
+        &self,
+        r: &EngineNodeRoute,
+        at_ms: i64,
+    ) -> Result<Closure, PortError> {
         let dir = self.dir();
-        let mut route_statements = Vec::with_capacity(r.statements.len());
+        if dir.node_key_id().is_some_and(|k| k == r.node_key) {
+            return match route_admission_set(
+                dir.as_ref(),
+                &r.node_key,
+                at_ms,
+                None,
+                &BTreeSet::new(),
+            )
+            .await
+            {
+                Ok(set) => {
+                    self.hello_objects_named
+                        .fetch_add(set.objects_named.len() as u64, Ordering::Relaxed);
+                    Ok(closure_of_set(r, &set))
+                }
+                Err(e) => closure_of_hello_error(&e),
+            };
+        }
+        let mut statements = Vec::with_capacity(r.statements.len());
         for st in &r.statements {
             let Some(bytes) = dir
                 .edition2_statement(&st.statement_id)
@@ -703,50 +783,13 @@ impl PersistStore {
                     "store_port: a route names a statement the store does not hold".into(),
                 ));
             };
-            route_statements.push(Statement {
+            statements.push(Statement {
                 statement_id: StatementId(st.statement_id),
                 row_id: RowId(r.row_id.0),
                 bytes: Arc::from(bytes),
             });
         }
-        let own = dir.node_key_id().is_some_and(|k| k == r.node_key);
-        let mut set = Vec::new();
-        if r.identity == r.node_key {
-            let records = dir
-                .edition2_statements_about(
-                    ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY,
-                    &r.node_key,
-                )
-                .await
-                .map_err(|e| port_error(&e))?;
-            if records.is_empty() {
-                return Ok(Closure::Wait(RouteWait {
-                    token: KEY_RECORD_NOT_HELD,
-                    count: 1,
-                }));
-            }
-            for bytes in records {
-                let (Some(sid), Some(row)) =
-                    (statement_id_of(&bytes), EngineRowId::of_statement(&bytes))
-                else {
-                    return Err(PortError::Corrupt(
-                        "store_port: a held key record is not a row statement".into(),
-                    ));
-                };
-                set.push(Statement {
-                    statement_id: StatementId(sid),
-                    row_id: RowId(row.0),
-                    bytes: Arc::from(bytes),
-                });
-            }
-        } else if own {
-            return Ok(Closure::Wait(RouteWait {
-                token: OWN_ROUTE_CLOSURE_READ_MISSING,
-                count: 0,
-            }));
-        }
-        set.extend(route_statements);
-        Ok(match port_route(r, set) {
+        Ok(match port_route(r, statements) {
             Some(route) => Closure::Route(Box::new(route)),
             None => Closure::Unusable,
         })
@@ -1042,7 +1085,7 @@ impl StorePort for PersistStore {
         match route_of_node(dir.as_ref(), &node.0, at_ms, None).await {
             Ok(a) => match route_class(a) {
                 RouteClass::Usable { route, pinned } => {
-                    match self.admission_set_of_route(&route).await? {
+                    match self.admission_set_of_route(&route, at_ms).await? {
                         Closure::Route(route) => Ok(RouteAnswer::Usable {
                             route: *route,
                             pinned,
@@ -1052,6 +1095,12 @@ impl StorePort for PersistStore {
                             Ok(RouteAnswer::Unusable(ROUTE_NO_TRANSIT_KEY))
                         }
                         Closure::Wait(w) => Ok(RouteAnswer::Waiting(w)),
+                        Closure::NoRoute => Ok(RouteAnswer::NoRoute),
+                        Closure::Contested(n) => {
+                            self.route_contested.fetch_add(1, Ordering::Relaxed);
+                            Ok(RouteAnswer::Contested(n))
+                        }
+                        Closure::TooLarge => Ok(RouteAnswer::Unusable(ROUTE_ADMISSION_TOO_LARGE)),
                     }
                 }
                 RouteClass::NoRoute => Ok(RouteAnswer::NoRoute),
@@ -1472,6 +1521,89 @@ mod store_port_persist_tests {
             (true, 4, 2)
         );
         assert_eq!(other.load(Ordering::Relaxed), 1);
+    }
+
+    /// Breaks if a refusal to build the own set is mapped to the wrong
+    /// answer: a missing route, a contest, a wait and a too-large set each
+    /// keep their kind and none is truncated or called none.
+    #[test]
+    fn store_port_persist_hello_errors_keep_their_kind() {
+        let id = EngineRowId([3; 32]);
+        assert!(matches!(
+            closure_of_hello_error(&HelloError::NoRoute).unwrap(),
+            Closure::NoRoute
+        ));
+        assert!(matches!(
+            closure_of_hello_error(&HelloError::Contested([id, EngineRowId([4; 32])].into()))
+                .unwrap(),
+            Closure::Contested(2)
+        ));
+        assert!(matches!(
+            closure_of_hello_error(&HelloError::Undecided(id)).unwrap(),
+            Closure::Wait(RouteWait {
+                token: "undecided",
+                count: 1
+            })
+        ));
+        assert!(matches!(
+            closure_of_hello_error(&HelloError::TooLarge {
+                statements: 33,
+                limit: 32
+            })
+            .unwrap(),
+            Closure::TooLarge
+        ));
+        let waiting = HelloError::Route(RouteReadError::Waiting { lacks: vec![id] });
+        assert!(matches!(
+            closure_of_hello_error(&waiting).unwrap(),
+            Closure::Wait(RouteWait {
+                token: "waiting_on_rows",
+                count: 1
+            })
+        ));
+        assert!(closure_of_hello_error(&HelloError::Statement(id)).is_err());
+    }
+
+    /// Breaks if a set that lacks a row it depends on is sent as a half
+    /// closure, or a complete set loses its order or bytes.
+    #[test]
+    fn store_port_persist_a_set_with_lacks_is_a_wait_and_a_whole_set_keeps_order() {
+        use ciris_persist::ask::hello::AdmissionItem;
+        let item = |n: u8| AdmissionItem {
+            statement_id: [n; 32],
+            row: EngineRowId([n; 32]),
+            bytes: vec![n; 2],
+        };
+        let mut set = AdmissionSet {
+            statements: vec![item(1), item(2)],
+            lacks: vec![EngineRowId([9; 32])],
+            objects_named: vec![],
+            route: EngineRowId([2; 32]),
+        };
+        let r = engine_route(2, true);
+        assert!(matches!(
+            closure_of_set(&r, &set),
+            Closure::Wait(RouteWait {
+                token: ROUTE_ADMISSION_LACKS,
+                count: 1
+            })
+        ));
+        set.lacks.clear();
+        let Closure::Route(route) = closure_of_set(&r, &set) else {
+            panic!("a whole set is a route")
+        };
+        assert_eq!(
+            route
+                .statements
+                .iter()
+                .map(|s| s.statement_id.0[0])
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(matches!(
+            closure_of_set(&engine_route(2, false), &set),
+            Closure::Unusable
+        ));
     }
 
     /// Breaks if a wait on rows is read as "not a member", or a member loses

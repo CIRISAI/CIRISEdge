@@ -1386,6 +1386,7 @@ async fn store_port_live_a_bundle_without_an_anchor_is_refused_not_anchored() {
 /// the bundle is admitted whole and B's own accord set then serves it. A
 /// tampered statement is refused and nothing is kept.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one sequence of observations on one bundle
 async fn store_port_live_a_bundle_under_the_hosts_anchor_is_admitted_and_served() {
     use ciris_persist::federation::edition2::genesis::Anchor;
     let a = open(0xe2).await;
@@ -1529,7 +1530,10 @@ async fn store_port_live_a_bundle_under_the_hosts_anchor_is_admitted_and_served(
             ..f.store
         };
         let out = f
-            .apply_object_impl(&PeerRef::new("urn:test:a"), &[one_voice.clone()])
+            .apply_object_impl(
+                &PeerRef::new("urn:test:a"),
+                std::slice::from_ref(&one_voice),
+            )
             .await
             .unwrap();
         println!("store_port_live RAW4 {what} voice ALONE -> {out:?}");
@@ -1591,38 +1595,32 @@ async fn store_port_live_a_bundle_under_the_hosts_anchor_is_admitted_and_served(
     assert_eq!(again, PutOutcome::AlreadyHeld);
 }
 
-/// An OWNED node's own route (its identity is not its node key) has no engine
-/// read for its admission closure at this pin: the answer is the named wait,
-/// never a hello that cannot be admitted. Another node's owned route is read
-/// as its route row alone.
+/// A PEER's route read keeps the statements the store holds for that route
+/// (its row); only this node's own hello set comes from
+/// `route_admission_set`. A route row is always the node's own, so an owned
+/// node needs no special case.
 #[tokio::test]
-async fn store_port_live_an_owned_own_route_waits_on_the_closure_read() {
-    use ciris_persist::ask::reads::RouteAnswer as EngineRoute;
-    use ciris_persist::ask::route_read::route_of_node;
-    let n = node_with_own_route(0xb4).await;
-    let dir = n.live.store.engine.federation_directory();
-    let at = i64::try_from(n.asserted_ms).unwrap() + 1_000;
-    let EngineRoute::InForce(_, route) =
-        route_of_node(dir.as_ref(), &n.key, at, None).await.unwrap()
-    else {
-        panic!("in force");
+async fn store_port_live_a_peers_route_read_is_its_row_and_the_own_read_is_the_set() {
+    let a = node_with_own_route(0xb4).await;
+    let (b, _) = open_composite(0xb5).await;
+    // B learns A's rows through the door.
+    b.store.put(Arc::from(&a.record[..]), None).await.unwrap();
+    b.store.put(Arc::from(&a.route[..]), None).await.unwrap();
+    let at = i64::try_from(a.asserted_ms).unwrap() + 1_000;
+    let own = a
+        .live
+        .store
+        .node_route(&PeerRef::new(&a.key), at)
+        .await
+        .unwrap();
+    let RouteAnswer::Usable { route: own, .. } = own else {
+        panic!("{own:?}")
     };
-    let mut owned = *route;
-    owned.identity = "urn:test:an-owner-identity".into();
-    let closure = n.live.store.admission_set_of_route(&owned).await.unwrap();
-    assert!(matches!(
-        closure,
-        Closure::Wait(RouteWait {
-            token: "own_route_closure_read_missing",
-            count: 0
-        })
-    ));
-    // The same row read as ANOTHER node's route (not this node's own key).
-    let mut theirs = owned.clone();
-    theirs.node_key = "urn:test:another-node".into();
-    let closure = n.live.store.admission_set_of_route(&theirs).await.unwrap();
-    let Closure::Route(r) = closure else {
-        panic!("another node's owned route is its row alone")
+    assert_eq!(own.statements.len(), 2, "the own set: record then route");
+    let peer = b.store.node_route(&PeerRef::new(&a.key), at).await.unwrap();
+    let RouteAnswer::Usable { route: peer, .. } = peer else {
+        panic!("{peer:?}")
     };
-    assert_eq!(r.statements.len(), 1);
+    assert_eq!(peer.statements.len(), 1, "a peer's route is its row alone");
+    assert_eq!(a.live.store.counters().store_port_hello_objects_named, 0);
 }

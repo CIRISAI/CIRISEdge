@@ -400,6 +400,10 @@ impl Mesh {
         let own_destination = layer.own_destination();
         let route = match store.node_route(&me, clock.wall_ms()).await? {
             RouteAnswer::Usable { route, .. } => Some(route),
+            // The own set is over the hello bound: the start fails by name.
+            RouteAnswer::Unusable(t) if t == crate::store_port::ROUTE_ADMISSION_TOO_LARGE => {
+                return Err(MeshError::OwnHelloSetOverBound);
+            }
             // A route that cannot be dialled is no route to publish.
             RouteAnswer::NoRoute | RouteAnswer::Unusable(_) => None,
             // A wait or a contest is not "no route": each fails the start
