@@ -309,10 +309,20 @@ fn peer_link_open_frame_has_golden_bytes_and_strict_decoding() {
 /// one minted independently for nonce 0x00.., dialler 0x10.., dialled 0x20..
 #[test]
 fn peer_link_id_is_the_labelled_cde_hash_with_its_known_answer() {
-    let seq = |from: u8| -> [u8; 16] { std::array::from_fn(|i| from + i as u8) };
+    let seq = |from: u8| -> [u8; 16] {
+        let mut a = [0u8; 16];
+        for (i, b) in a.iter_mut().enumerate() {
+            *b = from + u8::try_from(i).unwrap();
+        }
+        a
+    };
     let (n, d, e) = (seq(0x00), seq(0x10), seq(0x20));
     let id = link_id(&n, &d, &e);
-    let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = id.0.iter().fold(String::new(), |mut acc, b| {
+        use std::fmt::Write as _;
+        let _ = write!(acc, "{b:02x}");
+        acc
+    });
     assert_eq!(hex, "d0032d64aff484a46b44c5a223fd2b96");
     assert_ne!(link_id(&n, &e, &d), id);
     assert_ne!(link_id(&d, &n, &e), id);
@@ -1179,4 +1189,123 @@ async fn peer_driver_a_stuck_link_does_not_delay_another_and_a_full_queue_closes
     }
     assert_eq!(db.stats.get("mesh_peer_link_backlogged"), 1);
     let _ = a_me;
+}
+
+fn stored_order(s: &MemStore) -> Vec<[u8; 32]> {
+    futures::executor::block_on(s.since(None, 1000))
+        .unwrap()
+        .items
+        .iter()
+        .map(|i| i.statement_id.0)
+        .collect()
+}
+
+fn ids_of(s: &MemStore, rows: &[&[u8]]) -> Vec<[u8; 32]> {
+    rows.iter().map(|r| s.ids_for(r).unwrap().0 .0).collect()
+}
+
+/// Would catch an accord set that is not in the first frame a stranger sees,
+/// that comes after a handshake part, or that reaches the door out of order.
+#[tokio::test]
+async fn peer_a_stranger_gets_the_accord_rows_in_the_first_frame_in_order() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    b.store.set_accord(&[b"accord:halt", b"accord:notify"]);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    // Before anything else is said, B's first message is the plain Hello.
+    assert!(p.raw_b[0].starts_with(b"CMHL"));
+    let expect = Frame::Hello {
+        statements: ["key:b", "route:b", "accord:halt", "accord:notify"]
+            .iter()
+            .map(|s| HelloStatement {
+                row_id: FrameRowId(sha(s.as_bytes())),
+                statement: Arc::from(s.as_bytes()),
+            })
+            .collect(),
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(p.raw_b[0], expect);
+    p.settle().await;
+    let want = ids_of(
+        &a.store,
+        &[b"key:b", b"route:b", b"accord:halt", b"accord:notify"],
+    );
+    assert_eq!(stored_order(&a.store), want);
+}
+
+/// Would catch a keyed but unattributed dialler whose accord rows never reach
+/// the dialled node's door.
+#[tokio::test]
+async fn peer_a_keyed_unattributed_dialler_sends_its_accord_rows_sealed() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    a.store.set_accord(&[b"accord:from-a"]);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    // B never learns A's route: the link stays unattributed at B.
+    assert_eq!(p.b.state(), &LinkState::KeyedUnattributed);
+    let want = ids_of(&b.store, &[b"key:a", b"route:a", b"accord:from-a"]);
+    assert_eq!(stored_order(&b.store), want);
+}
+
+/// Would catch an oversize accord set that is dropped whole, sent past the
+/// frame's limits, or cut without a count.
+#[tokio::test]
+async fn peer_an_oversize_accord_set_is_cut_in_order_and_counted() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    let rows: Vec<Vec<u8>> = (0..40)
+        .map(|i| format!("accord:{i:02}").into_bytes())
+        .collect();
+    let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+    b.store.set_accord(&refs);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    // Two hello rows and thirty accord rows fill the frame's 32.
+    assert_eq!(p.counted(Side::B, "mesh_peer_accord_truncated"), 1);
+    p.settle().await;
+    let mut want = vec![b"key:b".as_slice(), b"route:b"];
+    want.extend(refs.iter().take(30));
+    assert_eq!(stored_order(&a.store), ids_of(&a.store, &want));
+}
+
+/// Would catch a store's overflow past 64 statements being sent on.
+#[tokio::test]
+async fn peer_the_accord_read_is_bounded_and_the_overflow_counted() {
+    let s = MemStore::new(IdRule::Sha256);
+    let rows: Vec<Vec<u8>> = (0..70).map(|i| format!("r{i}").into_bytes()).collect();
+    let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+    s.set_accord(&refs);
+    let (ans, _) = answer_query(&s, StoreQuery::Accord).await;
+    let StoreAnswer::Accord { rows, overflow } = ans else {
+        panic!("accord answer");
+    };
+    assert_eq!(rows.len(), MAX_ACCORD_STATEMENTS);
+    assert!(overflow);
+}
+
+/// Would catch a changed Hello when there is nothing in the accord set: the
+/// bytes are the node's hello set, exactly as before.
+#[tokio::test]
+async fn peer_an_empty_accord_set_leaves_the_hello_bytes_unchanged() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    let expect = Frame::Hello {
+        statements: b
+            .ident
+            .hello
+            .iter()
+            .map(|(r, s)| HelloStatement {
+                row_id: FrameRowId(r.0),
+                statement: s.clone(),
+            })
+            .collect(),
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(p.raw_b, vec![expect]);
 }

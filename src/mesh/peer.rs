@@ -130,6 +130,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::frame::{
     is_mesh_frame, EncodeError, Frame, HelloStatement, RowId as FrameRowId, HELLO_MAGIC,
+    MAX_HELLO_LEN, MAX_HELLO_STATEMENTS,
 };
 use super::handshake::{
     Attribution, InitiatorHandshake, InitiatorStep, LinkId, Mode, PromotionStep,
@@ -147,6 +148,10 @@ pub const LINK_OPEN_VERSION: u8 = 0x01;
 pub const LINK_OPEN_LEN: usize = 4 + 1 + 16 + 16;
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
+/// Most accord statements the node will take from the store for one link.
+pub const MAX_ACCORD_STATEMENTS: usize = 64;
+/// Most accord statement bytes the node will take from the store for one link.
+pub const MAX_ACCORD_BYTES: usize = 256 * 1024;
 /// The default promotion deadline, in milliseconds.
 pub const DEFAULT_PROMOTION_TIMEOUT_MS: u64 = 15_000;
 /// The peer a statement is applied `from` before the link is attributed.
@@ -200,16 +205,17 @@ impl PeerError {
 /// The link id both ends derive: the first 16 bytes of
 /// `SHA-256(CDE(["CEG-link-id/1", nonce, dialler, dialled]))`, an array of
 /// one text and three 16-byte strings, encoded with `ciris_verify_core::cde`.
+/// `from` is the dialler's destination and `to` the dialled one.
 ///
 /// The link layer's own handle differs at each end, so it cannot be used.
 #[must_use]
-pub fn link_id(nonce: &[u8; 16], dialler: &[u8; 16], dialled: &[u8; 16]) -> LinkId {
+pub fn link_id(nonce: &[u8; 16], from: &[u8; 16], to: &[u8; 16]) -> LinkId {
     use ciris_verify_core::cde::{encode, Value};
     let v = Value::Array(vec![
         Value::Text(LINK_ID_LABEL.to_owned()),
         Value::Bytes(nonce.to_vec()),
-        Value::Bytes(dialler.to_vec()),
-        Value::Bytes(dialled.to_vec()),
+        Value::Bytes(from.to_vec()),
+        Value::Bytes(to.to_vec()),
     ]);
     let d = Sha256::digest(encode(&v));
     let mut id = [0u8; 16];
@@ -357,6 +363,9 @@ pub enum StoreQuery {
         /// The node.
         node: PeerRef,
     },
+    /// The accord set the node hands a stranger first. Answered by
+    /// [`StoreAnswer::Accord`].
+    Accord,
     /// Apply these statements in order. Answered by [`StoreAnswer::Applied`].
     Apply {
         /// Who the statements came from.
@@ -369,6 +378,14 @@ pub enum StoreQuery {
 /// The store's answer to a [`StoreQuery`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreAnswer {
+    /// The accord set, bounded to [`MAX_ACCORD_STATEMENTS`] and
+    /// [`MAX_ACCORD_BYTES`].
+    Accord {
+        /// `(row id, statement)` in the order the store gave them.
+        rows: Vec<(RowId, Arc<[u8]>)>,
+        /// True when the store gave more than the bound and the rest was cut.
+        overflow: bool,
+    },
     /// A route, or none held.
     Resolved(Option<ResolvedRoute>),
     /// One counter token per statement applied, in order.
@@ -446,6 +463,8 @@ enum Pending {
     Lookup(Box<Answered>),
     SealedHelloApplied,
     SealedHelloRoute,
+    AccordPlain,
+    AccordSealed,
 }
 
 struct Answered {
@@ -641,19 +660,39 @@ impl LinkSession {
         SessionAction::Count { token }
     }
 
-    fn hello_bytes(&self) -> Result<Vec<u8>, EncodeError> {
-        Frame::Hello {
-            statements: self
-                .node
-                .hello
-                .iter()
-                .map(|(row, bytes)| HelloStatement {
-                    row_id: FrameRowId(row.0),
-                    statement: bytes.clone(),
-                })
-                .collect(),
+    /// The node's hello set, then as much of the accord set as the frame's
+    /// limits allow, in order. The flag says some accord rows did not fit.
+    fn hello_with(&self, accord: &[(RowId, Arc<[u8]>)]) -> (Result<Vec<u8>, EncodeError>, bool) {
+        let mut statements: Vec<HelloStatement> = self
+            .node
+            .hello
+            .iter()
+            .map(|(row, bytes)| HelloStatement {
+                row_id: FrameRowId(row.0),
+                statement: bytes.clone(),
+            })
+            .collect();
+        let mut total: usize = statements.iter().map(|s| s.statement.len()).sum();
+        let mut truncated = false;
+        for (row, bytes) in accord {
+            if statements.len() >= MAX_HELLO_STATEMENTS
+                || total.saturating_add(bytes.len()) > MAX_HELLO_LEN
+            {
+                truncated = true;
+                break;
+            }
+            total += bytes.len();
+            statements.push(HelloStatement {
+                row_id: FrameRowId(row.0),
+                statement: bytes.clone(),
+            });
         }
-        .encode()
+        (Frame::Hello { statements }.encode(), truncated)
+    }
+
+    fn ask_accord(&mut self, then: Pending) -> SessionAction {
+        self.pending = Some(then);
+        SessionAction::AskStore(StoreQuery::Accord)
     }
 
     fn on_up(
@@ -674,12 +713,10 @@ impl LinkSession {
         let mut out = Vec::new();
         if !initiator {
             self.state = LinkState::Handshaking;
-            if !self.node.plain_hello {
-                return out;
-            }
-            match self.hello_bytes() {
-                Ok(b) => out.push(SessionAction::SendRaw(b)),
-                Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+            if self.node.plain_hello {
+                // The first frame the dialler sees: the hello set, then the
+                // accord set, once the store has said what it is.
+                out.push(self.ask_accord(Pending::AccordPlain));
             }
             return out;
         }
@@ -853,13 +890,8 @@ impl LinkSession {
             Ok(b) => out.push(SessionAction::SendRaw(b)),
             Err(e) => return self.fail(e.token()),
         }
-        match self.hello_bytes() {
-            Ok(h) => match self.seal_bytes(&h) {
-                Ok(b) => out.push(SessionAction::SendRaw(b)),
-                Err(e) => return self.fail(e.token()),
-            },
-            Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
-        }
+        // Then its own hello set and accord set, sealed, keyed or not.
+        out.push(self.ask_accord(Pending::AccordSealed));
         out
     }
 
@@ -976,11 +1008,26 @@ impl LinkSession {
         self.confirmed = true;
         match rhs.confirm(plaintext) {
             Err(e) => self.fail(e.token()),
-            Ok(Attribution::Initiator(kid)) => self.attribute(&kid),
+            Ok(Attribution::Initiator(kid)) => {
+                let mut out = self.attribute(&kid);
+                self.unannounced_hello(&mut out);
+                out
+            }
             Ok(Attribution::PossessionOnly) => {
                 self.state = LinkState::KeyedUnattributed;
-                vec![SessionAction::Ready { peer: None }]
+                let mut out = vec![SessionAction::Ready { peer: None }];
+                self.unannounced_hello(&mut out);
+                out
             }
+        }
+    }
+
+    /// An unannounced node sends its hello and accord sets sealed, once, as
+    /// soon as the link is keyed.
+    fn unannounced_hello(&mut self, out: &mut Vec<SessionAction>) {
+        if !self.node.plain_hello && !self.hello_sent_sealed {
+            self.hello_sent_sealed = true;
+            out.push(self.ask_accord(Pending::AccordSealed));
         }
     }
 
@@ -988,19 +1035,7 @@ impl LinkSession {
         let peer = PeerRef::new(kid);
         self.peer = Some(peer.clone());
         self.state = LinkState::Attributed { peer: peer.clone() };
-        let mut out = vec![SessionAction::Ready { peer: Some(peer) }];
-        if !self.node.plain_hello && !self.hello_sent_sealed {
-            self.hello_sent_sealed = true;
-            match self
-                .hello_bytes()
-                .map_err(|_| ())
-                .and_then(|h| self.seal_bytes(&h).map_err(|_| ()))
-            {
-                Ok(b) => out.push(SessionAction::SendRaw(b)),
-                Err(()) => out.push(Self::count("mesh_peer_hello_unencodable")),
-            }
-        }
-        out
+        vec![SessionAction::Ready { peer: Some(peer) }]
     }
 
     fn promote(&mut self, route: &ResolvedRoute) -> Vec<SessionAction> {
@@ -1086,9 +1121,6 @@ impl LinkSession {
         };
         match frame {
             Frame::Hello { statements } => {
-                if self.initiator && self.peer.is_none() {
-                    return self.fail("mesh_peer_unexpected_hello");
-                }
                 if self.sealed_hello_seen {
                     return self.fail("mesh_peer_second_hello");
                 }
@@ -1155,6 +1187,39 @@ impl LinkSession {
                     Some(r) => self.accept_pass(Some(&r.transit)),
                     None => self.finish_answer(*answered),
                 }
+            }
+            (Pending::AccordPlain, StoreAnswer::Accord { rows, overflow }) => {
+                let (hello, truncated) = self.hello_with(&rows);
+                let mut out = Vec::new();
+                if overflow {
+                    out.push(Self::count("mesh_peer_accord_overflow"));
+                }
+                if truncated {
+                    out.push(Self::count("mesh_peer_accord_truncated"));
+                }
+                match hello {
+                    Ok(b) => out.push(SessionAction::SendRaw(b)),
+                    Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+                }
+                out
+            }
+            (Pending::AccordSealed, StoreAnswer::Accord { rows, overflow }) => {
+                let (hello, truncated) = self.hello_with(&rows);
+                let mut out = Vec::new();
+                if overflow {
+                    out.push(Self::count("mesh_peer_accord_overflow"));
+                }
+                if truncated {
+                    out.push(Self::count("mesh_peer_accord_truncated"));
+                }
+                match hello {
+                    Ok(h) => match self.seal_bytes(&h) {
+                        Ok(b) => out.push(SessionAction::SendRaw(b)),
+                        Err(e) => return self.fail(e.token()),
+                    },
+                    Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+                }
+                out
             }
             (Pending::SealedHelloApplied, StoreAnswer::Applied { tokens }) => {
                 let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::count).collect();
@@ -1319,6 +1384,30 @@ pub async fn answer_query(
                 StoreAnswer::Resolved(None)
             }
         },
+        StoreQuery::Accord => {
+            if let Ok(all) = store.accord_set().await {
+                let mut rows = Vec::new();
+                let mut bytes = 0usize;
+                let mut overflow = false;
+                for st in all {
+                    if rows.len() >= MAX_ACCORD_STATEMENTS
+                        || bytes.saturating_add(st.bytes.len()) > MAX_ACCORD_BYTES
+                    {
+                        overflow = true;
+                        break;
+                    }
+                    bytes += st.bytes.len();
+                    rows.push((st.row_id, st.bytes));
+                }
+                StoreAnswer::Accord { rows, overflow }
+            } else {
+                extra.push("mesh_peer_accord_unavailable");
+                StoreAnswer::Accord {
+                    rows: Vec::new(),
+                    overflow: false,
+                }
+            }
+        }
         StoreQuery::Route { node } => {
             StoreAnswer::Resolved(route_of(store, &node, &mut extra).await)
         }
