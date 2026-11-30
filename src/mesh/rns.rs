@@ -1,0 +1,886 @@
+//! The real link layer, over leviculum (Reticulum).
+//!
+//! [`RnsLink`] implements [`LinkLayer`]: it builds a leviculum node from a
+//! config, registers this node's destination, announces, dials a destination
+//! hash, accepts inbound links, sends one whole message at a time on a link's
+//! Channel (fragmenting above one Channel message), reassembles inbound
+//! messages, reaps idle links, and turns leviculum's events into
+//! [`LinkEvent`]s.
+//!
+//! It keys nothing, seals nothing and attributes nothing. Every link it
+//! reports is a raw one: the handshake ([`super::handshake`]) and the seal
+//! ([`super::seal`]) ride on top.
+//!
+//! # Lifted from the old driver
+//!
+//! The thin layer of the deleted `transport/reticulum.rs`, rewritten small:
+//! transport identity load/adopt/generate (file or keystore: the same entry,
+//! so a node keeps its Reticulum identity), the builder and its TCP
+//! interfaces, the named destination, the dial through
+//! `connect_awaited` and the wire-id rekey, the Channel MDU rule, fragmenting
+//! through [`crate::transport::frame_fragment`], and the event loop's link and
+//! announce arms.
+//!
+//! # Left out
+//!
+//! Key exchange, seals, attribution, envelopes, A/V, route fetch, shaping, pools, direct links and NAT, storage, announce policy.
+//!
+//! # Datagrams
+//!
+//! Unordered, unreliable datagrams ride leviculum's `try_send_unordered` on a
+//! stream apart from the events, so media never waits behind reliable
+//! messages. A datagram is never fragmented and never enters the reassembler.
+//! It refreshes the link's idle stamp in both directions, so a link carrying
+//! only media is not reaped. A full stream drops and counts
+//! ([`DatagramCounters`]). Sealing is the peer layer's job.
+//!
+//! # Wire note
+//!
+//! A message that fits one Channel message goes whole, unwrapped. A larger one
+//! is cut into `CFRG` fragments. A message that itself begins with the `CFRG`
+//! or `CNAK` magic would be read as a fragment, so [`RnsLink::send`] refuses
+//! one. Handshake parts (`CTKX`) and sealed frames (`0x02`) never do.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use leviculum_core::link::LinkId;
+use leviculum_core::{
+    Destination as RnsDestination, DestinationHash, DestinationType, Direction, Identity,
+};
+use leviculum_std::driver::{LinkHandle as NodeLink, ReticulumNode, ReticulumNodeBuilder};
+use leviculum_std::NodeEvent;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::link::{
+    Datagram, DatagramError, Destination, LinkError, LinkEvent, LinkHandle, LinkLayer, PathKind,
+    MAX_MESSAGE,
+};
+use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
+
+/// How long one fragment may wait for the Channel before the send stalls.
+const FRAGMENT_SEND_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Capacity of the event stream.
+const EVENT_CAPACITY: usize = 1024;
+
+/// Capacity of the node-wide datagram stream. A datagram that finds it full
+/// is dropped and counted: media never waits for a consumer.
+pub const RNS_DATAGRAM_QUEUE: usize = 1024;
+
+/// Where the node's Reticulum identity lives.
+#[derive(Clone)]
+pub enum RnsIdentity {
+    /// A 64-byte file (`x25519 | ed25519` private keys), mode 0600, made on
+    /// first use.
+    File {
+        /// The identity file.
+        path: PathBuf,
+    },
+    /// A keystore entry. A file at `path` is adopted into the keystore once
+    /// and archived, so the destination hash is kept.
+    Keystore {
+        /// The legacy identity file, adopted if the keystore has no entry.
+        path: PathBuf,
+        /// The keystore entry.
+        key_id: String,
+        /// The keystore.
+        keystore: Arc<dyn ciris_keyring::TransportIdentityKeystore>,
+    },
+}
+
+impl std::fmt::Debug for RnsIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::File { .. } => "RnsIdentity::File",
+            Self::Keystore { .. } => "RnsIdentity::Keystore",
+        })
+    }
+}
+
+/// What a Reticulum link layer is built from.
+#[derive(Debug, Clone)]
+pub struct RnsConfig {
+    /// The transport identity.
+    pub identity: RnsIdentity,
+    /// The destination's application name.
+    pub app_name: String,
+    /// The destination's aspects.
+    pub aspects: Vec<String>,
+    /// TCP server interfaces to listen on.
+    pub listen: Vec<SocketAddr>,
+    /// TCP client interfaces to connect out on.
+    pub bootstrap: Vec<SocketAddr>,
+    /// A link with no traffic for this long is closed.
+    pub idle_timeout: Duration,
+    /// How long a dial waits for the link.
+    pub dial_timeout: Duration,
+    /// Whether this node forwards for others.
+    pub enable_transport: bool,
+    /// Link keepalive, seconds, clamped to [5, 360]. Default 30: leviculum's
+    /// own RTT-derived value is 5 s on fast TCP, which reaps a bring-up link
+    /// before its first exchange is done (CIRISEdge#363).
+    pub link_keepalive_secs: u64,
+    /// Leviculum's control-plane event capacity. `None` reads the
+    /// [`CONTROL_CHANNEL_CAPACITY_ENV`] variable, else leviculum's 256.
+    /// Clamped to [16, 65,536].
+    pub control_channel_capacity: Option<usize>,
+    /// Leviculum's data-plane event capacity. Default 1,024, clamped like the
+    /// control capacity.
+    pub data_channel_capacity: usize,
+    /// Leviculum's link-table cap, a backstop that the dialler's own caps
+    /// reach first. Default 1,664 (64 + 1,024 + 512 + 64).
+    pub layer_max_links: usize,
+}
+
+/// The env var that sets the control-plane capacity when the config does not.
+pub const CONTROL_CHANNEL_CAPACITY_ENV: &str = "CIRIS_EDGE_RETICULUM_CONTROL_CHANNEL_CAPACITY";
+
+/// Smallest and largest event capacity accepted.
+const CHANNEL_CAPACITY_MIN: usize = 16;
+const CHANNEL_CAPACITY_MAX: usize = 65_536;
+
+/// Keepalive bounds, seconds.
+const KEEPALIVE_MIN_SECS: u64 = 5;
+const KEEPALIVE_MAX_SECS: u64 = 360;
+
+/// What the layer's own limits are set to: never leviculum's defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerLimits {
+    /// Link keepalive, seconds, after clamping.
+    pub keepalive_secs: u64,
+    /// Control-plane capacity, `None` for leviculum's default.
+    pub control_capacity: Option<usize>,
+    /// Data-plane capacity.
+    pub data_capacity: usize,
+    /// Link-table cap.
+    pub max_links: usize,
+}
+
+impl LayerLimits {
+    /// Resolve the limits from a config. `env_control` is the control
+    /// capacity variable's value, passed in so this stays pure. A config value
+    /// wins over the variable; one that does not parse is ignored.
+    #[must_use]
+    pub fn resolve(cfg: &RnsConfig, env_control: Option<&str>) -> Self {
+        let clamp = |c: usize| c.clamp(CHANNEL_CAPACITY_MIN, CHANNEL_CAPACITY_MAX);
+        let control_capacity = cfg.control_channel_capacity.map(clamp).or_else(|| {
+            env_control
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .map(clamp)
+        });
+        Self {
+            keepalive_secs: cfg
+                .link_keepalive_secs
+                .clamp(KEEPALIVE_MIN_SECS, KEEPALIVE_MAX_SECS),
+            control_capacity,
+            data_capacity: clamp(cfg.data_channel_capacity),
+            max_links: cfg.layer_max_links.max(1),
+        }
+    }
+}
+
+/// Default of [`RnsConfig::layer_max_links`]: the dialler's `max_links` (64),
+/// raw links (1,024), unattributed links (512) and a margin of 64.
+pub const DEFAULT_LAYER_MAX_LINKS: usize = 64 + 1_024 + 512 + 64;
+
+impl RnsConfig {
+    /// A config with the defaults: no interfaces, a 5-minute idle timeout, a
+    /// 10-second dial timeout, no forwarding.
+    #[must_use]
+    pub fn new(identity: RnsIdentity, app_name: &str, aspects: &[&str]) -> Self {
+        Self {
+            identity,
+            app_name: app_name.to_owned(),
+            aspects: aspects.iter().map(|a| (*a).to_owned()).collect(),
+            listen: Vec::new(),
+            bootstrap: Vec::new(),
+            idle_timeout: Duration::from_mins(5),
+            dial_timeout: Duration::from_secs(10),
+            enable_transport: false,
+            link_keepalive_secs: 30,
+            control_channel_capacity: None,
+            data_channel_capacity: 1_024,
+            layer_max_links: DEFAULT_LAYER_MAX_LINKS,
+        }
+    }
+}
+
+fn layer(what: &str, e: impl std::fmt::Display) -> LinkError {
+    LinkError::Layer(format!("{what}: {e}"))
+}
+
+// ---- identity ---------------------------------------------------------------
+
+impl RnsIdentity {
+    /// Load, adopt or generate the identity.
+    ///
+    /// # Errors
+    /// [`LinkError::Layer`].
+    pub fn load(&self) -> Result<Identity, LinkError> {
+        match self {
+            Self::File { path } => load_or_generate_file(path),
+            Self::Keystore {
+                path,
+                key_id,
+                keystore,
+            } => load_with_keystore(path, key_id, keystore.as_ref()),
+        }
+    }
+}
+
+fn parse_identity(bytes: &[u8]) -> Result<Identity, LinkError> {
+    Identity::from_private_key_bytes(bytes).map_err(|e| layer("parse identity", e))
+}
+
+fn load_or_generate_file(path: &Path) -> Result<Identity, LinkError> {
+    if path.exists() {
+        let bytes = std::fs::read(path).map_err(|e| layer("read identity", e))?;
+        return parse_identity(&bytes);
+    }
+    let identity = leviculum_std::generate_identity();
+    let bytes = identity
+        .private_key_bytes()
+        .map_err(|e| layer("serialize identity", e))?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| layer("create identity dir", e))?;
+    }
+    write_private(path, &bytes)?;
+    Ok(identity)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), LinkError> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| layer("create identity", e))?;
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| layer("write identity", e))
+}
+
+fn load_with_keystore(
+    path: &Path,
+    key_id: &str,
+    keystore: &dyn ciris_keyring::TransportIdentityKeystore,
+) -> Result<Identity, LinkError> {
+    let from_store = keystore
+        .load(key_id)
+        .map_err(|e| layer("keystore load", e))?;
+    let bytes: [u8; 64] = if let Some(b) = from_store {
+        b
+    } else if path.exists() {
+        let file = std::fs::read(path).map_err(|e| layer("adopt: read identity", e))?;
+        let arr: [u8; 64] = file
+            .as_slice()
+            .try_into()
+            .map_err(|_| LinkError::Layer("adopt: identity file is not 64 bytes".to_owned()))?;
+        keystore
+            .store(key_id, &arr)
+            .map_err(|e| layer("adopt: keystore store", e))?;
+        // The keystore copy is durable; archive the file as a recovery copy.
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let archived = path.with_extension(format!("migrated-{secs}"));
+        if let Err(e) = std::fs::rename(path, &archived) {
+            tracing::warn!(error = %e, "adopted the transport identity but could not archive its file");
+        }
+        arr
+    } else {
+        keystore
+            .generate_and_store(key_id)
+            .map_err(|e| layer("keystore generate", e))?;
+        keystore
+            .load(key_id)
+            .map_err(|e| layer("keystore post-generate load", e))?
+            .ok_or_else(|| {
+                LinkError::Layer("keystore returned nothing after generate".to_owned())
+            })?
+    };
+    parse_identity(&bytes)
+}
+
+// ---- the link table -----------------------------------------------------------
+
+struct Rec {
+    id: LinkId,
+    last: Instant,
+    reasm: Reassembler,
+    up_sent: bool,
+    /// Held across one whole message, so messages never interleave.
+    send_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Default)]
+struct Table {
+    by_handle: HashMap<u64, Rec>,
+    by_id: HashMap<LinkId, u64>,
+    next: u64,
+}
+
+impl Table {
+    /// The handle of `id`, making a record if there is none.
+    fn ensure(&mut self, id: LinkId) -> u64 {
+        if let Some(h) = self.by_id.get(&id) {
+            return *h;
+        }
+        self.next += 1;
+        let h = self.next;
+        self.by_id.insert(id, h);
+        self.by_handle.insert(
+            h,
+            Rec {
+                id,
+                last: Instant::now(),
+                reasm: Reassembler::new(),
+                up_sent: false,
+                send_gate: Arc::new(tokio::sync::Mutex::new(())),
+            },
+        );
+        h
+    }
+
+    fn remove(&mut self, id: &LinkId) -> Option<u64> {
+        let h = self.by_id.remove(id)?;
+        self.by_handle.remove(&h);
+        Some(h)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct Inner {
+    node: ReticulumNode,
+    own: [u8; 16],
+    named: DestinationHash,
+    table: Mutex<Table>,
+    tx: mpsc::Sender<LinkEvent>,
+    dgram_tx: mpsc::Sender<Datagram>,
+    dgram_shed: AtomicU64,
+    dgram_unknown: AtomicU64,
+    cfg_dial_timeout: Duration,
+    limits: LayerLimits,
+}
+
+/// What the datagram path dropped, by cause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DatagramCounters {
+    /// Dropped because the datagram stream was full (`link_datagram_shed`).
+    pub shed: u64,
+    /// Arrived on a link the layer does not hold
+    /// (`link_datagram_unknown_link`).
+    pub unknown_link: u64,
+}
+
+/// A link layer over a leviculum node.
+pub struct RnsLink {
+    inner: Arc<Inner>,
+    events: Mutex<Option<mpsc::Receiver<LinkEvent>>>,
+    datagrams: Mutex<Option<mpsc::Receiver<Datagram>>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for RnsLink {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+impl std::fmt::Debug for RnsLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RnsLink")
+            .field("destination", &hex::encode(self.inner.own))
+            .finish_non_exhaustive()
+    }
+}
+
+impl RnsLink {
+    /// Build the node, register the destination, start it and its tasks.
+    ///
+    /// # Errors
+    /// [`LinkError::Layer`].
+    pub async fn new(config: RnsConfig) -> Result<Self, LinkError> {
+        let identity = config.identity.load()?;
+        let storage = match &config.identity {
+            RnsIdentity::File { path } | RnsIdentity::Keystore { path, .. } => path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+                .join("reticulum_storage"),
+        };
+        let limits = LayerLimits::resolve(
+            &config,
+            std::env::var(CONTROL_CHANNEL_CAPACITY_ENV).ok().as_deref(),
+        );
+        let mut builder = ReticulumNodeBuilder::new()
+            .identity(identity.clone())
+            .storage_path(storage)
+            .enable_transport(config.enable_transport)
+            .link_keepalive(limits.keepalive_secs)
+            .data_channel_capacity(limits.data_capacity)
+            .max_links(Some(limits.max_links));
+        if let Some(capacity) = limits.control_capacity {
+            builder = builder.control_channel_capacity(capacity);
+        }
+        for addr in &config.listen {
+            builder = builder.add_tcp_server(*addr);
+        }
+        for addr in &config.bootstrap {
+            builder = builder.add_tcp_client(*addr);
+        }
+        let mut node = builder.build().await.map_err(|e| layer("node build", e))?;
+
+        let aspects: Vec<&str> = config.aspects.iter().map(String::as_str).collect();
+        let mut named = RnsDestination::new(
+            Some(identity.clone()),
+            Direction::In,
+            DestinationType::Single,
+            &config.app_name,
+            &aspects,
+        )
+        .map_err(|e| layer("named destination", e))?;
+        named.set_accepts_links(true);
+        let named_hash = *named.hash();
+        node.register_destination(named);
+        let own = named_hash.into_bytes();
+
+        let mut events = node
+            .take_event_receiver()
+            .ok_or_else(|| LinkError::Layer("event receiver unavailable".to_owned()))?;
+        node.start().await.map_err(|e| layer("node start", e))?;
+
+        let (tx, rx) = mpsc::channel(EVENT_CAPACITY);
+        let (dgram_tx, dgram_rx) = mpsc::channel(RNS_DATAGRAM_QUEUE);
+        let inner = Arc::new(Inner {
+            node,
+            own,
+            named: named_hash,
+            table: Mutex::new(Table::default()),
+            tx,
+            dgram_tx,
+            dgram_shed: AtomicU64::new(0),
+            dgram_unknown: AtomicU64::new(0),
+            cfg_dial_timeout: config.dial_timeout,
+            limits,
+        });
+        let loop_inner = Arc::clone(&inner);
+        let event_task = tokio::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                loop_inner.handle(ev).await;
+            }
+        });
+        let reap_inner = Arc::clone(&inner);
+        let idle = config.idle_timeout;
+        let reap_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval((idle / 4).max(Duration::from_millis(50)));
+            loop {
+                tick.tick().await;
+                reap_inner.reap(idle).await;
+            }
+        });
+        Ok(Self {
+            inner,
+            events: Mutex::new(Some(rx)),
+            datagrams: Mutex::new(Some(dgram_rx)),
+            tasks: vec![event_task, reap_task],
+        })
+    }
+
+    /// The 32-byte Ed25519 key a dialler needs to open a link to this node.
+    #[must_use]
+    pub fn signing_key(&self) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        if let Some(id) = self.inner.node.get_identity(&self.inner.named) {
+            k.copy_from_slice(&id.public_key_bytes()[32..64]);
+        }
+        k
+    }
+
+    /// Whether the node holds the identity that announced `destination`, so
+    /// a dial to it can start.
+    #[must_use]
+    pub fn knows(&self, destination: [u8; 16]) -> bool {
+        self.inner
+            .node
+            .get_identity(&DestinationHash::new(destination))
+            .is_some()
+    }
+
+    /// Open a link to `destination` with the signing key given, for a
+    /// destination whose identity the node has not heard announced.
+    ///
+    /// # Errors
+    /// As [`LinkLayer::dial`].
+    pub async fn dial_with_key(
+        &self,
+        destination: [u8; 16],
+        signing_key: &[u8; 32],
+    ) -> Result<LinkHandle, LinkError> {
+        self.inner.dial(destination, signing_key).await
+    }
+
+    /// The limits the node was built with.
+    #[must_use]
+    pub fn layer_limits(&self) -> LayerLimits {
+        self.inner.limits
+    }
+
+    /// What the datagram path has dropped so far.
+    #[must_use]
+    pub fn datagram_counters(&self) -> DatagramCounters {
+        DatagramCounters {
+            shed: self.inner.dgram_shed.load(Ordering::Relaxed),
+            unknown_link: self.inner.dgram_unknown.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Stop the node.
+    pub async fn shutdown(&self) {
+        let _ = self.inner.node.stop_shared().await;
+    }
+}
+
+/// The most plaintext one Channel message carries on a link of `link_mdu`.
+fn channel_payload_mdu(link_mdu: usize) -> usize {
+    link_mdu
+        .saturating_sub(leviculum_core::constants::CHANNEL_ENVELOPE_HEADER_SIZE)
+        .min(usize::from(u16::MAX))
+}
+
+impl Inner {
+    async fn emit(&self, ev: LinkEvent) {
+        let _ = self.tx.send(ev).await;
+    }
+
+    async fn dial(&self, dest: [u8; 16], key: &[u8; 32]) -> Result<LinkHandle, LinkError> {
+        let hash = DestinationHash::new(dest);
+        let (node_link, established) = self
+            .node
+            .connect_awaited(&hash, key)
+            .await
+            .map_err(|e| layer("connect", e))?;
+        let connect_id = *node_link.link_id();
+        match tokio::time::timeout(self.cfg_dial_timeout, established).await {
+            Err(_) => {
+                let _ = self.node.close_link(&connect_id).await;
+                return Err(LinkError::DialTimeout);
+            }
+            Ok(Err(e)) => return Err(layer("dial", e)),
+            Ok(Ok(())) => {}
+        }
+        // An establishment retry can leave the link under a fresh wire id.
+        let id = self.node.wire_link_id(&connect_id).unwrap_or(connect_id);
+        let h = lock(&self.table).ensure(id);
+        Ok(LinkHandle(h))
+    }
+
+    async fn handle(&self, ev: NodeEvent) {
+        match ev {
+            NodeEvent::AnnounceReceived { announce, .. } => {
+                self.emit(LinkEvent::Announce {
+                    destination: announce.destination_hash().into_bytes(),
+                    app_data: announce.app_data().to_vec(),
+                })
+                .await;
+            }
+            NodeEvent::LinkEstablished {
+                link_id,
+                is_initiator,
+                destination_hash,
+            } => {
+                let up = {
+                    let mut t = lock(&self.table);
+                    let h = t.ensure(link_id);
+                    t.by_handle.get_mut(&h).and_then(|r| {
+                        let first = !r.up_sent;
+                        r.up_sent = true;
+                        first.then_some(h)
+                    })
+                };
+                if let Some(h) = up {
+                    self.emit(LinkEvent::Up {
+                        link: LinkHandle(h),
+                        initiator: is_initiator,
+                        // The event names the dialled destination on both ends.
+                        peer_destination: is_initiator.then(|| destination_hash.into_bytes()),
+                    })
+                    .await;
+                }
+            }
+            NodeEvent::MessageReceived { link_id, data, .. }
+            | NodeEvent::LinkDataReceived { link_id, data } => {
+                self.on_data(link_id, &data).await;
+            }
+            NodeEvent::LinkClosed { link_id, .. } => {
+                let gone = lock(&self.table).remove(&link_id);
+                if let Some(h) = gone {
+                    self.emit(LinkEvent::Closed {
+                        link: LinkHandle(h),
+                    })
+                    .await;
+                }
+            }
+            NodeEvent::LinkDatagramReceived {
+                link_id,
+                sequence,
+                data,
+            } => self.on_datagram(link_id, sequence, data),
+            _ => {}
+        }
+    }
+
+    /// A datagram arrived. Never awaits: an unknown link or a full stream
+    /// drops it and counts.
+    fn on_datagram(&self, link_id: LinkId, seq: u32, bytes: Vec<u8>) {
+        let handle = {
+            let mut t = lock(&self.table);
+            let Some(h) = t.by_id.get(&link_id).copied() else {
+                self.dgram_unknown.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            // Media keeps the link from looking idle.
+            if let Some(rec) = t.by_handle.get_mut(&h) {
+                rec.last = Instant::now();
+            }
+            h
+        };
+        let d = Datagram {
+            link: LinkHandle(handle),
+            seq,
+            bytes,
+        };
+        if self.dgram_tx.try_send(d).is_err() {
+            self.dgram_shed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    async fn on_data(&self, link_id: LinkId, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let (handle, whole, announce_up) = {
+            let mut t = lock(&self.table);
+            let h = t.ensure(link_id);
+            let Some(rec) = t.by_handle.get_mut(&h) else {
+                return;
+            };
+            rec.last = Instant::now();
+            let first = !rec.up_sent;
+            rec.up_sent = true;
+            (h, rec.reasm.accept(data), first)
+        };
+        if announce_up {
+            // Data on a link whose establishment event was lost: say it is up.
+            self.emit(LinkEvent::Up {
+                link: LinkHandle(handle),
+                initiator: false,
+                peer_destination: None,
+            })
+            .await;
+        }
+        if let Some(bytes) = whole {
+            self.emit(LinkEvent::Data {
+                link: LinkHandle(handle),
+                bytes,
+            })
+            .await;
+        }
+    }
+
+    async fn reap(&self, idle: Duration) {
+        let stale: Vec<(u64, LinkId)> = lock(&self.table)
+            .by_handle
+            .iter()
+            .filter(|(_, r)| r.last.elapsed() >= idle)
+            .map(|(h, r)| (*h, r.id))
+            .collect();
+        for (h, id) in stale {
+            lock(&self.table).remove(&id);
+            let _ = self.node.close_link(&id).await;
+            self.emit(LinkEvent::Closed {
+                link: LinkHandle(h),
+            })
+            .await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LinkLayer for RnsLink {
+    async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        let hash = DestinationHash::new(to.hash);
+        let identity = self
+            .inner
+            .node
+            .get_identity(&hash)
+            .ok_or(LinkError::Unreachable)?;
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&identity.public_key_bytes()[32..64]);
+        self.inner.dial(to.hash, &key).await
+    }
+
+    async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
+        if bytes.len() > MAX_MESSAGE {
+            return Err(LinkError::MessageTooLarge);
+        }
+        if bytes.starts_with(&FRAGMENT_MAGIC) || bytes.starts_with(&NAK_MAGIC) {
+            return Err(LinkError::Layer(
+                "message begins with a reserved prefix".to_owned(),
+            ));
+        }
+        let (id, gate) = {
+            let mut t = lock(&self.inner.table);
+            let rec = t.by_handle.get_mut(&link.0).ok_or(LinkError::Closed)?;
+            rec.last = Instant::now();
+            (rec.id, Arc::clone(&rec.send_gate))
+        };
+        let mdu = self
+            .inner
+            .node
+            .link_mdu(&id)
+            .map(channel_payload_mdu)
+            .ok_or(LinkError::Closed)?;
+        let fragments = fragment(&bytes, mdu)
+            .ok_or_else(|| LinkError::Layer("link MDU too small to fragment".to_owned()))?;
+        let handle: NodeLink = self.inner.node.link_handle(&id);
+        // One message at a time per link: fragments of two never interleave.
+        let _turn = gate.lock().await;
+        for frag in &fragments {
+            match tokio::time::timeout(FRAGMENT_SEND_TIMEOUT, handle.send(frag)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err(LinkError::Closed),
+                Err(_) => return Err(LinkError::SendStalled),
+            }
+        }
+        Ok(())
+    }
+
+    async fn close(&self, link: LinkHandle) {
+        let id = lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id);
+        let Some(id) = id else { return };
+        lock(&self.inner.table).remove(&id);
+        let _ = self.inner.node.close_link(&id).await;
+        self.inner.emit(LinkEvent::Closed { link }).await;
+    }
+
+    fn part_size(&self, link: LinkHandle) -> usize {
+        let id = lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id);
+        id.and_then(|id| self.inner.node.link_mdu(&id))
+            .map_or(0, channel_payload_mdu)
+    }
+
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        self.inner
+            .node
+            .announce_destination(&self.inner.named, Some(&app_data))
+            .await
+            .map_err(|e| layer("announce", e))
+    }
+
+    fn own_destination(&self) -> [u8; 16] {
+        self.inner.own
+    }
+
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        lock(&self.events).take()
+    }
+
+    fn datagram_mtu(&self, link: LinkHandle) -> Option<usize> {
+        let id = lock(&self.inner.table)
+            .by_handle
+            .get(&link.0)
+            .map(|r| r.id)?;
+        self.inner.node.link_datagram_mdu(&id)
+    }
+
+    fn try_send_datagram(&self, link: LinkHandle, bytes: &[u8]) -> Result<u32, DatagramError> {
+        let id = {
+            let mut t = lock(&self.inner.table);
+            let rec = t.by_handle.get_mut(&link.0).ok_or(DatagramError::Closed)?;
+            // Media keeps the link from looking idle.
+            rec.last = Instant::now();
+            rec.id
+        };
+        // Untagged: leviculum's scheduler keeps datagrams in send order.
+        self.inner
+            .node
+            .link_handle(&id)
+            .try_send_unordered(bytes)
+            .map_err(|e| match e {
+                leviculum_std::Error::Send(
+                    leviculum_core::SendError::Busy | leviculum_core::SendError::PacingDelay { .. },
+                ) => DatagramError::Congested,
+                leviculum_std::Error::Send(leviculum_core::SendError::TooLarge) => {
+                    DatagramError::TooLarge {
+                        max: self.inner.node.link_datagram_mdu(&id).unwrap_or(0),
+                    }
+                }
+                _ => DatagramError::Closed,
+            })
+    }
+
+    fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
+        lock(&self.datagrams).take()
+    }
+
+    fn egress_age_ms(&self) -> Option<u64> {
+        use leviculum_std::EgressClass as C;
+        // Unpaced, the scheduler queues nothing: the queue is the kernel's.
+        self.inner.node.egress_rate()?;
+        let depth = self.inner.node.egress_depth();
+        [C::Control, C::Proof, C::LinkSetup, C::Audio, C::Video]
+            .into_iter()
+            .map(|c| depth.class(c).oldest_age_ms)
+            .max()
+    }
+
+    fn set_egress(&self, rate_bps: Option<u64>, floor_bps: u64, media_age_bound_ms: u64) {
+        use leviculum_std::{EgressFloor, MediaKind};
+        let node = &self.inner.node;
+        let rate = rate_bps.map(|r| r.max(leviculum_std::egress::MIN_RATE_BPS));
+        if node.egress_rate() != rate {
+            node.set_egress_rate(rate);
+        }
+        node.set_egress_floor(EgressFloor {
+            min_bps: floor_bps,
+            ..EgressFloor::default()
+        });
+        for kind in [MediaKind::Audio, MediaKind::Video] {
+            node.set_egress_media_age_bound(kind, Duration::from_millis(media_age_bound_ms));
+        }
+    }
+
+    fn path_of(&self, link: LinkHandle, peer: [u8; 16]) -> PathKind {
+        let Some(id) = lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id) else {
+            return PathKind::Unknown;
+        };
+        if self.inner.node.direct_link_interface(&id).is_some() {
+            return PathKind::Direct;
+        }
+        match self.inner.node.hops_to(&DestinationHash::new(peer)) {
+            Some(1) => PathKind::Neighbour,
+            Some(hops) if hops > 1 => PathKind::Forwarded { hops },
+            _ => PathKind::Unknown,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "rns/tests.rs"]
+mod tests;

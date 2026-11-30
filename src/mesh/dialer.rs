@@ -1,0 +1,806 @@
+//! The dial policy: which links a node keeps.
+//!
+//! A pure core. It reads no clock, opens no socket and takes no lock: events
+//! come in with their own `now_ms`, actions go out, and every table is
+//! bounded. The caller runs the actions and feeds back what happened.
+//!
+//! # Rules
+//!
+//! 1. **One link per peer.** When two attributed links to one destination
+//!    exist (both ends dialled at once), both ends close the same one without
+//!    talking. If the two links have different diallers, the link whose
+//!    dialler has the lower destination hash (compared as 16 bytes) is kept. If
+//!    the same end dialled both (a second dial raced the first), the link with
+//!    the lower `link_id` is kept; bring-up derives that id identically at
+//!    both ends, so both agree. Equal ids keep the one attributed first.
+//! 2. **No self-dials, no double dials.** A destination with a link or a dial
+//!    in flight is not dialled. At most `max_dials_in_flight` run at once.
+//!    Preferred destinations go first, then wanted ones, then announced ones,
+//!    oldest request first within a class.
+//! 3. **Backoff.** A failed dial, or a closed link, is retried after an
+//!    exponential delay from `redial_min_ms` doubling to `redial_max_ms`, with
+//!    jitter of plus or minus 20 percent from a seeded xorshift. Only a link
+//!    that stayed attributed for `stable_ms` forgives the failure count; one
+//!    that dies sooner counts as a failure and backs off further each time, so
+//!    a flapping peer is not redialled about once a second. A preferred destination is retried forever;
+//!    another is given up on after 8 consecutive failures until it is heard
+//!    or wanted again (hearing it does not skip a pending delay).
+//! 4. **Capacity.** At `max_links`, an announced destination is not dialled.
+//!    A wanted or preferred one is, and when its link is attributed the link
+//!    least recently wanted and not preferred is closed to make room, never
+//!    the link just attributed. A stranger's inbound link at capacity is
+//!    closed instead. A preferred link is never evicted, and may take the
+//!    count above `max_links`.
+//! 5. **Announce.** At start, then every `announce_every_ms`, and once after a
+//!    route change or a link is attributed, never within `announce_min_gap_ms` of the last. Changes
+//!    inside the gap coalesce into one announce at the gap's end. A
+//!    [`DialEvent::NetworkChanged`] is its own event: it announces at once
+//!    (inside the gap) and clears the backoff of every peer with no link, at
+//!    most once per `network_min_gap_ms`. Hearing an announce never clears a
+//!    pending delay.
+//! 6. **Bounded memory.** At most `seen_cap` non-preferred destinations are
+//!    remembered. The least recently touched, not wanted, entry with no link
+//!    and no dial goes first. A flood from one destination is one entry.
+//! 7. **One wake.** Every call returns a [`DialAction::WakeAt`] for the
+//!    earliest pending timer, and none when nothing is pending.
+//!
+//! A dial whose result is `ok` leaves the destination `Raw`: a link exists but
+//! is not attributed yet. A raw destination is never dialled, however long
+//! bring-up takes (this is state, not a time window). It leaves that state when
+//! its link is attributed, or on [`DialEvent::RawLinkClosed`], which counts as
+//! a failed dial. Inbound raw links are unknown here until attributed.
+
+use std::collections::HashMap;
+
+use super::link::LinkHandle;
+
+/// Two links to one peer: the loser is closed.
+pub const DUPLICATE_LINK: &str = "mesh_dial_duplicate_link";
+/// A link closed to make room for a wanted one.
+pub const EVICTED: &str = "mesh_dial_evicted";
+/// An unwanted link closed because the node is full.
+pub const FULL: &str = "mesh_dial_full";
+/// A destination given up on after repeated failures.
+pub const GIVEN_UP: &str = "mesh_dial_given_up";
+/// A remembered destination dropped to stay inside `seen_cap`.
+pub const SEEN_EVICTED: &str = "mesh_dial_seen_evicted";
+/// An announce not remembered: every entry was busy.
+pub const SEEN_FULL: &str = "mesh_dial_seen_full";
+
+/// Consecutive failures after which a non-preferred destination is dropped.
+const GIVE_UP_AFTER: u32 = 8;
+
+/// The dialler's limits.
+#[derive(Debug, Clone)]
+pub struct DialerConfig {
+    /// Links this node keeps in total.
+    pub max_links: usize,
+    /// Dials running at once.
+    pub max_dials_in_flight: usize,
+    /// First redial delay, in milliseconds.
+    pub redial_min_ms: u64,
+    /// Longest redial delay, in milliseconds.
+    pub redial_max_ms: u64,
+    /// Announce this often.
+    pub announce_every_ms: u64,
+    /// A change-triggered announce is not sent more often than this.
+    pub announce_min_gap_ms: u64,
+    /// Destinations remembered from announces.
+    pub seen_cap: usize,
+    /// Bootstrap and seat destinations: always wanted, dialled first, never
+    /// evicted.
+    pub prefer: Vec<[u8; 16]>,
+    /// A link must stay attributed this long before its peer's failures are
+    /// forgiven (rule 7).
+    pub stable_ms: u64,
+    /// A network change acts at most this often, so a flood of them cannot
+    /// become a dial storm.
+    pub network_min_gap_ms: u64,
+    /// Seed of the jitter.
+    pub seed: u64,
+}
+
+impl Default for DialerConfig {
+    fn default() -> Self {
+        Self {
+            max_links: 64,
+            max_dials_in_flight: 4,
+            redial_min_ms: 1_000,
+            redial_max_ms: 300_000,
+            announce_every_ms: 300_000,
+            announce_min_gap_ms: 10_000,
+            seen_cap: 4_096,
+            prefer: Vec::new(),
+            stable_ms: 60_000,
+            network_min_gap_ms: 10_000,
+            seed: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+}
+
+/// What the dialler is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialEvent {
+    /// The node started.
+    Start {
+        /// Now.
+        now_ms: u64,
+    },
+    /// Another node announced.
+    Announce {
+        /// Who.
+        destination: [u8; 16],
+        /// Now.
+        now_ms: u64,
+    },
+    /// The layer above wants a link to this node.
+    WantPeer {
+        /// Who.
+        destination: [u8; 16],
+    },
+    /// A dial finished.
+    DialResult {
+        /// Who was dialled.
+        destination: [u8; 16],
+        /// Whether a raw link came up.
+        ok: bool,
+        /// Now.
+        now_ms: u64,
+    },
+    /// A link was keyed and attributed to a destination.
+    LinkAttributed {
+        /// The peer.
+        destination: [u8; 16],
+        /// The link.
+        link: LinkHandle,
+        /// The id bring-up derived for the link, the same at both ends.
+        link_id: [u8; 16],
+        /// Whether this node dialled it.
+        initiator: bool,
+        /// Now.
+        now_ms: u64,
+    },
+    /// The raw link of a successful dial closed, or bring-up timed out,
+    /// before the link was attributed.
+    RawLinkClosed {
+        /// The dialled destination.
+        destination: [u8; 16],
+        /// Now.
+        now_ms: u64,
+    },
+    /// A link closed.
+    LinkClosed {
+        /// The link.
+        link: LinkHandle,
+        /// Now.
+        now_ms: u64,
+    },
+    /// This node's own route changed: announce soon.
+    OwnRouteChanged {
+        /// Now.
+        now_ms: u64,
+    },
+    /// The host's network changed, or the node resumed. Announces at once and
+    /// clears the backoff of every peer with no link. It is its own event, not
+    /// an announce, and acts at most once per `network_min_gap_ms`.
+    NetworkChanged {
+        /// Now.
+        now_ms: u64,
+    },
+    /// Time passed.
+    Tick {
+        /// Now.
+        now_ms: u64,
+    },
+}
+
+/// What the dialler asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialAction {
+    /// Dial this destination.
+    Dial {
+        /// Who.
+        destination: [u8; 16],
+    },
+    /// Close this link.
+    CloseLink {
+        /// The link.
+        link: LinkHandle,
+        /// Why, as a telemetry token.
+        token: &'static str,
+    },
+    /// Announce this node's destination.
+    AnnounceNow,
+    /// Call again with a `Tick` at this time.
+    WakeAt {
+        /// When.
+        now_ms: u64,
+    },
+    /// Count this token.
+    Count {
+        /// The token.
+        token: &'static str,
+    },
+}
+
+// Five independent facts about one destination, not a state machine.
+#[allow(clippy::struct_excessive_bools)]
+struct Peer {
+    prefer: bool,
+    wanted: bool,
+    touch: u64,
+    req_seq: u64,
+    fails: u32,
+    next_try: u64,
+    in_flight: bool,
+    dropped: bool,
+    raw: bool,
+    linked: u32,
+}
+
+impl Peer {
+    fn new(prefer: bool, seq: u64) -> Self {
+        Self {
+            prefer,
+            wanted: false,
+            touch: seq,
+            req_seq: seq,
+            fails: 0,
+            next_try: 0,
+            in_flight: false,
+            dropped: false,
+            raw: false,
+            linked: 0,
+        }
+    }
+
+    fn class(&self) -> u8 {
+        if self.prefer {
+            0
+        } else if self.wanted {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+struct Link {
+    dest: [u8; 16],
+    initiator: bool,
+    wire_id: [u8; 16],
+    wanted_seq: u64,
+    attributed_seq: u64,
+    attributed_ms: u64,
+}
+
+/// The dial policy.
+pub struct Dialer {
+    own: [u8; 16],
+    cfg: DialerConfig,
+    peers: HashMap<[u8; 16], Peer>,
+    links: HashMap<LinkHandle, Link>,
+    rng: u64,
+    seq: u64,
+    now: u64,
+    started: bool,
+    next_periodic: Option<u64>,
+    last_announce: Option<u64>,
+    last_network: Option<u64>,
+    change_pending: bool,
+}
+
+impl Dialer {
+    /// A dialler for the node at `own_destination`.
+    #[must_use]
+    pub fn new(own_destination: [u8; 16], cfg: DialerConfig) -> Self {
+        let mut peers = HashMap::new();
+        for (i, p) in cfg.prefer.iter().enumerate() {
+            if *p != own_destination {
+                peers.insert(*p, Peer::new(true, i as u64));
+            }
+        }
+        let rng = if cfg.seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            cfg.seed
+        };
+        let seq = cfg.prefer.len() as u64;
+        Self {
+            own: own_destination,
+            cfg,
+            peers,
+            links: HashMap::new(),
+            rng,
+            seq,
+            now: 0,
+            started: false,
+            next_periodic: None,
+            last_announce: None,
+            last_network: None,
+            change_pending: false,
+        }
+    }
+
+    /// The links kept, as `(link, peer)`, in handle order.
+    #[must_use]
+    pub fn links(&self) -> Vec<(LinkHandle, [u8; 16])> {
+        let mut v: Vec<_> = self.links.iter().map(|(h, l)| (*h, l.dest)).collect();
+        v.sort_by_key(|(h, _)| h.0);
+        v
+    }
+
+    /// Destinations remembered, preferred ones excluded.
+    #[must_use]
+    pub fn seen_len(&self) -> usize {
+        self.peers.values().filter(|p| !p.prefer).count()
+    }
+
+    /// Whether this destination is remembered.
+    #[must_use]
+    pub fn knows(&self, destination: [u8; 16]) -> bool {
+        self.peers.contains_key(&destination)
+    }
+
+    /// Dials running.
+    #[must_use]
+    pub fn dials_in_flight(&self) -> usize {
+        self.peers.values().filter(|p| p.in_flight).count()
+    }
+
+    /// Feed one event and get the actions to run.
+    pub fn on(&mut self, ev: DialEvent) -> Vec<DialAction> {
+        let mut out = Vec::new();
+        self.seq += 1;
+        match ev {
+            DialEvent::Start { now_ms } => {
+                self.now = now_ms;
+                self.started = true;
+                self.announce(&mut out);
+            }
+            DialEvent::Announce {
+                destination,
+                now_ms,
+            } => {
+                self.now = now_ms;
+                self.heard(destination, &mut out);
+            }
+            DialEvent::WantPeer { destination } => self.want(destination, &mut out),
+            DialEvent::DialResult {
+                destination,
+                ok,
+                now_ms,
+            } => {
+                self.now = now_ms;
+                self.dial_result(destination, ok, &mut out);
+            }
+            DialEvent::LinkAttributed {
+                destination,
+                link,
+                link_id,
+                initiator,
+                now_ms,
+            } => {
+                self.now = now_ms;
+                self.attributed(destination, link, link_id, initiator, &mut out);
+            }
+            DialEvent::RawLinkClosed {
+                destination,
+                now_ms,
+            } => {
+                self.now = now_ms;
+                if self.peers.get(&destination).is_some_and(|p| p.raw) {
+                    if let Some(p) = self.peers.get_mut(&destination) {
+                        p.raw = false;
+                    }
+                    self.failed(destination, &mut out);
+                }
+            }
+            DialEvent::LinkClosed { link, now_ms } => {
+                self.now = now_ms;
+                self.closed(link, &mut out);
+            }
+            DialEvent::OwnRouteChanged { now_ms } => {
+                self.now = now_ms;
+                self.change_pending = true;
+            }
+            DialEvent::NetworkChanged { now_ms } => {
+                self.now = now_ms;
+                self.network_changed(&mut out);
+            }
+            DialEvent::Tick { now_ms } => self.now = now_ms,
+        }
+        self.pump(&mut out);
+        if let Some(at) = self.earliest_timer() {
+            out.push(DialAction::WakeAt { now_ms: at });
+        }
+        out
+    }
+
+    fn jitter(&mut self, delay: u64) -> u64 {
+        // xorshift64
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        let permille = 800 + x % 401;
+        delay.saturating_mul(permille) / 1000
+    }
+
+    fn backoff(&mut self, fails: u32) -> u64 {
+        let shifted = self
+            .cfg
+            .redial_min_ms
+            .saturating_mul(1u64.checked_shl(fails.min(40)).unwrap_or(u64::MAX));
+        let d = shifted.min(self.cfg.redial_max_ms);
+        self.jitter(d)
+    }
+
+    fn announce(&mut self, out: &mut Vec<DialAction>) {
+        out.push(DialAction::AnnounceNow);
+        self.last_announce = Some(self.now);
+        self.next_periodic = Some(self.now.saturating_add(self.cfg.announce_every_ms));
+        self.change_pending = false;
+    }
+
+    fn peer_is_wanted(&self, dest: &[u8; 16]) -> bool {
+        self.peers.get(dest).is_some_and(|p| p.prefer || p.wanted)
+    }
+
+    /// Make room for one more non-preferred entry. False if none can go.
+    fn make_room(&mut self, out: &mut Vec<DialAction>) -> bool {
+        if self.seen_len() < self.cfg.seen_cap {
+            return true;
+        }
+        let victim = self
+            .peers
+            .iter()
+            .filter(|(_, p)| !p.prefer && !p.in_flight && !p.raw && p.linked == 0)
+            .min_by_key(|(_, p)| (p.wanted, p.touch))
+            .map(|(d, _)| *d);
+        match victim {
+            Some(d) => {
+                self.peers.remove(&d);
+                out.push(DialAction::Count {
+                    token: SEEN_EVICTED,
+                });
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn heard(&mut self, dest: [u8; 16], out: &mut Vec<DialAction>) {
+        if dest == self.own {
+            return;
+        }
+        if let Some(p) = self.peers.get_mut(&dest) {
+            p.touch = self.seq;
+            // Hearing a peer never clears a pending delay. It only brings
+            // back one given up on.
+            if p.dropped {
+                p.dropped = false;
+                p.fails = 0;
+            }
+            return;
+        }
+        if !self.make_room(out) {
+            out.push(DialAction::Count { token: SEEN_FULL });
+            return;
+        }
+        self.peers.insert(dest, Peer::new(false, self.seq));
+    }
+
+    fn want(&mut self, dest: [u8; 16], out: &mut Vec<DialAction>) {
+        if dest == self.own {
+            return;
+        }
+        if !self.peers.contains_key(&dest) {
+            if !self.make_room(out) {
+                out.push(DialAction::Count { token: SEEN_FULL });
+                return;
+            }
+            self.peers.insert(dest, Peer::new(false, self.seq));
+        }
+        let seq = self.seq;
+        if let Some(p) = self.peers.get_mut(&dest) {
+            if !p.wanted {
+                p.wanted = true;
+                p.req_seq = seq;
+            }
+            p.touch = seq;
+            if p.dropped {
+                p.dropped = false;
+                p.fails = 0;
+            }
+        }
+        for l in self.links.values_mut().filter(|l| l.dest == dest) {
+            l.wanted_seq = seq;
+        }
+    }
+
+    fn dial_result(&mut self, dest: [u8; 16], ok: bool, out: &mut Vec<DialAction>) {
+        let Some(p) = self.peers.get_mut(&dest) else {
+            return;
+        };
+        p.in_flight = false;
+        if ok {
+            // A raw link exists: no new dial until it is attributed or closed.
+            p.raw = true;
+            return;
+        }
+        self.failed(dest, out);
+    }
+
+    /// One more consecutive failure for `dest`: back off, or give up.
+    fn failed(&mut self, dest: [u8; 16], out: &mut Vec<DialAction>) {
+        let Some(fails) = self.peers.get(&dest).map(|p| p.fails + 1) else {
+            return;
+        };
+        let delay = self.backoff(fails - 1);
+        let now = self.now;
+        if let Some(p) = self.peers.get_mut(&dest) {
+            p.fails = fails;
+            if !p.prefer && fails >= GIVE_UP_AFTER {
+                p.dropped = true;
+                out.push(DialAction::Count { token: GIVEN_UP });
+            } else {
+                p.next_try = now.saturating_add(delay);
+            }
+        }
+    }
+
+    /// The end that dialled `link`.
+    fn dialler(&self, l: &Link) -> [u8; 16] {
+        if l.initiator {
+            self.own
+        } else {
+            l.dest
+        }
+    }
+
+    fn remove_link(&mut self, h: LinkHandle) {
+        if let Some(l) = self.links.remove(&h) {
+            if let Some(p) = self.peers.get_mut(&l.dest) {
+                p.linked = p.linked.saturating_sub(1);
+            }
+        }
+    }
+
+    fn attributed(
+        &mut self,
+        dest: [u8; 16],
+        link: LinkHandle,
+        link_id: [u8; 16],
+        initiator: bool,
+        out: &mut Vec<DialAction>,
+    ) {
+        if self.links.contains_key(&link) || dest == self.own {
+            return;
+        }
+        let new = Link {
+            dest,
+            initiator,
+            wire_id: link_id,
+            wanted_seq: self.seq,
+            attributed_seq: self.seq,
+            attributed_ms: self.now,
+        };
+        // Rule 1: one link per peer.
+        let existing: Vec<LinkHandle> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.dest == dest)
+            .map(|(h, _)| *h)
+            .collect();
+        for h in existing {
+            let Some(old) = self.links.get(&h) else {
+                continue;
+            };
+            let (d_old, d_new) = (self.dialler(old), self.dialler(&new));
+            let new_wins = if d_new == d_old {
+                // The same end dialled both: the lower link id, which both
+                // ends know; equal ids keep the first.
+                new.wire_id < old.wire_id
+            } else {
+                d_new < d_old
+            };
+            if new_wins {
+                self.remove_link(h);
+                out.push(DialAction::CloseLink {
+                    link: h,
+                    token: DUPLICATE_LINK,
+                });
+            } else {
+                out.push(DialAction::CloseLink {
+                    link,
+                    token: DUPLICATE_LINK,
+                });
+                return;
+            }
+        }
+        // The peer's record.
+        if !self.peers.contains_key(&dest) && self.make_room(out) {
+            self.peers.insert(dest, Peer::new(false, self.seq));
+        }
+        let wanted = self.peer_is_wanted(&dest);
+        let preferred = self.peers.get(&dest).is_some_and(|p| p.prefer);
+        if let Some(p) = self.peers.get_mut(&dest) {
+            // Failures are NOT forgiven here: only a link that stays
+            // attributed for `stable_ms` forgives (rule 7).
+            p.dropped = false;
+            p.in_flight = false;
+            p.raw = false;
+            p.linked += 1;
+        }
+        // A new link is news: announce, coalesced by the gap (rule 5).
+        self.change_pending = true;
+        self.links.insert(link, new);
+        // Rule 4: capacity.
+        if self.links.len() > self.cfg.max_links {
+            if !wanted {
+                self.remove_link(link);
+                out.push(DialAction::CloseLink { link, token: FULL });
+                return;
+            }
+            while self.links.len() > self.cfg.max_links {
+                let victim = self
+                    .links
+                    .iter()
+                    .filter(|(h, l)| {
+                        **h != link && !self.peers.get(&l.dest).is_some_and(|p| p.prefer)
+                    })
+                    .min_by_key(|(_, l)| (l.wanted_seq, l.attributed_seq))
+                    .map(|(h, l)| (*h, l.dest));
+                let Some((h, d)) = victim else {
+                    if !preferred {
+                        self.remove_link(link);
+                        out.push(DialAction::CloseLink { link, token: FULL });
+                    }
+                    break;
+                };
+                self.remove_link(h);
+                if let Some(p) = self.peers.get_mut(&d) {
+                    // Evicted for room: not redialled until heard or wanted.
+                    p.wanted = false;
+                    p.dropped = true;
+                }
+                out.push(DialAction::CloseLink {
+                    link: h,
+                    token: EVICTED,
+                });
+            }
+        }
+    }
+
+    fn closed(&mut self, link: LinkHandle, out: &mut Vec<DialAction>) {
+        let Some((dest, since)) = self.links.get(&link).map(|l| (l.dest, l.attributed_ms)) else {
+            return;
+        };
+        self.remove_link(link);
+        if self
+            .peers
+            .get(&dest)
+            .is_none_or(|p| p.linked > 0 || p.dropped)
+        {
+            return;
+        }
+        let now = self.now;
+        if now.saturating_sub(since) >= self.cfg.stable_ms {
+            // It stayed up: forgive, and redial after the base delay.
+            let delay = self.backoff(0);
+            if let Some(p) = self.peers.get_mut(&dest) {
+                p.fails = 0;
+                p.next_try = now.saturating_add(delay);
+            }
+        } else {
+            // It died young: a failure, with the backoff to match.
+            self.failed(dest, out);
+        }
+    }
+
+    fn network_changed(&mut self, out: &mut Vec<DialAction>) {
+        let gap = self.cfg.network_min_gap_ms;
+        if self
+            .last_network
+            .is_some_and(|l| self.now < l.saturating_add(gap))
+        {
+            return;
+        }
+        self.last_network = Some(self.now);
+        if self.started {
+            self.announce(out);
+        }
+        let now = self.now;
+        for (d, p) in &mut self.peers {
+            if *d == self.own || p.linked > 0 || p.raw || p.in_flight {
+                continue;
+            }
+            p.fails = 0;
+            p.next_try = now;
+            if p.prefer {
+                p.dropped = false;
+            }
+        }
+    }
+
+    fn pump(&mut self, out: &mut Vec<DialAction>) {
+        // Announces.
+        if self.started {
+            if let Some(at) = self.next_periodic {
+                if self.now >= at {
+                    self.announce(out);
+                }
+            }
+            if self.change_pending {
+                let ready = self
+                    .last_announce
+                    .is_none_or(|l| self.now >= l.saturating_add(self.cfg.announce_min_gap_ms));
+                if ready {
+                    self.announce(out);
+                }
+            }
+        }
+        // Dials.
+        loop {
+            let in_flight = self.dials_in_flight();
+            if in_flight >= self.cfg.max_dials_in_flight {
+                break;
+            }
+            let room = self.links.len() + in_flight < self.cfg.max_links;
+            let now = self.now;
+            let pick = self
+                .peers
+                .iter()
+                .filter(|(d, p)| {
+                    **d != self.own
+                        && !p.in_flight
+                        && !p.raw
+                        && !p.dropped
+                        && p.linked == 0
+                        && p.next_try <= now
+                        && (p.class() < 2 || room)
+                })
+                .min_by_key(|(d, p)| (p.class(), p.req_seq, **d))
+                .map(|(d, _)| *d);
+            let Some(d) = pick else { break };
+            if let Some(p) = self.peers.get_mut(&d) {
+                p.in_flight = true;
+            }
+            out.push(DialAction::Dial { destination: d });
+        }
+    }
+
+    fn earliest_timer(&self) -> Option<u64> {
+        let mut at: Option<u64> = None;
+        let mut note = |t: u64| at = Some(at.map_or(t, |a| a.min(t)));
+        if self.started {
+            if let Some(t) = self.next_periodic {
+                note(t);
+            }
+            if self.change_pending {
+                note(
+                    self.last_announce
+                        .map_or(self.now, |l| l.saturating_add(self.cfg.announce_min_gap_ms)),
+                );
+            }
+        }
+        for (d, p) in &self.peers {
+            if *d != self.own
+                && !p.in_flight
+                && !p.raw
+                && !p.dropped
+                && p.linked == 0
+                && p.next_try > self.now
+            {
+                note(p.next_try);
+            }
+        }
+        at
+    }
+}
+
+#[cfg(test)]
+#[path = "dialer/tests.rs"]
+mod tests;

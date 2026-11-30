@@ -35,7 +35,10 @@ pub enum OwnRoute {
     /// The node publishes its own row.
     Publish,
     /// The row is fixed. The loaded keys must match it ([`check_pinned`]).
-    Pinned,
+    Pinned {
+        /// The id of the row the bundle cites.
+        row_id: [u8; 32],
+    },
 }
 
 /// Who holds a static key's secret.
@@ -209,6 +212,8 @@ pub struct PinnedView {
 /// A member of [`PinnedView`], in comparison order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinnedMember {
+    /// The row id, compared before any key.
+    RowId,
     /// `reticulum_ed25519`.
     ReticulumEd25519,
     /// `reticulum_x25519`.
@@ -234,6 +239,7 @@ impl PinnedMismatch {
     #[must_use]
     pub const fn token(&self) -> &'static str {
         match self.member {
+            PinnedMember::RowId => "own_route_pinned_mismatch_row_id",
             PinnedMember::ReticulumEd25519 => "own_route_pinned_mismatch_reticulum_ed25519",
             PinnedMember::ReticulumX25519 => "own_route_pinned_mismatch_reticulum_x25519",
             PinnedMember::DestinationHash => "own_route_pinned_mismatch_destination_hash",
@@ -243,8 +249,10 @@ impl PinnedMismatch {
     }
 }
 
-/// Compare the loaded view with the stored row, member by member in the order
-/// of [`PinnedMember`], and name the first that differs. A hop key present on
+/// Compare the row ids first, then the loaded view with the stored row, member
+/// by member in the order of [`PinnedMember`], and name the first that differs.
+/// `stored_row_id` is the id of the row held in the store and `pinned_row_id`
+/// the one the bundle cites ([`OwnRoute::Pinned`]). A hop key present on
 /// one side only is a mismatch.
 ///
 /// These are public keys and addresses, so the comparison is not constant
@@ -252,8 +260,15 @@ impl PinnedMismatch {
 ///
 /// # Errors
 /// [`PinnedMismatch`].
-pub fn check_pinned(own: &PinnedView, row: &PinnedView) -> Result<(), PinnedMismatch> {
-    let member = if own.reticulum_ed25519 != row.reticulum_ed25519 {
+pub fn check_pinned(
+    own: &PinnedView,
+    row: &PinnedView,
+    stored_row_id: &[u8; 32],
+    pinned_row_id: &[u8; 32],
+) -> Result<(), PinnedMismatch> {
+    let member = if stored_row_id != pinned_row_id {
+        PinnedMember::RowId
+    } else if own.reticulum_ed25519 != row.reticulum_ed25519 {
         PinnedMember::ReticulumEd25519
     } else if own.reticulum_x25519 != row.reticulum_x25519 {
         PinnedMember::ReticulumX25519
