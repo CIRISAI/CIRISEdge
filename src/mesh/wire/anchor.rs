@@ -1386,4 +1386,61 @@ mod tests {
             }
         );
     }
+
+    /// Both orders of anchoring and keying, driven through the hook. Anchored
+    /// then keyed (and keyed again after a promotion) proceeds. Keyed first is
+    /// not an order that may proceed: the link would key on a hello the store
+    /// has not checked against the code, so it closes by name, stays closed, and
+    /// a later answer from the store cannot revive it.
+    #[tokio::test]
+    async fn anchored_then_keyed_proceeds_and_keyed_first_closes_and_stays_closed() {
+        use crate::mesh::anchor::KEYED_BEFORE_ANCHORED;
+        // Anchored, then keyed, then keyed again.
+        let mut w = world();
+        let link = dialled(&mut w).await;
+        w.store
+            .program_anchor(AnchorOutcome::Anchored { peer: bob() });
+        let v = w
+            .hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0)
+            .await;
+        assert_eq!(v, Verdict::Proceed { peer: bob() });
+        assert_eq!(
+            w.hook.on_keyed(link, &bob(), T0 + 1),
+            Verdict::Proceed { peer: bob() }
+        );
+        assert_eq!(
+            w.hook.on_keyed(link, &bob(), T0 + 2),
+            Verdict::Proceed { peer: bob() }
+        );
+        assert!(w.hook.refusal_counts().is_empty());
+        // Keyed while the store has not anchored the hello: closed by name.
+        let mut w = world();
+        let link = dialled(&mut w).await;
+        w.store
+            .program_anchor(AnchorOutcome::Waiting(WaitKind::Other("rows".into())));
+        let held = w
+            .hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0)
+            .await;
+        assert!(matches!(held, Verdict::Hold { .. }));
+        assert_eq!(
+            w.hook.on_keyed(link, &bob(), T0 + 1),
+            Verdict::Close {
+                token: KEYED_BEFORE_ANCHORED
+            }
+        );
+        // The store answers afterwards: the dial stays closed.
+        w.store
+            .program_anchor(AnchorOutcome::Anchored { peer: bob() });
+        assert_eq!(
+            w.hook
+                .on_hello(&w.store, link, Some([2; 16]), hello(), T0 + 2)
+                .await,
+            Verdict::Close {
+                token: KEYED_BEFORE_ANCHORED
+            }
+        );
+        assert!(!w.hook.hello_usable(link));
+    }
 }
