@@ -6,12 +6,17 @@
 > file. Methodology: `~/CIRISAgent/FSD/MISSION_DRIVEN_DEVELOPMENT.md`
 > and the overview at [ciris.ai/mdd](https://ciris.ai/mdd).
 
-**Version**: 2.0
+**Version**: 2.1
 **Status**: written at v1.0.0 (Agent 3.0 / CEWP GA, 2026-05-30); the
 shipped line is **v45.x** (v45.3.1 LTS: persist v61.4.4, CIRISVerify v22.2.4,
 leviculum v0.34.0+ciris.5, CC 1.0-rc17, wire vocabulary v1.0.3 since v44.1.2). §11 is the
 v1.0 record; the current threat surface is `docs/THREAT_MODEL.md`.
-**Date**: 2026-05-30 (status line 2026-11-28)
+**This tree is 47**, a clean-break rebuild on persist v62 (candidate `76ec0c57`),
+CIRISVerify v23.8.1 and leviculum v0.34.0+ciris.5, with no JSON between nodes and
+rows carried as opaque `ceg-row/2` bytes. §1 to §9 and §14 describe the 47 tree;
+§10 to §13 keep the record of the released line, with a note at the head of each.
+What is built and what is owed is in `docs/FEATURES.md`.
+**Date**: 2026-05-30 (status line 2026-11-29)
 
 This is the reverse-engineered MDD charter for CIRISEdge: it maps the
 four pillars — Mission (WHY) / Protocols (WHO) / Schemas (WHAT) / Logic
@@ -82,19 +87,20 @@ trace nobody can transmit between sovereign peers proves nothing.
 
 ### 1.3 What CIRISEdge is
 
-One embeddable Rust crate that is every CIRIS peer's network edge: the
-signed-envelope-in / signed-envelope-out boundary, verify-at-the-wire,
-typed handler dispatch, and a durable outbound queue — over Reticulum
-(the canonical wire) or HTTP (the documented fallback). A node links it
-as a library (`crate-type = ["cdylib", "rlib"]`, `Cargo.toml`) and gets
-one transport surface instead of three hand-rolled HTTP shims across
-agent / lens / registry. Constructed via `Edge::builder()`
-(`src/edge.rs`, `EdgeBuilder`); driven by `Edge::run` (`src/edge.rs`).
+One embeddable Rust crate that is every CIRIS peer's network edge: a
+sealed, attributed link to each peer, and over it the signed rows the
+store holds, the one device-join request, sealed envelopes, and a call's
+realtime plane, over Reticulum, the only wire. A node links it as a
+library (`crate-type = ["rlib"]`, `Cargo.toml`) and gets one transport
+surface. In 47 the runtime is started with `Mesh::start` over a link
+layer and a store port (`src/mesh/node.rs`, on the unmerged `s47/peer`
+branch).
 
 It is the **federation's transport primitive, one layer below the
-substrate**: edge does not reason, score, store, or root identity — it
-*carries the cryptographic envelope between deployments* and rejects
-the malformed before any application code is reached.
+substrate**: edge does not reason, score, store, build rows, or root
+identity: it *carries signed rows between deployments as opaque bytes*,
+asks the store who may have each one, and rejects the malformed frame
+before anything is handed on.
 
 ### 1.3.1 CEWP context — edge as the transport tier of the seven-repo stack
 
@@ -112,7 +118,7 @@ anchors edge as the **transport tier**:
 | CIRISRegistry   | federation-ratified release manifests         |
 | CIRISPersist    | storage substrate (DB + canonicalize + keys)  |
 | CIRISVerify     | crypto primitives (hardware signer / hybrid)  |
-| **CIRISEdge**   | **transport — signed envelopes between peers** |
+| **CIRISEdge**   | **transport: signed rows between peers**       |
 
 The CEWP framing makes two claims load-bearing at the transport tier
 (`FSD/FEDERATION_SCALING_MODEL.md` + `CIRISNodeCore/FSD/CEWP.md`):
@@ -129,75 +135,86 @@ CIRIS is partly defined by structural refusal. CIRISEdge's refusals are
 sharp and load-bearing:
 
 - **Not a verifier; never rolls its own crypto.** Edge calls CIRISVerify
-  for every signing and verification primitive — `ciris-keyring`'s
-  `HardwareSigner` / `PqcSigner` for outbound signing
-  (`src/identity.rs`), `ciris-persist`'s `verify_hybrid_via_directory`
-  for inbound (`src/verify.rs`). Edge takes ZERO direct deps on
-  `ed25519` / `ml-dsa` / `sha2`-as-a-signer primitive crates for
-  authentication. It re-implements no canonicalization: canonical bytes
-  come from `ciris_persist::canonicalize_envelope_for_signing`
-  (`src/identity.rs::sign_envelope`) — CIRISPersist#7 closure.
-- **Not a key custodian.** The federation Ed25519/ML-DSA seed lives
-  behind `ciris_keyring`'s `Arc<dyn HardwareSigner>` and **never enters
-  edge's process memory** — `LocalSigner` (`src/identity.rs`) holds the
-  signer trait object, not seed bytes. AV-17 (`docs/THREAT_MODEL.md`)
-  is a heap-scan property test, not a hope.
+  for every cryptographic primitive: the link handshake and the
+  per-frame seal (`ciris_crypto::transit`, wrapped by
+  `src/mesh/handshake.rs` and `src/mesh/seal.rs`), and the HPKE wrap
+  and HKDF of the room keys (`src/rooms/keys.rs`, branch `s47/rooms`).
+  A row's signature is checked at the store's door, not in edge. Edge
+  takes ZERO direct deps on `ed25519` / `ml-dsa` / `sha2`-as-a-signer
+  primitive crates for authentication. It canonicalizes nothing: a row
+  is carried byte for byte and never decoded or re-encoded
+  (`src/store_port.rs`, rule 1).
+- **Not a key custodian of the federation key.** The federation
+  Ed25519/ML-DSA seed lives behind `ciris_keyring`'s signer and **never
+  enters edge's process memory**; in 47 edge signs no row at all (the
+  host signs, persist produces every row). The node's link key, a
+  32-byte X-Wing seed, is edge's to hold by default (a mode-0600 seed
+  file, `src/mesh/keys.rs`), or the host hands the seed over, or the
+  host keeps the decapsulation in a vault or hardware and edge never
+  sees the seed. AV-17 (`docs/THREAT_MODEL.md`) was a heap-scan
+  property test of the 46 signer and has no 47 counterpart yet.
 - **Not a broker; not a router-of-record.** Edge is a peer-to-peer
   transport. It does not centralize routing, does not become the
   chokepoint §1.2 names. Peers compose *around* edge, never *into* it
   (`MISSION.md` §6 anti-pattern 6). If edge is doing its job it is
   invisible to operators and load-bearing to the federation.
-- **Not a storage layer.** Edge carries envelopes; CIRISPersist stores
-  them. The durable outbound queue is *persist's* `edge_outbound_queue`
-  table — edge runs the dispatcher loop over it (`src/outbound.rs`,
-  `run_dispatcher`) through the `OutboundHandle` adapter, and owns no
-  table of its own.
-- **Not a trust oracle.** Edge authenticates *origin* — verify-at-the-
-  wire, and cold-start binding-rooting via `root_binding`
-  (`src/transport/reticulum.rs`). It never *confers* trust. The
-  federation-wide invariant inherited from CIRISVerify#27/#28: every
-  primitive authenticates origin; none authorizes. A rooted peer is a
-  *known* peer, not a *trusted* one.
-- **Not HTTP-first.** Reticulum is the canonical wire
-  (`src/transport/reticulum.rs`); HTTP (`src/transport/http.rs`) is the
-  documented fallback for Reticulum-unreachable cloud environments,
-  surfaced in the transport-mix metric — never the default.
+- **Not a storage layer.** Edge carries rows; CIRISPersist stores
+  them. There is no outbound queue: a node's own rows are written by
+  the host through the store and reach their audience by replication.
+  Every call into persist goes through one port (`src/store_port.rs`).
+  Edge holds only bounded, local state: a forwarder's mailbox of
+  sealed ciphertext for at most an hour-scale bound, and room key
+  state that the store seals at rest.
+- **Not a trust oracle.** Edge authenticates *origin*: a link is
+  attributed to a peer only when the handshake's confirmation verifies
+  against the route row the store holds for the destination that was
+  dialled (`src/mesh/peer.rs`, branch `s47/peer`). It never *confers*
+  trust, and it holds no Rooted state: what may cross before a peer is
+  Rooted is the store's answer. The federation-wide invariant inherited
+  from CIRISVerify#27/#28: every primitive authenticates origin; none
+  authorizes. An attributed peer is a *known* peer, not a *trusted* one.
+- **Not HTTP at all.** Reticulum is the only wire. The HTTP transport
+  carried the retired JSON envelope and is removed in 47.
 
 ### 1.5 Multi-medium reach is not a tier
 
 A federation primitive that can only run on hyperscaler TCP is not
 pluralistic — it is a cloud dependency dressed as a federation. Edge's
-`Transport` trait (`src/transport/mod.rs`) is medium-agnostic by
-construction: the same signed `EdgeEnvelope` round-trips over Reticulum
-(TCP, and — Phase 3 — LoRa / serial / I²P) and over HTTP, with no
-medium-specific type in the public API. A solar-powered LoRa Pi at the
-edge of the grid is a **first-class federation peer**, not a degraded
-mode. This is load-bearing for **Justice**: the deployments that need
-M-1 most are precisely the ones a TCP-only design excludes. OQ-13
-(`FSD/OPEN_QUESTIONS.md`) keeps the multi-medium transports as declared
-feature gates so the contract is stable before the implementations
-land.
+`LinkLayer` trait (`src/mesh/link.rs`, branch `s47/link`) is
+medium-agnostic by construction: the mesh above it sees reliable
+messages and events, never a medium-specific type. A solar-powered LoRa
+Pi at the edge of the grid is meant to be a **first-class federation
+peer**, not a degraded mode. This is load-bearing for **Justice**: the
+deployments that need M-1 most are precisely the ones a TCP-only design
+excludes. In 47 today the Reticulum layer builds TCP interfaces only;
+the other interfaces (Auto, UDP, Local, RNode, I²P) return before the
+47.0 tag, and their cargo features stay declared meanwhile.
 
 ### 1.6 Fail-loud is a mission stance
 
 Edge is the only crate in the stack that touches the
 **adversary-controlled wire**. Where CIRISVerify fails *secure* and
 CIRISPersist fails *honest*, CIRISEdge fails **loud**: it never drops a
-message silently.
+message without naming why, to itself.
 
-- **No application-visible unverified bytes.** Verify is a precondition
-  for dispatch, not a callback the host opts into — `VerifyPipeline`
-  (`src/verify.rs`) runs before any handler, and a verify-fail means
-  the handler is never invoked.
-- **Every wire reject is a typed code.** `VerifyError`, `HandlerError`,
-  `TransportError`, `EdgeError`, `AttestationError`, `RootingRejection`
-  (`thiserror` throughout) — a rejected message produces a structured,
-  sender-visible reason. A silent drop is the exact failure mode edge
-  exists to eliminate; it is a mission violation, not a tuning issue.
-- **No-TOFU.** The Reticulum `PeerResolver` (`src/transport/reticulum.rs`)
-  drops an announce it cannot root rather than provisionally trusting
-  it. With no rooting directory configured, announce discovery is
-  *off* — fail-honest, never "accept anything" (AV-42).
+- **No unverified bytes reach the host or the store as verified.** A
+  frame that does not open under the link seal closes the link; a row
+  is handed to the store's door, which checks its signature; the
+  join request's proof is checked by the door before the host's
+  handler sees it (`src/mesh/request.rs`).
+- **Every reject is a named token.** Each core returns a typed error or
+  outcome with a stable token (`mesh_*`, `link_seal_*`, `own_route_*`,
+  `mesh_mail_*`, `call_*`), counted in telemetry. What the *sender*
+  is told is narrower, by ruling: a `Miss` never says why, so a node
+  never reveals it holds a row the asker may not have; a stranger's
+  refused request or envelope gets no answer (CIRISEdge#1056). A
+  reject that is not named locally is a mission violation, not a
+  tuning issue.
+- **No-TOFU.** A dialler uses only the route whose destination hash
+  equals the destination it dialled, so a Hello carrying another
+  node's route never keys the link (AV-42; `src/mesh/peer.rs`). A dial
+  from a contact code is to go through the store's checked admission
+  before sealing, else fail closed (CIRISEdge#1049, not yet built).
 
 ---
 
@@ -206,195 +223,113 @@ message silently.
 The contract surface. Implementations may change; these change only
 with deliberate cross-repo coordination.
 
-- **The `Transport` trait** (`src/transport/mod.rs`) — the sealed
-  medium abstraction: `id`, `send(destination_key_id, envelope_bytes)`,
-  `listen(sink)`. `ReticulumTransport` (`src/transport/reticulum.rs`)
-  and `HttpTransport` (`src/transport/http.rs`) implement it
-  identically; edge holds `Vec<Arc<dyn Transport>>` — multiple media
-  active at once is the multi-medium reach §1.5 demands.
-- **The `Message` / `Handler` typed contract** (`src/handler.rs`) —
-  every wire message is a Rust struct with `serde::Deserialize` + a
-  `MessageType` discriminant + a `Delivery` class; handlers receive the
-  parsed struct, never raw bytes — except a Tier-2 `OpaqueRequest` /
-  `OpaqueEvent` body, whose `payload` edge hands to the handler as an
-  opaque `Vec<u8>` it never parses (the app owns inner canonicalization
-  and any inner signature). Different peers register different handler
-  sets; the dispatch shape is one contract.
-- **The `EdgeEnvelope` wire format** (`src/messages/mod.rs`) — the
-  signed envelope every peer emits and verifies. Its shape is the
-  cross-repo contract; a change is a coordinated `SchemaVersion` break
-  (§3), never a casual edit.
-- **The content-fetch transport primitive** (`src/messages/mod.rs`:
-  `ContentFetch` / `ContentBody` / `ContentMiss`) — CIRISEdge#21
-  v0.8.0 content-addressable byte fetch over the federation wire. Not
-  a new architectural tier; just three typed message bodies that ride
-  the existing `Delivery::Ephemeral` class. The integrity primitive is
-  `sha256(bytes) == claimed_sha256` re-checked on receipt; trust rides
-  the attestation that named the SHA (out-of-band).
-- **The `AnnounceAttestation` binding contract** (`src/transport/attestation.rs`)
-  — the federation-key-signed transport-identity ↔ federation-key
-  binding carried in the Reticulum announce. CIRISEdge#15 / CIRISVerify#28
-  Phase 3. Field names + canonical encoding are the contract.
-- **The persist adapter traits** — `VerifyDirectory` and
-  `RootingDirectory` (`src/verify.rs`) erase `ciris-persist`'s
-  `FederationDirectory` (RPIT `async fn in trait`, not dyn-compatible)
-  behind object-safe traits; `OutboundHandle` (`src/outbound.rs`) erases
-  `OutboundQueue`. Edge composes against persist's substrate through
-  these, never against backend types.
-- **The CIRISVerify / CIRISPersist primitives edge consumes as
-  contracts** — `verify_hybrid_via_directory`, `root_binding`,
-  `canonicalize_envelope_for_signing`, `body_sha256` (CIRISPersist
-  v1.12.0); `HardwareSigner` / `PqcSigner` (`ciris-keyring` v2.8.0).
-  Edge calls the authority; it never re-implements it.
+- **The `LinkLayer` trait** (`src/mesh/link.rs`, branch `s47/link`):
+  the medium abstraction: `dial`, `send` (one whole message, at most
+  2 MiB), `close`, `announce`, `own_destination`, an event stream
+  (`Up`, `Data`, `Closed`, `Announce`), and default methods for
+  datagrams, egress age and `path_of`. `RnsLink` (`src/mesh/rns.rs`)
+  implements it over leviculum; `MemNet` (`src/mesh/link/mem.rs`)
+  implements it in memory for tests. The runtime holds an
+  `Arc<dyn LinkLayer>`.
+- **The `StorePort` trait** (`src/store_port.rs`): the ONE door
+  between edge and its storage engine: bytes and two 32-byte ids in
+  and out (`put`, `apply`, `get`, `has`, `since`, `may_receive`,
+  `audience`, `node_route`, `node_at` and the rest). No persist type
+  appears outside this module and its adapter
+  (`src/store_port/persist.rs`, branch `s47/adapter`). Its rules are
+  the contract: bytes in equal bytes out; the transport never decides
+  who may have a row; a wait is never a refusal.
+- **The hop-local frames** (`src/mesh/frame.rs`): fixed big-endian
+  layouts `magic[4] || version[1] || body`: Hello, Have, Want, Row,
+  Miss, Request, Response on the base, and the sealed-envelope and call
+  frames on their branches. A frame is not signed; the link seal
+  authenticates it. A change is a coordinated wire break.
+- **The link handshake and seal**: CIRISVerify's `CTKX` version 2
+  and its reference seal frame version `0x02`, driven by
+  `src/mesh/handshake.rs` and `src/mesh/seal.rs`. Their known answers
+  are CIRISVerify's.
+- **The one opaque request** (`src/mesh/request.rs`): the device-join
+  request of CC 3.2, kind `0x0000_0002`. Edge keeps no registry of
+  kinds: it carries the number and hands the bytes to the one handler
+  the host installs. Every other thing one node says to another is a
+  row, a sealed envelope, or call media.
+- **The CIRISVerify primitives edge consumes as contracts**:
+  `ciris_crypto::transit` (handshake and seal) and `ciris_crypto::hpke`
+  (room key wraps), at v23.8.1. Edge calls the authority; it never
+  re-implements it.
 - **The Leviculum stack** — the Reticulum transport is built on
-  `reticulum-core` + `reticulum-std`, consumed from the
-  `CIRISAI/leviculum` fork (`Cargo.toml`; OQ-07 closure — Beechat's
-  reticulum-rs was spiked and rejected for a broken link data path).
-- **PyO3 / FFI shell** (`src/ffi/pyo3.rs`) — a thin translation layer
-  over the public Rust API; the `Edge` class registration lands in a
-  later minor. `crate-type = ["cdylib", "rlib"]` so one wheel serves
-  Python while `cargo` consumers get the `rlib`.
-- **UniFFI binding surface** (`udl/ciris_edge.udl`, v0.13.0
-  CIRISEdge#36 GO) — a single UDL drives auto-generated Python,
-  Kotlin, and Swift bindings via `uniffi::generate_scaffolding` in
-  `build.rs`. The spike's GO carve-out keeps the load-bearing
-  cohabitation primitives on PyO3 (`init_edge_runtime` PyCapsule
-  cohabitation, Tier 2 GIL-drainer callbacks, AsyncIterator event
-  stream, QR import/export with `Bound<PyAny>` complexity); every
-  other read/CRUD surface — transport mgmt (#25), peer mgmt (#26),
-  identity reads (#31), observability snapshot reads (#28), links
-  FFI (#32), routing FFI (#33) — moves under UniFFI so the same UDL
-  produces Python + Kotlin Multiplatform + Swift bindings from one
-  source. Free-function shape registered via `install_edge_handle`
-  (`src/ffi/uniffi_impl.rs::install_edge_handle`); pre-init callers
-  receive typed `EdgeBindingsError::NotInitialized` rather than
-  panics or garbage data (AV-47).
-- **The 6-capsule cohabitation surface** (`src/ffi/pyo3.rs::extract_capsule`)
-  — when edge cohabits with an already-bootstrapped persist `Engine`
-  in the same Python process, the engine hands edge five (now six,
-  with persist v3.1.1's `local_signer_capsule`) opaque `PyCapsule`
-  pointers: `federation_directory_capsule`, `outbound_queue_capsule`,
-  `keyring_signer_capsule`, `runtime_handle_capsule`, and
-  `local_signer_capsule`. The sixth slot (`blob_storage_capsule`)
-  is the contract shape reserved for the v0.18.x content-fetch
-  durability cohabitation. "Each capsule one job" is the architectural
-  primitive: the hot-path **hardware-rooted scrub envelope signer**
-  arrives through `keyring_signer_capsule` (P-256 + ML-DSA hybrid
-  under `hardware_hsm_only`) while the **32-byte Ed25519 Reticulum
-  transport identity** arrives through `local_signer_capsule`
-  (LocalSigner over a `local_key_path` seed). Two capsules, two
-  signing identities, one cohabiting engine — the split is what makes
-  AV-43 closure structural rather than a runtime check.
-- **Verify-4 FederationKeyset hybrid pubkey separation**
-  (`src/identity.rs::EdgeFederationKeyMetadata::pubkey_ml_dsa_65_base64`,
-  `src/verify.rs::AccordHolderKey::pubkey_ed25519`) — CIRISVerify v4.0
-  formalizes the federation key's transport (Ed25519) and PQC
-  (ML-DSA-65) components as distinct first-class fields. Edge reads
-  `pubkey_ed25519_base64` for the §6.1 attestation cold-start root +
-  `AccordHolderKey` accord-holder enumeration, and
-  `pubkey_ml_dsa_65_base64` (when present on the federation row) for
-  the hybrid verify second leg via `verify_hybrid_via_directory`. The
-  field separation is what makes consumer `HybridPolicy` selectable
-  per-peer: strict-hybrid rejects rows with `pubkey_ml_dsa_65_base64 =
-  None`; soft-hybrid+freshness accepts pending rows within a freshness
-  budget; Ed25519-fallback honors the row even when the PQC half is
-  absent.
+  `leviculum-core` + `leviculum-std`, consumed from the
+  `CIRISAI/leviculum` fork at `v0.34.0+ciris.5` (`Cargo.toml`; OQ-07
+  closure; Beechat's reticulum-rs was spiked and rejected for a broken
+  link data path).
+- **No language bindings.** The PyO3 binding, the UniFFI surface and
+  the PyCapsule cohabitation surface are removed in 47. The host API is
+  Rust (`MeshHandle`, `src/mesh/node.rs`).
 
 ## 3. SCHEMAS (WHAT)
 
-**Canonical bytes are the mission-load-bearing schemas.** A signature
-proves nothing if edge canonicalizes differently from the signer;
-ambiguity is how a buggy peer or a Sybil claims something a peer never
-said.
+**Bytes that two nodes must agree on are the mission-load-bearing
+schemas.** A signature proves nothing if a carrier changes the bytes it
+covers; ambiguity is how a buggy peer or a Sybil claims something a
+peer never said.
 
-- **`EdgeEnvelope`** (`src/messages/mod.rs`) — the signed wire
-  envelope: `signing_key_id`, `destination_key_id`, `message_type`,
-  `nonce`, `sent_at`, the typed body, and the hybrid Ed25519 + ML-DSA-65
-  signatures. The body rides as `serde_json::value::RawValue` — bytes
-  preserved verbatim so the signature covers exactly what the verifier
-  checks, never a re-serialization (AV-5; FSD §3.4).
-- **Canonical bytes are not edge's to define.** `sign_envelope`
-  (`src/identity.rs`) calls `ciris_persist::canonicalize_envelope_for_signing`;
-  edge re-implements no canonicalization rule. CIRISPersist#7 closure.
-- **`SchemaVersion`** (`src/messages/mod.rs`) — a strict allowlist.
-  An unrecognized wire version is a typed reject
-  (`VerifyError`, AV-7), never a lenient parse.
-- **The `AnnounceAttestation` canonical encoding**
-  (`src/transport/attestation.rs::AttestationPayload::canonical_bytes`)
-  — domain-separated, length-prefixed, **injective**: the field
-  boundaries cannot be confused, so a signature over one
-  `(transport_pubkey, key_id, epoch)` triple can never be replayed as
-  another. An injectivity test guards it.
-- **`MessageType`** (`src/messages/mod.rs`) — the body discriminator;
-  dispatch is keyed on it, and `Delivery` (`src/handler.rs`) lives on
-  the type, not the call site, so a caller cannot pick the wrong
-  delivery class (OQ-09). Per **CC 0.7** the wire vocabulary is a
-  **two-tier constitutional model**: **Tier-1** is the closed
-  constitutional vocabulary — the fixed federation message shapes edge
-  knows and can reason about (DSAR stays Tier-1); **Tier-2** is the
-  opaque app-tier RPC surface — `OpaqueRequest` / `OpaqueResponse` /
-  `OpaqueEvent`, each `{kind: u32, payload: Vec<u8>}` carried as OPAQUE
-  bytes. Edge holds NO Tier-2 `kind` range and owns NO app semantics,
-  NO typed struct, NO canonical-bytes knowledge for any migrant
-  payload: it carries **reach, not meaning** (§1.3). The authoritative
-  vocabulary is `CIRISConstitution`'s `manifests/WIRE_VOCABULARY.md`
-  (v1.0.3; the Tier-1/Tier-2 split is §3.3), pinned into the crate via the build-gate
-  `WIRE_VOCABULARY_HASH: [u8; 32]` (`src/lib.rs`, a sha256
-  over the spec, guarded by the `wire_vocabulary_hash_pinned` test) —
-  crate-vs-registry drift fails the build. This IS the coordinated
-  wire break: `SchemaVersion::V2_0_0` is the new strict-flip default.
+- **A signed row is `ceg-row/2`, carried as bytes** (a COSE_Sign1
+  statement). Edge never decodes it, never re-encodes it, never wraps
+  it in a second signature and never reads a member out of it
+  (`src/store_port.rs`, rules 1 and 5). Its form is the store's and
+  CIRISVerify's, not edge's.
+- **No JSON and no canonicalization between nodes.** Nothing edge says
+  hop to hop, and nothing that goes into a signature, is JSON or JCS.
+  Control is a fixed binary layout authenticated by the link seal.
+  Local files, logs and host status strings may stay JSON.
+- **The frame decoder is the schema gate** (`src/mesh/frame.rs`): it
+  checks every length against its limit and against the bytes that
+  remain before it takes anything, refuses an unknown magic or version
+  by name, and refuses a trailing byte.
+- **The request proof's preimage** (`request_proof_preimage`,
+  `src/mesh/request.rs`): a domain label, the request id, the kind,
+  the recipient's key id and the payload's hash, length-prefixed so
+  the field boundaries cannot be confused; golden bytes pin it.
+- **No schema-version allowlist.** There is no older peer to stay
+  compatible with; a frame carries its own version byte and an unknown
+  one is refused.
 
-**The mandate:** an `EdgeEnvelope`, `SchemaVersion`, or attestation
-encoding change is a coordinated, versioned wire break — never a casual
-edit. The wire-format spec lives in this repo (`FSD/CIRIS_EDGE.md`);
-downstream consumers pin against tagged commits.
+**The mandate:** a frame layout, the request proof preimage, or a
+domain label change is a coordinated, versioned wire break, never a
+casual edit. The plan and its wire rulings live in
+`FSD/EDGE_47_CLEAN_MESH.md` on the planning branch; downstream
+consumers pin against tagged commits.
 
 ## 4. LOGIC (HOW)
 
-- **The verify pipeline** (`src/verify.rs::VerifyPipeline::verify`) —
-  `bytes → body-size cap (AV-13) → typed deserialize, depth-capped
-  (AV-14) → schema-version allowlist (AV-7) → destination check (AV-8)
-  → replay window (AV-3) → hybrid verify via persist's directory
-  (AV-1 + AV-9 + AV-39)`. Cheap constant-time rejects come first; the
-  cryptographic check is last. No byte reaches a handler before this
-  completes.
-- **The replay window** (`src/verify.rs`) — a bounded LRU over
-  `(signing_key_id, nonce)`, time- and capacity-bounded (AV-3 / AV-12;
-  OQ-08). `check_and_record` is the on-wire replay gate; persist's
-  dedup catches application-layer replay beyond the window.
-- **The cold-start `PeerResolver` path** (`src/transport/reticulum.rs`)
-  — on an inbound announce: parse the `AnnounceAttestation` → root the
-  federation key via `root_binding` against persist's `federation_keys`
-  directory → verify the attestation signature against the directory-
-  confirmed pubkey → apply `HybridPolicy` over the provenance chain →
-  record the rooted `key_id → transport_identity` resolution. Replaces
-  trust-on-first-use (AV-42).
-- **Outbound signing** (`src/identity.rs`) — `build_envelope` assembles
-  the typed body; `sign_envelope` canonicalizes and signs Ed25519
-  (mandatory) + ML-DSA-65 (when the signer is hybrid-complete).
-- **`send` / `send_durable`** (`src/edge.rs`) — ephemeral send is
-  caller-retry; durable send enqueues to persist's
-  `edge_outbound_queue`. Tier-2 app RPC rides the same typed
-  send/response primitive: `send::<OpaqueRequest>(dest_key_id,
-  OpaqueRequest{kind, payload}) -> OpaqueResponse` (registered via
-  `register_handler::<OpaqueRequest>`), and `OpaqueEvent` rides
-  `Delivery::Persistent` fan-out to subscribers, generic over `kind`.
-  An `OpaqueRequest` handler that sees an unknown `kind` replies
-  `OpaqueResponse { kind: <echo>, status: 501, payload: b"unknown
-  kind" }` — a typed, sender-visible reject, never a silent drop
-  (§6 anti-pattern 7).
-- **The durable dispatcher** (`src/outbound.rs::run_dispatcher`,
-  `run_sweeps`) — edge-owned retry/backoff over persist's queue rows;
-  ACK matching by `body_sha256` (`in_reply_to`).
-- **The Reticulum transport** (`src/transport/reticulum.rs`) — Leviculum
-  `ReticulumNode`; envelopes ride as Reticulum Resources over Links
-  (they exceed the single-packet MDU); the local Reticulum identity is
-  a dedicated routing-tier identity, distinct from the federation
-  signing key (persist Finding G — transport identities are
-  routing-only, never rooted as trust anchors).
-- **Build-manifest provenance** (`src/manifest.rs`, `src/bin/emit_edge_extras.rs`)
-  — every release emits hybrid-signed `EdgeExtras`, round-trip-verified
-  against CIRISRegistry before publish (OQ-12).
+- **Link bring-up** (`src/mesh/peer.rs`, branch `s47/peer`): raw link
+  → the dialler's 37-byte link-open frame → the dialled end's plain
+  Hello (its route row's statements) → the dialler uses only the route
+  whose destination hash equals the one it dialled → the `CTKX` v2
+  handshake → every frame sealed → attribution only when a
+  confirmation verifies (a first-contact link is promoted first). A
+  frame before keying, a plain frame after keying, or a tampered sealed
+  frame closes the link.
+- **Replication** (`src/mesh/replicate.rs`, branch `s47/replicate`):
+  advertise the store's feed from a cursor, asking `may_receive` for
+  this peer for each item; want what is not held, within a bounded
+  in-flight set; serve a want only after asking `may_receive` again;
+  hand each wanted row to the store untouched. A `Miss` never says why.
+  A wait is retried, never booked as a refusal; only a final refusal
+  ends an id for the session.
+- **The request door** (`src/mesh/request.rs`): cheap checks before
+  the signature, so a flood never reaches it: the per-link rate, the
+  node-wide ceiling, a repeated id, the signature, then the per-key
+  rate on the verified key (the order ruled in CIRISEdge#1047; the
+  base branch still has the text's older order).
+- **The store's answers decide**: who may receive a row, whether a row
+  is held, where a node's route is. Edge's own selectors and gate
+  chains of 46 are deleted, not ported.
+- **The Reticulum transport** (`src/mesh/rns.rs`, branch `s47/link`):
+  a leviculum `ReticulumNode`; one whole message at a time on a link's
+  Channel, cut into `CFRG` fragments above one Channel message; the
+  local Reticulum identity is a routing-tier identity, distinct from
+  the federation signing key and from the X-Wing link key.
 
 ## 5. Test categories — every test answers a mission question
 
@@ -403,13 +338,13 @@ not just "no error returned."
 
 | Category | Mission question | Examples |
 |---|---|---|
-| **Wire correctness** | Did we transmit what the sender said? | `reticulum_loopback` — a signed `EdgeEnvelope` round-trips byte-exact |
-| **Verify enforcement** | Did we reject the malformed before a handler saw it? | corrupted signature → handler never invoked; backend sees nothing |
-| **Replay rejection** | Is the on-wire replay window sound? | `verify::tests::replay_window_*` — within-window replay detected, capacity evicts oldest |
-| **Authenticated resolution** | Can a peer spoof a federation key_id? | `reticulum_av42` — pubkey-mismatch / unknown-key / swapped-transport / tampered-sig announces all rejected |
-| **Identity boundary** | Did key bytes stay out of edge's memory? | AV-17 heap-scan property test asserts no seed-shaped bytes during sign |
-| **Multi-medium reach** | Does the same envelope round-trip on every medium? | the loopback test runs on Linux and darwin; LoRa/serial join per Phase 3 |
-| **Spec drift** | Does edge fail loud on an unknown wire version? | future-`SchemaVersion` message → typed allowlist reject |
+| **Wire correctness** | Did we transmit what the sender said? | `bytes_applied_at_the_receiver_equal_bytes_put_at_the_sender_for_a_64_kib_row` (`mesh::replicate`); `a_statement_comes_out_byte_identical_for_a_64_kib_pseudo_random_body` (`mesh::frame`) |
+| **Seal enforcement** | Did we reject the malformed before anything acted on it? | `a_flipped_bit_anywhere_in_a_frame_is_refused` (`mesh::seal`); `peer_a_tampered_sealed_frame_closes_the_link` (`mesh::peer`) |
+| **Replay rejection** | Is the on-wire replay window sound? | `a_repeat_is_refused_and_an_out_of_order_frame_in_the_window_opens_once` (`mesh::seal`) |
+| **Authenticated attribution** | Can a peer pass for another node? | `peer_a_hello_with_another_nodes_route_does_not_key_the_link`, `peer_a_wrong_transit_key_in_the_hello_never_attributes_anything` (`mesh::peer`) |
+| **Audience** | Does a row reach only those the store names? | `a_row_outside_the_audience_is_never_named_and_a_narrowed_one_is_a_miss` (`mesh::replicate`) |
+| **A wait is not a refusal** | Is a row that waits for its dependency ever booked against anyone? | `a_held_row_is_kept_not_booked_and_admitted_when_its_dependency_arrives` (`mesh::replicate`) |
+| **Spec drift** | Does edge fail loud on an unknown wire version? | `an_unknown_magic_or_version_is_refused_and_peek_routes_by_magic` (`mesh::frame`) |
 
 A PR that adds a feature without the test answering its mission
 question is not done. Test absence is mission drift.
@@ -418,28 +353,31 @@ question is not done. Test absence is mission drift.
 
 Rejected on mission grounds, not style:
 
-1. **Untyped wire surfaces.** `&[u8]` or `serde_json::Value` past the
-   parse boundary. Every message is a typed struct; the parser is the
-   schema gate.
-2. **Caller-implemented canonicalization.** Canonical bytes come from
-   `ciris_persist::canonicalize_envelope_for_signing` — never
-   re-implemented (CIRISPersist#7).
-3. **Edge holding raw key seed bytes.** The federation seed stays
-   behind `ciris-keyring`'s `HardwareSigner`; edge holds the trait
-   object, never the seed (AV-17).
+1. **Untyped wire surfaces.** `serde_json::Value`, or an unchecked
+   length, past the frame decoder. Every frame is a fixed layout; the
+   decoder is the schema gate. A row is the one deliberate exception:
+   it stays opaque bytes, and nothing parses it.
+2. **Parsing, re-encoding or canonicalizing a row.** A row is carried
+   byte for byte; a question about it goes to the store.
+3. **Edge holding the federation seed.** The federation seed stays
+   behind `ciris-keyring`'s signer; edge never holds it. (The X-Wing
+   link seed is a separate key with its own custody choices, §1.4.)
 4. **Crypto implemented outside the CIRISVerify authority.** A direct
    `ed25519` / `ml-dsa` signing-primitive dependency. Edge calls
    ciris-keyring / ciris-crypto; it never rolls its own.
-5. **HTTP-only / HTTP-default transport.** A federation primitive that
-   cannot run on LoRa is a cloud dependency (§1.5). Reticulum is
-   canonical; HTTP is fallback.
-6. **Per-peer special cases in `handler/`.** Edge is one shape. A peer
-   that needs more composes around edge — a per-peer branch in the
-   dispatch path fails review.
-7. **A silent drop.** Every wire reject is a typed, sender-visible code
-   (§1.6). A swallowed error is a mission violation.
-8. **Trust-on-first-use.** Recording an unrooted announce as a usable
-   peer. The `PeerResolver` roots or drops (AV-42).
+5. **An HTTP or other cloud-only transport.** A federation primitive
+   that cannot run on LoRa is a cloud dependency (§1.5). Reticulum is
+   the only wire.
+6. **Per-peer special cases in the mesh.** Edge is one shape. A peer
+   that needs more composes around edge; a per-peer branch in the
+   frame path fails review.
+7. **An unnamed drop.** Every reject is a named, counted token (§1.6).
+   A swallowed error is a mission violation. (Telling the sender is
+   another matter: a `Miss` and a refusal to a stranger say nothing,
+   by ruling.)
+8. **Trust-on-first-use.** Keying a link to a route that is not the
+   dialled destination's, or deciding in edge who may have a row
+   (AV-42; plan rule 4).
 9. **A test that asserts only "no error returned."** Tests verify
    mission outcomes — the right signature *rejected*, the right spoof
    *detected* (§5).
@@ -448,32 +386,35 @@ Rejected on mission grounds, not style:
 
 | Symptom | Mission risk | Mitigation |
 |---|---|---|
-| HTTP fallback becomes the default transport | Pluralistic-compatibility regression — edge becomes a cloud dependency | Reticulum canonical; transport-mix metric surfaces drift (§1.5) |
-| Edge process holds private-key bytes (coredump / debugger) | Key-leak surface returns | AV-17 heap-scan property test; `LocalSigner` holds only the signer trait object |
-| Verify rejects start dropping silently | Federation trust degrades to "trust me" | Typed reject per failure; per-reject structured log; reject-rate metric (§1.6) |
-| `PeerResolver` accepts an unrooted announce | AV-42 — a Sybil intercepts `send(key_id, ..)` | `root_binding` + attestation-verify two-step; `reticulum_av42` gate |
-| Handler trait grows a per-peer branch | "One shape, many peers" erodes into spec coupling | PR review rejects per-peer branches; peer logic stays in the host crate |
-| `EdgeEnvelope` / attestation encoding edited without a version break | Cross-repo wire drift (CIRISPersist#7 / CIRISAgent#712 class) | Coordinated `SchemaVersion` tags; injectivity test on the attestation encoding |
-| Edge re-implements a canonicalization or crypto rule | Byte-stable behavior drifts from the authority | `cargo deny` + review: no direct signing-primitive deps; persist owns canonical bytes |
+| A cloud-only transport is added | Pluralistic-compatibility regression: edge becomes a cloud dependency | Reticulum is the only wire (§1.5) |
+| Edge process holds the federation key's bytes (coredump / debugger) | Key-leak surface returns | Edge signs no row; the federation signer stays in `ciris-keyring` |
+| Rejects stop being named | Federation trust degrades to "trust me" | A token per failure, counted in telemetry (§1.6) |
+| A Hello's route keys a link to another node | AV-42: a Sybil intercepts a peer's traffic | The route used must have the dialled destination hash (`mesh::peer` tests) |
+| The mesh grows a per-peer branch | "One shape, many peers" erodes into spec coupling | PR review rejects per-peer branches; peer logic stays in the host crate |
+| A frame layout or proof preimage is edited without a version break | Cross-repo wire drift | Golden-byte tests on every frame and on the request proof preimage |
+| Edge re-implements a crypto rule, or re-encodes a row | Byte-stable behavior drifts from the authority | `cargo deny` + review: no direct signing-primitive deps; rows stay opaque bytes |
+| A store wait is booked as a refusal | A row (the halt among them) is given up for good | `Waiting` is never a refusal (`store_port` rule 3); CIRISEdge#1038 |
 
 ## 8. Constant alignment — the review heuristic
 
 When CIRISEdge code crosses a reviewer's eyes, they ask:
 
-1. **Verify ordering** — does any byte reach a handler before
-   `VerifyPipeline` cleared it? Verify is a precondition, not a
-   callback.
-2. **Crypto authority** — is every signing/verifying primitive behind
-   CIRISVerify (ciris-keyring / ciris-crypto) and every canonicalization
-   behind CIRISPersist? A new direct primitive dep is a red flag.
-3. **Key boundary** — does the federation seed stay behind
-   `HardwareSigner`? Edge never holds seed bytes (AV-17).
-4. **Fail-loud** — under any new failure mode, is the reject a typed,
-   sender-visible code, never a silent drop? (§1.6)
-5. **Multi-medium** — does this stay medium-agnostic? A medium-specific
+1. **Seal and door ordering**: does any byte reach the store or the
+   host before the link seal opened it, and before the request door's
+   cheap checks and proof passed? Does a row reach the store untouched?
+2. **Crypto authority**: is every cryptographic primitive behind
+   CIRISVerify (ciris-keyring / ciris-crypto), and is no row ever
+   re-encoded? A new direct primitive dep is a red flag.
+3. **Key boundary**: does the federation seed stay behind
+   `ciris-keyring`? Edge signs no row.
+4. **Fail-loud**: under any new failure mode, is the reject a named,
+   counted token? (§1.6)
+5. **Store decides**: does any new code decide who may have a row,
+   instead of asking the store?
+6. **Multi-medium**: does this stay medium-agnostic? A medium-specific
    type in the public API fails review on Justice grounds (§1.5).
-6. **Origin vs trust** — does this keep authenticating-origin separate
-   from conferring-trust? A rooted peer is *known*, not *trusted*.
+7. **Origin vs trust**: does this keep authenticating-origin separate
+   from conferring-trust? An attributed peer is *known*, not *trusted*.
 
 ## 9. Federation context
 
@@ -484,18 +425,24 @@ CIRISEdge does not stand alone. The authoritative federation map is
   identity/integrity root that makes them evidence. **CIRISPersist**
   carries that evidence durably. **CIRISLens** scores it and runs the
   Coherence Ratchet. **CIRISNodeCore** runs federation consensus.
-  **CIRISEdge** is the wire between every pair of them — signed
-  envelope in/out, verify-at-the-wire, typed dispatch, durable
-  outbound.
-- Edge consumes CIRISVerify for signing primitives (`ciris-keyring` /
-  `ciris-crypto`) and CIRISPersist for the federation directory,
-  canonical bytes, cold-start rooting (`root_binding`), and the
-  `edge_outbound_queue` substrate. It is a *consumer* of both
-  authorities, never a re-implementer.
-- **CIRIS 3.0 critical path:** `CIRISVerify#27 → CIRISPersist rooting →
-  CIRISEdge resolver → fleet enforcement`. The authenticated
-  `PeerResolver` (CIRISEdge#15, shipped v0.4.0) is the CIRISEdge node —
-  past it, the 3.0 blocker is fleet enforcement, not edge.
+  **CIRISEdge** is the wire between every pair of them: sealed,
+  attributed links, and signed rows carried as bytes to the audience
+  the store names.
+- Edge consumes CIRISVerify for the handshake, the seal and the room
+  key wraps (`ciris-crypto`), and CIRISPersist through one port
+  (`src/store_port.rs`) for every question about a row: admission,
+  audience, held rows, routes. It is a *consumer* of both authorities,
+  never a re-implementer. The server signs a node's rows and calls
+  persist's producers.
+- **CIRIS 3.0 critical path (historical):** `CIRISVerify#27 →
+  CIRISPersist rooting → CIRISEdge resolver → fleet enforcement`. The
+  authenticated `PeerResolver` (CIRISEdge#15, shipped v0.4.0) was the
+  CIRISEdge node of that path; in 47 its role is link attribution
+  against the store's route row.
+- **The 47 critical path:** kernel 0.5.1, then a persist v62 candidate
+  on it, then edge 47 on that candidate, then server 0.6, then the
+  ceremony and persist v62.1, then the agent and the client
+  (`FSD/EDGE_47_CLEAN_MESH.md` §3).
 - The Reticulum stack is Leviculum, consumed from the
   `CIRISAI/leviculum` fork — a CIRIS-maintained fork that strips
   upstream's dead integ-harness submodules so the repo resolves as a
@@ -539,7 +486,23 @@ and intentionally does not touch the substrate today. Together these
 fields make CIRISEdge legibly compliant with the CIRIS 3.0 protocol
 surface, in the AGPL letter as well as the apophatic spirit of §1.4.
 
+*47 note:* the paragraph above records the released line. The
+`testimonial_witness` and `key_boundary:{scope}` fields were members of
+the signed JSON envelope, which 47 removes; their JSON wire forms are
+retired by the steward (`FSD/EDGE_47_CLEAN_MESH.md` §9). The same members
+now sit on the row, and the store's audience answer enforces scope. Edge
+still carries every witness a higher tier signs, verbatim, because it
+carries every row as bytes and interprets none.
+
 ## 11. Architectural surfaces shipped v0.5.0 → v1.0.0 GA
+
+*47 note:* this section is the record of the released line. None of the
+files it cites is in the 47 tree. The link lifecycle and the canonical-peer
+invariant return in other forms (`docs/FEATURES.md` sections 1 and 3); the
+HTTPS transport, the UniFFI and PyO3 surfaces, cohort-scope enforcement in
+edge, the trust short-circuit and the L0/L1 `AgentMode` vocabulary are
+removed. Forwarding for others (transport-node mode) is in 47, off by
+default; CIRISEdge#1053 rules it on for an owned node.
 
 **v1.0.0 GA — Agent 3.0 / CEWP**: CIRISEdge ships as the **federation
 transport tier of the seven-repo CIRIS Epistemic Web Platform** (CEWP)
@@ -811,6 +774,15 @@ implementation file:
 
 ## 12. Holonomic federation seal (v4.0)
 
+*47 note:* this section is the record of the released line. The steward
+retired the holonomic set in edge on 2026-11-29 (the census, the wholeness
+witness, the source-count gate, consent decay), and the fountain swarm with
+it; the deterministic ALM topology is owed after day one
+(CIRISEdge#1057). Nothing in 47 serves these yet: their functions over rows
+are kernel candidates for the steward to schedule, and the old code and its
+conformance vectors stay reachable at `138f5afa`
+(`FSD/EDGE_47_CLEAN_MESH.md` §9).
+
 **v4.0 = CEWP-1.0 — the CEWP holonomic federation seal.**
 
 The v0.5.0 → v3.10.0 progression assembled the substrate; v4.0 seals
@@ -889,6 +861,17 @@ is the ethical + wire authority above this MISSION. Edge is the
 Constitution's normative claims, but a substrate whose every API,
 threat-model assertion, and refusal must trace to a Constitutional
 section. This section is the explicit cross-reference.
+
+*47 note:* the principles below stand. Several surfaces the tables cite
+are not in the 47 tree: `recursive_trust_bootstrap`, `swarm_rarity`,
+`WholenessWitness` and the holonomic substrate (retired in edge, §12),
+`scope_privacy`, `CohortScope`, `DirectoryCache` (retired), and
+`mls::welcome_wrap` and `mls::scope_state` (MLS is not used on day one;
+the code is carried unwired on `s47/rooms`). Rooting and admission are the
+store's answers in 47, and no edge code path has a "trusted bootstrap peer"
+shortcut because edge admits nothing itself. The current Constitution
+pin for 47 is `v1.0-rc23-pre5`; how 47 meets it is audited in
+`FSD/EDGE_47_CC_OBLIGATIONS.md` on the planning branch.
 
 ### M-1 — the apex this substrate serves
 
@@ -990,8 +973,8 @@ treatment of constitutional-discipline adversaries.
 A working document, not a release artifact. Update it whenever:
 
 - A module in `src/` is added or its contract changes
-- A transport is added (`Transport` impl) or the medium set changes
-- The `EdgeEnvelope` / `SchemaVersion` / attestation encoding in §3
+- A link layer is added (`LinkLayer` impl) or the medium set changes
+- A frame layout, the request proof preimage, or a domain label in §3
   changes shape
 - A trait in §2 is added or its contract changes
 - An `OQ-*` resolution or a `THREAT_MODEL.md` `AV-*` verdict changes
@@ -1011,8 +994,10 @@ code.
 - [ciris.ai/mdd](https://ciris.ai/mdd) — Mission Driven Development methodology
 - `~/CIRISAgent/ACCORD.md` — Meta-Goal M-1 + the six principles (canonical)
 - `~/CIRISAgent/FSD/PROOF_OF_BENEFIT_FEDERATION.md` — the federation primitive + N_eff
-- `FSD/CIRIS_EDGE.md` — full functional spec
-- `FSD/EDGE_OUTBOUND_QUEUE.md` — the durable-send substrate contract
+- `docs/FEATURES.md`: every feature 47 has, and where each stands
+- `docs/ARCHITECTURE.md`: the 47 layering and its rules
+- `FSD/EDGE_47_CLEAN_MESH.md` (planning branch): the 47 plan and rulings
+- `FSD/CIRIS_EDGE.md`: the released line's functional spec
 - `FSD/OPEN_QUESTIONS.md` — the OQ decision register
 - `docs/THREAT_MODEL.md` — adversary model + AV-* attack vectors
 - `README.md` — crate status + the consume-from-Rust surface
