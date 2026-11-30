@@ -45,8 +45,9 @@
 //! * After `LinkDown`, answers to actions issued before it are dropped, not
 //!   fed. A new link starts clean.
 //! * A `Have` frame has no acknowledgement and a link can break with one
-//!   undelivered. So the session re-advertises each fresh page once, after
-//!   `readvertise_ms`, and on `LinkDown` it rewinds the cursor to the oldest
+//!   undelivered. So the session re-advertises every advertised page again and again, at
+//!   a doubling interval (`readvertise_ms` up to `readvertise_max_ms`, for as
+//!   long as the session lives), and on `LinkDown` it rewinds the cursor to the oldest
 //!   page not yet re-advertised. Re-advertising is cheap: a peer that holds
 //!   the row answers nothing.
 //! * Call [`PeerSession::accepting`] before handing over a frame. When it is
@@ -148,6 +149,10 @@ pub struct ReplicateConfig {
     /// How long after a fresh page the session re-advertises it, in
     /// milliseconds.
     pub readvertise_ms: u64,
+    /// The longest wait between repeated re-advertisements, in milliseconds.
+    /// The interval doubles from `readvertise_ms` up to this and restarts
+    /// from `readvertise_ms` after `LinkUp`. It never stops.
+    pub readvertise_max_ms: u64,
 }
 
 impl Default for ReplicateConfig {
@@ -169,6 +174,7 @@ impl Default for ReplicateConfig {
             waiting_retry_ms: 1_000,
             serve_miss_retry_ms: 1_000,
             readvertise_ms: 30_000,
+            readvertise_max_ms: 600_000,
         }
     }
 }
@@ -376,6 +382,13 @@ pub struct PeerSession {
     cursor: Option<Cursor>,
     high_water: Option<Cursor>,
     unrefreshed: Option<(u64, Option<Cursor>)>,
+    /// Where the repeating re-advertisement pass starts: the first page this
+    /// session ever advertised. A peer that holds a row never answers a
+    /// `Have`, so a lost `Have` cannot be told from an unwanted one.
+    readv_from: Option<Cursor>,
+    readv_started: bool,
+    readv_due: u64,
+    readv_interval: u64,
     #[allow(clippy::option_option)]
     drop_rewind: Option<Option<Cursor>>,
     drop_rewind_at: u64,
@@ -416,6 +429,10 @@ impl PeerSession {
             cursor: None,
             high_water: None,
             unrefreshed: None,
+            readv_from: None,
+            readv_started: false,
+            readv_due: 0,
+            readv_interval: 0,
             drop_rewind: None,
             drop_rewind_at: 0,
             rewind_due: false,
@@ -510,6 +527,8 @@ impl PeerSession {
     fn link_up(&mut self, now_ms: u64, a: &mut Vec<Action>) {
         self.now = self.now.max(now_ms);
         self.link_up = true;
+        self.readv_interval = self.cfg.readvertise_ms;
+        self.readv_due = self.now.saturating_add(self.readv_interval);
         self.feed_more = true;
         self.feed_inflight = false;
         self.page = None;
@@ -563,13 +582,21 @@ impl PeerSession {
         {
             self.rewind_due = true;
         }
-        // Re-advertise the oldest fresh pages once.
-        if self.page.is_none() && !self.feed_inflight {
-            if let Some((at, before)) = self.unrefreshed {
-                if self.now.saturating_sub(at) >= self.cfg.readvertise_ms {
-                    self.rewind(before, a);
-                }
-            }
+        // Re-advertise every advertised page again and again, at a doubling
+        // interval capped at `readvertise_max_ms`, for as long as the session
+        // lives. The feed is re-read and `may_receive` asked again each time.
+        if self.readv_started
+            && self.page.is_none()
+            && !self.feed_inflight
+            && self.now >= self.readv_due
+        {
+            let from = self.readv_from;
+            self.rewind(from, a);
+            self.readv_interval = self.readv_interval.saturating_mul(2).clamp(
+                self.cfg.readvertise_ms,
+                self.cfg.readvertise_max_ms.max(self.cfg.readvertise_ms),
+            );
+            self.readv_due = self.now.saturating_add(self.readv_interval);
         }
         self.release_due_owed();
         // Wants with no answer.
@@ -794,6 +821,12 @@ impl PeerSession {
         self.out_have.extend(page.yes);
         self.cursor = Some(page.last);
         self.feed_more = page.more;
+        if !self.readv_started {
+            self.readv_started = true;
+            self.readv_from = page.before;
+            self.readv_interval = self.cfg.readvertise_ms;
+            self.readv_due = self.now.saturating_add(self.readv_interval);
+        }
         if self.high_water.is_none_or(|h| page.last > h) {
             self.high_water = Some(page.last);
             if self.unrefreshed.is_none() {
@@ -889,7 +922,10 @@ impl PeerSession {
                 break;
             };
             // A first want waits while the owed set is full; a re-want never.
-            if attempts == 0 && self.owed.len() + self.wanted.len() >= self.cfg.max_owed {
+            // Only owed wants that are DUE now hold back a first want; ones
+            // sleeping on a backoff do not (FirstWantsNotStarved).
+            let due_owed = self.owed.values().filter(|o| o.due_ms <= self.now).count();
+            if attempts == 0 && due_owed >= self.cfg.max_owed {
                 held_back.push((id, attempts));
                 continue;
             }
@@ -926,6 +962,24 @@ impl PeerSession {
         let attempts = attempts.saturating_add(1);
         if attempts == self.cfg.max_retries {
             count(a, TOKEN_ROW_SLOW);
+        }
+        if self.owed.len() >= self.cfg.max_owed && !self.owed.contains_key(&id) {
+            // The owed set is full of sleepers. Nothing is dropped: keep the
+            // want in flight and try it again in place at the maximum backoff.
+            let wait = self.cfg.max_retry_ms;
+            self.wanted.insert(
+                id,
+                WantState {
+                    sent_at: self
+                        .now
+                        .saturating_add(wait)
+                        .saturating_sub(self.cfg.want_timeout_ms),
+                    attempts,
+                    retried: false,
+                    applying: Vec::new(),
+                },
+            );
+            return;
         }
         self.owed.insert(
             id,
@@ -1213,8 +1267,8 @@ impl PeerSession {
         if self.drop_rewind.is_some() {
             note(self.drop_rewind_at.saturating_add(self.cfg.readvertise_ms));
         }
-        if let Some((at, _)) = self.unrefreshed {
-            note(at.saturating_add(self.cfg.readvertise_ms));
+        if self.readv_started {
+            note(self.readv_due);
         }
         t
     }
@@ -1271,6 +1325,7 @@ mod tests {
     fn fast() -> ReplicateConfig {
         ReplicateConfig {
             readvertise_ms: 2_000,
+            readvertise_max_ms: 8_000,
             want_timeout_ms: 3_000,
             waiting_retry_ms: 500,
             min_retry_ms: 100,
@@ -1510,22 +1565,29 @@ mod tests {
             }
         }
 
-        /// Deliver everything, then tick, until 15 quiet ticks in a row.
+        /// Deliver everything, then tick, until 15 quiet ticks in a row. A
+        /// tick is quiet when nothing but a repeated `Have` was sent: those
+        /// never stop, by design.
         fn settle(&mut self) {
             let mut quiet = 0;
             for _ in 0..4_000 {
+                let mark = self.log.len();
                 self.drain();
                 self.now += 1_000;
                 let now_ms = self.now;
                 self.feed(A, Event::Tick { now_ms });
                 self.feed(B, Event::Tick { now_ms });
-                if self.wire.is_empty() {
+                self.drain();
+                let busy = self.log[mark..]
+                    .iter()
+                    .any(|(_, f)| !matches!(f, Frame::Have { .. }));
+                if busy {
+                    quiet = 0;
+                } else {
                     quiet += 1;
                     if quiet >= 15 {
                         return;
                     }
-                } else {
-                    quiet = 0;
                 }
             }
             panic!("did not settle");
@@ -1856,7 +1918,7 @@ mod tests {
 
     /// Catches an advertiser that stalls behind permanently Waiting items,
     /// or that loses them when the retry set overflows.
-    /// Spec: EveryWaitingIsRetried; advertising never stalls.
+    /// Model property: AdvertisingNeverStalls, EveryWaitingIsRetried.
     #[test]
     fn a_retry_set_full_of_waiting_items_never_stalls_advertising_and_loses_nothing() {
         let cfg = ReplicateConfig {
@@ -1893,8 +1955,8 @@ mod tests {
 
     /// Catches a want that is dropped on timeout: the want, its retry and the
     /// re-advertised Have are all lost, and the row must still arrive.
-    /// Spec: Converges under loss (Replication.tla, EnvLose); a wanted
-    /// statement is never forgotten.
+    /// Model property: NoAdvertisedRowAbandoned, EveryWaitingIsRetried (a
+    /// wanted statement is never forgotten); Converges under loss.
     #[test]
     fn a_row_arrives_after_its_want_its_retry_and_its_re_advertised_have_are_lost() {
         let mut net = Net::new();
@@ -1922,7 +1984,8 @@ mod tests {
 
     /// Catches a Miss that is given up on: a server that answers Miss six
     /// times and then serves must still deliver the row.
-    /// Spec: a Miss is "not available now", never permanent.
+    /// Model property: NoAdvertisedRowAbandoned (a Miss is "not available
+    /// now", never permanent).
     #[test]
     fn a_server_that_misses_six_times_and_then_serves_still_delivers_the_row() {
         let mut s = PeerSession::new(peer_a(), fast());
@@ -2137,5 +2200,73 @@ mod tests {
         let wants = net.wants_naming(B, stuck_id);
         assert!((2..=60).contains(&wants), "{wants}");
         assert!(net.n[B].store.counters().waiting <= 60);
+    }
+
+    /// Catches a re-advertisement that stops after one copy: with the first
+    /// THREE `Have`s that name a row lost, the row must still arrive, because
+    /// a peer that holds a row never answers a `Have` so a lost one cannot be
+    /// told from an unwanted one.
+    /// Model property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_row_still_arrives_when_the_first_three_haves_naming_it_are_lost() {
+        let mut net = Net::new();
+        let (id, _) = net.put(A, b"advertised and lost");
+        net.rules.push(DropRule {
+            from: A,
+            want: false,
+            id,
+            skip: 0,
+            remaining: 3,
+        });
+        net.link_up();
+        net.run_ticks(60);
+        assert!(net.ids(B).contains(&id));
+        let haves = net
+            .log
+            .iter()
+            .filter(|(w, f)| *w == A && matches!(f, Frame::Have { .. }) && names(f, id))
+            .count();
+        assert!(haves >= 4, "{haves}");
+        // The interval is capped, so a long quiet session sends a bounded
+        // number of copies: not zero, not one per tick.
+        assert!(haves <= 20, "{haves}");
+    }
+
+    /// Catches long-sleeping owed wants that starve first wants for new rows.
+    /// More statements wait forever than `max_owed` holds; 20 new rows must
+    /// still all be wanted and arrive, and nothing is dropped.
+    /// Model property: FirstWantsNotStarved.
+    #[test]
+    fn statements_that_wait_forever_do_not_starve_first_wants_for_new_rows() {
+        let cfg = ReplicateConfig {
+            max_owed: 3,
+            min_retry_ms: 200_000,
+            max_retry_ms: 300_000,
+            ..fast()
+        };
+        let mut net = Net::with(IdRule::Sha256, fast(), cfg);
+        let never = net.n[A].store.ids_for(b"never arrives").unwrap().1;
+        let mut stuck = Vec::new();
+        for i in 0..6u8 {
+            let bytes = [b's', i, 9];
+            let row = net.n[A].store.ids_for(&bytes).unwrap().1;
+            net.n[B]
+                .store
+                .wait_until(row, crate::store_port::WaitKind::MissingRow(never));
+            stuck.push(net.put(A, &bytes).0);
+        }
+        net.link_up();
+        net.run_ticks(15);
+        for i in 0..20u8 {
+            net.put(A, &[b'n', i, 3]);
+        }
+        net.run_ticks(40);
+        assert_eq!(net.ids(B).len(), 20, "all the new rows arrive");
+        assert!(net.max_owed[B] <= 3, "{}", net.max_owed[B]);
+        // Every stuck statement is still owed or in flight: none was dropped.
+        assert_eq!(net.n[B].s.owed() + net.n[B].s.in_flight(), 6);
+        for id in stuck {
+            assert!(net.wants_naming(B, id) >= 1);
+        }
     }
 }
