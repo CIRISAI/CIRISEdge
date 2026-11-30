@@ -73,9 +73,7 @@ use super::request::{
 };
 use super::wire::accord_budget::AccordBudgetHook;
 use super::wire::direct::{CountFn, DirectNotice, DirectWire, DirectWireConfig};
-use super::wire::pairing::{
-    PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent, Verdict,
-};
+use super::wire::pairing::{PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent};
 use crate::store_port::{PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort};
 
 /// Count: a frame for replication was dropped because its task is behind.
