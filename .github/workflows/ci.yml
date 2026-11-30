@@ -36,6 +36,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: cargo clippy
         run: cargo clippy --all-targets --features "transport-reticulum mesh-harness test-anchor" -- -D warnings
+      - name: cargo clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo clippy (transport-reticulum)
+        run: cargo clippy --all-targets --features transport-reticulum -- -D warnings
+      - name: cargo clippy (three features + rooms-mls)
+        run: cargo clippy --all-targets --features "transport-reticulum mesh-harness test-anchor rooms-mls" -- -D warnings
 
   test:
     name: lib tests
