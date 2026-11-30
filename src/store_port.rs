@@ -423,6 +423,12 @@ pub struct FeedItem {
     pub class: u8,
 }
 
+/// The id of an object: exactly 32 bytes. An object is a group of statements
+/// the store admits whole, in one call, all or nothing (a bundle). The store
+/// names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId(pub [u8; 32]);
+
 /// One statement of the accord set. The STORE sets `rank` and `kind` and
 /// decides the order; edge never derives either and never branches on them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -431,6 +437,10 @@ pub struct AccordItem {
     pub statement_id: StatementId,
     /// The row it belongs to; `None` for a bundle, which is not a row.
     pub row_id: Option<RowId>,
+    /// The object it belongs to: `Some` for a bundle statement (and then
+    /// `row_id` is `None`). Consecutive items with the same object id are one
+    /// object and travel in one frame.
+    pub object_id: Option<ObjectId>,
     /// The signed statement, exactly as held.
     pub bytes: Arc<[u8]>,
     /// Serving rank: 0 is a bundle or a halt, higher is the rest. Opaque.
@@ -750,6 +760,22 @@ pub trait StorePort: Send + Sync + 'static {
 
     /// The route the store holds for a node, if any.
     async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError>;
+
+    /// Admit an object whole: all its statements in one list (any order),
+    /// all or nothing. The store never splits it and edge never inspects the
+    /// statements. A retryable wait (a cited row neither in the list nor held)
+    /// is `PutOutcome::Waiting`; a terminal no is `Refused`. The default
+    /// answers `Unavailable`: a store with no such door.
+    async fn apply_object(
+        &self,
+        from: &PeerRef,
+        statements: &[Arc<[u8]>],
+    ) -> Result<PutOutcome, PortError> {
+        let _ = (from, statements);
+        Err(PortError::Unavailable(
+            "apply_object not provided".to_owned(),
+        ))
+    }
 
     /// The accord set a node hands the other end first on a new link: the
     /// bundle and holder records the receiver needs to verify, then the accord
