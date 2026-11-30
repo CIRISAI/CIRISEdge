@@ -25,6 +25,9 @@ pub const MAX_STATEMENT_LEN: usize = 1 << 20;
 pub const MAX_KEY_RECORD_LEN: usize = 16 * 1024;
 /// Longest opaque request or response payload, in bytes.
 pub const MAX_OPAQUE_PAYLOAD: usize = 8 * 1024;
+/// Longest `Call` frame body, in bytes: a whole 8,192-byte stream key binding
+/// and its message prefix, with room to spare.
+pub const MAX_CALL_FRAME_LEN: usize = 8192 + 16;
 /// Longest request proof, in bytes.
 pub const MAX_PROOF_LEN: usize = 8 * 1024;
 /// Longest recipient key id in a request proof preimage, in bytes.
@@ -67,6 +70,8 @@ pub const MISS_MAGIC: [u8; 4] = *b"CMIS";
 pub const REQUEST_MAGIC: [u8; 4] = *b"CREQ";
 /// Magic of a `Response` frame.
 pub const RESPONSE_MAGIC: [u8; 4] = *b"CRSP";
+/// Magic of a `Call` frame.
+pub const CALL_MAGIC: [u8; 4] = *b"CCAL";
 
 /// Magic of a `Sealed` frame.
 pub const SEALED_MAGIC: [u8; 4] = *b"CSEV";
@@ -94,7 +99,7 @@ pub const MAX_RECIPIENTS_PER_FRAME: usize = 64;
 /// Domain label that opens a request proof preimage.
 pub const REQUEST_PROOF_LABEL: &[u8] = b"ciris-edge/mesh-request/v1";
 
-const ALL_MAGICS: [[u8; 4]; 10] = [
+const ALL_MAGICS: [[u8; 4]; 11] = [
     HELLO_MAGIC,
     HAVE_MAGIC,
     WANT_MAGIC,
@@ -105,6 +110,7 @@ const ALL_MAGICS: [[u8; 4]; 10] = [
     SEALED_MAGIC,
     SEALED_ACK_MAGIC,
     SEALED_RECIPIENTS_MAGIC,
+    CALL_MAGIC,
 ];
 
 /// The id of one signed statement: exactly 32 bytes.
@@ -298,6 +304,12 @@ pub enum Frame {
         /// Up to `MAX_RECIPIENTS_PER_FRAME` ids, no repeats.
         recipients: Vec<[u8; RECIPIENT_LEN]>,
     },
+    /// One call message, carried whole and reliable. This module never looks
+    /// inside it: the call layer owns the layout.
+    Call {
+        /// One to `MAX_CALL_FRAME_LEN` bytes.
+        bytes: Vec<u8>,
+    },
 }
 
 impl std::fmt::Debug for Frame {
@@ -375,6 +387,10 @@ impl std::fmt::Debug for Frame {
             Frame::SealedRecipients { recipients } => f
                 .debug_struct("SealedRecipients")
                 .field("recipients", recipients)
+                .finish(),
+            Frame::Call { bytes } => f
+                .debug_struct("Call")
+                .field("bytes_len", &bytes.len())
                 .finish(),
         }
     }
@@ -763,6 +779,10 @@ impl Frame {
                     out.extend_from_slice(r);
                 }
             }
+            Frame::Call { bytes } => {
+                put_header(out, CALL_MAGIC);
+                put_blob16(out, bytes, MAX_CALL_FRAME_LEN, true, "call")?;
+            }
         }
         Ok(())
     }
@@ -788,6 +808,7 @@ impl Frame {
             Frame::Sealed { .. } => "mesh_sealed",
             Frame::SealedAck { .. } => "mesh_sealed_ack",
             Frame::SealedRecipients { .. } => "mesh_sealed_recipients",
+            Frame::Call { .. } => "mesh_call",
         }
     }
 
@@ -908,6 +929,9 @@ impl Frame {
                 }
                 Frame::SealedRecipients { recipients }
             }
+            CALL_MAGIC => Frame::Call {
+                bytes: cur.blob16(MAX_CALL_FRAME_LEN, true, "call")?,
+            },
             _ => return Err(DecodeError::UnknownMagic),
         };
         if !cur.rest.is_empty() {
@@ -1060,6 +1084,10 @@ impl<'a> Cursor<'a> {
 }
 
 // ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+#[path = "frame_call_tests.rs"]
+mod call_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
