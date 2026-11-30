@@ -1051,6 +1051,47 @@ impl Rooms {
         self.persist(room).await
     }
 
+    /// The rooms this node holds any key for, sorted, without duplicates, read
+    /// from the keys LOADED now (every stored room up to [`MAX_LOADED_ROOMS`], plus
+    /// any loaded on demand). Synchronous: a lock, one pass over the loaded rooms,
+    /// and a sort, with no store read. A room whose keys were all deleted is not
+    /// listed. When [`Rooms::unloaded_rooms`] is not zero some stored rooms are not
+    /// in this list: use [`Rooms::all_room_ids`] for the complete answer.
+    #[must_use]
+    pub fn room_ids(&self) -> Vec<RoomId> {
+        let mut ids: Vec<String> = self
+            .lock()
+            .iter()
+            .filter(|(_, r)| !r.entries.is_empty())
+            .map(|(room, _)| room.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids.into_iter().map(RoomId).collect()
+    }
+
+    /// Every room the store holds a key for, sorted: the loaded rooms and the
+    /// stored rooms beyond the load bound. Async because it lists the store's
+    /// key space once (one `list` call, and a decode of each stored room not yet
+    /// loaded to see that it is not empty); it loads nothing.
+    ///
+    /// # Errors
+    /// A store fault or corrupt stored state.
+    pub async fn all_room_ids(&self) -> Result<Vec<RoomId>, RoomsError> {
+        let mut ids: Vec<String> = self.room_ids().into_iter().map(|r| r.0).collect();
+        if self.unloaded > 0 {
+            for (k, v) in self.state.list(NS, b"").await? {
+                let room = String::from_utf8(k).map_err(|_| RoomsError::StateCorrupt)?;
+                if !self.lock().contains_key(&room) && !decode(&v)?.entries.is_empty() {
+                    ids.push(room);
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        Ok(ids.into_iter().map(RoomId).collect())
+    }
+
     /// The epoch for `minter`'s NEXT mint in `room`: one more than the greatest
     /// epoch held under that minter (this device counts its own epochs), 1 if none.
     #[must_use]
@@ -2188,6 +2229,35 @@ mod tests {
                 .unwrap_err(),
             RoomsError::KeyNotHeld
         );
+    }
+
+    #[tokio::test]
+    async fn the_rooms_a_node_holds_keys_for_are_listed_sorted_and_without_duplicates() {
+        let (a, s) = fresh().await;
+        assert!(a.room_ids().is_empty());
+        for r in ["room-b", "room-a", "room-c"] {
+            a.mint(&RoomId(r.into()), "dev", 1, 0).await.unwrap();
+        }
+        // A second key in one room is not a second entry.
+        a.mint(&RoomId("room-a".into()), "dev", 2, 0).await.unwrap();
+        let want: Vec<RoomId> = ["room-a", "room-b", "room-c"]
+            .iter()
+            .map(|r| RoomId((*r).into()))
+            .collect();
+        assert_eq!(a.room_ids(), want);
+        // A room touched but holding no key is not listed.
+        a.ensure_loaded(&RoomId("room-empty".into())).await.unwrap();
+        assert_eq!(a.room_ids(), want);
+        // After a restart the same list comes back from the store.
+        drop(a);
+        let b = rooms_over(&s).await;
+        assert_eq!(b.room_ids(), want);
+        assert_eq!(b.all_room_ids().await.unwrap(), want);
+        // Beyond the load bound the sync list is partial and `all_room_ids` is whole.
+        let c = Rooms::open_store_bounded(s.clone(), 1).await.unwrap();
+        assert_eq!(c.unloaded_rooms(), 2);
+        assert_eq!(c.room_ids().len(), 1);
+        assert_eq!(c.all_room_ids().await.unwrap(), want);
     }
 
     #[tokio::test]
