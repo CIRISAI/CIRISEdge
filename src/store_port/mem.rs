@@ -16,8 +16,8 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Audience, Cursor, FeedItem, MayReceive, NodeRoute, Page, PeerRef, PortError, PutOutcome,
-    RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
+    AccordItem, Audience, Cursor, FeedItem, MayReceive, NodeRoute, Page, PeerRef, PortError,
+    PutOutcome, RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -511,6 +511,32 @@ impl StorePort for MemStore {
         let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
         let more = it.next().is_some();
         Ok(Page { items, more })
+    }
+
+    async fn accord_set(&self) -> Result<Vec<AccordItem>, PortError> {
+        // The in-memory store has no bundle records: its accord set is its
+        // admitted class 0 statements, in feed order.
+        let g = self.lock();
+        let mut out = Vec::new();
+        for item in g.feed.values().filter(|i| i.class == 0) {
+            let admitted = g
+                .rows
+                .get(&item.row_id)
+                .is_some_and(|r| matches!(r.state, State::Admitted));
+            let bytes = g
+                .rows
+                .get(&item.row_id)
+                .and_then(|r| r.statements.iter().find(|(id, _)| *id == item.statement_id))
+                .map(|(_, b)| Arc::clone(b));
+            if let (true, Some(bytes)) = (admitted, bytes) {
+                out.push(AccordItem {
+                    row_id: item.row_id,
+                    statement_id: item.statement_id,
+                    bytes,
+                });
+            }
+        }
+        Ok(out)
     }
 
     async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError> {

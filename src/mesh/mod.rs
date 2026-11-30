@@ -4,6 +4,7 @@
 //! carries no signature of its own. A statement is a signed row held as
 //! opaque bytes; nothing in this module looks inside one.
 
+pub mod accord;
 pub mod driver;
 pub mod frame;
 pub mod handshake;

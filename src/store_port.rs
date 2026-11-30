@@ -219,6 +219,17 @@ pub struct FeedItem {
     pub class: u8,
 }
 
+/// One statement of the accord set, with its ids and its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccordItem {
+    /// The row the statement belongs to.
+    pub row_id: RowId,
+    /// The statement's id.
+    pub statement_id: StatementId,
+    /// The signed statement, exactly as held.
+    pub bytes: Arc<[u8]>,
+}
+
 /// One page of the store's feed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Page {
@@ -307,6 +318,16 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = (class, cursor, limit);
         Err(PortError::Unavailable(
             "no per-class feed on this store".into(),
+        ))
+    }
+
+    /// The accord set: the bundle and holder records needed to verify, then
+    /// the accord rows in force (class 0), in the order they should ride the
+    /// first frames of a link. The store decides what is in it. The default
+    /// answers `Unavailable`: a store with no such read yet (persist owes it).
+    async fn accord_set(&self) -> Result<Vec<AccordItem>, PortError> {
+        Err(PortError::Unavailable(
+            "no accord_set read on this store".into(),
         ))
     }
 
