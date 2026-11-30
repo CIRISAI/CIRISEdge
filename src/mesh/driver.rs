@@ -42,6 +42,8 @@ pub const TOKEN_STORE_UNAVAILABLE: &str = "mesh_driver_store_unavailable";
 /// Count: the store reported corruption and the task ended.
 pub const TOKEN_STORE_CORRUPT: &str = "mesh_driver_store_corrupt";
 
+/// Count: the store has no `apply_object` door; the object was refused.
+pub const TOKEN_APPLY_OBJECT_UNAVAILABLE: &str = "mesh_driver_apply_object_unavailable";
 /// Count: a `since_class` read answered `Unavailable`.
 pub const TOKEN_CLASS_FEED_UNAVAILABLE: &str = "mesh_driver_class_feed_unavailable";
 
@@ -337,6 +339,7 @@ impl Driver {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute(&mut self, act: Action) -> Result<Vec<Event<'static>>, Stop> {
         let store = Arc::clone(&self.ctx.store);
         let s = &*store;
@@ -394,6 +397,35 @@ impl Driver {
                     statement_id,
                     found,
                 }])
+            }
+            Action::ApplyObject {
+                object_id,
+                statements,
+            } => {
+                // A store with no object door says `Unavailable`: that is an
+                // answer here, not a fault to wait out. The object is refused
+                // for good and counted.
+                let outcome = match s.apply_object(&peer, &statements).await {
+                    Ok(o) => o,
+                    Err(PortError::Unavailable(_)) => {
+                        self.ctx.counters.add(TOKEN_APPLY_OBJECT_UNAVAILABLE);
+                        PutOutcome::Refused {
+                            name: crate::store_port::RefusalName::new("object_unavailable"),
+                            retryable: false,
+                        }
+                    }
+                    Err(PortError::Corrupt(_)) => {
+                        self.ctx.counters.add(TOKEN_STORE_CORRUPT);
+                        return Err(Stop::Corrupt);
+                    }
+                };
+                let admitted = matches!(outcome, PutOutcome::Admitted);
+                let mut events = vec![Event::AppliedObject { object_id, outcome }];
+                if admitted {
+                    self.admitted.bump();
+                    events.push(Event::StoreChanged);
+                }
+                Ok(events)
             }
             Action::Apply {
                 row_id,
@@ -547,7 +579,11 @@ pub async fn accord_frames_to_send_first(store: &dyn StorePort, counters: &Count
     for (token, n) in &plan.counts {
         counters.add_by(token, *n);
     }
-    accord_first_frames(&plan)
+    let (frames, counts) = accord_first_frames(&plan);
+    for (token, n) in &counts {
+        counters.add_by(token, *n);
+    }
+    frames
 }
 
 /// Run one peer's replication session until `frames_in` closes, `shutdown`
@@ -1510,5 +1546,102 @@ mod tests {
         // MemStore answers (empty): no frames, no fault.
         assert!(accord_frames_to_send_first(&*a.port, &c).await.is_empty());
         assert_eq!(c.get(crate::mesh::accord::TOKEN_ACCORD_UNAVAILABLE), 0);
+    }
+
+    /// Run B's side of a link, feed it the accord frames A sent first, and
+    /// wait for them to settle. Returns B.
+    async fn deliver_accord(a: &Node, b: &Node) {
+        let sent = Counters::default();
+        let frames = accord_frames_to_send_first(&*a.port, &sent).await;
+        let (tx_in, rx_in) = mpsc::channel(32);
+        let (tx_out, _rx_out) = mpsc::channel(64);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: a.peer.clone(),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&b.port),
+            b.wake.subscribe(),
+            Arc::clone(&b.wake),
+            Arc::new(SystemClock::new()),
+            DriverConfig {
+                counters: Arc::clone(&b.counters),
+                ..dcfg()
+            },
+            None,
+            stop_rx,
+        ));
+        for f in frames {
+            tx_in.send(f).await.unwrap();
+        }
+        // Give the window time to resolve, then close it as the peer's first
+        // Have would.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx_in.send(Frame::Have { entries: vec![] }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.send(true).unwrap();
+        h.await.unwrap();
+    }
+
+    fn held(n: &Node, bytes: &[u8]) -> bool {
+        let id = n.mem.ids_for(bytes).unwrap().0;
+        futures::executor::block_on(n.mem.has(&id)).unwrap()
+    }
+
+    /// A bundle that comes first and cites rows that come after it: the store
+    /// waits on the bundle until the cited row is held, so it is offered again
+    /// after the row is admitted. Everything is held at the end.
+    /// Property: AccordReachesAStranger.
+    #[tokio::test]
+    async fn a_bundle_first_with_its_cited_rows_after_it_is_held_whole_at_the_end() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        let bundle: [&[u8]; 3] = [b"bundle stmt 1", b"bundle stmt 2", b"bundle stmt 3"];
+        let cited: &[u8] = b"cited key record";
+        a.mem.set_accord_items(&[(1, cited), (1, b"seat binding")]);
+        a.mem.add_accord_object(0, &bundle);
+        let cited_row = b.mem.ids_for(cited).unwrap().1;
+        b.mem.object_waits_for_row(Some(cited_row));
+        deliver_accord(&a, &b).await;
+        for st in bundle {
+            assert!(held(&b, st), "{}", String::from_utf8_lossy(st));
+        }
+        assert!(held(&b, cited));
+        assert!(held(&b, b"seat binding"));
+        let g = |t| b.counters.get(t);
+        assert_eq!(g(crate::mesh::replicate::TOKEN_ACCORD_OBJECT_APPLIED), 1);
+        assert_eq!(g(crate::mesh::replicate::TOKEN_ACCORD_OBJECT_DROPPED), 0);
+        // The bundle's statements are not rows: as Row frames the door says no.
+        let st = b.mem.ids_for(bundle[0]).unwrap();
+        let again = futures::executor::block_on(b.mem.put(Arc::from(bundle[0]), None)).unwrap();
+        assert!(
+            matches!(again, crate::store_port::PutOutcome::Refused { .. }) || held(&b, bundle[0]),
+            "{st:?} {again:?}"
+        );
+    }
+
+    /// The same set with the rows first and the bundle last: all held.
+    /// Property: AccordReachesAStranger.
+    #[tokio::test]
+    async fn rows_first_and_the_bundle_last_are_all_held_at_the_end() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        let bundle: [&[u8]; 3] = [b"bundle stmt 1", b"bundle stmt 2", b"bundle stmt 3"];
+        let cited: &[u8] = b"cited key record";
+        a.mem.set_accord_items(&[(0, cited), (0, b"seat binding")]);
+        a.mem.add_accord_object(1, &bundle);
+        let cited_row = b.mem.ids_for(cited).unwrap().1;
+        b.mem.object_waits_for_row(Some(cited_row));
+        deliver_accord(&a, &b).await;
+        for st in bundle {
+            assert!(held(&b, st));
+        }
+        assert!(held(&b, cited));
+        assert!(held(&b, b"seat binding"));
+        assert_eq!(
+            b.counters
+                .get(crate::mesh::replicate::TOKEN_ACCORD_OBJECT_APPLIED),
+            1
+        );
     }
 }

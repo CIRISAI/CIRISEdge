@@ -63,7 +63,7 @@ use std::sync::Arc;
 
 use super::frame::{self, Frame, MAX_IDS_PER_FRAME, MAX_STATEMENT_LEN};
 use crate::store_port::{
-    Cursor, FeedItem, MayReceive, PeerRef, PutOutcome, RowId, Statement, StatementId,
+    Cursor, FeedItem, MayReceive, ObjectId, PeerRef, PutOutcome, RowId, Statement, StatementId,
 };
 
 /// Count: an advertised-or-not decision was `No`, so nothing was sent.
@@ -145,10 +145,28 @@ pub const TOKEN_WANT_AFTER_WAIT: &str = "mesh_want_after_wait";
 /// (the new door keeps it and admits it by itself), so it was not wanted
 /// again.
 pub const TOKEN_ROW_WAIT_KEPT: &str = "mesh_row_wait_kept";
+/// Count: an accord `Object` frame arrived in the first-frames window and was
+/// handed to the store's `apply_object`.
+pub const TOKEN_ACCORD_OBJECT_RECEIVED: &str = "mesh_accord_object_received";
+/// Count: the store admitted an accord object (or already held it).
+pub const TOKEN_ACCORD_OBJECT_APPLIED: &str = "mesh_accord_object_applied";
+/// Count: the store refused an accord object for good.
+pub const TOKEN_ACCORD_OBJECT_REFUSED: &str = "mesh_accord_object_refused";
+/// Count: an accord object still answered a wait at the end of the window and
+/// was dropped.
+pub const TOKEN_ACCORD_OBJECT_DROPPED: &str = "mesh_accord_object_dropped";
+/// Count: an accord object past the window's bounds was dropped.
+pub const TOKEN_ACCORD_OBJECT_OVER_BOUND: &str = "mesh_accord_object_over_bound";
+/// Count: an `Object` frame outside the first-frames window was dropped.
+pub const TOKEN_ACCORD_OBJECT_OUTSIDE_WINDOW: &str = "mesh_accord_object_outside_window";
 /// Count: a `Have` carried a class byte above 2; it was read as 2.
 pub const TOKEN_HAVE_CLASS_UNKNOWN: &str = "mesh_have_class_unknown";
 /// Count: a frame that is not part of replication reached the session.
 pub const TOKEN_FRAME_IGNORED: &str = "mesh_frame_not_replication";
+
+/// Most accord objects (and waiting accord rows) a session buffers in the
+/// first-frames window. Their bytes are already inside the accord bound.
+const MAX_ACCORD_BUFFERED: usize = 8;
 
 /// Limits and timings of one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +317,13 @@ pub enum Event<'a> {
         /// What the store did.
         outcome: PutOutcome,
     },
+    /// The answer to `Action::ApplyObject`.
+    AppliedObject {
+        /// The object applied.
+        object_id: ObjectId,
+        /// What the store did.
+        outcome: PutOutcome,
+    },
     /// The store admitted something new, or an audience changed.
     StoreChanged,
     /// The link to the peer is down.
@@ -358,6 +383,14 @@ pub enum Action {
         statement_id: StatementId,
         /// The bytes, untouched.
         bytes: Arc<[u8]>,
+    },
+    /// Offer these statements to the store as ONE object received from the
+    /// peer, and feed back `Event::AppliedObject`.
+    ApplyObject {
+        /// The object's id.
+        object_id: ObjectId,
+        /// The statements, untouched, in the order received.
+        statements: Vec<Arc<[u8]>>,
     },
     /// Telemetry: add `n` to this token's count.
     CountBy {
@@ -449,6 +482,25 @@ struct Owed {
     tried_at: u64,
 }
 
+/// An accord row received in the window, kept until it is resolved.
+#[derive(Debug)]
+struct AccordRow {
+    row_id: RowId,
+    id: StatementId,
+    bytes: Arc<[u8]>,
+    inflight: bool,
+    final_try: bool,
+}
+
+/// An accord object received in the window, kept until it is resolved.
+#[derive(Debug)]
+struct AccordObj {
+    id: ObjectId,
+    statements: Vec<Arc<[u8]>>,
+    inflight: bool,
+    final_try: bool,
+}
+
 #[derive(Debug)]
 enum ServeItem {
     Getting,
@@ -515,7 +567,8 @@ pub struct PeerSession {
     accord_open: bool,
     accord_rows: usize,
     accord_bytes: usize,
-    accord_pending: BTreeSet<StatementId>,
+    accord_rows_buf: Vec<AccordRow>,
+    accord_objs: Vec<AccordObj>,
     page: Option<PageState>,
     retry: BTreeMap<StatementId, WaitItem>,
     asks: BTreeMap<StatementId, VecDeque<Purpose>>,
@@ -581,7 +634,8 @@ impl PeerSession {
             accord_open: false,
             accord_rows: 0,
             accord_bytes: 0,
-            accord_pending: BTreeSet::new(),
+            accord_rows_buf: Vec::new(),
+            accord_objs: Vec::new(),
             page: None,
             retry: BTreeMap::new(),
             asks: BTreeMap::new(),
@@ -672,6 +726,9 @@ impl PeerSession {
                 statement_id,
                 outcome,
             } => self.on_applied(statement_id, &outcome, &mut a),
+            Event::AppliedObject { object_id, outcome } => {
+                self.on_applied_object(object_id, &outcome, &mut a);
+            }
             Event::StoreChanged => self.on_store_changed(&mut a),
         }
         self.finish(&mut a);
@@ -686,7 +743,8 @@ impl PeerSession {
         self.accord_open = true;
         self.accord_rows = 0;
         self.accord_bytes = 0;
-        self.accord_pending.clear();
+        self.accord_rows_buf.clear();
+        self.accord_objs.clear();
         self.readv_interval = self.cfg.readvertise_ms;
         self.readv_due = self.now.saturating_add(self.readv_interval);
         self.set_more_all();
@@ -1549,7 +1607,13 @@ impl PeerSession {
         }
         self.accord_rows += 1;
         self.accord_bytes += statement.len();
-        self.accord_pending.insert(id);
+        self.accord_rows_buf.push(AccordRow {
+            row_id: row_from_wire(row_id),
+            id,
+            bytes: Arc::clone(statement),
+            inflight: true,
+            final_try: false,
+        });
         count(a, TOKEN_ACCORD_ROW_RECEIVED);
         a.push(Action::Apply {
             row_id: row_from_wire(row_id),
@@ -1558,21 +1622,170 @@ impl PeerSession {
         });
     }
 
-    fn on_applied(&mut self, id: StatementId, outcome: &PutOutcome, a: &mut Vec<Action>) {
-        if self.accord_pending.remove(&id) && !self.wanted.contains_key(&id) {
-            let kept = matches!(
-                outcome,
-                PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. }
-            );
-            count(
-                a,
-                if kept {
-                    TOKEN_ACCORD_ROW_APPLIED
-                } else {
-                    TOKEN_ACCORD_ROW_NOT_KEPT
-                },
-            );
+    /// An accord `Object` frame. In the first-frames window it is handed to
+    /// the store's `apply_object`; otherwise it is dropped and counted.
+    fn on_accord_object(
+        &mut self,
+        object_id: frame::ObjectId,
+        statements: &[Arc<[u8]>],
+        a: &mut Vec<Action>,
+    ) {
+        if !self.accord_open {
+            count(a, TOKEN_ACCORD_OBJECT_OUTSIDE_WINDOW);
             return;
+        }
+        let bytes: usize = statements.iter().map(|b| b.len()).sum();
+        if self.accord_rows.saturating_add(statements.len()) > super::accord::MAX_ACCORD_STATEMENTS
+            || self.accord_bytes.saturating_add(bytes) > super::accord::MAX_ACCORD_BYTES
+            || self.accord_objs.len() >= MAX_ACCORD_BUFFERED
+        {
+            count(a, TOKEN_ACCORD_OBJECT_OVER_BOUND);
+            return;
+        }
+        self.accord_rows += statements.len();
+        self.accord_bytes += bytes;
+        let id = ObjectId(object_id.0);
+        self.accord_objs.push(AccordObj {
+            id,
+            statements: statements.to_vec(),
+            inflight: true,
+            final_try: false,
+        });
+        count(a, TOKEN_ACCORD_OBJECT_RECEIVED);
+        a.push(Action::ApplyObject {
+            object_id: id,
+            statements: statements.to_vec(),
+        });
+    }
+
+    /// Offer every accord object that is waiting once more.
+    fn reoffer_accord_objects(&mut self, a: &mut Vec<Action>) {
+        for o in &mut self.accord_objs {
+            if !o.inflight && !o.final_try {
+                o.inflight = true;
+                a.push(Action::ApplyObject {
+                    object_id: o.id,
+                    statements: o.statements.clone(),
+                });
+            }
+        }
+    }
+
+    /// Offer every accord row that answered a wait once more.
+    fn reoffer_accord_rows(&mut self, a: &mut Vec<Action>) {
+        for r in &mut self.accord_rows_buf {
+            if !r.inflight && !r.final_try {
+                r.inflight = true;
+                a.push(Action::Apply {
+                    row_id: r.row_id,
+                    statement_id: r.id,
+                    bytes: Arc::clone(&r.bytes),
+                });
+            }
+        }
+    }
+
+    fn on_accord_row_applied(&mut self, pos: usize, outcome: &PutOutcome, a: &mut Vec<Action>) {
+        let kept = matches!(
+            outcome,
+            PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. }
+        );
+        let retryable = matches!(
+            outcome,
+            PutOutcome::Waiting { .. }
+                | PutOutcome::Refused {
+                    retryable: true,
+                    ..
+                }
+        );
+        if kept {
+            self.accord_rows_buf.remove(pos);
+            count(a, TOKEN_ACCORD_ROW_APPLIED);
+            // A row that is in may be what a waiting object cites.
+            self.reoffer_accord_objects(a);
+        } else if retryable && !self.accord_rows_buf[pos].final_try {
+            self.accord_rows_buf[pos].inflight = false;
+        } else {
+            self.accord_rows_buf.remove(pos);
+            count(a, TOKEN_ACCORD_ROW_NOT_KEPT);
+        }
+    }
+
+    fn on_applied_object(&mut self, id: ObjectId, outcome: &PutOutcome, a: &mut Vec<Action>) {
+        let Some(pos) = self.accord_objs.iter().position(|o| o.id == id) else {
+            return;
+        };
+        let kept = matches!(
+            outcome,
+            PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. }
+        );
+        let retryable = matches!(
+            outcome,
+            PutOutcome::Waiting { .. }
+                | PutOutcome::Refused {
+                    retryable: true,
+                    ..
+                }
+        );
+        if kept {
+            self.accord_objs.remove(pos);
+            count(a, TOKEN_ACCORD_OBJECT_APPLIED);
+            // The rows that waited may have been waiting for this object.
+            self.reoffer_accord_rows(a);
+        } else if retryable {
+            if self.accord_objs[pos].final_try {
+                self.accord_objs.remove(pos);
+                count(a, TOKEN_ACCORD_OBJECT_DROPPED);
+            } else {
+                self.accord_objs[pos].inflight = false;
+            }
+        } else {
+            self.accord_objs.remove(pos);
+            count(a, TOKEN_ACCORD_OBJECT_REFUSED);
+        }
+    }
+
+    /// The first-frames window ends (the peer's first `Have`, `Want` or
+    /// `Miss`): everything still waiting is offered one last time and then
+    /// dropped if it still waits.
+    fn close_accord_window(&mut self, a: &mut Vec<Action>) {
+        if !self.accord_open {
+            return;
+        }
+        self.accord_open = false;
+        for o in &mut self.accord_objs {
+            o.final_try = true;
+        }
+        for r in &mut self.accord_rows_buf {
+            r.final_try = true;
+        }
+        for o in &mut self.accord_objs {
+            if !o.inflight {
+                o.inflight = true;
+                a.push(Action::ApplyObject {
+                    object_id: o.id,
+                    statements: o.statements.clone(),
+                });
+            }
+        }
+        for r in &mut self.accord_rows_buf {
+            if !r.inflight {
+                r.inflight = true;
+                a.push(Action::Apply {
+                    row_id: r.row_id,
+                    statement_id: r.id,
+                    bytes: Arc::clone(&r.bytes),
+                });
+            }
+        }
+    }
+
+    fn on_applied(&mut self, id: StatementId, outcome: &PutOutcome, a: &mut Vec<Action>) {
+        if let Some(pos) = self.accord_rows_buf.iter().position(|e| e.id == id) {
+            if !self.wanted.contains_key(&id) {
+                self.on_accord_row_applied(pos, outcome, a);
+                return;
+            }
         }
         let Some(w) = self.wanted.get_mut(&id) else {
             return;
@@ -1763,11 +1976,11 @@ impl PeerSession {
         }
         match frame {
             Frame::Have { entries } => {
-                self.accord_open = false;
+                self.close_accord_window(a);
                 self.on_have(entries, a);
             }
             Frame::Want { ids } => {
-                self.accord_open = false;
+                self.close_accord_window(a);
                 self.on_want(ids, a);
             }
             Frame::Row {
@@ -1775,11 +1988,15 @@ impl PeerSession {
                 statement_id,
                 statement,
             } => self.on_row(*row_id, *statement_id, statement, a),
+            Frame::Object {
+                object_id,
+                statements,
+            } => self.on_accord_object(*object_id, statements, a),
             Frame::Miss {
                 ids,
                 retry_after_ms,
             } => {
-                self.accord_open = false;
+                self.close_accord_window(a);
                 self.on_miss(ids, *retry_after_ms, a);
             }
             Frame::Hello { .. }
@@ -2083,6 +2300,14 @@ mod tests {
                             outcome,
                         },
                     );
+                    self.feed(who, Event::StoreChanged);
+                }
+                Action::ApplyObject {
+                    object_id,
+                    statements,
+                } => {
+                    let outcome = block_on(store.apply_object(&peer, &statements)).unwrap();
+                    self.feed(who, Event::AppliedObject { object_id, outcome });
                     self.feed(who, Event::StoreChanged);
                 }
                 Action::CountBy { token, n } => {
@@ -3712,5 +3937,145 @@ mod tests {
             assert_eq!(net.count(B, TOKEN_ROW_REFUSED), 0);
             assert_eq!(net.n[B].s.owed(), 0, "kept={kept}");
         }
+    }
+
+    fn object_frame(n: u8, parts: &[&[u8]]) -> Frame {
+        Frame::Object {
+            object_id: frame::ObjectId([n; 32]),
+            statements: parts.iter().map(|b| Arc::from(*b)).collect(),
+        }
+    }
+
+    /// An object waits (a cited row is not held yet), the cited row arrives
+    /// and is admitted, the object is offered again and admitted. At the
+    /// window's end a still-waiting object is dropped and counted.
+    /// Property: AccordReachesAStranger.
+    #[test]
+    fn an_object_that_waits_is_offered_again_after_a_row_is_admitted_and_dropped_at_the_end() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let f = object_frame(7, &[b"one", b"two"]);
+        let acts = s.on(Event::Frame {
+            frame: &f,
+            now_ms: 1,
+        });
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::ApplyObject { statements, .. } if statements.len() == 2)));
+        let oid = ObjectId([7; 32]);
+        let wait = PutOutcome::Waiting {
+            on: crate::store_port::WaitKind::MissingRow(RowId([1; 32])),
+        };
+        s.on(Event::AppliedObject {
+            object_id: oid,
+            outcome: wait.clone(),
+        });
+        // A later accord row is admitted: the object is offered again.
+        let row = Frame::Row {
+            row_id: frame::RowId([1; 32]),
+            statement_id: frame::StatementId([1; 32]),
+            statement: Arc::from(&b"cited"[..]),
+        };
+        s.on(Event::Frame {
+            frame: &row,
+            now_ms: 2,
+        });
+        let acts = s.on(Event::Applied {
+            statement_id: StatementId([1; 32]),
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+        // It still waits; the window ends: one last offer, then dropped.
+        s.on(Event::AppliedObject {
+            object_id: oid,
+            outcome: wait.clone(),
+        });
+        let have = Frame::Have { entries: vec![] };
+        let acts = s.on(Event::Frame {
+            frame: &have,
+            now_ms: 3,
+        });
+        assert!(acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+        let acts = s.on(Event::AppliedObject {
+            object_id: oid,
+            outcome: wait,
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_OBJECT_DROPPED
+        }));
+        // Nothing is left to offer.
+        let acts = s.on(Event::StoreChanged);
+        assert!(!acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+    }
+
+    /// A row that answered a wait in the window is offered once more after an
+    /// object is admitted; a terminal refusal of an object is counted and it
+    /// is dropped; an Object after the window is dropped and counted.
+    /// Property: AccordReachesAStranger.
+    #[test]
+    fn a_waiting_row_is_offered_after_an_object_a_refused_object_is_dropped_and_a_late_one_too() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let row = Frame::Row {
+            row_id: frame::RowId([1; 32]),
+            statement_id: frame::StatementId([1; 32]),
+            statement: Arc::from(&b"needs the bundle"[..]),
+        };
+        s.on(Event::Frame {
+            frame: &row,
+            now_ms: 1,
+        });
+        s.on(Event::Applied {
+            statement_id: StatementId([1; 32]),
+            outcome: PutOutcome::Waiting {
+                on: crate::store_port::WaitKind::MissingRow(RowId([9; 32])),
+            },
+        });
+        let f = object_frame(7, &[b"bundle"]);
+        s.on(Event::Frame {
+            frame: &f,
+            now_ms: 2,
+        });
+        let acts = s.on(Event::AppliedObject {
+            object_id: ObjectId([7; 32]),
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::Apply { statement_id, .. } if statement_id.0[0] == 1)));
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_OBJECT_APPLIED
+        }));
+        // A terminal refusal.
+        let g = object_frame(8, &[b"bad bundle"]);
+        s.on(Event::Frame {
+            frame: &g,
+            now_ms: 3,
+        });
+        let acts = s.on(Event::AppliedObject {
+            object_id: ObjectId([8; 32]),
+            outcome: PutOutcome::Refused {
+                name: crate::store_port::RefusalName::new("bad"),
+                retryable: false,
+            },
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_OBJECT_REFUSED
+        }));
+        // After the window.
+        let have = Frame::Have { entries: vec![] };
+        s.on(Event::Frame {
+            frame: &have,
+            now_ms: 4,
+        });
+        let late = object_frame(9, &[b"late"]);
+        let acts = s.on(Event::Frame {
+            frame: &late,
+            now_ms: 5,
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_OBJECT_OUTSIDE_WINDOW
+        }));
+        assert!(!acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
     }
 }
