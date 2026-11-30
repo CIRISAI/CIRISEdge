@@ -1340,6 +1340,21 @@ async fn a_whole_bundle(a: &Live) -> (Vec<Arc<[u8]>>, [u8; 32]) {
     (list, oid)
 }
 
+/// The bundles the engine reads Valid and in force (`genesis_in_force`). The
+/// only evidence a node is rooted: `accord_set` items and `has` on a bundle
+/// voice are NOT (a refused first bundle's valid voices are kept and served).
+async fn in_force(store: &PersistStore) -> Vec<[u8; 32]> {
+    store
+        .engine
+        .genesis_in_force()
+        .await
+        .expect("genesis_in_force reads")
+        .valid
+        .iter()
+        .map(|p| p.object_id)
+        .collect()
+}
+
 /// With no anchor configured, a stranger's bundle is refused for want of an
 /// anchor, by the engine's own token, terminally. The anchor is never taken
 /// from the frame.
@@ -1354,6 +1369,10 @@ async fn store_port_live_a_bundle_without_an_anchor_is_refused_not_anchored() {
         .await
         .unwrap();
     println!("store_port_live BUNDLE no anchor -> {out:?}");
+    assert!(
+        in_force(&b.store).await.is_empty(),
+        "nothing is in force without an anchor"
+    );
     assert_eq!(
         out,
         PutOutcome::Refused {
@@ -1401,29 +1420,143 @@ async fn store_port_live_a_bundle_under_the_hosts_anchor_is_admitted_and_served(
         ),
         "{out:?}"
     );
-    assert!(
-        t.accord_set(64, 262_144).await.unwrap().items.is_empty(),
-        "nothing kept"
+    assert!(in_force(&t).await.is_empty(), "nothing is in force");
+    println!(
+        "store_port_live BUNDLE observation, accord_set after the all-tampered refusal: {} items",
+        t.accord_set(64, 262_144).await.unwrap().items.len()
     );
     // ONE bundle voice tampered: the other two still meet the count, the
     // bundle is admitted, and the tampered statement itself is not kept.
+    // (5) A fresh pre-genesis store holds no bundle before any apply.
     let t1 = open_pre_genesis(0xe5).await;
     let t1 = PersistStore {
         anchor: Some(Anchor::ObjectId(oid)),
         ..t1.store
     };
+    {
+        let d = t1.engine.federation_directory();
+        let raw = ciris_persist::ask::accord::accord_set(d.as_ref(), 64, 262_144)
+            .await
+            .unwrap();
+        println!(
+            "store_port_live RAW5 fresh pre-genesis accord_set before any apply: {} items, {} with object id",
+            raw.items.len(),
+            raw.items.iter().filter(|i| i.object_id.is_some()).count()
+        );
+    }
+    // (2) What `list` holds, in order.
+    {
+        let d = a.store.engine.federation_directory();
+        let raw = ciris_persist::ask::accord::accord_set(d.as_ref(), 64, 262_144)
+            .await
+            .unwrap();
+        for (i, it) in raw.items.iter().enumerate() {
+            println!(
+                "store_port_live RAW2 list[{i}] kind={:?} len={} has_object_id={} has_row_id={} list_len_matches={}",
+                it.kind,
+                it.bytes.len(),
+                it.object_id.is_some(),
+                it.row.is_some(),
+                list[i].len() == it.bytes.len()
+            );
+        }
+    }
     let mut one = list.clone();
     one[0] = flip(&list[0]);
     let out = t1
         .apply_object_impl(&PeerRef::new("urn:test:a"), &one)
         .await
         .unwrap();
+    // (1)
     println!("store_port_live BUNDLE one voice tampered -> {out:?}");
-    if let Some(id) = statement_id_of(&one[0]) {
-        assert!(
-            !t1.has(&StatementId(id)).await.unwrap(),
-            "the tampered voice is not kept"
+    assert_eq!(
+        out,
+        PutOutcome::Refused {
+            name: RefusalName::new("genesis_bundle_count_unmet"),
+            retryable: false
+        },
+        "a first bundle counts only when EVERY holder has a valid statement"
+    );
+    assert!(in_force(&t1).await.is_empty(), "nothing is in force");
+    // (3) Immediately after that step, on t1.
+    {
+        let d = t1.engine.federation_directory();
+        let raw = ciris_persist::ask::accord::accord_set(d.as_ref(), 64, 262_144)
+            .await
+            .unwrap();
+        println!(
+            "store_port_live RAW3 after the step: accord_set {} items, {} with object id",
+            raw.items.len(),
+            raw.items.iter().filter(|i| i.object_id.is_some()).count()
         );
+        let orig0 = statement_id_of(&list[0]);
+        let flipped0 = statement_id_of(&one[0]);
+        println!(
+            "store_port_live RAW3 flipped voice decodes to a statement id: {}",
+            flipped0.is_some()
+        );
+        for (name, id) in [
+            ("list[0] original id", orig0),
+            ("list[0] flipped id", flipped0),
+            ("list[1] untampered", statement_id_of(&list[1])),
+            ("list[2] untampered", statement_id_of(&list[2])),
+        ] {
+            let held = match id {
+                Some(i) => t1.has(&StatementId(i)).await.unwrap().to_string(),
+                None => "(no statement id)".into(),
+            };
+            println!("store_port_live RAW3 has({name}) = {held}");
+        }
+        let in_force = t1.engine.genesis_in_force().await;
+        println!("store_port_live RAW3 genesis_in_force after the step: {in_force:?}");
+    }
+    // (4) The flipped voice ALONE, then a middle flip alone, each on a fresh
+    // anchored pre-genesis store.
+    let mid = |bytes: &Arc<[u8]>| -> Arc<[u8]> {
+        let mut v = bytes.to_vec();
+        let n = v.len();
+        v[n / 2] ^= 0xff;
+        Arc::from(v)
+    };
+    for (what, one_voice) in [
+        ("n-3 flip", flip(&list[0])),
+        ("middle flip", mid(&list[0])),
+        ("untouched", list[0].clone()),
+    ] {
+        let f = open_pre_genesis(0xe6).await;
+        let f = PersistStore {
+            anchor: Some(Anchor::ObjectId(oid)),
+            ..f.store
+        };
+        let out = f
+            .apply_object_impl(&PeerRef::new("urn:test:a"), &[one_voice.clone()])
+            .await
+            .unwrap();
+        println!("store_port_live RAW4 {what} voice ALONE -> {out:?}");
+        let raw_engine = f
+            .engine
+            .put_genesis_bundle(&[one_voice.to_vec()], Some(&Anchor::ObjectId(oid)))
+            .await;
+        println!("store_port_live RAW4 {what} voice ALONE, engine direct -> {raw_engine:?}");
+    }
+    // The engine's own answer to the whole one-tampered list, direct.
+    {
+        let f = open_pre_genesis(0xe7).await;
+        let list_v: Vec<Vec<u8>> = one.iter().map(|b| b.to_vec()).collect();
+        let direct = f
+            .store
+            .engine
+            .put_genesis_bundle(&list_v, Some(&Anchor::ObjectId(oid)))
+            .await;
+        match &direct {
+            Ok(adm) => println!(
+                "store_port_live RAW1 engine direct on the same list: Ok placed={} not_placed={} unreadable={:?}",
+                adm.placed.len(),
+                adm.not_placed.len(),
+                adm.unreadable
+            ),
+            Err(e) => println!("store_port_live RAW1 engine direct on the same list: Err {} / {e}", e.kind()),
+        }
     }
 
     // Whole, under the anchor.
@@ -1438,6 +1571,11 @@ async fn store_port_live_a_bundle_under_the_hosts_anchor_is_admitted_and_served(
         .unwrap();
     println!("store_port_live BUNDLE anchored -> {out:?}");
     assert_eq!(out, PutOutcome::Admitted);
+    assert_eq!(
+        in_force(&b).await.len(),
+        1,
+        "the bundle is in force, not merely held: genesis_in_force"
+    );
     let served = b.accord_set(64, 262_144).await.unwrap();
     let bundle = served.items.iter().filter(|i| &*i.kind == "bundle").count();
     println!(

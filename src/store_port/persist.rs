@@ -504,6 +504,30 @@ impl PersistStore {
     }
 }
 
+/// What the genesis door's answer is. `Admitted` only when the engine PLACED
+/// a bundle (Verify read it Valid). An `Ok` that placed nothing is not an
+/// admission: the first bundle not placed is a wait when it waits on a row
+/// or its predecessor, else a terminal refusal under the engine's own token
+/// (for example `genesis_bundle_count_unmet`).
+pub fn admission_outcome(
+    adm: &ciris_persist::federation::edition2::genesis::GenesisAdmission,
+) -> PutOutcome {
+    if !adm.placed.is_empty() {
+        return PutOutcome::Admitted;
+    }
+    match adm.not_placed.first() {
+        Some(np) if np.waiting => wait_outcome(np.token),
+        Some(np) => PutOutcome::Refused {
+            name: RefusalName::new(np.token),
+            retryable: false,
+        },
+        None => PutOutcome::Refused {
+            name: RefusalName::new("genesis_bundle_malformed"),
+            retryable: false,
+        },
+    }
+}
+
 /// What an engine outcome says before the held reason is looked up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mapped {
@@ -652,7 +676,7 @@ impl PersistStore {
             .put_genesis_bundle(&list, self.anchor.as_ref())
             .await
         {
-            Ok(_) => Ok(PutOutcome::Admitted),
+            Ok(adm) => Ok(admission_outcome(&adm)),
             Err(e) => refusal_from(&e),
         }
     }
