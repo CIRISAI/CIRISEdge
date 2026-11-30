@@ -7,7 +7,7 @@
 # cache edge build pulls every available upstream tarball:
 #
 #  1. verify  (substrate leaf — crypto/keyring/hybrid-kex/ML-DSA-65)
-#  2. persist (adds sqlite + federation_directory + outbound deps)
+#  2. persist (adds sqlite + federation_directory deps)
 #  3. edge    (densest, full superset — adds transport + reticulum)
 #
 # Later layers overlay earlier ones; last-write-wins on the small
@@ -34,7 +34,7 @@ name: 'CIRISCache canonical layered restore'
 description: 'Layered verify → persist → edge restore on the canonical cross-repo key. Emits the edge key for downstream save.'
 inputs:
   plat:
-    description: 'Platform token (linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64, windows-x64, android-<abi>, ios-aarch64, ios-aarch64-sim).'
+    description: 'Platform token (linux-x86_64).'
     required: true
 outputs:
   key:
