@@ -1474,6 +1474,7 @@ fn spawn_node_admit(net: &MemNet, t: &Tn, admit: crate::mesh::admit::AdmitConfig
             direct: None,
             anchors: None,
             pacing: None,
+            shape: None,
         },
     ));
     Dn { layer, stats, ups }
@@ -1950,4 +1951,36 @@ async fn peer_an_unattributed_link_takes_at_most_eight_accord_objects_and_only_i
             .unwrap();
     p.feed(Side::B, SessionEvent::Message(&late)).await;
     assert_eq!(delivered(&p, Side::B).len(), MAX_ACCORD_OBJECTS);
+}
+
+/// Known answer of the shaping link-open: v1's fields, version 2, one plane
+/// byte. v1's own vector is unchanged.
+#[test]
+fn peer_link_open_v2_has_a_plane_byte_and_v1_is_unchanged() {
+    let v2 = encode_link_open_v2(&[0x11; 16], &[0x22; 16], PLANE_IDENTITY);
+    let mut want = Vec::new();
+    want.extend_from_slice(b"CLNK");
+    want.push(0x02);
+    want.extend_from_slice(&[0x11; 16]);
+    want.extend_from_slice(&[0x22; 16]);
+    want.push(0x00);
+    assert_eq!(v2.to_vec(), want);
+    assert_eq!(v2.len(), 38);
+    assert_eq!(
+        decode_link_open_any(&v2),
+        Ok(([0x11; 16], [0x22; 16], Some(0)))
+    );
+    let v1 = encode_link_open(&[0x11; 16], &[0x22; 16]);
+    assert_eq!(v1.len(), 37);
+    assert_eq!(v1[4], 0x01);
+    assert_eq!(
+        decode_link_open_any(&v1),
+        Ok(([0x11; 16], [0x22; 16], None))
+    );
+    // v1's strict decoder still refuses a v2 frame, and v2 refuses bad shapes.
+    assert!(decode_link_open(&v2).is_err());
+    assert!(decode_link_open_any(&v2[..37]).is_err());
+    let mut bad = v2;
+    bad[4] = 0x03;
+    assert!(decode_link_open_any(&bad).is_err());
 }
