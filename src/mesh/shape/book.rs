@@ -41,7 +41,8 @@ use rand_chacha::ChaCha20Rng;
 use super::cell::{OfferKind, Sender, ShapeOffer, OFFER_LEN, TOKEN_OFFER_MALFORMED};
 use super::shaper::Agreement;
 use super::{
-    BudgetClass, DEFAULT_RHO_MILLI, MIN_CELL_BYTES, RATE_SERVER, SEAL_OVERHEAD, SHAPED_CELL_BYTES,
+    BudgetClass, DEFAULT_RHO_MILLI, MAX_SHAPED_FILE_BYTES, MIN_CELL_BYTES, RATE_SERVER,
+    SEAL_OVERHEAD, SHAPED_CELL_BYTES,
 };
 use crate::load_ladder::{PeerObligation, ServiceTier};
 use crate::mesh::link::LinkHandle;
@@ -117,6 +118,51 @@ pub const TOKEN_SHAPED: &str = "mesh_shape_started";
 pub const TOKEN_RESOLVED_UNSHAPED: &str = "mesh_shape_resolved_unshaped";
 /// A peer's offer or answer could not be encoded.
 pub const TOKEN_ENCODE_FAILED: &str = TOKEN_OFFER_MALFORMED;
+/// A shaped-only node refused a file over 64 KiB (`MAX_SHAPED_FILE_BYTES`):
+/// "This file is too large to access over shaped links."
+pub const TOKEN_FILE_TOO_LARGE: &str = "mesh_shape_file_too_large";
+/// A shaped-only node refused a call or media link: calls ride unshaped links
+/// only. Matches `crate::observability::SHAPED_ONLY_NO_MEDIA`.
+pub const TOKEN_SHAPED_ONLY_NO_MEDIA: &str = "shaped_only_no_media";
+
+/// The three shaping positions a node may hold (CC 5.4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShapingPosition {
+    /// Does not offer shaping by default; still gives a shaped link to a peer
+    /// that asks (`shaped_only`) and drops it ten minutes after the last real
+    /// frame (with up to 10 % spread).
+    Off,
+    /// Offers shaping on every shapeable identity link; runs unshaped with a
+    /// peer that does not shape. Chat and files cross an unshaped link unless
+    /// the peer is shaped-only.
+    Offering,
+    /// Shapes everything: refuses any link that will not shape, carries chat
+    /// and small files (<= 64 KiB) over shaped links, refuses files over
+    /// 64 KiB (`TOKEN_FILE_TOO_LARGE`), and holds no call
+    /// (`TOKEN_SHAPED_ONLY_NO_MEDIA`).
+    ShapedOnly,
+}
+
+/// The latency and monthly cover byte budget a client must show for one
+/// shaping class before a person chooses it (CC 5.4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapingClassSummary {
+    /// The class.
+    pub class: BudgetClass,
+    /// Whether shaping is on by default for this class.
+    pub on_by_default: bool,
+    /// Mean inter-cell latency for a small row, in milliseconds (`None` for
+    /// `Off`).
+    pub mean_latency_ms: Option<u64>,
+    /// Class byte rate per link, in bytes per second.
+    pub bytes_per_s: u32,
+    /// Monthly cell-payload bytes each way at the requested link count
+    /// (`bytes_per_s * MONTH_SECONDS * link_count`).
+    pub monthly_cell_bytes_each_way: u64,
+    /// Monthly on-the-wire cover bytes each way at the requested link count,
+    /// including seal, transport packet header and proof overhead per cell.
+    pub monthly_cover_bytes_each_way: u64,
+}
 
 /// Whether chat rides a shaped link. Open between the clean-mesh plan (chat
 /// rides the shaped tier on day one) and CC 5.4.3 (chat and small files ride a
@@ -178,7 +224,7 @@ impl ShapingPolicy {
     pub fn for_node(class: BudgetClass, owned: bool, relay_opt_out: bool) -> Self {
         Self {
             class,
-            offers_by_default: class == BudgetClass::Server,
+            offers_by_default: class.offers_by_default(),
             shaped_only: false,
             rho_milli: DEFAULT_RHO_MILLI,
             window_s: class.default_window_s(),
@@ -192,6 +238,107 @@ impl ShapingPolicy {
             negotiate_unattributed: false,
             inbound_dial_window_ms: DEFAULT_INBOUND_DIAL_WINDOW_MS,
         }
+    }
+
+    /// Which of the three ruled positions (`Off`, `Offering`, `ShapedOnly`)
+    /// this policy represents.
+    pub const fn position(&self) -> ShapingPosition {
+        if self.shaped_only {
+            ShapingPosition::ShapedOnly
+        } else if self.offers_by_default {
+            ShapingPosition::Offering
+        } else {
+            ShapingPosition::Off
+        }
+    }
+
+    /// Return a copy of this policy set to `position`.
+    #[must_use]
+    pub fn with_position(mut self, position: ShapingPosition) -> Self {
+        match position {
+            ShapingPosition::Off => {
+                self.offers_by_default = false;
+                self.shaped_only = false;
+            }
+            ShapingPosition::Offering => {
+                self.offers_by_default = true;
+                self.shaped_only = false;
+            }
+            ShapingPosition::ShapedOnly => {
+                self.offers_by_default = true;
+                self.shaped_only = true;
+            }
+        }
+        self
+    }
+
+    /// Check whether a file of `size_bytes` whole size may be accessed under
+    /// this policy. A shaped-only node refuses any file over 64 KiB
+    /// (`MAX_SHAPED_FILE_BYTES`) with [`TOKEN_FILE_TOO_LARGE`]; `Off` and
+    /// `Offering` nodes allow any file size (files over 64 KiB ride an
+    /// unshaped bulk link).
+    pub const fn check_file_size(&self, size_bytes: u64) -> Result<(), &'static str> {
+        if self.shaped_only && size_bytes > MAX_SHAPED_FILE_BYTES {
+            return Err(TOKEN_FILE_TOO_LARGE);
+        }
+        Ok(())
+    }
+
+    /// Check whether this node may hold a call or media link under this
+    /// policy. A shaped-only node holds no call and refuses with
+    /// [`TOKEN_SHAPED_ONLY_NO_MEDIA`].
+    pub const fn check_call_allowed(&self) -> Result<(), &'static str> {
+        if self.shaped_only {
+            return Err(TOKEN_SHAPED_ONLY_NO_MEDIA);
+        }
+        Ok(())
+    }
+
+    /// Mean inter-cell latency for `class` in milliseconds (`None` for `Off`):
+    /// 200 ms server, 500 ms home, 1,000 ms phone Wi-Fi, 4,000 ms cellular.
+    pub const fn class_latency_ms(class: BudgetClass) -> Option<u64> {
+        class.mean_latency_ms()
+    }
+
+    /// Mean inter-cell latency for this policy's own class, in milliseconds.
+    pub const fn mean_latency_ms(&self) -> Option<u64> {
+        Self::class_latency_ms(self.class)
+    }
+
+    /// Monthly on-the-wire cover byte budget each way for `class` at
+    /// `link_count` shaped links. See [`BudgetClass::monthly_cover_bytes_each_way`]
+    /// for the exact formula.
+    pub fn monthly_cover_bytes_each_way(class: BudgetClass, link_count: u32) -> u64 {
+        class.monthly_cover_bytes_each_way(link_count)
+    }
+
+    /// Monthly on-the-wire cover byte budget each way for this policy's own
+    /// class at its `max_links` cap.
+    pub fn max_monthly_cover_bytes_each_way(&self) -> u64 {
+        Self::monthly_cover_bytes_each_way(self.class, self.max_links)
+    }
+
+    /// The client-facing summary for `class` at `link_count` links.
+    pub fn class_summary(class: BudgetClass, link_count: u32) -> ShapingClassSummary {
+        ShapingClassSummary {
+            class,
+            on_by_default: class.offers_by_default(),
+            mean_latency_ms: class.mean_latency_ms(),
+            bytes_per_s: class.default_bytes_per_s(),
+            monthly_cell_bytes_each_way: class.monthly_cell_bytes_each_way(link_count),
+            monthly_cover_bytes_each_way: class.monthly_cover_bytes_each_way(link_count),
+        }
+    }
+
+    /// Summaries for the four user-facing classes (`Server`, `Home`,
+    /// `PhoneWifi`, `PhoneCellular`) at `link_count` links.
+    pub fn wizard_class_table(link_count: u32) -> [ShapingClassSummary; 4] {
+        [
+            Self::class_summary(BudgetClass::Server, link_count),
+            Self::class_summary(BudgetClass::Home, link_count),
+            Self::class_summary(BudgetClass::PhoneWifi, link_count),
+            Self::class_summary(BudgetClass::PhoneCellular, link_count),
+        ]
     }
 }
 
@@ -544,17 +691,35 @@ impl ShapingBook {
             .count()
     }
 
-    /// Whether chat may ride this shaped link under the policy's carriage rule.
-    pub fn chat_may_ride(&self, link: LinkHandle) -> bool {
+    /// The policy currently in force.
+    pub fn policy(&self) -> &ShapingPolicy {
+        &self.policy
+    }
+
+    /// True when `link` is shaped and at least one end (this node or the peer)
+    /// is shaped-only. Chat and small files (<= 64 KiB) ride a shaped link
+    /// only when this holds (CC 5.4.3).
+    pub fn one_end_shaped_only(&self, link: LinkHandle) -> bool {
         let Some(l) = self.links.get(&link) else {
             return false;
         };
         let Phase::Shaped { peer_offer, .. } = &l.phase else {
             return false;
         };
+        self.policy.shaped_only || peer_offer.shaped_only
+    }
+
+    /// Whether chat may ride this shaped link under the policy's carriage rule.
+    pub fn chat_may_ride(&self, link: LinkHandle) -> bool {
+        let Some(l) = self.links.get(&link) else {
+            return false;
+        };
+        if !matches!(l.phase, Phase::Shaped { .. }) {
+            return false;
+        }
         match self.policy.chat_carriage {
             ChatCarriage::Always => true,
-            ChatCarriage::OneEndShapedOnly => self.policy.shaped_only || peer_offer.shaped_only,
+            ChatCarriage::OneEndShapedOnly => self.one_end_shaped_only(link),
         }
     }
 
@@ -801,12 +966,32 @@ impl ShapingBook {
                 Some(p) => self.refused_recently(p, now),
                 None => false,
             };
-            let wants = self.policy.offers_by_default || self.policy.shaped_only;
-            let shape = shapeable && wants && !refused && !self.at_bound();
-            let offer = self.our_offer(OfferKind::Offer, part_size, shape);
             if !shapeable {
                 count(out, TOKEN_UNSHAPED_LINK);
             }
+            if self.policy.shaped_only {
+                let reason = if !shapeable {
+                    Some(TOKEN_UNSHAPED_LINK)
+                } else if self.policy.class == BudgetClass::Off {
+                    count(out, TOKEN_UNSHAPED_LINK);
+                    Some(TOKEN_UNSHAPED_LINK)
+                } else if self.at_bound() {
+                    count(out, TOKEN_REFUSED_AT_BOUND);
+                    Some(TOKEN_REFUSED_AT_BOUND)
+                } else if refused {
+                    count(out, TOKEN_REFUSED_BY_PEER);
+                    Some(TOKEN_REFUSED_BY_PEER)
+                } else {
+                    None
+                };
+                if let Some(token) = reason {
+                    out.push(BookAction::Close { link, token });
+                    return;
+                }
+            }
+            let wants = self.policy.offers_by_default || self.policy.shaped_only;
+            let shape = shapeable && wants && !refused && !self.at_bound();
+            let offer = self.our_offer(OfferKind::Offer, part_size, shape);
             self.links.insert(
                 link,
                 LinkEntry {
@@ -916,20 +1101,11 @@ impl ShapingBook {
         let shapeable = entry.shapeable;
         // Rows 1 to 3: not shapeable, or the peer offers off.
         if offer.class == BudgetClass::Off {
-            if self.policy.shaped_only {
-                count(out, TOKEN_PEER_UNSHAPED);
-                self.links.remove(&link);
-                out.push(BookAction::Close {
-                    link,
-                    token: TOKEN_PEER_UNSHAPED,
-                });
-                return;
-            }
-            self.answer_off(link, part_size, out);
+            self.unshaped_or_close(link, part_size, TOKEN_PEER_UNSHAPED, true, out);
             return;
         }
         if !shapeable {
-            self.answer_off(link, part_size, out);
+            self.unshaped_or_close(link, part_size, TOKEN_UNSHAPED_LINK, false, out);
             return;
         }
         // Rows 4 and 5: at the bound, or under load for a peer owed nothing.
@@ -943,23 +1119,24 @@ impl ShapingBook {
             self.refuse(link, &entry, part_size, out);
             return;
         }
-        // Row 6: this node offers by default, or the peer asks.
+        // Row 6: this node offers by default, is shaped-only, or the peer asks.
         let asks = offer.shaped_only;
-        if !(self.policy.offers_by_default || asks) {
+        let offers = self.policy.offers_by_default || self.policy.shaped_only;
+        if !(offers || asks) {
             self.answer_off(link, part_size, out);
             return;
         }
         let answer = self.our_offer(OfferKind::Answer, part_size, true);
         let seat_proved = entry.facts.seat && self.policy.class == BudgetClass::Seat;
         let Some(agreement) = agree(&offer, &answer, seat_proved) else {
-            self.answer_off(link, part_size, out);
+            self.unshaped_or_close(link, part_size, TOKEN_PEER_UNSHAPED, true, out);
             return;
         };
         if !Self::send_offer(link, &answer, out) {
             self.links.remove(&link);
             return;
         }
-        let asked = asks && !self.policy.offers_by_default;
+        let asked = asks && !offers;
         if let Some(l) = self.links.get_mut(&link) {
             l.asked = asked;
             l.last_real_ms = now;
@@ -970,6 +1147,30 @@ impl ShapingBook {
         }
         count(out, TOKEN_SHAPED);
         out.push(BookAction::Shape { link, agreement });
+    }
+
+    /// Close if this node is shaped-only; otherwise answer `off` and resolve
+    /// the link unshaped.
+    fn unshaped_or_close(
+        &mut self,
+        link: LinkHandle,
+        part_size: usize,
+        close_token: &'static str,
+        count_close: bool,
+        out: &mut Vec<BookAction>,
+    ) {
+        if self.policy.shaped_only {
+            if count_close {
+                count(out, close_token);
+            }
+            self.links.remove(&link);
+            out.push(BookAction::Close {
+                link,
+                token: close_token,
+            });
+            return;
+        }
+        self.answer_off(link, part_size, out);
     }
 
     /// Answer `off` and resolve the link unshaped.
@@ -1076,7 +1277,7 @@ impl ShapingBook {
             return;
         }
         if answer.class == BudgetClass::Off {
-            if sent.class != BudgetClass::Off && self.policy.shaped_only {
+            if self.policy.shaped_only {
                 count(out, TOKEN_PEER_UNSHAPED);
                 self.links.remove(&link);
                 out.push(BookAction::Close {
@@ -2475,5 +2676,215 @@ mod tests {
         shape_inbound(&mut d, 1, 2, ORDINARY, 0);
         assert!(d.chat_may_ride(l(1)));
         assert!(!d.chat_may_ride(l(99)));
+    }
+
+    /// Catches a fleet default that turns shaping on for a non-server class or
+    /// off for the server class (CC 5.4.3).
+    #[test]
+    fn shaping_is_on_by_default_for_server_and_off_for_every_other_class() {
+        assert!(BudgetClass::Server.offers_by_default());
+        assert!(ShapingPolicy::for_node(BudgetClass::Server, true, false).offers_by_default);
+        assert_eq!(
+            ShapingPolicy::for_node(BudgetClass::Server, true, false).position(),
+            ShapingPosition::Offering
+        );
+        for class in [
+            BudgetClass::Home,
+            BudgetClass::PhoneWifi,
+            BudgetClass::PhoneCellular,
+            BudgetClass::Off,
+            BudgetClass::Seat,
+        ] {
+            assert!(!class.offers_by_default(), "{class:?}");
+            let p = ShapingPolicy::for_node(class, true, false);
+            assert!(!p.offers_by_default, "{class:?}");
+            assert!(!p.shaped_only, "{class:?}");
+            assert_eq!(p.position(), ShapingPosition::Off, "{class:?}");
+        }
+    }
+
+    /// Catches any of the three positions (OFF, OFFERING, SHAPED-ONLY)
+    /// diverging from the ruling: shaped-only refuses files > 64 KiB by fixed
+    /// token, holds no call, and never lets a link run unshaped even when
+    /// `offers_by_default` is false or the link is not shapeable.
+    #[test]
+    fn three_positions_off_offering_and_shaped_only_conform_to_ruling() {
+        let base = ShapingPolicy::for_node(BudgetClass::Home, true, false);
+
+        // OFF: allows files of any size (over bulk) and calls.
+        let off = base.clone().with_position(ShapingPosition::Off);
+        assert_eq!(off.position(), ShapingPosition::Off);
+        assert_eq!(off.check_file_size(MAX_SHAPED_FILE_BYTES + 1), Ok(()));
+        assert_eq!(off.check_call_allowed(), Ok(()));
+
+        // OFFERING: allows files of any size (over bulk) and calls.
+        let offering = base.clone().with_position(ShapingPosition::Offering);
+        assert_eq!(offering.position(), ShapingPosition::Offering);
+        assert_eq!(offering.check_file_size(MAX_SHAPED_FILE_BYTES + 1), Ok(()));
+        assert_eq!(offering.check_call_allowed(), Ok(()));
+
+        // SHAPED-ONLY: allows files up to 64 KiB, refuses > 64 KiB by fixed
+        // token, and holds no call.
+        let so = base.with_position(ShapingPosition::ShapedOnly);
+        assert_eq!(so.position(), ShapingPosition::ShapedOnly);
+        assert_eq!(so.check_file_size(0), Ok(()));
+        assert_eq!(so.check_file_size(MAX_SHAPED_FILE_BYTES), Ok(()));
+        assert_eq!(
+            so.check_file_size(MAX_SHAPED_FILE_BYTES + 1),
+            Err(TOKEN_FILE_TOO_LARGE)
+        );
+        assert_eq!(so.check_call_allowed(), Err(TOKEN_SHAPED_ONLY_NO_MEDIA));
+
+        // SHAPED-ONLY with `offers_by_default: false` still shapes an ordinary
+        // offering peer and does not treat the link as idle-expiring `asked`.
+        let mut r = book(policy(BudgetClass::Home, false, true));
+        keyed(&mut r, 1, 2, false, ORDINARY, 0);
+        let a = offer(&mut r, 1, offer_bytes(BudgetClass::Home, false), 1);
+        assert_eq!(shapes(&a).len(), 1);
+        assert!(!r.is_asked(l(1)));
+        assert!(r.one_end_shaped_only(l(1)));
+
+        // SHAPED-ONLY never runs an unshapeable link unshaped (either end).
+        let mut d = book(so.clone());
+        let a = d.on(BookEvent::Keyed {
+            link: l(1),
+            peer: Some(pr(2)),
+            initiator: true,
+            part_size: PART,
+            direct: false,
+            identity_plane: true,
+            facts: ORDINARY,
+            now_ms: 0,
+        });
+        assert_eq!(closes(&a), vec![(l(1), TOKEN_UNSHAPED_LINK)]);
+        assert!(unshaped(&a).is_empty());
+
+        let mut r2 = book(so);
+        r2.on(BookEvent::Keyed {
+            link: l(2),
+            peer: Some(pr(3)),
+            initiator: false,
+            part_size: PART,
+            direct: false,
+            identity_plane: true,
+            facts: ORDINARY,
+            now_ms: 0,
+        });
+        let a = offer(&mut r2, 2, offer_bytes(BudgetClass::Home, false), 1);
+        assert_eq!(closes(&a), vec![(l(2), TOKEN_UNSHAPED_LINK)]);
+        assert!(unshaped(&a).is_empty());
+    }
+
+    /// Catches a default bound other than eight shaped links per node, or a
+    /// ninth link that is not refused with a referral (or runs unshaped on a
+    /// shaped-only dialler).
+    #[test]
+    fn default_bound_is_eight_shaped_links_and_ninth_is_refused_with_referral() {
+        let p = ShapingPolicy::for_node(BudgetClass::Server, true, false);
+        assert_eq!(p.max_links, 8);
+        let mut b = book(p);
+        seeded_slots(&mut b);
+        for i in 1..=8u64 {
+            shape_inbound(&mut b, i, u32::try_from(100 + i).unwrap(), ORDINARY, i);
+        }
+        assert_eq!(b.bound_in_use(), 8);
+        assert_eq!(b.free_slots(), 0);
+        keyed(&mut b, 9, 109, false, ORDINARY, 9);
+        let a = offer(&mut b, 9, offer_bytes(BudgetClass::Home, false), 9);
+        assert_eq!(referrals(&a).len(), 1);
+        assert!(shapes(&a).is_empty());
+        assert_eq!(b.bound_in_use(), 8);
+
+        // Shaped-only responder at 8 refuses the 9th with referral + close.
+        let p_so = ShapingPolicy::for_node(BudgetClass::Server, true, false)
+            .with_position(ShapingPosition::ShapedOnly);
+        let mut b_so = book(p_so);
+        seeded_slots(&mut b_so);
+        for i in 1..=8u64 {
+            shape_inbound(&mut b_so, i, u32::try_from(200 + i).unwrap(), ORDINARY, i);
+        }
+        assert_eq!(b_so.bound_in_use(), 8);
+        keyed(&mut b_so, 9, 209, false, ORDINARY, 9);
+        let a = offer(&mut b_so, 9, offer_bytes(BudgetClass::Home, true), 9);
+        assert_eq!(referrals(&a).len(), 1);
+        assert_eq!(referrals(&a)[0].1.kind, OfferKind::Refused);
+        assert_eq!(closes(&a), vec![(l(9), TOKEN_REFUSED_AT_BOUND)]);
+        assert!(unshaped(&a).is_empty());
+
+        // Shaped-only dialler at 8 closes the 9th instead of offering off.
+        let a = keyed(&mut b_so, 10, 210, true, ORDINARY, 10);
+        assert_eq!(closes(&a), vec![(l(10), TOKEN_REFUSED_AT_BOUND)]);
+        assert!(sent(&a).is_empty() && unshaped(&a).is_empty());
+    }
+
+    /// Catches class latency or monthly cover byte budget numbers diverging
+    /// from the ruling (0.2 s server, 0.5 s home, 1.0 s phone Wi-Fi, 4 s
+    /// cellular; cellular at 8 links is about 8 GB a month each way).
+    #[test]
+    fn policy_exposes_class_latency_and_monthly_cover_byte_budget() {
+        assert_eq!(
+            ShapingPolicy::class_latency_ms(BudgetClass::Server),
+            Some(200)
+        );
+        assert_eq!(
+            ShapingPolicy::class_latency_ms(BudgetClass::Home),
+            Some(500)
+        );
+        assert_eq!(
+            ShapingPolicy::class_latency_ms(BudgetClass::PhoneWifi),
+            Some(1_000)
+        );
+        assert_eq!(
+            ShapingPolicy::class_latency_ms(BudgetClass::PhoneCellular),
+            Some(4_000)
+        );
+        assert_eq!(ShapingPolicy::class_latency_ms(BudgetClass::Off), None);
+
+        // Formula: rate * MONTH_SECONDS * link_count * (1400 + 216) / 1400.
+        // Cellular (350 B/s) at 8 links:
+        // - cell payload alone: 350 * 2_592_000 * 8 = 7_257_600_000 (~7.26 GB)
+        // - on the wire (+216 B overhead per 1400 B cell): 8_377_344_000 (~8.38 GB)
+        let cell_8 = BudgetClass::PhoneCellular.monthly_cell_bytes_each_way(8);
+        let wire_8 = ShapingPolicy::monthly_cover_bytes_each_way(BudgetClass::PhoneCellular, 8);
+        assert_eq!(cell_8, 350 * 2_592_000 * 8);
+        assert_eq!(wire_8, 8_377_344_000);
+        // About 8 GB a month each way (within [7 GB, 9 GB]).
+        assert!(
+            (7_000_000_000..=9_000_000_000).contains(&wire_8),
+            "cellular 8-link monthly cover budget out of expected ~8 GB range: {wire_8}"
+        );
+        // Scales linearly with link count and is 0 for 0 links or Off.
+        assert_eq!(
+            ShapingPolicy::monthly_cover_bytes_each_way(BudgetClass::PhoneCellular, 0),
+            0
+        );
+        assert_eq!(
+            ShapingPolicy::monthly_cover_bytes_each_way(BudgetClass::Off, 8),
+            0
+        );
+        assert_eq!(
+            ShapingPolicy::monthly_cover_bytes_each_way(BudgetClass::Home, 4) * 2,
+            ShapingPolicy::monthly_cover_bytes_each_way(BudgetClass::Home, 8)
+        );
+
+        let cellular = ShapingPolicy::for_node(BudgetClass::PhoneCellular, true, false);
+        assert_eq!(cellular.mean_latency_ms(), Some(4_000));
+        assert_eq!(cellular.max_monthly_cover_bytes_each_way(), wire_8);
+
+        let table = ShapingPolicy::wizard_class_table(DEFAULT_MAX_LINKS);
+        assert_eq!(table.len(), 4);
+        assert_eq!(table[0].class, BudgetClass::Server);
+        assert!(table[0].on_by_default);
+        assert_eq!(table[0].mean_latency_ms, Some(200));
+        assert_eq!(table[1].class, BudgetClass::Home);
+        assert!(!table[1].on_by_default);
+        assert_eq!(table[1].mean_latency_ms, Some(500));
+        assert_eq!(table[2].class, BudgetClass::PhoneWifi);
+        assert!(!table[2].on_by_default);
+        assert_eq!(table[2].mean_latency_ms, Some(1_000));
+        assert_eq!(table[3].class, BudgetClass::PhoneCellular);
+        assert!(!table[3].on_by_default);
+        assert_eq!(table[3].mean_latency_ms, Some(4_000));
+        assert_eq!(table[3].monthly_cover_bytes_each_way, wire_8);
     }
 }
