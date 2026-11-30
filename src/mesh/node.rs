@@ -1567,9 +1567,6 @@ async fn mail_loop(
         // guess.
         let asks = wire.membership_asks(now);
         wire.answer_unknown(&asks, now);
-        // HOOKUP mailbox rooms: `wire.sync_rooms(held, now)` belongs here once
-        // `Rooms::room_ids()` exists and a RoomId maps to its thumbprint; until
-        // then no room id is held, so none is announced.
     }
 }
 
@@ -2951,7 +2948,9 @@ impl MeshHandle {
         self.mail_input(MailInput::Identities(ids))
     }
 
-    /// The room-key recipient ids this node answers for.
+    /// The 32-byte kids of this node's own room keys, from the store's key
+    /// records; edge derives none. The mailbox announces them only to member
+    /// links.
     ///
     /// # Errors
     /// As [`Self::send_sealed`].
