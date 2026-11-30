@@ -9,7 +9,6 @@
 // Kept for the clean mesh; its callers are not wired yet.
 #[allow(dead_code)]
 pub mod decision_rows;
-pub mod envelope_kind;
 pub mod link_census;
 pub mod load_ladder;
 pub mod load_levers;

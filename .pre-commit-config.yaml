@@ -17,9 +17,6 @@
 # Excludes are deliberately broad:
 # - Cargo.lock / *.lock: tool-managed, never hand-edit
 # - target/: build cache
-# - bindings/: UniFFI-generated (Swift / Kotlin / Python FFI shims) —
-#   regenerated on every uniffi-bindgen run, manual edits get clobbered
-# - python/.*\.so + __pycache__: local maturin develop sideeffects
 # - .github/workflows/: GitHub Actions templating breaks plain YAML
 #   parsing
 exclude: |
@@ -27,9 +24,6 @@ exclude: |
     Cargo\.lock|
     .*\.lock|
     target/.*|
-    bindings/.*|
-    python/.*\.so|
-    python/.*/__pycache__/.*|
     \.github/workflows/.*\.yml
   )$
 
@@ -61,7 +55,7 @@ repos:
   - repo: local
     hooks:
       - id: cargo-clippy
-        name: cargo clippy (transport-http,transport-reticulum,pyo3,lxmf,mesh-harness,test-anchor) -D warnings
+        name: cargo clippy (transport-reticulum,mesh-harness,test-anchor) -D warnings
         entry: cargo clippy --features "transport-reticulum mesh-harness test-anchor" --all-targets -- -D warnings
         language: system
         types: [rust]
