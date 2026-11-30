@@ -20,6 +20,7 @@ pub mod rate_limit;
 // Kept for the clean mesh; its callers are not wired yet.
 #[allow(dead_code)]
 pub mod reachability;
+pub mod rooms;
 pub mod runtime_budget;
 /// The one port to the store, and an in-memory store behind it.
 pub mod store_port;

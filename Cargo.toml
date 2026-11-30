@@ -34,14 +34,41 @@ thiserror   = "1"
 tracing     = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 zeroize     = "1"
-# MLS, pinned for the branch that carries it; the libcrux pair moves with the fork.
-openmls                  = { version = "0.8.1", default-features = false }
-openmls_libcrux_crypto   = { git = "https://github.com/CIRISAI/openmls", tag = "openmls_libcrux_crypto-v0.3.1+ciris.1", version = "0.3.1" }
-openmls_basic_credential = { version = "0.5.0", features = ["clonable"] }
-libcrux-kem = { version = "=0.0.10" }
-libcrux-sha3 = { version = "=0.0.11" }
-openmls_traits           = { version = "0.5.0" }
-tls_codec                = { version = "0.4.2", features = ["derive"] }
+# CIRISEdge#66 — MLS (RFC 9420) over openmls 0.8.1, with the
+# X-Wing PQ-hybrid ciphersuite 0x004D
+# (`MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`). 0.8.1 is the
+# release that ships the X-Wing variant compiled-in unconditionally;
+# the `openmls_libcrux_crypto` provider is the ONLY provider that
+# actually implements `HpkeKemType::XWingKemDraft6` (the
+# `openmls_rust_crypto` provider panics on it). The 0x004D code point is
+# provisional, not IANA-assigned.
+openmls                  = { version = "0.8.1", default-features = false, optional = true }
+# CIRISEdge#822 — libcrux-kem <= 0.0.9 panics decoding a short X-Wing public
+# key (RUSTSEC-2026-0331) or encapsulation seed (RUSTSEC-2026-0330), and a
+# peer's KeyPackage init_key reaches that decode when we seal its Welcome.
+# The fix (libcrux-kem 0.0.10) ships only in hpke-rs 0.8, which no
+# openmls_libcrux_crypto release uses (0.4.0 is on hpke-rs 0.7 and needs
+# openmls 0.9). The CIRISAI fork is the 0.3.1 source with ONLY the hpke-rs
+# 0.8 / libcrux 0.0.9-0.0.10 bump and the API fixes it forces; X-Wing stays
+# KemAlgorithm::XWingDraft06, and it turns on hpke-rs's
+# `draft-connolly-cfrg-hpke-mlkem` so X-Wing DeriveKeyPair stays the 0.6
+# unlabeled SHAKE256(ikm) — without it a 0.3.1 peer's ratchet tree fails with
+# PublicKeyMismatch (tests/libcrux_cross_version_822.rs is the cross-build
+# witness). The wire and at-rest state are unchanged. Return to crates.io when
+# an upstream release on openmls 0.8 or our openmls bump carries hpke-rs 0.8
+# WITH the 0.6 X-Wing derive; an upstream on the labeled derive is a
+# fleet-wide MLS break, so run the witness against it first.
+# It is the DEPENDENCY itself, not a [patch.crates-io]: a patch is honoured
+# only at the workspace root, so CIRISServer (edge as a git dep) would
+# silently resolve crates.io 0.3.1 and keep libcrux-kem 0.0.7.
+openmls_libcrux_crypto   = { git = "https://github.com/CIRISAI/openmls", tag = "openmls_libcrux_crypto-v0.3.1+ciris.1", version = "0.3.1", optional = true }
+openmls_basic_credential = { version = "0.5.0", features = ["clonable"], optional = true }
+# X-Wing KEM and SHA3 for the MLS lift (src/rooms/mls); exact pins, they move with the
+# openmls fork, never alone.
+libcrux-kem = { version = "=0.0.10", optional = true }
+libcrux-sha3 = { version = "=0.0.11", optional = true }
+openmls_traits           = { version = "0.5.0", optional = true }
+tls_codec                = { version = "0.4.2", features = ["derive"], optional = true }
 # Locks and randomness; rand_chacha drives the Poisson emission schedule.
 parking_lot = "0.12"
 rand = { version = "0.8", default-features = false, features = ["std", "std_rng"] }
@@ -52,6 +79,10 @@ leviculum-std  = { git = "https://github.com/CIRISAI/leviculum", tag = "v0.34.0+
 
 [features]
 default = []
+# The MLS room group (src/rooms/mls). OFF by default: group.rs still uses the node
+# key as the leaf credential, which the specification forbids; it must not be
+# reachable by accident.
+rooms-mls = ["dep:openmls", "dep:openmls_libcrux_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:tls_codec", "dep:libcrux-kem", "dep:libcrux-sha3"]
 # Forwards the test trust-root relaxation to the one persist and verify-core; never in a release build.
 test-anchor = ["ciris-persist/test-anchor", "ciris-verify-core/test-anchor"]
 # The mesh harness log subscriber.
