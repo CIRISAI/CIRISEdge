@@ -79,7 +79,7 @@ pub const EGRESS_PACE_OVER_BUDGET: f64 = 2.0;
 pub const EGRESS_MIN_RATE_BPS: u64 = 1_000;
 /// How often [`PacerTask`] feeds the reading and pushes the levers (ms).
 pub const OBSERVE_EVERY_MS: u64 = 100;
-/// The longest [`PacerTask`] sleeps with units queued and no better wake (ms).
+/// The wake when no head has a finite time at the rate in force (ms).
 const REPOLL_MS: u64 = 20;
 
 /// The link seal's per-frame overhead (bytes).
@@ -341,16 +341,22 @@ impl Pacer {
         Some(PaceOut::Send(item))
     }
 
-    /// The soonest anything could change: a head's charge becoming
-    /// affordable, or a head's deadline. `None` when nothing is queued.
+    /// The soonest anything could change: the earliest of each head's time to
+    /// afford its charge (ceiling, so strictly after `now`; never, when the
+    /// bucket's depth cannot hold it; for bulk also the floor's time) and each
+    /// head's deadline drop (`PacerWake.tla`, `spec`). `None` when nothing is
+    /// queued. Only when no head has a finite time (an undeadlined unit the
+    /// bucket can never hold at this rate) does it fall back to
+    /// [`REPOLL_MS`], since a new rate can change that.
     fn wake(&mut self, now_ms: u64) -> Option<PaceOut> {
         if self.audio.is_empty() && self.video.is_empty() && self.bulk.is_empty() {
             return None;
         }
-        let mut soonest = REPOLL_MS;
+        let mut soonest: Option<u64> = None;
         let mut consider = |wait: Option<u64>| {
             if let Some(w) = wait {
-                soonest = soonest.min(w.max(1));
+                let w = w.max(1);
+                soonest = Some(soonest.map_or(w, |s| s.min(w)));
             }
         };
         let heads = [
@@ -369,7 +375,7 @@ impl Pacer {
             consider(self.budget.wait_ms(now_ms, Class::Bulk, step));
             consider(h.deadline_ms.map(|d| d.saturating_sub(now_ms)));
         }
-        Some(PaceOut::Wake(now_ms + soonest))
+        Some(PaceOut::Wake(now_ms + soonest.unwrap_or(REPOLL_MS)))
     }
 
     /// Fold the link layer's reading ([`EgressPort::egress_age_ms`]).
@@ -1194,5 +1200,150 @@ mod tests {
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].1, PACE_STALE);
         assert_eq!(pacer.stats().sent, [0, 1, 1, 1]);
+    }
+
+    /// The model's `floordiv` trace (`PacerWake.tla`): a video unit of 9,600
+    /// bits queued; the budget at 64 bits per ms; the head needs 12,160
+    /// tokens and has 800. FLOOR division names 177 ms and at 177 the bucket
+    /// is still 32 short (then `Wake(now)` again, forever). CEILING names 178:
+    /// strictly after `now`, and polling there sends.
+    #[test]
+    fn floordiv_trace_wakes_at_the_ceiling_and_then_sends() {
+        let mut p = engaged(0, 64_000.0);
+        let _ = p.offer(0, unit_bits(Class::Control, 15_200.0));
+        assert!((p.budget().tokens_bits() - 800.0).abs() < 1e-9);
+        assert_eq!(p.offer(0, unit_bits(Class::Video, 9_600.0)), None);
+        let Some(PaceOut::Wake(at)) = p.poll(0) else {
+            panic!("a refused video head must name a wake")
+        };
+        assert!(at > 0, "never Wake(now)");
+        assert_eq!(at, 178, "ceil((12160 - 800) / 64), not the floor's 177");
+        assert!(
+            matches!(p.poll(at), Some(PaceOut::Send(_))),
+            "the named wake is productive"
+        );
+    }
+
+    /// Drive a pacer the way `PacerTask` does, with no new events between a
+    /// wake and its poll, over random offers and rates. Every poll on a
+    /// non-empty pacer must send, drop or wake strictly later, and a poll at
+    /// the wake it named must send or drop.
+    fn sweep(check: impl Fn(&mut Pacer, u64, Option<PaceOut>, bool)) {
+        for seed in 0..400u64 {
+            let mut s = seed;
+            let mut p = Pacer::new();
+            let rate = [16_000.0, 64_000.0][(splitmix(&mut s) & 1) as usize];
+            p.budget_mut().engage(0, rate);
+            let mut now = 0u64;
+            let mut woken_at: Option<u64> = None;
+            for _ in 0..300 {
+                if splitmix(&mut s).is_multiple_of(3) {
+                    let (class, bits, dl) = match splitmix(&mut s) % 4 {
+                        0 => (Class::Audio, 2_000.0, Some(now + 400)),
+                        1 => (Class::Video, 9_600.0, Some(now + 800)),
+                        2 => (Class::Bulk, 4_000.0, None),
+                        _ => (Class::Control, 8_000.0, None),
+                    };
+                    let mut u = unit_bits(class, bits);
+                    u.deadline_ms = dl;
+                    let _ = p.offer(now, u);
+                    woken_at = None;
+                }
+                let nonempty =
+                    p.queued(Class::Audio) + p.queued(Class::Video) + p.queued(Class::Bulk) > 0;
+                let mut guard = 0;
+                loop {
+                    guard += 1;
+                    assert!(guard < 1_000, "seed {seed}: a poll loop spun at {now}");
+                    let was_wake = woken_at == Some(now);
+                    let out = p.poll(now);
+                    check(&mut p, now, out.clone(), nonempty && was_wake);
+                    match out {
+                        Some(PaceOut::Wake(at)) => {
+                            woken_at = Some(at);
+                            now = at.min(now + 1 + splitmix(&mut s) % 500);
+                            if now == at {
+                                continue;
+                            }
+                            break;
+                        }
+                        Some(_) => woken_at = None,
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
+    /// `PacerAlwaysProgressesOrSleeps` (`PacerWake.tla`): a poll on a
+    /// non-empty pacer sends, drops, or names `Wake(at)` with `at > now`;
+    /// never idle while a unit waits, never `Wake(now)`.
+    #[test]
+    fn pacer_always_progresses_or_sleeps() {
+        sweep(|p, now, out, _| {
+            let waiting = p.queued(Class::Audio) + p.queued(Class::Video) + p.queued(Class::Bulk);
+            match out {
+                Some(PaceOut::Wake(at)) => assert!(at > now, "Wake({at}) at {now}"),
+                None => assert_eq!(waiting, 0, "idle with {waiting} waiting at {now}"),
+                _ => {}
+            }
+        });
+    }
+
+    /// `WakeIsProductive` (`PacerWake.tla`): when the named wake fires and
+    /// nothing new has happened, that poll sends or drops. The one exception
+    /// is the fallback for an undeadlined head the bucket can never hold,
+    /// which the sweep does not generate (its video and audio have deadlines).
+    #[test]
+    fn wake_is_productive() {
+        sweep(|_, now, out, woken| {
+            if woken {
+                assert!(
+                    matches!(out, Some(PaceOut::Send(_) | PaceOut::Drop { .. })),
+                    "the wake at {now} was not productive: {out:?}"
+                );
+            }
+        });
+    }
+
+    /// `NoEndlessSleep` (`PacerWake.tla`): never an infinite wake on a
+    /// waiting unit. A video unit above the bucket's depth at a low rate can
+    /// never be afforded: its wake is its deadline drop, which then drops it.
+    /// With no deadline the wake is still finite (the fallback).
+    #[test]
+    fn no_endless_sleep() {
+        let mut p = engaged(0, 16_000.0); // depth 4,000 bits
+        let mut v = unit_bits(Class::Video, 9_600.0);
+        v.deadline_ms = Some(800);
+        assert_eq!(p.offer(0, v), None);
+        assert_eq!(p.poll(0), Some(PaceOut::Wake(800)), "the deadline drop");
+        let Some(PaceOut::Drop { why, .. }) = p.poll(800) else {
+            panic!("the wake must drop it")
+        };
+        assert_eq!(why, PACE_STALE);
+        // No deadline: a finite wake, not never.
+        assert_eq!(p.offer(900, unit_bits(Class::Video, 9_600.0)), None);
+        let Some(PaceOut::Wake(at)) = p.poll(900) else {
+            panic!("must name a wake")
+        };
+        assert!(at > 900 && at < 900 + 10_000, "finite: {at}");
+    }
+
+    /// `WakeIsProductive`, bulk (`PacerWake.tla`): the wake for a bulk head
+    /// considers the floor bucket, not the main bucket alone. Here the main
+    /// bucket is ~960 ms away and the floor 400 ms.
+    #[test]
+    fn bulk_wake_considers_the_floor() {
+        let mut p = engaged(0, 64_000.0);
+        let _ = p.offer(0, unit_bits(Class::Control, 66_000.0)); // main deep in debt
+        assert_eq!(p.offer(0, unit_bits(Class::Bulk, 4_000.0)), None);
+        assert!(
+            matches!(p.poll(0), Some(PaceOut::Send(_))),
+            "the floor serves one"
+        );
+        assert_eq!(p.offer(0, unit_bits(Class::Bulk, 4_000.0)), None);
+        // Floor: 800 - 4000 = -3,200 at 8 bit/ms is 400 ms.
+        assert_eq!(p.poll(0), Some(PaceOut::Wake(400)));
+        assert!(matches!(p.poll(400), Some(PaceOut::Send(_))), "productive");
     }
 }

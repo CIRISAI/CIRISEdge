@@ -351,6 +351,12 @@ impl BudgetCore {
         ok
     }
 
+    /// The main bucket's level (bits), after the last refill.
+    #[must_use]
+    pub fn tokens_bits(&self) -> f64 {
+        self.tokens
+    }
+
     /// The bulk floor bucket's level (bits); negative is debt.
     #[must_use]
     pub fn floor_bits(&self) -> f64 {
@@ -383,6 +389,18 @@ impl BudgetCore {
         self.total_bits
     }
 
+    /// The whole ms after which `rate` bits/s has refilled `deficit` bits:
+    /// rounded UP (`PacerWake.tla`: CEILING, never FLOOR), at least 1, and
+    /// checked against the refill's own arithmetic so float error never
+    /// leaves the head a hair short at the named time.
+    fn ceil_ms(deficit: f64, rate: f64) -> u64 {
+        let mut w = (deficit / rate * 1_000.0).ceil().max(1.0) as u64;
+        while rate * (w as f64 / 1_000.0) < deficit {
+            w += 1;
+        }
+        w
+    }
+
     /// How long from `now_ms`, in whole ms, until a [`Self::take`] of `bits`
     /// for `class` would be served if nothing else drew on the buckets.
     /// `Some(0)` when it would be served now (or no budget is in force);
@@ -398,7 +416,7 @@ impl BudgetCore {
             } else if self.tokens >= need {
                 Some(0)
             } else {
-                Some(((need - self.tokens) / r * 1_000.0).ceil() as u64)
+                Some(Self::ceil_ms(need - self.tokens, r))
             }
         };
         match class {
@@ -411,7 +429,7 @@ impl BudgetCore {
                 let via_floor = if self.floor_tokens >= 0.0 {
                     0
                 } else {
-                    ((-self.floor_tokens) / f * 1_000.0).ceil() as u64
+                    Self::ceil_ms(-self.floor_tokens, f)
                 };
                 Some(via_main.map_or(via_floor, |m| m.min(via_floor)))
             }
