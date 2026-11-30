@@ -335,6 +335,9 @@ impl Mesh {
     /// [`MeshError`]: a key that cannot resolve, a pinned route that does
     /// not match, a missing own route, a store failure, or a link layer whose
     /// events were already taken.
+    // The runtime is the owner's unfinished version; its start-up is one long
+    // sequence that the owner splits in the newer branch.
+    #[allow(clippy::too_many_lines)]
     pub async fn start(cfg: MeshConfig) -> Result<MeshHandle, MeshError> {
         let MeshConfig {
             store,
@@ -570,6 +573,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         link,
         peer: _,
         destination,
+        link_id,
         initiator,
         mut frames_in,
         frames_out,
@@ -608,10 +612,11 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         sh.bump_links();
         if let (LinkState::Attributed { peer }, None) = (&s, &*attributed) {
             *attributed = Some(peer.clone());
-            if let Some(d) = destination {
+            if let (Some(d), Some(id)) = (destination, link_id) {
                 sh.dial_event(DialEvent::LinkAttributed {
                     destination: d,
                     link,
+                    link_id: id,
                     initiator,
                     now_ms: sh.clock.now_ms(),
                 });
@@ -687,7 +692,7 @@ fn start_replication(
 fn route_inbound(sh: &Arc<Shared>, link: LinkHandle, repl: &mpsc::Sender<Frame>, inb: Inbound) {
     let Inbound { peer, frame } = inb;
     match &frame {
-        Frame::Request { .. } => handle_request(sh, link, peer, frame),
+        Frame::Request { .. } => handle_request(sh, link, peer, &frame),
         Frame::Response { .. } => {
             let now = sh.clock.now_ms();
             let waiter = {
@@ -722,11 +727,11 @@ fn send_on(sh: &Arc<Shared>, link: LinkHandle, frame: Frame) {
     }
 }
 
-fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: Frame) {
+fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: &Frame) {
     let now = sh.clock.now_ms();
     let decision = {
         let mut g = sh.lock();
-        g.door.on_request(link, &frame, now, &*sh.verifier)
+        g.door.on_request(link, frame, now, &*sh.verifier)
     };
     match decision {
         RequestDecision::Refused { token, respond } => {
@@ -870,9 +875,10 @@ impl MeshHandle {
             return Err(MeshError::Shutdown);
         }
         let mut changes = sh.links_changed.subscribe();
-        let out = match self.keyed_link_to(&target) {
-            Some((_, out)) => out,
-            None => {
+        let out = if let Some((_, out)) = self.keyed_link_to(&target) {
+            out
+        } else {
+            {
                 let handle =
                     tokio::time::timeout_at(deadline, sh.layer.dial(&Destination { hash: target }))
                         .await

@@ -516,6 +516,12 @@ impl LinkSession {
         }
     }
 
+    /// The id bring-up derived for the link, once keyed.
+    #[must_use]
+    pub fn link_id_bytes(&self) -> Option<[u8; 16]> {
+        self.link_id.map(|l| l.0)
+    }
+
     /// Where the link is.
     #[must_use]
     pub fn state(&self) -> &LinkState {
@@ -1215,6 +1221,9 @@ pub struct LinkUp {
     /// The peer's destination hash, if the link layer or the link-open frame
     /// gave it.
     pub destination: Option<[u8; 16]>,
+    /// The id bring-up derived for the link (the same at both ends), once
+    /// keyed.
+    pub link_id: Option<[u8; 16]>,
     /// True when this node dialled the link.
     pub initiator: bool,
     /// Frames that arrived, in order. Closed when the link is.
@@ -1285,6 +1294,7 @@ pub async fn answer_query(
                     Ok(PutOutcome::Admitted) => "mesh_peer_apply_admitted",
                     Ok(PutOutcome::AlreadyHeld) => "mesh_peer_apply_already_held",
                     Ok(PutOutcome::Held { .. }) => "mesh_peer_apply_held",
+                    Ok(PutOutcome::Waiting { .. }) => "mesh_peer_apply_waiting",
                     Ok(PutOutcome::Refused { .. }) => "mesh_peer_apply_refused",
                     Err(PortError::Unavailable(_) | PortError::Corrupt(_)) => {
                         "mesh_peer_store_unavailable"
@@ -1642,6 +1652,7 @@ impl LinkTask {
             link: self.link,
             peer,
             destination: self.session.peer_destination(),
+            link_id: self.session.link_id_bytes(),
             initiator: self.session.is_initiator(),
             frames_in: in_rx,
             frames_out: out_tx,

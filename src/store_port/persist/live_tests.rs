@@ -165,6 +165,7 @@ async fn store_port_live_replicating_one_store_into_another_probe() {
             PutOutcome::Admitted => "Admitted".to_string(),
             PutOutcome::AlreadyHeld => "AlreadyHeld".to_string(),
             PutOutcome::Held { waiting_on } => format!("Held({waiting_on:?})"),
+            PutOutcome::Waiting { on } => format!("Waiting({on:?})"),
             PutOutcome::Refused { name, retryable } => {
                 format!("Refused({name}, retryable={retryable})")
             }
