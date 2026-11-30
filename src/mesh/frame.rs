@@ -124,6 +124,21 @@ pub struct StatementId(pub [u8; ID_LEN]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RowId(pub [u8; ID_LEN]);
 
+/// The highest serving class a node assigns. Class 0 is identity and trust
+/// (key records, routes, owner bindings, bundles, revocations, halts), class 1
+/// is membership, roster, key grants and consent, class 2 is everything else.
+/// A class byte above this is read as `MAX_CLASS` by the replication session.
+pub const MAX_CLASS: u8 = 2;
+
+/// One entry of a `Have`: a statement id and its serving class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HaveEntry {
+    /// The statement offered.
+    pub id: StatementId,
+    /// Its serving class (`0..=MAX_CLASS`; a larger byte is read as 2).
+    pub class: u8,
+}
+
 /// One statement in a `Hello`, with the row it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelloStatement {
@@ -224,10 +239,12 @@ pub enum Frame {
         /// all.
         statements: Vec<HelloStatement>,
     },
-    /// "I hold these and you may have them."
+    /// "I hold these and you may have them." Each entry carries the
+    /// statement's serving class, so the receiver can ask for the accord's
+    /// rows first.
     Have {
-        /// The statement ids offered.
-        ids: Vec<StatementId>,
+        /// The statement ids offered, with their classes.
+        entries: Vec<HaveEntry>,
     },
     /// "Send me these."
     Want {
@@ -581,6 +598,24 @@ fn put_ids(out: &mut Vec<u8>, ids: &[StatementId]) -> Result<(), EncodeError> {
     Ok(())
 }
 
+fn put_have(out: &mut Vec<u8>, entries: &[HaveEntry]) -> Result<(), EncodeError> {
+    if entries.len() > MAX_IDS_PER_FRAME {
+        return Err(EncodeError::OverLimit { field: "ids" });
+    }
+    let count =
+        u16::try_from(entries.len()).map_err(|_| EncodeError::OverLimit { field: "ids" })?;
+    out.extend_from_slice(&count.to_be_bytes());
+    let mut seen: HashSet<&[u8; ID_LEN]> = HashSet::with_capacity(entries.len());
+    for e in entries {
+        if !seen.insert(&e.id.0) {
+            return Err(EncodeError::RepeatedId);
+        }
+        out.extend_from_slice(&e.id.0);
+        out.push(e.class);
+    }
+    Ok(())
+}
+
 fn put_header(out: &mut Vec<u8>, magic: [u8; 4]) {
     out.extend_from_slice(&magic);
     out.push(FRAME_VERSION);
@@ -633,9 +668,9 @@ impl Frame {
                     put_blob32(out, &h.statement, MAX_STATEMENT_LEN, true, "statement")?;
                 }
             }
-            Frame::Have { ids } => {
+            Frame::Have { entries } => {
                 put_header(out, HAVE_MAGIC);
-                put_ids(out, ids)?;
+                put_have(out, entries)?;
             }
             Frame::Want { ids } => {
                 put_header(out, WANT_MAGIC);
@@ -800,7 +835,9 @@ impl Frame {
             HELLO_MAGIC => Frame::Hello {
                 statements: cur.hello_statements()?,
             },
-            HAVE_MAGIC => Frame::Have { ids: cur.ids()? },
+            HAVE_MAGIC => Frame::Have {
+                entries: cur.have_entries()?,
+            },
             WANT_MAGIC => Frame::Want { ids: cur.ids()? },
             ROW_MAGIC => Frame::Row {
                 row_id: RowId(cur.id32()?),
@@ -1034,6 +1071,28 @@ impl<'a> Cursor<'a> {
         Ok(out)
     }
 
+    fn have_entries(&mut self) -> Result<Vec<HaveEntry>, DecodeError> {
+        let count = usize::from(self.u16()?);
+        if count > MAX_IDS_PER_FRAME {
+            return Err(DecodeError::OverLimit { field: "ids" });
+        }
+        // Each entry costs 33 bytes, so the buffer bounds the count.
+        let mut out = Vec::with_capacity(count.min(self.rest.len() / (ID_LEN + 1)));
+        let mut seen: HashSet<[u8; ID_LEN]> = HashSet::new();
+        for _ in 0..count {
+            let id = self.id32()?;
+            let class = self.u8()?;
+            if !seen.insert(id) {
+                return Err(DecodeError::RepeatedId);
+            }
+            out.push(HaveEntry {
+                id: StatementId(id),
+                class,
+            });
+        }
+        Ok(out)
+    }
+
     fn ids(&mut self) -> Result<Vec<StatementId>, DecodeError> {
         let count = usize::from(self.u16()?);
         if count > MAX_IDS_PER_FRAME {
@@ -1084,6 +1143,16 @@ mod tests {
     }
 
     /// `n` distinct statement ids.
+    fn he(ids: Vec<StatementId>) -> Vec<HaveEntry> {
+        ids.into_iter()
+            .enumerate()
+            .map(|(i, id)| HaveEntry {
+                id,
+                class: u8::try_from(i % 3).unwrap(),
+            })
+            .collect()
+    }
+
     fn ids_n(n: usize) -> Vec<StatementId> {
         (0..n)
             .map(|i| {
@@ -1119,7 +1188,7 @@ mod tests {
                 statements: vec![hs(1, &[1]), hs(2, &[2, 3])],
             },
             Frame::Have {
-                ids: vec![sid(1), sid(2)],
+                entries: he(vec![sid(1), sid(2)]),
             },
             Frame::Want { ids: vec![sid(9)] },
             Frame::Row {
@@ -1203,9 +1272,9 @@ mod tests {
                 statements: vec![hs(1, &vec![2; MAX_HELLO_LEN])],
             },
             Frame::Have {
-                ids: ids_n(MAX_IDS_PER_FRAME),
+                entries: he(ids_n(MAX_IDS_PER_FRAME)),
             },
-            Frame::Have { ids: vec![] },
+            Frame::Have { entries: vec![] },
             Frame::Want {
                 ids: ids_n(MAX_IDS_PER_FRAME),
             },
@@ -1313,7 +1382,7 @@ mod tests {
             statements: vec![hs(1, &vec![1; MAX_HELLO_LEN]), hs(2, &[1])],
         });
         over_limit_enc(&Frame::Have {
-            ids: ids_n(MAX_IDS_PER_FRAME + 1),
+            entries: he(ids_n(MAX_IDS_PER_FRAME + 1)),
         });
         over_limit_enc(&Frame::Want {
             ids: ids_n(MAX_IDS_PER_FRAME + 1),
@@ -1460,7 +1529,9 @@ mod tests {
     fn a_repeated_id_in_have_want_and_miss_is_refused() {
         let dup = vec![sid(1), sid(3), sid(1)];
         for f in [
-            Frame::Have { ids: dup.clone() },
+            Frame::Have {
+                entries: he(dup.clone()),
+            },
             Frame::Want { ids: dup.clone() },
             Frame::Miss {
                 ids: dup.clone(),
@@ -1469,15 +1540,16 @@ mod tests {
         ] {
             assert_eq!(f.encode(), Err(EncodeError::RepeatedId));
         }
-        let mut body = vec![0u8, 3];
-        for n in [1u8, 3, 1] {
-            body.extend_from_slice(&[n; ID_LEN]);
-        }
-        for (magic, pre) in [
-            (HAVE_MAGIC, &[][..]),
-            (WANT_MAGIC, &[][..]),
-            (MISS_MAGIC, &[0u8, 0, 0, 0][..]),
+        for (magic, pre, extra) in [
+            (HAVE_MAGIC, &[][..], 1usize),
+            (WANT_MAGIC, &[][..], 0),
+            (MISS_MAGIC, &[0u8, 0, 0, 0][..], 0),
         ] {
+            let mut body = vec![0u8, 3];
+            for n in [1u8, 3, 1] {
+                body.extend_from_slice(&[n; ID_LEN]);
+                body.extend(std::iter::repeat_n(0u8, extra));
+            }
             let mut v = hdr(magic);
             v.extend_from_slice(pre);
             v.extend_from_slice(&body);
@@ -1593,9 +1665,18 @@ mod tests {
             ),
             (
                 Frame::Have {
-                    ids: vec![sid(1), sid(2)],
+                    entries: vec![
+                        HaveEntry {
+                            id: sid(1),
+                            class: 0,
+                        },
+                        HaveEntry {
+                            id: sid(2),
+                            class: 2,
+                        },
+                    ],
                 },
-                [&b"CHAV"[..], &[0x01, 0, 2], &[1; 32], &[2; 32]].concat(),
+                [&b"CHAV"[..], &[0x01, 0, 2], &[1; 32], &[0], &[2; 32], &[2]].concat(),
             ),
             (
                 Frame::Want { ids: vec![sid(9)] },
@@ -1908,6 +1989,19 @@ mod tests {
         assert!(bytes.len() <= crate::mesh::link::MAX_MESSAGE);
     }
 
+    /// Catches a codec that clamps or rejects a class byte it does not know:
+    /// the session reads it as 2 and counts it, so the codec must carry it.
+    #[test]
+    fn an_unknown_class_byte_in_a_have_survives_the_codec() {
+        let f = Frame::Have {
+            entries: vec![HaveEntry {
+                id: sid(4),
+                class: 200,
+            }],
+        };
+        assert_eq!(Frame::decode(&f.encode().unwrap()).unwrap(), f);
+    }
+
     mod props {
         use super::*;
         use proptest::prelude::*;
@@ -1936,7 +2030,12 @@ mod tests {
                         })
                         .collect()
                 }),
-                arb_ids().prop_map(|ids| Frame::Have { ids }),
+                arb_ids().prop_map(|ids| Frame::Have {
+                    entries: ids
+                        .into_iter()
+                        .map(|id| HaveEntry { id, class: 1 })
+                        .collect()
+                }),
                 arb_ids().prop_map(|ids| Frame::Want { ids }),
                 (
                     any::<[u8; ID_LEN]>(),
