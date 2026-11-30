@@ -207,18 +207,7 @@ fn gate_refusal(attributed: bool, request_id: [u8; 16], token: &str) -> Option<F
     }
 }
 
-/// What the host's gate says about a request, asked after the link-rate,
-/// ceiling and repeated-id checks and before the signature (#1059).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GateVerdict {
-    /// Carry on.
-    Allow,
-    /// Divide this link's per-window allowance by the multiplier (at least
-    /// one request still fits).
-    Slow(u8),
-    /// Refuse with this token. Silence to a stranger.
-    Refuse(&'static str),
-}
+pub use super::gauge::GateVerdict;
 
 fn silent(token: &'static str) -> RequestDecision {
     RequestDecision::Refused {
@@ -1350,6 +1339,86 @@ mod tests {
             )),
             "delivered"
         );
+    }
+
+    /// The gate table's verdicts, given to the door, behave as the door's
+    /// own tests say: `Refuse` on a link drops a stranger's request with no
+    /// answer before the verifier is called; `Slow` tightens the link's
+    /// allowance; `UnknownLink` set to refuse silences a new stranger and
+    /// leaves an attributed peer's traffic alone.
+    #[test]
+    fn verdicts_from_the_gate_table_round_trip_through_the_door() {
+        use crate::mesh::gauge::{GateTable, Scope};
+        use crate::store_port::PeerRef;
+        let v = Fake::new();
+        let peer = PeerRef::new("urn:peer:host");
+        let mut gt = GateTable::new();
+        let mut d = door(big());
+        // Refuse on a link: silence to a stranger, verifier untouched.
+        gt.set(Scope::Link(L1), GateVerdict::Refuse("host_probe"), 1_000)
+            .unwrap();
+        let verdict = gt.verdict_for(L1, None, false, 0);
+        assert_eq!(
+            d.on_request(L1, &req(1, 1, b"good"), &T, false, verdict, 0, &v),
+            RequestDecision::Refused {
+                token: "host_probe",
+                respond: None
+            }
+        );
+        assert_eq!(v.calls.get(), 0);
+        // Slow on the node: tightens the link's allowance (6 / 3 = 2).
+        gt.clear(&Scope::Link(L1));
+        gt.set(Scope::Node, GateVerdict::Slow(3), 1_000).unwrap();
+        let mut d = door(RequestDoorConfig {
+            per_link_per_window: 6,
+            ..big()
+        });
+        let mut out = Vec::new();
+        for i in 0..4u8 {
+            let verdict = gt.verdict_for(L2, None, false, 0);
+            out.push(token(&d.on_request(
+                L2,
+                &req(i + 1, i + 1, b"good"),
+                &T,
+                false,
+                verdict,
+                0,
+                &v,
+            )));
+        }
+        assert_eq!(
+            out,
+            ["delivered", "delivered", TOKEN_RATE_LINK, TOKEN_RATE_LINK]
+        );
+        // UnknownLink refuse: a new stranger gets silence, the verifier is
+        // not called, and an attributed peer's request is delivered.
+        let v = Fake::new();
+        let mut gt = GateTable::new();
+        gt.set(
+            Scope::UnknownLink,
+            GateVerdict::Refuse("host_new_link"),
+            1_000,
+        )
+        .unwrap();
+        let mut d = door(big());
+        let stranger = gt.verdict_for(L1, None, false, 0);
+        assert_eq!(
+            d.on_request(L1, &req(1, 1, b"good"), &T, false, stranger, 0, &v),
+            RequestDecision::Refused {
+                token: "host_new_link",
+                respond: None
+            }
+        );
+        assert_eq!(v.calls.get(), 0);
+        let known = gt.verdict_for(L2, Some(&peer), true, 0);
+        assert_eq!(known, GateVerdict::Allow);
+        assert_eq!(
+            token(&d.on_request(L2, &req(2, 2, b"good"), &T, true, known, 0, &v)),
+            "delivered"
+        );
+        // An expired verdict no longer refuses.
+        let expired = gt.verdict_for(L1, None, false, 1_000);
+        assert_eq!(expired, GateVerdict::Allow);
     }
 
     /// Catches an answer that silently drops an over-long payload, or one that
