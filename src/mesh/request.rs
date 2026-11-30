@@ -11,15 +11,17 @@
 //! [`ProofVerifier`] is passed in).
 //!
 //! The order of checks on receipt is fixed, cheap ones first so a flood never
-//! reaches the expensive one: the per-sender-key rate, the per-link rate, the
-//! node-wide ceiling on pending requests, a repeated request id, and last the
-//! signature.
+//! reaches the expensive one: the per-link rate, the node-wide ceiling on
+//! pending requests, a repeated request id, the signature, and last the
+//! per-sender-key rate. The key rate is charged on the key id the verifier
+//! returned, never on bytes the sender merely claims: a key record is public,
+//! so a rate charged before the signature would let anyone spend a victim's
+//! budget with forged requests.
 
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use super::frame::{request_proof_preimage, EncodeError, Frame, Status};
@@ -142,14 +144,14 @@ struct PendingEntry {
 pub struct RequestDoor {
     cfg: RequestDoorConfig,
     own_key_id: String,
-    keys: HashMap<[u8; 32], (u64, u32)>,
+    keys: HashMap<String, (u64, u32)>,
     links: HashMap<LinkHandle, (u64, u32)>,
     pending: HashMap<[u8; 16], PendingEntry>,
 }
 
 /// Charge one request to `key` in `window`. Returns false when the key is
 /// over `limit`, or when the map is full of other keys of this window.
-fn charge<K: Hash + Eq + Copy>(
+fn charge<K: Hash + Eq + Clone>(
     map: &mut HashMap<K, (u64, u32)>,
     key: K,
     window: u64,
@@ -201,10 +203,12 @@ impl RequestDoor {
 
     /// A request arrived on `link`. `frame` must be a `Request`.
     ///
-    /// The rate key before any signature is checked is the SHA-256 of the key
-    /// record bytes. An attacker can vary it, which is why the per-link and
-    /// node-wide limits come next. A request refused by rate still costs its
-    /// sender its budget.
+    /// Before the signature only the per-link rate, the pending ceiling and
+    /// the repeated-id check apply, and a refusal there may answer `Busy` and
+    /// nothing else. A failed signature answers nothing. Only a verified
+    /// request is charged to its sender's key id, and over its budget it is
+    /// refused with `Busy`. A request refused by any rate still costs its
+    /// link's or key's budget.
     pub fn on_request(
         &mut self,
         link: LinkHandle,
@@ -223,19 +227,6 @@ impl RequestDoor {
             return silent(TOKEN_NOT_A_REQUEST);
         };
         let window = now_ms / self.cfg.window_ms.max(1);
-        let hint: [u8; 32] = Sha256::digest(key_record).into();
-        if !charge(
-            &mut self.keys,
-            hint,
-            window,
-            self.cfg.per_key_per_window,
-            self.cfg.max_tracked_keys,
-        ) {
-            return RequestDecision::Refused {
-                token: TOKEN_RATE_KEY,
-                respond: busy(*request_id),
-            };
-        }
         if !charge(
             &mut self.links,
             link,
@@ -265,6 +256,18 @@ impl RequestDoor {
         let Ok(sender_key_id) = verifier.verify(key_record, &preimage, proof) else {
             return silent(TOKEN_BAD_PROOF);
         };
+        if !charge(
+            &mut self.keys,
+            sender_key_id.clone(),
+            window,
+            self.cfg.per_key_per_window,
+            self.cfg.max_tracked_keys,
+        ) {
+            return RequestDecision::Refused {
+                token: TOKEN_RATE_KEY,
+                respond: busy(*request_id),
+            };
+        }
         self.pending.insert(
             *request_id,
             PendingEntry {
@@ -498,12 +501,7 @@ mod tests {
     }
 
     impl ProofVerifier for Fake {
-        fn verify(
-            &self,
-            _kr: &[u8],
-            preimage: &[u8],
-            proof: &[u8],
-        ) -> Result<String, &'static str> {
+        fn verify(&self, kr: &[u8], preimage: &[u8], proof: &[u8]) -> Result<String, &'static str> {
             self.calls.set(self.calls.get() + 1);
             if proof != b"good" {
                 return Err("bad");
@@ -513,7 +511,7 @@ mod tests {
                     return Err("wrong preimage");
                 }
             }
-            Ok("sender".to_owned())
+            Ok(format!("key-{}", kr.first().copied().unwrap_or(0)))
         }
     }
 
@@ -550,38 +548,26 @@ mod tests {
     const L1: LinkHandle = LinkHandle(1);
     const L2: LinkHandle = LinkHandle(2);
 
-    /// Catches a door that runs the verifier before a cheap check, or runs the
-    /// cheap checks in the wrong order.
+    /// Catches a door that runs the verifier before a cheap check, runs the
+    /// checks in the wrong order, or charges the key before the signature.
+    /// The order is link rate, pending ceiling, duplicate id, signature, key
+    /// rate.
     #[test]
-    fn the_checks_run_key_then_link_then_ceiling_then_signature() {
+    fn the_checks_run_link_then_ceiling_then_id_then_signature_then_key() {
         let v = Fake::new();
-        // Key rate.
-        let mut d = door(RequestDoorConfig {
-            per_key_per_window: 1,
-            ..big()
-        });
-        assert_eq!(
-            token(&d.on_request(L1, &req(1, 9, b"good"), 0, &v)),
-            "delivered"
-        );
-        assert_eq!(
-            token(&d.on_request(L1, &req(2, 9, b"good"), 0, &v)),
-            TOKEN_RATE_KEY
-        );
-        assert_eq!(v.calls.get(), 1);
-        // Link rate.
+        // Link rate: the verifier is not called for the refused request.
         let mut d = door(RequestDoorConfig {
             per_link_per_window: 1,
             ..big()
         });
-        v.calls.set(0);
         d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        assert_eq!(v.calls.get(), 1);
         assert_eq!(
             token(&d.on_request(L1, &req(2, 2, b"good"), 0, &v)),
             TOKEN_RATE_LINK
         );
         assert_eq!(v.calls.get(), 1);
-        // Pending ceiling.
+        // Pending ceiling: likewise.
         let mut d = door(RequestDoorConfig {
             max_pending: 1,
             ..big()
@@ -593,27 +579,117 @@ mod tests {
             TOKEN_PENDING_FULL
         );
         assert_eq!(v.calls.get(), 1);
-        // Everything exceeded at once: the key wins. Key fine, link and
-        // ceiling exceeded: the link wins.
+        // Duplicate id: likewise (ceiling not reached).
+        let mut d = door(big());
+        v.calls.set(0);
+        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        assert_eq!(
+            token(&d.on_request(L2, &req(1, 2, b"good"), 0, &v)),
+            TOKEN_DUPLICATE_ID
+        );
+        assert_eq!(v.calls.get(), 1);
+        // Key rate comes after the signature: the verifier IS called.
         let mut d = door(RequestDoorConfig {
             per_key_per_window: 1,
-            per_link_per_window: 1,
+            ..big()
+        });
+        v.calls.set(0);
+        d.on_request(L1, &req(1, 9, b"good"), 0, &v);
+        assert_eq!(
+            token(&d.on_request(L1, &req(2, 9, b"good"), 0, &v)),
+            TOKEN_RATE_KEY
+        );
+        assert_eq!(
+            v.calls.get(),
+            2,
+            "the key rate is judged after the signature"
+        );
+        // Everything exceeded at once: the link wins, then the ceiling, then
+        // the key.
+        let mut d = door(RequestDoorConfig {
+            per_key_per_window: 1,
+            per_link_per_window: 2,
             max_pending: 1,
             ..big()
         });
         d.on_request(L1, &req(1, 1, b"good"), 0, &v);
         assert_eq!(
             token(&d.on_request(L1, &req(2, 1, b"good"), 0, &v)),
-            TOKEN_RATE_KEY
-        );
-        assert_eq!(
-            token(&d.on_request(L1, &req(3, 2, b"good"), 0, &v)),
-            TOKEN_RATE_LINK
-        );
-        assert_eq!(
-            token(&d.on_request(L2, &req(4, 3, b"good"), 0, &v)),
             TOKEN_PENDING_FULL
         );
+        assert_eq!(
+            token(&d.on_request(L1, &req(3, 1, b"good"), 0, &v)),
+            TOKEN_RATE_LINK
+        );
+    }
+
+    /// Catches a door that lets anyone holding a victim's public key record
+    /// spend the victim's budget: forged requests carrying the victim's key
+    /// record, on another link, must not stop the victim's genuine request.
+    #[test]
+    fn forged_requests_with_a_victims_key_record_do_not_spend_the_victims_budget() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            per_key_per_window: 3,
+            per_link_per_window: 6,
+            ..big()
+        });
+        let mut link_refused = 0;
+        for i in 0..50u8 {
+            // The victim's key record is [9]; the proof is forged.
+            let t = token(&d.on_request(L2, &req(100 + i, 9, b"forged"), 0, &v));
+            assert!(t == TOKEN_BAD_PROOF || t == TOKEN_RATE_LINK, "{t}");
+            link_refused += usize::from(t == TOKEN_RATE_LINK);
+        }
+        assert_eq!(link_refused, 44, "the attacker's own link limit holds it");
+        assert_eq!(
+            v.calls.get(),
+            6,
+            "only the link's budget reaches the verifier"
+        );
+        // The victim's genuine request on its own link is delivered.
+        assert_eq!(
+            token(&d.on_request(L1, &req(1, 9, b"good"), 0, &v)),
+            "delivered"
+        );
+    }
+
+    /// Catches a per-key limit that no longer binds a real sender: the fourth
+    /// request in a window is refused, even across two links.
+    #[test]
+    fn the_key_limit_stops_a_real_senders_fourth_request_across_two_links() {
+        let v = Fake::new();
+        let mut d = door(big_with_key_limit(3));
+        for (i, l) in [L1, L2, L1].into_iter().enumerate() {
+            assert_eq!(
+                token(&d.on_request(l, &req(u8::try_from(i).unwrap() + 1, 9, b"good"), 0, &v)),
+                "delivered"
+            );
+        }
+        let r = d.on_request(L2, &req(4, 9, b"good"), 0, &v);
+        assert_eq!(
+            r,
+            RequestDecision::Refused {
+                token: TOKEN_RATE_KEY,
+                respond: Some(Frame::Response {
+                    request_id: [4; 16],
+                    status: Status::Busy,
+                    payload: vec![]
+                })
+            }
+        );
+        // A different real sender is untouched.
+        assert_eq!(
+            token(&d.on_request(L1, &req(5, 8, b"good"), 0, &v)),
+            "delivered"
+        );
+    }
+
+    fn big_with_key_limit(n: u32) -> RequestDoorConfig {
+        RequestDoorConfig {
+            per_key_per_window: n,
+            ..big()
+        }
     }
 
     /// Catches a rate or ceiling refusal that says nothing, or one that leaks
@@ -676,13 +752,13 @@ mod tests {
         assert_eq!(link, L1);
     }
 
-    /// Catches a refused request that does not cost its sender budget, and a
-    /// window that never rolls over.
+    /// Catches a refused request that does not cost its budget, and a window
+    /// that never rolls over.
     #[test]
     fn a_refused_request_still_costs_budget_and_a_new_window_resets_it() {
         let v = Fake::new();
+        // The link's budget: a refused request still counts against it.
         let mut d = door(RequestDoorConfig {
-            per_key_per_window: 2,
             per_link_per_window: 1,
             window_ms: 100,
             ..big()
@@ -691,17 +767,37 @@ mod tests {
             token(&d.on_request(L1, &req(1, 1, b"good"), 0, &v)),
             "delivered"
         );
-        // Refused by link, but the key was already charged (count 2).
         assert_eq!(
             token(&d.on_request(L1, &req(2, 1, b"good"), 1, &v)),
             TOKEN_RATE_LINK
         );
-        // The key is now at 3 on another link.
+        assert_eq!(
+            token(&d.on_request(L1, &req(3, 1, b"good"), 99, &v)),
+            TOKEN_RATE_LINK
+        );
+        assert_eq!(
+            token(&d.on_request(L1, &req(4, 1, b"good"), 100, &v)),
+            "delivered"
+        );
+        // The key's budget: the over-budget request is itself counted, and a
+        // new window resets it.
+        let mut d = door(RequestDoorConfig {
+            per_key_per_window: 2,
+            window_ms: 100,
+            ..big()
+        });
+        assert_eq!(
+            token(&d.on_request(L1, &req(1, 1, b"good"), 0, &v)),
+            "delivered"
+        );
+        assert_eq!(
+            token(&d.on_request(L1, &req(2, 1, b"good"), 1, &v)),
+            "delivered"
+        );
         assert_eq!(
             token(&d.on_request(L2, &req(3, 1, b"good"), 2, &v)),
             TOKEN_RATE_KEY
         );
-        // Fixed windows: 99 is still window 0, 100 is window 1.
         assert_eq!(
             token(&d.on_request(L2, &req(4, 1, b"good"), 99, &v)),
             TOKEN_RATE_KEY
