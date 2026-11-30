@@ -43,6 +43,14 @@
 //!    and no dial goes first. A flood from one destination is one entry.
 //! 7. **One wake.** Every call returns a [`DialAction::WakeAt`] for the
 //!    earliest pending timer, and none when nothing is pending.
+//! 8. **Direct paths.** A peer may have a relayed link and a direct path that
+//!    is the SAME link moved, so there is still one link per peer. A move
+//!    ([`DialEvent::PathChanged`], including `DirectDown`) is not a close:
+//!    nothing is redialled and no backoff starts. The ruled duplicate
+//!    tie-breaks stay (different diallers: the lower dialler hash; the same
+//!    dialler: the lower link id); a direct link wins only a tie they leave.
+//!    At capacity an unwanted link is evicted before a wanted one, and a
+//!    relayed link before a direct one of the same want class.
 //!
 //! A dial whose result is `ok` leaves the destination `Raw`: a link exists but
 //! is not attributed yet. A raw destination is never dialled, however long
@@ -52,7 +60,7 @@
 
 use std::collections::HashMap;
 
-use super::link::LinkHandle;
+use super::link::{LinkHandle, PathKind};
 
 /// Two links to one peer: the loser is closed.
 pub const DUPLICATE_LINK: &str = "mesh_dial_duplicate_link";
@@ -168,6 +176,18 @@ pub enum DialEvent {
         /// Now.
         now_ms: u64,
     },
+    /// The path of a link changed: it moved onto a punched path, or fell back
+    /// onto its relayed one (`DirectDown`). This is NOT a close: the link is
+    /// the same link, so nothing is redialled and no backoff starts. The
+    /// dialler only keeps it for the order of eviction and the last tie-break.
+    PathChanged {
+        /// The link.
+        link: LinkHandle,
+        /// Its path now.
+        path: PathKind,
+        /// Now.
+        now_ms: u64,
+    },
     /// A link closed.
     LinkClosed {
         /// The link.
@@ -272,6 +292,8 @@ struct Link {
     wanted_seq: u64,
     attributed_seq: u64,
     attributed_ms: u64,
+    /// Where the link's packets travel now (rule 8).
+    path: PathKind,
 }
 
 /// The dial policy.
@@ -383,6 +405,12 @@ impl Dialer {
             } => {
                 self.now = now_ms;
                 self.attributed(destination, link, link_id, initiator, &mut out);
+            }
+            DialEvent::PathChanged { link, path, now_ms } => {
+                self.now = now_ms;
+                if let Some(l) = self.links.get_mut(&link) {
+                    l.path = path;
+                }
             }
             DialEvent::RawLinkClosed {
                 destination,
@@ -586,6 +614,7 @@ impl Dialer {
             wanted_seq: self.seq,
             attributed_seq: self.seq,
             attributed_ms: self.now,
+            path: PathKind::Unknown,
         };
         // Rule 1: one link per peer.
         let existing: Vec<LinkHandle> = self
@@ -601,8 +630,14 @@ impl Dialer {
             let (d_old, d_new) = (self.dialler(old), self.dialler(&new));
             let new_wins = if d_new == d_old {
                 // The same end dialled both: the lower link id, which both
-                // ends know; equal ids keep the first.
-                new.wire_id < old.wire_id
+                // ends know. Only where that ties does the path decide: a
+                // direct link beats one that is not. Otherwise the first
+                // stays.
+                if new.wire_id == old.wire_id {
+                    new.path == PathKind::Direct && old.path != PathKind::Direct
+                } else {
+                    new.wire_id < old.wire_id
+                }
             } else {
                 d_new < d_old
             };
@@ -651,7 +686,18 @@ impl Dialer {
                     .filter(|(h, l)| {
                         **h != link && !self.peers.get(&l.dest).is_some_and(|p| p.prefer)
                     })
-                    .min_by_key(|(_, l)| (l.wanted_seq, l.attributed_seq))
+                    .min_by_key(|(_, l)| {
+                        // An unwanted link goes before a wanted one, a
+                        // relayed link before a direct one of the same want
+                        // class, then the least recently wanted.
+                        let wanted = self.peers.get(&l.dest).is_some_and(|p| p.wanted);
+                        (
+                            wanted,
+                            l.path == PathKind::Direct,
+                            l.wanted_seq,
+                            l.attributed_seq,
+                        )
+                    })
                     .map(|(h, l)| (*h, l.dest));
                 let Some((h, d)) = victim else {
                     if !preferred {
