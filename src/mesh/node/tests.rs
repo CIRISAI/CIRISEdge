@@ -94,6 +94,10 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     let seed = sha(format!("seed-{name}").as_bytes());
     let stat = SoftStatic::from_seed(&seed);
     let dest = [dest_byte; 16];
+    // Each node's Reticulum keys come from its own seed, so a keyed dial that
+    // reaches the wrong node is a refusal, not a pass.
+    let rns_x = sha(&[seed.as_slice(), b"rns-x25519"].concat());
+    let rns_e = sha(&[seed.as_slice(), b"rns-ed25519"].concat());
     let me = PeerRef::new(&ckt_urn(&sha(format!("id:{name}").as_bytes())));
     let statements = [format!("key:{name}"), format!("route:{name}")]
         .iter()
@@ -107,8 +111,8 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
         })
         .collect();
     let route = NodeRoute {
-        reticulum_x25519_pubkey: [1; 32],
-        reticulum_ed25519_pubkey: [2; 32],
+        reticulum_x25519_pubkey: rns_x,
+        reticulum_ed25519_pubkey: rns_e,
         destination_hash: dest,
         app_name: "test".to_owned(),
         aspects: vec![],
@@ -127,8 +131,8 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
         layer: net.node_with_keys(
             dest,
             PeerKeys {
-                reticulum_x25519: [1; 32],
-                reticulum_ed25519: [2; 32],
+                reticulum_x25519: rns_x,
+                reticulum_ed25519: rns_e,
             },
         ),
         route,
@@ -548,12 +552,12 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
     cs.clock = Arc::new(ManualClock::new(0));
     let ms = Mesh::start(cs).await.unwrap();
     let rec = Arc::new(Recorder(StdMutex::new(vec![])));
-    mb.on_request(2, rec.clone());
+    mb.on_request(9, rec.clone());
     let key = b.kid;
     let t = Duration::from_secs(20);
 
     let (st, body) = ms
-        .request(b.dest, &key, 2, b"ping".to_vec(), t)
+        .request(b.dest, &key, 9, b"ping".to_vec(), t)
         .await
         .unwrap();
     assert_eq!((st, body), (Status::Ok, b"pong".to_vec()));
@@ -563,20 +567,20 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
         assert_eq!(got[0].payload, b"ping");
         assert_eq!(&*got[0].key_record, b"key-record:s");
         assert_eq!(got[0].sender_key_id, "key-record:s");
-        assert_eq!(got[0].kind, 2);
+        assert_eq!(got[0].kind, 9);
         assert_eq!(got[0].peer, None);
     }
-    let (st, _) = ms.request(b.dest, &key, 9, vec![], t).await.unwrap();
+    let (st, _) = ms.request(b.dest, &key, 8, vec![], t).await.unwrap();
     assert_eq!(st, Status::Refused(NO_HANDLER.to_owned()));
     let (st, _) = ms
-        .request(b.dest, &key, 2, b"again".to_vec(), t)
+        .request(b.dest, &key, 9, b"again".to_vec(), t)
         .await
         .unwrap();
     assert_eq!(st, Status::Ok);
     // A stranger's refused request is answered with silence, not `Busy`:
     // the fourth in the window times out, and the handler never sees it.
     let fourth = ms
-        .request(b.dest, &key, 2, b"fourth".to_vec(), Duration::from_secs(1))
+        .request(b.dest, &key, 9, b"fourth".to_vec(), Duration::from_secs(1))
         .await;
     assert!(matches!(fourth, Err(MeshError::Timeout)), "{fourth:?}");
     assert_eq!(rec.0.lock().unwrap().len(), 2);
@@ -765,7 +769,7 @@ async fn node_a_refusal_on_an_attributed_link_is_counted_under_its_peer_and_stre
     })
     .await;
     let r = ma
-        .request(b.dest, &b.kid, 2, vec![], Duration::from_millis(800))
+        .request(b.dest, &b.kid, 9, vec![], Duration::from_millis(800))
         .await;
     assert!(matches!(r, Err(MeshError::Timeout)));
     let got = drain(&mut ev, "mesh_request_bad_proof").await;
@@ -792,7 +796,7 @@ async fn node_a_refusal_on_an_unattributed_link_carries_the_link_and_no_peer() {
     let ms = Mesh::start(cs).await.unwrap();
     let mut ev = mb.events().unwrap();
     let r = ms
-        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(2))
+        .request(b.dest, &b.kid, 9, vec![], Duration::from_secs(2))
         .await;
     assert!(matches!(r, Err(MeshError::Timeout)), "{r:?}");
     let got = drain(&mut ev, "mesh_request_bad_proof").await;
@@ -883,7 +887,7 @@ async fn node_the_hosts_gate_verdict_is_read_by_the_door() {
     let mb = start(&b, vec![]).await;
     let ms = start(&s, vec![]).await;
     let rec = Arc::new(Recorder(StdMutex::new(vec![])));
-    mb.on_request(2, rec.clone());
+    mb.on_request(9, rec.clone());
     let mut ev = mb.events().unwrap();
     mb.set_gate(
         Scope::UnknownLink,
@@ -892,7 +896,7 @@ async fn node_the_hosts_gate_verdict_is_read_by_the_door() {
     )
     .unwrap();
     let r = ms
-        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(2))
+        .request(b.dest, &b.kid, 9, vec![], Duration::from_secs(2))
         .await;
     assert!(matches!(r, Err(MeshError::Timeout)), "{r:?}");
     assert!(rec.0.lock().unwrap().is_empty());
@@ -901,7 +905,7 @@ async fn node_the_hosts_gate_verdict_is_read_by_the_door() {
     assert!(matches!(got[0].scope, Scope::Link(_)));
     mb.clear_gate(&Scope::UnknownLink);
     let (st, _) = ms
-        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(10))
+        .request(b.dest, &b.kid, 9, vec![], Duration::from_secs(10))
         .await
         .unwrap();
     assert_eq!(st, Status::Ok);
@@ -1437,4 +1441,104 @@ async fn node_the_blob_plane_is_present_only_when_configured_and_starts_and_stop
     let on = Mesh::start(cfg).await.unwrap();
     assert!(on.blobs().is_some());
     on.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn node_a_stranger_request_that_is_not_a_join_is_answered_with_no_confirm() {
+    let net = MemNet::new(5);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    let mut cb = config(&b, b.layer.clone(), vec![]);
+    cb.clock = Arc::new(ManualClock::new(0));
+    let mb = Mesh::start(cb).await.unwrap();
+    let mut cs = config(&s, s.layer.clone(), vec![]);
+    cs.clock = Arc::new(ManualClock::new(0));
+    let ms = Mesh::start(cs).await.unwrap();
+    // The host listens for pairing events, so a join request WOULD be held.
+    let _events = mb.pairing_events().expect("events taken once");
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mb.on_request(9, rec.clone());
+    let (st, body) = ms
+        .request(b.dest, &b.kid, 9, b"ping".to_vec(), Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!((st, body), (Status::Ok, b"pong".to_vec()));
+    assert_eq!(rec.0.lock().unwrap().len(), 1);
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn node_a_join_request_with_no_pairing_listener_is_refused_by_name() {
+    let net = MemNet::new(5);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    let mut cb = config(&b, b.layer.clone(), vec![]);
+    cb.clock = Arc::new(ManualClock::new(0));
+    let mb = Mesh::start(cb).await.unwrap();
+    let mut cs = config(&s, s.layer.clone(), vec![]);
+    cs.clock = Arc::new(ManualClock::new(0));
+    let ms = Mesh::start(cs).await.unwrap();
+    // The owner's host never takes `pairing_events()`: nobody can confirm.
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mb.on_request(JOIN_REQUEST_KIND, rec.clone());
+    let (st, _) = ms
+        .request(
+            b.dest,
+            &b.kid,
+            JOIN_REQUEST_KIND,
+            b"join".to_vec(),
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, Status::Refused(TOKEN_PAIRING_NO_LISTENER.to_owned()));
+    assert!(rec.0.lock().unwrap().is_empty(), "never delivered");
+    assert!(mb
+        .metrics_totals()
+        .keys()
+        .any(|t| *t == TOKEN_PAIRING_NO_LISTENER));
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn node_a_join_request_on_an_attributed_link_is_held_until_confirm() {
+    let net = MemNet::new(5);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![a.dest]).await;
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    let mut events = mb.pairing_events().expect("taken once");
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mb.on_request(JOIN_REQUEST_KIND, rec.clone());
+    let req = ma.request(
+        b.dest,
+        &b.kid,
+        JOIN_REQUEST_KIND,
+        b"join".to_vec(),
+        Duration::from_secs(20),
+    );
+    let drive = async {
+        let link = loop {
+            match events.recv().await {
+                Some(PairingEvent::Show(c)) => break c.link,
+                Some(_) => {}
+                None => panic!("no code shown"),
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rec.0.lock().unwrap().is_empty(), "held until the confirm");
+        mb.confirm_pairing(link).await.unwrap();
+    };
+    let (r, ()) = tokio::join!(req, drive);
+    assert_eq!(r.unwrap().0, Status::Ok);
+    assert_eq!(rec.0.lock().unwrap().len(), 1);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
 }

@@ -142,6 +142,17 @@ const REPL_CHANNEL: usize = 256;
 const LINKS_QUEUE: usize = 64;
 const PAIRING_QUEUE: usize = 64;
 const ROOMS_QUEUE: usize = 64;
+/// Refusal token: a device join arrived and the host never took the pairing
+/// events, so nobody can confirm it.
+pub const TOKEN_PAIRING_NO_LISTENER: &str = "mesh_pairing_no_listener";
+
+/// Refusal token: a device join arrived on a link with no pairing code (the
+/// handshake named no peer), so there is nothing to match.
+pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
+
+/// The one request kind the pairing hold applies to: the device-join request
+/// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
+pub const JOIN_REQUEST_KIND: u32 = 2;
 const CALL_RETRY: Duration = Duration::from_secs(2);
 /// A dial this recent makes a link to the same destination a possible
 /// crossing (the handshake deadline).
@@ -464,6 +475,8 @@ pub struct PeerInfo {
 
 struct LinkInfo {
     destination: Option<[u8; 16]>,
+    /// The peer the handshake named: a claim, for the pairing code only.
+    claimed: Option<PeerRef>,
     state: LinkState,
     since_ms: u64,
     out: mpsc::Sender<Frame>,
@@ -1435,6 +1448,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             link,
             LinkInfo {
                 destination,
+                claimed: claimed.clone(),
                 state: current.clone(),
                 since_ms,
                 out: frames_out.clone(),
@@ -1447,22 +1461,6 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     // link, attributed or not, before any Have: the replication session
     // starts only after these are queued.
     send_accord_first(&sh, link, &frames_out).await;
-    // HOOKUP pairing: a link keyed with no peer proven shows its code on both
-    // screens, from the two thumbprints (ours and the one the handshake named).
-    if keyed_peer.is_none() {
-        if let Some(peer_kid) = claimed.as_ref().and_then(thumbprint_of) {
-            let now = sh.clock.now_ms();
-            let shown = sh
-                .pairing
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .on_keyed(now, link, &sh.own_kid, &peer_kid);
-            match shown {
-                Ok(ev) => pairing_act(&sh, vec![ev], None),
-                Err(e) => sh.rec.refused(e.token(), Scope::Link(link)),
-            }
-        }
-    }
     let (repl_tx, repl_rx) = mpsc::channel::<Frame>(REPL_CHANNEL);
     let mut repl_rx = Some(repl_rx);
     let mut state_open = true;
@@ -1962,10 +1960,24 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                 key_record,
                 payload,
             };
-            // HOOKUP pairing: a request on a link that is not attributed is a
-            // join request. It is held until the owner has matched the two
-            // screens; an attributed link is never held.
-            if !attributed {
+            // HOOKUP pairing: a device-join request (kind 2) is ALWAYS held
+            // until the owner has matched the two screens, attributed link or
+            // not (attribution proves who the link is with, not that the
+            // human approved this device). Any other kind is never held. The code is shown here, from the join request itself. With
+            // no host listening (the receiver was never taken) nobody can
+            // confirm, so the join is refused by name: it fails closed.
+            if kind == JOIN_REQUEST_KIND {
+                let listens = sh
+                    .pairing_rx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_none();
+                if !listens {
+                    sh.rec.refused(TOKEN_PAIRING_NO_LISTENER, sh.scope_of(link));
+                    answer_refused(sh, link, request_id, TOKEN_PAIRING_NO_LISTENER);
+                    return;
+                }
+                show_pairing_code(sh, link);
                 let held = sh
                     .pairing
                     .lock()
@@ -1980,8 +1992,13 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                         pairing_act(sh, vec![ev], Some(req));
                         return;
                     }
-                    // No code on this link: an ordinary request.
-                    Err(PairingError::UnknownLink) => {}
+                    // No code on this link (its handshake named no peer): the
+                    // join cannot be matched, so it is refused, never run.
+                    Err(PairingError::UnknownLink) => {
+                        sh.rec.refused(TOKEN_PAIRING_NO_CODE, sh.scope_of(link));
+                        answer_refused(sh, link, request_id, TOKEN_PAIRING_NO_CODE);
+                        return;
+                    }
                     Err(e) => {
                         sh.rec.refused(e.token(), sh.scope_of(link));
                         answer_refused(sh, link, request_id, e.token());
@@ -1991,6 +2008,26 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             }
             run_request(sh, req);
         }
+    }
+}
+
+/// Show the pairing code of a link, from the two thumbprints (ours and the one
+/// the handshake named). Both ends call it when a join request is sent or
+/// received; a second call changes nothing.
+fn show_pairing_code(sh: &Arc<Shared>, link: LinkHandle) {
+    let claimed = sh.lock().links.get(&link).and_then(|i| i.claimed.clone());
+    let Some(peer_kid) = claimed.as_ref().and_then(thumbprint_of) else {
+        return;
+    };
+    let now = sh.clock.now_ms();
+    let shown = sh
+        .pairing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .on_keyed(now, link, &sh.own_kid, &peer_kid);
+    match shown {
+        Ok(ev) => pairing_act(sh, vec![ev], None),
+        Err(e) => sh.rec.refused(e.token(), Scope::Link(link)),
     }
 }
 
@@ -2189,7 +2226,11 @@ impl MeshHandle {
             return Err(MeshError::Shutdown);
         }
         let mut changes = sh.links_changed.subscribe();
-        let (out, transcript) = if let Some((_, out, tr)) = self.keyed_link_to(&target) {
+        let (out, transcript) = if let Some((h, out, tr)) = self.keyed_link_to(&target) {
+            if kind == JOIN_REQUEST_KIND {
+                // HOOKUP pairing: the device end shows its code as it sends.
+                show_pairing_code(sh, h);
+            }
             (out, tr)
         } else {
             let handle = tokio::time::timeout_at(deadline, dial_keyed(sh, target))
@@ -2204,6 +2245,9 @@ impl MeshHandle {
                     .get(&handle)
                     .map(|i| (i.out.clone(), i.transcript.clone()));
                 if let Some(o) = found {
+                    if kind == JOIN_REQUEST_KIND {
+                        show_pairing_code(sh, handle);
+                    }
                     break o;
                 }
                 if sh.is_shutdown() {
@@ -2453,6 +2497,15 @@ impl MeshHandle {
             )
             .await
             .map(|d: Dialled| d.link)
+            .inspect_err(|e| {
+                // HOOKUP anchor: a refused dial is a refusal in the runtime's
+                // totals too (a wait is not).
+                match e {
+                    DialError::Link(le) => sh.rec.refused(le.token(), Scope::Node),
+                    DialError::Refused(t) => sh.rec.refused(t, Scope::Node),
+                    DialError::Waiting(_) => {}
+                }
+            })
     }
 
     /// What the contact-code dials have to tell the host (waits, keying,
