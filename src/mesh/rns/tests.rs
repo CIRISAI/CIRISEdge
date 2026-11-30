@@ -349,3 +349,84 @@ async fn path_of_reads_a_neighbour_and_unknown_when_it_cannot_tell() {
     );
     assert_eq!(p.a.path_of(LinkHandle(9_999), peer), PathKind::Unknown);
 }
+
+/// H16, test 27: the layer's own limits are set, never inherited. Keepalive is
+/// 30 s and clamped to [5, 360]; the control capacity is the config's, else
+/// the env var's, else leviculum's default, clamped to [16, 65,536]; the data
+/// plane is 1,024 deep; the link table is bounded.
+#[test]
+fn the_limits_are_the_designed_ones_clamped_and_resolved_in_order() {
+    let d = tempfile::tempdir().unwrap();
+    let base = config(d.path(), None, None);
+    let l = LayerLimits::resolve(&base, None);
+    assert_eq!(
+        l,
+        LayerLimits {
+            keepalive_secs: 30,
+            control_capacity: None,
+            data_capacity: 1_024,
+            max_links: 64 + 1_024 + 512 + 64,
+        }
+    );
+    assert_eq!(l.max_links, 1_664);
+    let with = |f: &dyn Fn(&mut RnsConfig)| {
+        let mut c = base.clone();
+        f(&mut c);
+        c
+    };
+    for (secs, want) in [(0u64, 5u64), (1, 5), (30, 30), (360, 360), (9_999, 360)] {
+        let c = with(&|c| c.link_keepalive_secs = secs);
+        assert_eq!(LayerLimits::resolve(&c, None).keepalive_secs, want);
+    }
+    for (cfg, env, want) in [
+        (None, None, None),
+        (Some(3usize), None, Some(16usize)),
+        (Some(1_000_000), None, Some(65_536)),
+        (Some(512), Some("999"), Some(512)),
+        (None, Some(" 2048 "), Some(2_048)),
+        (None, Some("1"), Some(16)),
+        (None, Some("junk"), None),
+        (None, Some(""), None),
+    ] {
+        let c = with(&|c| c.control_channel_capacity = cfg);
+        assert_eq!(
+            LayerLimits::resolve(&c, env).control_capacity,
+            want,
+            "{cfg:?} {env:?}"
+        );
+    }
+    let c = with(&|c| c.data_channel_capacity = 0);
+    assert_eq!(LayerLimits::resolve(&c, None).data_capacity, 16);
+    let c = with(&|c| c.layer_max_links = 0);
+    assert_eq!(LayerLimits::resolve(&c, None).max_links, 1);
+}
+
+/// H16 wiring: a node built with a link-table cap of one refuses a second
+/// link by name, and reports the limits it was built with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_built_with_a_link_cap_refuses_the_link_past_it() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let port = free_port();
+    let b = RnsLink::new(config(db.path(), Some(port), None))
+        .await
+        .unwrap();
+    let mut ca = config(da.path(), None, Some(port));
+    ca.layer_max_links = 1;
+    let a = RnsLink::new(ca).await.unwrap();
+    assert_eq!(a.layer_limits().max_links, 1);
+    assert_eq!(a.layer_limits().keepalive_secs, 30);
+    assert_eq!(b.layer_limits().max_links, 1_664);
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !a.knows(b.own_destination()) {
+        assert!(Instant::now() < deadline, "the announce never arrived");
+        b.announce(b"cap".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let dest = Destination {
+        hash: b.own_destination(),
+    };
+    let first = a.dial(&dest).await.expect("the first link");
+    let second = a.dial(&dest).await.unwrap_err();
+    assert_eq!(second.token(), "link_layer_failure", "{second:?}");
+    a.close(first).await;
+}

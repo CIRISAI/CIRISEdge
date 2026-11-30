@@ -16,7 +16,7 @@
 //! The thin layer of the deleted `transport/reticulum.rs`, rewritten small:
 //! transport identity load/adopt/generate (file or keystore: the same entry,
 //! so a node keeps its Reticulum identity), the builder and its TCP
-//! interfaces, the named and explicit-hash destinations, the dial through
+//! interfaces, the named destination, the dial through
 //! `connect_awaited` and the wire-id rekey, the Channel MDU rule, fragmenting
 //! through [`crate::transport::frame_fragment`], and the event loop's link and
 //! announce arms.
@@ -117,16 +117,78 @@ pub struct RnsConfig {
     pub listen: Vec<SocketAddr>,
     /// TCP client interfaces to connect out on.
     pub bootstrap: Vec<SocketAddr>,
-    /// A destination hash to answer on besides the named one. When set, it is
-    /// this node's [`LinkLayer::own_destination`]. It is never announced.
-    pub explicit_destination: Option<[u8; 16]>,
     /// A link with no traffic for this long is closed.
     pub idle_timeout: Duration,
     /// How long a dial waits for the link.
     pub dial_timeout: Duration,
     /// Whether this node forwards for others.
     pub enable_transport: bool,
+    /// Link keepalive, seconds, clamped to [5, 360]. Default 30: leviculum's
+    /// own RTT-derived value is 5 s on fast TCP, which reaps a bring-up link
+    /// before its first exchange is done (CIRISEdge#363).
+    pub link_keepalive_secs: u64,
+    /// Leviculum's control-plane event capacity. `None` reads the
+    /// [`CONTROL_CHANNEL_CAPACITY_ENV`] variable, else leviculum's 256.
+    /// Clamped to [16, 65,536].
+    pub control_channel_capacity: Option<usize>,
+    /// Leviculum's data-plane event capacity. Default 1,024, clamped like the
+    /// control capacity.
+    pub data_channel_capacity: usize,
+    /// Leviculum's link-table cap, a backstop that the dialler's own caps
+    /// reach first. Default 1,664 (64 + 1,024 + 512 + 64).
+    pub layer_max_links: usize,
 }
+
+/// The env var that sets the control-plane capacity when the config does not.
+pub const CONTROL_CHANNEL_CAPACITY_ENV: &str = "CIRIS_EDGE_RETICULUM_CONTROL_CHANNEL_CAPACITY";
+
+/// Smallest and largest event capacity accepted.
+const CHANNEL_CAPACITY_MIN: usize = 16;
+const CHANNEL_CAPACITY_MAX: usize = 65_536;
+
+/// Keepalive bounds, seconds.
+const KEEPALIVE_MIN_SECS: u64 = 5;
+const KEEPALIVE_MAX_SECS: u64 = 360;
+
+/// What the layer's own limits are set to: never leviculum's defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerLimits {
+    /// Link keepalive, seconds, after clamping.
+    pub keepalive_secs: u64,
+    /// Control-plane capacity, `None` for leviculum's default.
+    pub control_capacity: Option<usize>,
+    /// Data-plane capacity.
+    pub data_capacity: usize,
+    /// Link-table cap.
+    pub max_links: usize,
+}
+
+impl LayerLimits {
+    /// Resolve the limits from a config. `env_control` is the control
+    /// capacity variable's value, passed in so this stays pure. A config value
+    /// wins over the variable; one that does not parse is ignored.
+    #[must_use]
+    pub fn resolve(cfg: &RnsConfig, env_control: Option<&str>) -> Self {
+        let clamp = |c: usize| c.clamp(CHANNEL_CAPACITY_MIN, CHANNEL_CAPACITY_MAX);
+        let control_capacity = cfg.control_channel_capacity.map(clamp).or_else(|| {
+            env_control
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .map(clamp)
+        });
+        Self {
+            keepalive_secs: cfg
+                .link_keepalive_secs
+                .clamp(KEEPALIVE_MIN_SECS, KEEPALIVE_MAX_SECS),
+            control_capacity,
+            data_capacity: clamp(cfg.data_channel_capacity),
+            max_links: cfg.layer_max_links.max(1),
+        }
+    }
+}
+
+/// Default of [`RnsConfig::layer_max_links`]: the dialler's `max_links` (64),
+/// raw links (1,024), unattributed links (512) and a margin of 64.
+pub const DEFAULT_LAYER_MAX_LINKS: usize = 64 + 1_024 + 512 + 64;
 
 impl RnsConfig {
     /// A config with the defaults: no interfaces, a 5-minute idle timeout, a
@@ -139,10 +201,13 @@ impl RnsConfig {
             aspects: aspects.iter().map(|a| (*a).to_owned()).collect(),
             listen: Vec::new(),
             bootstrap: Vec::new(),
-            explicit_destination: None,
             idle_timeout: Duration::from_mins(5),
             dial_timeout: Duration::from_secs(10),
             enable_transport: false,
+            link_keepalive_secs: 30,
+            control_channel_capacity: None,
+            data_channel_capacity: 1_024,
+            layer_max_links: DEFAULT_LAYER_MAX_LINKS,
         }
     }
 }
@@ -308,6 +373,7 @@ struct Inner {
     dgram_shed: AtomicU64,
     dgram_unknown: AtomicU64,
     cfg_dial_timeout: Duration,
+    limits: LayerLimits,
 }
 
 /// What the datagram path dropped, by cause.
@@ -358,10 +424,20 @@ impl RnsLink {
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
                 .join("reticulum_storage"),
         };
+        let limits = LayerLimits::resolve(
+            &config,
+            std::env::var(CONTROL_CHANNEL_CAPACITY_ENV).ok().as_deref(),
+        );
         let mut builder = ReticulumNodeBuilder::new()
             .identity(identity.clone())
             .storage_path(storage)
-            .enable_transport(config.enable_transport);
+            .enable_transport(config.enable_transport)
+            .link_keepalive(limits.keepalive_secs)
+            .data_channel_capacity(limits.data_capacity)
+            .max_links(Some(limits.max_links));
+        if let Some(capacity) = limits.control_capacity {
+            builder = builder.control_channel_capacity(capacity);
+        }
         for addr in &config.listen {
             builder = builder.add_tcp_server(*addr);
         }
@@ -382,21 +458,7 @@ impl RnsLink {
         named.set_accepts_links(true);
         let named_hash = *named.hash();
         node.register_destination(named);
-        let mut own = named_hash.into_bytes();
-        if let Some(hash) = config.explicit_destination {
-            let mut d = RnsDestination::with_explicit_hash(
-                Some(identity),
-                Direction::In,
-                DestinationType::Single,
-                &config.app_name,
-                &aspects,
-                hash,
-            )
-            .map_err(|e| layer("explicit destination", e))?;
-            d.set_accepts_links(true);
-            node.register_destination(d);
-            own = hash;
-        }
+        let own = named_hash.into_bytes();
 
         let mut events = node
             .take_event_receiver()
@@ -415,6 +477,7 @@ impl RnsLink {
             dgram_shed: AtomicU64::new(0),
             dgram_unknown: AtomicU64::new(0),
             cfg_dial_timeout: config.dial_timeout,
+            limits,
         });
         let loop_inner = Arc::clone(&inner);
         let event_task = tokio::spawn(async move {
@@ -460,7 +523,7 @@ impl RnsLink {
     }
 
     /// Open a link to `destination` with the signing key given, for a
-    /// destination nobody announced (an explicit-hash one).
+    /// destination whose identity the node has not heard announced.
     ///
     /// # Errors
     /// As [`LinkLayer::dial`].
@@ -470,6 +533,12 @@ impl RnsLink {
         signing_key: &[u8; 32],
     ) -> Result<LinkHandle, LinkError> {
         self.inner.dial(destination, signing_key).await
+    }
+
+    /// The limits the node was built with.
+    #[must_use]
+    pub fn layer_limits(&self) -> LayerLimits {
+        self.inner.limits
     }
 
     /// What the datagram path has dropped so far.
