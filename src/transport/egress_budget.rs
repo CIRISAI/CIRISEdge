@@ -98,9 +98,17 @@ pub const LIFT_USE_RATIO: f64 = 0.6;
 pub const CUT_TO_DELIVERED: f64 = 0.95;
 /// 45.3.1 (R35) — clear this long (ms), the rate probes upward...
 pub const PROBE_AFTER_MS: u64 = 250;
-/// ...by this factor a reading: under a held cap the probe stays near what
-/// gets through; after a lift it reaches demand within about 1.5 s.
+/// ...by this factor, at most once per [`PROBE_AFTER_MS`] of time: under a
+/// held cap the probe stays near what gets through; after a lift it reaches
+/// demand within about 1.5 s. 46.0: spaced in time, not per reading, so the
+/// climb does not depend on how often a caller reads the backlog.
 pub const PROBE_FACTOR: f64 = 1.1;
+/// 46.0 (model `EstimateRate.tla`, `AgeBound`) — a cut also drains the queue
+/// already standing: the backlog, at the estimated delivery rate, is spread
+/// over this long (ms) and taken off the rate. Cutting to the delivery rate
+/// alone parked the rate at the cap and left the queue where it was (640 ms
+/// draining at 5 % a second in the model, about 13 s).
+pub const DRAIN_MS: f64 = 1_000.0;
 
 /// What a send is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +192,14 @@ pub struct BudgetCore {
     floor_tokens: f64,
     /// R35 — the last second's backlog readings `(ms, backlog ms)`.
     readings: std::collections::VecDeque<(u64, u64)>,
+    /// 46.0 — when the rate last probed upward ([`PROBE_FACTOR`]).
+    last_probe_ms: Option<u64>,
+    /// 46.0 — bits taken since the last reading, when that reading was, and
+    /// the rate they came to: the most recent use, which the closed
+    /// one-second window lags by up to two seconds.
+    tick_bits: f64,
+    last_observe_ms: Option<u64>,
+    last_sent_bps: f64,
 }
 
 #[allow(clippy::cast_precision_loss)] // ms spans and bits, far under 2^52
@@ -210,9 +226,47 @@ impl BudgetCore {
 
     /// Fold one backlog reading (ms past the RTT floor; `None`: nothing
     /// outstanding, which reads as clear).
+    ///
+    /// 46.0 — to the model `EstimateRate.tla` (branch `model/45.3-rules`,
+    /// the `pick` variant), which holds `FirstCutFromUse`, `NoOpCutNoStamp`,
+    /// `NoFallWhileClear`, `NotPinned`, `NoLiftWhileBinding`, `LiftsAfterCap`
+    /// and `AgeBound`; v45.3.1's rule fails the first, the second and the
+    /// last. Five changes from it:
+    /// 1. use is the most recent figure (the last reading interval, the open
+    ///    window or the closed one), so a first cut inside the first second
+    ///    does not start from the floor for want of a closed window;
+    /// 2. a cut that would not lower the rate changes nothing and does not
+    ///    stamp its time, so it does not put off the next real cut;
+    /// 3. a cut also drains the standing queue ([`DRAIN_MS`]);
+    /// 4. the rate never falls while the backlog reads clear, and probes at
+    ///    most once per [`PROBE_AFTER_MS`] of time;
+    /// 5. no lift while the last interval's use is back at
+    ///    [`LIFT_USE_RATIO`] of the rate (the closed window lags the source).
+    /// A lift also clears the bulk floor's debt (`PacerBucket.tla`,
+    /// `FreshBudgetClean`): the debt was frozen across the lift and stalled
+    /// bulk when a budget next came into force.
     pub fn observe(&mut self, now_ms: u64, backlog_ms: Option<u64>) {
         self.refill(now_ms);
         let b = backlog_ms.unwrap_or(0);
+        // The last reading interval's use, as a rate.
+        if let Some(prev) = self.last_observe_ms {
+            let dt = now_ms.saturating_sub(prev);
+            if dt > 0 {
+                self.last_sent_bps = self.tick_bits * 1_000.0 / dt as f64;
+                self.tick_bits = 0.0;
+                self.last_observe_ms = Some(now_ms);
+            }
+        } else {
+            self.tick_bits = 0.0;
+            self.last_observe_ms = Some(now_ms);
+        }
+        let open = now_ms.saturating_sub(self.win_start_ms);
+        let partial = if open > 0 {
+            self.win_bits * 1_000.0 / open as f64
+        } else {
+            0.0
+        };
+        let use_now = self.used_bps.max(partial).max(self.last_sent_bps);
         // R35 — the queue delay's growth over the last second: the uplink's
         // delivery rate is what was used over (1 + that growth), the backlog
         // reading's own slope standing in for a delivery signal media lacks.
@@ -230,13 +284,21 @@ impl BudgetCore {
                 now_ms.saturating_sub(t) >= b.clamp(MD_EVERY_MS, MD_SPACING_MAX_MS)
             });
             if due {
-                let from = self.rate.unwrap_or_else(|| self.used_bps.max(MIN_BPS));
+                let from = self.rate.unwrap_or_else(|| use_now.max(MIN_BPS));
                 let cut = self
-                    .delivered_estimate()
-                    .map_or(from * MD_FACTOR, |d| d * CUT_TO_DELIVERED);
-                self.rate = Some(cut.min(from).max(MIN_BPS));
-                self.last_md_ms = Some(now_ms);
-                self.tokens = self.tokens.min(0.0);
+                    .delivered_estimate(use_now)
+                    .map_or(from * MD_FACTOR, |d| {
+                        d * CUT_TO_DELIVERED - b as f64 * d / DRAIN_MS
+                    })
+                    .min(from)
+                    .max(MIN_BPS);
+                // A cut that would not lower the rate is no cut: nothing
+                // changes and its time is not stamped.
+                if self.rate.is_none_or(|r| cut < r) {
+                    self.rate = Some(cut);
+                    self.last_md_ms = Some(now_ms);
+                    self.tokens = self.tokens.min(0.0);
+                }
             }
         } else if b < AI_BELOW_MS {
             let since = *self.clear_since.get_or_insert(now_ms);
@@ -245,14 +307,23 @@ impl BudgetCore {
                 let unused = self
                     .used_against
                     .is_some_and(|was| self.used_bps < was * LIFT_USE_RATIO);
-                if clear_for >= LIFT_AFTER_MS && unused {
+                let refilled = self.last_sent_bps >= r * LIFT_USE_RATIO;
+                if clear_for >= LIFT_AFTER_MS && unused && !refilled {
                     self.rate = None;
                     self.tokens = 0.0;
+                    self.floor_tokens = 0.0;
+                    self.last_probe_ms = None;
                 } else if clear_for >= PROBE_AFTER_MS {
                     // R35 — no forced lift (it fired inside a held cap and
                     // made the sawtooth): a probe, quick enough to find the
-                    // stream again after a lift.
-                    self.rate = Some(r * PROBE_FACTOR);
+                    // stream again after a lift; one per `PROBE_AFTER_MS`.
+                    if self
+                        .last_probe_ms
+                        .is_none_or(|t| now_ms.saturating_sub(t) >= PROBE_AFTER_MS)
+                    {
+                        self.rate = Some(r * PROBE_FACTOR);
+                        self.last_probe_ms = Some(now_ms);
+                    }
                 } else {
                     self.rate = Some(r + (r / AI_DIVISOR).max(AI_FLOOR_BPS));
                 }
@@ -264,17 +335,18 @@ impl BudgetCore {
 
     /// R35 — the uplink's delivery rate estimated from the backlog's slope:
     /// queued delay growing by `g` seconds a second means it delivers
-    /// `used / (1 + g)`. `None` with too short a history or no use measured.
+    /// `used / (1 + g)`, `used` the most recent use. `None` with too short a
+    /// history or no use measured.
     #[allow(clippy::cast_precision_loss)]
-    fn delivered_estimate(&self) -> Option<f64> {
+    fn delivered_estimate(&self, use_now: f64) -> Option<f64> {
         let (t0, b0) = *self.readings.front()?;
         let (t1, b1) = *self.readings.back()?;
         let span = t1.saturating_sub(t0);
-        if span < 500 || self.used_bps <= 0.0 {
+        if span < 500 || use_now <= 0.0 {
             return None;
         }
         let growth = (b1 as f64 - b0 as f64) / span as f64;
-        Some(self.used_bps / (1.0 + growth.max(-0.5)))
+        Some(use_now / (1.0 + growth.max(-0.5)))
     }
 
     /// Take `bits` for a send of `class` now, if the budget serves it.
@@ -307,6 +379,7 @@ impl BudgetCore {
                 }
             }
             self.win_bits += bits;
+            self.tick_bits += bits;
             if class == Class::Control {
                 self.win_control += bits;
             }
@@ -524,11 +597,14 @@ mod tests {
         assert_eq!(b.rate_bps(), None);
     }
 
-    /// R35 (`budget_sim.py`) — a cut lands near what the uplink delivers,
-    /// read from the backlog's slope: the queue delay growing 0.5 s a second
-    /// under 900 kbit/s of use means the uplink delivers ~600 kbit/s, and the
-    /// cut sets R to 0.95 of that, not 0.7 of R. Mutation: cutting by
-    /// MD_FACTOR alone lands at 630 kbit/s and sawtooths under the cap.
+    /// R35 (`budget_sim.py`) and 46.0 (`EstimateRate.tla`, `AgeBound`) — a
+    /// cut lands under what the uplink delivers, read from the backlog's
+    /// slope, less what drains the queue already standing: the queue delay
+    /// growing 0.5 s a second under 900 kbit/s of use means the uplink
+    /// delivers ~600 kbit/s; the cut sets R to 0.95 of that less the 500 ms
+    /// of queue spread over `DRAIN_MS`. Mutations: cutting by MD_FACTOR alone
+    /// lands at 630 kbit/s and sawtooths under the cap; without the drain
+    /// term R sits at the cap and the queue stays.
     #[test]
     fn a_cut_lands_just_under_what_the_uplink_delivers() {
         let mut b = BudgetCore::default();
@@ -544,11 +620,134 @@ mod tests {
         let r = b.rate_bps().expect("a budget");
         let growth = (f64::from(u32::try_from(MD_ABOVE_MS).unwrap()) + 300.0 - 50.0) / 1_000.0;
         let delivered = b.used_bps / (1.0 + growth);
+        let backlog = f64::from(u32::try_from(MD_ABOVE_MS).unwrap()) + 300.0;
+        let want = delivered * (CUT_TO_DELIVERED - backlog / DRAIN_MS);
+        assert!((r - want).abs() < 1.0, "{r} vs {want}");
+        assert!(r < delivered * CUT_TO_DELIVERED, "the cut drains the queue");
+    }
+
+    /// `FirstCutFromUse` (`EstimateRate.tla`): an onset inside the first
+    /// second, before any one-second window has closed, cuts from what is
+    /// being used now. On v45.3.1 the closed window read zero, so the budget
+    /// came into force at the floor (the field: 64 kbit/s, 3.5 s into a call,
+    /// and a video stream starved for the rest of it).
+    #[test]
+    fn a_first_cut_inside_the_first_second_starts_from_use_not_the_floor() {
+        let mut b = BudgetCore::default();
+        // 800 kbit/s handed to the uplink for 600 ms.
+        for t in (0..600).step_by(10) {
+            assert!(b.take(t, Class::Video, 8_000.0));
+            if t == 250 || t == 500 {
+                b.observe(t, Some(50));
+            }
+        }
+        b.observe(600, Some(MD_ABOVE_MS + 200));
+        let r = b.rate_bps().expect("a budget");
+        assert!(r > 400_000.0, "cut from use, not from the floor: {r}");
+        assert!(r < 800_000.0, "and it is a cut: {r}");
+    }
+
+    /// `NoOpCutNoStamp` (`EstimateRate.tla`): with the backlog over the bound
+    /// but falling, the slope estimate reads up to twice the use and the cut
+    /// would not lower the rate. It changes nothing and does not stamp its
+    /// time, so the next reading, rising again, cuts at once. On v45.3.1 the
+    /// no-op stamped, and the real cut waited out the spacing.
+    #[test]
+    fn a_cut_that_would_not_lower_the_rate_does_not_put_off_the_next() {
+        let mut b = BudgetCore::default();
+        let mut t = 0;
+        // 400 kbit/s of use throughout (control: always taken).
+        let mut run = |b: &mut BudgetCore, until: u64, t: &mut u64| {
+            while *t < until {
+                assert!(b.take(*t, Class::Control, 4_000.0));
+                *t += 10;
+            }
+        };
+        run(&mut b, 1_500, &mut t);
+        b.observe(1_500, Some(900));
+        let r0 = b.rate_bps().expect("a first cut");
+        // A second on: the backlog is still over the bound, and falling.
+        run(&mut b, 2_000, &mut t);
+        b.observe(2_000, Some(700));
+        run(&mut b, 2_500, &mut t);
+        b.observe(2_500, Some(400));
+        assert_eq!(b.rate_bps(), Some(r0), "a no-op cut changes nothing");
+        // 250 ms later it rises again: cut now, not a spacing later.
+        run(&mut b, 2_750, &mut t);
+        b.observe(2_750, Some(700));
         assert!(
-            (r - delivered * CUT_TO_DELIVERED).abs() < 1.0,
-            "{r} vs {}",
-            delivered * CUT_TO_DELIVERED
+            b.rate_bps().unwrap() < r0,
+            "the no-op did not stamp: {:?} vs {r0}",
+            b.rate_bps()
         );
+    }
+
+    /// `NoFallWhileClear` and the probe's spacing (`EstimateRate.tla`): clear
+    /// and in use, the rate climbs by one probe per `PROBE_AFTER_MS` of time
+    /// however often the backlog is read, and never falls.
+    #[test]
+    fn the_probe_is_spaced_in_time_not_per_reading() {
+        let mut b = BudgetCore::default();
+        for t in (0..1_100).step_by(10) {
+            assert!(b.take(t, Class::Control, 5_000.0));
+        }
+        b.observe(1_100, Some(1_000));
+        let r0 = b.rate_bps().expect("a budget");
+        // Clear from 1,200: the first clear reading adds the small step.
+        b.observe(1_200, Some(10));
+        let r1 = b.rate_bps().unwrap();
+        assert!(r1 > r0);
+        // Past PROBE_AFTER_MS clear, five readings 50 ms apart: one probe.
+        let mut last = r1;
+        let mut probes = 0;
+        for t in (1_450..1_700).step_by(50) {
+            assert!(b.take(t, Class::Control, last * 0.05));
+            b.observe(t, Some(10));
+            let r = b.rate_bps().unwrap();
+            assert!(r >= last, "never falls while clear");
+            if r > last {
+                probes += 1;
+            }
+            last = r;
+        }
+        assert_eq!(probes, 1, "one probe in 250 ms of five readings");
+        assert!((last - r1 * PROBE_FACTOR).abs() < 1.0, "{last} vs {r1}");
+    }
+
+    /// `NoLiftWhileBinding` and `FreshBudgetClean`: clear for `LIFT_AFTER_MS`
+    /// with the closed window reading unused, the budget still does not lift
+    /// while the last interval's use is back near the rate (the source came
+    /// back; the window lags it). When it does lift, the bulk floor's debt
+    /// goes with it.
+    #[test]
+    fn no_lift_while_the_source_is_back_and_a_lift_clears_the_floor_debt() {
+        let mut b = BudgetCore::default();
+        for t in (0..1_100).step_by(10) {
+            assert!(b.take(t, Class::Control, 5_000.0));
+        }
+        b.observe(1_100, Some(1_000));
+        assert!(b.rate_bps().is_some());
+        // Bulk through the floor leaves it in debt.
+        let _ = b.take(1_110, Class::Bulk, 20_000.0);
+        // Quiet and clear for well past LIFT_AFTER_MS, read every 250 ms,
+        // but the source returns in the interval before each of the last
+        // readings.
+        let mut t = 1_350;
+        while t < 1_350 + LIFT_AFTER_MS + 1_000 {
+            if t >= 1_350 + LIFT_AFTER_MS {
+                let r = b.rate_bps().expect("in force");
+                assert!(b.take(t - 10, Class::Control, r * 0.25));
+            }
+            b.observe(t, Some(10));
+            t += 250;
+        }
+        assert!(b.rate_bps().is_some(), "no lift while the source is back");
+        // Quiet again: it lifts, and the floor's debt is gone.
+        for t in (t..t + LIFT_AFTER_MS + 2_000).step_by(250) {
+            b.observe(t, None);
+        }
+        assert_eq!(b.rate_bps(), None);
+        assert!(b.floor_tokens >= 0.0, "the lift cleared the floor's debt");
     }
 
     /// Under a short budget control is always taken, audio before video,
