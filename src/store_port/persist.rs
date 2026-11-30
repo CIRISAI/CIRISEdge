@@ -14,7 +14,7 @@
 //! | `get`, `has` | `FederationDirectory::edition2_statement` |
 //! | `statements_of` | `FederationDirectory::edition2_voices` |
 //! | `since` | `FederationDirectory::edition2_statements_since` |
-//! | `held_reason` | `Engine::edition2_held_reason` |
+//! | `held_reason` | `ask::admit::lacks` (the rows its refs name that are not held), then `Engine::edition2_held_reason` |
 //! | `id_of` | `receipts::statement_id_of` and `RowId::of_statement` (pure) |
 //! | `may_receive`, `may_show_address`, `audience`, and every blob verb (`blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`, `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`, `write_part`, `finish_blob`, `abort_blob`, `received_by`) | not built at this pin: `Unavailable` |
 //!
@@ -873,20 +873,38 @@ impl PersistStore {
         })
     }
 
+    /// What a kept row waits on, computed on demand (persist stores no
+    /// verdict): the first row its signed `refs` name that this node does not
+    /// hold (`ask::admit::lacks`), else the old fold's reason where one is
+    /// recorded, else `None`.
+    async fn wait_of_row(&self, row: &RowId) -> Result<Option<WaitKind>, PortError> {
+        let dir = self.dir();
+        let lacks = ciris_persist::ask::admit::lacks(dir.as_ref(), &EngineRowId(row.0))
+            .await
+            .map_err(|e| port_error(&e))?;
+        if let Some(first) = lacks.first() {
+            return Ok(Some(WaitKind::MissingRow(RowId(first.0))));
+        }
+        let held = self
+            .engine
+            .edition2_held_reason(row.0)
+            .await
+            .map_err(|e| port_error(&e))?;
+        Ok(held.map(|h| WaitKind::Other(Arc::from(h.reason.as_str()))))
+    }
+
     async fn finish(&self, r: Result<Mapped, EngineError>) -> Result<PutOutcome, PortError> {
         match r {
             Ok(Mapped::Done(o)) => Ok(o),
-            Ok(Mapped::HeldNew(row)) => {
-                let reason = self
-                    .engine
-                    .edition2_held_reason(row.0)
-                    .await
-                    .map_err(|e| port_error(&e))?;
-                let name = reason.map_or_else(|| "pending".to_string(), |h| h.reason);
-                Ok(PutOutcome::Held {
-                    waiting_on: WaitKind::Other(Arc::from(name.as_str())),
-                })
-            }
+            Ok(Mapped::HeldNew(row)) => Ok(PutOutcome::Held {
+                // A kept statement that waits. What it waits on is read from
+                // the store; when nothing it names is missing (it waits on a
+                // key), the fixed token `pending`.
+                waiting_on: self
+                    .wait_of_row(&row)
+                    .await?
+                    .unwrap_or_else(|| WaitKind::Other(Arc::from("pending"))),
+            }),
             Err(e) => refusal_from(&e),
         }
     }
@@ -998,12 +1016,7 @@ impl StorePort for PersistStore {
     }
 
     async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError> {
-        let held = self
-            .engine
-            .edition2_held_reason(row.0)
-            .await
-            .map_err(|e| port_error(&e))?;
-        Ok(held.map(|h| WaitKind::Other(Arc::from(h.reason.as_str()))))
+        self.wait_of_row(row).await
     }
 
     async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError> {
