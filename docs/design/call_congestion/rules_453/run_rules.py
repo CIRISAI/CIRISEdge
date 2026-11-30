@@ -6,6 +6,10 @@
 --split runs each invariant on its own (a state that breaks two invariants is
 reported under the first only, even with -continue).
 
+RULES_47_GATE=1 leaves out the rows retired from the 47 gate (the tick-batched
+Pacer SP-*, replaced by PacerWake PW-* and PacerBucket E2-*/E2blob-*; and M7-*,
+replaced by Classes SC-*).
+
 Each scenario is one module, one constant assignment, and the invariants
 and/or temporal properties it checks. TLC runs once per (scenario, property)
 per temporal property, and once per scenario for all its invariants

@@ -1,5 +1,6 @@
 """Scenarios for rows R24-R28 and R29's advertised-latency clause; imported by
 run_rules.py (see its docstring)."""
+import os
 
 
 def register(add, B, S):
@@ -207,7 +208,9 @@ def register(add, B, S):
                     dict(fb, Apply=S(apply_), Units=S(units), Liar=B(liar), QB=40),
                     invs=["TypeOK", "NoSpuriousCut", "NoAppLimitedCollapse", "QueueWithin"])
     # ------------------------------------------------- M7 Classes.tla (P-PACE classifier)
-    for rule in ("asspecified", "fixed"):
+    # RETIRED from the 47 gate (lead, 2026-11-30): SC-* checks the same module with
+    # every property M7 had and more (OrdersAgree, Pairs, the reach pairs).
+    for rule in () if os.environ.get("RULES_47_GATE") else ("asspecified", "fixed"):
         add(f"M7-{rule}", "Classes", dict(LabelRule=S(rule)),
             invs=["TypeOK", "LabelNamesFamily"])
     # ------------------------------------------------- M5 Pacer.tla (P-PACE)
@@ -284,7 +287,11 @@ def register(add, B, S):
     # ------------------------------------------------- S-PACE Pacer.tla (Step + Env)
     pc = dict(R=64, BulkSizes="{40, 320}", CtlSizes="{0, 80, 400}", EngageAt=1, LiftAt=5,
               ReengageAt=7, H=9)
-    for v, frag in (("shipped4531", 320), ("spec", 40)):
+    # RETIRED from the 47 gate (lead, 2026-11-30): the tick-batched Pacer cannot finish
+    # under the 5-minute cap and is replaced by PacerWake.tla (PW-*: the poll and wake the
+    # code runs, every-class poll) and PacerBucket.tla (E2-*, E2blob-*: the take rule,
+    # starvation shadows, floor reset, rate, the blob class).
+    for v, frag in () if os.environ.get("RULES_47_GATE") else (("shipped4531", 320), ("spec", 40)):
         add(f"SP-{v}", "Pacer", dict(pc, Variant=S(v), FragMax=frag),
             invs=["TypeOK", "AudioNotStarvedByLower", "VideoNotStarvedByBulk", "FreshBudgetClean",
                   "PacerNotBottleneck", "ChargedOnce", "NoLateTransmit", "WithinRate",
@@ -321,6 +328,10 @@ def register(add, B, S):
             MaxEvents=6),
             invs=["TypeOK", "ResolveEmitsNothing", "IncompleteIsHonestMiss", "ResolvesWhenComplete",
                   "ReachMiss", "ReachResolved", "ReachRoll"])
+    # ------------------------------------------------- 47.0 ScopeUnlinkable.tla (H-R8 x H-R2)
+    for v in ("roomid", "tagged", "norotate", "spec"):
+        add(f"SU-{v}", "ScopeUnlinkable", dict(Variant=S(v)),
+            invs=["Unlinkable", "RotatesWithKey", "DeviceKeysUnlinked", "ReachWorldsDiffer"])
     # ------------------------------------------------- S-RECV Receive.tla (Step + Env)
     rc = dict(RefreshAfter=4, ServeMax=12, CheckRetry=20, RetryAfterFail=4, HoldMax=256, ReadMax=6,
               PushDelay=1, H=26)
