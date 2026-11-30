@@ -1,0 +1,858 @@
+//! An in-memory [`StorePort`] for tests and for a three-node witness.
+//!
+//! It keeps the port's rules honestly: bytes come back unchanged, a held row
+//! is kept and released when what it names arrives, a refused statement is
+//! not kept, a row's audience can be narrowed later, and a row may carry
+//! several statements, each its own feed item.
+//!
+//! Its clock is an injected counter, never the wall clock: each admission
+//! takes the next tick (see [`MemStore::set_clock`]). Rows are programmed by
+//! row id or by a predicate over the bytes.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+
+use super::{
+    Audience, Cursor, FeedItem, MayReceive, NodeRoute, Page, PeerRef, PortError, PutOutcome,
+    RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
+};
+
+/// How [`MemStore`] derives ids from bytes. The statement id is always the
+/// SHA-256 of all the bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdRule {
+    /// The row id is the SHA-256 of all the bytes: one statement per row.
+    Sha256,
+    /// The row id is the SHA-256 of the first `n` bytes, so two different
+    /// statements that share a prefix are two statements of one row.
+    RowPrefix(usize),
+}
+
+/// A predicate that holds a row until its wait is met.
+pub type HoldFn = Arc<dyn Fn(&[u8]) -> Option<WaitKind> + Send + Sync>;
+/// A predicate that refuses a statement: a name and whether it is retryable.
+pub type RefuseFn = Arc<dyn Fn(&[u8]) -> Option<(RefusalName, bool)> + Send + Sync>;
+/// A predicate that picks a row's audience.
+pub type AudienceFn = Arc<dyn Fn(&[u8]) -> Option<Audience> + Send + Sync>;
+
+/// Counters a test can read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Calls to `put`.
+    pub puts: u64,
+    /// Calls to `apply`.
+    pub applies: u64,
+    /// Offers answered `AlreadyHeld`.
+    pub already_held: u64,
+    /// Offers answered `Held`.
+    pub held: u64,
+    /// Offers answered `Refused`.
+    pub refused: u64,
+    /// Held rows later admitted.
+    pub released: u64,
+    /// Further statements kept under a row already known.
+    pub extra_statements: u64,
+}
+
+#[derive(Debug)]
+enum State {
+    Admitted,
+    Held(WaitKind),
+}
+
+struct Row {
+    statements: Vec<(StatementId, Arc<[u8]>)>,
+    state: State,
+    audience: Audience,
+}
+
+struct Inner {
+    clock: i64,
+    rows: HashMap<RowId, Row>,
+    stmt_row: HashMap<StatementId, RowId>,
+    feed: BTreeMap<Cursor, FeedItem>,
+    route_feed: BTreeMap<Cursor, PeerRef>,
+    routes: HashMap<PeerRef, NodeRoute>,
+    keys: std::collections::HashSet<String>,
+    hold_ids: HashMap<RowId, WaitKind>,
+    refuse_ids: HashMap<RowId, (RefusalName, bool)>,
+    audience_ids: HashMap<RowId, Audience>,
+    hold_fns: Vec<HoldFn>,
+    refuse_fns: Vec<RefuseFn>,
+    audience_fns: Vec<AudienceFn>,
+    counters: Counters,
+}
+
+/// The in-memory store. See the module docs.
+pub struct MemStore {
+    rule: IdRule,
+    inner: Mutex<Inner>,
+}
+
+fn sha(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn derive(rule: IdRule, bytes: &[u8]) -> Option<(StatementId, RowId)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let row = match rule {
+        IdRule::Sha256 => sha(bytes),
+        IdRule::RowPrefix(n) => sha(&bytes[..n.min(bytes.len())]),
+    };
+    Some((StatementId(sha(bytes)), RowId(row)))
+}
+
+fn refused(name: &str, retryable: bool) -> PutOutcome {
+    PutOutcome::Refused {
+        name: RefusalName::new(name),
+        retryable,
+    }
+}
+
+impl Inner {
+    fn tick(&mut self) -> i64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn satisfied(&self, wait: &WaitKind) -> bool {
+        match wait {
+            WaitKind::MissingRow(id) => self
+                .rows
+                .get(id)
+                .is_some_and(|r| matches!(r.state, State::Admitted)),
+            WaitKind::MissingKey(k) => self.keys.contains(k),
+            WaitKind::Other(_) => false,
+        }
+    }
+
+    /// Admit every held row whose wait is now met, until none changes.
+    fn release_fixpoint(&mut self) {
+        loop {
+            let ready: Vec<RowId> = self
+                .rows
+                .iter()
+                .filter(|(_, r)| matches!(&r.state, State::Held(w) if self.satisfied(w)))
+                .map(|(id, _)| *id)
+                .collect();
+            if ready.is_empty() {
+                return;
+            }
+            for id in ready {
+                if let Some(r) = self.rows.get_mut(&id) {
+                    r.state = State::Admitted;
+                    self.counters.released += 1;
+                }
+            }
+        }
+    }
+
+    fn add_feed(&mut self, sid: StatementId, rid: RowId) {
+        let cursor = Cursor {
+            admitted_us: self.tick(),
+            statement_id: sid.0,
+        };
+        self.feed.insert(
+            cursor,
+            FeedItem {
+                cursor,
+                statement_id: sid,
+                row_id: rid,
+            },
+        );
+    }
+
+    fn ingest(&mut self, rule: IdRule, bytes: Arc<[u8]>, offered: Option<RowId>) -> PutOutcome {
+        let Some((sid, rid)) = derive(rule, &bytes) else {
+            self.counters.refused += 1;
+            return refused("malformed", false);
+        };
+        if offered.is_some_and(|o| o != rid) {
+            self.counters.refused += 1;
+            return refused("row_id_mismatch", false);
+        }
+        if self.stmt_row.contains_key(&sid) {
+            self.counters.already_held += 1;
+            return PutOutcome::AlreadyHeld;
+        }
+        let refusal = self
+            .refuse_ids
+            .get(&rid)
+            .cloned()
+            .or_else(|| self.refuse_fns.iter().find_map(|f| f(&bytes)));
+        if let Some((name, retryable)) = refusal {
+            self.counters.refused += 1;
+            return PutOutcome::Refused { name, retryable };
+        }
+        if let Some(row) = self.rows.get_mut(&rid) {
+            row.statements.push((sid, bytes));
+            let outcome = match &row.state {
+                State::Admitted => PutOutcome::Admitted,
+                State::Held(w) => PutOutcome::Held {
+                    waiting_on: w.clone(),
+                },
+            };
+            if matches!(outcome, PutOutcome::Held { .. }) {
+                self.counters.held += 1;
+            }
+            self.counters.extra_statements += 1;
+            self.stmt_row.insert(sid, rid);
+            self.add_feed(sid, rid);
+            return outcome;
+        }
+        let wait = self
+            .hold_ids
+            .get(&rid)
+            .cloned()
+            .or_else(|| self.hold_fns.iter().find_map(|f| f(&bytes)))
+            .filter(|w| !self.satisfied(w));
+        let audience = self
+            .audience_ids
+            .get(&rid)
+            .cloned()
+            .or_else(|| self.audience_fns.iter().find_map(|f| f(&bytes)))
+            .unwrap_or(Audience::Everyone);
+        let (state, outcome) = match wait {
+            Some(w) => {
+                self.counters.held += 1;
+                (State::Held(w.clone()), PutOutcome::Held { waiting_on: w })
+            }
+            None => (State::Admitted, PutOutcome::Admitted),
+        };
+        self.rows.insert(
+            rid,
+            Row {
+                statements: vec![(sid, bytes)],
+                state,
+                audience,
+            },
+        );
+        self.stmt_row.insert(sid, rid);
+        self.add_feed(sid, rid);
+        self.release_fixpoint();
+        outcome
+    }
+}
+
+impl MemStore {
+    /// An empty store that derives ids by `rule`, its clock at 0.
+    pub fn new(rule: IdRule) -> Self {
+        Self {
+            rule,
+            inner: Mutex::new(Inner {
+                clock: 0,
+                rows: HashMap::new(),
+                stmt_row: HashMap::new(),
+                feed: BTreeMap::new(),
+                route_feed: BTreeMap::new(),
+                routes: HashMap::new(),
+                keys: std::collections::HashSet::default(),
+                hold_ids: HashMap::new(),
+                refuse_ids: HashMap::new(),
+                audience_ids: HashMap::new(),
+                hold_fns: Vec::new(),
+                refuse_fns: Vec::new(),
+                audience_fns: Vec::new(),
+                counters: Counters::default(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Set the injected clock; the next admission takes `us + 1`. Never moves
+    /// the clock back below what was already issued is the caller's duty.
+    pub fn set_clock(&self, us: i64) {
+        self.lock().clock = us;
+    }
+
+    /// The ids this store gives these bytes (test helper; `None` for empty).
+    pub fn ids_for(&self, bytes: &[u8]) -> Option<(StatementId, RowId)> {
+        derive(self.rule, bytes)
+    }
+
+    /// Hold the row `row` until the row `waits_on` is admitted.
+    pub fn hold_until(&self, row: RowId, waits_on: RowId) {
+        self.lock()
+            .hold_ids
+            .insert(row, WaitKind::MissingRow(waits_on));
+    }
+
+    /// Hold any row for which `f` names a wait.
+    pub fn hold_when(&self, f: HoldFn) {
+        self.lock().hold_fns.push(f);
+    }
+
+    /// Refuse statements of the row `row` by name.
+    pub fn refuse_row(&self, row: RowId, name: &str, retryable: bool) {
+        self.lock()
+            .refuse_ids
+            .insert(row, (RefusalName::new(name), retryable));
+    }
+
+    /// Refuse any statement for which `f` returns a refusal.
+    pub fn refuse_when(&self, f: RefuseFn) {
+        self.lock().refuse_fns.push(f);
+    }
+
+    /// Set the audience of the row `row`, held now or arriving later. On a
+    /// held row this is a revocation or narrowing.
+    pub fn set_audience(&self, row: RowId, audience: Audience) {
+        let mut g = self.lock();
+        if let Some(r) = g.rows.get_mut(&row) {
+            r.audience = audience.clone();
+        }
+        g.audience_ids.insert(row, audience);
+    }
+
+    /// Pick the audience of any arriving row for which `f` returns one.
+    pub fn audience_when(&self, f: AudienceFn) {
+        self.lock().audience_fns.push(f);
+    }
+
+    /// Say that a key has arrived, releasing rows that wait on it.
+    pub fn provide_key(&self, key: &str) {
+        let mut g = self.lock();
+        g.keys.insert(key.to_string());
+        g.release_fixpoint();
+    }
+
+    /// Admit a held row by hand (for an `Other` wait). `false` when the row
+    /// is not held.
+    pub fn release(&self, row: &RowId) -> bool {
+        let mut g = self.lock();
+        let held = matches!(
+            g.rows.get(row),
+            Some(Row {
+                state: State::Held(_),
+                ..
+            })
+        );
+        if held {
+            if let Some(r) = g.rows.get_mut(row) {
+                r.state = State::Admitted;
+            }
+            g.counters.released += 1;
+            g.release_fixpoint();
+        }
+        held
+    }
+
+    /// Set a node's route directly and bump the route change feed.
+    pub fn set_node_route(&self, node: PeerRef, route: NodeRoute) {
+        let mut g = self.lock();
+        let cursor = Cursor {
+            admitted_us: g.tick(),
+            statement_id: route.row_id.0,
+        };
+        g.routes.insert(node.clone(), route);
+        g.route_feed.insert(cursor, node);
+    }
+
+    /// Every statement kept under `row`, in arrival order.
+    pub fn statements(&self, row: &RowId) -> Vec<Arc<[u8]>> {
+        self.lock()
+            .rows
+            .get(row)
+            .map(|r| r.statements.iter().map(|(_, b)| b.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// A copy of the counters.
+    pub fn counters(&self) -> Counters {
+        self.lock().counters
+    }
+}
+
+#[async_trait]
+impl StorePort for MemStore {
+    async fn put(
+        &self,
+        statement: Arc<[u8]>,
+        offered_row_id: Option<RowId>,
+    ) -> Result<PutOutcome, PortError> {
+        let mut g = self.lock();
+        g.counters.puts += 1;
+        Ok(g.ingest(self.rule, statement, offered_row_id))
+    }
+
+    async fn apply(
+        &self,
+        _from: &PeerRef,
+        statement: Arc<[u8]>,
+        offered_row_id: RowId,
+    ) -> Result<PutOutcome, PortError> {
+        let mut g = self.lock();
+        g.counters.applies += 1;
+        Ok(g.ingest(self.rule, statement, Some(offered_row_id)))
+    }
+
+    async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError> {
+        let g = self.lock();
+        let Some(rid) = g.stmt_row.get(id) else {
+            return Ok(None);
+        };
+        Ok(g.rows.get(rid).and_then(|r| {
+            r.statements
+                .iter()
+                .find(|(s, _)| s == id)
+                .map(|(s, b)| Statement {
+                    statement_id: *s,
+                    row_id: *rid,
+                    bytes: b.clone(),
+                })
+        }))
+    }
+
+    async fn has(&self, id: &StatementId) -> Result<bool, PortError> {
+        Ok(self.lock().stmt_row.contains_key(id))
+    }
+
+    async fn statements_of(&self, row: &RowId) -> Result<Vec<StatementId>, PortError> {
+        Ok(self
+            .lock()
+            .rows
+            .get(row)
+            .map(|r| r.statements.iter().map(|(s, _)| *s).collect())
+            .unwrap_or_default())
+    }
+
+    async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let g = self.lock();
+        let lower = cursor.map_or(Unbounded, Excluded);
+        let mut it = g.feed.range((lower, Unbounded)).map(|(_, v)| *v);
+        let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
+        let more = it.next().is_some();
+        Ok(Page { items, more })
+    }
+
+    async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError> {
+        Ok(self.lock().rows.get(row).and_then(|r| match &r.state {
+            State::Held(w) => Some(w.clone()),
+            State::Admitted => None,
+        }))
+    }
+
+    async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError> {
+        let g = self.lock();
+        let Some(row) = g.stmt_row.get(id).and_then(|r| g.rows.get(r)) else {
+            return Ok(MayReceive::No(RefusalName::new("not-held")));
+        };
+        Ok(match (&row.state, &row.audience) {
+            (State::Held(w), _) => MayReceive::Waiting(w.clone()),
+            (State::Admitted, Audience::Everyone) => MayReceive::Yes,
+            (State::Admitted, Audience::Keys(k)) if k.contains(peer) => MayReceive::Yes,
+            (State::Admitted, Audience::Keys(_)) => {
+                MayReceive::No(RefusalName::new("not-in-audience"))
+            }
+        })
+    }
+
+    async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError> {
+        let g = self.lock();
+        Ok(g.stmt_row
+            .get(id)
+            .and_then(|r| g.rows.get(r))
+            .map(|r| r.audience.clone()))
+    }
+
+    async fn id_of(&self, bytes: &[u8]) -> Result<Option<(StatementId, RowId)>, PortError> {
+        Ok(derive(self.rule, bytes))
+    }
+
+    async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
+        Ok(self.lock().routes.get(node).cloned())
+    }
+
+    async fn routes_changed_since(
+        &self,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<(Vec<PeerRef>, Option<Cursor>), PortError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let g = self.lock();
+        let lower = cursor.map_or(Unbounded, Excluded);
+        let mut peers: Vec<PeerRef> = Vec::new();
+        let mut last = cursor;
+        for (c, p) in g.route_feed.range((lower, Unbounded)).take(limit) {
+            if !peers.contains(p) {
+                peers.push(p.clone());
+            }
+            last = Some(*c);
+        }
+        Ok((peers, last))
+    }
+}
+
+#[cfg(test)]
+mod store_port_tests {
+    use std::collections::{BTreeSet, HashSet};
+
+    use super::*;
+
+    fn b(v: &[u8]) -> Arc<[u8]> {
+        Arc::from(v)
+    }
+
+    fn peer(s: &str) -> PeerRef {
+        PeerRef::new(s)
+    }
+
+    async fn all(s: &dyn StorePort, limit: usize) -> Vec<FeedItem> {
+        let mut out = Vec::new();
+        let mut cur = None;
+        loop {
+            let p = s.since(cur, limit).await.unwrap();
+            if let Some(last) = p.items.last() {
+                cur = Some(last.cursor);
+            }
+            out.extend(p.items);
+            if !p.more {
+                return out;
+            }
+        }
+    }
+
+    /// Rule 1. Breaks if the store copies, trims, pads or re-encodes bytes.
+    #[tokio::test]
+    async fn store_port_bytes_put_are_the_bytes_got() {
+        let s = MemStore::new(IdRule::Sha256);
+        for n in [1usize, 1024, 64 * 1024] {
+            let v: Vec<u8> = (0..n)
+                .map(|i| u8::try_from((i * 7 + 3) % 251).unwrap_or(0))
+                .collect();
+            let bytes: Arc<[u8]> = Arc::from(v);
+            assert_eq!(
+                s.put(bytes.clone(), None).await.unwrap(),
+                PutOutcome::Admitted
+            );
+            let (sid, rid) = s.id_of(&bytes).await.unwrap().unwrap();
+            let got = s.get(&sid).await.unwrap().unwrap();
+            assert_eq!((got.statement_id, got.row_id), (sid, rid));
+            assert_eq!(&*got.bytes, &*bytes);
+        }
+    }
+
+    /// Rule 4. Breaks if a repeat is admitted again or stored twice.
+    #[tokio::test]
+    async fn store_port_identical_bytes_put_twice_are_already_held_and_stored_once() {
+        let s = MemStore::new(IdRule::Sha256);
+        let x = b(b"row-one");
+        let (_, rid) = s.ids_for(&x).unwrap();
+        assert_eq!(s.put(x.clone(), None).await.unwrap(), PutOutcome::Admitted);
+        assert_eq!(
+            s.put(x.clone(), None).await.unwrap(),
+            PutOutcome::AlreadyHeld
+        );
+        assert_eq!(
+            s.apply(&peer("p"), x.clone(), rid).await.unwrap(),
+            PutOutcome::AlreadyHeld
+        );
+        assert_eq!(s.statements(&rid).len(), 1);
+        assert_eq!(all(&s, 10).await.len(), 1);
+        let c = s.counters();
+        assert_eq!((c.puts, c.applies, c.already_held), (2, 1, 2));
+    }
+
+    /// Rule 4. Breaks if a second, different statement of a known row is
+    /// dropped or merged, or does not get its own feed item.
+    #[tokio::test]
+    async fn store_port_a_second_statement_of_a_held_row_is_kept_and_both_are_served() {
+        let s = MemStore::new(IdRule::RowPrefix(4));
+        let first = b(b"ROW1-signer-a");
+        let second = b(b"ROW1-signer-b");
+        let (sid1, rid) = s.ids_for(&first).unwrap();
+        let (sid2, rid2) = s.ids_for(&second).unwrap();
+        assert_eq!(rid, rid2);
+        assert_ne!(sid1, sid2);
+        // Hold the row, so the second statement joins a HELD row.
+        s.hold_until(rid, RowId([9; 32]));
+        assert!(matches!(
+            s.put(first.clone(), None).await.unwrap(),
+            PutOutcome::Held { .. }
+        ));
+        assert!(matches!(
+            s.apply(&peer("p"), second.clone(), rid).await.unwrap(),
+            PutOutcome::Held { .. }
+        ));
+        assert_eq!(s.statements_of(&rid).await.unwrap(), vec![sid1, sid2]);
+        assert_eq!(&*s.get(&sid1).await.unwrap().unwrap().bytes, &*first);
+        assert_eq!(&*s.get(&sid2).await.unwrap().unwrap().bytes, &*second);
+        let feed = all(&s, 10).await;
+        assert_eq!(feed.len(), 2);
+        assert!(feed.iter().all(|i| i.row_id == rid));
+        assert_eq!(s.counters().extra_statements, 1);
+    }
+
+    /// Rule 2 of the port contract (the store computes its own row id). Breaks
+    /// if a wrong offered row id is admitted.
+    #[tokio::test]
+    async fn store_port_a_wrong_offered_row_id_is_refused_by_name() {
+        let s = MemStore::new(IdRule::Sha256);
+        let x = b(b"mismatch");
+        let want = PutOutcome::Refused {
+            name: RefusalName::new("row_id_mismatch"),
+            retryable: false,
+        };
+        assert_eq!(s.put(x.clone(), Some(RowId([1; 32]))).await.unwrap(), want);
+        assert_eq!(s.apply(&peer("p"), x, RowId([1; 32])).await.unwrap(), want);
+        assert!(all(&s, 10).await.is_empty());
+    }
+
+    /// Rule 3. Breaks if a held row is dropped, hidden from the feed, given
+    /// no reason, or not released when what it waits on arrives (either
+    /// arrival order).
+    #[tokio::test]
+    async fn store_port_a_held_row_is_kept_listed_explained_and_released() {
+        let s = MemStore::new(IdRule::Sha256);
+        let parent = b(b"parent");
+        let child = b(b"child");
+        let (_, parent_rid) = s.ids_for(&parent).unwrap();
+        let (c_stmt, c_row) = s.ids_for(&child).unwrap();
+        s.hold_until(c_row, parent_rid);
+
+        let out = s.apply(&peer("p"), child.clone(), c_row).await.unwrap();
+        assert_eq!(
+            out,
+            PutOutcome::Held {
+                waiting_on: WaitKind::MissingRow(parent_rid)
+            }
+        );
+        assert!(s.has(&c_stmt).await.unwrap());
+        let feed = all(&s, 10).await;
+        assert_eq!(
+            feed.iter().map(|i| i.statement_id).collect::<Vec<_>>(),
+            vec![c_stmt]
+        );
+        assert_eq!(
+            s.held_reason(&c_row).await.unwrap(),
+            Some(WaitKind::MissingRow(parent_rid))
+        );
+        assert_eq!(
+            s.may_receive(&peer("q"), &c_stmt).await.unwrap(),
+            MayReceive::Waiting(WaitKind::MissingRow(parent_rid))
+        );
+        assert_eq!(
+            s.put(parent.clone(), None).await.unwrap(),
+            PutOutcome::Admitted
+        );
+        assert_eq!(s.held_reason(&c_row).await.unwrap(), None);
+        assert_eq!(
+            s.may_receive(&peer("q"), &c_stmt).await.unwrap(),
+            MayReceive::Yes
+        );
+        assert_eq!(s.counters().released, 1);
+        assert_eq!(&*s.get(&c_stmt).await.unwrap().unwrap().bytes, &*child);
+        // Release does not move the feed item.
+        assert_eq!(all(&s, 10).await.len(), 2);
+
+        // Parent first: the child is admitted straight away.
+        let s2 = MemStore::new(IdRule::Sha256);
+        s2.hold_until(c_row, parent_rid);
+        assert_eq!(s2.put(parent, None).await.unwrap(), PutOutcome::Admitted);
+        assert_eq!(s2.put(child, None).await.unwrap(), PutOutcome::Admitted);
+        assert_eq!(s2.counters().held, 0);
+
+        // A key wait is released by the key.
+        let s3 = MemStore::new(IdRule::Sha256);
+        s3.hold_when(Arc::new(|bytes: &[u8]| {
+            (bytes == b"needs-key").then(|| WaitKind::MissingKey("k1".into()))
+        }));
+        let r = b(b"needs-key");
+        let (_, krid) = s3.ids_for(&r).unwrap();
+        assert!(matches!(
+            s3.put(r, None).await.unwrap(),
+            PutOutcome::Held { .. }
+        ));
+        s3.provide_key("k1");
+        assert_eq!(s3.held_reason(&krid).await.unwrap(), None);
+    }
+
+    /// Rule 3 (the other half). Breaks if a refused statement is kept or
+    /// listed.
+    #[tokio::test]
+    async fn store_port_a_refused_row_is_not_kept_and_not_in_the_feed() {
+        let s = MemStore::new(IdRule::Sha256);
+        s.refuse_when(Arc::new(|bytes: &[u8]| {
+            bytes
+                .starts_with(b"bad")
+                .then(|| (RefusalName::new("bad-row"), false))
+        }));
+        let bad = b(b"bad-row-bytes");
+        let (sid, _) = s.ids_for(&bad).unwrap();
+        assert_eq!(
+            s.put(bad, None).await.unwrap(),
+            PutOutcome::Refused {
+                name: RefusalName::new("bad-row"),
+                retryable: false
+            }
+        );
+        assert!(!s.has(&sid).await.unwrap());
+        assert!(s.get(&sid).await.unwrap().is_none());
+        assert!(all(&s, 10).await.is_empty());
+        assert_eq!(s.counters().refused, 1);
+        assert!(s.id_of(&[]).await.unwrap().is_none());
+        assert!(matches!(
+            s.put(b(b""), None).await.unwrap(),
+            PutOutcome::Refused { .. }
+        ));
+    }
+
+    /// Rule 2. Breaks if the answer ignores the audience or is cached past a
+    /// narrowing.
+    #[tokio::test]
+    async fn store_port_may_receive_follows_the_audience_and_a_narrowing_changes_it() {
+        let store = MemStore::new(IdRule::Sha256);
+        let row = b(b"audience-row");
+        let (sid, rid) = store.ids_for(&row).unwrap();
+        let (alice, carol) = (peer("a"), peer("c"));
+        store.set_audience(
+            rid,
+            Audience::Keys(BTreeSet::from([alice.clone(), carol.clone()])),
+        );
+        store.put(row, None).await.unwrap();
+        assert_eq!(
+            store.may_receive(&alice, &sid).await.unwrap(),
+            MayReceive::Yes
+        );
+        let no = MayReceive::No(RefusalName::new("not-in-audience"));
+        assert_eq!(store.may_receive(&peer("z"), &sid).await.unwrap(), no);
+        store.set_audience(rid, Audience::Keys(BTreeSet::from([alice.clone()])));
+        assert_eq!(store.may_receive(&carol, &sid).await.unwrap(), no);
+        assert_eq!(
+            store.may_receive(&alice, &sid).await.unwrap(),
+            MayReceive::Yes
+        );
+        assert_eq!(
+            store.audience(&sid).await.unwrap(),
+            Some(Audience::Keys(BTreeSet::from([alice])))
+        );
+        let dflt = b(b"default-row");
+        let (dsid, _) = store.ids_for(&dflt).unwrap();
+        store.put(dflt, None).await.unwrap();
+        assert_eq!(
+            store.audience(&dsid).await.unwrap(),
+            Some(Audience::Everyone)
+        );
+        let (unknown, _) = store.ids_for(b"nope").unwrap();
+        assert_eq!(store.audience(&unknown).await.unwrap(), None);
+        assert!(matches!(
+            store.may_receive(&carol, &unknown).await.unwrap(),
+            MayReceive::No(_)
+        ));
+    }
+
+    /// Feed order. Breaks if paging loses or repeats an item while rows
+    /// arrive from several tasks, or if the order is not by cursor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn store_port_since_pages_without_loss_or_repeat_across_concurrent_puts() {
+        let s = Arc::new(MemStore::new(IdRule::Sha256));
+        let mut writers = Vec::new();
+        for t in 0..6u8 {
+            let s = s.clone();
+            writers.push(tokio::spawn(async move {
+                for i in 0..40u8 {
+                    s.put(Arc::from(vec![t, i, 9]), None).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+        let reader = {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut cur = None;
+                for _ in 0..200 {
+                    let p = s.since(cur, 7).await.unwrap();
+                    if let Some(last) = p.items.last() {
+                        cur = Some(last.cursor);
+                    }
+                    seen.extend(p.items);
+                    tokio::task::yield_now().await;
+                }
+                (seen, cur)
+            })
+        };
+        for w in writers {
+            w.await.unwrap();
+        }
+        let (mut seen, mut cur) = reader.await.unwrap();
+        loop {
+            let p = s.since(cur, 7).await.unwrap();
+            if let Some(last) = p.items.last() {
+                cur = Some(last.cursor);
+            }
+            seen.extend(p.items);
+            if !p.more {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 240);
+        let unique: HashSet<_> = seen.iter().map(|i| i.statement_id).collect();
+        assert_eq!(unique.len(), 240);
+        assert!(seen.windows(2).all(|w| w[0].cursor < w[1].cursor));
+    }
+
+    /// The route read. Breaks if a set route is not served or does not bump
+    /// the change feed, or if the returned cursor loses its place.
+    #[tokio::test]
+    async fn store_port_a_node_route_is_served_and_its_change_is_fed() {
+        let s = MemStore::new(IdRule::Sha256);
+        let route = |n: u8| NodeRoute {
+            reticulum_x25519_pubkey: [n; 32],
+            reticulum_ed25519_pubkey: [n; 32],
+            destination_hash: [n; 16],
+            app_name: "ciris".into(),
+            aspects: vec!["edge".into()],
+            transit_xwing_pubkey: Box::new([n; 1216]),
+            row_id: RowId([n; 32]),
+            statements: Vec::new(),
+        };
+        let (n1, n2) = (peer("n1"), peer("n2"));
+        assert!(s.node_route(&n1).await.unwrap().is_none());
+        s.set_node_route(n1.clone(), route(1));
+        s.set_node_route(n2.clone(), route(2));
+        assert_eq!(s.node_route(&n1).await.unwrap(), Some(route(1)));
+        let (peers, cur) = s.routes_changed_since(None, 1).await.unwrap();
+        assert_eq!(peers, vec![n1.clone()]);
+        let (peers, cur) = s.routes_changed_since(cur, 10).await.unwrap();
+        assert_eq!(peers, vec![n2.clone()]);
+        let (peers, same) = s.routes_changed_since(cur, 10).await.unwrap();
+        assert!(peers.is_empty());
+        assert_eq!(same, cur);
+        s.set_node_route(n1.clone(), route(3));
+        let (peers, _) = s.routes_changed_since(cur, 10).await.unwrap();
+        assert_eq!(peers, vec![n1]);
+    }
+
+    /// Rule 5. Breaks if the trait stops being object-safe.
+    #[tokio::test]
+    async fn store_port_the_trait_is_object_safe() {
+        let s: Arc<dyn StorePort> = Arc::new(MemStore::new(IdRule::Sha256));
+        let bytes = b(b"through-the-object");
+        assert_eq!(
+            s.put(bytes.clone(), None).await.unwrap(),
+            PutOutcome::Admitted
+        );
+        let (sid, rid) = s.id_of(&bytes).await.unwrap().unwrap();
+        assert!(s.has(&sid).await.unwrap());
+        assert_eq!(s.statements_of(&rid).await.unwrap(), vec![sid]);
+        assert_eq!(&*s.get(&sid).await.unwrap().unwrap().bytes, &*bytes);
+        assert_eq!(s.since(None, 5).await.unwrap().items.len(), 1);
+        assert_eq!(
+            s.may_receive(&peer("p"), &sid).await.unwrap(),
+            MayReceive::Yes
+        );
+        assert_eq!(format!("{sid}").len(), 64);
+    }
+}

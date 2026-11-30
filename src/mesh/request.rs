@@ -1,0 +1,1020 @@
+//! The request door: the one opaque request a node may get from a stranger.
+//!
+//! A device that is not yet owned asks its owner's announced node to bind it.
+//! The request (`Frame::Request`) carries the sender's own key record and a
+//! proof signed by the sender's node key over `request_proof_preimage`. The
+//! host installs one handler. [`RequestDoor`] guards it on the receive side
+//! and [`PendingRequests`] keeps the asker's table on the send side.
+//!
+//! This is a pure core. It does no I/O, is not async, never reads a clock
+//! (time comes in as `now_ms`), and holds no signature code (a
+//! [`ProofVerifier`] is passed in).
+//!
+//! The order of checks on receipt is fixed, cheap ones first so a flood never
+//! reaches the expensive one: the per-sender-key rate, the per-link rate, the
+//! node-wide ceiling on pending requests, a repeated request id, and last the
+//! signature.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use super::frame::{request_proof_preimage, EncodeError, Frame, Status};
+
+/// Refusal token: the sender's key is over its rate budget.
+pub const TOKEN_RATE_KEY: &str = "mesh_request_rate_key";
+/// Refusal token: the link is over its rate budget.
+pub const TOKEN_RATE_LINK: &str = "mesh_request_rate_link";
+/// Refusal token: the node already holds the most pending requests it allows.
+pub const TOKEN_PENDING_FULL: &str = "mesh_request_pending_full";
+/// Refusal token: a request with this id is already pending. No response.
+pub const TOKEN_DUPLICATE_ID: &str = "mesh_request_duplicate_id";
+/// Refusal token: the proof did not verify. No response.
+pub const TOKEN_BAD_PROOF: &str = "mesh_request_bad_proof";
+/// Refusal token: the frame was not a `Request`. No response.
+pub const TOKEN_NOT_A_REQUEST: &str = "mesh_request_not_a_request";
+
+/// Default requests per sender key per window.
+pub const DEFAULT_PER_KEY_PER_WINDOW: u32 = 3;
+/// Default requests per link per window.
+pub const DEFAULT_PER_LINK_PER_WINDOW: u32 = 6;
+/// Default rate window, in milliseconds.
+pub const DEFAULT_WINDOW_MS: u64 = 60_000;
+/// Default node-wide ceiling on pending requests.
+pub const DEFAULT_MAX_PENDING: usize = 32;
+/// Default time a pending request waits for the host, in milliseconds.
+pub const DEFAULT_PENDING_TTL_MS: u64 = 30_000;
+/// Default bound on tracked sender keys.
+pub const DEFAULT_MAX_TRACKED_KEYS: usize = 4_096;
+/// Default bound on tracked links.
+pub const DEFAULT_MAX_TRACKED_LINKS: usize = 4_096;
+/// Default time the asker waits for a response, in milliseconds.
+pub const DEFAULT_ASK_TIMEOUT_MS: u64 = 30_000;
+/// Default number of requests the asker may have outstanding.
+pub const DEFAULT_ASK_MAX: usize = 16;
+
+/// Limits for a [`RequestDoor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestDoorConfig {
+    /// Requests one sender key may make per window.
+    pub per_key_per_window: u32,
+    /// Requests one link may carry per window.
+    pub per_link_per_window: u32,
+    /// Length of a rate window, in milliseconds. A zero is treated as one.
+    pub window_ms: u64,
+    /// Most requests pending at once, node-wide.
+    pub max_pending: usize,
+    /// How long a pending request waits for the host, in milliseconds.
+    pub pending_ttl_ms: u64,
+    /// Most sender keys tracked at once.
+    pub max_tracked_keys: usize,
+    /// Most links tracked at once.
+    pub max_tracked_links: usize,
+}
+
+impl Default for RequestDoorConfig {
+    fn default() -> Self {
+        Self {
+            per_key_per_window: DEFAULT_PER_KEY_PER_WINDOW,
+            per_link_per_window: DEFAULT_PER_LINK_PER_WINDOW,
+            window_ms: DEFAULT_WINDOW_MS,
+            max_pending: DEFAULT_MAX_PENDING,
+            pending_ttl_ms: DEFAULT_PENDING_TTL_MS,
+            max_tracked_keys: DEFAULT_MAX_TRACKED_KEYS,
+            max_tracked_links: DEFAULT_MAX_TRACKED_LINKS,
+        }
+    }
+}
+
+/// A link, as the transport names it. Opaque to this module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LinkHandle(pub u64);
+
+/// Checks a request's proof. The door holds no signature code.
+pub trait ProofVerifier {
+    /// Checks that the key record is self-consistent and that `proof` is its
+    /// key's signature over `preimage`. Returns the sender's key id on
+    /// success.
+    fn verify(
+        &self,
+        key_record: &[u8],
+        preimage: &[u8],
+        proof: &[u8],
+    ) -> Result<String, &'static str>;
+}
+
+/// What the door decided about one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestDecision {
+    /// Hand to the host handler. The request is now pending until the host
+    /// calls [`RequestDoor::answer`].
+    Deliver {
+        /// The request id, to pass back to `answer`.
+        request_id: [u8; 16],
+        /// The kind of request.
+        kind: u32,
+        /// The key id the verifier returned for the sender.
+        sender_key_id: String,
+        /// The sender's key record statement.
+        key_record: Arc<[u8]>,
+        /// The opaque payload.
+        payload: Vec<u8>,
+    },
+    /// Refused here.
+    Refused {
+        /// One of the `TOKEN_*` constants.
+        token: &'static str,
+        /// The frame to send back, if any. A stranger learns nothing from a
+        /// forged or malformed request, so those get none.
+        respond: Option<Frame>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingEntry {
+    link: LinkHandle,
+    at_ms: u64,
+}
+
+/// The receive side of the request door.
+#[derive(Debug)]
+pub struct RequestDoor {
+    cfg: RequestDoorConfig,
+    own_key_id: String,
+    keys: HashMap<[u8; 32], (u64, u32)>,
+    links: HashMap<LinkHandle, (u64, u32)>,
+    pending: HashMap<[u8; 16], PendingEntry>,
+}
+
+/// Charge one request to `key` in `window`. Returns false when the key is
+/// over `limit`, or when the map is full of other keys of this window.
+fn charge<K: Hash + Eq + Copy>(
+    map: &mut HashMap<K, (u64, u32)>,
+    key: K,
+    window: u64,
+    limit: u32,
+    cap: usize,
+) -> bool {
+    if !map.contains_key(&key) && map.len() >= cap {
+        map.retain(|_, v| v.0 == window);
+        if map.len() >= cap {
+            return false;
+        }
+    }
+    let entry = map.entry(key).or_insert((window, 0));
+    if entry.0 != window {
+        *entry = (window, 0);
+    }
+    entry.1 = entry.1.saturating_add(1);
+    entry.1 <= limit
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn busy(request_id: [u8; 16]) -> Option<Frame> {
+    Some(Frame::Response {
+        request_id,
+        status: Status::Busy,
+        payload: Vec::new(),
+    })
+}
+
+fn silent(token: &'static str) -> RequestDecision {
+    RequestDecision::Refused {
+        token,
+        respond: None,
+    }
+}
+
+impl RequestDoor {
+    /// A door for the node whose own key id is `own_key_id`. A proof must
+    /// have been made for that recipient.
+    pub fn new(cfg: RequestDoorConfig, own_key_id: String) -> Self {
+        Self {
+            cfg,
+            own_key_id,
+            keys: HashMap::new(),
+            links: HashMap::new(),
+            pending: HashMap::new(),
+        }
+    }
+
+    /// A request arrived on `link`. `frame` must be a `Request`.
+    ///
+    /// The rate key before any signature is checked is the SHA-256 of the key
+    /// record bytes. An attacker can vary it, which is why the per-link and
+    /// node-wide limits come next. A request refused by rate still costs its
+    /// sender its budget.
+    pub fn on_request(
+        &mut self,
+        link: LinkHandle,
+        frame: &Frame,
+        now_ms: u64,
+        verifier: &dyn ProofVerifier,
+    ) -> RequestDecision {
+        let Frame::Request {
+            request_id,
+            kind,
+            key_record,
+            payload,
+            proof,
+        } = frame
+        else {
+            return silent(TOKEN_NOT_A_REQUEST);
+        };
+        let window = now_ms / self.cfg.window_ms.max(1);
+        let hint: [u8; 32] = Sha256::digest(key_record).into();
+        if !charge(
+            &mut self.keys,
+            hint,
+            window,
+            self.cfg.per_key_per_window,
+            self.cfg.max_tracked_keys,
+        ) {
+            return RequestDecision::Refused {
+                token: TOKEN_RATE_KEY,
+                respond: busy(*request_id),
+            };
+        }
+        if !charge(
+            &mut self.links,
+            link,
+            window,
+            self.cfg.per_link_per_window,
+            self.cfg.max_tracked_links,
+        ) {
+            return RequestDecision::Refused {
+                token: TOKEN_RATE_LINK,
+                respond: busy(*request_id),
+            };
+        }
+        self.expire(now_ms);
+        if self.pending.len() >= self.cfg.max_pending {
+            return RequestDecision::Refused {
+                token: TOKEN_PENDING_FULL,
+                respond: busy(*request_id),
+            };
+        }
+        if self.pending.contains_key(request_id) {
+            return silent(TOKEN_DUPLICATE_ID);
+        }
+        let Ok(preimage) = request_proof_preimage(request_id, *kind, &self.own_key_id, payload)
+        else {
+            return silent(TOKEN_BAD_PROOF);
+        };
+        let Ok(sender_key_id) = verifier.verify(key_record, &preimage, proof) else {
+            return silent(TOKEN_BAD_PROOF);
+        };
+        self.pending.insert(
+            *request_id,
+            PendingEntry {
+                link,
+                at_ms: now_ms,
+            },
+        );
+        RequestDecision::Deliver {
+            request_id: *request_id,
+            kind: *kind,
+            sender_key_id,
+            key_record: Arc::clone(key_record),
+            payload: payload.clone(),
+        }
+    }
+
+    /// The host's answer for a pending request. Returns the `Response` to
+    /// send on the returned link, or `None` when the request expired or is
+    /// unknown.
+    ///
+    /// An answer that breaks a frame limit is an error and the request stays
+    /// pending, so the host can answer again with something shorter.
+    pub fn answer(
+        &mut self,
+        request_id: &[u8; 16],
+        status: Status,
+        payload: Vec<u8>,
+        now_ms: u64,
+    ) -> Result<Option<(LinkHandle, Frame)>, EncodeError> {
+        let Some(entry) = self.pending.get(request_id).copied() else {
+            return Ok(None);
+        };
+        if self.is_expired(entry, now_ms) {
+            self.pending.remove(request_id);
+            return Ok(None);
+        }
+        let frame = Frame::Response {
+            request_id: *request_id,
+            status,
+            payload,
+        };
+        frame.encode()?;
+        self.pending.remove(request_id);
+        Ok(Some((entry.link, frame)))
+    }
+
+    /// A link closed: drop its pending requests and its rate entry.
+    pub fn on_link_closed(&mut self, link: LinkHandle) {
+        self.pending.retain(|_, e| e.link != link);
+        self.links.remove(&link);
+    }
+
+    /// Drop pending requests older than `pending_ttl_ms`. Returns how many
+    /// were dropped. Nothing is sent: the sender has its own timeout.
+    pub fn expire(&mut self, now_ms: u64) -> usize {
+        let before = self.pending.len();
+        let ttl = self.cfg.pending_ttl_ms;
+        self.pending
+            .retain(|_, e| now_ms.saturating_sub(e.at_ms) <= ttl);
+        before.saturating_sub(self.pending.len())
+    }
+
+    /// How many requests are pending.
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn is_expired(&self, entry: PendingEntry, now_ms: u64) -> bool {
+        now_ms.saturating_sub(entry.at_ms) > self.cfg.pending_ttl_ms
+    }
+}
+
+// ------------------------------------------------------------- send side
+
+/// Why `PendingRequests::start` refused.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum StartError {
+    /// A request with this id is already outstanding.
+    #[error("a request with this id is already outstanding")]
+    DuplicateId,
+    /// The table is full.
+    #[error("too many requests are outstanding")]
+    Full,
+    /// The signer refused.
+    #[error("the signer refused: {0}")]
+    Sign(&'static str),
+    /// The request would break a frame limit.
+    #[error("the request breaks a frame limit: {0}")]
+    Encode(#[from] EncodeError),
+}
+
+/// The answer to a request the asker sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// The id of the request this answers.
+    pub request_id: [u8; 16],
+    /// How the request ended.
+    pub status: Status,
+    /// The opaque payload.
+    pub payload: Vec<u8>,
+}
+
+/// The asker's table of requests awaiting a response.
+#[derive(Debug)]
+pub struct PendingRequests {
+    timeout_ms: u64,
+    max: usize,
+    table: HashMap<[u8; 16], u64>,
+}
+
+impl PendingRequests {
+    /// A table whose entries time out after `timeout_ms` and which holds at
+    /// most `max` entries.
+    pub fn new(timeout_ms: u64, max: usize) -> Self {
+        Self {
+            timeout_ms,
+            max,
+            table: HashMap::new(),
+        }
+    }
+
+    /// Build a `Request` frame and remember it. `sign` signs the preimage
+    /// (see `request_proof_preimage`) with the node key. Nothing is
+    /// remembered when this returns an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        &mut self,
+        request_id: [u8; 16],
+        kind: u32,
+        recipient_key_id: &str,
+        key_record: Arc<[u8]>,
+        payload: Vec<u8>,
+        now_ms: u64,
+        sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, &'static str>,
+    ) -> Result<Frame, StartError> {
+        self.expire(now_ms);
+        if self.table.contains_key(&request_id) {
+            return Err(StartError::DuplicateId);
+        }
+        if self.table.len() >= self.max {
+            return Err(StartError::Full);
+        }
+        let preimage = request_proof_preimage(&request_id, kind, recipient_key_id, &payload)?;
+        let proof = sign(&preimage).map_err(StartError::Sign)?;
+        let frame = Frame::Request {
+            request_id,
+            kind,
+            key_record,
+            payload,
+            proof,
+        };
+        frame.encode()?;
+        self.table.insert(request_id, now_ms);
+        Ok(frame)
+    }
+
+    /// A frame arrived. Returns the outcome when it answers an outstanding
+    /// request. A response for an unknown or expired id, a repeat response,
+    /// and any frame that is not a `Response` are ignored.
+    pub fn on_response(&mut self, frame: &Frame, now_ms: u64) -> Option<Outcome> {
+        let Frame::Response {
+            request_id,
+            status,
+            payload,
+        } = frame
+        else {
+            return None;
+        };
+        let started = self.table.remove(request_id)?;
+        if now_ms.saturating_sub(started) > self.timeout_ms {
+            return None;
+        }
+        Some(Outcome {
+            request_id: *request_id,
+            status: status.clone(),
+            payload: payload.clone(),
+        })
+    }
+
+    /// Drop and return the ids that timed out, in id order.
+    pub fn expire(&mut self, now_ms: u64) -> Vec<[u8; 16]> {
+        let timeout = self.timeout_ms;
+        let mut gone: Vec<[u8; 16]> = self
+            .table
+            .iter()
+            .filter(|(_, &at)| now_ms.saturating_sub(at) > timeout)
+            .map(|(id, _)| *id)
+            .collect();
+        gone.sort_unstable();
+        for id in &gone {
+            self.table.remove(id);
+        }
+        gone
+    }
+
+    /// How many requests are outstanding.
+    pub fn outstanding(&self) -> usize {
+        self.table.len()
+    }
+}
+
+impl Default for PendingRequests {
+    fn default() -> Self {
+        Self::new(DEFAULT_ASK_TIMEOUT_MS, DEFAULT_ASK_MAX)
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::mesh::frame::MAX_OPAQUE_PAYLOAD;
+    use std::cell::{Cell, RefCell};
+
+    /// A verifier that counts calls, records preimages, and accepts only the
+    /// proof `good` made over `expected` (when set).
+    struct Fake {
+        calls: Cell<u32>,
+        expected: RefCell<Option<Vec<u8>>>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Self {
+                calls: Cell::new(0),
+                expected: RefCell::new(None),
+            }
+        }
+    }
+
+    impl ProofVerifier for Fake {
+        fn verify(
+            &self,
+            _kr: &[u8],
+            preimage: &[u8],
+            proof: &[u8],
+        ) -> Result<String, &'static str> {
+            self.calls.set(self.calls.get() + 1);
+            if proof != b"good" {
+                return Err("bad");
+            }
+            if let Some(want) = self.expected.borrow().as_ref() {
+                if want != preimage {
+                    return Err("wrong preimage");
+                }
+            }
+            Ok("sender".to_owned())
+        }
+    }
+
+    fn req(id: u8, key: u8, proof: &[u8]) -> Frame {
+        Frame::Request {
+            request_id: [id; 16],
+            kind: 7,
+            key_record: Arc::from(&[key][..]),
+            payload: vec![1, 2, 3],
+            proof: proof.to_vec(),
+        }
+    }
+
+    fn door(cfg: RequestDoorConfig) -> RequestDoor {
+        RequestDoor::new(cfg, "me".to_owned())
+    }
+
+    fn big() -> RequestDoorConfig {
+        RequestDoorConfig {
+            per_key_per_window: 1000,
+            per_link_per_window: 1000,
+            max_pending: 1000,
+            ..RequestDoorConfig::default()
+        }
+    }
+
+    fn token(d: &RequestDecision) -> &'static str {
+        match d {
+            RequestDecision::Refused { token, .. } => token,
+            RequestDecision::Deliver { .. } => "delivered",
+        }
+    }
+
+    const L1: LinkHandle = LinkHandle(1);
+    const L2: LinkHandle = LinkHandle(2);
+
+    /// Catches a door that runs the verifier before a cheap check, or runs the
+    /// cheap checks in the wrong order.
+    #[test]
+    fn the_checks_run_key_then_link_then_ceiling_then_signature() {
+        let v = Fake::new();
+        // Key rate.
+        let mut d = door(RequestDoorConfig {
+            per_key_per_window: 1,
+            ..big()
+        });
+        assert_eq!(
+            token(&d.on_request(L1, &req(1, 9, b"good"), 0, &v)),
+            "delivered"
+        );
+        assert_eq!(
+            token(&d.on_request(L1, &req(2, 9, b"good"), 0, &v)),
+            TOKEN_RATE_KEY
+        );
+        assert_eq!(v.calls.get(), 1);
+        // Link rate.
+        let mut d = door(RequestDoorConfig {
+            per_link_per_window: 1,
+            ..big()
+        });
+        v.calls.set(0);
+        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        assert_eq!(
+            token(&d.on_request(L1, &req(2, 2, b"good"), 0, &v)),
+            TOKEN_RATE_LINK
+        );
+        assert_eq!(v.calls.get(), 1);
+        // Pending ceiling.
+        let mut d = door(RequestDoorConfig {
+            max_pending: 1,
+            ..big()
+        });
+        v.calls.set(0);
+        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        assert_eq!(
+            token(&d.on_request(L1, &req(2, 2, b"good"), 0, &v)),
+            TOKEN_PENDING_FULL
+        );
+        assert_eq!(v.calls.get(), 1);
+        // Everything exceeded at once: the key wins. Key fine, link and
+        // ceiling exceeded: the link wins.
+        let mut d = door(RequestDoorConfig {
+            per_key_per_window: 1,
+            per_link_per_window: 1,
+            max_pending: 1,
+            ..big()
+        });
+        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        assert_eq!(
+            token(&d.on_request(L1, &req(2, 1, b"good"), 0, &v)),
+            TOKEN_RATE_KEY
+        );
+        assert_eq!(
+            token(&d.on_request(L1, &req(3, 2, b"good"), 0, &v)),
+            TOKEN_RATE_LINK
+        );
+        assert_eq!(
+            token(&d.on_request(L2, &req(4, 3, b"good"), 0, &v)),
+            TOKEN_PENDING_FULL
+        );
+    }
+
+    /// Catches a rate or ceiling refusal that says nothing, or one that leaks
+    /// a reason, and a forged request that gets any answer at all.
+    #[test]
+    fn a_rate_refusal_answers_busy_and_a_forged_or_malformed_request_answers_nothing() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            per_key_per_window: 1,
+            ..big()
+        });
+        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        let r = d.on_request(L1, &req(2, 1, b"good"), 0, &v);
+        assert_eq!(
+            r,
+            RequestDecision::Refused {
+                token: TOKEN_RATE_KEY,
+                respond: Some(Frame::Response {
+                    request_id: [2; 16],
+                    status: Status::Busy,
+                    payload: vec![]
+                })
+            }
+        );
+        let r = d.on_request(L1, &req(3, 2, b"forged"), 0, &v);
+        assert_eq!(
+            r,
+            RequestDecision::Refused {
+                token: TOKEN_BAD_PROOF,
+                respond: None
+            }
+        );
+        let not_req = Frame::Want { ids: vec![] };
+        assert_eq!(
+            d.on_request(L1, &not_req, 0, &v),
+            RequestDecision::Refused {
+                token: TOKEN_NOT_A_REQUEST,
+                respond: None
+            }
+        );
+    }
+
+    /// Catches a duplicate id that replaces the first pending request or that
+    /// gets an answer.
+    #[test]
+    fn a_second_request_with_a_pending_id_is_refused_and_does_not_replace_the_first() {
+        let v = Fake::new();
+        let mut d = door(big());
+        d.on_request(L1, &req(5, 1, b"good"), 0, &v);
+        let r = d.on_request(L2, &req(5, 2, b"good"), 1, &v);
+        assert_eq!(
+            r,
+            RequestDecision::Refused {
+                token: TOKEN_DUPLICATE_ID,
+                respond: None
+            }
+        );
+        assert_eq!(d.pending(), 1);
+        let (link, _) = d.answer(&[5; 16], Status::Ok, vec![], 2).unwrap().unwrap();
+        assert_eq!(link, L1);
+    }
+
+    /// Catches a refused request that does not cost its sender budget, and a
+    /// window that never rolls over.
+    #[test]
+    fn a_refused_request_still_costs_budget_and_a_new_window_resets_it() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            per_key_per_window: 2,
+            per_link_per_window: 1,
+            window_ms: 100,
+            ..big()
+        });
+        assert_eq!(
+            token(&d.on_request(L1, &req(1, 1, b"good"), 0, &v)),
+            "delivered"
+        );
+        // Refused by link, but the key was already charged (count 2).
+        assert_eq!(
+            token(&d.on_request(L1, &req(2, 1, b"good"), 1, &v)),
+            TOKEN_RATE_LINK
+        );
+        // The key is now at 3 on another link.
+        assert_eq!(
+            token(&d.on_request(L2, &req(3, 1, b"good"), 2, &v)),
+            TOKEN_RATE_KEY
+        );
+        // Fixed windows: 99 is still window 0, 100 is window 1.
+        assert_eq!(
+            token(&d.on_request(L2, &req(4, 1, b"good"), 99, &v)),
+            TOKEN_RATE_KEY
+        );
+        assert_eq!(
+            token(&d.on_request(L1, &req(5, 1, b"good"), 100, &v)),
+            "delivered"
+        );
+    }
+
+    /// Catches a tracking map that grows without bound, or one that refuses a
+    /// new key forever once it has filled.
+    #[test]
+    fn the_tracking_maps_are_bounded_and_drop_past_windows_first() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            max_tracked_keys: 2,
+            window_ms: 100,
+            ..big()
+        });
+        assert_eq!(
+            token(&d.on_request(L1, &req(1, 1, b"good"), 0, &v)),
+            "delivered"
+        );
+        assert_eq!(
+            token(&d.on_request(L1, &req(2, 2, b"good"), 0, &v)),
+            "delivered"
+        );
+        assert_eq!(
+            token(&d.on_request(L1, &req(3, 3, b"good"), 0, &v)),
+            TOKEN_RATE_KEY
+        );
+        assert_eq!(d.keys.len(), 2);
+        // A later window drops the old entries, so a new key fits.
+        assert_eq!(
+            token(&d.on_request(L1, &req(4, 3, b"good"), 100, &v)),
+            "delivered"
+        );
+        assert!(d.keys.len() <= 2);
+
+        let mut d = door(RequestDoorConfig {
+            max_tracked_links: 1,
+            window_ms: 100,
+            ..big()
+        });
+        assert_eq!(
+            token(&d.on_request(L1, &req(1, 1, b"good"), 0, &v)),
+            "delivered"
+        );
+        assert_eq!(
+            token(&d.on_request(L2, &req(2, 2, b"good"), 0, &v)),
+            TOKEN_RATE_LINK
+        );
+        assert_eq!(
+            token(&d.on_request(L2, &req(3, 3, b"good"), 100, &v)),
+            "delivered"
+        );
+        assert!(d.links.len() <= 1);
+    }
+
+    /// Catches an expiry that fires early or never, an answer to an expired
+    /// request, and a closed link that leaves pendings behind.
+    #[test]
+    fn pending_requests_expire_after_the_ttl_and_a_closed_link_drops_its_own() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            pending_ttl_ms: 1000,
+            ..big()
+        });
+        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        assert_eq!(d.expire(1000), 0);
+        assert_eq!(d.pending(), 1);
+        assert_eq!(d.expire(1001), 1);
+        assert_eq!(d.pending(), 0);
+        assert_eq!(d.answer(&[1; 16], Status::Ok, vec![], 1001), Ok(None));
+
+        // An answer after the ttl is None even if expire never ran.
+        d.on_request(L1, &req(2, 2, b"good"), 5000, &v);
+        assert_eq!(d.answer(&[2; 16], Status::Ok, vec![], 6001), Ok(None));
+        assert_eq!(d.pending(), 0);
+        assert_eq!(d.answer(&[9; 16], Status::Ok, vec![], 0), Ok(None));
+
+        d.on_request(L1, &req(3, 3, b"good"), 7000, &v);
+        d.on_request(L2, &req(4, 4, b"good"), 7000, &v);
+        d.on_link_closed(L1);
+        assert_eq!(d.pending(), 1);
+        assert!(d
+            .answer(&[3; 16], Status::Ok, vec![], 7001)
+            .unwrap()
+            .is_none());
+        assert!(d
+            .answer(&[4; 16], Status::Ok, vec![], 7001)
+            .unwrap()
+            .is_some());
+    }
+
+    /// Catches a pending ceiling that stays full after its entries expired.
+    #[test]
+    fn expired_pendings_free_the_ceiling_without_an_explicit_expire() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            max_pending: 1,
+            pending_ttl_ms: 10,
+            ..big()
+        });
+        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        assert_eq!(
+            token(&d.on_request(L1, &req(2, 2, b"good"), 5, &v)),
+            TOKEN_PENDING_FULL
+        );
+        assert_eq!(
+            token(&d.on_request(L1, &req(3, 3, b"good"), 11, &v)),
+            "delivered"
+        );
+    }
+
+    /// Catches a door that builds the preimage for the wrong recipient, or
+    /// from the wrong frame fields.
+    #[test]
+    fn the_door_builds_the_preimage_for_its_own_key_id_from_the_frame() {
+        let v = Fake::new();
+        let want = request_proof_preimage(&[1; 16], 7, "me", &[1, 2, 3]).unwrap();
+        *v.expected.borrow_mut() = Some(want);
+        let mut d = door(big());
+        assert_eq!(
+            token(&d.on_request(L1, &req(1, 1, b"good"), 0, &v)),
+            "delivered"
+        );
+        let mut other = RequestDoor::new(big(), "someone-else".to_owned());
+        assert_eq!(
+            token(&other.on_request(L1, &req(1, 1, b"good"), 0, &v)),
+            TOKEN_BAD_PROOF
+        );
+        // A different kind in the frame is a different preimage.
+        let mut f = req(1, 1, b"good");
+        if let Frame::Request { kind, .. } = &mut f {
+            *kind = 8;
+        }
+        let mut d = door(big());
+        assert_eq!(token(&d.on_request(L1, &f, 0, &v)), TOKEN_BAD_PROOF);
+    }
+
+    /// Catches an answer that silently drops an over-long payload, or one that
+    /// loses the pending request when the payload is refused.
+    #[test]
+    fn an_over_long_answer_is_an_error_and_the_request_stays_pending() {
+        let v = Fake::new();
+        let mut d = door(big());
+        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        let r = d.answer(&[1; 16], Status::Ok, vec![0; MAX_OPAQUE_PAYLOAD + 1], 1);
+        assert!(matches!(r, Err(EncodeError::OverLimit { .. })));
+        assert_eq!(d.pending(), 1);
+        let r = d.answer(&[1; 16], Status::Refused("Bad Name".into()), vec![], 1);
+        assert_eq!(r, Err(EncodeError::BadName));
+        let (link, frame) = d.answer(&[1; 16], Status::Ok, vec![4], 1).unwrap().unwrap();
+        assert_eq!(link, L1);
+        assert_eq!(
+            frame,
+            Frame::Response {
+                request_id: [1; 16],
+                status: Status::Ok,
+                payload: vec![4]
+            }
+        );
+        assert_eq!(d.pending(), 0);
+    }
+
+    /// Catches a door that panics or divides by zero on a zero window.
+    #[test]
+    fn a_zero_window_does_not_panic() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            window_ms: 0,
+            ..big()
+        });
+        d.on_request(L1, &req(1, 1, b"good"), u64::MAX, &v);
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn sign_ok(_: &[u8]) -> Result<Vec<u8>, &'static str> {
+        Ok(vec![0xAB])
+    }
+
+    fn start(p: &mut PendingRequests, id: u8, now: u64) -> Result<Frame, StartError> {
+        p.start(
+            [id; 16],
+            7,
+            "owner",
+            Arc::from(&[1u8][..]),
+            vec![2],
+            now,
+            sign_ok,
+        )
+    }
+
+    /// Catches a sender that signs anything but the shared preimage.
+    #[test]
+    fn start_signs_the_shared_preimage_and_builds_the_request() {
+        let mut p = PendingRequests::default();
+        let want = request_proof_preimage(&[3; 16], 7, "owner", &[2]).unwrap();
+        let f = p
+            .start(
+                [3; 16],
+                7,
+                "owner",
+                Arc::from(&[1u8][..]),
+                vec![2],
+                0,
+                |pre| {
+                    assert_eq!(pre, &want[..]);
+                    Ok(vec![0xCD])
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            f,
+            Frame::Request {
+                request_id: [3; 16],
+                kind: 7,
+                key_record: Arc::from(&[1u8][..]),
+                payload: vec![2],
+                proof: vec![0xCD]
+            }
+        );
+        assert_eq!(p.outstanding(), 1);
+    }
+
+    /// Catches a table that accepts a duplicate id or grows past its bound,
+    /// or remembers a request that failed to build.
+    #[test]
+    fn start_refuses_a_duplicate_a_full_table_a_bad_signer_and_an_over_long_payload() {
+        let mut p = PendingRequests::new(1000, 2);
+        start(&mut p, 1, 0).unwrap();
+        assert_eq!(start(&mut p, 1, 0), Err(StartError::DuplicateId));
+        start(&mut p, 2, 0).unwrap();
+        assert_eq!(start(&mut p, 3, 0), Err(StartError::Full));
+        let mut q = PendingRequests::new(1000, 4);
+        let r = q.start([1; 16], 0, "o", Arc::from(&[1u8][..]), vec![], 0, |_| {
+            Err("no key")
+        });
+        assert_eq!(r, Err(StartError::Sign("no key")));
+        let r = q.start([1; 16], 0, "o", Arc::from(&[1u8][..]), vec![], 0, |_| {
+            Ok(vec![])
+        });
+        assert!(matches!(
+            r,
+            Err(StartError::Encode(EncodeError::EmptyField { .. }))
+        ));
+        let r = q.start(
+            [1; 16],
+            0,
+            "o",
+            Arc::from(&[1u8][..]),
+            vec![0; MAX_OPAQUE_PAYLOAD + 1],
+            0,
+            sign_ok,
+        );
+        assert!(matches!(
+            r,
+            Err(StartError::Encode(EncodeError::OverLimit { .. }))
+        ));
+        let r = q.start([1; 16], 0, "", Arc::from(&[1u8][..]), vec![], 0, sign_ok);
+        assert!(matches!(
+            r,
+            Err(StartError::Encode(EncodeError::EmptyField { .. }))
+        ));
+        assert_eq!(q.outstanding(), 0);
+    }
+
+    fn resp(id: u8, status: Status, payload: Vec<u8>) -> Frame {
+        Frame::Response {
+            request_id: [id; 16],
+            status,
+            payload,
+        }
+    }
+
+    /// Catches a table that answers twice, answers a stranger's id, answers
+    /// after the timeout, or answers a frame that is not a response.
+    #[test]
+    fn a_response_is_taken_once_and_only_for_a_live_id() {
+        let mut p = PendingRequests::new(1000, 4);
+        start(&mut p, 1, 0).unwrap();
+        start(&mut p, 2, 0).unwrap();
+        assert_eq!(p.on_response(&resp(9, Status::Ok, vec![]), 1), None);
+        assert_eq!(p.on_response(&Frame::Want { ids: vec![] }, 1), None);
+        let out = p.on_response(&resp(1, Status::Busy, vec![5]), 10).unwrap();
+        assert_eq!(
+            out,
+            Outcome {
+                request_id: [1; 16],
+                status: Status::Busy,
+                payload: vec![5]
+            }
+        );
+        assert_eq!(p.on_response(&resp(1, Status::Ok, vec![]), 11), None);
+        assert_eq!(p.on_response(&resp(2, Status::Ok, vec![]), 1001), None);
+        assert_eq!(p.outstanding(), 0);
+    }
+
+    /// Catches an expiry that fires early, never fires, or returns ids out of
+    /// order.
+    #[test]
+    fn expire_returns_the_timed_out_ids_in_order_and_keeps_the_rest() {
+        let mut p = PendingRequests::new(100, 8);
+        start(&mut p, 3, 0).unwrap();
+        start(&mut p, 1, 0).unwrap();
+        start(&mut p, 2, 50).unwrap();
+        assert!(p.expire(100).is_empty());
+        assert_eq!(p.expire(101), vec![[1; 16], [3; 16]]);
+        assert_eq!(p.outstanding(), 1);
+        assert_eq!(p.expire(151), vec![[2; 16]]);
+    }
+}
