@@ -353,6 +353,14 @@ async fn node_three_nodes_rows_audiences_and_held_rows_converge_without_refusals
     }
 }
 
+fn dials(m: &MeshHandle) -> (u64, u64) {
+    let t = m.metrics_totals();
+    (
+        t.get("mesh_node_dial_started").copied().unwrap_or(0),
+        t.get("mesh_dial_duplicate_link").copied().unwrap_or(0),
+    )
+}
+
 /// Put six rows at A, drop the A-B link after the third, and wait until C
 /// holds all six, polling every 50 ms up to `polls` times.
 async fn drop_and_converge(t: ThreeNodes, polls: u32) {
@@ -394,6 +402,12 @@ async fn drop_and_converge(t: ThreeNodes, polls: u32) {
             t.mc.peers()
         );
     }
+    eprintln!(
+        "DIALS A {:?} B {:?} C {:?}",
+        dials(&t.ma),
+        dials(&t.mb),
+        dials(&t.mc)
+    );
     assert_eq!(refusals(&t.mc), 0);
     for m in [t.ma, t.mb, t.mc] {
         m.shutdown(Duration::from_secs(2)).await;

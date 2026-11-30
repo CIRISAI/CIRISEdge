@@ -89,6 +89,8 @@ pub const TOKEN_LINK_DROPPED: &str = "mesh_node_link_dropped";
 pub const TOKEN_RESPONSE_DROPPED: &str = "mesh_node_response_dropped";
 /// Count: a handler's answer broke a frame limit and was replaced.
 pub const TOKEN_ANSWER_TOO_LARGE: &str = "mesh_node_answer_too_large";
+/// Count: the dial policy started a dial.
+pub const TOKEN_DIAL_STARTED: &str = "mesh_node_dial_started";
 /// Count: a dial failed.
 pub const TOKEN_DIAL_FAILED: &str = "mesh_node_dial_failed";
 /// The name a request is refused with when no handler holds its kind.
@@ -670,6 +672,7 @@ async fn dial_loop(
         for a in actions {
             match a {
                 DialAction::Dial { destination } => {
+                    sh.rec.count(TOKEN_DIAL_STARTED, Scope::Node);
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move {
                         let ok = sh2
