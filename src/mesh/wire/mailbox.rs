@@ -52,15 +52,17 @@
 //!    runtime owner resolves it) and sends `MailInput::Membership`. `Member`
 //!    and `NotMember` are the store's word; `Waiting` and any error are
 //!    `Unknown`, never `NotMember`.
-//! 8. Local rooms. The room recipient ids are the held rooms of `RoomsWire`
-//!    (`src/mesh/wire/rooms.rs`), as 32-byte room-key thumbprints. `Rooms` has
-//!    no list of its rooms today: add `Rooms::room_ids(&self) -> Vec<RoomId>`
-//!    (the keys of its `rooms` map, `keys.rs` `Rooms::lock`) and let the
-//!    runtime map each `RoomId` to its thumbprint. Call
-//!    `MailWire::sync_rooms(held, now)` after the runtime's room tick and after
-//!    every `install_room_grant`, `install_device_grant` and mint; it does
-//!    nothing when the set has not changed. Identity recipients (the node's own
-//!    identity-key thumbprints) go through `MailInput::Identities`.
+//! 8. Local rooms. The room recipient ids are the 32-byte `kid`s (CC 2.6.1.7:
+//!    the key's thumbprint) of this node's OWN room keys, one per room it is in
+//!    (CC 3.1.3.2: "a sealed envelope addressed to one room key"). Edge does
+//!    not derive them: the host supplies them from the store's key records.
+//!    Which `kid` a `RoomBody` to the members of a room names is NOT ruled yet
+//!    (each member's key, or one id per room): ask the CC. `Rooms` has no list
+//!    of its rooms today (`keys.rs` `Rooms::lock`); add one if the host needs
+//!    it. Call `MailWire::sync_rooms(held, now)` whenever the set changes (after
+//!    `install_room_grant`, `install_device_grant`, a mint, a removal); it does
+//!    nothing when the set is unchanged. Identity recipients (the node's own
+//!    identity-key `kid`s) go through `MailInput::Identities`.
 //! 9. The host. Implement [`MailHost`]: `deliver` is the host's `on_sealed`
 //!    handler, `outcome` reports `send_sealed`, `count` goes to
 //!    `Recorder::count(token, Scope::Link(link))` or the node scope, and
