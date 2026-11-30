@@ -281,6 +281,12 @@ def register(add, B, S):
             invs=["TypeOK", "AudioNotStarvedByLower", "VideoNotStarvedByBulk", "FreshBudgetClean",
                   "PacerNotBottleneck", "ChargedOnce", "NoLateTransmit", "WithinRate",
                   "ReachAudioContention", "ReachReengage", "ReachBudgetBinds", "ReachForwarded"])
+    # ------------------------------------------------- 47.0 PacerWake.tla (mesh::pace, poll and wake)
+    for v in ("floordiv", "mainonly", "idle", "spec"):
+        add(f"PW-{v}", "PacerWake", dict(Variant=S(v), Rates="{64, 16}", MaxOffers=3, MaxObs=2, QCap=2,
+            Steps="{50}", H=700),
+            invs=["TypeOK", "PacerAlwaysProgressesOrSleeps", "WakeIsProductive", "NoEndlessSleep",
+                  "ReachWake", "ReachTimerFired", "ReachStaleDrop", "ReachFloorSend", "ReachLowRate"])
     # ------------------------------------------------- S-RECV Receive.tla (Step + Env)
     rc = dict(RefreshAfter=4, ServeMax=12, CheckRetry=20, RetryAfterFail=4, HoldMax=256, ReadMax=6,
               PushDelay=1, H=26)
@@ -310,9 +316,14 @@ def register(add, B, S):
             invs=["TypeOK", "NoPhantomLoss", "ReachReport", "ReachLoss"])
     # ------------------------------------------------- S-LIVE Liveness.tla (Step + Env)
     for v in ("shipped4531", "seqonly", "spec"):
-        add(f"SV-{v}", "Liveness", dict(Variant=S(v), MaxSeq=3, Epochs=2, H=14),
+        add(f"SV-{v}", "Liveness", dict(Variant=S(v), MaxSeq=3, Epochs=2, SameNum=B(False), H=14),
             invs=["TypeOK", "ForgedMeansBadSignature", "NoOvertakenForward", "ExcuseNotWithheld",
-                  "ReachBehind", "ReachSilent", "ReachRoll"])
+                  "StampJudgedByTrueOrder", "ReachBehind", "ReachSilent", "ReachRoll"])
+    # 47.0 keys: a roll may keep the epoch number (two minters at once)
+    for v in ("spec", "keyname"):
+        add(f"SVk-{v}", "Liveness", dict(Variant=S(v), MaxSeq=3, Epochs=3, SameNum=B(True), H=16),
+            invs=["TypeOK", "ForgedMeansBadSignature", "NoOvertakenForward", "ExcuseNotWithheld",
+                  "StampJudgedByTrueOrder", "ReachBehind", "ReachSilent", "ReachRoll", "ReachSameNumberRoll"])
     # ------------------------------------------------- S-ENV Envelope.tla (Step + Env)
     for v in ("shipped4531", "cutthrough", "spec"):
         add(f"SN-{v}", "EnvelopeCost", dict(Variant=S(v), Hdr=56, Sig=72, Mtu=402, Lens="{60, 1200}",
@@ -331,8 +342,13 @@ def register(add, B, S):
             invs=["TypeOK", "OrdersAgree", "Pairs", "LabelNamesFamily", "ReachBothLists", "ReachQuirk"])
     # ------------------------------------------------- 46.0: DirectStanding.tla (P-PATH, direct path)
     for v in ("shipped4531", "spec"):
-        add(f"SD-{v}", "DirectStanding", dict(Variant=S(v), H=8),
+        add(f"SD-{v}", "DirectStanding", dict(Variant=S(v), H=8, Base=1, MaxBack=4),
             invs=["TypeOK", "RetryOffBeforeRetire", "NoReproposeWithheld", "ReachRetired"])
+    # 47.0: the transport's background retry is removed; the policy core owns retries
+    for v in ("waitbackoff", "acceptlate", "coreowns"):
+        add(f"SD-{v}", "DirectStanding", dict(Variant=S(v), H=10, Base=1, MaxBack=4),
+            invs=["TypeOK", "RetryOffBeforeRetire", "NoReproposeWithheld", "WaitNotBackedOffAsRefusal",
+                  "ReachRetired", "ReachNotYet", "ReachRefusedTwice", "ReachLateAccept"])
     # ------------------------------------------------- 46.0: Receive with several checks in flight
     # reads up to 2 s (8 ticks), the lost-check bound 1 s; the store may hold several reads at once
     for v in ("newest", "spec"):
