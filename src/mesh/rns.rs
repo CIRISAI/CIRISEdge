@@ -41,10 +41,14 @@
 //! or `CNAK` magic would be read as a fragment, so [`RnsLink::send`] refuses
 //! one. Handshake parts (`CTKX`) and sealed frames (`0x02`) never do.
 
+mod iface;
+
+pub use iface::{AutoConfig, IfacConfig, InterfaceConfig, RNodeConfig, SerialLine};
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -59,9 +63,10 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::link::{
-    Datagram, DatagramError, Destination, LinkError, LinkEvent, LinkHandle, LinkLayer, PathKind,
-    MAX_MESSAGE,
+    Datagram, DatagramError, Destination, DirectFailure, LinkError, LinkEvent, LinkHandle,
+    LinkLayer, LinkProfile, PathKind, MAX_MESSAGE,
 };
+use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
 
 /// How long one fragment may wait for the Channel before the send stalls.
@@ -117,6 +122,11 @@ pub struct RnsConfig {
     pub listen: Vec<SocketAddr>,
     /// TCP client interfaces to connect out on.
     pub bootstrap: Vec<SocketAddr>,
+    /// Every other interface: UDP, auto-discovery, a local instance, RNode,
+    /// serial, KISS, AX.25 KISS, a pipe, I2P, and TCP with its transit and
+    /// IFAC options. `listen` and `bootstrap` are conveniences that expand
+    /// to plain TCP entries ahead of these.
+    pub interfaces: Vec<InterfaceConfig>,
     /// A link with no traffic for this long is closed.
     pub idle_timeout: Duration,
     /// How long a dial waits for the link when a path to the peer is held.
@@ -140,10 +150,60 @@ pub struct RnsConfig {
     /// Leviculum's data-plane event capacity. Default 1,024, clamped like the
     /// control capacity.
     pub data_channel_capacity: usize,
+    /// Direct-link (hole punch) settings. `None` is leviculum's off default:
+    /// no facilitator, every request refused.
+    pub direct: Option<RnsDirectConfig>,
     /// Leviculum's link-table cap, a backstop that the dialler's own caps
     /// reach first. Default 1,664 (64 + 1,024 + 512 + 64).
     pub layer_max_links: usize,
 }
+
+/// Direct-link settings handed to leviculum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RnsDirectConfig {
+    /// The facilitator this node probes when it proposes, `host:port`.
+    /// Answering a proposal needs one too, so it is set even on a node that
+    /// does not propose.
+    pub facilitator: Option<String>,
+    /// A second observer (`host:port`) to classify this node's NAT.
+    pub facilitator2: Option<String>,
+    /// Serve a facilitator on this UDP port (a seat does).
+    pub serve_facilitator: Option<u16>,
+    /// Also answer probes on the next port.
+    pub serve_second_port: bool,
+    /// Ask the host about each request (`true`: [`LinkEvent::DirectRequested`])
+    /// or refuse every request (`false`).
+    pub accept: bool,
+}
+
+impl Default for RnsDirectConfig {
+    fn default() -> Self {
+        Self {
+            facilitator: None,
+            facilitator2: None,
+            serve_facilitator: None,
+            serve_second_port: false,
+            accept: true,
+        }
+    }
+}
+
+/// The part of a punched link's MTU that leviculum fixes at the move: 1,400.
+const DIRECT_LINK_MTU: usize = 1_400;
+
+/// The link MDU of a link whose MTU is `mtu`: `floor((mtu - IFAC 1 - header 19
+/// - token 48) / 16) * 16 - 1` (leviculum `link/mod.rs`).
+const fn link_mdu_of(mtu: usize) -> usize {
+    (mtu - 1 - 19 - 48) / 16 * 16 - 1
+}
+
+/// The most plaintext one Channel message carries on a punched link (1,321):
+/// a message cut at this size outlives the move.
+pub const DIRECT_CHANNEL_MDU: usize = link_mdu_of(DIRECT_LINK_MTU) - 6;
+
+/// From a proposal or an answer until the outcome, at most this long: the sum
+/// of leviculum's phase deadlines (10 + 10 + 10 + 12 + 12 s).
+pub const UPGRADE_GUARD_BOUND: Duration = Duration::from_secs(54);
 
 /// The env var that sets the control-plane capacity when the config does not.
 pub const CONTROL_CHANNEL_CAPACITY_ENV: &str = "CIRIS_EDGE_RETICULUM_CONTROL_CHANNEL_CAPACITY";
@@ -197,6 +257,28 @@ impl LayerLimits {
 pub const DEFAULT_LAYER_MAX_LINKS: usize = 64 + 1_024 + 512 + 64;
 
 impl RnsConfig {
+    /// Every interface the node runs, in order: the `listen` servers, the
+    /// `bootstrap` clients, then `interfaces`.
+    #[must_use]
+    pub fn all_interfaces(&self) -> Vec<InterfaceConfig> {
+        let mut v: Vec<InterfaceConfig> = self
+            .listen
+            .iter()
+            .map(|a| InterfaceConfig::TcpServer {
+                listen: *a,
+                transit: None,
+                ifac: None,
+            })
+            .collect();
+        v.extend(self.bootstrap.iter().map(|a| InterfaceConfig::TcpClient {
+            target: *a,
+            transit: None,
+            ifac: None,
+        }));
+        v.extend(self.interfaces.iter().cloned());
+        v
+    }
+
     /// A config with the defaults: no interfaces, a 5-minute idle timeout, a
     /// 30-second dial with a path and a 3 + 5-second one without, no
     /// forwarding.
@@ -208,6 +290,7 @@ impl RnsConfig {
             aspects: aspects.iter().map(|a| (*a).to_owned()).collect(),
             listen: Vec::new(),
             bootstrap: Vec::new(),
+            interfaces: Vec::new(),
             idle_timeout: Duration::from_mins(5),
             dial_timeout_with_path: Duration::from_secs(30),
             dial_timeout_no_path: Duration::from_secs(5),
@@ -216,6 +299,7 @@ impl RnsConfig {
             link_keepalive_secs: 30,
             control_channel_capacity: None,
             data_channel_capacity: 1_024,
+            direct: None,
             layer_max_links: DEFAULT_LAYER_MAX_LINKS,
         }
     }
@@ -333,10 +417,15 @@ struct Rec {
     idle_seen: Option<Instant>,
     /// The first pass that found the node no longer holds this link.
     gone_since: Option<Instant>,
+    /// The last INBOUND traffic only (the stall guard's proof the peer lives).
+    last_in: Option<Instant>,
     /// Which end dialled, known the moment a dial returns, before any event.
     initiator: Option<bool>,
     /// The destination this node dialled, known at the same moment.
     peer_destination: Option<[u8; 16]>,
+    /// While set and in the future, new messages are cut at the direct part
+    /// size (rule D10).
+    guard_until: Option<Instant>,
     /// The other id this link has been called: an establishment retry can
     /// leave a dialled link under a fresh wire id.
     alt: Option<LinkId>,
@@ -369,9 +458,11 @@ impl Table {
                 last: Instant::now(),
                 idle_seen: None,
                 gone_since: None,
+                last_in: None,
                 initiator: None,
                 peer_destination: None,
                 alt: None,
+                guard_until: None,
                 reasm: Reassembler::new(),
                 up_sent: false,
                 send_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -558,6 +649,18 @@ struct Inner {
     /// Test seam: drop `LinkEstablished` events, as a full control plane
     /// would.
     swallow_established: AtomicBool,
+    /// Test seam for the stall guard: 1 = no fragment lands (each waits out
+    /// as if the Channel's window never opened), 2 = the first lands and the
+    /// rest do not.
+    stall_seam: AtomicU8,
+    /// Whether leviculum's own background re-proposal was switched off.
+    direct_retry_off: AtomicBool,
+    /// Test seam: from the second fragment of a message on, the part size
+    /// reads as this (0 = off), as a link whose path moved mid-message.
+    mdu_seam: AtomicUsize,
+    /// The largest fragment cut so far, for the guard's witness.
+    largest_fragment: AtomicUsize,
+    stall: LinkStallGuard,
 }
 
 #[derive(Default)]
@@ -565,6 +668,11 @@ struct AtomicCounters {
     vanished: AtomicU64,
     control_overflow: AtomicU64,
     idle_reaped: AtomicU64,
+    stalled: AtomicU64,
+    stall_held: AtomicU64,
+    stall_retired_direct: AtomicU64,
+    direct_unknown_link: AtomicU64,
+    direct_probed: AtomicU64,
 }
 
 /// What the reaper and the event pump counted.
@@ -577,6 +685,16 @@ pub struct LayerCounters {
     pub control_overflow: u64,
     /// Links closed for being idle (`link_idle_reaped`).
     pub idle_reaped: u64,
+    /// Links closed because their Channel landed nothing (`link_stalled`).
+    pub stalled: u64,
+    /// Stall runs held because the peer was heard from within two seconds.
+    pub stall_held: u64,
+    /// Dead direct paths moved back onto their relayed path.
+    pub stall_retired_direct: u64,
+    /// Direct-link events for a link the layer does not hold.
+    pub direct_unknown_link: u64,
+    /// Direct-link probes finished (classes only, never an address).
+    pub direct_probed: u64,
 }
 
 /// How long a record whose link the node has dropped is kept before the layer
@@ -629,33 +747,11 @@ impl RnsLink {
     /// [`LinkError::Layer`].
     pub async fn new(config: RnsConfig) -> Result<Self, LinkError> {
         let identity = config.identity.load()?;
-        let storage = match &config.identity {
-            RnsIdentity::File { path } | RnsIdentity::Keystore { path, .. } => path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-                .join("reticulum_storage"),
-        };
         let limits = LayerLimits::resolve(
             &config,
             std::env::var(CONTROL_CHANNEL_CAPACITY_ENV).ok().as_deref(),
         );
-        let mut builder = ReticulumNodeBuilder::new()
-            .identity(identity.clone())
-            .storage_path(storage)
-            .enable_transport(config.enable_transport)
-            .link_keepalive(limits.keepalive_secs)
-            .data_channel_capacity(limits.data_capacity)
-            .max_links(Some(limits.max_links));
-        if let Some(capacity) = limits.control_capacity {
-            builder = builder.control_channel_capacity(capacity);
-        }
-        for addr in &config.listen {
-            builder = builder.add_tcp_server(*addr);
-        }
-        for addr in &config.bootstrap {
-            builder = builder.add_tcp_client(*addr);
-        }
+        let builder = node_builder(&config, &identity, &limits)?;
         let mut node = builder.build().await.map_err(|e| layer("node build", e))?;
 
         let aspects: Vec<&str> = config.aspects.iter().map(String::as_str).collect();
@@ -676,6 +772,9 @@ impl RnsLink {
             .take_event_receiver()
             .ok_or_else(|| LinkError::Layer("event receiver unavailable".to_owned()))?;
         node.start().await.map_err(|e| layer("node start", e))?;
+        // Edge's policy core owns every proposal and every retry: leviculum's
+        // own background re-proposal is always off (rule D6).
+        node.set_direct_link_retry(false);
 
         let (tx, rx) = mpsc::channel(EVENT_CAPACITY);
         let (dgram_tx, dgram_rx) = mpsc::channel(RNS_DATAGRAM_QUEUE);
@@ -700,6 +799,11 @@ impl RnsLink {
             swallow_closed: AtomicBool::new(false),
             fragment_delay_ms: AtomicU64::new(0),
             swallow_established: AtomicBool::new(false),
+            stall_seam: AtomicU8::new(0),
+            direct_retry_off: AtomicBool::new(true),
+            mdu_seam: AtomicUsize::new(0),
+            largest_fragment: AtomicUsize::new(0),
+            stall: LinkStallGuard::default(),
         });
         let loop_inner = Arc::clone(&inner);
         let event_task = tokio::spawn(async move {
@@ -759,6 +863,16 @@ impl RnsLink {
         self.inner.dial(destination, signing_key, true).await
     }
 
+    fn id_of(&self, link: LinkHandle) -> Option<LinkId> {
+        lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id)
+    }
+
+    /// Whether leviculum's own background re-proposal is off (it always is).
+    #[must_use]
+    pub fn direct_retry_enabled(&self) -> bool {
+        !self.inner.direct_retry_off.load(Ordering::Relaxed)
+    }
+
     /// The limits the node was built with.
     #[must_use]
     pub fn layer_limits(&self) -> LayerLimits {
@@ -773,6 +887,11 @@ impl RnsLink {
             vanished: c.vanished.load(Ordering::Relaxed),
             control_overflow: c.control_overflow.load(Ordering::Relaxed),
             idle_reaped: c.idle_reaped.load(Ordering::Relaxed),
+            stalled: c.stalled.load(Ordering::Relaxed),
+            stall_held: c.stall_held.load(Ordering::Relaxed),
+            stall_retired_direct: c.stall_retired_direct.load(Ordering::Relaxed),
+            direct_unknown_link: c.direct_unknown_link.load(Ordering::Relaxed),
+            direct_probed: c.direct_probed.load(Ordering::Relaxed),
         }
     }
 
@@ -796,6 +915,81 @@ fn channel_payload_mdu(link_mdu: usize) -> usize {
     link_mdu
         .saturating_sub(leviculum_core::constants::CHANNEL_ENVELOPE_HEADER_SIZE)
         .min(usize::from(u16::MAX))
+}
+
+/// The leviculum builder for a config: identity, storage, limits, direct-link
+/// settings and interfaces.
+fn node_builder(
+    config: &RnsConfig,
+    identity: &Identity,
+    limits: &LayerLimits,
+) -> Result<ReticulumNodeBuilder, LinkError> {
+    let all = config.all_interfaces();
+    for i in &all {
+        i.validate().map_err(LinkError::Interface)?;
+    }
+    let storage = match &config.identity {
+        RnsIdentity::File { path } | RnsIdentity::Keystore { path, .. } => path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+            .join("reticulum_storage"),
+    };
+    let mut builder = ReticulumNodeBuilder::new()
+        .identity(identity.clone())
+        .storage_path(storage)
+        .enable_transport(config.enable_transport)
+        .link_keepalive(limits.keepalive_secs)
+        .data_channel_capacity(limits.data_capacity)
+        .max_links(Some(limits.max_links));
+    if let Some(capacity) = limits.control_capacity {
+        builder = builder.control_channel_capacity(capacity);
+    }
+    if let Some(d) = &config.direct {
+        builder = builder.direct_link(direct_settings(d));
+    }
+    let mut shared = iface::Shared::default();
+    for i in &all {
+        builder = i
+            .apply(builder, &mut shared)
+            .map_err(LinkError::Interface)?;
+    }
+    Ok(builder)
+}
+
+/// Leviculum's direct-link settings from ours.
+fn direct_settings(d: &RnsDirectConfig) -> leviculum_std::direct_link::DirectLinkSettings {
+    use leviculum_core::direct_link::ProbeProtocol;
+    use leviculum_core::node::DirectLinkPolicy;
+    // Non-exhaustive: start from the default and set the fields.
+    let mut st = leviculum_std::direct_link::DirectLinkSettings::default();
+    st.policy = if d.accept {
+        DirectLinkPolicy::AskHost
+    } else {
+        DirectLinkPolicy::Reject
+    };
+    st.facilitator.clone_from(&d.facilitator);
+    st.protocol = ProbeProtocol::Rnsp;
+    st.facilitator_port = d.serve_facilitator;
+    st.facilitator2.clone_from(&d.facilitator2);
+    st.protocol2 = ProbeProtocol::Rnsp;
+    st.facilitator_second_port = d.serve_second_port;
+    st
+}
+
+/// Leviculum's failure, mapped one to one.
+fn map_failure(f: leviculum_core::direct_link::Failure) -> DirectFailure {
+    use leviculum_core::direct_link::Failure as F;
+    match f {
+        F::Rejected(r) => DirectFailure::Rejected(r),
+        F::ProbeFailed => DirectFailure::ProbeFailed,
+        F::Timeout => DirectFailure::Timeout,
+        F::PunchFailed => DirectFailure::PunchFailed,
+        F::Glare => DirectFailure::Glare,
+        F::InterfaceLost => DirectFailure::InterfaceLost,
+        F::HeldTooLong => DirectFailure::HeldTooLong,
+        F::PeerFellBack => DirectFailure::PeerFellBack,
+    }
 }
 
 impl Inner {
@@ -921,6 +1115,11 @@ impl Inner {
             | NodeEvent::LinkDataReceived { link_id, data } => {
                 self.on_data(link_id, &data).await;
             }
+            ev @ (NodeEvent::DirectLinkRequested { .. }
+            | NodeEvent::DirectLinkEstablished { .. }
+            | NodeEvent::DirectLinkFailed { .. }
+            | NodeEvent::DirectLinkLost { .. }
+            | NodeEvent::DirectLinkProbed { .. }) => self.handle_direct(ev).await,
             NodeEvent::ControlPlaneOverflow { .. } => {
                 // Control events were lost: a close may be among them. Look at
                 // every link now rather than at the next tick.
@@ -934,6 +1133,7 @@ impl Inner {
                 if self.swallow_closed.load(Ordering::Relaxed) {
                     return;
                 }
+                self.stall.forget(link_id.as_bytes());
                 let gone = lock(&self.table).remove(&link_id);
                 if let Some(h) = gone {
                     self.emit(LinkEvent::Closed {
@@ -951,6 +1151,66 @@ impl Inner {
         }
     }
 
+    /// The direct-link events of leviculum, mapped to ours.
+    async fn handle_direct(&self, ev: NodeEvent) {
+        match ev {
+            NodeEvent::DirectLinkRequested { link_id, .. } => {
+                self.direct_event(link_id, |link| LinkEvent::DirectRequested { link })
+                    .await;
+            }
+            NodeEvent::DirectLinkEstablished {
+                link_id, proposed, ..
+            } => {
+                // The part size is read after the move: it only went down.
+                let part_size = self.node.link_mdu(&link_id).map_or(0, channel_payload_mdu);
+                self.direct_event(link_id, |link| LinkEvent::DirectUp {
+                    link,
+                    proposed,
+                    part_size,
+                })
+                .await;
+            }
+            NodeEvent::DirectLinkFailed {
+                link_id,
+                failure,
+                proposed,
+                ..
+            } => {
+                let failure = map_failure(failure);
+                self.direct_event(link_id, |link| LinkEvent::DirectFailed {
+                    link,
+                    failure,
+                    proposed,
+                })
+                .await;
+            }
+            NodeEvent::DirectLinkLost { link_id, .. } => {
+                self.direct_event(link_id, |link| LinkEvent::DirectDown { link })
+                    .await;
+            }
+            NodeEvent::DirectLinkProbed { .. } => {
+                // Classes only, never an address.
+                self.counters.direct_probed.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    /// A direct-path event for a link: mapped through the table, never
+    /// creating a record. An event for a link the layer does not hold is
+    /// dropped and counted.
+    async fn direct_event(&self, link_id: LinkId, make: impl FnOnce(LinkHandle) -> LinkEvent) {
+        let handle = lock(&self.table).by_id.get(&link_id).copied();
+        match handle {
+            Some(h) => self.emit(make(LinkHandle(h))).await,
+            None => {
+                self.counters
+                    .direct_unknown_link
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// A datagram arrived. Never awaits: an unknown link or a full stream
     /// drops it and counts.
     fn on_datagram(&self, link_id: LinkId, seq: u32, bytes: Vec<u8>) {
@@ -960,9 +1220,10 @@ impl Inner {
                 self.dgram_unknown.fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            // Media keeps the link from looking idle.
+            // Media keeps the link from looking idle, and proves the peer lives.
             if let Some(rec) = t.by_handle.get_mut(&h) {
                 rec.last = Instant::now();
+                rec.last_in = Some(rec.last);
             }
             h
         };
@@ -987,6 +1248,7 @@ impl Inner {
                 return;
             };
             rec.last = Instant::now();
+            rec.last_in = Some(rec.last);
             let first = !rec.up_sent;
             rec.up_sent = true;
             (
@@ -1011,6 +1273,71 @@ impl Inner {
                 bytes,
             })
             .await;
+        }
+    }
+
+    /// The part size of `id` now, the test seam applied from the second
+    /// fragment of a message. `None` once the node no longer holds the link.
+    fn part_now(&self, id: &LinkId, fragment_index: usize) -> Option<usize> {
+        let real = self.node.link_mdu(id).map(channel_payload_mdu)?;
+        let seam = self.mdu_seam.load(Ordering::Relaxed);
+        Some(if seam > 0 && fragment_index >= 1 {
+            real.min(seam)
+        } else {
+            real
+        })
+    }
+
+    /// Feed one send's outcome to the stall guard and act on its verdict.
+    ///
+    /// A dead link whose peer was heard from within two seconds is held: it
+    /// is reaching us, so the run starts over (its clock does not). Any other
+    /// dead link is closed, so the next dial opens a fresh one. (A link moved
+    /// onto a punched path would first go back to its relayed path; that call
+    /// does not exist in the layer yet, so it is closed.)
+    async fn observe_stall(
+        &self,
+        link: LinkHandle,
+        id: LinkId,
+        landing: ChannelLanding,
+        started: std::time::Instant,
+    ) {
+        let delivered = self.node.link_stats(&id).map(|s| s.bytes_delivered());
+        let verdict = self
+            .stall
+            .observe(*id.as_bytes(), landing, delivered, started, |l| {
+                self.node.link_is_established(&LinkId::new(*l))
+            });
+        if !matches!(verdict, StallVerdict::Dead { .. }) {
+            return;
+        }
+        let alive = lock(&self.table)
+            .by_handle
+            .get(&link.0)
+            .and_then(|r| r.last_in)
+            .is_some_and(|t| t.elapsed() < PEER_ALIVE_FOR_STALL);
+        if alive {
+            self.stall.hold(id.as_bytes());
+            self.counters.stall_held.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.node.direct_link_interface(&id).is_some() {
+            // A dead punched path goes back to its relayed path first, and
+            // starts a fresh run there (rule D11).
+            if self.node.retire_direct_link(&id).await.is_ok() {
+                self.stall.forget(id.as_bytes());
+                self.counters
+                    .stall_retired_direct
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        self.counters.stalled.fetch_add(1, Ordering::Relaxed);
+        let removed = lock(&self.table).remove(&id);
+        self.stall.forget(id.as_bytes());
+        let _ = self.node.close_link(&id).await;
+        if removed.is_some() {
+            self.emit(LinkEvent::Closed { link }).await;
         }
     }
 
@@ -1104,11 +1431,12 @@ impl LinkLayer for RnsLink {
                 "message begins with a reserved prefix".to_owned(),
             ));
         }
-        let (id, gate) = {
+        let (id, gate, guarded) = {
             let mut t = lock(&self.inner.table);
             let rec = t.by_handle.get_mut(&link.0).ok_or(LinkError::Closed)?;
             rec.last = Instant::now();
-            (rec.id, Arc::clone(&rec.send_gate))
+            let guarded = rec.guard_until.is_some_and(|t| Instant::now() < t);
+            (rec.id, Arc::clone(&rec.send_gate), guarded)
         };
         let mdu = self
             .inner
@@ -1116,35 +1444,92 @@ impl LinkLayer for RnsLink {
             .link_mdu(&id)
             .map(channel_payload_mdu)
             .ok_or(LinkError::Closed)?;
+        // While an upgrade is pending (rule D10) new messages are cut for the
+        // part size the link will have after the move, so none outgrows it.
+        let mdu = if guarded {
+            mdu.min(DIRECT_CHANNEL_MDU)
+        } else {
+            mdu
+        };
         let fragments = fragment(&bytes, mdu)
             .ok_or_else(|| LinkError::Layer("link MDU too small to fragment".to_owned()))?;
         let handle: NodeLink = self.inner.node.link_handle(&id);
         // One message at a time per link: fragments of two never interleave.
         let _turn = gate.lock().await;
-        for frag in &fragments {
+        if self.inner.stall.is_dead(id.as_bytes()) {
+            return Err(LinkError::Closed);
+        }
+        let started = std::time::Instant::now();
+        let seam = self.inner.stall_seam.load(Ordering::Relaxed);
+        let mut landed = 0usize;
+        let mut result = Ok(());
+        for (i, frag) in fragments.iter().enumerate() {
             let slow = self.inner.fragment_delay_ms.load(Ordering::Relaxed);
             if slow > 0 {
                 tokio::time::sleep(Duration::from_millis(slow)).await;
             }
-            match tokio::time::timeout(FRAGMENT_SEND_TIMEOUT, handle.send(frag)).await {
-                Ok(Ok(())) => {
+            let forced = seam == 1 || (seam == 2 && i >= 1);
+            // The part size may fall between fragments (the link moved onto a
+            // punched path). A fragment that no longer fits is not a dead
+            // link: the message is cut again from the top by the caller.
+            match self.inner.part_now(&id, i) {
+                None if !forced => {
+                    result = Err(LinkError::Closed);
+                    break;
+                }
+                Some(m) if m < frag.len() && !forced => {
+                    result = Err(LinkError::PathChanged);
+                    break;
+                }
+                _ => {}
+            }
+            self.inner
+                .largest_fragment
+                .fetch_max(frag.len(), Ordering::Relaxed);
+            let step = if forced {
+                Err(LinkError::SendStalled)
+            } else {
+                match tokio::time::timeout(FRAGMENT_SEND_TIMEOUT, handle.send(frag)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) if self.inner.part_now(&id, i).is_some_and(|m| m < frag.len()) => {
+                        Err(LinkError::PathChanged)
+                    }
+                    Ok(Err(_)) => Err(LinkError::Closed),
+                    Err(_) => Err(LinkError::SendStalled),
+                }
+            };
+            match step {
+                Ok(()) => {
+                    landed += 1;
                     // A landed fragment is traffic: a long message is never
                     // reaped as idle part-way through.
                     if let Some(rec) = lock(&self.inner.table).by_handle.get_mut(&link.0) {
                         rec.last = Instant::now();
                     }
                 }
-                Ok(Err(_)) => return Err(LinkError::Closed),
-                Err(_) => return Err(LinkError::SendStalled),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
             }
         }
-        Ok(())
+        // What this send said about the peer: any fragment landing ends a
+        // stall run; none landing because the window never opened extends it;
+        // a local refusal says nothing.
+        let landing = match (&result, landed) {
+            (_, 1..) | (Ok(()), _) => ChannelLanding::Landed,
+            (Err(LinkError::SendStalled), 0) => ChannelLanding::Starved,
+            (Err(_), 0) => ChannelLanding::Refused,
+        };
+        self.inner.observe_stall(link, id, landing, started).await;
+        result
     }
 
     async fn close(&self, link: LinkHandle) {
         let id = lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id);
         let Some(id) = id else { return };
         lock(&self.inner.table).remove(&id);
+        self.inner.stall.forget(id.as_bytes());
         let _ = self.inner.node.close_link(&id).await;
         self.inner.emit(LinkEvent::Closed { link }).await;
     }
@@ -1233,6 +1618,82 @@ impl LinkLayer for RnsLink {
         });
         for kind in [MediaKind::Audio, MediaKind::Video] {
             node.set_egress_media_age_bound(kind, Duration::from_millis(media_age_bound_ms));
+        }
+    }
+
+    async fn propose_direct(&self, link: LinkHandle) -> Result<(), LinkError> {
+        let id = self.id_of(link).ok_or(LinkError::Closed)?;
+        self.inner
+            .node
+            .propose_direct_link(&id)
+            .await
+            .map_err(|e| match e {
+                leviculum_std::Error::DirectLink(
+                    leviculum_core::node::DirectLinkError::NoFacilitator,
+                ) => LinkError::Unsupported,
+                other => layer("propose direct", other),
+            })
+    }
+
+    async fn answer_direct(&self, link: LinkHandle, accept: bool) -> Result<(), LinkError> {
+        let id = self.id_of(link).ok_or(LinkError::Closed)?;
+        let r = if accept {
+            self.inner.node.accept_direct_link(&id).await
+        } else {
+            self.inner.node.reject_direct_link(&id).await
+        };
+        r.map_err(|e| layer("answer direct", e))
+    }
+
+    async fn retire_direct(&self, link: LinkHandle) -> Result<(), LinkError> {
+        let id = self.id_of(link).ok_or(LinkError::Closed)?;
+        self.inner
+            .node
+            .retire_direct_link(&id)
+            .await
+            .map_err(|e| layer("retire direct", e))
+    }
+
+    fn set_escalation(&self, link: LinkHandle, allowed: bool) {
+        if let Some(id) = self.id_of(link) {
+            self.inner
+                .node
+                .set_direct_link_escalation(&id, Some(allowed));
+        }
+    }
+
+    fn set_upgrade_guard(&self, link: LinkHandle, on: bool) {
+        if let Some(rec) = lock(&self.inner.table).by_handle.get_mut(&link.0) {
+            rec.guard_until = on.then(|| Instant::now() + UPGRADE_GUARD_BOUND);
+        }
+    }
+
+    fn link_profile(&self, link: LinkHandle) -> LinkProfile {
+        use leviculum_core::traits::InterfaceKind as K;
+        let mtu = self.part_size(link);
+        let node = &self.inner.node;
+        let iface = self.id_of(link).and_then(|id| {
+            let idx = node
+                .link_list()
+                .into_iter()
+                .find(|l| l.link_id == id || l.wire_link_id == id)?
+                .interface_index?;
+            node.interface_stats()
+                .into_iter()
+                .find(|s| s.interface_id.0 == idx)
+        });
+        match iface {
+            Some(s) => LinkProfile {
+                bitrate_bps: s.configured_bitrate.map(u64::from),
+                mtu,
+                // A radio cannot send and receive at once.
+                half_duplex: matches!(s.kind, K::Rnode | K::Kiss),
+            },
+            None => LinkProfile {
+                bitrate_bps: None,
+                mtu,
+                half_duplex: false,
+            },
         }
     }
 

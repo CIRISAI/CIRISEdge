@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
 use super::*;
+use crate::mesh::link::InterfaceError;
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -14,6 +15,19 @@ fn free_port() -> u16 {
         .local_addr()
         .expect("local address")
         .port()
+}
+
+/// Start `cb` listening on a free port. Another test can take a port between
+/// finding it and binding it, so a bind that fails is tried again on another.
+async fn listener(mut cb: RnsConfig) -> (RnsLink, u16) {
+    for _ in 0..20 {
+        let port = free_port();
+        cb.listen = vec![SocketAddr::from(([127, 0, 0, 1], port))];
+        if let Ok(b) = RnsLink::new(cb.clone()).await {
+            return (b, port);
+        }
+    }
+    panic!("no free port to listen on");
 }
 
 fn config(dir: &Path, listen: Option<u16>, connect: Option<u16>) -> RnsConfig {
@@ -80,13 +94,10 @@ async fn pair_with_idle(idle: Option<Duration>) -> Pair {
 /// [`pair`] with the two configs (`a`'s, `b`'s) adjusted first.
 async fn pair_with(adjust: impl FnOnce(&mut RnsConfig, &mut RnsConfig)) -> Pair {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let port = free_port();
-    let (mut cb, mut ca) = (
-        config(db.path(), Some(port), None),
-        config(da.path(), None, Some(port)),
-    );
+    let (mut cb, mut ca) = (config(db.path(), None, None), config(da.path(), None, None));
     adjust(&mut ca, &mut cb);
-    let b = RnsLink::new(cb).await.unwrap();
+    let (b, port) = listener(cb).await;
+    ca.bootstrap = vec![SocketAddr::from(([127, 0, 0, 1], port))];
     let a = RnsLink::new(ca).await.unwrap();
     let ea = a.take_events().unwrap();
     let eb = b.take_events().unwrap();
@@ -226,6 +237,33 @@ async fn a_node_keeps_its_destination_across_restarts() {
     assert_eq!(second.own_destination(), dest);
 }
 
+fn is_closed(e: &LinkEvent) -> bool {
+    matches!(e, LinkEvent::Closed { .. })
+}
+
+/// Whether any event waiting now matches `pred`. Drains them: other events (an
+/// announce) are not what a test asserts on.
+fn saw(rx: &mut Receiver<LinkEvent>, pred: impl Fn(&LinkEvent) -> bool) -> bool {
+    let mut hit = false;
+    while let Ok(e) = rx.try_recv() {
+        hit |= pred(&e);
+    }
+    hit
+}
+
+/// Whether no `Up` arrives within `d`. Other events (an announce) are fine.
+async fn no_up_within(rx: &mut Receiver<LinkEvent>, d: Duration) -> bool {
+    let until = Instant::now() + d;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, rx.recv()).await {
+            Err(_) | Ok(None) => return true,
+            Ok(Some(LinkEvent::Up { .. })) => return false,
+            Ok(Some(_)) => {}
+        }
+    }
+}
+
 /// Dial and wait for `Up` at both ends.
 async fn linked(p: &mut Pair) -> (LinkHandle, LinkHandle) {
     let la =
@@ -276,7 +314,7 @@ async fn a_datagram_reaches_take_datagrams_with_its_sequence() {
     let seqs: Vec<u32> = got.iter().map(|d| d.seq).collect();
     assert_eq!(seqs, sent, "the sequence is the sender's");
     assert!(
-        p.eb.try_recv().is_err(),
+        !saw(&mut p.eb, |e| matches!(e, LinkEvent::Data { .. })),
         "a datagram is not a reliable message"
     );
     assert_eq!(p.b.datagram_counters(), DatagramCounters::default());
@@ -317,8 +355,8 @@ async fn a_link_carrying_only_media_is_not_reaped_as_idle() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(rx.try_recv().is_ok(), "datagrams arrived");
-    assert!(p.ea.try_recv().is_err(), "the link was not closed at a");
-    assert!(p.eb.try_recv().is_err(), "the link was not closed at b");
+    assert!(!saw(&mut p.ea, is_closed), "the link was not closed at a");
+    assert!(!saw(&mut p.eb, is_closed), "the link was not closed at b");
     assert!(p.a.datagram_mtu(la).is_some());
     // Then it goes quiet and the reaper takes it, at both ends.
     wait_for(&mut p.ea, "Closed at a", |e| {
@@ -414,10 +452,7 @@ fn the_limits_are_the_designed_ones_clamped_and_resolved_in_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_built_with_a_link_cap_refuses_the_link_past_it() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let port = free_port();
-    let b = RnsLink::new(config(db.path(), Some(port), None))
-        .await
-        .unwrap();
+    let (b, port) = listener(config(db.path(), None, None)).await;
     let mut ca = config(da.path(), None, Some(port));
     ca.layer_max_links = 1;
     let a = RnsLink::new(ca).await.unwrap();
@@ -491,7 +526,7 @@ async fn a_link_is_reaped_only_on_the_second_idle_observation() {
     let a = &p.a.inner;
     a.reap_pass(at(11), idle, VANISH_GRACE).await;
     assert!(in_table(&p.a, la), "the first look only notes the stamp");
-    assert!(p.ea.try_recv().is_err());
+    assert!(!saw(&mut p.ea, is_closed));
     // Traffic between the two looks moves the stamp: still not closed.
     p.a.try_send_datagram(la, b"alive").unwrap();
     a.reap_pass(at(12), idle, VANISH_GRACE).await;
@@ -564,7 +599,7 @@ async fn a_link_the_node_dropped_without_an_event_is_removed_after_two_seconds()
     a.reap_pass(base + Duration::from_secs(1), idle, VANISH_GRACE)
         .await;
     assert!(in_table(&p.a, la), "kept inside the grace");
-    assert!(p.ea.try_recv().is_err());
+    assert!(!saw(&mut p.ea, is_closed));
     a.reap_pass(base + VANISH_GRACE, idle, VANISH_GRACE).await;
     assert!(!in_table(&p.a, la));
     assert_eq!(p.a.counters().vanished, 1);
@@ -616,9 +651,7 @@ async fn a_dial_whose_established_event_is_lost_still_reports_up_as_the_initiato
     .await;
     assert_eq!(up, (la, true, Some(p.b.own_destination())));
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), p.ea.recv())
-            .await
-            .is_err(),
+        no_up_within(&mut p.ea, Duration::from_millis(300)).await,
         "exactly one Up"
     );
 }
@@ -678,9 +711,7 @@ async fn a_late_established_event_after_a_dial_is_not_a_second_up() {
             .await;
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), p.ea.recv())
-            .await
-            .is_err(),
+        no_up_within(&mut p.ea, Duration::from_millis(300)).await,
         "no second Up"
     );
     assert_eq!(lock(&p.a.inner.table).by_handle.len(), 1);
@@ -786,4 +817,649 @@ async fn a_dial_with_a_path_held_waits_the_with_path_bound() {
         "waited the with-path bound, not the no-path one ({took:?})"
     );
     assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+/// H11, test 23, property `DeadLinkDetectedWithin`: a link that lands nothing
+/// on three sends is closed (counted `link_stalled`, reported `Closed`), the
+/// stalled sends return `SendStalled`, a send on it after is refused, and the
+/// next dial opens a new link. The seam makes each send's window never open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_lands_nothing_on_three_sends_is_closed_and_the_next_dial_opens_a_new_one() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    p.a.inner.stall_seam.store(1, Ordering::Relaxed);
+    for n in 1..=3 {
+        let e = p.a.send(la, b"nobody hears".to_vec()).await.unwrap_err();
+        assert_eq!(e, LinkError::SendStalled, "send {n}");
+        if n < 3 {
+            assert!(in_table(&p.a, la), "alive after {n} zero-landing sends");
+        }
+    }
+    wait_for(&mut p.ea, "Closed at a", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    })
+    .await;
+    assert_eq!(p.a.counters().stalled, 1);
+    assert_eq!(p.a.send(la, vec![1]).await.unwrap_err(), LinkError::Closed);
+    // The next dial opens a fresh link, and it works.
+    p.a.inner.stall_seam.store(0, Ordering::Relaxed);
+    let again =
+        p.a.dial(&Destination {
+            hash: p.b.own_destination(),
+        })
+        .await
+        .expect("a fresh dial");
+    assert_ne!(again, la);
+    p.a.send(again, b"hello again".to_vec()).await.unwrap();
+}
+
+/// H11, test 24, property `NoStallOnLandingLink`: a slow link that lands some
+/// fragments of every send is never closed, however many sends are slow. Each
+/// send returns `SendStalled` (the message is torn) but the link lives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_link_that_lands_some_fragments_of_every_send_is_never_closed() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    p.a.inner.stall_seam.store(2, Ordering::Relaxed);
+    for _ in 0..6 {
+        let e = p.a.send(la, vec![7; MAX_MESSAGE]).await.unwrap_err();
+        assert_eq!(e, LinkError::SendStalled);
+    }
+    assert!(in_table(&p.a, la), "the link lives");
+    assert_eq!(p.a.counters().stalled, 0);
+    assert!(!saw(&mut p.ea, is_closed), "no Closed");
+}
+
+/// H11, test 25, properties `NoStallOnLandingLink` and `nopeeralive`: a
+/// landed send resets the stall run (two zero sends, one landed, two more are
+/// not dead), and a message from the peer within two seconds holds a run that
+/// would be dead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landed_send_resets_the_stall_run_and_a_message_from_the_peer_holds_it() {
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    let id = id_of(&p.a, la);
+    let zero = |a: &RnsLink| a.inner.stall.zero_sends(id.as_bytes());
+    p.a.inner.stall_seam.store(1, Ordering::Relaxed);
+    for _ in 0..2 {
+        p.a.send(la, b"x".to_vec()).await.unwrap_err();
+    }
+    assert_eq!(zero(&p.a), 2);
+    p.a.inner.stall_seam.store(0, Ordering::Relaxed);
+    p.a.send(la, b"lands".to_vec()).await.unwrap();
+    assert_eq!(zero(&p.a), 0, "a landed send ends the run");
+    // The peer's delivery proof for that send must have arrived before the
+    // next run begins: a proof landing later is progress, and restarts a run
+    // (correctly), which would make this test race.
+    until("the landed send to be acknowledged", || {
+        p.a.inner
+            .node
+            .link_stats(&id)
+            .is_some_and(|s| s.tx_ring_size() == 0)
+    })
+    .await;
+    p.a.inner.stall_seam.store(1, Ordering::Relaxed);
+    for _ in 0..2 {
+        p.a.send(la, b"x".to_vec()).await.unwrap_err();
+    }
+    assert!(in_table(&p.a, la), "two more are not three in a run");
+    // Now the peer speaks, then three zero sends inside two seconds: held.
+    p.b.send(lb, b"i am here".to_vec()).await.unwrap();
+    wait_for(&mut p.ea, "the peer's message", |e| {
+        matches!(e, LinkEvent::Data { .. }).then_some(())
+    })
+    .await;
+    p.a.send(la, b"x".to_vec()).await.unwrap_err();
+    assert!(in_table(&p.a, la), "held: the peer was heard from just now");
+    let c = p.a.counters();
+    assert_eq!((c.stalled, c.stall_held), (0, 1));
+    assert_eq!(zero(&p.a), 0, "the held run's count starts over");
+}
+
+/// D10 sizes: a punched link's Channel carries 1,321 bytes: link MTU 1,400
+/// gives link MDU 1,327, less the 6-byte Channel envelope.
+#[test]
+fn the_direct_channel_part_size_is_1321() {
+    assert_eq!(DIRECT_CHANNEL_MDU, 1_321);
+    assert_eq!(UPGRADE_GUARD_BOUND, Duration::from_secs(54));
+    let d = RnsDirectConfig::default();
+    assert!(d.accept && d.facilitator.is_none() && d.serve_facilitator.is_none());
+}
+
+/// D6, test 16: a node built with direct settings (a facilitator, accepting)
+/// has leviculum's background re-proposal off, and so has one built without
+/// any. Edge's policy core owns every retry. This pins our wiring: the call is
+/// made at build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_built_with_direct_settings_has_leviculums_re_proposal_off() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.direct = Some(RnsDirectConfig {
+        facilitator: Some("127.0.0.1:9".to_owned()),
+        facilitator2: None,
+        serve_facilitator: None,
+        serve_second_port: false,
+        accept: true,
+    });
+    let n = RnsLink::new(c).await.expect("a node with direct settings");
+    assert!(!n.direct_retry_enabled());
+    let d2 = tempfile::tempdir().unwrap();
+    let plain = RnsLink::new(config(d2.path(), None, None)).await.unwrap();
+    assert!(!plain.direct_retry_enabled(), "off without settings too");
+}
+
+/// A proposal on a link with no facilitator is unsupported by name, an unknown
+/// link is closed, and an answer with nothing asked is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_direct_calls_refuse_by_name_when_they_cannot_run() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    assert_eq!(
+        p.a.propose_direct(la).await.unwrap_err(),
+        LinkError::Unsupported,
+        "no facilitator"
+    );
+    assert_eq!(
+        p.a.propose_direct(LinkHandle(999)).await.unwrap_err(),
+        LinkError::Closed
+    );
+    assert!(p.a.answer_direct(la, true).await.is_err(), "nothing asked");
+    assert!(p.a.retire_direct(la).await.is_err(), "not direct");
+    p.a.set_escalation(la, false);
+    p.a.set_upgrade_guard(la, true);
+    p.a.set_upgrade_guard(la, false);
+}
+
+/// D10, test 17: a message cut while the upgrade guard is on uses fragments no
+/// larger than the direct Channel part size. Catches a guard that is not
+/// consulted: on loopback the real part size is far larger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_cut_while_the_guard_is_on_uses_fragments_within_the_direct_part_size() {
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    let msg = vec![0x42u8; 300 * 1024];
+    p.a.send(la, msg.clone()).await.unwrap();
+    let big = p.a.inner.largest_fragment.load(Ordering::Relaxed);
+    assert!(
+        big > DIRECT_CHANNEL_MDU,
+        "unguarded, loopback cuts large: {big}"
+    );
+    p.a.inner.largest_fragment.store(0, Ordering::Relaxed);
+    p.a.set_upgrade_guard(la, true);
+    p.a.send(la, msg.clone()).await.unwrap();
+    let small = p.a.inner.largest_fragment.load(Ordering::Relaxed);
+    assert!(small > 0 && small <= DIRECT_CHANNEL_MDU, "guarded: {small}");
+    // Both arrive whole.
+    for _ in 0..2 {
+        let got = wait_for(&mut p.eb, "the message", |e| match e {
+            LinkEvent::Data { link, bytes } if link == lb => Some(bytes),
+            _ => None,
+        })
+        .await;
+        assert_eq!(got.len(), msg.len());
+        assert!(got.iter().eq(msg.iter()));
+    }
+    // Off again, cut large again.
+    p.a.set_upgrade_guard(la, false);
+    p.a.inner.largest_fragment.store(0, Ordering::Relaxed);
+    p.a.send(la, msg).await.unwrap();
+    assert!(p.a.inner.largest_fragment.load(Ordering::Relaxed) > DIRECT_CHANNEL_MDU);
+}
+
+/// D10, test 18: a message whose part size falls between fragments returns
+/// `PathChanged` and leaves the link open, and sending the whole message again
+/// works. The seam makes the size read small from the second fragment on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_size_that_falls_between_fragments_returns_path_changed_and_the_link_lives() {
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    p.a.inner.mdu_seam.store(500, Ordering::Relaxed);
+    let msg = vec![0x17u8; MAX_MESSAGE];
+    let e = p.a.send(la, msg.clone()).await.unwrap_err();
+    assert_eq!(e, LinkError::PathChanged);
+    assert_eq!(e.token(), "link_path_changed");
+    assert!(in_table(&p.a, la), "the link is open");
+    assert!(!saw(&mut p.ea, is_closed));
+    // The path settled: the caller sends the message again, whole.
+    p.a.inner.mdu_seam.store(0, Ordering::Relaxed);
+    p.a.send(la, msg.clone()).await.unwrap();
+    let got = wait_for(&mut p.eb, "the resent message", |e| match e {
+        LinkEvent::Data { link, bytes } if link == lb => Some(bytes),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.len(), msg.len());
+    assert!(got.iter().eq(msg.iter()), "arrived whole");
+    assert_eq!(p.a.counters().stalled, 0, "a path change is not a stall");
+}
+
+/// Test 19, live: `path_of` reads a neighbour over a shared interface and a
+/// forwarded link through a transport node. (Direct is scripted in the
+/// in-memory network: a punch needs two NATs.) A is a client of T, and so is
+/// B; A dials B through T.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn path_of_reads_forwarded_through_a_transport_node_and_neighbour_to_it() {
+    let (dt, da, db) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let mut ct = config(dt.path(), None, None);
+    ct.enable_transport = true;
+    let (t, port) = listener(ct).await;
+    let a = RnsLink::new(config(da.path(), None, Some(port)))
+        .await
+        .unwrap();
+    let b = RnsLink::new(config(db.path(), None, Some(port)))
+        .await
+        .unwrap();
+    let mut ea = a.take_events().unwrap();
+    let _eb = b.take_events().unwrap();
+    let _et = t.take_events().unwrap();
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !(a.knows(b.own_destination()) && a.knows(t.own_destination())) {
+        assert!(Instant::now() < deadline, "the announces never crossed");
+        t.announce(b"t".to_vec()).await.unwrap();
+        b.announce(b"b".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let to_t = a
+        .dial(&Destination {
+            hash: t.own_destination(),
+        })
+        .await
+        .expect("dial T");
+    assert_eq!(a.path_of(to_t, t.own_destination()), PathKind::Neighbour);
+    let to_b = a
+        .dial(&Destination {
+            hash: b.own_destination(),
+        })
+        .await
+        .expect("dial B through T");
+    let kind = a.path_of(to_b, b.own_destination());
+    assert!(
+        matches!(kind, PathKind::Forwarded { hops } if hops >= 2),
+        "{kind:?}"
+    );
+    let _ = saw(&mut ea, is_closed);
+}
+
+// ---- interfaces beyond TCP -------------------------------------------------
+
+fn udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .expect("bind an ephemeral udp port")
+        .local_addr()
+        .expect("local address")
+        .port()
+}
+
+fn lo(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+fn line(path: &str) -> SerialLine {
+    SerialLine::new(path)
+}
+
+fn rnode(path: &str) -> RNodeConfig {
+    RNodeConfig {
+        device_path: PathBuf::from(path),
+        freq_mhz: 868.0,
+        bw_khz: 125,
+        sf: 8,
+        cr: 5,
+        txpower_dbm: 14,
+        baud_rate: None,
+        airtime_limit_short_pct: None,
+        airtime_limit_long_pct: None,
+    }
+}
+
+/// `listen` and `bootstrap` expand to plain TCP entries ahead of `interfaces`.
+#[test]
+fn listen_and_bootstrap_expand_to_tcp_entries_ahead_of_the_interface_list() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.listen = vec![lo(1)];
+    c.bootstrap = vec![lo(2)];
+    c.interfaces = vec![InterfaceConfig::Udp {
+        listen: lo(3),
+        forward: lo(4),
+    }];
+    let all = c.all_interfaces();
+    assert_eq!(
+        all.iter().map(InterfaceConfig::kind).collect::<Vec<_>>(),
+        vec!["tcp_server", "tcp_client", "udp"]
+    );
+    assert_eq!(
+        all[0],
+        InterfaceConfig::TcpServer {
+            listen: lo(1),
+            transit: None,
+            ifac: None
+        }
+    );
+}
+
+/// A device-backed interface whose device does not exist is a NAMED error, by
+/// kind, before anything is built: the node never starts a retry loop on a
+/// port that is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_device_is_a_named_error_for_every_device_backed_interface() {
+    let missing = "/dev/ciris-no-such-port-0";
+    let ifaces = [
+        ("rnode", InterfaceConfig::RNode(rnode(missing))),
+        ("serial", InterfaceConfig::Serial(line(missing))),
+        (
+            "kiss",
+            InterfaceConfig::Kiss {
+                line: line(missing),
+                flow_control: false,
+            },
+        ),
+        (
+            "ax25_kiss",
+            InterfaceConfig::Ax25Kiss {
+                line: line(missing),
+                callsign: "N0CALL".to_owned(),
+                ssid: 1,
+                flow_control: false,
+            },
+        ),
+    ];
+    for (kind, iface) in ifaces {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path(), None, None);
+        c.interfaces = vec![iface];
+        let e = RnsLink::new(c).await.unwrap_err();
+        assert_eq!(e.token(), "link_interface_device_missing", "{kind}: {e}");
+        assert_eq!(
+            e,
+            LinkError::Interface(InterfaceError::DeviceMissing {
+                interface: kind,
+                path: missing.to_owned()
+            })
+        );
+    }
+}
+
+/// Parameters out of range are named, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parameter_out_of_range_is_a_named_error() {
+    let mut bad_sf = rnode("/dev/null");
+    bad_sf.sf = 13;
+    let mut bad_cr = rnode("/dev/null");
+    bad_cr.cr = 4;
+    let mut bad_air = rnode("/dev/null");
+    bad_air.airtime_limit_short_pct = Some(120.0);
+    let mut parity = line("/dev/null");
+    parity.parity = "X".to_owned();
+    let cases = [
+        InterfaceConfig::RNode(bad_sf),
+        InterfaceConfig::RNode(bad_cr),
+        InterfaceConfig::RNode(bad_air),
+        InterfaceConfig::Serial(parity),
+        InterfaceConfig::Ax25Kiss {
+            line: line("/dev/null"),
+            callsign: "AB".to_owned(),
+            ssid: 1,
+            flow_control: false,
+        },
+        InterfaceConfig::Ax25Kiss {
+            line: line("/dev/null"),
+            callsign: "N0CALL".to_owned(),
+            ssid: 16,
+            flow_control: false,
+        },
+        InterfaceConfig::Pipe {
+            command: "  ".to_owned(),
+            respawn_delay_secs: None,
+        },
+        InterfaceConfig::Local {
+            is_server: true,
+            instance_name: String::new(),
+        },
+    ];
+    for iface in cases {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path(), None, None);
+        c.interfaces = vec![iface.clone()];
+        let e = RnsLink::new(c).await.unwrap_err();
+        assert_eq!(e.token(), "link_interface_invalid", "{iface:?}: {e}");
+    }
+    // A node cannot serve and connect a local instance at once.
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.interfaces = vec![
+        InterfaceConfig::Local {
+            is_server: true,
+            instance_name: "ciris-conflict".to_owned(),
+        },
+        InterfaceConfig::Local {
+            is_server: false,
+            instance_name: "ciris-conflict".to_owned(),
+        },
+    ];
+    let e = RnsLink::new(c).await.unwrap_err();
+    assert_eq!(e.token(), "link_interface_conflict");
+}
+
+/// Every interface that needs no hardware builds from a config: UDP, auto
+/// discovery, a local instance, a pipe to a program, I2P, and TCP with its
+/// transit and IFAC options. Each builds in a node of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_interface_that_needs_no_hardware_builds() {
+    let ifac = IfacConfig {
+        networkname: Some("ciris-test".to_owned()),
+        passphrase: "correct horse".to_owned(),
+        ifac_size: 16,
+    };
+    let cases = vec![
+        InterfaceConfig::Udp {
+            listen: lo(udp_port()),
+            forward: lo(udp_port()),
+        },
+        InterfaceConfig::Auto(AutoConfig {
+            multicast_loopback: Some(true),
+            discovery_port: Some(udp_port()),
+            data_port: Some(udp_port()),
+            ..AutoConfig::default()
+        }),
+        InterfaceConfig::Local {
+            is_server: true,
+            instance_name: format!("ciris-edge-test-{}", std::process::id()),
+        },
+        InterfaceConfig::Pipe {
+            command: "cat".to_owned(),
+            respawn_delay_secs: Some(60.0),
+        },
+        InterfaceConfig::I2p {
+            peers: vec![],
+            connectable: false,
+        },
+        InterfaceConfig::TcpServer {
+            listen: lo(free_port()),
+            transit: Some(false),
+            ifac: None,
+        },
+        InterfaceConfig::TcpServer {
+            listen: lo(free_port()),
+            transit: None,
+            ifac: Some(ifac.clone()),
+        },
+        InterfaceConfig::TcpServer {
+            listen: lo(free_port()),
+            transit: Some(false),
+            ifac: Some(ifac.clone()),
+        },
+        InterfaceConfig::TcpClient {
+            target: lo(free_port()),
+            transit: Some(false),
+            ifac: Some(ifac),
+        },
+    ];
+    for iface in cases {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path(), None, None);
+        c.interfaces = vec![iface.clone()];
+        let n = RnsLink::new(c)
+            .await
+            .unwrap_or_else(|e| panic!("{iface:?} did not build: {e}"));
+        n.shutdown().await;
+    }
+}
+
+/// The device-backed interfaces build when their device exists. `/dev/null`
+/// stands for a port: the node builds and the driver retries opening it in
+/// the background, as it would for a modem that is unplugged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_device_backed_interfaces_build_when_the_device_exists() {
+    let cases = [
+        InterfaceConfig::RNode(rnode("/dev/null")),
+        InterfaceConfig::Serial(line("/dev/null")),
+        InterfaceConfig::Kiss {
+            line: line("/dev/null"),
+            flow_control: true,
+        },
+        InterfaceConfig::Ax25Kiss {
+            line: line("/dev/null"),
+            callsign: "N0CALL".to_owned(),
+            ssid: 1,
+            flow_control: false,
+        },
+    ];
+    for iface in cases {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path(), None, None);
+        c.interfaces = vec![iface.clone()];
+        let n = RnsLink::new(c)
+            .await
+            .unwrap_or_else(|e| panic!("{iface:?} did not build: {e}"));
+        n.shutdown().await;
+    }
+}
+
+/// Two nodes exchange a message over UDP on loopback, and the link says what
+/// it rides on (a network interface: no bitrate, not half duplex).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_nodes_exchange_a_message_over_udp_on_loopback() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (pa, pb) = (udp_port(), udp_port());
+    let mut ca = config(da.path(), None, None);
+    ca.interfaces = vec![InterfaceConfig::Udp {
+        listen: lo(pa),
+        forward: lo(pb),
+    }];
+    let mut cb = config(db.path(), None, None);
+    cb.interfaces = vec![InterfaceConfig::Udp {
+        listen: lo(pb),
+        forward: lo(pa),
+    }];
+    let a = RnsLink::new(ca).await.unwrap();
+    let b = RnsLink::new(cb).await.unwrap();
+    let mut ea = a.take_events().unwrap();
+    let mut eb = b.take_events().unwrap();
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !a.knows(b.own_destination()) {
+        assert!(Instant::now() < deadline, "the announce never crossed UDP");
+        b.announce(b"udp".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let la = a
+        .dial(&Destination {
+            hash: b.own_destination(),
+        })
+        .await
+        .expect("dial over udp");
+    let lb = wait_for(&mut eb, "Up at b", |e| match e {
+        LinkEvent::Up { link, .. } => Some(link),
+        _ => None,
+    })
+    .await;
+    let msg: Vec<u8> = (0..4_000u32)
+        .map(|i| u8::try_from(i % 241).unwrap())
+        .collect();
+    a.send(la, msg.clone()).await.unwrap();
+    let got = wait_for(&mut eb, "the message", |e| match e {
+        LinkEvent::Data { bytes, .. } => Some(bytes),
+        _ => None,
+    })
+    .await;
+    assert!(got.iter().eq(msg.iter()));
+    b.send(lb, b"and back".to_vec()).await.unwrap();
+    let back = wait_for(&mut ea, "the reply", |e| match e {
+        LinkEvent::Data { bytes, .. } => Some(bytes),
+        _ => None,
+    })
+    .await;
+    assert_eq!(back, b"and back");
+    let prof = a.link_profile(la);
+    assert_eq!(prof.mtu, a.part_size(la));
+    assert!(!prof.half_duplex);
+    assert_eq!(prof.bitrate_bps, None);
+}
+
+/// Two nodes whose TCP ports share an IFAC (member access code) talk; a node
+/// with another passphrase does not hear them. Catches an interface built
+/// without its access code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_ifac_lets_two_nodes_talk_and_another_passphrase_does_not() {
+    let ifac = |pass: &str| {
+        Some(IfacConfig {
+            networkname: Some("ciris-ifac-test".to_owned()),
+            passphrase: pass.to_owned(),
+            ifac_size: 16,
+        })
+    };
+    let (db, da, dc) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let mut port = 0;
+    let mut b = None;
+    for _ in 0..20 {
+        port = free_port();
+        let mut cb = config(db.path(), None, None);
+        cb.interfaces = vec![InterfaceConfig::TcpServer {
+            listen: lo(port),
+            transit: None,
+            ifac: ifac("right"),
+        }];
+        if let Ok(n) = RnsLink::new(cb).await {
+            b = Some(n);
+            break;
+        }
+    }
+    let b = b.expect("a free port");
+    let client = |dir: &Path, pass: &str| {
+        let mut c = config(dir, None, None);
+        c.interfaces = vec![InterfaceConfig::TcpClient {
+            target: lo(port),
+            transit: None,
+            ifac: ifac(pass),
+        }];
+        c
+    };
+    let a = RnsLink::new(client(da.path(), "right")).await.unwrap();
+    let c = RnsLink::new(client(dc.path(), "wrong")).await.unwrap();
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !a.knows(b.own_destination()) {
+        assert!(
+            Instant::now() < deadline,
+            "the member never heard the announce"
+        );
+        b.announce(b"ifac".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // The member heard it; give the outsider the same time and more.
+    for _ in 0..8 {
+        b.announce(b"ifac".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        !c.knows(b.own_destination()),
+        "a node without the access code heard a member"
+    );
 }

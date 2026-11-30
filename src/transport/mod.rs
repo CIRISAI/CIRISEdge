@@ -23,7 +23,6 @@ pub mod frame_fragment;
 #[allow(dead_code)]
 pub mod lifecycle;
 pub use lifecycle::SuspendReport;
-pub mod link_stall;
 
 // Remaining implementations land in subsequent commits; trait shape
 // sealed Phase 1.
