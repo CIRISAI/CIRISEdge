@@ -1693,7 +1693,7 @@ async fn node_an_envelope_for_an_absent_recipient_is_held_and_delivered_once_whe
     let got = log_c.delivered.lock().unwrap().clone();
     assert_eq!(got.len(), 1, "exactly once");
     assert_eq!(got[0].2, b"held-envelope".to_vec());
-    for m in [&ma, &mb, &mc] {
-        m.shutdown(Duration::from_secs(2)).await;
-    }
+    mc.shutdown(Duration::from_secs(2)).await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
 }
