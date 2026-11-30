@@ -1,0 +1,112 @@
+# Edge 47: the clean mesh
+
+**Status:** plan, 2026-11-29. Steward, same day: "refactor full bore"; "62/47, minimum viable mesh
+now"; "drop the existing mesh entirely, zero json/jcs from here on, clean mesh"; "fold candidate A
+in"; "onion is 47.1"; "work it out, use sonnet agents and go fast and break things, a few bugs at
+the edge is acceptable if the core is solid".
+
+Branch `work/47.0`, from the 46 candidate (138f5afa). Companions:
+[`NETWORK_EDGE_AND_KERNEL.md`](NETWORK_EDGE_AND_KERNEL.md) (the line between kernel, persist and
+edge), [`TRANSPORT_PRIMITIVES.md`](TRANSPORT_PRIMITIVES.md) (the hot path and the two tiers).
+
+## 1. What 47.0 is
+
+A node on persist v62 and kernel 0.5 that can join a mesh of nodes like it and keep it in step.
+Nothing else.
+
+1. It opens a store and boots with its identity.
+2. It announces, roots a peer, and keys a sealed link to it.
+3. It exchanges its own key record, occurrence and route row.
+4. It replicates signed rows: advertises what it holds, asks for what it lacks, hands what
+   arrives to the store's door.
+5. It sends a row to a peer only when the store says that peer may have it.
+6. It sends its own rows durably and retries every wait.
+
+There is no existing mesh to stay compatible with. No older peer exists.
+
+## 2. The rules of the cut
+
+1. **Zero JSON and zero JCS** on the wire, in signed bytes, and in anything two nodes must agree
+   on. Local files, logs and status strings for a host are not the mesh and may stay JSON.
+2. **A signed row is `ceg-row/2`, carried as bytes.** Edge never decodes and re-encodes a row,
+   never wraps one in a second signature, and never parses a row to read a member: it asks the
+   store.
+3. **What edge says hop to hop is binary.** Control between two ends of a link is a fixed layout
+   or deterministic CBOR, authenticated by the link's seal. It is not a row and is not signed
+   again.
+4. **Edge decides nothing about who may have a row.** One call to the store. Edge's own
+   selectors and the conditions it wraps around the store's answer are deleted, not ported.
+5. **A wait is retried, never booked as a refusal.**
+6. **Compatibility code is deleted:** schema-version allowlists, older-producer fallbacks,
+   dual-read members, capability bits that only describe a peer's age.
+7. **Delete before porting.** Anything not on the path of section 1 is switched off or removed
+   first, so the port to v62 is of a small tree.
+
+## 3. In and out
+
+| | In 47.0 | Out of 47.0 |
+|---|---|---|
+| Transport | Reticulum over leviculum; the per-link seal and its keying; attribution; route rows; direct links as they are | The HTTP transport (it carries the JSON envelope) |
+| Rows | The row carrier; replication by the store's audience answer; durable send of own rows | The signed JSON envelope and typed-message dispatch built on it; edge's selectors |
+| Calls | Kept compiling if cheap, behind a feature that is off by default; candidate A's fixes are in the tree | Anything a call needs that the store cannot serve yet |
+| Blobs | — | The blob swarm (47.x) |
+| Privacy tiers | Link shaping only as far as a link needs it to key | The onion tier (47.1); the shaped tier's carriage rules |
+| Bindings | Rust | The Python binding; the LXMF propagation node |
+| Old stacks | — | The older call stack's leaves; store-and-forward (gone in the candidate) |
+
+"Out" means not built, not gated, and not blocking the 47.0 tag. Each returns as its own cut.
+
+## 4. The architecture move: one port to the store
+
+Every call edge makes into persist goes through one module, `store_port`: a small trait with the
+handful of verbs section 1 needs, and one adapter that implements it over persist.
+
+- The rest of edge depends on the port, never on persist's types.
+- The port speaks bytes and ids: `put(statement bytes) -> Admitted | Waiting(kind) | Refused(name)`,
+  `get(id)`, `since(cursor, limit) -> ids`, `may_receive(peer, id) -> Yes | No(name) | Waiting`,
+  `audience(id)`, `own_rows()`, `route_of(key)`, `key_record_of(key)`, `enqueue_own`, `ack`.
+- A second adapter is an in-memory store for tests, so the clean mesh has witnesses before
+  persist v62 compiles as a dependency.
+- When persist's v62 surface settles, one adapter changes. When the kernel provides `route`, the
+  port's `may_receive` and `audience` change behind the same signature.
+
+This is the one place where the core must be right: bytes in equal bytes out, a wait is never a
+refusal, and a `No` is never overridden.
+
+## 5. Workstreams
+
+Each is one agent in its own worktree off `work/47.0`, building through the scheduler, one heavy
+job at a time. The lead integrates.
+
+| # | Stream | Does | Touches | Depends on |
+|---|---|---|---|---|
+| **D** | Delete | Removes the Python binding, the LXMF node, the HTTP transport, the older call stack's leaves, the onion wiring (parked on a branch for 47.1), and compatibility code | Cargo features, `ffi/`, `transport/http.rs`, `lxmf_*`, `onion/` call sites | The two censuses |
+| **P** | Port | Writes `store_port`, the persist adapter over what edge calls today, and the in-memory adapter | New module; then call sites, subsystem by subsystem | The persist-surface census |
+| **W** | Wire | Replaces every JSON message between nodes with a binary or deterministic-CBOR layout; removes the signed envelope | `messages/`, `handler.rs`, `identity.rs`, `replication/protocol.rs`, `wire_frame.rs` | The JSON census |
+| **R** | Rows | The row carrier and the replication exchange on the port: advertise by id, want, fetch, put; the store's audience answer only | `replication/` | P, W |
+| **T** | Witness | A three-node clean-mesh test on the in-memory store: boot, key, exchange own rows, replicate, a wait retried, a `No` honoured | `tests/` | P, R |
+
+Order: D and P start at once (D shrinks what P and W must touch). W starts when the JSON census
+lands. R follows P and W. T follows R. The budget controller and the call fixes already on the
+branch are not reworked.
+
+`reticulum.rs` (30,000 lines) and `bridge.rs` (34,000) are where streams collide. D goes through
+them first; P and W take them in turn, never two at once.
+
+## 6. What "done" is for 47.0
+
+- No `serde_json` and no canonicalisation call on any path between nodes or into a signature.
+- No persist type outside `store_port` and its adapter.
+- Three nodes on the in-memory store converge on a set of rows under loss and reordering, with a
+  wait retried and a `No` honoured.
+- Two nodes on persist v62 do the same, when v62 compiles as a dependency.
+- The wide lint lane is clean.
+
+## 7. Risks
+
+- **Persist v62 is not buildable yet.** The port and the in-memory store let edge finish its side
+  first; the last step waits on persist.
+- **Who signs edge's own rows in v62** (the route row, above all) is unanswered. The port has a
+  verb for it; the adapter is filled when persist answers.
+- **Fast deletion breaks things at the periphery.** That is accepted. It must not break the seal,
+  attribution or the row carrier, and those have their witnesses kept through every stream.
