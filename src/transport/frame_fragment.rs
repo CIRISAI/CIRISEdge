@@ -1,31 +1,23 @@
 //! CIRISEdge#414/CIRISAgent#932 — transport-layer frame fragmentation + reassembly.
 //!
-//! An anti-entropy `Deliver` frame carrying a large attestation is far larger
-//! than a Reticulum link MDU (~431 B encrypted; a single `trace:complete:v1`
-//! envelope can be up to ~1 MiB inline, and the JSON `Vec<Vec<u8>>` wire encoding
-//! expands ~3–4×). Such a frame cannot take the packet path — the size gate at
-//! `reticulum.rs` (`bytes.len() <= mdu`) is false — so it falls onto the Resource
-//! path's one-transfer-per-link `Busy` gate and, on a NAT'd reverse-path-only
-//! peer, is silently dropped. Small frames (control, Key/IdOcc) fit the MDU and
-//! cross the same busy link as packets — exactly the observed asymmetry.
+//! A large frame is far larger than a Reticulum link MDU (~431 B encrypted).
+//! Such a frame cannot take the packet path — the size gate (`bytes.len() <=
+//! mdu`) is false — so it falls onto the Resource path's one-transfer-per-link
+//! `Busy` gate and, on a NAT'd reverse-path-only peer, is silently dropped.
+//! Small frames fit the MDU and cross the same busy link as packets — exactly
+//! the observed asymmetry.
 //!
 //! This module is the transport-agnostic primitive that fixes it: split any
 //! oversized frame into sub-MDU **fragments**, each of which rides the packet
 //! path (which bypasses the `Busy` gate), and reassemble them at the receiver
-//! before the frame is routed. It is used by BOTH the production Reticulum
-//! transport AND the deterministic-simulation harness's `SimTransport`, so the
-//! DST rig exercises the *real* fragmenter. Header shape mirrors leviculum's
+//! before the frame is routed. Header shape mirrors leviculum's
 //! `reticulum-core/src/framing/ble.rs` (a small fixed header + msg-id +
 //! index/total).
 //!
 //! ## Reliability model
 //! Fragments ride best-effort packets; a lost fragment means the frame does not
-//! reassemble THIS round. That is not a stall: the anti-entropy protocol re-diffs
-//! every round, so the whole frame is re-sent (re-fragmented) next round — the
-//! same whole-frame retry unit the gossip protocol already relies on, but now the
-//! frame can actually cross once its fragments arrive. The `Reassembler` bounds
-//! memory against never-completing frames (lost fragments / attacker floods) with
-//! an LRU cap on in-flight messages.
+//! reassemble. The `Reassembler` bounds memory against never-completing frames
+//! (lost fragments / attacker floods) with an LRU cap on in-flight messages.
 //!
 //! ## NOT the same layer as leviculum's resource segmentation (leviculum#62)
 //! There are two reassembly paths on an established link and they must never be
@@ -47,22 +39,14 @@
 //! (CIRISEdge#716 — the caller passes the CHANNEL MDU to [`fragment`]).
 //!
 //! ## The whole-frame-retry ceiling — and its ARQ closure (CIRISEdge#422)
-//! Because whole-frame retry is at whole-frame granularity, a frame that needs
-//! THOUSANDS of fragments has a vanishing per-round reassembly probability under
-//! sustained packet loss (`(1-loss)^fragments` → 0). Two things keep this off the
-//! live path: (1) the [`crate::replication::session::MAX_DELIVER_ENVELOPE_BYTES`]
-//! budget caps a single `Deliver` so its fragment count stays bounded in the
-//! peer's holdings — the amplification cliff (a peer with hundreds of attestations
-//! → one multi-MB frame) cannot form; and (2) when the link is not mid-transfer
-//! the frame takes the reliable Resource path (leviculum segments + ARQs), not
-//! this packet path — this fragmenter is specifically the BUSY-link reverse-path
-//! carrier. The genuine residual — a single very large frame on a *sustained-busy*
-//! lossy reverse-path link, where every fragment must ride packets so the per-round
-//! reassembly odds `(1-loss)^fragments` → 0 and whole-frame retry converges only by
-//! RE-SENDING the entire frame round after round (fragments accumulate across
-//! rounds, but at whole-frame bandwidth cost) — is now closed by fragment-level ARQ
-//! (below): the gap is recovered selectively, in-round, instead of re-fragmenting
-//! and re-sending the whole frame each round.
+//! A frame that needs THOUSANDS of fragments has a vanishing reassembly
+//! probability under sustained packet loss (`(1-loss)^fragments` → 0). When the
+//! link is not mid-transfer the frame takes the reliable Resource path
+//! (leviculum segments + ARQs), not this packet path — this fragmenter is
+//! specifically the BUSY-link reverse-path carrier. The residual — a single very
+//! large frame on a *sustained-busy* lossy reverse-path link — is closed by
+//! fragment-level ARQ (below): the gap is recovered selectively instead of
+//! re-fragmenting and re-sending the whole frame.
 //!
 //! ## Fragment-level ARQ (CIRISEdge#422) — the selective path
 //! Selective NAK/retransmit at fragment granularity, so a lossy multi-thousand-
@@ -79,19 +63,13 @@
 //!     pass (each is itself a packet subject to the same loss), so recovery is a
 //!     bounded selective loop, not a whole-frame gamble.
 //!
-//! The whole-frame re-diff path is PRESERVED as the fallback for the one case ARQ
-//! cannot serve: a frame of which the receiver got ZERO fragments (no `total`, no
-//! partial, nothing to NAK) still heals across rounds. The DST oracle
-//! `replication::sim::fragment_arq_converges_worst_corner_without_whole_frame_resend`
-//! drives the worst corner (large single frame ∧ high loss ∧ tiny MDU ∧ sustained
-//! busy) and asserts convergence with the whole-frame re-send count at ZERO.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
-/// Fragment magic — distinct from `wire_frame::REPLICATION_FRAME_MAGIC` (`CRPL`)
-/// so the receiver can tell a fragment from a whole frame at a glance.
+/// Fragment magic, so the receiver can tell a fragment from a whole frame at a
+/// glance.
 pub const FRAGMENT_MAGIC: [u8; 4] = *b"CFRG";
 
 /// `magic[4] ‖ msg_id[8] ‖ total[u16 BE] ‖ index[u16 BE]`.
@@ -126,16 +104,11 @@ const MAX_FRAGMENTS: usize = u16::MAX as usize;
 /// not counted in the `u16` `data` length, so this ceiling is exact.
 const WIRE_ENVELOPE_MAX_BYTES: usize = u16::MAX as usize;
 
-/// THE transport-level envelope-body budget: the single 8 MiB authority
+/// THE transport-level frame-body budget: the single 8 MiB authority
 /// (AV-13 `MAX_BODY_BYTES`) every transport enforces on an outbound /
-/// inbound envelope body. `transport::http` (extractor layer + both send
-/// paths) and `transport::reticulum` (send path) IMPORT this constant
-/// rather than re-typing the literal, and the receive-side reassembly
-/// ceiling below DERIVES from it — so raising the budget raises the
-/// admissibility checks and the reassembly bound in lockstep. Before this
-/// was the authority, three independent `8 * 1024 * 1024` literals agreed
-/// only by comment; raising the send-side one alone would have produced
-/// frames the receive side structurally refuses to reassemble.
+/// inbound frame body. The receive-side reassembly ceiling below DERIVES from
+/// it — so raising the budget raises the admissibility checks and the
+/// reassembly bound in lockstep.
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// SECURITY (v16 review, pre-attribution reassembly OOM): the receive side bounded
@@ -151,10 +124,9 @@ const MAX_FRAME_BYTES: usize = MAX_BODY_BYTES;
 const MAX_IN_FLIGHT_BYTES: usize = 4 * MAX_FRAME_BYTES; // 32 MiB global budget
 
 /// CIRISEdge#422 — fragment-ARQ NAK magic. A third, distinct 4-byte tag so a
-/// receiver tells a NAK (`CNAK`) from a whole frame (`CRPL`) or a data fragment
-/// (`CFRG`) at a glance — a NAK is a TRANSPORT-level control packet, never a
-/// replication message, so it is dispatched before frame reassembly and never
-/// reaches `try_unwrap`.
+/// receiver tells a NAK (`CNAK`) from a whole frame or a data fragment
+/// (`CFRG`) at a glance — a NAK is a TRANSPORT-level control packet, so it is
+/// dispatched before frame reassembly.
 pub const NAK_MAGIC: [u8; 4] = *b"CNAK";
 
 /// NAK wire layout: `magic[4] ‖ msg_id[8] ‖ count[u16 BE] ‖ index[u16 BE] * count`.
@@ -165,7 +137,7 @@ pub const NAK_MAGIC: [u8; 4] = *b"CNAK";
 pub const NAK_HEADER_LEN: usize = 4 + 8 + 2;
 
 /// True iff `bytes` is a fragment (starts with [`FRAGMENT_MAGIC`]). A whole frame
-/// (`CRPL…`) or a plain envelope never does.
+/// never does.
 #[must_use]
 pub fn is_fragment(bytes: &[u8]) -> bool {
     bytes.len() >= FRAGMENT_HEADER_LEN && bytes[..4] == FRAGMENT_MAGIC
@@ -264,7 +236,7 @@ pub fn fragment(frame: &[u8], mdu: usize) -> Option<Vec<Vec<u8>>> {
 /// CIRISEdge#422 — how many fragment indices fit in one NAK packet for a link of
 /// `mdu` bytes: `(mdu − header) / 2` (each index is a `u16`). Zero when the MDU is
 /// too small to carry even one index — then the frame has no NAK path and heals via
-/// the whole-frame re-diff fallback.
+/// the whole-frame re-send.
 #[must_use]
 pub fn max_nak_indices(mdu: usize) -> usize {
     mdu.saturating_sub(NAK_HEADER_LEN) / 2
@@ -274,7 +246,7 @@ pub fn max_nak_indices(mdu: usize) -> usize {
 /// indices of `msg_id` from the sender. The index list is split across as many NAK
 /// packets as needed so each fits `mdu` ([`max_nak_indices`]); an empty `missing`
 /// or an MDU too small for a single index yields no packets (the caller then leaves
-/// the frame to the whole-frame re-diff fallback — a decision it logs LOUD, never a
+/// the frame to the whole-frame re-send — a decision it logs LOUD, never a
 /// silent drop). Deterministic: packets follow `missing`'s order exactly.
 #[must_use]
 pub fn build_naks(msg_id: &[u8; 8], missing: &[u16], mdu: usize) -> Vec<Vec<u8>> {
@@ -715,7 +687,7 @@ impl RetransmitBuffer {
     /// Record a just-emitted fragment SET (the ordered output of [`fragment`]) so a
     /// later NAK can be served without re-fragmenting the whole frame. A set that is
     /// a single unwrapped whole frame (frame ≤ MDU — not a `CFRG` fragment) is NOT
-    /// fragment-ARQ'able and is skipped; its loss heals via the whole-frame re-diff
+    /// fragment-ARQ'able and is skipped; its loss heals via the whole-frame re-send
     /// fallback. Idempotent per `msg_id` (re-recording the same frame overwrites,
     /// keeping its LRU position), and bounded so the buffer cannot grow without
     /// limit under a peer that never completes.
@@ -740,7 +712,7 @@ impl RetransmitBuffer {
     /// named `indices`, never the whole set. An unknown `msg_id` (LRU-evicted or
     /// never recorded) or an out-of-range index contributes nothing for that index:
     /// a genuine shortfall the caller detects (served `<` requested) and logs LOUD,
-    /// leaving the remainder to the whole-frame re-diff fallback. The fragment for
+    /// leaving the remainder to the whole-frame re-send. The fragment for
     /// index `i` is element `i` of the recorded set — [`fragment`] emits them in
     /// order — so the lookup is positional and O(1) per index.
     #[must_use]
@@ -790,7 +762,7 @@ mod tests {
 
     #[test]
     fn small_frame_passes_through_unfragmented() {
-        let frame = b"CRPL\x01 a small control frame".to_vec();
+        let frame = b"CTST\x01 a small control frame".to_vec();
         let frags = fragment(&frame, MDU).unwrap();
         assert_eq!(frags.len(), 1);
         assert_eq!(frags[0], frame, "a <=mdu frame is sent as-is, not wrapped");
@@ -903,7 +875,7 @@ mod tests {
         let frame: Vec<u8> = (0..5_000u32).map(|i| (i % 197) as u8).collect();
         let frags = fragment(&frame, MDU).unwrap();
         let mut r = Reassembler::new();
-        // Drop the last fragment — reassembly must not complete (the round re-diffs).
+        // Drop the last fragment — reassembly must not complete (the frame is re-sent).
         for f in &frags[..frags.len() - 1] {
             assert_eq!(r.accept(f), None);
         }
@@ -1031,7 +1003,7 @@ mod tests {
         let round_tripped: Vec<u16> = naks.iter().flat_map(|n| parse_nak(n).unwrap().1).collect();
         assert_eq!(round_tripped, missing);
         // An MDU too small to carry even one index yields no NAK — the frame then
-        // heals via the whole-frame re-diff fallback.
+        // heals via the whole-frame re-send.
         assert!(build_naks(&msg_id, &missing, NAK_HEADER_LEN + 1).is_empty());
         assert!(build_naks(&msg_id, &[], MDU).is_empty(), "no gap ⇒ no NAK");
     }
@@ -1088,7 +1060,7 @@ mod tests {
         // An unknown msg_id serves nothing (a shortfall the caller logs LOUD).
         assert!(retx.retransmit(&[0xFF; 8], &[0, 1]).is_empty());
         // A single whole frame (≤ MDU) is not retransmittable at fragment level.
-        let small = fragment(b"CRPL\x01 tiny", MDU).unwrap();
+        let small = fragment(b"CTST\x01 tiny", MDU).unwrap();
         let mut r2 = RetransmitBuffer::new();
         r2.record(&small);
         assert!(

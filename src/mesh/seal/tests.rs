@@ -162,7 +162,7 @@ fn a_bad_tag_has_one_error_whatever_the_cause() {
     ]
     .map(|r| r.unwrap_err().token());
     a.sort_unstable();
-    assert!(a.iter().all(|t| *t == "link_seal_open_failed"), "{a:?}");
+    assert!(a.iter().all(|t| *t == "seal_open_failed"), "{a:?}");
     assert_eq!(
         w.r.open(Lane::Channel, &[]).unwrap_err(),
         SealError::Truncated
@@ -307,7 +307,7 @@ fn a_spent_counter_is_refused_before_it_could_wrap() {
     w.i.next[lane_index(Lane::Channel)] = Some(u64::MAX - 1);
     assert!(w.i.seal(Lane::Channel, b"last").is_ok());
     let e = w.i.seal(Lane::Channel, b"one too many").unwrap_err();
-    assert_eq!(e.token(), "link_seal_counter_exhausted");
+    assert_eq!(e.token(), "seal_counter_exhausted");
     assert_eq!(w.i.seal(Lane::Channel, b"again").unwrap_err(), e);
     // Other lanes are unaffected.
     assert!(w.i.seal(Lane::Datagram, b"fine").is_ok());
@@ -345,7 +345,26 @@ fn every_seal_error_token_is_prefixed_and_distinct() {
     ];
     let set: HashSet<_> = all.iter().map(SealError::token).collect();
     assert_eq!(set.len(), all.len());
-    assert!(set.iter().all(|t| t.starts_with("link_seal_")));
+    assert!(set.iter().all(|t| t.starts_with("seal_")));
+    // The register's names, exactly (#1056): the five registered, then the rest.
+    let want: HashSet<&str> = [
+        "seal_v1_refused",
+        "seal_unknown_phase",
+        "seal_phase_before_promotion",
+        "seal_open_failed",
+        "seal_stale_phase",
+        "seal_truncated",
+        "seal_version_unsupported",
+        "seal_replayed",
+        "seal_already_promoted",
+        "seal_bad_phase",
+        "seal_counter_exhausted",
+        "seal_frame_too_large",
+        "seal_plaintext_too_large",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(set, want);
 }
 
 /// R1/R2 support: `seal_with` consumes the counter only when the send
@@ -571,7 +590,8 @@ fn the_upstream_seal_known_answers_are_reproduced_through_the_wrapper() {
                             assert_eq!(got.unwrap_err(), SealError::Replayed, "{at}");
                         }
                         "close" => {
-                            let want = format!("link_{}", step["error"].as_str().unwrap());
+                            // The vector's error name is the register's name.
+                            let want = step["error"].as_str().unwrap();
                             assert_eq!(got.unwrap_err().token(), want, "{at}");
                         }
                         other => panic!("{at}: {other}"),
@@ -580,7 +600,7 @@ fn the_upstream_seal_known_answers_are_reproduced_through_the_wrapper() {
                 "promote" => {
                     let r = seal.rekey(&keys[1], 1);
                     if expect == "close" {
-                        let want = format!("link_{}", step["error"].as_str().unwrap());
+                        let want = step["error"].as_str().unwrap();
                         assert_eq!(r.unwrap_err().token(), want, "{at}");
                     } else {
                         r.unwrap();

@@ -166,15 +166,22 @@ impl Counters {
 
     /// Add one to `token`.
     pub fn add(&self, token: &'static str) {
+        self.add_by(token, 1);
+    }
+
+    /// Add `n` to `token`.
+    pub fn add_by(&self, token: &'static str, n: u64) {
         if let Some(s) = &self.sink {
-            s(token);
+            for _ in 0..n {
+                s(token);
+            }
         }
         let mut g = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n = g.entry(token).or_insert(0);
-        *n = n.saturating_add(1);
+        let c = g.entry(token).or_insert(0);
+        *c = c.saturating_add(n);
     }
 
     /// The count for `token`.
@@ -279,11 +286,39 @@ impl Ctx {
     }
 }
 
+/// Frames waiting to be sent, one queue per serving class.
+#[derive(Debug, Default)]
+struct Outbox {
+    q: [VecDeque<Frame>; 3],
+}
+
+impl Outbox {
+    fn push(&mut self, class: u8, frame: Frame) {
+        let i = usize::from(class.min(2));
+        self.q[i].push_back(frame);
+    }
+
+    fn pop(&mut self) -> Option<Frame> {
+        self.q.iter_mut().find_map(VecDeque::pop_front)
+    }
+
+    fn len(&self) -> usize {
+        self.q.iter().map(VecDeque::len).sum()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 struct Driver {
     session: PeerSession,
     ctx: Ctx,
     admitted: Arc<AdmittedWake>,
-    outbox: VecDeque<Frame>,
+    /// Frames waiting for the channel, one queue per serving class. The
+    /// lowest class with a frame goes first, so a class 0 row is never
+    /// behind class 2 rows queued earlier.
+    outbox: Outbox,
     held_read: Option<(Option<crate::store_port::Cursor>, usize)>,
 }
 
@@ -305,7 +340,15 @@ impl Driver {
         let peer = self.ctx.peer.clone();
         match act {
             Action::Send(f) => {
-                self.outbox.push_back(f);
+                self.outbox.push(0, f);
+                Ok(Vec::new())
+            }
+            Action::SendClassed { class, frame } => {
+                self.outbox.push(class, frame);
+                Ok(Vec::new())
+            }
+            Action::CountBy { token, n } => {
+                self.ctx.counters.add_by(token, n);
                 Ok(Vec::new())
             }
             Action::Count { token } => {
@@ -412,7 +455,7 @@ impl Driver {
                     }
                 }
                 permit = frames_out.reserve(), if !self.outbox.is_empty() => {
-                    match (permit, self.outbox.pop_front()) {
+                    match (permit, self.outbox.pop()) {
                         (Ok(p), Some(f)) => p.send(f),
                         (Err(_), _) => stop = Some(Stop::Closed),
                         (Ok(_), None) => {}
@@ -500,7 +543,7 @@ pub async fn run_peer(
             shutdown: shutdown.clone(),
         },
         admitted,
-        outbox: VecDeque::new(),
+        outbox: Outbox::default(),
         held_read: None,
     };
     driver
@@ -734,7 +777,8 @@ mod tests {
         let named = lg.lock().unwrap().iter().any(|(to, f)| {
             *to == c.peer
                 && match f {
-                    Frame::Have { ids } | Frame::Want { ids } | Frame::Miss { ids, .. } => {
+                    Frame::Have { entries } => entries.iter().any(|e| e.id.0 == secret.0),
+                    Frame::Want { ids } | Frame::Miss { ids, .. } => {
                         ids.iter().any(|i| i.0 == secret.0)
                     }
                     Frame::Row { statement_id, .. } => statement_id.0 == secret.0,
@@ -831,6 +875,98 @@ mod tests {
         }
         async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
             self.inner.node_at(destination).await
+        }
+        async fn blob_plan(&self, row: &RowId) -> Result<crate::store_port::PlanStep, PortError> {
+            self.inner.blob_plan(row).await
+        }
+        async fn plan_chunks(
+            &self,
+            row: &RowId,
+            from_seq: u32,
+            limit: u32,
+        ) -> Result<Vec<crate::store_port::ChunkEntry>, PortError> {
+            self.inner.plan_chunks(row, from_seq, limit).await
+        }
+        async fn holders_of(&self, row: &RowId) -> Result<crate::store_port::Holders, PortError> {
+            self.inner.holders_of(row).await
+        }
+        async fn has_blobs(
+            &self,
+            ids: &[crate::store_port::BlobId],
+        ) -> Result<Vec<bool>, PortError> {
+            self.inner.has_blobs(ids).await
+        }
+        async fn may_serve_blob(
+            &self,
+            peer: &PeerRef,
+            row: &RowId,
+            id: &crate::store_port::BlobId,
+        ) -> Result<crate::store_port::MayServe, PortError> {
+            self.inner.may_serve_blob(peer, row, id).await
+        }
+        async fn get_blob(
+            &self,
+            id: &crate::store_port::BlobId,
+        ) -> Result<Option<Arc<[u8]>>, PortError> {
+            self.inner.get_blob(id).await
+        }
+        async fn adopt_blobs(
+            &self,
+            row: &RowId,
+            items: &[crate::store_port::AdoptItem],
+        ) -> Result<Vec<crate::store_port::AdoptOutcome>, PortError> {
+            self.inner.adopt_blobs(row, items).await
+        }
+        async fn owed_blobs(
+            &self,
+            after: Option<RowId>,
+            limit: usize,
+        ) -> Result<Vec<RowId>, PortError> {
+            self.inner.owed_blobs(after, limit).await
+        }
+        async fn read_plain(
+            &self,
+            row: &RowId,
+            viewer: &PeerRef,
+            offset: u64,
+            len: u32,
+        ) -> Result<crate::store_port::ReadAnswer, PortError> {
+            self.inner.read_plain(row, viewer, offset, len).await
+        }
+        async fn begin_blob(
+            &self,
+            ctx: &[u8],
+            declared_len: u64,
+        ) -> Result<Result<crate::store_port::BlobWriter, crate::store_port::RefusalName>, PortError>
+        {
+            self.inner.begin_blob(ctx, declared_len).await
+        }
+        async fn write_part(
+            &self,
+            w: crate::store_port::BlobWriter,
+            seq: u32,
+            plaintext: &[u8],
+        ) -> Result<crate::store_port::WriteOutcome, PortError> {
+            self.inner.write_part(w, seq, plaintext).await
+        }
+        async fn finish_blob(
+            &self,
+            w: crate::store_port::BlobWriter,
+        ) -> Result<Result<crate::store_port::Published, crate::store_port::RefusalName>, PortError>
+        {
+            self.inner.finish_blob(w).await
+        }
+        async fn abort_blob(&self, w: crate::store_port::BlobWriter) -> Result<(), PortError> {
+            self.inner.abort_blob(w).await
+        }
+        async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+            self.inner.received_by(row).await
+        }
+        async fn may_show_address(
+            &self,
+            peer: &PeerRef,
+        ) -> Result<crate::store_port::MayShow, PortError> {
+            self.inner.may_show_address(peer).await
         }
         async fn routes_changed_since(
             &self,
@@ -1073,7 +1209,10 @@ mod tests {
         // X: the peer offers it, then the host stores it before the row lands.
         tx_in
             .send(Frame::Have {
-                ids: vec![WStmt(xs.0)],
+                entries: vec![crate::mesh::frame::HaveEntry {
+                    id: WStmt(xs.0),
+                    class: 2,
+                }],
             })
             .await
             .unwrap();
@@ -1091,7 +1230,10 @@ mod tests {
         // Y: wanted and admitted.
         tx_in
             .send(Frame::Have {
-                ids: vec![WStmt(ys.0)],
+                entries: vec![crate::mesh::frame::HaveEntry {
+                    id: WStmt(ys.0),
+                    class: 2,
+                }],
             })
             .await
             .unwrap();
@@ -1140,7 +1282,10 @@ mod tests {
         ));
         tx_in
             .send(Frame::Have {
-                ids: vec![WStmt(xs.0)],
+                entries: vec![crate::mesh::frame::HaveEntry {
+                    id: WStmt(xs.0),
+                    class: 2,
+                }],
             })
             .await
             .unwrap();
@@ -1157,6 +1302,86 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(a.wake.count(), 0);
         assert!(a.ids().is_empty());
+        stop.send(true).unwrap();
+        h.await.unwrap();
+    }
+
+    /// Catches an outbox that is first in, first out: with 200 class 2 rows
+    /// queued behind a full channel and a class 0 row admitted after them, the
+    /// class 0 row's `Row` frame is the next row sent.
+    /// Property: RequiredBeforeAnyWalk (the model owes it).
+    #[tokio::test]
+    async fn a_class_0_row_is_the_next_row_sent_behind_200_queued_class_2_rows() {
+        use crate::mesh::frame::StatementId as WStmt;
+        let a = node("urn:a");
+        let mut class2 = Vec::new();
+        for i in 0..200u8 {
+            class2.push(a.put(&[b'c', i, 2]).0);
+        }
+        let zero: &[u8] = b"accord row, admitted last";
+        let (zs, zr) = a.mem.ids_for(zero).unwrap();
+        a.mem.set_class_of_row(zr, 0);
+        let (tx_in, rx_in) = mpsc::channel(8);
+        let (tx_out, mut rx_out) = mpsc::channel(1);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: PeerRef::new("urn:b"),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&a.port),
+            a.wake.subscribe(),
+            Arc::clone(&a.wake),
+            Arc::new(SystemClock::new()),
+            dcfg(),
+            None,
+            stop_rx,
+        ));
+        a.put(zero);
+        // Read the Haves until every id has been advertised.
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.len() < 201 {
+            let f = tokio::time::timeout(Duration::from_secs(10), rx_out.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Frame::Have { entries } = f {
+                for e in entries {
+                    seen.insert((e.id.0, e.class));
+                }
+            }
+        }
+        assert!(seen.contains(&(zs.0, 0)));
+        // Ask for every class 2 row; do not read, so rows pile up.
+        tx_in
+            .send(Frame::Want {
+                ids: class2.iter().map(|i| WStmt(i.0)).collect(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        tx_in
+            .send(Frame::Want {
+                ids: vec![WStmt(zs.0)],
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut rows = Vec::new();
+        while rows.len() < 3 {
+            let f = tokio::time::timeout(Duration::from_secs(10), rx_out.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Frame::Row { statement_id, .. } = f {
+                rows.push(statement_id.0);
+            }
+        }
+        assert_eq!(
+            rows[1], zs.0,
+            "the class 0 row follows the one in the channel"
+        );
         stop.send(true).unwrap();
         h.await.unwrap();
     }

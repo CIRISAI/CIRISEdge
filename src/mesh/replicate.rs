@@ -45,8 +45,9 @@
 //! * After `LinkDown`, answers to actions issued before it are dropped, not
 //!   fed. A new link starts clean.
 //! * A `Have` frame has no acknowledgement and a link can break with one
-//!   undelivered. So the session re-advertises each fresh page once, after
-//!   `readvertise_ms`, and on `LinkDown` it rewinds the cursor to the oldest
+//!   undelivered. So the session re-advertises every advertised page again and again, at
+//!   a doubling interval (`readvertise_ms` up to `readvertise_max_ms`, for as
+//!   long as the session lives), and on `LinkDown` it rewinds the cursor to the oldest
 //!   page not yet re-advertised. Re-advertising is cheap: a peer that holds
 //!   the row answers nothing.
 //! * Call [`PeerSession::accepting`] before handing over a frame. When it is
@@ -106,6 +107,14 @@ pub const TOKEN_SERVE_OVERFLOW: &str = "mesh_serve_overflow";
 pub const TOKEN_SERVE_TOO_LARGE: &str = "mesh_serve_too_large";
 /// Count: ids answered with a `Miss` frame.
 pub const TOKEN_SERVE_MISS: &str = "mesh_serve_miss";
+/// Count: one repeating re-advertisement pass began. Each pass re-reads the
+/// feed from its start, so this makes the cost visible.
+pub const TOKEN_READVERTISE_PASS: &str = "mesh_readvertise_pass";
+/// Count (by amount): the ids a repeating re-advertisement pass sent in
+/// `Have` frames, added as they go out.
+pub const TOKEN_READVERTISE_IDS: &str = "mesh_readvertise_ids";
+/// Count: a `Have` carried a class byte above 2; it was read as 2.
+pub const TOKEN_HAVE_CLASS_UNKNOWN: &str = "mesh_have_class_unknown";
 /// Count: a frame that is not part of replication reached the session.
 pub const TOKEN_FRAME_IGNORED: &str = "mesh_frame_not_replication";
 
@@ -130,6 +139,12 @@ pub struct ReplicateConfig {
     /// Most statements owed (the store answered `Waiting`). Past it no new
     /// `Want` is sent until the set drains.
     pub max_owed: usize,
+    /// Extra slots class 0 (identity and trust) gets in every bounded set,
+    /// so it is never held behind the bounds that hold classes 1 and 2.
+    pub class0_reserve: usize,
+    /// Most advertised statements whose class is remembered, to serve their
+    /// rows lowest class first.
+    pub max_known_classes: usize,
     /// Most ids remembered as given up or refused for this session.
     pub max_given_up: usize,
     /// Attempts after which the backoff stops doubling and
@@ -148,6 +163,10 @@ pub struct ReplicateConfig {
     /// How long after a fresh page the session re-advertises it, in
     /// milliseconds.
     pub readvertise_ms: u64,
+    /// The longest wait between repeated re-advertisements, in milliseconds.
+    /// The interval doubles from `readvertise_ms` up to this and restarts
+    /// from `readvertise_ms` after `LinkUp`. It never stops.
+    pub readvertise_max_ms: u64,
 }
 
 impl Default for ReplicateConfig {
@@ -161,6 +180,8 @@ impl Default for ReplicateConfig {
             max_pending_asks: 256,
             max_serving: 512,
             max_owed: 1_024,
+            class0_reserve: 16,
+            max_known_classes: 8_192,
             max_given_up: 4_096,
             max_retries: 5,
             min_retry_ms: 200,
@@ -169,6 +190,7 @@ impl Default for ReplicateConfig {
             waiting_retry_ms: 1_000,
             serve_miss_retry_ms: 1_000,
             readvertise_ms: 30_000,
+            readvertise_max_ms: 600_000,
         }
     }
 }
@@ -239,8 +261,16 @@ pub enum Event<'a> {
 /// Something the caller must do, returned by [`PeerSession::on`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Send this frame to the peer.
+    /// Send this frame to the peer (control: a `Miss`; first in line).
     Send(Frame),
+    /// Send this frame to the peer in its serving class: lower classes go
+    /// first, whatever was queued before them.
+    SendClassed {
+        /// The serving class, 0 first.
+        class: u8,
+        /// The frame.
+        frame: Frame,
+    },
     /// Read the store's feed after `cursor`, at most `limit` items, and feed
     /// back `Event::FeedPage`.
     ReadFeed {
@@ -278,6 +308,13 @@ pub enum Action {
         /// The bytes, untouched.
         bytes: Arc<[u8]>,
     },
+    /// Telemetry: add `n` to this token's count.
+    CountBy {
+        /// One of the `TOKEN_*` constants.
+        token: &'static str,
+        /// The amount.
+        n: u64,
+    },
     /// Telemetry: count one occurrence of this token.
     Count {
         /// One of the `TOKEN_*` constants.
@@ -306,6 +343,11 @@ fn row_from_wire(id: frame::RowId) -> RowId {
     RowId(id.0)
 }
 
+/// A class byte read as 0, 1 or 2.
+fn clamp_class(c: u8) -> u8 {
+    c.min(frame::MAX_CLASS)
+}
+
 /// `base * 2^(attempts - 1)`, at most `max`.
 fn backoff(base: u64, attempts: u32, max: u64) -> u64 {
     let shift = attempts.saturating_sub(1).min(20);
@@ -324,13 +366,15 @@ struct PageState {
     before: Option<Cursor>,
     last: Cursor,
     unresolved: usize,
-    yes: Vec<StatementId>,
+    classes: BTreeMap<StatementId, u8>,
+    yes: Vec<(StatementId, u8)>,
     more: bool,
 }
 
 #[derive(Debug)]
 struct WaitItem {
     row_id: RowId,
+    class: u8,
     due_ms: u64,
     attempts: u32,
     asking: bool,
@@ -338,6 +382,7 @@ struct WaitItem {
 
 #[derive(Debug)]
 struct WantState {
+    class: u8,
     sent_at: u64,
     attempts: u32,
     retried: bool,
@@ -346,6 +391,7 @@ struct WantState {
 
 #[derive(Debug, Clone, Copy)]
 struct Owed {
+    class: u8,
     due_ms: u64,
     attempts: u32,
     tried_at: u64,
@@ -376,6 +422,14 @@ pub struct PeerSession {
     cursor: Option<Cursor>,
     high_water: Option<Cursor>,
     unrefreshed: Option<(u64, Option<Cursor>)>,
+    /// Where the repeating re-advertisement pass starts: the first page this
+    /// session ever advertised. A peer that holds a row never answers a
+    /// `Have`, so a lost `Have` cannot be told from an unwanted one.
+    readv_from: Option<Cursor>,
+    readv_started: bool,
+    readv_due: u64,
+    readv_interval: u64,
+    in_pass: bool,
     #[allow(clippy::option_option)]
     drop_rewind: Option<Option<Cursor>>,
     drop_rewind_at: u64,
@@ -387,10 +441,12 @@ pub struct PeerSession {
     retry: BTreeMap<StatementId, WaitItem>,
     asks: BTreeMap<StatementId, VecDeque<Purpose>>,
     ask_total: usize,
-    out_have: Vec<StatementId>,
+    out_have: Vec<(StatementId, u8)>,
+    known_class: BTreeMap<StatementId, u8>,
+    known_order: VecDeque<StatementId>,
     // want side
-    checking: BTreeSet<StatementId>,
-    backlog: VecDeque<(StatementId, u32)>,
+    checking: BTreeMap<StatementId, u8>,
+    backlog: [VecDeque<(StatementId, u32)>; 3],
     backlog_set: BTreeSet<StatementId>,
     owed: BTreeMap<StatementId, Owed>,
     wanted: BTreeMap<StatementId, WantState>,
@@ -416,6 +472,11 @@ impl PeerSession {
             cursor: None,
             high_water: None,
             unrefreshed: None,
+            readv_from: None,
+            readv_started: false,
+            readv_due: 0,
+            readv_interval: 0,
+            in_pass: false,
             drop_rewind: None,
             drop_rewind_at: 0,
             rewind_due: false,
@@ -427,8 +488,10 @@ impl PeerSession {
             asks: BTreeMap::new(),
             ask_total: 0,
             out_have: Vec::new(),
-            checking: BTreeSet::new(),
-            backlog: VecDeque::new(),
+            known_class: BTreeMap::new(),
+            known_order: VecDeque::new(),
+            checking: BTreeMap::new(),
+            backlog: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             backlog_set: BTreeSet::new(),
             owed: BTreeMap::new(),
             wanted: BTreeMap::new(),
@@ -470,7 +533,9 @@ impl PeerSession {
     }
 
     fn pending_wants(&self) -> usize {
-        self.checking.len() + self.backlog.len() + self.owed.len()
+        self.checking.len()
+            + self.backlog.iter().map(VecDeque::len).sum::<usize>()
+            + self.owed.len()
     }
 
     /// Feed one event; get back what to do.
@@ -510,6 +575,8 @@ impl PeerSession {
     fn link_up(&mut self, now_ms: u64, a: &mut Vec<Action>) {
         self.now = self.now.max(now_ms);
         self.link_up = true;
+        self.readv_interval = self.cfg.readvertise_ms;
+        self.readv_due = self.now.saturating_add(self.readv_interval);
         self.feed_more = true;
         self.feed_inflight = false;
         self.page = None;
@@ -563,13 +630,23 @@ impl PeerSession {
         {
             self.rewind_due = true;
         }
-        // Re-advertise the oldest fresh pages once.
-        if self.page.is_none() && !self.feed_inflight {
-            if let Some((at, before)) = self.unrefreshed {
-                if self.now.saturating_sub(at) >= self.cfg.readvertise_ms {
-                    self.rewind(before, a);
-                }
-            }
+        // Re-advertise every advertised page again and again, at a doubling
+        // interval capped at `readvertise_max_ms`, for as long as the session
+        // lives. The feed is re-read and `may_receive` asked again each time.
+        if self.readv_started
+            && self.page.is_none()
+            && !self.feed_inflight
+            && self.now >= self.readv_due
+        {
+            let from = self.readv_from;
+            self.rewind(from, a);
+            self.in_pass = true;
+            count(a, TOKEN_READVERTISE_PASS);
+            self.readv_interval = self.readv_interval.saturating_mul(2).clamp(
+                self.cfg.readvertise_ms,
+                self.cfg.readvertise_max_ms.max(self.cfg.readvertise_ms),
+            );
+            self.readv_due = self.now.saturating_add(self.readv_interval);
         }
         self.release_due_owed();
         // Wants with no answer.
@@ -581,30 +658,45 @@ impl PeerSession {
             .filter(|(_, w)| w.applying.is_empty() && now.saturating_sub(w.sent_at) > timeout)
             .map(|(id, _)| *id)
             .collect();
-        let mut again = Vec::new();
+        let mut again: Vec<(u8, frame::StatementId)> = Vec::new();
         for id in late {
             let Some(w) = self.wanted.get_mut(&id) else {
                 continue;
             };
             if w.retried {
                 let attempts = w.attempts;
+                let class = w.class;
                 self.wanted.remove(&id);
                 let delay = backoff(
                     self.cfg.min_retry_ms,
                     attempts.saturating_add(1),
                     self.cfg.max_retry_ms,
                 );
-                self.owe(id, attempts, delay, a);
+                self.owe(id, class, attempts, delay, a);
                 count(a, TOKEN_WANT_TIMEOUT_OWED);
             } else {
                 w.retried = true;
                 w.sent_at = now;
-                again.push(to_wire(id));
+                again.push((w.class, to_wire(id)));
                 count(a, TOKEN_WANT_TIMEOUT_RETRY);
             }
         }
         self.send_wants(&again, a);
         self.ask_due_retries(a);
+    }
+
+    fn queue_for(&mut self, class: u8) -> &mut VecDeque<(StatementId, u32)> {
+        let i = usize::from(clamp_class(class));
+        &mut self.backlog[i]
+    }
+
+    /// The bound for a bounded set: class 0 gets its own small reserve.
+    fn bound(&self, base: usize, class: u8) -> usize {
+        if class == 0 {
+            base.saturating_add(self.cfg.class0_reserve)
+        } else {
+            base
+        }
     }
 
     /// Move owed statements whose time has come back to the backlog.
@@ -618,7 +710,7 @@ impl PeerSession {
         for id in due {
             if let Some(o) = self.owed.remove(&id) {
                 if self.backlog_set.insert(id) {
-                    self.backlog.push_back((id, o.attempts));
+                    self.queue_for(o.class).push_back((id, o.attempts));
                 }
             }
         }
@@ -721,6 +813,10 @@ impl PeerSession {
             before: self.cursor,
             last,
             unresolved: items.len(),
+            classes: items
+                .iter()
+                .map(|i| (i.statement_id, clamp_class(i.class)))
+                .collect(),
             yes: Vec::new(),
             more,
         });
@@ -756,12 +852,14 @@ impl PeerSession {
             return;
         };
         let page_before = page.before;
+        let class = page.classes.get(&id).copied().unwrap_or(2);
         match answer {
-            MayReceive::Yes => page.yes.push(id),
+            MayReceive::Yes => page.yes.push((id, class)),
             MayReceive::No(_) => count(a, TOKEN_ADVERTISE_WITHHELD),
             MayReceive::Waiting(_) => {
                 count(a, TOKEN_ADVERTISE_WAITING);
-                if self.retry.len() >= self.cfg.max_retry_set && !self.retry.contains_key(&id) {
+                let retry_bound = self.bound(self.cfg.max_retry_set, class);
+                if self.retry.len() >= retry_bound && !self.retry.contains_key(&id) {
                     // The retry set is full. Keep advancing; remember only the
                     // earliest place to read the feed again from.
                     let from = self
@@ -774,6 +872,7 @@ impl PeerSession {
                 } else {
                     self.retry.entry(id).or_insert(WaitItem {
                         row_id,
+                        class,
                         due_ms: self.now.saturating_add(self.cfg.waiting_retry_ms),
                         attempts: 0,
                         asking: false,
@@ -794,6 +893,12 @@ impl PeerSession {
         self.out_have.extend(page.yes);
         self.cursor = Some(page.last);
         self.feed_more = page.more;
+        if !self.readv_started {
+            self.readv_started = true;
+            self.readv_from = page.before;
+            self.readv_interval = self.cfg.readvertise_ms;
+            self.readv_due = self.now.saturating_add(self.readv_interval);
+        }
         if self.high_water.is_none_or(|h| page.last > h) {
             self.high_water = Some(page.last);
             if self.unrefreshed.is_none() {
@@ -805,8 +910,8 @@ impl PeerSession {
     fn retry_answer(&mut self, id: StatementId, answer: &MayReceive) {
         match answer {
             MayReceive::Yes => {
-                if self.retry.remove(&id).is_some() {
-                    self.out_have.push(id);
+                if let Some(w) = self.retry.remove(&id) {
+                    self.out_have.push((id, w.class));
                 }
             }
             MayReceive::No(_) => {
@@ -826,21 +931,57 @@ impl PeerSession {
         }
     }
 
+    /// Remember what class an advertised statement has, so its row is served
+    /// in class order. Bounded; the oldest is forgotten first.
+    fn note_class(&mut self, id: StatementId, class: u8) {
+        if self.known_class.insert(id, class).is_none() {
+            self.known_order.push_back(id);
+        }
+        while self.known_order.len() > self.cfg.max_known_classes.max(1) {
+            if let Some(old) = self.known_order.pop_front() {
+                self.known_class.remove(&old);
+            }
+        }
+    }
+
     fn flush_haves(&mut self, a: &mut Vec<Action>) {
         if !self.link_up || self.out_have.is_empty() {
             self.out_have.clear();
             return;
         }
         let mut seen = BTreeSet::new();
-        let ids: Vec<frame::StatementId> = std::mem::take(&mut self.out_have)
+        let mut entries: Vec<(StatementId, u8)> = std::mem::take(&mut self.out_have)
             .into_iter()
-            .filter(|id| seen.insert(*id))
-            .map(to_wire)
+            .filter(|(id, _)| seen.insert(*id))
             .collect();
-        for chunk in ids.chunks(self.cfg.max_have_batch) {
-            a.push(Action::Send(Frame::Have {
-                ids: chunk.to_vec(),
-            }));
+        // Lowest class first; the order within a class is kept.
+        entries.sort_by_key(|(_, class)| *class);
+        for (id, class) in &entries {
+            self.note_class(*id, *class);
+        }
+        if self.in_pass {
+            a.push(Action::CountBy {
+                token: TOKEN_READVERTISE_IDS,
+                n: entries.len() as u64,
+            });
+        }
+        for class in 0..=frame::MAX_CLASS {
+            let group: Vec<frame::HaveEntry> = entries
+                .iter()
+                .filter(|(_, c)| *c == class)
+                .map(|(id, c)| frame::HaveEntry {
+                    id: to_wire(*id),
+                    class: *c,
+                })
+                .collect();
+            for chunk in group.chunks(self.cfg.max_have_batch) {
+                a.push(Action::SendClassed {
+                    class,
+                    frame: Frame::Have {
+                        entries: chunk.to_vec(),
+                    },
+                });
+            }
         }
     }
 
@@ -850,31 +991,42 @@ impl PeerSession {
         self.wanted.contains_key(id)
             || self.backlog_set.contains(id)
             || self.owed.contains_key(id)
-            || self.checking.contains(id)
+            || self.checking.contains_key(id)
             || self.given_up.contains(id)
     }
 
-    fn on_have(&mut self, ids: &[frame::StatementId], a: &mut Vec<Action>) {
-        for wire in ids {
-            let id = from_wire(wire);
+    fn on_have(&mut self, entries: &[frame::HaveEntry], a: &mut Vec<Action>) {
+        // The ids are checked class 0 first, so the accord's rows are asked
+        // about before the bound can run out.
+        let mut order: Vec<&frame::HaveEntry> = entries.iter().collect();
+        order.sort_by_key(|e| clamp_class(e.class));
+        for e in order {
+            let id = from_wire(&e.id);
+            let class = clamp_class(e.class);
+            if e.class > frame::MAX_CLASS {
+                count(a, TOKEN_HAVE_CLASS_UNKNOWN);
+            }
             if self.known_want(&id) {
                 continue;
             }
-            if self.pending_wants() >= self.cfg.max_backlog {
+            if self.pending_wants() >= self.bound(self.cfg.max_backlog, class) {
                 count(a, TOKEN_HAVE_DROPPED);
                 continue;
             }
-            self.checking.insert(id);
+            self.checking.insert(id, class);
             a.push(Action::Has { statement_id: id });
         }
     }
 
     fn on_held(&mut self, id: StatementId, has: bool) {
-        if !self.checking.remove(&id) || has {
+        let Some(class) = self.checking.remove(&id) else {
+            return;
+        };
+        if has {
             return;
         }
         if self.backlog_set.insert(id) {
-            self.backlog.push_back((id, 0));
+            self.queue_for(class).push_back((id, 0));
         }
     }
 
@@ -882,54 +1034,100 @@ impl PeerSession {
         if !self.link_up {
             return;
         }
-        let mut ids = Vec::new();
-        let mut held_back = Vec::new();
-        while self.wanted.len() < self.cfg.max_in_flight {
-            let Some((id, attempts)) = self.backlog.pop_front() else {
-                break;
-            };
-            // A first want waits while the owed set is full; a re-want never.
-            if attempts == 0 && self.owed.len() + self.wanted.len() >= self.cfg.max_owed {
-                held_back.push((id, attempts));
-                continue;
+        let mut ids: Vec<(u8, frame::StatementId)> = Vec::new();
+        // Only owed wants that are DUE now hold back a first want; ones
+        // sleeping on a backoff do not (FirstWantsNotStarved).
+        let due_owed = self.owed.values().filter(|o| o.due_ms <= self.now).count();
+        for class in 0..=frame::MAX_CLASS {
+            let i = usize::from(class);
+            let mut held_back = Vec::new();
+            while self.wanted.len() < self.bound(self.cfg.max_in_flight, class) {
+                let Some((id, attempts)) = self.backlog[i].pop_front() else {
+                    break;
+                };
+                // A first want waits while the owed set is full; a re-want
+                // never does.
+                if attempts == 0 && due_owed >= self.bound(self.cfg.max_owed, class) {
+                    held_back.push((id, attempts));
+                    continue;
+                }
+                self.backlog_set.remove(&id);
+                self.wanted.insert(
+                    id,
+                    WantState {
+                        class,
+                        sent_at: self.now,
+                        attempts,
+                        retried: false,
+                        applying: Vec::new(),
+                    },
+                );
+                ids.push((class, to_wire(id)));
             }
-            self.backlog_set.remove(&id);
-            self.wanted.insert(
-                id,
-                WantState {
-                    sent_at: self.now,
-                    attempts,
-                    retried: false,
-                    applying: Vec::new(),
-                },
-            );
-            ids.push(to_wire(id));
-        }
-        for item in held_back.into_iter().rev() {
-            self.backlog.push_front(item);
+            for item in held_back.into_iter().rev() {
+                self.backlog[i].push_front(item);
+            }
         }
         self.send_wants(&ids, a);
     }
 
-    fn send_wants(&self, ids: &[frame::StatementId], a: &mut Vec<Action>) {
-        for chunk in ids.chunks(self.cfg.max_have_batch) {
-            a.push(Action::Send(Frame::Want {
-                ids: chunk.to_vec(),
-            }));
+    /// Send wants, lowest class first, one frame per class run.
+    fn send_wants(&self, ids: &[(u8, frame::StatementId)], a: &mut Vec<Action>) {
+        for class in 0..=frame::MAX_CLASS {
+            let group: Vec<frame::StatementId> = ids
+                .iter()
+                .filter(|(c, _)| *c == class)
+                .map(|(_, id)| *id)
+                .collect();
+            for chunk in group.chunks(self.cfg.max_have_batch) {
+                a.push(Action::SendClassed {
+                    class,
+                    frame: Frame::Want {
+                        ids: chunk.to_vec(),
+                    },
+                });
+            }
         }
     }
 
     /// Owe a statement: want it again after `delay_ms`, with no cap on the
     /// number of tries. At `max_retries` tries the backoff stops doubling and
     /// `mesh_row_slow` fires once.
-    fn owe(&mut self, id: StatementId, attempts: u32, delay_ms: u64, a: &mut Vec<Action>) {
+    fn owe(
+        &mut self,
+        id: StatementId,
+        class: u8,
+        attempts: u32,
+        delay_ms: u64,
+        a: &mut Vec<Action>,
+    ) {
         let attempts = attempts.saturating_add(1);
         if attempts == self.cfg.max_retries {
             count(a, TOKEN_ROW_SLOW);
         }
+        if self.owed.len() >= self.bound(self.cfg.max_owed, class) && !self.owed.contains_key(&id) {
+            // The owed set is full of sleepers. Nothing is dropped: keep the
+            // want in flight and try it again in place at the maximum backoff.
+            let wait = self.cfg.max_retry_ms;
+            self.wanted.insert(
+                id,
+                WantState {
+                    class,
+                    sent_at: self
+                        .now
+                        .saturating_add(wait)
+                        .saturating_sub(self.cfg.want_timeout_ms),
+                    attempts,
+                    retried: false,
+                    applying: Vec::new(),
+                },
+            );
+            return;
+        }
         self.owed.insert(
             id,
             Owed {
+                class,
                 due_ms: self.now.saturating_add(delay_ms),
                 attempts,
                 tried_at: self.now,
@@ -955,13 +1153,14 @@ impl PeerSession {
                 continue;
             }
             let attempts = w.attempts;
+            let class = w.class;
             self.wanted.remove(&id);
             let slow = backoff(
                 self.cfg.min_retry_ms,
                 attempts.saturating_add(1).min(self.cfg.max_retries.max(1)),
                 self.cfg.max_retry_ms,
             );
-            self.owe(id, attempts, delay.max(slow), a);
+            self.owe(id, class, attempts, delay.max(slow), a);
             count(a, TOKEN_ROW_RETRY);
         }
     }
@@ -1001,6 +1200,7 @@ impl PeerSession {
             w.applying.remove(0);
         }
         let attempts = w.attempts;
+        let class = w.class;
         let done = w.applying.is_empty();
         match outcome {
             PutOutcome::Admitted | PutOutcome::AlreadyHeld => {
@@ -1020,7 +1220,7 @@ impl PeerSession {
                     attempts.saturating_add(1).min(self.cfg.max_retries.max(1)),
                     self.cfg.max_retry_ms,
                 );
-                self.owe(id, attempts, delay, a);
+                self.owe(id, class, attempts, delay, a);
                 return;
             }
             PutOutcome::Refused { retryable, .. } => {
@@ -1034,7 +1234,7 @@ impl PeerSession {
                         attempts.saturating_add(1).min(self.cfg.max_retries.max(1)),
                         self.cfg.max_retry_ms,
                     );
-                    self.owe(id, attempts, delay, a);
+                    self.owe(id, class, attempts, delay, a);
                     count(a, TOKEN_ROW_RETRY);
                 } else {
                     self.remember_given_up(id);
@@ -1058,9 +1258,15 @@ impl PeerSession {
             remaining: 0,
             misses: Vec::new(),
         };
-        for wire in ids {
-            let id = from_wire(wire);
-            if self.serving >= self.cfg.max_serving || batch.items.contains_key(&id) {
+        // Lowest class first, so the accord's rows are looked up before the
+        // serving bound can run out. A class the node never advertised is 2.
+        let mut order: Vec<StatementId> = ids.iter().map(from_wire).collect();
+        order.sort_by_key(|id| self.known_class.get(id).copied().unwrap_or(2));
+        for id in order {
+            let class = self.known_class.get(&id).copied().unwrap_or(2);
+            if self.serving >= self.bound(self.cfg.max_serving, class)
+                || batch.items.contains_key(&id)
+            {
                 count(a, TOKEN_SERVE_OVERFLOW);
                 batch.misses.push(id);
                 continue;
@@ -1130,11 +1336,14 @@ impl PeerSession {
                 batch.remaining = batch.remaining.saturating_sub(1);
                 self.serving = self.serving.saturating_sub(1);
             }
-            a.push(Action::Send(Frame::Row {
-                row_id: row_to_wire(row_id),
-                statement_id: to_wire(id),
-                statement: bytes,
-            }));
+            a.push(Action::SendClassed {
+                class: self.known_class.get(&id).copied().unwrap_or(2),
+                frame: Frame::Row {
+                    row_id: row_to_wire(row_id),
+                    statement_id: to_wire(id),
+                    statement: bytes,
+                },
+            });
             self.settle_batch(b, a);
         } else {
             if let Some(batch) = self.batches.get_mut(&b) {
@@ -1172,7 +1381,7 @@ impl PeerSession {
             return;
         }
         match frame {
-            Frame::Have { ids } => self.on_have(ids, a),
+            Frame::Have { entries } => self.on_have(entries, a),
             Frame::Want { ids } => self.on_want(ids, a),
             Frame::Row {
                 row_id,
@@ -1183,7 +1392,13 @@ impl PeerSession {
                 ids,
                 retry_after_ms,
             } => self.on_miss(ids, *retry_after_ms, a),
-            Frame::Hello { .. } | Frame::Request { .. } | Frame::Response { .. } => {
+            Frame::Hello { .. }
+            | Frame::Request { .. }
+            | Frame::Response { .. }
+            | Frame::Sealed { .. }
+            | Frame::SealedAck { .. }
+            | Frame::SealedRecipients { .. }
+            | Frame::Call { .. } => {
                 count(a, TOKEN_FRAME_IGNORED);
             }
         }
@@ -1213,8 +1428,8 @@ impl PeerSession {
         if self.drop_rewind.is_some() {
             note(self.drop_rewind_at.saturating_add(self.cfg.readvertise_ms));
         }
-        if let Some((at, _)) = self.unrefreshed {
-            note(at.saturating_add(self.cfg.readvertise_ms));
+        if self.readv_started {
+            note(self.readv_due);
         }
         t
     }
@@ -1235,6 +1450,9 @@ impl PeerSession {
         self.fill_slots(a);
         self.pump_feed(a);
         self.flush_haves(a);
+        if !self.feed_more && self.page.is_none() && !self.feed_inflight {
+            self.in_pass = false;
+        }
         let wake = self.next_wake();
         if wake != self.last_wake {
             self.last_wake = wake;
@@ -1271,6 +1489,7 @@ mod tests {
     fn fast() -> ReplicateConfig {
         ReplicateConfig {
             readvertise_ms: 2_000,
+            readvertise_max_ms: 8_000,
             want_timeout_ms: 3_000,
             waiting_retry_ms: 500,
             min_retry_ms: 100,
@@ -1382,7 +1601,7 @@ mod tests {
             let store = Arc::clone(&self.n[who].store);
             let peer = self.n[who].s.peer().clone();
             match act {
-                Action::Send(f) => {
+                Action::Send(f) | Action::SendClassed { frame: f, .. } => {
                     let idx = self.sent;
                     self.sent += 1;
                     self.log.push((who, f.clone()));
@@ -1459,6 +1678,9 @@ mod tests {
                     );
                     self.feed(who, Event::StoreChanged);
                 }
+                Action::CountBy { token, n } => {
+                    *self.counts.entry((who, token)).or_default() += usize::try_from(n).unwrap();
+                }
                 Action::Count { token } => {
                     *self.counts.entry((who, token)).or_default() += 1;
                 }
@@ -1510,22 +1732,29 @@ mod tests {
             }
         }
 
-        /// Deliver everything, then tick, until 15 quiet ticks in a row.
+        /// Deliver everything, then tick, until 15 quiet ticks in a row. A
+        /// tick is quiet when nothing but a repeated `Have` was sent: those
+        /// never stop, by design.
         fn settle(&mut self) {
             let mut quiet = 0;
             for _ in 0..4_000 {
+                let mark = self.log.len();
                 self.drain();
                 self.now += 1_000;
                 let now_ms = self.now;
                 self.feed(A, Event::Tick { now_ms });
                 self.feed(B, Event::Tick { now_ms });
-                if self.wire.is_empty() {
+                self.drain();
+                let busy = self.log[mark..]
+                    .iter()
+                    .any(|(_, f)| !matches!(f, Frame::Have { .. }));
+                if busy {
+                    quiet = 0;
+                } else {
                     quiet += 1;
                     if quiet >= 15 {
                         return;
                     }
-                } else {
-                    quiet = 0;
                 }
             }
             panic!("did not settle");
@@ -1580,7 +1809,8 @@ mod tests {
     fn names(f: &Frame, id: StatementId) -> bool {
         let w = to_wire(id);
         match f {
-            Frame::Have { ids } | Frame::Want { ids } | Frame::Miss { ids, .. } => ids.contains(&w),
+            Frame::Have { entries } => entries.iter().any(|e| e.id == w),
+            Frame::Want { ids } | Frame::Miss { ids, .. } => ids.contains(&w),
             Frame::Row { statement_id, .. } => *statement_id == w,
             _ => false,
         }
@@ -1856,7 +2086,7 @@ mod tests {
 
     /// Catches an advertiser that stalls behind permanently Waiting items,
     /// or that loses them when the retry set overflows.
-    /// Spec: EveryWaitingIsRetried; advertising never stalls.
+    /// Model property: AdvertisingNeverStalls, EveryWaitingIsRetried.
     #[test]
     fn a_retry_set_full_of_waiting_items_never_stalls_advertising_and_loses_nothing() {
         let cfg = ReplicateConfig {
@@ -1893,8 +2123,8 @@ mod tests {
 
     /// Catches a want that is dropped on timeout: the want, its retry and the
     /// re-advertised Have are all lost, and the row must still arrive.
-    /// Spec: Converges under loss (Replication.tla, EnvLose); a wanted
-    /// statement is never forgotten.
+    /// Model property: NoAdvertisedRowAbandoned, EveryWaitingIsRetried (a
+    /// wanted statement is never forgotten); Converges under loss.
     #[test]
     fn a_row_arrives_after_its_want_its_retry_and_its_re_advertised_have_are_lost() {
         let mut net = Net::new();
@@ -1922,7 +2152,8 @@ mod tests {
 
     /// Catches a Miss that is given up on: a server that answers Miss six
     /// times and then serves must still deliver the row.
-    /// Spec: a Miss is "not available now", never permanent.
+    /// Model property: NoAdvertisedRowAbandoned (a Miss is "not available
+    /// now", never permanent).
     #[test]
     fn a_server_that_misses_six_times_and_then_serves_still_delivers_the_row() {
         let mut s = PeerSession::new(peer_a(), fast());
@@ -1930,7 +2161,9 @@ mod tests {
         s.on(Event::LinkUp { now_ms: now });
         let id = StatementId([5; 32]);
         let wid = frame::StatementId([5; 32]);
-        let have = Frame::Have { ids: vec![wid] };
+        let have = Frame::Have {
+            entries: vec![frame::HaveEntry { id: wid, class: 2 }],
+        };
         s.on(Event::Frame {
             frame: &have,
             now_ms: now,
@@ -1941,7 +2174,7 @@ mod tests {
         });
         let wants_in = |acts: &[Action]| {
             acts.iter()
-                .filter(|a| matches!(a, Action::Send(Frame::Want { ids }) if ids.contains(&wid)))
+                .filter(|a| matches!(a, Action::SendClassed { frame: Frame::Want { ids }, .. } if ids.contains(&wid)))
                 .count()
         };
         let mut slow = 0;
@@ -2137,5 +2370,363 @@ mod tests {
         let wants = net.wants_naming(B, stuck_id);
         assert!((2..=60).contains(&wants), "{wants}");
         assert!(net.n[B].store.counters().waiting <= 60);
+    }
+
+    /// Catches a re-advertisement that stops after one copy: with the first
+    /// THREE `Have`s that name a row lost, the row must still arrive, because
+    /// a peer that holds a row never answers a `Have` so a lost one cannot be
+    /// told from an unwanted one.
+    /// Model property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_row_still_arrives_when_the_first_three_haves_naming_it_are_lost() {
+        let mut net = Net::new();
+        let (id, _) = net.put(A, b"advertised and lost");
+        net.rules.push(DropRule {
+            from: A,
+            want: false,
+            id,
+            skip: 0,
+            remaining: 3,
+        });
+        net.link_up();
+        net.run_ticks(60);
+        assert!(net.ids(B).contains(&id));
+        let haves = net
+            .log
+            .iter()
+            .filter(|(w, f)| *w == A && matches!(f, Frame::Have { .. }) && names(f, id))
+            .count();
+        assert!(haves >= 4, "{haves}");
+        // The interval is capped, so a long quiet session sends a bounded
+        // number of copies: not zero, not one per tick.
+        assert!(haves <= 20, "{haves}");
+    }
+
+    /// Catches long-sleeping owed wants that starve first wants for new rows.
+    /// More statements wait forever than `max_owed` holds; 20 new rows must
+    /// still all be wanted and arrive, and nothing is dropped.
+    /// Model property: FirstWantsNotStarved.
+    #[test]
+    fn statements_that_wait_forever_do_not_starve_first_wants_for_new_rows() {
+        let cfg = ReplicateConfig {
+            max_owed: 3,
+            min_retry_ms: 200_000,
+            max_retry_ms: 300_000,
+            ..fast()
+        };
+        let mut net = Net::with(IdRule::Sha256, fast(), cfg);
+        let never = net.n[A].store.ids_for(b"never arrives").unwrap().1;
+        let mut stuck = Vec::new();
+        for i in 0..6u8 {
+            let bytes = [b's', i, 9];
+            let row = net.n[A].store.ids_for(&bytes).unwrap().1;
+            net.n[B]
+                .store
+                .wait_until(row, crate::store_port::WaitKind::MissingRow(never));
+            stuck.push(net.put(A, &bytes).0);
+        }
+        net.link_up();
+        net.run_ticks(15);
+        for i in 0..20u8 {
+            net.put(A, &[b'n', i, 3]);
+        }
+        net.run_ticks(40);
+        assert_eq!(net.ids(B).len(), 20, "all the new rows arrive");
+        assert!(net.max_owed[B] <= 3, "{}", net.max_owed[B]);
+        // Every stuck statement is still owed or in flight: none was dropped.
+        assert_eq!(net.n[B].s.owed() + net.n[B].s.in_flight(), 6);
+        for id in stuck {
+            assert!(net.wants_naming(B, id) >= 1);
+        }
+    }
+
+    fn item(n: u8, class: u8) -> FeedItem {
+        FeedItem {
+            cursor: Cursor {
+                admitted_us: i64::from(n),
+                statement_id: [n; 32],
+            },
+            statement_id: StatementId([n; 32]),
+            row_id: RowId([n; 32]),
+            class,
+        }
+    }
+
+    fn classed(acts: &[Action]) -> Vec<(u8, Frame)> {
+        acts.iter()
+            .filter_map(|a| match a {
+                Action::SendClassed { class, frame } => Some((*class, frame.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Run a fresh session up to the point where a page of `items` is
+    /// advertised (every item answered `Yes`), returning its actions.
+    fn advertise(cfg: ReplicateConfig, items: &[FeedItem]) -> (PeerSession, Vec<Action>) {
+        let mut s = PeerSession::new(peer_a(), cfg);
+        s.on(Event::LinkUp { now_ms: 0 });
+        let mut out = s.on(Event::FeedPage {
+            items: items.to_vec(),
+            more: false,
+        });
+        let mut all = Vec::new();
+        for it in items {
+            all.extend(s.on(Event::MayReceive {
+                statement_id: it.statement_id,
+                row_id: it.row_id,
+                answer: MayReceive::Yes,
+            }));
+        }
+        out.extend(all);
+        (s, out)
+    }
+
+    /// Catches Have batches that go out in feed order, so a class 2 batch
+    /// leaves before the accord's rows. Property: RequiredBeforeAnyWalk (the
+    /// model owes it).
+    #[test]
+    fn within_a_page_the_have_batches_go_out_lowest_class_first() {
+        let (_, acts) = advertise(
+            fast(),
+            &[item(1, 2), item(2, 1), item(3, 0), item(4, 2), item(5, 0)],
+        );
+        let haves: Vec<(u8, usize)> = classed(&acts)
+            .into_iter()
+            .filter_map(|(c, f)| match f {
+                Frame::Have { entries } => {
+                    assert!(entries.iter().all(|e| e.class == c));
+                    Some((c, entries.len()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(haves, vec![(0, 2), (1, 1), (2, 2)]);
+    }
+
+    /// Catches pending wants sent in arrival order, and an unknown class byte
+    /// that is neither clamped nor counted. Property: RequiredBeforeAnyWalk.
+    #[test]
+    fn wants_are_checked_and_sent_lowest_class_first_and_an_unknown_class_is_read_as_2() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let entry = |n: u8, class: u8| frame::HaveEntry {
+            id: frame::StatementId([n; 32]),
+            class,
+        };
+        let have = Frame::Have {
+            entries: vec![entry(1, 2), entry(2, 0), entry(3, 1), entry(4, 9)],
+        };
+        let acts = s.on(Event::Frame {
+            frame: &have,
+            now_ms: 0,
+        });
+        let asked: Vec<u8> = acts
+            .iter()
+            .filter_map(|a| match a {
+                Action::Has { statement_id } => Some(statement_id.0[0]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, vec![2, 3, 1, 4], "class 0, 1, then 2 (in order)");
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_HAVE_CLASS_UNKNOWN
+        }));
+        let mut wants = Vec::new();
+        for n in [2u8, 3, 1, 4] {
+            wants.extend(classed(&s.on(Event::Held {
+                statement_id: StatementId([n; 32]),
+                has: false,
+            })));
+        }
+        // The slots fill in class order on the next event.
+        wants.extend(classed(&s.on(Event::StoreChanged)));
+        let order: Vec<u8> = wants.iter().map(|(c, _)| *c).collect();
+        assert_eq!(order, vec![0, 1, 2, 2], "{wants:?}");
+        let last = wants.last().map(|(c, _)| *c);
+        assert_eq!(last, Some(2), "the unknown class 9 was read as class 2");
+    }
+
+    /// Catches a class 0 row held behind bounds full of class 2 work: the
+    /// backlog, the in-flight set and the owed set are all full, and a class 0
+    /// row is still asked about, wanted and applied.
+    /// Property: RequiredBeforeAnyWalk.
+    #[test]
+    fn with_every_bound_full_of_class_2_work_a_class_0_row_is_still_wanted_and_applied() {
+        let cfg = ReplicateConfig {
+            max_in_flight: 2,
+            max_backlog: 4,
+            max_owed: 1,
+            class0_reserve: 2,
+            ..fast()
+        };
+        let mut s = PeerSession::new(peer_a(), cfg);
+        s.on(Event::LinkUp { now_ms: 0 });
+        let entry = |n: u8, class: u8| frame::HaveEntry {
+            id: frame::StatementId([n; 32]),
+            class,
+        };
+        let have = Frame::Have {
+            entries: (1..=8).map(|n| entry(n, 2)).collect(),
+        };
+        let acts = s.on(Event::Frame {
+            frame: &have,
+            now_ms: 0,
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_HAVE_DROPPED
+        }));
+        for n in 1..=8u8 {
+            s.on(Event::Held {
+                statement_id: StatementId([n; 32]),
+                has: false,
+            });
+        }
+        assert_eq!(s.in_flight(), 2, "class 2 is at its in-flight bound");
+        // Now the class 0 row.
+        let zero = Frame::Have {
+            entries: vec![entry(100, 0)],
+        };
+        let acts = s.on(Event::Frame {
+            frame: &zero,
+            now_ms: 1,
+        });
+        assert!(acts.contains(&Action::Has {
+            statement_id: StatementId([100; 32])
+        }));
+        let acts = s.on(Event::Held {
+            statement_id: StatementId([100; 32]),
+            has: false,
+        });
+        assert!(
+            classed(&acts)
+                .iter()
+                .any(|(c, f)| *c == 0 && matches!(f, Frame::Want { ids } if ids.len() == 1)),
+            "{acts:?}"
+        );
+        assert_eq!(s.in_flight(), 3);
+        let row = Frame::Row {
+            row_id: frame::RowId([100; 32]),
+            statement_id: frame::StatementId([100; 32]),
+            statement: Arc::from(&b"accord row"[..]),
+        };
+        let acts = s.on(Event::Frame {
+            frame: &row,
+            now_ms: 2,
+        });
+        assert!(acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+    }
+
+    /// Catches an advertise retry set that drops a class 0 Waiting item
+    /// because class 2 items fill it. Property: RequiredBeforeAnyWalk.
+    #[test]
+    fn a_waiting_class_0_item_keeps_its_retry_slot_when_class_2_items_fill_the_set() {
+        let cfg = ReplicateConfig {
+            max_retry_set: 1,
+            class0_reserve: 1,
+            ..fast()
+        };
+        let mut s = PeerSession::new(peer_a(), cfg);
+        s.on(Event::LinkUp { now_ms: 0 });
+        let items = vec![item(1, 2), item(2, 2), item(3, 0)];
+        s.on(Event::FeedPage {
+            items: items.clone(),
+            more: false,
+        });
+        for it in &items {
+            s.on(Event::MayReceive {
+                statement_id: it.statement_id,
+                row_id: it.row_id,
+                answer: MayReceive::Waiting(crate::store_port::WaitKind::Other(Arc::from("w"))),
+            });
+        }
+        assert_eq!(s.waiting(), 2, "one class 2 item and the class 0 item");
+        // The class 0 item becomes Yes: it is advertised in class 0.
+        let acts = s.on(Event::StoreChanged);
+        let acts2 = s.on(Event::MayReceive {
+            statement_id: StatementId([3; 32]),
+            row_id: RowId([3; 32]),
+            answer: MayReceive::Yes,
+        });
+        let sent: Vec<(u8, Frame)> = classed(&acts).into_iter().chain(classed(&acts2)).collect();
+        assert!(
+            sent.iter().any(|(c, f)| *c == 0
+                && matches!(f, Frame::Have { entries } if entries.iter().any(|e| e.id.0 == [3; 32] && e.class == 0))),
+            "{sent:?}"
+        );
+    }
+
+    /// Catches a serving bound that makes a class 0 row wait behind class 2
+    /// rows: the wants are looked up lowest class first, and class 0 has its
+    /// own reserve. Property: RequiredBeforeAnyWalk.
+    #[test]
+    fn a_want_is_served_lowest_class_first_and_a_row_goes_out_in_its_class() {
+        let cfg = ReplicateConfig {
+            max_serving: 1,
+            class0_reserve: 1,
+            ..fast()
+        };
+        let (mut s, _) = advertise(cfg, &[item(1, 2), item(2, 2), item(3, 0)]);
+        let want = Frame::Want {
+            ids: vec![
+                frame::StatementId([1; 32]),
+                frame::StatementId([2; 32]),
+                frame::StatementId([3; 32]),
+            ],
+        };
+        let acts = s.on(Event::Frame {
+            frame: &want,
+            now_ms: 1,
+        });
+        let gets: Vec<u8> = acts
+            .iter()
+            .filter_map(|a| match a {
+                Action::Get { statement_id } => Some(statement_id.0[0]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            gets,
+            vec![3],
+            "class 0 first; the bound of 1 holds class 2 back"
+        );
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_SERVE_OVERFLOW
+        }));
+        let st = |n: u8| Statement {
+            statement_id: StatementId([n; 32]),
+            row_id: RowId([n; 32]),
+            bytes: Arc::from(&b"x"[..]),
+        };
+        s.on(Event::Statement {
+            statement_id: StatementId([3; 32]),
+            found: Some(st(3)),
+        });
+        let acts = s.on(Event::MayReceive {
+            statement_id: StatementId([3; 32]),
+            row_id: RowId([3; 32]),
+            answer: MayReceive::Yes,
+        });
+        let rows = classed(&acts);
+        assert!(
+            matches!(rows.as_slice(), [(0, Frame::Row { .. })]),
+            "{rows:?}"
+        );
+    }
+
+    /// Catches a repeating re-advertisement whose cost is invisible: each
+    /// pass is counted and so are the ids it sends, so an operator sees what
+    /// a long session spends. Model property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn each_re_advertisement_pass_and_the_ids_it_sends_are_counted() {
+        let mut net = Net::new();
+        for i in 0..3u8 {
+            net.put(A, &[b'p', i, 1]);
+        }
+        net.link_up();
+        net.run_ticks(60);
+        let passes = net.count(A, TOKEN_READVERTISE_PASS);
+        assert!(passes >= 3, "{passes}");
+        assert_eq!(net.count(A, TOKEN_READVERTISE_IDS), 3 * passes);
     }
 }

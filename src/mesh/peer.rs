@@ -1513,6 +1513,9 @@ pub struct LinkUp {
     /// The id both ends derived for this link ([`link_id`]); the same at
     /// both ends.
     pub link_id: Option<[u8; 16]>,
+    /// The link's handshake transcript hash, kept current by the driver (it
+    /// changes at a promotion). The signing context of a join request.
+    pub transcript: watch::Receiver<Option<[u8; 32]>>,
     /// Frames that arrived, in order. Closed when the link is.
     pub frames_in: mpsc::Receiver<Inbound>,
     /// Frames to seal and send. Dropping it does not close the link.
@@ -1521,9 +1524,6 @@ pub struct LinkUp {
     pub state: watch::Receiver<LinkState>,
     /// The link's media endpoint, when the link layer carries datagrams.
     pub media: Option<LinkMedia>,
-    /// The link's handshake transcript hash, the signing context of a join
-    /// request. It changes at a promotion; `None` once the link is closed.
-    pub transcript: watch::Receiver<Option<[u8; 32]>>,
 }
 
 /// Why [`run_links`] could not start.
@@ -1838,12 +1838,6 @@ pub async fn run_links_full(
                 // already queued.
                 tasks.remove(&link);
             }
-            // Direct-path upgrades are the dial policy's to answer; the link
-            // layer refuses a proposal nobody answers in time.
-            LinkEvent::DirectRequested { .. }
-            | LinkEvent::DirectUp { .. }
-            | LinkEvent::DirectFailed { .. }
-            | LinkEvent::DirectDown { .. } => {}
             LinkEvent::Announce {
                 destination,
                 app_data,
@@ -1855,6 +1849,12 @@ pub async fn run_links_full(
                     });
                 }
             }
+            // The direct-path surface is not driven here: not mine, counted
+            // and ignored. An unanswered request is refused by the layer.
+            LinkEvent::DirectRequested { .. }
+            | LinkEvent::DirectUp { .. }
+            | LinkEvent::DirectFailed { .. }
+            | LinkEvent::DirectDown { .. } => stats.bump("mesh_peer_direct_event_ignored"),
         }
     }
 }
@@ -2184,11 +2184,11 @@ impl LinkTask {
             destination: self.session.peer_destination(),
             initiator: self.session.is_initiator(),
             link_id: self.session.link_id().map(|l| l.0),
+            transcript: tr_rx,
             frames_in: in_rx,
             frames_out: out_tx,
             state: state_rx,
             media,
-            transcript: tr_rx,
         };
         if self.up.send(handed).await.is_err() {
             self.bump("mesh_peer_no_listener");
