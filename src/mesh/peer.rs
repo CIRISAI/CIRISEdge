@@ -144,7 +144,9 @@ use super::media::{
     SharedSeal, MEDIA_IN_CAPACITY,
 };
 use super::metrics::Recorder;
+use super::pace::{PaceOut, Queued};
 use super::seal::{Lane, LinkSeal, SealError};
+use super::wire::pacer::LinkPacers;
 use crate::store_port::{
     NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
 };
@@ -704,6 +706,18 @@ impl LinkSession {
     /// [`PeerError::NotKeyed`], [`PeerError::UnattributedFrame`],
     /// [`PeerError::Encode`], [`PeerError::Seal`].
     pub fn seal_frame(&mut self, f: &Frame) -> Result<Vec<u8>, PeerError> {
+        let bytes = self.prepare_frame(f)?;
+        self.seal_bytes(&bytes)
+    }
+
+    /// Check that `f` may be sent now and encode it, without sealing: the
+    /// pacer holds the plaintext and the runtime seals it when it is released,
+    /// so the seal's counter order is the wire order.
+    ///
+    /// # Errors
+    /// [`PeerError::NotKeyed`], [`PeerError::UnattributedFrame`],
+    /// [`PeerError::NotYetAttributed`], [`PeerError::Encode`].
+    pub fn prepare_frame(&mut self, f: &Frame) -> Result<Vec<u8>, PeerError> {
         if matches!(self.state, LinkState::Closed { .. }) {
             return Err(PeerError::NotKeyed);
         }
@@ -731,8 +745,15 @@ impl LinkSession {
                 PeerError::UnattributedFrame
             });
         }
-        let bytes = f.encode().map_err(PeerError::Encode)?;
-        self.seal_bytes(&bytes)
+        f.encode().map_err(PeerError::Encode)
+    }
+
+    /// Seal bytes [`Self::prepare_frame`] gave, on the Channel lane.
+    ///
+    /// # Errors
+    /// [`PeerError::NotKeyed`], [`PeerError::Seal`].
+    pub fn seal_plain(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PeerError> {
+        self.seal_bytes(plaintext)
     }
 
     fn seal_bytes(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PeerError> {
@@ -1794,6 +1815,7 @@ pub async fn run_links_with(
         admit: None,
         direct: None,
         anchors: None,
+        pacing: None,
     };
     run_links_full(node, layer, store, up, cfg, stats, opts).await
 }
@@ -1840,6 +1862,30 @@ pub struct RunOptions {
     pub direct: Option<DirectSink>,
     /// Contact-code dials in flight. `None`: no dial is a code dial.
     pub anchors: Option<AnchorSink>,
+    /// The pacer: offered frames wait here and are sealed when released.
+    pub pacing: Option<Pacing>,
+}
+
+/// Where released units go: one channel per paced link.
+pub type PaceRoutes =
+    Arc<Mutex<std::collections::HashMap<LinkHandle, mpsc::UnboundedSender<Queued>>>>;
+
+/// The runtime's pacer, as a link task reaches it. Offering takes the lock for
+/// a few statements and never awaits.
+#[derive(Clone)]
+pub struct Pacing {
+    /// The pacers, one per link, behind one short lock.
+    pub pacers: Arc<Mutex<LinkPacers>>,
+    /// Where each paced link receives what the pacer releases.
+    pub routes: PaceRoutes,
+    /// Wakes the pacer's task when a unit has been offered.
+    pub wake: Arc<tokio::sync::Notify>,
+}
+
+impl std::fmt::Debug for Pacing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pacing { .. }")
+    }
 }
 
 /// The contact-code dial book, as the link loop holds it (a newtype so the
@@ -1890,6 +1936,7 @@ pub async fn run_links_full(
         admit,
         direct,
         anchors,
+        pacing,
     } = opts;
     let gate = admit.map(|c| AdmissionGate::new(c, layer.clone(), stats.clone()));
     let mut admit_tick = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -1966,6 +2013,9 @@ pub async fn run_links_full(
                     adm_done: false,
                     wall: wall.clone(),
                     anchors: anchors.clone(),
+                    pacing: pacing.clone(),
+                    pace_slot: Arc::new(tokio::sync::Mutex::new(None)),
+                    paced: false,
                     held_hello: None,
                     hello_released: false,
                 };
@@ -2082,6 +2132,11 @@ struct LinkTask {
     adm_done: bool,
     wall: Arc<dyn Clock>,
     anchors: Option<AnchorSink>,
+    pacing: Option<Pacing>,
+    /// What the pacer releases for this link arrives here.
+    pace_slot: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Queued>>>>,
+    /// This link is in the pacer's table.
+    paced: bool,
     /// A plain Hello a code dial holds until the store answers.
     held_hello: Option<Vec<u8>>,
     /// The held Hello was let through: do not ask again.
@@ -2109,6 +2164,7 @@ impl LinkTask {
         )
         .await;
         let mut shutdown = self.shutdown.take();
+        let pace_slot = Arc::clone(&self.pace_slot);
         while !self.done {
             tokio::select! {
                 () = wait_shutdown(&mut shutdown) => {
@@ -2131,6 +2187,11 @@ impl LinkTask {
                     Some(f) => self.send_frame(&f).await,
                     None => out_rx = None,
                 },
+                released = pace_recv(&pace_slot) => {
+                    if let Some(q) = released {
+                        self.send_paced(q).await;
+                    }
+                },
                 _ = ticker.tick() => self.pump(Owned::Tick, start, &mut out_rx).await,
             }
         }
@@ -2143,6 +2204,18 @@ impl LinkTask {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.link);
         self.stats.link_closed(self.link);
+        // HOOKUP pacer: the link closed; what it still held is released.
+        if let Some(p) = &self.pacing {
+            p.routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.link);
+            let _ = p
+                .pacers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .on_link_closed(self.link);
+        }
         // HOOKUP anchor: the link closed.
         if let Some(a) = &self.anchors {
             a.0.on_closed(self.link);
@@ -2212,6 +2285,15 @@ impl LinkTask {
     }
 
     async fn send_frame(&mut self, f: &Frame) {
+        // HOOKUP pacer: a frame from the layer above is offered to the pacer
+        // as plaintext and sealed only when it is released.
+        if self.paced {
+            match self.session.prepare_frame(f) {
+                Ok(plain) => self.offer_paced(f, plain).await,
+                Err(e) => self.send_failed(&e).await,
+            }
+            return;
+        }
         match self.session.seal_frame(f) {
             Ok(bytes) => {
                 self.send_checked(bytes).await;
@@ -2226,6 +2308,48 @@ impl LinkTask {
                     }
                 }
             }
+        }
+    }
+
+    async fn send_failed(&mut self, e: &PeerError) {
+        self.refuse(e.token());
+        if let PeerError::Seal(s) = e {
+            if s.closes_link() {
+                self.bump("mesh_peer_send_seal_failed");
+                self.layer.close(self.link).await;
+                self.done = true;
+            }
+        }
+    }
+
+    /// Offer one prepared frame to the pacer; send what it releases at once.
+    async fn offer_paced(&mut self, f: &Frame, plain: Vec<u8>) {
+        let Some(p) = self.pacing.clone() else { return };
+        let class = super::wire::pacer::class_of_frame(f);
+        let now = self.wall.now_ms();
+        let offered = p
+            .pacers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offer(now, self.link, class, Arc::from(plain), None, None);
+        match offered {
+            Ok(Some(PaceOut::Send(q))) => self.send_paced(q).await,
+            Ok(Some(PaceOut::Drop { why, .. })) => self.refuse(why),
+            Ok(Some(PaceOut::Wake(_)) | None) => {}
+            Err(e) => self.refuse(e.token()),
+        }
+        p.wake.notify_one();
+    }
+
+    /// Seal and send one unit the pacer released for this link.
+    async fn send_paced(&mut self, q: Queued) {
+        match q.lane {
+            super::pace::Lane::Channel => match self.session.seal_plain(&q.bytes) {
+                Ok(b) => self.send_checked(b).await,
+                Err(e) => self.send_failed(&e).await,
+            },
+            // The datagram lane is the call's (see the media port).
+            super::pace::Lane::Datagram => self.bump("mesh_pacer_datagram_unrouted"),
         }
     }
 
@@ -2487,6 +2611,28 @@ impl LinkTask {
         let (state_tx, state_rx) = watch::channel(self.session.state().clone());
         self.frames_in = Some(in_tx);
         self.state_tx = Some(state_tx);
+        // HOOKUP pacer: the link comes up with the profile its layer reports.
+        if let Some(p) = self.pacing.clone() {
+            let profile = self.layer.link_profile(self.link);
+            let now = self.wall.now_ms();
+            let up = p
+                .pacers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .on_link_up(now, self.link, profile);
+            match up {
+                Ok(()) => {
+                    let (tx, prx) = mpsc::unbounded_channel();
+                    p.routes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(self.link, tx);
+                    *self.pace_slot.lock().await = Some(prx);
+                    self.paced = true;
+                }
+                Err(e) => self.bump(e.token()),
+            }
+        }
         let (reason_tx, reason_rx) = watch::channel(self.reason);
         self.reason_tx = Some(reason_tx);
         let (tr_tx, tr_rx) = watch::channel(self.session.transcript());
@@ -2561,6 +2707,18 @@ fn route_datagram(sinks: &Sinks, stats: &PeerStats, d: &Datagram) {
 
 async fn recv_datagram(rx: &mut Option<mpsc::Receiver<Datagram>>) -> Option<Datagram> {
     match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next unit the pacer released for this link; never ready while the link
+/// is not paced.
+async fn pace_recv(
+    slot: &tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Queued>>>,
+) -> Option<Queued> {
+    let mut g = slot.lock().await;
+    match g.as_mut() {
         Some(r) => r.recv().await,
         None => std::future::pending().await,
     }

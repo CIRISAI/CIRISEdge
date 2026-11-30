@@ -62,6 +62,7 @@ use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
 use super::metrics::Recorder;
+use super::peer::PaceRoutes;
 use super::peer::{
     run_links_full, Inbound, LinkMedia, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats,
     RunOptions, SessionConfig,
@@ -77,6 +78,8 @@ use super::wire::anchor::{
     DEFAULT_OWNER_WAIT_MS,
 };
 use super::wire::direct::{CountFn, DirectNotice, DirectWire, DirectWireConfig};
+use super::wire::hidden::{HeldKey, Hidden, HiddenReport, HiddenResolve};
+use super::wire::pacer::{LinkPacers, PacerConfig, PacerStats};
 use super::wire::pairing::{PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent};
 use crate::store_port::{
     ContactCode, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
@@ -185,6 +188,11 @@ pub struct WireConfig {
     pub code_dial_owner_wait_ms: u64,
     /// Most code dials kept at once.
     pub code_dials_max: usize,
+    /// Hidden groups, built by the host. `None` (and `enabled: false`) is off
+    /// ([`wire::hidden`](super::wire::hidden)).
+    pub hidden: Option<Arc<Hidden>>,
+    /// The pacer and the budget ([`wire::pacer`](super::wire::pacer)).
+    pub pacer: PacerConfig,
 }
 
 impl Default for WireConfig {
@@ -195,6 +203,8 @@ impl Default for WireConfig {
             pairing: PairingConfig::default(),
             code_dial_owner_wait_ms: DEFAULT_OWNER_WAIT_MS,
             code_dials_max: DEFAULT_MAX_DIALS,
+            hidden: None,
+            pacer: PacerConfig::default(),
         }
     }
 }
@@ -463,6 +473,10 @@ struct Shared {
     accord_budget: AccordBudgetHook,
     direct: Option<Arc<DirectWire>>,
     anchors: Arc<CodeAnchors>,
+    hidden: Option<Arc<Hidden>>,
+    pacers: Arc<Mutex<LinkPacers>>,
+    pace_routes: PaceRoutes,
+    pace_wake: Arc<tokio::sync::Notify>,
     own_kid: [u8; 32],
     pairing: Mutex<PairingBook>,
     pairing_tx: mpsc::Sender<PairingEvent>,
@@ -694,6 +708,10 @@ impl Mesh {
             accord_budget: AccordBudgetHook::new(wire.accord_budget),
             direct: direct.clone(),
             anchors: Arc::clone(&anchors),
+            hidden: wire.hidden.clone(),
+            pacers: Arc::new(Mutex::new(LinkPacers::new(wire.pacer))),
+            pace_routes: Arc::new(Mutex::new(HashMap::new())),
+            pace_wake: Arc::new(tokio::sync::Notify::new()),
             own_kid,
             pairing: Mutex::new(PairingBook::new(wire.pairing)),
             pairing_tx,
@@ -732,6 +750,11 @@ impl Mesh {
                 admit: Some(admit),
                 direct: direct.clone().map(super::peer::DirectSink),
                 anchors: Some(super::peer::AnchorSink(Arc::clone(&sh.anchors))),
+                pacing: Some(super::peer::Pacing {
+                    pacers: Arc::clone(&sh.pacers),
+                    routes: Arc::clone(&sh.pace_routes),
+                    wake: Arc::clone(&sh.pace_wake),
+                }),
             };
             let (layer, store) = (layer.clone(), store.clone());
             let cfg = session;
@@ -745,6 +768,8 @@ impl Mesh {
                 }
             });
         }
+        // HOOKUP pacer: the one task that releases what the pacers hold.
+        sh.spawn(pace_loop(Arc::clone(&sh), shutdown_rx.clone()));
         // HOOKUP direct: the task, and the notices it sends the runtime.
         if let Some(task) = direct_task {
             sh.spawn(task.run());
@@ -881,6 +906,15 @@ async fn dial_loop(
             },
             _ = ticker.tick() => {
                 sh.rec.sweep();
+                // HOOKUP hidden: keys whose overlap ended retire.
+                if let Some(h) = &sh.hidden {
+                    let now = sh.clock.now_ms();
+                    if h.poll_timeout().is_some_and(|t| now >= t) {
+                        for t in h.on_tick(now).counts {
+                            sh.rec.count(t, Scope::Node);
+                        }
+                    }
+                }
                 // HOOKUP pairing: codes the host left undecided expire.
                 let due = sh
                     .pairing
@@ -991,6 +1025,72 @@ fn idle_covers(idle: Duration, longest_keepalive_ms: u64) -> bool {
     idle >= Duration::from_millis(longest_keepalive_ms).saturating_add(tick * 2)
 }
 
+/// The pacer's one task: release what the pacers hold when it is due, push
+/// the egress levers every observe tick, and sleep until the next wake or an
+/// offer. Released units go to their link's task, which seals them in order.
+async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
+    use super::pace::{PaceOut, OBSERVE_EVERY_MS};
+    let mut observe = tokio::time::interval(Duration::from_millis(OBSERVE_EVERY_MS));
+    observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let now = sh.clock.now_ms();
+        let polled = sh
+            .pacers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .poll(now);
+        for out in polled.out {
+            match out {
+                PaceOut::Send(q) => {
+                    let route = sh
+                        .pace_routes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&q.link)
+                        .cloned();
+                    match route {
+                        Some(tx) => {
+                            let link = q.link;
+                            if tx.send(q).is_err() {
+                                sh.rec.count("mesh_pacer_route_closed", Scope::Link(link));
+                            }
+                        }
+                        None => sh.rec.count("mesh_pacer_link_unknown", Scope::Node),
+                    }
+                }
+                PaceOut::Drop { item, why } => {
+                    // Counted by the pacer's own name; not a refusal of a peer.
+                    sh.rec.count(why, sh.scope_of(item.link));
+                }
+                PaceOut::Wake(_) => {}
+            }
+        }
+        let wait = polled
+            .wake_at
+            .map_or(1_000, |t| t.saturating_sub(now))
+            .max(1);
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(wait)) => {}
+            () = sh.pace_wake.notified() => {}
+            _ = observe.tick() => {
+                let levers = sh
+                    .pacers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .on_tick(sh.clock.now_ms(), sh.layer.egress_age_ms());
+                if let Some(l) = levers {
+                    sh.layer.set_egress(l.rate_bps, l.floor_bps, l.media_age_bound_ms);
+                }
+            }
+            r = shutdown.changed() => {
+                if r.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// What the direct-link wire tells the runtime: a path change goes to the dial
 /// policy (not a close, no backoff); a re-profile is counted here (the
 /// replication session and the media port read the part size live).
@@ -1004,8 +1104,15 @@ fn direct_notice(sh: &Arc<Shared>, n: DirectNotice) {
             });
             sh.rec.count("mesh_node_path_changed", sh.scope_of(link));
         }
-        DirectNotice::Reprofile { link, .. } => {
-            // HOOKUP pacer / blob: re-read the link's profile and piece size here.
+        DirectNotice::Reprofile { link, profile, .. } => {
+            // HOOKUP pacer: the path moved, so the budget forgets the old
+            // path's estimate and reads the new profile. (The blob plane's
+            // piece size is re-read here too, when it is wired.)
+            sh.pacers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .on_path_changed(sh.clock.now_ms(), link, profile);
+            sh.pace_wake.notify_one();
             sh.rec.count("mesh_node_reprofile", sh.scope_of(link));
         }
     }
@@ -1950,6 +2057,42 @@ impl MeshHandle {
         self.sh.rec.totals()
     }
 
+    /// Hidden groups: the host installed, dropped or rotated a room key. The
+    /// call diffs against what the node holds. A no-op while hidden groups
+    /// are off.
+    pub fn hidden_sync_room(&self, room: &str, held: &[HeldKey]) -> HiddenReport {
+        let Some(h) = &self.sh.hidden else {
+            return HiddenReport::default();
+        };
+        let report = h.sync_room(self.sh.clock.now_ms(), room, held);
+        for t in &report.counts {
+            self.sh.rec.count(t, Scope::Node);
+        }
+        report
+    }
+
+    /// Hidden groups: the host left a room.
+    pub fn hidden_leave_room(&self, room: &str) -> HiddenReport {
+        let Some(h) = &self.sh.hidden else {
+            return HiddenReport::default();
+        };
+        let report = h.leave_room(self.sh.clock.now_ms(), room);
+        for t in &report.counts {
+            self.sh.rec.count(t, Scope::Node);
+        }
+        report
+    }
+
+    /// Hidden groups: the addresses to try for a peer of a room, from held keys
+    /// only. Sends nothing.
+    #[must_use]
+    pub fn hidden_resolve(&self, room: &str, peer: &PeerRef, round: usize) -> HiddenResolve {
+        match &self.sh.hidden {
+            Some(h) => h.resolve(room, peer, round),
+            None => HiddenResolve::Miss(crate::mesh::hidden::resolve::Miss::NoKey),
+        }
+    }
+
     /// Dial a contact code. The dial is registered with the book before this
     /// returns, so the plain Hello that follows is held until the store has
     /// said the code's node and route are the ones the code names.
@@ -2030,6 +2173,16 @@ impl MeshHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// What the pacers counted: unknown links, a full table, path changes.
+    #[must_use]
+    pub fn pacer_stats(&self) -> PacerStats {
+        self.sh
+            .pacers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats()
     }
 
     /// Links on a punched path now (0 without the direct-link wire).
