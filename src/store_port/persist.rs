@@ -55,7 +55,8 @@ const PAGE_CAP: usize = 999;
 pub struct PersistStore {
     engine: Arc<Engine>,
     non_row_skipped: AtomicU64,
-    route_several: AtomicU64,
+    route_contested: AtomicU64,
+    destination_ambiguous: AtomicU64,
 }
 
 /// Counters the adapter keeps.
@@ -65,9 +66,10 @@ pub struct PersistCounters {
     /// id). A skipped statement at the tail of what a caller has read is
     /// seen again, and counted again, on the next call.
     pub store_port_feed_non_row_skipped: u64,
-    /// Route reads that found more than one live route row. The adapter
-    /// answers `None` for those and never picks one.
-    pub store_port_route_several: u64,
+    /// Route reads that found contested rows. Never resolved to one.
+    pub store_port_route_contested: u64,
+    /// Destination reads that found more than one node. Never picked.
+    pub store_port_destination_ambiguous: u64,
 }
 
 impl PersistStore {
@@ -76,7 +78,8 @@ impl PersistStore {
         Self {
             engine,
             non_row_skipped: AtomicU64::new(0),
-            route_several: AtomicU64::new(0),
+            route_contested: AtomicU64::new(0),
+            destination_ambiguous: AtomicU64::new(0),
         }
     }
 
@@ -84,7 +87,8 @@ impl PersistStore {
     pub fn counters(&self) -> PersistCounters {
         PersistCounters {
             store_port_feed_non_row_skipped: self.non_row_skipped.load(Ordering::Relaxed),
-            store_port_route_several: self.route_several.load(Ordering::Relaxed),
+            store_port_route_contested: self.route_contested.load(Ordering::Relaxed),
+            store_port_destination_ambiguous: self.destination_ambiguous.load(Ordering::Relaxed),
         }
     }
 
@@ -159,46 +163,173 @@ impl SealedKv {
     }
 }
 
-/// What an engine read of "the route of a node" (or "the node at a
-/// destination") will answer once those reads are built: none, exactly one,
-/// or several held rows that are neither replaced nor withdrawn.
-///
-/// Integration notes. The feed item will carry a row id and a class
-/// (0 identity and trust, 1 membership, roster, key grants and consent,
-/// 2 the rest); the one-line change is `pub class: u8` on `FeedItem`, set
-/// from the engine's item in `feed_item_of`.
+/// What the engine's `node_route` read will answer, one to one with the rule
+/// engine (not built at the pinned rev; a stand-in for hand-built values).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Reading<T> {
-    /// No held route.
+pub enum RouteReading {
+    /// The route in force.
+    InForce(NodeRoute),
+    /// The route a seat pins.
+    Pinned(NodeRoute),
+    /// Several rows contest the route; the engine does not pick.
+    Contested(Vec<RowId>),
+    /// No route held.
     None,
-    /// Exactly one live route.
-    One(T),
-    /// More than one live route; the engine does not pick.
-    Several,
+    /// The rule engine cannot decide until this row is held.
+    Undecided(RowId),
 }
 
-/// Answer a route read. `Several` is "no usable route": the adapter never
-/// chooses one, and counts it.
-pub fn resolve_reading<T>(r: Reading<T>, several: &AtomicU64) -> Option<T> {
+/// The port's answer to "what is this node's route". `Waiting` is a wait,
+/// never "none".
+///
+/// Integration: `StorePort::node_route` returns
+/// `Result<RouteAnswer, PortError>` instead of `Result<Option<NodeRoute>, _>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteAnswer {
+    /// A route to use; `pinned` says a seat pins it, so it can be checked.
+    Usable {
+        /// The route.
+        route: NodeRoute,
+        /// Whether it is the pinned one.
+        pinned: bool,
+    },
+    /// No route is held.
+    NoRoute,
+    /// Several rows contest it; none was chosen.
+    Contested,
+    /// Waiting on a row to be held.
+    Waiting(WaitKind),
+}
+
+/// The nodes in force at a destination hash, as the engine will list them.
+pub type NodeAtReading = Vec<PeerRef>;
+
+/// The port's answer to "which node is at this destination".
+///
+/// Integration: `StorePort::node_at` returns `Result<NodeAtAnswer, PortError>`
+/// instead of `Result<Option<PeerRef>, _>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeAtAnswer {
+    /// No node is in force there.
+    None,
+    /// Exactly one.
+    One(PeerRef),
+    /// More than one (the count); none was chosen.
+    Ambiguous(usize),
+}
+
+/// What the engine's `room_member(room, key)` read will answer (a stand-in
+/// for hand-built values).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberReading {
+    /// The key is a member.
+    Member {
+        /// The member's identity reference.
+        identity: String,
+        /// The member's verifying key.
+        verifying_key: Vec<u8>,
+        /// The 32-byte id of what proves it.
+        over: [u8; 32],
+    },
+    /// The key is not a member.
+    NotMember,
+    /// The engine lacks these rows to say.
+    Waiting {
+        /// The rows it lacks.
+        lacks: Vec<RowId>,
+    },
+}
+
+/// The port's answer to "is this key a member of this room".
+///
+/// Integration: a new `StorePort::room_member(&self, room: &[u8; 32], key:
+/// &[u8; 32]) -> Result<RoomMember, PortError>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomMember {
+    /// A member.
+    Member {
+        /// The member's identity reference.
+        identity: String,
+        /// The member's verifying key.
+        verifying_key: Vec<u8>,
+        /// The 32-byte id of what proves it.
+        over: [u8; 32],
+    },
+    /// Not a member.
+    NotMember,
+    /// Waiting on rows; never read as "not a member".
+    Waiting(Vec<WaitKind>),
+}
+
+/// Map a route read; `Contested` is counted and never resolved to one row.
+pub fn route_from(r: RouteReading, contested: &AtomicU64) -> RouteAnswer {
     match r {
-        Reading::None => None,
-        Reading::One(v) => Some(v),
-        Reading::Several => {
-            several.fetch_add(1, Ordering::Relaxed);
-            None
+        RouteReading::InForce(route) => RouteAnswer::Usable {
+            route,
+            pinned: false,
+        },
+        RouteReading::Pinned(route) => RouteAnswer::Usable {
+            route,
+            pinned: true,
+        },
+        RouteReading::Contested(_) => {
+            contested.fetch_add(1, Ordering::Relaxed);
+            RouteAnswer::Contested
+        }
+        RouteReading::None => RouteAnswer::NoRoute,
+        RouteReading::Undecided(row) => RouteAnswer::Waiting(WaitKind::MissingRow(row)),
+    }
+}
+
+/// Map a destination read; more than one node is counted and never picked.
+pub fn node_at_from(mut nodes: NodeAtReading, ambiguous: &AtomicU64) -> NodeAtAnswer {
+    match nodes.len() {
+        0 => NodeAtAnswer::None,
+        1 => nodes.pop().map_or(NodeAtAnswer::None, NodeAtAnswer::One),
+        n => {
+            ambiguous.fetch_add(1, Ordering::Relaxed);
+            NodeAtAnswer::Ambiguous(n)
+        }
+    }
+}
+
+/// Map a membership read; a wait is never "not a member".
+pub fn member_from(r: MemberReading) -> RoomMember {
+    match r {
+        MemberReading::Member {
+            identity,
+            verifying_key,
+            over,
+        } => RoomMember::Member {
+            identity,
+            verifying_key,
+            over,
+        },
+        MemberReading::NotMember => RoomMember::NotMember,
+        MemberReading::Waiting { lacks } => {
+            RoomMember::Waiting(lacks.into_iter().map(WaitKind::MissingRow).collect())
         }
     }
 }
 
 impl PersistStore {
     /// Map a `node_route` read (not wired until the engine answers it).
-    pub fn route_answer(&self, r: Reading<NodeRoute>) -> Option<NodeRoute> {
-        resolve_reading(r, &self.route_several)
+    pub fn route_answer(&self, r: RouteReading) -> RouteAnswer {
+        route_from(r, &self.route_contested)
     }
 
     /// Map a `node_at` read (not wired until the engine answers it).
-    pub fn node_answer(&self, r: Reading<PeerRef>) -> Option<PeerRef> {
-        resolve_reading(r, &self.route_several)
+    pub fn node_at_answer(&self, r: NodeAtReading) -> NodeAtAnswer {
+        node_at_from(r, &self.destination_ambiguous)
+    }
+
+    /// The membership of a key in a room. Not built at this pin.
+    pub async fn room_member_impl(
+        &self,
+        _room: &[u8; 32],
+        _key: &[u8; 32],
+    ) -> Result<RoomMember, PortError> {
+        unavailable("room_member")
     }
 }
 
@@ -609,16 +740,89 @@ mod store_port_persist_tests {
         ));
     }
 
-    /// Breaks if a route read of several rows picks one, or fails to count.
+    fn route(n: u8) -> NodeRoute {
+        NodeRoute {
+            reticulum_x25519_pubkey: [n; 32],
+            reticulum_ed25519_pubkey: [n; 32],
+            destination_hash: [n; 16],
+            app_name: "a".into(),
+            aspects: vec![],
+            transit_xwing_pubkey: Box::new([n; 1216]),
+            row_id: RowId([n; 32]),
+            statements: vec![],
+        }
+    }
+
+    /// Breaks if a contested route is picked, an undecided one is read as
+    /// none, or a pinned route loses its flag.
     #[test]
-    fn store_port_persist_several_routes_is_no_route_and_counted() {
+    fn store_port_persist_route_reading_maps_one_to_one() {
         let n = AtomicU64::new(0);
-        assert_eq!(resolve_reading::<u8>(Reading::None, &n), None);
-        assert_eq!(resolve_reading(Reading::One(7u8), &n), Some(7));
+        assert_eq!(
+            route_from(RouteReading::InForce(route(1)), &n),
+            RouteAnswer::Usable {
+                route: route(1),
+                pinned: false
+            }
+        );
+        assert_eq!(
+            route_from(RouteReading::Pinned(route(2)), &n),
+            RouteAnswer::Usable {
+                route: route(2),
+                pinned: true
+            }
+        );
+        assert_eq!(route_from(RouteReading::None, &n), RouteAnswer::NoRoute);
+        assert_eq!(
+            route_from(RouteReading::Undecided(RowId([9; 32])), &n),
+            RouteAnswer::Waiting(WaitKind::MissingRow(RowId([9; 32])))
+        );
         assert_eq!(n.load(Ordering::Relaxed), 0);
-        assert_eq!(resolve_reading::<u8>(Reading::Several, &n), None);
-        assert_eq!(resolve_reading::<u8>(Reading::Several, &n), None);
+        let c = RouteReading::Contested(vec![RowId([1; 32]), RowId([2; 32])]);
+        assert_eq!(route_from(c.clone(), &n), RouteAnswer::Contested);
+        assert_eq!(route_from(c, &n), RouteAnswer::Contested);
         assert_eq!(n.load(Ordering::Relaxed), 2);
+    }
+
+    /// Breaks if zero, one or many nodes at a destination are mapped wrong,
+    /// or if many are not counted and left unpicked.
+    #[test]
+    fn store_port_persist_destination_reading_never_picks() {
+        let n = AtomicU64::new(0);
+        let (a, b) = (PeerRef::new("a"), PeerRef::new("b"));
+        assert_eq!(node_at_from(vec![], &n), NodeAtAnswer::None);
+        assert_eq!(
+            node_at_from(vec![a.clone()], &n),
+            NodeAtAnswer::One(a.clone())
+        );
+        assert_eq!(n.load(Ordering::Relaxed), 0);
+        assert_eq!(node_at_from(vec![a, b], &n), NodeAtAnswer::Ambiguous(2));
+        assert_eq!(n.load(Ordering::Relaxed), 1);
+    }
+
+    /// Breaks if a wait on rows is read as "not a member", or a member loses
+    /// a field.
+    #[test]
+    fn store_port_persist_member_reading_keeps_a_wait_a_wait() {
+        assert_eq!(member_from(MemberReading::NotMember), RoomMember::NotMember);
+        assert_eq!(
+            member_from(MemberReading::Member {
+                identity: "urn:x".into(),
+                verifying_key: vec![1, 2],
+                over: [3; 32]
+            }),
+            RoomMember::Member {
+                identity: "urn:x".into(),
+                verifying_key: vec![1, 2],
+                over: [3; 32]
+            }
+        );
+        assert_eq!(
+            member_from(MemberReading::Waiting {
+                lacks: vec![RowId([4; 32])]
+            }),
+            RoomMember::Waiting(vec![WaitKind::MissingRow(RowId([4; 32]))])
+        );
     }
 
     /// Breaks if a storage failure is booked as a refusal, a wait as
