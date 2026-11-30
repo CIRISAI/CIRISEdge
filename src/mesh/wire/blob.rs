@@ -694,27 +694,26 @@ impl AsyncSeek for BlobReader {
                 }
             },
             SeekFrom::End(d) => {
-                let len = match this.len {
-                    Some(l) => l,
-                    None => {
-                        if this.len_fut.is_none() {
-                            this.len_fut = Some(make_len(Arc::clone(&this.store), this.row));
+                let len = if let Some(l) = this.len {
+                    l
+                } else {
+                    if this.len_fut.is_none() {
+                        this.len_fut = Some(make_len(Arc::clone(&this.store), this.row));
+                    }
+                    let Some(f) = this.len_fut.as_mut() else {
+                        return Poll::Pending;
+                    };
+                    match f.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => {
+                            this.len_fut = None;
+                            this.seek = None;
+                            return Poll::Ready(Err(e));
                         }
-                        let Some(f) = this.len_fut.as_mut() else {
-                            return Poll::Pending;
-                        };
-                        match f.as_mut().poll(cx) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => {
-                                this.len_fut = None;
-                                this.seek = None;
-                                return Poll::Ready(Err(e));
-                            }
-                            Poll::Ready(Ok(l)) => {
-                                this.len_fut = None;
-                                this.len = Some(l);
-                                l
-                            }
+                        Poll::Ready(Ok(l)) => {
+                            this.len_fut = None;
+                            this.len = Some(l);
+                            l
                         }
                     }
                 };
@@ -986,7 +985,7 @@ impl BlobWireTask {
         loop {
             let sleep = match self.pull.poll_timeout() {
                 Some(at) => Duration::from_millis(at.saturating_sub(self.clock.now_ms())),
-                None => Duration::from_secs(3600),
+                None => Duration::from_hours(1),
             };
             tokio::select! {
                 r = self.shutdown.changed() => {
@@ -1333,14 +1332,12 @@ impl BlobWireTask {
             self.waiting_pieces.push_back((link, ticket, frame));
             return;
         };
-        let bytes: Arc<[u8]> = match frame.encode() {
-            Ok(b) => Arc::from(b),
-            Err(_) => {
-                self.gate.release(gate_ticket);
-                self.local.push_back(BlobIn::PieceSent { ticket });
-                return;
-            }
+        let Ok(encoded) = frame.encode() else {
+            self.gate.release(gate_ticket);
+            self.local.push_back(BlobIn::PieceSent { ticket });
+            return;
         };
+        let bytes: Arc<[u8]> = Arc::from(encoded);
         let unit =
             Queued::new(Class::Blob, link, bytes, Lane::Channel, None).with_ticket(gate_ticket);
         self.piece_tickets.insert(gate_ticket, ticket);
@@ -1386,7 +1383,7 @@ impl BlobWireTask {
                 PullOut::AskHas { row, ids } => self.job(Job::Has { row, ids }),
                 PullOut::WantLink { peer, room } => match self.hub.link_to(&peer) {
                     Some((link, facts)) => {
-                        self.local.push_back(BlobIn::LinkUp { link, peer, facts })
+                        self.local.push_back(BlobIn::LinkUp { link, peer, facts });
                     }
                     None => self.hub.want_link(&peer, room),
                 },
@@ -1406,18 +1403,18 @@ impl BlobWireTask {
                 PullOut::Adopt { batch, row, items } => {
                     self.job(Job::Adopt { batch, row, items });
                 }
-                PullOut::Event { row, ev } => self.host_event(row, ev),
+                PullOut::Event { row, ev } => self.host_event(row, &ev),
                 PullOut::Busy(_) | PullOut::WakeAt(_) => {}
                 PullOut::Count(t) => self.count(t),
             }
         }
     }
 
-    fn host_event(&mut self, row: RowId, ev: PullEvent) {
+    fn host_event(&mut self, row: RowId, ev: &PullEvent) {
         let Some(h) = self.hosts.get_mut(&row) else {
             return;
         };
-        match &ev {
+        match ev {
             PullEvent::Progress {
                 chunks_held,
                 chunks,
@@ -1469,6 +1466,7 @@ impl BlobWireTask {
 /// Run one store question. A store that cannot answer is a wait, never an
 /// answer: asks and reads are retried a few times, then read as `Waiting` /
 /// absent; the pull's questions become the named wait.
+#[allow(clippy::too_many_lines)] // one match over the job kinds
 async fn run_job(store: Arc<dyn StorePort>, job: Job, count: &CountFn) -> BlobIn {
     match job {
         Job::Ask { ask, peer, row, id } => {
@@ -1516,12 +1514,11 @@ async fn run_job(store: Arc<dyn StorePort>, job: Job, count: &CountFn) -> BlobIn
             from_seq,
             limit,
         } => {
-            let entries = match store.plan_chunks(&row, from_seq, limit).await {
-                Ok(e) => e,
-                Err(_) => {
-                    count(STORE_WAIT);
-                    Vec::new()
-                }
+            let entries = if let Ok(e) = store.plan_chunks(&row, from_seq, limit).await {
+                e
+            } else {
+                count(STORE_WAIT);
+                Vec::new()
             };
             BlobIn::Chunks {
                 row,
@@ -1530,41 +1527,38 @@ async fn run_job(store: Arc<dyn StorePort>, job: Job, count: &CountFn) -> BlobIn
             }
         }
         Job::Holders(row) => {
-            let answer = match store.holders_of(&row).await {
-                Ok(h) => h,
-                Err(_) => {
-                    count(STORE_WAIT);
-                    Holders::Waiting(wait_unavailable())
-                }
+            let answer = if let Ok(h) = store.holders_of(&row).await {
+                h
+            } else {
+                count(STORE_WAIT);
+                Holders::Waiting(wait_unavailable())
             };
             BlobIn::Holders { row, answer }
         }
         Job::Has { row, ids } => {
             let mut held = Vec::with_capacity(ids.len());
             for part in ids.chunks(MAX_HAS_BLOBS) {
-                match store.has_blobs(part).await {
-                    Ok(v) => held.extend(part.iter().copied().zip(v)),
+                if let Ok(v) = store.has_blobs(part).await {
+                    held.extend(part.iter().copied().zip(v));
+                } else {
                     // Unknown is "not held": adopt answers AlreadyHeld.
-                    Err(_) => {
-                        count(STORE_WAIT);
-                        held.extend(part.iter().map(|i| (*i, false)));
-                    }
+                    count(STORE_WAIT);
+                    held.extend(part.iter().map(|i| (*i, false)));
                 }
             }
             BlobIn::Has { row, held }
         }
         Job::Adopt { batch, row, items } => {
-            let outcomes = match store.adopt_blobs(&row, &items).await {
-                Ok(o) => o,
-                Err(_) => {
-                    count(STORE_WAIT);
-                    items
-                        .iter()
-                        .map(|_| AdoptOutcome::Defer {
-                            retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
-                        })
-                        .collect()
-                }
+            let outcomes = if let Ok(o) = store.adopt_blobs(&row, &items).await {
+                o
+            } else {
+                count(STORE_WAIT);
+                items
+                    .iter()
+                    .map(|_| AdoptOutcome::Defer {
+                        retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
+                    })
+                    .collect()
             };
             BlobIn::Adopted { batch, outcomes }
         }

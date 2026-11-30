@@ -741,6 +741,8 @@ mod tests {
             reticulum_ed25519: [0x43; 32],
         }
     }
+    // The dial hints carry the transport identity boxed.
+    #[allow(clippy::unnecessary_box_returns)]
     fn identity_of(k: &PeerKeys) -> Box<[u8; 64]> {
         let mut b = [0u8; 64];
         b[..32].copy_from_slice(&k.reticulum_x25519);

@@ -309,6 +309,9 @@ impl DirectWire {
     /// other event is ignored. A request that cannot be queued is refused
     /// directly: an unanswered request is refused by the layer anyway, and a
     /// refusal now is cheaper than the wait.
+    // The runtime hands its event over; a by-reference signature would make every
+    // caller borrow a value it is done with.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn link_event(&self, ev: LinkEvent) {
         match ev {
             LinkEvent::DirectRequested { link } => {
@@ -407,7 +410,7 @@ impl DirectWireTask {
         loop {
             let sleep = match self.wake {
                 Some(at) => Duration::from_millis(at.saturating_sub(self.clock.now_ms())),
-                None => Duration::from_secs(3600),
+                None => Duration::from_hours(1),
             };
             tokio::select! {
                 r = self.shutdown.changed() => {

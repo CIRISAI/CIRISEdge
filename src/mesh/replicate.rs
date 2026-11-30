@@ -1849,7 +1849,7 @@ impl PeerSession {
                 id,
                 bytes: Arc::clone(statement),
             },
-            vec![Arc::clone(statement)],
+            std::slice::from_ref(statement),
             reserved,
             a,
         );
@@ -1894,7 +1894,7 @@ impl PeerSession {
                 id: ObjectId(object_id.0),
                 statements: statements.to_vec(),
             },
-            statements.to_vec(),
+            statements,
             reserved,
             a,
         );
@@ -1947,7 +1947,7 @@ impl PeerSession {
     fn start_intake(
         &mut self,
         item: IntakeItem,
-        statements: Vec<Arc<[u8]>>,
+        statements: &[Arc<[u8]>],
         reserved: usize,
         a: &mut Vec<Action>,
     ) {
@@ -4845,10 +4845,11 @@ mod tests {
             while i < all.len() {
                 match all[i].clone() {
                     Action::AccordIdOf { token, .. } => {
-                        let sid = StatementId([n as u8; 32]);
+                        let nb = u8::try_from(n).unwrap();
+                        let sid = StatementId([nb; 32]);
                         let more = s.on(Event::AccordIdOf {
                             token,
-                            ids: Some((sid, RowId([n as u8; 32]))),
+                            ids: Some((sid, RowId([nb; 32]))),
                         });
                         all.extend(more);
                     }
@@ -4891,9 +4892,10 @@ mod tests {
             s.on(Event::LinkUp { now_ms: 0 });
             // One object of 200 KiB; the store never answers, so it stays
             // buffered.
+            let kb = u8::try_from(k).unwrap();
             let f = Frame::Object {
-                object_id: frame::ObjectId([k as u8; 32]),
-                statements: vec![Arc::from(vec![k as u8; 200 * 1024])],
+                object_id: frame::ObjectId([kb; 32]),
+                statements: vec![Arc::from(vec![kb; 200 * 1024])],
             };
             let acts = s.on(Event::Frame {
                 frame: &f,

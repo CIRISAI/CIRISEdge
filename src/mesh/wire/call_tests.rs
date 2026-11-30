@@ -322,19 +322,19 @@ impl World {
         let (tx_a, mut rx_a) = mpsc::channel::<Frame>(CONTROL_BACKLOG);
         let (tx_b, mut rx_b) = mpsc::channel::<Frame>(CONTROL_BACKLOG);
         let (wire_a, wire_b) = (self.nodes[a].wire.clone(), self.nodes[b].wire.clone());
-        let to_b = wire_b.clone();
+        let into_b = wire_b.clone();
         tokio::spawn(async move {
             while let Some(f) = rx_a.recv().await {
                 if let Frame::Call { bytes } = f {
-                    to_b.on_call_frame(lb, &bytes);
+                    into_b.on_call_frame(lb, &bytes);
                 }
             }
         });
-        let to_a = wire_a.clone();
+        let into_a = wire_a.clone();
         tokio::spawn(async move {
             while let Some(f) = rx_b.recv().await {
                 if let Frame::Call { bytes } = f {
-                    to_a.on_call_frame(la, &bytes);
+                    into_a.on_call_frame(la, &bytes);
                 }
             }
         });
