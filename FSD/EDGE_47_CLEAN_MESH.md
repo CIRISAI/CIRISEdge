@@ -132,6 +132,30 @@ Edge signs this row itself through CIRISVerify v23.8.0 and hands the store the s
 It is the first row edge produces, since no link keys without it. Reading a peer's row (its
 transport keys, its transit key) is a typed read from the store, never a parse in edge.
 
+### 3.3 The link handshake and the node's link keys
+
+CIRISVerify 23 removes the responder-only key exchange and gives the mutual X-Wing handshake
+(`CTKX` v2, CC 5.3.3.10) as a complete state machine with a reference seal frame. Edge writes a
+driver around it and no cryptography. Sending the answer attributes nothing; only a verified
+confirmation does. A first contact keys with possession only and is promoted when the
+initiator's binding is held.
+
+The static link key is an X-Wing key: a 32-byte seed and nothing else. The 64-byte root seed of
+46 and earlier (an X25519 key and an ML-KEM key derived separately) is never read again.
+
+The host supplies the keys through one hook:
+
+- `transit` and `onion_hop`: edge's own custody (a seed in the transport-identity keystore,
+  minted on first boot; the default), a seed the host hands over, or a decapsulation the host
+  keeps (a vault or hardware).
+- `own_route`: `Publish`, or `Pinned` for a seat whose binding the bundle in force cites by row
+  id. A pinned node **never** publishes or supersedes its own occurrence row, since even an
+  identical re-sign breaks the citation. At boot it compares every key it loaded, and the
+  destination hash, with the row the store holds; any difference, or no row, refuses to start
+  the transport by a named error. It never falls back to publishing.
+
+The seats of the 2026-11-21 genesis were minted offline with fresh keys; the host imports them.
+
 ## 4. The architecture move: one port to the store
 
 Every call edge makes into persist goes through one module, `store_port`: a small trait with the
