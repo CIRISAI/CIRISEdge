@@ -35,6 +35,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 pub mod mem;
+pub mod persist;
 
 fn write_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
     for b in bytes {

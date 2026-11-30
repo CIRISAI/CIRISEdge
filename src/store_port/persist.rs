@@ -1,0 +1,448 @@
+//! The adapter from the store port to the real storage engine
+//! (`ciris_persist`). This is the ONLY file in the library that names a
+//! `ciris_persist` type.
+//!
+//! The engine's calls are already `async`, so nothing here blocks the
+//! executor and nothing needs `spawn_blocking`.
+//!
+//! What the engine answers at the pin, and what it does not:
+//!
+//! | Port verb | Engine call |
+//! |---|---|
+//! | `put` | `Engine::put_edition2_statement` |
+//! | `apply` | `Engine::apply_replicated_statement` |
+//! | `get`, `has` | `FederationDirectory::edition2_statement` |
+//! | `statements_of` | `FederationDirectory::edition2_voices` |
+//! | `since` | `FederationDirectory::edition2_statements_since` |
+//! | `held_reason` | `Engine::edition2_held_reason` |
+//! | `id_of` | `receipts::statement_id_of` and `RowId::of_statement` (pure) |
+//! | `may_receive`, `audience`, `node_route`, `routes_changed_since`, `node_at_impl` | not built at this pin: `Unavailable` |
+//!
+//! Row ids the engine does not hand back beside a statement are computed by
+//! the engine's own pure function `RowId::of_statement` from the statement's
+//! bytes. A statement that is not a row statement (an object voice) has no
+//! row id, so a verb that must return one answers `Unavailable` for it
+//! rather than invent one.
+//!
+//! How a refusal is told from a wait: an `Err` from the engine is
+//! `Refused { retryable: Error::is_wait() }` named by its stable token
+//! (`Error::kind()`, or the `malformed_row` reason for a malformed row). A
+//! storage failure (`Backend`, `PoolExhausted`) or an unsupported op is a
+//! `PortError::Unavailable`, not a refusal.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use ciris_persist::engine::Engine;
+use ciris_persist::federation::edition2::ingest::{ReplicatedStatementOutcome, StatementOutcome};
+use ciris_persist::federation::edition2::names::RowId as EngineRowId;
+use ciris_persist::federation::edition2::receipts::statement_id_of;
+use ciris_persist::federation::edition2::store::StatementCursor;
+use ciris_persist::federation::{Error as EngineError, FederationDirectory};
+
+use super::{
+    Audience, Cursor, FeedItem, MayReceive, NodeRoute, Page, PeerRef, PortError, PutOutcome,
+    RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
+};
+
+/// The most statements the engine serves in one page, less one, so a page
+/// of that size can ask for one more and learn whether the feed goes on.
+const PAGE_CAP: usize = 999;
+
+/// The store port over a real engine.
+pub struct PersistStore {
+    engine: Arc<Engine>,
+}
+
+impl PersistStore {
+    /// Wrap an open engine.
+    pub fn new(engine: Arc<Engine>) -> Self {
+        Self { engine }
+    }
+
+    fn dir(&self) -> Arc<dyn FederationDirectory> {
+        self.engine.federation_directory()
+    }
+}
+
+/// What an engine outcome says before the held reason is looked up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mapped {
+    /// The answer is complete.
+    Done(PutOutcome),
+    /// The row is kept and waits: the caller asks the engine why.
+    HeldNew(RowId),
+}
+
+/// Map a local-door outcome. A statement already held is `AlreadyHeld`.
+pub fn outcome_from(o: &StatementOutcome) -> Mapped {
+    use StatementOutcome::{KeyPlane, Pending, Row, Voice};
+    match o {
+        KeyPlane { new, .. } | Voice { new, .. } | Row { new, .. } => Mapped::Done(if *new {
+            PutOutcome::Admitted
+        } else {
+            PutOutcome::AlreadyHeld
+        }),
+        Pending { row_id, new } => {
+            if *new {
+                Mapped::HeldNew(RowId(row_id.0))
+            } else {
+                Mapped::Done(PutOutcome::AlreadyHeld)
+            }
+        }
+    }
+}
+
+/// Map a replicated-door outcome. `Unchanged` is `AlreadyHeld` whatever it
+/// was; a `Refused` carries the engine's token and its own retry answer.
+pub fn replicated_outcome_from(o: &ReplicatedStatementOutcome) -> Mapped {
+    match o {
+        ReplicatedStatementOutcome::Admitted(s) => outcome_from(s),
+        ReplicatedStatementOutcome::Unchanged(_) => Mapped::Done(PutOutcome::AlreadyHeld),
+        ReplicatedStatementOutcome::Refused { reason } => Mapped::Done(PutOutcome::Refused {
+            name: RefusalName::new(reason.as_str()),
+            retryable: reason.is_retryable(),
+        }),
+    }
+}
+
+/// The stable name of an engine refusal: the reason of a malformed row, else
+/// the error's own kind token.
+pub fn refusal_name(e: &EngineError) -> &'static str {
+    match e {
+        EngineError::MalformedRow { reason, .. } => reason,
+        other => other.kind(),
+    }
+}
+
+/// Map an engine `Err`: a storage failure or unsupported op is a port error,
+/// anything else is a refusal, retryable when the engine says it is a wait.
+pub fn refusal_from(e: &EngineError) -> Result<PutOutcome, PortError> {
+    match e {
+        EngineError::Backend(_)
+        | EngineError::PoolExhausted { .. }
+        | EngineError::Unsupported { .. } => {
+            Err(PortError::Unavailable(format!("{}: {e}", e.kind())))
+        }
+        other => Ok(PutOutcome::Refused {
+            name: RefusalName::new(refusal_name(other)),
+            retryable: other.is_wait(),
+        }),
+    }
+}
+
+fn port_error(e: &EngineError) -> PortError {
+    PortError::Unavailable(format!("{}: {e}", e.kind()))
+}
+
+fn unavailable<T>(verb: &str) -> Result<T, PortError> {
+    Err(PortError::Unavailable(format!(
+        "store_port: {verb} is not built in the engine at this pin"
+    )))
+}
+
+fn row_of(bytes: &[u8]) -> Result<RowId, PortError> {
+    EngineRowId::of_statement(bytes)
+        .map(|r| RowId(r.0))
+        .ok_or_else(|| {
+            PortError::Unavailable(
+                "store_port: a statement that is not a row statement has no row id here".into(),
+            )
+        })
+}
+
+impl PersistStore {
+    /// The node whose route has this destination hash. Not built at this
+    /// pin: the engine has no read from a destination hash to a node, and
+    /// the route decode (`ask::route::route_of`) needs a presented row whose
+    /// liveness (supersedes, withdraws) the rule crate decides, which no
+    /// store read hands back. Never answered from a guess.
+    ///
+    /// The trait's `node_at` forwards here once it exists.
+    pub async fn node_at_impl(
+        &self,
+        _destination: &[u8; 16],
+    ) -> Result<Option<PeerRef>, PortError> {
+        unavailable("node_at")
+    }
+
+    async fn finish(&self, r: Result<Mapped, EngineError>) -> Result<PutOutcome, PortError> {
+        match r {
+            Ok(Mapped::Done(o)) => Ok(o),
+            Ok(Mapped::HeldNew(row)) => {
+                let reason = self
+                    .engine
+                    .edition2_held_reason(row.0)
+                    .await
+                    .map_err(|e| port_error(&e))?;
+                let name = reason.map_or_else(|| "pending".to_string(), |h| h.reason);
+                Ok(PutOutcome::Held {
+                    waiting_on: WaitKind::Other(Arc::from(name.as_str())),
+                })
+            }
+            Err(e) => refusal_from(&e),
+        }
+    }
+}
+
+#[async_trait]
+impl StorePort for PersistStore {
+    async fn put(
+        &self,
+        statement: Arc<[u8]>,
+        offered_row_id: Option<RowId>,
+    ) -> Result<PutOutcome, PortError> {
+        let r = self
+            .engine
+            .put_edition2_statement(&statement, offered_row_id.map(|r| r.0))
+            .await
+            .map(|o| outcome_from(&o));
+        self.finish(r).await
+    }
+
+    async fn apply(
+        &self,
+        _from: &PeerRef,
+        statement: Arc<[u8]>,
+        offered_row_id: RowId,
+    ) -> Result<PutOutcome, PortError> {
+        let r = self
+            .engine
+            .apply_replicated_statement(&statement, &offered_row_id.0)
+            .await
+            .map(|o| replicated_outcome_from(&o));
+        self.finish(r).await
+    }
+
+    async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError> {
+        let Some(bytes) = self
+            .dir()
+            .edition2_statement(&id.0)
+            .await
+            .map_err(|e| port_error(&e))?
+        else {
+            return Ok(None);
+        };
+        let row_id = row_of(&bytes)?;
+        Ok(Some(Statement {
+            statement_id: *id,
+            row_id,
+            bytes: Arc::from(bytes),
+        }))
+    }
+
+    async fn has(&self, id: &StatementId) -> Result<bool, PortError> {
+        Ok(self
+            .dir()
+            .edition2_statement(&id.0)
+            .await
+            .map_err(|e| port_error(&e))?
+            .is_some())
+    }
+
+    async fn statements_of(&self, row: &RowId) -> Result<Vec<StatementId>, PortError> {
+        let voices = self
+            .dir()
+            .edition2_voices(&EngineRowId(row.0))
+            .await
+            .map_err(|e| port_error(&e))?;
+        Ok(voices
+            .iter()
+            .filter_map(|b| statement_id_of(b).map(StatementId))
+            .collect())
+    }
+
+    async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError> {
+        let want = limit.min(PAGE_CAP);
+        let from = cursor.map(|c| StatementCursor {
+            admitted_us: c.admitted_us,
+            statement_id: c.statement_id,
+        });
+        let fetch = u32::try_from(want + 1).unwrap_or(u32::MAX);
+        let mut served = self
+            .dir()
+            .edition2_statements_since(from.as_ref(), fetch)
+            .await
+            .map_err(|e| port_error(&e))?;
+        let more = served.len() > want;
+        served.truncate(want);
+        let mut items = Vec::with_capacity(served.len());
+        for s in served {
+            items.push(FeedItem {
+                cursor: Cursor {
+                    admitted_us: s.cursor.admitted_us,
+                    statement_id: s.cursor.statement_id,
+                },
+                statement_id: StatementId(s.cursor.statement_id),
+                row_id: row_of(&s.bytes)?,
+            });
+        }
+        Ok(Page { items, more })
+    }
+
+    async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError> {
+        let held = self
+            .engine
+            .edition2_held_reason(row.0)
+            .await
+            .map_err(|e| port_error(&e))?;
+        Ok(held.map(|h| WaitKind::Other(Arc::from(h.reason.as_str()))))
+    }
+
+    async fn may_receive(
+        &self,
+        _peer: &PeerRef,
+        _id: &StatementId,
+    ) -> Result<MayReceive, PortError> {
+        unavailable("may_receive")
+    }
+
+    async fn audience(&self, _id: &StatementId) -> Result<Option<Audience>, PortError> {
+        unavailable("audience")
+    }
+
+    async fn id_of(&self, bytes: &[u8]) -> Result<Option<(StatementId, RowId)>, PortError> {
+        let (Some(s), Some(r)) = (statement_id_of(bytes), EngineRowId::of_statement(bytes)) else {
+            return Ok(None);
+        };
+        Ok(Some((StatementId(s), RowId(r.0))))
+    }
+
+    async fn node_route(&self, _node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
+        unavailable("node_route")
+    }
+
+    async fn routes_changed_since(
+        &self,
+        _cursor: Option<Cursor>,
+        _limit: usize,
+    ) -> Result<(Vec<PeerRef>, Option<Cursor>), PortError> {
+        unavailable("routes_changed_since")
+    }
+}
+
+#[cfg(test)]
+mod store_port_persist_tests {
+    use ciris_persist::federation::attestation_apply::AttestationRefusalReason as Why;
+
+    use super::*;
+
+    const R: EngineRowId = EngineRowId([7; 32]);
+
+    /// Breaks if a `new: false` statement is booked as admitted, or a new
+    /// one as already held, on any kept form.
+    #[test]
+    fn store_port_persist_kept_forms_map_on_new() {
+        for new in [true, false] {
+            let want = if new {
+                PutOutcome::Admitted
+            } else {
+                PutOutcome::AlreadyHeld
+            };
+            for o in [
+                StatementOutcome::KeyPlane { row_id: R, new },
+                StatementOutcome::Voice { row_id: R, new },
+                StatementOutcome::Row { row_id: R, new },
+            ] {
+                assert_eq!(outcome_from(&o), Mapped::Done(want.clone()));
+            }
+        }
+    }
+
+    /// Rule 3. Breaks if a pending (kept, waiting) row is booked as a
+    /// refusal or as admitted.
+    #[test]
+    fn store_port_persist_pending_is_held_not_refused() {
+        assert_eq!(
+            outcome_from(&StatementOutcome::Pending {
+                row_id: R,
+                new: true
+            }),
+            Mapped::HeldNew(RowId([7; 32]))
+        );
+        assert_eq!(
+            outcome_from(&StatementOutcome::Pending {
+                row_id: R,
+                new: false
+            }),
+            Mapped::Done(PutOutcome::AlreadyHeld)
+        );
+    }
+
+    /// Breaks if an unchanged replicated statement is booked as new, or a
+    /// refusal loses its token or its retry answer.
+    #[test]
+    fn store_port_persist_replicated_outcomes_map() {
+        let kept = StatementOutcome::Row {
+            row_id: R,
+            new: true,
+        };
+        assert_eq!(
+            replicated_outcome_from(&ReplicatedStatementOutcome::Admitted(kept.clone())),
+            Mapped::Done(PutOutcome::Admitted)
+        );
+        assert_eq!(
+            replicated_outcome_from(&ReplicatedStatementOutcome::Unchanged(
+                StatementOutcome::Pending {
+                    row_id: R,
+                    new: true
+                }
+            )),
+            Mapped::Done(PutOutcome::AlreadyHeld)
+        );
+        for (why, retry) in [
+            (Why::StoreConflict, true),
+            (Why::NotInAudience, true),
+            (Why::AccordRootNotHeld, true),
+            (Why::ConflictingAttestation, false),
+            (Why::KeyPlaneRefused, false),
+        ] {
+            assert_eq!(
+                replicated_outcome_from(&ReplicatedStatementOutcome::Refused { reason: why }),
+                Mapped::Done(PutOutcome::Refused {
+                    name: RefusalName::new(why.as_str()),
+                    retryable: retry
+                })
+            );
+        }
+    }
+
+    /// Breaks if a storage failure is booked as a refusal, a wait as
+    /// terminal, or a malformed row loses its reason token.
+    #[test]
+    fn store_port_persist_errors_map_by_class() {
+        assert!(matches!(
+            refusal_from(&EngineError::Backend("disk".into())),
+            Err(PortError::Unavailable(_))
+        ));
+        assert!(matches!(
+            refusal_from(&EngineError::PoolExhausted {
+                waited: std::time::Duration::from_secs(1)
+            }),
+            Err(PortError::Unavailable(_))
+        ));
+        let wait = EngineError::AttesterKeyUnknown {
+            attesting_key_id: "k".into(),
+            plane: "attestation",
+        };
+        assert_eq!(
+            refusal_from(&wait).unwrap(),
+            PutOutcome::Refused {
+                name: RefusalName::new("federation_attester_key_unknown"),
+                retryable: true
+            }
+        );
+        let bad = EngineError::MalformedRow {
+            plane: "edition2",
+            reason: "row_id_mismatch",
+            message: "x".into(),
+        };
+        assert_eq!(
+            refusal_from(&bad).unwrap(),
+            PutOutcome::Refused {
+                name: RefusalName::new("row_id_mismatch"),
+                retryable: false
+            }
+        );
+    }
+}
