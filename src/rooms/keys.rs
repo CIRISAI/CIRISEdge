@@ -246,6 +246,7 @@ struct RoomKeys {
 /// The room key store.
 pub struct Rooms {
     state: Arc<dyn RoomStateStore>,
+    #[allow(clippy::struct_field_names)]
     rooms: Mutex<HashMap<String, RoomKeys>>,
     gate: tokio::sync::Mutex<()>,
 }
@@ -329,14 +330,19 @@ fn seal_with_nonce(
 }
 
 impl Rooms {
-    /// Open over a store, loading nothing until a room is touched.
+    /// Open over a store, loading every stored room's keys.
     ///
     /// # Errors
-    /// None today; kept fallible for the engine-backed store.
+    /// A store fault or corrupt stored state.
     pub async fn open_store(state: Arc<dyn RoomStateStore>) -> Result<Rooms, RoomsError> {
+        let mut rooms = HashMap::new();
+        for (k, v) in state.list(NS, b"").await? {
+            let room = String::from_utf8(k).map_err(|_| RoomsError::StateCorrupt)?;
+            rooms.insert(room, decode(&v)?);
+        }
         Ok(Rooms {
             state,
-            rooms: Mutex::new(HashMap::new()),
+            rooms: Mutex::new(rooms),
             gate: tokio::sync::Mutex::new(()),
         })
     }
@@ -368,6 +374,7 @@ impl Rooms {
         Ok(())
     }
 
+    #[allow(clippy::similar_names)]
     fn insert(
         &self,
         room: &RoomId,
@@ -410,7 +417,7 @@ impl Rooms {
                     .filter(|e| e.minted)
                     .map(|e| (e.order, e.minter.as_str(), e.epoch))
                     .collect();
-                own.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                own.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
                 let mut protected: Vec<(&str, u64)> = Vec::new();
                 for (_, m, ep) in own {
                     if !protected.contains(&(m, ep)) {
@@ -854,6 +861,7 @@ fn decode(mut b: &[u8]) -> Result<RoomKeys, RoomsError> {
 }
 
 #[cfg(test)]
+#[allow(clippy::many_single_char_names, clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
     use crate::rooms::store::MemoryRoomStateStore;
@@ -963,7 +971,7 @@ mod tests {
         *t.last_mut().unwrap() ^= 1;
         assert!(!ok(&name, "alice", &KID, &aad(), &t));
         // Same key bytes under another room's name: different content key.
-        let (n2, _) = (
+        let (n2, ()) = (
             KeyName {
                 room: RoomId("room-2".into()),
                 ..name.clone()
@@ -1118,7 +1126,6 @@ mod tests {
         let (_n, h) = a.mint(&room(), "alice", 1).await.unwrap();
         a.require_fresh_epoch(&room()).await.unwrap();
         let a2 = rooms_over(&s).await;
-        a2.load(&room()).await.unwrap();
         let old = a2.keys_of(&room())[0].1;
         assert_eq!(old, h, "handle persists");
         assert_eq!(
@@ -1158,7 +1165,6 @@ mod tests {
         );
         assert_eq!(before.len(), 4 + 8 + 4 + 2 + 5 + 8 + 16 + 32 + 1 + 8);
         let b = rooms_over(&s).await;
-        b.load(&room()).await.unwrap();
         assert!(matches!(
             b.open(&name, "alice", &KID, &sealed.sealed, &aad())
                 .unwrap(),
@@ -1176,7 +1182,6 @@ mod tests {
             assert!(seen.insert(x.sealed[..12].to_vec()));
         }
         let b = rooms_over(&s).await;
-        b.load(&room()).await.unwrap();
         let hb = b.keys_of(&room())[0].1;
         let sa = a.seal(&h, "alice", &KID, b"same", &aad()).unwrap();
         let sb = b.seal(&hb, "alice", &KID, b"same", &aad()).unwrap();
@@ -1208,9 +1213,6 @@ mod tests {
             .map(|(n, _)| (n.minter, n.epoch))
             .collect();
         assert_eq!(names.len(), MAX_NAMES_PER_ROOM);
-        assert!(
-            names.contains(&("alice".to_owned(), 1)) == false || names.len() == MAX_NAMES_PER_ROOM
-        );
     }
 
     #[test]
@@ -1271,6 +1273,33 @@ mod tests {
             "CHAT BODY KAT (final arrays)\nepoch key = 00..1f\nroom group id = {:?}\nauthor = {author:?}\nkid = 40..5f\nnonce = {}\nplaintext = \"hello\"\nminter = {minter:?}\nepoch = {epoch}\nfamily id = {family:?}\nHKDF salt = empty\nkey info fn = rooms::keys::chat_key_info = cde::encode([\"CEG-chat-key/1\", room, author, kid])\nkey info = {}\ncontent key = {}\nAD fn = cde::encode([\"CEG-chat-body/1\", room, author, minter, epoch, family])\nAD = {}\nsealed = {}\n\nSTREAM DEK\nseed = 00..1f\nroom = {:?}\nminter = {minter:?}\nepoch = {epoch}\nstream id = 80..9f\ninfo fn = rooms::keys::stream_dek_info = cde::encode([\"CEG-stream-dek/1\", room, minter, epoch, stream_id])\ninfo = {}\ndek = {}\n",
             room.0, hx(&nonce), hx(&key_info), hx(&*ck), hx(&ad), hx(&sealed), room.0, hx(&sinfo), hx(&*dek)
         )
+    }
+
+    /// Known answer, final arrays (CEG-chat-key/1, CEG-chat-body/1).
+    #[test]
+    fn the_chat_body_suite_has_this_known_answer() {
+        let k = kat_text();
+        for want in [
+            "key info = 846e4345472d636861742d6b65792f316f726f6f6d2d67726f75702d69642d316d616c696365406578616d706c6558204041424344454647 48494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+            "content key = dd36cded45e4b374048de7157321cf8a844e0e9fb697e4225dd6c735ee76173a",
+            "AD = 866f4345472d636861742d626f64792f316f726f6f6d2d67726f75702d69642d316d616c696365406578616d706c656b626f62406578616d706c65076c636861742d6d657373616765",
+            "sealed = a0a1a2a3a4a5a6a7a8a9aaabfc7c7304890c799dc7add76196d467bdcedf10c8f2",
+        ] {
+            let want = want.replace(' ', "");
+            assert!(k.replace(' ', "").contains(&want), "missing {want}");
+        }
+    }
+
+    /// Known answer, final arrays (CEG-stream-dek/1).
+    #[test]
+    fn the_stream_dek_has_this_known_answer() {
+        let k = kat_text();
+        for want in [
+            "info = 85704345472d73747265616d2d64656b2f316f726f6f6d2d67726f75702d69642d316b626f62406578616d706c65075820808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+            "dek = c7d62b54ba07d5d065dc2bf81e07de679bd3edc64f1edc278801475765b66c6d",
+        ] {
+            assert!(k.contains(want), "missing {want}");
+        }
     }
 
     #[test]

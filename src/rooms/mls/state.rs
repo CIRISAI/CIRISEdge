@@ -49,7 +49,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-#[cfg(test)]
 use super::super::store::MemoryRoomStateStore;
 use super::super::store::{RoomStateStore, StoreFault};
 use chrono::{DateTime, Utc};
