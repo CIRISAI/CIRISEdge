@@ -2136,6 +2136,8 @@ pub async fn run_links_full(
                     pace_open: false,
                     held_first: None,
                     pace_hold: false,
+                    bulk_pending: 0,
+                    bulk_idle_ticks: 0,
                     held_hello: None,
                     hello_released: false,
                     shape: shape.clone(),
@@ -2269,6 +2271,14 @@ struct LinkTask {
     held_first: Option<Frame>,
     /// A frame is held: nothing more is read from the layer above.
     pace_hold: bool,
+    /// Bulk units the pacer took and this task has not yet sent: the pacer's
+    /// own queue depth falls to zero while a released unit is still on its way
+    /// back here, so the depth alone lets a first Have pass it.
+    bulk_pending: usize,
+    /// Ticks in a row with nothing bulk queued while units are still counted
+    /// pending: a unit the pacer dropped never comes back, so the count is
+    /// cleared after two.
+    bulk_idle_ticks: u8,
     /// A plain Hello a code dial holds until the store answers.
     held_hello: Option<Vec<u8>>,
     /// The held Hello was let through: do not ask again.
@@ -2430,11 +2440,22 @@ impl LinkTask {
                 },
                 released = pace_recv(&pace_slot) => {
                     if let Some(q) = released {
+                        if q.class == super::budget::Class::Bulk {
+                            self.bulk_pending = self.bulk_pending.saturating_sub(1);
+                        }
                         self.send_paced(q).await;
                     }
                 },
                 _ = ticker.tick() => {
                     self.pump(Owned::Tick, start, &mut out_rx).await;
+                    if self.bulk_pending > 0 && self.bulk_queued() == 0 {
+                        self.bulk_idle_ticks = self.bulk_idle_ticks.saturating_add(1);
+                        if self.bulk_idle_ticks >= 2 {
+                            self.bulk_pending = 0;
+                        }
+                    } else {
+                        self.bulk_idle_ticks = 0;
+                    }
                     self.release_first().await;
                 }
             }
@@ -2570,7 +2591,7 @@ impl LinkTask {
                 Frame::Have { .. } | Frame::Want { .. } | Frame::Miss { .. }
             )
         {
-            if self.bulk_queued() > 0 {
+            if self.bulk_queued() > 0 || self.bulk_pending > 0 {
                 self.held_first = Some(f.clone());
                 self.pace_hold = true;
                 return;
@@ -2625,7 +2646,11 @@ impl LinkTask {
         match offered {
             Ok(Some(PaceOut::Send(q))) => self.send_paced(q).await,
             Ok(Some(PaceOut::Drop { why, .. })) => self.refuse(why),
-            Ok(Some(PaceOut::Wake(_)) | None) => {}
+            Ok(Some(PaceOut::Wake(_)) | None) => {
+                if class == super::budget::Class::Bulk {
+                    self.bulk_pending += 1;
+                }
+            }
             Err(e) => self.refuse(e.token()),
         }
         p.wake.notify_one();
@@ -2644,7 +2669,7 @@ impl LinkTask {
     /// The held first Have, Want or Miss goes to the pacer once nothing bulk
     /// is queued ahead of it.
     async fn release_first(&mut self) {
-        if self.held_first.is_none() || self.bulk_queued() > 0 {
+        if self.held_first.is_none() || self.bulk_queued() > 0 || self.bulk_pending > 0 {
             return;
         }
         if let Some(f) = self.held_first.take() {

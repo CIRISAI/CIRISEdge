@@ -1180,6 +1180,21 @@ async fn node_one_node_starts_on_the_persist_adapter() {
     m.shutdown(Duration::from_secs(2)).await;
 }
 
+/// Wait, bounded, until `m` has counted every one of `tokens` at least once.
+/// Bound: 20 s. A crossing link settles for 1 s, then a session asks the store
+/// about each feed item before its first frame (about 10 asks at up to 0.3 s
+/// each in a debug build), then applies the set. The assertions that follow
+/// say what was missing if the bound passes.
+async fn accord_counted(m: &crate::mesh::node::MeshHandle, tokens: &[&str]) {
+    for _ in 0..400 {
+        let t = m.metrics_totals();
+        if tokens.iter().all(|k| t.get(*k).copied().unwrap_or(0) >= 1) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Two such nodes. Prints the trace: each node's counters, what each store
 /// holds, and the first refusal or wait token. `a_dials_b` and `b_dials_a`
 /// say who prefers whom: both true is the crossing dial.
@@ -1210,7 +1225,20 @@ async fn two_nodes_exchange(seeds: (u8, u8), net_seed: u64, a_dials_b: bool, b_d
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The counters are read once the exchange has happened, not after a fixed
+    // sleep: a session starts after the crossing settle and asks the store
+    // about its feed before it reads its first frame.
+    for m in [&ma, &mb] {
+        accord_counted(
+            m,
+            &[
+                "mesh_accord_row_received",
+                "mesh_accord_object_received",
+                "mesh_accord_object_applied",
+            ],
+        )
+        .await;
+    }
     println!("store_port_live NODE2 keyed={keyed}");
     let (ta, tb) = (ma.metrics_totals(), mb.metrics_totals());
     println!("store_port_live NODE2 a metrics {ta:?}");
@@ -1437,6 +1465,16 @@ async fn node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_me
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // The store is rooted a moment before the intake counts the object.
+    accord_counted(
+        &mb,
+        &[
+            "mesh_accord_row_received",
+            "mesh_accord_object_received",
+            "mesh_accord_object_applied",
+        ],
+    )
+    .await;
     let (ta, tb) = (ma.metrics_totals(), mb.metrics_totals());
     println!("store_port_live STRANGER keyed={keyed} rooted={rooted}");
     println!("store_port_live STRANGER a metrics {ta:?}");
