@@ -8,6 +8,7 @@
 
 use tokio::sync::mpsc;
 
+#[cfg(any(test, feature = "mesh-harness"))]
 pub mod mem;
 
 /// The largest single message a link carries, in bytes (2 MiB).

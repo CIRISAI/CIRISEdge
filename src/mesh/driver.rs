@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
+#[cfg(any(test, feature = "mesh-harness"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -85,10 +86,14 @@ impl Clock for SystemClock {
     }
 }
 
-/// A clock the caller moves by hand.
+/// A clock the caller moves by hand: a TEST DOUBLE, present only in test builds
+/// and the `mesh-harness` feature (a release node could not otherwise be made to
+/// stop its own deadlines and backoffs).
+#[cfg(any(test, feature = "mesh-harness"))]
 #[derive(Debug, Default)]
 pub struct ManualClock(AtomicU64);
 
+#[cfg(any(test, feature = "mesh-harness"))]
 impl ManualClock {
     /// A clock reading `ms`.
     pub fn new(ms: u64) -> Self {
@@ -101,6 +106,7 @@ impl ManualClock {
     }
 }
 
+#[cfg(any(test, feature = "mesh-harness"))]
 impl Clock for ManualClock {
     fn now_ms(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
