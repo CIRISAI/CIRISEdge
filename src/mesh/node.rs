@@ -73,6 +73,9 @@ use super::request::{
 };
 use super::wire::accord_budget::AccordBudgetHook;
 use super::wire::direct::{CountFn, DirectNotice, DirectWire, DirectWireConfig};
+use super::wire::pairing::{
+    PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent, Verdict,
+};
 use crate::store_port::{PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort};
 
 /// Count: a frame for replication was dropped because its task is behind.
@@ -121,6 +124,7 @@ pub const NO_HANDLER: &str = "no_handler";
 const DIAL_TICK_MS: u64 = 100;
 const REPL_CHANNEL: usize = 256;
 const LINKS_QUEUE: usize = 64;
+const PAIRING_QUEUE: usize = 64;
 /// A dial this recent makes a link to the same destination a possible
 /// crossing (the handshake deadline).
 const CROSSING_WINDOW: Duration = Duration::from_secs(15);
@@ -171,6 +175,8 @@ pub struct WireConfig {
     /// The direct-link wire's settings. `None` keeps the layer's own refusal
     /// of an unanswered proposal ([`wire::direct`](super::wire::direct)).
     pub direct: Option<DirectWireConfig>,
+    /// The pairing code's settings ([`wire::pairing`](super::wire::pairing)).
+    pub pairing: PairingConfig,
 }
 
 /// Everything [`Mesh::start`] needs.
@@ -415,6 +421,8 @@ struct Inner {
     /// A link just attributed waits here for the dial policy's verdict: true
     /// when the policy keeps it, false when it orders it closed.
     verdicts: HashMap<LinkHandle, oneshot::Sender<bool>>,
+    /// Join requests held for the owner's pairing decision.
+    held_requests: HashMap<[u8; 16], IncomingRequest>,
 }
 
 struct Shared {
@@ -434,6 +442,10 @@ struct Shared {
     /// crossing.
     accord_budget: AccordBudgetHook,
     direct: Option<Arc<DirectWire>>,
+    own_kid: [u8; 32],
+    pairing: Mutex<PairingBook>,
+    pairing_tx: mpsc::Sender<PairingEvent>,
+    pairing_rx: Mutex<Option<mpsc::Receiver<PairingEvent>>>,
     recent_dials: Mutex<HashMap<[u8; 16], tokio::time::Instant>>,
     crossing_settle: Duration,
     links_out: mpsc::Sender<LinkOut>,
@@ -615,6 +627,7 @@ impl Mesh {
         let (dial_tx, dial_rx) = mpsc::unbounded_channel();
         let (links_changed, _) = watch::channel(0u64);
         let (links_out, links_rx) = mpsc::channel(LINKS_QUEUE);
+        let (pairing_tx, pairing_rx) = mpsc::channel(PAIRING_QUEUE);
         let host_counters = Arc::clone(&driver.counters);
         let rec = Arc::new(Recorder::new(clock.clone()));
         let peer_stats = Arc::new(PeerStats::with_recorder(Arc::clone(&rec)));
@@ -652,6 +665,10 @@ impl Mesh {
             links_changed,
             accord_budget: AccordBudgetHook::new(wire.accord_budget),
             direct: direct.clone(),
+            own_kid,
+            pairing: Mutex::new(PairingBook::new(wire.pairing)),
+            pairing_tx,
+            pairing_rx: Mutex::new(Some(pairing_rx)),
             recent_dials: Mutex::new(HashMap::new()),
             crossing_settle: Duration::from_millis(session.crossing_settle_ms),
             links_out,
@@ -667,6 +684,7 @@ impl Mesh {
                 sessions: HashMap::new(),
                 consumers: Vec::new(),
                 verdicts: HashMap::new(),
+                held_requests: HashMap::new(),
             }),
             handles: Mutex::new(Vec::new()),
         });
@@ -833,6 +851,13 @@ async fn dial_loop(
             },
             _ = ticker.tick() => {
                 sh.rec.sweep();
+                // HOOKUP pairing: codes the host left undecided expire.
+                let due = sh
+                    .pairing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .tick(sh.clock.now_ms());
+                pairing_act(&sh, due, None);
                 dialer.on(DialEvent::Tick { now_ms: sh.clock.now_ms() })
             }
         };
@@ -975,10 +1000,11 @@ pub fn close_event(reason: Option<CloseReason>, link: LinkHandle, now_ms: u64) -
 async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let LinkUp {
         link,
-        peer: _,
+        peer: keyed_peer,
         destination,
         initiator,
         link_id,
+        claimed,
         mut frames_in,
         frames_out,
         mut state,
@@ -1010,6 +1036,22 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     // link, attributed or not, before any Have: the replication session
     // starts only after these are queued.
     send_accord_first(&sh, link, &frames_out).await;
+    // HOOKUP pairing: a link keyed with no peer proven shows its code on both
+    // screens, from the two thumbprints (ours and the one the handshake named).
+    if keyed_peer.is_none() {
+        if let Some(peer_kid) = claimed.as_ref().and_then(thumbprint_of) {
+            let now = sh.clock.now_ms();
+            let shown = sh
+                .pairing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .on_keyed(now, link, &sh.own_kid, &peer_kid);
+            match shown {
+                Ok(ev) => pairing_act(&sh, vec![ev], None),
+                Err(e) => sh.rec.refused(e.token(), Scope::Link(link)),
+            }
+        }
+    }
     let (repl_tx, repl_rx) = mpsc::channel::<Frame>(REPL_CHANNEL);
     let mut repl_rx = Some(repl_rx);
     let mut state_open = true;
@@ -1126,6 +1168,13 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             link,
         });
     }
+    // HOOKUP pairing: a closed link releases what it held, denied.
+    let gone = sh
+        .pairing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .on_link_closed(link);
+    pairing_act(&sh, gone, None);
     // HOOKUP direct: the link closed (attributed or not).
     if let Some(d) = &sh.direct {
         d.closed(link);
@@ -1449,41 +1498,144 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             key_record,
             payload,
         } => {
-            let handler = sh.lock().handlers.get(&kind).cloned();
-            let sh2 = Arc::clone(sh);
-            sh.spawn(async move {
-                let (status, body) = match handler {
-                    Some(h) => {
-                        h.handle(IncomingRequest {
-                            link,
-                            peer,
-                            request_id,
-                            kind,
-                            sender_key_id,
-                            key_record,
-                            payload,
-                        })
-                        .await
+            let req = IncomingRequest {
+                link,
+                peer,
+                request_id,
+                kind,
+                sender_key_id,
+                key_record,
+                payload,
+            };
+            // HOOKUP pairing: a request on a link that is not attributed is a
+            // join request. It is held until the owner has matched the two
+            // screens; an attributed link is never held.
+            if !attributed {
+                let held = sh
+                    .pairing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .on_request_delivered(now, link, request_id);
+                match held {
+                    Ok(None) => {
+                        sh.lock().held_requests.insert(request_id, req);
+                        return;
                     }
-                    None => (Status::Refused(NO_HANDLER.to_owned()), Vec::new()),
-                };
-                let now = sh2.clock.now_ms();
-                let mut answer = sh2.lock().door.answer(&request_id, status, body, now);
-                if answer.is_err() {
-                    sh2.rec.count(TOKEN_ANSWER_TOO_LARGE, sh2.scope_of(link));
-                    answer = sh2.lock().door.answer(
-                        &request_id,
-                        Status::Refused("answer_too_large".to_owned()),
-                        Vec::new(),
-                        now,
-                    );
+                    Ok(Some(ev)) => {
+                        pairing_act(sh, vec![ev], Some(req));
+                        return;
+                    }
+                    // No code on this link: an ordinary request.
+                    Err(PairingError::UnknownLink) => {}
+                    Err(e) => {
+                        sh.rec.refused(e.token(), sh.scope_of(link));
+                        answer_refused(sh, link, request_id, e.token());
+                        return;
+                    }
                 }
-                if let Ok(Some((l, f))) = answer {
-                    send_on(&sh2, l, f);
-                }
-            });
+            }
+            run_request(sh, req);
         }
     }
+}
+
+/// Answer a pending request with a refusal name, on its link.
+fn answer_refused(sh: &Arc<Shared>, link: LinkHandle, request_id: [u8; 16], token: &str) {
+    let now = sh.clock.now_ms();
+    let answer = sh.lock().door.answer(
+        &request_id,
+        Status::Refused(token.to_owned()),
+        Vec::new(),
+        now,
+    );
+    if let Ok(Some((l, f))) = answer {
+        send_on(sh, l, f);
+    } else {
+        // Expired or unknown: nothing to send. The asker has its own timeout.
+        let _ = link;
+    }
+}
+
+/// Hand a delivered request to its handler, and answer it.
+fn run_request(sh: &Arc<Shared>, req: IncomingRequest) {
+    let handler = sh.lock().handlers.get(&req.kind).cloned();
+    let sh2 = Arc::clone(sh);
+    sh.spawn(async move {
+        let (link, request_id) = (req.link, req.request_id);
+        let (status, body) = match handler {
+            Some(h) => h.handle(req).await,
+            None => (Status::Refused(NO_HANDLER.to_owned()), Vec::new()),
+        };
+        let now = sh2.clock.now_ms();
+        let mut answer = sh2.lock().door.answer(&request_id, status, body, now);
+        if answer.is_err() {
+            sh2.rec.count(TOKEN_ANSWER_TOO_LARGE, sh2.scope_of(link));
+            answer = sh2.lock().door.answer(
+                &request_id,
+                Status::Refused("answer_too_large".to_owned()),
+                Vec::new(),
+                now,
+            );
+        }
+        if let Ok(Some((l, f))) = answer {
+            send_on(&sh2, l, f);
+        }
+    });
+}
+
+/// Act on what the pairing book says: show a code to the host, release a held
+/// join request (confirmed: to its handler; denied or expired: refused by
+/// name), or note a decision made before the request came. `fresh` is the
+/// request that has just been delivered, for a decision made before it.
+fn pairing_act(sh: &Arc<Shared>, events: Vec<PairingEvent>, mut fresh: Option<IncomingRequest>) {
+    for ev in events {
+        match &ev {
+            PairingEvent::Show(_) | PairingEvent::Gone { .. } => {
+                if sh.pairing_tx.try_send(ev.clone()).is_err() {
+                    sh.rec.count("mesh_pairing_events_dropped", Scope::Node);
+                }
+            }
+            PairingEvent::Decided {
+                link,
+                request_id,
+                verdict,
+            } => {
+                let (link, verdict) = (*link, *verdict);
+                let Some(id) = *request_id else {
+                    // A decision made before the request: kept by the book.
+                    let _ = sh.pairing_tx.try_send(ev.clone());
+                    continue;
+                };
+                let req = match fresh.take() {
+                    Some(r) if r.request_id == id => Some(r),
+                    other => {
+                        fresh = other;
+                        sh.lock().held_requests.remove(&id)
+                    }
+                };
+                match (verdict.token(), req) {
+                    (None, Some(r)) => run_request(sh, r),
+                    (Some(token), _) => {
+                        sh.rec.refused(token, sh.scope_of(link));
+                        answer_refused(sh, link, id, token);
+                    }
+                    (None, None) => sh.rec.count("mesh_pairing_request_gone", sh.scope_of(link)),
+                }
+            }
+        }
+    }
+}
+
+/// The 32-byte key thumbprint inside an identity reference
+/// (`urn:ietf:params:oauth:ckt:sha-256:` plus the base64url of the
+/// thumbprint). Never made up from other text: anything else is `None`.
+fn thumbprint_of(peer: &PeerRef) -> Option<[u8; 32]> {
+    use base64::Engine as _;
+    let rest = peer.0.strip_prefix("urn:ietf:params:oauth:ckt:sha-256:")?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(rest)
+        .ok()?;
+    <[u8; 32]>::try_from(b.as_slice()).ok()
 }
 
 impl MeshHandle {
@@ -1766,6 +1918,60 @@ impl MeshHandle {
     #[must_use]
     pub fn metrics_totals(&self) -> BTreeMap<&'static str, u64> {
         self.sh.rec.totals()
+    }
+
+    /// The pairing code a keyed, unattributed link shows, for the host to put
+    /// on screen. The same digits and words show at the other end.
+    #[must_use]
+    pub fn pairing_code(&self, link: LinkHandle) -> Option<PairingCode> {
+        self.sh
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .code(link)
+    }
+
+    /// The owner matched the two screens: release the held join request.
+    ///
+    /// # Errors
+    /// [`PairingError`] when the link has no code.
+    pub async fn confirm_pairing(&self, link: LinkHandle) -> Result<(), PairingError> {
+        let now = self.sh.clock.now_ms();
+        let ev = self
+            .sh
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .confirm(now, link)?;
+        pairing_act(&self.sh, ev, None);
+        Ok(())
+    }
+
+    /// The owner says the screens do not match: refuse the held join request.
+    ///
+    /// # Errors
+    /// [`PairingError`] when the link has no code.
+    pub async fn deny_pairing(&self, link: LinkHandle) -> Result<(), PairingError> {
+        let now = self.sh.clock.now_ms();
+        let ev = self
+            .sh
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .deny(now, link)?;
+        pairing_act(&self.sh, ev, None);
+        Ok(())
+    }
+
+    /// The pairing events (codes to show, decisions). Taken once; a full
+    /// queue drops the event and counts `mesh_pairing_events_dropped`.
+    #[must_use]
+    pub fn pairing_events(&self) -> Option<mpsc::Receiver<PairingEvent>> {
+        self.sh
+            .pairing_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Links on a punched path now (0 without the direct-link wire).

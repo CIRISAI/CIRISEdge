@@ -658,6 +658,12 @@ impl LinkSession {
         self.gate.clone()
     }
 
+    /// The peer the handshake named: a claim until the link is attributed.
+    #[must_use]
+    pub fn claimed_peer(&self) -> Option<&PeerRef> {
+        self.claimed.as_ref()
+    }
+
     /// The link id both ends derive, once known.
     #[must_use]
     pub fn link_id(&self) -> Option<LinkId> {
@@ -1578,6 +1584,10 @@ pub struct LinkUp {
     /// The id both ends derived for this link ([`link_id`]); the same at
     /// both ends.
     pub link_id: Option<[u8; 16]>,
+    /// The peer the handshake named, a CLAIM until the link is attributed: the
+    /// responder's key id at the dialling end, the claimed initiator at the
+    /// dialled end. For the pairing code only; never an identity.
+    pub claimed: Option<PeerRef>,
     /// The link's handshake transcript hash, kept current by the driver (it
     /// changes at a promotion). The signing context of a join request.
     pub transcript: watch::Receiver<Option<[u8; 32]>>,
@@ -2377,6 +2387,7 @@ impl LinkTask {
             destination: self.session.peer_destination(),
             initiator: self.session.is_initiator(),
             link_id: self.session.link_id().map(|l| l.0),
+            claimed: self.session.claimed_peer().cloned(),
             transcript: tr_rx,
             closed: reason_rx,
             frames_in: in_rx,
