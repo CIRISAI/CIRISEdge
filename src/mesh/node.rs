@@ -81,6 +81,8 @@ use super::wire::direct::{CountFn, DirectNotice, DirectWire, DirectWireConfig};
 use super::wire::hidden::{HeldKey, Hidden, HiddenReport, HiddenResolve};
 use super::wire::pacer::{LinkPacers, PacerConfig, PacerStats};
 use super::wire::pairing::{PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent};
+use super::wire::rooms::{RoomsOut, RoomsWire, RoomsWireConfig};
+use crate::rooms::store::RoomStateStore;
 use crate::store_port::{
     ContactCode, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
 };
@@ -132,6 +134,7 @@ const DIAL_TICK_MS: u64 = 100;
 const REPL_CHANNEL: usize = 256;
 const LINKS_QUEUE: usize = 64;
 const PAIRING_QUEUE: usize = 64;
+const ROOMS_QUEUE: usize = 64;
 /// A dial this recent makes a link to the same destination a possible
 /// crossing (the handshake deadline).
 const CROSSING_WINDOW: Duration = Duration::from_secs(15);
@@ -193,6 +196,12 @@ pub struct WireConfig {
     pub hidden: Option<Arc<Hidden>>,
     /// The pacer and the budget ([`wire::pacer`](super::wire::pacer)).
     pub pacer: PacerConfig,
+    /// The sealed key-value door room keys live in. `None`: no rooms wire.
+    /// There is no store verb for it: the adapter implements the trait over
+    /// the engine's sealed state.
+    pub room_state: Option<Arc<dyn RoomStateStore>>,
+    /// The rooms wire's limits.
+    pub rooms: RoomsWireConfig,
 }
 
 impl Default for WireConfig {
@@ -205,6 +214,8 @@ impl Default for WireConfig {
             code_dials_max: DEFAULT_MAX_DIALS,
             hidden: None,
             pacer: PacerConfig::default(),
+            room_state: None,
+            rooms: RoomsWireConfig::default(),
         }
     }
 }
@@ -305,6 +316,9 @@ pub enum MeshError {
     /// The node is shutting down.
     #[error("mesh node: shutting down")]
     Shutdown,
+    /// The rooms' sealed key state could not be opened.
+    #[error("mesh node: room state could not be opened: {0}")]
+    RoomsOpen(String),
     /// The layer's idle timeout does not cover replication's longest quiet
     /// interval.
     #[error("mesh node: the layer's idle timeout is shorter than replication's quiet interval")]
@@ -333,6 +347,7 @@ impl MeshError {
             Self::SendFailed => "mesh_node_send_failed",
             Self::Timeout => "mesh_node_timeout",
             Self::Shutdown => "mesh_node_shutdown",
+            Self::RoomsOpen(_) => "mesh_node_rooms_open",
             Self::ConsumerExists => "mesh_node_consumer_exists",
             Self::IdleTimeoutTooShort => "mesh_node_idle_timeout_too_short",
         }
@@ -474,6 +489,9 @@ struct Shared {
     direct: Option<Arc<DirectWire>>,
     anchors: Arc<CodeAnchors>,
     hidden: Option<Arc<Hidden>>,
+    rooms: Option<Arc<RoomsWire>>,
+    rooms_tx: mpsc::Sender<RoomsOut>,
+    rooms_rx: Mutex<Option<mpsc::Receiver<RoomsOut>>>,
     pacers: Arc<Mutex<LinkPacers>>,
     pace_routes: PaceRoutes,
     pace_wake: Arc<tokio::sync::Notify>,
@@ -594,7 +612,7 @@ impl Mesh {
             session,
             request_door,
             admit,
-            wire,
+            mut wire,
             signer,
             verifier,
             own_key_record,
@@ -685,6 +703,16 @@ impl Mesh {
             }
             None => (None, None),
         };
+        // HOOKUP rooms: the room keys, loaded once from the sealed state.
+        let (rooms_tx, rooms_rx) = mpsc::channel(ROOMS_QUEUE);
+        let rooms = match wire.room_state.take() {
+            Some(state) => Some(Arc::new(
+                RoomsWire::open(state, me.to_string(), wire.rooms)
+                    .await
+                    .map_err(|e| MeshError::RoomsOpen(e.to_string()))?,
+            )),
+            None => None,
+        };
         // HOOKUP anchor: the book of contact-code dials in flight.
         let anchors = {
             let mut c = AnchorConfig::new(session.handshake_timeout_ms);
@@ -709,6 +737,9 @@ impl Mesh {
             direct: direct.clone(),
             anchors: Arc::clone(&anchors),
             hidden: wire.hidden.clone(),
+            rooms,
+            rooms_tx,
+            rooms_rx: Mutex::new(Some(rooms_rx)),
             pacers: Arc::new(Mutex::new(LinkPacers::new(wire.pacer))),
             pace_routes: Arc::new(Mutex::new(HashMap::new())),
             pace_wake: Arc::new(tokio::sync::Notify::new()),
@@ -765,6 +796,29 @@ impl Mesh {
                     .is_err()
                 {
                     rec.count("mesh_node_run_links_failed", Scope::Node);
+                }
+            });
+        }
+        // HOOKUP rooms: expiry sweeps and mint-due events, once a second.
+        if let Some(r) = sh.rooms.clone() {
+            let (sh2, mut sd) = (Arc::clone(&sh), shutdown_rx.clone());
+            sh.spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => match r.on_tick(sh2.clock.now_ms()).await {
+                            Ok(events) => {
+                                for e in events {
+                                    if sh2.rooms_tx.try_send(e).is_err() {
+                                        sh2.rec.count("mesh_rooms_events_dropped", Scope::Node);
+                                    }
+                                }
+                            }
+                            Err(_) => sh2.rec.count("mesh_rooms_tick_failed", Scope::Node),
+                        },
+                        r = sd.changed() => if r.is_err() || *sd.borrow() { break },
+                    }
                 }
             });
         }
@@ -2055,6 +2109,25 @@ impl MeshHandle {
     #[must_use]
     pub fn metrics_totals(&self) -> BTreeMap<&'static str, u64> {
         self.sh.rec.totals()
+    }
+
+    /// The rooms wire: room keys, grants, sealing and opening of bodies, and
+    /// removal (see [`wire::rooms`](super::wire::rooms)). `None` without a
+    /// `room_state`.
+    #[must_use]
+    pub fn rooms(&self) -> Option<&RoomsWire> {
+        self.sh.rooms.as_deref()
+    }
+
+    /// What the rooms wire asks the host: a mint is due, keys expired. Taken
+    /// once; a full queue drops the event and counts it.
+    #[must_use]
+    pub fn rooms_events(&self) -> Option<mpsc::Receiver<RoomsOut>> {
+        self.sh
+            .rooms_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Hidden groups: the host installed, dropped or rotated a room key. The
