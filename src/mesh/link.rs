@@ -88,6 +88,27 @@ pub enum LinkEvent {
     },
 }
 
+/// How a node answers a [`LinkEvent::DirectRequested`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectAnswer {
+    /// Take the link direct.
+    Accept,
+    /// Refuse. The proposer reads it as a no and backs off.
+    Reject,
+    /// Not yet: the answer waits on something this node does not hold (the
+    /// store has not said). The proposer reads it as a wait, never as a
+    /// refusal: it fails with `DirectFailure::Rejected(`[`REJECT_NOT_YET`]`)`
+    /// and is not backed off as a no. A layer that cannot carry it says so
+    /// ([`LinkError::Unsupported`]) and changes nothing; it never sends a
+    /// plain reject in its place.
+    NotYet,
+}
+
+/// The reject reason byte a not-yet answer travels as: the proposer's
+/// [`DirectFailure::Rejected`] carries it. Equal to the direct core's own
+/// constant, which a test pins.
+pub const REJECT_NOT_YET: u8 = 0x13;
+
 /// Why an upgrade to a direct path ended without one (leviculum's failure,
 /// mapped 1:1). [`Self::token`] is the telemetry name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,12 +472,19 @@ pub trait LinkLayer: Send + Sync + 'static {
         Err(LinkError::Unsupported)
     }
 
-    /// Answer a [`LinkEvent::DirectRequested`].
+    /// Answer a [`LinkEvent::DirectRequested`]. [`DirectAnswer::NotYet`] makes
+    /// the proposer fail with `Rejected(`[`REJECT_NOT_YET`]`)`, which it reads
+    /// as a wait, not a no.
     ///
     /// # Errors
-    /// [`LinkError::Unsupported`], or [`LinkError::Layer`] when nothing waits
-    /// for an answer.
-    async fn answer_direct(&self, _link: LinkHandle, _accept: bool) -> Result<(), LinkError> {
+    /// [`LinkError::Unsupported`] (also for a `NotYet` the layer cannot carry:
+    /// the request stays pending and nothing is sent), or [`LinkError::Layer`]
+    /// when nothing waits for an answer.
+    async fn answer_direct(
+        &self,
+        _link: LinkHandle,
+        _answer: DirectAnswer,
+    ) -> Result<(), LinkError> {
         Err(LinkError::Unsupported)
     }
 

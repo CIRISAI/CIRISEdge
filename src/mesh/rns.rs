@@ -63,8 +63,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::link::{
-    CloseReason, Datagram, DatagramError, Destination, DirectFailure, LinkError, LinkEvent,
-    LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys, MAX_MESSAGE,
+    CloseReason, Datagram, DatagramError, Destination, DirectAnswer, DirectFailure, LinkError,
+    LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys, MAX_MESSAGE,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
@@ -1742,12 +1742,17 @@ impl LinkLayer for RnsLink {
             })
     }
 
-    async fn answer_direct(&self, link: LinkHandle, accept: bool) -> Result<(), LinkError> {
+    async fn answer_direct(&self, link: LinkHandle, answer: DirectAnswer) -> Result<(), LinkError> {
         let id = self.id_of(link).ok_or(LinkError::Closed)?;
-        let r = if accept {
-            self.inner.node.accept_direct_link(&id).await
-        } else {
-            self.inner.node.reject_direct_link(&id).await
+        let r = match answer {
+            DirectAnswer::Accept => self.inner.node.accept_direct_link(&id).await,
+            DirectAnswer::Reject => self.inner.node.reject_direct_link(&id).await,
+            // At the pin leviculum's `reject_direct_link` sends the fixed
+            // reason POLICY and takes none, so a not-yet cannot be told from
+            // a no on the wire. It is NOT sent as a reject: the request stays
+            // pending (the host may still accept within the layer's answer
+            // window) and the caller is told.
+            DirectAnswer::NotYet => return Err(LinkError::Unsupported),
         };
         r.map_err(|e| layer("answer direct", e))
     }
