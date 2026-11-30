@@ -37,6 +37,16 @@ pub const MAX_HELLO_STATEMENTS: usize = 32;
 /// Most statement bytes in one `Hello` frame, summed over its statements.
 pub const MAX_HELLO_LEN: usize = 256 * 1024;
 
+/// The bytes a `Row` frame adds around its statement: magic, version, the row
+/// id, the statement id and the length field.
+pub const ROW_FRAME_OVERHEAD: usize = 4 + 1 + ID_LEN + ID_LEN + 4;
+
+// The largest statement and its row header must fit one link message.
+const _: () = assert!(
+    MAX_STATEMENT_LEN + ROW_FRAME_OVERHEAD <= super::link::MAX_MESSAGE,
+    "the largest statement plus its Row header must fit one link message"
+);
+
 /// The version byte every frame carries.
 pub const FRAME_VERSION: u8 = 0x01;
 
@@ -1428,6 +1438,20 @@ mod tests {
             }
             let _ = Frame::decode(&buf);
         }
+    }
+
+    /// Catches a Row overhead constant that drifts from the encoder, or a
+    /// largest statement that no longer fits one link message (H13, test 35).
+    #[test]
+    fn the_largest_statement_plus_its_row_frame_header_fits_one_link_message() {
+        let f = Frame::Row {
+            row_id: RowId([1; ID_LEN]),
+            statement_id: StatementId([2; ID_LEN]),
+            statement: arc(&vec![3; MAX_STATEMENT_LEN]),
+        };
+        let bytes = f.encode().unwrap();
+        assert_eq!(bytes.len(), MAX_STATEMENT_LEN + ROW_FRAME_OVERHEAD);
+        assert!(bytes.len() <= crate::mesh::link::MAX_MESSAGE);
     }
 
     mod props {
