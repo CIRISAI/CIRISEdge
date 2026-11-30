@@ -48,22 +48,38 @@ const MAX_STORE_BACKOFF_MS: u64 = 5_000;
 const OUTBOX_HIGH: usize = 256;
 
 /// A source of time, in milliseconds.
-pub trait Clock: Send + Sync {
+pub trait Clock: Send + Sync + std::fmt::Debug {
     /// The current time in milliseconds. It never goes backwards.
     fn now_ms(&self) -> u64;
+
+    /// The wall-clock instant, in POSIX milliseconds, that a route read
+    /// decides at. It comes from the host's own reading of the system clock,
+    /// taken once; nothing below the host reads the system clock.
+    fn wall_ms(&self) -> i64;
 }
 
 /// Time since this clock was made, from the monotonic system clock.
 #[derive(Debug)]
 pub struct SystemClock {
     start: Instant,
+    wall_base_ms: i64,
 }
 
 impl SystemClock {
-    /// A clock that reads zero now.
+    /// A clock that reads zero now, and whose wall instant starts at zero.
+    /// For tests that do not read the wall instant; a host uses
+    /// [`Self::with_wall_base`].
     pub fn new() -> Self {
+        Self::with_wall_base(0)
+    }
+
+    /// A clock that reads zero now, whose wall instant is `wall_base_ms` (the
+    /// host's own reading of the system clock, taken once, in POSIX
+    /// milliseconds) plus the monotonic time since.
+    pub fn with_wall_base(wall_base_ms: i64) -> Self {
         Self {
             start: Instant::now(),
+            wall_base_ms,
         }
     }
 }
@@ -78,27 +94,57 @@ impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
+
+    fn wall_ms(&self) -> i64 {
+        self.wall_base_ms
+            .saturating_add(i64::try_from(self.start.elapsed().as_millis()).unwrap_or(i64::MAX))
+    }
 }
 
 /// A clock the caller moves by hand.
 #[derive(Debug, Default)]
-pub struct ManualClock(AtomicU64);
+pub struct ManualClock {
+    mono: AtomicU64,
+    wall: std::sync::atomic::AtomicI64,
+}
 
 impl ManualClock {
-    /// A clock reading `ms`.
+    /// A clock reading `ms`, whose wall instant is zero until set.
     pub fn new(ms: u64) -> Self {
-        Self(AtomicU64::new(ms))
+        Self {
+            mono: AtomicU64::new(ms),
+            wall: std::sync::atomic::AtomicI64::new(0),
+        }
     }
 
-    /// Move the clock forward by `ms`.
+    /// A clock reading `ms` whose wall instant is `wall_ms`.
+    pub fn with_wall(ms: u64, wall_ms: i64) -> Self {
+        Self {
+            mono: AtomicU64::new(ms),
+            wall: std::sync::atomic::AtomicI64::new(wall_ms),
+        }
+    }
+
+    /// Set the wall instant.
+    pub fn set_wall_ms(&self, wall_ms: i64) {
+        self.wall.store(wall_ms, Ordering::SeqCst);
+    }
+
+    /// Move the clock forward by `ms`; the wall instant moves with it.
     pub fn advance(&self, ms: u64) {
-        self.0.fetch_add(ms, Ordering::SeqCst);
+        self.mono.fetch_add(ms, Ordering::SeqCst);
+        self.wall
+            .fetch_add(i64::try_from(ms).unwrap_or(i64::MAX), Ordering::SeqCst);
     }
 }
 
 impl Clock for ManualClock {
     fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.mono.load(Ordering::SeqCst)
+    }
+
+    fn wall_ms(&self) -> i64 {
+        self.wall.load(Ordering::SeqCst)
     }
 }
 

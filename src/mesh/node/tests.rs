@@ -178,7 +178,9 @@ fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshCon
         signer: Arc::new(FakeSigner(key_record.clone())),
         verifier: Arc::new(FakeVerifier),
         own_key_record: Arc::from(key_record),
-        clock: Arc::new(crate::mesh::driver::SystemClock::new()),
+        clock: Arc::new(crate::mesh::driver::SystemClock::with_wall_base(
+            1_700_000_000_000,
+        )),
         announced: true,
     }
 }

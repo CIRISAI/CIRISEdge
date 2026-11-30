@@ -329,6 +329,16 @@ async fn publish_route(
     net: u8,
     valid_until_ms: Option<u64>,
 ) -> (String, u64) {
+    publish_route_with(live, seed, net, valid_until_ms, true).await
+}
+
+async fn publish_route_with(
+    live: &Live,
+    seed: &str,
+    net: u8,
+    valid_until_ms: Option<u64>,
+    transit: bool,
+) -> (String, u64) {
     let rec = live
         .store
         .put(Arc::from(key_record(seed, &["user"])), None)
@@ -343,28 +353,29 @@ async fn publish_route(
     let opts = BindOptions {
         asserted_at_ms: asserted,
         valid_until_ms,
-        extra: vec![
-            (
-                "transport_destination",
-                map(vec![
-                    ("reticulum_x25519_pubkey", Value::Bytes(x.to_vec())),
-                    ("reticulum_ed25519_pubkey", Value::Bytes(ed.to_vec())),
-                    ("app_name", Value::Text("ciris".into())),
-                    ("aspects", Value::Array(vec![Value::Text("edge".into())])),
-                    (
-                        "destination_hash",
-                        Value::Bytes(destination_of(&x, &ed).to_vec()),
-                    ),
-                ]),
-            ),
-            (
-                "transit_xwing_pubkey",
-                Value::Bytes(vec![net.wrapping_add(100); 1216]),
-            ),
-        ],
+        extra: vec![(
+            "transport_destination",
+            map(vec![
+                ("reticulum_x25519_pubkey", Value::Bytes(x.to_vec())),
+                ("reticulum_ed25519_pubkey", Value::Bytes(ed.to_vec())),
+                ("app_name", Value::Text("ciris".into())),
+                ("aspects", Value::Array(vec![Value::Text("edge".into())])),
+                (
+                    "destination_hash",
+                    Value::Bytes(destination_of(&x, &ed).to_vec()),
+                ),
+            ]),
+        )],
         head: None,
         further_heads: vec![],
     };
+    let mut opts = opts;
+    if transit {
+        opts.extra.push((
+            "transit_xwing_pubkey",
+            Value::Bytes(vec![net.wrapping_add(100); 1216]),
+        ));
+    }
     let dir = live.store.engine.federation_directory();
     put_bind(dir.as_ref(), seed, seed, seed, "server", &opts)
         .await
@@ -387,6 +398,15 @@ async fn store_port_live_a_published_route_is_in_force_inside_its_life() {
         panic!("not usable: {ans:?}");
     };
     assert!(!pinned);
+    let before = live
+        .store
+        .node_route(&PeerRef::new(&node), i64::try_from(at).unwrap() - 3_600_000)
+        .await
+        .unwrap();
+    println!("store_port_live BEFORE-START {before:?}");
+    // OBSERVED, not asserted: the engine's route read has no start bound at
+    // this pin (`valid_until` ends a route; `asserted_at` does not begin one),
+    // so a read before the row's own instant still answers in force.
     assert_eq!(route.destination_hash, destination_of(&[11; 32], &[12; 32]));
     assert_eq!(route.reticulum_x25519_pubkey, [11; 32]);
     assert_eq!(&route.transit_xwing_pubkey[..4], &[111; 4]);
@@ -669,4 +689,19 @@ async fn store_port_live_a_route_before_its_record_waits_then_is_admitted() {
         .await
         .unwrap();
     assert!(matches!(ans, RouteAnswer::Usable { .. }), "{ans:?}");
+}
+
+/// A route row in force with no transit key is `Unusable` by its fixed
+/// token, counted: not a wait, not a store fault, not a route.
+#[tokio::test]
+async fn store_port_live_a_route_without_a_transit_key_is_unusable() {
+    let live = open(0x84).await;
+    let (node, at) = publish_route_with(&live, "route-h", 71, None, false).await;
+    let ans = live
+        .store
+        .node_route(&PeerRef::new(&node), i64::try_from(at).unwrap() + 1_000)
+        .await
+        .unwrap();
+    assert_eq!(ans, RouteAnswer::Unusable("route_no_transit_key"));
+    assert_eq!(live.store.counters().store_port_route_unusable, 1);
 }

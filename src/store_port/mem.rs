@@ -93,6 +93,9 @@ struct Inner {
     feed: BTreeMap<Cursor, FeedItem>,
     route_feed: BTreeMap<Cursor, PeerRef>,
     routes: HashMap<PeerRef, NodeRoute>,
+    /// A route's life: usable from `.0` up to (not including) `.1`, in POSIX
+    /// milliseconds; `None` is unbounded on that side.
+    route_windows: HashMap<PeerRef, (Option<i64>, Option<i64>)>,
     route_hooks: Vec<RouteHook>,
     accord: Vec<Arc<[u8]>>,
     keys: std::collections::HashSet<String>,
@@ -230,6 +233,12 @@ impl Inner {
         outcome
     }
 
+    fn route_live(&self, node: &PeerRef, at_ms: i64) -> bool {
+        self.route_windows.get(node).is_none_or(|(from, until)| {
+            from.is_none_or(|f| at_ms >= f) && until.is_none_or(|u| at_ms < u)
+        })
+    }
+
     fn install_route(&mut self, node: PeerRef, route: NodeRoute) {
         let cursor = Cursor {
             admitted_us: self.tick(),
@@ -332,6 +341,7 @@ impl MemStore {
                 feed: BTreeMap::new(),
                 route_feed: BTreeMap::new(),
                 routes: HashMap::new(),
+                route_windows: HashMap::new(),
                 route_hooks: Vec::new(),
                 accord: Vec::new(),
                 keys: std::collections::HashSet::default(),
@@ -489,6 +499,20 @@ impl MemStore {
     /// Set a node's route directly and bump the route change feed.
     pub fn set_node_route(&self, node: PeerRef, route: NodeRoute) {
         self.lock().install_route(node, route);
+    }
+
+    /// Set a node's route with a life: usable from `from_ms` up to (not
+    /// including) `until_ms`, in POSIX milliseconds (`None`: unbounded).
+    pub fn set_node_route_window(
+        &self,
+        node: PeerRef,
+        route: NodeRoute,
+        from_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) {
+        let mut g = self.lock();
+        g.route_windows.insert(node.clone(), (from_ms, until_ms));
+        g.install_route(node, route);
     }
 
     /// Set what [`StorePort::accord_set`] answers: these statements, in this
@@ -733,12 +757,12 @@ impl StorePort for MemStore {
         Ok(derive(self.rule, bytes))
     }
 
-    async fn node_route(&self, node: &PeerRef, _at_ms: i64) -> Result<RouteAnswer, PortError> {
-        // The in-memory store holds one route per node and gives it no
-        // lifetime, so the instant does not matter here.
-        Ok(self
-            .lock()
-            .routes
+    async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError> {
+        let g = self.lock();
+        if !g.route_live(node, at_ms) {
+            return Ok(RouteAnswer::NoRoute);
+        }
+        Ok(g.routes
             .get(node)
             .cloned()
             .map_or(RouteAnswer::NoRoute, |route| RouteAnswer::Usable {
@@ -810,16 +834,12 @@ impl StorePort for MemStore {
         out.ok_or_else(|| PortError::Unavailable("no owner answer programmed".into()))
     }
 
-    async fn node_at(
-        &self,
-        destination: &[u8; 16],
-        _at_ms: i64,
-    ) -> Result<NodeAtAnswer, PortError> {
+    async fn node_at(&self, destination: &[u8; 16], at_ms: i64) -> Result<NodeAtAnswer, PortError> {
         let g = self.lock();
         let mut hits: Vec<PeerRef> = g
             .routes
             .iter()
-            .filter(|(_, r)| &r.destination_hash == destination)
+            .filter(|(n, r)| &r.destination_hash == destination && g.route_live(n, at_ms))
             .map(|(n, _)| n.clone())
             .collect();
         hits.sort();
@@ -1195,6 +1215,43 @@ mod store_port_tests {
         s.set_node_route(n1.clone(), route(3));
         let (peers, _) = s.routes_changed_since(cur, 10).await.unwrap();
         assert_eq!(peers, vec![n1]);
+    }
+
+    /// A route with a life is not usable before its start or at its end.
+    /// Breaks if the instant is ignored.
+    #[tokio::test]
+    async fn store_port_a_route_outside_its_life_is_not_usable() {
+        let s = MemStore::new(IdRule::Sha256);
+        let n = peer("n");
+        let route = NodeRoute {
+            reticulum_x25519_pubkey: [3; 32],
+            reticulum_ed25519_pubkey: [3; 32],
+            destination_hash: [3; 16],
+            app_name: "ciris".into(),
+            aspects: vec![],
+            transit_xwing_pubkey: Box::new([3; 1216]),
+            row_id: RowId([3; 32]),
+            statements: Vec::new(),
+        };
+        s.set_node_route_window(n.clone(), route, Some(1_000), Some(2_000));
+        assert_eq!(s.node_route(&n, 999).await.unwrap(), RouteAnswer::NoRoute);
+        assert!(matches!(
+            s.node_route(&n, 1_000).await.unwrap(),
+            RouteAnswer::Usable { .. }
+        ));
+        assert!(matches!(
+            s.node_route(&n, 1_999).await.unwrap(),
+            RouteAnswer::Usable { .. }
+        ));
+        assert_eq!(s.node_route(&n, 2_000).await.unwrap(), RouteAnswer::NoRoute);
+        assert_eq!(
+            s.node_at(&[3; 16], 2_000).await.unwrap(),
+            NodeAtAnswer::None
+        );
+        assert_eq!(
+            s.node_at(&[3; 16], 1_500).await.unwrap(),
+            NodeAtAnswer::One(n)
+        );
     }
 
     /// Rule 5. Breaks if the trait stops being object-safe.

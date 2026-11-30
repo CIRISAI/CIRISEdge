@@ -58,11 +58,15 @@ use super::{
 /// of that size can ask for one more and learn whether the feed goes on.
 const PAGE_CAP: usize = 999;
 
+/// The fixed token of a route row that carries no transit key.
+pub const ROUTE_NO_TRANSIT_KEY: &str = "route_no_transit_key";
+
 /// The store port over a real engine.
 pub struct PersistStore {
     engine: Arc<Engine>,
     non_row_skipped: AtomicU64,
     route_contested: AtomicU64,
+    route_unusable: AtomicU64,
     destination_ambiguous: AtomicU64,
 }
 
@@ -75,6 +79,8 @@ pub struct PersistCounters {
     pub store_port_feed_non_row_skipped: u64,
     /// Route reads that found contested rows. Never resolved to one.
     pub store_port_route_contested: u64,
+    /// Route reads that found a route row with no transit key.
+    pub store_port_route_unusable: u64,
     /// Destination reads that found more than one node. Never picked.
     pub store_port_destination_ambiguous: u64,
 }
@@ -86,6 +92,7 @@ impl PersistStore {
             engine,
             non_row_skipped: AtomicU64::new(0),
             route_contested: AtomicU64::new(0),
+            route_unusable: AtomicU64::new(0),
             destination_ambiguous: AtomicU64::new(0),
         }
     }
@@ -95,6 +102,7 @@ impl PersistStore {
         PersistCounters {
             store_port_feed_non_row_skipped: self.non_row_skipped.load(Ordering::Relaxed),
             store_port_route_contested: self.route_contested.load(Ordering::Relaxed),
+            store_port_route_unusable: self.route_unusable.load(Ordering::Relaxed),
             store_port_destination_ambiguous: self.destination_ambiguous.load(Ordering::Relaxed),
         }
     }
@@ -327,14 +335,11 @@ pub fn changed_peers(changes: &[(EngineRowId, RouteChange)]) -> Vec<PeerRef> {
     out
 }
 
-/// The port's route, from the engine's and the statements it names.
-pub fn port_route(r: &EngineNodeRoute, statements: Vec<Statement>) -> Result<NodeRoute, PortError> {
-    let Some(transit) = r.transit_xwing_pubkey.clone() else {
-        return Err(PortError::Unavailable(
-            "store_port: the route row carries no transit key".into(),
-        ));
-    };
-    Ok(NodeRoute {
+/// The port's route, from the engine's and the statements it names. `None`
+/// when the row carries no transit key: it is in force but cannot be dialled.
+pub fn port_route(r: &EngineNodeRoute, statements: Vec<Statement>) -> Option<NodeRoute> {
+    let transit = r.transit_xwing_pubkey.clone()?;
+    Some(NodeRoute {
         reticulum_x25519_pubkey: r.reticulum_x25519_pubkey,
         reticulum_ed25519_pubkey: r.reticulum_ed25519_pubkey,
         destination_hash: r.destination_hash,
@@ -490,7 +495,10 @@ pub fn feed_item_of(s: &ServedStatement) -> Result<Option<FeedItem>, PortError> 
 
 impl PersistStore {
     /// Fetch a route's statements and build the port's route.
-    async fn route_with_statements(&self, r: &EngineNodeRoute) -> Result<NodeRoute, PortError> {
+    async fn route_with_statements(
+        &self,
+        r: &EngineNodeRoute,
+    ) -> Result<Option<NodeRoute>, PortError> {
         let mut statements = Vec::with_capacity(r.statements.len());
         for st in &r.statements {
             let Some(bytes) = self
@@ -509,7 +517,7 @@ impl PersistStore {
                 bytes: Arc::from(bytes),
             });
         }
-        port_route(r, statements)
+        Ok(port_route(r, statements))
     }
 
     async fn finish(&self, r: Result<Mapped, EngineError>) -> Result<PutOutcome, PortError> {
@@ -764,10 +772,14 @@ impl StorePort for PersistStore {
         let dir = self.dir();
         match route_of_node(dir.as_ref(), &node.0, at_ms, None).await {
             Ok(a) => match route_class(a) {
-                RouteClass::Usable { route, pinned } => Ok(RouteAnswer::Usable {
-                    route: self.route_with_statements(&route).await?,
-                    pinned,
-                }),
+                RouteClass::Usable { route, pinned } => {
+                    if let Some(route) = self.route_with_statements(&route).await? {
+                        Ok(RouteAnswer::Usable { route, pinned })
+                    } else {
+                        self.route_unusable.fetch_add(1, Ordering::Relaxed);
+                        Ok(RouteAnswer::Unusable(ROUTE_NO_TRANSIT_KEY))
+                    }
+                }
                 RouteClass::NoRoute => Ok(RouteAnswer::NoRoute),
                 RouteClass::Contested(n) => {
                     self.route_contested.fetch_add(1, Ordering::Relaxed);
@@ -1037,11 +1049,8 @@ mod store_port_persist_tests {
 
     /// Breaks if a route without a transit key is given a made-up one.
     #[test]
-    fn store_port_persist_a_route_without_a_transit_key_is_an_error() {
-        assert!(matches!(
-            port_route(&engine_route(1, false), vec![]),
-            Err(PortError::Unavailable(_))
-        ));
+    fn store_port_persist_a_route_without_a_transit_key_has_no_port_route() {
+        assert!(port_route(&engine_route(1, false), vec![]).is_none());
         let ok = port_route(&engine_route(3, true), vec![]).unwrap();
         assert_eq!((ok.row_id, ok.destination_hash), (RowId([3; 32]), [3; 16]));
     }

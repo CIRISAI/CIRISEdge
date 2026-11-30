@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::*;
+
+/// A real wall instant (POSIX ms) the store queries decide at.
+const NOW_MS: i64 = 1_700_000_000_000;
 use crate::mesh::handshake::SoftStatic;
 use crate::mesh::link::mem::MemNet;
 use crate::mesh::link::Destination;
@@ -161,7 +164,7 @@ impl Pair {
                     },
                     SessionAction::AskStore(q) => {
                         let store = if side == Side::A { &self.sa } else { &self.sb };
-                        let (ans, extra) = answer_query(store.as_ref(), q, 0).await;
+                        let (ans, extra) = answer_query(store.as_ref(), q, NOW_MS).await;
                         let mut more: Vec<SessionAction> = extra
                             .into_iter()
                             .map(|t| SessionAction::Count { token: t })
@@ -409,7 +412,7 @@ async fn peer_a_hello_with_another_nodes_route_does_not_key_the_link() {
         .any(|x| matches!(x, SessionAction::Ready { .. })));
     // A held C's route, applied from the Hello, but never used it.
     assert!(matches!(
-        a.store.node_route(&c.me, 0).await.unwrap(),
+        a.store.node_route(&c.me, NOW_MS).await.unwrap(),
         crate::store_port::RouteAnswer::Usable { .. }
     ));
     // Nothing but the link-open frame ever left A.
@@ -723,7 +726,7 @@ async fn peer_hello_statements_are_applied_in_order_and_each_outcome_counted() {
             from: PeerRef::new(UNATTRIBUTED_PEER),
             rows,
         },
-        0,
+        NOW_MS,
     )
     .await;
     assert_eq!(
@@ -766,6 +769,7 @@ fn spawn_node_with(net: &MemNet, t: &Tn, store: Arc<dyn StorePort>, cfg: Session
         tx,
         cfg,
         stats.clone(),
+        Arc::new(crate::mesh::driver::ManualClock::with_wall(0, NOW_MS)),
     ));
     Dn { layer, stats, ups }
 }
@@ -1383,7 +1387,7 @@ async fn peer_the_accord_read_is_bounded_and_the_overflow_counted() {
     let rows: Vec<Vec<u8>> = (0..70).map(|i| format!("r{i}").into_bytes()).collect();
     let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
     s.set_accord(&refs);
-    let (ans, _) = answer_query(&s, StoreQuery::Accord, 0).await;
+    let (ans, _) = answer_query(&s, StoreQuery::Accord, NOW_MS).await;
     let StoreAnswer::Accord { rows, overflow } = ans else {
         panic!("accord answer");
     };

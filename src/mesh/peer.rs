@@ -128,6 +128,7 @@ use rand::{RngCore, SeedableRng};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
+use super::driver::Clock;
 use super::frame::{
     is_mesh_frame, EncodeError, Frame, HelloStatement, RowId as FrameRowId, HELLO_MAGIC,
     MAX_HELLO_LEN, MAX_HELLO_STATEMENTS,
@@ -1410,15 +1411,6 @@ enum Owned {
     Closed,
 }
 
-/// The wall-clock instant, in POSIX milliseconds, that a route read decides
-/// at. Read here, at the I/O shell, and passed down: the store never reads a
-/// clock, and the session core has none.
-pub fn wall_now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
 /// Answer one store query. The statements of an `Apply` go in order; each
 /// outcome becomes one counter token and none is interpreted.
 pub async fn answer_query(
@@ -1514,6 +1506,10 @@ async fn route_of(
             extra.push("mesh_peer_route_waiting");
             None
         }
+        Ok(RouteAnswer::Unusable(_)) => {
+            extra.push("mesh_peer_route_unusable");
+            None
+        }
         Err(_) => {
             extra.push("mesh_peer_store_unavailable");
             None
@@ -1530,6 +1526,7 @@ pub async fn run_links(
     layer: Arc<dyn LinkLayer>,
     store: Arc<dyn StorePort>,
     up: mpsc::Sender<LinkUp>,
+    wall: Arc<dyn Clock>,
 ) -> Result<(), RunError> {
     run_links_with(
         node,
@@ -1538,6 +1535,7 @@ pub async fn run_links(
         up,
         SessionConfig::default(),
         Arc::new(PeerStats::default()),
+        wall,
     )
     .await
 }
@@ -1558,8 +1556,15 @@ pub async fn run_links_with(
     up: mpsc::Sender<LinkUp>,
     cfg: SessionConfig,
     stats: Arc<PeerStats>,
+    wall: Arc<dyn Clock>,
 ) -> Result<(), RunError> {
-    run_links_full(node, layer, store, up, cfg, stats, RunOptions::default()).await
+    let opts = RunOptions {
+        wall,
+        notes: None,
+        shutdown: None,
+        events: None,
+    };
+    run_links_full(node, layer, store, up, cfg, stats, opts).await
 }
 
 /// Something the link loop tells the caller besides keyed links.
@@ -1580,8 +1585,10 @@ pub enum LinkNote {
 }
 
 /// Optional wiring for [`run_links_full`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RunOptions {
+    /// The clock a route read takes its wall instant from.
+    pub wall: Arc<dyn Clock>,
     /// Where to send what the dial policy needs: announces and raw closes.
     /// A full channel loses a note; an announce repeats, and a lost raw close
     /// only delays a redial.
@@ -1611,6 +1618,7 @@ pub async fn run_links_full(
     let mut tasks: std::collections::HashMap<LinkHandle, mpsc::Sender<Input>> =
         std::collections::HashMap::new();
     let RunOptions {
+        wall,
         notes,
         shutdown,
         events,
@@ -1651,6 +1659,7 @@ pub async fn run_links_full(
                     shutdown: shutdown_rx.clone(),
                     notes: notes.clone(),
                     dialled: if initiator { peer_destination } else { None },
+                    wall: wall.clone(),
                 };
                 set.spawn(t.run(initiator, peer_destination, rx));
             }
@@ -1726,6 +1735,7 @@ struct LinkTask {
     shutdown: Option<watch::Receiver<bool>>,
     notes: Option<mpsc::Sender<LinkNote>>,
     dialled: Option<[u8; 16]>,
+    wall: Arc<dyn Clock>,
 }
 
 impl LinkTask {
@@ -1829,7 +1839,7 @@ impl LinkTask {
     }
 
     async fn ask(&self, q: StoreQuery) -> StoreAnswer {
-        let (answer, extra) = answer_query(self.store.as_ref(), q, wall_now_ms()).await;
+        let (answer, extra) = answer_query(self.store.as_ref(), q, self.wall.wall_ms()).await;
         for t in extra {
             self.bump(t);
         }

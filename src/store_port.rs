@@ -481,6 +481,10 @@ pub enum RouteAnswer {
     Contested(usize),
     /// The store cannot say yet. Ask again later; this is not `NoRoute`.
     Waiting(RouteWait),
+    /// A route row is in force but cannot be dialled (a fixed token, e.g.
+    /// `route_no_transit_key`). It is neither a wait nor a store fault: there
+    /// is no dialable route.
+    Unusable(&'static str),
 }
 
 /// The store's answer to "which node is at this destination".
