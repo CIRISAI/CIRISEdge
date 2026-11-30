@@ -689,7 +689,7 @@ impl UplinkDrain {
 /// The `ShedReason` a relay that turned off sends its children. The wire
 /// has no relay-off code: it carries `UpstreamLost` (the child fails over at
 /// once) and the precise reason is the local label
-/// [`crate::observability::ALM_RELAY_OFF_SHED`].
+/// [`super::labels::ALM_RELAY_OFF_SHED`].
 const RELAY_OFF_WIRE_REASON: ShedReason = ShedReason::UpstreamLost;
 
 impl AlmState {
@@ -839,7 +839,7 @@ impl AlmState {
         }
         let changed = self.drain.observe(now, backlog_ms);
         if changed == Some(true) {
-            self.label(crate::observability::ALM_DRAIN_ENTERED);
+            self.label(super::labels::ALM_DRAIN_ENTERED);
         }
         changed
     }
@@ -922,7 +922,7 @@ impl AlmState {
             }
         }
         if rose {
-            self.label(crate::observability::ALM_UPLINK_STALL);
+            self.label(super::labels::ALM_UPLINK_STALL);
             // Nobody unsubscribed keeps this node's own chunks on a stalled
             // uplink (the provisional join window, the slow-start bridge).
             let own: Vec<StreamId> = self.own_admissions().map(|(s, _)| s).collect();
@@ -1008,8 +1008,8 @@ impl AlmState {
         }
         for (stream, p) in shed {
             self.counts.shed += 1;
-            self.label(crate::observability::ALM_SHED);
-            self.label(crate::observability::ALM_RELAY_HOLD_SHED);
+            self.label(super::labels::ALM_SHED);
+            self.label(super::labels::ALM_RELAY_HOLD_SHED);
             self.pending_out.push(Outgoing {
                 to: p,
                 frame: frame(
@@ -1087,8 +1087,8 @@ impl AlmState {
             }
             for (stream, p) in shed {
                 self.counts.shed += 1;
-                self.label(crate::observability::ALM_SHED);
-                self.label(crate::observability::ALM_RELAY_OFF_SHED);
+                self.label(super::labels::ALM_SHED);
+                self.label(super::labels::ALM_RELAY_OFF_SHED);
                 out.push(Outgoing {
                     to: p,
                     frame: frame(
@@ -1264,7 +1264,7 @@ impl AlmState {
     /// asked. The log is the one record of them, so the counters cannot drift
     /// from what a field log replays.
     pub(super) fn book_decisions(&mut self) {
-        use crate::observability as o;
+        use super::labels as o;
         for (kind, label) in [
             (DecisionKind::Failover, o::ALM_FAILOVER),
             (DecisionKind::Switch, o::ALM_SWITCH),
@@ -1342,7 +1342,7 @@ impl AlmState {
         }
         for (stream, p) in shed_frames {
             self.counts.shed += 1;
-            self.label(crate::observability::ALM_SHED);
+            self.label(super::labels::ALM_SHED);
             self.label(ShedReason::LoadShed.token());
             out.push(Outgoing {
                 to: p,
@@ -1442,7 +1442,7 @@ impl AlmState {
                 .own_admission_mut(s)
                 .and_then(Admission::promote_standby_if_no_primary);
             if let Some(child) = promoted {
-                self.label(crate::observability::ALM_ADMIT);
+                self.label(super::labels::ALM_ADMIT);
                 self.pending_out.push(Outgoing {
                     to: child,
                     frame: frame(
@@ -1488,8 +1488,8 @@ impl AlmState {
     fn depth_zero_refusal(&self, stream: StreamId, peer: MemberIx) -> Option<&'static str> {
         match self.bound_publisher.get(&stream) {
             Some(publisher) if *publisher == peer => None,
-            Some(_) => Some(crate::observability::ALM_OFFER_REFUSED_NOT_PUBLISHER),
-            None => Some(crate::observability::ALM_OFFER_REFUSED_UNBOUND),
+            Some(_) => Some(super::labels::ALM_OFFER_REFUSED_NOT_PUBLISHER),
+            None => Some(super::labels::ALM_OFFER_REFUSED_UNBOUND),
         }
     }
 
@@ -1810,7 +1810,7 @@ impl AlmState {
         let newest = self.epochs.entry(stream).or_insert(epoch);
         if epoch > *newest {
             *newest = epoch;
-            self.labels.push(crate::observability::ALM_EPOCH_RESYNC);
+            self.labels.push(super::labels::ALM_EPOCH_RESYNC);
             // The AGE floor starts again with the roll; the epoch before
             // stays for the chunks still on their way from it.
             let keep_from = epoch.saturating_sub(1);
@@ -2064,7 +2064,7 @@ impl AlmState {
         let stream = f.stream;
         self.log.set_stream(Some(stream_label(stream)));
         self.counts.c3_received += 1;
-        self.label(crate::observability::ALM_C3_RECEIVED);
+        self.label(super::labels::ALM_C3_RECEIVED);
         let mut out = Vec::new();
         match f.msg {
             ControlMsg::Subscribe(req) => {
@@ -2158,11 +2158,11 @@ impl AlmState {
                 match &decision {
                     AdmitDecision::Admit { .. } => {
                         self.counts.admitted += 1;
-                        self.label(crate::observability::ALM_ADMIT);
+                        self.label(super::labels::ALM_ADMIT);
                     }
                     AdmitDecision::Refuse { reason, .. } => {
                         *self.counts.refused.entry(reason.token()).or_insert(0) += 1;
-                        self.label(crate::observability::ALM_REFUSE);
+                        self.label(super::labels::ALM_REFUSE);
                         self.label(reason.token());
                     }
                 }
@@ -2172,7 +2172,7 @@ impl AlmState {
                 });
                 for v in preempted {
                     self.counts.shed += 1;
-                    self.label(crate::observability::ALM_SHED);
+                    self.label(super::labels::ALM_SHED);
                     out.push(Outgoing {
                         to: v,
                         frame: frame(
@@ -2213,7 +2213,7 @@ impl AlmState {
                     }
                     self.log = log;
                     if departed {
-                        self.label(crate::observability::ALM_DEPARTURE_CONGESTION);
+                        self.label(super::labels::ALM_DEPARTURE_CONGESTION);
                     }
                     self.ensure_own_primaries();
                 } else if let Some(a) = self.relays.get_mut(&stream) {
@@ -2232,7 +2232,7 @@ impl AlmState {
                     // RM3: switched on the relay's admit; the publisher is
                     // left in `acts`. One move this late episode.
                     self.late_moved.insert(stream);
-                    self.label(crate::observability::ALM_LATE_MOVE);
+                    self.label(super::labels::ALM_LATE_MOVE);
                 }
                 out.extend(self.action_frames(stream, acts));
                 self.sync_upstream(stream);
@@ -2265,7 +2265,7 @@ impl AlmState {
                 if o.depth == 0 {
                     if let Some(reason) = self.depth_zero_refusal(stream, peer) {
                         self.counts.offers_refused += 1;
-                        self.label(crate::observability::ALM_OFFER_REFUSED);
+                        self.label(super::labels::ALM_OFFER_REFUSED);
                         self.label(reason);
                         let subject = peer;
                         self.log.record(
@@ -2430,7 +2430,7 @@ impl AlmState {
         }
         for (s, p) in shed {
             self.counts.shed += 1;
-            self.label(crate::observability::ALM_SHED);
+            self.label(super::labels::ALM_SHED);
             out.push(Outgoing {
                 to: p,
                 frame: frame(
@@ -2511,7 +2511,7 @@ impl AlmState {
             self.ensure_relay(s);
             if self.last_primary.get(&s) != Some(&primary) {
                 if self.last_primary.get(&s).is_some_and(Option::is_some) {
-                    self.label(crate::observability::ALM_PARENT_CHANGE);
+                    self.label(super::labels::ALM_PARENT_CHANGE);
                 }
                 self.last_primary.insert(s, primary);
                 self.parent_moves.push((s, primary));
@@ -2872,13 +2872,13 @@ impl AlmState {
         // first, whichever child the publisher keeps.
         if self.own_downlink_slow(s, publisher, now) {
             if self.late_noted.insert(s) {
-                self.label(crate::observability::ALM_LATE_OWN_DOWNLINK);
+                self.label(super::labels::ALM_LATE_OWN_DOWNLINK);
             }
             return Vec::new();
         }
         if rxmove::spared(s, self.me, &directs) {
             if self.late_noted.insert(s) {
-                self.label(crate::observability::ALM_LATE_SPARED);
+                self.label(super::labels::ALM_LATE_SPARED);
             }
             return Vec::new();
         }
@@ -3456,7 +3456,7 @@ impl RoomTree {
             other => {
                 let Some((stream, msg)) = unframe(&self.st.hashes, from, other) else {
                     self.st.counts.c3_malformed += 1;
-                    out.push(TreeOut::Count(crate::observability::ALM_C3_MALFORMED));
+                    out.push(TreeOut::Count(super::labels::ALM_C3_MALFORMED));
                     return;
                 };
                 let rtt = self.rtt.get(&from).copied().unwrap_or(20.0);
@@ -4122,7 +4122,7 @@ mod tests {
         assert!(a.relays[&s(7)].admit_closed(), "admits none");
         assert!(a
             .labels
-            .contains(&crate::observability::ALM_RELAY_HOLD_SHED));
+            .contains(&super::super::labels::ALM_RELAY_HOLD_SHED));
         assert!(a
             .forward_targets(s(7), 1, 1, X, CODEC_OPAQUE, Layer::BASE)
             .is_none());
@@ -4162,7 +4162,7 @@ mod tests {
             vec![(B, ShedReason::UpstreamLost), (C, ShedReason::UpstreamLost)],
             "every child told, on the code the wire has"
         );
-        assert!(a.labels.contains(&crate::observability::ALM_RELAY_OFF_SHED));
+        assert!(a.labels.contains(&super::super::labels::ALM_RELAY_OFF_SHED));
         assert!(matches!(
             a.events.last(),
             Some(TreeEvent::RelayStatus {
@@ -4293,7 +4293,7 @@ mod tests {
         assert_eq!(
             a.labels
                 .iter()
-                .filter(|l| **l == crate::observability::ALM_UPLINK_STALL)
+                .filter(|l| **l == super::super::labels::ALM_UPLINK_STALL)
                 .count(),
             1,
             "counted once on the rise"
@@ -5241,7 +5241,7 @@ mod tests {
             if other_late {
                 assert!(n
                     .labels
-                    .contains(&crate::observability::ALM_LATE_OWN_DOWNLINK));
+                    .contains(&super::super::labels::ALM_LATE_OWN_DOWNLINK));
             }
         }
     }
@@ -5576,7 +5576,7 @@ mod tests {
         assert!(m.nodes[B].log_tail().contains("not_publisher"));
         assert!(m.nodes[B]
             .labels
-            .contains(&crate::observability::ALM_OFFER_REFUSED_NOT_PUBLISHER));
+            .contains(&super::super::labels::ALM_OFFER_REFUSED_NOT_PUBLISHER));
     }
 
     /// The v44 CI stall, deterministically: a few seconds of a starved host
@@ -5655,7 +5655,7 @@ mod tests {
         assert_eq!(b.counts.offers_refused, 1);
         assert!(b
             .labels
-            .contains(&crate::observability::ALM_OFFER_REFUSED_UNBOUND));
+            .contains(&super::super::labels::ALM_OFFER_REFUSED_UNBOUND));
         b.note_bound_publisher(sa, A);
         offer(&mut b);
         assert!(is_candidate(&b.sels[&sa], A));
@@ -5769,7 +5769,7 @@ mod tests {
         let booked = |labels: &[&str]| {
             labels
                 .iter()
-                .filter(|l| **l == crate::observability::ALM_FAILOVER)
+                .filter(|l| **l == super::super::labels::ALM_FAILOVER)
                 .count() as u64
         };
         assert_eq!(booked(&b.labels), failovers);
@@ -5787,7 +5787,7 @@ mod tests {
 
     #[test]
     fn every_decision_the_ledger_names_reaches_it() {
-        use crate::observability as o;
+        use super::super::labels as o;
         let mut a = test_node(A, s(0), &roster(), false, 1);
         let me = A;
         for kind in [
@@ -5816,7 +5816,7 @@ mod tests {
         let n = a
             .labels
             .iter()
-            .filter(|l| **l == crate::observability::ALM_EPOCH_RESYNC)
+            .filter(|l| **l == super::super::labels::ALM_EPOCH_RESYNC)
             .count();
         assert_eq!(n, 1);
     }
