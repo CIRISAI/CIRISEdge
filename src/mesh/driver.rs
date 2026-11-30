@@ -1092,4 +1092,53 @@ mod tests {
         stop.send(true).unwrap();
         h.await.unwrap();
     }
+
+    /// Catches a wake that fires for a statement the store did not keep.
+    #[tokio::test]
+    async fn the_admitted_wake_does_not_fire_for_a_waiting_outcome() {
+        use crate::mesh::frame::{RowId as WRow, StatementId as WStmt};
+        let a = node("urn:a");
+        let x: &[u8] = b"row that waits";
+        let (xs, xr) = a.mem.ids_for(x).unwrap();
+        a.mem
+            .wait_until(xr, crate::store_port::WaitKind::MissingRow(RowId([7; 32])));
+        let (tx_in, rx_in) = mpsc::channel(8);
+        let (tx_out, mut rx_out) = mpsc::channel(64);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: PeerRef::new("urn:b"),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&a.port),
+            a.wake.subscribe(),
+            Arc::clone(&a.wake),
+            Arc::new(SystemClock::new()),
+            dcfg(),
+            None,
+            stop_rx,
+        ));
+        tx_in
+            .send(Frame::Have {
+                ids: vec![WStmt(xs.0)],
+            })
+            .await
+            .unwrap();
+        want_for(&mut rx_out, xs).await;
+        tx_in
+            .send(Frame::Row {
+                row_id: WRow(xr.0),
+                statement_id: WStmt(xs.0),
+                statement: Arc::from(x),
+            })
+            .await
+            .unwrap();
+        until("waiting answered", || a.mem.counters().waiting >= 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(a.wake.count(), 0);
+        assert!(a.ids().is_empty());
+        stop.send(true).unwrap();
+        h.await.unwrap();
+    }
 }
