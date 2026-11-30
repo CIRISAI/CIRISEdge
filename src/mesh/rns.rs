@@ -44,7 +44,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -316,7 +316,14 @@ fn load_with_keystore(
 
 struct Rec {
     id: LinkId,
+    /// The last traffic either way: every inbound message and every fragment
+    /// that landed on a send.
     last: Instant,
+    /// The stamp the previous reaper pass found idle: a link closes only on
+    /// the second consecutive pass that sees the same stamp.
+    idle_seen: Option<Instant>,
+    /// The first pass that found the node no longer holds this link.
+    gone_since: Option<Instant>,
     reasm: Reassembler,
     up_sent: bool,
     /// Held across one whole message, so messages never interleave.
@@ -344,6 +351,8 @@ impl Table {
             Rec {
                 id,
                 last: Instant::now(),
+                idle_seen: None,
+                gone_since: None,
                 reasm: Reassembler::new(),
                 up_sent: false,
                 send_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -374,6 +383,41 @@ struct Inner {
     dgram_unknown: AtomicU64,
     cfg_dial_timeout: Duration,
     limits: LayerLimits,
+    idle: Duration,
+    counters: AtomicCounters,
+    /// Test seam: drop `LinkClosed` events, as a full control plane would.
+    swallow_closed: AtomicBool,
+    /// Test seam: wait this many milliseconds before each fragment, to make
+    /// a send slow.
+    fragment_delay_ms: AtomicU64,
+}
+
+#[derive(Default)]
+struct AtomicCounters {
+    vanished: AtomicU64,
+    control_overflow: AtomicU64,
+    idle_reaped: AtomicU64,
+}
+
+/// What the reaper and the event pump counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayerCounters {
+    /// Records dropped because the node no longer held the link
+    /// (`link_vanished`).
+    pub vanished: u64,
+    /// Control-plane overflow markers seen (`link_control_overflow`).
+    pub control_overflow: u64,
+    /// Links closed for being idle (`link_idle_reaped`).
+    pub idle_reaped: u64,
+}
+
+/// How long a record whose link the node has dropped is kept before the layer
+/// lets go and reports it closed.
+pub const VANISH_GRACE: Duration = Duration::from_secs(2);
+
+/// The reaper's cadence for an idle bound: a quarter of it, within [250 ms, 30 s].
+fn reaper_interval(idle: Duration) -> Duration {
+    (idle / 4).clamp(Duration::from_millis(250), Duration::from_secs(30))
 }
 
 /// What the datagram path dropped, by cause.
@@ -478,6 +522,10 @@ impl RnsLink {
             dgram_unknown: AtomicU64::new(0),
             cfg_dial_timeout: config.dial_timeout,
             limits,
+            idle: config.idle_timeout,
+            counters: AtomicCounters::default(),
+            swallow_closed: AtomicBool::new(false),
+            fragment_delay_ms: AtomicU64::new(0),
         });
         let loop_inner = Arc::clone(&inner);
         let event_task = tokio::spawn(async move {
@@ -488,10 +536,12 @@ impl RnsLink {
         let reap_inner = Arc::clone(&inner);
         let idle = config.idle_timeout;
         let reap_task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval((idle / 4).max(Duration::from_millis(50)));
+            let mut tick = tokio::time::interval(reaper_interval(idle));
             loop {
                 tick.tick().await;
-                reap_inner.reap(idle).await;
+                reap_inner
+                    .reap_pass(Instant::now(), idle, VANISH_GRACE)
+                    .await;
             }
         });
         Ok(Self {
@@ -539,6 +589,17 @@ impl RnsLink {
     #[must_use]
     pub fn layer_limits(&self) -> LayerLimits {
         self.inner.limits
+    }
+
+    /// What the reaper and the event pump counted.
+    #[must_use]
+    pub fn counters(&self) -> LayerCounters {
+        let c = &self.inner.counters;
+        LayerCounters {
+            vanished: c.vanished.load(Ordering::Relaxed),
+            control_overflow: c.control_overflow.load(Ordering::Relaxed),
+            idle_reaped: c.idle_reaped.load(Ordering::Relaxed),
+        }
     }
 
     /// What the datagram path has dropped so far.
@@ -627,7 +688,19 @@ impl Inner {
             | NodeEvent::LinkDataReceived { link_id, data } => {
                 self.on_data(link_id, &data).await;
             }
+            NodeEvent::ControlPlaneOverflow { .. } => {
+                // Control events were lost: a close may be among them. Look at
+                // every link now rather than at the next tick.
+                self.counters
+                    .control_overflow
+                    .fetch_add(1, Ordering::Relaxed);
+                self.reap_pass(Instant::now(), self.idle, VANISH_GRACE)
+                    .await;
+            }
             NodeEvent::LinkClosed { link_id, .. } => {
+                if self.swallow_closed.load(Ordering::Relaxed) {
+                    return;
+                }
                 let gone = lock(&self.table).remove(&link_id);
                 if let Some(h) = gone {
                     self.emit(LinkEvent::Closed {
@@ -703,18 +776,67 @@ impl Inner {
         }
     }
 
-    async fn reap(&self, idle: Duration) {
-        let stale: Vec<(u64, LinkId)> = lock(&self.table)
+    /// One reaper pass at `now`.
+    ///
+    /// First it reconciles: a record whose link the node no longer holds is
+    /// dropped once that has been true for `grace`, and reported closed. Then
+    /// it reaps the idle: a link with no traffic for `idle` closes on the
+    /// SECOND consecutive pass that sees the same stamp, so a message still
+    /// queued in the layer's data plane cannot be reaped under.
+    async fn reap_pass(&self, now: Instant, idle: Duration, grace: Duration) {
+        let snapshot: Vec<(u64, LinkId)> = lock(&self.table)
             .by_handle
             .iter()
-            .filter(|(_, r)| r.last.elapsed() >= idle)
             .map(|(h, r)| (*h, r.id))
             .collect();
-        for (h, id) in stale {
-            lock(&self.table).remove(&id);
-            let _ = self.node.close_link(&id).await;
+        // The node answers outside the table lock.
+        let held: Vec<bool> = snapshot
+            .iter()
+            .map(|(_, id)| self.node.link_is_established(id))
+            .collect();
+        let mut vanished = Vec::new();
+        let mut idle_closed = Vec::new();
+        {
+            let mut t = lock(&self.table);
+            for ((h, id), live) in snapshot.iter().zip(held) {
+                let Some(r) = t.by_handle.get_mut(h) else {
+                    continue;
+                };
+                if r.id != *id {
+                    continue;
+                }
+                if !live {
+                    let since = *r.gone_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= grace {
+                        vanished.push((*h, *id));
+                    }
+                    continue;
+                }
+                r.gone_since = None;
+                if now.saturating_duration_since(r.last) < idle {
+                    r.idle_seen = None;
+                } else if r.idle_seen == Some(r.last) {
+                    idle_closed.push((*h, *id));
+                } else {
+                    r.idle_seen = Some(r.last);
+                }
+            }
+            for (_, id) in vanished.iter().chain(&idle_closed) {
+                t.remove(id);
+            }
+        }
+        for (h, _) in &vanished {
+            self.counters.vanished.fetch_add(1, Ordering::Relaxed);
             self.emit(LinkEvent::Closed {
-                link: LinkHandle(h),
+                link: LinkHandle(*h),
+            })
+            .await;
+        }
+        for (h, id) in &idle_closed {
+            self.counters.idle_reaped.fetch_add(1, Ordering::Relaxed);
+            let _ = self.node.close_link(id).await;
+            self.emit(LinkEvent::Closed {
+                link: LinkHandle(*h),
             })
             .await;
         }
@@ -762,8 +884,18 @@ impl LinkLayer for RnsLink {
         // One message at a time per link: fragments of two never interleave.
         let _turn = gate.lock().await;
         for frag in &fragments {
+            let slow = self.inner.fragment_delay_ms.load(Ordering::Relaxed);
+            if slow > 0 {
+                tokio::time::sleep(Duration::from_millis(slow)).await;
+            }
             match tokio::time::timeout(FRAGMENT_SEND_TIMEOUT, handle.send(frag)).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    // A landed fragment is traffic: a long message is never
+                    // reaped as idle part-way through.
+                    if let Some(rec) = lock(&self.inner.table).by_handle.get_mut(&link.0) {
+                        rec.last = Instant::now();
+                    }
+                }
                 Ok(Err(_)) => return Err(LinkError::Closed),
                 Err(_) => return Err(LinkError::SendStalled),
             }

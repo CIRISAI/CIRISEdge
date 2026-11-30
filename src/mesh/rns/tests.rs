@@ -430,3 +430,156 @@ async fn a_node_built_with_a_link_cap_refuses_the_link_past_it() {
     assert_eq!(second.token(), "link_layer_failure", "{second:?}");
     a.close(first).await;
 }
+
+fn id_of(l: &RnsLink, h: LinkHandle) -> LinkId {
+    lock(&l.inner.table).by_handle[&h.0].id
+}
+
+fn in_table(l: &RnsLink, h: LinkHandle) -> bool {
+    lock(&l.inner.table).by_handle.contains_key(&h.0)
+}
+
+/// Poll until `cond` holds, or fail at the deadline.
+async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !cond() {
+        assert!(Instant::now() < deadline, "deadline waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// H4, test 14, property `BothEndsRelease`: a quiet link is closed on the same
+/// bound at both ends, and each end reports it closed (so each end's dialler
+/// lets go). Catches a reaper that runs at the initiator only (or the
+/// responder only), which left every inbound link alive in the field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quiet_link_is_closed_at_both_ends_on_the_same_bound() {
+    let mut p = pair_with_idle(Some(Duration::from_secs(1))).await;
+    let (la, lb) = linked(&mut p).await;
+    wait_for(&mut p.ea, "Closed at a", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    })
+    .await;
+    wait_for(&mut p.eb, "Closed at b", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == lb).then_some(())
+    })
+    .await;
+    assert!(!in_table(&p.a, la) && !in_table(&p.b, lb));
+    let reaped = p.a.counters().idle_reaped + p.b.counters().idle_reaped;
+    assert!(reaped >= 1, "at least one end reaped it itself");
+}
+
+/// H4, test 15, property `NoReapMidMessage` family: a link is reaped only on
+/// the second idle observation, and a stamp that moved between the two resets
+/// it. Catches a one-look reaper, which closed links with a message still
+/// queued in the layer's data plane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_is_reaped_only_on_the_second_idle_observation() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    let idle = Duration::from_secs(10);
+    let base = Instant::now();
+    let at = |s: u64| base + Duration::from_secs(s);
+    let a = &p.a.inner;
+    a.reap_pass(at(11), idle, VANISH_GRACE).await;
+    assert!(in_table(&p.a, la), "the first look only notes the stamp");
+    assert!(p.ea.try_recv().is_err());
+    // Traffic between the two looks moves the stamp: still not closed.
+    p.a.try_send_datagram(la, b"alive").unwrap();
+    a.reap_pass(at(12), idle, VANISH_GRACE).await;
+    assert!(in_table(&p.a, la), "a moved stamp restarts the count");
+    // Two looks at one unchanged stamp close it.
+    a.reap_pass(at(13), idle, VANISH_GRACE).await;
+    assert!(!in_table(&p.a, la));
+    assert_eq!(p.a.counters().idle_reaped, 1);
+    wait_for(&mut p.ea, "Closed", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    })
+    .await;
+}
+
+/// H4, test 16, property `NoReapMidMessage`: a message whose fragments take
+/// longer than the idle bound to send is not reaped part-way. Catches a stamp
+/// taken once at the start of a send. The send is made slow by a seam (a
+/// pause before each fragment) so it outlasts the bound by a wide margin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_whose_fragments_outlast_the_idle_bound_is_not_reaped_mid_send() {
+    let idle = Duration::from_millis(250);
+    let mut p = pair_with_idle(Some(idle)).await;
+    let (la, lb) = linked(&mut p).await;
+    p.a.inner.fragment_delay_ms.store(60, Ordering::Relaxed);
+    let msg = vec![0x5au8; MAX_MESSAGE];
+    let started = Instant::now();
+    p.a.send(la, msg.clone())
+        .await
+        .expect("the long send lands");
+    let took = started.elapsed();
+    let got = wait_for(&mut p.eb, "the long message", |e| match e {
+        LinkEvent::Data { bytes, .. } => Some(bytes),
+        LinkEvent::Closed { .. } => panic!("the link was reaped mid-message"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.len(), msg.len());
+    assert!(got.iter().eq(msg.iter()), "the message arrived whole");
+    assert!(in_table(&p.a, la) && in_table(&p.b, lb));
+    assert!(
+        took > idle * 4,
+        "the send outlasted the idle bound by a wide margin ({took:?})"
+    );
+}
+
+/// Drop `h`'s link at the node while this layer swallows the close event, as a
+/// full control plane would, and wait until the node no longer holds it.
+async fn vanish(l: &RnsLink, h: LinkHandle) {
+    let id = id_of(l, h);
+    l.inner.swallow_closed.store(true, Ordering::Relaxed);
+    l.inner.node.close_link(&id).await.unwrap();
+    until("the node to drop the link", || {
+        !l.inner.node.link_is_established(&id)
+    })
+    .await;
+}
+
+/// H4, test 17, property `NoGhostRecord`: a link the node dropped without an
+/// event is kept for two seconds, then removed and reported closed, and
+/// counted. Catches a record that only the idle bound could clear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_the_node_dropped_without_an_event_is_removed_after_two_seconds() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    vanish(&p.a, la).await;
+    let idle = Duration::from_mins(5);
+    let base = Instant::now();
+    let a = &p.a.inner;
+    a.reap_pass(base, idle, VANISH_GRACE).await;
+    a.reap_pass(base + Duration::from_secs(1), idle, VANISH_GRACE)
+        .await;
+    assert!(in_table(&p.a, la), "kept inside the grace");
+    assert!(p.ea.try_recv().is_err());
+    a.reap_pass(base + VANISH_GRACE, idle, VANISH_GRACE).await;
+    assert!(!in_table(&p.a, la));
+    assert_eq!(p.a.counters().vanished, 1);
+    wait_for(&mut p.ea, "Closed", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    })
+    .await;
+}
+
+/// H4, test 18: a control-plane overflow runs a reconciliation pass at once,
+/// and is counted. Catches an overflow marker swallowed by a catch-all arm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_plane_overflow_runs_a_reconciliation_pass_at_once() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    vanish(&p.a, la).await;
+    assert!(lock(&p.a.inner.table).by_handle[&la.0].gone_since.is_none());
+    p.a.inner
+        .handle(NodeEvent::ControlPlaneOverflow { dropped_count: 7 })
+        .await;
+    assert!(
+        lock(&p.a.inner.table).by_handle[&la.0].gone_since.is_some(),
+        "the pass ran and saw the link gone"
+    );
+    assert_eq!(p.a.counters().control_overflow, 1);
+}
