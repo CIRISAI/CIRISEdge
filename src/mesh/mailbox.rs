@@ -92,6 +92,12 @@ pub const TOKEN_STRANGER_HOPS: &str = "mesh_mail_stranger_hops";
 /// A `RoomBody` had no peer to go to, and is never held.
 pub const TOKEN_ROOM_BODY_NO_ROUTE: &str = "mesh_mail_room_body_no_route";
 
+/// An envelope was refused: every duplicate-suppression slot holds a live id.
+pub const TOKEN_SEEN_FULL: &str = "mesh_mail_seen_full";
+/// A membership answer named a room this node does not answer for, or a link
+/// that is not attributed.
+pub const TOKEN_MEMBERSHIP_IGNORED: &str = "mesh_mail_membership_ignored";
+
 /// What became of an envelope this node sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendOutcome {
@@ -109,8 +115,8 @@ pub enum SendOutcome {
 /// The bounds and timings of a `Mailbox`.
 #[derive(Debug, Clone)]
 pub struct MailboxConfig {
-    /// Whether this node holds envelopes for others. Default false: only a
-    /// node that chooses to forward holds for others (a seat sets true).
+    /// Whether this node holds envelopes for others. `Default` is false; build
+    /// the configuration with `for_node`, which turns it on for an owned node.
     pub hold: bool,
     /// Most envelope bytes held in all. Default 16 MiB.
     pub max_held_total_bytes: usize,
@@ -121,14 +127,18 @@ pub struct MailboxConfig {
     /// Most recipients with a mailbox at once. Default 8192.
     pub max_recipients_tracked: usize,
     /// Longest hold, in milliseconds. An envelope's own ttl may shorten it,
-    /// never lengthen it. Default one hour.
+    /// never lengthen it. Default two hours, the longest an envelope lives.
     pub max_hold_ms: u64,
     /// Most envelopes accepted from one link per window. Default 20.
     pub per_link_per_window: u32,
     /// The rate window, in milliseconds. Default 60 000.
     pub window_ms: u64,
-    /// How many envelope ids are remembered for duplicate suppression, oldest
-    /// first out. Default 8192.
+    /// How many envelope ids are remembered for duplicate suppression. An id
+    /// is kept until the longest envelope lifetime has passed since it was
+    /// first seen, and never dropped earlier to make room. When every slot
+    /// holds a live id a NEW envelope is refused (`mesh_mail_seen_full`).
+    /// Default 32,768: a node-wide stranger budget of 200 a minute fills 24,000
+    /// slots in one lifetime, so strangers alone cannot fill the table.
     pub seen_ids: usize,
     /// Most envelopes this node is sending and awaiting an ack for. Default 64.
     pub max_outstanding: usize,
@@ -144,6 +154,20 @@ pub struct MailboxConfig {
     pub max_carriers: usize,
 }
 
+impl MailboxConfig {
+    /// The configuration for a node the host has declared owned or not.
+    ///
+    /// An owned node holds mail for others by default; the host passes
+    /// `hold_opt_out` to turn that off. An unowned node never holds: it serves
+    /// the pairing plane only, whatever the opt-out says.
+    pub fn for_node(owned: bool, hold_opt_out: bool) -> Self {
+        Self {
+            hold: owned && !hold_opt_out,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for MailboxConfig {
     fn default() -> Self {
         Self {
@@ -152,10 +176,10 @@ impl Default for MailboxConfig {
             max_held_per_recipient: 32,
             max_held_per_recipient_bytes: 256 * 1024,
             max_recipients_tracked: 8_192,
-            max_hold_ms: 3_600_000,
+            max_hold_ms: 7_200_000,
             per_link_per_window: 20,
             window_ms: 60_000,
-            seen_ids: 8_192,
+            seen_ids: 32_768,
             max_outstanding: 64,
             resend_after_ms: 5_000,
             stranger_per_link_per_window: 4,
@@ -165,13 +189,44 @@ impl Default for MailboxConfig {
     }
 }
 
+/// Whether a link's peer is a member of a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Membership {
+    /// The store says the peer is a member.
+    Member,
+    /// The store says the peer is not a member.
+    NotMember,
+    /// The store could not say. Treated as not a member.
+    Unknown,
+}
+
 /// An input to the core.
 pub enum MailEvent<'a> {
-    /// The host: the recipient ids this node answers for. Replaces the
-    /// previous set. At most `MAX_RECIPIENTS_PER_FRAME` are kept.
+    /// The host: the identity-key recipient ids this node answers for.
+    /// Replaces the previous set. At most `MAX_RECIPIENTS_PER_FRAME` are kept.
+    /// They are announced to every attributed link.
     LocalRecipients {
         /// The ids.
         recipients: Vec<[u8; RECIPIENT_LEN]>,
+    },
+    /// The host: the room-key recipient ids this node answers for. Replaces
+    /// the previous set. A room id is announced ONLY to a link whose peer the
+    /// host has said is a member (`LinkMembership`); a stranger's or a
+    /// non-member's link never sees it.
+    LocalRooms {
+        /// The room ids.
+        rooms: Vec<[u8; RECIPIENT_LEN]>,
+    },
+    /// The host's answer, from the store's `room_member`, to "is the peer on
+    /// this link a member of this room?". Until an answer arrives the answer
+    /// is `Unknown`, and `Unknown` means do not announce.
+    LinkMembership {
+        /// The link.
+        link: LinkHandle,
+        /// The room id.
+        room: [u8; RECIPIENT_LEN],
+        /// The answer.
+        member: Membership,
     },
     /// A link is keyed but its peer is not attributed: a stranger. It may
     /// send `Sealed` (under the tighter stranger budgets) and receive
@@ -242,6 +297,15 @@ impl fmt::Debug for MailEvent<'_> {
             MailEvent::LocalRecipients { recipients } => f
                 .debug_struct("LocalRecipients")
                 .field("recipients", recipients)
+                .finish(),
+            MailEvent::LocalRooms { rooms } => {
+                f.debug_struct("LocalRooms").field("rooms", rooms).finish()
+            }
+            MailEvent::LinkMembership { link, room, member } => f
+                .debug_struct("LinkMembership")
+                .field("link", link)
+                .field("room", room)
+                .field("member", member)
                 .finish(),
             MailEvent::LinkKeyed { link, now_ms } => f
                 .debug_struct("LinkKeyed")
@@ -373,6 +437,11 @@ struct LinkState {
     /// Higher is more recently attributed.
     seq: u64,
     recipients: HashSet<[u8; RECIPIENT_LEN]>,
+    /// The list last announced to this peer, so a change is sent and a
+    /// repeat is not.
+    announced: Vec<[u8; RECIPIENT_LEN]>,
+    /// What the host said about this peer and each local room.
+    member_of: HashMap<[u8; RECIPIENT_LEN], Membership>,
     window_start: u64,
     window_count: u32,
 }
@@ -423,10 +492,14 @@ struct Head {
 /// The sealed-envelope core. See the module docs.
 pub struct Mailbox {
     cfg: MailboxConfig,
+    /// Identity ids and room ids together: everything this node delivers.
     local: HashSet<[u8; RECIPIENT_LEN]>,
+    local_ids: HashSet<[u8; RECIPIENT_LEN]>,
+    local_rooms: HashSet<[u8; RECIPIENT_LEN]>,
     links: HashMap<LinkHandle, LinkState>,
     next_seq: u64,
-    seen: HashMap<[u8; 16], bool>,
+    /// id -> (delivered locally, time first seen).
+    seen: HashMap<[u8; 16], (bool, u64)>,
     seen_order: VecDeque<[u8; 16]>,
     boxes: HashMap<[u8; RECIPIENT_LEN], Box_>,
     held_index: HashMap<[u8; 16], [u8; RECIPIENT_LEN]>,
@@ -454,6 +527,14 @@ fn count(out: &mut Vec<MailAction>, token: &'static str) {
     out.push(MailAction::Count { token });
 }
 
+/// Refuse an envelope. An attributed peer is told `Refused`; a stranger gets
+/// silence, so a refusal never confirms to a stranger that anything is here.
+fn refuse(out: &mut Vec<MailAction>, link: LinkHandle, id: [u8; 16], stranger: bool) {
+    if !stranger {
+        ack(out, link, id, SealedStatus::Refused);
+    }
+}
+
 fn ack(out: &mut Vec<MailAction>, link: LinkHandle, id: [u8; 16], status: SealedStatus) {
     out.push(MailAction::Send {
         link,
@@ -475,6 +556,8 @@ impl Mailbox {
         Self {
             cfg,
             local: HashSet::new(),
+            local_ids: HashSet::new(),
+            local_rooms: HashSet::new(),
             links: HashMap::new(),
             next_seq: 0,
             seen: HashMap::new(),
@@ -518,7 +601,9 @@ impl Mailbox {
     pub fn on(&mut self, ev: MailEvent<'_>) -> Vec<MailAction> {
         let mut out = Vec::new();
         let now = match &ev {
-            MailEvent::LocalRecipients { .. } => self.last_now,
+            MailEvent::LocalRecipients { .. }
+            | MailEvent::LocalRooms { .. }
+            | MailEvent::LinkMembership { .. } => self.last_now,
             MailEvent::LinkAttributed { now_ms, .. }
             | MailEvent::LinkKeyed { now_ms, .. }
             | MailEvent::LinkClosed { now_ms, .. }
@@ -529,9 +614,14 @@ impl Mailbox {
         let now = now.max(self.last_now);
         self.last_now = now;
         self.sweep(now, &mut out);
+        self.prune_seen(now);
         let is_tick = matches!(ev, MailEvent::Tick { .. });
         match ev {
             MailEvent::LocalRecipients { recipients } => self.on_local(recipients, now, &mut out),
+            MailEvent::LocalRooms { rooms } => self.on_local_rooms(rooms, now, &mut out),
+            MailEvent::LinkMembership { link, room, member } => {
+                self.on_membership(link, room, member, &mut out);
+            }
             MailEvent::LinkKeyed { link, .. } => self.on_keyed(link, now),
             MailEvent::LinkAttributed {
                 link,
@@ -662,42 +752,62 @@ impl Mailbox {
 
     // ---------------------------------------------------------- links
 
-    fn local_list(&self) -> Vec<[u8; RECIPIENT_LEN]> {
-        let mut v: Vec<_> = self.local.iter().copied().collect();
-        v.sort_unstable();
-        v
+    /// What this node tells `link` it answers for: every identity id, and the
+    /// room ids whose membership the host has confirmed for that peer. Sorted,
+    /// identities first, at most `MAX_RECIPIENTS_PER_FRAME`. A stranger's link
+    /// is told nothing.
+    fn list_for(&self, link: LinkHandle) -> Vec<[u8; RECIPIENT_LEN]> {
+        let Some(ls) = self.links.get(&link) else {
+            return Vec::new();
+        };
+        if ls.stranger {
+            return Vec::new();
+        }
+        let mut ids: Vec<_> = self.local_ids.iter().copied().collect();
+        ids.sort_unstable();
+        let mut rooms: Vec<_> = self
+            .local_rooms
+            .iter()
+            .filter(|r| ls.member_of.get(*r) == Some(&Membership::Member))
+            .copied()
+            .collect();
+        rooms.sort_unstable();
+        ids.extend(rooms);
+        ids.truncate(MAX_RECIPIENTS_PER_FRAME);
+        ids
     }
 
-    fn announce(&self, link: LinkHandle, out: &mut Vec<MailAction>) {
+    /// Send `link` its list if it differs from the last one sent. An empty
+    /// list is sent only to retract a non-empty one.
+    fn sync_link(&mut self, link: LinkHandle, out: &mut Vec<MailAction>) {
+        let want = self.list_for(link);
+        let Some(ls) = self.links.get_mut(&link) else {
+            return;
+        };
+        if ls.announced == want {
+            return;
+        }
+        ls.announced.clone_from(&want);
         out.push(MailAction::Send {
             link,
-            frame: Frame::SealedRecipients {
-                recipients: self.local_list(),
-            },
+            frame: Frame::SealedRecipients { recipients: want },
         });
     }
 
-    fn on_local(
-        &mut self,
-        mut recipients: Vec<[u8; RECIPIENT_LEN]>,
-        now: u64,
-        out: &mut Vec<MailAction>,
-    ) {
-        if recipients.len() > MAX_RECIPIENTS_PER_FRAME {
-            recipients.truncate(MAX_RECIPIENTS_PER_FRAME);
-            count(out, TOKEN_RECIPIENTS_TRUNCATED);
-        }
-        let new: HashSet<_> = recipients.into_iter().collect();
-        if new == self.local {
-            return;
-        }
-        self.local = new;
+    fn sync_all(&mut self, out: &mut Vec<MailAction>) {
         let mut links: Vec<LinkHandle> = self.links.keys().copied().collect();
         links.sort_by_key(|l| l.0);
         for l in links {
-            self.announce(l, out);
+            self.sync_link(l, out);
         }
-        // Mail held for a recipient that is now this node's own goes to the host.
+    }
+
+    fn rebuild_local(&mut self) {
+        self.local = self.local_ids.union(&self.local_rooms).copied().collect();
+    }
+
+    /// Hand to the host any mail held for a recipient that is now local.
+    fn release_local_mail(&mut self, now: u64, out: &mut Vec<MailAction>) {
         let mut mine: Vec<[u8; RECIPIENT_LEN]> = self
             .boxes
             .keys()
@@ -711,7 +821,7 @@ impl Mailbox {
                 for h in b.items {
                     self.held_index.remove(&h.id);
                     if h.expires_ms > now {
-                        self.remember(h.id, true);
+                        self.remember(h.id, true, now);
                         count(out, TOKEN_DELIVERED);
                         out.push(MailAction::Deliver {
                             id: h.id,
@@ -722,6 +832,66 @@ impl Mailbox {
                 }
             }
         }
+    }
+
+    fn on_local(
+        &mut self,
+        mut recipients: Vec<[u8; RECIPIENT_LEN]>,
+        now: u64,
+        out: &mut Vec<MailAction>,
+    ) {
+        if recipients.len() > MAX_RECIPIENTS_PER_FRAME {
+            recipients.truncate(MAX_RECIPIENTS_PER_FRAME);
+            count(out, TOKEN_RECIPIENTS_TRUNCATED);
+        }
+        self.local_ids = recipients.into_iter().collect();
+        self.rebuild_local();
+        self.sync_all(out);
+        self.release_local_mail(now, out);
+    }
+
+    fn on_local_rooms(
+        &mut self,
+        mut rooms: Vec<[u8; RECIPIENT_LEN]>,
+        now: u64,
+        out: &mut Vec<MailAction>,
+    ) {
+        if rooms.len() > MAX_RECIPIENTS_PER_FRAME {
+            rooms.truncate(MAX_RECIPIENTS_PER_FRAME);
+            count(out, TOKEN_RECIPIENTS_TRUNCATED);
+        }
+        self.local_rooms = rooms.into_iter().collect();
+        // Answers about a room this node no longer answers for are dropped,
+        // which keeps the table at links times 64.
+        let keep = self.local_rooms.clone();
+        for ls in self.links.values_mut() {
+            ls.member_of.retain(|r, _| keep.contains(r));
+        }
+        self.rebuild_local();
+        self.sync_all(out);
+        self.release_local_mail(now, out);
+    }
+
+    /// The host's answer for one link and room. Only an attributed link and a
+    /// room this node answers for are recorded.
+    fn on_membership(
+        &mut self,
+        link: LinkHandle,
+        room: [u8; RECIPIENT_LEN],
+        member: Membership,
+        out: &mut Vec<MailAction>,
+    ) {
+        let known = self.local_rooms.contains(&room);
+        match self.links.get_mut(&link) {
+            Some(ls) if !ls.stranger && known => {
+                ls.member_of.insert(room, member);
+            }
+            _ => {
+                count(out, TOKEN_MEMBERSHIP_IGNORED);
+                return;
+            }
+        }
+        self.sync_link(link, out);
     }
 
     fn on_keyed(&mut self, link: LinkHandle, now: u64) {
@@ -736,6 +906,8 @@ impl Mailbox {
                 carrier: false,
                 seq: 0,
                 recipients: HashSet::new(),
+                announced: Vec::new(),
+                member_of: HashMap::new(),
                 window_start: now,
                 window_count: 0,
             },
@@ -759,13 +931,13 @@ impl Mailbox {
                 carrier,
                 seq,
                 recipients: HashSet::new(),
+                announced: Vec::new(),
+                member_of: HashMap::new(),
                 window_start: now,
                 window_count: 0,
             },
         );
-        if !self.local.is_empty() {
-            self.announce(link, out);
-        }
+        self.sync_link(link, out);
         self.pump(now, out);
     }
 
@@ -860,19 +1032,43 @@ impl Mailbox {
         }
     }
 
-    /// Remember an id, oldest out first.
-    fn remember(&mut self, id: [u8; 16], delivered: bool) {
-        if self.cfg.seen_ids == 0 {
+    /// Forget the ids first seen more than one envelope lifetime ago. An
+    /// envelope cannot outlive that, so forgetting it then is safe; nothing is
+    /// forgotten sooner (`DeliveredAtMostOnce`).
+    fn prune_seen(&mut self, now: u64) {
+        let life = u64::from(MAX_SEALED_TTL_S).saturating_mul(1000);
+        while let Some(id) = self.seen_order.front().copied() {
+            let expired = self
+                .seen
+                .get(&id)
+                .is_none_or(|(_, t)| t.saturating_add(life) <= now);
+            if !expired {
+                break;
+            }
+            self.seen_order.pop_front();
+            self.seen.remove(&id);
+        }
+    }
+
+    /// True when a new id has a slot.
+    fn seen_has_room(&self) -> bool {
+        self.seen.len() < self.cfg.seen_ids
+    }
+
+    /// Remember an id. A known id keeps its first-seen time and only gains
+    /// "delivered". A new id is stored only if there is room; the caller has
+    /// checked (`FloodNeverEvictsOthers`: a flood is refused, it never pushes
+    /// out an older id).
+    fn remember(&mut self, id: [u8; 16], delivered: bool, now: u64) {
+        if let Some(e) = self.seen.get_mut(&id) {
+            e.0 = e.0 || delivered;
             return;
         }
-        if self.seen.insert(id, delivered).is_none() {
-            self.seen_order.push_back(id);
+        if !self.seen_has_room() {
+            return;
         }
-        while self.seen_order.len() > self.cfg.seen_ids {
-            if let Some(old) = self.seen_order.pop_front() {
-                self.seen.remove(&old);
-            }
-        }
+        self.seen.insert(id, (delivered, now));
+        self.seen_order.push_back(id);
     }
 
     /// Charge one envelope to a link's budget and the node's. Returns the
@@ -923,24 +1119,24 @@ impl Mailbox {
         // 1. The rate, charged before anything else.
         if let Some(token) = self.charge(link, stranger, now) {
             count(out, token);
-            ack(out, link, id, SealedStatus::Refused);
+            refuse(out, link, id, stranger);
             return;
         }
         // 2. A stranger may hand in only a fresh `Stranger` envelope.
         if stranger {
             if scope == SealedScope::RoomBody {
                 count(out, TOKEN_ROOM_BODY_FROM_STRANGER);
-                ack(out, link, id, SealedStatus::Refused);
+                refuse(out, link, id, stranger);
                 return;
             }
             if hops != 0 {
                 count(out, TOKEN_STRANGER_HOPS);
-                ack(out, link, id, SealedStatus::Refused);
+                refuse(out, link, id, stranger);
                 return;
             }
         }
         // 3. A duplicate is answered as before and never stored twice.
-        if let Some(&delivered) = self.seen.get(&id) {
+        if let Some(&(delivered, _)) = self.seen.get(&id) {
             count(out, TOKEN_DUPLICATE);
             let status = if delivered {
                 SealedStatus::Delivered
@@ -950,9 +1146,16 @@ impl Mailbox {
             ack(out, link, id, status);
             return;
         }
-        // 4. Route.
+        // 4. A new envelope needs a slot in the seen table. When every slot
+        // holds a live id it is refused; no older id is forgotten for it.
+        if !self.seen_has_room() {
+            count(out, TOKEN_SEEN_FULL);
+            refuse(out, link, id, stranger);
+            return;
+        }
+        // 5. Route.
         if self.local.contains(&recipient) {
-            self.remember(id, true);
+            self.remember(id, true, now);
             count(out, TOKEN_DELIVERED);
             out.push(MailAction::Deliver {
                 id,
@@ -964,11 +1167,11 @@ impl Mailbox {
         }
         if hops >= MAX_SEALED_HOPS {
             count(out, TOKEN_HOPS_EXHAUSTED);
-            ack(out, link, id, SealedStatus::Refused);
+            refuse(out, link, id, stranger);
             return;
         }
         if let Some(to) = self.link_for(&recipient, Some(link), &[]) {
-            self.remember(id, false);
+            self.remember(id, false, now);
             count(out, TOKEN_FORWARDED);
             out.push(MailAction::Send {
                 link: to,
@@ -988,25 +1191,25 @@ impl Mailbox {
             // A room body is never held, and a receiver never hands it to a
             // carrier: only its sender does.
             count(out, TOKEN_ROOM_BODY_NO_ROUTE);
-            ack(out, link, id, SealedStatus::Refused);
+            refuse(out, link, id, stranger);
             return;
         }
         if self.cfg.hold {
             match self.hold(id, recipient, ttl_s, hops, bytes, now) {
                 Ok(()) => {
-                    self.remember(id, false);
+                    self.remember(id, false, now);
                     count(out, TOKEN_HELD);
                     ack(out, link, id, SealedStatus::Held);
                 }
                 Err(token) => {
                     count(out, token);
-                    ack(out, link, id, SealedStatus::Refused);
+                    refuse(out, link, id, stranger);
                 }
             }
             return;
         }
         count(out, TOKEN_REFUSED);
-        ack(out, link, id, SealedStatus::Refused);
+        refuse(out, link, id, stranger);
     }
 
     /// Put an envelope in the mailbox, or say which bound stops it. Never
@@ -1582,24 +1785,6 @@ mod tests {
         let again = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 2);
         assert_eq!(delivers(&again), 0);
         assert_eq!(acks(&again), vec![(L1, SealedStatus::Delivered)]);
-    }
-
-    /// Catches a seen table that grows without bound or keeps the newest out.
-    #[test]
-    fn the_seen_table_forgets_the_oldest_id_first() {
-        let mut m = Mailbox::new(MailboxConfig {
-            hold: true,
-            seen_ids: 2,
-            per_link_per_window: u32::MAX,
-            ..MailboxConfig::default()
-        });
-        attr(&mut m, L1, false, 0);
-        for i in 1..=3 {
-            feed(&mut m, L1, &sealed(i, 7, 60, 0, 5), 1);
-        }
-        assert_eq!(m.seen.len(), 2);
-        assert!(!m.seen.contains_key(&eid(1)));
-        assert!(m.seen.contains_key(&eid(3)));
     }
 
     /// Catches a forward that keeps the hop count, sends the envelope back
@@ -2203,7 +2388,8 @@ mod tests {
         let mut n = Mailbox::new(MailboxConfig::default());
         keyed(&mut n, L1, 0);
         let a = feed(&mut n, L1, &sealed(1, 7, 60, 0, 5), 1);
-        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert!(acks(&a).is_empty(), "a stranger's refusal is silent");
+        assert_eq!(counts(&a, TOKEN_REFUSED), 1);
     }
 
     /// Catches a stranger's envelope not reaching a local recipient.
@@ -2245,7 +2431,8 @@ mod tests {
         attr(&mut m, L2, true, 0);
         let a = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 2);
         assert!(sealed_sends(&a).is_empty());
-        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert!(acks(&a).is_empty(), "a stranger's refusal is silent");
+        assert_eq!(counts(&a, TOKEN_REFUSED), 1);
     }
 
     /// Catches a stranger that can claim an envelope has already travelled,
@@ -2255,7 +2442,7 @@ mod tests {
         let mut m = holder();
         keyed(&mut m, L1, 0);
         let a = feed(&mut m, L1, &sealed(1, 7, 60, 1, 5), 1);
-        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert!(acks(&a).is_empty(), "a stranger's refusal is silent");
         assert_eq!(counts(&a, TOKEN_STRANGER_HOPS), 1);
         assert_eq!(m.held_bytes(), 0);
     }
@@ -2271,7 +2458,7 @@ mod tests {
             assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
         }
         let a = feed(&mut m, L1, &sealed(4, 7, 60, 0, 5), 2);
-        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert!(acks(&a).is_empty(), "a stranger's refusal is silent");
         assert_eq!(counts(&a, TOKEN_STRANGER_RATE), 1);
         assert_eq!(m.held_for(&rid(7)).len(), 4);
         let a = feed(&mut m, L1, &sealed(5, 7, 60, 0, 5), 60_001);
@@ -2295,13 +2482,13 @@ mod tests {
         for i in 0..8u16 {
             let link = LinkHandle(u64::from(i % 4) + 1);
             let a = feed(&mut m, link, &sealed(i, 7, 60, 0, 5), 1);
-            match acks(&a)[0].1 {
-                SealedStatus::Held => held += 1,
-                SealedStatus::Refused => {
+            match acks(&a).first().map(|x| x.1) {
+                Some(SealedStatus::Held) => held += 1,
+                None => {
                     refused += 1;
                     assert_eq!(counts(&a, TOKEN_STRANGER_RATE), 1);
                 }
-                SealedStatus::Delivered => panic!("delivered"),
+                other => panic!("unexpected {other:?}"),
             }
         }
         assert_eq!((held, refused), (5, 3));
@@ -2371,7 +2558,7 @@ mod tests {
         });
         keyed(&mut m, L1, 0);
         let a = feed(&mut m, L1, &room(1, 7, 0), 1);
-        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert!(acks(&a).is_empty(), "a stranger's refusal is silent");
         assert_eq!(counts(&a, TOKEN_ROOM_BODY_FROM_STRANGER), 1);
         assert_eq!(delivers(&a), 0);
     }
@@ -2537,6 +2724,368 @@ mod tests {
         assert_eq!(net.delivered[RC], vec![eid(1)]);
         assert_eq!(net.outcomes[S].len(), 1);
         assert_eq!(net.nodes[C1].held_bytes() + net.nodes[C2].held_bytes(), 0);
+    }
+
+    // ---- the seen table, silence, defaults and room announcements
+
+    fn recipient_lists(a: &[MailAction]) -> Vec<(LinkHandle, Vec<[u8; 32]>)> {
+        a.iter()
+            .filter_map(|x| match x {
+                MailAction::Send {
+                    link,
+                    frame: Frame::SealedRecipients { recipients },
+                } => Some((*link, recipients.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const LIFE_MS: u64 = 7_200_000;
+
+    /// `DeliveredAtMostOnce`. Catches a seen table that forgets a live id to
+    /// make room: with the table full of live ids, an already-delivered
+    /// envelope sent again is acknowledged `Delivered` and not handed to the
+    /// host a second time, and a NEW envelope is refused.
+    #[test]
+    fn a_full_seen_table_never_forgets_a_live_id_and_refuses_the_new_envelope() {
+        let mut m = Mailbox::new(MailboxConfig {
+            hold: true,
+            seen_ids: 3,
+            per_link_per_window: u32::MAX,
+            ..MailboxConfig::default()
+        });
+        m.on(MailEvent::LocalRecipients {
+            recipients: vec![rid(7)],
+        });
+        attr(&mut m, L1, false, 0);
+        let a = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 1);
+        assert_eq!(delivers(&a), 1);
+        feed(&mut m, L1, &sealed(2, 8, 60, 0, 5), 2);
+        feed(&mut m, L1, &sealed(3, 8, 60, 0, 5), 3);
+        // The table holds three live ids. A new one is refused.
+        let a = feed(&mut m, L1, &sealed(4, 8, 60, 0, 5), 4);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert_eq!(counts(&a, TOKEN_SEEN_FULL), 1);
+        assert_eq!(m.held_for(&rid(8)), vec![eid(2), eid(3)]);
+        // The delivered envelope, sent again, is not delivered again.
+        let a = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 5);
+        assert_eq!(delivers(&a), 0);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Delivered)]);
+        // Ids are kept one lifetime from first seen, to the millisecond.
+        let a = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), LIFE_MS);
+        assert_eq!(
+            delivers(&a),
+            0,
+            "id 1 was first seen at 1 and lives to {LIFE_MS} + 1"
+        );
+        let a = feed(&mut m, L1, &sealed(5, 8, 60, 0, 5), LIFE_MS);
+        assert_eq!(counts(&a, TOKEN_SEEN_FULL), 1);
+        // After the lifetime the ids are forgotten and a new envelope is taken.
+        let a = feed(&mut m, L1, &sealed(6, 9, 60, 0, 5), LIFE_MS + 3);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
+        assert_eq!(m.seen.len(), 1);
+    }
+
+    /// `FloodNeverEvictsOthers`. Catches a flood of new ids that pushes an
+    /// older id out of the table.
+    #[test]
+    fn a_flood_of_new_ids_fills_the_seen_table_and_is_refused_never_evicting() {
+        let mut m = Mailbox::new(MailboxConfig {
+            hold: true,
+            seen_ids: 100,
+            stranger_per_window: u32::MAX,
+            stranger_per_link_per_window: u32::MAX,
+            per_link_per_window: u32::MAX,
+            ..MailboxConfig::default()
+        });
+        attr(&mut m, L1, false, 0);
+        feed(&mut m, L1, &sealed(1, 1, 60, 0, 5), 1);
+        keyed(&mut m, L2, 0);
+        let mut refused = 0;
+        for i in 2..400u16 {
+            // Spread over many recipients so no per-recipient bound is hit.
+            let rcpt = u8::try_from(i % 200).unwrap() + 1;
+            let a = feed(&mut m, L2, &sealed(i, rcpt, 60, 0, 5), 2);
+            refused += counts(&a, TOKEN_SEEN_FULL);
+            assert!(acks(&a).iter().all(|(_, s)| *s != SealedStatus::Refused));
+        }
+        assert_eq!(m.seen.len(), 100);
+        assert!(refused > 200);
+        assert!(m.seen.contains_key(&eid(1)), "the first id was pushed out");
+        let a = feed(&mut m, L1, &sealed(1, 1, 60, 0, 5), 3);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
+    }
+
+    /// Catches a stranger who is told that something was refused: a refusal
+    /// of any kind is counted and answered with no frame at all, while an
+    /// attributed peer in the same case is told `Refused`.
+    #[test]
+    fn a_stranger_whose_envelope_is_refused_gets_no_frame_but_a_peer_gets_refused() {
+        // Rate, hops, room body, no hold, seen full, recipient full.
+        let cases: Vec<(&str, MailboxConfig, Frame, &'static str)> = vec![
+            (
+                "hops",
+                MailboxConfig::default(),
+                sealed(1, 7, 60, 1, 5),
+                TOKEN_STRANGER_HOPS,
+            ),
+            (
+                "room body",
+                MailboxConfig::default(),
+                room(1, 7, 0),
+                TOKEN_ROOM_BODY_FROM_STRANGER,
+            ),
+            (
+                "does not hold",
+                MailboxConfig::default(),
+                sealed(1, 7, 60, 0, 5),
+                TOKEN_REFUSED,
+            ),
+            (
+                "seen full",
+                MailboxConfig {
+                    hold: true,
+                    seen_ids: 0,
+                    ..MailboxConfig::default()
+                },
+                sealed(1, 7, 60, 0, 5),
+                TOKEN_SEEN_FULL,
+            ),
+            (
+                "recipient full",
+                MailboxConfig {
+                    hold: true,
+                    max_held_per_recipient: 0,
+                    ..MailboxConfig::default()
+                },
+                sealed(1, 7, 60, 0, 5),
+                TOKEN_RECIPIENT_FULL,
+            ),
+            (
+                "total full",
+                MailboxConfig {
+                    hold: true,
+                    max_held_total_bytes: 0,
+                    ..MailboxConfig::default()
+                },
+                sealed(1, 7, 60, 0, 5),
+                TOKEN_FULL,
+            ),
+            (
+                "stranger rate",
+                MailboxConfig {
+                    hold: true,
+                    stranger_per_link_per_window: 0,
+                    ..MailboxConfig::default()
+                },
+                sealed(1, 7, 60, 0, 5),
+                TOKEN_STRANGER_RATE,
+            ),
+        ];
+        for (name, cfg, frame, token) in cases {
+            let mut m = Mailbox::new(cfg);
+            keyed(&mut m, L1, 0);
+            let a = feed(&mut m, L1, &frame, 1);
+            assert_eq!(counts(&a, token), 1, "{name}");
+            assert!(
+                a.iter().all(|x| !matches!(x, MailAction::Send { .. })),
+                "{name}: a stranger was sent a frame: {a:?}"
+            );
+        }
+        // The same refusals to an attributed peer are told as `Refused`.
+        for (name, cfg, frame) in [
+            (
+                "does not hold",
+                MailboxConfig::default(),
+                sealed(1, 7, 60, 0, 5),
+            ),
+            (
+                "seen full",
+                MailboxConfig {
+                    hold: true,
+                    seen_ids: 0,
+                    ..MailboxConfig::default()
+                },
+                sealed(1, 7, 60, 0, 5),
+            ),
+            (
+                "no route for a room body",
+                MailboxConfig::default(),
+                room(1, 7, 0),
+            ),
+        ] {
+            let mut m = Mailbox::new(cfg);
+            attr(&mut m, L1, false, 0);
+            let a = feed(&mut m, L1, &frame, 1);
+            assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)], "{name}");
+        }
+    }
+
+    /// Catches a stranger who is acknowledged `Held` or `Delivered` being
+    /// silenced too: only refusals are silent.
+    #[test]
+    fn a_strangers_accepted_envelope_is_still_acknowledged() {
+        let mut m = holder();
+        keyed(&mut m, L1, 0);
+        let a = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 1);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
+        let a = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 2);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
+    }
+
+    /// Catches a default that holds for others on a node that is not owned,
+    /// or a lifetime that is not two hours.
+    #[test]
+    fn relay_and_mailbox_are_on_for_an_owned_node_only_and_the_lifetime_is_two_hours() {
+        assert!(MailboxConfig::for_node(true, false).hold);
+        assert!(!MailboxConfig::for_node(true, true).hold);
+        assert!(!MailboxConfig::for_node(false, false).hold);
+        assert!(!MailboxConfig::for_node(false, true).hold);
+        assert!(!MailboxConfig::default().hold);
+        let c = MailboxConfig::for_node(true, false);
+        assert_eq!(c.max_hold_ms, 7_200_000);
+        assert_eq!(u64::from(MAX_SEALED_TTL_S) * 1000, c.max_hold_ms);
+        assert_eq!(MAX_SEALED_LEN, 16 * 1024);
+        assert_eq!(MAX_SEALED_HOPS, 2);
+        // A held envelope with the longest ttl lives two hours, not one.
+        let mut m = Mailbox::new(c);
+        attr(&mut m, L1, false, 0);
+        feed(&mut m, L1, &sealed(1, 7, MAX_SEALED_TTL_S, 0, 5), 0);
+        tick(&mut m, 3_600_001);
+        assert_eq!(m.held_for(&rid(7)).len(), 1);
+        tick(&mut m, 7_200_000);
+        assert!(m.held_for(&rid(7)).is_empty());
+    }
+
+    /// Catches a room id announced to a link whose peer is not a member, or
+    /// whose membership is unknown, or to a stranger.
+    #[test]
+    fn a_room_id_is_announced_only_to_links_whose_peer_is_a_member() {
+        let room_id = rid(9);
+        let ident = rid(5);
+        let mut m = Mailbox::new(MailboxConfig::default());
+        for l in [L1, L2, L3] {
+            attr(&mut m, l, false, 0);
+        }
+        keyed(&mut m, LinkHandle(4), 0);
+        let mut seen_actions: Vec<MailAction> = Vec::new();
+        let mut run = |m: &mut Mailbox, ev: MailEvent<'_>| {
+            let a = m.on(ev);
+            seen_actions.extend(a.clone());
+            a
+        };
+        let a = run(
+            &mut m,
+            MailEvent::LocalRooms {
+                rooms: vec![room_id],
+            },
+        );
+        assert!(
+            recipient_lists(&a).is_empty(),
+            "no answer yet means no announce"
+        );
+        let member = |link, member| MailEvent::LinkMembership {
+            link,
+            room: room_id,
+            member,
+        };
+        let a = run(&mut m, member(L1, Membership::Member));
+        assert_eq!(recipient_lists(&a), vec![(L1, vec![room_id])]);
+        let a = run(&mut m, member(L2, Membership::NotMember));
+        assert!(recipient_lists(&a).is_empty());
+        let a = run(&mut m, member(L3, Membership::Unknown));
+        assert!(recipient_lists(&a).is_empty());
+        // A stranger's answer is ignored and counted.
+        let a = run(&mut m, member(LinkHandle(4), Membership::Member));
+        assert!(recipient_lists(&a).is_empty());
+        assert_eq!(counts(&a, TOKEN_MEMBERSHIP_IGNORED), 1);
+        // An unknown link too.
+        let a = run(&mut m, member(LinkHandle(99), Membership::Member));
+        assert_eq!(counts(&a, TOKEN_MEMBERSHIP_IGNORED), 1);
+        // Identity ids go to every attributed link, rooms only to members, and
+        // the same list is not sent twice.
+        let a = run(
+            &mut m,
+            MailEvent::LocalRecipients {
+                recipients: vec![ident],
+            },
+        );
+        let mut got = recipient_lists(&a);
+        got.sort_by_key(|(l, _)| l.0);
+        let both = if ident < room_id {
+            vec![ident, room_id]
+        } else {
+            vec![room_id, ident]
+        };
+        assert_eq!(
+            got,
+            vec![
+                (L1, vec![ident, room_id]),
+                (L2, vec![ident]),
+                (L3, vec![ident])
+            ],
+            "identities first, then member rooms ({both:?} is sorted)"
+        );
+        let a = run(&mut m, member(L1, Membership::Member));
+        assert!(recipient_lists(&a).is_empty());
+        // A removal retracts the room id from that link.
+        let a = run(&mut m, member(L1, Membership::NotMember));
+        assert_eq!(recipient_lists(&a), vec![(L1, vec![ident])]);
+        run(&mut m, member(L1, Membership::Member));
+        // A room this node stops answering for is retracted everywhere.
+        let a = run(&mut m, MailEvent::LocalRooms { rooms: vec![] });
+        assert_eq!(recipient_lists(&a), vec![(L1, vec![ident])]);
+        // At no time did a non-member or stranger link see the room id.
+        for act in &seen_actions {
+            if let MailAction::Send {
+                link,
+                frame: Frame::SealedRecipients { recipients },
+            } = act
+            {
+                if recipients.contains(&room_id) {
+                    assert_eq!(*link, L1, "room id sent to {link:?}");
+                }
+                assert_ne!(*link, LinkHandle(4), "a stranger was announced to");
+            }
+        }
+    }
+
+    /// Catches an announce to a stranger's link when this node's own
+    /// recipients change.
+    #[test]
+    fn a_strangers_link_is_never_announced_to() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        keyed(&mut m, L1, 0);
+        let a = m.on(MailEvent::LocalRecipients {
+            recipients: vec![rid(5)],
+        });
+        assert!(recipient_lists(&a).is_empty());
+        attr(&mut m, L2, false, 1);
+        let a = m.on(MailEvent::LocalRecipients {
+            recipients: vec![rid(5), rid(6)],
+        });
+        assert_eq!(recipient_lists(&a).len(), 1);
+    }
+
+    /// Catches a list that exceeds what one frame carries.
+    #[test]
+    fn an_announce_never_exceeds_the_frame_limit() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        attr(&mut m, L1, false, 0);
+        let ids: Vec<[u8; 32]> = (0..64u8).map(rid).collect();
+        m.on(MailEvent::LocalRecipients { recipients: ids });
+        m.on(MailEvent::LocalRooms {
+            rooms: vec![rid(200)],
+        });
+        let a = m.on(MailEvent::LinkMembership {
+            link: L1,
+            room: rid(200),
+            member: Membership::Member,
+        });
+        // 64 identities fill the frame; the room does not fit, so no new list.
+        assert!(recipient_lists(&a)
+            .iter()
+            .all(|(_, l)| l.len() <= MAX_RECIPIENTS_PER_FRAME));
     }
 
     // ---- debug
