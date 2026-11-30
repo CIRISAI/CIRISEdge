@@ -237,6 +237,25 @@ range fingerprint to avoid re-advertising after a restart is owed, not day one.
 - Two known answers are owed to the Constitution for the genesis bake: the chat body suite and
   the stream key.
 
+### 5.1b Rulings of 2026-11-30 on who may have a route row
+
+Ruled by the Constitution from the text, after persist's audience read answered Undecided for
+the bundle and for a route row that states no scope.
+
+- **A node's own route row in its hello is not an audience question** (CC 5.3.3.10 step 5: the
+  dialled node itself may answer a pre-seal route fetch with its own route). Edge sends it and
+  does not ask the store for a placement.
+- **The stranger's set is served to anyone** (CC 5.4.6): the bundle, the holder and seat records
+  and the seat's binding it cites, and the accord rows. Persist serves them through a typed read.
+- **Another node's route row is not replicated in v62.0.** An occurrence's placement follows its
+  owner-binding, and the decider for that arrives with Kernel 0.5.3. A node learns a route by
+  dialling an announced node, from a sealed contact envelope, or from the bundle.
+- **Referral (G4):** a referred peer's route travels in the referral itself, never by
+  replication.
+
+Until persist's narrow `may_receive` lands, the store's answer for every other row is a wait,
+and edge sends nothing on a guess.
+
 ### 5.2 What returns before the 47.0 tag, and in what order
 
 Steward, 2026-11-29: every feature comes back. Revision 1 deleted them with the old driver; they
