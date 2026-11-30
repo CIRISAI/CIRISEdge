@@ -74,6 +74,7 @@
 pub mod admission;
 pub mod decision_log;
 pub mod ids;
+pub mod labels;
 pub mod msg;
 pub mod path_meter;
 pub mod peer_state;
