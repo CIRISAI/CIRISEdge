@@ -384,6 +384,14 @@ impl LinkLayer for MemLink {
         Ok(LinkHandle(a.1))
     }
 
+    fn destination_for(&self, keys: &PeerKeys) -> Option<Destination> {
+        lock(&self.shared.state)
+            .nodes
+            .iter()
+            .find(|(_, n)| n.keys == *keys)
+            .map(|(hash, _)| Destination { hash: *hash })
+    }
+
     async fn dial_with_identity(
         &self,
         to: &Destination,

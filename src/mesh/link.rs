@@ -480,12 +480,37 @@ pub trait LinkLayer: Send + Sync + 'static {
     /// What `link` rides on: its carrier's bitrate where known, its part
     /// size, and whether it is half duplex. The default knows nothing of the
     /// carrier.
+    ///
+    /// # When a profile can change
+    ///
+    /// A link's carrier is fixed when it comes up and moves only when its
+    /// direct path is gained or lost, so a consumer (the pacer) re-reads the
+    /// profile at exactly these events and at no other:
+    ///
+    /// * [`LinkEvent::Up`]: the link's first profile.
+    /// * [`LinkEvent::DirectUp`]: the link moved onto the punched path; its
+    ///   part size is the event's `part_size` and the carrier may differ.
+    /// * [`LinkEvent::DirectDown`]: the link is back on its relayed path.
+    ///
+    /// [`LinkEvent::DirectFailed`] and [`LinkEvent::DirectRequested`] leave
+    /// the link untouched, and a link whose interface goes down is closed
+    /// ([`LinkEvent::Closed`]) rather than moved, so neither changes a
+    /// profile. There is no separate path-changed event: none is missing,
+    /// because the layer emits one of the three events above at each move.
     fn link_profile(&self, link: LinkHandle) -> LinkProfile {
         LinkProfile {
             bitrate_bps: None,
             mtu: self.part_size(link),
             half_duplex: false,
         }
+    }
+
+    /// The destination the layer derives from a peer's Reticulum keys (with its
+    /// own application name and aspects), if it can say. A host that holds a
+    /// contact code's keys but no announce uses this to name what to dial with
+    /// [`Self::dial_with_identity`]. The default cannot.
+    fn destination_for(&self, _keys: &PeerKeys) -> Option<Destination> {
+        None
     }
 
     /// The path `link` travels now. `peer` is the destination the link
