@@ -116,6 +116,10 @@ pub enum Class {
     /// Identity-plane envelopes positively known to be bulk (replication
     /// rows outside the FIRST families, chat, file transfer).
     Bulk,
+    /// File pieces: below [`Class::Bulk`], and charged exactly like it (the
+    /// same buckets and the same floor); the pacer's run rule, not the
+    /// budget, decides which of the two goes first.
+    Blob,
 }
 
 /// The budget's pure state.
@@ -325,7 +329,7 @@ impl BudgetCore {
             (None, _) | (_, Class::Control) => true,
             (Some(r), Class::Audio) => self.tokens >= 0.0 || self.tokens + r * 0.02 >= bits,
             (Some(r), Class::Video) => self.tokens - bits >= r * VIDEO_RESERVE_MS / 1_000.0,
-            (Some(r), Class::Bulk) => {
+            (Some(r), Class::Bulk | Class::Blob) => {
                 if self.tokens - bits >= r * BULK_RESERVE_MS / 1_000.0 {
                     true
                 } else {
@@ -423,7 +427,7 @@ impl BudgetCore {
             Class::Control => Some(0),
             Class::Audio => main((bits - r * 0.02).min(0.0)),
             Class::Video => main(bits + r * VIDEO_RESERVE_MS / 1_000.0),
-            Class::Bulk => {
+            Class::Bulk | Class::Blob => {
                 let via_main = main(bits + r * BULK_RESERVE_MS / 1_000.0);
                 let f = Self::floor_of(r);
                 let via_floor = if self.floor_tokens >= 0.0 {

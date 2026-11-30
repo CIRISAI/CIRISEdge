@@ -64,6 +64,18 @@ pub const AUDIO_QUEUE: usize = 64;
 pub const VIDEO_QUEUE: usize = 1_024;
 /// Bulk queue bound, in units (whole items, not their 4 kbit charges).
 pub const BULK_QUEUE: usize = 64;
+/// Blob (file piece) queue bound, in units. A serve core keeps at most
+/// [`PIECES_PER_NODE`] pieces here, so this bound is never reached in steady
+/// state; at the bound a new piece is REFUSED by name ([`PACE_BLOB_FULL`]),
+/// never dropped silently and never the oldest evicted.
+pub const BLOB_QUEUE: usize = 64;
+/// While a blob piece waits, at most this many bulk units go in a row before
+/// one blob unit does (the 3:1 run bound, `EDGE_47_FILES_DESIGN.md` B.3).
+pub const BULK_RUN_MAX: u32 = 3;
+/// Pieces offered and not yet sent, per link.
+pub const PIECES_PER_LINK: usize = 8;
+/// Pieces offered and not yet sent, per node (half of [`BULK_QUEUE`]).
+pub const PIECES_PER_NODE: usize = 32;
 /// An audio unit's deadline past its source time (ms). The ruling is owed
 /// (design F.5); 400 is the day-one recommendation. This is the only
 /// constant that changes with it.
@@ -124,6 +136,9 @@ pub struct Queued {
     pub deadline_ms: Option<u64>,
     /// The lane it rides.
     pub lane: Lane,
+    /// A completion ticket ([`PieceGate`]): released when the unit is sent or
+    /// dropped, whichever comes first, exactly once.
+    pub ticket: Option<u64>,
 }
 
 impl Queued {
@@ -144,7 +159,15 @@ impl Queued {
             wire_bytes,
             deadline_ms,
             lane,
+            ticket: None,
         }
+    }
+
+    /// The same unit carrying a completion ticket.
+    #[must_use]
+    pub fn with_ticket(mut self, ticket: u64) -> Self {
+        self.ticket = Some(ticket);
+        self
     }
 
     #[allow(clippy::cast_precision_loss)] // bits of a frame, far under 2^52
@@ -175,16 +198,18 @@ pub enum PaceOut {
 pub const PACE_STALE: &str = "pace_stale";
 /// The telemetry name of an overflow drop.
 pub const PACE_OVERFLOW: &str = "pace_overflow";
+/// The telemetry name of a refused blob offer (the queue is at its bound).
+pub const PACE_BLOB_FULL: &str = "pace_blob_full";
 
-/// What the pacer has done, per class (`[control, audio, video, bulk]`).
+/// What the pacer has done, per class (`[control, audio, video, bulk, blob]`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PaceStats {
     /// Units sent.
-    pub sent: [u64; 4],
+    pub sent: [u64; 5],
     /// Units dropped past their deadline.
-    pub stale: [u64; 4],
+    pub stale: [u64; 5],
     /// Units dropped by a full queue.
-    pub overflow: [u64; 4],
+    pub overflow: [u64; 5],
 }
 
 const fn idx(c: Class) -> usize {
@@ -193,6 +218,7 @@ const fn idx(c: Class) -> usize {
         Class::Audio => 1,
         Class::Video => 2,
         Class::Bulk => 3,
+        Class::Blob => 4,
     }
 }
 
@@ -203,8 +229,12 @@ pub struct Pacer {
     audio: VecDeque<Queued>,
     video: VecDeque<Queued>,
     bulk: VecDeque<Queued>,
-    /// Bits of the bulk head already charged (its units paid so far).
+    blob: VecDeque<Queued>,
+    /// Bits of the bulk head / blob head already charged (units paid so far).
     bulk_paid: f64,
+    blob_paid: f64,
+    /// Bulk units sent in a row while a blob piece waited.
+    bulk_run: u32,
     stats: PaceStats,
 }
 
@@ -221,6 +251,7 @@ impl Pacer {
             Class::Audio => Some(&mut self.audio),
             Class::Video => Some(&mut self.video),
             Class::Bulk => Some(&mut self.bulk),
+            Class::Blob => Some(&mut self.blob),
         }
     }
 
@@ -230,6 +261,7 @@ impl Pacer {
             Class::Audio => AUDIO_QUEUE,
             Class::Video => VIDEO_QUEUE,
             Class::Bulk => BULK_QUEUE,
+            Class::Blob => BLOB_QUEUE,
         }
     }
 
@@ -249,6 +281,15 @@ impl Pacer {
             return Some(PaceOut::Drop {
                 item,
                 why: PACE_STALE,
+            });
+        }
+        if c == Class::Blob && self.blob.len() >= BLOB_QUEUE {
+            // A piece is never dropped silently and never evicts an older
+            // one: the offer is refused by name and handed back.
+            self.stats.overflow[idx(c)] += 1;
+            return Some(PaceOut::Drop {
+                item,
+                why: PACE_BLOB_FULL,
             });
         }
         let cap = Self::bound(c);
@@ -284,8 +325,30 @@ impl Pacer {
         if let Some(out) = self.poll_media(now_ms, Class::Video) {
             return Some(out);
         }
-        if let Some(out) = self.poll_bulk(now_ms) {
-            return Some(out);
+        // Bulk rows, then blob pieces; but once BULK_RUN_MAX bulk units have
+        // gone in a row while a piece waits, the piece goes first, so rows
+        // cannot starve pieces (BlobNotStarvedByRows). Work-conserving: a
+        // refused first choice does not hold up the other.
+        let piece_due = !self.blob.is_empty() && self.bulk_run >= BULK_RUN_MAX;
+        let order = if piece_due {
+            [Class::Blob, Class::Bulk]
+        } else {
+            [Class::Bulk, Class::Blob]
+        };
+        for c in order {
+            if let Some(out) = self.poll_chunked(now_ms, c) {
+                if let PaceOut::Send(_) = out {
+                    match c {
+                        Class::Blob => self.bulk_run = 0,
+                        _ if !self.blob.is_empty() => self.bulk_run += 1,
+                        _ => self.bulk_run = 0,
+                    }
+                }
+                return Some(out);
+            }
+        }
+        if self.blob.is_empty() {
+            self.bulk_run = 0;
         }
         self.wake(now_ms)
     }
@@ -296,8 +359,10 @@ impl Pacer {
             .is_some_and(|h| h.deadline_ms.is_some_and(|d| d <= now_ms))
         {
             let item = q.pop_front()?;
-            if c == Class::Bulk {
-                self.bulk_paid = 0.0;
+            match c {
+                Class::Bulk => self.bulk_paid = 0.0,
+                Class::Blob => self.blob_paid = 0.0,
+                _ => {}
             }
             self.stats.stale[idx(c)] += 1;
             return Some(PaceOut::Drop {
@@ -321,23 +386,42 @@ impl Pacer {
         None
     }
 
-    fn poll_bulk(&mut self, now_ms: u64) -> Option<PaceOut> {
-        if let Some(out) = self.pop_stale(now_ms, Class::Bulk) {
+    /// Bulk and blob: charged in units of at most `BULK_UNIT_BITS`, sent
+    /// when the last is paid. A paid unit stays paid across polls.
+    fn poll_chunked(&mut self, now_ms: u64, c: Class) -> Option<PaceOut> {
+        if let Some(out) = self.pop_stale(now_ms, c) {
             return Some(out);
         }
-        let total = self.bulk.front()?.bits();
-        // Charged in units of at most BULK_UNIT_BITS; sent when the last is
-        // paid. A paid unit stays paid across polls.
-        while self.bulk_paid < total {
-            let step = (total - self.bulk_paid).min(BULK_UNIT_BITS);
-            if !self.budget.take(now_ms, Class::Bulk, step) {
-                return None;
+        let total = self.queue(c)?.front()?.bits();
+        let mut paid = if c == Class::Blob {
+            self.blob_paid
+        } else {
+            self.bulk_paid
+        };
+        let mut ok = true;
+        while paid < total {
+            let step = (total - paid).min(BULK_UNIT_BITS);
+            if !self.budget.take(now_ms, c, step) {
+                ok = false;
+                break;
             }
-            self.bulk_paid += step;
+            paid += step;
         }
-        self.bulk_paid = 0.0;
-        let item = self.bulk.pop_front()?;
-        self.stats.sent[idx(Class::Bulk)] += 1;
+        if !ok {
+            if c == Class::Blob {
+                self.blob_paid = paid;
+            } else {
+                self.bulk_paid = paid;
+            }
+            return None;
+        }
+        if c == Class::Blob {
+            self.blob_paid = 0.0;
+        } else {
+            self.bulk_paid = 0.0;
+        }
+        let item = self.queue(c)?.pop_front()?;
+        self.stats.sent[idx(c)] += 1;
         Some(PaceOut::Send(item))
     }
 
@@ -349,7 +433,11 @@ impl Pacer {
     /// bucket can never hold at this rate) does it fall back to
     /// [`REPOLL_MS`], since a new rate can change that.
     fn wake(&mut self, now_ms: u64) -> Option<PaceOut> {
-        if self.audio.is_empty() && self.video.is_empty() && self.bulk.is_empty() {
+        if self.audio.is_empty()
+            && self.video.is_empty()
+            && self.bulk.is_empty()
+            && self.blob.is_empty()
+        {
             return None;
         }
         let mut soonest: Option<u64> = None;
@@ -373,6 +461,11 @@ impl Pacer {
         if let Some(h) = self.bulk.front() {
             let step = (h.bits() - self.bulk_paid).min(BULK_UNIT_BITS);
             consider(self.budget.wait_ms(now_ms, Class::Bulk, step));
+            consider(h.deadline_ms.map(|d| d.saturating_sub(now_ms)));
+        }
+        if let Some(h) = self.blob.front() {
+            let step = (h.bits() - self.blob_paid).min(BULK_UNIT_BITS);
+            consider(self.budget.wait_ms(now_ms, Class::Blob, step));
             consider(h.deadline_ms.map(|d| d.saturating_sub(now_ms)));
         }
         Some(PaceOut::Wake(now_ms + soonest.unwrap_or(REPOLL_MS)))
@@ -409,6 +502,7 @@ impl Pacer {
             Class::Audio => self.audio.len(),
             Class::Video => self.video.len(),
             Class::Bulk => self.bulk.len(),
+            Class::Blob => self.blob.len(),
         }
     }
 
@@ -576,6 +670,119 @@ impl PaceSink for MemEgress {
 }
 
 // ---------------------------------------------------------------------------
+// The sent ticket: how a piece source keeps from overflowing the pacer.
+// ---------------------------------------------------------------------------
+
+/// A bounded count of file pieces offered and not yet sent, per link and per
+/// node, with a completion signal to wait on. A source takes a ticket before
+/// it offers a piece ([`Self::try_acquire`], or [`Self::acquire`] to wait),
+/// and puts it on the unit ([`Queued::with_ticket`]). [`PacerTask`] releases
+/// it when the unit is sent or dropped, whichever comes first, exactly once
+/// (a released ticket is forgotten, so a second release is a no-op). The
+/// pacer's own blob queue ([`BLOB_QUEUE`]) is therefore never reached by a
+/// source that keeps to its tickets.
+#[derive(Debug)]
+pub struct PieceGate {
+    per_link: usize,
+    node: usize,
+    state: Mutex<GateState>,
+    freed: tokio::sync::Notify,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    next: u64,
+    out: std::collections::HashMap<u64, LinkHandle>,
+}
+
+impl PieceGate {
+    /// A gate with the design's bounds ([`PIECES_PER_LINK`], [`PIECES_PER_NODE`]).
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Self::with_bounds(PIECES_PER_LINK, PIECES_PER_NODE)
+    }
+
+    /// A gate with explicit bounds.
+    #[must_use]
+    pub fn with_bounds(per_link: usize, node: usize) -> Arc<Self> {
+        Arc::new(Self {
+            per_link,
+            node,
+            state: Mutex::default(),
+            freed: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// Take a ticket for a piece on `link`, or `None` when the link or the
+    /// node is at its bound. Never waits.
+    pub fn try_acquire(&self, link: LinkHandle) -> Option<u64> {
+        let mut st = lock(&self.state);
+        if st.out.len() >= self.node
+            || st.out.values().filter(|l| **l == link).count() >= self.per_link
+        {
+            return None;
+        }
+        st.next += 1;
+        let t = st.next;
+        st.out.insert(t, link);
+        Some(t)
+    }
+
+    /// Take a ticket, waiting for room.
+    pub async fn acquire(&self, link: LinkHandle) -> u64 {
+        loop {
+            let waiter = self.freed.notified();
+            tokio::pin!(waiter);
+            waiter.as_mut().enable();
+            if let Some(t) = self.try_acquire(link) {
+                return t;
+            }
+            waiter.await;
+        }
+    }
+
+    /// Release a ticket: its unit was sent or dropped. Idempotent.
+    pub fn release(&self, ticket: u64) {
+        if lock(&self.state).out.remove(&ticket).is_some() {
+            self.freed.notify_waiters();
+        }
+    }
+
+    /// Tickets out now, node-wide.
+    #[must_use]
+    pub fn outstanding(&self) -> usize {
+        lock(&self.state).out.len()
+    }
+
+    /// Tickets out now on `link`.
+    #[must_use]
+    pub fn outstanding_on(&self, link: LinkHandle) -> usize {
+        lock(&self.state)
+            .out
+            .values()
+            .filter(|l| **l == link)
+            .count()
+    }
+}
+
+/// What became of a ticketed unit, as [`PacerTask`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaceDone {
+    /// Handed to the link layer.
+    Sent {
+        /// The unit's ticket.
+        ticket: u64,
+    },
+    /// Not sent: `why` is [`PACE_STALE`], [`PACE_OVERFLOW`] or [`PACE_BLOB_FULL`].
+    Dropped {
+        /// The unit's ticket.
+        ticket: u64,
+        /// The telemetry name.
+        why: &'static str,
+    },
+}
+
+// ---------------------------------------------------------------------------
 // The driver.
 // ---------------------------------------------------------------------------
 
@@ -583,6 +790,7 @@ impl PaceSink for MemEgress {
 #[derive(Debug, Clone)]
 pub struct PacerHandle {
     tx: mpsc::Sender<Queued>,
+    gate: Option<Arc<PieceGate>>,
 }
 
 /// The pacer's intake was full or its task has ended; the unit is returned.
@@ -600,6 +808,10 @@ impl PacerHandle {
     pub fn offer(&self, item: Queued) -> Result<(), PaceIntakeFull> {
         self.tx.try_send(item).map_err(|e| match e {
             mpsc::error::TrySendError::Full(q) | mpsc::error::TrySendError::Closed(q) => {
+                // Refused at the door: the ticket goes back with the unit.
+                if let (Some(g), Some(t)) = (&self.gate, q.ticket) {
+                    g.release(t);
+                }
                 PaceIntakeFull(q)
             }
         })
@@ -615,12 +827,28 @@ pub struct PacerTask {
     port: Arc<dyn EgressPort>,
     sink: Arc<dyn PaceSink>,
     rx: mpsc::Receiver<Queued>,
+    gate: Option<Arc<PieceGate>>,
+    done: Option<mpsc::Sender<PaceDone>>,
+    done_lost: u64,
 }
 
 impl PacerTask {
     /// A task and the handle that feeds it.
     #[must_use]
     pub fn new(port: Arc<dyn EgressPort>, sink: Arc<dyn PaceSink>) -> (Self, PacerHandle) {
+        Self::with_gate(port, sink, None, None)
+    }
+
+    /// A task whose ticketed units release `gate` when sent or dropped, and
+    /// report [`PaceDone`] on `done` (a full `done` channel counts the loss
+    /// in [`Self::done_lost`] rather than waiting: the gate is the bound).
+    #[must_use]
+    pub fn with_gate(
+        port: Arc<dyn EgressPort>,
+        sink: Arc<dyn PaceSink>,
+        gate: Option<Arc<PieceGate>>,
+        done: Option<mpsc::Sender<PaceDone>>,
+    ) -> (Self, PacerHandle) {
         let (tx, rx) = mpsc::channel(INTAKE);
         (
             Self {
@@ -628,9 +856,34 @@ impl PacerTask {
                 port,
                 sink,
                 rx,
+                gate: gate.clone(),
+                done,
+                done_lost: 0,
             },
-            PacerHandle { tx },
+            PacerHandle { tx, gate },
         )
+    }
+
+    /// Completions that could not be reported because `done` was full.
+    #[must_use]
+    pub fn done_lost(&self) -> u64 {
+        self.done_lost
+    }
+
+    fn finish(&mut self, ticket: Option<u64>, why: Option<&'static str>) {
+        let Some(ticket) = ticket else { return };
+        if let Some(g) = &self.gate {
+            g.release(ticket);
+        }
+        if let Some(d) = &self.done {
+            let ev = why.map_or(PaceDone::Sent { ticket }, |why| PaceDone::Dropped {
+                ticket,
+                why,
+            });
+            if d.try_send(ev).is_err() {
+                self.done_lost += 1;
+            }
+        }
     }
 
     /// The levers for the rate now in force.
@@ -645,10 +898,18 @@ impl PacerTask {
         }
     }
 
-    async fn deliver(&self, out: PaceOut) -> Option<u64> {
+    async fn deliver(&mut self, out: PaceOut) -> Option<u64> {
         match out {
-            PaceOut::Send(q) => self.sink.send(q).await,
-            PaceOut::Drop { item, why } => self.sink.dropped(item, why),
+            PaceOut::Send(q) => {
+                let t = q.ticket;
+                self.sink.send(q).await;
+                self.finish(t, None);
+            }
+            PaceOut::Drop { item, why } => {
+                let t = item.ticket;
+                self.sink.dropped(item, why);
+                self.finish(t, Some(why));
+            }
             PaceOut::Wake(at) => return Some(at),
         }
         None
@@ -960,7 +1221,7 @@ mod tests {
         /// One step. `c`, `a`, `v`: control, audio, video offered; `nb`: a
         /// bulk transfer in bits, arriving only when none waits.
         #[allow(clippy::many_single_char_names)]
-        fn step(&mut self, t: u64, c: bool, a: bool, v: bool, nb: f64) {
+        fn step(&mut self, t: u64, c: bool, a: bool, v: bool, nb: f64, blob: f64) {
             let now = t * 250;
             let r = rate_at(t);
             let was = self.p.rate_bps();
@@ -996,6 +1257,10 @@ mod tests {
             if nb > 0.0 && self.p.queued(Class::Bulk) == 0 {
                 let _ = self.p.offer(now, unit_bits(Class::Bulk, nb));
             }
+            // A piece source with a deep backlog: one piece whenever none waits.
+            if blob > 0.0 && self.p.queued(Class::Blob) == 0 {
+                let _ = self.p.offer(now, unit_bits(Class::Blob, blob));
+            }
             let bulk_waiting = self.p.queued(Class::Bulk) > 0;
             let mut bulk_gone = false;
             while let Some(out) = self.p.poll(now) {
@@ -1004,7 +1269,7 @@ mod tests {
                         Class::Audio => aud_real = true,
                         Class::Video => vid_real = true,
                         Class::Bulk => bulk_gone = true,
-                        Class::Control => {}
+                        Class::Blob | Class::Control => {}
                     },
                     PaceOut::Drop { .. } => {}
                     PaceOut::Wake(_) => break,
@@ -1053,6 +1318,12 @@ mod tests {
     }
 
     fn worlds() -> Vec<World> {
+        worlds_with(0.0)
+    }
+
+    /// The same worlds with a piece source offering `blob` bits whenever no
+    /// piece waits.
+    fn worlds_with(blob: f64) -> Vec<World> {
         let mut out = Vec::new();
         for seed in 0..3_000u64 {
             let mut s = seed;
@@ -1064,14 +1335,14 @@ mod tests {
                     1 => 4_000.0,
                     _ => 32_000.0,
                 };
-                w.step(t, x & 1 == 1, x & 2 == 2, x & 4 == 4, nb);
+                w.step(t, x & 1 == 1, x & 2 == 2, x & 4 == 4, nb, blob);
             }
             out.push(w);
         }
         // And everything on every step.
         let mut w = World::new();
         for t in 0..11 {
-            w.step(t, true, true, true, 32_000.0);
+            w.step(t, true, true, true, 32_000.0, blob);
         }
         out.push(w);
         out
@@ -1199,7 +1470,7 @@ mod tests {
         let dropped = port.dropped_units();
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].1, PACE_STALE);
-        assert_eq!(pacer.stats().sent, [0, 1, 1, 1]);
+        assert_eq!(pacer.stats().sent, [0, 1, 1, 1, 0]);
     }
 
     /// The model's `floordiv` trace (`PacerWake.tla`): a video unit of 9,600
@@ -1238,10 +1509,11 @@ mod tests {
             let mut woken_at: Option<u64> = None;
             for _ in 0..300 {
                 if splitmix(&mut s).is_multiple_of(3) {
-                    let (class, bits, dl) = match splitmix(&mut s) % 4 {
+                    let (class, bits, dl) = match splitmix(&mut s) % 5 {
                         0 => (Class::Audio, 2_000.0, Some(now + 400)),
                         1 => (Class::Video, 9_600.0, Some(now + 800)),
                         2 => (Class::Bulk, 4_000.0, None),
+                        3 => (Class::Blob, 4_000.0, None),
                         _ => (Class::Control, 8_000.0, None),
                     };
                     let mut u = unit_bits(class, bits);
@@ -1249,8 +1521,11 @@ mod tests {
                     let _ = p.offer(now, u);
                     woken_at = None;
                 }
-                let nonempty =
-                    p.queued(Class::Audio) + p.queued(Class::Video) + p.queued(Class::Bulk) > 0;
+                let nonempty = p.queued(Class::Audio)
+                    + p.queued(Class::Video)
+                    + p.queued(Class::Bulk)
+                    + p.queued(Class::Blob)
+                    > 0;
                 let mut guard = 0;
                 loop {
                     guard += 1;
@@ -1281,7 +1556,10 @@ mod tests {
     #[test]
     fn pacer_always_progresses_or_sleeps() {
         sweep(|p, now, out, _| {
-            let waiting = p.queued(Class::Audio) + p.queued(Class::Video) + p.queued(Class::Bulk);
+            let waiting = p.queued(Class::Audio)
+                + p.queued(Class::Video)
+                + p.queued(Class::Bulk)
+                + p.queued(Class::Blob);
             match out {
                 Some(PaceOut::Wake(at)) => assert!(at > now, "Wake({at}) at {now}"),
                 None => assert_eq!(waiting, 0, "idle with {waiting} waiting at {now}"),
@@ -1345,5 +1623,209 @@ mod tests {
         // Floor: 800 - 4000 = -3,200 at 8 bit/ms is 400 ms.
         assert_eq!(p.poll(0), Some(PaceOut::Wake(400)));
         assert!(matches!(p.poll(400), Some(PaceOut::Send(_))), "productive");
+    }
+
+    // ---- the Blob class (EDGE_47_FILES_DESIGN.md B.3) ----------------------
+
+    /// A chat row offered behind 64 queued pieces leaves before any of them.
+    #[test]
+    fn a_row_behind_64_pieces_leaves_first() {
+        let mut p = Pacer::new();
+        for i in 0..BLOB_QUEUE {
+            let mut u = unit(Class::Blob, 100, None);
+            u.link = LinkHandle(i as u64);
+            assert_eq!(p.offer(0, u), None);
+        }
+        assert_eq!(p.offer(0, unit(Class::Bulk, 100, None)), None);
+        let Some(PaceOut::Send(first)) = p.poll(0) else {
+            panic!("a send")
+        };
+        assert_eq!(first.class, Class::Bulk);
+    }
+
+    /// At the blob queue's bound a new piece is refused by name and handed
+    /// back; nothing older is evicted and nothing is lost silently.
+    #[test]
+    fn a_full_blob_queue_refuses_the_new_piece_by_name() {
+        let mut p = engaged(0, 64_000.0);
+        let _ = p.offer(0, unit(Class::Control, 4_000, None));
+        for i in 0..BLOB_QUEUE {
+            let mut u = unit(Class::Blob, 100, None);
+            u.link = LinkHandle(i as u64);
+            assert_eq!(p.offer(0, u), None);
+        }
+        let mut extra = unit(Class::Blob, 100, None);
+        extra.link = LinkHandle(999);
+        let out = p.offer(0, extra.clone());
+        assert_eq!(
+            out,
+            Some(PaceOut::Drop {
+                item: extra,
+                why: PACE_BLOB_FULL
+            })
+        );
+        assert_eq!(p.queued(Class::Blob), BLOB_QUEUE);
+        // The oldest is still the head.
+        assert_eq!(p.blob.front().map(|u| u.link), Some(LinkHandle(0)));
+    }
+
+    /// `BlobNotStarvedByRows` (no formal model checks it yet): under a
+    /// constant row load, with room for everything, pieces leave at one in
+    /// four units; rows get the other three.
+    #[test]
+    fn blob_not_starved_by_rows_three_to_one() {
+        let mut p = Pacer::new();
+        for _ in 0..8 {
+            let _ = p.offer(0, unit(Class::Blob, 100, None));
+        }
+        let mut order = Vec::new();
+        for _ in 0..32 {
+            // A constant row load: a row is always waiting.
+            if p.queued(Class::Bulk) == 0 {
+                let _ = p.offer(0, unit(Class::Bulk, 100, None));
+            }
+            if p.queued(Class::Blob) < 8 {
+                let _ = p.offer(0, unit(Class::Blob, 100, None));
+            }
+            if let Some(PaceOut::Send(q)) = p.poll(0) {
+                order.push(q.class);
+            }
+        }
+        assert_eq!(order.len(), 32);
+        let blobs = order.iter().filter(|c| **c == Class::Blob).count();
+        assert_eq!(blobs, 8, "one in four: {order:?}");
+        assert_eq!(
+            &order[..4],
+            [Class::Bulk, Class::Bulk, Class::Bulk, Class::Blob]
+        );
+    }
+
+    /// `BlobNotStarvedByRows`, under a tight budget: both classes share the
+    /// floor and each gets its part; neither starves the other.
+    #[test]
+    fn rows_and_pieces_both_move_under_a_tight_budget() {
+        let mut p = engaged(0, 64_000.0);
+        // Media fills the bucket so only the floor serves bulk and blob.
+        let (mut rows, mut pieces) = (0u32, 0u32);
+        for t in (0..20_000u64).step_by(5) {
+            while p.budget_mut().take(t, Class::Video, 4_000.0) {}
+            if p.queued(Class::Bulk) < 4 {
+                let _ = p.offer(t, unit_bits(Class::Bulk, 4_000.0));
+            }
+            if p.queued(Class::Blob) < 4 {
+                let _ = p.offer(t, unit_bits(Class::Blob, 4_000.0));
+            }
+            while let Some(out) = p.poll(t) {
+                match out {
+                    PaceOut::Send(q) if q.class == Class::Bulk => rows += 1,
+                    PaceOut::Send(q) if q.class == Class::Blob => pieces += 1,
+                    PaceOut::Wake(_) => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(rows > 0 && pieces > 0, "rows {rows}, pieces {pieces}");
+        assert!(
+            pieces * 5 >= rows + pieces - 5,
+            "pieces get about a quarter: rows {rows}, pieces {pieces}"
+        );
+        assert!(
+            rows >= pieces,
+            "rows get the larger share: rows {rows}, pieces {pieces}"
+        );
+    }
+
+    /// Audio and video are never refused because blob traffic took the room
+    /// (`AudioNotStarvedByLower`, `VideoNotStarvedByBulk` with pieces
+    /// queued), and a fresh budget still starts with no floor debt.
+    #[test]
+    fn blob_traffic_never_delays_audio_video_or_control() {
+        for blob in [4_000.0, 32_000.0] {
+            let ws = worlds_with(blob);
+            assert!(ws.iter().all(|w| !w.aud_starved), "audio, blob {blob}");
+            assert!(ws.iter().all(|w| !w.vid_starved), "video, blob {blob}");
+            assert!(ws.iter().all(|w| !w.fresh_dirty), "floor, blob {blob}");
+        }
+        // Control is never held, with any number of pieces waiting.
+        let mut p = engaged(0, 64_000.0);
+        for _ in 0..BLOB_QUEUE {
+            let _ = p.offer(0, unit(Class::Blob, 100, None));
+        }
+        let out = p.offer(0, unit(Class::Control, 1_000, None));
+        assert!(matches!(out, Some(PaceOut::Send(_))));
+    }
+
+    /// The sent ticket never exceeds its bound under a flood of offers, per
+    /// link or per node, and a release makes room.
+    #[test]
+    fn the_ticket_gate_never_exceeds_its_bounds() {
+        let gate = PieceGate::new();
+        let mut held = Vec::new();
+        for i in 0..1_000u64 {
+            if let Some(t) = gate.try_acquire(LinkHandle(i % 6)) {
+                held.push((t, i % 6));
+            }
+            assert!(gate.outstanding() <= PIECES_PER_NODE);
+            for l in 0..6 {
+                assert!(gate.outstanding_on(LinkHandle(l)) <= PIECES_PER_LINK);
+            }
+        }
+        assert_eq!(held.len(), PIECES_PER_NODE, "the node bound binds");
+        let (t, l) = held.remove(0);
+        gate.release(t);
+        gate.release(t); // idempotent
+        assert_eq!(gate.outstanding(), PIECES_PER_NODE - 1);
+        assert!(gate.try_acquire(LinkHandle(l)).is_some());
+        assert!(gate.try_acquire(LinkHandle(l)).is_none());
+    }
+
+    /// Every ticketed unit reports exactly once, `Sent` or `Dropped`, and the
+    /// gate never holds more than its bound while a source floods offers.
+    #[tokio::test(start_paused = true)]
+    async fn every_ticketed_unit_reports_once_and_the_flood_is_bounded() {
+        let port = MemEgress::new();
+        let gate = PieceGate::new();
+        let (done_tx, mut done_rx) = mpsc::channel(512);
+        let (task, handle) = PacerTask::with_gate(
+            port.clone(),
+            port.clone(),
+            Some(gate.clone()),
+            Some(done_tx),
+        );
+        let jh = tokio::spawn(task.run());
+        let mut stale = 0u32;
+        for i in 0..200u64 {
+            let t = gate.acquire(LinkHandle(i % 3)).await;
+            assert!(gate.outstanding() <= PIECES_PER_NODE);
+            let mut u = unit(Class::Blob, 100, None).with_ticket(t);
+            u.link = LinkHandle(i % 3);
+            if i % 10 == 0 {
+                u.deadline_ms = Some(0); // already stale: dropped, reported
+                stale += 1;
+            }
+            assert!(handle.offer(u).is_ok());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(handle);
+        let pacer = jh.await.expect("task");
+        let mut seen = std::collections::HashSet::new();
+        let (mut sent, mut dropped) = (0u32, 0u32);
+        while let Ok(ev) = done_rx.try_recv() {
+            let t = match ev {
+                PaceDone::Sent { ticket } => {
+                    sent += 1;
+                    ticket
+                }
+                PaceDone::Dropped { ticket, why } => {
+                    assert_eq!(why, PACE_STALE);
+                    dropped += 1;
+                    ticket
+                }
+            };
+            assert!(seen.insert(t), "ticket {t} reported twice");
+        }
+        assert_eq!((sent + dropped, dropped), (200, stale));
+        assert_eq!(gate.outstanding(), 0, "every ticket released");
+        assert_eq!(pacer.stats().sent[4], u64::from(sent));
     }
 }
