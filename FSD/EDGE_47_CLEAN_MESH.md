@@ -310,3 +310,31 @@ stall the link event loop; announces not yet reaching the dial policy; the defau
 file where the old one was the keystore; and leftovers of older wire versions in files kept whole.
 The port in section 4 no longer has `enqueue_own`, `ack`, `own_rows` or `key_record_of`: the host
 writes a node's own rows through the store, and the runtime only reads them.
+
+## 9. Retired by the steward, 2026-11-29
+
+The steward agreed the removal list below after the Constitution's two audits (what each removal
+was for and what serves it now: [`EDGE_47_CC_INTENT_LEDGER.md`](EDGE_47_CC_INTENT_LEDGER.md);
+what the text requires of edge: [`EDGE_47_CC_OBLIGATIONS.md`](EDGE_47_CC_OBLIGATIONS.md)) and the
+caller evidence in [`EDGE_47_FILES_DESIGN.md`](EDGE_47_FILES_DESIGN.md) section 2B.6. These do
+not return in edge. The ledger's rows for them read RETIRED.
+
+| Retired | What it was for | What serves that now |
+|---|---|---|
+| The v0.20 multimedia tier | Takedowns, key grants and external content references as envelope contributions | Row kinds the store and the host own; the call stack carries media |
+| The directory cache and its anti-entropy driver | Resolving keys and group addresses locally, never by a query | The store's replicated key records: a node holds the keys its audiences give it and reports an honest miss (ruled) |
+| The fountain (erasure-coded) swarm; holder downweight | Durability of large content across holders | Plain multi-holder chunk pull, rarest first (the files design); erasure coding is not in the text |
+| The older call leaves (spine, heal, join, delivered) | Earlier relay and repair for calls | The relay tree controller |
+| The call capability negotiation | Telling an older peer from a newer one | Nothing needed: no older peer exists |
+| The contextual-integrity record | Recording what was delivered and why | A rule on who a row reaches, enforced by the store's audience answer |
+| JSON wire forms for key boundary and cohort scope | Naming a row's scope on the envelope | The same members on the row, and the store's audience answer |
+| The role-matrix gauntlet, the field-conformance harness, the counting directory | Test instruments for the old mesh | Each module's tests, the formal models, the cross-artifact conformance suite |
+| The holonomic set, in edge only | The census, the wholeness witness, the source-count gate, consent decay (Part 6) | Nothing yet. Required by the text; its functions over rows are kernel candidates for the steward to schedule. The old code and its conformance vectors stay reachable at `138f5afa` |
+| The probe-pattern observer, in edge for 47.0 | Detecting an adversary's probing | Nothing yet. Registered in the text: it returns later or the text changes; that choice is still the steward's |
+
+Not retired, though once listed: the Poisson emission discipline (it is link shaping's schedule
+and returns with shaping) and the seeder bridge (it moves to the host surface).
+
+Already removed by earlier rulings: the HTTP transport, the LXMF node, store-and-forward, the
+Python and UniFFI bindings, the signed JSON envelope and its typed messages, the older
+replication wire, every compatibility path, and MLS on the wire for day one.
