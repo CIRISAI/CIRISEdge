@@ -47,11 +47,12 @@ From the plan, section 2. Every module in 47 is held to them.
 `mesh::node` (`Mesh::start`) composes them into one running node and gives the host a
 `MeshHandle`. The runtime drives the link layer, the dial policy, bring-up with the handshake,
 the seal and node-wide admission, frames, the accord set, replication, the request door, sealed
-link datagrams and typed telemetry. A node starts on the real persist store. Calls, the blob
-plane, the mailbox, the shaper, direct links, hidden groups, the contact-code dial, the pairing
-code and `rooms` compile with their own tests; each has a hookup in `src/mesh/wire/` (a
-`RUNTIME HOOKUP` block naming what the runtime must call), and the runtime does not call them
-yet. Each feature's state is in [`FEATURES.md`](FEATURES.md).
+link datagrams and typed telemetry. A node starts on the real persist store. Through the
+hookups in `src/mesh/wire/`, the runtime also drives calls, the blob plane, the mailbox, the
+pacer, shaping, direct links, hidden groups, the contact-code dial, the pairing code, `rooms`
+and the accord intake budget. Several are on only when the host configures them
+(`MeshConfig::wire`, `MeshConfig::shaping`); shaping and hidden groups are off by default. Each
+feature's state is in [`FEATURES.md`](FEATURES.md).
 
 What each layer adds, bottom up:
 
@@ -84,11 +85,12 @@ Bring-up itself uses the link-open frame `CLNK` (37 bytes, plain), the plain `He
 dialled end (`CMHL`: exactly the node's hello set, key record first, then the route row), the
 handshake parts (`CTKX`), and from then on only sealed frames. The store's accord set goes first
 on every link, both ways, as `COBJ` object frames (at most 64 statements and 256 KiB per frame;
-at most eight objects on an unattributed link). Rows, join requests and accord objects are
-driven today. `Frame::Call` (`CCAL`) reaches a consumer the host registers, and sealed
-datagrams reach the host with each link; the call core itself is not yet called. The sealed
-envelope frames have a core (the mailbox) and no runtime path. The blob frames (`CBWT`, `CBPC`,
-`CBMS`, `CBCN`) are carried in `mesh::frame::Frame` and their core is not yet called either.
+at most eight objects on an unattributed link). `Frame::Call` (`CCAL`) carries the call's
+control to the call wire when a call is configured, and its chunks ride sealed datagrams. The
+sealed envelope frames go through the mailbox. The blob frames (`CBWT`, `CBPC`, `CBMS`, `CBCN`)
+are carried in `mesh::frame::Frame` to the blob plane when it is configured. With shaping on,
+two shaping ends negotiate after attribution and every frame of the link then rides fixed-size
+cells; a peer that does not shape is left unshaped.
 
 ## One port to the store
 
@@ -134,17 +136,17 @@ or tasks.
 | `mesh::dialer::Dialer` | `mesh::node` |
 | `mesh::admit::Admission` | `mesh::peer` (`AdmissionGate`) |
 | `mesh::accord` (the accord set's frames) | `mesh::peer`, `mesh::driver` |
-| `mesh::anchor` (contact-code dial admission) | `mesh::wire::anchor` (not called by the runtime) |
-| `mesh::direct` (direct-link policy) | `mesh::wire::direct` (not called by the runtime; the runtime answers a proposal at once and counts it) |
-| `mesh::hidden` (scope addresses) | `mesh::wire::hidden` (not called by the runtime; off by default) |
-| `mesh::shape::shaper::Shaper` | (no hookup) |
+| `mesh::anchor` (contact-code dial admission) | `mesh::wire::anchor` |
+| `mesh::direct` (direct-link policy) | `mesh::wire::direct` (when configured; otherwise the runtime refuses a proposal at once and counts it) |
+| `mesh::hidden` (scope addresses) | `mesh::wire::hidden` (off by default) |
+| `mesh::shape::shaper::Shaper`, `mesh::shape::book` | `mesh::wire::shaper` (off by default) |
 | `mesh::replicate::PeerSession` | `mesh::driver::run_peer` |
 | `mesh::request::{RequestDoor, PendingRequests}` | `mesh::node` |
-| `mesh::mailbox::Mailbox` | (no hookup) |
-| `blob::pull`, `blob::serve` | `mesh::wire::blob` (not called by the runtime) |
-| `mesh::budget::BudgetCore`, `mesh::pace::Pacer` | `mesh::pace::PacerTask`, `mesh::wire::pacer` (not called by the runtime) |
-| `call::core` and `call::tree` (selector, admission, meters, peer state, decision log) | `call::api`, `mesh::wire::call` (not called by the runtime) |
-| `rooms::keys` | `mesh::wire::rooms` (not called by the runtime) |
+| `mesh::mailbox::Mailbox` | `mesh::wire::mailbox` |
+| `blob::pull`, `blob::serve` | `mesh::wire::blob` (when configured) |
+| `mesh::budget::BudgetCore`, `mesh::pace::Pacer` | `mesh::wire::pacer` |
+| `call::core` and `call::tree` (selector, admission, meters, peer state, decision log) | `call::api`, `mesh::wire::call` (when configured) |
+| `rooms::keys` | `mesh::wire::rooms` (when configured) |
 
 Drivers obey three rules taken from field outages of the released line:
 
