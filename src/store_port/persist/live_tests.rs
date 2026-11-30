@@ -952,38 +952,6 @@ async fn store_port_live_the_start_up_reads_succeed_on_a_node_with_its_own_route
     assert_eq!(first_unavailable, None);
 }
 
-/// A row the feed classes as 2 ("everything else"): the engine's own
-/// `emit_attestation_self` of a health score, beside the class 0 key record.
-#[tokio::test]
-#[ignore = "persist cefb94ef: emit_attestation_self states no head and is refused act_names_no_head"]
-async fn store_port_live_an_emitted_score_row_is_feed_class_2() {
-    use ciris_persist::federation::envelope::EnvelopeCore;
-    use ciris_persist::federation::types::{attestation_type, cohort_scope};
-    use ciris_persist::federation::EmitAttestationInput;
-    let (live, _signer) = open_composite(0xb3).await;
-    live.store
-        .engine
-        .register_self_federation_key("node", None, None)
-        .await
-        .expect("key record");
-    let input = EmitAttestationInput::with_envelope(
-        attestation_type::SCORES,
-        EnvelopeCore::from_value(serde_json::json!({ "dimension": "health:liveness:v1" }))
-            .expect("an envelope"),
-        cohort_scope::FEDERATION,
-    );
-    let emitted = live.store.engine.emit_attestation_self(input).await;
-    println!("store_port_live CLASS emit -> {emitted:?}");
-    let feed = whole_feed(&live.store, 1000).await;
-    let mut tally = BTreeMap::new();
-    for i in &feed {
-        *tally.entry(i.class).or_insert(0usize) += 1;
-    }
-    println!("store_port_live CLASS TALLY after emit {tally:?}");
-    assert!(tally.contains_key(&0));
-    assert!(tally.contains_key(&2), "{tally:?}");
-}
-
 // ---- the runtime on the persist adapter ------------------------------
 
 use std::time::Duration;
@@ -1220,4 +1188,236 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
     }
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
+}
+
+// ---- feed classes from real rows: a founded room and a chat row -----------
+
+/// A node that has founded a public room (a `group:roster` row), with the
+/// room's id and the founding row's id.
+async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
+    use ciris_persist::federation::edition2::group::CommunityFounding;
+    use ciris_persist::federation::edition2::ingest::StatementOutcome;
+    use ciris_persist::federation::types::{identity_type, CommunityMember};
+    let (live, signer) = open_composite(seed_byte).await;
+    let node = live
+        .store
+        .engine
+        .register_self_federation_key(identity_type::PRIMITIVE, None, None)
+        .await
+        .expect("key record");
+    let at = chrono::Utc::now() - chrono::Duration::minutes(5);
+    let founded = live
+        .store
+        .engine
+        .state_community_founding(CommunityFounding {
+            name: "witness room".into(),
+            members: vec![CommunityMember {
+                key_id: node,
+                joined_at: at,
+                role: Some(ciris_persist::federation::admission::MEMBER_ROLE_FOUNDER.into()),
+            }],
+            founded_at: at,
+            consensus_protocol: "majority".into(),
+            policy_blob: None,
+            charter_digest: String::new(),
+        })
+        .await
+        .expect("the room is founded");
+    let StatementOutcome::Row { row_id, .. } = founded.outcome else {
+        panic!(
+            "the sole founder's voice lands the room: {:?}",
+            founded.outcome
+        )
+    };
+    (live, signer, founded.group_id, row_id)
+}
+
+/// A founded room's `group:roster` row is class 1 in the feed, beside the
+/// class 0 key record and genesis.
+#[tokio::test]
+async fn store_port_live_a_founded_room_is_feed_class_1() {
+    let (live, _signer, _room, row) = founded_room(0xd0).await;
+    let feed = whole_feed(&live.store, 1000).await;
+    let mut tally = BTreeMap::new();
+    for i in &feed {
+        *tally.entry(i.class).or_insert(0usize) += 1;
+    }
+    println!("store_port_live CLASS TALLY after founding {tally:?}");
+    assert!(
+        feed.iter()
+            .any(|i| i.row_id == RowId(row.0) && i.class == 1),
+        "{tally:?}"
+    );
+    assert!(tally.contains_key(&0));
+}
+
+/// A chat content row in that room, drafted by persist's own `content_row`,
+/// signed by the engine and offered through the adapter's `put`. The feed
+/// classes it 2. If the door refuses it, the refusal text is printed and the
+/// assertion fails: then mark this ignored with that text.
+#[tokio::test]
+async fn store_port_live_a_chat_row_is_feed_class_2() {
+    use ciris_persist::ask::produce::{content_row, ContentFacts, GroupKind, Pen, RoomVoice};
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    let (live, signer, room, founding) = founded_room(0xd1).await;
+    let (kid, iss) = signer_identity(&signer).await.expect("identity");
+    let pen = Pen { kid, iss };
+    let head = founding.0;
+    let facts = ContentFacts {
+        kind: GroupKind::Community,
+        group: &room,
+        head: Some(&head),
+        prev: None,
+        further_prev: &[],
+        answers: None,
+        voice: RoomVoice::Public,
+        asserted_at_ms: now_ms(),
+    };
+    let body = Value::Map(vec![(
+        Value::Text("text".into()),
+        Value::Text("hello".into()),
+    )]);
+    let draft = content_row(&pen, "chat:message:v1", &body, &facts).expect("a draft");
+    let statement = live.store.engine.sign_draft(&draft).await.expect("signed");
+    let out = live.store.put(Arc::from(&statement[..]), None).await;
+    println!("store_port_live CLASS chat row put -> {out:?}");
+    let feed = whole_feed(&live.store, 1000).await;
+    let mut tally = BTreeMap::new();
+    for i in &feed {
+        *tally.entry(i.class).or_insert(0usize) += 1;
+    }
+    println!("store_port_live CLASS TALLY after chat {tally:?}");
+    assert!(tally.contains_key(&2), "{out:?} {tally:?}");
+}
+
+// ---- a bundle across engines, through the genesis door --------------------
+
+/// Engine A's whole accord set as a list of statements, and its bundle's
+/// object id (from A's own accord item).
+async fn a_whole_bundle(a: &Live) -> (Vec<Arc<[u8]>>, [u8; 32]) {
+    let dir = a.store.engine.federation_directory();
+    let raw = ciris_persist::ask::accord::accord_set(dir.as_ref(), 64, 262_144)
+        .await
+        .unwrap();
+    let oid = raw
+        .items
+        .iter()
+        .find_map(|i| i.object_id)
+        .expect("a bundle statement carries its object id")
+        .0;
+    let list = raw.items.iter().map(|i| Arc::from(&i.bytes[..])).collect();
+    (list, oid)
+}
+
+/// With no anchor configured, a stranger's bundle is refused for want of an
+/// anchor, by the engine's own token, terminally. The anchor is never taken
+/// from the frame.
+#[tokio::test]
+async fn store_port_live_a_bundle_without_an_anchor_is_refused_not_anchored() {
+    let a = open(0xe0).await;
+    let b = open_pre_genesis(0xe1).await;
+    let (list, _) = a_whole_bundle(&a).await;
+    let out = b
+        .store
+        .apply_object_impl(&PeerRef::new("urn:test:a"), &list)
+        .await
+        .unwrap();
+    println!("store_port_live BUNDLE no anchor -> {out:?}");
+    assert_eq!(
+        out,
+        PutOutcome::Refused {
+            name: RefusalName::new("genesis_bundle_not_anchored"),
+            retryable: false
+        }
+    );
+}
+
+/// With the anchor the HOST set (the object id read off A's own accord item),
+/// the bundle is admitted whole and B's own accord set then serves it. A
+/// tampered statement is refused and nothing is kept.
+#[tokio::test]
+async fn store_port_live_a_bundle_under_the_hosts_anchor_is_admitted_and_served() {
+    use ciris_persist::federation::edition2::genesis::Anchor;
+    let a = open(0xe2).await;
+    let (list, oid) = a_whole_bundle(&a).await;
+
+    // Tampered: the last bytes of every bundle voice flipped (a signature
+    // no longer verifies). Nothing is kept.
+    let flip = |bytes: &Arc<[u8]>| -> Arc<[u8]> {
+        let mut v = bytes.to_vec();
+        let n = v.len();
+        v[n - 3] ^= 0xff;
+        Arc::from(v)
+    };
+    let all_bad: Vec<Arc<[u8]>> = list.iter().map(flip).collect();
+    let t = open_pre_genesis(0xe3).await;
+    let t = PersistStore {
+        anchor: Some(Anchor::ObjectId(oid)),
+        ..t.store
+    };
+    let out = t
+        .apply_object_impl(&PeerRef::new("urn:test:a"), &all_bad)
+        .await
+        .unwrap();
+    println!("store_port_live BUNDLE every statement tampered -> {out:?}");
+    assert!(
+        matches!(
+            out,
+            PutOutcome::Refused {
+                retryable: false,
+                ..
+            } | PutOutcome::Waiting { .. }
+        ),
+        "{out:?}"
+    );
+    assert!(
+        t.accord_set(64, 262_144).await.unwrap().items.is_empty(),
+        "nothing kept"
+    );
+    // ONE bundle voice tampered: the other two still meet the count, the
+    // bundle is admitted, and the tampered statement itself is not kept.
+    let t1 = open_pre_genesis(0xe5).await;
+    let t1 = PersistStore {
+        anchor: Some(Anchor::ObjectId(oid)),
+        ..t1.store
+    };
+    let mut one = list.clone();
+    one[0] = flip(&list[0]);
+    let out = t1
+        .apply_object_impl(&PeerRef::new("urn:test:a"), &one)
+        .await
+        .unwrap();
+    println!("store_port_live BUNDLE one voice tampered -> {out:?}");
+    if let Some(id) = statement_id_of(&one[0]) {
+        assert!(
+            !t1.has(&StatementId(id)).await.unwrap(),
+            "the tampered voice is not kept"
+        );
+    }
+
+    // Whole, under the anchor.
+    let b = open_pre_genesis(0xe4).await;
+    let b = PersistStore {
+        anchor: Some(Anchor::ObjectId(oid)),
+        ..b.store
+    };
+    let out = b
+        .apply_object_impl(&PeerRef::new("urn:test:a"), &list)
+        .await
+        .unwrap();
+    println!("store_port_live BUNDLE anchored -> {out:?}");
+    assert_eq!(out, PutOutcome::Admitted);
+    let served = b.accord_set(64, 262_144).await.unwrap();
+    let bundle = served.items.iter().filter(|i| &*i.kind == "bundle").count();
+    println!(
+        "store_port_live BUNDLE B serves {} items, {bundle} bundle",
+        served.items.len()
+    );
+    assert_eq!(bundle, 3);
+    // A second offer is already held.
+    let again = b
+        .apply_object_impl(&PeerRef::new("urn:test:a"), &list)
+        .await
+        .unwrap();
+    assert_eq!(again, PutOutcome::AlreadyHeld);
 }

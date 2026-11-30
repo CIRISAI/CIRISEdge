@@ -45,6 +45,7 @@ use ciris_persist::ask::route::{NodeRoute as EngineNodeRoute, RouteChange};
 use ciris_persist::ask::route_read::{nodes_at, route_of_node, RouteReadError};
 use ciris_persist::encrypted_kv::{EncryptedKVStore, KVError, XChaChaKvStore};
 use ciris_persist::engine::Engine;
+use ciris_persist::federation::edition2::genesis::Anchor;
 use ciris_persist::federation::edition2::ingest::{ReplicatedStatementOutcome, StatementOutcome};
 use ciris_persist::federation::edition2::names::RowId as EngineRowId;
 use ciris_persist::federation::edition2::receipts::statement_id_of;
@@ -76,6 +77,7 @@ pub const ROUTE_NO_TRANSIT_KEY: &str = "route_no_transit_key";
 /// The store port over a real engine.
 pub struct PersistStore {
     engine: Arc<Engine>,
+    anchor: Option<Anchor>,
     non_row_skipped: AtomicU64,
     route_contested: AtomicU64,
     route_unusable: AtomicU64,
@@ -112,6 +114,7 @@ impl PersistStore {
     pub fn new(engine: Arc<Engine>) -> Self {
         Self {
             engine,
+            anchor: None,
             non_row_skipped: AtomicU64::new(0),
             route_contested: AtomicU64::new(0),
             route_unusable: AtomicU64::new(0),
@@ -120,6 +123,19 @@ impl PersistStore {
             cited_other: AtomicU64::new(0),
             destination_ambiguous: AtomicU64::new(0),
         }
+    }
+
+    /// Set the trust anchor the host configures for a first genesis bundle.
+    ///
+    /// **Trust root.** The anchor is NEVER taken from a peer's frame. It is set
+    /// here, by the host, at construction, and defaults to none. For anything
+    /// received from a peer, [`Self::apply_object_impl`] passes this anchor if
+    /// the host set one, else none. With none, a genesis bundle is admitted
+    /// only as the successor of a bundle the node already holds.
+    #[must_use]
+    pub fn with_anchor(mut self, anchor: Anchor) -> Self {
+        self.anchor = Some(anchor);
+        self
     }
 
     /// A copy of the adapter's counters.
@@ -588,6 +604,46 @@ pub fn feed_item_of(s: &ServedStatement) -> Result<Option<FeedItem>, PortError> 
 }
 
 impl PersistStore {
+    /// Offer a signed OBJECT (a genesis bundle) received from a peer, whole:
+    /// every statement of it, and optionally the rows it names, in one list.
+    /// The engine admits it in one transaction under the host-configured
+    /// anchor (see [`Self::with_anchor`]) or refuses it by its own token.
+    /// Not yet the trait method: it forwards here when the trait gains
+    /// `apply_object`.
+    ///
+    /// A wait (`federation_attester_key_unknown`) is [`PutOutcome::Waiting`];
+    /// every other refusal is terminal under its own token; a storage failure
+    /// is a [`PortError`]. When every statement is already held the answer is
+    /// `AlreadyHeld` and the engine is not asked.
+    pub async fn apply_object_impl(
+        &self,
+        _from: &PeerRef,
+        statements: &[Arc<[u8]>],
+    ) -> Result<PutOutcome, PortError> {
+        let mut all_held = !statements.is_empty();
+        for st in statements {
+            match statement_id_of(st) {
+                Some(id) if self.has(&StatementId(id)).await? => {}
+                _ => {
+                    all_held = false;
+                    break;
+                }
+            }
+        }
+        if all_held {
+            return Ok(PutOutcome::AlreadyHeld);
+        }
+        let list: Vec<Vec<u8>> = statements.iter().map(|s| s.to_vec()).collect();
+        match self
+            .engine
+            .put_genesis_bundle(&list, self.anchor.as_ref())
+            .await
+        {
+            Ok(_) => Ok(PutOutcome::Admitted),
+            Err(e) => refusal_from(&e),
+        }
+    }
+
     /// Fetch a route's statements and build the port's route.
     async fn route_with_statements(
         &self,
