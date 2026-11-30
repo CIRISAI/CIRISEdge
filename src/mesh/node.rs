@@ -2504,9 +2504,27 @@ fn route_other(
     ) {
         // Replication frames only flow on an attributed link.
         if peer.is_none() {
-            sh.rec.refused(TOKEN_REPL_UNATTRIBUTED, sh.scope_of(link));
-        } else if repl.try_send(frame).is_err() {
-            sh.rec.count(TOKEN_REPL_BACKLOG, sh.scope_of(link));
+            sh.rec.refused(TOKEN_REPL_UNATTRIBUTED, Scope::Link(link));
+        } else {
+            let kind = match &frame {
+                Frame::Have { .. } => "mesh_node_repl_fed_have",
+                Frame::Want { .. } => "mesh_node_repl_fed_want",
+                Frame::Miss { .. } => "mesh_node_repl_fed_miss",
+                Frame::Row { .. } => "mesh_node_repl_fed_row",
+                _ => "mesh_node_repl_fed_object",
+            };
+            // Per LINK, by kind: which link took which frames, and which
+            // refused them (full: a backlog; closed: the link's session was
+            // never started or has gone).
+            match repl.try_send(frame) {
+                Ok(()) => sh.rec.count(kind, Scope::Link(link)),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    sh.rec.count(TOKEN_REPL_BACKLOG, Scope::Link(link));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    sh.rec.count("mesh_node_repl_closed", Scope::Link(link));
+                }
+            }
         }
     } else {
         sh.rec.refused(TOKEN_NO_CONSUMER, sh.scope_of(link));
