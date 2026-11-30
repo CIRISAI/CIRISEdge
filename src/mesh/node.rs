@@ -1805,16 +1805,16 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     sh.bump_links();
     // The accord set is the first thing each end hands the other on a new
     // link, attributed or not, before any Have: the replication session
-    // starts only after these are queued. A link that may cross another (we
-    // dialled that destination a moment ago) is not sent on yet: the dial
-    // policy may close it as the duplicate, so the set goes out once the
-    // policy has kept it, on the survivor, from both ends.
+    // starts only after these are queued. A link that finds another link to
+    // the same destination already up is the second of a crossing and may be
+    // closed as the duplicate: its set goes out only once the dial policy has
+    // kept it. The first link always sends at once, so a survivor always has
+    // its set sent, and a lone link (the common case) is unchanged.
     let accord_deferred = destination.is_some_and(|d| {
-        sh.recent_dials
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&d)
-            .is_some_and(|t| t.elapsed() < CROSSING_WINDOW)
+        sh.lock()
+            .links
+            .iter()
+            .any(|(h, i)| *h != link && i.destination == Some(d))
     });
     if !accord_deferred {
         send_accord_first(&sh, link, &frames_out).await;
