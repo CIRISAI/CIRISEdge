@@ -514,3 +514,24 @@ async fn the_base_budget_is_carried_and_a_smaller_link_is_refused_by_name() {
     assert_eq!(r.port_a.try_send(b"x"), Err(MediaSendError::Closed));
     let _ = (&r.ik1, &r.rk1);
 }
+
+/// The call side is told when the key phase changes, however the seal was
+/// re-keyed, and re-reads the hop keys.
+#[tokio::test(start_paused = true)]
+async fn the_phase_watch_fires_when_the_seal_is_rekeyed_and_the_hop_keys_follow() {
+    let r = rig().await;
+    let mut watch = r.seal_a.phase_watch();
+    assert_eq!(*watch.borrow_and_update(), 0);
+    let before = r.seal_a.hop_keys();
+    r.seal_a.rekey(&r.ik1, 1).unwrap();
+    assert!(watch.has_changed().unwrap());
+    assert_eq!(*watch.borrow_and_update(), 1);
+    let after = r.seal_a.hop_keys();
+    assert_eq!(after.phase, 1);
+    assert_ne!(after.seal, before.seal);
+    // A re-key made through `with` is announced too.
+    let w2 = r.seal_b.phase_watch();
+    r.seal_b.with(|s| s.rekey(&r.rk1, 1)).unwrap();
+    assert!(w2.has_changed().unwrap());
+    assert_eq!(r.seal_b.hop_keys().seal, after.open, "the two ends agree");
+}

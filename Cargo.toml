@@ -553,6 +553,9 @@ libc        = { version = "0.2", optional = true }
 
 # Hashing — body_sha256 forensic join key + in_reply_to ACK matching.
 sha2        = "0.10"
+# The per-hop media seal key (CIRIS-E1-HOP-SEAL-V1) is one HKDF-SHA256 expand;
+# 0.12 is the version ciris-crypto already pins.
+hkdf        = { version = "0.12", default-features = false }
 base64      = "0.22"
 # v1.6.0 (CIRISEdge#65 layer (c-2)) — `hex` decode of persist's
 # `persist_row_hash` (hex-encoded SHA-256, 64 chars lowercase) into

@@ -66,11 +66,11 @@
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::handshake::SessionKeys;
 use super::link::{Datagram, DatagramError, LinkHandle, LinkLayer};
-use super::seal::{Lane, LinkSeal, SealError, SealWithError};
+use super::seal::{HopKeys, Lane, LinkSeal, SealError, SealWithError};
 
 /// Refusal token: a datagram before the link is attributed.
 pub const BEFORE_ATTRIBUTED: &str = "mesh_media_before_attributed";
@@ -104,7 +104,10 @@ pub const BASE_PLAINTEXT: usize = 401;
 /// Every call is synchronous and short; the guard is never held across an
 /// await.
 #[derive(Clone)]
-pub struct SharedSeal(Arc<Mutex<LinkSeal>>);
+pub struct SharedSeal {
+    seal: Arc<Mutex<LinkSeal>>,
+    phase: Arc<watch::Sender<u8>>,
+}
 
 impl std::fmt::Debug for SharedSeal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -116,12 +119,26 @@ impl SharedSeal {
     /// Share a seal.
     #[must_use]
     pub fn new(seal: LinkSeal) -> Self {
-        Self(Arc::new(Mutex::new(seal)))
+        let (phase, _) = watch::channel(seal.phase());
+        Self {
+            seal: Arc::new(Mutex::new(seal)),
+            phase: Arc::new(phase),
+        }
     }
 
-    /// Run `f` with the seal locked. Do not await inside `f`.
+    /// Run `f` with the seal locked. Do not await inside `f`. A change of
+    /// key phase made inside `f` is announced to [`Self::phase_watch`].
     pub fn with<R>(&self, f: impl FnOnce(&mut LinkSeal) -> R) -> R {
-        f(&mut self.guard())
+        let mut guard = self.guard();
+        let out = f(&mut guard);
+        let phase = guard.phase();
+        drop(guard);
+        self.phase.send_if_modified(|p| {
+            let changed = *p != phase;
+            *p = phase;
+            changed
+        });
+        out
     }
 
     /// Install the keys of a promotion as phase 1 (see
@@ -130,11 +147,24 @@ impl SharedSeal {
     /// # Errors
     /// As [`LinkSeal::rekey`].
     pub fn rekey(&self, new_keys: &SessionKeys, phase: u8) -> Result<(), SealError> {
-        self.guard().rekey(new_keys, phase)
+        self.with(|s| s.rekey(new_keys, phase))
+    }
+
+    /// The per-hop media keys of the link now (see [`LinkSeal::hop_keys`]).
+    #[must_use]
+    pub fn hop_keys(&self) -> HopKeys {
+        self.guard().hop_keys()
+    }
+
+    /// The key phase, as it changes. A call re-reads [`Self::hop_keys`] when
+    /// this fires.
+    #[must_use]
+    pub fn phase_watch(&self) -> watch::Receiver<u8> {
+        self.phase.subscribe()
     }
 
     fn guard(&self) -> MutexGuard<'_, LinkSeal> {
-        self.0
+        self.seal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }

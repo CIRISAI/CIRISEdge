@@ -371,6 +371,61 @@ fn seal_with_consumes_the_counter_only_when_the_send_succeeds() {
     assert_eq!(counter(&ch), 0);
 }
 
+fn counting(start: u8) -> [u8; 32] {
+    std::array::from_fn(|i| start.wrapping_add(u8::try_from(i).unwrap()))
+}
+
+/// The ruled known answer of the per-hop media key: for a direction key of
+/// bytes 0x00..0x1f and a link id of bytes 0xa0..0xaf, HKDF-SHA256 with the
+/// link id as salt and `CIRIS-E1-HOP-SEAL-V1` as info gives the pinned bytes.
+/// Catches a wrong salt, info, or length, or the wrong direction's key.
+#[test]
+fn the_hop_key_matches_the_ruled_known_answer() {
+    let link = LinkId(std::array::from_fn(|i| 0xa0 + u8::try_from(i).unwrap()));
+    let s = LinkSeal::from_direction_keys_for_test(counting(0), counting(0x80), link);
+    let hk = s.hop_keys();
+    assert_eq!(
+        hex::encode(hk.seal.as_bytes()),
+        "eaa390793574ae9352a4c4df85c50bccea8e3e70a2987ff5f4cb42e916e0f473"
+    );
+    assert_ne!(hk.seal, hk.open, "the two directions differ");
+    assert_eq!((hk.phase, hk.open_previous), (0, None));
+    assert_eq!(format!("{:?}", hk.seal), "HopKey(..)");
+}
+
+/// The hop key is not the link seal key, and the two ends agree: A's seal key
+/// is B's open key and the reverse, in both phases; a re-key moves the seal
+/// direction on and keeps the old open key as `open_previous` until retired.
+#[test]
+fn hop_keys_differ_from_the_link_key_match_across_the_link_and_follow_a_rekey() {
+    let mut w = world();
+    let (hi, hr) = (w.i.hop_keys(), w.r.hop_keys());
+    assert_eq!(hi.seal, hr.open);
+    assert_eq!(hi.open, hr.seal);
+    assert_ne!(hi.seal, hi.open);
+    assert_eq!(hi.phase, 0);
+    let link_key = ciris_crypto::transit::link_seal_key(&w.i.send0, &w.i.link_id);
+    assert_ne!(hi.seal.as_bytes(), &*link_key, "not the link seal key");
+    // Re-key both ends.
+    w.i.rekey(&w.ik1.clone(), 1).unwrap();
+    w.r.rekey(&w.rk1.clone(), 1).unwrap();
+    let (ni, nr) = (w.i.hop_keys(), w.r.hop_keys());
+    assert_eq!(ni.phase, 1);
+    assert_ne!(ni.seal, hi.seal, "the seal direction changed");
+    assert_ne!(ni.open, hi.open);
+    assert_eq!(ni.seal, nr.open);
+    assert_eq!(ni.open, nr.seal);
+    assert_eq!(ni.open_previous, Some(hi.open.clone()), "the old open key");
+    assert_eq!(nr.open_previous, Some(hr.open.clone()));
+    w.i.retire_previous();
+    assert_eq!(w.i.hop_keys().open_previous, None, "retired");
+    assert_eq!(
+        w.i.hop_keys().seal,
+        ni.seal,
+        "retiring changes no current key"
+    );
+}
+
 // ---- known answers --------------------------------------------------------
 
 const SEAL_KAT: &str = include_str!("transit_seal_frame_v2_v1.json");
