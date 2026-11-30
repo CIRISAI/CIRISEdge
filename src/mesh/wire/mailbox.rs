@@ -97,6 +97,7 @@
 //!   a minute from this node over one link; the rest are refused `Refused`;
 //! - a `RoomBody` goes to up to 4 carrier links per recipient
 //!   (`max_carriers`), so N recipients make up to 4N frames.
+//!
 //! Room chat bodies are rows that replicate, not envelopes. What rides the
 //! mailbox to a whole room (invitations, binding flows) is rare, one envelope
 //! per recipient room key.

@@ -1553,10 +1553,13 @@ mod wire_witness_call;
 #[path = "wire_witness_pacer_pairing.rs"]
 mod wire_witness_pacer_pairing;
 
+/// One envelope handed to the host: its id, its recipient and its bytes.
+type Delivered = ([u8; 16], [u8; RECIPIENT_LEN], Vec<u8>);
+
 /// A mailbox host that remembers what it was given.
 #[derive(Default)]
 struct MailLog {
-    delivered: StdMutex<Vec<([u8; 16], [u8; RECIPIENT_LEN], Vec<u8>)>>,
+    delivered: StdMutex<Vec<Delivered>>,
     outcomes: StdMutex<Vec<([u8; 16], SendOutcome)>>,
 }
 

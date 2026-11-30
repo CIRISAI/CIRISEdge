@@ -475,18 +475,16 @@ impl ShapeWire {
                 self.enqueue(link, &frame, row, now_ms, &mut out);
             }
             ShapeInput::Cell { link, plaintext } => {
-                let actions = match self.shapers.get_mut(&link) {
-                    Some(s) => s.on(ShaperEvent::Cell {
-                        plaintext: &plaintext,
-                        now_ms,
-                    }),
-                    None => {
-                        out.push(ShapeOut::Count {
-                            token: TOKEN_CELL_UNSHAPED,
-                        });
-                        return out;
-                    }
+                let Some(s) = self.shapers.get_mut(&link) else {
+                    out.push(ShapeOut::Count {
+                        token: TOKEN_CELL_UNSHAPED,
+                    });
+                    return out;
                 };
+                let actions = s.on(ShaperEvent::Cell {
+                    plaintext: &plaintext,
+                    now_ms,
+                });
                 self.shaper_actions(link, actions, now_ms, &mut out);
             }
             ShapeInput::Tick => self.tick(now_ms, &mut out),
@@ -634,17 +632,15 @@ impl ShapeWire {
         now_ms: u64,
         out: &mut Vec<ShapeOut>,
     ) {
-        let actions = match self.shapers.get_mut(&link) {
-            Some(s) => s.on(ShaperEvent::Enqueue { lane, message }),
-            None => {
-                out.push(ShapeOut::Refused {
-                    link,
-                    token: TOKEN_ENQUEUE_UNSHAPED,
-                    retry: false,
-                });
-                return;
-            }
+        let Some(s) = self.shapers.get_mut(&link) else {
+            out.push(ShapeOut::Refused {
+                link,
+                token: TOKEN_ENQUEUE_UNSHAPED,
+                retry: false,
+            });
+            return;
         };
+        let actions = s.on(ShaperEvent::Enqueue { lane, message });
         self.shaper_actions(link, actions, now_ms, out);
     }
 
@@ -815,7 +811,7 @@ mod tests {
         assert_eq!(lane_of(&row, None), Some(CellLane::Contact));
         assert_eq!(lane_of(&Frame::Call { bytes: vec![1] }, None), None);
         assert_eq!(lane_of(&Frame::Hello { statements: vec![] }, None), None);
-        assert!(MAX_SEALED_LEN > 0);
+        const { assert!(MAX_SEALED_LEN > 0) };
     }
 
     /// Catches a negotiation that does not release both ends shaped, a cell
