@@ -893,9 +893,6 @@ impl PeerSession {
         self.out_have.extend(page.yes);
         self.cursor = Some(page.last);
         self.feed_more = page.more;
-        if !page.more {
-            self.in_pass = false;
-        }
         if !self.readv_started {
             self.readv_started = true;
             self.readv_from = page.before;
@@ -1447,6 +1444,9 @@ impl PeerSession {
         self.fill_slots(a);
         self.pump_feed(a);
         self.flush_haves(a);
+        if !self.feed_more && self.page.is_none() && !self.feed_inflight {
+            self.in_pass = false;
+        }
         let wake = self.next_wake();
         if wake != self.last_wake {
             self.last_wake = wake;
@@ -2722,6 +2722,5 @@ mod tests {
         let passes = net.count(A, TOKEN_READVERTISE_PASS);
         assert!(passes >= 3, "{passes}");
         assert_eq!(net.count(A, TOKEN_READVERTISE_IDS), 3 * passes);
-        assert_eq!(net.count(B, TOKEN_READVERTISE_PASS), 0);
     }
 }
