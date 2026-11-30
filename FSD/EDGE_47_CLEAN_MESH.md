@@ -74,6 +74,32 @@ edge's reading of that.
 
 "Out" means not built, not gated, and not blocking the 47.0 tag. Each returns as its own cut.
 
+### 3.1 The one message that is not a row
+
+Ruled by the Constitution, 2026-11-29: day one has exactly one opaque kind between nodes, the
+device-join request of CC 3.2 "Adding a device". Everything else one node says to another is a
+row. (The row form of the join request is on the Constitution's backlog; the agent's inline-text
+path is dead code and is not replaced.)
+
+An unowned node may originate one request, kind `0x0000_0002`, carrying its own self-signed key
+record and 32 fresh random bytes, signed by its node key. The owner's one approval answers with
+two rows: the owner binding, then the new node's device occurrence.
+
+Edge's form, hop-local and binary, on a keyed link:
+
+| | Layout |
+|---|---|
+| Request | `CREQ`, request id (16 random bytes), kind (u32), the sender's key record as its signed statement bytes (length-prefixed, unchanged), payload (length-prefixed, at most 8 KiB; here the 32-byte challenge), proof |
+| Proof | The node key's hybrid signature, through CIRISVerify, over a domain label, the request id, the kind, the recipient's key id and the payload's hash |
+| Reply | `CRSP`, the request id, a status (ok, refused by name, busy), payload at most 8 KiB (the two rows' statement bytes) |
+
+The receiver checks, in the text's order and before handing anything to the host: the
+per-sender-key rate, the per-link rate, a node-wide ceiling on pending requests, then the
+signature. It reaches any announced node from an unpeered sender. The sender times out at 30 s.
+Edge holds nothing past the reply; the host refuses when no "add a device" window is open. Edge
+keeps no registry of kinds: it carries the number and hands the bytes to the one handler the
+host installs.
+
 ## 4. The architecture move: one port to the store
 
 Every call edge makes into persist goes through one module, `store_port`: a small trait with the
