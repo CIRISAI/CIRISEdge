@@ -845,6 +845,11 @@ async fn store_port_live_a_bound_under_the_bundle_returns_no_partial_bundle() {
 /// A store on an engine that imports NO genesis at open, so what it holds it
 /// was handed.
 async fn open_pre_genesis(seed_byte: u8) -> Live {
+    open_pre_genesis_with_signer(seed_byte).await.0
+}
+
+/// [`open_pre_genesis`], and the composite signer the engine opened with.
+async fn open_pre_genesis_with_signer(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let seed = dir.path().join("seed.bin");
     let pqc = dir.path().join("pqc.bin");
@@ -860,13 +865,16 @@ async fn open_pre_genesis(seed_byte: u8) -> Live {
         .expect("signer"),
     );
     let dsn = format!("sqlite:///{}", dir.path().join("store.db").display());
-    let engine = Engine::with_signer_pre_genesis(signer, &dsn)
+    let engine = Engine::with_signer_pre_genesis(signer.clone(), &dsn)
         .await
         .expect("pre-genesis engine opens");
-    Live {
-        store: PersistStore::new(Arc::new(engine)),
-        dir,
-    }
+    (
+        Live {
+            store: PersistStore::new(Arc::new(engine)),
+            dir,
+        },
+        signer,
+    )
 }
 
 /// Engine A's accord set is applied, item by item in order, to an engine B
@@ -1038,6 +1046,12 @@ struct RealNode {
 /// and a destination derived from its transport keys.
 async fn real_node(seed_byte: u8) -> RealNode {
     let (live, signer) = open_composite(seed_byte).await;
+    real_node_on(live, signer, seed_byte).await
+}
+
+/// [`real_node`] on an engine already opened (the key record and the route row
+/// are made by the engine's own producers).
+async fn real_node_on(live: Live, signer: Arc<LocalSigner>, seed_byte: u8) -> RealNode {
     let key = live
         .store
         .engine
@@ -1331,6 +1345,120 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
 #[ignore = "runtime: with crossing dials the accord set goes out on the link the duplicate policy closes (s47-node)"]
 async fn node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set() {
     two_nodes_exchange((0xc3, 0xc4), 3, true, true).await;
+}
+
+/// The object id of the genesis bundle a store serves in its accord set, from
+/// its own accord item (no literal).
+async fn bundle_object_id(store: &PersistStore) -> [u8; 32] {
+    let dir = store.engine.federation_directory();
+    ciris_persist::ask::accord::accord_set(dir.as_ref(), 64, 262_144)
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .find_map(|i| i.object_id)
+        .expect("the served set carries a bundle statement")
+        .0
+}
+
+/// THE STRANGER'S SET REACHES A STRANGER, end to end on real stores. A holds
+/// the baked genesis. B's engine opens PRE-GENESIS (it holds nothing; its
+/// own route reads in force without a bundle held, because with none valid
+/// there is no pinned binding), with the host anchor set to the genesis
+/// object id read off A's own accord item. B dials A. After the link keys:
+/// B's store holds every statement of A's accord set, byte for byte; B's
+/// `genesis_in_force` reports the bundle (B was rooted by A over the mesh,
+/// under its own anchor); and the counters show the rows and the object were
+/// received and applied.
+#[tokio::test]
+async fn node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh() {
+    use ciris_persist::federation::edition2::genesis::Anchor;
+    let net = MemNet::new(5);
+    let a = real_node(0xc5).await;
+    let oid = bundle_object_id(&a.store).await;
+    let (b_live, b_signer) = open_pre_genesis_with_signer(0xc6).await;
+    let Live { store, dir } = b_live;
+    let b_live = Live {
+        store: store.with_anchor(Anchor::ObjectId(oid)),
+        dir,
+    };
+    assert!(
+        in_force(&b_live.store).await.is_empty(),
+        "B holds no genesis at open"
+    );
+    let b = real_node_on(b_live, b_signer, 0xc6).await;
+    let ma = Mesh::start(mesh_config(&a, net.node(a.dest), vec![]))
+        .await
+        .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
+    let mb = Mesh::start(mesh_config(&b, net.node(b.dest), vec![a.dest]))
+        .await
+        .unwrap_or_else(|e| panic!("b (no genesis) start refused: {}", e.token()));
+    let mut keyed = false;
+    for _ in 0..100 {
+        if ma.knows_peer(&PeerRef::new(&b.key)) && mb.knows_peer(&PeerRef::new(&a.key)) {
+            keyed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Wait for the stranger to be rooted (bounded), then read the end state.
+    let mut rooted = false;
+    for _ in 0..100 {
+        if in_force(&b.store).await.contains(&oid) {
+            rooted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (ta, tb) = (ma.metrics_totals(), mb.metrics_totals());
+    println!("store_port_live STRANGER keyed={keyed} rooted={rooted}");
+    println!("store_port_live STRANGER a metrics {ta:?}");
+    println!("store_port_live STRANGER b metrics {tb:?}");
+    assert!(keyed, "the link keys at both ends");
+    // THE END STATE, first.
+    let served = a.store.accord_set(64, 262_144).await.unwrap();
+    assert!(
+        served.items.iter().any(|i| i.object_id.is_some()),
+        "A serves the bundle"
+    );
+    for item in &served.items {
+        let got = b
+            .store
+            .get(&item.statement_id)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("B holds every statement A serves ({})", item.kind));
+        assert_eq!(&*got.bytes, &*item.bytes, "byte for byte ({})", item.kind);
+    }
+    assert!(
+        in_force(&b.store).await.contains(&oid),
+        "genesis_in_force on B reports the bundle: rooted by A over the mesh"
+    );
+    // Then the counters.
+    for token in ["mesh_accord_row_sent", "mesh_accord_object_sent"] {
+        assert!(
+            ta.get(token).copied().unwrap_or(0) >= 1,
+            "a {token}: {ta:?}"
+        );
+    }
+    for token in [
+        "mesh_accord_row_received",
+        "mesh_accord_object_received",
+        "mesh_accord_object_applied",
+    ] {
+        assert!(
+            tb.get(token).copied().unwrap_or(0) >= 1,
+            "b {token}: {tb:?}"
+        );
+    }
+    for t in [&ta, &tb] {
+        assert!(
+            t.keys().all(|k| !k.contains("refus")),
+            "no refusal of any kind: {t:?}"
+        );
+    }
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
 }
 
 // ---- feed classes from real rows: a founded room and a chat row -----------
