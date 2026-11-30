@@ -7,5 +7,6 @@
 pub mod frame;
 pub mod handshake;
 pub mod keys;
+pub mod replicate;
 pub mod request;
 pub mod seal;
