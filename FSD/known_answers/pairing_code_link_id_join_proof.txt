@@ -1,0 +1,15 @@
+PAIRING CODE  (A = 0x00..0x1f, B = 0x20..0x3f)
+preimage (cde): 83724345472d70616972696e672d636f64652f315820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f5820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+digest: bd7ffc7c9ad7844b4a1c62f7516ca6f2bdc8d25c0200031f6ba6c330dece8796
+digits(6): 592843
+words(5): runway zoo busy cup joke
+
+LINK ID  (proposed: first 16 bytes of SHA-256(cde["CEG-link-id/1", nonce, dialler, dialled]), each bstr 16)
+nonce 0x00..0x0f, dialler 0x10..0x1f, dialled 0x20..0x2f
+preimage (cde): 846d4345472d6c696e6b2d69642f3150000102030405060708090a0b0c0d0e0f50101112131415161718191a1b1c1d1e1f50202122232425262728292a2b2c2d2e2f
+id: d0032d64aff484a46b44c5a223fd2b96
+AS CODED today (peer.rs link_id): SHA-256("ciris-edge/mesh-link/v1" || dialler(16) || dialled(16) || nonce(16))[..16] = f3936268b6a0a4b5d539ba34e12e5a02 for the same inputs (note: order dialler, dialled, nonce; raw concatenation, no encoding)
+
+JOIN PROOF  (label CEG-join-proof/1; request_id 0x00..0x0f, kind 2, recipient 0x10..0x2f, payload = 32 bytes 0x30..0x4f, transcript 0x50..0x6f)
+SHA-256(payload): d9c2e699586b948f4022c7994ffe14c63a4e8e312ee2aee1ebe51bed85705cfd
+preimage (cde): 86704345472d6a6f696e2d70726f6f662f3150000102030405060708090a0b0c0d0e0f025820101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f5820d9c2e699586b948f4022c7994ffe14c63a4e8e312ee2aee1ebe51bed85705cfd5820505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f

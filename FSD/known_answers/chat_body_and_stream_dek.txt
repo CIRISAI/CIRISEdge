@@ -1,0 +1,27 @@
+CHAT BODY KAT (final arrays)
+epoch key = 00..1f
+room group id = "room-group-id-1"
+author = "alice@example"
+kid = 40..5f
+nonce = a0a1a2a3a4a5a6a7a8a9aaab
+plaintext = "hello"
+minter = "bob@example"
+epoch = 7
+family id = "chat-message"
+HKDF salt = empty
+key info fn = rooms::keys::chat_key_info = cde::encode(["CEG-chat-key/1", room, author, kid])
+key info = 846e4345472d636861742d6b65792f316f726f6f6d2d67726f75702d69642d316d616c696365406578616d706c655820404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
+content key = dd36cded45e4b374048de7157321cf8a844e0e9fb697e4225dd6c735ee76173a
+AD fn = cde::encode(["CEG-chat-body/1", room, author, minter, epoch, family])
+AD = 866f4345472d636861742d626f64792f316f726f6f6d2d67726f75702d69642d316d616c696365406578616d706c656b626f62406578616d706c65076c636861742d6d657373616765
+sealed = a0a1a2a3a4a5a6a7a8a9aaabfc7c7304890c799dc7add76196d467bdcedf10c8f2
+
+STREAM DEK
+seed = 00..1f
+room = "room-group-id-1"
+minter = "bob@example"
+epoch = 7
+stream id = 80..9f
+info fn = rooms::keys::stream_dek_info = cde::encode(["CEG-stream-dek/1", room, minter, epoch, stream_id])
+info = 85704345472d73747265616d2d64656b2f316f726f6f6d2d67726f75702d69642d316b626f62406578616d706c65075820808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f
+dek = c7d62b54ba07d5d065dc2bf81e07de679bd3edc64f1edc278801475765b66c6d

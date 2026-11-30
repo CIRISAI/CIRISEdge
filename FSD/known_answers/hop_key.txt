@@ -1,0 +1,7 @@
+hop key known answer (independent Python HKDF-SHA256, RFC 5869)
+k_dir   = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+link_id = a0a1a2a3a4a5a6a7a8a9aaabacadaeaf
+info    = "CIRIS-E1-HOP-SEAL-V1" (ASCII)
+k_hop   = eaa390793574ae9352a4c4df85c50bccea8e3e70a2987ff5f4cb42e916e0f473
+(link seal key, info "CIRIS-E1-LINK-SEAL-V2", same inputs) = b1d82000d3decb0b4e66e8b3dbf9f01fb1725166198e135fa127c87222bf7631
+outer nonce, link_seq = 1: SHA-256("CIRIS-AV-OUTER-V1" || link_id || 0000000000000001)[0..12] = 01052bcd9d79716573f17a09
