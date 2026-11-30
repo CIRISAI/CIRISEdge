@@ -1636,13 +1636,45 @@ impl Bindings {
         self.bound_view(stream, epoch)
     }
 
-    /// Every held binding encoding whose publisher is not `except`, to send to a
-    /// new subscriber or a new leg.
+    /// The newest held binding of each stream whose publisher is not `except`,
+    /// to send to a new subscriber or a new leg. Only the newest epoch goes: a
+    /// newcomer is granted the current key, and an older binding could not be
+    /// used.
     pub fn bindings_except(&self, except: MemberIx) -> Vec<Arc<[u8]>> {
+        let mut newest: HashMap<StreamId, (u64, Arc<[u8]>)> = HashMap::new();
+        for ((stream, epoch), b) in &self.bound {
+            if b.publisher == except {
+                continue;
+            }
+            match newest.get(stream) {
+                Some((e, _)) if *e >= *epoch => {}
+                _ => {
+                    newest.insert(*stream, (*epoch, Arc::clone(&b.wire)));
+                }
+            }
+        }
+        newest.into_values().map(|(_, w)| w).collect()
+    }
+
+    /// The encoding of the binding held for `(stream, epoch)`.
+    pub fn wire_of(&self, stream: StreamId, epoch: u64) -> Option<Arc<[u8]>> {
         self.bound
-            .values()
-            .filter(|b| b.publisher != except)
+            .get(&(stream, epoch))
             .map(|b| Arc::clone(&b.wire))
+    }
+
+    /// Every held binding's encoding.
+    pub fn all_wires(&self) -> Vec<Arc<[u8]>> {
+        self.bound.values().map(|b| Arc::clone(&b.wire)).collect()
+    }
+
+    /// Every bound stream with its publisher.
+    pub fn stream_publishers(&self) -> Vec<(StreamId, MemberIx)> {
+        let mut seen = HashSet::new();
+        self.bound
+            .iter()
+            .filter(|((s, _), _)| seen.insert(*s))
+            .map(|((s, _), b)| (*s, b.publisher))
             .collect()
     }
 

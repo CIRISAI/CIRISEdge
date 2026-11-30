@@ -338,6 +338,33 @@ pub enum RecvOut {
     },
     /// A frame for the host.
     Deliver(ReceivedFrame),
+    /// A chunk whose trailer verified, handed to the caller that decides where
+    /// it goes on (the relay tree). Emitted only when
+    /// [`ReceiveStage::set_emit_verified`] is on, before the age check.
+    Verified {
+        /// The link's attributed member that carried it.
+        from: MemberIx,
+        /// The stream.
+        stream: StreamId,
+        /// Its epoch.
+        epoch: u64,
+        /// Its number.
+        seq: u64,
+        /// Its layer class.
+        codec: CodecClass,
+        /// Its layer.
+        layer: super::types::Layer,
+        /// The publisher's signed source time.
+        source_ms: u64,
+        /// `header || inner || trailer`, shared.
+        bytes: Arc<[u8]>,
+        /// Its pacing class.
+        class: Class,
+        /// Past this, on the source clock, it is never sent.
+        deadline_ms: u64,
+        /// Datagrams the link lost just before it.
+        hop_lost: u64,
+    },
 }
 
 /// One link this call receives on.
@@ -389,9 +416,9 @@ pub struct Child {
 /// What this node does with one stream.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Route {
-    /// The parent this node subscribed to, if any: the one peer other than the
-    /// publisher that may send the stream's chunks.
-    pub parent: Option<MemberIx>,
+    /// The parents this node subscribed to (the primary and the warm standby):
+    /// the peers other than the publisher that may send the stream's chunks.
+    pub parents: Vec<MemberIx>,
     /// Open the chunks and hand them to the host.
     pub deliver: bool,
     /// Children to forward to.
@@ -409,6 +436,7 @@ pub struct ReceiveStage {
     reorder: ReorderWindow,
     reassemblers: Reassemblers,
     counts: BTreeMap<&'static str, u64>,
+    emit_verified: bool,
 }
 
 /// Everything a datagram needs that the stage does not own.
@@ -432,6 +460,36 @@ impl ReceiveStage {
             reorder: ReorderWindow::new(),
             reassemblers: Reassemblers::new(),
             counts: BTreeMap::new(),
+            emit_verified: false,
+        }
+    }
+
+    /// Hand every verified chunk to the caller as [`RecvOut::Verified`].
+    pub fn set_emit_verified(&mut self, on: bool) {
+        self.emit_verified = on;
+    }
+
+    /// Forget everything about member `ix`: its name and its place in routes.
+    pub fn forget_member(&mut self, ix: MemberIx) {
+        self.peers.remove(&ix);
+        for r in self.routes.values_mut() {
+            r.parents.retain(|p| *p != ix);
+        }
+    }
+
+    /// Member indexes moved: links follow their member, a link whose member is
+    /// gone is dropped, and the names and parents are forgotten to be set again.
+    pub fn remap_members(&mut self, map: &HashMap<MemberIx, MemberIx>) {
+        self.links.retain(|_, rx| match map.get(&rx.peer) {
+            Some(n) => {
+                rx.peer = *n;
+                true
+            }
+            None => false,
+        });
+        self.peers.clear();
+        for r in self.routes.values_mut() {
+            r.parents.clear();
         }
     }
 
@@ -601,7 +659,7 @@ impl ReceiveStage {
             return;
         };
         let route = self.routes.get(&h.stream);
-        let from_parent = route.is_some_and(|r| r.parent == Some(peer));
+        let from_parent = route.is_some_and(|r| r.parents.contains(&peer));
         if peer != bound.publisher && !from_parent {
             self.bump("call_chunk_unsolicited");
             return;
@@ -616,6 +674,24 @@ impl ReceiveStage {
         };
         let class = class_of(h.codec);
         let budget = deadline_after(class);
+        if self.emit_verified {
+            let mut unit = Vec::with_capacity(HEADER_LEN + opened.len());
+            unit.extend_from_slice(chunk.header_bytes);
+            unit.extend_from_slice(&opened);
+            out.push(RecvOut::Verified {
+                from: peer,
+                stream: h.stream,
+                epoch: h.epoch,
+                seq: h.seq,
+                codec: h.codec,
+                layer: h.layer,
+                source_ms: verdict.source_ms,
+                bytes: Arc::from(unit),
+                class,
+                deadline_ms: verdict.source_ms.saturating_add(budget),
+                hop_lost: lost,
+            });
+        }
         // Age: the least delay seen for this stream and epoch is the floor, so a
         // clock offset between hosts is in the floor and not in the delay.
         let raw = i64::try_from(now_ms)

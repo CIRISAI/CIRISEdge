@@ -60,7 +60,7 @@ impl Node {
             .iter()
             .filter_map(|o| match o {
                 RecvOut::Deliver(f) => Some(f),
-                RecvOut::Forward { .. } => None,
+                RecvOut::Forward { .. } | RecvOut::Verified { .. } => None,
             })
             .collect()
     }
@@ -104,7 +104,7 @@ fn call(framing: Framing) -> (Sender, Publisher, Node, Path) {
     assert!(node.stage.set_route(
         p.stream,
         Route {
-            parent: None,
+            parents: vec![],
             deliver: true,
             children: vec![],
         }
@@ -158,7 +158,7 @@ fn a_chunk_from_a_peer_that_is_neither_publisher_nor_chosen_parent_is_dropped_by
     n.stage.set_route(
         p.stream,
         Route {
-            parent: Some(5),
+            parents: vec![5],
             deliver: true,
             children: vec![],
         },
@@ -241,7 +241,7 @@ fn a_duplicate_from_the_standby_parent_is_delivered_once() {
     n.stage.set_route(
         p.stream,
         Route {
-            parent: Some(RELAY),
+            parents: vec![RELAY],
             deliver: true,
             children: vec![],
         },
@@ -271,7 +271,7 @@ fn stale_media_is_dropped_by_age_and_the_stream_recovers() {
     n.stage.set_route(
         p.stream,
         Route {
-            parent: None,
+            parents: vec![],
             deliver: true,
             children: vec![Child {
                 link: LinkId(9),
@@ -315,7 +315,7 @@ fn a_host_that_reads_nothing_never_stalls_the_call_or_its_relaying() {
     n.stage.set_route(
         p.stream,
         Route {
-            parent: None,
+            parents: vec![],
             deliver: true,
             children: vec![Child {
                 link: LinkId(9),
@@ -362,7 +362,7 @@ fn a_relay_with_no_stream_key_forwards_chunks_a_subscriber_then_opens() {
     relay.stage.set_route(
         p.stream,
         Route {
-            parent: None,
+            parents: vec![],
             deliver: false,
             children: vec![Child {
                 link: LinkId(7),
@@ -377,7 +377,7 @@ fn a_relay_with_no_stream_key_forwards_chunks_a_subscriber_then_opens() {
     leaf.stage.set_route(
         p.stream,
         Route {
-            parent: Some(RELAY),
+            parents: vec![RELAY],
             deliver: true,
             children: vec![],
         },
@@ -468,7 +468,7 @@ fn a_member_cannot_forge_another_members_stream_through_a_relay() {
     relay.stage.set_route(
         p.stream,
         Route {
-            parent: None,
+            parents: vec![],
             deliver: false,
             children: vec![Child {
                 link: LinkId(7),
@@ -554,7 +554,7 @@ fn a_chunk_before_its_binding_is_counted_unbound_and_never_waits() {
     n.stage.set_route(
         p.stream,
         Route {
-            parent: None,
+            parents: vec![],
             deliver: true,
             children: vec![],
         },
@@ -786,7 +786,7 @@ fn a_relay_forwards_by_each_childs_layer_cap_and_never_back_the_way_it_came() {
     relay.stage.set_route(
         p.stream,
         Route {
-            parent: None,
+            parents: vec![],
             deliver: false,
             children: vec![
                 Child {
@@ -833,7 +833,7 @@ fn a_relay_forwards_by_each_childs_layer_cap_and_never_back_the_way_it_came() {
         .iter()
         .filter_map(|o| match o {
             RecvOut::Forward { to, .. } => Some(to.clone()),
-            RecvOut::Deliver(_) => None,
+            RecvOut::Deliver(_) | RecvOut::Verified { .. } => None,
         })
         .collect();
     assert_eq!(tos, vec![vec![LinkId(7), LinkId(8)], vec![LinkId(7)]]);
