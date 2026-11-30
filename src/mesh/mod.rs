@@ -5,3 +5,4 @@
 //! opaque bytes; nothing in this module looks inside one.
 
 pub mod frame;
+pub mod request;
