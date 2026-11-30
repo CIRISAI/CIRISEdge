@@ -59,7 +59,10 @@
 //!
 //! ```ignore
 //! pub async fn dial_contact_code(&self, code: &ContactCode) -> Result<LinkHandle, DialError>
-//!   // = self.anchors.dial_contact_code(&*layer, &*store, code, now_ms).await
+//!   // = self.anchors.dial_contact_code(&*layer, &*store, code, now_ms, clock.wall_ms()).await
+//!   // (`at_ms` is the mesh `Clock`'s wall instant, taken by the caller; a route read
+//!   // never turns into a refusal: NoRoute/Unusable/Waiting wait as `mesh_code_dial_waiting_route`,
+//!   // Contested waits as `mesh_code_dial_route_contested`.)
 //!   //   .map(|d| d.link)
 //! pub fn code_dial_notices(&self) -> Vec<CodeDialNotice>   // = anchors.take_notices()
 //! ```
@@ -113,7 +116,9 @@ use crate::mesh::anchor::{
     run_query, Anchor, AnchorAction, DialAnchor, Event, QueryAnswer, STORE_CORRUPT,
 };
 use crate::mesh::link::{Destination, LinkError, LinkHandle, LinkLayer, PeerKeys};
-use crate::store_port::{ContactCode, ContactKind, DialHint, PeerRef, PortError, RowId, StorePort};
+use crate::store_port::{
+    ContactCode, ContactKind, DialHint, PeerRef, PortError, RouteAnswer, RowId, StorePort,
+};
 
 /// Dials of this kind kept at once, closed ones included.
 pub const DEFAULT_MAX_DIALS: usize = 64;
@@ -130,8 +135,12 @@ pub const MAX_NOTICES: usize = 256;
 
 /// The dial waits: the store cannot give the code's dial hints yet.
 pub const WAIT_HINTS: &str = "mesh_code_dial_waiting_hints";
-/// The dial waits: the code carries no keys and the node's route is not held.
+/// The dial waits: the code carries no keys and the node's route is not held,
+/// is not dialable, or the store cannot say yet.
 pub const WAIT_ROUTE: &str = "mesh_code_dial_waiting_route";
+/// The dial waits: several bindings contest the node's route and none was
+/// chosen. Counted apart from [`WAIT_ROUTE`]; never a refusal.
+pub const WAIT_ROUTE_CONTESTED: &str = "mesh_code_dial_route_contested";
 /// A dial holds: the store waits on rows.
 pub const WAIT_ROWS: &str = "mesh_anchor_waiting_rows";
 /// A dial holds: the store cannot answer now.
@@ -417,12 +426,16 @@ impl CodeAnchors {
     /// corrupt; [`DialError::Link`] when the layer refuses the dial (a key that
     /// does not make the destination is `link_identity_mismatch`, before
     /// anything is sent).
+    ///
+    /// `at_ms` is the wall instant a route read decides at, from the host's
+    /// `Clock::wall_ms()`; nothing here reads a system clock.
     pub async fn dial_contact_code(
         &self,
         layer: &dyn LinkLayer,
         store: &dyn StorePort,
         code: &ContactCode,
         now_ms: u64,
+        at_ms: i64,
     ) -> Result<Dialled, DialError> {
         if lock(&self.state).dials.len() >= self.cfg.max_dials {
             return Err(DialError::Refused(TOO_MANY));
@@ -440,14 +453,16 @@ impl CodeAnchors {
                 };
                 (dest, Some(k))
             }
-            None => match store.node_route(&hints.node).await {
-                Ok(Some(r)) => (
+            None => match store.node_route(&hints.node, at_ms).await {
+                Ok(RouteAnswer::Usable { route, .. }) => (
                     Destination {
-                        hash: r.destination_hash,
+                        hash: route.destination_hash,
                     },
                     None,
                 ),
-                Ok(None) | Err(PortError::Unavailable(_)) => return Err(self.wait(WAIT_ROUTE)),
+                Ok(RouteAnswer::NoRoute | RouteAnswer::Unusable(_) | RouteAnswer::Waiting(_))
+                | Err(PortError::Unavailable(_)) => return Err(self.wait(WAIT_ROUTE)),
+                Ok(RouteAnswer::Contested(_)) => return Err(self.wait(WAIT_ROUTE_CONTESTED)),
                 Err(PortError::Corrupt(_)) => return Err(DialError::Refused(STORE_CORRUPT)),
             },
         };
@@ -708,6 +723,7 @@ mod tests {
     use crate::store_port::{AnchorOutcome, DialHints, NodeRoute, OwnerOutcome, WaitKind};
 
     const T0: u64 = 1_000;
+    const AT_MS: i64 = 1_000_000;
     const HS: u64 = 10_000;
 
     fn code() -> ContactCode {
@@ -804,7 +820,7 @@ mod tests {
         );
         let d = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, AT_MS)
             .await
             .expect("dialled");
         d.link
@@ -823,7 +839,7 @@ mod tests {
         );
         let d = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, AT_MS)
             .await
             .unwrap();
         assert!(d.keyed_dial);
@@ -846,7 +862,7 @@ mod tests {
             .program_hints(code(), hints(identity_of(&other), Some(ContactKind::Node)));
         let e = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, AT_MS)
             .await
             .unwrap_err();
         assert_eq!(e, DialError::Refused(NO_DESTINATION));
@@ -865,7 +881,7 @@ mod tests {
         w.store.set_node_route(bob(), route([2; 16]));
         let d = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, AT_MS)
             .await
             .unwrap();
         assert!(!d.keyed_dial);
@@ -880,7 +896,7 @@ mod tests {
         // Nothing programmed: the hints are unavailable.
         let e = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, AT_MS)
             .await
             .unwrap_err();
         assert_eq!(e, DialError::Waiting(WAIT_HINTS));
@@ -890,7 +906,7 @@ mod tests {
             .program_hints(code(), hints(Box::new([0; 64]), None));
         let e = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, AT_MS)
             .await
             .unwrap_err();
         assert_eq!(e, DialError::Waiting(WAIT_ROUTE));
@@ -1070,7 +1086,7 @@ mod tests {
             );
             let link = w
                 .hook
-                .dial_contact_code(&*w.a, &w.store, &code(), T0)
+                .dial_contact_code(&*w.a, &w.store, &code(), T0, AT_MS)
                 .await
                 .unwrap()
                 .link;
@@ -1102,7 +1118,7 @@ mod tests {
         );
         let link = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, AT_MS)
             .await
             .unwrap()
             .link;
@@ -1175,7 +1191,7 @@ mod tests {
         let link = dialled(&mut w).await;
         let e = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, AT_MS)
             .await
             .unwrap_err();
         assert_eq!(e, DialError::Refused(TOO_MANY));
@@ -1183,7 +1199,7 @@ mod tests {
         assert!(w.hook.is_empty());
         assert!(w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, AT_MS)
             .await
             .is_ok());
     }

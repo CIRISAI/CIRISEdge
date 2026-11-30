@@ -1068,6 +1068,20 @@ async fn real_node(seed_byte: u8) -> RealNode {
     }
 }
 
+/// The 32-byte thumbprint inside an identity reference
+/// (`urn:ietf:params:oauth:ckt:sha-256:<base64url>`): how the reference is
+/// formed from a key thumbprint, read back. The tree has no other reader.
+fn thumbprint_of_ref(key: &str) -> [u8; 32] {
+    use base64::Engine as _;
+    let rest = key
+        .strip_prefix("urn:ietf:params:oauth:ckt:sha-256:")
+        .expect("the node key is an identity reference");
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(rest)
+        .expect("the thumbprint is base64url");
+    <[u8; 32]>::try_from(bytes.as_slice()).expect("the thumbprint is 32 bytes")
+}
+
 fn mesh_config(
     n: &RealNode,
     layer: Arc<dyn crate::mesh::link::LinkLayer>,
@@ -1077,6 +1091,7 @@ fn mesh_config(
         store: n.store.clone(),
         layer,
         me: PeerRef::new(&n.key),
+        own_kid: thumbprint_of_ref(&n.key),
         link_keys: NodeLinkKeys {
             transit: StaticKeySource::Seed(Zeroizing::new(n.seed)),
             onion_hop: None,
@@ -1104,6 +1119,7 @@ fn mesh_config(
         },
         session: SessionConfig::default(),
         request_door: RequestDoorConfig::default(),
+        admit: crate::mesh::admit::AdmitConfig::default(),
         signer: Arc::new(NoSigner),
         verifier: Arc::new(NoVerifier),
         own_key_record: Arc::from(&n.record[..]),
