@@ -40,7 +40,7 @@
 //! against the stored route, and takes the Reticulum keys from the route
 //! itself.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -71,12 +71,13 @@ use super::peer::{
     run_links_full, Inbound, LinkMedia, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats,
     RunOptions, SessionConfig,
 };
+use super::peer::{ShapeCmd, ShapeToLink};
 use super::replicate::PeerSession;
 use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
     StartError,
 };
-use super::shape::book::ShapingPolicy;
+use super::shape::book::{PeerFacts, ShapingPolicy};
 use super::wire::accord_budget::AccordBudgetHook;
 use super::wire::anchor::{
     AnchorConfig, CodeAnchors, CodeDialNotice, DialError, Dialled, DEFAULT_MAX_DIALS,
@@ -94,6 +95,7 @@ use super::wire::mailbox::{
 use super::wire::pacer::{LinkPacers, PacerConfig, PacerStats};
 use super::wire::pairing::{PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent};
 use super::wire::rooms::{RoomsOut, RoomsWire, RoomsWireConfig};
+use super::wire::shaper::{SeedFn as ShapeSeedFn, ShapeInput, ShapeOut, ShapeWire};
 use crate::blob::wire::piece_max as blob_piece_max;
 use crate::blob::{LinkFacts, RoomRef};
 use crate::rooms::store::RoomStateStore;
@@ -161,6 +163,8 @@ pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
 /// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
 pub const JOIN_REQUEST_KIND: u32 = 2;
 const MAIL_CMDS: usize = 256;
+const SHAPE_CMDS: usize = 1_024;
+const SHAPE_PENDING_MAX: usize = 1_024;
 const MAIL_LIVE_EVERY: Duration = Duration::from_secs(1);
 const CALL_RETRY: Duration = Duration::from_secs(2);
 /// A dial this recent makes a link to the same destination a possible
@@ -314,8 +318,8 @@ pub struct MeshConfig {
     pub mail_opt_out: bool,
     /// The shaping policy. `None` (the default in 47.0): no shaper is built,
     /// no `CSHO` is sent, every link runs unshaped, and link-open is
-    /// unchanged (no plane byte is needed while off). `Some` is refused at
-    /// start by name until the runtime carries shaped links.
+    /// unchanged (no plane byte is needed while off). `Some` turns shaping on
+    /// for every identity link to a peer that is shaping too.
     pub shaping: Option<ShapingPolicy>,
 }
 
@@ -370,11 +374,6 @@ pub enum MeshError {
     /// The rooms' sealed key state could not be opened.
     #[error("mesh node: room state could not be opened: {0}")]
     RoomsOpen(String),
-    /// The shaper was switched on, and the runtime does not carry shaped
-    /// links in this release. The node does not start on a switch it would
-    /// ignore.
-    #[error("mesh node: the shaper is not wired in this release")]
-    ShaperNotWired,
     /// The layer's idle timeout does not cover replication's longest quiet
     /// interval.
     #[error("mesh node: the layer's idle timeout is shorter than replication's quiet interval")]
@@ -404,7 +403,6 @@ impl MeshError {
             Self::Timeout => "mesh_node_timeout",
             Self::Shutdown => "mesh_node_shutdown",
             Self::RoomsOpen(_) => "mesh_node_rooms_open",
-            Self::ShaperNotWired => "mesh_node_shaper_not_wired",
             Self::ConsumerExists => "mesh_node_consumer_exists",
             Self::IdleTimeoutTooShort => "mesh_node_idle_timeout_too_short",
         }
@@ -549,6 +547,8 @@ struct Shared {
     anchors: Arc<CodeAnchors>,
     hidden: Option<Arc<Hidden>>,
     mail_cmd: mpsc::Sender<MailInput>,
+    shape_tx: Option<mpsc::Sender<ShapeCmd>>,
+    shaped: Mutex<std::collections::HashSet<LinkHandle>>,
     blob: OnceLock<Arc<BlobWire>>,
     blobs: OnceLock<Blobs>,
     call: OnceLock<Arc<CallWire>>,
@@ -672,7 +672,7 @@ impl Mesh {
             prefer,
             mut dialer,
             driver,
-            session,
+            mut session,
             request_door,
             admit,
             mut wire,
@@ -747,9 +747,14 @@ impl Mesh {
         let (links_changed, _) = watch::channel(0u64);
         let (links_out, links_rx) = mpsc::channel(LINKS_QUEUE);
         let (pairing_tx, pairing_rx) = mpsc::channel(PAIRING_QUEUE);
-        if shaping.is_some() {
-            return Err(MeshError::ShaperNotWired);
-        }
+        session.shaping = shaping.is_some();
+        let (shape_tx, shape_cmd_rx) = match &shaping {
+            Some(_) => {
+                let (t, r) = mpsc::channel::<ShapeCmd>(SHAPE_CMDS);
+                (Some(t), Some(r))
+            }
+            None => (None, None),
+        };
         let (mail_cmd, mail_cmd_rx) = mpsc::channel::<MailInput>(MAIL_CMDS);
         let prefer_for_mail = prefer.clone();
         let host_counters = Arc::clone(&driver.counters);
@@ -809,6 +814,8 @@ impl Mesh {
             anchors: Arc::clone(&anchors),
             hidden: wire.hidden.clone(),
             mail_cmd,
+            shape_tx: shape_tx.clone(),
+            shaped: Mutex::new(std::collections::HashSet::new()),
             blob: OnceLock::new(),
             blobs: OnceLock::new(),
             call: OnceLock::new(),
@@ -856,6 +863,7 @@ impl Mesh {
                 admit: Some(admit),
                 direct: direct.clone().map(super::peer::DirectSink),
                 anchors: Some(super::peer::AnchorSink(Arc::clone(&sh.anchors))),
+                shape: shape_tx.clone().map(super::peer::ShapeSink),
                 pacing: Some(super::peer::Pacing {
                     pacers: Arc::clone(&sh.pacers),
                     routes: Arc::clone(&sh.pace_routes),
@@ -940,6 +948,13 @@ impl Mesh {
                     }
                 });
             }
+        }
+        // HOOKUP shaper: the one task that owns the book and the shapers. Built
+        // only when the host passed a policy.
+        if let (Some(policy), Some(cmds)) = (shaping, shape_cmd_rx) {
+            let seed_of: ShapeSeedFn = Arc::new(os_seed);
+            let wire = ShapeWire::new(policy, os_seed(), seed_of);
+            sh.spawn(shape_loop(Arc::clone(&sh), wire, cmds, shutdown_rx.clone()));
         }
         // HOOKUP mailbox: the consumer, the host, and the one task that owns the
         // wire. ON for every node; it holds only on an owned node.
@@ -1312,6 +1327,169 @@ async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     }
 }
 
+/// A fresh 32-byte seed from the OS.
+fn os_seed() -> [u8; 32] {
+    let mut b = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    b
+}
+
+/// The one task that owns the shaping book and the shapers. A link task tells
+/// it what its link needs; it answers each link on that link's own channel.
+/// Nothing here waits on a link.
+async fn shape_loop(
+    sh: Arc<Shared>,
+    mut wire: ShapeWire,
+    mut cmds: mpsc::Receiver<ShapeCmd>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut routes: HashMap<LinkHandle, mpsc::UnboundedSender<ShapeToLink>> = HashMap::new();
+    let mut pending: HashMap<LinkHandle, VecDeque<Frame>> = HashMap::new();
+    loop {
+        let now = sh.clock.now_ms();
+        let sleep = wire.next_wake().map_or(Duration::from_millis(500), |at| {
+            Duration::from_millis(at.saturating_sub(now))
+        });
+        let input = tokio::select! {
+            c = cmds.recv() => match c {
+                Some(c) => match c {
+                    ShapeCmd::Keyed { link, peer, initiator, part_size, direct, back } => {
+                        routes.insert(link, back);
+                        Some(ShapeInput::Keyed {
+                            link,
+                            peer: Some(peer),
+                            initiator,
+                            part_size,
+                            direct,
+                            identity_plane: true,
+                            facts: PeerFacts::UNRESOLVED,
+                        })
+                    }
+                    ShapeCmd::Control { link, initiator, bytes } => Some(if initiator {
+                        ShapeInput::Answer { link, bytes }
+                    } else {
+                        ShapeInput::Offer { link, bytes }
+                    }),
+                    ShapeCmd::Cell { link, plaintext } => {
+                        Some(ShapeInput::Cell { link, plaintext })
+                    }
+                    ShapeCmd::Enqueue { link, frame } => {
+                        let q = pending.entry(link).or_default();
+                        if q.len() >= SHAPE_PENDING_MAX {
+                            send_shape(&routes, link, ShapeToLink::Close("mesh_shape_backlog"));
+                        } else {
+                            q.push_back(frame);
+                        }
+                        None
+                    }
+                    ShapeCmd::DirectLost { link } => Some(ShapeInput::DirectLost { link }),
+                    ShapeCmd::Closed { link } => {
+                        routes.remove(&link);
+                        pending.remove(&link);
+                        sh.shaped
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&link);
+                        Some(ShapeInput::Closed { link })
+                    }
+                },
+                None => return,
+            },
+            () = tokio::time::sleep(sleep) => Some(ShapeInput::Tick),
+            () = wait_true(&mut shutdown) => return,
+        };
+        let now = sh.clock.now_ms();
+        if let Some(input) = input {
+            let outs = wire.handle(input, now);
+            apply_shape(&sh, &routes, outs);
+        }
+        // Frames waiting for lane room go in while there is room, in order.
+        let links: Vec<LinkHandle> = pending.keys().copied().collect();
+        for link in links {
+            while let Some(frame) = pending.get(&link).and_then(|q| q.front().cloned()) {
+                if !wire.is_shaped(link) {
+                    // Not shaped (yet or any more): the frames wait for the
+                    // release, or go with the link.
+                    break;
+                }
+                let outs = wire.handle(
+                    ShapeInput::Enqueue {
+                        link,
+                        frame,
+                        row: None,
+                    },
+                    now,
+                );
+                let full = outs.iter().any(
+                    |o| matches!(o, ShapeOut::Refused { link: l, retry: true, .. } if *l == link),
+                );
+                apply_shape(&sh, &routes, outs);
+                if full {
+                    break;
+                }
+                if let Some(q) = pending.get_mut(&link) {
+                    q.pop_front();
+                }
+            }
+        }
+    }
+}
+
+fn send_shape(
+    routes: &HashMap<LinkHandle, mpsc::UnboundedSender<ShapeToLink>>,
+    link: LinkHandle,
+    m: ShapeToLink,
+) {
+    if let Some(tx) = routes.get(&link) {
+        let _ = tx.send(m);
+    }
+}
+
+/// Carry out what the shaping wire asked for.
+fn apply_shape(
+    sh: &Arc<Shared>,
+    routes: &HashMap<LinkHandle, mpsc::UnboundedSender<ShapeToLink>>,
+    outs: Vec<ShapeOut>,
+) {
+    for o in outs {
+        match o {
+            ShapeOut::SendControl { link, bytes } => {
+                send_shape(routes, link, ShapeToLink::Control(bytes));
+            }
+            // A referral needs the store's key and route rows; until that is
+            // read, the refused peer gets the next message alone, counted.
+            ShapeOut::BuildReferral { link, then, .. } => {
+                sh.rec.count("mesh_shape_referral_skipped", Scope::Node);
+                send_shape(routes, link, ShapeToLink::Control(then));
+            }
+            ShapeOut::Release { link, shaped } => {
+                if shaped {
+                    sh.shaped
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(link);
+                }
+                send_shape(routes, link, ShapeToLink::Release { shaped });
+            }
+            ShapeOut::CloseLink { link, token } => {
+                send_shape(routes, link, ShapeToLink::Close(token));
+            }
+            ShapeOut::EmitCell { link, plaintext } => {
+                send_shape(routes, link, ShapeToLink::Cell(plaintext));
+            }
+            ShapeOut::Deliver { link, frame } => {
+                send_shape(routes, link, ShapeToLink::Deliver(frame));
+            }
+            ShapeOut::Refused { link, token, retry } => {
+                if !retry {
+                    sh.rec.refused(token, Scope::Link(link));
+                }
+            }
+            ShapeOut::Count { token } => sh.rec.count(token, Scope::Node),
+        }
+    }
+}
+
 /// The mailbox's host: the embedding host's words where it gave any, and the
 /// runtime's own where it did not (counts, and the preferred peers as the
 /// forwarders).
@@ -1540,6 +1718,14 @@ fn direct_notice(sh: &Arc<Shared>, n: DirectNotice) {
                 LinkState::Attributed { peer } => Some((peer.clone(), i.destination)),
                 _ => None,
             });
+            if let (Some(tx), Some((_, Some(dest)))) = (&sh.shape_tx, &attributed) {
+                if !matches!(
+                    sh.layer.path_of(link, *dest),
+                    PathKind::Neighbour | PathKind::Direct
+                ) {
+                    let _ = tx.try_send(ShapeCmd::DirectLost { link });
+                }
+            }
             if let (Some(b), Some((peer, dest))) = (sh.blob.get(), attributed) {
                 b.link_up(link, peer, link_facts(sh, link, dest));
             }
@@ -2715,6 +2901,16 @@ impl MeshHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// How many links carry only shaped cells now.
+    #[must_use]
+    pub fn shaped_links(&self) -> usize {
+        self.sh
+            .shaped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// The frame queue of a link, attributed or not: what the mailbox sends a
