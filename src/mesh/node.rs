@@ -2052,7 +2052,6 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
 /// under the link's scope, and queue its frames in the store's order.
 async fn send_accord_first(sh: &Arc<Shared>, link: LinkHandle, out: &mpsc::Sender<Frame>) {
     let rec = Arc::clone(&sh.rec);
-    let scope_sh = Arc::clone(sh);
     let counters = Counters::forwarding_by(Arc::new(move |token, n| {
         rec.count_by(token, Scope::Link(link), n);
     }));
