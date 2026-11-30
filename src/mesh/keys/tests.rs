@@ -93,6 +93,8 @@ fn a_host_seed_and_a_file_with_the_same_bytes_give_the_same_key() {
     assert_eq!(from_seed, pubkey(StaticKeySource::Custody(soft)));
 }
 
+const ID: [u8; 32] = [8; 32];
+
 type Mutate = fn(&mut PinnedView);
 
 fn view() -> PinnedView {
@@ -108,7 +110,7 @@ fn view() -> PinnedView {
 /// Catches a pin check that passes a differing member, or names the wrong one.
 #[test]
 fn check_pinned_passes_equal_views_and_names_each_differing_member() {
-    assert!(check_pinned(&view(), &view()).is_ok());
+    assert!(check_pinned(&view(), &view(), &ID, &ID).is_ok());
     let cases: [(Mutate, &str); 6] = [
         (
             |v| v.reticulum_ed25519[0] ^= 1,
@@ -142,14 +144,30 @@ fn check_pinned_passes_equal_views_and_names_each_differing_member() {
     for (mutate, token) in cases {
         let mut row = view();
         mutate(&mut row);
-        assert_eq!(check_pinned(&view(), &row).unwrap_err().token(), token);
-        assert_eq!(check_pinned(&row, &view()).unwrap_err().token(), token);
+        assert_eq!(
+            check_pinned(&view(), &row, &ID, &ID).unwrap_err().token(),
+            token
+        );
+        assert_eq!(
+            check_pinned(&row, &view(), &ID, &ID).unwrap_err().token(),
+            token
+        );
     }
+    // The row id is compared first, before any key.
+    let mut row = view();
+    row.reticulum_ed25519[0] ^= 1;
+    assert_eq!(
+        check_pinned(&view(), &row, &[1; 32], &[2; 32])
+            .unwrap_err()
+            .token(),
+        "own_route_pinned_mismatch_row_id"
+    );
+    assert!(check_pinned(&view(), &view(), &[1; 32], &[2; 32]).is_err());
     // A hop key on the row only is a mismatch too.
     let mut own = view();
     own.onion_hop_xwing = None;
     assert_eq!(
-        check_pinned(&own, &view()).unwrap_err().token(),
+        check_pinned(&own, &view(), &ID, &ID).unwrap_err().token(),
         "own_route_pinned_mismatch_onion_hop_xwing"
     );
     // The FIRST differing member is the one named.
@@ -157,7 +175,7 @@ fn check_pinned_passes_equal_views_and_names_each_differing_member() {
     row.destination_hash[0] ^= 1;
     row.transit_xwing[0] ^= 1;
     assert_eq!(
-        check_pinned(&view(), &row).unwrap_err().token(),
+        check_pinned(&view(), &row, &ID, &ID).unwrap_err().token(),
         "own_route_pinned_mismatch_destination_hash"
     );
 }
@@ -172,7 +190,7 @@ fn debug_output_contains_no_byte_of_the_seed() {
     let keys = NodeLinkKeys {
         transit: StaticKeySource::Seed(Zeroizing::new(seed)),
         onion_hop: Some(custody(&p)),
-        own_route: OwnRoute::Pinned,
+        own_route: OwnRoute::Pinned { row_id: [0xcd; 32] },
     };
     let texts = [
         format!("{:?}", StaticKeySource::Seed(Zeroizing::new(seed))),
