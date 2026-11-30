@@ -212,6 +212,7 @@ fn config_scaled(
         },
         request_door: RequestDoorConfig::default(),
         admit: AdmitConfig::default(),
+        wire: WireConfig::default(),
         signer: Arc::new(FakeSigner(key_record.clone())),
         verifier: Arc::new(FakeVerifier),
         own_key_record: Arc::from(key_record),

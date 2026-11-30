@@ -50,6 +50,7 @@ use rand::RngCore;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
+use super::accord::AccordBudgetConfig;
 use super::admit::AdmitConfig;
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
@@ -70,6 +71,7 @@ use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
     StartError,
 };
+use super::wire::accord_budget::AccordBudgetHook;
 use crate::store_port::{PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort};
 
 /// Count: a frame for replication was dropped because its task is behind.
@@ -157,6 +159,16 @@ pub trait RequestHandler: Send + Sync {
     async fn handle(&self, req: IncomingRequest) -> (Status, Vec<u8>);
 }
 
+/// The settings of the cores wired into the runtime under `mesh::wire`. Every
+/// field has a default that matches what each core's `RUNTIME HOOKUP` block
+/// names, so a host that sets nothing gets the documented behaviour.
+#[derive(Default)]
+pub struct WireConfig {
+    /// The node-wide budget for accord intake from links that are not
+    /// attributed ([`wire::accord_budget`](super::wire::accord_budget)).
+    pub accord_budget: AccordBudgetConfig,
+}
+
 /// Everything [`Mesh::start`] needs.
 pub struct MeshConfig {
     /// The store.
@@ -182,6 +194,8 @@ pub struct MeshConfig {
     pub request_door: RequestDoorConfig,
     /// The node-wide admission limits for link bring-up.
     pub admit: AdmitConfig,
+    /// The wired cores' settings, one field each (see [`WireConfig`]).
+    pub wire: WireConfig,
     /// Signs this node's requests.
     pub signer: Arc<dyn RequestSigner>,
     /// Checks the proof of requests this node receives.
@@ -414,6 +428,7 @@ struct Shared {
     links_changed: watch::Sender<u64>,
     /// When this node last started a dial to each destination, for spotting a
     /// crossing.
+    accord_budget: AccordBudgetHook,
     recent_dials: Mutex<HashMap<[u8; 16], tokio::time::Instant>>,
     crossing_settle: Duration,
     links_out: mpsc::Sender<LinkOut>,
@@ -527,6 +542,7 @@ impl Mesh {
             session,
             request_door,
             admit,
+            wire,
             signer,
             verifier,
             own_key_record,
@@ -610,6 +626,7 @@ impl Mesh {
             admitted: Arc::new(AdmittedWake::new()),
             changed: Arc::new(AdmittedWake::new()),
             links_changed,
+            accord_budget: AccordBudgetHook::new(wire.accord_budget),
             recent_dials: Mutex::new(HashMap::new()),
             crossing_settle: Duration::from_millis(session.crossing_settle_ms),
             links_out,
@@ -1055,8 +1072,8 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
 async fn send_accord_first(sh: &Arc<Shared>, link: LinkHandle, out: &mpsc::Sender<Frame>) {
     let rec = Arc::clone(&sh.rec);
     let scope_sh = Arc::clone(sh);
-    let counters = Counters::forwarding(Arc::new(move |token| {
-        rec.count(token, scope_sh.scope_of(link));
+    let counters = Counters::forwarding_by(Arc::new(move |token, n| {
+        rec.count_by(token, scope_sh.scope_of(link), n);
     }));
     for f in accord_frames_to_send_first(sh.store.as_ref(), &counters).await {
         if out.send(f).await.is_err() {
@@ -1088,12 +1105,15 @@ fn start_replication(
             Arc::clone(&sh2.host_counters),
             Scope::Peer(peer.clone()),
         );
-        dcfg.counters = Arc::new(Counters::forwarding(Arc::new(move |token| {
-            host.add(token);
+        // HOOKUP replication counters: amounts (bytes, ids) in one step.
+        dcfg.counters = Arc::new(Counters::forwarding_by(Arc::new(move |token, n| {
+            host.add_by(token, n);
             if REPLICATION_REFUSALS.contains(&token) {
-                rec.refused(token, scope.clone());
+                for _ in 0..n {
+                    rec.refused(token, scope.clone());
+                }
             } else {
-                rec.count(token, scope.clone());
+                rec.count_by(token, scope.clone(), n);
             }
         })));
         let session = run_peer(
@@ -1133,6 +1153,102 @@ fn route_inbound(sh: &Arc<Shared>, link: LinkHandle, repl: &mpsc::Sender<Frame>,
     }
 }
 
+/// One accord item from a link that is not attributed.
+enum AccordItem {
+    Row(RowId, Arc<[u8]>),
+    Object(Vec<Arc<[u8]>>),
+}
+
+/// Accord intake from a stranger. The node-wide budget bounds it: the bytes
+/// held while we work and the statements that reach the door per window. A
+/// statement the store already holds never reaches the door (`id_of`, then
+/// `has`). A refused budget is a refusal, counted; the store's door decides
+/// the rest.
+async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: AccordItem) {
+    use super::replicate::{
+        TOKEN_ACCORD_ALREADY_HELD, TOKEN_ACCORD_BUDGET_BYTES, TOKEN_ACCORD_BUDGET_STATEMENTS,
+    };
+    let scope = sh.scope_of(link);
+    let statements: Vec<Arc<[u8]>> = match &item {
+        AccordItem::Row(_, b) => vec![Arc::clone(b)],
+        AccordItem::Object(v) => v.clone(),
+    };
+    let budget = sh.accord_budget.for_link(false);
+    let total: usize = statements.iter().map(|b| b.len()).sum();
+    let reserved = match &budget {
+        Some(b) => {
+            if !b.try_reserve_bytes(total) {
+                sh.rec.refused(TOKEN_ACCORD_BUDGET_BYTES, scope);
+                return;
+            }
+            total
+        }
+        None => 0,
+    };
+    let release = |n: usize| {
+        if let (Some(b), true) = (&budget, n > 0) {
+            b.release_bytes(n);
+        }
+    };
+    // Held check: no signature work, a hash and a lookup.
+    let mut all_held = true;
+    for b in &statements {
+        let held = match sh.store.id_of(b).await {
+            Ok(Some((sid, _))) => sh.store.has(&sid).await.unwrap_or(false),
+            _ => false,
+        };
+        if !held {
+            all_held = false;
+            break;
+        }
+    }
+    if all_held {
+        sh.rec
+            .count_by(TOKEN_ACCORD_ALREADY_HELD, scope, statements.len() as u64);
+        release(reserved);
+        return;
+    }
+    if let Some(b) = &budget {
+        if !b.try_charge_statements(sh.clock.now_ms(), statements.len()) {
+            sh.rec.refused(TOKEN_ACCORD_BUDGET_STATEMENTS, scope);
+            release(reserved);
+            return;
+        }
+    }
+    let from = PeerRef::new(super::peer::UNATTRIBUTED_PEER);
+    match item {
+        AccordItem::Row(row, bytes) => {
+            let q = super::peer::StoreQuery::Apply {
+                from,
+                rows: vec![(row, bytes)],
+            };
+            let (ans, extra) =
+                super::peer::answer_query(sh.store.as_ref(), q, sh.clock.wall_ms()).await;
+            for t in extra {
+                sh.rec.count(t, scope.clone());
+            }
+            if let super::peer::StoreAnswer::Applied { tokens } = ans {
+                for t in tokens {
+                    if t == super::peer::TOKEN_APPLY_REFUSED {
+                        sh.rec.refused(t, scope.clone());
+                    } else {
+                        sh.rec.count(t, scope.clone());
+                    }
+                }
+            }
+        }
+        AccordItem::Object(statements) => match sh.store.apply_object(&from, &statements).await {
+            Ok(PutOutcome::Refused { .. }) => {
+                sh.rec.refused(super::peer::TOKEN_APPLY_REFUSED, scope);
+            }
+            Ok(PutOutcome::Admitted) => sh.rec.count("mesh_peer_apply_admitted", scope),
+            Ok(_) => sh.rec.count("mesh_peer_apply_not_admitted", scope),
+            Err(_) => sh.rec.count("mesh_peer_store_unavailable", scope),
+        },
+    }
+    release(reserved);
+}
+
 /// A frame that is not a request or a response: a registered consumer
 /// first, then replication, else counted and dropped. Nothing here waits.
 fn route_other(
@@ -1167,23 +1283,12 @@ fn route_other(
         }
         return;
     }
+    // HOOKUP accord intake from a link that is not attributed: the node-wide
+    // accord budget (`wire::accord_budget`), a held check, then the door.
     if let (None, Frame::Object { statements, .. }) = (&peer, &frame) {
-        // An accord object from a peer that is not attributed: the store's
-        // door admits it whole or not at all.
-        let statements: Vec<Arc<[u8]>> = statements.clone();
+        let item = AccordItem::Object(statements.clone());
         let sh2 = Arc::clone(sh);
-        sh.spawn(async move {
-            let from = PeerRef::new(super::peer::UNATTRIBUTED_PEER);
-            let scope = sh2.scope_of(link);
-            match sh2.store.apply_object(&from, &statements).await {
-                Ok(PutOutcome::Refused { .. }) => {
-                    sh2.rec.refused(super::peer::TOKEN_APPLY_REFUSED, scope);
-                }
-                Ok(PutOutcome::Admitted) => sh2.rec.count("mesh_peer_apply_admitted", scope),
-                Ok(_) => sh2.rec.count("mesh_peer_apply_not_admitted", scope),
-                Err(_) => sh2.rec.count("mesh_peer_store_unavailable", scope),
-            }
-        });
+        sh.spawn(accord_intake_unattributed(sh2, link, item));
         return;
     }
     if let (
@@ -1193,31 +1298,9 @@ fn route_other(
         },
     ) = (&peer, &frame)
     {
-        // An accord row from a peer that is not attributed: the store's door
-        // decides, and nothing else is done with it.
-        let (row, bytes) = (RowId(row_id.0), Arc::clone(statement));
+        let item = AccordItem::Row(RowId(row_id.0), Arc::clone(statement));
         let sh2 = Arc::clone(sh);
-        sh.spawn(async move {
-            let q = super::peer::StoreQuery::Apply {
-                from: PeerRef::new(super::peer::UNATTRIBUTED_PEER),
-                rows: vec![(row, bytes)],
-            };
-            let (ans, extra) =
-                super::peer::answer_query(sh2.store.as_ref(), q, sh2.clock.wall_ms()).await;
-            let scope = sh2.scope_of(link);
-            for t in extra {
-                sh2.rec.count(t, scope.clone());
-            }
-            if let super::peer::StoreAnswer::Applied { tokens } = ans {
-                for t in tokens {
-                    if t == super::peer::TOKEN_APPLY_REFUSED {
-                        sh2.rec.refused(t, scope.clone());
-                    } else {
-                        sh2.rec.count(t, scope.clone());
-                    }
-                }
-            }
-        });
+        sh.spawn(accord_intake_unattributed(sh2, link, item));
         return;
     }
     if matches!(
@@ -1601,6 +1684,12 @@ impl MeshHandle {
     #[must_use]
     pub fn metrics_totals(&self) -> BTreeMap<&'static str, u64> {
         self.sh.rec.totals()
+    }
+
+    /// Accord bytes held by intake from unattributed links now.
+    #[must_use]
+    pub fn accord_budget_bytes(&self) -> usize {
+        self.sh.accord_budget.bytes_in_use()
     }
 
     /// Every refusal counted so far, by token, summed over scopes.

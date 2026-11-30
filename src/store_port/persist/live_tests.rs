@@ -1120,6 +1120,7 @@ fn mesh_config(
         session: SessionConfig::default(),
         request_door: RequestDoorConfig::default(),
         admit: crate::mesh::admit::AdmitConfig::default(),
+        wire: crate::mesh::node::WireConfig::default(),
         signer: Arc::new(NoSigner),
         verifier: Arc::new(NoVerifier),
         own_key_record: Arc::from(&n.record[..]),
