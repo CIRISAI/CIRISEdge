@@ -72,6 +72,9 @@ pub const TOKEN_ROW_DUPLICATE: &str = "mesh_row_duplicate";
 pub const TOKEN_ROW_HEADER_VARIANT: &str = "mesh_row_header_variant";
 /// Count: the store admitted a received row.
 pub const TOKEN_ROW_ADMITTED: &str = "mesh_row_admitted";
+/// Count: the store kept nothing and is waiting for something it does not
+/// hold. The statement is owed and is wanted again. Not a refusal.
+pub const TOKEN_ROW_WAITING: &str = "mesh_row_waiting";
 /// Count: the store kept a received row held. Not a refusal.
 pub const TOKEN_ROW_HELD: &str = "mesh_row_held";
 /// Count: the store refused a received row for good.
@@ -115,6 +118,9 @@ pub struct ReplicateConfig {
     pub max_pending_asks: usize,
     /// Most ids being served at once.
     pub max_serving: usize,
+    /// Most statements owed (the store answered `Waiting`). Past it no new
+    /// `Want` is sent until the set drains.
+    pub max_owed: usize,
     /// Most ids remembered as given up or refused for this session.
     pub max_given_up: usize,
     /// Retries after a retryable refusal or a `Miss` before giving up.
@@ -144,6 +150,7 @@ impl Default for ReplicateConfig {
             max_retry_set: 1_024,
             max_pending_asks: 256,
             max_serving: 512,
+            max_owed: 1_024,
             max_given_up: 4_096,
             max_retries: 5,
             min_retry_ms: 200,
@@ -328,6 +335,13 @@ struct WantState {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct Owed {
+    due_ms: u64,
+    attempts: u32,
+    tried_at: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct RetryWant {
     due_ms: u64,
     attempts: u32,
@@ -369,6 +383,7 @@ pub struct PeerSession {
     backlog: VecDeque<(StatementId, u32)>,
     backlog_set: BTreeSet<StatementId>,
     retry_wants: BTreeMap<StatementId, RetryWant>,
+    owed: BTreeMap<StatementId, Owed>,
     wanted: BTreeMap<StatementId, WantState>,
     given_up: BTreeSet<StatementId>,
     // serve side
@@ -403,6 +418,7 @@ impl PeerSession {
             backlog: VecDeque::new(),
             backlog_set: BTreeSet::new(),
             retry_wants: BTreeMap::new(),
+            owed: BTreeMap::new(),
             wanted: BTreeMap::new(),
             given_up: BTreeSet::new(),
             batches: BTreeMap::new(),
@@ -423,6 +439,12 @@ impl PeerSession {
         self.wanted.len()
     }
 
+    /// How many statements are owed: the store answered `Waiting` and kept
+    /// nothing, so they are wanted again later.
+    pub fn owed(&self) -> usize {
+        self.owed.len()
+    }
+
     /// How many `Waiting` items the advertise retry set holds.
     pub fn waiting(&self) -> usize {
         self.retry.len()
@@ -436,7 +458,7 @@ impl PeerSession {
     }
 
     fn pending_wants(&self) -> usize {
-        self.checking.len() + self.backlog.len() + self.retry_wants.len()
+        self.checking.len() + self.backlog.len() + self.retry_wants.len() + self.owed.len()
     }
 
     /// Feed one event; get back what to do.
@@ -543,6 +565,7 @@ impl PeerSession {
                 }
             }
         }
+        self.release_due_owed();
         // Wants with no answer.
         let now = self.now;
         let timeout = self.cfg.want_timeout_ms;
@@ -571,7 +594,32 @@ impl PeerSession {
         self.ask_due_retries(a);
     }
 
+    /// Move owed statements whose time has come back to the backlog.
+    fn release_due_owed(&mut self) {
+        let due: Vec<StatementId> = self
+            .owed
+            .iter()
+            .filter(|(_, o)| o.due_ms <= self.now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            if let Some(o) = self.owed.remove(&id) {
+                if self.backlog_set.insert(id) {
+                    self.backlog.push_back((id, o.attempts));
+                }
+            }
+        }
+    }
+
     fn on_store_changed(&mut self, a: &mut Vec<Action>) {
+        // What an owed statement waits for may have just arrived. Try it
+        // again, but no sooner than `min_retry_ms` after the last try, so a
+        // stream of changes cannot make a busy loop.
+        let min = self.cfg.min_retry_ms;
+        for o in self.owed.values_mut() {
+            o.due_ms = o.due_ms.min(o.tried_at.saturating_add(min));
+        }
+        self.release_due_owed();
         self.feed_more = true;
         for item in self.retry.values_mut() {
             if !item.asking {
@@ -771,6 +819,7 @@ impl PeerSession {
         self.wanted.contains_key(id)
             || self.backlog_set.contains(id)
             || self.retry_wants.contains_key(id)
+            || self.owed.contains_key(id)
             || self.checking.contains(id)
             || self.given_up.contains(id)
     }
@@ -804,10 +853,16 @@ impl PeerSession {
             return;
         }
         let mut ids = Vec::new();
+        let mut held_back = Vec::new();
         while self.wanted.len() < self.cfg.max_in_flight {
             let Some((id, attempts)) = self.backlog.pop_front() else {
                 break;
             };
+            // A first want waits while the owed set is full; a re-want never.
+            if attempts == 0 && self.owed.len() + self.wanted.len() >= self.cfg.max_owed {
+                held_back.push((id, attempts));
+                continue;
+            }
             self.backlog_set.remove(&id);
             self.wanted.insert(
                 id,
@@ -819,6 +874,9 @@ impl PeerSession {
                 },
             );
             ids.push(to_wire(id));
+        }
+        for item in held_back.into_iter().rev() {
+            self.backlog.push_front(item);
         }
         self.send_wants(&ids, a);
     }
@@ -913,6 +971,26 @@ impl PeerSession {
                 count(a, TOKEN_ROW_ADMITTED);
             }
             PutOutcome::Held { .. } => count(a, TOKEN_ROW_HELD),
+            PutOutcome::Waiting { .. } => {
+                count(a, TOKEN_ROW_WAITING);
+                if !done {
+                    return;
+                }
+                self.wanted.remove(&id);
+                // Not kept and never a refusal: owed for as long as the
+                // session lives, with a backoff and no cap.
+                let attempts = attempts.saturating_add(1);
+                let delay = backoff(self.cfg.min_retry_ms, attempts, self.cfg.max_retry_ms);
+                self.owed.insert(
+                    id,
+                    Owed {
+                        due_ms: self.now.saturating_add(delay),
+                        attempts,
+                        tried_at: self.now,
+                    },
+                );
+                return;
+            }
             PutOutcome::Refused { retryable, .. } => {
                 if !done {
                     return;
@@ -1089,6 +1167,9 @@ impl PeerSession {
         for r in self.retry_wants.values() {
             note(r.due_ms);
         }
+        for o in self.owed.values() {
+            note(o.due_ms);
+        }
         for w in self.retry.values().filter(|w| !w.asking) {
             note(w.due_ms);
         }
@@ -1171,6 +1252,7 @@ mod tests {
         rng: u64,
         shuffle: bool,
         max_in_flight: [usize; 2],
+        max_owed: [usize; 2],
     }
 
     fn xorshift(state: &mut u64) -> u64 {
@@ -1222,6 +1304,7 @@ mod tests {
                 rng: 0x9E37_79B9_7F4A_7C15,
                 shuffle: false,
                 max_in_flight: [0, 0],
+                max_owed: [0, 0],
             }
         }
 
@@ -1232,6 +1315,7 @@ mod tests {
         fn feed(&mut self, who: usize, ev: Event<'_>) {
             let acts = self.n[who].s.on(ev);
             self.max_in_flight[who] = self.max_in_flight[who].max(self.n[who].s.in_flight());
+            self.max_owed[who] = self.max_owed[who].max(self.n[who].s.owed());
             for act in acts {
                 self.exec(who, act);
             }
@@ -1372,6 +1456,19 @@ mod tests {
                 }
             }
             panic!("did not settle");
+        }
+
+        /// Deliver and tick a fixed number of rounds (for exchanges that never
+        /// go quiet).
+        fn run_ticks(&mut self, rounds: usize) {
+            for _ in 0..rounds {
+                self.drain();
+                self.now += 1_000;
+                let now_ms = self.now;
+                self.feed(A, Event::Tick { now_ms });
+                self.feed(B, Event::Tick { now_ms });
+            }
+            self.drain();
         }
 
         fn ids(&self, who: usize) -> BTreeSet<StatementId> {
@@ -1759,5 +1856,74 @@ mod tests {
                 retry_after_ms: fast().serve_miss_retry_ms
             }]
         );
+    }
+
+    /// Catches a receiver that books a not-kept wait as a refusal, gives up
+    /// on it, or spins on it. The signer's key record arrives AFTER the row
+    /// (feed order reversed at the sender): first `Waiting`, then admitted
+    /// once the key record replicates.
+    /// Spec: NoRefusalBookedForAWait, EveryWaitingIsRetried (Replication.tla).
+    #[test]
+    fn a_row_whose_key_record_arrives_after_it_waits_then_is_admitted_with_no_refusal() {
+        let mut net = Net::new();
+        let key: &[u8] = b"key record of the signer";
+        let row: &[u8] = b"row signed by that key";
+        let key_row = net.n[A].store.ids_for(key).unwrap().1;
+        let row_row = net.n[A].store.ids_for(row).unwrap().1;
+        net.n[B]
+            .store
+            .wait_until(row_row, crate::store_port::WaitKind::MissingRow(key_row));
+        // The row is put first, so the feed names it first.
+        let (row_id, _) = net.put(A, row);
+        let (key_id, _) = net.put(A, key);
+        net.link_up();
+        net.settle();
+        assert!(net.ids(B).contains(&row_id));
+        assert!(net.ids(B).contains(&key_id));
+        assert!(net.n[B].store.counters().waiting >= 1);
+        assert!(net.count(B, TOKEN_ROW_WAITING) >= 1);
+        assert_eq!(net.count(B, TOKEN_ROW_REFUSED), 0);
+        assert_eq!(net.n[B].store.counters().refused, 0);
+        assert_eq!(net.count(B, TOKEN_ROW_GAVE_UP), 0);
+        assert!(
+            net.wants_naming(B, row_id) <= 4,
+            "{}",
+            net.wants_naming(B, row_id)
+        );
+        assert_eq!(net.n[B].s.owed(), 0);
+    }
+
+    /// Catches a waiting statement that stops other rows, that is retried in
+    /// a busy loop, or that grows a set past its bound.
+    /// Spec: EveryWaitingIsRetried, with every list bounded.
+    #[test]
+    fn a_statement_that_waits_forever_stops_nothing_and_grows_no_set_past_its_bound() {
+        let cfg = ReplicateConfig {
+            max_owed: 4,
+            ..fast()
+        };
+        let mut net = Net::with(IdRule::Sha256, fast(), cfg);
+        let never = net.n[A].store.ids_for(b"never arrives").unwrap().1;
+        let stuck: &[u8] = b"stuck row";
+        let stuck_row = net.n[A].store.ids_for(stuck).unwrap().1;
+        net.n[B]
+            .store
+            .wait_until(stuck_row, crate::store_port::WaitKind::MissingRow(never));
+        let (stuck_id, _) = net.put(A, stuck);
+        for i in 0..30u8 {
+            net.put(A, &[b'o', i, 4]);
+        }
+        net.link_up();
+        net.run_ticks(40);
+        assert_eq!(net.ids(B).len(), 30, "the other rows converge");
+        assert!(!net.ids(B).contains(&stuck_id));
+        assert_eq!(net.n[B].s.owed(), 1);
+        assert!(net.max_owed[B] <= 4, "{}", net.max_owed[B]);
+        assert_eq!(net.count(B, TOKEN_ROW_REFUSED), 0);
+        // 40 seconds of backoff capped at one second: a handful of tries, not
+        // one per change.
+        let wants = net.wants_naming(B, stuck_id);
+        assert!((2..=60).contains(&wants), "{wants}");
+        assert!(net.n[B].store.counters().waiting <= 60);
     }
 }

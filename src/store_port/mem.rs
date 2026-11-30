@@ -55,6 +55,8 @@ pub struct Counters {
     pub released: u64,
     /// Further statements kept under a row already known.
     pub extra_statements: u64,
+    /// Offers answered `Waiting` (nothing kept).
+    pub waiting: u64,
 }
 
 #[derive(Debug)]
@@ -78,6 +80,7 @@ struct Inner {
     routes: HashMap<PeerRef, NodeRoute>,
     keys: std::collections::HashSet<String>,
     hold_ids: HashMap<RowId, WaitKind>,
+    wait_ids: HashMap<RowId, WaitKind>,
     refuse_ids: HashMap<RowId, (RefusalName, bool)>,
     audience_ids: HashMap<RowId, Audience>,
     hold_fns: Vec<HoldFn>,
@@ -189,6 +192,15 @@ impl Inner {
             self.counters.refused += 1;
             return PutOutcome::Refused { name, retryable };
         }
+        let waiting = self
+            .wait_ids
+            .get(&rid)
+            .filter(|w| !self.satisfied(w))
+            .cloned();
+        if let Some(on) = waiting {
+            self.counters.waiting += 1;
+            return PutOutcome::Waiting { on };
+        }
         if let Some(row) = self.rows.get_mut(&rid) {
             row.statements.push((sid, bytes));
             let outcome = match &row.state {
@@ -253,6 +265,7 @@ impl MemStore {
                 routes: HashMap::new(),
                 keys: std::collections::HashSet::default(),
                 hold_ids: HashMap::new(),
+                wait_ids: HashMap::new(),
                 refuse_ids: HashMap::new(),
                 audience_ids: HashMap::new(),
                 hold_fns: Vec::new(),
@@ -285,6 +298,13 @@ impl MemStore {
         self.lock()
             .hold_ids
             .insert(row, WaitKind::MissingRow(waits_on));
+    }
+
+    /// Answer `Waiting` (keeping nothing) for statements of the row `row`
+    /// until `on` is met: a row admitted, or a key provided. After that the
+    /// same bytes offered again are admitted.
+    pub fn wait_until(&self, row: RowId, on: WaitKind) {
+        self.lock().wait_ids.insert(row, on);
     }
 
     /// Hold any row for which `f` names a wait.
