@@ -107,6 +107,12 @@ pub const TOKEN_SERVE_OVERFLOW: &str = "mesh_serve_overflow";
 pub const TOKEN_SERVE_TOO_LARGE: &str = "mesh_serve_too_large";
 /// Count: ids answered with a `Miss` frame.
 pub const TOKEN_SERVE_MISS: &str = "mesh_serve_miss";
+/// Count: one repeating re-advertisement pass began. Each pass re-reads the
+/// feed from its start, so this makes the cost visible.
+pub const TOKEN_READVERTISE_PASS: &str = "mesh_readvertise_pass";
+/// Count (by amount): the ids a repeating re-advertisement pass sent in
+/// `Have` frames, added as they go out.
+pub const TOKEN_READVERTISE_IDS: &str = "mesh_readvertise_ids";
 /// Count: a `Have` carried a class byte above 2; it was read as 2.
 pub const TOKEN_HAVE_CLASS_UNKNOWN: &str = "mesh_have_class_unknown";
 /// Count: a frame that is not part of replication reached the session.
@@ -302,6 +308,13 @@ pub enum Action {
         /// The bytes, untouched.
         bytes: Arc<[u8]>,
     },
+    /// Telemetry: add `n` to this token's count.
+    CountBy {
+        /// One of the `TOKEN_*` constants.
+        token: &'static str,
+        /// The amount.
+        n: u64,
+    },
     /// Telemetry: count one occurrence of this token.
     Count {
         /// One of the `TOKEN_*` constants.
@@ -416,6 +429,7 @@ pub struct PeerSession {
     readv_started: bool,
     readv_due: u64,
     readv_interval: u64,
+    in_pass: bool,
     #[allow(clippy::option_option)]
     drop_rewind: Option<Option<Cursor>>,
     drop_rewind_at: u64,
@@ -462,6 +476,7 @@ impl PeerSession {
             readv_started: false,
             readv_due: 0,
             readv_interval: 0,
+            in_pass: false,
             drop_rewind: None,
             drop_rewind_at: 0,
             rewind_due: false,
@@ -625,6 +640,8 @@ impl PeerSession {
         {
             let from = self.readv_from;
             self.rewind(from, a);
+            self.in_pass = true;
+            count(a, TOKEN_READVERTISE_PASS);
             self.readv_interval = self.readv_interval.saturating_mul(2).clamp(
                 self.cfg.readvertise_ms,
                 self.cfg.readvertise_max_ms.max(self.cfg.readvertise_ms),
@@ -941,6 +958,12 @@ impl PeerSession {
         entries.sort_by_key(|(_, class)| *class);
         for (id, class) in &entries {
             self.note_class(*id, *class);
+        }
+        if self.in_pass {
+            a.push(Action::CountBy {
+                token: TOKEN_READVERTISE_IDS,
+                n: entries.len() as u64,
+            });
         }
         for class in 0..=frame::MAX_CLASS {
             let group: Vec<frame::HaveEntry> = entries
@@ -1427,6 +1450,9 @@ impl PeerSession {
         self.fill_slots(a);
         self.pump_feed(a);
         self.flush_haves(a);
+        if !self.feed_more && self.page.is_none() && !self.feed_inflight {
+            self.in_pass = false;
+        }
         let wake = self.next_wake();
         if wake != self.last_wake {
             self.last_wake = wake;
@@ -1651,6 +1677,9 @@ mod tests {
                         },
                     );
                     self.feed(who, Event::StoreChanged);
+                }
+                Action::CountBy { token, n } => {
+                    *self.counts.entry((who, token)).or_default() += usize::try_from(n).unwrap();
                 }
                 Action::Count { token } => {
                     *self.counts.entry((who, token)).or_default() += 1;
@@ -2683,5 +2712,21 @@ mod tests {
             matches!(rows.as_slice(), [(0, Frame::Row { .. })]),
             "{rows:?}"
         );
+    }
+
+    /// Catches a repeating re-advertisement whose cost is invisible: each
+    /// pass is counted and so are the ids it sends, so an operator sees what
+    /// a long session spends. Model property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn each_re_advertisement_pass_and_the_ids_it_sends_are_counted() {
+        let mut net = Net::new();
+        for i in 0..3u8 {
+            net.put(A, &[b'p', i, 1]);
+        }
+        net.link_up();
+        net.run_ticks(60);
+        let passes = net.count(A, TOKEN_READVERTISE_PASS);
+        assert!(passes >= 3, "{passes}");
+        assert_eq!(net.count(A, TOKEN_READVERTISE_IDS), 3 * passes);
     }
 }

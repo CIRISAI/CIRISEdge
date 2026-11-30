@@ -166,15 +166,22 @@ impl Counters {
 
     /// Add one to `token`.
     pub fn add(&self, token: &'static str) {
+        self.add_by(token, 1);
+    }
+
+    /// Add `n` to `token`.
+    pub fn add_by(&self, token: &'static str, n: u64) {
         if let Some(s) = &self.sink {
-            s(token);
+            for _ in 0..n {
+                s(token);
+            }
         }
         let mut g = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n = g.entry(token).or_insert(0);
-        *n = n.saturating_add(1);
+        let c = g.entry(token).or_insert(0);
+        *c = c.saturating_add(n);
     }
 
     /// The count for `token`.
@@ -338,6 +345,10 @@ impl Driver {
             }
             Action::SendClassed { class, frame } => {
                 self.outbox.push(class, frame);
+                Ok(Vec::new())
+            }
+            Action::CountBy { token, n } => {
+                self.ctx.counters.add_by(token, n);
                 Ok(Vec::new())
             }
             Action::Count { token } => {
