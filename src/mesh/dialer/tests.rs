@@ -711,3 +711,127 @@ fn a_network_change_leaves_a_peer_with_a_link_alone() {
     let a = x.on(DialEvent::NetworkChanged { now_ms: 10 });
     assert!(dials(&a).is_empty());
 }
+
+fn path(link: u64, path: PathKind, now_ms: u64) -> DialEvent {
+    DialEvent::PathChanged {
+        link: LinkHandle(link),
+        path,
+        now_ms,
+    }
+}
+
+/// Rule 8, D16 (model: `NoMutualDuplicateClose` stays true): a path move,
+/// including `DirectDown`, is NOT a close. The link stays, nothing is
+/// redialled, no backoff starts, and a later real close backs off from a clean
+/// count.
+#[test]
+fn a_path_move_and_direct_down_are_not_a_close() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(heard(2, 0));
+    x.on(dial_ok(2, 1));
+    x.on(attr(2, 10, true, 2));
+    let a = x.on(path(10, PathKind::Direct, 100));
+    assert!(closes(&a).is_empty() && dials(&a).is_empty());
+    let a = x.on(path(10, PathKind::Forwarded { hops: 2 }, 200));
+    assert!(closes(&a).is_empty() && dials(&a).is_empty(), "DirectDown");
+    for t in [1_000, 100_000, 10_000_000] {
+        assert!(dials(&x.on(DialEvent::Tick { now_ms: t })).is_empty());
+    }
+    assert_eq!(x.links(), vec![(LinkHandle(10), d(2))]);
+    // A path event for a link nobody holds is ignored.
+    assert!(closes(&x.on(path(99, PathKind::Direct, 300))).is_empty());
+    // No backoff was started by any of it: a real close after a stable run
+    // redials at the base delay.
+    let a = x.on(closed(10, 10_000_000));
+    let w = wake(&a).unwrap() - 10_000_000;
+    assert!((800..=1_200).contains(&w), "{w}");
+}
+
+/// Rule 8, D16 (model: `BothEndsKeepTheSameLink`): the ruled tie-breaks stay
+/// whatever the paths: a direct link does not beat a lower dialler hash, and
+/// does not beat a lower link id from the same dialler.
+#[test]
+fn a_direct_path_does_not_override_the_ruled_tie_breaks() {
+    // Different diallers: node 1 dialled X (relayed), node 2 dialled Y
+    // (direct). The lower dialler is node 1, so X is kept at node 1.
+    let mut a = Dialer::new(d(1), cfg());
+    a.on(attr(2, 10, true, 5));
+    a.on(path(10, PathKind::Forwarded { hops: 2 }, 6));
+    let out = a.on(attr(2, 11, false, 7));
+    assert_eq!(closes(&out), vec![(LinkHandle(11), DUPLICATE_LINK)]);
+    assert_eq!(a.links(), vec![(LinkHandle(10), d(2))]);
+    // And at node 2, which holds the direct one as its own dial: still X.
+    let mut b = Dialer::new(d(2), cfg());
+    b.on(attr(1, 21, true, 5));
+    b.on(path(21, PathKind::Direct, 6));
+    let out = b.on(attr(1, 20, false, 7));
+    assert_eq!(
+        closes(&out),
+        vec![(LinkHandle(21), DUPLICATE_LINK)],
+        "the direct link loses to the lower dialler"
+    );
+    assert_eq!(b.links(), vec![(LinkHandle(20), d(1))]);
+    // Same dialler: the lower link id wins even when the other is direct.
+    let (low, high) = ([1u8; 16], [2u8; 16]);
+    let mut c = Dialer::new(d(1), cfg());
+    c.on(attr_id(2, 30, high, true, 5));
+    c.on(path(30, PathKind::Direct, 6));
+    let out = c.on(attr_id(2, 31, low, true, 7));
+    assert_eq!(closes(&out), vec![(LinkHandle(30), DUPLICATE_LINK)]);
+}
+
+/// Rule 8, D16: only where the ruled rules leave a tie does a direct link win;
+/// a tie between two links with nothing to tell them keeps the first.
+#[test]
+fn a_direct_link_wins_only_a_tie_the_ruled_rules_leave() {
+    let id = [5u8; 16];
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(attr_id(2, 10, id, true, 5));
+    x.on(path(10, PathKind::Direct, 6));
+    let out = x.on(attr_id(2, 11, id, true, 7));
+    assert_eq!(
+        closes(&out),
+        vec![(LinkHandle(11), DUPLICATE_LINK)],
+        "direct stays"
+    );
+    let mut y = Dialer::new(d(1), cfg());
+    y.on(attr_id(2, 10, id, true, 5));
+    let out = y.on(attr_id(2, 11, id, true, 7));
+    assert_eq!(
+        closes(&out),
+        vec![(LinkHandle(11), DUPLICATE_LINK)],
+        "first stays"
+    );
+}
+
+/// Rule 8: at capacity an unwanted link goes before a wanted one, and among
+/// the wanted a relayed link goes before a direct one even when the direct
+/// one was wanted less recently. A preferred link is never evicted.
+#[test]
+fn at_capacity_a_relayed_link_is_evicted_before_a_direct_one_of_the_same_want() {
+    let mut c = cfg();
+    c.max_links = 4;
+    c.prefer = vec![d(9)];
+    let mut x = Dialer::new(d(1), c);
+    x.on(attr(9, 90, true, 1));
+    // Wanted 2 first (the stalest), direct; wanted 3 later, relayed.
+    x.on(DialEvent::WantPeer { destination: d(2) });
+    x.on(attr(2, 20, true, 2));
+    x.on(path(20, PathKind::Direct, 3));
+    x.on(DialEvent::WantPeer { destination: d(3) });
+    x.on(attr(3, 30, true, 4));
+    x.on(path(30, PathKind::Forwarded { hops: 2 }, 5));
+    // An unwanted inbound link, under capacity.
+    x.on(attr(7, 70, false, 6));
+    assert_eq!(x.links().len(), 4);
+    // A wanted peer arrives: the unwanted link goes first.
+    x.on(DialEvent::WantPeer { destination: d(5) });
+    let out = x.on(attr(5, 50, true, 7));
+    assert_eq!(closes(&out), vec![(LinkHandle(70), EVICTED)]);
+    // Another: now the relayed one goes, not the stale direct one.
+    x.on(DialEvent::WantPeer { destination: d(6) });
+    let out = x.on(attr(6, 60, true, 8));
+    assert_eq!(closes(&out), vec![(LinkHandle(30), EVICTED)]);
+    let kept: Vec<u64> = x.links().iter().map(|(h, _)| h.0).collect();
+    assert_eq!(kept, vec![20, 50, 60, 90]);
+}

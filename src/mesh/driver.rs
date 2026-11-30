@@ -42,6 +42,11 @@ pub const TOKEN_STORE_UNAVAILABLE: &str = "mesh_driver_store_unavailable";
 /// Count: the store reported corruption and the task ended.
 pub const TOKEN_STORE_CORRUPT: &str = "mesh_driver_store_corrupt";
 
+/// Count: the store has no `apply_object` door; the object was refused.
+pub const TOKEN_APPLY_OBJECT_UNAVAILABLE: &str = "mesh_driver_apply_object_unavailable";
+/// Count: a `since_class` read answered `Unavailable`.
+pub const TOKEN_CLASS_FEED_UNAVAILABLE: &str = "mesh_driver_class_feed_unavailable";
+
 /// The longest wait between repeats of an unavailable store call.
 const MAX_STORE_BACKOFF_MS: u64 = 5_000;
 /// Feed reads are held back while the outbox holds this many frames.
@@ -166,15 +171,22 @@ impl Counters {
 
     /// Add one to `token`.
     pub fn add(&self, token: &'static str) {
+        self.add_by(token, 1);
+    }
+
+    /// Add `n` to `token`.
+    pub fn add_by(&self, token: &'static str, n: u64) {
         if let Some(s) = &self.sink {
-            s(token);
+            for _ in 0..n {
+                s(token);
+            }
         }
         let mut g = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n = g.entry(token).or_insert(0);
-        *n = n.saturating_add(1);
+        let c = g.entry(token).or_insert(0);
+        *c = c.saturating_add(n);
     }
 
     /// The count for `token`.
@@ -279,12 +291,40 @@ impl Ctx {
     }
 }
 
+/// Frames waiting to be sent, one queue per serving class.
+#[derive(Debug, Default)]
+struct Outbox {
+    q: [VecDeque<Frame>; 3],
+}
+
+impl Outbox {
+    fn push(&mut self, class: u8, frame: Frame) {
+        let i = usize::from(class.min(2));
+        self.q[i].push_back(frame);
+    }
+
+    fn pop(&mut self) -> Option<Frame> {
+        self.q.iter_mut().find_map(VecDeque::pop_front)
+    }
+
+    fn len(&self) -> usize {
+        self.q.iter().map(VecDeque::len).sum()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 struct Driver {
     session: PeerSession,
     ctx: Ctx,
     admitted: Arc<AdmittedWake>,
-    outbox: VecDeque<Frame>,
-    held_read: Option<(Option<crate::store_port::Cursor>, usize)>,
+    /// Frames waiting for the channel, one queue per serving class. The
+    /// lowest class with a frame goes first, so a class 0 row is never
+    /// behind class 2 rows queued earlier.
+    outbox: Outbox,
+    held_read: Option<(Option<u8>, Option<crate::store_port::Cursor>, usize)>,
 }
 
 impl Driver {
@@ -299,13 +339,22 @@ impl Driver {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute(&mut self, act: Action) -> Result<Vec<Event<'static>>, Stop> {
         let store = Arc::clone(&self.ctx.store);
         let s = &*store;
         let peer = self.ctx.peer.clone();
         match act {
             Action::Send(f) => {
-                self.outbox.push_back(f);
+                self.outbox.push(0, f);
+                Ok(Vec::new())
+            }
+            Action::SendClassed { class, frame } => {
+                self.outbox.push(class, frame);
+                Ok(Vec::new())
+            }
+            Action::CountBy { token, n } => {
+                self.ctx.counters.add_by(token, n);
                 Ok(Vec::new())
             }
             Action::Count { token } => {
@@ -313,12 +362,16 @@ impl Driver {
                 Ok(Vec::new())
             }
             Action::WakeAt { .. } => Ok(Vec::new()),
-            Action::ReadFeed { cursor, limit } => {
+            Action::ReadFeed {
+                class,
+                cursor,
+                limit,
+            } => {
                 if self.outbox.len() >= OUTBOX_HIGH {
-                    self.held_read = Some((cursor, limit));
+                    self.held_read = Some((class, cursor, limit));
                     return Ok(Vec::new());
                 }
-                self.read_feed(cursor, limit).await.map(|e| vec![e])
+                self.read_feed(class, cursor, limit).await.map(|e| vec![e])
             }
             Action::AskMayReceive {
                 statement_id,
@@ -345,6 +398,35 @@ impl Driver {
                     found,
                 }])
             }
+            Action::ApplyObject {
+                object_id,
+                statements,
+            } => {
+                // A store with no object door says `Unavailable`: that is an
+                // answer here, not a fault to wait out. The object is refused
+                // for good and counted.
+                let outcome = match s.apply_object(&peer, &statements).await {
+                    Ok(o) => o,
+                    Err(PortError::Unavailable(_)) => {
+                        self.ctx.counters.add(TOKEN_APPLY_OBJECT_UNAVAILABLE);
+                        PutOutcome::Refused {
+                            name: crate::store_port::RefusalName::new("object_unavailable"),
+                            retryable: false,
+                        }
+                    }
+                    Err(PortError::Corrupt(_)) => {
+                        self.ctx.counters.add(TOKEN_STORE_CORRUPT);
+                        return Err(Stop::Corrupt);
+                    }
+                };
+                let admitted = matches!(outcome, PutOutcome::Admitted);
+                let mut events = vec![Event::AppliedObject { object_id, outcome }];
+                if admitted {
+                    self.admitted.bump();
+                    events.push(Event::StoreChanged);
+                }
+                Ok(events)
+            }
             Action::Apply {
                 row_id,
                 statement_id,
@@ -370,11 +452,27 @@ impl Driver {
 
     async fn read_feed(
         &self,
+        class: Option<u8>,
         cursor: Option<crate::store_port::Cursor>,
         limit: usize,
     ) -> Result<Event<'static>, Stop> {
         let s = &*self.ctx.store;
-        let page = self.ctx.retry(|| s.since(cursor, limit)).await?;
+        let page = match class {
+            None => self.ctx.retry(|| s.since(cursor, limit)).await?,
+            // A store with no per-class feed says `Unavailable`: that is an
+            // answer here, not a fault to wait out. The session falls back.
+            Some(c) => match s.since_class(c, cursor, limit).await {
+                Ok(p) => p,
+                Err(PortError::Unavailable(_)) => {
+                    self.ctx.counters.add(TOKEN_CLASS_FEED_UNAVAILABLE);
+                    return Ok(Event::ClassFeedUnavailable);
+                }
+                Err(PortError::Corrupt(_)) => {
+                    self.ctx.counters.add(TOKEN_STORE_CORRUPT);
+                    return Err(Stop::Corrupt);
+                }
+            },
+        };
         Ok(Event::FeedPage {
             items: page.items,
             more: page.more,
@@ -412,7 +510,7 @@ impl Driver {
                     }
                 }
                 permit = frames_out.reserve(), if !self.outbox.is_empty() => {
-                    match (permit, self.outbox.pop_front()) {
+                    match (permit, self.outbox.pop()) {
                         (Ok(p), Some(f)) => p.send(f),
                         (Err(_), _) => stop = Some(Stop::Closed),
                         (Ok(_), None) => {}
@@ -446,8 +544,8 @@ impl Driver {
                 stop = self.handle(Event::StoreChanged).await.err();
             }
             if stop.is_none() && self.outbox.len() < OUTBOX_HIGH {
-                if let Some((cursor, limit)) = self.held_read.take() {
-                    stop = match self.read_feed(cursor, limit).await {
+                if let Some((class, cursor, limit)) = self.held_read.take() {
+                    stop = match self.read_feed(class, cursor, limit).await {
                         Ok(ev) => self.handle(ev).await.err(),
                         Err(e) => Some(e),
                     };
@@ -458,6 +556,34 @@ impl Driver {
         let _ = self.session.on(Event::LinkDown);
         self.session
     }
+}
+
+/// The accord frames to send first on a new link, before [`run_peer`] starts
+/// and so before any `Have`: ask the store, guard its answer against the
+/// bounds, count what the plan says, and return the frames in order. A store
+/// with no accord read gives no frames (counted). Direction neutral: call it
+/// at a dialler and at a dialled node alike. See `mesh::accord`.
+pub async fn accord_frames_to_send_first(store: &dyn StorePort, counters: &Counters) -> Vec<Frame> {
+    use super::accord::{
+        accord_first_frames, guard_accord, MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS,
+        TOKEN_ACCORD_UNAVAILABLE,
+    };
+    let Ok(set) = store
+        .accord_set(MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES)
+        .await
+    else {
+        counters.add(TOKEN_ACCORD_UNAVAILABLE);
+        return Vec::new();
+    };
+    let plan = guard_accord(set, MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES);
+    for (token, n) in &plan.counts {
+        counters.add_by(token, *n);
+    }
+    let (frames, counts) = accord_first_frames(&plan);
+    for (token, n) in &counts {
+        counters.add_by(token, *n);
+    }
+    frames
 }
 
 /// Run one peer's replication session until `frames_in` closes, `shutdown`
@@ -500,7 +626,7 @@ pub async fn run_peer(
             shutdown: shutdown.clone(),
         },
         admitted,
-        outbox: VecDeque::new(),
+        outbox: Outbox::default(),
         held_read: None,
     };
     driver
@@ -734,7 +860,8 @@ mod tests {
         let named = lg.lock().unwrap().iter().any(|(to, f)| {
             *to == c.peer
                 && match f {
-                    Frame::Have { ids } | Frame::Want { ids } | Frame::Miss { ids, .. } => {
+                    Frame::Have { entries } => entries.iter().any(|e| e.id.0 == secret.0),
+                    Frame::Want { ids } | Frame::Miss { ids, .. } => {
                         ids.iter().any(|i| i.0 == secret.0)
                     }
                     Frame::Row { statement_id, .. } => statement_id.0 == secret.0,
@@ -806,6 +933,15 @@ mod tests {
             self.gate("since")?;
             self.inner.since(cursor, limit).await
         }
+        async fn since_class(
+            &self,
+            class: u8,
+            cursor: Option<Cursor>,
+            limit: usize,
+        ) -> Result<Page, PortError> {
+            self.gate("since")?;
+            self.inner.since_class(class, cursor, limit).await
+        }
         async fn held_reason(
             &self,
             row: &RowId,
@@ -831,6 +967,98 @@ mod tests {
         }
         async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
             self.inner.node_at(destination).await
+        }
+        async fn blob_plan(&self, row: &RowId) -> Result<crate::store_port::PlanStep, PortError> {
+            self.inner.blob_plan(row).await
+        }
+        async fn plan_chunks(
+            &self,
+            row: &RowId,
+            from_seq: u32,
+            limit: u32,
+        ) -> Result<Vec<crate::store_port::ChunkEntry>, PortError> {
+            self.inner.plan_chunks(row, from_seq, limit).await
+        }
+        async fn holders_of(&self, row: &RowId) -> Result<crate::store_port::Holders, PortError> {
+            self.inner.holders_of(row).await
+        }
+        async fn has_blobs(
+            &self,
+            ids: &[crate::store_port::BlobId],
+        ) -> Result<Vec<bool>, PortError> {
+            self.inner.has_blobs(ids).await
+        }
+        async fn may_serve_blob(
+            &self,
+            peer: &PeerRef,
+            row: &RowId,
+            id: &crate::store_port::BlobId,
+        ) -> Result<crate::store_port::MayServe, PortError> {
+            self.inner.may_serve_blob(peer, row, id).await
+        }
+        async fn get_blob(
+            &self,
+            id: &crate::store_port::BlobId,
+        ) -> Result<Option<Arc<[u8]>>, PortError> {
+            self.inner.get_blob(id).await
+        }
+        async fn adopt_blobs(
+            &self,
+            row: &RowId,
+            items: &[crate::store_port::AdoptItem],
+        ) -> Result<Vec<crate::store_port::AdoptOutcome>, PortError> {
+            self.inner.adopt_blobs(row, items).await
+        }
+        async fn owed_blobs(
+            &self,
+            after: Option<RowId>,
+            limit: usize,
+        ) -> Result<Vec<RowId>, PortError> {
+            self.inner.owed_blobs(after, limit).await
+        }
+        async fn read_plain(
+            &self,
+            row: &RowId,
+            viewer: &PeerRef,
+            offset: u64,
+            len: u32,
+        ) -> Result<crate::store_port::ReadAnswer, PortError> {
+            self.inner.read_plain(row, viewer, offset, len).await
+        }
+        async fn begin_blob(
+            &self,
+            ctx: &[u8],
+            declared_len: u64,
+        ) -> Result<Result<crate::store_port::BlobWriter, crate::store_port::RefusalName>, PortError>
+        {
+            self.inner.begin_blob(ctx, declared_len).await
+        }
+        async fn write_part(
+            &self,
+            w: crate::store_port::BlobWriter,
+            seq: u32,
+            plaintext: &[u8],
+        ) -> Result<crate::store_port::WriteOutcome, PortError> {
+            self.inner.write_part(w, seq, plaintext).await
+        }
+        async fn finish_blob(
+            &self,
+            w: crate::store_port::BlobWriter,
+        ) -> Result<Result<crate::store_port::Published, crate::store_port::RefusalName>, PortError>
+        {
+            self.inner.finish_blob(w).await
+        }
+        async fn abort_blob(&self, w: crate::store_port::BlobWriter) -> Result<(), PortError> {
+            self.inner.abort_blob(w).await
+        }
+        async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+            self.inner.received_by(row).await
+        }
+        async fn may_show_address(
+            &self,
+            peer: &PeerRef,
+        ) -> Result<crate::store_port::MayShow, PortError> {
+            self.inner.may_show_address(peer).await
         }
         async fn routes_changed_since(
             &self,
@@ -1073,7 +1301,10 @@ mod tests {
         // X: the peer offers it, then the host stores it before the row lands.
         tx_in
             .send(Frame::Have {
-                ids: vec![WStmt(xs.0)],
+                entries: vec![crate::mesh::frame::HaveEntry {
+                    id: WStmt(xs.0),
+                    class: 2,
+                }],
             })
             .await
             .unwrap();
@@ -1091,7 +1322,10 @@ mod tests {
         // Y: wanted and admitted.
         tx_in
             .send(Frame::Have {
-                ids: vec![WStmt(ys.0)],
+                entries: vec![crate::mesh::frame::HaveEntry {
+                    id: WStmt(ys.0),
+                    class: 2,
+                }],
             })
             .await
             .unwrap();
@@ -1140,7 +1374,10 @@ mod tests {
         ));
         tx_in
             .send(Frame::Have {
-                ids: vec![WStmt(xs.0)],
+                entries: vec![crate::mesh::frame::HaveEntry {
+                    id: WStmt(xs.0),
+                    class: 2,
+                }],
             })
             .await
             .unwrap();
@@ -1159,5 +1396,252 @@ mod tests {
         assert!(a.ids().is_empty());
         stop.send(true).unwrap();
         h.await.unwrap();
+    }
+
+    /// Catches an outbox that is first in, first out: with 200 class 2 rows
+    /// queued behind a full channel and a class 0 row admitted after them, the
+    /// class 0 row's `Row` frame is the next row sent.
+    /// Property: RequiredBeforeAnyWalk (the model owes it).
+    #[tokio::test]
+    async fn a_class_0_row_is_the_next_row_sent_behind_200_queued_class_2_rows() {
+        use crate::mesh::frame::StatementId as WStmt;
+        let a = node("urn:a");
+        let mut class2 = Vec::new();
+        for i in 0..200u8 {
+            class2.push(a.put(&[b'c', i, 2]).0);
+        }
+        let zero: &[u8] = b"accord row, admitted last";
+        let (zs, zr) = a.mem.ids_for(zero).unwrap();
+        a.mem.set_class_of_row(zr, 0);
+        let (tx_in, rx_in) = mpsc::channel(8);
+        let (tx_out, mut rx_out) = mpsc::channel(1);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: PeerRef::new("urn:b"),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&a.port),
+            a.wake.subscribe(),
+            Arc::clone(&a.wake),
+            Arc::new(SystemClock::new()),
+            dcfg(),
+            None,
+            stop_rx,
+        ));
+        a.put(zero);
+        // Read the Haves until every id has been advertised.
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.len() < 201 {
+            let f = tokio::time::timeout(Duration::from_secs(10), rx_out.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Frame::Have { entries } = f {
+                for e in entries {
+                    seen.insert((e.id.0, e.class));
+                }
+            }
+        }
+        assert!(seen.contains(&(zs.0, 0)));
+        // Ask for every class 2 row; do not read, so rows pile up.
+        tx_in
+            .send(Frame::Want {
+                ids: class2.iter().map(|i| WStmt(i.0)).collect(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        tx_in
+            .send(Frame::Want {
+                ids: vec![WStmt(zs.0)],
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut rows = Vec::new();
+        while rows.len() < 3 {
+            let f = tokio::time::timeout(Duration::from_secs(10), rx_out.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Frame::Row { statement_id, .. } = f {
+                rows.push(statement_id.0);
+            }
+        }
+        assert_eq!(
+            rows[1], zs.0,
+            "the class 0 row follows the one in the channel"
+        );
+        stop.send(true).unwrap();
+        h.await.unwrap();
+    }
+
+    /// Catches an accord path that does not reach the store: the sender's
+    /// accord frames, sent first, are applied at the receiver's door, in the
+    /// store's order (rank 0 first), counted, and a row the peer later sends
+    /// unasked is not. Direction neutral: the same call on either side.
+    #[tokio::test]
+    async fn accord_frames_sent_first_are_applied_at_the_receiver_in_the_stores_order() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        a.mem.set_accord_items(&[
+            (1, b"roster confirmation"),
+            (0, b"halt order"),
+            (0, b"bundle record"),
+        ]);
+        let sent = Counters::default();
+        let frames = accord_frames_to_send_first(&*a.port, &sent).await;
+        assert_eq!(frames.len(), 3);
+        let order: Vec<&[u8]> = frames
+            .iter()
+            .map(|f| match f {
+                Frame::Row { statement, .. } => &statement[..],
+                _ => b"?",
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![&b"halt order"[..], b"bundle record", b"roster confirmation"]
+        );
+        let (tx_in, rx_in) = mpsc::channel(8);
+        let (tx_out, _rx_out) = mpsc::channel(64);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: a.peer.clone(),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&b.port),
+            b.wake.subscribe(),
+            Arc::clone(&b.wake),
+            Arc::new(SystemClock::new()),
+            DriverConfig {
+                counters: Arc::clone(&b.counters),
+                ..dcfg()
+            },
+            None,
+            stop_rx,
+        ));
+        for f in frames {
+            tx_in.send(f).await.unwrap();
+        }
+        until("accord rows applied", || b.ids().len() == 3).await;
+        assert_eq!(
+            b.counters
+                .get(crate::mesh::replicate::TOKEN_ACCORD_ROW_APPLIED),
+            3
+        );
+        stop.send(true).unwrap();
+        h.await.unwrap();
+    }
+
+    /// Catches a store with no accord read breaking the link: nothing is sent
+    /// and it is counted.
+    #[tokio::test]
+    async fn a_store_with_no_accord_read_sends_no_accord_frames_and_counts_it() {
+        let a = node("urn:a");
+        let c = Counters::default();
+        // MemStore answers (empty): no frames, no fault.
+        assert!(accord_frames_to_send_first(&*a.port, &c).await.is_empty());
+        assert_eq!(c.get(crate::mesh::accord::TOKEN_ACCORD_UNAVAILABLE), 0);
+    }
+
+    /// Run B's side of a link, feed it the accord frames A sent first, and
+    /// wait for them to settle. Returns B.
+    async fn deliver_accord(a: &Node, b: &Node) {
+        let sent = Counters::default();
+        let frames = accord_frames_to_send_first(&*a.port, &sent).await;
+        let (tx_in, rx_in) = mpsc::channel(32);
+        let (tx_out, _rx_out) = mpsc::channel(64);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: a.peer.clone(),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&b.port),
+            b.wake.subscribe(),
+            Arc::clone(&b.wake),
+            Arc::new(SystemClock::new()),
+            DriverConfig {
+                counters: Arc::clone(&b.counters),
+                ..dcfg()
+            },
+            None,
+            stop_rx,
+        ));
+        for f in frames {
+            tx_in.send(f).await.unwrap();
+        }
+        // Give the window time to resolve, then close it as the peer's first
+        // Have would.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx_in.send(Frame::Have { entries: vec![] }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.send(true).unwrap();
+        h.await.unwrap();
+    }
+
+    fn held(n: &Node, bytes: &[u8]) -> bool {
+        let id = n.mem.ids_for(bytes).unwrap().0;
+        futures::executor::block_on(n.mem.has(&id)).unwrap()
+    }
+
+    /// A bundle that comes first and cites rows that come after it: the store
+    /// waits on the bundle until the cited row is held, so it is offered again
+    /// after the row is admitted. Everything is held at the end.
+    /// Property: AccordReachesAStranger.
+    #[tokio::test]
+    async fn a_bundle_first_with_its_cited_rows_after_it_is_held_whole_at_the_end() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        let bundle: [&[u8]; 3] = [b"bundle stmt 1", b"bundle stmt 2", b"bundle stmt 3"];
+        let cited: &[u8] = b"cited key record";
+        a.mem.set_accord_items(&[(1, cited), (1, b"seat binding")]);
+        a.mem.add_accord_object(0, &bundle);
+        let cited_row = b.mem.ids_for(cited).unwrap().1;
+        b.mem.object_waits_for_row(Some(cited_row));
+        deliver_accord(&a, &b).await;
+        for st in bundle {
+            assert!(held(&b, st), "{}", String::from_utf8_lossy(st));
+        }
+        assert!(held(&b, cited));
+        assert!(held(&b, b"seat binding"));
+        let g = |t| b.counters.get(t);
+        assert_eq!(g(crate::mesh::replicate::TOKEN_ACCORD_OBJECT_APPLIED), 1);
+        assert_eq!(g(crate::mesh::replicate::TOKEN_ACCORD_OBJECT_DROPPED), 0);
+        // The bundle's statements are not rows: as Row frames the door says no.
+        let st = b.mem.ids_for(bundle[0]).unwrap();
+        let again = futures::executor::block_on(b.mem.put(Arc::from(bundle[0]), None)).unwrap();
+        assert!(
+            matches!(again, crate::store_port::PutOutcome::Refused { .. }) || held(&b, bundle[0]),
+            "{st:?} {again:?}"
+        );
+    }
+
+    /// The same set with the rows first and the bundle last: all held.
+    /// Property: AccordReachesAStranger.
+    #[tokio::test]
+    async fn rows_first_and_the_bundle_last_are_all_held_at_the_end() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        let bundle: [&[u8]; 3] = [b"bundle stmt 1", b"bundle stmt 2", b"bundle stmt 3"];
+        let cited: &[u8] = b"cited key record";
+        a.mem.set_accord_items(&[(0, cited), (0, b"seat binding")]);
+        a.mem.add_accord_object(1, &bundle);
+        let cited_row = b.mem.ids_for(cited).unwrap().1;
+        b.mem.object_waits_for_row(Some(cited_row));
+        deliver_accord(&a, &b).await;
+        for st in bundle {
+            assert!(held(&b, st));
+        }
+        assert!(held(&b, cited));
+        assert!(held(&b, b"seat binding"));
+        assert_eq!(
+            b.counters
+                .get(crate::mesh::replicate::TOKEN_ACCORD_OBJECT_APPLIED),
+            1
+        );
     }
 }

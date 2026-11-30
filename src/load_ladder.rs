@@ -213,7 +213,7 @@ impl ServiceTier {
 /// from fields the flow is already routed on (L-R2), never from a body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FlowClass {
-    /// KEX, route fetch, path requests, first contact, push-to-wake, C3.
+    /// Path requests, first contact, push-to-wake, C3.
     Control,
     /// Revocations of every kind.
     Revocation,
@@ -226,7 +226,7 @@ pub enum FlowClass {
     ChatAndContacts,
     /// Every other replication round to a non-obligation peer.
     OrdinaryRound,
-    /// Blob and file transfer for non-owner peers; the durability pass.
+    /// Blob and file transfer for non-owner peers.
     Bulk,
     /// Audio on a leg this node relays (member relay or forwarder).
     RelayedAudio,

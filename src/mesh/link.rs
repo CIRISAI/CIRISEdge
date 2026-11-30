@@ -47,6 +47,8 @@ pub enum LinkEvent {
     Closed {
         /// The link.
         link: LinkHandle,
+        /// Why, as far as the layer knows.
+        reason: CloseReason,
     },
     /// A destination announced itself.
     Announce {
@@ -55,6 +57,177 @@ pub enum LinkEvent {
         /// What it announced.
         app_data: Vec<u8>,
     },
+    /// The peer asked to take this link direct. Answer with
+    /// [`LinkLayer::answer_direct`] within 5 seconds or the layer refuses it.
+    DirectRequested {
+        /// The link.
+        link: LinkHandle,
+    },
+    /// The link moved onto a punched path.
+    DirectUp {
+        /// The link.
+        link: LinkHandle,
+        /// Whether this end proposed the upgrade.
+        proposed: bool,
+        /// The link's new (lower) part size.
+        part_size: usize,
+    },
+    /// An upgrade ended without a direct path. The link is untouched.
+    DirectFailed {
+        /// The link.
+        link: LinkHandle,
+        /// Why.
+        failure: DirectFailure,
+        /// Whether this end proposed it.
+        proposed: bool,
+    },
+    /// The punched path went down. The link is back on its relayed path.
+    DirectDown {
+        /// The link.
+        link: LinkHandle,
+    },
+}
+
+/// Why an upgrade to a direct path ended without one (leviculum's failure,
+/// mapped 1:1). [`Self::token`] is the telemetry name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectFailure {
+    /// The peer refused, with this reason byte.
+    Rejected(u8),
+    /// The facilitator did not answer this node's probe.
+    ProbeFailed,
+    /// The peer stopped answering partway through.
+    Timeout,
+    /// No punch frame got through (symmetric NAT or a firewall).
+    PunchFailed,
+    /// Both ends proposed at once and the other's proposal won.
+    Glare,
+    /// The punched interface went down before the link moved onto it.
+    InterfaceLost,
+    /// The link waited on a transfer too long to move.
+    HeldTooLong,
+    /// The peer left the direct path while this end waited.
+    PeerFellBack,
+}
+
+impl DirectFailure {
+    /// The stable telemetry token, prefixed `direct_failed_`.
+    #[must_use]
+    pub const fn token(&self) -> &'static str {
+        match self {
+            Self::Rejected(_) => "direct_failed_rejected",
+            Self::ProbeFailed => "direct_failed_probe_failed",
+            Self::Timeout => "direct_failed_timeout",
+            Self::PunchFailed => "direct_failed_punch_failed",
+            Self::Glare => "direct_failed_glare",
+            Self::InterfaceLost => "direct_failed_interface_lost",
+            Self::HeldTooLong => "direct_failed_held_too_long",
+            Self::PeerFellBack => "direct_failed_peer_fell_back",
+        }
+    }
+}
+
+/// Why an interface could not be set up. [`Self::token`] is the telemetry name.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InterfaceError {
+    /// A device the interface opens (a serial port, an RNode) does not exist.
+    #[error("interface {interface}: device {path} does not exist")]
+    DeviceMissing {
+        /// Which kind of interface.
+        interface: &'static str,
+        /// The path that was not found.
+        path: String,
+    },
+    /// A parameter is out of range.
+    #[error("interface {interface}: {what}")]
+    Invalid {
+        /// Which kind of interface.
+        interface: &'static str,
+        /// What is wrong.
+        what: String,
+    },
+    /// Two interfaces cannot run on one node.
+    #[error("interface conflict: {0}")]
+    Conflict(&'static str),
+}
+
+impl InterfaceError {
+    /// The stable telemetry token, prefixed `link_interface_`.
+    #[must_use]
+    pub const fn token(&self) -> &'static str {
+        match self {
+            Self::DeviceMissing { .. } => "link_interface_device_missing",
+            Self::Invalid { .. } => "link_interface_invalid",
+            Self::Conflict(_) => "link_interface_conflict",
+        }
+    }
+}
+
+/// What a link rides on, for the pacer and the shaper.
+///
+/// # The contract of an unknown rate
+///
+/// `bitrate_bps` is `Some(n)` when the layer was TOLD the carrier's rate (a
+/// radio, a serial line, an interface configured with a bitrate), and `None`
+/// when it makes no claim. `None` is never read as unlimited and never as
+/// zero: a consumer with no rate to go on falls back to its own measurement
+/// (the budget's estimate from the egress queue) or to its default, exactly as
+/// it does when no budget is in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkProfile {
+    /// The carrier's bitrate in bits per second, where the layer knows it
+    /// (a radio, a serial line). `None` is no claim: see the type's contract.
+    pub bitrate_bps: Option<u64>,
+    /// The largest message part the link carries without fragmenting.
+    pub mtu: usize,
+    /// Whether the carrier is half duplex (a radio): it cannot send and
+    /// receive at once, so a quiet moment is worth keeping.
+    pub half_duplex: bool,
+}
+
+/// A peer's Reticulum public keys, as its signed route row carries them.
+/// Together they fix its identity, and with the application name and aspects
+/// its destination hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerKeys {
+    /// The X25519 public key.
+    pub reticulum_x25519: [u8; 32],
+    /// The Ed25519 public key.
+    pub reticulum_ed25519: [u8; 32],
+}
+
+/// Why a link closed, as the layer knows it. [`Self::token`] is the telemetry
+/// name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    /// The peer closed it.
+    PeerClosed,
+    /// This node closed it (a call to [`LinkLayer::close`]).
+    LocalClose,
+    /// The layer's reaper closed it: no traffic for the idle bound.
+    IdleReap,
+    /// The stall guard closed it: its Channel landed nothing.
+    StallGuard,
+    /// The node no longer held the link and the layer let the record go.
+    Vanished,
+    /// The layer cannot say: a timeout, a failed proof, a removed interface,
+    /// or a close forced from outside.
+    Unknown,
+}
+
+impl CloseReason {
+    /// The stable telemetry token, prefixed `link_closed_`.
+    #[must_use]
+    pub const fn token(&self) -> &'static str {
+        match self {
+            Self::PeerClosed => "link_closed_peer",
+            Self::LocalClose => "link_closed_local",
+            Self::IdleReap => "link_closed_idle",
+            Self::StallGuard => "link_closed_stall",
+            Self::Vanished => "link_closed_vanished",
+            Self::Unknown => "link_closed_unknown",
+        }
+    }
 }
 
 /// Every refusal of a link layer. [`Self::token`] is the telemetry name.
@@ -75,6 +248,20 @@ pub enum LinkError {
     /// A message over [`MAX_MESSAGE`].
     #[error("link: message too large")]
     MessageTooLarge,
+    /// The keys given for a destination do not make that destination.
+    #[error("link: the keys do not hash to the destination")]
+    IdentityMismatch,
+    /// An interface could not be set up.
+    #[error("link: {0}")]
+    Interface(InterfaceError),
+    /// The layer does not do this (direct links, in the in-memory layer by
+    /// default).
+    #[error("link: unsupported")]
+    Unsupported,
+    /// The link's part size fell while a message was being cut. Nothing was
+    /// delivered whole. Send the message again: the link is open.
+    #[error("link: path changed")]
+    PathChanged,
     /// The link stopped taking a fragment for too long.
     #[error("link: send stalled")]
     SendStalled,
@@ -93,6 +280,10 @@ impl LinkError {
             Self::DialTimeout => "link_dial_timeout",
             Self::Closed => "link_closed",
             Self::MessageTooLarge => "link_message_too_large",
+            Self::IdentityMismatch => "link_identity_mismatch",
+            Self::Interface(e) => e.token(),
+            Self::Unsupported => "link_unsupported",
+            Self::PathChanged => "link_path_changed",
             Self::SendStalled => "link_send_stalled",
             Self::Layer(_) => "link_layer_failure",
         }
@@ -172,6 +363,22 @@ pub trait LinkLayer: Send + Sync + 'static {
     /// [`LinkError::DialTimeout`].
     async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError>;
 
+    /// Open a link to a destination whose public keys the caller already holds
+    /// (from its signed route row), so no announce need have been heard. The
+    /// keys are checked against the destination first: keys that do not make
+    /// it are [`LinkError::IdentityMismatch`] and nothing is sent. The default
+    /// is a plain [`Self::dial`], for a layer that has no use for the keys.
+    ///
+    /// # Errors
+    /// [`LinkError::IdentityMismatch`], and those of [`Self::dial`].
+    async fn dial_with_identity(
+        &self,
+        to: &Destination,
+        _keys: &PeerKeys,
+    ) -> Result<LinkHandle, LinkError> {
+        self.dial(to).await
+    }
+
     /// Send one message. Reliable and ordered per link; one call is one
     /// message at the far end, whatever its size up to [`MAX_MESSAGE`].
     ///
@@ -233,6 +440,53 @@ pub trait LinkLayer: Send + Sync + 'static {
     /// (`None` is unpaced), the minimum bits per second the bulk floor
     /// accrues, and the age past which a queued media datagram is dropped.
     fn set_egress(&self, _rate_bps: Option<u64>, _floor_bps: u64, _media_age_bound_ms: u64) {}
+
+    /// Start an upgrade of `link` to a direct path. The outcome arrives as an
+    /// event. Refused, by the layer, when the link is already upgrading, is
+    /// cooling down from a proposal, or no facilitator is set.
+    ///
+    /// # Errors
+    /// [`LinkError::Unsupported`], or [`LinkError::Layer`] with the reason.
+    async fn propose_direct(&self, _link: LinkHandle) -> Result<(), LinkError> {
+        Err(LinkError::Unsupported)
+    }
+
+    /// Answer a [`LinkEvent::DirectRequested`].
+    ///
+    /// # Errors
+    /// [`LinkError::Unsupported`], or [`LinkError::Layer`] when nothing waits
+    /// for an answer.
+    async fn answer_direct(&self, _link: LinkHandle, _accept: bool) -> Result<(), LinkError> {
+        Err(LinkError::Unsupported)
+    }
+
+    /// Move a direct link back onto its relayed path now.
+    ///
+    /// # Errors
+    /// [`LinkError::Unsupported`], or [`LinkError::Layer`] when the link is
+    /// not direct.
+    async fn retire_direct(&self, _link: LinkHandle) -> Result<(), LinkError> {
+        Err(LinkError::Unsupported)
+    }
+
+    /// Whether a punch on `link` may escalate (port prediction, spray). The
+    /// host's decision per link, taken before proposing or answering.
+    fn set_escalation(&self, _link: LinkHandle, _allowed: bool) {}
+
+    /// While on, new messages on `link` are cut at the direct part size, so a
+    /// message cut before an upgrade moves never outgrows the moved link.
+    fn set_upgrade_guard(&self, _link: LinkHandle, _on: bool) {}
+
+    /// What `link` rides on: its carrier's bitrate where known, its part
+    /// size, and whether it is half duplex. The default knows nothing of the
+    /// carrier.
+    fn link_profile(&self, link: LinkHandle) -> LinkProfile {
+        LinkProfile {
+            bitrate_bps: None,
+            mtu: self.part_size(link),
+            half_duplex: false,
+        }
+    }
 
     /// The path `link` travels now. `peer` is the destination the link
     /// reaches.

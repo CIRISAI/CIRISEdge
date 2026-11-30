@@ -1,12 +1,10 @@
 //! CIRISEdge#1025 item 3 — **bytes on the wire, by transport and plane.**
 //!
 //! canonical-1 moved 27 GB in and 63 GB out of its network namespace in 41 h
-//! while `transport_bytes_{in,out}_total` read `{}` and `replication_io`
-//! explained ~9 GB. Those two counters only ever saw the application
-//! envelope (`Edge::send`, `dispatch_inbound`); nothing counted replication,
-//! Reticulum resources, link control, shaping, relayed frames or A/V. This
-//! module is the ledger that makes every byte that crosses an edge interface
-//! land in exactly one `(transport, plane)` cell.
+//! while `transport_bytes_{in,out}_total` read `{}`. Nothing counted
+//! replication, Reticulum resources, link control, shaping, relayed frames or
+//! A/V. This module is the ledger that makes every byte that crosses an edge
+//! interface land in exactly one `(transport, plane)` cell.
 //!
 //! # Two sources, one ledger
 //!
@@ -20,10 +18,8 @@
 //!   carried.
 //! - **Edge's attribution.** Every frame edge hands to a Reticulum link, or
 //!   takes from one, passes the E1 transit seal
-//!   ([`crate::transport::link_seal`]); edge counts it there, classified by its
+//!   ([`crate::mesh::seal`]); edge counts it there, classified by its
 //!   own frame tag ([`classify_link_frame`]) and its lane, in one atomic add.
-//!   HTTP's application bytes are counted where the envelope crosses
-//!   (`Edge::send`, `dispatch_inbound`).
 //!
 //! A snapshot reports, per transport, each attributed plane as counted and
 //! `other` as **interface truth minus everything attributed** (never below the
@@ -39,7 +35,7 @@
 //!
 //! One relaxed `fetch_add` per frame on a fixed array; no lock, no map, no
 //! allocation. The label sets are closed ([`WireTransport::ALL`] ×
-//! [`WirePlane::ALL`] = 11 × 11 cells a direction). No address, IP, port, link
+//! [`WirePlane::ALL`] = 10 × 11 cells a direction). No address, IP, port, link
 //! or peer identifier is ever a key.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,15 +71,13 @@ pub enum WireTransport {
     Auto = 7,
     /// A shared-instance local client.
     Local = 8,
-    /// Edge's HTTP transport.
-    Http = 9,
     /// Any other medium (pipe, host channel, unknown).
-    Other = 10,
+    Other = 9,
 }
 
 impl WireTransport {
     /// Every transport, in index order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Tcp,
         Self::Udp,
         Self::UdpDirect,
@@ -93,7 +87,6 @@ impl WireTransport {
         Self::Ble,
         Self::Auto,
         Self::Local,
-        Self::Http,
         Self::Other,
     ];
     /// How many transports.
@@ -112,7 +105,6 @@ impl WireTransport {
             Self::Ble => "ble",
             Self::Auto => "auto",
             Self::Local => "local",
-            Self::Http => "http",
             Self::Other => "other",
         }
     }
@@ -143,27 +135,26 @@ impl WireTransport {
 /// that is the finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum WirePlane {
-    /// Federation envelopes (`Edge::send` / `dispatch_inbound`), link
-    /// requests and responses, and any edge link frame with no tag of its own.
+    /// Link requests and responses, and any edge link frame with no tag of its
+    /// own.
     Application = 0,
-    /// Replication frames (`CRPL`), on any lane, and the `CFRG` fragments
-    /// that carry them.
+    /// Replication frames (`CHAV`, `CWNT`, `CROW`, `CMIS`), on any lane, and
+    /// the `CFRG` fragments that carry them.
     Replication = 1,
-    /// Reticulum Resource transfers of untagged payloads (envelopes, files).
-    /// A Resource carrying a tagged frame (a `CRPL` Deliver) is counted under
-    /// that frame's plane.
+    /// Reticulum Resource transfers of untagged payloads (files).
+    /// A Resource carrying a tagged frame is counted under that frame's
+    /// plane.
     Resource = 2,
-    /// A/V: link datagrams, frames on an A/V link, and the A/V control tags
-    /// (`CHLO`, `CSKB`, `CALM`).
+    /// A/V: link datagrams, frames on an A/V link, and the A/V control tag
+    /// (`CALM`).
     Av = 3,
     /// A node's identity advertisement: RNS announces (hook) and the
-    /// announce and build-bundle link frames (`CANN`, `CBND`).
+    /// announce link frame (`CANN`).
     Announce = 4,
     /// Path requests and path responses (hook).
     Path = 5,
-    /// Link setup and upkeep: the transit KEX (`CTKX`), pre-seal route fetch
-    /// (`CTKR`/`CTKA`), the shaping offer and referrals (`SHAP`, `SHRF`),
-    /// fragment NAKs (`CNAK`), and — with the hook — link requests, proofs,
+    /// Link setup and upkeep: the shaping offer (`SHAP`), fragment NAKs
+    /// (`CNAK`), and — with the hook — link requests, proofs,
     /// keepalives, identify and close.
     LinkControl = 6,
     /// Frames this node forwards for others: onion layers (`CONP`) and — with
@@ -371,29 +362,25 @@ impl InterfaceFold {
 
 /// Edge's link-frame tags (pinned against their owning modules in the tests).
 mod tag {
-    pub const REPLICATION: [u8; 4] = *b"CRPL";
+    pub const HAVE: [u8; 4] = *b"CHAV";
+    pub const WANT: [u8; 4] = *b"CWNT";
+    pub const ROW: [u8; 4] = *b"CROW";
+    pub const MISS: [u8; 4] = *b"CMIS";
     pub const FRAGMENT: [u8; 4] = *b"CFRG";
     pub const NAK: [u8; 4] = *b"CNAK";
-    pub const HANDSHAKE: [u8; 4] = *b"CTKX";
-    pub const ROUTE_REQUEST: [u8; 4] = *b"CTKR";
-    pub const ROUTE_ANSWER: [u8; 4] = *b"CTKA";
     pub const SHAPING_OFFER: [u8; 4] = *b"SHAP";
     pub const SHAPED_FRAME: [u8; 4] = *b"SHPF";
     pub const SHAPING_CAP: [u8; 4] = *b"SHCP";
-    pub const REFERRAL: [u8; 4] = *b"SHRF";
     pub const ANNOUNCE: [u8; 4] = *b"CANN";
-    pub const PEER_BUNDLE: [u8; 4] = *b"CBND";
     pub const ONION: [u8; 4] = *b"CONP";
-    pub const AV_HELLO: [u8; 4] = *b"CHLO";
-    pub const AV_BINDING: [u8; 4] = *b"CSKB";
     pub const AV_CONTROL: [u8; 4] = *b"CALM";
     /// `magic[4] ‖ msg_id[8] ‖ total u16 ‖ index u16`.
     pub const FRAGMENT_HEADER_LEN: usize = 16;
 }
 
 /// The plane of one edge link frame's PLAINTEXT (after the seal opens, or
-/// before it seals), by its tag. A frame with no tag of its own is an
-/// envelope: `application`. A `CFRG` fragment is resolved through
+/// before it seals), by its tag. A frame with no tag of its own is
+/// `application`. A `CFRG` fragment is resolved through
 /// [`FragmentPlanes`]: its first piece carries the frame's own tag, and the
 /// rest follow it.
 #[must_use]
@@ -403,30 +390,14 @@ pub fn classify_link_frame(plain: &[u8], fragments: &FragmentPlanes) -> WirePlan
     };
     let head: [u8; 4] = [head[0], head[1], head[2], head[3]];
     match head {
-        tag::REPLICATION => WirePlane::Replication,
+        tag::HAVE | tag::WANT | tag::ROW | tag::MISS => WirePlane::Replication,
         tag::FRAGMENT => fragments.classify(plain),
-        tag::NAK
-        | tag::HANDSHAKE
-        | tag::ROUTE_REQUEST
-        | tag::ROUTE_ANSWER
-        | tag::SHAPING_OFFER
-        | tag::SHAPING_CAP
-        | tag::REFERRAL => WirePlane::LinkControl,
+        tag::NAK | tag::SHAPING_OFFER | tag::SHAPING_CAP => WirePlane::LinkControl,
         tag::SHAPED_FRAME => WirePlane::Shaped,
-        tag::ANNOUNCE | tag::PEER_BUNDLE => WirePlane::Announce,
+        tag::ANNOUNCE => WirePlane::Announce,
         tag::ONION => WirePlane::Relay,
-        tag::AV_HELLO | tag::AV_BINDING | tag::AV_CONTROL => WirePlane::Av,
+        tag::AV_CONTROL => WirePlane::Av,
         _ => WirePlane::Application,
-    }
-}
-
-/// The unsealed link frames (the transit KEX parts and the pre-seal route
-/// fetch): `link_control` when tagged so, else `None`.
-#[must_use]
-pub fn unsealed_control(frame: &[u8]) -> Option<WirePlane> {
-    match frame.get(..4)? {
-        b"CTKX" | b"CTKR" | b"CTKA" => Some(WirePlane::LinkControl),
-        _ => None,
     }
 }
 
@@ -578,25 +549,22 @@ mod tests {
     #[test]
     fn link_frame_tags_name_their_planes() {
         let t = FragmentPlanes::default();
-        let cases: [(&[u8], WirePlane); 18] = [
-            (b"CRPL\x01{}", WirePlane::Replication),
+        let cases: [(&[u8], WirePlane); 15] = [
+            (b"CHAV\x01", WirePlane::Replication),
+            (b"CWNT\x01", WirePlane::Replication),
+            (b"CROW\x01", WirePlane::Replication),
+            (b"CMIS\x01", WirePlane::Replication),
             (b"CNAK........", WirePlane::LinkControl),
-            (b"CTKX\x01", WirePlane::LinkControl),
-            (b"CTKR\x01", WirePlane::LinkControl),
-            (b"CTKA\x01", WirePlane::LinkControl),
             (b"SHAP\x01", WirePlane::LinkControl),
             (b"SHCP\x01", WirePlane::LinkControl),
-            (b"SHRF\x01", WirePlane::LinkControl),
             (b"SHPF\x01\x00\x00\x00", WirePlane::Shaped),
-            (b"SHPF\x01\x01\x00\x04CRPL", WirePlane::Shaped),
+            (b"SHPF\x01\x01\x00\x04CROW", WirePlane::Shaped),
             (b"CANN\x01", WirePlane::Announce),
-            (b"CBND\x01", WirePlane::Announce),
             (b"CONP\x01", WirePlane::Relay),
-            (b"CHLO\x01", WirePlane::Av),
-            (b"CSKB\x01", WirePlane::Av),
             (b"CALM\x01", WirePlane::Av),
-            (b"{\"message_type\":\"X\"}", WirePlane::Application),
+            (b"XXXX\x01", WirePlane::Application),
             (b"ab", WirePlane::Application),
+            (b"", WirePlane::Application),
         ];
         for (frame, want) in cases {
             assert_eq!(classify_link_frame(frame, &t), want, "{frame:?}");
@@ -609,7 +577,7 @@ mod tests {
         let a = [7, 1, 2, 3, 4, 5, 6, 7];
         let b = [7, 9, 9, 9, 9, 9, 9, 9];
         assert_eq!(
-            classify_link_frame(&frag(a, 3, 0, b"CRPL\x01{"), &t),
+            classify_link_frame(&frag(a, 3, 0, b"CROW\x01{"), &t),
             WirePlane::Replication
         );
         assert_eq!(
@@ -625,13 +593,13 @@ mod tests {
             classify_link_frame(&frag(b, 2, 1, b"xx"), &t),
             WirePlane::Other
         );
-        // An envelope's fragments are application.
+        // An untagged frame's fragments are application.
         assert_eq!(
-            classify_link_frame(&frag(b, 2, 0, b"{\"a\":1}"), &t),
+            classify_link_frame(&frag(b, 2, 0, b"XXXX{1}"), &t),
             WirePlane::Application
         );
         assert_eq!(
-            classify_link_frame(&frag(b, 2, 1, b"}"), &t),
+            classify_link_frame(&frag(b, 2, 1, b"x"), &t),
             WirePlane::Application
         );
         // a's slot was taken by b: a's late piece is other, not b's plane.
@@ -641,15 +609,6 @@ mod tests {
         );
         // A truncated header is other.
         assert_eq!(classify_link_frame(b"CFRG\x00\x01", &t), WirePlane::Other);
-    }
-
-    #[test]
-    fn unsealed_control_is_the_kex_and_route_fetch_only() {
-        assert_eq!(unsealed_control(b"CTKX.."), Some(WirePlane::LinkControl));
-        assert_eq!(unsealed_control(b"CTKR.."), Some(WirePlane::LinkControl));
-        assert_eq!(unsealed_control(b"CTKA.."), Some(WirePlane::LinkControl));
-        assert_eq!(unsealed_control(b"CRPL.."), None);
-        assert_eq!(unsealed_control(b"CT"), None);
     }
 
     fn rns(flags: u8, header2: bool, context: u8) -> Vec<u8> {
@@ -753,18 +712,18 @@ mod tests {
             s.overrun[WireDir::Out as usize][WireTransport::Tcp as usize],
             0
         );
-        // HTTP has no interface truth: its planes are what was counted.
-        w.add(WireDir::In, WireTransport::Http, WirePlane::Application, 42);
+        // A direction with no interface truth: its planes are what was counted.
+        w.add(WireDir::In, WireTransport::Tcp, WirePlane::Application, 42);
         let s = w.snapshot();
         assert_eq!(
-            s.get(WireDir::In, WireTransport::Http, WirePlane::Application),
+            s.get(WireDir::In, WireTransport::Tcp, WirePlane::Application),
             42
         );
-        assert_eq!(s.get(WireDir::In, WireTransport::Http, WirePlane::Other), 0);
+        assert_eq!(s.get(WireDir::In, WireTransport::Tcp, WirePlane::Other), 0);
         let fam = s.family(WireDir::In);
-        assert_eq!(fam.len(), WirePlane::COUNT, "only http carried anything in");
-        assert_eq!(fam["http:application"], 42);
-        assert_eq!(fam["http:relay"], 0);
+        assert_eq!(fam.len(), WirePlane::COUNT, "only tcp carried anything in");
+        assert_eq!(fam["tcp:application"], 42);
+        assert_eq!(fam["tcp:relay"], 0);
     }
 
     #[test]

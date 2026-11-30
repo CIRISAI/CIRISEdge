@@ -27,6 +27,15 @@ fn sha(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
 
+/// A well-formed identity reference for a 32-byte thumbprint.
+fn ckt_urn(thumbprint: &[u8; 32]) -> String {
+    use base64::Engine as _;
+    format!(
+        "urn:ietf:params:oauth:ckt:sha-256:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(thumbprint)
+    )
+}
+
 /// The fake request proof: a hash of the key record and the preimage.
 fn fake_proof(key: &[u8], pre: &[u8]) -> Vec<u8> {
     let mut h = Sha256::new();
@@ -77,7 +86,7 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     let seed = sha(format!("seed-{name}").as_bytes());
     let stat = SoftStatic::from_seed(&seed);
     let dest = [dest_byte; 16];
-    let me = PeerRef::new(&format!("urn:test:{name}"));
+    let me = PeerRef::new(&ckt_urn(&sha(format!("id:{name}").as_bytes())));
     let statements = [format!("key:{name}"), format!("route:{name}")]
         .iter()
         .map(|s| {
@@ -480,11 +489,18 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
         .await
         .unwrap();
     assert_eq!(st, Status::Ok);
-    let (st, _) = ms
-        .request(b.dest, &key, 2, b"fourth".to_vec(), t)
-        .await
-        .unwrap();
-    assert_eq!(st, Status::Busy);
+    // The fourth request is over the key's window. A stranger's refusal is
+    // silent (the ruled door): nothing comes back, and the serving node
+    // counted the rate token.
+    let r = ms
+        .request(b.dest, &key, 2, b"fourth".to_vec(), Duration::from_secs(1))
+        .await;
+    assert!(matches!(r, Err(MeshError::Timeout)), "{r:?}");
+    assert!(
+        !scoped(&mb, crate::mesh::request::TOKEN_RATE_KEY).is_empty(),
+        "{:?}",
+        mb.metrics_snapshot()
+    );
     assert_eq!(rec.0.lock().unwrap().len(), 2);
     // The stranger's links were closed after each request.
     eventually("the stranger holds no link", || async {

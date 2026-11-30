@@ -2,7 +2,8 @@
 //!
 //! A device that is not yet owned asks its owner's announced node to bind it.
 //! The request (`Frame::Request`) carries the sender's own key record and a
-//! proof signed by the sender's node key over `request_proof_preimage`. The
+//! proof signed by the sender's node key over `join_proof_preimage`: the
+//! request's fields and the link's handshake transcript hash. The
 //! host installs one handler. [`RequestDoor`] guards it on the receive side
 //! and [`PendingRequests`] keeps the asker's table on the send side.
 //!
@@ -12,8 +13,8 @@
 //!
 //! The order of checks on receipt is fixed, cheap ones first so a flood never
 //! reaches the expensive one: the per-link rate, the node-wide ceiling on
-//! pending requests, a repeated request id, the signature, and last the
-//! per-sender-key rate. The key rate is charged on the key id the verifier
+//! pending requests, a repeated request id, the host's gate, the signature, the
+//! per-sender-key rate, and last the one-pending-per-key rule. The key rate is charged on the key id the verifier
 //! returned, never on bytes the sender merely claims: a key record is public,
 //! so a rate charged before the signature would let anyone spend a victim's
 //! budget with forged requests.
@@ -24,7 +25,8 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use super::frame::{request_proof_preimage, EncodeError, Frame, Status};
+use super::frame::{EncodeError, Frame, Status};
+use super::join_proof::{join_body, join_proof_preimage};
 
 /// Refusal token: the sender's key is over its rate budget.
 pub const TOKEN_RATE_KEY: &str = "mesh_request_rate_key";
@@ -34,6 +36,8 @@ pub const TOKEN_RATE_LINK: &str = "mesh_request_rate_link";
 pub const TOKEN_PENDING_FULL: &str = "mesh_request_pending_full";
 /// Refusal token: a request with this id is already pending. No response.
 pub const TOKEN_DUPLICATE_ID: &str = "mesh_request_duplicate_id";
+/// Refusal token: this verified sender key already has a request pending.
+pub const TOKEN_KEY_PENDING: &str = "mesh_request_key_pending";
 /// Refusal token: the proof did not verify. No response.
 pub const TOKEN_BAD_PROOF: &str = "mesh_request_bad_proof";
 /// Refusal token: the frame was not a `Request`. No response.
@@ -133,17 +137,19 @@ pub enum RequestDecision {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PendingEntry {
     link: LinkHandle,
     at_ms: u64,
+    /// The verified key that sent it: at most one pending per key.
+    sender_key_id: String,
 }
 
 /// The receive side of the request door.
 #[derive(Debug)]
 pub struct RequestDoor {
     cfg: RequestDoorConfig,
-    own_key_id: String,
+    own_kid: [u8; 32],
     keys: HashMap<String, (u64, u32)>,
     links: HashMap<LinkHandle, (u64, u32)>,
     pending: HashMap<[u8; 16], PendingEntry>,
@@ -172,14 +178,36 @@ fn charge<K: Hash + Eq + Clone>(
     entry.1 <= limit
 }
 
-#[allow(clippy::unnecessary_wraps)]
-fn busy(request_id: [u8; 16]) -> Option<Frame> {
-    Some(Frame::Response {
+/// `Busy` for an attributed peer, nothing for a stranger (CC 5.4.6: a
+/// stranger's refused request is answered with silence).
+fn busy(attributed: bool, request_id: [u8; 16]) -> Option<Frame> {
+    attributed.then(|| Frame::Response {
         request_id,
         status: Status::Busy,
         payload: Vec::new(),
     })
 }
+
+/// The answer to a host-gate refusal: the host's own token as a `Refused`
+/// name to an attributed peer (`Busy` if the token is not a legal name),
+/// nothing to a stranger.
+fn gate_refusal(attributed: bool, request_id: [u8; 16], token: &str) -> Option<Frame> {
+    if !attributed {
+        return None;
+    }
+    let f = Frame::Response {
+        request_id,
+        status: Status::Refused(token.to_owned()),
+        payload: Vec::new(),
+    };
+    if f.encode().is_ok() {
+        Some(f)
+    } else {
+        busy(true, request_id)
+    }
+}
+
+pub use super::gauge::GateVerdict;
 
 fn silent(token: &'static str) -> RequestDecision {
     RequestDecision::Refused {
@@ -189,19 +217,25 @@ fn silent(token: &'static str) -> RequestDecision {
 }
 
 impl RequestDoor {
-    /// A door for the node whose own key id is `own_key_id`. A proof must
-    /// have been made for that recipient.
-    pub fn new(cfg: RequestDoorConfig, own_key_id: String) -> Self {
+    /// A door for the node whose own 32-byte key thumbprint is `own_kid`. A
+    /// proof must have been made for that recipient.
+    pub fn new(cfg: RequestDoorConfig, own_kid: [u8; 32]) -> Self {
         Self {
             cfg,
-            own_key_id,
+            own_kid,
             keys: HashMap::new(),
             links: HashMap::new(),
             pending: HashMap::new(),
         }
     }
 
-    /// A request arrived on `link`. `frame` must be a `Request`.
+    /// A request arrived on `link`. `frame` must be a `Request`. `transcript`
+    /// is THIS link's handshake transcript hash: the proof must cover it, so a
+    /// request signed for another link verifies to nothing here. `attributed`
+    /// is whether the link is attributed to a known peer: on an unattributed
+    /// link a refusal of any kind answers NOTHING (its token is still
+    /// returned, so it is counted). `gate` is the host's verdict, asked after
+    /// the link-rate, ceiling and repeated-id checks and before the signature.
     ///
     /// Before the signature only the per-link rate, the pending ceiling and
     /// the repeated-id check apply, and a refusal there may answer `Busy` and
@@ -209,10 +243,14 @@ impl RequestDoor {
     /// request is charged to its sender's key id, and over its budget it is
     /// refused with `Busy`. A request refused by any rate still costs its
     /// link's or key's budget.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_request(
         &mut self,
         link: LinkHandle,
         frame: &Frame,
+        transcript: &[u8; 32],
+        attributed: bool,
+        gate: GateVerdict,
         now_ms: u64,
         verifier: &dyn ProofVerifier,
     ) -> RequestDecision {
@@ -236,23 +274,46 @@ impl RequestDoor {
         ) {
             return RequestDecision::Refused {
                 token: TOKEN_RATE_LINK,
-                respond: busy(*request_id),
+                respond: busy(attributed, *request_id),
             };
         }
         self.expire(now_ms);
         if self.pending.len() >= self.cfg.max_pending {
             return RequestDecision::Refused {
                 token: TOKEN_PENDING_FULL,
-                respond: busy(*request_id),
+                respond: busy(attributed, *request_id),
             };
         }
         if self.pending.contains_key(request_id) {
             return silent(TOKEN_DUPLICATE_ID);
         }
-        let Ok(preimage) = request_proof_preimage(request_id, *kind, &self.own_key_id, payload)
-        else {
-            return silent(TOKEN_BAD_PROOF);
-        };
+        match gate {
+            GateVerdict::Allow => {}
+            GateVerdict::Slow(mult) => {
+                // This link's allowance divided by the multiplier, at least
+                // one: the request just charged already counts in its total.
+                let allowance = (self.cfg.per_link_per_window / u32::from(mult.max(1))).max(1);
+                if self.links.get(&link).is_some_and(|e| e.1 > allowance) {
+                    return RequestDecision::Refused {
+                        token: TOKEN_RATE_LINK,
+                        respond: busy(attributed, *request_id),
+                    };
+                }
+            }
+            GateVerdict::Refuse(token) => {
+                return RequestDecision::Refused {
+                    token,
+                    respond: gate_refusal(attributed, *request_id, token),
+                };
+            }
+        }
+        let preimage = join_proof_preimage(
+            request_id,
+            *kind,
+            &self.own_kid,
+            &join_body(key_record, payload),
+            transcript,
+        );
         let Ok(sender_key_id) = verifier.verify(key_record, &preimage, proof) else {
             return silent(TOKEN_BAD_PROOF);
         };
@@ -265,7 +326,20 @@ impl RequestDoor {
         ) {
             return RequestDecision::Refused {
                 token: TOKEN_RATE_KEY,
-                respond: busy(*request_id),
+                respond: busy(attributed, *request_id),
+            };
+        }
+        // One pending request per verified sender key: a second is refused and
+        // does not replace the first. (The pending table is bounded by
+        // `max_pending`, so this scan is too.)
+        if self
+            .pending
+            .values()
+            .any(|e| e.sender_key_id == sender_key_id)
+        {
+            return RequestDecision::Refused {
+                token: TOKEN_KEY_PENDING,
+                respond: busy(attributed, *request_id),
             };
         }
         self.pending.insert(
@@ -273,6 +347,7 @@ impl RequestDoor {
             PendingEntry {
                 link,
                 at_ms: now_ms,
+                sender_key_id: sender_key_id.clone(),
             },
         );
         RequestDecision::Deliver {
@@ -297,10 +372,10 @@ impl RequestDoor {
         payload: Vec<u8>,
         now_ms: u64,
     ) -> Result<Option<(LinkHandle, Frame)>, EncodeError> {
-        let Some(entry) = self.pending.get(request_id).copied() else {
+        let Some(entry) = self.pending.get(request_id).cloned() else {
             return Ok(None);
         };
-        if self.is_expired(entry, now_ms) {
+        if self.is_expired(&entry, now_ms) {
             self.pending.remove(request_id);
             return Ok(None);
         }
@@ -335,7 +410,7 @@ impl RequestDoor {
         self.pending.len()
     }
 
-    fn is_expired(&self, entry: PendingEntry, now_ms: u64) -> bool {
+    fn is_expired(&self, entry: &PendingEntry, now_ms: u64) -> bool {
         now_ms.saturating_sub(entry.at_ms) > self.cfg.pending_ttl_ms
     }
 }
@@ -390,16 +465,18 @@ impl PendingRequests {
     }
 
     /// Build a `Request` frame and remember it. `sign` signs the preimage
-    /// (see `request_proof_preimage`) with the node key. Nothing is
+    /// ([`join_proof_preimage`] over [`join_body`] and this link's
+    /// `transcript`) with the node key. `payload` is the challenge. Nothing is
     /// remembered when this returns an error.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         request_id: [u8; 16],
         kind: u32,
-        recipient_key_id: &str,
+        recipient_kid: &[u8; 32],
         key_record: Arc<[u8]>,
         payload: Vec<u8>,
+        transcript: &[u8; 32],
         now_ms: u64,
         sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, &'static str>,
     ) -> Result<Frame, StartError> {
@@ -410,7 +487,13 @@ impl PendingRequests {
         if self.table.len() >= self.max {
             return Err(StartError::Full);
         }
-        let preimage = request_proof_preimage(&request_id, kind, recipient_key_id, &payload)?;
+        let preimage = join_proof_preimage(
+            &request_id,
+            kind,
+            recipient_kid,
+            &join_body(&key_record, &payload),
+            transcript,
+        );
         let proof = sign(&preimage).map_err(StartError::Sign)?;
         let frame = Frame::Request {
             request_id,
@@ -526,7 +609,7 @@ mod tests {
     }
 
     fn door(cfg: RequestDoorConfig) -> RequestDoor {
-        RequestDoor::new(cfg, "me".to_owned())
+        RequestDoor::new(cfg, OWN)
     }
 
     fn big() -> RequestDoorConfig {
@@ -545,6 +628,33 @@ mod tests {
         }
     }
 
+    /// This node's key thumbprint, and the link's handshake transcript.
+    const OWN: [u8; 32] = [0x77; 32];
+    const T: [u8; 32] = [0x55; 32];
+
+    /// The door's call with the fixed transcript.
+    trait Go {
+        fn go(
+            &mut self,
+            link: LinkHandle,
+            frame: &Frame,
+            now_ms: u64,
+            v: &dyn ProofVerifier,
+        ) -> RequestDecision;
+    }
+
+    impl Go for RequestDoor {
+        fn go(
+            &mut self,
+            link: LinkHandle,
+            frame: &Frame,
+            now_ms: u64,
+            v: &dyn ProofVerifier,
+        ) -> RequestDecision {
+            self.on_request(link, frame, &T, true, GateVerdict::Allow, now_ms, v)
+        }
+    }
+
     const L1: LinkHandle = LinkHandle(1);
     const L2: LinkHandle = LinkHandle(2);
 
@@ -560,10 +670,10 @@ mod tests {
             per_link_per_window: 1,
             ..big()
         });
-        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        d.go(L1, &req(1, 1, b"good"), 0, &v);
         assert_eq!(v.calls.get(), 1);
         assert_eq!(
-            token(&d.on_request(L1, &req(2, 2, b"good"), 0, &v)),
+            token(&d.go(L1, &req(2, 2, b"good"), 0, &v)),
             TOKEN_RATE_LINK
         );
         assert_eq!(v.calls.get(), 1);
@@ -573,18 +683,18 @@ mod tests {
             ..big()
         });
         v.calls.set(0);
-        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        d.go(L1, &req(1, 1, b"good"), 0, &v);
         assert_eq!(
-            token(&d.on_request(L1, &req(2, 2, b"good"), 0, &v)),
+            token(&d.go(L1, &req(2, 2, b"good"), 0, &v)),
             TOKEN_PENDING_FULL
         );
         assert_eq!(v.calls.get(), 1);
         // Duplicate id: likewise (ceiling not reached).
         let mut d = door(big());
         v.calls.set(0);
-        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        d.go(L1, &req(1, 1, b"good"), 0, &v);
         assert_eq!(
-            token(&d.on_request(L2, &req(1, 2, b"good"), 0, &v)),
+            token(&d.go(L2, &req(1, 2, b"good"), 0, &v)),
             TOKEN_DUPLICATE_ID
         );
         assert_eq!(v.calls.get(), 1);
@@ -594,11 +704,8 @@ mod tests {
             ..big()
         });
         v.calls.set(0);
-        d.on_request(L1, &req(1, 9, b"good"), 0, &v);
-        assert_eq!(
-            token(&d.on_request(L1, &req(2, 9, b"good"), 0, &v)),
-            TOKEN_RATE_KEY
-        );
+        d.go(L1, &req(1, 9, b"good"), 0, &v);
+        assert_eq!(token(&d.go(L1, &req(2, 9, b"good"), 0, &v)), TOKEN_RATE_KEY);
         assert_eq!(
             v.calls.get(),
             2,
@@ -612,13 +719,13 @@ mod tests {
             max_pending: 1,
             ..big()
         });
-        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        d.go(L1, &req(1, 1, b"good"), 0, &v);
         assert_eq!(
-            token(&d.on_request(L1, &req(2, 1, b"good"), 0, &v)),
+            token(&d.go(L1, &req(2, 1, b"good"), 0, &v)),
             TOKEN_PENDING_FULL
         );
         assert_eq!(
-            token(&d.on_request(L1, &req(3, 1, b"good"), 0, &v)),
+            token(&d.go(L1, &req(3, 1, b"good"), 0, &v)),
             TOKEN_RATE_LINK
         );
     }
@@ -637,7 +744,7 @@ mod tests {
         let mut link_refused = 0;
         for i in 0..50u8 {
             // The victim's key record is [9]; the proof is forged.
-            let t = token(&d.on_request(L2, &req(100 + i, 9, b"forged"), 0, &v));
+            let t = token(&d.go(L2, &req(100 + i, 9, b"forged"), 0, &v));
             assert!(t == TOKEN_BAD_PROOF || t == TOKEN_RATE_LINK, "{t}");
             link_refused += usize::from(t == TOKEN_RATE_LINK);
         }
@@ -648,10 +755,7 @@ mod tests {
             "only the link's budget reaches the verifier"
         );
         // The victim's genuine request on its own link is delivered.
-        assert_eq!(
-            token(&d.on_request(L1, &req(1, 9, b"good"), 0, &v)),
-            "delivered"
-        );
+        assert_eq!(token(&d.go(L1, &req(1, 9, b"good"), 0, &v)), "delivered");
     }
 
     /// Catches a per-key limit that no longer binds a real sender: the fourth
@@ -661,12 +765,12 @@ mod tests {
         let v = Fake::new();
         let mut d = door(big_with_key_limit(3));
         for (i, l) in [L1, L2, L1].into_iter().enumerate() {
-            assert_eq!(
-                token(&d.on_request(l, &req(u8::try_from(i).unwrap() + 1, 9, b"good"), 0, &v)),
-                "delivered"
-            );
+            let id = u8::try_from(i).unwrap() + 1;
+            assert_eq!(token(&d.go(l, &req(id, 9, b"good"), 0, &v)), "delivered");
+            // One pending per key: the host answers before the next ask.
+            d.answer(&[id; 16], Status::Ok, vec![], 0).unwrap().unwrap();
         }
-        let r = d.on_request(L2, &req(4, 9, b"good"), 0, &v);
+        let r = d.go(L2, &req(4, 9, b"good"), 0, &v);
         assert_eq!(
             r,
             RequestDecision::Refused {
@@ -679,10 +783,7 @@ mod tests {
             }
         );
         // A different real sender is untouched.
-        assert_eq!(
-            token(&d.on_request(L1, &req(5, 8, b"good"), 0, &v)),
-            "delivered"
-        );
+        assert_eq!(token(&d.go(L1, &req(5, 8, b"good"), 0, &v)), "delivered");
     }
 
     fn big_with_key_limit(n: u32) -> RequestDoorConfig {
@@ -701,8 +802,8 @@ mod tests {
             per_key_per_window: 1,
             ..big()
         });
-        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
-        let r = d.on_request(L1, &req(2, 1, b"good"), 0, &v);
+        d.go(L1, &req(1, 1, b"good"), 0, &v);
+        let r = d.go(L1, &req(2, 1, b"good"), 0, &v);
         assert_eq!(
             r,
             RequestDecision::Refused {
@@ -714,7 +815,7 @@ mod tests {
                 })
             }
         );
-        let r = d.on_request(L1, &req(3, 2, b"forged"), 0, &v);
+        let r = d.go(L1, &req(3, 2, b"forged"), 0, &v);
         assert_eq!(
             r,
             RequestDecision::Refused {
@@ -724,7 +825,7 @@ mod tests {
         );
         let not_req = Frame::Want { ids: vec![] };
         assert_eq!(
-            d.on_request(L1, &not_req, 0, &v),
+            d.go(L1, &not_req, 0, &v),
             RequestDecision::Refused {
                 token: TOKEN_NOT_A_REQUEST,
                 respond: None
@@ -738,8 +839,8 @@ mod tests {
     fn a_second_request_with_a_pending_id_is_refused_and_does_not_replace_the_first() {
         let v = Fake::new();
         let mut d = door(big());
-        d.on_request(L1, &req(5, 1, b"good"), 0, &v);
-        let r = d.on_request(L2, &req(5, 2, b"good"), 1, &v);
+        d.go(L1, &req(5, 1, b"good"), 0, &v);
+        let r = d.go(L2, &req(5, 2, b"good"), 1, &v);
         assert_eq!(
             r,
             RequestDecision::Refused {
@@ -763,22 +864,17 @@ mod tests {
             window_ms: 100,
             ..big()
         });
+        assert_eq!(token(&d.go(L1, &req(1, 1, b"good"), 0, &v)), "delivered");
         assert_eq!(
-            token(&d.on_request(L1, &req(1, 1, b"good"), 0, &v)),
-            "delivered"
-        );
-        assert_eq!(
-            token(&d.on_request(L1, &req(2, 1, b"good"), 1, &v)),
+            token(&d.go(L1, &req(2, 1, b"good"), 1, &v)),
             TOKEN_RATE_LINK
         );
         assert_eq!(
-            token(&d.on_request(L1, &req(3, 1, b"good"), 99, &v)),
+            token(&d.go(L1, &req(3, 1, b"good"), 99, &v)),
             TOKEN_RATE_LINK
         );
-        assert_eq!(
-            token(&d.on_request(L1, &req(4, 1, b"good"), 100, &v)),
-            "delivered"
-        );
+        d.answer(&[1; 16], Status::Ok, vec![], 99).unwrap().unwrap();
+        assert_eq!(token(&d.go(L1, &req(4, 1, b"good"), 100, &v)), "delivered");
         // The key's budget: the over-budget request is itself counted, and a
         // new window resets it.
         let mut d = door(RequestDoorConfig {
@@ -786,26 +882,16 @@ mod tests {
             window_ms: 100,
             ..big()
         });
+        assert_eq!(token(&d.go(L1, &req(1, 1, b"good"), 0, &v)), "delivered");
+        d.answer(&[1; 16], Status::Ok, vec![], 0).unwrap().unwrap();
+        assert_eq!(token(&d.go(L1, &req(2, 1, b"good"), 1, &v)), "delivered");
+        d.answer(&[2; 16], Status::Ok, vec![], 1).unwrap().unwrap();
+        assert_eq!(token(&d.go(L2, &req(3, 1, b"good"), 2, &v)), TOKEN_RATE_KEY);
         assert_eq!(
-            token(&d.on_request(L1, &req(1, 1, b"good"), 0, &v)),
-            "delivered"
-        );
-        assert_eq!(
-            token(&d.on_request(L1, &req(2, 1, b"good"), 1, &v)),
-            "delivered"
-        );
-        assert_eq!(
-            token(&d.on_request(L2, &req(3, 1, b"good"), 2, &v)),
+            token(&d.go(L2, &req(4, 1, b"good"), 99, &v)),
             TOKEN_RATE_KEY
         );
-        assert_eq!(
-            token(&d.on_request(L2, &req(4, 1, b"good"), 99, &v)),
-            TOKEN_RATE_KEY
-        );
-        assert_eq!(
-            token(&d.on_request(L1, &req(5, 1, b"good"), 100, &v)),
-            "delivered"
-        );
+        assert_eq!(token(&d.go(L1, &req(5, 1, b"good"), 100, &v)), "delivered");
     }
 
     /// Catches a tracking map that grows without bound, or one that refuses a
@@ -818,24 +904,12 @@ mod tests {
             window_ms: 100,
             ..big()
         });
-        assert_eq!(
-            token(&d.on_request(L1, &req(1, 1, b"good"), 0, &v)),
-            "delivered"
-        );
-        assert_eq!(
-            token(&d.on_request(L1, &req(2, 2, b"good"), 0, &v)),
-            "delivered"
-        );
-        assert_eq!(
-            token(&d.on_request(L1, &req(3, 3, b"good"), 0, &v)),
-            TOKEN_RATE_KEY
-        );
+        assert_eq!(token(&d.go(L1, &req(1, 1, b"good"), 0, &v)), "delivered");
+        assert_eq!(token(&d.go(L1, &req(2, 2, b"good"), 0, &v)), "delivered");
+        assert_eq!(token(&d.go(L1, &req(3, 3, b"good"), 0, &v)), TOKEN_RATE_KEY);
         assert_eq!(d.keys.len(), 2);
         // A later window drops the old entries, so a new key fits.
-        assert_eq!(
-            token(&d.on_request(L1, &req(4, 3, b"good"), 100, &v)),
-            "delivered"
-        );
+        assert_eq!(token(&d.go(L1, &req(4, 3, b"good"), 100, &v)), "delivered");
         assert!(d.keys.len() <= 2);
 
         let mut d = door(RequestDoorConfig {
@@ -843,18 +917,12 @@ mod tests {
             window_ms: 100,
             ..big()
         });
+        assert_eq!(token(&d.go(L1, &req(1, 1, b"good"), 0, &v)), "delivered");
         assert_eq!(
-            token(&d.on_request(L1, &req(1, 1, b"good"), 0, &v)),
-            "delivered"
-        );
-        assert_eq!(
-            token(&d.on_request(L2, &req(2, 2, b"good"), 0, &v)),
+            token(&d.go(L2, &req(2, 2, b"good"), 0, &v)),
             TOKEN_RATE_LINK
         );
-        assert_eq!(
-            token(&d.on_request(L2, &req(3, 3, b"good"), 100, &v)),
-            "delivered"
-        );
+        assert_eq!(token(&d.go(L2, &req(3, 3, b"good"), 100, &v)), "delivered");
         assert!(d.links.len() <= 1);
     }
 
@@ -867,7 +935,7 @@ mod tests {
             pending_ttl_ms: 1000,
             ..big()
         });
-        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        d.go(L1, &req(1, 1, b"good"), 0, &v);
         assert_eq!(d.expire(1000), 0);
         assert_eq!(d.pending(), 1);
         assert_eq!(d.expire(1001), 1);
@@ -875,13 +943,13 @@ mod tests {
         assert_eq!(d.answer(&[1; 16], Status::Ok, vec![], 1001), Ok(None));
 
         // An answer after the ttl is None even if expire never ran.
-        d.on_request(L1, &req(2, 2, b"good"), 5000, &v);
+        d.go(L1, &req(2, 2, b"good"), 5000, &v);
         assert_eq!(d.answer(&[2; 16], Status::Ok, vec![], 6001), Ok(None));
         assert_eq!(d.pending(), 0);
         assert_eq!(d.answer(&[9; 16], Status::Ok, vec![], 0), Ok(None));
 
-        d.on_request(L1, &req(3, 3, b"good"), 7000, &v);
-        d.on_request(L2, &req(4, 4, b"good"), 7000, &v);
+        d.go(L1, &req(3, 3, b"good"), 7000, &v);
+        d.go(L2, &req(4, 4, b"good"), 7000, &v);
         d.on_link_closed(L1);
         assert_eq!(d.pending(), 1);
         assert!(d
@@ -903,32 +971,26 @@ mod tests {
             pending_ttl_ms: 10,
             ..big()
         });
-        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        d.go(L1, &req(1, 1, b"good"), 0, &v);
         assert_eq!(
-            token(&d.on_request(L1, &req(2, 2, b"good"), 5, &v)),
+            token(&d.go(L1, &req(2, 2, b"good"), 5, &v)),
             TOKEN_PENDING_FULL
         );
-        assert_eq!(
-            token(&d.on_request(L1, &req(3, 3, b"good"), 11, &v)),
-            "delivered"
-        );
+        assert_eq!(token(&d.go(L1, &req(3, 3, b"good"), 11, &v)), "delivered");
     }
 
-    /// Catches a door that builds the preimage for the wrong recipient, or
-    /// from the wrong frame fields.
+    /// Catches a door that builds the preimage for the wrong recipient, from
+    /// the wrong frame fields, or without the key record in the body.
     #[test]
-    fn the_door_builds_the_preimage_for_its_own_key_id_from_the_frame() {
+    fn the_door_builds_the_preimage_for_its_own_kid_from_the_frame() {
         let v = Fake::new();
-        let want = request_proof_preimage(&[1; 16], 7, "me", &[1, 2, 3]).unwrap();
+        let want = join_proof_preimage(&[1; 16], 7, &OWN, &join_body(&[1], &[1, 2, 3]), &T);
         *v.expected.borrow_mut() = Some(want);
         let mut d = door(big());
+        assert_eq!(token(&d.go(L1, &req(1, 1, b"good"), 0, &v)), "delivered");
+        let mut other = RequestDoor::new(big(), [0x88; 32]);
         assert_eq!(
-            token(&d.on_request(L1, &req(1, 1, b"good"), 0, &v)),
-            "delivered"
-        );
-        let mut other = RequestDoor::new(big(), "someone-else".to_owned());
-        assert_eq!(
-            token(&other.on_request(L1, &req(1, 1, b"good"), 0, &v)),
+            token(&other.go(L1, &req(1, 1, b"good"), 0, &v)),
             TOKEN_BAD_PROOF
         );
         // A different kind in the frame is a different preimage.
@@ -937,7 +999,426 @@ mod tests {
             *kind = 8;
         }
         let mut d = door(big());
-        assert_eq!(token(&d.on_request(L1, &f, 0, &v)), TOKEN_BAD_PROOF);
+        assert_eq!(token(&d.go(L1, &f, 0, &v)), TOKEN_BAD_PROOF);
+        // A different key record (same challenge) is a different body.
+        let mut d = door(big());
+        assert_eq!(
+            token(&d.go(L1, &req(1, 2, b"good"), 0, &v)),
+            TOKEN_BAD_PROOF
+        );
+    }
+
+    /// Catches a door that accepts a request signed for another link: a valid
+    /// request (its proof made over this link's transcript) replayed on a link
+    /// with a different transcript is dropped with no answer.
+    #[test]
+    fn a_valid_request_replayed_on_a_link_with_another_transcript_is_dropped() {
+        let v = Fake::new();
+        let want = join_proof_preimage(&[1; 16], 7, &OWN, &join_body(&[1], &[1, 2, 3]), &T);
+        *v.expected.borrow_mut() = Some(want);
+        let mut d = door(big());
+        let other = [0x56; 32];
+        assert_eq!(
+            d.on_request(
+                L1,
+                &req(1, 1, b"good"),
+                &other,
+                true,
+                GateVerdict::Allow,
+                0,
+                &v
+            ),
+            RequestDecision::Refused {
+                token: TOKEN_BAD_PROOF,
+                respond: None
+            }
+        );
+        assert_eq!(d.pending(), 0);
+        // On its own link's transcript the same request is delivered.
+        assert_eq!(
+            token(&d.on_request(L1, &req(1, 1, b"good"), &T, true, GateVerdict::Allow, 1, &v)),
+            "delivered"
+        );
+    }
+
+    /// Catches a door that lets one verified sender key hold two pending
+    /// requests, that replaces the first with the second, that lets a forged
+    /// request carrying the key's public record trip the rule, or that holds
+    /// the key after its request was answered or expired.
+    #[test]
+    fn a_second_pending_request_from_one_verified_key_is_refused_and_the_first_stays() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            pending_ttl_ms: 1000,
+            ..big()
+        });
+        assert_eq!(token(&d.go(L1, &req(1, 9, b"good"), 0, &v)), "delivered");
+        assert_eq!(
+            d.go(L2, &req(2, 9, b"good"), 1, &v),
+            RequestDecision::Refused {
+                token: TOKEN_KEY_PENDING,
+                respond: Some(Frame::Response {
+                    request_id: [2; 16],
+                    status: Status::Busy,
+                    payload: vec![]
+                })
+            }
+        );
+        assert_eq!(d.pending(), 1);
+        // A forged request with the same public key record is a bad proof,
+        // not a key-pending refusal.
+        assert_eq!(
+            token(&d.go(L2, &req(3, 9, b"forged"), 2, &v)),
+            TOKEN_BAD_PROOF
+        );
+        // Another key is untouched.
+        assert_eq!(token(&d.go(L2, &req(4, 8, b"good"), 3, &v)), "delivered");
+        // The first is still the one pending, on its own link.
+        let (link, _) = d.answer(&[1; 16], Status::Ok, vec![], 4).unwrap().unwrap();
+        assert_eq!(link, L1);
+        // Answered: the key may ask again.
+        assert_eq!(token(&d.go(L1, &req(5, 9, b"good"), 5, &v)), "delivered");
+        // Expired: likewise.
+        assert_eq!(
+            token(&d.go(L1, &req(6, 9, b"good"), 6, &v)),
+            TOKEN_KEY_PENDING
+        );
+        assert_eq!(token(&d.go(L1, &req(7, 9, b"good"), 2000, &v)), "delivered");
+    }
+
+    fn on(
+        d: &mut RequestDoor,
+        link: LinkHandle,
+        f: &Frame,
+        attributed: bool,
+        gate: GateVerdict,
+        now: u64,
+        v: &dyn ProofVerifier,
+    ) -> RequestDecision {
+        d.on_request(link, f, &T, attributed, gate, now, v)
+    }
+
+    /// Catches a door that answers a stranger's refused request: on an
+    /// unattributed link every refusal that used to answer `Busy` (link rate,
+    /// pending ceiling, key rate, key pending) answers nothing, and the token
+    /// is still returned so it is counted. An attributed peer still gets
+    /// `Busy`.
+    #[test]
+    fn a_stranger_gets_silence_for_every_refusal_and_an_attributed_peer_gets_busy() {
+        let v = Fake::new();
+        for attributed in [false, true] {
+            let want = |id: u8| {
+                attributed.then(|| Frame::Response {
+                    request_id: [id; 16],
+                    status: Status::Busy,
+                    payload: vec![],
+                })
+            };
+            let allow = GateVerdict::Allow;
+            // Link rate.
+            let mut d = door(RequestDoorConfig {
+                per_link_per_window: 1,
+                ..big()
+            });
+            on(&mut d, L1, &req(1, 1, b"good"), attributed, allow, 0, &v);
+            assert_eq!(
+                on(&mut d, L1, &req(2, 2, b"good"), attributed, allow, 0, &v),
+                RequestDecision::Refused {
+                    token: TOKEN_RATE_LINK,
+                    respond: want(2)
+                }
+            );
+            // Pending ceiling.
+            let mut d = door(RequestDoorConfig {
+                max_pending: 1,
+                ..big()
+            });
+            on(&mut d, L1, &req(1, 1, b"good"), attributed, allow, 0, &v);
+            assert_eq!(
+                on(&mut d, L1, &req(2, 2, b"good"), attributed, allow, 0, &v),
+                RequestDecision::Refused {
+                    token: TOKEN_PENDING_FULL,
+                    respond: want(2)
+                }
+            );
+            // Key rate.
+            let mut d = door(RequestDoorConfig {
+                per_key_per_window: 1,
+                ..big()
+            });
+            on(&mut d, L1, &req(1, 1, b"good"), attributed, allow, 0, &v);
+            d.answer(&[1; 16], Status::Ok, vec![], 0).unwrap();
+            assert_eq!(
+                on(&mut d, L1, &req(2, 1, b"good"), attributed, allow, 0, &v),
+                RequestDecision::Refused {
+                    token: TOKEN_RATE_KEY,
+                    respond: want(2)
+                }
+            );
+            // Key pending.
+            let mut d = door(big());
+            on(&mut d, L1, &req(1, 1, b"good"), attributed, allow, 0, &v);
+            assert_eq!(
+                on(&mut d, L1, &req(2, 1, b"good"), attributed, allow, 0, &v),
+                RequestDecision::Refused {
+                    token: TOKEN_KEY_PENDING,
+                    respond: want(2)
+                }
+            );
+        }
+    }
+
+    /// Catches a stranger's request that is refused for lack of an
+    /// attribution rather than served: a stranger's verified request IS
+    /// delivered (the door gates on proof, the host decides the rest).
+    #[test]
+    fn a_strangers_verified_request_is_still_delivered() {
+        let v = Fake::new();
+        let mut d = door(big());
+        assert_eq!(
+            token(&on(
+                &mut d,
+                L1,
+                &req(1, 1, b"good"),
+                false,
+                GateVerdict::Allow,
+                0,
+                &v
+            )),
+            "delivered"
+        );
+    }
+
+    /// The gate: asked after the link rate and the ceiling, before the
+    /// signature. `Refuse` counts its token, answers a stranger nothing and
+    /// an attributed peer with `Refused(token)`, and never reaches the
+    /// verifier.
+    #[test]
+    fn the_gate_refuses_after_the_cheap_checks_and_before_the_signature() {
+        let v = Fake::new();
+        let refuse = GateVerdict::Refuse("host_gate_closed");
+        let mut d = door(big());
+        assert_eq!(
+            on(&mut d, L1, &req(1, 1, b"good"), false, refuse, 0, &v),
+            RequestDecision::Refused {
+                token: "host_gate_closed",
+                respond: None
+            }
+        );
+        assert_eq!(
+            on(&mut d, L1, &req(2, 1, b"good"), true, refuse, 0, &v),
+            RequestDecision::Refused {
+                token: "host_gate_closed",
+                respond: Some(Frame::Response {
+                    request_id: [2; 16],
+                    status: Status::Refused("host_gate_closed".into()),
+                    payload: vec![]
+                })
+            }
+        );
+        assert_eq!(v.calls.get(), 0, "the signature is never checked");
+        assert_eq!(d.pending(), 0);
+        // After the link rate and the ceiling: those tokens win.
+        let mut d = door(RequestDoorConfig {
+            per_link_per_window: 1,
+            ..big()
+        });
+        on(
+            &mut d,
+            L1,
+            &req(1, 1, b"good"),
+            true,
+            GateVerdict::Allow,
+            0,
+            &v,
+        );
+        assert_eq!(
+            token(&on(&mut d, L1, &req(2, 2, b"good"), true, refuse, 0, &v)),
+            TOKEN_RATE_LINK
+        );
+        let mut d = door(RequestDoorConfig {
+            max_pending: 1,
+            ..big()
+        });
+        on(
+            &mut d,
+            L1,
+            &req(1, 1, b"good"),
+            true,
+            GateVerdict::Allow,
+            0,
+            &v,
+        );
+        assert_eq!(
+            token(&on(&mut d, L1, &req(2, 2, b"good"), true, refuse, 0, &v)),
+            TOKEN_PENDING_FULL
+        );
+        // A token that is not a legal refusal name answers Busy, never a
+        // frame that cannot be sent.
+        let mut d = door(big());
+        assert!(matches!(
+            on(
+                &mut d,
+                L1,
+                &req(1, 1, b"good"),
+                true,
+                GateVerdict::Refuse("Bad Token"),
+                0,
+                &v
+            ),
+            RequestDecision::Refused {
+                respond: Some(Frame::Response {
+                    status: Status::Busy,
+                    ..
+                }),
+                ..
+            }
+        ));
+    }
+
+    /// `Slow(m)` divides this link's per-window allowance by `m` (at least
+    /// one request still fits), and never reaches the verifier for the
+    /// refused ones.
+    #[test]
+    fn slow_divides_the_links_allowance() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            per_link_per_window: 6,
+            ..big()
+        });
+        let mut outcomes = Vec::new();
+        for i in 0..6u8 {
+            // Distinct keys: only the link allowance is in play.
+            let dec = on(
+                &mut d,
+                L1,
+                &req(i + 1, i + 1, b"good"),
+                true,
+                GateVerdict::Slow(3),
+                0,
+                &v,
+            );
+            outcomes.push(token(&dec));
+        }
+        assert_eq!(
+            outcomes,
+            [
+                "delivered",
+                "delivered",
+                TOKEN_RATE_LINK,
+                TOKEN_RATE_LINK,
+                TOKEN_RATE_LINK,
+                TOKEN_RATE_LINK
+            ],
+            "6 / 3 = 2 allowed"
+        );
+        assert_eq!(v.calls.get(), 2);
+        // Slow(255) still lets one through; another link is unaffected.
+        let mut d = door(big());
+        assert_eq!(
+            token(&on(
+                &mut d,
+                L1,
+                &req(1, 1, b"good"),
+                true,
+                GateVerdict::Slow(255),
+                0,
+                &v
+            )),
+            "delivered"
+        );
+        assert_eq!(
+            token(&on(
+                &mut d,
+                L2,
+                &req(2, 2, b"good"),
+                true,
+                GateVerdict::Allow,
+                0,
+                &v
+            )),
+            "delivered"
+        );
+    }
+
+    /// The gate table's verdicts, given to the door, behave as the door's
+    /// own tests say: `Refuse` on a link drops a stranger's request with no
+    /// answer before the verifier is called; `Slow` tightens the link's
+    /// allowance; `UnknownLink` set to refuse silences a new stranger and
+    /// leaves an attributed peer's traffic alone.
+    #[test]
+    fn verdicts_from_the_gate_table_round_trip_through_the_door() {
+        use crate::mesh::gauge::{GateTable, Scope};
+        use crate::store_port::PeerRef;
+        let v = Fake::new();
+        let peer = PeerRef::new("urn:peer:host");
+        let mut gt = GateTable::new();
+        let mut d = door(big());
+        // Refuse on a link: silence to a stranger, verifier untouched.
+        gt.set(Scope::Link(L1), GateVerdict::Refuse("host_probe"), 1_000)
+            .unwrap();
+        let verdict = gt.verdict_for(L1, None, false, 0);
+        assert_eq!(
+            d.on_request(L1, &req(1, 1, b"good"), &T, false, verdict, 0, &v),
+            RequestDecision::Refused {
+                token: "host_probe",
+                respond: None
+            }
+        );
+        assert_eq!(v.calls.get(), 0);
+        // Slow on the node: tightens the link's allowance (6 / 3 = 2).
+        gt.clear(&Scope::Link(L1));
+        gt.set(Scope::Node, GateVerdict::Slow(3), 1_000).unwrap();
+        let mut d = door(RequestDoorConfig {
+            per_link_per_window: 6,
+            ..big()
+        });
+        let mut out = Vec::new();
+        for i in 0..4u8 {
+            let verdict = gt.verdict_for(L2, None, false, 0);
+            out.push(token(&d.on_request(
+                L2,
+                &req(i + 1, i + 1, b"good"),
+                &T,
+                false,
+                verdict,
+                0,
+                &v,
+            )));
+        }
+        assert_eq!(
+            out,
+            ["delivered", "delivered", TOKEN_RATE_LINK, TOKEN_RATE_LINK]
+        );
+        // UnknownLink refuse: a new stranger gets silence, the verifier is
+        // not called, and an attributed peer's request is delivered.
+        let v = Fake::new();
+        let mut gt = GateTable::new();
+        gt.set(
+            Scope::UnknownLink,
+            GateVerdict::Refuse("host_new_link"),
+            1_000,
+        )
+        .unwrap();
+        let mut d = door(big());
+        let stranger = gt.verdict_for(L1, None, false, 0);
+        assert_eq!(
+            d.on_request(L1, &req(1, 1, b"good"), &T, false, stranger, 0, &v),
+            RequestDecision::Refused {
+                token: "host_new_link",
+                respond: None
+            }
+        );
+        assert_eq!(v.calls.get(), 0);
+        let known = gt.verdict_for(L2, Some(&peer), true, 0);
+        assert_eq!(known, GateVerdict::Allow);
+        assert_eq!(
+            token(&d.on_request(L2, &req(2, 2, b"good"), &T, true, known, 0, &v)),
+            "delivered"
+        );
+        // An expired verdict no longer refuses.
+        let expired = gt.verdict_for(L1, None, false, 1_000);
+        assert_eq!(expired, GateVerdict::Allow);
     }
 
     /// Catches an answer that silently drops an over-long payload, or one that
@@ -946,7 +1427,7 @@ mod tests {
     fn an_over_long_answer_is_an_error_and_the_request_stays_pending() {
         let v = Fake::new();
         let mut d = door(big());
-        d.on_request(L1, &req(1, 1, b"good"), 0, &v);
+        d.go(L1, &req(1, 1, b"good"), 0, &v);
         let r = d.answer(&[1; 16], Status::Ok, vec![0; MAX_OPAQUE_PAYLOAD + 1], 1);
         assert!(matches!(r, Err(EncodeError::OverLimit { .. })));
         assert_eq!(d.pending(), 1);
@@ -973,7 +1454,7 @@ mod tests {
             window_ms: 0,
             ..big()
         });
-        d.on_request(L1, &req(1, 1, b"good"), u64::MAX, &v);
+        d.go(L1, &req(1, 1, b"good"), u64::MAX, &v);
     }
 
     #[allow(clippy::unnecessary_wraps)]
@@ -985,9 +1466,10 @@ mod tests {
         p.start(
             [id; 16],
             7,
-            "owner",
+            &OWN,
             Arc::from(&[1u8][..]),
             vec![2],
+            &T,
             now,
             sign_ok,
         )
@@ -997,14 +1479,15 @@ mod tests {
     #[test]
     fn start_signs_the_shared_preimage_and_builds_the_request() {
         let mut p = PendingRequests::default();
-        let want = request_proof_preimage(&[3; 16], 7, "owner", &[2]).unwrap();
+        let want = join_proof_preimage(&[3; 16], 7, &OWN, &join_body(&[1], &[2]), &T);
         let f = p
             .start(
                 [3; 16],
                 7,
-                "owner",
+                &OWN,
                 Arc::from(&[1u8][..]),
                 vec![2],
+                &T,
                 0,
                 |pre| {
                     assert_eq!(pre, &want[..]);
@@ -1035,13 +1518,27 @@ mod tests {
         start(&mut p, 2, 0).unwrap();
         assert_eq!(start(&mut p, 3, 0), Err(StartError::Full));
         let mut q = PendingRequests::new(1000, 4);
-        let r = q.start([1; 16], 0, "o", Arc::from(&[1u8][..]), vec![], 0, |_| {
-            Err("no key")
-        });
+        let r = q.start(
+            [1; 16],
+            0,
+            &OWN,
+            Arc::from(&[1u8][..]),
+            vec![],
+            &T,
+            0,
+            |_| Err("no key"),
+        );
         assert_eq!(r, Err(StartError::Sign("no key")));
-        let r = q.start([1; 16], 0, "o", Arc::from(&[1u8][..]), vec![], 0, |_| {
-            Ok(vec![])
-        });
+        let r = q.start(
+            [1; 16],
+            0,
+            &OWN,
+            Arc::from(&[1u8][..]),
+            vec![],
+            &T,
+            0,
+            |_| Ok(vec![]),
+        );
         assert!(matches!(
             r,
             Err(StartError::Encode(EncodeError::EmptyField { .. }))
@@ -1049,20 +1546,16 @@ mod tests {
         let r = q.start(
             [1; 16],
             0,
-            "o",
+            &OWN,
             Arc::from(&[1u8][..]),
             vec![0; MAX_OPAQUE_PAYLOAD + 1],
+            &T,
             0,
             sign_ok,
         );
         assert!(matches!(
             r,
             Err(StartError::Encode(EncodeError::OverLimit { .. }))
-        ));
-        let r = q.start([1; 16], 0, "", Arc::from(&[1u8][..]), vec![], 0, sign_ok);
-        assert!(matches!(
-            r,
-            Err(StartError::Encode(EncodeError::EmptyField { .. }))
         ));
         assert_eq!(q.outstanding(), 0);
     }

@@ -149,10 +149,7 @@ pub const LINK_OPEN_VERSION: u8 = 0x01;
 pub const LINK_OPEN_LEN: usize = 4 + 1 + 16 + 16;
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
-/// Most accord statements the node will take from the store for one link.
-pub const MAX_ACCORD_STATEMENTS: usize = 64;
-/// Most accord statement bytes the node will take from the store for one link.
-pub const MAX_ACCORD_BYTES: usize = 256 * 1024;
+pub use super::accord::{MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS};
 /// The default promotion deadline, in milliseconds.
 pub const DEFAULT_PROMOTION_TIMEOUT_MS: u64 = 15_000;
 /// The peer a statement is applied `from` before the link is attributed.
@@ -567,6 +564,17 @@ impl LinkSession {
     #[must_use]
     pub fn peer_destination(&self) -> Option<[u8; 16]> {
         self.peer_dest
+    }
+
+    /// The link's handshake transcript hash (`h3`; `h3'` after a promotion),
+    /// once keyed. The signing context of a join request.
+    #[must_use]
+    pub fn transcript(&self) -> Option<[u8; 32]> {
+        match (&self.ihs, &self.rhs) {
+            (Some(i), _) => i.transcript(),
+            (None, Some(r)) => r.transcript(),
+            (None, None) => None,
+        }
     }
 
     /// The link id both ends derive, once known.
@@ -1353,6 +1361,9 @@ pub struct LinkUp {
     /// The id both ends derived for this link ([`link_id`]); the same at
     /// both ends.
     pub link_id: Option<[u8; 16]>,
+    /// The link's handshake transcript hash, kept current by the driver (it
+    /// changes at a promotion). The signing context of a join request.
+    pub transcript: watch::Receiver<Option<[u8; 32]>>,
     /// Frames that arrived, in order. Closed when the link is.
     pub frames_in: mpsc::Receiver<Inbound>,
     /// Frames to seal and send. Dropping it does not close the link.
@@ -1411,19 +1422,25 @@ pub async fn answer_query(
             }
         },
         StoreQuery::Accord => {
-            if let Ok(all) = store.accord_set().await {
+            if let Ok(set) = store
+                .accord_set(MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES)
+                .await
+            {
+                let plan =
+                    super::accord::guard_accord(set, MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES);
+                let overflow = plan.counts.iter().any(|(t, _)| {
+                    *t == super::accord::TOKEN_ACCORD_TRUNCATED
+                        || *t == super::accord::TOKEN_ACCORD_STORE_OVER_BOUND
+                });
+                // A bundle has no row id, and a hello row needs one: it is
+                // skipped here and counted. (The accord frames after the
+                // handshake carry it; see `mesh::accord`.)
                 let mut rows = Vec::new();
-                let mut bytes = 0usize;
-                let mut overflow = false;
-                for st in all {
-                    if rows.len() >= MAX_ACCORD_STATEMENTS
-                        || bytes.saturating_add(st.bytes.len()) > MAX_ACCORD_BYTES
-                    {
-                        overflow = true;
-                        break;
+                for item in plan.items {
+                    match item.row_id {
+                        Some(row) => rows.push((row, item.bytes)),
+                        None => extra.push("mesh_peer_accord_no_row_id"),
                     }
-                    bytes += st.bytes.len();
-                    rows.push((st.row_id, st.bytes));
                 }
                 StoreAnswer::Accord { rows, overflow }
             } else {
@@ -1601,6 +1618,7 @@ pub async fn run_links_full(
                     up: up.clone(),
                     frames_in: None,
                     state_tx: None,
+                    transcript_tx: None,
                     done: false,
                     shutdown: shutdown_rx.clone(),
                     notes: notes.clone(),
@@ -1624,7 +1642,7 @@ pub async fn run_links_full(
                     Some(Ok(())) | None => {}
                 }
             }
-            LinkEvent::Closed { link } => {
+            LinkEvent::Closed { link, .. } => {
                 // Dropping the sender ends the task after it has read what is
                 // already queued.
                 tasks.remove(&link);
@@ -1640,6 +1658,12 @@ pub async fn run_links_full(
                     });
                 }
             }
+            // The direct-path surface is not driven here: not mine, counted
+            // and ignored. An unanswered request is refused by the layer.
+            LinkEvent::DirectRequested { .. }
+            | LinkEvent::DirectUp { .. }
+            | LinkEvent::DirectFailed { .. }
+            | LinkEvent::DirectDown { .. } => stats.bump("mesh_peer_direct_event_ignored"),
         }
     }
 }
@@ -1669,6 +1693,7 @@ struct LinkTask {
     up: mpsc::Sender<LinkUp>,
     frames_in: Option<mpsc::Sender<Inbound>>,
     state_tx: Option<watch::Sender<LinkState>>,
+    transcript_tx: Option<watch::Sender<Option<[u8; 32]>>>,
     done: bool,
     shutdown: Option<watch::Receiver<bool>>,
     notes: Option<mpsc::Sender<LinkNote>>,
@@ -1751,6 +1776,17 @@ impl LinkTask {
     }
 
     fn publish_state(&self) {
+        if let Some(tx) = &self.transcript_tx {
+            let t = self.session.transcript();
+            tx.send_if_modified(|cur| {
+                if *cur == t {
+                    false
+                } else {
+                    *cur = t;
+                    true
+                }
+            });
+        }
         if let Some(tx) = &self.state_tx {
             let s = self.session.state().clone();
             tx.send_if_modified(|cur| {
@@ -1843,6 +1879,8 @@ impl LinkTask {
         let (state_tx, state_rx) = watch::channel(self.session.state().clone());
         self.frames_in = Some(in_tx);
         self.state_tx = Some(state_tx);
+        let (transcript_tx, transcript_rx) = watch::channel(self.session.transcript());
+        self.transcript_tx = Some(transcript_tx);
         *out_rx = Some(rx);
         let handed = LinkUp {
             link: self.link,
@@ -1850,6 +1888,7 @@ impl LinkTask {
             destination: self.session.peer_destination(),
             initiator: self.session.is_initiator(),
             link_id: self.session.link_id().map(|l| l.0),
+            transcript: transcript_rx,
             frames_in: in_rx,
             frames_out: out_tx,
             state: state_rx,

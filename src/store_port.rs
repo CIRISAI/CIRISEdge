@@ -35,6 +35,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 pub mod mem;
+pub mod persist;
 
 fn write_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
     for b in bytes {
@@ -83,6 +84,30 @@ impl RowId {
 }
 
 impl fmt::Display for RowId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_hex(&self.0, f)
+    }
+}
+
+/// The address of stored bytes: the SHA-256 of exactly the bytes the store
+/// keeps and serves (a sealed chunk's envelope, a sealed manifest, an inline
+/// blob). Exactly 32 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlobId(pub [u8; 32]);
+
+impl BlobId {
+    /// Wrap the id bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The id's bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for BlobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_hex(&self.0, f)
     }
@@ -204,6 +229,185 @@ pub enum MayReceive {
     Waiting(WaitKind),
 }
 
+/// The store's answer to "may this node show its network address to this peer"
+/// (CC 5.4.6): a node reveals its public address only to a peer it shares a
+/// room with or has a consented contact with.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MayShow {
+    /// The peer shares a room with this node or is a consented contact.
+    Yes,
+    /// It does not. Final for this ask.
+    No,
+    /// The store cannot say yet. Ask again later; this is not a `No`.
+    Waiting(WaitKind),
+}
+
+/// One chunk of a file, as the store read it from the manifest it opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChunkEntry {
+    /// The chunk's position in the file, from 0.
+    pub seq: u32,
+    /// The address of the chunk's stored bytes.
+    pub id: BlobId,
+    /// The length of the stored bytes (what is sent and hashed).
+    pub stored_len: u32,
+    /// The length of the plaintext the chunk holds.
+    pub plain_len: u32,
+}
+
+/// What a row's bytes are, once the store can say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PlanHead {
+    /// The address of the root blob (an inline blob, or the manifest).
+    pub root: BlobId,
+    /// How many chunks the file has.
+    pub chunks: u32,
+    /// The plaintext length of the whole file.
+    pub plain_len: u64,
+    /// The stored length of the whole file.
+    pub stored_len: u64,
+}
+
+/// The store's answer to "should this node fetch this row's bytes, and what
+/// are they".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanStep {
+    /// The plan is known. An inline blob is one chunk whose id is `root`.
+    Ready(PlanHead),
+    /// Fetch these blobs first (the manifest, or nested manifest nodes), then
+    /// ask again. At most 64.
+    Fetch(Vec<BlobId>),
+    /// A key, a grant or a row is not held yet. Not a refusal.
+    Waiting(WaitKind),
+    /// Not now (storage pressure on accept). Not a refusal.
+    Defer {
+        /// When to ask again, in milliseconds.
+        retry_after_ms: u32,
+    },
+    /// The store will not take these bytes: not a file, withdrawn, revoked,
+    /// not party to it, consent refused, over a cap. Final, and the ONLY
+    /// answer that ends a pull.
+    No(RefusalName),
+}
+
+/// Who holds a row's bytes, as the store says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Holders {
+    /// Live holders, at most 64, this node excluded.
+    Peers(Vec<PeerRef>),
+    /// The store cannot say yet. Not "no holders".
+    Waiting(WaitKind),
+}
+
+/// The store's answer to "may `peer` have blob `id`, in the context of `row`".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MayServe {
+    /// `row` cites `id` (directly or through its manifest), `peer` may receive
+    /// `row`, and the bytes are held and servable now.
+    Yes {
+        /// The length of the stored bytes.
+        stored_len: u32,
+    },
+    /// No, final for this ask.
+    No(RefusalName),
+    /// Cannot say yet. Not a `No`.
+    Waiting(WaitKind),
+    /// Not now: storage pressure, quarantine under review. Never a `No`.
+    Defer {
+        /// When to ask again, in milliseconds.
+        retry_after_ms: u32,
+    },
+}
+
+/// One blob handed to the store to keep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptItem {
+    /// The address the sender claims for `bytes`.
+    pub id: BlobId,
+    /// The bytes as received.
+    pub bytes: Arc<[u8]>,
+    /// Who sent them.
+    pub from: PeerRef,
+}
+
+/// What the store did with one adopted blob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdoptOutcome {
+    /// Kept.
+    Admitted,
+    /// Already held. Nothing changed.
+    AlreadyHeld,
+    /// Kept; waits for something not held (a grant). Not a refusal.
+    Held {
+        /// What it waits for.
+        waiting_on: WaitKind,
+    },
+    /// Not now (storage pressure). Not a refusal.
+    Defer {
+        /// When to offer again, in milliseconds.
+        retry_after_ms: u32,
+    },
+    /// The bytes do not hash to `id`. Nothing is kept; the sender is struck.
+    Mismatch,
+    /// The store will not keep the bytes.
+    Refused {
+        /// The store's name for the refusal.
+        name: RefusalName,
+        /// Whether trying again later could succeed.
+        retryable: bool,
+    },
+}
+
+/// The store's answer to a range read of a row's plaintext.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadAnswer {
+    /// The bytes asked for (fewer at the end of the file).
+    Bytes(Vec<u8>),
+    /// These chunks are not held here yet.
+    Absent {
+        /// The missing chunk positions.
+        seqs: std::ops::Range<u32>,
+    },
+    /// The store cannot say yet.
+    Waiting(WaitKind),
+    /// Final.
+    No(RefusalName),
+}
+
+/// A blob being written, by the store's handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlobWriter(pub u64);
+
+/// What the store did with one written part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// Kept.
+    Ok,
+    /// Not now (storage pressure). Not a refusal.
+    Defer {
+        /// When to write again, in milliseconds.
+        retry_after_ms: u32,
+    },
+    /// The store will not take the part.
+    Refused(RefusalName),
+}
+
+/// A finished blob: what the host hands to the store's file-row producer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published {
+    /// The store's encoding of what the row needs.
+    pub descriptor: Arc<[u8]>,
+    /// The address of the root blob.
+    pub root: BlobId,
+    /// The plaintext length.
+    pub plain_len: u64,
+}
+
+/// Most ids in one `has_blobs` ask.
+pub const MAX_HAS_BLOBS: usize = 1024;
+/// Most items in one `adopt_blobs` call.
+pub const MAX_ADOPT_ITEMS: usize = 16;
+
 /// One entry of the store's feed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FeedItem {
@@ -213,6 +417,57 @@ pub struct FeedItem {
     pub statement_id: StatementId,
     /// The row the statement belongs to.
     pub row_id: RowId,
+    /// The serving class: 0 identity and trust, 1 membership, roster, key
+    /// grants and consent, 2 everything else. A node serves lower classes
+    /// first.
+    pub class: u8,
+}
+
+/// The id of an object: exactly 32 bytes. An object is a group of statements
+/// the store admits whole, in one call, all or nothing (a bundle). The store
+/// names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId(pub [u8; 32]);
+
+/// One statement of the accord set. The STORE sets `rank` and `kind` and
+/// decides the order; edge never derives either and never branches on them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccordItem {
+    /// The statement's id.
+    pub statement_id: StatementId,
+    /// The row it belongs to; `None` for a bundle, which is not a row.
+    pub row_id: Option<RowId>,
+    /// The object it belongs to: `Some` for a bundle statement (and then
+    /// `row_id` is `None`). Consecutive items with the same object id are one
+    /// object and travel in one frame.
+    pub object_id: Option<ObjectId>,
+    /// The signed statement, exactly as held.
+    pub bytes: Arc<[u8]>,
+    /// Serving rank: 0 is a bundle or a halt, higher is the rest. Opaque.
+    pub rank: u8,
+    /// What the statement is, for telemetry counts only. Opaque.
+    pub kind: Arc<str>,
+}
+
+/// The store's answer to [`StorePort::accord_set`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccordSet {
+    /// The items in serving order: rank 0 first (bundles in ancestry order,
+    /// then halts), then rank 1. A multi-statement row is whole or absent.
+    pub items: Vec<AccordItem>,
+    /// Whether the store left items out to meet the bounds it was given.
+    pub truncated: bool,
+    /// How many items it left out.
+    pub not_included_count: usize,
+    /// How many items the store counts as not included (its own field; kept
+    /// beside `not_included_count`). A count only: edge never logs contents.
+    pub not_included: usize,
+    /// How many rows a bundle cites that this node does not hold. A count
+    /// only.
+    pub lacks: usize,
+    /// How many rows a bundle cites that belong to another node. A count
+    /// only.
+    pub cited_other: usize,
 }
 
 /// One page of the store's feed.
@@ -243,6 +498,99 @@ pub struct NodeRoute {
     pub row_id: RowId,
     /// The statements of that row.
     pub statements: Vec<Statement>,
+}
+
+/// A hello's statements, each with its row id.
+pub type HelloSet = Vec<(RowId, Arc<[u8]>)>;
+
+/// A node code a person scanned or pasted, as the host got it: opaque bytes.
+/// This library never parses one; the adapter decodes it with the engine's own
+/// decoder. The code commits to the node's key (by its kid) and carries its
+/// route hints.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ContactCode(pub Arc<[u8]>);
+
+impl ContactCode {
+    /// Wrap the code's bytes.
+    pub fn new(bytes: &[u8]) -> Self {
+        Self(Arc::from(bytes))
+    }
+}
+
+/// One transport hint of a code, opaque: the wire tag (one byte; 1 tcp, 2 udp,
+/// 3 auto, 4 rnode, 5 http, 6 i2p, 7 kiss, 8 ble, others unknown and skipped by a
+/// dialler) and its body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialHint {
+    /// The hint's type byte.
+    pub tag: u8,
+    /// The hint's body bytes.
+    pub body: Vec<u8>,
+}
+
+/// What the code said the contact is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactKind {
+    /// A person's code: the node is theirs and the owner is checked after the seal.
+    User,
+    /// A node's own code: no owner check.
+    Node,
+}
+
+/// The plain dial targets a code carries: what the link layer needs to dial.
+/// The engine records these locally (unsigned, never served) and this is what
+/// the decoded code holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialHints {
+    /// The node the code commits to.
+    pub node: PeerRef,
+    /// The node's Reticulum transport identity: X25519 (32) then Ed25519 (32).
+    pub transport_identity: Box<[u8; 64]>,
+    /// The hints, most preferred first; possibly empty.
+    pub hints: Vec<DialHint>,
+    /// The identity the code named, if any.
+    pub identity: Option<PeerRef>,
+    /// What the code said the contact is, if it said.
+    pub kind: Option<ContactKind>,
+}
+
+/// What the checked admission of a dialled node's pre-seal hello decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnchorOutcome {
+    /// The hello matches the code: the link may be keyed to THIS peer.
+    Anchored {
+        /// The code's node.
+        peer: PeerRef,
+    },
+    /// The hello does not match: the dial fails closed with this token, and
+    /// nothing the hello carried may be used. Tokens the engine names:
+    /// `code_node_key_mismatch`, `code_route_signer_mismatch`,
+    /// `code_route_carries_no_transit_key` (and the doors' own refusals).
+    Refused {
+        /// The refusal's name, as the engine spells it.
+        token: &'static str,
+    },
+    /// The store cannot decide yet. Never a refusal.
+    Waiting(WaitKind),
+}
+
+/// What the post-seal owner check of a `user` code decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerOutcome {
+    /// The owner rows were admitted; `resolved` says whether the node's one
+    /// live owner is now the code's identity.
+    Admitted {
+        /// Whether the owner resolves to the code's identity yet.
+        resolved: bool,
+    },
+    /// Refused, nothing of the owner rows stored: `code_owner_mismatch`,
+    /// `code_owner_binding_not_for_node` (or a door's own refusal).
+    Refused {
+        /// The refusal's name, as the engine spells it.
+        token: &'static str,
+    },
+    /// A voice waits on another. Never a refusal.
+    Waiting(WaitKind),
 }
 
 /// A failure of the port itself, not an answer about a row.
@@ -290,12 +638,118 @@ pub trait StorePort: Send + Sync + 'static {
     /// held rows included.
     async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError>;
 
+    /// Like [`StorePort::since`], restricted to one serving class, in the
+    /// store's order, with the caller keeping one cursor per class. The
+    /// default answers `Unavailable`: a store with no per-class read. The
+    /// caller then falls back to the single feed.
+    async fn since_class(
+        &self,
+        class: u8,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<Page, PortError> {
+        let _ = (class, cursor, limit);
+        Err(PortError::Unavailable(
+            "no per-class feed on this store".into(),
+        ))
+    }
+
     /// What a held row waits for. `None` when the row is not held or not
     /// waiting.
     async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError>;
 
     /// Whether `peer` may be sent the statement `id`. Asked every time.
     async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError>;
+
+    /// Whether this node may show its network address to `peer`: the peer
+    /// shares a room with this node or is a consented contact (CC 5.4.6).
+    /// `Waiting` when the store cannot say yet. Asked every time; a store
+    /// that cannot answer returns [`PortError::Unavailable`], which a caller
+    /// reads as `Waiting`, never as `No` and never as `Yes`.
+    async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError>;
+
+    /// Whether this node should fetch `row`'s bytes, and what they are.
+    /// `Waiting` and `Defer` are waits, never refusals; `No` is the only
+    /// final answer.
+    async fn blob_plan(&self, row: &RowId) -> Result<PlanStep, PortError>;
+
+    /// The chunk list of `row`'s plan from `from_seq`, at most `limit`
+    /// entries, in seq order.
+    async fn plan_chunks(
+        &self,
+        row: &RowId,
+        from_seq: u32,
+        limit: u32,
+    ) -> Result<Vec<ChunkEntry>, PortError>;
+
+    /// Who holds `row`'s bytes.
+    async fn holders_of(&self, row: &RowId) -> Result<Holders, PortError>;
+
+    /// Which of these blobs are held, in order. At most [`MAX_HAS_BLOBS`].
+    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError>;
+
+    /// Whether `peer` may have blob `id` in the context of `row`. Asked on
+    /// EVERY request, and never cached by the caller. The answer is `Yes`
+    /// only if `row` cites `id` and `peer` may receive `row`: a row about
+    /// other content cannot lend these bytes. Storage pressure is `Defer`.
+    async fn may_serve_blob(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+        id: &BlobId,
+    ) -> Result<MayServe, PortError>;
+
+    /// The bytes of blob `id` as stored, byte for byte. No authority is
+    /// checked here: the caller asked [`StorePort::may_serve_blob`] first.
+    async fn get_blob(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError>;
+
+    /// Keep blobs received for `row`, answers in order. At most
+    /// [`MAX_ADOPT_ITEMS`]. The store checks each hash itself.
+    async fn adopt_blobs(
+        &self,
+        row: &RowId,
+        items: &[AdoptItem],
+    ) -> Result<Vec<AdoptOutcome>, PortError>;
+
+    /// Rows whose bytes this node should hold and does not, after `after` in
+    /// row-id order, at most `limit`.
+    async fn owed_blobs(&self, after: Option<RowId>, limit: usize)
+        -> Result<Vec<RowId>, PortError>;
+
+    /// Read `len` plaintext bytes of `row` from `offset`, for `viewer`.
+    async fn read_plain(
+        &self,
+        row: &RowId,
+        viewer: &PeerRef,
+        offset: u64,
+        len: u32,
+    ) -> Result<ReadAnswer, PortError>;
+
+    /// Begin writing a blob of `declared_len` plaintext bytes. `ctx` is the
+    /// host's bytes for the store, never read by the library.
+    async fn begin_blob(
+        &self,
+        ctx: &[u8],
+        declared_len: u64,
+    ) -> Result<Result<BlobWriter, RefusalName>, PortError>;
+
+    /// Write the next part (one chunk) of a blob.
+    async fn write_part(
+        &self,
+        w: BlobWriter,
+        seq: u32,
+        plaintext: &[u8],
+    ) -> Result<WriteOutcome, PortError>;
+
+    /// Finish a blob. A byte count other than the declared one is refused.
+    async fn finish_blob(&self, w: BlobWriter)
+        -> Result<Result<Published, RefusalName>, PortError>;
+
+    /// Drop a blob being written and evict what was written.
+    async fn abort_blob(&self, w: BlobWriter) -> Result<(), PortError>;
+
+    /// The nodes whose receipts of `row` the store holds.
+    async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError>;
 
     /// The statement's audience. `None`: the id is not held.
     async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError>;
@@ -307,12 +761,35 @@ pub trait StorePort: Send + Sync + 'static {
     /// The route the store holds for a node, if any.
     async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError>;
 
-    /// The statements a stranger must be handed first on a new link, in
-    /// order: the bundle and holder records the receiver needs to verify,
-    /// then the accord rows in force (halt, notify, drill, and the roster's
-    /// confirmation, resumption and decisions). A store that cannot say
-    /// answers [`PortError::Unavailable`].
-    async fn accord_set(&self) -> Result<Vec<Statement>, PortError> {
+    /// Admit an object whole: all its statements in one list (any order),
+    /// all or nothing. The store never splits it and edge never inspects the
+    /// statements. A retryable wait (a cited row neither in the list nor held)
+    /// is `PutOutcome::Waiting`; a terminal no is `Refused`. The default
+    /// answers `Unavailable`: a store with no such door.
+    async fn apply_object(
+        &self,
+        from: &PeerRef,
+        statements: &[Arc<[u8]>],
+    ) -> Result<PutOutcome, PortError> {
+        let _ = (from, statements);
+        Err(PortError::Unavailable(
+            "apply_object not provided".to_owned(),
+        ))
+    }
+
+    /// The accord set a node hands the other end first on a new link: the
+    /// bundle and holder records the receiver needs to verify, then the accord
+    /// rows in force. The STORE orders it (rank 0 first), keeps a
+    /// multi-statement row whole or leaves it out, and truncates to
+    /// `max_statements` and `max_bytes` without ever dropping a rank 0 item for
+    /// a rank 1 item. Edge sends the items as given and derives nothing. A
+    /// store that cannot say answers [`PortError::Unavailable`].
+    async fn accord_set(
+        &self,
+        max_statements: usize,
+        max_bytes: usize,
+    ) -> Result<AccordSet, PortError> {
+        let _ = (max_statements, max_bytes);
         Err(PortError::Unavailable("accord_set not provided".to_owned()))
     }
 
@@ -327,4 +804,35 @@ pub trait StorePort: Send + Sync + 'static {
         cursor: Option<Cursor>,
         limit: usize,
     ) -> Result<(Vec<PeerRef>, Option<Cursor>), PortError>;
+    /// **The checked admission of a dialled node's pre-seal hello** against the
+    /// contact `code` the dial started from (CC 5.3.3.10 E1 steps 5 to 9).
+    /// `statements` is the hello's set. The adapter decodes the code, picks the
+    /// node's own key record and its own `identity:occurrence` bind out of the
+    /// set, and asks the engine. Nothing is stored on a refusal.
+    async fn admit_dialled_hello(
+        &self,
+        code: &ContactCode,
+        statements: &[(RowId, Arc<[u8]>)],
+    ) -> Result<AnchorOutcome, PortError> {
+        let _ = (code, statements);
+        Err(PortError::Unavailable("admit_dialled_hello".into()))
+    }
+
+    /// The plain dial targets the code carries, recorded locally by the store.
+    async fn record_dial_hints(&self, code: &ContactCode) -> Result<DialHints, PortError> {
+        let _ = code;
+        Err(PortError::Unavailable("record_dial_hints".into()))
+    }
+
+    /// **The post-seal owner check** of a `user` code: the owner's key record
+    /// and the owner binding's voices, as the keyed link delivered them.
+    async fn admit_contact_owner(
+        &self,
+        code: &ContactCode,
+        owner_key_record: &[u8],
+        binding: &[Arc<[u8]>],
+    ) -> Result<OwnerOutcome, PortError> {
+        let _ = (code, owner_key_record, binding);
+        Err(PortError::Unavailable("admit_contact_owner".into()))
+    }
 }

@@ -28,11 +28,10 @@
 //!   ([`LabelValues::CallLeg`], [`call_legs`]), live calls only and capped.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::envelope_kind::EnvelopeKind;
 use crate::observability::{self as obs, HistogramSnapshot};
 
 #[path = "telemetry/call_legs.rs"]
@@ -167,29 +166,15 @@ closed_set!(
 );
 
 closed_set!(
-    /// A refused row's retry disposition when it finally landed.
-    DispositionLabel {
-        /// It was on the transient schedule.
-        Transient = "transient",
-        /// It was on the terminal schedule.
-        Terminal = "terminal",
-    }
-);
-
-closed_set!(
     /// The loops `loop.last_progress_age` watches. Each stamps on its own
     /// cadence, never per event, so the age carries no traffic.
     LoopName {
         /// The Reticulum event loop's heartbeat.
         Event = "event",
-        /// The outbound queue's sweeps.
-        Sweep = "sweep",
         /// The seat-roster tick.
         Seat = "seat",
         /// The load-ladder tick.
         Ladder = "ladder",
-        /// The outbound dispatcher.
-        Dispatcher = "dispatcher",
     }
 );
 
@@ -215,8 +200,6 @@ type DecisionRowSender = tokio::sync::broadcast::Sender<crate::decision_rows::De
 pub const SHAPING_LINK_KINDS: &[&str] = &["counted", "seat"];
 /// `ciris.edge.seal.keyer.workers` — the pool's size and how many run now.
 pub const KEYER_WORKER_STATES: &[&str] = &["configured", "busy"];
-/// `ciris.edge.replication.reply.queued` — the node's sum, and the fullest lane.
-pub const REPLY_QUEUED_STATS: &[&str] = &["sum", "max"];
 
 /// `ciris.edge.event.handler.duration` buckets, seconds. The 100 µs bound is
 /// what tells the model's handler time from "under a millisecond"
@@ -224,8 +207,6 @@ pub const REPLY_QUEUED_STATS: &[&str] = &["sum", "max"];
 pub const EVENT_HANDLER_BUCKETS: &[f64] = &[0.0001, 0.001, 0.01, 0.05, 0.25, 1.0, 5.0, 30.0];
 /// `ciris.edge.seal.keying.duration` buckets, seconds.
 pub const SEAL_KEYING_BUCKETS: &[f64] = &[0.005, 0.02, 0.05, 0.2, 1.0, 5.0, 10.0];
-/// `ciris.edge.replication.{inbound,reply}.wait` buckets, seconds.
-pub const REPLICATION_WAIT_BUCKETS: &[f64] = &[0.01, 0.1, 1.0, 5.0, 15.0, 60.0, 300.0];
 /// `ciris.edge.shaping.row.wait` buckets, seconds: coarse on purpose.
 pub const SHAPING_ROW_WAIT_BUCKETS: &[f64] = &[1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0];
 /// `ciris.edge.alm.failover.gap` buckets, seconds.
@@ -234,10 +215,6 @@ pub const ALM_FAILOVER_GAP_BUCKETS: &[f64] = &[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 15
 pub const CALL_SETUP_BUCKETS: &[f64] = &[0.25, 0.5, 1.0, 2.0, 5.0, 15.0, 60.0];
 /// `ciris.edge.first_contact.duration` buckets, seconds.
 pub const FIRST_CONTACT_BUCKETS: &[f64] = &[0.1, 1.0, 5.0, 30.0, 120.0, 600.0];
-/// `ciris.edge.refusal.attempts` buckets: refusals, not seconds.
-pub const REFUSAL_ATTEMPT_BUCKETS: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
-/// `ciris.edge.wake.first_round.duration` buckets, seconds.
-pub const WAKE_FIRST_ROUND_BUCKETS: &[f64] = &[1.0, 5.0, 15.0, 60.0, 300.0, 1800.0];
 
 /// A handler past this is logged as `edge.event_loop.slow`.
 pub const EVENT_LOOP_SLOW: Duration = Duration::from_millis(250);
@@ -464,20 +441,15 @@ impl ShapingWindows {
 pub struct TelemetrySnapshot {
     pub event_handler_duration_seconds: HashMap<String, HistogramSnapshot>,
     pub seal_keying_duration_seconds: HashMap<String, HistogramSnapshot>,
-    pub replication_inbound_wait_seconds: HashMap<String, HistogramSnapshot>,
-    pub replication_reply_wait_seconds: HashMap<String, HistogramSnapshot>,
     pub shaping_row_wait_seconds: HashMap<String, HistogramSnapshot>,
     pub alm_failover_gap_seconds: HashMap<String, HistogramSnapshot>,
     pub call_setup_duration_seconds: HashMap<String, HistogramSnapshot>,
     pub first_contact_duration_seconds: HashMap<String, HistogramSnapshot>,
-    pub refusal_attempts: HashMap<String, HistogramSnapshot>,
-    pub wake_first_round_duration_seconds: HistogramSnapshot,
     pub seal_keyer_queued: HashMap<String, u64>,
     pub seal_keyer_workers: HashMap<String, u64>,
     pub seal_awaiting_links: u64,
     pub seal_awaiting_bytes: u64,
     pub seal_held_bytes: u64,
-    pub replication_reply_queued: HashMap<String, u64>,
     pub load_tier: u64,
     pub load_host_pressure: u64,
     pub load_pressure_report_age_seconds: f64,
@@ -491,7 +463,6 @@ pub struct TelemetrySnapshot {
     pub forward_packets_per_second: u64,
     pub forward_bits_per_second: u64,
     pub shaping_enabled: u64,
-    pub av_datagrams_enabled: u64,
     pub shaping_links: HashMap<String, u64>,
     pub shaping_free_slots: u64,
     pub shaping_seat_roster_age_seconds: f64,
@@ -503,7 +474,6 @@ pub struct TelemetrySnapshot {
     pub leviculum_shed_packets: u64,
     pub direct_link_proposing: u64,
     pub alm_active_calls: u64,
-    pub alm_c3_peers: u64,
     pub alm_uplink_backlog_ms: u64,
     pub alm_media_budget_bps: u64,
     pub decision_row_unheard_total: HashMap<String, u64>,
@@ -511,18 +481,11 @@ pub struct TelemetrySnapshot {
     pub group_backfill_rows_read_total: u64,
     pub group_backfill_rows_kept_total: u64,
     pub group_backfill_completed_total: u64,
-    pub apply_refusals: HashMap<String, u64>,
     pub loop_last_progress_age_seconds: HashMap<String, f64>,
     pub node_alive: u64,
     pub call_legs: Vec<call_legs::CallLegSeries>,
     pub call_legs_overflow: u64,
 }
-
-/// The token of `apply_refusals` for a row moved from the transient schedule
-/// to the terminal one.
-pub const APPLY_REFUSAL_MOVED_TO_TERMINAL: &str = "moved_to_terminal";
-/// The token prefix of `apply_refusals` for a row refused and later admitted.
-pub const APPLY_REFUSAL_REFUSED_THEN_ADMITTED: &str = "refused_then_admitted";
 
 /// The `to:cause` keys of `load_tier_changes_total`.
 #[must_use]
@@ -557,27 +520,20 @@ pub struct EdgeTelemetry {
     epoch: Instant,
     event_handler: [AtomicHistogram; EventLabel::COUNT],
     seal_keying: [AtomicHistogram; StandingLabel::COUNT],
-    inbound_wait: [AtomicHistogram; EnvelopeKind::ALL.len()],
-    reply_wait: [AtomicHistogram; EnvelopeKind::ALL.len()],
     alm_failover_gap: [AtomicHistogram; FailoverCause::COUNT],
     call_setup: [AtomicHistogram; CallSetupOutcome::COUNT],
     first_contact: [AtomicHistogram; FirstContactOutcome::COUNT],
-    refusal_attempts: [AtomicHistogram; DispositionLabel::COUNT],
-    wake_first_round: AtomicHistogram,
-    /// When a resume waits on its first completed round, ms past `epoch` + 1.
-    woken_at_ms: AtomicU64,
     keyer_queued: [AtomicU64; StandingLabel::COUNT],
     keyer_workers: AtomicU64,
     keyer_busy: AtomicU64,
     seal_awaiting_links: AtomicU64,
     seal_awaiting_bytes: AtomicU64,
     seal_held_bytes: AtomicU64,
-    reply_lanes: Mutex<Vec<Weak<AtomicUsize>>>,
     load_tier: AtomicU64,
     load_host_pressure: AtomicU64,
     pressure_reported_at_ms: AtomicU64,
     load_tier_changes: Mutex<HashMap<String, u64>>,
-    /// The host's shed levers, read by the scheduler, the bridge and the
+    /// The host's shed levers, read by the replicator and the blob
     /// puller through this bag.
     pub levers: crate::load_levers::LoadLevers,
     forward_links_live: AtomicU64,
@@ -586,7 +542,6 @@ pub struct EdgeTelemetry {
     forward_pps: AtomicU64,
     forward_bps: AtomicU64,
     shaping_enabled: AtomicU64,
-    av_datagrams_enabled: AtomicU64,
     shaping_links_counted: AtomicU64,
     shaping_links_seat: AtomicU64,
     shaping_free_slots: AtomicU64,
@@ -599,7 +554,6 @@ pub struct EdgeTelemetry {
     leviculum_shed_packets: AtomicU64,
     direct_link_proposing: AtomicU64,
     alm_active_calls: AtomicU64,
-    alm_c3_peers: AtomicU64,
     alm_uplink_backlog_ms: AtomicU64,
     alm_media_budget_bps: AtomicU64,
     decision_row_unheard: [AtomicU64; DECISION_ROW_KINDS.len()],
@@ -607,8 +561,6 @@ pub struct EdgeTelemetry {
     group_backfill_rows_read: AtomicU64,
     group_backfill_rows_kept: AtomicU64,
     group_backfill_completed: AtomicU64,
-    moved_to_terminal: AtomicU64,
-    refused_then_admitted: Mutex<HashMap<&'static str, u64>>,
     loop_stamps: [AtomicU64; LoopName::COUNT],
     /// v45.1.7 — the live calls whose legs `call_legs` reads.
     pub call_legs: call_legs::CallLegRegistry,
@@ -620,21 +572,15 @@ impl Default for EdgeTelemetry {
             epoch: Instant::now(),
             event_handler: arr(),
             seal_keying: arr(),
-            inbound_wait: arr(),
-            reply_wait: arr(),
             alm_failover_gap: arr(),
             call_setup: arr(),
             first_contact: arr(),
-            refusal_attempts: arr(),
-            wake_first_round: AtomicHistogram::default(),
-            woken_at_ms: AtomicU64::new(0),
             keyer_queued: arr(),
             keyer_workers: AtomicU64::new(0),
             keyer_busy: AtomicU64::new(0),
             seal_awaiting_links: AtomicU64::new(0),
             seal_awaiting_bytes: AtomicU64::new(0),
             seal_held_bytes: AtomicU64::new(0),
-            reply_lanes: Mutex::new(Vec::new()),
             load_tier: AtomicU64::new(0),
             load_host_pressure: AtomicU64::new(0),
             pressure_reported_at_ms: AtomicU64::new(0),
@@ -646,7 +592,6 @@ impl Default for EdgeTelemetry {
             forward_pps: AtomicU64::new(0),
             forward_bps: AtomicU64::new(0),
             shaping_enabled: AtomicU64::new(0),
-            av_datagrams_enabled: AtomicU64::new(1),
             shaping_links_counted: AtomicU64::new(0),
             shaping_links_seat: AtomicU64::new(0),
             shaping_free_slots: AtomicU64::new(0),
@@ -658,7 +603,6 @@ impl Default for EdgeTelemetry {
             leviculum_shed_packets: AtomicU64::new(0),
             direct_link_proposing: AtomicU64::new(0),
             alm_active_calls: AtomicU64::new(0),
-            alm_c3_peers: AtomicU64::new(0),
             alm_uplink_backlog_ms: AtomicU64::new(0),
             alm_media_budget_bps: AtomicU64::new(0),
             decision_row_unheard: arr(),
@@ -666,8 +610,6 @@ impl Default for EdgeTelemetry {
             group_backfill_rows_read: AtomicU64::new(0),
             group_backfill_rows_kept: AtomicU64::new(0),
             group_backfill_completed: AtomicU64::new(0),
-            moved_to_terminal: AtomicU64::new(0),
-            refused_then_admitted: Mutex::new(HashMap::new()),
             loop_stamps: arr(),
             call_legs: call_legs::CallLegRegistry::default(),
         }
@@ -689,17 +631,6 @@ pub const DECISION_ROW_KINDS: [&str; 9] = [
     "cosign_pending",
     "cosign_signature",
 ];
-
-fn kind_slot(kind: EnvelopeKind) -> usize {
-    EnvelopeKind::ALL
-        .iter()
-        .position(|k| *k == kind)
-        .unwrap_or(0)
-}
-
-fn envelope_kind_tokens() -> Vec<&'static str> {
-    EnvelopeKind::ALL.iter().map(|k| k.as_wire_str()).collect()
-}
 
 impl EdgeTelemetry {
     /// Milliseconds past this bag's epoch, plus one: 0 stays "never".
@@ -750,16 +681,6 @@ impl EdgeTelemetry {
         self.seal_keying[usize::from(!standing)].observe(SEAL_KEYING_BUCKETS, d);
     }
 
-    /// A responder frame of `kind` sat `d` in the inbox.
-    pub fn observe_inbound_wait(&self, kind: EnvelopeKind, d: Duration) {
-        self.inbound_wait[kind_slot(kind)].observe(REPLICATION_WAIT_BUCKETS, d);
-    }
-
-    /// A reply of `kind` sat `d` in its lane.
-    pub fn observe_reply_wait(&self, kind: EnvelopeKind, d: Duration) {
-        self.reply_wait[kind_slot(kind)].observe(REPLICATION_WAIT_BUCKETS, d);
-    }
-
     /// A failover left this node with no primary for `d`.
     pub fn observe_failover_gap(&self, cause: FailoverCause, d: Duration) {
         self.alm_failover_gap[cause as usize].observe(ALM_FAILOVER_GAP_BUCKETS, d);
@@ -773,27 +694,6 @@ impl EdgeTelemetry {
     /// A first-contact request ended.
     pub fn observe_first_contact(&self, outcome: FirstContactOutcome, d: Duration) {
         self.first_contact[outcome as usize].observe(FIRST_CONTACT_BUCKETS, d);
-    }
-
-    /// A row landed after `attempts` refusals on `disposition`'s schedule.
-    pub fn observe_refusal_attempts(&self, disposition: DispositionLabel, attempts: u64) {
-        self.refusal_attempts[disposition as usize]
-            .observe_count(REFUSAL_ATTEMPT_BUCKETS, attempts);
-    }
-
-    /// The node resumed: the next completed round closes the clock.
-    pub fn note_woken(&self) {
-        self.woken_at_ms.store(self.stamp(), Ordering::Relaxed);
-    }
-
-    /// A round completed.
-    pub fn note_round_completed(&self) {
-        let woken = self.woken_at_ms.swap(0, Ordering::Relaxed);
-        if woken != 0 {
-            let ms = self.stamp().saturating_sub(woken);
-            self.wake_first_round
-                .observe(WAKE_FIRST_ROUND_BUCKETS, Duration::from_millis(ms));
-        }
     }
 
     /// The keyer's queues now.
@@ -822,31 +722,6 @@ impl EdgeTelemetry {
     /// Frames held during keying now, bytes.
     pub fn set_seal_held(&self, bytes: usize) {
         self.seal_held_bytes.store(bytes as u64, Ordering::Relaxed);
-    }
-
-    /// A new reply lane; `queued` is its depth, kept by the lane.
-    pub fn register_reply_lane(&self, queued: &Arc<AtomicUsize>) {
-        self.reply_lanes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Arc::downgrade(queued));
-    }
-
-    fn reply_queued(&self) -> HashMap<String, u64> {
-        let (mut sum, mut max) = (0u64, 0u64);
-        self.reply_lanes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|l| {
-                let Some(lane) = l.upgrade() else {
-                    return false;
-                };
-                let n = lane.load(Ordering::Relaxed) as u64;
-                sum += n;
-                max = max.max(n);
-                true
-            });
-        HashMap::from([("sum".to_string(), sum), ("max".to_string(), max)])
     }
 
     /// The ladder's tier and the host's pressure now.
@@ -898,13 +773,6 @@ impl EdgeTelemetry {
             .store(u64::from(free_slots), Ordering::Relaxed);
     }
 
-    /// leviculum#102 — whether new A/V legs may use unordered datagrams (the
-    /// host's `set_av_datagrams_enabled` lever).
-    pub fn set_av_datagrams_enabled(&self, enabled: bool) {
-        self.av_datagrams_enabled
-            .store(u64::from(enabled), Ordering::Relaxed);
-    }
-
     /// The seat roster was read just now.
     pub fn note_seat_roster_read(&self) {
         self.seat_roster_read_at_ms
@@ -939,24 +807,12 @@ impl EdgeTelemetry {
         self.alm_active_calls.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A call ended, taking its `c3_peers` with it.
-    pub fn call_ended(&self, c3_peers: u64) {
-        let dec = |a: &AtomicU64, by: u64| {
-            let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(by))
-            });
-        };
-        dec(&self.alm_active_calls, 1);
-        dec(&self.alm_c3_peers, c3_peers);
-    }
-
-    /// A call's C3-speaking members went from `before` to `after`.
-    pub fn move_c3_peers(&self, before: u64, after: u64) {
-        self.alm_c3_peers.fetch_add(after, Ordering::Relaxed);
+    /// A call ended.
+    pub fn call_ended(&self) {
         let _ = self
-            .alm_c3_peers
+            .alm_active_calls
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(before))
+                Some(v.saturating_sub(1))
             });
     }
 
@@ -989,22 +845,6 @@ impl EdgeTelemetry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
     }
 
-    /// A refused row moved to the terminal schedule.
-    pub fn note_moved_to_terminal(&self) {
-        self.moved_to_terminal.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// A refused row was admitted; `class` is the last refusal's class, if it
-    /// had one.
-    pub fn note_refused_then_admitted(&self, class: Option<&'static str>) {
-        *self
-            .refused_then_admitted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(class.unwrap_or(REFUSAL_CLASS_OTHER))
-            .or_insert(0) += 1;
-    }
-
     /// `name` turned just now.
     pub fn beat(&self, name: LoopName) {
         self.loop_stamps[name as usize].store(self.stamp(), Ordering::Relaxed);
@@ -1029,7 +869,6 @@ impl EdgeTelemetry {
     #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn snapshot(&self) -> TelemetrySnapshot {
-        let kinds = envelope_kind_tokens();
         let mut changes: HashMap<String, u64> = load_tier_change_keys()
             .into_iter()
             .map(|k| (k, 0))
@@ -1048,22 +887,6 @@ impl EdgeTelemetry {
             .map(|k| (k, 0))
             .collect();
         lever_changes.extend(self.levers.changes());
-        let mut apply_refusals: HashMap<String, u64> = REFUSAL_CLASSES
-            .iter()
-            .map(|c| (format!("{APPLY_REFUSAL_REFUSED_THEN_ADMITTED}:{c}"), 0))
-            .collect();
-        for (c, n) in self
-            .refused_then_admitted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-        {
-            apply_refusals.insert(format!("{APPLY_REFUSAL_REFUSED_THEN_ADMITTED}:{c}"), *n);
-        }
-        apply_refusals.insert(
-            APPLY_REFUSAL_MOVED_TO_TERMINAL.to_string(),
-            self.moved_to_terminal.load(Ordering::Relaxed),
-        );
         let subscribers = self
             .decision_rows
             .read()
@@ -1082,16 +905,6 @@ impl EdgeTelemetry {
                 &self.seal_keying,
                 SEAL_KEYING_BUCKETS,
             ),
-            replication_inbound_wait_seconds: hist_family(
-                &kinds,
-                &self.inbound_wait,
-                REPLICATION_WAIT_BUCKETS,
-            ),
-            replication_reply_wait_seconds: hist_family(
-                &kinds,
-                &self.reply_wait,
-                REPLICATION_WAIT_BUCKETS,
-            ),
             shaping_row_wait_seconds: self.shaping_windows.published_wait(),
             alm_failover_gap_seconds: hist_family(
                 FailoverCause::TOKENS,
@@ -1108,14 +921,6 @@ impl EdgeTelemetry {
                 &self.first_contact,
                 FIRST_CONTACT_BUCKETS,
             ),
-            refusal_attempts: hist_family(
-                DispositionLabel::TOKENS,
-                &self.refusal_attempts,
-                REFUSAL_ATTEMPT_BUCKETS,
-            ),
-            wake_first_round_duration_seconds: self
-                .wake_first_round
-                .snapshot(WAKE_FIRST_ROUND_BUCKETS),
             seal_keyer_queued: counter_family(StandingLabel::TOKENS, &self.keyer_queued),
             seal_keyer_workers: HashMap::from([
                 (
@@ -1127,7 +932,6 @@ impl EdgeTelemetry {
             seal_awaiting_links: self.seal_awaiting_links.load(Ordering::Relaxed),
             seal_awaiting_bytes: self.seal_awaiting_bytes.load(Ordering::Relaxed),
             seal_held_bytes: self.seal_held_bytes.load(Ordering::Relaxed),
-            replication_reply_queued: self.reply_queued(),
             load_tier: self.load_tier.load(Ordering::Relaxed),
             load_host_pressure: self.load_host_pressure.load(Ordering::Relaxed),
             load_pressure_report_age_seconds: self.age_seconds(&self.pressure_reported_at_ms),
@@ -1150,7 +954,6 @@ impl EdgeTelemetry {
             forward_packets_per_second: self.forward_pps.load(Ordering::Relaxed),
             forward_bits_per_second: self.forward_bps.load(Ordering::Relaxed),
             shaping_enabled: self.shaping_enabled.load(Ordering::Relaxed),
-            av_datagrams_enabled: self.av_datagrams_enabled.load(Ordering::Relaxed),
             shaping_links: HashMap::from([
                 (
                     "counted".to_string(),
@@ -1180,7 +983,6 @@ impl EdgeTelemetry {
             leviculum_shed_packets: self.leviculum_shed_packets.load(Ordering::Relaxed),
             direct_link_proposing: self.direct_link_proposing.load(Ordering::Relaxed),
             alm_active_calls: self.alm_active_calls.load(Ordering::Relaxed),
-            alm_c3_peers: self.alm_c3_peers.load(Ordering::Relaxed),
             alm_uplink_backlog_ms: self.alm_uplink_backlog_ms.load(Ordering::Relaxed),
             alm_media_budget_bps: self.alm_media_budget_bps.load(Ordering::Relaxed),
             decision_row_unheard_total: counter_family(
@@ -1191,7 +993,6 @@ impl EdgeTelemetry {
             group_backfill_rows_read_total: self.group_backfill_rows_read.load(Ordering::Relaxed),
             group_backfill_rows_kept_total: self.group_backfill_rows_kept.load(Ordering::Relaxed),
             group_backfill_completed_total: self.group_backfill_completed.load(Ordering::Relaxed),
-            apply_refusals,
             node_alive: u64::from(self.alive()),
             loop_last_progress_age_seconds: LoopName::ALL
                 .iter()
@@ -1215,24 +1016,6 @@ fn slow_log() -> &'static crate::log_throttle::LogThrottle {
     static LOG: std::sync::OnceLock<crate::log_throttle::LogThrottle> = std::sync::OnceLock::new();
     LOG.get_or_init(|| crate::log_throttle::LogThrottle::new(4, Duration::from_mins(1), 64))
 }
-
-/// The class token of a refusal edge could not classify.
-pub const REFUSAL_CLASS_OTHER: &str = "other";
-/// The classes `refused_then_admitted` carries: every
-/// [`ApplyRefusalClass`](crate::replication::bridge::ApplyRefusalClass) token
-/// and [`REFUSAL_CLASS_OTHER`].
-pub const REFUSAL_CLASSES: &[&str] = &[
-    "community_roster_fork",
-    "retry_after_roster",
-    "roster_authority_unauthorized",
-    "retry_after_standing",
-    "not_a_community_member",
-    "not_a_family_member",
-    "third_party_row",
-    "retry_after_consent",
-    "membership_consent_refused",
-    REFUSAL_CLASS_OTHER,
-];
 
 /// What a catalogue row measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1279,14 +1062,12 @@ pub enum Exposure {
 pub enum LabelValues {
     /// Exactly these, each present at zero from the first snapshot.
     Closed(&'static [&'static str]),
-    /// One of the `kind` tokens of [`EnvelopeKind`], each present at zero.
-    EnvelopeKinds,
     /// A compile-time token at each increment site, or persist's refusal
     /// token: bounded by the source, not listed here, and absent until first
     /// seen.
     Tokens,
-    /// Keyed by a peer. Only `peer_reachability_ratio` and `recent_withholds`,
-    /// both operator-only, and neither may be joined by a new field.
+    /// Keyed by a peer. Only `peer_reachability_ratio`,
+    /// operator-only, and it may not be joined by a new field.
     PeerKeyed,
     /// v45.1.7 — one live call leg's series ([`call_legs`]): a room, a call,
     /// a member (`ciris.call.member`, a peer key: a named exception to "no
@@ -1340,7 +1121,6 @@ const REASON: Option<(&str, LabelValues)> = Some(("reason", LabelValues::Tokens)
 const CALL_LEG: Option<(&str, LabelValues)> = Some(("ciris.call.member", LabelValues::CallLeg));
 const LEVER_TOKENS: &[&str] = &["walk", "page", "bulk"];
 const FORWARD_REFUSAL_REASONS: &[&str] = &[obs::FORWARD_REFUSED_CAPACITY];
-const KINDS: Option<(&str, LabelValues)> = Some(("kind", LabelValues::EnvelopeKinds));
 
 // A catalogue row's label is an `Option`; this is its closed spelling.
 #[allow(clippy::unnecessary_wraps)]
@@ -1356,11 +1136,7 @@ use Unit::{BitsPerSecond, Bytes, Count, Milliseconds, Nanoseconds, Ratio, Second
 
 /// Every bundle field, one row each. See the module docs.
 pub const TELEMETRY_CATALOGUE: &[TelemetrySpec] = &[
-    spec("envelopes_sent_total", "ciris.edge.envelopes.sent", Counter, Count, Some(("message_type", LabelValues::Tokens)), "Envelopes signed and offered, by message type."),
-    spec("envelopes_received_total", "ciris.edge.envelopes.received", Counter, Count, Some(("message_type", LabelValues::Tokens)), "Envelopes verified inbound, by message type."),
     spec("send_failures_total", "ciris.edge.send.failures", Counter, Count, REASON, "Failed sends, by transport and error class."),
-    spec("verify_failures_total", "ciris.edge.verify.failures", Counter, Count, REASON, "Inbound verifications refused, by class."),
-    spec("durable_enqueued_total", "ciris.edge.durable.enqueued", Counter, Count, Some(("class", LabelValues::Tokens)), "Durable sends enqueued, by delivery class."),
     spec("transport_bytes_in_total", "ciris.edge.transport.bytes.in", Counter, Bytes, Some(("transport", LabelValues::Tokens)), "Bytes received, by transport."),
     spec("transport_bytes_out_total", "ciris.edge.transport.bytes.out", Counter, Bytes, Some(("transport", LabelValues::Tokens)), "Bytes sent, by transport."),
     spec("transport_wire_bytes_in_total", "ciris.edge.transport.wire.bytes.in", Counter, Bytes, Some(("transport:plane", LabelValues::Tokens)), "Bytes received on the wire, by closed transport and plane (11 x 11 at most); a transport's planes sum to what its interfaces carried, and `other` is what edge did not attribute."),
@@ -1371,21 +1147,13 @@ pub const TELEMETRY_CATALOGUE: &[TelemetrySpec] = &[
     spec("top_peers_by_bytes", "ciris.edge.peers.top_by_bytes", Gauge, Bytes, Some(("rank", LabelValues::Tokens)), "The 10 heaviest peers by wire bytes since start (Space-Saving, 64 counters), each keyed in the bundle by a per-process salted hash, never a label; the flat form carries ranks 0-9 only."),
     spec("link_duration_seconds", "ciris.edge.link.duration", Histogram, Seconds, Some(("class:cause", LabelValues::Tokens)), "Established to closed, by the peer_activity class it came up under (else `dialled` or `unidentified`) and its close cause: at most 8 x 13 label sets, buckets 1 s to 6 h."),
     spec("peer_reachability_ratio", "ciris.edge.peer.reachability", Gauge, Ratio, Some(("peer", LabelValues::PeerKeyed)), "Per-peer send success. Names peers: never public."),
-    spec("inbound_dropped_low_trust", "ciris.edge.inbound.dropped_low_trust", Counter, Count, None, "Envelopes dropped by the trust short-circuit."),
-    spec("replication_round_outcomes_total", "ciris.edge.round.outcomes", Counter, Count, closed("outcome", &["completed", "refused", "timed_out", "error", "no_route"]), "Anti-entropy rounds, by outcome."),
-    spec("replication_inbound_backpressure_drops", "ciris.edge.replication.inbound.backpressure_drops", Counter, Count, None, "Frames dropped at a full coordinator inbox."),
-    spec("replication_inbound_backpressure_drops_by_role", "ciris.edge.replication.inbound.backpressure_drops_by_role", Counter, Count, Some(("role", LabelValues::Tokens)), "The same, by role."),
     spec("blob_route_refusals", "ciris.edge.blob.route_refusals", Counter, Count, REASON, "Blob holders dropped from a pull, by refusal."),
     spec("blob_serve_refusals", "ciris.edge.blob.serve_refusals", Counter, Count, REASON, "Blob serves refused, by reason."),
-    spec("blob_serve_legacy_dag_walks", "ciris.edge.blob.serve_legacy_dag_walks", Counter, Count, None, "Chunk serves that fell back to the legacy DAG walk."),
     spec("blob_scoped_carriers", "ciris.edge.blob.scoped_carriers", Counter, Count, Some(("carrier", LabelValues::Tokens)), "Scoped blob carriage, by carrier."),
     spec("blob_pull_sources", "ciris.edge.blob.pull_sources", Counter, Count, Some(("source", LabelValues::Tokens)), "Blob pulls, by source."),
     spec("blob_pull_refusals", "ciris.edge.blob.pull_refusals", Counter, Count, REASON, "Blob pulls refused, by reason."),
     spec("blob_dag_phases", "ciris.edge.blob.dag.phases", Counter, Nanoseconds, Some(("phase", LabelValues::Tokens)), "Chunk-DAG time by phase: total nanoseconds and samples."),
     spec("blob_dag_chunks", "ciris.edge.blob.dag.chunks", Counter, Count, Some(("outcome", LabelValues::Tokens)), "Chunks by outcome."),
-    spec("durability_custody", "ciris.edge.durability.custody", Counter, Count, Some(("outcome", LabelValues::Tokens)), "Custody claims by outcome."),
-    spec("delivery_receipts", "ciris.edge.delivery.receipts", Counter, Count, Some(("outcome", LabelValues::Tokens)), "Delivery receipts by outcome."),
-    spec("bootstrap_door_outcomes", "ciris.edge.bootstrap_door.outcomes", Counter, Count, Some(("decision", LabelValues::Tokens)), "Bootstrap door decisions."),
     spec("transport_inbound_drops", "ciris.edge.transport.inbound_drops", Counter, Count, REASON, "Frames dropped at the transport's inbound, by reason."),
     spec("first_contact_outcomes", "ciris.edge.first_contact.outcomes", Counter, Count, REASON, "First-contact outcomes on this node's opaque plane."),
     spec("av_plane", "ciris.edge.av.plane", Counter, Count, closed("reason", obs::AV_PLANE_LABELS), "A/V and ALM events; `alm_failover`, `alm_switch`, `alm_epoch_resync`, `alm_loop_detected`, `alm_over_claim` among them."),
@@ -1393,23 +1161,10 @@ pub const TELEMETRY_CATALOGUE: &[TelemetrySpec] = &[
     spec("link_shaping", "ciris.edge.link_shaping", Counter, Count, closed("reason", obs::LINK_SHAPING_LABELS), "Shaping outcomes. Raw real frames are not here: see `shaping_frames_real_windowed`."),
     spec("direct_link", "ciris.edge.direct_link", Counter, Count, closed("reason", obs::DIRECT_LINK_LABELS), "Direct-link attempts and outcomes."),
     spec("peer_binding", "ciris.edge.peer_binding", Counter, Count, closed("reason", obs::PEER_BINDING_LABELS), "Peer binding outcomes."),
-    spec("key_plane_sweep", "ciris.edge.key_plane.sweep", Counter, Count, REASON, "Key-plane sweep counts."),
-    spec("sweep_permits", "ciris.edge.sweep_permits", Counter, Count, REASON, "Sweep-gate acquires by the call site that took one (holdings index pages, feed pages, key-plane subject reads, the send-set read, advertise pages, subject Pulls)."),
-    spec("holdings_index", "ciris.edge.holdings_index", Counter, Count, REASON, "Holdings index: answers from the set or a drain, fallbacks, boots, audits, drift both ways, write-throughs, feed probes."),
-    spec("holdings_index_gauge", "ciris.edge.holdings_index.gauge", Gauge, Count, REASON, "Holdings index gauges: set size, status (0 unbooted, 1 booting, 2 ready, 3 suspect), source of the last answer (1 set, 2 drain), last drain milliseconds."),
     spec("persisted_standing", "ciris.edge.persisted_standing", Counter, Count, REASON, "Persisted-standing refresh: passes, pass milliseconds, ticks skipped, passes cut, sweeps and rows walked."),
     spec("link_stall", "ciris.edge.link_stall", Counter, Count, closed("reason", obs::LINK_STALL_LABELS), "Stalled-link guard outcomes."),
     spec("direct_link_upgrade_guarded", "ciris.edge.direct_link.upgrade_guarded", Counter, Count, closed("reason", obs::UPGRADE_GUARDED_LABELS), "Resources kept off a link with an upgrade in flight. `upgrade_guarded_ship` growing steadily means sends keep arriving on links mid-upgrade and waiting; `direct_link_failed_held` in `direct_link` is the wedge this guards, on a peer or a retry the guard cannot see."),
-    spec("advertise", "ciris.edge.advertise", Counter, Count, closed("reason", obs::ADVERTISE_LABELS), "The advertise sweep. `advertise_watermark_evicted` growing steadily means the cursor map is thrashing; `advertise_read_failed` is a page whose read failed, with its cursor held."),
-    spec("replication_reach", "ciris.edge.replication.reach", Counter, Count, closed("reason", obs::REPLICATION_REACH_LABELS), "How replication frames reached their peer (on a link the peer opened, or dialled), sends and rounds refused before any seek toward a peer E1 never dials, and the path seeks and requests a dial raised (CIRISEdge#971)."),
-    spec("bundle_pull", "ciris.edge.replication.bundle_pull", Counter, Count, closed("reason", obs::BUNDLE_PULL_LABELS), "Bundle-seat Pull cycles by cause (first contact, timer, host kick, local write), the Pulls they sent by subject (self, seat, owner), Pulls held back by a throttle hint, and answers from no-consent seats by subject kind (self, seat, owner, other) and throttled (CIRISEdge#971 (d))."),
-    spec("initiator_peers", "ciris.edge.replication.initiator_peers", Gauge, Count, closed("source", obs::INITIATOR_PEERS_LABELS), "Distinct peers this node opens replication rounds toward, by source: host (consent), bundle (#881), homed. All zero: this node rounds with nobody (CIRISEdge#971)."),
-    spec("memo_reads", "ciris.edge.memo.reads", Counter, Count, closed("memo.reason", obs::MEMO_READ_LABELS), "Every lookup through a hot-path memo (owner, announce, own set, the four key planes, accord relay), by `<memo>.<reason>`: `hit`, `joined` (waited on another read), and the reads by cause, `miss` (never filled), `ttl` (expired) or `invalidated` (an event dropped it live). A memo's reads are its last three; the consent send set's are `advertise_send_set_lookup_*` / `_read_*` / `_expired`."),
-    spec("structure_sizes", "ciris.edge.structure.sizes", Gauge, Count, closed("structure", obs::STRUCTURE_SIZE_LABELS), "Entries in the sets and indexes hot paths walk, set where each changes: the last send set (named, owner-routed, collective-routed), the owner, announce and own-set memos, the accord relay verdicts, the advertise watermarks (against 8192), the signers rows are parked on, and each key plane's store-feed inbox (against 4096)."),
     spec("direct_links_active", "ciris.edge.direct_links.active", Gauge, Count, None, "Links on a punched interface now."),
-    spec("replication_routed_to_responder_total", "ciris.edge.replication.routed.responder", Counter, Count, None, "Frames routed to a responder."),
-    spec("replication_routed_to_initiator_total", "ciris.edge.replication.routed.initiator", Counter, Count, None, "Frames routed to an initiator."),
-    spec("replication_reply_dropped_total", "ciris.edge.replication.reply_dropped", Counter, Count, None, "Replies with no round to land in."),
     spec("announce_intake_evictions", "ciris.edge.announce.intake_evictions", Counter, Count, None, "Announce intake entries evicted at capacity."),
     spec("transport_packets_dropped", "ciris.edge.transport.packets_dropped", Counter, Count, None, "Packets the transport reported dropped."),
     spec("known_destination_evictions", "ciris.edge.known_destination.evictions", Gauge, Count, None, "leviculum's known-destination evictions, mirrored."),
@@ -1425,31 +1180,7 @@ pub const TELEMETRY_CATALOGUE: &[TelemetrySpec] = &[
     spec("announce_queue_drop_first_seen", "ciris.edge.announce.queue_drop_first_seen", Counter, Count, None, "First-seen announces dropped at a full lane."),
     spec("channel_first_skipped_over_cap", "ciris.edge.channel_first.skipped_over_cap", Counter, Count, None, "Reverse-path frames too big for Channel-first."),
     spec("announce_to_binding_ms_last", "ciris.edge.announce.to_binding_last", Gauge, Milliseconds, None, "The latest first-seen bind's latency."),
-    spec("withholds_by_reason", "ciris.edge.withholds", Counter, Count, REASON, "Rows withheld from a peer, by reason."),
-    spec("recent_withholds", "ciris.edge.withholds.recent", Gauge, Count, Some(("peer", LabelValues::PeerKeyed)), "The latest withholds with their peer. Names peers: never public."),
-    spec("replication_envelopes_served_total", "ciris.edge.replication.envelopes_served", Counter, Count, KINDS, "Envelopes sent on the replication plane, pushed or delivered, by kind."),
-    spec("apply_refusals_by_kind", "ciris.edge.apply_refusals.by_kind", Counter, Count, KINDS, "Apply refusals, by kind."),
-    spec("key_apply_refusals_by_reason", "ciris.edge.apply_refusals.key", Counter, Count, REASON, "Key-plane refusals, by persist token."),
-    spec("attestation_apply_refusals_by_reason", "ciris.edge.apply_refusals.attestation", Counter, Count, REASON, "Attestation refusals, by persist token."),
-    spec("apply_refusals_by_class", "ciris.edge.apply_refusals.by_class", Counter, Count, REASON, "Apply refusals, by edge's class."),
-    spec("envelope_kind_retired_refusals", "ciris.edge.apply_refusals.kind_retired", Counter, Count, REASON, "Rows of a retired kind refused."),
-    spec("rows_parked_on_signer", "ciris.edge.rows.parked_on_signer", Counter, Count, KINDS, "Rows parked on an absent signer, by kind."),
-    spec("signer_releases", "ciris.edge.rows.signer_releases", Counter, Count, None, "Rows released when their signer landed."),
-    spec("retry_suppressions", "ciris.edge.retry.suppressions", Counter, Count, None, "Asks the refusal memory suppressed."),
-    spec("signer_park_evictions", "ciris.edge.rows.signer_park_evictions", Counter, Count, None, "Parked rows evicted at the cap."),
-    spec("refusal_memory_len", "ciris.edge.refusal_memory.len", Gauge, Count, None, "Rows remembered as refused."),
-    spec("refusal_memory_capacity", "ciris.edge.refusal_memory.capacity", Gauge, Count, None, "The bound on that."),
-    spec("parked_on_signer_len", "ciris.edge.rows.parked_on_signer.len", Gauge, Count, None, "Rows parked on a signer now."),
-    spec("parked_on_signer_capacity", "ciris.edge.rows.parked_on_signer.capacity", Gauge, Count, None, "The bound on that."),
-    spec("replication_applied_total", "ciris.edge.replication.applied", Counter, Count, KINDS, "Rows applied, by kind."),
-    spec("replication_duplicate_total", "ciris.edge.replication.duplicate", Counter, Count, KINDS, "Rows already held, by kind."),
-    spec("removal_delivery", "ciris.edge.removal.delivery", Gauge, Count, Some(("state", LabelValues::Tokens)), "Tracked removals: offered, acked, unacked. Rows, not peers."),
-    spec("replication_round_duration_seconds", "ciris.edge.round.duration", Histogram, Seconds, KINDS, "Anti-entropy round time, by kind."),
-    spec("sweep_permit_wait_seconds", "ciris.edge.sweep.permit_wait", Histogram, Seconds, None, "Time an advertise sweep waited for its permit."),
-    spec("responder_rounds_total", "ciris.edge.responder.rounds", Counter, Count, Some(("outcome", LabelValues::Tokens)), "Responder rounds by `kind:outcome`, including `reply_shed`, `reply_shed_node` and `reply_expired`, and `opened_*` for the message that opened a round (summary, pull, cursor_pull, fetch, deliver, diff)."),
-    spec("peer_activity", "ciris.edge.peer.activity", Counter, Count, Some(("label", LabelValues::Tokens)), "Per peer class (the attestation send-set axis that last resolved the peer, or `unknown`): initiator round outcomes (`initiator.<class>.<outcome>`), links identified and closed (`link_up.<class>`, `link_down.<class>.<cause>`), and each peer's replication frame level once per process (`wire.v3` / `wire.legacy`)."),
-    spec("persist_reads", "ciris.edge.persist.reads", Counter, Count, Some(("label", LabelValues::Tokens)), "persist's read counters by door and caller label (`<door>:<caller>.<reads|rows|bytes>`), from persist's own snapshot: which edge site each store read was made for."),
-    spec("replication_io", "ciris.edge.replication.io", Counter, Count, Some(("label", LabelValues::Tokens)), "Replication rows and envelope bytes moved, by `kind:label`: Deliver rows and bytes in and out (an answer or a proactive push), Summary refs and Diff wants in and out, Pulls in and out."),
+    spec("peer_activity", "ciris.edge.peer.activity", Counter, Count, Some(("label", LabelValues::Tokens)), "Per peer class (the attestation send-set axis that last resolved the peer, or `unknown`): links identified and closed (`link_up.<class>`, `link_down.<class>.<cause>`)."),
     spec("responder_link_up_seconds", "ciris.edge.responder.link_up", Histogram, Seconds, Some(("stage", LabelValues::Tokens)), "Responder link-up time, by stage."),
     spec("responder_link_up_total", "ciris.edge.responder.link_up.outcomes", Counter, Count, Some(("outcome", LabelValues::Closed(&obs::LINK_UP_OUTCOMES))), "Responder link-ups, by outcome."),
     spec("recovered_links_total", "ciris.edge.links.recovered", Counter, Count, None, "Links rebuilt after a lost `LinkEstablished`."),
@@ -1457,20 +1188,15 @@ pub const TELEMETRY_CATALOGUE: &[TelemetrySpec] = &[
     // v44
     spec("event_handler_duration_seconds", "ciris.edge.event.handler.duration", Histogram, Seconds, closed("event", EventLabel::TOKENS), "Time one event held the Reticulum event loop, timer arms included. Spans the frames a keying replays."),
     spec("seal_keying_duration_seconds", "ciris.edge.seal.keying.duration", Histogram, Seconds, closed("standing", StandingLabel::TOKENS), "A handshake's time from the keyer's queue to its outcome, decapsulation included."),
-    spec("replication_inbound_wait_seconds", "ciris.edge.replication.inbound.wait", Histogram, Seconds, KINDS, "A frame's time in a responder's inbox, before its step."),
-    spec("replication_reply_wait_seconds", "ciris.edge.replication.reply.wait", Histogram, Seconds, KINDS, "A reply's time in its lane, before its send. Every job, expired ones too; the count is the lane's jobs done."),
     spec("shaping_row_wait_seconds", "ciris.edge.shaping.row.wait", Histogram, Seconds, closed("class", ShapingClass::TOKENS), "Time a row took to leave a shaped link. Published per class per window W, only at 3 or more links."),
     spec("alm_failover_gap_seconds", "ciris.edge.alm.failover.gap", Histogram, Seconds, closed("cause", FailoverCause::TOKENS), "Time this node held a stream with no primary after a failover."),
     spec("call_setup_duration_seconds", "ciris.edge.call.setup.duration", Histogram, Seconds, closed("outcome", CallSetupOutcome::TOKENS), "Join to first frame heard, or to the call's end."),
     spec("first_contact_duration_seconds", "ciris.edge.first_contact.duration", Histogram, Seconds, closed("outcome", FirstContactOutcome::TOKENS), "A first-contact request's time to its end, as the requester saw it."),
-    spec("refusal_attempts", "ciris.edge.refusal.attempts", Histogram, Count, closed("disposition", DispositionLabel::TOKENS), "Refusals a row took before it landed. Sum is in refusals, not seconds."),
-    spec("wake_first_round_duration_seconds", "ciris.edge.wake.first_round.duration", Histogram, Seconds, None, "A resume's time to its first completed round."),
     spec("seal_keyer_queued", "ciris.edge.seal.keyer.queued", Gauge, Count, closed("standing", StandingLabel::TOKENS), "Handshakes waiting for a worker."),
     spec("seal_keyer_workers", "ciris.edge.seal.keyer.workers", Gauge, Count, closed("state", KEYER_WORKER_STATES), "The keyer's pool: its size, and how many run. A pool of 0 is a keyer never reached."),
     spec("seal_awaiting_links", "ciris.edge.seal.awaiting.links", Gauge, Count, None, "Links awaiting a handshake."),
     spec("seal_awaiting_bytes", "ciris.edge.seal.awaiting.bytes", Gauge, Bytes, None, "Handshake bytes held for them."),
     spec("seal_held_bytes", "ciris.edge.seal.held.bytes", Gauge, Bytes, None, "Frame bytes held during keying, against 8 × `HELD_BYTES_MAX`."),
-    spec("replication_reply_queued", "ciris.edge.replication.reply.queued", Gauge, Count, closed("stat", REPLY_QUEUED_STATS), "Replies in every lane, and in the fullest."),
     spec("load_tier", "ciris.edge.load.tier", Gauge, Count, None, "The service tier: 0, 1 or 2."),
     spec("load_host_pressure", "ciris.edge.load.host_pressure", Gauge, Count, None, "The host's last verdict: 0, 1 or 2."),
     spec("load_pressure_report_age_seconds", "ciris.edge.load.pressure_report_age", Gauge, Seconds, None, "Age of the host's last verdict. -1: it never spoke, and tier 0 is not a calm reading."),
@@ -1484,7 +1210,6 @@ pub const TELEMETRY_CATALOGUE: &[TelemetrySpec] = &[
     spec("forward_packets_per_second", "ciris.edge.forward.packets", Gauge, Count, None, "Packets forwarded per second, over the last reading."),
     spec("forward_bits_per_second", "ciris.edge.forward.bits", Gauge, Count, None, "Bits forwarded per second, over the last reading."),
     spec("shaping_enabled", "ciris.edge.shaping.enabled", Gauge, Count, None, "1 when this node offers shaping. 0 explains a silent `link_shaping` family."),
-    spec("av_datagrams_enabled", "ciris.edge.av.datagrams.enabled", Gauge, Count, None, "1 when new A/V legs may carry media as unordered link datagrams (leviculum#102; the host's `set_av_datagrams_enabled` lever, default on). 0 explains `av_sent_datagram_fallback` on legs whose peer takes datagrams."),
     spec("shaping_links", "ciris.edge.shaping.links", Gauge, Count, closed("kind", SHAPING_LINK_KINDS), "Shaped links: those that count toward the bound, and seat links."),
     spec("shaping_free_slots", "ciris.edge.shaping.free_slots", Gauge, Count, None, "Slots a new peer could take here."),
     spec("shaping_seat_roster_age_seconds", "ciris.edge.shaping.seat_roster.age", Gauge, Seconds, None, "Age of the last roster read that worked. -1: none has."),
@@ -1496,7 +1221,6 @@ pub const TELEMETRY_CATALOGUE: &[TelemetrySpec] = &[
     spec("leviculum_shed_packets", "ciris.edge.leviculum.shed.packets", Counter, Count, None, "Bridges `leviculum.shed.packets`: packets shed by a per-peer breaker."),
     spec("direct_link_proposing", "ciris.edge.direct_link.proposing", Gauge, Count, None, "1 when this node proposes direct links. 0 explains a silent `direct_link` family."),
     spec("alm_active_calls", "ciris.edge.alm.active_calls", Gauge, Count, None, "Calls live on this node. 0 explains a silent ALM."),
-    spec("alm_c3_peers", "ciris.edge.alm.c3_peers", Gauge, Count, None, "Call members that speak C3, across live calls."),
     spec("alm_uplink_backlog_ms", "ciris.edge.alm.uplink_backlog", Gauge, Milliseconds, None, "The newest call watch tick's uplink backlog: its kept legs' oldest unproved Channel message, aged from its send, past the RTT floor. Over 400 the node's egress budget decreases; under 100 it increases (45.3)."),
     spec("alm_media_budget_bps", "ciris.edge.alm.media_budget", Gauge, BitsPerSecond, None, "What the node's egress budget leaves call media after control, the rate a host's encoder sizes itself to; 0 while no budget is in force (45.3)."),
     spec("decision_row_unheard_total", "ciris.edge.decision_row.unheard", Counter, Count, closed("kind", &DECISION_ROW_KINDS), "Decision-row events with no receiver."),
@@ -1504,7 +1228,6 @@ pub const TELEMETRY_CATALOGUE: &[TelemetrySpec] = &[
     spec("group_backfill_rows_read_total", "ciris.edge.group_backfill.rows_read", Counter, Count, None, "Rows of the group-history families a join backfill read (CIRISEdge#968). Bounded per round per peer by the `page` lever."),
     spec("group_backfill_rows_kept_total", "ciris.edge.group_backfill.rows_kept", Counter, Count, None, "Of those, rows placed in a group the peer joined, handed to the gates."),
     spec("group_backfill_completed_total", "ciris.edge.group_backfill.completed", Counter, Count, None, "Join backfills that read to the end of the history families."),
-    spec("apply_refusals", "ciris.edge.apply_refusals", Counter, Count, Some(("state", LabelValues::Tokens)), "`moved_to_terminal` and `refused_then_admitted:<class>`: a refusal's life, not its reason. Every key present at zero."),
     spec("loop_last_progress_age_seconds", "ciris.edge.loop.last_progress_age", Gauge, Seconds, closed("loop", LoopName::TOKENS), "Whole seconds since each loop turned. -1: not running, a parked node included. Stamped on each loop's own cadence, not per event. Not public: a dispatcher busy with a batch turns late."),
     // v45.1.7 — the per-leg call instruments: one row each, every one the
     // `call_legs` field (its series carry the instrument name), keyed by a

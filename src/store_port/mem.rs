@@ -15,9 +15,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
+mod blob;
+
+use super::HelloSet;
 use super::{
-    Audience, Cursor, FeedItem, MayReceive, NodeRoute, Page, PeerRef, PortError, PutOutcome,
-    RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
+    AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
+    ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow,
+    NodeRoute, ObjectId, OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published, PutOutcome,
+    ReadAnswer, RefusalName, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -65,6 +70,8 @@ pub struct Counters {
     pub extra_statements: u64,
     /// Offers answered `Waiting` (nothing kept).
     pub waiting: u64,
+    /// Calls to `may_serve_blob`.
+    pub may_serve_asks: u64,
 }
 
 #[derive(Debug)]
@@ -87,20 +94,46 @@ struct Inner {
     route_feed: BTreeMap<Cursor, PeerRef>,
     routes: HashMap<PeerRef, NodeRoute>,
     route_hooks: Vec<RouteHook>,
-    accord: Vec<Arc<[u8]>>,
+    accord: Vec<AccordItem>,
+    accord_lacks: usize,
+    wait_kept: bool,
+    object_wait_row: Option<RowId>,
+    refuse_object: bool,
+    bundle_bytes: std::collections::HashSet<Vec<u8>>,
+    in_object: bool,
     keys: std::collections::HashSet<String>,
     hold_ids: HashMap<RowId, WaitKind>,
     wait_ids: HashMap<RowId, WaitKind>,
     refuse_ids: HashMap<RowId, (RefusalName, bool)>,
     audience_ids: HashMap<RowId, Audience>,
+    class_rows: HashMap<RowId, u8>,
+    class_stmts: HashMap<StatementId, u8>,
     hold_fns: Vec<HoldFn>,
     refuse_fns: Vec<RefuseFn>,
     audience_fns: Vec<AudienceFn>,
+    shows: HashMap<PeerRef, Result<MayShow, PortError>>,
     counters: Counters,
+    blob: blob::BlobState,
+    anchor: AnchorScript,
+}
+
+/// One recorded `admit_contact_owner` call: code, owner key record, binding.
+pub type OwnerCall = (ContactCode, Arc<[u8]>, Vec<Arc<[u8]>>);
+
+/// Programmable answers and a recorder for the contact-code verbs.
+#[derive(Default)]
+struct AnchorScript {
+    hello_answers: std::collections::VecDeque<AnchorOutcome>,
+    hello_calls: Vec<(ContactCode, HelloSet)>,
+    owner_answers: std::collections::VecDeque<OwnerOutcome>,
+    owner_calls: Vec<OwnerCall>,
+    hints: HashMap<ContactCode, DialHints>,
+    hint_calls: Vec<ContactCode>,
 }
 
 /// The in-memory store. See the module docs.
 pub struct MemStore {
+    class_feed_off: std::sync::atomic::AtomicBool,
     rule: IdRule,
     inner: Mutex<Inner>,
 }
@@ -176,6 +209,12 @@ impl Inner {
                 cursor,
                 statement_id: sid,
                 row_id: rid,
+                class: self
+                    .class_stmts
+                    .get(&sid)
+                    .or_else(|| self.class_rows.get(&rid))
+                    .copied()
+                    .unwrap_or(2),
             },
         );
     }
@@ -212,6 +251,11 @@ impl Inner {
             self.counters.refused += 1;
             return refused("malformed", false);
         };
+        if !self.in_object && self.bundle_bytes.contains(&bytes[..]) {
+            // A bundle statement is not a row: the real door refuses it so.
+            self.counters.refused += 1;
+            return refused("edition2_not_a_row", false);
+        }
         if offered.is_some_and(|o| o != rid) {
             self.counters.refused += 1;
             return refused("row_id_mismatch", false);
@@ -234,9 +278,15 @@ impl Inner {
             .get(&rid)
             .filter(|w| !self.satisfied(w))
             .cloned();
+        let mut forced_wait = None;
         if let Some(on) = waiting {
             self.counters.waiting += 1;
-            return PutOutcome::Waiting { on };
+            if !self.wait_kept {
+                return PutOutcome::Waiting { on };
+            }
+            // The new door: the statement is STORED as held and becomes kept
+            // by itself when its dependency lands; the answer is still a wait.
+            forced_wait = Some(on);
         }
         if let Some(row) = self.rows.get_mut(&rid) {
             row.statements.push((sid, bytes));
@@ -254,12 +304,13 @@ impl Inner {
             self.add_feed(sid, rid);
             return outcome;
         }
-        let wait = self
-            .hold_ids
-            .get(&rid)
-            .cloned()
-            .or_else(|| self.hold_fns.iter().find_map(|f| f(&bytes)))
-            .filter(|w| !self.satisfied(w));
+        let wait = forced_wait.clone().or_else(|| {
+            self.hold_ids
+                .get(&rid)
+                .cloned()
+                .or_else(|| self.hold_fns.iter().find_map(|f| f(&bytes)))
+                .filter(|w| !self.satisfied(w))
+        });
         let audience = self
             .audience_ids
             .get(&rid)
@@ -267,6 +318,9 @@ impl Inner {
             .or_else(|| self.audience_fns.iter().find_map(|f| f(&bytes)))
             .unwrap_or(Audience::Everyone);
         let (state, outcome) = match wait {
+            Some(w) if forced_wait.is_some() => {
+                (State::Held(w.clone()), PutOutcome::Waiting { on: w })
+            }
             Some(w) => {
                 self.counters.held += 1;
                 (State::Held(w.clone()), PutOutcome::Held { waiting_on: w })
@@ -292,6 +346,7 @@ impl MemStore {
     /// An empty store that derives ids by `rule`, its clock at 0.
     pub fn new(rule: IdRule) -> Self {
         Self {
+            class_feed_off: std::sync::atomic::AtomicBool::new(false),
             rule,
             inner: Mutex::new(Inner {
                 clock: 0,
@@ -302,15 +357,26 @@ impl MemStore {
                 routes: HashMap::new(),
                 route_hooks: Vec::new(),
                 accord: Vec::new(),
+                accord_lacks: 0,
+                wait_kept: false,
+                object_wait_row: None,
+                refuse_object: false,
+                bundle_bytes: std::collections::HashSet::new(),
+                in_object: false,
                 keys: std::collections::HashSet::default(),
                 hold_ids: HashMap::new(),
                 wait_ids: HashMap::new(),
                 refuse_ids: HashMap::new(),
                 audience_ids: HashMap::new(),
+                class_rows: HashMap::new(),
+                class_stmts: HashMap::new(),
                 hold_fns: Vec::new(),
                 refuse_fns: Vec::new(),
                 audience_fns: Vec::new(),
+                shows: HashMap::new(),
                 counters: Counters::default(),
+                blob: blob::BlobState::default(),
+                anchor: AnchorScript::default(),
             }),
         }
     }
@@ -319,6 +385,36 @@ impl MemStore {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Queue the next answer of `admit_dialled_hello` (the last one repeats).
+    pub fn program_anchor(&self, outcome: AnchorOutcome) {
+        self.lock().anchor.hello_answers.push_back(outcome);
+    }
+
+    /// The `admit_dialled_hello` calls so far: the code and the set offered.
+    pub fn anchor_calls(&self) -> Vec<(ContactCode, HelloSet)> {
+        self.lock().anchor.hello_calls.clone()
+    }
+
+    /// Queue the next answer of `admit_contact_owner` (the last one repeats).
+    pub fn program_owner(&self, outcome: OwnerOutcome) {
+        self.lock().anchor.owner_answers.push_back(outcome);
+    }
+
+    /// The `admit_contact_owner` calls so far.
+    pub fn owner_calls(&self) -> Vec<OwnerCall> {
+        self.lock().anchor.owner_calls.clone()
+    }
+
+    /// What `record_dial_hints` answers for `code`.
+    pub fn program_hints(&self, code: ContactCode, hints: DialHints) {
+        self.lock().anchor.hints.insert(code, hints);
+    }
+
+    /// The codes `record_dial_hints` was called with.
+    pub fn hint_calls(&self) -> Vec<ContactCode> {
+        self.lock().anchor.hint_calls.clone()
     }
 
     /// Set the injected clock; the next admission takes `us + 1`. Never moves
@@ -344,6 +440,34 @@ impl MemStore {
     /// same bytes offered again are admitted.
     pub fn wait_until(&self, row: RowId, on: WaitKind) {
         self.lock().wait_ids.insert(row, on);
+    }
+
+    /// Make `since_class` answer `Unavailable`, as a store with no per-class
+    /// feed does.
+    pub fn disable_class_feed(&self) {
+        self.class_feed_off
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Choose what a `Waiting` answer means. `false` (the old door): the
+    /// statement is NOT kept and must be offered again. `true` (the new door):
+    /// it is stored as held and becomes kept by itself when its dependency
+    /// lands. Either way the answer is `Waiting`.
+    pub fn set_waiting_kept(&self, kept: bool) {
+        self.lock().wait_kept = kept;
+    }
+
+    /// Give every statement of the row `row` the serving class `class`. Set it
+    /// before the statement is admitted: the class is read when the statement
+    /// enters the feed. The default is 2.
+    pub fn set_class_of_row(&self, row: RowId, class: u8) {
+        self.lock().class_rows.insert(row, class);
+    }
+
+    /// Give the statement `id` the serving class `class` (it wins over its
+    /// row's). Set it before the statement is admitted.
+    pub fn set_class_of_statement(&self, id: StatementId, class: u8) {
+        self.lock().class_stmts.insert(id, class);
     }
 
     /// Hold any row for which `f` names a wait.
@@ -412,9 +536,76 @@ impl MemStore {
     }
 
     /// Set what [`StorePort::accord_set`] answers: these statements, in this
-    /// order (test helper).
+    /// order, every one rank 1 (test helper). Use
+    /// [`MemStore::set_accord_items`] to set ranks.
     pub fn set_accord(&self, rows: &[&[u8]]) {
-        self.lock().accord = rows.iter().map(|r| Arc::from(*r)).collect();
+        let items: Vec<(u8, &[u8])> = rows.iter().map(|r| (1, *r)).collect();
+        self.set_accord_items(&items);
+    }
+
+    /// Set the accord set as `(rank, statement)` pairs, in insertion order
+    /// (test helper). The ids come from this store's rule. The store orders
+    /// them by rank when it answers.
+    pub fn set_accord_items(&self, rows: &[(u8, &[u8])]) {
+        let items = rows
+            .iter()
+            .filter_map(|(rank, b)| {
+                derive(self.rule, b).map(|(statement_id, row_id)| AccordItem {
+                    statement_id,
+                    row_id: Some(row_id),
+                    object_id: None,
+                    bytes: Arc::from(*b),
+                    rank: *rank,
+                    kind: Arc::from("test"),
+                })
+            })
+            .collect();
+        self.lock().accord = items;
+    }
+
+    /// Add an accord object (a bundle): these statements, one object, at
+    /// `rank` (test helper). Its items carry an object id and no row id. The
+    /// statements are refused as rows (`edition2_not_a_row`) and admitted
+    /// only by [`StorePort::apply_object`], as the real door does.
+    pub fn add_accord_object(&self, rank: u8, statements: &[&[u8]]) -> ObjectId {
+        let mut h = Sha256::new();
+        for b in statements {
+            h.update(sha(b));
+        }
+        let oid = ObjectId(h.finalize().into());
+        let mut g = self.lock();
+        for b in statements {
+            g.bundle_bytes.insert(b.to_vec());
+            if let Some((statement_id, _)) = derive(self.rule, b) {
+                g.accord.push(AccordItem {
+                    statement_id,
+                    row_id: None,
+                    object_id: Some(oid),
+                    bytes: Arc::from(*b),
+                    rank,
+                    kind: Arc::from("bundle"),
+                });
+            }
+        }
+        oid
+    }
+
+    /// Make `apply_object` answer a retryable `Waiting` until the row `row` is
+    /// held (a cited row that is neither in the list nor held). `None` clears
+    /// it.
+    pub fn object_waits_for_row(&self, row: Option<RowId>) {
+        self.lock().object_wait_row = row;
+    }
+
+    /// Make `apply_object` refuse for good.
+    pub fn refuse_objects(&self, refuse: bool) {
+        self.lock().refuse_object = refuse;
+    }
+
+    /// Say which rows a bundle cites that this store does not hold (test
+    /// helper for the `lacks` telemetry).
+    pub fn set_accord_lacks(&self, n: usize) {
+        self.lock().accord_lacks = n;
     }
 
     /// When a statement whose bytes begin with `prefix` is admitted, the
@@ -436,6 +627,18 @@ impl MemStore {
             .get(row)
             .map(|r| r.statements.iter().map(|(_, b)| b.clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// Program what the store answers to `may_show_address` for `peer`. A peer
+    /// never set is answered `No`: the safe default, never `Yes`.
+    pub fn set_may_show(&self, peer: PeerRef, answer: MayShow) {
+        self.lock().shows.insert(peer, Ok(answer));
+    }
+
+    /// Make `may_show_address` for `peer` fail with this error, as a store that
+    /// cannot answer does.
+    pub fn set_may_show_error(&self, peer: PeerRef, error: PortError) {
+        self.lock().shows.insert(peer, Err(error));
     }
 
     /// A copy of the counters.
@@ -507,6 +710,31 @@ impl StorePort for MemStore {
         Ok(Page { items, more })
     }
 
+    async fn since_class(
+        &self,
+        class: u8,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<Page, PortError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if self
+            .class_feed_off
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PortError::Unavailable("no per-class feed".into()));
+        }
+        let g = self.lock();
+        let lower = cursor.map_or(Unbounded, Excluded);
+        let mut it = g
+            .feed
+            .range((lower, Unbounded))
+            .map(|(_, v)| *v)
+            .filter(|i| i.class == class);
+        let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
+        let more = it.next().is_some();
+        Ok(Page { items, more })
+    }
+
     async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError> {
         Ok(self.lock().rows.get(row).and_then(|r| match &r.state {
             State::Held(w) => Some(w.clone()),
@@ -529,6 +757,106 @@ impl StorePort for MemStore {
         })
     }
 
+    async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError> {
+        self.lock()
+            .shows
+            .get(peer)
+            .cloned()
+            .unwrap_or(Ok(MayShow::No))
+    }
+
+    async fn blob_plan(&self, row: &RowId) -> Result<PlanStep, PortError> {
+        self.b_plan(row)
+    }
+
+    async fn plan_chunks(
+        &self,
+        row: &RowId,
+        from_seq: u32,
+        limit: u32,
+    ) -> Result<Vec<ChunkEntry>, PortError> {
+        self.b_chunks(row, from_seq, limit)
+    }
+
+    async fn holders_of(&self, row: &RowId) -> Result<Holders, PortError> {
+        self.b_holders(row)
+    }
+
+    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.b_has(ids)
+    }
+
+    async fn may_serve_blob(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+        id: &BlobId,
+    ) -> Result<MayServe, PortError> {
+        self.b_may_serve(peer, row, id)
+    }
+
+    async fn get_blob(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
+        self.b_get(id)
+    }
+
+    async fn adopt_blobs(
+        &self,
+        row: &RowId,
+        items: &[AdoptItem],
+    ) -> Result<Vec<AdoptOutcome>, PortError> {
+        self.b_adopt(row, items)
+    }
+
+    async fn owed_blobs(
+        &self,
+        after: Option<RowId>,
+        limit: usize,
+    ) -> Result<Vec<RowId>, PortError> {
+        self.b_owed(after, limit)
+    }
+
+    async fn read_plain(
+        &self,
+        row: &RowId,
+        viewer: &PeerRef,
+        offset: u64,
+        len: u32,
+    ) -> Result<ReadAnswer, PortError> {
+        self.b_read(row, viewer, offset, len)
+    }
+
+    async fn begin_blob(
+        &self,
+        ctx: &[u8],
+        declared_len: u64,
+    ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
+        self.b_begin(ctx, declared_len)
+    }
+
+    async fn write_part(
+        &self,
+        w: BlobWriter,
+        seq: u32,
+        plaintext: &[u8],
+    ) -> Result<WriteOutcome, PortError> {
+        self.b_write(w, seq, plaintext)
+    }
+
+    async fn finish_blob(
+        &self,
+        w: BlobWriter,
+    ) -> Result<Result<Published, RefusalName>, PortError> {
+        self.b_finish(w)
+    }
+
+    async fn abort_blob(&self, w: BlobWriter) -> Result<(), PortError> {
+        self.b_abort(w)
+    }
+
+    async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        self.b_received(row)
+    }
+
     async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError> {
         let g = self.lock();
         Ok(g.stmt_row
@@ -545,20 +873,147 @@ impl StorePort for MemStore {
         Ok(self.lock().routes.get(node).cloned())
     }
 
-    async fn accord_set(&self) -> Result<Vec<Statement>, PortError> {
+    async fn apply_object(
+        &self,
+        _from: &PeerRef,
+        statements: &[Arc<[u8]>],
+    ) -> Result<PutOutcome, PortError> {
+        let mut g = self.lock();
+        if g.refuse_object {
+            g.counters.refused += 1;
+            return Ok(refused("object_refused", false));
+        }
+        if let Some(r) = g.object_wait_row {
+            let held = g
+                .rows
+                .get(&r)
+                .is_some_and(|row| matches!(row.state, State::Admitted));
+            if !held {
+                g.counters.waiting += 1;
+                return Ok(PutOutcome::Waiting {
+                    on: WaitKind::MissingRow(r),
+                });
+            }
+        }
+        // All or nothing: the whole list is offered under one lock.
+        let rule = self.rule;
+        g.in_object = true;
+        let mut outcome = PutOutcome::AlreadyHeld;
+        for b in statements {
+            match g.ingest(rule, Arc::clone(b), None) {
+                PutOutcome::Admitted => outcome = PutOutcome::Admitted,
+                PutOutcome::Refused { name, retryable } => {
+                    g.in_object = false;
+                    return Ok(PutOutcome::Refused { name, retryable });
+                }
+                _ => {}
+            }
+        }
+        g.in_object = false;
+        Ok(outcome)
+    }
+
+    async fn accord_set(
+        &self,
+        max_statements: usize,
+        max_bytes: usize,
+    ) -> Result<AccordSet, PortError> {
+        // Serving order is rank, then the order set (stable). The bound cuts
+        // in that order, never dropping a lower rank for a higher one. Unlike
+        // persist, this store does not keep a multi-statement row whole: the
+        // tests that use it set single statements.
         let g = self.lock();
-        let out = g
-            .accord
-            .iter()
-            .filter_map(|b| {
-                derive(self.rule, b).map(|(statement_id, row_id)| Statement {
-                    statement_id,
-                    row_id,
-                    bytes: b.clone(),
-                })
-            })
-            .collect();
-        Ok(out)
+        // Group the statements of one row: a group goes whole or not at all.
+        let mut groups: Vec<Vec<&AccordItem>> = Vec::new();
+        for it in &g.accord {
+            let same = |first: &AccordItem| match (it.row_id, it.object_id) {
+                (Some(r), _) => first.row_id == Some(r),
+                (None, Some(o)) => first.object_id == Some(o),
+                (None, None) => false,
+            };
+            if let Some(grp) = groups
+                .iter_mut()
+                .find(|grp| grp.first().is_some_and(|f| same(f)))
+            {
+                grp.push(it);
+                continue;
+            }
+            groups.push(vec![it]);
+        }
+        // A group's rank is its lowest; the sort is stable.
+        groups.sort_by_key(|grp| grp.iter().map(|i| i.rank).min().unwrap_or(u8::MAX));
+        let mut items = Vec::new();
+        let mut bytes = 0usize;
+        let mut cut = false;
+        for grp in groups {
+            let size: usize = grp.iter().map(|i| i.bytes.len()).sum();
+            if cut
+                || items.len() + grp.len() > max_statements
+                || bytes.saturating_add(size) > max_bytes
+            {
+                cut = true;
+                continue;
+            }
+            bytes += size;
+            items.extend(grp.into_iter().cloned());
+        }
+        let total = g.accord.len();
+        let not_included_count = total - items.len();
+        Ok(AccordSet {
+            truncated: not_included_count > 0,
+            not_included: not_included_count,
+            not_included_count,
+            items,
+            lacks: g.accord_lacks,
+            cited_other: 0,
+        })
+    }
+
+    async fn admit_dialled_hello(
+        &self,
+        code: &ContactCode,
+        statements: &[(RowId, Arc<[u8]>)],
+    ) -> Result<AnchorOutcome, PortError> {
+        let mut g = self.lock();
+        g.anchor
+            .hello_calls
+            .push((code.clone(), statements.to_vec()));
+        let a = &mut g.anchor.hello_answers;
+        let out = if a.len() > 1 {
+            a.pop_front()
+        } else {
+            a.front().cloned()
+        };
+        out.ok_or_else(|| PortError::Unavailable("no anchor answer programmed".into()))
+    }
+
+    async fn record_dial_hints(&self, code: &ContactCode) -> Result<DialHints, PortError> {
+        let mut g = self.lock();
+        g.anchor.hint_calls.push(code.clone());
+        g.anchor
+            .hints
+            .get(code)
+            .cloned()
+            .ok_or_else(|| PortError::Unavailable("no dial hints programmed".into()))
+    }
+
+    async fn admit_contact_owner(
+        &self,
+        code: &ContactCode,
+        owner_key_record: &[u8],
+        binding: &[Arc<[u8]>],
+    ) -> Result<OwnerOutcome, PortError> {
+        let mut g = self.lock();
+        g.anchor
+            .owner_calls
+            .push((code.clone(), Arc::from(owner_key_record), binding.to_vec()));
+        let a = &mut g.anchor.owner_answers;
+        let out = if a.len() > 1 {
+            a.pop_front()
+        } else {
+            a.front().cloned()
+        };
+        out.ok_or_else(|| PortError::Unavailable("no owner answer programmed".into()))
     }
 
     async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
@@ -956,5 +1411,28 @@ mod store_port_tests {
             MayReceive::Yes
         );
         assert_eq!(format!("{sid}").len(), 64);
+    }
+
+    /// Rule 3 for the address question. Breaks if an unset peer reads `Yes`, a
+    /// wait reads as `No`, or an unavailable store reads as an answer.
+    #[tokio::test]
+    async fn store_port_may_show_address_is_no_until_set_and_keeps_waiting_apart() {
+        let s = MemStore::new(IdRule::Sha256);
+        let p = peer("urn:peer:a");
+        assert_eq!(s.may_show_address(&p).await.unwrap(), MayShow::No);
+        s.set_may_show(p.clone(), MayShow::Yes);
+        assert_eq!(s.may_show_address(&p).await.unwrap(), MayShow::Yes);
+        let wait = MayShow::Waiting(WaitKind::Other(Arc::from("room")));
+        s.set_may_show(p.clone(), wait.clone());
+        assert_eq!(s.may_show_address(&p).await.unwrap(), wait);
+        s.set_may_show_error(p.clone(), PortError::Unavailable("busy".into()));
+        assert!(matches!(
+            s.may_show_address(&p).await,
+            Err(PortError::Unavailable(_))
+        ));
+        assert_eq!(
+            s.may_show_address(&peer("urn:peer:b")).await.unwrap(),
+            MayShow::No
+        );
     }
 }
