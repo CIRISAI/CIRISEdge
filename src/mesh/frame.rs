@@ -18,8 +18,14 @@ use thiserror::Error;
 pub const ID_LEN: usize = 32;
 /// Most ids in one `Have`, `Want` or `Miss` frame.
 pub const MAX_IDS_PER_FRAME: usize = 512;
-/// Longest statement, in bytes.
-pub const MAX_STATEMENT_LEN: usize = 1 << 20;
+/// Longest statement, in bytes: 1 MiB plus 16 KiB.
+///
+/// The specification bounds a row's PAYLOAD at 1 MiB; the extra 16 KiB is for
+/// the statement's signatures and headers around it. A `Hello` statement may
+/// be this large too, but a `Hello` as a whole stays within [`MAX_HELLO_LEN`]
+/// (a single maximal statement need not fit a `Hello`: the hello set is small
+/// public rows, and a larger statement travels as a `Row`).
+pub const MAX_STATEMENT_LEN: usize = (1 << 20) + 16 * 1024;
 /// Longest key record statement, in bytes.
 pub const MAX_KEY_RECORD_LEN: usize = 16 * 1024;
 /// Longest opaque request or response payload, in bytes.
@@ -788,6 +794,25 @@ mod tests {
                 payload: vec![],
             },
         ]
+    }
+
+    /// Catches a statement bound that drifts from the specification: a row's
+    /// payload is 1 MiB, and the bound adds 16 KiB for signatures and headers.
+    /// A `Row` carries a statement of exactly that length and one more is
+    /// refused; a `Hello` cannot carry it (its total is `MAX_HELLO_LEN`).
+    #[test]
+    fn the_statement_bound_is_one_mib_plus_sixteen_kib() {
+        assert_eq!(MAX_STATEMENT_LEN, 1_048_576 + 16_384);
+        let full = Frame::Row {
+            row_id: rid(1),
+            statement_id: sid(1),
+            statement: arc(&vec![7; MAX_STATEMENT_LEN]),
+        };
+        let bytes = full.encode().unwrap();
+        assert_eq!(Frame::decode(&bytes).unwrap(), full);
+        over_limit_enc(&Frame::Hello {
+            statements: vec![hs(1, &vec![1; MAX_STATEMENT_LEN])],
+        });
     }
 
     /// Frames at the minimum size and at every limit exactly.
