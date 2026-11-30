@@ -8,6 +8,7 @@ pub mod dialer;
 pub mod driver;
 pub mod frame;
 pub mod handshake;
+pub mod join_proof;
 pub mod keys;
 pub mod link;
 pub mod node;
