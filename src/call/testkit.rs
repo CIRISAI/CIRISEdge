@@ -71,7 +71,7 @@ pub fn keys_for(held: &[(&str, u64)]) -> FixedKeys {
 /// stream from `nonce` at `epoch`, whose stream key comes from `keys`.
 pub fn publisher(
     name: &str,
-    ix: u16,
+    ix: u32,
     seed: u8,
     nonce: u8,
     epoch: u64,
@@ -104,7 +104,7 @@ pub fn publisher(
         .unwrap();
     Publisher {
         peer,
-        ix: MemberIx(ix),
+        ix,
         seed,
         stream,
         epoch,

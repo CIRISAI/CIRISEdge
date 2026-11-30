@@ -1649,7 +1649,7 @@ impl Bindings {
     /// The members whose bindings are held, sorted, each once.
     pub fn publishers(&self) -> Vec<MemberIx> {
         let mut out: Vec<MemberIx> = self.bound.values().map(|b| b.publisher).collect();
-        out.sort();
+        out.sort_unstable();
         out.dedup();
         out
     }

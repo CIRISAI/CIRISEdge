@@ -74,8 +74,8 @@ fn binding(publisher: &str, nonce: [u8; 32], epoch: u64, chunk_key: [u8; 32]) ->
 /// The store's answer for each test publisher: A is member 0, B is member 1,
 /// `node-w` is not answered yet, anyone else is not a member.
 fn answer_for(p: &PeerRef) -> MemberAnswer {
-    let m = |ix: u16, seed: u8| MemberAnswer::Member {
-        ix: MemberIx(ix),
+    let m = |ix: u32, seed: u8| MemberAnswer::Member {
+        ix,
         key: Box::new(key(seed).public_key().clone()),
         roster_version: 1,
     };
@@ -176,8 +176,8 @@ fn relabel(bytes: &[u8], h: &ChunkHeader) -> Vec<u8> {
     v
 }
 
-fn install(b: &mut Bindings, sb: &StreamKeyBinding, member: u16) -> Result<(), AuthError> {
-    b.install(sb, Arc::from(sb.body().unwrap()), MemberIx(member))
+fn install(b: &mut Bindings, sb: &StreamKeyBinding, member: u32) -> Result<(), AuthError> {
+    b.install(sb, Arc::from(sb.body().unwrap()), member)
 }
 
 fn hex32(s: &str) -> [u8; 32] {
@@ -433,7 +433,7 @@ fn the_older_trailer_known_answers_still_pass_byte_for_byte() {
     install(&mut b, &sb, 0).unwrap();
     let opened = |t: &[u8; TRAILER_LEN]| [inner_ct.as_slice(), &t[..]].concat();
     let a = b.check(&h, &opened(&trailer)).unwrap();
-    assert_eq!(a.publisher, MemberIx(0));
+    assert_eq!(a.publisher, 0);
     assert_eq!(a.source_ms, KAT_SOURCE_MS);
     let e = b.check(&h, &opened(&forged)).unwrap_err();
     assert_eq!(e.token(), "av_chunk_trailer_invalid");
@@ -486,7 +486,7 @@ fn the_publishers_chunks_verify_and_open() {
     let mut b = Bindings::new(room());
     match accept(&mut b, 0, &wire).unwrap() {
         Accepted::Installed(bound) => {
-            assert_eq!(bound.publisher, MemberIx(0));
+            assert_eq!(bound.publisher, 0);
             assert_eq!(bound.stream, stream);
             assert_eq!(bound.epoch, 3);
         }
@@ -502,7 +502,7 @@ fn the_publishers_chunks_verify_and_open() {
         );
         let (h, opened) = open_outer(&bytes);
         let a = b.check(&h, &opened).unwrap();
-        assert_eq!(a.publisher, MemberIx(0));
+        assert_eq!(a.publisher, 0);
         assert_eq!(a.source_ms, 10 + seq);
         let (ct, _) = crate::call::wire::split_opened(&opened).unwrap();
         let o = inner::open_inner(&dek(), stream, 3, seq, ct).unwrap();
@@ -1136,7 +1136,7 @@ fn a_publisher_holds_four_streams_and_the_table_is_bounded() {
     // refused by name, and a full publisher still rolls its own.
     let mut b = Bindings::new(room());
     let mut nonce = 0u8;
-    for member in 0..16u16 {
+    for member in 0..16u32 {
         for _ in 0..MAX_STREAMS_PER_PUBLISHER {
             nonce = nonce.wrapping_add(1);
             let sb = binding(A, [nonce; 32], 1, [9; 32]);
@@ -1164,8 +1164,8 @@ fn a_dropped_member_binds_nothing_more() {
     let sb_stream = stream_of(B, n2);
     let kb = ChunkSigner::from_seed(sb_stream, 3, &[2; 32]).unwrap();
     install(&mut b, &binding(B, n2, 3, kb.public()), 1).unwrap();
-    assert_eq!(b.publishers(), vec![MemberIx(0), MemberIx(1)]);
-    b.drop_member(MemberIx(0));
+    assert_eq!(b.publishers(), vec![0, 1]);
+    b.drop_member(0);
     assert_eq!(
         check(&mut b, &signed_chunk(&ka, sa, 0)).unwrap_err(),
         AuthError::ChunkUnbound
@@ -1175,10 +1175,10 @@ fn a_dropped_member_binds_nothing_more() {
         &chunk_bytes(&kb, &hdr(sb_stream, 3, 0), b"b", 0, false)
     )
     .is_ok());
-    assert_eq!(b.publishers(), vec![MemberIx(1)]);
+    assert_eq!(b.publishers(), vec![1]);
     assert!(!b.is_bound(sa));
-    assert_eq!(b.bindings_except(MemberIx(1)).len(), 0);
-    assert_eq!(b.bindings_except(MemberIx(0)).len(), 1);
+    assert_eq!(b.bindings_except(1).len(), 0);
+    assert_eq!(b.bindings_except(0).len(), 1);
 }
 
 // ================================================================ the hold
@@ -1219,14 +1219,14 @@ fn a_binding_waits_for_a_store_that_has_not_answered_and_is_never_refused() {
     let out = b.on_member(
         &pid("node-w"),
         &MemberAnswer::Member {
-            ix: MemberIx(9),
+            ix: 9,
             key: Box::new(key(7).public_key().clone()),
             roster_version: 4,
         },
     );
     assert_eq!(out.len(), 1);
     let bound = out[0].as_ref().unwrap();
-    assert_eq!(bound.publisher, MemberIx(9));
+    assert_eq!(bound.publisher, 9);
     assert_eq!(b.held_len(), 0);
     assert_eq!(b.next_deadline(), None);
     assert_eq!(b.counts().bindings_refused, 0);
@@ -1234,7 +1234,7 @@ fn a_binding_waits_for_a_store_that_has_not_answered_and_is_never_refused() {
     assert_eq!(b.counts().bindings_installed, 1);
     assert!(b.is_bound(bound.stream));
     let later = chunk_bytes(&k, &hdr(stream, 2, 1), b"later", 0, false);
-    assert_eq!(check(&mut b, &later).unwrap().publisher, MemberIx(9));
+    assert_eq!(check(&mut b, &later).unwrap().publisher, 9);
 }
 
 /// One answer releases every binding waiting on that publisher.
@@ -1255,7 +1255,7 @@ fn one_answer_releases_every_binding_waiting_on_its_publisher() {
     let out = b.on_member(
         &pid("node-w"),
         &MemberAnswer::Member {
-            ix: MemberIx(2),
+            ix: 2,
             key: Box::new(key(7).public_key().clone()),
             roster_version: 1,
         },
@@ -1368,7 +1368,7 @@ fn a_relay_verifies_and_forwards_a_chunk_without_the_stream_key() {
     let (at, got) = inner::open_hop(&hop1, &link1, 5, 0, c.sealed).unwrap();
     assert_eq!(at, 5);
     let verdict = relay.check(&c.header, &got).unwrap();
-    assert_eq!(verdict.publisher, MemberIx(0));
+    assert_eq!(verdict.publisher, 0);
     assert_eq!(verdict.source_ms, 77);
     assert_eq!(got, opened, "the inner bytes and trailer are unchanged");
 
@@ -1448,8 +1448,8 @@ fn a_member_cannot_forge_another_members_stream_through_a_relay() {
     assert!(check(&mut relay, &genuine).is_ok() && check(&mut leaf, &genuine).is_ok());
     // A relay re-offers the bindings it holds to a new subscriber, not the
     // subscriber's own.
-    assert_eq!(relay.bindings_except(MemberIx(0)).len(), 0);
-    let held = relay.bindings_except(MemberIx(1));
+    assert_eq!(relay.bindings_except(0).len(), 0);
+    let held = relay.bindings_except(1);
     assert_eq!(held.len(), 1);
     assert_eq!(&held[0][..], &wire[..]);
 }
@@ -1482,7 +1482,7 @@ fn a_backlog_stamp_verifies_under_the_bound_key_and_nothing_else_does() {
         bytes,
         "byte for byte"
     );
-    assert_eq!(b.check_stamp(&st).unwrap(), MemberIx(0));
+    assert_eq!(b.check_stamp(&st).unwrap(), 0);
     // A newer stamp, ahead of the chunks, verifies too.
     assert!(b
         .check_stamp(&k.stamp_backlog(2_000, 0, 9).unwrap())

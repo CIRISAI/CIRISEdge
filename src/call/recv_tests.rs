@@ -17,8 +17,8 @@ use crate::call::send::{MediaFrame, Sender};
 use crate::call::testkit::{bind, keys_for, publisher, room, Path, Publisher};
 use crate::call::types::Layer;
 
-const ALICE: MemberIx = MemberIx(0);
-const RELAY: MemberIx = MemberIx(1);
+const ALICE: MemberIx = 0;
+const RELAY: MemberIx = 1;
 
 /// A receiving node: its stage, its bound keys and its room keys.
 struct Node {
@@ -148,7 +148,7 @@ fn a_subscriber_receives_the_publishers_audio_in_order() {
 fn a_chunk_from_a_peer_that_is_neither_publisher_nor_chosen_parent_is_dropped_by_name() {
     let (mut s, p, mut n, mut path) = call(Framing::None);
     // The same chunks arrive on a link whose attributed peer is member 5.
-    n.stage.add_link(LinkId(2), Path::rx(1, MemberIx(5)));
+    n.stage.add_link(LinkId(2), Path::rx(1, 5));
     let units = s.push(1000, p.stream, &audio(0, 1000), false).unwrap();
     let wire = ship(&mut path, 1000, &units);
     n.feed_all(1000, LinkId(2), &wire);
@@ -158,14 +158,14 @@ fn a_chunk_from_a_peer_that_is_neither_publisher_nor_chosen_parent_is_dropped_by
     n.stage.set_route(
         p.stream,
         Route {
-            parent: Some(MemberIx(5)),
+            parent: Some(5),
             deliver: true,
             children: vec![],
         },
     );
     let more = s.push(1040, p.stream, &audio(1, 1040), false).unwrap();
     let wire = ship(&mut path, 1040, &more);
-    n.stage.add_link(LinkId(3), Path::rx(1, MemberIx(5)));
+    n.stage.add_link(LinkId(3), Path::rx(1, 5));
     // The path's counter is at 1 now; a fresh link expects 0 and takes the gap.
     n.feed_all(1040, LinkId(3), &wire);
     assert_eq!(
@@ -464,7 +464,7 @@ fn a_member_cannot_forge_another_members_stream_through_a_relay() {
     let mut relay = Node::new(FixedKeys::new());
     bind(&mut relay.table, &p);
     relay.stage.add_link(LinkId(1), Path::rx(1, ALICE));
-    relay.stage.add_link(LinkId(2), Path::rx(3, MemberIx(2)));
+    relay.stage.add_link(LinkId(2), Path::rx(3, 2));
     relay.stage.set_route(
         p.stream,
         Route {
@@ -641,10 +641,10 @@ fn the_tables_are_bounded_and_refuse_by_returning_false() {
             ..Route::default()
         }
     ));
-    for i in 0..MAX_PEERS as u16 {
-        assert!(st.set_peer(MemberIx(i), PeerRef::new("p")));
+    for i in 0..MAX_PEERS as u32 {
+        assert!(st.set_peer(i, PeerRef::new("p")));
     }
-    assert!(!st.set_peer(MemberIx(9999), PeerRef::new("p")));
+    assert!(!st.set_peer(9999, PeerRef::new("p")));
     st.remove_link(LinkId(0));
     assert!(st.link(LinkId(0)).is_none());
 }
@@ -799,7 +799,7 @@ fn a_relay_forwards_by_each_childs_layer_cap_and_never_back_the_way_it_came() {
                 },
                 Child {
                     link: LinkId(8),
-                    policy: LayerPolicy::BASE_ONLY,
+                    policy: LayerPolicy::BLINKING_DOT,
                 },
             ],
         },

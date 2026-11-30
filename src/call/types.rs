@@ -23,9 +23,20 @@ pub struct CallId(pub [u8; 32]);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StreamId(pub [u8; 32]);
 
-/// An index into the call's roster. The caller hands these out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct MemberIx(pub u16);
+/// A member's index in the call's roster. The core sorts the roster bytewise by
+/// identity thumbprint before indexing, so every member indexes identically. The
+/// tree keys every table by it; it never sees a key id.
+pub type MemberIx = u32;
+
+/// The codec byte of codec-opaque media (audio): its layer is always `(0, 0, 0)`
+/// and every policy admits it.
+pub const CODEC_OPAQUE: u8 = 0xFF;
+
+/// The spelling of a stream's id for logs: `av-` and the lowercase hex of its 32
+/// bytes.
+pub fn stream_label(stream: StreamId) -> String {
+    format!("av-{}", hex::encode(stream.0))
+}
 
 impl fmt::Debug for CallId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -141,7 +152,7 @@ pub struct LayerPolicy {
 
 impl LayerPolicy {
     /// Only the base cell.
-    pub const BASE_ONLY: LayerPolicy = LayerPolicy {
+    pub const BLINKING_DOT: LayerPolicy = LayerPolicy {
         max_spatial: 0,
         max_temporal: 0,
         max_quality: 0,
@@ -168,146 +179,7 @@ impl LayerPolicy {
     }
 }
 
-/// What a subscription asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Role {
-    /// The full stream. Wire byte 0.
-    Primary,
-    /// The warm standby: audio only, measured by real delivery. Wire byte 1.
-    Standby,
-}
-
-impl Role {
-    /// The wire byte.
-    pub const fn byte(self) -> u8 {
-        match self {
-            Role::Primary => 0,
-            Role::Standby => 1,
-        }
-    }
-
-    /// The role for a wire byte.
-    pub const fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            0 => Some(Role::Primary),
-            1 => Some(Role::Standby),
-            _ => None,
-        }
-    }
-}
-
-/// Why a forwarder refused a subscription.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RefuseReason {
-    /// No usable capacity. Wire byte 0.
-    Capacity,
-    /// The requester is in this forwarder's ancestry. Wire byte 1.
-    Loop,
-    /// The child would sit past the depth limit. Wire byte 2.
-    DepthLimit,
-    /// The forwarder has no healthy, delivering upstream. Wire byte 3.
-    UpstreamUnhealthy,
-    /// The requester, or the forwarder itself, is not a room member. Wire byte 4.
-    NotMember,
-    /// The forwarder's class policy refuses the flow. Wire byte 5.
-    ClassRefused,
-    /// The forwarder's service tier closed admission to new relay work. Wire byte 6.
-    AdmitClosed,
-}
-
-impl RefuseReason {
-    /// Every reason, in wire order.
-    pub const ALL: [Self; 7] = [
-        Self::Capacity,
-        Self::Loop,
-        Self::DepthLimit,
-        Self::UpstreamUnhealthy,
-        Self::NotMember,
-        Self::ClassRefused,
-        Self::AdmitClosed,
-    ];
-
-    /// The wire byte.
-    pub const fn byte(self) -> u8 {
-        self as u8
-    }
-
-    /// The reason for a wire byte.
-    pub const fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            0 => Some(Self::Capacity),
-            1 => Some(Self::Loop),
-            2 => Some(Self::DepthLimit),
-            3 => Some(Self::UpstreamUnhealthy),
-            4 => Some(Self::NotMember),
-            5 => Some(Self::ClassRefused),
-            6 => Some(Self::AdmitClosed),
-            _ => None,
-        }
-    }
-
-    /// A stable lowercase token for telemetry.
-    pub const fn token(self) -> &'static str {
-        match self {
-            Self::Capacity => "relay_capacity",
-            Self::Loop => "relay_loop",
-            Self::DepthLimit => "relay_depth_limit",
-            Self::UpstreamUnhealthy => "relay_upstream_unhealthy",
-            Self::NotMember => "relay_nonmember_fanout",
-            Self::ClassRefused => "relay_class_refused",
-            Self::AdmitClosed => "relay_admit_closed",
-        }
-    }
-}
-
-/// Why a forwarder shed a subscriber.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ShedReason {
-    /// Measured capacity fell below commitments. Wire byte 0.
-    OverCommitted,
-    /// The forwarder lost its upstream. Wire byte 1.
-    UpstreamLost,
-    /// Displaced by a subscriber that can forward. Wire byte 2.
-    Preempted,
-    /// Shed by the forwarder's service tier. Wire byte 3.
-    LoadShed,
-}
-
-impl ShedReason {
-    /// Every reason, in wire order.
-    pub const ALL: [Self; 4] = [
-        Self::OverCommitted,
-        Self::UpstreamLost,
-        Self::Preempted,
-        Self::LoadShed,
-    ];
-
-    /// The wire byte.
-    pub const fn byte(self) -> u8 {
-        self as u8
-    }
-
-    /// The reason for a wire byte.
-    pub const fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            0 => Some(Self::OverCommitted),
-            1 => Some(Self::UpstreamLost),
-            2 => Some(Self::Preempted),
-            3 => Some(Self::LoadShed),
-            _ => None,
-        }
-    }
-
-    /// A stable lowercase token for telemetry.
-    pub const fn token(self) -> &'static str {
-        match self {
-            Self::OverCommitted => "relay_shed_over_committed",
-            Self::UpstreamLost => "relay_shed_upstream_lost",
-            Self::Preempted => "relay_shed_preempted",
-            Self::LoadShed => "relay_shed_load_shed",
-        }
-    }
-}
+pub use super::tree::{RefuseReason, Role, ShedReason};
 
 /// The class of a unit the node sends. The pacer serves them in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -406,8 +278,8 @@ mod tests {
             temporal: 0,
             quality: 1
         }));
-        assert!(LayerPolicy::BASE_ONLY.admits(Layer::BASE));
-        assert!(LayerPolicy::BASE_ONLY.admits_chunk(CodecClass::Opaque, Layer::BASE));
+        assert!(LayerPolicy::BLINKING_DOT.admits(Layer::BASE));
+        assert!(LayerPolicy::BLINKING_DOT.admits_chunk(CodecClass::Opaque, Layer::BASE));
         assert!(LayerPolicy::UNCAPPED.admits(Layer {
             spatial: 255,
             temporal: 255,
@@ -416,19 +288,18 @@ mod tests {
     }
 
     #[test]
-    fn reason_and_role_bytes_round_trip_and_nothing_else_decodes() {
+    fn reason_and_role_codes_round_trip_and_nothing_else_decodes() {
         for r in RefuseReason::ALL {
-            assert_eq!(RefuseReason::from_byte(r.byte()), Some(r));
-            assert!(r.token().starts_with("relay_"));
+            assert_eq!(RefuseReason::from_code(r.code()), Some(r));
         }
         for r in ShedReason::ALL {
-            assert_eq!(ShedReason::from_byte(r.byte()), Some(r));
+            assert_eq!(ShedReason::from_code(r.code()), Some(r));
         }
         for r in [Role::Primary, Role::Standby] {
-            assert_eq!(Role::from_byte(r.byte()), Some(r));
+            assert_eq!(Role::from_code(r.code()), Some(r));
         }
-        assert_eq!(RefuseReason::from_byte(7), None);
-        assert_eq!(ShedReason::from_byte(4), None);
-        assert_eq!(Role::from_byte(2), None);
+        assert_eq!(RefuseReason::from_code(7), None);
+        assert_eq!(ShedReason::from_code(4), None);
+        assert_eq!(Role::from_code(2), None);
     }
 }

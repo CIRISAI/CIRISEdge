@@ -14,7 +14,6 @@ use crate::call::keys::CallKeys;
 use crate::call::port::doubles::Intake;
 use crate::call::port::HopSent;
 use crate::call::testkit::{bind, keys_for, publisher, room, Path, Publisher};
-use crate::call::types::MemberIx;
 use crate::call::wire::{parse_chunk, split_opened, BASE_CHUNK_PLAINTEXT};
 
 fn setup(framing: Framing) -> (Sender, Publisher, crate::call::keys::FixedKeys) {
@@ -142,7 +141,7 @@ fn a_sealed_unit_verifies_under_the_binding_and_opens_under_the_stream_key() {
         .unwrap();
     let o = crate::call::inner::open_inner(&dek, p.stream, 3, 0, ct).unwrap();
     assert_eq!(o.plaintext, vec![0xA7; 60]);
-    assert_eq!(table.check(&h, opened).unwrap().publisher, MemberIx(0));
+    assert_eq!(table.check(&h, opened).unwrap().publisher, 0);
 }
 
 /// KeyframeWanted fires at most once a second per stream, and a request inside
@@ -334,7 +333,7 @@ fn fan_out_charges_each_unit_once_at_wire_size_with_class_and_deadline() {
     let intake = Intake::new();
     let kids = [
         (LinkId(1), LayerPolicy::UNCAPPED),
-        (LinkId(2), LayerPolicy::BASE_ONLY),
+        (LinkId(2), LayerPolicy::BLINKING_DOT),
     ];
     assert_eq!(
         s.fan_out(0, &a[0], &kids, &intake).queued,

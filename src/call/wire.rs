@@ -28,7 +28,7 @@
 
 use thiserror::Error;
 
-use super::types::{CodecClass, Layer, LayerPolicy, RefuseReason, Role, ShedReason, StreamId};
+use super::types::{CodecClass, Layer, RefuseReason, Role, ShedReason, StreamId};
 
 /// Bytes of a chunk header.
 pub const HEADER_LEN: usize = 52;
@@ -63,10 +63,8 @@ pub const MAX_BINDING_LEN: usize = 8192;
 const _: () = assert!(MAX_BINDING_LEN + CALL_PREFIX_LEN <= MAX_CALL_MESSAGE);
 /// Bytes of a backlog stamp.
 pub const STAMP_LEN: usize = 124;
-/// The most ancestors an offer lists.
-pub const MAX_ANCESTRY: usize = 3;
-/// Bytes of one ancestor: the first 16 bytes of the SHA-256 of its key id.
-pub const ANCESTOR_LEN: usize = 16;
+/// The most ancestors an OFFER names (depth is at most 3).
+pub const MAX_ANCESTORS: usize = 3;
 
 const KIND_BINDING: u8 = 0x01;
 const KIND_SUBSCRIBE: u8 = 0x02;
@@ -76,13 +74,6 @@ const KIND_REFUSE: u8 = 0x05;
 const KIND_SHED: u8 = 0x06;
 const KIND_OFFER: u8 = 0x07;
 const KIND_STAMP: u8 = 0x08;
-
-/// A subscription asks for forwarding duty: bit 0 of its flags.
-const SUB_FORWARD_CAPABLE: u8 = 0b0000_0001;
-/// An offer says its sender relays: bit 0 of its flags.
-const OFFER_RELAYS: u8 = 0b0000_0001;
-/// An offer says its sender is forwarding this stream now: bit 1 of its flags.
-const OFFER_FORWARDING: u8 = 0b0000_0010;
 
 /// Why a chunk or a control message was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -286,135 +277,158 @@ pub fn trailer_signature(t: &[u8; TRAILER_LEN]) -> [u8; 64] {
 
 // ----------------------------------------------------------- control frames
 
-/// A subscription: "send me this stream".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Subscribe {
-    /// The stream asked for.
-    pub stream: StreamId,
-    /// Primary or standby.
-    pub role: Role,
-    /// The requester can forward the stream to others.
-    pub forward_capable: bool,
-    /// The most of the stream the requester takes. 0xFF on every axis is all.
-    pub layers: LayerPolicy,
+/// The wire length of an OFFER with no ancestors: `ver || kind || stream 32 ||
+/// depth || flags || headroom 8 || fwd_headroom 8 || latency 4 || age 4 || n`.
+pub const OFFER_BASE_LEN: usize = 2 + 32 + 1 + 1 + 8 + 8 + 4 + 4 + 1;
+
+/// The length of `f` on the wire (`ver ‖ kind ‖ body`), for the arithmetic
+/// that budgets control traffic. A binding is its own length plus the header.
+#[must_use]
+pub fn wire_len(f: &CallFrameOwned) -> usize {
+    match f {
+        CallFrameOwned::Binding(b) => 2 + b.len(),
+        // stream ‖ role ‖ flags ‖ three maxima; stream ‖ reason ‖ retry_after.
+        CallFrameOwned::Subscribe(_) | CallFrameOwned::Refuse(_) => 2 + 32 + 5,
+        CallFrameOwned::Unsubscribe(_) => 2 + 32,
+        // stream ‖ role; stream ‖ reason.
+        CallFrameOwned::Admit(..) | CallFrameOwned::Shed(_) => 2 + 32 + 1,
+        CallFrameOwned::Offer(o) => OFFER_BASE_LEN + 16 * o.ancestors.len(),
+        CallFrameOwned::Stamp(_) => 2 + STAMP_LEN,
+    }
 }
 
-/// A forwarder's periodic advertisement for one stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An ancestor on the wire: the first 16 bytes of `SHA-256(key id)`.
+pub type AncestorHash = [u8; 16];
+
+/// SUBSCRIBE `flags` bit 0: the requester can itself forward (it may use the
+/// forwarder reserve).
+pub const SUBSCRIBE_FORWARD_CAPABLE: u8 = 0b0000_0001;
+
+/// OFFER `flags` bit 0: this member offers to relay (policy; the old RELAY
+/// capability bit).
+pub const OFFER_RELAYS: u8 = 0b0000_0001;
+/// OFFER `flags` bit 1: this member is itself receiving the stream
+/// (always set for its publisher).
+pub const OFFER_FORWARDING: u8 = 0b0000_0010;
+
+/// Kind 0x02: ask a parent for a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subscribe {
+    /// The stream.
+    pub stream: StreamId,
+    /// Primary (the full stream) or standby (the warm audio-only copy).
+    pub role: Role,
+    /// [`SUBSCRIBE_FORWARD_CAPABLE`] and reserved bits (zero).
+    pub flags: u8,
+    /// The most spatial layer the requester takes (255 with the others: all).
+    pub max_spatial: u8,
+    /// The most temporal layer.
+    pub max_temporal: u8,
+    /// The most quality layer.
+    pub max_quality: u8,
+}
+
+/// Kind 0x05: a parent's refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refuse {
+    /// The stream.
+    pub stream: StreamId,
+    /// Why.
+    pub reason: RefuseReason,
+    /// Do not ask again before this many ms.
+    pub retry_after_ms: u32,
+}
+
+/// Kind 0x06: a parent drops a child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shed {
+    /// The stream.
+    pub stream: StreamId,
+    /// Why.
+    pub reason: ShedReason,
+}
+
+/// Kind 0x07: a forwarder's periodic advertisement of a stream it serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     /// The stream.
     pub stream: StreamId,
-    /// How many hops the sender is from the publisher.
+    /// The offerer's depth (the publisher is 0).
     pub depth: u8,
-    /// The sender offers to relay.
-    pub relays: bool,
-    /// The sender is forwarding this stream now.
-    pub forwarding: bool,
-    /// The bits per second the sender could still take on.
+    /// [`OFFER_RELAYS`] | [`OFFER_FORWARDING`].
+    pub flags: u8,
+    /// Admission headroom for a new primary (bits/s); 0 is full.
     pub headroom_bps: u64,
-    /// The bits per second the sender could still forward.
-    pub forwarder_headroom_bps: u64,
-    /// The latency from the publisher to the sender, in milliseconds.
+    /// The headroom a forward-capable primary could get.
+    pub fwd_headroom_bps: u64,
+    /// Latency from the publisher to the offerer (ms).
     pub upstream_latency_ms: u32,
-    /// How old the sender's rate estimate is, in milliseconds.
+    /// Age of the uplink estimate the headroom was computed from (ms).
     pub estimate_age_ms: u32,
-    /// The sender's ancestors, root first, at most `MAX_ANCESTRY`. Each is the
-    /// first 16 bytes of the SHA-256 of a key id.
-    pub ancestry: Vec<[u8; ANCESTOR_LEN]>,
+    /// The offerer's ancestry, root first, at most [`MAX_ANCESTORS`].
+    pub ancestors: Vec<AncestorHash>,
 }
 
-/// One decoded control message, borrowing the buffer it came from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One control frame, borrowed from the bytes it was decoded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallFrame<'a> {
-    /// A whole signed stream key binding. The bytes are not looked into here.
+    /// Kind 0x01: a whole hybrid-signed binding. The tree never reads it.
     Binding(&'a [u8]),
-    /// A subscription.
+    /// Kind 0x02.
     Subscribe(Subscribe),
-    /// A withdrawn subscription.
+    /// Kind 0x03.
     Unsubscribe(StreamId),
-    /// A subscription admitted in a role.
+    /// Kind 0x04.
     Admit(StreamId, Role),
-    /// A subscription refused.
-    Refuse {
-        /// The stream.
-        stream: StreamId,
-        /// Why.
-        reason: RefuseReason,
-        /// Ask again after this many milliseconds.
-        retry_after_ms: u32,
-    },
-    /// A subscriber shed.
-    Shed {
-        /// The stream.
-        stream: StreamId,
-        /// Why.
-        reason: ShedReason,
-    },
-    /// A forwarder's advertisement.
+    /// Kind 0x05.
+    Refuse(Refuse),
+    /// Kind 0x06.
+    Shed(Shed),
+    /// Kind 0x07.
     Offer(Offer),
-    /// A publisher's signed backlog stamp, forwarded byte for byte.
+    /// Kind 0x08: a backlog stamp, forwarded byte for byte.
     Stamp(&'a [u8; STAMP_LEN]),
 }
 
-/// A control message that owns its bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The owned form, for what the tree sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallFrameOwned {
-    /// See [`CallFrame::Binding`].
+    /// Kind 0x01.
     Binding(Vec<u8>),
-    /// See [`CallFrame::Subscribe`].
+    /// Kind 0x02.
     Subscribe(Subscribe),
-    /// See [`CallFrame::Unsubscribe`].
+    /// Kind 0x03.
     Unsubscribe(StreamId),
-    /// See [`CallFrame::Admit`].
+    /// Kind 0x04.
     Admit(StreamId, Role),
-    /// See [`CallFrame::Refuse`].
-    Refuse {
-        /// The stream.
-        stream: StreamId,
-        /// Why.
-        reason: RefuseReason,
-        /// Ask again after this many milliseconds.
-        retry_after_ms: u32,
-    },
-    /// See [`CallFrame::Shed`].
-    Shed {
-        /// The stream.
-        stream: StreamId,
-        /// Why.
-        reason: ShedReason,
-    },
-    /// See [`CallFrame::Offer`].
+    /// Kind 0x05.
+    Refuse(Refuse),
+    /// Kind 0x06.
+    Shed(Shed),
+    /// Kind 0x07.
     Offer(Offer),
-    /// See [`CallFrame::Stamp`].
+    /// Kind 0x08.
     Stamp(Box<[u8; STAMP_LEN]>),
 }
 
-impl CallFrame<'_> {
-    /// Copy the borrowed bytes.
-    pub fn to_owned_frame(&self) -> CallFrameOwned {
+impl CallFrameOwned {
+    /// The borrowed view.
+    #[must_use]
+    pub fn as_frame(&self) -> CallFrame<'_> {
         match self {
-            CallFrame::Binding(b) => CallFrameOwned::Binding(b.to_vec()),
-            CallFrame::Subscribe(s) => CallFrameOwned::Subscribe(*s),
-            CallFrame::Unsubscribe(s) => CallFrameOwned::Unsubscribe(*s),
-            CallFrame::Admit(s, r) => CallFrameOwned::Admit(*s, *r),
-            CallFrame::Refuse {
-                stream,
-                reason,
-                retry_after_ms,
-            } => CallFrameOwned::Refuse {
-                stream: *stream,
-                reason: *reason,
-                retry_after_ms: *retry_after_ms,
-            },
-            CallFrame::Shed { stream, reason } => CallFrameOwned::Shed {
-                stream: *stream,
-                reason: *reason,
-            },
-            CallFrame::Offer(o) => CallFrameOwned::Offer(o.clone()),
-            CallFrame::Stamp(s) => CallFrameOwned::Stamp(Box::new(**s)),
+            Self::Binding(b) => CallFrame::Binding(b),
+            Self::Subscribe(s) => CallFrame::Subscribe(*s),
+            Self::Unsubscribe(s) => CallFrame::Unsubscribe(*s),
+            Self::Admit(s, r) => CallFrame::Admit(*s, *r),
+            Self::Refuse(r) => CallFrame::Refuse(*r),
+            Self::Shed(s) => CallFrame::Shed(*s),
+            Self::Offer(o) => CallFrame::Offer(o.clone()),
+            Self::Stamp(b) => CallFrame::Stamp(b),
         }
     }
+}
 
+impl CallFrame<'_> {
     /// A fixed lowercase token naming the kind, for telemetry.
     pub const fn kind_name(&self) -> &'static str {
         match self {
@@ -422,38 +436,79 @@ impl CallFrame<'_> {
             CallFrame::Subscribe(_) => "call_subscribe",
             CallFrame::Unsubscribe(_) => "call_unsubscribe",
             CallFrame::Admit(..) => "call_admit",
-            CallFrame::Refuse { .. } => "call_refuse",
-            CallFrame::Shed { .. } => "call_shed",
+            CallFrame::Refuse(_) => "call_refuse",
+            CallFrame::Shed(_) => "call_shed",
             CallFrame::Offer(_) => "call_offer",
             CallFrame::Stamp(_) => "call_stamp",
         }
     }
+
+    /// The owned form.
+    #[must_use]
+    pub fn to_owned_frame(&self) -> CallFrameOwned {
+        match self {
+            Self::Binding(b) => CallFrameOwned::Binding(b.to_vec()),
+            Self::Subscribe(s) => CallFrameOwned::Subscribe(*s),
+            Self::Unsubscribe(s) => CallFrameOwned::Unsubscribe(*s),
+            Self::Admit(s, r) => CallFrameOwned::Admit(*s, *r),
+            Self::Refuse(r) => CallFrameOwned::Refuse(*r),
+            Self::Shed(s) => CallFrameOwned::Shed(*s),
+            Self::Offer(o) => CallFrameOwned::Offer(o.clone()),
+            Self::Stamp(b) => CallFrameOwned::Stamp(Box::new(**b)),
+        }
+    }
 }
 
-impl CallFrameOwned {
-    /// Borrow as a [`CallFrame`].
-    pub fn as_frame(&self) -> CallFrame<'_> {
-        match self {
-            CallFrameOwned::Binding(b) => CallFrame::Binding(b),
-            CallFrameOwned::Subscribe(s) => CallFrame::Subscribe(*s),
-            CallFrameOwned::Unsubscribe(s) => CallFrame::Unsubscribe(*s),
-            CallFrameOwned::Admit(s, r) => CallFrame::Admit(*s, *r),
-            CallFrameOwned::Refuse {
-                stream,
-                reason,
-                retry_after_ms,
-            } => CallFrame::Refuse {
-                stream: *stream,
-                reason: *reason,
-                retry_after_ms: *retry_after_ms,
-            },
-            CallFrameOwned::Shed { stream, reason } => CallFrame::Shed {
-                stream: *stream,
-                reason: *reason,
-            },
-            CallFrameOwned::Offer(o) => CallFrame::Offer(o.clone()),
-            CallFrameOwned::Stamp(s) => CallFrame::Stamp(s),
+/// The fields of a backlog stamp, read off its 124 bytes. This is layout
+/// only: the signature is the auth layer's to verify against the stream's
+/// bound chunk key before a stamp reaches the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StampFields {
+    /// The stream.
+    pub stream: StreamId,
+    /// Its epoch.
+    pub epoch: u64,
+    /// The publisher's clock when it stamped (UNIX ms).
+    pub sent_ms: u64,
+    /// Its uplink backlog then (ms).
+    pub backlog_ms: u32,
+    /// The highest chunk_seq it had sealed then.
+    pub last_sealed_seq: u64,
+}
+
+impl StampFields {
+    /// Read the fields.
+    #[must_use]
+    pub fn read(b: &[u8; STAMP_LEN]) -> Self {
+        let u64_at = |i: usize| {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(&b[i..i + 8]);
+            u64::from_be_bytes(a)
+        };
+        let mut stream = [0u8; 32];
+        stream.copy_from_slice(&b[..32]);
+        let mut bl = [0u8; 4];
+        bl.copy_from_slice(&b[48..52]);
+        Self {
+            stream: StreamId(stream),
+            epoch: u64_at(32),
+            sent_ms: u64_at(40),
+            backlog_ms: u32::from_be_bytes(bl),
+            last_sealed_seq: u64_at(52),
         }
+    }
+
+    /// Write the fields with an all-zero signature (tests, and the auth
+    /// layer's own signing builds on the same layout).
+    #[must_use]
+    pub fn write_unsigned(&self) -> [u8; STAMP_LEN] {
+        let mut v = [0u8; STAMP_LEN];
+        v[..32].copy_from_slice(&self.stream.0);
+        v[32..40].copy_from_slice(&self.epoch.to_be_bytes());
+        v[40..48].copy_from_slice(&self.sent_ms.to_be_bytes());
+        v[48..52].copy_from_slice(&self.backlog_ms.to_be_bytes());
+        v[52..60].copy_from_slice(&self.last_sealed_seq.to_be_bytes());
+        v
     }
 }
 
@@ -489,15 +544,14 @@ fn write_frame(f: &CallFrame<'_>, out: &mut Vec<u8>) -> Result<(), WireError> {
         CallFrame::Subscribe(s) => {
             prefix(out, KIND_SUBSCRIBE);
             out.extend_from_slice(&s.stream.0);
-            out.push(s.role.byte());
-            out.push(if s.forward_capable {
-                SUB_FORWARD_CAPABLE
-            } else {
-                0
-            });
-            out.push(s.layers.max_spatial);
-            out.push(s.layers.max_temporal);
-            out.push(s.layers.max_quality);
+            out.push(s.role.code());
+            if s.flags & !SUBSCRIBE_FORWARD_CAPABLE != 0 {
+                return Err(WireError::FieldInvalid { field: "flags" });
+            }
+            out.push(s.flags);
+            out.push(s.max_spatial);
+            out.push(s.max_temporal);
+            out.push(s.max_quality);
         }
         CallFrame::Unsubscribe(s) => {
             prefix(out, KIND_UNSUBSCRIBE);
@@ -506,46 +560,38 @@ fn write_frame(f: &CallFrame<'_>, out: &mut Vec<u8>) -> Result<(), WireError> {
         CallFrame::Admit(s, r) => {
             prefix(out, KIND_ADMIT);
             out.extend_from_slice(&s.0);
-            out.push(r.byte());
+            out.push(r.code());
         }
-        CallFrame::Refuse {
-            stream,
-            reason,
-            retry_after_ms,
-        } => {
+        CallFrame::Refuse(r) => {
             prefix(out, KIND_REFUSE);
-            out.extend_from_slice(&stream.0);
-            out.push(reason.byte());
-            out.extend_from_slice(&retry_after_ms.to_be_bytes());
+            out.extend_from_slice(&r.stream.0);
+            out.push(r.reason.code());
+            out.extend_from_slice(&r.retry_after_ms.to_be_bytes());
         }
-        CallFrame::Shed { stream, reason } => {
+        CallFrame::Shed(sh) => {
             prefix(out, KIND_SHED);
-            out.extend_from_slice(&stream.0);
-            out.push(reason.byte());
+            out.extend_from_slice(&sh.stream.0);
+            out.push(sh.reason.code());
         }
         CallFrame::Offer(o) => {
-            if o.ancestry.len() > MAX_ANCESTRY {
+            if o.ancestors.len() > MAX_ANCESTORS {
                 return Err(WireError::OverLimit { field: "ancestry" });
             }
-            let n = u8::try_from(o.ancestry.len())
+            if o.flags & !(OFFER_RELAYS | OFFER_FORWARDING) != 0 {
+                return Err(WireError::FieldInvalid { field: "flags" });
+            }
+            let n = u8::try_from(o.ancestors.len())
                 .map_err(|_| WireError::OverLimit { field: "ancestry" })?;
             prefix(out, KIND_OFFER);
             out.extend_from_slice(&o.stream.0);
             out.push(o.depth);
-            let mut flags = 0u8;
-            if o.relays {
-                flags |= OFFER_RELAYS;
-            }
-            if o.forwarding {
-                flags |= OFFER_FORWARDING;
-            }
-            out.push(flags);
+            out.push(o.flags);
             out.extend_from_slice(&o.headroom_bps.to_be_bytes());
-            out.extend_from_slice(&o.forwarder_headroom_bps.to_be_bytes());
+            out.extend_from_slice(&o.fwd_headroom_bps.to_be_bytes());
             out.extend_from_slice(&o.upstream_latency_ms.to_be_bytes());
             out.extend_from_slice(&o.estimate_age_ms.to_be_bytes());
             out.push(n);
-            for a in &o.ancestry {
+            for a in &o.ancestors {
                 out.extend_from_slice(a);
             }
         }
@@ -582,45 +628,42 @@ pub fn decode(bytes: &[u8]) -> Result<CallFrame<'_>, WireError> {
         KIND_SUBSCRIBE => {
             let stream = StreamId(cur.array32()?);
             let role =
-                Role::from_byte(cur.u8()?).ok_or(WireError::FieldInvalid { field: "role" })?;
+                Role::from_code(cur.u8()?).ok_or(WireError::FieldInvalid { field: "role" })?;
             let flags = cur.u8()?;
-            if flags & !SUB_FORWARD_CAPABLE != 0 {
+            if flags & !SUBSCRIBE_FORWARD_CAPABLE != 0 {
                 return Err(WireError::FieldInvalid { field: "flags" });
             }
-            let layers = LayerPolicy {
-                max_spatial: cur.u8()?,
-                max_temporal: cur.u8()?,
-                max_quality: cur.u8()?,
-            };
             CallFrame::Subscribe(Subscribe {
                 stream,
                 role,
-                forward_capable: flags & SUB_FORWARD_CAPABLE != 0,
-                layers,
+                flags,
+                max_spatial: cur.u8()?,
+                max_temporal: cur.u8()?,
+                max_quality: cur.u8()?,
             })
         }
         KIND_UNSUBSCRIBE => CallFrame::Unsubscribe(StreamId(cur.array32()?)),
         KIND_ADMIT => {
             let stream = StreamId(cur.array32()?);
             let role =
-                Role::from_byte(cur.u8()?).ok_or(WireError::FieldInvalid { field: "role" })?;
+                Role::from_code(cur.u8()?).ok_or(WireError::FieldInvalid { field: "role" })?;
             CallFrame::Admit(stream, role)
         }
         KIND_REFUSE => {
             let stream = StreamId(cur.array32()?);
-            let reason = RefuseReason::from_byte(cur.u8()?)
+            let reason = RefuseReason::from_code(cur.u8()?)
                 .ok_or(WireError::FieldInvalid { field: "reason" })?;
-            CallFrame::Refuse {
+            CallFrame::Refuse(Refuse {
                 stream,
                 reason,
                 retry_after_ms: cur.u32()?,
-            }
+            })
         }
         KIND_SHED => {
             let stream = StreamId(cur.array32()?);
-            let reason = ShedReason::from_byte(cur.u8()?)
+            let reason = ShedReason::from_code(cur.u8()?)
                 .ok_or(WireError::FieldInvalid { field: "reason" })?;
-            CallFrame::Shed { stream, reason }
+            CallFrame::Shed(Shed { stream, reason })
         }
         KIND_OFFER => {
             let stream = StreamId(cur.array32()?);
@@ -630,27 +673,26 @@ pub fn decode(bytes: &[u8]) -> Result<CallFrame<'_>, WireError> {
                 return Err(WireError::FieldInvalid { field: "flags" });
             }
             let headroom_bps = cur.u64()?;
-            let forwarder_headroom_bps = cur.u64()?;
+            let fwd_headroom_bps = cur.u64()?;
             let upstream_latency_ms = cur.u32()?;
             let estimate_age_ms = cur.u32()?;
             let n = usize::from(cur.u8()?);
-            if n > MAX_ANCESTRY {
+            if n > MAX_ANCESTORS {
                 return Err(WireError::OverLimit { field: "ancestry" });
             }
-            let mut ancestry = Vec::with_capacity(n);
+            let mut ancestors = Vec::with_capacity(n);
             for _ in 0..n {
-                ancestry.push(cur.array16()?);
+                ancestors.push(cur.array16()?);
             }
             CallFrame::Offer(Offer {
                 stream,
                 depth,
-                relays: flags & OFFER_RELAYS != 0,
-                forwarding: flags & OFFER_FORWARDING != 0,
+                flags,
                 headroom_bps,
-                forwarder_headroom_bps,
+                fwd_headroom_bps,
                 upstream_latency_ms,
                 estimate_age_ms,
-                ancestry,
+                ancestors,
             })
         }
         KIND_STAMP => {
@@ -737,51 +779,49 @@ mod tests {
             CallFrame::Subscribe(Subscribe {
                 stream: sid(2),
                 role: Role::Standby,
-                forward_capable: true,
-                layers: LayerPolicy {
-                    max_spatial: 1,
-                    max_temporal: 2,
-                    max_quality: 0,
-                },
+                flags: SUBSCRIBE_FORWARD_CAPABLE,
+                max_spatial: 1,
+                max_temporal: 2,
+                max_quality: 0,
             }),
             CallFrame::Subscribe(Subscribe {
                 stream: sid(2),
                 role: Role::Primary,
-                forward_capable: false,
-                layers: LayerPolicy::UNCAPPED,
+                flags: 0,
+                max_spatial: 255,
+                max_temporal: 255,
+                max_quality: 255,
             }),
             CallFrame::Unsubscribe(sid(3)),
             CallFrame::Admit(sid(4), Role::Primary),
-            CallFrame::Refuse {
+            CallFrame::Refuse(Refuse {
                 stream: sid(5),
                 reason: RefuseReason::DepthLimit,
                 retry_after_ms: 1234,
-            },
-            CallFrame::Shed {
+            }),
+            CallFrame::Shed(Shed {
                 stream: sid(6),
                 reason: ShedReason::Preempted,
-            },
+            }),
             CallFrame::Offer(Offer {
                 stream: sid(7),
                 depth: 1,
-                relays: true,
-                forwarding: false,
+                flags: OFFER_RELAYS,
                 headroom_bps: 5_000_000,
-                forwarder_headroom_bps: 3_000_000,
+                fwd_headroom_bps: 3_000_000,
                 upstream_latency_ms: 90,
                 estimate_age_ms: 400,
-                ancestry: vec![[0x11; 16], [0x22; 16]],
+                ancestors: vec![[0x11; 16], [0x22; 16]],
             }),
             CallFrame::Offer(Offer {
                 stream: sid(7),
                 depth: 0,
-                relays: false,
-                forwarding: true,
+                flags: OFFER_FORWARDING,
                 headroom_bps: 0,
-                forwarder_headroom_bps: 0,
+                fwd_headroom_bps: 0,
                 upstream_latency_ms: 0,
                 estimate_age_ms: 0,
-                ancestry: vec![],
+                ancestors: vec![],
             }),
             CallFrame::Stamp(&STAMP),
         ]
@@ -1027,12 +1067,10 @@ mod tests {
                 CallFrame::Subscribe(Subscribe {
                     stream: sid(2),
                     role: Role::Standby,
-                    forward_capable: true,
-                    layers: LayerPolicy {
-                        max_spatial: 1,
-                        max_temporal: 2,
-                        max_quality: 3,
-                    },
+                    flags: SUBSCRIBE_FORWARD_CAPABLE,
+                    max_spatial: 1,
+                    max_temporal: 2,
+                    max_quality: 3,
                 }),
                 [&[0x01, 0x02][..], &[2; 32], &[1, 1, 1, 2, 3]].concat(),
             ),
@@ -1045,31 +1083,30 @@ mod tests {
                 [&[0x01, 0x04][..], &[4; 32], &[0]].concat(),
             ),
             (
-                CallFrame::Refuse {
+                CallFrame::Refuse(Refuse {
                     stream: sid(5),
                     reason: RefuseReason::DepthLimit,
                     retry_after_ms: 1234,
-                },
+                }),
                 [&[0x01, 0x05][..], &[5; 32], &[2], &[0, 0, 4, 0xD2]].concat(),
             ),
             (
-                CallFrame::Shed {
+                CallFrame::Shed(Shed {
                     stream: sid(6),
                     reason: ShedReason::Preempted,
-                },
+                }),
                 [&[0x01, 0x06][..], &[6; 32], &[2]].concat(),
             ),
             (
                 CallFrame::Offer(Offer {
                     stream: sid(7),
                     depth: 1,
-                    relays: true,
-                    forwarding: true,
+                    flags: OFFER_RELAYS | OFFER_FORWARDING,
                     headroom_bps: 0x0102_0304_0506_0708,
-                    forwarder_headroom_bps: 9,
+                    fwd_headroom_bps: 9,
                     upstream_latency_ms: 90,
                     estimate_age_ms: 400,
-                    ancestry: vec![[0x11; 16], [0x22; 16]],
+                    ancestors: vec![[0x11; 16], [0x22; 16]],
                 }),
                 [
                     &[0x01, 0x07][..],
@@ -1144,13 +1181,12 @@ mod tests {
         let mk = |n: usize| Offer {
             stream: sid(7),
             depth: 2,
-            relays: true,
-            forwarding: false,
+            flags: OFFER_RELAYS,
             headroom_bps: 1,
-            forwarder_headroom_bps: 1,
+            fwd_headroom_bps: 1,
             upstream_latency_ms: 1,
             estimate_age_ms: 1,
-            ancestry: vec![[9u8; 16]; n],
+            ancestors: vec![[9u8; 16]; n],
         };
         let mut out = vec![0xEEu8];
         let e = encode(&CallFrame::Offer(mk(4)), &mut out).unwrap_err();
@@ -1188,20 +1224,20 @@ mod tests {
             decode(&b).unwrap_err(),
             WireError::FieldInvalid { field: "role" }
         );
-        let mut b = enc(&CallFrame::Refuse {
+        let mut b = enc(&CallFrame::Refuse(Refuse {
             stream: sid(1),
             reason: RefuseReason::Loop,
             retry_after_ms: 0,
-        });
+        }));
         b[2 + 32] = 7;
         assert_eq!(
             decode(&b).unwrap_err(),
             WireError::FieldInvalid { field: "reason" }
         );
-        let mut b = enc(&CallFrame::Shed {
+        let mut b = enc(&CallFrame::Shed(Shed {
             stream: sid(1),
             reason: ShedReason::LoadShed,
-        });
+        }));
         b[2 + 32] = 4;
         assert_eq!(
             decode(&b).unwrap_err(),
@@ -1301,72 +1337,70 @@ mod tests {
             any::<[u8; 32]>().prop_map(StreamId)
         }
 
-        fn arb_policy() -> impl Strategy<Value = LayerPolicy> {
-            (any::<u8>(), any::<u8>(), any::<u8>()).prop_map(|(a, b, c)| LayerPolicy {
-                max_spatial: a,
-                max_temporal: b,
-                max_quality: c,
-            })
-        }
-
         fn arb_offer() -> impl Strategy<Value = Offer> {
             (
                 arb_stream(),
                 any::<u8>(),
-                any::<bool>(),
-                any::<bool>(),
+                0u8..4,
                 any::<u64>(),
                 any::<u64>(),
                 any::<u32>(),
                 any::<u32>(),
-                proptest::collection::vec(any::<[u8; 16]>(), 0..=MAX_ANCESTRY),
+                proptest::collection::vec(any::<[u8; 16]>(), 0..=MAX_ANCESTORS),
             )
-                .prop_map(
-                    |(stream, depth, relays, forwarding, h, f, u, e, ancestry)| Offer {
-                        stream,
-                        depth,
-                        relays,
-                        forwarding,
-                        headroom_bps: h,
-                        forwarder_headroom_bps: f,
-                        upstream_latency_ms: u,
-                        estimate_age_ms: e,
-                        ancestry,
-                    },
-                )
+                .prop_map(|(stream, depth, flags, h, f, u, e, ancestors)| Offer {
+                    stream,
+                    depth,
+                    flags,
+                    headroom_bps: h,
+                    fwd_headroom_bps: f,
+                    upstream_latency_ms: u,
+                    estimate_age_ms: e,
+                    ancestors,
+                })
         }
 
         fn arb_owned() -> impl Strategy<Value = CallFrameOwned> {
             prop_oneof![
                 proptest::collection::vec(any::<u8>(), 1..600).prop_map(CallFrameOwned::Binding),
-                (arb_stream(), any::<bool>(), any::<bool>(), arb_policy()).prop_map(
-                    |(stream, standby, fwd, layers)| CallFrameOwned::Subscribe(Subscribe {
-                        stream,
-                        role: if standby {
-                            Role::Standby
-                        } else {
-                            Role::Primary
-                        },
-                        forward_capable: fwd,
-                        layers,
-                    })
-                ),
+                (
+                    arb_stream(),
+                    any::<bool>(),
+                    0u8..2,
+                    any::<u8>(),
+                    any::<u8>(),
+                    any::<u8>()
+                )
+                    .prop_map(|(stream, standby, flags, a, b, c)| {
+                        CallFrameOwned::Subscribe(Subscribe {
+                            stream,
+                            role: if standby {
+                                Role::Standby
+                            } else {
+                                Role::Primary
+                            },
+                            flags,
+                            max_spatial: a,
+                            max_temporal: b,
+                            max_quality: c,
+                        })
+                    }),
                 arb_stream().prop_map(CallFrameOwned::Unsubscribe),
                 (arb_stream(), any::<bool>()).prop_map(|(s, b)| CallFrameOwned::Admit(
                     s,
                     if b { Role::Standby } else { Role::Primary }
                 )),
                 (arb_stream(), 0u8..7, any::<u32>()).prop_map(|(stream, r, retry_after_ms)| {
-                    CallFrameOwned::Refuse {
+                    CallFrameOwned::Refuse(Refuse {
                         stream,
-                        reason: RefuseReason::from_byte(r).unwrap(),
+                        reason: RefuseReason::from_code(r).unwrap(),
                         retry_after_ms,
-                    }
+                    })
                 }),
-                (arb_stream(), 0u8..4).prop_map(|(stream, r)| CallFrameOwned::Shed {
+                (arb_stream(), 0u8..4).prop_map(|(stream, r)| CallFrameOwned::Shed(Shed {
                     stream,
-                    reason: ShedReason::from_byte(r).unwrap(),
-                }),
+                    reason: ShedReason::from_code(r).unwrap(),
+                })),
                 arb_offer().prop_map(CallFrameOwned::Offer),
                 proptest::collection::vec(any::<u8>(), STAMP_LEN).prop_map(|v| {
                     let mut a = [0u8; STAMP_LEN];
