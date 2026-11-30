@@ -301,6 +301,9 @@ pub trait StorePort: Send + Sync + 'static {
     /// The route the store holds for a node, if any.
     async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError>;
 
+    /// The node whose live route row carries this destination hash, if any.
+    async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError>;
+
     /// Nodes whose route changed after `cursor` (`None`: from the start), at
     /// most `limit` changes, and the cursor to pass next (the input cursor
     /// when nothing changed).
