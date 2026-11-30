@@ -1502,7 +1502,7 @@ mod tests {
     /// with the literal, and the document must carry exactly that literal.
     #[test]
     fn the_known_answers_in_the_wire_forms_document_are_what_the_code_encodes() {
-        let doc = include_str!("../../../SHAPING_WIRE_FORMS.md");
+        let doc = include_str!("../../../docs/SHAPING_WIRE_FORMS.md");
         let cell = ShapedCell::Data(vec![
             Segment::whole(CellLane::Contact, vec![1, 2]),
             Segment {
