@@ -54,12 +54,13 @@ pub const MIN_OPENED_LEN: usize = TAG_LEN + TRAILER_LEN;
 
 /// The version byte of a control message.
 pub const CALL_VERSION: u8 = 0x01;
-/// The longest control message, which is the longest `Frame::Call` payload.
-pub const MAX_CALL_MESSAGE: usize = 8 * 1024;
+/// The longest control message, which is the longest `Frame::Call` body.
+pub const MAX_CALL_MESSAGE: usize = crate::mesh::frame::MAX_CALL_FRAME_LEN;
 /// Bytes a control message adds before its body: the version and the kind.
 pub const CALL_PREFIX_LEN: usize = 2;
 /// The longest binding a `Binding` message carries.
-pub const MAX_BINDING_LEN: usize = MAX_CALL_MESSAGE - CALL_PREFIX_LEN;
+pub const MAX_BINDING_LEN: usize = 8192;
+const _: () = assert!(MAX_BINDING_LEN + CALL_PREFIX_LEN <= MAX_CALL_MESSAGE);
 /// Bytes of a backlog stamp.
 pub const STAMP_LEN: usize = 124;
 /// The most ancestors an offer lists.
@@ -557,6 +558,7 @@ fn write_frame(f: &CallFrame<'_>, out: &mut Vec<u8>) -> Result<(), WireError> {
 }
 
 /// Decode exactly one control message from the whole buffer.
+#[allow(clippy::too_many_lines)] // one arm per kind, in wire order, in one place
 pub fn decode(bytes: &[u8]) -> Result<CallFrame<'_>, WireError> {
     if bytes.len() > MAX_CALL_MESSAGE {
         return Err(WireError::OverLimit { field: "message" });
@@ -570,8 +572,9 @@ pub fn decode(bytes: &[u8]) -> Result<CallFrame<'_>, WireError> {
             if cur.rest.is_empty() {
                 return Err(WireError::EmptyField { field: "binding" });
             }
-            // The binding is the whole of the rest. No limit check is needed:
-            // the message length was checked against `MAX_CALL_MESSAGE`.
+            if cur.rest.len() > MAX_BINDING_LEN {
+                return Err(WireError::OverLimit { field: "binding" });
+            }
             let b = cur.rest;
             cur.rest = &[];
             CallFrame::Binding(b)
@@ -814,7 +817,8 @@ mod tests {
         assert_eq!(CHUNK_OVERHEAD, 156);
         assert_eq!(BASE_FRAME_BUDGET, 245);
         assert_eq!(MIN_CHUNK_LEN, 84);
-        assert_eq!(MAX_BINDING_LEN + CALL_PREFIX_LEN, 8192);
+        assert_eq!(MAX_BINDING_LEN, 8192);
+        assert_eq!(MAX_CALL_MESSAGE, 8208);
     }
 
     #[test]
@@ -1221,7 +1225,7 @@ mod tests {
         );
         let big = vec![7u8; MAX_BINDING_LEN];
         encode(&CallFrame::Binding(&big), &mut out).unwrap();
-        assert_eq!(out.len(), MAX_CALL_MESSAGE);
+        assert_eq!(out.len(), MAX_BINDING_LEN + CALL_PREFIX_LEN);
         assert_eq!(decode(&out).unwrap(), CallFrame::Binding(&big));
         let over = vec![7u8; MAX_BINDING_LEN + 1];
         let mut out2 = Vec::new();
@@ -1234,7 +1238,7 @@ mod tests {
         hand.extend_from_slice(&over);
         assert_eq!(
             decode(&hand).unwrap_err(),
-            WireError::OverLimit { field: "message" }
+            WireError::OverLimit { field: "binding" }
         );
         assert_eq!(
             decode(&[0x01, 0x01]).unwrap_err(),

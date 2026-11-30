@@ -25,6 +25,9 @@ pub const MAX_STATEMENT_LEN: usize = 1 << 20;
 pub const MAX_KEY_RECORD_LEN: usize = 16 * 1024;
 /// Longest opaque request or response payload, in bytes.
 pub const MAX_OPAQUE_PAYLOAD: usize = 8 * 1024;
+/// Longest `Call` frame body, in bytes: a whole 8,192-byte stream key binding
+/// and its message prefix, with room to spare.
+pub const MAX_CALL_FRAME_LEN: usize = 8192 + 16;
 /// Longest request proof, in bytes.
 pub const MAX_PROOF_LEN: usize = 8 * 1024;
 /// Longest recipient key id in a request proof preimage, in bytes.
@@ -173,7 +176,7 @@ pub enum Frame {
     /// One call message, carried whole and reliable. This module never looks
     /// inside it: the call layer owns the layout.
     Call {
-        /// One to `MAX_OPAQUE_PAYLOAD` bytes.
+        /// One to `MAX_CALL_FRAME_LEN` bytes.
         bytes: Vec<u8>,
     },
 }
@@ -491,7 +494,7 @@ impl Frame {
             }
             Frame::Call { bytes } => {
                 put_header(out, CALL_MAGIC);
-                put_blob16(out, bytes, MAX_OPAQUE_PAYLOAD, true, "call")?;
+                put_blob16(out, bytes, MAX_CALL_FRAME_LEN, true, "call")?;
             }
         }
         Ok(())
@@ -591,7 +594,7 @@ impl Frame {
                 }
             }
             CALL_MAGIC => Frame::Call {
-                bytes: cur.blob16(MAX_OPAQUE_PAYLOAD, true, "call")?,
+                bytes: cur.blob16(MAX_CALL_FRAME_LEN, true, "call")?,
             },
             _ => return Err(DecodeError::UnknownMagic),
         };

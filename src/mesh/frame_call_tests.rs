@@ -13,7 +13,7 @@ fn call(n: usize) -> Frame {
 
 #[test]
 fn a_call_frame_round_trips_at_the_minimum_size_and_at_the_limit() {
-    for n in [1, 2, 140, 4096, MAX_OPAQUE_PAYLOAD] {
+    for n in [1, 2, 140, 4096, 8192, MAX_CALL_FRAME_LEN] {
         let f = call(n);
         let bytes = f.encode().unwrap();
         assert_eq!(Frame::decode(&bytes).unwrap(), f, "{n}");
@@ -23,6 +23,7 @@ fn a_call_frame_round_trips_at_the_minimum_size_and_at_the_limit() {
 
 #[test]
 fn the_call_frame_golden_bytes_are_exact() {
+    assert_eq!(MAX_CALL_FRAME_LEN, 8208);
     let f = Frame::Call {
         bytes: vec![0x01, 0x02, 0xAA, 0xBB],
     };
@@ -38,7 +39,7 @@ fn an_empty_or_over_long_call_is_refused_by_encode_and_by_decode() {
         EncodeError::EmptyField { field: "call" }
     );
     assert_eq!(
-        call(MAX_OPAQUE_PAYLOAD + 1).encode().unwrap_err(),
+        call(MAX_CALL_FRAME_LEN + 1).encode().unwrap_err(),
         EncodeError::OverLimit { field: "call" }
     );
     let mut empty = b"CCAL".to_vec();
@@ -49,14 +50,14 @@ fn an_empty_or_over_long_call_is_refused_by_encode_and_by_decode() {
     );
     let mut over = b"CCAL".to_vec();
     over.push(FRAME_VERSION);
-    over.extend_from_slice(&u16::try_from(MAX_OPAQUE_PAYLOAD + 1).unwrap().to_be_bytes());
-    over.extend_from_slice(&vec![0u8; MAX_OPAQUE_PAYLOAD + 1]);
+    over.extend_from_slice(&u16::try_from(MAX_CALL_FRAME_LEN + 1).unwrap().to_be_bytes());
+    over.extend_from_slice(&vec![0u8; MAX_CALL_FRAME_LEN + 1]);
     assert_eq!(
         Frame::decode(&over).unwrap_err(),
         DecodeError::OverLimit { field: "call" }
     );
     let mut out = vec![7u8];
-    assert!(call(MAX_OPAQUE_PAYLOAD + 1).encode_into(&mut out).is_err());
+    assert!(call(MAX_CALL_FRAME_LEN + 1).encode_into(&mut out).is_err());
     assert_eq!(
         out,
         vec![7u8],
