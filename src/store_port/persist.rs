@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ciris_persist::encrypted_kv::{EncryptedKVStore, KVError, XChaChaKvStore};
 use ciris_persist::engine::Engine;
 use ciris_persist::federation::edition2::ingest::{ReplicatedStatementOutcome, StatementOutcome};
 use ciris_persist::federation::edition2::names::RowId as EngineRowId;
@@ -89,6 +90,72 @@ impl PersistStore {
 
     fn dir(&self) -> Arc<dyn FederationDirectory> {
         self.engine.federation_directory()
+    }
+}
+
+/// The namespace the sealed store keeps edge's state under.
+const KV_NS: &str = "edge-state";
+
+/// The engine's sealed key-value store (`Engine::open_mls_state`, a general
+/// sealed store despite its name): plaintext in, sealed at rest by the
+/// engine. One namespace, four verbs.
+pub struct SealedKv {
+    kv: XChaChaKvStore,
+    custody: String,
+}
+
+fn kv_error(e: &KVError) -> PortError {
+    match e {
+        KVError::WrongPassphrase | KVError::AuthFailure(_) => PortError::Corrupt(e.to_string()),
+        _ => PortError::Unavailable(e.to_string()),
+    }
+}
+
+impl SealedKv {
+    /// Open (or create) the sealed store at `path` under the engine's
+    /// content root.
+    pub async fn open(
+        engine: &PersistStore,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, PortError> {
+        let (kv, custody) = engine
+            .engine
+            .open_mls_state(path)
+            .await
+            .map_err(|e| kv_error(&e))?;
+        Ok(Self {
+            kv,
+            custody: format!("{:?}: {}", custody.kind, custody.descriptor),
+        })
+    }
+
+    /// The custody class and provenance the engine reported at open (no key
+    /// material), for the host to log.
+    pub fn custody(&self) -> &str {
+        &self.custody
+    }
+
+    /// The value at `key`, or `None`.
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, PortError> {
+        self.kv.get(KV_NS, key).await.map_err(|e| kv_error(&e))
+    }
+
+    /// Store `value` at `key`, replacing any value.
+    pub async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), PortError> {
+        self.kv
+            .put(KV_NS, key, value)
+            .await
+            .map_err(|e| kv_error(&e))
+    }
+
+    /// Delete `key`. Absent is not an error.
+    pub async fn delete(&self, key: &[u8]) -> Result<(), PortError> {
+        self.kv.delete(KV_NS, key).await.map_err(|e| kv_error(&e))
+    }
+
+    /// Every `(key, value)` whose key starts with `prefix`.
+    pub async fn list(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, PortError> {
+        self.kv.scan(KV_NS, prefix).await.map_err(|e| kv_error(&e))
     }
 }
 
