@@ -131,7 +131,6 @@ use tokio::sync::{mpsc, watch};
 use super::admit::{Admission, AdmitAction, AdmitConfig, AdmitEvent};
 use super::frame::{
     is_mesh_frame, EncodeError, Frame, HelloStatement, RowId as FrameRowId, HELLO_MAGIC,
-    MAX_HELLO_LEN, MAX_HELLO_STATEMENTS,
 };
 use super::gauge::Scope;
 use super::handshake::{
@@ -155,7 +154,6 @@ pub const LINK_OPEN_VERSION: u8 = 0x01;
 pub const LINK_OPEN_LEN: usize = 4 + 1 + 16 + 16;
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
-pub use super::accord::{MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS};
 /// The default promotion deadline, in milliseconds.
 pub const DEFAULT_PROMOTION_TIMEOUT_MS: u64 = 15_000;
 /// The peer a statement is applied `from` before the link is attributed.
@@ -367,9 +365,6 @@ pub enum StoreQuery {
         /// The node.
         node: PeerRef,
     },
-    /// The accord set the node hands a stranger first. Answered by
-    /// [`StoreAnswer::Accord`].
-    Accord,
     /// Apply these statements in order. Answered by [`StoreAnswer::Applied`].
     Apply {
         /// Who the statements came from.
@@ -382,14 +377,6 @@ pub enum StoreQuery {
 /// The store's answer to a [`StoreQuery`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreAnswer {
-    /// The accord set, bounded to [`MAX_ACCORD_STATEMENTS`] and
-    /// [`MAX_ACCORD_BYTES`].
-    Accord {
-        /// `(row id, statement)` in the order the store gave them.
-        rows: Vec<(RowId, Arc<[u8]>)>,
-        /// True when the store gave more than the bound and the rest was cut.
-        overflow: bool,
-    },
     /// A route, or none held.
     Resolved(Option<ResolvedRoute>),
     /// One counter token per statement applied, in order.
@@ -476,8 +463,6 @@ enum Pending {
     Lookup(Box<Answered>),
     SealedHelloApplied,
     SealedHelloRoute,
-    AccordPlain,
-    AccordSealed,
 }
 
 struct Answered {
@@ -507,6 +492,9 @@ pub struct LinkSession {
     plain_hello_seen: bool,
     sealed_hello_seen: bool,
     hello_sent_sealed: bool,
+    accord_rows_in: usize,
+    accord_rows_out: usize,
+    accord_window_open: bool,
     ihs: Option<InitiatorHandshake>,
     rhs: Option<Box<ResponderHandshake>>,
     parts: Vec<Vec<u8>>,
@@ -557,6 +545,9 @@ impl LinkSession {
             plain_hello_seen: false,
             sealed_hello_seen: false,
             hello_sent_sealed: false,
+            accord_rows_in: 0,
+            accord_rows_out: 0,
+            accord_window_open: true,
             ihs: None,
             rhs: None,
             parts: Vec::new(),
@@ -658,7 +649,15 @@ impl LinkSession {
         if self.seal.is_none() {
             return Err(PeerError::NotKeyed);
         }
-        if self.peer.is_none() && !allowed_unattributed(f) {
+        // Accord rows are the one replication frame an unattributed link
+        // carries: the first frames after the handshake, bounded.
+        let accord_row = self.peer.is_none()
+            && matches!(f, Frame::Row { .. })
+            && self.accord_rows_out < super::accord::MAX_ACCORD_STATEMENTS;
+        if accord_row {
+            self.accord_rows_out += 1;
+        }
+        if self.peer.is_none() && !allowed_unattributed(f) && !accord_row {
             return Err(if self.initiator {
                 PeerError::NotYetAttributed
             } else {
@@ -719,39 +718,34 @@ impl LinkSession {
         SessionAction::Count { token }
     }
 
-    /// The node's hello set, then as much of the accord set as the frame's
-    /// limits allow, in order. The flag says some accord rows did not fit.
-    fn hello_with(&self, accord: &[(RowId, Arc<[u8]>)]) -> (Result<Vec<u8>, EncodeError>, bool) {
-        let mut statements: Vec<HelloStatement> = self
-            .node
-            .hello
-            .iter()
-            .map(|(row, bytes)| HelloStatement {
-                row_id: FrameRowId(row.0),
-                statement: bytes.clone(),
-            })
-            .collect();
-        let mut total: usize = statements.iter().map(|s| s.statement.len()).sum();
-        let mut truncated = false;
-        for (row, bytes) in accord {
-            if statements.len() >= MAX_HELLO_STATEMENTS
-                || total.saturating_add(bytes.len()) > MAX_HELLO_LEN
-            {
-                truncated = true;
-                break;
-            }
-            total += bytes.len();
-            statements.push(HelloStatement {
-                row_id: FrameRowId(row.0),
-                statement: bytes.clone(),
-            });
+    /// The node's hello set as one `Hello` frame. It carries no accord rows
+    /// (they ride their own frames, see [`super::accord`]) and stays inside
+    /// the frame's 32 statements.
+    fn hello_bytes(&self) -> Result<Vec<u8>, EncodeError> {
+        Frame::Hello {
+            statements: self
+                .node
+                .hello
+                .iter()
+                .map(|(row, bytes)| HelloStatement {
+                    row_id: FrameRowId(row.0),
+                    statement: bytes.clone(),
+                })
+                .collect(),
         }
-        (Frame::Hello { statements }.encode(), truncated)
+        .encode()
     }
 
-    fn ask_accord(&mut self, then: Pending) -> SessionAction {
-        self.pending = Some(then);
-        SessionAction::AskStore(StoreQuery::Accord)
+    /// Seal the hello set and send it, counting a set that will not encode.
+    fn sealed_hello(&mut self, out: &mut Vec<SessionAction>) -> Result<(), Vec<SessionAction>> {
+        match self.hello_bytes() {
+            Ok(h) => match self.seal_bytes(&h) {
+                Ok(b) => out.push(SessionAction::SendRaw(b)),
+                Err(e) => return Err(self.fail(e.token())),
+            },
+            Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+        }
+        Ok(())
     }
 
     fn on_up(
@@ -773,9 +767,11 @@ impl LinkSession {
         if !initiator {
             self.state = LinkState::Handshaking;
             if self.node.plain_hello {
-                // The first frame the dialler sees: the hello set, then the
-                // accord set, once the store has said what it is.
-                out.push(self.ask_accord(Pending::AccordPlain));
+                // The first frame the dialler sees: the hello set.
+                match self.hello_bytes() {
+                    Ok(b) => out.push(SessionAction::SendRaw(b)),
+                    Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+                }
             }
             return out;
         }
@@ -954,8 +950,10 @@ impl LinkSession {
             Ok(b) => out.push(SessionAction::SendRaw(b)),
             Err(e) => return self.fail(e.token()),
         }
-        // Then its own hello set and accord set, sealed, keyed or not.
-        out.push(self.ask_accord(Pending::AccordSealed));
+        // Then its own hello set, sealed, keyed or not.
+        if let Err(e) = self.sealed_hello(&mut out) {
+            return e;
+        }
         out
     }
 
@@ -1099,12 +1097,14 @@ impl LinkSession {
         }
     }
 
-    /// An unannounced node sends its hello and accord sets sealed, once, as
-    /// soon as the link is keyed.
+    /// An unannounced node sends its hello set sealed, once, as soon as the
+    /// link is keyed.
     fn unannounced_hello(&mut self, out: &mut Vec<SessionAction>) {
         if !self.node.plain_hello && !self.hello_sent_sealed {
             self.hello_sent_sealed = true;
-            out.push(self.ask_accord(Pending::AccordSealed));
+            if let Err(e) = self.sealed_hello(out) {
+                *out = e;
+            }
         }
     }
 
@@ -1230,12 +1230,31 @@ impl LinkSession {
             }
             f => {
                 if self.peer.is_some() {
-                    vec![SessionAction::Deliver {
+                    return vec![SessionAction::Deliver {
                         peer: self.peer.clone(),
                         frame: f,
-                    }]
-                } else {
-                    vec![Self::count("mesh_peer_unattributed_frame")]
+                    }];
+                }
+                // Unattributed: only the peer's accord rows, the first frames
+                // after the handshake, bounded, and only until the peer
+                // starts replicating (its first Have, Want or Miss).
+                match f {
+                    Frame::Row { .. }
+                        if self.accord_window_open
+                            && self.accord_rows_in < super::accord::MAX_ACCORD_STATEMENTS =>
+                    {
+                        self.accord_rows_in += 1;
+                        vec![SessionAction::Deliver {
+                            peer: None,
+                            frame: f,
+                        }]
+                    }
+                    other => {
+                        if !matches!(other, Frame::Row { .. }) {
+                            self.accord_window_open = false;
+                        }
+                        vec![Self::count("mesh_peer_unattributed_frame")]
+                    }
                 }
             }
         }
@@ -1274,39 +1293,6 @@ impl LinkSession {
                     Some(r) => self.accept_pass(Some(&r.transit)),
                     None => self.finish_answer(*answered),
                 }
-            }
-            (Pending::AccordPlain, StoreAnswer::Accord { rows, overflow }) => {
-                let (hello, truncated) = self.hello_with(&rows);
-                let mut out = Vec::new();
-                if overflow {
-                    out.push(Self::count("mesh_peer_accord_overflow"));
-                }
-                if truncated {
-                    out.push(Self::count("mesh_peer_accord_truncated"));
-                }
-                match hello {
-                    Ok(b) => out.push(SessionAction::SendRaw(b)),
-                    Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
-                }
-                out
-            }
-            (Pending::AccordSealed, StoreAnswer::Accord { rows, overflow }) => {
-                let (hello, truncated) = self.hello_with(&rows);
-                let mut out = Vec::new();
-                if overflow {
-                    out.push(Self::count("mesh_peer_accord_overflow"));
-                }
-                if truncated {
-                    out.push(Self::count("mesh_peer_accord_truncated"));
-                }
-                match hello {
-                    Ok(h) => match self.seal_bytes(&h) {
-                        Ok(b) => out.push(SessionAction::SendRaw(b)),
-                        Err(e) => return self.fail(e.token()),
-                    },
-                    Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
-                }
-                out
             }
             (Pending::SealedHelloApplied, StoreAnswer::Applied { tokens }) => {
                 let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::count).collect();
@@ -1572,36 +1558,6 @@ pub async fn answer_query(
                 StoreAnswer::Resolved(None)
             }
         },
-        StoreQuery::Accord => {
-            if let Ok(set) = store
-                .accord_set(MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES)
-                .await
-            {
-                let plan =
-                    super::accord::guard_accord(set, MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES);
-                let overflow = plan.counts.iter().any(|(t, _)| {
-                    *t == super::accord::TOKEN_ACCORD_TRUNCATED
-                        || *t == super::accord::TOKEN_ACCORD_STORE_OVER_BOUND
-                });
-                // A bundle has no row id, and a hello row needs one: it is
-                // skipped here and counted. (The accord frames after the
-                // handshake carry it; see `mesh::accord`.)
-                let mut rows = Vec::new();
-                for item in plan.items {
-                    match item.row_id {
-                        Some(row) => rows.push((row, item.bytes)),
-                        None => extra.push("mesh_peer_accord_no_row_id"),
-                    }
-                }
-                StoreAnswer::Accord { rows, overflow }
-            } else {
-                extra.push("mesh_peer_accord_unavailable");
-                StoreAnswer::Accord {
-                    rows: Vec::new(),
-                    overflow: false,
-                }
-            }
-        }
         StoreQuery::Route { node } => {
             StoreAnswer::Resolved(route_of(store, &node, &mut extra).await)
         }

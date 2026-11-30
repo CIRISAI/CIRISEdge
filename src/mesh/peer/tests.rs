@@ -1283,107 +1283,12 @@ async fn peer_driver_a_stuck_link_does_not_delay_another_and_a_full_queue_closes
     let _ = a_me;
 }
 
-fn stored_order(s: &MemStore) -> Vec<[u8; 32]> {
-    futures::executor::block_on(s.since(None, 1000))
-        .unwrap()
-        .items
-        .iter()
-        .map(|i| i.statement_id.0)
-        .collect()
-}
-
-fn ids_of(s: &MemStore, rows: &[&[u8]]) -> Vec<[u8; 32]> {
-    rows.iter().map(|r| s.ids_for(r).unwrap().0 .0).collect()
-}
-
-/// Would catch an accord set that is not in the first frame a stranger sees,
-/// that comes after a handshake part, or that reaches the door out of order.
+/// Would catch a Hello that grew: it is exactly the node's hello set, and the
+/// accord rows are not in it.
 #[tokio::test]
-async fn peer_a_stranger_gets_the_accord_rows_in_the_first_frame_in_order() {
+async fn peer_the_hello_is_exactly_the_hello_set_and_carries_no_accord_row() {
     let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
-    learn(&a, &b);
     b.store.set_accord(&[b"accord:halt", b"accord:notify"]);
-    let mut p = Pair::new(&a, &b);
-    p.up().await;
-    // Before anything else is said, B's first message is the plain Hello.
-    assert!(p.raw_b[0].starts_with(b"CMHL"));
-    let expect = Frame::Hello {
-        statements: ["key:b", "route:b", "accord:halt", "accord:notify"]
-            .iter()
-            .map(|s| HelloStatement {
-                row_id: FrameRowId(sha(s.as_bytes())),
-                statement: Arc::from(s.as_bytes()),
-            })
-            .collect(),
-    }
-    .encode()
-    .unwrap();
-    assert_eq!(p.raw_b[0], expect);
-    p.settle().await;
-    let want = ids_of(
-        &a.store,
-        &[b"key:b", b"route:b", b"accord:halt", b"accord:notify"],
-    );
-    assert_eq!(stored_order(&a.store), want);
-}
-
-/// Would catch a keyed but unattributed dialler whose accord rows never reach
-/// the dialled node's door.
-#[tokio::test]
-async fn peer_a_keyed_unattributed_dialler_sends_its_accord_rows_sealed() {
-    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
-    learn(&a, &b);
-    a.store.set_accord(&[b"accord:from-a"]);
-    let mut p = Pair::new(&a, &b);
-    p.up().await;
-    p.settle().await;
-    // B never learns A's route: the link stays unattributed at B.
-    assert_eq!(p.b.state(), &LinkState::KeyedUnattributed);
-    let want = ids_of(&b.store, &[b"key:a", b"route:a", b"accord:from-a"]);
-    assert_eq!(stored_order(&b.store), want);
-}
-
-/// Would catch an oversize accord set that is dropped whole, sent past the
-/// frame's limits, or cut without a count.
-#[tokio::test]
-async fn peer_an_oversize_accord_set_is_cut_in_order_and_counted() {
-    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
-    learn(&a, &b);
-    let rows: Vec<Vec<u8>> = (0..40)
-        .map(|i| format!("accord:{i:02}").into_bytes())
-        .collect();
-    let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
-    b.store.set_accord(&refs);
-    let mut p = Pair::new(&a, &b);
-    p.up().await;
-    // Two hello rows and thirty accord rows fill the frame's 32.
-    assert_eq!(p.counted(Side::B, "mesh_peer_accord_truncated"), 1);
-    p.settle().await;
-    let mut want = vec![b"key:b".as_slice(), b"route:b"];
-    want.extend(refs.iter().take(30));
-    assert_eq!(stored_order(&a.store), ids_of(&a.store, &want));
-}
-
-/// Would catch a store's overflow past 64 statements being sent on.
-#[tokio::test]
-async fn peer_the_accord_read_is_bounded_and_the_overflow_counted() {
-    let s = MemStore::new(IdRule::Sha256);
-    let rows: Vec<Vec<u8>> = (0..70).map(|i| format!("r{i}").into_bytes()).collect();
-    let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
-    s.set_accord(&refs);
-    let (ans, _) = answer_query(&s, StoreQuery::Accord).await;
-    let StoreAnswer::Accord { rows, overflow } = ans else {
-        panic!("accord answer");
-    };
-    assert_eq!(rows.len(), MAX_ACCORD_STATEMENTS);
-    assert!(overflow);
-}
-
-/// Would catch a changed Hello when there is nothing in the accord set: the
-/// bytes are the node's hello set, exactly as before.
-#[tokio::test]
-async fn peer_an_empty_accord_set_leaves_the_hello_bytes_unchanged() {
-    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
     let mut p = Pair::new(&a, &b);
     p.up().await;
     let expect = Frame::Hello {
@@ -1400,6 +1305,54 @@ async fn peer_an_empty_accord_set_leaves_the_hello_bytes_unchanged() {
     .encode()
     .unwrap();
     assert_eq!(p.raw_b, vec![expect]);
+}
+
+fn accord_row(n: u8) -> Frame {
+    Frame::Row {
+        row_id: crate::mesh::frame::RowId([n; 32]),
+        statement_id: crate::mesh::frame::StatementId([n; 32]),
+        statement: Arc::from(vec![n; 4]),
+    }
+}
+
+/// Would catch an unattributed link that cannot carry accord rows, one that
+/// lets a Have through, or one that carries an unbounded number: rows go
+/// both ways, bounded, and only until the first Have.
+#[tokio::test]
+async fn peer_an_unattributed_link_carries_accord_rows_both_ways_bounded() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    // B never learned A: B is keyed unattributed, and A waits on promotion.
+    assert_eq!(p.b.state(), &LinkState::KeyedUnattributed);
+    let m = p.a.seal_frame(&accord_row(1)).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&m)).await;
+    assert_eq!(delivered(&p, Side::B), vec![(None, accord_row(1))]);
+    let m = p.b.seal_frame(&accord_row(2)).unwrap();
+    p.feed(Side::A, SessionEvent::Message(&m)).await;
+    assert_eq!(delivered(&p, Side::A), vec![(None, accord_row(2))]);
+    // A Have closes the window: later rows are dropped and counted.
+    let hv = p.a.seal_bytes(&have().encode().unwrap()).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&hv)).await;
+    let m = p.a.seal_frame(&accord_row(3)).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&m)).await;
+    assert_eq!(delivered(&p, Side::B).len(), 1);
+    assert!(p.counted(Side::B, "mesh_peer_unattributed_frame") >= 2);
+    // The bound: past the cap an unattributed end refuses to seal more rows.
+    let (c, d) = (tn("c", 0xc1), tn("d", 0xd2));
+    learn(&c, &d);
+    let mut q = Pair::new(&c, &d);
+    q.up().await;
+    q.settle().await;
+    let mut sealed = 0;
+    for n in 0..80u8 {
+        if q.b.seal_frame(&accord_row(n)).is_ok() {
+            sealed += 1;
+        }
+    }
+    assert_eq!(sealed, crate::mesh::accord::MAX_ACCORD_STATEMENTS);
 }
 
 async fn media_in(u: &mut LinkUp) -> Vec<u8> {

@@ -52,7 +52,10 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use super::admit::AdmitConfig;
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
-use super::driver::{run_peer, AdmittedWake, Clock, Counters, DriverConfig, PeerChannels};
+use super::driver::{
+    accord_frames_to_send_first, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
+    PeerChannels,
+};
 use super::frame::{Frame, Status};
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
@@ -743,6 +746,10 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         );
     }
     sh.bump_links();
+    // The accord set is the first thing each end hands the other on a new
+    // link, attributed or not, before any Have: the replication session
+    // starts only after these are queued.
+    send_accord_first(&sh, link, &frames_out).await;
     let (repl_tx, repl_rx) = mpsc::channel::<Frame>(REPL_CHANNEL);
     let mut repl_rx = Some(repl_rx);
     let mut state_open = true;
@@ -832,6 +839,21 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             destination,
             now_ms: sh.clock.now_ms(),
         });
+    }
+}
+
+/// Ask the store for the accord set, guard it, count what the plan says
+/// under the link's scope, and queue its frames in the store's order.
+async fn send_accord_first(sh: &Arc<Shared>, link: LinkHandle, out: &mpsc::Sender<Frame>) {
+    let rec = Arc::clone(&sh.rec);
+    let scope_sh = Arc::clone(sh);
+    let counters = Counters::forwarding(Arc::new(move |token| {
+        rec.count(token, scope_sh.scope_of(link));
+    }));
+    for f in accord_frames_to_send_first(sh.store.as_ref(), &counters).await {
+        if out.send(f).await.is_err() {
+            return;
+        }
     }
 }
 
@@ -931,6 +953,35 @@ fn route_other(
                 sh.rec.count(TOKEN_NO_CONSUMER, sh.scope_of(link));
             }
         }
+        return;
+    }
+    if let (
+        None,
+        Frame::Row {
+            row_id, statement, ..
+        },
+    ) = (&peer, &frame)
+    {
+        // An accord row from a peer that is not attributed: the store's door
+        // decides, and nothing else is done with it.
+        let (row, bytes) = (RowId(row_id.0), Arc::clone(statement));
+        let sh2 = Arc::clone(sh);
+        sh.spawn(async move {
+            let q = super::peer::StoreQuery::Apply {
+                from: PeerRef::new(super::peer::UNATTRIBUTED_PEER),
+                rows: vec![(row, bytes)],
+            };
+            let (ans, extra) = super::peer::answer_query(sh2.store.as_ref(), q).await;
+            let scope = sh2.scope_of(link);
+            for t in extra {
+                sh2.rec.count(t, scope.clone());
+            }
+            if let super::peer::StoreAnswer::Applied { tokens } = ans {
+                for t in tokens {
+                    sh2.rec.count(t, scope.clone());
+                }
+            }
+        });
         return;
     }
     if matches!(

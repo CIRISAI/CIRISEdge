@@ -1034,3 +1034,57 @@ async fn node_frames_route_to_their_consumer_and_a_full_one_does_not_delay_repli
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
+
+/// Would catch an accord set that does not travel both ways on a new link, or
+/// that does not reach an end that is not attributed: A (which knows B)
+/// dials B (which never learns A, so B stays unattributed). Each end holds
+/// an accord set, and each store receives the other's, in the order given,
+/// through its door.
+#[tokio::test]
+async fn node_the_accord_set_goes_both_ways_first_even_to_an_unattributed_end() {
+    let net = MemNet::new(51);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    a.store
+        .set_accord_items(&[(0, b"accord:a-bundle"), (1, b"accord:a-halt")]);
+    b.store.set_accord_items(&[
+        (0, b"accord:b-bundle"),
+        (0, b"accord:b-halt"),
+        (1, b"accord:b-note"),
+    ]);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    eventually("a holds b's accord set", || async {
+        holds(&a, b"accord:b-bundle").await
+            && holds(&a, b"accord:b-halt").await
+            && holds(&a, b"accord:b-note").await
+    })
+    .await;
+    eventually("b holds a's accord set", || async {
+        holds(&b, b"accord:a-bundle").await && holds(&b, b"accord:a-halt").await
+    })
+    .await;
+    // B never learned A's route, so the link is unattributed at B for good:
+    // its accord rows came through the unattributed door.
+    assert!(!mb.knows_peer(&a.me));
+    // In the order given.
+    let order = |s: &Spec, rows: &[&[u8]]| -> Vec<usize> {
+        let page = futures::executor::block_on(s.store.since(None, 1000)).unwrap();
+        let ids: Vec<_> = page.items.iter().map(|i| i.statement_id).collect();
+        rows.iter()
+            .map(|r| {
+                let (id, _) = s.store.ids_for(r).unwrap();
+                ids.iter().position(|x| *x == id).unwrap()
+            })
+            .collect()
+    };
+    let at_a = order(
+        &a,
+        &[b"accord:b-bundle", b"accord:b-halt", b"accord:b-note"],
+    );
+    assert!(at_a.windows(2).all(|w| w[0] < w[1]), "{at_a:?}");
+    let at_b = order(&b, &[b"accord:a-bundle", b"accord:a-halt"]);
+    assert!(at_b.windows(2).all(|w| w[0] < w[1]), "{at_b:?}");
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
