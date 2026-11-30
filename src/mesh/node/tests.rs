@@ -1542,3 +1542,10 @@ async fn node_a_join_request_on_an_attributed_link_is_held_until_confirm() {
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
+
+#[path = "wire_witness_blob_direct.rs"]
+mod wire_witness_blob_direct;
+#[path = "wire_witness_call.rs"]
+mod wire_witness_call;
+#[path = "wire_witness_pacer_pairing.rs"]
+mod wire_witness_pacer_pairing;
