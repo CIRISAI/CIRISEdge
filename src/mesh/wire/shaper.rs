@@ -140,7 +140,8 @@ pub enum RowLane {
 ///
 /// A class the store cannot place is contact (a refusal-to-place never makes
 /// a row bulk). `Hello` is exchanged before shaping resolves and `Call`
-/// frames belong to the audio and video plane: neither rides.
+/// frames belong to the audio and video plane, and `Blob` frames to the blob
+/// plane, which refuses a shaped link: none of them rides.
 pub fn lane_of(frame: &Frame, row: Option<RowLane>) -> Option<CellLane> {
     match frame {
         Frame::Have { .. } => Some(CellLane::Sync),
@@ -156,7 +157,9 @@ pub fn lane_of(frame: &Frame, row: Option<RowLane>) -> Option<CellLane> {
             Some(RowLane::Sync) => CellLane::Sync,
             Some(RowLane::Contact | RowLane::Chat) | None => CellLane::Contact,
         }),
-        Frame::Hello { .. } | Frame::Call { .. } => None,
+        // The blob plane refuses a shaped link itself (`ON_SHAPED_LINK` in wire/blob.rs),
+        // so a blob frame never rides a shaped link either.
+        Frame::Hello { .. } | Frame::Call { .. } | Frame::Blob(_) => None,
     }
 }
 
