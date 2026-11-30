@@ -205,6 +205,9 @@ fn cfg(s: &N, layer: Arc<dyn LinkLayer>) -> MeshConfig {
         own_key_record: Arc::from(key_record),
         clock: Arc::new(crate::mesh::driver::SystemClock::with_wall_base(WALL)),
         announced: true,
+        owned: false,
+        mail_opt_out: false,
+        shaping: None,
         layer_idle_timeout: None,
     }
 }

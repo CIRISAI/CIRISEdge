@@ -221,6 +221,9 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
         own_key_record: Arc::from(key_record),
         clock: Arc::new(SystemClock::new()),
         announced: true,
+        owned: false,
+        mail_opt_out: false,
+        shaping: None,
         layer_idle_timeout: None,
     }
 }

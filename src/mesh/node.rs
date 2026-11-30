@@ -63,7 +63,7 @@ use super::frame::{
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
-use super::mailbox::{MailboxConfig, Membership, SendOutcome};
+use super::mailbox::SendOutcome;
 use super::metrics::Recorder;
 use super::pace::{EgressPort, PaceSink, PacerTask, PieceGate, Queued};
 use super::peer::PaceRoutes;
@@ -76,6 +76,7 @@ use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
     StartError,
 };
+use super::shape::book::ShapingPolicy;
 use super::wire::accord_budget::AccordBudgetHook;
 use super::wire::anchor::{
     AnchorConfig, CodeAnchors, CodeDialNotice, DialError, Dialled, DEFAULT_MAX_DIALS,
@@ -234,20 +235,10 @@ pub struct WireConfig {
     pub blob: Option<BlobWireConfig>,
     /// The call. `None`: no call ([`wire::call`](super::wire::call)).
     pub call: Option<CallWireConfig>,
-    /// This node is owned (it has an owner), so its mailbox may hold
-    /// envelopes for an absent recipient. An unowned node never holds.
-    pub owned: bool,
-    /// An owned node's opt-out from holding.
-    pub mailbox_hold_opt_out: bool,
     /// The host's side of the mailbox: delivery, outcomes, who may carry.
     /// `None`: deliveries are counted and nothing more, and the preferred
     /// peers are the only forwarders.
     pub mail_host: Option<Arc<dyn MailHost>>,
-    /// The shaper switch. OFF (`false`) in 47.0: every link is unshaped and
-    /// the link-open frame is the unchanged 37-byte `CLNK` v1 (no plane byte
-    /// is sent, so the wire is exactly what it was). ON is refused at start by
-    /// name until the runtime carries shaped links.
-    pub shaper: bool,
 }
 
 impl Default for WireConfig {
@@ -264,10 +255,7 @@ impl Default for WireConfig {
             rooms: RoomsWireConfig::default(),
             blob: None,
             call: None,
-            owned: false,
-            mailbox_hold_opt_out: false,
             mail_host: None,
-            shaper: false,
         }
     }
 }
@@ -318,6 +306,17 @@ pub struct MeshConfig {
     /// as a plain `Hello`. False for an unannounced node (its route is for
     /// its owner's devices): it keys only a dialler that holds its route.
     pub announced: bool,
+    /// The host holds an owner binding for this node (not the same as
+    /// `announced`): an owned node holds mail for others unless it opts out;
+    /// an unowned node never does.
+    pub owned: bool,
+    /// An owned node's opt-out from holding mail.
+    pub mail_opt_out: bool,
+    /// The shaping policy. `None` (the default in 47.0): no shaper is built,
+    /// no `CSHO` is sent, every link runs unshaped, and link-open is
+    /// unchanged (no plane byte is needed while off). `Some` is refused at
+    /// start by name until the runtime carries shaped links.
+    pub shaping: Option<ShapingPolicy>,
 }
 
 /// Every refusal of the runtime. [`Self::token`] is the telemetry name.
@@ -682,6 +681,9 @@ impl Mesh {
             own_key_record,
             clock,
             announced,
+            owned,
+            mail_opt_out,
+            shaping,
             layer_idle_timeout,
         } = cfg;
         if let Some(idle) = layer_idle_timeout {
@@ -745,7 +747,7 @@ impl Mesh {
         let (links_changed, _) = watch::channel(0u64);
         let (links_out, links_rx) = mpsc::channel(LINKS_QUEUE);
         let (pairing_tx, pairing_rx) = mpsc::channel(PAIRING_QUEUE);
-        if wire.shaper {
+        if shaping.is_some() {
             return Err(MeshError::ShaperNotWired);
         }
         let (mail_cmd, mail_cmd_rx) = mpsc::channel::<MailInput>(MAIL_CMDS);
@@ -955,10 +957,9 @@ impl Mesh {
                 inner: wire.mail_host.take(),
                 prefer: prefer_for_mail,
             });
-            let cfg = MailboxConfig::for_node(wire.owned, wire.mailbox_hold_opt_out);
             sh.spawn(mail_loop(
                 Arc::clone(&sh),
-                MailWire::new(cfg, sender_of, host),
+                MailWire::for_node(owned, mail_opt_out, sender_of, host),
                 rx,
                 mail_cmd_rx,
                 shutdown_rx.clone(),
@@ -1386,16 +1387,11 @@ async fn mail_loop(
         // The store's `room_member` is not served at this pin: every ask is
         // answered Unknown (asked again later), so nothing is announced on a
         // guess.
-        for ask in wire.membership_asks(now) {
-            wire.handle(
-                MailInput::Membership {
-                    link: ask.link,
-                    room: ask.room,
-                    member: Membership::Unknown,
-                },
-                now,
-            );
-        }
+        let asks = wire.membership_asks(now);
+        wire.answer_unknown(&asks, now);
+        // HOOKUP mailbox rooms: `wire.sync_rooms(held, now)` belongs here once
+        // `Rooms::room_ids()` exists and a RoomId maps to its thumbprint; until
+        // then no room id is held, so none is announced.
     }
 }
 

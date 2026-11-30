@@ -224,6 +224,9 @@ fn config_scaled(
             1_700_000_000_000,
         )),
         announced: true,
+        owned: false,
+        mail_opt_out: false,
+        shaping: None,
         layer_idle_timeout: None,
     }
 }
@@ -1549,3 +1552,82 @@ mod wire_witness_blob_direct;
 mod wire_witness_call;
 #[path = "wire_witness_pacer_pairing.rs"]
 mod wire_witness_pacer_pairing;
+
+/// A mailbox host that remembers what it was given.
+#[derive(Default)]
+struct MailLog {
+    delivered: StdMutex<Vec<([u8; 16], [u8; RECIPIENT_LEN], Vec<u8>)>>,
+    outcomes: StdMutex<Vec<([u8; 16], SendOutcome)>>,
+}
+
+impl MailHost for MailLog {
+    fn deliver(&self, id: [u8; 16], recipient: [u8; RECIPIENT_LEN], bytes: Arc<[u8]>) {
+        self.delivered
+            .lock()
+            .unwrap()
+            .push((id, recipient, bytes.to_vec()));
+    }
+    fn outcome(&self, id: [u8; 16], outcome: SendOutcome) {
+        self.outcomes.lock().unwrap().push((id, outcome));
+    }
+    fn count(&self, _token: &'static str) {}
+    fn is_forwarder(&self, _peer: &PeerRef) -> bool {
+        true
+    }
+    fn is_carrier(&self, _peer: &PeerRef) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn node_a_sealed_envelope_goes_through_the_mailbox_and_is_delivered_once() {
+    let net = MemNet::new(5);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let (log_a, log_b) = (Arc::new(MailLog::default()), Arc::new(MailLog::default()));
+    let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
+    ca.wire.mail_host = Some(log_a.clone());
+    let mut cb = config(&b, b.layer.clone(), vec![a.dest]);
+    cb.wire.mail_host = Some(log_b.clone());
+    cb.owned = true;
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    let recipient = [0x77u8; RECIPIENT_LEN];
+    mb.set_identity_recipients(vec![recipient]).unwrap();
+    let id = [0x11u8; 16];
+    let body: Arc<[u8]> = Arc::from(&b"sealed-envelope"[..]);
+    ma.send_sealed(id, recipient, 60, SealedScope::Stranger, body)
+        .unwrap();
+    eventually("delivered at the recipient's node", || async {
+        !log_b.delivered.lock().unwrap().is_empty()
+    })
+    .await;
+    // Once, however long it takes to settle.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let got = log_b.delivered.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, id);
+    assert_eq!(got[0].1, recipient);
+    assert_eq!(got[0].2, b"sealed-envelope".to_vec());
+    eventually("the sender hears an outcome", || async {
+        !log_a.outcomes.lock().unwrap().is_empty()
+    })
+    .await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn node_the_shaper_on_is_refused_at_start_by_name() {
+    let net = MemNet::new(5);
+    let a = spec(&net, "a", 0xa1);
+    let mut c = config(&a, a.layer.clone(), vec![]);
+    c.shaping = Some(ShapingPolicy::default());
+    let r = Mesh::start(c).await;
+    assert!(matches!(r, Err(MeshError::ShaperNotWired)));
+}

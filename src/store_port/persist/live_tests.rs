@@ -1132,6 +1132,9 @@ fn mesh_config(
             i64::try_from(now_ms()).unwrap(),
         )),
         announced: true,
+        owned: false,
+        mail_opt_out: false,
+        shaping: None,
         layer_idle_timeout: None,
     }
 }
