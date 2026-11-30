@@ -60,9 +60,10 @@
 //! ```ignore
 //! pub async fn dial_contact_code(&self, code: &ContactCode) -> Result<LinkHandle, DialError>
 //!   // = self.anchors.dial_contact_code(&*layer, &*store, code, now_ms, clock.wall_ms()).await
-//!   // (`at_ms` is the mesh `Clock`'s wall instant, taken by the caller; a route read
-//!   // never turns into a refusal: NoRoute/Unusable/Waiting wait as `mesh_code_dial_waiting_route`,
-//!   // Contested waits as `mesh_code_dial_route_contested`.)
+//!   // (`at_ms` is the mesh `Clock`'s wall instant, taken by the caller. NoRoute, Waiting
+//!   // and a store that cannot answer wait as `mesh_code_dial_waiting_route`; Contested
+//!   // waits as `mesh_code_dial_route_contested`; Unusable(token) is `Refused(token)`:
+//!   // a route in force that cannot be dialled has nothing to wait for.)
 //!   //   .map(|d| d.link)
 //! pub fn code_dial_notices(&self) -> Vec<CodeDialNotice>   // = anchors.take_notices()
 //! ```
@@ -136,7 +137,7 @@ pub const MAX_NOTICES: usize = 256;
 /// The dial waits: the store cannot give the code's dial hints yet.
 pub const WAIT_HINTS: &str = "mesh_code_dial_waiting_hints";
 /// The dial waits: the code carries no keys and the node's route is not held,
-/// is not dialable, or the store cannot say yet.
+/// or the store cannot say yet.
 pub const WAIT_ROUTE: &str = "mesh_code_dial_waiting_route";
 /// The dial waits: several bindings contest the node's route and none was
 /// chosen. Counted apart from [`WAIT_ROUTE`]; never a refusal.
@@ -460,8 +461,10 @@ impl CodeAnchors {
                     },
                     None,
                 ),
-                Ok(RouteAnswer::NoRoute | RouteAnswer::Unusable(_) | RouteAnswer::Waiting(_))
+                Ok(RouteAnswer::NoRoute | RouteAnswer::Waiting(_))
                 | Err(PortError::Unavailable(_)) => return Err(self.wait(WAIT_ROUTE)),
+                // A route in force that cannot be dialled: nothing to wait for.
+                Ok(RouteAnswer::Unusable(token)) => return Err(DialError::Refused(token)),
                 Ok(RouteAnswer::Contested(_)) => return Err(self.wait(WAIT_ROUTE_CONTESTED)),
                 Err(PortError::Corrupt(_)) => return Err(DialError::Refused(STORE_CORRUPT)),
             },
