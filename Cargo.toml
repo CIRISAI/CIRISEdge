@@ -635,13 +635,6 @@ libcrux-sha3 = { version = "=0.0.11" }
 openmls_traits           = { version = "0.5.0" }
 tls_codec                = { version = "0.4.2", features = ["derive"] }
 
-# Packet-radio transport frame CRC (CIRISEdge#53 N2). Only pulled in
-# when `transport-packet-radio` is on — the IEEE CRC-32 is the
-# transport-layer corruption-detection contract, NOT a security MAC
-# (security integrity is the outer AEAD's job). `crc32fast` is the
-# canonical Rust impl + hardware-accelerated on x86_64 SSE 4.2.
-crc32fast   = { version = "1", optional = true }
-
 # v3.9.0 Layer 1 (CIRISEdge#133) — RaptorQ fountain code wrap layer.
 # RFC 6330 implementation; deployed in 3GPP MBMS + DVB-H since 2012.
 # Pinned to the 2.x line (current major as of v3.9.0 work); the crate's
@@ -1031,101 +1024,19 @@ debug-tools = ["dep:backtrace", "dep:libc"]
 holonomic-consent-decay = []
 
 
-# Phase 1 — Reticulum canonical wire (OQ-07 first impl). Backed by
-# Leviculum's leviculum-core + leviculum-std (the upstream `reticulum-* ->
-# leviculum-*` rename, adopted in CIRISEdge#371). `TransportId::RETICULUM_RS`
-# is the metrics tag; the impl lives in `src/transport/reticulum.rs`.
-#
-# v0.12.0 (CIRISEdge#24) — refactored from a single umbrella feature
-# into per-interface sub-features. `transport-reticulum` remains the
-# umbrella + back-compat alias (every existing pin "wants the Reticulum
-# transport at all" still resolves); deployments that want a specific
-# interface set turn on the sub-features they care about. The umbrella
-# defaults to `transport-reticulum-auto` (the pre-v0.12.0 behaviour:
-# AutoInterface = LAN auto-discovery via UDPv6 multicast).
-#
-# WIRED sub-features (have a `ReticulumInterfaceConfig` variant + Rust-
-# side constructor that maps onto a `reticulum_std::driver::*` builder
-# method or InterfaceConfig row):
-#
-#   transport-reticulum-auto         — `AutoInterface`
-#   transport-reticulum-tcp-server   — `TcpServerInterface`
-#   transport-reticulum-tcp-client   — `TcpClientInterface`
-#   transport-reticulum-udp          — `UdpInterface`
-#   transport-reticulum-local        — `LocalInterface` (AF_UNIX shared
-#                                       instance; IPC cohabitation)
-#   transport-reticulum-rnode        — `RNodeInterface` (LoRa via RNode;
-#                                       config-driven only, leviculum
-#                                       doesn't expose a Rust-side
-#                                       `add_rnode` on the builder yet,
-#                                       so we route via InterfaceConfig)
-#   transport-reticulum-i2p          — `I2PInterface` (Phase 3 per
-#                                       OQ-13; gate exists, runtime
-#                                       impl deferred — building with
-#                                       just this flag links the gate
-#                                       but `add_reticulum_interface`
-#                                       returns `TransportError::Config`
-#                                       when handed an `I2p` variant)
-#
-# DEFERRED (gates may be added in a future cut once community demand
-# materializes; per the v0.12.0 brief, kiss / ax25_kiss / serial / pipe
-# / backbone are not implemented):
-#
-#   transport-reticulum-kiss      — KISS framing (AX.25 packet radio)
-#   transport-reticulum-ax25-kiss — AX.25 over KISS
-#   transport-reticulum-serial    — raw serial line
-#   transport-reticulum-pipe      — Unix named pipe
-#   transport-reticulum-backbone  — Reticulum "backbone" tunnel
-# Umbrella feature `transport-reticulum`: links the Reticulum module,
-# pulls in the leviculum deps, AND enables every wired sub-feature
-# (per CIRISEdge#24's "The existing `transport-reticulum` feature
-# becomes an umbrella that enables all of them" requirement).
-# Deployments that need a smaller binary pick the specific
-# `transport-reticulum-*` sub-feature(s) they want; existing pins
-# like `transport-reticulum` keep working unchanged AND surface the
-# full `ReticulumInterfaceConfig` variant set.
+# The Reticulum link layer (`src/mesh/rns.rs`), backed by leviculum-core and
+# leviculum-std. ONE gate: every interface kind it can build (TCP, UDP, LAN
+# auto-discovery, a local shared instance, RNode, serial, KISS, AX.25 KISS, a
+# pipe, I2P) is a variant of `mesh::rns::InterfaceConfig` chosen at run time.
+# There are no per-interface sub-features: a feature with no gated code would
+# be a lie in this manifest. `_reticulum-module` is internal and stays on
+# whenever this one is, for the code that gates on "Reticulum at all".
 transport-reticulum             = [
-    "transport-reticulum-auto",
-    "transport-reticulum-tcp-server",
-    "transport-reticulum-tcp-client",
-    "transport-reticulum-udp",
-    "transport-reticulum-local",
-    "transport-reticulum-rnode",
-    "transport-reticulum-i2p",
     "dep:leviculum-std",
     "dep:leviculum-core",
+    "_reticulum-module",
 ]
-
-transport-reticulum-auto        = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
-transport-reticulum-tcp-server  = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
-transport-reticulum-tcp-client  = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
-transport-reticulum-udp         = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
-transport-reticulum-local       = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
-transport-reticulum-rnode       = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
-transport-reticulum-i2p         = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
-
-# Internal aggregator — any reticulum-* sub-feature flips this on, and
-# every cfg site in the code that needs "the Reticulum transport module
-# in any flavor" gates on it. NOT a public feature (underscore prefix
-# is the convention); consumers wire `transport-reticulum` (the
-# umbrella) or a specific sub-feature. The umbrella ALSO enables this
-# via its transitive `transport-reticulum-auto` dependency.
 _reticulum-module               = []
-
-# Phase 3 — additional transports, productionized when community uptake
-# justifies (OQ-13). The bare wire-level transports (LoRa not via
-# Reticulum, raw serial, I²P not via Reticulum) are separate from the
-# `transport-reticulum-*` Reticulum-interface family above.
-#
-# CIRISEdge#53 N2 closure: `transport-packet-radio` ships the generic
-# OSI-L2 plug (frame codec + driver trait + Transport impl). Specific
-# hardware drivers (LoRa SX127x, AX.25 KISS, raw serial) plug in via
-# `PacketRadioDriver` impls in separate crates or follow-up features
-# once a deployment target locks in.
-transport-packet-radio = ["dep:crc32fast"]
-# transport-lora        = []  # specific driver atop transport-packet-radio
-# transport-serial      = []  # specific driver atop transport-packet-radio
-# transport-i2p         = []
 
 # v3.9.0 Layer 1 (CIRISEdge#133) — codec wiring feature family. Each
 # sub-feature is independently selectable so the substrate-only build

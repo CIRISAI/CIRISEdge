@@ -937,7 +937,6 @@ dependencies = [
  "ciris-keyring",
  "ciris-persist",
  "ciris-verify-core",
- "crc32fast",
  "criterion",
  "dav1d",
  "futures",
