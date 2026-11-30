@@ -9,6 +9,7 @@ pub mod frame;
 pub mod handshake;
 pub mod keys;
 pub mod link;
+pub mod media;
 pub mod request;
 #[cfg(feature = "transport-reticulum")]
 pub mod rns;
