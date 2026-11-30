@@ -1,5 +1,156 @@
 # CIRISEdge Release Notes
 
+# v47.0.0: a clean mesh
+
+**47 is a clean mesh: no JSON and no JCS between nodes, and a signed row is opaque bytes the
+store hands over and takes back unchanged.** It is built on persist v62.0, CIRISVerify 23.8.2 and CIRISKernel 0.5.3. No older peer is
+supported: a 47 node does not talk to a 45 node. 46.0.0 was never tagged or released; its one
+change, the removal of the store-and-forward queue, is part of 47.0.0 and is listed below.
+
+## Removed (API break)
+- The signed JSON envelope (`EdgeEnvelope`), its verify pipeline, the typed messages and the
+  typed handler dispatch. Rows are carried as `ceg-row/2` bytes; edge parses no row.
+- The HTTP/HTTPS transport and the `transport-http` feature.
+- The LXMF propagation client and host serve path (`lxmf`).
+- The store-and-forward queue (`transport::store_and_forward`, `StoreAndForward`,
+  `MemoryStoreAndForward`, `StoreAndForwardConfig`, `ReticulumTransport::with_store_and_forward`,
+  `transport::PendingDelivery`, `TransportSendOutcome::Queued`). This was 46.0.0's only change.
+- The persist-backed outbound queue and its dispatcher (`send_durable`). A node's own rows are
+  written by the host through the store and reach their audience by replication.
+- The older replication wire (JSON Summary/Diff/Deliver, CRPL round correlation, the per-kind
+  planes) and edge's own serve gates and selectors. Who may receive a row is the store's answer.
+- The responder-only transit key exchange (CTKX version 1), the 64-byte root seed, the
+  pre-seal route fetch (`CTKR`/`CTKA`) and the announce attestation.
+- `Edge`, `EdgeBuilder` and the old `Transport` trait as the host surface; `Mesh::start` and
+  `MeshHandle` replace them.
+- **Bindings and mobile artifacts.** 47.0.0 ships as a Rust crate only (`rlib`, consumed by
+  git tag). The PyO3 binding, the UniFFI layer (Kotlin, Swift) and the release jobs that built
+  Python wheels, Android libraries and the iOS framework are removed. Edge ships no mobile or
+  Python assets. The server builds and publishes the mobile assets and embeds edge as a Rust
+  dependency. Edge is compiled for Android and iOS only as test lanes in CI.
+- Cargo features `transport-http`, `lxmf`, `pyo3`, `ffi-uniffi`, `transport-packet-radio`, the
+  per-interface `transport-reticulum-*` sub-features, `codec-*`, `debug-tools` and
+  `holonomic-consent-decay`. The features that remain are `transport-reticulum`, `rooms-mls`,
+  `mesh-harness` and `test-anchor`.
+- Retired by the steward (they do not return in edge): the v0.20 multimedia tier, the directory
+  cache and its anti-entropy driver, the fountain swarm and holder downweight, the older call
+  leaves (spine, heal, join, delivered), the call capability negotiation, the contextual-integrity
+  record, the JSON wire forms for key boundary and cohort scope, the role-matrix gauntlet, the
+  field-conformance harness, the counting directory, the holonomic set in edge, and the
+  probe-pattern observer in edge (detection is the server's; edge exposes typed telemetry).
+
+## Changed
+- **Links.** Every link is keyed by CIRISVerify's mutual X-Wing handshake (`CTKX` version 2)
+  and every frame after it is sealed (seal frame version `0x02`). A link is attributed only
+  when a confirmation verifies against the route row the store holds for the destination that
+  was dialled. A frame before keying closes the link; there is no before-keys hold.
+- **The node's link key** is an X-Wing key: a 32-byte seed in edge's custody, a seed the host
+  hands over, or a decapsulation the host keeps.
+- **The route row** is an `identity:occurrence` row with `transport_destination` and one
+  1,216-byte `transit_xwing_pubkey`, produced by persist and signed by the host. Edge reads it.
+- **Frames** are fixed big-endian binary layouts with an allocation-bounded decoder. A carried
+  statement may be 1 MiB plus 16 KiB.
+- **Replication** advertises from the store's feed, asks the store whether each peer may
+  receive each row at advertise and again at serve, serves class 0 (identity and trust) first,
+  and never books a wait as a refusal. A `Miss` never says why.
+- **The device-join request door** checks the per-link rate, the node-wide ceiling, a repeated
+  id, the signature, then the per-key rate on the verified key; holds at most one pending
+  request per verified key; binds the request to the link's handshake transcript; and answers a
+  stranger's refused request with silence.
+- **Room keys.** No MLS on the day-one path. A room key is 32 random bytes named (room, minter,
+  epoch), granted to each member device as a row; the MLS code is kept behind the off-by-default
+  `rooms-mls` feature.
+- **Interfaces.** Every Reticulum interface (TCP server and client, UDP, Auto, Local, Pipe, I2P,
+  RNode, serial, KISS, AX.25 KISS) builds under the one `transport-reticulum` feature.
+
+## Added
+- `Mesh::start` / `MeshHandle`: the runtime over a `LinkLayer` and a `StorePort`, with the dial
+  policy, link bring-up, node-wide admission for bring-up, replication, the request door, the
+  accord set sent first on every link (attributed or not), a typed telemetry surface for the
+  host's detector and the gate verdicts the host pushes back, a frame-consumer registry
+  (`register_consumer`) and a stream of attributed links with their media endpoint (`links`).
+- The store port (`store_port`), its adapter over persist (`store_port::persist::PersistStore`)
+  and the sealed state store over the engine (`store_port::persist::SealedKv`).
+- The Reticulum link layer (`mesh::rns`) with both-end idle reaping, the stall guard, path-aware
+  dial patience, set layer limits, link datagrams and `path_of`.
+- Wired into the runtime through the hookups in `src/mesh/wire/`, several on only when the host
+  configures them: calls (wire, source authentication with the version 3 stream binding, send
+  and receive pipelines, the call core and handle, the relay tree), the egress budget and the
+  per-link pacer, the blob plane for large files, the mailbox for sealed envelopes, link shaping
+  (the shaper and the shaping book; off by default), direct links, hidden groups (off by
+  default), the contact-code dial check, the pairing code, room keys with their grants and chat
+  seal, the node-wide accord intake budget, and per-link replication counters.
+  `docs/FEATURES.md` gives each feature's state; `docs/TELEMETRY.md` lists the counters.
+
+## For hosts
+- **A Rust crate only.** 47.0.0 is consumed by git tag. It has no Android, iOS, xcframework,
+  Kotlin or Swift assets; its release has no assets. Mobile assets come from the server, which
+  embeds edge as a Rust dependency.
+- **Before `Mesh::start`, the store must hold the node's own key record and its own route
+  row**, both written through persist's producers (the live tests use
+  `Engine::register_self_federation_key` and `publish_bind`). The route row's transit key must
+  be the public half of the seed passed as `NodeLinkKeys::transit`, and its destination must be
+  the one the link layer answers on.
+- **Wrap the open engine** with `PersistStore::new(Arc<Engine>)`. Edge never opens an engine.
+  For a first genesis bundle, set the host's trust anchor with `PersistStore::with_anchor`; an
+  anchor is never taken from a peer.
+- **Sealed state** that edge keeps opens with `SealedKv::open(&store, path)`, under the
+  engine's content root; `SealedKv::custody` reports the custody class for the host's log.
+  `SealedKv` is the `RoomStateStore` a host passes as `WireConfig::room_state`.
+- **`MeshConfig`** fields: `store`, `layer`, `me`, `own_kid` (the node key's 32-byte
+  thumbprint, the recipient every join request to it must name), `own_key_record`,
+  `link_keys` (`NodeLinkKeys { transit, onion_hop, own_route }`, with
+  `StaticKeySource::{EdgeCustody, Seed, Custody}` and `OwnRoute::{Publish, Pinned { row_id }}`),
+  `prefer`, `dialer`, `driver`, `session`, `request_door`, `admit`, `wire`, `signer`,
+  `verifier`, `clock`, `layer_idle_timeout` (the link layer's idle bound, when it has one),
+  `announced`, `owned` (the host holds an owner binding: an owned node holds mail for others),
+  `mail_opt_out` (an owned node's opt-out from holding mail) and `shaping` (`None`, the default,
+  is off).
+- **`WireConfig`** (the `wire` field; its default turns the optional parts off):
+  `accord_budget`, `direct` (`None`: no direct links), `pairing`, `code_dial_owner_wait_ms`,
+  `code_dials_max`, `hidden` (`None`: off), `pacer`, `room_state` (`None`: no rooms wire),
+  `rooms`, `blob` (`None`: no blob plane), `call` (`None`: no call) and `mail_host` (the host's
+  side of the mailbox).
+- **The clock** is `SystemClock::with_wall_base(wall_ms)`: the host reads the system clock once
+  and passes the POSIX milliseconds. Nothing below the host reads the system clock.
+  `SystemClock::new()` starts the wall instant at zero and is for tests.
+- **`MeshHandle`** methods: `on_request`, `request`, `register_consumer`, `links`,
+  `set_gate` / `clear_gate`, `admitted`, `store_changed`, `peers`, `knows_peer`,
+  `metrics_snapshot` / `metrics_totals` / `refusal_totals`, `events`, `own_destination`,
+  `shutdown`; rooms: `rooms`, `rooms_events`; hidden groups: `hidden_sync_room`,
+  `hidden_leave_room`, `hidden_resolve`; contact codes: `dial_contact_code` (a `DialError::Waiting`
+  is a named wait, call again), `code_dial_notices`; pairing: `pairing_code`, `confirm_pairing`,
+  `deny_pairing`, `pairing_events`; shaping: `shaped_links`; mail: `send_sealed`,
+  `set_identity_recipients`, `set_room_recipients`, `frame_sender`; blobs: `blobs` (a `Blobs`
+  handle with `publish`, `pull`, `reader`, `own_reader`, `received_by`); calls: `call` (a
+  `CallWire` with `join`, `end_call`, `publish_track`, `push_media`, `subscribe_track` and the
+  rest); and `pacer_stats`, `direct_links`, `accord_budget_bytes`.
+- **A sealed envelope for the members of a room** is one envelope per recipient member's room
+  key, each addressed to that key's 32-byte kid, sent with `SealedScope::RoomBody`. A room key
+  is one long-lived key pair per device per room; an epoch key is the symmetric key a writing
+  device mints per epoch and has no kid. The host supplies its own room-key kids, from the
+  store's key records, to `MeshHandle::set_room_recipients`, and edge announces them only on
+  member links.
+- **Shaping is a fleet decision.** Both ends must set `MeshConfig::shaping`; a peer with it off
+  proceeds unshaped.
+- **`Mesh::start` refuses** with `MeshError::OwnRouteMissing` (no own route under `Publish`),
+  `MeshError::OwnRouteWaiting` (the route waits on rows the store lacks; its token and count
+  say which), `MeshError::OwnRouteContested` (several rows contest the route),
+  `MeshError::OwnHelloSetOverBound` (the statements a stranger needs exceed the hello bounds; it
+  is never truncated), `MeshError::PinnedMismatch` (a pinned route differs, named by its token),
+  `MeshError::IdleTimeoutTooShort` (`layer_idle_timeout` does not cover replication's longest
+  quiet interval, so a quiet healthy link would be reaped every cycle), `MeshError::RoomsOpen`
+  (the rooms' sealed key state could not be opened), `MeshError::Key` (the link key cannot be
+  resolved), `MeshError::Store` (the store failed) and `MeshError::EventsTaken`.
+- **Test and harness types.** `MemStore` (`store_port::mem`), `MemNet` and `MemLink`
+  (`mesh::link::mem`), `ManualClock` (`mesh::driver`), `FixedKeys` (`call::keys`) and
+  `MemoryRoomStateStore` (`rooms::store`) are compiled only in tests and under the
+  `mesh-harness` feature. A production host uses none of them.
+- **The persist pin.** The tree is pinned to persist `v62/present` at `38155d63` as a working
+  pin; 47.0.0 is tagged on persist's v62.0 tag.
+- Remove every use of the removed items above; nothing replaces the store-and-forward queue,
+  the HTTP transport or the bindings.
+
 # v45.3.1 — a member no longer reads a capped peer's queue as its own
 
 A relay in a call with a capped publisher read the publisher's slow confirmations as its own
