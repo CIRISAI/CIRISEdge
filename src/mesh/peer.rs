@@ -2129,6 +2129,7 @@ pub async fn run_links_full(
                     pacing: pacing.clone(),
                     pace_slot: Arc::new(tokio::sync::Mutex::new(None)),
                     paced: false,
+                    pace_open: false,
                     held_hello: None,
                     hello_released: false,
                     shape: shape.clone(),
@@ -2255,6 +2256,8 @@ struct LinkTask {
     pace_slot: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Queued>>>>,
     /// This link is in the pacer's table.
     paced: bool,
+    /// The first Have, Want or Miss has gone: from here frames are paced.
+    pace_open: bool,
     /// A plain Hello a code dial holds until the store answers.
     held_hello: Option<Vec<u8>>,
     /// The held Hello was let through: do not ask again.
@@ -2540,8 +2543,22 @@ impl LinkTask {
             return;
         }
         // HOOKUP pacer: a frame from the layer above is offered to the pacer
-        // as plaintext and sealed only when it is released.
-        if self.paced {
+        // as plaintext and sealed only when it is released. Until the first
+        // Have, Want or Miss has gone, frames are sealed at once and in order:
+        // the accord set is the first thing on a link, and a pacer that lets
+        // a Have pass the rows queued ahead of it would close the receiver's
+        // accord window on them.
+        let mut paced_now = self.paced;
+        if paced_now && !self.pace_open {
+            if matches!(
+                f,
+                Frame::Have { .. } | Frame::Want { .. } | Frame::Miss { .. }
+            ) {
+                self.pace_open = true;
+            }
+            paced_now = false;
+        }
+        if paced_now {
             match self.session.prepare_frame(f) {
                 Ok(plain) => self.offer_paced(f, plain).await,
                 Err(e) => self.send_failed(&e).await,
