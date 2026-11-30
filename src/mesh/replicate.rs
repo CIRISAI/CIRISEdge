@@ -113,6 +113,9 @@ pub const TOKEN_READVERTISE_PASS: &str = "mesh_readvertise_pass";
 /// Count (by amount): the ids a repeating re-advertisement pass sent in
 /// `Have` frames, added as they go out.
 pub const TOKEN_READVERTISE_IDS: &str = "mesh_readvertise_ids";
+/// Count: the store has no per-class feed; the session fell back to the single
+/// feed and its within-page class order. Once per session.
+pub const TOKEN_FEED_CLASS_UNAVAILABLE: &str = "mesh_feed_class_unavailable";
 /// Count: a `Have` carried a class byte above 2; it was read as 2.
 pub const TOKEN_HAVE_CLASS_UNKNOWN: &str = "mesh_have_class_unknown";
 /// Count: a frame that is not part of replication reached the session.
@@ -215,6 +218,9 @@ pub enum Event<'a> {
         /// The caller's clock, in milliseconds.
         now_ms: u64,
     },
+    /// The store cannot read a feed of one class (`Action::ReadFeed` with a
+    /// class): the session falls back to the single feed.
+    ClassFeedUnavailable,
     /// The answer to `Action::ReadFeed`.
     FeedPage {
         /// The items read.
@@ -272,8 +278,12 @@ pub enum Action {
         frame: Frame,
     },
     /// Read the store's feed after `cursor`, at most `limit` items, and feed
-    /// back `Event::FeedPage`.
+    /// back `Event::FeedPage`. With a `class`, read only that serving class's
+    /// feed (`since_class`); if the store cannot, feed back
+    /// `Event::ClassFeedUnavailable`.
     ReadFeed {
+        /// The serving class to read, or `None` for the single feed.
+        class: Option<u8>,
         /// Where to read from.
         cursor: Option<Cursor>,
         /// The most items to read.
@@ -436,6 +446,12 @@ pub struct PeerSession {
     rewind_due: bool,
     rewind_applied_at: Option<u64>,
     feed_more: bool,
+    /// Read one feed per serving class, class 0 to its end first.
+    per_class: bool,
+    cclass: [Option<Cursor>; 3],
+    class_more: [bool; 3],
+    reading: Option<u8>,
+    hw_class: [Option<Cursor>; 3],
     feed_inflight: bool,
     page: Option<PageState>,
     retry: BTreeMap<StatementId, WaitItem>,
@@ -482,6 +498,11 @@ impl PeerSession {
             rewind_due: false,
             rewind_applied_at: None,
             feed_more: true,
+            per_class: true,
+            cclass: [None; 3],
+            class_more: [true; 3],
+            reading: None,
+            hw_class: [None; 3],
             feed_inflight: false,
             page: None,
             retry: BTreeMap::new(),
@@ -550,6 +571,7 @@ impl PeerSession {
                 self.on_frame(frame, &mut a);
             }
             Event::FeedPage { items, more } => self.on_feed_page(&items, more, &mut a),
+            Event::ClassFeedUnavailable => self.on_class_feed_unavailable(&mut a),
             Event::MayReceive {
                 statement_id,
                 row_id,
@@ -577,8 +599,9 @@ impl PeerSession {
         self.link_up = true;
         self.readv_interval = self.cfg.readvertise_ms;
         self.readv_due = self.now.saturating_add(self.readv_interval);
-        self.feed_more = true;
+        self.set_more_all();
         self.feed_inflight = false;
+        self.reading = None;
         self.page = None;
         for item in self.retry.values_mut() {
             item.due_ms = self.now;
@@ -599,6 +622,7 @@ impl PeerSession {
         self.page = None;
         self.feed_inflight = false;
         self.out_have.clear();
+        self.reading = None;
         for item in self.retry.values_mut() {
             item.asking = false;
         }
@@ -607,15 +631,25 @@ impl PeerSession {
         }
     }
 
-    /// Move the cursor back to `before` so those pages are advertised again.
+    fn set_more_all(&mut self) {
+        self.feed_more = true;
+        self.class_more = [true; 3];
+    }
+
+    /// Move the cursors back to `before` so those pages are advertised again.
     fn rewind(&mut self, before: Option<Cursor>, a: &mut Vec<Action>) {
         if before < self.cursor {
             self.cursor = before;
         }
+        for c in &mut self.cclass {
+            if before < *c {
+                *c = before;
+            }
+        }
         if self.unrefreshed.is_some_and(|(_, ub)| before <= ub) {
             self.unrefreshed = None;
         }
-        self.feed_more = true;
+        self.set_more_all();
         count(a, TOKEN_ADVERTISE_REWIND);
     }
 
@@ -731,7 +765,7 @@ impl PeerSession {
                 .is_none_or(|t| self.now.saturating_sub(t) >= self.cfg.min_retry_ms);
             self.rewind_due |= spaced;
         }
-        self.feed_more = true;
+        self.set_more_all();
         for item in self.retry.values_mut() {
             if !item.asking {
                 item.due_ms = self.now;
@@ -785,19 +819,51 @@ impl PeerSession {
     }
 
     fn pump_feed(&mut self, a: &mut Vec<Action>) {
-        if !(self.link_up && self.feed_more && !self.feed_inflight && self.page.is_none()) {
+        if !(self.link_up && !self.feed_inflight && self.page.is_none()) {
             return;
         }
+        // Class 0's feed is read to its end before any page of class 1, and
+        // class 1 before class 2; `StoreChanged` sets every class to "more", so
+        // a new class 0 row is read before the next class 2 page.
+        let (class, cursor) = if self.per_class {
+            let Some(c) = (0..3u8).find(|c| self.class_more[usize::from(*c)]) else {
+                return;
+            };
+            (Some(c), self.cclass[usize::from(c)])
+        } else {
+            if !self.feed_more {
+                return;
+            }
+            (None, self.cursor)
+        };
         let ask_room = self.cfg.max_pending_asks.saturating_sub(self.ask_total);
         let limit = self.cfg.feed_page_limit.min(ask_room);
         if limit == 0 {
             return;
         }
         self.feed_inflight = true;
+        self.reading = class;
         a.push(Action::ReadFeed {
-            cursor: self.cursor,
+            class,
+            cursor,
             limit,
         });
+    }
+
+    fn on_class_feed_unavailable(&mut self, a: &mut Vec<Action>) {
+        if !self.feed_inflight {
+            return;
+        }
+        self.feed_inflight = false;
+        self.reading = None;
+        if self.per_class {
+            self.per_class = false;
+            count(a, TOKEN_FEED_CLASS_UNAVAILABLE);
+            // The single feed starts from the least advanced class cursor, so
+            // nothing a class feed had not reached is skipped.
+            self.cursor = self.cclass.iter().copied().min().flatten();
+            self.feed_more = true;
+        }
     }
 
     fn on_feed_page(&mut self, items: &[FeedItem], more: bool, a: &mut Vec<Action>) {
@@ -806,11 +872,18 @@ impl PeerSession {
         }
         self.feed_inflight = false;
         let Some(last) = items.last().map(|i| i.cursor) else {
-            self.feed_more = false;
+            if let Some(c) = self.reading.take() {
+                self.class_more[usize::from(c)] = false;
+                self.feed_more = self.class_more.iter().any(|m| *m);
+            } else {
+                self.feed_more = false;
+            }
             return;
         };
         self.page = Some(PageState {
-            before: self.cursor,
+            before: self
+                .reading
+                .map_or(self.cursor, |c| self.cclass[usize::from(c)]),
             last,
             unresolved: items.len(),
             classes: items
@@ -891,18 +964,34 @@ impl PeerSession {
             return;
         };
         self.out_have.extend(page.yes);
-        self.cursor = Some(page.last);
-        self.feed_more = page.more;
+        let read_class = self.reading.take();
+        if let Some(c) = read_class {
+            self.cclass[usize::from(c)] = Some(page.last);
+            self.class_more[usize::from(c)] = page.more;
+            self.feed_more = self.class_more.iter().any(|m| *m);
+        } else {
+            self.cursor = Some(page.last);
+            self.feed_more = page.more;
+        }
         if !self.readv_started {
             self.readv_started = true;
             self.readv_from = page.before;
             self.readv_interval = self.cfg.readvertise_ms;
             self.readv_due = self.now.saturating_add(self.readv_interval);
         }
-        if self.high_water.is_none_or(|h| page.last > h) {
-            self.high_water = Some(page.last);
-            if self.unrefreshed.is_none() {
-                self.unrefreshed = Some((self.now, page.before));
+        let hw = match read_class {
+            Some(c) => &mut self.hw_class[usize::from(c)],
+            None => &mut self.high_water,
+        };
+        if hw.is_none_or(|h| page.last > h) {
+            *hw = Some(page.last);
+            match &mut self.unrefreshed {
+                None => self.unrefreshed = Some((self.now, page.before)),
+                Some((_, before)) => {
+                    if page.before < *before {
+                        *before = page.before;
+                    }
+                }
             }
         }
     }
@@ -1448,8 +1537,8 @@ impl PeerSession {
     fn finish(&mut self, a: &mut Vec<Action>) {
         self.apply_drop_rewind(a);
         self.fill_slots(a);
-        self.pump_feed(a);
         self.flush_haves(a);
+        self.pump_feed(a);
         if !self.feed_more && self.page.is_none() && !self.feed_inflight {
             self.in_pass = false;
         }
@@ -1625,7 +1714,24 @@ mod tests {
                         self.wire.push((1 - who, f));
                     }
                 }
-                Action::ReadFeed { cursor, limit } => {
+                Action::ReadFeed {
+                    class,
+                    cursor,
+                    limit,
+                } => {
+                    if let Some(c) = class {
+                        match block_on(store.since_class(c, cursor, limit)) {
+                            Ok(p) => self.feed(
+                                who,
+                                Event::FeedPage {
+                                    items: p.items,
+                                    more: p.more,
+                                },
+                            ),
+                            Err(_) => self.feed(who, Event::ClassFeedUnavailable),
+                        }
+                        return;
+                    }
                     let p = block_on(store.since(cursor, limit)).unwrap();
                     self.feed(
                         who,
@@ -2728,5 +2834,114 @@ mod tests {
         let passes = net.count(A, TOKEN_READVERTISE_PASS);
         assert!(passes >= 3, "{passes}");
         assert_eq!(net.count(A, TOKEN_READVERTISE_IDS), 3 * passes);
+    }
+
+    fn have_log(net: &Net, from: usize) -> Vec<Vec<(StatementId, u8)>> {
+        net.log
+            .iter()
+            .filter(|(w, _)| *w == from)
+            .filter_map(|(_, f)| match f {
+                Frame::Have { entries } => Some(
+                    entries
+                        .iter()
+                        .map(|e| (from_wire(&e.id), e.class))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Catches a first sync that advertises a halt only when the cursor
+    /// reaches it: a class 0 row admitted behind 5,000 class 2 rows is the
+    /// FIRST id advertised on a new link.
+    /// Property: RequiredBeforeAnyWalk (the model owes the walk bound).
+    #[test]
+    fn a_class_0_row_behind_5000_class_2_rows_is_the_first_id_advertised() {
+        let mut net = Net::new();
+        for i in 0..5_000u16 {
+            let b = i.to_be_bytes();
+            net.put(A, &[b'k', b[0], b[1], 7]);
+        }
+        let zero: &[u8] = b"a halt, admitted last";
+        let zr = net.n[A].store.ids_for(zero).unwrap().1;
+        net.n[A].store.set_class_of_row(zr, 0);
+        let (zs, _) = net.put(A, zero);
+        net.link_up();
+        let haves = have_log(&net, A);
+        assert_eq!(haves[0], vec![(zs, 0)], "the first Have is the class 0 row");
+        assert!(haves.len() > 10, "the class 2 rows follow");
+        assert!(haves[1..].iter().all(|h| h.iter().all(|(_, c)| *c == 2)));
+    }
+
+    /// Catches a StoreChanged that waits for the class 2 feed: with class 2
+    /// pages still unread, a newly admitted class 0 row is read before the
+    /// next class 2 page. Property: RequiredBeforeAnyWalk.
+    #[test]
+    fn on_store_changed_a_new_class_0_row_is_read_before_the_next_class_2_page() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        let mut acts = s.on(Event::LinkUp { now_ms: 0 });
+        let read_class = |acts: &[Action]| {
+            acts.iter().find_map(|a| match a {
+                Action::ReadFeed { class, .. } => Some(*class),
+                _ => None,
+            })
+        };
+        assert_eq!(read_class(&acts), Some(Some(0)));
+        for want in [0u8, 1] {
+            assert_eq!(read_class(&acts), Some(Some(want)));
+            acts = s.on(Event::FeedPage {
+                items: vec![],
+                more: false,
+            });
+        }
+        assert_eq!(read_class(&acts), Some(Some(2)));
+        let items: Vec<FeedItem> = (1..=4).map(|n| item(n, 2)).collect();
+        s.on(Event::FeedPage {
+            items: items.clone(),
+            more: true,
+        });
+        // A class 0 row is admitted while the class 2 page is being answered.
+        s.on(Event::StoreChanged);
+        let mut last = Vec::new();
+        for it in &items {
+            last = s.on(Event::MayReceive {
+                statement_id: it.statement_id,
+                row_id: it.row_id,
+                answer: MayReceive::Yes,
+            });
+        }
+        assert_eq!(
+            read_class(&last),
+            Some(Some(0)),
+            "class 0 is read before the next class 2 page: {last:?}"
+        );
+    }
+
+    /// Catches a session that breaks on a store with no per-class feed: it
+    /// falls back to the single feed and its within-page order, counts the
+    /// fallback once, and still converges. Property: RequiredBeforeAnyWalk.
+    #[test]
+    fn a_store_without_a_class_feed_falls_back_counts_once_and_still_converges() {
+        let mut net = Net::new();
+        net.n[A].store.disable_class_feed();
+        net.n[B].store.disable_class_feed();
+        let zero: &[u8] = b"an accord row";
+        let zr = net.n[A].store.ids_for(zero).unwrap().1;
+        net.n[A].store.set_class_of_row(zr, 0);
+        for i in 0..6u8 {
+            net.put(A, &[b'f', i, 1]);
+            net.put(B, &[b'g', i, 2]);
+        }
+        let (zs, _) = net.put(A, zero);
+        net.link_up();
+        net.settle();
+        assert_eq!(net.ids(A), net.ids(B));
+        assert_eq!(net.ids(B).len(), 13);
+        assert_eq!(net.count(A, TOKEN_FEED_CLASS_UNAVAILABLE), 1);
+        assert_eq!(net.count(B, TOKEN_FEED_CLASS_UNAVAILABLE), 1);
+        // The within-page order holds: the class 0 batch leaves first.
+        let first = have_log(&net, A).remove(0);
+        assert_eq!(first, vec![(zs, 0)]);
     }
 }
