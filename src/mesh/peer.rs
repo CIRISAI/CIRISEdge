@@ -137,7 +137,7 @@ use super::handshake::{
     Attribution, InitiatorHandshake, InitiatorStep, LinkId, Mode, PromotionStep,
     ResponderHandshake, ResponderStep, Role, SessionKeys, StaticDecap, STATIC_PUBLIC_LEN,
 };
-use super::link::{Datagram, LinkEvent, LinkHandle, LinkLayer};
+use super::link::{Datagram, LinkError, LinkEvent, LinkHandle, LinkLayer};
 use super::media::{
     media_endpoint_with_gate, GateState, MediaGate, MediaIn, MediaOutcome, MediaPort, MediaSink,
     SharedSeal, MEDIA_IN_CAPACITY,
@@ -166,6 +166,9 @@ const INBOUND_CAPACITY: usize = 256;
 const OUTBOUND_CAPACITY: usize = 256;
 const TASK_BACKLOG: usize = 1024;
 const TICK_MS: u64 = 100;
+/// How many times a message is sent again after the layer says the path
+/// changed under it.
+pub const MAX_RESENDS: u32 = 5;
 
 /// Every refusal of this module that a caller can see.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -609,6 +612,21 @@ impl LinkSession {
             (None, Some(r)) => r.transcript(),
             _ => None,
         }
+    }
+
+    /// Take the link's handshake part size from the layer now. It is live: it
+    /// falls when a link moves onto a path with a smaller limit, so the
+    /// bring-up reads it afresh before each step (a zero is ignored).
+    pub fn set_part_size(&mut self, n: usize) {
+        if n > 0 {
+            self.part_size = n;
+        }
+    }
+
+    /// The part size the next handshake or promotion message is cut to.
+    #[must_use]
+    pub fn part_size(&self) -> usize {
+        self.part_size
     }
 
     /// The link's seal, shared with the media path, once the link is keyed.
@@ -1141,6 +1159,8 @@ impl LinkSession {
         let (Some(rhs), Some(seal)) = (self.rhs.as_mut(), self.seal.as_ref()) else {
             return self.fail("mesh_peer_out_of_order");
         };
+        // The link's limit may have fallen since the answer was cut.
+        rhs.set_part_size(self.part_size);
         // A refusal here leaves the link at first contact.
         let parts = match rhs.promote(&route.transit, &mut self.rng) {
             Ok(p) => p,
@@ -1809,6 +1829,10 @@ pub async fn run_links_full(
             LinkEvent::Data { link, bytes } => {
                 // Nothing here waits on one link: a full queue closes that
                 // link, and a finished task is forgotten.
+                if !tasks.contains_key(&link) {
+                    // Data for a link no task holds: counted, never silent.
+                    stats.bump_scoped("mesh_peer_data_unknown_link", Scope::Link(link));
+                }
                 match tasks.get(&link).map(|tx| tx.try_send(Input::Data(bytes))) {
                     Some(Err(mpsc::error::TrySendError::Full(_))) => {
                         tasks.remove(&link);
@@ -1838,10 +1862,17 @@ pub async fn run_links_full(
                     });
                 }
             }
-            // The direct-path surface is not driven here: not mine, counted
-            // and ignored. An unanswered request is refused by the layer.
-            LinkEvent::DirectRequested { .. }
-            | LinkEvent::DirectUp { .. }
+            // Until the direct-link policy drives the layer, a proposal is
+            // answered with an explicit refusal now, not left to time out.
+            LinkEvent::DirectRequested { link } => {
+                stats.refuse_scoped("mesh_peer_direct_declined", Scope::Link(link));
+                let layer = layer.clone();
+                set.spawn(async move {
+                    let _ = layer.answer_direct(link, false).await;
+                });
+            }
+            // The rest of the direct-path surface is not driven here: counted.
+            LinkEvent::DirectUp { .. }
             | LinkEvent::DirectFailed { .. }
             | LinkEvent::DirectDown { .. } => stats.bump("mesh_peer_direct_event_ignored"),
         }
@@ -1959,12 +1990,53 @@ impl LinkTask {
             .bump_scoped(token, scope_of(self.link, self.session.peer()));
     }
 
+    /// Send one raw message, handling each refusal of the layer by name.
+    ///
+    /// - `PathChanged`: the link is open and nothing was delivered whole:
+    ///   send the same message again (the part size is read afresh), up to
+    ///   [`MAX_RESENDS`] times, then close the link.
+    /// - `SendStalled`: the stall guard decides whether the link lives; this
+    ///   task counts it and carries on.
+    /// - `Closed`: the link is gone: end.
+    /// - anything else: close the link, counted by its token.
+    async fn send_checked(&mut self, bytes: Vec<u8>) {
+        let mut tries = 0u32;
+        loop {
+            match self.layer.send(self.link, bytes.clone()).await {
+                Ok(()) => return,
+                Err(LinkError::PathChanged) if tries < MAX_RESENDS => {
+                    tries += 1;
+                    self.bump(LinkError::PathChanged.token());
+                    self.session.set_part_size(self.layer.part_size(self.link));
+                }
+                Err(LinkError::PathChanged) => {
+                    self.refuse("mesh_peer_path_changed_exhausted");
+                    self.layer.close(self.link).await;
+                    self.done = true;
+                    return;
+                }
+                Err(LinkError::SendStalled) => {
+                    self.bump(LinkError::SendStalled.token());
+                    return;
+                }
+                Err(LinkError::Closed) => {
+                    self.done = true;
+                    return;
+                }
+                Err(e) => {
+                    self.refuse(e.token());
+                    self.layer.close(self.link).await;
+                    self.done = true;
+                    return;
+                }
+            }
+        }
+    }
+
     async fn send_frame(&mut self, f: &Frame) {
         match self.session.seal_frame(f) {
             Ok(bytes) => {
-                if self.layer.send(self.link, bytes).await.is_err() {
-                    self.done = true;
-                }
+                self.send_checked(bytes).await;
             }
             Err(e) => {
                 self.refuse(e.token());
@@ -2034,6 +2106,9 @@ impl LinkTask {
                     }
                 }
             }
+            if !matches!(ev, Owned::Up { .. }) {
+                self.session.set_part_size(self.layer.part_size(self.link));
+            }
             let actions = match &ev {
                 Owned::Up {
                     initiator,
@@ -2058,11 +2133,7 @@ impl LinkTask {
             }
             for a in actions {
                 match a {
-                    SessionAction::SendRaw(b) => {
-                        if self.layer.send(self.link, b).await.is_err() {
-                            self.done = true;
-                        }
-                    }
+                    SessionAction::SendRaw(b) => self.send_checked(b).await,
                     SessionAction::Verified { key, standing } => {
                         if let Some(g) = &self.gate {
                             let link = self.link;
@@ -2197,6 +2268,9 @@ fn route_datagram(sinks: &Sinks, stats: &PeerStats, d: &Datagram) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&d.link)
         .cloned();
+    if sink.is_none() {
+        stats.bump_scoped("mesh_peer_datagram_unknown_link", Scope::Link(d.link));
+    }
     if let Some(sink) = sink {
         if let MediaOutcome::Dropped(token) = sink.on_datagram(d) {
             // A named drop is a refusal; a shed queue is overload, not one.

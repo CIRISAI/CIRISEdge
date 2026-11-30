@@ -572,6 +572,15 @@ impl ResponderHandshake {
         })
     }
 
+    /// Set the part size the promotion message is cut to. The link's limit
+    /// can fall after the answer was cut (a move onto a smaller path), so the
+    /// caller gives the live value before it promotes. A zero is ignored.
+    pub fn set_part_size(&mut self, part_size: usize) {
+        if part_size > 0 {
+            self.part_size = part_size;
+        }
+    }
+
     /// Check the initiator's first sealed frame, the confirmation.
     ///
     /// Rule 2: any error means close the link.
