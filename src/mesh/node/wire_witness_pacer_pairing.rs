@@ -311,12 +311,17 @@ async fn node_a_claimed_link_is_paced_under_its_claim_and_an_unclaimed_one_is_no
     .await;
 
     // The claimed end: paced under 0.9 of 100 kbit/s, with its floor and its
-    // media bound.
-    eventually("a's egress is paced by its claim", || async {
-        pa.last()
-            .is_some_and(|(rate, _, _)| rate.is_some_and(|r| r >= 1))
+    // media bound. The levers are the sum over links, and the two nodes may
+    // both dial for a moment (the dialler then closes the loser), so the
+    // claim is read once a single link is left.
+    eventually("a is down to one link and paced by its claim", || async {
+        ma.peers().len() == 1
+            && pa
+                .last()
+                .is_some_and(|(rate, _, _)| rate.is_some_and(|r| (1..=90_000).contains(&r)))
     })
     .await;
+    let settled = pa.all().len();
     let (rate, floor, bound) = pa.last().unwrap();
     let rate = rate.unwrap();
     assert!(rate <= 90_000, "under 0.9 of the claim: {rate}");
