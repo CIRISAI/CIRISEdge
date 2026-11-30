@@ -71,6 +71,7 @@ dependencies = [
  "ctr 0.9.2",
  "ghash 0.5.1",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1089,6 +1090,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ciris-crypto"
+version = "23.8.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.0#d0e20f2292ffb9cd97254e724d0281dcb65b53e7"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "hex",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "rand_core 0.6.4",
+ "serde",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "signature 2.2.0",
+ "subtle",
+ "thiserror 2.0.21",
+ "x-wing",
+ "zeroize",
+]
+
+[[package]]
 name = "ciris-edge"
 version = "45.3.1"
 dependencies = [
@@ -1098,7 +1119,8 @@ dependencies = [
  "backtrace",
  "base64 0.22.1",
  "chrono",
- "ciris-crypto",
+ "ciris-crypto 22.2.4",
+ "ciris-crypto 23.8.0",
  "ciris-keyring",
  "ciris-persist",
  "ciris-verify-core",
@@ -1165,7 +1187,7 @@ dependencies = [
  "async-trait",
  "base64 0.21.7",
  "block2",
- "ciris-crypto",
+ "ciris-crypto 22.2.4",
  "core-foundation 0.9.4",
  "core-foundation-sys",
  "dirs",
@@ -1200,7 +1222,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
- "ciris-crypto",
+ "ciris-crypto 22.2.4",
  "ciris-keyring",
  "ciris-verify-core",
  "deadpool-postgres",
@@ -1244,7 +1266,7 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "chrono",
  "ciborium",
- "ciris-crypto",
+ "ciris-crypto 22.2.4",
  "ciris-keyring",
  "clap",
  "ed25519-dalek",
@@ -4142,6 +4164,7 @@ dependencies = [
  "module-lattice",
  "rand_core 0.10.1",
  "sha3 0.11.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -6154,6 +6177,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest 0.11.3",
+ "keccak 0.2.0",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "shake"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7835,6 +7869,20 @@ name = "writeable"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
+
+[[package]]
+name = "x-wing"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01576e56599d01d75c5efcd5b30fa5de29e776f5a225e43fbf8c92c7302d4c8b"
+dependencies = [
+ "kem",
+ "ml-kem",
+ "sha3 0.12.0",
+ "shake",
+ "x25519-dalek 3.0.0",
+ "zeroize",
+]
 
 [[package]]
 name = "x25519-dalek"

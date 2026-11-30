@@ -507,6 +507,8 @@ ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4
 # with CEG 1.0-RC2 §3.2.2 / §5.6.8.13. v5.1.0 is the lockstep
 # substrate floor with persist v5.1.1 (operational-data admit surface).
 ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4", version = "22" }
+# The version-2 link handshake (`ciris_crypto::transit`, CTKX v2) lives in the v23 line. It rides BESIDE the v22 entry above under another name so nothing existing changes. When the storage engine pins the v23 line the old entry disappears and this alias is renamed to `ciris-crypto`.
+ciris-crypto-v23 = { package = "ciris-crypto", git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.8.0", default-features = false, features = ["transit"] }
 
 # Async runtime
 tokio       = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
