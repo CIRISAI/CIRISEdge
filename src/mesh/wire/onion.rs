@@ -96,8 +96,8 @@ use crate::mesh::link::LinkHandle;
 use crate::onion::carriage::{may_carry, Carry};
 use crate::onion::hop_key::{hop_key_valid, OwnHopKey};
 use crate::onion::layers::{
-    deal_layers, seat_violation, LayerDeal, RelayCandidate, SeatViolation, DEFAULT_CAP_FACTOR,
-    LAYERS, LAYER_FLOOR,
+    deal_layers, is_relay, seat_violation, LayerDeal, RelayCandidate, SeatViolation,
+    DEFAULT_CAP_FACTOR, LAYERS, LAYER_FLOOR,
 };
 use crate::onion::liveness::{
     Availability, LivenessEvidence, LivenessFold, DEFAULT_LIVENESS_WINDOW_MS, MIN_ANSWERING,
@@ -573,6 +573,7 @@ impl OnionWire {
         }
         let mut candidates = Vec::with_capacity(facts.len());
         let mut directory = HashMap::with_capacity(facts.len());
+        let mut owners_of = Vec::with_capacity(facts.len());
         for f in facts {
             let key = f
                 .onion_hop_xwing_pubkey
@@ -592,6 +593,7 @@ impl OnionWire {
                 hop_key_valid: valid,
                 opted_out: f.opted_out,
                 owner_bound_under_bundle_root: f.owner_bound,
+                owner_aged: f.owner_aged,
             };
             match seat_violation(&c) {
                 Some(SeatViolation::OptedOut) => out.push(count(tokens::SEAT_OPTED_OUT)),
@@ -609,7 +611,22 @@ impl OnionWire {
                     },
                 );
             }
+            owners_of.push(f.owner);
             candidates.push(c);
+        }
+        // At most one relay per owner (CC 5.4.6), the store's to choose:
+        // an answer that names two dealable relays of one owner is refused
+        // whole, and the last set stays.
+        let mut owners = std::collections::HashSet::new();
+        if candidates
+            .iter()
+            .zip(&owners_of)
+            .filter(|(c, _)| is_relay(c))
+            .any(|(_, o)| !owners.insert(o.clone()))
+        {
+            out.retain(|o| !matches!(o, OnionOut::Count { .. }));
+            out.push(count(tokens::RELAY_SET_OWNER_REPEATED));
+            return;
         }
         self.candidates = candidates;
         self.directory = directory;

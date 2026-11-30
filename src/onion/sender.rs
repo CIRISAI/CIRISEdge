@@ -200,6 +200,7 @@ mod tests {
             hop_key_valid: true,
             opted_out: false,
             owner_bound_under_bundle_root: true,
+            owner_aged: true,
         }
     }
 

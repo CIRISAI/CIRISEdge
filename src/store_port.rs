@@ -557,6 +557,13 @@ pub enum NodeAtAnswer {
 /// carries, bytes as the row holds them. The store reads the row; edge reads
 /// only this answer. `opted_out` is the row's `onion_relay` opt-out marker
 /// (CC 3.3.6.2), as the store reads it.
+///
+/// The two owner filters of CC 5.4.6 are the store's: `owner_aged` says the
+/// owner's age from the witnessed head meets the threshold, and the answer
+/// names AT MOST ONE relay per owner (the store chooses which). Edge holds
+/// the store to the second: an answer in which two relays that would
+/// otherwise be dealt share an `owner` is refused whole
+/// (`onion_relay_set_owner_repeated`) and the last set is kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)] // one fold fact each, named
 pub struct OnionRelayFacts {
@@ -574,6 +581,10 @@ pub struct OnionRelayFacts {
     pub announced: bool,
     /// It is owner-bound under a trust root in the bundle's charter set.
     pub owner_bound: bool,
+    /// Its owner (the identity its owner binding names).
+    pub owner: PeerRef,
+    /// Its owner's age from the witnessed head meets the threshold.
+    pub owner_aged: bool,
     /// Its route row carries the opt-out marker.
     pub opted_out: bool,
     /// The 1,216-byte `onion_hop_xwing_pubkey` its route row carries, if any.
@@ -1155,8 +1166,12 @@ pub trait StorePort: Send + Sync + 'static {
     /// reads and the keys its route row carries (CC 5.4.6 item 4). Edge deals
     /// the layers from this answer and never reads a row.
     ///
+    /// The answer names at most one relay per owner and says of each whether
+    /// its owner is old enough ([`OnionRelayFacts`]).
+    ///
     /// Waits on: a persist read of route rows with their `onion_hop_xwing_pubkey`,
-    /// the opt-out marker and the membership facts (none named yet). The
+    /// the opt-out marker, the owner and its age, and the membership facts
+    /// (none named yet). The
     /// default answers `Unavailable` (a wait): the tier then counts
     /// `onion_relay_set_waiting` and sends nothing.
     async fn onion_relays(&self, at_ms: i64) -> Result<Vec<OnionRelayFacts>, PortError> {
