@@ -10,4 +10,6 @@ pub mod keys;
 pub mod link;
 pub mod peer;
 pub mod request;
+#[cfg(feature = "transport-reticulum")]
+pub mod rns;
 pub mod seal;

@@ -75,6 +75,9 @@ pub enum LinkError {
     /// A message over [`MAX_MESSAGE`].
     #[error("link: message too large")]
     MessageTooLarge,
+    /// The link stopped taking a fragment for too long.
+    #[error("link: send stalled")]
+    SendStalled,
     /// The layer failed underneath: the text is for logs, not for matching.
     #[error("link: layer failure: {0}")]
     Layer(String),
@@ -90,6 +93,7 @@ impl LinkError {
             Self::DialTimeout => "link_dial_timeout",
             Self::Closed => "link_closed",
             Self::MessageTooLarge => "link_message_too_large",
+            Self::SendStalled => "link_send_stalled",
             Self::Layer(_) => "link_layer_failure",
         }
     }
