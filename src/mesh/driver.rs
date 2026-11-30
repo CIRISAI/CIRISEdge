@@ -816,7 +816,7 @@ mod tests {
     }
 
     /// Catches a driver that does not execute actions, or feeds answers back
-    /// out of order. Spec: Converges, through real tasks and channels.
+    /// out of order. Model property: EveryAdvertisedRowEventuallyArrivesOrIsRefused, through real tasks and channels.
     #[tokio::test]
     async fn two_nodes_converge_through_real_tasks() {
         let (a, b) = (node("urn:a"), node("urn:b"));
@@ -1141,7 +1141,7 @@ mod tests {
 
     /// Catches a driver that blocks on its own send while its peer blocks on
     /// the same, so neither reads. Capacity-1 channels, 200 rows each way.
-    /// Spec: Converges (liveness under back-pressure).
+    /// Model property: EveryAdvertisedRowEventuallyArrivesOrIsRefused (liveness under back-pressure).
     #[tokio::test]
     async fn two_peers_blocked_on_each_other_with_capacity_one_channels_do_not_deadlock() {
         let (a, b) = (node("urn:a"), node("urn:b"));
@@ -1205,7 +1205,7 @@ mod tests {
 
     /// Catches a driver that returns a session that has forgotten its place,
     /// so a new link to the same peer re-sends rows the peer already holds.
-    /// Spec: Converges across a link break; rows are sent once.
+    /// Model property: EveryAdvertisedRowEventuallyArrivesOrIsRefused across a link break; rows are sent once.
     #[tokio::test]
     async fn a_resumed_session_does_not_resend_rows_the_peer_already_holds() {
         let (a, b) = (node("urn:a"), node("urn:b"));

@@ -53,7 +53,7 @@
 //! * Call [`PeerSession::accepting`] before handing over a frame. When it is
 //!   false, hold the frame back (back-pressure).
 //!
-//! Specifications witnessed: `Replication.tla` (Converges,
+//! Specifications witnessed: `Replication.tla` (EveryAdvertisedRowEventuallyArrivesOrIsRefused,
 //! NoRowSentOutsideItsAudience, NoRefusalBookedForAWait,
 //! EveryWaitingIsRetried) and `RowCarrier.tla` (BytesUnchanged, and the
 //! carrier never chooses between two statements).
@@ -118,6 +118,10 @@ pub const TOKEN_READVERTISE_IDS: &str = "mesh_readvertise_ids";
 /// an episode ends when the next re-advertise pass asks for the per-class feed
 /// again.
 pub const TOKEN_FEED_CLASS_UNAVAILABLE: &str = "mesh_feed_class_unavailable";
+/// Count: an accord window was opened: one per link, by `LinkUp`. A new link
+/// reopens it with fresh counts, so the bound on windows is link admission's
+/// rate, not the session's.
+pub const TOKEN_ACCORD_WINDOW_OPENED: &str = "mesh_accord_window_opened";
 /// Count: an accord `Row` arrived in the first frames, before the peer's first
 /// `Have`, and was handed to the store's door.
 pub const TOKEN_ACCORD_ROW_RECEIVED: &str = "mesh_accord_row_received";
@@ -489,7 +493,6 @@ struct AccordRow {
     id: StatementId,
     bytes: Arc<[u8]>,
     inflight: bool,
-    final_try: bool,
 }
 
 /// An accord object received in the window, kept until it is resolved.
@@ -498,7 +501,6 @@ struct AccordObj {
     id: ObjectId,
     statements: Vec<Arc<[u8]>>,
     inflight: bool,
-    final_try: bool,
 }
 
 #[derive(Debug)]
@@ -752,7 +754,12 @@ impl PeerSession {
     fn link_up(&mut self, now_ms: u64, a: &mut Vec<Action>) {
         self.now = self.now.max(now_ms);
         self.link_up = true;
+        // The accord window is PER LINK, not per session: every new link
+        // reopens it with fresh counts (64 statements, 256 KiB). What bounds
+        // the number of windows is link admission's rate (`mesh::admit`), and
+        // each opening is counted.
         self.accord_open = true;
+        count(a, TOKEN_ACCORD_WINDOW_OPENED);
         self.accord_rows = 0;
         self.accord_bytes = 0;
         self.accord_rows_buf.clear();
@@ -1674,7 +1681,6 @@ impl PeerSession {
             id,
             bytes: Arc::clone(statement),
             inflight: true,
-            final_try: false,
         });
         count(a, TOKEN_ACCORD_ROW_RECEIVED);
         a.push(Action::Apply {
@@ -1711,7 +1717,6 @@ impl PeerSession {
             id,
             statements: statements.to_vec(),
             inflight: true,
-            final_try: false,
         });
         count(a, TOKEN_ACCORD_OBJECT_RECEIVED);
         a.push(Action::ApplyObject {
@@ -1723,7 +1728,7 @@ impl PeerSession {
     /// Offer every accord object that is waiting once more.
     fn reoffer_accord_objects(&mut self, a: &mut Vec<Action>) {
         for o in &mut self.accord_objs {
-            if !o.inflight && !o.final_try {
+            if !o.inflight {
                 o.inflight = true;
                 a.push(Action::ApplyObject {
                     object_id: o.id,
@@ -1736,7 +1741,7 @@ impl PeerSession {
     /// Offer every accord row that answered a wait once more.
     fn reoffer_accord_rows(&mut self, a: &mut Vec<Action>) {
         for r in &mut self.accord_rows_buf {
-            if !r.inflight && !r.final_try {
+            if !r.inflight {
                 r.inflight = true;
                 a.push(Action::Apply {
                     row_id: r.row_id,
@@ -1744,6 +1749,28 @@ impl PeerSession {
                     bytes: Arc::clone(&r.bytes),
                 });
             }
+        }
+    }
+
+    /// True while any accord row or object is at the store, unanswered.
+    fn accord_in_flight(&self) -> bool {
+        self.accord_rows_buf.iter().any(|r| r.inflight)
+            || self.accord_objs.iter().any(|o| o.inflight)
+    }
+
+    /// After the window has closed and nothing of it is at the store any more,
+    /// whatever still waits has had its final offer: drop it, counted. Until
+    /// then a final waiter stays, because the admission of something still in
+    /// flight re-offers it.
+    fn sweep_accord_window(&mut self, a: &mut Vec<Action>) {
+        if self.accord_open || self.accord_in_flight() {
+            return;
+        }
+        for _ in self.accord_objs.drain(..) {
+            count(a, TOKEN_ACCORD_OBJECT_DROPPED);
+        }
+        for _ in self.accord_rows_buf.drain(..) {
+            count(a, TOKEN_ACCORD_ROW_NOT_KEPT);
         }
     }
 
@@ -1763,14 +1790,16 @@ impl PeerSession {
         if kept {
             self.accord_rows_buf.remove(pos);
             count(a, TOKEN_ACCORD_ROW_APPLIED);
-            // A row that is in may be what a waiting object cites.
+            // A row that is in may be what a waiting object cites, final
+            // waiters included.
             self.reoffer_accord_objects(a);
-        } else if retryable && !self.accord_rows_buf[pos].final_try {
+        } else if retryable {
             self.accord_rows_buf[pos].inflight = false;
         } else {
             self.accord_rows_buf.remove(pos);
             count(a, TOKEN_ACCORD_ROW_NOT_KEPT);
         }
+        self.sweep_accord_window(a);
     }
 
     fn on_applied_object(&mut self, id: ObjectId, outcome: &PutOutcome, a: &mut Vec<Action>) {
@@ -1792,35 +1821,28 @@ impl PeerSession {
         if kept {
             self.accord_objs.remove(pos);
             count(a, TOKEN_ACCORD_OBJECT_APPLIED);
-            // The rows that waited may have been waiting for this object.
+            // The rows that waited may have been waiting for this object,
+            // final waiters included.
             self.reoffer_accord_rows(a);
         } else if retryable {
-            if self.accord_objs[pos].final_try {
-                self.accord_objs.remove(pos);
-                count(a, TOKEN_ACCORD_OBJECT_DROPPED);
-            } else {
-                self.accord_objs[pos].inflight = false;
-            }
+            self.accord_objs[pos].inflight = false;
         } else {
             self.accord_objs.remove(pos);
             count(a, TOKEN_ACCORD_OBJECT_REFUSED);
         }
+        self.sweep_accord_window(a);
     }
 
     /// The first-frames window ends (the peer's first `Have`, `Want` or
-    /// `Miss`): everything still waiting is offered one last time and then
-    /// dropped if it still waits.
+    /// `Miss`): everything still waiting is offered one last time. A final
+    /// waiter is dropped (counted) only when nothing of the window is still at
+    /// the store; until then the admission of whatever is in flight re-offers
+    /// it.
     fn close_accord_window(&mut self, a: &mut Vec<Action>) {
         if !self.accord_open {
             return;
         }
         self.accord_open = false;
-        for o in &mut self.accord_objs {
-            o.final_try = true;
-        }
-        for r in &mut self.accord_rows_buf {
-            r.final_try = true;
-        }
         for o in &mut self.accord_objs {
             if !o.inflight {
                 o.inflight = true;
@@ -2514,7 +2536,7 @@ mod tests {
     }
 
     /// Catches an exchange that moves rows only one way, or drops some.
-    /// Spec: Converges (Replication.tla).
+    /// Model property: EveryAdvertisedRowEventuallyArrivesOrIsRefused (Replication.tla).
     #[test]
     fn two_stores_with_disjoint_rows_converge_to_the_union() {
         let mut net = Net::new();
@@ -2531,7 +2553,7 @@ mod tests {
 
     /// Catches an exchange that depends on frame order or on any single frame
     /// arriving: every frame in turn is lost, under random delivery order.
-    /// Spec: Converges, with the wire reordering and losing (EnvToA, EnvToB,
+    /// Model property: EveryAdvertisedRowEventuallyArrivesOrIsRefused, with the wire reordering and losing (EnvToA, EnvToB,
     /// EnvLose, MaxLoss = 1).
     #[test]
     fn convergence_holds_under_random_order_and_with_any_single_frame_dropped() {
@@ -2740,7 +2762,7 @@ mod tests {
 
     /// Catches a session that loses its place on a link break, or that sends
     /// a row the receiver already holds after it reconnects.
-    /// Spec: Converges across LinkDown/LinkUp; rows are sent once.
+    /// Model property: EveryAdvertisedRowEventuallyArrivesOrIsRefused across LinkDown/LinkUp; rows are sent once.
     #[test]
     fn a_link_down_mid_exchange_then_up_converges_without_resending_held_rows() {
         let mut net = Net::new();
@@ -2827,7 +2849,7 @@ mod tests {
     /// Catches a want that is dropped on timeout: the want, its retry and the
     /// re-advertised Have are all lost, and the row must still arrive.
     /// Model property: NoAdvertisedRowAbandoned, EveryWaitingIsRetried (a
-    /// wanted statement is never forgotten); Converges under loss.
+    /// wanted statement is never forgotten); EveryAdvertisedRowEventuallyArrivesOrIsRefused under loss.
     #[test]
     fn a_row_arrives_after_its_want_its_retry_and_its_re_advertised_have_are_lost() {
         let mut net = Net::new();
@@ -4213,5 +4235,110 @@ mod tests {
             seen.extend(ids);
         }
         assert!((100..120).all(|n| seen.contains(&n)), "{seen:?}");
+    }
+
+    /// The interleaving at the window's close: the object waits on a row that
+    /// is still at the store when the peer's first Have arrives. The object's
+    /// final offer answers Waiting, and it must NOT be dropped yet: the row's
+    /// admission re-offers it and it ends held. Property:
+    /// AccordReachesAStranger.
+    #[test]
+    fn an_object_waiting_on_a_row_still_at_the_store_when_the_window_closes_ends_held() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let oid = ObjectId([7; 32]);
+        let wait = PutOutcome::Waiting {
+            on: crate::store_port::WaitKind::MissingRow(RowId([1; 32])),
+        };
+        // The object is offered and waits.
+        let f = object_frame(7, &[b"bundle"]);
+        s.on(Event::Frame {
+            frame: &f,
+            now_ms: 1,
+        });
+        s.on(Event::AppliedObject {
+            object_id: oid,
+            outcome: wait.clone(),
+        });
+        // The cited row is sent to the store and has not answered yet.
+        let row = Frame::Row {
+            row_id: frame::RowId([1; 32]),
+            statement_id: frame::StatementId([1; 32]),
+            statement: Arc::from(&b"cited"[..]),
+        };
+        s.on(Event::Frame {
+            frame: &row,
+            now_ms: 2,
+        });
+        // The window closes: the object's final offer goes out.
+        let have = Frame::Have { entries: vec![] };
+        let acts = s.on(Event::Frame {
+            frame: &have,
+            now_ms: 3,
+        });
+        assert!(acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+        // The final offer answers Waiting while the row is still in flight.
+        let acts = s.on(Event::AppliedObject {
+            object_id: oid,
+            outcome: wait,
+        });
+        assert!(
+            !acts.contains(&Action::Count {
+                token: TOKEN_ACCORD_OBJECT_DROPPED
+            }),
+            "dropped while a row was still at the store: {acts:?}"
+        );
+        // The row is admitted: the final waiter is offered again.
+        let acts = s.on(Event::Applied {
+            statement_id: StatementId([1; 32]),
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+        let acts = s.on(Event::AppliedObject {
+            object_id: oid,
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ACCORD_OBJECT_APPLIED
+        }));
+    }
+
+    /// One window per link: a new link reopens it with fresh counts and the
+    /// opening is counted. Property: AccordReachesAStranger.
+    #[test]
+    fn every_new_link_opens_its_own_accord_window_with_fresh_counts() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        let opened = |acts: &[Action]| {
+            acts.contains(&Action::Count {
+                token: TOKEN_ACCORD_WINDOW_OPENED,
+            })
+        };
+        assert!(opened(&s.on(Event::LinkUp { now_ms: 0 })));
+        for n in 0..64u8 {
+            let f = Frame::Row {
+                row_id: frame::RowId([n; 32]),
+                statement_id: frame::StatementId([n; 32]),
+                statement: Arc::from(vec![n; 4]),
+            };
+            s.on(Event::Frame {
+                frame: &f,
+                now_ms: 1,
+            });
+        }
+        s.on(Event::LinkDown);
+        assert!(opened(&s.on(Event::LinkUp { now_ms: 2 })));
+        let f = Frame::Row {
+            row_id: frame::RowId([200; 32]),
+            statement_id: frame::StatementId([200; 32]),
+            statement: Arc::from(&b"new link"[..]),
+        };
+        let acts = s.on(Event::Frame {
+            frame: &f,
+            now_ms: 3,
+        });
+        assert!(
+            acts.iter().any(|a| matches!(a, Action::Apply { .. })),
+            "fresh counts"
+        );
     }
 }
