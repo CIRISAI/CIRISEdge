@@ -54,6 +54,7 @@ const PAGE_CAP: usize = 999;
 pub struct PersistStore {
     engine: Arc<Engine>,
     non_row_skipped: AtomicU64,
+    route_several: AtomicU64,
 }
 
 /// Counters the adapter keeps.
@@ -63,6 +64,9 @@ pub struct PersistCounters {
     /// id). A skipped statement at the tail of what a caller has read is
     /// seen again, and counted again, on the next call.
     pub store_port_feed_non_row_skipped: u64,
+    /// Route reads that found more than one live route row. The adapter
+    /// answers `None` for those and never picks one.
+    pub store_port_route_several: u64,
 }
 
 impl PersistStore {
@@ -71,6 +75,7 @@ impl PersistStore {
         Self {
             engine,
             non_row_skipped: AtomicU64::new(0),
+            route_several: AtomicU64::new(0),
         }
     }
 
@@ -78,11 +83,55 @@ impl PersistStore {
     pub fn counters(&self) -> PersistCounters {
         PersistCounters {
             store_port_feed_non_row_skipped: self.non_row_skipped.load(Ordering::Relaxed),
+            store_port_route_several: self.route_several.load(Ordering::Relaxed),
         }
     }
 
     fn dir(&self) -> Arc<dyn FederationDirectory> {
         self.engine.federation_directory()
+    }
+}
+
+/// What an engine read of "the route of a node" (or "the node at a
+/// destination") will answer once those reads are built: none, exactly one,
+/// or several held rows that are neither replaced nor withdrawn.
+///
+/// Integration notes. The feed item will carry a row id and a class
+/// (0 identity and trust, 1 membership, roster, key grants and consent,
+/// 2 the rest); the one-line change is `pub class: u8` on `FeedItem`, set
+/// from the engine's item in `feed_item_of`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reading<T> {
+    /// No held route.
+    None,
+    /// Exactly one live route.
+    One(T),
+    /// More than one live route; the engine does not pick.
+    Several,
+}
+
+/// Answer a route read. `Several` is "no usable route": the adapter never
+/// chooses one, and counts it.
+pub fn resolve_reading<T>(r: Reading<T>, several: &AtomicU64) -> Option<T> {
+    match r {
+        Reading::None => None,
+        Reading::One(v) => Some(v),
+        Reading::Several => {
+            several.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+impl PersistStore {
+    /// Map a `node_route` read (not wired until the engine answers it).
+    pub fn route_answer(&self, r: Reading<NodeRoute>) -> Option<NodeRoute> {
+        resolve_reading(r, &self.route_several)
+    }
+
+    /// Map a `node_at` read (not wired until the engine answers it).
+    pub fn node_answer(&self, r: Reading<PeerRef>) -> Option<PeerRef> {
+        resolve_reading(r, &self.route_several)
     }
 }
 
@@ -491,6 +540,18 @@ mod store_port_persist_tests {
                 ..
             }
         ));
+    }
+
+    /// Breaks if a route read of several rows picks one, or fails to count.
+    #[test]
+    fn store_port_persist_several_routes_is_no_route_and_counted() {
+        let n = AtomicU64::new(0);
+        assert_eq!(resolve_reading::<u8>(Reading::None, &n), None);
+        assert_eq!(resolve_reading(Reading::One(7u8), &n), Some(7));
+        assert_eq!(n.load(Ordering::Relaxed), 0);
+        assert_eq!(resolve_reading::<u8>(Reading::Several, &n), None);
+        assert_eq!(resolve_reading::<u8>(Reading::Several, &n), None);
+        assert_eq!(n.load(Ordering::Relaxed), 2);
     }
 
     /// Breaks if a storage failure is booked as a refusal, a wait as
