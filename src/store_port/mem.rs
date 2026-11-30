@@ -15,9 +15,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
+mod blob;
+
 use super::{
-    Audience, Cursor, FeedItem, MayReceive, NodeRoute, Page, PeerRef, PortError, PutOutcome,
-    RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
+    AdoptItem, AdoptOutcome, Audience, BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders,
+    MayReceive, MayServe, NodeRoute, Page, PeerRef, PlanStep, PortError, Published, PutOutcome,
+    ReadAnswer, RefusalName, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -63,6 +66,8 @@ pub struct Counters {
     pub released: u64,
     /// Further statements kept under a row already known.
     pub extra_statements: u64,
+    /// Calls to `may_serve_blob`.
+    pub may_serve_asks: u64,
 }
 
 #[derive(Debug)]
@@ -93,6 +98,7 @@ struct Inner {
     refuse_fns: Vec<RefuseFn>,
     audience_fns: Vec<AudienceFn>,
     counters: Counters,
+    blob: blob::BlobState,
 }
 
 /// The in-memory store. See the module docs.
@@ -296,6 +302,7 @@ impl MemStore {
                 refuse_fns: Vec::new(),
                 audience_fns: Vec::new(),
                 counters: Counters::default(),
+                blob: blob::BlobState::default(),
             }),
         }
     }
@@ -499,6 +506,98 @@ impl StorePort for MemStore {
                 MayReceive::No(RefusalName::new("not-in-audience"))
             }
         })
+    }
+
+    async fn blob_plan(&self, row: &RowId) -> Result<PlanStep, PortError> {
+        self.b_plan(row)
+    }
+
+    async fn plan_chunks(
+        &self,
+        row: &RowId,
+        from_seq: u32,
+        limit: u32,
+    ) -> Result<Vec<ChunkEntry>, PortError> {
+        self.b_chunks(row, from_seq, limit)
+    }
+
+    async fn holders_of(&self, row: &RowId) -> Result<Holders, PortError> {
+        self.b_holders(row)
+    }
+
+    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.b_has(ids)
+    }
+
+    async fn may_serve_blob(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+        id: &BlobId,
+    ) -> Result<MayServe, PortError> {
+        self.b_may_serve(peer, row, id)
+    }
+
+    async fn get_blob(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
+        self.b_get(id)
+    }
+
+    async fn adopt_blobs(
+        &self,
+        row: &RowId,
+        items: &[AdoptItem],
+    ) -> Result<Vec<AdoptOutcome>, PortError> {
+        self.b_adopt(row, items)
+    }
+
+    async fn owed_blobs(
+        &self,
+        after: Option<RowId>,
+        limit: usize,
+    ) -> Result<Vec<RowId>, PortError> {
+        self.b_owed(after, limit)
+    }
+
+    async fn read_plain(
+        &self,
+        row: &RowId,
+        viewer: &PeerRef,
+        offset: u64,
+        len: u32,
+    ) -> Result<ReadAnswer, PortError> {
+        self.b_read(row, viewer, offset, len)
+    }
+
+    async fn begin_blob(
+        &self,
+        ctx: &[u8],
+        declared_len: u64,
+    ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
+        self.b_begin(ctx, declared_len)
+    }
+
+    async fn write_part(
+        &self,
+        w: BlobWriter,
+        seq: u32,
+        plaintext: &[u8],
+    ) -> Result<WriteOutcome, PortError> {
+        self.b_write(w, seq, plaintext)
+    }
+
+    async fn finish_blob(
+        &self,
+        w: BlobWriter,
+    ) -> Result<Result<Published, RefusalName>, PortError> {
+        self.b_finish(w)
+    }
+
+    async fn abort_blob(&self, w: BlobWriter) -> Result<(), PortError> {
+        self.b_abort(w)
+    }
+
+    async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        self.b_received(row)
     }
 
     async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError> {
