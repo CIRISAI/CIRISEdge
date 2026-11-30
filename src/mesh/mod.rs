@@ -5,6 +5,7 @@
 //! opaque bytes; nothing in this module looks inside one.
 
 pub mod admit;
+pub mod budget;
 pub mod dialer;
 pub mod driver;
 pub mod frame;
@@ -14,6 +15,7 @@ pub mod keys;
 pub mod link;
 pub mod mailbox;
 pub mod node;
+pub mod pace;
 pub mod pairing_code;
 mod pairing_wordlist;
 pub mod peer;
