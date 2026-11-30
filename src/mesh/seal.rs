@@ -107,23 +107,23 @@ pub enum SealError {
 }
 
 impl SealError {
-    /// The stable telemetry token, prefixed `link_seal_`.
+    /// The stable telemetry token, prefixed `seal_`.
     #[must_use]
     pub const fn token(&self) -> &'static str {
         match self {
-            Self::Truncated => "link_seal_truncated",
-            Self::V1Refused => "link_seal_v1_refused",
-            Self::VersionUnsupported => "link_seal_version_unsupported",
-            Self::UnknownPhase => "link_seal_unknown_phase",
-            Self::PhaseBeforePromotion => "link_seal_phase_before_promotion",
-            Self::OpenFailed => "link_seal_open_failed",
-            Self::AlreadyPromoted => "link_seal_already_promoted",
-            Self::BadPhase => "link_seal_bad_phase",
-            Self::Replayed => "link_seal_replayed",
-            Self::StalePhase => "link_seal_stale_phase",
-            Self::CounterExhausted => "link_seal_counter_exhausted",
-            Self::FrameTooLarge => "link_seal_frame_too_large",
-            Self::PlaintextTooLarge => "link_seal_plaintext_too_large",
+            Self::Truncated => "seal_truncated",
+            Self::V1Refused => "seal_v1_refused",
+            Self::VersionUnsupported => "seal_version_unsupported",
+            Self::UnknownPhase => "seal_unknown_phase",
+            Self::PhaseBeforePromotion => "seal_phase_before_promotion",
+            Self::OpenFailed => "seal_open_failed",
+            Self::AlreadyPromoted => "seal_already_promoted",
+            Self::BadPhase => "seal_bad_phase",
+            Self::Replayed => "seal_replayed",
+            Self::StalePhase => "seal_stale_phase",
+            Self::CounterExhausted => "seal_counter_exhausted",
+            Self::FrameTooLarge => "seal_frame_too_large",
+            Self::PlaintextTooLarge => "seal_plaintext_too_large",
         }
     }
 
