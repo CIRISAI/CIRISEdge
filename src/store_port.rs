@@ -591,6 +591,22 @@ pub trait StorePort: Send + Sync + 'static {
     /// held rows included.
     async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError>;
 
+    /// Like [`StorePort::since`], restricted to one serving class, in the
+    /// store's order, with the caller keeping one cursor per class. The
+    /// default answers `Unavailable`: a store with no per-class read. The
+    /// caller then falls back to the single feed.
+    async fn since_class(
+        &self,
+        class: u8,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<Page, PortError> {
+        let _ = (class, cursor, limit);
+        Err(PortError::Unavailable(
+            "no per-class feed on this store".into(),
+        ))
+    }
+
     /// What a held row waits for. `None` when the row is not held or not
     /// waiting.
     async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError>;

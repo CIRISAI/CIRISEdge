@@ -42,6 +42,9 @@ pub const TOKEN_STORE_UNAVAILABLE: &str = "mesh_driver_store_unavailable";
 /// Count: the store reported corruption and the task ended.
 pub const TOKEN_STORE_CORRUPT: &str = "mesh_driver_store_corrupt";
 
+/// Count: a `since_class` read answered `Unavailable`.
+pub const TOKEN_CLASS_FEED_UNAVAILABLE: &str = "mesh_driver_class_feed_unavailable";
+
 /// The longest wait between repeats of an unavailable store call.
 const MAX_STORE_BACKOFF_MS: u64 = 5_000;
 /// Feed reads are held back while the outbox holds this many frames.
@@ -319,7 +322,7 @@ struct Driver {
     /// lowest class with a frame goes first, so a class 0 row is never
     /// behind class 2 rows queued earlier.
     outbox: Outbox,
-    held_read: Option<(Option<crate::store_port::Cursor>, usize)>,
+    held_read: Option<(Option<u8>, Option<crate::store_port::Cursor>, usize)>,
 }
 
 impl Driver {
@@ -356,12 +359,16 @@ impl Driver {
                 Ok(Vec::new())
             }
             Action::WakeAt { .. } => Ok(Vec::new()),
-            Action::ReadFeed { cursor, limit } => {
+            Action::ReadFeed {
+                class,
+                cursor,
+                limit,
+            } => {
                 if self.outbox.len() >= OUTBOX_HIGH {
-                    self.held_read = Some((cursor, limit));
+                    self.held_read = Some((class, cursor, limit));
                     return Ok(Vec::new());
                 }
-                self.read_feed(cursor, limit).await.map(|e| vec![e])
+                self.read_feed(class, cursor, limit).await.map(|e| vec![e])
             }
             Action::AskMayReceive {
                 statement_id,
@@ -413,11 +420,27 @@ impl Driver {
 
     async fn read_feed(
         &self,
+        class: Option<u8>,
         cursor: Option<crate::store_port::Cursor>,
         limit: usize,
     ) -> Result<Event<'static>, Stop> {
         let s = &*self.ctx.store;
-        let page = self.ctx.retry(|| s.since(cursor, limit)).await?;
+        let page = match class {
+            None => self.ctx.retry(|| s.since(cursor, limit)).await?,
+            // A store with no per-class feed says `Unavailable`: that is an
+            // answer here, not a fault to wait out. The session falls back.
+            Some(c) => match s.since_class(c, cursor, limit).await {
+                Ok(p) => p,
+                Err(PortError::Unavailable(_)) => {
+                    self.ctx.counters.add(TOKEN_CLASS_FEED_UNAVAILABLE);
+                    return Ok(Event::ClassFeedUnavailable);
+                }
+                Err(PortError::Corrupt(_)) => {
+                    self.ctx.counters.add(TOKEN_STORE_CORRUPT);
+                    return Err(Stop::Corrupt);
+                }
+            },
+        };
         Ok(Event::FeedPage {
             items: page.items,
             more: page.more,
@@ -489,8 +512,8 @@ impl Driver {
                 stop = self.handle(Event::StoreChanged).await.err();
             }
             if stop.is_none() && self.outbox.len() < OUTBOX_HIGH {
-                if let Some((cursor, limit)) = self.held_read.take() {
-                    stop = match self.read_feed(cursor, limit).await {
+                if let Some((class, cursor, limit)) = self.held_read.take() {
+                    stop = match self.read_feed(class, cursor, limit).await {
                         Ok(ev) => self.handle(ev).await.err(),
                         Err(e) => Some(e),
                     };
@@ -849,6 +872,15 @@ mod tests {
         async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError> {
             self.gate("since")?;
             self.inner.since(cursor, limit).await
+        }
+        async fn since_class(
+            &self,
+            class: u8,
+            cursor: Option<Cursor>,
+            limit: usize,
+        ) -> Result<Page, PortError> {
+            self.gate("since")?;
+            self.inner.since_class(class, cursor, limit).await
         }
         async fn held_reason(
             &self,
