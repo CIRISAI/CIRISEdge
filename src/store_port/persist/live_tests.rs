@@ -209,4 +209,16 @@ async fn store_port_live_the_unbuilt_verbs_are_unavailable() {
         live.store.node_at_impl(&[0; 16]).await,
         Err(PortError::Unavailable(_))
     ));
+    assert!(matches!(
+        live.store.may_show_address(&peer).await,
+        Err(PortError::Unavailable(_))
+    ));
+    assert!(matches!(
+        live.store.blob_plan(&RowId([2; 32])).await,
+        Err(PortError::Unavailable(_))
+    ));
+    assert!(matches!(
+        live.store.received_by(&RowId([2; 32])).await,
+        Err(PortError::Unavailable(_))
+    ));
 }

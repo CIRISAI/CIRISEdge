@@ -16,7 +16,7 @@
 //! | `since` | `FederationDirectory::edition2_statements_since` |
 //! | `held_reason` | `Engine::edition2_held_reason` |
 //! | `id_of` | `receipts::statement_id_of` and `RowId::of_statement` (pure) |
-//! | `may_receive`, `audience`, `node_route`, `routes_changed_since`, `node_at_impl` | not built at this pin: `Unavailable` |
+//! | `may_receive`, `may_show_address`, `audience`, `node_route`, `routes_changed_since`, `node_at_impl`, and every blob verb (`blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`, `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`, `write_part`, `finish_blob`, `abort_blob`, `received_by`) | not built at this pin: `Unavailable` |
 //!
 //! Row ids the engine does not hand back beside a statement are computed by
 //! the engine's own pure function `RowId::of_statement` from the statement's
@@ -42,8 +42,10 @@ use ciris_persist::federation::edition2::store::{ServedStatement, StatementCurso
 use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 
 use super::{
-    Audience, Cursor, FeedItem, MayReceive, NodeRoute, Page, PeerRef, PortError, PutOutcome,
-    RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
+    AdoptItem, AdoptOutcome, Audience, BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders,
+    MayReceive, MayServe, MayShow, NodeRoute, Page, PeerRef, PlanStep, PortError, Published,
+    PutOutcome, ReadAnswer, RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
+    WriteOutcome,
 };
 
 /// The most statements the engine serves in one page, less one, so a page
@@ -391,6 +393,102 @@ impl StorePort for PersistStore {
         _id: &StatementId,
     ) -> Result<MayReceive, PortError> {
         unavailable("may_receive")
+    }
+
+    async fn may_show_address(&self, _peer: &PeerRef) -> Result<MayShow, PortError> {
+        unavailable("may_show_address")
+    }
+
+    async fn blob_plan(&self, _row: &RowId) -> Result<PlanStep, PortError> {
+        unavailable("blob_plan")
+    }
+
+    async fn plan_chunks(
+        &self,
+        _row: &RowId,
+        _from_seq: u32,
+        _limit: u32,
+    ) -> Result<Vec<ChunkEntry>, PortError> {
+        unavailable("plan_chunks")
+    }
+
+    async fn holders_of(&self, _row: &RowId) -> Result<Holders, PortError> {
+        unavailable("holders_of")
+    }
+
+    async fn has_blobs(&self, _ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        unavailable("has_blobs")
+    }
+
+    async fn may_serve_blob(
+        &self,
+        _peer: &PeerRef,
+        _row: &RowId,
+        _id: &BlobId,
+    ) -> Result<MayServe, PortError> {
+        unavailable("may_serve_blob")
+    }
+
+    async fn get_blob(&self, _id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
+        unavailable("get_blob")
+    }
+
+    async fn adopt_blobs(
+        &self,
+        _row: &RowId,
+        _items: &[AdoptItem],
+    ) -> Result<Vec<AdoptOutcome>, PortError> {
+        unavailable("adopt_blobs")
+    }
+
+    async fn owed_blobs(
+        &self,
+        _after: Option<RowId>,
+        _limit: usize,
+    ) -> Result<Vec<RowId>, PortError> {
+        unavailable("owed_blobs")
+    }
+
+    async fn read_plain(
+        &self,
+        _row: &RowId,
+        _viewer: &PeerRef,
+        _offset: u64,
+        _len: u32,
+    ) -> Result<ReadAnswer, PortError> {
+        unavailable("read_plain")
+    }
+
+    async fn begin_blob(
+        &self,
+        _ctx: &[u8],
+        _declared_len: u64,
+    ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
+        unavailable("begin_blob")
+    }
+
+    async fn write_part(
+        &self,
+        _w: BlobWriter,
+        _seq: u32,
+        _plaintext: &[u8],
+    ) -> Result<WriteOutcome, PortError> {
+        unavailable("write_part")
+    }
+
+    async fn finish_blob(
+        &self,
+        _w: BlobWriter,
+    ) -> Result<Result<Published, RefusalName>, PortError> {
+        unavailable("finish_blob")
+    }
+
+    async fn abort_blob(&self, _w: BlobWriter) -> Result<(), PortError> {
+        unavailable("abort_blob")
+    }
+
+    async fn received_by(&self, _row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        unavailable("received_by")
     }
 
     async fn audience(&self, _id: &StatementId) -> Result<Option<Audience>, PortError> {

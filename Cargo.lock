@@ -732,6 +732,7 @@ name = "ciris-edge"
 version = "45.3.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "ciris-crypto",
  "ciris-keyring",
