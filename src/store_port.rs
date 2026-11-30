@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+#[cfg(any(test, feature = "mesh-harness"))]
 pub mod mem;
 pub mod persist;
 
@@ -496,9 +497,64 @@ pub struct NodeRoute {
     pub transit_xwing_pubkey: Box<[u8; 1216]>,
     /// The row the route came from.
     pub row_id: RowId,
-    /// The statements of that row.
+    /// **The ordered set a stranger needs to ADMIT this route**: the node's
+    /// own key record(s) first, then the route row's statements, bytes exactly
+    /// as stored; edge builds nothing. A node's hello carries this set. It is
+    /// at most [`crate::mesh::frame::MAX_HELLO_STATEMENTS`] statements; a
+    /// longer set is refused by name at start, never truncated.
     pub statements: Vec<Statement>,
 }
+
+/// Why a route answer waits. A fixed token and a count: no row ids, names or
+/// addresses, so it is safe for telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RouteWait {
+    /// A fixed token: `undecided` (the store cannot conclude with what it
+    /// holds) or `waiting_on_rows` (it lacks rows).
+    pub token: &'static str,
+    /// How many rows or nodes it waits on (0 when not named).
+    pub count: usize,
+}
+
+/// The store's answer to "what is this node's route at this instant".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteAnswer {
+    /// A route to use. `pinned` says a seat pins it.
+    Usable {
+        /// The route.
+        route: NodeRoute,
+        /// Whether it is the seat's pinned binding.
+        pinned: bool,
+    },
+    /// No route is in force.
+    NoRoute,
+    /// Several bindings contest it (the count); none is usable and none was
+    /// chosen.
+    Contested(usize),
+    /// The store cannot say yet. Ask again later; this is not `NoRoute`.
+    Waiting(RouteWait),
+    /// A route row is in force but cannot be dialled (a fixed token, e.g.
+    /// `route_no_transit_key`). It is neither a wait nor a store fault: there
+    /// is no dialable route.
+    Unusable(&'static str),
+}
+
+/// The store's answer to "which node is at this destination".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeAtAnswer {
+    /// No node is in force there.
+    None,
+    /// Exactly one.
+    One(PeerRef),
+    /// More than one node states the destination; none was picked.
+    Ambiguous(Vec<PeerRef>),
+    /// The store cannot say yet; not `None`.
+    Waiting(RouteWait),
+}
+
+/// The fixed token of an own route whose admission set is over the hello
+/// bound ([`RouteAnswer::Unusable`]); the start fails by name, never truncates.
+pub const ROUTE_ADMISSION_TOO_LARGE: &str = "route_admission_set_too_large";
 
 /// A hello's statements, each with its row id.
 pub type HelloSet = Vec<(RowId, Arc<[u8]>)>;
@@ -610,38 +666,79 @@ pub enum PortError {
 pub trait StorePort: Send + Sync + 'static {
     /// Offer a statement this node authored or its host submitted. When
     /// `offered_row_id` is given the store checks it against its own.
+    ///
+    /// Waits on: persist `Engine::put_edition2_statement`. The default answers `Unavailable` (a wait), never a
+    /// default answer.
     async fn put(
         &self,
         statement: Arc<[u8]>,
         offered_row_id: Option<RowId>,
-    ) -> Result<PutOutcome, PortError>;
+    ) -> Result<PutOutcome, PortError> {
+        let _ = (statement, offered_row_id);
+        Err(PortError::Unavailable("put not provided".to_owned()))
+    }
 
     /// Offer a statement received from a peer, with the row id the sender
     /// states. The store refuses a mismatch.
+    ///
+    /// Waits on: persist `Engine::apply_replicated_statement`. The default answers `Unavailable` (a wait), never a
+    /// default answer.
     async fn apply(
         &self,
         from: &PeerRef,
         statement: Arc<[u8]>,
         offered_row_id: RowId,
-    ) -> Result<PutOutcome, PortError>;
+    ) -> Result<PutOutcome, PortError> {
+        let _ = (from, statement, offered_row_id);
+        Err(PortError::Unavailable("apply not provided".to_owned()))
+    }
 
     /// The statement held under this id, if any (held rows included).
-    async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError>;
+    ///
+    /// Waits on: persist `FederationDirectory::edition2_statement`. The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError> {
+        let _ = (id,);
+        Err(PortError::Unavailable("get not provided".to_owned()))
+    }
 
     /// Whether a statement with this id is held (held rows included).
-    async fn has(&self, id: &StatementId) -> Result<bool, PortError>;
+    ///
+    /// Waits on: persist `FederationDirectory::edition2_statement`. The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn has(&self, id: &StatementId) -> Result<bool, PortError> {
+        let _ = (id,);
+        Err(PortError::Unavailable("has not provided".to_owned()))
+    }
 
     /// The ids of the statements held for a row, in arrival order.
-    async fn statements_of(&self, row: &RowId) -> Result<Vec<StatementId>, PortError>;
+    ///
+    /// Waits on: persist `FederationDirectory::edition2_voices`. The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn statements_of(&self, row: &RowId) -> Result<Vec<StatementId>, PortError> {
+        let _ = (row,);
+        Err(PortError::Unavailable(
+            "statements_of not provided".to_owned(),
+        ))
+    }
 
     /// Feed items after `cursor` (`None`: from the start), at most `limit`,
     /// held rows included.
-    async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError>;
+    ///
+    /// Waits on: persist `FederationDirectory::edition2_statements_since`, each item named and classed by `ask::reads::feed_item`. The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError> {
+        let _ = (cursor, limit);
+        Err(PortError::Unavailable("since not provided".to_owned()))
+    }
 
     /// Like [`StorePort::since`], restricted to one serving class, in the
     /// store's order, with the caller keeping one cursor per class. The
     /// default answers `Unavailable`: a store with no per-class read. The
     /// caller then falls back to the single feed.
+    ///
+    /// Waits on: a per-class persist feed read (none named yet; persist still
+    /// has the single feed at this pin).
     async fn since_class(
         &self,
         class: u8,
@@ -656,110 +753,253 @@ pub trait StorePort: Send + Sync + 'static {
 
     /// What a held row waits for. `None` when the row is not held or not
     /// waiting.
-    async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError>;
+    ///
+    /// Waits on: persist `Engine::edition2_held_reason`. The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError> {
+        let _ = (row,);
+        Err(PortError::Unavailable(
+            "held_reason not provided".to_owned(),
+        ))
+    }
 
     /// Whether `peer` may be sent the statement `id`. Asked every time.
-    async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError>;
+    ///
+    /// Waits on: persist `ask::audience::may_receive` (answers yes or a wait; no `No` at this pin). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError> {
+        let _ = (peer, id);
+        Err(PortError::Unavailable(
+            "may_receive not provided".to_owned(),
+        ))
+    }
 
     /// Whether this node may show its network address to `peer`: the peer
     /// shares a room with this node or is a consented contact (CC 5.4.6).
     /// `Waiting` when the store cannot say yet. Asked every time; a store
     /// that cannot answer returns [`PortError::Unavailable`], which a caller
     /// reads as `Waiting`, never as `No` and never as `Yes`.
-    async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError>;
+    ///
+    /// Waits on: a persist read of room co-membership and consented contacts (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError> {
+        let _ = (peer,);
+        Err(PortError::Unavailable(
+            "may_show_address not provided".to_owned(),
+        ))
+    }
 
     /// Whether this node should fetch `row`'s bytes, and what they are.
     /// `Waiting` and `Defer` are waits, never refusals; `No` is the only
     /// final answer.
-    async fn blob_plan(&self, row: &RowId) -> Result<PlanStep, PortError>;
+    ///
+    /// Waits on: persist's blob read set (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn blob_plan(&self, row: &RowId) -> Result<PlanStep, PortError> {
+        let _ = (row,);
+        Err(PortError::Unavailable("blob_plan not provided".to_owned()))
+    }
 
     /// The chunk list of `row`'s plan from `from_seq`, at most `limit`
     /// entries, in seq order.
+    ///
+    /// Waits on: persist's blob read set (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
     async fn plan_chunks(
         &self,
         row: &RowId,
         from_seq: u32,
         limit: u32,
-    ) -> Result<Vec<ChunkEntry>, PortError>;
+    ) -> Result<Vec<ChunkEntry>, PortError> {
+        let _ = (row, from_seq, limit);
+        Err(PortError::Unavailable(
+            "plan_chunks not provided".to_owned(),
+        ))
+    }
 
     /// Who holds `row`'s bytes.
-    async fn holders_of(&self, row: &RowId) -> Result<Holders, PortError>;
+    ///
+    /// Waits on: persist's blob read set (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn holders_of(&self, row: &RowId) -> Result<Holders, PortError> {
+        let _ = (row,);
+        Err(PortError::Unavailable("holders_of not provided".to_owned()))
+    }
 
     /// Which of these blobs are held, in order. At most [`MAX_HAS_BLOBS`].
-    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError>;
+    ///
+    /// Waits on: persist's blob read set (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        let _ = (ids,);
+        Err(PortError::Unavailable("has_blobs not provided".to_owned()))
+    }
 
     /// Whether `peer` may have blob `id` in the context of `row`. Asked on
     /// EVERY request, and never cached by the caller. The answer is `Yes`
     /// only if `row` cites `id` and `peer` may receive `row`: a row about
     /// other content cannot lend these bytes. Storage pressure is `Defer`.
+    ///
+    /// Waits on: persist's blob read set (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
     async fn may_serve_blob(
         &self,
         peer: &PeerRef,
         row: &RowId,
         id: &BlobId,
-    ) -> Result<MayServe, PortError>;
+    ) -> Result<MayServe, PortError> {
+        let _ = (peer, row, id);
+        Err(PortError::Unavailable(
+            "may_serve_blob not provided".to_owned(),
+        ))
+    }
 
     /// The bytes of blob `id` as stored, byte for byte. No authority is
     /// checked here: the caller asked [`StorePort::may_serve_blob`] first.
-    async fn get_blob(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError>;
+    ///
+    /// Waits on: persist's blob read set (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn get_blob(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
+        let _ = (id,);
+        Err(PortError::Unavailable("get_blob not provided".to_owned()))
+    }
 
     /// Keep blobs received for `row`, answers in order. At most
     /// [`MAX_ADOPT_ITEMS`]. The store checks each hash itself.
+    ///
+    /// Waits on: persist's blob adopt door (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
     async fn adopt_blobs(
         &self,
         row: &RowId,
         items: &[AdoptItem],
-    ) -> Result<Vec<AdoptOutcome>, PortError>;
+    ) -> Result<Vec<AdoptOutcome>, PortError> {
+        let _ = (row, items);
+        Err(PortError::Unavailable(
+            "adopt_blobs not provided".to_owned(),
+        ))
+    }
 
     /// Rows whose bytes this node should hold and does not, after `after` in
     /// row-id order, at most `limit`.
-    async fn owed_blobs(&self, after: Option<RowId>, limit: usize)
-        -> Result<Vec<RowId>, PortError>;
+    ///
+    /// Waits on: persist's blob read set (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn owed_blobs(
+        &self,
+        after: Option<RowId>,
+        limit: usize,
+    ) -> Result<Vec<RowId>, PortError> {
+        let _ = (after, limit);
+        Err(PortError::Unavailable("owed_blobs not provided".to_owned()))
+    }
 
     /// Read `len` plaintext bytes of `row` from `offset`, for `viewer`.
+    ///
+    /// Waits on: persist's blob read set (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
     async fn read_plain(
         &self,
         row: &RowId,
         viewer: &PeerRef,
         offset: u64,
         len: u32,
-    ) -> Result<ReadAnswer, PortError>;
+    ) -> Result<ReadAnswer, PortError> {
+        let _ = (row, viewer, offset, len);
+        Err(PortError::Unavailable("read_plain not provided".to_owned()))
+    }
 
     /// Begin writing a blob of `declared_len` plaintext bytes. `ctx` is the
     /// host's bytes for the store, never read by the library.
+    ///
+    /// Waits on: persist's blob write door (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
     async fn begin_blob(
         &self,
         ctx: &[u8],
         declared_len: u64,
-    ) -> Result<Result<BlobWriter, RefusalName>, PortError>;
+    ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
+        let _ = (ctx, declared_len);
+        Err(PortError::Unavailable("begin_blob not provided".to_owned()))
+    }
 
     /// Write the next part (one chunk) of a blob.
+    ///
+    /// Waits on: persist's blob write door (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
     async fn write_part(
         &self,
         w: BlobWriter,
         seq: u32,
         plaintext: &[u8],
-    ) -> Result<WriteOutcome, PortError>;
+    ) -> Result<WriteOutcome, PortError> {
+        let _ = (w, seq, plaintext);
+        Err(PortError::Unavailable("write_part not provided".to_owned()))
+    }
 
     /// Finish a blob. A byte count other than the declared one is refused.
-    async fn finish_blob(&self, w: BlobWriter)
-        -> Result<Result<Published, RefusalName>, PortError>;
+    ///
+    /// Waits on: persist's blob write door (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn finish_blob(
+        &self,
+        w: BlobWriter,
+    ) -> Result<Result<Published, RefusalName>, PortError> {
+        let _ = (w,);
+        Err(PortError::Unavailable(
+            "finish_blob not provided".to_owned(),
+        ))
+    }
 
     /// Drop a blob being written and evict what was written.
-    async fn abort_blob(&self, w: BlobWriter) -> Result<(), PortError>;
+    ///
+    /// Waits on: persist's blob write door (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn abort_blob(&self, w: BlobWriter) -> Result<(), PortError> {
+        let _ = (w,);
+        Err(PortError::Unavailable("abort_blob not provided".to_owned()))
+    }
 
     /// The nodes whose receipts of `row` the store holds.
-    async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError>;
+    ///
+    /// Waits on: a persist read of delivery receipts (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        let _ = (row,);
+        Err(PortError::Unavailable(
+            "received_by not provided".to_owned(),
+        ))
+    }
 
     /// The statement's audience. `None`: the id is not held.
-    async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError>;
+    ///
+    /// Waits on: a persist read of a statement's audience (none named yet). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError> {
+        let _ = (id,);
+        Err(PortError::Unavailable("audience not provided".to_owned()))
+    }
 
     /// The ids the store computes for these bytes without admitting them.
     /// `None`: not a well-formed statement.
-    async fn id_of(&self, bytes: &[u8]) -> Result<Option<(StatementId, RowId)>, PortError>;
+    ///
+    /// Waits on: persist `receipts::statement_id_of` and `RowId::of_statement` (pure). The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn id_of(&self, bytes: &[u8]) -> Result<Option<(StatementId, RowId)>, PortError> {
+        let _ = (bytes,);
+        Err(PortError::Unavailable("id_of not provided".to_owned()))
+    }
 
-    /// The route the store holds for a node, if any.
-    async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError>;
+    /// The route in force for a node at the caller's instant `at_ms` (POSIX
+    /// milliseconds, stated by the caller; the store never reads a clock).
+    /// A wait is [`RouteAnswer::Waiting`], never `NoRoute`.
+    ///
+    /// Waits on: persist `ask::route_read::route_of_node`, and for this node's own route `ask::hello::route_admission_set`. The default answers `Unavailable` (a wait), never a
+    /// default answer.
+    async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError> {
+        let _ = (node, at_ms);
+        Err(PortError::Unavailable("node_route not provided".to_owned()))
+    }
 
     /// Admit an object whole: all its statements in one list (any order),
     /// all or nothing. The store never splits it and edge never inspects the
@@ -793,22 +1033,42 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable("accord_set not provided".to_owned()))
     }
 
-    /// The node whose live route row carries this destination hash, if any.
-    async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError>;
+    /// The node(s) in force at this destination hash at the caller's instant
+    /// `at_ms` (POSIX milliseconds). More than one is
+    /// [`NodeAtAnswer::Ambiguous`] and none is picked; a wait is
+    /// [`NodeAtAnswer::Waiting`], never `None`.
+    ///
+    /// Waits on: persist `ask::route_read::nodes_at` (the adapter answers it).
+    /// The default answers `Unavailable` (a wait), never a default answer.
+    async fn node_at(&self, destination: &[u8; 16], at_ms: i64) -> Result<NodeAtAnswer, PortError> {
+        let _ = (destination, at_ms);
+        Err(PortError::Unavailable("node_at not provided".to_owned()))
+    }
 
     /// Nodes whose route changed after `cursor` (`None`: from the start), at
     /// most `limit` changes, and the cursor to pass next (the input cursor
     /// when nothing changed).
+    ///
+    /// Waits on: persist `ask::reads::node_routes_changed_since` (the adapter answers it). The default answers `Unavailable` (a wait), never a
+    /// default answer.
     async fn routes_changed_since(
         &self,
         cursor: Option<Cursor>,
         limit: usize,
-    ) -> Result<(Vec<PeerRef>, Option<Cursor>), PortError>;
+    ) -> Result<(Vec<PeerRef>, Option<Cursor>), PortError> {
+        let _ = (cursor, limit);
+        Err(PortError::Unavailable(
+            "routes_changed_since not provided".to_owned(),
+        ))
+    }
     /// **The checked admission of a dialled node's pre-seal hello** against the
     /// contact `code` the dial started from (CC 5.3.3.10 E1 steps 5 to 9).
     /// `statements` is the hello's set. The adapter decodes the code, picks the
     /// node's own key record and its own `identity:occurrence` bind out of the
     /// set, and asks the engine. Nothing is stored on a refusal.
+    ///
+    /// Waits on: a persist read that checks a dialled node's hello against a
+    /// contact code (none named yet).
     async fn admit_dialled_hello(
         &self,
         code: &ContactCode,
@@ -819,6 +1079,8 @@ pub trait StorePort: Send + Sync + 'static {
     }
 
     /// The plain dial targets the code carries, recorded locally by the store.
+    ///
+    /// Waits on: a persist local store of dial hints (none named yet).
     async fn record_dial_hints(&self, code: &ContactCode) -> Result<DialHints, PortError> {
         let _ = code;
         Err(PortError::Unavailable("record_dial_hints".into()))
@@ -826,6 +1088,9 @@ pub trait StorePort: Send + Sync + 'static {
 
     /// **The post-seal owner check** of a `user` code: the owner's key record
     /// and the owner binding's voices, as the keyed link delivered them.
+    ///
+    /// Waits on: persist's owner-binding door (owner bindings do not complete
+    /// through the old door at this pin).
     async fn admit_contact_owner(
         &self,
         code: &ContactCode,

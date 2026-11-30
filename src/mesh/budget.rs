@@ -157,6 +157,10 @@ pub struct BudgetCore {
     /// Every bit ever taken (all classes): what the pacer's charge-once
     /// witness reads.
     total_bits: f64,
+    /// The carrier's claimed rate, when the link layer was told one (a radio,
+    /// a serial line): `R` never rises above it, and a budget is always in
+    /// force under it (never unlimited). `None` is no claim.
+    ceiling: Option<f64>,
 }
 
 #[allow(
@@ -298,6 +302,43 @@ impl BudgetCore {
         } else {
             self.clear_since = None;
         }
+        self.apply_ceiling();
+    }
+
+    /// Hold `R` at or under the carrier's claimed rate, and in force whenever
+    /// one is claimed. Does nothing with no claim.
+    fn apply_ceiling(&mut self) {
+        let Some(c) = self.ceiling else { return };
+        match self.rate {
+            Some(r) if r <= c => {}
+            Some(_) => {
+                self.rate = Some(c);
+                self.tokens = self.tokens.min(c * DEPTH_MS / 1_000.0);
+            }
+            None => {
+                self.rate = Some(c);
+                self.tokens = c * DEPTH_MS / 1_000.0;
+                self.floor_tokens = Self::floor_of(c) * FLOOR_DEPTH_MS / 1_000.0;
+                self.last_probe_ms = None;
+            }
+        }
+    }
+
+    /// Set or clear the carrier's claimed rate (bits/s). A claim puts a
+    /// budget in force at that rate at once (so a claimed carrier is never
+    /// unlimited and never zero) and bounds every later `R` by it. A claim
+    /// that is not a positive finite number is no claim. Clearing it leaves
+    /// the rate where it is; the next readings move it.
+    pub fn set_ceiling(&mut self, now_ms: u64, ceiling: Option<f64>) {
+        self.refill(now_ms);
+        self.ceiling = ceiling.filter(|c| c.is_finite() && *c > 0.0);
+        self.apply_ceiling();
+    }
+
+    /// The carrier's claimed rate, if any.
+    #[must_use]
+    pub fn ceiling(&self) -> Option<f64> {
+        self.ceiling
     }
 
     /// R35 — the uplink's delivery rate estimated from the backlog's slope:
@@ -1032,6 +1073,39 @@ mod tests {
     fn age_bound_settled_under_the_cap_in_every_scenario() {
         for run in scenarios() {
             assert!(run.max_wait < 400, "settled wait {} ms", run.max_wait);
+        }
+    }
+
+    /// A carrier's claimed rate (`set_ceiling`) keeps a budget in force at
+    /// once and holds `R` at or under it however the readings fall, a lift
+    /// never leaves it unlimited, and a claim that is not a positive finite
+    /// number is no claim.
+    #[test]
+    fn a_ceiling_bounds_the_rate_and_keeps_a_budget_in_force() {
+        let mut b = BudgetCore::default();
+        b.set_ceiling(0, Some(100_000.0));
+        assert_eq!(b.rate_bps(), Some(100_000.0));
+        for i in 0..400u64 {
+            let age = [Some(0), Some(1_000), None, Some(50)][(i % 4) as usize];
+            b.observe(250 * (i + 1), age);
+            let r = b.rate_bps().expect("a budget is always in force");
+            assert!(r <= 100_000.0 + 1e-6, "never above the claim: {r}");
+            assert!(r > 0.0);
+        }
+        // A lower claim pulls the rate down at once.
+        b.set_ceiling(200_000, Some(40_000.0));
+        assert!(b.rate_bps().unwrap() <= 40_000.0 + 1e-6);
+        assert_eq!(b.ceiling(), Some(40_000.0));
+        // No claim: the ceiling is gone (the rate stays where it is).
+        for bad in [
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            None,
+        ] {
+            b.set_ceiling(200_001, bad);
+            assert_eq!(b.ceiling(), None, "{bad:?}");
         }
     }
 }

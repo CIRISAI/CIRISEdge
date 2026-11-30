@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
 use super::*;
-use crate::mesh::link::{CloseReason, InterfaceError};
+use crate::mesh::link::{CloseReason, DirectAnswer, InterfaceError};
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -981,7 +981,10 @@ async fn the_direct_calls_refuse_by_name_when_they_cannot_run() {
         p.a.propose_direct(LinkHandle(999)).await.unwrap_err(),
         LinkError::Closed
     );
-    assert!(p.a.answer_direct(la, true).await.is_err(), "nothing asked");
+    assert!(
+        p.a.answer_direct(la, DirectAnswer::Accept).await.is_err(),
+        "nothing asked"
+    );
     assert!(p.a.retire_direct(la).await.is_err(), "not direct");
     p.a.set_escalation(la, false);
     p.a.set_upgrade_guard(la, true);
@@ -1813,4 +1816,30 @@ async fn an_announce_issued_before_the_interface_connected_is_heard_after_it_con
         return;
     }
     panic!("no free port for the server");
+}
+
+/// At the pin leviculum's reject carries no reason, so a not-yet cannot be
+/// told from a no on the wire. The layer says so and sends nothing: it does
+/// not send a plain reject in its place. Catches a faked not-yet. (With no
+/// request waiting the layer still answers `Unsupported`, not `Layer`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_not_yet_answer_is_refused_by_name_and_never_sent_as_a_reject() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    assert_eq!(
+        p.a.answer_direct(la, DirectAnswer::NotYet)
+            .await
+            .unwrap_err(),
+        LinkError::Unsupported
+    );
+    // (Stray announces may be queued; no direct event is.)
+    while let Ok(ev) = p.eb.try_recv() {
+        assert!(
+            !matches!(
+                ev,
+                LinkEvent::DirectFailed { .. } | LinkEvent::DirectRequested { .. }
+            ),
+            "{ev:?}"
+        );
+    }
 }

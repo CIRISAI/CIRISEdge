@@ -10,7 +10,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::super::{DirectFailure, LinkError, LinkEvent, LinkHandle, PathKind};
+use super::super::{
+    DirectAnswer, DirectFailure, LinkError, LinkEvent, LinkHandle, PathKind, REJECT_NOT_YET,
+};
 use super::{lock, pair, Dest, Item, Key, Shared};
 
 /// What a scripted upgrade ends in.
@@ -242,22 +244,28 @@ pub(super) fn propose(shared: &Shared, me: Key) -> Result<(), LinkError> {
     }
 }
 
-pub(super) fn answer(shared: &Shared, me: Key, accept: bool) -> Result<(), LinkError> {
+pub(super) fn answer(shared: &Shared, me: Key, answer: DirectAnswer) -> Result<(), LinkError> {
     if !lock(&shared.direct).asked.remove(&me) {
         return Err(LinkError::Layer("no request is waiting".to_owned()));
     }
     let proposer = peer_of(shared, me).ok_or(LinkError::Closed)?;
-    if accept {
-        go_direct(shared, proposer, me);
-    } else {
-        send_item(
-            shared,
-            proposer,
-            DirectItem::Failed {
-                failure: DirectFailure::Rejected(SCRIPTED_REJECT),
-                proposed: true,
-            },
-        );
+    match answer {
+        DirectAnswer::Accept => go_direct(shared, proposer, me),
+        DirectAnswer::Reject | DirectAnswer::NotYet => {
+            let reason = if answer == DirectAnswer::NotYet {
+                REJECT_NOT_YET
+            } else {
+                SCRIPTED_REJECT
+            };
+            send_item(
+                shared,
+                proposer,
+                DirectItem::Failed {
+                    failure: DirectFailure::Rejected(reason),
+                    proposed: true,
+                },
+            );
+        }
     }
     Ok(())
 }

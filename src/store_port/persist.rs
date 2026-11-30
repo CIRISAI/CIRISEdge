@@ -16,7 +16,7 @@
 //! | `since` | `FederationDirectory::edition2_statements_since` |
 //! | `held_reason` | `Engine::edition2_held_reason` |
 //! | `id_of` | `receipts::statement_id_of` and `RowId::of_statement` (pure) |
-//! | `may_receive`, `may_show_address`, `audience`, `node_route`, `routes_changed_since`, `node_at_impl`, and every blob verb (`blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`, `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`, `write_part`, `finish_blob`, `abort_blob`, `received_by`) | not built at this pin: `Unavailable` |
+//! | `may_receive`, `may_show_address`, `audience`, and every blob verb (`blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`, `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`, `write_part`, `finish_blob`, `abort_blob`, `received_by`) | not built at this pin: `Unavailable` |
 //!
 //! Row ids the engine does not hand back beside a statement are computed by
 //! the engine's own pure function `RowId::of_statement` from the statement's
@@ -30,12 +30,24 @@
 //! storage failure (`Backend`, `PoolExhausted`) or an unsupported op is a
 //! `PortError::Unavailable`, not a refusal.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ciris_persist::ask::accord::{accord_set, AccordError, AccordKind, AccordSet};
+use ciris_persist::ask::audience::{
+    may_receive as engine_may_receive, AudienceError, MayReceive as EngineMayReceive,
+};
+use ciris_persist::ask::hello::{route_admission_set, AdmissionSet, HelloError};
+use ciris_persist::ask::reads::{
+    feed_item, node_routes_changed_since, NodesAt, ReadError, RouteAnswer as EngineRoute,
+};
+use ciris_persist::ask::route::{NodeRoute as EngineNodeRoute, RouteChange};
+use ciris_persist::ask::route_read::{nodes_at, route_of_node, RouteReadError};
 use ciris_persist::encrypted_kv::{EncryptedKVStore, KVError, XChaChaKvStore};
 use ciris_persist::engine::Engine;
+use ciris_persist::federation::edition2::genesis::Anchor;
 use ciris_persist::federation::edition2::ingest::{ReplicatedStatementOutcome, StatementOutcome};
 use ciris_persist::federation::edition2::names::RowId as EngineRowId;
 use ciris_persist::federation::edition2::receipts::statement_id_of;
@@ -43,21 +55,103 @@ use ciris_persist::federation::edition2::store::{ServedStatement, StatementCurso
 use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 
 use super::{
-    AdoptItem, AdoptOutcome, Audience, BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders,
-    MayReceive, MayServe, MayShow, NodeRoute, Page, PeerRef, PlanStep, PortError, Published,
-    PutOutcome, ReadAnswer, RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
-    WriteOutcome,
+    AccordItem as PortAccordItem, AccordSet as PortAccordSet, AdoptItem, AdoptOutcome, Audience,
+    BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders, MayReceive, MayServe, MayShow,
+    NodeAtAnswer, NodeRoute, ObjectId, Page, PeerRef, PlanStep, PortError, Published, PutOutcome,
+    ReadAnswer, RefusalName, RouteAnswer, RouteWait, RowId, Statement, StatementId, StorePort,
+    WaitKind, WriteOutcome,
 };
 
 /// The most statements the engine serves in one page, less one, so a page
 /// of that size can ask for one more and learn whether the feed goes on.
 const PAGE_CAP: usize = 999;
 
+/// The fixed token of an audience read the engine does not answer.
+pub const AUDIENCE_UNDECIDED: &str = "audience_undecided";
+/// The fixed token of an audience read that waits on rows.
+pub const AUDIENCE_WAITING: &str = "audience_waiting_on_rows";
+/// The fixed token of a statement the store does not hold.
+pub const AUDIENCE_NOT_HELD: &str = "audience_statement_not_held";
+
+/// What the admission set of a route came to.
+enum Closure {
+    Route(Box<NodeRoute>),
+    Unusable,
+    NoRoute,
+    Contested(usize),
+    Wait(RouteWait),
+    TooLarge,
+}
+
+/// The fixed token of a route read that found the own route's admission set
+/// over the hello bound (never truncated).
+pub use super::ROUTE_ADMISSION_TOO_LARGE;
+
+/// The fixed token of an own route whose set depends on rows this node
+/// itself lacks.
+pub const ROUTE_ADMISSION_LACKS: &str = "route_admission_set_lacks";
+
+/// Map the engine's admission set to the port's route. A set whose `lacks`
+/// is non-empty is the wait, never a half closure. A route row with no
+/// transit key is unusable.
+fn closure_of_set(r: &EngineNodeRoute, set: &AdmissionSet) -> Closure {
+    if !set.lacks.is_empty() {
+        return Closure::Wait(RouteWait {
+            token: ROUTE_ADMISSION_LACKS,
+            count: set.lacks.len(),
+        });
+    }
+    let statements: Vec<Statement> = set
+        .statements
+        .iter()
+        .map(|i| Statement {
+            statement_id: StatementId(i.statement_id),
+            row_id: RowId(i.row.0),
+            bytes: Arc::from(&i.bytes[..]),
+        })
+        .collect();
+    match port_route(r, statements) {
+        Some(route) => Closure::Route(Box::new(route)),
+        None => Closure::Unusable,
+    }
+}
+
+/// Map the engine's refusal to build the set. No route, a contest, an
+/// undecided answer and a carried-through wait keep their kind; too large is
+/// its own answer; a failed read is a port error.
+fn closure_of_hello_error(e: &HelloError) -> Result<Closure, PortError> {
+    Ok(match e {
+        HelloError::NoRoute => Closure::NoRoute,
+        HelloError::Contested(rows) => Closure::Contested(rows.len()),
+        HelloError::Undecided(_) => Closure::Wait(RouteWait {
+            token: "undecided",
+            count: 1,
+        }),
+        HelloError::TooLarge { .. } => Closure::TooLarge,
+        HelloError::Route(re) => match route_wait_of(re) {
+            Some(w) => Closure::Wait(w),
+            None => return Err(route_read_error(re)),
+        },
+        HelloError::Directory(d) => return Err(port_error(d)),
+        other => return Err(PortError::Corrupt(format!("route admission set: {other}"))),
+    })
+}
+
+/// The fixed token of a route row that carries no transit key.
+pub const ROUTE_NO_TRANSIT_KEY: &str = "route_no_transit_key";
+
 /// The store port over a real engine.
 pub struct PersistStore {
     engine: Arc<Engine>,
+    anchor: Option<Anchor>,
     non_row_skipped: AtomicU64,
     route_contested: AtomicU64,
+    route_unusable: AtomicU64,
+    audience_waits: AtomicU64,
+    audience_lacks: AtomicU64,
+    cited_other: AtomicU64,
+    hello_objects_named: AtomicU64,
+    uncounted: AtomicU64,
     destination_ambiguous: AtomicU64,
 }
 
@@ -70,6 +164,21 @@ pub struct PersistCounters {
     pub store_port_feed_non_row_skipped: u64,
     /// Route reads that found contested rows. Never resolved to one.
     pub store_port_route_contested: u64,
+    /// Route reads that found a route row with no transit key.
+    pub store_port_route_unusable: u64,
+    /// Audience reads answered as a wait (undecided or waiting on rows).
+    pub store_port_audience_waits: u64,
+    /// Rows those waits named, in all.
+    pub store_port_audience_lacks: u64,
+    /// Rows an accord bundle cites that are neither a key record nor a route
+    /// binding. The port's accord type has no field for them.
+    pub store_port_accord_cited_other: u64,
+    /// Signed objects an own route's admission set names (not sendable as
+    /// rows). Expected 0 for a plain node.
+    pub store_port_hello_objects_named: u64,
+    /// Held bundles the engine left out of an accord set because they do not
+    /// count on this node (counted per read).
+    pub store_port_accord_uncounted: u64,
     /// Destination reads that found more than one node. Never picked.
     pub store_port_destination_ambiguous: u64,
 }
@@ -79,10 +188,30 @@ impl PersistStore {
     pub fn new(engine: Arc<Engine>) -> Self {
         Self {
             engine,
+            anchor: None,
             non_row_skipped: AtomicU64::new(0),
             route_contested: AtomicU64::new(0),
+            route_unusable: AtomicU64::new(0),
+            audience_waits: AtomicU64::new(0),
+            audience_lacks: AtomicU64::new(0),
+            cited_other: AtomicU64::new(0),
+            hello_objects_named: AtomicU64::new(0),
+            uncounted: AtomicU64::new(0),
             destination_ambiguous: AtomicU64::new(0),
         }
+    }
+
+    /// Set the trust anchor the host configures for a first genesis bundle.
+    ///
+    /// **Trust root.** The anchor is NEVER taken from a peer's frame. It is set
+    /// here, by the host, at construction, and defaults to none. For anything
+    /// received from a peer, [`Self::apply_object_impl`] passes this anchor if
+    /// the host set one, else none. With none, a genesis bundle is admitted
+    /// only as the successor of a bundle the node already holds.
+    #[must_use]
+    pub fn with_anchor(mut self, anchor: Anchor) -> Self {
+        self.anchor = Some(anchor);
+        self
     }
 
     /// A copy of the adapter's counters.
@@ -90,6 +219,12 @@ impl PersistStore {
         PersistCounters {
             store_port_feed_non_row_skipped: self.non_row_skipped.load(Ordering::Relaxed),
             store_port_route_contested: self.route_contested.load(Ordering::Relaxed),
+            store_port_route_unusable: self.route_unusable.load(Ordering::Relaxed),
+            store_port_audience_waits: self.audience_waits.load(Ordering::Relaxed),
+            store_port_audience_lacks: self.audience_lacks.load(Ordering::Relaxed),
+            store_port_accord_cited_other: self.cited_other.load(Ordering::Relaxed),
+            store_port_hello_objects_named: self.hello_objects_named.load(Ordering::Relaxed),
+            store_port_accord_uncounted: self.uncounted.load(Ordering::Relaxed),
             store_port_destination_ambiguous: self.destination_ambiguous.load(Ordering::Relaxed),
         }
     }
@@ -165,61 +300,6 @@ impl SealedKv {
     }
 }
 
-/// What the engine's `node_route` read will answer, one to one with the rule
-/// engine (not built at the pinned rev; a stand-in for hand-built values).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RouteReading {
-    /// The route in force.
-    InForce(NodeRoute),
-    /// The route a seat pins.
-    Pinned(NodeRoute),
-    /// Several rows contest the route; the engine does not pick.
-    Contested(Vec<RowId>),
-    /// No route held.
-    None,
-    /// The rule engine cannot decide until this row is held.
-    Undecided(RowId),
-}
-
-/// The port's answer to "what is this node's route". `Waiting` is a wait,
-/// never "none".
-///
-/// Integration: `StorePort::node_route` returns
-/// `Result<RouteAnswer, PortError>` instead of `Result<Option<NodeRoute>, _>`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RouteAnswer {
-    /// A route to use; `pinned` says a seat pins it, so it can be checked.
-    Usable {
-        /// The route.
-        route: NodeRoute,
-        /// Whether it is the pinned one.
-        pinned: bool,
-    },
-    /// No route is held.
-    NoRoute,
-    /// Several rows contest it; none was chosen.
-    Contested,
-    /// Waiting on a row to be held.
-    Waiting(WaitKind),
-}
-
-/// The nodes in force at a destination hash, as the engine will list them.
-pub type NodeAtReading = Vec<PeerRef>;
-
-/// The port's answer to "which node is at this destination".
-///
-/// Integration: `StorePort::node_at` returns `Result<NodeAtAnswer, PortError>`
-/// instead of `Result<Option<PeerRef>, _>`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NodeAtAnswer {
-    /// No node is in force there.
-    None,
-    /// Exactly one.
-    One(PeerRef),
-    /// More than one (the count); none was chosen.
-    Ambiguous(usize),
-}
-
 /// What the engine's `room_member(room, key)` read will answer (a stand-in
 /// for hand-built values).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,36 +343,209 @@ pub enum RoomMember {
     Waiting(Vec<WaitKind>),
 }
 
-/// Map a route read; `Contested` is counted and never resolved to one row.
-pub fn route_from(r: RouteReading, contested: &AtomicU64) -> RouteAnswer {
-    match r {
-        RouteReading::InForce(route) => RouteAnswer::Usable {
+/// What a route read means for the port, before the route's statements are
+/// fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteClass {
+    /// A usable route (`pinned`: the seat's binding).
+    Usable {
+        /// The engine's route.
+        route: Box<EngineNodeRoute>,
+        /// Whether a seat pins it.
+        pinned: bool,
+    },
+    /// No route in force.
+    NoRoute,
+    /// This many bindings contest it; none is usable.
+    Contested(usize),
+    /// The engine cannot say yet.
+    Waiting(RouteWait),
+}
+
+/// Classify the rule engine's answer one to one. Nothing is picked.
+pub fn route_class(a: EngineRoute) -> RouteClass {
+    match a {
+        EngineRoute::None => RouteClass::NoRoute,
+        EngineRoute::InForce(_, route) => RouteClass::Usable {
             route,
             pinned: false,
         },
-        RouteReading::Pinned(route) => RouteAnswer::Usable {
+        EngineRoute::Pinned(_, route) => RouteClass::Usable {
             route,
             pinned: true,
         },
-        RouteReading::Contested(_) => {
-            contested.fetch_add(1, Ordering::Relaxed);
-            RouteAnswer::Contested
-        }
-        RouteReading::None => RouteAnswer::NoRoute,
-        RouteReading::Undecided(row) => RouteAnswer::Waiting(WaitKind::MissingRow(row)),
+        EngineRoute::Contested(rows) => RouteClass::Contested(rows.len()),
+        EngineRoute::Undecided(_) => RouteClass::Waiting(RouteWait {
+            token: "undecided",
+            count: 1,
+        }),
     }
 }
 
-/// Map a destination read; more than one node is counted and never picked.
-pub fn node_at_from(mut nodes: NodeAtReading, ambiguous: &AtomicU64) -> NodeAtAnswer {
-    match nodes.len() {
+/// A route-read error that is a wait, as a fixed token and a count; `None`
+/// when it is a failure.
+pub fn route_wait_of(e: &RouteReadError) -> Option<RouteWait> {
+    match e {
+        RouteReadError::Waiting { lacks } => Some(RouteWait {
+            token: "waiting_on_rows",
+            count: lacks.len(),
+        }),
+        RouteReadError::Undecided { row, .. } => Some(RouteWait {
+            token: "undecided",
+            count: usize::from(row.is_some()),
+        }),
+        _ => None,
+    }
+}
+
+fn read_error(e: &ReadError) -> PortError {
+    match e {
+        ReadError::Directory(d) => port_error(d),
+        other => PortError::Corrupt(format!("route read: {other}")),
+    }
+}
+
+fn route_read_error(e: &RouteReadError) -> PortError {
+    match e {
+        RouteReadError::Read(r) => read_error(r),
+        other => PortError::Corrupt(format!("route read: {other}")),
+    }
+}
+
+/// Map the engine's nodes-at-a-destination answer. A node that waits makes
+/// the whole answer a wait (it might also be at the destination); more than
+/// one node in force is `Ambiguous` and counted, never picked. Nodes whose
+/// bindings are contested are not usable and are not named.
+pub fn nodes_answer(n: &NodesAt, ambiguous: &AtomicU64) -> NodeAtAnswer {
+    if !n.undecided.is_empty() {
+        return NodeAtAnswer::Waiting(RouteWait {
+            token: "undecided",
+            count: n.undecided.len(),
+        });
+    }
+    let mut peers: Vec<PeerRef> = n
+        .in_force
+        .iter()
+        .map(|h| PeerRef::new(&h.node_key))
+        .collect();
+    peers.sort();
+    peers.dedup();
+    match peers.len() {
         0 => NodeAtAnswer::None,
-        1 => nodes.pop().map_or(NodeAtAnswer::None, NodeAtAnswer::One),
-        n => {
+        1 => NodeAtAnswer::One(peers.remove(0)),
+        _ => {
             ambiguous.fetch_add(1, Ordering::Relaxed);
-            NodeAtAnswer::Ambiguous(n)
+            NodeAtAnswer::Ambiguous(peers)
         }
     }
+}
+
+/// The nodes a page of route changes names, once each, in feed order.
+pub fn changed_peers(changes: &[(EngineRowId, RouteChange)]) -> Vec<PeerRef> {
+    let mut out: Vec<PeerRef> = Vec::new();
+    for (_, c) in changes {
+        let key = match c {
+            RouteChange::Published { node_key }
+            | RouteChange::Superseded { node_key, .. }
+            | RouteChange::Withdrawn { node_key, .. } => node_key,
+        };
+        let p = PeerRef::new(key);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Map the engine's audience answer. There is no `No` in this version and
+/// none is made: an answer the engine does not give is a wait, by a fixed
+/// token. The count is how many rows a wait named (0 otherwise); the engine's
+/// `why` and the row ids are not kept.
+pub fn may_receive_from(a: &EngineMayReceive) -> (MayReceive, usize) {
+    match a {
+        EngineMayReceive::Yes => (MayReceive::Yes, 0),
+        EngineMayReceive::Undecided { .. } => (
+            MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_UNDECIDED))),
+            0,
+        ),
+        EngineMayReceive::Waiting { lacks } => (
+            MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_WAITING))),
+            lacks.len(),
+        ),
+    }
+}
+
+fn audience_error(e: &AudienceError) -> PortError {
+    match e {
+        AudienceError::Gather(ciris_persist::ask::rows::Error::Directory(d)) => port_error(d),
+        other => PortError::Corrupt(format!("audience read: {other}")),
+    }
+}
+
+/// The fixed token for an accord item's kind (telemetry only).
+fn kind_token(k: AccordKind) -> &'static str {
+    match k {
+        AccordKind::Bundle => "bundle",
+        AccordKind::CitedRecord => "cited_record",
+        AccordKind::CitedBinding => "cited_binding",
+        AccordKind::AccordRow => "accord_row",
+    }
+}
+
+/// Map the engine's accord set onto the port's. Order and bytes are kept as
+/// given; a bundle statement carries its object id and no row id. The counts
+/// (`not_included`, `lacks`, `cited_other`) are counts only. `uncounted`
+/// (held bundles that do not count on this node, left out of the items by the
+/// engine) has no port field: it is counted by the adapter, not carried.
+pub fn accord_out(
+    set: &AccordSet,
+    cited_other: &AtomicU64,
+    uncounted: &AtomicU64,
+) -> PortAccordSet {
+    cited_other.fetch_add(set.cited_other.len() as u64, Ordering::Relaxed);
+    uncounted.fetch_add(set.uncounted.len() as u64, Ordering::Relaxed);
+    PortAccordSet {
+        items: set
+            .items
+            .iter()
+            .map(|i| PortAccordItem {
+                statement_id: StatementId(i.statement_id),
+                row_id: i.row.map(|r| RowId(r.0)),
+                object_id: i.object_id.map(|o| ObjectId(o.0)),
+                bytes: Arc::from(&i.bytes[..]),
+                rank: i.rank,
+                kind: Arc::from(kind_token(i.kind)),
+            })
+            .collect(),
+        truncated: set.truncated,
+        not_included_count: set.not_included_count,
+        not_included: set.not_included_count,
+        lacks: set.lacks.len(),
+        cited_other: set.cited_other.len(),
+    }
+}
+
+fn accord_error(e: &AccordError) -> PortError {
+    match e {
+        AccordError::Directory(d) => port_error(d),
+        other => PortError::Corrupt(format!("accord set: {other}")),
+    }
+}
+
+/// The port's route, from the engine's and the statements it names. `None`
+/// when the row carries no transit key: it is in force but cannot be dialled.
+pub fn port_route(r: &EngineNodeRoute, statements: Vec<Statement>) -> Option<NodeRoute> {
+    let transit = r.transit_xwing_pubkey.clone()?;
+    Some(NodeRoute {
+        reticulum_x25519_pubkey: r.reticulum_x25519_pubkey,
+        reticulum_ed25519_pubkey: r.reticulum_ed25519_pubkey,
+        destination_hash: r.destination_hash,
+        app_name: r.app_name.clone(),
+        aspects: r.aspects.clone(),
+        transit_xwing_pubkey: transit,
+        row_id: RowId(r.row_id.0),
+        statements,
+    })
 }
 
 /// Map a membership read; a wait is never "not a member".
@@ -315,16 +568,6 @@ pub fn member_from(r: MemberReading) -> RoomMember {
 }
 
 impl PersistStore {
-    /// Map a `node_route` read (not wired until the engine answers it).
-    pub fn route_answer(&self, r: RouteReading) -> RouteAnswer {
-        route_from(r, &self.route_contested)
-    }
-
-    /// Map a `node_at` read (not wired until the engine answers it).
-    pub fn node_at_answer(&self, r: NodeAtReading) -> NodeAtAnswer {
-        node_at_from(r, &self.destination_ambiguous)
-    }
-
     /// The membership of a key in a room. Not built at this pin.
     pub async fn room_member_impl(
         &self,
@@ -332,6 +575,30 @@ impl PersistStore {
         _key: &[u8; 32],
     ) -> Result<RoomMember, PortError> {
         unavailable("room_member")
+    }
+}
+
+/// What the genesis door's answer is. `Admitted` only when the engine PLACED
+/// a bundle (Verify read it Valid). An `Ok` that placed nothing is not an
+/// admission: the first bundle not placed is a wait when it waits on a row
+/// or its predecessor, else a terminal refusal under the engine's own token
+/// (for example `genesis_bundle_count_unmet`).
+pub fn admission_outcome(
+    adm: &ciris_persist::federation::edition2::genesis::GenesisAdmission,
+) -> PutOutcome {
+    if !adm.placed.is_empty() {
+        return PutOutcome::Admitted;
+    }
+    match adm.not_placed.first() {
+        Some(np) if np.waiting => wait_outcome(np.token),
+        Some(np) => PutOutcome::Refused {
+            name: RefusalName::new(np.token),
+            retryable: false,
+        },
+        None => PutOutcome::Refused {
+            name: RefusalName::new("genesis_bundle_malformed"),
+            retryable: false,
+        },
     }
 }
 
@@ -424,35 +691,123 @@ fn row_of(bytes: &[u8]) -> Option<RowId> {
     EngineRowId::of_statement(bytes).map(|r| RowId(r.0))
 }
 
-/// The feed item for a served statement; `None` when it is not a row
-/// statement (no row id).
-pub fn feed_item_of(s: &ServedStatement) -> Option<FeedItem> {
-    Some(FeedItem {
-        cursor: Cursor {
-            admitted_us: s.cursor.admitted_us,
-            statement_id: s.cursor.statement_id,
-        },
-        statement_id: StatementId(s.cursor.statement_id),
-        row_id: row_of(&s.bytes)?,
-        // The engine hands back no serving class at this pin: the last class,
-        // "everything else", so no row is served ahead of another by a guess.
-        class: 2,
-    })
+/// The feed item for a served statement, named and classed by the engine's
+/// own `feed_item`. `Ok(None)` when it is a signed object, not a row (it has
+/// no row id and no class); a statement that does not decode is a named
+/// error, never a default class.
+pub fn feed_item_of(s: &ServedStatement) -> Result<Option<FeedItem>, PortError> {
+    match feed_item(&s.bytes) {
+        Ok(fi) => Ok(Some(FeedItem {
+            cursor: Cursor {
+                admitted_us: s.cursor.admitted_us,
+                statement_id: s.cursor.statement_id,
+            },
+            statement_id: StatementId(fi.statement_id),
+            row_id: RowId(fi.row.0),
+            class: fi.class as u8,
+        })),
+        Err(ReadError::NotARowStatement) => Ok(None),
+        Err(e) => Err(PortError::Corrupt(format!(
+            "feed statement {} does not read: {e}",
+            StatementId(s.cursor.statement_id)
+        ))),
+    }
 }
 
 impl PersistStore {
-    /// The node whose route has this destination hash. Not built at this
-    /// pin: the engine has no read from a destination hash to a node, and
-    /// the route decode (`ask::route::route_of`) needs a presented row whose
-    /// liveness (supersedes, withdraws) the rule crate decides, which no
-    /// store read hands back. Never answered from a guess.
+    /// Offer a signed OBJECT (a genesis bundle) received from a peer, whole:
+    /// every statement of it, and optionally the rows it names, in one list.
+    /// The engine admits it in one transaction under the host-configured
+    /// anchor (see [`Self::with_anchor`]) or refuses it by its own token.
+    /// Not yet the trait method: it forwards here when the trait gains
+    /// `apply_object`.
     ///
-    /// The trait's `node_at` forwards here.
-    pub async fn node_at_impl(
+    /// A wait (`federation_attester_key_unknown`) is [`PutOutcome::Waiting`];
+    /// every other refusal is terminal under its own token; a storage failure
+    /// is a [`PortError`]. When every statement is already held the answer is
+    /// `AlreadyHeld` and the engine is not asked.
+    pub async fn apply_object_impl(
         &self,
-        _destination: &[u8; 16],
-    ) -> Result<Option<PeerRef>, PortError> {
-        unavailable("node_at")
+        _from: &PeerRef,
+        statements: &[Arc<[u8]>],
+    ) -> Result<PutOutcome, PortError> {
+        let mut all_held = !statements.is_empty();
+        for st in statements {
+            match statement_id_of(st) {
+                Some(id) if self.has(&StatementId(id)).await? => {}
+                _ => {
+                    all_held = false;
+                    break;
+                }
+            }
+        }
+        if all_held {
+            return Ok(PutOutcome::AlreadyHeld);
+        }
+        let list: Vec<Vec<u8>> = statements.iter().map(|s| s.to_vec()).collect();
+        match self
+            .engine
+            .put_genesis_bundle(&list, self.anchor.as_ref())
+            .await
+        {
+            Ok(adm) => Ok(admission_outcome(&adm)),
+            Err(e) => refusal_from(&e),
+        }
+    }
+
+    /// **The admission set of a route**, one private function. For this
+    /// node's OWN route it is persist's `route_admission_set` read: the
+    /// ordered statements a stranger needs to admit it (the key record(s) and
+    /// whatever the route row names, then the route row), nothing assembled
+    /// here. For another node's route the statements stay what the store
+    /// holds for that route (its row), since only the own hello needs the
+    /// closure. A route row is always the node's own, so an owned node needs
+    /// no special case.
+    async fn admission_set_of_route(
+        &self,
+        r: &EngineNodeRoute,
+        at_ms: i64,
+    ) -> Result<Closure, PortError> {
+        let dir = self.dir();
+        if dir.node_key_id().is_some_and(|k| k == r.node_key) {
+            return match route_admission_set(
+                dir.as_ref(),
+                &r.node_key,
+                at_ms,
+                None,
+                &BTreeSet::new(),
+            )
+            .await
+            {
+                Ok(set) => {
+                    self.hello_objects_named
+                        .fetch_add(set.objects_named.len() as u64, Ordering::Relaxed);
+                    Ok(closure_of_set(r, &set))
+                }
+                Err(e) => closure_of_hello_error(&e),
+            };
+        }
+        let mut statements = Vec::with_capacity(r.statements.len());
+        for st in &r.statements {
+            let Some(bytes) = dir
+                .edition2_statement(&st.statement_id)
+                .await
+                .map_err(|e| port_error(&e))?
+            else {
+                return Err(PortError::Corrupt(
+                    "store_port: a route names a statement the store does not hold".into(),
+                ));
+            };
+            statements.push(Statement {
+                statement_id: StatementId(st.statement_id),
+                row_id: RowId(r.row_id.0),
+                bytes: Arc::from(bytes),
+            });
+        }
+        Ok(match port_route(r, statements) {
+            Some(route) => Closure::Route(Box::new(route)),
+            None => Closure::Unusable,
+        })
     }
 
     async fn finish(&self, r: Result<Mapped, EngineError>) -> Result<PutOutcome, PortError> {
@@ -563,7 +918,7 @@ impl StorePort for PersistStore {
             let reached_end = served.len() <= room;
             for s in served.iter().take(room) {
                 from = Some(s.cursor);
-                match feed_item_of(s) {
+                match feed_item_of(s)? {
                     Some(item) => items.push(item),
                     None => {
                         self.non_row_skipped.fetch_add(1, Ordering::Relaxed);
@@ -588,12 +943,37 @@ impl StorePort for PersistStore {
         Ok(held.map(|h| WaitKind::Other(Arc::from(h.reason.as_str()))))
     }
 
-    async fn may_receive(
-        &self,
-        _peer: &PeerRef,
-        _id: &StatementId,
-    ) -> Result<MayReceive, PortError> {
-        unavailable("may_receive")
+    async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError> {
+        // The engine's read is per row; the port asks per statement.
+        let Some(bytes) = self
+            .dir()
+            .edition2_statement(&id.0)
+            .await
+            .map_err(|e| port_error(&e))?
+        else {
+            return Ok(MayReceive::Waiting(WaitKind::Other(Arc::from(
+                AUDIENCE_NOT_HELD,
+            ))));
+        };
+        let Some(row) = row_of(&bytes) else {
+            // A signed object has no placement; the engine says so as an
+            // undecided answer, so it is asked the same way below.
+            self.audience_waits.fetch_add(1, Ordering::Relaxed);
+            return Ok(MayReceive::Waiting(WaitKind::Other(Arc::from(
+                AUDIENCE_UNDECIDED,
+            ))));
+        };
+        let dir = self.dir();
+        let ans = engine_may_receive(dir.as_ref(), &EngineRowId(row.0), &peer.0.to_string())
+            .await
+            .map_err(|e| audience_error(&e))?;
+        let (out, lacks) = may_receive_from(&ans);
+        if matches!(out, MayReceive::Waiting(_)) {
+            self.audience_waits.fetch_add(1, Ordering::Relaxed);
+            self.audience_lacks
+                .fetch_add(lacks as u64, Ordering::Relaxed);
+        }
+        Ok(out)
     }
 
     async fn may_show_address(&self, _peer: &PeerRef) -> Result<MayShow, PortError> {
@@ -703,20 +1083,98 @@ impl StorePort for PersistStore {
         Ok(Some((StatementId(s), RowId(r.0))))
     }
 
-    async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
-        self.node_at_impl(destination).await
+    async fn accord_set(
+        &self,
+        max_statements: usize,
+        max_bytes: usize,
+    ) -> Result<PortAccordSet, PortError> {
+        let dir = self.dir();
+        let set = accord_set(dir.as_ref(), max_statements, max_bytes)
+            .await
+            .map_err(|e| accord_error(&e))?;
+        Ok(accord_out(&set, &self.cited_other, &self.uncounted))
     }
 
-    async fn node_route(&self, _node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
-        unavailable("node_route")
+    async fn apply_object(
+        &self,
+        from: &PeerRef,
+        statements: &[Arc<[u8]>],
+    ) -> Result<PutOutcome, PortError> {
+        self.apply_object_impl(from, statements).await
+    }
+
+    async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError> {
+        let dir = self.dir();
+        match route_of_node(dir.as_ref(), &node.0, at_ms, None).await {
+            Ok(a) => match route_class(a) {
+                RouteClass::Usable { route, pinned } => {
+                    match self.admission_set_of_route(&route, at_ms).await? {
+                        Closure::Route(route) => Ok(RouteAnswer::Usable {
+                            route: *route,
+                            pinned,
+                        }),
+                        Closure::Unusable => {
+                            self.route_unusable.fetch_add(1, Ordering::Relaxed);
+                            Ok(RouteAnswer::Unusable(ROUTE_NO_TRANSIT_KEY))
+                        }
+                        Closure::Wait(w) => Ok(RouteAnswer::Waiting(w)),
+                        Closure::NoRoute => Ok(RouteAnswer::NoRoute),
+                        Closure::Contested(n) => {
+                            self.route_contested.fetch_add(1, Ordering::Relaxed);
+                            Ok(RouteAnswer::Contested(n))
+                        }
+                        Closure::TooLarge => Ok(RouteAnswer::Unusable(ROUTE_ADMISSION_TOO_LARGE)),
+                    }
+                }
+                RouteClass::NoRoute => Ok(RouteAnswer::NoRoute),
+                RouteClass::Contested(n) => {
+                    self.route_contested.fetch_add(1, Ordering::Relaxed);
+                    Ok(RouteAnswer::Contested(n))
+                }
+                RouteClass::Waiting(w) => Ok(RouteAnswer::Waiting(w)),
+            },
+            Err(e) => route_wait_of(&e).map_or_else(
+                || Err(route_read_error(&e)),
+                |w| Ok(RouteAnswer::Waiting(w)),
+            ),
+        }
+    }
+
+    async fn node_at(&self, destination: &[u8; 16], at_ms: i64) -> Result<NodeAtAnswer, PortError> {
+        let dir = self.dir();
+        match nodes_at(dir.as_ref(), *destination, at_ms, None).await {
+            Ok(n) => Ok(nodes_answer(&n, &self.destination_ambiguous)),
+            Err(e) => route_wait_of(&e).map_or_else(
+                || Err(route_read_error(&e)),
+                |w| Ok(NodeAtAnswer::Waiting(w)),
+            ),
+        }
     }
 
     async fn routes_changed_since(
         &self,
-        _cursor: Option<Cursor>,
-        _limit: usize,
+        cursor: Option<Cursor>,
+        limit: usize,
     ) -> Result<(Vec<PeerRef>, Option<Cursor>), PortError> {
-        unavailable("routes_changed_since")
+        let from = cursor.map(|c| StatementCursor {
+            admitted_us: c.admitted_us,
+            statement_id: c.statement_id,
+        });
+        let page = node_routes_changed_since(
+            self.dir().as_ref(),
+            from.as_ref(),
+            u32::try_from(limit).unwrap_or(u32::MAX),
+        )
+        .await
+        .map_err(|e| read_error(&e))?;
+        let next = page
+            .next
+            .map(|c| Cursor {
+                admitted_us: c.admitted_us,
+                statement_id: c.statement_id,
+            })
+            .or(cursor);
+        Ok((changed_peers(&page.changes), next))
     }
 }
 
@@ -817,7 +1275,7 @@ mod store_port_persist_tests {
             },
             bytes: vec![0xde, 0xad],
         };
-        assert!(feed_item_of(&junk).is_none());
+        assert!(feed_item_of(&junk).unwrap().is_none());
         assert!(row_of(&[0xde, 0xad]).is_none());
     }
 
@@ -843,64 +1301,337 @@ mod store_port_persist_tests {
         ));
     }
 
-    fn route(n: u8) -> NodeRoute {
-        NodeRoute {
+    fn engine_route(n: u8, transit: bool) -> EngineNodeRoute {
+        EngineNodeRoute {
+            node_key: format!("node-{n}"),
+            identity: "id".into(),
+            device_class: "server".into(),
             reticulum_x25519_pubkey: [n; 32],
             reticulum_ed25519_pubkey: [n; 32],
             destination_hash: [n; 16],
             app_name: "a".into(),
-            aspects: vec![],
-            transit_xwing_pubkey: Box::new([n; 1216]),
-            row_id: RowId([n; 32]),
+            aspects: vec!["x".into()],
+            transit_xwing_pubkey: transit.then(|| Box::new([n; 1216])),
+            onion_hop_xwing_pubkey: None,
+            onion_relay_opt_out: false,
+            hop_key_ignored_under_opt_out: false,
+            onion_relay_malformed: false,
+            dial_hints: None,
+            dial_hints_malformed: false,
+            head: EngineRowId([0; 32]),
+            row_id: EngineRowId([n; 32]),
             statements: vec![],
+            asserted_at_ms: 0,
+            valid_until_ms: None,
         }
     }
 
     /// Breaks if a contested route is picked, an undecided one is read as
     /// none, or a pinned route loses its flag.
     #[test]
-    fn store_port_persist_route_reading_maps_one_to_one() {
-        let n = AtomicU64::new(0);
+    fn store_port_persist_route_answer_maps_one_to_one() {
+        let r = || Box::new(engine_route(1, true));
+        let id = EngineRowId([5; 32]);
         assert_eq!(
-            route_from(RouteReading::InForce(route(1)), &n),
-            RouteAnswer::Usable {
-                route: route(1),
+            route_class(EngineRoute::InForce(id, r())),
+            RouteClass::Usable {
+                route: r(),
                 pinned: false
             }
         );
         assert_eq!(
-            route_from(RouteReading::Pinned(route(2)), &n),
-            RouteAnswer::Usable {
-                route: route(2),
+            route_class(EngineRoute::Pinned(id, r())),
+            RouteClass::Usable {
+                route: r(),
                 pinned: true
             }
         );
-        assert_eq!(route_from(RouteReading::None, &n), RouteAnswer::NoRoute);
+        assert_eq!(route_class(EngineRoute::None), RouteClass::NoRoute);
         assert_eq!(
-            route_from(RouteReading::Undecided(RowId([9; 32])), &n),
-            RouteAnswer::Waiting(WaitKind::MissingRow(RowId([9; 32])))
+            route_class(EngineRoute::Contested([id, EngineRowId([6; 32])].into())),
+            RouteClass::Contested(2)
         );
-        assert_eq!(n.load(Ordering::Relaxed), 0);
-        let c = RouteReading::Contested(vec![RowId([1; 32]), RowId([2; 32])]);
-        assert_eq!(route_from(c.clone(), &n), RouteAnswer::Contested);
-        assert_eq!(route_from(c, &n), RouteAnswer::Contested);
-        assert_eq!(n.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            route_class(EngineRoute::Undecided(id)),
+            RouteClass::Waiting(RouteWait {
+                token: "undecided",
+                count: 1
+            })
+        );
+    }
+
+    /// Breaks if a wait error is read as a failure, a failure as a wait, or a
+    /// wait token carries a name.
+    #[test]
+    fn store_port_persist_route_read_waits_are_tokens_and_counts() {
+        let w = RouteReadError::Waiting {
+            lacks: vec![EngineRowId([1; 32]), EngineRowId([2; 32])],
+        };
+        assert_eq!(
+            route_wait_of(&w),
+            Some(RouteWait {
+                token: "waiting_on_rows",
+                count: 2
+            })
+        );
+        let u = RouteReadError::Undecided {
+            what: "a withdrawal by a stranger".into(),
+            row: None,
+        };
+        assert_eq!(
+            route_wait_of(&u),
+            Some(RouteWait {
+                token: "undecided",
+                count: 0
+            })
+        );
+        let bad = RouteReadError::Present {
+            row: None,
+            why: "x".into(),
+        };
+        assert_eq!(route_wait_of(&bad), None);
+        assert!(matches!(route_read_error(&bad), PortError::Corrupt(_)));
+    }
+
+    /// Breaks if a route without a transit key is given a made-up one.
+    #[test]
+    fn store_port_persist_a_route_without_a_transit_key_has_no_port_route() {
+        assert!(port_route(&engine_route(1, false), vec![]).is_none());
+        let ok = port_route(&engine_route(3, true), vec![]).unwrap();
+        assert_eq!((ok.row_id, ok.destination_hash), (RowId([3; 32]), [3; 16]));
+    }
+
+    fn hit(n: u8) -> ciris_persist::ask::reads::NodeAtHit {
+        ciris_persist::ask::reads::NodeAtHit {
+            node_key: format!("node-{n}"),
+            row: EngineRowId([n; 32]),
+            route: Box::new(engine_route(n, true)),
+            pinned: false,
+        }
     }
 
     /// Breaks if zero, one or many nodes at a destination are mapped wrong,
-    /// or if many are not counted and left unpicked.
+    /// if many are not counted and left unpicked, or if a waiting node is
+    /// read as absent.
     #[test]
-    fn store_port_persist_destination_reading_never_picks() {
-        let n = AtomicU64::new(0);
-        let (a, b) = (PeerRef::new("a"), PeerRef::new("b"));
-        assert_eq!(node_at_from(vec![], &n), NodeAtAnswer::None);
+    fn store_port_persist_destination_answer_never_picks() {
+        let c = AtomicU64::new(0);
+        let mut n = NodesAt::default();
+        assert_eq!(nodes_answer(&n, &c), NodeAtAnswer::None);
+        n.in_force.push(hit(1));
         assert_eq!(
-            node_at_from(vec![a.clone()], &n),
-            NodeAtAnswer::One(a.clone())
+            nodes_answer(&n, &c),
+            NodeAtAnswer::One(PeerRef::new("node-1"))
         );
-        assert_eq!(n.load(Ordering::Relaxed), 0);
-        assert_eq!(node_at_from(vec![a, b], &n), NodeAtAnswer::Ambiguous(2));
-        assert_eq!(n.load(Ordering::Relaxed), 1);
+        assert_eq!(c.load(Ordering::Relaxed), 0);
+        n.in_force.push(hit(2));
+        assert_eq!(
+            nodes_answer(&n, &c),
+            NodeAtAnswer::Ambiguous(vec![PeerRef::new("node-1"), PeerRef::new("node-2")])
+        );
+        assert_eq!(c.load(Ordering::Relaxed), 1);
+        n.undecided.push(("node-3".into(), EngineRowId([9; 32])));
+        assert_eq!(
+            nodes_answer(&n, &c),
+            NodeAtAnswer::Waiting(RouteWait {
+                token: "undecided",
+                count: 1
+            })
+        );
+    }
+
+    /// Breaks if a node changed twice on a page is named twice.
+    #[test]
+    fn store_port_persist_changed_peers_are_named_once() {
+        let id = EngineRowId([1; 32]);
+        let ch = vec![
+            (
+                id,
+                RouteChange::Published {
+                    node_key: "a".into(),
+                },
+            ),
+            (
+                id,
+                RouteChange::Withdrawn {
+                    node_key: "b".into(),
+                    target: id,
+                },
+            ),
+            (
+                id,
+                RouteChange::Superseded {
+                    node_key: "a".into(),
+                    previous: id,
+                },
+            ),
+        ];
+        assert_eq!(
+            changed_peers(&ch),
+            vec![PeerRef::new("a"), PeerRef::new("b")]
+        );
+    }
+
+    /// Breaks if an audience answer the engine does not give is made up: no
+    /// `No` is ever produced, and a wait carries a fixed token, not text.
+    #[test]
+    fn store_port_persist_audience_answers_are_yes_or_a_wait() {
+        assert_eq!(
+            may_receive_from(&EngineMayReceive::Yes),
+            (MayReceive::Yes, 0)
+        );
+        let (u, n) = may_receive_from(&EngineMayReceive::Undecided {
+            why: "secret words",
+        });
+        assert_eq!(
+            u,
+            MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_UNDECIDED)))
+        );
+        assert_eq!(n, 0);
+        let (w, n) = may_receive_from(&EngineMayReceive::Waiting {
+            lacks: vec![EngineRowId([1; 32]), EngineRowId([2; 32])],
+        });
+        assert_eq!(
+            w,
+            MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_WAITING)))
+        );
+        assert_eq!(n, 2);
+    }
+
+    /// Breaks if the accord set is reordered, a row id invented for a bundle,
+    /// or a count lost.
+    #[test]
+    fn store_port_persist_accord_set_keeps_order_bytes_and_counts() {
+        use ciris_persist::ask::accord::AccordItem;
+        let item = |n: u8, kind: AccordKind, rank: u8, row: bool| AccordItem {
+            statement_id: [n; 32],
+            row: row.then_some(EngineRowId([n; 32])),
+            object_id: (!row).then_some(EngineRowId([n; 32])),
+            bytes: vec![n; 3],
+            kind,
+            rank,
+        };
+        let set = AccordSet {
+            items: vec![
+                item(1, AccordKind::Bundle, 0, false),
+                item(2, AccordKind::CitedRecord, 1, true),
+                item(3, AccordKind::CitedBinding, 1, true),
+            ],
+            truncated: true,
+            not_included: vec![],
+            not_included_count: 4,
+            uncounted: vec![EngineRowId([5; 32])],
+            cited_other: vec![EngineRowId([9; 32])],
+            lacks: vec![EngineRowId([8; 32]), EngineRowId([7; 32])],
+        };
+        let other = AtomicU64::new(0);
+        let unc = AtomicU64::new(0);
+        let out = accord_out(&set, &other, &unc);
+        assert_eq!(unc.load(Ordering::Relaxed), 1);
+        assert_eq!(out.items[0].object_id, Some(ObjectId([1; 32])));
+        assert_eq!(out.items[1].object_id, None);
+        assert_eq!(
+            out.items
+                .iter()
+                .map(|i| i.statement_id.0[0])
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(out.items[0].row_id, None);
+        assert_eq!(out.items[1].row_id, Some(RowId([2; 32])));
+        assert_eq!(&*out.items[2].bytes, &[3, 3, 3]);
+        assert_eq!(
+            out.items.iter().map(|i| &*i.kind).collect::<Vec<_>>(),
+            vec!["bundle", "cited_record", "cited_binding"]
+        );
+        assert_eq!(
+            (out.truncated, out.not_included_count, out.lacks),
+            (true, 4, 2)
+        );
+        assert_eq!(other.load(Ordering::Relaxed), 1);
+    }
+
+    /// Breaks if a refusal to build the own set is mapped to the wrong
+    /// answer: a missing route, a contest, a wait and a too-large set each
+    /// keep their kind and none is truncated or called none.
+    #[test]
+    fn store_port_persist_hello_errors_keep_their_kind() {
+        let id = EngineRowId([3; 32]);
+        assert!(matches!(
+            closure_of_hello_error(&HelloError::NoRoute).unwrap(),
+            Closure::NoRoute
+        ));
+        assert!(matches!(
+            closure_of_hello_error(&HelloError::Contested([id, EngineRowId([4; 32])].into()))
+                .unwrap(),
+            Closure::Contested(2)
+        ));
+        assert!(matches!(
+            closure_of_hello_error(&HelloError::Undecided(id)).unwrap(),
+            Closure::Wait(RouteWait {
+                token: "undecided",
+                count: 1
+            })
+        ));
+        assert!(matches!(
+            closure_of_hello_error(&HelloError::TooLarge {
+                statements: 33,
+                limit: 32
+            })
+            .unwrap(),
+            Closure::TooLarge
+        ));
+        let waiting = HelloError::Route(RouteReadError::Waiting { lacks: vec![id] });
+        assert!(matches!(
+            closure_of_hello_error(&waiting).unwrap(),
+            Closure::Wait(RouteWait {
+                token: "waiting_on_rows",
+                count: 1
+            })
+        ));
+        assert!(closure_of_hello_error(&HelloError::Statement(id)).is_err());
+    }
+
+    /// Breaks if a set that lacks a row it depends on is sent as a half
+    /// closure, or a complete set loses its order or bytes.
+    #[test]
+    fn store_port_persist_a_set_with_lacks_is_a_wait_and_a_whole_set_keeps_order() {
+        use ciris_persist::ask::hello::AdmissionItem;
+        let item = |n: u8| AdmissionItem {
+            statement_id: [n; 32],
+            row: EngineRowId([n; 32]),
+            bytes: vec![n; 2],
+        };
+        let mut set = AdmissionSet {
+            statements: vec![item(1), item(2)],
+            lacks: vec![EngineRowId([9; 32])],
+            objects_named: vec![],
+            route: EngineRowId([2; 32]),
+        };
+        let r = engine_route(2, true);
+        assert!(matches!(
+            closure_of_set(&r, &set),
+            Closure::Wait(RouteWait {
+                token: ROUTE_ADMISSION_LACKS,
+                count: 1
+            })
+        ));
+        set.lacks.clear();
+        let Closure::Route(route) = closure_of_set(&r, &set) else {
+            panic!("a whole set is a route")
+        };
+        assert_eq!(
+            route
+                .statements
+                .iter()
+                .map(|s| s.statement_id.0[0])
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(matches!(
+            closure_of_set(&engine_route(2, false), &set),
+            Closure::Unusable
+        ));
     }
 
     /// Breaks if a wait on rows is read as "not a member", or a member loses

@@ -14,6 +14,7 @@ pub mod driver;
 pub mod frame;
 pub mod gauge;
 pub mod handshake;
+pub mod hidden;
 pub mod join_proof;
 pub mod keys;
 pub mod link;
@@ -34,6 +35,7 @@ mod rns_witness;
 pub mod seal;
 pub mod shape;
 pub mod stall;
+pub mod wire;
 
 pub use gauge::{GateVerdict, Scope, TelemetryEvent};
 pub use node::{Mesh, MeshConfig, MeshHandle};

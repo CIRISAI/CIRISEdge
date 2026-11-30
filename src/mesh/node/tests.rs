@@ -215,7 +215,9 @@ fn config_scaled(
         signer: Arc::new(FakeSigner(key_record.clone())),
         verifier: Arc::new(FakeVerifier),
         own_key_record: Arc::from(key_record),
-        clock: Arc::new(crate::mesh::driver::SystemClock::new()),
+        clock: Arc::new(crate::mesh::driver::SystemClock::with_wall_base(
+            1_700_000_000_000,
+        )),
         announced: true,
         layer_idle_timeout: None,
     }
@@ -1389,5 +1391,32 @@ async fn node_start_refuses_an_idle_timeout_shorter_than_replications_quiet_inte
     assert_eq!(
         MeshError::IdleTimeoutTooShort.token(),
         "mesh_node_idle_timeout_too_short"
+    );
+}
+
+/// Would catch a node that truncates its own hello set: 33 statements are
+/// over the bound, and the start fails by name.
+#[tokio::test]
+async fn node_an_own_hello_set_over_the_bound_refuses_start() {
+    let net = MemNet::new(11);
+    let s = spec(&net, "over", 0x77);
+    let mut route = s.route.clone();
+    route.statements = (0..=crate::mesh::frame::MAX_HELLO_STATEMENTS)
+        .map(|i| {
+            let bytes = format!("stmt-{i}");
+            let (statement_id, row_id) = s.store.ids_for(bytes.as_bytes()).unwrap();
+            Statement {
+                statement_id,
+                row_id,
+                bytes: Arc::from(bytes.as_bytes()),
+            }
+        })
+        .collect();
+    s.store.set_node_route(s.me.clone(), route);
+    let r = Mesh::start(config(&s, s.layer.clone(), vec![])).await;
+    assert!(matches!(r, Err(MeshError::OwnHelloSetOverBound)));
+    assert_eq!(
+        MeshError::OwnHelloSetOverBound.token(),
+        "mesh_node_own_hello_over_bound"
     );
 }

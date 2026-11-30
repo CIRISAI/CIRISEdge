@@ -50,6 +50,130 @@ pub const TOKEN_ACCORD_OBJECT_TOO_LARGE: &str = "mesh_accord_object_too_large";
 /// Count: the store has no accord read; nothing was sent.
 pub const TOKEN_ACCORD_UNAVAILABLE: &str = "mesh_accord_unavailable";
 
+/// Limits of the node-wide accord budget for intake from UNATTRIBUTED links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccordBudgetConfig {
+    /// Not-held accord statements all unattributed sessions together may send
+    /// to the store's door per window.
+    pub statements_per_window: u32,
+    /// Length of a window, in milliseconds.
+    pub window_ms: u64,
+    /// Accord bytes all unattributed sessions together may hold at once (in
+    /// held checks and in buffers of waiting items).
+    pub max_buffered_bytes: usize,
+}
+
+impl Default for AccordBudgetConfig {
+    /// Two full accord sets (128 statements) per 10 s and 4 MiB.
+    fn default() -> Self {
+        Self {
+            statements_per_window: 128,
+            window_ms: 10_000,
+            max_buffered_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+/// The node-wide budget for accord intake from unattributed links, shared by
+/// every such session (`Arc`). A stranger that mints a fresh key per link is
+/// limited per link by the 64-statement, 256 KiB window and node-wide by this.
+/// A pure bookkeeping type: the clock is passed in, every number is bounded.
+///
+/// # Worst case with the defaults
+///
+/// * Door calls (a composite signature check each): at most A = 128 per 10 s
+///   node-wide, from every stranger together, re-offers included (every call to
+///   the door is charged, not only the first offer), that is 12.8 per second. The honest
+///   case costs none: a statement the store already holds never reaches the
+///   door (see `mesh_accord_already_held`).
+/// * Bytes held by accord intake from strangers, all sessions together: at
+///   most 4 MiB (not 512 sessions x 256 KiB = 128 MiB).
+/// * Held checks (`id_of`, a hash, then `has`, a lookup; no signature) are not
+///   charged: at most 64 per link, so about 25.6 links/s x 64 = 1,638 hash and
+///   lookup pairs per second at the node-wide handshake rate. Cheap; bounded.
+///
+/// An attributed link is not charged here: it has a proven key and its own
+/// admission accounting.
+#[derive(Debug)]
+pub struct AccordBudget {
+    cfg: AccordBudgetConfig,
+    inner: std::sync::Mutex<BudgetState>,
+}
+
+#[derive(Debug, Default)]
+struct BudgetState {
+    window: u64,
+    used: u64,
+    bytes: usize,
+}
+
+impl AccordBudget {
+    /// A budget with nothing spent.
+    #[must_use]
+    pub fn new(cfg: AccordBudgetConfig) -> Self {
+        Self {
+            cfg,
+            inner: std::sync::Mutex::new(BudgetState::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BudgetState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Charge `n` statements that are about to go to the door (a first offer or
+    /// a re-offer), in the fixed window of `now_ms`. All or nothing: false means none were charged.
+    pub fn try_charge_statements(&self, now_ms: u64, n: usize) -> bool {
+        let mut g = self.lock();
+        let w = now_ms / self.cfg.window_ms.max(1);
+        if g.window != w {
+            g.window = w;
+            g.used = 0;
+        }
+        let want = g.used.saturating_add(n as u64);
+        if want > u64::from(self.cfg.statements_per_window) {
+            return false;
+        }
+        g.used = want;
+        true
+    }
+
+    /// Reserve `n` bytes of buffer. False means the node-wide bytes are spent.
+    pub fn try_reserve_bytes(&self, n: usize) -> bool {
+        let mut g = self.lock();
+        if g.bytes.saturating_add(n) > self.cfg.max_buffered_bytes {
+            return false;
+        }
+        g.bytes += n;
+        true
+    }
+
+    /// Give back `n` reserved bytes.
+    pub fn release_bytes(&self, n: usize) {
+        let mut g = self.lock();
+        g.bytes = g.bytes.saturating_sub(n);
+    }
+
+    /// Bytes reserved now.
+    #[must_use]
+    pub fn bytes_in_use(&self) -> usize {
+        self.lock().bytes
+    }
+
+    /// Statements charged in the window of `now_ms`.
+    #[must_use]
+    pub fn statements_in_window(&self, now_ms: u64) -> u64 {
+        let g = self.lock();
+        if g.window == now_ms / self.cfg.window_ms.max(1) {
+            g.used
+        } else {
+            0
+        }
+    }
+}
+
 /// What rides, and the numbers to count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccordPlan {

@@ -700,8 +700,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "23.8.1"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.1#3c7237108f600d437d8144203e63f790c209351e"
+version = "23.8.2"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.2#e6b4372eaeb3a0ec532eb7cf641b4a95662134e0"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
@@ -773,13 +773,13 @@ source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.2.2#08028c41a
 
 [[package]]
 name = "ciris-kernel"
-version = "0.5.1"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.5.1#7ef837cd14432c1a9a055bca6e838a8107b95e67"
+version = "0.5.2"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.5.2#522ac1fa5516390c0e147e0cff7763530c307a78"
 
 [[package]]
 name = "ciris-keyring"
-version = "23.8.1"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.1#3c7237108f600d437d8144203e63f790c209351e"
+version = "23.8.2"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.2#e6b4372eaeb3a0ec532eb7cf641b4a95662134e0"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -815,14 +815,14 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "61.4.2"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=76ec0c574b6c7f3c33a587582478e522496a6f44#76ec0c574b6c7f3c33a587582478e522496a6f44"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=654434de6e0e65707f0b53a8923c360a4320fa0c#654434de6e0e65707f0b53a8923c360a4320fa0c"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
  "ciris-crypto",
  "ciris-kernel 0.2.2",
- "ciris-kernel 0.5.1",
+ "ciris-kernel 0.5.2",
  "ciris-keyring",
  "ciris-verify-core",
  "ed25519-dalek",
@@ -851,8 +851,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-core"
-version = "23.8.1"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.1#3c7237108f600d437d8144203e63f790c209351e"
+version = "23.8.2"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.2#e6b4372eaeb3a0ec532eb7cf641b4a95662134e0"
 dependencies = [
  "android_system_properties",
  "async-trait",

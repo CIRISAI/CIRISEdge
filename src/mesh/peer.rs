@@ -129,6 +129,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
 use super::admit::{Admission, AdmitAction, AdmitConfig, AdmitEvent};
+use super::driver::Clock;
 use super::frame::{
     is_mesh_frame, EncodeError, Frame, HelloStatement, RowId as FrameRowId, HELLO_MAGIC,
 };
@@ -144,7 +145,9 @@ use super::media::{
 };
 use super::metrics::Recorder;
 use super::seal::{Lane, LinkSeal, SealError};
-use crate::store_port::{PeerRef, PortError, PutOutcome, RowId, StorePort};
+use crate::store_port::{
+    NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
+};
 
 /// Magic of the link-open frame.
 pub const LINK_OPEN_MAGIC: [u8; 4] = *b"CLNK";
@@ -1631,19 +1634,30 @@ enum Owned {
 pub async fn answer_query(
     store: &dyn StorePort,
     q: StoreQuery,
+    at_ms: i64,
 ) -> (StoreAnswer, Vec<&'static str>) {
     let mut extra = Vec::new();
     let answer = match q {
-        StoreQuery::Resolve { destination } => match store.node_at(&destination).await {
-            Ok(Some(node)) => StoreAnswer::Resolved(route_of(store, &node, &mut extra).await),
-            Ok(None) => StoreAnswer::Resolved(None),
+        StoreQuery::Resolve { destination } => match store.node_at(&destination, at_ms).await {
+            Ok(NodeAtAnswer::One(node)) => {
+                StoreAnswer::Resolved(route_of(store, &node, at_ms, &mut extra).await)
+            }
+            Ok(NodeAtAnswer::None) => StoreAnswer::Resolved(None),
+            Ok(NodeAtAnswer::Ambiguous(_)) => {
+                extra.push("mesh_peer_destination_ambiguous");
+                StoreAnswer::Resolved(None)
+            }
+            Ok(NodeAtAnswer::Waiting(_)) => {
+                extra.push("mesh_peer_route_waiting");
+                StoreAnswer::Resolved(None)
+            }
             Err(_) => {
                 extra.push("mesh_peer_store_unavailable");
                 StoreAnswer::Resolved(None)
             }
         },
         StoreQuery::Route { node } => {
-            StoreAnswer::Resolved(route_of(store, &node, &mut extra).await)
+            StoreAnswer::Resolved(route_of(store, &node, at_ms, &mut extra).await)
         }
         StoreQuery::Apply { from, rows } => {
             let mut tokens = Vec::with_capacity(rows.len());
@@ -1668,15 +1682,28 @@ pub async fn answer_query(
 async fn route_of(
     store: &dyn StorePort,
     node: &PeerRef,
+    at_ms: i64,
     extra: &mut Vec<&'static str>,
 ) -> Option<ResolvedRoute> {
-    match store.node_route(node).await {
-        Ok(Some(r)) => Some(ResolvedRoute {
+    match store.node_route(node, at_ms).await {
+        Ok(RouteAnswer::Usable { route: r, .. }) => Some(ResolvedRoute {
             peer: node.clone(),
             destination_hash: r.destination_hash,
             transit: r.transit_xwing_pubkey,
         }),
-        Ok(None) => None,
+        Ok(RouteAnswer::NoRoute) => None,
+        Ok(RouteAnswer::Contested(_)) => {
+            extra.push("mesh_peer_route_contested");
+            None
+        }
+        Ok(RouteAnswer::Waiting(_)) => {
+            extra.push("mesh_peer_route_waiting");
+            None
+        }
+        Ok(RouteAnswer::Unusable(_)) => {
+            extra.push("mesh_peer_route_unusable");
+            None
+        }
         Err(_) => {
             extra.push("mesh_peer_store_unavailable");
             None
@@ -1693,6 +1720,7 @@ pub async fn run_links(
     layer: Arc<dyn LinkLayer>,
     store: Arc<dyn StorePort>,
     up: mpsc::Sender<LinkUp>,
+    wall: Arc<dyn Clock>,
 ) -> Result<(), RunError> {
     run_links_with(
         node,
@@ -1701,6 +1729,7 @@ pub async fn run_links(
         up,
         SessionConfig::default(),
         Arc::new(PeerStats::default()),
+        wall,
     )
     .await
 }
@@ -1721,8 +1750,17 @@ pub async fn run_links_with(
     up: mpsc::Sender<LinkUp>,
     cfg: SessionConfig,
     stats: Arc<PeerStats>,
+    wall: Arc<dyn Clock>,
 ) -> Result<(), RunError> {
-    run_links_full(node, layer, store, up, cfg, stats, RunOptions::default()).await
+    let opts = RunOptions {
+        wall,
+        notes: None,
+        shutdown: None,
+        events: None,
+        datagrams: None,
+        admit: None,
+    };
+    run_links_full(node, layer, store, up, cfg, stats, opts).await
 }
 
 /// Something the link loop tells the caller besides keyed links.
@@ -1743,8 +1781,10 @@ pub enum LinkNote {
 }
 
 /// Optional wiring for [`run_links_full`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RunOptions {
+    /// The clock a route read takes its wall instant from.
+    pub wall: Arc<dyn Clock>,
     /// Where to send what the dial policy needs: announces and raw closes.
     /// A full channel loses a note; an announce repeats, and a lost raw close
     /// only delays a redial.
@@ -1780,6 +1820,7 @@ pub async fn run_links_full(
     let mut tasks: std::collections::HashMap<LinkHandle, mpsc::Sender<Input>> =
         std::collections::HashMap::new();
     let RunOptions {
+        wall,
         notes,
         shutdown,
         events,
@@ -1859,6 +1900,7 @@ pub async fn run_links_full(
                     adm_attributed: false,
                     adm_started: false,
                     adm_done: false,
+                    wall: wall.clone(),
                 };
                 set.spawn(t.run(initiator, peer_destination, rx));
             }
@@ -1908,7 +1950,9 @@ pub async fn run_links_full(
                 stats.refuse_scoped("mesh_peer_direct_declined", Scope::Link(link));
                 let layer = layer.clone();
                 set.spawn(async move {
-                    let _ = layer.answer_direct(link, false).await;
+                    let _ = layer
+                        .answer_direct(link, super::link::DirectAnswer::Reject)
+                        .await;
                 });
             }
             // The rest of the direct-path surface is not driven here: counted.
@@ -1959,6 +2003,7 @@ struct LinkTask {
     adm_attributed: bool,
     adm_started: bool,
     adm_done: bool,
+    wall: Arc<dyn Clock>,
 }
 
 impl LinkTask {
@@ -2132,7 +2177,7 @@ impl LinkTask {
     }
 
     async fn ask(&self, q: StoreQuery) -> StoreAnswer {
-        let (answer, extra) = answer_query(self.store.as_ref(), q).await;
+        let (answer, extra) = answer_query(self.store.as_ref(), q, self.wall.wall_ms()).await;
         for t in extra {
             self.bump(t);
         }

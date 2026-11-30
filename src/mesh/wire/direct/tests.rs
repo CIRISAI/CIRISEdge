@@ -1,0 +1,525 @@
+//! Tests of the direct-link wire. Run with `-- mesh::wire::direct`.
+//!
+//! Time is tokio's paused clock: `pass(ms)` moves it, and every sleep in the
+//! task fires in order. The link layer is a recording fake.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+
+use super::*;
+use crate::mesh::link::{Destination, DirectFailure, LinkError};
+use crate::store_port::mem::{IdRule, MemStore};
+use crate::store_port::{MayShow, PortError, WaitKind};
+
+#[derive(Debug)]
+struct TClock(tokio::time::Instant);
+
+impl Clock for TClock {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn wall_ms(&self) -> i64 {
+        i64::try_from(self.now_ms()).unwrap_or(i64::MAX)
+    }
+}
+
+struct Fake {
+    calls: Mutex<Vec<String>>,
+    path: Mutex<PathKind>,
+    part: AtomicUsize,
+    propose_fails: AtomicBool,
+}
+
+impl Fake {
+    fn log(&self, s: String) {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(s);
+    }
+}
+
+#[async_trait]
+impl LinkLayer for Fake {
+    async fn dial(&self, _to: &Destination) -> Result<LinkHandle, LinkError> {
+        Err(LinkError::Unreachable)
+    }
+    async fn send(&self, _link: LinkHandle, _bytes: Vec<u8>) -> Result<(), LinkError> {
+        Ok(())
+    }
+    async fn close(&self, _link: LinkHandle) {}
+    fn part_size(&self, _link: LinkHandle) -> usize {
+        self.part.load(Ordering::Relaxed)
+    }
+    async fn announce(&self, _app_data: Vec<u8>) -> Result<(), LinkError> {
+        Ok(())
+    }
+    fn own_destination(&self) -> [u8; 16] {
+        [0; 16]
+    }
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        None
+    }
+    async fn propose_direct(&self, link: LinkHandle) -> Result<(), LinkError> {
+        self.log(format!("propose {}", link.0));
+        if self.propose_fails.load(Ordering::Relaxed) {
+            return Err(LinkError::Layer("cooldown".into()));
+        }
+        Ok(())
+    }
+    async fn answer_direct(
+        &self,
+        link: LinkHandle,
+        accept: crate::mesh::link::DirectAnswer,
+    ) -> Result<(), LinkError> {
+        let accept = accept == crate::mesh::link::DirectAnswer::Accept;
+        self.log(format!("answer {} {accept}", link.0));
+        Ok(())
+    }
+    async fn retire_direct(&self, link: LinkHandle) -> Result<(), LinkError> {
+        self.log(format!("retire {}", link.0));
+        Ok(())
+    }
+    fn set_escalation(&self, link: LinkHandle, allowed: bool) {
+        self.log(format!("escalation {} {allowed}", link.0));
+    }
+    fn set_upgrade_guard(&self, link: LinkHandle, on: bool) {
+        self.log(format!("guard {} {on}", link.0));
+    }
+    fn path_of(&self, _link: LinkHandle, _peer: [u8; 16]) -> PathKind {
+        *self
+            .path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct Rig {
+    wire: DirectWire,
+    layer: Arc<Fake>,
+    store: Arc<MemStore>,
+    notices: mpsc::Receiver<DirectNotice>,
+    counts: Arc<Mutex<Vec<&'static str>>>,
+    _shutdown: watch::Sender<bool>,
+}
+
+const FWD: PathKind = PathKind::Forwarded { hops: 3 };
+const DEST: [u8; 16] = [9; 16];
+
+fn peer(n: u8) -> PeerRef {
+    PeerRef::new(&format!("urn:test:peer:{n}"))
+}
+
+fn link(n: u64) -> LinkHandle {
+    LinkHandle(n)
+}
+
+fn rig(core: DirectConfig, path: PathKind) -> Rig {
+    let layer = Arc::new(Fake {
+        calls: Mutex::new(Vec::new()),
+        path: Mutex::new(path),
+        part: AtomicUsize::new(1_321),
+        propose_fails: AtomicBool::new(false),
+    });
+    let store = Arc::new(MemStore::new(IdRule::Sha256));
+    let counts: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&counts);
+    let count: CountFn = Arc::new(move |t| {
+        sink.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(t);
+    });
+    let (notice_tx, notices) = mpsc::channel(64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (wire, task) = DirectWire::new(
+        DirectWireConfig { core, inbox: 64 },
+        layer.clone(),
+        store.clone(),
+        Arc::new(TClock(tokio::time::Instant::now())),
+        notice_tx,
+        count,
+        shutdown_rx,
+    );
+    tokio::spawn(task.run());
+    Rig {
+        wire,
+        layer,
+        store,
+        notices,
+        counts,
+        _shutdown: shutdown_tx,
+    }
+}
+
+impl Rig {
+    fn calls(&self) -> Vec<String> {
+        self.layer
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn count(&self, token: &str) -> usize {
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|t| **t == token)
+            .count()
+    }
+
+    fn proposes(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|c| c.starts_with("propose"))
+            .count()
+    }
+
+    fn notices(&mut self) -> Vec<DirectNotice> {
+        let mut v = Vec::new();
+        while let Ok(n) = self.notices.try_recv() {
+            v.push(n);
+        }
+        v
+    }
+
+    /// An attributed initiator link that is proposed on (the store says Yes).
+    async fn proposing(&self, l: u64) {
+        self.store.set_may_show(peer(1), MayShow::Yes);
+        self.wire.attributed(link(l), peer(1), true, Some(DEST));
+        pass(10).await;
+    }
+}
+
+async fn pass(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn requested(l: u64) -> LinkEvent {
+    LinkEvent::DirectRequested { link: link(l) }
+}
+
+/// A request from an attributed peer with standing is accepted, with the
+/// escalation and the upgrade guard set BEFORE the answer (`D8`, `D10`).
+/// Catches an answer that races its own gate.
+#[tokio::test(start_paused = true)]
+async fn a_request_from_a_peer_with_standing_is_accepted_with_escalation_and_guard_set_first() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.store.set_may_show(peer(1), MayShow::Yes);
+    r.wire.attributed(link(1), peer(1), false, Some(DEST));
+    pass(10).await;
+    r.wire.link_event(requested(1));
+    pass(10).await;
+    assert_eq!(
+        r.calls(),
+        vec!["escalation 1 true", "guard 1 true", "answer 1 true"]
+    );
+}
+
+/// An unattributed link is refused at once, and nothing is shown.
+#[tokio::test(start_paused = true)]
+async fn a_request_on_an_unattributed_link_is_refused_at_once() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.wire.link_event(requested(5));
+    pass(10).await;
+    assert_eq!(r.calls(), vec!["answer 5 false"]);
+    assert_eq!(r.count("direct_request_unattributed"), 1);
+}
+
+/// `DirectStanding`/`PunchTrust`: a request held for a standing that is only
+/// waiting is answered not-yet at the 4 s deadline (inside the layer's 5 s),
+/// counted as the reject it is on the wire today. Catches an answer that
+/// comes after the layer's own refusal, or one that shows an address on a wait.
+#[tokio::test(start_paused = true)]
+async fn a_request_held_while_the_store_waits_is_answered_not_yet_inside_the_layers_5_seconds() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.store.set_may_show(
+        peer(1),
+        MayShow::Waiting(WaitKind::Other(Arc::from("room"))),
+    );
+    r.wire.attributed(link(1), peer(1), false, Some(DEST));
+    pass(10).await;
+    r.wire.link_event(requested(1));
+    pass(3_900).await;
+    assert!(r.calls().is_empty(), "held, not answered: {:?}", r.calls());
+    pass(300).await;
+    assert_eq!(r.calls(), vec!["answer 1 false"]);
+    assert_eq!(r.count(NOT_YET_AS_REJECT), 1);
+    assert_eq!(r.count("direct_request_not_yet"), 1);
+}
+
+/// Two members never join a call at the same instant: a held request is
+/// accepted when the store's answer turns Yes inside the window.
+#[tokio::test(start_paused = true)]
+async fn a_held_request_is_accepted_when_the_store_says_yes_inside_the_window() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.store.set_may_show(
+        peer(1),
+        MayShow::Waiting(WaitKind::Other(Arc::from("room"))),
+    );
+    r.wire.attributed(link(1), peer(1), false, Some(DEST));
+    pass(10).await;
+    r.wire.link_event(requested(1));
+    pass(1_000).await;
+    r.store.set_may_show(peer(1), MayShow::Yes);
+    pass(400).await;
+    assert_eq!(
+        r.calls(),
+        vec!["escalation 1 true", "guard 1 true", "answer 1 true"]
+    );
+}
+
+/// Proposing is ON: an attributed initiator on a forwarded path proposes
+/// after the store says Yes, gate first.
+#[tokio::test(start_paused = true)]
+async fn an_attributed_initiator_on_a_forwarded_path_proposes_after_the_store_says_yes() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    assert_eq!(
+        r.calls(),
+        vec!["escalation 1 true", "guard 1 true", "propose 1"]
+    );
+}
+
+/// A neighbour link is never proposed on (`D2`).
+#[tokio::test(start_paused = true)]
+async fn a_neighbour_link_is_never_proposed_on() {
+    let r = rig(DirectConfig::default(), PathKind::Neighbour);
+    r.proposing(1).await;
+    pass(60_000).await;
+    assert!(r.calls().is_empty());
+}
+
+/// No standing: nothing is proposed and the refusal is counted by name.
+/// An unavailable store is a wait, never a no and never a yes: it proposes
+/// nothing, counts no refusal, and proposes when the store can answer.
+#[tokio::test(start_paused = true)]
+async fn no_standing_proposes_nothing_and_an_unavailable_store_is_a_wait_not_a_no() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.wire.attributed(link(1), peer(1), true, Some(DEST));
+    pass(10).await;
+    assert!(r.calls().is_empty());
+    assert_eq!(
+        r.count("direct_skipped_no_standing"),
+        1,
+        "the default is No"
+    );
+    // Unavailable.
+    let r = rig(DirectConfig::default(), FWD);
+    r.store
+        .set_may_show_error(peer(1), PortError::Unavailable("busy".into()));
+    r.wire.attributed(link(1), peer(1), true, Some(DEST));
+    pass(10).await;
+    assert!(r.calls().is_empty());
+    assert_eq!(
+        r.count("direct_skipped_no_standing"),
+        0,
+        "a wait is not a no"
+    );
+    r.store.set_may_show(peer(1), MayShow::Yes);
+    pass(5_100).await;
+    assert_eq!(r.proposes(), 1, "proposed when the store could answer");
+}
+
+/// `DirectUp` tells the runtime to re-read: the new part size and the link's
+/// profile, and the new path. Catches a move that leaves the runtime with the
+/// old, larger part size (D13).
+#[tokio::test(start_paused = true)]
+async fn direct_up_tells_the_runtime_to_re_read_the_part_size_and_the_profile() {
+    let mut r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    r.layer.part.store(1_321, Ordering::Relaxed);
+    r.wire.link_event(LinkEvent::DirectUp {
+        link: link(1),
+        proposed: true,
+        part_size: 1_321,
+    });
+    pass(10).await;
+    let n = r.notices();
+    assert!(n.contains(&DirectNotice::PathIs {
+        link: link(1),
+        path: PathKind::Direct
+    }));
+    let re = n.iter().find_map(|x| match x {
+        DirectNotice::Reprofile {
+            part_size, profile, ..
+        } => Some((*part_size, profile.mtu)),
+        DirectNotice::PathIs { .. } => None,
+    });
+    assert_eq!(re, Some((1_321, 1_321)));
+    assert_eq!(r.wire.direct_count(), 1);
+}
+
+/// The punched path going down is reported as the relayed path it came from,
+/// and the guard is not left on.
+#[tokio::test(start_paused = true)]
+async fn direct_down_reports_the_relayed_path_again() {
+    let mut r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    r.wire.link_event(LinkEvent::DirectUp {
+        link: link(1),
+        proposed: true,
+        part_size: 1_321,
+    });
+    pass(10).await;
+    r.notices();
+    r.layer.part.store(16_000, Ordering::Relaxed);
+    r.wire.link_event(LinkEvent::DirectDown { link: link(1) });
+    pass(10).await;
+    let n = r.notices();
+    assert!(n.contains(&DirectNotice::PathIs {
+        link: link(1),
+        path: FWD
+    }));
+    assert_eq!(r.wire.direct_count(), 0);
+    assert!(r.calls().contains(&"guard 1 false".to_string()));
+}
+
+/// A failed proposal is retried at the base (60 s plus or minus 25 percent),
+/// and asks the store again first: never before 45 s, always by 75 s.
+#[tokio::test(start_paused = true)]
+async fn a_failed_proposal_is_retried_at_the_base_after_asking_the_store_again() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    assert_eq!(r.proposes(), 1);
+    r.wire.link_event(LinkEvent::DirectFailed {
+        link: link(1),
+        failure: DirectFailure::Timeout,
+        proposed: true,
+    });
+    pass(44_000).await;
+    assert_eq!(r.proposes(), 1, "not before the shortest backoff");
+    pass(32_000).await;
+    assert_eq!(r.proposes(), 2, "by the longest");
+}
+
+/// `PunchTrust` `DirectBound`/`DirectSettled`: when the peer's standing is
+/// lost the direct link is retired to the relay and escalation is withdrawn
+/// first; nothing is proposed again.
+#[tokio::test(start_paused = true)]
+async fn a_lost_standing_retires_the_direct_link_and_withdraws_escalation_first() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    r.wire.link_event(LinkEvent::DirectUp {
+        link: link(1),
+        proposed: true,
+        part_size: 1_321,
+    });
+    pass(10).await;
+    r.store.set_may_show(peer(1), MayShow::No);
+    r.wire.standing_changed(Some(peer(1)));
+    pass(10).await;
+    let c = r.calls();
+    let esc = c.iter().position(|x| x == "escalation 1 false");
+    let ret = c.iter().position(|x| x == "retire 1");
+    assert!(esc.is_some() && ret.is_some(), "{c:?}");
+    assert!(esc < ret, "the gate is withdrawn before the retire: {c:?}");
+    assert_eq!(r.count("direct_link_retired_no_standing"), 1);
+    pass(600_000).await;
+    assert_eq!(r.proposes(), 1, "no re-proposal follows");
+}
+
+/// A proposal the layer refuses (cooldown, busy) is not the peer's failure:
+/// the base, no sooner, and not at once.
+#[tokio::test(start_paused = true)]
+async fn a_proposal_the_layer_refuses_is_retried_at_the_base_not_at_once() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.layer.propose_fails.store(true, Ordering::Relaxed);
+    r.proposing(1).await;
+    assert_eq!(r.proposes(), 1);
+    assert_eq!(r.count(PROPOSE_FAILED), 1);
+    pass(40_000).await;
+    assert_eq!(r.proposes(), 1);
+    pass(40_000).await;
+    assert_eq!(r.proposes(), 2);
+}
+
+/// Proposing with no facilitator proposes nothing and counts it by name; a
+/// request is refused for the same reason.
+#[tokio::test(start_paused = true)]
+async fn with_no_facilitator_nothing_is_proposed_and_it_is_counted() {
+    let core = DirectConfig {
+        has_facilitator: false,
+        ..DirectConfig::default()
+    };
+    let r = rig(core, FWD);
+    r.proposing(1).await;
+    assert!(r.calls().is_empty());
+    assert_eq!(r.count("direct_link_off_no_facilitator"), 1);
+    r.wire.link_event(requested(1));
+    pass(10).await;
+    assert_eq!(r.calls(), vec!["answer 1 false"]);
+}
+
+/// The one-sided punch (field incident 2026-10-31): one end moved and the
+/// other did not, so frames stall. The stall guard reports it; the link is
+/// retired to the relay and not proposed on again before the base.
+#[tokio::test(start_paused = true)]
+async fn a_one_sided_punch_reported_by_the_stall_guard_is_retired_and_backs_off() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    r.wire.link_event(LinkEvent::DirectUp {
+        link: link(1),
+        proposed: true,
+        part_size: 1_321,
+    });
+    pass(10).await;
+    r.wire.stalled(link(1));
+    pass(10).await;
+    assert!(r.calls().contains(&"retire 1".to_string()));
+    assert_eq!(r.count("direct_link_retired_stalled"), 1);
+    r.wire.link_event(LinkEvent::DirectDown { link: link(1) });
+    pass(40_000).await;
+    assert_eq!(r.proposes(), 1, "backs off by the base");
+}
+
+/// A request that cannot be queued (the task is gone or the inbox is full) is
+/// refused directly and counted, never left to the layer's timeout.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_cannot_be_queued_is_refused_directly() {
+    let layer = Arc::new(Fake {
+        calls: Mutex::new(Vec::new()),
+        path: Mutex::new(FWD),
+        part: AtomicUsize::new(1_321),
+        propose_fails: AtomicBool::new(false),
+    });
+    let counts: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&counts);
+    let count: CountFn = Arc::new(move |t| {
+        sink.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(t);
+    });
+    let (notice_tx, _notices) = mpsc::channel(4);
+    let (_s, shutdown_rx) = watch::channel(false);
+    let (wire, task) = DirectWire::new(
+        DirectWireConfig::default(),
+        layer.clone(),
+        Arc::new(MemStore::new(IdRule::Sha256)),
+        Arc::new(TClock(tokio::time::Instant::now())),
+        notice_tx,
+        count,
+        shutdown_rx,
+    );
+    drop(task);
+    wire.link_event(requested(3));
+    pass(10).await;
+    let calls = layer
+        .calls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(calls, vec!["answer 3 false"]);
+    let c = counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(c.contains(&INBOX_FULL) && c.contains(&REQUEST_REFUSED_DIRECT));
+}

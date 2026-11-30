@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
+#[cfg(any(test, feature = "mesh-harness"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,6 +43,10 @@ pub const TOKEN_STORE_UNAVAILABLE: &str = "mesh_driver_store_unavailable";
 /// Count: the store reported corruption and the task ended.
 pub const TOKEN_STORE_CORRUPT: &str = "mesh_driver_store_corrupt";
 
+/// Count: accord `Row` frames handed to a link as its first frames.
+pub const TOKEN_ACCORD_ROW_SENT: &str = "mesh_accord_row_sent";
+/// Count: accord `Object` frames handed to a link as its first frames.
+pub const TOKEN_ACCORD_OBJECT_SENT: &str = "mesh_accord_object_sent";
 /// Count: the store has no `apply_object` door; the object was refused.
 pub const TOKEN_APPLY_OBJECT_UNAVAILABLE: &str = "mesh_driver_apply_object_unavailable";
 /// Count: a `since_class` read answered `Unavailable`.
@@ -53,22 +58,38 @@ const MAX_STORE_BACKOFF_MS: u64 = 5_000;
 const OUTBOX_HIGH: usize = 256;
 
 /// A source of time, in milliseconds.
-pub trait Clock: Send + Sync {
+pub trait Clock: Send + Sync + std::fmt::Debug {
     /// The current time in milliseconds. It never goes backwards.
     fn now_ms(&self) -> u64;
+
+    /// The wall-clock instant, in POSIX milliseconds, that a route read
+    /// decides at. It comes from the host's own reading of the system clock,
+    /// taken once; nothing below the host reads the system clock.
+    fn wall_ms(&self) -> i64;
 }
 
 /// Time since this clock was made, from the monotonic system clock.
 #[derive(Debug)]
 pub struct SystemClock {
     start: Instant,
+    wall_base_ms: i64,
 }
 
 impl SystemClock {
-    /// A clock that reads zero now.
+    /// A clock that reads zero now, and whose wall instant starts at zero.
+    /// For tests that do not read the wall instant; a host uses
+    /// [`Self::with_wall_base`].
     pub fn new() -> Self {
+        Self::with_wall_base(0)
+    }
+
+    /// A clock that reads zero now, whose wall instant is `wall_base_ms` (the
+    /// host's own reading of the system clock, taken once, in POSIX
+    /// milliseconds) plus the monotonic time since.
+    pub fn with_wall_base(wall_base_ms: i64) -> Self {
         Self {
             start: Instant::now(),
+            wall_base_ms,
         }
     }
 }
@@ -83,27 +104,62 @@ impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
+
+    fn wall_ms(&self) -> i64 {
+        self.wall_base_ms
+            .saturating_add(i64::try_from(self.start.elapsed().as_millis()).unwrap_or(i64::MAX))
+    }
 }
 
-/// A clock the caller moves by hand.
+/// A clock the caller moves by hand: a TEST DOUBLE, present only in test builds
+/// and the `mesh-harness` feature (a release node could not otherwise be made to
+/// stop its own deadlines and backoffs).
+#[cfg(any(test, feature = "mesh-harness"))]
 #[derive(Debug, Default)]
-pub struct ManualClock(AtomicU64);
+pub struct ManualClock {
+    mono: AtomicU64,
+    wall: std::sync::atomic::AtomicI64,
+}
 
+#[cfg(any(test, feature = "mesh-harness"))]
 impl ManualClock {
-    /// A clock reading `ms`.
+    /// A clock reading `ms`, whose wall instant is zero until set.
     pub fn new(ms: u64) -> Self {
-        Self(AtomicU64::new(ms))
+        Self {
+            mono: AtomicU64::new(ms),
+            wall: std::sync::atomic::AtomicI64::new(0),
+        }
     }
 
-    /// Move the clock forward by `ms`.
+    /// A clock reading `ms` whose wall instant is `wall_ms`.
+    pub fn with_wall(ms: u64, wall_ms: i64) -> Self {
+        Self {
+            mono: AtomicU64::new(ms),
+            wall: std::sync::atomic::AtomicI64::new(wall_ms),
+        }
+    }
+
+    /// Set the wall instant.
+    pub fn set_wall_ms(&self, wall_ms: i64) {
+        self.wall.store(wall_ms, Ordering::SeqCst);
+    }
+
+    /// Move the clock forward by `ms`; the wall instant moves with it.
     pub fn advance(&self, ms: u64) {
-        self.0.fetch_add(ms, Ordering::SeqCst);
+        self.mono.fetch_add(ms, Ordering::SeqCst);
+        self.wall
+            .fetch_add(i64::try_from(ms).unwrap_or(i64::MAX), Ordering::SeqCst);
     }
 }
 
+#[cfg(any(test, feature = "mesh-harness"))]
 impl Clock for ManualClock {
     fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.mono.load(Ordering::SeqCst)
+    }
+
+    fn wall_ms(&self) -> i64 {
+        self.wall.load(Ordering::SeqCst)
     }
 }
 
@@ -150,7 +206,7 @@ impl Default for AdmittedWake {
 #[derive(Default)]
 pub struct Counters {
     inner: Mutex<BTreeMap<&'static str, u64>>,
-    sink: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    sink: Option<Arc<dyn Fn(&'static str, u64) + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Counters {
@@ -163,6 +219,18 @@ impl Counters {
     /// Counters that also hand every count to `sink`, so a caller can add the
     /// scope it knows.
     pub fn forwarding(sink: Arc<dyn Fn(&'static str) + Send + Sync>) -> Self {
+        // One call per unit, as before. A big amount (bytes) should use
+        // `forwarding_by`.
+        Self::forwarding_by(Arc::new(move |token, n| {
+            for _ in 0..n {
+                sink(token);
+            }
+        }))
+    }
+
+    /// Counters that hand every count to `sink` with its amount, once. Use this
+    /// for counts that carry bytes: the sink adds `n` in one step.
+    pub fn forwarding_by(sink: Arc<dyn Fn(&'static str, u64) + Send + Sync>) -> Self {
         Self {
             inner: Mutex::new(BTreeMap::new()),
             sink: Some(sink),
@@ -177,9 +245,7 @@ impl Counters {
     /// Add `n` to `token`.
     pub fn add_by(&self, token: &'static str, n: u64) {
         if let Some(s) = &self.sink {
-            for _ in 0..n {
-                s(token);
-            }
+            s(token, n);
         }
         let mut g = self
             .inner
@@ -398,6 +464,18 @@ impl Driver {
                     found,
                 }])
             }
+            Action::AccordIdOf { token, bytes } => {
+                // A hash: the store names the statement without admitting it.
+                let ids = self.ctx.retry(|| s.id_of(&bytes)).await?;
+                Ok(vec![Event::AccordIdOf { token, ids }])
+            }
+            Action::AccordHas {
+                token,
+                statement_id,
+            } => {
+                let has = self.ctx.retry(|| s.has(&statement_id)).await?;
+                Ok(vec![Event::AccordHas { token, has }])
+            }
             Action::ApplyObject {
                 object_id,
                 statements,
@@ -583,6 +661,20 @@ pub async fn accord_frames_to_send_first(store: &dyn StorePort, counters: &Count
     for (token, n) in &counts {
         counters.add_by(token, *n);
     }
+    let rows = frames
+        .iter()
+        .filter(|f| matches!(f, Frame::Row { .. }))
+        .count() as u64;
+    let objects = frames
+        .iter()
+        .filter(|f| matches!(f, Frame::Object { .. }))
+        .count() as u64;
+    if rows > 0 {
+        counters.add_by(TOKEN_ACCORD_ROW_SENT, rows);
+    }
+    if objects > 0 {
+        counters.add_by(TOKEN_ACCORD_OBJECT_SENT, objects);
+    }
     frames
 }
 
@@ -648,7 +740,7 @@ mod tests {
     use crate::mesh::replicate::TOKEN_ROW_REFUSED;
     use crate::store_port::mem::{IdRule, MemStore};
     use crate::store_port::{
-        Audience, Cursor, MayReceive, NodeRoute, Page, RowId, Statement, StatementId, StorePort,
+        Audience, Cursor, MayReceive, Page, RowId, Statement, StatementId, StorePort,
     };
     use async_trait::async_trait;
     use std::collections::BTreeSet;
@@ -816,7 +908,7 @@ mod tests {
     }
 
     /// Catches a driver that does not execute actions, or feeds answers back
-    /// out of order. Spec: Converges, through real tasks and channels.
+    /// out of order. Model property: EveryAdvertisedRowEventuallyArrivesOrIsRefused, through real tasks and channels.
     #[tokio::test]
     async fn two_nodes_converge_through_real_tasks() {
         let (a, b) = (node("urn:a"), node("urn:b"));
@@ -962,11 +1054,19 @@ mod tests {
         async fn id_of(&self, bytes: &[u8]) -> Result<Option<(StatementId, RowId)>, PortError> {
             self.inner.id_of(bytes).await
         }
-        async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
-            self.inner.node_route(node).await
+        async fn node_route(
+            &self,
+            node: &PeerRef,
+            at_ms: i64,
+        ) -> Result<crate::store_port::RouteAnswer, PortError> {
+            self.inner.node_route(node, at_ms).await
         }
-        async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
-            self.inner.node_at(destination).await
+        async fn node_at(
+            &self,
+            destination: &[u8; 16],
+            at_ms: i64,
+        ) -> Result<crate::store_port::NodeAtAnswer, PortError> {
+            self.inner.node_at(destination, at_ms).await
         }
         async fn blob_plan(&self, row: &RowId) -> Result<crate::store_port::PlanStep, PortError> {
             self.inner.blob_plan(row).await
@@ -1141,7 +1241,7 @@ mod tests {
 
     /// Catches a driver that blocks on its own send while its peer blocks on
     /// the same, so neither reads. Capacity-1 channels, 200 rows each way.
-    /// Spec: Converges (liveness under back-pressure).
+    /// Model property: EveryAdvertisedRowEventuallyArrivesOrIsRefused (liveness under back-pressure).
     #[tokio::test]
     async fn two_peers_blocked_on_each_other_with_capacity_one_channels_do_not_deadlock() {
         let (a, b) = (node("urn:a"), node("urn:b"));
@@ -1205,7 +1305,7 @@ mod tests {
 
     /// Catches a driver that returns a session that has forgotten its place,
     /// so a new link to the same peer re-sends rows the peer already holds.
-    /// Spec: Converges across a link break; rows are sent once.
+    /// Model property: EveryAdvertisedRowEventuallyArrivesOrIsRefused across a link break; rows are sent once.
     #[tokio::test]
     async fn a_resumed_session_does_not_resend_rows_the_peer_already_holds() {
         let (a, b) = (node("urn:a"), node("urn:b"));
@@ -1642,6 +1742,27 @@ mod tests {
             b.counters
                 .get(crate::mesh::replicate::TOKEN_ACCORD_OBJECT_APPLIED),
             1
+        );
+    }
+
+    /// Honest intake costs the door nothing: every node holds the accord set,
+    /// so what the sender offers is already held and never reaches the door.
+    /// Property: AccordIntakeBounded.
+    #[tokio::test]
+    async fn an_accord_set_the_receiver_already_holds_never_reaches_its_door() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        a.mem
+            .set_accord_items(&[(0, b"halt order"), (1, b"roster confirmation")]);
+        for st in [&b"halt order"[..], b"roster confirmation"] {
+            futures::executor::block_on(b.mem.put(Arc::from(st), None)).unwrap();
+        }
+        let before = b.mem.counters().applies;
+        deliver_accord(&a, &b).await;
+        assert_eq!(b.mem.counters().applies, before, "the door was not called");
+        assert_eq!(
+            b.counters
+                .get(crate::mesh::replicate::TOKEN_ACCORD_ALREADY_HELD),
+            2
         );
     }
 }

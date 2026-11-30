@@ -1051,6 +1051,74 @@ impl Rooms {
         self.persist(room).await
     }
 
+    /// The epoch for `minter`'s NEXT mint in `room`: one more than the greatest
+    /// epoch held under that minter (this device counts its own epochs), 1 if none.
+    #[must_use]
+    pub fn next_epoch(&self, room: &RoomId, minter: &str) -> u64 {
+        self.lock()
+            .get(&room.0)
+            .and_then(|r| {
+                r.entries
+                    .iter()
+                    .filter(|e| e.minter == minter)
+                    .map(|e| e.epoch)
+                    .max()
+            })
+            .map_or(1, |m| m.saturating_add(1))
+    }
+
+    /// `minter`'s CURRENT key in `room`: its highest epoch held here and not
+    /// closed for sealing. The key a joiner is granted (the current one only,
+    /// no past epochs) and the key a writer seals under.
+    #[must_use]
+    pub fn current_key(&self, room: &RoomId, minter: &str) -> Option<(KeyName, KeyHandle)> {
+        let map = self.lock();
+        let r = map.get(&room.0)?;
+        r.entries
+            .iter()
+            .filter(|e| e.minter == minter && !e.closed)
+            .max_by_key(|e| (e.epoch, e.order))
+            .map(|e| {
+                (
+                    KeyName {
+                        room: room.clone(),
+                        minter: e.minter.clone(),
+                        epoch: e.epoch,
+                    },
+                    KeyHandle(e.handle),
+                )
+            })
+    }
+
+    /// Seal under `minter`'s own current mint: no handle to choose. Refuses as
+    /// `seal` does; `EpochClosed` when every key of the minter is closed (mint
+    /// before the next write), `KeyNotHeld` when it has none.
+    ///
+    /// # Errors
+    /// As [`Rooms::seal`].
+    pub fn seal_current(
+        &self,
+        room: &RoomId,
+        minter: &str,
+        author: &str,
+        kid: &[u8; 32],
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<Sealed, RoomsError> {
+        if let Some((_, h)) = self.current_key(room, minter) {
+            return self.seal(&h, author, kid, plaintext, aad);
+        }
+        let held = self
+            .lock()
+            .get(&room.0)
+            .is_some_and(|r| r.entries.iter().any(|e| e.minter == minter));
+        Err(if held {
+            RoomsError::EpochClosed
+        } else {
+            RoomsError::KeyNotHeld
+        })
+    }
+
     /// Delete past-epoch keys installed before `cutoff_ms` (the room's archive
     /// mode says so). Never removes the newest key of any minter (its highest
     /// epoch). `cutoff_ms` is clamped to `now_ms`. Returns how many were removed.
@@ -2074,6 +2142,52 @@ mod tests {
         );
         a.recipient_excluded("x");
         assert_eq!(a.excluded_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_writer_counts_its_own_epochs_and_seals_under_its_current_mint_without_a_handle() {
+        let (a, _) = fresh().await;
+        assert_eq!(a.next_epoch(&room(), "dev-a"), 1);
+        let (n1, _) = a
+            .mint_granted(&room(), "dev-a", a.next_epoch(&room(), "dev-a"), 0)
+            .await
+            .unwrap();
+        // Another minter's epochs do not move this device's count.
+        a.mint_granted(&room(), "dev-b", 9, 0).await.unwrap();
+        assert_eq!(a.next_epoch(&room(), "dev-a"), 2);
+        assert_eq!(a.current_key(&room(), "dev-a").unwrap().0, n1);
+        let s1 = a
+            .seal_current(&room(), "dev-a", "al", &KID, b"one", &aad())
+            .unwrap();
+        assert_eq!((s1.epoch, s1.minter.as_str()), (1, "dev-a"));
+        // A removal: every key closes; the writer must mint before writing again.
+        a.require_fresh_epoch(&room()).await.unwrap();
+        assert!(a.current_key(&room(), "dev-a").is_none());
+        assert_eq!(
+            a.seal_current(&room(), "dev-a", "al", &KID, b"x", &aad())
+                .unwrap_err(),
+            RoomsError::EpochClosed
+        );
+        let (n2, _) = a
+            .mint_granted(&room(), "dev-a", a.next_epoch(&room(), "dev-a"), 0)
+            .await
+            .unwrap();
+        assert_eq!(n2.epoch, 2);
+        let s2 = a
+            .seal_current(&room(), "dev-a", "al", &KID, b"two", &aad())
+            .unwrap();
+        assert_eq!(s2.epoch, 2);
+        // The old body still opens by its own name.
+        assert!(matches!(
+            a.open(&n1, "al", &KID, &s1.sealed, &aad()).unwrap(),
+            OpenOutcome::Plain { .. }
+        ));
+        // No key for an unknown minter.
+        assert_eq!(
+            a.seal_current(&room(), "nobody", "al", &KID, b"x", &aad())
+                .unwrap_err(),
+            RoomsError::KeyNotHeld
+        );
     }
 
     #[tokio::test]

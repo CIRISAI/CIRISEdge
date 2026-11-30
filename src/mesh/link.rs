@@ -8,6 +8,7 @@
 
 use tokio::sync::mpsc;
 
+#[cfg(any(test, feature = "mesh-harness"))]
 pub mod mem;
 
 /// The largest single message a link carries, in bytes (2 MiB).
@@ -87,6 +88,27 @@ pub enum LinkEvent {
         link: LinkHandle,
     },
 }
+
+/// How a node answers a [`LinkEvent::DirectRequested`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectAnswer {
+    /// Take the link direct.
+    Accept,
+    /// Refuse. The proposer reads it as a no and backs off.
+    Reject,
+    /// Not yet: the answer waits on something this node does not hold (the
+    /// store has not said). The proposer reads it as a wait, never as a
+    /// refusal: it fails with `DirectFailure::Rejected(`[`REJECT_NOT_YET`]`)`
+    /// and is not backed off as a no. A layer that cannot carry it says so
+    /// ([`LinkError::Unsupported`]) and changes nothing; it never sends a
+    /// plain reject in its place.
+    NotYet,
+}
+
+/// The reject reason byte a not-yet answer travels as: the proposer's
+/// [`DirectFailure::Rejected`] carries it. Equal to the direct core's own
+/// constant, which a test pins.
+pub const REJECT_NOT_YET: u8 = 0x13;
 
 /// Why an upgrade to a direct path ended without one (leviculum's failure,
 /// mapped 1:1). [`Self::token`] is the telemetry name.
@@ -451,12 +473,19 @@ pub trait LinkLayer: Send + Sync + 'static {
         Err(LinkError::Unsupported)
     }
 
-    /// Answer a [`LinkEvent::DirectRequested`].
+    /// Answer a [`LinkEvent::DirectRequested`]. [`DirectAnswer::NotYet`] makes
+    /// the proposer fail with `Rejected(`[`REJECT_NOT_YET`]`)`, which it reads
+    /// as a wait, not a no.
     ///
     /// # Errors
-    /// [`LinkError::Unsupported`], or [`LinkError::Layer`] when nothing waits
-    /// for an answer.
-    async fn answer_direct(&self, _link: LinkHandle, _accept: bool) -> Result<(), LinkError> {
+    /// [`LinkError::Unsupported`] (also for a `NotYet` the layer cannot carry:
+    /// the request stays pending and nothing is sent), or [`LinkError::Layer`]
+    /// when nothing waits for an answer.
+    async fn answer_direct(
+        &self,
+        _link: LinkHandle,
+        _answer: DirectAnswer,
+    ) -> Result<(), LinkError> {
         Err(LinkError::Unsupported)
     }
 
@@ -480,12 +509,37 @@ pub trait LinkLayer: Send + Sync + 'static {
     /// What `link` rides on: its carrier's bitrate where known, its part
     /// size, and whether it is half duplex. The default knows nothing of the
     /// carrier.
+    ///
+    /// # When a profile can change
+    ///
+    /// A link's carrier is fixed when it comes up and moves only when its
+    /// direct path is gained or lost, so a consumer (the pacer) re-reads the
+    /// profile at exactly these events and at no other:
+    ///
+    /// * [`LinkEvent::Up`]: the link's first profile.
+    /// * [`LinkEvent::DirectUp`]: the link moved onto the punched path; its
+    ///   part size is the event's `part_size` and the carrier may differ.
+    /// * [`LinkEvent::DirectDown`]: the link is back on its relayed path.
+    ///
+    /// [`LinkEvent::DirectFailed`] and [`LinkEvent::DirectRequested`] leave
+    /// the link untouched, and a link whose interface goes down is closed
+    /// ([`LinkEvent::Closed`]) rather than moved, so neither changes a
+    /// profile. There is no separate path-changed event: none is missing,
+    /// because the layer emits one of the three events above at each move.
     fn link_profile(&self, link: LinkHandle) -> LinkProfile {
         LinkProfile {
             bitrate_bps: None,
             mtu: self.part_size(link),
             half_duplex: false,
         }
+    }
+
+    /// The destination the layer derives from a peer's Reticulum keys (with its
+    /// own application name and aspects), if it can say. A host that holds a
+    /// contact code's keys but no announce uses this to name what to dial with
+    /// [`Self::dial_with_identity`]. The default cannot.
+    fn destination_for(&self, _keys: &PeerKeys) -> Option<Destination> {
+        None
     }
 
     /// The path `link` travels now. `peer` is the destination the link
