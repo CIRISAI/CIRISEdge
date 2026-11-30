@@ -994,6 +994,20 @@ impl ProofVerifier for NoVerifier {
     }
 }
 
+/// The 32-byte thumbprint inside an identity reference
+/// (`urn:ietf:params:oauth:ckt:sha-256:` plus its base64url).
+fn thumbprint_of(id: &str) -> [u8; 32] {
+    use base64::Engine as _;
+    let tail = id
+        .strip_prefix("urn:ietf:params:oauth:ckt:sha-256:")
+        .expect("an identity reference");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(tail)
+        .expect("base64url")
+        .try_into()
+        .expect("32 bytes")
+}
+
 /// A node on a real engine: its key, its destination, its link seed and the
 /// store the mesh runs on.
 struct RealNode {
@@ -1002,6 +1016,8 @@ struct RealNode {
     key: String,
     dest: [u8; 16],
     seed: [u8; 32],
+    /// The 32-byte thumbprint inside the node's identity reference.
+    kid: [u8; 32],
     record: Vec<u8>,
     route: Vec<u8>,
 }
@@ -1057,12 +1073,14 @@ async fn real_node(seed_byte: u8) -> RealNode {
         .unwrap_or_else(|e| panic!("publish_bind: {} / {e}", e.kind()));
     assert!(out.landed);
     let Live { store, dir: tmp } = live;
+    let kid = thumbprint_of(&key);
     RealNode {
         store: Arc::new(store),
         _dir: tmp,
         key,
         dest,
         seed: link_seed,
+        kid,
         record,
         route: out.own_voice.unwrap(),
     }
@@ -1077,6 +1095,7 @@ fn mesh_config(
         store: n.store.clone(),
         layer,
         me: PeerRef::new(&n.key),
+        own_kid: n.kid,
         link_keys: NodeLinkKeys {
             transit: StaticKeySource::Seed(Zeroizing::new(n.seed)),
             onion_hop: None,
@@ -1104,6 +1123,7 @@ fn mesh_config(
         },
         session: SessionConfig::default(),
         request_door: RequestDoorConfig::default(),
+        admit: crate::mesh::admit::AdmitConfig::default(),
         signer: Arc::new(NoSigner),
         verifier: Arc::new(NoVerifier),
         own_key_record: Arc::from(&n.record[..]),
