@@ -12,10 +12,17 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tokio::sync::mpsc;
 
-use super::{Destination, LinkError, LinkEvent, LinkHandle, LinkLayer, MAX_MESSAGE};
+mod datagram;
+
+pub use datagram::{DatagramModel, DatagramStats, BASE_DATAGRAM_MTU};
+use datagram::{DgNode, DgState};
+
+use super::{
+    Datagram, DatagramError, Destination, LinkError, LinkEvent, LinkHandle, LinkLayer, MAX_MESSAGE,
+};
 
 /// The part size a [`MemLink`] reports.
-pub const MEM_PART_SIZE: usize = 402;
+pub const MEM_PART_SIZE: usize = BASE_DATAGRAM_MTU - 4;
 
 type Dest = [u8; 16];
 type Key = (Dest, u64);
@@ -34,6 +41,7 @@ struct Endpoint {
 
 struct NodeRec {
     events: mpsc::Sender<LinkEvent>,
+    dg: Arc<DgNode>,
 }
 
 #[derive(Default)]
@@ -48,6 +56,7 @@ struct Shared {
     state: Mutex<State>,
     delay: Mutex<(u64, u64)>,
     rng: Mutex<StdRng>,
+    dg: Mutex<DgState>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,6 +86,7 @@ impl MemNet {
                 state: Mutex::new(State::default()),
                 delay: Mutex::new((0, 0)),
                 rng: Mutex::new(StdRng::seed_from_u64(seed)),
+                dg: Mutex::new(DgState::new(seed)),
             }),
         }
     }
@@ -85,14 +95,59 @@ impl MemNet {
     #[must_use]
     pub fn node(&self, destination: [u8; 16]) -> Arc<MemLink> {
         let (tx, rx) = mpsc::channel(4096);
-        lock(&self.shared.state)
-            .nodes
-            .insert(destination, NodeRec { events: tx });
+        let cap = lock(&self.shared.dg).queue_cap;
+        let (dg, dg_rx) = DgNode::new(cap);
+        lock(&self.shared.state).nodes.insert(
+            destination,
+            NodeRec {
+                events: tx,
+                dg: Arc::clone(&dg),
+            },
+        );
+        tokio::spawn(datagram::run(self.shared.clone(), dg));
         Arc::new(MemLink {
             shared: self.shared.clone(),
             dest: destination,
             events: Mutex::new(Some(rx)),
+            datagrams: Mutex::new(Some(dg_rx)),
         })
+    }
+
+    /// The depth of the datagram queue of nodes made after this call
+    /// (default 1,024). A full queue sheds and counts.
+    pub fn set_datagram_queue(&self, capacity: usize) {
+        lock(&self.shared.dg).queue_cap = capacity;
+    }
+
+    /// Set one direction's datagram path model. The default is a clean path.
+    pub fn set_datagram_model(&self, from: [u8; 16], to: [u8; 16], model: DatagramModel) {
+        lock(&self.shared.dg).set_model(from, to, model);
+    }
+
+    /// Drop the next `n` datagrams `from` sends to `to`. They are numbered,
+    /// so the receiver sees a gap.
+    pub fn lose_next_datagrams(&self, from: [u8; 16], to: [u8; 16], n: u64) {
+        lock(&self.shared.dg).lose_next(from, to, n);
+    }
+
+    /// Move the pair onto another path, both directions. Datagrams already in
+    /// flight keep their old delivery times, so they can land after newer
+    /// ones sent on the new path: the reorder of a path move.
+    pub fn move_path(&self, a: [u8; 16], b: [u8; 16], to: DatagramModel) {
+        let mut dg = lock(&self.shared.dg);
+        dg.set_model(a, b, to.clone());
+        dg.set_model(b, a, to);
+    }
+
+    /// What `node` has seen of datagrams: the sends (and losses) counted at
+    /// the sender's receiver, and its own deliveries.
+    #[must_use]
+    pub fn datagram_stats(&self, node: [u8; 16]) -> DatagramStats {
+        lock(&self.shared.state)
+            .nodes
+            .get(&node)
+            .map(|n| n.dg.stats())
+            .unwrap_or_default()
     }
 
     /// Close the links between `a` and `b`. Both ends get `Closed`.
@@ -179,13 +234,21 @@ fn make_endpoint(shared: &Arc<Shared>, st: &mut State, dest: Dest, peer: Key) ->
 
 /// Remove both ends of the link `k` and tell both nodes.
 fn close_key(shared: &Shared, k: Key) {
-    let mut st = lock(&shared.state);
-    let Some(e) = st.links.remove(&k) else {
-        return;
-    };
-    let _ = e.inbox.send(Item::Closed);
-    if let Some(p) = st.links.remove(&e.peer) {
-        let _ = p.inbox.send(Item::Closed);
+    let mut gone = vec![k];
+    {
+        let mut st = lock(&shared.state);
+        let Some(e) = st.links.remove(&k) else {
+            return;
+        };
+        let _ = e.inbox.send(Item::Closed);
+        if let Some(p) = st.links.remove(&e.peer) {
+            let _ = p.inbox.send(Item::Closed);
+            gone.push(e.peer);
+        }
+    }
+    let mut dg = lock(&shared.dg);
+    for g in &gone {
+        dg.forget(g);
     }
 }
 
@@ -194,6 +257,7 @@ pub struct MemLink {
     shared: Arc<Shared>,
     dest: Dest,
     events: Mutex<Option<mpsc::Receiver<LinkEvent>>>,
+    datagrams: Mutex<Option<mpsc::Receiver<Datagram>>>,
 }
 
 #[async_trait::async_trait]
@@ -284,7 +348,45 @@ impl LinkLayer for MemLink {
     fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
         lock(&self.events).take()
     }
+
+    fn datagram_mtu(&self, link: LinkHandle) -> Option<usize> {
+        let peer = lock(&self.shared.state)
+            .links
+            .get(&(self.dest, link.0))
+            .map(|e| e.peer)?;
+        Some(lock(&self.shared.dg).mtu(self.dest, peer.0))
+    }
+
+    fn try_send_datagram(&self, link: LinkHandle, bytes: &[u8]) -> Result<u32, DatagramError> {
+        let (peer, rx, tx) = {
+            let st = lock(&self.shared.state);
+            let peer = st
+                .links
+                .get(&(self.dest, link.0))
+                .map(|e| e.peer)
+                .ok_or(DatagramError::Closed)?;
+            let rx = st
+                .nodes
+                .get(&peer.0)
+                .map(|n| Arc::clone(&n.dg))
+                .ok_or(DatagramError::Closed)?;
+            let tx = st
+                .nodes
+                .get(&self.dest)
+                .map(|n| Arc::clone(&n.dg))
+                .ok_or(DatagramError::Closed)?;
+            (peer, rx, tx)
+        };
+        datagram::send(&self.shared, (self.dest, link.0), peer, &tx, &rx, bytes)
+    }
+
+    fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
+        lock(&self.datagrams).take()
+    }
 }
+
+#[cfg(test)]
+mod dgram_tests;
 
 #[cfg(test)]
 mod tests {

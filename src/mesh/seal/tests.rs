@@ -348,6 +348,29 @@ fn every_seal_error_token_is_prefixed_and_distinct() {
     assert!(set.iter().all(|t| t.starts_with("link_seal_")));
 }
 
+/// R1/R2 support: `seal_with` consumes the counter only when the send
+/// succeeds, so a refused send leaves nothing skipped. Catches a counter that
+/// moves on a frame that never left.
+#[test]
+fn seal_with_consumes_the_counter_only_when_the_send_succeeds() {
+    let mut w = world();
+    let counter = |f: &[u8]| u64::from_be_bytes(f[2..10].try_into().unwrap());
+    let first =
+        w.i.seal_with(Lane::Datagram, b"a", |f| Ok::<_, ()>(counter(f)))
+            .unwrap();
+    assert_eq!(first, 0);
+    let refused =
+        w.i.seal_with(Lane::Datagram, b"b", |_| Err::<u64, _>("busy"));
+    assert_eq!(refused, Err(SealWithError::Send("busy")));
+    let next =
+        w.i.seal_with(Lane::Datagram, b"c", |f| Ok::<_, ()>(counter(f)))
+            .unwrap();
+    assert_eq!(next, 1, "the refused frame took no counter");
+    // The other lanes are untouched.
+    let ch = w.i.seal(Lane::Channel, b"x").unwrap();
+    assert_eq!(counter(&ch), 0);
+}
+
 // ---- known answers --------------------------------------------------------
 
 const SEAL_KAT: &str = include_str!("transit_seal_frame_v2_v1.json");

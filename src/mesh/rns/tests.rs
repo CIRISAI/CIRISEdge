@@ -63,14 +63,31 @@ struct Pair {
 
 /// Two nodes: `b` listens, `a` connects to it. `a` has heard `b`'s announce.
 async fn pair() -> Pair {
+    pair_with_idle(None).await
+}
+
+/// [`pair`] with an idle timeout on both nodes.
+async fn pair_with_idle(idle: Option<Duration>) -> Pair {
+    pair_with(|ca, cb| {
+        if let Some(i) = idle {
+            cb.idle_timeout = i;
+            ca.idle_timeout = i;
+        }
+    })
+    .await
+}
+
+/// [`pair`] with the two configs (`a`'s, `b`'s) adjusted first.
+async fn pair_with(adjust: impl FnOnce(&mut RnsConfig, &mut RnsConfig)) -> Pair {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let port = free_port();
-    let b = RnsLink::new(config(db.path(), Some(port), None))
-        .await
-        .unwrap();
-    let a = RnsLink::new(config(da.path(), None, Some(port)))
-        .await
-        .unwrap();
+    let (mut cb, mut ca) = (
+        config(db.path(), Some(port), None),
+        config(da.path(), None, Some(port)),
+    );
+    adjust(&mut ca, &mut cb);
+    let b = RnsLink::new(cb).await.unwrap();
+    let a = RnsLink::new(ca).await.unwrap();
     let ea = a.take_events().unwrap();
     let eb = b.take_events().unwrap();
     // Announce until the dialler has heard it: the interface may still be
@@ -207,4 +224,566 @@ async fn a_node_keeps_its_destination_across_restarts() {
     drop(first);
     let second = RnsLink::new(config(d.path(), None, None)).await.unwrap();
     assert_eq!(second.own_destination(), dest);
+}
+
+/// Dial and wait for `Up` at both ends.
+async fn linked(p: &mut Pair) -> (LinkHandle, LinkHandle) {
+    let la =
+        p.a.dial(&Destination {
+            hash: p.b.own_destination(),
+        })
+        .await
+        .expect("dial");
+    let lb = wait_for(&mut p.eb, "Up at b", |e| match e {
+        LinkEvent::Up { link, .. } => Some(link),
+        _ => None,
+    })
+    .await;
+    wait_for(&mut p.ea, "Up at a", |e| {
+        matches!(e, LinkEvent::Up { .. }).then_some(())
+    })
+    .await;
+    (la, lb)
+}
+
+/// K0: a datagram sent on one end reaches `take_datagrams` at the other with
+/// its sequence, on the right link, and never as a reliable `Data` event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_datagram_reaches_take_datagrams_with_its_sequence() {
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    let mut rx = p.b.take_datagrams().expect("the datagram stream");
+    assert!(p.b.take_datagrams().is_none(), "taken once");
+    let mut sent = Vec::new();
+    for i in 0..5u8 {
+        sent.push(p.a.try_send_datagram(la, &[i; 40]).expect("send"));
+    }
+    assert!(sent.windows(2).all(|w| w[1] == w[0].wrapping_add(1)));
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while got.len() < 5 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let d = tokio::time::timeout(left, rx.recv())
+            .await
+            .expect("datagrams within the deadline")
+            .expect("stream open");
+        got.push(d);
+    }
+    for (i, d) in got.iter().enumerate() {
+        assert_eq!(d.link, lb);
+        assert_eq!(d.bytes, vec![u8::try_from(i).unwrap(); 40]);
+    }
+    let seqs: Vec<u32> = got.iter().map(|d| d.seq).collect();
+    assert_eq!(seqs, sent, "the sequence is the sender's");
+    assert!(
+        p.eb.try_recv().is_err(),
+        "a datagram is not a reliable message"
+    );
+    assert_eq!(p.b.datagram_counters(), DatagramCounters::default());
+}
+
+/// K0: an oversize datagram is refused by name with the limit, and nothing is
+/// sent; a datagram at the limit goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversize_datagram_is_refused_by_name_with_the_limit() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    let max = p.a.datagram_mtu(la).expect("a limit on a live link");
+    assert!(max >= 400, "at least a base link's datagram: {max}");
+    let e = p.a.try_send_datagram(la, &vec![0; max + 1]).unwrap_err();
+    assert_eq!(e, DatagramError::TooLarge { max });
+    assert_eq!(e.token(), "link_datagram_too_large");
+    assert!(p.a.try_send_datagram(la, &vec![0; max]).is_ok());
+    p.a.close(la).await;
+    assert_eq!(p.a.datagram_mtu(la), None);
+    assert_eq!(
+        p.a.try_send_datagram(la, b"x").unwrap_err(),
+        DatagramError::Closed
+    );
+}
+
+/// K0 (replaces the old relay-leg reaper witness): a link that carries only
+/// media is not reaped as idle, and one that goes quiet is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_carrying_only_media_is_not_reaped_as_idle() {
+    let idle = Duration::from_secs(1);
+    let mut p = pair_with_idle(Some(idle)).await;
+    let (la, lb) = linked(&mut p).await;
+    let mut rx = p.b.take_datagrams().unwrap();
+    // Three idle periods of datagrams only, both ends see traffic.
+    let until = Instant::now() + idle * 3;
+    while Instant::now() < until {
+        p.a.try_send_datagram(la, b"media").unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(rx.try_recv().is_ok(), "datagrams arrived");
+    assert!(p.ea.try_recv().is_err(), "the link was not closed at a");
+    assert!(p.eb.try_recv().is_err(), "the link was not closed at b");
+    assert!(p.a.datagram_mtu(la).is_some());
+    // Then it goes quiet and the reaper takes it, at both ends.
+    wait_for(&mut p.ea, "Closed at a", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    })
+    .await;
+    wait_for(&mut p.eb, "Closed at b", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == lb).then_some(())
+    })
+    .await;
+}
+
+/// K0: the egress hooks. Unpaced there is no reading; with a rate there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_egress_hooks_set_a_rate_and_read_the_queue_age() {
+    let d = tempfile::tempdir().unwrap();
+    let n = RnsLink::new(config(d.path(), None, None)).await.unwrap();
+    assert_eq!(n.egress_age_ms(), None, "unpaced");
+    n.set_egress(Some(1_000_000), 4_000, 800);
+    assert!(n.egress_age_ms().is_some(), "paced: the queue is read");
+    n.set_egress(None, 4_000, 800);
+    assert_eq!(n.egress_age_ms(), None, "unpaced again");
+}
+
+/// `path_of`: a dialled neighbour over a shared interface is not forwarded or
+/// direct, and an unknown link or peer reads Unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn path_of_reads_a_neighbour_and_unknown_when_it_cannot_tell() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    let peer = p.b.own_destination();
+    let kind = p.a.path_of(la, peer);
+    assert!(
+        matches!(kind, PathKind::Neighbour | PathKind::Unknown),
+        "{kind:?}"
+    );
+    assert_eq!(p.a.path_of(LinkHandle(9_999), peer), PathKind::Unknown);
+}
+
+/// H16, test 27: the layer's own limits are set, never inherited. Keepalive is
+/// 30 s and clamped to [5, 360]; the control capacity is the config's, else
+/// the env var's, else leviculum's default, clamped to [16, 65,536]; the data
+/// plane is 1,024 deep; the link table is bounded.
+#[test]
+fn the_limits_are_the_designed_ones_clamped_and_resolved_in_order() {
+    let d = tempfile::tempdir().unwrap();
+    let base = config(d.path(), None, None);
+    let l = LayerLimits::resolve(&base, None);
+    assert_eq!(
+        l,
+        LayerLimits {
+            keepalive_secs: 30,
+            control_capacity: None,
+            data_capacity: 1_024,
+            max_links: 64 + 1_024 + 512 + 64,
+        }
+    );
+    assert_eq!(l.max_links, 1_664);
+    let with = |f: &dyn Fn(&mut RnsConfig)| {
+        let mut c = base.clone();
+        f(&mut c);
+        c
+    };
+    for (secs, want) in [(0u64, 5u64), (1, 5), (30, 30), (360, 360), (9_999, 360)] {
+        let c = with(&|c| c.link_keepalive_secs = secs);
+        assert_eq!(LayerLimits::resolve(&c, None).keepalive_secs, want);
+    }
+    for (cfg, env, want) in [
+        (None, None, None),
+        (Some(3usize), None, Some(16usize)),
+        (Some(1_000_000), None, Some(65_536)),
+        (Some(512), Some("999"), Some(512)),
+        (None, Some(" 2048 "), Some(2_048)),
+        (None, Some("1"), Some(16)),
+        (None, Some("junk"), None),
+        (None, Some(""), None),
+    ] {
+        let c = with(&|c| c.control_channel_capacity = cfg);
+        assert_eq!(
+            LayerLimits::resolve(&c, env).control_capacity,
+            want,
+            "{cfg:?} {env:?}"
+        );
+    }
+    let c = with(&|c| c.data_channel_capacity = 0);
+    assert_eq!(LayerLimits::resolve(&c, None).data_capacity, 16);
+    let c = with(&|c| c.layer_max_links = 0);
+    assert_eq!(LayerLimits::resolve(&c, None).max_links, 1);
+}
+
+/// H16 wiring: a node built with a link-table cap of one refuses a second
+/// link by name, and reports the limits it was built with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_built_with_a_link_cap_refuses_the_link_past_it() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let port = free_port();
+    let b = RnsLink::new(config(db.path(), Some(port), None))
+        .await
+        .unwrap();
+    let mut ca = config(da.path(), None, Some(port));
+    ca.layer_max_links = 1;
+    let a = RnsLink::new(ca).await.unwrap();
+    assert_eq!(a.layer_limits().max_links, 1);
+    assert_eq!(a.layer_limits().keepalive_secs, 30);
+    assert_eq!(b.layer_limits().max_links, 1_664);
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !a.knows(b.own_destination()) {
+        assert!(Instant::now() < deadline, "the announce never arrived");
+        b.announce(b"cap".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let dest = Destination {
+        hash: b.own_destination(),
+    };
+    let first = a.dial(&dest).await.expect("the first link");
+    let second = a.dial(&dest).await.unwrap_err();
+    assert_eq!(second.token(), "link_layer_failure", "{second:?}");
+    a.close(first).await;
+}
+
+fn id_of(l: &RnsLink, h: LinkHandle) -> LinkId {
+    lock(&l.inner.table).by_handle[&h.0].id
+}
+
+fn in_table(l: &RnsLink, h: LinkHandle) -> bool {
+    lock(&l.inner.table).by_handle.contains_key(&h.0)
+}
+
+/// Poll until `cond` holds, or fail at the deadline.
+async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !cond() {
+        assert!(Instant::now() < deadline, "deadline waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// H4, test 14, property `BothEndsRelease`: a quiet link is closed on the same
+/// bound at both ends, and each end reports it closed (so each end's dialler
+/// lets go). Catches a reaper that runs at the initiator only (or the
+/// responder only), which left every inbound link alive in the field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quiet_link_is_closed_at_both_ends_on_the_same_bound() {
+    let mut p = pair_with_idle(Some(Duration::from_secs(1))).await;
+    let (la, lb) = linked(&mut p).await;
+    wait_for(&mut p.ea, "Closed at a", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    })
+    .await;
+    wait_for(&mut p.eb, "Closed at b", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == lb).then_some(())
+    })
+    .await;
+    assert!(!in_table(&p.a, la) && !in_table(&p.b, lb));
+    let reaped = p.a.counters().idle_reaped + p.b.counters().idle_reaped;
+    assert!(reaped >= 1, "at least one end reaped it itself");
+}
+
+/// H4, test 15, property `NoReapMidMessage` family: a link is reaped only on
+/// the second idle observation, and a stamp that moved between the two resets
+/// it. Catches a one-look reaper, which closed links with a message still
+/// queued in the layer's data plane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_is_reaped_only_on_the_second_idle_observation() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    let idle = Duration::from_secs(10);
+    let base = Instant::now();
+    let at = |s: u64| base + Duration::from_secs(s);
+    let a = &p.a.inner;
+    a.reap_pass(at(11), idle, VANISH_GRACE).await;
+    assert!(in_table(&p.a, la), "the first look only notes the stamp");
+    assert!(p.ea.try_recv().is_err());
+    // Traffic between the two looks moves the stamp: still not closed.
+    p.a.try_send_datagram(la, b"alive").unwrap();
+    a.reap_pass(at(12), idle, VANISH_GRACE).await;
+    assert!(in_table(&p.a, la), "a moved stamp restarts the count");
+    // Two looks at one unchanged stamp close it.
+    a.reap_pass(at(13), idle, VANISH_GRACE).await;
+    assert!(!in_table(&p.a, la));
+    assert_eq!(p.a.counters().idle_reaped, 1);
+    wait_for(&mut p.ea, "Closed", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    })
+    .await;
+}
+
+/// H4, test 16, property `NoReapMidMessage`: a message whose fragments take
+/// longer than the idle bound to send is not reaped part-way. Catches a stamp
+/// taken once at the start of a send. The send is made slow by a seam (a
+/// pause before each fragment) so it outlasts the bound by a wide margin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_whose_fragments_outlast_the_idle_bound_is_not_reaped_mid_send() {
+    let idle = Duration::from_millis(250);
+    let mut p = pair_with_idle(Some(idle)).await;
+    let (la, lb) = linked(&mut p).await;
+    p.a.inner.fragment_delay_ms.store(60, Ordering::Relaxed);
+    let msg = vec![0x5au8; MAX_MESSAGE];
+    let started = Instant::now();
+    p.a.send(la, msg.clone())
+        .await
+        .expect("the long send lands");
+    let took = started.elapsed();
+    let got = wait_for(&mut p.eb, "the long message", |e| match e {
+        LinkEvent::Data { bytes, .. } => Some(bytes),
+        LinkEvent::Closed { .. } => panic!("the link was reaped mid-message"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.len(), msg.len());
+    assert!(got.iter().eq(msg.iter()), "the message arrived whole");
+    assert!(in_table(&p.a, la) && in_table(&p.b, lb));
+    assert!(
+        took > idle * 4,
+        "the send outlasted the idle bound by a wide margin ({took:?})"
+    );
+}
+
+/// Drop `h`'s link at the node while this layer swallows the close event, as a
+/// full control plane would, and wait until the node no longer holds it.
+async fn vanish(l: &RnsLink, h: LinkHandle) {
+    let id = id_of(l, h);
+    l.inner.swallow_closed.store(true, Ordering::Relaxed);
+    l.inner.node.close_link(&id).await.unwrap();
+    until("the node to drop the link", || {
+        !l.inner.node.link_is_established(&id)
+    })
+    .await;
+}
+
+/// H4, test 17, property `NoGhostRecord`: a link the node dropped without an
+/// event is kept for two seconds, then removed and reported closed, and
+/// counted. Catches a record that only the idle bound could clear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_the_node_dropped_without_an_event_is_removed_after_two_seconds() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    vanish(&p.a, la).await;
+    let idle = Duration::from_mins(5);
+    let base = Instant::now();
+    let a = &p.a.inner;
+    a.reap_pass(base, idle, VANISH_GRACE).await;
+    a.reap_pass(base + Duration::from_secs(1), idle, VANISH_GRACE)
+        .await;
+    assert!(in_table(&p.a, la), "kept inside the grace");
+    assert!(p.ea.try_recv().is_err());
+    a.reap_pass(base + VANISH_GRACE, idle, VANISH_GRACE).await;
+    assert!(!in_table(&p.a, la));
+    assert_eq!(p.a.counters().vanished, 1);
+    wait_for(&mut p.ea, "Closed", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    })
+    .await;
+}
+
+/// H4, test 18: a control-plane overflow runs a reconciliation pass at once,
+/// and is counted. Catches an overflow marker swallowed by a catch-all arm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_plane_overflow_runs_a_reconciliation_pass_at_once() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    vanish(&p.a, la).await;
+    assert!(lock(&p.a.inner.table).by_handle[&la.0].gone_since.is_none());
+    p.a.inner
+        .handle(NodeEvent::ControlPlaneOverflow { dropped_count: 7 })
+        .await;
+    assert!(
+        lock(&p.a.inner.table).by_handle[&la.0].gone_since.is_some(),
+        "the pass ran and saw the link gone"
+    );
+    assert_eq!(p.a.counters().control_overflow, 1);
+}
+
+/// H12, test 19: a dial whose link-established event is lost still reports the
+/// link up, as the initiator, with the dialled destination, exactly once.
+/// Catches an `Up` that depends on an event a full control plane can drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_whose_established_event_is_lost_still_reports_up_as_the_initiator() {
+    let mut p = pair().await;
+    p.a.inner.swallow_established.store(true, Ordering::Relaxed);
+    let la =
+        p.a.dial(&Destination {
+            hash: p.b.own_destination(),
+        })
+        .await
+        .expect("dial");
+    let up = wait_for(&mut p.ea, "Up at a", |e| match e {
+        LinkEvent::Up {
+            link,
+            initiator,
+            peer_destination,
+        } => Some((link, initiator, peer_destination)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(up, (la, true, Some(p.b.own_destination())));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), p.ea.recv())
+            .await
+            .is_err(),
+        "exactly one Up"
+    );
+}
+
+/// H12 / F5, test 20: a dial whose establishment retried under a new wire id
+/// gives exactly one handle and one `Up`. The table maps a link under either
+/// id to its one record, in every order the events and the dial can meet.
+#[test]
+fn a_link_named_by_two_ids_is_one_record_in_every_order() {
+    let (connect, wire) = (LinkId::new([1; 16]), LinkId::new([2; 16]));
+    let dest = [9u8; 16];
+    // An event under the connect id came first.
+    let mut t = Table::default();
+    let early = t.ensure(connect);
+    let h = t.register_dialled(connect, wire, dest);
+    assert_eq!(h, early);
+    assert_eq!(t.by_handle.len(), 1);
+    assert_eq!(t.by_id.get(&wire), Some(&h));
+    assert_eq!(t.by_id.get(&connect), Some(&h));
+    assert_eq!(t.by_handle[&h].initiator, Some(true));
+    assert_eq!(t.by_handle[&h].peer_destination, Some(dest));
+    // An event under the wire id came first.
+    let mut t = Table::default();
+    let early = t.ensure(wire);
+    assert_eq!(t.register_dialled(connect, wire, dest), early);
+    assert_eq!(t.by_handle.len(), 1);
+    // Both ids already had records: one survives.
+    let mut t = Table::default();
+    let _old = t.ensure(connect);
+    let new = t.ensure(wire);
+    assert_eq!(t.register_dialled(connect, wire, dest), new);
+    assert_eq!(t.by_handle.len(), 1);
+    // The dial came first.
+    let mut t = Table::default();
+    let h = t.register_dialled(connect, wire, dest);
+    assert_eq!(t.ensure(connect), h);
+    assert_eq!(t.ensure(wire), h);
+    // Removing by either id forgets both.
+    assert_eq!(t.remove(&connect), Some(h));
+    assert!(t.by_id.is_empty() && t.by_handle.is_empty());
+}
+
+/// H12 / F5, test 20, live: after a real dial, an established event under the
+/// link's id is not a second `Up`, and there is one record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_established_event_after_a_dial_is_not_a_second_up() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    let id = id_of(&p.a, la);
+    for _ in 0..2 {
+        p.a.inner
+            .handle(NodeEvent::LinkEstablished {
+                link_id: id,
+                is_initiator: true,
+                destination_hash: DestinationHash::new(p.b.own_destination()),
+            })
+            .await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), p.ea.recv())
+            .await
+            .is_err(),
+        "no second Up"
+    );
+    assert_eq!(lock(&p.a.inner.table).by_handle.len(), 1);
+}
+
+/// H12, test 26: a dial with a path held waits thirty seconds, and one with no
+/// path seeks for three and then waits five; with no identity it is
+/// unreachable at once. Catches a flat timeout (10 s everywhere).
+#[test]
+fn the_dial_waits_as_long_as_the_path_warrants() {
+    let t = DialTimeouts {
+        with_path: Duration::from_secs(30),
+        no_path: Duration::from_secs(5),
+        seek: Duration::from_secs(3),
+    };
+    assert_eq!(t.plan(false, true), DialPlan::Unreachable);
+    assert_eq!(t.plan(false, false), DialPlan::Unreachable);
+    assert_eq!(t.plan(true, true), DialPlan::Dial(Duration::from_secs(30)));
+    assert_eq!(t.plan(true, false), DialPlan::SeekFirst);
+    assert_eq!(t.after_seek(false), Duration::from_secs(5));
+    assert_eq!(t.after_seek(true), Duration::from_secs(30));
+    let c = RnsConfig::new(
+        RnsIdentity::File {
+            path: PathBuf::from("x"),
+        },
+        "a",
+        &["b"],
+    );
+    assert_eq!(
+        (
+            c.dial_timeout_with_path,
+            c.dial_timeout_no_path,
+            c.path_seek_budget
+        ),
+        (t.with_path, t.no_path, t.seek)
+    );
+}
+
+/// H12, test 26: one path request per destination per twenty seconds, the wait
+/// behind an ask in flight is what is left of its budget, behind an old
+/// unanswered ask none, and the memo is bounded.
+#[test]
+fn a_path_is_asked_for_once_per_twenty_seconds_and_the_memo_is_bounded() {
+    let budget = Duration::from_secs(3);
+    let d = [7u8; 16];
+    let t0 = Instant::now();
+    let mut m = PathSeeks::default();
+    let first = m.claim(d, t0, budget);
+    assert_eq!(
+        first,
+        SeekClaim {
+            ask: true,
+            wait: budget
+        }
+    );
+    let behind = m.claim(d, t0 + Duration::from_secs(1), budget);
+    assert_eq!(
+        behind,
+        SeekClaim {
+            ask: false,
+            wait: Duration::from_secs(2)
+        }
+    );
+    let old = m.claim(d, t0 + Duration::from_secs(10), budget);
+    assert_eq!(
+        old,
+        SeekClaim {
+            ask: false,
+            wait: Duration::ZERO
+        }
+    );
+    let again = m.claim(d, t0 + Duration::from_secs(20), budget);
+    assert!(again.ask, "twenty seconds on, it is asked again");
+    // Bounded: a flood of destinations never grows the memo past its cap.
+    let mut m = PathSeeks::default();
+    for i in 0..(PATH_SEEK_TRACKED * 3) {
+        let mut dest = [0u8; 16];
+        dest[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        m.claim(dest, t0 + Duration::from_millis(i as u64), budget);
+        assert!(m.len() <= PATH_SEEK_TRACKED);
+    }
+    assert!(!m.is_empty());
+}
+
+/// H12, test 26, live: with a path held, a dial to a peer that never answers
+/// waits the WITH-PATH bound, not a flat one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_with_a_path_held_waits_the_with_path_bound() {
+    let p = pair_with(|ca, _| {
+        ca.dial_timeout_with_path = Duration::from_millis(1_500);
+        ca.dial_timeout_no_path = Duration::from_millis(100);
+    })
+    .await;
+    let dest = p.b.own_destination();
+    assert!(p.a.inner.node.has_path(&DestinationHash::new(dest)));
+    p.b.shutdown().await;
+    let started = Instant::now();
+    let e = p.a.dial(&Destination { hash: dest }).await.unwrap_err();
+    let took = started.elapsed();
+    assert_eq!(e, LinkError::DialTimeout);
+    assert!(
+        took >= Duration::from_millis(1_400),
+        "waited the with-path bound, not the no-path one ({took:?})"
+    );
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }
