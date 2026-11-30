@@ -31,7 +31,10 @@ use async_trait::async_trait;
 use ciris_crypto::composite::CompositeSigningKey;
 use ciris_crypto::xwing::XWingSecretKey;
 
-use super::{learn, next_link, sha, spec, Spec};
+use super::{
+    ckt_urn, learn, next_link, sha, IdRule, MemStore, NodeRoute, PeerKeys, RowId, SoftStatic, Spec,
+    Statement,
+};
 use crate::call::api::{Clock as _, SystemClock as CallSystemClock};
 use crate::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
 use crate::call::core::{Roster, RosterMember};
@@ -48,7 +51,9 @@ use crate::mesh::wire::call::{
 };
 use crate::rooms::keys::{KeyName as RoomsKeyName, RecipientKey, RoomId, Rooms};
 use crate::rooms::store::MemoryRoomStateStore;
+use crate::store_port::Audience;
 use crate::store_port::{PeerRef, PortError};
+use std::collections::BTreeSet;
 
 const ROOM: &str = "room-node-witness";
 
@@ -88,6 +93,65 @@ impl RoomMembers for Table {
             .get(peer)
             .cloned()
             .unwrap_or(MemberVerdict::NotMember))
+    }
+}
+
+/// Each node's own Reticulum keys: the stock helper gives every node the same
+/// ones, so a call delivered to the wrong member could pass by accident.
+fn keys_of(n: u8) -> PeerKeys {
+    PeerKeys {
+        reticulum_x25519: [n; 32],
+        reticulum_ed25519: [n ^ 0x80; 32],
+    }
+}
+
+/// `tests.rs`'s `spec` with the node's Reticulum keys as a parameter.
+fn own_spec(
+    net: &crate::mesh::link::mem::MemNet,
+    name: &'static str,
+    dest_byte: u8,
+    keys: PeerKeys,
+) -> Spec {
+    let store = Arc::new(MemStore::new(IdRule::Sha256));
+    store.audience_when(Arc::new(|b: &[u8]| {
+        b.starts_with(b"route:")
+            .then(|| Audience::Keys(BTreeSet::new()))
+    }));
+    let seed = sha(format!("seed-{name}").as_bytes());
+    let stat = SoftStatic::from_seed(&seed);
+    let dest = [dest_byte; 16];
+    let me = PeerRef::new(&ckt_urn(&sha(format!("id:{name}").as_bytes())));
+    let statements = [format!("key:{name}"), format!("route:{name}")]
+        .iter()
+        .map(|s| {
+            let (statement_id, row_id) = store.ids_for(s.as_bytes()).unwrap();
+            Statement {
+                statement_id,
+                row_id,
+                bytes: Arc::from(s.as_bytes()),
+            }
+        })
+        .collect();
+    let route = NodeRoute {
+        reticulum_x25519_pubkey: keys.reticulum_x25519,
+        reticulum_ed25519_pubkey: keys.reticulum_ed25519,
+        destination_hash: dest,
+        app_name: "test".to_owned(),
+        aspects: vec![],
+        transit_xwing_pubkey: Box::new(stat.public()),
+        row_id: RowId(sha(format!("route-row-{name}").as_bytes())),
+        statements,
+    };
+    store.set_node_route(me.clone(), route.clone());
+    Spec {
+        name,
+        me,
+        kid: sha(format!("kid-{name}").as_bytes()),
+        dest,
+        seed,
+        store,
+        layer: net.node_with_keys(dest, keys),
+        route,
     }
 }
 
@@ -187,7 +251,12 @@ async fn cast(
     let net = crate::mesh::link::mem::MemNet::new(61);
     let mut people = Vec::new();
     for (i, name) in names.iter().enumerate() {
-        let s = spec(&net, name, 0x90 + u8::try_from(i).unwrap());
+        let s = own_spec(
+            &net,
+            name,
+            0x90 + u8::try_from(i).unwrap(),
+            keys_of(0x11 * (u8::try_from(i).unwrap() + 1)),
+        );
         let sk = XWingSecretKey::generate().unwrap();
         let pk = RecipientKey::of(&sk);
         let rooms = Arc::new(
