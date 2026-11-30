@@ -77,6 +77,12 @@ pub const REQUEST_MAGIC: [u8; 4] = *b"CREQ";
 pub const RESPONSE_MAGIC: [u8; 4] = *b"CRSP";
 /// Magic of a `Call` frame.
 pub const CALL_MAGIC: [u8; 4] = *b"CCAL";
+/// Magic of an `Object` frame.
+pub const OBJECT_MAGIC: [u8; 4] = *b"COBJ";
+/// Most statements in one `Object` frame.
+pub const MAX_OBJECT_STATEMENTS: usize = 64;
+/// Most statement bytes in one `Object` frame, summed over its statements.
+pub const MAX_OBJECT_LEN: usize = 256 * 1024;
 
 /// Magic of a `Sealed` frame.
 pub const SEALED_MAGIC: [u8; 4] = *b"CSEV";
@@ -101,7 +107,7 @@ pub const MAX_SEALED_HOPS: u8 = 2;
 /// Most recipient ids in one `SealedRecipients` frame.
 pub const MAX_RECIPIENTS_PER_FRAME: usize = 64;
 
-const ALL_MAGICS: [[u8; 4]; 11] = [
+const ALL_MAGICS: [[u8; 4]; 12] = [
     HELLO_MAGIC,
     HAVE_MAGIC,
     WANT_MAGIC,
@@ -112,6 +118,7 @@ const ALL_MAGICS: [[u8; 4]; 11] = [
     SEALED_MAGIC,
     SEALED_ACK_MAGIC,
     SEALED_RECIPIENTS_MAGIC,
+    OBJECT_MAGIC,
     CALL_MAGIC,
 ];
 
@@ -138,6 +145,11 @@ pub struct HaveEntry {
     /// Its serving class (`0..=MAX_CLASS`; a larger byte is read as 2).
     pub class: u8,
 }
+
+/// The id of an object: exactly 32 bytes. An object is a group of statements
+/// the store admits whole, in one call, all or nothing (a bundle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId(pub [u8; ID_LEN]);
 
 /// One statement in a `Hello`, with the row it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +341,16 @@ pub enum Frame {
         /// One to `MAX_CALL_FRAME_LEN` bytes.
         bytes: Vec<u8>,
     },
+    /// An object: statements the store admits whole or not at all (a
+    /// bundle). The order of the statements is kept; this module never looks
+    /// inside one. Never split across frames.
+    Object {
+        /// The object's id, as the store named it.
+        object_id: ObjectId,
+        /// One to `MAX_OBJECT_STATEMENTS` statements, `MAX_OBJECT_LEN` bytes
+        /// in all, none empty.
+        statements: Vec<Arc<[u8]>>,
+    },
 }
 
 impl std::fmt::Debug for Frame {
@@ -410,6 +432,14 @@ impl std::fmt::Debug for Frame {
             Frame::Call { bytes } => f
                 .debug_struct("Call")
                 .field("bytes_len", &bytes.len())
+                .finish(),
+            Frame::Object {
+                object_id,
+                statements,
+            } => f
+                .debug_struct("Object")
+                .field("object_id", object_id)
+                .field("statements", &statements.len())
                 .finish(),
         }
     }
@@ -788,6 +818,34 @@ impl Frame {
                 put_header(out, CALL_MAGIC);
                 put_blob16(out, bytes, MAX_CALL_FRAME_LEN, true, "call")?;
             }
+            Frame::Object {
+                object_id,
+                statements,
+            } => {
+                if statements.is_empty() {
+                    return Err(EncodeError::EmptyField {
+                        field: "statements",
+                    });
+                }
+                if statements.len() > MAX_OBJECT_STATEMENTS {
+                    return Err(EncodeError::OverLimit {
+                        field: "statements",
+                    });
+                }
+                let count = u8::try_from(statements.len()).map_err(|_| EncodeError::OverLimit {
+                    field: "statements",
+                })?;
+                let total: usize = statements.iter().map(|b| b.len()).sum();
+                if total > MAX_OBJECT_LEN {
+                    return Err(EncodeError::OverLimit { field: "object" });
+                }
+                put_header(out, OBJECT_MAGIC);
+                out.extend_from_slice(&object_id.0);
+                out.push(count);
+                for b in statements {
+                    put_blob32(out, b, MAX_STATEMENT_LEN, true, "statement")?;
+                }
+            }
         }
         Ok(())
     }
@@ -814,6 +872,7 @@ impl Frame {
             Frame::SealedAck { .. } => "mesh_sealed_ack",
             Frame::SealedRecipients { .. } => "mesh_sealed_recipients",
             Frame::Call { .. } => "mesh_call",
+            Frame::Object { .. } => "mesh_object",
         }
     }
 
@@ -939,6 +998,10 @@ impl Frame {
             CALL_MAGIC => Frame::Call {
                 bytes: cur.blob16(MAX_CALL_FRAME_LEN, true, "call")?,
             },
+            OBJECT_MAGIC => Frame::Object {
+                object_id: ObjectId(cur.id32()?),
+                statements: cur.object_statements()?,
+            },
             _ => return Err(DecodeError::UnknownMagic),
         };
         if !cur.rest.is_empty() {
@@ -1035,6 +1098,41 @@ impl<'a> Cursor<'a> {
         self.take(ID_LEN)?
             .try_into()
             .map_err(|_| DecodeError::Truncated)
+    }
+
+    fn object_statements(&mut self) -> Result<Vec<Arc<[u8]>>, DecodeError> {
+        let count = usize::from(self.u8()?);
+        if count == 0 {
+            return Err(DecodeError::EmptyField {
+                field: "statements",
+            });
+        }
+        if count > MAX_OBJECT_STATEMENTS {
+            return Err(DecodeError::OverLimit {
+                field: "statements",
+            });
+        }
+        // Each statement costs at least 5 bytes, so the buffer bounds the count.
+        let mut out = Vec::with_capacity(count.min(self.rest.len() / 5));
+        let mut total = 0usize;
+        for _ in 0..count {
+            let len = usize::try_from(self.u32()?)
+                .map_err(|_| DecodeError::OverLimit { field: "statement" })?;
+            if len > MAX_STATEMENT_LEN {
+                return Err(DecodeError::OverLimit { field: "statement" });
+            }
+            total = total.saturating_add(len);
+            if total > MAX_OBJECT_LEN {
+                return Err(DecodeError::OverLimit { field: "object" });
+            }
+            out.push(Arc::from(self.bounded(
+                len,
+                MAX_STATEMENT_LEN,
+                true,
+                "statement",
+            )?));
+        }
+        Ok(out)
     }
 
     fn hello_statements(&mut self) -> Result<Vec<HelloStatement>, DecodeError> {
@@ -1987,6 +2085,119 @@ mod tests {
         let bytes = f.encode().unwrap();
         assert_eq!(bytes.len(), MAX_STATEMENT_LEN + ROW_FRAME_OVERHEAD);
         assert!(bytes.len() <= crate::mesh::link::MAX_MESSAGE);
+    }
+
+    fn obj(n: u8, parts: &[&[u8]]) -> Frame {
+        Frame::Object {
+            object_id: ObjectId([n; ID_LEN]),
+            statements: parts.iter().map(|b| arc(b)).collect(),
+        }
+    }
+
+    /// Catches a change in the Object layout (magic, version, object id, one
+    /// count byte, then u32 length and bytes per statement).
+    #[test]
+    fn golden_bytes_for_an_object_frame_are_exact() {
+        let f = obj(0xB1, &[&[1, 2], &[3]]);
+        let golden = [
+            &b"COBJ"[..],
+            &[0x01],
+            &[0xB1; 32],
+            &[2],
+            &[0, 0, 0, 2, 1, 2],
+            &[0, 0, 0, 1, 3],
+        ]
+        .concat();
+        assert_eq!(f.encode().unwrap(), golden);
+        assert_eq!(Frame::decode(&golden).unwrap(), f);
+        assert_eq!(f.kind_name(), "mesh_object");
+        assert!(is_mesh_frame(&golden));
+    }
+
+    /// Catches an object that round-trips wrongly at its limits, and one that
+    /// breaks a limit on encode or on decode (built by hand).
+    #[test]
+    fn an_object_round_trips_at_its_limits_and_refuses_one_past_them() {
+        let max_count = Frame::Object {
+            object_id: ObjectId([1; ID_LEN]),
+            statements: (0..MAX_OBJECT_STATEMENTS)
+                .map(|i| arc(&[u8::try_from(i).unwrap()]))
+                .collect(),
+        };
+        assert_eq!(
+            Frame::decode(&max_count.encode().unwrap()).unwrap(),
+            max_count
+        );
+        let max_len = obj(2, &[&vec![7; MAX_OBJECT_LEN]]);
+        assert_eq!(Frame::decode(&max_len.encode().unwrap()).unwrap(), max_len);
+        // One past, on encode.
+        let over_count = Frame::Object {
+            object_id: ObjectId([1; ID_LEN]),
+            statements: (0..=MAX_OBJECT_STATEMENTS).map(|_| arc(&[1])).collect(),
+        };
+        assert!(matches!(
+            over_count.encode(),
+            Err(EncodeError::OverLimit { .. })
+        ));
+        let over_len = obj(2, &[&vec![7; MAX_OBJECT_LEN], &[1]]);
+        assert!(matches!(
+            over_len.encode(),
+            Err(EncodeError::OverLimit { .. })
+        ));
+        assert!(matches!(
+            obj(3, &[&[]]).encode(),
+            Err(EncodeError::EmptyField { .. })
+        ));
+        assert!(matches!(
+            Frame::Object {
+                object_id: ObjectId([1; ID_LEN]),
+                statements: vec![]
+            }
+            .encode(),
+            Err(EncodeError::EmptyField { .. })
+        ));
+        // One past, on decode, from hand-built bytes.
+        let mut v = hdr(OBJECT_MAGIC);
+        v.extend_from_slice(&[0; ID_LEN]);
+        v.push(u8::try_from(MAX_OBJECT_STATEMENTS + 1).unwrap());
+        over_limit_dec(&v);
+        let mut v = hdr(OBJECT_MAGIC);
+        v.extend_from_slice(&[0; ID_LEN]);
+        v.push(2);
+        v.extend_from_slice(&be32(MAX_OBJECT_LEN));
+        v.extend_from_slice(&vec![0; MAX_OBJECT_LEN]);
+        v.extend_from_slice(&be32(1));
+        over_limit_dec(&v);
+        // A length that claims more than the bytes left is Truncated, and the
+        // buffer is not allocated from it.
+        let mut v = hdr(OBJECT_MAGIC);
+        v.extend_from_slice(&[0; ID_LEN]);
+        v.push(1);
+        v.extend_from_slice(&be32(1000));
+        v.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(Frame::decode(&v), Err(DecodeError::Truncated));
+    }
+
+    /// Catches an object decoder that accepts a prefix, trailing bytes, or an
+    /// empty statement.
+    #[test]
+    fn an_object_frame_refuses_every_prefix_trailing_bytes_and_an_empty_statement() {
+        let f = obj(5, &[&[1, 2, 3], &[4], &[5, 6]]);
+        let bytes = f.encode().unwrap();
+        for cut in 0..bytes.len() {
+            assert!(Frame::decode(&bytes[..cut]).is_err(), "cut {cut}");
+        }
+        let mut more = bytes.clone();
+        more.push(0);
+        assert_eq!(Frame::decode(&more), Err(DecodeError::TrailingBytes));
+        let mut v = hdr(OBJECT_MAGIC);
+        v.extend_from_slice(&[0; ID_LEN]);
+        v.push(1);
+        v.extend_from_slice(&be32(0));
+        assert!(matches!(
+            Frame::decode(&v),
+            Err(DecodeError::EmptyField { .. })
+        ));
     }
 
     /// Catches a codec that clamps or rejects a class byte it does not know:

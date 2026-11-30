@@ -4,6 +4,7 @@
 //! carries no signature of its own. A statement is a signed row held as
 //! opaque bytes; nothing in this module looks inside one.
 
+pub mod accord;
 pub mod admit;
 pub mod anchor;
 pub mod budget;
@@ -28,9 +29,11 @@ pub mod replicate;
 pub mod request;
 #[cfg(feature = "transport-reticulum")]
 pub mod rns;
+#[cfg(all(test, feature = "transport-reticulum"))]
+mod rns_witness;
 pub mod seal;
 pub mod shape;
 pub mod stall;
 
-pub use metrics::{Scope, TelemetryEvent};
+pub use gauge::{GateVerdict, Scope, TelemetryEvent};
 pub use node::{Mesh, MeshConfig, MeshHandle};

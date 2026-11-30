@@ -19,10 +19,10 @@ mod blob;
 
 use super::HelloSet;
 use super::{
-    AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter, ChunkEntry, ContactCode,
-    Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeRoute, OwnerOutcome,
-    Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RowId,
-    Statement, StatementId, StorePort, WaitKind, WriteOutcome,
+    AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
+    ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow,
+    NodeRoute, ObjectId, OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published, PutOutcome,
+    ReadAnswer, RefusalName, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -94,7 +94,13 @@ struct Inner {
     route_feed: BTreeMap<Cursor, PeerRef>,
     routes: HashMap<PeerRef, NodeRoute>,
     route_hooks: Vec<RouteHook>,
-    accord: Vec<Arc<[u8]>>,
+    accord: Vec<AccordItem>,
+    accord_lacks: usize,
+    wait_kept: bool,
+    object_wait_row: Option<RowId>,
+    refuse_object: bool,
+    bundle_bytes: std::collections::HashSet<Vec<u8>>,
+    in_object: bool,
     keys: std::collections::HashSet<String>,
     hold_ids: HashMap<RowId, WaitKind>,
     wait_ids: HashMap<RowId, WaitKind>,
@@ -245,6 +251,11 @@ impl Inner {
             self.counters.refused += 1;
             return refused("malformed", false);
         };
+        if !self.in_object && self.bundle_bytes.contains(&bytes[..]) {
+            // A bundle statement is not a row: the real door refuses it so.
+            self.counters.refused += 1;
+            return refused("edition2_not_a_row", false);
+        }
         if offered.is_some_and(|o| o != rid) {
             self.counters.refused += 1;
             return refused("row_id_mismatch", false);
@@ -267,9 +278,15 @@ impl Inner {
             .get(&rid)
             .filter(|w| !self.satisfied(w))
             .cloned();
+        let mut forced_wait = None;
         if let Some(on) = waiting {
             self.counters.waiting += 1;
-            return PutOutcome::Waiting { on };
+            if !self.wait_kept {
+                return PutOutcome::Waiting { on };
+            }
+            // The new door: the statement is STORED as held and becomes kept
+            // by itself when its dependency lands; the answer is still a wait.
+            forced_wait = Some(on);
         }
         if let Some(row) = self.rows.get_mut(&rid) {
             row.statements.push((sid, bytes));
@@ -287,12 +304,13 @@ impl Inner {
             self.add_feed(sid, rid);
             return outcome;
         }
-        let wait = self
-            .hold_ids
-            .get(&rid)
-            .cloned()
-            .or_else(|| self.hold_fns.iter().find_map(|f| f(&bytes)))
-            .filter(|w| !self.satisfied(w));
+        let wait = forced_wait.clone().or_else(|| {
+            self.hold_ids
+                .get(&rid)
+                .cloned()
+                .or_else(|| self.hold_fns.iter().find_map(|f| f(&bytes)))
+                .filter(|w| !self.satisfied(w))
+        });
         let audience = self
             .audience_ids
             .get(&rid)
@@ -300,6 +318,9 @@ impl Inner {
             .or_else(|| self.audience_fns.iter().find_map(|f| f(&bytes)))
             .unwrap_or(Audience::Everyone);
         let (state, outcome) = match wait {
+            Some(w) if forced_wait.is_some() => {
+                (State::Held(w.clone()), PutOutcome::Waiting { on: w })
+            }
             Some(w) => {
                 self.counters.held += 1;
                 (State::Held(w.clone()), PutOutcome::Held { waiting_on: w })
@@ -336,6 +357,12 @@ impl MemStore {
                 routes: HashMap::new(),
                 route_hooks: Vec::new(),
                 accord: Vec::new(),
+                accord_lacks: 0,
+                wait_kept: false,
+                object_wait_row: None,
+                refuse_object: false,
+                bundle_bytes: std::collections::HashSet::new(),
+                in_object: false,
                 keys: std::collections::HashSet::default(),
                 hold_ids: HashMap::new(),
                 wait_ids: HashMap::new(),
@@ -422,6 +449,14 @@ impl MemStore {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Choose what a `Waiting` answer means. `false` (the old door): the
+    /// statement is NOT kept and must be offered again. `true` (the new door):
+    /// it is stored as held and becomes kept by itself when its dependency
+    /// lands. Either way the answer is `Waiting`.
+    pub fn set_waiting_kept(&self, kept: bool) {
+        self.lock().wait_kept = kept;
+    }
+
     /// Give every statement of the row `row` the serving class `class`. Set it
     /// before the statement is admitted: the class is read when the statement
     /// enters the feed. The default is 2.
@@ -501,9 +536,76 @@ impl MemStore {
     }
 
     /// Set what [`StorePort::accord_set`] answers: these statements, in this
-    /// order (test helper).
+    /// order, every one rank 1 (test helper). Use
+    /// [`MemStore::set_accord_items`] to set ranks.
     pub fn set_accord(&self, rows: &[&[u8]]) {
-        self.lock().accord = rows.iter().map(|r| Arc::from(*r)).collect();
+        let items: Vec<(u8, &[u8])> = rows.iter().map(|r| (1, *r)).collect();
+        self.set_accord_items(&items);
+    }
+
+    /// Set the accord set as `(rank, statement)` pairs, in insertion order
+    /// (test helper). The ids come from this store's rule. The store orders
+    /// them by rank when it answers.
+    pub fn set_accord_items(&self, rows: &[(u8, &[u8])]) {
+        let items = rows
+            .iter()
+            .filter_map(|(rank, b)| {
+                derive(self.rule, b).map(|(statement_id, row_id)| AccordItem {
+                    statement_id,
+                    row_id: Some(row_id),
+                    object_id: None,
+                    bytes: Arc::from(*b),
+                    rank: *rank,
+                    kind: Arc::from("test"),
+                })
+            })
+            .collect();
+        self.lock().accord = items;
+    }
+
+    /// Add an accord object (a bundle): these statements, one object, at
+    /// `rank` (test helper). Its items carry an object id and no row id. The
+    /// statements are refused as rows (`edition2_not_a_row`) and admitted
+    /// only by [`StorePort::apply_object`], as the real door does.
+    pub fn add_accord_object(&self, rank: u8, statements: &[&[u8]]) -> ObjectId {
+        let mut h = Sha256::new();
+        for b in statements {
+            h.update(sha(b));
+        }
+        let oid = ObjectId(h.finalize().into());
+        let mut g = self.lock();
+        for b in statements {
+            g.bundle_bytes.insert(b.to_vec());
+            if let Some((statement_id, _)) = derive(self.rule, b) {
+                g.accord.push(AccordItem {
+                    statement_id,
+                    row_id: None,
+                    object_id: Some(oid),
+                    bytes: Arc::from(*b),
+                    rank,
+                    kind: Arc::from("bundle"),
+                });
+            }
+        }
+        oid
+    }
+
+    /// Make `apply_object` answer a retryable `Waiting` until the row `row` is
+    /// held (a cited row that is neither in the list nor held). `None` clears
+    /// it.
+    pub fn object_waits_for_row(&self, row: Option<RowId>) {
+        self.lock().object_wait_row = row;
+    }
+
+    /// Make `apply_object` refuse for good.
+    pub fn refuse_objects(&self, refuse: bool) {
+        self.lock().refuse_object = refuse;
+    }
+
+    /// Say which rows a bundle cites that this store does not hold (test
+    /// helper for the `lacks` telemetry).
+    pub fn set_accord_lacks(&self, n: usize) {
+        self.lock().accord_lacks = n;
     }
 
     /// When a statement whose bytes begin with `prefix` is admitted, the
@@ -771,20 +873,100 @@ impl StorePort for MemStore {
         Ok(self.lock().routes.get(node).cloned())
     }
 
-    async fn accord_set(&self) -> Result<Vec<Statement>, PortError> {
+    async fn apply_object(
+        &self,
+        _from: &PeerRef,
+        statements: &[Arc<[u8]>],
+    ) -> Result<PutOutcome, PortError> {
+        let mut g = self.lock();
+        if g.refuse_object {
+            g.counters.refused += 1;
+            return Ok(refused("object_refused", false));
+        }
+        if let Some(r) = g.object_wait_row {
+            let held = g
+                .rows
+                .get(&r)
+                .is_some_and(|row| matches!(row.state, State::Admitted));
+            if !held {
+                g.counters.waiting += 1;
+                return Ok(PutOutcome::Waiting {
+                    on: WaitKind::MissingRow(r),
+                });
+            }
+        }
+        // All or nothing: the whole list is offered under one lock.
+        let rule = self.rule;
+        g.in_object = true;
+        let mut outcome = PutOutcome::AlreadyHeld;
+        for b in statements {
+            match g.ingest(rule, Arc::clone(b), None) {
+                PutOutcome::Admitted => outcome = PutOutcome::Admitted,
+                PutOutcome::Refused { name, retryable } => {
+                    g.in_object = false;
+                    return Ok(PutOutcome::Refused { name, retryable });
+                }
+                _ => {}
+            }
+        }
+        g.in_object = false;
+        Ok(outcome)
+    }
+
+    async fn accord_set(
+        &self,
+        max_statements: usize,
+        max_bytes: usize,
+    ) -> Result<AccordSet, PortError> {
+        // Serving order is rank, then the order set (stable). The bound cuts
+        // in that order, never dropping a lower rank for a higher one. Unlike
+        // persist, this store does not keep a multi-statement row whole: the
+        // tests that use it set single statements.
         let g = self.lock();
-        let out = g
-            .accord
-            .iter()
-            .filter_map(|b| {
-                derive(self.rule, b).map(|(statement_id, row_id)| Statement {
-                    statement_id,
-                    row_id,
-                    bytes: b.clone(),
-                })
-            })
-            .collect();
-        Ok(out)
+        // Group the statements of one row: a group goes whole or not at all.
+        let mut groups: Vec<Vec<&AccordItem>> = Vec::new();
+        for it in &g.accord {
+            let same = |first: &AccordItem| match (it.row_id, it.object_id) {
+                (Some(r), _) => first.row_id == Some(r),
+                (None, Some(o)) => first.object_id == Some(o),
+                (None, None) => false,
+            };
+            if let Some(grp) = groups
+                .iter_mut()
+                .find(|grp| grp.first().is_some_and(|f| same(f)))
+            {
+                grp.push(it);
+                continue;
+            }
+            groups.push(vec![it]);
+        }
+        // A group's rank is its lowest; the sort is stable.
+        groups.sort_by_key(|grp| grp.iter().map(|i| i.rank).min().unwrap_or(u8::MAX));
+        let mut items = Vec::new();
+        let mut bytes = 0usize;
+        let mut cut = false;
+        for grp in groups {
+            let size: usize = grp.iter().map(|i| i.bytes.len()).sum();
+            if cut
+                || items.len() + grp.len() > max_statements
+                || bytes.saturating_add(size) > max_bytes
+            {
+                cut = true;
+                continue;
+            }
+            bytes += size;
+            items.extend(grp.into_iter().cloned());
+        }
+        let total = g.accord.len();
+        let not_included_count = total - items.len();
+        Ok(AccordSet {
+            truncated: not_included_count > 0,
+            not_included: not_included_count,
+            not_included_count,
+            items,
+            lacks: g.accord_lacks,
+            cited_other: 0,
+        })
     }
 
     async fn admit_dialled_hello(

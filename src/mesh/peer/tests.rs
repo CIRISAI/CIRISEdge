@@ -231,7 +231,9 @@ impl Pair {
     fn counted(&self, side: Side, token: &str) -> usize {
         self.seen(side)
             .iter()
-            .filter(|a| matches!(a, SessionAction::Count { token: t } if *t == token))
+            .filter(|a| {
+                matches!(a, SessionAction::Count { token: t } | SessionAction::Refused { token: t } if *t == token)
+            })
             .count()
     }
 }
@@ -1283,107 +1285,12 @@ async fn peer_driver_a_stuck_link_does_not_delay_another_and_a_full_queue_closes
     let _ = a_me;
 }
 
-fn stored_order(s: &MemStore) -> Vec<[u8; 32]> {
-    futures::executor::block_on(s.since(None, 1000))
-        .unwrap()
-        .items
-        .iter()
-        .map(|i| i.statement_id.0)
-        .collect()
-}
-
-fn ids_of(s: &MemStore, rows: &[&[u8]]) -> Vec<[u8; 32]> {
-    rows.iter().map(|r| s.ids_for(r).unwrap().0 .0).collect()
-}
-
-/// Would catch an accord set that is not in the first frame a stranger sees,
-/// that comes after a handshake part, or that reaches the door out of order.
+/// Would catch a Hello that grew: it is exactly the node's hello set, and the
+/// accord rows are not in it.
 #[tokio::test]
-async fn peer_a_stranger_gets_the_accord_rows_in_the_first_frame_in_order() {
+async fn peer_the_hello_is_exactly_the_hello_set_and_carries_no_accord_row() {
     let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
-    learn(&a, &b);
     b.store.set_accord(&[b"accord:halt", b"accord:notify"]);
-    let mut p = Pair::new(&a, &b);
-    p.up().await;
-    // Before anything else is said, B's first message is the plain Hello.
-    assert!(p.raw_b[0].starts_with(b"CMHL"));
-    let expect = Frame::Hello {
-        statements: ["key:b", "route:b", "accord:halt", "accord:notify"]
-            .iter()
-            .map(|s| HelloStatement {
-                row_id: FrameRowId(sha(s.as_bytes())),
-                statement: Arc::from(s.as_bytes()),
-            })
-            .collect(),
-    }
-    .encode()
-    .unwrap();
-    assert_eq!(p.raw_b[0], expect);
-    p.settle().await;
-    let want = ids_of(
-        &a.store,
-        &[b"key:b", b"route:b", b"accord:halt", b"accord:notify"],
-    );
-    assert_eq!(stored_order(&a.store), want);
-}
-
-/// Would catch a keyed but unattributed dialler whose accord rows never reach
-/// the dialled node's door.
-#[tokio::test]
-async fn peer_a_keyed_unattributed_dialler_sends_its_accord_rows_sealed() {
-    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
-    learn(&a, &b);
-    a.store.set_accord(&[b"accord:from-a"]);
-    let mut p = Pair::new(&a, &b);
-    p.up().await;
-    p.settle().await;
-    // B never learns A's route: the link stays unattributed at B.
-    assert_eq!(p.b.state(), &LinkState::KeyedUnattributed);
-    let want = ids_of(&b.store, &[b"key:a", b"route:a", b"accord:from-a"]);
-    assert_eq!(stored_order(&b.store), want);
-}
-
-/// Would catch an oversize accord set that is dropped whole, sent past the
-/// frame's limits, or cut without a count.
-#[tokio::test]
-async fn peer_an_oversize_accord_set_is_cut_in_order_and_counted() {
-    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
-    learn(&a, &b);
-    let rows: Vec<Vec<u8>> = (0..40)
-        .map(|i| format!("accord:{i:02}").into_bytes())
-        .collect();
-    let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
-    b.store.set_accord(&refs);
-    let mut p = Pair::new(&a, &b);
-    p.up().await;
-    // Two hello rows and thirty accord rows fill the frame's 32.
-    assert_eq!(p.counted(Side::B, "mesh_peer_accord_truncated"), 1);
-    p.settle().await;
-    let mut want = vec![b"key:b".as_slice(), b"route:b"];
-    want.extend(refs.iter().take(30));
-    assert_eq!(stored_order(&a.store), ids_of(&a.store, &want));
-}
-
-/// Would catch a store's overflow past 64 statements being sent on.
-#[tokio::test]
-async fn peer_the_accord_read_is_bounded_and_the_overflow_counted() {
-    let s = MemStore::new(IdRule::Sha256);
-    let rows: Vec<Vec<u8>> = (0..70).map(|i| format!("r{i}").into_bytes()).collect();
-    let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
-    s.set_accord(&refs);
-    let (ans, _) = answer_query(&s, StoreQuery::Accord).await;
-    let StoreAnswer::Accord { rows, overflow } = ans else {
-        panic!("accord answer");
-    };
-    assert_eq!(rows.len(), MAX_ACCORD_STATEMENTS);
-    assert!(overflow);
-}
-
-/// Would catch a changed Hello when there is nothing in the accord set: the
-/// bytes are the node's hello set, exactly as before.
-#[tokio::test]
-async fn peer_an_empty_accord_set_leaves_the_hello_bytes_unchanged() {
-    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
     let mut p = Pair::new(&a, &b);
     p.up().await;
     let expect = Frame::Hello {
@@ -1400,4 +1307,618 @@ async fn peer_an_empty_accord_set_leaves_the_hello_bytes_unchanged() {
     .encode()
     .unwrap();
     assert_eq!(p.raw_b, vec![expect]);
+}
+
+fn accord_row(n: u8) -> Frame {
+    Frame::Row {
+        row_id: crate::mesh::frame::RowId([n; 32]),
+        statement_id: crate::mesh::frame::StatementId([n; 32]),
+        statement: Arc::from(vec![n; 4]),
+    }
+}
+
+/// Would catch an unattributed link that cannot carry accord rows, one that
+/// lets a Have through, or one that carries an unbounded number: rows go
+/// both ways, bounded, and only until the first Have.
+#[tokio::test]
+async fn peer_an_unattributed_link_carries_accord_rows_both_ways_bounded() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    // B never learned A: B is keyed unattributed, and A waits on promotion.
+    assert_eq!(p.b.state(), &LinkState::KeyedUnattributed);
+    let m = p.a.seal_frame(&accord_row(1)).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&m)).await;
+    assert_eq!(delivered(&p, Side::B), vec![(None, accord_row(1))]);
+    let m = p.b.seal_frame(&accord_row(2)).unwrap();
+    p.feed(Side::A, SessionEvent::Message(&m)).await;
+    assert_eq!(delivered(&p, Side::A), vec![(None, accord_row(2))]);
+    // A Have closes the window: later rows are dropped and counted.
+    let hv = p.a.seal_bytes(&have().encode().unwrap()).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&hv)).await;
+    let m = p.a.seal_frame(&accord_row(3)).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&m)).await;
+    assert_eq!(delivered(&p, Side::B).len(), 1);
+    assert!(p.counted(Side::B, "mesh_peer_unattributed_frame") >= 2);
+    // The bound: past the cap an unattributed end refuses to seal more rows.
+    let (c, d) = (tn("c", 0xc1), tn("d", 0xd2));
+    learn(&c, &d);
+    let mut q = Pair::new(&c, &d);
+    q.up().await;
+    q.settle().await;
+    let mut sealed = 0;
+    for n in 0..80u8 {
+        if q.b.seal_frame(&accord_row(n)).is_ok() {
+            sealed += 1;
+        }
+    }
+    assert_eq!(sealed, crate::mesh::accord::MAX_ACCORD_STATEMENTS);
+}
+
+async fn media_in(u: &mut LinkUp) -> Vec<u8> {
+    let m = u.media.as_mut().expect("the layer carries datagrams");
+    tokio::time::timeout(Duration::from_secs(10), m.inbound.recv())
+        .await
+        .expect("a datagram arrived in time")
+        .expect("the queue is open")
+        .bytes
+}
+
+/// Would catch a media gate that opens before attribution, stays shut after
+/// a promotion, or a datagram that does not cross: first contact is shut
+/// until the promotion, then datagrams flow both ways on the shared seal.
+#[tokio::test]
+async fn peer_media_gate_is_shut_until_the_promotion_then_datagrams_cross() {
+    use crate::mesh::media::MediaSendError;
+    let net = MemNet::new(21);
+    // Each hop takes a while, so the promotion round trip is not over when
+    // the keyed link is handed up.
+    net.delay_ms(40..=40);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let b_dest = b.dest;
+    let mut da = spawn_node(&net, &a);
+    let mut db = spawn_node(&net, &b);
+    da.layer.dial(&Destination { hash: b_dest }).await.unwrap();
+    let mut ua = next_up(&mut da).await;
+    // First contact: keyed and not attributed, so the gate is shut.
+    assert_eq!(ua.peer, None);
+    assert_eq!(
+        ua.media.as_ref().unwrap().port.try_send(b"early"),
+        Err(MediaSendError::NotReady)
+    );
+    let mut ub = next_up(&mut db).await;
+    attributed(&mut ua).await;
+    attributed(&mut ub).await;
+    // Promoted: open at both ends, on the re-keyed shared seal.
+    ua.media.as_ref().unwrap().port.try_send(b"from-a").unwrap();
+    ub.media.as_ref().unwrap().port.try_send(b"from-b").unwrap();
+    assert_eq!(media_in(&mut ub).await, b"from-a");
+    assert_eq!(media_in(&mut ua).await, b"from-b");
+}
+
+/// Would catch a mutual link whose gate is not opened at attribution, and a
+/// closed link whose port still sends.
+#[tokio::test]
+async fn peer_media_gate_opens_at_mutual_attribution_and_shuts_at_close() {
+    use crate::mesh::media::{GateState, MediaSendError};
+    let net = MemNet::new(22);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let b_dest = b.dest;
+    let mut da = spawn_node(&net, &a);
+    let mut db = spawn_node(&net, &b);
+    da.layer.dial(&Destination { hash: b_dest }).await.unwrap();
+    let mut ua = next_up(&mut da).await;
+    let mut ub = next_up(&mut db).await;
+    attributed(&mut ua).await;
+    attributed(&mut ub).await;
+    let port = ua.media.as_ref().unwrap().port.clone();
+    assert_eq!(port.gate().state(), GateState::Open);
+    port.try_send(b"one").unwrap();
+    assert_eq!(media_in(&mut ub).await, b"one");
+    da.layer.close(ua.link).await;
+    for _ in 0..200 {
+        if port.gate().state() == GateState::Closed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(port.gate().state(), GateState::Closed);
+    assert!(matches!(
+        port.try_send(b"late"),
+        Err(MediaSendError::NotReady | MediaSendError::Closed)
+    ));
+}
+
+fn spawn_node_admit(net: &MemNet, t: &Tn, admit: crate::mesh::admit::AdmitConfig) -> Dn {
+    let layer = net.node(t.dest);
+    let (tx, ups) = mpsc::channel(8);
+    let stats = Arc::new(PeerStats::default());
+    let l: Arc<dyn LinkLayer> = layer.clone();
+    let st: Arc<dyn StorePort> = t.store.clone();
+    tokio::spawn(run_links_full(
+        t.ident.clone(),
+        l,
+        st,
+        tx,
+        SessionConfig::default(),
+        stats.clone(),
+        RunOptions {
+            admit: Some(admit),
+            ..RunOptions::default()
+        },
+    ));
+    Dn { layer, stats, ups }
+}
+
+async fn counted(d: &Dn, token: &str) -> bool {
+    for _ in 0..120 {
+        if d.stats.get(token) > 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+/// Would catch a raw-link table with no cap: past `max_raw_links` the oldest
+/// raw link is closed and counted.
+#[tokio::test]
+async fn peer_admission_closes_the_oldest_raw_link_past_the_cap() {
+    use crate::mesh::admit::{AdmitConfig, TOKEN_RAW_FULL};
+    let net = MemNet::new(31);
+    let b = tn("b", 0xb2);
+    let db = spawn_node_admit(
+        &net,
+        &b,
+        AdmitConfig {
+            max_raw_links: 2,
+            ..AdmitConfig::default()
+        },
+    );
+    let mut bare = vec![];
+    for i in 0..3u8 {
+        let x = net.node([0x40 + i; 16]);
+        x.dial(&Destination { hash: b.dest }).await.unwrap();
+        bare.push(x);
+    }
+    assert!(counted(&db, TOKEN_RAW_FULL).await);
+    assert_eq!(db.stats.get(TOKEN_RAW_FULL), 1);
+}
+
+/// Would catch a keyed but unattributed link that lives for ever: it closes
+/// at its lifetime, by name.
+#[tokio::test]
+async fn peer_admission_closes_an_unattributed_link_at_its_lifetime() {
+    use crate::mesh::admit::{AdmitConfig, TOKEN_UNATTRIBUTED_TTL};
+    let net = MemNet::new(32);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    // B never learns A: the link stays keyed and unattributed at B.
+    let b_dest = b.dest;
+    let mut da = spawn_node(&net, &a);
+    let db = spawn_node_admit(
+        &net,
+        &b,
+        AdmitConfig {
+            unattributed_ttl_ms: 600,
+            ..AdmitConfig::default()
+        },
+    );
+    da.layer.dial(&Destination { hash: b_dest }).await.unwrap();
+    let ua = next_up(&mut da).await;
+    assert!(counted(&db, TOKEN_UNATTRIBUTED_TTL).await);
+    // The dialler sees its link go.
+    let mut ua = ua;
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        while ua.frames_in.recv().await.is_some() {}
+    })
+    .await;
+    assert!(closed.is_ok());
+}
+
+/// Would catch a proven key that is never charged: with one handshake per
+/// window allowed, the second is closed by name after it verifies.
+#[tokio::test]
+async fn peer_admission_charges_the_proven_key_not_the_claimed_one() {
+    use crate::mesh::admit::{AdmitConfig, TOKEN_KEY_WINDOW};
+    let net = MemNet::new(33);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let b_dest = b.dest;
+    let mut da = spawn_node(&net, &a);
+    let db = spawn_node_admit(
+        &net,
+        &b,
+        AdmitConfig {
+            per_stranger_key: 1,
+            per_standing_key: 1,
+            window_ms: 600_000,
+            ..AdmitConfig::default()
+        },
+    );
+    let to_b = Destination { hash: b_dest };
+    let l1 = da.layer.dial(&to_b).await.unwrap();
+    let mut u1 = next_up(&mut da).await;
+    attributed(&mut u1).await;
+    da.layer.close(l1).await;
+    da.layer.dial(&to_b).await.unwrap();
+    assert!(counted(&db, TOKEN_KEY_WINDOW).await);
+    assert_eq!(db.stats.get(TOKEN_KEY_WINDOW), 1);
+}
+
+// ------------------------------------------------ a layer with a test seam
+
+use std::sync::atomic::{AtomicUsize, Ordering as AtOrd};
+use std::sync::Mutex as StdMutex;
+
+use crate::mesh::link::mem::MemLink;
+use crate::mesh::link::{Datagram, DatagramError};
+
+/// A link layer over a [`MemLink`] with a seam: scripted send errors, a part
+/// size the test sets, the length of every message sent, injected events and
+/// datagrams, and a record of the direct answers.
+struct Seam {
+    inner: Arc<MemLink>,
+    errors: StdMutex<VecDeque<LinkError>>,
+    skip_sends: AtomicUsize,
+    part: AtomicUsize,
+    sent_lens: StdMutex<Vec<usize>>,
+    answers: StdMutex<Vec<(LinkHandle, bool)>>,
+    inject: mpsc::Sender<LinkEvent>,
+    inject_rx: StdMutex<Option<mpsc::Receiver<LinkEvent>>>,
+    inject_dg: mpsc::Sender<Datagram>,
+    inject_dg_rx: StdMutex<Option<mpsc::Receiver<Datagram>>>,
+}
+
+impl Seam {
+    fn new(inner: Arc<MemLink>) -> Arc<Self> {
+        let (inject, inject_rx) = mpsc::channel(64);
+        let (inject_dg, inject_dg_rx) = mpsc::channel(64);
+        Arc::new(Self {
+            inner,
+            errors: StdMutex::new(VecDeque::new()),
+            skip_sends: AtomicUsize::new(0),
+            part: AtomicUsize::new(0),
+            sent_lens: StdMutex::new(Vec::new()),
+            answers: StdMutex::new(Vec::new()),
+            inject,
+            inject_rx: StdMutex::new(Some(inject_rx)),
+            inject_dg,
+            inject_dg_rx: StdMutex::new(Some(inject_dg_rx)),
+        })
+    }
+
+    /// Fail the next sends with these errors, after `skip` sends have gone.
+    fn script(&self, skip: usize, errs: Vec<LinkError>) {
+        self.skip_sends.store(skip, AtOrd::SeqCst);
+        *self.errors.lock().unwrap() = errs.into();
+    }
+
+    fn sent(&self) -> Vec<usize> {
+        self.sent_lens.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl LinkLayer for Seam {
+    async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        self.inner.dial(to).await
+    }
+    async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
+        let skip = self.skip_sends.load(AtOrd::SeqCst);
+        if skip > 0 {
+            self.skip_sends.store(skip - 1, AtOrd::SeqCst);
+        } else if let Some(e) = self.errors.lock().unwrap().pop_front() {
+            return Err(e);
+        }
+        self.sent_lens.lock().unwrap().push(bytes.len());
+        self.inner.send(link, bytes).await
+    }
+    async fn close(&self, link: LinkHandle) {
+        self.inner.close(link).await;
+    }
+    fn part_size(&self, link: LinkHandle) -> usize {
+        match self.part.load(AtOrd::SeqCst) {
+            0 => self.inner.part_size(link),
+            n => n,
+        }
+    }
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.announce(app_data).await
+    }
+    fn own_destination(&self) -> [u8; 16] {
+        self.inner.own_destination()
+    }
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        let mut inner = self.inner.take_events()?;
+        let (tx, rx) = mpsc::channel(4096);
+        let mut injected = self.inject_rx.lock().unwrap().take()?;
+        tokio::spawn(async move {
+            loop {
+                let ev = tokio::select! {
+                    e = inner.recv() => e,
+                    e = injected.recv() => e,
+                };
+                match ev {
+                    Some(e) => {
+                        if tx.send(e).await.is_err() {
+                            return;
+                        }
+                    }
+                    None => return,
+                }
+            }
+        });
+        Some(rx)
+    }
+    fn datagram_mtu(&self, link: LinkHandle) -> Option<usize> {
+        self.inner.datagram_mtu(link)
+    }
+    fn try_send_datagram(&self, link: LinkHandle, bytes: &[u8]) -> Result<u32, DatagramError> {
+        self.inner.try_send_datagram(link, bytes)
+    }
+    fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
+        let mut inner = self.inner.take_datagrams()?;
+        let (tx, rx) = mpsc::channel(4096);
+        let mut injected = self.inject_dg_rx.lock().unwrap().take()?;
+        tokio::spawn(async move {
+            loop {
+                let d = tokio::select! {
+                    d = inner.recv() => d,
+                    d = injected.recv() => d,
+                };
+                match d {
+                    Some(d) => {
+                        if tx.send(d).await.is_err() {
+                            return;
+                        }
+                    }
+                    None => return,
+                }
+            }
+        });
+        Some(rx)
+    }
+    async fn answer_direct(&self, link: LinkHandle, accept: bool) -> Result<(), LinkError> {
+        self.answers.lock().unwrap().push((link, accept));
+        Ok(())
+    }
+}
+
+fn spawn_on(layer: &Arc<Seam>, t: &Tn) -> Dn {
+    let (tx, ups) = mpsc::channel(8);
+    let stats = Arc::new(PeerStats::default());
+    let l: Arc<dyn LinkLayer> = layer.clone();
+    let st: Arc<dyn StorePort> = t.store.clone();
+    tokio::spawn(run_links_with(
+        t.ident.clone(),
+        l,
+        st,
+        tx,
+        SessionConfig::default(),
+        stats.clone(),
+    ));
+    Dn {
+        layer: layer.inner.clone(),
+        stats,
+        ups,
+    }
+}
+
+async fn wait_count(d: &Dn, token: &str, at_least: u64) -> bool {
+    for _ in 0..200 {
+        if d.stats.get(token) >= at_least {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+/// Would catch a send that treats a path change like a closed link: the
+/// first two sends of A fail with `PathChanged`, are sent again whole, and
+/// the link still comes up attributed.
+#[tokio::test]
+async fn peer_a_path_changed_send_is_sent_again_and_the_link_comes_up() {
+    let net = MemNet::new(61);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let sa = Seam::new(net.node(a.dest));
+    sa.script(0, vec![LinkError::PathChanged, LinkError::PathChanged]);
+    let mut da = spawn_on(&sa, &a);
+    let mut db = spawn_node(&net, &b);
+    da.layer.dial(&Destination { hash: b.dest }).await.unwrap();
+    let mut ua = next_up(&mut da).await;
+    let mut ub = next_up(&mut db).await;
+    attributed(&mut ua).await;
+    attributed(&mut ub).await;
+    assert_eq!(da.stats.get("link_path_changed"), 2);
+    assert_eq!(da.stats.get("mesh_peer_path_changed_exhausted"), 0);
+}
+
+/// Would catch a path that never settles being resent for ever: past the
+/// limit the link is closed, counted.
+#[tokio::test]
+async fn peer_a_path_that_keeps_changing_closes_the_link_after_the_resends() {
+    let net = MemNet::new(62);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let sa = Seam::new(net.node(a.dest));
+    sa.script(0, vec![LinkError::PathChanged; 20]);
+    let da = spawn_on(&sa, &a);
+    let _db = spawn_node(&net, &b);
+    da.layer.dial(&Destination { hash: b.dest }).await.unwrap();
+    assert!(wait_count(&da, "mesh_peer_path_changed_exhausted", 1).await);
+    assert_eq!(da.stats.get("link_path_changed"), u64::from(MAX_RESENDS));
+}
+
+/// Would catch a stalled send that ends the link: the stall guard decides,
+/// so the link stays attributed and the next frame still crosses.
+#[tokio::test]
+async fn peer_a_stalled_send_is_counted_and_the_link_lives() {
+    let net = MemNet::new(63);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let sa = Seam::new(net.node(a.dest));
+    let mut da = spawn_on(&sa, &a);
+    let mut db = spawn_node(&net, &b);
+    da.layer.dial(&Destination { hash: b.dest }).await.unwrap();
+    let mut ua = next_up(&mut da).await;
+    let mut ub = next_up(&mut db).await;
+    attributed(&mut ua).await;
+    attributed(&mut ub).await;
+    sa.script(0, vec![LinkError::SendStalled]);
+    ua.frames_out.send(have()).await.unwrap();
+    assert!(wait_count(&da, "link_send_stalled", 1).await);
+    assert!(matches!(
+        ua.state.borrow().clone(),
+        LinkState::Attributed { .. }
+    ));
+    ua.frames_out.send(have()).await.unwrap();
+    assert_eq!(recv_frame(&mut ub).await.frame, have());
+}
+
+/// Would catch a closed link left half open, and an unknown failure that
+/// leaves the link up: `Closed` ends the task; any other error closes the
+/// link, counted by its token.
+#[tokio::test]
+async fn peer_a_layer_failure_closes_the_link_and_is_counted() {
+    let net = MemNet::new(64);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let sa = Seam::new(net.node(a.dest));
+    let mut da = spawn_on(&sa, &a);
+    let mut db = spawn_node(&net, &b);
+    da.layer.dial(&Destination { hash: b.dest }).await.unwrap();
+    let mut ua = next_up(&mut da).await;
+    let mut ub = next_up(&mut db).await;
+    attributed(&mut ua).await;
+    attributed(&mut ub).await;
+    sa.script(0, vec![LinkError::Layer("boom".to_owned())]);
+    ua.frames_out.send(have()).await.unwrap();
+    assert!(wait_count(&da, "link_layer_failure", 1).await);
+    // The far end sees the link close.
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        while ub.frames_in.recv().await.is_some() {}
+    })
+    .await;
+    assert!(closed.is_ok());
+}
+
+/// Would catch a proposal left to time out, a datagram or data for an
+/// unknown link dropped without a count.
+#[tokio::test]
+async fn peer_unknown_links_and_direct_proposals_are_answered_and_counted() {
+    let net = MemNet::new(65);
+    let a = tn("a", 0xa1);
+    let sa = Seam::new(net.node(a.dest));
+    let da = spawn_on(&sa, &a);
+    sa.inject
+        .send(LinkEvent::Data {
+            link: LinkHandle(999),
+            bytes: vec![1, 2, 3],
+        })
+        .await
+        .unwrap();
+    sa.inject_dg
+        .send(Datagram {
+            link: LinkHandle(998),
+            seq: 1,
+            bytes: vec![9],
+        })
+        .await
+        .unwrap();
+    sa.inject
+        .send(LinkEvent::DirectRequested {
+            link: LinkHandle(997),
+        })
+        .await
+        .unwrap();
+    assert!(wait_count(&da, "mesh_peer_data_unknown_link", 1).await);
+    assert!(wait_count(&da, "mesh_peer_datagram_unknown_link", 1).await);
+    assert!(wait_count(&da, "mesh_peer_direct_declined", 1).await);
+    assert_eq!(*sa.answers.lock().unwrap(), vec![(LinkHandle(997), false)]);
+}
+
+/// Would catch a part size read once at `Up`: the dialled end's layer drops
+/// its part size after the link is keyed, and the promotion message it sends
+/// after that is cut to the new size.
+#[tokio::test]
+async fn peer_the_part_size_is_read_afresh_so_a_promotion_follows_a_drop() {
+    let net = MemNet::new(66);
+    net.delay_ms(40..=40);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let sb = Seam::new(net.node(b.dest));
+    let mut da = spawn_node(&net, &a);
+    let mut db = spawn_on(&sb, &b);
+    da.layer.dial(&Destination { hash: b.dest }).await.unwrap();
+    let mut ua = next_up(&mut da).await;
+    // The dialler is keyed and the promotion is still in flight.
+    let before = sb.sent().len();
+    sb.part.store(150, AtOrd::SeqCst);
+    let mut ub = next_up(&mut db).await;
+    attributed(&mut ua).await;
+    attributed(&mut ub).await;
+    let after: Vec<usize> = sb.sent()[before..].to_vec();
+    assert!(!after.is_empty(), "the promotion went out after the drop");
+    // A sealed part is the part plus the seal's overhead.
+    let cap = 150 + crate::mesh::seal::SEAL_FRAME_OVERHEAD;
+    assert!(after.iter().all(|n| *n <= cap), "{after:?} over {cap}");
+}
+
+fn accord_object(n: u8) -> Frame {
+    Frame::Object {
+        object_id: crate::mesh::frame::ObjectId([n; 32]),
+        statements: vec![Arc::from(vec![n; 4])],
+    }
+}
+
+/// Would catch a stranger who can make an unattributed end take more than the
+/// window's bound of objects, or one that lets an object through after the
+/// window closed: eight objects pass, the ninth is dropped and counted, and a
+/// Have closes the window for objects too.
+#[tokio::test]
+async fn peer_an_unattributed_link_takes_at_most_eight_accord_objects_and_only_in_the_window() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    assert_eq!(p.b.state(), &LinkState::KeyedUnattributed);
+    let mut sent = 0;
+    for n in 0..12u8 {
+        if let Ok(m) = p.a.seal_frame(&accord_object(n)) {
+            sent += 1;
+            p.feed(Side::B, SessionEvent::Message(&m)).await;
+        }
+    }
+    // The sender refuses past the bound, and the receiver would too.
+    assert_eq!(sent, MAX_ACCORD_OBJECTS);
+    assert_eq!(delivered(&p, Side::B).len(), MAX_ACCORD_OBJECTS);
+    // Forge a ninth past the sender's own bound: the receiver drops it.
+    let ninth = p.a.seal_bytes(&accord_object(9).encode().unwrap()).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&ninth)).await;
+    assert_eq!(delivered(&p, Side::B).len(), MAX_ACCORD_OBJECTS);
+    assert!(p.counted(Side::B, "mesh_peer_unattributed_frame") >= 1);
+    // After the first Have, no object passes.
+    let hv = p.a.seal_bytes(&have().encode().unwrap()).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&hv)).await;
+    let late =
+        p.a.seal_bytes(&accord_object(10).encode().unwrap())
+            .unwrap();
+    p.feed(Side::B, SessionEvent::Message(&late)).await;
+    assert_eq!(delivered(&p, Side::B).len(), MAX_ACCORD_OBJECTS);
 }

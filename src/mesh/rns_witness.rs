@@ -1,0 +1,457 @@
+//! Runtime witnesses over the REAL link layer: two [`Mesh`] nodes, each on its
+//! own [`RnsLink`] (leviculum, loopback), each on a [`MemStore`].
+//!
+//! Every other runtime witness runs on `MemNet`, which gives the runtime
+//! things a real layer does not: instant announces, a link id that is the
+//! same at both ends, a part size that never falls, and a close that is
+//! always reported. These tests are the shape of
+//! `node_admitted_bumps_on_replication_and_store_changed_wakes_without_a_tick`
+//! in `node/tests.rs` (two nodes, A prefers B, both learn each other's route
+//! row) with the layer swapped, and with its assertions kept: the link is
+//! attributed at both ends, rows cross byte for byte, and nothing is booked as
+//! a refusal. One more is added, that a plaintext frame on a keyed link is
+//! refused by name and its row is never admitted.
+//!
+//! # The waits, with their arithmetic
+//!
+//! The in-memory witnesses wait up to 30 s (600 x 50 ms) for each step. Here
+//! the real path needs, per step on loopback:
+//!
+//! - the client's TCP connect, or a UDP socket binding: a few ms;
+//! - B's announce reaching A. B announces at start, and again every
+//!   `ANNOUNCE_MS` (500 ms) because the first can leave before the interface
+//!   is connected: at most one period, 0.5 s;
+//! - the link request and proof: a few ms;
+//! - the handshake (a first message of about 2.4 KB in parts, an answer of
+//!   about 2.3 KB, a confirmation) and the hello: tens of ms;
+//! - the first `Have` after the 200 ms re-advertise period, and one want,
+//!   one row: 0.3 s.
+//!
+//! About 1.5 s in all. Each wait here is `WAIT_MS` (20 s), more than ten times
+//! that and below the memory witnesses' 30 s. A test that needs more than 20 s
+//! is not slow, it is stuck, and its trace says where.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use super::dialer::DialerConfig;
+use super::driver::{Counters, DriverConfig, SystemClock};
+use super::frame::Frame;
+use super::handshake::{SoftStatic, StaticDecap};
+use super::keys::{NodeLinkKeys, OwnRoute, StaticKeySource};
+use super::link::LinkLayer;
+use super::node::{Mesh, MeshConfig, MeshHandle, RequestSigner};
+use super::peer::SessionConfig;
+use super::replicate::ReplicateConfig;
+use super::request::{ProofVerifier, RequestDoorConfig};
+use super::rns::{InterfaceConfig, RnsConfig, RnsIdentity, RnsLink};
+use crate::store_port::mem::{IdRule, MemStore};
+use crate::store_port::{NodeRoute, PeerRef, RowId, Statement, StorePort};
+
+/// How often a node announces, so a first announce lost to a connecting
+/// interface is repeated.
+const ANNOUNCE_MS: u64 = 500;
+/// How long any one step may take: ten times the path's own arithmetic.
+const WAIT_MS: u64 = 20_000;
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
+
+fn ckt_urn(thumbprint: &[u8; 32]) -> String {
+    use base64::Engine as _;
+    format!(
+        "urn:ietf:params:oauth:ckt:sha-256:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(thumbprint)
+    )
+}
+
+fn fake_proof(key: &[u8], pre: &[u8]) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(b"sig");
+    h.update(key);
+    h.update(pre);
+    h.finalize().to_vec()
+}
+
+struct FakeSigner(Vec<u8>);
+
+impl RequestSigner for FakeSigner {
+    fn sign(&self, preimage: &[u8]) -> Result<Vec<u8>, &'static str> {
+        Ok(fake_proof(&self.0, preimage))
+    }
+}
+
+struct FakeVerifier;
+
+impl ProofVerifier for FakeVerifier {
+    fn verify(
+        &self,
+        key_record: &[u8],
+        preimage: &[u8],
+        proof: &[u8],
+    ) -> Result<String, &'static str> {
+        if proof == fake_proof(key_record, preimage) {
+            Ok(String::from_utf8_lossy(key_record).into_owned())
+        } else {
+            Err("bad")
+        }
+    }
+}
+
+/// One node: its store, its Reticulum layer and the route row it publishes.
+struct Side {
+    name: &'static str,
+    me: PeerRef,
+    seed: [u8; 32],
+    store: Arc<MemStore>,
+    layer: Arc<RnsLink>,
+    route: NodeRoute,
+    _dir: tempfile::TempDir,
+}
+
+fn rns_config(dir: &std::path::Path, ifaces: Vec<InterfaceConfig>) -> RnsConfig {
+    let mut c = RnsConfig::new(
+        RnsIdentity::File {
+            path: dir.join("identity"),
+        },
+        "ciris",
+        &["edge", "rns-witness"],
+    );
+    c.interfaces = ifaces;
+    c
+}
+
+/// A node on `layer` with its route row in its own store. The route row's
+/// destination is the layer's real Reticulum destination. Its Reticulum key
+/// fields are placeholders, as in the in-memory witnesses: nothing but a
+/// pinned start reads them.
+async fn side(name: &'static str, dir: tempfile::TempDir, layer: RnsLink) -> Side {
+    let store = Arc::new(MemStore::new(IdRule::Sha256));
+    let seed = sha(format!("seed-{name}").as_bytes());
+    let stat = SoftStatic::from_seed(&seed);
+    let me = PeerRef::new(&ckt_urn(&sha(format!("id:{name}").as_bytes())));
+    let statements = [format!("key:{name}"), format!("route:{name}")]
+        .iter()
+        .map(|s| {
+            let (statement_id, row_id) = store.ids_for(s.as_bytes()).unwrap();
+            Statement {
+                statement_id,
+                row_id,
+                bytes: Arc::from(s.as_bytes()),
+            }
+        })
+        .collect();
+    let route = NodeRoute {
+        reticulum_x25519_pubkey: [1; 32],
+        reticulum_ed25519_pubkey: [2; 32],
+        destination_hash: layer.own_destination(),
+        app_name: "ciris".to_owned(),
+        aspects: vec!["edge".to_owned(), "rns-witness".to_owned()],
+        transit_xwing_pubkey: Box::new(stat.public()),
+        row_id: RowId(sha(format!("route-row-{name}").as_bytes())),
+        statements,
+    };
+    store.set_node_route(me.clone(), route.clone());
+    Side {
+        name,
+        me,
+        seed,
+        store,
+        layer: Arc::new(layer),
+        route,
+        _dir: dir,
+    }
+}
+
+/// `at` learns the route of `of` when it applies of's route row.
+fn learn(at: &Side, of: &Side) {
+    at.store.route_on_apply(
+        format!("route:{}", of.name).as_bytes(),
+        of.me.clone(),
+        of.route.clone(),
+    );
+}
+
+fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
+    let key_record = format!("key-record:{}", s.name).into_bytes();
+    let layer: Arc<dyn LinkLayer> = s.layer.clone();
+    MeshConfig {
+        store: s.store.clone(),
+        layer,
+        me: s.me.clone(),
+        own_kid: sha(format!("kid-{}", s.name).as_bytes()),
+        link_keys: NodeLinkKeys {
+            transit: StaticKeySource::Seed(Zeroizing::new(s.seed)),
+            onion_hop: None,
+            own_route: OwnRoute::Publish,
+        },
+        prefer,
+        dialer: DialerConfig {
+            redial_min_ms: 50,
+            redial_max_ms: 200,
+            announce_every_ms: ANNOUNCE_MS,
+            ..DialerConfig::default()
+        },
+        driver: DriverConfig {
+            replicate: ReplicateConfig {
+                readvertise_ms: 200,
+                want_timeout_ms: 300,
+                waiting_retry_ms: 20,
+                min_retry_ms: 10,
+                max_retry_ms: 50,
+                ..ReplicateConfig::default()
+            },
+            tick_ms: 5,
+            store_retry_ms: 2,
+            counters: Arc::new(Counters::default()),
+        },
+        session: SessionConfig::default(),
+        request_door: RequestDoorConfig::default(),
+        admit: crate::mesh::admit::AdmitConfig::default(),
+        signer: Arc::new(FakeSigner(key_record.clone())),
+        verifier: Arc::new(FakeVerifier),
+        own_key_record: Arc::from(key_record),
+        clock: Arc::new(SystemClock::new()),
+        announced: true,
+    }
+}
+
+async fn eventually<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for _ in 0..(WAIT_MS / 50) {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never true: {what}");
+}
+
+async fn holds(s: &Side, bytes: &[u8]) -> bool {
+    let (id, _) = s.store.ids_for(bytes).unwrap();
+    s.store.has(&id).await.unwrap()
+}
+
+async fn put(s: &Side, m: &MeshHandle, bytes: &[u8]) {
+    s.store.put(Arc::from(bytes), None).await.unwrap();
+    m.store_changed();
+}
+
+fn refusals(m: &MeshHandle) -> BTreeMap<&'static str, u64> {
+    m.refusal_totals()
+}
+
+/// Both sides' state, for the failure message: where it stopped.
+fn trace(a: &Side, ma: &MeshHandle, b: &Side, mb: &MeshHandle) -> String {
+    format!(
+        "A {} knows B: {} counters {:?} peers {:?} rns {:?}\nB {} knows A: {} counters {:?} peers {:?} rns {:?}",
+        a.name,
+        ma.knows_peer(&b.me),
+        ma.metrics_totals(),
+        ma.peers(),
+        a.layer.counters(),
+        b.name,
+        mb.knows_peer(&a.me),
+        mb.metrics_totals(),
+        mb.peers(),
+        b.layer.counters(),
+    )
+}
+
+/// The witness, whatever the interfaces: `la` and `lb` are the two nodes'
+/// Reticulum layers, built over the interfaces under test, `da` and `db` the
+/// directories holding their identities.
+async fn two_nodes_converge(
+    (da, la): (tempfile::TempDir, RnsLink),
+    (db, lb): (tempfile::TempDir, RnsLink),
+) {
+    let a = side("a", da, la).await;
+    let b = side("b", db, lb).await;
+    learn(&a, &b);
+    learn(&b, &a);
+    // A prefers B, as the seat. B starts first and dials nobody.
+    let mb = Mesh::start(mesh_config(&b, vec![])).await.unwrap();
+    let ma = Mesh::start(mesh_config(&a, vec![b.route.destination_hash]))
+        .await
+        .unwrap();
+
+    // The handshake completes at both ends: each holds an ATTRIBUTED link to
+    // the other.
+    let mut waited = 0;
+    for _ in 0..(WAIT_MS / 50) {
+        if ma.knows_peer(&b.me) && mb.knows_peer(&a.me) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waited += 1;
+    }
+    assert!(
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me),
+        "no attributed link at both ends after {waited} polls\n{}",
+        trace(&a, &ma, &b, &mb)
+    );
+
+    // Rows cross both ways, byte for byte.
+    put(&a, &ma, b"row-from-a").await;
+    put(&b, &mb, b"row-from-b").await;
+    eventually("b holds the row admitted at a", || async {
+        holds(&b, b"row-from-a").await
+    })
+    .await;
+    eventually("a holds the row admitted at b", || async {
+        holds(&a, b"row-from-b").await
+    })
+    .await;
+    let (id, _) = a.store.ids_for(b"row-from-a").unwrap();
+    assert_eq!(
+        &*b.store.get(&id).await.unwrap().unwrap().bytes,
+        b"row-from-a"
+    );
+
+    // Telemetry names no refusal, at either node or either store, and a link
+    // closed on purpose is not among them.
+    for (n, m) in [("a", &ma), ("b", &mb)] {
+        assert!(refusals(m).is_empty(), "{n}: {:?}", refusals(m));
+    }
+    assert_eq!(a.store.counters().refused, 0);
+    assert_eq!(b.store.counters().refused, 0);
+    assert!(
+        mb.metrics_totals()
+            .get("mesh_row_admitted")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "{:?}",
+        mb.metrics_totals()
+    );
+
+    // Sealing is on the path: a plaintext frame on the keyed link is refused
+    // by name at the far end and its row is never admitted.
+    let link = ma
+        .peers()
+        .into_iter()
+        .find(|p| p.peer.as_ref() == Some(&b.me))
+        .expect("a's link to b")
+        .link;
+    let (sid, rid) = a.store.ids_for(b"injected-plain-row").unwrap();
+    let plain = Frame::Row {
+        row_id: super::frame::RowId(rid.0),
+        statement_id: super::frame::StatementId(sid.0),
+        statement: Arc::from(&b"injected-plain-row"[..]),
+    }
+    .encode()
+    .unwrap();
+    a.layer.send(link, plain).await.unwrap();
+    eventually("b refuses the plaintext frame by name", || async {
+        mb.metrics_totals()
+            .get("mesh_peer_plain_after_keyed")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    })
+    .await;
+    assert!(
+        !holds(&b, b"injected-plain-row").await,
+        "a plaintext row was admitted"
+    );
+
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+fn lo(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+fn free_tcp_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Would catch a runtime that works on `MemNet` and not on the real layer:
+/// two nodes over Reticulum on TCP loopback (B listens on an OS-assigned port,
+/// A connects) come up attributed at both ends, converge in both directions,
+/// seal every frame, and book no refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_two_nodes_over_rns_tcp_loopback_come_up_and_converge() {
+    // Another test can take a port between finding it and binding it: try
+    // again on another when the bind fails, as the layer's own tests do.
+    for _ in 0..20 {
+        let port = free_tcp_port();
+        let db = tempfile::tempdir().unwrap();
+        let Ok(lb) = RnsLink::new(rns_config(
+            db.path(),
+            vec![InterfaceConfig::TcpServer {
+                listen: lo(port),
+                transit: None,
+                ifac: None,
+            }],
+        ))
+        .await
+        else {
+            continue;
+        };
+        let da = tempfile::tempdir().unwrap();
+        let la = RnsLink::new(rns_config(
+            da.path(),
+            vec![InterfaceConfig::TcpClient {
+                target: lo(port),
+                transit: None,
+                ifac: None,
+            }],
+        ))
+        .await
+        .unwrap();
+        two_nodes_converge((da, la), (db, lb)).await;
+        return;
+    }
+    panic!("no free tcp port");
+}
+
+/// The same witness over UDP loopback: each side listens on its own port and
+/// forwards to the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_two_nodes_over_rns_udp_loopback_come_up_and_converge() {
+    let (pa, pb) = (free_udp_port(), free_udp_port());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let la = RnsLink::new(rns_config(
+        da.path(),
+        vec![InterfaceConfig::Udp {
+            listen: lo(pa),
+            forward: lo(pb),
+        }],
+    ))
+    .await
+    .unwrap();
+    let lb = RnsLink::new(rns_config(
+        db.path(),
+        vec![InterfaceConfig::Udp {
+            listen: lo(pb),
+            forward: lo(pa),
+        }],
+    ))
+    .await
+    .unwrap();
+    two_nodes_converge((da, la), (db, lb)).await;
+}

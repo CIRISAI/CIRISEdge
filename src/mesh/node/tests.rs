@@ -74,6 +74,7 @@ impl ProofVerifier for FakeVerifier {
 struct Spec {
     name: &'static str,
     me: PeerRef,
+    kid: [u8; 32],
     dest: [u8; 16],
     seed: [u8; 32],
     store: Arc<MemStore>,
@@ -83,6 +84,13 @@ struct Spec {
 
 fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     let store = Arc::new(MemStore::new(IdRule::Sha256));
+    // A route row is never replicated (the ruled store answers a wait for
+    // it): a node learns a route only by dialling, so the witnesses cannot
+    // lean on a relay carrying a third node's route.
+    store.audience_when(Arc::new(|b: &[u8]| {
+        b.starts_with(b"route:")
+            .then(|| Audience::Keys(BTreeSet::new()))
+    }));
     let seed = sha(format!("seed-{name}").as_bytes());
     let stat = SoftStatic::from_seed(&seed);
     let dest = [dest_byte; 16];
@@ -112,6 +120,7 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     Spec {
         name,
         me,
+        kid: sha(format!("kid-{name}").as_bytes()),
         dest,
         seed,
         store,
@@ -135,12 +144,18 @@ fn learn(at: &Spec, of: &Spec) {
 }
 
 fn fast() -> ReplicateConfig {
+    fast_scaled(1)
+}
+
+/// The fast timers times `k`: for a network whose round trip is longer than
+/// the stock want timeout, the timers must scale with it.
+fn fast_scaled(k: u64) -> ReplicateConfig {
     ReplicateConfig {
-        readvertise_ms: 200,
-        want_timeout_ms: 300,
-        waiting_retry_ms: 20,
-        min_retry_ms: 10,
-        max_retry_ms: 50,
+        readvertise_ms: 200 * k,
+        want_timeout_ms: 300 * k,
+        waiting_retry_ms: 20 * k,
+        min_retry_ms: 10 * k,
+        max_retry_ms: 50 * k,
         ..ReplicateConfig::default()
     }
 }
@@ -155,11 +170,21 @@ fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
 }
 
 fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshConfig {
+    config_scaled(s, layer, prefer, 1)
+}
+
+fn config_scaled(
+    s: &Spec,
+    layer: Arc<dyn LinkLayer>,
+    prefer: Vec<[u8; 16]>,
+    scale: u64,
+) -> MeshConfig {
     let key_record = format!("key-record:{}", s.name).into_bytes();
     MeshConfig {
         store: s.store.clone(),
         layer,
         me: s.me.clone(),
+        own_kid: s.kid,
         link_keys: NodeLinkKeys {
             transit: StaticKeySource::Seed(Zeroizing::new(s.seed)),
             onion_hop: None,
@@ -172,9 +197,10 @@ fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshCon
             announce_every_ms: 1 << 40,
             ..DialerConfig::default()
         },
-        driver: driver_cfg(5, fast()),
+        driver: driver_cfg(5, fast_scaled(scale)),
         session: SessionConfig::default(),
         request_door: RequestDoorConfig::default(),
+        admit: AdmitConfig::default(),
         signer: Arc::new(FakeSigner(key_record.clone())),
         verifier: Arc::new(FakeVerifier),
         own_key_record: Arc::from(key_record),
@@ -214,11 +240,7 @@ async fn put(s: &Spec, m: &MeshHandle, bytes: &[u8]) {
 }
 
 fn refusals(m: &MeshHandle) -> u64 {
-    m.metrics_totals()
-        .iter()
-        .filter(|(k, _)| k.contains("refus"))
-        .map(|(_, v)| *v)
-        .sum()
+    m.refusal_totals().values().sum()
 }
 
 struct ThreeNodes {
@@ -233,7 +255,16 @@ struct ThreeNodes {
 
 /// A and C prefer B; A and C are partitioned from each other.
 async fn three() -> ThreeNodes {
+    three_with(None, 1).await
+}
+
+/// [`three`] on a network where every message takes `latency_ms` to
+/// `latency_ms + 50`, with the replication timers scaled by `scale`.
+async fn three_with(latency_ms: Option<u64>, scale: u64) -> ThreeNodes {
     let net = MemNet::new(7);
+    if let Some(ms) = latency_ms {
+        net.delay_ms(ms..=ms + 50);
+    }
     let (a, b, c) = (
         spec(&net, "a", 0xa1),
         spec(&net, "b", 0xb2),
@@ -246,9 +277,12 @@ async fn three() -> ThreeNodes {
     learn(&a, &c);
     learn(&c, &a);
     net.partition(a.dest, c.dest, true);
-    let ma = start(&a, vec![b.dest]).await;
-    let mb = start(&b, vec![]).await;
-    let mc = start(&c, vec![b.dest]).await;
+    let go = |s: &Spec, prefer: Vec<[u8; 16]>| {
+        Mesh::start(config_scaled(s, s.layer.clone(), prefer, scale))
+    };
+    let ma = go(&a, vec![b.dest]).await.unwrap();
+    let mb = go(&b, vec![]).await.unwrap();
+    let mc = go(&c, vec![b.dest]).await.unwrap();
     eventually("a and c attributed to b", || async {
         ma.knows_peer(&b.me) && mc.knows_peer(&b.me) && mb.knows_peer(&a.me) && mb.knows_peer(&c.me)
     })
@@ -322,11 +356,17 @@ async fn node_three_nodes_rows_audiences_and_held_rows_converge_without_refusals
     }
 }
 
-/// Would catch a node that loses its place when a link drops: the link is
-/// dropped mid-exchange and every row still arrives.
-#[tokio::test]
-async fn node_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
-    let t = three().await;
+fn dials(m: &MeshHandle) -> (u64, u64) {
+    let t = m.metrics_totals();
+    (
+        t.get("mesh_node_dial_started").copied().unwrap_or(0),
+        t.get("mesh_dial_duplicate_link").copied().unwrap_or(0),
+    )
+}
+
+/// Put six rows at A, drop the A-B link after the third, and wait until C
+/// holds all six, polling every 50 ms up to `polls` times.
+async fn drop_and_converge(t: ThreeNodes, polls: u32) {
     let rows: Vec<Vec<u8>> = (0..6)
         .map(|i| format!("drop-row-{i}").into_bytes())
         .collect();
@@ -336,7 +376,7 @@ async fn node_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
             t.net.set_drop_link(t.a.dest, t.b.dest);
         }
     }
-    for _ in 0..300 {
+    for _ in 0..polls {
         let mut all = true;
         for r in &rows {
             all &= holds(&t.c, r).await;
@@ -365,10 +405,39 @@ async fn node_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
             t.mc.peers()
         );
     }
+    eprintln!(
+        "DIALS A {:?} B {:?} C {:?}",
+        dials(&t.ma),
+        dials(&t.mb),
+        dials(&t.mc)
+    );
     assert_eq!(refusals(&t.mc), 0);
     for m in [t.ma, t.mb, t.mc] {
         m.shutdown(Duration::from_secs(2)).await;
     }
+}
+
+/// Would catch a node that loses its place when a link drops: the link is
+/// dropped mid-exchange and every row still arrives.
+#[tokio::test]
+async fn node_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
+    // Stock timers, no latency: 300 polls of 50 ms is 15 s.
+    drop_and_converge(three().await, 300).await;
+}
+
+/// The same drop on a network where each message takes 150 to 200 ms.
+///
+/// The replication timers scale by 8 so the want timeout (2.4 s) is longer
+/// than a round trip (at most 0.4 s plus processing). The wait follows from
+/// them: bring-up is about six messages each way (at most 2.4 s), the redial
+/// backoff is at most 0.2 s, a lost Have is advertised again within one
+/// repeating pass of 1.6 s, and a row crosses a relay in three messages
+/// (Have, Want, Row: at most 0.6 s) twice (A to B, B to C). Two missed passes
+/// and two relays: 2.4 + 0.2 + 2 * 1.6 + 2 * 0.6 = 7 s. The wait is 40 s
+/// (800 polls of 50 ms), a margin of five and a half times, not an open end.
+#[tokio::test]
+async fn node_under_150ms_latency_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
+    drop_and_converge(three_with(Some(150), 8).await, 800).await;
 }
 
 fn pinned_cfg(s: &Spec, row_id: [u8; 32]) -> MeshConfig {
@@ -465,7 +534,7 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
     let ms = Mesh::start(cs).await.unwrap();
     let rec = Arc::new(Recorder(StdMutex::new(vec![])));
     mb.on_request(2, rec.clone());
-    let key = b.me.to_string();
+    let key = b.kid;
     let t = Duration::from_secs(20);
 
     let (st, body) = ms
@@ -489,19 +558,17 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
         .await
         .unwrap();
     assert_eq!(st, Status::Ok);
-    // The fourth request is over the key's window. A stranger's refusal is
-    // silent (the ruled door): nothing comes back, and the serving node
-    // counted the rate token.
-    let r = ms
+    // A stranger's refused request is answered with silence, not `Busy`:
+    // the fourth in the window times out, and the handler never sees it.
+    let fourth = ms
         .request(b.dest, &key, 2, b"fourth".to_vec(), Duration::from_secs(1))
         .await;
-    assert!(matches!(r, Err(MeshError::Timeout)), "{r:?}");
-    assert!(
-        !scoped(&mb, crate::mesh::request::TOKEN_RATE_KEY).is_empty(),
-        "{:?}",
-        mb.metrics_snapshot()
-    );
+    assert!(matches!(fourth, Err(MeshError::Timeout)), "{fourth:?}");
     assert_eq!(rec.0.lock().unwrap().len(), 2);
+    assert!(mb
+        .metrics_totals()
+        .keys()
+        .any(|t| t.starts_with("mesh_request_rate")));
     // The stranger's links were closed after each request.
     eventually("the stranger holds no link", || async {
         ms.peers().is_empty()
@@ -683,13 +750,7 @@ async fn node_a_refusal_on_an_attributed_link_is_counted_under_its_peer_and_stre
     })
     .await;
     let r = ma
-        .request(
-            b.dest,
-            &b.me.to_string(),
-            2,
-            vec![],
-            Duration::from_millis(800),
-        )
+        .request(b.dest, &b.kid, 2, vec![], Duration::from_millis(800))
         .await;
     assert!(matches!(r, Err(MeshError::Timeout)));
     let got = drain(&mut ev, "mesh_request_bad_proof").await;
@@ -716,7 +777,7 @@ async fn node_a_refusal_on_an_unattributed_link_carries_the_link_and_no_peer() {
     let ms = Mesh::start(cs).await.unwrap();
     let mut ev = mb.events().unwrap();
     let r = ms
-        .request(b.dest, &b.me.to_string(), 2, vec![], Duration::from_secs(2))
+        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(2))
         .await;
     assert!(matches!(r, Err(MeshError::Timeout)), "{r:?}");
     let got = drain(&mut ev, "mesh_request_bad_proof").await;
@@ -746,7 +807,7 @@ async fn node_a_slow_reader_loses_events_and_never_slows_a_link() {
     for _ in 0..10_000 {
         mb.sh
             .rec
-            .count("mesh_request_bad_proof", Scope::Peer(a.me.clone()));
+            .refused("mesh_request_bad_proof", Scope::Peer(a.me.clone()));
     }
     put(&a, &ma, b"after-the-flood").await;
     eventually("b holds the row", || async {
@@ -764,19 +825,24 @@ async fn node_a_slow_reader_loses_events_and_never_slows_a_link() {
 /// full: 10,000 link scopes stay inside the cap and fold into the node.
 #[tokio::test]
 async fn node_the_telemetry_table_holds_its_bound_and_folds_closed_links() {
-    use crate::mesh::metrics::{Recorder, FOLD_AFTER_MS, TABLE_CAP};
+    use crate::mesh::gauge::{CLOSED_LINK_GRACE_MS as FOLD_AFTER_MS, MAX_COUNTERS as TABLE_CAP};
+    use crate::mesh::metrics::Recorder;
     let clock = Arc::new(ManualClock::new(0));
     let rec = Recorder::new(clock.clone());
+    // The token's node row exists, as it does once a door has counted
+    // anything node-wide: a full table folds new link scopes into it.
+    rec.count("mesh_request_rate_link", Scope::Node);
     for i in 0..10_000u64 {
         rec.count("mesh_request_rate_link", Scope::Link(LinkHandle(i)));
     }
     assert!(rec.entries() <= TABLE_CAP);
     let t = rec.totals();
-    assert_eq!(t["mesh_request_rate_link"], 10_000);
+    assert_eq!(t["mesh_request_rate_link"], 10_001);
     assert!(t["mesh_telemetry_scope_folded"] > 0);
-    // A node-scope token is still counted when the link scopes are full.
+    // A token with no row, once the table is full, is lost and counted.
     rec.count("mesh_node_dial_failed", Scope::Node);
-    assert_eq!(rec.totals()["mesh_node_dial_failed"], 1);
+    let t = rec.totals();
+    assert_eq!(t["mesh_telemetry_counts_lost"], 1);
     // A closed link folds into the node after the delay, not before.
     let rec = Recorder::new(clock.clone());
     rec.count("mesh_peer_x", Scope::Link(LinkHandle(1)));
@@ -789,4 +855,343 @@ async fn node_the_telemetry_table_holds_its_bound_and_folds_closed_links() {
     let s = rec.snapshot();
     assert_eq!(s.get(&("mesh_peer_x", Scope::Node)), Some(&1));
     assert!(!s.contains_key(&("mesh_peer_x", Scope::Link(LinkHandle(1)))));
+}
+
+/// Would catch a host verdict the door never reads: a refusal pushed for
+/// unknown links silences a stranger's request, counted under its link and
+/// streamed, and clearing it lets the next request through.
+#[tokio::test]
+async fn node_the_hosts_gate_verdict_is_read_by_the_door() {
+    let net = MemNet::new(14);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    let mb = start(&b, vec![]).await;
+    let ms = start(&s, vec![]).await;
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mb.on_request(2, rec.clone());
+    let mut ev = mb.events().unwrap();
+    mb.set_gate(
+        Scope::UnknownLink,
+        GateVerdict::Refuse("mesh_gate_probe"),
+        Duration::from_mins(10),
+    )
+    .unwrap();
+    let r = ms
+        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(2))
+        .await;
+    assert!(matches!(r, Err(MeshError::Timeout)), "{r:?}");
+    assert!(rec.0.lock().unwrap().is_empty());
+    let got = drain(&mut ev, "mesh_gate_probe").await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(matches!(got[0].scope, Scope::Link(_)));
+    mb.clear_gate(&Scope::UnknownLink);
+    let (st, _) = ms
+        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(st, Status::Ok);
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+fn is_miss(f: &Frame) -> bool {
+    matches!(f, Frame::Miss { .. })
+}
+
+fn miss() -> Frame {
+    Frame::Miss {
+        ids: vec![],
+        retry_after_ms: 0,
+    }
+}
+
+async fn next_link(rx: &mut mpsc::Receiver<LinkOut>) -> AttributedLink {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("a link event in time")
+            .expect("the stream is open");
+        if let LinkOut::Up(u) = ev {
+            return *u;
+        }
+    }
+}
+
+/// Would catch a link stream that is not wired or hands over no media: each
+/// attributed link comes up once with its frame sender, its path and its
+/// media endpoint, a datagram crosses, and the link goes down once.
+#[tokio::test]
+async fn node_the_link_stream_hands_over_each_attributed_link_with_its_media() {
+    let net = MemNet::new(41);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    let mut la = ma.links().unwrap();
+    let mut lb = mb.links().unwrap();
+    assert!(ma.links().is_none());
+    let mut ua = next_link(&mut la).await;
+    let mut ub = next_link(&mut lb).await;
+    assert_eq!(ua.peer, b.me);
+    assert_eq!(ub.peer, a.me);
+    assert_eq!(ua.path, PathKind::Unknown);
+    assert!(ua.link_id.is_some() && ua.link_id == ub.link_id);
+    let (send_side, recv_side) = (ua.media.take().unwrap(), ub.media.as_mut().unwrap());
+    send_side.port.try_send(b"hello-media").unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(10), recv_side.inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.bytes, b"hello-media");
+    // The shared seal's phase watch and hop keys are reachable.
+    let _ = recv_side.seal.phase_watch();
+    let _ = recv_side.seal.hop_keys();
+    // Closing the link reports it down once.
+    a.layer.close(ua.link).await;
+    let down = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(LinkOut::Down { peer, link }) = la.recv().await {
+                if link == ua.link {
+                    return peer;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(down, b.me);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a demultiplexer that sends a consumer's kind to replication,
+/// lets a full consumer stall replication, or leaves a gone consumer
+/// uncounted.
+#[tokio::test]
+async fn node_frames_route_to_their_consumer_and_a_full_one_does_not_delay_replication() {
+    let net = MemNet::new(42);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    let mut la = ma.links().unwrap();
+    let mut slow = mb
+        .register_consumer(ConsumerSpec {
+            name: "miss-slow",
+            accepts: is_miss,
+            capacity: 1,
+            when_full: WhenFull::Drop,
+        })
+        .unwrap();
+    assert!(matches!(
+        mb.register_consumer(ConsumerSpec {
+            name: "miss-slow",
+            accepts: is_miss,
+            capacity: 1,
+            when_full: WhenFull::Drop,
+        }),
+        Err(MeshError::ConsumerExists)
+    ));
+    let ua = next_link(&mut la).await;
+    // The frame reaches the consumer, marked with its peer, and not
+    // replication.
+    ua.frames_out.send(miss()).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(10), slow.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.peer, Some(a.me.clone()));
+    assert!(!mb.metrics_totals().contains_key("mesh_miss_received"));
+    // Flood the consumer past its queue (nobody reads it) and replicate a
+    // row meanwhile: it arrives, and the overflow is counted.
+    for _ in 0..50 {
+        ua.frames_out.send(miss()).await.unwrap();
+    }
+    put(&a, &ma, b"through-the-flood").await;
+    eventually("b holds the row", || async {
+        holds(&b, b"through-the-flood").await
+    })
+    .await;
+    assert!(mb.metrics_totals()["mesh_node_consumer_full"] >= 40);
+    // A consumer that is gone is counted and forgotten; replication then
+    // owns the kind again.
+    drop(slow);
+    ua.frames_out.send(miss()).await.unwrap();
+    eventually("the gone consumer is counted", || async {
+        mb.metrics_totals()
+            .get("mesh_peer_no_consumer")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    })
+    .await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch an accord set that does not travel both ways on a new link, or
+/// that does not reach an end that is not attributed: A (which knows B)
+/// dials B (which never learns A, so B stays unattributed). Each end holds
+/// an accord set, and each store receives the other's, in the order given,
+/// through its door.
+#[tokio::test]
+async fn node_the_accord_set_goes_both_ways_first_even_to_an_unattributed_end() {
+    let net = MemNet::new(51);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    a.store
+        .set_accord_items(&[(0, b"accord:a-bundle"), (1, b"accord:a-halt")]);
+    // One accord object (a bundle of two statements) beside the rows.
+    a.store
+        .add_accord_object(0, &[b"accord:a-object-1", b"accord:a-object-2"]);
+    b.store.set_accord_items(&[
+        (0, b"accord:b-bundle"),
+        (0, b"accord:b-halt"),
+        (1, b"accord:b-note"),
+    ]);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    eventually("a holds b's accord set", || async {
+        holds(&a, b"accord:b-bundle").await
+            && holds(&a, b"accord:b-halt").await
+            && holds(&a, b"accord:b-note").await
+    })
+    .await;
+    eventually("b holds a's accord set", || async {
+        holds(&b, b"accord:a-bundle").await
+            && holds(&b, b"accord:a-halt").await
+            && holds(&b, b"accord:a-object-1").await
+            && holds(&b, b"accord:a-object-2").await
+    })
+    .await;
+    // B never learned A's route, so the link is unattributed at B for good:
+    // its accord rows came through the unattributed door.
+    assert!(!mb.knows_peer(&a.me));
+    // In the order given.
+    let order = |s: &Spec, rows: &[&[u8]]| -> Vec<usize> {
+        let page = futures::executor::block_on(s.store.since(None, 1000)).unwrap();
+        let ids: Vec<_> = page.items.iter().map(|i| i.statement_id).collect();
+        rows.iter()
+            .map(|r| {
+                let (id, _) = s.store.ids_for(r).unwrap();
+                ids.iter().position(|x| *x == id).unwrap()
+            })
+            .collect()
+    };
+    let at_a = order(
+        &a,
+        &[b"accord:b-bundle", b"accord:b-halt", b"accord:b-note"],
+    );
+    assert!(at_a.windows(2).all(|w| w[0] < w[1]), "{at_a:?}");
+    let at_b = order(&b, &[b"accord:a-bundle", b"accord:a-halt"]);
+    assert!(at_b.windows(2).all(|w| w[0] < w[1]), "{at_b:?}");
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a feed that guesses what a refusal is from a token's spelling:
+/// a count never reaches the feed, even with `refus` in its name, and a
+/// refusal always does, whatever its name.
+#[tokio::test]
+async fn node_only_a_refusal_is_an_event_whatever_its_token_says() {
+    let clock = Arc::new(ManualClock::new(0));
+    let rec = crate::mesh::metrics::Recorder::new(clock);
+    let mut rx = rec.take_events().unwrap();
+    rec.count("mesh_refused_in_name_only", Scope::Node);
+    rec.refused("mesh_plain_name", Scope::Node);
+    let ev = rx.try_recv().unwrap();
+    assert_eq!(ev.token, "mesh_plain_name");
+    assert!(rx.try_recv().is_err());
+    assert_eq!(rec.refusal_totals().get("mesh_plain_name"), Some(&1));
+    assert!(!rec
+        .refusal_totals()
+        .contains_key("mesh_refused_in_name_only"));
+}
+
+fn is_call(f: &Frame) -> bool {
+    matches!(f, Frame::Call { .. })
+}
+
+/// Would catch a `Frame::Call` that replication swallows or that no consumer
+/// sees: a consumer registered for it gets it, with its peer, and replication
+/// is not told.
+#[tokio::test]
+async fn node_a_call_frame_reaches_its_registered_consumer() {
+    let net = MemNet::new(71);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    let mut la = ma.links().unwrap();
+    let mut calls = mb
+        .register_consumer(ConsumerSpec {
+            name: "call",
+            accepts: is_call,
+            capacity: 8,
+            when_full: WhenFull::Drop,
+        })
+        .unwrap();
+    let ua = next_link(&mut la).await;
+    let frame = Frame::Call {
+        bytes: b"call-bytes".to_vec(),
+    };
+    ua.frames_out.send(frame.clone()).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.frame, frame);
+    assert_eq!(got.peer, Some(a.me.clone()));
+    assert!(!mb.metrics_totals().contains_key("mesh_peer_no_consumer"));
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a `CloseLink` policy that only counts: a consumer whose queue
+/// is full closes the link the frame came on.
+#[tokio::test]
+async fn node_a_full_close_link_consumer_closes_its_link() {
+    let net = MemNet::new(72);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    let mut la = ma.links().unwrap();
+    let mut lb = mb.links().unwrap();
+    let _calls = mb
+        .register_consumer(ConsumerSpec {
+            name: "call",
+            accepts: is_call,
+            capacity: 1,
+            when_full: WhenFull::CloseLink,
+        })
+        .unwrap();
+    let ua = next_link(&mut la).await;
+    let ub = next_link(&mut lb).await;
+    for _ in 0..20 {
+        let _ = ua
+            .frames_out
+            .send(Frame::Call {
+                bytes: b"x".to_vec(),
+            })
+            .await;
+    }
+    let down = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(LinkOut::Down { link, .. }) = lb.recv().await {
+                if link == ub.link {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(down.is_ok(), "the link was not closed");
+    assert!(mb.metrics_totals()["mesh_node_consumer_full"] >= 1);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
 }

@@ -538,7 +538,20 @@ pub fn media_endpoint_with(
     seal: SharedSeal,
     capacity: usize,
 ) -> (MediaPort, MediaSink, mpsc::Receiver<MediaIn>) {
-    let gate = MediaGate::default();
+    media_endpoint_with_gate(link, layer, seal, capacity, MediaGate::default())
+}
+
+/// [`media_endpoint_with`] with a gate the caller made, so the bring-up
+/// state machine can drive it (shut before a re-key) without holding the
+/// endpoint.
+#[must_use]
+pub fn media_endpoint_with_gate(
+    link: LinkHandle,
+    layer: Arc<dyn LinkLayer>,
+    seal: SharedSeal,
+    capacity: usize,
+    gate: MediaGate,
+) -> (MediaPort, MediaSink, mpsc::Receiver<MediaIn>) {
     let stats = Arc::new(Stats::default());
     let (tx, rx) = mpsc::channel(capacity.max(1));
     (

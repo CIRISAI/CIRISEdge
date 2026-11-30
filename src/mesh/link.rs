@@ -47,6 +47,8 @@ pub enum LinkEvent {
     Closed {
         /// The link.
         link: LinkHandle,
+        /// Why, as far as the layer knows.
+        reason: CloseReason,
     },
     /// A destination announced itself.
     Announce {
@@ -183,6 +185,51 @@ pub struct LinkProfile {
     pub half_duplex: bool,
 }
 
+/// A peer's Reticulum public keys, as its signed route row carries them.
+/// Together they fix its identity, and with the application name and aspects
+/// its destination hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerKeys {
+    /// The X25519 public key.
+    pub reticulum_x25519: [u8; 32],
+    /// The Ed25519 public key.
+    pub reticulum_ed25519: [u8; 32],
+}
+
+/// Why a link closed, as the layer knows it. [`Self::token`] is the telemetry
+/// name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    /// The peer closed it.
+    PeerClosed,
+    /// This node closed it (a call to [`LinkLayer::close`]).
+    LocalClose,
+    /// The layer's reaper closed it: no traffic for the idle bound.
+    IdleReap,
+    /// The stall guard closed it: its Channel landed nothing.
+    StallGuard,
+    /// The node no longer held the link and the layer let the record go.
+    Vanished,
+    /// The layer cannot say: a timeout, a failed proof, a removed interface,
+    /// or a close forced from outside.
+    Unknown,
+}
+
+impl CloseReason {
+    /// The stable telemetry token, prefixed `link_closed_`.
+    #[must_use]
+    pub const fn token(&self) -> &'static str {
+        match self {
+            Self::PeerClosed => "link_closed_peer",
+            Self::LocalClose => "link_closed_local",
+            Self::IdleReap => "link_closed_idle",
+            Self::StallGuard => "link_closed_stall",
+            Self::Vanished => "link_closed_vanished",
+            Self::Unknown => "link_closed_unknown",
+        }
+    }
+}
+
 /// Every refusal of a link layer. [`Self::token`] is the telemetry name.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LinkError {
@@ -201,6 +248,9 @@ pub enum LinkError {
     /// A message over [`MAX_MESSAGE`].
     #[error("link: message too large")]
     MessageTooLarge,
+    /// The keys given for a destination do not make that destination.
+    #[error("link: the keys do not hash to the destination")]
+    IdentityMismatch,
     /// An interface could not be set up.
     #[error("link: {0}")]
     Interface(InterfaceError),
@@ -230,6 +280,7 @@ impl LinkError {
             Self::DialTimeout => "link_dial_timeout",
             Self::Closed => "link_closed",
             Self::MessageTooLarge => "link_message_too_large",
+            Self::IdentityMismatch => "link_identity_mismatch",
             Self::Interface(e) => e.token(),
             Self::Unsupported => "link_unsupported",
             Self::PathChanged => "link_path_changed",
@@ -311,6 +362,22 @@ pub trait LinkLayer: Send + Sync + 'static {
     /// [`LinkError::Unreachable`], [`LinkError::Partitioned`],
     /// [`LinkError::DialTimeout`].
     async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError>;
+
+    /// Open a link to a destination whose public keys the caller already holds
+    /// (from its signed route row), so no announce need have been heard. The
+    /// keys are checked against the destination first: keys that do not make
+    /// it are [`LinkError::IdentityMismatch`] and nothing is sent. The default
+    /// is a plain [`Self::dial`], for a layer that has no use for the keys.
+    ///
+    /// # Errors
+    /// [`LinkError::IdentityMismatch`], and those of [`Self::dial`].
+    async fn dial_with_identity(
+        &self,
+        to: &Destination,
+        _keys: &PeerKeys,
+    ) -> Result<LinkHandle, LinkError> {
+        self.dial(to).await
+    }
 
     /// Send one message. Reliable and ordered per link; one call is one
     /// message at the far end, whatever its size up to [`MAX_MESSAGE`].
