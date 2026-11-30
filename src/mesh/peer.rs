@@ -128,16 +128,21 @@ use rand::{RngCore, SeedableRng};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
+use super::admit::{Admission, AdmitAction, AdmitConfig, AdmitEvent};
 use super::frame::{
     is_mesh_frame, EncodeError, Frame, HelloStatement, RowId as FrameRowId, HELLO_MAGIC,
-    MAX_HELLO_LEN, MAX_HELLO_STATEMENTS,
 };
+use super::gauge::Scope;
 use super::handshake::{
     Attribution, InitiatorHandshake, InitiatorStep, LinkId, Mode, PromotionStep,
     ResponderHandshake, ResponderStep, Role, SessionKeys, StaticDecap, STATIC_PUBLIC_LEN,
 };
-use super::link::{LinkEvent, LinkHandle, LinkLayer};
-use super::metrics::{Recorder, Scope};
+use super::link::{Datagram, LinkError, LinkEvent, LinkHandle, LinkLayer};
+use super::media::{
+    media_endpoint_with_gate, GateState, MediaGate, MediaIn, MediaOutcome, MediaPort, MediaSink,
+    SharedSeal, MEDIA_IN_CAPACITY,
+};
+use super::metrics::Recorder;
 use super::seal::{Lane, LinkSeal, SealError};
 use crate::store_port::{PeerRef, PortError, PutOutcome, RowId, StorePort};
 
@@ -149,7 +154,11 @@ pub const LINK_OPEN_VERSION: u8 = 0x01;
 pub const LINK_OPEN_LEN: usize = 4 + 1 + 16 + 16;
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
-pub use super::accord::{MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS};
+/// The token a store's refusal of a statement is counted under.
+pub const TOKEN_APPLY_REFUSED: &str = "mesh_peer_apply_refused";
+/// Most accord objects an unattributed link carries each way (the replication
+/// session's own buffer limit).
+pub const MAX_ACCORD_OBJECTS: usize = 8;
 /// The default promotion deadline, in milliseconds.
 pub const DEFAULT_PROMOTION_TIMEOUT_MS: u64 = 15_000;
 /// The peer a statement is applied `from` before the link is attributed.
@@ -160,6 +169,9 @@ const INBOUND_CAPACITY: usize = 256;
 const OUTBOUND_CAPACITY: usize = 256;
 const TASK_BACKLOG: usize = 1024;
 const TICK_MS: u64 = 100;
+/// How many times a message is sent again after the layer says the path
+/// changed under it.
+pub const MAX_RESENDS: u32 = 5;
 
 /// Every refusal of this module that a caller can see.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -361,9 +373,6 @@ pub enum StoreQuery {
         /// The node.
         node: PeerRef,
     },
-    /// The accord set the node hands a stranger first. Answered by
-    /// [`StoreAnswer::Accord`].
-    Accord,
     /// Apply these statements in order. Answered by [`StoreAnswer::Applied`].
     Apply {
         /// Who the statements came from.
@@ -376,14 +385,6 @@ pub enum StoreQuery {
 /// The store's answer to a [`StoreQuery`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreAnswer {
-    /// The accord set, bounded to [`MAX_ACCORD_STATEMENTS`] and
-    /// [`MAX_ACCORD_BYTES`].
-    Accord {
-        /// `(row id, statement)` in the order the store gave them.
-        rows: Vec<(RowId, Arc<[u8]>)>,
-        /// True when the store gave more than the bound and the rest was cut.
-        overflow: bool,
-    },
     /// A route, or none held.
     Resolved(Option<ResolvedRoute>),
     /// One counter token per statement applied, in order.
@@ -440,6 +441,15 @@ pub enum SessionAction {
         /// The attributed peer, if any.
         peer: Option<PeerRef>,
     },
+    /// The handshake's confirmation verified: `key` is PROVEN. `standing` is
+    /// true when this node holds a route for it. The admission core charges
+    /// the proven key, never a claimed one.
+    Verified {
+        /// The proven key.
+        key: PeerRef,
+        /// Whether the store held a route for it.
+        standing: bool,
+    },
     /// A decoded frame for the layer above.
     Deliver {
         /// The attribution in force when the frame arrived.
@@ -452,6 +462,12 @@ pub enum SessionAction {
         /// The stable telemetry token.
         token: &'static str,
     },
+    /// A frame or step was refused here and the link lives on: count it and
+    /// tell the refusal feed.
+    Refused {
+        /// The stable telemetry token.
+        token: &'static str,
+    },
 }
 
 enum Pending {
@@ -461,8 +477,6 @@ enum Pending {
     Lookup(Box<Answered>),
     SealedHelloApplied,
     SealedHelloRoute,
-    AccordPlain,
-    AccordSealed,
 }
 
 struct Answered {
@@ -492,6 +506,11 @@ pub struct LinkSession {
     plain_hello_seen: bool,
     sealed_hello_seen: bool,
     hello_sent_sealed: bool,
+    accord_rows_in: usize,
+    accord_rows_out: usize,
+    accord_objects_in: usize,
+    accord_objects_out: usize,
+    accord_window_open: bool,
     ihs: Option<InitiatorHandshake>,
     rhs: Option<Box<ResponderHandshake>>,
     parts: Vec<Vec<u8>>,
@@ -500,7 +519,8 @@ pub struct LinkSession {
     confirmed: bool,
     promotion_sent: bool,
     rekeyed: bool,
-    seal: Option<LinkSeal>,
+    seal: Option<SharedSeal>,
+    gate: MediaGate,
     peer: Option<PeerRef>,
 }
 
@@ -541,6 +561,11 @@ impl LinkSession {
             plain_hello_seen: false,
             sealed_hello_seen: false,
             hello_sent_sealed: false,
+            accord_rows_in: 0,
+            accord_rows_out: 0,
+            accord_objects_in: 0,
+            accord_objects_out: 0,
+            accord_window_open: true,
             ihs: None,
             rhs: None,
             parts: Vec::new(),
@@ -550,6 +575,7 @@ impl LinkSession {
             promotion_sent: false,
             rekeyed: false,
             seal: None,
+            gate: MediaGate::default(),
             peer: None,
         }
     }
@@ -566,15 +592,61 @@ impl LinkSession {
         self.peer_dest
     }
 
-    /// The link's handshake transcript hash (`h3`; `h3'` after a promotion),
-    /// once keyed. The signing context of a join request.
+    /// Whether `bytes` is the first handshake part this dialled end sees, so
+    /// the admission core can be asked before any decapsulation runs.
+    #[must_use]
+    pub fn is_first_handshake_part(&self, bytes: &[u8]) -> bool {
+        !self.initiator
+            && self.link_open_seen
+            && self.parts.is_empty()
+            && self.seal.is_none()
+            && bytes.starts_with(&FRAMING_MAGIC[..])
+    }
+
+    /// Whether the dialled end has finished the decapsulation step (it holds
+    /// an answer), or the link is closed.
+    #[must_use]
+    pub fn handshake_settled(&self) -> bool {
+        self.rhs.is_some() || matches!(self.state, LinkState::Closed { .. })
+    }
+
+    /// The link's handshake transcript hash, once keyed (the new one after a
+    /// promotion), while the handshake object lives.
     #[must_use]
     pub fn transcript(&self) -> Option<[u8; 32]> {
         match (&self.ihs, &self.rhs) {
             (Some(i), _) => i.transcript(),
             (None, Some(r)) => r.transcript(),
-            (None, None) => None,
+            _ => None,
         }
+    }
+
+    /// Take the link's handshake part size from the layer now. It is live: it
+    /// falls when a link moves onto a path with a smaller limit, so the
+    /// bring-up reads it afresh before each step (a zero is ignored).
+    pub fn set_part_size(&mut self, n: usize) {
+        if n > 0 {
+            self.part_size = n;
+        }
+    }
+
+    /// The part size the next handshake or promotion message is cut to.
+    #[must_use]
+    pub fn part_size(&self) -> usize {
+        self.part_size
+    }
+
+    /// The link's seal, shared with the media path, once the link is keyed.
+    #[must_use]
+    pub fn shared_seal(&self) -> Option<SharedSeal> {
+        self.seal.clone()
+    }
+
+    /// The media gate of this link. The session sets it; the media endpoint
+    /// reads it.
+    #[must_use]
+    pub fn media_gate(&self) -> MediaGate {
+        self.gate.clone()
     }
 
     /// The link id both ends derive, once known.
@@ -610,7 +682,21 @@ impl LinkSession {
         if self.seal.is_none() {
             return Err(PeerError::NotKeyed);
         }
-        if self.peer.is_none() && !allowed_unattributed(f) {
+        // Accord rows are the one replication frame an unattributed link
+        // carries: the first frames after the handshake, bounded.
+        let accord_row = self.peer.is_none()
+            && match f {
+                Frame::Row { .. } => self.accord_rows_out < super::accord::MAX_ACCORD_STATEMENTS,
+                Frame::Object { .. } => self.accord_objects_out < MAX_ACCORD_OBJECTS,
+                _ => false,
+            };
+        if accord_row {
+            match f {
+                Frame::Object { .. } => self.accord_objects_out += 1,
+                _ => self.accord_rows_out += 1,
+            }
+        }
+        if self.peer.is_none() && !allowed_unattributed(f) && !accord_row {
             return Err(if self.initiator {
                 PeerError::NotYetAttributed
             } else {
@@ -622,8 +708,9 @@ impl LinkSession {
     }
 
     fn seal_bytes(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PeerError> {
-        let seal = self.seal.as_mut().ok_or(PeerError::NotKeyed)?;
-        seal.seal(Lane::Channel, plaintext).map_err(PeerError::Seal)
+        let seal = self.seal.as_ref().ok_or(PeerError::NotKeyed)?;
+        seal.with(|s| s.seal(Lane::Channel, plaintext))
+            .map_err(PeerError::Seal)
     }
 
     /// Feed one event and get what to do about it. A closed session returns
@@ -653,6 +740,7 @@ impl LinkSession {
     }
 
     fn drop_secrets(&mut self) {
+        self.gate.set(GateState::Closed);
         self.seal = None;
         self.ihs = None;
         self.rhs = None;
@@ -669,39 +757,48 @@ impl LinkSession {
         SessionAction::Count { token }
     }
 
-    /// The node's hello set, then as much of the accord set as the frame's
-    /// limits allow, in order. The flag says some accord rows did not fit.
-    fn hello_with(&self, accord: &[(RowId, Arc<[u8]>)]) -> (Result<Vec<u8>, EncodeError>, bool) {
-        let mut statements: Vec<HelloStatement> = self
-            .node
-            .hello
-            .iter()
-            .map(|(row, bytes)| HelloStatement {
-                row_id: FrameRowId(row.0),
-                statement: bytes.clone(),
-            })
-            .collect();
-        let mut total: usize = statements.iter().map(|s| s.statement.len()).sum();
-        let mut truncated = false;
-        for (row, bytes) in accord {
-            if statements.len() >= MAX_HELLO_STATEMENTS
-                || total.saturating_add(bytes.len()) > MAX_HELLO_LEN
-            {
-                truncated = true;
-                break;
-            }
-            total += bytes.len();
-            statements.push(HelloStatement {
-                row_id: FrameRowId(row.0),
-                statement: bytes.clone(),
-            });
-        }
-        (Frame::Hello { statements }.encode(), truncated)
+    fn refused(token: &'static str) -> SessionAction {
+        SessionAction::Refused { token }
     }
 
-    fn ask_accord(&mut self, then: Pending) -> SessionAction {
-        self.pending = Some(then);
-        SessionAction::AskStore(StoreQuery::Accord)
+    /// An apply outcome token as the action it is: a store's refusal is a
+    /// refusal; the rest are counts.
+    fn outcome(token: &'static str) -> SessionAction {
+        if token == TOKEN_APPLY_REFUSED {
+            Self::refused(token)
+        } else {
+            Self::count(token)
+        }
+    }
+
+    /// The node's hello set as one `Hello` frame. It carries no accord rows
+    /// (they ride their own frames, see [`super::accord`]) and stays inside
+    /// the frame's 32 statements.
+    fn hello_bytes(&self) -> Result<Vec<u8>, EncodeError> {
+        Frame::Hello {
+            statements: self
+                .node
+                .hello
+                .iter()
+                .map(|(row, bytes)| HelloStatement {
+                    row_id: FrameRowId(row.0),
+                    statement: bytes.clone(),
+                })
+                .collect(),
+        }
+        .encode()
+    }
+
+    /// Seal the hello set and send it, counting a set that will not encode.
+    fn sealed_hello(&mut self, out: &mut Vec<SessionAction>) -> Result<(), Vec<SessionAction>> {
+        match self.hello_bytes() {
+            Ok(h) => match self.seal_bytes(&h) {
+                Ok(b) => out.push(SessionAction::SendRaw(b)),
+                Err(e) => return Err(self.fail(e.token())),
+            },
+            Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+        }
+        Ok(())
     }
 
     fn on_up(
@@ -723,9 +820,11 @@ impl LinkSession {
         if !initiator {
             self.state = LinkState::Handshaking;
             if self.node.plain_hello {
-                // The first frame the dialler sees: the hello set, then the
-                // accord set, once the store has said what it is.
-                out.push(self.ask_accord(Pending::AccordPlain));
+                // The first frame the dialler sees: the hello set.
+                match self.hello_bytes() {
+                    Ok(b) => out.push(SessionAction::SendRaw(b)),
+                    Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
+                }
             }
             return out;
         }
@@ -881,7 +980,11 @@ impl LinkSession {
         let (Some(link_id), Some(peer)) = (self.link_id, self.claimed.clone()) else {
             return self.fail("mesh_peer_out_of_order");
         };
-        self.seal = Some(LinkSeal::new(&keys, Role::Initiator, link_id));
+        self.seal = Some(SharedSeal::new(LinkSeal::new(
+            &keys,
+            Role::Initiator,
+            link_id,
+        )));
         self.mode = Some(mode);
         self.keyed_ms = self.now_ms;
         // Mutual: the far end attributed us at the confirmation. First
@@ -889,6 +992,7 @@ impl LinkSession {
         let mut out = if mode == Mode::Mutual {
             self.peer = Some(peer.clone());
             self.state = LinkState::Attributed { peer: peer.clone() };
+            self.gate.set(GateState::Open);
             vec![SessionAction::Ready { peer: Some(peer) }]
         } else {
             self.state = LinkState::KeyedUnattributed;
@@ -899,8 +1003,10 @@ impl LinkSession {
             Ok(b) => out.push(SessionAction::SendRaw(b)),
             Err(e) => return self.fail(e.token()),
         }
-        // Then its own hello set and accord set, sealed, keyed or not.
-        out.push(self.ask_accord(Pending::AccordSealed));
+        // Then its own hello set, sealed, keyed or not.
+        if let Err(e) = self.sealed_hello(&mut out) {
+            return e;
+        }
         out
     }
 
@@ -911,6 +1017,9 @@ impl LinkSession {
         let Some(ihs) = self.ihs.as_mut() else {
             return self.fail("mesh_peer_unexpected_promotion");
         };
+        // No datagram goes out or comes in from the first part of the
+        // promotion until it is confirmed (media rule R3).
+        self.gate.set(GateState::Promoting);
         let step = match ihs.on_promotion(part) {
             Ok(s) => s,
             Err(e) => return self.fail(e.token()),
@@ -923,7 +1032,7 @@ impl LinkSession {
         else {
             return Vec::new();
         };
-        let Some(seal) = self.seal.as_mut() else {
+        let Some(seal) = self.seal.as_ref() else {
             return self.fail("mesh_peer_out_of_order");
         };
         if let Err(e) = seal.rekey(&keys, phase) {
@@ -931,7 +1040,7 @@ impl LinkSession {
         }
         // Everything the responder sent under phase 0 came before the
         // promotion message, and the link is ordered.
-        seal.retire_previous();
+        seal.with(LinkSeal::retire_previous);
         self.rekeyed = true;
         self.mode = Some(Mode::Mutual);
         match self.seal_bytes(&confirm_frame_plaintext) {
@@ -940,6 +1049,7 @@ impl LinkSession {
                 if let Some(peer) = self.claimed.clone() {
                     self.peer = Some(peer.clone());
                     self.state = LinkState::Attributed { peer: peer.clone() };
+                    self.gate.set(GateState::Open);
                     out.push(SessionAction::Ready { peer: Some(peer) });
                 }
                 out
@@ -1003,7 +1113,11 @@ impl LinkSession {
         let Some(link_id) = self.link_id else {
             return self.fail("mesh_peer_out_of_order");
         };
-        self.seal = Some(LinkSeal::new(&a.keys, Role::Responder, link_id));
+        self.seal = Some(SharedSeal::new(LinkSeal::new(
+            &a.keys,
+            Role::Responder,
+            link_id,
+        )));
         self.claimed = Some(PeerRef::new(a.state.claimed_initiator_key_id()));
         self.mode = Some(a.mode);
         self.rhs = Some(a.state);
@@ -1018,7 +1132,12 @@ impl LinkSession {
         match rhs.confirm(plaintext) {
             Err(e) => self.fail(e.token()),
             Ok(Attribution::Initiator(kid)) => {
-                let mut out = self.attribute(&kid);
+                let mut out = vec![SessionAction::Verified {
+                    key: PeerRef::new(&kid),
+                    standing: true,
+                }];
+                out.extend(self.attribute(&kid));
+                self.gate.set(GateState::Open);
                 self.unannounced_hello(&mut out);
                 out
             }
@@ -1031,12 +1150,14 @@ impl LinkSession {
         }
     }
 
-    /// An unannounced node sends its hello and accord sets sealed, once, as
-    /// soon as the link is keyed.
+    /// An unannounced node sends its hello set sealed, once, as soon as the
+    /// link is keyed.
     fn unannounced_hello(&mut self, out: &mut Vec<SessionAction>) {
         if !self.node.plain_hello && !self.hello_sent_sealed {
             self.hello_sent_sealed = true;
-            out.push(self.ask_accord(Pending::AccordSealed));
+            if let Err(e) = self.sealed_hello(out) {
+                *out = e;
+            }
         }
     }
 
@@ -1048,18 +1169,23 @@ impl LinkSession {
     }
 
     fn promote(&mut self, route: &ResolvedRoute) -> Vec<SessionAction> {
-        let (Some(rhs), Some(seal)) = (self.rhs.as_mut(), self.seal.as_mut()) else {
+        let (Some(rhs), Some(seal)) = (self.rhs.as_mut(), self.seal.as_ref()) else {
             return self.fail("mesh_peer_out_of_order");
         };
+        // The link's limit may have fallen since the answer was cut.
+        rhs.set_part_size(self.part_size);
         // A refusal here leaves the link at first contact.
         let parts = match rhs.promote(&route.transit, &mut self.rng) {
             Ok(p) => p,
-            Err(e) => return vec![Self::count(e.token())],
+            Err(e) => return vec![Self::refused(e.token())],
         };
+        // Shut the media gate before the re-key, so no phase-1 datagram can
+        // overtake the promotion message.
+        self.gate.set(GateState::Promoting);
         let mut out = Vec::new();
         // The promotion message goes under the OLD keys; then re-key.
         for p in &parts {
-            match seal.seal(Lane::Channel, p) {
+            match seal.with(|s| s.seal(Lane::Channel, p)) {
                 Ok(b) => out.push(SessionAction::SendRaw(b)),
                 Err(e) => return self.fail(e.token()),
             }
@@ -1081,12 +1207,19 @@ impl LinkSession {
             Ok(Attribution::Initiator(kid)) => {
                 // The dialler seals in order, so every phase-0 frame arrived
                 // before this one.
-                if let Some(seal) = self.seal.as_mut() {
-                    seal.retire_previous();
+                if let Some(seal) = self.seal.as_ref() {
+                    seal.with(LinkSeal::retire_previous);
                 }
                 self.rekeyed = true;
-                let mut out = vec![Self::count("mesh_peer_promoted")];
+                let mut out = vec![
+                    SessionAction::Verified {
+                        key: PeerRef::new(&kid),
+                        standing: true,
+                    },
+                    Self::count("mesh_peer_promoted"),
+                ];
                 out.extend(self.attribute(&kid));
+                self.gate.set(GateState::Open);
                 out
             }
         }
@@ -1096,14 +1229,14 @@ impl LinkSession {
 
     fn on_sealed(&mut self, bytes: &[u8]) -> Vec<SessionAction> {
         let phase = bytes.get(1).copied();
-        let opened = match self.seal.as_mut() {
-            Some(seal) => seal.open(Lane::Channel, bytes),
+        let opened = match self.seal.as_ref() {
+            Some(seal) => seal.with(|s| s.open(Lane::Channel, bytes)),
             None => return self.fail("mesh_peer_out_of_order"),
         };
         let plaintext = match opened {
             Ok(p) => p,
             Err(e) if e.closes_link() => return self.fail(e.token()),
-            Err(e) => return vec![Self::count(e.token())],
+            Err(e) => return vec![Self::refused(e.token())],
         };
         if !self.initiator {
             if !self.confirmed {
@@ -1152,12 +1285,41 @@ impl LinkSession {
             }
             f => {
                 if self.peer.is_some() {
-                    vec![SessionAction::Deliver {
+                    return vec![SessionAction::Deliver {
                         peer: self.peer.clone(),
                         frame: f,
-                    }]
-                } else {
-                    vec![Self::count("mesh_peer_unattributed_frame")]
+                    }];
+                }
+                // Unattributed: only the peer's accord rows, the first frames
+                // after the handshake, bounded, and only until the peer
+                // starts replicating (its first Have, Want or Miss).
+                match f {
+                    Frame::Row { .. }
+                        if self.accord_window_open
+                            && self.accord_rows_in < super::accord::MAX_ACCORD_STATEMENTS =>
+                    {
+                        self.accord_rows_in += 1;
+                        vec![SessionAction::Deliver {
+                            peer: None,
+                            frame: f,
+                        }]
+                    }
+                    Frame::Object { .. }
+                        if self.accord_window_open
+                            && self.accord_objects_in < MAX_ACCORD_OBJECTS =>
+                    {
+                        self.accord_objects_in += 1;
+                        vec![SessionAction::Deliver {
+                            peer: None,
+                            frame: f,
+                        }]
+                    }
+                    other => {
+                        if !matches!(other, Frame::Row { .. } | Frame::Object { .. }) {
+                            self.accord_window_open = false;
+                        }
+                        vec![Self::refused("mesh_peer_unattributed_frame")]
+                    }
                 }
             }
         }
@@ -1175,7 +1337,7 @@ impl LinkSession {
                 Some(r) => self.use_route(&r),
             },
             (Pending::PlainHelloApplied, StoreAnswer::Applied { tokens }) => {
-                let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::count).collect();
+                let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::outcome).collect();
                 if self.ihs.is_some() {
                     return out;
                 }
@@ -1197,41 +1359,8 @@ impl LinkSession {
                     None => self.finish_answer(*answered),
                 }
             }
-            (Pending::AccordPlain, StoreAnswer::Accord { rows, overflow }) => {
-                let (hello, truncated) = self.hello_with(&rows);
-                let mut out = Vec::new();
-                if overflow {
-                    out.push(Self::count("mesh_peer_accord_overflow"));
-                }
-                if truncated {
-                    out.push(Self::count("mesh_peer_accord_truncated"));
-                }
-                match hello {
-                    Ok(b) => out.push(SessionAction::SendRaw(b)),
-                    Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
-                }
-                out
-            }
-            (Pending::AccordSealed, StoreAnswer::Accord { rows, overflow }) => {
-                let (hello, truncated) = self.hello_with(&rows);
-                let mut out = Vec::new();
-                if overflow {
-                    out.push(Self::count("mesh_peer_accord_overflow"));
-                }
-                if truncated {
-                    out.push(Self::count("mesh_peer_accord_truncated"));
-                }
-                match hello {
-                    Ok(h) => match self.seal_bytes(&h) {
-                        Ok(b) => out.push(SessionAction::SendRaw(b)),
-                        Err(e) => return self.fail(e.token()),
-                    },
-                    Err(_) => out.push(Self::count("mesh_peer_hello_unencodable")),
-                }
-                out
-            }
             (Pending::SealedHelloApplied, StoreAnswer::Applied { tokens }) => {
-                let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::count).collect();
+                let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::outcome).collect();
                 let can_promote = self.confirmed
                     && !self.promotion_sent
                     && self.peer.is_none()
@@ -1304,6 +1433,14 @@ impl PeerStats {
         }
     }
 
+    /// Count one refusal in a scope: counted, and offered to the refusal feed.
+    pub fn refuse_scoped(&self, token: &'static str, scope: Scope) {
+        self.bump(token);
+        if let Some(r) = &self.rec {
+            r.refused(token, scope);
+        }
+    }
+
     /// A link ended: its scoped entries fold into the node after a while.
     pub fn link_closed(&self, link: LinkHandle) {
         if let Some(r) = &self.rec {
@@ -1346,6 +1483,77 @@ pub struct Inbound {
     pub frame: Frame,
 }
 
+/// The scope of a link: its peer when attributed, else the link.
+#[must_use]
+pub fn scope_of(link: LinkHandle, peer: Option<&PeerRef>) -> Scope {
+    peer.map_or(Scope::Link(link), |p| Scope::Peer(p.clone()))
+}
+
+/// The media side of one keyed link: the send port, the queue of opened
+/// datagrams, and the link's shared seal (for the per-hop keys and the phase
+/// watch). The gate is driven by the bring-up: shut until the link is
+/// attributed, shut again across a promotion.
+#[derive(Debug)]
+pub struct LinkMedia {
+    /// Sends datagrams on this link.
+    pub port: MediaPort,
+    /// Datagrams of this link, opened. The datagram arm of the event loop
+    /// feeds it and never waits: a full queue drops and counts.
+    pub inbound: mpsc::Receiver<MediaIn>,
+    /// The link's seal, shared with the reliable path. Use
+    /// [`SharedSeal::hop_keys`] and [`SharedSeal::phase_watch`].
+    pub seal: SharedSeal,
+}
+
+type Sinks = Arc<Mutex<std::collections::HashMap<LinkHandle, MediaSink>>>;
+
+/// The node-wide admission core, shared by every link task. Each call is one
+/// short hold of the lock; a `Close` it orders is carried out here.
+pub struct AdmissionGate {
+    adm: Mutex<Admission>,
+    layer: Arc<dyn LinkLayer>,
+    epoch: tokio::time::Instant,
+    stats: Arc<PeerStats>,
+}
+
+impl std::fmt::Debug for AdmissionGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdmissionGate { .. }")
+    }
+}
+
+impl AdmissionGate {
+    fn new(cfg: AdmitConfig, layer: Arc<dyn LinkLayer>, stats: Arc<PeerStats>) -> Arc<Self> {
+        Arc::new(Self {
+            adm: Mutex::new(Admission::new(cfg)),
+            layer,
+            epoch: tokio::time::Instant::now(),
+            stats,
+        })
+    }
+
+    /// Apply one event. Every link ordered closed is closed, counted under
+    /// its link, and returned.
+    fn step(&self, f: impl FnOnce(u64) -> AdmitEvent) -> Vec<LinkHandle> {
+        let now = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let actions = self
+            .adm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on(f(now));
+        let mut closed = Vec::new();
+        for a in actions {
+            if let AdmitAction::Close { link, token } = a {
+                self.stats.refuse_scoped(token, Scope::Link(link));
+                let layer = self.layer.clone();
+                tokio::spawn(async move { layer.close(link).await });
+                closed.push(link);
+            }
+        }
+        closed
+    }
+}
+
 /// A keyed link handed to the layer above.
 #[derive(Debug)]
 pub struct LinkUp {
@@ -1370,6 +1578,8 @@ pub struct LinkUp {
     pub frames_out: mpsc::Sender<Frame>,
     /// The link's state, kept current by the driver.
     pub state: watch::Receiver<LinkState>,
+    /// The link's media endpoint, when the link layer carries datagrams.
+    pub media: Option<LinkMedia>,
 }
 
 /// Why [`run_links`] could not start.
@@ -1421,36 +1631,6 @@ pub async fn answer_query(
                 StoreAnswer::Resolved(None)
             }
         },
-        StoreQuery::Accord => {
-            if let Ok(set) = store
-                .accord_set(MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES)
-                .await
-            {
-                let plan =
-                    super::accord::guard_accord(set, MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES);
-                let overflow = plan.counts.iter().any(|(t, _)| {
-                    *t == super::accord::TOKEN_ACCORD_TRUNCATED
-                        || *t == super::accord::TOKEN_ACCORD_STORE_OVER_BOUND
-                });
-                // A bundle has no row id, and a hello row needs one: it is
-                // skipped here and counted. (The accord frames after the
-                // handshake carry it; see `mesh::accord`.)
-                let mut rows = Vec::new();
-                for item in plan.items {
-                    match item.row_id {
-                        Some(row) => rows.push((row, item.bytes)),
-                        None => extra.push("mesh_peer_accord_no_row_id"),
-                    }
-                }
-                StoreAnswer::Accord { rows, overflow }
-            } else {
-                extra.push("mesh_peer_accord_unavailable");
-                StoreAnswer::Accord {
-                    rows: Vec::new(),
-                    overflow: false,
-                }
-            }
-        }
         StoreQuery::Route { node } => {
             StoreAnswer::Resolved(route_of(store, &node, &mut extra).await)
         }
@@ -1462,7 +1642,7 @@ pub async fn answer_query(
                     Ok(PutOutcome::AlreadyHeld) => "mesh_peer_apply_already_held",
                     Ok(PutOutcome::Held { .. }) => "mesh_peer_apply_held",
                     Ok(PutOutcome::Waiting { .. }) => "mesh_peer_apply_waiting",
-                    Ok(PutOutcome::Refused { .. }) => "mesh_peer_apply_refused",
+                    Ok(PutOutcome::Refused { .. }) => TOKEN_APPLY_REFUSED,
                     Err(PortError::Unavailable(_) | PortError::Corrupt(_)) => {
                         "mesh_peer_store_unavailable"
                     }
@@ -1564,6 +1744,11 @@ pub struct RunOptions {
     /// The layer's event stream, if the caller already took it (so it can
     /// report [`RunError::EventsTaken`] itself).
     pub events: Option<mpsc::Receiver<LinkEvent>>,
+    /// The layer's datagram stream, if the caller already took it. When
+    /// `None` the loop takes it from the layer itself.
+    pub datagrams: Option<mpsc::Receiver<Datagram>>,
+    /// Limits of the node-wide admission core. `None` runs without one.
+    pub admit: Option<AdmitConfig>,
 }
 
 /// [`run_links_with`] with announces forwarded and a shutdown signal. When it
@@ -1571,6 +1756,7 @@ pub struct RunOptions {
 ///
 /// # Errors
 /// [`RunError::EventsTaken`].
+#[allow(clippy::too_many_lines)] // one event loop with its arms
 pub async fn run_links_full(
     node: Arc<NodeIdentity>,
     layer: Arc<dyn LinkLayer>,
@@ -1586,7 +1772,14 @@ pub async fn run_links_full(
         notes,
         shutdown,
         events,
+        datagrams,
+        admit,
     } = opts;
+    let gate = admit.map(|c| AdmissionGate::new(c, layer.clone(), stats.clone()));
+    let mut admit_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    admit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut datagrams = datagrams.or_else(|| layer.take_datagrams());
+    let sinks: Sinks = Sinks::default();
     let mut events = match events {
         Some(e) => e,
         None => layer.take_events().ok_or(RunError::EventsTaken)?,
@@ -1597,6 +1790,21 @@ pub async fn run_links_full(
     loop {
         let ev = tokio::select! {
             ev = events.recv() => ev,
+            d = recv_datagram(&mut datagrams) => {
+                // A datagram never waits and never closes a link.
+                if let Some(d) = d {
+                    route_datagram(&sinks, &stats, &d);
+                } else {
+                    datagrams = None;
+                }
+                continue;
+            }
+            _ = admit_tick.tick() => {
+                if let Some(g) = &gate {
+                    g.step(|now_ms| AdmitEvent::Tick { now_ms });
+                }
+                continue;
+            }
             () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
         };
         let Some(ev) = ev else { return Ok(()) };
@@ -1607,6 +1815,15 @@ pub async fn run_links_full(
                 initiator,
                 peer_destination,
             } => {
+                if let Some(g) = &gate {
+                    // Past the raw-link cap the oldest raw link is closed,
+                    // which may be this one.
+                    if g.step(|now_ms| AdmitEvent::RawUp { link, now_ms })
+                        .contains(&link)
+                    {
+                        continue;
+                    }
+                }
                 let (tx, rx) = mpsc::channel(cfg.link_queue.max(1));
                 tasks.insert(link, tx);
                 let t = LinkTask {
@@ -1623,16 +1840,26 @@ pub async fn run_links_full(
                     shutdown: shutdown_rx.clone(),
                     notes: notes.clone(),
                     dialled: if initiator { peer_destination } else { None },
+                    sinks: sinks.clone(),
+                    gate: gate.clone(),
+                    adm_keyed: false,
+                    adm_attributed: false,
+                    adm_started: false,
+                    adm_done: false,
                 };
                 set.spawn(t.run(initiator, peer_destination, rx));
             }
             LinkEvent::Data { link, bytes } => {
                 // Nothing here waits on one link: a full queue closes that
                 // link, and a finished task is forgotten.
+                if !tasks.contains_key(&link) {
+                    // Data for a link no task holds: counted, never silent.
+                    stats.bump_scoped("mesh_peer_data_unknown_link", Scope::Link(link));
+                }
                 match tasks.get(&link).map(|tx| tx.try_send(Input::Data(bytes))) {
                     Some(Err(mpsc::error::TrySendError::Full(_))) => {
                         tasks.remove(&link);
-                        stats.bump_scoped("mesh_peer_link_backlogged", Scope::Link(link));
+                        stats.refuse_scoped("mesh_peer_link_backlogged", Scope::Link(link));
                         let layer = layer.clone();
                         set.spawn(async move { layer.close(link).await });
                     }
@@ -1658,10 +1885,17 @@ pub async fn run_links_full(
                     });
                 }
             }
-            // The direct-path surface is not driven here: not mine, counted
-            // and ignored. An unanswered request is refused by the layer.
-            LinkEvent::DirectRequested { .. }
-            | LinkEvent::DirectUp { .. }
+            // Until the direct-link policy drives the layer, a proposal is
+            // answered with an explicit refusal now, not left to time out.
+            LinkEvent::DirectRequested { link } => {
+                stats.refuse_scoped("mesh_peer_direct_declined", Scope::Link(link));
+                let layer = layer.clone();
+                set.spawn(async move {
+                    let _ = layer.answer_direct(link, false).await;
+                });
+            }
+            // The rest of the direct-path surface is not driven here: counted.
+            LinkEvent::DirectUp { .. }
             | LinkEvent::DirectFailed { .. }
             | LinkEvent::DirectDown { .. } => stats.bump("mesh_peer_direct_event_ignored"),
         }
@@ -1684,6 +1918,8 @@ async fn wait_shutdown(rx: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
+// The bools are independent progress marks of one task.
+#[allow(clippy::struct_excessive_bools)]
 struct LinkTask {
     session: LinkSession,
     layer: Arc<dyn LinkLayer>,
@@ -1698,6 +1934,12 @@ struct LinkTask {
     shutdown: Option<watch::Receiver<bool>>,
     notes: Option<mpsc::Sender<LinkNote>>,
     dialled: Option<[u8; 16]>,
+    sinks: Sinks,
+    gate: Option<Arc<AdmissionGate>>,
+    adm_keyed: bool,
+    adm_attributed: bool,
+    adm_started: bool,
+    adm_done: bool,
 }
 
 impl LinkTask {
@@ -1742,7 +1984,18 @@ impl LinkTask {
             }
         }
         self.publish_state();
+        // The media gate shuts and the sink goes before the link is reported
+        // closed.
+        self.session.media_gate().set(GateState::Closed);
+        self.sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.link);
         self.stats.link_closed(self.link);
+        if let Some(g) = &self.gate {
+            let link = self.link;
+            g.step(|_| AdmitEvent::Closed { link });
+        }
         if self.frames_in.is_none() {
             if let (Some(destination), Some(tx)) = (self.dialled, &self.notes) {
                 let _ = tx.try_send(LinkNote::RawClosed { destination });
@@ -1750,20 +2003,66 @@ impl LinkTask {
         }
     }
 
+    fn refuse(&self, token: &'static str) {
+        self.stats
+            .refuse_scoped(token, scope_of(self.link, self.session.peer()));
+    }
+
     fn bump(&self, token: &'static str) {
         self.stats
-            .bump_scoped(token, Scope::of(self.link, self.session.peer()));
+            .bump_scoped(token, scope_of(self.link, self.session.peer()));
+    }
+
+    /// Send one raw message, handling each refusal of the layer by name.
+    ///
+    /// - `PathChanged`: the link is open and nothing was delivered whole:
+    ///   send the same message again (the part size is read afresh), up to
+    ///   [`MAX_RESENDS`] times, then close the link.
+    /// - `SendStalled`: the stall guard decides whether the link lives; this
+    ///   task counts it and carries on.
+    /// - `Closed`: the link is gone: end.
+    /// - anything else: close the link, counted by its token.
+    async fn send_checked(&mut self, bytes: Vec<u8>) {
+        let mut tries = 0u32;
+        loop {
+            match self.layer.send(self.link, bytes.clone()).await {
+                Ok(()) => return,
+                Err(LinkError::PathChanged) if tries < MAX_RESENDS => {
+                    tries += 1;
+                    self.bump(LinkError::PathChanged.token());
+                    self.session.set_part_size(self.layer.part_size(self.link));
+                }
+                Err(LinkError::PathChanged) => {
+                    self.refuse("mesh_peer_path_changed_exhausted");
+                    self.layer.close(self.link).await;
+                    self.done = true;
+                    return;
+                }
+                Err(LinkError::SendStalled) => {
+                    self.bump(LinkError::SendStalled.token());
+                    return;
+                }
+                Err(LinkError::Closed) => {
+                    self.done = true;
+                    return;
+                }
+                Err(e) => {
+                    self.refuse(e.token());
+                    self.layer.close(self.link).await;
+                    self.done = true;
+                    return;
+                }
+            }
+        }
     }
 
     async fn send_frame(&mut self, f: &Frame) {
         match self.session.seal_frame(f) {
             Ok(bytes) => {
-                if self.layer.send(self.link, bytes).await.is_err() {
-                    self.done = true;
-                }
+                self.send_checked(bytes).await;
             }
             Err(e) => {
-                self.bump(e.token());
+                self.refuse(e.token());
                 if let PeerError::Seal(s) = &e {
                     if s.closes_link() {
                         self.bump("mesh_peer_send_seal_failed");
@@ -1818,6 +2117,21 @@ impl LinkTask {
         queue.push_back(first);
         while let Some(ev) = queue.pop_front() {
             let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let (Owned::Message(b), Some(g)) = (&ev, &self.gate) {
+                if !self.adm_started && self.session.is_first_handshake_part(b) {
+                    self.adm_started = true;
+                    let link = self.link;
+                    if g.step(|now_ms| AdmitEvent::HandshakeStart { link, now_ms })
+                        .contains(&link)
+                    {
+                        self.done = true;
+                        return;
+                    }
+                }
+            }
+            if !matches!(ev, Owned::Up { .. }) {
+                self.session.set_part_size(self.layer.part_size(self.link));
+            }
             let actions = match &ev {
                 Owned::Up {
                     initiator,
@@ -1833,15 +2147,33 @@ impl LinkTask {
                 Owned::Tick => self.session.on(SessionEvent::Tick { now_ms }),
                 Owned::Closed => self.session.on(SessionEvent::Closed),
             };
+            if self.adm_started && !self.adm_done && self.session.handshake_settled() {
+                self.adm_done = true;
+                if let Some(g) = &self.gate {
+                    let link = self.link;
+                    g.step(|_| AdmitEvent::HandshakeDone { link });
+                }
+            }
             for a in actions {
                 match a {
-                    SessionAction::SendRaw(b) => {
-                        if self.layer.send(self.link, b).await.is_err() {
-                            self.done = true;
+                    SessionAction::SendRaw(b) => self.send_checked(b).await,
+                    SessionAction::Verified { key, standing } => {
+                        if let Some(g) = &self.gate {
+                            let link = self.link;
+                            if g.step(|now_ms| AdmitEvent::Verified {
+                                link,
+                                key,
+                                standing,
+                                now_ms,
+                            })
+                            .contains(&link)
+                            {
+                                self.done = true;
+                            }
                         }
                     }
                     SessionAction::Close { token } => {
-                        self.bump(token);
+                        self.refuse(token);
                         tracing::debug!(token, "mesh peer: closing link");
                         self.layer.close(self.link).await;
                         self.done = true;
@@ -1850,23 +2182,50 @@ impl LinkTask {
                         let answer = self.ask(q).await;
                         queue.push_back(Owned::Store(answer));
                     }
-                    SessionAction::Ready { peer } => self.ready(peer, out_rx).await,
+                    SessionAction::Ready { peer } => {
+                        self.admit_ready(peer.is_some());
+                        self.ready(peer, out_rx).await;
+                    }
                     SessionAction::Deliver { peer, frame } => {
                         if let Some(tx) = &self.frames_in {
                             if tx.try_send(Inbound { peer, frame }).is_err() {
-                                self.bump("mesh_peer_inbound_backlog");
+                                self.refuse("mesh_peer_inbound_backlog");
                                 self.layer.close(self.link).await;
                                 self.done = true;
                             }
                         }
                     }
                     SessionAction::Count { token } => self.bump(token),
+                    SessionAction::Refused { token } => self.refuse(token),
                 }
             }
             self.publish_state();
             if self.done {
                 return;
             }
+        }
+    }
+
+    /// Tell the admission core the link is keyed, or that a keyed
+    /// unattributed link was attributed.
+    fn admit_ready(&mut self, attributed: bool) {
+        let Some(g) = &self.gate else { return };
+        let link = self.link;
+        if !self.adm_keyed {
+            self.adm_keyed = true;
+            self.adm_attributed = attributed;
+            if g.step(|now_ms| AdmitEvent::Keyed {
+                link,
+                attributed,
+                now_ms,
+            })
+            .contains(&link)
+            {
+                self.done = true;
+            }
+        } else if attributed && !self.adm_attributed {
+            self.adm_attributed = true;
+            g.step(|_| AdmitEvent::Promoted { link });
         }
     }
 
@@ -1879,23 +2238,78 @@ impl LinkTask {
         let (state_tx, state_rx) = watch::channel(self.session.state().clone());
         self.frames_in = Some(in_tx);
         self.state_tx = Some(state_tx);
-        let (transcript_tx, transcript_rx) = watch::channel(self.session.transcript());
-        self.transcript_tx = Some(transcript_tx);
+        let (tr_tx, tr_rx) = watch::channel(self.session.transcript());
+        self.transcript_tx = Some(tr_tx);
         *out_rx = Some(rx);
+        // One media endpoint per link, on the link's shared seal and the
+        // session's gate, if the layer carries datagrams.
+        let media = match (
+            self.layer.datagram_mtu(self.link),
+            self.session.shared_seal(),
+        ) {
+            (Some(_), Some(seal)) => {
+                let (port, sink, inbound) = media_endpoint_with_gate(
+                    self.link,
+                    self.layer.clone(),
+                    seal.clone(),
+                    MEDIA_IN_CAPACITY,
+                    self.session.media_gate(),
+                );
+                self.sinks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(self.link, sink);
+                Some(LinkMedia {
+                    port,
+                    inbound,
+                    seal,
+                })
+            }
+            _ => None,
+        };
         let handed = LinkUp {
             link: self.link,
             peer,
             destination: self.session.peer_destination(),
             initiator: self.session.is_initiator(),
             link_id: self.session.link_id().map(|l| l.0),
-            transcript: transcript_rx,
+            transcript: tr_rx,
             frames_in: in_rx,
             frames_out: out_tx,
             state: state_rx,
+            media,
         };
         if self.up.send(handed).await.is_err() {
             self.bump("mesh_peer_no_listener");
         }
+    }
+}
+
+fn route_datagram(sinks: &Sinks, stats: &PeerStats, d: &Datagram) {
+    let sink = sinks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&d.link)
+        .cloned();
+    if sink.is_none() {
+        stats.bump_scoped("mesh_peer_datagram_unknown_link", Scope::Link(d.link));
+    }
+    if let Some(sink) = sink {
+        if let MediaOutcome::Dropped(token) = sink.on_datagram(d) {
+            // A named drop is a refusal; a shed queue is overload, not one.
+            if token == super::media::IN_SHED {
+                stats.bump_scoped(token, Scope::Link(d.link));
+            } else {
+                stats.refuse_scoped(token, Scope::Link(d.link));
+            }
+        }
+    }
+}
+
+async fn recv_datagram(rx: &mut Option<mpsc::Receiver<Datagram>>) -> Option<Datagram> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
     }
 }
 

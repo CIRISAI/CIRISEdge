@@ -186,6 +186,7 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
         store: s.store.clone(),
         layer,
         me: s.me.clone(),
+        own_kid: sha(format!("kid-{}", s.name).as_bytes()),
         link_keys: NodeLinkKeys {
             transit: StaticKeySource::Seed(Zeroizing::new(s.seed)),
             onion_hop: None,
@@ -213,6 +214,7 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
         },
         session: SessionConfig::default(),
         request_door: RequestDoorConfig::default(),
+        admit: crate::mesh::admit::AdmitConfig::default(),
         signer: Arc::new(FakeSigner(key_record.clone())),
         verifier: Arc::new(FakeVerifier),
         own_key_record: Arc::from(key_record),
@@ -246,10 +248,7 @@ async fn put(s: &Side, m: &MeshHandle, bytes: &[u8]) {
 }
 
 fn refusals(m: &MeshHandle) -> BTreeMap<&'static str, u64> {
-    m.metrics_totals()
-        .into_iter()
-        .filter(|(k, _)| super::metrics::is_refusal(k))
-        .collect()
+    m.refusal_totals()
 }
 
 /// Both sides' state, for the failure message: where it stopped.

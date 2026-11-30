@@ -50,26 +50,49 @@ use rand::RngCore;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
+use super::admit::AdmitConfig;
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
-use super::driver::{run_peer, AdmittedWake, Clock, Counters, DriverConfig, PeerChannels};
+use super::driver::{
+    accord_frames_to_send_first, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
+    PeerChannels,
+};
 use super::frame::{Frame, Status};
-use super::gauge::GateVerdict;
+use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
-use super::link::{Destination, LinkError, LinkHandle, LinkLayer};
-use super::metrics::{Recorder, Scope, TelemetryEvent};
+use super::link::{Destination, LinkError, LinkHandle, LinkLayer, PathKind};
+use super::metrics::Recorder;
 use super::peer::{
-    run_links_full, Inbound, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats, RunOptions,
-    SessionConfig,
+    run_links_full, Inbound, LinkMedia, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats,
+    RunOptions, SessionConfig,
 };
 use super::replicate::PeerSession;
 use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
     StartError,
 };
-use crate::store_port::{PeerRef, PortError, RowId, StorePort};
+use crate::store_port::{PeerRef, PortError, PutOutcome, RowId, StorePort};
 
 /// Count: a frame for replication was dropped because its task is behind.
 pub const TOKEN_REPL_BACKLOG: &str = "mesh_node_repl_backlog";
+/// Count: a frame no registered consumer takes and replication does not own.
+pub const TOKEN_NO_CONSUMER: &str = "mesh_peer_no_consumer";
+/// Count: a consumer's queue was full and the frame was dropped.
+pub const TOKEN_CONSUMER_FULL: &str = "mesh_node_consumer_full";
+/// Count: a replication frame arrived on a link that is not attributed.
+pub const TOKEN_REPL_UNATTRIBUTED: &str = "mesh_node_repl_unattributed";
+/// Count: an attributed-link event was dropped because its queue was full.
+pub const TOKEN_LINKS_DROPPED: &str = "mesh_node_links_dropped";
+/// The replication tokens that are refusals: the session turned a frame or a
+/// row away. Everything else it counts is progress. Exact names, not a
+/// pattern.
+const REPLICATION_REFUSALS: &[&str] = &[
+    super::replicate::TOKEN_ROW_UNSOLICITED,
+    super::replicate::TOKEN_ROW_REFUSED,
+    super::replicate::TOKEN_ROW_HEADER_VARIANT,
+    super::replicate::TOKEN_HAVE_DROPPED,
+    super::replicate::TOKEN_SERVE_OVERFLOW,
+    super::replicate::TOKEN_SERVE_TOO_LARGE,
+];
 /// Count: a replication task started on an attributed link.
 pub const TOKEN_REPL_STARTED: &str = "mesh_node_repl_started";
 /// Count: a replication task ended.
@@ -80,6 +103,10 @@ pub const TOKEN_LINK_DROPPED: &str = "mesh_node_link_dropped";
 pub const TOKEN_RESPONSE_DROPPED: &str = "mesh_node_response_dropped";
 /// Count: a handler's answer broke a frame limit and was replaced.
 pub const TOKEN_ANSWER_TOO_LARGE: &str = "mesh_node_answer_too_large";
+/// Count: an announce the layer refused.
+pub const TOKEN_ANNOUNCE_FAILED: &str = "mesh_node_announce_failed";
+/// Count: the dial policy started a dial.
+pub const TOKEN_DIAL_STARTED: &str = "mesh_node_dial_started";
 /// Count: a dial failed.
 pub const TOKEN_DIAL_FAILED: &str = "mesh_node_dial_failed";
 /// The name a request is refused with when no handler holds its kind.
@@ -87,6 +114,7 @@ pub const NO_HANDLER: &str = "no_handler";
 
 const DIAL_TICK_MS: u64 = 100;
 const REPL_CHANNEL: usize = 256;
+const LINKS_QUEUE: usize = 64;
 
 /// Signs a request's proof preimage with the node key.
 pub trait RequestSigner: Send + Sync {
@@ -131,6 +159,9 @@ pub struct MeshConfig {
     pub layer: Arc<dyn LinkLayer>,
     /// This node's identity reference.
     pub me: PeerRef,
+    /// This node's 32-byte key thumbprint: the recipient every join request
+    /// to it must name.
+    pub own_kid: [u8; 32],
     /// This node's static link keys.
     pub link_keys: NodeLinkKeys,
     /// Bootstrap and seat destinations.
@@ -143,6 +174,8 @@ pub struct MeshConfig {
     pub session: SessionConfig,
     /// The request door's limits.
     pub request_door: RequestDoorConfig,
+    /// The node-wide admission limits for link bring-up.
+    pub admit: AdmitConfig,
     /// Signs this node's requests.
     pub signer: Arc<dyn RequestSigner>,
     /// Checks the proof of requests this node receives.
@@ -193,11 +226,9 @@ pub enum MeshError {
     /// The node is shutting down.
     #[error("mesh node: shutting down")]
     Shutdown,
-    /// A key id is not an identity reference
-    /// (`urn:ietf:params:oauth:ckt:sha-256:` plus the base64url of a 32-byte
-    /// thumbprint), so no thumbprint can be taken from it.
-    #[error("mesh node: key id is not an identity reference")]
-    KeyIdNotAnIdentityRef,
+    /// A consumer of that name is registered.
+    #[error("mesh node: consumer already registered")]
+    ConsumerExists,
 }
 
 impl MeshError {
@@ -216,9 +247,87 @@ impl MeshError {
             Self::SendFailed => "mesh_node_send_failed",
             Self::Timeout => "mesh_node_timeout",
             Self::Shutdown => "mesh_node_shutdown",
-            Self::KeyIdNotAnIdentityRef => "mesh_node_key_id_not_identity_ref",
+            Self::ConsumerExists => "mesh_node_consumer_exists",
         }
     }
+}
+
+/// What a consumer does when its queue is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenFull {
+    /// Drop the frame and count `mesh_node_consumer_full`.
+    Drop,
+    /// Drop it, count it, and close the link it came on.
+    CloseLink,
+}
+
+/// A consumer of inbound frames, registered with
+/// [`MeshHandle::register_consumer`]. Replication is built in and takes the
+/// frames no registered consumer accepts (`Have`, `Want`, `Row`, `Miss`);
+/// every other frame no consumer accepts is counted `mesh_peer_no_consumer`
+/// and dropped.
+#[derive(Debug, Clone, Copy)]
+pub struct ConsumerSpec {
+    /// A unique name.
+    pub name: &'static str,
+    /// Whether this consumer takes a frame.
+    pub accepts: fn(&Frame) -> bool,
+    /// Frames it may have queued.
+    pub capacity: usize,
+    /// What a full queue does. A consumer never stalls another.
+    pub when_full: WhenFull,
+}
+
+/// One frame routed to a consumer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routed {
+    /// The link it arrived on.
+    pub link: LinkHandle,
+    /// The attributed peer; `None` on a link that is not attributed.
+    pub peer: Option<PeerRef>,
+    /// The frame.
+    pub frame: Frame,
+}
+
+struct Consumer {
+    spec: ConsumerSpec,
+    tx: mpsc::Sender<Routed>,
+}
+
+/// An attributed link, as the call side and other adapters see it.
+#[derive(Debug)]
+pub struct AttributedLink {
+    /// The peer.
+    pub peer: PeerRef,
+    /// The link.
+    pub link: LinkHandle,
+    /// The id both ends derived for the link.
+    pub link_id: Option<[u8; 16]>,
+    /// The peer's destination hash, if known.
+    pub destination: Option<[u8; 16]>,
+    /// True when this node dialled the link.
+    pub initiator: bool,
+    /// Where the link's packets travel now.
+    pub path: PathKind,
+    /// Frames to seal and send on this link.
+    pub frames_out: mpsc::Sender<Frame>,
+    /// The media endpoint, with the shared seal for hop keys and the phase
+    /// watch. Handed over once, here.
+    pub media: Option<LinkMedia>,
+}
+
+/// An event of [`MeshHandle::links`].
+#[derive(Debug)]
+pub enum LinkOut {
+    /// A link became attributed.
+    Up(Box<AttributedLink>),
+    /// An attributed link closed.
+    Down {
+        /// The peer.
+        peer: PeerRef,
+        /// The link.
+        link: LinkHandle,
+    },
 }
 
 /// One link, as [`MeshHandle::peers`] reports it.
@@ -241,7 +350,6 @@ struct LinkInfo {
     state: LinkState,
     since_ms: u64,
     out: mpsc::Sender<Frame>,
-    /// The link's handshake transcript hash, current.
     transcript: watch::Receiver<Option<[u8; 32]>>,
 }
 
@@ -252,6 +360,7 @@ struct Inner {
     waiters: HashMap<[u8; 16], oneshot::Sender<Outcome>>,
     handlers: HashMap<u32, Arc<dyn RequestHandler>>,
     sessions: HashMap<PeerRef, PeerSession>,
+    consumers: Vec<Consumer>,
 }
 
 struct Shared {
@@ -267,6 +376,8 @@ struct Shared {
     admitted: Arc<AdmittedWake>,
     changed: Arc<AdmittedWake>,
     links_changed: watch::Sender<u64>,
+    links_out: mpsc::Sender<LinkOut>,
+    links_rx: Mutex<Option<mpsc::Receiver<LinkOut>>>,
     dial_tx: mpsc::UnboundedSender<DialEvent>,
     shutdown_tx: watch::Sender<bool>,
     inner: Mutex<Inner>,
@@ -368,12 +479,14 @@ impl Mesh {
             store,
             layer,
             me,
+            own_kid,
             link_keys,
             prefer,
             mut dialer,
             driver,
             session,
             request_door,
+            admit,
             signer,
             verifier,
             own_key_record,
@@ -417,6 +530,7 @@ impl Mesh {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (dial_tx, dial_rx) = mpsc::unbounded_channel();
         let (links_changed, _) = watch::channel(0u64);
+        let (links_out, links_rx) = mpsc::channel(LINKS_QUEUE);
         let host_counters = Arc::clone(&driver.counters);
         let rec = Arc::new(Recorder::new(clock.clone()));
         let peer_stats = Arc::new(PeerStats::with_recorder(Arc::clone(&rec)));
@@ -433,15 +547,18 @@ impl Mesh {
             admitted: Arc::new(AdmittedWake::new()),
             changed: Arc::new(AdmittedWake::new()),
             links_changed,
+            links_out,
+            links_rx: Mutex::new(Some(links_rx)),
             dial_tx,
             shutdown_tx,
             inner: Mutex::new(Inner {
                 links: HashMap::new(),
-                door: RequestDoor::new(request_door, kid_thumbprint(me.0.as_ref())?),
+                door: RequestDoor::new(request_door, own_kid),
                 pending: PendingRequests::default(),
                 waiters: HashMap::new(),
                 handlers: HashMap::new(),
                 sessions: HashMap::new(),
+                consumers: Vec::new(),
             }),
             handles: Mutex::new(Vec::new()),
         });
@@ -455,6 +572,8 @@ impl Mesh {
                 notes: Some(ann_tx),
                 shutdown: Some(shutdown_rx.clone()),
                 events: Some(events),
+                datagrams: None,
+                admit: Some(admit),
             };
             let (layer, store) = (layer.clone(), store.clone());
             let cfg = session;
@@ -569,6 +688,7 @@ async fn dial_loop(
         for a in actions {
             match a {
                 DialAction::Dial { destination } => {
+                    sh.rec.count(TOKEN_DIAL_STARTED, Scope::Node);
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move {
                         let ok = sh2
@@ -587,14 +707,23 @@ async fn dial_loop(
                     });
                 }
                 DialAction::CloseLink { link, token } => {
-                    sh.rec.count(token, sh.scope_of(link));
+                    // A link closed because the node is full is a refusal; the
+                    // other closes (a duplicate, an eviction) are policy.
+                    if token == super::dialer::FULL {
+                        sh.rec.refused(token, sh.scope_of(link));
+                    } else {
+                        sh.rec.count(token, sh.scope_of(link));
+                    }
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move { sh2.layer.close(link).await });
                 }
                 DialAction::AnnounceNow => {
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move {
-                        let _ = sh2.layer.announce(Vec::new()).await;
+                        if let Err(e) = sh2.layer.announce(Vec::new()).await {
+                            sh2.rec.count(e.token(), Scope::Node);
+                            sh2.rec.count(TOKEN_ANNOUNCE_FAILED, Scope::Node);
+                        }
                     });
                 }
                 DialAction::WakeAt { .. } => {}
@@ -605,6 +734,7 @@ async fn dial_loop(
 }
 
 /// One keyed link, from hand-up to close.
+#[allow(clippy::too_many_lines)] // one select loop with its set-up
 async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let LinkUp {
         link,
@@ -612,11 +742,15 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         destination,
         initiator,
         link_id,
-        transcript,
         mut frames_in,
         frames_out,
         mut state,
+        media,
+        transcript,
     } = up;
+    // Handed to the link stream once, when the link is attributed; kept for
+    // the life of the link until then.
+    let mut media = media;
     let mut shutdown = sh.shutdown_tx.subscribe();
     let since_ms = sh.clock.now_ms();
     let current = state.borrow().clone();
@@ -634,6 +768,10 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         );
     }
     sh.bump_links();
+    // The accord set is the first thing each end hands the other on a new
+    // link, attributed or not, before any Have: the replication session
+    // starts only after these are queued.
+    send_accord_first(&sh, link, &frames_out).await;
     let (repl_tx, repl_rx) = mpsc::channel::<Frame>(REPL_CHANNEL);
     let mut repl_rx = Some(repl_rx);
     let mut state_open = true;
@@ -641,7 +779,8 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let on_state = |sh: &Arc<Shared>,
                     s: LinkState,
                     attributed: &mut Option<PeerRef>,
-                    repl_rx: &mut Option<mpsc::Receiver<Frame>>| {
+                    repl_rx: &mut Option<mpsc::Receiver<Frame>>,
+                    media: &mut Option<LinkMedia>| {
         {
             let mut g = sh.lock();
             if let Some(i) = g.links.get_mut(&link) {
@@ -651,6 +790,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         sh.bump_links();
         if let (LinkState::Attributed { peer }, None) = (&s, &*attributed) {
             *attributed = Some(peer.clone());
+            sh.rec.attributed(link, peer);
             if let Some(d) = destination {
                 sh.dial_event(DialEvent::LinkAttributed {
                     destination: d,
@@ -663,9 +803,22 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             if let Some(rx) = repl_rx.take() {
                 start_replication(sh, peer.clone(), rx, frames_out.clone());
             }
+            let up = AttributedLink {
+                peer: peer.clone(),
+                link,
+                link_id,
+                destination,
+                initiator,
+                path: destination.map_or(PathKind::Unknown, |d| sh.layer.path_of(link, d)),
+                frames_out: frames_out.clone(),
+                media: media.take(),
+            };
+            if sh.links_out.try_send(LinkOut::Up(Box::new(up))).is_err() {
+                sh.rec.count(TOKEN_LINKS_DROPPED, Scope::Peer(peer.clone()));
+            }
         }
     };
-    on_state(&sh, current, &mut attributed, &mut repl_rx);
+    on_state(&sh, current, &mut attributed, &mut repl_rx, &mut media);
     loop {
         tokio::select! {
             r = shutdown.changed() => {
@@ -676,7 +829,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     state_open = false;
                 } else {
                     let s = state.borrow_and_update().clone();
-                    on_state(&sh, s, &mut attributed, &mut repl_rx);
+                    on_state(&sh, s, &mut attributed, &mut repl_rx, &mut media);
                 }
             }
             inb = frames_in.recv() => match inb {
@@ -691,6 +844,12 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         g.door.on_link_closed(link);
     }
     sh.bump_links();
+    if let Some(peer) = &attributed {
+        let _ = sh.links_out.try_send(LinkOut::Down {
+            peer: peer.clone(),
+            link,
+        });
+    }
     if attributed.is_some() {
         sh.dial_event(DialEvent::LinkClosed {
             link,
@@ -702,6 +861,21 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             destination,
             now_ms: sh.clock.now_ms(),
         });
+    }
+}
+
+/// Ask the store for the accord set, guard it, count what the plan says
+/// under the link's scope, and queue its frames in the store's order.
+async fn send_accord_first(sh: &Arc<Shared>, link: LinkHandle, out: &mpsc::Sender<Frame>) {
+    let rec = Arc::clone(&sh.rec);
+    let scope_sh = Arc::clone(sh);
+    let counters = Counters::forwarding(Arc::new(move |token| {
+        rec.count(token, scope_sh.scope_of(link));
+    }));
+    for f in accord_frames_to_send_first(sh.store.as_ref(), &counters).await {
+        if out.send(f).await.is_err() {
+            return;
+        }
     }
 }
 
@@ -730,7 +904,11 @@ fn start_replication(
         );
         dcfg.counters = Arc::new(Counters::forwarding(Arc::new(move |token| {
             host.add(token);
-            rec.count(token, scope.clone());
+            if REPLICATION_REFUSALS.contains(&token) {
+                rec.refused(token, scope.clone());
+            } else {
+                rec.count(token, scope.clone());
+            }
         })));
         let session = run_peer(
             ch,
@@ -765,31 +943,113 @@ fn route_inbound(sh: &Arc<Shared>, link: LinkHandle, repl: &mpsc::Sender<Frame>,
                 let _ = w.send(out);
             }
         }
-        _ => {
-            // Replication frames only flow on an attributed link.
-            if peer.is_some() && repl.try_send(frame).is_err() {
-                sh.rec.count(TOKEN_REPL_BACKLOG, sh.scope_of(link));
-            }
-        }
+        _ => route_other(sh, link, repl, peer, frame),
     }
 }
 
-/// The 32-byte key thumbprint inside an identity reference,
-/// `urn:ietf:params:oauth:ckt:sha-256:<base64url>`.
-///
-/// # Errors
-/// [`MeshError::KeyIdNotAnIdentityRef`] for anything else: a thumbprint is
-/// never made up from other text.
-fn kid_thumbprint(kid: &str) -> Result<[u8; 32], MeshError> {
-    use base64::Engine as _;
-    const CKT: &str = "urn:ietf:params:oauth:ckt:sha-256:";
-    let rest = kid
-        .strip_prefix(CKT)
-        .ok_or(MeshError::KeyIdNotAnIdentityRef)?;
-    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(rest)
-        .map_err(|_| MeshError::KeyIdNotAnIdentityRef)?;
-    <[u8; 32]>::try_from(b.as_slice()).map_err(|_| MeshError::KeyIdNotAnIdentityRef)
+/// A frame that is not a request or a response: a registered consumer
+/// first, then replication, else counted and dropped. Nothing here waits.
+fn route_other(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    repl: &mpsc::Sender<Frame>,
+    peer: Option<PeerRef>,
+    frame: Frame,
+) {
+    let taken = {
+        let g = sh.lock();
+        g.consumers
+            .iter()
+            .find(|c| (c.spec.accepts)(&frame))
+            .map(|c| (c.spec, c.tx.clone()))
+    };
+    if let Some((spec, tx)) = taken {
+        let routed = Routed { link, peer, frame };
+        match tx.try_send(routed) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                sh.rec.count(TOKEN_CONSUMER_FULL, sh.scope_of(link));
+                if spec.when_full == WhenFull::CloseLink {
+                    let layer = Arc::clone(&sh.layer);
+                    tokio::spawn(async move { layer.close(link).await });
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                sh.lock().consumers.retain(|c| c.spec.name != spec.name);
+                sh.rec.refused(TOKEN_NO_CONSUMER, sh.scope_of(link));
+            }
+        }
+        return;
+    }
+    if let (None, Frame::Object { statements, .. }) = (&peer, &frame) {
+        // An accord object from a peer that is not attributed: the store's
+        // door admits it whole or not at all.
+        let statements: Vec<Arc<[u8]>> = statements.clone();
+        let sh2 = Arc::clone(sh);
+        sh.spawn(async move {
+            let from = PeerRef::new(super::peer::UNATTRIBUTED_PEER);
+            let scope = sh2.scope_of(link);
+            match sh2.store.apply_object(&from, &statements).await {
+                Ok(PutOutcome::Refused { .. }) => {
+                    sh2.rec.refused(super::peer::TOKEN_APPLY_REFUSED, scope);
+                }
+                Ok(PutOutcome::Admitted) => sh2.rec.count("mesh_peer_apply_admitted", scope),
+                Ok(_) => sh2.rec.count("mesh_peer_apply_not_admitted", scope),
+                Err(_) => sh2.rec.count("mesh_peer_store_unavailable", scope),
+            }
+        });
+        return;
+    }
+    if let (
+        None,
+        Frame::Row {
+            row_id, statement, ..
+        },
+    ) = (&peer, &frame)
+    {
+        // An accord row from a peer that is not attributed: the store's door
+        // decides, and nothing else is done with it.
+        let (row, bytes) = (RowId(row_id.0), Arc::clone(statement));
+        let sh2 = Arc::clone(sh);
+        sh.spawn(async move {
+            let q = super::peer::StoreQuery::Apply {
+                from: PeerRef::new(super::peer::UNATTRIBUTED_PEER),
+                rows: vec![(row, bytes)],
+            };
+            let (ans, extra) = super::peer::answer_query(sh2.store.as_ref(), q).await;
+            let scope = sh2.scope_of(link);
+            for t in extra {
+                sh2.rec.count(t, scope.clone());
+            }
+            if let super::peer::StoreAnswer::Applied { tokens } = ans {
+                for t in tokens {
+                    if t == super::peer::TOKEN_APPLY_REFUSED {
+                        sh2.rec.refused(t, scope.clone());
+                    } else {
+                        sh2.rec.count(t, scope.clone());
+                    }
+                }
+            }
+        });
+        return;
+    }
+    if matches!(
+        frame,
+        Frame::Have { .. }
+            | Frame::Want { .. }
+            | Frame::Row { .. }
+            | Frame::Miss { .. }
+            | Frame::Object { .. }
+    ) {
+        // Replication frames only flow on an attributed link.
+        if peer.is_none() {
+            sh.rec.refused(TOKEN_REPL_UNATTRIBUTED, sh.scope_of(link));
+        } else if repl.try_send(frame).is_err() {
+            sh.rec.count(TOKEN_REPL_BACKLOG, sh.scope_of(link));
+        }
+    } else {
+        sh.rec.refused(TOKEN_NO_CONSUMER, sh.scope_of(link));
+    }
 }
 
 fn send_on(sh: &Arc<Shared>, link: LinkHandle, frame: Frame) {
@@ -806,29 +1066,30 @@ fn send_on(sh: &Arc<Shared>, link: LinkHandle, frame: Frame) {
 
 fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: &Frame) {
     let now = sh.clock.now_ms();
+    let attributed = peer.is_some();
+    let verdict = sh.rec.verdict_for(link, peer.as_ref(), attributed);
     let decision = {
         let mut g = sh.lock();
-        // The link's own transcript and state; a link with no transcript yet
-        // has no handshake to bind a proof to, and the door refuses the proof.
-        let (transcript, attributed) = g.links.get(&link).map_or(([0; 32], false), |i| {
-            (
-                (*i.transcript.borrow()).unwrap_or([0; 32]),
-                matches!(i.state, LinkState::Attributed { .. }),
-            )
-        });
+        let Some(transcript) = g.links.get(&link).and_then(|i| *i.transcript.borrow()) else {
+            // No transcript: the link is not keyed. Nothing to prove over.
+            drop(g);
+            sh.rec
+                .count("mesh_node_request_no_transcript", sh.scope_of(link));
+            return;
+        };
         g.door.on_request(
             link,
             frame,
             &transcript,
             attributed,
-            GateVerdict::Allow,
+            verdict,
             now,
             &*sh.verifier,
         )
     };
     match decision {
         RequestDecision::Refused { token, respond } => {
-            sh.rec.count(token, sh.scope_of(link));
+            sh.rec.refused(token, sh.scope_of(link));
             if let Some(f) = respond {
                 send_on(sh, link, f);
             }
@@ -885,9 +1146,17 @@ impl MeshHandle {
         self.sh.lock().handlers.insert(kind, handler);
     }
 
-    fn keyed_link_to(&self, target: &[u8; 16]) -> Option<(LinkHandle, mpsc::Sender<Frame>)> {
+    #[allow(clippy::type_complexity)]
+    fn keyed_link_to(
+        &self,
+        target: &[u8; 16],
+    ) -> Option<(
+        LinkHandle,
+        mpsc::Sender<Frame>,
+        watch::Receiver<Option<[u8; 32]>>,
+    )> {
         let g = self.sh.lock();
-        let mut best: Option<(LinkHandle, bool, mpsc::Sender<Frame>)> = None;
+        let mut best: Option<(LinkHandle, bool)> = None;
         for (h, i) in &g.links {
             if i.destination.as_ref() != Some(target) {
                 continue;
@@ -895,15 +1164,19 @@ impl MeshHandle {
             let attributed = matches!(i.state, LinkState::Attributed { .. });
             let better = match &best {
                 None => true,
-                Some((bh, ba, _)) => {
+                Some((bh, ba)) => {
                     (attributed, std::cmp::Reverse(h.0)) > (*ba, std::cmp::Reverse(bh.0))
                 }
             };
             if better {
-                best = Some((*h, attributed, i.out.clone()));
+                best = Some((*h, attributed));
             }
         }
-        best.map(|(h, _, o)| (h, o))
+        best.and_then(|(h, _)| {
+            g.links
+                .get(&h)
+                .map(|i| (h, i.out.clone(), i.transcript.clone()))
+        })
     }
 
     /// Send a request to `target` and wait for its response.
@@ -919,7 +1192,7 @@ impl MeshHandle {
     pub async fn request(
         &self,
         target: [u8; 16],
-        recipient_key_id: &str,
+        recipient_kid: &[u8; 32],
         kind: u32,
         payload: Vec<u8>,
         timeout: Duration,
@@ -928,14 +1201,7 @@ impl MeshHandle {
         let deadline = started + timeout;
         let mut opened: Option<LinkHandle> = None;
         let result = self
-            .request_inner(
-                target,
-                recipient_key_id,
-                kind,
-                payload,
-                deadline,
-                &mut opened,
-            )
+            .request_inner(target, recipient_kid, kind, payload, deadline, &mut opened)
             .await;
         if let Some(link) = opened {
             let attributed = self
@@ -957,7 +1223,7 @@ impl MeshHandle {
     async fn request_inner(
         &self,
         target: [u8; 16],
-        recipient_key_id: &str,
+        recipient_kid: &[u8; 32],
         kind: u32,
         payload: Vec<u8>,
         deadline: tokio::time::Instant,
@@ -968,8 +1234,8 @@ impl MeshHandle {
             return Err(MeshError::Shutdown);
         }
         let mut changes = sh.links_changed.subscribe();
-        let (req_link, out) = if let Some(found) = self.keyed_link_to(&target) {
-            found
+        let (out, transcript) = if let Some((_, out, tr)) = self.keyed_link_to(&target) {
+            (out, tr)
         } else {
             let handle =
                 tokio::time::timeout_at(deadline, sh.layer.dial(&Destination { hash: target }))
@@ -978,9 +1244,13 @@ impl MeshHandle {
                     .map_err(MeshError::Dial)?;
             *opened = Some(handle);
             loop {
-                let found = sh.lock().links.get(&handle).map(|i| i.out.clone());
+                let found = sh
+                    .lock()
+                    .links
+                    .get(&handle)
+                    .map(|i| (i.out.clone(), i.transcript.clone()));
                 if let Some(o) = found {
-                    break (handle, o);
+                    break o;
                 }
                 if sh.is_shutdown() {
                     return Err(MeshError::Shutdown);
@@ -995,13 +1265,9 @@ impl MeshHandle {
         rand::rngs::OsRng.fill_bytes(&mut id);
         let now = sh.clock.now_ms();
         let (tx, rx) = oneshot::channel();
-        let transcript = sh
-            .lock()
-            .links
-            .get(&req_link)
-            .and_then(|i| *i.transcript.borrow())
-            .ok_or(MeshError::NoLink)?;
-        let recipient_thumbprint = kid_thumbprint(recipient_key_id)?;
+        let Some(transcript) = *transcript.borrow() else {
+            return Err(MeshError::NoLink);
+        };
         let frame = {
             let mut g = sh.lock();
             let f = g
@@ -1009,7 +1275,7 @@ impl MeshHandle {
                 .start(
                     id,
                     kind,
-                    &recipient_thumbprint,
+                    recipient_kid,
                     Arc::clone(&sh.own_key_record),
                     payload,
                     &transcript,
@@ -1037,6 +1303,61 @@ impl MeshHandle {
                 Err(MeshError::Timeout)
             }
         }
+    }
+
+    /// Register a consumer of inbound frames. Its queue is its own: a full
+    /// queue drops (or closes the link, per the spec) and never delays
+    /// another consumer or replication.
+    ///
+    /// # Errors
+    /// [`MeshError::ConsumerExists`] when the name is taken.
+    pub fn register_consumer(
+        &self,
+        spec: ConsumerSpec,
+    ) -> Result<mpsc::Receiver<Routed>, MeshError> {
+        let mut g = self.sh.lock();
+        if g.consumers.iter().any(|c| c.spec.name == spec.name) {
+            return Err(MeshError::ConsumerExists);
+        }
+        let (tx, rx) = mpsc::channel(spec.capacity.max(1));
+        g.consumers.push(Consumer { spec, tx });
+        Ok(rx)
+    }
+
+    /// The stream of attributed links, for adapters such as the call side:
+    /// each link comes up once, with its frame sender, its media endpoint
+    /// (and through it the shared seal's hop keys and phase watch) and its
+    /// path, and goes down once. It can be taken once. A full queue drops
+    /// the event and counts `mesh_node_links_dropped`.
+    #[must_use]
+    pub fn links(&self) -> Option<mpsc::Receiver<LinkOut>> {
+        self.sh
+            .links_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// The host pushes a verdict the request door reads: `scope` is the
+    /// node, one link, one peer, or links not yet known. It holds until
+    /// `ttl` has passed on the runtime's clock.
+    ///
+    /// # Errors
+    /// [`GateError::Full`] when the table holds 4,096 verdicts.
+    pub fn set_gate(
+        &self,
+        scope: Scope,
+        verdict: GateVerdict,
+        ttl: Duration,
+    ) -> Result<(), GateError> {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let until = self.sh.clock.now_ms().saturating_add(ttl_ms);
+        self.sh.rec.set_gate(scope, verdict, until)
+    }
+
+    /// Remove the host's verdict for `scope`.
+    pub fn clear_gate(&self, scope: &Scope) {
+        self.sh.rec.clear_gate(scope);
     }
 
     /// A receiver whose value changes each time replication admits a row.
@@ -1094,6 +1415,12 @@ impl MeshHandle {
     #[must_use]
     pub fn metrics_totals(&self) -> BTreeMap<&'static str, u64> {
         self.sh.rec.totals()
+    }
+
+    /// Every refusal counted so far, by token, summed over scopes.
+    #[must_use]
+    pub fn refusal_totals(&self) -> BTreeMap<&'static str, u64> {
+        self.sh.rec.refusal_totals()
     }
 
     /// The stream of refusals, `{ token, scope, at_ms }`. It can be taken
