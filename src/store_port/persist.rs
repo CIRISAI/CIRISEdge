@@ -25,7 +25,7 @@
 //! rather than invent one.
 //!
 //! How a refusal is told from a wait: an `Err` from the engine is
-//! `Refused { retryable: Error::is_wait() }` named by its stable token
+//! `Waiting { on: Other(token) }` for an engine wait, else `Refused`, named by its stable token
 //! (`Error::kind()`, or the `malformed_row` reason for a malformed row). A
 //! storage failure (`Backend`, `PoolExhausted`) or an unsupported op is a
 //! `PortError::Unavailable`, not a refusal.
@@ -205,10 +205,8 @@ pub fn refusal_from(e: &EngineError) -> Result<PutOutcome, PortError> {
 /// The one place a wait (an engine `Err` whose `is_wait()` holds: not kept,
 /// offer again later) becomes a port outcome.
 fn wait_outcome(kind: &str) -> PutOutcome {
-    // 47: becomes PutOutcome::Waiting at integration
-    PutOutcome::Refused {
-        name: RefusalName::new(kind),
-        retryable: true,
+    PutOutcome::Waiting {
+        on: WaitKind::Other(kind.into()),
     }
 }
 
@@ -246,7 +244,7 @@ impl PersistStore {
     /// liveness (supersedes, withdraws) the rule crate decides, which no
     /// store read hands back. Never answered from a guess.
     ///
-    /// The trait's `node_at` forwards here once it exists.
+    /// The trait's `node_at` forwards here.
     pub async fn node_at_impl(
         &self,
         _destination: &[u8; 16],
@@ -404,6 +402,10 @@ impl StorePort for PersistStore {
             return Ok(None);
         };
         Ok(Some((StatementId(s), RowId(r.0))))
+    }
+
+    async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
+        self.node_at_impl(destination).await
     }
 
     async fn node_route(&self, _node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
@@ -574,9 +576,8 @@ mod store_port_persist_tests {
         };
         assert_eq!(
             refusal_from(&wait).unwrap(),
-            PutOutcome::Refused {
-                name: RefusalName::new("federation_attester_key_unknown"),
-                retryable: true
+            PutOutcome::Waiting {
+                on: WaitKind::Other("federation_attester_key_unknown".into())
             }
         );
         let bad = EngineError::MalformedRow {
