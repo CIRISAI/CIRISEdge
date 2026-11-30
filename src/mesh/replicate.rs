@@ -534,6 +534,14 @@ pub struct PeerSession {
     readv_due: u64,
     readv_interval: u64,
     in_pass: bool,
+    /// The single-feed pass (a store with no per-class feed): the cursor when
+    /// the previous pass began (rows after it are young), the one before, how
+    /// many old non-class-0 items this pass has gone by, and where the slice
+    /// of the old range starts (counted in old items from the feed's start).
+    single_floor: Option<Cursor>,
+    single_floor_next: Option<Cursor>,
+    single_seen: u64,
+    single_slice_ord: u64,
     /// Per class (1 and 2): where the next slice of the old range starts.
     /// A `LinkUp` does not reset it, or a flapping link would never cover the
     /// old history.
@@ -612,6 +620,10 @@ impl PeerSession {
             readv_due: 0,
             readv_interval: 0,
             in_pass: false,
+            single_floor: None,
+            single_floor_next: None,
+            single_seen: 0,
+            single_slice_ord: 0,
             slice_pos: [None; 3],
             slice_left: [None; 3],
             young_floor: [None; 3],
@@ -905,6 +917,7 @@ impl PeerSession {
         // The class cursors as this tick finds them: a pass that begins now
         // makes them the next pass's young floors.
         let cursors_at_tick = self.cclass;
+        let single_at_tick = self.cursor;
         // Items dropped from a full retry set are read again on a slow timer.
         if self.drop_rewind.is_some()
             && self.now.saturating_sub(self.drop_rewind_at) >= self.cfg.readvertise_ms
@@ -931,6 +944,9 @@ impl PeerSession {
         {
             let from = self.readv_from;
             self.rewind(from, a);
+            self.single_floor = self.single_floor_next;
+            self.single_floor_next = single_at_tick;
+            self.single_seen = 0;
             if self.per_class {
                 self.plan_slices(cursors_at_tick);
             }
@@ -1157,13 +1173,21 @@ impl PeerSession {
             }
             return;
         };
-        self.page = Some(PageState {
+        // A pass on the single feed READS the whole feed but ASKS about and
+        // SENDS only what a pass owes: class 0, the young range, and one slice
+        // of the old range.
+        let owed: Vec<&FeedItem> = if self.in_pass && self.reading.is_none() {
+            items.iter().filter(|i| self.single_pass_owes(i)).collect()
+        } else {
+            items.iter().collect()
+        };
+        let page = PageState {
             before: self
                 .reading
                 .map_or(self.cursor, |c| self.cclass[usize::from(c)]),
             last,
-            unresolved: items.len(),
-            classes: items
+            unresolved: owed.len(),
+            classes: owed
                 .iter()
                 .map(|i| (i.statement_id, clamp_class(i.class)))
                 .collect(),
@@ -1172,10 +1196,42 @@ impl PeerSession {
             slice: self
                 .reading
                 .is_some_and(|c| self.slice_left[usize::from(c)].is_some()),
-        });
-        for item in items {
+        };
+        if owed.is_empty() {
+            self.complete_page(&page, a);
+            return;
+        }
+        self.page = Some(page);
+        for item in owed {
             self.ask(item.statement_id, item.row_id, Purpose::Advertise, a);
         }
+    }
+
+    /// Whether a single-feed pass owes this item: class 0 always; the young
+    /// range (past last pass's floor) always; an old item only while it is
+    /// inside this pass's slice. With no floor yet (the first pass) or no
+    /// slice configured, everything is owed.
+    fn single_pass_owes(&mut self, item: &FeedItem) -> bool {
+        let Some(floor) = self.single_floor else {
+            return true;
+        };
+        if self.cfg.readvertise_slice == 0 || clamp_class(item.class) == 0 || item.cursor > floor {
+            return true;
+        }
+        let ord = self.single_seen;
+        self.single_seen = self.single_seen.saturating_add(1);
+        let start = self.single_slice_ord;
+        let end = start.saturating_add(self.cfg.readvertise_slice as u64);
+        ord >= start && ord < end
+    }
+
+    /// The single-feed pass reached the end: the next slice starts where this
+    /// one ended, or at the start of the old range if this one reached its end.
+    fn finish_single_pass(&mut self) {
+        let end = self
+            .single_slice_ord
+            .saturating_add(self.cfg.readvertise_slice as u64);
+        self.single_slice_ord = if end >= self.single_seen { 0 } else { end };
     }
 
     fn on_may_receive(
@@ -1243,6 +1299,12 @@ impl PeerSession {
         let Some(page) = self.page.take() else {
             return;
         };
+        self.complete_page(&page, a);
+    }
+
+    /// A page of the feed is fully answered: queue its `Have`s, move the
+    /// cursor, and arm the repeat bookkeeping.
+    fn complete_page(&mut self, page: &PageState, a: &mut Vec<Action>) {
         let yes_n = page.yes.len() as u64;
         self.out_have.extend(page.yes.iter().copied());
         let read_class = self.reading.take();
@@ -2058,6 +2120,9 @@ impl PeerSession {
         self.flush_haves(a);
         self.pump_feed(a);
         if !self.feed_more && self.page.is_none() && !self.feed_inflight {
+            if self.in_pass && !self.per_class {
+                self.finish_single_pass();
+            }
             self.in_pass = false;
         }
         let wake = self.next_wake();
@@ -3552,6 +3617,16 @@ mod tests {
     /// Play a store with the given feed items against the session: answer
     /// every read and every ask (all `Yes`), and return every action seen.
     fn play(s: &mut PeerSession, items: &[FeedItem], first: Vec<Action>) -> Vec<Action> {
+        play_opts(s, items, first, true)
+    }
+
+    /// Like [`play`]; with `class_feed` false the store has no per-class feed.
+    fn play_opts(
+        s: &mut PeerSession,
+        items: &[FeedItem],
+        first: Vec<Action>,
+        class_feed: bool,
+    ) -> Vec<Action> {
         let mut seen = Vec::new();
         let mut queue: VecDeque<Action> = first.into();
         while let Some(act) = queue.pop_front() {
@@ -3561,6 +3636,11 @@ mod tests {
                     cursor,
                     limit,
                 } => {
+                    if class.is_some() && !class_feed {
+                        queue.extend(s.on(Event::ClassFeedUnavailable));
+                        seen.push(act);
+                        continue;
+                    }
                     let mut it = items
                         .iter()
                         .filter(|i| class.is_none_or(|c| i.class == c))
@@ -4077,5 +4157,61 @@ mod tests {
             token: TOKEN_ACCORD_OBJECT_OUTSIDE_WINDOW
         }));
         assert!(!acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+    }
+
+    /// Catches a single-feed fallback pass that costs O(feed) in asks and ids:
+    /// it still READS the whole feed, but asks about and sends only class 0,
+    /// the young range and one slice, and every row is covered in a cycle.
+    /// Property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_single_feed_pass_reads_it_all_but_asks_and_sends_only_class_0_young_and_a_slice() {
+        let mut items: Vec<FeedItem> = (1..=3).map(|n| item32(n, 0)).collect();
+        items.extend((100..120).map(|n| item32(n, 2)));
+        let mut s = PeerSession::new(peer_a(), slice_cfg(4));
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        let first = play_opts(&mut s, &items, first, false);
+        // The first advertisement falls back to the single feed.
+        assert!(first.iter().any(
+            |a| matches!(a, Action::Count { token } if *token == TOKEN_FEED_CLASS_UNAVAILABLE)
+        ));
+        let mut now = 2_000;
+        let acts = s.on(Event::Tick { now_ms: now });
+        let acts = play_opts(&mut s, &items, acts, false);
+        let asked = acts
+            .iter()
+            .filter(|a| matches!(a, Action::AskMayReceive { .. }))
+            .count();
+        assert_eq!(asked, items.len(), "the first pass is whole");
+        let mut seen = BTreeSet::new();
+        for _ in 0..6 {
+            now += 2_000;
+            let acts = s.on(Event::Tick { now_ms: now });
+            let acts = play_opts(&mut s, &items, acts, false);
+            let asked = acts
+                .iter()
+                .filter(|a| matches!(a, Action::AskMayReceive { .. }))
+                .count();
+            let reads = acts
+                .iter()
+                .filter(|a| matches!(a, Action::ReadFeed { class: None, .. }))
+                .count();
+            assert!(reads >= 1, "the single feed is read");
+            assert!(asked <= 4 + 3, "{asked}");
+            let ids: BTreeSet<u32> = classed(&acts)
+                .into_iter()
+                .filter_map(|(_, f)| match f {
+                    Frame::Have { entries } => Some(entries),
+                    _ => None,
+                })
+                .flatten()
+                .map(|e| u32::from_be_bytes([e.id.0[0], e.id.0[1], e.id.0[2], e.id.0[3]]))
+                .collect();
+            assert!(
+                (1..=3).all(|n| ids.contains(&n)),
+                "class 0 every pass: {ids:?}"
+            );
+            seen.extend(ids);
+        }
+        assert!((100..120).all(|n| seen.contains(&n)), "{seen:?}");
     }
 }
