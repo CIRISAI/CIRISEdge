@@ -71,7 +71,8 @@ use super::peer::{
     run_links_full, Inbound, LinkMedia, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats,
     RunOptions, SessionConfig,
 };
-use super::peer::{ShapeCmd, ShapeToLink};
+use super::peer::{PlaneClaims, ShapeCmd, ShapeToLink, PLANE_MEDIA};
+use super::planes::{MediaTable, MediaVerdict};
 use super::replicate::PeerSession;
 use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
@@ -86,6 +87,7 @@ use super::wire::anchor::{
 use super::wire::blob::{
     unit_frame, BlobHub, BlobWire, BlobWireConfig, Blobs, CountFn as BlobCountFn,
 };
+use super::wire::call::MediaLinks;
 use super::wire::call::{CallLinkInput, CallWire, CallWireConfig};
 use super::wire::direct::{CountFn, DirectNotice, DirectWire, DirectWireConfig};
 use super::wire::hidden::{HeldKey, Hidden, HiddenReport, HiddenResolve};
@@ -255,6 +257,13 @@ pub struct WireConfig {
     pub blob: Option<BlobWireConfig>,
     /// The call. `None`: no call ([`wire::call`](super::wire::call)).
     pub call: Option<CallWireConfig>,
+    /// Calls ride their own media-plane link beside the identity link (ON by
+    /// default): one rule, one path. The call asks for a link to each peer
+    /// it needs and the link closes after an idle bound once no call does.
+    /// OFF: the call rides the identity links it is handed, as before. A peer
+    /// that cannot open a media link (a v1 link-open) is called over its
+    /// identity link when that link is not shaped, else the call waits, named.
+    pub media_plane: bool,
     /// The host's side of the mailbox: delivery, outcomes, who may carry.
     /// `None`: deliveries are counted and nothing more, and the preferred
     /// peers are the only forwarders.
@@ -275,6 +284,7 @@ impl Default for WireConfig {
             rooms: RoomsWireConfig::default(),
             blob: None,
             call: None,
+            media_plane: true,
             mail_host: None,
         }
     }
@@ -528,6 +538,8 @@ struct LinkInfo {
     since_ms: u64,
     out: mpsc::Sender<Frame>,
     transcript: watch::Receiver<Option<[u8; 32]>>,
+    /// The plane the link was opened for (0 identity, 1 media).
+    plane: u8,
 }
 
 struct Inner {
@@ -568,6 +580,11 @@ struct Shared {
     mail_cmd: mpsc::Sender<MailInput>,
     shape_tx: Option<mpsc::Sender<ShapeCmd>>,
     shaped: Mutex<std::collections::HashSet<LinkHandle>>,
+    media_plane: bool,
+    planes: PlaneClaims,
+    media: Mutex<MediaTable>,
+    media_state: Mutex<MediaState>,
+    stash: Mutex<HashMap<LinkHandle, Stashed>>,
     blob: OnceLock<Arc<BlobWire>>,
     blobs: OnceLock<Blobs>,
     call: OnceLock<Arc<CallWire>>,
@@ -835,6 +852,11 @@ impl Mesh {
             mail_cmd,
             shape_tx: shape_tx.clone(),
             shaped: Mutex::new(std::collections::HashSet::new()),
+            media_plane: wire.media_plane,
+            planes: Arc::new(Mutex::new(HashMap::new())),
+            media: Mutex::new(MediaTable::new()),
+            media_state: Mutex::new(MediaState::default()),
+            stash: Mutex::new(HashMap::new()),
             blob: OnceLock::new(),
             blobs: OnceLock::new(),
             call: OnceLock::new(),
@@ -884,6 +906,7 @@ impl Mesh {
                 direct: direct.clone().map(super::peer::DirectSink),
                 anchors: Some(super::peer::AnchorSink(Arc::clone(&sh.anchors))),
                 shape: shape_tx.clone().map(super::peer::ShapeSink),
+                planes: Some(Arc::clone(&sh.planes)),
                 pacing: Some(super::peer::Pacing {
                     pacers: Arc::clone(&sh.pacers),
                     routes: Arc::clone(&sh.pace_routes),
@@ -950,6 +973,12 @@ impl Mesh {
             if let Some(ccfg) = wire.call.take() {
                 let cw = CallWire::new(ccfg);
                 cw.set_pacer(phandle);
+                if sh.media_plane {
+                    cw.set_media_links(Arc::new(RuntimeMedia {
+                        sh: Arc::clone(&sh),
+                    }));
+                    sh.spawn(media_keeper(Arc::clone(&sh), shutdown_rx.clone()));
+                }
                 let _ = sh.call.set(Arc::new(cw));
                 // A call whose start waited for the store asks again.
                 let (sh2, mut sd2) = (Arc::clone(&sh), shutdown_rx.clone());
@@ -1558,7 +1587,8 @@ impl MailHost for RuntimeMailHost {
             return h.is_forwarder(peer);
         }
         self.sh.lock().links.values().any(|i| {
-            matches!(&i.state, LinkState::Attributed { peer: p } if p == peer)
+            i.plane == 0
+                && matches!(&i.state, LinkState::Attributed { peer: p } if p == peer)
                 && i.destination.is_some_and(|d| self.prefer.contains(&d))
         })
     }
@@ -1683,10 +1713,9 @@ struct RuntimeHub {
 impl BlobHub for RuntimeHub {
     fn link_to(&self, peer: &PeerRef) -> Option<(LinkHandle, LinkFacts)> {
         let g = self.sh.lock();
-        let (link, info) = g
-            .links
-            .iter()
-            .find(|(_, i)| matches!(&i.state, LinkState::Attributed { peer: p } if p == peer))?;
+        let (link, info) = g.links.iter().find(|(_, i)| {
+            i.plane == 0 && matches!(&i.state, LinkState::Attributed { peer: p } if p == peer)
+        })?;
         Some((*link, link_facts(&self.sh, *link, info.destination)))
     }
 
@@ -1783,9 +1812,409 @@ pub fn close_event(reason: Option<CloseReason>, link: LinkHandle, now_ms: u64) -
     }
 }
 
+/// How long a media link with no call using it is kept.
+const MEDIA_IDLE: Duration = Duration::from_secs(15);
+/// How often the media keeper looks.
+const MEDIA_KEEP_EVERY: Duration = Duration::from_millis(500);
+/// How long a dial for a media link may be in flight before another is tried.
+const MEDIA_DIAL_WINDOW: Duration = Duration::from_secs(10);
+/// How long a peer that could not open a media link is not asked again.
+const NO_MEDIA_FOR: Duration = Duration::from_secs(600);
+/// Media link dials that fail before attribution, before a peer is taken to
+/// be one that cannot open a media link.
+const MEDIA_FAILS_TO_FALLBACK: u32 = 2;
+
+/// An identity link kept for a call to a peer that cannot open a media link.
+struct Stashed {
+    dest: [u8; 16],
+    input: CallLinkInput,
+}
+
+/// What the media keeper tracks. One lock, never held across an await.
+#[derive(Default)]
+struct MediaState {
+    /// Peers a call needs a media link to now.
+    wanted: std::collections::HashSet<PeerRef>,
+    /// Where each wanted peer is dialled.
+    dests: HashMap<PeerRef, [u8; 16]>,
+    /// When a destination was last wanted or last had a call use it.
+    last_used: HashMap<[u8; 16], tokio::time::Instant>,
+    /// Dials in flight.
+    dialling: HashMap<[u8; 16], tokio::time::Instant>,
+    /// Failed dials in a row, and when to try next.
+    fails: HashMap<[u8; 16], (u32, tokio::time::Instant)>,
+    /// Peers that cannot open a media link, until.
+    no_media: HashMap<[u8; 16], tokio::time::Instant>,
+}
+
+/// The call's request for media-plane links, as the runtime carries it out.
+struct RuntimeMedia {
+    sh: Arc<Shared>,
+}
+
+impl MediaLinks for RuntimeMedia {
+    fn want(&self, peer: &PeerRef) {
+        self.sh
+            .media_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wanted
+            .insert(peer.clone());
+    }
+
+    fn release(&self, peer: &PeerRef) {
+        let mut st = self
+            .sh
+            .media_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.wanted.remove(peer);
+        if let Some(d) = st.dests.get(peer).copied() {
+            st.last_used.insert(d, tokio::time::Instant::now());
+        }
+    }
+}
+
+/// Hand a stashed identity link to the call when its peer cannot open a media
+/// link and the link is not shaped. A shaped one is a named wait.
+fn media_fallback_if_needed(sh: &Arc<Shared>, dest: [u8; 16]) {
+    let barred = sh
+        .media_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .no_media
+        .get(&dest)
+        .is_some_and(|until| *until > tokio::time::Instant::now());
+    if !barred {
+        return;
+    }
+    let Some(c) = sh.call.get() else { return };
+    let taken: Vec<(LinkHandle, Stashed)> = {
+        let mut g = sh
+            .stash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ids: Vec<LinkHandle> = g
+            .iter()
+            .filter(|(_, v)| v.dest == dest)
+            .map(|(l, _)| *l)
+            .collect();
+        ids.into_iter()
+            .filter_map(|l| g.remove(&l).map(|v| (l, v)))
+            .collect()
+    };
+    for (link, st) in taken {
+        let shaped = sh
+            .shaped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&link);
+        if shaped {
+            sh.rec
+                .count("mesh_media_wait_peer_unsupported_shaped", Scope::Link(link));
+        } else {
+            sh.rec
+                .count("mesh_media_fallback_identity", Scope::Link(link));
+            c.on_link_attributed(st.input);
+        }
+    }
+}
+
+/// The one task that opens media links the call wants and closes the ones no
+/// call uses any more. Dials are spawned, never awaited here.
+async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(MEDIA_KEEP_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = wait_true(&mut shutdown) => return,
+        }
+        let now = tokio::time::Instant::now();
+        // Resolve the peers a call wants to destinations.
+        let unresolved: Vec<PeerRef> = {
+            let st = sh
+                .media_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.wanted
+                .iter()
+                .filter(|p| !st.dests.contains_key(*p))
+                .cloned()
+                .collect()
+        };
+        for p in unresolved {
+            match sh.store.node_route(&p, sh.clock.wall_ms()).await {
+                Ok(RouteAnswer::Usable { route, .. }) => {
+                    sh.media_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .dests
+                        .insert(p, route.destination_hash);
+                }
+                _ => sh.rec.count("mesh_media_waiting_route", Scope::Node),
+            }
+        }
+        let own = sh.layer.own_destination();
+        let mut to_dial: Vec<[u8; 16]> = Vec::new();
+        let mut to_close: Vec<LinkHandle> = Vec::new();
+        {
+            let mut st = sh
+                .media_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let wanted_dests: std::collections::HashSet<[u8; 16]> = st
+                .wanted
+                .iter()
+                .filter_map(|p| st.dests.get(p).copied())
+                .collect();
+            st.dialling
+                .retain(|_, t| now.duration_since(*t) < MEDIA_DIAL_WINDOW);
+            st.no_media.retain(|_, until| *until > now);
+            let table = sh
+                .media
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for d in &wanted_dests {
+                st.last_used.insert(*d, now);
+                if table.link_to(d).is_some() || *d == own {
+                    st.dialling.remove(d);
+                    continue;
+                }
+                if st.dialling.contains_key(d) || st.no_media.contains_key(d) {
+                    continue;
+                }
+                if st.fails.get(d).is_some_and(|(_, at)| *at > now) {
+                    continue;
+                }
+                st.dialling.insert(*d, now);
+                to_dial.push(*d);
+            }
+            // Links no call wants: closed after the idle bound.
+            let held: Vec<([u8; 16], LinkHandle)> = table.entries();
+            drop(table);
+            for (d, l) in held {
+                if wanted_dests.contains(&d) {
+                    continue;
+                }
+                let last = *st.last_used.entry(d).or_insert(now);
+                if now.duration_since(last) >= MEDIA_IDLE {
+                    to_close.push(l);
+                }
+            }
+        }
+        for d in to_dial {
+            let sh2 = Arc::clone(&sh);
+            sh.spawn(async move {
+                sh2.planes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(d, PLANE_MEDIA);
+                sh2.rec.count("mesh_media_dial_started", Scope::Node);
+                if dial_keyed(&sh2, d).await.is_err() {
+                    sh2.planes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&d);
+                    media_dial_failed(&sh2, d);
+                }
+            });
+        }
+        for l in to_close {
+            sh.rec.count("mesh_media_link_idle_closed", Scope::Link(l));
+            let sh2 = Arc::clone(&sh);
+            sh.spawn(async move { sh2.layer.close(l).await });
+        }
+    }
+}
+
+/// A media dial failed, or its link closed before it was attributed. A peer
+/// that fails twice in a row is taken not to open media links, and a call to
+/// it rides its identity link if that is not shaped.
+fn media_dial_failed(sh: &Arc<Shared>, dest: [u8; 16]) {
+    let now = tokio::time::Instant::now();
+    let barred = {
+        let mut st = sh
+            .media_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.dialling.remove(&dest);
+        let n = st.fails.get(&dest).map_or(0, |(n, _)| *n) + 1;
+        st.fails.insert(
+            dest,
+            (n, now + Duration::from_secs(u64::from(n.min(5)) * 2)),
+        );
+        if n >= MEDIA_FAILS_TO_FALLBACK {
+            st.no_media.insert(dest, now + NO_MEDIA_FOR);
+            st.fails.remove(&dest);
+            true
+        } else {
+            false
+        }
+    };
+    sh.rec.count("mesh_media_dial_failed", Scope::Node);
+    if barred {
+        sh.rec.count("mesh_media_peer_unsupported", Scope::Node);
+        media_fallback_if_needed(sh, dest);
+    }
+}
+
+/// One media-plane link, from hand-up to close. It carries call frames and
+/// media datagrams only, takes no part in the dial policy, replication, the
+/// accord set, the mailbox, blobs or shaping, and has one per peer.
+async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
+    let LinkUp {
+        link,
+        destination,
+        initiator,
+        link_id,
+        claimed,
+        mut frames_in,
+        frames_out,
+        mut state,
+        media,
+        transcript,
+        ..
+    } = up;
+    let mut media = media;
+    let mut shutdown = sh.shutdown_tx.subscribe();
+    let current = state.borrow().clone();
+    sh.lock().links.insert(
+        link,
+        LinkInfo {
+            destination,
+            claimed,
+            state: current.clone(),
+            since_ms: sh.clock.now_ms(),
+            out: frames_out.clone(),
+            transcript,
+            plane: PLANE_MEDIA,
+        },
+    );
+    sh.bump_links();
+    let mut attributed = false;
+    let mut state_open = true;
+    let mut cur = current;
+    loop {
+        if let (LinkState::Attributed { peer }, false) = (&cur, attributed) {
+            attributed = true;
+            match (destination, link_id, media.take()) {
+                (Some(dest), Some(lid), Some(m)) => {
+                    let verdict = sh
+                        .media
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .attributed(sh.layer.own_destination(), dest, link, lid, initiator);
+                    let drop_link = |l: LinkHandle| {
+                        let sh2 = Arc::clone(&sh);
+                        sh.spawn(async move { sh2.layer.close(l).await });
+                    };
+                    match verdict {
+                        MediaVerdict::CloseNew => {
+                            sh.rec.count("mesh_media_duplicate_link", Scope::Link(link));
+                            drop_link(link);
+                        }
+                        MediaVerdict::Keep { close } => {
+                            if let Some(old) = close {
+                                sh.rec.count("mesh_media_duplicate_link", Scope::Link(old));
+                                drop_link(old);
+                            }
+                            {
+                                let mut st = sh
+                                    .media_state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                st.dialling.remove(&dest);
+                                st.fails.remove(&dest);
+                                st.last_used.insert(dest, tokio::time::Instant::now());
+                            }
+                            // The call sees a member's link go down before the
+                            // replacing link comes up, and never hands over a link
+                            // that is still inside its crossing window.
+                            if let (Some(old), Some(c)) = (close, sh.call.get()) {
+                                c.on_link_closed(old);
+                            }
+                            if sh.crossing_settle > Duration::ZERO {
+                                tokio::time::sleep(sh.crossing_settle).await;
+                            }
+                            let still = sh
+                                .media
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .link_to(&dest)
+                                == Some(link);
+                            if !still {
+                                continue;
+                            }
+                            sh.rec.count("mesh_media_link_up", Scope::Link(link));
+                            if let Some(c) = sh.call.get() {
+                                c.on_link_attributed(CallLinkInput {
+                                    link,
+                                    peer: peer.clone(),
+                                    link_id: lid,
+                                    frames_out: frames_out.clone(),
+                                    media: m.port,
+                                    media_in: m.inbound,
+                                    seal: m.seal,
+                                    shaped: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    sh.rec.count("mesh_media_link_unusable", Scope::Link(link));
+                    let sh2 = Arc::clone(&sh);
+                    sh.spawn(async move { sh2.layer.close(link).await });
+                }
+            }
+        }
+        tokio::select! {
+            r = shutdown.changed() => {
+                if r.is_err() || *shutdown.borrow() { break }
+            }
+            r = state.changed(), if state_open => {
+                if r.is_err() {
+                    state_open = false;
+                } else {
+                    cur = state.borrow_and_update().clone();
+                    if matches!(cur, LinkState::Closed { .. }) { break }
+                }
+            }
+            inb = frames_in.recv() => match inb {
+                None => break,
+                Some(Inbound { frame: Frame::Call { bytes }, .. }) => match sh.call.get() {
+                    Some(c) => c.on_call_frame(link, &bytes),
+                    None => sh.rec.count("mesh_media_call_frame_no_call", Scope::Link(link)),
+                },
+                Some(_) => sh.rec.refused(
+                    super::peer::TOKEN_MEDIA_PLANE_FRAME,
+                    Scope::Link(link),
+                ),
+            },
+        }
+    }
+    sh.lock().links.remove(&link);
+    sh.bump_links();
+    sh.media
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .closed(link);
+    if let Some(c) = sh.call.get() {
+        c.on_link_closed(link);
+    }
+    if let (true, false, Some(d)) = (initiator, attributed, destination) {
+        media_dial_failed(&sh, d);
+    }
+}
+
 /// One keyed link, from hand-up to close.
 #[allow(clippy::too_many_lines)] // one select loop with its set-up
 async fn link_task(sh: Arc<Shared>, up: LinkUp) {
+    if up.plane == PLANE_MEDIA {
+        media_link_task(sh, up).await;
+        return;
+    }
     let LinkUp {
         link,
         peer: keyed_peer,
@@ -1799,6 +2228,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         media,
         transcript,
         closed,
+        plane: _,
     } = up;
     // Handed to the link stream once, when the link is attributed; kept for
     // the life of the link until then.
@@ -1837,6 +2267,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 since_ms,
                 out: others_out.clone(),
                 transcript,
+                plane: 0,
             },
         );
     }
@@ -1970,7 +2401,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             // call takes the media; the link stream then carries none.
             if let (Some(c), Some(lid)) = (sh.call.get(), link_id) {
                 if let Some(m) = media.take() {
-                    c.on_link_attributed(CallLinkInput {
+                    let input = CallLinkInput {
                         link,
                         peer: peer.clone(),
                         link_id: lid,
@@ -1979,7 +2410,19 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                         media_in: m.inbound,
                         seal: m.seal,
                         shaped: false,
-                    });
+                    };
+                    match (sh.media_plane, destination) {
+                        // Calls ride a media-plane link. This link is kept
+                        // for a peer that cannot open one.
+                        (true, Some(d)) => {
+                            sh.stash
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(link, Stashed { dest: d, input });
+                            media_fallback_if_needed(sh, d);
+                        }
+                        _ => c.on_link_attributed(input),
+                    }
                 }
             }
             // HOOKUP mailbox: the wire learns the attributed link at once (a
@@ -2031,6 +2474,10 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             },
         }
     }
+    sh.stash
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&link);
     {
         let mut g = sh.lock();
         g.links.remove(&link);
@@ -2784,7 +3231,7 @@ impl MeshHandle {
         let g = self.sh.lock();
         let mut best: Option<(LinkHandle, bool)> = None;
         for (h, i) in &g.links {
-            if i.destination.as_ref() != Some(target) {
+            if i.destination.as_ref() != Some(target) || i.plane != 0 {
                 continue;
             }
             let attributed = matches!(i.state, LinkState::Attributed { .. });
@@ -3018,6 +3465,7 @@ impl MeshHandle {
         let mut v: Vec<PeerInfo> = g
             .links
             .iter()
+            .filter(|(_, i)| i.plane == 0)
             .map(|(h, i)| PeerInfo {
                 peer: match &i.state {
                     LinkState::Attributed { peer } => Some(peer.clone()),
@@ -3201,6 +3649,16 @@ impl MeshHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// How many media-plane links this node holds now.
+    #[must_use]
+    pub fn media_links(&self) -> usize {
+        self.sh
+            .media
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// How many links carry only shaped cells now.

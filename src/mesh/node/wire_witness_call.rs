@@ -281,6 +281,20 @@ async fn cast(
     withhold: &[(usize, usize)],
     with_call: &[bool],
 ) -> Cast {
+    cast_with(names, prefer, apart, members, withhold, with_call, false).await
+}
+
+/// [`cast`], with shaping on at every node when `shaping` (each node's layer
+/// then reports one hop, as the shaping book needs).
+async fn cast_with(
+    names: &[&'static str],
+    prefer: &[Option<usize>],
+    apart: &[(usize, usize)],
+    members: &[usize],
+    withhold: &[(usize, usize)],
+    with_call: &[bool],
+    shaping: bool,
+) -> Cast {
     let net = crate::mesh::link::mem::MemNet::new(61);
     let mut people = Vec::new();
     for (i, name) in names.iter().enumerate() {
@@ -348,7 +362,17 @@ async fn cast(
     let mut meshes = Vec::new();
     for (i, p) in people.iter().enumerate() {
         let dial = prefer[i].map(|j| people[j].s.dest).into_iter().collect();
-        let mut cfg = super::config_scaled(&p.s, p.s.layer.clone(), dial, 1);
+        let layer: Arc<dyn crate::mesh::link::LinkLayer> = if shaping {
+            Arc::new(super::OneHop {
+                inner: p.s.layer.clone(),
+            })
+        } else {
+            p.s.layer.clone()
+        };
+        let mut cfg = super::config_scaled(&p.s, layer, dial, 1);
+        if shaping {
+            cfg.shaping = super::shaping_on();
+        }
         cfg.clock = Arc::new(PausedClock {
             start: Instant::now(),
         });
@@ -708,10 +732,6 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
     assert_eq!(e, CallWireError::NotAMember);
     assert_eq!(e.token(), call_token::NOT_A_MEMBER);
     // Its frames on its link to alice are counted there and heard by no one.
-    until("alice counts the stranger's link", 30, || async {
-        count(&c.meshes[0], call_token::LINK_NOT_ON_ROSTER) >= 1
-    })
-    .await;
     // The send is well inside a link's lifetime: the case has used the dial,
     // the joins and at most the 30 s `surviving_link` bound (plus its 50 ms
     // polls) of virtual time, against the 120 s an unattributed link may live
@@ -729,7 +749,9 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
         .await
         .expect("the stranger's one live link takes its frame");
     until("alice refuses the stranger's frame", 30, || async {
-        count(&c.meshes[0], call_token::FRAME_NO_CALL) >= 1
+        // The stranger's link is an identity link: the call never takes it, so
+        // its call frame is for a link the call does not know.
+        count(&c.meshes[0], call_token::FRAME_UNKNOWN_LINK) >= 1
     })
     .await;
     assert_eq!(c.meshes[0].call().unwrap().call_frames_waiting(), (0, 0));
@@ -846,5 +868,103 @@ async fn node_three_members_the_far_member_hears_through_the_relay_that_holds_no
         (0, 0),
         "B was handed nothing"
     );
+    stop(c).await;
+}
+
+/// Would catch a call that cannot go in beside shaping: two nodes with
+/// shaping ON hold a call (chunks under the publisher's key) over their media
+/// link while a row crosses in shaped cells on the identity link, and a call
+/// frame never rides the shaped identity link.
+#[tokio::test(start_paused = true)]
+async fn node_a_call_rides_its_own_media_link_beside_a_shaped_identity_link() {
+    let c = cast_with(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+        true,
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    let (a, b) = (&c.people[0], &c.people[1]);
+    until("the identity links are shaped", 30, || async {
+        c.meshes[0].shaped_links() == 1 && c.meshes[1].shaped_links() == 1
+    })
+    .await;
+    for (i, who) in [(0usize, [0usize, 1usize]), (1, [0, 1])] {
+        assert_eq!(
+            c.meshes[i]
+                .call()
+                .unwrap()
+                .join(join_spec(&c.people, i, &who))
+                .await
+                .unwrap(),
+            JoinOutcome::Started
+        );
+    }
+    until("each end holds one media link", 30, || async {
+        c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1
+    })
+    .await;
+    reaches(&c, 0, 1).await;
+    reaches(&c, 1, 0).await;
+    let sa = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sa, 1, 6, 40, |f| f.stream == sa).await;
+    assert!(got.len() >= 6, "B was handed A's frames");
+    assert!(got.iter().all(|f| f.publisher == a.s.me && f.epoch == 1));
+    // A row crosses in shaped cells on the identity link meanwhile.
+    super::put(&a.s, &c.meshes[0], b"chat-row-beside-the-call").await;
+    until("the row reaches b", 30, || async {
+        super::holds(&b.s, b"chat-row-beside-the-call").await
+    })
+    .await;
+    // The identity link is still shaped and still ONE link per node; no call
+    // frame was ever refused by the shaper (none rode that link).
+    assert_eq!(c.meshes[0].shaped_links(), 1);
+    assert_eq!(c.meshes[0].peers().len(), 1);
+    assert!(!c.meshes[0]
+        .refusal_totals()
+        .contains_key("mesh_wire_shape_never_shaped"));
+    stop(c).await;
+}
+
+/// Would catch a media link left open after the call: it closes once no call
+/// uses it, after the idle bound.
+#[tokio::test(start_paused = true)]
+async fn node_the_media_link_closes_after_the_call_ends() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    until("each end holds one media link", 30, || async {
+        c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1
+    })
+    .await;
+    for i in 0..2usize {
+        c.meshes[i].call().unwrap().end_call().unwrap();
+    }
+    // The idle bound is 15 s; the keeper looks every 500 ms.
+    until("both media links close", 60, || async {
+        c.meshes[0].media_links() == 0 && c.meshes[1].media_links() == 0
+    })
+    .await;
+    // The identity link is untouched.
+    assert_eq!(c.meshes[0].peers().len(), 1);
     stop(c).await;
 }
