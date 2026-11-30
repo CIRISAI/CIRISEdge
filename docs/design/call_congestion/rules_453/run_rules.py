@@ -53,6 +53,8 @@ def queue_clear():
 
 def wait_for_clear_queue():
     import time
+    if os.environ.get("RULES_NO_QUEUE_WAIT") == "1":   # the lead's exception for named specs
+        return
     while not queue_clear():
         time.sleep(30)
 

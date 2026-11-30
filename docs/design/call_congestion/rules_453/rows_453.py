@@ -397,8 +397,29 @@ def register(add, B, S):
             invs=["TypeOK", "BytesUnchanged", "NoSecondSignature", "DedupByIdNeverDropsADifferentHeaderSilently",
                   "DisclosureTravelsWithItsStatement", "ReachRelayed", "ReachVariantHeader", "ReachDup",
                   "ReachDisclosure"])
-    # ------------------------------------------------- 47.0: Replication.tla (advertise / want / fetch / door)
-    for v in ("bookwait", "derive", "spec"):
-        add(f"RX-{v}", "Replication", dict(Variant=S(v), Rows='{"r1", "r2", "r3"}', Retry=2, MaxLoss=1, H=9),
-            invs=["TypeOK", "NoRowSentOutsideItsAudience", "NoRefusalBookedForAWait", "EveryWaitingIsRetried",
-                  "Converges", "ReachRowSent", "ReachWaiting"])
+    # ------------------------------------------------- 47.0: Replication.tla (replicate.rs, s47/replicate e445fd74)
+    rx_invs = ["TypeOK", "NoRowSentOutsideItsAudience", "NoRefusalBookedForAWait", "EveryWaitingIsRetried",
+               "NoUnsolicitedApply", "Converges", "ReachRowSent", "ReachNarrowed", "ReachWaiting",
+               "ReachUnsolicited", "ReachLinkDown"]
+    for v in ("code", "giveupwait", "bookwait", "applyany", "derive", "spec"):
+        for loss in (1, 3):
+            add(f"RX-{v}-loss{loss}", "Replication", dict(Variant=S(v), Readv=3, Retry=2, MaxRetries=2,
+                WaitTimes=3, MaxLoss=loss, H=16), invs=rx_invs)
+    # ------------------------------------------------- 47.0: Dialer.tla (src/mesh/dialer.rs, s47/link 1eae6530)
+    for rule in ("code", "linkid", "rawguard", "spec", "bypass"):
+        add(f"DL-{rule}", "Dialer", dict(Rule=S(rule), Grace=2, Backoff=3, H=8),
+            invs=["TypeOK", "BothEndsKeepTheSameLink", "NoMutualDuplicateClose", "NoDialWithRawLink",
+                  "BackoffNotBypassed", "AtMostOneLinkPerPeer", "ReachDuplicate", "ReachSameDialler", "ReachAnnounce"])
+    # ------------------------------------------------- 47.0: LinkBringUp.tla (peer.rs, s47/peer e2811beb)
+    for v in ("anyroute", "deliverearly", "attrkeyed", "secondhello", "spec"):
+        add(f"LB-{v}", "LinkBringUp", dict(Variant=S(v), MaxRows=2),
+            invs=["TypeOK", "NoFrameDeliveredBeforeAttributed", "NoLinkKeyedToAnotherNodesRoute",
+                  "AttributionMatchesTheKeyHolder", "NoRowFrameLostAtFirstContact", "SecondPlainHelloRefused",
+                  "NoSecondHelloApplied", "EveryHonestFirstContactAttributes",
+                  "ReachRequestUnattributed", "ReachHelloWithX", "ReachFirstContact", "ReachSecondHello"])
+    # ------------------------------------------------- 47.0: RequestDoor.tla (request.rs, s47/wire a8aad4c0)
+    for v in ("code", "verifyfirst", "busybadproof", "spec"):
+        add(f"RQ-{v}", "RequestDoor", dict(Variant=S(v), PerKey=2, PerLink=3, MaxPending=2, MaxReqs=5),
+            invs=["TypeOK", "VerifierNotCalledForRefused", "ForgedGetsNoResponse", "PendingIdNeverReplaced",
+                  "TablesBounded", "RefusedStillCostsBudget", "HonestNotStarvedByForgery",
+                  "ReachRefusedEarly", "ReachForged", "ReachForgedWithHRecord"])

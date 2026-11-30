@@ -38,20 +38,21 @@ EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS Variant, Frags, MaxSends
 
+NoStmt == [id |-> 0, prot |-> "none", unprot |-> "none", canon |-> TRUE]
 Stmts == {[id |-> 1, prot |-> "p", unprot |-> u, canon |-> c] : u \in {"u1", "u2"}, c \in BOOLEAN}
 
 \* ---------------------------------------------------------------- the cores
 SenderStep(e) ==   \* e = [k "Send", unit, stmt, disc]
   IF Variant = "detached"
   THEN [out |-> [i \in 1..Frags |-> [k |-> "Frame", unit |-> e.unit, idx |-> i, total |-> Frags,
-                                      stmt |-> e.stmt, disc |-> {}, wrapped |-> FALSE]]
-                \o <<[k |-> "Frame", unit |-> e.unit + 100, idx |-> 1, total |-> 1, stmt |-> "none",
-                      disc |-> e.disc, forId |-> e.stmt.id, wrapped |-> FALSE]>>]
+                                      stmt |-> e.stmt, disc |-> {}, wrapped |-> FALSE, kind |-> "stmt"]]
+                \o <<[k |-> "Frame", unit |-> e.unit + 100, idx |-> 1, total |-> 1, stmt |-> NoStmt, kind |-> "disc",
+                      disc |-> e.disc, wrapped |-> FALSE]>>]
   ELSE [out |-> [i \in 1..Frags |-> [k |-> "Frame", unit |-> e.unit, idx |-> i, total |-> Frags,
-                                      stmt |-> e.stmt, disc |-> IF i = 1 THEN e.disc ELSE {}, wrapped |-> FALSE]]]
+                                      stmt |-> e.stmt, disc |-> IF i = 1 THEN e.disc ELSE {}, wrapped |-> FALSE, kind |-> "stmt"]]]
 
 RelayStep(f) ==
-  CASE Variant = "reencode" /\ f.stmt /= "none" -> [f EXCEPT !.stmt = [f.stmt EXCEPT !.canon = TRUE]]
+  CASE Variant = "reencode" /\ f.kind = "stmt" -> [f EXCEPT !.stmt = [f.stmt EXCEPT !.canon = TRUE]]
     [] Variant = "wrap"     -> [f EXCEPT !.wrapped = TRUE]
     [] OTHER                -> f
 
@@ -64,7 +65,7 @@ RecvStep(s, f) ==
       mine   == {g \in parts2 : g.unit = f.unit}
       whole  == Cardinality({g.idx : g \in mine}) = f.total
   IN IF ~whole THEN [s |-> [s EXCEPT !.parts = parts2], out |-> <<>>]
-     ELSE IF f.stmt = "none"           \* a detached disclosure unit
+     ELSE IF f.kind = "disc"           \* a detached disclosure unit
      THEN [s |-> [s EXCEPT !.parts = parts2 \ mine, !.discWaiting = s.discWaiting \cup f.disc],
            out |-> <<>>]
      ELSE LET st    == f.stmt

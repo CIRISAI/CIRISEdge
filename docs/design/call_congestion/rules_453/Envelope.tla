@@ -177,7 +177,7 @@ EnvChunk == /\ t < H
             \* the link has lost whatever is older than the reorder window
             /\ \E st \in Streams, pause \in BOOLEAN :
                IF pause THEN /\ paused' = TRUE /\ t' = t + 1
-                             /\ wire' = {c \in wire : t + 1 - c.sentAt <= Reorder}
+                             /\ wire' = {c \in wire : t + 1 - c.sentAt <= Reorder + 1}
                              /\ UNCHANGED <<snd, rcv, seq, ep, collide, recvHolds, obs>>
                ELSE
                /\ seq[st] < MaxSeq
@@ -187,7 +187,7 @@ EnvChunk == /\ t < H
                                            firstOfEpoch |-> n = 1, afterPause |-> paused])
                       c  == r.out[1]
                   IN /\ snd' = r.s
-                     /\ wire' = {d \in wire : t + 1 - d.sentAt <= Reorder}
+                     /\ wire' = {d \in wire : t + 1 - d.sentAt <= Reorder + 1}
                                 \cup {[c EXCEPT !.k = "ChunkOnLink"] @@ [stream |-> st, epoch |-> ep[st],
                                             seq |-> n, sentAt |-> t, collide |-> collide]}
                      /\ seq' = [seq EXCEPT ![st] = n]
@@ -196,7 +196,9 @@ EnvChunk == /\ t < H
                /\ UNCHANGED <<rcv, ep, collide, recvHolds>>
 \* the link delivers a chunk within Reorder frames, in any order, or loses it
 EnvDeliver == \E c \in wire :
-  /\ t - c.sentAt <= Reorder
+  \* a chunk is delivered within Reorder + 1 frames of its sending: a later one
+  \* may overtake it by up to Reorder frames
+  /\ t - c.sentAt <= Reorder + 1
   /\ LET e == [k |-> "ChunkOnLink", now |-> t, form |-> c.form,
                handle |-> IF c.form = "compact" THEN c.handle ELSE 0,
                parity |-> IF c.form = "compact" THEN c.parity ELSE 0,
