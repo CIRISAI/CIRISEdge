@@ -21,8 +21,8 @@ use direct::{DirectItem, DirectState};
 pub use direct::{DirectScript, SCRIPTED_REJECT};
 
 use super::{
-    CloseReason, Datagram, DatagramError, Destination, LinkError, LinkEvent, LinkHandle, LinkLayer,
-    PathKind, PeerKeys, MAX_MESSAGE,
+    CloseReason, Datagram, DatagramError, Destination, DirectAnswer, LinkError, LinkEvent,
+    LinkHandle, LinkLayer, PathKind, PeerKeys, MAX_MESSAGE,
 };
 
 /// The part size a [`MemLink`] reports.
@@ -384,6 +384,14 @@ impl LinkLayer for MemLink {
         Ok(LinkHandle(a.1))
     }
 
+    fn destination_for(&self, keys: &PeerKeys) -> Option<Destination> {
+        lock(&self.shared.state)
+            .nodes
+            .iter()
+            .find(|(_, n)| n.keys == *keys)
+            .map(|(hash, _)| Destination { hash: *hash })
+    }
+
     async fn dial_with_identity(
         &self,
         to: &Destination,
@@ -443,8 +451,8 @@ impl LinkLayer for MemLink {
         direct::propose(&self.shared, (self.dest, link.0))
     }
 
-    async fn answer_direct(&self, link: LinkHandle, accept: bool) -> Result<(), LinkError> {
-        direct::answer(&self.shared, (self.dest, link.0), accept)
+    async fn answer_direct(&self, link: LinkHandle, answer: DirectAnswer) -> Result<(), LinkError> {
+        direct::answer(&self.shared, (self.dest, link.0), answer)
     }
 
     async fn retire_direct(&self, link: LinkHandle) -> Result<(), LinkError> {

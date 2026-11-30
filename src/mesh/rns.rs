@@ -63,8 +63,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::link::{
-    CloseReason, Datagram, DatagramError, Destination, DirectFailure, LinkError, LinkEvent,
-    LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys, MAX_MESSAGE,
+    CloseReason, Datagram, DatagramError, Destination, DirectAnswer, DirectFailure, LinkError,
+    LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys, MAX_MESSAGE,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
@@ -709,6 +709,25 @@ pub struct LayerCounters {
 /// How long a record whose link the node has dropped is kept before the layer
 /// lets go and reports it closed.
 pub const VANISH_GRACE: Duration = Duration::from_secs(2);
+
+/// The destination hash a peer's two Reticulum keys make under an application
+/// name and aspects (`None` for keys that make no identity).
+fn derive_destination(app_name: &str, aspects: &[String], keys: &PeerKeys) -> Option<[u8; 16]> {
+    let mut both = [0u8; 64];
+    both[..32].copy_from_slice(&keys.reticulum_x25519);
+    both[32..].copy_from_slice(&keys.reticulum_ed25519);
+    let identity = Identity::from_public_key_bytes(&both).ok()?;
+    let aspects: Vec<&str> = aspects.iter().map(String::as_str).collect();
+    let dest = RnsDestination::new(
+        Some(identity),
+        Direction::Out,
+        DestinationType::Single,
+        app_name,
+        &aspects,
+    )
+    .ok()?;
+    Some(dest.hash().into_bytes())
+}
 
 /// The default idle bound of a link.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
@@ -1482,6 +1501,11 @@ impl LinkLayer for RnsLink {
         self.inner.dial(to.hash, &key, true).await
     }
 
+    fn destination_for(&self, keys: &PeerKeys) -> Option<Destination> {
+        derive_destination(&self.inner.app_name, &self.inner.aspects, keys)
+            .map(|hash| Destination { hash })
+    }
+
     async fn dial_with_identity(
         &self,
         to: &Destination,
@@ -1490,21 +1514,9 @@ impl LinkLayer for RnsLink {
         // The keys must make the destination, by the same rule the peer used
         // to name it: identity from the two keys, destination from the
         // application name, the aspects and the identity.
-        let mut both = [0u8; 64];
-        both[..32].copy_from_slice(&keys.reticulum_x25519);
-        both[32..].copy_from_slice(&keys.reticulum_ed25519);
-        let identity =
-            Identity::from_public_key_bytes(&both).map_err(|_| LinkError::IdentityMismatch)?;
-        let aspects: Vec<&str> = self.inner.aspects.iter().map(String::as_str).collect();
-        let derived = RnsDestination::new(
-            Some(identity),
-            Direction::Out,
-            DestinationType::Single,
-            &self.inner.app_name,
-            &aspects,
-        )
-        .map_err(|_| LinkError::IdentityMismatch)?;
-        if derived.hash().into_bytes() != to.hash {
+        let derived = derive_destination(&self.inner.app_name, &self.inner.aspects, keys)
+            .ok_or(LinkError::IdentityMismatch)?;
+        if derived != to.hash {
             return Err(LinkError::IdentityMismatch);
         }
         self.inner
@@ -1730,12 +1742,17 @@ impl LinkLayer for RnsLink {
             })
     }
 
-    async fn answer_direct(&self, link: LinkHandle, accept: bool) -> Result<(), LinkError> {
+    async fn answer_direct(&self, link: LinkHandle, answer: DirectAnswer) -> Result<(), LinkError> {
         let id = self.id_of(link).ok_or(LinkError::Closed)?;
-        let r = if accept {
-            self.inner.node.accept_direct_link(&id).await
-        } else {
-            self.inner.node.reject_direct_link(&id).await
+        let r = match answer {
+            DirectAnswer::Accept => self.inner.node.accept_direct_link(&id).await,
+            DirectAnswer::Reject => self.inner.node.reject_direct_link(&id).await,
+            // At the pin leviculum's `reject_direct_link` sends the fixed
+            // reason POLICY and takes none, so a not-yet cannot be told from
+            // a no on the wire. It is NOT sent as a reject: the request stays
+            // pending (the host may still accept within the layer's answer
+            // window) and the caller is told.
+            DirectAnswer::NotYet => return Err(LinkError::Unsupported),
         };
         r.map_err(|e| layer("answer direct", e))
     }

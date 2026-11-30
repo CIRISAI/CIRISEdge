@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use super::*;
-use crate::mesh::link::{DirectFailure, PathKind};
+use crate::mesh::link::{DirectAnswer, DirectFailure, PathKind, REJECT_NOT_YET};
 
 const A: [u8; 16] = [1; 16];
 const B: [u8; 16] = [2; 16];
@@ -147,7 +147,7 @@ async fn an_asked_upgrade_waits_for_the_answer() {
     let mut w = w().await;
     w.net.script_direct(A, B, DirectScript::Ask, None);
     assert!(
-        w.b.answer_direct(w.lb, true).await.is_err(),
+        w.b.answer_direct(w.lb, DirectAnswer::Accept).await.is_err(),
         "nothing asked"
     );
     w.a.propose_direct(w.la).await.unwrap();
@@ -155,7 +155,7 @@ async fn an_asked_upgrade_waits_for_the_answer() {
         next(&mut w.eb).await,
         LinkEvent::DirectRequested { link: w.lb }
     );
-    w.b.answer_direct(w.lb, false).await.unwrap();
+    w.b.answer_direct(w.lb, DirectAnswer::Reject).await.unwrap();
     assert_eq!(
         next(&mut w.ea).await,
         LinkEvent::DirectFailed {
@@ -165,13 +165,13 @@ async fn an_asked_upgrade_waits_for_the_answer() {
         }
     );
     assert!(
-        w.b.answer_direct(w.lb, true).await.is_err(),
+        w.b.answer_direct(w.lb, DirectAnswer::Accept).await.is_err(),
         "answered once"
     );
     // Asked again, accepted.
     w.a.propose_direct(w.la).await.unwrap();
     next(&mut w.eb).await;
-    w.b.answer_direct(w.lb, true).await.unwrap();
+    w.b.answer_direct(w.lb, DirectAnswer::Accept).await.unwrap();
     assert!(matches!(
         next(&mut w.ea).await,
         LinkEvent::DirectUp { proposed: true, .. }
@@ -206,4 +206,44 @@ async fn the_guard_and_escalation_are_recorded_and_path_changed_is_retryable() {
     w.a.send(w.la, b"x".to_vec()).await.unwrap();
     assert!(matches!(next(&mut w.eb).await, LinkEvent::Data { .. }));
     assert!(w.ea.try_recv().is_err(), "the link stayed open");
+}
+
+/// A not-yet answer reaches the proposer as `Rejected(REJECT_NOT_YET)`, which
+/// is not the reason a reject carries, and the request is spent by it. Catches
+/// a not-yet that goes out as a plain reject (the proposer would back off as
+/// from a no).
+#[tokio::test(start_paused = true)]
+async fn a_not_yet_answer_reaches_the_proposer_as_its_own_reason_not_a_reject() {
+    let mut w = w().await;
+    w.net.script_direct(A, B, DirectScript::Ask, None);
+    w.a.propose_direct(w.la).await.unwrap();
+    next(&mut w.eb).await;
+    w.b.answer_direct(w.lb, DirectAnswer::NotYet).await.unwrap();
+    assert_eq!(
+        next(&mut w.ea).await,
+        LinkEvent::DirectFailed {
+            link: w.la,
+            failure: DirectFailure::Rejected(REJECT_NOT_YET),
+            proposed: true
+        }
+    );
+    assert_ne!(REJECT_NOT_YET, SCRIPTED_REJECT);
+    assert!(
+        w.b.answer_direct(w.lb, DirectAnswer::Accept).await.is_err(),
+        "answered once"
+    );
+    // The same request, asked again, can still be accepted.
+    w.a.propose_direct(w.la).await.unwrap();
+    next(&mut w.eb).await;
+    w.b.answer_direct(w.lb, DirectAnswer::Accept).await.unwrap();
+    assert!(matches!(
+        next(&mut w.ea).await,
+        LinkEvent::DirectUp { proposed: true, .. }
+    ));
+}
+
+/// The layer's reason byte is the direct core's.
+#[test]
+fn the_not_yet_reason_is_the_direct_cores() {
+    assert_eq!(REJECT_NOT_YET, crate::mesh::direct::REJECT_NOT_YET);
 }
