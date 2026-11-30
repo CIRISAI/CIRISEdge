@@ -110,6 +110,7 @@ pub fn pairing_words(
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation)] // small test indexes
 mod tests {
     use super::*;
 
@@ -262,7 +263,11 @@ mod tests {
     }
 
     fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
+        use std::fmt::Write as _;
+        b.iter().fold(String::new(), |mut acc, x| {
+            let _ = write!(acc, "{x:02x}");
+            acc
+        })
     }
 
     /// The one known answer: A = 0x00..0x1f, B = 0x20..0x3f. The preimage
@@ -298,13 +303,13 @@ mod tests {
     fn link_id_labelled(
         nonce: &[u8; 16],
         dialler: &[u8; 16],
-        dialled: &[u8; 16],
+        callee: &[u8; 16],
     ) -> (Vec<u8>, [u8; 16]) {
         let pre = cde::encode(&Value::Array(vec![
             Value::Text("CEG-link-id/1".into()),
             Value::Bytes(nonce.to_vec()),
             Value::Bytes(dialler.to_vec()),
-            Value::Bytes(dialled.to_vec()),
+            Value::Bytes(callee.to_vec()),
         ]));
         let d = Sha256::digest(&pre);
         let mut id = [0u8; 16];
@@ -313,7 +318,7 @@ mod tests {
     }
 
     /// Known answer for the labelled link id: nonce 0x00..0x0f, dialler
-    /// 0x10..0x1f, dialled 0x20..0x2f.
+    /// 0x10..0x1f, callee 0x20..0x2f.
     #[test]
     fn link_id_known_answer() {
         let n: [u8; 16] = core::array::from_fn(|i| i as u8);
