@@ -14,3 +14,4 @@ pub mod request;
 #[cfg(feature = "transport-reticulum")]
 pub mod rns;
 pub mod seal;
+pub mod stall;

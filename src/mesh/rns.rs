@@ -44,7 +44,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -62,6 +62,7 @@ use super::link::{
     Datagram, DatagramError, Destination, LinkError, LinkEvent, LinkHandle, LinkLayer, PathKind,
     MAX_MESSAGE,
 };
+use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
 
 /// How long one fragment may wait for the Channel before the send stalls.
@@ -333,6 +334,8 @@ struct Rec {
     idle_seen: Option<Instant>,
     /// The first pass that found the node no longer holds this link.
     gone_since: Option<Instant>,
+    /// The last INBOUND traffic only (the stall guard's proof the peer lives).
+    last_in: Option<Instant>,
     /// Which end dialled, known the moment a dial returns, before any event.
     initiator: Option<bool>,
     /// The destination this node dialled, known at the same moment.
@@ -369,6 +372,7 @@ impl Table {
                 last: Instant::now(),
                 idle_seen: None,
                 gone_since: None,
+                last_in: None,
                 initiator: None,
                 peer_destination: None,
                 alt: None,
@@ -558,6 +562,11 @@ struct Inner {
     /// Test seam: drop `LinkEstablished` events, as a full control plane
     /// would.
     swallow_established: AtomicBool,
+    /// Test seam for the stall guard: 1 = no fragment lands (each waits out
+    /// as if the Channel's window never opened), 2 = the first lands and the
+    /// rest do not.
+    stall_seam: AtomicU8,
+    stall: LinkStallGuard,
 }
 
 #[derive(Default)]
@@ -565,6 +574,8 @@ struct AtomicCounters {
     vanished: AtomicU64,
     control_overflow: AtomicU64,
     idle_reaped: AtomicU64,
+    stalled: AtomicU64,
+    stall_held: AtomicU64,
 }
 
 /// What the reaper and the event pump counted.
@@ -577,6 +588,10 @@ pub struct LayerCounters {
     pub control_overflow: u64,
     /// Links closed for being idle (`link_idle_reaped`).
     pub idle_reaped: u64,
+    /// Links closed because their Channel landed nothing (`link_stalled`).
+    pub stalled: u64,
+    /// Stall runs held because the peer was heard from within two seconds.
+    pub stall_held: u64,
 }
 
 /// How long a record whose link the node has dropped is kept before the layer
@@ -700,6 +715,8 @@ impl RnsLink {
             swallow_closed: AtomicBool::new(false),
             fragment_delay_ms: AtomicU64::new(0),
             swallow_established: AtomicBool::new(false),
+            stall_seam: AtomicU8::new(0),
+            stall: LinkStallGuard::default(),
         });
         let loop_inner = Arc::clone(&inner);
         let event_task = tokio::spawn(async move {
@@ -773,6 +790,8 @@ impl RnsLink {
             vanished: c.vanished.load(Ordering::Relaxed),
             control_overflow: c.control_overflow.load(Ordering::Relaxed),
             idle_reaped: c.idle_reaped.load(Ordering::Relaxed),
+            stalled: c.stalled.load(Ordering::Relaxed),
+            stall_held: c.stall_held.load(Ordering::Relaxed),
         }
     }
 
@@ -934,6 +953,7 @@ impl Inner {
                 if self.swallow_closed.load(Ordering::Relaxed) {
                     return;
                 }
+                self.stall.forget(link_id.as_bytes());
                 let gone = lock(&self.table).remove(&link_id);
                 if let Some(h) = gone {
                     self.emit(LinkEvent::Closed {
@@ -960,9 +980,10 @@ impl Inner {
                 self.dgram_unknown.fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            // Media keeps the link from looking idle.
+            // Media keeps the link from looking idle, and proves the peer lives.
             if let Some(rec) = t.by_handle.get_mut(&h) {
                 rec.last = Instant::now();
+                rec.last_in = Some(rec.last);
             }
             h
         };
@@ -987,6 +1008,7 @@ impl Inner {
                 return;
             };
             rec.last = Instant::now();
+            rec.last_in = Some(rec.last);
             let first = !rec.up_sent;
             rec.up_sent = true;
             (
@@ -1011,6 +1033,48 @@ impl Inner {
                 bytes,
             })
             .await;
+        }
+    }
+
+    /// Feed one send's outcome to the stall guard and act on its verdict.
+    ///
+    /// A dead link whose peer was heard from within two seconds is held: it
+    /// is reaching us, so the run starts over (its clock does not). Any other
+    /// dead link is closed, so the next dial opens a fresh one. (A link moved
+    /// onto a punched path would first go back to its relayed path; that call
+    /// does not exist in the layer yet, so it is closed.)
+    async fn observe_stall(
+        &self,
+        link: LinkHandle,
+        id: LinkId,
+        landing: ChannelLanding,
+        started: std::time::Instant,
+    ) {
+        let delivered = self.node.link_stats(&id).map(|s| s.bytes_delivered());
+        let verdict = self
+            .stall
+            .observe(*id.as_bytes(), landing, delivered, started, |l| {
+                self.node.link_is_established(&LinkId::new(*l))
+            });
+        if !matches!(verdict, StallVerdict::Dead { .. }) {
+            return;
+        }
+        let alive = lock(&self.table)
+            .by_handle
+            .get(&link.0)
+            .and_then(|r| r.last_in)
+            .is_some_and(|t| t.elapsed() < PEER_ALIVE_FOR_STALL);
+        if alive {
+            self.stall.hold(id.as_bytes());
+            self.counters.stall_held.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.counters.stalled.fetch_add(1, Ordering::Relaxed);
+        let removed = lock(&self.table).remove(&id);
+        self.stall.forget(id.as_bytes());
+        let _ = self.node.close_link(&id).await;
+        if removed.is_some() {
+            self.emit(LinkEvent::Closed { link }).await;
         }
     }
 
@@ -1121,30 +1185,60 @@ impl LinkLayer for RnsLink {
         let handle: NodeLink = self.inner.node.link_handle(&id);
         // One message at a time per link: fragments of two never interleave.
         let _turn = gate.lock().await;
-        for frag in &fragments {
+        if self.inner.stall.is_dead(id.as_bytes()) {
+            return Err(LinkError::Closed);
+        }
+        let started = std::time::Instant::now();
+        let seam = self.inner.stall_seam.load(Ordering::Relaxed);
+        let mut landed = 0usize;
+        let mut result = Ok(());
+        for (i, frag) in fragments.iter().enumerate() {
             let slow = self.inner.fragment_delay_ms.load(Ordering::Relaxed);
             if slow > 0 {
                 tokio::time::sleep(Duration::from_millis(slow)).await;
             }
-            match tokio::time::timeout(FRAGMENT_SEND_TIMEOUT, handle.send(frag)).await {
-                Ok(Ok(())) => {
+            let forced = seam == 1 || (seam == 2 && i >= 1);
+            let step = if forced {
+                Err(LinkError::SendStalled)
+            } else {
+                match tokio::time::timeout(FRAGMENT_SEND_TIMEOUT, handle.send(frag)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) => Err(LinkError::Closed),
+                    Err(_) => Err(LinkError::SendStalled),
+                }
+            };
+            match step {
+                Ok(()) => {
+                    landed += 1;
                     // A landed fragment is traffic: a long message is never
                     // reaped as idle part-way through.
                     if let Some(rec) = lock(&self.inner.table).by_handle.get_mut(&link.0) {
                         rec.last = Instant::now();
                     }
                 }
-                Ok(Err(_)) => return Err(LinkError::Closed),
-                Err(_) => return Err(LinkError::SendStalled),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
             }
         }
-        Ok(())
+        // What this send said about the peer: any fragment landing ends a
+        // stall run; none landing because the window never opened extends it;
+        // a local refusal says nothing.
+        let landing = match (&result, landed) {
+            (_, 1..) | (Ok(()), _) => ChannelLanding::Landed,
+            (Err(LinkError::SendStalled), 0) => ChannelLanding::Starved,
+            (Err(_), 0) => ChannelLanding::Refused,
+        };
+        self.inner.observe_stall(link, id, landing, started).await;
+        result
     }
 
     async fn close(&self, link: LinkHandle) {
         let id = lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id);
         let Some(id) = id else { return };
         lock(&self.inner.table).remove(&id);
+        self.inner.stall.forget(id.as_bytes());
         let _ = self.inner.node.close_link(&id).await;
         self.inner.emit(LinkEvent::Closed { link }).await;
     }

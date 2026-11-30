@@ -787,3 +787,100 @@ async fn a_dial_with_a_path_held_waits_the_with_path_bound() {
     );
     assert!(took < Duration::from_secs(10), "{took:?}");
 }
+
+/// H11, test 23, property `DeadLinkDetectedWithin`: a link that lands nothing
+/// on three sends is closed (counted `link_stalled`, reported `Closed`), the
+/// stalled sends return `SendStalled`, a send on it after is refused, and the
+/// next dial opens a new link. The seam makes each send's window never open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_lands_nothing_on_three_sends_is_closed_and_the_next_dial_opens_a_new_one() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    p.a.inner.stall_seam.store(1, Ordering::Relaxed);
+    for n in 1..=3 {
+        let e = p.a.send(la, b"nobody hears".to_vec()).await.unwrap_err();
+        assert_eq!(e, LinkError::SendStalled, "send {n}");
+        if n < 3 {
+            assert!(in_table(&p.a, la), "alive after {n} zero-landing sends");
+        }
+    }
+    wait_for(&mut p.ea, "Closed at a", |e| {
+        matches!(e, LinkEvent::Closed { link } if link == la).then_some(())
+    })
+    .await;
+    assert_eq!(p.a.counters().stalled, 1);
+    assert_eq!(p.a.send(la, vec![1]).await.unwrap_err(), LinkError::Closed);
+    // The next dial opens a fresh link, and it works.
+    p.a.inner.stall_seam.store(0, Ordering::Relaxed);
+    let again =
+        p.a.dial(&Destination {
+            hash: p.b.own_destination(),
+        })
+        .await
+        .expect("a fresh dial");
+    assert_ne!(again, la);
+    p.a.send(again, b"hello again".to_vec()).await.unwrap();
+}
+
+/// H11, test 24, property `NoStallOnLandingLink`: a slow link that lands some
+/// fragments of every send is never closed, however many sends are slow. Each
+/// send returns `SendStalled` (the message is torn) but the link lives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_link_that_lands_some_fragments_of_every_send_is_never_closed() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    p.a.inner.stall_seam.store(2, Ordering::Relaxed);
+    for _ in 0..6 {
+        let e = p.a.send(la, vec![7; MAX_MESSAGE]).await.unwrap_err();
+        assert_eq!(e, LinkError::SendStalled);
+    }
+    assert!(in_table(&p.a, la), "the link lives");
+    assert_eq!(p.a.counters().stalled, 0);
+    assert!(p.ea.try_recv().is_err(), "no Closed");
+}
+
+/// H11, test 25, properties `NoStallOnLandingLink` and `nopeeralive`: a
+/// landed send resets the stall run (two zero sends, one landed, two more are
+/// not dead), and a message from the peer within two seconds holds a run that
+/// would be dead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landed_send_resets_the_stall_run_and_a_message_from_the_peer_holds_it() {
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    let id = id_of(&p.a, la);
+    let zero = |a: &RnsLink| a.inner.stall.zero_sends(id.as_bytes());
+    p.a.inner.stall_seam.store(1, Ordering::Relaxed);
+    for _ in 0..2 {
+        p.a.send(la, b"x".to_vec()).await.unwrap_err();
+    }
+    assert_eq!(zero(&p.a), 2);
+    p.a.inner.stall_seam.store(0, Ordering::Relaxed);
+    p.a.send(la, b"lands".to_vec()).await.unwrap();
+    assert_eq!(zero(&p.a), 0, "a landed send ends the run");
+    // The peer's delivery proof for that send must have arrived before the
+    // next run begins: a proof landing later is progress, and restarts a run
+    // (correctly), which would make this test race.
+    until("the landed send to be acknowledged", || {
+        p.a.inner
+            .node
+            .link_stats(&id)
+            .is_some_and(|s| s.tx_ring_size() == 0)
+    })
+    .await;
+    p.a.inner.stall_seam.store(1, Ordering::Relaxed);
+    for _ in 0..2 {
+        p.a.send(la, b"x".to_vec()).await.unwrap_err();
+    }
+    assert!(in_table(&p.a, la), "two more are not three in a run");
+    // Now the peer speaks, then three zero sends inside two seconds: held.
+    p.b.send(lb, b"i am here".to_vec()).await.unwrap();
+    wait_for(&mut p.ea, "the peer's message", |e| {
+        matches!(e, LinkEvent::Data { .. }).then_some(())
+    })
+    .await;
+    p.a.send(la, b"x".to_vec()).await.unwrap_err();
+    assert!(in_table(&p.a, la), "held: the peer was heard from just now");
+    let c = p.a.counters();
+    assert_eq!((c.stalled, c.stall_held), (0, 1));
+    assert_eq!(zero(&p.a), 0, "the held run's count starts over");
+}
