@@ -482,6 +482,37 @@ impl Pacer {
         self.budget.rate_bps()
     }
 
+    /// Set or clear the carrier's claimed rate: `R` stays under it and a
+    /// budget is in force whenever one is claimed ([`BudgetCore::set_ceiling`]).
+    pub fn set_ceiling(&mut self, now_ms: u64, ceiling: Option<f64>) {
+        self.budget.set_ceiling(now_ms, ceiling);
+    }
+
+    /// Take every queued unit out (the link closed): audio, video, bulk, then
+    /// blob, each in its queue order. Nothing is sent or counted; the caller
+    /// releases the tickets of what it gets back.
+    pub fn drain_all(&mut self) -> Vec<Queued> {
+        self.bulk_paid = 0.0;
+        self.blob_paid = 0.0;
+        self.bulk_run = 0;
+        let mut out: Vec<Queued> = Vec::new();
+        out.extend(self.audio.drain(..));
+        out.extend(self.video.drain(..));
+        out.extend(self.bulk.drain(..));
+        out.extend(self.blob.drain(..));
+        out
+    }
+
+    /// The path changed: forget the old path's estimate (a fresh budget, the
+    /// paid-so-far of the heads cleared), keep the queues, and take the new
+    /// path's claim (`None` for no claim).
+    pub fn reset_budget(&mut self, now_ms: u64, ceiling: Option<f64>) {
+        self.budget = BudgetCore::default();
+        self.bulk_paid = 0.0;
+        self.blob_paid = 0.0;
+        self.budget.set_ceiling(now_ms, ceiling);
+    }
+
     /// What the rate leaves media after control (bits/s).
     #[must_use]
     pub fn media_bps(&self) -> Option<f64> {
@@ -1827,5 +1858,36 @@ mod tests {
         assert_eq!((sent + dropped, dropped), (200, stale));
         assert_eq!(gate.outstanding(), 0, "every ticket released");
         assert_eq!(pacer.stats().sent[4], u64::from(sent));
+    }
+
+    /// A path change takes the new claim and forgets the old estimate but
+    /// keeps the queues, and draining on a link's close hands back every
+    /// queued unit, class by class.
+    #[test]
+    fn a_path_change_keeps_the_queues_and_a_drain_returns_every_unit() {
+        let mut p = Pacer::new();
+        p.set_ceiling(0, Some(64_000.0));
+        assert_eq!(p.rate_bps(), Some(64_000.0));
+        let _ = p.offer(0, unit(Class::Control, 3_000, None));
+        for c in [Class::Audio, Class::Video, Class::Bulk, Class::Blob] {
+            assert_eq!(p.offer(0, unit(c, 100, None)), None);
+        }
+        p.reset_budget(5, Some(1_000_000.0));
+        assert_eq!(p.rate_bps(), Some(1_000_000.0));
+        for c in [Class::Audio, Class::Video, Class::Bulk, Class::Blob] {
+            assert_eq!(p.queued(c), 1, "{c:?}");
+        }
+        p.reset_budget(6, None);
+        assert_eq!(p.rate_bps(), None);
+        let d = p.drain_all();
+        let classes: Vec<Class> = d.iter().map(|q| q.class).collect();
+        assert_eq!(
+            classes,
+            [Class::Audio, Class::Video, Class::Bulk, Class::Blob]
+        );
+        for c in [Class::Audio, Class::Video, Class::Bulk, Class::Blob] {
+            assert_eq!(p.queued(c), 0);
+        }
+        assert!(p.drain_all().is_empty());
     }
 }
