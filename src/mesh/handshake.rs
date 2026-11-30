@@ -463,6 +463,18 @@ impl InitiatorHandshake {
         self.link.as_ref().map(InitiatorLink::key_phase)
     }
 
+    /// The link's handshake transcript hash (`h3`; `h3'` after a promotion):
+    /// the value the confirmation MACs cover and both ends hold alike. It is
+    /// the signing context of a join request (`super::join_proof`). `None`
+    /// before the link is keyed and after the handshake has closed.
+    #[must_use]
+    pub fn transcript(&self) -> Option<[u8; 32]> {
+        if self.closed {
+            return None;
+        }
+        self.link.as_ref().map(|l| *l.transcript_hash())
+    }
+
     fn guard(&self) -> Result<(), HandshakeError> {
         if self.closed {
             Err(HandshakeError::Closed)
@@ -642,6 +654,16 @@ impl ResponderHandshake {
     #[must_use]
     pub fn key_phase(&self) -> u8 {
         self.state.key_phase()
+    }
+
+    /// The link's handshake transcript hash (`h3`; `h3'` after a promotion),
+    /// equal to the initiator's. `None` once the handshake has closed.
+    #[must_use]
+    pub fn transcript(&self) -> Option<[u8; 32]> {
+        if self.closed {
+            return None;
+        }
+        Some(*self.state.transcript_hash())
     }
 
     /// Mutual, or first contact (mutual after a confirmed promotion).

@@ -5,9 +5,9 @@
 //! Edge only tells the host **which rows to re-read**:
 //!
 //! - an **event** ([`DecisionRowRef`] on [`DecisionRowSignal`]) when a
-//!   decision-relevant row is admitted through the replication choke, when
-//!   the bridge's own widener writes a widening, or when the host reports a
-//!   local write (`note_local_write`): local writes bypass the choke;
+//!   decision-relevant row is admitted through the replication choke, or when
+//!   the host reports a local write (`note_local_write`): local writes bypass
+//!   the choke;
 //! - a **cursor** ([`DecisionCursor`], persist's `(admitted_at,
 //!   attestation_id)` serve position) and [`decision_rows_since`], so the host
 //!   rebuilds after a suspend, a restart or a lagged receiver with the same
@@ -184,9 +184,9 @@ pub struct DecisionRowRef {
     pub scope_id: Option<String>,
     /// The proposal this row answers or completes, when the row names one: a
     /// reply's `references_attestation_id`, an objection's
-    /// `objects_to_attestation_id`, or (on a widening the bridge's widener
-    /// wrote) the proposal whose acceptance it seated. Set on a widening, it
-    /// marks the proposal/acceptance pair COMPLETE.
+    /// `objects_to_attestation_id`, or (on a widening) the proposal whose
+    /// acceptance it seated. Set on a widening, it marks the
+    /// proposal/acceptance pair COMPLETE.
     pub proposal_id: Option<String>,
     /// A resume point that INCLUDES this row: `decision_rows_since(cursor)`
     /// returns it (and possibly rows already seen; dedup by id).

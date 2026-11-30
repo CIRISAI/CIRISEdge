@@ -1,0 +1,553 @@
+//! The blob half of the in-memory store: bytes by address, a row's plan and
+//! citations, who may have what, and hooks that answer `Waiting`, `Defer` and
+//! `No` on demand.
+//!
+//! Plaintext is stored as given (a clear tier): the "stored" and the "plain"
+//! lengths of a chunk are equal. A test switch makes every blob verb answer
+//! [`PortError::Unavailable`], and nothing here has a default `Yes`.
+
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+
+use super::{Audience, MemStore};
+use crate::store_port::{
+    AdoptItem, AdoptOutcome, BlobId, BlobWriter, ChunkEntry, Holders, MayServe, PeerRef, PlanHead,
+    PlanStep, PortError, Published, ReadAnswer, RefusalName, RowId, WaitKind, WriteOutcome,
+    MAX_ADOPT_ITEMS, MAX_HAS_BLOBS,
+};
+
+/// The retry hint the mem store gives under pressure.
+pub const MEM_PRESSURE_RETRY_MS: u32 = 1_000;
+
+struct BlobRow {
+    chunks: Vec<ChunkEntry>,
+    audience: Audience,
+}
+
+struct Writer {
+    declared: u64,
+    parts: BTreeMap<u32, Vec<u8>>,
+}
+
+#[derive(Default)]
+pub(super) struct BlobState {
+    unavailable: bool,
+    pressure: bool,
+    blobs: HashMap<BlobId, Arc<[u8]>>,
+    rows: HashMap<RowId, BlobRow>,
+    withdrawn: BTreeSet<RowId>,
+    holders: HashMap<RowId, Holders>,
+    owed: BTreeSet<RowId>,
+    received: HashMap<RowId, Vec<PeerRef>>,
+    plan_hooks: HashMap<RowId, PlanStep>,
+    serve_hooks: HashMap<RowId, MayServe>,
+    adopt_queue: HashMap<RowId, VecDeque<AdoptOutcome>>,
+    writers: HashMap<u64, Writer>,
+    next_writer: u64,
+}
+
+fn sha(bytes: &[u8]) -> BlobId {
+    BlobId(Sha256::digest(bytes).into())
+}
+
+fn name(s: &str) -> RefusalName {
+    RefusalName::new(s)
+}
+
+fn len32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn down() -> PortError {
+    PortError::Unavailable("blob store switched off by the test".into())
+}
+
+impl MemStore {
+    /// Make every blob verb answer [`PortError::Unavailable`] (or answer again).
+    pub fn set_blob_unavailable(&self, on: bool) {
+        self.lock().blob.unavailable = on;
+    }
+
+    /// Storage pressure: serve, accept and write answer `Defer`, never `No`.
+    pub fn set_blob_pressure(&self, on: bool) {
+        self.lock().blob.pressure = on;
+    }
+
+    /// Declare `row` a file of these chunks, cited by `row`, receivable by
+    /// `audience`. When `held` the bytes are stored too. Returns the chunk ids.
+    pub fn set_blob_row(
+        &self,
+        row: RowId,
+        chunks: &[Arc<[u8]>],
+        audience: Audience,
+        held: bool,
+    ) -> Vec<BlobId> {
+        let mut g = self.lock();
+        let mut entries = Vec::new();
+        for (i, c) in chunks.iter().enumerate() {
+            let id = sha(c);
+            entries.push(ChunkEntry {
+                seq: len32(i),
+                id,
+                stored_len: len32(c.len()),
+                plain_len: len32(c.len()),
+            });
+            if held {
+                g.blob.blobs.insert(id, Arc::clone(c));
+            }
+        }
+        let ids = entries.iter().map(|e| e.id).collect();
+        g.blob.rows.insert(
+            row,
+            BlobRow {
+                chunks: entries,
+                audience,
+            },
+        );
+        ids
+    }
+
+    /// Forget the bytes of blob `id` (as after an eviction), keeping the plan.
+    pub fn drop_blob(&self, id: &BlobId) {
+        self.lock().blob.blobs.remove(id);
+    }
+
+    /// Withdraw `row`: it is served and planned `No("withdrawn")` from now on.
+    pub fn withdraw_blob_row(&self, row: RowId) {
+        self.lock().blob.withdrawn.insert(row);
+    }
+
+    /// What `holders_of(row)` answers.
+    pub fn set_holders(&self, row: RowId, holders: Holders) {
+        self.lock().blob.holders.insert(row, holders);
+    }
+
+    /// Mark `row` as owed bytes this node does not hold.
+    pub fn set_owed(&self, row: RowId, owed: bool) {
+        let mut g = self.lock();
+        if owed {
+            g.blob.owed.insert(row);
+        } else {
+            g.blob.owed.remove(&row);
+        }
+    }
+
+    /// What `received_by(row)` answers.
+    pub fn set_received_by(&self, row: RowId, nodes: Vec<PeerRef>) {
+        self.lock().blob.received.insert(row, nodes);
+    }
+
+    /// Force `blob_plan(row)` to answer this, whatever the row holds.
+    pub fn set_plan_hook(&self, row: RowId, step: Option<PlanStep>) {
+        let mut g = self.lock();
+        match step {
+            Some(s) => g.blob.plan_hooks.insert(row, s),
+            None => g.blob.plan_hooks.remove(&row),
+        };
+    }
+
+    /// Force `may_serve_blob(_, row, _)` to answer this.
+    pub fn set_serve_hook(&self, row: RowId, answer: Option<MayServe>) {
+        let mut g = self.lock();
+        match answer {
+            Some(a) => g.blob.serve_hooks.insert(row, a),
+            None => g.blob.serve_hooks.remove(&row),
+        };
+    }
+
+    /// Queue what the next adopt of an item for `row` answers (before the
+    /// store's own checks): `Held`, `Defer`, `Refused`.
+    pub fn queue_adopt_outcome(&self, row: RowId, outcome: AdoptOutcome) {
+        self.lock()
+            .blob
+            .adopt_queue
+            .entry(row)
+            .or_default()
+            .push_back(outcome);
+    }
+
+    /// The ids of the blobs held, sorted.
+    pub fn held_blobs(&self) -> Vec<BlobId> {
+        let mut v: Vec<BlobId> = self.lock().blob.blobs.keys().copied().collect();
+        v.sort();
+        v
+    }
+
+    /// Writers begun and not finished or aborted.
+    pub fn open_writers(&self) -> usize {
+        self.lock().blob.writers.len()
+    }
+
+    // ---- the verbs, called by the trait impl
+
+    pub(super) fn b_plan(&self, row: &RowId) -> Result<PlanStep, PortError> {
+        let g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if let Some(h) = g.blob.plan_hooks.get(row) {
+            return Ok(h.clone());
+        }
+        if g.blob.withdrawn.contains(row) {
+            return Ok(PlanStep::No(name("withdrawn")));
+        }
+        if g.blob.pressure {
+            return Ok(PlanStep::Defer {
+                retry_after_ms: MEM_PRESSURE_RETRY_MS,
+            });
+        }
+        let Some(r) = g.blob.rows.get(row) else {
+            return Ok(PlanStep::Waiting(WaitKind::MissingRow(*row)));
+        };
+        let stored: u64 = r.chunks.iter().map(|c| u64::from(c.stored_len)).sum();
+        let plain: u64 = r.chunks.iter().map(|c| u64::from(c.plain_len)).sum();
+        let root = match r.chunks.as_slice() {
+            [one] => one.id,
+            many => {
+                let mut h = Sha256::new();
+                for c in many {
+                    h.update(c.id.0);
+                }
+                BlobId(h.finalize().into())
+            }
+        };
+        Ok(PlanStep::Ready(PlanHead {
+            root,
+            chunks: len32(r.chunks.len()),
+            plain_len: plain,
+            stored_len: stored,
+        }))
+    }
+
+    pub(super) fn b_chunks(
+        &self,
+        row: &RowId,
+        from_seq: u32,
+        limit: u32,
+    ) -> Result<Vec<ChunkEntry>, PortError> {
+        let g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        Ok(g.blob.rows.get(row).map_or_else(Vec::new, |r| {
+            r.chunks
+                .iter()
+                .filter(|c| c.seq >= from_seq)
+                .take(usize::try_from(limit).unwrap_or(usize::MAX))
+                .copied()
+                .collect()
+        }))
+    }
+
+    pub(super) fn b_holders(&self, row: &RowId) -> Result<Holders, PortError> {
+        let g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        Ok(g.blob.holders.get(row).cloned().unwrap_or_else(|| {
+            if g.blob.rows.contains_key(row) {
+                Holders::Peers(Vec::new())
+            } else {
+                Holders::Waiting(WaitKind::MissingRow(*row))
+            }
+        }))
+    }
+
+    pub(super) fn b_has(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        let g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if ids.len() > MAX_HAS_BLOBS {
+            return Err(PortError::Unavailable(
+                "has_blobs: more ids than the port takes in one ask".into(),
+            ));
+        }
+        Ok(ids.iter().map(|i| g.blob.blobs.contains_key(i)).collect())
+    }
+
+    pub(super) fn b_may_serve(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+        id: &BlobId,
+    ) -> Result<MayServe, PortError> {
+        let mut g = self.lock();
+        g.counters.may_serve_asks += 1;
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if let Some(h) = g.blob.serve_hooks.get(row) {
+            return Ok(h.clone());
+        }
+        if g.blob.pressure {
+            return Ok(MayServe::Defer {
+                retry_after_ms: MEM_PRESSURE_RETRY_MS,
+            });
+        }
+        if g.blob.withdrawn.contains(row) {
+            return Ok(MayServe::No(name("withdrawn")));
+        }
+        let Some(r) = g.blob.rows.get(row) else {
+            return Ok(MayServe::Waiting(WaitKind::MissingRow(*row)));
+        };
+        // The row must cite the blob: a row about other content cannot lend
+        // these bytes, even to a peer that may have that row.
+        let Some(entry) = r.chunks.iter().find(|c| c.id == *id) else {
+            return Ok(MayServe::No(name("not-cited")));
+        };
+        let may = match &r.audience {
+            Audience::Everyone => true,
+            Audience::Keys(k) => k.contains(peer),
+        };
+        if !may {
+            return Ok(MayServe::No(name("not-in-audience")));
+        }
+        if !g.blob.blobs.contains_key(id) {
+            return Ok(MayServe::No(name("not-held")));
+        }
+        Ok(MayServe::Yes {
+            stored_len: entry.stored_len,
+        })
+    }
+
+    pub(super) fn b_get(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
+        let g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        Ok(g.blob.blobs.get(id).cloned())
+    }
+
+    pub(super) fn b_adopt(
+        &self,
+        row: &RowId,
+        items: &[AdoptItem],
+    ) -> Result<Vec<AdoptOutcome>, PortError> {
+        let mut g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if items.len() > MAX_ADOPT_ITEMS {
+            return Err(PortError::Unavailable(
+                "adopt_blobs: more items than the port takes in one call".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            if let Some(q) = g
+                .blob
+                .adopt_queue
+                .get_mut(row)
+                .and_then(VecDeque::pop_front)
+            {
+                out.push(q);
+                continue;
+            }
+            if g.blob.pressure {
+                out.push(AdoptOutcome::Defer {
+                    retry_after_ms: MEM_PRESSURE_RETRY_MS,
+                });
+                continue;
+            }
+            if sha(&it.bytes) != it.id {
+                out.push(AdoptOutcome::Mismatch);
+                continue;
+            }
+            let Some(r) = g.blob.rows.get(row) else {
+                out.push(AdoptOutcome::Refused {
+                    name: name("row_not_held"),
+                    retryable: true,
+                });
+                continue;
+            };
+            if !r.chunks.iter().any(|c| c.id == it.id) {
+                out.push(AdoptOutcome::Refused {
+                    name: name("not_cited"),
+                    retryable: false,
+                });
+                continue;
+            }
+            match g.blob.blobs.entry(it.id) {
+                Entry::Occupied(_) => out.push(AdoptOutcome::AlreadyHeld),
+                Entry::Vacant(v) => {
+                    v.insert(Arc::clone(&it.bytes));
+                    out.push(AdoptOutcome::Admitted);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn b_owed(
+        &self,
+        after: Option<RowId>,
+        limit: usize,
+    ) -> Result<Vec<RowId>, PortError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        let lower = after.map_or(Unbounded, Excluded);
+        Ok(g.blob
+            .owed
+            .range((lower, Unbounded))
+            .take(limit)
+            .copied()
+            .collect())
+    }
+
+    pub(super) fn b_read(
+        &self,
+        row: &RowId,
+        viewer: &PeerRef,
+        offset: u64,
+        len: u32,
+    ) -> Result<ReadAnswer, PortError> {
+        let g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if g.blob.withdrawn.contains(row) {
+            return Ok(ReadAnswer::No(name("withdrawn")));
+        }
+        let Some(r) = g.blob.rows.get(row) else {
+            return Ok(ReadAnswer::Waiting(WaitKind::MissingRow(*row)));
+        };
+        let may = match &r.audience {
+            Audience::Everyone => true,
+            Audience::Keys(k) => k.contains(viewer),
+        };
+        if !may {
+            return Ok(ReadAnswer::No(name("not-in-audience")));
+        }
+        let total: u64 = r.chunks.iter().map(|c| u64::from(c.plain_len)).sum();
+        let end = offset.saturating_add(u64::from(len)).min(total);
+        if offset >= end {
+            return Ok(ReadAnswer::Bytes(Vec::new()));
+        }
+        let mut out = Vec::new();
+        let mut start = 0u64;
+        let mut missing: Option<(u32, u32)> = None;
+        for c in &r.chunks {
+            let c_end = start + u64::from(c.plain_len);
+            if c_end > offset && start < end {
+                if let Some(b) = g.blob.blobs.get(&c.id) {
+                    let from = usize::try_from(offset.saturating_sub(start)).unwrap_or(0);
+                    let to = usize::try_from(end.min(c_end) - start).unwrap_or(0);
+                    if let Some(s) = b.get(from..to) {
+                        out.extend_from_slice(s);
+                    }
+                } else {
+                    missing = Some(missing.map_or((c.seq, c.seq + 1), |(a, _)| (a, c.seq + 1)));
+                }
+            }
+            start = c_end;
+        }
+        Ok(match missing {
+            Some((a, b)) => ReadAnswer::Absent { seqs: a..b },
+            None => ReadAnswer::Bytes(out),
+        })
+    }
+
+    pub(super) fn b_begin(
+        &self,
+        _ctx: &[u8],
+        declared_len: u64,
+    ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
+        let mut g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        let id = g.blob.next_writer;
+        g.blob.next_writer += 1;
+        g.blob.writers.insert(
+            id,
+            Writer {
+                declared: declared_len,
+                parts: BTreeMap::new(),
+            },
+        );
+        Ok(Ok(BlobWriter(id)))
+    }
+
+    pub(super) fn b_write(
+        &self,
+        w: BlobWriter,
+        seq: u32,
+        plaintext: &[u8],
+    ) -> Result<WriteOutcome, PortError> {
+        let mut g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if g.blob.pressure {
+            return Ok(WriteOutcome::Defer {
+                retry_after_ms: MEM_PRESSURE_RETRY_MS,
+            });
+        }
+        let Some(wr) = g.blob.writers.get_mut(&w.0) else {
+            return Ok(WriteOutcome::Refused(name("no_such_writer")));
+        };
+        wr.parts.insert(seq, plaintext.to_vec());
+        Ok(WriteOutcome::Ok)
+    }
+
+    pub(super) fn b_finish(
+        &self,
+        w: BlobWriter,
+    ) -> Result<Result<Published, RefusalName>, PortError> {
+        let mut g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        let Some(wr) = g.blob.writers.remove(&w.0) else {
+            return Ok(Err(name("no_such_writer")));
+        };
+        let read: u64 = wr.parts.values().map(|p| p.len() as u64).sum();
+        if read != wr.declared {
+            return Ok(Err(name("declared_length_mismatch")));
+        }
+        let mut root = Sha256::new();
+        for p in wr.parts.values() {
+            let id = sha(p);
+            root.update(id.0);
+            g.blob.blobs.insert(id, Arc::from(p.as_slice()));
+        }
+        let root = BlobId(root.finalize().into());
+        let mut d = Vec::new();
+        d.extend_from_slice(&root.0);
+        d.extend_from_slice(&read.to_be_bytes());
+        d.extend_from_slice(&len32(wr.parts.len()).to_be_bytes());
+        Ok(Ok(Published {
+            descriptor: Arc::from(d),
+            root,
+            plain_len: read,
+        }))
+    }
+
+    pub(super) fn b_abort(&self, w: BlobWriter) -> Result<(), PortError> {
+        let mut g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        g.blob.writers.remove(&w.0);
+        Ok(())
+    }
+
+    pub(super) fn b_received(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        let g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        Ok(g.blob.received.get(row).cloned().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+#[path = "blob/tests.rs"]
+mod tests;

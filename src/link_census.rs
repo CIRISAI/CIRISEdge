@@ -17,7 +17,7 @@
 //! - **`top_peers_by_bytes`**: the [`TOP_PEERS_EXPORTED`] heaviest peers by
 //!   wire bytes since process start, from a Space-Saving sketch
 //!   ([`TopPeers`], [`TOP_PEERS_TRACKED`] counters) fed from the E1 seal's
-//!   byte attribution (`crate::transport::link_seal`). A bounded LIST in the
+//!   byte attribution (`crate::mesh::seal`). A bounded LIST in the
 //!   bundle, keyed by the same salted hash, never a metric label
 //!   (WORKLOAD_ATTRIBUTION A8). The salt is random per process and never
 //!   leaves it, so an entry cannot be followed across a restart or matched
@@ -85,8 +85,7 @@ pub const LINK_CLASS_DIALLED: usize = 6;
 /// The `unidentified` slot of [`LINK_DURATION_CLASSES`].
 pub const LINK_CLASS_UNIDENTIFIED: usize = 7;
 
-/// The transports a Reticulum link can ride: every [`WireTransport`] but
-/// `http`, which has no links.
+/// The transports a Reticulum link can ride: every [`WireTransport`].
 pub const LINK_TRANSPORTS: [WireTransport; 10] = [
     WireTransport::Tcp,
     WireTransport::Udp,

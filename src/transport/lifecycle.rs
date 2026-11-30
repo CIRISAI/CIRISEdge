@@ -53,8 +53,7 @@
 //! (`spawn_interface`, `spawn_rnode_channel_interface` — a host-attached
 //! radio); the host re-attaches it after resume.
 //!
-//! Edge's own background loops (the durable outbound dispatcher, its sweeps,
-//! the blackhole pruner) are stopped by [`Edge::suspend`](crate::Edge::suspend)
+//! Edge's own background loops (the sweeps, the blackhole pruner) are stopped by [`Edge::suspend`](crate::Edge::suspend)
 //! and respawned by resume, through [`PausableTasks`].
 
 use std::future::Future;

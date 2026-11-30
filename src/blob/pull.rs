@@ -1,0 +1,2048 @@
+//! The pull core: every pull on the node.
+//!
+//! Pure: `now_ms` passed in, no I/O, every table bounded, randomness from a
+//! seeded xorshift. A thin driver runs the outputs against the store, the hub
+//! and the pacer and feeds the answers back. The receive path (a piece, a
+//! miss) is a memory append and never asks the store.
+//!
+//! # The rule (design B.8)
+//!
+//! **Only this node's own store ends a pull.** The pull ends in exactly two
+//! places: the store's plan answer `No`, and the store's final refusal of an
+//! adopt (`Refused { retryable: false }`). No frame from any peer can end a
+//! pull. A `CBMS` carries no reason, so there is no word to forge; a holder
+//! that misses everything is demoted for the pull, and a pull with no holder
+//! PARKS on `NoHolder`. The old code ended a pull everywhere on one holder's
+//! unauthenticated "withdrawn" reply, so any holder could stop a member from
+//! ever receiving a file it was entitled to
+//! (`only_the_stores_answer_ends_a_pull`, property `OnlyOwnStoreEndsPull`,
+//! wrong variant `holdergone`).
+//!
+//! # Waits are never refusals
+//!
+//! A store `Waiting`, a store `Defer`, no holder, a held adopt and a queue for
+//! a slot are all PARKS. There is no "fetch failed" end and no bounded retry
+//! ladder that gives up (`WaitNeverRefusal`, wrong variant `ladder`).
+//!
+//! # Verification
+//!
+//! Each chunk is checked against the plan's hash (SHA-256 of the received
+//! bytes) before it is handed to the store; the store checks again on write.
+//! A hash mismatch strikes the holder and demotes it at once.
+//!
+//! # Silence is not a strike
+//!
+//! A timeout is silence: a live tag with no piece for `piece_silence_ms` is
+//! re-wanted once from the bytes held, and a holder with no answer to any
+//! live tag for `silence_windows` windows since its oldest unanswered want is
+//! retired for the pull (`PullProgressesWhileAnyHonestHolderAnswers`, wrong
+//! variant `timerstrike`: every timeout a strike).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ops::Range;
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+
+use super::wire::{BlobFrame, BlobWantEntry, MAX_BLOB_ENTRIES, MAX_BLOB_LEN};
+use super::{LinkFacts, RoomRef};
+use crate::mesh::frame::RowId as WireRowId;
+use crate::store_port::{
+    AdoptItem, AdoptOutcome, BlobId, ChunkEntry, Holders, PeerRef, PlanHead, PlanStep, RefusalName,
+    RowId, WaitKind, MAX_ADOPT_ITEMS, MAX_HAS_BLOBS,
+};
+
+/// A pull started when it was already pulling: it joined.
+pub const PULL_JOINED: &str = "blob_pull_joined";
+/// A pull refused because `max_parked` are held.
+pub const PULL_BUSY: &str = "blob_pull_busy";
+/// A piece or miss for a tag the book does not hold (cancelled, retired).
+pub const PULL_STALE: &str = "blob_pull_stale";
+/// A piece that repeated bytes already held.
+pub const PULL_DUPLICATE_PIECE: &str = "blob_pull_duplicate_piece";
+/// A piece past the bytes held: a piece was shed. The tag is re-wanted.
+pub const PULL_GAP: &str = "blob_pull_gap";
+/// A chunk whose bytes did not hash to the plan's id: the holder is demoted.
+pub const PULL_HASH_MISMATCH: &str = "blob_pull_hash_mismatch";
+/// A piece whose total is not the plan's length: the holder is demoted.
+pub const PULL_BAD_TOTAL: &str = "blob_pull_bad_total";
+/// The store's adopt said the bytes do not hash: the sender is demoted.
+pub const PULL_STORE_MISMATCH: &str = "blob_pull_store_mismatch";
+/// A holder demoted after `miss_limit` distinct blobs missed.
+pub const PULL_MISS_DEMOTED: &str = "blob_pull_miss_demoted";
+/// A holder retired for silence.
+pub const PULL_SILENT_RETIRED: &str = "blob_pull_silent_retired";
+/// A live tag re-wanted after silence.
+pub const PULL_REWANT_SILENCE: &str = "blob_pull_rewant_silence";
+/// A duplicate want sent in the endgame.
+pub const PULL_ENDGAME_DUP: &str = "blob_pull_endgame_dup";
+/// A holder not tracked because `max_holders` are.
+pub const PULL_HOLDERS_FULL: &str = "blob_pull_holders_full";
+/// A plan answer the store gave that the book cannot use (bad chunk list).
+pub const PULL_PLAN_UNUSABLE: &str = "blob_pull_plan_unusable";
+/// A chunk the plan lists that no frame can carry (over the blob limit).
+pub const PULL_CHUNK_OVER_WIRE: &str = "blob_pull_chunk_over_wire_limit";
+/// An adopt outcome for a batch the book does not hold.
+pub const PULL_STALE_BATCH: &str = "blob_pull_stale_batch";
+/// An adopt outcome that deferred or asked for a later retry.
+pub const PULL_ADOPT_RETRY: &str = "blob_pull_adopt_retry";
+
+/// The pull core's limits and delays.
+#[derive(Debug, Clone)]
+pub struct PullConfig {
+    /// Pulls fetching at once, node-wide.
+    pub max_pulls: usize,
+    /// Pulls parked on a wait or queued for a slot (row ids only).
+    pub max_parked: usize,
+    /// K: chunks in flight per pull.
+    pub chunks_in_flight: usize,
+    /// Bytes wanted, assembling and adopting per pull.
+    pub bytes_in_flight: u64,
+    /// Wants out per holder per pull.
+    pub per_holder: u32,
+    /// Live tags per link, all pulls together.
+    pub per_link_wants: usize,
+    /// Pending plus in flight at or under this: endgame.
+    pub endgame_threshold: usize,
+    /// Hash mismatches that demote a holder.
+    pub dishonest_strike_limit: u32,
+    /// Distinct blobs missed that demote a holder for the pull.
+    pub miss_limit: u32,
+    /// No piece on a live tag this long: re-want once.
+    pub piece_silence_ms: u64,
+    /// A holder is retired after this many windows of silence.
+    pub silence_windows: u32,
+    /// EWMA weight of the newest round-trip sample.
+    pub ewma_alpha: f64,
+    /// Chunks per adopt batch.
+    pub adopt_batch: usize,
+    /// Holders per pull.
+    pub max_holders: usize,
+    /// Chunk entries per plan page.
+    pub plan_page: u32,
+    /// First wait before a parked pull asks again without a mark.
+    pub park_backoff_min_ms: u64,
+    /// The longest a parked pull waits without a mark change.
+    pub park_backoff_max_ms: u64,
+}
+
+impl Default for PullConfig {
+    fn default() -> Self {
+        Self {
+            max_pulls: 4,
+            max_parked: 4096,
+            chunks_in_flight: 8,
+            bytes_in_flight: 8 * 1024 * 1024,
+            per_holder: 8,
+            per_link_wants: 32,
+            endgame_threshold: 2,
+            dishonest_strike_limit: 1,
+            miss_limit: 3,
+            piece_silence_ms: 10_000,
+            silence_windows: 3,
+            ewma_alpha: 0.3,
+            adopt_batch: 16,
+            max_holders: 64,
+            plan_page: 1024,
+            park_backoff_min_ms: 5_000,
+            park_backoff_max_ms: 300_000,
+        }
+    }
+}
+
+/// Who asked for the pull.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The host called `pull`.
+    Host,
+    /// The store listed the row as owed.
+    Owed,
+}
+
+/// What the book is told.
+#[derive(Debug)]
+pub enum PullIn<'a> {
+    /// Start (or join) the pull of this row's bytes.
+    Start {
+        /// The row.
+        row: RowId,
+        /// The room, for the hub's carrier choice.
+        room: Option<RoomRef>,
+        /// Who asked.
+        origin: Origin,
+    },
+    /// The store's answer to [`PullOut::AskPlan`].
+    Plan {
+        /// The row.
+        row: RowId,
+        /// The answer.
+        step: PlanStep,
+    },
+    /// The store's answer to [`PullOut::AskChunks`].
+    Chunks {
+        /// The row.
+        row: RowId,
+        /// The first seq asked for.
+        from_seq: u32,
+        /// The entries.
+        entries: Vec<ChunkEntry>,
+    },
+    /// The store's answer to [`PullOut::AskHolders`].
+    Holders {
+        /// The row.
+        row: RowId,
+        /// The answer.
+        answer: Holders,
+    },
+    /// The store's answer to [`PullOut::AskHas`]: after a restart, skip what is held.
+    Has {
+        /// The row.
+        row: RowId,
+        /// Each id asked and whether it is held.
+        held: Vec<(BlobId, bool)>,
+    },
+    /// A link to a peer came up (with facts) or went down (`None`).
+    Link {
+        /// The peer.
+        peer: PeerRef,
+        /// Its link's facts.
+        up: Option<LinkFacts>,
+    },
+    /// A `CBPC` arrived.
+    Piece {
+        /// The peer it came from.
+        from: PeerRef,
+        /// The want's tag.
+        tag: u32,
+        /// Where the piece starts.
+        offset: u32,
+        /// The blob's whole stored length.
+        total: u32,
+        /// The bytes.
+        bytes: &'a [u8],
+    },
+    /// A `CBMS` arrived. It carries no reason and ends nothing.
+    Miss {
+        /// The peer it came from.
+        from: PeerRef,
+        /// The tags not available.
+        tags: &'a [u32],
+        /// The server's hint (unused: the book never asks that holder for
+        /// that blob again in this pull).
+        retry_after_ms: u32,
+    },
+    /// The store's answer to [`PullOut::Adopt`].
+    Adopted {
+        /// The batch.
+        batch: u32,
+        /// One outcome per item, in order.
+        outcomes: Vec<AdoptOutcome>,
+    },
+    /// The reader wants these chunk positions first.
+    Prioritize {
+        /// The row.
+        row: RowId,
+        /// The chunk positions.
+        seqs: Range<u32>,
+    },
+    /// The port's change mark moved.
+    StoreChanged,
+    /// Time passed.
+    Tick,
+    /// The host cancelled the pull.
+    Cancel {
+        /// The row.
+        row: RowId,
+    },
+}
+
+/// Why a pull is parked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParkCause {
+    /// The store says a key, a grant or a row is not held yet.
+    Waiting(WaitKind),
+    /// No holder can be asked now.
+    NoHolder,
+    /// The store says not now.
+    Deferred {
+        /// The store's hint.
+        retry_after_ms: u32,
+    },
+    /// Waiting for one of the `max_pulls` fetching slots.
+    Queued,
+}
+
+/// What a pull tells its host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullEvent {
+    /// The plan is known.
+    Planned {
+        /// How many chunks.
+        chunks: u32,
+        /// The plaintext length.
+        plain_len: u64,
+    },
+    /// The pull waits. Not a failure.
+    Parked(ParkCause),
+    /// The pull is moving again.
+    Resumed,
+    /// Chunks held so far.
+    Progress {
+        /// Chunks held.
+        chunks_held: u32,
+        /// Chunks in the file.
+        chunks: u32,
+        /// Stored bytes held.
+        bytes_held: u64,
+        /// The plaintext length.
+        plain_len: u64,
+    },
+    /// Every chunk is held.
+    Complete {
+        /// The address of the root blob.
+        root: BlobId,
+    },
+    /// The pull ended: the node's own store said so.
+    Ended(RefusalName),
+}
+
+/// What the book asks for.
+#[derive(Debug)]
+pub enum PullOut {
+    /// Ask the store `blob_plan(row)`.
+    AskPlan(RowId),
+    /// Ask the store `plan_chunks(row, from_seq, limit)`.
+    AskChunks {
+        /// The row.
+        row: RowId,
+        /// The first seq.
+        from_seq: u32,
+        /// The page size.
+        limit: u32,
+    },
+    /// Ask the store `holders_of(row)`.
+    AskHolders(RowId),
+    /// Ask the store `has_blobs(ids)` (at most 1,024).
+    AskHas {
+        /// The row.
+        row: RowId,
+        /// The ids.
+        ids: Vec<BlobId>,
+    },
+    /// Open a link to this holder (the hub chooses identity or scoped).
+    WantLink {
+        /// The holder.
+        peer: PeerRef,
+        /// The room, if any.
+        room: Option<RoomRef>,
+    },
+    /// Send a blob frame as `Class::Control`.
+    Send {
+        /// The peer.
+        to: PeerRef,
+        /// The frame (`CBWT` or `CBCN`).
+        frame: BlobFrame,
+    },
+    /// Hand verified chunks to the store.
+    Adopt {
+        /// The batch, echoed in [`PullIn::Adopted`].
+        batch: u32,
+        /// The row.
+        row: RowId,
+        /// The items, at most 16.
+        items: Vec<AdoptItem>,
+    },
+    /// Tell the host.
+    Event {
+        /// The row.
+        row: RowId,
+        /// The event.
+        ev: PullEvent,
+    },
+    /// A pull was refused because `max_parked` are held.
+    Busy(RowId),
+    /// Call again with a `Tick` at this time.
+    WakeAt(u64),
+    /// Count this token.
+    Count(&'static str),
+}
+
+/// Where a pull is, for the driver and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullState {
+    /// Waiting for a fetching slot.
+    Queued,
+    /// Fetching.
+    Active,
+    /// Waiting on something. Not a failure.
+    Parked(ParkCause),
+}
+
+// ------------------------------------------------------------- internals
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Unchecked,
+    Open,
+    Verified,
+    Adopting(u32),
+    Retry,
+}
+
+struct Chunk {
+    id: BlobId,
+    stored_len: Option<u32>,
+    stage: Stage,
+    wants: Vec<(PeerRef, u32)>,
+    bytes: Option<Arc<[u8]>>,
+    from: Option<PeerRef>,
+    retry_until: u64,
+    attempts: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParkAsk {
+    Plan,
+    Holders,
+    Completion,
+}
+
+struct Park {
+    cause: ParkCause,
+    ask: ParkAsk,
+    retry_at: u64,
+    backoff: u64,
+}
+
+enum PState {
+    Queued,
+    Active,
+    Parked(Park),
+}
+
+struct Holder {
+    hard: bool,
+    soft: bool,
+    strikes: u32,
+    missed: BTreeSet<BlobId>,
+    ewma: Option<f64>,
+    in_flight: u32,
+    pending_since: Option<u64>,
+    listed: bool,
+}
+
+impl Holder {
+    fn demoted(&self) -> bool {
+        self.hard || self.soft
+    }
+}
+
+#[allow(clippy::struct_excessive_bools)]
+struct Pull {
+    room: Option<RoomRef>,
+    #[allow(dead_code)]
+    origin: Origin,
+    state: PState,
+    head: Option<PlanHead>,
+    announced: bool,
+    manifest: bool,
+    chunks: BTreeMap<u32, Chunk>,
+    next_plan_seq: u32,
+    awaiting_plan: bool,
+    awaiting_chunks: bool,
+    awaiting_holders: bool,
+    awaiting_has: usize,
+    held_chunks: u32,
+    held_bytes: u64,
+    completion_wait: Option<WaitKind>,
+    holders: BTreeMap<PeerRef, Holder>,
+    holders_known: bool,
+    prio: Vec<Range<u32>>,
+    batch_out: Option<u32>,
+    parked_announced: bool,
+}
+
+struct LinkEntry {
+    facts: LinkFacts,
+    live: usize,
+    next_tag: u32,
+}
+
+struct TagState {
+    row: RowId,
+    seq: u32,
+    id: BlobId,
+    got: u32,
+    buf: Vec<u8>,
+    total: Option<u32>,
+    sent_ms: u64,
+    last_ms: u64,
+    rewanted: bool,
+    gap_asked: Option<u32>,
+    first_piece: bool,
+}
+
+/// The pull core. See the module docs.
+pub struct PullBook {
+    cfg: PullConfig,
+    rng: u64,
+    now: u64,
+    pulls: BTreeMap<RowId, Pull>,
+    queue: VecDeque<RowId>,
+    links: HashMap<PeerRef, LinkEntry>,
+    tags: HashMap<(PeerRef, u32), TagState>,
+    batches: HashMap<u32, (RowId, Vec<u32>)>,
+    next_batch: u32,
+}
+
+fn wire_row(row: &RowId) -> WireRowId {
+    WireRowId(row.0)
+}
+
+fn sha(bytes: &[u8]) -> BlobId {
+    BlobId(Sha256::digest(bytes).into())
+}
+
+impl PullBook {
+    /// A book with these limits and this seed for tie-breaks.
+    #[must_use]
+    pub fn new(cfg: PullConfig, seed: u64) -> Self {
+        Self {
+            cfg,
+            rng: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
+            now: 0,
+            pulls: BTreeMap::new(),
+            queue: VecDeque::new(),
+            links: HashMap::new(),
+            tags: HashMap::new(),
+            batches: HashMap::new(),
+            next_batch: 0,
+        }
+    }
+
+    /// Where `row`'s pull is, if it is pulling.
+    #[must_use]
+    pub fn state_of(&self, row: &RowId) -> Option<PullState> {
+        self.pulls.get(row).map(|p| match &p.state {
+            PState::Queued => PullState::Queued,
+            PState::Active => PullState::Active,
+            PState::Parked(k) => PullState::Parked(k.cause.clone()),
+        })
+    }
+
+    /// Pulls tracked (fetching, parked and queued).
+    #[must_use]
+    pub fn pull_count(&self) -> usize {
+        self.pulls.len()
+    }
+
+    /// Live wants across the node.
+    #[must_use]
+    pub fn live_tags(&self) -> usize {
+        self.tags.len()
+    }
+
+    /// Live wants to one peer.
+    #[must_use]
+    pub fn live_tags_to(&self, peer: &PeerRef) -> usize {
+        self.links.get(peer).map_or(0, |l| l.live)
+    }
+
+    /// Chunks of `row` held so far.
+    #[must_use]
+    pub fn chunks_held(&self, row: &RowId) -> u32 {
+        self.pulls.get(row).map_or(0, |p| p.held_chunks)
+    }
+
+    /// Chunk table entries held in memory for `row`.
+    #[must_use]
+    pub fn table_len(&self, row: &RowId) -> usize {
+        self.pulls.get(row).map_or(0, |p| p.chunks.len())
+    }
+
+    /// Holders tracked for `row`.
+    #[must_use]
+    pub fn holders_len(&self, row: &RowId) -> usize {
+        self.pulls.get(row).map_or(0, |p| p.holders.len())
+    }
+
+    /// Whether `peer` is demoted for `row`.
+    #[must_use]
+    pub fn demoted(&self, row: &RowId, peer: &PeerRef) -> bool {
+        self.pulls
+            .get(row)
+            .and_then(|p| p.holders.get(peer))
+            .is_some_and(Holder::demoted)
+    }
+
+    /// When the book next needs a `Tick`.
+    #[must_use]
+    pub fn poll_timeout(&self) -> Option<u64> {
+        let mut at: Option<u64> = None;
+        let mut note = |t: u64| at = Some(at.map_or(t, |a| a.min(t)));
+        let silence = self.cfg.piece_silence_ms;
+        for p in self.pulls.values() {
+            if let PState::Parked(k) = &p.state {
+                note(k.retry_at);
+            }
+            for c in p.chunks.values() {
+                if c.stage == Stage::Retry {
+                    note(c.retry_until);
+                }
+            }
+            for h in p.holders.values() {
+                if h.in_flight > 0 {
+                    if let Some(t) = h.pending_since {
+                        note(t + u64::from(self.cfg.silence_windows) * silence);
+                    }
+                }
+            }
+        }
+        for t in self.tags.values() {
+            if !t.rewanted {
+                note(t.sent_ms.max(t.last_ms) + silence);
+            }
+        }
+        at
+    }
+
+    fn rand(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    /// Feed one input; outputs are appended to `out`.
+    pub fn handle(&mut self, now_ms: u64, input: PullIn<'_>, out: &mut Vec<PullOut>) {
+        self.now = self.now.max(now_ms);
+        match input {
+            PullIn::Start { row, room, origin } => self.start(row, room, origin, out),
+            PullIn::Plan { row, step } => self.plan(row, step, out),
+            PullIn::Chunks {
+                row,
+                from_seq,
+                entries,
+            } => self.chunk_page(row, from_seq, &entries, out),
+            PullIn::Holders { row, answer } => self.holders(row, answer, out),
+            PullIn::Has { row, held } => self.has(row, &held, out),
+            PullIn::Link { peer, up } => self.link(&peer, up, out),
+            PullIn::Piece {
+                from,
+                tag,
+                offset,
+                total,
+                bytes,
+            } => self.piece(&from, tag, offset, total, bytes, out),
+            PullIn::Miss { from, tags, .. } => self.miss(&from, tags, out),
+            PullIn::Adopted { batch, outcomes } => self.adopted(batch, outcomes, out),
+            PullIn::Prioritize { row, seqs } => {
+                if let Some(p) = self.pulls.get_mut(&row) {
+                    p.prio.push(seqs);
+                    let n = p.prio.len();
+                    if n > 8 {
+                        p.prio.drain(..n - 8);
+                    }
+                }
+            }
+            PullIn::StoreChanged => self.store_changed(out),
+            PullIn::Tick => self.timers(out),
+            PullIn::Cancel { row } => self.cancel(&row, out),
+        }
+        self.settle(out);
+        if let Some(at) = self.poll_timeout() {
+            out.push(PullOut::WakeAt(at));
+        }
+    }
+
+    // ---- slots and parking
+
+    fn active_count(&self) -> usize {
+        self.pulls
+            .values()
+            .filter(|p| matches!(p.state, PState::Active))
+            .count()
+    }
+
+    fn event(row: RowId, ev: PullEvent, out: &mut Vec<PullOut>) {
+        out.push(PullOut::Event { row, ev });
+    }
+
+    fn start(&mut self, row: RowId, room: Option<RoomRef>, origin: Origin, out: &mut Vec<PullOut>) {
+        if self.pulls.contains_key(&row) {
+            out.push(PullOut::Count(PULL_JOINED));
+            return;
+        }
+        let waiting = self
+            .pulls
+            .values()
+            .filter(|p| !matches!(p.state, PState::Active))
+            .count();
+        if self.pulls.len() >= self.cfg.max_pulls + self.cfg.max_parked
+            || waiting >= self.cfg.max_parked && self.active_count() >= self.cfg.max_pulls
+        {
+            out.push(PullOut::Count(PULL_BUSY));
+            out.push(PullOut::Busy(row));
+            return;
+        }
+        self.pulls.insert(
+            row,
+            Pull {
+                room,
+                origin,
+                state: PState::Queued,
+                head: None,
+                announced: false,
+                manifest: false,
+                chunks: BTreeMap::new(),
+                next_plan_seq: 0,
+                awaiting_plan: false,
+                awaiting_chunks: false,
+                awaiting_holders: false,
+                awaiting_has: 0,
+                held_chunks: 0,
+                held_bytes: 0,
+                completion_wait: None,
+                holders: BTreeMap::new(),
+                holders_known: false,
+                prio: Vec::new(),
+                batch_out: None,
+                parked_announced: false,
+            },
+        );
+        if self.active_count() < self.cfg.max_pulls {
+            self.activate(&row, out);
+        } else {
+            self.queue.push_back(row);
+            Self::event(row, PullEvent::Parked(ParkCause::Queued), out);
+            if let Some(p) = self.pulls.get_mut(&row) {
+                p.parked_announced = true;
+            }
+        }
+    }
+
+    /// Take a fetching slot: ask the plan and the holders.
+    fn activate(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
+        let Some(p) = self.pulls.get_mut(row) else {
+            return;
+        };
+        p.state = PState::Active;
+        if p.parked_announced {
+            p.parked_announced = false;
+            Self::event(*row, PullEvent::Resumed, out);
+        }
+        if p.head.is_none() && !p.awaiting_plan {
+            p.awaiting_plan = true;
+            out.push(PullOut::AskPlan(*row));
+        }
+        if !p.holders_known && !p.awaiting_holders {
+            p.awaiting_holders = true;
+            out.push(PullOut::AskHolders(*row));
+        }
+    }
+
+    /// Park `row` on a wait. Never a failure.
+    fn park(
+        &mut self,
+        row: &RowId,
+        cause: ParkCause,
+        ask: ParkAsk,
+        hint: Option<u64>,
+        out: &mut Vec<PullOut>,
+    ) {
+        let now = self.now;
+        let min = self.cfg.park_backoff_min_ms;
+        let Some(p) = self.pulls.get_mut(row) else {
+            return;
+        };
+        let (backoff, retry_at) = match (&p.state, hint) {
+            (_, Some(h)) => (min, now + h),
+            (PState::Parked(k), None) if k.ask == ask && k.cause == cause => {
+                (k.backoff, k.retry_at)
+            }
+            _ => (min, now + min),
+        };
+        let changed = !matches!(&p.state, PState::Parked(k) if k.cause == cause);
+        p.state = PState::Parked(Park {
+            cause: cause.clone(),
+            ask,
+            retry_at,
+            backoff,
+        });
+        if changed {
+            p.parked_announced = true;
+            Self::event(*row, PullEvent::Parked(cause), out);
+        }
+    }
+
+    /// A parked pull has what it waited for: take a slot, or queue for one.
+    fn resume(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
+        let Some(p) = self.pulls.get_mut(row) else {
+            return;
+        };
+        if !matches!(p.state, PState::Parked(_)) {
+            return;
+        }
+        if self
+            .pulls
+            .values()
+            .filter(|x| matches!(x.state, PState::Active))
+            .count()
+            < self.cfg.max_pulls
+        {
+            if let Some(p) = self.pulls.get_mut(row) {
+                p.state = PState::Active;
+                if p.parked_announced {
+                    p.parked_announced = false;
+                    Self::event(*row, PullEvent::Resumed, out);
+                }
+            }
+        } else if let Some(p) = self.pulls.get_mut(row) {
+            p.state = PState::Queued;
+            self.queue.push_back(*row);
+            Self::event(*row, PullEvent::Parked(ParkCause::Queued), out);
+        }
+    }
+
+    fn cancel(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
+        self.remove_pull(row, true, out);
+    }
+
+    /// Drop a pull, cancelling its live wants when `notify`.
+    fn remove_pull(&mut self, row: &RowId, notify: bool, out: &mut Vec<PullOut>) {
+        let keys: Vec<(PeerRef, u32)> = self
+            .tags
+            .iter()
+            .filter(|(_, t)| t.row == *row)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut cancels: BTreeMap<PeerRef, Vec<u32>> = BTreeMap::new();
+        for (peer, tag) in keys {
+            self.release_tag(&peer, tag);
+            cancels.entry(peer).or_default().push(tag);
+        }
+        if notify {
+            Self::flush_cancels(cancels, out);
+        }
+        self.batches.retain(|_, (r, _)| r != row);
+        self.queue.retain(|r| r != row);
+        self.pulls.remove(row);
+    }
+
+    fn flush_cancels(cancels: BTreeMap<PeerRef, Vec<u32>>, out: &mut Vec<PullOut>) {
+        for (to, mut tags) in cancels {
+            tags.sort_unstable();
+            for part in tags.chunks(MAX_BLOB_ENTRIES) {
+                out.push(PullOut::Send {
+                    to: to.clone(),
+                    frame: BlobFrame::Cancel {
+                        tags: part.to_vec(),
+                    },
+                });
+            }
+        }
+    }
+
+    /// The one place a live tag is released: tag table, link count, holder
+    /// count, and the chunk's want list.
+    fn release_tag(&mut self, peer: &PeerRef, tag: u32) -> Option<TagState> {
+        let t = self.tags.remove(&(peer.clone(), tag))?;
+        if let Some(l) = self.links.get_mut(peer) {
+            l.live = l.live.saturating_sub(1);
+        }
+        if let Some(p) = self.pulls.get_mut(&t.row) {
+            if let Some(h) = p.holders.get_mut(peer) {
+                h.in_flight = h.in_flight.saturating_sub(1);
+                if h.in_flight == 0 {
+                    h.pending_since = None;
+                }
+            }
+            if let Some(c) = p.chunks.get_mut(&t.seq) {
+                c.wants.retain(|(pp, tt)| !(pp == peer && *tt == tag));
+            }
+        }
+        Some(t)
+    }
+
+    // ---- the store's answers
+
+    fn plan(&mut self, row: RowId, step: PlanStep, out: &mut Vec<PullOut>) {
+        let Some(p) = self.pulls.get_mut(&row) else {
+            return;
+        };
+        p.awaiting_plan = false;
+        match step {
+            PlanStep::Ready(head) => {
+                if p.head.is_some() {
+                    // Already planned (a re-ask after a wait): the plan stands.
+                    if p.completion_wait.is_some() {
+                        p.completion_wait = None;
+                    }
+                } else {
+                    p.head = Some(head);
+                    p.manifest = false;
+                }
+                let was_parked = matches!(p.state, PState::Parked(_));
+                if !p.announced {
+                    p.announced = true;
+                    Self::event(
+                        row,
+                        PullEvent::Planned {
+                            chunks: head.chunks,
+                            plain_len: head.plain_len,
+                        },
+                        out,
+                    );
+                }
+                if was_parked {
+                    // Resume unless parked on holders that are still missing.
+                    let holders_wait = matches!(
+                        self.pulls.get(&row).map(|p| &p.state),
+                        Some(PState::Parked(k)) if k.cause == ParkCause::NoHolder
+                    );
+                    if !holders_wait {
+                        self.resume(&row, out);
+                    }
+                }
+            }
+            PlanStep::Fetch(ids) => {
+                p.manifest = true;
+                for (i, id) in ids.into_iter().take(64).enumerate() {
+                    let seq = u32::try_from(i).unwrap_or(u32::MAX);
+                    p.chunks.entry(seq).or_insert(Chunk {
+                        id,
+                        stored_len: None,
+                        stage: Stage::Unchecked,
+                        wants: Vec::new(),
+                        bytes: None,
+                        from: None,
+                        retry_until: 0,
+                        attempts: 0,
+                    });
+                }
+                let ids: Vec<BlobId> = p.chunks.values().map(|c| c.id).collect();
+                p.awaiting_has += 1;
+                out.push(PullOut::AskHas { row, ids });
+                let was_parked = matches!(p.state, PState::Parked(_));
+                if was_parked {
+                    self.resume(&row, out);
+                }
+            }
+            PlanStep::Waiting(kind) => {
+                self.park(&row, ParkCause::Waiting(kind), ParkAsk::Plan, None, out);
+            }
+            PlanStep::Defer { retry_after_ms } => {
+                self.park(
+                    &row,
+                    ParkCause::Deferred { retry_after_ms },
+                    ParkAsk::Plan,
+                    Some(u64::from(retry_after_ms)),
+                    out,
+                );
+            }
+            PlanStep::No(name) => {
+                // The ONLY refusal: the node's own store said so.
+                Self::event(row, PullEvent::Ended(name), out);
+                self.remove_pull(&row, true, out);
+            }
+        }
+    }
+
+    fn chunk_page(
+        &mut self,
+        row: RowId,
+        from_seq: u32,
+        entries: &[ChunkEntry],
+        out: &mut Vec<PullOut>,
+    ) {
+        let Some(p) = self.pulls.get_mut(&row) else {
+            return;
+        };
+        p.awaiting_chunks = false;
+        if from_seq != p.next_plan_seq || entries.is_empty() {
+            if from_seq == p.next_plan_seq {
+                // The store listed nothing for a page it should have: wait.
+                out.push(PullOut::Count(PULL_PLAN_UNUSABLE));
+                self.park(
+                    &row,
+                    ParkCause::Waiting(WaitKind::Other(Arc::from("plan_chunks"))),
+                    ParkAsk::Plan,
+                    None,
+                    out,
+                );
+            } else {
+                out.push(PullOut::Count(PULL_STALE));
+            }
+            return;
+        }
+        let total = p.head.map_or(0, |h| h.chunks);
+        let mut next = p.next_plan_seq;
+        let mut ids = Vec::new();
+        for e in entries.iter().take(self.cfg.plan_page as usize) {
+            if e.seq != next || next >= total {
+                out.push(PullOut::Count(PULL_PLAN_UNUSABLE));
+                break;
+            }
+            if e.stored_len == 0 || e.stored_len > MAX_BLOB_LEN {
+                out.push(PullOut::Count(PULL_CHUNK_OVER_WIRE));
+                self.park(
+                    &row,
+                    ParkCause::Waiting(WaitKind::Other(Arc::from("chunk_over_wire_limit"))),
+                    ParkAsk::Plan,
+                    None,
+                    out,
+                );
+                return;
+            }
+            let Some(p) = self.pulls.get_mut(&row) else {
+                return;
+            };
+            p.chunks.insert(
+                e.seq,
+                Chunk {
+                    id: e.id,
+                    stored_len: Some(e.stored_len),
+                    stage: Stage::Unchecked,
+                    wants: Vec::new(),
+                    bytes: None,
+                    from: None,
+                    retry_until: 0,
+                    attempts: 0,
+                },
+            );
+            ids.push(e.id);
+            next += 1;
+        }
+        let Some(p) = self.pulls.get_mut(&row) else {
+            return;
+        };
+        if next == p.next_plan_seq {
+            // Nothing usable in the page: the store's problem, a wait.
+            self.park(
+                &row,
+                ParkCause::Waiting(WaitKind::Other(Arc::from("plan_chunks"))),
+                ParkAsk::Plan,
+                None,
+                out,
+            );
+            return;
+        }
+        p.next_plan_seq = next;
+        for part in ids.chunks(MAX_HAS_BLOBS) {
+            p.awaiting_has += 1;
+            out.push(PullOut::AskHas {
+                row,
+                ids: part.to_vec(),
+            });
+        }
+    }
+
+    fn has(&mut self, row: RowId, held: &[(BlobId, bool)], out: &mut Vec<PullOut>) {
+        let Some(p) = self.pulls.get_mut(&row) else {
+            return;
+        };
+        p.awaiting_has = p.awaiting_has.saturating_sub(1);
+        let mut done = Vec::new();
+        for (id, is_held) in held {
+            for (seq, c) in &mut p.chunks {
+                if c.id == *id && c.stage == Stage::Unchecked {
+                    if *is_held {
+                        done.push(*seq);
+                    } else {
+                        c.stage = Stage::Open;
+                    }
+                }
+            }
+        }
+        for seq in done {
+            if let Some(c) = p.chunks.remove(&seq) {
+                p.held_chunks += 1;
+                p.held_bytes += u64::from(c.stored_len.unwrap_or(0));
+            }
+        }
+        Self::progress(&row, p, out);
+    }
+
+    fn progress(row: &RowId, p: &Pull, out: &mut Vec<PullOut>) {
+        if let Some(h) = p.head {
+            if !p.manifest {
+                Self::event(
+                    *row,
+                    PullEvent::Progress {
+                        chunks_held: p.held_chunks,
+                        chunks: h.chunks,
+                        bytes_held: p.held_bytes,
+                        plain_len: h.plain_len,
+                    },
+                    out,
+                );
+            }
+        }
+    }
+
+    fn holders(&mut self, row: RowId, answer: Holders, out: &mut Vec<PullOut>) {
+        let max = self.cfg.max_holders;
+        let Some(p) = self.pulls.get_mut(&row) else {
+            return;
+        };
+        p.awaiting_holders = false;
+        let parked_no_holder =
+            matches!(&p.state, PState::Parked(k) if k.cause == ParkCause::NoHolder);
+        match answer {
+            Holders::Peers(list) => {
+                p.holders_known = true;
+                for h in p.holders.values_mut() {
+                    h.listed = false;
+                }
+                let room = p.room;
+                for peer in list {
+                    if let Some(h) = p.holders.get_mut(&peer) {
+                        h.listed = true;
+                        continue;
+                    }
+                    if p.holders.len() >= max {
+                        out.push(PullOut::Count(PULL_HOLDERS_FULL));
+                        continue;
+                    }
+                    p.holders.insert(
+                        peer.clone(),
+                        Holder {
+                            hard: false,
+                            soft: false,
+                            strikes: 0,
+                            missed: BTreeSet::new(),
+                            ewma: None,
+                            in_flight: 0,
+                            pending_since: None,
+                            listed: true,
+                        },
+                    );
+                    if !self.links.contains_key(&peer) {
+                        out.push(PullOut::WantLink { peer, room });
+                    }
+                }
+                // Holders the store no longer lists, and nothing out to them.
+                p.holders.retain(|_, h| h.listed || h.in_flight > 0);
+                if parked_no_holder {
+                    // A fresh answer forgives silence and misses, not dishonesty.
+                    for h in p.holders.values_mut() {
+                        h.soft = false;
+                        h.missed.clear();
+                    }
+                    let room = p.room;
+                    for (peer, h) in &p.holders {
+                        if !h.demoted() && !self.links.contains_key(peer) {
+                            out.push(PullOut::WantLink {
+                                peer: peer.clone(),
+                                room,
+                            });
+                        }
+                    }
+                    if self.askable(&row) {
+                        self.resume(&row, out);
+                    }
+                }
+            }
+            Holders::Waiting(kind) => {
+                if p.holders.is_empty() {
+                    p.holders_known = true;
+                    self.park(&row, ParkCause::Waiting(kind), ParkAsk::Holders, None, out);
+                }
+            }
+        }
+    }
+
+    // ---- links
+
+    fn link(&mut self, peer: &PeerRef, up: Option<LinkFacts>, out: &mut Vec<PullOut>) {
+        if let Some(f) = up {
+            if let Some(l) = self.links.get_mut(peer) {
+                l.facts = f;
+            } else {
+                self.links.insert(
+                    peer.clone(),
+                    LinkEntry {
+                        facts: f,
+                        live: 0,
+                        next_tag: 0,
+                    },
+                );
+            }
+            // A parked pull with this holder can move.
+            let rows: Vec<RowId> = self
+                .pulls
+                .iter()
+                .filter(|(_, p)| {
+                    matches!(&p.state, PState::Parked(k) if k.cause == ParkCause::NoHolder)
+                        && p.holders.get(peer).is_some_and(|h| !h.demoted())
+                })
+                .map(|(r, _)| *r)
+                .collect();
+            for r in rows {
+                self.resume(&r, out);
+            }
+        } else {
+            let keys: Vec<(PeerRef, u32)> = self
+                .tags
+                .keys()
+                .filter(|(p, _)| p == peer)
+                .cloned()
+                .collect();
+            for (p, t) in keys {
+                self.release_tag(&p, t);
+            }
+            self.links.remove(peer);
+        }
+    }
+
+    // ---- pieces, misses
+
+    fn demote_hard(&mut self, row: &RowId, peer: &PeerRef, out: &mut Vec<PullOut>) {
+        if let Some(h) = self
+            .pulls
+            .get_mut(row)
+            .and_then(|p| p.holders.get_mut(peer))
+        {
+            h.hard = true;
+        }
+        self.drop_holder_tags(row, peer, out);
+    }
+
+    fn demote_soft(&mut self, row: &RowId, peer: &PeerRef, out: &mut Vec<PullOut>) {
+        if let Some(h) = self
+            .pulls
+            .get_mut(row)
+            .and_then(|p| p.holders.get_mut(peer))
+        {
+            h.soft = true;
+        }
+        self.drop_holder_tags(row, peer, out);
+    }
+
+    /// Cancel every live want to `peer` for `row`; the chunks go back to open.
+    fn drop_holder_tags(&mut self, row: &RowId, peer: &PeerRef, out: &mut Vec<PullOut>) {
+        let keys: Vec<u32> = self
+            .tags
+            .iter()
+            .filter(|((p, _), t)| p == peer && t.row == *row)
+            .map(|((_, tag), _)| *tag)
+            .collect();
+        for t in &keys {
+            self.release_tag(peer, *t);
+        }
+        if !keys.is_empty() {
+            let mut m = BTreeMap::new();
+            m.insert(peer.clone(), keys);
+            Self::flush_cancels(m, out);
+        }
+    }
+
+    fn piece(
+        &mut self,
+        from: &PeerRef,
+        tag: u32,
+        offset: u32,
+        total: u32,
+        bytes: &[u8],
+        out: &mut Vec<PullOut>,
+    ) {
+        let key = (from.clone(), tag);
+        let Some(t) = self.tags.get_mut(&key) else {
+            out.push(PullOut::Count(PULL_STALE));
+            return;
+        };
+        let row = t.row;
+        let seq = t.seq;
+        // The holder answered: it is not silent.
+        let now = self.now;
+        let expected = self
+            .pulls
+            .get(&row)
+            .and_then(|p| p.chunks.get(&seq))
+            .and_then(|c| c.stored_len);
+        let bad_total = total == 0
+            || total > MAX_BLOB_LEN
+            || expected.is_some_and(|e| e != total)
+            || t.total.is_some_and(|x| x != total);
+        if bad_total {
+            out.push(PullOut::Count(PULL_BAD_TOTAL));
+            self.demote_hard(&row, from, out);
+            return;
+        }
+        t.total = Some(total);
+        let alpha = self.cfg.ewma_alpha;
+        let rtt = if t.first_piece {
+            None
+        } else {
+            Some(now.saturating_sub(t.sent_ms))
+        };
+        t.first_piece = true;
+        t.last_ms = now;
+        t.rewanted = false;
+        let mut finished = false;
+        let mut gap: Option<u32> = None;
+        match offset.cmp(&t.got) {
+            std::cmp::Ordering::Equal => {
+                t.buf.extend_from_slice(bytes);
+                t.got = u32::try_from(t.buf.len()).unwrap_or(u32::MAX);
+                finished = t.got >= total;
+                t.gap_asked = None;
+            }
+            std::cmp::Ordering::Greater => {
+                if t.gap_asked != Some(t.got) {
+                    t.gap_asked = Some(t.got);
+                    gap = Some(t.got);
+                }
+            }
+            std::cmp::Ordering::Less => out.push(PullOut::Count(PULL_DUPLICATE_PIECE)),
+        }
+        let id = t.id;
+        if let Some(h) = self
+            .pulls
+            .get_mut(&row)
+            .and_then(|p| p.holders.get_mut(from))
+        {
+            h.pending_since = None;
+            if let Some(ms) = rtt {
+                #[allow(clippy::cast_precision_loss)]
+                let sample = ms as f64;
+                h.ewma = Some(
+                    h.ewma
+                        .map_or(sample, |prev| alpha * sample + (1.0 - alpha) * prev),
+                );
+            }
+        }
+        if let Some(got) = gap {
+            out.push(PullOut::Count(PULL_GAP));
+            out.push(PullOut::Send {
+                to: from.clone(),
+                frame: BlobFrame::Want {
+                    row_id: wire_row(&row),
+                    wants: vec![BlobWantEntry {
+                        tag,
+                        blob_id: id,
+                        offset: got,
+                    }],
+                },
+            });
+        }
+        if finished {
+            self.finish_chunk(&row, seq, from, tag, out);
+        }
+    }
+
+    /// All bytes of a tag arrived: verify, then queue for the store.
+    fn finish_chunk(
+        &mut self,
+        row: &RowId,
+        seq: u32,
+        from: &PeerRef,
+        tag: u32,
+        out: &mut Vec<PullOut>,
+    ) {
+        let Some(t) = self.release_tag(from, tag) else {
+            return;
+        };
+        let ok = sha(&t.buf) == t.id;
+        if !ok {
+            out.push(PullOut::Count(PULL_HASH_MISMATCH));
+            let limit = self.cfg.dishonest_strike_limit;
+            let strike = self
+                .pulls
+                .get_mut(row)
+                .and_then(|p| p.holders.get_mut(from))
+                .map(|h| {
+                    h.strikes += 1;
+                    h.strikes >= limit
+                });
+            if strike == Some(true) {
+                self.demote_hard(row, from, out);
+            }
+            return;
+        }
+        // Verified: every other want for this chunk is cancelled.
+        let others: Vec<(PeerRef, u32)> = self
+            .pulls
+            .get(row)
+            .and_then(|p| p.chunks.get(&seq))
+            .map(|c| c.wants.clone())
+            .unwrap_or_default();
+        let mut cancels: BTreeMap<PeerRef, Vec<u32>> = BTreeMap::new();
+        for (peer, tg) in others {
+            self.release_tag(&peer, tg);
+            cancels.entry(peer).or_default().push(tg);
+        }
+        Self::flush_cancels(cancels, out);
+        if let Some(c) = self.pulls.get_mut(row).and_then(|p| p.chunks.get_mut(&seq)) {
+            c.stage = Stage::Verified;
+            c.bytes = Some(Arc::from(t.buf));
+            c.from = Some(from.clone());
+        }
+    }
+
+    fn miss(&mut self, from: &PeerRef, tags: &[u32], out: &mut Vec<PullOut>) {
+        let limit = self.cfg.miss_limit;
+        let mut demote: Vec<RowId> = Vec::new();
+        for tag in tags {
+            let Some(t) = self.release_tag(from, *tag) else {
+                out.push(PullOut::Count(PULL_STALE));
+                continue;
+            };
+            if let Some(h) = self
+                .pulls
+                .get_mut(&t.row)
+                .and_then(|p| p.holders.get_mut(from))
+            {
+                // A miss is an answer: the holder is not silent.
+                h.pending_since = None;
+                h.missed.insert(t.id);
+                if u32::try_from(h.missed.len()).unwrap_or(u32::MAX) >= limit && !h.soft {
+                    demote.push(t.row);
+                }
+            }
+        }
+        for row in demote {
+            out.push(PullOut::Count(PULL_MISS_DEMOTED));
+            self.demote_soft(&row, from, out);
+        }
+    }
+
+    // ---- adopting
+
+    fn adopted(&mut self, batch: u32, outcomes: Vec<AdoptOutcome>, out: &mut Vec<PullOut>) {
+        let Some((row, seqs)) = self.batches.remove(&batch) else {
+            out.push(PullOut::Count(PULL_STALE_BATCH));
+            return;
+        };
+        if let Some(p) = self.pulls.get_mut(&row) {
+            p.batch_out = None;
+        }
+        let now = self.now;
+        let mut end: Option<RefusalName> = None;
+        let mut struck: Vec<PeerRef> = Vec::new();
+        for (seq, outcome) in seqs.into_iter().zip(outcomes) {
+            let Some(p) = self.pulls.get_mut(&row) else {
+                return;
+            };
+            let Some(c) = p.chunks.get_mut(&seq) else {
+                continue;
+            };
+            if c.stage != Stage::Adopting(batch) {
+                continue;
+            }
+            match outcome {
+                AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld => {
+                    let len = u64::try_from(c.bytes.as_ref().map_or(0, |b| b.len())).unwrap_or(0);
+                    p.chunks.remove(&seq);
+                    p.held_chunks += 1;
+                    p.held_bytes += len;
+                }
+                AdoptOutcome::Held { waiting_on } => {
+                    // Kept; the completion waits on the store's mark.
+                    let len = u64::try_from(c.bytes.as_ref().map_or(0, |b| b.len())).unwrap_or(0);
+                    p.chunks.remove(&seq);
+                    p.held_chunks += 1;
+                    p.held_bytes += len;
+                    p.completion_wait = Some(waiting_on);
+                }
+                AdoptOutcome::Defer { retry_after_ms } => {
+                    out.push(PullOut::Count(PULL_ADOPT_RETRY));
+                    c.stage = Stage::Retry;
+                    c.retry_until = now + u64::from(retry_after_ms);
+                }
+                AdoptOutcome::Mismatch => {
+                    out.push(PullOut::Count(PULL_STORE_MISMATCH));
+                    if let Some(f) = c.from.take() {
+                        struck.push(f);
+                    }
+                    c.bytes = None;
+                    c.stage = Stage::Open;
+                }
+                AdoptOutcome::Refused { name, retryable } => {
+                    if retryable {
+                        out.push(PullOut::Count(PULL_ADOPT_RETRY));
+                        c.attempts = c.attempts.saturating_add(1);
+                        let wait =
+                            (1_000u64 << c.attempts.min(10)).min(self.cfg.park_backoff_max_ms);
+                        c.stage = Stage::Retry;
+                        c.retry_until = now + wait;
+                    } else {
+                        end = Some(name);
+                    }
+                }
+            }
+        }
+        for peer in struck {
+            self.demote_hard(&row, &peer, out);
+        }
+        if let Some(name) = end {
+            // The node's own store refused the bytes for good.
+            Self::event(row, PullEvent::Ended(name), out);
+            self.remove_pull(&row, true, out);
+            return;
+        }
+        if let Some(p) = self.pulls.get(&row) {
+            Self::progress(&row, p, out);
+        }
+    }
+
+    /// Hand verified chunks to the store, one batch at a time per pull.
+    fn adopt_ready(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
+        let batch_cap = self.cfg.adopt_batch.clamp(1, MAX_ADOPT_ITEMS);
+        let k = self.cfg.chunks_in_flight;
+        let Some(p) = self.pulls.get_mut(row) else {
+            return;
+        };
+        if p.batch_out.is_some() {
+            return;
+        }
+        let verified: Vec<u32> = p
+            .chunks
+            .iter()
+            .filter(|(_, c)| c.stage == Stage::Verified)
+            .map(|(s, _)| *s)
+            .collect();
+        if verified.is_empty() {
+            return;
+        }
+        // A full batch goes at once; a short one goes when nothing is out to
+        // fill it (the in-flight cap counts verified chunks, so waiting for a
+        // full batch could wait for ever).
+        let busy = p
+            .chunks
+            .values()
+            .any(|c| c.stage == Stage::Open && !c.wants.is_empty());
+        if verified.len() < batch_cap.min(k) && busy {
+            return;
+        }
+        let take: Vec<u32> = verified.into_iter().take(batch_cap).collect();
+        let batch = self.next_batch;
+        self.next_batch = self.next_batch.wrapping_add(1);
+        let mut items = Vec::new();
+        for s in &take {
+            if let Some(c) = p.chunks.get_mut(s) {
+                c.stage = Stage::Adopting(batch);
+                if let (Some(bytes), Some(from)) = (c.bytes.clone(), c.from.clone()) {
+                    items.push(AdoptItem {
+                        id: c.id,
+                        bytes,
+                        from,
+                    });
+                }
+            }
+        }
+        p.batch_out = Some(batch);
+        self.batches.insert(batch, (*row, take));
+        out.push(PullOut::Adopt {
+            batch,
+            row: *row,
+            items,
+        });
+    }
+
+    // ---- wanting
+
+    fn eligible_holders(&self, row: &RowId, seq: u32) -> Vec<(PeerRef, u8, Option<f64>, bool)> {
+        let Some(p) = self.pulls.get(row) else {
+            return Vec::new();
+        };
+        let Some(c) = p.chunks.get(&seq) else {
+            return Vec::new();
+        };
+        p.holders
+            .iter()
+            .filter(|(peer, h)| {
+                !h.demoted()
+                    && self.links.contains_key(*peer)
+                    && !h.missed.contains(&c.id)
+                    && !c.wants.iter().any(|(w, _)| w == *peer)
+            })
+            .map(|(peer, h)| {
+                let l = &self.links[peer];
+                let room = h.in_flight < self.cfg.per_holder && l.live < self.cfg.per_link_wants;
+                (peer.clone(), l.facts.path_rank, h.ewma, room)
+            })
+            .collect()
+    }
+
+    /// The old ranking: only the best path rank among holders still eligible
+    /// for this chunk (a busy direct holder is waited for, never spilled past),
+    /// then untimed holders, then the lowest round-trip average; ties go to
+    /// the seeded draw.
+    fn pick_holder(&mut self, row: &RowId, seq: u32) -> Option<PeerRef> {
+        let eligible = self.eligible_holders(row, seq);
+        let best = eligible.iter().map(|e| e.1).min()?;
+        let mut cands: Vec<&(PeerRef, u8, Option<f64>, bool)> =
+            eligible.iter().filter(|e| e.1 == best && e.3).collect();
+        if cands.is_empty() {
+            return None;
+        }
+        // Untimed first, then the lowest average.
+        cands.sort_by(|a, b| match (a.2, b.2) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => x.total_cmp(&y),
+        });
+        let first = cands[0];
+        let n = cands
+            .iter()
+            .take_while(|c| match (c.2, first.2) {
+                (None, None) => true,
+                (Some(x), Some(y)) => x.total_cmp(&y).is_eq(),
+                _ => false,
+            })
+            .count();
+        let r = self.rand();
+        let pick = usize::try_from(r % u64::try_from(n).unwrap_or(1)).unwrap_or(0);
+        Some(cands[pick].0.clone())
+    }
+
+    fn alloc_tag(&mut self, peer: &PeerRef) -> Option<u32> {
+        let l = self.links.get_mut(peer)?;
+        if l.live >= self.cfg.per_link_wants {
+            return None;
+        }
+        for _ in 0..=self.cfg.per_link_wants + 1 {
+            let t = l.next_tag;
+            l.next_tag = l.next_tag.wrapping_add(1);
+            if !self.tags.contains_key(&(peer.clone(), t)) {
+                l.live += 1;
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    fn in_flight_stats(p: &Pull) -> (usize, u64) {
+        let mut n = 0;
+        let mut bytes = 0u64;
+        for c in p.chunks.values() {
+            let flying = match c.stage {
+                Stage::Unchecked => false,
+                Stage::Open => !c.wants.is_empty(),
+                Stage::Verified | Stage::Adopting(_) | Stage::Retry => true,
+            };
+            if flying {
+                n += 1;
+                bytes += u64::from(c.stored_len.unwrap_or(MAX_BLOB_LEN));
+            }
+        }
+        (n, bytes)
+    }
+
+    fn next_open(&self, row: &RowId) -> Option<(u32, BlobId, u32)> {
+        let p = self.pulls.get(row)?;
+        let (n, bytes) = Self::in_flight_stats(p);
+        let open = |c: &Chunk| c.stage == Stage::Open && c.wants.is_empty();
+        let seq = p
+            .prio
+            .iter()
+            .find_map(|r| {
+                p.chunks
+                    .range(r.clone())
+                    .find(|(_, c)| open(c))
+                    .map(|(s, _)| *s)
+            })
+            .or_else(|| p.chunks.iter().find(|(_, c)| open(c)).map(|(s, _)| *s))?;
+        let c = p.chunks.get(&seq)?;
+        let len = c.stored_len.unwrap_or(MAX_BLOB_LEN);
+        if n >= self.cfg.chunks_in_flight
+            || (n > 0 && bytes + u64::from(len) > self.cfg.bytes_in_flight)
+        {
+            return None;
+        }
+        Some((seq, c.id, len))
+    }
+
+    fn want_more(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
+        let mut frames: BTreeMap<PeerRef, Vec<BlobWantEntry>> = BTreeMap::new();
+        let now = self.now;
+        while let Some((seq, id, _len)) = self.next_open(row) {
+            let Some(peer) = self.pick_holder(row, seq) else {
+                break;
+            };
+            let Some(tag) = self.alloc_tag(&peer) else {
+                break;
+            };
+            self.register_want(row, seq, id, &peer, tag, now);
+            frames.entry(peer).or_default().push(BlobWantEntry {
+                tag,
+                blob_id: id,
+                offset: 0,
+            });
+        }
+        self.endgame(row, now, &mut frames, out);
+        for (to, wants) in frames {
+            for part in wants.chunks(MAX_BLOB_ENTRIES) {
+                out.push(PullOut::Send {
+                    to: to.clone(),
+                    frame: BlobFrame::Want {
+                        row_id: wire_row(row),
+                        wants: part.to_vec(),
+                    },
+                });
+            }
+        }
+    }
+
+    fn register_want(
+        &mut self,
+        row: &RowId,
+        seq: u32,
+        id: BlobId,
+        peer: &PeerRef,
+        tag: u32,
+        now: u64,
+    ) {
+        self.tags.insert(
+            (peer.clone(), tag),
+            TagState {
+                row: *row,
+                seq,
+                id,
+                got: 0,
+                buf: Vec::new(),
+                total: None,
+                sent_ms: now,
+                last_ms: now,
+                rewanted: false,
+                gap_asked: None,
+                first_piece: false,
+            },
+        );
+        if let Some(p) = self.pulls.get_mut(row) {
+            if let Some(c) = p.chunks.get_mut(&seq) {
+                c.wants.push((peer.clone(), tag));
+            }
+            if let Some(h) = p.holders.get_mut(peer) {
+                h.in_flight += 1;
+                if h.pending_since.is_none() {
+                    h.pending_since = Some(now);
+                }
+            }
+        }
+    }
+
+    /// When pending plus in flight is at most the threshold, ask a second
+    /// holder (never one already asked for the chunk) for each chunk in
+    /// flight. The first chunk to verify wins; the other tag is cancelled.
+    fn endgame(
+        &mut self,
+        row: &RowId,
+        now: u64,
+        frames: &mut BTreeMap<PeerRef, Vec<BlobWantEntry>>,
+        out: &mut Vec<PullOut>,
+    ) {
+        let Some(p) = self.pulls.get(row) else {
+            return;
+        };
+        let all_listed = p.head.is_some_and(|h| p.next_plan_seq >= h.chunks)
+            && !p.awaiting_chunks
+            && p.awaiting_has == 0;
+        let open: Vec<u32> = p
+            .chunks
+            .iter()
+            .filter(|(_, c)| c.stage == Stage::Open)
+            .map(|(s, _)| *s)
+            .collect();
+        if !all_listed || open.len() > self.cfg.endgame_threshold {
+            return;
+        }
+        for seq in open {
+            let single = self
+                .pulls
+                .get(row)
+                .and_then(|p| p.chunks.get(&seq))
+                .is_some_and(|c| c.wants.len() == 1);
+            if !single {
+                continue;
+            }
+            let Some(peer) = self.pick_holder(row, seq) else {
+                continue;
+            };
+            let Some(tag) = self.alloc_tag(&peer) else {
+                continue;
+            };
+            let id = self.pulls[row].chunks[&seq].id;
+            self.register_want(row, seq, id, &peer, tag, now);
+            out.push(PullOut::Count(PULL_ENDGAME_DUP));
+            frames.entry(peer).or_default().push(BlobWantEntry {
+                tag,
+                blob_id: id,
+                offset: 0,
+            });
+        }
+    }
+
+    // ---- the settle pass
+
+    fn askable(&self, row: &RowId) -> bool {
+        self.pulls.get(row).is_some_and(|p| {
+            p.holders
+                .iter()
+                .any(|(peer, h)| !h.demoted() && self.links.contains_key(peer))
+        })
+    }
+
+    /// Everything that follows an input: promote queued pulls, ask for the
+    /// next page, want chunks, adopt verified ones, park or complete.
+    fn settle(&mut self, out: &mut Vec<PullOut>) {
+        for _ in 0..8 {
+            // Promote queued pulls into free slots.
+            while self.active_count() < self.cfg.max_pulls {
+                let Some(row) = self.queue.pop_front() else {
+                    break;
+                };
+                if self.pulls.contains_key(&row) {
+                    let was_parked = self
+                        .pulls
+                        .get(&row)
+                        .is_some_and(|p| matches!(p.state, PState::Queued));
+                    if was_parked {
+                        self.activate(&row, out);
+                    }
+                }
+            }
+            let rows: Vec<RowId> = self
+                .pulls
+                .iter()
+                .filter(|(_, p)| matches!(p.state, PState::Active))
+                .map(|(r, _)| *r)
+                .collect();
+            let before = self.fingerprint();
+            for row in rows {
+                self.advance(&row, out);
+            }
+            if self.fingerprint() == before {
+                break;
+            }
+        }
+    }
+
+    /// A cheap summary of what `advance` may change, to stop the settle loop.
+    fn fingerprint(&self) -> (usize, usize, usize) {
+        (
+            self.tags.len(),
+            self.pulls
+                .values()
+                .filter(|p| matches!(p.state, PState::Active))
+                .count(),
+            self.batches.len(),
+        )
+    }
+
+    fn advance(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
+        let page = self.cfg.plan_page;
+        let Some(p) = self.pulls.get_mut(row) else {
+            return;
+        };
+        if !matches!(p.state, PState::Active) {
+            return;
+        }
+        // The next page of the chunk list, when fewer than a page is unfinished.
+        if let Some(h) = p.head {
+            if !p.manifest
+                && !p.awaiting_chunks
+                && p.awaiting_has == 0
+                && p.next_plan_seq < h.chunks
+                && u32::try_from(p.chunks.len()).unwrap_or(u32::MAX) < page
+            {
+                p.awaiting_chunks = true;
+                out.push(PullOut::AskChunks {
+                    row: *row,
+                    from_seq: p.next_plan_seq,
+                    limit: page,
+                });
+            }
+        }
+        self.want_more(row, out);
+        self.adopt_ready(row, out);
+        self.finish_or_park(row, out);
+    }
+
+    fn finish_or_park(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
+        let Some(p) = self.pulls.get(row) else {
+            return;
+        };
+        // The manifest blobs are all held: ask the plan again.
+        if p.manifest && p.chunks.is_empty() && p.awaiting_has == 0 && !p.awaiting_plan {
+            if let Some(p) = self.pulls.get_mut(row) {
+                p.manifest = false;
+                p.awaiting_plan = true;
+                p.head = None;
+                out.push(PullOut::AskPlan(*row));
+            }
+            return;
+        }
+        let Some(h) = p.head else {
+            return;
+        };
+        let listed = p.next_plan_seq >= h.chunks;
+        if !p.manifest && listed && p.chunks.is_empty() && !p.awaiting_chunks && p.awaiting_has == 0
+        {
+            if let Some(kind) = p.completion_wait.clone() {
+                self.park(
+                    row,
+                    ParkCause::Waiting(kind),
+                    ParkAsk::Completion,
+                    None,
+                    out,
+                );
+                return;
+            }
+            Self::event(*row, PullEvent::Complete { root: h.root }, out);
+            self.remove_pull(row, false, out);
+            return;
+        }
+        // Chunks remain and no holder can be asked for any of them: a wait,
+        // not a failure. (A holder that missed a chunk is not asked for it
+        // again this pull, so "no holder" is per chunk.)
+        let live = p.chunks.values().any(|c| !c.wants.is_empty());
+        let open: Vec<u32> = p
+            .chunks
+            .iter()
+            .filter(|(_, c)| c.stage == Stage::Open && c.wants.is_empty())
+            .map(|(s, _)| *s)
+            .take(16)
+            .collect();
+        let unchecked = p.chunks.values().any(|c| c.stage == Stage::Unchecked);
+        if !open.is_empty()
+            && !live
+            && !unchecked
+            && p.holders_known
+            && !p.awaiting_holders
+            && open
+                .iter()
+                .all(|s| self.eligible_holders(row, *s).is_empty())
+        {
+            self.park(row, ParkCause::NoHolder, ParkAsk::Holders, None, out);
+        }
+    }
+
+    // ---- marks and timers
+
+    fn reask(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
+        let Some(p) = self.pulls.get_mut(row) else {
+            return;
+        };
+        let PState::Parked(k) = &p.state else {
+            return;
+        };
+        match k.ask {
+            ParkAsk::Plan | ParkAsk::Completion => {
+                if !p.awaiting_plan {
+                    p.awaiting_plan = true;
+                    out.push(PullOut::AskPlan(*row));
+                }
+            }
+            ParkAsk::Holders => {
+                if !p.awaiting_holders {
+                    p.awaiting_holders = true;
+                    out.push(PullOut::AskHolders(*row));
+                }
+            }
+        }
+    }
+
+    /// The store's mark moved: every parked pull asks its parking question
+    /// once. Between marks a parked pull asks nothing but its backoff.
+    fn store_changed(&mut self, out: &mut Vec<PullOut>) {
+        let rows: Vec<RowId> = self
+            .pulls
+            .iter()
+            .filter(|(_, p)| matches!(p.state, PState::Parked(_)))
+            .map(|(r, _)| *r)
+            .collect();
+        let now = self.now;
+        for row in rows {
+            self.reask(&row, out);
+            if let Some(PState::Parked(k)) = self.pulls.get_mut(&row).map(|p| &mut p.state) {
+                k.retry_at = now + k.backoff;
+            }
+        }
+    }
+
+    fn timers(&mut self, out: &mut Vec<PullOut>) {
+        let now = self.now;
+        // Parked pulls whose backoff ran out ask again, doubling up to the max.
+        let max = self.cfg.park_backoff_max_ms;
+        let due: Vec<RowId> = self
+            .pulls
+            .iter()
+            .filter(|(_, p)| matches!(&p.state, PState::Parked(k) if k.retry_at <= now))
+            .map(|(r, _)| *r)
+            .collect();
+        for row in due {
+            self.reask(&row, out);
+            if let Some(PState::Parked(k)) = self.pulls.get_mut(&row).map(|p| &mut p.state) {
+                k.backoff = (k.backoff * 2).min(max);
+                k.retry_at = now + k.backoff;
+            }
+        }
+        // Chunks whose adopt retry is due go back to the queue for the store.
+        for p in self.pulls.values_mut() {
+            for c in p.chunks.values_mut() {
+                if c.stage == Stage::Retry && c.retry_until <= now {
+                    c.stage = Stage::Verified;
+                }
+            }
+        }
+        // Silence: re-want a quiet tag once from the bytes held; retire a holder
+        // that has answered nothing for the whole silence limit.
+        let silence = self.cfg.piece_silence_ms;
+        let mut keys: Vec<(PeerRef, u32)> = self.tags.keys().cloned().collect();
+        keys.sort();
+        for (peer, tag) in keys {
+            let Some(t) = self.tags.get_mut(&(peer.clone(), tag)) else {
+                continue;
+            };
+            if t.rewanted || now.saturating_sub(t.sent_ms.max(t.last_ms)) < silence {
+                continue;
+            }
+            t.rewanted = true;
+            t.last_ms = now;
+            let want = BlobWantEntry {
+                tag,
+                blob_id: t.id,
+                offset: t.got,
+            };
+            let row = t.row;
+            out.push(PullOut::Count(PULL_REWANT_SILENCE));
+            out.push(PullOut::Send {
+                to: peer,
+                frame: BlobFrame::Want {
+                    row_id: wire_row(&row),
+                    wants: vec![want],
+                },
+            });
+        }
+        let limit = u64::from(self.cfg.silence_windows) * silence;
+        let mut retire: Vec<(RowId, PeerRef)> = Vec::new();
+        for (row, p) in &self.pulls {
+            for (peer, h) in &p.holders {
+                if h.in_flight > 0
+                    && !h.demoted()
+                    && h.pending_since
+                        .is_some_and(|t| now.saturating_sub(t) >= limit)
+                {
+                    retire.push((*row, peer.clone()));
+                }
+            }
+        }
+        for (row, peer) in retire {
+            out.push(PullOut::Count(PULL_SILENT_RETIRED));
+            self.demote_soft(&row, &peer, out);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "pull/tests.rs"]
+mod tests;

@@ -10,6 +10,7 @@ use crate::observability::{
     LINK_SEAL_LABELS, LINK_SHAPING_FRAMES_REAL, LINK_SHAPING_LABELS, LINK_STALL_LABELS,
     PEER_BINDING_LABELS, UPGRADE_GUARDED_LABELS,
 };
+use std::sync::Arc;
 
 fn flat(m: &EdgeMetrics) -> FlatMetrics {
     m.snapshot().flatten()
@@ -112,7 +113,7 @@ fn no_label_names_a_peer_but_the_two_old_ones_and_they_stay_operator_only() {
             assert!(!key.contains(forbidden), "{}: `{key}`", s.field);
         }
     }
-    assert_eq!(peer_keyed, ["peer_reachability_ratio", "recent_withholds"]);
+    assert_eq!(peer_keyed, ["peer_reachability_ratio"]);
     call_leg.dedup();
     assert_eq!(call_leg, ["call_legs"]);
 }
@@ -163,9 +164,6 @@ fn every_closed_label_is_present_at_zero_on_a_fresh_bag() {
     for s in TELEMETRY_CATALOGUE {
         let values: Vec<&str> = match s.label {
             Some((_, LabelValues::Closed(v))) => v.to_vec(),
-            Some((_, LabelValues::EnvelopeKinds)) => {
-                EnvelopeKind::ALL.iter().map(|k| k.as_wire_str()).collect()
-            }
             _ => continue,
         };
         for label in values {
@@ -184,10 +182,6 @@ fn every_closed_label_is_present_at_zero_on_a_fresh_bag() {
         assert!(f
             .counters
             .contains_key(&format!("load_lever_changes_total.{key}")));
-    }
-    for class in REFUSAL_CLASSES {
-        let key = format!("apply_refusals.{APPLY_REFUSAL_REFUSED_THEN_ADMITTED}:{class}");
-        assert!(f.counters.contains_key(&key), "{key}");
     }
 }
 
@@ -218,21 +212,7 @@ fn every_label_constant_is_in_its_family_list() {
         ("ALM_", AV_PLANE_LABELS),
         ("LINK_STALL_", LINK_STALL_LABELS),
         ("UPGRADE_GUARDED_", UPGRADE_GUARDED_LABELS),
-        ("ADVERTISE_", crate::observability::ADVERTISE_LABELS),
-        (
-            "REPLICATION_REACH_",
-            crate::observability::REPLICATION_REACH_LABELS,
-        ),
-        (
-            "INITIATOR_PEERS_",
-            crate::observability::INITIATOR_PEERS_LABELS,
-        ),
         ("PEER_BINDING_", PEER_BINDING_LABELS),
-        ("MEMO_READ_", crate::observability::MEMO_READ_LABELS),
-        (
-            "STRUCTURE_SIZE_",
-            crate::observability::STRUCTURE_SIZE_LABELS,
-        ),
     ] {
         for value in constants(prefix) {
             assert!(
@@ -244,7 +224,7 @@ fn every_label_constant_is_in_its_family_list() {
 }
 
 #[test]
-fn the_refusal_class_list_is_the_enum_and_the_decision_list_too() {
+fn the_decision_list_is_the_enum() {
     for (kind, _) in crate::decision_rows::DecisionRowKind::PREFIXES {
         assert!(DECISION_ROW_KINDS.contains(&kind.as_str()), "{kind:?}");
     }
@@ -255,13 +235,10 @@ fn every_series_this_module_owns_stays_inside_the_slots() {
     for bounds in [
         EVENT_HANDLER_BUCKETS,
         SEAL_KEYING_BUCKETS,
-        REPLICATION_WAIT_BUCKETS,
         SHAPING_ROW_WAIT_BUCKETS,
         ALM_FAILOVER_GAP_BUCKETS,
         CALL_SETUP_BUCKETS,
         FIRST_CONTACT_BUCKETS,
-        REFUSAL_ATTEMPT_BUCKETS,
-        WAKE_FIRST_ROUND_BUCKETS,
     ] {
         assert!(bounds.len() < HIST_SLOTS, "{bounds:?}");
         assert!(bounds.windows(2).all(|w| w[0] < w[1]), "{bounds:?}");
@@ -324,33 +301,6 @@ fn alive_needs_both_loops_and_a_stale_one_clears_it() {
     assert_eq!(t.snapshot().node_alive, 1);
     t.beat_off(LoopName::Ladder);
     assert_eq!(t.snapshot().node_alive, 0);
-}
-
-#[test]
-fn a_reply_lane_counts_while_it_lives_and_not_after() {
-    let t = EdgeTelemetry::default();
-    let a = Arc::new(AtomicUsize::new(3));
-    let b = Arc::new(AtomicUsize::new(7));
-    t.register_reply_lane(&a);
-    t.register_reply_lane(&b);
-    let q = t.snapshot().replication_reply_queued;
-    assert_eq!((q["sum"], q["max"]), (10, 7));
-    drop(b);
-    let q = t.snapshot().replication_reply_queued;
-    assert_eq!((q["sum"], q["max"]), (3, 3));
-}
-
-#[test]
-fn wake_to_first_round_counts_once_per_wake() {
-    let m = EdgeMetrics::default();
-    let w = Witness::of(&m);
-    m.telemetry.note_round_completed();
-    assert_eq!(m.snapshot().wake_first_round_duration_seconds.count, 0);
-    m.telemetry.note_woken();
-    m.telemetry.note_round_completed();
-    m.telemetry.note_round_completed();
-    assert_eq!(m.snapshot().wake_first_round_duration_seconds.count, 1);
-    w.rose("wake_first_round_duration_seconds.count");
 }
 
 fn links(n: usize) -> impl Fn(ShapingClass) -> usize {

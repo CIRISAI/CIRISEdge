@@ -1,0 +1,426 @@
+//! The two small ports the media pipelines stand on, and the per-link hop
+//! sender.
+//!
+//! [`MediaOut`] is the way out: one datagram, never waiting. The real media port
+//! of the mesh satisfies it with a thin adapter. [`PaceIntake`] is the way into
+//! the node's pacer. Both are defined here so the pipelines depend on nothing
+//! that lives on another branch.
+//!
+//! **The hop seal is applied at the last moment.** A unit waits in the pacer as
+//! `header || inner ciphertext || trailer`, shared by every child link. It is
+//! sealed for one hop only when the pacer lets it go, by [`HopLink::send`], so
+//! the hop counter advances only for what is really sent and a unit the pacer
+//! drops never costs a counter.
+
+use std::sync::Arc;
+
+use thiserror::Error;
+
+use super::inner::{seal_hop, HopKey, SealError, LINK_ID_LEN};
+use super::types::Class;
+use super::wire::{BASE_CHUNK_PLAINTEXT, HEADER_LEN};
+
+/// A link, as the call names it. The caller hands these out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LinkId(pub u64);
+
+/// Which lane a unit rides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// Unordered, unreliable datagrams: media.
+    Datagram,
+    /// The reliable ordered channel: control.
+    Channel,
+}
+
+/// Why a datagram was not sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum MediaSendError {
+    /// The link is not ready for media yet (attribution or a promotion is in
+    /// flight). Nothing left the node.
+    #[error("media link is not ready")]
+    NotReady,
+    /// The link refused the datagram for now. Nothing left the node.
+    #[error("media link is congested")]
+    Congested,
+    /// The datagram is over the link's limit now.
+    #[error("media datagram is over the link limit {max}")]
+    TooLarge {
+        /// The largest datagram the link takes.
+        max: usize,
+    },
+    /// The link is closed.
+    #[error("media link is closed")]
+    Closed,
+}
+
+impl MediaSendError {
+    /// A stable lowercase token for telemetry.
+    pub const fn token(&self) -> &'static str {
+        match self {
+            MediaSendError::NotReady => "call_media_not_ready",
+            MediaSendError::Congested => "call_media_congested",
+            MediaSendError::TooLarge { .. } => "call_media_too_large",
+            MediaSendError::Closed => "call_media_closed",
+        }
+    }
+
+    /// Whether the datagram provably never left the node, so the hop counter
+    /// it was sealed at may be used again.
+    pub const fn nothing_left(&self) -> bool {
+        matches!(self, MediaSendError::NotReady | MediaSendError::Congested)
+    }
+}
+
+/// One link's way out for media.
+pub trait MediaOut {
+    /// Hand one datagram to the link. Never waits.
+    ///
+    /// **Contract:** `Err(NotReady)` and `Err(Congested)` mean nothing left the
+    /// node. Any other error means the datagram may have.
+    fn try_send(&self, datagram: &[u8]) -> Result<(), MediaSendError>;
+    /// The most plaintext one datagram may carry on this link now.
+    fn mtu(&self) -> usize;
+}
+
+/// A unit waiting for the pacer: `header || inner ciphertext || trailer`, not yet
+/// sealed for a hop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaceUnit {
+    /// The unit's class.
+    pub class: Class,
+    /// The link it goes out on.
+    pub link: LinkId,
+    /// The bytes, shared across every child link.
+    pub bytes: Arc<[u8]>,
+    /// What the unit costs on the wire, charged once.
+    pub wire_bytes: usize,
+    /// When it is too late to send, in milliseconds on the source clock.
+    pub deadline_ms: Option<u64>,
+    /// The lane.
+    pub lane: Lane,
+}
+
+/// What the pacer did with an offered unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offered {
+    /// Queued.
+    Queued,
+    /// Dropped at once, for this stable reason.
+    Dropped(&'static str),
+}
+
+/// The node pacer's intake. It never waits.
+pub trait PaceIntake {
+    /// Offer one unit at `now_ms`.
+    fn offer(&self, now_ms: u64, unit: PaceUnit) -> Offered;
+}
+
+/// Bytes the lower layers add to one chunk datagram, beyond the datagram itself:
+/// the link seal (26), the link sequence (4), and the transport's framing (48 and
+/// 19). Padding to the cipher block is not counted here.
+pub const WIRE_FIXED_OVERHEAD: usize = 26 + 4 + 48 + 19;
+
+/// What a unit of `unit_len` bytes (`header || inner || trailer`) costs on the
+/// wire once sealed for a hop: the unit, the 16-byte outer tag, and the fixed
+/// overhead. The one cost function, so a unit is charged once at wire size.
+pub const fn wire_bytes(unit_len: usize) -> usize {
+    unit_len + 16 + WIRE_FIXED_OVERHEAD
+}
+
+/// What [`HopLink::send`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HopSent {
+    /// Handed to the link.
+    Sent,
+    /// Past its deadline: dropped, never sent late.
+    Stale,
+    /// The link would not take it for now. The counter did not move.
+    Refused(MediaSendError),
+}
+
+/// Why a link cannot carry a call at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum LinkError {
+    /// The link's limit is under the base chunk size. Every chunk is cut for the
+    /// base, so a smaller link cannot carry the call.
+    #[error("link carries {have} bytes, the call needs {BASE_CHUNK_PLAINTEXT}")]
+    TooSmall {
+        /// What the link carries.
+        have: usize,
+    },
+    /// A unit is shorter than a header.
+    #[error("unit is shorter than a chunk header")]
+    BadUnit,
+    /// The hop seal failed.
+    #[error("hop seal failed: {0}")]
+    Seal(SealError),
+}
+
+impl LinkError {
+    /// A stable lowercase token for telemetry.
+    pub const fn token(&self) -> &'static str {
+        match self {
+            LinkError::TooSmall { .. } => "call_link_too_small",
+            LinkError::BadUnit => "call_unit_malformed",
+            LinkError::Seal(e) => e.token(),
+        }
+    }
+}
+
+/// Refuse a link that cannot carry the base chunk, by name.
+pub fn require_base_mtu(out: &dyn MediaOut) -> Result<(), LinkError> {
+    let have = out.mtu();
+    if have < BASE_CHUNK_PLAINTEXT {
+        return Err(LinkError::TooSmall { have });
+    }
+    Ok(())
+}
+
+/// One direction of one link's hop seal: the key, the link id and the next
+/// counter.
+pub struct HopLink {
+    key: HopKey,
+    link_id: [u8; LINK_ID_LEN],
+    next_seq: u64,
+}
+
+impl HopLink {
+    /// A hop sender at counter `next_seq`, which starts at 0 on a new link.
+    pub fn new(key: HopKey, link_id: [u8; LINK_ID_LEN], next_seq: u64) -> Self {
+        Self {
+            key,
+            link_id,
+            next_seq,
+        }
+    }
+
+    /// The counter the next datagram is sealed at.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// The link's key phase changed: a new key, and the counter as the link
+    /// layer says.
+    pub fn rekey(&mut self, key: HopKey, next_seq: u64) {
+        self.key = key;
+        self.next_seq = next_seq;
+    }
+
+    /// Seal `unit` for this hop and hand it to `out`.
+    ///
+    /// A unit past `deadline_ms` is `Stale`, never sent. The counter advances
+    /// only when the datagram may have left: a refusal that sent nothing
+    /// (`NotReady`, `Congested`) leaves it where it was, so the same counter is
+    /// never used for two different plaintexts that both left the node.
+    pub fn send(
+        &mut self,
+        now_ms: u64,
+        unit: &PaceUnit,
+        out: &dyn MediaOut,
+    ) -> Result<HopSent, LinkError> {
+        if unit.deadline_ms.is_some_and(|d| now_ms >= d) {
+            return Ok(HopSent::Stale);
+        }
+        let (header, rest) = unit
+            .bytes
+            .split_at_checked(HEADER_LEN)
+            .ok_or(LinkError::BadUnit)?;
+        let sealed =
+            seal_hop(&self.key, &self.link_id, self.next_seq, rest).map_err(LinkError::Seal)?;
+        let mut datagram = Vec::with_capacity(header.len() + sealed.len());
+        datagram.extend_from_slice(header);
+        datagram.extend_from_slice(&sealed);
+        match out.try_send(&datagram) {
+            Ok(()) => {
+                self.next_seq += 1;
+                Ok(HopSent::Sent)
+            }
+            Err(e) if e.nothing_left() => Ok(HopSent::Refused(e)),
+            Err(e) => {
+                self.next_seq += 1;
+                Ok(HopSent::Refused(e))
+            }
+        }
+    }
+}
+
+/// Test doubles for the two ports.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) mod doubles {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// A link that records what it is given and can be told to refuse.
+    pub struct Wire {
+        pub sent: RefCell<Vec<Vec<u8>>>,
+        pub refuse: RefCell<Option<MediaSendError>>,
+        pub mtu: usize,
+    }
+
+    impl Wire {
+        pub fn new(mtu: usize) -> Self {
+            Self {
+                sent: RefCell::new(Vec::new()),
+                refuse: RefCell::new(None),
+                mtu,
+            }
+        }
+    }
+
+    impl MediaOut for Wire {
+        fn try_send(&self, d: &[u8]) -> Result<(), MediaSendError> {
+            if let Some(e) = *self.refuse.borrow() {
+                return Err(e);
+            }
+            self.sent.borrow_mut().push(d.to_vec());
+            Ok(())
+        }
+        fn mtu(&self) -> usize {
+            self.mtu
+        }
+    }
+
+    /// A pacer intake that records what it is offered, and drops what a
+    /// configured full queue would.
+    pub struct Intake {
+        pub offered: RefCell<Vec<(u64, PaceUnit)>>,
+        pub refuse_with: RefCell<Option<&'static str>>,
+    }
+
+    impl Intake {
+        pub fn new() -> Self {
+            Self {
+                offered: RefCell::new(Vec::new()),
+                refuse_with: RefCell::new(None),
+            }
+        }
+    }
+
+    impl PaceIntake for Intake {
+        fn offer(&self, now_ms: u64, unit: PaceUnit) -> Offered {
+            if let Some(why) = *self.refuse_with.borrow() {
+                return Offered::Dropped(why);
+            }
+            self.offered.borrow_mut().push((now_ms, unit));
+            Offered::Queued
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::doubles::Wire;
+    use super::*;
+    use crate::call::inner::open_hop_at;
+
+    fn unit(deadline: Option<u64>) -> PaceUnit {
+        let mut b = vec![0xAA; HEADER_LEN];
+        b.extend_from_slice(&[7u8; 40]);
+        PaceUnit {
+            class: Class::Audio,
+            link: LinkId(1),
+            wire_bytes: wire_bytes(b.len()),
+            bytes: Arc::from(b),
+            deadline_ms: deadline,
+            lane: Lane::Datagram,
+        }
+    }
+
+    #[test]
+    fn a_unit_is_sealed_for_the_hop_at_send_time_and_opens_at_its_counter() {
+        let key = HopKey::from_bytes([3; 32]);
+        let mut hop = HopLink::new(key.clone(), [9; 16], 5);
+        let w = Wire::new(401);
+        assert_eq!(hop.send(0, &unit(None), &w).unwrap(), HopSent::Sent);
+        assert_eq!(hop.next_seq(), 6);
+        let d = w.sent.borrow()[0].clone();
+        assert_eq!(&d[..HEADER_LEN], &[0xAA; HEADER_LEN][..]);
+        assert_eq!(d.len(), HEADER_LEN + 40 + 16);
+        assert_eq!(
+            open_hop_at(&key, &[9; 16], 5, &d[HEADER_LEN..]).unwrap(),
+            vec![7u8; 40]
+        );
+    }
+
+    #[test]
+    fn a_unit_past_its_deadline_is_stale_and_costs_no_counter() {
+        let mut hop = HopLink::new(HopKey::from_bytes([3; 32]), [9; 16], 0);
+        let w = Wire::new(401);
+        assert_eq!(
+            hop.send(1000, &unit(Some(1000)), &w).unwrap(),
+            HopSent::Stale
+        );
+        assert_eq!(
+            hop.send(2000, &unit(Some(1000)), &w).unwrap(),
+            HopSent::Stale
+        );
+        assert!(w.sent.borrow().is_empty());
+        assert_eq!(hop.next_seq(), 0);
+        assert_eq!(hop.send(999, &unit(Some(1000)), &w).unwrap(), HopSent::Sent);
+    }
+
+    /// A refusal that sent nothing leaves the counter; the datagram that never
+    /// left is not a nonce anyone saw. A refusal that may have sent advances it.
+    #[test]
+    fn the_counter_moves_only_for_what_may_have_left() {
+        let mut hop = HopLink::new(HopKey::from_bytes([3; 32]), [9; 16], 0);
+        let w = Wire::new(401);
+        for e in [MediaSendError::Congested, MediaSendError::NotReady] {
+            *w.refuse.borrow_mut() = Some(e);
+            assert_eq!(hop.send(0, &unit(None), &w).unwrap(), HopSent::Refused(e));
+            assert_eq!(hop.next_seq(), 0, "{e}");
+        }
+        for e in [MediaSendError::Closed, MediaSendError::TooLarge { max: 10 }] {
+            *w.refuse.borrow_mut() = Some(e);
+            hop.send(0, &unit(None), &w).unwrap();
+        }
+        assert_eq!(hop.next_seq(), 2);
+        assert!(MediaSendError::Congested.nothing_left());
+        assert!(!MediaSendError::Closed.nothing_left());
+    }
+
+    #[test]
+    fn a_link_under_the_base_chunk_is_refused_by_name() {
+        assert!(require_base_mtu(&Wire::new(401)).is_ok());
+        assert!(require_base_mtu(&Wire::new(1206)).is_ok());
+        let e = require_base_mtu(&Wire::new(400)).unwrap_err();
+        assert_eq!(e, LinkError::TooSmall { have: 400 });
+        assert_eq!(e.token(), "call_link_too_small");
+    }
+
+    #[test]
+    fn a_unit_shorter_than_a_header_is_refused() {
+        let mut hop = HopLink::new(HopKey::from_bytes([3; 32]), [9; 16], 0);
+        let mut u = unit(None);
+        u.bytes = Arc::from(vec![0u8; 10]);
+        assert_eq!(
+            hop.send(0, &u, &Wire::new(401)).unwrap_err(),
+            LinkError::BadUnit
+        );
+    }
+
+    #[test]
+    fn wire_cost_is_the_unit_plus_the_outer_tag_and_the_fixed_overhead() {
+        assert_eq!(WIRE_FIXED_OVERHEAD, 97);
+        assert_eq!(wire_bytes(385), 385 + 16 + 97);
+    }
+
+    #[test]
+    fn every_token_is_lowercase_snake_case() {
+        for t in [
+            MediaSendError::NotReady.token(),
+            MediaSendError::Congested.token(),
+            MediaSendError::TooLarge { max: 1 }.token(),
+            MediaSendError::Closed.token(),
+            LinkError::TooSmall { have: 1 }.token(),
+            LinkError::BadUnit.token(),
+        ] {
+            assert!(t.starts_with("call_"));
+            assert!(t.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        }
+    }
+}

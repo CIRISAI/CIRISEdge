@@ -54,6 +54,10 @@ pub use ciris_crypto::transit::Lane;
 
 use super::handshake::{LinkId, Role, SessionKeys};
 
+/// The bytes a sealed frame adds to its plaintext: version, phase, counter and
+/// tag.
+pub const SEAL_FRAME_OVERHEAD: usize = SEAL_OVERHEAD;
+
 /// The default largest frame accepted or produced, in bytes (4 MiB).
 pub const DEFAULT_MAX_FRAME: usize = 4 * 1024 * 1024;
 
@@ -107,23 +111,23 @@ pub enum SealError {
 }
 
 impl SealError {
-    /// The stable telemetry token, prefixed `link_seal_`.
+    /// The stable telemetry token, prefixed `seal_`.
     #[must_use]
     pub const fn token(&self) -> &'static str {
         match self {
-            Self::Truncated => "link_seal_truncated",
-            Self::V1Refused => "link_seal_v1_refused",
-            Self::VersionUnsupported => "link_seal_version_unsupported",
-            Self::UnknownPhase => "link_seal_unknown_phase",
-            Self::PhaseBeforePromotion => "link_seal_phase_before_promotion",
-            Self::OpenFailed => "link_seal_open_failed",
-            Self::AlreadyPromoted => "link_seal_already_promoted",
-            Self::BadPhase => "link_seal_bad_phase",
-            Self::Replayed => "link_seal_replayed",
-            Self::StalePhase => "link_seal_stale_phase",
-            Self::CounterExhausted => "link_seal_counter_exhausted",
-            Self::FrameTooLarge => "link_seal_frame_too_large",
-            Self::PlaintextTooLarge => "link_seal_plaintext_too_large",
+            Self::Truncated => "seal_truncated",
+            Self::V1Refused => "seal_v1_refused",
+            Self::VersionUnsupported => "seal_version_unsupported",
+            Self::UnknownPhase => "seal_unknown_phase",
+            Self::PhaseBeforePromotion => "seal_phase_before_promotion",
+            Self::OpenFailed => "seal_open_failed",
+            Self::AlreadyPromoted => "seal_already_promoted",
+            Self::BadPhase => "seal_bad_phase",
+            Self::Replayed => "seal_replayed",
+            Self::StalePhase => "seal_stale_phase",
+            Self::CounterExhausted => "seal_counter_exhausted",
+            Self::FrameTooLarge => "seal_frame_too_large",
+            Self::PlaintextTooLarge => "seal_plaintext_too_large",
         }
     }
 
@@ -154,6 +158,63 @@ impl From<FrameError> for SealError {
     }
 }
 
+/// HKDF info of the per-hop media seal key.
+const HOP_SEAL_INFO: &[u8] = b"CIRIS-E1-HOP-SEAL-V1";
+
+/// A 32-byte per-hop media seal key. Zeroized on drop; its bytes are never
+/// printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HopKey(Zeroizing<[u8; 32]>);
+
+impl HopKey {
+    /// `HKDF-SHA256(ikm = k_dir, salt = link_id, info = "CIRIS-E1-HOP-SEAL-V1",
+    /// L = 32)`.
+    fn derive(k_dir: &[u8; 32], link_id: &[u8; 16]) -> Self {
+        let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(&link_id[..]), &k_dir[..]);
+        let mut out = Zeroizing::new([0u8; 32]);
+        // 32 bytes is within HKDF-SHA256's output bound, so this cannot fail.
+        if hk.expand(HOP_SEAL_INFO, &mut out[..]).is_err() {
+            out.fill(0);
+        }
+        Self(out)
+    }
+
+    /// The key bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for HopKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HopKey(..)")
+    }
+}
+
+/// The per-hop media keys of one link at one phase. See
+/// [`LinkSeal::hop_keys`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopKeys {
+    /// For what this end sends.
+    pub seal: HopKey,
+    /// For what this end receives.
+    pub open: HopKey,
+    /// The previous phase's open key, until retired.
+    pub open_previous: Option<HopKey>,
+    /// The key phase these keys belong to.
+    pub phase: u8,
+}
+
+/// Why [`LinkSeal::seal_with`] did not send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealWithError<E> {
+    /// The seal refused.
+    Seal(SealError),
+    /// The send closure refused. No counter was consumed.
+    Send(E),
+}
+
 const fn lane_index(lane: Lane) -> usize {
     lane.as_u8() as usize - 1
 }
@@ -163,6 +224,12 @@ pub struct LinkSeal {
     link_id: [u8; 16],
     send0: Zeroizing<[u8; 32]>,
     send1: Option<Zeroizing<[u8; 32]>>,
+    /// The direction keys this end OPENS under, by phase. Kept only so the
+    /// per-hop media key can be derived inside the seal.
+    open0: Zeroizing<[u8; 32]>,
+    open1: Option<Zeroizing<[u8; 32]>>,
+    /// Whether phase 0's open key is still held after a promotion.
+    open0_held: bool,
     role: Role,
     /// The next counter per lane, `None` once spent.
     next: [Option<u64>; LANES],
@@ -187,9 +254,36 @@ impl LinkSeal {
             link_id: link_id.0,
             send0: Zeroizing::new(*keys.seal_key(role)),
             send1: None,
+            open0: Zeroizing::new(*keys.open_key(role)),
+            open1: None,
+            open0_held: true,
             role,
             next: [Some(0); LANES],
             opener: FrameOpener::from_session_keys(role, keys, &link_id.0),
+            max_frame: DEFAULT_MAX_FRAME,
+        }
+    }
+
+    /// A seal from known direction keys, for known-answer tests only: this
+    /// end seals under `seal_dir` and opens under `open_dir`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_direction_keys_for_test(
+        seal_dir: [u8; 32],
+        open_dir: [u8; 32],
+        link_id: LinkId,
+    ) -> Self {
+        let (i2r, r2i) = (seal_dir, open_dir);
+        Self {
+            link_id: link_id.0,
+            send0: Zeroizing::new(seal_dir),
+            send1: None,
+            open0: Zeroizing::new(open_dir),
+            open1: None,
+            open0_held: true,
+            role: Role::Initiator,
+            next: [Some(0); LANES],
+            opener: FrameOpener::new(Role::Initiator, &i2r, &r2i, &link_id.0),
             max_frame: DEFAULT_MAX_FRAME,
         }
     }
@@ -213,30 +307,56 @@ impl LinkSeal {
     /// [`SealError::CounterExhausted`] before a counter could wrap, and
     /// [`SealError::PlaintextTooLarge`].
     pub fn seal(&mut self, lane: Lane, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        let (frame, counter) = self.build(lane, plaintext)?;
+        self.next[lane_index(lane)] = Some(counter + 1);
+        Ok(frame)
+    }
+
+    /// Seal one frame on `lane` and hand it to `send`, and consume the
+    /// counter only if `send` succeeds.
+    ///
+    /// For a layer that numbers its own units (a datagram's sequence): when
+    /// `send` refuses, the frame never left the node, so its counter is
+    /// reused and nothing is skipped. The caller holds the seal across the
+    /// whole call, so the counter and the layer's sequence advance together.
+    /// `send` MUST NOT have put the frame on the wire when it returns `Err`.
+    ///
+    /// # Errors
+    /// [`SealWithError::Seal`] as [`Self::seal`]; [`SealWithError::Send`] with
+    /// `send`'s own error.
+    pub fn seal_with<T, E>(
+        &mut self,
+        lane: Lane,
+        plaintext: &[u8],
+        send: impl FnOnce(&[u8]) -> Result<T, E>,
+    ) -> Result<T, SealWithError<E>> {
+        let (frame, counter) = self.build(lane, plaintext).map_err(SealWithError::Seal)?;
+        let out = send(&frame).map_err(SealWithError::Send)?;
+        self.next[lane_index(lane)] = Some(counter + 1);
+        Ok(out)
+    }
+
+    /// The next frame on `lane`, and the counter it used. Consumes nothing.
+    fn build(&mut self, lane: Lane, plaintext: &[u8]) -> Result<(Vec<u8>, u64), SealError> {
         if plaintext.len().saturating_add(SEAL_OVERHEAD) > self.max_frame {
             return Err(SealError::PlaintextTooLarge);
         }
         let i = lane_index(lane);
         let counter = match self.next[i] {
-            // `u64::MAX` is never used, so the increment below cannot wrap.
+            // `u64::MAX` is never used, so the increment cannot wrap.
             Some(c) if c < u64::MAX => c,
             _ => {
                 self.next[i] = None;
                 return Err(SealError::CounterExhausted);
             }
         };
-        self.next[i] = Some(counter + 1);
         let (key, phase) = match &self.send1 {
             Some(k) => (k, PHASE_PROMOTED),
             None => (&self.send0, 0),
         };
-        Ok(seal_frame(
-            key,
-            &self.link_id,
-            lane,
-            phase,
+        Ok((
+            seal_frame(key, &self.link_id, lane, phase, counter, plaintext),
             counter,
-            plaintext,
         ))
     }
 
@@ -269,6 +389,7 @@ impl LinkSeal {
         }
         self.opener.promote_session_keys(new_keys)?;
         self.send1 = Some(Zeroizing::new(*new_keys.seal_key(self.role)));
+        self.open1 = Some(Zeroizing::new(*new_keys.open_key(self.role)));
         Ok(())
     }
 
@@ -277,6 +398,29 @@ impl LinkSeal {
     /// nothing.
     pub fn retire_previous(&mut self) {
         self.opener.retire_phase0();
+        self.open0_held = false;
+    }
+
+    /// The per-hop media keys of this link, derived inside the seal so the
+    /// direction keys never leave it. `seal` is for what this end sends, `open`
+    /// for what it receives, both of the newest phase; `open_previous` is the
+    /// previous phase's open key, held after a promotion until
+    /// [`Self::retire_previous`], so chunks in flight across the promotion
+    /// still open.
+    #[must_use]
+    pub fn hop_keys(&self) -> HopKeys {
+        let (seal_dir, open_dir, phase) = match (&self.send1, &self.open1) {
+            (Some(s), Some(o)) => (s, o, PHASE_PROMOTED),
+            _ => (&self.send0, &self.open0, 0),
+        };
+        let open_previous = (self.open1.is_some() && self.open0_held)
+            .then(|| HopKey::derive(&self.open0, &self.link_id));
+        HopKeys {
+            seal: HopKey::derive(seal_dir, &self.link_id),
+            open: HopKey::derive(open_dir, &self.link_id),
+            open_previous,
+            phase,
+        }
     }
 
     /// Frames dropped as a stale phase.

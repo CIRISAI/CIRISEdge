@@ -1,0 +1,672 @@
+//! An in-process network for tests: [`MemNet`] and its nodes, [`MemLink`].
+//!
+//! Messages on one link stay ordered, as on the real layer. Every event for a
+//! node, `Up`, `Data` and `Closed`, goes through one queue per endpoint, so a
+//! delay never reorders them.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use tokio::sync::mpsc;
+
+mod datagram;
+mod direct;
+
+pub use datagram::{DatagramModel, DatagramStats, BASE_DATAGRAM_MTU};
+use datagram::{DgNode, DgState};
+use direct::{DirectItem, DirectState};
+pub use direct::{DirectScript, SCRIPTED_REJECT};
+
+use super::{
+    Datagram, DatagramError, Destination, LinkError, LinkEvent, LinkHandle, LinkLayer, PathKind,
+    MAX_MESSAGE,
+};
+
+/// The part size a [`MemLink`] reports.
+pub const MEM_PART_SIZE: usize = BASE_DATAGRAM_MTU - 4;
+
+type Dest = [u8; 16];
+type Key = (Dest, u64);
+
+enum Item {
+    Up { initiator: bool, peer: Dest },
+    Data(Vec<u8>),
+    Direct(DirectItem),
+    Closed,
+}
+
+struct Endpoint {
+    peer: Key,
+    /// Items for this endpoint's own node.
+    inbox: mpsc::UnboundedSender<Item>,
+}
+
+struct NodeRec {
+    events: mpsc::Sender<LinkEvent>,
+    dg: Arc<DgNode>,
+}
+
+#[derive(Default)]
+struct State {
+    nodes: HashMap<Dest, NodeRec>,
+    links: HashMap<Key, Endpoint>,
+    partitions: HashSet<(Dest, Dest)>,
+    next: u64,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    delay: Mutex<(u64, u64)>,
+    rng: Mutex<StdRng>,
+    dg: Mutex<DgState>,
+    direct: Mutex<DirectState>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn pair(a: Dest, b: Dest) -> (Dest, Dest) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// An in-process network.
+#[derive(Clone)]
+pub struct MemNet {
+    shared: Arc<Shared>,
+}
+
+impl MemNet {
+    /// A new network. `seed` fixes the delays.
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State::default()),
+                delay: Mutex::new((0, 0)),
+                rng: Mutex::new(StdRng::seed_from_u64(seed)),
+                dg: Mutex::new(DgState::new(seed)),
+                direct: Mutex::new(DirectState::default()),
+            }),
+        }
+    }
+
+    /// Add a node with this destination hash.
+    #[must_use]
+    pub fn node(&self, destination: [u8; 16]) -> Arc<MemLink> {
+        let (tx, rx) = mpsc::channel(4096);
+        let cap = lock(&self.shared.dg).queue_cap;
+        let (dg, dg_rx) = DgNode::new(cap);
+        lock(&self.shared.state).nodes.insert(
+            destination,
+            NodeRec {
+                events: tx,
+                dg: Arc::clone(&dg),
+            },
+        );
+        tokio::spawn(datagram::run(self.shared.clone(), dg));
+        Arc::new(MemLink {
+            shared: self.shared.clone(),
+            dest: destination,
+            events: Mutex::new(Some(rx)),
+            datagrams: Mutex::new(Some(dg_rx)),
+        })
+    }
+
+    /// The depth of the datagram queue of nodes made after this call
+    /// (default 1,024). A full queue sheds and counts.
+    pub fn set_datagram_queue(&self, capacity: usize) {
+        lock(&self.shared.dg).queue_cap = capacity;
+    }
+
+    /// Set one direction's datagram path model. The default is a clean path.
+    pub fn set_datagram_model(&self, from: [u8; 16], to: [u8; 16], model: DatagramModel) {
+        lock(&self.shared.dg).set_model(from, to, model);
+    }
+
+    /// Drop the next `n` datagrams `from` sends to `to`. They are numbered,
+    /// so the receiver sees a gap.
+    pub fn lose_next_datagrams(&self, from: [u8; 16], to: [u8; 16], n: u64) {
+        lock(&self.shared.dg).lose_next(from, to, n);
+    }
+
+    /// Move the pair onto another path, both directions. Datagrams already in
+    /// flight keep their old delivery times, so they can land after newer
+    /// ones sent on the new path: the reorder of a path move.
+    pub fn move_path(&self, a: [u8; 16], b: [u8; 16], to: DatagramModel) {
+        let mut dg = lock(&self.shared.dg);
+        dg.set_model(a, b, to.clone());
+        dg.set_model(b, a, to);
+    }
+
+    /// Script what an upgrade of a link between `a` and `b` ends in, and (for
+    /// `Accept`) the part size the link has after the move.
+    pub fn script_direct(
+        &self,
+        a: [u8; 16],
+        b: [u8; 16],
+        script: DirectScript,
+        part_size_after: Option<usize>,
+    ) {
+        lock(&self.shared.direct).script(a, b, script, part_size_after);
+    }
+
+    /// What `path_of` reads for links between `a` and `b` while they are not
+    /// direct: `Forwarded { hops }`.
+    pub fn set_relayed(&self, a: [u8; 16], b: [u8; 16], hops: u8) {
+        lock(&self.shared.direct).set_relayed(a, b, hops);
+    }
+
+    /// The direct path between `a` and `b` goes down, as a punched interface
+    /// dying does: both ends get `DirectDown` and the link stays up.
+    pub fn direct_down(&self, a: [u8; 16], b: [u8; 16]) {
+        let key = {
+            let st = lock(&self.shared.state);
+            st.links
+                .iter()
+                .find(|(k, e)| k.0 == a && e.peer.0 == b)
+                .map(|(k, _)| *k)
+        };
+        if let Some(k) = key {
+            let _ = direct::retire(&self.shared, k);
+        }
+    }
+
+    /// Whether the upgrade guard is on for `link` at `node`.
+    #[must_use]
+    pub fn upgrade_guard(&self, node: [u8; 16], link: LinkHandle) -> bool {
+        lock(&self.shared.direct).guard_on(&(node, link.0))
+    }
+
+    /// The escalation decision last set for `link` at `node`.
+    #[must_use]
+    pub fn escalation(&self, node: [u8; 16], link: LinkHandle) -> Option<bool> {
+        lock(&self.shared.direct).escalation(&(node, link.0))
+    }
+
+    /// Fail the next `n` sends from `node` with `PathChanged`, as a send
+    /// that meets a path move does.
+    pub fn fail_sends_with_path_changed(&self, node: [u8; 16], n: u64) {
+        lock(&self.shared.direct).fail_sends_with_path_changed(node, n);
+    }
+
+    /// What `node` has seen of datagrams: the sends (and losses) counted at
+    /// the sender's receiver, and its own deliveries.
+    #[must_use]
+    pub fn datagram_stats(&self, node: [u8; 16]) -> DatagramStats {
+        lock(&self.shared.state)
+            .nodes
+            .get(&node)
+            .map(|n| n.dg.stats())
+            .unwrap_or_default()
+    }
+
+    /// Close the links between `a` and `b`. Both ends get `Closed`.
+    pub fn set_drop_link(&self, a: [u8; 16], b: [u8; 16]) {
+        let keys: Vec<Key> = {
+            let st = lock(&self.shared.state);
+            st.links
+                .iter()
+                .filter(|(k, e)| (k.0 == a && e.peer.0 == b) || (k.0 == b && e.peer.0 == a))
+                .map(|(k, _)| *k)
+                .collect()
+        };
+        for k in keys {
+            close_key(&self.shared, k);
+        }
+    }
+
+    /// Cut or restore the route between `a` and `b`. While cut, a dial fails
+    /// with [`LinkError::Partitioned`] and announces do not cross. Cutting
+    /// also closes the links that exist between them.
+    pub fn partition(&self, a: [u8; 16], b: [u8; 16], cut: bool) {
+        {
+            let mut st = lock(&self.shared.state);
+            if cut {
+                st.partitions.insert(pair(a, b));
+            } else {
+                st.partitions.remove(&pair(a, b));
+            }
+        }
+        if cut {
+            self.set_drop_link(a, b);
+        }
+    }
+
+    /// Delay every delivery by a random time in this range, in milliseconds.
+    pub fn delay_ms(&self, range: RangeInclusive<u64>) {
+        *lock(&self.shared.delay) = (*range.start(), *range.end());
+    }
+}
+
+/// Create one endpoint and the task that delivers its events in order.
+fn make_endpoint(shared: &Arc<Shared>, st: &mut State, dest: Dest, peer: Key) -> Key {
+    st.next += 1;
+    let key = (dest, st.next);
+    let (tx, mut rx) = mpsc::unbounded_channel::<Item>();
+    st.links.insert(key, Endpoint { peer, inbox: tx });
+    let Some(events) = st.nodes.get(&dest).map(|n| n.events.clone()) else {
+        return key;
+    };
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let handle = LinkHandle(key.1);
+        while let Some(item) = rx.recv().await {
+            let (lo, hi) = *lock(&shared.delay);
+            if hi > 0 {
+                let ms = lock(&shared.rng).gen_range(lo..=hi);
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+            let (ev, last) = match item {
+                Item::Up { initiator, peer } => (
+                    LinkEvent::Up {
+                        link: handle,
+                        initiator,
+                        peer_destination: Some(peer),
+                    },
+                    false,
+                ),
+                Item::Data(bytes) => (
+                    LinkEvent::Data {
+                        link: handle,
+                        bytes,
+                    },
+                    false,
+                ),
+                Item::Direct(d) => (d.into_event(handle), false),
+                Item::Closed => (LinkEvent::Closed { link: handle }, true),
+            };
+            if events.send(ev).await.is_err() || last {
+                break;
+            }
+        }
+    });
+    key
+}
+
+/// Remove both ends of the link `k` and tell both nodes.
+fn close_key(shared: &Shared, k: Key) {
+    let mut gone = vec![k];
+    {
+        let mut st = lock(&shared.state);
+        let Some(e) = st.links.remove(&k) else {
+            return;
+        };
+        let _ = e.inbox.send(Item::Closed);
+        if let Some(p) = st.links.remove(&e.peer) {
+            let _ = p.inbox.send(Item::Closed);
+            gone.push(e.peer);
+        }
+    }
+    let mut dg = lock(&shared.dg);
+    for g in &gone {
+        dg.forget(g);
+    }
+}
+
+/// One node of a [`MemNet`].
+pub struct MemLink {
+    shared: Arc<Shared>,
+    dest: Dest,
+    events: Mutex<Option<mpsc::Receiver<LinkEvent>>>,
+    datagrams: Mutex<Option<mpsc::Receiver<Datagram>>>,
+}
+
+#[async_trait::async_trait]
+impl LinkLayer for MemLink {
+    async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        let shared = &self.shared;
+        let mut st = lock(&shared.state);
+        if !st.nodes.contains_key(&to.hash) || to.hash == self.dest {
+            return Err(LinkError::Unreachable);
+        }
+        if st.partitions.contains(&pair(self.dest, to.hash)) {
+            return Err(LinkError::Partitioned);
+        }
+        // Create both endpoints, each pointing at the other.
+        let a_key_placeholder = (self.dest, 0);
+        let a = make_endpoint(shared, &mut st, self.dest, a_key_placeholder);
+        let b = make_endpoint(shared, &mut st, to.hash, a);
+        if let Some(e) = st.links.get_mut(&a) {
+            e.peer = b;
+        }
+        let me = st.links.get(&a).map(|e| e.inbox.clone());
+        let them = st.links.get(&b).map(|e| e.inbox.clone());
+        drop(st);
+        if let (Some(me), Some(them)) = (me, them) {
+            let _ = me.send(Item::Up {
+                initiator: true,
+                peer: to.hash,
+            });
+            let _ = them.send(Item::Up {
+                initiator: false,
+                peer: self.dest,
+            });
+        }
+        Ok(LinkHandle(a.1))
+    }
+
+    async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
+        if bytes.len() > MAX_MESSAGE {
+            return Err(LinkError::MessageTooLarge);
+        }
+        if lock(&self.shared.direct).take_path_changed(self.dest) {
+            return Err(LinkError::PathChanged);
+        }
+        let st = lock(&self.shared.state);
+        let peer = st
+            .links
+            .get(&(self.dest, link.0))
+            .map(|e| e.peer)
+            .ok_or(LinkError::Closed)?;
+        let inbox = st
+            .links
+            .get(&peer)
+            .map(|e| e.inbox.clone())
+            .ok_or(LinkError::Closed)?;
+        drop(st);
+        inbox.send(Item::Data(bytes)).map_err(|_| LinkError::Closed)
+    }
+
+    async fn close(&self, link: LinkHandle) {
+        close_key(&self.shared, (self.dest, link.0));
+    }
+
+    fn part_size(&self, link: LinkHandle) -> usize {
+        let peer = lock(&self.shared.state)
+            .links
+            .get(&(self.dest, link.0))
+            .map(|e| e.peer.0);
+        peer.and_then(|p| lock(&self.shared.direct).part_size(self.dest, p))
+            .unwrap_or(MEM_PART_SIZE)
+    }
+
+    async fn propose_direct(&self, link: LinkHandle) -> Result<(), LinkError> {
+        direct::propose(&self.shared, (self.dest, link.0))
+    }
+
+    async fn answer_direct(&self, link: LinkHandle, accept: bool) -> Result<(), LinkError> {
+        direct::answer(&self.shared, (self.dest, link.0), accept)
+    }
+
+    async fn retire_direct(&self, link: LinkHandle) -> Result<(), LinkError> {
+        direct::retire(&self.shared, (self.dest, link.0))
+    }
+
+    fn set_escalation(&self, link: LinkHandle, allowed: bool) {
+        lock(&self.shared.direct).set_escalation((self.dest, link.0), allowed);
+    }
+
+    fn set_upgrade_guard(&self, link: LinkHandle, on: bool) {
+        lock(&self.shared.direct).set_guard((self.dest, link.0), on);
+    }
+
+    fn path_of(&self, link: LinkHandle, peer: [u8; 16]) -> PathKind {
+        let known = lock(&self.shared.state)
+            .links
+            .contains_key(&(self.dest, link.0));
+        if !known {
+            return PathKind::Unknown;
+        }
+        lock(&self.shared.direct).path(self.dest, peer)
+    }
+
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        let targets: Vec<mpsc::Sender<LinkEvent>> = {
+            let st = lock(&self.shared.state);
+            st.nodes
+                .iter()
+                .filter(|(d, _)| **d != self.dest && !st.partitions.contains(&pair(self.dest, **d)))
+                .map(|(_, n)| n.events.clone())
+                .collect()
+        };
+        for t in targets {
+            let _ = t
+                .send(LinkEvent::Announce {
+                    destination: self.dest,
+                    app_data: app_data.clone(),
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    fn own_destination(&self) -> [u8; 16] {
+        self.dest
+    }
+
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        lock(&self.events).take()
+    }
+
+    fn datagram_mtu(&self, link: LinkHandle) -> Option<usize> {
+        let peer = lock(&self.shared.state)
+            .links
+            .get(&(self.dest, link.0))
+            .map(|e| e.peer)?;
+        Some(lock(&self.shared.dg).mtu(self.dest, peer.0))
+    }
+
+    fn try_send_datagram(&self, link: LinkHandle, bytes: &[u8]) -> Result<u32, DatagramError> {
+        let (peer, rx, tx) = {
+            let st = lock(&self.shared.state);
+            let peer = st
+                .links
+                .get(&(self.dest, link.0))
+                .map(|e| e.peer)
+                .ok_or(DatagramError::Closed)?;
+            let rx = st
+                .nodes
+                .get(&peer.0)
+                .map(|n| Arc::clone(&n.dg))
+                .ok_or(DatagramError::Closed)?;
+            let tx = st
+                .nodes
+                .get(&self.dest)
+                .map(|n| Arc::clone(&n.dg))
+                .ok_or(DatagramError::Closed)?;
+            (peer, rx, tx)
+        };
+        datagram::send(&self.shared, (self.dest, link.0), peer, &tx, &rx, bytes)
+    }
+
+    fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
+        lock(&self.datagrams).take()
+    }
+}
+
+#[cfg(test)]
+mod dgram_tests;
+
+#[cfg(test)]
+mod direct_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    async fn next(rx: &mut mpsc::Receiver<LinkEvent>) -> LinkEvent {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("an event within the deadline")
+            .expect("the stream is open")
+    }
+
+    struct Pair {
+        net: MemNet,
+        a: Arc<MemLink>,
+        b: Arc<MemLink>,
+        ea: mpsc::Receiver<LinkEvent>,
+        eb: mpsc::Receiver<LinkEvent>,
+    }
+
+    fn pair_of_nodes() -> Pair {
+        let net = MemNet::new(1);
+        let a = net.node([1; 16]);
+        let b = net.node([2; 16]);
+        let ea = a.take_events().unwrap();
+        let eb = b.take_events().unwrap();
+        Pair { net, a, b, ea, eb }
+    }
+
+    async fn linked() -> (Pair, LinkHandle, LinkHandle) {
+        let mut p = pair_of_nodes();
+        let la = p.a.dial(&Destination { hash: [2; 16] }).await.unwrap();
+        let LinkEvent::Up { link: lb, .. } = next(&mut p.eb).await else {
+            panic!("Up expected at b");
+        };
+        let LinkEvent::Up { link, .. } = next(&mut p.ea).await else {
+            panic!("Up expected at a");
+        };
+        assert_eq!(link, la);
+        (p, la, lb)
+    }
+
+    /// Catches an Up that is missing at one end or has the wrong role.
+    #[tokio::test]
+    async fn a_dial_gives_up_at_both_ends_with_opposite_roles() {
+        let mut p = pair_of_nodes();
+        let la = p.a.dial(&Destination { hash: [2; 16] }).await.unwrap();
+        assert_eq!(
+            next(&mut p.ea).await,
+            LinkEvent::Up {
+                link: la,
+                initiator: true,
+                peer_destination: Some([2; 16])
+            }
+        );
+        let LinkEvent::Up {
+            initiator,
+            peer_destination,
+            ..
+        } = next(&mut p.eb).await
+        else {
+            panic!("Up expected");
+        };
+        assert!(!initiator);
+        assert_eq!(peer_destination, Some([1; 16]));
+    }
+
+    /// Catches a message split, merged or reordered, at three sizes.
+    #[tokio::test]
+    async fn data_arrives_whole_and_in_order() {
+        let (mut p, la, lb) = linked().await;
+        let sizes = [1usize, 65_536, MAX_MESSAGE];
+        for (i, n) in sizes.iter().enumerate() {
+            let fill = u8::try_from(i + 1).unwrap();
+            p.a.send(la, vec![fill; *n]).await.unwrap();
+        }
+        for (i, n) in sizes.iter().enumerate() {
+            let fill = u8::try_from(i + 1).unwrap();
+            assert_eq!(
+                next(&mut p.eb).await,
+                LinkEvent::Data {
+                    link: lb,
+                    bytes: vec![fill; *n]
+                }
+            );
+        }
+        // And back.
+        p.b.send(lb, b"reply".to_vec()).await.unwrap();
+        assert_eq!(
+            next(&mut p.ea).await,
+            LinkEvent::Data {
+                link: la,
+                bytes: b"reply".to_vec()
+            }
+        );
+    }
+
+    /// Catches order lost under random delay.
+    #[tokio::test]
+    async fn order_holds_under_delay() {
+        let (mut p, la, lb) = linked().await;
+        p.net.delay_ms(0..=5);
+        for i in 0..40u8 {
+            p.a.send(la, vec![i]).await.unwrap();
+        }
+        for i in 0..40u8 {
+            assert_eq!(
+                next(&mut p.eb).await,
+                LinkEvent::Data {
+                    link: lb,
+                    bytes: vec![i]
+                }
+            );
+        }
+    }
+
+    /// Catches a size bound that is not enforced.
+    #[tokio::test]
+    async fn a_message_over_the_bound_is_refused() {
+        let (p, la, _) = linked().await;
+        let e = p.a.send(la, vec![0; MAX_MESSAGE + 1]).await.unwrap_err();
+        assert_eq!(e.token(), "link_message_too_large");
+    }
+
+    /// Catches a close that reaches one end only, and a send after close.
+    #[tokio::test]
+    async fn close_gives_closed_at_both_ends() {
+        let (mut p, la, lb) = linked().await;
+        p.a.close(la).await;
+        assert_eq!(next(&mut p.ea).await, LinkEvent::Closed { link: la });
+        assert_eq!(next(&mut p.eb).await, LinkEvent::Closed { link: lb });
+        assert_eq!(p.a.send(la, vec![1]).await.unwrap_err(), LinkError::Closed);
+        assert_eq!(p.b.send(lb, vec![1]).await.unwrap_err(), LinkError::Closed);
+    }
+
+    /// Catches a drop control that leaves the link alive.
+    #[tokio::test]
+    async fn a_dropped_link_closes_both_ends() {
+        let (mut p, la, lb) = linked().await;
+        p.net.set_drop_link([1; 16], [2; 16]);
+        assert_eq!(next(&mut p.ea).await, LinkEvent::Closed { link: la });
+        assert_eq!(next(&mut p.eb).await, LinkEvent::Closed { link: lb });
+    }
+
+    /// Catches a partition that still lets a dial through, and one that never lifts.
+    #[tokio::test]
+    async fn a_partition_makes_dial_fail_by_name_until_lifted() {
+        let p = pair_of_nodes();
+        p.net.partition([1; 16], [2; 16], true);
+        let e = p.a.dial(&Destination { hash: [2; 16] }).await.unwrap_err();
+        assert_eq!(e.token(), "link_partitioned");
+        let e = p.a.dial(&Destination { hash: [9; 16] }).await.unwrap_err();
+        assert_eq!(e.token(), "link_unreachable");
+        p.net.partition([1; 16], [2; 16], false);
+        assert!(p.a.dial(&Destination { hash: [2; 16] }).await.is_ok());
+    }
+
+    /// Catches an announce that misses a node, reaches its sender, or crosses a partition.
+    #[tokio::test]
+    async fn an_announce_reaches_the_others_not_the_partitioned() {
+        let net = MemNet::new(2);
+        let a = net.node([1; 16]);
+        let b = net.node([2; 16]);
+        let c = net.node([3; 16]);
+        let mut ea = a.take_events().unwrap();
+        let mut eb = b.take_events().unwrap();
+        let mut ec = c.take_events().unwrap();
+        net.partition([1; 16], [3; 16], true);
+        a.announce(b"hello".to_vec()).await.unwrap();
+        assert_eq!(
+            next(&mut eb).await,
+            LinkEvent::Announce {
+                destination: [1; 16],
+                app_data: b"hello".to_vec()
+            }
+        );
+        assert!(ec.try_recv().is_err());
+        assert!(ea.try_recv().is_err());
+        assert!(a.take_events().is_none(), "the stream is taken once");
+    }
+}

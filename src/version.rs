@@ -1,11 +1,10 @@
 //! Crate version exposure.
 //!
-//! Three surfaces for the same `CARGO_PKG_VERSION` literal — each one
+//! Two surfaces for the same `CARGO_PKG_VERSION` literal — each one
 //! exists so a distinct consumer can read **what the loaded binary
-//! actually is**, not just what the pip pin claims:
+//! actually is**:
 //!
-//! 1. **`pub const VERSION`** — Rust callers (and the PyO3 layer's
-//!    `__version__` module attribute) read this directly.
+//! 1. **`pub const VERSION`** — Rust callers read this directly.
 //!
 //! 2. **`pub extern "C" fn ciris_edge_version()`** — C FFI accessor
 //!    matching the `ciris-verify` template. The `#[no_mangle]` +
@@ -16,14 +15,9 @@
 //!    the pinned wheel (closes the cohabitation-skew class where a
 //!    stale/swapped `.so` slips through silently).
 //!
-//! 3. **PyO3 `__version__`** — Python consumers `import ciris_edge;
-//!    ciris_edge.__version__`. Wired in `src/ffi/pyo3.rs` against this
-//!    module's [`VERSION`] constant so the three surfaces never drift.
-//!
 //! The agent's Trust page (CIRISPersist#189 driver) needs the
-//! **binary's self-reported version read at runtime**, not just the
-//! pip pin — so a binary that doesn't match its pin (or the registry's
-//! canonical manifest) is *visibly* flagged. All three surfaces above
+//! **binary's self-reported version read at runtime**, so a binary that
+//! doesn't match its pin is *visibly* flagged. Both surfaces above
 //! satisfy that requirement.
 //!
 //! See CIRISVerify's `src/ciris-verify-ffi/src/lib.rs` (the reference
