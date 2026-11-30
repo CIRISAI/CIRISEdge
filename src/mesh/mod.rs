@@ -22,6 +22,7 @@ pub mod mailbox;
 pub mod media;
 pub mod metrics;
 pub mod node;
+pub mod onion_status;
 pub mod pace;
 pub mod pairing_code;
 mod pairing_wordlist;

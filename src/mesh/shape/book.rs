@@ -121,6 +121,8 @@ pub const TOKEN_ENCODE_FAILED: &str = TOKEN_OFFER_MALFORMED;
 /// A shaped-only node refused a file over 64 KiB (`MAX_SHAPED_FILE_BYTES`):
 /// "This file is too large to access over shaped links."
 pub const TOKEN_FILE_TOO_LARGE: &str = "mesh_shape_file_too_large";
+/// The exact string a shaped-only node serves with `TOKEN_FILE_TOO_LARGE`.
+pub const FILE_TOO_LARGE_TEXT: &str = "This file is too large to access over shaped links";
 /// A shaped-only node refused a call or media link: calls ride unshaped links
 /// only. Matches `crate::observability::SHAPED_ONLY_NO_MEDIA`.
 pub const TOKEN_SHAPED_ONLY_NO_MEDIA: &str = "shaped_only_no_media";
