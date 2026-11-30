@@ -19,11 +19,19 @@
 //!   own hop key in custody beside the transit key;
 //! - [`relay`] — the relay step: shaped links only, period, replay bound,
 //!   hold bound, and the `CONP` framing;
+//! - [`layers`] — the per-period deal of relays to three layers, a pure
+//!   function of the fold facts it is given, and the floor;
+//! - [`liveness`] — this node's own count of answering relays per layer;
+//! - [`sender`] — route choice over the deal and liveness, the publication
+//!   and the delivery onto a receiver's route;
 //! - [`tokens`] — every token the tier emits.
 
 pub mod hop_key;
+pub mod layers;
+pub mod liveness;
 pub mod packet;
 pub mod relay;
+pub mod sender;
 pub mod tokens;
 
 /// The rendezvous period length in seconds: `floor(unix_seconds / 3600)` on
