@@ -15,8 +15,8 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-/// Longest id, in bytes.
-pub const MAX_ID_LEN: usize = 64;
+/// Length of every id, in bytes. Statement ids and row ids are both exactly this long.
+pub const ID_LEN: usize = 32;
 /// Most ids in one `Have`, `Want` or `Miss` frame.
 pub const MAX_IDS_PER_FRAME: usize = 512;
 /// Longest statement, in bytes.
@@ -29,6 +29,11 @@ pub const MAX_OPAQUE_PAYLOAD: usize = 8 * 1024;
 pub const MAX_PROOF_LEN: usize = 8 * 1024;
 /// Longest refusal name, in bytes.
 pub const MAX_NAME_LEN: usize = 64;
+
+/// Most statements in one `Hello` frame.
+pub const MAX_HELLO_STATEMENTS: usize = 32;
+/// Most statement bytes in one `Hello` frame, summed over its statements.
+pub const MAX_HELLO_LEN: usize = 256 * 1024;
 
 /// The version byte every frame carries.
 pub const FRAME_VERSION: u8 = 0x01;
@@ -64,20 +69,22 @@ const ALL_MAGICS: [[u8; 4]; 7] = [
     RESPONSE_MAGIC,
 ];
 
-/// An id: opaque bytes, one to `MAX_ID_LEN` long.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Id(pub Vec<u8>);
+/// The id of one signed statement: exactly 32 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StatementId(pub [u8; ID_LEN]);
 
-impl Id {
-    /// Wrap bytes as an id. The length is checked when the frame is encoded.
-    pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
-        Id(bytes.into())
-    }
+/// The id of the row a statement belongs to: exactly 32 bytes. A row can
+/// have several statements, one per signer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RowId(pub [u8; ID_LEN]);
 
-    /// The id's bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
+/// One statement in a `Hello`, with the row it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloStatement {
+    /// The row this statement belongs to, as the sender offers it.
+    pub row_id: RowId,
+    /// The signed statement, as opaque bytes.
+    pub statement: Arc<[u8]>,
 }
 
 /// How a `Response` ended.
@@ -97,29 +104,32 @@ pub enum Status {
 /// One mesh frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
-    /// The first frame on a link: the sender's own key record and its own
-    /// route row.
+    /// The first frame on a link: the statements the receiver needs so
+    /// nothing waits. Order is significant and is preserved. The sender lists
+    /// its key record(s), then its roster rows, then both statements of its
+    /// own route row.
     Hello {
-        /// The sender's key record statement.
-        key_record: Arc<[u8]>,
-        /// The sender's own route (occurrence) statement.
-        occurrence: Arc<[u8]>,
+        /// One to `MAX_HELLO_STATEMENTS` statements, `MAX_HELLO_LEN` bytes in
+        /// all.
+        statements: Vec<HelloStatement>,
     },
     /// "I hold these and you may have them."
     Have {
-        /// The ids offered.
-        ids: Vec<Id>,
+        /// The statement ids offered.
+        ids: Vec<StatementId>,
     },
     /// "Send me these."
     Want {
-        /// The ids asked for.
-        ids: Vec<Id>,
+        /// The statement ids asked for.
+        ids: Vec<StatementId>,
     },
-    /// One row, byte for byte.
+    /// One statement, byte for byte, with the row it belongs to.
     Row {
-        /// The row's id.
-        id: Id,
-        /// The signed row, as opaque bytes.
+        /// The row id the sender offers. The receiver's store checks it.
+        row_id: RowId,
+        /// The id of this statement.
+        statement_id: StatementId,
+        /// The signed statement, as opaque bytes.
         statement: Arc<[u8]>,
     },
     /// "Not available from me now."
@@ -128,8 +138,8 @@ pub enum Frame {
     /// it holds a row the asker may not have, so "I do not have it", "you may
     /// not have it" and "I am too busy" all look the same on the wire.
     Miss {
-        /// The ids that are not available.
-        ids: Vec<Id>,
+        /// The statement ids that are not available.
+        ids: Vec<StatementId>,
         /// A hint for when to ask again, in milliseconds.
         retry_after_ms: u32,
     },
@@ -202,7 +212,7 @@ pub enum DecodeError {
     /// The version byte is not `FRAME_VERSION`.
     #[error("mesh frame version is unknown")]
     UnknownVersion,
-    /// An id, statement or proof that must not be empty is empty.
+    /// A statement, key record, proof or hello that must not be empty is empty.
     #[error("mesh frame field {field} is empty")]
     EmptyField {
         /// Which field.
@@ -333,26 +343,18 @@ fn put_blob16(
     Ok(())
 }
 
-fn put_id(out: &mut Vec<u8>, id: &Id) -> Result<(), EncodeError> {
-    check_len(id.0.len(), MAX_ID_LEN, true, "id")?;
-    let len = u8::try_from(id.0.len()).map_err(|_| EncodeError::OverLimit { field: "id" })?;
-    out.push(len);
-    out.extend_from_slice(&id.0);
-    Ok(())
-}
-
-fn put_ids(out: &mut Vec<u8>, ids: &[Id]) -> Result<(), EncodeError> {
+fn put_ids(out: &mut Vec<u8>, ids: &[StatementId]) -> Result<(), EncodeError> {
     if ids.len() > MAX_IDS_PER_FRAME {
         return Err(EncodeError::OverLimit { field: "ids" });
     }
     let count = u16::try_from(ids.len()).map_err(|_| EncodeError::OverLimit { field: "ids" })?;
     out.extend_from_slice(&count.to_be_bytes());
-    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(ids.len());
+    let mut seen: HashSet<&[u8; ID_LEN]> = HashSet::with_capacity(ids.len());
     for id in ids {
-        put_id(out, id)?;
-        if !seen.insert(id.as_bytes()) {
+        if !seen.insert(&id.0) {
             return Err(EncodeError::RepeatedId);
         }
+        out.extend_from_slice(&id.0);
     }
     Ok(())
 }
@@ -383,13 +385,30 @@ impl Frame {
 
     fn write_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         match self {
-            Frame::Hello {
-                key_record,
-                occurrence,
-            } => {
+            Frame::Hello { statements } => {
+                if statements.is_empty() {
+                    return Err(EncodeError::EmptyField {
+                        field: "statements",
+                    });
+                }
+                if statements.len() > MAX_HELLO_STATEMENTS {
+                    return Err(EncodeError::OverLimit {
+                        field: "statements",
+                    });
+                }
+                let count = u8::try_from(statements.len()).map_err(|_| EncodeError::OverLimit {
+                    field: "statements",
+                })?;
+                let total: usize = statements.iter().map(|h| h.statement.len()).sum();
+                if total > MAX_HELLO_LEN {
+                    return Err(EncodeError::OverLimit { field: "hello" });
+                }
                 put_header(out, HELLO_MAGIC);
-                put_blob32(out, key_record, MAX_KEY_RECORD_LEN, true, "key_record")?;
-                put_blob32(out, occurrence, MAX_STATEMENT_LEN, true, "occurrence")?;
+                out.push(count);
+                for h in statements {
+                    out.extend_from_slice(&h.row_id.0);
+                    put_blob32(out, &h.statement, MAX_STATEMENT_LEN, true, "statement")?;
+                }
             }
             Frame::Have { ids } => {
                 put_header(out, HAVE_MAGIC);
@@ -399,9 +418,14 @@ impl Frame {
                 put_header(out, WANT_MAGIC);
                 put_ids(out, ids)?;
             }
-            Frame::Row { id, statement } => {
+            Frame::Row {
+                row_id,
+                statement_id,
+                statement,
+            } => {
                 put_header(out, ROW_MAGIC);
-                put_id(out, id)?;
+                out.extend_from_slice(&row_id.0);
+                out.extend_from_slice(&statement_id.0);
                 put_blob32(out, statement, MAX_STATEMENT_LEN, true, "statement")?;
             }
             Frame::Miss {
@@ -491,13 +515,13 @@ impl Frame {
         }
         let frame = match magic {
             HELLO_MAGIC => Frame::Hello {
-                key_record: cur.blob32(MAX_KEY_RECORD_LEN, true, "key_record")?,
-                occurrence: cur.blob32(MAX_STATEMENT_LEN, true, "occurrence")?,
+                statements: cur.hello_statements()?,
             },
             HAVE_MAGIC => Frame::Have { ids: cur.ids()? },
             WANT_MAGIC => Frame::Want { ids: cur.ids()? },
             ROW_MAGIC => Frame::Row {
-                id: cur.id()?,
+                row_id: RowId(cur.id32()?),
+                statement_id: StatementId(cur.id32()?),
                 statement: cur.blob32(MAX_STATEMENT_LEN, true, "statement")?,
             },
             MISS_MAGIC => {
@@ -639,29 +663,60 @@ impl<'a> Cursor<'a> {
         Ok(self.bounded(len, max, nonempty, field)?.to_vec())
     }
 
-    fn id_bytes(&mut self) -> Result<&'a [u8], DecodeError> {
-        let len = usize::from(self.u8()?);
-        self.bounded(len, MAX_ID_LEN, true, "id")
+    fn id32(&mut self) -> Result<[u8; ID_LEN], DecodeError> {
+        self.take(ID_LEN)?
+            .try_into()
+            .map_err(|_| DecodeError::Truncated)
     }
 
-    fn id(&mut self) -> Result<Id, DecodeError> {
-        Ok(Id(self.id_bytes()?.to_vec()))
+    fn hello_statements(&mut self) -> Result<Vec<HelloStatement>, DecodeError> {
+        let count = usize::from(self.u8()?);
+        if count == 0 {
+            return Err(DecodeError::EmptyField {
+                field: "statements",
+            });
+        }
+        if count > MAX_HELLO_STATEMENTS {
+            return Err(DecodeError::OverLimit {
+                field: "statements",
+            });
+        }
+        let mut out = Vec::with_capacity(count.min(self.rest.len() / (ID_LEN + 5)));
+        let mut total = 0usize;
+        for _ in 0..count {
+            let row_id = RowId(self.id32()?);
+            let len = usize::try_from(self.u32()?)
+                .map_err(|_| DecodeError::OverLimit { field: "statement" })?;
+            if len > MAX_STATEMENT_LEN {
+                return Err(DecodeError::OverLimit { field: "statement" });
+            }
+            total = total.saturating_add(len);
+            if total > MAX_HELLO_LEN {
+                return Err(DecodeError::OverLimit { field: "hello" });
+            }
+            let bytes = self.bounded(len, MAX_STATEMENT_LEN, true, "statement")?;
+            out.push(HelloStatement {
+                row_id,
+                statement: Arc::from(bytes),
+            });
+        }
+        Ok(out)
     }
 
-    fn ids(&mut self) -> Result<Vec<Id>, DecodeError> {
+    fn ids(&mut self) -> Result<Vec<StatementId>, DecodeError> {
         let count = usize::from(self.u16()?);
         if count > MAX_IDS_PER_FRAME {
             return Err(DecodeError::OverLimit { field: "ids" });
         }
-        // Each id costs at least two bytes, so the buffer bounds the count.
-        let mut ids = Vec::with_capacity(count.min(self.rest.len() / 2));
-        let mut seen: HashSet<&'a [u8]> = HashSet::new();
+        // Each id costs 32 bytes, so the buffer bounds the count.
+        let mut ids = Vec::with_capacity(count.min(self.rest.len() / ID_LEN));
+        let mut seen: HashSet<[u8; ID_LEN]> = HashSet::new();
         for _ in 0..count {
-            let bytes = self.id_bytes()?;
-            if !seen.insert(bytes) {
+            let id = self.id32()?;
+            if !seen.insert(id) {
                 return Err(DecodeError::RepeatedId);
             }
-            ids.push(Id(bytes.to_vec()));
+            ids.push(StatementId(id));
         }
         Ok(ids)
     }
@@ -678,18 +733,30 @@ mod tests {
         Arc::from(bytes)
     }
 
-    fn ids_n(n: usize, len: usize) -> Vec<Id> {
+    fn sid(n: u8) -> StatementId {
+        StatementId([n; ID_LEN])
+    }
+
+    fn rid(n: u8) -> RowId {
+        RowId([n; ID_LEN])
+    }
+
+    fn hs(n: u8, body: &[u8]) -> HelloStatement {
+        HelloStatement {
+            row_id: rid(n),
+            statement: arc(body),
+        }
+    }
+
+    /// `n` distinct statement ids.
+    fn ids_n(n: usize) -> Vec<StatementId> {
         (0..n)
             .map(|i| {
-                let mut v = vec![0xEEu8; len];
+                let mut v = [0xEEu8; ID_LEN];
                 let b = u16::try_from(i).unwrap().to_be_bytes();
-                if len >= 2 {
-                    v[0] = b[0];
-                    v[1] = b[1];
-                } else {
-                    v[0] = b[1];
-                }
-                Id(v)
+                v[0] = b[0];
+                v[1] = b[1];
+                StatementId(v)
             })
             .collect()
     }
@@ -714,21 +781,19 @@ mod tests {
     fn small_frames() -> Vec<Frame> {
         vec![
             Frame::Hello {
-                key_record: arc(&[1]),
-                occurrence: arc(&[2]),
+                statements: vec![hs(1, &[1]), hs(2, &[2, 3])],
             },
             Frame::Have {
-                ids: vec![Id(vec![1]), Id(vec![2, 3])],
+                ids: vec![sid(1), sid(2)],
             },
-            Frame::Want {
-                ids: vec![Id(vec![9])],
-            },
+            Frame::Want { ids: vec![sid(9)] },
             Frame::Row {
-                id: Id(vec![7]),
+                row_id: rid(7),
+                statement_id: sid(8),
                 statement: arc(&[1, 2, 3]),
             },
             Frame::Miss {
-                ids: vec![Id(vec![5])],
+                ids: vec![sid(5)],
                 retry_after_ms: 1000,
             },
             Frame::Request {
@@ -758,24 +823,30 @@ mod tests {
 
     /// Frames at the minimum size and at every limit exactly.
     fn limit_frames() -> Vec<Frame> {
+        let per = MAX_HELLO_LEN / MAX_HELLO_STATEMENTS;
         vec![
             Frame::Hello {
-                key_record: arc(&vec![1; MAX_KEY_RECORD_LEN]),
-                occurrence: arc(&vec![2; MAX_STATEMENT_LEN]),
+                statements: (0..MAX_HELLO_STATEMENTS)
+                    .map(|i| hs(u8::try_from(i).unwrap(), &vec![1; per]))
+                    .collect(),
+            },
+            Frame::Hello {
+                statements: vec![hs(1, &vec![2; MAX_HELLO_LEN])],
             },
             Frame::Have {
-                ids: ids_n(MAX_IDS_PER_FRAME, MAX_ID_LEN),
+                ids: ids_n(MAX_IDS_PER_FRAME),
             },
             Frame::Have { ids: vec![] },
             Frame::Want {
-                ids: ids_n(MAX_IDS_PER_FRAME, MAX_ID_LEN),
+                ids: ids_n(MAX_IDS_PER_FRAME),
             },
             Frame::Row {
-                id: Id(vec![3; MAX_ID_LEN]),
+                row_id: rid(3),
+                statement_id: sid(4),
                 statement: arc(&vec![4; MAX_STATEMENT_LEN]),
             },
             Frame::Miss {
-                ids: ids_n(MAX_IDS_PER_FRAME, MAX_ID_LEN),
+                ids: ids_n(MAX_IDS_PER_FRAME),
                 retry_after_ms: u32::MAX,
             },
             Frame::Request {
@@ -813,6 +884,15 @@ mod tests {
         }
     }
 
+    /// Catches a Hello that reorders its statements.
+    #[test]
+    fn a_hello_keeps_its_statements_in_order() {
+        let f = Frame::Hello {
+            statements: vec![hs(9, &[1]), hs(1, &[2]), hs(5, &[3]), hs(1, &[4])],
+        };
+        assert_eq!(Frame::decode(&f.encode().unwrap()).unwrap(), f);
+    }
+
     fn hdr(magic: [u8; 4]) -> Vec<u8> {
         let mut v = magic.to_vec();
         v.push(FRAME_VERSION);
@@ -822,38 +902,38 @@ mod tests {
     fn over_limit_enc(f: &Frame) {
         assert!(
             matches!(f.encode(), Err(EncodeError::OverLimit { .. })),
-            "{f:?}"
+            "{}",
+            f.kind_name()
         );
     }
 
-    /// Catches a limit that is off by one, or a check that runs after the
-    /// allocation, on the encode side.
+    /// Catches a limit that is off by one on the encode side.
     #[test]
     fn every_limit_plus_one_is_refused_by_encode() {
         over_limit_enc(&Frame::Hello {
-            key_record: arc(&vec![1; MAX_KEY_RECORD_LEN + 1]),
-            occurrence: arc(&[1]),
+            statements: (0..=MAX_HELLO_STATEMENTS)
+                .map(|i| hs(u8::try_from(i).unwrap(), &[1]))
+                .collect(),
         });
         over_limit_enc(&Frame::Hello {
-            key_record: arc(&[1]),
-            occurrence: arc(&vec![1; MAX_STATEMENT_LEN + 1]),
+            statements: vec![hs(1, &vec![1; MAX_HELLO_LEN + 1])],
+        });
+        over_limit_enc(&Frame::Hello {
+            statements: vec![hs(1, &vec![1; MAX_HELLO_LEN]), hs(2, &[1])],
         });
         over_limit_enc(&Frame::Have {
-            ids: ids_n(MAX_IDS_PER_FRAME + 1, 2),
+            ids: ids_n(MAX_IDS_PER_FRAME + 1),
         });
         over_limit_enc(&Frame::Want {
-            ids: vec![Id(vec![1; MAX_ID_LEN + 1])],
+            ids: ids_n(MAX_IDS_PER_FRAME + 1),
         });
         over_limit_enc(&Frame::Miss {
-            ids: ids_n(MAX_IDS_PER_FRAME + 1, 2),
+            ids: ids_n(MAX_IDS_PER_FRAME + 1),
             retry_after_ms: 0,
         });
         over_limit_enc(&Frame::Row {
-            id: Id(vec![1; MAX_ID_LEN + 1]),
-            statement: arc(&[1]),
-        });
-        over_limit_enc(&Frame::Row {
-            id: Id(vec![1]),
+            row_id: rid(1),
+            statement_id: sid(1),
             statement: arc(&vec![1; MAX_STATEMENT_LEN + 1]),
         });
         let req = |k: usize, p: usize, pr: usize| Frame::Request {
@@ -883,7 +963,8 @@ mod tests {
     fn a_refused_encode_leaves_the_buffer_as_it_was() {
         let mut out = vec![1, 2, 3];
         let f = Frame::Row {
-            id: Id(vec![1]),
+            row_id: rid(1),
+            statement_id: sid(1),
             statement: arc(&vec![1; MAX_STATEMENT_LEN + 1]),
         };
         assert!(f.encode_into(&mut out).is_err());
@@ -913,43 +994,51 @@ mod tests {
             }
             v
         };
-        over_limit_dec(&with(HELLO_MAGIC, &[&be32(MAX_KEY_RECORD_LEN + 1)]));
+        let row = [1u8; ID_LEN];
         over_limit_dec(&with(
             HELLO_MAGIC,
-            &[&be32(1), &[1], &be32(MAX_STATEMENT_LEN + 1)],
+            &[&[u8::try_from(MAX_HELLO_STATEMENTS + 1).unwrap()]],
         ));
+        over_limit_dec(&with(HELLO_MAGIC, &[&[1], &row, &be32(MAX_HELLO_LEN + 1)]));
+        // Two statements whose lengths sum past the total limit; the second
+        // length alone is in range and no body bytes follow.
+        let mut two = vec![2u8];
+        two.extend_from_slice(&row);
+        two.extend_from_slice(&be32(MAX_HELLO_LEN));
+        two.extend_from_slice(&vec![0; MAX_HELLO_LEN]);
+        two.extend_from_slice(&row);
+        two.extend_from_slice(&be32(1));
+        over_limit_dec(&with(HELLO_MAGIC, &[&two]));
         let count = u16::try_from(MAX_IDS_PER_FRAME + 1).unwrap().to_be_bytes();
         over_limit_dec(&with(HAVE_MAGIC, &[&count]));
         over_limit_dec(&with(WANT_MAGIC, &[&count]));
         over_limit_dec(&with(MISS_MAGIC, &[&[0; 4], &count]));
-        let long_id = u8::try_from(MAX_ID_LEN + 1).unwrap();
-        over_limit_dec(&with(HAVE_MAGIC, &[&[0, 1], &[long_id]]));
-        over_limit_dec(&with(ROW_MAGIC, &[&[long_id]]));
-        over_limit_dec(&with(ROW_MAGIC, &[&[1, 1], &be32(MAX_STATEMENT_LEN + 1)]));
-        let rid = [0u8; 16];
+        over_limit_dec(&with(
+            ROW_MAGIC,
+            &[&row, &row, &be32(MAX_STATEMENT_LEN + 1)],
+        ));
+        let rq = [0u8; 16];
         over_limit_dec(&with(
             REQUEST_MAGIC,
-            &[&rid, &[0; 4], &be32(MAX_KEY_RECORD_LEN + 1)],
+            &[&rq, &[0; 4], &be32(MAX_KEY_RECORD_LEN + 1)],
         ));
         let p = u16::try_from(MAX_OPAQUE_PAYLOAD + 1).unwrap().to_be_bytes();
-        over_limit_dec(&with(REQUEST_MAGIC, &[&rid, &[0; 4], &be32(1), &[1], &p]));
+        over_limit_dec(&with(REQUEST_MAGIC, &[&rq, &[0; 4], &be32(1), &[1], &p]));
         let pr = u16::try_from(MAX_PROOF_LEN + 1).unwrap().to_be_bytes();
         over_limit_dec(&with(
             REQUEST_MAGIC,
-            &[&rid, &[0; 4], &be32(1), &[1], &[0, 0], &pr],
+            &[&rq, &[0; 4], &be32(1), &[1], &[0, 0], &pr],
         ));
-        over_limit_dec(&with(RESPONSE_MAGIC, &[&rid, &[0], &p]));
+        over_limit_dec(&with(RESPONSE_MAGIC, &[&rq, &[0], &p]));
         over_limit_dec(&with(
             RESPONSE_MAGIC,
-            &[&rid, &[1], &[u8::try_from(MAX_NAME_LEN + 1).unwrap()]],
+            &[&rq, &[1], &[u8::try_from(MAX_NAME_LEN + 1).unwrap()]],
         ));
     }
 
     /// Catches a decoder that accepts a prefix of a frame, or panics on one.
     #[test]
     fn every_prefix_of_every_valid_frame_is_refused_without_a_panic() {
-        // The big limit frames would make this loop slow; the small ones
-        // cover every field boundary.
         for f in small_frames() {
             let bytes = f.encode().unwrap();
             for cut in 0..bytes.len() {
@@ -974,10 +1063,11 @@ mod tests {
         }
     }
 
-    /// Catches a list check that lets the same id in twice, on either side.
+    /// Catches a list check that lets the same statement id in twice, on
+    /// either side.
     #[test]
     fn a_repeated_id_in_have_want_and_miss_is_refused() {
-        let dup = vec![Id(vec![1, 2]), Id(vec![3]), Id(vec![1, 2])];
+        let dup = vec![sid(1), sid(3), sid(1)];
         for f in [
             Frame::Have { ids: dup.clone() },
             Frame::Want { ids: dup.clone() },
@@ -988,7 +1078,10 @@ mod tests {
         ] {
             assert_eq!(f.encode(), Err(EncodeError::RepeatedId));
         }
-        let body = [0u8, 3, 2, 1, 2, 1, 3, 2, 1, 2];
+        let mut body = vec![0u8, 3];
+        for n in [1u8, 3, 1] {
+            body.extend_from_slice(&[n; ID_LEN]);
+        }
         for (magic, pre) in [
             (HAVE_MAGIC, &[][..]),
             (WANT_MAGIC, &[][..]),
@@ -999,31 +1092,32 @@ mod tests {
             v.extend_from_slice(&body);
             assert_eq!(Frame::decode(&v), Err(DecodeError::RepeatedId));
         }
+        // Two equal row ids in a Hello are fine: a row can have two statements.
+        let ok = Frame::Hello {
+            statements: vec![hs(1, &[1]), hs(1, &[2])],
+        };
+        assert!(ok.encode().is_ok());
     }
 
-    /// Catches an empty id, key record, occurrence, statement or proof being
-    /// let through.
+    /// Catches an empty statement, key record, proof or hello being let through.
     #[test]
-    fn a_zero_length_id_and_a_zero_length_statement_are_refused() {
+    fn a_zero_length_statement_and_a_zero_count_hello_are_refused() {
         let empty_cases = [
-            Frame::Have {
-                ids: vec![Id(vec![])],
-            },
             Frame::Row {
-                id: Id(vec![]),
-                statement: arc(&[1]),
-            },
-            Frame::Row {
-                id: Id(vec![1]),
+                row_id: rid(1),
+                statement_id: sid(1),
                 statement: arc(&[]),
             },
+            Frame::Hello { statements: vec![] },
             Frame::Hello {
-                key_record: arc(&[]),
-                occurrence: arc(&[1]),
+                statements: vec![hs(1, &[])],
             },
-            Frame::Hello {
-                key_record: arc(&[1]),
-                occurrence: arc(&[]),
+            Frame::Request {
+                request_id: [0; 16],
+                kind: 0,
+                key_record: arc(&[]),
+                payload: vec![],
+                proof: vec![1],
             },
             Frame::Request {
                 request_id: [0; 16],
@@ -1034,7 +1128,10 @@ mod tests {
             },
         ];
         for f in empty_cases {
-            assert!(matches!(f.encode(), Err(EncodeError::EmptyField { .. })));
+            assert!(
+                matches!(f.encode(), Err(EncodeError::EmptyField { .. })),
+                "{f:?}"
+            );
         }
         let dec = |magic, rest: &[u8]| {
             let mut v = hdr(magic);
@@ -1043,11 +1140,17 @@ mod tests {
         };
         let is_empty =
             |r: Result<Frame, DecodeError>| matches!(r, Err(DecodeError::EmptyField { .. }));
-        assert!(is_empty(dec(HAVE_MAGIC, &[0, 1, 0])));
-        assert!(is_empty(dec(ROW_MAGIC, &[0])));
-        assert!(is_empty(dec(ROW_MAGIC, &[1, 1, 0, 0, 0, 0])));
-        assert!(is_empty(dec(HELLO_MAGIC, &[0, 0, 0, 0])));
-        assert!(is_empty(dec(HELLO_MAGIC, &[0, 0, 0, 1, 1, 0, 0, 0, 0])));
+        let mut row = vec![1u8; 2 * ID_LEN];
+        row.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(is_empty(dec(ROW_MAGIC, &row)));
+        assert!(is_empty(dec(HELLO_MAGIC, &[0])));
+        let mut h = vec![1u8];
+        h.extend_from_slice(&[1; ID_LEN]);
+        h.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(is_empty(dec(HELLO_MAGIC, &h)));
+        let mut req = vec![0u8; 16];
+        req.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(is_empty(dec(REQUEST_MAGIC, &req)));
         let mut req = vec![0u8; 16];
         req.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0]);
         assert!(is_empty(dec(REQUEST_MAGIC, &req)));
@@ -1058,7 +1161,8 @@ mod tests {
     fn a_statement_comes_out_byte_identical_for_a_64_kib_pseudo_random_body() {
         let body = pseudo(64 * 1024, 0x9E37_79B9_7F4A_7C15);
         let f = Frame::Row {
-            id: Id(vec![1, 2, 3]),
+            row_id: rid(1),
+            statement_id: sid(2),
             statement: arc(&body),
         };
         let bytes = f.encode().unwrap();
@@ -1068,50 +1172,65 @@ mod tests {
         }
         let tail = &bytes[bytes.len() - body.len()..];
         assert_eq!(tail, &body[..]);
+        let h = Frame::Hello {
+            statements: vec![hs(1, &body)],
+        };
+        match Frame::decode(&h.encode().unwrap()).unwrap() {
+            Frame::Hello { statements } => assert_eq!(&statements[0].statement[..], &body[..]),
+            other => panic!("wrong variant {other:?}"),
+        }
     }
 
     /// Catches a change in the wire layout of any variant.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn golden_bytes_for_each_variant_are_exact() {
         let cases: Vec<(Frame, Vec<u8>)> = vec![
             (
                 Frame::Hello {
-                    key_record: arc(&[0xAA, 0xBB]),
-                    occurrence: arc(&[0xCC]),
+                    statements: vec![hs(0xA1, &[1, 2]), hs(0xA2, &[3])],
                 },
                 [
                     &b"CMHL"[..],
-                    &[0x01],
-                    &[0, 0, 0, 2, 0xAA, 0xBB],
-                    &[0, 0, 0, 1, 0xCC],
+                    &[0x01, 2],
+                    &[0xA1; 32],
+                    &[0, 0, 0, 2, 1, 2],
+                    &[0xA2; 32],
+                    &[0, 0, 0, 1, 3],
                 ]
                 .concat(),
             ),
             (
                 Frame::Have {
-                    ids: vec![Id(vec![1]), Id(vec![2, 3])],
+                    ids: vec![sid(1), sid(2)],
                 },
-                [&b"CHAV"[..], &[0x01, 0, 2, 1, 1, 2, 2, 3]].concat(),
+                [&b"CHAV"[..], &[0x01, 0, 2], &[1; 32], &[2; 32]].concat(),
             ),
             (
-                Frame::Want {
-                    ids: vec![Id(vec![9])],
-                },
-                [&b"CWNT"[..], &[0x01, 0, 1, 1, 9]].concat(),
+                Frame::Want { ids: vec![sid(9)] },
+                [&b"CWNT"[..], &[0x01, 0, 1], &[9; 32]].concat(),
             ),
             (
                 Frame::Row {
-                    id: Id(vec![7]),
+                    row_id: rid(7),
+                    statement_id: sid(8),
                     statement: arc(&[1, 2, 3]),
                 },
-                [&b"CROW"[..], &[0x01, 1, 7, 0, 0, 0, 3, 1, 2, 3]].concat(),
+                [
+                    &b"CROW"[..],
+                    &[0x01],
+                    &[7; 32],
+                    &[8; 32],
+                    &[0, 0, 0, 3, 1, 2, 3],
+                ]
+                .concat(),
             ),
             (
                 Frame::Miss {
-                    ids: vec![Id(vec![5])],
+                    ids: vec![sid(5)],
                     retry_after_ms: 1000,
                 },
-                [&b"CMIS"[..], &[0x01, 0, 0, 3, 0xE8, 0, 1, 1, 5]].concat(),
+                [&b"CMIS"[..], &[0x01, 0, 0, 3, 0xE8, 0, 1], &[5; 32]].concat(),
             ),
             (
                 Frame::Request {
@@ -1179,8 +1298,8 @@ mod tests {
     /// signature would not cover.
     #[test]
     fn the_request_proof_preimage_is_exact_and_covers_every_input() {
-        let rid = [0x33u8; 16];
-        let got = request_proof_preimage(&rid, 5, "abc", b"hello");
+        let rq = [0x33u8; 16];
+        let got = request_proof_preimage(&rq, 5, "abc", b"hello");
         let want = [
             &b"ciris-edge/mesh-request/v1"[..],
             &[0],
@@ -1191,12 +1310,12 @@ mod tests {
         ]
         .concat();
         assert_eq!(got, want);
-        let mut rid2 = rid;
-        rid2[15] ^= 1;
-        assert_ne!(got, request_proof_preimage(&rid2, 5, "abc", b"hello"));
-        assert_ne!(got, request_proof_preimage(&rid, 6, "abc", b"hello"));
-        assert_ne!(got, request_proof_preimage(&rid, 5, "abd", b"hello"));
-        assert_ne!(got, request_proof_preimage(&rid, 5, "abc", b"hellp"));
+        let mut rq2 = rq;
+        rq2[15] ^= 1;
+        assert_ne!(got, request_proof_preimage(&rq2, 5, "abc", b"hello"));
+        assert_ne!(got, request_proof_preimage(&rq, 6, "abc", b"hello"));
+        assert_ne!(got, request_proof_preimage(&rq, 5, "abd", b"hello"));
+        assert_ne!(got, request_proof_preimage(&rq, 5, "abc", b"hellp"));
     }
 
     /// Catches an unknown magic or version being let through, and the
@@ -1258,7 +1377,7 @@ mod tests {
     fn twenty_thousand_pseudo_random_byte_strings_never_panic_the_decoder() {
         let mut s = 0x1234_5678_9ABC_DEF1u64;
         for i in 0..20_000usize {
-            let len = usize::try_from(xorshift(&mut s) % 96).unwrap();
+            let len = usize::try_from(xorshift(&mut s) % 160).unwrap();
             let mut buf: Vec<u8> = (0..len)
                 .map(|_| xorshift(&mut s).to_be_bytes()[0])
                 .collect();
@@ -1277,12 +1396,9 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
 
-        fn arb_ids() -> impl Strategy<Value = Vec<Id>> {
-            proptest::collection::hash_set(
-                proptest::collection::vec(any::<u8>(), 1..=MAX_ID_LEN),
-                0..24,
-            )
-            .prop_map(|s| s.into_iter().map(Id).collect())
+        fn arb_ids() -> impl Strategy<Value = Vec<StatementId>> {
+            proptest::collection::hash_set(any::<[u8; ID_LEN]>(), 0..24)
+                .prop_map(|s| s.into_iter().map(StatementId).collect())
         }
 
         fn arb_bytes(max: usize, min: usize) -> impl Strategy<Value = Vec<u8>> {
@@ -1291,22 +1407,31 @@ mod tests {
 
         fn arb_frame() -> impl Strategy<Value = Frame> {
             prop_oneof![
-                (
-                    arb_bytes(MAX_KEY_RECORD_LEN, 1),
-                    arb_bytes(MAX_STATEMENT_LEN, 1)
+                proptest::collection::vec(
+                    (any::<[u8; ID_LEN]>(), arb_bytes(MAX_STATEMENT_LEN, 1)),
+                    1..=MAX_HELLO_STATEMENTS
                 )
-                    .prop_map(|(k, o)| Frame::Hello {
-                        key_record: Arc::from(k),
-                        occurrence: Arc::from(o)
-                    }),
+                .prop_map(|v| Frame::Hello {
+                    statements: v
+                        .into_iter()
+                        .map(|(r, s)| HelloStatement {
+                            row_id: RowId(r),
+                            statement: Arc::from(s)
+                        })
+                        .collect()
+                }),
                 arb_ids().prop_map(|ids| Frame::Have { ids }),
                 arb_ids().prop_map(|ids| Frame::Want { ids }),
-                (arb_bytes(MAX_ID_LEN, 1), arb_bytes(MAX_STATEMENT_LEN, 1)).prop_map(|(i, s)| {
-                    Frame::Row {
-                        id: Id(i),
-                        statement: Arc::from(s),
-                    }
-                }),
+                (
+                    any::<[u8; ID_LEN]>(),
+                    any::<[u8; ID_LEN]>(),
+                    arb_bytes(MAX_STATEMENT_LEN, 1)
+                )
+                    .prop_map(|(r, i, s)| Frame::Row {
+                        row_id: RowId(r),
+                        statement_id: StatementId(i),
+                        statement: Arc::from(s)
+                    }),
                 (arb_ids(), any::<u32>()).prop_map(|(ids, retry_after_ms)| Frame::Miss {
                     ids,
                     retry_after_ms
