@@ -112,7 +112,9 @@ mod tests {
         assert_eq!(hex(&a), "8571438b514c34c3a37a9d89a245f3df");
     }
 
-    /// Every input is in the address: another node, key name part or key
+    /// **`RotatesWithKey`**: an address changes with its key (and with the
+    /// key's name), so a rotation on a removal moves every address. Every
+    /// input is in the address: another node, key name part or key
     /// gives another address, so devices and keys never share one.
     #[test]
     fn each_input_moves_the_address() {
