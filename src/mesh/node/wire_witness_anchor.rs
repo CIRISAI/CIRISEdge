@@ -147,11 +147,6 @@ fn node(net: &MemNet, name: &'static str, dest_byte: u8, keys: PeerKeys) -> N {
     }
 }
 
-/// `at` already holds the route of `of`.
-fn know(at: &N, of: &N) {
-    at.store.set_node_route(of.me.clone(), of.route.clone());
-}
-
 /// `at` learns the route of `of` when it applies of's route row (the hello).
 fn learn(at: &N, of: &N) {
     at.store.route_on_apply(
@@ -329,9 +324,11 @@ async fn world(names: Option<[u8; 16]>) -> World {
     let net = MemNet::new(5);
     let a = node(&net, "a", 0xa1, keys_of(0x11));
     let b = node(&net, "b", 0xb2, keys_of(0x22));
-    // B holds A's route up front (mutual keying); A learns B's from the hello
-    // it applies, once the store has anchored it.
-    know(&b, &a);
+    // Neither node holds the other's route: a node that does would dial the
+    // other by itself when it hears its announce, and the witnesses would
+    // see that dial beside the code dial. Each learns the other's route only
+    // by applying its hello (first contact at B, promoted once A's hello is in).
+    learn(&b, &a);
     learn(&a, &b);
     let rec = Rec::new(a.layer.clone(), names);
     let ma = Mesh::start(cfg(&a, rec.clone())).await.unwrap();
