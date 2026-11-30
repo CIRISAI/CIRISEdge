@@ -5,25 +5,28 @@
 //! code commits to the unordered PAIR of two 32-byte values the caller
 //! supplies, so neither side needs to know which one is "local".
 //!
-//! # Construction (the only one; lifted from the old SAS version 2)
+//! # Construction (ruled by the specification's authors)
 //!
-//! 1. Order the two values as 32-byte units: `min(a, b) || max(a, b)`
-//!    (lexicographic compare of the whole value).
-//! 2. Append the tag [`PAIRING_CODE_TAG`].
-//! 3. SHA-256 the whole thing.
+//! 1. Order the two values bytewise: `min(a, b)`, `max(a, b)`.
+//! 2. Encode the array `["CEG-pairing-code/1", min, max]` with the
+//!    deterministic encoder (`ciris_verify_core::cde`): text, then two byte
+//!    strings.
+//! 3. SHA-256 the encoding.
 //! 4. Digits: the first 8 digest bytes as a big-endian `u64`, modulo
 //!    `10^digits`, zero-padded. Words: the digest read 11 bits at a time as
 //!    indexes into the 2048-word BIP-39 English list.
 //!
-//! The code is a pure function of the two values and the tag. The tag is
-//! locked: changing it changes every code.
+//! The inputs are the two nodes' 32-byte key thumbprints, opaque here. The
+//! code is a pure function of them and the label.
 
+use ciris_verify_core::cde::{self, Value};
 use sha2::{Digest, Sha256};
 
 use super::pairing_wordlist::ENGLISH;
 
-/// The tag mixed into the hash. Locked; a new construction takes `::v3`.
-pub const PAIRING_CODE_TAG: &[u8] = b"ciris-edge::peer-sas::v2\0";
+/// The label that opens the encoded preimage. Locked; a new construction
+/// takes `/2`.
+pub const PAIRING_CODE_LABEL: &str = "CEG-pairing-code/1";
 
 /// Default word count: five words of 11 bits is 55 bits.
 pub const DEFAULT_WORDS: u8 = 5;
@@ -49,13 +52,18 @@ pub enum PairingCodeError {
     DigitsOutOfRange(u8),
 }
 
-fn digest(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+/// The deterministic encoding the digest is taken over.
+fn preimage(a: &[u8; 32], b: &[u8; 32]) -> Vec<u8> {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    let mut h = Sha256::new();
-    h.update(lo);
-    h.update(hi);
-    h.update(PAIRING_CODE_TAG);
-    h.finalize().into()
+    cde::encode(&Value::Array(vec![
+        Value::Text(PAIRING_CODE_LABEL.into()),
+        Value::Bytes(lo.to_vec()),
+        Value::Bytes(hi.to_vec()),
+    ]))
+}
+
+fn digest(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    Sha256::digest(preimage(a, b)).into()
 }
 
 /// The code as `digits` decimal digits, zero-padded.
@@ -165,16 +173,6 @@ mod tests {
         assert_ne!(ab, ac);
     }
 
-    /// The tag is locked: changing it shifts every code.
-    #[test]
-    fn peer_sas_protocol_constant_v2_locked() {
-        assert_eq!(
-            PAIRING_CODE_TAG, b"ciris-edge::peer-sas::v2\0",
-            "DO NOT change the tag: bump to v3 instead",
-        );
-        assert_eq!(PAIRING_CODE_TAG.len(), 25);
-    }
-
     /// Symmetry at the digest, words and digits layers.
     #[test]
     fn peer_sas_v2_symmetric() {
@@ -188,19 +186,6 @@ mod tests {
             pairing_digits(&a, &b, 6).expect("fwd"),
             pairing_digits(&b, &a, 6).expect("rev")
         );
-    }
-
-    /// The canonical recipe: `min || max || tag`, SHA-256.
-    #[test]
-    fn peer_sas_v2_matches_canonical_recipe() {
-        let (a, b) = (pub_a(), pub_b());
-        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        let mut buf: Vec<u8> = Vec::new();
-        buf.extend_from_slice(&lo);
-        buf.extend_from_slice(&hi);
-        buf.extend_from_slice(PAIRING_CODE_TAG);
-        let expected: [u8; 32] = Sha256::digest(&buf).into();
-        assert_eq!(digest(&a, &b), expected);
     }
 
     /// Two DIFFERENT pairs with the same 64-byte multiset are told apart:
@@ -270,14 +255,78 @@ mod tests {
         );
     }
 
-    /// Known answers for the two fixture keys (0x11 x 32 and 0x22 x 32),
-    /// computed once from the construction above and pinned.
+    /// The label is locked: changing it shifts every code.
     #[test]
-    fn known_answers() {
-        assert_eq!(pairing_digits(&pub_a(), &pub_b(), 6).expect("d"), "770875");
+    fn the_label_is_locked() {
+        assert_eq!(PAIRING_CODE_LABEL, "CEG-pairing-code/1");
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// The one known answer: A = 0x00..0x1f, B = 0x20..0x3f. The preimage
+    /// hex was built by hand from the encoding rules (array 3, text 18,
+    /// bytes 32 twice) and the digest, digits and words were computed
+    /// independently in Python.
+    #[test]
+    fn known_answer() {
+        let a: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let b: [u8; 32] = core::array::from_fn(|i| 0x20 + i as u8);
         assert_eq!(
-            pairing_words(&pub_a(), &pub_b(), 5).expect("w").join(" "),
-            "borrow staff vague wheel option"
+            hex(&preimage(&a, &b)),
+            "83724345472d70616972696e672d636f64652f31\
+             5820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+             5820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
         );
+        assert_eq!(
+            hex(&digest(&a, &b)),
+            "bd7ffc7c9ad7844b4a1c62f7516ca6f2bdc8d25c0200031f6ba6c330dece8796"
+        );
+        assert_eq!(pairing_digits(&a, &b, DEFAULT_DIGITS).expect("d"), "592843");
+        assert_eq!(
+            pairing_words(&a, &b, DEFAULT_WORDS).expect("w").join(" "),
+            "runway zoo busy cup joke"
+        );
+        assert_eq!(pairing_digits(&b, &a, DEFAULT_DIGITS).expect("d"), "592843");
+    }
+
+    /// The link id that bring-up derives, in the labelled and encoded form
+    /// the authors want (proposed, not used by `peer.rs`): the first 16
+    /// bytes of SHA-256 over the encoding of
+    /// `["CEG-link-id/1", nonce, dialler, dialled]`, each a 16-byte string.
+    fn link_id_labelled(
+        nonce: &[u8; 16],
+        dialler: &[u8; 16],
+        dialled: &[u8; 16],
+    ) -> (Vec<u8>, [u8; 16]) {
+        let pre = cde::encode(&Value::Array(vec![
+            Value::Text("CEG-link-id/1".into()),
+            Value::Bytes(nonce.to_vec()),
+            Value::Bytes(dialler.to_vec()),
+            Value::Bytes(dialled.to_vec()),
+        ]));
+        let d = Sha256::digest(&pre);
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&d[..16]);
+        (pre, id)
+    }
+
+    /// Known answer for the labelled link id: nonce 0x00..0x0f, dialler
+    /// 0x10..0x1f, dialled 0x20..0x2f.
+    #[test]
+    fn link_id_known_answer() {
+        let n: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let di: [u8; 16] = core::array::from_fn(|i| 0x10 + i as u8);
+        let dd: [u8; 16] = core::array::from_fn(|i| 0x20 + i as u8);
+        let (pre, id) = link_id_labelled(&n, &di, &dd);
+        assert_eq!(
+            hex(&pre),
+            "846d4345472d6c696e6b2d69642f31\
+             50000102030405060708090a0b0c0d0e0f\
+             50101112131415161718191a1b1c1d1e1f\
+             50202122232425262728292a2b2c2d2e2f"
+        );
+        assert_eq!(hex(&id), "d0032d64aff484a46b44c5a223fd2b96");
     }
 }
