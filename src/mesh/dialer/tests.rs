@@ -192,11 +192,12 @@ fn backoff_doubles_caps_resets_and_gives_up_only_on_non_preferred() {
     {
         assert!(*w >= base * 8 / 10 && *w <= base * 12 / 10, "{waits:?}");
     }
-    // Attribution resets the count: the next failure waits the minimum again.
+    // A link that stays attributed past `stable_ms` forgives: the next
+    // failure waits the minimum again.
     x.on(attr(9, 1, true, now));
     x.on(DialEvent::LinkClosed {
         link: LinkHandle(1),
-        now_ms: now,
+        now_ms: now + 61_000,
     });
     let a = x.on(DialEvent::Tick {
         now_ms: now + 100_000,
@@ -488,4 +489,225 @@ fn a_closed_link_to_a_wanted_peer_is_redialled_after_a_delay() {
     let w = wake(&a).expect("a redial is pending");
     assert!(w > 2_000);
     assert_eq!(dials(&x.on(DialEvent::Tick { now_ms: w })), vec![d(2)]);
+}
+
+fn closed(link: u64, now_ms: u64) -> DialEvent {
+    DialEvent::LinkClosed {
+        link: LinkHandle(link),
+        now_ms,
+    }
+}
+
+fn dial_ok(dest: u8, now_ms: u64) -> DialEvent {
+    DialEvent::DialResult {
+        destination: d(dest),
+        ok: true,
+        now_ms,
+    }
+}
+
+/// H1 test 1, property `AnnounceNotSuppressed`: a node with its seat pinned
+/// announces at start and every period like any other. Catches an announce
+/// gated on seat, owner or pin state.
+#[test]
+fn a_pinned_seat_announces_at_start_and_every_period() {
+    let mut c = cfg();
+    c.prefer = vec![d(9)];
+    c.announce_every_ms = 100_000;
+    let mut x = Dialer::new(d(1), c);
+    assert_eq!(announces(&x.on(DialEvent::Start { now_ms: 0 })), 1);
+    assert_eq!(announces(&x.on(DialEvent::Tick { now_ms: 100_000 })), 1);
+    assert_eq!(announces(&x.on(DialEvent::Tick { now_ms: 200_000 })), 1);
+}
+
+/// H1 test 2, property `AnnounceNotSuppressed`: an attributed link triggers
+/// one announce, and ten link-ups inside ten seconds trigger one. Catches no
+/// link-up announce, and one announce per link-up.
+#[test]
+fn an_attributed_link_triggers_one_announce_and_ten_link_ups_one() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(DialEvent::Start { now_ms: 0 });
+    let a = x.on(attr(2, 1, false, 20_000));
+    assert_eq!(announces(&a), 1, "a link-up announces outside the gap");
+    let mut n = 0;
+    for i in 0..10u8 {
+        n += announces(&x.on(attr(
+            10 + i,
+            100 + u64::from(i),
+            false,
+            21_000 + u64::from(i),
+        )));
+    }
+    assert_eq!(n, 0, "inside the gap they coalesce");
+    assert_eq!(announces(&x.on(DialEvent::Tick { now_ms: 29_999 })), 0);
+    assert_eq!(announces(&x.on(DialEvent::Tick { now_ms: 30_000 })), 1);
+    assert_eq!(announces(&x.on(DialEvent::Tick { now_ms: 30_001 })), 0);
+}
+
+/// H6 test 3, property `NoDialWithRawLink`: a raw link from a successful
+/// dial is not dialled again until it attributes or closes.
+#[test]
+fn a_destination_with_a_raw_link_is_not_dialled_until_it_attributes_or_closes() {
+    let mut x = Dialer::new(d(1), cfg());
+    assert_eq!(dials(&x.on(heard(2, 0))), vec![d(2)]);
+    x.on(dial_ok(2, 1));
+    for t in [10_000, 500_000, 50_000_000] {
+        assert!(dials(&x.on(DialEvent::Tick { now_ms: t })).is_empty());
+    }
+    x.on(attr(2, 1, true, 50_000_001));
+    assert!(dials(&x.on(DialEvent::Tick { now_ms: 99_000_000 })).is_empty());
+}
+
+/// H6 test 4, property `RawFailureBacksOff`: a raw link that closes before
+/// attribution counts as a failed dial and backs off exponentially. Catches a
+/// raw close that leaves the failure count alone.
+#[test]
+fn a_raw_close_before_attribution_is_a_failure_that_backs_off_exponentially() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(heard(2, 0));
+    let mut now = 0u64;
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        x.on(dial_ok(2, now));
+        let a = x.on(DialEvent::RawLinkClosed {
+            destination: d(2),
+            now_ms: now,
+        });
+        let w = wake(&a).expect("a redial is pending");
+        waits.push(w - now);
+        now = w;
+        assert_eq!(dials(&x.on(DialEvent::Tick { now_ms: now })), vec![d(2)]);
+    }
+    for (w, base) in waits.iter().zip([1_000u64, 2_000, 4_000, 8_000]) {
+        assert!(*w >= base * 8 / 10 && *w <= base * 12 / 10, "{waits:?}");
+    }
+}
+
+/// H7 test 5, property `FlappingPeerBacksOff`: a link that attributes and
+/// closes within sixty seconds, repeatedly, is redialled at a doubling delay
+/// up to the cap, and a non-preferred peer is given up after eight. This was a
+/// real link storm: forgiving at attribution redialled about once a second.
+#[test]
+fn a_flapping_link_backs_off_and_a_non_preferred_peer_is_given_up_after_eight() {
+    let mut c = cfg();
+    c.redial_max_ms = 64_000;
+    let mut x = Dialer::new(d(1), c);
+    x.on(heard(2, 0));
+    let mut now = 0u64;
+    let mut waits = Vec::new();
+    let mut gave_up = 0;
+    for i in 0..8u64 {
+        x.on(dial_ok(2, now));
+        x.on(attr(2, i + 1, true, now));
+        let a = x.on(closed(i + 1, now + 500));
+        now += 500;
+        gave_up += count(&a, GIVEN_UP);
+        if let Some(w) = wake(&a) {
+            waits.push(w - now);
+            now = w;
+            assert_eq!(dials(&x.on(DialEvent::Tick { now_ms: now })), vec![d(2)]);
+        }
+    }
+    assert_eq!(gave_up, 1, "{waits:?}");
+    assert_eq!(waits.len(), 7);
+    assert!(
+        waits.windows(2).all(|w| w[1] + w[1] / 4 >= w[0]),
+        "non-decreasing up to jitter: {waits:?}"
+    );
+    assert!(waits[6] >= 64_000 * 8 / 10, "reaches the cap: {waits:?}");
+    // A preferred peer is never given up on.
+    let mut c = cfg();
+    c.prefer = vec![d(9)];
+    let mut p = Dialer::new(d(1), c);
+    let mut now = 0u64;
+    for i in 0..20u64 {
+        p.on(dial_ok(9, now));
+        p.on(attr(9, i + 1, true, now));
+        let a = p.on(closed(i + 1, now + 100));
+        now = wake(&a).expect("preferred is redialled forever");
+        assert_eq!(dials(&p.on(DialEvent::Tick { now_ms: now })), vec![d(9)]);
+    }
+}
+
+/// H7 test 6, property `FlappingPeerBacksOff`: a link that stayed attributed
+/// for sixty seconds and then closed is redialled after the base delay with
+/// its failures forgiven.
+#[test]
+fn a_link_that_stayed_up_sixty_seconds_is_redialled_at_the_base_delay_and_forgiven() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(heard(2, 0));
+    // Three young deaths push the count up.
+    let mut now = 0u64;
+    for i in 0..3u64 {
+        x.on(dial_ok(2, now));
+        x.on(attr(2, i + 1, true, now));
+        let a = x.on(closed(i + 1, now + 10));
+        now = wake(&a).unwrap();
+        x.on(DialEvent::Tick { now_ms: now });
+    }
+    // Then one that lives.
+    x.on(dial_ok(2, now));
+    x.on(attr(2, 10, true, now));
+    let a = x.on(closed(10, now + 60_000));
+    let w = wake(&a).unwrap() - (now + 60_000);
+    assert!((800..=1_200).contains(&w), "base delay, got {w}");
+    // And the next young death starts from the base again.
+    let t = now + 60_000 + w;
+    x.on(DialEvent::Tick { now_ms: t });
+    x.on(dial_ok(2, t));
+    x.on(attr(2, 11, true, t));
+    let a = x.on(closed(11, t + 10));
+    let w2 = wake(&a).unwrap() - (t + 10);
+    assert!(
+        (800..=1_200).contains(&w2),
+        "failures were forgiven, got {w2}"
+    );
+}
+
+/// H3 test 7, property `NetworkChangeRedialsOncePerGap` (and
+/// `BackoffNotBypassed` for announces): a network change announces at once
+/// inside the announce gap and clears every backoff of a peer with no link;
+/// it is coalesced to once per ten seconds, so a flood is not a dial storm; an
+/// announce from the peer never clears a pending backoff.
+#[test]
+fn a_network_change_announces_clears_backoffs_once_per_gap_and_an_announce_does_not() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(DialEvent::Start { now_ms: 0 });
+    x.on(heard(2, 0));
+    x.on(fail(2, 0));
+    x.on(fail(2, 1));
+    // An announce from the peer leaves the backoff alone.
+    let a = x.on(heard(2, 2));
+    assert!(dials(&a).is_empty());
+    assert!(dials(&x.on(DialEvent::Tick { now_ms: 3 })).is_empty());
+    // A network change inside the announce gap: announces, redials at once.
+    let a = x.on(DialEvent::NetworkChanged { now_ms: 5 });
+    assert_eq!(announces(&a), 1);
+    assert_eq!(dials(&a), vec![d(2)]);
+    // A flood of changes inside ten seconds does nothing more.
+    for t in 6..200 {
+        let a = x.on(DialEvent::NetworkChanged { now_ms: t });
+        assert_eq!(announces(&a), 0);
+        assert!(dials(&a).is_empty());
+    }
+    x.on(fail(2, 300));
+    let a = x.on(DialEvent::NetworkChanged { now_ms: 400 });
+    assert!(dials(&a).is_empty(), "still inside the ten seconds");
+    let a = x.on(DialEvent::NetworkChanged { now_ms: 10_005 });
+    assert_eq!(announces(&a), 1);
+    assert_eq!(dials(&a), vec![d(2)]);
+}
+
+/// H3 with a linked peer: a network change leaves a peer that has a link, or a
+/// raw one, alone. Catches a redial of a live peer.
+#[test]
+fn a_network_change_leaves_a_peer_with_a_link_alone() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(heard(2, 0));
+    x.on(dial_ok(2, 1));
+    x.on(attr(2, 1, true, 2));
+    x.on(heard(3, 3));
+    x.on(dial_ok(3, 4));
+    let a = x.on(DialEvent::NetworkChanged { now_ms: 10 });
+    assert!(dials(&a).is_empty());
 }

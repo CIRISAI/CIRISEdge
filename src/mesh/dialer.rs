@@ -19,8 +19,10 @@
 //!    oldest request first within a class.
 //! 3. **Backoff.** A failed dial, or a closed link, is retried after an
 //!    exponential delay from `redial_min_ms` doubling to `redial_max_ms`, with
-//!    jitter of plus or minus 20 percent from a seeded xorshift. Attribution
-//!    resets the failure count. A preferred destination is retried forever;
+//!    jitter of plus or minus 20 percent from a seeded xorshift. Only a link
+//!    that stayed attributed for `stable_ms` forgives the failure count; one
+//!    that dies sooner counts as a failure and backs off further each time, so
+//!    a flapping peer is not redialled about once a second. A preferred destination is retried forever;
 //!    another is given up on after 8 consecutive failures until it is heard
 //!    or wanted again (hearing it does not skip a pending delay).
 //! 4. **Capacity.** At `max_links`, an announced destination is not dialled.
@@ -30,8 +32,12 @@
 //!    closed instead. A preferred link is never evicted, and may take the
 //!    count above `max_links`.
 //! 5. **Announce.** At start, then every `announce_every_ms`, and once after a
-//!    route change, never within `announce_min_gap_ms` of the last. Changes
-//!    inside the gap coalesce into one announce at the gap's end.
+//!    route change or a link is attributed, never within `announce_min_gap_ms` of the last. Changes
+//!    inside the gap coalesce into one announce at the gap's end. A
+//!    [`DialEvent::NetworkChanged`] is its own event: it announces at once
+//!    (inside the gap) and clears the backoff of every peer with no link, at
+//!    most once per `network_min_gap_ms`. Hearing an announce never clears a
+//!    pending delay.
 //! 6. **Bounded memory.** At most `seen_cap` non-preferred destinations are
 //!    remembered. The least recently touched, not wanted, entry with no link
 //!    and no dial goes first. A flood from one destination is one entry.
@@ -84,6 +90,12 @@ pub struct DialerConfig {
     /// Bootstrap and seat destinations: always wanted, dialled first, never
     /// evicted.
     pub prefer: Vec<[u8; 16]>,
+    /// A link must stay attributed this long before its peer's failures are
+    /// forgiven (rule 7).
+    pub stable_ms: u64,
+    /// A network change acts at most this often, so a flood of them cannot
+    /// become a dial storm.
+    pub network_min_gap_ms: u64,
     /// Seed of the jitter.
     pub seed: u64,
 }
@@ -99,6 +111,8 @@ impl Default for DialerConfig {
             announce_min_gap_ms: 10_000,
             seen_cap: 4_096,
             prefer: Vec::new(),
+            stable_ms: 60_000,
+            network_min_gap_ms: 10_000,
             seed: 0x9E37_79B9_7F4A_7C15,
         }
     }
@@ -163,6 +177,13 @@ pub enum DialEvent {
     },
     /// This node's own route changed: announce soon.
     OwnRouteChanged {
+        /// Now.
+        now_ms: u64,
+    },
+    /// The host's network changed, or the node resumed. Announces at once and
+    /// clears the backoff of every peer with no link. It is its own event, not
+    /// an announce, and acts at most once per `network_min_gap_ms`.
+    NetworkChanged {
         /// Now.
         now_ms: u64,
     },
@@ -250,6 +271,7 @@ struct Link {
     wire_id: [u8; 16],
     wanted_seq: u64,
     attributed_seq: u64,
+    attributed_ms: u64,
 }
 
 /// The dial policy.
@@ -264,6 +286,7 @@ pub struct Dialer {
     started: bool,
     next_periodic: Option<u64>,
     last_announce: Option<u64>,
+    last_network: Option<u64>,
     change_pending: bool,
 }
 
@@ -294,6 +317,7 @@ impl Dialer {
             started: false,
             next_periodic: None,
             last_announce: None,
+            last_network: None,
             change_pending: false,
         }
     }
@@ -374,11 +398,15 @@ impl Dialer {
             }
             DialEvent::LinkClosed { link, now_ms } => {
                 self.now = now_ms;
-                self.closed(link);
+                self.closed(link, &mut out);
             }
             DialEvent::OwnRouteChanged { now_ms } => {
                 self.now = now_ms;
                 self.change_pending = true;
+            }
+            DialEvent::NetworkChanged { now_ms } => {
+                self.now = now_ms;
+                self.network_changed(&mut out);
             }
             DialEvent::Tick { now_ms } => self.now = now_ms,
         }
@@ -449,8 +477,12 @@ impl Dialer {
         }
         if let Some(p) = self.peers.get_mut(&dest) {
             p.touch = self.seq;
-            p.dropped = false;
-            p.fails = 0;
+            // Hearing a peer never clears a pending delay. It only brings
+            // back one given up on.
+            if p.dropped {
+                p.dropped = false;
+                p.fails = 0;
+            }
             return;
         }
         if !self.make_room(out) {
@@ -478,8 +510,10 @@ impl Dialer {
                 p.req_seq = seq;
             }
             p.touch = seq;
-            p.dropped = false;
-            p.fails = 0;
+            if p.dropped {
+                p.dropped = false;
+                p.fails = 0;
+            }
         }
         for l in self.links.values_mut().filter(|l| l.dest == dest) {
             l.wanted_seq = seq;
@@ -551,6 +585,7 @@ impl Dialer {
             wire_id: link_id,
             wanted_seq: self.seq,
             attributed_seq: self.seq,
+            attributed_ms: self.now,
         };
         // Rule 1: one link per peer.
         let existing: Vec<LinkHandle> = self
@@ -592,12 +627,15 @@ impl Dialer {
         let wanted = self.peer_is_wanted(&dest);
         let preferred = self.peers.get(&dest).is_some_and(|p| p.prefer);
         if let Some(p) = self.peers.get_mut(&dest) {
-            p.fails = 0;
+            // Failures are NOT forgiven here: only a link that stays
+            // attributed for `stable_ms` forgives (rule 7).
             p.dropped = false;
             p.in_flight = false;
             p.raw = false;
             p.linked += 1;
         }
+        // A new link is news: announce, coalesced by the gap (rule 5).
+        self.change_pending = true;
         self.links.insert(link, new);
         // Rule 4: capacity.
         if self.links.len() > self.cfg.max_links {
@@ -636,16 +674,53 @@ impl Dialer {
         }
     }
 
-    fn closed(&mut self, link: LinkHandle) {
-        let Some(dest) = self.links.get(&link).map(|l| l.dest) else {
+    fn closed(&mut self, link: LinkHandle, out: &mut Vec<DialAction>) {
+        let Some((dest, since)) = self.links.get(&link).map(|l| (l.dest, l.attributed_ms)) else {
             return;
         };
         self.remove_link(link);
-        let delay = self.backoff(0);
+        if self
+            .peers
+            .get(&dest)
+            .is_none_or(|p| p.linked > 0 || p.dropped)
+        {
+            return;
+        }
         let now = self.now;
-        if let Some(p) = self.peers.get_mut(&dest) {
-            if p.linked == 0 && !p.dropped {
+        if now.saturating_sub(since) >= self.cfg.stable_ms {
+            // It stayed up: forgive, and redial after the base delay.
+            let delay = self.backoff(0);
+            if let Some(p) = self.peers.get_mut(&dest) {
+                p.fails = 0;
                 p.next_try = now.saturating_add(delay);
+            }
+        } else {
+            // It died young: a failure, with the backoff to match.
+            self.failed(dest, out);
+        }
+    }
+
+    fn network_changed(&mut self, out: &mut Vec<DialAction>) {
+        let gap = self.cfg.network_min_gap_ms;
+        if self
+            .last_network
+            .is_some_and(|l| self.now < l.saturating_add(gap))
+        {
+            return;
+        }
+        self.last_network = Some(self.now);
+        if self.started {
+            self.announce(out);
+        }
+        let now = self.now;
+        for (d, p) in &mut self.peers {
+            if *d == self.own || p.linked > 0 || p.raw || p.in_flight {
+                continue;
+            }
+            p.fails = 0;
+            p.next_try = now;
+            if p.prefer {
+                p.dropped = false;
             }
         }
     }
