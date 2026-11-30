@@ -95,7 +95,8 @@ struct Inner {
     routes: HashMap<PeerRef, NodeRoute>,
     route_hooks: Vec<RouteHook>,
     accord: Vec<AccordItem>,
-    accord_lacks: Vec<RowId>,
+    accord_lacks: usize,
+    wait_kept: bool,
     keys: std::collections::HashSet<String>,
     hold_ids: HashMap<RowId, WaitKind>,
     wait_ids: HashMap<RowId, WaitKind>,
@@ -268,9 +269,15 @@ impl Inner {
             .get(&rid)
             .filter(|w| !self.satisfied(w))
             .cloned();
+        let mut forced_wait = None;
         if let Some(on) = waiting {
             self.counters.waiting += 1;
-            return PutOutcome::Waiting { on };
+            if !self.wait_kept {
+                return PutOutcome::Waiting { on };
+            }
+            // The new door: the statement is STORED as held and becomes kept
+            // by itself when its dependency lands; the answer is still a wait.
+            forced_wait = Some(on);
         }
         if let Some(row) = self.rows.get_mut(&rid) {
             row.statements.push((sid, bytes));
@@ -288,12 +295,13 @@ impl Inner {
             self.add_feed(sid, rid);
             return outcome;
         }
-        let wait = self
-            .hold_ids
-            .get(&rid)
-            .cloned()
-            .or_else(|| self.hold_fns.iter().find_map(|f| f(&bytes)))
-            .filter(|w| !self.satisfied(w));
+        let wait = forced_wait.clone().or_else(|| {
+            self.hold_ids
+                .get(&rid)
+                .cloned()
+                .or_else(|| self.hold_fns.iter().find_map(|f| f(&bytes)))
+                .filter(|w| !self.satisfied(w))
+        });
         let audience = self
             .audience_ids
             .get(&rid)
@@ -301,6 +309,9 @@ impl Inner {
             .or_else(|| self.audience_fns.iter().find_map(|f| f(&bytes)))
             .unwrap_or(Audience::Everyone);
         let (state, outcome) = match wait {
+            Some(w) if forced_wait.is_some() => {
+                (State::Held(w.clone()), PutOutcome::Waiting { on: w })
+            }
             Some(w) => {
                 self.counters.held += 1;
                 (State::Held(w.clone()), PutOutcome::Held { waiting_on: w })
@@ -337,7 +348,8 @@ impl MemStore {
                 routes: HashMap::new(),
                 route_hooks: Vec::new(),
                 accord: Vec::new(),
-                accord_lacks: Vec::new(),
+                accord_lacks: 0,
+                wait_kept: false,
                 keys: std::collections::HashSet::default(),
                 hold_ids: HashMap::new(),
                 wait_ids: HashMap::new(),
@@ -422,6 +434,14 @@ impl MemStore {
     pub fn disable_class_feed(&self) {
         self.class_feed_off
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Choose what a `Waiting` answer means. `false` (the old door): the
+    /// statement is NOT kept and must be offered again. `true` (the new door):
+    /// it is stored as held and becomes kept by itself when its dependency
+    /// lands. Either way the answer is `Waiting`.
+    pub fn set_waiting_kept(&self, kept: bool) {
+        self.lock().wait_kept = kept;
     }
 
     /// Give every statement of the row `row` the serving class `class`. Set it
@@ -531,8 +551,8 @@ impl MemStore {
 
     /// Say which rows a bundle cites that this store does not hold (test
     /// helper for the `lacks` telemetry).
-    pub fn set_accord_lacks(&self, rows: Vec<RowId>) {
-        self.lock().accord_lacks = rows;
+    pub fn set_accord_lacks(&self, n: usize) {
+        self.lock().accord_lacks = n;
     }
 
     /// When a statement whose bytes begin with `prefix` is admitted, the
@@ -810,28 +830,49 @@ impl StorePort for MemStore {
         // persist, this store does not keep a multi-statement row whole: the
         // tests that use it set single statements.
         let g = self.lock();
-        let mut all: Vec<&AccordItem> = g.accord.iter().collect();
-        all.sort_by_key(|i| i.rank);
+        // Group the statements of one row: a group goes whole or not at all.
+        let mut groups: Vec<Vec<&AccordItem>> = Vec::new();
+        for it in &g.accord {
+            match it.row_id {
+                Some(r) => {
+                    if let Some(grp) = groups
+                        .iter_mut()
+                        .find(|grp| grp.first().and_then(|f| f.row_id) == Some(r))
+                    {
+                        grp.push(it);
+                        continue;
+                    }
+                    groups.push(vec![it]);
+                }
+                None => groups.push(vec![it]),
+            }
+        }
+        // A group's rank is its lowest; the sort is stable.
+        groups.sort_by_key(|grp| grp.iter().map(|i| i.rank).min().unwrap_or(u8::MAX));
         let mut items = Vec::new();
         let mut bytes = 0usize;
         let mut cut = false;
-        for it in all {
+        for grp in groups {
+            let size: usize = grp.iter().map(|i| i.bytes.len()).sum();
             if cut
-                || items.len() >= max_statements
-                || bytes.saturating_add(it.bytes.len()) > max_bytes
+                || items.len() + grp.len() > max_statements
+                || bytes.saturating_add(size) > max_bytes
             {
                 cut = true;
                 continue;
             }
-            bytes += it.bytes.len();
-            items.push(it.clone());
+            bytes += size;
+            items.extend(grp.into_iter().cloned());
         }
-        let not_included_count = g.accord.len() - items.len();
+        let total = g.accord.len();
+        let not_included_count = total - items.len();
         Ok(AccordSet {
             truncated: not_included_count > 0,
+            not_included: not_included_count,
             not_included_count,
             items,
-            lacks: g.accord_lacks.clone(),
+            lacks: g.accord_lacks,
+            cited_other: 0,
         })
     }
 

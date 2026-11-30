@@ -42,6 +42,8 @@ pub const TOKEN_ACCORD_STORE_OVER_BOUND: &str = "mesh_accord_store_over_bound";
 pub const TOKEN_ACCORD_STORE_EMPTY: &str = "mesh_accord_store_empty";
 /// Count (by amount): rows a bundle cites that the node does not hold.
 pub const TOKEN_ACCORD_LACKS: &str = "mesh_accord_lacks";
+/// Count (by amount): rows a bundle cites that belong to another node.
+pub const TOKEN_ACCORD_CITED_OTHER: &str = "mesh_accord_cited_other";
 /// Count: the store has no accord read; nothing was sent.
 pub const TOKEN_ACCORD_UNAVAILABLE: &str = "mesh_accord_unavailable";
 
@@ -99,7 +101,8 @@ pub fn guard_accord(set: AccordSet, max_statements: usize, max_bytes: usize) -> 
         (TOKEN_ACCORD_TRUNCATED, said),
         (TOKEN_ACCORD_STORE_OVER_BOUND, over),
         (TOKEN_ACCORD_STORE_EMPTY, empty),
-        (TOKEN_ACCORD_LACKS, set.lacks.len() as u64),
+        (TOKEN_ACCORD_LACKS, set.lacks as u64),
+        (TOKEN_ACCORD_CITED_OTHER, set.cited_other as u64),
     ]
     .into_iter()
     .filter(|(_, n)| *n > 0)
@@ -178,10 +181,12 @@ mod tests {
         let mut s = set(vec![item(1, 0, 10)]);
         s.truncated = true;
         s.not_included_count = 6;
-        s.lacks = vec![RowId([9; 32]), RowId([8; 32])];
+        s.lacks = 2;
+        s.cited_other = 1;
         let plan = guard_accord(s, 64, 1 << 20);
         assert!(plan.counts.contains(&(TOKEN_ACCORD_TRUNCATED, 6)));
         assert!(plan.counts.contains(&(TOKEN_ACCORD_LACKS, 2)));
+        assert!(plan.counts.contains(&(TOKEN_ACCORD_CITED_OTHER, 1)));
         assert_eq!(plan.kinds.get("k"), Some(&1));
     }
 
@@ -256,5 +261,28 @@ mod tests {
         let all = m.accord_set(100, 1 << 20).await.unwrap();
         assert_eq!(all.items.len(), 70);
         assert!(!all.truncated);
+    }
+
+    /// A row with several statements goes whole or not at all: with a
+    /// 3-statement rank 0 row and a statement bound of 2 the answer has no
+    /// rank 0 item (and no rank 1 item behind it), and says so.
+    #[tokio::test]
+    async fn a_multi_statement_row_goes_whole_or_not_at_all() {
+        let m = MemStore::new(IdRule::RowPrefix(4));
+        m.set_accord_items(&[
+            (0, b"ROW1 statement one"),
+            (0, b"ROW1 statement two"),
+            (0, b"ROW1 statement three"),
+            (1, b"ROW2 only statement"),
+        ]);
+        let got = m.accord_set(2, 1 << 20).await.unwrap();
+        assert!(got.items.is_empty(), "{:?}", got.items.len());
+        assert!(got.truncated);
+        assert_eq!(got.not_included_count, 4);
+        let all = m.accord_set(3, 1 << 20).await.unwrap();
+        assert_eq!(all.items.len(), 3, "the whole row, nothing behind it");
+        assert!(all.items.iter().all(|i| i.rank == 0));
+        let plan = guard_accord(got, 2, 1 << 20);
+        assert!(plan.counts.contains(&(TOKEN_ACCORD_TRUNCATED, 4)));
     }
 }
