@@ -12,7 +12,7 @@
 //! [`LinkSession`] is a state machine with no I/O and no clock. It is fed
 //! [`SessionEvent`]s and returns [`SessionAction`]s. [`run_links`] is the
 //! thin async loop that runs one session per link over a
-//! [`LinkLayer`](super::link::LinkLayer) and a [`StorePort`].
+//! [`LinkLayer`] and a [`StorePort`].
 //!
 //! # The bring-up
 //!

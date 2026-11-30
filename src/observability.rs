@@ -187,7 +187,7 @@ pub const AV_LEG_SHED_TO_BASE: &str = "av_leg_shed_to_base";
 /// ALM C5 — a leg restored from the base layer after clean sends.
 pub const AV_LEG_RESTORED: &str = "av_leg_restored";
 /// v45 — a leg whose Channel did not prove the signed end delivered before
-/// the leave's ceiling ([`crate::transport::av_call::END_FLUSH_CEILING`]): it
+/// the leave's ceiling (`crate::transport::av_call::END_FLUSH_CEILING`): it
 /// closed anyway.
 pub const AV_CALL_END_FLUSH_UNCONFIRMED: &str = "end_flush_unconfirmed";
 /// v45 — a leg whose Channel did not prove the replacement's binding
@@ -605,7 +605,7 @@ pub const LINK_SEAL_REFUSED_DECAP_SATURATED: &str = "link_seal_refused_decap_sat
 /// or the most bytes; the oldest such link is refused and closed.
 pub const LINK_SEAL_REFUSED_AWAITING_CAP: &str = "link_seal_refused_awaiting_cap";
 /// v44 LTS — the oldest keyed link with no standing, closed at
-/// [`crate::transport::link_seal::STRANGER_KEYED_LINKS_MAX`].
+/// `crate::transport::link_seal::STRANGER_KEYED_LINKS_MAX`.
 pub const LINK_SEAL_REFUSED_STRANGER_CAP: &str = "link_seal_refused_stranger_cap";
 /// CIRISEdge#947 — more frames arrived on a link during its keying than it may
 /// hold; refused and closed rather than lose a frame its sender counted.
@@ -753,7 +753,7 @@ pub const PEER_BINDING_DIAL_KEY_FROM_ANNOUNCE: &str = "peer_binding_dial_key_fro
 /// A dial's link closed `InvalidProof` before it established: the key it
 /// checked the proof against is not the destination's.
 pub const PEER_BINDING_LINK_PROOF_REFUSED: &str = "peer_binding_link_proof_refused";
-/// [`crate::transport::reticulum::ReticulumTransport::prime_peer`] installed
+/// `crate::transport::reticulum::ReticulumTransport::prime_peer` installed
 /// a binding.
 pub const PEER_BINDING_PRIMED: &str = "peer_binding_primed";
 /// `prime_peer` refused a transport identity that does not reproduce the

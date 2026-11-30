@@ -9,7 +9,7 @@
 //!   the host reports a local write (`note_local_write`): local writes bypass
 //!   the choke;
 //! - a **cursor** ([`DecisionCursor`], persist's `(admitted_at,
-//!   attestation_id)` serve position) and [`decision_rows_since`], so the host
+//!   attestation_id)` serve position) and `decision_rows_since`, so the host
 //!   rebuilds after a suspend, a restart or a lagged receiver with the same
 //!   rows the events would have named.
 //!
@@ -194,7 +194,7 @@ pub struct DecisionRowRef {
 }
 
 /// Capacity of the decision-row broadcast (a lagged receiver rebuilds from
-/// its last cursor with [`decision_rows_since`]).
+/// its last cursor with `decision_rows_since`).
 pub const DECISION_ROW_CHANNEL_CAPACITY: usize = 1024;
 
 /// The decision-row event stream. Cheap to clone; emission never blocks.
@@ -238,7 +238,7 @@ impl DecisionRowSignal {
     }
 
     /// Receivers listening now. Zero means every row since is unheard here
-    /// and rests on [`decision_rows_since`] for whoever asks.
+    /// and rests on `decision_rows_since` for whoever asks.
     #[must_use]
     pub fn subscribers(&self) -> usize {
         self.tx.receiver_count()

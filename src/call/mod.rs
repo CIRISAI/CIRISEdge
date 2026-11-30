@@ -4,18 +4,18 @@
 //! mesh never imports it. Every piece is a pure core: events in, actions out,
 //! the clock passed in, every table bounded.
 //!
-//! - [`types`]: ids, names, layers and the small wire enums.
-//! - [`inner`]: the inner and outer seals and the hop key.
-//! - [`keys`]: the room keys as the call reads them.
-//! - [`api`]: the host-facing handle, a thin async driver over the core.
+//! - `types`: ids, names, layers and the small wire enums.
+//! - `inner`: the inner and outer seals and the hop key.
+//! - `keys`: the room keys as the call reads them.
+//! - `api`: the host-facing handle, a thin async driver over the core.
 //! - [`core`]: the call core, one pure core for a call.
-//! - [`auth`]: source authentication of a stream's chunks.
-//! - [`fragment`]: frame fragmentation and reassembly.
-//! - [`port`]: the two small ports (`MediaOut`, `PaceIntake`) and the hop sender.
-//! - [`send`]: the send pipeline, a frame to units in the pacer.
-//! - [`recv`]: the receive pipeline, a datagram to media and forwarding.
-//! - [`tree`]: the room's relay tree, a pure controller.
-//! - [`wire`]: the chunk layout and the reliable control messages.
+//! - `auth`: source authentication of a stream's chunks.
+//! - `fragment`: frame fragmentation and reassembly.
+//! - `port`: the two small ports (`MediaOut`, `PaceIntake`) and the hop sender.
+//! - `send`: the send pipeline, a frame to units in the pacer.
+//! - `recv`: the receive pipeline, a datagram to media and forwarding.
+//! - `tree`: the room's relay tree, a pure controller.
+//! - `wire`: the chunk layout and the reliable control messages.
 
 pub mod api;
 pub mod auth;

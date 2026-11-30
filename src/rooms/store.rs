@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use async_trait::async_trait;
 
 /// A store fault. The text is for logs; callers branch on the variant of
-/// [`RoomStateError`], not on this.
+/// `RoomStateError`, not on this.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("room state store: {0}")]
 pub struct StoreFault(pub String);

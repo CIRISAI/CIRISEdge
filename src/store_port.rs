@@ -6,17 +6,17 @@
 //! re-encodes it, never signs over it and never reads a member out of it. It
 //! carries bytes and ids and asks the store every question.
 //!
-//! Two ids, both exactly 32 bytes: a [`StatementId`] names one statement's
-//! bytes, and a [`RowId`] names the row the statement belongs to. A sender
+//! Two ids, both exactly 32 bytes: a [`StatementId`](crate::store_port::StatementId) names one statement's
+//! bytes, and a [`RowId`](crate::store_port::RowId) names the row the statement belongs to. A sender
 //! states the row id it offers; the store computes its own and refuses a
 //! mismatch.
 //!
 //! Five rules the rest of the library relies on:
 //!
-//! 1. **Bytes in equal bytes out.** What [`StorePort::get`] returns is, byte
+//! 1. **Bytes in equal bytes out.** What [`StorePort::get`](crate::store_port::StorePort::get) returns is, byte
 //!    for byte, what was handed to `put` or `apply`.
 //! 2. **The transport never decides who may have a row.** It asks
-//!    [`StorePort::may_receive`] each time, and a `No` is final for that ask.
+//!    [`StorePort::may_receive`](crate::store_port::StorePort::may_receive) each time, and a `No` is final for that ask.
 //! 3. **`Held` and `Waiting` are never refusals.** A held row is kept; it waits
 //!    for something not yet held. The caller retries or re-offers, and never
 //!    books the wait as a refusal.

@@ -302,7 +302,7 @@ pub struct ActiveSeats {
 
 /// The read a shed lever makes at decision time. Installed on the transport
 /// (`ReticulumTransport::install_peer_obligations`); production is
-/// [`crate::peer_obligation::LivePeerObligations`].
+/// `crate::peer_obligation::LivePeerObligations`.
 #[async_trait::async_trait]
 pub trait PeerObligations: Send + Sync + std::fmt::Debug {
     /// What this node owes `peer` now.

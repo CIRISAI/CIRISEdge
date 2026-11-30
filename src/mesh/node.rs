@@ -2598,7 +2598,7 @@ impl MeshHandle {
     /// # Errors
     /// [`MeshError::Dial`], [`MeshError::NoLink`], [`MeshError::Request`],
     /// [`MeshError::SendFailed`], [`MeshError::Timeout`],
-    /// [`MeshError::Shutdown`], [`MeshError::KeyIdNotAnIdentityRef`].
+    /// [`MeshError::Shutdown`].
     pub async fn request(
         &self,
         target: [u8; 16],

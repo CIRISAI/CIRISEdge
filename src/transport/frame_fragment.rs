@@ -192,10 +192,10 @@ fn msg_id_of(frame: &[u8]) -> [u8; 8] {
 /// fragment). An oversized frame becomes N fragments, each `<= mdu`, carrying a
 /// header + a `mdu - FRAGMENT_HEADER_LEN` slice of the frame. Returns `None` only
 /// for a degenerate `mdu < MIN_FRAGMENTABLE_MDU` or a frame that would need more
-/// than [`MAX_FRAGMENTS`] pieces (the caller then keeps its existing
+/// than `MAX_FRAGMENTS` pieces (the caller then keeps its existing
 /// oversized-drop path, now loud + counted).
 ///
-/// The effective MDU is capped at [`WIRE_ENVELOPE_MAX_BYTES`] (leviculum#39): no
+/// The effective MDU is capped at `WIRE_ENVELOPE_MAX_BYTES` (leviculum#39): no
 /// single link Channel send can carry more than `u16::MAX` bytes of payload no
 /// matter how large the link MDU, so a frame above that ceiling FRAGMENTS rather
 /// than riding the whole-frame fast path into a length-assert panic.

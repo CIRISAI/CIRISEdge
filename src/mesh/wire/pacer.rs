@@ -1,7 +1,7 @@
 //! The pacer and the budget, connected for the runtime: one [`Pacer`] per link.
 //!
 //! Each link has its own class queues and its own budget ([`Pacer`] over
-//! [`BudgetCore`](crate::mesh::budget::BudgetCore)). What a link rides on comes
+//! [`BudgetCore`]). What a link rides on comes
 //! from [`LinkProfile`] (`LinkLayer::link_profile`), read when the link comes
 //! up and again whenever its path changes:
 //!
