@@ -1169,6 +1169,7 @@ async fn node_one_node_starts_on_the_persist_adapter() {
 /// Two such nodes. Prints the trace: each node's counters, what each store
 /// holds, and the first refusal or wait token. `a_dials_b` and `b_dials_a`
 /// say who prefers whom: both true is the crossing dial.
+#[allow(clippy::too_many_lines)] // one witness, read top to bottom
 async fn two_nodes_exchange(seeds: (u8, u8), net_seed: u64, a_dials_b: bool, b_dials_a: bool) {
     let net = MemNet::new(net_seed);
     let (a, b) = (real_node(seeds.0).await, real_node(seeds.1).await);

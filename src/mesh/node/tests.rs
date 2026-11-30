@@ -1659,6 +1659,7 @@ impl LinkLayer for OneHop {
     }
 }
 
+#[allow(clippy::unnecessary_wraps)] // the config field is an `Option`
 fn shaping_on() -> Option<ShapingPolicy> {
     Some(ShapingPolicy {
         offers_by_default: true,

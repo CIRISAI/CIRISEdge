@@ -298,12 +298,16 @@ pub fn encode_link_open_v2(
     out
 }
 
+/// What a link-open frame carries: the nonce, the dialler's destination and, in v2, the
+/// shaping byte.
+pub type DecodedLinkOpen = ([u8; 16], [u8; 16], Option<u8>);
+
 /// Decode either link-open frame into `(nonce, dialler destination, plane)`.
 /// The plane is `None` for v1: the dialler is not shaping.
 ///
 /// # Errors
 /// [`PeerError::LinkOpenMalformed`].
-pub fn decode_link_open_any(bytes: &[u8]) -> Result<([u8; 16], [u8; 16], Option<u8>), PeerError> {
+pub fn decode_link_open_any(bytes: &[u8]) -> Result<DecodedLinkOpen, PeerError> {
     if bytes.len() == LINK_OPEN_V2_LEN
         && bytes[..4] == LINK_OPEN_MAGIC
         && bytes[4] == LINK_OPEN_VERSION_V2
