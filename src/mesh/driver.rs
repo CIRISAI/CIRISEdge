@@ -42,6 +42,10 @@ pub const TOKEN_STORE_UNAVAILABLE: &str = "mesh_driver_store_unavailable";
 /// Count: the store reported corruption and the task ended.
 pub const TOKEN_STORE_CORRUPT: &str = "mesh_driver_store_corrupt";
 
+/// Count: accord `Row` frames handed to a link as its first frames.
+pub const TOKEN_ACCORD_ROW_SENT: &str = "mesh_accord_row_sent";
+/// Count: accord `Object` frames handed to a link as its first frames.
+pub const TOKEN_ACCORD_OBJECT_SENT: &str = "mesh_accord_object_sent";
 /// Count: the store has no `apply_object` door; the object was refused.
 pub const TOKEN_APPLY_OBJECT_UNAVAILABLE: &str = "mesh_driver_apply_object_unavailable";
 /// Count: a `since_class` read answered `Unavailable`.
@@ -150,7 +154,7 @@ impl Default for AdmittedWake {
 #[derive(Default)]
 pub struct Counters {
     inner: Mutex<BTreeMap<&'static str, u64>>,
-    sink: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    sink: Option<Arc<dyn Fn(&'static str, u64) + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Counters {
@@ -163,6 +167,18 @@ impl Counters {
     /// Counters that also hand every count to `sink`, so a caller can add the
     /// scope it knows.
     pub fn forwarding(sink: Arc<dyn Fn(&'static str) + Send + Sync>) -> Self {
+        // One call per unit, as before. A big amount (bytes) should use
+        // `forwarding_by`.
+        Self::forwarding_by(Arc::new(move |token, n| {
+            for _ in 0..n {
+                sink(token);
+            }
+        }))
+    }
+
+    /// Counters that hand every count to `sink` with its amount, once. Use this
+    /// for counts that carry bytes: the sink adds `n` in one step.
+    pub fn forwarding_by(sink: Arc<dyn Fn(&'static str, u64) + Send + Sync>) -> Self {
         Self {
             inner: Mutex::new(BTreeMap::new()),
             sink: Some(sink),
@@ -177,9 +193,7 @@ impl Counters {
     /// Add `n` to `token`.
     pub fn add_by(&self, token: &'static str, n: u64) {
         if let Some(s) = &self.sink {
-            for _ in 0..n {
-                s(token);
-            }
+            s(token, n);
         }
         let mut g = self
             .inner
@@ -594,6 +608,20 @@ pub async fn accord_frames_to_send_first(store: &dyn StorePort, counters: &Count
     let (frames, counts) = accord_first_frames(&plan);
     for (token, n) in &counts {
         counters.add_by(token, *n);
+    }
+    let rows = frames
+        .iter()
+        .filter(|f| matches!(f, Frame::Row { .. }))
+        .count() as u64;
+    let objects = frames
+        .iter()
+        .filter(|f| matches!(f, Frame::Object { .. }))
+        .count() as u64;
+    if rows > 0 {
+        counters.add_by(TOKEN_ACCORD_ROW_SENT, rows);
+    }
+    if objects > 0 {
+        counters.add_by(TOKEN_ACCORD_OBJECT_SENT, objects);
     }
     frames
 }

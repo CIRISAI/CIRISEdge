@@ -133,6 +133,34 @@ pub const TOKEN_ACCORD_ROW_APPLIED: &str = "mesh_accord_row_applied";
 /// Count: the store did not keep an accord `Row` (waiting or refused); normal
 /// replication carries it later if it can.
 pub const TOKEN_ACCORD_ROW_NOT_KEPT: &str = "mesh_accord_row_not_kept";
+/// Count (by amount): ids advertised to this peer that are class 0, in any
+/// phase.
+pub const TOKEN_ADVERTISE_IDS_CLASS0: &str = "mesh_advertise_ids_class0";
+/// Count (by amount): ids advertised to this peer before the first repeating
+/// pass: the first sync.
+pub const TOKEN_ADVERTISE_IDS_FIRST_SYNC: &str = "mesh_advertise_ids_first_sync";
+/// Count (by amount): ids advertised to this peer after the first pass, outside
+/// any pass: new rows as they arrive, and what a new link repeats.
+pub const TOKEN_ADVERTISE_IDS_LIVE: &str = "mesh_advertise_ids_live";
+/// Count (by amount): ids in `Want` frames received from this peer.
+pub const TOKEN_WANT_IDS_RECEIVED: &str = "mesh_want_ids_received";
+/// Count (by amount): ids in `Want` frames sent to this peer.
+pub const TOKEN_WANT_IDS_SENT: &str = "mesh_want_ids_sent";
+/// Count: a row served to this peer.
+pub const TOKEN_ROW_SERVED: &str = "mesh_row_served";
+/// Count (by amount): body bytes of the rows served to this peer.
+pub const TOKEN_ROW_SERVED_BYTES: &str = "mesh_row_served_bytes";
+/// Count: a wanted row received from this peer.
+pub const TOKEN_ROW_RECEIVED: &str = "mesh_row_received";
+/// Count (by amount): body bytes of the wanted rows received from this peer.
+pub const TOKEN_ROW_RECEIVED_BYTES: &str = "mesh_row_received_bytes";
+/// Count: this peer wanted a statement the store does not hold.
+pub const TOKEN_SERVE_NOT_FOUND: &str = "mesh_serve_not_found";
+/// Count: this peer wanted a statement the store's `may_receive` refused it.
+/// Counted here and never told to the peer.
+pub const TOKEN_SERVE_NO: &str = "mesh_serve_no";
+/// Count: this peer wanted a statement the store could not yet say about.
+pub const TOKEN_SERVE_WAITING: &str = "mesh_serve_waiting";
 /// Count (by amount): ids a repeating pass sent from the YOUNG range: class 0
 /// in full, and rows added since the previous pass began.
 pub const TOKEN_READVERTISE_IDS_YOUNG: &str = "mesh_readvertise_ids_young";
@@ -620,6 +648,8 @@ pub struct PeerSession {
     readv_due: u64,
     readv_interval: u64,
     in_pass: bool,
+    /// Repeating passes begun on this session, ever.
+    passes_run: u64,
     /// The single-feed pass (a store with no per-class feed): the cursor when
     /// the previous pass began (rows after it are young), the one before, how
     /// many old non-class-0 items this pass has gone by, and where the slice
@@ -711,6 +741,7 @@ impl PeerSession {
             readv_due: 0,
             readv_interval: 0,
             in_pass: false,
+            passes_run: 0,
             single_floor: None,
             single_floor_next: None,
             single_seen: 0,
@@ -1057,6 +1088,7 @@ impl PeerSession {
             // the pass asks for the per-class feed again.
             self.per_class = true;
             self.in_pass = true;
+            self.passes_run = self.passes_run.saturating_add(1);
             count(a, TOKEN_READVERTISE_PASS);
             self.readv_interval = self.readv_interval.saturating_mul(2).clamp(
                 self.cfg.readvertise_ms,
@@ -1508,6 +1540,25 @@ impl PeerSession {
         for (id, class) in &entries {
             self.note_class(*id, *class);
         }
+        let zeros = entries.iter().filter(|(_, c)| *c == 0).count() as u64;
+        if zeros > 0 {
+            a.push(Action::CountBy {
+                token: TOKEN_ADVERTISE_IDS_CLASS0,
+                n: zeros,
+            });
+        }
+        if !self.in_pass {
+            // A pass counts its ids young / slice as its pages finish.
+            let token = if self.passes_run == 0 {
+                TOKEN_ADVERTISE_IDS_FIRST_SYNC
+            } else {
+                TOKEN_ADVERTISE_IDS_LIVE
+            };
+            a.push(Action::CountBy {
+                token,
+                n: entries.len() as u64,
+            });
+        }
         if self.in_pass {
             a.push(Action::CountBy {
                 token: TOKEN_READVERTISE_IDS,
@@ -1632,6 +1683,12 @@ impl PeerSession {
 
     /// Send wants, lowest class first, one frame per class run.
     fn send_wants(&self, ids: &[(u8, frame::StatementId)], a: &mut Vec<Action>) {
+        if !ids.is_empty() {
+            a.push(Action::CountBy {
+                token: TOKEN_WANT_IDS_SENT,
+                n: ids.len() as u64,
+            });
+        }
         for class in 0..=frame::MAX_CLASS {
             let group: Vec<frame::StatementId> = ids
                 .iter()
@@ -1744,6 +1801,14 @@ impl PeerSession {
             count(a, TOKEN_ROW_HEADER_VARIANT);
         }
         w.applying.push(Arc::clone(statement));
+        a.push(Action::CountBy {
+            token: TOKEN_ROW_RECEIVED,
+            n: 1,
+        });
+        a.push(Action::CountBy {
+            token: TOKEN_ROW_RECEIVED_BYTES,
+            n: statement.len() as u64,
+        });
         a.push(Action::Apply {
             row_id: row_from_wire(row_id),
             statement_id: id,
@@ -2253,6 +2318,10 @@ impl PeerSession {
     // ------------------------------------------------------------- serve
 
     fn on_want(&mut self, ids: &[frame::StatementId], a: &mut Vec<Action>) {
+        a.push(Action::CountBy {
+            token: TOKEN_WANT_IDS_RECEIVED,
+            n: ids.len() as u64,
+        });
         let b = self.next_batch;
         self.next_batch = self.next_batch.wrapping_add(1);
         let mut batch = Batch {
@@ -2295,7 +2364,10 @@ impl PeerSession {
             return;
         };
         match found {
-            None => self.serve_miss(b, id, a),
+            None => {
+                count(a, TOKEN_SERVE_NOT_FOUND);
+                self.serve_miss(b, id, a);
+            }
             Some(st) if st.bytes.len() > MAX_STATEMENT_LEN => {
                 count(a, TOKEN_SERVE_TOO_LARGE);
                 self.serve_miss(b, id, a);
@@ -2338,6 +2410,14 @@ impl PeerSession {
                 batch.remaining = batch.remaining.saturating_sub(1);
                 self.serving = self.serving.saturating_sub(1);
             }
+            a.push(Action::CountBy {
+                token: TOKEN_ROW_SERVED,
+                n: 1,
+            });
+            a.push(Action::CountBy {
+                token: TOKEN_ROW_SERVED_BYTES,
+                n: bytes.len() as u64,
+            });
             a.push(Action::SendClassed {
                 class: self.known_class.get(&id).copied().unwrap_or(2),
                 frame: Frame::Row {
@@ -2348,6 +2428,11 @@ impl PeerSession {
             });
             self.settle_batch(b, a);
         } else {
+            match answer {
+                MayReceive::No(_) => count(a, TOKEN_SERVE_NO),
+                MayReceive::Waiting(_) => count(a, TOKEN_SERVE_WAITING),
+                MayReceive::Yes => {}
+            }
             if let Some(batch) = self.batches.get_mut(&b) {
                 batch.items.insert(id, ServeItem::Getting);
             }
@@ -4933,5 +5018,133 @@ mod tests {
         });
         assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_DROPPED), 1);
         assert_eq!(b.bytes_in_use(), 0);
+    }
+
+    /// A fresh session for `peer` over a store holding `items`: advertise
+    /// them, then serve the peer's `Want` for the first `n`, every statement
+    /// 100 bytes. Returns every action seen.
+    fn serve_to(peer: &str, items: &[FeedItem], n: usize) -> Vec<Action> {
+        let mut s = PeerSession::new(PeerRef::new(peer), fast());
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        let mut seen = play(&mut s, items, first);
+        let want = Frame::Want {
+            ids: items
+                .iter()
+                .take(n)
+                .map(|i| frame::StatementId(i.statement_id.0))
+                .collect(),
+        };
+        let mut queue: VecDeque<Action> = s
+            .on(Event::Frame {
+                frame: &want,
+                now_ms: 1,
+            })
+            .into();
+        while let Some(act) = queue.pop_front() {
+            match &act {
+                Action::Get { statement_id } => {
+                    let it = items
+                        .iter()
+                        .find(|i| i.statement_id == *statement_id)
+                        .unwrap();
+                    queue.extend(s.on(Event::Statement {
+                        statement_id: *statement_id,
+                        found: Some(Statement {
+                            statement_id: *statement_id,
+                            row_id: it.row_id,
+                            bytes: Arc::from(vec![7u8; 100]),
+                        }),
+                    }));
+                }
+                Action::AskMayReceive {
+                    statement_id,
+                    row_id,
+                } => queue.extend(s.on(Event::MayReceive {
+                    statement_id: *statement_id,
+                    row_id: *row_id,
+                    answer: MayReceive::Yes,
+                })),
+                _ => {}
+            }
+            seen.push(act);
+        }
+        seen
+    }
+
+    /// Two peers of one node: one takes 10 rows and the other 2. Each link's
+    /// counts and bytes differ accordingly, and the node total (the sum over
+    /// links, which the host's own counters also hold, never evicted) is 12.
+    /// Property: PerLinkCountsSumToTheNode (no spec; a measurement property).
+    #[test]
+    fn two_peers_taking_10_and_2_rows_have_their_own_counts_and_the_node_total_is_12() {
+        let items: Vec<FeedItem> = (1..=12).map(|n| item32(n, 2)).collect();
+        let x = serve_to("urn:peer:x", &items, 10);
+        let y = serve_to("urn:peer:y", &items, 2);
+        assert_eq!(counted(&x, TOKEN_ROW_SERVED), 10);
+        assert_eq!(counted(&x, TOKEN_ROW_SERVED_BYTES), 1_000);
+        assert_eq!(counted(&x, TOKEN_WANT_IDS_RECEIVED), 10);
+        assert_eq!(counted(&y, TOKEN_ROW_SERVED), 2);
+        assert_eq!(counted(&y, TOKEN_ROW_SERVED_BYTES), 200);
+        assert_eq!(counted(&y, TOKEN_WANT_IDS_RECEIVED), 2);
+        // Both were advertised all 12 rows (first sync), none of them class 0.
+        for acts in [&x, &y] {
+            assert_eq!(counted(acts, TOKEN_ADVERTISE_IDS_FIRST_SYNC), 12);
+            assert_eq!(counted(acts, TOKEN_ADVERTISE_IDS_CLASS0), 0);
+        }
+        let node_rows = counted(&x, TOKEN_ROW_SERVED) + counted(&y, TOKEN_ROW_SERVED);
+        let node_bytes = counted(&x, TOKEN_ROW_SERVED_BYTES) + counted(&y, TOKEN_ROW_SERVED_BYTES);
+        assert_eq!((node_rows, node_bytes), (12, 1_200));
+    }
+
+    /// What a peer wanted and the store would not let it have is counted by
+    /// outcome, and never told to the peer. Property: PerLinkCountsSumToTheNode.
+    #[test]
+    fn a_wanted_statement_the_store_will_not_give_is_counted_by_its_outcome() {
+        let items: Vec<FeedItem> = (1..=3).map(|n| item32(n, 2)).collect();
+        let mut s = PeerSession::new(peer_a(), fast());
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        play(&mut s, &items, first);
+        let want = Frame::Want {
+            ids: items
+                .iter()
+                .map(|i| frame::StatementId(i.statement_id.0))
+                .collect(),
+        };
+        let mut seen = s.on(Event::Frame {
+            frame: &want,
+            now_ms: 1,
+        });
+        let st = |it: &FeedItem| Statement {
+            statement_id: it.statement_id,
+            row_id: it.row_id,
+            bytes: Arc::from(&b"x"[..]),
+        };
+        // 1: not held. 2: held, the store says No. 3: held, the store says Waiting.
+        seen.extend(s.on(Event::Statement {
+            statement_id: items[0].statement_id,
+            found: None,
+        }));
+        seen.extend(s.on(Event::Statement {
+            statement_id: items[1].statement_id,
+            found: Some(st(&items[1])),
+        }));
+        seen.extend(s.on(Event::MayReceive {
+            statement_id: items[1].statement_id,
+            row_id: items[1].row_id,
+            answer: MayReceive::No(RefusalName::new("not-in-audience")),
+        }));
+        seen.extend(s.on(Event::Statement {
+            statement_id: items[2].statement_id,
+            found: Some(st(&items[2])),
+        }));
+        seen.extend(s.on(Event::MayReceive {
+            statement_id: items[2].statement_id,
+            row_id: items[2].row_id,
+            answer: MayReceive::Waiting(crate::store_port::WaitKind::Other(Arc::from("w"))),
+        }));
+        assert_eq!(counted(&seen, TOKEN_SERVE_NOT_FOUND), 1);
+        assert_eq!(counted(&seen, TOKEN_SERVE_NO), 1);
+        assert_eq!(counted(&seen, TOKEN_SERVE_WAITING), 1);
+        assert_eq!(counted(&seen, TOKEN_ROW_SERVED), 0);
     }
 }
