@@ -1704,7 +1704,7 @@ async fn node_two_shaping_nodes_negotiate_and_carry_a_row_in_shaped_cells() {
 }
 
 #[tokio::test]
-async fn node_a_call_frame_never_rides_a_shaped_link() {
+async fn node_a_call_frame_on_a_shaped_link_is_refused_and_counted() {
     let (_a, _b, ma, mb) = shaping_pair(true, true).await;
     let mut la = ma.links().unwrap();
     eventually("both ends shaped", || async {

@@ -147,6 +147,7 @@ use super::metrics::Recorder;
 use super::pace::{PaceOut, Queued};
 use super::seal::{Lane, LinkSeal, SealError};
 use super::shape::cell::{OfferKind, ShapeOffer, OFFER_MAGIC};
+use super::shape::MAX_SHAPED_MESSAGE;
 use super::wire::pacer::LinkPacers;
 use crate::store_port::{
     NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
@@ -182,6 +183,9 @@ const LINK_ID_LABEL: &str = "CEG-link-id/1";
 const INBOUND_CAPACITY: usize = 256;
 const OUTBOUND_CAPACITY: usize = 256;
 const TASK_BACKLOG: usize = 1024;
+/// What the shaping task may have queued for one link. A link over it is
+/// closed (`mesh_shape_link_backlog`); the task never waits.
+pub const SHAPE_BACK_CAPACITY: usize = 1_024;
 const TICK_MS: u64 = 100;
 /// How many times a message is sent again after the layer says the path
 /// changed under it.
@@ -2247,7 +2251,7 @@ struct LinkTask {
     /// The shaping task, if shaping is on.
     shape: Option<ShapeSink>,
     /// What the shaping task sends this link arrives here.
-    shape_slot: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<ShapeToLink>>>>,
+    shape_slot: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<ShapeToLink>>>>,
     shape_state: ShapeState,
     /// Negotiating: nothing from the layer above is sealed until the shaping
     /// task releases the link, so a plain frame never follows the offer.
@@ -2284,7 +2288,7 @@ pub enum ShapeCmd {
         /// One hop to the peer.
         direct: bool,
         /// Where the task answers.
-        back: mpsc::UnboundedSender<ShapeToLink>,
+        back: mpsc::Sender<ShapeToLink>,
     },
     /// A `CSHO` the peer sent.
     Control {
@@ -2504,7 +2508,13 @@ impl LinkTask {
         // task after the same checks a sealed send makes.
         if self.session.is_shaped() {
             match (self.session.prepare_frame(f), self.shape.clone()) {
-                (Ok(_), Some(sink)) => {
+                (Ok(plain), Some(sink)) => {
+                    // A frame the cell plane cannot carry is not sent on this
+                    // link; the replication session sees it as not delivered.
+                    if plain.len() > MAX_SHAPED_MESSAGE {
+                        self.bump("mesh_shape_frame_too_large");
+                        return;
+                    }
                     let _ = sink
                         .0
                         .send(ShapeCmd::Enqueue {
@@ -2842,7 +2852,7 @@ impl LinkTask {
             self.bump("mesh_shape_peer_unshaped");
             return;
         }
-        let (back, rx) = mpsc::unbounded_channel();
+        let (back, rx) = mpsc::channel(SHAPE_BACK_CAPACITY);
         *self.shape_slot.lock().await = Some(rx);
         let direct = self.session.peer_destination().is_some_and(|d| {
             matches!(
@@ -3082,7 +3092,7 @@ async fn pace_recv(
 }
 
 async fn shape_recv(
-    slot: &tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<ShapeToLink>>>,
+    slot: &tokio::sync::Mutex<Option<mpsc::Receiver<ShapeToLink>>>,
 ) -> Option<ShapeToLink> {
     let mut g = slot.lock().await;
     match g.as_mut() {

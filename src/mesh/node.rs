@@ -319,7 +319,9 @@ pub struct MeshConfig {
     /// The shaping policy. `None` (the default in 47.0): no shaper is built,
     /// no `CSHO` is sent, every link runs unshaped, and link-open is
     /// unchanged (no plane byte is needed while off). `Some` turns shaping on
-    /// for every identity link to a peer that is shaping too.
+    /// for every identity link to a peer that is shaping too. With shaping on,
+    /// calls to a peer over a shaped link are refused; A/V on a separate
+    /// unshaped link comes in a later release.
     pub shaping: Option<ShapingPolicy>,
 }
 
@@ -1343,7 +1345,7 @@ async fn shape_loop(
     mut cmds: mpsc::Receiver<ShapeCmd>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut routes: HashMap<LinkHandle, mpsc::UnboundedSender<ShapeToLink>> = HashMap::new();
+    let mut routes: HashMap<LinkHandle, mpsc::Sender<ShapeToLink>> = HashMap::new();
     let mut pending: HashMap<LinkHandle, VecDeque<Frame>> = HashMap::new();
     loop {
         let now = sh.clock.now_ms();
@@ -1376,7 +1378,7 @@ async fn shape_loop(
                     ShapeCmd::Enqueue { link, frame } => {
                         let q = pending.entry(link).or_default();
                         if q.len() >= SHAPE_PENDING_MAX {
-                            send_shape(&routes, link, ShapeToLink::Close("mesh_shape_backlog"));
+                            send_shape(&sh, &mut routes, link, ShapeToLink::Close("mesh_shape_backlog"));
                         } else {
                             q.push_back(frame);
                         }
@@ -1401,7 +1403,7 @@ async fn shape_loop(
         let now = sh.clock.now_ms();
         if let Some(input) = input {
             let outs = wire.handle(input, now);
-            apply_shape(&sh, &routes, outs);
+            apply_shape(&sh, &mut routes, outs);
         }
         // Frames waiting for lane room go in while there is room, in order.
         let links: Vec<LinkHandle> = pending.keys().copied().collect();
@@ -1423,7 +1425,7 @@ async fn shape_loop(
                 let full = outs.iter().any(
                     |o| matches!(o, ShapeOut::Refused { link: l, retry: true, .. } if *l == link),
                 );
-                apply_shape(&sh, &routes, outs);
+                apply_shape(&sh, &mut routes, outs);
                 if full {
                     break;
                 }
@@ -1435,32 +1437,45 @@ async fn shape_loop(
     }
 }
 
+/// Queue one message for a link. A link whose queue is full is closed under
+/// a named token and forgotten: the task never waits on a link.
 fn send_shape(
-    routes: &HashMap<LinkHandle, mpsc::UnboundedSender<ShapeToLink>>,
+    sh: &Arc<Shared>,
+    routes: &mut HashMap<LinkHandle, mpsc::Sender<ShapeToLink>>,
     link: LinkHandle,
     m: ShapeToLink,
 ) {
-    if let Some(tx) = routes.get(&link) {
-        let _ = tx.send(m);
+    let Some(tx) = routes.get(&link) else { return };
+    match tx.try_send(m) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            routes.remove(&link);
+            sh.rec.refused("mesh_shape_link_backlog", Scope::Link(link));
+            let sh2 = Arc::clone(sh);
+            sh.spawn(async move { sh2.layer.close(link).await });
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            routes.remove(&link);
+        }
     }
 }
 
 /// Carry out what the shaping wire asked for.
 fn apply_shape(
     sh: &Arc<Shared>,
-    routes: &HashMap<LinkHandle, mpsc::UnboundedSender<ShapeToLink>>,
+    routes: &mut HashMap<LinkHandle, mpsc::Sender<ShapeToLink>>,
     outs: Vec<ShapeOut>,
 ) {
     for o in outs {
         match o {
             ShapeOut::SendControl { link, bytes } => {
-                send_shape(routes, link, ShapeToLink::Control(bytes));
+                send_shape(sh, routes, link, ShapeToLink::Control(bytes));
             }
             // A referral needs the store's key and route rows; until that is
             // read, the refused peer gets the next message alone, counted.
             ShapeOut::BuildReferral { link, then, .. } => {
                 sh.rec.count("mesh_shape_referral_skipped", Scope::Node);
-                send_shape(routes, link, ShapeToLink::Control(then));
+                send_shape(sh, routes, link, ShapeToLink::Control(then));
             }
             ShapeOut::Release { link, shaped } => {
                 if shaped {
@@ -1469,16 +1484,16 @@ fn apply_shape(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(link);
                 }
-                send_shape(routes, link, ShapeToLink::Release { shaped });
+                send_shape(sh, routes, link, ShapeToLink::Release { shaped });
             }
             ShapeOut::CloseLink { link, token } => {
-                send_shape(routes, link, ShapeToLink::Close(token));
+                send_shape(sh, routes, link, ShapeToLink::Close(token));
             }
             ShapeOut::EmitCell { link, plaintext } => {
-                send_shape(routes, link, ShapeToLink::Cell(plaintext));
+                send_shape(sh, routes, link, ShapeToLink::Cell(plaintext));
             }
             ShapeOut::Deliver { link, frame } => {
-                send_shape(routes, link, ShapeToLink::Deliver(frame));
+                send_shape(sh, routes, link, ShapeToLink::Deliver(frame));
             }
             ShapeOut::Refused { link, token, retry } => {
                 if !retry {
