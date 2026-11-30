@@ -1063,7 +1063,7 @@ mod tests {
     #[tokio::test]
     async fn the_owner_check_of_a_user_code_refuses_by_name_and_a_node_code_has_none() {
         for token in [CODE_OWNER_MISMATCH, CODE_OWNER_BINDING_NOT_FOR_NODE] {
-            let mut w = world();
+            let w = world();
             w.store.program_hints(
                 code(),
                 hints(identity_of(&keys_b()), Some(ContactKind::User)),
@@ -1095,7 +1095,7 @@ mod tests {
             assert_eq!(w.store.owner_calls().len(), 1);
         }
         // An admitted owner settles.
-        let mut w = world();
+        let w = world();
         w.store.program_hints(
             code(),
             hints(identity_of(&keys_b()), Some(ContactKind::User)),

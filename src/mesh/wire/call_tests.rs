@@ -27,7 +27,7 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 
 use super::*;
-use crate::call::api::{Clock as _, TokioClock};
+use crate::call::api::TokioClock;
 use crate::call::auth::CodecToken;
 use crate::call::core::RosterMember;
 use crate::call::keys::RoomsKeys;
@@ -204,7 +204,7 @@ impl World {
                 clock,
             });
         }
-        let mut w = Self {
+        let w = Self {
             net,
             nodes,
             ends: HashMap::new(),
