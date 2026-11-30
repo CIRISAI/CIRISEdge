@@ -282,6 +282,9 @@ struct CodeDial {
     status: CodeDialStatus,
     wake_ms: Option<u64>,
     closed: Option<(&'static str, u64)>,
+    /// The plain hello was put to the core already. A runtime that holds the
+    /// hello and offers it again is asking again, not sending a second one.
+    hello_seen: bool,
 }
 
 #[derive(Default)]
@@ -483,7 +486,14 @@ impl CodeAnchors {
                 st.pending.remove(&to.hash);
             }
         }
-        let link = dialled.map_err(DialError::Link)?;
+        let link = match dialled {
+            Ok(l) => l,
+            Err(e) => {
+                // A refused dial is counted by its name.
+                *st.counts.entry(e.token()).or_insert(0) += 1;
+                return Err(DialError::Link(e));
+            }
+        };
         st.dials.insert(
             link,
             CodeDial {
@@ -497,6 +507,7 @@ impl CodeAnchors {
                 status: CodeDialStatus::Dialling,
                 wake_ms: None,
                 closed: None,
+                hello_seen: false,
             },
         );
         st.notify(Some(link), CodeDialStatus::Dialling);
@@ -537,7 +548,20 @@ impl CodeAnchors {
             if let Some((token, _)) = d.closed {
                 return Verdict::Close { token };
             }
-            d.anchor.on(Event::Hello { now_ms, statements })
+            if d.hello_seen {
+                // The same hello offered again (the runtime holds it while
+                // the store waits): an anchored dial proceeds, any other asks
+                // the store again. Never the core's second-hello refusal.
+                if d.anchor.hello_usable() {
+                    if let Some(peer) = d.anchor.peer() {
+                        return Verdict::Proceed { peer: peer.clone() };
+                    }
+                }
+                d.anchor.on(Event::Retry { now_ms })
+            } else {
+                d.hello_seen = true;
+                d.anchor.on(Event::Hello { now_ms, statements })
+            }
         };
         self.drive(store, link, first, now_ms).await
     }
@@ -1225,5 +1249,96 @@ mod tests {
         assert_eq!(w.hook.len(), 1);
         w.hook.on_tick(&w.store, T0 + CLOSED_KEPT_MS + 1).await;
         assert!(w.hook.is_empty());
+    }
+
+    /// Catches a runtime that holds the hello and offers it again being met
+    /// with the core's second-hello refusal: the same hello again is a retry,
+    /// an anchored one proceeds, and the store is asked again, not the dial closed.
+    #[tokio::test]
+    async fn the_same_hello_offered_again_is_a_retry_not_a_second_hello() {
+        let mut w = world();
+        let link = dialled(&mut w).await;
+        w.store
+            .program_anchor(AnchorOutcome::Waiting(WaitKind::Other("rows".into())));
+        w.store
+            .program_anchor(AnchorOutcome::Anchored { peer: bob() });
+        let first = w
+            .hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0 + 5)
+            .await;
+        assert!(matches!(first, Verdict::Hold { .. }));
+        let again = w
+            .hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0 + 50)
+            .await;
+        assert_eq!(again, Verdict::Proceed { peer: bob() });
+        assert_eq!(w.store.anchor_calls().len(), 2, "asked again, once");
+        // And once anchored, offering it again asks nothing.
+        let third = w
+            .hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0 + 60)
+            .await;
+        assert_eq!(third, Verdict::Proceed { peer: bob() });
+        assert_eq!(w.store.anchor_calls().len(), 2);
+    }
+
+    /// Catches a refused keyed dial that leaves no count.
+    #[tokio::test]
+    async fn a_dial_the_layer_refuses_is_counted_by_its_name() {
+        let w = world();
+        let other = PeerKeys {
+            reticulum_x25519: [9; 32],
+            reticulum_ed25519: [8; 32],
+        };
+        // The layer names B for any keys here, so the mismatch is the layer's.
+        struct Names(Arc<crate::mesh::link::mem::MemLink>);
+        #[async_trait::async_trait]
+        impl LinkLayer for Names {
+            async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+                self.0.dial(to).await
+            }
+            async fn dial_with_identity(
+                &self,
+                to: &Destination,
+                keys: &PeerKeys,
+            ) -> Result<LinkHandle, LinkError> {
+                self.0.dial_with_identity(to, keys).await
+            }
+            async fn send(&self, l: LinkHandle, b: Vec<u8>) -> Result<(), LinkError> {
+                self.0.send(l, b).await
+            }
+            async fn close(&self, l: LinkHandle) {
+                self.0.close(l).await;
+            }
+            fn part_size(&self, l: LinkHandle) -> usize {
+                self.0.part_size(l)
+            }
+            async fn announce(&self, a: Vec<u8>) -> Result<(), LinkError> {
+                self.0.announce(a).await
+            }
+            fn own_destination(&self) -> [u8; 16] {
+                self.0.own_destination()
+            }
+            fn take_events(&self) -> Option<tokio::sync::mpsc::Receiver<LinkEvent>> {
+                self.0.take_events()
+            }
+            fn destination_for(&self, _: &PeerKeys) -> Option<Destination> {
+                Some(Destination { hash: [2; 16] })
+            }
+        }
+        w.store
+            .program_hints(code(), hints(identity_of(&other), Some(ContactKind::Node)));
+        let layer = Names(w.a.clone());
+        let e = w
+            .hook
+            .dial_contact_code(&layer, &w.store, &code(), T0, WALL)
+            .await
+            .unwrap_err();
+        assert_eq!(e, DialError::Link(LinkError::IdentityMismatch));
+        assert_eq!(
+            w.hook.refusal_counts().get("link_identity_mismatch"),
+            Some(&1)
+        );
+        assert!(w.hook.is_empty(), "no dial is held");
     }
 }
