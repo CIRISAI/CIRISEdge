@@ -6,6 +6,11 @@
 //! re-encodes it, never signs over it and never reads a member out of it. It
 //! carries bytes and ids and asks the store every question.
 //!
+//! Two ids, both exactly 32 bytes: a [`StatementId`] names one statement's
+//! bytes, and a [`RowId`] names the row the statement belongs to. A sender
+//! states the row id it offers; the store computes its own and refuses a
+//! mismatch.
+//!
 //! Five rules the rest of the library relies on:
 //!
 //! 1. **Bytes in equal bytes out.** What [`StorePort::get`] returns is, byte
@@ -15,10 +20,11 @@
 //! 3. **`Held` and `Waiting` are never refusals.** A held row is kept; it waits
 //!    for something not yet held. The caller retries or re-offers, and never
 //!    books the wait as a refusal.
-//! 4. **Two statements may share an id and differ in bytes** (an unprotected
-//!    header differs). The store decides between them, so `put` or `apply`
-//!    must be called for a second, different byte string of a known id, and
-//!    must not be called again for identical bytes.
+//! 4. **A row may carry several statements** (one per signer), and two
+//!    statements of a row differ in bytes. The store decides between them, so
+//!    `put` or `apply` must be called for a second, different statement of a
+//!    known row, and must not be called again for identical bytes. Each
+//!    statement is its own feed item.
 //! 5. **The port is the only place the storage engine's types may appear.**
 //!    Everything outside this module and its adapters speaks ids and bytes.
 
@@ -30,58 +36,95 @@ use async_trait::async_trait;
 
 pub mod mem;
 
-/// A row's id as the store names it. Opaque bytes: 32 today, but callers
-/// must not assume a length.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct StatementId(Box<[u8]>);
+fn write_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    for b in bytes {
+        write!(f, "{b:02x}")?;
+    }
+    Ok(())
+}
+
+/// The id of one signed statement's bytes, exactly 32 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StatementId(pub [u8; 32]);
 
 impl StatementId {
     /// Wrap the store's id bytes.
-    pub fn from_bytes(bytes: impl Into<Box<[u8]>>) -> Self {
-        Self(bytes.into())
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 
     /// The id's bytes.
-    pub fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 }
 
 impl fmt::Display for StatementId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for b in &self.0 {
-            write!(f, "{b:02x}")?;
-        }
-        Ok(())
+        write_hex(&self.0, f)
     }
 }
 
-/// A row as received: its id and its bytes. The bytes are immutable.
+/// The id of a row, exactly 32 bytes. A row may carry more than one signed
+/// statement (one per signer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RowId(pub [u8; 32]);
+
+impl RowId {
+    /// Wrap the store's row id bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The id's bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for RowId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_hex(&self.0, f)
+    }
+}
+
+/// A statement as received: its ids and its bytes. The bytes are immutable.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Statement {
-    /// The store's id for the row.
-    pub id: StatementId,
-    /// The signed row, exactly as received.
+    /// The id of these bytes.
+    pub statement_id: StatementId,
+    /// The row the statement belongs to.
+    pub row_id: RowId,
+    /// The signed statement, exactly as received.
     pub bytes: Arc<[u8]>,
 }
 
-/// A peer node's key id: the only identity the audience question takes.
+/// A peer node's identity reference string
+/// (`urn:ietf:params:oauth:ckt:sha-256:` plus a thumbprint). The port does
+/// not validate it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PeerKey(pub String);
+pub struct PeerRef(pub Arc<str>);
 
-impl fmt::Display for PeerKey {
+impl PeerRef {
+    /// Build a reference from text.
+    pub fn new(text: &str) -> Self {
+        Self(Arc::from(text))
+    }
+}
+
+impl fmt::Display for PeerRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-/// The store's own feed position.
+/// The store's own admission position. Order is `(admitted_us, statement_id)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Cursor(pub u64);
-
-impl Cursor {
-    /// Before the first row of the feed.
-    pub const START: Cursor = Cursor(0);
+pub struct Cursor {
+    /// When the store admitted the statement, in microseconds of its clock.
+    pub admitted_us: i64,
+    /// The statement's id, to break ties.
+    pub statement_id: [u8; 32],
 }
 
 /// The name of a refusal. The names come from the store, so they are not
@@ -106,27 +149,27 @@ impl fmt::Display for RefusalName {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum WaitKind {
     /// A row the store does not yet hold.
-    MissingRow(StatementId),
+    MissingRow(RowId),
     /// A key the store does not yet hold.
     MissingKey(String),
     /// Anything else the store waits on.
     Other(Arc<str>),
 }
 
-/// What the store did with a row it was given.
+/// What the store did with a statement it was given.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PutOutcome {
-    /// The row is held and in force.
+    /// The statement is held and in force.
     Admitted,
     /// These exact bytes were already held. Nothing changed.
     AlreadyHeld,
-    /// The row is KEPT and waits for something not yet held. This is not a
-    /// refusal: the caller retries or re-offers.
+    /// The statement is KEPT and its row waits for something not yet held.
+    /// This is not a refusal: the caller retries or re-offers.
     Held {
         /// What the row waits for.
         waiting_on: WaitKind,
     },
-    /// The store will not keep the row.
+    /// The store will not keep the statement.
     Refused {
         /// The store's name for the refusal.
         name: RefusalName,
@@ -141,10 +184,10 @@ pub enum Audience {
     /// Anyone.
     Everyone,
     /// Exactly these peers.
-    Keys(BTreeSet<PeerKey>),
+    Keys(BTreeSet<PeerRef>),
 }
 
-/// The store's answer to "may this peer have this row".
+/// The store's answer to "may this peer have this statement".
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MayReceive {
     /// Send it.
@@ -155,15 +198,45 @@ pub enum MayReceive {
     Waiting(WaitKind),
 }
 
+/// One entry of the store's feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FeedItem {
+    /// This item's position; pass the last item's cursor back to continue.
+    pub cursor: Cursor,
+    /// The statement.
+    pub statement_id: StatementId,
+    /// The row the statement belongs to.
+    pub row_id: RowId,
+}
+
 /// One page of the store's feed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Page {
-    /// Ids in the store's feed order, held rows included.
-    pub ids: Vec<StatementId>,
-    /// Pass this to the next `ids_since` call.
-    pub next: Cursor,
+    /// Items in `(admitted_us, statement_id)` order, held rows included.
+    pub items: Vec<FeedItem>,
     /// Whether the feed has more past this page.
     pub more: bool,
+}
+
+/// A node's transport route, as the store holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NodeRoute {
+    /// The Reticulum X25519 public key.
+    pub reticulum_x25519_pubkey: [u8; 32],
+    /// The Reticulum Ed25519 public key.
+    pub reticulum_ed25519_pubkey: [u8; 32],
+    /// The Reticulum destination hash.
+    pub destination_hash: [u8; 16],
+    /// The destination's app name.
+    pub app_name: String,
+    /// The destination's aspects.
+    pub aspects: Vec<String>,
+    /// The transit X-Wing public key.
+    pub transit_xwing_pubkey: Box<[u8; 1216]>,
+    /// The row the route came from.
+    pub row_id: RowId,
+    /// The statements of that row.
+    pub statements: Vec<Statement>,
 }
 
 /// A failure of the port itself, not an answer about a row.
@@ -181,33 +254,59 @@ pub enum PortError {
 /// rules every caller relies on.
 #[async_trait]
 pub trait StorePort: Send + Sync + 'static {
-    /// Offer a row this node authored or its host submitted.
-    async fn put(&self, bytes: Arc<[u8]>) -> Result<PutOutcome, PortError>;
+    /// Offer a statement this node authored or its host submitted. When
+    /// `offered_row_id` is given the store checks it against its own.
+    async fn put(
+        &self,
+        statement: Arc<[u8]>,
+        offered_row_id: Option<RowId>,
+    ) -> Result<PutOutcome, PortError>;
 
-    /// Offer a row received from a peer.
-    async fn apply(&self, from: &PeerKey, bytes: Arc<[u8]>) -> Result<PutOutcome, PortError>;
+    /// Offer a statement received from a peer, with the row id the sender
+    /// states. The store refuses a mismatch.
+    async fn apply(
+        &self,
+        from: &PeerRef,
+        statement: Arc<[u8]>,
+        offered_row_id: RowId,
+    ) -> Result<PutOutcome, PortError>;
 
-    /// The row held under this id, if any (held rows included).
+    /// The statement held under this id, if any (held rows included).
     async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError>;
 
-    /// Whether a row with this id is held (held rows included).
+    /// Whether a statement with this id is held (held rows included).
     async fn has(&self, id: &StatementId) -> Result<bool, PortError>;
 
-    /// Ids in the store's feed order after `cursor`, at most `limit`, held
-    /// rows included.
-    async fn ids_since(&self, cursor: Cursor, limit: usize) -> Result<Page, PortError>;
+    /// The ids of the statements held for a row, in arrival order.
+    async fn statements_of(&self, row: &RowId) -> Result<Vec<StatementId>, PortError>;
 
-    /// What a held row waits for. `None` when the id is not held or not
+    /// Feed items after `cursor` (`None`: from the start), at most `limit`,
+    /// held rows included.
+    async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError>;
+
+    /// What a held row waits for. `None` when the row is not held or not
     /// waiting.
-    async fn held_reason(&self, id: &StatementId) -> Result<Option<WaitKind>, PortError>;
+    async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError>;
 
-    /// Whether `peer` may be sent the row `id`. Asked every time.
-    async fn may_receive(&self, peer: &PeerKey, id: &StatementId) -> Result<MayReceive, PortError>;
+    /// Whether `peer` may be sent the statement `id`. Asked every time.
+    async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError>;
 
-    /// The row's audience. `None`: the id is not held.
+    /// The statement's audience. `None`: the id is not held.
     async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError>;
 
-    /// The id the store computes for these bytes without admitting them.
+    /// The ids the store computes for these bytes without admitting them.
     /// `None`: not a well-formed statement.
-    async fn id_of(&self, bytes: &[u8]) -> Result<Option<StatementId>, PortError>;
+    async fn id_of(&self, bytes: &[u8]) -> Result<Option<(StatementId, RowId)>, PortError>;
+
+    /// The route the store holds for a node, if any.
+    async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError>;
+
+    /// Nodes whose route changed after `cursor` (`None`: from the start), at
+    /// most `limit` changes, and the cursor to pass next (the input cursor
+    /// when nothing changed).
+    async fn routes_changed_since(
+        &self,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<(Vec<PeerRef>, Option<Cursor>), PortError>;
 }
