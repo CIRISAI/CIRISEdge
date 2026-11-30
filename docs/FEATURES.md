@@ -287,7 +287,7 @@ short-handle `Envelope` encoding. The run outputs were not read for this documen
 Each checked against the code at `ae8f53ac` unless it says "per persist".
 
 - `may_receive` (per persist) answers yes for an ordinary key record, the seat binding and the bundle.
-- Another node's route row is not replicated; a node learns a route by dialling.
+- Another node's route row replicates only where the store says that peer may have it (an unowned node's route, or one bound at federation scope); a node also learns a route by dialling.
 - A not-yet direct answer cannot travel on the real link layer: `RnsLink` answers `DirectAnswer::NotYet` with `LinkError::Unsupported` (CIRISEdge#1061).
 - Hidden groups are off by default (`WireConfig::hidden` is `None`).
 - Radio interfaces build only; none is tested against hardware.
@@ -304,7 +304,7 @@ Each checked against the code at `ae8f53ac` unless it says "per persist".
 - The replication want timeout is a fixed 20 s (`want_timeout_ms`), not scaled to the link's rate. On a slow link (a radio interface, a shaped link) a row that takes longer is wanted and served twice; the second copy is counted `mesh_row_duplicate` and not applied. It costs bandwidth, not correctness.
 - A new replication session asks the store `may_receive` for each item of its first feed page before it reads the peer's first frame, so the first exchange after link-up is slow on a large feed.
 - On the real store the blob plane, the direct-link standing check and the contact-code dial wait on persist verbs the adapter does not serve yet (`Unavailable`, a named wait).
-- Edge is pinned to persist `v62/present` at `38155d63` as a working pin until persist tags v62.0.
+- Edge is pinned to persist `v62/present` at `d5c98b11` as a working pin until persist tags v62.0.
 
 ## What is retired, and what serves each purpose now
 
