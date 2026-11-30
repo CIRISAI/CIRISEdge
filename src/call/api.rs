@@ -4,9 +4,9 @@
 //! the handle and its driver; the host spawns [`CallDriver::run`]. Everything the
 //! core needs from outside is a small trait defined here or in [`super::port`]:
 //!
-//! - [`MediaOut`](super::port::MediaOut): one link's way out for media, never
+//! - [`MediaOut`]: one link's way out for media, never
 //!   waiting;
-//! - [`PaceIntake`](super::port::PaceIntake): the node pacer's intake. A unit the
+//! - [`PaceIntake`]: the node pacer's intake. A unit the
 //!   pacer lets go comes back through [`Call::released`], and the driver seals
 //!   its hop and sends it;
 //! - [`CallControlOut`]: reliable control messages;

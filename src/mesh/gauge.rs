@@ -128,6 +128,12 @@ impl Counters {
         self.bump(token, scope, 1);
     }
 
+    /// Count `n` of `token` under `scope`, in one step (a count that carries an
+    /// amount, such as bytes). Folding and loss are as for [`Self::add`].
+    pub fn add_by(&mut self, token: &'static str, scope: Scope, n: u64) {
+        self.bump(token, scope, n);
+    }
+
     fn bump(&mut self, token: &'static str, scope: Scope, n: u64) {
         let scope = if scope == Scope::UnknownLink {
             Scope::Node

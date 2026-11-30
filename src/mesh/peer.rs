@@ -12,7 +12,7 @@
 //! [`LinkSession`] is a state machine with no I/O and no clock. It is fed
 //! [`SessionEvent`]s and returns [`SessionAction`]s. [`run_links`] is the
 //! thin async loop that runs one session per link over a
-//! [`LinkLayer`](super::link::LinkLayer) and a [`StorePort`].
+//! [`LinkLayer`] and a [`StorePort`].
 //!
 //! # The bring-up
 //!
@@ -138,13 +138,17 @@ use super::handshake::{
     Attribution, InitiatorHandshake, InitiatorStep, LinkId, Mode, PromotionStep,
     ResponderHandshake, ResponderStep, Role, SessionKeys, StaticDecap, STATIC_PUBLIC_LEN,
 };
-use super::link::{Datagram, LinkError, LinkEvent, LinkHandle, LinkLayer};
+use super::link::{CloseReason, Datagram, LinkError, LinkEvent, LinkHandle, LinkLayer, PathKind};
 use super::media::{
     media_endpoint_with_gate, GateState, MediaGate, MediaIn, MediaOutcome, MediaPort, MediaSink,
     SharedSeal, MEDIA_IN_CAPACITY,
 };
 use super::metrics::Recorder;
+use super::pace::{PaceOut, Queued};
 use super::seal::{Lane, LinkSeal, SealError};
+use super::shape::cell::{OfferKind, ShapeOffer, OFFER_MAGIC};
+use super::shape::MAX_SHAPED_MESSAGE;
+use super::wire::pacer::LinkPacers;
 use crate::store_port::{
     NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
 };
@@ -155,6 +159,14 @@ pub const LINK_OPEN_MAGIC: [u8; 4] = *b"CLNK";
 pub const LINK_OPEN_VERSION: u8 = 0x01;
 /// Exact length of the link-open frame: magic, version, nonce, destination.
 pub const LINK_OPEN_LEN: usize = 4 + 1 + 16 + 16;
+/// Version byte of the shaping link-open frame (`CLNK` v2): the v1 fields and
+/// one plane byte. Sent only by a node whose shaping is on; a node with
+/// shaping off sends and sees v1 and nothing changes on its wire.
+pub const LINK_OPEN_VERSION_V2: u8 = 0x02;
+/// Exact length of the v2 link-open frame.
+pub const LINK_OPEN_V2_LEN: usize = LINK_OPEN_LEN + 1;
+/// The plane of an identity link, the only plane this release opens.
+pub const PLANE_IDENTITY: u8 = 0;
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
 /// The token a store's refusal of a statement is counted under.
@@ -171,6 +183,9 @@ const LINK_ID_LABEL: &str = "CEG-link-id/1";
 const INBOUND_CAPACITY: usize = 256;
 const OUTBOUND_CAPACITY: usize = 256;
 const TASK_BACKLOG: usize = 1024;
+/// What the shaping task may have queued for one link. A link over it is
+/// closed (`mesh_shape_link_backlog`); the task never waits.
+pub const SHAPE_BACK_CAPACITY: usize = 1_024;
 const TICK_MS: u64 = 100;
 /// How many times a message is sent again after the layer says the path
 /// changed under it.
@@ -266,6 +281,46 @@ pub fn decode_link_open(bytes: &[u8]) -> Result<([u8; 16], [u8; 16]), PeerError>
     Ok((nonce, dest))
 }
 
+/// Encode the v2 link-open frame: v1's fields, then the plane byte (0
+/// identity, 1 bulk, 2 av).
+#[must_use]
+pub fn encode_link_open_v2(
+    nonce: &[u8; 16],
+    dialler: &[u8; 16],
+    plane: u8,
+) -> [u8; LINK_OPEN_V2_LEN] {
+    let mut out = [0u8; LINK_OPEN_V2_LEN];
+    out[..4].copy_from_slice(&LINK_OPEN_MAGIC);
+    out[4] = LINK_OPEN_VERSION_V2;
+    out[5..21].copy_from_slice(nonce);
+    out[21..37].copy_from_slice(dialler);
+    out[37] = plane;
+    out
+}
+
+/// What a link-open frame carries: the nonce, the dialler's destination and, in v2, the
+/// shaping byte.
+pub type DecodedLinkOpen = ([u8; 16], [u8; 16], Option<u8>);
+
+/// Decode either link-open frame into `(nonce, dialler destination, plane)`.
+/// The plane is `None` for v1: the dialler is not shaping.
+///
+/// # Errors
+/// [`PeerError::LinkOpenMalformed`].
+pub fn decode_link_open_any(bytes: &[u8]) -> Result<DecodedLinkOpen, PeerError> {
+    if bytes.len() == LINK_OPEN_V2_LEN
+        && bytes[..4] == LINK_OPEN_MAGIC
+        && bytes[4] == LINK_OPEN_VERSION_V2
+    {
+        let mut nonce = [0u8; 16];
+        let mut dest = [0u8; 16];
+        nonce.copy_from_slice(&bytes[5..21]);
+        dest.copy_from_slice(&bytes[21..37]);
+        return Ok((nonce, dest, Some(bytes[37])));
+    }
+    decode_link_open(bytes).map(|(n, d)| (n, d, None))
+}
+
 /// What this node is, as the bring-up needs it.
 #[derive(Clone)]
 pub struct NodeIdentity {
@@ -307,6 +362,14 @@ pub struct SessionConfig {
     /// Messages one link may have queued for its task. A link over it is
     /// closed (`mesh_peer_link_backlogged`); the event loop never waits.
     pub link_queue: usize,
+    /// How long a link that may cross another (this node dialled the same
+    /// destination a moment ago) waits after it is attributed, before a
+    /// replication session starts on it, so the dial policy can close the
+    /// loser first. The runtime reads it; the bring-up does not.
+    pub crossing_settle_ms: u64,
+    /// Shaping is on: the link-open this node sends is v2 (with the plane
+    /// byte). Off, it is v1 and nothing else about the wire changes.
+    pub shaping: bool,
 }
 
 impl Default for SessionConfig {
@@ -315,6 +378,8 @@ impl Default for SessionConfig {
             handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
             promotion_timeout_ms: DEFAULT_PROMOTION_TIMEOUT_MS,
             link_queue: TASK_BACKLOG,
+            crossing_settle_ms: 1_000,
+            shaping: false,
         }
     }
 }
@@ -460,6 +525,10 @@ pub enum SessionAction {
         /// The frame.
         frame: Frame,
     },
+    /// A shaping negotiation message (`CSHO`) opened on the Channel.
+    ShapeControl(Vec<u8>),
+    /// One opened message of a shaped link: a cell.
+    ShapeCell(Vec<u8>),
     /// Count this token. Nothing else happens.
     Count {
         /// The stable telemetry token.
@@ -525,6 +594,8 @@ pub struct LinkSession {
     seal: Option<SharedSeal>,
     gate: MediaGate,
     peer: Option<PeerRef>,
+    peer_plane: Option<u8>,
+    shaped: bool,
 }
 
 impl std::fmt::Debug for LinkSession {
@@ -580,6 +651,8 @@ impl LinkSession {
             seal: None,
             gate: MediaGate::default(),
             peer: None,
+            peer_plane: None,
+            shaped: false,
         }
     }
 
@@ -587,6 +660,24 @@ impl LinkSession {
     #[must_use]
     pub fn state(&self) -> &LinkState {
         &self.state
+    }
+
+    /// The plane the dialler's link-open named, `None` for a v1 link-open (the
+    /// dialler is not shaping). Only the dialled end learns it.
+    #[must_use]
+    pub fn peer_plane(&self) -> Option<u8> {
+        self.peer_plane
+    }
+
+    /// From now on every sealed message on this link is a shaped cell.
+    pub fn set_shaped(&mut self, shaped: bool) {
+        self.shaped = shaped;
+    }
+
+    /// True while the link carries only shaped cells.
+    #[must_use]
+    pub fn is_shaped(&self) -> bool {
+        self.shaped
     }
 
     /// The peer's destination hash, once known.
@@ -652,6 +743,25 @@ impl LinkSession {
         self.gate.clone()
     }
 
+    /// The statements of the plain Hello this dialling end is about to take,
+    /// if `bytes` is it (the first, at the dialling end, before the keying).
+    #[must_use]
+    pub fn peek_plain_hello(&self, bytes: &[u8]) -> Option<Vec<(RowId, Arc<[u8]>)>> {
+        if !self.initiator || self.plain_hello_seen || !bytes.starts_with(&HELLO_MAGIC) {
+            return None;
+        }
+        match Frame::decode(bytes) {
+            Ok(Frame::Hello { statements }) => Some(hello_rows(statements)),
+            _ => None,
+        }
+    }
+
+    /// The peer the handshake named: a claim until the link is attributed.
+    #[must_use]
+    pub fn claimed_peer(&self) -> Option<&PeerRef> {
+        self.claimed.as_ref()
+    }
+
     /// The link id both ends derive, once known.
     #[must_use]
     pub fn link_id(&self) -> Option<LinkId> {
@@ -679,6 +789,18 @@ impl LinkSession {
     /// [`PeerError::NotKeyed`], [`PeerError::UnattributedFrame`],
     /// [`PeerError::Encode`], [`PeerError::Seal`].
     pub fn seal_frame(&mut self, f: &Frame) -> Result<Vec<u8>, PeerError> {
+        let bytes = self.prepare_frame(f)?;
+        self.seal_bytes(&bytes)
+    }
+
+    /// Check that `f` may be sent now and encode it, without sealing: the
+    /// pacer holds the plaintext and the runtime seals it when it is released,
+    /// so the seal's counter order is the wire order.
+    ///
+    /// # Errors
+    /// [`PeerError::NotKeyed`], [`PeerError::UnattributedFrame`],
+    /// [`PeerError::NotYetAttributed`], [`PeerError::Encode`].
+    pub fn prepare_frame(&mut self, f: &Frame) -> Result<Vec<u8>, PeerError> {
         if matches!(self.state, LinkState::Closed { .. }) {
             return Err(PeerError::NotKeyed);
         }
@@ -706,8 +828,15 @@ impl LinkSession {
                 PeerError::UnattributedFrame
             });
         }
-        let bytes = f.encode().map_err(PeerError::Encode)?;
-        self.seal_bytes(&bytes)
+        f.encode().map_err(PeerError::Encode)
+    }
+
+    /// Seal bytes [`Self::prepare_frame`] gave, on the Channel lane.
+    ///
+    /// # Errors
+    /// [`PeerError::NotKeyed`], [`PeerError::Seal`].
+    pub fn seal_plain(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PeerError> {
+        self.seal_bytes(plaintext)
     }
 
     fn seal_bytes(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PeerError> {
@@ -837,9 +966,12 @@ impl LinkSession {
         let mut nonce = [0u8; 16];
         self.rng.fill_bytes(&mut nonce);
         self.link_id = Some(link_id(&nonce, &self.node.destination, &dialled));
-        out.push(SessionAction::SendRaw(
-            encode_link_open(&nonce, &self.node.destination).to_vec(),
-        ));
+        let open = if self.cfg.shaping {
+            encode_link_open_v2(&nonce, &self.node.destination, PLANE_IDENTITY).to_vec()
+        } else {
+            encode_link_open(&nonce, &self.node.destination).to_vec()
+        };
+        out.push(SessionAction::SendRaw(open));
         self.state = LinkState::AwaitingHello;
         self.pending = Some(Pending::Dial);
         out.push(SessionAction::AskStore(StoreQuery::Resolve {
@@ -893,9 +1025,10 @@ impl LinkSession {
         if self.initiator || self.link_open_seen || !self.parts.is_empty() {
             return self.fail("mesh_peer_unexpected_before_keyed");
         }
-        let Ok((nonce, dialler)) = decode_link_open(bytes) else {
+        let Ok((nonce, dialler, plane)) = decode_link_open_any(bytes) else {
             return self.fail("mesh_peer_link_open_malformed");
         };
+        self.peer_plane = plane;
         if self.peer_dest.is_some_and(|d| d != dialler) {
             return self.fail("mesh_peer_link_open_mismatch");
         }
@@ -1249,6 +1382,15 @@ impl LinkSession {
                 return self.on_promotion_confirmation(&plaintext);
             }
         }
+        // A shaped link carries only cells; before that, a negotiation message
+        // is the one non-frame a peer may send. Neither exists unless a peer
+        // has shaping on.
+        if self.shaped {
+            return vec![SessionAction::ShapeCell(plaintext)];
+        }
+        if plaintext.starts_with(&OFFER_MAGIC) {
+            return vec![SessionAction::ShapeControl(plaintext)];
+        }
         if plaintext.starts_with(&FRAMING_MAGIC[..]) {
             return if self.initiator {
                 self.on_promotion_part(&plaintext)
@@ -1317,8 +1459,19 @@ impl LinkSession {
                             frame: f,
                         }]
                     }
+                    // A stranger's sealed envelope is the mailbox's to judge, and
+                    // it does not end the accord window.
+                    Frame::Sealed { .. } => vec![SessionAction::Deliver {
+                        peer: None,
+                        frame: f,
+                    }],
                     other => {
-                        if !matches!(other, Frame::Row { .. } | Frame::Object { .. }) {
+                        // The window closes on the peer's first Have, Want or
+                        // Miss, and on nothing else.
+                        if matches!(
+                            other,
+                            Frame::Have { .. } | Frame::Want { .. } | Frame::Miss { .. }
+                        ) {
                             self.accord_window_open = false;
                         }
                         vec![Self::refused("mesh_peer_unattributed_frame")]
@@ -1405,7 +1558,12 @@ fn hello_rows(statements: Vec<HelloStatement>) -> Vec<(RowId, Arc<[u8]>)> {
 fn allowed_unattributed(f: &Frame) -> bool {
     matches!(
         f,
-        Frame::Hello { .. } | Frame::Request { .. } | Frame::Response { .. }
+        Frame::Hello { .. }
+            | Frame::Request { .. }
+            | Frame::Response { .. }
+            // A stranger's sealed envelope: the mailbox core decides, and
+            // never `SealedAck` or `SealedRecipients`.
+            | Frame::Sealed { .. }
     )
 }
 
@@ -1484,6 +1642,16 @@ pub struct Inbound {
     pub peer: Option<PeerRef>,
     /// The frame.
     pub frame: Frame,
+}
+
+/// What the code-dial book decided about a plain Hello.
+enum CodeGate {
+    /// Use it as an ordinary Hello.
+    Feed,
+    /// Hold it: nothing of it is applied or used yet.
+    Held,
+    /// The link was closed.
+    Closed,
 }
 
 /// The scope of a link: its peer when attributed, else the link.
@@ -1572,9 +1740,16 @@ pub struct LinkUp {
     /// The id both ends derived for this link ([`link_id`]); the same at
     /// both ends.
     pub link_id: Option<[u8; 16]>,
+    /// The peer the handshake named, a CLAIM until the link is attributed: the
+    /// responder's key id at the dialling end, the claimed initiator at the
+    /// dialled end. For the pairing code only; never an identity.
+    pub claimed: Option<PeerRef>,
     /// The link's handshake transcript hash, kept current by the driver (it
     /// changes at a promotion). The signing context of a join request.
     pub transcript: watch::Receiver<Option<[u8; 32]>>,
+    /// Why the layer closed the link, once it has. `None` while the link
+    /// lives, and after a close this end made without the layer saying why.
+    pub closed: watch::Receiver<Option<CloseReason>>,
     /// Frames that arrived, in order. Closed when the link is.
     pub frames_in: mpsc::Receiver<Inbound>,
     /// Frames to seal and send. Dropping it does not close the link.
@@ -1605,6 +1780,8 @@ impl RunError {
 
 enum Input {
     Data(Vec<u8>),
+    /// The layer closed the link, and said why.
+    Closed(CloseReason),
 }
 
 enum Owned {
@@ -1748,6 +1925,10 @@ pub async fn run_links_with(
         events: None,
         datagrams: None,
         admit: None,
+        direct: None,
+        anchors: None,
+        pacing: None,
+        shape: None,
     };
     run_links_full(node, layer, store, up, cfg, stats, opts).await
 }
@@ -1789,6 +1970,60 @@ pub struct RunOptions {
     pub datagrams: Option<mpsc::Receiver<Datagram>>,
     /// Limits of the node-wide admission core. `None` runs without one.
     pub admit: Option<AdmitConfig>,
+    /// The direct-link wire, which takes the layer's four direct events.
+    /// `None`: a proposal is refused at once and the rest are counted.
+    pub direct: Option<DirectSink>,
+    /// Contact-code dials in flight. `None`: no dial is a code dial.
+    pub anchors: Option<AnchorSink>,
+    /// The pacer: offered frames wait here and are sealed when released.
+    pub pacing: Option<Pacing>,
+    /// The shaping task. `None`: no link negotiates, and a peer's `CSHO` is
+    /// answered `off`.
+    pub shape: Option<ShapeSink>,
+}
+
+/// Where released units go: one channel per paced link.
+pub type PaceRoutes =
+    Arc<Mutex<std::collections::HashMap<LinkHandle, mpsc::UnboundedSender<Queued>>>>;
+
+/// The runtime's pacer, as a link task reaches it. Offering takes the lock for
+/// a few statements and never awaits.
+#[derive(Clone)]
+pub struct Pacing {
+    /// The pacers, one per link, behind one short lock.
+    pub pacers: Arc<Mutex<LinkPacers>>,
+    /// Where each paced link receives what the pacer releases.
+    pub routes: PaceRoutes,
+    /// Wakes the pacer's task when a unit has been offered.
+    pub wake: Arc<tokio::sync::Notify>,
+}
+
+impl std::fmt::Debug for Pacing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pacing { .. }")
+    }
+}
+
+/// The contact-code dial book, as the link loop holds it (a newtype so the
+/// options stay `Debug`).
+#[derive(Clone)]
+pub struct AnchorSink(pub Arc<super::wire::anchor::CodeAnchors>);
+
+impl std::fmt::Debug for AnchorSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AnchorSink { .. }")
+    }
+}
+
+/// The direct-link wire, as the link loop holds it (a newtype so the options
+/// stay `Debug`).
+#[derive(Clone)]
+pub struct DirectSink(pub Arc<super::wire::direct::DirectWire>);
+
+impl std::fmt::Debug for DirectSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectSink { .. }")
+    }
 }
 
 /// [`run_links_with`] with announces forwarded and a shutdown signal. When it
@@ -1815,6 +2050,10 @@ pub async fn run_links_full(
         events,
         datagrams,
         admit,
+        direct,
+        anchors,
+        pacing,
+        shape,
     } = opts;
     let gate = admit.map(|c| AdmissionGate::new(c, layer.clone(), stats.clone()));
     let mut admit_tick = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -1877,6 +2116,8 @@ pub async fn run_links_full(
                     frames_in: None,
                     state_tx: None,
                     transcript_tx: None,
+                    reason_tx: None,
+                    reason: None,
                     done: false,
                     shutdown: shutdown_rx.clone(),
                     notes: notes.clone(),
@@ -1888,6 +2129,22 @@ pub async fn run_links_full(
                     adm_started: false,
                     adm_done: false,
                     wall: wall.clone(),
+                    anchors: anchors.clone(),
+                    pacing: pacing.clone(),
+                    pace_slot: Arc::new(tokio::sync::Mutex::new(None)),
+                    paced: false,
+                    pace_open: false,
+                    held_first: None,
+                    pace_hold: false,
+                    bulk_pending: 0,
+                    bulk_idle_ticks: 0,
+                    held_hello: None,
+                    hello_released: false,
+                    shape: shape.clone(),
+                    shape_slot: Arc::new(tokio::sync::Mutex::new(None)),
+                    shape_state: ShapeState::Idle,
+                    shape_hold: false,
+                    pending_offer: None,
                 };
                 set.spawn(t.run(initiator, peer_destination, rx));
             }
@@ -1911,10 +2168,14 @@ pub async fn run_links_full(
                     Some(Ok(())) | None => {}
                 }
             }
-            LinkEvent::Closed { link, .. } => {
+            LinkEvent::Closed { link, reason } => {
+                // The reason goes in last, without waiting; if the queue is
+                // full the sender is dropped and the task ends without one.
                 // Dropping the sender ends the task after it has read what is
                 // already queued.
-                tasks.remove(&link);
+                if let Some(tx) = tasks.remove(&link) {
+                    let _ = tx.try_send(Input::Closed(reason));
+                }
             }
             LinkEvent::Announce {
                 destination,
@@ -1927,8 +2188,18 @@ pub async fn run_links_full(
                     });
                 }
             }
-            // Until the direct-link policy drives the layer, a proposal is
+            // HOOKUP direct: the wire decides; without one, a proposal is
             // answered with an explicit refusal now, not left to time out.
+            ev @ (LinkEvent::DirectRequested { .. }
+            | LinkEvent::DirectUp { .. }
+            | LinkEvent::DirectFailed { .. }
+            | LinkEvent::DirectDown { .. })
+                if direct.is_some() =>
+            {
+                if let Some(d) = &direct {
+                    d.0.link_event(ev);
+                }
+            }
             LinkEvent::DirectRequested { link } => {
                 stats.refuse_scoped("mesh_peer_direct_declined", Scope::Link(link));
                 let layer = layer.clone();
@@ -1974,6 +2245,8 @@ struct LinkTask {
     frames_in: Option<mpsc::Sender<Inbound>>,
     state_tx: Option<watch::Sender<LinkState>>,
     transcript_tx: Option<watch::Sender<Option<[u8; 32]>>>,
+    reason_tx: Option<watch::Sender<Option<CloseReason>>>,
+    reason: Option<CloseReason>,
     done: bool,
     shutdown: Option<watch::Receiver<bool>>,
     notes: Option<mpsc::Sender<LinkNote>>,
@@ -1985,6 +2258,135 @@ struct LinkTask {
     adm_started: bool,
     adm_done: bool,
     wall: Arc<dyn Clock>,
+    anchors: Option<AnchorSink>,
+    pacing: Option<Pacing>,
+    /// What the pacer releases for this link arrives here.
+    pace_slot: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Queued>>>>,
+    /// This link is in the pacer's table.
+    paced: bool,
+    /// The first Have, Want or Miss has been handed to the pacer.
+    pace_open: bool,
+    /// The first Have, Want or Miss, waiting for the pacer to release the
+    /// bulk units queued before it.
+    held_first: Option<Frame>,
+    /// A frame is held: nothing more is read from the layer above.
+    pace_hold: bool,
+    /// Bulk units the pacer took and this task has not yet sent: the pacer's
+    /// own queue depth falls to zero while a released unit is still on its way
+    /// back here, so the depth alone lets a first Have pass it.
+    bulk_pending: usize,
+    /// Ticks in a row with nothing bulk queued while units are still counted
+    /// pending: a unit the pacer dropped never comes back, so the count is
+    /// cleared after two.
+    bulk_idle_ticks: u8,
+    /// A plain Hello a code dial holds until the store answers.
+    held_hello: Option<Vec<u8>>,
+    /// The held Hello was let through: do not ask again.
+    hello_released: bool,
+    /// The shaping task, if shaping is on.
+    shape: Option<ShapeSink>,
+    /// What the shaping task sends this link arrives here.
+    shape_slot: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<ShapeToLink>>>>,
+    shape_state: ShapeState,
+    /// Negotiating: nothing from the layer above is sealed until the shaping
+    /// task releases the link, so a plain frame never follows the offer.
+    shape_hold: bool,
+    /// The dialler's offer, if it came before this end named its peer.
+    pending_offer: Option<Vec<u8>>,
+}
+
+/// Where a link is in shaping negotiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShapeState {
+    /// Not started (not attributed yet, or shaping is off).
+    Idle,
+    /// Offer and answer in flight.
+    Negotiating,
+    /// Resolved, shaped or not, or skipped because the peer is not shaping.
+    Done,
+}
+
+/// What a link task tells the shaping task.
+#[derive(Debug)]
+pub enum ShapeCmd {
+    /// An attributed link wants to negotiate. What the shaping task has for
+    /// the link comes back on `back`.
+    Keyed {
+        /// The link.
+        link: LinkHandle,
+        /// Its peer.
+        peer: PeerRef,
+        /// This end dialled.
+        initiator: bool,
+        /// The layer's part size.
+        part_size: usize,
+        /// One hop to the peer.
+        direct: bool,
+        /// Where the task answers.
+        back: mpsc::Sender<ShapeToLink>,
+    },
+    /// A `CSHO` the peer sent.
+    Control {
+        /// The link.
+        link: LinkHandle,
+        /// This end dialled, so it is the answer; else it is the offer.
+        initiator: bool,
+        /// The message.
+        bytes: Vec<u8>,
+    },
+    /// One opened cell.
+    Cell {
+        /// The link.
+        link: LinkHandle,
+        /// The cell.
+        plaintext: Vec<u8>,
+    },
+    /// A frame the layer above sent, for a shaped link.
+    Enqueue {
+        /// The link.
+        link: LinkHandle,
+        /// The frame.
+        frame: Frame,
+    },
+    /// The link left the one-hop path.
+    DirectLost {
+        /// The link.
+        link: LinkHandle,
+    },
+    /// The link closed.
+    Closed {
+        /// The link.
+        link: LinkHandle,
+    },
+}
+
+/// What the shaping task tells a link task.
+#[derive(Debug)]
+pub enum ShapeToLink {
+    /// Seal and send these bytes (a `CSHO`) as one message.
+    Control(Vec<u8>),
+    /// Seal and send this cell as one message.
+    Cell(Vec<u8>),
+    /// Negotiation is over: from now `shaped` links carry only cells.
+    Release {
+        /// Whether the link is shaped.
+        shaped: bool,
+    },
+    /// A frame that came out of a cell, for the layer above.
+    Deliver(Frame),
+    /// Close the link, counted under this token.
+    Close(&'static str),
+}
+
+/// The shaping task, as a link task reaches it (a newtype so the options stay
+/// `Debug`).
+#[derive(Clone)]
+pub struct ShapeSink(pub mpsc::Sender<ShapeCmd>);
+
+impl std::fmt::Debug for ShapeSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShapeSink { .. }")
+    }
 }
 
 impl LinkTask {
@@ -2008,6 +2410,8 @@ impl LinkTask {
         )
         .await;
         let mut shutdown = self.shutdown.take();
+        let pace_slot = Arc::clone(&self.pace_slot);
+        let shape_slot = Arc::clone(&self.shape_slot);
         while !self.done {
             tokio::select! {
                 () = wait_shutdown(&mut shutdown) => {
@@ -2016,16 +2420,44 @@ impl LinkTask {
                 }
                 input = rx.recv() => match input {
                     Some(Input::Data(b)) => self.pump(Owned::Message(b), start, &mut out_rx).await,
+                    Some(Input::Closed(reason)) => {
+                        self.set_reason(reason);
+                        self.pump(Owned::Closed, start, &mut out_rx).await;
+                        break;
+                    }
                     None => {
                         self.pump(Owned::Closed, start, &mut out_rx).await;
                         break;
                     }
                 },
-                frame = recv_out(&mut out_rx) => match frame {
+                frame = recv_out(&mut out_rx), if !self.shape_hold && !self.pace_hold => match frame {
                     Some(f) => self.send_frame(&f).await,
                     None => out_rx = None,
                 },
-                _ = ticker.tick() => self.pump(Owned::Tick, start, &mut out_rx).await,
+                back = shape_recv(&shape_slot) => match back {
+                    Some(m) => self.on_shape_msg(m).await,
+                    None => *shape_slot.lock().await = None,
+                },
+                released = pace_recv(&pace_slot) => {
+                    if let Some(q) = released {
+                        if q.class == super::budget::Class::Bulk {
+                            self.bulk_pending = self.bulk_pending.saturating_sub(1);
+                        }
+                        self.send_paced(q).await;
+                    }
+                },
+                _ = ticker.tick() => {
+                    self.pump(Owned::Tick, start, &mut out_rx).await;
+                    if self.bulk_pending > 0 && self.bulk_queued() == 0 {
+                        self.bulk_idle_ticks = self.bulk_idle_ticks.saturating_add(1);
+                        if self.bulk_idle_ticks >= 2 {
+                            self.bulk_pending = 0;
+                        }
+                    } else {
+                        self.bulk_idle_ticks = 0;
+                    }
+                    self.release_first().await;
+                }
             }
         }
         self.publish_state();
@@ -2037,6 +2469,25 @@ impl LinkTask {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.link);
         self.stats.link_closed(self.link);
+        // HOOKUP pacer: the link closed; what it still held is released.
+        if let Some(p) = &self.pacing {
+            p.routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.link);
+            let _ = p
+                .pacers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .on_link_closed(self.link);
+        }
+        // HOOKUP anchor: the link closed.
+        if let Some(a) = &self.anchors {
+            a.0.on_closed(self.link);
+        }
+        if let Some(sh) = &self.shape {
+            let _ = sh.0.send(ShapeCmd::Closed { link: self.link }).await;
+        }
         if let Some(g) = &self.gate {
             let link = self.link;
             g.step(|_| AdmitEvent::Closed { link });
@@ -2102,6 +2553,58 @@ impl LinkTask {
     }
 
     async fn send_frame(&mut self, f: &Frame) {
+        // A shaped link carries only cells: the frame goes to the shaping
+        // task after the same checks a sealed send makes.
+        if self.session.is_shaped() {
+            match (self.session.prepare_frame(f), self.shape.clone()) {
+                (Ok(plain), Some(sink)) => {
+                    // A frame the cell plane cannot carry is not sent on this
+                    // link; the replication session sees it as not delivered.
+                    if plain.len() > MAX_SHAPED_MESSAGE {
+                        self.bump("mesh_shape_frame_too_large");
+                        return;
+                    }
+                    let _ = sink
+                        .0
+                        .send(ShapeCmd::Enqueue {
+                            link: self.link,
+                            frame: f.clone(),
+                        })
+                        .await;
+                }
+                (Err(e), _) => self.send_failed(&e).await,
+                (Ok(_), None) => self.bump("mesh_shape_no_task"),
+            }
+            return;
+        }
+        // HOOKUP pacer: a frame from the layer above is offered to the pacer
+        // as plaintext and sealed only when it is released. The first Have,
+        // Want or Miss is a control frame the pacer never holds, so it would
+        // pass the accord rows (bulk) still queued ahead of it and close the
+        // receiver's accord window on them. It waits, alone, until the pacer
+        // has released every bulk unit queued before it; the burst itself
+        // stays paced.
+        if self.paced
+            && !self.pace_open
+            && matches!(
+                f,
+                Frame::Have { .. } | Frame::Want { .. } | Frame::Miss { .. }
+            )
+        {
+            if self.bulk_queued() > 0 || self.bulk_pending > 0 {
+                self.held_first = Some(f.clone());
+                self.pace_hold = true;
+                return;
+            }
+            self.pace_open = true;
+        }
+        if self.paced {
+            match self.session.prepare_frame(f) {
+                Ok(plain) => self.offer_paced(f, plain).await,
+                Err(e) => self.send_failed(&e).await,
+            }
+            return;
+        }
         match self.session.seal_frame(f) {
             Ok(bytes) => {
                 self.send_checked(bytes).await;
@@ -2116,6 +2619,140 @@ impl LinkTask {
                     }
                 }
             }
+        }
+    }
+
+    async fn send_failed(&mut self, e: &PeerError) {
+        self.refuse(e.token());
+        if let PeerError::Seal(s) = e {
+            if s.closes_link() {
+                self.bump("mesh_peer_send_seal_failed");
+                self.layer.close(self.link).await;
+                self.done = true;
+            }
+        }
+    }
+
+    /// Offer one prepared frame to the pacer; send what it releases at once.
+    async fn offer_paced(&mut self, f: &Frame, plain: Vec<u8>) {
+        let Some(p) = self.pacing.clone() else { return };
+        let class = super::wire::pacer::class_of_frame(f);
+        let now = self.wall.now_ms();
+        let offered = p
+            .pacers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offer(now, self.link, class, Arc::from(plain), None, None);
+        match offered {
+            Ok(Some(PaceOut::Send(q))) => self.send_paced(q).await,
+            Ok(Some(PaceOut::Drop { why, .. })) => self.refuse(why),
+            Ok(Some(PaceOut::Wake(_)) | None) => {
+                if class == super::budget::Class::Bulk {
+                    self.bulk_pending += 1;
+                }
+            }
+            Err(e) => self.refuse(e.token()),
+        }
+        p.wake.notify_one();
+    }
+
+    /// Bulk units the pacer still holds for this link.
+    fn bulk_queued(&self) -> usize {
+        self.pacing.as_ref().map_or(0, |p| {
+            p.pacers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .queued(self.link, super::budget::Class::Bulk)
+        })
+    }
+
+    /// The held first Have, Want or Miss goes to the pacer once nothing bulk
+    /// is queued ahead of it.
+    async fn release_first(&mut self) {
+        if self.held_first.is_none() || self.bulk_queued() > 0 || self.bulk_pending > 0 {
+            return;
+        }
+        if let Some(f) = self.held_first.take() {
+            self.pace_hold = false;
+            self.pace_open = true;
+            Box::pin(self.send_frame(&f)).await;
+        }
+    }
+
+    /// Seal and send one unit the pacer released for this link.
+    async fn send_paced(&mut self, q: Queued) {
+        self.send_paced_unit(q).await;
+        self.release_first().await;
+    }
+
+    async fn send_paced_unit(&mut self, q: Queued) {
+        match q.lane {
+            super::pace::Lane::Channel => match self.session.seal_plain(&q.bytes) {
+                Ok(b) => self.send_checked(b).await,
+                Err(e) => self.send_failed(&e).await,
+            },
+            // The datagram lane is the call's (see the media port).
+            super::pace::Lane::Datagram => self.bump("mesh_pacer_datagram_unrouted"),
+        }
+    }
+
+    /// Ask the code-dial book whether this link's plain Hello may be used.
+    async fn code_gate(
+        &mut self,
+        a: &super::wire::anchor::CodeAnchors,
+        rows: Vec<(RowId, Arc<[u8]>)>,
+    ) -> CodeGate {
+        use super::wire::anchor::Verdict as V;
+        let now = self.wall.now_ms();
+        let v = a
+            .on_hello(
+                self.store.as_ref(),
+                self.link,
+                self.session.peer_destination(),
+                rows,
+                now,
+            )
+            .await;
+        match v {
+            V::NotCodeDial | V::Proceed { .. } | V::Settled { .. } | V::NoOwnerCheck => {
+                CodeGate::Feed
+            }
+            V::Hold { .. } | V::Redeliver { .. } => CodeGate::Held,
+            V::Close { token } => {
+                self.refuse(token);
+                self.layer.close(self.link).await;
+                self.done = true;
+                CodeGate::Closed
+            }
+        }
+    }
+
+    /// The link just keyed: a code dial must have keyed to the code's node and
+    /// to no other. True when the link was closed.
+    async fn code_keyed(&mut self) -> bool {
+        use super::wire::anchor::Verdict as V;
+        let (Some(a), Some(claimed)) = (self.anchors.clone(), self.session.claimed_peer().cloned())
+        else {
+            return false;
+        };
+        if !self.session.is_initiator() {
+            return false;
+        }
+        let now = self.wall.now_ms();
+        if let V::Close { token } = a.0.on_keyed(self.link, &claimed, now) {
+            self.refuse(token);
+            self.layer.close(self.link).await;
+            self.done = true;
+            return true;
+        }
+        false
+    }
+
+    /// Remember why the layer closed the link, and tell whoever watches.
+    fn set_reason(&mut self, reason: CloseReason) {
+        self.reason = Some(reason);
+        if let Some(tx) = &self.reason_tx {
+            tx.send_replace(Some(reason));
         }
     }
 
@@ -2152,6 +2789,7 @@ impl LinkTask {
         answer
     }
 
+    #[allow(clippy::too_many_lines)] // one pump over the link task's inputs
     async fn pump(
         &mut self,
         first: Owned,
@@ -2171,6 +2809,36 @@ impl LinkTask {
                     {
                         self.done = true;
                         return;
+                    }
+                }
+            }
+            // HOOKUP anchor: a plain Hello at a code dial waits for the store.
+            if let (Owned::Message(b), Some(a)) = (&ev, self.anchors.clone()) {
+                if !self.hello_released {
+                    if let Some(rows) = self.session.peek_plain_hello(b) {
+                        match self.code_gate(&a.0, rows).await {
+                            CodeGate::Feed => {}
+                            CodeGate::Held => {
+                                self.held_hello = Some(b.clone());
+                                continue;
+                            }
+                            CodeGate::Closed => return,
+                        }
+                    }
+                }
+            }
+            if let (Owned::Tick, Some(a), Some(held)) =
+                (&ev, self.anchors.clone(), self.held_hello.clone())
+            {
+                if let Some(rows) = self.session.peek_plain_hello(&held) {
+                    match self.code_gate(&a.0, rows).await {
+                        CodeGate::Feed => {
+                            self.held_hello = None;
+                            self.hello_released = true;
+                            queue.push_front(Owned::Message(held));
+                        }
+                        CodeGate::Held => {}
+                        CodeGate::Closed => return,
                     }
                 }
             }
@@ -2228,6 +2896,10 @@ impl LinkTask {
                         queue.push_back(Owned::Store(answer));
                     }
                     SessionAction::Ready { peer } => {
+                        // HOOKUP anchor: a code dial must key to the code's node.
+                        if self.code_keyed().await {
+                            return;
+                        }
                         self.admit_ready(peer.is_some());
                         self.ready(peer, out_rx).await;
                     }
@@ -2240,6 +2912,19 @@ impl LinkTask {
                             }
                         }
                     }
+                    SessionAction::ShapeControl(bytes) => self.on_shape_control(bytes).await,
+                    SessionAction::ShapeCell(plaintext) => match self.shape.clone() {
+                        Some(sink) => {
+                            let _ = sink
+                                .0
+                                .send(ShapeCmd::Cell {
+                                    link: self.link,
+                                    plaintext,
+                                })
+                                .await;
+                        }
+                        None => self.refuse("mesh_shape_cell_unshaped"),
+                    },
                     SessionAction::Count { token } => self.bump(token),
                     SessionAction::Refused { token } => self.refuse(token),
                 }
@@ -2247,6 +2932,113 @@ impl LinkTask {
             self.publish_state();
             if self.done {
                 return;
+            }
+        }
+    }
+
+    /// An attributed link starts shaping negotiation, if shaping is on at
+    /// this end and the peer is shaping too. A responder whose peer opened
+    /// with v1 link-open proceeds unshaped, counted.
+    async fn shape_start(&mut self, peer: PeerRef) {
+        let Some(sink) = self.shape.clone() else {
+            return;
+        };
+        if self.shape_state != ShapeState::Idle {
+            return;
+        }
+        let initiator = self.session.is_initiator();
+        if !initiator && self.session.peer_plane() != Some(PLANE_IDENTITY) {
+            self.shape_state = ShapeState::Done;
+            self.bump("mesh_shape_peer_unshaped");
+            return;
+        }
+        let (back, rx) = mpsc::channel(SHAPE_BACK_CAPACITY);
+        *self.shape_slot.lock().await = Some(rx);
+        let direct = self.session.peer_destination().is_some_and(|d| {
+            matches!(
+                self.layer.path_of(self.link, d),
+                PathKind::Neighbour | PathKind::Direct
+            )
+        });
+        let keyed = ShapeCmd::Keyed {
+            link: self.link,
+            peer,
+            initiator,
+            part_size: self.layer.part_size(self.link),
+            direct,
+            back,
+        };
+        if sink.0.send(keyed).await.is_err() {
+            self.shape_state = ShapeState::Done;
+            self.bump("mesh_shape_no_task");
+            return;
+        }
+        self.shape_state = ShapeState::Negotiating;
+        self.shape_hold = true;
+        if let Some(bytes) = self.pending_offer.take() {
+            self.on_shape_control(bytes).await;
+        }
+    }
+
+    /// A `CSHO` came in. The shaping task decides, if there is one and this
+    /// link is negotiating. A node with shaping off answers an offer `off` at
+    /// once, so the dialler is never left waiting; it ignores an answer.
+    async fn on_shape_control(&mut self, bytes: Vec<u8>) {
+        let initiator = self.session.is_initiator();
+        match (self.shape.clone(), self.shape_state) {
+            (Some(sink), ShapeState::Negotiating) => {
+                let _ = sink
+                    .0
+                    .send(ShapeCmd::Control {
+                        link: self.link,
+                        initiator,
+                        bytes,
+                    })
+                    .await;
+            }
+            (Some(_), ShapeState::Idle) if !initiator => self.pending_offer = Some(bytes),
+            _ if !initiator => {
+                self.bump("mesh_shape_offer_declined");
+                if let Ok(off) = ShapeOffer::off(OfferKind::Answer).encode() {
+                    if let Ok(sealed) = self.session.seal_plain(&off) {
+                        self.send_checked(sealed).await;
+                    }
+                }
+            }
+            _ => self.refuse("mesh_shape_answer_unexpected"),
+        }
+    }
+
+    /// What the shaping task sent this link.
+    async fn on_shape_msg(&mut self, m: ShapeToLink) {
+        match m {
+            ShapeToLink::Control(bytes) | ShapeToLink::Cell(bytes) => {
+                match self.session.seal_plain(&bytes) {
+                    Ok(sealed) => self.send_checked(sealed).await,
+                    Err(e) => self.send_failed(&e).await,
+                }
+            }
+            ShapeToLink::Release { shaped } => {
+                self.shape_hold = false;
+                self.shape_state = ShapeState::Done;
+                if shaped {
+                    self.session.set_shaped(true);
+                }
+            }
+            ShapeToLink::Deliver(frame) => {
+                if let Some(tx) = &self.frames_in {
+                    let peer = self.session.peer().cloned();
+                    if tx.try_send(Inbound { peer, frame }).is_err() {
+                        self.refuse("mesh_peer_inbound_backlog");
+                        self.layer.close(self.link).await;
+                        self.done = true;
+                    }
+                }
+            }
+            ShapeToLink::Close(token) => {
+                self.refuse(token);
+                self.layer.close(self.link).await;
+                self.done = true;
             }
         }
     }
@@ -2275,6 +3067,9 @@ impl LinkTask {
     }
 
     async fn ready(&mut self, peer: Option<PeerRef>, out_rx: &mut Option<mpsc::Receiver<Frame>>) {
+        if let Some(p) = &peer {
+            self.shape_start(p.clone()).await;
+        }
         if self.frames_in.is_some() {
             return;
         }
@@ -2283,6 +3078,30 @@ impl LinkTask {
         let (state_tx, state_rx) = watch::channel(self.session.state().clone());
         self.frames_in = Some(in_tx);
         self.state_tx = Some(state_tx);
+        // HOOKUP pacer: the link comes up with the profile its layer reports.
+        if let Some(p) = self.pacing.clone() {
+            let profile = self.layer.link_profile(self.link);
+            let now = self.wall.now_ms();
+            let up = p
+                .pacers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .on_link_up(now, self.link, profile);
+            match up {
+                Ok(()) => {
+                    let (tx, prx) = mpsc::unbounded_channel();
+                    p.routes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(self.link, tx);
+                    *self.pace_slot.lock().await = Some(prx);
+                    self.paced = true;
+                }
+                Err(e) => self.bump(e.token()),
+            }
+        }
+        let (reason_tx, reason_rx) = watch::channel(self.reason);
+        self.reason_tx = Some(reason_tx);
         let (tr_tx, tr_rx) = watch::channel(self.session.transcript());
         self.transcript_tx = Some(tr_tx);
         *out_rx = Some(rx);
@@ -2318,7 +3137,9 @@ impl LinkTask {
             destination: self.session.peer_destination(),
             initiator: self.session.is_initiator(),
             link_id: self.session.link_id().map(|l| l.0),
+            claimed: self.session.claimed_peer().cloned(),
             transcript: tr_rx,
+            closed: reason_rx,
             frames_in: in_rx,
             frames_out: out_tx,
             state: state_rx,
@@ -2353,6 +3174,28 @@ fn route_datagram(sinks: &Sinks, stats: &PeerStats, d: &Datagram) {
 
 async fn recv_datagram(rx: &mut Option<mpsc::Receiver<Datagram>>) -> Option<Datagram> {
     match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next unit the pacer released for this link; never ready while the link
+/// is not paced.
+async fn pace_recv(
+    slot: &tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Queued>>>,
+) -> Option<Queued> {
+    let mut g = slot.lock().await;
+    match g.as_mut() {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn shape_recv(
+    slot: &tokio::sync::Mutex<Option<mpsc::Receiver<ShapeToLink>>>,
+) -> Option<ShapeToLink> {
+    let mut g = slot.lock().await;
+    match g.as_mut() {
         Some(r) => r.recv().await,
         None => std::future::pending().await,
     }

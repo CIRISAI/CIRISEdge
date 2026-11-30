@@ -112,7 +112,7 @@ closed_set!(
 
 closed_set!(
     /// Whether a handshake's sender has standing here
-    /// ([`crate::transport::link_keying`]).
+    /// (`crate::transport::link_keying`).
     StandingLabel {
         /// A sender bound to a key this node answers for.
         Standing = "standing",

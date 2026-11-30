@@ -43,6 +43,9 @@ pub const TOKEN_STORE_UNAVAILABLE: &str = "mesh_driver_store_unavailable";
 /// Count: the store reported corruption and the task ended.
 pub const TOKEN_STORE_CORRUPT: &str = "mesh_driver_store_corrupt";
 
+/// Count: the store failed a held check (`id_of` or `has`) on an accord
+/// statement; it went to the door instead of being dropped or waited on.
+pub const TOKEN_ACCORD_CHECK_FAILED: &str = "mesh_driver_accord_check_failed";
 /// Count: accord `Row` frames handed to a link as its first frames.
 pub const TOKEN_ACCORD_ROW_SENT: &str = "mesh_accord_row_sent";
 /// Count: accord `Object` frames handed to a link as its first frames.
@@ -466,14 +469,30 @@ impl Driver {
             }
             Action::AccordIdOf { token, bytes } => {
                 // A hash: the store names the statement without admitting it.
-                let ids = self.ctx.retry(|| s.id_of(&bytes)).await?;
+                // This check is best effort: an error or `Unavailable` is NOT
+                // waited out (that would hold the whole window) and the frame is
+                // never dropped for it. The statement is treated as not known to
+                // be held and goes to the door, which judges it.
+                let ids = if let Ok(ids) = s.id_of(&bytes).await {
+                    ids
+                } else {
+                    self.ctx.counters.add(TOKEN_ACCORD_CHECK_FAILED);
+                    None
+                };
                 Ok(vec![Event::AccordIdOf { token, ids }])
             }
             Action::AccordHas {
                 token,
                 statement_id,
             } => {
-                let has = self.ctx.retry(|| s.has(&statement_id)).await?;
+                // Best effort, as above: a failed check means "not known to be
+                // held", so the statement goes to the door.
+                let has = if let Ok(h) = s.has(&statement_id).await {
+                    h
+                } else {
+                    self.ctx.counters.add(TOKEN_ACCORD_CHECK_FAILED);
+                    false
+                };
                 Ok(vec![Event::AccordHas { token, has }])
             }
             Action::ApplyObject {
@@ -975,10 +994,15 @@ mod tests {
         fail_first: u32,
         seen: Mutex<BTreeMap<&'static str, u32>>,
         corrupt_on: Option<&'static str>,
+        /// A call kind that answers `Unavailable` every time.
+        always_unavailable: Option<&'static str>,
     }
 
     impl Flaky {
         fn gate(&self, kind: &'static str) -> Result<(), PortError> {
+            if self.always_unavailable == Some(kind) {
+                return Err(PortError::Unavailable("down".into()));
+            }
             if self.corrupt_on == Some(kind) {
                 return Err(PortError::Corrupt("test".into()));
             }
@@ -1052,6 +1076,7 @@ mod tests {
             self.inner.audience(id).await
         }
         async fn id_of(&self, bytes: &[u8]) -> Result<Option<(StatementId, RowId)>, PortError> {
+            self.gate("id_of")?;
             self.inner.id_of(bytes).await
         }
         async fn node_route(
@@ -1175,6 +1200,18 @@ mod tests {
             fail_first,
             seen: Mutex::new(BTreeMap::new()),
             corrupt_on,
+            always_unavailable: None,
+        });
+    }
+
+    /// A store on which one kind of call always answers `Unavailable`.
+    fn flaky_always(n: &mut Node, kind: &'static str) {
+        n.port = Arc::new(Flaky {
+            inner: Arc::clone(&n.mem),
+            fail_first: 0,
+            seen: Mutex::new(BTreeMap::new()),
+            corrupt_on: None,
+            always_unavailable: Some(kind),
         });
     }
 
@@ -1764,5 +1801,39 @@ mod tests {
                 .get(crate::mesh::replicate::TOKEN_ACCORD_ALREADY_HELD),
             2
         );
+    }
+
+    /// A held check that fails never drops the frame: with `id_of` answering
+    /// `Unavailable` every time, and then with `has` doing the same, the
+    /// accord rows still reach the door, are counted received and applied, and
+    /// the failed checks are counted. Property: AccordReachesAStranger.
+    #[tokio::test]
+    async fn an_accord_held_check_that_fails_falls_through_to_the_door_and_is_counted() {
+        for kind in ["id_of", "has"] {
+            let (a, mut b) = (node("urn:a"), node("urn:b"));
+            a.mem
+                .set_accord_items(&[(0, b"halt order"), (1, b"roster confirmation")]);
+            flaky_always(&mut b, kind);
+            deliver_accord(&a, &b).await;
+            assert!(held(&b, b"halt order"), "{kind}");
+            assert!(held(&b, b"roster confirmation"), "{kind}");
+            let g = |t| b.counters.get(t);
+            assert_eq!(
+                g(crate::mesh::replicate::TOKEN_ACCORD_ROW_RECEIVED),
+                2,
+                "{kind}"
+            );
+            assert_eq!(
+                g(crate::mesh::replicate::TOKEN_ACCORD_ROW_APPLIED),
+                2,
+                "{kind}"
+            );
+            assert!(g(TOKEN_ACCORD_CHECK_FAILED) >= 2, "{kind}");
+            assert_eq!(
+                g(crate::mesh::replicate::TOKEN_ACCORD_ALREADY_HELD),
+                0,
+                "{kind}"
+            );
+        }
     }
 }

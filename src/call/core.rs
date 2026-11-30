@@ -3,7 +3,7 @@
 //! Events in, actions out, time passed in, every table bounded. It composes
 //! what the other modules are:
 //!
-//! - [`Bindings`](super::auth::Bindings): the bound chunk keys. A binding's
+//! - [`Bindings`]: the bound chunk keys. A binding's
 //!   publisher is asked about through [`CoreOut::AskMember`] and answered with
 //!   [`CoreIn::Member`] (a member, not a member, or not yet). A binding waits in
 //!   the bounded pending table meanwhile, and the chunks of its stream are
@@ -12,7 +12,7 @@
 //!   ([`CallKeys`]); [`OwnKeys`] for this node's own streams. A missing key is a
 //!   wait.
 //! - [`Sender`] and [`ReceiveStage`]: the two media pipelines.
-//! - [`RoomTree`](super::tree::RoomTree): who relays whose media to whom. The
+//! - [`RoomTree`]: who relays whose media to whom. The
 //!   core feeds it links, estimates, bound publishers, the roster, attendees and
 //!   every chunk, and executes its `Send`, `Forward`, `OwnTargets` and
 //!   `Subscribed`.

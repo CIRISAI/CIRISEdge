@@ -60,9 +60,10 @@
 //! ```ignore
 //! pub async fn dial_contact_code(&self, code: &ContactCode) -> Result<LinkHandle, DialError>
 //!   // = self.anchors.dial_contact_code(&*layer, &*store, code, now_ms, clock.wall_ms()).await
-//!   // (`at_ms` is the mesh `Clock`'s wall instant, taken by the caller; a route read
-//!   // never turns into a refusal: NoRoute/Unusable/Waiting wait as `mesh_code_dial_waiting_route`,
-//!   // Contested waits as `mesh_code_dial_route_contested`.)
+//!   // (`at_ms` is the mesh `Clock`'s wall instant, taken by the caller. NoRoute, Waiting
+//!   // and a store that cannot answer wait as `mesh_code_dial_waiting_route`; Contested
+//!   // waits as `mesh_code_dial_route_contested`; Unusable(token) is `Refused(token)`:
+//!   // a route in force that cannot be dialled has nothing to wait for.)
 //!   //   .map(|d| d.link)
 //! pub fn code_dial_notices(&self) -> Vec<CodeDialNotice>   // = anchors.take_notices()
 //! ```
@@ -113,7 +114,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::mesh::anchor::{
-    run_query, Anchor, AnchorAction, DialAnchor, Event, QueryAnswer, STORE_CORRUPT,
+    run_query, Anchor, AnchorAction, DialAnchor, Event, QueryAnswer, PEER_MISMATCH, STORE_CORRUPT,
 };
 use crate::mesh::link::{Destination, LinkError, LinkHandle, LinkLayer, PeerKeys};
 use crate::store_port::{
@@ -136,7 +137,7 @@ pub const MAX_NOTICES: usize = 256;
 /// The dial waits: the store cannot give the code's dial hints yet.
 pub const WAIT_HINTS: &str = "mesh_code_dial_waiting_hints";
 /// The dial waits: the code carries no keys and the node's route is not held,
-/// is not dialable, or the store cannot say yet.
+/// or the store cannot say yet.
 pub const WAIT_ROUTE: &str = "mesh_code_dial_waiting_route";
 /// The dial waits: several bindings contest the node's route and none was
 /// chosen. Counted apart from [`WAIT_ROUTE`]; never a refusal.
@@ -281,6 +282,13 @@ struct CodeDial {
     status: CodeDialStatus,
     wake_ms: Option<u64>,
     closed: Option<(&'static str, u64)>,
+    /// The plain hello was put to the core already. A runtime that holds the
+    /// hello and offers it again is asking again, not sending a second one.
+    hello_seen: bool,
+    /// The peer the link keyed to. A promotion re-keys the same link and the
+    /// runtime says so again: the same peer is the same answer, another peer
+    /// closes.
+    keyed: Option<PeerRef>,
 }
 
 #[derive(Default)]
@@ -460,8 +468,10 @@ impl CodeAnchors {
                     },
                     None,
                 ),
-                Ok(RouteAnswer::NoRoute | RouteAnswer::Unusable(_) | RouteAnswer::Waiting(_))
+                Ok(RouteAnswer::NoRoute | RouteAnswer::Waiting(_))
                 | Err(PortError::Unavailable(_)) => return Err(self.wait(WAIT_ROUTE)),
+                // A route in force that cannot be dialled: nothing to wait for.
+                Ok(RouteAnswer::Unusable(token)) => return Err(DialError::Refused(token)),
                 Ok(RouteAnswer::Contested(_)) => return Err(self.wait(WAIT_ROUTE_CONTESTED)),
                 Err(PortError::Corrupt(_)) => return Err(DialError::Refused(STORE_CORRUPT)),
             },
@@ -480,7 +490,14 @@ impl CodeAnchors {
                 st.pending.remove(&to.hash);
             }
         }
-        let link = dialled.map_err(DialError::Link)?;
+        let link = match dialled {
+            Ok(l) => l,
+            Err(e) => {
+                // A refused dial is counted by its name.
+                *st.counts.entry(e.token()).or_insert(0) += 1;
+                return Err(DialError::Link(e));
+            }
+        };
         st.dials.insert(
             link,
             CodeDial {
@@ -494,6 +511,8 @@ impl CodeAnchors {
                 status: CodeDialStatus::Dialling,
                 wake_ms: None,
                 closed: None,
+                hello_seen: false,
+                keyed: None,
             },
         );
         st.notify(Some(link), CodeDialStatus::Dialling);
@@ -534,7 +553,20 @@ impl CodeAnchors {
             if let Some((token, _)) = d.closed {
                 return Verdict::Close { token };
             }
-            d.anchor.on(Event::Hello { now_ms, statements })
+            if d.hello_seen {
+                // The same hello offered again (the runtime holds it while
+                // the store waits): an anchored dial proceeds, any other asks
+                // the store again. Never the core's second-hello refusal.
+                if d.anchor.hello_usable() {
+                    if let Some(peer) = d.anchor.peer() {
+                        return Verdict::Proceed { peer: peer.clone() };
+                    }
+                }
+                d.anchor.on(Event::Retry { now_ms })
+            } else {
+                d.hello_seen = true;
+                d.anchor.on(Event::Hello { now_ms, statements })
+            }
         };
         self.drive(store, link, first, now_ms).await
     }
@@ -548,12 +580,24 @@ impl CodeAnchors {
         if let Some((token, _)) = d.closed {
             return Verdict::Close { token };
         }
+        if let Some(k) = &d.keyed {
+            if k == peer {
+                return Verdict::Proceed { peer: peer.clone() };
+            }
+            st.close(link, PEER_MISMATCH, now_ms);
+            return Verdict::Close {
+                token: PEER_MISMATCH,
+            };
+        }
         let acts = d.anchor.on(Event::Keyed { peer: peer.clone() });
         for a in acts {
             if let AnchorAction::Close { token } = a {
                 st.close(link, token, now_ms);
                 return Verdict::Close { token };
             }
+        }
+        if let Some(d) = st.dials.get_mut(&link) {
+            d.keyed = Some(peer.clone());
         }
         st.set_status(link, CodeDialStatus::Keyed);
         Verdict::Proceed { peer: peer.clone() }
@@ -741,6 +785,8 @@ mod tests {
             reticulum_ed25519: [0x43; 32],
         }
     }
+    // The dial hints carry the transport identity boxed.
+    #[allow(clippy::unnecessary_box_returns)]
     fn identity_of(k: &PeerKeys) -> Box<[u8; 64]> {
         let mut b = [0u8; 64];
         b[..32].copy_from_slice(&k.reticulum_x25519);
@@ -1220,5 +1266,182 @@ mod tests {
         assert_eq!(w.hook.len(), 1);
         w.hook.on_tick(&w.store, T0 + CLOSED_KEPT_MS + 1).await;
         assert!(w.hook.is_empty());
+    }
+
+    /// Catches a runtime that holds the hello and offers it again being met
+    /// with the core's second-hello refusal: the same hello again is a retry,
+    /// an anchored one proceeds, and the store is asked again, not the dial closed.
+    #[tokio::test]
+    async fn the_same_hello_offered_again_is_a_retry_not_a_second_hello() {
+        let mut w = world();
+        let link = dialled(&mut w).await;
+        w.store
+            .program_anchor(AnchorOutcome::Waiting(WaitKind::Other("rows".into())));
+        w.store
+            .program_anchor(AnchorOutcome::Anchored { peer: bob() });
+        let first = w
+            .hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0 + 5)
+            .await;
+        assert!(matches!(first, Verdict::Hold { .. }));
+        let again = w
+            .hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0 + 50)
+            .await;
+        assert_eq!(again, Verdict::Proceed { peer: bob() });
+        assert_eq!(w.store.anchor_calls().len(), 2, "asked again, once");
+        // And once anchored, offering it again asks nothing.
+        let third = w
+            .hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0 + 60)
+            .await;
+        assert_eq!(third, Verdict::Proceed { peer: bob() });
+        assert_eq!(w.store.anchor_calls().len(), 2);
+    }
+
+    /// Catches a refused keyed dial that leaves no count.
+    #[allow(clippy::items_after_statements)] // a local layer used by this one test
+    #[tokio::test]
+    async fn a_dial_the_layer_refuses_is_counted_by_its_name() {
+        let w = world();
+        let other = PeerKeys {
+            reticulum_x25519: [9; 32],
+            reticulum_ed25519: [8; 32],
+        };
+        // The layer names B for any keys here, so the mismatch is the layer's.
+        struct Names(Arc<crate::mesh::link::mem::MemLink>);
+        #[async_trait::async_trait]
+        impl LinkLayer for Names {
+            async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+                self.0.dial(to).await
+            }
+            async fn dial_with_identity(
+                &self,
+                to: &Destination,
+                keys: &PeerKeys,
+            ) -> Result<LinkHandle, LinkError> {
+                self.0.dial_with_identity(to, keys).await
+            }
+            async fn send(&self, l: LinkHandle, b: Vec<u8>) -> Result<(), LinkError> {
+                self.0.send(l, b).await
+            }
+            async fn close(&self, l: LinkHandle) {
+                self.0.close(l).await;
+            }
+            fn part_size(&self, l: LinkHandle) -> usize {
+                self.0.part_size(l)
+            }
+            async fn announce(&self, a: Vec<u8>) -> Result<(), LinkError> {
+                self.0.announce(a).await
+            }
+            fn own_destination(&self) -> [u8; 16] {
+                self.0.own_destination()
+            }
+            fn take_events(&self) -> Option<tokio::sync::mpsc::Receiver<LinkEvent>> {
+                self.0.take_events()
+            }
+            fn destination_for(&self, _: &PeerKeys) -> Option<Destination> {
+                Some(Destination { hash: [2; 16] })
+            }
+        }
+        w.store
+            .program_hints(code(), hints(identity_of(&other), Some(ContactKind::Node)));
+        let layer = Names(w.a.clone());
+        let e = w
+            .hook
+            .dial_contact_code(&layer, &w.store, &code(), T0, AT_MS)
+            .await
+            .unwrap_err();
+        assert_eq!(e, DialError::Link(LinkError::IdentityMismatch));
+        assert_eq!(
+            w.hook.refusal_counts().get("link_identity_mismatch"),
+            Some(&1)
+        );
+        assert!(w.hook.is_empty(), "no dial is held");
+    }
+
+    /// Catches a promotion that re-keys the same link and says so again being
+    /// closed as "keyed before anchored": the same peer twice is the same
+    /// answer, and another peer is still a mismatch.
+    #[tokio::test]
+    async fn the_same_peer_keyed_twice_is_one_answer_and_another_peer_still_closes() {
+        let mut w = world();
+        let link = dialled(&mut w).await;
+        w.store
+            .program_anchor(AnchorOutcome::Anchored { peer: bob() });
+        w.hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0)
+            .await;
+        let first = w.hook.on_keyed(link, &bob(), T0 + 1);
+        assert_eq!(first, Verdict::Proceed { peer: bob() });
+        assert_eq!(
+            w.hook.on_keyed(link, &bob(), T0 + 2),
+            Verdict::Proceed { peer: bob() },
+            "a re-key of the same link"
+        );
+        assert!(w.hook.refusal_counts().is_empty());
+        assert_eq!(
+            w.hook.on_keyed(link, &carol(), T0 + 3),
+            Verdict::Close {
+                token: PEER_MISMATCH
+            }
+        );
+    }
+
+    /// Both orders of anchoring and keying, driven through the hook. Anchored
+    /// then keyed (and keyed again after a promotion) proceeds. Keyed first is
+    /// not an order that may proceed: the link would key on a hello the store
+    /// has not checked against the code, so it closes by name, stays closed, and
+    /// a later answer from the store cannot revive it.
+    #[tokio::test]
+    async fn anchored_then_keyed_proceeds_and_keyed_first_closes_and_stays_closed() {
+        use crate::mesh::anchor::KEYED_BEFORE_ANCHORED;
+        // Anchored, then keyed, then keyed again.
+        let mut w = world();
+        let link = dialled(&mut w).await;
+        w.store
+            .program_anchor(AnchorOutcome::Anchored { peer: bob() });
+        let v = w
+            .hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0)
+            .await;
+        assert_eq!(v, Verdict::Proceed { peer: bob() });
+        assert_eq!(
+            w.hook.on_keyed(link, &bob(), T0 + 1),
+            Verdict::Proceed { peer: bob() }
+        );
+        assert_eq!(
+            w.hook.on_keyed(link, &bob(), T0 + 2),
+            Verdict::Proceed { peer: bob() }
+        );
+        assert!(w.hook.refusal_counts().is_empty());
+        // Keyed while the store has not anchored the hello: closed by name.
+        let mut w = world();
+        let link = dialled(&mut w).await;
+        w.store
+            .program_anchor(AnchorOutcome::Waiting(WaitKind::Other("rows".into())));
+        let held = w
+            .hook
+            .on_hello(&w.store, link, Some([2; 16]), hello(), T0)
+            .await;
+        assert!(matches!(held, Verdict::Hold { .. }));
+        assert_eq!(
+            w.hook.on_keyed(link, &bob(), T0 + 1),
+            Verdict::Close {
+                token: KEYED_BEFORE_ANCHORED
+            }
+        );
+        // The store answers afterwards: the dial stays closed.
+        w.store
+            .program_anchor(AnchorOutcome::Anchored { peer: bob() });
+        assert_eq!(
+            w.hook
+                .on_hello(&w.store, link, Some([2; 16]), hello(), T0 + 2)
+                .await,
+            Verdict::Close {
+                token: KEYED_BEFORE_ANCHORED
+            }
+        );
+        assert!(!w.hook.hello_usable(link));
     }
 }

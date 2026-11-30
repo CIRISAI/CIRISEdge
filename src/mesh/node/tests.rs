@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 
 use sha2::{Digest, Sha256};
@@ -18,7 +18,7 @@ use crate::mesh::driver::ManualClock;
 use crate::mesh::handshake::{SoftStatic, StaticDecap};
 use crate::mesh::keys::StaticKeySource;
 use crate::mesh::link::mem::{MemLink, MemNet};
-use crate::mesh::link::LinkEvent;
+use crate::mesh::link::{LinkEvent, PeerKeys};
 use crate::mesh::replicate::ReplicateConfig;
 use crate::store_port::mem::{IdRule, MemStore};
 use crate::store_port::{Audience, NodeRoute, Statement};
@@ -94,6 +94,10 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     let seed = sha(format!("seed-{name}").as_bytes());
     let stat = SoftStatic::from_seed(&seed);
     let dest = [dest_byte; 16];
+    // Each node's Reticulum keys come from its own seed, so a keyed dial that
+    // reaches the wrong node is a refusal, not a pass.
+    let rns_x = sha(&[seed.as_slice(), b"rns-x25519"].concat());
+    let rns_e = sha(&[seed.as_slice(), b"rns-ed25519"].concat());
     let me = PeerRef::new(&ckt_urn(&sha(format!("id:{name}").as_bytes())));
     let statements = [format!("key:{name}"), format!("route:{name}")]
         .iter()
@@ -107,8 +111,8 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
         })
         .collect();
     let route = NodeRoute {
-        reticulum_x25519_pubkey: [1; 32],
-        reticulum_ed25519_pubkey: [2; 32],
+        reticulum_x25519_pubkey: rns_x,
+        reticulum_ed25519_pubkey: rns_e,
         destination_hash: dest,
         app_name: "test".to_owned(),
         aspects: vec![],
@@ -124,7 +128,13 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
         dest,
         seed,
         store,
-        layer: net.node(dest),
+        layer: net.node_with_keys(
+            dest,
+            PeerKeys {
+                reticulum_x25519: rns_x,
+                reticulum_ed25519: rns_e,
+            },
+        ),
         route,
     }
 }
@@ -198,9 +208,15 @@ fn config_scaled(
             ..DialerConfig::default()
         },
         driver: driver_cfg(5, fast_scaled(scale)),
-        session: SessionConfig::default(),
+        session: SessionConfig {
+            // Off by default: most witnesses want a session the moment a link
+            // is attributed. The crossing witness turns it on.
+            crossing_settle_ms: 0,
+            ..SessionConfig::default()
+        },
         request_door: RequestDoorConfig::default(),
         admit: AdmitConfig::default(),
+        wire: WireConfig::default(),
         signer: Arc::new(FakeSigner(key_record.clone())),
         verifier: Arc::new(FakeVerifier),
         own_key_record: Arc::from(key_record),
@@ -208,6 +224,10 @@ fn config_scaled(
             1_700_000_000_000,
         )),
         announced: true,
+        owned: false,
+        mail_opt_out: false,
+        shaping: None,
+        layer_idle_timeout: None,
     }
 }
 
@@ -535,12 +555,12 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
     cs.clock = Arc::new(ManualClock::new(0));
     let ms = Mesh::start(cs).await.unwrap();
     let rec = Arc::new(Recorder(StdMutex::new(vec![])));
-    mb.on_request(2, rec.clone());
+    mb.on_request(9, rec.clone());
     let key = b.kid;
     let t = Duration::from_secs(20);
 
     let (st, body) = ms
-        .request(b.dest, &key, 2, b"ping".to_vec(), t)
+        .request(b.dest, &key, 9, b"ping".to_vec(), t)
         .await
         .unwrap();
     assert_eq!((st, body), (Status::Ok, b"pong".to_vec()));
@@ -550,20 +570,20 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
         assert_eq!(got[0].payload, b"ping");
         assert_eq!(&*got[0].key_record, b"key-record:s");
         assert_eq!(got[0].sender_key_id, "key-record:s");
-        assert_eq!(got[0].kind, 2);
+        assert_eq!(got[0].kind, 9);
         assert_eq!(got[0].peer, None);
     }
-    let (st, _) = ms.request(b.dest, &key, 9, vec![], t).await.unwrap();
+    let (st, _) = ms.request(b.dest, &key, 8, vec![], t).await.unwrap();
     assert_eq!(st, Status::Refused(NO_HANDLER.to_owned()));
     let (st, _) = ms
-        .request(b.dest, &key, 2, b"again".to_vec(), t)
+        .request(b.dest, &key, 9, b"again".to_vec(), t)
         .await
         .unwrap();
     assert_eq!(st, Status::Ok);
     // A stranger's refused request is answered with silence, not `Busy`:
     // the fourth in the window times out, and the handler never sees it.
     let fourth = ms
-        .request(b.dest, &key, 2, b"fourth".to_vec(), Duration::from_secs(1))
+        .request(b.dest, &key, 9, b"fourth".to_vec(), Duration::from_secs(1))
         .await;
     assert!(matches!(fourth, Err(MeshError::Timeout)), "{fourth:?}");
     assert_eq!(rec.0.lock().unwrap().len(), 2);
@@ -752,7 +772,7 @@ async fn node_a_refusal_on_an_attributed_link_is_counted_under_its_peer_and_stre
     })
     .await;
     let r = ma
-        .request(b.dest, &b.kid, 2, vec![], Duration::from_millis(800))
+        .request(b.dest, &b.kid, 9, vec![], Duration::from_millis(800))
         .await;
     assert!(matches!(r, Err(MeshError::Timeout)));
     let got = drain(&mut ev, "mesh_request_bad_proof").await;
@@ -779,7 +799,7 @@ async fn node_a_refusal_on_an_unattributed_link_carries_the_link_and_no_peer() {
     let ms = Mesh::start(cs).await.unwrap();
     let mut ev = mb.events().unwrap();
     let r = ms
-        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(2))
+        .request(b.dest, &b.kid, 9, vec![], Duration::from_secs(2))
         .await;
     assert!(matches!(r, Err(MeshError::Timeout)), "{r:?}");
     let got = drain(&mut ev, "mesh_request_bad_proof").await;
@@ -870,7 +890,7 @@ async fn node_the_hosts_gate_verdict_is_read_by_the_door() {
     let mb = start(&b, vec![]).await;
     let ms = start(&s, vec![]).await;
     let rec = Arc::new(Recorder(StdMutex::new(vec![])));
-    mb.on_request(2, rec.clone());
+    mb.on_request(9, rec.clone());
     let mut ev = mb.events().unwrap();
     mb.set_gate(
         Scope::UnknownLink,
@@ -879,7 +899,7 @@ async fn node_the_hosts_gate_verdict_is_read_by_the_door() {
     )
     .unwrap();
     let r = ms
-        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(2))
+        .request(b.dest, &b.kid, 9, vec![], Duration::from_secs(2))
         .await;
     assert!(matches!(r, Err(MeshError::Timeout)), "{r:?}");
     assert!(rec.0.lock().unwrap().is_empty());
@@ -888,7 +908,7 @@ async fn node_the_hosts_gate_verdict_is_read_by_the_door() {
     assert!(matches!(got[0].scope, Scope::Link(_)));
     mb.clear_gate(&Scope::UnknownLink);
     let (st, _) = ms
-        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(10))
+        .request(b.dest, &b.kid, 9, vec![], Duration::from_secs(10))
         .await
         .unwrap();
     assert_eq!(st, Status::Ok);
@@ -1071,6 +1091,14 @@ async fn node_the_accord_set_goes_both_ways_first_even_to_an_unattributed_end() 
     // B never learned A's route, so the link is unattributed at B for good:
     // its accord rows came through the unattributed door.
     assert!(!mb.knows_peer(&a.me));
+    // The unattributed path counts what the session path counts for the same
+    // set: two rows and one object received and applied.
+    let totals = mb.metrics_totals();
+    let n = |t: &str| totals.get(t).copied().unwrap_or(0);
+    assert_eq!(n("mesh_accord_row_received"), 2, "{totals:?}");
+    assert_eq!(n("mesh_accord_row_applied"), 2, "{totals:?}");
+    assert_eq!(n("mesh_accord_object_received"), 1, "{totals:?}");
+    assert_eq!(n("mesh_accord_object_applied"), 1, "{totals:?}");
     // In the order given.
     let order = |s: &Spec, rows: &[&[u8]]| -> Vec<usize> {
         let page = futures::executor::block_on(s.store.since(None, 1000)).unwrap();
@@ -1198,6 +1226,190 @@ async fn node_a_full_close_link_consumer_closes_its_link() {
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+fn started(m: &MeshHandle) -> u64 {
+    m.metrics_totals()
+        .get("mesh_node_repl_started")
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Would catch a session started on a crossing link the dial policy then
+/// closes: A and B both prefer each other, so both dial at once. After the
+/// tie-break each node has one surviving link and has started one session,
+/// and every attributed link the policy closed was counted as skipped.
+#[tokio::test]
+async fn node_a_forced_crossing_starts_one_session_per_surviving_link() {
+    let net = MemNet::new(81);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let with_settle = |s: &Spec, prefer| {
+        let mut c = config(s, s.layer.clone(), prefer);
+        c.session.crossing_settle_ms = 400;
+        Mesh::start(c)
+    };
+    let ma = with_settle(&a, vec![b.dest]).await.unwrap();
+    let mb = with_settle(&b, vec![a.dest]).await.unwrap();
+    // The settle is 400 ms: wait for both sessions, then check none was
+    // started on a link that did not survive.
+    eventually("each node started its session", || async {
+        started(&ma) >= 1 && started(&mb) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(ma.peers().len(), 1);
+    assert_eq!(mb.peers().len(), 1);
+    let dups = |m: &MeshHandle| {
+        m.metrics_totals()
+            .get("mesh_dial_duplicate_link")
+            .copied()
+            .unwrap_or(0)
+    };
+    assert!(dups(&ma) + dups(&mb) > 0, "no crossing happened");
+    assert_eq!(started(&ma), 1, "{:?}", ma.metrics_totals());
+    assert_eq!(started(&mb), 1, "{:?}", mb.metrics_totals());
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch an idle reap or a local close that starts a failure backoff,
+/// or a failure that does not: every reason maps to the event the dial
+/// policy needs.
+#[test]
+fn node_each_close_reason_maps_to_its_dial_event() {
+    use crate::mesh::dialer::DialEvent as E;
+    let l = LinkHandle(7);
+    let clean = |r| matches!(close_event(Some(r), l, 5), E::LinkClosedClean { .. });
+    assert!(clean(CloseReason::IdleReap));
+    assert!(clean(CloseReason::LocalClose));
+    for r in [
+        CloseReason::PeerClosed,
+        CloseReason::StallGuard,
+        CloseReason::Vanished,
+        CloseReason::Unknown,
+    ] {
+        assert!(!clean(r), "{r:?} is a failure");
+    }
+    // A close the layer did not explain follows the failure path.
+    assert!(matches!(close_event(None, l, 5), E::LinkClosed { .. }));
+}
+
+/// A link layer that records how it was dialled, and can answer a keyed dial
+/// with `IdentityMismatch`.
+struct DialRec {
+    inner: Arc<MemLink>,
+    keyed: StdMutex<Vec<([u8; 16], PeerKeys)>>,
+    plain: AtomicUsize,
+    mismatch: AtomicBool,
+}
+
+#[async_trait]
+impl LinkLayer for DialRec {
+    async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        self.plain.fetch_add(1, Ordering::SeqCst);
+        self.inner.dial(to).await
+    }
+    async fn dial_with_identity(
+        &self,
+        to: &Destination,
+        keys: &PeerKeys,
+    ) -> Result<LinkHandle, LinkError> {
+        self.keyed.lock().unwrap().push((to.hash, *keys));
+        if self.mismatch.load(Ordering::SeqCst) {
+            return Err(LinkError::IdentityMismatch);
+        }
+        self.inner.dial(to).await
+    }
+    async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.send(link, bytes).await
+    }
+    async fn close(&self, link: LinkHandle) {
+        self.inner.close(link).await;
+    }
+    fn part_size(&self, link: LinkHandle) -> usize {
+        self.inner.part_size(link)
+    }
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.announce(app_data).await
+    }
+    fn own_destination(&self) -> [u8; 16] {
+        self.inner.own_destination()
+    }
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        self.inner.take_events()
+    }
+}
+
+/// Would catch a dial that ignores the route row's Reticulum keys, and a key
+/// mismatch that is retried at once or hidden: A holds B's route, so its dial
+/// carries both keys; when the layer says they do not make the destination,
+/// the outcome is named, counted as a refusal, and not retried in a tight loop.
+#[tokio::test]
+async fn node_a_dial_carries_the_route_rows_keys_and_a_mismatch_is_named() {
+    let net = MemNet::new(91);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let rec = Arc::new(DialRec {
+        inner: a.layer.clone(),
+        keyed: StdMutex::new(vec![]),
+        plain: AtomicUsize::new(0),
+        mismatch: AtomicBool::new(true),
+    });
+    let ma = Mesh::start(config(&a, rec.clone(), vec![b.dest]))
+        .await
+        .unwrap();
+    let _mb = start(&b, vec![]).await;
+    eventually("a dialled with the keys", || async {
+        !rec.keyed.lock().unwrap().is_empty()
+    })
+    .await;
+    let (dest, keys) = rec.keyed.lock().unwrap()[0];
+    assert_eq!(dest, b.dest);
+    assert_eq!(keys.reticulum_x25519, b.route.reticulum_x25519_pubkey);
+    assert_eq!(keys.reticulum_ed25519, b.route.reticulum_ed25519_pubkey);
+    assert_eq!(rec.plain.load(Ordering::SeqCst), 0, "no plain dial");
+    eventually("the mismatch is counted as a refusal", || async {
+        ma.refusal_totals().contains_key("link_identity_mismatch")
+    })
+    .await;
+    // Backed off: not a tight loop of retries.
+    let n = rec.keyed.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(rec.keyed.lock().unwrap().len() <= n + 1);
+    // With the keys right it comes up.
+    rec.mismatch.store(false, Ordering::SeqCst);
+    eventually("attributed after the keys are right", || async {
+        ma.knows_peer(&b.me)
+    })
+    .await;
+}
+
+/// Would catch a node that starts on a layer whose idle reaper would close a
+/// healthy quiet link every cycle: start refuses it, by name, and accepts a
+/// bound that covers replication's longest quiet interval.
+#[tokio::test]
+async fn node_start_refuses_an_idle_timeout_shorter_than_replications_quiet_interval() {
+    let net = MemNet::new(92);
+    let a = spec(&net, "a", 0xa1);
+    let mut c = config(&a, a.layer.clone(), vec![]);
+    c.driver.replicate.readvertise_max_ms = 600_000;
+    c.layer_idle_timeout = Some(Duration::from_mins(5));
+    assert!(matches!(
+        Mesh::start(c).await,
+        Err(MeshError::IdleTimeoutTooShort)
+    ));
+    let mut c = config(&a, a.layer.clone(), vec![]);
+    c.driver.replicate.readvertise_max_ms = 600_000;
+    c.layer_idle_timeout = Some(Duration::from_mins(15));
+    let m = Mesh::start(c).await.unwrap();
+    m.shutdown(Duration::from_secs(1)).await;
+    assert_eq!(
+        MeshError::IdleTimeoutTooShort.token(),
+        "mesh_node_idle_timeout_too_short"
+    );
+}
+
 /// Would catch a node that truncates its own hello set: 33 statements are
 /// over the bound, and the start fails by name.
 #[tokio::test]
@@ -1223,4 +1435,400 @@ async fn node_an_own_hello_set_over_the_bound_refuses_start() {
         MeshError::OwnHelloSetOverBound.token(),
         "mesh_node_own_hello_over_bound"
     );
+}
+
+#[tokio::test]
+async fn node_the_blob_plane_is_present_only_when_configured_and_starts_and_stops() {
+    let net = MemNet::new(81);
+    let a = spec(&net, "blob-a", 0xB1);
+    let off = start(&a, vec![]).await;
+    assert!(off.blobs().is_none());
+    assert!(off.call().is_none());
+    off.shutdown(Duration::from_secs(2)).await;
+
+    let b = spec(&net, "blob-b", 0xB2);
+    let mut cfg = config(&b, b.layer.clone(), vec![]);
+    cfg.wire.blob = Some(crate::mesh::wire::blob::BlobWireConfig::default());
+    let on = Mesh::start(cfg).await.unwrap();
+    assert!(on.blobs().is_some());
+    on.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn node_a_stranger_request_that_is_not_a_join_is_answered_with_no_confirm() {
+    let net = MemNet::new(5);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    let mut cb = config(&b, b.layer.clone(), vec![]);
+    cb.clock = Arc::new(ManualClock::new(0));
+    let mb = Mesh::start(cb).await.unwrap();
+    let mut cs = config(&s, s.layer.clone(), vec![]);
+    cs.clock = Arc::new(ManualClock::new(0));
+    let ms = Mesh::start(cs).await.unwrap();
+    // The host listens for pairing events, so a join request WOULD be held.
+    let _events = mb.pairing_events().expect("events taken once");
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mb.on_request(9, rec.clone());
+    let (st, body) = ms
+        .request(b.dest, &b.kid, 9, b"ping".to_vec(), Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!((st, body), (Status::Ok, b"pong".to_vec()));
+    assert_eq!(rec.0.lock().unwrap().len(), 1);
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn node_a_join_request_with_no_pairing_listener_is_refused_by_name() {
+    let net = MemNet::new(5);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    let mut cb = config(&b, b.layer.clone(), vec![]);
+    cb.clock = Arc::new(ManualClock::new(0));
+    let mb = Mesh::start(cb).await.unwrap();
+    let mut cs = config(&s, s.layer.clone(), vec![]);
+    cs.clock = Arc::new(ManualClock::new(0));
+    let ms = Mesh::start(cs).await.unwrap();
+    // The owner's host never takes `pairing_events()`: nobody can confirm.
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mb.on_request(JOIN_REQUEST_KIND, rec.clone());
+    let (st, _) = ms
+        .request(
+            b.dest,
+            &b.kid,
+            JOIN_REQUEST_KIND,
+            b"join".to_vec(),
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, Status::Refused(TOKEN_PAIRING_NO_LISTENER.to_owned()));
+    assert!(rec.0.lock().unwrap().is_empty(), "never delivered");
+    assert!(mb
+        .metrics_totals()
+        .keys()
+        .any(|t| *t == TOKEN_PAIRING_NO_LISTENER));
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn node_a_join_request_on_an_attributed_link_is_held_until_confirm() {
+    let net = MemNet::new(5);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![a.dest]).await;
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    let mut events = mb.pairing_events().expect("taken once");
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mb.on_request(JOIN_REQUEST_KIND, rec.clone());
+    let req = ma.request(
+        b.dest,
+        &b.kid,
+        JOIN_REQUEST_KIND,
+        b"join".to_vec(),
+        Duration::from_secs(20),
+    );
+    let drive = async {
+        let link = loop {
+            match events.recv().await {
+                Some(PairingEvent::Show(c)) => break c.link,
+                Some(_) => {}
+                None => panic!("no code shown"),
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rec.0.lock().unwrap().is_empty(), "held until the confirm");
+        mb.confirm_pairing(link).await.unwrap();
+    };
+    let (r, ()) = tokio::join!(req, drive);
+    assert_eq!(r.unwrap().0, Status::Ok);
+    assert_eq!(rec.0.lock().unwrap().len(), 1);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+#[path = "wire_witness_blob_direct.rs"]
+mod wire_witness_blob_direct;
+#[path = "wire_witness_call.rs"]
+mod wire_witness_call;
+#[path = "wire_witness_pacer_pairing.rs"]
+mod wire_witness_pacer_pairing;
+
+/// One envelope handed to the host: its id, its recipient and its bytes.
+type Delivered = ([u8; 16], [u8; RECIPIENT_LEN], Vec<u8>);
+
+/// A mailbox host that remembers what it was given.
+#[derive(Default)]
+struct MailLog {
+    delivered: StdMutex<Vec<Delivered>>,
+    outcomes: StdMutex<Vec<([u8; 16], SendOutcome)>>,
+}
+
+impl MailHost for MailLog {
+    fn deliver(&self, id: [u8; 16], recipient: [u8; RECIPIENT_LEN], bytes: Arc<[u8]>) {
+        self.delivered
+            .lock()
+            .unwrap()
+            .push((id, recipient, bytes.to_vec()));
+    }
+    fn outcome(&self, id: [u8; 16], outcome: SendOutcome) {
+        self.outcomes.lock().unwrap().push((id, outcome));
+    }
+    fn count(&self, _token: &'static str) {}
+    fn is_forwarder(&self, _peer: &PeerRef) -> bool {
+        true
+    }
+    fn is_carrier(&self, _peer: &PeerRef) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn node_a_sealed_envelope_goes_through_the_mailbox_and_is_delivered_once() {
+    let net = MemNet::new(5);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let (log_a, log_b) = (Arc::new(MailLog::default()), Arc::new(MailLog::default()));
+    let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
+    ca.wire.mail_host = Some(log_a.clone());
+    let mut cb = config(&b, b.layer.clone(), vec![a.dest]);
+    cb.wire.mail_host = Some(log_b.clone());
+    cb.owned = true;
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    let recipient = [0x77u8; RECIPIENT_LEN];
+    mb.set_identity_recipients(vec![recipient]).unwrap();
+    let id = [0x11u8; 16];
+    let body: Arc<[u8]> = Arc::from(&b"sealed-envelope"[..]);
+    ma.send_sealed(id, recipient, 60, SealedScope::Stranger, body)
+        .unwrap();
+    eventually("delivered at the recipient's node", || async {
+        !log_b.delivered.lock().unwrap().is_empty()
+    })
+    .await;
+    // Once, however long it takes to settle.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let got = log_b.delivered.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, id);
+    assert_eq!(got[0].1, recipient);
+    assert_eq!(got[0].2, b"sealed-envelope".to_vec());
+    eventually("the sender hears an outcome", || async {
+        !log_a.outcomes.lock().unwrap().is_empty()
+    })
+    .await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// A link layer that reports every link as one hop, so the shaping book
+/// finds it shapeable. Everything else is the in-memory layer's.
+struct OneHop {
+    inner: Arc<MemLink>,
+}
+
+#[async_trait]
+impl LinkLayer for OneHop {
+    async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        self.inner.dial(to).await
+    }
+    async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.send(link, bytes).await
+    }
+    async fn close(&self, link: LinkHandle) {
+        self.inner.close(link).await;
+    }
+    fn part_size(&self, link: LinkHandle) -> usize {
+        self.inner.part_size(link)
+    }
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.announce(app_data).await
+    }
+    fn own_destination(&self) -> [u8; 16] {
+        self.inner.own_destination()
+    }
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        self.inner.take_events()
+    }
+    fn path_of(&self, _link: LinkHandle, _peer: [u8; 16]) -> PathKind {
+        PathKind::Neighbour
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)] // the config field is an `Option`
+fn shaping_on() -> Option<ShapingPolicy> {
+    Some(ShapingPolicy {
+        offers_by_default: true,
+        ..ShapingPolicy::default()
+    })
+}
+
+async fn shaping_pair(a_on: bool, b_on: bool) -> (Spec, Spec, MeshHandle, MeshHandle) {
+    let net = MemNet::new(5);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let la: Arc<dyn LinkLayer> = Arc::new(OneHop {
+        inner: a.layer.clone(),
+    });
+    let lb: Arc<dyn LinkLayer> = Arc::new(OneHop {
+        inner: b.layer.clone(),
+    });
+    let mut ca = config(&a, la, vec![b.dest]);
+    ca.shaping = a_on.then(shaping_on).flatten();
+    let mut cb = config(&b, lb, vec![]);
+    cb.shaping = b_on.then(shaping_on).flatten();
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    (a, b, ma, mb)
+}
+
+#[tokio::test]
+async fn node_two_shaping_nodes_negotiate_and_carry_a_row_in_shaped_cells() {
+    let (a, b, ma, mb) = shaping_pair(true, true).await;
+    eventually("both ends shaped", || async {
+        ma.shaped_links() == 1 && mb.shaped_links() == 1
+    })
+    .await;
+    put(&a, &ma, b"chat-row").await;
+    eventually("b holds the row", || async { holds(&b, b"chat-row").await }).await;
+    put(&b, &mb, b"answer-row").await;
+    eventually("a holds the row", || async {
+        holds(&a, b"answer-row").await
+    })
+    .await;
+    assert_eq!(refusals(&ma), 0, "{:?}", ma.refusal_totals());
+    assert_eq!(refusals(&mb), 0, "{:?}", mb.refusal_totals());
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn node_a_call_frame_on_a_shaped_link_is_refused_and_counted() {
+    let (_a, _b, ma, mb) = shaping_pair(true, true).await;
+    let mut la = ma.links().unwrap();
+    eventually("both ends shaped", || async {
+        ma.shaped_links() == 1 && mb.shaped_links() == 1
+    })
+    .await;
+    let ua = next_link(&mut la).await;
+    ua.frames_out
+        .send(Frame::Call {
+            bytes: vec![1, 2, 3],
+        })
+        .await
+        .unwrap();
+    eventually("the call frame is refused by name", || async {
+        ma.refusal_totals()
+            .contains_key("mesh_wire_shape_never_shaped")
+    })
+    .await;
+    // The link is still shaped and still carries rows.
+    assert_eq!(ma.shaped_links(), 1);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn node_one_shaping_node_and_one_plain_node_exchange_rows_unshaped() {
+    for (a_on, b_on) in [(true, false), (false, true)] {
+        let (a, b, ma, mb) = shaping_pair(a_on, b_on).await;
+        put(&a, &ma, b"row-from-a").await;
+        eventually("b holds the row", || async {
+            holds(&b, b"row-from-a").await
+        })
+        .await;
+        put(&b, &mb, b"row-from-b").await;
+        eventually("a holds the row", || async {
+            holds(&a, b"row-from-b").await
+        })
+        .await;
+        assert_eq!((ma.shaped_links(), mb.shaped_links()), (0, 0));
+        ma.shutdown(Duration::from_secs(2)).await;
+        mb.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// Would catch an accord set sent at keying on a link the dial policy then
+/// closes as the duplicate: A and B dial each other, each holds an accord
+/// set, and each ends with the other's, on the one surviving link.
+#[tokio::test]
+async fn node_a_forced_crossing_sends_the_accord_set_on_the_surviving_link() {
+    let net = MemNet::new(82);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    a.store
+        .set_accord_items(&[(0, b"accord:a-bundle"), (1, b"accord:a-halt")]);
+    b.store
+        .set_accord_items(&[(0, b"accord:b-bundle"), (1, b"accord:b-note")]);
+    let with_settle = |s: &Spec, prefer| {
+        let mut c = config(s, s.layer.clone(), prefer);
+        c.session.crossing_settle_ms = 400;
+        Mesh::start(c)
+    };
+    let ma = with_settle(&a, vec![b.dest]).await.unwrap();
+    let mb = with_settle(&b, vec![a.dest]).await.unwrap();
+    eventually("a holds b's accord set", || async {
+        holds(&a, b"accord:b-bundle").await && holds(&a, b"accord:b-note").await
+    })
+    .await;
+    eventually("b holds a's accord set", || async {
+        holds(&b, b"accord:a-bundle").await && holds(&b, b"accord:a-halt").await
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let dups = |m: &MeshHandle| {
+        m.metrics_totals()
+            .get("mesh_dial_duplicate_link")
+            .copied()
+            .unwrap_or(0)
+    };
+    assert!(dups(&ma) + dups(&mb) > 0, "no crossing happened");
+    assert_eq!((ma.peers().len(), mb.peers().len()), (1, 1));
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch an accord object outcome counted nowhere: Held is KEPT and
+/// counts applied once (it completes by itself), only a wait or a retryable
+/// refusal is tried again, and any other refusal is refused by name.
+#[test]
+fn node_an_accord_object_outcome_is_always_applied_retried_or_refused() {
+    use crate::store_port::{RefusalName, WaitKind};
+    let wait = || WaitKind::Other(Arc::from("x"));
+    let r = |retryable| PutOutcome::Refused {
+        name: RefusalName(Arc::from("n")),
+        retryable,
+    };
+    assert_eq!(
+        accord_object_verdict(&PutOutcome::Admitted),
+        ObjectVerdict::Applied
+    );
+    assert_eq!(
+        accord_object_verdict(&PutOutcome::AlreadyHeld),
+        ObjectVerdict::Applied
+    );
+    assert_eq!(
+        accord_object_verdict(&PutOutcome::Held { waiting_on: wait() }),
+        ObjectVerdict::Applied
+    );
+    assert_eq!(
+        accord_object_verdict(&PutOutcome::Waiting { on: wait() }),
+        ObjectVerdict::Retry
+    );
+    assert_eq!(accord_object_verdict(&r(true)), ObjectVerdict::Retry);
+    assert_eq!(accord_object_verdict(&r(false)), ObjectVerdict::Refused);
 }

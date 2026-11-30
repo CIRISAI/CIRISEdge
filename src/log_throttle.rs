@@ -25,7 +25,7 @@
 //! ## Bounded so it can't become the DoS
 //!
 //! The per-key bucket map is itself cardinality-capped with front-drop eviction
-//! (mirroring [`crate::transport::reachability`]'s ring buffer), because the
+//! (mirroring `crate::transport::reachability`'s ring buffer), because the
 //! throttle keys are attacker-controlled (`link_id`, `verify_class`, …). An
 //! unbounded key map would just relocate the memory-exhaustion vector into the
 //! mitigation. Keying on a **low-cardinality** discriminant (e.g. the

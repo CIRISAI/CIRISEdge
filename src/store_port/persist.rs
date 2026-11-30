@@ -14,7 +14,7 @@
 //! | `get`, `has` | `FederationDirectory::edition2_statement` |
 //! | `statements_of` | `FederationDirectory::edition2_voices` |
 //! | `since` | `FederationDirectory::edition2_statements_since` |
-//! | `held_reason` | `Engine::edition2_held_reason` |
+//! | `held_reason` | `ask::admit::lacks` (the rows its refs name that are not held), then `Engine::edition2_held_reason` |
 //! | `id_of` | `receipts::statement_id_of` and `RowId::of_statement` (pure) |
 //! | `may_receive`, `may_show_address`, `audience`, and every blob verb (`blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`, `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`, `write_part`, `finish_blob`, `abort_blob`, `received_by`) | not built at this pin: `Unavailable` |
 //!
@@ -34,6 +34,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::rooms::store::{RoomStateStore, StoreFault};
 use async_trait::async_trait;
 use ciris_persist::ask::accord::{accord_set, AccordError, AccordKind, AccordSet};
 use ciris_persist::ask::audience::{
@@ -245,10 +246,72 @@ pub struct SealedKv {
     custody: String,
 }
 
-fn kv_error(e: &KVError) -> PortError {
+/// A fixed token for a sealed-store fault: no key bytes, namespaces or paths.
+fn kv_token(e: &KVError) -> &'static str {
     match e {
-        KVError::WrongPassphrase | KVError::AuthFailure(_) => PortError::Corrupt(e.to_string()),
-        _ => PortError::Unavailable(e.to_string()),
+        KVError::WrongPassphrase => "sealed_kv_wrong_passphrase",
+        KVError::AuthFailure(_) => "sealed_kv_auth_failure",
+        KVError::Crypto(_) => "sealed_kv_crypto",
+        KVError::Backend(_) => "sealed_kv_backend",
+        KVError::InvalidArgument(_) => "sealed_kv_invalid_namespace",
+        KVError::HardwareCustodyUnavailable(_) => "sealed_kv_hardware_custody_unavailable",
+    }
+}
+
+/// A wrong passphrase or a failed authentication reaches the host as
+/// [`PortError::Corrupt`]; every other fault is [`PortError::Unavailable`].
+/// The text is the fixed token, never the engine's message (which may carry a
+/// path).
+fn kv_error(e: &KVError) -> PortError {
+    let token = kv_token(e).to_owned();
+    match e {
+        KVError::WrongPassphrase | KVError::AuthFailure(_) => PortError::Corrupt(token),
+        _ => PortError::Unavailable(token),
+    }
+}
+
+/// A fault of the room state store, by fixed token only.
+fn kv_fault(e: &KVError) -> StoreFault {
+    StoreFault(kv_token(e).to_owned())
+}
+
+/// The room state store over the engine's sealed key-value door: plaintext in,
+/// sealed at rest by the engine under its one key root; edge seals nothing.
+/// The caller's namespace is passed through. An empty or reserved namespace
+/// is a fault. `list` is ordered by key (the engine's scan promises no
+/// order).
+#[async_trait]
+impl RoomStateStore for SealedKv {
+    async fn get(&self, namespace: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreFault> {
+        self.kv.get(namespace, key).await.map_err(|e| kv_fault(&e))
+    }
+
+    async fn put(&self, namespace: &str, key: &[u8], value: &[u8]) -> Result<(), StoreFault> {
+        self.kv
+            .put(namespace, key, value)
+            .await
+            .map_err(|e| kv_fault(&e))
+    }
+
+    async fn delete(&self, namespace: &str, key: &[u8]) -> Result<(), StoreFault> {
+        self.kv
+            .delete(namespace, key)
+            .await
+            .map_err(|e| kv_fault(&e))
+    }
+
+    async fn list(
+        &self,
+        namespace: &str,
+        prefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreFault> {
+        let mut rows = self
+            .kv
+            .scan(namespace, prefix)
+            .await
+            .map_err(|e| kv_fault(&e))?;
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(rows)
     }
 }
 
@@ -810,20 +873,38 @@ impl PersistStore {
         })
     }
 
+    /// What a kept row waits on, computed on demand (persist stores no
+    /// verdict): the first row its signed `refs` name that this node does not
+    /// hold (`ask::admit::lacks`), else the old fold's reason where one is
+    /// recorded, else `None`.
+    async fn wait_of_row(&self, row: &RowId) -> Result<Option<WaitKind>, PortError> {
+        let dir = self.dir();
+        let lacks = ciris_persist::ask::admit::lacks(dir.as_ref(), &EngineRowId(row.0))
+            .await
+            .map_err(|e| port_error(&e))?;
+        if let Some(first) = lacks.first() {
+            return Ok(Some(WaitKind::MissingRow(RowId(first.0))));
+        }
+        let held = self
+            .engine
+            .edition2_held_reason(row.0)
+            .await
+            .map_err(|e| port_error(&e))?;
+        Ok(held.map(|h| WaitKind::Other(Arc::from(h.reason.as_str()))))
+    }
+
     async fn finish(&self, r: Result<Mapped, EngineError>) -> Result<PutOutcome, PortError> {
         match r {
             Ok(Mapped::Done(o)) => Ok(o),
-            Ok(Mapped::HeldNew(row)) => {
-                let reason = self
-                    .engine
-                    .edition2_held_reason(row.0)
-                    .await
-                    .map_err(|e| port_error(&e))?;
-                let name = reason.map_or_else(|| "pending".to_string(), |h| h.reason);
-                Ok(PutOutcome::Held {
-                    waiting_on: WaitKind::Other(Arc::from(name.as_str())),
-                })
-            }
+            Ok(Mapped::HeldNew(row)) => Ok(PutOutcome::Held {
+                // A kept statement that waits. What it waits on is read from
+                // the store; when nothing it names is missing (it waits on a
+                // key), the fixed token `pending`.
+                waiting_on: self
+                    .wait_of_row(&row)
+                    .await?
+                    .unwrap_or_else(|| WaitKind::Other(Arc::from("pending"))),
+            }),
             Err(e) => refusal_from(&e),
         }
     }
@@ -935,12 +1016,7 @@ impl StorePort for PersistStore {
     }
 
     async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError> {
-        let held = self
-            .engine
-            .edition2_held_reason(row.0)
-            .await
-            .map_err(|e| port_error(&e))?;
-        Ok(held.map(|h| WaitKind::Other(Arc::from(h.reason.as_str()))))
+        self.wait_of_row(row).await
     }
 
     async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError> {

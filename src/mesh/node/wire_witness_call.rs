@@ -1,0 +1,850 @@
+//! Node-level witnesses for the call, through `Mesh::start` and `MeshHandle`
+//! (never through the wire file directly): members on `MemNet` and `MemStore`,
+//! each with its own room-key store read through `RoomsKeys`, the real media
+//! endpoints and link seals, the node's one pacer, and the runtime's own
+//! routing of `Frame::Call` and its two-second retry of a waiting start.
+//!
+//! Time is virtual. Every test runs on paused tokio time (`test-util` is in the
+//! dev-dependencies already), so the runtime's 2 s retry, the call driver's
+//! ticks and the tree controller's timers advance the moment every task is
+//! idle, deterministically. The mesh runtime's own clock and the call's clock
+//! are both read off tokio's clock (`PausedClock`, `TokioClock`): the stock
+//! `driver::SystemClock` reads `std::time::Instant` and would not move.
+//! Waits are on events (a link known, a reach, a frame handed over, a counter
+//! at a value), each bounded in virtual time with the arithmetic beside it.
+//!
+//! This is a child of `node::tests` (see the `mod` line in the report), so it
+//! uses that file's `Spec`, `spec`, `learn`, `config_scaled` and `AttributedLink`
+//! as they are. Each test is named for the property it witnesses.
+//!
+//! What stands in for the store: a table of membership answers the test edits.
+//! The real adapter's `room_member` is not served at this pin
+//! (`PersistStore::room_member_impl` answers `PortError::Unavailable`), and
+//! that adapter cannot be built without an engine, so the "no verb" witness
+//! uses a table that answers with that same error.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use async_trait::async_trait;
+use ciris_crypto::composite::CompositeSigningKey;
+use ciris_crypto::xwing::XWingSecretKey;
+
+use super::{
+    ckt_urn, learn, sha, AttributedLink, IdRule, LinkOut, MemStore, NodeRoute, PeerKeys, RowId,
+    SoftStatic, Spec, Statement,
+};
+use crate::call::api::{Clock as _, TokioClock};
+use crate::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
+use crate::call::core::{Roster, RosterMember};
+use crate::call::keys::RoomsKeys;
+use crate::call::send::MediaFrame;
+use crate::call::types::{
+    CallId, CodecClass, KeyName as CallKeyName, Layer, LayerPolicy, ReceivedFrame, StreamId,
+};
+use crate::mesh::frame::Frame;
+use crate::mesh::handshake::StaticDecap as _;
+use crate::mesh::node::{Mesh, MeshHandle};
+use crate::mesh::wire::call::{
+    token as call_token, CallWireConfig, CallWireError, JoinOutcome, JoinSpec, MemberVerdict,
+    RoomMembers, WireEvent,
+};
+use crate::rooms::keys::{KeyName as RoomsKeyName, RecipientKey, RoomId, Rooms};
+use crate::rooms::store::MemoryRoomStateStore;
+use crate::store_port::Audience;
+use crate::store_port::{PeerRef, PortError};
+use std::collections::BTreeSet;
+
+const ROOM: &str = "room-node-witness";
+
+/// The membership answers of one node's store, edited by the test.
+struct Table {
+    verdicts: StdMutex<HashMap<PeerRef, MemberVerdict>>,
+    /// The store has no `room_member` read: every ask is `Unavailable`.
+    no_read: AtomicBool,
+}
+
+impl Table {
+    fn set(&self, peer: &PeerRef, v: MemberVerdict) {
+        self.verdicts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(peer.clone(), v);
+    }
+}
+
+#[async_trait]
+impl RoomMembers for Table {
+    async fn room_member(
+        &self,
+        _room: &crate::call::types::RoomRef,
+        peer: &PeerRef,
+    ) -> Result<MemberVerdict, PortError> {
+        if self.no_read.load(Ordering::SeqCst) {
+            // The real adapter's answer at this pin.
+            return Err(PortError::Unavailable(
+                "store_port: room_member is not built in the engine at this pin".to_owned(),
+            ));
+        }
+        Ok(self
+            .verdicts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer)
+            .cloned()
+            .unwrap_or(MemberVerdict::NotMember))
+    }
+}
+
+/// Each node's own Reticulum keys: the stock helper gives every node the same
+/// ones, so a call delivered to the wrong member could pass by accident.
+fn keys_of(n: u8) -> PeerKeys {
+    PeerKeys {
+        reticulum_x25519: [n; 32],
+        reticulum_ed25519: [n ^ 0x80; 32],
+    }
+}
+
+/// `tests.rs`'s `spec` with the node's Reticulum keys as a parameter.
+fn own_spec(
+    net: &crate::mesh::link::mem::MemNet,
+    name: &'static str,
+    dest_byte: u8,
+    keys: PeerKeys,
+) -> Spec {
+    let store = Arc::new(MemStore::new(IdRule::Sha256));
+    store.audience_when(Arc::new(|b: &[u8]| {
+        b.starts_with(b"route:")
+            .then(|| Audience::Keys(BTreeSet::new()))
+    }));
+    let seed = sha(format!("seed-{name}").as_bytes());
+    let stat = SoftStatic::from_seed(&seed);
+    let dest = [dest_byte; 16];
+    let me = PeerRef::new(&ckt_urn(&sha(format!("id:{name}").as_bytes())));
+    let statements = [format!("key:{name}"), format!("route:{name}")]
+        .iter()
+        .map(|s| {
+            let (statement_id, row_id) = store.ids_for(s.as_bytes()).unwrap();
+            Statement {
+                statement_id,
+                row_id,
+                bytes: Arc::from(s.as_bytes()),
+            }
+        })
+        .collect();
+    let route = NodeRoute {
+        reticulum_x25519_pubkey: keys.reticulum_x25519,
+        reticulum_ed25519_pubkey: keys.reticulum_ed25519,
+        destination_hash: dest,
+        app_name: "test".to_owned(),
+        aspects: vec![],
+        transit_xwing_pubkey: Box::new(stat.public()),
+        row_id: RowId(sha(format!("route-row-{name}").as_bytes())),
+        statements,
+    };
+    store.set_node_route(me.clone(), route.clone());
+    Spec {
+        name,
+        me,
+        kid: sha(format!("kid-{name}").as_bytes()),
+        dest,
+        seed,
+        store,
+        layer: net.node_with_keys(dest, keys),
+        route,
+    }
+}
+
+fn composite(name: &str) -> CompositeSigningKey {
+    let s = sha(name.as_bytes())[0] | 1;
+    CompositeSigningKey::from_seeds(&[s ^ 0x55; 32], &[s; 32])
+}
+
+fn thumb(name: &str) -> [u8; 32] {
+    sha(format!("id:{name}").as_bytes())
+}
+
+/// One person: a node's spec, its room-key store and its store's answers.
+struct Person {
+    s: Spec,
+    rooms: Arc<Rooms>,
+    sk: XWingSecretKey,
+    pk: RecipientKey,
+    table: Arc<Table>,
+}
+
+/// The mesh runtime's clock, read off tokio's clock so a paused runtime has a
+/// paused (and exactly advancing) mesh clock.
+#[derive(Debug)]
+struct PausedClock {
+    start: Instant,
+}
+
+impl crate::mesh::driver::Clock for PausedClock {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn wall_ms(&self) -> i64 {
+        1_700_000_000_000_i64
+            .saturating_add(i64::try_from(self.start.elapsed().as_millis()).unwrap_or(i64::MAX))
+    }
+}
+
+struct Cast {
+    /// The call's clock, one for the whole cast so source times agree.
+    clock: Arc<TokioClock>,
+    people: Vec<Person>,
+    meshes: Vec<MeshHandle>,
+    _net: crate::mesh::link::mem::MemNet,
+}
+
+fn roster(people: &[Person], who: &[usize]) -> Roster {
+    Roster {
+        version: 1,
+        members: who
+            .iter()
+            .map(|&i| RosterMember {
+                peer: people[i].s.me.clone(),
+                thumbprint: thumb(people[i].s.name),
+                key: Box::new(composite(people[i].s.name).public_key().clone()),
+            })
+            .collect(),
+    }
+}
+
+fn call_key(p: &Person, epoch: u64) -> CallKeyName {
+    CallKeyName {
+        room: Arc::from(ROOM),
+        minter: p.s.me.clone(),
+        epoch,
+    }
+}
+
+/// `minter` mints its key `epoch` and grants it to each of `to` (not itself).
+async fn mint_grant(people: &[Person], minter: usize, epoch: u64, to: &[usize]) {
+    let m = &people[minter];
+    let (name, handle) = m
+        .rooms
+        .mint(&RoomId(ROOM.into()), &m.s.me.0, epoch, 0)
+        .await
+        .unwrap();
+    for &j in to {
+        if j == minter {
+            continue;
+        }
+        let wrapped = m
+            .rooms
+            .grant_to_room_key(&handle, &people[j].pk.0)
+            .await
+            .unwrap()
+            .wrapped_dek;
+        people[j]
+            .rooms
+            .install_room_grant(&name, &wrapped, &people[j].sk, 0)
+            .await
+            .unwrap();
+    }
+}
+
+fn holds(p: &Person, minter: &Person, epoch: u64) -> bool {
+    p.rooms.holds(&RoomsKeyName {
+        room: RoomId(ROOM.into()),
+        minter: minter.s.me.0.to_string(),
+        epoch,
+    })
+}
+
+/// Build and start the nodes. `names` are all nodes; `prefer[i]` is the index
+/// node `i` dials; `apart` are pairs that cannot reach each other; `members`
+/// are the indices on the room's roster, each granted every member's epoch 1
+/// key except `withhold` as `(minter, to)`; `with_call[i]` gives node `i` a
+/// call wire.
+async fn cast(
+    names: &[&'static str],
+    prefer: &[Option<usize>],
+    apart: &[(usize, usize)],
+    members: &[usize],
+    withhold: &[(usize, usize)],
+    with_call: &[bool],
+) -> Cast {
+    let net = crate::mesh::link::mem::MemNet::new(61);
+    let mut people = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let s = own_spec(
+            &net,
+            name,
+            0x90 + u8::try_from(i).unwrap(),
+            keys_of(0x11 * (u8::try_from(i).unwrap() + 1)),
+        );
+        let sk = XWingSecretKey::generate().unwrap();
+        let pk = RecipientKey::of(&sk);
+        let rooms = Arc::new(
+            Rooms::open_store(Arc::new(MemoryRoomStateStore::new()))
+                .await
+                .unwrap(),
+        );
+        let table = Arc::new(Table {
+            verdicts: StdMutex::new(HashMap::new()),
+            no_read: AtomicBool::new(false),
+        });
+        people.push(Person {
+            s,
+            rooms,
+            sk,
+            pk,
+            table,
+        });
+    }
+    for i in 0..people.len() {
+        for j in 0..people.len() {
+            if i != j {
+                learn(&people[i].s, &people[j].s);
+            }
+        }
+    }
+    for &(a, b) in apart {
+        net_partition(&net, &people[a].s, &people[b].s);
+    }
+    // Every store answers for the members; a node answers `NotMember` for
+    // itself when it is not on the roster.
+    for p in &people {
+        for &m in members {
+            p.table.set(
+                &people[m].s.me,
+                MemberVerdict::Member {
+                    key: composite(people[m].s.name)
+                        .public_key()
+                        .as_bytes()
+                        .as_slice()
+                        .to_vec(),
+                    roster_version: 1,
+                },
+            );
+        }
+    }
+    for &m in members {
+        let to: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|t| !withhold.contains(&(m, *t)))
+            .collect();
+        mint_grant(&people, m, 1, &to).await;
+    }
+    let clock = Arc::new(TokioClock::new(1_700_000_000_000));
+    let mut meshes = Vec::new();
+    for (i, p) in people.iter().enumerate() {
+        let dial = prefer[i].map(|j| people[j].s.dest).into_iter().collect();
+        let mut cfg = super::config_scaled(&p.s, p.s.layer.clone(), dial, 1);
+        cfg.clock = Arc::new(PausedClock {
+            start: Instant::now(),
+        });
+        if with_call[i] {
+            cfg.wire.call = Some(CallWireConfig {
+                me: p.s.me.clone(),
+                keys: Arc::new(RoomsKeys(Arc::clone(&p.rooms))),
+                members: p.table.clone(),
+                signer: Arc::new(composite(p.s.name)),
+                clock: clock.clone(),
+                // A fixed seed: the tree controller's choices do not depend on the OS.
+                seed: Some(u64::try_from(i).unwrap() + 1),
+            });
+        }
+        meshes.push(Mesh::start(cfg).await.unwrap());
+    }
+    Cast {
+        clock,
+        people,
+        meshes,
+        _net: net,
+    }
+}
+
+fn net_partition(net: &crate::mesh::link::mem::MemNet, a: &Spec, b: &Spec) {
+    net.partition(a.dest, b.dest, true);
+}
+
+fn join_spec(people: &[Person], i: usize, who: &[usize]) -> JoinSpec {
+    let r = roster(people, who);
+    JoinSpec {
+        room: Arc::from(ROOM),
+        call_id: CallId([7; 32]),
+        key: call_key(&people[i], 1),
+        attendees: r.members.iter().map(|m| m.peer.clone()).collect(),
+        roster: r,
+        relay: true,
+        layers: LayerPolicy::UNCAPPED,
+    }
+}
+
+async fn until<F, Fut>(what: &str, secs: u64, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if f().await {
+            return;
+        }
+        assert!(Instant::now() < end, "never true: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn count(m: &MeshHandle, token: &str) -> u64 {
+    m.call().unwrap().count(token)
+}
+
+/// Every node in `pairs` knows the other.
+async fn attributed(c: &Cast, pairs: &[(usize, usize)]) {
+    for &(a, b) in pairs {
+        // The dialer redials every 50 to 200 ms (`config_scaled`) and the
+        // handshake is a few in-memory hops: 30 s is at least 150 redials.
+        until("attributed", 30, || async {
+            c.meshes[a].knows_peer(&c.people[b].s.me) && c.meshes[b].knows_peer(&c.people[a].s.me)
+        })
+        .await;
+    }
+}
+
+async fn reaches(c: &Cast, from: usize, to: usize) {
+    // A link comes into the call at the next driver tick (at most 250 ms) and
+    // the reach read answers at once: 30 s is 120 ticks.
+    until("the call reaches", 30, || async {
+        c.meshes[from]
+            .call()
+            .unwrap()
+            .call_reach()
+            .await
+            .is_ok_and(|r| r.contains(&c.people[to].s.me))
+    })
+    .await;
+}
+
+async fn publish(c: &Cast, i: usize) -> StreamId {
+    c.meshes[i]
+        .call()
+        .unwrap()
+        .publish_track(
+            CodecMap::new([CodecToken::Opus]).unwrap(),
+            Framing::None,
+            StreamKind::Media,
+        )
+        .await
+        .unwrap()
+}
+
+fn say(c: &Cast, i: usize, stream: StreamId, text: &str) {
+    c.meshes[i]
+        .call()
+        .unwrap()
+        .push_media(
+            stream,
+            MediaFrame {
+                codec: CodecClass::Opaque,
+                layer: Layer::BASE,
+                bytes: text.as_bytes().to_vec(),
+                capture_ms: c.clock.now_ms(),
+            },
+        )
+        .unwrap();
+}
+
+/// Everything the host of `i` is handed within `wait`.
+async fn heard(c: &Cast, i: usize, wait: Duration) -> Vec<ReceivedFrame> {
+    let mut v = Vec::new();
+    let end = Instant::now() + wait;
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        match tokio::time::timeout(left, c.meshes[i].call().unwrap().next_call_frame()).await {
+            Ok(Some(f)) => v.push(f),
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Say `tick-N` every 40 ms until `i` has been handed `want` frames that
+/// satisfy `keep`, or `secs` pass. Returns what was kept.
+async fn talk_until(
+    c: &Cast,
+    from: usize,
+    stream: StreamId,
+    to: usize,
+    want: usize,
+    secs: u64,
+    keep: impl Fn(&ReceivedFrame) -> bool,
+) -> Vec<ReceivedFrame> {
+    let end = Instant::now() + Duration::from_secs(secs);
+    let mut got = Vec::new();
+    let mut n = 0u32;
+    while got.len() < want && Instant::now() < end {
+        say(c, from, stream, &format!("tick-{n}"));
+        n += 1;
+        got.extend(
+            heard(c, to, Duration::from_millis(40))
+                .await
+                .into_iter()
+                .filter(|f| keep(f)),
+        );
+    }
+    got
+}
+
+/// Every close the runtime counted on any node, by its token, for a failure
+/// message.
+fn closes(c: &Cast) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (i, m) in c.meshes.iter().enumerate() {
+        for t in [
+            "mesh_dial_duplicate_link",
+            "mesh_dial_evicted",
+            "mesh_dial_full",
+            "mesh_admit_unattributed_ttl",
+        ] {
+            let _ = write!(out, "[node {i} {t} {:?}]", super::scoped(m, t));
+        }
+    }
+    out
+}
+
+/// The one live link on `lx` to `to` once the dials have settled. Two nodes that can
+/// each dial the other cross, and the dial policy closes the loser
+/// (`mesh_dial_duplicate_link`, dialer.rs:660-665), so the first `Up` may be
+/// the loser. This follows every `Up` and `Down` and returns when exactly one
+/// link is live and a half second of virtual time brought no event. Bound:
+/// 30 s of virtual time; a crossing settles in a few in-memory round trips.
+async fn surviving_link(
+    lx: &mut mpsc::Receiver<LinkOut>,
+    c: &Cast,
+    to: &PeerRef,
+) -> AttributedLink {
+    let mut live: Vec<AttributedLink> = Vec::new();
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(500), lx.recv()).await {
+            // Every node knows every route, so the stranger also links to
+            // bob; only the links to `to` are followed.
+            Ok(Some(LinkOut::Up(u))) => {
+                if u.peer == *to {
+                    live.push(*u);
+                }
+            }
+            Ok(Some(LinkOut::Down { link, .. })) => live.retain(|l| l.link != link),
+            Ok(None) => panic!("the link stream closed"),
+            Err(_) => {
+                if live.len() == 1 {
+                    return live.pop().unwrap();
+                }
+            }
+        }
+        assert!(
+            Instant::now() < end,
+            "{} live links after 30 s: {}",
+            live.len(),
+            closes(c)
+        );
+    }
+}
+
+async fn stop(c: Cast) {
+    for m in c.meshes {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+// =================================================================== the tests
+
+/// Would catch a runtime that does not carry a call end to end: A starts, B
+/// joins, A publishes, and B is handed A's frames in order, each sealed under
+/// A's own epoch key and none under B's. When A rolls to epoch 2 and grants it,
+/// B is handed epoch 2; when A rolls to an epoch it never grants, B is handed
+/// nothing new and counts the missing key by name.
+#[tokio::test(start_paused = true)]
+async fn node_two_members_a_call_carries_the_publishers_chunks_under_the_publishers_own_epoch_key()
+{
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    let (a, b) = (&c.people[0], &c.people[1]);
+    // A starts, then B joins.
+    assert_eq!(
+        c.meshes[0]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, 0, &[0, 1]))
+            .await
+            .unwrap(),
+        JoinOutcome::Started
+    );
+    assert_eq!(
+        c.meshes[1]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, 1, &[0, 1]))
+            .await
+            .unwrap(),
+        JoinOutcome::Started
+    );
+    reaches(&c, 0, 1).await;
+    reaches(&c, 1, 0).await;
+    let sa = publish(&c, 0).await;
+    // 40 s of virtual time is 1,000 frames at 40 ms; the first needs the
+    // binding (one control tick, 250 ms) and a subscription (another).
+    let got = talk_until(&c, 0, sa, 1, 6, 40, |f| f.stream == sa).await;
+    assert!(got.len() >= 6, "B was handed A's frames");
+    for f in &got {
+        assert_eq!(f.publisher, a.s.me);
+        assert_eq!(f.epoch, 1, "sealed under the publisher's epoch key");
+        assert!(f.bytes.starts_with(b"tick-"));
+    }
+    let n: Vec<u32> = got
+        .iter()
+        .map(|f| {
+            String::from_utf8_lossy(&f.bytes[5..])
+                .parse::<u32>()
+                .unwrap()
+        })
+        .collect();
+    assert!(
+        n.windows(2).all(|w| w[1] == w[0] + 1),
+        "in order, none lost: {n:?}"
+    );
+    // B holds A's key, and A's chunks were never opened under B's own.
+    assert!(holds(b, a, 1) && holds(b, b, 1));
+    assert_eq!(count(&c.meshes[1], "call_key_not_held"), 0);
+
+    // A rolls to epoch 2 and grants it to B.
+    mint_grant(&c.people, 0, 2, &[1]).await;
+    c.meshes[0]
+        .call()
+        .unwrap()
+        .use_call_key(call_key(a, 2))
+        .unwrap();
+    let got = talk_until(&c, 0, sa, 1, 3, 40, |f| f.epoch == 2).await;
+    assert!(got.len() >= 3, "B was handed epoch 2");
+    assert!(got.iter().all(|f| f.publisher == a.s.me));
+
+    // A rolls to epoch 3 and does not grant it: B waits, by name, and is handed
+    // nothing at epoch 3.
+    mint_grant(&c.people, 0, 3, &[]).await;
+    c.meshes[0]
+        .call()
+        .unwrap()
+        .use_call_key(call_key(a, 3))
+        .unwrap();
+    let before = count(&c.meshes[1], "call_key_not_held");
+    // A negative: 6 s of virtual time (150 frames) in which nothing may
+    // arrive, far past the 250 ms a granted epoch took above.
+    let got = talk_until(&c, 0, sa, 1, 1, 6, |f| f.epoch == 3).await;
+    assert!(got.is_empty(), "no frame at an epoch B holds no key for");
+    assert!(count(&c.meshes[1], "call_key_not_held") > before);
+    assert!(!holds(b, a, 3));
+    stop(c).await;
+}
+
+/// Would catch a call that listens to a stranger: a node that is not on the
+/// roster is refused where it starts (the store says not a member, by name),
+/// and what it sends on its link to a member is counted and never handed to
+/// the host.
+#[tokio::test(start_paused = true)]
+async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name() {
+    let c = cast(
+        &["alice", "bob", "xavier"],
+        &[Some(1), None, Some(0)],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1), (0, 2)]).await;
+    let mut lx = c.meshes[2].links().unwrap();
+    // The stranger's one link to alice, once crossing dials have settled.
+    let ux = surviving_link(&mut lx, &c, &c.people[0].s.me).await;
+    for i in 0..2 {
+        assert_eq!(
+            c.meshes[i]
+                .call()
+                .unwrap()
+                .join(join_spec(&c.people, i, &[0, 1]))
+                .await
+                .unwrap(),
+            JoinOutcome::Started
+        );
+    }
+    // The stranger's own start, on a roster that lists it, is refused by its
+    // store.
+    c.people[2]
+        .table
+        .set(&c.people[2].s.me, MemberVerdict::NotMember);
+    let e = c.meshes[2]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 2, &[0, 1, 2]))
+        .await
+        .unwrap_err();
+    assert_eq!(e, CallWireError::NotAMember);
+    assert_eq!(e.token(), call_token::NOT_A_MEMBER);
+    // Its frames on its link to alice are counted there and heard by no one.
+    until("alice counts the stranger's link", 30, || async {
+        count(&c.meshes[0], call_token::LINK_NOT_ON_ROSTER) >= 1
+    })
+    .await;
+    // The send is well inside a link's lifetime: the case has used the dial,
+    // the joins and at most the 30 s `surviving_link` bound (plus its 50 ms
+    // polls) of virtual time, against the 120 s an unattributed link may live
+    // (`AdmitConfig::unattributed_ttl_ms`, admit.rs:86); this link is
+    // attributed at both ends in any case.
+    assert!(
+        !ux.frames_out.is_closed(),
+        "the stranger's link was closed before it sent: {}",
+        closes(&c)
+    );
+    ux.frames_out
+        .send(Frame::Call {
+            bytes: vec![0xC1; 48],
+        })
+        .await
+        .expect("the stranger's one live link takes its frame");
+    until("alice refuses the stranger's frame", 30, || async {
+        count(&c.meshes[0], call_token::FRAME_NO_CALL) >= 1
+    })
+    .await;
+    assert_eq!(c.meshes[0].call().unwrap().call_frames_waiting(), (0, 0));
+    // The members still hear each other.
+    reaches(&c, 0, 1).await;
+    let sa = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sa, 1, 3, 40, |f| f.stream == sa).await;
+    assert!(got.len() >= 3);
+    stop(c).await;
+}
+
+/// Would catch a call start that is refused because the store cannot say yet:
+/// with no `room_member` read the start is a named wait, not a refusal; the
+/// runtime asks again on its own timer, and when the store can answer the call
+/// starts.
+#[tokio::test(start_paused = true)]
+async fn node_on_the_real_adapters_answer_a_call_start_is_the_named_wait() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    c.people[0].table.no_read.store(true, Ordering::SeqCst);
+    let a = c.meshes[0].call().unwrap();
+    assert_eq!(
+        a.join(join_spec(&c.people, 0, &[0, 1])).await.unwrap(),
+        JoinOutcome::Waiting {
+            cause: "call_store_unavailable"
+        }
+    );
+    assert!(a.start_pending());
+    assert_eq!(
+        a.try_call_event().await,
+        Some(WireEvent::Waiting {
+            cause: "call_store_unavailable"
+        })
+    );
+    // Two of the runtime's retries pass: still a wait, never a refusal.
+    // Two retries of the runtime's 2 s timer, and a second more: a start that
+    // waits must still be waiting, which no event can show.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(a.start_pending());
+    assert_eq!(a.count(call_token::START_WAITING), 1);
+    assert_eq!(a.count(call_token::NOT_A_MEMBER), 0);
+    assert_eq!(a.count(call_token::STARTED), 0);
+    assert_eq!(a.call_reach().await.unwrap_err(), CallWireError::NoCall);
+    // The store can answer: the runtime's own retry starts the call.
+    c.people[0].table.no_read.store(false, Ordering::SeqCst);
+    // The runtime asks every 2 s: the next ask is at most 2 s away; 30 s is 15.
+    until("the waiting start starts", 30, || async {
+        !a.start_pending()
+    })
+    .await;
+    assert_eq!(a.try_call_event().await, Some(WireEvent::Started));
+    assert_eq!(a.count(call_token::STARTED), 1);
+    assert!(a.call_reach().await.is_ok());
+    stop(c).await;
+}
+
+/// Would catch a call that cannot cross a relay: A and C cannot reach each
+/// other, B can reach both and was never granted A's key. C is handed A's
+/// frames through B, B is handed none (it holds no key to open them), and C
+/// has no link to A.
+#[tokio::test(start_paused = true)]
+async fn node_three_members_the_far_member_hears_through_the_relay_that_holds_no_key() {
+    let c = cast(
+        &["alice", "bob", "carol"],
+        &[Some(1), None, Some(1)],
+        &[(0, 2)],
+        &[0, 1, 2],
+        &[(0, 1)],
+        &[true, true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1), (1, 2)]).await;
+    for i in 0..3 {
+        assert_eq!(
+            c.meshes[i]
+                .call()
+                .unwrap()
+                .join(join_spec(&c.people, i, &[0, 1, 2]))
+                .await
+                .unwrap(),
+            JoinOutcome::Started
+        );
+    }
+    reaches(&c, 0, 1).await;
+    reaches(&c, 2, 1).await;
+    let sa = publish(&c, 0).await;
+    // Carol has one reachable member (bob), so the controller has one choice.
+    // Its timers: a publisher ask every 2 s, three asks, a 3 s request timeout
+    // and a 1 s offer cadence give about 10 s; 90 s of virtual time is 9x that.
+    let got = talk_until(&c, 0, sa, 2, 5, 90, |f| f.stream == sa).await;
+    assert!(got.len() >= 5, "C was handed A's frames through B");
+    assert!(got
+        .iter()
+        .all(|f| f.publisher == c.people[0].s.me && f.epoch == 1));
+    assert_eq!(
+        c.meshes[2].call().unwrap().call_reach().await.unwrap(),
+        vec![c.people[1].s.me.clone()],
+        "C has a link to B only"
+    );
+    assert!(
+        !holds(&c.people[1], &c.people[0], 1),
+        "B holds no key of A's"
+    );
+    assert_eq!(
+        c.meshes[1].call().unwrap().call_frames_waiting(),
+        (0, 0),
+        "B was handed nothing"
+    );
+    stop(c).await;
+}

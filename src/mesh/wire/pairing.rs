@@ -298,24 +298,21 @@ impl PairingBook {
         verdict: Verdict,
     ) -> Result<Vec<PairingEvent>, PairingError> {
         let slot = self.slots.get_mut(&link).ok_or(PairingError::UnknownLink)?;
-        match slot.held.take() {
-            Some(request_id) => {
-                self.slots.remove(&link);
-                Ok(vec![PairingEvent::Decided {
-                    link,
-                    request_id: Some(request_id),
-                    verdict,
-                }])
-            }
-            None => {
-                // Kept for the request to come.
-                slot.decided = Some(verdict);
-                Ok(vec![PairingEvent::Decided {
-                    link,
-                    request_id: None,
-                    verdict,
-                }])
-            }
+        if let Some(request_id) = slot.held.take() {
+            self.slots.remove(&link);
+            Ok(vec![PairingEvent::Decided {
+                link,
+                request_id: Some(request_id),
+                verdict,
+            }])
+        } else {
+            // Kept for the request to come.
+            slot.decided = Some(verdict);
+            Ok(vec![PairingEvent::Decided {
+                link,
+                request_id: None,
+                verdict,
+            }])
         }
     }
 

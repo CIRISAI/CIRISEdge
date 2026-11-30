@@ -651,43 +651,45 @@ async fn store_port_live_a_route_carries_to_a_second_engine_record_first() {
     );
 }
 
-/// Reverse order: the route row first is a wait (never a refusal that would
-/// stop a retry), is not kept, and is admitted when offered again after the
-/// record lands.
+/// Reverse order. The statement door keeps a waiting statement: the route
+/// row first is KEPT and held (never refused, never dropped), what it waits on
+/// is the key record its `refs.head` names (read on demand, `held_reason`),
+/// and when the record lands, with NO second offer, nothing it names is
+/// missing and the row reads in force.
 #[tokio::test]
-async fn store_port_live_a_route_before_its_record_waits_then_is_admitted() {
+async fn store_port_live_a_route_before_its_record_is_kept_held_then_in_force() {
     let a = node_with_own_route(0x93).await;
     let (b, _) = open_composite(0x94).await;
-    let first = b.store.put(Arc::from(&a.route[..]), None).await;
-    println!("store_port_live CARRY route-first: route -> {first:?}");
+    let record_row = EngineRow::of_statement(&a.record)
+        .map(|r| RowId(r.0))
+        .unwrap();
     let route_row = EngineRow::of_statement(&a.route)
         .map(|r| RowId(r.0))
         .unwrap();
-    println!(
-        "store_port_live CARRY route-first: held after the wait? {} / held_reason {:?}",
-        b.store
-            .has(&b.store.id_of(&a.route).await.unwrap().unwrap().0)
-            .await
-            .unwrap(),
-        b.store.held_reason(&route_row).await.unwrap()
-    );
-    match &first {
-        Ok(PutOutcome::Refused {
-            retryable: false,
-            name,
-        }) => {
-            panic!("REFUSED (terminal) route-first: {name}")
+    let first = b.store.put(Arc::from(&a.route[..]), None).await;
+    println!("store_port_live CARRY route-first: route -> {first:?}");
+    let held_reason = b.store.held_reason(&route_row).await.unwrap();
+    let kept = b
+        .store
+        .has(&b.store.id_of(&a.route).await.unwrap().unwrap().0)
+        .await
+        .unwrap();
+    println!("store_port_live CARRY route-first: kept {kept} / held_reason {held_reason:?}");
+    assert!(kept, "a waiting statement is kept");
+    assert_eq!(
+        first.unwrap(),
+        PutOutcome::Held {
+            waiting_on: WaitKind::MissingRow(record_row)
         }
-        other => assert!(matches!(other, Ok(PutOutcome::Waiting { .. })), "{other:?}"),
-    }
+    );
+    assert_eq!(held_reason, Some(WaitKind::MissingRow(record_row)));
     let rec = b.store.put(Arc::from(&a.record[..]), None).await;
     println!("store_port_live CARRY route-first: record -> {rec:?}");
     assert!(matches!(rec, Ok(PutOutcome::Admitted)), "{rec:?}");
-    let again = b.store.put(Arc::from(&a.route[..]), None).await;
-    println!("store_port_live CARRY route-first: route again -> {again:?}");
-    assert!(
-        matches!(again, Ok(PutOutcome::Admitted | PutOutcome::AlreadyHeld)),
-        "{again:?}"
+    assert_eq!(
+        b.store.held_reason(&route_row).await.unwrap(),
+        None,
+        "nothing it names is missing now"
     );
     let ans = b
         .store
@@ -720,8 +722,9 @@ async fn store_port_live_a_route_without_a_transit_key_is_unusable() {
 use ciris_persist::ask::accord::{accord_set, AccordKind};
 
 /// What the engine's audience read says of a node's own key record and
-/// route row, observed through the adapter: never a no. (At this rev neither
-/// is placed at commons, so neither answers yes; the observation is printed.)
+/// route row, observed through the adapter: never a no. (At persist 38155d63
+/// a key record is placed at commons, so it answers yes; another node's route
+/// row is still undecided. Both are printed, not asserted.)
 #[tokio::test]
 async fn store_port_live_a_nodes_own_rows_are_never_answered_no() {
     let n = node_with_own_route(0xa0).await;
@@ -745,15 +748,19 @@ async fn store_port_live_a_nodes_own_rows_are_never_answered_no() {
     );
 }
 
-/// The genesis seat's binding is not answered by this read: a wait by a fixed
-/// token, never a no. The bundle is a signed object, also a wait.
+/// At persist 38155d63 a key record is placed at commons and a row a held,
+/// counted bundle cites is placed with the bundle (commit 0c9008b0): the
+/// genesis seat's binding and the cited key records answer YES to a stranger.
+/// Nothing is asserted about the bundle's own statements (they travel as one
+/// object; the adapter asks the engine nothing for a statement with no row id).
+/// Never a no.
 #[tokio::test]
-async fn store_port_live_the_genesis_seat_binding_is_a_wait_not_a_no() {
+async fn store_port_live_the_genesis_seat_binding_and_cited_records_may_be_received() {
     let live = open(0xa1).await;
     let dir = live.store.engine.federation_directory();
     let set = accord_set(dir.as_ref(), 64, 262_144).await.unwrap();
     let stranger = PeerRef::new("urn:test:stranger");
-    let mut seen = 0;
+    let mut yes = 0;
     for i in &set.items {
         let ans = live
             .store
@@ -761,14 +768,18 @@ async fn store_port_live_the_genesis_seat_binding_is_a_wait_not_a_no() {
             .await
             .unwrap();
         println!("store_port_live AUDIENCE {:?} -> {ans:?}", i.kind);
-        if matches!(i.kind, AccordKind::CitedBinding | AccordKind::Bundle) {
-            assert!(matches!(ans, MayReceive::Waiting(_)), "{ans:?}");
-            seen += 1;
-        }
         assert!(!matches!(ans, MayReceive::No(_)));
+        match i.kind {
+            AccordKind::CitedBinding | AccordKind::CitedRecord => {
+                assert_eq!(ans, MayReceive::Yes, "{:?}", i.kind);
+                yes += 1;
+            }
+            // Nothing is asserted about a bundle statement: a bundle travels as
+            // one object through the accord set. Observed only (printed above).
+            AccordKind::Bundle | AccordKind::AccordRow => {}
+        }
     }
-    assert!(seen >= 1, "the genesis holds a bundle or a binding");
-    assert!(live.store.counters().store_port_audience_waits >= 1);
+    assert!(yes >= 1, "the genesis holds cited rows");
 }
 
 /// With room, the accord set is the bundle first, then its cited key records
@@ -834,6 +845,11 @@ async fn store_port_live_a_bound_under_the_bundle_returns_no_partial_bundle() {
 /// A store on an engine that imports NO genesis at open, so what it holds it
 /// was handed.
 async fn open_pre_genesis(seed_byte: u8) -> Live {
+    open_pre_genesis_with_signer(seed_byte).await.0
+}
+
+/// [`open_pre_genesis`], and the composite signer the engine opened with.
+async fn open_pre_genesis_with_signer(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let seed = dir.path().join("seed.bin");
     let pqc = dir.path().join("pqc.bin");
@@ -849,13 +865,16 @@ async fn open_pre_genesis(seed_byte: u8) -> Live {
         .expect("signer"),
     );
     let dsn = format!("sqlite:///{}", dir.path().join("store.db").display());
-    let engine = Engine::with_signer_pre_genesis(signer, &dsn)
+    let engine = Engine::with_signer_pre_genesis(signer.clone(), &dsn)
         .await
         .expect("pre-genesis engine opens");
-    Live {
-        store: PersistStore::new(Arc::new(engine)),
-        dir,
-    }
+    (
+        Live {
+            store: PersistStore::new(Arc::new(engine)),
+            dir,
+        },
+        signer,
+    )
 }
 
 /// Engine A's accord set is applied, item by item in order, to an engine B
@@ -994,6 +1013,20 @@ impl ProofVerifier for NoVerifier {
     }
 }
 
+/// The 32-byte thumbprint inside an identity reference
+/// (`urn:ietf:params:oauth:ckt:sha-256:` plus its base64url).
+fn thumbprint_of(id: &str) -> [u8; 32] {
+    use base64::Engine as _;
+    let tail = id
+        .strip_prefix("urn:ietf:params:oauth:ckt:sha-256:")
+        .expect("an identity reference");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(tail)
+        .expect("base64url")
+        .try_into()
+        .expect("32 bytes")
+}
+
 /// A node on a real engine: its key, its destination, its link seed and the
 /// store the mesh runs on.
 struct RealNode {
@@ -1002,6 +1035,8 @@ struct RealNode {
     key: String,
     dest: [u8; 16],
     seed: [u8; 32],
+    /// The 32-byte thumbprint inside the node's identity reference.
+    kid: [u8; 32],
     record: Vec<u8>,
     route: Vec<u8>,
 }
@@ -1011,6 +1046,12 @@ struct RealNode {
 /// and a destination derived from its transport keys.
 async fn real_node(seed_byte: u8) -> RealNode {
     let (live, signer) = open_composite(seed_byte).await;
+    real_node_on(live, signer, seed_byte).await
+}
+
+/// [`real_node`] on an engine already opened (the key record and the route row
+/// are made by the engine's own producers).
+async fn real_node_on(live: Live, signer: Arc<LocalSigner>, seed_byte: u8) -> RealNode {
     let key = live
         .store
         .engine
@@ -1057,29 +1098,17 @@ async fn real_node(seed_byte: u8) -> RealNode {
         .unwrap_or_else(|e| panic!("publish_bind: {} / {e}", e.kind()));
     assert!(out.landed);
     let Live { store, dir: tmp } = live;
+    let kid = thumbprint_of(&key);
     RealNode {
         store: Arc::new(store),
         _dir: tmp,
         key,
         dest,
         seed: link_seed,
+        kid,
         record,
         route: out.own_voice.unwrap(),
     }
-}
-
-/// The 32-byte thumbprint inside an identity reference
-/// (`urn:ietf:params:oauth:ckt:sha-256:<base64url>`): how the reference is
-/// formed from a key thumbprint, read back. The tree has no other reader.
-fn thumbprint_of_ref(key: &str) -> [u8; 32] {
-    use base64::Engine as _;
-    let rest = key
-        .strip_prefix("urn:ietf:params:oauth:ckt:sha-256:")
-        .expect("the node key is an identity reference");
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(rest)
-        .expect("the thumbprint is base64url");
-    <[u8; 32]>::try_from(bytes.as_slice()).expect("the thumbprint is 32 bytes")
 }
 
 fn mesh_config(
@@ -1091,7 +1120,7 @@ fn mesh_config(
         store: n.store.clone(),
         layer,
         me: PeerRef::new(&n.key),
-        own_kid: thumbprint_of_ref(&n.key),
+        own_kid: n.kid,
         link_keys: NodeLinkKeys {
             transit: StaticKeySource::Seed(Zeroizing::new(n.seed)),
             onion_hop: None,
@@ -1120,6 +1149,7 @@ fn mesh_config(
         session: SessionConfig::default(),
         request_door: RequestDoorConfig::default(),
         admit: crate::mesh::admit::AdmitConfig::default(),
+        wire: crate::mesh::node::WireConfig::default(),
         signer: Arc::new(NoSigner),
         verifier: Arc::new(NoVerifier),
         own_key_record: Arc::from(&n.record[..]),
@@ -1127,6 +1157,10 @@ fn mesh_config(
             i64::try_from(now_ms()).unwrap(),
         )),
         announced: true,
+        owned: false,
+        mail_opt_out: false,
+        shaping: None,
+        layer_idle_timeout: None,
     }
 }
 
@@ -1146,18 +1180,42 @@ async fn node_one_node_starts_on_the_persist_adapter() {
     m.shutdown(Duration::from_secs(2)).await;
 }
 
-/// Two such nodes, each dialling the other. Prints the trace: each node's
-/// counters, what each store holds, and the first refusal or wait token.
-#[tokio::test]
-async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() {
-    let net = MemNet::new(2);
-    let (a, b) = (real_node(0xc1).await, real_node(0xc2).await);
-    let ma = Mesh::start(mesh_config(&a, net.node(a.dest), vec![b.dest]))
-        .await
-        .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
-    let mb = Mesh::start(mesh_config(&b, net.node(b.dest), vec![a.dest]))
-        .await
-        .unwrap_or_else(|e| panic!("b start refused: {}", e.token()));
+/// Wait, bounded, until `m` has counted every one of `tokens` at least once.
+/// Bound: 20 s. A crossing link settles for 1 s, then a session asks the store
+/// about each feed item before its first frame (about 10 asks at up to 0.3 s
+/// each in a debug build), then applies the set. The assertions that follow
+/// say what was missing if the bound passes.
+async fn accord_counted(m: &crate::mesh::node::MeshHandle, tokens: &[&str]) {
+    for _ in 0..400 {
+        let t = m.metrics_totals();
+        if tokens.iter().all(|k| t.get(*k).copied().unwrap_or(0) >= 1) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Two such nodes. Prints the trace: each node's counters, what each store
+/// holds, and the first refusal or wait token. `a_dials_b` and `b_dials_a`
+/// say who prefers whom: both true is the crossing dial.
+#[allow(clippy::too_many_lines)] // one witness, read top to bottom
+async fn two_nodes_exchange(seeds: (u8, u8), net_seed: u64, a_dials_b: bool, b_dials_a: bool) {
+    let net = MemNet::new(net_seed);
+    let (a, b) = (real_node(seeds.0).await, real_node(seeds.1).await);
+    let ma = Mesh::start(mesh_config(
+        &a,
+        net.node(a.dest),
+        if a_dials_b { vec![b.dest] } else { vec![] },
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
+    let mb = Mesh::start(mesh_config(
+        &b,
+        net.node(b.dest),
+        if b_dials_a { vec![a.dest] } else { vec![] },
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("b start refused: {}", e.token()));
     let at = i64::try_from(now_ms()).unwrap() + 1_000;
     let mut keyed = false;
     for _ in 0..100 {
@@ -1167,7 +1225,20 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The counters are read once the exchange has happened, not after a fixed
+    // sleep: a session starts after the crossing settle and asks the store
+    // about its feed before it reads its first frame.
+    for m in [&ma, &mb] {
+        accord_counted(
+            m,
+            &[
+                "mesh_accord_row_received",
+                "mesh_accord_object_received",
+                "mesh_accord_object_applied",
+            ],
+        )
+        .await;
+    }
     println!("store_port_live NODE2 keyed={keyed}");
     let (ta, tb) = (ma.metrics_totals(), mb.metrics_totals());
     println!("store_port_live NODE2 a metrics {ta:?}");
@@ -1179,6 +1250,19 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
         keyed,
         "the link keys at both ends, each attributed to the other"
     );
+    // THE END STATE first: each node's real store holds every statement of the
+    // accord set the OTHER node's store serves (the rows and the bundle's
+    // statements), read through the adapter by statement id. The store is the
+    // truth; the counters below say how it got there.
+    for (at_node, other, who) in [(&a, &b, "a"), (&b, &a, "b")] {
+        let served = other.store.accord_set(64, 262_144).await.unwrap();
+        assert!(!served.items.is_empty(), "the other serves an accord set");
+        assert!(
+            served.items.iter().any(|i| i.object_id.is_some()),
+            "and it includes the bundle"
+        );
+        holds_what_is_served(&at_node.store, &served, who).await;
+    }
     for t in [&ta, &tb] {
         assert_eq!(
             t.get("mesh_peer_no_route_after_hello")
@@ -1200,18 +1284,38 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
             t.keys().all(|k| !k.contains("refus")),
             "no refusal of any kind: {t:?}"
         );
-        // `accord_frames_to_send_first` has no production caller in this tree
-        // (only the driver's own tests call it): no accord frame goes out after
-        // the handshake. This flips when the runtime sends them first.
-        assert!(
-            t.keys().all(|k| !k.starts_with("mesh_accord_")),
-            "no post-handshake accord frame token: {t:?}"
-        );
-        // The genesis bundle has no row id, so the hello skips and COUNTS it.
-        assert!(
-            t.get("mesh_peer_accord_no_row_id").copied().unwrap_or(0) >= 1,
-            "{t:?}"
-        );
+        // The runtime sends the accord set after the handshake: its rows as
+        // Row frames and the genesis bundle whole as one object frame. Each
+        // end sends and receives them, and its REAL store keeps them: the
+        // genesis both engines already hold is `already held`, the object
+        // goes through `apply_object` and is applied. Nothing is dropped,
+        // refused, left outside the window or over a bound.
+        for token in [
+            "mesh_accord_window_opened",
+            "mesh_accord_row_sent",
+            "mesh_accord_row_received",
+            "mesh_accord_object_sent",
+            "mesh_accord_object_received",
+            "mesh_accord_object_applied",
+        ] {
+            assert!(
+                t.get(token).copied().unwrap_or(0) >= 1,
+                "{token} expected: {t:?}"
+            );
+        }
+        for token in [
+            "mesh_accord_row_not_kept",
+            "mesh_accord_row_over_bound",
+            "mesh_accord_object_dropped",
+            "mesh_accord_object_outside_window",
+            "mesh_accord_object_over_bound",
+            "mesh_accord_object_refused",
+            "mesh_accord_object_too_large",
+            "mesh_accord_unavailable",
+            "mesh_accord_truncated",
+        ] {
+            assert_eq!(t.get(token).copied().unwrap_or(0), 0, "{token}: {t:?}");
+        }
     }
     let mut feeds = Vec::new();
     for (at_node, other) in [(&a, &b), (&b, &a)] {
@@ -1240,6 +1344,176 @@ async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() 
     }
     // Nothing crossed but those: no row moved on a wait.
     assert_eq!(feeds[0], feeds[1], "both stores hold the same statements");
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// One node dials the other (no crossing link): the link keys, each reads the
+/// other's route in force, and the accord set crosses after the handshake and
+/// is applied (rows already held, the bundle through `apply_object`).
+#[tokio::test]
+async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() {
+    two_nodes_exchange((0xc1, 0xc2), 2, true, false).await;
+}
+
+/// Each node dials the other at once (a crossing link). The duplicate policy
+/// closes one link; on the merged runtime the accord set is sent once, on the
+/// link that is then closed, so none is received on the survivor (counts:
+/// accord rows/objects sent, none received, replication started once and
+/// skipped once). It fails until the runtime sends the accord set on the
+/// surviving link; it is NOT ignored and NOT weakened (the runtime owner's to
+/// fix).
+#[tokio::test]
+async fn node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set() {
+    two_nodes_exchange((0xc3, 0xc4), 3, true, true).await;
+}
+
+/// Every statement of `served` is held by `at`, byte for byte, read through
+/// the adapter: a row by `get`, and a bundle statement (a signed object, which
+/// `get` does not return: it has no row id) by `has` and by the bytes `at`'s
+/// own `accord_set` then serves under the same statement id.
+async fn holds_what_is_served(at: &PersistStore, served: &crate::store_port::AccordSet, who: &str) {
+    let mine: BTreeMap<StatementId, Arc<[u8]>> = at
+        .accord_set(64, 262_144)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| (i.statement_id, i.bytes))
+        .collect();
+    for item in &served.items {
+        assert!(
+            at.has(&item.statement_id).await.unwrap(),
+            "{who} holds every statement served ({})",
+            item.kind
+        );
+        let bytes: Arc<[u8]> = if item.object_id.is_some() {
+            mine.get(&item.statement_id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{who} serves the object statement ({})", item.kind))
+        } else {
+            at.get(&item.statement_id)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{who} reads back the row ({})", item.kind))
+                .bytes
+        };
+        assert_eq!(&*bytes, &*item.bytes, "byte for byte ({})", item.kind);
+    }
+}
+
+/// The object id of the genesis bundle a store serves in its accord set, from
+/// its own accord item (no literal).
+async fn bundle_object_id(store: &PersistStore) -> [u8; 32] {
+    let dir = store.engine.federation_directory();
+    ciris_persist::ask::accord::accord_set(dir.as_ref(), 64, 262_144)
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .find_map(|i| i.object_id)
+        .expect("the served set carries a bundle statement")
+        .0
+}
+
+/// THE STRANGER'S SET REACHES A STRANGER, end to end on real stores. A holds
+/// the baked genesis. B's engine opens PRE-GENESIS (it holds nothing; its
+/// own route reads in force without a bundle held, because with none valid
+/// there is no pinned binding), with the host anchor set to the genesis
+/// object id read off A's own accord item. B dials A. After the link keys:
+/// B's store holds every statement of A's accord set, byte for byte; B's
+/// `genesis_in_force` reports the bundle (B was rooted by A over the mesh,
+/// under its own anchor); and the counters show the rows and the object were
+/// received and applied.
+#[tokio::test]
+async fn node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh() {
+    use ciris_persist::federation::edition2::genesis::Anchor;
+    let net = MemNet::new(5);
+    let a = real_node(0xc5).await;
+    let oid = bundle_object_id(&a.store).await;
+    let (b_live, b_signer) = open_pre_genesis_with_signer(0xc6).await;
+    let Live { store, dir } = b_live;
+    let b_live = Live {
+        store: store.with_anchor(Anchor::ObjectId(oid)),
+        dir,
+    };
+    assert!(
+        in_force(&b_live.store).await.is_empty(),
+        "B holds no genesis at open"
+    );
+    let b = real_node_on(b_live, b_signer, 0xc6).await;
+    let ma = Mesh::start(mesh_config(&a, net.node(a.dest), vec![]))
+        .await
+        .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
+    let mb = Mesh::start(mesh_config(&b, net.node(b.dest), vec![a.dest]))
+        .await
+        .unwrap_or_else(|e| panic!("b (no genesis) start refused: {}", e.token()));
+    let mut keyed = false;
+    for _ in 0..100 {
+        if ma.knows_peer(&PeerRef::new(&b.key)) && mb.knows_peer(&PeerRef::new(&a.key)) {
+            keyed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Wait for the stranger to be rooted (bounded), then read the end state.
+    let mut rooted = false;
+    for _ in 0..100 {
+        if in_force(&b.store).await.contains(&oid) {
+            rooted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The store is rooted a moment before the intake counts the object.
+    accord_counted(
+        &mb,
+        &[
+            "mesh_accord_row_received",
+            "mesh_accord_object_received",
+            "mesh_accord_object_applied",
+        ],
+    )
+    .await;
+    let (ta, tb) = (ma.metrics_totals(), mb.metrics_totals());
+    println!("store_port_live STRANGER keyed={keyed} rooted={rooted}");
+    println!("store_port_live STRANGER a metrics {ta:?}");
+    println!("store_port_live STRANGER b metrics {tb:?}");
+    assert!(keyed, "the link keys at both ends");
+    // THE END STATE, first.
+    let served = a.store.accord_set(64, 262_144).await.unwrap();
+    assert!(
+        served.items.iter().any(|i| i.object_id.is_some()),
+        "A serves the bundle"
+    );
+    holds_what_is_served(&b.store, &served, "b").await;
+    assert!(
+        in_force(&b.store).await.contains(&oid),
+        "genesis_in_force on B reports the bundle: rooted by A over the mesh"
+    );
+    // Then the counters.
+    for token in ["mesh_accord_row_sent", "mesh_accord_object_sent"] {
+        assert!(
+            ta.get(token).copied().unwrap_or(0) >= 1,
+            "a {token}: {ta:?}"
+        );
+    }
+    for token in [
+        "mesh_accord_row_received",
+        "mesh_accord_object_received",
+        "mesh_accord_object_applied",
+    ] {
+        assert!(
+            tb.get(token).copied().unwrap_or(0) >= 1,
+            "b {token}: {tb:?}"
+        );
+    }
+    for t in [&ta, &tb] {
+        assert!(
+            t.keys().all(|k| !k.contains("refus")),
+            "no refusal of any kind: {t:?}"
+        );
+    }
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
@@ -1693,4 +1967,51 @@ async fn store_port_live_a_revoked_node_key_has_no_route() {
             "a revoked node key has no route: {after:?}"
         );
     }
+}
+
+/// The room state store over the sealed key-value door: two namespaces stay
+/// separate, `list` is ordered by key whatever the write order, values
+/// survive a reopen of the same file, a delete of an absent key is fine, and
+/// an empty or reserved namespace is a fault whose text names neither key nor
+/// path.
+#[tokio::test]
+async fn store_port_live_the_room_state_store_keeps_namespaces_apart_and_orders_keys() {
+    use crate::rooms::store::RoomStateStore;
+    let live = open(0xf0).await;
+    let path = live.dir.path().join("rooms-state.db");
+    {
+        let kv = SealedKv::open(&live.store, &path).await.expect("open");
+        let s: &dyn RoomStateStore = &kv;
+        s.put("rooms", b"b", b"two").await.unwrap();
+        s.put("rooms", b"a", b"one").await.unwrap();
+        s.put("rooms", b"c", b"three").await.unwrap();
+        s.put("other", b"a", b"elsewhere").await.unwrap();
+        s.delete("rooms", b"never-written").await.unwrap();
+    }
+    let kv = SealedKv::open(&live.store, &path).await.expect("reopen");
+    let s: &dyn RoomStateStore = &kv;
+    assert_eq!(
+        s.get("rooms", b"a").await.unwrap().as_deref(),
+        Some(&b"one"[..])
+    );
+    assert_eq!(
+        s.get("other", b"a").await.unwrap().as_deref(),
+        Some(&b"elsewhere"[..])
+    );
+    assert_eq!(s.get("rooms", b"missing").await.unwrap(), None);
+    let all = s.list("rooms", b"").await.unwrap();
+    assert_eq!(
+        all.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()],
+        "ordered by key, not by write order"
+    );
+    assert_eq!(s.list("other", b"").await.unwrap().len(), 1);
+    assert_eq!(s.list("rooms", b"b").await.unwrap().len(), 1);
+    s.delete("rooms", b"b").await.unwrap();
+    assert_eq!(s.get("rooms", b"b").await.unwrap(), None);
+    let empty = s.put("", b"secret-key-bytes", b"v").await.unwrap_err();
+    assert_eq!(empty.0, "sealed_kv_invalid_namespace");
+    let reserved = s.get("__verifier__", b"k").await.unwrap_err();
+    assert_eq!(reserved.0, "sealed_kv_invalid_namespace");
+    assert!(!reserved.0.contains("rooms-state"), "no path in the text");
 }

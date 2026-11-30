@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "ciris-edge"
-version = "45.3.1"
+version = "47.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -773,8 +773,8 @@ source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.2.2#08028c41a
 
 [[package]]
 name = "ciris-kernel"
-version = "0.5.2"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.5.2#522ac1fa5516390c0e147e0cff7763530c307a78"
+version = "0.5.3"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.5.3#bf07825af635bda9a81553299d92e22b684c417e"
 
 [[package]]
 name = "ciris-keyring"
@@ -815,14 +815,14 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "61.4.2"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=654434de6e0e65707f0b53a8923c360a4320fa0c#654434de6e0e65707f0b53a8923c360a4320fa0c"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=38155d63dd36e1147d9fb8e659d7b5106e0c8fc4#38155d63dd36e1147d9fb8e659d7b5106e0c8fc4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
  "ciris-crypto",
  "ciris-kernel 0.2.2",
- "ciris-kernel 0.5.2",
+ "ciris-kernel 0.5.3",
  "ciris-keyring",
  "ciris-verify-core",
  "ed25519-dalek",

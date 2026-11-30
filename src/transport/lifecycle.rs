@@ -16,16 +16,16 @@
 //!   (<https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app>).
 //!
 //! So the host (CIRISServer's native module) calls `enter_background(deadline)`
-//! → [`Edge::suspend`](crate::Edge::suspend) and `enter_foreground()` →
-//! [`Edge::resume`](crate::Edge::resume). While suspended, edge holds no
+//! → `Edge::suspend` and `enter_foreground()` →
+//! `Edge::resume`. While suspended, edge holds no
 //! socket, link or listener and runs no edge task; resume brings the node back
 //! to replicating.
 //!
 //! # Design (leviculum v0.33 — leviculum#90)
 //!
-//! 1. **Refuse sends.** Every send through the [`Transport`](super::Transport)
+//! 1. **Refuse sends.** Every send through the `Transport`
 //!    surface, and every dial task, fails with
-//!    [`TransportError::Suspended`](super::TransportError::Suspended); a send
+//!    `TransportError::Suspended`; a send
 //!    already in flight is cancelled with the same error (its future is
 //!    dropped — sends are cancel-safe, CIRISEdge#853). The replication
 //!    scheduler treats `Suspended` as "skip quietly, no backoff".
@@ -53,8 +53,8 @@
 //! (`spawn_interface`, `spawn_rnode_channel_interface` — a host-attached
 //! radio); the host re-attaches it after resume.
 //!
-//! Edge's own background loops (the sweeps, the blackhole pruner) are stopped by [`Edge::suspend`](crate::Edge::suspend)
-//! and respawned by resume, through [`PausableTasks`].
+//! Edge's own background loops (the sweeps, the blackhole pruner) are stopped by `Edge::suspend`
+//! and respawned by resume, through `PausableTasks`.
 
 use std::future::Future;
 #[cfg(feature = "_reticulum-module")]
@@ -70,7 +70,7 @@ use tokio::sync::watch;
 #[cfg(feature = "_reticulum-module")]
 use super::TransportError;
 
-/// What [`suspend`](crate::Edge::suspend) left behind, measured when it
+/// What `suspend` left behind, measured when it
 /// returned (quiescent, or at its deadline).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SuspendReport {
@@ -320,7 +320,7 @@ struct Pausable {
     running: Option<tokio::task::AbortHandle>,
 }
 
-/// Background loops an [`Edge`](crate::Edge) can stop on suspend and spawn
+/// Background loops an `Edge` can stop on suspend and spawn
 /// again on resume: each is registered with the closure that spawns it.
 #[derive(Default)]
 pub(crate) struct PausableTasks {

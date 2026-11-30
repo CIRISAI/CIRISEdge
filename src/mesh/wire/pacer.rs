@@ -1,7 +1,7 @@
 //! The pacer and the budget, connected for the runtime: one [`Pacer`] per link.
 //!
 //! Each link has its own class queues and its own budget ([`Pacer`] over
-//! [`BudgetCore`](crate::mesh::budget::BudgetCore)). What a link rides on comes
+//! [`BudgetCore`]). What a link rides on comes
 //! from [`LinkProfile`] (`LinkLayer::link_profile`), read when the link comes
 //! up and again whenever its path changes:
 //!
@@ -762,7 +762,7 @@ mod tests {
         // One claimed link: min(R x 2, claim) = the claim.
         let l = p.on_tick(200, None).expect("changed");
         assert_eq!(l.rate_bps, Some(100_000));
-        assert_eq!(l.floor_bps, 10_000_u64.max(8_000), "floor of 100 kbit/s");
+        assert_eq!(l.floor_bps, 10_000_u64, "floor of 100 kbit/s");
         assert_eq!(p.on_tick(300, None), None);
         // A second link with no rate in force: the node is unpaced.
         p.on_link_up(300, L2, prof(None)).unwrap();

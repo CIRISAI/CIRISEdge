@@ -75,7 +75,9 @@ pub const TOKEN_ADVERTISE_WAITING: &str = "mesh_advertise_waiting";
 pub const TOKEN_ADVERTISE_REWIND: &str = "mesh_advertise_rewind";
 /// Count: a `Row` arrived that this session had not wanted.
 pub const TOKEN_ROW_UNSOLICITED: &str = "mesh_row_unsolicited";
-/// Count: a `Row` with the same id and the same bytes as one being applied.
+/// Count: a `Row` with the same id and the same bytes as one being applied, or
+/// a late second copy of a row this session already took (the peer served two
+/// Wants for it). Not a fault and not unsolicited.
 pub const TOKEN_ROW_DUPLICATE: &str = "mesh_row_duplicate";
 /// Count: a `Row` with the same id and different bytes; both go to the store.
 pub const TOKEN_ROW_HEADER_VARIANT: &str = "mesh_row_header_variant";
@@ -188,6 +190,9 @@ pub const TOKEN_ACCORD_BUDGET_STATEMENTS: &str = "mesh_accord_budget_statements"
 /// Count: an accord frame from an unattributed link dropped because the
 /// node-wide budget for buffered accord bytes was spent.
 pub const TOKEN_ACCORD_BUDGET_BYTES: &str = "mesh_accord_budget_bytes";
+/// Count: a held-check answer arrived for an intake the session no longer holds
+/// (its window was cleared first).
+pub const TOKEN_ACCORD_INTAKE_ORPHAN: &str = "mesh_accord_intake_orphan";
 /// Count: an accord `Object` frame arrived in the first-frames window and was
 /// handed to the store's `apply_object`.
 pub const TOKEN_ACCORD_OBJECT_RECEIVED: &str = "mesh_accord_object_received";
@@ -200,12 +205,19 @@ pub const TOKEN_ACCORD_OBJECT_REFUSED: &str = "mesh_accord_object_refused";
 pub const TOKEN_ACCORD_OBJECT_DROPPED: &str = "mesh_accord_object_dropped";
 /// Count: an accord object past the window's bounds was dropped.
 pub const TOKEN_ACCORD_OBJECT_OVER_BOUND: &str = "mesh_accord_object_over_bound";
+/// Count: the store answered for an accord object the session no longer
+/// holds (the window was cleared first).
+pub const TOKEN_ACCORD_OBJECT_ORPHAN_ANSWER: &str = "mesh_accord_object_orphan_answer";
 /// Count: an `Object` frame outside the first-frames window was dropped.
 pub const TOKEN_ACCORD_OBJECT_OUTSIDE_WINDOW: &str = "mesh_accord_object_outside_window";
 /// Count: a `Have` carried a class byte above 2; it was read as 2.
 pub const TOKEN_HAVE_CLASS_UNKNOWN: &str = "mesh_have_class_unknown";
 /// Count: a frame that is not part of replication reached the session.
 pub const TOKEN_FRAME_IGNORED: &str = "mesh_frame_not_replication";
+
+/// Most ids whose row was lately taken that a session remembers, to tell a
+/// late second copy from an unsolicited row.
+const MAX_RECENT_ROWS: usize = 1_024;
 
 /// Most accord objects (and waiting accord rows) a session buffers in the
 /// first-frames window. Their bytes are already inside the accord bound.
@@ -648,6 +660,10 @@ pub struct PeerSession {
     readv_due: u64,
     readv_interval: u64,
     in_pass: bool,
+    /// Ids whose row this session took lately, so a late second copy is a
+    /// duplicate, not an unsolicited row. Bounded.
+    recent_rows: BTreeSet<StatementId>,
+    recent_order: VecDeque<StatementId>,
     /// Repeating passes begun on this session, ever.
     passes_run: u64,
     /// The single-feed pass (a store with no per-class feed): the cursor when
@@ -741,6 +757,8 @@ impl PeerSession {
             readv_due: 0,
             readv_interval: 0,
             in_pass: false,
+            recent_rows: BTreeSet::new(),
+            recent_order: VecDeque::new(),
             passes_run: 0,
             single_floor: None,
             single_floor_next: None,
@@ -1781,6 +1799,19 @@ impl PeerSession {
         }
     }
 
+    /// Remember that this session took the row for `id`, so a late second copy
+    /// is recognised. The memory is bounded; the oldest is forgotten first.
+    fn note_recent_row(&mut self, id: StatementId) {
+        if self.recent_rows.insert(id) {
+            self.recent_order.push_back(id);
+        }
+        while self.recent_order.len() > MAX_RECENT_ROWS {
+            if let Some(old) = self.recent_order.pop_front() {
+                self.recent_rows.remove(&old);
+            }
+        }
+    }
+
     fn on_row(
         &mut self,
         row_id: frame::RowId,
@@ -1790,6 +1821,13 @@ impl PeerSession {
     ) {
         let id = from_wire(&statement_id);
         let Some(w) = self.wanted.get_mut(&id) else {
+            // A second copy of a row already taken (two Wants were served: the
+            // first row was slow and the want timer sent another) is a
+            // duplicate, not unsolicited.
+            if self.recent_rows.contains(&id) {
+                count(a, TOKEN_ROW_DUPLICATE);
+                return;
+            }
             self.on_accord_row(row_id, id, statement, a);
             return;
         };
@@ -1801,6 +1839,7 @@ impl PeerSession {
             count(a, TOKEN_ROW_HEADER_VARIANT);
         }
         w.applying.push(Arc::clone(statement));
+        self.note_recent_row(id);
         a.push(Action::CountBy {
             token: TOKEN_ROW_RECEIVED,
             n: 1,
@@ -1849,7 +1888,7 @@ impl PeerSession {
                 id,
                 bytes: Arc::clone(statement),
             },
-            vec![Arc::clone(statement)],
+            std::slice::from_ref(statement),
             reserved,
             a,
         );
@@ -1894,7 +1933,7 @@ impl PeerSession {
                 id: ObjectId(object_id.0),
                 statements: statements.to_vec(),
             },
-            statements.to_vec(),
+            statements,
             reserved,
             a,
         );
@@ -1947,7 +1986,7 @@ impl PeerSession {
     fn start_intake(
         &mut self,
         item: IntakeItem,
-        statements: Vec<Arc<[u8]>>,
+        statements: &[Arc<[u8]>],
         reserved: usize,
         a: &mut Vec<Action>,
     ) {
@@ -1986,6 +2025,7 @@ impl PeerSession {
         a: &mut Vec<Action>,
     ) {
         let Some((pos, idx)) = self.intake_pos(token) else {
+            count(a, TOKEN_ACCORD_INTAKE_ORPHAN);
             return;
         };
         if self.accord_intakes[pos].held[idx].is_some() {
@@ -2004,6 +2044,7 @@ impl PeerSession {
 
     fn on_accord_has(&mut self, token: u64, has: bool, a: &mut Vec<Action>) {
         let Some((pos, idx)) = self.intake_pos(token) else {
+            count(a, TOKEN_ACCORD_INTAKE_ORPHAN);
             return;
         };
         if self.accord_intakes[pos].held[idx].is_some() {
@@ -2206,6 +2247,10 @@ impl PeerSession {
 
     fn on_applied_object(&mut self, id: ObjectId, outcome: &PutOutcome, a: &mut Vec<Action>) {
         let Some(pos) = self.accord_objs.iter().position(|o| o.id == id) else {
+            // An answer for an object this session no longer holds (its link
+            // went down and the window was cleared). Counted, so a missing
+            // `applied` can be told from a store that never answered.
+            count(a, TOKEN_ACCORD_OBJECT_ORPHAN_ANSWER);
             return;
         };
         let kept = matches!(
@@ -4845,10 +4890,11 @@ mod tests {
             while i < all.len() {
                 match all[i].clone() {
                     Action::AccordIdOf { token, .. } => {
-                        let sid = StatementId([n as u8; 32]);
+                        let nb = u8::try_from(n).unwrap();
+                        let sid = StatementId([nb; 32]);
                         let more = s.on(Event::AccordIdOf {
                             token,
-                            ids: Some((sid, RowId([n as u8; 32]))),
+                            ids: Some((sid, RowId([nb; 32]))),
                         });
                         all.extend(more);
                     }
@@ -4891,9 +4937,10 @@ mod tests {
             s.on(Event::LinkUp { now_ms: 0 });
             // One object of 200 KiB; the store never answers, so it stays
             // buffered.
+            let kb = u8::try_from(k).unwrap();
             let f = Frame::Object {
-                object_id: frame::ObjectId([k as u8; 32]),
-                statements: vec![Arc::from(vec![k as u8; 200 * 1024])],
+                object_id: frame::ObjectId([kb; 32]),
+                statements: vec![Arc::from(vec![kb; 200 * 1024])],
             };
             let acts = s.on(Event::Frame {
                 frame: &f,
@@ -5147,5 +5194,120 @@ mod tests {
         assert_eq!(counted(&seen, TOKEN_SERVE_NO), 1);
         assert_eq!(counted(&seen, TOKEN_SERVE_WAITING), 1);
         assert_eq!(counted(&seen, TOKEN_ROW_SERVED), 0);
+    }
+
+    /// On a slow link the peer re-advertises an id (a pass, or the fresh-page
+    /// repeat) before its row lands. A Have for an id with an OUTSTANDING Want
+    /// sends no second Want, and if two rows do arrive (the session's own timer
+    /// re-wanted a slow row) the second is a duplicate, not unsolicited.
+    /// Property: NoAdvertisedRowAbandoned (a re-advertise causes no extra Want).
+    #[test]
+    fn a_re_advertised_id_with_a_want_outstanding_sends_no_second_want_and_a_late_copy_is_a_duplicate(
+    ) {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let id = StatementId([5; 32]);
+        let wid = frame::StatementId([5; 32]);
+        let have = Frame::Have {
+            entries: vec![frame::HaveEntry { id: wid, class: 2 }],
+        };
+        let wants = |acts: &[Action]| {
+            acts.iter()
+                .filter(|a| matches!(a, Action::SendClassed { frame: Frame::Want { ids }, .. } if ids.contains(&wid)))
+                .count()
+        };
+        let mut acts = s.on(Event::Frame {
+            frame: &have,
+            now_ms: 1,
+        });
+        acts.extend(s.on(Event::Held {
+            statement_id: id,
+            has: false,
+        }));
+        assert_eq!(wants(&acts), 1, "the first Have is wanted");
+        // The row is slow. The peer re-advertises the same id twice.
+        for t in [2u64, 3] {
+            let acts = s.on(Event::Frame {
+                frame: &have,
+                now_ms: t,
+            });
+            assert_eq!(wants(&acts), 0, "no second Want for an id in flight");
+            assert!(
+                !acts.iter().any(|a| matches!(a, Action::Has { .. })),
+                "and no new store check: it is already known"
+            );
+        }
+        // The row lands and is taken.
+        let row = Frame::Row {
+            row_id: frame::RowId([6; 32]),
+            statement_id: wid,
+            statement: Arc::from(&b"slow row"[..]),
+        };
+        let acts = s.on(Event::Frame {
+            frame: &row,
+            now_ms: 4,
+        });
+        assert!(acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+        s.on(Event::Applied {
+            statement_id: id,
+            outcome: PutOutcome::Admitted,
+        });
+        // A late second copy (two Wants were served) is a duplicate, not
+        // unsolicited and not applied.
+        let acts = s.on(Event::Frame {
+            frame: &row,
+            now_ms: 5,
+        });
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_ROW_DUPLICATE
+        }));
+        assert!(!acts.contains(&Action::Count {
+            token: TOKEN_ROW_UNSOLICITED
+        }));
+        assert!(!acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+    }
+
+    /// With the store's newer door a bundle that arrives before its cited rows
+    /// is KEPT (answered Held) and completes by itself. That is applied, like a
+    /// Held row: counted once, never offered again, and not dropped at the
+    /// window's end. Property: AccordReachesAStranger.
+    #[test]
+    fn an_object_answered_held_is_counted_applied_once_and_never_offered_again() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let f = object_frame(7, &[b"bundle"]);
+        offer(&mut s, &f, 1);
+        let held = PutOutcome::Held {
+            waiting_on: crate::store_port::WaitKind::MissingRow(RowId([9; 32])),
+        };
+        let acts = s.on(Event::AppliedObject {
+            object_id: ObjectId([7; 32]),
+            outcome: held,
+        });
+        assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_APPLIED), 1);
+        // A row is admitted later: the object is not offered again.
+        offer(&mut s, &accord_row(1, 20), 2);
+        let mut id1 = [0u8; 32];
+        id1[..4].copy_from_slice(&1u32.to_be_bytes());
+        let acts = s.on(Event::Applied {
+            statement_id: StatementId(id1),
+            outcome: PutOutcome::Admitted,
+        });
+        assert!(!acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+        // The window ends: no final offer and no drop.
+        let have = Frame::Have { entries: vec![] };
+        let acts = s.on(Event::Frame {
+            frame: &have,
+            now_ms: 3,
+        });
+        assert!(!acts.iter().any(|a| matches!(a, Action::ApplyObject { .. })));
+        assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_DROPPED), 0);
+        // A stray second answer is orphaned, not a second applied.
+        let acts = s.on(Event::AppliedObject {
+            object_id: ObjectId([7; 32]),
+            outcome: PutOutcome::Admitted,
+        });
+        assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_APPLIED), 0);
+        assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_ORPHAN_ANSWER), 1);
     }
 }
