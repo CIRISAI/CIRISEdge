@@ -59,7 +59,7 @@
 //!
 //! ```ignore
 //! pub async fn dial_contact_code(&self, code: &ContactCode) -> Result<LinkHandle, DialError>
-//!   // = self.anchors.dial_contact_code(&*layer, &*store, code, now_ms).await
+//!   // = self.anchors.dial_contact_code(&*layer, &*store, code, now_ms, clock.wall_ms()).await
 //!   //   .map(|d| d.link)
 //! pub fn code_dial_notices(&self) -> Vec<CodeDialNotice>   // = anchors.take_notices()
 //! ```
@@ -132,6 +132,8 @@ pub const MAX_NOTICES: usize = 256;
 pub const WAIT_HINTS: &str = "mesh_code_dial_waiting_hints";
 /// The dial waits: the code carries no keys and the node's route is not held.
 pub const WAIT_ROUTE: &str = "mesh_code_dial_waiting_route";
+/// The dial waits: several bindings contest the node's route.
+pub const WAIT_ROUTE_CONTESTED: &str = "mesh_code_dial_route_contested";
 /// A dial holds: the store waits on rows.
 pub const WAIT_ROWS: &str = "mesh_anchor_waiting_rows";
 /// A dial holds: the store cannot answer now.
@@ -408,7 +410,8 @@ impl CodeAnchors {
         lock(&self.state).dials.remove(&link);
     }
 
-    /// Dial a contact code.
+    /// Dial a contact code. `wall_ms` is the caller's POSIX wall time in ms,
+    /// stated for the store's route read (`Clock::wall_ms()` in the runtime).
     ///
     /// # Errors
     /// [`DialError::Waiting`] with a named wait when the store cannot yet give
@@ -423,6 +426,7 @@ impl CodeAnchors {
         store: &dyn StorePort,
         code: &ContactCode,
         now_ms: u64,
+        wall_ms: i64,
     ) -> Result<Dialled, DialError> {
         if lock(&self.state).dials.len() >= self.cfg.max_dials {
             return Err(DialError::Refused(TOO_MANY));
@@ -440,14 +444,21 @@ impl CodeAnchors {
                 };
                 (dest, Some(k))
             }
-            None => match store.node_route(&hints.node).await {
-                Ok(Some(r)) => (
+            None => match store.node_route(&hints.node, wall_ms).await {
+                Ok(RouteAnswer::Usable { route, .. }) => (
                     Destination {
-                        hash: r.destination_hash,
+                        hash: route.destination_hash,
                     },
                     None,
                 ),
-                Ok(None) | Err(PortError::Unavailable(_)) => return Err(self.wait(WAIT_ROUTE)),
+                // No route held, several bindings contest it, or the store
+                // cannot say yet: each is a named wait (the route may arrive
+                // or resolve), never a refusal.
+                Ok(RouteAnswer::NoRoute | RouteAnswer::Waiting(_))
+                | Err(PortError::Unavailable(_)) => return Err(self.wait(WAIT_ROUTE)),
+                Ok(RouteAnswer::Contested(_)) => return Err(self.wait(WAIT_ROUTE_CONTESTED)),
+                // A route is in force but cannot be dialled: no route to wait for.
+                Ok(RouteAnswer::Unusable(token)) => return Err(DialError::Refused(token)),
                 Err(PortError::Corrupt(_)) => return Err(DialError::Refused(STORE_CORRUPT)),
             },
         };
@@ -709,6 +720,7 @@ mod tests {
 
     const T0: u64 = 1_000;
     const HS: u64 = 10_000;
+    const WALL: i64 = 1_700_000_000_000;
 
     fn code() -> ContactCode {
         ContactCode::new(b"node-code-of-bob")
@@ -804,7 +816,7 @@ mod tests {
         );
         let d = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, WALL)
             .await
             .expect("dialled");
         d.link
@@ -823,7 +835,7 @@ mod tests {
         );
         let d = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, WALL)
             .await
             .unwrap();
         assert!(d.keyed_dial);
@@ -846,7 +858,7 @@ mod tests {
             .program_hints(code(), hints(identity_of(&other), Some(ContactKind::Node)));
         let e = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, WALL)
             .await
             .unwrap_err();
         assert_eq!(e, DialError::Refused(NO_DESTINATION));
@@ -865,7 +877,7 @@ mod tests {
         w.store.set_node_route(bob(), route([2; 16]));
         let d = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, WALL)
             .await
             .unwrap();
         assert!(!d.keyed_dial);
@@ -880,7 +892,7 @@ mod tests {
         // Nothing programmed: the hints are unavailable.
         let e = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, WALL)
             .await
             .unwrap_err();
         assert_eq!(e, DialError::Waiting(WAIT_HINTS));
@@ -890,7 +902,7 @@ mod tests {
             .program_hints(code(), hints(Box::new([0; 64]), None));
         let e = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, WALL)
             .await
             .unwrap_err();
         assert_eq!(e, DialError::Waiting(WAIT_ROUTE));
@@ -1063,14 +1075,14 @@ mod tests {
     #[tokio::test]
     async fn the_owner_check_of_a_user_code_refuses_by_name_and_a_node_code_has_none() {
         for token in [CODE_OWNER_MISMATCH, CODE_OWNER_BINDING_NOT_FOR_NODE] {
-            let mut w = world();
+            let w = world();
             w.store.program_hints(
                 code(),
                 hints(identity_of(&keys_b()), Some(ContactKind::User)),
             );
             let link = w
                 .hook
-                .dial_contact_code(&*w.a, &w.store, &code(), T0)
+                .dial_contact_code(&*w.a, &w.store, &code(), T0, WALL)
                 .await
                 .unwrap()
                 .link;
@@ -1095,14 +1107,14 @@ mod tests {
             assert_eq!(w.store.owner_calls().len(), 1);
         }
         // An admitted owner settles.
-        let mut w = world();
+        let w = world();
         w.store.program_hints(
             code(),
             hints(identity_of(&keys_b()), Some(ContactKind::User)),
         );
         let link = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, WALL)
             .await
             .unwrap()
             .link;
@@ -1175,7 +1187,7 @@ mod tests {
         let link = dialled(&mut w).await;
         let e = w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, WALL)
             .await
             .unwrap_err();
         assert_eq!(e, DialError::Refused(TOO_MANY));
@@ -1183,7 +1195,7 @@ mod tests {
         assert!(w.hook.is_empty());
         assert!(w
             .hook
-            .dial_contact_code(&*w.a, &w.store, &code(), T0)
+            .dial_contact_code(&*w.a, &w.store, &code(), T0, WALL)
             .await
             .is_ok());
     }
