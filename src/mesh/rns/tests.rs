@@ -68,16 +68,24 @@ async fn pair() -> Pair {
 
 /// [`pair`] with an idle timeout on both nodes.
 async fn pair_with_idle(idle: Option<Duration>) -> Pair {
+    pair_with(|ca, cb| {
+        if let Some(i) = idle {
+            cb.idle_timeout = i;
+            ca.idle_timeout = i;
+        }
+    })
+    .await
+}
+
+/// [`pair`] with the two configs (`a`'s, `b`'s) adjusted first.
+async fn pair_with(adjust: impl FnOnce(&mut RnsConfig, &mut RnsConfig)) -> Pair {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let port = free_port();
     let (mut cb, mut ca) = (
         config(db.path(), Some(port), None),
         config(da.path(), None, Some(port)),
     );
-    if let Some(i) = idle {
-        cb.idle_timeout = i;
-        ca.idle_timeout = i;
-    }
+    adjust(&mut ca, &mut cb);
     let b = RnsLink::new(cb).await.unwrap();
     let a = RnsLink::new(ca).await.unwrap();
     let ea = a.take_events().unwrap();
@@ -582,4 +590,200 @@ async fn a_control_plane_overflow_runs_a_reconciliation_pass_at_once() {
         "the pass ran and saw the link gone"
     );
     assert_eq!(p.a.counters().control_overflow, 1);
+}
+
+/// H12, test 19: a dial whose link-established event is lost still reports the
+/// link up, as the initiator, with the dialled destination, exactly once.
+/// Catches an `Up` that depends on an event a full control plane can drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_whose_established_event_is_lost_still_reports_up_as_the_initiator() {
+    let mut p = pair().await;
+    p.a.inner.swallow_established.store(true, Ordering::Relaxed);
+    let la =
+        p.a.dial(&Destination {
+            hash: p.b.own_destination(),
+        })
+        .await
+        .expect("dial");
+    let up = wait_for(&mut p.ea, "Up at a", |e| match e {
+        LinkEvent::Up {
+            link,
+            initiator,
+            peer_destination,
+        } => Some((link, initiator, peer_destination)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(up, (la, true, Some(p.b.own_destination())));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), p.ea.recv())
+            .await
+            .is_err(),
+        "exactly one Up"
+    );
+}
+
+/// H12 / F5, test 20: a dial whose establishment retried under a new wire id
+/// gives exactly one handle and one `Up`. The table maps a link under either
+/// id to its one record, in every order the events and the dial can meet.
+#[test]
+fn a_link_named_by_two_ids_is_one_record_in_every_order() {
+    let (connect, wire) = (LinkId::new([1; 16]), LinkId::new([2; 16]));
+    let dest = [9u8; 16];
+    // An event under the connect id came first.
+    let mut t = Table::default();
+    let early = t.ensure(connect);
+    let h = t.register_dialled(connect, wire, dest);
+    assert_eq!(h, early);
+    assert_eq!(t.by_handle.len(), 1);
+    assert_eq!(t.by_id.get(&wire), Some(&h));
+    assert_eq!(t.by_id.get(&connect), Some(&h));
+    assert_eq!(t.by_handle[&h].initiator, Some(true));
+    assert_eq!(t.by_handle[&h].peer_destination, Some(dest));
+    // An event under the wire id came first.
+    let mut t = Table::default();
+    let early = t.ensure(wire);
+    assert_eq!(t.register_dialled(connect, wire, dest), early);
+    assert_eq!(t.by_handle.len(), 1);
+    // Both ids already had records: one survives.
+    let mut t = Table::default();
+    let _old = t.ensure(connect);
+    let new = t.ensure(wire);
+    assert_eq!(t.register_dialled(connect, wire, dest), new);
+    assert_eq!(t.by_handle.len(), 1);
+    // The dial came first.
+    let mut t = Table::default();
+    let h = t.register_dialled(connect, wire, dest);
+    assert_eq!(t.ensure(connect), h);
+    assert_eq!(t.ensure(wire), h);
+    // Removing by either id forgets both.
+    assert_eq!(t.remove(&connect), Some(h));
+    assert!(t.by_id.is_empty() && t.by_handle.is_empty());
+}
+
+/// H12 / F5, test 20, live: after a real dial, an established event under the
+/// link's id is not a second `Up`, and there is one record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_established_event_after_a_dial_is_not_a_second_up() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    let id = id_of(&p.a, la);
+    for _ in 0..2 {
+        p.a.inner
+            .handle(NodeEvent::LinkEstablished {
+                link_id: id,
+                is_initiator: true,
+                destination_hash: DestinationHash::new(p.b.own_destination()),
+            })
+            .await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), p.ea.recv())
+            .await
+            .is_err(),
+        "no second Up"
+    );
+    assert_eq!(lock(&p.a.inner.table).by_handle.len(), 1);
+}
+
+/// H12, test 26: a dial with a path held waits thirty seconds, and one with no
+/// path seeks for three and then waits five; with no identity it is
+/// unreachable at once. Catches a flat timeout (10 s everywhere).
+#[test]
+fn the_dial_waits_as_long_as_the_path_warrants() {
+    let t = DialTimeouts {
+        with_path: Duration::from_secs(30),
+        no_path: Duration::from_secs(5),
+        seek: Duration::from_secs(3),
+    };
+    assert_eq!(t.plan(false, true), DialPlan::Unreachable);
+    assert_eq!(t.plan(false, false), DialPlan::Unreachable);
+    assert_eq!(t.plan(true, true), DialPlan::Dial(Duration::from_secs(30)));
+    assert_eq!(t.plan(true, false), DialPlan::SeekFirst);
+    assert_eq!(t.after_seek(false), Duration::from_secs(5));
+    assert_eq!(t.after_seek(true), Duration::from_secs(30));
+    let c = RnsConfig::new(
+        RnsIdentity::File {
+            path: PathBuf::from("x"),
+        },
+        "a",
+        &["b"],
+    );
+    assert_eq!(
+        (
+            c.dial_timeout_with_path,
+            c.dial_timeout_no_path,
+            c.path_seek_budget
+        ),
+        (t.with_path, t.no_path, t.seek)
+    );
+}
+
+/// H12, test 26: one path request per destination per twenty seconds, the wait
+/// behind an ask in flight is what is left of its budget, behind an old
+/// unanswered ask none, and the memo is bounded.
+#[test]
+fn a_path_is_asked_for_once_per_twenty_seconds_and_the_memo_is_bounded() {
+    let budget = Duration::from_secs(3);
+    let d = [7u8; 16];
+    let t0 = Instant::now();
+    let mut m = PathSeeks::default();
+    let first = m.claim(d, t0, budget);
+    assert_eq!(
+        first,
+        SeekClaim {
+            ask: true,
+            wait: budget
+        }
+    );
+    let behind = m.claim(d, t0 + Duration::from_secs(1), budget);
+    assert_eq!(
+        behind,
+        SeekClaim {
+            ask: false,
+            wait: Duration::from_secs(2)
+        }
+    );
+    let old = m.claim(d, t0 + Duration::from_secs(10), budget);
+    assert_eq!(
+        old,
+        SeekClaim {
+            ask: false,
+            wait: Duration::ZERO
+        }
+    );
+    let again = m.claim(d, t0 + Duration::from_secs(20), budget);
+    assert!(again.ask, "twenty seconds on, it is asked again");
+    // Bounded: a flood of destinations never grows the memo past its cap.
+    let mut m = PathSeeks::default();
+    for i in 0..(PATH_SEEK_TRACKED * 3) {
+        let mut dest = [0u8; 16];
+        dest[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        m.claim(dest, t0 + Duration::from_millis(i as u64), budget);
+        assert!(m.len() <= PATH_SEEK_TRACKED);
+    }
+    assert!(!m.is_empty());
+}
+
+/// H12, test 26, live: with a path held, a dial to a peer that never answers
+/// waits the WITH-PATH bound, not a flat one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_with_a_path_held_waits_the_with_path_bound() {
+    let p = pair_with(|ca, _| {
+        ca.dial_timeout_with_path = Duration::from_millis(1_500);
+        ca.dial_timeout_no_path = Duration::from_millis(100);
+    })
+    .await;
+    let dest = p.b.own_destination();
+    assert!(p.a.inner.node.has_path(&DestinationHash::new(dest)));
+    p.b.shutdown().await;
+    let started = Instant::now();
+    let e = p.a.dial(&Destination { hash: dest }).await.unwrap_err();
+    let took = started.elapsed();
+    assert_eq!(e, LinkError::DialTimeout);
+    assert!(
+        took >= Duration::from_millis(1_400),
+        "waited the with-path bound, not the no-path one ({took:?})"
+    );
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }
