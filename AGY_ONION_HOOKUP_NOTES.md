@@ -126,8 +126,11 @@ adapter needs:
 
 - `onion_relays`: per node in force at `at_ms`, from its route row and the fold: destination hash,
   seat, conferred relay standing, row live, announced, owner-bound under a bundle root, the
+  owner and whether its age from the witnessed head meets the threshold (`owner_aged`), the
   `onion_relay` opt-out marker, `onion_hop_xwing_pubkey` (1,216 bytes) and
-  `transit_xwing_pubkey`. Persist names no such read at this pin.
+  `transit_xwing_pubkey`. The answer names at most one relay per owner (the store chooses which);
+  edge refuses an answer that names two dealable relays of one owner
+  (`onion_relay_set_owner_repeated`). Persist names no such read at this pin.
 - `onion_exit`: a door that takes a publication arriving through the tier. Persist names none.
 
 ## 6. The host
