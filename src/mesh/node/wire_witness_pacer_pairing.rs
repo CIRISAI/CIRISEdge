@@ -31,57 +31,13 @@ fn thumb(name: &str) -> [u8; 32] {
     sha(format!("id:{name}").as_bytes())
 }
 
-/// A node of its own: `tests.rs`'s `spec` with the node's Reticulum keys as a
-/// parameter (the stock helper gives every node the same keys, which would
-/// make identical key material across nodes), and an own key thumbprint equal
-/// to the one its identity reference carries, so both ends of a link name the
-/// same two thumbprints and the pairing code can match.
-fn paired(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
-    let keys = PeerKeys {
-        reticulum_x25519: [dest_byte; 32],
-        reticulum_ed25519: [dest_byte ^ 0x80; 32],
-    };
-    let store = Arc::new(MemStore::new(IdRule::Sha256));
-    store.audience_when(Arc::new(|b: &[u8]| {
-        b.starts_with(b"route:")
-            .then(|| Audience::Keys(BTreeSet::new()))
-    }));
-    let seed = sha(format!("seed-{name}").as_bytes());
-    let stat = SoftStatic::from_seed(&seed);
-    let dest = [dest_byte; 16];
-    let me = PeerRef::new(&ckt_urn(&thumb(name)));
-    let statements = [format!("key:{name}"), format!("route:{name}")]
-        .iter()
-        .map(|s| {
-            let (statement_id, row_id) = store.ids_for(s.as_bytes()).unwrap();
-            Statement {
-                statement_id,
-                row_id,
-                bytes: Arc::from(s.as_bytes()),
-            }
-        })
-        .collect();
-    let route = NodeRoute {
-        reticulum_x25519_pubkey: keys.reticulum_x25519,
-        reticulum_ed25519_pubkey: keys.reticulum_ed25519,
-        destination_hash: dest,
-        app_name: "test".to_owned(),
-        aspects: vec![],
-        transit_xwing_pubkey: Box::new(stat.public()),
-        row_id: RowId(sha(format!("route-row-{name}").as_bytes())),
-        statements,
-    };
-    store.set_node_route(me.clone(), route.clone());
-    Spec {
-        name,
-        me,
-        kid: thumb(name),
-        dest,
-        seed,
-        store,
-        layer: net.node_with_keys(dest, keys),
-        route,
-    }
+/// The stock node with its own key thumbprint set to the one its identity
+/// reference carries, so both ends of a link name the same two thumbprints
+/// and the pairing code can match.
+fn paired(net: &MemNet, name: &'static str, dest: u8) -> Spec {
+    let mut s = spec(net, name, dest);
+    s.kid = thumb(name);
+    s
 }
 
 /// The next code shown on a pairing event stream.
