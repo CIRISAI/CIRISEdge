@@ -1,6 +1,16 @@
 //! The room's epoch keys, the key grants that carry them, and the content seal
 //! (the day-one path; no MLS import).
 //!
+//! # Who mints
+//! The MINTER of a room key is the WRITING DEVICE itself. Each writing device
+//! mints its own keys with its own epoch count, wraps them to the entitled
+//! devices, and always seals under its own current mint. `minter` in a
+//! [`KeyName`] is the sealing device's own identity reference; a receiver holds
+//! one key per `(minter, epoch)` it has been granted and looks it up by the
+//! row's `minter` and `epoch`. A call's stream key derives from the PUBLISHER
+//! device's own current key. A room key rotates on a REMOVAL only, never on an
+//! admission.
+//!
 //! # Names and handles
 //! A key is NAMED `(room, minter, epoch)`, but a name does not identify one key:
 //! two devices of one minter may each mint the same number, and several keys
@@ -280,6 +290,9 @@ pub enum RoomsError {
         /// Given.
         got: usize,
     },
+    /// A device grant of the wrong length.
+    #[error("malformed grant: wrong length")]
+    MalformedGrant,
     /// A room-key wrap whose plaintext is not the sealed map (e.g. a bare key).
     #[error("not a room wrap: plaintext is not a room-sealed map")]
     NotARoomWrap,
@@ -594,8 +607,8 @@ impl Rooms {
         Ok(Installed::New(KeyHandle(handle)))
     }
 
-    /// Mint a fresh epoch key for `(room, minter, epoch)`; the host decides the
-    /// number. Always succeeds for `epoch >= 1`, even if keys stand under the name.
+    /// This device mints its next key for the room: a fresh key named
+    /// `(room, minter, epoch)`; the host decides the number. Always succeeds for `epoch >= 1`, even if keys stand under the name.
     ///
     /// # Errors
     /// [`RoomsError::EpochZero`], bounds, RNG, store.
@@ -703,9 +716,9 @@ impl Rooms {
 
     /// Grant a held key to a DEVICE's content-KEM keys (identity rooms), by the
     /// library's `key_grant::wrap_dek_for_recipient_v2`. That function takes no
-    /// context parameter, so none is taken here. `wrapped_dek` =
-    /// `ephemeral_x25519(32) || ml_kem_ct(1088) || nonce(12) || aead(32+16)`: the
-    /// library has no byte form for the struct, so this concatenation is ours.
+    /// context parameter, so none is taken here. `wrapped_dek` is 1,180 bytes:
+    /// `ml_kem_ct(1088) || ephemeral_x25519(32) || nonce(12) || aead(32+16)` (ruled
+    /// by the specification's authors; see `encode_device_wrap`).
     ///
     /// # Errors
     /// [`RoomsError::KeyNotHeld`] or a crypto fault.
@@ -721,10 +734,7 @@ impl Rooms {
             &key,
         )
         .map_err(|e| RoomsError::Crypto(format!("{e:?}")))?;
-        let mut out = w.ephemeral_x25519_public_key.to_vec();
-        out.extend(&w.ml_kem_ciphertext);
-        out.extend(w.nonce);
-        out.extend(&w.ciphertext);
+        let out = encode_device_wrap(&w);
         Ok(Grant {
             algorithm: KEY_GRANT_ALGORITHM_V2,
             wrapped_dek: out,
@@ -734,7 +744,8 @@ impl Rooms {
     /// Install a device grant opened with this device's content-KEM secrets.
     ///
     /// # Errors
-    /// [`RoomsError::Malformed`] for a wrong-length wrap, bounds, store.
+    /// [`RoomsError::MalformedGrant`] for a wrong-length wrap (distinct from a
+    /// well-formed wrap that is for someone else: `NotForMe`), bounds, store.
     pub async fn install_device_grant(
         &self,
         name: &KeyName,
@@ -745,15 +756,7 @@ impl Rooms {
         if name.epoch == 0 {
             return Err(RoomsError::EpochZero);
         }
-        if wrapped.len() != 32 + 1088 + 12 + 48 {
-            return Err(RoomsError::Malformed("device wrap length"));
-        }
-        let w = KeyGrantWrapV2 {
-            ephemeral_x25519_public_key: wrapped[..32].try_into().expect("32"),
-            ml_kem_ciphertext: wrapped[32..1120].to_vec(),
-            nonce: wrapped[1120..1132].try_into().expect("12"),
-            ciphertext: wrapped[1132..].to_vec(),
-        };
+        let w = decode_device_wrap(wrapped)?;
         let Ok(mut key) = key_grant::unwrap_dek_v2(
             &mine.x25519_secret,
             &mine.ml_kem_dk_seed,
@@ -936,9 +939,10 @@ impl Rooms {
             .unwrap_or_default()
     }
 
-    /// Close every key held for the room for sealing (they still open). The host
-    /// calls it after a REMOVAL only: a room key rotates on a removal, never on
-    /// an admission. Keys minted or installed afterwards seal. Persisted.
+    /// After a REMOVAL, this device must mint before it seals again: this closes
+    /// every key held for the room for sealing (they still open). The host calls
+    /// it after a removal only; a room key rotates on a removal, never on an
+    /// admission. Keys minted or installed afterwards seal. Persisted.
     ///
     /// # Errors
     /// Store.
@@ -988,7 +992,7 @@ impl Rooms {
         Ok(removed)
     }
 
-    /// The stream key of a held key.
+    /// The stream key of a held key (a call's key derives from the PUBLISHER device's own current key).
     ///
     /// # Errors
     /// [`RoomsError::KeyNotHeld`], crypto.
@@ -1046,6 +1050,35 @@ impl Rooms {
         let s = split_wrapped(sealed)?;
         mine.open(&s, info).ok_or(RoomsError::OpenFailed)
     }
+}
+
+/// Length of a device key-grant wrap.
+pub const DEVICE_WRAP_LEN: usize = 1088 + 32 + 12 + 48;
+
+/// The byte layout of `x25519_mlkem768_aes256_gcm_hkdf_sha256`'s `wrapped_dek`
+/// (the library has no byte form for the struct; this layout is the specification
+/// authors' ruling): ML-KEM-768 ciphertext (1088) || ephemeral X25519 public key
+/// (32) || AES-GCM nonce (12) || ciphertext of the 32-byte key with tag (48).
+/// ONE pair of functions: a correction is here only.
+fn encode_device_wrap(w: &KeyGrantWrapV2) -> Vec<u8> {
+    let mut out = w.ml_kem_ciphertext.clone();
+    out.extend_from_slice(&w.ephemeral_x25519_public_key);
+    out.extend_from_slice(&w.nonce);
+    out.extend_from_slice(&w.ciphertext);
+    out
+}
+
+/// Strict inverse of [`encode_device_wrap`]: exactly [`DEVICE_WRAP_LEN`] bytes.
+fn decode_device_wrap(b: &[u8]) -> Result<KeyGrantWrapV2, RoomsError> {
+    if b.len() != DEVICE_WRAP_LEN {
+        return Err(RoomsError::MalformedGrant);
+    }
+    Ok(KeyGrantWrapV2 {
+        ml_kem_ciphertext: b[..1088].to_vec(),
+        ephemeral_x25519_public_key: b[1088..1120].try_into().expect("32"),
+        nonce: b[1120..1132].try_into().expect("12"),
+        ciphertext: b[1132..].to_vec(),
+    })
 }
 
 fn wrap(recipient: &RecipientKey, info: &[u8], pt: &[u8]) -> Result<Vec<u8>, RoomsError> {
@@ -1682,7 +1715,7 @@ mod tests {
         );
         assert!(matches!(
             b.install_device_grant(&name, &bad[..10], &dev, 0).await,
-            Err(RoomsError::Malformed(_))
+            Err(RoomsError::MalformedGrant)
         ));
     }
 
@@ -1720,6 +1753,80 @@ mod tests {
         assert_eq!(b.keys_of(&room()).len(), 2);
         assert!(!b.holds(&n1));
         assert!(b.holds(&n2));
+    }
+
+    fn device_kat_inputs() -> (DeviceKemSecrets, [u8; 32]) {
+        (
+            DeviceKemSecrets::from_seed(&[0x42; 32]).unwrap(),
+            std::array::from_fn(|i| u8::try_from(i).unwrap()),
+        )
+    }
+
+    /// Generator for the pinned wrap (the library has no deterministic entry
+    /// point for `wrap_dek_for_recipient_v2`). Writes the capture and the KAT text.
+    #[test]
+    #[ignore = "generator: run by hand to re-capture the pinned device wrap"]
+    fn capture_device_wrap() {
+        let dir = "/tmp/claude-1000/-home-emoore-CIRISEdge/5aada876-b698-4ddb-b67b-6f4aba443cf2/scratchpad/s47r";
+        let (dev, key) = device_kat_inputs();
+        let w = key_grant::wrap_dek_for_recipient_v2(
+            &dev.public().x25519,
+            &dev.public().ml_kem_768[..],
+            &key,
+        )
+        .unwrap();
+        let bytes = encode_device_wrap(&w);
+        std::fs::write(
+            format!("{dir}/device_wrap_capture.hex"),
+            hex::encode(&bytes),
+        )
+        .unwrap();
+        let txt = format!(
+            "DEVICE KEY GRANT WRAP KAT (x25519_mlkem768_aes256_gcm_hkdf_sha256)\nrecipient seed (Ed25519, self_enc derivation) = 42 x32\nrecipient x25519 public = {}\nrecipient ml-kem-768 public (1184) = {}\nkey wrapped = 00..1f\nephemeral x25519 public = {}\nnonce = {}\nlayout: ml_kem_ct [0..1088) | ephemeral x25519 [1088..1120) | nonce [1120..1132) | aead ct+tag [1132..1180)\nwrapped_dek (1180) = {}\nNOTE: the library has no deterministic entry point for this wrap; the bytes are a pinned capture, opened by the recipient secret.\n",
+            hex::encode(dev.public().x25519),
+            hex::encode(&dev.public().ml_kem_768[..]),
+            hex::encode(w.ephemeral_x25519_public_key),
+            hex::encode(w.nonce),
+            hex::encode(&bytes),
+        );
+        std::fs::write(format!("{dir}/device_wrap_kat.txt"), txt).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_device_key_grant_wrap_has_this_known_answer() {
+        let (dev, key) = device_kat_inputs();
+        let pinned = hex::decode(include_str!("vectors/device_wrap_kat.hex").trim()).unwrap();
+        assert_eq!(pinned.len(), 1180);
+        assert_eq!(
+            encode_device_wrap(&decode_device_wrap(&pinned).unwrap()),
+            pinned
+        );
+        let (r, _) = fresh().await;
+        let name = KeyName {
+            room: room(),
+            minter: "m".into(),
+            epoch: 1,
+        };
+        let Installed::New(h) = r
+            .install_device_grant(&name, &pinned, &dev, 0)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(*r.held_key(&h).unwrap(), key);
+        let (a, _) = fresh().await;
+        let (_, ha) = a.mint(&room(), "x", 1, 0).await.unwrap();
+        let g = a.grant_to_device(&ha, dev.public()).unwrap();
+        assert_eq!(g.wrapped_dek.len(), DEVICE_WRAP_LEN);
+        let mut short = pinned.clone();
+        short.pop();
+        assert_eq!(
+            r.install_device_grant(&name, &short, &dev, 0)
+                .await
+                .unwrap_err(),
+            RoomsError::MalformedGrant
+        );
     }
 
     #[tokio::test]
