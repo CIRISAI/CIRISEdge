@@ -1,1522 +1,814 @@
 # CIRIS Edge: the features it has, and where each stands
 
-Written 2026-11-29 for the 47 tree. This document says what the library does, feature by
-feature, and for each one whether it works in the released line and where it stands in the
-rebuild. It describes nothing as present that is not.
+Read from the code at `683752ad` (the integrated `int/47.0`, merged into `s47/docs`),
+2026-11-30. Every state below was decided by reading the code at that revision, not from earlier
+reports.
 
-## Summary
+## Read this first
 
-- **What edge is.** `ciris-edge` is the transport layer of CIRIS, a federated system whose
-  every act is a signed row. Edge moves those rows between nodes over Reticulum, keys and
-  seals every link, and asks the store, never itself, who may have each row. It is a Rust
-  library linked into a host (the server, a client). It does not store rows, build rows,
-  parse rows, or decide trust.
-- **The released line carries the full feature set.** The 45.x tags (newest `v45.3.1`) and
-  the 46 candidate (commit `138f5afa`, kept as `keep/46-candidate-138f5afa`) ship links,
-  replication, rooms over MLS, files and the blob swarm, calls, shaping, direct links,
-  Python and mobile bindings and the rest. Anyone who needs those features today uses that
-  line.
-- **47 is a clean-break rebuild, and it is mid-way.** It runs on a new store (persist v62,
-  candidate `76ec0c57`) and a new signed-row form (`ceg-row/2`, carried as opaque bytes).
-  It has no JSON and no canonicalisation between nodes, one port to the store, and no older
-  peer to stay compatible with. Most of its modules exist on separate `s47/*` branches and
-  are not yet merged into `work/47.0`.
-- **Every feature returns before the 47.0 tag**, except the ones the steward retired by
-  name (the table near the end). Several return in a changed form, and each such change is
-  stated.
+- **On the real persist store, a node does not start at this revision.** `Mesh::start` first
+  reads the node's own route (`StorePort::node_route`), and the persist adapter answers that
+  verb `Unavailable`, so `start` returns `MeshError::Store` (`src/mesh/node.rs`, `start`).
+- **Every runtime witness runs on the in-memory store** (`store_port::mem::MemStore`) and, for
+  the runtime itself, the in-memory network (`mesh::link::mem::MemNet`). No test runs
+  `Mesh::start` over the Reticulum layer.
+- **The persist adapter serves 8 of the store port's 33 verbs**: `put`, `apply`, `get`, `has`,
+  `statements_of`, `since`, `held_reason`, `id_of` (`src/store_port/persist.rs`). It answers
+  `Unavailable` for the rest, among them `may_receive`, `audience`, `node_route`, `node_at`,
+  `routes_changed_since`, `may_show_address` and every blob verb.
 
-### How to read a status
+## What edge is
 
-Each feature ends with three fields.
+`ciris-edge` is the transport layer of CIRIS. It moves signed rows (`ceg-row/2`, carried as
+opaque bytes) between nodes over Reticulum, keys and seals every link, and asks the store, never
+itself, who may have each row. It builds, parses and stores no row. The released line (the 45.x
+tags, newest `v45.3.1`, and the 46 candidate `138f5afa`) ships the full feature set; 47 is a
+clean-break rebuild on persist v62, and every feature returns before the 47.0 tag except those
+the steward retired (end of this document).
 
-- `Released line (45/46):` **yes**, **no**, or **partly**.
-- `Rebuild (47):` one of
-  - **BUILT AND TESTED**: the module is on `work/47.0` (the pushed base) and has unit tests.
-    Model-checked is said only where a TLA+ model covers it (see section 16).
-  - **BUILT, NOT YET INTEGRATED**: the module and its tests exist on an `s47/*` branch that
-    is not merged into `work/47.0`.
-  - **BUILDING**: part of the feature is on a branch and the rest is not; work is in
-    progress.
-  - **DESIGNED**: a design exists (cited); there is no code.
-  - **NOT STARTED**: neither code nor a finished design; usually a ruling or an issue says
-    what is owed.
-  - **CHANGED**: the feature returns in a different form (the form is stated, and the build
-    state of the new form is given after it).
-- `Depends on:` what outside the library the feature needs and does not have yet.
+## The three states
 
-"Tests" counts `#[test]` and `#[tokio::test]` functions in the named file. Test counts and
-module descriptions are read from the code at the branch tips below. No test was run for this
-document; that a test passes is reported by the branch's own history, not verified here.
+| State | Meaning |
+|---|---|
+| **DRIVEN** | Reachable from `Mesh::start` / `MeshHandle` today: the runtime (`src/mesh/node.rs`) or link bring-up (`src/mesh/peer.rs`), or a module they call, runs it |
+| **BUILT** | The module compiles and has its own tests, but nothing in `src/mesh/node.rs` or `src/mesh/peer.rs` calls it (directly or through a module they call) |
+| **ABSENT** | No code in the tree |
 
-### Branch tips read
-
-| Branch | Tip | What it holds |
-|---|---|---|
-| `work/47.0` | `8c705286` | The base: frames, handshake, seal, link keys, request door, store port and in-memory store, carried 46 modules |
-| `s47/link` | `495d7e33` | Link layer trait, in-memory network with datagrams, Reticulum driver, dial policy, the ruled request-door order |
-| `s47/replicate` | `b0763f9b` | Replication exchange and its driver, the `Waiting` store outcome |
-| `s47/peer` | `734d7184` | Link bring-up, the runtime `Mesh::start` (merges older `s47/link` and `s47/replicate`) |
-| `s47/adapter` | `34d98049` | The store port over the real persist engine |
-| `s47/rooms` | `ae627fa8` | Room keys, grants, the chat seal, the stream key; MLS lifted and not imported |
-| `s47/mail` | `60c8e2ac` | Sealed envelope frames and the mailbox core |
-| `s47/callwire` | `ab8a8fe1` | Call wire codecs and `Frame::Call` |
-| `s47/budget` | `7e3f9cda` | Egress budget controller and pacer |
-| `s47/tree` | `cddf988d` | The relay tree controller, lifted, with its closed-loop simulator |
-| `s47/direct` | `16e950a9` | The store's address predicate verb (`may_show_address`) |
-| `s47/pairing` | `34ae698e` | The pairing code |
-| `s47/admit` | `1e49fb60` | Node-wide admission for link bring-up |
-| `s47/shape` | `734d7184` | No commits of its own yet (same tip as `s47/peer`) |
-
-Branches move. A later tip may hold more than this document says.
+Each feature gives its module path and one test that witnesses it. "Released line (45/46)"
+says whether the shipped line had the feature: **yes**, **no** or **partly**. No test was run
+for this document; that a named test passes is not verified here.
 
 ## Status at a glance
 
-| # | Group | Features | BUILT AND TESTED | BUILT, NOT YET INTEGRATED | BUILDING | DESIGNED | NOT STARTED | CHANGED | In one line |
-|---|---|---|---|---|---|---|---|---|---|
-| 1 | Links and transport | 12 | 0 | 7 | 0 | 4 | 1 | 0 | Reticulum over TCP works on a branch; hardening is designed |
-| 2 | Link security | 8 | 4 | 2 | 0 | 0 | 1 | 1 | The handshake and seal are on the base; bring-up is on a branch |
-| 3 | First contact and device join | 7 | 1 | 2 | 0 | 2 | 2 | 0 | The join door works; stranger carriage and bootstrap are owed |
-| 4 | Rows: carriage and replication | 13 | 3 | 5 | 0 | 1 | 2 | 2 | Replication converges on the in-memory store; the real store does not answer yet |
-| 5 | Rooms and chat keys | 7 | 0 | 0 | 0 | 0 | 1 | 6 | Granted room keys replace MLS, on a branch |
-| 6 | Sealed envelopes and the mailbox | 3 | 0 | 2 | 0 | 0 | 1 | 0 | The mailbox core is built and not wired |
-| 7 | Calls | 7 | 0 | 4 | 1 | 1 | 1 | 0 | Wire, budget, pacer and tree are built apart; the call itself is designed |
-| 8 | Traffic shaping and privacy | 3 | 0 | 0 | 0 | 2 | 1 | 0 | Designed only; onion is 47.1 |
-| 9 | NAT traversal and direct links | 2 | 0 | 0 | 1 | 1 | 0 | 0 | The address predicate is built; the direct core is not |
-| 10 | Files and large content | 3 | 0 | 1 | 0 | 2 | 0 | 0 | Small files ride rows; large files are designed |
-| 11 | Hidden groups | 1 | 0 | 0 | 0 | 1 | 0 | 0 | Designed on the room key |
-| 12 | Load, budgets and back-pressure | 5 | 3 | 1 | 0 | 0 | 1 | 0 | Bounds are built; the 46 ladder and levers are carried unwired |
-| 13 | Trust, the accord and the halt | 4 | 0 | 0 | 0 | 0 | 3 | 1 | The halt's first-class carriage is owed |
-| 14 | Telemetry | 4 | 1 | 1 | 0 | 2 | 0 | 0 | Counters and tokens exist; the event stream is designed |
-| 15 | Host API | 4 | 1 | 1 | 0 | 1 | 0 | 1 | A Rust runtime handle on a branch; no bindings |
-| 16 | Formal assurance and tests | 4 | 2 | 0 | 0 | 1 | 1 | 0 | Five core models checked; the harness and benches are owed |
-| | **All** | **87** | **15** | **26** | **2** | **18** | **15** | **11** | |
+| # | Group | Features | DRIVEN | BUILT | ABSENT |
+|---|---|---|---|---|---|
+| 1 | Links and transport | 18 | 14 | 3 | 1 |
+| 2 | Link security | 9 | 7 | 2 | 0 |
+| 3 | First contact and device join | 8 | 3 | 2 | 3 |
+| 4 | Rows: carriage and replication | 14 | 12 | 1 | 1 |
+| 5 | Rooms and chat keys | 8 | 0 | 7 | 1 |
+| 6 | Sealed envelopes and the mailbox | 2 | 0 | 2 | 0 |
+| 7 | Calls | 9 | 0 | 8 | 1 |
+| 8 | Traffic shaping and privacy | 4 | 0 | 1 | 3 |
+| 9 | NAT traversal and direct links | 3 | 0 | 3 | 0 |
+| 10 | Files and large content | 3 | 1 | 1 | 1 |
+| 11 | Hidden groups | 1 | 0 | 0 | 1 |
+| 12 | Load, budgets and back-pressure | 6 | 2 | 3 | 1 |
+| 13 | Trust, the accord and the halt | 3 | 1 | 0 | 2 |
+| 14 | Telemetry | 4 | 1 | 1 | 2 |
+| 15 | Host API | 4 | 1 | 0 | 3 |
+| 16 | Tools | 3 | 0 | 0 | 3 |
+| | **All** | **99** | **42** | **34** | **23** |
+
+## Interfaces
+
+All interfaces are variants of `InterfaceConfig` (`src/mesh/rns/iface.rs`) under the one cargo
+feature `transport-reticulum`. There is no per-interface feature and no packet-radio feature.
+
+| Interface | State of its testing | Witness |
+|---|---|---|
+| TCP server, TCP client | Traffic tested (loopback) | `two_nodes_dial_exchange_messages_both_ways_and_close` |
+| UDP | Traffic tested (loopback) | `two_nodes_exchange_a_message_over_udp_on_loopback` |
+| Auto (LAN discovery) | Discovery tested on a host with multicast; the test skips by name where there is none | `two_auto_nodes_discover_each_other_over_multicast_loopback` |
+| Local (shared instance), Pipe, I2P | Build only; I2P has no traffic witnessed (no SAM bridge in the tests) | `every_interface_that_needs_no_hardware_builds` |
+| RNode (LoRa), serial, KISS, AX.25 KISS | Build only; never tested against hardware | `the_device_backed_interfaces_build_when_the_device_exists` |
 
 ---
 
 ## 1. Links and transport
 
 ### 1.1 The link layer interface
+`LinkLayer`: reliable, ordered whole messages (at most 2 MiB) and one event stream; default
+methods for datagrams, egress hooks and `path_of`. The runtime holds an `Arc<dyn LinkLayer>`.
+- **State:** DRIVEN
+- **Module:** `src/mesh/link.rs`
+- **Witness:** `peer_driver_first_contact_both_ways_over_the_link_layer`
+- **Released line (45/46):** yes (as the older `Transport` trait)
 
-A trait, `LinkLayer`, that gives the mesh reliable, ordered whole messages between two nodes
-and one stream of events (`Up`, `Data`, `Closed`, `Announce`). It keys nothing, seals nothing
-and knows no identities. It also has default methods for an unreliable datagram path, the
-uplink's egress age, an egress rate hook, and `path_of` (neighbour, forwarded, direct,
-unknown), which return "unsupported" or "unknown" until a layer implements them.
+### 1.2 The in-memory network
+`MemNet`: ordered per-endpoint queues, partitions, dropped links, announces. Every runtime
+witness uses it.
+- **State:** DRIVEN
+- **Module:** `src/mesh/link/mem.rs`
+- **Witness:** `data_arrives_whole_and_in_order`
+- **Released line (45/46):** no
 
-- **Guarantee.** A message sent on one link arrives whole and in order at the other end, or
-  the link reports `Closed`.
-- **Limits.** One message is at most `MAX_MESSAGE` = 2 MiB.
-- **Status.**
-  - Released line (45/46): yes (as the older `Transport` trait, which carried the JSON
-    envelope).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::link` on `s47/link`. The trait has no
-    tests of its own; its two implementations do.
-  - Depends on: nothing outside the library.
+### 1.3 Reticulum link layer over leviculum
+`RnsLink`: builds a leviculum node, registers the destination, announces, dials, accepts, sends
+one whole message on a link's Channel (cut into `CFRG` fragments above one Channel message),
+reassembles, maps events. A host passes it to `Mesh::start` as the layer; no test does so.
+- **State:** DRIVEN
+- **Module:** `src/mesh/rns.rs`
+- **Witness:** `two_nodes_dial_exchange_messages_both_ways_and_close`
+- **Released line (45/46):** yes
 
-### 1.2 The in-memory network for tests
+### 1.4 Interfaces
+The interface list a node runs (table above), validated before the node is built; a missing
+device is a named error.
+- **State:** DRIVEN (through `RnsConfig`)
+- **Module:** `src/mesh/rns/iface.rs`
+- **Witness:** `a_missing_device_is_a_named_error_for_every_device_backed_interface`
+- **Released line (45/46):** partly (TCP, UDP, Auto, Local; RNode never wired; I2P always refused)
 
-`MemNet`: an in-process network of nodes that behaves like the real layer for tests. One
-queue per endpoint keeps `Up`, `Data` and `Closed` in order under delay. It supports
-partitions, dropped links and announces. Its datagram model is deterministic for a seed: loss,
-delay, duplicates and rate admission are drawn at send time, with leviculum's 64-wide receive
-window copied so tests see what the field shows.
+### 1.5 Transport identity custody
+The Reticulum identity loaded from a keystore entry or a file, or generated, so the node keeps
+its destination.
+- **State:** DRIVEN
+- **Module:** `src/mesh/rns.rs`
+- **Witness:** `a_node_keeps_its_destination_across_restarts`
+- **Released line (45/46):** yes
 
-- **Guarantee.** The same seed gives the same datagram deliveries; a datagram never waits
-  behind a reliable message.
-- **Limits.** Test use only.
-- **Status.**
-  - Released line (45/46): no.
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::link::mem` and `mem::datagram` on
-    `s47/link` (8 tests in `mem.rs`, 9 in `dgram_tests.rs`).
-  - Depends on: nothing.
+### 1.6 Layer limits set, not inherited
+Keepalive, control-channel capacity and leviculum's link cap set from config and clamped; a link
+past the cap is refused.
+- **State:** DRIVEN
+- **Module:** `src/mesh/rns.rs`
+- **Witness:** `the_limits_are_the_designed_ones_clamped_and_resolved_in_order`
+- **Released line (45/46):** partly
 
-### 1.3 Reticulum transport over leviculum
+### 1.7 Announcing
+At start, every 300 s, once after a route change or an attributed link, and on a network change,
+never twice within 10 s.
+- **State:** DRIVEN (the runtime runs the dialer's `AnnounceNow`)
+- **Module:** `src/mesh/dialer.rs`
+- **Witness:** `announces_at_start_periodically_and_coalesced_after_a_change`
+- **Released line (45/46):** yes
 
-`RnsLink` implements the link layer over leviculum (`v0.34.0+ciris.5`). It builds a node from
-config, registers this node's destination, announces, dials a destination hash, accepts
-inbound links, sends one whole message at a time on a link's Channel (cut into `CFRG`
-fragments above one Channel message), reassembles inbound messages, reaps idle links, and maps
-leviculum's events.
+### 1.8 Announced and unannounced nodes
+`MeshConfig::announced`: an announced node hands its hello set to any dialler as a plain `Hello`;
+an unannounced node sends nothing before keying and keys only a dialler that holds its route.
+- **State:** DRIVEN
+- **Module:** `src/mesh/peer.rs`
+- **Witness:** `peer_a_dialler_without_the_route_gets_nothing_from_an_unannounced_node`
+- **Released line (45/46):** yes (announce suppression)
+- **Not here:** an *unowned* node that serves the pairing plane only (CIRISEdge#1051): no code.
 
-- **Guarantee.** Two nodes joined by a TCP interface dial, exchange messages both ways and
-  close; a node keeps its destination across restarts (loopback tests).
-- **Limits.** TCP server and TCP client interfaces only. Idle timeout 5 min; dial timeout
-  10 s; fragment send timeout 3 s; event channel 1,024. A message that begins with the `CFRG`
-  or `CNAK` magic is refused. Not built here: pools, direct links, datagram lanes, announce
-  policy (module docs, "Left out").
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::rns` on `s47/link` (4 loopback tests in
-    `rns/tests.rs`).
-  - Depends on: nothing outside the library.
+### 1.9 Forwarding for others
+Leviculum transport mode (`RnsConfig::enable_transport`), so a node behind NAT is reached
+through a public node.
+- **State:** DRIVEN (a host setting)
+- **Module:** `src/mesh/rns.rs`
+- **Witness:** `path_of_reads_forwarded_through_a_transport_node_and_neighbour_to_it`
+- **Released line (45/46):** yes
+- **Limit:** the default is `false`; CIRISEdge#1053 rules it on for an owned node.
 
-### 1.4 The transport identity and its custody
+### 1.10 The dial policy
+One link per peer (both ends close the same duplicate), raw links counted as links, capped dials
+ordered prefer/want/announced, seeded jittered backoff 1 s to 300 s, give-up after 8 for
+non-preferred peers, forgiveness only after 60 s attributed, network change handling, a direct
+link winning only a tie.
+- **State:** DRIVEN
+- **Module:** `src/mesh/dialer.rs`
+- **Witness:** `both_ends_keep_the_same_link_when_both_dialled`
+- **Released line (45/46):** partly (pools and a dial semaphore in another shape)
 
-The node's Reticulum identity (its Ed25519 and X25519 transport keys) is loaded from a
-keystore entry or a mode-0600 file, or generated on first boot, so the node keeps its
-destination hash. A 46 identity file is adopted into the keystore if the keystore has no
-entry.
+### 1.11 Idle links reaped at both ends
+Closed when nothing crossed for the idle bound, on a second observation, stamped on every landed
+fragment; records the node lost are removed after 2 s; an overflow runs a pass at once.
+- **State:** DRIVEN
+- **Module:** `src/mesh/rns.rs`
+- **Witness:** `a_quiet_link_is_closed_at_both_ends_on_the_same_bound`
+- **Released line (45/46):** yes
 
-- **Guarantee.** A node restarted on the same keystore answers on the same destination.
-- **Limits.** The adoption of the 46 file is a local migration path. The feature ledger
-  flagged it under the cut's rule 6 (compatibility code is deleted); no decision is recorded.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: inside `mesh::rns` on `s47/link`.
-  - Depends on: nothing.
+### 1.12 The stall guard
+A link whose sends land nothing three times is closed; a slow link that lands some fragments is
+not; a message from the peer holds the run.
+- **State:** DRIVEN (`mesh::rns` calls it)
+- **Module:** `src/mesh/stall.rs`
+- **Witness:** `a_link_that_lands_nothing_on_three_sends_is_closed_and_the_next_dial_opens_a_new_one`
+- **Released line (45/46):** yes (#926)
 
-### 1.5 Announcing
+### 1.13 Dial patience follows the path
+With a path held the dial waits its with-path bound; with none it asks for a path at most once per
+20 s per destination, from a bounded memo.
+- **State:** DRIVEN
+- **Module:** `src/mesh/rns.rs`
+- **Witness:** `the_dial_waits_as_long_as_the_path_warrants`
+- **Released line (45/46):** yes
 
-A node announces its destination at start, every 300 s, once after its own route changes or a
-link is attributed, and at once on a network change, never twice within 10 s. Changes inside
-the gap coalesce into one announce.
+### 1.14 An event pump that never waits on one link
+A stuck link does not delay another; a full link queue closes that link.
+- **State:** DRIVEN
+- **Module:** `src/mesh/peer.rs`
+- **Witness:** `peer_driver_a_stuck_link_does_not_delay_another_and_a_full_queue_closes_it`
+- **Released line (45/46):** yes
 
-- **Guarantee.** A started node announces within 300 s and after each attributed link, gap
-  permitting (dialer tests).
-- **Limits.** Not built: placement rules (a `self`-scoped node unannounced), and ruling
-  CIRISEdge#1051 (an unowned node started announced serves only the pairing plane).
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `RnsLink::announce` and the announce rule of
-    `mesh::dialer` on `s47/link`.
-  - Depends on: the host saying whether the node is owned (CIRISEdge#1051).
+### 1.15 Link datagrams
+Unordered, unreliable datagrams on leviculum's unordered stream, never fragmented, refreshing the
+link's idle stamp.
+- **State:** BUILT (no runtime path sends or takes datagrams)
+- **Module:** `src/mesh/rns.rs`, `src/mesh/link/mem/datagram.rs`
+- **Witness:** `a_datagram_reaches_take_datagrams_with_its_sequence`
+- **Released line (45/46):** yes
 
-### 1.6 Forwarding for others
+### 1.16 Egress hooks and `path_of`
+The uplink's queue age, a rate hook, and the path kind (neighbour, forwarded, direct, unknown).
+- **State:** BUILT (nothing in the runtime reads them)
+- **Module:** `src/mesh/rns.rs`
+- **Witness:** `the_egress_hooks_set_a_rate_and_read_the_queue_age`
+- **Released line (45/46):** partly
 
-A node can run in leviculum's transport mode and forward packets for other nodes, which is how
-a device behind NAT is reached through a public node.
+### 1.17 Suspend and resume
+Refuse new sends, close every link, then stop; resume rebuilds.
+- **State:** BUILT (the carried 46 module; nothing calls it)
+- **Module:** `src/transport/lifecycle.rs`
+- **Witness:** `a_guarded_send_is_refused_and_an_in_flight_one_cancelled`
+- **Released line (45/46):** yes
 
-- **Guarantee.** With `enable_transport` on, leviculum forwards for others.
-- **Limits.** The default is off. Ruling CIRISEdge#1053 says forwarding and the mailbox hold
-  are on by default for an owned node; the default has not been changed.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `RnsConfig::enable_transport` in `mesh::rns` on
-    `s47/link`, default `false` (against the ruling).
-  - Depends on: the host saying the node is owned.
+### 1.18 Forward admission and roster-relay ordering
+- **State:** ABSENT (designed: FILES_DESIGN RE-T4)
+- **Released line (45/46):** yes
 
-### 1.7 The dial policy
+Bounded reassembly as RETURN_DESIGN H13 specifies (2 partials per link, 32 MiB node-wide) is not
+counted separately: each link's `Reassembler` has its own 32 MiB in-flight budget
+(`src/transport/frame_fragment.rs`, driven through `mesh::rns`); the node-wide budget is not
+there. That reading was not traced further.
 
-`Dialer`, a pure core that decides which links a node keeps. One link per peer: when both ends
-dial at once, both close the same duplicate without talking (lower dialler destination hash
-wins; same dialler, lower link id wins). It never dials itself or a destination with a link or
-a dial in flight, and a raw (not yet attributed) link counts as a link. Preferred destinations
-dial first, then wanted, then announced.
-
-- **Guarantee.** Both ends keep the same link of a duplicate pair; a destination with a raw
-  link is never dialled again.
-- **Limits.** Defaults: `max_links` 64 (a preferred link may exceed it), 4 dials in flight,
-  redial 1 s doubling to 300 s with plus or minus 20 percent seeded jitter, a non-preferred
-  destination given up after 8 consecutive failures, only a link attributed for 60 s forgives
-  failures, a network change clears backoffs at most once per 10 s, at most 4,096 remembered
-  destinations. The seat profile's `max_links` is an open question (RETURN_DESIGN G1.2).
-- **Status.**
-  - Released line (45/46): partly (pools, a dial semaphore and backoffs, in another shape).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::dialer` on `s47/link` (21 tests).
-    Model-checked: `Dialer.tla`. The direct-beats-relayed tie-break (RETURN_DESIGN D16) is
-    not built.
-  - Depends on: nothing.
-
-### 1.8 Interfaces beyond TCP
-
-Auto (LAN multicast), UDP, Local (a shared instance), RNode (LoRa radio), I2P and packet
-radio, so a node can join over a local network or radio.
-
-- **Guarantee.** None today.
-- **Limits.** `Cargo.toml` still declares six `transport-reticulum-*` sub-features and
-  `transport-packet-radio`; `mesh::rns` ignores them and builds TCP only.
-- **Status.**
-  - Released line (45/46): partly (Auto, UDP, Local, RNode built; I2P runtime and packet-radio
-    hardware drivers were deferred).
-  - Rebuild (47): NOT STARTED (plan section 5.2 item 4).
-  - Depends on: nothing outside the library.
-
-### 1.9 Idle and dead links reaped on both sides
-
-A link that carries nothing for the idle timeout is closed at whichever end notices. The
-design adds a second observation before a close, stamps on every landed fragment, removal of
-records the node no longer holds, and a pass at once on a control-plane overflow, so both ends
-let go of a dead link (RETURN_DESIGN H4).
-
-- **Guarantee (today).** A link idle for 5 min is closed by `RnsLink`'s reaper.
-- **Limits.** The H4 rules are not built. The reaper runs every `idle_timeout / 4`.
-- **Status.**
-  - Released line (45/46): yes (#819 dialler side, #853 responder side).
-  - Rebuild (47): DESIGNED (RETURN_DESIGN Group 1 H4, task H-T2). Simple idle reaping is in
-    `mesh::rns` on `s47/link`.
-  - Depends on: nothing.
-
-### 1.10 The stall guard
-
-A link whose sends land nothing (3 zero-landing sends in a run, or 30 s from the run's first
-send, unless a message arrived in the last 2 s) is declared dead. A dead direct link returns to
-its relayed path; any other dead link closes.
-
-- **Guarantee.** None in 47 today.
-- **Limits.** The 46 module `src/transport/link_stall.rs` is kept on `work/47.0` (8 tests) and
-  is called by nothing.
-- **Status.**
-  - Released line (45/46): yes (#926, 45.2.0).
-  - Rebuild (47): DESIGNED (RETURN_DESIGN H11, task H-T5).
-  - Depends on: direct links (section 9) for the return-to-relay half.
-
-### 1.11 Bounded reassembly and path-aware dial patience
-
-Fragment reassembly keyed by message id and part, at most 2 partial messages per link and
-32 MiB node-wide (H13). A dial with a known path waits 30 s; with an identity known and no
-path, it seeks a path for 3 s and then dials with 5 s; with no identity, it fails at once
-(H12).
-
-- **Guarantee.** None in 47 today. The design's property is that a genuine message is never
-  dropped by the bound (`EnvelopeCost.tla`, `GenuineNotDropped`).
-- **Limits.** Today `mesh::rns` bounds reassembly per link only (RETURN_DESIGN M.2 cites
-  32 MiB per link) and dials with a flat 10 s.
-- **Status.**
-  - Released line (45/46): partly.
-  - Rebuild (47): DESIGNED (RETURN_DESIGN H12, H13; tasks H-T3, H-T4).
-  - Depends on: nothing.
-
-### 1.12 Suspend, resume, and an event pump that never waits
-
-Suspend refuses new sends, closes every link, waits up to 100 ms for the closes to flush, then
-stops the node; resume rebuilds it and raises a network change (H15). The link event loop never
-waits on a consumer, the store or the host (H5).
-
-- **Guarantee (today).** Data hand-off from the event loop to a link task is `try_send`; a full
-  link is closed (`mesh_peer_backlog`) rather than waited on.
-- **Limits.** The loop still awaits a bounded channel to signal `Closed` (feature ledger clean
-  check item 10). The 46 module `src/transport/lifecycle.rs` is kept on `work/47.0` (2 tests)
-  and is called by nothing.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): DESIGNED (RETURN_DESIGN H5, H15; tasks H-T8, H-T10).
-  - Depends on: nothing.
-
-## 2. Link security: handshake, seal, attribution
+## 2. Link security
 
 ### 2.1 The link handshake (CTKX version 2)
+A sans-I/O driver around CIRISVerify's mutual X-Wing handshake; mutual and first-contact modes;
+sending the answer attributes nothing.
+- **State:** DRIVEN
+- **Module:** `src/mesh/handshake.rs`
+- **Witness:** `a_mutual_handshake_keys_both_ends_alike_and_attributes_only_after_confirm`
+- **Released line (45/46):** no (46 had version 1)
 
-A sans-I/O driver around CIRISVerify's mutual X-Wing handshake (`ciris_crypto::transit`,
-verify v23.8). It keys a sealed link in mutual mode (both static keys known) or first-contact
-mode (the initiator proves possession of an ephemeral key and is promoted later). Edge adds no
-cryptography: byte parts in, byte parts out, one error type with telemetry tokens, and a
-static-key trait so a vault or hardware can hold the link key.
+### 2.2 The handshake transcript hash
+Both ends report the same transcript hash; the runtime hands it to the request door.
+- **State:** DRIVEN
+- **Module:** `src/mesh/handshake.rs`, `src/mesh/node.rs`
+- **Witness:** `both_ends_report_the_same_transcript_and_another_run_reports_another`
+- **Released line (45/46):** no
 
-- **Guarantee.** Sending the answer attributes nothing: the initiator is attributed only when
-  its confirmation verifies. A replayed first message is answered and never confirmed. Any
-  error closes the handshake for good.
-- **Limits.** Version 1 is refused by name. Encapsulation randomness comes from the caller's
-  RNG and is never reused.
-- **Status.**
-  - Released line (45/46): no (46 had the responder-only version 1).
-  - Rebuild (47): BUILT AND TESTED: `mesh::handshake` on `work/47.0` (21 tests, including
-    CIRISVerify's known answers reproduced through the driver). The handshake's cryptography is
-    CIRISVerify's; edge's composition of it is modelled in `LinkBringUp.tla` (see 2.5).
-  - Depends on: nothing.
+### 2.3 The per-frame seal
+CIRISVerify's seal frame `0x02`: five lanes, a counter per lane, a 128-frame replay window, one
+re-key.
+- **State:** DRIVEN
+- **Module:** `src/mesh/seal.rs`
+- **Witness:** `a_flipped_bit_anywhere_in_a_frame_is_refused`
+- **Released line (45/46):** yes (an older version)
 
-### 2.2 The per-frame seal
+### 2.4 The node's static link keys
+The X-Wing transit seed: edge custody (a mode-0600 seed file), a host seed, or a host-held
+decapsulation.
+- **State:** DRIVEN (`Mesh::start` resolves it)
+- **Module:** `src/mesh/keys.rs`
+- **Witness:** `a_seed_file_resolves_to_the_same_public_key_twice`
+- **Released line (45/46):** partly
 
-`LinkSeal` wraps CIRISVerify's reference seal frame version `0x02`:
-`0x02 | phase | counter u64 | AES-256-GCM ciphertext | tag`. Five lanes (Channel, Resource,
-Request, Response, Datagram), one strictly increasing counter per lane across a phase change, a
-128-frame replay window per lane, and one re-key to phase 1.
+### 2.5 The pinned own route
+A pinned seat refuses to start on any difference between what it loaded and its stored route, or
+on no route.
+- **State:** DRIVEN
+- **Module:** `src/mesh/keys.rs` (`check_pinned`), `src/mesh/node.rs`
+- **Witness:** `node_a_pinned_node_refuses_to_start_on_each_kind_of_mismatch`
+- **Released line (45/46):** partly
+- **Not here:** following a counted canonical re-bind (CIRISEdge#1043): the check still compares a
+  fixed row id.
 
-- **Guarantee.** A frame opens only on its own lane and direction; a flipped bit anywhere is
-  refused; a repeat is refused and an out-of-order frame inside the window opens once; a
-  counter is never reused.
-- **Limits.** A frame over 4 MiB is refused before any work. A replayed or stale-phase frame
-  does not close the link; every other seal error does. Tokens are `link_seal_*`; ruling
-  CIRISEdge#1056 renames them to the register's `seal_*` (not done). The promotion switches
-  phase at once on every lane, which is safe on the ordered Channel and not once the datagram
-  lane exists (CC_OBLIGATIONS A17).
-- **Status.**
-  - Released line (45/46): yes (hybrid transit seal E1 on every frame, older version).
-  - Rebuild (47): BUILT AND TESTED: `mesh::seal` on `work/47.0` (15 tests, including
-    CIRISVerify's known answers).
-  - Depends on: nothing.
-
-### 2.3 The node's static link keys
-
-A node's transit key is an X-Wing key: a 32-byte seed and nothing else. `StaticKeySource` says
-who holds it: edge's own custody (a seed file minted on first boot), a seed the host hands
-over, or a decapsulation the host keeps (a vault or hardware). An onion hop key slot exists for
-47.1.
-
-- **Guarantee.** A seed file resolves to the same public key every time; a wrong-length or
-  group- or world-readable file is refused and left untouched; debug output holds no byte of a
-  seed.
-- **Limits.** The plan says the default custody is a seed in the transport-identity keystore;
-  the code's default is a seed file beside the identity (feature ledger clean check item 9).
-  The 64-byte root seed of 46 is never read.
-- **Status.**
-  - Released line (45/46): partly (custody existed with the older 64-byte root seed).
-  - Rebuild (47): BUILT AND TESTED: `mesh::keys` on `work/47.0` (8 tests).
-  - Depends on: nothing.
-
-### 2.4 The pinned own route
-
-A seat whose binding the bundle in force cites by row id runs `OwnRoute::Pinned`: at start it
-compares the row id, the transit key and its own destination with the route row the store
-holds, and refuses to start on any difference or on no row. It never publishes or supersedes
-its own route row.
-
-- **Guarantee.** A pinned node never runs on keys its own row does not name.
-- **Limits.** Ruling CIRISEdge#1043: after a counted `transport:canonical_rebind` the live row
-  is a different row, so a pinned seat would not boot; the check must follow the store's answer
-  for the binding in force. Not done.
-- **Status.**
-  - Released line (45/46): partly.
-  - Rebuild (47): BUILT AND TESTED: `check_pinned` in `mesh::keys` on `work/47.0`; it is wired
-    into `Mesh::start` on `s47/peer` (test
-    `node_a_pinned_node_refuses_to_start_on_each_kind_of_mismatch`).
-  - Depends on: a store answer for the binding in force (CIRISEdge#1043).
-
-### 2.5 Link bring-up and attribution
-
-`LinkSession` takes a raw link to a keyed, sealed, attributed one. The dialler sends a 37-byte
-link-open frame (`CLNK`); the dialled end sends its hello set as a plain `Hello`; the dialler
-uses only the route whose destination hash equals the destination it dialled, keys the link,
-and from then on every message is sealed on the Channel lane. A first-contact link is promoted
-(re-keyed under the old keys first) once the initiator's route is held.
-
-- **Guarantee.** A Hello carrying some other node's route never keys the link; a frame before
-  keying, a plain frame after keying, or a tampered sealed frame closes the link; a replayed
-  sealed frame is dropped and the link survives. Until the far end can accept rows, the dialler
-  may send only `Hello`, `Request` and `Response`.
-- **Limits.** Handshake deadline 15 s, promotion deadline 15 s. No before-keys hold exists:
-  early frames close the link (see 2.7). The Hello is read once at start, not live per link
-  (RETURN_DESIGN H2 is designed, not built).
-- **Status.**
-  - Released line (45/46): yes (with route fetch, the old key exchange and an announce
-    attestation).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::peer` on `s47/peer` (22 tests).
-    Model-checked: `LinkBringUp.tla`.
-  - Depends on: the store's `node_at` and `node_route` answers (the persist adapter answers
-    `Unavailable` for both at the pin, so on the real store no link keys yet).
-
-### 2.6 Node-wide admission for bring-up
-
-`Admission`, a pure core: at most 1,024 raw links (a new one past the cap closes the oldest raw
-link), at most 512 keyed but unattributed links (oldest closes), an unattributed link closes
-120 s after keying unless promoted, a node-wide window of 256 handshakes per 10 s before any key
-is proven, and after the confirmation verifies, 16 handshakes per 10 s for a key with no stored
-route and 64 for one with a route. A claimed but unproven key is never charged.
-
-- **Guarantee.** A flood of raw links cannot lock out a newcomer; handshakes that never verify
-  spend no key budget; the key ledger never holds more than 4,096 keys.
-- **Limits.** Decapsulation permits default 2 (the design says max(1, min(4, cores / 2))). The
-  core is not wired into bring-up: today each link handshakes in its own session with no
-  node-wide limit (CIRISEdge#1042).
-- **Status.**
-  - Released line (45/46): yes (four workers, per-window quotas, 512 stranger and 1,024 raw
-    links).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::admit` on `s47/admit` (9 tests). Its rules
-    follow the ruled order of `RequestDoor.tla` by analogy; the handshake door's own model
-    (`HandshakeDoor.tla`, `LinkAdmission.tla`) is not written.
-  - Depends on: nothing outside the library.
+### 2.6 Link bring-up and attribution
+`CLNK` link-open, the dialled end's Hello, the route-equals-dialled-destination check, keying,
+first-contact promotion; the dialler sends only `Hello`, `Request`, `Response` until the far end
+can take rows.
+- **State:** DRIVEN
+- **Module:** `src/mesh/peer.rs`
+- **Witness:** `peer_a_hello_with_another_nodes_route_does_not_key_the_link`
+- **Released line (45/46):** yes (other mechanics)
 
 ### 2.7 No before-keys hold
+Any frame before keying closes the link.
+- **State:** DRIVEN
+- **Module:** `src/mesh/peer.rs`
+- **Witness:** `peer_a_frame_injected_before_keying_closes_the_link`
+- **Released line (45/46):** no (46 held up to 256 KiB)
 
-46 held up to 256 KiB of frames that arrived before a link was keyed, and that bound dropped
-first large messages. 47 has no hold: any frame before keying closes the link.
+### 2.8 Node-wide admission for bring-up
+Caps on raw and unattributed links, an unattributed lifetime, a node-wide handshake window, and
+per-key quotas charged only on a proven key.
+- **State:** BUILT (not called by `peer.rs` or `node.rs`; CIRISEdge#1042)
+- **Module:** `src/mesh/admit.rs`
+- **Witness:** `the_1025th_raw_link_closes_the_oldest_raw_link_never_a_keyed_one`
+- **Released line (45/46):** yes
 
-- **Guarantee.** A frame injected before keying closes the link (test
-  `peer_a_frame_injected_before_keying_closes_the_link`).
-- **Limits.** The Constitution's text still has the bounded hold (CC 5.3.3.10 E1 item 9); the
-  text change is owed (CC_OBLIGATIONS section 6 item 13).
-- **Status.**
-  - Released line (45/46): yes (a 256 KiB hold).
-  - Rebuild (47): CHANGED: the hold is replaced by "close on any early frame", which is true by
-    construction of the ordered Channel; built in `mesh::peer` on `s47/peer` (BUILT, NOT YET
-    INTEGRATED).
-  - Depends on: a text change by the Constitution.
-
-### 2.8 A contact-code dial checked before sealing
-
-Ruling CIRISEdge#1049: the dialled node's unrequested Hello push is accepted in place of
-request and answer, and a dial made from a contact code goes through the store's checked
-admission of that pre-seal answer (a code commitment, a key-plane record or a Rooted binding,
-else fail closed, with five `code_*` refusals) before the link is sealed.
-
-- **Guarantee.** None today: the dialler applies every Hello statement and binds by
-  destination hash only. Edge has no fail-closed path of its own (CC_OBLIGATIONS A8).
-- **Limits.** Edge builds the port verb and the dial path; the check is the store's.
-- **Status.**
-  - Released line (45/46): partly (a PQC anchor bound the key record a dial fetched, #964).
-  - Rebuild (47): NOT STARTED.
-  - Depends on: a store verb for the checked pre-seal admission.
+### 2.9 The checked admission of a contact-code dial
+A pure core for one dial from a contact code: each pre-seal `code_*` refusal closes the dial with
+its name and nothing is keyed (CIRISEdge#1049).
+- **State:** BUILT (not called by the runtime; the store verb `admit_dialled_hello` is a trait
+  default the adapter does not serve)
+- **Module:** `src/mesh/anchor.rs`
+- **Witness:** `each_pre_seal_code_refusal_closes_the_dial_with_its_exact_name_and_nothing_is_keyed`
+- **Released line (45/46):** partly (#964)
 
 ## 3. First contact and device join
 
 ### 3.1 The device-join request door
+`CREQ` / `CRSP`, kind `0x0000_0002`, one host handler. Checks in the ruled order: per-link rate,
+node-wide ceiling, duplicate id, signature, then the per-key rate on the verified key
+(CIRISEdge#1047); one pending request per verified key (CIRISEdge#1045); silence to a stranger
+for every refusal, `Busy` to an attributed peer (CIRISEdge#1056).
+- **State:** DRIVEN (`MeshHandle::on_request`, `MeshHandle::request`)
+- **Module:** `src/mesh/request.rs`
+- **Witness:** `the_checks_run_link_then_ceiling_then_id_then_signature_then_key`
+- **Released line (45/46):** partly (the opaque plane inside the JSON envelope)
 
-The one opaque message between nodes that is not a row (plan section 3.1). An unowned device
-sends `CREQ` (request id, kind `0x0000_0002`, its self-signed key record, a payload of the
-32-byte challenge, a proof signed by its node key); the owner's node answers `CRSP` (ok,
-refused by name, or busy, with the two approval rows). `RequestDoor` guards the receive side
-and hands the request to the one handler the host installs; `PendingRequests` keeps the
-asker's table. The runtime dials a stranger target when it has no link.
+### 3.2 The join request bound to the link
+The request's signature covers the link's handshake transcript; a valid request replayed on
+another link is dropped (CIRISEdge#1050).
+- **State:** DRIVEN
+- **Module:** `src/mesh/join_proof.rs`, `src/mesh/request.rs`
+- **Witness:** `a_valid_request_replayed_on_a_link_with_another_transcript_is_dropped`
+- **Released line (45/46):** no
 
-- **Guarantee.** Cheap checks run before the signature, so a flood never reaches it; a second
-  request with a pending id never replaces the first; a forged or malformed request gets no
-  answer.
-- **Limits.** Payload and answer at most 8 KiB each; 3 requests per sender key and 6 per link
-  per 60 s window; 32 pending node-wide; a request expires after 30 s. On `work/47.0` the order
-  is the text's (per-key rate first, charged on the claimed record). Ruling CIRISEdge#1047 orders
-  per-link rate, node-wide ceiling, duplicate id, signature, then the per-key rate on the
-  verified key; that order is on `s47/link` and `s47/direct`, not on the base or `s47/peer`.
-  Owed: one pending request per sender key (CIRISEdge#1045); the signature over the link's
-  handshake transcript (CIRISEdge#1050); silence, not `Busy`, for a stranger's refused request
-  (CIRISEdge#1056). The two approval rows may exceed 8 KiB (an estimate of 11 to 19 KB in
-  CC_OBLIGATIONS A43, not measured).
-- **Status.**
-  - Released line (45/46): partly (the opaque request plane, #683, inside the JSON envelope).
-  - Rebuild (47): BUILT AND TESTED: `mesh::request` on `work/47.0` (14 tests), in the text's
-    order. The ruled order is BUILT, NOT YET INTEGRATED on `s47/link`. Model-checked:
-    `RequestDoor.tla` (the `s47/link` order is the model's passing variant). The host handler
-    is wired in `Mesh::start` on `s47/peer` (test
-    `node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_limited`).
-  - Depends on: the host's "add a device" window and handler.
+### 3.3 The Hello with the accord set
+The node's hello set, then as much of the store's accord set as fits, in order; overflow cut and
+counted; an unannounced node sends it sealed.
+- **State:** DRIVEN
+- **Module:** `src/mesh/peer.rs`
+- **Witness:** `peer_a_stranger_gets_the_accord_rows_in_the_first_frame_in_order`
+- **Released line (45/46):** partly (route fetch and `CANN`)
+- **Limit:** on the real store `accord_set` is a trait default the adapter does not serve; not
+  traced further.
 
-### 3.2 The Hello: a node's first frame
+### 3.4 The host's gate at the door
+Verdicts the host pushes (allow, slow, refuse), read after the cheap checks and before the
+signature.
+- **State:** BUILT (the runtime always passes `Allow`; no host method pushes a verdict)
+- **Module:** `src/mesh/gauge.rs`, `src/mesh/request.rs`
+- **Witness:** `the_gate_refuses_after_the_cheap_checks_and_before_the_signature`
+- **Released line (45/46):** no
 
-The dialled end hands its own route row's statements as the link's first frame, in the clear,
-so a stranger learns the key to encapsulate to; the dialler sends its own hello set sealed,
-after keying.
+### 3.5 The pairing code
+A code over two 32-byte values, as BIP-39 words or digits (SAS version 2).
+- **State:** BUILT
+- **Module:** `src/mesh/pairing_code.rs`
+- **Witness:** `peer_sas_order_independent`
+- **Released line (45/46):** yes
 
-- **Guarantee.** Hello statements are applied at the store's door in order and each outcome
-  is counted; the transport interprets none of them.
-- **Limits.** At most 32 statements and 256 KiB. The magic is `CMHL` (the plan says `CHLO`,
-  which is taken by an older frame). The Hello carries the route row's statements but not the
-  node's own key record, so a stranger holds the route as waiting and closes
-  (`mesh_peer_no_route_after_hello`; CC_OBLIGATIONS A15). No rate limits the Hello.
-- **Status.**
-  - Released line (45/46): partly (route fetch `CTKR`/`CTKA` and the `CANN` frame).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `Frame::Hello` in `mesh::frame` (base) and its use
-    in `mesh::peer` on `s47/peer`.
-  - Depends on: the store holding the node's route row (persist produces it; see 4.12).
+### 3.6 An unowned node serves the pairing plane only (CIRISEdge#1051)
+- **State:** ABSENT
+- **Released line (45/46):** no
 
-### 3.3 The pairing code
+### 3.7 A stranger receives the consent-free public set (CIRISEdge#1040)
+Replication on a keyed, unattributed link. Today such a link refuses `Have`, `Want`, `Row` and
+`Miss` (`peer_unattributed_link_refuses_have_and_delivers_request_marked`); only the Hello and
+accord set reach a stranger.
+- **State:** ABSENT
+- **Released line (45/46):** yes
 
-A matching code shown on both screens when a device is added: SHA-256 over the two 32-byte
-values in sorted order and a locked tag, shown as BIP-39 words (default 5, about 55 bits) or
-digits (default 6). Lifted from the older SAS, version 2 only.
-
-- **Guarantee.** The code is a pure function of the two values and the tag; it is the same at
-  both ends whichever is "local"; one flipped bit changes it.
-- **Limits.** Which two values the host passes is the host's. Ruling CIRISEdge#1050 says the
-  code is over the requester key's thumbprint; that the host does so is not verified here.
-- **Status.**
-  - Released line (45/46): yes (`sas.rs`, called by the server).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::pairing_code` on `s47/pairing` (14 tests,
-    with known answers).
-  - Depends on: the client showing the code (CC intent ledger G2).
-
-### 3.4 An unowned node serves the pairing plane only
-
-Ruling CIRISEdge#1051: a node the host starts as unowned and announced answers only the Hello,
-the handshake and the join request until it is bound.
-
-- **Guarantee.** None today; such a node answers any dialler.
-- **Status.**
-  - Released line (45/46): no.
-  - Rebuild (47): NOT STARTED.
-  - Depends on: an `unowned` flag from the host.
-
-### 3.5 A stranger receives the consent-free public set
-
-CIRISEdge#1040: on a keyed, unattributed link, a bounded replication of key records,
-revocations, occurrences, routes of unowned nodes and accord rows, under the stranger budgets,
-with the set named by the store.
-
-- **Guarantee.** None today: on an unattributed link nothing replicates.
-- **Status.**
-  - Released line (45/46): yes (first-contact narrowing of the serve gate).
-  - Rebuild (47): NOT STARTED.
-  - Depends on: a store read or class naming the consent-free set.
-
-### 3.6 Bootstrap from the genesis seats
-
-A fresh device dials the bundle's serve seats as bootstrap peers, from the seat bindings' dial
-hints.
-
-- **Guarantee.** None today; bootstrap TCP addresses come from host config only.
-- **Status.**
-  - Released line (45/46): yes (#281).
-  - Rebuild (47): DESIGNED (FILES_DESIGN 2A section 4.2, task FC-T2).
-  - Depends on: a store verb `seat_dials`.
-
-### 3.7 Owned devices exchange directly; a relay serves an announced owner binding
-
-An owner's devices exchange and recover with each other directly, and a relay may hand a
-stranger the announced owner binding of a node it serves (#752).
-
-- **Guarantee.** None stated; the design argues the first is by construction and moves the
-  second to the store's `may_receive`.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): DESIGNED (FILES_DESIGN 2A section 4, witness task FC-T3).
-  - Depends on: the store's audience answer.
+### 3.8 Bootstrap from the genesis seats and their dial hints
+- **State:** ABSENT (the store verbs `record_dial_hints` and `admit_contact_owner` exist as trait
+  defaults; nothing in the runtime calls them)
+- **Released line (45/46):** yes
 
 ## 4. Rows: carriage and replication
 
 ### 4.1 The store port
+One trait, 33 verbs, bytes and two 32-byte ids. Rules: bytes in equal bytes out; edge never
+decides who may have a row; a wait is never a refusal.
+- **State:** DRIVEN
+- **Module:** `src/store_port.rs`
+- **Witness:** `store_port_bytes_put_are_the_bytes_got`
+- **Released line (45/46):** no
 
-`StorePort`, the one narrow door to the storage engine. It speaks bytes and two 32-byte ids
-(a statement id and a row id): `put`, `apply`, `get`, `has`, `statements_of`, `since`,
-`held_reason`, `may_receive`, `audience`, `id_of`, `node_route`, `routes_changed_since`,
-`node_at`. Five rules: bytes in equal bytes out; the transport never decides who may have a
-row; `Held` and `Waiting` are never refusals; a row may carry several statements; the port is
-the only place the engine's types appear.
+### 4.2 The in-memory store
+Keeps the port's rules honestly; every runtime witness runs on it.
+- **State:** DRIVEN
+- **Module:** `src/store_port/mem.rs`
+- **Witness:** `store_port_may_receive_follows_the_audience_and_a_narrowing_changes_it`
+- **Released line (45/46):** no
 
-- **Guarantee.** What `get` returns is byte for byte what was put; a wrong offered row id is
-  refused by name; `since` pages without loss or repeat across concurrent puts.
-- **Limits.** Later verbs live on branches: the `Waiting` put outcome (`s47/replicate`),
-  `may_show_address` (`s47/direct`). The plan's `enqueue_own`, `ack`, `own_rows` and
-  `key_record_of` are not in the port (plan section 8).
-- **Status.**
-  - Released line (45/46): no (46 called persist through many traits).
-  - Rebuild (47): BUILT AND TESTED: `store_port` and `store_port::mem` on `work/47.0` (10 tests
-    in `mem.rs`).
-  - Depends on: nothing for the in-memory store.
+### 4.3 The persist adapter
+The port over `ciris_persist`; serves 8 of 33 verbs; maps an engine wait to `Waiting`
+(CIRISEdge#1038 addressed in the adapter).
+- **State:** BUILT (`Mesh::start` cannot run on it: see the top of this document)
+- **Module:** `src/store_port/persist.rs`
+- **Witness:** `store_port_live_the_unbuilt_verbs_are_unavailable`
+- **Released line (45/46):** no
 
-### 4.2 The store adapter over the real engine
+### 4.4 Binary frames
+`magic || version || body`, bounded decoder; a statement may be 1 MiB plus 16 KiB
+(CIRISEdge#1054).
+- **State:** DRIVEN
+- **Module:** `src/mesh/frame.rs`
+- **Witness:** `the_statement_bound_is_one_mib_plus_sixteen_kib`
+- **Released line (45/46):** no (JSON framing)
 
-`PersistStore` implements the port over `ciris_persist` (candidate `76ec0c57`). It is the only
-file that names a persist type.
+### 4.5 The replication exchange
+Advertise from the feed with `may_receive` per item, want within a bounded in-flight set, ask
+again at serve, hand rows to the store untouched; a `Miss` never says why.
+- **State:** DRIVEN
+- **Module:** `src/mesh/replicate.rs`
+- **Witness:** `two_stores_with_disjoint_rows_converge_to_the_union`
+- **Released line (45/46):** yes (another protocol)
 
-- **Guarantee.** Against a real engine on a temporary SQLite file, a fresh store serves
-  self-consistent statements, paging by two matches one page, and a wrong offered row id is
-  refused by name (live tests).
-- **Limits.** At the pin the engine has no call for `may_receive`, `audience`, `node_route`,
-  `routes_changed_since` or `node_at`, so the adapter answers `Unavailable` for each: on the
-  real store nothing is advertised and no link keys. Every engine wait, the halt's included, is
-  mapped to a retryable refusal instead of `Waiting` (CIRISEdge#1038).
-- **Status.**
-  - Released line (45/46): no.
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `store_port::persist` on `s47/adapter` (7 unit
-    tests, 6 live tests).
-  - Depends on: persist v62 doors for the audience, routes and nodes; the `Waiting` mapping.
+### 4.6 The replication driver
+One task per attributed link; store calls in order; sends never block.
+- **State:** DRIVEN
+- **Module:** `src/mesh/driver.rs`
+- **Witness:** `two_peers_blocked_on_each_other_with_capacity_one_channels_do_not_deadlock`
+- **Released line (45/46):** yes
 
-### 4.3 Binary frames
+### 4.7 Rows carried as opaque bytes
+- **State:** DRIVEN
+- **Module:** `src/mesh/replicate.rs`, `src/store_port.rs`
+- **Witness:** `bytes_applied_at_the_receiver_equal_bytes_put_at_the_sender_for_a_64_kib_row`
+- **Released line (45/46):** no (46 re-encoded rows)
 
-Every hop-local frame is `magic[4] || version[1] || body`, big-endian, unsigned (the link seal
-authenticates it). On the base: `CMHL` (Hello), `CHAV` (have), `CWNT` (want), `CROW` (the row,
-byte for byte), `CMIS` (not available now, with no reason), `CREQ`, `CRSP`. Branches add the
-sealed-envelope frames (section 6) and `Frame::Call` (section 7).
+### 4.8 The store decides who may have a row
+- **State:** DRIVEN (on the in-memory store; the adapter answers `Unavailable`)
+- **Module:** `src/mesh/replicate.rs`
+- **Witness:** `a_row_outside_the_audience_is_never_named_and_a_narrowed_one_is_a_miss`
+- **Released line (45/46):** partly (decided in edge)
 
-- **Guarantee.** The decoder never allocates from a length before checking it against its limit
-  and the bytes that remain; every prefix of a valid frame and one trailing byte are refused
-  without a panic; 20,000 random byte strings never panic it; a 64 KiB statement comes out
-  byte-identical.
-- **Limits.** 512 ids per frame; a statement at most 1 MiB (ruling CIRISEdge#1054 raises this to
-  1 MiB plus 16 KiB; not done); key record 16 KiB; opaque payload and proof 8 KiB each.
-- **Status.**
-  - Released line (45/46): no (46 framed JSON).
-  - Rebuild (47): BUILT AND TESTED: `mesh::frame` on `work/47.0` (18 tests, with golden bytes).
-  - Depends on: nothing.
+### 4.9 A wait is retried, never booked as a refusal
+- **State:** DRIVEN
+- **Module:** `src/mesh/replicate.rs`
+- **Witness:** `a_held_row_is_kept_not_booked_and_admitted_when_its_dependency_arrives`
+- **Released line (45/46):** yes
 
-### 4.4 The replication exchange
+### 4.10 Class 0 first
+Identity and trust rows (class 0) are advertised, wanted and served before other classes, from a
+per-class feed when the store has one, with a counted fallback when it does not.
+- **State:** DRIVEN
+- **Module:** `src/mesh/replicate.rs`, `src/mesh/driver.rs`
+- **Witness:** `a_class_0_row_behind_5000_class_2_rows_is_the_first_id_advertised`
+- **Released line (45/46):** partly (accord priority on the old envelope)
 
-`PeerSession`, one per attributed link, a pure state machine. It advertises the store's feed
-from a cursor, asking `may_receive` for this peer for each item; wants what it does not hold
-within a bounded in-flight set; serves a want only after asking `may_receive` again; hands each
-wanted row to the store untouched. A `Miss` is "not available now" and is re-wanted; a want
-with no answer is sent once more and then owed for the life of the session.
+### 4.11 The runtime's three-node convergence
+Rows, audiences and held rows converge across three nodes without refusals; a dropped link is
+redialled.
+- **State:** DRIVEN
+- **Module:** `src/mesh/node.rs`
+- **Witness:** `node_three_nodes_rows_audiences_and_held_rows_converge_without_refusals`
+- **Released line (45/46):** yes
 
-- **Guarantee.** Two stores with disjoint rows converge to the union, under random order and
-  with any single frame dropped; a row outside the audience is never named, and a narrowed one
-  is a `Miss`; a miss for an absent id and for a withheld id are the same frame; only a final
-  refusal ends an id for the session.
-- **Limits.** Advertise never stalls: when the retry set is full, the overflowing item is
-  dropped from memory and the feed is read again from the earliest place on the next store
-  change. The `s47/peer` branch carries an older copy that gives a retryable refusal up after
-  five tries (CC_OBLIGATIONS A1); the `s47/replicate` copy has no cap.
-- **Status.**
-  - Released line (45/46): yes (as a JSON Summary/Diff/Deliver protocol with per-kind planes).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::replicate` on `s47/replicate` (18 tests).
-    Model-checked: `Replication.tla` and `RowCarrier.tla`.
-  - Depends on: the store's audience answer (see 4.7).
+### 4.12 Reading a node's route
+`node_route` and `node_at`; the route used must have the dialled destination.
+- **State:** DRIVEN (on the in-memory store)
+- **Module:** `src/store_port.rs`, `src/mesh/peer.rs`
+- **Witness:** `store_port_a_node_route_is_served_and_its_change_is_fed`
+- **Released line (45/46):** partly (a JSON route envelope)
 
-### 4.5 The replication driver
+### 4.13 Replication back-pressure
+Wants capped in flight, a backlog, feed reads held back while the outbox is long.
+- **State:** DRIVEN
+- **Module:** `src/mesh/replicate.rs`
+- **Witness:** `with_in_flight_capped_at_two_and_fifty_rows_all_arrive_and_never_more_than_two_fly`
+- **Released line (45/46):** yes
 
-The async task that runs one `PeerSession` for one link: store calls one at a time in action
-order, sends through an outbox so the task keeps reading while its outbound channel is full.
+### 4.14 Replication by request, required first, no superseded rows unasked (CIRISEdge#1041)
+- **State:** ABSENT
+- **Released line (45/46):** partly (subject pull)
 
-- **Guarantee.** Two peers each blocked on the other with capacity-one channels do not
-  deadlock; a store `Unavailable` is waited out and the same call repeated, and is never seen
-  as a refusal; a corrupt store ends the task; shutdown returns within one loop turn.
-- **Limits.** `Unavailable` backoff at most 5 s, repeated with no per-call deadline (feature
-  ledger clean check item 13).
-- **Status.**
-  - Released line (45/46): yes (another shape).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::driver` on `s47/replicate` (10 tests).
-  - Depends on: nothing.
-
-### 4.6 Rows carried as opaque bytes
-
-A signed row (`ceg-row/2`, a COSE_Sign1 statement) is carried as bytes. Edge never decodes it,
-re-encodes it, signs over it or reads a member out of it; it asks the store every question.
-
-- **Guarantee.** Bytes applied at the receiver equal bytes put at the sender (tests in
-  `store_port::mem`, `mesh::frame`, `mesh::replicate`, the last for a 64 KiB row).
-- **Limits.** None stated beyond the frame bounds.
-- **Status.**
-  - Released line (45/46): no (46 re-encoded rows on the way through; plan section 5.1).
-  - Rebuild (47): BUILT AND TESTED: the port rule and the frame on `work/47.0`; the exchange
-    that keeps it end to end is on `s47/replicate`. Model-checked: `RowCarrier.tla`
-    (`BytesUnchanged`).
-  - Depends on: nothing.
-
-### 4.7 The store decides who may have a row
-
-Edge sends a row to a peer only when the store says that peer may have it, asked at advertise
-and again at serve. A `No` is skipped silently and never overridden.
-
-- **Guarantee.** No frame names a row whose audience does not include the peer
-  (`Replication.tla`, `NoRowSentOutsideItsAudience`).
-- **Limits.** The answer is only as good as `may_receive`. The text's "what moves to a peer is
-  what it requested, or required, and appropriate" (CC 5.2) is met only if the store's answer
-  means that (CC_OBLIGATIONS A4).
-- **Status.**
-  - Released line (45/46): partly (46 decided in edge, through its own serve gate chain).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: in `mesh::replicate` on `s47/replicate`.
-  - Depends on: the store's audience answer (the adapter answers `Unavailable` at the pin; the
-    kernel's `route` is to replace it).
-
-### 4.8 A wait is retried, never booked as a refusal
-
-A row that waits for something not yet held (a key record, an owner binding, the bundle a halt
-names) is kept or re-offered and admitted when that arrives, with no refusal counted against
-anyone.
-
-- **Guarantee.** On the in-memory store, a held row is kept, not booked, and admitted when its
-  dependency arrives; a row whose key record arrives after it waits and is then admitted with
-  no refusal; a statement that waits forever stops nothing and grows no set past its bound.
-- **Limits.** On the real store the guarantee does not hold yet: the adapter turns a wait into
-  a retryable refusal (CIRISEdge#1038).
-- **Status.**
-  - Released line (45/46): yes (park and release, #858).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::replicate` and `store_port` on
-    `s47/replicate`. Model-checked: `Replication.tla` (`NoRefusalBookedForAWait`,
-    `EveryWaitingIsRetried`).
-  - Depends on: the adapter mapping every engine wait to `Waiting`.
-
-### 4.9 Accord rows first, and to strangers
-
-CIRISEdge#1039 (ruled): the store's class 0 rows are advertised and served before every other
-class, and the accord set rides the first frame set of every link, attributed or not, bounded
-to 64 statements and 256 KiB.
-
-- **Guarantee.** None today: replication follows the store's feed order only, and "accord"
-  does not occur in `src/mesh`.
-- **Status.**
-  - Released line (45/46): yes (`FederationAnnouncement` priority and the accord relay gate).
-  - Rebuild (47): NOT STARTED.
-  - Depends on: a store read `accord_set()` and a class answer.
-
-### 4.10 Replication by request, required first
-
-CIRISEdge#1041: a request frame and port verb for a subject or dimension pull, required rows
-before any walk, and superseded rows only on request.
-
-- **Guarantee.** None today: each side advertises its whole feed from a cursor.
-- **Limits.** Design first; it changes the frames and the model. A range fingerprint to avoid
-  re-advertising after a restart is also owed and not day one (plan section 5.1).
-- **Status.**
-  - Released line (45/46): partly (subject pull and passive range fingerprints).
-  - Rebuild (47): NOT STARTED.
-  - Depends on: a store class for "required".
-
-### 4.11 An idle round costs no store reads
-
-A node with nothing new reads nothing from the store: a watch on the store's admissions
-replaces timer re-reads, and one serve-cursor drain feeds many consumers.
-
-- **Guarantee.** None today: the driver re-reads the feed on refresh.
-- **Status.**
-  - Released line (45/46): yes (#971).
-  - Rebuild (47): DESIGNED (FILES_DESIGN 2B section 1.1, tasks RE-T1, RE-T2; `Replication.tla`
-    `IdleReads` is owed).
-  - Depends on: an admission watch from persist.
-
-### 4.12 The node's route row
-
-The route row is an `identity:occurrence` row carrying `transport_destination` (the Reticulum
-keys, app name, aspects and the 16-byte destination hash, recomputed and checked) and one
-1,216-byte `transit_xwing_pubkey`. Edge reads a peer's route through `node_route` and
-`node_at`; it never parses one.
-
-- **Guarantee.** A route is used only where its destination hash equals the destination dialled
-  (see 2.5).
-- **Limits.** The plan's section 3.2 had edge sign this row itself. The later ruling (plan 5.1a,
-  "edge builds no row"; plan section 8, "the host writes a node's own rows through the store")
-  wins: edge signs no route row.
-- **Status.**
-  - Released line (45/46): partly (a signed JSON route envelope with its own door).
-  - Rebuild (47): CHANGED: produced by persist and signed by the host; edge only reads it.
-    The reads are BUILT AND TESTED on the in-memory store (`work/47.0`).
-  - Depends on: persist's producer and its `node_route` / `node_at` answers.
-
-### 4.13 Durable send of a node's own rows
-
-A node's own rows reach their audience even across restarts and drops.
-
-- **Guarantee.** A node's own rows are in the store's feed and are advertised like any other
-  row, and every wait is retried (4.4, 4.8).
-- **Limits.** There is no outbound queue: the host writes its rows through the store, and
-  replication carries them.
-- **Status.**
-  - Released line (45/46): yes (a persist-backed outbound queue with edge's dispatcher).
-  - Rebuild (47): CHANGED: derived from the store's feed, not stored by edge (plan section 8).
-    The carriage is BUILT, NOT YET INTEGRATED (`s47/replicate`).
-  - Depends on: the host writing its rows through the store.
+An idle round that reads nothing from the store (#971) is not counted separately: the runtime
+wakes on `store_changed` without a tick (`node_admitted_bumps_on_replication_and_store_changed_wakes_without_a_tick`),
+but the design's store watch (FILES_DESIGN RE-T1) is not there.
 
 ## 5. Rooms and chat keys
 
-Edge owns room cryptography and builds no row (plan 5.1a). Persist owns every row producer;
-the server signs. Day one has no MLS.
+Edge owns room cryptography and builds no row. No runtime path calls `rooms`.
 
-### 5.1 Room epoch keys and their state at rest
+### 5.1 Room epoch keys
+Keys named (room, minter, epoch), local handles, state through `RoomStateStore`.
+- **State:** BUILT
+- **Module:** `src/rooms/keys.rs`, `src/rooms/store.rs`
+- **Witness:** `mint_grant_install_round_trip_between_two_rooms`
+- **Released line (45/46):** partly (MLS epoch keys)
 
-A room key is 32 random bytes named (room, minter, epoch). Several keys may stand under one
-name (two devices of one minter may mint the same number), so each held key has a local random
-handle that never leaves the node; a reader tries each key under the name and the AEAD tag
-decides. State at rest goes through `RoomStateStore` as plaintext, one blob per room, for the
-engine to seal under its one key root.
-
-- **Guarantee.** Two keys under one name each seal and open; same epoch with different minters
-  are distinct; state survives save and reload and holds no nonce counters.
-- **Limits.** At most 8 keys per name and 256 names per room. Keys are kept by count, never by
-  age: deletion after the archive window (30 days under rotate-forward) is owed
-  (CIRISEdge#1044). The engine-backed `RoomStateStore` is not in the crate.
-- **Status.**
-  - Released line (45/46): partly (MLS epoch keys).
-  - Rebuild (47): CHANGED: MLS groups are replaced by host-numbered granted room keys. BUILT,
-    NOT YET INTEGRATED: `rooms::keys` and `rooms::store` on `s47/rooms` (18 tests in
-    `keys.rs`).
-  - Depends on: an engine-backed room state store; the host's epoch numbers.
-
-### 5.2 Key grants
-
-A room key reaches each member device as a `key_grant:epoch:v1` row (produced by the store).
-`rooms` builds the wrap: HPKE base mode over X-Wing (`xwing_hpke_aes256_gcm_hkdf_sha256`),
-`wrapped_dek = encapsulation (1,120) || AEAD ciphertext (32-byte key + 16 tag)`, and installs a
-grant addressed to this node.
-
-- **Guarantee.** A grant to the wrong recipient, or with the wrong info, is not for this node;
-  a removed recipient cannot open bodies sealed under a key minted after its removal.
-- **Limits.** The HPKE `info` is the caller's. CC_OBLIGATIONS A11: the text names another wrap
-  algorithm for a wrap to an occurrence's encryption keys, pins the info `CEG-room-wrap/2`, and
-  wraps a map, not a bare key; one side must move before genesis.
-- **Status.**
-  - Released line (45/46): partly (MLS Welcome wrap, and key grants on the old envelope).
-  - Rebuild (47): CHANGED: grants as rows replace MLS Welcomes. BUILT, NOT YET INTEGRATED:
-    `rooms::keys` on `s47/rooms`.
-  - Depends on: persist producing the grant rows; a ruling on the wrap algorithm.
+### 5.2 Grants to a room key and to a device
+A room wrap carrying the host's binding flows back, and a device grant only that device opens;
+a bare-key room wrap is refused by name.
+- **State:** BUILT
+- **Module:** `src/rooms/keys.rs`
+- **Witness:** `a_device_grant_round_trips_and_only_that_device_opens_it`
+- **Released line (45/46):** partly (MLS Welcome)
 
 ### 5.3 The chat body seal
-
-Per-author content key = HKDF-SHA256 over the room key with info
-`["CEG-chat-key/1", room group id, author, kid]`; AES-256-GCM with a 12-byte random nonce per
-seal; `sealed = nonce || ciphertext || tag`. The host builds the associated data (which carries
-the suite label `CEG-chat-body/1`) and picks the key when two mints are concurrent.
-
-- **Guarantee.** A wrong author, kid, room, AAD or a tampered byte fails to open; 10,000 seals
-  have distinct nonces; the suite has a known answer in the tests.
-- **Limits.** About 2^32 seals per content key with random nonces. The labels are not yet in
-  the Constitution's text, and the genesis bake owes known answers for both (plan 5.1a).
-  `write_author_has_no_wrap_target` is not emitted (CIRISEdge#1046).
-- **Status.**
-  - Released line (45/46): partly (chat sealed under an MLS-derived room key).
-  - Rebuild (47): CHANGED: keyed from the granted room key, not an MLS exporter. BUILT, NOT YET
-    INTEGRATED: `rooms::keys` on `s47/rooms`.
-  - Depends on: the text taking the labels.
+- **State:** BUILT
+- **Module:** `src/rooms/keys.rs`
+- **Witness:** `the_chat_body_suite_has_this_known_answer`
+- **Released line (45/46):** partly (under an MLS-derived key)
 
 ### 5.4 The stream key for calls
+- **State:** BUILT
+- **Module:** `src/rooms/keys.rs`
+- **Witness:** `the_stream_dek_has_this_known_answer`
+- **Released line (45/46):** partly
 
-Stream key = HKDF-SHA256 over the room key with info
-`["CEG-stream-dek/1", room group id, minter, epoch, stream id]`.
+### 5.5 Past-epoch keys deleted after the archive window (CIRISEdge#1044)
+- **State:** BUILT
+- **Module:** `src/rooms/keys.rs`
+- **Witness:** `expired_keys_no_longer_open_and_are_gone_after_reload`
+- **Released line (45/46):** yes (MLS archive mode)
 
-- **Guarantee.** The chat key and the stream key differ; the stream key has a known answer.
-- **Status.**
-  - Released line (45/46): partly (an MLS-exporter stream key).
-  - Rebuild (47): CHANGED: from the room key. BUILT, NOT YET INTEGRATED: `rooms::keys` on
-    `s47/rooms`.
-  - Depends on: the text taking the label.
+### 5.6 The seal's write refusals (CIRISEdge#1046)
+A key with no grant refuses to seal; `recipient_excluded` has one spelling and is counted.
+- **State:** BUILT
+- **Module:** `src/rooms/keys.rs`
+- **Witness:** `recipient_excluded_has_one_spelling_and_is_counted`
+- **Released line (45/46):** no
 
-### 5.5 Re-key on removal
+### 5.7 MLS, lifted and off
+The per-room MLS group, Welcome wrap, archive mode, state at rest and openmls panic isolation,
+compiled only under the cargo feature `rooms-mls` (off by default). Not day one.
+- **State:** BUILT (behind `rooms-mls`)
+- **Module:** `src/rooms/mls/`
+- **Witness:** `a_short_init_key_past_the_gate_is_refused_and_the_group_survives`
+- **Released line (45/46):** yes
 
-A new room key is minted when a member is removed, so the removed member cannot open what
-follows.
-
-- **Guarantee.** After a mint that excludes a recipient, that recipient cannot open new bodies
-  (test `removal_the_removed_recipient_cannot_open_new_bodies`).
-- **Limits.** Ruling CIRISEdge#1052 (later than plan 5.1a, and so it wins): mint on a removal
-  only, coalesced over 2 s by the host, never on an admission; a joiner gets the current key
-  and no earlier one. `rooms` mints on demand; the policy is the host's.
-- **Status.**
-  - Released line (45/46): yes (MLS commit on removal).
-  - Rebuild (47): CHANGED: a host-driven mint replaces the MLS commit. The mint is BUILT, NOT YET
-    INTEGRATED (`s47/rooms`).
-  - Depends on: the host's mint policy.
-
-### 5.6 MLS (lifted, not used on day one)
-
-The persistent per-room MLS group, the Welcome wrap (HPKE base plus ML-DSA-65), archive mode,
-state at rest, and the openmls panic isolation with the KeyPackage key-length gate
-(RUSTSEC-2026-0330 and 0331), lifted from 46 under `rooms::mls`.
-
-- **Guarantee.** Nothing on the day-one path imports it.
-- **Limits.** Returns only by an owner ruling (FILES_DESIGN table row 29). If it returns, the
-  panic isolation must come with it.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): CHANGED: not used on day one ("no MLS anywhere on day one", plan 5.1a). The
-    code is carried unwired on `s47/rooms` (`rooms::mls`: 67 tests in `group.rs`, 8 in
-    `welcome_wrap.rs`, 8 in `archive_mode.rs`, 9 in `state.rs`, 4 in `crypto_panic.rs`).
-  - Depends on: an owner ruling.
-
-### 5.7 Room and chat rows
-
-Rosters, membership (invite, accept, admit, remove, leave), content rows, replies and grants
-reach their audience as ordinary rows.
-
-- **Guarantee.** As for any row (section 4).
-- **Limits.** No room witness exists in 47 yet. Edge produces none of these rows.
-- **Status.**
-  - Released line (45/46): yes (edge produced chat, roster and membership rows).
-  - Rebuild (47): NOT STARTED as room-specific work. Carriage is section 4; the producers moved
-    to persist (plan 5.1a).
-  - Depends on: persist's room doors (the order in plan section 3).
+### 5.8 Room and chat row producers
+- **State:** ABSENT (persist's, by ruling)
+- **Released line (45/46):** yes (in edge)
 
 ## 6. Sealed envelopes and the mailbox
 
 ### 6.1 Sealed envelope frames
-
-Three frames carry ciphertext from one party to one recipient key: `CSEV` (the envelope),
-`CSEA` (its acknowledgement) and `CSER` (the recipient ids a node answers for). A contact
-request, its acceptance, a private-room invitation and its answer ride them, and are never
-rows (plan 5.1a). The host seals; edge never looks inside.
-
-- **Guarantee.** Encode and decode are bounded like every other frame.
-- **Limits.** Envelope at most 16 KiB (an invitation answer with rows inside may exceed it; an
-  estimate, CC_OBLIGATIONS A43); lifetime at most 3,600 s (ruling CIRISEdge#1055 raises it to
-  7,200 s; not done); at most 2 hops; 64 recipient ids per frame.
-- **Status.**
-  - Released line (45/46): no (46 had introductions inside the JSON envelope).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::frame` on `s47/mail`.
-  - Depends on: nothing.
+`CSEV`, `CSEA`, `CSER`: at most 16 KiB, lifetime at most 3,600 s (CIRISEdge#1055 rules 7,200 s),
+at most 2 hops.
+- **State:** BUILT (frame variants exist; no runtime path sends or handles them)
+- **Module:** `src/mesh/frame.rs`
+- **Witness:** `sealed_frames_refuse_every_out_of_range_field`
+- **Released line (45/46):** no
 
 ### 6.2 The mailbox
-
-A pure core. For an asleep recipient, a forwarding node holds the envelope as ciphertext and
-drains it, oldest first, when the recipient connects; it leaves the mailbox only on a
-`Delivered` acknowledgement. A stranger may hand in an envelope; a stranger's envelope is never
-passed to another forwarder. A room body goes to a peer that answers for the recipient, else to
-at most 4 carriers, never from a stranger and never carrier to carrier.
-
-- **Guarantee.** A sleeping recipient gets the envelope once when it connects; mail for a
-  recipient that never connects is gone after the hold time; one recipient's flood does not
-  displace another's mail; 10,000 envelopes for invented recipients stay within the bounds;
-  only a direct link to the recipient gives `Delivered` (a forwarder answers `Held`).
-- **Limits.** `hold` defaults to off (CIRISEdge#1053 says on for an owned node). 16 MiB held in
-  all; 32 envelopes and 256 KiB per recipient; 8,192 recipients; hold at most 1 h (ruled 2 h,
-  CIRISEdge#1055); 20 envelopes per link and 4 per stranger link per 60 s, 200 from all
-  strangers; 8,192 remembered ids; 64 outstanding sends; resend after 5 s. A refusal is
-  answered; CIRISEdge#1056 says a stranger's refused envelope gets silence. The core is not
-  wired into the runtime.
-- **Status.**
-  - Released line (45/46): no (the member mailbox was designed only).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::mailbox` on `s47/mail` (59 tests).
-  - Depends on: the host sealing envelopes and registering recipient ids.
-
-### 6.3 Room-key recipient ids only on member links
-
-Ruling CIRISEdge#1058: a room key's recipient id is told only to peers that are members, so a
-forwarder never learns an identifier tied to a room.
-
-- **Guarantee.** None today: the recipients frame goes to every attributed peer
-  (CC_OBLIGATIONS A7).
-- **Status.**
-  - Released line (45/46): no.
-  - Rebuild (47): NOT STARTED.
-  - Depends on: the host naming which peers are members when it registers a room-key recipient.
+A forwarder holds sealed ciphertext for an asleep recipient, delivers it once on connect,
+refuses past its bounds; stranger budgets; room-body carriers.
+- **State:** BUILT (not wired into the runtime)
+- **Module:** `src/mesh/mailbox.rs`
+- **Witness:** `a_sleeping_recipient_gets_the_envelope_once_when_it_connects`
+- **Released line (45/46):** no
+- **Limits:** `hold` defaults to off (CIRISEdge#1053 rules on for an owned node); hold 3,600 s.
+  Whether recipient ids are told only to member links (CIRISEdge#1058) was not found in the code.
 
 ## 7. Calls
 
-Calls are day one (plan 5.1a), on the best-effort profile. A call stands on the room key; media
-rides the existing attributed link to each peer.
+No runtime path calls `call`. Every call witness runs on in-process harnesses.
 
 ### 7.1 The call wire
+52-byte chunk header, outer hop AEAD, 72-byte trailer, 245 B media per chunk; control messages in
+`Frame::Call`.
+- **State:** BUILT
+- **Module:** `src/call/wire.rs`, `src/call/types.rs`
+- **Witness:** `the_header_golden_bytes_are_exact`
+- **Released line (45/46):** yes
 
-One chunk per link datagram: a 52-byte header (stream id, epoch, chunk sequence, codec and
-layer bytes), an outer hop AEAD over the inner ciphertext and a 72-byte trailer (source time and
-an Ed25519 signature). Control messages (subscribe, admit, refuse, shed, offer, stamp, binding)
-ride whole and reliable inside `Frame::Call` on the Channel.
+### 7.2 Source authentication and the stream binding version 3
+The binding `ciris-edge:call-stream:v3` with the composite signature (CIRISEdge#1048), checked
+against the crypto library's known answers.
+- **State:** BUILT
+- **Module:** `src/call/auth.rs`
+- **Witness:** `the_library_binding_vectors_parse_rewrite_verify_and_resign_byte_for_byte`
+- **Released line (45/46):** partly (version 2)
 
-- **Guarantee.** Every prefix of every frame and a trailing byte are refused without a panic;
-  50,000 random byte strings panic neither decoder; golden bytes are exact.
-- **Limits.** A chunk is at most 401 bytes, leaving 245 bytes of media per chunk; a control
-  message at most 8 KiB; a binding at most 8,190 bytes; an offer names at most 3 ancestors.
-  The binding layout lifted is version 2; ruling CIRISEdge#1048 makes it version 3 with one
-  3,373-byte composite signature and a `profile` member (not done).
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `call::wire` and `call::types` on `s47/callwire`
-    (22 and 4 tests; 9 for `Frame::Call`).
-  - Depends on: nothing.
+### 7.3 The send pipeline
+Media frame to sealed units in the pacer; frames over the budget refused before sealing; the
+2^24th chunk under one key refused (`EpochExhausted`, CIRISEdge#1052).
+- **State:** BUILT
+- **Module:** `src/call/send.rs`
+- **Witness:** `an_audio_frame_over_the_budget_is_refused_before_sealing_and_consumes_no_sequence`
+- **Released line (45/46):** yes
 
-### 7.2 The link datagram path
+### 7.4 The receive pipeline
+- **State:** BUILT
+- **Module:** `src/call/recv.rs`
+- **Witness:** `a_subscriber_receives_the_publishers_audio_in_order`
+- **Released line (45/46):** yes
 
-An unreliable, unordered path for chunks on the seal's Datagram lane, through leviculum's link
-datagrams.
+### 7.5 The call core and the host's call handle
+- **State:** BUILT
+- **Module:** `src/call/core.rs`, `src/call/api.rs`
+- **Witness:** `a_published_track_is_heard_through_the_handle`
+- **Released line (45/46):** yes
 
-- **Guarantee.** On the in-memory network, a datagram never waits behind a reliable message, a
-  full queue sheds and counts while the link lives, and an oversize datagram is refused with the
-  limit.
-- **Limits.** `mesh::rns` does not implement the datagram methods; `mesh::peer` has no datagram
-  lane.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): BUILDING: the trait methods and the in-memory model are on `s47/link`; the
-    Reticulum side and the bring-up lane are not.
-  - Depends on: nothing outside the library.
+### 7.6 The relay tree
+The lifted controller (admission, selector, meters, peer state, decision log, receiver moves),
+the room's tree, the closed-loop simulator. Day one is this controller (CIRISEdge#1057).
+- **State:** BUILT
+- **Module:** `src/call/tree/`
+- **Witness:** `t1_herding_closed_loop`
+- **Released line (45/46):** yes
 
-### 7.3 The egress budget
+### 7.7 The media port of a link
+Unreliable datagrams under the link's seal; a lost datagram is never resent.
+- **State:** BUILT
+- **Module:** `src/mesh/media.rs`
+- **Witness:** `a_lost_datagram_is_never_resent_and_the_next_one_opens`
+- **Released line (45/46):** yes (another shape)
 
-`BudgetCore`: one sending rate `R` for everything the node hands its uplink, set from the age of
-the oldest unit its own link layer holds. Over 200 ms the rate is cut to just under what the
-uplink delivers; under 100 ms it rises; between, it holds. No budget is in force until the first
-reading over 200 ms, and it lifts after 3 s clear while the node used less than 60 percent of
-it. Bulk keeps a floor of 10 percent of `R` (at least 8 kbit/s).
+### 7.8 The egress budget and the pacer
+One delay-based rate for the uplink; class queues served control, audio, video, bulk.
+- **State:** BUILT
+- **Module:** `src/mesh/budget.rs`, `src/mesh/pace.rs`
+- **Witness:** `control_is_never_held_and_is_charged`
+- **Released line (45/46):** partly
 
-- **Guarantee.** Control is always taken, then audio, then video, then bulk; bulk gets its floor
-  under full media and never bursts (tests, including scenario sweeps).
-- **Limits.** Constants as above; token bucket 250 ms deep; minimum 64 kbit/s.
-- **Status.**
-  - Released line (45/46): yes (`egress_budget.rs`, fed only by calls).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::budget` on `s47/budget` (18 tests), the
-    `EstimateRate.tla` `pick` rule. The call models' restated forms are not yet re-checked.
-  - Depends on: nothing.
-
-### 7.4 The pacer
-
-Class queues in front of the budget. Every unit the node sends passes once and is charged once,
-at its wire size. The pacer draws on the budget in strict class order: control (never held),
-audio, video, bulk (in units of at most 4 kbit).
-
-- **Guarantee.** Audio is never starved by video or bulk; video is never starved by bulk; a
-  unit past its deadline is dropped at dequeue and never sent; what leaves stays within the
-  rate.
-- **Limits.** Audio queue 64 units, stale after 400 ms from source; video 1,024, stale after
-  800 ms; bulk 64. A full queue drops its oldest unit.
-- **Status.**
-  - Released line (45/46): partly (46 senders took from the budget in arrival order, the shape
-    `PacerBucket.tla` fails).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::pace` on `s47/budget` (16 tests), the
-    `PacerBucket.tla` `spec` shape (not re-checked in its restated form).
-  - Depends on: the link layer's egress age (in-memory only today).
-
-### 7.5 The relay tree
-
-The lifted controller that decides which member relays whose media to whom: per-path meters,
-admission (`usable = min(0.65 x advertised, measured) - committed - reserve`), parent selection
-with jittered join, 20 percent hysteresis, minimum dwell and make-before-break, a warm audio
-standby, peer health that is never a trust verdict, loop prevention by ancestry, and a
-deterministic SHA-256-chained decision log. Full mesh is its degenerate case. The canonical
-seat is audio only and always the last tier.
-
-- **Guarantee.** A non-member is never a tree node; the same seed gives the same run in the
-  closed-loop simulator; herding controls hold at 500 members in simulation.
-- **Limits.** Ruling CIRISEdge#1057: this is day one's controller; the text's deterministic,
-  integer-only topology with signed capacity ads is owed after day one, recorded as a named
-  limit. Scoring is in floating point. The tree's `ids` types await `call::types`.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `call::tree` on `s47/tree` (admission 31, closed-loop
-    simulator 29, selector 18, path meter 15, receiver moves 6, peer state 2, messages 2,
-    decision log 1 tests).
-  - Depends on: nothing.
-
-### 7.6 The call itself
-
-Per-chunk source authentication and the double seal, the send and receive pipelines, `CallKeys`
-over `rooms`, the store-port verb `room_member`, `CallCore` and its driver, and the host's
-`Call` API (join, events, reach, end). Screen share is a second stream.
-
-- **Guarantee.** None today. The design's day-one call: up to 6 publishing members with audio
-  and video (tables bounded at 16), members behind NAT, every chunk signed so a relay cannot
-  forge, a removed member hearing nothing after the roll, a capped uplink degrading instead of
-  collapsing.
-- **Limits.** Edge refuses to seal the 2^24th chunk under one key and asks the host for a mint
-  (CIRISEdge#1052, not built). The ten chunk source-authentication tokens are owed
-  (CIRISEdge#1046).
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): DESIGNED (EDGE_47_CALLS_DESIGN sections C.2 to C.8; build split section E).
-  - Depends on: the store's roster answer (`room_member`); the room key from `rooms`.
-
-### 7.7 The accountable stream profile and delivery acknowledgements
-
-`delivery_ack:{stream_id}` rows that show a chunk or a file was delivered, and the accountable
-profile that reads them.
-
-- **Guarantee.** None; calls run best effort only.
-- **Status.**
-  - Released line (45/46): no.
-  - Rebuild (47): NOT STARTED (CC intent ledger G11; no producer).
-  - Depends on: a producer in persist.
+### 7.9 Delivery acknowledgements and the accountable profile
+- **State:** ABSENT (calls run best effort)
+- **Released line (45/46):** no
 
 ## 8. Traffic shaping and privacy
 
-### 8.1 Link shaping
+### 8.1 The shaper and its cell codecs
+Fixed-size cells at a Poisson schedule that does not depend on what is queued; the offer, cell,
+slot report and referral codecs.
+- **State:** BUILT
+- **Module:** `src/mesh/shape/shaper.rs`, `src/mesh/shape/cell.rs`
+- **Witness:** `the_emission_schedule_does_not_depend_on_what_is_queued`
+- **Released line (45/46):** yes
 
-On a shaped (identity-plane, one-hop) link every frame is one sealed cell of a fixed size,
-sent on a Poisson schedule with cover when there is nothing real, so an observer cannot tell
-real traffic from cover. A real-cell budget per window, device classes (phone-cellular 350 B/s,
-phone-wifi 1,400, home 2,800, server 7,000, seat 33,000), at most 8 shaped non-seat links, a
-contact lane before the sync lane (at most 3 contact cells in a row), negotiation after
-attribution, and load rules that never change the rate or cover.
+### 8.2 Shaping negotiation, the bound, seat links and load rules (the shaping book)
+- **State:** ABSENT (designed: RETURN_DESIGN Group 2, `ShapingBook`)
+- **Released line (45/46):** yes
 
-- **Guarantee.** None in 47 today. Design tests include: the emitted (time, length) sequence is
-  identical whatever the queue holds.
-- **Limits.** Open questions for the owner and the Constitution: whether day-one chat rides the
-  shaped tier or a direct unshaped link; rows over 64 KiB on a shaped link; whether the link
-  seal is the conformant AEAD for cells (RETURN_DESIGN Group 2 section e). The `s47/shape`
-  branch has no commits of its own.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): DESIGNED (RETURN_DESIGN Group 2, rules S1 to S21, tasks T1 to T12). No model
-    exists for it yet (RETURN_DESIGN M.3).
-  - Depends on: store verbs `send_class`, `seat_of`, `obligation_of`; direct links for
-    device-to-device shaped links.
+### 8.3 Shaping referral built from the store and applied by a dialler
+- **State:** ABSENT (the referral codec is in 8.1)
+- **Released line (45/46):** yes
 
-### 8.2 Shaping referral
-
-A full node that refuses a shaped link refers the asker to up to 3 other nodes (at most 96 KiB,
-built within 2 s from at most 8 candidates), and each statement in a referral goes only where
-the store says the asker may have it.
-
-- **Guarantee.** None today. With one seat, a full seat cannot point a device elsewhere (CC
-  intent ledger G4).
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): DESIGNED (RETURN_DESIGN S19, task T9).
-  - Depends on: link shaping.
-
-### 8.3 The onion tier
-
-Anonymous routing (`outfox-xwing-v1` packets, relay steps, a walk with a sticky guard) for
-47.1. The route row reserves `onion_hop_xwing_pubkey` and `onion_relay`; `mesh::keys` has an
-onion hop key slot.
-
-- **Guarantee.** None.
-- **Status.**
-  - Released line (45/46): partly (packet and relay step built and dormant).
-  - Rebuild (47): NOT STARTED (47.1, plan section 5.2 item 6).
-  - Depends on: link shaping.
+### 8.4 The onion tier
+- **State:** ABSENT (47.1)
+- **Released line (45/46):** partly (dormant)
 
 ## 9. NAT traversal and direct links
 
-### 9.1 Direct links
+### 9.1 The direct-link policy
+When to propose on a forwarded attributed link, standing asked first, escalation, retries, retire,
+the facilitator rule.
+- **State:** BUILT
+- **Module:** `src/mesh/direct.rs`
+- **Witness:** `a_forwarded_attributed_link_at_the_initiator_asks_standing_then_escalates_guards_and_proposes_in_order`
+- **Released line (45/46):** yes
 
-A direct link is the same Reticulum link, moved by leviculum onto a punched UDP path; it keeps
-its link id, keys and seal. Edge owns the policy: propose only on a forwarded, attributed link,
-the initiator proposes and the responder yields 30 s, one proposal per peer in flight, a retry
-schedule (base 60 s doubling to 30 min; 1 h after a failed punch), leviculum's own retry off,
-retire on lost standing, an upgrade guard that cuts messages at the direct MTU, and a dead
-direct path returned to the relay.
+### 9.2 Leviculum's direct-link calls and the upgrade guard
+Re-proposal off, calls refused by name when they cannot run, messages cut at the direct part size
+while the guard is on, `PathChanged` keeps the link.
+- **State:** BUILT (the runtime makes no direct-link call)
+- **Module:** `src/mesh/rns.rs`
+- **Witness:** `a_part_size_that_falls_between_fragments_returns_path_changed_and_the_link_lives`
+- **Released line (45/46):** yes
 
-- **Guarantee.** None today; a device behind NAT reaches its peers through the seat.
-- **Limits.** The address predicate (who may be shown this node's address) is the store's.
-- **Status.**
-  - Released line (45/46): yes (with the one-sided punch fix).
-  - Rebuild (47): BUILDING: the store verb `may_show_address` (with its in-memory answer) is on
-    `s47/direct`, and `PathKind` / `path_of` are on the `s47/link` trait (`mesh::rns` does not
-    implement `path_of`). The `mesh::direct` core and its driver are not on any branch
-    (RETURN_DESIGN Group 3, tasks T1 to T10).
-  - Depends on: persist's door for "shares a room with, or is a consented contact of"
-    (RETURN_DESIGN E1); until then the persist adapter answers `No` and the node stays relayed.
-
-### 9.2 The facilitator
-
-The reflector that tells a node its public address: the host-named one, else the bundle's first
-serve node, else the first bootstrap peer. A seat serves it on UDP at its TCP dial port; a
-second observer at the next port classifies the NAT. Logs name the source, never the address.
-
-- **Guarantee.** None today.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): DESIGNED (RETURN_DESIGN D14, D15, task T7).
-  - Depends on: ops opening UDP on the seats (RETURN_DESIGN E3).
+### 9.3 Scripted direct paths in the in-memory network
+- **State:** BUILT
+- **Module:** `src/mesh/link/mem/direct.rs`
+- **Witness:** `an_unscripted_upgrade_is_unsupported`
+- **Released line (45/46):** no
 
 ## 10. Files and large content
 
 ### 10.1 Small files on rows
+A file inside its row is carried as any row.
+- **State:** DRIVEN (row carriage; persist produces the row)
+- **Module:** `src/mesh/replicate.rs`
+- **Witness:** `bytes_applied_at_the_receiver_equal_bytes_put_at_the_sender_for_a_64_kib_row`
+- **Released line (45/46):** yes
 
-A file small enough to ride inside its row (a content row at most the statement bound) is
-carried and replicated like any row, and is as durable as the room.
+### 10.2 The blob plane
+`CBWT`/`CBPC`/`CBMS`/`CBCN` frames, the pull core (many holders, every chunk checked), the serve
+core (the store asked before a byte is read), and the in-memory store's blob verbs.
+- **State:** BUILT
+- **Module:** `src/blob/`, `src/store_port/mem/blob.rs`
+- **Witness:** `three_holders_and_five_chunks_complete_with_every_chunk_asked_once_outside_endgame`
+- **Released line (45/46):** yes
 
-- **Guarantee.** As for any row (section 4).
-- **Limits.** The bound is the statement's (1 MiB today; 1 MiB plus 16 KiB ruled). There is no
-  file-specific code; persist produces the row.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: it is row carriage (`s47/replicate`).
-  - Depends on: persist producing file rows.
-
-### 10.2 Large files: the blob plane
-
-A blob plane beside the row plane on the same links: want chunks by hash in the context of a
-row, one piece of one chunk per Channel message, misses with no reason. The puller checks every
-chunk's SHA-256; the server asks the store at serve time, every request; only the puller's own
-store ends a pull; storage pressure defers and never refuses. Plain multi-holder chunk pull,
-rarest first, resumable, readable by range before it finishes.
-
-- **Guarantee.** None today.
-- **Limits.** Pieces ride a new lowest pacer class, so chat is never queued behind file bytes.
-  Who seals large-file chunks (the store or `rooms`) is a ruling owed (FILES_DESIGN B.9).
-- **Status.**
-  - Released line (45/46): yes (chunk-DAG pull, range reads above 64 MiB, multi-GiB transfer).
-  - Rebuild (47): DESIGNED (FILES_DESIGN Part 1, tasks B-T0 to B-T9; `BlobPlane.tla` owed).
-  - Depends on: persist asks P1 to P8 (a peer-aware blob serve door, a "rows citing this blob"
-    read, and others).
-
-### 10.3 Durability, rename, receipts and revocation for files
-
-Self and family files kept on enough devices; a file renamed with its name opening only with
-its bytes; delivery receipts; a withdrawn file no longer served. In 47 each is the store's (and
-the host's signature); the library's part is a completion event, the reader and the serve-time
-ask.
-
-- **Guarantee.** None today.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): DESIGNED (FILES_DESIGN B.6, B.8, C.3). Durability returns with persist's next
-    version with no library change, by the design's own account.
-  - Depends on: persist (`owed_blobs`, `holders_of`, custody rows).
+### 10.3 Durability, rename and receipts for files
+- **State:** ABSENT (the store's and the host's; the persist adapter serves no blob verb)
+- **Released line (45/46):** yes
 
 ## 11. Hidden groups
 
 ### 11.1 Scope-native addressing from the room key
-
-A room has no address; each member node has one per held room key, derived from the room epoch
-key and the node's id, never announced, never in a frame, a row, a log line above debug, or the
-host API. A scoped link carries the blob plane only; the carrier is chosen per send from the
-path to the peer.
-
-- **Guarantee.** None today.
-- **Limits.** The derivation's label `CEG-scope-dest/1` and the derived link identity are asks to
-  CIRISVerify (V1, V2). The text derives destinations from the MLS exporter and must change (CC
-  intent ledger item D).
-- **Status.**
-  - Released line (45/46): yes (#499, from the MLS exporter).
-  - Rebuild (47): DESIGNED (FILES_DESIGN 2A sections 2 and 3, rules H-R1 to H-R10, tasks HG-T0 to
-    HG-T7).
-  - Depends on: CIRISVerify (V1, V2); direct links for the carrier choice.
+- **State:** ABSENT (designed: FILES_DESIGN 2A)
+- **Released line (45/46):** yes
 
 ## 12. Load, budgets and back-pressure
 
-### 12.1 Bounded decoding and frame sizes
+### 12.1 Bounded decoding and size limits
+- **State:** DRIVEN
+- **Module:** `src/mesh/frame.rs`, `src/mesh/seal.rs`
+- **Witness:** `every_prefix_of_every_valid_frame_is_refused_without_a_panic`
+- **Released line (45/46):** yes
 
-Every frame decoder checks every length before it allocates; the seal refuses a frame over its
-bound before any work; the link layer refuses a message over 2 MiB.
-
-- **Guarantee.** No decoder allocates from a length field it has not checked.
-- **Status.**
-  - Released line (45/46): yes (an 8 MiB authority in the fragmenter).
-  - Rebuild (47): BUILT AND TESTED: `mesh::frame` and `mesh::seal` on `work/47.0`.
-  - Depends on: nothing.
-
-### 12.2 Replication back-pressure
-
-Wants are capped in flight, the rest wait in a backlog, the driver holds back feed reads while
-its outbox is long, and an over-bound `Have` is dropped, counted and advertised again later.
-
-- **Guarantee.** With in-flight capped at two and fifty rows, all arrive and never more than two
-  fly.
-- **Status.**
-  - Released line (45/46): yes (another shape).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::replicate` and `mesh::driver` on
-    `s47/replicate`.
-  - Depends on: nothing.
+### 12.2 Request-door rate windows
+- **State:** DRIVEN
+- **Module:** `src/mesh/request.rs`
+- **Witness:** `forged_requests_with_a_victims_key_record_do_not_spend_the_victims_budget`
+- **Released line (45/46):** partly
 
 ### 12.3 One keyed rate limiter
-
-`rate_limit.rs`: one limiter with fair eviction (charge the largest source). The admission core
-uses it for its per-key ledger.
-
-- **Guarantee.** As in its 23 tests.
-- **Limits.** The request door and the mailbox keep their own rate windows and do not use it
-  (feature ledger clean check item 12).
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): BUILT AND TESTED: carried from 46 on `work/47.0` (23 tests).
-  - Depends on: nothing.
+Used by the admission core and the mailbox, neither of which the runtime calls.
+- **State:** BUILT
+- **Module:** `src/rate_limit.rs`
+- **Witness:** `a1_a_flooding_key_is_denied_and_others_are_untouched`
+- **Released line (45/46):** yes
 
 ### 12.4 The service ladder and shed levers
+- **State:** BUILT (carried; nothing calls them)
+- **Module:** `src/load_ladder.rs`, `src/load_levers.rs`
+- **Witness:** `host_pressure_raises_at_once_and_lowers_one_step_per_cooldown`
+- **Released line (45/46):** yes
 
-`load_ladder.rs` (service tiers under load) and `load_levers.rs` (leased host shed levers),
-carried whole from 46, plus `reachability.rs` and `runtime_budget.rs`.
+### 12.5 Reachability tracker and runtime thread budget
+- **State:** BUILT (carried; nothing calls them)
+- **Module:** `src/reachability.rs`, `src/runtime_budget.rs`
+- **Witness:** `ratio_zero_when_no_attempts`
+- **Released line (45/46):** yes
 
-- **Guarantee.** As in their own tests (11, 10, 13 and 7).
-- **Limits.** Nothing in the 47 mesh calls them. Shaping is to wire the ladder (RETURN_DESIGN
-  a.6).
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): BUILT AND TESTED: carried on `work/47.0`, not wired.
-  - Depends on: link shaping for the ladder's shaped-link rules.
-
-### 12.5 Relief levers read from mesh configuration
-
-A node reads the `mesh_config` relief keys and acts on them, or reports a relief as not taken.
-
-- **Guarantee.** None: no branch reads any key (CC_OBLIGATIONS A42).
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): NOT STARTED (FILES_DESIGN 2B names it HS-T5 with no design body).
-  - Depends on: persist's `mesh_config` answer.
+### 12.6 Relief levers read from mesh configuration
+- **State:** ABSENT
+- **Released line (45/46):** yes
 
 ## 13. Trust, the accord and the halt
 
-### 13.1 The halt, end to end
+### 13.1 The halt carried first
+Class 0 first (4.10), the accord set in every link's first frames (3.3), and a wait never booked
+as a refusal (4.9).
+- **State:** DRIVEN (on the in-memory store)
+- **Module:** `src/mesh/peer.rs`, `src/mesh/replicate.rs`
+- **Witness:** `peer_a_keyed_unattributed_dialler_sends_its_accord_rows_sealed`
+- **Released line (45/46):** yes
+- **Limit:** on the real store the node does not start (top of this document).
 
-A halt (and the accord's other rows) reaches every node ahead of everything else, is carried by
-strangers once checked as a seated holder's signature, and if it arrives before its bundle it
-waits and is never refused.
+### 13.2 The Rooted floor and the build-attestation gate
+- **State:** ABSENT (the Rooted floor rests on the store; the gate is recommended for retirement,
+  not yet retired by name)
+- **Released line (45/46):** yes
 
-- **Guarantee.** None end to end today. What exists: the replication core retries a `Waiting`
-  with no cap (4.8), on a branch.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): NOT STARTED (CIRISEdge#1038 for the wait, CIRISEdge#1039 for first carriage).
-  - Depends on: the adapter's `Waiting` mapping; the store's `accord_set()` and class answer.
-
-### 13.2 Rooting and the Rooted floor
-
-46 rooted a peer in edge (Rooted against Advisory, a recursive trust bootstrap). In 47 a link is
-attributed against the store's route row on every bring-up, and what may cross before a peer is
-Rooted rests wholly on the store.
-
-- **Guarantee.** Attribution, as in 2.5.
-- **Limits.** No port verb or document says the store implements the Rooted floor
-  (CC_OBLIGATIONS A6).
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): CHANGED: edge holds no Rooted state; the store's answers decide. Attribution
-    is BUILT, NOT YET INTEGRATED (`s47/peer`).
-  - Depends on: the store answering for the Rooted floor.
-
-### 13.3 The build-attestation gate
-
-46 could gate a durable transport-binding save on a peer's build attestation (`CBND`).
-
-- **Guarantee.** None. The text never required a gate (CC intent ledger G13).
-- **Status.**
-  - Released line (45/46): yes (off by default).
-  - Rebuild (47): NOT STARTED. FILES_DESIGN recommends retiring it; the steward has not retired
-    it by name.
-  - Depends on: a steward decision.
-
-### 13.4 Telemetry for probe detection
-
-Ruled by the steward (plan section 9, latest revision): detection of an adversary's probing is
-required and lives in the server's lens crate; edge exposes typed telemetry for it (every
-refusal by its registered name, rate hits, the link or peer where known) and holds no detection
-logic.
-
-- **Guarantee.** Refusals are counted by name (section 14); the registered names are owed
-  (CIRISEdge#1056).
-- **Status.**
-  - Released line (45/46): partly (an in-edge observer, off by default).
-  - Rebuild (47): NOT STARTED as a defined telemetry surface for the server.
-  - Depends on: the register taking edge's token list.
+### 13.3 Probe-pattern detection in edge
+- **State:** ABSENT (ruled the server's; edge exposes typed telemetry, 14.1)
+- **Released line (45/46):** partly
 
 ## 14. Telemetry
 
-### 14.1 The runtime's metrics
-
-`MeshHandle::metrics_snapshot()` sums every layer's counters (bring-up, replication, request
-door, dialer, link layer) into one map of named tokens.
-
-- **Guarantee.** The metrics sum every layer (test `node_metrics_sum_every_layer`).
-- **Limits.** The mailbox, calls and admission are not in the runtime yet.
-- **Status.**
-  - Released line (45/46): yes (another surface).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::node` on `s47/peer`.
-  - Depends on: nothing.
+### 14.1 Typed counters and the refusal stream
+Counters keyed by (token, scope), a bounded refusal stream that never slows a link, a bounded
+table that folds closed links.
+- **State:** DRIVEN (`MeshHandle::metrics_snapshot`, `metrics_totals`, `events`)
+- **Module:** `src/mesh/metrics.rs`, `src/mesh/node.rs`
+- **Witness:** `node_a_refusal_on_an_attributed_link_is_counted_under_its_peer_and_streamed_once`
+- **Released line (45/46):** partly
 
 ### 14.2 The carried observability and telemetry modules
+- **State:** BUILT (carried; the runtime does not call them)
+- **Module:** `src/observability.rs`, `src/telemetry.rs`, `src/wire_bytes.rs`, `src/link_census.rs`, `src/log_throttle.rs`
+- **Witness:** `every_bundle_field_has_exactly_one_row_and_every_row_a_field`
+- **Released line (45/46):** yes
 
-`observability.rs` (metrics, OTLP export, health probes, structured logs), the telemetry
-catalogue, wire bytes by transport and plane, the link census, per-leg call telemetry and the
-log throttle, carried whole from 46. Metrics carry no address or peer identity.
+### 14.3 Store read labels and structure sizes
+- **State:** ABSENT
+- **Released line (45/46):** yes
 
-- **Guarantee.** As in their own tests (observability 22, telemetry 22, wire bytes 8, link
-  census 10, log throttle 4).
-- **Limits.** Most series count code that is deleted; some describe peer wire age, which rule 6
-  deletes (feature ledger section 3).
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): BUILT AND TESTED: carried on `work/47.0`; `mesh::frame` uses `wire_bytes`.
-  - Depends on: nothing.
-
-### 14.3 The event stream
-
-`MeshHandle::events()`: link up, attributed, link down with its cause, announced, path changed.
-A subscriber that never reads does not slow the runtime. It also carries the announced-peer
-bookmark the server keeps.
-
-- **Guarantee.** None today.
-- **Status.**
-  - Released line (45/46): yes (a network event bus).
-  - Rebuild (47): DESIGNED (FILES_DESIGN 2B section 3, task HS-T3).
-  - Depends on: nothing.
-
-### 14.4 Store read labels and structure sizes
-
-Every store read names its caller; every bounded table reports its length and its bound.
-
-- **Guarantee.** None today.
-- **Status.**
-  - Released line (45/46): yes (#971, 45.1.9).
-  - Rebuild (47): DESIGNED (FILES_DESIGN 2B, tasks TL-T5, TL-T7).
-  - Depends on: nothing.
+### 14.4 A link and announce event stream for the host
+Link up, attributed, down, announced, path changed (FILES_DESIGN HS-T3).
+- **State:** ABSENT (`events` carries refusals only)
+- **Released line (45/46):** yes
 
 ## 15. Host API
 
 ### 15.1 The mesh runtime
+`Mesh::start` and `MeshHandle`: `on_request`, `request`, `peers`, `knows_peer`, `admitted`,
+`store_changed`, `metrics_snapshot`, `metrics_totals`, `events`, `own_destination`, `shutdown`.
+- **State:** DRIVEN
+- **Module:** `src/mesh/node.rs`
+- **Witness:** `node_shutdown_returns_within_its_deadline_with_links_up_and_a_send_blocked`
+- **Released line (45/46):** yes (`Edge::builder`)
 
-`Mesh::start(config)` composes the link layer, bring-up, the dial policy, one replication task
-per attributed link (its session kept to resume on the next link) and the request door, over an
-`Arc<dyn LinkLayer>` and a `StorePort`. `MeshHandle` gives the host `on_request`, `request`,
-`peers`, `knows_peer`, `admitted`, `store_changed`, `metrics_snapshot`, `own_destination` and
-`shutdown`.
-
-- **Guarantee.** Three nodes on the in-memory store converge on rows, audiences and held rows
-  without refusals; a dropped link is redialled and the exchange still converges; shutdown
-  returns within its deadline with links up and a send blocked.
-- **Limits.** It reads the node's own route from the store and refuses to start without one; it
-  publishes nothing. No task holds a lock across an await. The runtime on `s47/peer` carries
-  older copies of the link, dialer and replication modules than their own branches.
-- **Status.**
-  - Released line (45/46): yes (`Edge::builder`, `Edge::run`).
-  - Rebuild (47): BUILT, NOT YET INTEGRATED: `mesh::node` on `s47/peer` (7 tests).
-  - Depends on: the store holding the node's route row.
-
-### 15.2 Bindings
-
-The library is Rust only. There is no Python binding, no UniFFI Kotlin or Swift binding, and no
-Android or iOS library built from this crate. A phone host links the Rust `MeshHandle`
-(FILES_DESIGN 2B section 2 says the owner is to confirm this).
-
-- **Guarantee.** None beyond the Rust API.
-- **Status.**
-  - Released line (45/46): yes (PyO3, UniFFI, Android `.so`, iOS xcframework).
-  - Rebuild (47): CHANGED: the bindings are retired (plan section 5.2); the agent reaches the
-    mesh through the server's API (CC intent ledger G17, to be confirmed by the agent and the
-    server).
-  - Depends on: the server's API.
+### 15.2 Language bindings (Python, Kotlin, Swift)
+- **State:** ABSENT (retired; the host API is Rust)
+- **Released line (45/46):** yes
 
 ### 15.3 Peer reach and transport stats
+- **State:** ABSENT
+- **Released line (45/46):** yes
 
-`peer_reach(peer)` (live with its path, dialable, unreachable) and `transport_stats()`.
+### 15.4 Suspend and resume as host verbs
+- **State:** ABSENT (the carried core is 1.17)
+- **Released line (45/46):** yes
 
-- **Guarantee.** None today. `peers()` already lists links with state and age.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): DESIGNED (FILES_DESIGN 2B section 2, tasks HS-T1, HS-T2).
-  - Depends on: `path_of` from direct links.
+## 16. Tools
 
-### 15.4 Cargo features
+### 16.1 The multi-container mesh harness
+- **State:** ABSENT
+- **Released line (45/46):** yes
 
-The features `work/47.0` declares: `test-anchor` (persist's and CIRISVerify's test trust
-anchor), `mesh-harness` (a tracing subscriber for harness runs), `debug-tools`,
-`holonomic-consent-decay`, `transport-reticulum` and its seven sub-features (`auto`,
-`tcp-server`, `tcp-client`, `udp`, `local`, `rnode`, `i2p`), `transport-packet-radio`, and
-`codec-fountain`, `codec-av1`, `codec-opus`, `codec-default`.
+### 16.2 Benches and the instruction-count gate
+- **State:** ABSENT (the workflows remain)
+- **Released line (45/46):** yes
 
-- **Guarantee.** `transport-reticulum`, `mesh-harness` and `test-anchor` are the lint lane's
-  features.
-- **Limits.** `debug-tools`, `holonomic-consent-decay`, `transport-packet-radio`, the `codec-*`
-  features and the interface sub-features have no code behind them in 47 (feature ledger
-  section 3). The crate version still reads 45.3.1.
-- **Status.**
-  - Released line (45/46): yes (with `pyo3`, `ffi-uniffi`, `transport-http`, `lxmf`).
-  - Rebuild (47): BUILT AND TESTED: declared in `Cargo.toml` on `work/47.0`; the lint lane
-    builds `transport-reticulum mesh-harness test-anchor`. FILES_DESIGN 2B section 5 recommends
-    deleting `debug-tools`; the other empty features await the code they name.
-  - Depends on: nothing.
+### 16.3 The log-citation source scan
+- **State:** ABSENT (the script remains in `tools/`)
+- **Released line (45/46):** yes
 
-## 16. Formal assurance and tests
+## Formal models (not counted as features)
 
-### 16.1 Model-checked core
-
-TLA+ models in the call-congestion model repository (`rules_453/`), each with a `spec` variant
-that must pass and a wrong variant that must fail. Reported checked for the rebuild's core:
-`RowCarrier.tla` (bytes unchanged, the carrier never chooses between two statements),
-`Replication.tla` (convergence, no row outside its audience, no refusal booked for a wait, every
-wait retried), `Dialer.tla` (both ends keep the same link, no dial with a raw link, backoff not
-bypassed), `LinkBringUp.tla` (no frame before attribution, no link keyed to another node's
-route), `RequestDoor.tla` (an honest sender is not starved by forgery), and the short-handle
-`Envelope.tla` encoding (a call option, not day one).
-
-- **Guarantee.** For each, TLC explores every order of events within the model's bounds.
-- **Limits.** The check results were reported by the lead; this document's author did not read
-  the run outputs. The call models (`EstimateRate`, `PacerBucket` and others) are not yet
-  re-checked in their restated forms. Many hardening and shaping rules have no model yet
-  (RETURN_DESIGN M.2, M.3).
-- **Status.**
-  - Released line (45/46): partly (other models, for the old stack).
-  - Rebuild (47): BUILT AND TESTED (the models exist and are reported checked).
-  - Depends on: nothing.
-
-### 16.2 Unit tests and known answers
-
-Every new module is a pure core with tests named as sentences. The handshake and the seal
-reproduce CIRISVerify's known-answer vectors (JSON files read only by tests); `rooms` has known
-answers for the chat body suite and the stream key; the adapter has live tests against a real
-engine on a temporary SQLite file; the Reticulum layer has loopback tests on the loopback address.
-
-- **Guarantee.** As each module's tests state.
-- **Status.**
-  - Released line (45/46): yes (another suite).
-  - Rebuild (47): BUILT AND TESTED on `work/47.0` for its modules; the branch modules' tests are
-    on their branches.
-  - Depends on: nothing.
-
-### 16.3 The mesh harness, benches and source-scan tests
-
-A multi-container mesh harness (`edge_node` and the census over this run's results), the
-instruction-count bench gate on new subjects, the log-citation test, and witnesses over
-Reticulum loopback.
-
-- **Guarantee.** None today. `.github/workflows/bench.yml` and `bench-mesh.yml` remain and run
-  against code that is gone.
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): DESIGNED (FILES_DESIGN 2B section 5, tasks TL-T1 to TL-T4).
-  - Depends on: nothing.
-
-### 16.4 The register's evidence and cross-artifact conformance
-
-The Constitution's claims register cites edge's tests as evidence for about 30 established
-claims, and the conformance suite checks the separate programs against each other.
-
-- **Guarantee.** None today: all 19 edge paths in `claims.tsv` and the 51 rows of the edge
-  implementation register are absent on every branch (CC_OBLIGATIONS A45).
-- **Status.**
-  - Released line (45/46): yes.
-  - Rebuild (47): NOT STARTED.
-  - Depends on: the Constitution re-pinning or downgrading the claims.
+TLA+ models in the call-congestion model repository (`rules_453/`). Reported TLC-checked for the
+rebuild's core: `RowCarrier`, `Replication`, `Dialer`, `LinkBringUp`, `RequestDoor`, and the
+short-handle `Envelope` encoding. The run outputs were not read for this document.
 
 ---
 
 ## What is retired, and what serves each purpose now
 
-Agreed by the steward on 2026-11-29 after the Constitution's two audits (plan section 9). These
-do not return in edge.
+Agreed by the steward on 2026-11-29 (plan section 9). These do not return in edge.
 
 | Retired | What it was for | What serves that now |
 |---|---|---|
@@ -1531,57 +823,25 @@ do not return in edge.
 | The holonomic set, in edge only | The census, the wholeness witness, the source-count gate, consent decay (Part 6) | Nothing yet. Required by the text; its functions over rows are kernel candidates for the steward to schedule. The old code and its conformance vectors stay reachable at `138f5afa` |
 | The probe-pattern observer, in edge | Detecting an adversary's probing | Ruled by the steward: detection is required and lives in the server's lens crate over all the telemetry. Edge exposes typed telemetry for it (every refusal by its registered name, rate hits, the link or peer where known) and holds no detection logic |
 
-Not retired, though once listed: the Poisson emission discipline (it is link shaping's schedule
-and returns with shaping, 8.1) and the seeder bridge (it moves to the host surface, 14.3).
-
 Already removed by earlier rulings: the HTTP transport, the LXMF propagation node,
 store-and-forward, the Python and UniFFI bindings, the signed JSON envelope and its typed
 messages, the older replication wire, every compatibility path, and MLS on the wire for day one.
 
 ## Known limits of day one
 
-These hold for 47.0 as ruled, even when every feature above is built. Sources: the CC intent
-ledger's open items (G1 to G17), CC_OBLIGATIONS, and the rulings in CIRISEdge#1038 to #1058.
-
-1. **No healing after a device compromise without a removal.** A new room key is minted only
-   on a removal (CIRISEdge#1052). A stolen device key opens every grant that device held until a
-   member is removed (G7).
-2. **No MLS.** Room keys are granted as rows; there is no TreeKEM healing and no MLS group
-   (plan 5.1a). The Constitution's MLS text must change (CC_OBLIGATIONS section 6 items 1 to 5).
-3. **Calls are best effort.** There is no `delivery_ack` producer and no accountable stream
-   profile (G11).
-4. **The relay tree is the shipped controller**, closed-loop, per node and floating point, with
-   unsigned offers, not the text's deterministic, integer-only topology with signed capacity
-   ads (CIRISEdge#1057).
-5. **The mailbox is hour-scale.** A sealed envelope is held for at most 7,200 s by ruling
-   (CIRISEdge#1055; the code holds 3,600 s today). Past that the sender sends again, and nothing
-   tells it to (G5). Rows, by contrast, wait for ever.
-6. **One seat, no referral.** A full seat cannot point a device elsewhere until the shaping
-   referral returns (G4).
-7. **No cover traffic until shaping returns.** An observer can see when and how much a link
-   sends (G8).
-8. **A sender does not learn why its row was refused.** A `Miss` never says why, by design; the
-   refusal names stay local (G12).
-9. **A person's access request about their own data has no carrier** over the mesh; deletion
-   is a `withdraws` row (G10).
-10. **Nothing gates a link on a peer's build manifest** (G13).
-11. **No census, wholeness witness, source-count gate or consent decay** in v62 (G14; retired
-    from edge).
-12. **The register's edge evidence is unanchored** until the Constitution re-pins it (G16).
-13. **The agent has no direct binding**; it reaches the mesh through the server (G17).
-14. **A pairing is checked by a code only if the client shows one** (G2).
-15. **Join and invitation sizes may be too small.** The join answer is capped at 8 KiB and a
-    sealed envelope at 16 KiB, against estimates of 11 to 19 KB and about 20 KB (CC_OBLIGATIONS
-    A43; arithmetic, not measured).
-16. **TCP only, and relayed through the seat**, until interfaces beyond TCP and direct links
-    return (sections 1.8, 9.1).
-
-## Facts this document could not verify
-
-- That the TLA+ models in 16.1 pass under TLC: reported by the lead, run outputs not read.
-- That any test named here passes: no test was run; counts are from the source.
-- Whether a phone host linking the Rust API is the intended mobile surface: FILES_DESIGN says
-  the owner is to confirm.
-- The size estimates in Known limit 15: arithmetic by the obligations audit, not measured.
+1. A node does not start on the real store at this revision (top of this document).
+2. No healing after a device compromise without a removal: a room key is minted on a removal only
+   (CIRISEdge#1052).
+3. No MLS on day one; the lifted code is behind `rooms-mls`.
+4. Calls are best effort: no `delivery_ack` producer (7.9).
+5. The relay tree is the shipped closed-loop controller, not the text's deterministic topology
+   with signed capacity ads (CIRISEdge#1057).
+6. The mailbox is hour-scale and not wired; past its hold the sender sends again, and nothing
+   tells it to.
+7. No cover traffic until the shaping book is wired; an observer sees when and how much a link
+   sends.
+8. A sender does not learn why a row was refused: a `Miss` never says why.
+9. TCP and UDP are the only interfaces with traffic witnessed; radio interfaces are untested on
+   hardware.
 </content>
 </invoke>
