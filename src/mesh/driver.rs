@@ -813,6 +813,92 @@ mod tests {
         async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
             self.inner.node_at(destination).await
         }
+        async fn blob_plan(&self, _row: &RowId) -> Result<crate::store_port::PlanStep, PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn plan_chunks(
+            &self,
+            _row: &RowId,
+            _from_seq: u32,
+            _limit: u32,
+        ) -> Result<Vec<crate::store_port::ChunkEntry>, PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn holders_of(&self, _row: &RowId) -> Result<crate::store_port::Holders, PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn has_blobs(
+            &self,
+            _ids: &[crate::store_port::BlobId],
+        ) -> Result<Vec<bool>, PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn may_serve_blob(
+            &self,
+            _peer: &PeerRef,
+            _row: &RowId,
+            _id: &crate::store_port::BlobId,
+        ) -> Result<crate::store_port::MayServe, PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn get_blob(
+            &self,
+            _id: &crate::store_port::BlobId,
+        ) -> Result<Option<Arc<[u8]>>, PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn adopt_blobs(
+            &self,
+            _row: &RowId,
+            _items: &[crate::store_port::AdoptItem],
+        ) -> Result<Vec<crate::store_port::AdoptOutcome>, PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn owed_blobs(
+            &self,
+            _after: Option<RowId>,
+            _limit: usize,
+        ) -> Result<Vec<RowId>, PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn read_plain(
+            &self,
+            _row: &RowId,
+            _viewer: &PeerRef,
+            _offset: u64,
+            _len: u32,
+        ) -> Result<crate::store_port::ReadAnswer, PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn begin_blob(
+            &self,
+            _ctx: &[u8],
+            _declared_len: u64,
+        ) -> Result<Result<crate::store_port::BlobWriter, crate::store_port::RefusalName>, PortError>
+        {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn write_part(
+            &self,
+            _w: crate::store_port::BlobWriter,
+            _seq: u32,
+            _plaintext: &[u8],
+        ) -> Result<crate::store_port::WriteOutcome, PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn finish_blob(
+            &self,
+            _w: crate::store_port::BlobWriter,
+        ) -> Result<Result<crate::store_port::Published, crate::store_port::RefusalName>, PortError>
+        {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn abort_blob(&self, _w: crate::store_port::BlobWriter) -> Result<(), PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
+        async fn received_by(&self, _row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+            Err(PortError::Unavailable("not in this test store".into()))
+        }
         async fn routes_changed_since(
             &self,
             cursor: Option<Cursor>,

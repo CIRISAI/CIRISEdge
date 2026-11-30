@@ -89,6 +89,30 @@ impl fmt::Display for RowId {
     }
 }
 
+/// The address of stored bytes: the SHA-256 of exactly the bytes the store
+/// keeps and serves (a sealed chunk's envelope, a sealed manifest, an inline
+/// blob). Exactly 32 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlobId(pub [u8; 32]);
+
+impl BlobId {
+    /// Wrap the id bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The id's bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for BlobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_hex(&self.0, f)
+    }
+}
+
 /// A statement as received: its ids and its bytes. The bytes are immutable.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Statement {
@@ -218,6 +242,172 @@ pub enum MayShow {
     Waiting(WaitKind),
 }
 
+/// One chunk of a file, as the store read it from the manifest it opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChunkEntry {
+    /// The chunk's position in the file, from 0.
+    pub seq: u32,
+    /// The address of the chunk's stored bytes.
+    pub id: BlobId,
+    /// The length of the stored bytes (what is sent and hashed).
+    pub stored_len: u32,
+    /// The length of the plaintext the chunk holds.
+    pub plain_len: u32,
+}
+
+/// What a row's bytes are, once the store can say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PlanHead {
+    /// The address of the root blob (an inline blob, or the manifest).
+    pub root: BlobId,
+    /// How many chunks the file has.
+    pub chunks: u32,
+    /// The plaintext length of the whole file.
+    pub plain_len: u64,
+    /// The stored length of the whole file.
+    pub stored_len: u64,
+}
+
+/// The store's answer to "should this node fetch this row's bytes, and what
+/// are they".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanStep {
+    /// The plan is known. An inline blob is one chunk whose id is `root`.
+    Ready(PlanHead),
+    /// Fetch these blobs first (the manifest, or nested manifest nodes), then
+    /// ask again. At most 64.
+    Fetch(Vec<BlobId>),
+    /// A key, a grant or a row is not held yet. Not a refusal.
+    Waiting(WaitKind),
+    /// Not now (storage pressure on accept). Not a refusal.
+    Defer {
+        /// When to ask again, in milliseconds.
+        retry_after_ms: u32,
+    },
+    /// The store will not take these bytes: not a file, withdrawn, revoked,
+    /// not party to it, consent refused, over a cap. Final, and the ONLY
+    /// answer that ends a pull.
+    No(RefusalName),
+}
+
+/// Who holds a row's bytes, as the store says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Holders {
+    /// Live holders, at most 64, this node excluded.
+    Peers(Vec<PeerRef>),
+    /// The store cannot say yet. Not "no holders".
+    Waiting(WaitKind),
+}
+
+/// The store's answer to "may `peer` have blob `id`, in the context of `row`".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MayServe {
+    /// `row` cites `id` (directly or through its manifest), `peer` may receive
+    /// `row`, and the bytes are held and servable now.
+    Yes {
+        /// The length of the stored bytes.
+        stored_len: u32,
+    },
+    /// No, final for this ask.
+    No(RefusalName),
+    /// Cannot say yet. Not a `No`.
+    Waiting(WaitKind),
+    /// Not now: storage pressure, quarantine under review. Never a `No`.
+    Defer {
+        /// When to ask again, in milliseconds.
+        retry_after_ms: u32,
+    },
+}
+
+/// One blob handed to the store to keep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptItem {
+    /// The address the sender claims for `bytes`.
+    pub id: BlobId,
+    /// The bytes as received.
+    pub bytes: Arc<[u8]>,
+    /// Who sent them.
+    pub from: PeerRef,
+}
+
+/// What the store did with one adopted blob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdoptOutcome {
+    /// Kept.
+    Admitted,
+    /// Already held. Nothing changed.
+    AlreadyHeld,
+    /// Kept; waits for something not held (a grant). Not a refusal.
+    Held {
+        /// What it waits for.
+        waiting_on: WaitKind,
+    },
+    /// Not now (storage pressure). Not a refusal.
+    Defer {
+        /// When to offer again, in milliseconds.
+        retry_after_ms: u32,
+    },
+    /// The bytes do not hash to `id`. Nothing is kept; the sender is struck.
+    Mismatch,
+    /// The store will not keep the bytes.
+    Refused {
+        /// The store's name for the refusal.
+        name: RefusalName,
+        /// Whether trying again later could succeed.
+        retryable: bool,
+    },
+}
+
+/// The store's answer to a range read of a row's plaintext.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadAnswer {
+    /// The bytes asked for (fewer at the end of the file).
+    Bytes(Vec<u8>),
+    /// These chunks are not held here yet.
+    Absent {
+        /// The missing chunk positions.
+        seqs: std::ops::Range<u32>,
+    },
+    /// The store cannot say yet.
+    Waiting(WaitKind),
+    /// Final.
+    No(RefusalName),
+}
+
+/// A blob being written, by the store's handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlobWriter(pub u64);
+
+/// What the store did with one written part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// Kept.
+    Ok,
+    /// Not now (storage pressure). Not a refusal.
+    Defer {
+        /// When to write again, in milliseconds.
+        retry_after_ms: u32,
+    },
+    /// The store will not take the part.
+    Refused(RefusalName),
+}
+
+/// A finished blob: what the host hands to the store's file-row producer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published {
+    /// The store's encoding of what the row needs.
+    pub descriptor: Arc<[u8]>,
+    /// The address of the root blob.
+    pub root: BlobId,
+    /// The plaintext length.
+    pub plain_len: u64,
+}
+
+/// Most ids in one `has_blobs` ask.
+pub const MAX_HAS_BLOBS: usize = 1024;
+/// Most items in one `adopt_blobs` call.
+pub const MAX_ADOPT_ITEMS: usize = 16;
+
 /// One entry of the store's feed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FeedItem {
@@ -317,6 +507,89 @@ pub trait StorePort: Send + Sync + 'static {
     /// that cannot answer returns [`PortError::Unavailable`], which a caller
     /// reads as `Waiting`, never as `No` and never as `Yes`.
     async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError>;
+
+    /// Whether this node should fetch `row`'s bytes, and what they are.
+    /// `Waiting` and `Defer` are waits, never refusals; `No` is the only
+    /// final answer.
+    async fn blob_plan(&self, row: &RowId) -> Result<PlanStep, PortError>;
+
+    /// The chunk list of `row`'s plan from `from_seq`, at most `limit`
+    /// entries, in seq order.
+    async fn plan_chunks(
+        &self,
+        row: &RowId,
+        from_seq: u32,
+        limit: u32,
+    ) -> Result<Vec<ChunkEntry>, PortError>;
+
+    /// Who holds `row`'s bytes.
+    async fn holders_of(&self, row: &RowId) -> Result<Holders, PortError>;
+
+    /// Which of these blobs are held, in order. At most [`MAX_HAS_BLOBS`].
+    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError>;
+
+    /// Whether `peer` may have blob `id` in the context of `row`. Asked on
+    /// EVERY request, and never cached by the caller. The answer is `Yes`
+    /// only if `row` cites `id` and `peer` may receive `row`: a row about
+    /// other content cannot lend these bytes. Storage pressure is `Defer`.
+    async fn may_serve_blob(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+        id: &BlobId,
+    ) -> Result<MayServe, PortError>;
+
+    /// The bytes of blob `id` as stored, byte for byte. No authority is
+    /// checked here: the caller asked [`StorePort::may_serve_blob`] first.
+    async fn get_blob(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError>;
+
+    /// Keep blobs received for `row`, answers in order. At most
+    /// [`MAX_ADOPT_ITEMS`]. The store checks each hash itself.
+    async fn adopt_blobs(
+        &self,
+        row: &RowId,
+        items: &[AdoptItem],
+    ) -> Result<Vec<AdoptOutcome>, PortError>;
+
+    /// Rows whose bytes this node should hold and does not, after `after` in
+    /// row-id order, at most `limit`.
+    async fn owed_blobs(&self, after: Option<RowId>, limit: usize)
+        -> Result<Vec<RowId>, PortError>;
+
+    /// Read `len` plaintext bytes of `row` from `offset`, for `viewer`.
+    async fn read_plain(
+        &self,
+        row: &RowId,
+        viewer: &PeerRef,
+        offset: u64,
+        len: u32,
+    ) -> Result<ReadAnswer, PortError>;
+
+    /// Begin writing a blob of `declared_len` plaintext bytes. `ctx` is the
+    /// host's bytes for the store, never read by the library.
+    async fn begin_blob(
+        &self,
+        ctx: &[u8],
+        declared_len: u64,
+    ) -> Result<Result<BlobWriter, RefusalName>, PortError>;
+
+    /// Write the next part (one chunk) of a blob.
+    async fn write_part(
+        &self,
+        w: BlobWriter,
+        seq: u32,
+        plaintext: &[u8],
+    ) -> Result<WriteOutcome, PortError>;
+
+    /// Finish a blob. A byte count other than the declared one is refused.
+    async fn finish_blob(&self, w: BlobWriter)
+        -> Result<Result<Published, RefusalName>, PortError>;
+
+    /// Drop a blob being written and evict what was written.
+    async fn abort_blob(&self, w: BlobWriter) -> Result<(), PortError>;
+
+    /// The nodes whose receipts of `row` the store holds.
+    async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError>;
 
     /// The statement's audience. `None`: the id is not held.
     async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError>;
