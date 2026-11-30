@@ -52,17 +52,25 @@
 //!    runtime owner resolves it) and sends `MailInput::Membership`. `Member`
 //!    and `NotMember` are the store's word; `Waiting` and any error are
 //!    `Unknown`, never `NotMember`.
-//! 8. Local rooms. The room recipient ids are the 32-byte `kid`s (CC 2.6.1.7:
-//!    the key's thumbprint) of this node's OWN room keys, one per room it is in
-//!    (CC 3.1.3.2: "a sealed envelope addressed to one room key"). Edge does
-//!    not derive them: the host supplies them from the store's key records.
-//!    Which `kid` a `RoomBody` to the members of a room names is NOT ruled yet
-//!    (each member's key, or one id per room): ask the CC. `Rooms` has no list
-//!    of its rooms today (`keys.rs` `Rooms::lock`); add one if the host needs
-//!    it. Call `MailWire::sync_rooms(held, now)` whenever the set changes (after
-//!    `install_room_grant`, `install_device_grant`, a mint, a removal); it does
-//!    nothing when the set is unchanged. Identity recipients (the node's own
-//!    identity-key `kid`s) go through `MailInput::Identities`.
+//! 8. Local rooms. RULED (CC 3.1.3.2: "a sealed envelope addressed to one room
+//!    key"; CC 2.6.1.11: the addressee is the thumbprint of that room key). A
+//!    ROOM KEY is one long-lived hybrid key pair per device per room, and it
+//!    has a `kid` (CC 2.6.1.7: the key's 32-byte thumbprint). An EPOCH KEY is
+//!    the symmetric key a writing device mints per epoch; it has no `kid` and is
+//!    never an address. An envelope for every member of a room is ONE ENVELOPE
+//!    PER RECIPIENT ROOM KEY, each addressed to that key's `kid` and sealed (by
+//!    the host) to that key's X-Wing public key. The sender's own `kid` is
+//!    never a shared address for the room. A node announces, to member links
+//!    only, the `kid`s of ITS OWN room keys, one per private room it is in:
+//!    never another member's `kid`, and nothing about epoch keys. Edge derives
+//!    none of these: the host supplies them from the store's key records.
+//!    `Rooms` has no list of its rooms today (`keys.rs` `Rooms::lock`); add one
+//!    if the host needs it. Call `MailWire::sync_rooms(held, now)` whenever the
+//!    set changes (after `install_room_grant`, `install_device_grant`, a mint,
+//!    a removal); it does nothing when the set is unchanged. Identity
+//!    recipients (the node's own identity-key `kid`s) go through
+//!    `MailInput::Identities`. The host sends a room message as N calls to
+//!    `send_sealed`, one per recipient `kid`.
 //! 9. The host. Implement [`MailHost`]: `deliver` is the host's `on_sealed`
 //!    handler, `outcome` reports `send_sealed`, `count` goes to
 //!    `Recorder::count(token, Scope::Link(link))` or the node scope, and
