@@ -53,6 +53,8 @@ fn fact(i: usize, seat: bool) -> OnionRelayFacts {
         row_live: true,
         announced: true,
         owner_bound: true,
+        owner: PeerRef::new(&format!("owner{i}")),
+        owner_aged: true,
         opted_out: false,
         onion_hop_xwing_pubkey: Some(Box::new(hop(i).route_row_bytes())),
         transit_xwing_pubkey: Some(Box::new(transit(i))),
@@ -665,4 +667,51 @@ async fn a_store_without_the_onion_doors_is_a_wait() {
         }]
     );
     assert_eq!(exit(&NoDoors, b"row").await, tokens::EXIT_PENDING_PERSIST);
+}
+
+/// CC 5.4.6's owner filters, as the store answers them: a relay whose owner
+/// is not old enough is not dealt; an answer naming two dealable relays of
+/// one owner is refused whole and the last set stays; two relays of one owner
+/// of which only one could be dealt are fine.
+#[test]
+fn the_owner_filters_hold_at_most_one_relay_per_owner_and_only_aged_owners() {
+    let mut w = OnionWire::new(PeerRef::new("observer"), OnionConfig::default(), None);
+    let mut facts: Vec<_> = (0..12).map(|i| fact(i, i < 3)).collect();
+    facts[7].owner_aged = false;
+    assert!(tally(&w.on(OnionIn::Relays {
+        facts: facts.clone(),
+        now_ms: NOW,
+    }))
+    .is_empty());
+    let first = w.deal.clone().unwrap();
+    assert_eq!(
+        first.layer_of(&name(7)),
+        None,
+        "a young owner's relay is not dealt"
+    );
+    assert!(!first.capped.contains(&name(7)));
+    // Relay 8 now shares relay 4's owner: refused whole, the last set stays.
+    let mut repeated = facts.clone();
+    repeated[8].owner = repeated[4].owner.clone();
+    let out = w.on(OnionIn::Relays {
+        facts: repeated.clone(),
+        now_ms: NOW,
+    });
+    assert_eq!(
+        out,
+        vec![OnionOut::Count {
+            token: tokens::RELAY_SET_OWNER_REPEATED
+        }]
+    );
+    assert_eq!(w.deal.as_ref(), Some(&first));
+    // The same owner on a relay that could not be dealt anyway is no repeat.
+    repeated[8].opted_out = true;
+    let out = w.on(OnionIn::Relays {
+        facts: repeated,
+        now_ms: NOW,
+    });
+    assert_eq!(tally(&out).get(tokens::RELAY_SET_OWNER_REPEATED), None);
+    let deal = w.deal.as_ref().unwrap();
+    assert!(deal.layer_of(&name(4)).is_some() || deal.capped.contains(&name(4)));
+    assert_eq!(deal.layer_of(&name(8)), None);
 }

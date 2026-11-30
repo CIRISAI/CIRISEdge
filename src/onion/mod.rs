@@ -13,20 +13,20 @@
 //! out, the time passed in, every table bounded, nothing logged. The thin
 //! runtime glue is `crate::mesh::wire::onion`.
 //!
-//! - [`packet`] — the packet: build, peel, the suite and labels, both known
+//! - [`packet`](crate::onion::packet) — the packet: build, peel, the suite and labels, both known
 //!   answers;
-//! - [`hop_key`] — the hop key's shape, its use-time check, and this node's
+//! - [`hop_key`](crate::onion::hop_key) — the hop key's shape, its use-time check, and this node's
 //!   own hop key in custody beside the transit key;
-//! - [`relay`] — the relay step: shaped links only, period, replay bound,
+//! - [`relay`](crate::onion::relay) — the relay step: shaped links only, period, replay bound,
 //!   hold bound, and the `CONP` framing;
-//! - [`layers`] — the per-period deal of relays to three layers, a pure
+//! - [`layers`](crate::onion::layers) — the per-period deal of relays to three layers, a pure
 //!   function of the fold facts it is given, and the floor;
-//! - [`liveness`] — this node's own count of answering relays per layer;
-//! - [`sender`] — route choice over the deal and liveness, the publication
+//! - [`liveness`](crate::onion::liveness) — this node's own count of answering relays per layer;
+//! - [`sender`](crate::onion::sender) — route choice over the deal and liveness, the publication
 //!   and the delivery onto a receiver's route;
-//! - [`carriage`] — `"CONP" ‖ packet` in shaped cells, the exact byte
+//! - [`carriage`](crate::onion::carriage) — `"CONP" ‖ packet` in shaped cells, the exact byte
 //!   budget, and what the tier may carry;
-//! - [`tokens`] — every token the tier emits.
+//! - [`tokens`](crate::onion::tokens) — every token the tier emits.
 
 pub mod carriage;
 pub mod hop_key;

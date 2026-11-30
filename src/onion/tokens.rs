@@ -88,6 +88,10 @@ pub const RELAY_SET_WAITING: &str = "onion_relay_set_waiting";
 /// The store's relay set is over the tier's bound
 /// (`crate::mesh::wire::onion::MAX_RELAY_FACTS`); the last set is kept.
 pub const RELAY_SET_TOO_LARGE: &str = "onion_relay_set_too_large";
+/// The store's relay set names two relays of one owner that would both be
+/// dealt (CC 5.4.6: at most one relay per owner); the answer is refused
+/// whole and the last set is kept.
+pub const RELAY_SET_OWNER_REPEATED: &str = "onion_relay_set_owner_repeated";
 /// The store took a publication from the exit.
 pub const EXIT_ADMITTED: &str = "onion_exit_admitted";
 /// The store refused a publication from the exit.

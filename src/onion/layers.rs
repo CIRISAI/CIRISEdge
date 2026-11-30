@@ -44,7 +44,7 @@ pub const DEAL_HASH_DOMAIN: &[u8] = b"ciris:onion:layer-deal:v1";
 /// What the fold says about one node, read at deal time. Every field is a
 /// fold fact (CC 5.4.6 item 4), none is local state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)] // the CC's five membership legs, each one fold fact, named
+#[allow(clippy::struct_excessive_bools)] // the CC's membership legs, each one fold fact, named
 pub struct RelayCandidate {
     /// The node's identity reference (the route row's attester).
     pub key_id: PeerRef,
@@ -67,6 +67,10 @@ pub struct RelayCandidate {
     pub opted_out: bool,
     /// The identity is owner-bound under a trust root in the bundle's charter set.
     pub owner_bound_under_bundle_root: bool,
+    /// Its owner's age, from the witnessed head, is at least the threshold
+    /// (CC 5.4.6: "owner age"). The store answers it; the threshold is the
+    /// store's, edge holds none.
+    pub owner_aged: bool,
 }
 
 impl RelayCandidate {
@@ -85,11 +89,19 @@ pub const fn period_of(unix_seconds: u64) -> u64 {
 
 /// CC 5.4.6 item 4 — the membership predicate: a relay for the period iff
 /// its row is live and announced, carries a valid hop key and no opt-out
-/// marker, and its identity is owner-bound under a bundle root. (Shaped layer
-/// links are checked at use, on the link, not here.)
+/// marker, its identity is owner-bound under a bundle root, and its owner is
+/// old enough. (Shaped layer links are checked at use, on the link, not here;
+/// "at most one relay per owner" is the store's answer, checked where the
+/// answer comes in, `crate::mesh::wire::onion`.) These legs are the model's
+/// inputs: `formal/onion_layers` deals relays that have already passed them.
 #[must_use]
 pub fn is_relay(c: &RelayCandidate) -> bool {
-    c.row_live && c.announced && c.hop_key_valid && !c.opted_out && c.owner_bound_under_bundle_root
+    c.row_live
+        && c.announced
+        && c.hop_key_valid
+        && !c.opted_out
+        && c.owner_bound_under_bundle_root
+        && c.owner_aged
 }
 
 /// Why a seat is out of conformance with CC 5.4.6 item 1, by name.
@@ -259,6 +271,7 @@ mod tests {
             hop_key_valid: true,
             opted_out: false,
             owner_bound_under_bundle_root: true,
+            owner_aged: true,
         }
     }
 
@@ -530,6 +543,10 @@ mod tests {
             (
                 "owner_bound",
                 Box::new(|c: &mut RelayCandidate| c.owner_bound_under_bundle_root = false),
+            ),
+            (
+                "owner_aged",
+                Box::new(|c: &mut RelayCandidate| c.owner_aged = false),
             ),
         ] {
             let mut c = base.clone();
