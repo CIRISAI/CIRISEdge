@@ -1283,6 +1283,7 @@ mod tests {
     }
 
     /// Catches a refused keyed dial that leaves no count.
+    #[allow(clippy::items_after_statements)] // a local layer used by this one test
     #[tokio::test]
     async fn a_dial_the_layer_refuses_is_counted_by_its_name() {
         let w = world();
