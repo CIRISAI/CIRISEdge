@@ -21,8 +21,8 @@ use super::HelloSet;
 use super::{
     AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
     ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow,
-    NodeRoute, OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer,
-    RefusalName, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
+    NodeRoute, ObjectId, OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published, PutOutcome,
+    ReadAnswer, RefusalName, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -97,6 +97,10 @@ struct Inner {
     accord: Vec<AccordItem>,
     accord_lacks: usize,
     wait_kept: bool,
+    object_wait_row: Option<RowId>,
+    refuse_object: bool,
+    bundle_bytes: std::collections::HashSet<Vec<u8>>,
+    in_object: bool,
     keys: std::collections::HashSet<String>,
     hold_ids: HashMap<RowId, WaitKind>,
     wait_ids: HashMap<RowId, WaitKind>,
@@ -247,6 +251,11 @@ impl Inner {
             self.counters.refused += 1;
             return refused("malformed", false);
         };
+        if !self.in_object && self.bundle_bytes.contains(&bytes[..]) {
+            // A bundle statement is not a row: the real door refuses it so.
+            self.counters.refused += 1;
+            return refused("edition2_not_a_row", false);
+        }
         if offered.is_some_and(|o| o != rid) {
             self.counters.refused += 1;
             return refused("row_id_mismatch", false);
@@ -350,6 +359,10 @@ impl MemStore {
                 accord: Vec::new(),
                 accord_lacks: 0,
                 wait_kept: false,
+                object_wait_row: None,
+                refuse_object: false,
+                bundle_bytes: std::collections::HashSet::new(),
+                in_object: false,
                 keys: std::collections::HashSet::default(),
                 hold_ids: HashMap::new(),
                 wait_ids: HashMap::new(),
@@ -540,6 +553,7 @@ impl MemStore {
                 derive(self.rule, b).map(|(statement_id, row_id)| AccordItem {
                     statement_id,
                     row_id: Some(row_id),
+                    object_id: None,
                     bytes: Arc::from(*b),
                     rank: *rank,
                     kind: Arc::from("test"),
@@ -547,6 +561,45 @@ impl MemStore {
             })
             .collect();
         self.lock().accord = items;
+    }
+
+    /// Add an accord object (a bundle): these statements, one object, at
+    /// `rank` (test helper). Its items carry an object id and no row id. The
+    /// statements are refused as rows (`edition2_not_a_row`) and admitted
+    /// only by [`StorePort::apply_object`], as the real door does.
+    pub fn add_accord_object(&self, rank: u8, statements: &[&[u8]]) -> ObjectId {
+        let mut h = Sha256::new();
+        for b in statements {
+            h.update(sha(b));
+        }
+        let oid = ObjectId(h.finalize().into());
+        let mut g = self.lock();
+        for b in statements {
+            g.bundle_bytes.insert(b.to_vec());
+            if let Some((statement_id, _)) = derive(self.rule, b) {
+                g.accord.push(AccordItem {
+                    statement_id,
+                    row_id: None,
+                    object_id: Some(oid),
+                    bytes: Arc::from(*b),
+                    rank,
+                    kind: Arc::from("bundle"),
+                });
+            }
+        }
+        oid
+    }
+
+    /// Make `apply_object` answer a retryable `Waiting` until the row `row` is
+    /// held (a cited row that is neither in the list nor held). `None` clears
+    /// it.
+    pub fn object_waits_for_row(&self, row: Option<RowId>) {
+        self.lock().object_wait_row = row;
+    }
+
+    /// Make `apply_object` refuse for good.
+    pub fn refuse_objects(&self, refuse: bool) {
+        self.lock().refuse_object = refuse;
     }
 
     /// Say which rows a bundle cites that this store does not hold (test
@@ -820,6 +873,46 @@ impl StorePort for MemStore {
         Ok(self.lock().routes.get(node).cloned())
     }
 
+    async fn apply_object(
+        &self,
+        _from: &PeerRef,
+        statements: &[Arc<[u8]>],
+    ) -> Result<PutOutcome, PortError> {
+        let mut g = self.lock();
+        if g.refuse_object {
+            g.counters.refused += 1;
+            return Ok(refused("object_refused", false));
+        }
+        if let Some(r) = g.object_wait_row {
+            let held = g
+                .rows
+                .get(&r)
+                .is_some_and(|row| matches!(row.state, State::Admitted));
+            if !held {
+                g.counters.waiting += 1;
+                return Ok(PutOutcome::Waiting {
+                    on: WaitKind::MissingRow(r),
+                });
+            }
+        }
+        // All or nothing: the whole list is offered under one lock.
+        let rule = self.rule;
+        g.in_object = true;
+        let mut outcome = PutOutcome::AlreadyHeld;
+        for b in statements {
+            match g.ingest(rule, Arc::clone(b), None) {
+                PutOutcome::Admitted => outcome = PutOutcome::Admitted,
+                PutOutcome::Refused { name, retryable } => {
+                    g.in_object = false;
+                    return Ok(PutOutcome::Refused { name, retryable });
+                }
+                _ => {}
+            }
+        }
+        g.in_object = false;
+        Ok(outcome)
+    }
+
     async fn accord_set(
         &self,
         max_statements: usize,
@@ -833,19 +926,19 @@ impl StorePort for MemStore {
         // Group the statements of one row: a group goes whole or not at all.
         let mut groups: Vec<Vec<&AccordItem>> = Vec::new();
         for it in &g.accord {
-            match it.row_id {
-                Some(r) => {
-                    if let Some(grp) = groups
-                        .iter_mut()
-                        .find(|grp| grp.first().and_then(|f| f.row_id) == Some(r))
-                    {
-                        grp.push(it);
-                        continue;
-                    }
-                    groups.push(vec![it]);
-                }
-                None => groups.push(vec![it]),
+            let same = |first: &AccordItem| match (it.row_id, it.object_id) {
+                (Some(r), _) => first.row_id == Some(r),
+                (None, Some(o)) => first.object_id == Some(o),
+                (None, None) => false,
+            };
+            if let Some(grp) = groups
+                .iter_mut()
+                .find(|grp| grp.first().is_some_and(|f| same(f)))
+            {
+                grp.push(it);
+                continue;
             }
+            groups.push(vec![it]);
         }
         // A group's rank is its lowest; the sort is stable.
         groups.sort_by_key(|grp| grp.iter().map(|i| i.rank).min().unwrap_or(u8::MAX));
