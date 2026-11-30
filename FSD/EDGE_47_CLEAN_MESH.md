@@ -226,7 +226,10 @@ bindings, the signed JSON envelope).
 
 1. **Field hardening the old driver carried**: a seated canonical always announces; contact
    information is live, never last-stamped; a dead link is reaped on both sides; the link-storm
-   and dial-claim guards; the seal's before-keys hold bound.
+   and dial-claim guards; the seal's before-keys hold bound; decapsulation off the event loop
+   behind admission caps for strangers; the link pool and dial gate; no single table or lock
+   that wedges a busy node; dial and no-route backoff; an idle round that costs no store read;
+   a receive loop that never waits on the host or the store; a named link-up timeout.
 2. **Shaping**: identity, consent and chat ride the shaped tier, so day-one chat needs it. A
    layer between the seal and the link layer, with the load ladder and levers wired to it.
 3. **NAT and direct links**: one-sided punch and the facilitator the host names.
@@ -254,3 +257,34 @@ unaccounted, is the check that this list is complete (section 8, when it lands).
   verb for it; the adapter is filled when persist answers.
 - **Fast deletion breaks things at the periphery.** That is accepted. It must not break the seal,
   attribution or the row carrier, and those have their witnesses kept through every stream.
+
+## 8. The feature ledger
+
+[`EDGE_47_FEATURE_LEDGER.md`](EDGE_47_FEATURE_LEDGER.md) lists every feature the 46 candidate had
+(246 rows, from the documents, the changelog, the module tree and the test suites), each with one
+status. At 2026-11-29: 63 built or kept, 39 planned for 47.0, 27 planned later, 24 retired, 10
+moved to another component, and **83 unaccounted**. 47.0 is not tagged while a row is
+unaccounted: each gets an owner and an order here, or is retired by name by the steward.
+
+The unaccounted rows fall into these groups, with the lead's proposed disposition:
+
+| Group | Rows (examples) | Proposed |
+|---|---|---|
+| Who makes room and chat rows | Chat producers and the seal under the room key; roster and membership producers; edge-side MLS with its state at rest and the openmls panic isolation; content-encryption occurrence; group content on blobs | **Open: needs the steward, the server and persist.** The plan covers carrying these rows, not producing or sealing them |
+| Blobs and large files | Chunk scheduler, chunk-DAG pull, store gate, revocation at the bytes plane, durability for self and family files, the fountain swarm, multi-GiB transfer, file rename, file receipts | Return in 47.0 after rows replicate: a blob plane beside the row plane on the same links, with every gate decision the store's |
+| Hidden groups | Scope-native addressing, scope lifecycle, cohort addressing, link plane separation, a scoped body on the identity link (one hop) | Return in 47.0 with shaping; needs a design on the new link layer |
+| Field fixes not yet listed | Decapsulation off the event loop behind admission caps (#947); link pool and dial semaphore (#531/#532); registry wedge (#508); route and no-route backoff; an idle round costs zero store reads (#971); the receive loop never waits on the host or the store; responder link-up timeout; refused dial jittered | Added to section 5.2 item 1 |
+| First contact and trust | A code's PQC commitment binds the key record a dial fetches (#964); baked genesis seats as bootstrap peers; the build-attestation bundle gate; owned devices exchanging directly; a relay serving an announced owner binding; the contact ladder and the invite gate; the short authentication string | Return in 47.0 with first contact, each checked against the new handshake first (some are now true by construction) |
+| Replication economy and classes | Key-plane and send-set memos, one serve cursor for many consumers, egress class by row family (needs a store answer, not a parse), storage contention, touch claims, delivery mode | Return in 47.0 as needed by the single seat; the class question goes to persist |
+| Host surface | Peer reach, transport stats and link list, device facts for shaping, suspend and resume, the iOS reader-pool default | Part of the new top level, in Rust |
+| Tools | Benches and the instruction-count gate, the multi-container mesh harness, the build-manifest emitter, the log-citation test, the debug panic logger | Return before the tag; the harness first |
+| Probably dead | The multimedia tier of v0.20; the Poisson emission discipline that link shaping replaced; the directory cache and its anti-entropy driver; the holonomic pyramid, wholeness witness and consent decay; the probe-pattern detector; the role-matrix gauntlet; the field-conformance harness; the seeder bridge; JSON wire forms for key boundary and cohort scope | **Open: the steward retires these by name, or they return** |
+
+The ledger also checked the new modules against the rules of section 2. They pass on JSON,
+canonicalisation, store types and compatibility code. It found these to fix: a store wait still
+mapped to a retryable refusal in the adapter (becomes `Waiting` at integration); the hello set
+sent unsealed to any dialler, including by a node that is unannounced; one slow link able to
+stall the link event loop; announces not yet reaching the dial policy; the default seed custody a
+file where the old one was the keystore; and leftovers of older wire versions in files kept whole.
+The port in section 4 no longer has `enqueue_own`, `ack`, `own_rows` or `key_record_of`: the host
+writes a node's own rows through the store, and the runtime only reads them.
