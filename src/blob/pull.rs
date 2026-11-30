@@ -1846,6 +1846,16 @@ impl PullBook {
         if !matches!(p.state, PState::Active) {
             return;
         }
+        // Ask what is missing: a pull that was parked and resumed may have
+        // an unanswered plan or holder question.
+        if p.head.is_none() && !p.manifest && !p.awaiting_plan {
+            p.awaiting_plan = true;
+            out.push(PullOut::AskPlan(*row));
+        }
+        if !p.holders_known && !p.awaiting_holders {
+            p.awaiting_holders = true;
+            out.push(PullOut::AskHolders(*row));
+        }
         // The next page of the chunk list, when fewer than a page is unfinished.
         if let Some(h) = p.head {
             if !p.manifest
@@ -1935,19 +1945,17 @@ impl PullBook {
         let PState::Parked(k) = &p.state else {
             return;
         };
-        match k.ask {
-            ParkAsk::Plan | ParkAsk::Completion => {
-                if !p.awaiting_plan {
-                    p.awaiting_plan = true;
-                    out.push(PullOut::AskPlan(*row));
-                }
-            }
-            ParkAsk::Holders => {
-                if !p.awaiting_holders {
-                    p.awaiting_holders = true;
-                    out.push(PullOut::AskHolders(*row));
-                }
-            }
+        // A pull can wait on two things at once (the plan and the holders);
+        // ask whatever is still missing, and the parking question always.
+        let need_plan = p.head.is_none() || k.ask != ParkAsk::Holders;
+        let need_holders = p.holders.is_empty() || k.ask == ParkAsk::Holders;
+        if need_plan && !p.awaiting_plan {
+            p.awaiting_plan = true;
+            out.push(PullOut::AskPlan(*row));
+        }
+        if need_holders && !p.awaiting_holders {
+            p.awaiting_holders = true;
+            out.push(PullOut::AskHolders(*row));
         }
     }
 

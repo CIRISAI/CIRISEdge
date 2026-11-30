@@ -1,0 +1,1595 @@
+//! The blob plane connected to the runtime: the serve and pull cores, the
+//! driver that runs them, and the host handle ([`Blobs`]).
+//!
+//! The cores ([`crate::blob::serve::ServeBook`], [`crate::blob::pull::PullBook`])
+//! are pure; this file runs them. One task owns both books. It takes blob
+//! frames from the demux, link facts from the runtime, the store's marks and
+//! the pacer's completions, and it executes what the books ask against the
+//! store port, the links and the pacer.
+//!
+//! # Rules this file keeps
+//!
+//! * **The receive path never waits on the store.** A frame is `try_send`
+//!   into one bounded inbox (1,024); full is a shed and a count
+//!   (`mesh_blob_in_shed`), never a closed link: an asker heals a gap by
+//!   re-wanting, a puller by its silence rule. Every store call runs as a job
+//!   in a set of at most 16 and reports back through the same inbox.
+//! * **A wait is never a refusal.** A store that answers
+//!   [`PortError::Unavailable`] (every blob verb does, on the real adapter,
+//!   today) is never read as an answer: a plan becomes
+//!   `PlanStep::Waiting`, the holders `Holders::Waiting`, an adopt a
+//!   `Defer`, a serve ask `MayServe::Waiting`, all named
+//!   [`STORE_UNAVAILABLE`]. A pull parks on it (the host sees
+//!   `ParkCause::Waiting(Other("store_unavailable"))`) and re-asks on the
+//!   store's mark and on its backoff. Everything runs on `MemStore`.
+//! * **Only the node's own store ends a pull** (the pull core's rule); this
+//!   file adds nothing that can.
+//! * **Pieces ride the pacer as `Class::Blob`**, one ticket from the
+//!   [`PieceGate`] each, so the pacer's own blob queue is never reached; the
+//!   serve core's caps (8 per link, 32 per node) equal the gate's. A
+//!   ticketed unit's completion ([`PaceDone`]) is the serve core's `Sent`.
+//!   The unit carries the PLAINTEXT frame bytes (the pacer's wire cost adds
+//!   the seal); the runtime's [`PaceSink`](crate::mesh::pace::PaceSink)
+//!   turns a `Class::Blob` unit back into a frame with [`unit_frame`] and
+//!   queues it on the link's `frames_out`, where the link task seals it.
+//! * Requests, misses and cancels are small and go straight to the link's
+//!   `frames_out` (the control class); a full queue counts and drops, and the
+//!   asker's rules heal it.
+//!
+//! # RUNTIME HOOKUP
+//!
+//! Nothing below is applied; the runtime owner does it.
+//!
+//! **1. `MeshConfig` gains** `pub blob: Option<BlobWireConfig>` (`None`: no
+//! blob plane; blob frames are then counted and ignored as today).
+//!
+//! **2. `MeshHandle` gains** `pub fn blobs(&self) -> Option<Blobs>`, the host
+//! handle: `publish`, `pull`, `reader`, `received_by`.
+//!
+//! **3. `Mesh::start`**, after the pacer exists (the egress-budget task owns
+//! its construction; it must build `PacerTask::with_gate(port, sink,
+//! Some(gate), Some(done_tx))` with `gate = PieceGate::new()` and
+//! `(done_tx, done_rx) = mpsc::channel(256)`; the gate and `done_rx` are for
+//! blob pieces only, because only pieces carry tickets):
+//! ```ignore
+//! let hub: Arc<dyn BlobHub> = Arc::new(RuntimeHub { sh: sh.clone() });
+//! let (wire, blobs, task) = BlobWire::new(
+//!     cfg.blob?, hub, store.clone(), clock.clone(), pacer_handle.clone(),
+//!     gate.clone(), done_rx, count_fn, shutdown_tx.subscribe(), me.clone());
+//! sh.spawn(task.run());
+//! sh.blob = Some(Arc::new(wire)); // and keep `blobs` for `MeshHandle::blobs`
+//! ```
+//! `RuntimeHub` implements [`BlobHub`] over `Shared`:
+//! * `link_to(peer)`: the attributed link in `Inner.links` whose state is
+//!   `Attributed { peer }`, with `LinkFacts { path_rank, piece_max:
+//!   blob::wire::piece_max(layer.part_size(link)), shaped }`. `path_rank` is
+//!   direct 0, roster relay 1, other 2, seat only 3 (from the direct-link
+//!   notices and the roster); `shaped` is the shaper's answer for the link.
+//! * `out(link)`: `Inner.links[link].out.clone()` (the link's `frames_out`).
+//! * `want_link(peer, room)`: dial the peer's destination (the dialler's
+//!   `WantPeer`) over the identity link, or over the scoped carrier for
+//!   `room` when it is a scoped group; when the link is attributed the
+//!   runtime calls `blob.link_up` (hook 5).
+//!
+//! **4. Inbound demux**, `node.rs::route_inbound`, before the replication
+//! `_ =>` arm:
+//! ```ignore
+//! Frame::Blob(b) => match &sh.blob {
+//!     Some(w) => w.on_frame(link, peer, b),
+//!     None => sh.rec.count("mesh_blob_unrouted", sh.scope_of(link)),
+//! },
+//! ```
+//! (`peer` is `Inbound.peer`; `peer.rs` already refuses blob frames on an
+//! unattributed link, and `on_frame` refuses them again.)
+//!
+//! **5. Link facts.** When a link becomes attributed (`link_task::on_state`):
+//! `blob.link_up(link, peer.clone(), facts)`; when it closes (end of
+//! `link_task`): `blob.link_down(link, peer)`; when its part size falls (a
+//! [`DirectNotice::Reprofile`](crate::mesh::wire::direct::DirectNotice)) or
+//! its path or shaping changes: `blob.link_up(link, peer, new_facts)` again
+//! (the books take new facts for a known link). A shaped link carries no blob
+//! frames: `shaped: true` makes `on_frame` drop and count
+//! `mesh_blob_on_shaped_link`.
+//!
+//! **6. Store mark.** Wherever the runtime wakes replication on a store
+//! change: `blob.store_changed()` (re-asks every parked pull once and scans
+//! `owed_blobs`).
+//!
+//! **7. Pacer sink.** The runtime's `PaceSink::send` for a unit of
+//! `Class::Blob`:
+//! ```ignore
+//! if let (Some(frame), Some(out)) = (unit_frame(&item), hub.out(item.link)) {
+//!     let _ = out.try_send(frame); // PaceDone::Sent follows either way
+//! }
+//! ```
+//! A unit of another class is the pacer owner's.
+//!
+//! **8. Store port verbs used (all 14 exist; they answer `Unavailable` on the
+//! real adapter today, and the handle then reports the named wait):**
+//! `blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`,
+//! `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`,
+//! `write_part`, `finish_blob`, `abort_blob`, `received_by`.
+//!
+//! **9. Telemetry** (no names, addresses or paths): every token here is a
+//! constant with the `blob_wire_` or `mesh_blob_` prefix.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::io::SeekFrom;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, ReadBuf};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use crate::blob::pull::{Origin, PullBook, PullConfig, PullEvent, PullIn, PullOut};
+use crate::blob::serve::{ServeBook, ServeConfig, ServeIn, ServeOut};
+use crate::blob::wire::BlobFrame;
+use crate::blob::{LinkFacts, RoomRef};
+use crate::mesh::driver::Clock;
+use crate::mesh::frame::Frame;
+use crate::mesh::link::LinkHandle;
+use crate::mesh::pace::{Class, Lane, PaceDone, PacerHandle, PieceGate, Queued};
+use crate::store_port::{
+    AdoptItem, AdoptOutcome, BlobId, Holders, MayServe, PeerRef, PlanStep, PortError, Published,
+    ReadAnswer, RefusalName, RowId, StorePort, WaitKind, WriteOutcome, MAX_HAS_BLOBS,
+};
+
+/// The sink for a count: the runtime passes its recorder.
+pub type CountFn = Arc<dyn Fn(&'static str) + Send + Sync>;
+
+/// The name of the wait a store that cannot answer is read as.
+pub const STORE_UNAVAILABLE: &str = "store_unavailable";
+/// A frame shed because the inbox was full.
+pub const IN_SHED: &str = "mesh_blob_in_shed";
+/// A frame dropped because its link carries no blob frames (shaped).
+pub const ON_SHAPED_LINK: &str = "mesh_blob_on_shaped_link";
+/// A frame dropped because its link is not attributed.
+pub const UNATTRIBUTED: &str = "mesh_peer_unattributed_frame";
+/// A frame for a link the wire was never told is up.
+pub const LINK_UNKNOWN: &str = "blob_wire_link_unknown";
+/// A control frame that could not be queued on its link.
+pub const SEND_FAILED: &str = "blob_wire_send_failed";
+/// A piece waited for a gate ticket.
+pub const GATE_WAIT: &str = "blob_wire_gate_wait";
+/// A piece refused at the pacer's door.
+pub const PACER_REFUSED: &str = "blob_wire_pacer_refused";
+/// A store question read as a wait because the store was unavailable.
+pub const STORE_WAIT: &str = "blob_wire_store_unavailable";
+/// A pull event the host's channel had no room for.
+pub const EVENT_LOST: &str = "blob_wire_event_lost";
+/// A host command or link fact that needed a task to queue.
+pub const INBOX_SPILL: &str = "blob_wire_inbox_spill";
+
+const PART_BYTES: usize = 256 * 1024;
+const READ_CHUNK: u32 = 64 * 1024;
+const OWED_PAGE: usize = 64;
+const OWED_PAGES: usize = 8;
+const ASK_TRIES: u32 = 3;
+const UNAVAILABLE_ADOPT_RETRY_MS: u32 = 5_000;
+
+/// The wire's settings.
+#[derive(Debug, Clone)]
+pub struct BlobWireConfig {
+    /// The serve core's limits.
+    pub serve: ServeConfig,
+    /// The pull core's limits.
+    pub pull: PullConfig,
+    /// Depth of the one inbound queue.
+    pub inbox: usize,
+    /// Store jobs running at once.
+    pub store_jobs: usize,
+    /// How long `publish` waits out a store `Defer` before it fails `Busy`.
+    pub publish_defer_ms: u64,
+    /// Seed of the pull core's tie-breaks.
+    pub seed: u64,
+}
+
+impl Default for BlobWireConfig {
+    fn default() -> Self {
+        Self {
+            // A pull has up to `chunks_in_flight` wants out to one holder (8);
+            // a server that served fewer at once would miss the rest, and a
+            // miss is read as "this holder lacks it". So the serve side takes
+            // as many per link as a puller sends.
+            serve: ServeConfig {
+                per_link_serving: 8,
+                ..ServeConfig::default()
+            },
+            pull: PullConfig::default(),
+            inbox: 1_024,
+            store_jobs: 16,
+            publish_defer_ms: 120_000,
+            seed: 0x5EED_0B10,
+        }
+    }
+}
+
+/// What the runtime offers the blob plane.
+pub trait BlobHub: Send + Sync + 'static {
+    /// The attributed link to `peer` and its facts, if there is one.
+    fn link_to(&self, peer: &PeerRef) -> Option<(LinkHandle, LinkFacts)>;
+    /// The queue of frames the link task seals and sends on `link`.
+    fn out(&self, link: LinkHandle) -> Option<mpsc::Sender<Frame>>;
+    /// Ask for a link to `peer` (the identity link, or the scoped carrier for
+    /// `room`). The outcome arrives as [`BlobWire::link_up`].
+    fn want_link(&self, peer: &PeerRef, room: Option<RoomRef>);
+}
+
+/// A `Class::Blob` unit, back as the frame it carries, for the pacer's sink.
+#[must_use]
+pub fn unit_frame(unit: &Queued) -> Option<Frame> {
+    if unit.class != Class::Blob {
+        return None;
+    }
+    Frame::decode(&unit.bytes).ok()
+}
+
+// ------------------------------------------------------------ host types
+
+/// Progress of one pull.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Progress {
+    /// Chunks held.
+    pub chunks_held: u32,
+    /// Chunks in the file.
+    pub chunks: u32,
+    /// Stored bytes held.
+    pub bytes_held: u64,
+    /// The plaintext length.
+    pub plain_len: u64,
+}
+
+/// How a pull ended. A wait is never an end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullEnd {
+    /// Every chunk is held.
+    Complete {
+        /// The address of the root blob.
+        root: BlobId,
+    },
+    /// This node's own store said no.
+    Refused(RefusalName),
+    /// The host cancelled it.
+    Cancelled,
+}
+
+/// Why a pull could not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PullError {
+    /// `max_parked` pulls are held.
+    #[error("blob: too many pulls")]
+    Busy,
+    /// The blob plane has stopped.
+    #[error("blob: stopped")]
+    Stopped,
+}
+
+/// Why a publish did not complete.
+#[derive(Debug, thiserror::Error)]
+pub enum PublishError {
+    /// The reader gave another count than declared. Nothing is published.
+    #[error("blob: declared {declared} bytes, the reader gave {read}")]
+    DeclaredLengthMismatch {
+        /// The count declared.
+        declared: u64,
+        /// The count read (one past the declared one means "more").
+        read: u64,
+    },
+    /// The reader failed.
+    #[error("blob: reader: {0}")]
+    Reader(std::io::Error),
+    /// The store refused the blob.
+    #[error("blob: refused: {0}")]
+    Refused(RefusalName),
+    /// The store deferred for longer than `publish_defer_ms`. Not a refusal.
+    #[error("blob: store busy")]
+    Busy,
+    /// The store could not answer: a named wait, the caller may try again.
+    #[error("blob: store: {0}")]
+    Store(PortError),
+}
+
+enum Cmd {
+    Pull {
+        row: RowId,
+        room: Option<RoomRef>,
+        reply: oneshot::Sender<Result<Pull, PullError>>,
+    },
+    Cancel {
+        row: RowId,
+    },
+    Prioritize {
+        row: RowId,
+        seqs: std::ops::Range<u32>,
+    },
+}
+
+/// A running pull, as the host holds it.
+pub struct Pull {
+    row: RowId,
+    events: Option<mpsc::Receiver<PullEvent>>,
+    progress: watch::Receiver<Progress>,
+    end: watch::Receiver<Option<PullEnd>>,
+    cmd: mpsc::Sender<Cmd>,
+}
+
+impl Pull {
+    /// The events, taken once: planned, parked (with its cause), resumed,
+    /// progress, complete. Bounded; progress is dropped first when the host
+    /// is slow. [`Self::done`] is the reliable end.
+    pub fn events(&mut self) -> Option<mpsc::Receiver<PullEvent>> {
+        self.events.take()
+    }
+
+    /// The progress, current.
+    #[must_use]
+    pub fn progress(&self) -> watch::Receiver<Progress> {
+        self.progress.clone()
+    }
+
+    /// Wait for the end. A parked pull does not end.
+    pub async fn done(mut self) -> PullEnd {
+        loop {
+            if let Some(e) = self.end.borrow().clone() {
+                return e;
+            }
+            if self.end.changed().await.is_err() {
+                return self.end.borrow().clone().unwrap_or(PullEnd::Cancelled);
+            }
+        }
+    }
+
+    /// Cancel the pull.
+    pub fn cancel(self) {
+        let _ = self.cmd.try_send(Cmd::Cancel { row: self.row });
+    }
+}
+
+/// The host handle.
+#[derive(Clone)]
+pub struct Blobs {
+    store: Arc<dyn StorePort>,
+    cmd: mpsc::Sender<Cmd>,
+    publish_defer: Duration,
+    me: PeerRef,
+}
+
+impl Blobs {
+    /// Read `declared_len` bytes from `reader`, one store chunk at a time,
+    /// into the store. At most one chunk (256 KiB) is held in memory. A reader
+    /// that yields another count is
+    /// [`PublishError::DeclaredLengthMismatch`] and everything written is
+    /// aborted. A store `Defer` waits and retries up to `publish_defer_ms`,
+    /// then fails [`PublishError::Busy`]; it is never reported as refused. A
+    /// store that cannot answer is [`PublishError::Store`].
+    ///
+    /// # Errors
+    /// [`PublishError`].
+    pub async fn publish<R: AsyncRead + Unpin + Send>(
+        &self,
+        ctx: Vec<u8>,
+        declared_len: u64,
+        mut reader: R,
+    ) -> Result<Published, PublishError> {
+        let w = match self.store.begin_blob(&ctx, declared_len).await {
+            Ok(Ok(w)) => w,
+            Ok(Err(name)) => return Err(PublishError::Refused(name)),
+            Err(e) => return Err(PublishError::Store(e)),
+        };
+        let mut buf = vec![0u8; PART_BYTES];
+        let mut read_total: u64 = 0;
+        let mut seq: u32 = 0;
+        let started = Instant::now();
+        loop {
+            let left = declared_len.saturating_sub(read_total);
+            let want = usize::try_from(left.min(PART_BYTES as u64)).unwrap_or(PART_BYTES);
+            if want == 0 {
+                break;
+            }
+            let got = match read_full(&mut reader, &mut buf[..want]).await {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = self.store.abort_blob(w).await;
+                    return Err(PublishError::Reader(e));
+                }
+            };
+            if got == 0 {
+                break;
+            }
+            loop {
+                match self.store.write_part(w, seq, &buf[..got]).await {
+                    Ok(WriteOutcome::Ok) => break,
+                    Ok(WriteOutcome::Defer { retry_after_ms }) => {
+                        if started.elapsed() > self.publish_defer {
+                            let _ = self.store.abort_blob(w).await;
+                            return Err(PublishError::Busy);
+                        }
+                        tokio::time::sleep(Duration::from_millis(u64::from(
+                            retry_after_ms.clamp(10, 5_000),
+                        )))
+                        .await;
+                    }
+                    Ok(WriteOutcome::Refused(name)) => {
+                        let _ = self.store.abort_blob(w).await;
+                        return Err(PublishError::Refused(name));
+                    }
+                    Err(e) => {
+                        let _ = self.store.abort_blob(w).await;
+                        return Err(PublishError::Store(e));
+                    }
+                }
+            }
+            read_total += got as u64;
+            seq += 1;
+            if got < want {
+                break;
+            }
+        }
+        // One more byte must not exist.
+        let mut probe = [0u8; 1];
+        let extra = match reader.read(&mut probe).await {
+            Ok(n) => n as u64,
+            Err(e) => {
+                let _ = self.store.abort_blob(w).await;
+                return Err(PublishError::Reader(e));
+            }
+        };
+        if read_total != declared_len || extra != 0 {
+            let _ = self.store.abort_blob(w).await;
+            return Err(PublishError::DeclaredLengthMismatch {
+                declared: declared_len,
+                read: read_total + extra,
+            });
+        }
+        match self.store.finish_blob(w).await {
+            Ok(Ok(p)) => Ok(p),
+            Ok(Err(name)) => Err(PublishError::Refused(name)),
+            Err(e) => {
+                let _ = self.store.abort_blob(w).await;
+                Err(PublishError::Store(e))
+            }
+        }
+    }
+
+    /// Start (or join) the pull of this row's bytes. Idempotent per row.
+    ///
+    /// # Errors
+    /// [`PullError::Busy`] when `max_parked` pulls are held;
+    /// [`PullError::Stopped`] when the plane has stopped.
+    pub async fn pull(&self, row: RowId, room: Option<RoomRef>) -> Result<Pull, PullError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd
+            .send(Cmd::Pull { row, room, reply })
+            .await
+            .map_err(|_| PullError::Stopped)?;
+        rx.await.map_err(|_| PullError::Stopped)?
+    }
+
+    /// Read the row's plaintext with seek, for `viewer`. A range not held yet
+    /// starts or joins the pull, moves those chunks to the front, and waits
+    /// on progress.
+    #[must_use]
+    pub fn reader(&self, row: RowId, viewer: PeerRef) -> BlobReader {
+        BlobReader::new(Arc::clone(&self.store), self.cmd.clone(), row, viewer)
+    }
+
+    /// The reader for this node's own viewing.
+    #[must_use]
+    pub fn own_reader(&self, row: RowId) -> BlobReader {
+        self.reader(row, self.me.clone())
+    }
+
+    /// The nodes whose receipts of `row` the store holds.
+    ///
+    /// # Errors
+    /// The store's.
+    pub async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        self.store.received_by(row).await
+    }
+}
+
+async fn read_full<R: AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut at = 0;
+    while at < buf.len() {
+        let n = r.read(&mut buf[at..]).await?;
+        if n == 0 {
+            break;
+        }
+        at += n;
+    }
+    Ok(at)
+}
+
+// ----------------------------------------------------------------- reader
+
+type ReadFut = Pin<Box<dyn Future<Output = std::io::Result<Vec<u8>>> + Send>>;
+type LenFut = Pin<Box<dyn Future<Output = std::io::Result<u64>> + Send>>;
+
+/// A seekable reader over a row's plaintext. Reads go to the store
+/// (`read_plain`); a range the store does not hold yet starts the pull,
+/// prioritizes those chunks and waits.
+pub struct BlobReader {
+    store: Arc<dyn StorePort>,
+    cmd: mpsc::Sender<Cmd>,
+    row: RowId,
+    viewer: PeerRef,
+    pos: u64,
+    buf: Vec<u8>,
+    buf_at: usize,
+    read_fut: Option<ReadFut>,
+    len: Option<u64>,
+    len_fut: Option<LenFut>,
+    seek: Option<SeekFrom>,
+}
+
+impl BlobReader {
+    fn new(store: Arc<dyn StorePort>, cmd: mpsc::Sender<Cmd>, row: RowId, viewer: PeerRef) -> Self {
+        Self {
+            store,
+            cmd,
+            row,
+            viewer,
+            pos: 0,
+            buf: Vec::new(),
+            buf_at: 0,
+            read_fut: None,
+            len: None,
+            len_fut: None,
+            seek: None,
+        }
+    }
+
+    /// The reader's position.
+    #[must_use]
+    pub fn position(&self) -> u64 {
+        self.pos
+    }
+}
+
+fn make_read(
+    store: Arc<dyn StorePort>,
+    cmd: mpsc::Sender<Cmd>,
+    row: RowId,
+    viewer: PeerRef,
+    pos: u64,
+) -> ReadFut {
+    Box::pin(async move {
+        loop {
+            match store.read_plain(&row, &viewer, pos, READ_CHUNK).await {
+                Ok(ReadAnswer::Bytes(b)) => return Ok(b),
+                Ok(ReadAnswer::Absent { seqs }) => {
+                    // Start or join the pull and move these chunks first, then
+                    // wait on progress.
+                    let _ = cmd.send(Cmd::Prioritize { row, seqs }).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Ok(ReadAnswer::Waiting(_)) | Err(PortError::Unavailable(_)) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Ok(ReadAnswer::No(name)) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        name.to_string(),
+                    ));
+                }
+                Err(PortError::Corrupt(m)) => {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, m));
+                }
+            }
+        }
+    })
+}
+
+fn make_len(store: Arc<dyn StorePort>, row: RowId) -> LenFut {
+    Box::pin(async move {
+        loop {
+            match store.blob_plan(&row).await {
+                Ok(PlanStep::Ready(head)) => return Ok(head.plain_len),
+                Ok(PlanStep::No(name)) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        name.to_string(),
+                    ));
+                }
+                Ok(PlanStep::Fetch(_) | PlanStep::Waiting(_) | PlanStep::Defer { .. })
+                | Err(PortError::Unavailable(_)) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(PortError::Corrupt(m)) => {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, m));
+                }
+            }
+        }
+    })
+}
+
+fn offset(base: u64, delta: i64) -> std::io::Result<u64> {
+    base.checked_add_signed(delta).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "seek before the start of the file",
+        )
+    })
+}
+
+impl AsyncRead for BlobReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if this.buf_at < this.buf.len() {
+                let n = out.remaining().min(this.buf.len() - this.buf_at);
+                out.put_slice(&this.buf[this.buf_at..this.buf_at + n]);
+                this.buf_at += n;
+                this.pos += n as u64;
+                return Poll::Ready(Ok(()));
+            }
+            if out.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            if this.read_fut.is_none() {
+                this.read_fut = Some(make_read(
+                    Arc::clone(&this.store),
+                    this.cmd.clone(),
+                    this.row,
+                    this.viewer.clone(),
+                    this.pos,
+                ));
+            }
+            let Some(fut) = this.read_fut.as_mut() else {
+                return Poll::Pending;
+            };
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    this.read_fut = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(b)) => {
+                    this.read_fut = None;
+                    if b.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.buf = b;
+                    this.buf_at = 0;
+                }
+            }
+        }
+    }
+}
+
+impl AsyncSeek for BlobReader {
+    fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> std::io::Result<()> {
+        let this = &mut *self;
+        if this.seek.is_some() {
+            return Err(std::io::Error::other("a seek is already in progress"));
+        }
+        this.buf.clear();
+        this.buf_at = 0;
+        this.read_fut = None;
+        this.seek = Some(position);
+        Ok(())
+    }
+
+    fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
+        let this = &mut *self;
+        let Some(to) = this.seek else {
+            return Poll::Ready(Ok(this.pos));
+        };
+        let target = match to {
+            SeekFrom::Start(n) => n,
+            SeekFrom::Current(d) => match offset(this.pos, d) {
+                Ok(t) => t,
+                Err(e) => {
+                    this.seek = None;
+                    return Poll::Ready(Err(e));
+                }
+            },
+            SeekFrom::End(d) => {
+                let len = match this.len {
+                    Some(l) => l,
+                    None => {
+                        if this.len_fut.is_none() {
+                            this.len_fut = Some(make_len(Arc::clone(&this.store), this.row));
+                        }
+                        let Some(f) = this.len_fut.as_mut() else {
+                            return Poll::Pending;
+                        };
+                        match f.as_mut().poll(cx) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => {
+                                this.len_fut = None;
+                                this.seek = None;
+                                return Poll::Ready(Err(e));
+                            }
+                            Poll::Ready(Ok(l)) => {
+                                this.len_fut = None;
+                                this.len = Some(l);
+                                l
+                            }
+                        }
+                    }
+                };
+                match offset(len, d) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        this.seek = None;
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+        };
+        this.pos = target;
+        this.seek = None;
+        Poll::Ready(Ok(target))
+    }
+}
+
+// ----------------------------------------------------------- the runtime
+
+enum BlobIn {
+    Frame {
+        link: LinkHandle,
+        peer: PeerRef,
+        frame: BlobFrame,
+    },
+    LinkUp {
+        link: LinkHandle,
+        peer: PeerRef,
+        facts: LinkFacts,
+    },
+    LinkDown {
+        link: LinkHandle,
+        peer: PeerRef,
+    },
+    StoreChanged,
+    ServeAnswer {
+        ask: u32,
+        may: MayServe,
+    },
+    ServeRead {
+        read: u32,
+        bytes: Option<Arc<[u8]>>,
+    },
+    Plan {
+        row: RowId,
+        step: PlanStep,
+    },
+    Chunks {
+        row: RowId,
+        from_seq: u32,
+        entries: Vec<crate::store_port::ChunkEntry>,
+    },
+    Holders {
+        row: RowId,
+        answer: Holders,
+    },
+    Has {
+        row: RowId,
+        held: Vec<(BlobId, bool)>,
+    },
+    Adopted {
+        batch: u32,
+        outcomes: Vec<AdoptOutcome>,
+    },
+    Owed(Vec<RowId>),
+    PieceSent {
+        ticket: u64,
+    },
+    PeerUnreachable {
+        peer: PeerRef,
+    },
+}
+
+/// What the runtime calls. Every method is synchronous and never waits.
+pub struct BlobWire {
+    tx: mpsc::Sender<BlobIn>,
+    count: CountFn,
+}
+
+impl BlobWire {
+    /// The wire, the host handle and the task that runs both. Spawn
+    /// [`BlobWireTask::run`] on the runtime's task set.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: BlobWireConfig,
+        hub: Arc<dyn BlobHub>,
+        store: Arc<dyn StorePort>,
+        clock: Arc<dyn Clock>,
+        pacer: PacerHandle,
+        gate: Arc<PieceGate>,
+        done: mpsc::Receiver<PaceDone>,
+        count: CountFn,
+        shutdown: watch::Receiver<bool>,
+        me: PeerRef,
+    ) -> (Self, Blobs, BlobWireTask) {
+        let (tx, rx) = mpsc::channel(cfg.inbox.max(1));
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let cancel_tx = cmd_tx.clone();
+        let blobs = Blobs {
+            store: Arc::clone(&store),
+            cmd: cmd_tx,
+            publish_defer: Duration::from_millis(cfg.publish_defer_ms),
+            me,
+        };
+        let task = BlobWireTask {
+            serve: ServeBook::new(cfg.serve),
+            pull: PullBook::new(cfg.pull, cfg.seed),
+            store_jobs: cfg.store_jobs.max(1),
+            hub,
+            store,
+            clock,
+            pacer,
+            gate,
+            rx,
+            tx: tx.clone(),
+            cmd_rx,
+            cancel_tx,
+            done,
+            shutdown,
+            count: Arc::clone(&count),
+            jobs: JoinSet::new(),
+            queued_jobs: VecDeque::new(),
+            local: VecDeque::new(),
+            links: HashMap::new(),
+            link_of: HashMap::new(),
+            piece_tickets: HashMap::new(),
+            waiting_pieces: VecDeque::new(),
+            hosts: HashMap::new(),
+            scanning: false,
+        };
+        (Self { tx, count }, blobs, task)
+    }
+
+    fn put(&self, input: BlobIn) {
+        if let Err(e) = self.tx.try_send(input) {
+            // A frame is shed; a link fact or a mark must not be lost, so it
+            // waits for room in a short task.
+            match e {
+                mpsc::error::TrySendError::Full(i) | mpsc::error::TrySendError::Closed(i) => {
+                    if matches!(i, BlobIn::Frame { .. }) {
+                        (self.count)(IN_SHED);
+                    } else {
+                        (self.count)(INBOX_SPILL);
+                        let tx = self.tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tx.send(i).await;
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// A blob frame arrived on `link` (the demux). `peer` is the link's
+    /// attribution; `None` is refused here too.
+    pub fn on_frame(&self, link: LinkHandle, peer: Option<PeerRef>, frame: BlobFrame) {
+        let Some(peer) = peer else {
+            (self.count)(UNATTRIBUTED);
+            return;
+        };
+        self.put(BlobIn::Frame { link, peer, frame });
+    }
+
+    /// A link is attributed (or its facts changed): the books take them.
+    pub fn link_up(&self, link: LinkHandle, peer: PeerRef, facts: LinkFacts) {
+        self.put(BlobIn::LinkUp { link, peer, facts });
+    }
+
+    /// A link closed.
+    pub fn link_down(&self, link: LinkHandle, peer: PeerRef) {
+        self.put(BlobIn::LinkDown { link, peer });
+    }
+
+    /// The store's change mark moved.
+    pub fn store_changed(&self) {
+        self.put(BlobIn::StoreChanged);
+    }
+}
+
+struct Host {
+    subs: Vec<mpsc::Sender<PullEvent>>,
+    progress: watch::Sender<Progress>,
+    end: watch::Sender<Option<PullEnd>>,
+}
+
+#[derive(Clone, Copy)]
+struct LinkRec {
+    link: LinkHandle,
+    shaped: bool,
+}
+
+/// The task that owns both books. See [`BlobWire::new`].
+pub struct BlobWireTask {
+    serve: ServeBook,
+    pull: PullBook,
+    store_jobs: usize,
+    hub: Arc<dyn BlobHub>,
+    store: Arc<dyn StorePort>,
+    clock: Arc<dyn Clock>,
+    pacer: PacerHandle,
+    gate: Arc<PieceGate>,
+    rx: mpsc::Receiver<BlobIn>,
+    tx: mpsc::Sender<BlobIn>,
+    cmd_rx: mpsc::Receiver<Cmd>,
+    cancel_tx: mpsc::Sender<Cmd>,
+    done: mpsc::Receiver<PaceDone>,
+    shutdown: watch::Receiver<bool>,
+    count: CountFn,
+    jobs: JoinSet<()>,
+    queued_jobs: VecDeque<Job>,
+    local: VecDeque<BlobIn>,
+    /// Links by handle, for inbound frames.
+    links: HashMap<LinkHandle, (PeerRef, LinkRec)>,
+    /// Links by peer, for outbound frames.
+    link_of: HashMap<PeerRef, LinkRec>,
+    /// Gate ticket to the serve core's ticket.
+    piece_tickets: HashMap<u64, u64>,
+    /// Pieces waiting for a gate ticket.
+    waiting_pieces: VecDeque<(LinkHandle, u64, BlobFrame)>,
+    hosts: HashMap<RowId, Host>,
+    scanning: bool,
+}
+
+enum Job {
+    Ask {
+        ask: u32,
+        peer: PeerRef,
+        row: RowId,
+        id: BlobId,
+    },
+    Read {
+        read: u32,
+        id: BlobId,
+    },
+    Plan(RowId),
+    Chunks {
+        row: RowId,
+        from_seq: u32,
+        limit: u32,
+    },
+    Holders(RowId),
+    Has {
+        row: RowId,
+        ids: Vec<BlobId>,
+    },
+    Adopt {
+        batch: u32,
+        row: RowId,
+        items: Vec<AdoptItem>,
+    },
+    Owed,
+}
+
+fn wait_unavailable() -> WaitKind {
+    WaitKind::Other(Arc::from(STORE_UNAVAILABLE))
+}
+
+fn is_wait(e: &PortError) -> bool {
+    matches!(e, PortError::Unavailable(_) | PortError::Corrupt(_))
+}
+
+impl BlobWireTask {
+    /// Run until shutdown.
+    pub async fn run(mut self) {
+        // The first scan: rows the store says are owed.
+        self.start_owed_scan();
+        loop {
+            let sleep = match self.pull.poll_timeout() {
+                Some(at) => Duration::from_millis(at.saturating_sub(self.clock.now_ms())),
+                None => Duration::from_secs(3600),
+            };
+            tokio::select! {
+                r = self.shutdown.changed() => {
+                    if r.is_err() || *self.shutdown.borrow() {
+                        return;
+                    }
+                }
+                inb = self.rx.recv() => match inb {
+                    None => return,
+                    Some(i) => self.local.push_back(i),
+                },
+                cmd = self.cmd_rx.recv() => {
+                    if let Some(c) = cmd {
+                        self.command(c);
+                    }
+                }
+                d = self.done.recv() => {
+                    if let Some(d) = d {
+                        self.piece_done(d);
+                    }
+                }
+                () = tokio::time::sleep(sleep) => {
+                    let outs = self.pull_in(PullIn::Tick);
+                    self.run_pull(outs);
+                }
+            }
+            while let Some(i) = self.local.pop_front() {
+                self.handle(i);
+            }
+            self.pump_jobs();
+        }
+    }
+
+    fn count(&self, t: &'static str) {
+        (self.count)(t);
+    }
+
+    fn pull_in(&mut self, input: PullIn<'_>) -> Vec<PullOut> {
+        let mut outs = Vec::new();
+        self.pull.handle(self.clock.now_ms(), input, &mut outs);
+        outs
+    }
+
+    fn serve_in(&mut self, input: ServeIn<'_>) -> Vec<ServeOut> {
+        let mut outs = Vec::new();
+        self.serve.handle(input, &mut outs);
+        outs
+    }
+
+    // ---- inputs
+
+    fn handle(&mut self, input: BlobIn) {
+        match input {
+            BlobIn::Frame { link, peer, frame } => self.frame(link, &peer, frame),
+            BlobIn::LinkUp { link, peer, facts } => {
+                let rec = LinkRec {
+                    link,
+                    shaped: facts.shaped,
+                };
+                self.links.insert(link, (peer.clone(), rec));
+                self.link_of.insert(peer.clone(), rec);
+                let s = self.serve_in(ServeIn::Link {
+                    link,
+                    up: Some(facts),
+                });
+                self.run_serve(s);
+                let p = self.pull_in(PullIn::Link {
+                    peer,
+                    up: Some(facts),
+                });
+                self.run_pull(p);
+            }
+            BlobIn::LinkDown { link, peer } => {
+                self.links.remove(&link);
+                if self.link_of.get(&peer).is_some_and(|r| r.link == link) {
+                    self.link_of.remove(&peer);
+                }
+                let s = self.serve_in(ServeIn::Link { link, up: None });
+                self.run_serve(s);
+                let p = self.pull_in(PullIn::Link { peer, up: None });
+                self.run_pull(p);
+                self.waiting_pieces.retain(|(l, _, _)| *l != link);
+            }
+            BlobIn::StoreChanged => {
+                let p = self.pull_in(PullIn::StoreChanged);
+                self.run_pull(p);
+                self.start_owed_scan();
+            }
+            BlobIn::ServeAnswer { ask, may } => {
+                let s = self.serve_in(ServeIn::Answer { ask, may });
+                self.run_serve(s);
+            }
+            BlobIn::ServeRead { read, bytes } => {
+                let s = self.serve_in(ServeIn::Read { read, bytes });
+                self.run_serve(s);
+            }
+            BlobIn::Plan { row, step } => {
+                let p = self.pull_in(PullIn::Plan { row, step });
+                self.run_pull(p);
+            }
+            BlobIn::Chunks {
+                row,
+                from_seq,
+                entries,
+            } => {
+                let p = self.pull_in(PullIn::Chunks {
+                    row,
+                    from_seq,
+                    entries,
+                });
+                self.run_pull(p);
+            }
+            BlobIn::Holders { row, answer } => {
+                let p = self.pull_in(PullIn::Holders { row, answer });
+                self.run_pull(p);
+            }
+            BlobIn::Has { row, held } => {
+                let p = self.pull_in(PullIn::Has { row, held });
+                self.run_pull(p);
+            }
+            BlobIn::Adopted { batch, outcomes } => {
+                let p = self.pull_in(PullIn::Adopted { batch, outcomes });
+                self.run_pull(p);
+            }
+            BlobIn::PieceSent { ticket } => self.sent_to_serve(ticket),
+            BlobIn::PeerUnreachable { peer } => {
+                let p = self.pull_in(PullIn::Link { peer, up: None });
+                self.run_pull(p);
+            }
+            BlobIn::Owed(rows) => {
+                self.scanning = false;
+                for row in rows {
+                    let p = self.pull_in(PullIn::Start {
+                        row,
+                        room: None,
+                        origin: Origin::Owed,
+                    });
+                    // A refused owed pull is simply not started: the next scan
+                    // tries again.
+                    self.run_pull(p);
+                }
+            }
+        }
+    }
+
+    fn frame(&mut self, link: LinkHandle, peer: &PeerRef, frame: BlobFrame) {
+        let Some((_, rec)) = self.links.get(&link) else {
+            self.count(LINK_UNKNOWN);
+            return;
+        };
+        if rec.shaped {
+            self.count(ON_SHAPED_LINK);
+            return;
+        }
+        match frame {
+            BlobFrame::Want { row_id, wants } => {
+                let s = self.serve_in(ServeIn::Want {
+                    from: peer.clone(),
+                    link,
+                    row: RowId(row_id.0),
+                    wants: &wants,
+                });
+                self.run_serve(s);
+            }
+            BlobFrame::Cancel { tags } => {
+                let s = self.serve_in(ServeIn::Cancel { link, tags: &tags });
+                self.run_serve(s);
+            }
+            BlobFrame::Piece {
+                tag,
+                offset,
+                total,
+                bytes,
+            } => {
+                let p = self.pull_in(PullIn::Piece {
+                    from: peer.clone(),
+                    tag,
+                    offset,
+                    total,
+                    bytes: &bytes,
+                });
+                self.run_pull(p);
+            }
+            BlobFrame::Miss {
+                tags,
+                retry_after_ms,
+            } => {
+                let p = self.pull_in(PullIn::Miss {
+                    from: peer.clone(),
+                    tags: &tags,
+                    retry_after_ms,
+                });
+                self.run_pull(p);
+            }
+        }
+    }
+
+    fn command(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Pull { row, room, reply } => {
+                if let Some(h) = self.hosts.get_mut(&row) {
+                    // Joined: its events start from now; progress and end are shared.
+                    let (ev_tx, ev_rx) = mpsc::channel(64);
+                    h.subs.push(ev_tx);
+                    let pull = Pull {
+                        row,
+                        events: Some(ev_rx),
+                        progress: h.progress.subscribe(),
+                        end: h.end.subscribe(),
+                        cmd: self.cancel_tx.clone(),
+                    };
+                    let _ = reply.send(Ok(pull));
+                    return;
+                }
+                let (ev_tx, ev_rx) = mpsc::channel(64);
+                let (progress_tx, progress_rx) = watch::channel(Progress::default());
+                let (end_tx, end_rx) = watch::channel(None);
+                let outs = self.pull_in(PullIn::Start {
+                    row,
+                    room,
+                    origin: Origin::Host,
+                });
+                if outs
+                    .iter()
+                    .any(|o| matches!(o, PullOut::Busy(r) if *r == row))
+                {
+                    let _ = reply.send(Err(PullError::Busy));
+                    self.run_pull(outs);
+                    return;
+                }
+                self.hosts.insert(
+                    row,
+                    Host {
+                        subs: vec![ev_tx],
+                        progress: progress_tx,
+                        end: end_tx,
+                    },
+                );
+                let _ = reply.send(Ok(Pull {
+                    row,
+                    events: Some(ev_rx),
+                    progress: progress_rx,
+                    end: end_rx,
+                    cmd: self.cancel_tx.clone(),
+                }));
+                self.run_pull(outs);
+            }
+            Cmd::Cancel { row } => {
+                let outs = self.pull_in(PullIn::Cancel { row });
+                self.run_pull(outs);
+                if let Some(h) = self.hosts.remove(&row) {
+                    let _ = h.end.send(Some(PullEnd::Cancelled));
+                }
+            }
+            Cmd::Prioritize { row, seqs } => {
+                // A reader wants these chunks: make sure a pull exists.
+                let start = self.pull_in(PullIn::Start {
+                    row,
+                    room: None,
+                    origin: Origin::Host,
+                });
+                self.run_pull(start);
+                let outs = self.pull_in(PullIn::Prioritize { row, seqs });
+                self.run_pull(outs);
+            }
+        }
+    }
+
+    // ---- store jobs
+
+    fn start_owed_scan(&mut self) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        self.job(Job::Owed);
+    }
+
+    fn job(&mut self, j: Job) {
+        while self.jobs.try_join_next().is_some() {}
+        if self.jobs.len() < self.store_jobs {
+            self.spawn_job(j);
+        } else {
+            self.queued_jobs.push_back(j);
+        }
+    }
+
+    fn pump_jobs(&mut self) {
+        while self.jobs.try_join_next().is_some() {}
+        while self.jobs.len() < self.store_jobs {
+            let Some(j) = self.queued_jobs.pop_front() else {
+                break;
+            };
+            self.spawn_job(j);
+        }
+    }
+
+    fn spawn_job(&mut self, j: Job) {
+        let store = Arc::clone(&self.store);
+        let tx = self.tx.clone();
+        let count = Arc::clone(&self.count);
+        self.jobs.spawn(async move {
+            let out = run_job(store, j, &count).await;
+            let _ = tx.send(out).await;
+        });
+    }
+
+    // ---- executing the books' outputs
+
+    fn run_serve(&mut self, outs: Vec<ServeOut>) {
+        for o in outs {
+            match o {
+                ServeOut::AskMayServe { ask, peer, row, id } => {
+                    self.job(Job::Ask { ask, peer, row, id })
+                }
+                ServeOut::Read { read, id } => self.job(Job::Read { read, id }),
+                ServeOut::Offer {
+                    link,
+                    ticket,
+                    frame,
+                } => self.offer_piece(link, ticket, frame),
+                ServeOut::Send { link, frame } => self.send_link(link, frame),
+                ServeOut::Count(t) => self.count(t),
+            }
+        }
+    }
+
+    fn send_link(&self, link: LinkHandle, frame: BlobFrame) {
+        let sent = self
+            .hub
+            .out(link)
+            .is_some_and(|out| out.try_send(Frame::Blob(frame)).is_ok());
+        if !sent {
+            self.count(SEND_FAILED);
+        }
+    }
+
+    fn offer_piece(&mut self, link: LinkHandle, ticket: u64, frame: BlobFrame) {
+        let Some(gate_ticket) = self.gate.try_acquire(link) else {
+            self.count(GATE_WAIT);
+            self.waiting_pieces.push_back((link, ticket, frame));
+            return;
+        };
+        let bytes: Arc<[u8]> = match frame.encode() {
+            Ok(b) => Arc::from(b),
+            Err(_) => {
+                self.gate.release(gate_ticket);
+                self.local.push_back(BlobIn::PieceSent { ticket });
+                return;
+            }
+        };
+        let unit =
+            Queued::new(Class::Blob, link, bytes, Lane::Channel, None).with_ticket(gate_ticket);
+        self.piece_tickets.insert(gate_ticket, ticket);
+        if self.pacer.offer(unit).is_err() {
+            // The gate ticket went back with the refused unit.
+            self.piece_tickets.remove(&gate_ticket);
+            self.count(PACER_REFUSED);
+            self.local.push_back(BlobIn::PieceSent { ticket });
+        }
+    }
+
+    fn sent_to_serve(&mut self, ticket: u64) {
+        let s = self.serve_in(ServeIn::Sent { ticket });
+        self.run_serve(s);
+    }
+
+    fn piece_done(&mut self, d: PaceDone) {
+        let (PaceDone::Sent { ticket } | PaceDone::Dropped { ticket, .. }) = d;
+        if let Some(serve_ticket) = self.piece_tickets.remove(&ticket) {
+            self.sent_to_serve(serve_ticket);
+        }
+        // A freed gate ticket may let a waiting piece go.
+        let waiting: Vec<_> = self.waiting_pieces.drain(..).collect();
+        for (link, t, frame) in waiting {
+            self.offer_piece(link, t, frame);
+        }
+    }
+
+    fn run_pull(&mut self, outs: Vec<PullOut>) {
+        for o in outs {
+            match o {
+                PullOut::AskPlan(row) => self.job(Job::Plan(row)),
+                PullOut::AskChunks {
+                    row,
+                    from_seq,
+                    limit,
+                } => self.job(Job::Chunks {
+                    row,
+                    from_seq,
+                    limit,
+                }),
+                PullOut::AskHolders(row) => self.job(Job::Holders(row)),
+                PullOut::AskHas { row, ids } => self.job(Job::Has { row, ids }),
+                PullOut::WantLink { peer, room } => match self.hub.link_to(&peer) {
+                    Some((link, facts)) => {
+                        self.local.push_back(BlobIn::LinkUp { link, peer, facts })
+                    }
+                    None => self.hub.want_link(&peer, room),
+                },
+                PullOut::Send { to, frame } => {
+                    let Some(rec) = self.link_of.get(&to).copied() else {
+                        // No link: the book treats the holder as unreachable.
+                        self.count(SEND_FAILED);
+                        self.local.push_back(BlobIn::PeerUnreachable { peer: to });
+                        continue;
+                    };
+                    if rec.shaped {
+                        self.count(ON_SHAPED_LINK);
+                        continue;
+                    }
+                    self.send_link(rec.link, frame);
+                }
+                PullOut::Adopt { batch, row, items } => {
+                    self.job(Job::Adopt { batch, row, items });
+                }
+                PullOut::Event { row, ev } => self.host_event(row, ev),
+                PullOut::Busy(_) | PullOut::WakeAt(_) => {}
+                PullOut::Count(t) => self.count(t),
+            }
+        }
+    }
+
+    fn host_event(&mut self, row: RowId, ev: PullEvent) {
+        let Some(h) = self.hosts.get_mut(&row) else {
+            return;
+        };
+        match &ev {
+            PullEvent::Progress {
+                chunks_held,
+                chunks,
+                bytes_held,
+                plain_len,
+            } => {
+                let _ = h.progress.send(Progress {
+                    chunks_held: *chunks_held,
+                    chunks: *chunks,
+                    bytes_held: *bytes_held,
+                    plain_len: *plain_len,
+                });
+            }
+            PullEvent::Planned { chunks, plain_len } => {
+                h.progress.send_modify(|p| {
+                    p.chunks = *chunks;
+                    p.plain_len = *plain_len;
+                });
+            }
+            PullEvent::Complete { root } => {
+                let _ = h.end.send(Some(PullEnd::Complete { root: *root }));
+            }
+            PullEvent::Ended(name) => {
+                let _ = h.end.send(Some(PullEnd::Refused(name.clone())));
+            }
+            PullEvent::Parked(_) | PullEvent::Resumed => {}
+        }
+        let progress = matches!(ev, PullEvent::Progress { .. });
+        let mut lost = 0u32;
+        h.subs.retain(|s| match s.try_send(ev.clone()) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if !progress {
+                    lost += 1;
+                }
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        });
+        for _ in 0..lost {
+            (self.count)(EVENT_LOST);
+        }
+        if matches!(ev, PullEvent::Complete { .. } | PullEvent::Ended(_)) {
+            self.hosts.remove(&row);
+        }
+    }
+}
+
+/// Run one store question. A store that cannot answer is a wait, never an
+/// answer: asks and reads are retried a few times, then read as `Waiting` /
+/// absent; the pull's questions become the named wait.
+async fn run_job(store: Arc<dyn StorePort>, job: Job, count: &CountFn) -> BlobIn {
+    match job {
+        Job::Ask { ask, peer, row, id } => {
+            for n in 0..ASK_TRIES {
+                match store.may_serve_blob(&peer, &row, &id).await {
+                    Ok(may) => return BlobIn::ServeAnswer { ask, may },
+                    Err(e) if is_wait(&e) => {
+                        count(STORE_WAIT);
+                        tokio::time::sleep(Duration::from_millis(100 * u64::from(n + 1))).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+            BlobIn::ServeAnswer {
+                ask,
+                may: MayServe::Waiting(wait_unavailable()),
+            }
+        }
+        Job::Read { read, id } => {
+            for n in 0..ASK_TRIES {
+                match store.get_blob(&id).await {
+                    Ok(bytes) => return BlobIn::ServeRead { read, bytes },
+                    Err(e) if is_wait(&e) => {
+                        count(STORE_WAIT);
+                        tokio::time::sleep(Duration::from_millis(100 * u64::from(n + 1))).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+            BlobIn::ServeRead { read, bytes: None }
+        }
+        Job::Plan(row) => {
+            let step = match store.blob_plan(&row).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = e;
+                    count(STORE_WAIT);
+                    PlanStep::Waiting(wait_unavailable())
+                }
+            };
+            BlobIn::Plan { row, step }
+        }
+        Job::Chunks {
+            row,
+            from_seq,
+            limit,
+        } => {
+            let entries = match store.plan_chunks(&row, from_seq, limit).await {
+                Ok(e) => e,
+                Err(_) => {
+                    count(STORE_WAIT);
+                    Vec::new()
+                }
+            };
+            BlobIn::Chunks {
+                row,
+                from_seq,
+                entries,
+            }
+        }
+        Job::Holders(row) => {
+            let answer = match store.holders_of(&row).await {
+                Ok(h) => h,
+                Err(_) => {
+                    count(STORE_WAIT);
+                    Holders::Waiting(wait_unavailable())
+                }
+            };
+            BlobIn::Holders { row, answer }
+        }
+        Job::Has { row, ids } => {
+            let mut held = Vec::with_capacity(ids.len());
+            for part in ids.chunks(MAX_HAS_BLOBS) {
+                match store.has_blobs(part).await {
+                    Ok(v) => held.extend(part.iter().copied().zip(v)),
+                    // Unknown is "not held": adopt answers AlreadyHeld.
+                    Err(_) => {
+                        count(STORE_WAIT);
+                        held.extend(part.iter().map(|i| (*i, false)));
+                    }
+                }
+            }
+            BlobIn::Has { row, held }
+        }
+        Job::Adopt { batch, row, items } => {
+            let outcomes = match store.adopt_blobs(&row, &items).await {
+                Ok(o) => o,
+                Err(_) => {
+                    count(STORE_WAIT);
+                    items
+                        .iter()
+                        .map(|_| AdoptOutcome::Defer {
+                            retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
+                        })
+                        .collect()
+                }
+            };
+            BlobIn::Adopted { batch, outcomes }
+        }
+        Job::Owed => {
+            let mut rows = Vec::new();
+            let mut after = None;
+            for _ in 0..OWED_PAGES {
+                match store.owed_blobs(after, OWED_PAGE).await {
+                    Ok(page) if !page.is_empty() => {
+                        after = page.last().copied();
+                        let full = page.len() == OWED_PAGE;
+                        rows.extend(page);
+                        if !full {
+                            break;
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(_) => {
+                        count(STORE_WAIT);
+                        break;
+                    }
+                }
+            }
+            BlobIn::Owed(rows)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "blob/tests.rs"]
+mod tests;
