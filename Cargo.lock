@@ -773,8 +773,8 @@ source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.2.2#08028c41a
 
 [[package]]
 name = "ciris-kernel"
-version = "0.5.3"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.5.3#bf07825af635bda9a81553299d92e22b684c417e"
+version = "0.5.5"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.5.5#93c6a8109ffcfa837c78a1c9aab5659d192ebbec"
 
 [[package]]
 name = "ciris-keyring"
@@ -815,14 +815,14 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "61.4.2"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=38155d63dd36e1147d9fb8e659d7b5106e0c8fc4#38155d63dd36e1147d9fb8e659d7b5106e0c8fc4"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=d5c98b1113d904c25d5ba08ef84b5bf24dc4f83f#d5c98b1113d904c25d5ba08ef84b5bf24dc4f83f"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
  "ciris-crypto",
  "ciris-kernel 0.2.2",
- "ciris-kernel 0.5.3",
+ "ciris-kernel 0.5.5",
  "ciris-keyring",
  "ciris-verify-core",
  "ed25519-dalek",
@@ -5265,7 +5265,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand 2.5.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
@@ -6003,7 +6003,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
