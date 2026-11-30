@@ -31,8 +31,7 @@
 //! ==============
 //! Nothing here edits `node.rs`, `peer.rs`, `dialer.rs`, `shape/*`,
 //! `wire/shaper.rs` or `onion_status.rs`. The runtime owner makes these
-//! changes; the exact edits to files this branch may not touch are in
-//! `AGY_ONION_HOOKUP_NOTES.md` at the repository root.
+//! changes, in the order below.
 //!
 //! 1. **Config.** `MeshConfig` gains `onion: Option<OnionConfig>`; `None`
 //!    builds no `OnionWire` (no relaying, no sending). The host builds

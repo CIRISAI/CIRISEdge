@@ -4,8 +4,8 @@
 //! [`OnionWire`], with every hop carried through two real shaper cores
 //! ([`Shaper`], one per end of a shaped link) so the frame crosses as cells.
 //! The in-memory mesh (`MeshNode` over the in-memory link layer) is not used:
-//! connecting the tier to it needs the `node.rs` and `wire/shaper.rs` edits in
-//! `AGY_ONION_HOOKUP_NOTES.md`, which this branch may not make.
+//! connecting the tier to it needs the `node.rs` and `wire/shaper.rs` edits
+//! listed in the wire file's `RUNTIME HOOKUP` block.
 
 use std::collections::HashMap;
 
