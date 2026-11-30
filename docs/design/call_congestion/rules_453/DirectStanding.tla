@@ -94,7 +94,7 @@ VARIABLES core, t, path,       \* leviculum: "direct" | "retiring" | "relay"
           shows, asked, obs
 vars == <<core, t, path, levRetry, shows, asked, obs>>
 
-Init == /\ core = Init0 /\ t = 0 /\ path = IF Core THEN "relay" ELSE "direct" /\ levRetry = ~Core
+Init == /\ core = Init0 /\ t = 0 /\ path = (IF Core THEN "relay" ELSE "direct") /\ levRetry = ~Core
         /\ shows = TRUE /\ asked = FALSE
         /\ obs = [badState |-> FALSE, retiredSeen |-> FALSE, reproposed |-> FALSE,
                   waitBacked |-> FALSE, notYetSeen |-> FALSE, refusedSeen |-> FALSE, usedSeen |-> FALSE]

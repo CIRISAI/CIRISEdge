@@ -21,7 +21,10 @@
                 is kept for class 0 (lower classes use at most Cap - 1)  *)
 EXTENDS Integers, FiniteSets, Sequences
 
-CONSTANTS Variant, Classes, Cap, H
+CONSTANTS Variant, Cap, H
+
+\* the rows in the order they become known by default: two class 1, a class 2, and the class 0 last
+Classes == <<1, 2, 1, 0>>
 
 Rows == 1..Len(Classes)
 Cls(r) == Classes[r]

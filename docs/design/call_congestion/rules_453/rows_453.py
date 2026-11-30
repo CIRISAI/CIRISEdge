@@ -304,7 +304,7 @@ def register(add, B, S):
                   "ReachWake", "ReachTimerFired", "ReachStaleDrop", "ReachFloorSend", "ReachLowRate"])
     # ------------------------------------------------- 47.0 RequiredFirst.tla (replication class 0 first)
     for v in ("fifo", "classed", "spec"):
-        add(f"RF-{v}", "RequiredFirst", dict(Variant=S(v), Classes="<<1, 2, 1, 0>>", Cap=2, H=24),
+        add(f"RF-{v}", "RequiredFirst", dict(Variant=S(v), Cap=2, H=24),
             invs=["TypeOK", "RequiredBeforeAnyWalk", "NeverHeldBehindLower",
                   "ReachLateZero", "ReachFullLower", "ReachDelivered"])
     # ------------------------------------------------- 47.0 PieceGate.tla (blob tickets)
@@ -332,6 +332,14 @@ def register(add, B, S):
     for v in ("roomid", "tagged", "norotate", "spec"):
         add(f"SU-{v}", "ScopeUnlinkable", dict(Variant=S(v)),
             invs=["Unlinkable", "RotatesWithKey", "DeviceKeysUnlinked", "ReachWorldsDiffer"])
+    # ------------------------------------------------- 47.0 BlobPlane.tla (M-B, FILES_DESIGN Part 1)
+    for v in ("askonce", "holdergone", "ladder", "timerstrike", "awaitstore", "dupadopt", "reasons", "spec"):
+        add(f"BP-{v}", "BlobPlane", dict(Variant=S(v), Chunks="{1, 2}", PieceSilence=1, Windows=2,
+            MaxNotYes=2, H=8),
+            invs=["TypeOK", "NoChunkServedOutsideItsRowAudience", "OnlyOwnStoreEndsPull", "WaitNeverRefusal",
+                  "EveryNonYesIsOneMiss", "ReceiveNeverAwaitsStore", "EveryVerifiedChunkAdoptedOnce",
+                  "HonestAnsweringNotRetired", "PullProgressesWhileAnyHonestHolderAnswers",
+                  "ReachMiss", "ReachWait", "ReachRevoked", "ReachComplete", "ReachDup"])
     # ------------------------------------------------- S-RECV Receive.tla (Step + Env)
     rc = dict(RefreshAfter=4, ServeMax=12, CheckRetry=20, RetryAfterFail=4, HoldMax=256, ReadMax=6,
               PushDelay=1, H=26)

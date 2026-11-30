@@ -75,7 +75,8 @@ Init == /\ c = CInit /\ t = 0 /\ nextS = 4 /\ dieAt \in {ShedAt + 6, H + 1} /\ l
 \* and dropped while S is capped), then C's Tick
 EnvTick ==
   /\ t < H
-  /\ \E gap \in Cadence(t), f \in BOOLEAN, o \in BOOLEAN :
+  \* activity on another path is sampled once a second (it only has to be possible)
+  /\ \E gap \in Cadence(t), f \in BOOLEAN, o \in (IF IdleAware /\ (t + 1) % 4 = 0 THEN BOOLEAN ELSE {FALSE}) :
      LET t2    == t + 1
          sOff  == Alive /\ t2 >= nextS
          c1    == IF sOff THEN CStep(c, [k |-> "OfferFromS", now |-> t2]) ELSE c

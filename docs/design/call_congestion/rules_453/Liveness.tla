@@ -86,6 +86,7 @@ Counted(out) == IF out /= <<>> /\ out[1].k = "Count" /\ out[1].name = "forged" T
 
 \* P seals a unit; R forwards it; C verifies it (three events, one per core and kind)
 U(k, n) == [k |-> k, now |-> t, epoch |-> ep, gen |-> gen, seq |-> n]
+US(n, ok) == [k |-> "StampArrived", now |-> t, epoch |-> ep, gen |-> gen, seq |-> n, sig_ok |-> ok]
 EnvUnit == /\ t < H /\ t % 2 = 0 /\ sq < MaxSeq
            /\ relay' = RelayStep(relay, U("UnitForwarded", sq + 1)).s
            /\ child' = ChildStep(child, U("UnitArrived", sq + 1)).s
@@ -93,7 +94,7 @@ EnvUnit == /\ t < H /\ t % 2 = 0 /\ sq < MaxSeq
            /\ UNCHANGED <<ep, pStamp, forged, badSigs, silentSince, overFwd, injected, obs, gen, misjudged>>
 \* P stamps its last sealed unit (it is going silent); R verifies and keeps it
 EnvStamp == /\ t < H /\ t % 2 = 0
-            /\ relay' = RelayStep(relay, [U("StampArrived", sq) EXCEPT !.sig_ok = TRUE]).s
+            /\ relay' = RelayStep(relay, US(sq, TRUE)).s
             /\ pStamp' = [epoch |-> ep, gen |-> gen, seq |-> sq] /\ excused' = FALSE /\ silentSince' = t /\ t' = t + 1
             /\ UNCHANGED <<child, ep, sq, forged, badSigs, overFwd, injected, obs, gen, misjudged>>
 \* the host names a newer key: every stream rolls (chunk_seq to 0). With SameNum the
@@ -129,7 +130,7 @@ EnvIdle == /\ t < H /\ t % 2 = 0 /\ t' = t + 1
                           gen, misjudged>>
 \* an attacker injects one stamp with a bad signature at C
 EnvForge == /\ t < H /\ t % 2 = 0 /\ ~injected
-            /\ LET c == ChildStep(child, [U("StampArrived", sq) EXCEPT !.sig_ok = FALSE]) IN
+            /\ LET c == ChildStep(child, US(sq, FALSE)) IN
                /\ child' = c.s /\ forged' = forged + Counted(c.out)
             /\ badSigs' = badSigs + 1 /\ injected' = TRUE /\ t' = t + 1
             /\ UNCHANGED <<relay, ep, sq, pStamp, silentSince, excused, overFwd, obs, gen, misjudged>>
