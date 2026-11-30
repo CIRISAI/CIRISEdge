@@ -28,15 +28,13 @@
 //! * **A store that cannot answer is a wait**: it never refuses a request and
 //!   never shows an address (`standing_of`).
 //!
-//! # Known gap, named
+//! # "Not yet"
 //!
-//! [`LinkLayer::answer_direct`] takes `accept: bool`. The core's
-//! [`Verdict::NotYet`] (a request held while the store said `Waiting`) is sent
-//! as a plain reject and counted `direct_wire_not_yet_as_reject`. Until the
-//! layer can carry reject reason `0x13` ([`REJECT_NOT_YET`]) the proposer
-//! reads that reject as a refusal and doubles its backoff; the fix is in the
-//! layer (give `answer_direct` a verdict, or add `answer_direct_not_yet`), not
-//! here.
+//! The core's [`Verdict::NotYet`] (a request held while the store said
+//! `Waiting`) is answered with [`DirectAnswer::NotYet`], which the proposer
+//! reads as a wait (reject reason [`REJECT_NOT_YET`], base delay, no
+//! doubling). A layer that answers [`LinkError::Unsupported`] gets a plain
+//! reject instead, counted `direct_wire_not_yet_as_reject`.
 //!
 //! # RUNTIME HOOKUP
 //!
@@ -143,13 +141,16 @@ use crate::mesh::direct::{
     REJECT_NOT_YET,
 };
 use crate::mesh::driver::Clock;
-use crate::mesh::link::{DirectAnswer, LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind};
+use crate::mesh::link::{
+    DirectAnswer, LinkError, LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind,
+};
 use crate::store_port::{PeerRef, StorePort};
 
 /// The sink for a count: the runtime passes its recorder.
 pub type CountFn = Arc<dyn Fn(&'static str) + Send + Sync>;
 
-/// A request answered `NotYet` by the core was sent as a plain reject.
+/// A request answered `NotYet` by the core could not be answered so (the
+/// layer cannot carry it) and was refused instead.
 pub const NOT_YET_AS_REJECT: &str = "direct_wire_not_yet_as_reject";
 /// The layer failed to answer a request.
 pub const ANSWER_FAILED: &str = "direct_wire_answer_failed";
@@ -550,19 +551,31 @@ impl DirectWireTask {
                 });
             }
             DirectAction::Answer { link, verdict } => {
-                if verdict == Verdict::NotYet {
-                    (self.count)(NOT_YET_AS_REJECT);
-                }
-                let accept = if verdict == Verdict::Accept {
-                    DirectAnswer::Accept
-                } else {
-                    DirectAnswer::Reject
+                let answer = match verdict {
+                    Verdict::Accept => DirectAnswer::Accept,
+                    Verdict::Reject => DirectAnswer::Reject,
+                    Verdict::NotYet => DirectAnswer::NotYet,
                 };
                 let layer = Arc::clone(&self.layer);
                 let count = Arc::clone(&self.count);
                 self.jobs.spawn(async move {
-                    if layer.answer_direct(link, accept).await.is_err() {
-                        count(ANSWER_FAILED);
+                    match layer.answer_direct(link, answer).await {
+                        Ok(()) => {}
+                        // A layer that cannot carry "not yet" says so and
+                        // changed nothing: the request is then refused, and
+                        // counted, so the proposer's backoff is visible as
+                        // the layer's limit and not as a wire fault.
+                        Err(LinkError::Unsupported) if verdict == Verdict::NotYet => {
+                            count(NOT_YET_AS_REJECT);
+                            if layer
+                                .answer_direct(link, DirectAnswer::Reject)
+                                .await
+                                .is_err()
+                            {
+                                count(ANSWER_FAILED);
+                            }
+                        }
+                        Err(_) => count(ANSWER_FAILED),
                     }
                 });
             }
