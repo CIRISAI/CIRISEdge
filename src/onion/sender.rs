@@ -53,13 +53,12 @@ fn uniform(n: usize, rng: &mut dyn Entropy) -> Result<usize, OnionError> {
 /// Choose the three relays: one per layer, uniformly among that layer's
 /// members for which `answering` holds, never `own_key_id`.
 ///
-/// **The seat is a relay of last resort** (ruling of 2026-11-30 §2: "the seat
-/// is guard of last resort, directory and mailbox only"): in each layer a
-/// serve seat (`seat`) is chosen only when no answering non-seat member is
-/// left. The seat still counts toward the floor and liveness, which are the
-/// deal's (`formal/onion_layers`); only the choice among the answering
-/// members leans away from it. This is edge's reading of the ruling's
-/// sentence for the middle and exit layers too, where the text names no role.
+/// A serve seat dealt to a layer is a member like any other and is drawn
+/// like any other (CC 5.4.6: "Servers and home nodes relay by default without
+/// qualification"; a seat's part is relaying, the directory, the mailbox and
+/// the guard of last resort). "Last resort" attaches to the guard position
+/// only, and the guard rule is not given here completely, so hop 1 is drawn
+/// from layer one like the other hops (see the onion seat report).
 ///
 /// # Errors
 /// [`tokens::UNAVAILABLE_FLOOR`] when the deal is thin;
@@ -69,7 +68,6 @@ pub fn pick_route(
     deal: &LayerDeal,
     own_key_id: &PeerRef,
     answering: &dyn Fn(&PeerRef) -> bool,
-    seat: &dyn Fn(&PeerRef) -> bool,
     rng: &mut dyn Entropy,
 ) -> Result<[PeerRef; LAYERS], &'static str> {
     if !deal.available {
@@ -84,12 +82,6 @@ pub fn pick_route(
         if candidates.len() < MIN_ANSWERING {
             return Err(tokens::UNAVAILABLE_LIVENESS);
         }
-        let others: Vec<&PeerRef> = candidates.iter().copied().filter(|k| !seat(k)).collect();
-        let candidates = if others.is_empty() {
-            candidates
-        } else {
-            others
-        };
         let i = uniform(candidates.len(), rng).map_err(|_| tokens::ROUTE_FAILED)?;
         out[l] = Some(candidates[i].clone());
     }
@@ -217,9 +209,8 @@ mod tests {
         let deal = deal_layers(&nine, 3, 2);
         let mut rng = FixedEntropy::new(b"route", 4096);
         let all = |_: &PeerRef| true;
-        let no_seat = |_: &PeerRef| false;
         let nobody = PeerRef::new("nobody");
-        let r = pick_route(&deal, &nobody, &all, &no_seat, &mut rng).unwrap();
+        let r = pick_route(&deal, &nobody, &all, &mut rng).unwrap();
         for (l, k) in r.iter().enumerate() {
             assert_eq!(deal.layer_of(k), Some(l));
         }
@@ -227,17 +218,17 @@ mod tests {
         // to it rather than routed thin.
         let me = deal.layers[0][0].clone();
         assert_eq!(
-            pick_route(&deal, &me, &all, &no_seat, &mut rng).unwrap_err(),
+            pick_route(&deal, &me, &all, &mut rng).unwrap_err(),
             tokens::UNAVAILABLE_LIVENESS
         );
         let silent = |_: &PeerRef| false;
         assert_eq!(
-            pick_route(&deal, &nobody, &silent, &no_seat, &mut rng).unwrap_err(),
+            pick_route(&deal, &nobody, &silent, &mut rng).unwrap_err(),
             tokens::UNAVAILABLE_LIVENESS
         );
         let thin = deal_layers(&nine[..2], 3, 2);
         assert_eq!(
-            pick_route(&thin, &nobody, &all, &no_seat, &mut rng).unwrap_err(),
+            pick_route(&thin, &nobody, &all, &mut rng).unwrap_err(),
             tokens::UNAVAILABLE_FLOOR
         );
     }
@@ -275,14 +266,7 @@ mod tests {
         }
         let mut rng = FixedEntropy::new(b"loopback", 64 * 1024);
         let publisher = PeerRef::new("publisher");
-        let pick = pick_route(
-            &deal,
-            &publisher,
-            &|_: &PeerRef| true,
-            &|_: &PeerRef| true,
-            &mut rng,
-        )
-        .unwrap();
+        let pick = pick_route(&deal, &publisher, &|_: &PeerRef| true, &mut rng).unwrap();
         let route: [RouteHop; 3] = std::array::from_fn(|l| RouteHop {
             key_id: pick[l].clone(),
             dest: dest_of[&pick[l]],
@@ -389,26 +373,36 @@ mod tests {
         );
     }
 
-    /// The seat is a relay of last resort: with three seats and six others
-    /// dealt, every layer holds a seat, and a route over answering members
-    /// never takes it; with only seats answering in a layer it does.
+    /// CC 5.4.6 (the Constitution's correction of 2026-11-30): a seat dealt
+    /// to a layer is chosen like any other member. With three seats and six
+    /// others dealt three to a layer, every position, the middle and the exit
+    /// included, takes seats and non-seats alike over many draws, each near
+    /// its share of one in three and two in three.
     #[test]
-    fn a_seat_is_chosen_only_when_no_answering_non_seat_is_left() {
+    fn a_dealt_seat_is_drawn_like_any_other_member_in_every_position() {
         let mut v: Vec<_> = (0..3).map(|i| node(&format!("seat{i}"), true)).collect();
         v.extend((0..6).map(|i| node(&format!("n{i}"), false)));
         let deal = deal_layers(&v, 4, 2);
         assert!(deal.available);
-        let is_seat = |k: &PeerRef| k.0.starts_with("seat");
+        for layer in &deal.layers {
+            assert_eq!(layer.iter().filter(|k| k.0.starts_with("seat")).count(), 1);
+        }
         let all = |_: &PeerRef| true;
         let me = PeerRef::new("publisher");
-        let mut rng = FixedEntropy::new(b"last resort", 64 * 1024);
-        for _ in 0..200 {
-            let r = pick_route(&deal, &me, &all, &is_seat, &mut rng).unwrap();
-            assert!(r.iter().all(|k| !is_seat(k)), "{r:?}");
+        let mut rng = FixedEntropy::new(b"a seat is a relay", 64 * 1024);
+        let draws = 900;
+        let mut seats = [0usize; 3];
+        for _ in 0..draws {
+            let r = pick_route(&deal, &me, &all, &mut rng).unwrap();
+            for (pos, k) in r.iter().enumerate() {
+                seats[pos] += usize::from(k.0.starts_with("seat"));
+            }
         }
-        let all_seats: Vec<_> = (0..9).map(|i| node(&format!("seat{i}"), true)).collect();
-        let deal = deal_layers(&all_seats, 4, 2);
-        let r = pick_route(&deal, &me, &all, &is_seat, &mut rng).unwrap();
-        assert!(r.iter().all(is_seat));
+        for (pos, n) in seats.iter().enumerate() {
+            assert!(
+                (225..=375).contains(n),
+                "position {pos}: a seat {n} times of {draws}, its share is 300"
+            );
+        }
     }
 }

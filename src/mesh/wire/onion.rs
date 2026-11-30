@@ -328,7 +328,6 @@ struct Held {
 struct Dealt {
     dest: [u8; 16],
     key: HopKey,
-    seat: bool,
 }
 
 /// This node's side of the tier.
@@ -607,7 +606,6 @@ impl OnionWire {
                     Dealt {
                         dest: f.destination_hash,
                         key,
-                        seat: f.seat,
                     },
                 );
             }
@@ -642,9 +640,8 @@ impl OnionWire {
         let liveness = &self.liveness;
         let directory = &self.directory;
         let answering = |k: &PeerRef| liveness.answering(k, now_ms, window);
-        let seat = |k: &PeerRef| directory.get(k).is_some_and(|d| d.seat);
         let mut rng = SystemEntropy;
-        let picked = match pick_route(deal, &self.me, &answering, &seat, &mut rng) {
+        let picked = match pick_route(deal, &self.me, &answering, &mut rng) {
             Ok(p) => p,
             Err(t) => {
                 out.push(count(t));
