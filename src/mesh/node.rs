@@ -1911,6 +1911,20 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     });
                 }
             }
+            // HOOKUP mailbox: the wire learns the attributed link at once (a
+            // copy without the media), so a send never waits for a frame.
+            let _ = sh
+                .mail_cmd
+                .try_send(MailInput::Link(LinkOut::Up(Box::new(AttributedLink {
+                    peer: peer.clone(),
+                    link,
+                    link_id,
+                    destination,
+                    initiator,
+                    path: PathKind::Unknown,
+                    frames_out: frames_out.clone(),
+                    media: None,
+                }))));
             let up = AttributedLink {
                 peer: peer.clone(),
                 link,
@@ -1953,6 +1967,10 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     }
     sh.bump_links();
     if let Some(peer) = &attributed {
+        let _ = sh.mail_cmd.try_send(MailInput::Link(LinkOut::Down {
+            peer: peer.clone(),
+            link,
+        }));
         let _ = sh.links_out.try_send(LinkOut::Down {
             peer: peer.clone(),
             link,
