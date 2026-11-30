@@ -11,6 +11,8 @@ pub mod handshake;
 pub mod keys;
 pub mod link;
 pub mod node;
+pub mod pairing_code;
+mod pairing_wordlist;
 pub mod peer;
 pub mod replicate;
 pub mod request;
