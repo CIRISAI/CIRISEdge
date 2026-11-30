@@ -6,9 +6,10 @@
 #![deny(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+/// Calls on the link layer: a client of `mesh`, never imported by it.
+pub mod call;
 // Kept for the clean mesh; its callers are not wired yet.
 #[allow(dead_code)]
-pub mod call;
 pub mod decision_rows;
 pub mod envelope_kind;
 pub mod link_census;
