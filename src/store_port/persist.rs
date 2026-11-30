@@ -34,6 +34,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::rooms::store::{RoomStateStore, StoreFault};
 use async_trait::async_trait;
 use ciris_persist::ask::accord::{accord_set, AccordError, AccordKind, AccordSet};
 use ciris_persist::ask::audience::{
@@ -245,10 +246,72 @@ pub struct SealedKv {
     custody: String,
 }
 
-fn kv_error(e: &KVError) -> PortError {
+/// A fixed token for a sealed-store fault: no key bytes, namespaces or paths.
+fn kv_token(e: &KVError) -> &'static str {
     match e {
-        KVError::WrongPassphrase | KVError::AuthFailure(_) => PortError::Corrupt(e.to_string()),
-        _ => PortError::Unavailable(e.to_string()),
+        KVError::WrongPassphrase => "sealed_kv_wrong_passphrase",
+        KVError::AuthFailure(_) => "sealed_kv_auth_failure",
+        KVError::Crypto(_) => "sealed_kv_crypto",
+        KVError::Backend(_) => "sealed_kv_backend",
+        KVError::InvalidArgument(_) => "sealed_kv_invalid_namespace",
+        KVError::HardwareCustodyUnavailable(_) => "sealed_kv_hardware_custody_unavailable",
+    }
+}
+
+/// A wrong passphrase or a failed authentication reaches the host as
+/// [`PortError::Corrupt`]; every other fault is [`PortError::Unavailable`].
+/// The text is the fixed token, never the engine's message (which may carry a
+/// path).
+fn kv_error(e: &KVError) -> PortError {
+    let token = kv_token(e).to_owned();
+    match e {
+        KVError::WrongPassphrase | KVError::AuthFailure(_) => PortError::Corrupt(token),
+        _ => PortError::Unavailable(token),
+    }
+}
+
+/// A fault of the room state store, by fixed token only.
+fn kv_fault(e: &KVError) -> StoreFault {
+    StoreFault(kv_token(e).to_owned())
+}
+
+/// The room state store over the engine's sealed key-value door: plaintext in,
+/// sealed at rest by the engine under its one key root; edge seals nothing.
+/// The caller's namespace is passed through. An empty or reserved namespace
+/// is a fault. `list` is ordered by key (the engine's scan promises no
+/// order).
+#[async_trait]
+impl RoomStateStore for SealedKv {
+    async fn get(&self, namespace: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreFault> {
+        self.kv.get(namespace, key).await.map_err(|e| kv_fault(&e))
+    }
+
+    async fn put(&self, namespace: &str, key: &[u8], value: &[u8]) -> Result<(), StoreFault> {
+        self.kv
+            .put(namespace, key, value)
+            .await
+            .map_err(|e| kv_fault(&e))
+    }
+
+    async fn delete(&self, namespace: &str, key: &[u8]) -> Result<(), StoreFault> {
+        self.kv
+            .delete(namespace, key)
+            .await
+            .map_err(|e| kv_fault(&e))
+    }
+
+    async fn list(
+        &self,
+        namespace: &str,
+        prefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreFault> {
+        let mut rows = self
+            .kv
+            .scan(namespace, prefix)
+            .await
+            .map_err(|e| kv_fault(&e))?;
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(rows)
     }
 }
 

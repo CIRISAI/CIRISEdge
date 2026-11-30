@@ -65,3 +65,56 @@ jobs:
       # `bans` is left out until the persist pin returns to a tag: a `rev` git
       # dependency has no version, which the wildcard rule rejects.
       - run: cargo deny --log-level warn --all-features check advisories licenses sources
+
+  # Cross-build lanes, TEST ONLY: the server builds and publishes the mobile
+  # assets; edge builds mobile targets only to prove the library compiles for
+  # them. No artifact is uploaded, there is no release step, and no tag
+  # triggers anything. They run on push to main only (not on every pull
+  # request), to keep the macOS minutes down.
+  android:
+    name: android cross-build (test only)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+        continue-on-error: true
+      - name: setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26b
+          add-to-path: true
+      - name: install cargo-ndk
+        run: cargo install cargo-ndk
+      # --platform 24: leviculum-std pulls `if-addrs`, whose getifaddrs exist
+      # in bionic only from API 24.
+      - name: cargo ndk build (arm64-v8a, x86_64)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: >-
+          cargo ndk -t arm64-v8a -t x86_64 --platform 24 build --lib
+          --features transport-reticulum
+
+  ios:
+    name: ios cross-build (test only)
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+        continue-on-error: true
+      - name: cargo build (device)
+        run: cargo build --lib --target aarch64-apple-ios --features transport-reticulum
+      - name: cargo build (simulator)
+        run: cargo build --lib --target aarch64-apple-ios-sim --features transport-reticulum

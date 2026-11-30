@@ -1695,3 +1695,50 @@ async fn store_port_live_a_revoked_node_key_has_no_route() {
         );
     }
 }
+
+/// The room state store over the sealed key-value door: two namespaces stay
+/// separate, `list` is ordered by key whatever the write order, values
+/// survive a reopen of the same file, a delete of an absent key is fine, and
+/// an empty or reserved namespace is a fault whose text names neither key nor
+/// path.
+#[tokio::test]
+async fn store_port_live_the_room_state_store_keeps_namespaces_apart_and_orders_keys() {
+    use crate::rooms::store::RoomStateStore;
+    let live = open(0xf0).await;
+    let path = live.dir.path().join("rooms-state.db");
+    {
+        let kv = SealedKv::open(&live.store, &path).await.expect("open");
+        let s: &dyn RoomStateStore = &kv;
+        s.put("rooms", b"b", b"two").await.unwrap();
+        s.put("rooms", b"a", b"one").await.unwrap();
+        s.put("rooms", b"c", b"three").await.unwrap();
+        s.put("other", b"a", b"elsewhere").await.unwrap();
+        s.delete("rooms", b"never-written").await.unwrap();
+    }
+    let kv = SealedKv::open(&live.store, &path).await.expect("reopen");
+    let s: &dyn RoomStateStore = &kv;
+    assert_eq!(
+        s.get("rooms", b"a").await.unwrap().as_deref(),
+        Some(&b"one"[..])
+    );
+    assert_eq!(
+        s.get("other", b"a").await.unwrap().as_deref(),
+        Some(&b"elsewhere"[..])
+    );
+    assert_eq!(s.get("rooms", b"missing").await.unwrap(), None);
+    let all = s.list("rooms", b"").await.unwrap();
+    assert_eq!(
+        all.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()],
+        "ordered by key, not by write order"
+    );
+    assert_eq!(s.list("other", b"").await.unwrap().len(), 1);
+    assert_eq!(s.list("rooms", b"b").await.unwrap().len(), 1);
+    s.delete("rooms", b"b").await.unwrap();
+    assert_eq!(s.get("rooms", b"b").await.unwrap(), None);
+    let empty = s.put("", b"secret-key-bytes", b"v").await.unwrap_err();
+    assert_eq!(empty.0, "sealed_kv_invalid_namespace");
+    let reserved = s.get("__verifier__", b"k").await.unwrap_err();
+    assert_eq!(reserved.0, "sealed_kv_invalid_namespace");
+    assert!(!reserved.0.contains("rooms-state"), "no path in the text");
+}
