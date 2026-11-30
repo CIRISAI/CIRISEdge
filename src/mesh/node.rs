@@ -163,6 +163,8 @@ pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
 /// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
 pub const JOIN_REQUEST_KIND: u32 = 2;
 const MAIL_CMDS: usize = 256;
+/// Frames other senders may queue on a link behind its accord set.
+const OUTBOUND_GATE: usize = 256;
 const SHAPE_CMDS: usize = 1_024;
 const SHAPE_PENDING_MAX: usize = 1_024;
 const MAIL_LIVE_EVERY: Duration = Duration::from_secs(1);
@@ -1788,6 +1790,26 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let mut shutdown = sh.shutdown_tx.subscribe();
     let since_ms = sh.clock.now_ms();
     let current = state.borrow().clone();
+    // Every sender but the accord set (replication, the mail wire, call, blob,
+    // the host) gets this gated queue, not the link's own: nothing leaves the
+    // link before the accord frames do. The gate opens once they are queued,
+    // or the frames are dropped with the link.
+    let (others_out, mut gate_rx) = mpsc::channel::<Frame>(OUTBOUND_GATE);
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    {
+        let real = frames_out.clone();
+        sh.spawn(async move {
+            if release_rx.await.is_err() {
+                return;
+            }
+            while let Some(f) = gate_rx.recv().await {
+                if real.send(f).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    let mut release_tx = Some(release_tx);
     {
         let mut g = sh.lock();
         g.links.insert(
@@ -1797,7 +1819,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 claimed: claimed.clone(),
                 state: current.clone(),
                 since_ms,
-                out: frames_out.clone(),
+                out: others_out.clone(),
                 transcript,
             },
         );
@@ -1805,20 +1827,26 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     sh.bump_links();
     // The accord set is the first thing each end hands the other on a new
     // link, attributed or not, before any Have: the replication session
-    // starts only after these are queued. A link that may cross another (we
-    // dialled that destination a moment ago) is not sent on yet: the dial
-    // policy may close it as the duplicate, so the set goes out once the
-    // policy has kept it, on the survivor, from both ends.
+    // starts only after these are queued. A link that finds another link to
+    // the same destination already up is the second of a crossing and may be
+    // closed as the duplicate: its set goes out only once the dial policy has
+    // kept it. The first link always sends at once, so a survivor always has
+    // its set sent, and a lone link (the common case) is unchanged.
     let accord_deferred = destination.is_some_and(|d| {
-        sh.recent_dials
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&d)
-            .is_some_and(|t| t.elapsed() < CROSSING_WINDOW)
+        sh.lock()
+            .links
+            .iter()
+            .any(|(h, i)| *h != link && i.destination == Some(d))
     });
     if !accord_deferred {
         send_accord_first(&sh, link, &frames_out).await;
+        if let Some(r) = release_tx.take() {
+            let _ = r.send(());
+        }
     }
+    // A deferred link's gate opens, with its accord set, when the policy keeps
+    // the link; the handle waits in this slot for the verdict task.
+    let release_slot = Arc::new(Mutex::new(release_tx.take()));
     let (repl_tx, repl_rx) = mpsc::channel::<Frame>(REPL_CHANNEL);
     let mut repl_rx = Some(repl_rx);
     let mut state_open = true;
@@ -1872,6 +1900,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     None => start_replication(sh, peer.clone(), rx, frames_out.clone()),
                     Some(v) => {
                         let (sh2, peer2, out2) = (Arc::clone(sh), peer.clone(), frames_out.clone());
+                        let release = Arc::clone(&release_slot);
                         sh.spawn(async move {
                             let keep = v.await.unwrap_or(false);
                             if keep && crossing {
@@ -1882,6 +1911,13 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                             if keep && alive {
                                 if accord_deferred {
                                     send_accord_first(&sh2, link, &out2).await;
+                                }
+                                let opened = release
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .take();
+                                if let Some(r) = opened {
+                                    let _ = r.send(());
                                 }
                                 start_replication(&sh2, peer2, rx, out2);
                             } else {
@@ -1903,7 +1939,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                         link,
                         peer: peer.clone(),
                         link_id: lid,
-                        frames_out: frames_out.clone(),
+                        frames_out: others_out.clone(),
                         media: m.port,
                         media_in: m.inbound,
                         seal: m.seal,
@@ -1922,7 +1958,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     destination,
                     initiator,
                     path: PathKind::Unknown,
-                    frames_out: frames_out.clone(),
+                    frames_out: others_out.clone(),
                     media: None,
                 }))));
             let up = AttributedLink {
@@ -1932,7 +1968,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 destination,
                 initiator,
                 path: destination.map_or(PathKind::Unknown, |d| sh.layer.path_of(link, d)),
-                frames_out: frames_out.clone(),
+                frames_out: others_out.clone(),
                 media: media.take(),
             };
             if sh.links_out.try_send(LinkOut::Up(Box::new(up))).is_err() {
