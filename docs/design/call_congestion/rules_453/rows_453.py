@@ -307,7 +307,7 @@ def register(add, B, S):
                          + (["ReachDied", "ReachFreshLost"] if bound == 2 else []),
                     props=(["EveryAdvertisedRowEventuallyArrives"] if bound == 2 else []))
     # ------------------------------------------------- 47.0 AccordWindow.tla (#1039 first frames)
-    for v in ("noreoffer", "nofinal", "split", "code", "spec"):
+    for v in ("noreoffer", "nofinal", "split", "code", "fixed", "spec"):
         for order in ("objfirst", "rowsfirst"):
             add(f"AW-{v}-{order}", "AccordWindow", dict(Variant=S(v), Order=S(order), MaxStmts=5, MaxBuf=2,
                 MaxExtra=0, Relink=B(False)),
@@ -331,6 +331,13 @@ def register(add, B, S):
             add(f"WP-{v}-{mode}", "WaitingPut", dict(Variant=S(v), Mode=S(mode), MaxRetries=3),
                 invs=["TypeOK", "OneWantPerRetry", "RetriesStopAfterDependency", "NoWantForAHeldRow", "ReachKept"],
                 props=["EndsHeld"])
+    # ------------------------------------------------- 47.0 AccordIntake.tla (AccordIntakeBounded, unbuilt)
+    # K sessions, A = 4 statements a window, B = 3 objects, 2 per session, objects of 2 statements
+    for v in ("nobudget", "firstonly", "charged"):
+        for bound in (4, 8, 12, 16):
+            add(f"AW-intake-{v}-b{bound}", "AccordIntake", dict(Variant=S(v), K=2, A=4, B=3, PerSess=2, OS=2,
+                MaxSends=6, Bound=bound),
+                invs=["TypeOK", "DoorWithinBound"] + (["AccordIntakeBounded", "ReachReoffer"] if bound == 4 else []))
     # ------------------------------------------------- 47.0 PacerWake.tla (mesh::pace, poll and wake)
     for v in ("floordiv", "mainonly", "idle", "cap20", "toponly", "spec"):
         add(f"PW-{v}", "PacerWake", dict(Variant=S(v), Rates="{64, 16}", MaxOffers=3, MaxObs=2, QCap=2,

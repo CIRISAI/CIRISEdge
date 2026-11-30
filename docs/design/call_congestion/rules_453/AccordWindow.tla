@@ -24,6 +24,11 @@
      "noreoffer"  no re-offer after a kept item
      "nofinal"    no final offer at the close
      "split"      the object's statements are sent as separate rows
+     "fixed"      s47/replicate 452a64ba: a waiter that answers Waiting after
+                  the close stays in the buffer (no final_try); any kept row or
+                  object re-offers every waiter of the other kind; a sweep drops
+                  what still waits once the window is closed and nothing of it
+                  is at the store
      "spec"       as code, but a final answer that still waits is dropped only
                   when nothing else is in flight; a kept item re-offers the
                   waiting ones, final or not (the close never races an
@@ -63,22 +68,28 @@ OnFrame(s, i) ==
 
 \* re-offer the waiting items of kind k (final ones too under spec)
 Reoffer(s, k) ==
-  LET w == {x \in DOMAIN s.buf : Kind(x) = k /\ ~s.buf[x].inflight /\ (~s.buf[x].final \/ Variant = "spec")} IN
+  LET w == {x \in DOMAIN s.buf : Kind(x) = k /\ ~s.buf[x].inflight
+                                /\ (~s.buf[x].final \/ Variant \in {"spec", "fixed"})} IN
   <<[s EXCEPT !.buf = [x \in DOMAIN s.buf |-> IF x \in w THEN [s.buf[x] EXCEPT !.inflight = TRUE] ELSE s.buf[x]]], w>>
 
 Drop(s, i) == [s EXCEPT !.buf = [x \in DOMAIN s.buf \ {i} |-> s.buf[x]]]
 
-\* the store's answer to an offer of i
-OnAnswer(s, i, ans) ==
+OnAnswer0(s, i, ans) ==
   IF ans = "kept"
   THEN LET s1 == Drop(s, i) IN
        IF Variant = "noreoffer" THEN <<s1, {}>>
        ELSE Reoffer(s1, IF Kind(i) = "row" THEN "obj" ELSE "row")
   ELSE IF ans = "refused" THEN <<Drop(s, i), {}>>
   ELSE \* waiting
-       IF ~s.buf[i].final THEN <<[s EXCEPT !.buf[i].inflight = FALSE], {}>>
+       IF ~s.buf[i].final \/ Variant = "fixed" THEN <<[s EXCEPT !.buf[i].inflight = FALSE], {}>>
        ELSE IF Variant = "spec" /\ InFlight(s) \ {i} /= {} THEN <<[s EXCEPT !.buf[i].inflight = FALSE], {}>>
        ELSE <<Drop(s, i), {}>>
+
+\* 452a64ba sweep_accord_window: closed and nothing at the store -> drop the waiters
+Sweep(r) == IF Variant = "fixed" /\ ~r[1].open /\ InFlight(r[1]) = {}
+            THEN <<[r[1] EXCEPT !.buf = [x \in {} |-> [inflight |-> FALSE, final |-> FALSE]]], r[2]>>
+            ELSE r
+OnAnswer(s, i, ans) == Sweep(OnAnswer0(s, i, ans))
 
 \* the peer's first Have, Want or Miss
 OnClose(s) ==
