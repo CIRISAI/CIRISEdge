@@ -1984,7 +1984,19 @@ pub struct RunOptions {
 
 /// Where released units go: one channel per paced link.
 pub type PaceRoutes =
-    Arc<Mutex<std::collections::HashMap<LinkHandle, mpsc::UnboundedSender<Queued>>>>;
+    Arc<Mutex<std::collections::HashMap<LinkHandle, mpsc::UnboundedSender<PaceBack>>>>;
+
+/// What the pacer's task hands back to a link's task: a unit to seal and send
+/// now, or word that a unit it was holding for this link was dropped. The
+/// link task counts bulk units out and back in, so it must hear of both.
+#[derive(Debug)]
+pub enum PaceBack {
+    /// Seal and send this unit now.
+    Send(Queued),
+    /// A held unit of this class was dropped (stale or overflow); it will
+    /// never be sent.
+    Dropped(super::budget::Class),
+}
 
 /// The runtime's pacer, as a link task reaches it. Offering takes the lock for
 /// a few statements and never awaits.
@@ -2137,7 +2149,6 @@ pub async fn run_links_full(
                     held_first: None,
                     pace_hold: false,
                     bulk_pending: 0,
-                    bulk_idle_ticks: 0,
                     held_hello: None,
                     hello_released: false,
                     shape: shape.clone(),
@@ -2261,7 +2272,7 @@ struct LinkTask {
     anchors: Option<AnchorSink>,
     pacing: Option<Pacing>,
     /// What the pacer releases for this link arrives here.
-    pace_slot: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Queued>>>>,
+    pace_slot: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<PaceBack>>>>,
     /// This link is in the pacer's table.
     paced: bool,
     /// The first Have, Want or Miss has been handed to the pacer.
@@ -2274,11 +2285,9 @@ struct LinkTask {
     /// Bulk units the pacer took and this task has not yet sent: the pacer's
     /// own queue depth falls to zero while a released unit is still on its way
     /// back here, so the depth alone lets a first Have pass it.
+    /// A unit the pacer drops is reported back too (`PaceBack::Dropped`), so
+    /// the count is exact and never cleared on a guess.
     bulk_pending: usize,
-    /// Ticks in a row with nothing bulk queued while units are still counted
-    /// pending: a unit the pacer dropped never comes back, so the count is
-    /// cleared after two.
-    bulk_idle_ticks: u8,
     /// A plain Hello a code dial holds until the store answers.
     held_hello: Option<Vec<u8>>,
     /// The held Hello was let through: do not ask again.
@@ -2439,23 +2448,24 @@ impl LinkTask {
                     None => *shape_slot.lock().await = None,
                 },
                 released = pace_recv(&pace_slot) => {
-                    if let Some(q) = released {
-                        if q.class == super::budget::Class::Bulk {
-                            self.bulk_pending = self.bulk_pending.saturating_sub(1);
+                    match released {
+                        Some(PaceBack::Send(q)) => {
+                            if q.class == super::budget::Class::Bulk {
+                                self.bulk_pending = self.bulk_pending.saturating_sub(1);
+                            }
+                            self.send_paced(q).await;
                         }
-                        self.send_paced(q).await;
+                        Some(PaceBack::Dropped(class)) => {
+                            if class == super::budget::Class::Bulk {
+                                self.bulk_pending = self.bulk_pending.saturating_sub(1);
+                            }
+                            self.release_first().await;
+                        }
+                        None => {}
                     }
                 },
                 _ = ticker.tick() => {
                     self.pump(Owned::Tick, start, &mut out_rx).await;
-                    if self.bulk_pending > 0 && self.bulk_queued() == 0 {
-                        self.bulk_idle_ticks = self.bulk_idle_ticks.saturating_add(1);
-                        if self.bulk_idle_ticks >= 2 {
-                            self.bulk_pending = 0;
-                        }
-                    } else {
-                        self.bulk_idle_ticks = 0;
-                    }
                     self.release_first().await;
                 }
             }
@@ -3182,8 +3192,8 @@ async fn recv_datagram(rx: &mut Option<mpsc::Receiver<Datagram>>) -> Option<Data
 /// The next unit the pacer released for this link; never ready while the link
 /// is not paced.
 async fn pace_recv(
-    slot: &tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Queued>>>,
-) -> Option<Queued> {
+    slot: &tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<PaceBack>>>,
+) -> Option<PaceBack> {
     let mut g = slot.lock().await;
     match g.as_mut() {
         Some(r) => r.recv().await,

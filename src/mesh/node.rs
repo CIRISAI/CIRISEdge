@@ -1307,7 +1307,7 @@ async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     match route {
                         Some(tx) => {
                             let link = q.link;
-                            if tx.send(q).is_err() {
+                            if tx.send(super::peer::PaceBack::Send(q)).is_err() {
                                 sh.rec.count("mesh_pacer_route_closed", Scope::Link(link));
                             }
                         }
@@ -1317,6 +1317,17 @@ async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 PaceOut::Drop { item, why } => {
                     // Counted by the pacer's own name; not a refusal of a peer.
                     sh.rec.count(why, sh.scope_of(item.link));
+                    // The link's task counts its held bulk units; tell it this
+                    // one will never come back.
+                    let route = sh
+                        .pace_routes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&item.link)
+                        .cloned();
+                    if let Some(tx) = route {
+                        let _ = tx.send(super::peer::PaceBack::Dropped(item.class));
+                    }
                 }
                 PaceOut::Wake(_) => {}
             }
