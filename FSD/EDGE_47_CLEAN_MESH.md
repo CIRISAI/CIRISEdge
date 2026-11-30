@@ -169,6 +169,28 @@ branch are not reworked.
 `reticulum.rs` (30,000 lines) and `bridge.rs` (34,000) are where streams collide. D goes through
 them first; P and W take them in turn, never two at once.
 
+### 5.1 Build beside, then cut over (after the JSON census, 2026-11-29)
+
+The census counted about 133 JSON sites on the wire, 100 where JSON is signed or hashed, 160
+where a gate parses a signed row's JSON, and 150 that exist only for older peers. Rows are
+re-encoded on the way through today, which breaks rule 2 outright. Converting that in place is
+not a port; nearly every site is deleted.
+
+So W and R write the clean mesh as **new modules that share no code with the old one**:
+
+- `store_port` (P): the port and the in-memory store.
+- `mesh::frame` (W): seven binary frames on a sealed link. `CHLO` (own key record and route row,
+  the first frame), `CHAV` / `CWNT` / `CROW` / `CMIS` (have, want, the row byte for byte, not
+  available now), `CREQ` / `CRSP` (section 3.1). A miss carries no reason, so a node never
+  reveals that it holds a row the asker may not have.
+- `mesh::replicate` (R): a pure core over the port and the frames, to `RowCarrier.tla` and
+  `Replication.tla`.
+
+Then one cut-over step hooks the new core to the link in place of the old dispatch, and the old
+envelope, typed messages, replication and gate chain are deleted whole. First replication is
+plain: each side advertises its feed to a peer from a cursor, filtered by the store's answer. A
+range fingerprint to avoid re-advertising after a restart is owed, not day one.
+
 ## 6. What "done" is for 47.0
 
 - No `serde_json` and no canonicalisation call on any path between nodes or into a signature.
