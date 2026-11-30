@@ -1910,12 +1910,28 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                         let (sh2, peer2, out2) = (Arc::clone(sh), peer.clone(), frames_out.clone());
                         let release = Arc::clone(&release_slot);
                         sh.spawn(async move {
-                            let keep = v.await.unwrap_or(false);
+                            let verdict = v.await;
+                            // Say which way the policy went, per link, so a
+                            // link that never starts is told apart from one
+                            // that was told to go.
+                            sh2.rec.count(
+                                match verdict {
+                                    Ok(true) => "mesh_node_verdict_kept",
+                                    Ok(false) => "mesh_node_verdict_closed",
+                                    Err(_) => "mesh_node_verdict_unanswered",
+                                },
+                                Scope::Link(link),
+                            );
+                            let keep = verdict.unwrap_or(false);
                             if keep && crossing {
                                 tokio::time::sleep(sh2.crossing_settle).await;
                             }
                             // The policy may have closed it while we waited.
                             let alive = sh2.lock().links.contains_key(&link);
+                            if keep && !alive {
+                                sh2.rec
+                                    .count("mesh_node_verdict_kept_but_gone", Scope::Link(link));
+                            }
                             if keep && alive {
                                 if accord_deferred {
                                     send_accord_first(&sh2, link, &out2).await;
