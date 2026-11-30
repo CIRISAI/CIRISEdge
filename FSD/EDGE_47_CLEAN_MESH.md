@@ -253,8 +253,21 @@ the bundle and for a route row that states no scope.
 - **Referral (G4):** a referred peer's route travels in the referral itself, never by
   replication.
 
-Until persist's narrow `may_receive` lands, the store's answer for every other row is a wait,
-and edge sends nothing on a guess.
+- **The hello is the ordered set a stranger needs to admit the route** (CC 3.2 (a), 3.1.3),
+  handed over with no audience question: the node's own key record or records; for an announced
+  owned node, the owner identity's key record and the self-roster rows that make the signing key
+  a key of that identity; then the route row with every statement. It is bounded at 32
+  statements and a node whose own set exceeds that refuses to start, by name. Found on real
+  stores: a hello with the route row alone never keys a link, because the store does not keep a
+  route row before its signer's key record.
+- **The accord set rides as the first frames after the handshake,** in both directions, to
+  attributed and unattributed peers alike, before any advertisement; the hello stays at 32
+  statements. The store orders and truncates it (bundles and halts first), and edge sends it as
+  given. A bundle is an object, admitted whole, and only under an anchor the node already has,
+  never one taken from a peer's frame.
+
+Where the store's `may_receive` does not answer yes, its answer is a wait, and edge sends
+nothing on a guess. At persist `cefb94ef` it answers yes for nothing a real producer writes.
 
 ### 5.2 What returns before the 47.0 tag, and in what order
 
