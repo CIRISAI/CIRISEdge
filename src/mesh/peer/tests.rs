@@ -1309,3 +1309,81 @@ async fn peer_an_empty_accord_set_leaves_the_hello_bytes_unchanged() {
     .unwrap();
     assert_eq!(p.raw_b, vec![expect]);
 }
+
+async fn media_in(u: &mut LinkUp) -> Vec<u8> {
+    let m = u.media.as_mut().expect("the layer carries datagrams");
+    tokio::time::timeout(Duration::from_secs(10), m.inbound.recv())
+        .await
+        .expect("a datagram arrived in time")
+        .expect("the queue is open")
+        .bytes
+}
+
+/// Would catch a media gate that opens before attribution, stays shut after
+/// a promotion, or a datagram that does not cross: first contact is shut
+/// until the promotion, then datagrams flow both ways on the shared seal.
+#[tokio::test]
+async fn peer_media_gate_is_shut_until_the_promotion_then_datagrams_cross() {
+    use crate::mesh::media::MediaSendError;
+    let net = MemNet::new(21);
+    // Each hop takes a while, so the promotion round trip is not over when
+    // the keyed link is handed up.
+    net.delay_ms(40..=40);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let b_dest = b.dest;
+    let mut da = spawn_node(&net, &a);
+    let mut db = spawn_node(&net, &b);
+    da.layer.dial(&Destination { hash: b_dest }).await.unwrap();
+    let mut ua = next_up(&mut da).await;
+    // First contact: keyed and not attributed, so the gate is shut.
+    assert_eq!(ua.peer, None);
+    assert_eq!(
+        ua.media.as_ref().unwrap().port.try_send(b"early"),
+        Err(MediaSendError::NotReady)
+    );
+    let mut ub = next_up(&mut db).await;
+    attributed(&mut ua).await;
+    attributed(&mut ub).await;
+    // Promoted: open at both ends, on the re-keyed shared seal.
+    ua.media.as_ref().unwrap().port.try_send(b"from-a").unwrap();
+    ub.media.as_ref().unwrap().port.try_send(b"from-b").unwrap();
+    assert_eq!(media_in(&mut ub).await, b"from-a");
+    assert_eq!(media_in(&mut ua).await, b"from-b");
+}
+
+/// Would catch a mutual link whose gate is not opened at attribution, and a
+/// closed link whose port still sends.
+#[tokio::test]
+async fn peer_media_gate_opens_at_mutual_attribution_and_shuts_at_close() {
+    use crate::mesh::media::{GateState, MediaSendError};
+    let net = MemNet::new(22);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let b_dest = b.dest;
+    let mut da = spawn_node(&net, &a);
+    let mut db = spawn_node(&net, &b);
+    da.layer.dial(&Destination { hash: b_dest }).await.unwrap();
+    let mut ua = next_up(&mut da).await;
+    let mut ub = next_up(&mut db).await;
+    attributed(&mut ua).await;
+    attributed(&mut ub).await;
+    let port = ua.media.as_ref().unwrap().port.clone();
+    assert_eq!(port.gate().state(), GateState::Open);
+    port.try_send(b"one").unwrap();
+    assert_eq!(media_in(&mut ub).await, b"one");
+    da.layer.close(ua.link).await;
+    for _ in 0..200 {
+        if port.gate().state() == GateState::Closed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(port.gate().state(), GateState::Closed);
+    assert!(matches!(
+        port.try_send(b"late"),
+        Err(MediaSendError::NotReady | MediaSendError::Closed)
+    ));
+}

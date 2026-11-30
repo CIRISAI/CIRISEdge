@@ -446,6 +446,7 @@ impl Mesh {
                 notes: Some(ann_tx),
                 shutdown: Some(shutdown_rx.clone()),
                 events: Some(events),
+                datagrams: None,
             };
             let (layer, store) = (layer.clone(), store.clone());
             let cfg = session;
@@ -606,7 +607,11 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         mut frames_in,
         frames_out,
         mut state,
+        media,
     } = up;
+    // Kept for the life of the link; the call side takes it through the
+    // runtime's link stream.
+    let _media = media;
     let mut shutdown = sh.shutdown_tx.subscribe();
     let since_ms = sh.clock.now_ms();
     let current = state.borrow().clone();

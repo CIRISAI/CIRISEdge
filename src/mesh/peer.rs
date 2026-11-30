@@ -136,7 +136,11 @@ use super::handshake::{
     Attribution, InitiatorHandshake, InitiatorStep, LinkId, Mode, PromotionStep,
     ResponderHandshake, ResponderStep, Role, SessionKeys, StaticDecap, STATIC_PUBLIC_LEN,
 };
-use super::link::{LinkEvent, LinkHandle, LinkLayer};
+use super::link::{Datagram, LinkEvent, LinkHandle, LinkLayer};
+use super::media::{
+    media_endpoint_with_gate, GateState, MediaGate, MediaIn, MediaOutcome, MediaPort, MediaSink,
+    SharedSeal, MEDIA_IN_CAPACITY,
+};
 use super::metrics::{Recorder, Scope};
 use super::seal::{Lane, LinkSeal, SealError};
 use crate::store_port::{PeerRef, PortError, PutOutcome, RowId, StorePort};
@@ -503,7 +507,8 @@ pub struct LinkSession {
     confirmed: bool,
     promotion_sent: bool,
     rekeyed: bool,
-    seal: Option<LinkSeal>,
+    seal: Option<SharedSeal>,
+    gate: MediaGate,
     peer: Option<PeerRef>,
 }
 
@@ -553,6 +558,7 @@ impl LinkSession {
             promotion_sent: false,
             rekeyed: false,
             seal: None,
+            gate: MediaGate::default(),
             peer: None,
         }
     }
@@ -567,6 +573,19 @@ impl LinkSession {
     #[must_use]
     pub fn peer_destination(&self) -> Option<[u8; 16]> {
         self.peer_dest
+    }
+
+    /// The link's seal, shared with the media path, once the link is keyed.
+    #[must_use]
+    pub fn shared_seal(&self) -> Option<SharedSeal> {
+        self.seal.clone()
+    }
+
+    /// The media gate of this link. The session sets it; the media endpoint
+    /// reads it.
+    #[must_use]
+    pub fn media_gate(&self) -> MediaGate {
+        self.gate.clone()
     }
 
     /// The link id both ends derive, once known.
@@ -614,8 +633,9 @@ impl LinkSession {
     }
 
     fn seal_bytes(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PeerError> {
-        let seal = self.seal.as_mut().ok_or(PeerError::NotKeyed)?;
-        seal.seal(Lane::Channel, plaintext).map_err(PeerError::Seal)
+        let seal = self.seal.as_ref().ok_or(PeerError::NotKeyed)?;
+        seal.with(|s| s.seal(Lane::Channel, plaintext))
+            .map_err(PeerError::Seal)
     }
 
     /// Feed one event and get what to do about it. A closed session returns
@@ -645,6 +665,7 @@ impl LinkSession {
     }
 
     fn drop_secrets(&mut self) {
+        self.gate.set(GateState::Closed);
         self.seal = None;
         self.ihs = None;
         self.rhs = None;
@@ -873,7 +894,11 @@ impl LinkSession {
         let (Some(link_id), Some(peer)) = (self.link_id, self.claimed.clone()) else {
             return self.fail("mesh_peer_out_of_order");
         };
-        self.seal = Some(LinkSeal::new(&keys, Role::Initiator, link_id));
+        self.seal = Some(SharedSeal::new(LinkSeal::new(
+            &keys,
+            Role::Initiator,
+            link_id,
+        )));
         self.mode = Some(mode);
         self.keyed_ms = self.now_ms;
         // Mutual: the far end attributed us at the confirmation. First
@@ -881,6 +906,7 @@ impl LinkSession {
         let mut out = if mode == Mode::Mutual {
             self.peer = Some(peer.clone());
             self.state = LinkState::Attributed { peer: peer.clone() };
+            self.gate.set(GateState::Open);
             vec![SessionAction::Ready { peer: Some(peer) }]
         } else {
             self.state = LinkState::KeyedUnattributed;
@@ -903,6 +929,9 @@ impl LinkSession {
         let Some(ihs) = self.ihs.as_mut() else {
             return self.fail("mesh_peer_unexpected_promotion");
         };
+        // No datagram goes out or comes in from the first part of the
+        // promotion until it is confirmed (media rule R3).
+        self.gate.set(GateState::Promoting);
         let step = match ihs.on_promotion(part) {
             Ok(s) => s,
             Err(e) => return self.fail(e.token()),
@@ -915,7 +944,7 @@ impl LinkSession {
         else {
             return Vec::new();
         };
-        let Some(seal) = self.seal.as_mut() else {
+        let Some(seal) = self.seal.as_ref() else {
             return self.fail("mesh_peer_out_of_order");
         };
         if let Err(e) = seal.rekey(&keys, phase) {
@@ -923,7 +952,7 @@ impl LinkSession {
         }
         // Everything the responder sent under phase 0 came before the
         // promotion message, and the link is ordered.
-        seal.retire_previous();
+        seal.with(LinkSeal::retire_previous);
         self.rekeyed = true;
         self.mode = Some(Mode::Mutual);
         match self.seal_bytes(&confirm_frame_plaintext) {
@@ -932,6 +961,7 @@ impl LinkSession {
                 if let Some(peer) = self.claimed.clone() {
                     self.peer = Some(peer.clone());
                     self.state = LinkState::Attributed { peer: peer.clone() };
+                    self.gate.set(GateState::Open);
                     out.push(SessionAction::Ready { peer: Some(peer) });
                 }
                 out
@@ -995,7 +1025,11 @@ impl LinkSession {
         let Some(link_id) = self.link_id else {
             return self.fail("mesh_peer_out_of_order");
         };
-        self.seal = Some(LinkSeal::new(&a.keys, Role::Responder, link_id));
+        self.seal = Some(SharedSeal::new(LinkSeal::new(
+            &a.keys,
+            Role::Responder,
+            link_id,
+        )));
         self.claimed = Some(PeerRef::new(a.state.claimed_initiator_key_id()));
         self.mode = Some(a.mode);
         self.rhs = Some(a.state);
@@ -1011,6 +1045,7 @@ impl LinkSession {
             Err(e) => self.fail(e.token()),
             Ok(Attribution::Initiator(kid)) => {
                 let mut out = self.attribute(&kid);
+                self.gate.set(GateState::Open);
                 self.unannounced_hello(&mut out);
                 out
             }
@@ -1040,7 +1075,7 @@ impl LinkSession {
     }
 
     fn promote(&mut self, route: &ResolvedRoute) -> Vec<SessionAction> {
-        let (Some(rhs), Some(seal)) = (self.rhs.as_mut(), self.seal.as_mut()) else {
+        let (Some(rhs), Some(seal)) = (self.rhs.as_mut(), self.seal.as_ref()) else {
             return self.fail("mesh_peer_out_of_order");
         };
         // A refusal here leaves the link at first contact.
@@ -1048,10 +1083,13 @@ impl LinkSession {
             Ok(p) => p,
             Err(e) => return vec![Self::count(e.token())],
         };
+        // Shut the media gate before the re-key, so no phase-1 datagram can
+        // overtake the promotion message.
+        self.gate.set(GateState::Promoting);
         let mut out = Vec::new();
         // The promotion message goes under the OLD keys; then re-key.
         for p in &parts {
-            match seal.seal(Lane::Channel, p) {
+            match seal.with(|s| s.seal(Lane::Channel, p)) {
                 Ok(b) => out.push(SessionAction::SendRaw(b)),
                 Err(e) => return self.fail(e.token()),
             }
@@ -1073,12 +1111,13 @@ impl LinkSession {
             Ok(Attribution::Initiator(kid)) => {
                 // The dialler seals in order, so every phase-0 frame arrived
                 // before this one.
-                if let Some(seal) = self.seal.as_mut() {
-                    seal.retire_previous();
+                if let Some(seal) = self.seal.as_ref() {
+                    seal.with(LinkSeal::retire_previous);
                 }
                 self.rekeyed = true;
                 let mut out = vec![Self::count("mesh_peer_promoted")];
                 out.extend(self.attribute(&kid));
+                self.gate.set(GateState::Open);
                 out
             }
         }
@@ -1088,8 +1127,8 @@ impl LinkSession {
 
     fn on_sealed(&mut self, bytes: &[u8]) -> Vec<SessionAction> {
         let phase = bytes.get(1).copied();
-        let opened = match self.seal.as_mut() {
-            Some(seal) => seal.open(Lane::Channel, bytes),
+        let opened = match self.seal.as_ref() {
+            Some(seal) => seal.with(|s| s.open(Lane::Channel, bytes)),
             None => return self.fail("mesh_peer_out_of_order"),
         };
         let plaintext = match opened {
@@ -1338,6 +1377,24 @@ pub struct Inbound {
     pub frame: Frame,
 }
 
+/// The media side of one keyed link: the send port, the queue of opened
+/// datagrams, and the link's shared seal (for the per-hop keys and the phase
+/// watch). The gate is driven by the bring-up: shut until the link is
+/// attributed, shut again across a promotion.
+#[derive(Debug)]
+pub struct LinkMedia {
+    /// Sends datagrams on this link.
+    pub port: MediaPort,
+    /// Datagrams of this link, opened. The datagram arm of the event loop
+    /// feeds it and never waits: a full queue drops and counts.
+    pub inbound: mpsc::Receiver<MediaIn>,
+    /// The link's seal, shared with the reliable path. Use
+    /// [`SharedSeal::hop_keys`] and [`SharedSeal::phase_watch`].
+    pub seal: SharedSeal,
+}
+
+type Sinks = Arc<Mutex<std::collections::HashMap<LinkHandle, MediaSink>>>;
+
 /// A keyed link handed to the layer above.
 #[derive(Debug)]
 pub struct LinkUp {
@@ -1359,6 +1416,8 @@ pub struct LinkUp {
     pub frames_out: mpsc::Sender<Frame>,
     /// The link's state, kept current by the driver.
     pub state: watch::Receiver<LinkState>,
+    /// The link's media endpoint, when the link layer carries datagrams.
+    pub media: Option<LinkMedia>,
 }
 
 /// Why [`run_links`] could not start.
@@ -1547,6 +1606,9 @@ pub struct RunOptions {
     /// The layer's event stream, if the caller already took it (so it can
     /// report [`RunError::EventsTaken`] itself).
     pub events: Option<mpsc::Receiver<LinkEvent>>,
+    /// The layer's datagram stream, if the caller already took it. When
+    /// `None` the loop takes it from the layer itself.
+    pub datagrams: Option<mpsc::Receiver<Datagram>>,
 }
 
 /// [`run_links_with`] with announces forwarded and a shutdown signal. When it
@@ -1569,7 +1631,10 @@ pub async fn run_links_full(
         notes,
         shutdown,
         events,
+        datagrams,
     } = opts;
+    let mut datagrams = datagrams.or_else(|| layer.take_datagrams());
+    let sinks: Sinks = Sinks::default();
     let mut events = match events {
         Some(e) => e,
         None => layer.take_events().ok_or(RunError::EventsTaken)?,
@@ -1580,6 +1645,15 @@ pub async fn run_links_full(
     loop {
         let ev = tokio::select! {
             ev = events.recv() => ev,
+            d = recv_datagram(&mut datagrams) => {
+                // A datagram never waits and never closes a link.
+                if let Some(d) = d {
+                    route_datagram(&sinks, &stats, &d);
+                } else {
+                    datagrams = None;
+                }
+                continue;
+            }
             () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
         };
         let Some(ev) = ev else { return Ok(()) };
@@ -1605,6 +1679,7 @@ pub async fn run_links_full(
                     shutdown: shutdown_rx.clone(),
                     notes: notes.clone(),
                     dialled: if initiator { peer_destination } else { None },
+                    sinks: sinks.clone(),
                 };
                 set.spawn(t.run(initiator, peer_destination, rx));
             }
@@ -1629,6 +1704,12 @@ pub async fn run_links_full(
                 // already queued.
                 tasks.remove(&link);
             }
+            // Direct-path upgrades are the dial policy's to answer; the link
+            // layer refuses a proposal nobody answers in time.
+            LinkEvent::DirectRequested { .. }
+            | LinkEvent::DirectUp { .. }
+            | LinkEvent::DirectFailed { .. }
+            | LinkEvent::DirectDown { .. } => {}
             LinkEvent::Announce {
                 destination,
                 app_data,
@@ -1673,6 +1754,7 @@ struct LinkTask {
     shutdown: Option<watch::Receiver<bool>>,
     notes: Option<mpsc::Sender<LinkNote>>,
     dialled: Option<[u8; 16]>,
+    sinks: Sinks,
 }
 
 impl LinkTask {
@@ -1717,6 +1799,13 @@ impl LinkTask {
             }
         }
         self.publish_state();
+        // The media gate shuts and the sink goes before the link is reported
+        // closed.
+        self.session.media_gate().set(GateState::Closed);
+        self.sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.link);
         self.stats.link_closed(self.link);
         if self.frames_in.is_none() {
             if let (Some(destination), Some(tx)) = (self.dialled, &self.notes) {
@@ -1844,6 +1933,32 @@ impl LinkTask {
         self.frames_in = Some(in_tx);
         self.state_tx = Some(state_tx);
         *out_rx = Some(rx);
+        // One media endpoint per link, on the link's shared seal and the
+        // session's gate, if the layer carries datagrams.
+        let media = match (
+            self.layer.datagram_mtu(self.link),
+            self.session.shared_seal(),
+        ) {
+            (Some(_), Some(seal)) => {
+                let (port, sink, inbound) = media_endpoint_with_gate(
+                    self.link,
+                    self.layer.clone(),
+                    seal.clone(),
+                    MEDIA_IN_CAPACITY,
+                    self.session.media_gate(),
+                );
+                self.sinks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(self.link, sink);
+                Some(LinkMedia {
+                    port,
+                    inbound,
+                    seal,
+                })
+            }
+            _ => None,
+        };
         let handed = LinkUp {
             link: self.link,
             peer,
@@ -1853,10 +1968,31 @@ impl LinkTask {
             frames_in: in_rx,
             frames_out: out_tx,
             state: state_rx,
+            media,
         };
         if self.up.send(handed).await.is_err() {
             self.bump("mesh_peer_no_listener");
         }
+    }
+}
+
+fn route_datagram(sinks: &Sinks, stats: &PeerStats, d: &Datagram) {
+    let sink = sinks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&d.link)
+        .cloned();
+    if let Some(sink) = sink {
+        if let MediaOutcome::Dropped(token) = sink.on_datagram(d) {
+            stats.bump_scoped(token, Scope::Link(d.link));
+        }
+    }
+}
+
+async fn recv_datagram(rx: &mut Option<mpsc::Receiver<Datagram>>) -> Option<Datagram> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
     }
 }
 
