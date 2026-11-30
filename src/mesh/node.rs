@@ -1900,7 +1900,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             });
             if let Some(rx) = repl_rx.take() {
                 match verdict {
-                    None => start_replication(sh, peer.clone(), rx, frames_out.clone()),
+                    None => start_replication(sh, link, peer.clone(), rx, frames_out.clone()),
                     Some(v) => {
                         let (sh2, peer2, out2) = (Arc::clone(sh), peer.clone(), frames_out.clone());
                         let release = Arc::clone(&release_slot);
@@ -1922,7 +1922,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                                 if let Some(r) = opened {
                                     let _ = r.send(());
                                 }
-                                start_replication(&sh2, peer2, rx, out2);
+                                start_replication(&sh2, link, peer2, rx, out2);
                             } else {
                                 sh2.rec.count(TOKEN_REPL_SKIPPED, sh2.scope_of(link));
                             }
@@ -2054,7 +2054,7 @@ async fn send_accord_first(sh: &Arc<Shared>, link: LinkHandle, out: &mpsc::Sende
     let rec = Arc::clone(&sh.rec);
     let scope_sh = Arc::clone(sh);
     let counters = Counters::forwarding_by(Arc::new(move |token, n| {
-        rec.count_by(token, scope_sh.scope_of(link), n);
+        rec.count_by(token, Scope::Link(link), n);
     }));
     for f in accord_frames_to_send_first(sh.store.as_ref(), &counters).await {
         if out.send(f).await.is_err() {
@@ -2065,6 +2065,7 @@ async fn send_accord_first(sh: &Arc<Shared>, link: LinkHandle, out: &mpsc::Sende
 
 fn start_replication(
     sh: &Arc<Shared>,
+    link: LinkHandle,
     peer: PeerRef,
     frames_in: mpsc::Receiver<Frame>,
     frames_out: mpsc::Sender<Frame>,
@@ -2089,12 +2090,19 @@ fn start_replication(
         // HOOKUP replication counters: amounts (bytes, ids) in one step.
         dcfg.counters = Arc::new(Counters::forwarding_by(Arc::new(move |token, n| {
             host.add_by(token, n);
+            // The accord counters are the LINK's: which link carried a set is
+            // the question they answer. The rest are the peer's.
+            let at = if token.starts_with("mesh_accord_") {
+                Scope::Link(link)
+            } else {
+                scope.clone()
+            };
             if REPLICATION_REFUSALS.contains(&token) {
                 for _ in 0..n {
-                    rec.refused(token, scope.clone());
+                    rec.refused(token, at.clone());
                 }
             } else {
-                rec.count_by(token, scope.clone(), n);
+                rec.count_by(token, at, n);
             }
         })));
         let session = run_peer(
@@ -2151,7 +2159,8 @@ async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: Acc
         TOKEN_ACCORD_OBJECT_APPLIED, TOKEN_ACCORD_OBJECT_RECEIVED, TOKEN_ACCORD_OBJECT_REFUSED,
         TOKEN_ACCORD_ROW_RECEIVED,
     };
-    let scope = sh.scope_of(link);
+    // Accord counters are the link's, whether or not it is attributed.
+    let scope = Scope::Link(link);
     let statements: Vec<Arc<[u8]>> = match &item {
         AccordItem::Row(_, b) => vec![Arc::clone(b)],
         AccordItem::Object(v) => v.clone(),
