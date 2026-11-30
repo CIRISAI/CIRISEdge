@@ -142,6 +142,9 @@ const REPL_CHANNEL: usize = 256;
 const LINKS_QUEUE: usize = 64;
 const PAIRING_QUEUE: usize = 64;
 const ROOMS_QUEUE: usize = 64;
+/// The one request kind the pairing hold applies to: the device-join request
+/// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
+pub const JOIN_REQUEST_KIND: u32 = 2;
 const CALL_RETRY: Duration = Duration::from_secs(2);
 /// A dial this recent makes a link to the same destination a possible
 /// crossing (the handshake deadline).
@@ -1446,7 +1449,10 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     send_accord_first(&sh, link, &frames_out).await;
     // HOOKUP pairing: a link keyed with no peer proven shows its code on both
     // screens, from the two thumbprints (ours and the one the handshake named).
-    if keyed_peer.is_none() {
+    // The dialling end of a contact-code dial has the owner's key proven by
+    // the handshake, so `keyed_peer` is set there; it shows its code too, and
+    // only on a link that is a code dial.
+    if keyed_peer.is_none() || sh.anchors.status(link).is_some() {
         if let Some(peer_kid) = claimed.as_ref().and_then(thumbprint_of) {
             let now = sh.clock.now_ms();
             let shown = sh
@@ -1959,10 +1965,17 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                 key_record,
                 payload,
             };
-            // HOOKUP pairing: a request on a link that is not attributed is a
-            // join request. It is held until the owner has matched the two
-            // screens; an attributed link is never held.
-            if !attributed {
+            // HOOKUP pairing: a device-join request (kind 2) on a link that is
+            // not attributed is held until the owner has matched the two
+            // screens. Any other kind, and an attributed link, is never held.
+            // With no host listening for pairing events (the receiver was
+            // never taken) there is nobody to confirm, so nothing is held.
+            let host_listens = sh
+                .pairing_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none();
+            if !attributed && kind == JOIN_REQUEST_KIND && host_listens {
                 let held = sh
                     .pairing
                     .lock()

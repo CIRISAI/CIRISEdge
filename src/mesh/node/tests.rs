@@ -1442,3 +1442,28 @@ async fn node_the_blob_plane_is_present_only_when_configured_and_starts_and_stop
     assert!(on.blobs().is_some());
     on.shutdown(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn node_a_stranger_request_that_is_not_a_join_is_answered_with_no_confirm() {
+    let net = MemNet::new(5);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    let mut cb = config(&b, b.layer.clone(), vec![]);
+    cb.clock = Arc::new(ManualClock::new(0));
+    let mb = Mesh::start(cb).await.unwrap();
+    let mut cs = config(&s, s.layer.clone(), vec![]);
+    cs.clock = Arc::new(ManualClock::new(0));
+    let ms = Mesh::start(cs).await.unwrap();
+    // The host listens for pairing events, so a join request WOULD be held.
+    let _events = mb.pairing_events().expect("events taken once");
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mb.on_request(9, rec.clone());
+    let (st, body) = ms
+        .request(b.dest, &b.kid, 9, b"ping".to_vec(), Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!((st, body), (Status::Ok, b"pong".to_vec()));
+    assert_eq!(rec.0.lock().unwrap().len(), 1);
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
