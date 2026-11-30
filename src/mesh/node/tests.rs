@@ -1748,3 +1748,44 @@ async fn node_one_shaping_node_and_one_plain_node_exchange_rows_unshaped() {
         mb.shutdown(Duration::from_secs(2)).await;
     }
 }
+
+/// Would catch an accord set sent at keying on a link the dial policy then
+/// closes as the duplicate: A and B dial each other, each holds an accord
+/// set, and each ends with the other's, on the one surviving link.
+#[tokio::test]
+async fn node_a_forced_crossing_sends_the_accord_set_on_the_surviving_link() {
+    let net = MemNet::new(82);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    a.store
+        .set_accord_items(&[(0, b"accord:a-bundle"), (1, b"accord:a-halt")]);
+    b.store
+        .set_accord_items(&[(0, b"accord:b-bundle"), (1, b"accord:b-note")]);
+    let with_settle = |s: &Spec, prefer| {
+        let mut c = config(s, s.layer.clone(), prefer);
+        c.session.crossing_settle_ms = 400;
+        Mesh::start(c)
+    };
+    let ma = with_settle(&a, vec![b.dest]).await.unwrap();
+    let mb = with_settle(&b, vec![a.dest]).await.unwrap();
+    eventually("a holds b's accord set", || async {
+        holds(&a, b"accord:b-bundle").await && holds(&a, b"accord:b-note").await
+    })
+    .await;
+    eventually("b holds a's accord set", || async {
+        holds(&b, b"accord:a-bundle").await && holds(&b, b"accord:a-halt").await
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let dups = |m: &MeshHandle| {
+        m.metrics_totals()
+            .get("mesh_dial_duplicate_link")
+            .copied()
+            .unwrap_or(0)
+    };
+    assert!(dups(&ma) + dups(&mb) > 0, "no crossing happened");
+    assert_eq!((ma.peers().len(), mb.peers().len()), (1, 1));
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}

@@ -1805,8 +1805,20 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     sh.bump_links();
     // The accord set is the first thing each end hands the other on a new
     // link, attributed or not, before any Have: the replication session
-    // starts only after these are queued.
-    send_accord_first(&sh, link, &frames_out).await;
+    // starts only after these are queued. A link that may cross another (we
+    // dialled that destination a moment ago) is not sent on yet: the dial
+    // policy may close it as the duplicate, so the set goes out once the
+    // policy has kept it, on the survivor, from both ends.
+    let accord_deferred = destination.is_some_and(|d| {
+        sh.recent_dials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&d)
+            .is_some_and(|t| t.elapsed() < CROSSING_WINDOW)
+    });
+    if !accord_deferred {
+        send_accord_first(&sh, link, &frames_out).await;
+    }
     let (repl_tx, repl_rx) = mpsc::channel::<Frame>(REPL_CHANNEL);
     let mut repl_rx = Some(repl_rx);
     let mut state_open = true;
@@ -1868,6 +1880,9 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                             // The policy may have closed it while we waited.
                             let alive = sh2.lock().links.contains_key(&link);
                             if keep && alive {
+                                if accord_deferred {
+                                    send_accord_first(&sh2, link, &out2).await;
+                                }
                                 start_replication(&sh2, peer2, rx, out2);
                             } else {
                                 sh2.rec.count(TOKEN_REPL_SKIPPED, sh2.scope_of(link));
