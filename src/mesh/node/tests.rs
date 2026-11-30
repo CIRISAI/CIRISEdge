@@ -1631,3 +1631,69 @@ async fn node_the_shaper_on_is_refused_at_start_by_name() {
     let r = Mesh::start(c).await;
     assert!(matches!(r, Err(MeshError::ShaperNotWired)));
 }
+
+#[tokio::test]
+async fn node_an_envelope_for_an_absent_recipient_is_held_and_delivered_once_when_it_appears() {
+    let net = MemNet::new(5);
+    let (a, b, c) = (
+        spec(&net, "a", 0xa1),
+        spec(&net, "b", 0xb2),
+        spec(&net, "c", 0xc3),
+    );
+    learn(&a, &b);
+    learn(&b, &a);
+    learn(&c, &b);
+    learn(&b, &c);
+    let (log_a, log_b, log_c) = (
+        Arc::new(MailLog::default()),
+        Arc::new(MailLog::default()),
+        Arc::new(MailLog::default()),
+    );
+    let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
+    ca.wire.mail_host = Some(log_a.clone());
+    let mut cb = config(&b, b.layer.clone(), vec![]);
+    cb.wire.mail_host = Some(log_b.clone());
+    cb.owned = true;
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    eventually("a and b attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    let recipient = [0x55u8; RECIPIENT_LEN];
+    let id = [0x22u8; 16];
+    ma.send_sealed(
+        id,
+        recipient,
+        600,
+        SealedScope::Stranger,
+        Arc::from(&b"held-envelope"[..]),
+    )
+    .unwrap();
+    eventually("the sender hears Held", || async {
+        log_a
+            .outcomes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(i, o)| *i == id && *o == SendOutcome::Held)
+    })
+    .await;
+    assert!(log_b.delivered.lock().unwrap().is_empty());
+    // The recipient's node appears.
+    let mut cc = config(&c, c.layer.clone(), vec![b.dest]);
+    cc.wire.mail_host = Some(log_c.clone());
+    let mc = Mesh::start(cc).await.unwrap();
+    mc.set_identity_recipients(vec![recipient]).unwrap();
+    eventually("delivered to the recipient", || async {
+        !log_c.delivered.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let got = log_c.delivered.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "exactly once");
+    assert_eq!(got[0].2, b"held-envelope".to_vec());
+    for m in [&ma, &mb, &mc] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
