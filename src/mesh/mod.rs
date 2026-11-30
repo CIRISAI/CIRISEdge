@@ -19,5 +19,6 @@ pub mod request;
 #[cfg(feature = "transport-reticulum")]
 pub mod rns;
 pub mod seal;
+pub mod shape;
 
 pub use node::{Mesh, MeshConfig, MeshHandle};
