@@ -7,8 +7,8 @@ not store, build or parse rows, and it does not decide trust.
 
 This tree is **47.0.0**, a clean-break rebuild: a 47 node does not talk to a 45 node. It ships
 as a Rust crate only, consumed by git tag. Edge ships no mobile or Python assets; the server
-builds and publishes the mobile assets and embeds edge as a Rust dependency. Features of the 45
-line that 47 does not drive yet are listed in [`docs/FEATURES.md`](docs/FEATURES.md); the 45
+builds and publishes the mobile assets and embeds edge as a Rust dependency. What 47 drives,
+and what of the 45 line it does not have, is in [`docs/FEATURES.md`](docs/FEATURES.md); the 45
 line itself is described under [The released line](#the-released-line).
 
 ## State of the rebuild
@@ -20,10 +20,13 @@ line itself is described under [The released line](#the-released-line).
    replication (class 0 first, the accord set first on every link), the device-join door,
    sealed link datagrams, typed telemetry and the host's gate verdicts.
 3. A node starts on the real persist store, and two nodes key a link and exchange what the
-   store allows. The persist adapter serves 14 of the store port's 34 verbs.
-4. Built with their own tests, each with a runtime hookup in `src/mesh/wire/` that the runtime
-   does not call yet: calls, the blob plane, the mailbox, the shaper, direct links, hidden
-   groups (off by default), the contact-code dial, the pairing code and room keys.
+   store allows. The persist adapter serves 14 of the store port's 34 verbs; the blob plane,
+   the direct-link standing check and the contact-code dial wait on persist on the real store.
+4. Also driven, through the hookups in `src/mesh/wire/` and several only when the host
+   configures them: calls, the blob plane, the mailbox, the pacer, direct links, the
+   contact-code dial, the pairing code, room keys, shaping (off by default) and hidden groups
+   (off by default). Replication counters for operators are in
+   [`docs/TELEMETRY.md`](docs/TELEMETRY.md).
 5. Each feature's state (driven, built or absent) is in [`docs/FEATURES.md`](docs/FEATURES.md).
 
 ## How the layers fit
@@ -85,9 +88,12 @@ cargo test --lib -- mesh::seal
 cargo test --lib -- store_port
 ```
 
-CI runs `cargo fmt`, the clippy line above, `cargo test --lib --features "transport-reticulum
-mesh-harness test-anchor"` and `cargo deny`. There is no `tests/` directory; every test is a
-unit test beside its module.
+CI runs `cargo fmt`, clippy over four feature sets (the line above, the default features,
+`transport-reticulum` alone, and the three with `rooms-mls`), `cargo doc` with warnings as
+errors, `cargo test --lib --features "transport-reticulum mesh-harness test-anchor"`,
+`cargo deny`, and two test-only cross-builds: Android (arm64-v8a and x86_64, through
+`cargo ndk`) and iOS (device and simulator, on a push). Edge publishes nothing from them. There
+is no `tests/` directory; every test is a unit test beside its module.
 
 ## Where the plan and designs live
 
