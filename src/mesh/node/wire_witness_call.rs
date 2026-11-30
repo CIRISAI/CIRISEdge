@@ -43,8 +43,8 @@ use ciris_crypto::composite::CompositeSigningKey;
 use ciris_crypto::xwing::XWingSecretKey;
 
 use super::{
-    ckt_urn, learn, next_link, sha, IdRule, MemStore, NodeRoute, PeerKeys, RowId, SoftStatic, Spec,
-    Statement,
+    ckt_urn, learn, next_link, sha, IdRule, LinkOut, MemStore, NodeRoute, PeerKeys, RowId,
+    SoftStatic, Spec, Statement,
 };
 use crate::call::api::{Clock as _, TokioClock};
 use crate::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
@@ -653,12 +653,24 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
         count(&c.meshes[0], call_token::LINK_NOT_ON_ROSTER) >= 1
     })
     .await;
-    ux.frames_out
-        .send(Frame::Call {
+    // The stranger sends on its newest link to alice: a link that churned
+    // since it was handed over is replaced by the next one (each wait is the
+    // stream's own 20 s bound, in virtual time).
+    let mut ux = ux;
+    loop {
+        while let Ok(ev) = lx.try_recv() {
+            if let LinkOut::Up(u) = ev {
+                ux = *u;
+            }
+        }
+        let frame = Frame::Call {
             bytes: vec![0xC1; 48],
-        })
-        .await
-        .unwrap();
+        };
+        if ux.frames_out.send(frame).await.is_ok() {
+            break;
+        }
+        ux = next_link(&mut lx).await;
+    }
     until("alice refuses the stranger's frame", 30, || async {
         count(&c.meshes[0], call_token::FRAME_NO_CALL) >= 1
     })
