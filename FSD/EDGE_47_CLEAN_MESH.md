@@ -100,6 +100,38 @@ Edge holds nothing past the reply; the host refuses when no "add a device" windo
 keeps no registry of kinds: it carries the number and hands the bytes to the one handler the
 host installs.
 
+### 3.2 The node's route row
+
+Ruled by the Constitution, 2026-11-29 (edition v1.0-rc23-pre2; no new family and no text gap).
+The route row is an **`identity:occurrence`** row that carries `transport_destination`. The
+signed JSON route envelope and its door are gone.
+
+| Member | |
+|---|---|
+| `author`, `identity_key_id` | The identity the node belongs to; for an unowned node, the node's own key |
+| `occurrence_key_id` | The node's key, equal to the statement's subject. One row, two statements over one payload (the identity's and the node key's); one statement for an unowned node |
+| `device_class`, `asserted_at`, optional `valid_until` | |
+| `transport_destination` | A map: `reticulum_x25519_pubkey` (32), `reticulum_ed25519_pubkey` (32), `app_name`, `aspects` (a sequence, hashed in that order), `destination_hash` (16). The hash is recomputed from the members and the row refused if it differs. There is no transport-kind member |
+| `transit_xwing_pubkey` | **One** byte string of 1,216 bytes beside it: the ML-KEM-768 half at 0..1184, the X25519 half at 1184..1216. Not two fields |
+| `onion_hop_xwing_pubkey`, `onion_relay` | 47.1: the hop key (1,216), and `{"opt_out": true}` where the node opts out |
+| `dial_hints`, `encryption_pubkeys` | Where the node has them |
+| `refs.head` | The self-roster head the signer stood on; the first bind names the key's own record |
+
+- **Supersession** is a `supersedes` row by the same signer naming the previous row. There is no
+  epoch counter: the kernel reads causal order. Retirement is a `withdraws`.
+- **One binding.** The row carries the transport's Ed25519 key and the recomputed destination
+  hash under the node's and its identity's signatures. The separate announce attestation goes,
+  unless removing it costs time, in which case it is kept and the removal is owed.
+- **A stranger may carry it** (CC 5.4.6), and the dialled node hands its own route row as the
+  link's first frame. Placement is as today: an owned node's route is handed by its owner or by
+  the node itself, never served by a forwarder; announced at federation, unannounced at `self`.
+- A member edge signs today that has no place in the tables goes in the open extension the
+  payload allows, and is reported to the Constitution in one line.
+
+Edge signs this row itself through CIRISVerify v23.8.0 and hands the store the statement bytes.
+It is the first row edge produces, since no link keys without it. Reading a peer's row (its
+transport keys, its transit key) is a typed read from the store, never a parse in edge.
+
 ## 4. The architecture move: one port to the store
 
 Every call edge makes into persist goes through one module, `store_port`: a small trait with the
