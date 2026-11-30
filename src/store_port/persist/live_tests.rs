@@ -8,6 +8,7 @@ use std::sync::Arc;
 use ciris_persist::signing::{LocalSigner, LocalSignerConfig};
 
 use super::*;
+use crate::store_port::{NodeAtAnswer, RouteAnswer};
 
 /// An open engine and the directory that holds its file.
 struct Live {
@@ -191,23 +192,7 @@ async fn store_port_live_the_unbuilt_verbs_are_unavailable() {
     let peer = PeerRef::new("urn:test:peer");
     let id = StatementId([1; 32]);
     assert!(matches!(
-        live.store.may_receive(&peer, &id).await,
-        Err(PortError::Unavailable(_))
-    ));
-    assert!(matches!(
         live.store.audience(&id).await,
-        Err(PortError::Unavailable(_))
-    ));
-    assert!(matches!(
-        live.store.node_route(&peer).await,
-        Err(PortError::Unavailable(_))
-    ));
-    assert!(matches!(
-        live.store.routes_changed_since(None, 10).await,
-        Err(PortError::Unavailable(_))
-    ));
-    assert!(matches!(
-        live.store.node_at_impl(&[0; 16]).await,
         Err(PortError::Unavailable(_))
     ));
     assert!(matches!(
@@ -257,4 +242,1439 @@ async fn store_port_live_the_sealed_store_survives_a_reopen() {
     kv.delete(b"room:1").await.unwrap();
     kv.delete(b"room:1").await.unwrap();
     assert_eq!(kv.get(b"room:1").await.unwrap(), None);
+}
+
+/// With no route rows held: a node has no route, no node is at a
+/// destination, and the change feed is empty and keeps its cursor.
+#[tokio::test]
+async fn store_port_live_an_empty_route_book_answers_none() {
+    let live = open(0x79).await;
+    let node = PeerRef::new("urn:ietf:params:oauth:ckt:sha-256:nobody");
+    assert_eq!(
+        live.store.node_route(&node, 1_000).await.unwrap(),
+        RouteAnswer::NoRoute
+    );
+    assert_eq!(
+        live.store.node_at(&[7; 16], 1_000).await.unwrap(),
+        NodeAtAnswer::None
+    );
+    // The baked genesis may carry route changes of its own; what must hold is
+    // that the feed ends and its cursor then yields nothing more.
+    let (_, next) = live.store.routes_changed_since(None, 1000).await.unwrap();
+    let (peers, again) = live.store.routes_changed_since(next, 1000).await.unwrap();
+    assert!(peers.is_empty());
+    assert_eq!(again, next);
+}
+
+/// The engine's own `feed_item` names and classes every row statement of the
+/// fresh feed; the class is 0, 1 or 2 and is printed with its row id.
+#[tokio::test]
+async fn store_port_live_feed_items_carry_the_engines_class() {
+    let live = open(0x7a).await;
+    let feed = whole_feed(&live.store, 1000).await;
+    let mut tally = BTreeMap::new();
+    for item in &feed {
+        assert!(item.class <= 2);
+        *tally.entry(item.class).or_insert(0usize) += 1;
+    }
+    println!("store_port_live CLASS TALLY {tally:?}");
+}
+
+// ---- real route rows, through the adapter -------------------------------
+
+use ciris_persist::federation::edition2::fixture_occurrence::{put_bind, BindOptions};
+use ciris_persist::federation::edition2::fixture_switch::{key_record, kid};
+use ciris_verify_core::cde::{self, Value};
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn map(mut m: Vec<(&str, Value)>) -> Value {
+    m.sort_by_key(|(k, _)| cde::encode(&Value::Text((*k).to_owned())));
+    Value::Map(
+        m.into_iter()
+            .map(|(k, v)| (Value::Text(k.to_owned()), v))
+            .collect(),
+    )
+}
+
+/// The destination hash a route stating these keys derives.
+fn destination_of(x: &[u8; 32], ed: &[u8; 32]) -> [u8; 16] {
+    ciris_verify_core::transport_binding::compute_destination_hash(
+        "ciris",
+        &["edge".to_string()],
+        x,
+        ed,
+    )
+    .expect("destination derives")
+}
+
+/// A node's key record and a route bind (self pair) stating the keys
+/// `net` (so two nodes with one `net` share a destination). Returns the node
+/// key and its bind's asserted instant.
+async fn publish_route(
+    live: &Live,
+    seed: &str,
+    net: u8,
+    valid_until_ms: Option<u64>,
+) -> (String, u64) {
+    publish_route_with(live, seed, net, valid_until_ms, true).await
+}
+
+async fn publish_route_with(
+    live: &Live,
+    seed: &str,
+    net: u8,
+    valid_until_ms: Option<u64>,
+    transit: bool,
+) -> (String, u64) {
+    let rec = live
+        .store
+        .put(Arc::from(key_record(seed, &["user"])), None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(rec, PutOutcome::Admitted | PutOutcome::AlreadyHeld),
+        "{rec:?}"
+    );
+    let (x, ed) = ([net; 32], [net.wrapping_add(1); 32]);
+    let asserted = now_ms();
+    let opts = BindOptions {
+        asserted_at_ms: asserted,
+        valid_until_ms,
+        extra: vec![(
+            "transport_destination",
+            map(vec![
+                ("reticulum_x25519_pubkey", Value::Bytes(x.to_vec())),
+                ("reticulum_ed25519_pubkey", Value::Bytes(ed.to_vec())),
+                ("app_name", Value::Text("ciris".into())),
+                ("aspects", Value::Array(vec![Value::Text("edge".into())])),
+                (
+                    "destination_hash",
+                    Value::Bytes(destination_of(&x, &ed).to_vec()),
+                ),
+            ]),
+        )],
+        head: None,
+        further_heads: vec![],
+    };
+    let mut opts = opts;
+    if transit {
+        opts.extra.push((
+            "transit_xwing_pubkey",
+            Value::Bytes(vec![net.wrapping_add(100); 1216]),
+        ));
+    }
+    let dir = live.store.engine.federation_directory();
+    put_bind(dir.as_ref(), seed, seed, seed, "server", &opts)
+        .await
+        .unwrap_or_else(|e| panic!("the route bind of {seed} is refused: {} / {e}", e.kind()));
+    (kid(seed), asserted)
+}
+
+/// A published route row reads InForce at an instant inside its life, with
+/// the keys and the transit key it states and its statements' bytes.
+#[tokio::test]
+async fn store_port_live_a_published_route_is_in_force_inside_its_life() {
+    let live = open(0x80).await;
+    let (node, at) = publish_route(&live, "route-a", 11, None).await;
+    let ans = live
+        .store
+        .node_route(&PeerRef::new(&node), i64::try_from(at).unwrap() + 1_000)
+        .await
+        .unwrap();
+    let RouteAnswer::Usable { route, pinned } = ans else {
+        panic!("not usable: {ans:?}");
+    };
+    assert!(!pinned);
+    let before = live
+        .store
+        .node_route(&PeerRef::new(&node), i64::try_from(at).unwrap() - 3_600_000)
+        .await
+        .unwrap();
+    println!("store_port_live BEFORE-START {before:?}");
+    // OBSERVED, not asserted: the engine's route read has no start bound at
+    // this pin (`valid_until` ends a route; `asserted_at` does not begin one),
+    // so a read before the row's own instant still answers in force.
+    assert_eq!(route.destination_hash, destination_of(&[11; 32], &[12; 32]));
+    assert_eq!(route.reticulum_x25519_pubkey, [11; 32]);
+    assert_eq!(&route.transit_xwing_pubkey[..4], &[111; 4]);
+    assert!(!route.statements.is_empty());
+    for st in &route.statements {
+        assert_eq!(
+            live.store.id_of(&st.bytes).await.unwrap().unwrap().0,
+            st.statement_id
+        );
+    }
+}
+
+/// A route read after the row's `valid_until` is not usable.
+#[tokio::test]
+async fn store_port_live_an_expired_route_has_no_route() {
+    let live = open(0x81).await;
+    let (node, at) = publish_route(&live, "route-b", 21, Some(now_ms() + 5_000)).await;
+    let n = PeerRef::new(&node);
+    let inside = i64::try_from(at).unwrap() + 1_000;
+    assert!(matches!(
+        live.store.node_route(&n, inside).await.unwrap(),
+        RouteAnswer::Usable { .. }
+    ));
+    let after = i64::try_from(at).unwrap() + 3_600_000;
+    let late = live.store.node_route(&n, after).await.unwrap();
+    println!("store_port_live EXPIRED {late:?}");
+    assert!(!matches!(late, RouteAnswer::Usable { .. }));
+
+    // A revoked node key has no route: NOT tested. The engine's own
+    // fixture `key_revocation` is refused at this rev (`malformed:dimension`),
+    // so no revocation row can be built from a dependant.
+}
+
+/// Two nodes stating one destination both come back, unpicked.
+#[tokio::test]
+async fn store_port_live_two_nodes_at_one_destination_are_both_returned() {
+    let live = open(0x82).await;
+    let (a, at) = publish_route(&live, "route-d", 41, None).await;
+    let (b, _) = publish_route(&live, "route-e", 41, None).await;
+    let dest = destination_of(&[41; 32], &[42; 32]);
+    let got = live
+        .store
+        .node_at(&dest, i64::try_from(at).unwrap() + 1_000)
+        .await
+        .unwrap();
+    let mut want = vec![PeerRef::new(&a), PeerRef::new(&b)];
+    want.sort();
+    assert_eq!(got, NodeAtAnswer::Ambiguous(want));
+    assert_eq!(live.store.counters().store_port_destination_ambiguous, 1);
+}
+
+/// The route change feed pages without a gap or a lost node, and its cursor
+/// resumes to an empty page.
+#[tokio::test]
+async fn store_port_live_the_route_change_feed_pages_and_resumes() {
+    let live = open(0x83).await;
+    let (a, _) = publish_route(&live, "route-f", 51, None).await;
+    let (b, _) = publish_route(&live, "route-g", 61, None).await;
+    let mut seen: Vec<PeerRef> = Vec::new();
+    let mut cur = None;
+    for _ in 0..200 {
+        let (peers, next) = live.store.routes_changed_since(cur, 1).await.unwrap();
+        if next == cur {
+            break;
+        }
+        seen.extend(peers);
+        cur = next;
+    }
+    for n in [&a, &b] {
+        assert!(seen.contains(&PeerRef::new(n)), "{n} was lost");
+    }
+    let (peers, again) = live.store.routes_changed_since(cur, 1000).await.unwrap();
+    assert!(peers.is_empty());
+    assert_eq!(again, cur);
+}
+
+// ---- a node's own key record and route, produced by the engine ---------
+
+use ciris_persist::federation::edition2::names::RowId as EngineRow;
+use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms, BindTransport};
+
+/// An open engine with a COMPOSITE signer (Ed25519 and ML-DSA-65 from seed
+/// files), which the engine's own producers need.
+async fn open_composite(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let seed = dir.path().join("seed.bin");
+    let pqc = dir.path().join("pqc.bin");
+    std::fs::write(&seed, [seed_byte; 32]).unwrap();
+    std::fs::write(&pqc, [seed_byte.wrapping_add(100); 32]).unwrap();
+    let signer = Arc::new(
+        LocalSigner::from_config(&LocalSignerConfig {
+            key_id: format!("live-composite-{seed_byte}"),
+            key_path: seed,
+            pqc_key_id: Some(format!("live-pqc-{seed_byte}")),
+            pqc_key_path: Some(pqc),
+        })
+        .expect("composite signer"),
+    );
+    let dsn = format!("sqlite:///{}", dir.path().join("store.db").display());
+    let engine = Engine::with_signer(signer.clone(), &dsn)
+        .await
+        .expect("engine opens");
+    (
+        Live {
+            store: PersistStore::new(Arc::new(engine)),
+            dir,
+        },
+        signer,
+    )
+}
+
+/// A node with its own key record and route row, both produced by the
+/// engine's own producers (edge builds no row).
+struct OwnRoute {
+    live: Live,
+    key: String,
+    record: Vec<u8>,
+    route: Vec<u8>,
+    asserted_ms: u64,
+}
+
+async fn node_with_own_route(seed_byte: u8) -> OwnRoute {
+    let (live, signer) = open_composite(seed_byte).await;
+    let key = live
+        .store
+        .engine
+        .register_self_federation_key("node", None, None)
+        .await
+        .expect("the engine's own key record");
+    let dir = live.store.engine.federation_directory();
+    let record = dir
+        .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, &key)
+        .await
+        .expect("read the key record")
+        .into_iter()
+        .next()
+        .expect("the key record is held");
+    let head = EngineRow::of_statement(&record).expect("the record is a row");
+    let asserted_ms = now_ms();
+    let xw = |m: u32, a: u32| -> Vec<u8> {
+        (0..1216u32)
+            .map(|i| u8::try_from((i * m + a) % 251).unwrap())
+            .collect()
+    };
+    let terms = BindTerms {
+        author: key.clone(),
+        identity_key_id: key.clone(),
+        occurrence_key_id: key.clone(),
+        device_class: "server".into(),
+        asserted_at_ms: asserted_ms,
+        transport: Some(BindTransport {
+            reticulum_x25519_pubkey: vec![0x31; 32],
+            reticulum_ed25519_pubkey: vec![0x32; 32],
+            app_name: "ciris.federation".into(),
+            aspects: vec!["serve".into()],
+            transit_xwing_pubkey: Some(xw(7, 1)),
+            onion_hop_xwing_pubkey: Some(xw(11, 3)),
+        }),
+        head: Some(head),
+        dial_hints: vec![ciris_verify_core::edition2::fedcode::Hint::Tcp {
+            host: "203.0.113.7".into(),
+            port: 4242,
+        }],
+        ..Default::default()
+    };
+    let out = publish_bind(dir.as_ref(), Some(&signer), Some(&signer), &terms)
+        .await
+        .unwrap_or_else(|e| panic!("publish_bind: {} / {e}", e.kind()));
+    assert!(out.landed, "the engine's own route landed");
+    OwnRoute {
+        live,
+        key,
+        record,
+        route: out.own_voice.expect("the self pair's one statement"),
+        asserted_ms,
+    }
+}
+
+/// `Mesh::start`'s first read: a node's own route, through the adapter, is
+/// in force at an instant inside its life.
+#[tokio::test]
+async fn store_port_live_a_node_with_its_own_route_reads_in_force() {
+    let n = node_with_own_route(0x90).await;
+    let me = PeerRef::new(&n.key);
+    let ans = n
+        .live
+        .store
+        .node_route(&me, i64::try_from(n.asserted_ms).unwrap() + 1_000)
+        .await
+        .unwrap();
+    let RouteAnswer::Usable { route, pinned } = ans else {
+        panic!("own route not usable: {ans:?}");
+    };
+    assert!(!pinned);
+    assert_eq!(route.reticulum_x25519_pubkey, [0x31; 32]);
+    // The admission set a stranger needs: the key record first, then the route.
+    assert_eq!(
+        route
+            .statements
+            .iter()
+            .map(|s| &*s.bytes)
+            .collect::<Vec<_>>(),
+        vec![&n.record[..], &n.route[..]]
+    );
+    let sizes: Vec<usize> = route.statements.iter().map(|s| s.bytes.len()).collect();
+    println!(
+        "store_port_live HELLO sizes: record {} B, route {} B, total {} B of {} B; {} statements of {}",
+        sizes[0],
+        sizes[1],
+        sizes.iter().sum::<usize>(),
+        crate::mesh::frame::MAX_HELLO_LEN,
+        sizes.len(),
+        crate::mesh::frame::MAX_HELLO_STATEMENTS
+    );
+    assert!(sizes.len() <= crate::mesh::frame::MAX_HELLO_STATEMENTS);
+    assert!(sizes.iter().sum::<usize>() <= crate::mesh::frame::MAX_HELLO_LEN);
+}
+
+/// Two engines, the adapter's `put` only. B holds genesis alone. The key
+/// record then the route row: both kept, and B reads A's route in force.
+#[tokio::test]
+async fn store_port_live_a_route_carries_to_a_second_engine_record_first() {
+    let a = node_with_own_route(0x91).await;
+    let (b, _) = open_composite(0x92).await;
+    let o1 = b.store.put(Arc::from(&a.record[..]), None).await;
+    println!("store_port_live CARRY record-first: record -> {o1:?}");
+    let o2 = b.store.put(Arc::from(&a.route[..]), None).await;
+    println!("store_port_live CARRY record-first: route -> {o2:?}");
+    assert!(matches!(o1, Ok(PutOutcome::Admitted)), "{o1:?}");
+    assert!(matches!(o2, Ok(PutOutcome::Admitted)), "{o2:?}");
+    let ans = b
+        .store
+        .node_route(
+            &PeerRef::new(&a.key),
+            i64::try_from(a.asserted_ms).unwrap() + 1_000,
+        )
+        .await
+        .unwrap();
+    println!(
+        "store_port_live CARRY record-first: B reads A's route -> InForce? {}",
+        matches!(ans, RouteAnswer::Usable { .. })
+    );
+    assert!(
+        matches!(ans, RouteAnswer::Usable { pinned: false, .. }),
+        "{ans:?}"
+    );
+}
+
+/// Reverse order: the route row first is a wait (never a refusal that would
+/// stop a retry), is not kept, and is admitted when offered again after the
+/// record lands.
+#[tokio::test]
+async fn store_port_live_a_route_before_its_record_waits_then_is_admitted() {
+    let a = node_with_own_route(0x93).await;
+    let (b, _) = open_composite(0x94).await;
+    let first = b.store.put(Arc::from(&a.route[..]), None).await;
+    println!("store_port_live CARRY route-first: route -> {first:?}");
+    let route_row = EngineRow::of_statement(&a.route)
+        .map(|r| RowId(r.0))
+        .unwrap();
+    println!(
+        "store_port_live CARRY route-first: held after the wait? {} / held_reason {:?}",
+        b.store
+            .has(&b.store.id_of(&a.route).await.unwrap().unwrap().0)
+            .await
+            .unwrap(),
+        b.store.held_reason(&route_row).await.unwrap()
+    );
+    match &first {
+        Ok(PutOutcome::Refused {
+            retryable: false,
+            name,
+        }) => {
+            panic!("REFUSED (terminal) route-first: {name}")
+        }
+        other => assert!(matches!(other, Ok(PutOutcome::Waiting { .. })), "{other:?}"),
+    }
+    let rec = b.store.put(Arc::from(&a.record[..]), None).await;
+    println!("store_port_live CARRY route-first: record -> {rec:?}");
+    assert!(matches!(rec, Ok(PutOutcome::Admitted)), "{rec:?}");
+    let again = b.store.put(Arc::from(&a.route[..]), None).await;
+    println!("store_port_live CARRY route-first: route again -> {again:?}");
+    assert!(
+        matches!(again, Ok(PutOutcome::Admitted | PutOutcome::AlreadyHeld)),
+        "{again:?}"
+    );
+    let ans = b
+        .store
+        .node_route(
+            &PeerRef::new(&a.key),
+            i64::try_from(a.asserted_ms).unwrap() + 1_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ans, RouteAnswer::Usable { .. }), "{ans:?}");
+}
+
+/// A route row in force with no transit key is `Unusable` by its fixed
+/// token, counted: not a wait, not a store fault, not a route.
+#[tokio::test]
+async fn store_port_live_a_route_without_a_transit_key_is_unusable() {
+    let live = open(0x84).await;
+    let (node, at) = publish_route_with(&live, "route-h", 71, None, false).await;
+    let ans = live
+        .store
+        .node_route(&PeerRef::new(&node), i64::try_from(at).unwrap() + 1_000)
+        .await
+        .unwrap();
+    assert_eq!(ans, RouteAnswer::Unusable("route_no_transit_key"));
+    assert_eq!(live.store.counters().store_port_route_unusable, 1);
+}
+
+// ---- audience and the accord set, against the real genesis ---------------
+
+use ciris_persist::ask::accord::{accord_set, AccordKind};
+
+/// What the engine's audience read says of a node's own key record and
+/// route row, observed through the adapter: never a no. (At this rev neither
+/// is placed at commons, so neither answers yes; the observation is printed.)
+#[tokio::test]
+async fn store_port_live_a_nodes_own_rows_are_never_answered_no() {
+    let n = node_with_own_route(0xa0).await;
+    let stranger = PeerRef::new("urn:test:stranger");
+    for (what, bytes) in [("key record", &n.record), ("route row", &n.route)] {
+        let sid = n.live.store.id_of(bytes).await.unwrap().unwrap().0;
+        let ans = n.live.store.may_receive(&stranger, &sid).await.unwrap();
+        println!("store_port_live AUDIENCE {what} -> {ans:?}");
+        assert!(!matches!(ans, MayReceive::No(_)));
+    }
+    // A statement the store does not hold is a wait too.
+    let ans = n
+        .live
+        .store
+        .may_receive(&stranger, &StatementId([0x5a; 32]))
+        .await
+        .unwrap();
+    assert_eq!(
+        ans,
+        MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_NOT_HELD)))
+    );
+}
+
+/// The genesis seat's binding is not answered by this read: a wait by a fixed
+/// token, never a no. The bundle is a signed object, also a wait.
+#[tokio::test]
+async fn store_port_live_the_genesis_seat_binding_is_a_wait_not_a_no() {
+    let live = open(0xa1).await;
+    let dir = live.store.engine.federation_directory();
+    let set = accord_set(dir.as_ref(), 64, 262_144).await.unwrap();
+    let stranger = PeerRef::new("urn:test:stranger");
+    let mut seen = 0;
+    for i in &set.items {
+        let ans = live
+            .store
+            .may_receive(&stranger, &StatementId(i.statement_id))
+            .await
+            .unwrap();
+        println!("store_port_live AUDIENCE {:?} -> {ans:?}", i.kind);
+        if matches!(i.kind, AccordKind::CitedBinding | AccordKind::Bundle) {
+            assert!(matches!(ans, MayReceive::Waiting(_)), "{ans:?}");
+            seen += 1;
+        }
+        assert!(!matches!(ans, MayReceive::No(_)));
+    }
+    assert!(seen >= 1, "the genesis holds a bundle or a binding");
+    assert!(live.store.counters().store_port_audience_waits >= 1);
+}
+
+/// With room, the accord set is the bundle first, then its cited key records
+/// and its seat binding, rank 0 before rank 1. Kinds are read off the engine's
+/// own answer; the adapter's mapping keeps order, bytes and counts.
+#[tokio::test]
+async fn store_port_live_the_accord_set_is_the_bundle_then_what_it_cites() {
+    let live = open(0xa2).await;
+    let dir = live.store.engine.federation_directory();
+    let raw = accord_set(dir.as_ref(), 64, 262_144).await.unwrap();
+    let kinds: Vec<AccordKind> = raw.items.iter().map(|i| i.kind).collect();
+    println!(
+        "store_port_live ACCORD kinds {kinds:?} truncated={} lacks={} other={}",
+        raw.truncated,
+        raw.lacks.len(),
+        raw.cited_other.len()
+    );
+    let out = live.store.accord_set(64, 262_144).await.unwrap();
+    let by = |k: &str| out.items.iter().filter(|i| &*i.kind == k).count();
+    println!("store_port_live ACCORD out items={}", out.items.len());
+    assert_eq!(out.items.len(), raw.items.len());
+    assert!(out
+        .items
+        .iter()
+        .zip(&raw.items)
+        .all(|(a, b)| a.statement_id.0 == b.statement_id && *a.bytes == b.bytes[..]));
+    assert!(
+        out.items.windows(2).all(|w| w[0].rank <= w[1].rank),
+        "rank 0 before rank 1"
+    );
+    assert_eq!(by("bundle"), 3, "the bundle's three statements");
+    assert!(
+        kinds[..3].iter().all(|k| *k == AccordKind::Bundle),
+        "the bundle first"
+    );
+    assert_eq!(by("cited_record"), 4, "its four cited key records");
+    assert_eq!(by("cited_binding"), 1, "the seat binding");
+    assert!(!out.truncated);
+}
+
+/// A statement bound under the bundle's three returns no bundle and reports
+/// what did not fit: never a partial bundle.
+#[tokio::test]
+async fn store_port_live_a_bound_under_the_bundle_returns_no_partial_bundle() {
+    let live = open(0xa3).await;
+    let out = live.store.accord_set(2, 262_144).await.unwrap();
+    println!(
+        "store_port_live ACCORD bound 2: items={} truncated={} not_included={}",
+        out.items.len(),
+        out.truncated,
+        out.not_included_count
+    );
+    assert!(
+        out.items.iter().all(|i| &*i.kind != "bundle"),
+        "no part of the bundle"
+    );
+    assert!(out.truncated);
+    assert!(out.not_included_count >= 1);
+}
+
+// ---- a bundle carried across engines; the start-up reads; a class 2 row --
+
+/// A store on an engine that imports NO genesis at open, so what it holds it
+/// was handed.
+async fn open_pre_genesis(seed_byte: u8) -> Live {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let seed = dir.path().join("seed.bin");
+    let pqc = dir.path().join("pqc.bin");
+    std::fs::write(&seed, [seed_byte; 32]).unwrap();
+    std::fs::write(&pqc, [seed_byte.wrapping_add(100); 32]).unwrap();
+    let signer = Arc::new(
+        LocalSigner::from_config(&LocalSignerConfig {
+            key_id: format!("live-pre-{seed_byte}"),
+            key_path: seed,
+            pqc_key_id: Some(format!("live-pre-pqc-{seed_byte}")),
+            pqc_key_path: Some(pqc),
+        })
+        .expect("signer"),
+    );
+    let dsn = format!("sqlite:///{}", dir.path().join("store.db").display());
+    let engine = Engine::with_signer_pre_genesis(signer, &dsn)
+        .await
+        .expect("pre-genesis engine opens");
+    Live {
+        store: PersistStore::new(Arc::new(engine)),
+        dir,
+    }
+}
+
+/// Engine A's accord set is applied, item by item in order, to an engine B
+/// that holds no genesis, exactly as the receiving session does: `apply(from,
+/// bytes, row)` with the statement id standing in as the row id of a bundle.
+/// Prints the outcome per item kind. B starts empty, so what it admits it was
+/// handed; what it cannot show is whether a bundle is admitted when the
+/// statements arrive in another order or from a second source.
+#[tokio::test]
+async fn store_port_live_an_accord_set_applies_to_an_engine_with_no_genesis() {
+    let a = open(0xb0).await;
+    let b = open_pre_genesis(0xb1).await;
+    assert!(
+        whole_feed(&b.store, 100).await.is_empty(),
+        "B holds nothing at open"
+    );
+    let set = a.store.accord_set(64, 262_144).await.unwrap();
+    let from = PeerRef::new("urn:test:engine-a");
+    let mut tally: BTreeMap<String, usize> = BTreeMap::new();
+    for item in &set.items {
+        let row = item.row_id.unwrap_or(RowId(item.statement_id.0));
+        let out = b.store.apply(&from, item.bytes.clone(), row).await;
+        let label = match &out {
+            Ok(PutOutcome::Admitted) => "Admitted".to_string(),
+            Ok(PutOutcome::AlreadyHeld) => "AlreadyHeld".to_string(),
+            Ok(PutOutcome::Held { waiting_on }) => format!("Held({waiting_on:?})"),
+            Ok(PutOutcome::Waiting { on }) => format!("Waiting({on:?})"),
+            Ok(PutOutcome::Refused { name, retryable }) => {
+                format!("Refused({name}, retryable={retryable})")
+            }
+            Err(e) => format!("PortError({e})"),
+        };
+        println!("store_port_live ACCORD-CARRY {} -> {label}", item.kind);
+        *tally.entry(format!("{} {label}", item.kind)).or_default() += 1;
+    }
+    println!("store_port_live ACCORD-CARRY TALLY {tally:?}");
+    let after = b.store.accord_set(64, 262_144).await.unwrap();
+    println!(
+        "store_port_live ACCORD-CARRY B now serves {} items (A served {})",
+        after.items.len(),
+        set.items.len()
+    );
+}
+
+/// The reads `Mesh::start` makes before its first task spawns (at f681f9f0:
+/// `node_route(me, wall)` and the own route's statements), then the verbs the
+/// first link session asks, in the order it asks them. The first
+/// `Unavailable`, if any, is printed.
+#[tokio::test]
+async fn store_port_live_the_start_up_reads_succeed_on_a_node_with_its_own_route() {
+    use crate::mesh::accord::{MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS};
+    let n = node_with_own_route(0xb2).await;
+    let me = PeerRef::new(&n.key);
+    let wall = i64::try_from(n.asserted_ms).unwrap() + 1_000;
+    let mut first_unavailable: Option<&str> = None;
+    let mut note = |verb: &'static str, ok: bool| {
+        println!(
+            "store_port_live START {verb}: {}",
+            if ok { "answered" } else { "UNAVAILABLE" }
+        );
+        if !ok && first_unavailable.is_none() {
+            first_unavailable = Some(verb);
+        }
+    };
+    // 1. What `start` reads: the own route, and its statements for the hello.
+    let r = n.live.store.node_route(&me, wall).await;
+    let RouteAnswer::Usable { route, .. } = r.as_ref().expect("node_route answered").clone() else {
+        panic!("own route not usable: {r:?}");
+    };
+    note("node_route(me)", r.is_ok());
+    assert!(!route.statements.is_empty(), "the hello has statements");
+    assert!(route.statements.iter().all(|s| !s.bytes.is_empty()));
+    // 2. What the first link session asks of the store.
+    let store = &n.live.store;
+    note(
+        "accord_set",
+        store
+            .accord_set(MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES)
+            .await
+            .is_ok(),
+    );
+    note(
+        "node_at(own destination)",
+        store.node_at(&route.destination_hash, wall).await.is_ok(),
+    );
+    note("since(None)", store.since(None, 100).await.is_ok());
+    let page = store.since(None, 100).await.unwrap();
+    let first = page.items.first().expect("a feed item");
+    note("get", store.get(&first.statement_id).await.is_ok());
+    note("has", store.has(&first.statement_id).await.is_ok());
+    note(
+        "may_receive",
+        store
+            .may_receive(&PeerRef::new("urn:test:peer"), &first.statement_id)
+            .await
+            .is_ok(),
+    );
+    note(
+        "held_reason",
+        store.held_reason(&first.row_id).await.is_ok(),
+    );
+    note(
+        "routes_changed_since",
+        store.routes_changed_since(None, 100).await.is_ok(),
+    );
+    println!("store_port_live START first Unavailable: {first_unavailable:?}");
+    assert_eq!(first_unavailable, None);
+}
+
+// ---- the runtime on the persist adapter ------------------------------
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use crate::mesh::dialer::DialerConfig;
+use crate::mesh::driver::{Counters, DriverConfig};
+use crate::mesh::handshake::{SoftStatic, StaticDecap};
+use crate::mesh::keys::{NodeLinkKeys, OwnRoute as LinkOwnRoute, StaticKeySource};
+use crate::mesh::link::mem::MemNet;
+use crate::mesh::node::{Mesh, MeshConfig, RequestSigner};
+use crate::mesh::peer::SessionConfig;
+use crate::mesh::replicate::ReplicateConfig;
+use crate::mesh::request::{ProofVerifier, RequestDoorConfig};
+use zeroize::Zeroizing;
+
+struct NoSigner;
+impl RequestSigner for NoSigner {
+    fn sign(&self, _preimage: &[u8]) -> Result<Vec<u8>, &'static str> {
+        Err("no requests in this witness")
+    }
+}
+struct NoVerifier;
+impl ProofVerifier for NoVerifier {
+    fn verify(&self, _k: &[u8], _p: &[u8], _s: &[u8]) -> Result<String, &'static str> {
+        Err("no requests in this witness")
+    }
+}
+
+/// A node on a real engine: its key, its destination, its link seed and the
+/// store the mesh runs on.
+struct RealNode {
+    store: Arc<PersistStore>,
+    _dir: tempfile::TempDir,
+    key: String,
+    dest: [u8; 16],
+    seed: [u8; 32],
+    record: Vec<u8>,
+    route: Vec<u8>,
+}
+
+/// A node with its own key record and route row from the engine's producers,
+/// whose route states the REAL static link key of `seed` as its transit key
+/// and a destination derived from its transport keys.
+async fn real_node(seed_byte: u8) -> RealNode {
+    let (live, signer) = open_composite(seed_byte).await;
+    let key = live
+        .store
+        .engine
+        .register_self_federation_key("node", None, None)
+        .await
+        .expect("key record");
+    let dir = live.store.engine.federation_directory();
+    let record = dir
+        .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, &key)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let link_seed = [seed_byte; 32];
+    let transit = SoftStatic::from_seed(&link_seed).public().to_vec();
+    let (x, ed) = (vec![seed_byte; 32], vec![seed_byte.wrapping_add(1); 32]);
+    let dest = ciris_verify_core::transport_binding::compute_destination_hash(
+        "ciris.federation",
+        &["serve".to_string()],
+        &x,
+        &ed,
+    )
+    .expect("destination derives");
+    let terms = BindTerms {
+        author: key.clone(),
+        identity_key_id: key.clone(),
+        occurrence_key_id: key.clone(),
+        device_class: "server".into(),
+        asserted_at_ms: now_ms(),
+        transport: Some(BindTransport {
+            reticulum_x25519_pubkey: x,
+            reticulum_ed25519_pubkey: ed,
+            app_name: "ciris.federation".into(),
+            aspects: vec!["serve".into()],
+            transit_xwing_pubkey: Some(transit),
+            onion_hop_xwing_pubkey: None,
+        }),
+        head: Some(EngineRow::of_statement(&record).unwrap()),
+        ..Default::default()
+    };
+    let out = publish_bind(dir.as_ref(), Some(&signer), Some(&signer), &terms)
+        .await
+        .unwrap_or_else(|e| panic!("publish_bind: {} / {e}", e.kind()));
+    assert!(out.landed);
+    let Live { store, dir: tmp } = live;
+    RealNode {
+        store: Arc::new(store),
+        _dir: tmp,
+        key,
+        dest,
+        seed: link_seed,
+        record,
+        route: out.own_voice.unwrap(),
+    }
+}
+
+fn mesh_config(
+    n: &RealNode,
+    layer: Arc<dyn crate::mesh::link::LinkLayer>,
+    prefer: Vec<[u8; 16]>,
+) -> MeshConfig {
+    MeshConfig {
+        store: n.store.clone(),
+        layer,
+        me: PeerRef::new(&n.key),
+        link_keys: NodeLinkKeys {
+            transit: StaticKeySource::Seed(Zeroizing::new(n.seed)),
+            onion_hop: None,
+            own_route: LinkOwnRoute::Publish,
+        },
+        prefer,
+        dialer: DialerConfig {
+            redial_min_ms: 50,
+            redial_max_ms: 200,
+            announce_every_ms: 1 << 40,
+            ..DialerConfig::default()
+        },
+        driver: DriverConfig {
+            replicate: ReplicateConfig {
+                readvertise_ms: 200,
+                want_timeout_ms: 300,
+                waiting_retry_ms: 20,
+                min_retry_ms: 10,
+                max_retry_ms: 50,
+                ..ReplicateConfig::default()
+            },
+            tick_ms: 5,
+            store_retry_ms: 2,
+            counters: Arc::new(Counters::default()),
+        },
+        session: SessionConfig::default(),
+        request_door: RequestDoorConfig::default(),
+        signer: Arc::new(NoSigner),
+        verifier: Arc::new(NoVerifier),
+        own_key_record: Arc::from(&n.record[..]),
+        clock: Arc::new(crate::mesh::driver::SystemClock::with_wall_base(
+            i64::try_from(now_ms()).unwrap(),
+        )),
+        announced: true,
+    }
+}
+
+/// `Mesh::start` on a node with its own route, on the real adapter over
+/// `MemNet`, returns Ok, runs, and shuts down.
+#[tokio::test]
+async fn node_one_node_starts_on_the_persist_adapter() {
+    let net = MemNet::new(1);
+    let n = real_node(0xc0).await;
+    let layer = net.node(n.dest);
+    let m = Mesh::start(mesh_config(&n, layer, vec![]))
+        .await
+        .unwrap_or_else(|e| panic!("start refused: {} / {e}", e.token()));
+    assert_eq!(m.own_destination(), n.dest);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    println!("store_port_live NODE1 metrics {:?}", m.metrics_totals());
+    m.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Two such nodes, each dialling the other. Prints the trace: each node's
+/// counters, what each store holds, and the first refusal or wait token.
+#[tokio::test]
+async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() {
+    let net = MemNet::new(2);
+    let (a, b) = (real_node(0xc1).await, real_node(0xc2).await);
+    let ma = Mesh::start(mesh_config(&a, net.node(a.dest), vec![b.dest]))
+        .await
+        .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
+    let mb = Mesh::start(mesh_config(&b, net.node(b.dest), vec![a.dest]))
+        .await
+        .unwrap_or_else(|e| panic!("b start refused: {}", e.token()));
+    let at = i64::try_from(now_ms()).unwrap() + 1_000;
+    let mut keyed = false;
+    for _ in 0..100 {
+        if ma.knows_peer(&PeerRef::new(&b.key)) && mb.knows_peer(&PeerRef::new(&a.key)) {
+            keyed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    println!("store_port_live NODE2 keyed={keyed}");
+    let (ta, tb) = (ma.metrics_totals(), mb.metrics_totals());
+    println!("store_port_live NODE2 a metrics {ta:?}");
+    println!("store_port_live NODE2 b metrics {tb:?}");
+    // The hello carries the node's own key record, then its route row (the
+    // admission set), so the stranger admits both, learns the route, and the
+    // link keys at both ends.
+    assert!(
+        keyed,
+        "the link keys at both ends, each attributed to the other"
+    );
+    for t in [&ta, &tb] {
+        assert_eq!(
+            t.get("mesh_peer_no_route_after_hello")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "{t:?}"
+        );
+        assert!(
+            t.get("mesh_peer_apply_admitted").copied().unwrap_or(0) >= 2,
+            "{t:?}"
+        );
+        assert_eq!(
+            t.get("mesh_peer_apply_waiting").copied().unwrap_or(0),
+            0,
+            "{t:?}"
+        );
+        assert!(
+            t.keys().all(|k| !k.contains("refus")),
+            "no refusal of any kind: {t:?}"
+        );
+        // `accord_frames_to_send_first` has no production caller in this tree
+        // (only the driver's own tests call it): no accord frame goes out after
+        // the handshake. This flips when the runtime sends them first.
+        assert!(
+            t.keys().all(|k| !k.starts_with("mesh_accord_")),
+            "no post-handshake accord frame token: {t:?}"
+        );
+        // The genesis bundle has no row id, so the hello skips and COUNTS it.
+        assert!(
+            t.get("mesh_peer_accord_no_row_id").copied().unwrap_or(0) >= 1,
+            "{t:?}"
+        );
+    }
+    let mut feeds = Vec::new();
+    for (at_node, other) in [(&a, &b), (&b, &a)] {
+        for bytes in [&other.record, &other.route] {
+            let sid = at_node.store.id_of(bytes).await.unwrap().unwrap().0;
+            assert!(
+                at_node.store.has(&sid).await.unwrap(),
+                "crossed in the hello"
+            );
+        }
+        let route = at_node
+            .store
+            .node_route(&PeerRef::new(&other.key), at)
+            .await
+            .unwrap();
+        assert!(
+            matches!(route, RouteAnswer::Usable { pinned: false, .. }),
+            "the other's route is in force on this store: {route:?}"
+        );
+        let ids: BTreeSet<StatementId> = whole_feed(&at_node.store, 1000)
+            .await
+            .into_iter()
+            .map(|i| i.statement_id)
+            .collect();
+        feeds.push(ids);
+    }
+    // Nothing crossed but those: no row moved on a wait.
+    assert_eq!(feeds[0], feeds[1], "both stores hold the same statements");
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+// ---- feed classes from real rows: a founded room and a chat row -----------
+
+/// A node that has founded a public room (a `group:roster` row), with the
+/// room's id and the founding row's id.
+async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
+    use ciris_persist::federation::edition2::group::CommunityFounding;
+    use ciris_persist::federation::edition2::ingest::StatementOutcome;
+    use ciris_persist::federation::types::{identity_type, CommunityMember};
+    let (live, signer) = open_composite(seed_byte).await;
+    let node = live
+        .store
+        .engine
+        .register_self_federation_key(identity_type::PRIMITIVE, None, None)
+        .await
+        .expect("key record");
+    let at = chrono::Utc::now() - chrono::Duration::minutes(5);
+    let founded = live
+        .store
+        .engine
+        .state_community_founding(CommunityFounding {
+            name: "witness room".into(),
+            members: vec![CommunityMember {
+                key_id: node,
+                joined_at: at,
+                role: Some(ciris_persist::federation::admission::MEMBER_ROLE_FOUNDER.into()),
+            }],
+            founded_at: at,
+            consensus_protocol: "majority".into(),
+            policy_blob: None,
+            charter_digest: String::new(),
+        })
+        .await
+        .expect("the room is founded");
+    let StatementOutcome::Row { row_id, .. } = founded.outcome else {
+        panic!(
+            "the sole founder's voice lands the room: {:?}",
+            founded.outcome
+        )
+    };
+    (live, signer, founded.group_id, row_id)
+}
+
+/// A founded room's `group:roster` row is class 1 in the feed, beside the
+/// class 0 key record and genesis.
+#[tokio::test]
+async fn store_port_live_a_founded_room_is_feed_class_1() {
+    let (live, _signer, _room, row) = founded_room(0xd0).await;
+    let feed = whole_feed(&live.store, 1000).await;
+    let mut tally = BTreeMap::new();
+    for i in &feed {
+        *tally.entry(i.class).or_insert(0usize) += 1;
+    }
+    println!("store_port_live CLASS TALLY after founding {tally:?}");
+    assert!(
+        feed.iter()
+            .any(|i| i.row_id == RowId(row.0) && i.class == 1),
+        "{tally:?}"
+    );
+    assert!(tally.contains_key(&0));
+}
+
+/// A chat content row in that room, drafted by persist's own `content_row`,
+/// signed by the engine and offered through the adapter's `put`. The feed
+/// classes it 2. If the door refuses it, the refusal text is printed and the
+/// assertion fails: then mark this ignored with that text.
+#[tokio::test]
+async fn store_port_live_a_chat_row_is_feed_class_2() {
+    use ciris_persist::ask::produce::{content_row, ContentFacts, GroupKind, Pen, RoomVoice};
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    let (live, signer, room, founding) = founded_room(0xd1).await;
+    let (kid, iss) = signer_identity(&signer).await.expect("identity");
+    let pen = Pen { kid, iss };
+    let head = founding.0;
+    let facts = ContentFacts {
+        kind: GroupKind::Community,
+        group: &room,
+        head: &head,
+        prev: None,
+        further_prev: &[],
+        answers: None,
+        voice: RoomVoice::Public,
+        asserted_at_ms: now_ms(),
+    };
+    let body = Value::Map(vec![(
+        Value::Text("text".into()),
+        Value::Text("hello".into()),
+    )]);
+    let draft = content_row(&pen, "chat:message:v1", &body, &facts).expect("a draft");
+    let statement = live.store.engine.sign_draft(&draft).await.expect("signed");
+    let out = live.store.put(Arc::from(&statement[..]), None).await;
+    println!("store_port_live CLASS chat row put -> {out:?}");
+    let feed = whole_feed(&live.store, 1000).await;
+    let mut tally = BTreeMap::new();
+    for i in &feed {
+        *tally.entry(i.class).or_insert(0usize) += 1;
+    }
+    println!("store_port_live CLASS TALLY after chat {tally:?}");
+    assert!(tally.contains_key(&2), "{out:?} {tally:?}");
+}
+
+// ---- a bundle across engines, through the genesis door --------------------
+
+/// Engine A's whole accord set as a list of statements, and its bundle's
+/// object id (from A's own accord item).
+async fn a_whole_bundle(a: &Live) -> (Vec<Arc<[u8]>>, [u8; 32]) {
+    let dir = a.store.engine.federation_directory();
+    let raw = ciris_persist::ask::accord::accord_set(dir.as_ref(), 64, 262_144)
+        .await
+        .unwrap();
+    let oid = raw
+        .items
+        .iter()
+        .find_map(|i| i.object_id)
+        .expect("a bundle statement carries its object id")
+        .0;
+    let list = raw.items.iter().map(|i| Arc::from(&i.bytes[..])).collect();
+    (list, oid)
+}
+
+/// The bundles the engine reads Valid and in force (`genesis_in_force`). The
+/// only evidence a node is rooted: `accord_set` items and `has` on a bundle
+/// voice are NOT (a refused first bundle's valid voices are kept and served).
+async fn in_force(store: &PersistStore) -> Vec<[u8; 32]> {
+    store
+        .engine
+        .genesis_in_force()
+        .await
+        .expect("genesis_in_force reads")
+        .valid
+        .iter()
+        .map(|p| p.object_id)
+        .collect()
+}
+
+/// With no anchor configured, a stranger's bundle is refused for want of an
+/// anchor, by the engine's own token, terminally. The anchor is never taken
+/// from the frame.
+#[tokio::test]
+async fn store_port_live_a_bundle_without_an_anchor_is_refused_not_anchored() {
+    let a = open(0xe0).await;
+    let b = open_pre_genesis(0xe1).await;
+    let (list, _) = a_whole_bundle(&a).await;
+    let out = b
+        .store
+        .apply_object_impl(&PeerRef::new("urn:test:a"), &list)
+        .await
+        .unwrap();
+    println!("store_port_live BUNDLE no anchor -> {out:?}");
+    assert!(
+        in_force(&b.store).await.is_empty(),
+        "nothing is in force without an anchor"
+    );
+    assert_eq!(
+        out,
+        PutOutcome::Refused {
+            name: RefusalName::new("genesis_bundle_not_anchored"),
+            retryable: false
+        }
+    );
+}
+
+/// With the anchor the HOST set (the object id read off A's own accord item),
+/// the bundle is admitted whole and B's own accord set then serves it. A
+/// tampered statement is refused and nothing is kept.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one sequence of observations on one bundle
+async fn store_port_live_a_bundle_under_the_hosts_anchor_is_admitted_and_served() {
+    use ciris_persist::federation::edition2::genesis::Anchor;
+    let a = open(0xe2).await;
+    let (list, oid) = a_whole_bundle(&a).await;
+
+    // Tampered: the last bytes of every bundle voice flipped (a signature
+    // no longer verifies). Nothing is kept.
+    let flip = |bytes: &Arc<[u8]>| -> Arc<[u8]> {
+        let mut v = bytes.to_vec();
+        let n = v.len();
+        v[n - 3] ^= 0xff;
+        Arc::from(v)
+    };
+    let all_bad: Vec<Arc<[u8]>> = list.iter().map(flip).collect();
+    let t = open_pre_genesis(0xe3).await;
+    let t = PersistStore {
+        anchor: Some(Anchor::ObjectId(oid)),
+        ..t.store
+    };
+    let out = t
+        .apply_object_impl(&PeerRef::new("urn:test:a"), &all_bad)
+        .await
+        .unwrap();
+    println!("store_port_live BUNDLE every statement tampered -> {out:?}");
+    assert!(
+        matches!(
+            out,
+            PutOutcome::Refused {
+                retryable: false,
+                ..
+            } | PutOutcome::Waiting { .. }
+        ),
+        "{out:?}"
+    );
+    assert!(in_force(&t).await.is_empty(), "nothing is in force");
+    println!(
+        "store_port_live BUNDLE observation, accord_set after the all-tampered refusal: {} items",
+        t.accord_set(64, 262_144).await.unwrap().items.len()
+    );
+    // ONE bundle voice tampered: the other two still meet the count, the
+    // bundle is admitted, and the tampered statement itself is not kept.
+    // (5) A fresh pre-genesis store holds no bundle before any apply.
+    let t1 = open_pre_genesis(0xe5).await;
+    let t1 = PersistStore {
+        anchor: Some(Anchor::ObjectId(oid)),
+        ..t1.store
+    };
+    {
+        let d = t1.engine.federation_directory();
+        let raw = ciris_persist::ask::accord::accord_set(d.as_ref(), 64, 262_144)
+            .await
+            .unwrap();
+        println!(
+            "store_port_live RAW5 fresh pre-genesis accord_set before any apply: {} items, {} with object id",
+            raw.items.len(),
+            raw.items.iter().filter(|i| i.object_id.is_some()).count()
+        );
+    }
+    // (2) What `list` holds, in order.
+    {
+        let d = a.store.engine.federation_directory();
+        let raw = ciris_persist::ask::accord::accord_set(d.as_ref(), 64, 262_144)
+            .await
+            .unwrap();
+        for (i, it) in raw.items.iter().enumerate() {
+            println!(
+                "store_port_live RAW2 list[{i}] kind={:?} len={} has_object_id={} has_row_id={} list_len_matches={}",
+                it.kind,
+                it.bytes.len(),
+                it.object_id.is_some(),
+                it.row.is_some(),
+                list[i].len() == it.bytes.len()
+            );
+        }
+    }
+    let mut one = list.clone();
+    one[0] = flip(&list[0]);
+    let out = t1
+        .apply_object_impl(&PeerRef::new("urn:test:a"), &one)
+        .await
+        .unwrap();
+    // (1)
+    println!("store_port_live BUNDLE one voice tampered -> {out:?}");
+    assert_eq!(
+        out,
+        PutOutcome::Refused {
+            name: RefusalName::new("genesis_bundle_count_unmet"),
+            retryable: false
+        },
+        "a first bundle counts only when EVERY holder has a valid statement"
+    );
+    assert!(in_force(&t1).await.is_empty(), "nothing is in force");
+    // (3) Immediately after that step, on t1.
+    {
+        let d = t1.engine.federation_directory();
+        let raw = ciris_persist::ask::accord::accord_set(d.as_ref(), 64, 262_144)
+            .await
+            .unwrap();
+        println!(
+            "store_port_live RAW3 after the step: engine accord_set {} items, {} with object id, {} uncounted",
+            raw.items.len(),
+            raw.items.iter().filter(|i| i.object_id.is_some()).count(),
+            raw.uncounted.len()
+        );
+        // A refused first bundle is not served: no item carries an object id,
+        // and the engine lists the one uncounted bundle.
+        assert!(raw.items.iter().all(|i| i.object_id.is_none()));
+        assert_eq!(raw.uncounted.len(), 1);
+        // The same through the adapter, counted.
+        let served = t1.accord_set(64, 262_144).await.unwrap();
+        assert!(served.items.iter().all(|i| i.object_id.is_none()));
+        assert_eq!(t1.counters().store_port_accord_uncounted, 1);
+        let orig0 = statement_id_of(&list[0]);
+        let flipped0 = statement_id_of(&one[0]);
+        println!(
+            "store_port_live RAW3 flipped voice decodes to a statement id: {}",
+            flipped0.is_some()
+        );
+        for (name, id) in [
+            ("list[0] original id", orig0),
+            ("list[0] flipped id", flipped0),
+            ("list[1] untampered", statement_id_of(&list[1])),
+            ("list[2] untampered", statement_id_of(&list[2])),
+        ] {
+            let held = match id {
+                Some(i) => t1.has(&StatementId(i)).await.unwrap().to_string(),
+                None => "(no statement id)".into(),
+            };
+            println!("store_port_live RAW3 has({name}) = {held}");
+        }
+        let in_force = t1.engine.genesis_in_force().await;
+        println!("store_port_live RAW3 genesis_in_force after the step: {in_force:?}");
+    }
+    // (4) The flipped voice ALONE, then a middle flip alone, each on a fresh
+    // anchored pre-genesis store.
+    let mid = |bytes: &Arc<[u8]>| -> Arc<[u8]> {
+        let mut v = bytes.to_vec();
+        let n = v.len();
+        v[n / 2] ^= 0xff;
+        Arc::from(v)
+    };
+    for (what, one_voice) in [
+        ("n-3 flip", flip(&list[0])),
+        ("middle flip", mid(&list[0])),
+        ("untouched", list[0].clone()),
+    ] {
+        let f = open_pre_genesis(0xe6).await;
+        let f = PersistStore {
+            anchor: Some(Anchor::ObjectId(oid)),
+            ..f.store
+        };
+        let out = f
+            .apply_object_impl(
+                &PeerRef::new("urn:test:a"),
+                std::slice::from_ref(&one_voice),
+            )
+            .await
+            .unwrap();
+        println!("store_port_live RAW4 {what} voice ALONE -> {out:?}");
+        let raw_engine = f
+            .engine
+            .put_genesis_bundle(&[one_voice.to_vec()], Some(&Anchor::ObjectId(oid)))
+            .await;
+        println!("store_port_live RAW4 {what} voice ALONE, engine direct -> {raw_engine:?}");
+    }
+    // The engine's own answer to the whole one-tampered list, direct.
+    {
+        let f = open_pre_genesis(0xe7).await;
+        let list_v: Vec<Vec<u8>> = one.iter().map(|b| b.to_vec()).collect();
+        let direct = f
+            .store
+            .engine
+            .put_genesis_bundle(&list_v, Some(&Anchor::ObjectId(oid)))
+            .await;
+        match &direct {
+            Ok(adm) => println!(
+                "store_port_live RAW1 engine direct on the same list: Ok placed={} not_placed={} unreadable={:?}",
+                adm.placed.len(),
+                adm.not_placed.len(),
+                adm.unreadable
+            ),
+            Err(e) => println!("store_port_live RAW1 engine direct on the same list: Err {} / {e}", e.kind()),
+        }
+    }
+
+    // Whole, under the anchor.
+    let b = open_pre_genesis(0xe4).await;
+    let b = PersistStore {
+        anchor: Some(Anchor::ObjectId(oid)),
+        ..b.store
+    };
+    let out = b
+        .apply_object_impl(&PeerRef::new("urn:test:a"), &list)
+        .await
+        .unwrap();
+    println!("store_port_live BUNDLE anchored -> {out:?}");
+    assert_eq!(out, PutOutcome::Admitted);
+    assert_eq!(
+        in_force(&b).await.len(),
+        1,
+        "the bundle is in force, not merely held: genesis_in_force"
+    );
+    let served = b.accord_set(64, 262_144).await.unwrap();
+    let bundle = served.items.iter().filter(|i| &*i.kind == "bundle").count();
+    println!(
+        "store_port_live BUNDLE B serves {} items, {bundle} bundle",
+        served.items.len()
+    );
+    assert_eq!(bundle, 3);
+    assert!(
+        served
+            .items
+            .iter()
+            .filter(|i| i.object_id.is_some())
+            .count()
+            == 3,
+        "each bundle statement carries its object id"
+    );
+    assert_eq!(b.counters().store_port_accord_uncounted, 0);
+    // A second offer is already held.
+    let again = b
+        .apply_object_impl(&PeerRef::new("urn:test:a"), &list)
+        .await
+        .unwrap();
+    assert_eq!(again, PutOutcome::AlreadyHeld);
+}
+
+/// A PEER's route read keeps the statements the store holds for that route
+/// (its row); only this node's own hello set comes from
+/// `route_admission_set`. A route row is always the node's own, so an owned
+/// node needs no special case.
+#[tokio::test]
+async fn store_port_live_a_peers_route_read_is_its_row_and_the_own_read_is_the_set() {
+    let a = node_with_own_route(0xb4).await;
+    let (b, _) = open_composite(0xb5).await;
+    // B learns A's rows through the door.
+    b.store.put(Arc::from(&a.record[..]), None).await.unwrap();
+    b.store.put(Arc::from(&a.route[..]), None).await.unwrap();
+    let at = i64::try_from(a.asserted_ms).unwrap() + 1_000;
+    let own = a
+        .live
+        .store
+        .node_route(&PeerRef::new(&a.key), at)
+        .await
+        .unwrap();
+    let RouteAnswer::Usable { route: own, .. } = own else {
+        panic!("{own:?}")
+    };
+    assert_eq!(own.statements.len(), 2, "the own set: record then route");
+    let peer = b.store.node_route(&PeerRef::new(&a.key), at).await.unwrap();
+    let RouteAnswer::Usable { route: peer, .. } = peer else {
+        panic!("{peer:?}")
+    };
+    assert_eq!(peer.statements.len(), 1, "a peer's route is its row alone");
+    assert_eq!(a.live.store.counters().store_port_hello_objects_named, 0);
+}
+
+/// A node key's `key:revocation`, made by persist's own fixture and put
+/// through the adapter: when the door admits it, the node's route is no
+/// longer usable. If the door refuses or holds it, the outcome is recorded
+/// (printed) and nothing is asserted: nothing here works around the door.
+#[tokio::test]
+async fn store_port_live_a_revoked_node_key_has_no_route() {
+    use ciris_persist::federation::edition2::fixture_switch::key_revocation;
+    let live = open(0x85).await;
+    let (node, at) = publish_route(&live, "route-r", 81, None).await;
+    let n = PeerRef::new(&node);
+    let inside = i64::try_from(at).unwrap() + 1_000;
+    assert!(matches!(
+        live.store.node_route(&n, inside).await.unwrap(),
+        RouteAnswer::Usable { .. }
+    ));
+    let rev = key_revocation("route-r", "route-r", None);
+    let out = live.store.put(Arc::from(&rev[..]), None).await;
+    println!("store_port_live REVOKE put through the adapter -> {out:?}");
+    let after = live.store.node_route(&n, inside).await;
+    println!("store_port_live REVOKE node_route after -> {after:?}");
+    if matches!(out, Ok(PutOutcome::Admitted)) {
+        assert!(
+            !matches!(after, Ok(RouteAnswer::Usable { .. })),
+            "a revoked node key has no route: {after:?}"
+        );
+    }
 }

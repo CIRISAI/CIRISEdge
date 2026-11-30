@@ -56,7 +56,7 @@ use super::driver::{
     accord_frames_to_send_first, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
     PeerChannels,
 };
-use super::frame::{Frame, Status};
+use super::frame::{Frame, Status, MAX_HELLO_LEN, MAX_HELLO_STATEMENTS};
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{Destination, LinkError, LinkHandle, LinkLayer, PathKind};
@@ -70,7 +70,7 @@ use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
     StartError,
 };
-use crate::store_port::{PeerRef, PortError, PutOutcome, RowId, StorePort};
+use crate::store_port::{PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort};
 
 /// Count: a frame for replication was dropped because its task is behind.
 pub const TOKEN_REPL_BACKLOG: &str = "mesh_node_repl_backlog";
@@ -202,6 +202,18 @@ pub enum MeshError {
     /// No own route is stored under `Publish`.
     #[error("mesh node: no own route in the store")]
     OwnRouteMissing,
+    /// The own route waits on something the store does not hold yet. The
+    /// start fails; the host tells this from a missing route by the token
+    /// and count.
+    #[error("mesh node: own route waits ({} on {})", .0.token, .0.count)]
+    OwnRouteWaiting(crate::store_port::RouteWait),
+    /// Several rows contest the own route (the count); none is usable.
+    #[error("mesh node: own route is contested by {0} rows")]
+    OwnRouteContested(usize),
+    /// The own hello set (the statements a stranger needs to admit the own
+    /// route) is over the frame's bounds. Never truncated: the start fails.
+    #[error("mesh node: own hello set is over the hello bounds")]
+    OwnHelloSetOverBound,
     /// A pinned own route does not match what was loaded. The token names it.
     #[error("mesh node: pinned own route mismatch: {0}")]
     PinnedMismatch(&'static str),
@@ -239,6 +251,9 @@ impl MeshError {
             Self::Key(e) => e.token(),
             Self::Store(_) => "mesh_node_store",
             Self::OwnRouteMissing => "mesh_node_own_route_missing",
+            Self::OwnRouteWaiting(_) => "mesh_node_own_route_waiting",
+            Self::OwnHelloSetOverBound => "mesh_node_own_hello_over_bound",
+            Self::OwnRouteContested(_) => "mesh_node_own_route_contested",
             Self::PinnedMismatch(t) => t,
             Self::EventsTaken => "mesh_node_events_taken",
             Self::Dial(e) => e.token(),
@@ -496,7 +511,19 @@ impl Mesh {
         let own_policy = link_keys.own_route;
         let static_key = link_keys.transit.resolve()?;
         let own_destination = layer.own_destination();
-        let route = store.node_route(&me).await?;
+        let route = match store.node_route(&me, clock.wall_ms()).await? {
+            RouteAnswer::Usable { route, .. } => Some(route),
+            // The own set is over the hello bound: the start fails by name.
+            RouteAnswer::Unusable(t) if t == crate::store_port::ROUTE_ADMISSION_TOO_LARGE => {
+                return Err(MeshError::OwnHelloSetOverBound);
+            }
+            // A route that cannot be dialled is no route to publish.
+            RouteAnswer::NoRoute | RouteAnswer::Unusable(_) => None,
+            // A wait or a contest is not "no route": each fails the start
+            // under its own name, and the node does not start on a guess.
+            RouteAnswer::Waiting(w) => return Err(MeshError::OwnRouteWaiting(w)),
+            RouteAnswer::Contested(n) => return Err(MeshError::OwnRouteContested(n)),
+        };
         match (own_policy, route.as_ref()) {
             (OwnRoute::Pinned { .. }, None) => {
                 return Err(MeshError::PinnedMismatch("own_route_pinned_missing"));
@@ -518,6 +545,11 @@ impl Mesh {
                     .collect()
             })
             .unwrap_or_default();
+        if hello.len() > MAX_HELLO_STATEMENTS
+            || hello.iter().map(|(_, b)| b.len()).sum::<usize>() > MAX_HELLO_LEN
+        {
+            return Err(MeshError::OwnHelloSetOverBound);
+        }
         let identity = Arc::new(NodeIdentity {
             me: me.clone(),
             destination: own_destination,
@@ -569,6 +601,7 @@ impl Mesh {
         // The link bring-up loop.
         {
             let opts = RunOptions {
+                wall: Arc::clone(&sh.clock),
                 notes: Some(ann_tx),
                 shutdown: Some(shutdown_rx.clone()),
                 events: Some(events),

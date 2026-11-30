@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::*;
+
+/// A real wall instant (POSIX ms) the store queries decide at.
+const NOW_MS: i64 = 1_700_000_000_000;
 use crate::mesh::handshake::SoftStatic;
 use crate::mesh::link::mem::MemNet;
 use crate::mesh::link::Destination;
@@ -161,7 +164,7 @@ impl Pair {
                     },
                     SessionAction::AskStore(q) => {
                         let store = if side == Side::A { &self.sa } else { &self.sb };
-                        let (ans, extra) = answer_query(store.as_ref(), q).await;
+                        let (ans, extra) = answer_query(store.as_ref(), q, NOW_MS).await;
                         let mut more: Vec<SessionAction> = extra
                             .into_iter()
                             .map(|t| SessionAction::Count { token: t })
@@ -410,7 +413,10 @@ async fn peer_a_hello_with_another_nodes_route_does_not_key_the_link() {
         .iter()
         .any(|x| matches!(x, SessionAction::Ready { .. })));
     // A held C's route, applied from the Hello, but never used it.
-    assert!(a.store.node_route(&c.me).await.unwrap().is_some());
+    assert!(matches!(
+        a.store.node_route(&c.me, NOW_MS).await.unwrap(),
+        crate::store_port::RouteAnswer::Usable { .. }
+    ));
     // Nothing but the link-open frame ever left A.
     assert!(p.counted(Side::A, "mesh_peer_apply_admitted") >= 1);
 }
@@ -722,6 +728,7 @@ async fn peer_hello_statements_are_applied_in_order_and_each_outcome_counted() {
             from: PeerRef::new(UNATTRIBUTED_PEER),
             rows,
         },
+        NOW_MS,
     )
     .await;
     assert_eq!(
@@ -764,6 +771,7 @@ fn spawn_node_with(net: &MemNet, t: &Tn, store: Arc<dyn StorePort>, cfg: Session
         tx,
         cfg,
         stats.clone(),
+        Arc::new(crate::mesh::driver::ManualClock::with_wall(0, NOW_MS)),
     ));
     Dn { layer, stats, ups }
 }
@@ -1128,8 +1136,12 @@ impl StorePort for Gate {
     ) -> Result<Option<(crate::store_port::StatementId, RowId)>, PortError> {
         self.inner.id_of(b).await
     }
-    async fn node_route(&self, n: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
-        self.inner.node_route(n).await
+    async fn node_route(
+        &self,
+        n: &PeerRef,
+        at_ms: i64,
+    ) -> Result<crate::store_port::RouteAnswer, PortError> {
+        self.inner.node_route(n, at_ms).await
     }
     async fn may_show_address(
         &self,
@@ -1220,8 +1232,12 @@ impl StorePort for Gate {
     async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
         self.inner.received_by(row).await
     }
-    async fn node_at(&self, d: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
-        self.inner.node_at(d).await
+    async fn node_at(
+        &self,
+        d: &[u8; 16],
+        at_ms: i64,
+    ) -> Result<crate::store_port::NodeAtAnswer, PortError> {
+        self.inner.node_at(d, at_ms).await
     }
     async fn routes_changed_since(
         &self,

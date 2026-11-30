@@ -21,8 +21,9 @@ use super::HelloSet;
 use super::{
     AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
     ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow,
-    NodeRoute, ObjectId, OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published, PutOutcome,
-    ReadAnswer, RefusalName, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
+    NodeAtAnswer, NodeRoute, ObjectId, OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published,
+    PutOutcome, ReadAnswer, RefusalName, RouteAnswer, RowId, Statement, StatementId, StorePort,
+    WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -86,6 +87,7 @@ struct Row {
     audience: Audience,
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent test switches, not a state machine
 struct Inner {
     clock: i64,
     rows: HashMap<RowId, Row>,
@@ -93,7 +95,14 @@ struct Inner {
     feed: BTreeMap<Cursor, FeedItem>,
     route_feed: BTreeMap<Cursor, PeerRef>,
     routes: HashMap<PeerRef, NodeRoute>,
+    /// A route's life: usable from `.0` up to (not including) `.1`, in POSIX
+    /// milliseconds; `None` is unbounded on that side.
+    route_windows: HashMap<PeerRef, (Option<i64>, Option<i64>)>,
     route_hooks: Vec<RouteHook>,
+    /// Strict routes: a statement that a route hook installs a route for is
+    /// kept only when the statements the route lists BEFORE it are held, as
+    /// the real door keeps a route row only after its signer's key record.
+    strict_routes: bool,
     accord: Vec<AccordItem>,
     accord_lacks: usize,
     wait_kept: bool,
@@ -222,6 +231,28 @@ impl Inner {
     /// Admit a statement, then install the route of every hook it matches.
     fn ingest(&mut self, rule: IdRule, bytes: Arc<[u8]>, offered: Option<RowId>) -> PutOutcome {
         let keep = bytes.clone();
+        if self.strict_routes {
+            // The first statement a matching route lists before this one that
+            // is not held: this one waits for it, and is not kept.
+            let missing = self
+                .route_hooks
+                .iter()
+                .filter(|h| keep.starts_with(&h.prefix))
+                .find_map(|h| {
+                    h.route
+                        .statements
+                        .iter()
+                        .take_while(|s| *s.bytes != *keep)
+                        .find(|s| !self.stmt_row.contains_key(&s.statement_id))
+                        .map(|s| s.row_id)
+                });
+            if let Some(row) = missing {
+                self.counters.held += 1;
+                return PutOutcome::Waiting {
+                    on: WaitKind::MissingRow(row),
+                };
+            }
+        }
         let outcome = self.ingest_one(rule, bytes, offered);
         if matches!(outcome, PutOutcome::Admitted) {
             let hits: Vec<(PeerRef, NodeRoute)> = self
@@ -235,6 +266,12 @@ impl Inner {
             }
         }
         outcome
+    }
+
+    fn route_live(&self, node: &PeerRef, at_ms: i64) -> bool {
+        self.route_windows.get(node).is_none_or(|(from, until)| {
+            from.is_none_or(|f| at_ms >= f) && until.is_none_or(|u| at_ms < u)
+        })
     }
 
     fn install_route(&mut self, node: PeerRef, route: NodeRoute) {
@@ -355,7 +392,9 @@ impl MemStore {
                 feed: BTreeMap::new(),
                 route_feed: BTreeMap::new(),
                 routes: HashMap::new(),
+                route_windows: HashMap::new(),
                 route_hooks: Vec::new(),
+                strict_routes: true,
                 accord: Vec::new(),
                 accord_lacks: 0,
                 wait_kept: false,
@@ -535,6 +574,20 @@ impl MemStore {
         self.lock().install_route(node, route);
     }
 
+    /// Set a node's route with a life: usable from `from_ms` up to (not
+    /// including) `until_ms`, in POSIX milliseconds (`None`: unbounded).
+    pub fn set_node_route_window(
+        &self,
+        node: PeerRef,
+        route: NodeRoute,
+        from_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) {
+        let mut g = self.lock();
+        g.route_windows.insert(node.clone(), (from_ms, until_ms));
+        g.install_route(node, route);
+    }
+
     /// Set what [`StorePort::accord_set`] answers: these statements, in this
     /// order, every one rank 1 (test helper). Use
     /// [`MemStore::set_accord_items`] to set ranks.
@@ -618,6 +671,13 @@ impl MemStore {
             node,
             route,
         });
+    }
+
+    /// Turn strict routes on or off (default on). Strict: a route row applied
+    /// before the statements its route lists ahead of it (its signer's key
+    /// record) is a wait and is not kept, as the real door does.
+    pub fn set_strict_routes(&self, strict: bool) {
+        self.lock().strict_routes = strict;
     }
 
     /// Every statement kept under `row`, in arrival order.
@@ -869,8 +929,18 @@ impl StorePort for MemStore {
         Ok(derive(self.rule, bytes))
     }
 
-    async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
-        Ok(self.lock().routes.get(node).cloned())
+    async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError> {
+        let g = self.lock();
+        if !g.route_live(node, at_ms) {
+            return Ok(RouteAnswer::NoRoute);
+        }
+        Ok(g.routes
+            .get(node)
+            .cloned()
+            .map_or(RouteAnswer::NoRoute, |route| RouteAnswer::Usable {
+                route,
+                pinned: false,
+            }))
     }
 
     async fn apply_object(
@@ -1016,19 +1086,20 @@ impl StorePort for MemStore {
         out.ok_or_else(|| PortError::Unavailable("no owner answer programmed".into()))
     }
 
-    async fn node_at(&self, destination: &[u8; 16]) -> Result<Option<PeerRef>, PortError> {
+    async fn node_at(&self, destination: &[u8; 16], at_ms: i64) -> Result<NodeAtAnswer, PortError> {
         let g = self.lock();
-        let mut hit: Option<&PeerRef> = None;
-        for (node, route) in &g.routes {
-            if &route.destination_hash == destination {
-                // Two nodes on one hash is ambiguous: name neither.
-                if hit.is_some() {
-                    return Ok(None);
-                }
-                hit = Some(node);
-            }
-        }
-        Ok(hit.cloned())
+        let mut hits: Vec<PeerRef> = g
+            .routes
+            .iter()
+            .filter(|(n, r)| &r.destination_hash == destination && g.route_live(n, at_ms))
+            .map(|(n, _)| n.clone())
+            .collect();
+        hits.sort();
+        Ok(match hits.len() {
+            0 => NodeAtAnswer::None,
+            1 => NodeAtAnswer::One(hits.remove(0)),
+            _ => NodeAtAnswer::Ambiguous(hits),
+        })
     }
 
     async fn routes_changed_since(
@@ -1376,10 +1447,16 @@ mod store_port_tests {
             statements: Vec::new(),
         };
         let (n1, n2) = (peer("n1"), peer("n2"));
-        assert!(s.node_route(&n1).await.unwrap().is_none());
+        assert_eq!(s.node_route(&n1, 0).await.unwrap(), RouteAnswer::NoRoute);
         s.set_node_route(n1.clone(), route(1));
         s.set_node_route(n2.clone(), route(2));
-        assert_eq!(s.node_route(&n1).await.unwrap(), Some(route(1)));
+        assert_eq!(
+            s.node_route(&n1, 0).await.unwrap(),
+            RouteAnswer::Usable {
+                route: route(1),
+                pinned: false
+            }
+        );
         let (peers, cur) = s.routes_changed_since(None, 1).await.unwrap();
         assert_eq!(peers, vec![n1.clone()]);
         let (peers, cur) = s.routes_changed_since(cur, 10).await.unwrap();
@@ -1390,6 +1467,106 @@ mod store_port_tests {
         s.set_node_route(n1.clone(), route(3));
         let (peers, _) = s.routes_changed_since(cur, 10).await.unwrap();
         assert_eq!(peers, vec![n1]);
+    }
+
+    /// A route with a life is not usable before its start or at its end.
+    /// Breaks if the instant is ignored.
+    #[tokio::test]
+    async fn store_port_a_route_outside_its_life_is_not_usable() {
+        let s = MemStore::new(IdRule::Sha256);
+        let n = peer("n");
+        let route = NodeRoute {
+            reticulum_x25519_pubkey: [3; 32],
+            reticulum_ed25519_pubkey: [3; 32],
+            destination_hash: [3; 16],
+            app_name: "ciris".into(),
+            aspects: vec![],
+            transit_xwing_pubkey: Box::new([3; 1216]),
+            row_id: RowId([3; 32]),
+            statements: Vec::new(),
+        };
+        s.set_node_route_window(n.clone(), route, Some(1_000), Some(2_000));
+        assert_eq!(s.node_route(&n, 999).await.unwrap(), RouteAnswer::NoRoute);
+        assert!(matches!(
+            s.node_route(&n, 1_000).await.unwrap(),
+            RouteAnswer::Usable { .. }
+        ));
+        assert!(matches!(
+            s.node_route(&n, 1_999).await.unwrap(),
+            RouteAnswer::Usable { .. }
+        ));
+        assert_eq!(s.node_route(&n, 2_000).await.unwrap(), RouteAnswer::NoRoute);
+        assert_eq!(
+            s.node_at(&[3; 16], 2_000).await.unwrap(),
+            NodeAtAnswer::None
+        );
+        assert_eq!(
+            s.node_at(&[3; 16], 1_500).await.unwrap(),
+            NodeAtAnswer::One(n)
+        );
+    }
+
+    /// A route row applied before its signer's key record is a wait and is
+    /// not kept, as the real door does; after the record it lands and the
+    /// route reads. Breaks if the strict mode keeps the row or never lets it
+    /// land.
+    #[tokio::test]
+    async fn store_port_strict_routes_make_a_route_row_wait_for_its_key_record() {
+        let s = MemStore::new(IdRule::Sha256);
+        let (rec, row) = (b"key:n".as_slice(), b"route:n".as_slice());
+        let stmt = |b: &[u8]| {
+            let (statement_id, row_id) = s.ids_for(b).unwrap();
+            Statement {
+                statement_id,
+                row_id,
+                bytes: Arc::from(b),
+            }
+        };
+        let node = peer("n");
+        let route = NodeRoute {
+            reticulum_x25519_pubkey: [1; 32],
+            reticulum_ed25519_pubkey: [1; 32],
+            destination_hash: [1; 16],
+            app_name: "t".into(),
+            aspects: vec![],
+            transit_xwing_pubkey: Box::new([1; 1216]),
+            row_id: RowId([1; 32]),
+            statements: vec![stmt(rec), stmt(row)],
+        };
+        s.route_on_apply(row, node.clone(), route.clone());
+        let (_, rec_row) = s.ids_for(rec).unwrap();
+        let first = s.put(Arc::from(row), None).await.unwrap();
+        assert_eq!(
+            first,
+            PutOutcome::Waiting {
+                on: WaitKind::MissingRow(rec_row)
+            }
+        );
+        assert_eq!(s.node_route(&node, 0).await.unwrap(), RouteAnswer::NoRoute);
+        assert!(
+            !s.has(&s.ids_for(row).unwrap().0).await.unwrap(),
+            "not kept"
+        );
+        assert_eq!(
+            s.put(Arc::from(rec), None).await.unwrap(),
+            PutOutcome::Admitted
+        );
+        assert_eq!(
+            s.put(Arc::from(row), None).await.unwrap(),
+            PutOutcome::Admitted
+        );
+        let RouteAnswer::Usable { route: got, .. } = s.node_route(&node, 0).await.unwrap() else {
+            panic!("the route reads once its record is held");
+        };
+        assert_eq!(got.statements.len(), 2, "the record then the row");
+        // Off: the old behaviour, kept for a test that wants it.
+        let off = MemStore::new(IdRule::Sha256);
+        off.set_strict_routes(false);
+        off.route_on_apply(row, node, route);
+        assert_eq!(
+            off.put(Arc::from(row), None).await.unwrap(),
+            PutOutcome::Admitted
+        );
     }
 
     /// Rule 5. Breaks if the trait stops being object-safe.
