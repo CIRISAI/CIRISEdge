@@ -257,7 +257,6 @@ mod tests {
                     cur = packet;
                 }
                 RelayAction::Store { payload } => break payload,
-                RelayAction::Mailbox { .. } => panic!("not a delivery"),
             }
         };
         assert_eq!(hops, 3);

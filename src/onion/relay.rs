@@ -224,6 +224,14 @@ impl ReplaySet {
         self.current.insert(tag);
     }
 
+    /// [`Self::check`] then [`Self::commit`]: a tag seen and kept.
+    #[cfg(test)]
+    fn insert(&mut self, tag: [u8; 32], period: u64) -> Result<(), &'static str> {
+        self.check(&tag, period)?;
+        self.commit(tag);
+        Ok(())
+    }
+
     /// Tags held, this period and the last.
     fn len(&self) -> usize {
         self.current.len() + self.previous.len()

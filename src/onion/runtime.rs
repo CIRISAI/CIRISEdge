@@ -20,8 +20,6 @@ use crate::transport::link_shaping::DeviceState;
 use crate::transport::onion_layers::{LayerDeal, LAYERS};
 use crate::transport::onion_liveness::{Availability, LivenessEvidence, LivenessFold};
 
-/// How many stored publications wait for persist's exit door.
-
 /// What the client shows about the tier (counts only, never an identity).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[allow(clippy::struct_excessive_bools)] // each a separate fact the client shows
