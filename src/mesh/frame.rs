@@ -14,6 +14,10 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+use crate::blob::wire::{
+    BlobFrame, BLOB_CANCEL_MAGIC, BLOB_MISS_MAGIC, BLOB_PIECE_MAGIC, BLOB_WANT_MAGIC,
+};
+
 /// Length of every id, in bytes. Statement ids and row ids are both exactly this long.
 pub const ID_LEN: usize = 32;
 /// Most ids in one `Have`, `Want` or `Miss` frame.
@@ -107,7 +111,7 @@ pub const MAX_SEALED_HOPS: u8 = 2;
 /// Most recipient ids in one `SealedRecipients` frame.
 pub const MAX_RECIPIENTS_PER_FRAME: usize = 64;
 
-const ALL_MAGICS: [[u8; 4]; 12] = [
+const ALL_MAGICS: [[u8; 4]; 16] = [
     HELLO_MAGIC,
     HAVE_MAGIC,
     WANT_MAGIC,
@@ -119,6 +123,10 @@ const ALL_MAGICS: [[u8; 4]; 12] = [
     SEALED_ACK_MAGIC,
     SEALED_RECIPIENTS_MAGIC,
     OBJECT_MAGIC,
+    BLOB_WANT_MAGIC,
+    BLOB_PIECE_MAGIC,
+    BLOB_MISS_MAGIC,
+    BLOB_CANCEL_MAGIC,
     CALL_MAGIC,
 ];
 
@@ -341,6 +349,10 @@ pub enum Frame {
         /// One to `MAX_CALL_FRAME_LEN` bytes.
         bytes: Vec<u8>,
     },
+    /// A blob-plane frame (`CBWT`, `CBPC`, `CBMS`, `CBCN`). The codec and the
+    /// rules are [`BlobFrame`]'s; this module only carries it. A miss has no
+    /// reason, on purpose.
+    Blob(BlobFrame),
     /// An object: statements the store admits whole or not at all (a
     /// bundle). The order of the statements is kept; this module never looks
     /// inside one. Never split across frames.
@@ -429,6 +441,7 @@ impl std::fmt::Debug for Frame {
                 .debug_struct("SealedRecipients")
                 .field("recipients", recipients)
                 .finish(),
+            Frame::Blob(b) => f.debug_tuple("Blob").field(&b.kind_name()).finish(),
             Frame::Call { bytes } => f
                 .debug_struct("Call")
                 .field("bytes_len", &bytes.len())
@@ -814,6 +827,7 @@ impl Frame {
                     out.extend_from_slice(r);
                 }
             }
+            Frame::Blob(b) => b.encode_into(out)?,
             Frame::Call { bytes } => {
                 put_header(out, CALL_MAGIC);
                 put_blob16(out, bytes, MAX_CALL_FRAME_LEN, true, "call")?;
@@ -872,6 +886,7 @@ impl Frame {
             Frame::SealedAck { .. } => "mesh_sealed_ack",
             Frame::SealedRecipients { .. } => "mesh_sealed_recipients",
             Frame::Call { .. } => "mesh_call",
+            Frame::Blob(b) => b.kind_name(),
             Frame::Object { .. } => "mesh_object",
         }
     }
@@ -994,6 +1009,11 @@ impl Frame {
                     recipients.push(r);
                 }
                 Frame::SealedRecipients { recipients }
+            }
+            BLOB_WANT_MAGIC | BLOB_PIECE_MAGIC | BLOB_MISS_MAGIC | BLOB_CANCEL_MAGIC => {
+                // The blob codec checks the whole buffer itself, trailing bytes
+                // included.
+                return Ok(Frame::Blob(BlobFrame::decode(bytes)?));
             }
             CALL_MAGIC => Frame::Call {
                 bytes: cur.blob16(MAX_CALL_FRAME_LEN, true, "call")?,
@@ -1215,6 +1235,10 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 #[path = "frame_call_tests.rs"]
 mod call_tests;
+
+#[cfg(test)]
+#[path = "frame_blob_tests.rs"]
+mod blob_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]

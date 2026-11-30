@@ -1,0 +1,587 @@
+//! The direct-link policy connected to the runtime.
+//!
+//! [`crate::mesh::direct::DirectLinks`] decides; this file runs it. It takes
+//! the four direct link events (`DirectRequested`, `DirectUp`, `DirectFailed`,
+//! `DirectDown`) plus the keyed/attributed/closed facts the runtime already
+//! has, feeds the core, and executes what the core asks against the link
+//! layer and the store. Nothing here decides policy: when to propose, whom, how
+//! often, whether to accept and when to retire are the core's, and every
+//! store question is asked afresh each time (`DirectStanding`, `PunchTrust`).
+//!
+//! # What it does, in the runtime's terms
+//!
+//! * **A request is answered inside the layer's 5 seconds.** `DirectRequested`
+//!   on an attributed link asks the store `may_show_address`; `Yes` accepts
+//!   (escalation and the upgrade guard are set first), `Waiting` is held up to
+//!   `standing_wait_ms` (4 s) and then refused as a *not yet*, never booked as
+//!   a refusal by the proposer. An unattributed link is refused at once.
+//! * **A forwarded, attributed link is proposed on** (proposing is ON by
+//!   default, CC 5.4.6): the initiator at once, the responder after the glare
+//!   wait. Retries ask the store again first.
+//! * **`DirectUp` tells the runtime to re-read.** The link's part size only
+//!   goes down on a move; the runtime gets a [`DirectNotice::Reprofile`] with
+//!   the new part size and the layer's [`LinkProfile`], and a
+//!   [`DirectNotice::PathIs`] for the dialler and the shaper.
+//! * **A one-sided punch is retired.** The stall guard reports a direct link
+//!   that stopped acking with [`DirectWire::stalled`]; the core retires it to
+//!   the relay (`retire_direct`) and backs off by the base.
+//! * **A store that cannot answer is a wait**: it never refuses a request and
+//!   never shows an address (`standing_of`).
+//!
+//! # Known gap, named
+//!
+//! [`LinkLayer::answer_direct`] takes `accept: bool`. The core's
+//! [`Verdict::NotYet`] (a request held while the store said `Waiting`) is sent
+//! as a plain reject and counted `direct_wire_not_yet_as_reject`. Until the
+//! layer can carry reject reason `0x13` ([`REJECT_NOT_YET`]) the proposer
+//! reads that reject as a refusal and doubles its backoff; the fix is in the
+//! layer (give `answer_direct` a verdict, or add `answer_direct_not_yet`), not
+//! here.
+//!
+//! # RUNTIME HOOKUP
+//!
+//! Nothing below is applied; the runtime owner (`node.rs`, `peer.rs`) does it.
+//!
+//! **1. `MeshConfig` gains** `pub direct: Option<DirectWireConfig>` (`None`:
+//! the runtime keeps today's behaviour, where the layer refuses an unanswered
+//! request itself). `DirectWireConfig::default()` has proposing and accepting
+//! ON; the host sets `core.has_facilitator` from its Reticulum direct settings.
+//!
+//! **2. `Mesh::start`**, after `layer` and `store` and `clock` exist and the
+//! shutdown watch is made, before events are taken:
+//! ```ignore
+//! let (notice_tx, notice_rx) = mpsc::channel::<DirectNotice>(64);
+//! let direct = match direct_cfg {
+//!     Some(c) => {
+//!         let counter_rec = rec.clone();
+//!         let count: CountFn = Arc::new(move |t| counter_rec.count(t, Scope::Node));
+//!         let (wire, task) = DirectWire::new(
+//!             c, layer.clone(), store.clone(), clock.clone(),
+//!             notice_tx, count, shutdown_tx.subscribe());
+//!         sh.spawn(task.run());
+//!         Some(Arc::new(wire))
+//!     }
+//!     None => None,
+//! };
+//! ```
+//! `Shared` gains `direct: Option<Arc<DirectWire>>`. One more task drains
+//! `notice_rx` (below, hook 6).
+//!
+//! **3. `peer.rs`, `run_links_full`**: `RunOptions` gains
+//! `pub direct: Option<Arc<DirectWire>>`; the loop binds it next to `notes`.
+//! The current decline is this arm:
+//! ```ignore
+//! LinkEvent::DirectRequested { .. }
+//! | LinkEvent::DirectUp { .. }
+//! | LinkEvent::DirectFailed { .. }
+//! | LinkEvent::DirectDown { .. } => stats.bump("mesh_peer_direct_event_ignored"),
+//! ```
+//! Replace it with:
+//! ```ignore
+//! ev @ (LinkEvent::DirectRequested { .. }
+//! | LinkEvent::DirectUp { .. }
+//! | LinkEvent::DirectFailed { .. }
+//! | LinkEvent::DirectDown { .. }) => match &direct {
+//!     Some(d) => d.link_event(ev),
+//!     None => stats.bump("mesh_peer_direct_event_ignored"),
+//! },
+//! ```
+//! and `node.rs` passes `RunOptions { direct: direct.clone(), .. }`. The
+//! layer's events are read in order on that loop, so `DirectUp` for a link is
+//! never delivered before its `Up`.
+//!
+//! **4. `node.rs`, `link_task`, `on_state`** (the place that sets `attributed`
+//! and sends `DialEvent::LinkAttributed`): after it, add
+//! ```ignore
+//! if let Some(d) = &sh.direct {
+//!     d.attributed(link, peer.clone(), initiator, destination);
+//! }
+//! ```
+//! and where the task ends and sends `DialEvent::LinkClosed`:
+//! `if let Some(d) = &sh.direct { d.closed(link); }` (always, attributed or
+//! not: the core ignores a link it does not hold).
+//!
+//! **5. Standing changes.** Wherever the runtime wakes replication on a store
+//! change (`MeshHandle::store_changed`, the `changed` wake), also call
+//! `direct.standing_changed(None)`. A room or contact change for one peer may
+//! call `standing_changed(Some(peer))`. The core re-asks on its own 5 s
+//! cadence too, so a missed call costs at most 5 s.
+//!
+//! **6. Notices.** One task owns `notice_rx`:
+//! * `DirectNotice::PathIs { link, path }`: forward to the dialler (`D16`,
+//!   direct beats relayed: the dialler reads the path when it picks between two
+//!   links) and to the shaper (`D17`: a shaped link whose path becomes
+//!   `Forwarded` closes, a shaper is offered only on `Neighbour`/`Direct`).
+//! * `DirectNotice::Reprofile { link, part_size, profile }`: update the link's
+//!   part size in the replication driver, the pacer's `LinkProfile`
+//!   (`PacerHandle`/the budget core read `profile.mtu` and `bitrate_bps`), and
+//!   `blob::LinkFacts.piece_max` (`blob::wire::piece_max(part_size)`). A part
+//!   size never rises (D13): the runtime must not cache the old one.
+//!
+//! **7. Stall guard.** The stall guard (a link that landed nothing: 3
+//! zero-landing sends or 30 s) calls `direct.stalled(link)` for a link whose
+//! path is direct *before* it closes anything; a link that is not direct is
+//! the guard's to close.
+//!
+//! **8. `MeshHandle` gains** `pub fn direct_links(&self) -> usize` (reads the
+//! core's `direct_count`; optional, for the host) via a shared atomic the task
+//! keeps current ([`DirectWire::direct_count`]).
+//!
+//! **Store port verbs used:** `may_show_address` only. **Link layer calls
+//! used:** `path_of`, `part_size`, `link_profile`, `propose_direct`,
+//! `answer_direct`, `retire_direct`, `set_escalation`, `set_upgrade_guard`.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+
+use crate::mesh::direct::{
+    standing_of, DirectAction, DirectConfig, DirectEvent, DirectLinks, Standing, Verdict,
+    REJECT_NOT_YET,
+};
+use crate::mesh::driver::Clock;
+use crate::mesh::link::{LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind};
+use crate::store_port::{PeerRef, StorePort};
+
+/// The sink for a count: the runtime passes its recorder.
+pub type CountFn = Arc<dyn Fn(&'static str) + Send + Sync>;
+
+/// A request answered `NotYet` by the core was sent as a plain reject.
+pub const NOT_YET_AS_REJECT: &str = "direct_wire_not_yet_as_reject";
+/// The layer failed to answer a request.
+pub const ANSWER_FAILED: &str = "direct_wire_answer_failed";
+/// The layer failed to retire a direct link.
+pub const RETIRE_FAILED: &str = "direct_wire_retire_failed";
+/// The layer refused or failed a proposal.
+pub const PROPOSE_FAILED: &str = "direct_wire_propose_failed";
+/// A notice for the runtime was lost because its channel was full.
+pub const NOTICE_LOST: &str = "direct_wire_notice_lost";
+/// An input was lost because the wire's inbox was full or its task ended.
+pub const INBOX_FULL: &str = "direct_wire_inbox_full";
+/// A request could not reach the core and was refused directly.
+pub const REQUEST_REFUSED_DIRECT: &str = "direct_wire_request_refused_direct";
+
+/// The wire's settings.
+#[derive(Debug, Clone)]
+pub struct DirectWireConfig {
+    /// The core's limits and delays (proposing and accepting ON).
+    pub core: DirectConfig,
+    /// Depth of the input queue.
+    pub inbox: usize,
+}
+
+impl Default for DirectWireConfig {
+    fn default() -> Self {
+        Self {
+            core: DirectConfig::default(),
+            inbox: 256,
+        }
+    }
+}
+
+/// What the runtime is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectNotice {
+    /// This link's path is now this (for the dialler and the shaper).
+    PathIs {
+        /// The link.
+        link: LinkHandle,
+        /// Its path.
+        path: PathKind,
+    },
+    /// The link moved onto a punched path: re-read what depends on its size.
+    Reprofile {
+        /// The link.
+        link: LinkHandle,
+        /// The link's new (lower) part size.
+        part_size: usize,
+        /// What the link rides on now.
+        profile: LinkProfile,
+    },
+}
+
+enum WireIn {
+    Requested {
+        link: LinkHandle,
+    },
+    Up {
+        link: LinkHandle,
+        proposed: bool,
+        part_size: usize,
+    },
+    Failed {
+        link: LinkHandle,
+        failure: crate::mesh::link::DirectFailure,
+        proposed: bool,
+    },
+    Down {
+        link: LinkHandle,
+    },
+    Attributed {
+        link: LinkHandle,
+        peer: PeerRef,
+        initiator: bool,
+        destination: Option<[u8; 16]>,
+    },
+    Closed {
+        link: LinkHandle,
+    },
+    Standing {
+        peer: PeerRef,
+        answer: Standing,
+    },
+    StandingChanged {
+        peer: Option<PeerRef>,
+    },
+    ProposeRefused {
+        link: LinkHandle,
+    },
+    Stalled {
+        link: LinkHandle,
+    },
+}
+
+/// What the runtime calls. Cloneable through an `Arc`; every method is
+/// synchronous and never waits.
+pub struct DirectWire {
+    tx: mpsc::Sender<WireIn>,
+    layer: Arc<dyn LinkLayer>,
+    count: CountFn,
+    direct: Arc<AtomicUsize>,
+}
+
+impl DirectWire {
+    /// A wire and the task that runs it. Spawn [`DirectWireTask::run`] on the
+    /// runtime's task set.
+    #[must_use]
+    pub fn new(
+        cfg: DirectWireConfig,
+        layer: Arc<dyn LinkLayer>,
+        store: Arc<dyn StorePort>,
+        clock: Arc<dyn Clock>,
+        notices: mpsc::Sender<DirectNotice>,
+        count: CountFn,
+        shutdown: watch::Receiver<bool>,
+    ) -> (Self, DirectWireTask) {
+        let (tx, rx) = mpsc::channel(cfg.inbox.max(1));
+        let direct = Arc::new(AtomicUsize::new(0));
+        let wire = Self {
+            tx: tx.clone(),
+            layer: Arc::clone(&layer),
+            count: Arc::clone(&count),
+            direct: Arc::clone(&direct),
+        };
+        let task = DirectWireTask {
+            core: DirectLinks::new(cfg.core),
+            rx,
+            tx,
+            layer,
+            store,
+            clock,
+            notices,
+            count,
+            shutdown,
+            jobs: JoinSet::new(),
+            wake: None,
+            direct,
+        };
+        (wire, task)
+    }
+
+    /// Links on a punched path now.
+    #[must_use]
+    pub fn direct_count(&self) -> usize {
+        self.direct.load(Ordering::Relaxed)
+    }
+
+    fn send(&self, input: WireIn) -> bool {
+        if self.tx.try_send(input).is_err() {
+            (self.count)(INBOX_FULL);
+            return false;
+        }
+        true
+    }
+
+    /// One of the four direct link events from the layer's event loop. Any
+    /// other event is ignored. A request that cannot be queued is refused
+    /// directly: an unanswered request is refused by the layer anyway, and a
+    /// refusal now is cheaper than the wait.
+    pub fn link_event(&self, ev: LinkEvent) {
+        match ev {
+            LinkEvent::DirectRequested { link } => {
+                if !self.send(WireIn::Requested { link }) {
+                    (self.count)(REQUEST_REFUSED_DIRECT);
+                    let layer = Arc::clone(&self.layer);
+                    tokio::spawn(async move {
+                        let _ = layer.answer_direct(link, false).await;
+                    });
+                }
+            }
+            LinkEvent::DirectUp {
+                link,
+                proposed,
+                part_size,
+            } => {
+                self.send(WireIn::Up {
+                    link,
+                    proposed,
+                    part_size,
+                });
+            }
+            LinkEvent::DirectFailed {
+                link,
+                failure,
+                proposed,
+            } => {
+                self.send(WireIn::Failed {
+                    link,
+                    failure,
+                    proposed,
+                });
+            }
+            LinkEvent::DirectDown { link } => {
+                self.send(WireIn::Down { link });
+            }
+            _ => {}
+        }
+    }
+
+    /// A link was attributed to `peer`. `destination` is the destination the
+    /// link reaches (the dialled one, or the dialler's from the link-open
+    /// frame), for the layer's `path_of`.
+    pub fn attributed(
+        &self,
+        link: LinkHandle,
+        peer: PeerRef,
+        initiator: bool,
+        destination: Option<[u8; 16]>,
+    ) {
+        self.send(WireIn::Attributed {
+            link,
+            peer,
+            initiator,
+            destination,
+        });
+    }
+
+    /// A link closed (its punched interface went with it).
+    pub fn closed(&self, link: LinkHandle) {
+        self.send(WireIn::Closed { link });
+    }
+
+    /// A room, contact or tier changed (`None`: for everyone).
+    pub fn standing_changed(&self, peer: Option<PeerRef>) {
+        self.send(WireIn::StandingChanged { peer });
+    }
+
+    /// The stall guard saw a direct link stop acking.
+    pub fn stalled(&self, link: LinkHandle) {
+        self.send(WireIn::Stalled { link });
+    }
+}
+
+/// The task that owns the core. See [`DirectWire::new`].
+pub struct DirectWireTask {
+    core: DirectLinks,
+    rx: mpsc::Receiver<WireIn>,
+    tx: mpsc::Sender<WireIn>,
+    layer: Arc<dyn LinkLayer>,
+    store: Arc<dyn StorePort>,
+    clock: Arc<dyn Clock>,
+    notices: mpsc::Sender<DirectNotice>,
+    count: CountFn,
+    shutdown: watch::Receiver<bool>,
+    jobs: JoinSet<()>,
+    wake: Option<u64>,
+    direct: Arc<AtomicUsize>,
+}
+
+impl DirectWireTask {
+    /// Run until shutdown or until every [`DirectWire`] is dropped. Store
+    /// questions and layer calls run as short jobs that report back through
+    /// the inbox, so this loop never waits on either.
+    pub async fn run(mut self) {
+        loop {
+            let sleep = match self.wake {
+                Some(at) => Duration::from_millis(at.saturating_sub(self.clock.now_ms())),
+                None => Duration::from_secs(3600),
+            };
+            tokio::select! {
+                r = self.shutdown.changed() => {
+                    if r.is_err() || *self.shutdown.borrow() {
+                        return;
+                    }
+                }
+                inb = self.rx.recv() => match inb {
+                    None => return,
+                    Some(i) => self.handle(i),
+                },
+                () = tokio::time::sleep(sleep) => {
+                    let now_ms = self.clock.now_ms();
+                    self.feed(DirectEvent::Tick { now_ms });
+                }
+            }
+            while self.jobs.try_join_next().is_some() {}
+        }
+    }
+
+    fn handle(&mut self, input: WireIn) {
+        let now_ms = self.clock.now_ms();
+        match input {
+            WireIn::Requested { link } => self.feed(DirectEvent::Requested { link, now_ms }),
+            WireIn::Up {
+                link,
+                proposed,
+                part_size,
+            } => {
+                self.feed(DirectEvent::Up {
+                    link,
+                    proposed,
+                    now_ms,
+                });
+                // The link's part size only goes down on a move: tell the
+                // runtime to read it again, with what the link rides on now.
+                let profile = self.layer.link_profile(link);
+                self.notice(DirectNotice::Reprofile {
+                    link,
+                    part_size,
+                    profile,
+                });
+            }
+            WireIn::Failed {
+                link,
+                failure,
+                proposed,
+            } => self.feed(DirectEvent::Failed {
+                link,
+                failure,
+                proposed,
+                now_ms,
+            }),
+            WireIn::Down { link } => {
+                self.feed(DirectEvent::Down { link, now_ms });
+                let part_size = self.layer.part_size(link);
+                let profile = self.layer.link_profile(link);
+                self.notice(DirectNotice::Reprofile {
+                    link,
+                    part_size,
+                    profile,
+                });
+            }
+            WireIn::Attributed {
+                link,
+                peer,
+                initiator,
+                destination,
+            } => {
+                let path = destination.map_or(PathKind::Unknown, |d| self.layer.path_of(link, d));
+                self.feed(DirectEvent::LinkAttributed {
+                    link,
+                    peer,
+                    initiator,
+                    path,
+                    now_ms,
+                });
+            }
+            WireIn::Closed { link } => self.feed(DirectEvent::LinkClosed { link, now_ms }),
+            WireIn::Standing { peer, answer } => self.feed(DirectEvent::Standing {
+                peer,
+                answer,
+                now_ms,
+            }),
+            WireIn::StandingChanged { peer } => {
+                self.feed(DirectEvent::StandingChanged { peer, now_ms });
+            }
+            WireIn::ProposeRefused { link } => {
+                self.feed(DirectEvent::ProposeRefused { link, now_ms });
+            }
+            WireIn::Stalled { link } => self.feed(DirectEvent::StalledDirect { link, now_ms }),
+        }
+    }
+
+    fn notice(&self, n: DirectNotice) {
+        if self.notices.try_send(n).is_err() {
+            (self.count)(NOTICE_LOST);
+        }
+    }
+
+    fn feed(&mut self, ev: DirectEvent) {
+        let actions = self.core.on(ev);
+        self.direct
+            .store(self.core.direct_count(), Ordering::Relaxed);
+        self.wake = None;
+        for a in actions {
+            self.exec(a);
+        }
+    }
+
+    fn exec(&mut self, action: DirectAction) {
+        match action {
+            DirectAction::AskStanding { peer } => {
+                let store = Arc::clone(&self.store);
+                let tx = self.tx.clone();
+                self.jobs.spawn(async move {
+                    // An unavailable store reads as Waiting, never No and
+                    // never Yes.
+                    let answer = standing_of(&store.may_show_address(&peer).await);
+                    let _ = tx.send(WireIn::Standing { peer, answer }).await;
+                });
+            }
+            DirectAction::SetEscalation { link, allowed } => {
+                self.layer.set_escalation(link, allowed);
+            }
+            DirectAction::Guard { link, on } => self.layer.set_upgrade_guard(link, on),
+            DirectAction::Propose { link } => {
+                let layer = Arc::clone(&self.layer);
+                let tx = self.tx.clone();
+                let count = Arc::clone(&self.count);
+                self.jobs.spawn(async move {
+                    if let Err(e) = layer.propose_direct(link).await {
+                        count(PROPOSE_FAILED);
+                        count(e.token());
+                        let _ = tx.send(WireIn::ProposeRefused { link }).await;
+                    }
+                });
+            }
+            DirectAction::Answer { link, verdict } => {
+                if verdict == Verdict::NotYet {
+                    (self.count)(NOT_YET_AS_REJECT);
+                }
+                let accept = verdict == Verdict::Accept;
+                let layer = Arc::clone(&self.layer);
+                let count = Arc::clone(&self.count);
+                self.jobs.spawn(async move {
+                    if layer.answer_direct(link, accept).await.is_err() {
+                        count(ANSWER_FAILED);
+                    }
+                });
+            }
+            DirectAction::Retire { link, token } => {
+                (self.count)(token);
+                let layer = Arc::clone(&self.layer);
+                let count = Arc::clone(&self.count);
+                self.jobs.spawn(async move {
+                    if layer.retire_direct(link).await.is_err() {
+                        count(RETIRE_FAILED);
+                    }
+                });
+            }
+            DirectAction::PathIs { link, path } => {
+                self.notice(DirectNotice::PathIs { link, path });
+            }
+            DirectAction::Count { token } => (self.count)(token),
+            DirectAction::WakeAt { now_ms } => self.wake = Some(now_ms),
+        }
+    }
+}
+
+/// The reject reason the core would send for a held request, for the layer
+/// owner: see the module's "Known gap".
+pub const NOT_YET_REASON: u8 = REJECT_NOT_YET;
+
+#[cfg(test)]
+#[path = "direct/tests.rs"]
+mod tests;

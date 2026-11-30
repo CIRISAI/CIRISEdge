@@ -1287,3 +1287,25 @@ fn a_chunk_over_the_wire_limit_parks_the_pull_and_is_not_asked() {
         Some(PullState::Parked(ParkCause::Waiting(_)))
     ));
 }
+
+/// A pull can wait on the plan and the holders at once (a store that cannot
+/// answer either). When the store answers, ONE mark resumes it: the re-ask
+/// covers whatever is still missing. Catches a pull parked on two waits that
+/// resumes on neither.
+#[test]
+fn a_pull_waiting_on_both_the_plan_and_the_holders_resumes_on_one_mark() {
+    let mut w = World::new(3, 500, &[(1, Behavior::Honest, 0)]);
+    let wait = WaitKind::Other(Arc::from("store_unavailable"));
+    w.plan = Some(PlanStep::Waiting(wait.clone()));
+    w.holders = Holders::Waiting(wait.clone());
+    w.start();
+    w.run();
+    assert_eq!(w.parked(), Some(ParkCause::Waiting(wait)));
+    assert!(w.ended().is_empty());
+    w.plan = None;
+    w.holders = Holders::Peers(vec![peer(1)]);
+    w.feed(PullIn::StoreChanged);
+    w.run();
+    assert!(w.complete());
+    w.assert_adopted_exactly_once();
+}

@@ -61,57 +61,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::link::LinkHandle;
 use crate::store_port::{MayShow, PeerRef, PortError};
 
-// `PathKind` and `DirectFailure` are defined here only until the link-layer
-// task (T1) lands them in `mesh::link`. At integration they MOVE to
-// `mesh::link` and this module imports them; their shape is exactly the
-// design's T1.
-
-/// Where a link's packets travel, as the layer sees it now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PathKind {
-    /// One hop over a shared interface (TCP client/server, LAN).
-    Neighbour,
-    /// Through at least one transport node.
-    Forwarded {
-        /// Hops to the peer.
-        hops: u8,
-    },
-    /// Moved onto a punched point-to-point UDP interface.
-    Direct,
-    /// The layer cannot tell (no path entry, or the in-memory layer).
-    Unknown,
-}
-
-/// Why an upgrade ended without a direct path (leviculum's failure, mapped 1:1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(missing_docs)]
-pub enum DirectFailure {
-    Rejected(u8),
-    ProbeFailed,
-    Timeout,
-    PunchFailed,
-    Glare,
-    InterfaceLost,
-    HeldTooLong,
-    PeerFellBack,
-}
-
-impl DirectFailure {
-    /// The stable telemetry token, prefixed `direct_failed_`.
-    #[must_use]
-    pub const fn token(&self) -> &'static str {
-        match self {
-            Self::Rejected(_) => "direct_failed_rejected",
-            Self::ProbeFailed => "direct_failed_probe_failed",
-            Self::Timeout => "direct_failed_timeout",
-            Self::PunchFailed => "direct_failed_punch_failed",
-            Self::Glare => "direct_failed_glare",
-            Self::InterfaceLost => "direct_failed_interface_lost",
-            Self::HeldTooLong => "direct_failed_held_too_long",
-            Self::PeerFellBack => "direct_failed_peer_fell_back",
-        }
-    }
-}
+pub use super::link::{DirectFailure, PathKind};
 
 /// The reject reason a node sends for a request it held while the store
 /// answered `Waiting`: "not yet", not "no". The proposer reads
