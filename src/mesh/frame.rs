@@ -65,6 +65,11 @@ pub const SEALED_ACK_MAGIC: [u8; 4] = *b"CSEA";
 /// Magic of a `SealedRecipients` frame.
 pub const SEALED_RECIPIENTS_MAGIC: [u8; 4] = *b"CSER";
 
+/// A recipient id is the 32-byte thumbprint of a key. For a
+/// `Stranger` envelope it is the thumbprint of the recipient's IDENTITY key (it
+/// does not change when a device rotates its encryption key). For a `RoomBody`
+/// it is the thumbprint of the ROOM key.
+///
 /// Length of a recipient id, in bytes: the thumbprint of the recipient's key.
 pub const RECIPIENT_LEN: usize = 32;
 /// Longest sealed envelope, in bytes.
@@ -122,6 +127,37 @@ pub enum Status {
     Refused(String),
     /// The node is busy; ask again later. Wire byte 2.
     Busy,
+}
+
+/// What a sealed envelope is for. It decides who may carry it and whether it
+/// may be held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealedScope {
+    /// A contact request or its acceptance, an invitation or its answer, a key
+    /// wrap. The recipient id is an identity key thumbprint. A stranger may
+    /// hand it in, and a holding forwarder may hold it. Wire byte 0.
+    Stranger,
+    /// A transient message to the members of a room, such as a call ring. The
+    /// recipient id is a room key thumbprint. Never accepted from a stranger,
+    /// never held. Wire byte 1.
+    RoomBody,
+}
+
+impl SealedScope {
+    fn byte(self) -> u8 {
+        match self {
+            SealedScope::Stranger => 0,
+            SealedScope::RoomBody => 1,
+        }
+    }
+
+    fn from_byte(b: u8) -> Result<Self, DecodeError> {
+        match b {
+            0 => Ok(SealedScope::Stranger),
+            1 => Ok(SealedScope::RoomBody),
+            _ => Err(DecodeError::BadScope),
+        }
+    }
 }
 
 /// What a node says about a sealed envelope it was handed. No reason is
@@ -234,6 +270,8 @@ pub enum Frame {
         ttl_s: u32,
         /// How many hops the envelope has taken, `0..=MAX_SEALED_HOPS`.
         hops: u8,
+        /// What the envelope is for.
+        scope: SealedScope,
         /// The sealed bytes, one to `MAX_SEALED_LEN`.
         bytes: Arc<[u8]>,
     },
@@ -308,6 +346,7 @@ impl std::fmt::Debug for Frame {
                 recipient,
                 ttl_s,
                 hops,
+                scope,
                 bytes,
             } => f
                 .debug_struct("Sealed")
@@ -315,6 +354,7 @@ impl std::fmt::Debug for Frame {
                 .field("recipient", recipient)
                 .field("ttl_s", ttl_s)
                 .field("hops", hops)
+                .field("scope", scope)
                 .field("bytes_len", &bytes.len())
                 .finish(),
             Frame::SealedAck { id, status } => f
@@ -403,6 +443,9 @@ pub enum DecodeError {
     /// A sealed envelope has more than `MAX_SEALED_HOPS` hops.
     #[error("mesh frame sealed hops are over the limit")]
     BadHops,
+    /// A sealed envelope's scope byte is not 0 or 1.
+    #[error("mesh frame sealed scope is not allowed")]
+    BadScope,
 }
 
 impl DecodeError {
@@ -420,6 +463,7 @@ impl DecodeError {
             DecodeError::BadName => "mesh_frame_bad_name",
             DecodeError::BadTtl => "mesh_frame_bad_ttl",
             DecodeError::BadHops => "mesh_frame_bad_hops",
+            DecodeError::BadScope => "mesh_frame_bad_scope",
         }
     }
 }
@@ -565,6 +609,7 @@ impl Frame {
         result
     }
 
+    #[allow(clippy::too_many_lines)]
     fn write_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         match self {
             Frame::Hello { statements } => {
@@ -662,6 +707,7 @@ impl Frame {
                 recipient,
                 ttl_s,
                 hops,
+                scope,
                 bytes,
             } => {
                 if *ttl_s == 0 || *ttl_s > MAX_SEALED_TTL_S {
@@ -676,6 +722,7 @@ impl Frame {
                 out.extend_from_slice(recipient);
                 out.extend_from_slice(&ttl_s.to_be_bytes());
                 out.push(*hops);
+                out.push(scope.byte());
                 put_blob32(out, bytes, MAX_SEALED_LEN, true, "sealed")?;
             }
             Frame::SealedAck { id, status } => {
@@ -735,6 +782,7 @@ impl Frame {
     }
 
     /// Decode exactly one frame from the whole buffer.
+    #[allow(clippy::too_many_lines)]
     pub fn decode(bytes: &[u8]) -> Result<Frame, DecodeError> {
         let mut cur = Cursor { rest: bytes };
         let magic: [u8; 4] = cur
@@ -816,12 +864,14 @@ impl Frame {
                 if hops > MAX_SEALED_HOPS {
                     return Err(DecodeError::BadHops);
                 }
+                let scope = SealedScope::from_byte(cur.u8()?)?;
                 let bytes = cur.blob32(MAX_SEALED_LEN, true, "sealed")?;
                 Frame::Sealed {
                     id,
                     recipient,
                     ttl_s,
                     hops,
+                    scope,
                     bytes,
                 }
             }
@@ -1100,6 +1150,7 @@ mod tests {
                 recipient: [0x32; 32],
                 ttl_s: 60,
                 hops: 1,
+                scope: SealedScope::RoomBody,
                 bytes: arc(&[1, 2, 3]),
             },
             Frame::SealedAck {
@@ -1164,6 +1215,7 @@ mod tests {
                 recipient: [0xFF; 32],
                 ttl_s: MAX_SEALED_TTL_S,
                 hops: MAX_SEALED_HOPS,
+                scope: SealedScope::RoomBody,
                 bytes: arc(&vec![9; MAX_SEALED_LEN]),
             },
             Frame::Sealed {
@@ -1171,6 +1223,7 @@ mod tests {
                 recipient: [0; 32],
                 ttl_s: 1,
                 hops: 0,
+                scope: SealedScope::Stranger,
                 bytes: arc(&[1]),
             },
             Frame::SealedRecipients {
@@ -1598,6 +1651,7 @@ mod tests {
                     recipient: [0x32; 32],
                     ttl_s: 60,
                     hops: 1,
+                    scope: SealedScope::RoomBody,
                     bytes: arc(&[7, 8]),
                 },
                 [
@@ -1605,7 +1659,7 @@ mod tests {
                     &[0x01],
                     &[0x31; 16],
                     &[0x32; 32],
-                    &[0, 0, 0, 60, 1],
+                    &[0, 0, 0, 60, 1, 1],
                     &[0, 0, 0, 2, 7, 8],
                 ]
                 .concat(),
@@ -1757,6 +1811,7 @@ mod tests {
             recipient: [2; 32],
             ttl_s,
             hops,
+            scope: SealedScope::Stranger,
             bytes: arc(&vec![3; len]),
         };
         assert_eq!(sealed(0, 0, 1).encode(), Err(EncodeError::BadTtl));
@@ -1777,7 +1832,7 @@ mod tests {
             Err(EncodeError::OverLimit { .. })
         ));
         let good = sealed(60, 1, 2).encode().unwrap();
-        // ttl at bytes 53..57, hops at 57, length at 58..62.
+        // ttl at bytes 53..57, hops at 57, scope at 58, length at 59..63.
         let mut b = good.clone();
         b[53..57].copy_from_slice(&0u32.to_be_bytes());
         assert_eq!(Frame::decode(&b), Err(DecodeError::BadTtl));
@@ -1787,14 +1842,19 @@ mod tests {
         b[57] = MAX_SEALED_HOPS + 1;
         assert_eq!(Frame::decode(&b), Err(DecodeError::BadHops));
         let mut b = good.clone();
-        b[58..62].copy_from_slice(&0u32.to_be_bytes());
-        b.truncate(62);
+        for bad in 2..=255u8 {
+            b[58] = bad;
+            assert_eq!(Frame::decode(&b), Err(DecodeError::BadScope));
+        }
+        let mut b = good.clone();
+        b[59..63].copy_from_slice(&0u32.to_be_bytes());
+        b.truncate(63);
         assert!(matches!(
             Frame::decode(&b),
             Err(DecodeError::EmptyField { .. })
         ));
         let mut b = good.clone();
-        b[58..62].copy_from_slice(&u32::try_from(MAX_SEALED_LEN + 1).unwrap().to_be_bytes());
+        b[59..63].copy_from_slice(&u32::try_from(MAX_SEALED_LEN + 1).unwrap().to_be_bytes());
         assert!(matches!(
             Frame::decode(&b),
             Err(DecodeError::OverLimit { .. })
@@ -1842,6 +1902,7 @@ mod tests {
             recipient: [2; 32],
             ttl_s: 5,
             hops: 0,
+            scope: SealedScope::Stranger,
             bytes: arc(&[0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD]),
         };
         let text = format!("{f:?}");
@@ -1948,14 +2009,18 @@ mod tests {
                     any::<[u8; 32]>(),
                     1..=MAX_SEALED_TTL_S,
                     0..=MAX_SEALED_HOPS,
+                    prop_oneof![Just(SealedScope::Stranger), Just(SealedScope::RoomBody)],
                     arb_bytes(MAX_SEALED_LEN, 1)
                 )
-                    .prop_map(|(id, recipient, ttl_s, hops, b)| Frame::Sealed {
-                        id,
-                        recipient,
-                        ttl_s,
-                        hops,
-                        bytes: Arc::from(b)
+                    .prop_map(|(id, recipient, ttl_s, hops, scope, b)| {
+                        Frame::Sealed {
+                            id,
+                            recipient,
+                            ttl_s,
+                            hops,
+                            scope,
+                            bytes: Arc::from(b),
+                        }
                     }),
                 (
                     any::<[u8; 16]>(),

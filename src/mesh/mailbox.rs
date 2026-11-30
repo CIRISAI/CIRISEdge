@@ -37,7 +37,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::mesh::frame::{
-    Frame, SealedStatus, MAX_RECIPIENTS_PER_FRAME, MAX_SEALED_HOPS, MAX_SEALED_LEN,
+    Frame, SealedScope, SealedStatus, MAX_RECIPIENTS_PER_FRAME, MAX_SEALED_HOPS, MAX_SEALED_LEN,
     MAX_SEALED_TTL_S, RECIPIENT_LEN,
 };
 use crate::mesh::link::LinkHandle;
@@ -80,6 +80,17 @@ pub const TOKEN_SEND_INVALID: &str = "mesh_mail_send_invalid";
 pub const TOKEN_SEND_DUPLICATE: &str = "mesh_mail_send_duplicate";
 /// A list of recipient ids was cut to `MAX_RECIPIENTS_PER_FRAME`.
 pub const TOKEN_RECIPIENTS_TRUNCATED: &str = "mesh_mail_recipients_truncated";
+
+/// A stranger's link sent too many envelopes, on its own or with the others.
+pub const TOKEN_STRANGER_RATE: &str = "mesh_mail_stranger_rate";
+/// A `RoomBody` arrived from a stranger link and was refused.
+pub const TOKEN_ROOM_BODY_FROM_STRANGER: &str = "mesh_mail_room_body_from_stranger";
+/// A stranger link sent a `SealedRecipients`, which is ignored.
+pub const TOKEN_STRANGER_RECIPIENTS: &str = "mesh_mail_stranger_recipients";
+/// A stranger link sent an envelope that had already taken a hop.
+pub const TOKEN_STRANGER_HOPS: &str = "mesh_mail_stranger_hops";
+/// A `RoomBody` had no peer to go to, and is never held.
+pub const TOKEN_ROOM_BODY_NO_ROUTE: &str = "mesh_mail_room_body_no_route";
 
 /// What became of an envelope this node sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +135,13 @@ pub struct MailboxConfig {
     /// How long to wait for an ack on a live link before resending, and the
     /// least gap between two drains of one envelope to one link. Default 5000.
     pub resend_after_ms: u64,
+    /// Most envelopes accepted from one stranger link per window. Default 4.
+    pub stranger_per_link_per_window: u32,
+    /// Most envelopes accepted from all stranger links together per window.
+    /// Default 200.
+    pub stranger_per_window: u32,
+    /// Most carrier links one `RoomBody` this node sends goes to. Default 4.
+    pub max_carriers: usize,
 }
 
 impl Default for MailboxConfig {
@@ -140,6 +158,9 @@ impl Default for MailboxConfig {
             seen_ids: 8_192,
             max_outstanding: 64,
             resend_after_ms: 5_000,
+            stranger_per_link_per_window: 4,
+            stranger_per_window: 200,
+            max_carriers: 4,
         }
     }
 }
@@ -152,13 +173,27 @@ pub enum MailEvent<'a> {
         /// The ids.
         recipients: Vec<[u8; RECIPIENT_LEN]>,
     },
-    /// A link's peer is attributed.
+    /// A link is keyed but its peer is not attributed: a stranger. It may
+    /// send `Sealed` (under the tighter stranger budgets) and receive
+    /// `SealedAck`, nothing else. It is never a forwarder or a carrier, never
+    /// receives held mail, and its `SealedRecipients` is ignored and counted.
+    LinkKeyed {
+        /// The link.
+        link: LinkHandle,
+        /// The time.
+        now_ms: u64,
+    },
+    /// A link's peer is attributed. Calling it again for a keyed link
+    /// promotes it.
     LinkAttributed {
         /// The link.
         link: LinkHandle,
         /// The peer is one this node may hand envelopes to hold (a seat or a
         /// preferred peer).
         forwarder: bool,
+        /// The host's word that this peer has agreed to carry this node's
+        /// `RoomBody` envelopes.
+        carrier: bool,
         /// The time.
         now_ms: u64,
     },
@@ -187,6 +222,8 @@ pub enum MailEvent<'a> {
         recipient: [u8; RECIPIENT_LEN],
         /// The lifetime in seconds.
         ttl_s: u32,
+        /// What the envelope is for.
+        scope: SealedScope,
         /// The sealed bytes.
         bytes: Arc<[u8]>,
         /// The time.
@@ -206,14 +243,21 @@ impl fmt::Debug for MailEvent<'_> {
                 .debug_struct("LocalRecipients")
                 .field("recipients", recipients)
                 .finish(),
+            MailEvent::LinkKeyed { link, now_ms } => f
+                .debug_struct("LinkKeyed")
+                .field("link", link)
+                .field("now_ms", now_ms)
+                .finish(),
             MailEvent::LinkAttributed {
                 link,
                 forwarder,
+                carrier,
                 now_ms,
             } => f
                 .debug_struct("LinkAttributed")
                 .field("link", link)
                 .field("forwarder", forwarder)
+                .field("carrier", carrier)
                 .field("now_ms", now_ms)
                 .finish(),
             MailEvent::LinkClosed { link, now_ms } => f
@@ -235,6 +279,7 @@ impl fmt::Debug for MailEvent<'_> {
                 id,
                 recipient,
                 ttl_s,
+                scope,
                 bytes,
                 now_ms,
             } => f
@@ -242,6 +287,7 @@ impl fmt::Debug for MailEvent<'_> {
                 .field("id", id)
                 .field("recipient", recipient)
                 .field("ttl_s", ttl_s)
+                .field("scope", scope)
                 .field("bytes_len", &bytes.len())
                 .field("now_ms", now_ms)
                 .finish(),
@@ -320,7 +366,10 @@ impl fmt::Debug for MailAction {
 }
 
 struct LinkState {
+    /// Keyed but not attributed.
+    stranger: bool,
     forwarder: bool,
+    carrier: bool,
     /// Higher is more recently attributed.
     seq: u64,
     recipients: HashSet<[u8; RECIPIENT_LEN]>,
@@ -354,8 +403,21 @@ struct Out {
     recipient: [u8; RECIPIENT_LEN],
     bytes: Arc<[u8]>,
     expires_ms: u64,
+    scope: SealedScope,
     tried: Vec<LinkHandle>,
-    current: Option<Current>,
+    /// The links this envelope is out on, awaiting an ack. Empty when it is
+    /// waiting for a link. Holds more than one only for a `RoomBody`.
+    currents: Vec<Current>,
+}
+
+/// The fields of an arriving `Sealed` other than its bytes.
+#[derive(Clone, Copy)]
+struct Head {
+    id: [u8; 16],
+    recipient: [u8; RECIPIENT_LEN],
+    ttl_s: u32,
+    hops: u8,
+    scope: SealedScope,
 }
 
 /// The sealed-envelope core. See the module docs.
@@ -370,6 +432,8 @@ pub struct Mailbox {
     held_index: HashMap<[u8; 16], [u8; RECIPIENT_LEN]>,
     held_bytes: usize,
     next_expiry: Option<u64>,
+    node_window_start: u64,
+    node_window_count: u32,
     outs: Vec<Out>,
     last_now: u64,
     last_wake: Option<u64>,
@@ -419,6 +483,8 @@ impl Mailbox {
             held_index: HashMap::new(),
             held_bytes: 0,
             next_expiry: None,
+            node_window_start: 0,
+            node_window_count: 0,
             outs: Vec::new(),
             last_now: 0,
             last_wake: None,
@@ -454,6 +520,7 @@ impl Mailbox {
         let now = match &ev {
             MailEvent::LocalRecipients { .. } => self.last_now,
             MailEvent::LinkAttributed { now_ms, .. }
+            | MailEvent::LinkKeyed { now_ms, .. }
             | MailEvent::LinkClosed { now_ms, .. }
             | MailEvent::Frame { now_ms, .. }
             | MailEvent::Send { now_ms, .. }
@@ -465,18 +532,23 @@ impl Mailbox {
         let is_tick = matches!(ev, MailEvent::Tick { .. });
         match ev {
             MailEvent::LocalRecipients { recipients } => self.on_local(recipients, now, &mut out),
+            MailEvent::LinkKeyed { link, .. } => self.on_keyed(link, now),
             MailEvent::LinkAttributed {
-                link, forwarder, ..
-            } => self.on_attributed(link, forwarder, now, &mut out),
+                link,
+                forwarder,
+                carrier,
+                ..
+            } => self.on_attributed(link, (forwarder, carrier), now, &mut out),
             MailEvent::LinkClosed { link, .. } => self.on_closed(link, now, &mut out),
             MailEvent::Frame { link, frame, .. } => self.on_frame(link, frame, now, &mut out),
             MailEvent::Send {
                 id,
                 recipient,
                 ttl_s,
+                scope,
                 bytes,
                 ..
-            } => self.on_send(id, recipient, ttl_s, bytes, now, &mut out),
+            } => self.on_send((id, recipient, ttl_s, scope), bytes, now, &mut out),
             MailEvent::Tick { .. } => self.on_tick(now, &mut out),
         }
         if is_tick {
@@ -492,7 +564,7 @@ impl Mailbox {
         let mut next = self.next_expiry;
         for o in &self.outs {
             let mut t = o.expires_ms;
-            if let Some(c) = &o.current {
+            for c in &o.currents {
                 t = t.min(c.sent_ms.saturating_add(self.cfg.resend_after_ms));
             }
             next = Some(next.map_or(t, |n| n.min(t)));
@@ -510,7 +582,7 @@ impl Mailbox {
     /// Drop every held envelope whose time is up. Runs only when something
     /// is due, so an idle core pays nothing.
     fn sweep(&mut self, now: u64, out: &mut Vec<MailAction>) {
-        if !self.next_expiry.is_some_and(|t| now >= t) {
+        if self.next_expiry.is_none_or(|t| now < t) {
             return;
         }
         let mut next: Option<u64> = None;
@@ -540,12 +612,13 @@ impl Mailbox {
     }
 
     fn on_tick(&mut self, now: u64, out: &mut Vec<MailAction>) {
+        let due = self.cfg.resend_after_ms;
         let ids: Vec<[u8; 16]> = self.outs.iter().map(|o| o.id).collect();
         for id in ids {
             let Some(pos) = self.outs.iter().position(|o| o.id == id) else {
                 continue;
             };
-            let Some(o) = self.outs.get(pos) else {
+            let Some(o) = self.outs.get_mut(pos) else {
                 continue;
             };
             if o.expires_ms <= now {
@@ -556,25 +629,33 @@ impl Mailbox {
                 });
                 continue;
             }
-            let Some(c) = &o.current else { continue };
-            if now < c.sent_ms.saturating_add(self.cfg.resend_after_ms) {
-                continue;
-            }
-            if c.resent {
-                // A second silence counts as that link refusing.
-                self.refused_by_link(id, now, out);
-            } else {
-                let link = c.link;
+            let had = o.currents.len();
+            let mut resend: Vec<LinkHandle> = Vec::new();
+            o.currents.retain_mut(|c| {
+                if now < c.sent_ms.saturating_add(due) {
+                    true
+                } else if c.resent {
+                    // A second silence counts as that link refusing.
+                    false
+                } else {
+                    c.sent_ms = now;
+                    c.resent = true;
+                    resend.push(c.link);
+                    true
+                }
+            });
+            let emptied = had > 0 && o.currents.is_empty();
+            if !resend.is_empty() {
                 let frame = Self::out_frame(o, now);
-                if let Some(o) = self.outs.get_mut(pos) {
-                    if let Some(c) = o.current.as_mut() {
-                        c.sent_ms = now;
-                        c.resent = true;
-                    }
+                for link in resend {
+                    out.push(MailAction::Send {
+                        link,
+                        frame: frame.clone(),
+                    });
                 }
-                if let Some(frame) = frame {
-                    out.push(MailAction::Send { link, frame });
-                }
+            }
+            if emptied {
+                self.route_out(id, now, out);
             }
         }
     }
@@ -643,27 +724,43 @@ impl Mailbox {
         }
     }
 
+    fn on_keyed(&mut self, link: LinkHandle, now: u64) {
+        if self.links.contains_key(&link) {
+            return;
+        }
+        self.links.insert(
+            link,
+            LinkState {
+                stranger: true,
+                forwarder: false,
+                carrier: false,
+                seq: 0,
+                recipients: HashSet::new(),
+                window_start: now,
+                window_count: 0,
+            },
+        );
+    }
+
     fn on_attributed(
         &mut self,
         link: LinkHandle,
-        forwarder: bool,
+        (forwarder, carrier): (bool, bool),
         now: u64,
         out: &mut Vec<MailAction>,
     ) {
         self.next_seq = self.next_seq.saturating_add(1);
         let seq = self.next_seq;
-        let (window_start, window_count) = self
-            .links
-            .get(&link)
-            .map_or((now, 0), |l| (l.window_start, l.window_count));
         self.links.insert(
             link,
             LinkState {
+                stranger: false,
                 forwarder,
+                carrier,
                 seq,
                 recipients: HashSet::new(),
-                window_start,
-                window_count,
+                window_start: now,
+                window_count: 0,
             },
         );
         if !self.local.is_empty() {
@@ -688,8 +785,9 @@ impl Mailbox {
                 continue;
             };
             o.tried.retain(|l| *l != link);
-            if o.current.as_ref().is_some_and(|c| c.link == link) {
-                o.current = None;
+            let had = o.currents.len();
+            o.currents.retain(|c| c.link != link);
+            if had > 0 && o.currents.is_empty() {
                 self.route_out(id, now, out);
             }
         }
@@ -715,33 +813,48 @@ impl Mailbox {
     // --------------------------------------------------------- frames
 
     fn on_frame(&mut self, link: LinkHandle, frame: &Frame, now: u64, out: &mut Vec<MailAction>) {
+        let Some(stranger) = self.links.get(&link).map(|l| l.stranger) else {
+            if matches!(
+                frame,
+                Frame::Sealed { .. } | Frame::SealedAck { .. } | Frame::SealedRecipients { .. }
+            ) {
+                count(out, TOKEN_UNATTRIBUTED_LINK);
+            } else {
+                count(out, TOKEN_UNEXPECTED_FRAME);
+            }
+            return;
+        };
         match frame {
             Frame::Sealed {
                 id,
                 recipient,
                 ttl_s,
                 hops,
+                scope,
                 bytes,
             } => {
-                if !self.links.contains_key(&link) {
-                    count(out, TOKEN_UNATTRIBUTED_LINK);
-                    return;
-                }
-                self.on_sealed(link, (*id, *recipient, *ttl_s, *hops), bytes, now, out);
+                let head = Head {
+                    id: *id,
+                    recipient: *recipient,
+                    ttl_s: *ttl_s,
+                    hops: *hops,
+                    scope: *scope,
+                };
+                self.on_sealed(link, stranger, head, bytes, now, out);
             }
             Frame::SealedAck { id, status } => {
-                if !self.links.contains_key(&link) {
-                    count(out, TOKEN_UNATTRIBUTED_LINK);
-                    return;
+                if stranger {
+                    count(out, TOKEN_UNEXPECTED_FRAME);
+                } else {
+                    self.on_ack(link, *id, *status, now, out);
                 }
-                self.on_ack(link, *id, *status, now, out);
             }
             Frame::SealedRecipients { recipients } => {
-                if !self.links.contains_key(&link) {
-                    count(out, TOKEN_UNATTRIBUTED_LINK);
-                    return;
+                if stranger {
+                    count(out, TOKEN_STRANGER_RECIPIENTS);
+                } else {
+                    self.on_recipients(link, recipients, now, out);
                 }
-                self.on_recipients(link, recipients, now, out);
             }
             _ => count(out, TOKEN_UNEXPECTED_FRAME),
         }
@@ -762,36 +875,71 @@ impl Mailbox {
         }
     }
 
+    /// Charge one envelope to a link's budget and the node's. Returns the
+    /// token of the refusal when a budget is spent.
+    fn charge(&mut self, link: LinkHandle, stranger: bool, now: u64) -> Option<&'static str> {
+        let window_ms = self.cfg.window_ms;
+        let Some(ls) = self.links.get_mut(&link) else {
+            return Some(TOKEN_UNATTRIBUTED_LINK);
+        };
+        if now.saturating_sub(ls.window_start) >= window_ms {
+            ls.window_start = now;
+            ls.window_count = 0;
+        }
+        if stranger {
+            if now.saturating_sub(self.node_window_start) >= window_ms {
+                self.node_window_start = now;
+                self.node_window_count = 0;
+            }
+            if self.node_window_count >= self.cfg.stranger_per_window
+                || ls.window_count >= self.cfg.stranger_per_link_per_window
+            {
+                return Some(TOKEN_STRANGER_RATE);
+            }
+            self.node_window_count = self.node_window_count.saturating_add(1);
+        } else if ls.window_count >= self.cfg.per_link_per_window {
+            return Some(TOKEN_RATE_LIMITED);
+        }
+        ls.window_count = ls.window_count.saturating_add(1);
+        None
+    }
+
     fn on_sealed(
         &mut self,
         link: LinkHandle,
-        head: ([u8; 16], [u8; RECIPIENT_LEN], u32, u8),
+        stranger: bool,
+        head: Head,
         bytes: &Arc<[u8]>,
         now: u64,
         out: &mut Vec<MailAction>,
     ) {
-        let (id, recipient, ttl_s, hops) = head;
+        let Head {
+            id,
+            recipient,
+            ttl_s,
+            hops,
+            scope,
+        } = head;
         // 1. The rate, charged before anything else.
-        let window_ms = self.cfg.window_ms;
-        let limit = self.cfg.per_link_per_window;
-        let limited = self.links.get_mut(&link).is_none_or(|ls| {
-            if now.saturating_sub(ls.window_start) >= window_ms {
-                ls.window_start = now;
-                ls.window_count = 0;
-            }
-            if ls.window_count >= limit {
-                true
-            } else {
-                ls.window_count = ls.window_count.saturating_add(1);
-                false
-            }
-        });
-        if limited {
-            count(out, TOKEN_RATE_LIMITED);
+        if let Some(token) = self.charge(link, stranger, now) {
+            count(out, token);
             ack(out, link, id, SealedStatus::Refused);
             return;
         }
-        // 2. A duplicate is answered as before and never stored twice.
+        // 2. A stranger may hand in only a fresh `Stranger` envelope.
+        if stranger {
+            if scope == SealedScope::RoomBody {
+                count(out, TOKEN_ROOM_BODY_FROM_STRANGER);
+                ack(out, link, id, SealedStatus::Refused);
+                return;
+            }
+            if hops != 0 {
+                count(out, TOKEN_STRANGER_HOPS);
+                ack(out, link, id, SealedStatus::Refused);
+                return;
+            }
+        }
+        // 3. A duplicate is answered as before and never stored twice.
         if let Some(&delivered) = self.seen.get(&id) {
             count(out, TOKEN_DUPLICATE);
             let status = if delivered {
@@ -802,7 +950,7 @@ impl Mailbox {
             ack(out, link, id, status);
             return;
         }
-        // 3. Route.
+        // 4. Route.
         if self.local.contains(&recipient) {
             self.remember(id, true);
             count(out, TOKEN_DELIVERED);
@@ -829,10 +977,18 @@ impl Mailbox {
                     recipient,
                     ttl_s,
                     hops: hops.saturating_add(1),
+                    scope,
                     bytes: Arc::clone(bytes),
                 },
             });
             ack(out, link, id, SealedStatus::Held);
+            return;
+        }
+        if scope == SealedScope::RoomBody {
+            // A room body is never held, and a receiver never hands it to a
+            // carrier: only its sender does.
+            count(out, TOKEN_ROOM_BODY_NO_ROUTE);
+            ack(out, link, id, SealedStatus::Refused);
             return;
         }
         if self.cfg.hold {
@@ -967,6 +1123,7 @@ impl Mailbox {
                         recipient: r,
                         ttl_s: remaining_s(h.expires_ms, now),
                         hops: h.hops.saturating_add(1),
+                        scope: SealedScope::Stranger,
                         bytes: Arc::clone(&h.bytes),
                     },
                 });
@@ -982,12 +1139,24 @@ impl Mailbox {
         now: u64,
         out: &mut Vec<MailAction>,
     ) {
-        if let Some(o) = self.outs.iter().find(|o| o.id == id) {
-            if o.current.as_ref().is_some_and(|c| c.link == link) {
+        if self.outs.iter().any(|o| o.id == id) {
+            let on_link = self
+                .outs
+                .iter()
+                .any(|o| o.id == id && o.currents.iter().any(|c| c.link == link));
+            if on_link {
                 match status {
                     SealedStatus::Delivered => self.finish_out(id, SendOutcome::Delivered, out),
                     SealedStatus::Held => self.finish_out(id, SendOutcome::Held, out),
-                    SealedStatus::Refused => self.refused_by_link(id, now, out),
+                    SealedStatus::Refused => {
+                        let emptied = self.outs.iter_mut().find(|o| o.id == id).is_some_and(|o| {
+                            o.currents.retain(|c| c.link != link);
+                            o.currents.is_empty()
+                        });
+                        if emptied {
+                            self.route_out(id, now, out);
+                        }
+                    }
                 }
             }
             return;
@@ -1028,9 +1197,7 @@ impl Mailbox {
 
     fn on_send(
         &mut self,
-        id: [u8; 16],
-        recipient: [u8; RECIPIENT_LEN],
-        ttl_s: u32,
+        (id, recipient, ttl_s, scope): ([u8; 16], [u8; RECIPIENT_LEN], u32, SealedScope),
         bytes: Arc<[u8]>,
         now: u64,
         out: &mut Vec<MailAction>,
@@ -1077,71 +1244,83 @@ impl Mailbox {
             recipient,
             bytes,
             expires_ms: now.saturating_add(u64::from(ttl_s).saturating_mul(1000)),
+            scope,
             tried: Vec::new(),
-            current: None,
+            currents: Vec::new(),
         });
         self.route_out(id, now, out);
     }
 
-    fn out_frame(o: &Out, now: u64) -> Option<Frame> {
-        Some(Frame::Sealed {
+    fn out_frame(o: &Out, now: u64) -> Frame {
+        Frame::Sealed {
             id: o.id,
             recipient: o.recipient,
             ttl_s: remaining_s(o.expires_ms, now),
             hops: 0,
+            scope: o.scope,
             bytes: Arc::clone(&o.bytes),
-        })
+        }
     }
 
-    /// Choose the next link for an outstanding envelope and send on it. A
-    /// link whose peer answers for the recipient comes first; then the
-    /// forwarder attributed longest. With none left: wait if nothing was
-    /// tried yet, else `NoRoute`.
+    /// Choose the next links for an outstanding envelope and send on them.
+    ///
+    /// A `Stranger` envelope goes first to a link whose peer answers for the
+    /// recipient, else to the forwarder attributed longest, one link at a
+    /// time. With none left it waits if nothing was tried yet, else `NoRoute`.
+    ///
+    /// A `RoomBody` goes once: to a link whose peer answers for the recipient
+    /// if there is one, else to all carrier links, at most `max_carriers`. It
+    /// never waits.
     fn route_out(&mut self, id: [u8; 16], now: u64, out: &mut Vec<MailAction>) {
         let Some(o) = self.outs.iter().find(|o| o.id == id) else {
             return;
         };
-        let direct = self.link_for(&o.recipient, None, &o.tried);
-        let chosen = direct.or_else(|| {
-            self.links
+        let room = o.scope == SealedScope::RoomBody;
+        let mut targets: Vec<LinkHandle> = Vec::new();
+        if !room || o.tried.is_empty() {
+            if let Some(l) = self.link_for(&o.recipient, None, &o.tried) {
+                targets.push(l);
+            } else if room {
+                let mut c: Vec<(&LinkHandle, &LinkState)> =
+                    self.links.iter().filter(|(_, s)| s.carrier).collect();
+                c.sort_by_key(|(_, s)| s.seq);
+                targets.extend(c.into_iter().take(self.cfg.max_carriers).map(|(l, _)| *l));
+            } else if let Some((l, _)) = self
+                .links
                 .iter()
                 .filter(|(l, s)| s.forwarder && !o.tried.contains(l))
                 .min_by_key(|(_, s)| s.seq)
-                .map(|(l, _)| *l)
-        });
-        match chosen {
-            Some(link) => {
-                let frame = Self::out_frame(o, now);
-                if let Some(o) = self.outs.iter_mut().find(|o| o.id == id) {
-                    o.tried.push(link);
-                    o.current = Some(Current {
-                        link,
-                        sent_ms: now,
-                        resent: false,
-                    });
-                }
-                if let Some(frame) = frame {
-                    out.push(MailAction::Send { link, frame });
-                }
-            }
-            None => {
-                if o.tried.is_empty() {
-                    if let Some(o) = self.outs.iter_mut().find(|o| o.id == id) {
-                        o.current = None;
-                    }
-                } else {
-                    self.finish_out(id, SendOutcome::NoRoute, out);
-                }
+            {
+                targets.push(*l);
             }
         }
-    }
-
-    /// The link an envelope was on refused it, or stayed silent twice.
-    fn refused_by_link(&mut self, id: [u8; 16], now: u64, out: &mut Vec<MailAction>) {
+        if targets.is_empty() {
+            if room {
+                count(out, TOKEN_ROOM_BODY_NO_ROUTE);
+                self.finish_out(id, SendOutcome::NoRoute, out);
+            } else if !o.tried.is_empty() {
+                self.finish_out(id, SendOutcome::NoRoute, out);
+            }
+            // Otherwise it waits for a forwarder to appear.
+            return;
+        }
+        let frame = Self::out_frame(o, now);
         if let Some(o) = self.outs.iter_mut().find(|o| o.id == id) {
-            o.current = None;
+            for &link in &targets {
+                o.tried.push(link);
+                o.currents.push(Current {
+                    link,
+                    sent_ms: now,
+                    resent: false,
+                });
+            }
         }
-        self.route_out(id, now, out);
+        for link in targets {
+            out.push(MailAction::Send {
+                link,
+                frame: frame.clone(),
+            });
+        }
     }
 
     fn finish_out(&mut self, id: [u8; 16], outcome: SendOutcome, out: &mut Vec<MailAction>) {
@@ -1154,7 +1333,7 @@ impl Mailbox {
         let waiting: Vec<[u8; 16]> = self
             .outs
             .iter()
-            .filter(|o| o.current.is_none())
+            .filter(|o| o.currents.is_empty())
             .map(|o| o.id)
             .collect();
         for id in waiting {
@@ -1195,6 +1374,7 @@ mod tests {
             recipient: rid(rcpt),
             ttl_s,
             hops,
+            scope: SealedScope::Stranger,
             bytes: env(len),
         }
     }
@@ -1210,6 +1390,7 @@ mod tests {
         m.on(MailEvent::LinkAttributed {
             link,
             forwarder,
+            carrier: false,
             now_ms: now,
         })
     }
@@ -1238,6 +1419,7 @@ mod tests {
             id: eid(id),
             recipient: rid(rcpt),
             ttl_s,
+            scope: SealedScope::Stranger,
             bytes: env(10),
             now_ms: now,
         })
@@ -1583,6 +1765,7 @@ mod tests {
                 recipient: r,
                 ttl_s: 3600,
                 hops: 0,
+                scope: SealedScope::Stranger,
                 bytes: env(20),
             };
             feed(&mut m, L1, &f, 1);
@@ -1941,6 +2124,7 @@ mod tests {
             id: eid(2),
             recipient: rid(7),
             ttl_s: 60,
+            scope: SealedScope::Stranger,
             bytes: env(0),
             now_ms: 0,
         });
@@ -1964,6 +2148,397 @@ mod tests {
         assert_eq!(s[0].0, L2);
     }
 
+    // ---- strangers and scopes
+
+    fn keyed(m: &mut Mailbox, link: LinkHandle, now: u64) -> Vec<MailAction> {
+        m.on(MailEvent::LinkKeyed { link, now_ms: now })
+    }
+
+    fn attr_c(
+        m: &mut Mailbox,
+        link: LinkHandle,
+        forwarder: bool,
+        carrier: bool,
+        now: u64,
+    ) -> Vec<MailAction> {
+        m.on(MailEvent::LinkAttributed {
+            link,
+            forwarder,
+            carrier,
+            now_ms: now,
+        })
+    }
+
+    fn room(id: u16, rcpt: u8, hops: u8) -> Frame {
+        Frame::Sealed {
+            id: eid(id),
+            recipient: rid(rcpt),
+            ttl_s: 60,
+            hops,
+            scope: SealedScope::RoomBody,
+            bytes: env(8),
+        }
+    }
+
+    fn send_room(m: &mut Mailbox, id: u16, rcpt: u8, now: u64) -> Vec<MailAction> {
+        m.on(MailEvent::Send {
+            id: eid(id),
+            recipient: rid(rcpt),
+            ttl_s: 60,
+            scope: SealedScope::RoomBody,
+            bytes: env(10),
+            now_ms: now,
+        })
+    }
+
+    /// Catches a stranger's envelope being refused when it should be held,
+    /// or being given a hop it does not have.
+    #[test]
+    fn a_stranger_may_hand_in_an_envelope_and_a_holding_node_holds_it() {
+        let mut m = holder();
+        keyed(&mut m, L1, 0);
+        let a = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 1);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
+        assert_eq!(m.held_for(&rid(7)), vec![eid(1)]);
+        let mut n = Mailbox::new(MailboxConfig::default());
+        keyed(&mut n, L1, 0);
+        let a = feed(&mut n, L1, &sealed(1, 7, 60, 0, 5), 1);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+    }
+
+    /// Catches a stranger's envelope not reaching a local recipient.
+    #[test]
+    fn a_stranger_envelope_for_a_local_recipient_is_delivered() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        m.on(MailEvent::LocalRecipients {
+            recipients: vec![rid(7)],
+        });
+        keyed(&mut m, L1, 0);
+        let a = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 1);
+        assert_eq!(delivers(&a), 1);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Delivered)]);
+    }
+
+    /// Catches a stranger's envelope not being forwarded to an attributed
+    /// peer that answers for it, or being forwarded with the wrong hops.
+    #[test]
+    fn a_stranger_envelope_goes_on_to_an_attributed_peer_that_answers_for_it() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        keyed(&mut m, L1, 0);
+        attr(&mut m, L2, false, 0);
+        recips(&mut m, L2, &[7], 1);
+        let a = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 2);
+        let s = sealed_sends(&a);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].0, L2);
+        assert!(matches!(&s[0].1, Frame::Sealed { hops: 1, .. }));
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
+    }
+
+    /// Catches a stranger's envelope being handed to a forwarder that does
+    /// not answer for the recipient: a stranger never reaches another
+    /// forwarder, so a node that does not hold refuses it.
+    #[test]
+    fn a_stranger_envelope_is_never_passed_to_another_forwarder() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        keyed(&mut m, L1, 0);
+        attr(&mut m, L2, true, 0);
+        let a = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 2);
+        assert!(sealed_sends(&a).is_empty());
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+    }
+
+    /// Catches a stranger that can claim an envelope has already travelled,
+    /// to skip the budget a hop would cost.
+    #[test]
+    fn a_stranger_envelope_that_claims_a_hop_is_refused() {
+        let mut m = holder();
+        keyed(&mut m, L1, 0);
+        let a = feed(&mut m, L1, &sealed(1, 7, 60, 1, 5), 1);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert_eq!(counts(&a, TOKEN_STRANGER_HOPS), 1);
+        assert_eq!(m.held_bytes(), 0);
+    }
+
+    /// Catches a stranger link that gets the attributed budget, or a budget
+    /// that is charged after the store.
+    #[test]
+    fn a_stranger_link_has_its_own_tighter_budget() {
+        let mut m = holder();
+        keyed(&mut m, L1, 0);
+        for i in 0..4 {
+            let a = feed(&mut m, L1, &sealed(i, 7, 60, 0, 5), 1);
+            assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
+        }
+        let a = feed(&mut m, L1, &sealed(4, 7, 60, 0, 5), 2);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert_eq!(counts(&a, TOKEN_STRANGER_RATE), 1);
+        assert_eq!(m.held_for(&rid(7)).len(), 4);
+        let a = feed(&mut m, L1, &sealed(5, 7, 60, 0, 5), 60_001);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
+    }
+
+    /// Catches many stranger links each staying under its own budget while
+    /// together they fill the node.
+    #[test]
+    fn all_stranger_links_together_share_a_node_wide_budget() {
+        let mut m = Mailbox::new(MailboxConfig {
+            hold: true,
+            stranger_per_window: 5,
+            ..MailboxConfig::default()
+        });
+        for l in 1..=4u64 {
+            keyed(&mut m, LinkHandle(l), 0);
+        }
+        let mut held = 0;
+        let mut refused = 0;
+        for i in 0..8u16 {
+            let link = LinkHandle(u64::from(i % 4) + 1);
+            let a = feed(&mut m, link, &sealed(i, 7, 60, 0, 5), 1);
+            match acks(&a)[0].1 {
+                SealedStatus::Held => held += 1,
+                SealedStatus::Refused => {
+                    refused += 1;
+                    assert_eq!(counts(&a, TOKEN_STRANGER_RATE), 1);
+                }
+                SealedStatus::Delivered => panic!("delivered"),
+            }
+        }
+        assert_eq!((held, refused), (5, 3));
+        // An attributed link is not charged to the stranger budget.
+        attr(&mut m, L3, false, 2);
+        let a = feed(&mut m, L3, &sealed(100, 7, 60, 0, 5), 3);
+        assert_eq!(acks(&a), vec![(L3, SealedStatus::Held)]);
+    }
+
+    /// Catches a stranger that can tell this node which recipients it answers
+    /// for, and so pull held mail or become a route.
+    #[test]
+    fn a_strangers_recipients_frame_is_ignored_and_counted() {
+        let mut m = holder();
+        attr(&mut m, L1, false, 0);
+        keyed(&mut m, L2, 0);
+        feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 1);
+        let a = recips(&mut m, L2, &[7], 2);
+        assert_eq!(counts(&a, TOKEN_STRANGER_RECIPIENTS), 1);
+        assert!(sealed_sends(&a).is_empty());
+        // And it is no route for a later envelope.
+        let a = feed(&mut m, L1, &sealed(2, 7, 60, 0, 5), 3);
+        assert!(sealed_sends(&a).is_empty());
+        assert_eq!(m.held_for(&rid(7)).len(), 2);
+    }
+
+    /// Catches a stranger link that is announced to, sent held mail, treated
+    /// as a forwarder for this node's own sends, or believed when it acks.
+    #[test]
+    fn a_stranger_link_receives_acks_only() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        m.on(MailEvent::LocalRecipients {
+            recipients: vec![rid(9)],
+        });
+        let a = keyed(&mut m, L1, 0);
+        assert!(a.iter().all(|x| !matches!(x, MailAction::Send { .. })));
+        let a = send_ev(&mut m, 1, 7, 60, 1);
+        assert!(sealed_sends(&a).is_empty());
+        assert_eq!(m.outstanding(), 1);
+        let a = feed(&mut m, L1, &ack_frame(1, SealedStatus::Delivered), 2);
+        assert_eq!(counts(&a, TOKEN_UNEXPECTED_FRAME), 1);
+        assert_eq!(m.outstanding(), 1);
+    }
+
+    /// Catches a keyed link that is not promoted when it is attributed.
+    #[test]
+    fn a_keyed_link_becomes_a_peer_when_it_is_attributed() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        keyed(&mut m, L1, 0);
+        attr(&mut m, L1, true, 1);
+        let a = recips(&mut m, L1, &[7], 2);
+        assert_eq!(counts(&a, TOKEN_STRANGER_RECIPIENTS), 0);
+        let a = send_ev(&mut m, 1, 7, 60, 3);
+        assert_eq!(sealed_sends(&a)[0].0, L1);
+        // Keying an attributed link does not demote it.
+        keyed(&mut m, L1, 4);
+        let a = recips(&mut m, L1, &[8], 5);
+        assert_eq!(counts(&a, TOKEN_STRANGER_RECIPIENTS), 0);
+    }
+
+    /// Catches a room body accepted from a stranger.
+    #[test]
+    fn a_room_body_from_a_stranger_link_is_refused() {
+        let mut m = holder();
+        m.on(MailEvent::LocalRecipients {
+            recipients: vec![rid(7)],
+        });
+        keyed(&mut m, L1, 0);
+        let a = feed(&mut m, L1, &room(1, 7, 0), 1);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert_eq!(counts(&a, TOKEN_ROOM_BODY_FROM_STRANGER), 1);
+        assert_eq!(delivers(&a), 0);
+    }
+
+    /// Catches a room body that is held, even by a node that holds.
+    #[test]
+    fn a_room_body_with_no_route_is_refused_and_never_held() {
+        let mut m = holder();
+        attr(&mut m, L1, false, 0);
+        let a = feed(&mut m, L1, &room(1, 7, 0), 1);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert_eq!(m.held_bytes(), 0);
+        assert_eq!(m.recipients_held_for(), 0);
+        // And a later answering peer is not sent it from a mailbox.
+        attr(&mut m, L2, false, 2);
+        let a = recips(&mut m, L2, &[7], 3);
+        assert!(sealed_sends(&a).is_empty());
+    }
+
+    /// Catches a room body a node answers for not being delivered, or being
+    /// forwarded to a peer that answers for it with the wrong scope or hops.
+    #[test]
+    fn a_room_body_is_delivered_locally_or_forwarded_to_an_answering_peer() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        m.on(MailEvent::LocalRecipients {
+            recipients: vec![rid(7)],
+        });
+        attr(&mut m, L1, false, 0);
+        attr(&mut m, L2, false, 0);
+        recips(&mut m, L2, &[8], 1);
+        let a = feed(&mut m, L1, &room(1, 7, 0), 2);
+        assert_eq!(delivers(&a), 1);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Delivered)]);
+        let a = feed(&mut m, L1, &room(2, 8, 0), 3);
+        let s = sealed_sends(&a);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].0, L2);
+        assert!(matches!(
+            &s[0].1,
+            Frame::Sealed {
+                hops: 1,
+                scope: SealedScope::RoomBody,
+                ..
+            }
+        ));
+    }
+
+    /// Catches a carrier that hands a room body on to another carrier.
+    #[test]
+    fn a_carrier_does_not_pass_a_room_body_to_another_carrier() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        attr_c(&mut m, L1, false, true, 0);
+        attr_c(&mut m, L2, false, true, 0);
+        attr_c(&mut m, L3, true, true, 0);
+        let a = feed(&mut m, L1, &room(1, 7, 0), 1);
+        assert!(sealed_sends(&a).is_empty());
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+    }
+
+    /// Catches a room body that waits for a link, or goes to a forwarder
+    /// that is not a carrier.
+    #[test]
+    fn a_room_body_send_with_no_peer_or_carrier_is_no_route_at_once() {
+        let mut m = holder();
+        let a = send_room(&mut m, 1, 7, 0);
+        assert_eq!(outcomes(&a), vec![SendOutcome::NoRoute]);
+        assert_eq!(counts(&a, TOKEN_ROOM_BODY_NO_ROUTE), 1);
+        attr_c(&mut m, L1, true, false, 1);
+        let a = send_room(&mut m, 2, 7, 2);
+        assert_eq!(outcomes(&a), vec![SendOutcome::NoRoute]);
+        assert!(sealed_sends(&a).is_empty());
+        assert_eq!(m.outstanding(), 0);
+    }
+
+    /// Catches a room body sent to carriers when a peer answers for it, or to
+    /// more than the carrier bound.
+    #[test]
+    fn a_room_body_goes_to_an_answering_peer_else_to_at_most_four_carriers() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        for l in 1..=6u64 {
+            attr_c(&mut m, LinkHandle(l), false, true, 0);
+        }
+        let a = send_room(&mut m, 1, 7, 1);
+        let s = sealed_sends(&a);
+        assert_eq!(s.len(), 4);
+        assert!(s.iter().all(|(_, f)| matches!(
+            f,
+            Frame::Sealed {
+                hops: 0,
+                scope: SealedScope::RoomBody,
+                ..
+            }
+        )));
+        let mut links: Vec<u64> = s.iter().map(|(l, _)| l.0).collect();
+        links.sort_unstable();
+        assert_eq!(links, vec![1, 2, 3, 4]);
+        // With an answering peer, only that peer.
+        let mut m = Mailbox::new(MailboxConfig::default());
+        attr_c(&mut m, L1, false, true, 0);
+        attr(&mut m, L2, false, 0);
+        recips(&mut m, L2, &[7], 1);
+        let a = send_room(&mut m, 1, 7, 2);
+        let s = sealed_sends(&a);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].0, L2);
+    }
+
+    /// Catches a room body that is refused by every carrier not reporting
+    /// `NoRoute`, and one `Held` ack not finishing it.
+    #[test]
+    fn a_room_body_send_ends_on_the_first_held_or_when_every_carrier_refuses() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        attr_c(&mut m, L1, false, true, 0);
+        attr_c(&mut m, L2, false, true, 1);
+        send_room(&mut m, 1, 7, 2);
+        let a = feed(&mut m, L1, &ack_frame(1, SealedStatus::Refused), 3);
+        assert!(outcomes(&a).is_empty());
+        assert_eq!(m.outstanding(), 1);
+        let a = feed(&mut m, L2, &ack_frame(1, SealedStatus::Refused), 4);
+        assert_eq!(outcomes(&a), vec![SendOutcome::NoRoute]);
+        assert_eq!(m.outstanding(), 0);
+        send_room(&mut m, 2, 7, 5);
+        let a = feed(&mut m, L2, &ack_frame(2, SealedStatus::Held), 6);
+        assert_eq!(outcomes(&a), vec![SendOutcome::Held]);
+        assert_eq!(m.outstanding(), 0);
+    }
+
+    /// Catches a recipient that gets a room body twice when two carriers each
+    /// pass a copy, and a carrier that does not forward to the recipient.
+    #[test]
+    fn a_room_body_sent_over_two_carriers_reaches_the_recipient_once() {
+        const S: usize = 0;
+        const C1: usize = 1;
+        const C2: usize = 2;
+        const RC: usize = 3;
+        let mut net = Net::new(vec![
+            MailboxConfig::default(),
+            MailboxConfig::default(),
+            MailboxConfig::default(),
+            MailboxConfig::default(),
+        ]);
+        net.run(
+            RC,
+            MailEvent::LocalRecipients {
+                recipients: vec![rid(7)],
+            },
+        );
+        net.connect_full(C1, 1, (false, false), RC, 1, (false, false), 0);
+        net.connect_full(C2, 1, (false, false), RC, 2, (false, false), 0);
+        net.connect_full(S, 1, (false, true), C1, 2, (false, false), 0);
+        net.connect_full(S, 2, (false, true), C2, 2, (false, false), 0);
+        net.run(
+            S,
+            MailEvent::Send {
+                id: eid(1),
+                recipient: rid(7),
+                ttl_s: 60,
+                scope: SealedScope::RoomBody,
+                bytes: env(20),
+                now_ms: 100,
+            },
+        );
+        assert_eq!(net.delivered[RC], vec![eid(1)]);
+        assert_eq!(net.outcomes[S].len(), 1);
+        assert_eq!(net.nodes[C1].held_bytes() + net.nodes[C2].held_bytes(), 0);
+    }
+
     // ---- debug
 
     /// Catches a `Debug` that prints envelope bytes anywhere in the core.
@@ -1977,6 +2552,7 @@ mod tests {
             recipient: rid(7),
             ttl_s: 60,
             hops: 0,
+            scope: SealedScope::Stranger,
             bytes: Arc::clone(&bytes),
         };
         let ev = MailEvent::Frame {
@@ -2027,6 +2603,7 @@ mod tests {
 
         fn run(&mut self, node: usize, ev: MailEvent<'_>) {
             if let MailEvent::LinkAttributed { now_ms, .. }
+            | MailEvent::LinkKeyed { now_ms, .. }
             | MailEvent::LinkClosed { now_ms, .. }
             | MailEvent::Frame { now_ms, .. }
             | MailEvent::Send { now_ms, .. }
@@ -2063,6 +2640,7 @@ mod tests {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn connect(
             &mut self,
             a: usize,
@@ -2073,6 +2651,21 @@ mod tests {
             b_fwd: bool,
             now: u64,
         ) {
+            self.connect_full(a, la, (a_fwd, false), b, lb, (b_fwd, false), now);
+        }
+
+        /// Connect two nodes; each side gives (forwarder, carrier) for its peer.
+        #[allow(clippy::too_many_arguments)]
+        fn connect_full(
+            &mut self,
+            a: usize,
+            la: u64,
+            (a_fwd, a_car): (bool, bool),
+            b: usize,
+            lb: u64,
+            (b_fwd, b_car): (bool, bool),
+            now: u64,
+        ) {
             self.wires.insert((a, LinkHandle(la)), (b, LinkHandle(lb)));
             self.wires.insert((b, LinkHandle(lb)), (a, LinkHandle(la)));
             self.run(
@@ -2080,6 +2673,7 @@ mod tests {
                 MailEvent::LinkAttributed {
                     link: LinkHandle(la),
                     forwarder: a_fwd,
+                    carrier: a_car,
                     now_ms: now,
                 },
             );
@@ -2088,6 +2682,7 @@ mod tests {
                 MailEvent::LinkAttributed {
                     link: LinkHandle(lb),
                     forwarder: b_fwd,
+                    carrier: b_car,
                     now_ms: now,
                 },
             );
@@ -2131,6 +2726,7 @@ mod tests {
                 id: eid(1),
                 recipient: rid(7),
                 ttl_s: 600,
+                scope: SealedScope::Stranger,
                 bytes: env(100),
                 now_ms: 1_000,
             },
@@ -2165,6 +2761,7 @@ mod tests {
                 id: eid(1),
                 recipient: rid(7),
                 ttl_s: 3600,
+                scope: SealedScope::Stranger,
                 bytes: env(100),
                 now_ms: 1_000,
             },
@@ -2217,6 +2814,7 @@ mod tests {
                 id: eid(5),
                 recipient: rid(7),
                 ttl_s: 60,
+                scope: SealedScope::Stranger,
                 bytes: env(10),
                 now_ms: 200,
             },
