@@ -215,6 +215,28 @@ envelope, typed messages, replication and gate chain are deleted whole. First re
 plain: each side advertises its feed to a peer from a cursor, filtered by the store's answer. A
 range fingerprint to avoid re-advertising after a restart is owed, not day one.
 
+### 5.1a Rulings of the night of 2026-11-29 that change day one
+
+- **Calls are day one** (the steward, first-hand to the Constitution and the server). The call
+  plane returns in 47.0: bindings, chunks, per-chunk signatures, pacing and the revised budget
+  controller, the relay tree, and an unreliable datagram path on the link layer.
+- **No MLS anywhere on day one.** A room key is 32 random bytes named (community, minter, epoch)
+  and reaches each member device as a `key_grant:epoch:v1` row. The epoch is a room-level counter
+  the host supplies. There is a mint on every roster change, admission and removal alike.
+- **Chat body:** `epoch`, `minter`, `sealed` (nonce, ciphertext, tag). Per-author content key by
+  HKDF over the room key with Verify's room info; AES-256-GCM. The label `CEG-chat-body/1` is
+  the suite. The host builds the associated data and picks the key when two mints are concurrent.
+- **A call stands on the room key:** stream key = HKDF(room key, `CEG-stream-dek/1`, room group
+  id, minter, epoch, stream id). The binding's bytes do not change. The member check is the
+  store's roster answer.
+- **Edge carries four things:** rows; the device-join request; the sealed envelope, with a
+  forwarder mailbox bounded to the hour (private-room invitations ride it and are never rows);
+  and a call's realtime plane.
+- **Ownership:** edge owns room cryptography (`rooms`: mint, grant, install, seal, open, stream
+  key) and builds no row; persist owns every row producer; the server signs and wires.
+- Two known answers are owed to the Constitution for the genesis bake: the chat body suite and
+  the stream key.
+
 ### 5.2 What returns before the 47.0 tag, and in what order
 
 Steward, 2026-11-29: every feature comes back. Revision 1 deleted them with the old driver; they
