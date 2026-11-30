@@ -1451,7 +1451,12 @@ fn hello_rows(statements: Vec<HelloStatement>) -> Vec<(RowId, Arc<[u8]>)> {
 fn allowed_unattributed(f: &Frame) -> bool {
     matches!(
         f,
-        Frame::Hello { .. } | Frame::Request { .. } | Frame::Response { .. }
+        Frame::Hello { .. }
+            | Frame::Request { .. }
+            | Frame::Response { .. }
+            // A stranger's sealed envelope: the mailbox core decides, and
+            // never `SealedAck` or `SealedRecipients`.
+            | Frame::Sealed { .. }
     )
 }
 
