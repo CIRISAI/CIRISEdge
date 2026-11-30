@@ -166,6 +166,10 @@ const MAIL_CMDS: usize = 256;
 /// Accord items one link may have waiting for its worker (the window's own
 /// bound is smaller).
 const ACCORD_INTAKE_QUEUE: usize = 256;
+/// How often an accord item the store's door is waiting on is tried again.
+const ACCORD_RETRY: Duration = Duration::from_millis(500);
+/// Timed passes before an item still waiting is dropped, counted.
+const ACCORD_RETRY_PASSES: u32 = 20;
 /// Frames other senders may queue on a link behind its accord set.
 const OUTBOUND_GATE: usize = 256;
 const SHAPE_CMDS: usize = 1_024;
@@ -2301,19 +2305,59 @@ async fn accord_intake_unattributed(
 /// worker ends with the link's queue.
 async fn accord_worker(sh: Arc<Shared>, link: LinkHandle, mut rx: mpsc::Receiver<AccordItem>) {
     let mut waiting: Vec<AccordItem> = Vec::new();
-    while let Some(item) = rx.recv().await {
-        if accord_intake_unattributed(Arc::clone(&sh), link, item.clone(), true).await {
-            waiting.push(item);
-            continue;
-        }
-        // Progress: what was waiting may be admissible now.
-        let mut still = Vec::new();
-        for w in waiting.drain(..) {
-            if accord_intake_unattributed(Arc::clone(&sh), link, w.clone(), false).await {
-                still.push(w);
+    let mut passes = 0u32;
+    loop {
+        // With items waiting the worker also wakes on a timer, so a bundle
+        // that is the LAST item of the set is tried again without another
+        // item having to arrive.
+        let item = if waiting.is_empty() {
+            match rx.recv().await {
+                Some(i) => Some(i),
+                None => return,
             }
+        } else {
+            tokio::select! {
+                i = rx.recv() => match i {
+                    Some(i) => Some(i),
+                    None => return,
+                },
+                () = tokio::time::sleep(ACCORD_RETRY) => None,
+            }
+        };
+        let progressed = match item {
+            Some(item) => {
+                if accord_intake_unattributed(Arc::clone(&sh), link, item.clone(), true).await {
+                    waiting.push(item);
+                    false
+                } else {
+                    true
+                }
+            }
+            None => {
+                passes += 1;
+                true
+            }
+        };
+        if progressed && !waiting.is_empty() {
+            let mut still = Vec::new();
+            for w in waiting.drain(..) {
+                if accord_intake_unattributed(Arc::clone(&sh), link, w.clone(), false).await {
+                    still.push(w);
+                }
+            }
+            waiting = still;
         }
-        waiting = still;
+        if passes >= ACCORD_RETRY_PASSES && !waiting.is_empty() {
+            sh.rec.count_by(
+                "mesh_accord_waiting_dropped",
+                Scope::Link(link),
+                waiting.len() as u64,
+            );
+            waiting.clear();
+        }
+        if waiting.is_empty() {
+            passes = 0;
+        }
     }
 }
 
