@@ -18,6 +18,7 @@ pub mod keys;
 pub mod link;
 pub mod mailbox;
 pub mod media;
+pub mod metrics;
 pub mod node;
 pub mod pace;
 pub mod pairing_code;
@@ -31,4 +32,5 @@ pub mod seal;
 pub mod shape;
 pub mod stall;
 
+pub use metrics::{Scope, TelemetryEvent};
 pub use node::{Mesh, MeshConfig, MeshHandle};

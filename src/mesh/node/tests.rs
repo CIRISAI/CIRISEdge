@@ -111,6 +111,11 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     }
 }
 
+/// `at` already holds the route of `of`.
+fn know(at: &Spec, of: &Spec) {
+    at.store.set_node_route(of.me.clone(), of.route.clone());
+}
+
 /// `at` learns the route of `of` when it applies of's route row.
 fn learn(at: &Spec, of: &Spec) {
     at.store.route_on_apply(
@@ -200,7 +205,7 @@ async fn put(s: &Spec, m: &MeshHandle, bytes: &[u8]) {
 }
 
 fn refusals(m: &MeshHandle) -> u64 {
-    m.metrics_snapshot()
+    m.metrics_totals()
         .iter()
         .filter(|(k, _)| k.contains("refus"))
         .map(|(_, v)| *v)
@@ -298,7 +303,7 @@ async fn node_three_nodes_rows_audiences_and_held_rows_converge_without_refusals
     assert!(!holds(b, b"row-two").await);
 
     for m in [&t.ma, &t.mb, &t.mc] {
-        assert_eq!(refusals(m), 0, "{:?}", m.metrics_snapshot());
+        assert_eq!(refusals(m), 0, "{:?}", m.metrics_totals());
     }
     for s in [a, b, c] {
         assert_eq!(s.store.counters().refused, 0);
@@ -343,11 +348,11 @@ async fn node_a_dropped_link_is_redialled_and_the_exchange_still_converges() {
             holds(&t.c, r).await,
             "at b {at_b:?} at c {at_c:?} missing {}\nA {:?}\n{:?}\nB {:?}\n{:?}\nC {:?}\n{:?}",
             String::from_utf8_lossy(r),
-            t.ma.metrics_snapshot(),
+            t.ma.metrics_totals(),
             t.ma.peers(),
-            t.mb.metrics_snapshot(),
+            t.mb.metrics_totals(),
             t.mb.peers(),
-            t.mc.metrics_snapshot(),
+            t.mc.metrics_totals(),
             t.mc.peers()
         );
     }
@@ -608,7 +613,7 @@ async fn node_metrics_sum_every_layer() {
     let t = three().await;
     put(&t.a, &t.ma, b"metric-row").await;
     eventually("c holds it", || async { holds(&t.c, b"metric-row").await }).await;
-    let m = t.mb.metrics_snapshot();
+    let m = t.mb.metrics_totals();
     assert!(
         m.get("mesh_peer_apply_admitted").copied().unwrap_or(0) >= 1,
         "{m:?}"
@@ -620,4 +625,159 @@ async fn node_metrics_sum_every_layer() {
     for m in [t.ma, t.mb, t.mc] {
         m.shutdown(Duration::from_secs(2)).await;
     }
+}
+
+struct BadSigner;
+
+impl RequestSigner for BadSigner {
+    fn sign(&self, _preimage: &[u8]) -> Result<Vec<u8>, &'static str> {
+        Ok(vec![7; 32])
+    }
+}
+
+fn scoped(m: &MeshHandle, token: &str) -> Vec<(Scope, u64)> {
+    m.metrics_snapshot()
+        .into_iter()
+        .filter(|((t, _), _)| *t == token)
+        .map(|((_, s), n)| (s, n))
+        .collect()
+}
+
+async fn drain(rx: &mut mpsc::Receiver<TelemetryEvent>, token: &str) -> Vec<TelemetryEvent> {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut out = vec![];
+    while let Ok(e) = rx.try_recv() {
+        if e.token == token {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Would catch a refusal that is counted under the node or the wrong scope,
+/// or streamed twice: a bad proof on an attributed link is one count under its
+/// peer and one event.
+#[tokio::test]
+async fn node_a_refusal_on_an_attributed_link_is_counted_under_its_peer_and_streamed_once() {
+    let net = MemNet::new(11);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
+    ca.signer = Arc::new(BadSigner);
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = start(&b, vec![]).await;
+    let mut ev = mb.events().unwrap();
+    assert!(mb.events().is_none());
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    let r = ma
+        .request(
+            b.dest,
+            &b.me.to_string(),
+            2,
+            vec![],
+            Duration::from_millis(800),
+        )
+        .await;
+    assert!(matches!(r, Err(MeshError::Timeout)));
+    let got = drain(&mut ev, "mesh_request_bad_proof").await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].scope, Scope::Peer(a.me.clone()));
+    assert_eq!(
+        scoped(&mb, "mesh_request_bad_proof"),
+        vec![(Scope::Peer(a.me.clone()), 1)]
+    );
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a stranger's refusal that names a peer: it carries the link
+/// handle only.
+#[tokio::test]
+async fn node_a_refusal_on_an_unattributed_link_carries_the_link_and_no_peer() {
+    let net = MemNet::new(12);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    let mb = start(&b, vec![]).await;
+    let mut cs = config(&s, s.layer.clone(), vec![]);
+    cs.signer = Arc::new(BadSigner);
+    let ms = Mesh::start(cs).await.unwrap();
+    let mut ev = mb.events().unwrap();
+    let r = ms
+        .request(b.dest, &b.me.to_string(), 2, vec![], Duration::from_secs(2))
+        .await;
+    assert!(matches!(r, Err(MeshError::Timeout)), "{r:?}");
+    let got = drain(&mut ev, "mesh_request_bad_proof").await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(matches!(got[0].scope, Scope::Link(_)), "{:?}", got[0]);
+    let sc = scoped(&mb, "mesh_request_bad_proof");
+    assert_eq!(sc.len(), 1);
+    assert!(matches!(sc[0].0, Scope::Link(_)));
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a refusal stream that slows the transport: 10,000 refusals
+/// with nobody reading drop events, and replication still flows.
+#[tokio::test]
+async fn node_a_slow_reader_loses_events_and_never_slows_a_link() {
+    let net = MemNet::new(13);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    for _ in 0..10_000 {
+        mb.sh
+            .rec
+            .count("mesh_request_bad_proof", Scope::Peer(a.me.clone()));
+    }
+    put(&a, &ma, b"after-the-flood").await;
+    eventually("b holds the row", || async {
+        holds(&b, b"after-the-flood").await
+    })
+    .await;
+    let totals = mb.metrics_totals();
+    assert_eq!(totals["mesh_request_bad_proof"], 10_000);
+    assert!(totals["mesh_telemetry_events_dropped"] >= 10_000 - 1_024 - 8);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a table that grows without bound or loses a node counter when
+/// full: 10,000 link scopes stay inside the cap and fold into the node.
+#[tokio::test]
+async fn node_the_telemetry_table_holds_its_bound_and_folds_closed_links() {
+    use crate::mesh::metrics::{Recorder, FOLD_AFTER_MS, TABLE_CAP};
+    let clock = Arc::new(ManualClock::new(0));
+    let rec = Recorder::new(clock.clone());
+    for i in 0..10_000u64 {
+        rec.count("mesh_request_rate_link", Scope::Link(LinkHandle(i)));
+    }
+    assert!(rec.entries() <= TABLE_CAP);
+    let t = rec.totals();
+    assert_eq!(t["mesh_request_rate_link"], 10_000);
+    assert!(t["mesh_telemetry_scope_folded"] > 0);
+    // A node-scope token is still counted when the link scopes are full.
+    rec.count("mesh_node_dial_failed", Scope::Node);
+    assert_eq!(rec.totals()["mesh_node_dial_failed"], 1);
+    // A closed link folds into the node after the delay, not before.
+    let rec = Recorder::new(clock.clone());
+    rec.count("mesh_peer_x", Scope::Link(LinkHandle(1)));
+    rec.link_closed(LinkHandle(1));
+    clock.advance(FOLD_AFTER_MS - 1);
+    assert!(rec
+        .snapshot()
+        .contains_key(&("mesh_peer_x", Scope::Link(LinkHandle(1)))));
+    clock.advance(1);
+    let s = rec.snapshot();
+    assert_eq!(s.get(&("mesh_peer_x", Scope::Node)), Some(&1));
+    assert!(!s.contains_key(&("mesh_peer_x", Scope::Link(LinkHandle(1)))));
 }

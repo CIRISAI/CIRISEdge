@@ -142,14 +142,33 @@ impl Default for AdmittedWake {
 
 /// Named counters. The surviving telemetry module has no per-token counter
 /// hook, so the driver keeps its own and exposes a snapshot.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Counters {
     inner: Mutex<BTreeMap<&'static str, u64>>,
+    sink: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for Counters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Counters").finish_non_exhaustive()
+    }
 }
 
 impl Counters {
+    /// Counters that also hand every count to `sink`, so a caller can add the
+    /// scope it knows.
+    pub fn forwarding(sink: Arc<dyn Fn(&'static str) + Send + Sync>) -> Self {
+        Self {
+            inner: Mutex::new(BTreeMap::new()),
+            sink: Some(sink),
+        }
+    }
+
     /// Add one to `token`.
     pub fn add(&self, token: &'static str) {
+        if let Some(s) = &self.sink {
+            s(token);
+        }
         let mut g = self
             .inner
             .lock()
