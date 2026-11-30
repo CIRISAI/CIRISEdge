@@ -9,6 +9,7 @@ pub mod call;
 pub mod direct;
 pub mod hidden;
 pub mod mailbox;
+pub mod onion;
 pub mod pacer;
 pub mod pairing;
 pub mod replication_counters;

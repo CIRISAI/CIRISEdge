@@ -85,6 +85,15 @@ pub const FILE_TOO_LARGE: &str = "onion_file_too_large";
 /// The relay set is not known yet: the store port's `onion_relays` waits.
 /// A wait, not a refusal.
 pub const RELAY_SET_WAITING: &str = "onion_relay_set_waiting";
+/// The store's relay set is over the tier's bound
+/// (`crate::mesh::wire::onion::MAX_RELAY_FACTS`); the last set is kept.
+pub const RELAY_SET_TOO_LARGE: &str = "onion_relay_set_too_large";
+/// The store took a publication from the exit.
+pub const EXIT_ADMITTED: &str = "onion_exit_admitted";
+/// The store refused a publication from the exit.
+pub const EXIT_REFUSED: &str = "onion_exit_refused";
+/// The store reported damage while taking a publication from the exit.
+pub const EXIT_STORE_CORRUPT: &str = "onion_exit_store_corrupt";
 
 /// Below this many answering relays in some layer the client says the
 /// anonymity set is small (CC 5.4.6 items 4 and 8). Not a refusal.
