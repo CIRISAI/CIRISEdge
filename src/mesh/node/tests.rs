@@ -819,3 +819,140 @@ async fn node_the_hosts_gate_verdict_is_read_by_the_door() {
     ms.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
+
+fn is_miss(f: &Frame) -> bool {
+    matches!(f, Frame::Miss { .. })
+}
+
+fn miss() -> Frame {
+    Frame::Miss {
+        ids: vec![],
+        retry_after_ms: 0,
+    }
+}
+
+async fn next_link(rx: &mut mpsc::Receiver<LinkOut>) -> AttributedLink {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("a link event in time")
+            .expect("the stream is open");
+        if let LinkOut::Up(u) = ev {
+            return *u;
+        }
+    }
+}
+
+/// Would catch a link stream that is not wired or hands over no media: each
+/// attributed link comes up once with its frame sender, its path and its
+/// media endpoint, a datagram crosses, and the link goes down once.
+#[tokio::test]
+async fn node_the_link_stream_hands_over_each_attributed_link_with_its_media() {
+    let net = MemNet::new(41);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    let mut la = ma.links().unwrap();
+    let mut lb = mb.links().unwrap();
+    assert!(ma.links().is_none());
+    let mut ua = next_link(&mut la).await;
+    let mut ub = next_link(&mut lb).await;
+    assert_eq!(ua.peer, b.me);
+    assert_eq!(ub.peer, a.me);
+    assert_eq!(ua.path, PathKind::Unknown);
+    assert!(ua.link_id.is_some() && ua.link_id == ub.link_id);
+    let (send_side, recv_side) = (ua.media.take().unwrap(), ub.media.as_mut().unwrap());
+    send_side.port.try_send(b"hello-media").unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(10), recv_side.inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.bytes, b"hello-media");
+    // The shared seal's phase watch and hop keys are reachable.
+    let _ = recv_side.seal.phase_watch();
+    let _ = recv_side.seal.hop_keys();
+    // Closing the link reports it down once.
+    a.layer.close(ua.link).await;
+    let down = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(LinkOut::Down { peer, link }) = la.recv().await {
+                if link == ua.link {
+                    return peer;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(down, b.me);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a demultiplexer that sends a consumer's kind to replication,
+/// lets a full consumer stall replication, or leaves a gone consumer
+/// uncounted.
+#[tokio::test]
+async fn node_frames_route_to_their_consumer_and_a_full_one_does_not_delay_replication() {
+    let net = MemNet::new(42);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    let mut la = ma.links().unwrap();
+    let mut slow = mb
+        .register_consumer(ConsumerSpec {
+            name: "miss-slow",
+            accepts: is_miss,
+            capacity: 1,
+            when_full: WhenFull::Drop,
+        })
+        .unwrap();
+    assert!(matches!(
+        mb.register_consumer(ConsumerSpec {
+            name: "miss-slow",
+            accepts: is_miss,
+            capacity: 1,
+            when_full: WhenFull::Drop,
+        }),
+        Err(MeshError::ConsumerExists)
+    ));
+    let ua = next_link(&mut la).await;
+    // The frame reaches the consumer, marked with its peer, and not
+    // replication.
+    ua.frames_out.send(miss()).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(10), slow.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.peer, Some(a.me.clone()));
+    assert!(!mb.metrics_totals().contains_key("mesh_miss_received"));
+    // Flood the consumer past its queue (nobody reads it) and replicate a
+    // row meanwhile: it arrives, and the overflow is counted.
+    for _ in 0..50 {
+        ua.frames_out.send(miss()).await.unwrap();
+    }
+    put(&a, &ma, b"through-the-flood").await;
+    eventually("b holds the row", || async {
+        holds(&b, b"through-the-flood").await
+    })
+    .await;
+    assert!(mb.metrics_totals()["mesh_node_consumer_full"] >= 40);
+    // A consumer that is gone is counted and forgotten; replication then
+    // owns the kind again.
+    drop(slow);
+    ua.frames_out.send(miss()).await.unwrap();
+    eventually("the gone consumer is counted", || async {
+        mb.metrics_totals()
+            .get("mesh_peer_no_consumer")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    })
+    .await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
