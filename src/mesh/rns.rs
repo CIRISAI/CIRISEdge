@@ -127,7 +127,13 @@ pub struct RnsConfig {
     /// IFAC options. `listen` and `bootstrap` are conveniences that expand
     /// to plain TCP entries ahead of these.
     pub interfaces: Vec<InterfaceConfig>,
-    /// A link with no traffic for this long is closed.
+    /// A link with no traffic for this long is closed. Default 900 s.
+    ///
+    /// Invariant: this must exceed the longest application keepalive
+    /// interval (replication's re-advertise maximum, 600 s), with margin for
+    /// the reaper's second observation; [`idle_timeout_covers`] checks it. The
+    /// transport's own keepalives are NOT traffic here, so an alive but unused
+    /// link is still reaped.
     pub idle_timeout: Duration,
     /// How long a dial waits for the link when a path to the peer is held.
     pub dial_timeout_with_path: Duration,
@@ -291,7 +297,7 @@ impl RnsConfig {
             listen: Vec::new(),
             bootstrap: Vec::new(),
             interfaces: Vec::new(),
-            idle_timeout: Duration::from_mins(5),
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
             dial_timeout_with_path: Duration::from_secs(30),
             dial_timeout_no_path: Duration::from_secs(5),
             path_seek_budget: Duration::from_secs(3),
@@ -664,10 +670,6 @@ struct Inner {
     /// The largest fragment cut so far, for the guard's witness.
     largest_fragment: AtomicUsize,
     stall: LinkStallGuard,
-    /// What this node last announced: re-sent when an interface comes up.
-    last_announce: Mutex<Option<Vec<u8>>>,
-    /// When an interface-up announce last went out.
-    last_up_announce: Mutex<Option<Instant>>,
 }
 
 #[derive(Default)]
@@ -677,7 +679,6 @@ struct AtomicCounters {
     idle_reaped: AtomicU64,
     stalled: AtomicU64,
     stall_held: AtomicU64,
-    iface_up_announces: AtomicU64,
     stall_retired_direct: AtomicU64,
     direct_unknown_link: AtomicU64,
     direct_probed: AtomicU64,
@@ -697,8 +698,6 @@ pub struct LayerCounters {
     pub stalled: u64,
     /// Stall runs held because the peer was heard from within two seconds.
     pub stall_held: u64,
-    /// Announces re-sent because an interface came up.
-    pub iface_up_announces: u64,
     /// Dead direct paths moved back onto their relayed path.
     pub stall_retired_direct: u64,
     /// Direct-link events for a link the layer does not hold.
@@ -711,43 +710,17 @@ pub struct LayerCounters {
 /// lets go and reports it closed.
 pub const VANISH_GRACE: Duration = Duration::from_secs(2);
 
-/// How often the layer looks for an interface that has come up.
-const INTERFACE_POLL: Duration = Duration::from_millis(250);
+/// The default idle bound of a link.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
 
-/// The least time between two announces sent because an interface came up. A
-/// flapping interface cannot make this node announce more often than this;
-/// the node's own periodic announce (every five minutes in production) covers
-/// the rest.
-pub const INTERFACE_UP_ANNOUNCE_GAP: Duration = Duration::from_secs(10);
-
-/// Poll the node's interfaces and send its announce again when one comes up
-/// (leviculum has no up/down event to wait on).
-async fn interface_up_loop(inner: Arc<Inner>) {
-    let mut online: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut tick = tokio::time::interval(INTERFACE_POLL);
-    loop {
-        tick.tick().await;
-        let now_online: std::collections::HashSet<usize> = inner
-            .node
-            .interface_stats()
-            .into_iter()
-            .filter(|s| s.online)
-            .map(|s| s.interface_id.0)
-            .collect();
-        let came_up = now_online.difference(&online).next().is_some();
-        online = now_online;
-        if came_up {
-            inner.announce_on_interface_up().await;
-        }
-    }
-}
-
-/// Whether an announce is due for an interface that just came up: the node has
-/// announced something, and the last interface-up announce is at least the gap
-/// ago.
-fn up_announce_due(has_announced: bool, last: Option<Instant>, now: Instant) -> bool {
-    has_announced
-        && last.is_none_or(|l| now.saturating_duration_since(l) >= INTERFACE_UP_ANNOUNCE_GAP)
+/// Whether an idle bound outlasts the longest application keepalive: the
+/// bound must exceed it by more than the reaper's second-observation margin
+/// (a quarter of the bound, at most 30 s per tick, two ticks), so a link kept
+/// alive only by that keepalive is never reaped between two of them.
+#[must_use]
+pub fn idle_timeout_covers(idle: Duration, longest_keepalive_ms: u64) -> bool {
+    let margin = reaper_interval(idle) * 2;
+    idle >= Duration::from_millis(longest_keepalive_ms).saturating_add(margin)
 }
 
 /// The reaper's cadence for an idle bound: a quarter of it, within [250 ms, 30 s].
@@ -856,8 +829,6 @@ impl RnsLink {
             mdu_seam: AtomicUsize::new(0),
             largest_fragment: AtomicUsize::new(0),
             stall: LinkStallGuard::default(),
-            last_announce: Mutex::new(None),
-            last_up_announce: Mutex::new(None),
         });
         let loop_inner = Arc::clone(&inner);
         let event_task = tokio::spawn(async move {
@@ -876,16 +847,11 @@ impl RnsLink {
                     .await;
             }
         });
-        // An announce sent while no interface is connected goes nowhere, and a
-        // peer would then wait a whole announce period to hear this node. So
-        // the node's last announce is sent again when an interface comes up.
-        let up_inner = Arc::clone(&inner);
-        let up_task = tokio::spawn(interface_up_loop(Arc::clone(&up_inner)));
         Ok(Self {
             inner,
             events: Mutex::new(Some(rx)),
             datagrams: Mutex::new(Some(dgram_rx)),
-            tasks: vec![event_task, reap_task, up_task],
+            tasks: vec![event_task, reap_task],
         })
     }
 
@@ -962,7 +928,6 @@ impl RnsLink {
             idle_reaped: c.idle_reaped.load(Ordering::Relaxed),
             stalled: c.stalled.load(Ordering::Relaxed),
             stall_held: c.stall_held.load(Ordering::Relaxed),
-            iface_up_announces: c.iface_up_announces.load(Ordering::Relaxed),
             stall_retired_direct: c.stall_retired_direct.load(Ordering::Relaxed),
             direct_unknown_link: c.direct_unknown_link.load(Ordering::Relaxed),
             direct_probed: c.direct_probed.load(Ordering::Relaxed),
@@ -1377,28 +1342,6 @@ impl Inner {
         })
     }
 
-    /// An interface came up: send the node's last announce again, once, unless
-    /// one went out for an interface within the gap.
-    async fn announce_on_interface_up(&self) {
-        let data = lock(&self.last_announce).clone();
-        let now = Instant::now();
-        let due = up_announce_due(data.is_some(), *lock(&self.last_up_announce), now);
-        let (true, Some(data)) = (due, data) else {
-            return;
-        };
-        *lock(&self.last_up_announce) = Some(now);
-        if self
-            .node
-            .announce_destination(&self.named, Some(&data))
-            .await
-            .is_ok()
-        {
-            self.counters
-                .iface_up_announces
-                .fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     /// Feed one send's outcome to the stall guard and act on its verdict.
     ///
     /// A dead link whose peer was heard from within two seconds is held: it
@@ -1693,7 +1636,6 @@ impl LinkLayer for RnsLink {
     }
 
     async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
-        *lock(&self.inner.last_announce) = Some(app_data.clone());
         self.inner
             .node
             .announce_destination(&self.inner.named, Some(&app_data))

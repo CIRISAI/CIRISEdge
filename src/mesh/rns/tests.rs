@@ -1757,30 +1757,32 @@ async fn keys_that_do_not_make_the_destination_are_refused_before_anything_is_se
 
 // ---- announce on interface-up ------------------------------------------------
 
-/// The rate limit of the interface-up announce: nothing announced yet, none;
-/// the first one is due; a second inside the gap is not, at the gap it is.
+/// The default idle bound outlasts replication's longest re-advertise gap
+/// (600 s), and a bound that does not is refused by the check.
 #[test]
-fn the_interface_up_announce_is_rate_limited_to_one_per_gap() {
-    let t0 = Instant::now();
-    assert!(!up_announce_due(false, None, t0), "nothing to announce");
-    assert!(up_announce_due(true, None, t0), "the first");
-    assert!(!up_announce_due(
-        true,
-        Some(t0),
-        t0 + Duration::from_secs(9)
-    ));
-    assert!(up_announce_due(
-        true,
-        Some(t0),
-        t0 + INTERFACE_UP_ANNOUNCE_GAP
-    ));
-    assert_eq!(INTERFACE_UP_ANNOUNCE_GAP, Duration::from_secs(10));
+fn the_default_idle_timeout_covers_the_longest_readvertise_gap() {
+    assert_eq!(DEFAULT_IDLE_TIMEOUT, Duration::from_mins(15));
+    let d = tempfile::tempdir().unwrap();
+    assert_eq!(
+        config(d.path(), None, None).idle_timeout,
+        DEFAULT_IDLE_TIMEOUT
+    );
+    assert!(idle_timeout_covers(DEFAULT_IDLE_TIMEOUT, 600_000));
+    assert!(
+        !idle_timeout_covers(Duration::from_mins(5), 600_000),
+        "the old default"
+    );
+    assert!(
+        !idle_timeout_covers(Duration::from_mins(10), 600_000),
+        "no margin"
+    );
+    assert!(idle_timeout_covers(Duration::from_mins(11), 600_000));
 }
 
 /// A client whose announce was issued BEFORE its TCP interface connected is
 /// heard by the server once it connects, with no periodic announce at all (the
-/// layer alone, no Mesh). Catches an announce that goes nowhere and is not
-/// sent again.
+/// layer alone, no Mesh). A regression witness of the transport's behaviour:
+/// it fails if an early announce stops being heard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_announce_issued_before_the_interface_connected_is_heard_after_it_connects() {
     for _ in 0..10 {
@@ -1808,12 +1810,6 @@ async fn an_announce_issued_before_the_interface_connected_is_heard_after_it_con
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        // The counter is bumped after the send, so it can trail the server's
-        // hearing by a moment.
-        until("the interface-up announce to be counted", || {
-            a.counters().iface_up_announces >= 1
-        })
-        .await;
         return;
     }
     panic!("no free port for the server");
