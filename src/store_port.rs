@@ -213,6 +213,10 @@ pub struct FeedItem {
     pub statement_id: StatementId,
     /// The row the statement belongs to.
     pub row_id: RowId,
+    /// The serving class: 0 identity and trust, 1 membership, roster, key
+    /// grants and consent, 2 everything else. A node serves lower classes
+    /// first.
+    pub class: u8,
 }
 
 /// One page of the store's feed.

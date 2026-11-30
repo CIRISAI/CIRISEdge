@@ -260,11 +260,39 @@ impl Ctx {
     }
 }
 
+/// Frames waiting to be sent, one queue per serving class.
+#[derive(Debug, Default)]
+struct Outbox {
+    q: [VecDeque<Frame>; 3],
+}
+
+impl Outbox {
+    fn push(&mut self, class: u8, frame: Frame) {
+        let i = usize::from(class.min(2));
+        self.q[i].push_back(frame);
+    }
+
+    fn pop(&mut self) -> Option<Frame> {
+        self.q.iter_mut().find_map(VecDeque::pop_front)
+    }
+
+    fn len(&self) -> usize {
+        self.q.iter().map(VecDeque::len).sum()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 struct Driver {
     session: PeerSession,
     ctx: Ctx,
     admitted: Arc<AdmittedWake>,
-    outbox: VecDeque<Frame>,
+    /// Frames waiting for the channel, one queue per serving class. The
+    /// lowest class with a frame goes first, so a class 0 row is never
+    /// behind class 2 rows queued earlier.
+    outbox: Outbox,
     held_read: Option<(Option<crate::store_port::Cursor>, usize)>,
 }
 
@@ -286,7 +314,11 @@ impl Driver {
         let peer = self.ctx.peer.clone();
         match act {
             Action::Send(f) => {
-                self.outbox.push_back(f);
+                self.outbox.push(0, f);
+                Ok(Vec::new())
+            }
+            Action::SendClassed { class, frame } => {
+                self.outbox.push(class, frame);
                 Ok(Vec::new())
             }
             Action::Count { token } => {
@@ -393,7 +425,7 @@ impl Driver {
                     }
                 }
                 permit = frames_out.reserve(), if !self.outbox.is_empty() => {
-                    match (permit, self.outbox.pop_front()) {
+                    match (permit, self.outbox.pop()) {
                         (Ok(p), Some(f)) => p.send(f),
                         (Err(_), _) => stop = Some(Stop::Closed),
                         (Ok(_), None) => {}
@@ -481,7 +513,7 @@ pub async fn run_peer(
             shutdown: shutdown.clone(),
         },
         admitted,
-        outbox: VecDeque::new(),
+        outbox: Outbox::default(),
         held_read: None,
     };
     driver
@@ -715,7 +747,8 @@ mod tests {
         let named = lg.lock().unwrap().iter().any(|(to, f)| {
             *to == c.peer
                 && match f {
-                    Frame::Have { ids } | Frame::Want { ids } | Frame::Miss { ids, .. } => {
+                    Frame::Have { entries } => entries.iter().any(|e| e.id.0 == secret.0),
+                    Frame::Want { ids } | Frame::Miss { ids, .. } => {
                         ids.iter().any(|i| i.0 == secret.0)
                     }
                     Frame::Row { statement_id, .. } => statement_id.0 == secret.0,
@@ -1051,7 +1084,10 @@ mod tests {
         // X: the peer offers it, then the host stores it before the row lands.
         tx_in
             .send(Frame::Have {
-                ids: vec![WStmt(xs.0)],
+                entries: vec![crate::mesh::frame::HaveEntry {
+                    id: WStmt(xs.0),
+                    class: 2,
+                }],
             })
             .await
             .unwrap();
@@ -1069,7 +1105,10 @@ mod tests {
         // Y: wanted and admitted.
         tx_in
             .send(Frame::Have {
-                ids: vec![WStmt(ys.0)],
+                entries: vec![crate::mesh::frame::HaveEntry {
+                    id: WStmt(ys.0),
+                    class: 2,
+                }],
             })
             .await
             .unwrap();
@@ -1118,7 +1157,10 @@ mod tests {
         ));
         tx_in
             .send(Frame::Have {
-                ids: vec![WStmt(xs.0)],
+                entries: vec![crate::mesh::frame::HaveEntry {
+                    id: WStmt(xs.0),
+                    class: 2,
+                }],
             })
             .await
             .unwrap();
@@ -1135,6 +1177,86 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(a.wake.count(), 0);
         assert!(a.ids().is_empty());
+        stop.send(true).unwrap();
+        h.await.unwrap();
+    }
+
+    /// Catches an outbox that is first in, first out: with 200 class 2 rows
+    /// queued behind a full channel and a class 0 row admitted after them, the
+    /// class 0 row's `Row` frame is the next row sent.
+    /// Property: RequiredBeforeAnyWalk (the model owes it).
+    #[tokio::test]
+    async fn a_class_0_row_is_the_next_row_sent_behind_200_queued_class_2_rows() {
+        use crate::mesh::frame::StatementId as WStmt;
+        let a = node("urn:a");
+        let mut class2 = Vec::new();
+        for i in 0..200u8 {
+            class2.push(a.put(&[b'c', i, 2]).0);
+        }
+        let zero: &[u8] = b"accord row, admitted last";
+        let (zs, zr) = a.mem.ids_for(zero).unwrap();
+        a.mem.set_class_of_row(zr, 0);
+        let (tx_in, rx_in) = mpsc::channel(8);
+        let (tx_out, mut rx_out) = mpsc::channel(1);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: PeerRef::new("urn:b"),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&a.port),
+            a.wake.subscribe(),
+            Arc::clone(&a.wake),
+            Arc::new(SystemClock::new()),
+            dcfg(),
+            None,
+            stop_rx,
+        ));
+        a.put(zero);
+        // Read the Haves until every id has been advertised.
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.len() < 201 {
+            let f = tokio::time::timeout(Duration::from_secs(10), rx_out.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Frame::Have { entries } = f {
+                for e in entries {
+                    seen.insert((e.id.0, e.class));
+                }
+            }
+        }
+        assert!(seen.contains(&(zs.0, 0)));
+        // Ask for every class 2 row; do not read, so rows pile up.
+        tx_in
+            .send(Frame::Want {
+                ids: class2.iter().map(|i| WStmt(i.0)).collect(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        tx_in
+            .send(Frame::Want {
+                ids: vec![WStmt(zs.0)],
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut rows = Vec::new();
+        while rows.len() < 3 {
+            let f = tokio::time::timeout(Duration::from_secs(10), rx_out.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Frame::Row { statement_id, .. } = f {
+                rows.push(statement_id.0);
+            }
+        }
+        assert_eq!(
+            rows[1], zs.0,
+            "the class 0 row follows the one in the channel"
+        );
         stop.send(true).unwrap();
         h.await.unwrap();
     }

@@ -83,6 +83,8 @@ struct Inner {
     wait_ids: HashMap<RowId, WaitKind>,
     refuse_ids: HashMap<RowId, (RefusalName, bool)>,
     audience_ids: HashMap<RowId, Audience>,
+    class_rows: HashMap<RowId, u8>,
+    class_stmts: HashMap<StatementId, u8>,
     hold_fns: Vec<HoldFn>,
     refuse_fns: Vec<RefuseFn>,
     audience_fns: Vec<AudienceFn>,
@@ -166,6 +168,12 @@ impl Inner {
                 cursor,
                 statement_id: sid,
                 row_id: rid,
+                class: self
+                    .class_stmts
+                    .get(&sid)
+                    .or_else(|| self.class_rows.get(&rid))
+                    .copied()
+                    .unwrap_or(2),
             },
         );
     }
@@ -268,6 +276,8 @@ impl MemStore {
                 wait_ids: HashMap::new(),
                 refuse_ids: HashMap::new(),
                 audience_ids: HashMap::new(),
+                class_rows: HashMap::new(),
+                class_stmts: HashMap::new(),
                 hold_fns: Vec::new(),
                 refuse_fns: Vec::new(),
                 audience_fns: Vec::new(),
@@ -305,6 +315,19 @@ impl MemStore {
     /// same bytes offered again are admitted.
     pub fn wait_until(&self, row: RowId, on: WaitKind) {
         self.lock().wait_ids.insert(row, on);
+    }
+
+    /// Give every statement of the row `row` the serving class `class`. Set it
+    /// before the statement is admitted: the class is read when the statement
+    /// enters the feed. The default is 2.
+    pub fn set_class_of_row(&self, row: RowId, class: u8) {
+        self.lock().class_rows.insert(row, class);
+    }
+
+    /// Give the statement `id` the serving class `class` (it wins over its
+    /// row's). Set it before the statement is admitted.
+    pub fn set_class_of_statement(&self, id: StatementId, class: u8) {
+        self.lock().class_stmts.insert(id, class);
     }
 
     /// Hold any row for which `f` names a wait.
