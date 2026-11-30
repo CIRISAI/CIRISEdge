@@ -2,17 +2,26 @@
 //!
 //! The room-key store owns the keys and derives each stream's key from a named
 //! room key. A call sees only the [`CallKeys`] trait: two synchronous, local
-//! reads that never wait. There is no watch in the trait. The host names the
-//! current key, and [`HeldKeys`] keeps the few names the call may seal and open
-//! under.
+//! reads that never wait.
 //!
-//! **Sealing** always uses the key the host named. **Opening** reads the chunk's
-//! epoch number and tries the held keys with that number. Two members that mint
-//! at once can give two held keys one number, so a receiver tries at most two and
-//! remembers the one that authenticated, per `(stream, epoch)`. A chunk whose
-//! epoch matches no held key is `call_epoch_not_held`.
+//! **Whose key.** The minter of a room key is the writing device, and each
+//! device counts its own epochs. So a stream's key derives from the
+//! **publisher's own** key: its [`KeyName`] is `(room, minter = the publisher,
+//! epoch = the binding's epoch field)`. A receiver finds the key by the binding's
+//! publisher and the chunk's epoch ([`open_chunk`]). A sender seals under its own
+//! current mint ([`OwnKeys`]). There is no room-wide key, and nothing here tries
+//! one key after another.
+//!
+//! **A missing key is a wait, not a refusal.** A chunk whose key is not held
+//! (`call_epoch_not_held`) is dropped and counted, because the grant has not
+//! arrived. The same chunk number's successors open once it does. Nothing is
+//! blamed on the sender.
+//!
+//! [`OwnKeys::use_key`] applies to this node's own published streams only. On a
+//! removal each publisher rolls when its own host hands it a new mint; the old
+//! and the new epoch overlap, and two stay.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use ciris_crypto::kdf::hkdf_sha256;
 use thiserror::Error;
@@ -20,14 +29,8 @@ use zeroize::Zeroizing;
 
 pub use super::inner::StreamDek;
 use super::inner::{open_inner, Opened, SealError, KEY_LEN};
-use super::types::{KeyName, StreamId};
-
-/// Keys the call holds at once: the current key and the ones before it.
-pub const MAX_HELD_KEYS: usize = 4;
-/// Held keys that may share one epoch number, so the most opens one chunk costs.
-pub const MAX_TRIALS: usize = 2;
-/// Winners remembered, so a later chunk opens at the first try.
-pub const MAX_WINNERS: usize = 128;
+use super::types::{KeyName, RoomRef, StreamId};
+use crate::store_port::PeerRef;
 
 /// The room-key store as the call reads it.
 pub trait CallKeys: Send + Sync + 'static {
@@ -42,10 +45,11 @@ pub trait CallKeys: Send + Sync + 'static {
 /// Why a chunk could not be opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum KeyError {
-    /// No held key has the chunk's epoch number, or none of those is installed.
-    #[error("no held key has the chunk's epoch")]
+    /// The publisher's key for the chunk's epoch is not held. A wait: the grant
+    /// has not arrived. Not a refusal.
+    #[error("the publisher's key for the chunk's epoch is not held")]
     EpochNotHeld,
-    /// A held key was tried and the chunk did not open under it.
+    /// The key is held and the chunk did not open under it.
     #[error("chunk does not open: {0}")]
     Seal(SealError),
 }
@@ -60,115 +64,78 @@ impl KeyError {
     }
 }
 
-/// The room keys the host has named for this call, newest first, and the
-/// winners of past opens.
-#[derive(Debug, Clone)]
-pub struct HeldKeys {
-    names: Vec<KeyName>,
-    winners: VecDeque<((StreamId, u64), KeyName)>,
+/// The name of `publisher`'s room key at `epoch`.
+pub fn stream_key_name(room: &RoomRef, publisher: &PeerRef, epoch: u64) -> KeyName {
+    KeyName {
+        room: room.clone(),
+        minter: publisher.clone(),
+        epoch,
+    }
 }
 
-impl HeldKeys {
-    /// Start with `first` as the current key.
+/// Open chunk `seq` of `epoch` of `stream`, published by `publisher`.
+///
+/// The key is looked up by the publisher and the epoch. It is held or it is not:
+/// there is nothing to try.
+pub fn open_chunk(
+    keys: &dyn CallKeys,
+    room: &RoomRef,
+    publisher: &PeerRef,
+    stream: StreamId,
+    epoch: u64,
+    seq: u64,
+    ciphertext: &[u8],
+) -> Result<Opened, KeyError> {
+    let name = stream_key_name(room, publisher, epoch);
+    let dek = keys
+        .stream_dek(&name, &stream)
+        .ok_or(KeyError::EpochNotHeld)?;
+    open_inner(&dek, stream, epoch, seq, ciphertext).map_err(KeyError::Seal)
+}
+
+/// This node's own current mints, for sealing its own streams: the newest and
+/// the one before it.
+#[derive(Debug, Clone, Default)]
+pub struct OwnKeys {
+    current: Option<KeyName>,
+    previous: Option<KeyName>,
+}
+
+impl OwnKeys {
+    /// Start with `first` as the current mint.
     pub fn new(first: KeyName) -> Self {
         Self {
-            names: vec![first],
-            winners: VecDeque::new(),
+            current: Some(first),
+            previous: None,
         }
     }
 
-    /// The host named a newer key. It becomes current, the older ones follow,
-    /// and the oldest past [`MAX_HELD_KEYS`] is forgotten. Naming a key already
-    /// held moves it to the front.
-    pub fn set_current(&mut self, name: KeyName) {
-        self.names.retain(|n| n != &name);
-        self.names.insert(0, name);
-        self.names.truncate(MAX_HELD_KEYS);
-        let names = &self.names;
-        self.winners.retain(|(_, w)| names.contains(w));
+    /// The host handed this node a new mint. It becomes current and the old one
+    /// is kept as the previous, so chunks in flight across the roll still open.
+    /// Naming the current key again changes nothing.
+    pub fn use_key(&mut self, name: KeyName) {
+        if self.current.as_ref() == Some(&name) {
+            return;
+        }
+        self.previous = self.current.replace(name);
     }
 
-    /// The key the host named: the one sealing uses.
+    /// The mint own streams seal under.
     pub fn current(&self) -> Option<&KeyName> {
-        self.names.first()
+        self.current.as_ref()
     }
 
-    /// The held names, newest first.
-    pub fn names(&self) -> &[KeyName] {
-        &self.names
+    /// The mint before it.
+    pub fn previous(&self) -> Option<&KeyName> {
+        self.previous.as_ref()
     }
 
-    /// The held keys with this epoch number, newest first, at most
-    /// [`MAX_TRIALS`].
-    pub fn with_epoch(&self, epoch: u64) -> impl Iterator<Item = &KeyName> {
-        self.names
-            .iter()
-            .filter(move |n| n.epoch == epoch)
-            .take(MAX_TRIALS)
-    }
-
-    /// The key to seal `stream` under now: the current key's stream key.
+    /// The key to seal own `stream` under now, and its name. `None` when no mint
+    /// is named or the store does not hold it.
     pub fn seal_key(&self, keys: &dyn CallKeys, stream: &StreamId) -> Option<(KeyName, StreamDek)> {
-        let name = self.current()?.clone();
+        let name = self.current.clone()?;
         let dek = keys.stream_dek(&name, stream)?;
         Some((name, dek))
-    }
-
-    /// Open chunk `seq` of `epoch` of `stream`. The remembered winner is tried
-    /// first; otherwise each held key of that epoch, at most [`MAX_TRIALS`]. The
-    /// winner is remembered.
-    pub fn open(
-        &mut self,
-        keys: &dyn CallKeys,
-        stream: StreamId,
-        epoch: u64,
-        seq: u64,
-        ciphertext: &[u8],
-    ) -> Result<(KeyName, Opened), KeyError> {
-        let id = (stream, epoch);
-        if let Some(w) = self
-            .winners
-            .iter()
-            .find(|(k, _)| *k == id)
-            .map(|(_, w)| w.clone())
-        {
-            if let Some(dek) = keys.stream_dek(&w, &stream) {
-                if let Ok(o) = open_inner(&dek, stream, epoch, seq, ciphertext) {
-                    return Ok((w, o));
-                }
-            }
-            // The winner no longer opens it: forget it and try the held keys.
-            self.winners.retain(|(k, _)| *k != id);
-        }
-        let mut last = KeyError::EpochNotHeld;
-        let tries: Vec<KeyName> = self.with_epoch(epoch).cloned().collect();
-        for name in tries {
-            let Some(dek) = keys.stream_dek(&name, &stream) else {
-                continue;
-            };
-            match open_inner(&dek, stream, epoch, seq, ciphertext) {
-                Ok(o) => {
-                    self.remember(id, name.clone());
-                    return Ok((name, o));
-                }
-                Err(e) => last = KeyError::Seal(e),
-            }
-        }
-        Err(last)
-    }
-
-    fn remember(&mut self, id: (StreamId, u64), name: KeyName) {
-        // At most two epochs of one stream, as the bound-key table holds.
-        let mine = self.winners.iter().filter(|((s, _), _)| *s == id.0).count();
-        if mine >= 2 {
-            if let Some(at) = self.winners.iter().position(|((s, _), _)| *s == id.0) {
-                self.winners.remove(at);
-            }
-        }
-        if self.winners.len() >= MAX_WINNERS {
-            self.winners.pop_front();
-        }
-        self.winners.push_back((id, name));
     }
 }
 
@@ -236,53 +203,36 @@ impl CallKeys for FixedKeys {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use super::*;
     use crate::call::inner::seal_inner;
-    use crate::store_port::PeerRef;
+
+    fn room() -> RoomRef {
+        Arc::from("room-k")
+    }
 
     fn name(minter: &str, epoch: u64) -> KeyName {
-        KeyName {
-            room: Arc::from("room-k"),
-            minter: PeerRef::new(minter),
-            epoch,
-        }
+        stream_key_name(&room(), &PeerRef::new(minter), epoch)
     }
 
     fn sid(n: u8) -> StreamId {
         StreamId([n; 32])
     }
 
-    fn bytes(dek: &StreamDek) -> Vec<u8> {
+    fn probe(dek: &StreamDek) -> Vec<u8> {
         // The key's behaviour is the witness: seal a fixed text and compare.
         seal_inner(dek, sid(0), 0, 0, false, b"probe").unwrap()
-    }
-
-    /// A store that counts how many stream keys the call derived.
-    struct Counting(FixedKeys, AtomicUsize);
-
-    impl CallKeys for Counting {
-        fn stream_dek(&self, k: &KeyName, s: &StreamId) -> Option<StreamDek> {
-            self.1.fetch_add(1, Ordering::SeqCst);
-            self.0.stream_dek(k, s)
-        }
-        fn holds(&self, k: &KeyName) -> bool {
-            self.0.holds(k)
-        }
     }
 
     #[test]
     fn two_members_with_the_same_named_key_derive_the_same_stream_key() {
         let k = name("m1", 5);
-        let (a, b) = (
-            FixedKeys::new().with_key(k.clone(), [7; 32]),
-            FixedKeys::new().with_key(k.clone(), [7; 32]),
-        );
+        let a = FixedKeys::new().with_key(k.clone(), [7; 32]);
+        let b = FixedKeys::new().with_key(k.clone(), [7; 32]);
         assert_eq!(
-            bytes(&a.stream_dek(&k, &sid(1)).unwrap()),
-            bytes(&b.stream_dek(&k, &sid(1)).unwrap())
+            probe(&a.stream_dek(&k, &sid(1)).unwrap()),
+            probe(&b.stream_dek(&k, &sid(1)).unwrap())
         );
     }
 
@@ -293,11 +243,11 @@ mod tests {
             .with_key(k1.clone(), [7; 32])
             .with_key(k2.clone(), [7; 32])
             .with_key(k3.clone(), [7; 32]);
-        let probe = |k: &KeyName, s: u8| bytes(&keys.stream_dek(k, &sid(s)).unwrap());
-        let base = probe(&k1, 1);
-        assert_ne!(base, probe(&k1, 2), "per stream");
-        assert_ne!(base, probe(&k2, 1), "per minter");
-        assert_ne!(base, probe(&k3, 1), "per epoch");
+        let p = |k: &KeyName, s: u8| probe(&keys.stream_dek(k, &sid(s)).unwrap());
+        let base = p(&k1, 1);
+        assert_ne!(base, p(&k1, 2), "per stream");
+        assert_ne!(base, p(&k2, 1), "per minter");
+        assert_ne!(base, p(&k3, 1), "per epoch");
         let other_room = KeyName {
             room: Arc::from("other"),
             ..k1.clone()
@@ -305,13 +255,13 @@ mod tests {
         let keys = keys.with_key(other_room.clone(), [7; 32]);
         assert_ne!(
             base,
-            bytes(&keys.stream_dek(&other_room, &sid(1)).unwrap()),
+            probe(&keys.stream_dek(&other_room, &sid(1)).unwrap()),
             "per room"
         );
         let reseeded = FixedKeys::new().with_key(k1.clone(), [8; 32]);
         assert_ne!(
             base,
-            bytes(&reseeded.stream_dek(&k1, &sid(1)).unwrap()),
+            probe(&reseeded.stream_dek(&k1, &sid(1)).unwrap()),
             "per seed"
         );
     }
@@ -325,118 +275,92 @@ mod tests {
         assert!(!keys.without_key(&name("m1", 5)).holds(&name("m1", 5)));
     }
 
+    /// Each device mints with its own epoch count, so two publishers can both be
+    /// at epoch 3 under different keys. A receiver finds each by the publisher.
     #[test]
-    fn the_host_names_the_current_key_and_two_newest_epochs_still_open() {
-        let (k5, k6, k7) = (name("m1", 5), name("m1", 6), name("m1", 7));
-        let keys = FixedKeys::new()
-            .with_key(k5.clone(), [5; 32])
-            .with_key(k6.clone(), [6; 32])
-            .with_key(k7.clone(), [7; 32]);
-        let mut held = HeldKeys::new(k5.clone());
-        let s = sid(9);
-        let (n5, d5) = held.seal_key(&keys, &s).unwrap();
-        assert_eq!(n5, k5);
-        let c5 = seal_inner(&d5, s, 5, 0, false, b"old").unwrap();
-        held.set_current(k6.clone());
-        assert_eq!(held.current(), Some(&k6));
-        // The old key's chunk still opens: it is one of the two newest.
-        let (who, o) = held.open(&keys, s, 5, 0, &c5).unwrap();
-        assert_eq!(who, k5);
-        assert_eq!(o.plaintext, b"old");
-        // Sealing now uses the new key and chunk_seq restarts at 0.
-        let (n6, d6) = held.seal_key(&keys, &s).unwrap();
-        assert_eq!(n6, k6);
-        let c6 = seal_inner(&d6, s, 6, 0, true, b"new").unwrap();
-        let (who, o) = held.open(&keys, s, 6, 0, &c6).unwrap();
-        assert_eq!((who, o.last), (k6.clone(), true));
-        // A key naming repeats and an epoch nobody holds.
-        held.set_current(k6.clone());
-        assert_eq!(held.names().len(), 1 + 1);
-        let e = held.open(&keys, s, 9, 0, &c6).unwrap_err();
-        assert_eq!(e, KeyError::EpochNotHeld);
-        assert_eq!(e.token(), "call_epoch_not_held");
-        held.set_current(k7);
-        assert_eq!(held.names().len(), 3);
-    }
-
-    #[test]
-    fn at_most_four_names_are_held() {
-        let mut held = HeldKeys::new(name("m", 0));
-        for e in 1..10 {
-            held.set_current(name("m", e));
-        }
-        assert_eq!(held.names().len(), MAX_HELD_KEYS);
-        assert_eq!(held.current().unwrap().epoch, 9);
-        assert_eq!(held.names().last().unwrap().epoch, 6);
-    }
-
-    /// Two members minted at once: two held keys, one epoch number. The sender
-    /// seals under the one the host named; a receiver holding both opens with the
-    /// one that authenticates, tries the other at most once, and remembers.
-    #[test]
-    fn two_held_keys_of_one_epoch_open_with_the_one_that_authenticates() {
-        let (ka, kb) = (name("alice", 8), name("bob", 8));
+    fn two_publishers_at_the_same_epoch_number_each_open_under_their_own_key() {
+        let (ka, kb) = (name("alice", 3), name("bob", 3));
         let store = FixedKeys::new()
             .with_key(ka.clone(), [1; 32])
             .with_key(kb.clone(), [2; 32]);
-        let s = sid(3);
-        // The sender's host named bob's key.
-        let mut sender = HeldKeys::new(ka.clone());
-        sender.set_current(kb.clone());
-        let (name_used, dek) = sender.seal_key(&store, &s).unwrap();
-        assert_eq!(name_used, kb);
-        let c0 = seal_inner(&dek, s, 8, 0, false, b"zero").unwrap();
-        let c1 = seal_inner(&dek, s, 8, 1, false, b"one").unwrap();
-        // The receiver's newest is alice's, so bob's is the second try.
-        let counting = Counting(store.clone(), AtomicUsize::new(0));
-        let mut rx = HeldKeys::new(kb.clone());
-        rx.set_current(ka.clone());
-        assert_eq!(rx.with_epoch(8).count(), 2);
-        let (who, o) = rx.open(&counting, s, 8, 0, &c0).unwrap();
-        assert_eq!((who, o.plaintext.as_slice()), (kb.clone(), &b"zero"[..]));
-        assert_eq!(
-            counting.1.load(Ordering::SeqCst),
-            2,
-            "the wrong one once, then the right one"
-        );
-        // The winner is remembered: the next chunk opens at the first try.
-        let (who, _) = rx.open(&counting, s, 8, 1, &c1).unwrap();
-        assert_eq!(who, kb);
-        assert_eq!(counting.1.load(Ordering::SeqCst), 3);
-        // A chunk under neither key costs at most two derivations and no more.
-        let mut other = HeldKeys::new(name("carol", 8));
-        let carol = FixedKeys::new().with_key(name("carol", 8), [3; 32]);
-        let junk = seal_inner(
-            &carol.stream_dek(&name("carol", 8), &s).unwrap(),
-            s,
-            8,
-            2,
+        let (sa, sb) = (sid(1), sid(2));
+        let ca = seal_inner(
+            &store.stream_dek(&ka, &sa).unwrap(),
+            sa,
+            3,
+            0,
             false,
-            b"j",
+            b"from alice",
         )
         .unwrap();
-        counting.1.store(0, Ordering::SeqCst);
-        let e = rx.open(&counting, s, 8, 2, &junk).unwrap_err();
-        assert!(matches!(e, KeyError::Seal(_)));
-        assert!(
-            counting.1.load(Ordering::SeqCst) <= 3,
-            "the winner, then at most two held keys"
+        let cb = seal_inner(
+            &store.stream_dek(&kb, &sb).unwrap(),
+            sb,
+            3,
+            0,
+            false,
+            b"from bob",
+        )
+        .unwrap();
+        let (alice, bob) = (PeerRef::new("alice"), PeerRef::new("bob"));
+        let r = room();
+        assert_eq!(
+            open_chunk(&store, &r, &alice, sa, 3, 0, &ca)
+                .unwrap()
+                .plaintext,
+            b"from alice"
         );
-        assert!(other.open(&store, s, 8, 2, &junk).is_err());
+        assert_eq!(
+            open_chunk(&store, &r, &bob, sb, 3, 0, &cb)
+                .unwrap()
+                .plaintext,
+            b"from bob"
+        );
+        // Looked up under the wrong publisher, the key is another key.
+        assert!(open_chunk(&store, &r, &bob, sa, 3, 0, &ca).is_err());
     }
 
+    /// `use_key` is for own streams: the new mint seals, the old one stays as the
+    /// previous, and chunks sealed under the old one still open for a receiver
+    /// that holds it.
     #[test]
-    fn a_third_key_of_one_epoch_is_never_tried() {
-        let names = [name("a", 4), name("b", 4), name("c", 4)];
-        let mut held = HeldKeys::new(names[0].clone());
-        held.set_current(names[1].clone());
-        held.set_current(names[2].clone());
-        assert_eq!(held.with_epoch(4).count(), MAX_TRIALS);
+    fn use_key_rolls_own_streams_and_the_old_epoch_still_opens() {
+        let (k5, k6, k7) = (name("me", 5), name("me", 6), name("me", 7));
+        let store = FixedKeys::new()
+            .with_key(k5.clone(), [5; 32])
+            .with_key(k6.clone(), [6; 32])
+            .with_key(k7.clone(), [7; 32]);
+        let me = PeerRef::new("me");
+        let r = room();
+        let s = sid(9);
+        let mut own = OwnKeys::new(k5.clone());
+        let (n5, d5) = own.seal_key(&store, &s).unwrap();
+        assert_eq!(n5, k5);
+        let c5 = seal_inner(&d5, s, 5, 0, false, b"old").unwrap();
+        own.use_key(k6.clone());
+        assert_eq!((own.current(), own.previous()), (Some(&k6), Some(&k5)));
+        let (n6, d6) = own.seal_key(&store, &s).unwrap();
+        assert_eq!(n6, k6);
+        let c6 = seal_inner(&d6, s, 6, 0, true, b"new").unwrap();
+        // A receiver holding both opens both: old in flight, new after the roll.
+        assert_eq!(
+            open_chunk(&store, &r, &me, s, 5, 0, &c5).unwrap().plaintext,
+            b"old"
+        );
+        let o = open_chunk(&store, &r, &me, s, 6, 0, &c6).unwrap();
+        assert!(o.last);
+        // Naming the same mint again changes nothing; a third keeps two.
+        own.use_key(k6.clone());
+        assert_eq!(own.previous(), Some(&k5));
+        own.use_key(k7.clone());
+        assert_eq!((own.current(), own.previous()), (Some(&k7), Some(&k6)));
+        // A node with no key named, or whose store lacks it, seals nothing.
+        assert!(OwnKeys::default().seal_key(&store, &s).is_none());
+        assert!(OwnKeys::new(name("me", 99)).seal_key(&store, &s).is_none());
     }
 
-    /// A removed member never opens a chunk after the host names the next key:
-    /// it never holds it, so the new epoch is not held, and the old one cannot
-    /// open the new key's chunk.
+    /// A removed member never opens a chunk after the roll: it never holds the
+    /// publisher's new mint.
     #[test]
     fn a_removed_member_hears_nothing_after_the_roll() {
         let (k1, k2) = (name("host", 1), name("host", 2));
@@ -444,30 +368,67 @@ mod tests {
             .with_key(k1.clone(), [1; 32])
             .with_key(k2.clone(), [2; 32]);
         let removed = FixedKeys::new().with_key(k1.clone(), [1; 32]);
+        let host = PeerRef::new("host");
+        let r = room();
         let s = sid(4);
-        let mut sender = HeldKeys::new(k1.clone());
-        let (_, d1) = sender.seal_key(&everyone, &s).unwrap();
-        let before = seal_inner(&d1, s, 1, 0, false, b"hello").unwrap();
-        let mut ex = HeldKeys::new(k1.clone());
+        let mut own = OwnKeys::new(k1.clone());
+        let before = seal_inner(
+            &own.seal_key(&everyone, &s).unwrap().1,
+            s,
+            1,
+            0,
+            false,
+            b"hello",
+        )
+        .unwrap();
         assert_eq!(
-            ex.open(&removed, s, 1, 0, &before).unwrap().1.plaintext,
+            open_chunk(&removed, &r, &host, s, 1, 0, &before)
+                .unwrap()
+                .plaintext,
             b"hello"
         );
-        // The roll.
-        sender.set_current(k2.clone());
-        let (_, d2) = sender.seal_key(&everyone, &s).unwrap();
-        let after = seal_inner(&d2, s, 2, 0, false, b"secret").unwrap();
-        let e = ex.open(&removed, s, 2, 0, &after).unwrap_err();
+        own.use_key(k2.clone());
+        let after = seal_inner(
+            &own.seal_key(&everyone, &s).unwrap().1,
+            s,
+            2,
+            0,
+            false,
+            b"secret",
+        )
+        .unwrap();
+        let e = open_chunk(&removed, &r, &host, s, 2, 0, &after).unwrap_err();
         assert_eq!(e, KeyError::EpochNotHeld);
-        // Even with the new name, without the key it opens nothing.
-        ex.set_current(k2.clone());
+        assert_eq!(e.token(), "call_epoch_not_held");
+        // The old epoch's key does not open the new key's chunk either.
+        assert!(open_chunk(&removed, &r, &host, s, 1, 1, &after).is_err());
+    }
+
+    /// A missing key is a wait: when the grant arrives, the same chunk opens.
+    #[test]
+    fn a_missing_key_is_a_wait_and_the_grant_ends_it() {
+        let k = name("pub", 4);
+        let (r, publisher, s) = (room(), PeerRef::new("pub"), sid(6));
+        let sender = FixedKeys::new().with_key(k.clone(), [4; 32]);
+        let chunk =
+            seal_inner(&sender.stream_dek(&k, &s).unwrap(), s, 4, 0, false, b"late").unwrap();
+        let before_grant = FixedKeys::new();
         assert_eq!(
-            ex.open(&removed, s, 2, 0, &after).unwrap_err(),
+            open_chunk(&before_grant, &r, &publisher, s, 4, 0, &chunk).unwrap_err(),
             KeyError::EpochNotHeld
         );
-        assert!(removed.stream_dek(&k2, &s).is_none());
-        // And a chunk of the new key under the old epoch number does not open.
-        assert!(ex.open(&removed, s, 1, 1, &after).is_err());
+        let after_grant = before_grant.with_key(k, [4; 32]);
+        assert_eq!(
+            open_chunk(&after_grant, &r, &publisher, s, 4, 0, &chunk)
+                .unwrap()
+                .plaintext,
+            b"late"
+        );
+        // A held key that does not open the chunk is a different error: a blame.
+        let wrong = FixedKeys::new().with_key(name("pub", 4), [5; 32]);
+        let e = open_chunk(&wrong, &r, &publisher, s, 4, 0, &chunk).unwrap_err();
+        assert!(matches!(e, KeyError::Seal(_)));
+        assert_eq!(e.token(), "call_inner_open_failed");
     }
 
     #[test]
