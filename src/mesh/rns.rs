@@ -23,8 +23,16 @@
 //!
 //! # Left out
 //!
-//! Key exchange, seals, attribution, envelopes, A/V, datagram lanes, route
-//! fetch, shaping, pools, direct links and NAT, storage, announce policy.
+//! Key exchange, seals, attribution, envelopes, A/V, route fetch, shaping, pools, direct links and NAT, storage, announce policy.
+//!
+//! # Datagrams
+//!
+//! Unordered, unreliable datagrams ride leviculum's `try_send_unordered` on a
+//! stream apart from the events, so media never waits behind reliable
+//! messages. A datagram is never fragmented and never enters the reassembler.
+//! It refreshes the link's idle stamp in both directions, so a link carrying
+//! only media is not reaped. A full stream drops and counts
+//! ([`DatagramCounters`]). Sealing is the peer layer's job.
 //!
 //! # Wire note
 //!
@@ -36,6 +44,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -49,7 +58,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::link::{Destination, LinkError, LinkEvent, LinkHandle, LinkLayer, MAX_MESSAGE};
+use super::link::{
+    Datagram, DatagramError, Destination, LinkError, LinkEvent, LinkHandle, LinkLayer, PathKind,
+    MAX_MESSAGE,
+};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
 
 /// How long one fragment may wait for the Channel before the send stalls.
@@ -57,6 +69,10 @@ const FRAGMENT_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Capacity of the event stream.
 const EVENT_CAPACITY: usize = 1024;
+
+/// Capacity of the node-wide datagram stream. A datagram that finds it full
+/// is dropped and counted: media never waits for a consumer.
+pub const RNS_DATAGRAM_QUEUE: usize = 1024;
 
 /// Where the node's Reticulum identity lives.
 #[derive(Clone)]
@@ -288,13 +304,27 @@ struct Inner {
     named: DestinationHash,
     table: Mutex<Table>,
     tx: mpsc::Sender<LinkEvent>,
+    dgram_tx: mpsc::Sender<Datagram>,
+    dgram_shed: AtomicU64,
+    dgram_unknown: AtomicU64,
     cfg_dial_timeout: Duration,
+}
+
+/// What the datagram path dropped, by cause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DatagramCounters {
+    /// Dropped because the datagram stream was full (`link_datagram_shed`).
+    pub shed: u64,
+    /// Arrived on a link the layer does not hold
+    /// (`link_datagram_unknown_link`).
+    pub unknown_link: u64,
 }
 
 /// A link layer over a leviculum node.
 pub struct RnsLink {
     inner: Arc<Inner>,
     events: Mutex<Option<mpsc::Receiver<LinkEvent>>>,
+    datagrams: Mutex<Option<mpsc::Receiver<Datagram>>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -374,12 +404,16 @@ impl RnsLink {
         node.start().await.map_err(|e| layer("node start", e))?;
 
         let (tx, rx) = mpsc::channel(EVENT_CAPACITY);
+        let (dgram_tx, dgram_rx) = mpsc::channel(RNS_DATAGRAM_QUEUE);
         let inner = Arc::new(Inner {
             node,
             own,
             named: named_hash,
             table: Mutex::new(Table::default()),
             tx,
+            dgram_tx,
+            dgram_shed: AtomicU64::new(0),
+            dgram_unknown: AtomicU64::new(0),
             cfg_dial_timeout: config.dial_timeout,
         });
         let loop_inner = Arc::clone(&inner);
@@ -400,6 +434,7 @@ impl RnsLink {
         Ok(Self {
             inner,
             events: Mutex::new(Some(rx)),
+            datagrams: Mutex::new(Some(dgram_rx)),
             tasks: vec![event_task, reap_task],
         })
     }
@@ -435,6 +470,15 @@ impl RnsLink {
         signing_key: &[u8; 32],
     ) -> Result<LinkHandle, LinkError> {
         self.inner.dial(destination, signing_key).await
+    }
+
+    /// What the datagram path has dropped so far.
+    #[must_use]
+    pub fn datagram_counters(&self) -> DatagramCounters {
+        DatagramCounters {
+            shed: self.inner.dgram_shed.load(Ordering::Relaxed),
+            unknown_link: self.inner.dgram_unknown.load(Ordering::Relaxed),
+        }
     }
 
     /// Stop the node.
@@ -523,7 +567,37 @@ impl Inner {
                     .await;
                 }
             }
+            NodeEvent::LinkDatagramReceived {
+                link_id,
+                sequence,
+                data,
+            } => self.on_datagram(link_id, sequence, data),
             _ => {}
+        }
+    }
+
+    /// A datagram arrived. Never awaits: an unknown link or a full stream
+    /// drops it and counts.
+    fn on_datagram(&self, link_id: LinkId, seq: u32, bytes: Vec<u8>) {
+        let handle = {
+            let mut t = lock(&self.table);
+            let Some(h) = t.by_id.get(&link_id).copied() else {
+                self.dgram_unknown.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            // Media keeps the link from looking idle.
+            if let Some(rec) = t.by_handle.get_mut(&h) {
+                rec.last = Instant::now();
+            }
+            h
+        };
+        let d = Datagram {
+            link: LinkHandle(handle),
+            seq,
+            bytes,
+        };
+        if self.dgram_tx.try_send(d).is_err() {
+            self.dgram_shed.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -656,6 +730,85 @@ impl LinkLayer for RnsLink {
 
     fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
         lock(&self.events).take()
+    }
+
+    fn datagram_mtu(&self, link: LinkHandle) -> Option<usize> {
+        let id = lock(&self.inner.table)
+            .by_handle
+            .get(&link.0)
+            .map(|r| r.id)?;
+        self.inner.node.link_datagram_mdu(&id)
+    }
+
+    fn try_send_datagram(&self, link: LinkHandle, bytes: &[u8]) -> Result<u32, DatagramError> {
+        let id = {
+            let mut t = lock(&self.inner.table);
+            let rec = t.by_handle.get_mut(&link.0).ok_or(DatagramError::Closed)?;
+            // Media keeps the link from looking idle.
+            rec.last = Instant::now();
+            rec.id
+        };
+        // Untagged: leviculum's scheduler keeps datagrams in send order.
+        self.inner
+            .node
+            .link_handle(&id)
+            .try_send_unordered(bytes)
+            .map_err(|e| match e {
+                leviculum_std::Error::Send(
+                    leviculum_core::SendError::Busy | leviculum_core::SendError::PacingDelay { .. },
+                ) => DatagramError::Congested,
+                leviculum_std::Error::Send(leviculum_core::SendError::TooLarge) => {
+                    DatagramError::TooLarge {
+                        max: self.inner.node.link_datagram_mdu(&id).unwrap_or(0),
+                    }
+                }
+                _ => DatagramError::Closed,
+            })
+    }
+
+    fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
+        lock(&self.datagrams).take()
+    }
+
+    fn egress_age_ms(&self) -> Option<u64> {
+        use leviculum_std::EgressClass as C;
+        // Unpaced, the scheduler queues nothing: the queue is the kernel's.
+        self.inner.node.egress_rate()?;
+        let depth = self.inner.node.egress_depth();
+        [C::Control, C::Proof, C::LinkSetup, C::Audio, C::Video]
+            .into_iter()
+            .map(|c| depth.class(c).oldest_age_ms)
+            .max()
+    }
+
+    fn set_egress(&self, rate_bps: Option<u64>, floor_bps: u64, media_age_bound_ms: u64) {
+        use leviculum_std::{EgressFloor, MediaKind};
+        let node = &self.inner.node;
+        let rate = rate_bps.map(|r| r.max(leviculum_std::egress::MIN_RATE_BPS));
+        if node.egress_rate() != rate {
+            node.set_egress_rate(rate);
+        }
+        node.set_egress_floor(EgressFloor {
+            min_bps: floor_bps,
+            ..EgressFloor::default()
+        });
+        for kind in [MediaKind::Audio, MediaKind::Video] {
+            node.set_egress_media_age_bound(kind, Duration::from_millis(media_age_bound_ms));
+        }
+    }
+
+    fn path_of(&self, link: LinkHandle, peer: [u8; 16]) -> PathKind {
+        let Some(id) = lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id) else {
+            return PathKind::Unknown;
+        };
+        if self.inner.node.direct_link_interface(&id).is_some() {
+            return PathKind::Direct;
+        }
+        match self.inner.node.hops_to(&DestinationHash::new(peer)) {
+            Some(1) => PathKind::Neighbour,
+            Some(hops) if hops > 1 => PathKind::Forwarded { hops },
+            _ => PathKind::Unknown,
+        }
     }
 }
 
