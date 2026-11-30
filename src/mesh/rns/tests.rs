@@ -914,3 +914,171 @@ async fn a_landed_send_resets_the_stall_run_and_a_message_from_the_peer_holds_it
     assert_eq!((c.stalled, c.stall_held), (0, 1));
     assert_eq!(zero(&p.a), 0, "the held run's count starts over");
 }
+
+/// D10 sizes: a punched link's Channel carries 1,321 bytes: link MTU 1,400
+/// gives link MDU 1,327, less the 6-byte Channel envelope.
+#[test]
+fn the_direct_channel_part_size_is_1321() {
+    assert_eq!(DIRECT_CHANNEL_MDU, 1_321);
+    assert_eq!(UPGRADE_GUARD_BOUND, Duration::from_secs(54));
+    let d = RnsDirectConfig::default();
+    assert!(d.accept && d.facilitator.is_none() && d.serve_facilitator.is_none());
+}
+
+/// D6, test 16: a node built with direct settings (a facilitator, accepting)
+/// has leviculum's background re-proposal off, and so has one built without
+/// any. Edge's policy core owns every retry. This pins our wiring: the call is
+/// made at build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_built_with_direct_settings_has_leviculums_re_proposal_off() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.direct = Some(RnsDirectConfig {
+        facilitator: Some("127.0.0.1:9".to_owned()),
+        facilitator2: None,
+        serve_facilitator: None,
+        serve_second_port: false,
+        accept: true,
+    });
+    let n = RnsLink::new(c).await.expect("a node with direct settings");
+    assert!(!n.direct_retry_enabled());
+    let d2 = tempfile::tempdir().unwrap();
+    let plain = RnsLink::new(config(d2.path(), None, None)).await.unwrap();
+    assert!(!plain.direct_retry_enabled(), "off without settings too");
+}
+
+/// A proposal on a link with no facilitator is unsupported by name, an unknown
+/// link is closed, and an answer with nothing asked is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_direct_calls_refuse_by_name_when_they_cannot_run() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    assert_eq!(
+        p.a.propose_direct(la).await.unwrap_err(),
+        LinkError::Unsupported,
+        "no facilitator"
+    );
+    assert_eq!(
+        p.a.propose_direct(LinkHandle(999)).await.unwrap_err(),
+        LinkError::Closed
+    );
+    assert!(p.a.answer_direct(la, true).await.is_err(), "nothing asked");
+    assert!(p.a.retire_direct(la).await.is_err(), "not direct");
+    p.a.set_escalation(la, false);
+    p.a.set_upgrade_guard(la, true);
+    p.a.set_upgrade_guard(la, false);
+}
+
+/// D10, test 17: a message cut while the upgrade guard is on uses fragments no
+/// larger than the direct Channel part size. Catches a guard that is not
+/// consulted: on loopback the real part size is far larger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_cut_while_the_guard_is_on_uses_fragments_within_the_direct_part_size() {
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    let msg = vec![0x42u8; 300 * 1024];
+    p.a.send(la, msg.clone()).await.unwrap();
+    let big = p.a.inner.largest_fragment.load(Ordering::Relaxed);
+    assert!(
+        big > DIRECT_CHANNEL_MDU,
+        "unguarded, loopback cuts large: {big}"
+    );
+    p.a.inner.largest_fragment.store(0, Ordering::Relaxed);
+    p.a.set_upgrade_guard(la, true);
+    p.a.send(la, msg.clone()).await.unwrap();
+    let small = p.a.inner.largest_fragment.load(Ordering::Relaxed);
+    assert!(small > 0 && small <= DIRECT_CHANNEL_MDU, "guarded: {small}");
+    // Both arrive whole.
+    for _ in 0..2 {
+        let got = wait_for(&mut p.eb, "the message", |e| match e {
+            LinkEvent::Data { link, bytes } if link == lb => Some(bytes),
+            _ => None,
+        })
+        .await;
+        assert_eq!(got.len(), msg.len());
+        assert!(got.iter().eq(msg.iter()));
+    }
+    // Off again, cut large again.
+    p.a.set_upgrade_guard(la, false);
+    p.a.inner.largest_fragment.store(0, Ordering::Relaxed);
+    p.a.send(la, msg).await.unwrap();
+    assert!(p.a.inner.largest_fragment.load(Ordering::Relaxed) > DIRECT_CHANNEL_MDU);
+}
+
+/// D10, test 18: a message whose part size falls between fragments returns
+/// `PathChanged` and leaves the link open, and sending the whole message again
+/// works. The seam makes the size read small from the second fragment on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_size_that_falls_between_fragments_returns_path_changed_and_the_link_lives() {
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    p.a.inner.mdu_seam.store(500, Ordering::Relaxed);
+    let msg = vec![0x17u8; MAX_MESSAGE];
+    let e = p.a.send(la, msg.clone()).await.unwrap_err();
+    assert_eq!(e, LinkError::PathChanged);
+    assert_eq!(e.token(), "link_path_changed");
+    assert!(in_table(&p.a, la), "the link is open");
+    assert!(!saw(&mut p.ea, is_closed));
+    // The path settled: the caller sends the message again, whole.
+    p.a.inner.mdu_seam.store(0, Ordering::Relaxed);
+    p.a.send(la, msg.clone()).await.unwrap();
+    let got = wait_for(&mut p.eb, "the resent message", |e| match e {
+        LinkEvent::Data { link, bytes } if link == lb => Some(bytes),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.len(), msg.len());
+    assert!(got.iter().eq(msg.iter()), "arrived whole");
+    assert_eq!(p.a.counters().stalled, 0, "a path change is not a stall");
+}
+
+/// Test 19, live: `path_of` reads a neighbour over a shared interface and a
+/// forwarded link through a transport node. (Direct is scripted in the
+/// in-memory network: a punch needs two NATs.) A is a client of T, and so is
+/// B; A dials B through T.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn path_of_reads_forwarded_through_a_transport_node_and_neighbour_to_it() {
+    let (dt, da, db) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let mut ct = config(dt.path(), None, None);
+    ct.enable_transport = true;
+    let (t, port) = listener(ct).await;
+    let a = RnsLink::new(config(da.path(), None, Some(port)))
+        .await
+        .unwrap();
+    let b = RnsLink::new(config(db.path(), None, Some(port)))
+        .await
+        .unwrap();
+    let mut ea = a.take_events().unwrap();
+    let _eb = b.take_events().unwrap();
+    let _et = t.take_events().unwrap();
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !(a.knows(b.own_destination()) && a.knows(t.own_destination())) {
+        assert!(Instant::now() < deadline, "the announces never crossed");
+        t.announce(b"t".to_vec()).await.unwrap();
+        b.announce(b"b".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let to_t = a
+        .dial(&Destination {
+            hash: t.own_destination(),
+        })
+        .await
+        .expect("dial T");
+    assert_eq!(a.path_of(to_t, t.own_destination()), PathKind::Neighbour);
+    let to_b = a
+        .dial(&Destination {
+            hash: b.own_destination(),
+        })
+        .await
+        .expect("dial B through T");
+    let kind = a.path_of(to_b, b.own_destination());
+    assert!(
+        matches!(kind, PathKind::Forwarded { hops } if hops >= 2),
+        "{kind:?}"
+    );
+    let _ = saw(&mut ea, is_closed);
+}
