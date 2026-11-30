@@ -12,7 +12,8 @@ use super::*;
 /// An open engine and the directory that holds its file.
 struct Live {
     store: PersistStore,
-    _dir: tempfile::TempDir,
+    /// Keeps the temp directory alive.
+    dir: tempfile::TempDir,
 }
 
 async fn open(seed_byte: u8) -> Live {
@@ -33,7 +34,7 @@ async fn open(seed_byte: u8) -> Live {
         .expect("engine opens");
     Live {
         store: PersistStore::new(Arc::new(engine)),
-        _dir: dir,
+        dir,
     }
 }
 
@@ -221,4 +222,39 @@ async fn store_port_live_the_unbuilt_verbs_are_unavailable() {
         live.store.received_by(&RowId([2; 32])).await,
         Err(PortError::Unavailable(_))
     ));
+}
+
+/// The sealed store keeps what was put across a reopen, a missing key is
+/// `None`, delete is idempotent, and list filters by prefix.
+#[tokio::test]
+async fn store_port_live_the_sealed_store_survives_a_reopen() {
+    let live = open(0x78).await;
+    let path = live.dir.path().join("sealed.db");
+    {
+        let kv = SealedKv::open(&live.store, &path).await.expect("open");
+        assert!(!kv.custody().is_empty());
+        assert_eq!(kv.get(b"room:1").await.unwrap(), None);
+        kv.put(b"room:1", b"alpha").await.unwrap();
+        kv.put(b"room:2", b"beta").await.unwrap();
+        kv.put(b"other", b"gamma").await.unwrap();
+        kv.put(b"room:1", b"alpha2").await.unwrap();
+    }
+    let kv = SealedKv::open(&live.store, &path).await.expect("reopen");
+    assert_eq!(
+        kv.get(b"room:1").await.unwrap().as_deref(),
+        Some(&b"alpha2"[..])
+    );
+    assert_eq!(kv.get(b"absent").await.unwrap(), None);
+    let mut got = kv.list(b"room:").await.unwrap();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            (b"room:1".to_vec(), b"alpha2".to_vec()),
+            (b"room:2".to_vec(), b"beta".to_vec())
+        ]
+    );
+    kv.delete(b"room:1").await.unwrap();
+    kv.delete(b"room:1").await.unwrap();
+    assert_eq!(kv.get(b"room:1").await.unwrap(), None);
 }
