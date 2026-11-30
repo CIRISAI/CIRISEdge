@@ -2365,6 +2365,10 @@ async fn accord_worker(sh: Arc<Shared>, link: LinkHandle, mut rx: mpsc::Receiver
 /// Queue an accord item for its link's worker, starting the worker with the
 /// first. A full queue is a refusal (`mesh_accord_intake_backlog`).
 fn accord_enqueue(sh: &Arc<Shared>, link: LinkHandle, item: AccordItem) {
+    // Per link: how many items took the unattributed path (they never reach
+    // the link's session, so its accord counters never see them).
+    sh.rec
+        .count("mesh_node_accord_intake_enqueued", Scope::Link(link));
     // Only this link's own task routes its frames, so there is no race here.
     let existing = sh.lock().accord_tx.get(&link).cloned();
     let tx = if let Some(tx) = existing {
