@@ -1202,6 +1202,32 @@ async fn two_nodes_exchange(seeds: (u8, u8), net_seed: u64, a_dials_b: bool, b_d
         keyed,
         "the link keys at both ends, each attributed to the other"
     );
+    // THE END STATE first: each node's real store holds every statement of the
+    // accord set the OTHER node's store serves (the rows and the bundle's
+    // statements), read through the adapter by statement id. The store is the
+    // truth; the counters below say how it got there.
+    for (at_node, other, who) in [(&a, &b, "a"), (&b, &a, "b")] {
+        let served = other.store.accord_set(64, 262_144).await.unwrap();
+        assert!(!served.items.is_empty(), "the other serves an accord set");
+        assert!(
+            served.items.iter().any(|i| i.object_id.is_some()),
+            "and it includes the bundle"
+        );
+        for item in &served.items {
+            assert!(
+                at_node.store.has(&item.statement_id).await.unwrap(),
+                "{who} holds every statement the other serves ({})",
+                item.kind
+            );
+            let got = at_node
+                .store
+                .get(&item.statement_id)
+                .await
+                .unwrap()
+                .expect("held statement reads back");
+            assert_eq!(&*got.bytes, &*item.bytes, "byte for byte ({})", item.kind);
+        }
+    }
     for t in [&ta, &tb] {
         assert_eq!(
             t.get("mesh_peer_no_route_after_hello")
