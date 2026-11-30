@@ -1,5 +1,22 @@
 # Calls on the new link layer (47.0 day one): design
 
+**Revision 2.** Item (i) is ruled by the specification's authors, and this revision designs to it.
+- No MLS anywhere in a call.
+- The stream DEK comes from the room's granted key through `rooms::stream_dek`.
+- The member check is a store-port verb.
+- The host names the current key.
+- The binding bytes do not change.
+- Everything else (binding, trailer, chunks, the **double seal**, the relay's check, pacing) stays as the old code ships it.
+
+What this revision changed:
+- **P3 and the form byte are withdrawn.** The outer hop AEAD stays, and the chunk is byte-identical to the old one.
+- C.2 is rewritten.
+- A.3 lists every MLS tie being deleted.
+- The A4 and budget figures are corrected to 245 B.
+- The call handle gains reach, `end` and the ruled events.
+
+The superseded revision 1 is kept beside this file as `calls_design.r1.md`.
+
 Read-only design. Nothing edited, built or committed. Three supporting digests sit beside this file
 and carry the full citations it summarises:
 - `EDGE_47_CALLS_INV.md`: section A in detail, with every exact construction and its line ranges.
@@ -28,18 +45,19 @@ Short names used throughout:
    - bindings, subscriptions, offers and stamps go whole and reliable on the Channel, in `Frame::Call`.
    There is no per-call address, no A/V leg, and no dial race of its own.
 3. **Direct links are free.** When leviculum moves the link onto a punched path (RETURN_DESIGN Group 3), media moves with it. The call reacts to `PathChanged` and an MTU drop and nothing else.
-4. **The wire is fixed once, on day one:**
-   - the 52-byte header, in full;
-   - P3: one per-hop seal (the link seal), with the old outer hop AEAD deleted;
-   - the STREAM inner nonce that verify v20 mandates;
-   - a 1-byte form discriminator ahead of the header;
-   - every chunk signed with the 72-byte trailer, constructed exactly as before;
-   - no capability bits.
+4. **The wire is the old wire** (ruled: "everything else stays as the old code ships it"):
+   - the 52-byte header;
+   - the inner AEAD under the stream DEK, using the STREAM nonce `av_inner_nonce`, which the old code already named as owed and the pinned verify exports;
+   - the outer hop AEAD;
+   - the 72-byte trailer on every chunk;
+   - the link seal on top.
+   Only the capability bits are deleted. P1, P2 and P3 are not day one (F.2).
 5. **Pure cores, thin drivers.** Every piece is a sans-I/O core (events in, actions out, `now_ms` passed in, every table bounded) except one async driver per call and the node's pacer task.
-6. **Keys and roster are inputs:**
-   - keys come from the `CallKeys` trait (section C.2);
-   - the roster, with each member's hybrid verifying key, comes from the host as plain values.
-   The receive path never waits on the store or the host.
+6. **Keys and membership are ports:**
+   - `CallKeys` is a thin view of `rooms::stream_dek` and `rooms::holds`;
+   - the host names the current key;
+   - membership is the store-port verb `room_member` (C.2), asked once per binding off the chunk path and cached.
+   The receive path never waits on the store or the host for a chunk.
 7. **The relay tree ships on day one:**
    - it is the lifted ALM controller, capacity-first;
    - full mesh is its own degenerate case, so there is no separate mode;
@@ -91,7 +109,7 @@ Model column: CC = CallCongestion.tla; the rest are in `CM/rules_453/`. "Checked
 | av_call/legs.rs | 651 | Per-leg telemetry rows. | `every_leg_reports_its_path_and_mdu` | none | **LIFT WITH CUTS:** per-peer counters instead of legs. |
 | av_call/rxmove.rs | 330 | ReceiverMoves RM1-RM7 and `LatencyFloor`. Pure. | `a_capped_publishers_children_move_themselves_and_come_back`, `a_receiver_whose_own_downlink_is_slow_does_not_move` | AgeFloor, ShedMovers | **LIFT AS IS.** |
 | av_chunk_auth.rs (+ tests 1516) | 2133 | Per-(stream, epoch) Ed25519 `ChunkSigner` (:682); hybrid `StreamKeyBinding` v1/v2; `CSKB` parts; `BindingAssembler`; `ChunkAuth` (:1721, :2064); `BacklogStamp` (:761-860). | KATs; `a_member_cannot_forge_another_members_stream_through_a_relay` | Envelope, EnvelopeCost, Liveness, RoomStamps | **LIFT WITH CUTS.** The cryptography is kept exactly. Cut: the persist directory verify (:1387-1416), replaced by the roster's key; the MLS member check, replaced by the roster; v1 and its dual send; CSKB parts and the assembler, since the Channel now carries whole messages. |
-| av_call_key.rs | 270 | Stream DEK = HKDF(MLS exporter seed, `"ciris-stream-dek/v1"`, …) (:104-143). | own KAT | none | **REBUILD** as an implementation of `CallKeys`, on the room key, using the CLEAN_MESH §5.1a label `CEG-stream-dek/1`. |
+| av_call_key.rs | 270 | Stream DEK = HKDF(MLS exporter seed, `"ciris-stream-dek/v1"`, …) (:104-143). | own KAT | none | **RETIRE** (MLS). Superseded by `rooms::stream_dek` (ruled), which `CallKeys` wraps. |
 | av_keep.rs (+ tests) | 620 | Keep/recording: a DEK per (stream, epoch) registered with persist. | `budget_keep_refused_and_no_key_door` | none | **RETIRE for day one, REBUILD later** as host-written opaque rows. Ties: 4 persist, 3 MLS. |
 | av_attribution.rs | 575 | Per-frame attribution verdicts kept off the event loop. | `a_hello_before_attribution_waits_and_the_leg_comes_up_first_time` | Receive | **RETIRE.** Superseded by `mesh::peer`, which hands up only attributed links. The properties carry into C.7. |
 | av_sink.rs | 1054 | Routes link data and datagrams to the A/V plane, with a strict order filter (:506-540) that drops every reordered datagram. | av_spine_live_node_805 | none | **REBUILD** as the datagram path of `peer.rs` (B.4). The strict filter is retired. |
@@ -102,11 +120,11 @@ Model column: CC = CallCongestion.tla; the rest are in `CM/rules_453/`. "Checked
 | av_addressing.rs | 172 | Per-call scoped address from the MLS group. | none | LinkPath | **RETIRE.** One link per peer. |
 | alm_link.rs | 243 | The transport telemetry ALM reads (lv#35/#94/#91). | indirect | Estimate, SendClock | **LIFT WITH CUTS** into the `LinkLayer` egress reading (B.3). Timed-frame expiries are retired. |
 | egress_budget.rs | 636; 835 at bc1aaefa | The node rate R. bc1aaefa adds a cut to 0.95 × delivered and a 1.1× probe. A token bucket with class order and a bulk floor. `BudgetCore` is pure. | in-file tests; `a_two_person_call_under_a_capped_uplink_engages_stale_and_the_budget`, `six_members_hear_a_publisher_whose_whole_uplink_is_capped` | EstimateRate (checked: `pick` passes), PacerBucket (checked: only `spec` passes), Estimate, Classes | **LIFT WITH CUTS.** Take bc1aaefa's `BudgetCore`. Cut the tokio `task_local!` class (:136-167) and use an explicit class argument. It must sit behind the pacer's class queues (C.6). bc1aaefa is "not yet compiled" (its commit message). |
-| realtime_av.rs | 2101 | `SealedAvChunk`, the 52 B header (:330-420); inner and outer AEAD; codec ids (:181-208); `ReceiverLayerPolicy`; `RealtimeFanout`. | relay_multi_tier_inner_byte_identity | Envelope, EnvelopeCost | **LIFT WITH CUTS.** Keep the header, codec/layer, inner seal and `ReceiverLayerPolicy`. Delete the outer hop AEAD (P3) and `RealtimeFanout`. Switch the inner nonce to STREAM (:502-506 records it as owed). |
-| realtime_av_dispatcher.rs | 2052 | Async fan-out over old traits, the per-link outer key, and trial-opening `link_seq` (:434). | realtime_av_dispatcher_e2e | none | **REBUILD** as the call driver's forward over `MediaPort`. |
+| realtime_av.rs | 2101 | `SealedAvChunk`, the 52 B header (:330-420); inner and outer AEAD; codec ids (:181-208); `ReceiverLayerPolicy`; `RealtimeFanout`. | relay_multi_tier_inner_byte_identity | Envelope, EnvelopeCost | **LIFT WITH CUTS.** Keep the header, codec/layer, inner seal, **outer hop seal** (`seal_av_outer`/`open_av_outer` :740-762, nonce `av_chunk::outer_nonce(link_id, link_seq)`) and `ReceiverLayerPolicy`. Delete `RealtimeFanout`. Switch the inner nonce to STREAM (:502-506 records it as owed). |
+| realtime_av_dispatcher.rs | 2052 | Async fan-out over old traits, the per-link outer key, and trial-opening `link_seq` (:252-260, :400-440 `HopGap`, `open_at_first_counter`). | realtime_av_dispatcher_e2e | none | **REBUILD** as the call driver's forward over `MediaPort`. **LIFT AS IS** `HopGap`, `hop_counter_candidates` and `open_at_first_counter`: the hop counter belongs to the double seal, which stays. |
 | realtime_av_runtime.rs | 2405 | `LeviculumAvSender` (:1595-1900): `try_send_unordered_as`, the timed-Channel fallback, `MediaTtl`. | `a_lost_datagram_is_never_resent_and_the_hop_resyncs_past_it` | Pacer | **REBUILD** into `rns.rs` (B.3). The fallback is retired: it existed only for older peers. |
 | realtime_av_relay.rs | 1503 | The older SFU `RelayNode`. | relay_multi_tier_inner_byte_identity | none | **RETIRE.** Superseded by ALM forwarding. |
-| realtime_av_mls.rs | 2403 | openmls X-Wing wrapper (101 MLS refs). | spine e2e | none | **RETIRE.** No MLS in 47. Replaced by `CallKeys`. |
+| realtime_av_mls.rs | 2403 | openmls X-Wing wrapper (111 MLS refs). | spine e2e | none | **RETIRE** (A.3). No MLS in a call (ruled). |
 | realtime_av_session.rs | 1865 | `AvSession` per-stream MLS rekey. | spine e2e | none | **RETIRE.** |
 | controller/mod.rs | 597 | Config (hysteresis 0.20, dwell 10 s, failover 2 s, join jitter 1 s), `hash_rank`, `ControlMsg`. | closed_loop_sim | Tree | **LIFT AS IS** (3 cap mentions to strip). |
 | controller/admission.rs | 2552 | C2: usable = min(commit·advertised, measured) − committed − reserve; admit, refuse, shed by hash rank. | `c3_admits_and_a_closed_relay_refuses_by_name`, `a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed` | Tree, ShedMovers | **LIFT AS IS.** Drop the canonical 5 % class: serve seats never relay (`a_serve_seat_in_the_room_never_relays`). |
@@ -142,6 +160,26 @@ Inside `OLD reticulum.rs`, the call-relevant sites:
 - relay_multi_tier_inner_byte_identity, except the intent "a relay never holds the stream key", which is kept in C.7.
 - av_call_record_805's 6 tests: they move to the host and store, since edge does not parse the row.
 
+### A.3 MLS ties in the call stack: deleted, not ported (ruled)
+
+Counts are `grep -cE 'openmls|realtime_av_mls|CohortGroup|cohort_group|exporter|ScopeLifecycle|group_epoch'` at OLD.
+
+| Site | MLS refs | What it was | Replaced by |
+|---|---|---|---|
+| transport/realtime_av_mls.rs | 111 | openmls 0.8.1 X-Wing wrapper (`Member`, KeyPackage, commits) | nothing; deleted |
+| transport/realtime_av_session.rs | 94 | `AvSession`, the older shape's per-stream MLS group and epoch rekey | nothing; deleted |
+| transport/av_call_key.rs | 19 | stream DEK from the room group's MLS exporter (:3-36, :104-143) | `rooms::stream_dek(&KeyName, &StreamId)` |
+| transport/av_call.rs | 11 | `use crate::mls::CohortGroup` (:99) and `ScopeLifecycle` (:100); `room_group: CohortGroup` in the start args and state (:1306, :1315, :1617, :1812-1814); `call_group_id` (:1363, :2636); epoch rolls on the room group's epoch (:3907, :3969, :4622); the module doc (:10) | `CallStart.key` and `Call::set_key` from the host; `CallId` from the host |
+| transport/av_call/tests.rs | 10 | MLS fixtures | `FixedKeys` + an in-memory `room_member` |
+| transport/av_chunk_auth.rs | 1 call (+ doc :6-43) | "publisher is a member of the room's MLS group" | store-port `room_member` (C.2); the token `av_binding_publisher_not_member` stays |
+| transport/realtime_av_runtime.rs | 8 | `realtime_av_mls::Member` (:108); `joiner_key_package` (:581); the epoch-DEK test (:2188) | deleted |
+| transport/av_spine.rs (+tests) | 10 + 4 | the older runtime over `AvSession` | deleted with the leaves |
+| transport/av_keep.rs (+tests) | 3 + 1 | keep DEK under the MLS epoch | deleted (keep is later; it will use `rooms::stream_dek`) |
+| av_addressing.rs | 6 | per-call address from the `AvSession` group | deleted (one link per peer) |
+| mls/{cohort_group, boot, scope_state, welcome_wrap, crypto_panic, mod}.rs; cohort_addressing.rs | 425 / 13 / 8 / 2 / 39 / 10; 26 | the room MLS group itself | outside the call stack; already gone in 47 (CLEAN_MESH §5.1a "no MLS anywhere on day one") |
+
+Witnesses that read MLS go with it: `realtime_av_spine_e2e` and the `publisher_create_wires_mls_epoch_dek` unit test. Their intent is kept as K4's derivation and roll tests.
+
 ---
 
 ## B. The link layer gap
@@ -172,8 +210,7 @@ Full text is in `EDGE_47_CALLS_LINK.md`. I verified these against the code: `LEV
 
 | Plaintext layout | Frame budget at MTU 500 | At MTU 1400 (direct) |
 |---|---|---|
-| Old layout (156 B overhead) | 245 B | 1141 B |
-| With P3 + form byte (1 + 52 + 16 + 72 = 141 B) | **260 B** | — |
+| The old (and day-one) layout: 52 + 16 + 16 + 72 = 156 B overhead | **245 B** | 1141 B |
 
 ### B.2 What the new tree lacks
 
@@ -258,25 +295,25 @@ pub enum MediaSendError { NotReady, Congested, TooLarge { max: usize }, Closed, 
 | R1 | Numbering order is wire order. | Seal and send run under one lock, and datagrams go to leviculum untagged so its egress scheduler keeps them FIFO. Audio-before-video priority happens in edge's pacer before sealing. With `_as(kind)` tagging, one audio packet could jump a video queue up to 800 ms deep (≈122 sequences at 153 pkt/s). That is past leviculum's 64, and the whole queue would be dropped as late. |
 | R2 | Overload on the media lane never closes a link. | |
 | R3 | The media gate opens only once the link is attributed and no promotion is in flight. | Otherwise a responder's phase-1 datagram can overtake its own Channel promotion. The initiator then gets `PhaseBeforePromotion` and closes the link. |
-| R4 | Every chunk is cut at the fixed base budget (260 B), never at the current link's MTU. | A relay forwards unchanged onto any link, and a direct move only ever lowers the MTU (1400, then probes at 1280 and 1232; `LEV direct_link/wire.rs:1025`). A link whose `max_plaintext() < 401` cannot carry the call and is refused by name. |
+| R4 | Every chunk is cut at the fixed base budget (245 B of media), never at the current link's MTU. | A relay forwards unchanged onto any link, and a direct move only ever lowers the MTU (1400, then probes at 1280 and 1232; `LEV direct_link/wire.rs:1025`). A link whose `max_plaintext() < 401` cannot carry the call and is refused by name. |
 | R5 | No fallback, no capability bit, no lever. | |
 
 ### B.4 Is a 128 window enough?
 
 There are two windows in series: leviculum's 64 (this one binds) and the seal's 128 (upstream's, fixed by the known answers, `NEW seal.rs:23-27`). Under R1 they advance together.
 
-Packet rates at a 260 B frame budget:
+Packet rates at a 245 B frame budget:
 
 | Stream | Packets/s |
 |---|---|
 | Audio, 40 ms framing | 25 per stream |
-| Video 300 kbit/s | 144 |
-| Video 1 Mbit/s | 481 |
-| Video 2.5 Mbit/s | 1202 |
-| A relay link to one child carrying 6 × 300 kbit/s | 865 |
+| Video 300 kbit/s | 153 |
+| Video 1 Mbit/s | 510 |
+| Video 2.5 Mbit/s | 1276 |
+| A relay link to one child carrying 6 × 300 kbit/s | 918 |
 
 The reorder a window of W tolerates at rate r is T = W / r:
-- at 64: 444 ms, 133 ms, 53 ms, 74 ms for the four video and relay rates above;
+- at 64: 418 ms, 125 ms, 50 ms, 70 ms for the four video and relay rates above;
 - at 128: double those.
 
 Where reorder comes from:
@@ -284,7 +321,14 @@ Where reorder comes from:
 - **A path move does,** once per move, at a depth of about r × Δ (Δ ≈ 100 ms). The excess past the window is late-dropped, which looks like a short loss burst.
 - **Loss** never causes a false refusal: the window moves only on frames that opened.
 
-Verdict:
+**With the double seal kept, the binding filter is the old strict order filter, not a window.**
+- The outer hop seal's `link_seq` is implicit. The receiver opens at the first counter candidate that authenticates (`open_at_first_counter`, OLD dispatcher.rs:432-440), steered by `HopGap` from the leviculum sequence gap. A datagram behind the newest one opened is dropped (OLD av_sink.rs:506-540).
+- That is the old shipped behaviour, and day one lifts it as is: a reorder is read as a loss.
+- Under R1 and one FIFO path there is no reorder, so this costs nothing in steady state. A path move costs one burst of about r × Δ datagrams.
+- The seal's 128 window and leviculum's 64 never bind before the strict filter does.
+- The improvement belongs after day one (F.12): bind `link_seq` to leviculum's per-datagram sequence, which the receiver already gets. That removes the trial-open and lets reorder inside the window survive. It changes no bytes on the wire, only the counter both ends feed the outer nonce.
+
+Verdict on the windows themselves:
 - **128 suffices.** A wider window would only admit frames already past playout (≤ 400 ms audio, 800 ms video).
 - I recommend one small leviculum fork change after day one: make its window 128 too (a u128 bitmap, `LEV link/datagram.rs:37-38, 88-145`), so a 1.2 kpkt/s link tolerates 100 ms.
 - If P2 lands (section F.2), leviculum's window goes and the seal's 128 binds, which is the same answer.
@@ -333,12 +377,12 @@ impl MemNet {
 
 ```
 src/call/
-  mod.rs        Call handle, CallStart, Roster, CallEvent, CallError         (driver-facing API)
+  mod.rs        Call handle, CallStart, CallEvent, CallError                 (driver-facing API)
   types.rs      RoomRef, CallId, StreamId, KeyName, MemberIx, Layer, CodecClass, Class
-  keys.rs       trait CallKeys, StreamKey, KeyState                          (port)
-  wire.rs       chunk header + form byte, CallFrame (control), binding codec   (pure codec)
+  keys.rs       trait CallKeys (view of rooms), KeyName, held-key set          (port + pure)
+  wire.rs       chunk header, CallFrame (control), binding codec               (pure codec)
   auth.rs       ChunkSigner, StreamKeyBinding, Bindings (bound-key table), BacklogStamp  (pure + crypto)
-  inner.rs      inner AEAD seal/open (STREAM nonce)                           (pure + crypto)
+  seal.rs       inner AEAD (STREAM nonce) + outer hop AEAD + HopGap/hop counter (pure + crypto, lifted)
   send.rs       Packetiser (40 ms audio, video fragmenter), SendStage         (pure core)
   recv.rs       ReceiveStage (typed stages 1-5), ReorderWindow                (pure core)
   tree/         lifted ALM: mod (config, hash_rank), admission, selector, path_meter,
@@ -350,110 +394,132 @@ src/mesh/
   pace.rs       Pacer core + PacerTask                                        (core + driver)
 ```
 
-### C.2 The two ports: `CallKeys`, and what the host hands the call
+### C.2 The ports: `CallKeys`, `room_member`, and what the host hands the call (ruled)
+
+**Keys: a thin view of `rooms`.**
+
+The `rooms` module (edge-owned, CLEAN_MESH §5.1a) holds the room epoch keys and exposes, as ruled:
+- `stream_dek(key: &KeyName, stream_id) -> StreamDek`, which is HKDF-SHA256 with:
+  - `ikm` = the room epoch key `seed`;
+  - `salt` empty;
+  - `info` = the deterministic encoding of `["CEG-stream-dek/1", room group id, minter, epoch, stream_id]`;
+  - output length 32;
+- `holds(key) -> bool`.
 
 ```rust
-/// The name of a room key: (room, minter, epoch). The chunk header's `epoch` IS `name.epoch`.
+/// A room epoch key's name: (room, minter, epoch). `epoch` is the room key's epoch number and is
+/// what the binding's `epoch` field and the chunk header's `epoch` carry (bytes unchanged).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyName { pub minter: PeerRef, pub epoch: u64 }
+pub struct KeyName { pub room: RoomRef, pub minter: PeerRef, pub epoch: u64 }
 
-/// A per-stream content key: 32 bytes, zeroized on drop, never Debug-printed.
-pub struct StreamKey(zeroize::Zeroizing<[u8; 32]>);
-
-/// Which names the call may seal and open under. At most two held, mirroring the
-/// old "two newest epochs per stream" (OLD av_chunk_auth.rs install rule).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyState { pub current: Option<KeyName>, pub previous: Option<KeyName> }
+pub use crate::rooms::StreamDek;   // 32 B, zeroized, no Debug
 
 pub trait CallKeys: Send + Sync + 'static {
-    /// Derive the key for `stream` under `name`. Synchronous and local: it reads only key
-    /// material already installed. `None` = not held (the chunk is counted `call_key_not_held`).
-    fn stream_key(&self, room: &RoomRef, stream: &StreamId, name: &KeyName) -> Option<StreamKey>;
-    /// The names held for `room` now, and every change to them. The call reads `borrow()` on
-    /// each send and receive, and wakes on `changed()` to roll its own streams.
-    fn watch(&self, room: &RoomRef) -> tokio::sync::watch::Receiver<KeyState>;
+    /// `rooms::stream_dek`. Sync, local, never waits. `None` iff `!holds(key)`.
+    fn stream_dek(&self, key: &KeyName, stream: &StreamId) -> Option<StreamDek>;
+    /// `rooms::holds`.
+    fn holds(&self, key: &KeyName) -> bool;
+}
+impl CallKeys for crate::rooms::Rooms { /* two one-line forwards */ }
+```
+
+- **There is no watch in the trait. The host names the current key** (ruling 3):
+  - `CallStart.key` gives the first key;
+  - `Call::set_key(KeyName)` says a newer one was chosen.
+- **On `set_key`, every own stream rolls:**
+  - a new chunk key;
+  - a binding with `epoch = key.epoch`, re-sent;
+  - `chunk_seq` back to 0 (the STREAM counter is epoch-local, per `av_inner_nonce`'s doc at av_chunk.rs:136-143);
+  - `last = true` on the final chunk under the old key.
+  Old and new overlap, and a stream keeps its two newest (the old install rule).
+- **Receiving: a chunk's epoch selects the held keys with that number.** The core keeps `held: SmallVec<[KeyName; 4]>`, made of the keys the host named (current plus previous), further bounded per stream to its two newest bound epochs.
+  - Where two held keys share a number (two members minted at once), the sender seals under the one the host named.
+  - A receiver holding both opens with the one that authenticates: at most 2 inner AEAD trials, and the winner is cached per (stream, epoch) so later chunks open first time.
+  - A chunk whose epoch matches no held key is `call_epoch_not_held`.
+- **A removed member hears nothing after the roll.** The host mints on removal (§5.1a), names the new key, and every stream rolls. The removed device never holds the new key.
+
+**The member check: a store-port verb.** The refusal token stays `av_binding_publisher_not_member`.
+
+```rust
+// src/store_port.rs, on the store trait:
+/// Is `peer` a member of `room` by the store's roster answer, and with which verifying key.
+/// The library never parses a roster or key row; the store answers.
+async fn room_member(&self, room: &RoomRef, peer: &PeerRef) -> Result<RoomMember, PortError>;
+
+pub enum RoomMember {
+    /// A member now. `key` is the member's hybrid verifying key (Ed25519 32 B + ML-DSA-65 1952 B)
+    /// from the store's key record, used to verify the binding's bound signature.
+    Member { key: HybridVerifyingKey, roster_version: u64 },
+    NotMember,
+    /// The store cannot answer yet (a roster row still held); retried, never read as NotMember.
+    Waiting(WaitKind),
 }
 ```
 
-**Room-key answer (likely).** `rooms::RoomCallKeys` implements this with CLEAN_MESH §5.1a: `HKDF-SHA256(ikm = room key[name], info = "CEG-stream-dek/1" ‖ room group id ‖ minter ‖ u64be epoch ‖ stream_id)`.
-- `watch` is fed by `rooms` on install and retire.
-- The host's "pick when two mints are concurrent" rule lives in `rooms`, so `current` is single-valued.
-
-**Own-group answer.** The same trait. `KeyName.minter` names the call group's committer and `epoch` its epoch.
-
-**The call core consumes `KeyState` only:**
-- On a `current` change it rolls each own stream: a new chunk key, a new binding, epoch = `name.epoch`, and `chunk_seq` restarting at 0. This is CC 5.3.3.7 nonce safety: the key changes with the epoch.
-- It opens a chunk under whichever of `current` and `previous` has that epoch.
-- A chunk under neither is `call_epoch_not_held`.
-- A roster removal arrives as a mint, which shows up as a `current` change: "a removed member hears nothing after the roll".
+- **Where it sits:** binding acceptance step 5 (C.4) only.
+  - The call driver asks it once per (publisher, roster version) and caches the answer in `RosterView`.
+  - While the answer is pending, the binding waits in a bounded table: `BINDINGS_PENDING = 4` per link, `16` per call. Chunks for that stream are counted `av_chunk_unbound`.
+  - So the chunk path never waits on the store (Receive.tla LoopNeverBlocks).
+  - The old code already verified the hybrid signature "via the directory" (OLD av_chunk_auth.rs:1387-1416). The verifying key rides this same answer, so there is one store round trip per binding, not two.
+- **Roster changes:** the host calls `Call::roster_changed()`. The driver drops cached answers, re-asks for every bound publisher, and a `NotMember` drops that member's bindings and forwarding at once (RevocationStopsForwarding). The key roll then follows from `set_key`.
 
 **`CallStart`: what the host hands the call, as plain values.**
 
 ```rust
 pub struct CallStart {
-    pub room: RoomRef,              // Arc<str>; enters StreamId and the binding as utf8 (bytes unchanged)
-    pub call_id: CallId,            // [u8;32], the host's handle (from the chat:call:v1 row it signed); never key input
-    pub me: PeerRef,                // own federation key id = the binding's publisher field
-    pub signer: Arc<dyn HybridSigner>, // signs bindings (Ed25519 then ML-DSA-65 over bytes‖sig_ed); the node's federation signer
-    pub roster: Roster,
-    pub relay: bool,                // offer to relay (the old RELAY bit, now policy)
-    pub layers: LayerPolicy,        // default receive policy (ReceiverLayerPolicy, lifted)
-}
-pub struct Roster {
-    pub version: u64,                         // monotone; an older version is ignored
-    pub members: Vec<RosterMember>,           // the store's room roster, ≤ MAX_ROOM_MEMBERS (256)
-}
-pub struct RosterMember {
-    pub peer: PeerRef,                        // key id
-    pub verify: HybridVerifyingKey,           // Ed25519 32 B + ML-DSA-65 1952 B, from the store's key record
-    pub attending: bool,                      // the host's reading of chat:call:v1 rows
+    pub room: RoomRef,               // Arc<str>; utf8 into StreamId and the binding (bytes unchanged)
+    pub call_id: CallId,             // [u8;32], the host's handle from the chat:call:v1 row it signed; never key input
+    pub me: PeerRef,                 // own federation key id = the binding's publisher field
+    pub signer: Arc<dyn HybridSigner>, // the node's federation signer; signs bindings (Ed25519, then ML-DSA-65 over bytes‖sig_ed)
+    pub key: KeyName,                // the room key the host names current (ruling 3)
+    pub attendees: Vec<PeerRef>,     // who has joined, the host's reading of chat:call:v1 rows; ≤ MAX_ATTENDEES
+    pub relay: bool,                 // offer to relay (the old RELAY bit, now policy)
+    pub layers: LayerPolicy,         // default receive policy (ReceiverLayerPolicy, lifted)
 }
 ```
 
-- **Own stream id inputs** are `room` and `me`. The 32-byte join nonce is **drawn by edge** from OsRng per published track, never handed in, so a host restart cannot reuse a stream id (OLD AV_CALL_API.md §3.1, nonce safety).
+- **Own stream id inputs** are `room` and `me`. The 32-byte join nonce is **drawn by edge** from OsRng per published track, never handed in, so a host restart cannot reuse a stream id (OLD AV_CALL_API.md §3.1).
 - `CallEvent::TrackPublished { stream }` reports it, in case the host's row names streams.
-- **The roster carries the verifying keys,** so binding verification (C.4) is local and synchronous and the receive path never waits on the store. If the store-port authors prefer a verb (`member_keys(room)`), the host calls it and fills this struct. The library still never parses a row.
-- **Updates:** `Call::set_roster(Roster)`.
-  - A member gone from `members` has its bindings dropped and its forwarding stopped at once. This is Tree.tla's RevocationStopsForwarding and Receive's NoDeliveryPastRevocation.
-  - A member whose `attending` turns false is offered nothing and subscribed to by no one.
-- **Carried, not parsed:** the `chat:call:v1` row travels as an ordinary row. Ringing is the host's.
+- **Attendance:** `Call::set_attendees(Vec<PeerRef>)`. An attendee is dialled, offered and subscribed. A non-attendee member's binding is still accepted when it arrives (a late joiner whose row has not reached us yet).
+- **Carried, not parsed:** the `chat:call:v1` row travels as an ordinary row. **The ring is the host's** (a row or a sealed envelope), not the call core's.
 
 ### C.3 Frames: `call::wire`
 
-**Datagram lane plaintext: one chunk per datagram.**
+**Datagram lane plaintext: one chunk per datagram, byte-identical to the old chunk** (OLD realtime_av.rs:330-420, :740-762).
 
 ```
 off  len  field
-0    1    form            0x01 = full header (0x02 reserved for P1 compact; unknown -> call_form_unknown)
-1    32   stream_id
-33   8    epoch u64be     (= KeyName.epoch)
-41   8    chunk_seq u64be (epoch-local, from 0)
-49   1    codec_id        (0x01 SVC, 0x04 temporal-layered, 0xFF opaque/audio; OLD realtime_av.rs:181-208)
-50   1    spatial
-51   1    temporal
-52   1    quality         (0xFF requires 0,0,0; 0x04 requires s=q=0: OLD :612-619)
-53   n    inner AEAD ciphertext ‖ tag 16
-53+n 72   trailer: u64be source_ms ‖ Ed25519 sig 64
+0    32   stream_id
+32   8    epoch u64be     (= the room key's epoch number)
+40   8    chunk_seq u64be (epoch-local, from 0; < 2^32 per av_inner_nonce)
+48   1    codec_id        (0x01 SVC, 0x04 temporal-layered, 0xFF opaque/audio; OLD :181-208)
+49   1    spatial
+50   1    temporal
+51   1    quality         (0xFF requires 0,0,0; 0x04 requires s=q=0: OLD :612-619)
+52   n+88 OuterAEAD_hop( InnerAEAD_dek(media) ‖ trailer 72 ) ‖ outer tag 16
+          inner = AES-256-GCM(StreamDek, av_inner_nonce(dek, stream, epoch, seq, last)), tag 16
+          trailer = u64be source_ms ‖ Ed25519(chunk_key, msg) 64
+          outer = AES-256-GCM(hop key, av_chunk::outer_nonce(link_id, link_seq))
 ```
 
-- The 52 B header is exactly the old one (OLD realtime_av.rs:330-420), offset by the form byte.
-- P1, the short handle, is **not** on day one:
-  - Envelope.tla's SX rows pass, but only at K=3. `ReachReorder` was never reached, so the reorder half is vacuous (`EDGE_47_CALLS_DOCS.md` §a).
-  - The Constitution's text change is owed (CALLS_SOTA.md:236-238).
-  - The form byte makes P1 a new form later, refused by name by any receiver that lacks it.
-- **Bounds:** 1 + 52 + 16 + 72 = 141 B of overhead, so the frame budget is 260 B at base. `BASE_CHUNK_PLAINTEXT = 401`, the base `max_plaintext`, and R4 cuts every chunk to it.
+- The whole thing then rides the link seal's Datagram lane (26 B).
+- **Bounds:** 156 B of overhead. `BASE_CHUNK_PLAINTEXT = 401` (the base `max_plaintext`), so the media budget is `BASE_FRAME_BUDGET = 245` B. R4 cuts every chunk to it.
+- P1, the short handle, is not day one:
+  - Envelope's SX rows passed only at K=3, with reorder never reached.
+  - The Constitution's text is owed.
+  - There is no form byte.
 
 ```rust
-pub const FORM_FULL: u8 = 0x01;
-pub const HEADER_LEN: usize = 53;           // form + 52
+pub const HEADER_LEN: usize = 52;
 pub const TRAILER_LEN: usize = 72;
+pub const CHUNK_OVERHEAD: usize = HEADER_LEN + 16 + 16 + TRAILER_LEN;      // 156
 pub const BASE_CHUNK_PLAINTEXT: usize = 401;
-pub const BASE_FRAME_BUDGET: usize = BASE_CHUNK_PLAINTEXT - HEADER_LEN - 16 - TRAILER_LEN; // 260
+pub const BASE_FRAME_BUDGET: usize = BASE_CHUNK_PLAINTEXT - CHUNK_OVERHEAD; // 245
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChunkHeader { pub stream: StreamId, pub epoch: u64, pub seq: u64, pub codec: CodecClass, pub layer: Layer }
-pub struct ChunkRef<'a> { pub header: ChunkHeader, pub header_bytes: &'a [u8; 53], pub inner: &'a [u8], pub trailer: &'a [u8; 72] }
+pub struct ChunkRef<'a> { pub header: ChunkHeader, pub header_bytes: &'a [u8; 52], pub sealed: &'a [u8] /* outer ct ‖ tag */ }
 pub fn parse_chunk(bytes: &[u8]) -> Result<ChunkRef<'_>, WireError>;          // parse once: the proof is the type
-pub fn write_header(h: &ChunkHeader, out: &mut [u8; 53]);
+pub fn write_header(h: &ChunkHeader, out: &mut [u8; 52]);
 ```
 
 **Reliable control: `CallFrame` inside `Frame::Call`.**
@@ -495,27 +561,34 @@ The construction is unchanged (OLD av_chunk_auth.rs:113-134, 509-522, 682, 724-7
 - **The trailer.**
   - `msg = "ciris-edge:av-chunk-sig:v2" ‖ stream_id ‖ u64be epoch ‖ u64be chunk_seq ‖ codec ‖ s ‖ t ‖ q ‖ u64be source_ms ‖ inner_aead (incl. tag)`
   - `trailer = u64be source_ms ‖ Ed25519.sign(chunk_key, msg)`. Verification is `verify_strict`.
-  - The form byte is outside `msg`, so the signature is unchanged.
 - **The binding (v2 only).** Its byte layout is in `EDGE_47_CALLS_INV.md` §A.3. Its domain is `"ciris-edge:av-stream-key:v2"`.
   - It is hybrid bound: `sig_ed = Ed25519(fed key, signed_bytes)` and `sig_mldsa = ML-DSA-65(fed key, signed_bytes ‖ sig_ed)`, verified Strict.
   - It is at most 8192 B.
   - It is re-announced every 10 s, at each roll before the first chunk, and to each new subscriber.
-  - Per CLEAN_MESH §5.1a "the binding's bytes do not change". Its `epoch` field = `KeyName.epoch`.
-- **Acceptance order**, the old order with the store replaced by the roster:
+  - Per the ruling "the binding's bytes do not change": version 0x02, layout and known answers stand. Its `epoch` field = the room key's epoch number.
+- **Acceptance order**, the old order with the MLS check replaced by the store's roster answer:
   1. parse;
   2. a seen-ring of 128 ids;
   3. room = the call's room;
   4. the stream id re-derives;
-  5. the publisher is in `Roster.members`;
-  6. hybrid verify against that member's `verify` key;
+  5. the publisher is a member by the store-port verb `room_member` (C.2), cached per roster version, else `av_binding_publisher_not_member`;
+  6. hybrid verify against the `key` that answer carries;
   7. install: the two newest epochs per stream, `MAX_STREAMS_PER_PUBLISHER = 4`, stale refused.
 - **BacklogStamp.** 124 B, signed by the chunk key over `"ciris-edge:av-backlog-stamp:v1" ‖` its first 60 B. Unchanged.
-- **The inner seal** (`call::inner`). `AES-256-GCM(StreamKey, nonce = STREAM nonce(stream, epoch, chunk_seq))`.
+- **The inner seal** (`call::seal`). `AES-256-GCM(StreamDek, nonce = av_inner_nonce(dek, stream, epoch, chunk_seq, last))`.
   - This is verify's CC 5.3.3.1 construction, `av_inner_nonce(epoch_dek, stream_id, epoch, chunk_seq, last)`, exported by the pinned verify (av_chunk.rs:133-167). OLD realtime_av.rs:502-506 records it as owed in place of the deprecated nonce.
-  - It is a wire change, made once, now. **Not invented here:** the task takes the function from verify (F.4).
-- **The outer hop AEAD is deleted (P3).** The link seal's Datagram lane is the one per-hop seal: AAD `0x02 ‖ lane ‖ phase ‖ link_id`, nonce `lane ‖ 0 ‖ counter`.
-  - A relay opens only the link seal, verifies the trailer with the bound chunk key, and forwards the 53 + n + 72 bytes unchanged under the next link's seal.
-  - It never holds the stream key.
+  - It is the change the old code recorded as owed. **Not invented here:** the function comes from verify.
+- **The outer hop AEAD stays** (ruled), lifted from OLD realtime_av.rs:740-762 and dispatcher.rs:252-260, 400-440. Per hop:
+  - `AES-256-GCM(hop key, nonce = ciris_verify_core::substrate::av_chunk::outer_nonce(link_id, link_seq))` over `inner ‖ trailer`;
+  - `link_seq` is implicit, monotonic per direction per link;
+  - the receiver opens at the first `hop_counter_candidates` value that authenticates, bounded by `HOP_COUNTER_MAX_OPENS` and steered by `HopGap` from leviculum's sequence gap;
+  - the strict order filter drops any datagram at or behind the newest one opened.
+  A relay opens only the link seal and the outer seal, verifies the trailer with the bound chunk key, and re-seals the outer seal for the next hop with that link's hop key and counter. The inner bytes and the trailer are forwarded unchanged. **It never holds the stream DEK.**
+- **The hop key is the one new input.** The old `transit_key` was "this end's SEAL key from the link's transit KEX" (OLD dispatcher.rs:443-446, `av_transit_handshake::LinkTransit::seal_key`), and that KEX is retired.
+  - The new handshake's nearest equivalent is `ciris_crypto::transit::SessionKeys::seal_key(role)` / `open_key(role)` (cirisverify d0e20f2 `transit.rs:362-375`). These are the raw per-direction keys, of which E1's Datagram-lane key is the HKDF `link_seal_key(k_dir, link_id)` (`transit.rs:1525-1535`).
+  - Reusing either one as the AES key under a second nonce construction is a cryptographic choice, not a port, so it goes to verify (F.4).
+  - The hop key changes at each key phase, and the promoted phase's key is used once the seal reports phase 1.
+  - `peer.rs` hands the hop key pair to the call through `MediaPort::hop_keys()`. Tests use a fixed key.
 
 ```rust
 pub struct ChunkSigner { /* ed25519 secret, stream, epoch */ }
@@ -529,7 +602,10 @@ impl StreamKeyBinding { pub fn sign(&self, s: &dyn HybridSigner) -> Result<Vec<u
 /// The bound-key table. Pure apart from signature arithmetic; bounded.
 pub struct Bindings { /* (stream) -> [epoch;2] -> chunk key, publisher MemberIx, kind, framing; seen ring 128 */ }
 impl Bindings {
-    pub fn accept(&mut self, now_ms: u64, bytes: &[u8], room: &RoomRef, roster: &RosterView) -> Result<Bound, AuthError>;
+    /// Steps 1-4; returns the publisher to ask `room_member` about, or Bound if the cached answer is held.
+    pub fn accept(&mut self, now_ms: u64, bytes: &[u8], room: &RoomRef, members: &RosterView) -> Result<Accept, AuthError>;
+    /// Steps 5-7 once the answer lands (`Accept::NeedMember { publisher, pending_id }`).
+    pub fn on_member(&mut self, now_ms: u64, pending_id: u32, answer: &RoomMember) -> Result<Bound, AuthError>;
     pub fn check(&self, c: &ChunkRef<'_>) -> Result<Authentic, AuthError>;   // stage 4
     pub fn drop_member(&mut self, m: MemberIx);
 }
@@ -541,7 +617,7 @@ Bounds:
 - seen-ring: 128;
 - bindings in flight per link: 4.
 
-The refusal tokens are kept from av_chunk_auth_wire.md §4, except `av_binding_publisher_not_member`, which is now answered from the roster.
+The refusal tokens are kept from av_chunk_auth_wire.md §4. `av_binding_publisher_not_member` is unchanged and is now answered by `room_member`.
 
 ### C.5 The send pipeline (`call::send`, then `mesh::pace`)
 
@@ -549,12 +625,13 @@ These are the typed stages of TRANSPORT_PRIMITIVES §9.2 OUT. Each arrow is a ty
 
 ```
 host MediaFrame{track, codec, layer, bytes, capture_ms}
-  -> Packetiser::push(now, frame)           -> Vec<Unit>       (audio: one 40 ms frame = one chunk, refused if > 260 B;
+  -> Packetiser::push(now, frame)           -> Vec<Unit>       (audio: one 40 ms frame = one chunk, refused if > 245 B;
                                                                 video: frame.rs fragmenter, 8 B marker, ≤ 4096 frags, ≤ 1 MiB)
-  -> SendStage::seal(unit, &StreamKey, &ChunkSigner) -> SealedChunk  (inner AEAD once, trailer once; chunk_seq consumed HERE)
-  -> CallCore fan-out: SealedChunk × children (the tree's forwarding set, own stream depth 0)
-  -> Pacer::offer(now, Queued{class, link, bytes, deadline_ms})  (ONE charge at wire size, at dequeue)
-  -> MediaPort::try_send(bytes)             (link seal Datagram lane + layer, one lock: R1)
+  -> SendStage::seal(unit, &StreamDek, &ChunkSigner) -> InnerChunk  (inner AEAD once, trailer once; chunk_seq consumed HERE)
+  -> CallCore fan-out: InnerChunk × children (the tree's forwarding set, own stream depth 0)
+  -> Pacer::offer(now, Queued{class, link, inner, deadline_ms})  (ONE charge at wire size, at dequeue)
+  -> MediaPort::try_send_chunk(header, inner)  (outer hop AEAD at this link's link_seq, then link seal Datagram lane,
+                                               then layer, all under one lock: R1 and the hop counter advance together)
 ```
 
 ```rust
@@ -563,10 +640,10 @@ pub struct Unit { pub header: ChunkHeader, pub plaintext: Vec<u8>, pub class: Cl
 pub struct Packetiser { /* per track: chunk_seq, frame_seq, framing; bounded */ }
 impl Packetiser { pub fn push(&mut self, now_ms: u64, f: MediaFrame) -> Result<Vec<Unit>, SendError>; // FrameTooLarge before sealing
                   pub fn roll(&mut self, track: TrackId, epoch: u64); }
-pub struct SealedChunk { pub bytes: Arc<[u8]>, pub class: Class, pub deadline_ms: u64 } // shared across fan-out, not copied
+pub struct InnerChunk { pub header: [u8; 52], pub inner: Arc<[u8]> /* inner ct ‖ trailer */, pub class: Class, pub deadline_ms: u64 } // shared across fan-out; the outer seal is per link
 ```
 
-- **40 ms framing** (CALLS_SOTA §4.4). The host's encoder frames audio at 40 ms, and the packetiser refuses any audio frame over 260 B by name. Redundancy is in-chunk, codec level, and never a second chunk under a used `chunk_seq`.
+- **40 ms framing** (CALLS_SOTA §4.4). The host's encoder frames audio at 40 ms, and the packetiser refuses any audio frame over 245 B by name. Redundancy is in-chunk, codec level, and never a second chunk under a used `chunk_seq`.
 - **Deadlines.** Audio source + 400 ms; this ruling is owed, and F.5 recommends 400 for day one. Video source + 800 ms (`MEDIA_STALE_BUDGET`).
   - A unit past its deadline is dropped at the pacer's dequeue: CALLS_SOTA "one deadline checked at source, pacer, hand-out".
   - A relay's forwarded unit keeps the publisher's `source_ms` from its trailer, which is AgeFloor's NeverForwardStale.
@@ -602,16 +679,17 @@ impl Pacer {
 These are TRANSPORT_PRIMITIVES §9.2 IN. No stage awaits anything.
 
 ```
-stage 1  peer.rs: Datagram -> seal open (Datagram lane, replay 128)     -> MediaIn{bytes}              [mesh]
-stage 2  wire::parse_chunk                                              -> ChunkRef                    (call_form_unknown, call_header_malformed)
-stage 3  Bindings lookup (stream, epoch) in memory                       -> Bound{publisher, kind}      (av_chunk_unbound, call_epoch_not_held)
-stage 4  trailer verify_strict with the bound chunk key                  -> Authentic                   (av_chunk_trailer_missing/_invalid)
-         -- relay branch: Forward(bytes unchanged) to subscribed children, by layer request; never decrypts
-stage 5  inner open with CallKeys::stream_key (cached per (stream, epoch)), then ReorderWindow -> Deliver(ReceivedFrame)
+stage 1  peer.rs: Datagram -> link seal open (Datagram lane, replay 128)                -> MediaIn{link_seq, bytes}    [mesh]
+stage 1b outer hop open: open_at_first_counter(next_link_seq, HopGap) + strict order    -> Opened{inner ‖ trailer}     (av_hop_open_failed, av_hop_behind)
+stage 2  wire::parse_chunk                                                              -> ChunkRef                    (call_header_malformed)
+stage 3  Bindings lookup (stream, epoch) in memory                                       -> Bound{publisher, kind}      (av_chunk_unbound, call_epoch_not_held)
+stage 4  trailer verify_strict with the bound chunk key                                  -> Authentic                   (av_chunk_trailer_missing/_invalid)
+         -- relay branch: Forward(header, inner ‖ trailer) to subscribed children by layer request; re-sealed per child hop; never decrypts
+stage 5  inner open with the held key(s) of that epoch (≤ 2 trials, winner cached per (stream, epoch)), then ReorderWindow -> Deliver(ReceivedFrame)
 ```
 
 ```rust
-pub struct ReceiveStage { /* refs into Bindings, key cache (stream, epoch) -> StreamKey, ≤ 2 per stream */ }
+pub struct ReceiveStage { /* refs into Bindings, key cache (stream, epoch) -> the KeyName that authenticated, ≤ 2 per stream */ }
 pub enum RecvOut { Forward { to: SmallVec<[MemberIx; 8]>, bytes: Arc<[u8]>, class: Class, deadline_ms: u64 },
                    Deliver(ReceivedFrame), Count(&'static str) }
 impl ReceiveStage { pub fn on_chunk(&mut self, now_ms: u64, from: MemberIx, bytes: &[u8], out: &mut Vec<RecvOut>); }
@@ -628,7 +706,7 @@ pub struct ReceivedFrame { pub publisher: PeerRef, pub stream: StreamId, pub epo
   Anything else is `call_chunk_unsolicited`. This replaces the hello rule and the old `AV_INBOUND_DATAGRAM_OFF_AV`.
 - **Delivery.** `ReceivedFrame`s go to the host through a bounded `mpsc` (`FRAMES_OUT = 512`). When the host is behind, the oldest is dropped and counted, and the call never waits. This is the old `a_member_whose_host_never_reads_frames_keeps_its_place`.
 - **Receive.tla.**
-  - LoopNeverBlocks and NoDeliveryPastRevocation hold by construction: there is no store or host await, and the roster and key changes swap tables whole.
+  - LoopNeverBlocks and NoDeliveryPastRevocation hold by construction for chunks: no chunk awaits the store or the host. Only a binding waits, in a bounded pending table, on `room_member`. Membership and key changes swap tables whole.
   - The M1 `NoCheckStarvation` failure concerned waiting on store attribution checks. Here the binding verify is synchronous CPU work (one ML-DSA-65 verify per binding, not per chunk), bounded by the seen-ring and 4 bindings in flight per link.
 
 ### C.7 The relay tree, hold, liveness and shed (`call::tree`)
@@ -645,7 +723,7 @@ pub struct RoomTree { /* AlmState minus cap bits, legacy relay, canonical fallba
 pub enum TreeIn<'a> { Tick, Frame { from: MemberIx, frame: CallFrame<'a> }, PeerUp { m: MemberIx, path: PathKind },
     PeerDown(MemberIx), Estimate { rate_bps: Option<f64>, media_bps: Option<f64>, stall: bool },
     OwnStream { stream: StreamId, rate_bps: u64 }, Delivered { stream: StreamId, from: MemberIx, bytes: usize, seq: u64, at_ms: u64 },
-    Roster(&'a RosterView), Relay(bool) }
+    Members(&'a RosterView), Attendees(&'a [PeerRef]), Relay(bool) }
 pub enum TreeOut { Send { to: MemberIx, frame: CallFrameOwned }, Forwarding { stream: StreamId, children: SmallVec<[MemberIx; 8]> },
     Subscribed { stream: StreamId, parent: MemberIx }, Lost { m: MemberIx, cause: LostCause }, Count(&'static str) }
 impl RoomTree { pub fn new(cfg: TreeConfig, me: MemberIx, seed: u64) -> Self;
@@ -670,18 +748,19 @@ impl RoomTree { pub fn new(cfg: TreeConfig, me: MemberIx, seed: u64) -> Self;
 ### C.8 `CallCore` and the driver
 
 ```rust
-pub struct CallCore { keys: KeyState, bindings: Bindings, tree: RoomTree, pack: Packetiser, recv: ReceiveStage,
-                      reorder: ReorderWindow, own: OwnStreams /* signer per (stream, epoch) */, roster: RosterView }
+pub struct CallCore { current: KeyName, held: SmallVec<[KeyName; 4]>, bindings: Bindings, tree: RoomTree, pack: Packetiser,
+                      recv: ReceiveStage, reorder: ReorderWindow, own: OwnStreams /* signer per (stream, epoch) */, members: RosterView }
 pub enum CoreIn<'a> { Tick, Host(HostCmd), Media { from: MemberIx, bytes: &'a [u8] }, Control { from: MemberIx, bytes: &'a [u8] },
-                      Link(CallLinkEvent), Keys(KeyState), Roster(Roster), Budget { rate_bps: Option<f64>, media_bps: Option<f64>, stall: bool } }
+                      Link(CallLinkEvent), SetKey(KeyName), Member { pending_id: u32, answer: RoomMember },
+                      RosterChanged, Attendees(Vec<PeerRef>), Budget { rate_bps: Option<f64>, media_bps: Option<f64>, stall: bool } }
 pub enum CoreOut { Pace(Queued /*Datagram*/), Control { to: MemberIx, bytes: Vec<u8> /*Frame::Call*/ }, Event(CallEvent),
-                   Frame(ReceivedFrame), NeedLink(PeerRef), Count(&'static str) }
-impl CallCore { pub fn handle(&mut self, now_ms: u64, input: CoreIn<'_>, keys: &dyn CallKeys, out: &mut Vec<CoreOut>);
+                   Frame(ReceivedFrame), NeedLink(PeerRef), AskMember { pending_id: u32, peer: PeerRef }, Count(&'static str) }
+impl CallCore { pub fn handle(&mut self, now_ms: u64, input: CoreIn<'_>, keys: &dyn CallKeys, out: &mut Vec<CoreOut>); // keys: sync rooms view
                 pub fn poll_timeout(&self) -> Option<u64>; }
 ```
 
 - **Crypto in the core.** `CallCore` does signature and AEAD arithmetic but no I/O, no clock and no awaits. The randomness for chunk keys and join nonces comes from an injected `StdRng` seeded at start (so tests are deterministic). Production seeds it from OsRng.
-- **The driver** (`call::driver`) is one tokio task per call. It selects over the host command channel, `media_in` and `Frame::Call` from the hub's per-peer ports, `CallKeys::watch`, the pacer's budget watch, and the timer from `poll_timeout`.
+- **The driver** (`call::driver`) is one tokio task per call. It selects over the host command channel, `media_in` and `Frame::Call` from the hub's per-peer ports, the store's `room_member` answers (spawned, bounded 16 in flight), the pacer's budget watch, and the timer from `poll_timeout`.
 - **The hub port it needs**, from `run_links`, Group 1 H-T9:
 
 ```rust
@@ -693,31 +772,49 @@ pub trait CallLinks: Send + Sync {
 pub struct PeerPort { pub media: MediaPort, pub control: mpsc::Sender<Frame> /*try_send only*/ }
 ```
 
-**The `Call` handle the host uses:**
+**The `Call` handle the host uses.** It covers what the host asked for: start or join, publish and subscribe streams, reach and peer reach, keyframe-wanted, target-bitrate, leave and end.
 
 ```rust
-impl CallService {                                  // one per node; owns the pacer handle and CallLinks
-    pub fn join(&self, start: CallStart) -> Result<Call, CallError>;   // "start" = the first join; the row is the host's
+impl CallService {                                  // one per node; owns the pacer handle, CallLinks, the store port, Rooms
+    /// Start and join are one verb at edge: starting is the first join. The chat:call:v1 row and the ring are the host's.
+    pub fn join(&self, start: CallStart) -> Result<Call, CallError>;
 }
 impl Call {
     pub fn id(&self) -> CallId;
     pub fn publish(&self, spec: TrackSpec) -> Result<Track, CallError>;    // TrackSpec{kind: Media|Share, class: Audio|Video, codec, framing}
-    pub fn subscribe(&self, publisher: &PeerRef, policy: LayerPolicy);    // default: all attending publishers, policy from CallStart
-    pub fn set_roster(&self, roster: Roster);
+    pub fn subscribe(&self, publisher: &PeerRef, stream: Option<StreamId>, policy: LayerPolicy); // None = all of its streams
+    pub fn unsubscribe(&self, publisher: &PeerRef, stream: Option<StreamId>);
+    pub fn set_key(&self, key: KeyName);                                  // the host names a newer room key: every stream rolls
+    pub fn roster_changed(&self);                                         // re-ask room_member for every bound publisher
+    pub fn set_attendees(&self, attendees: Vec<PeerRef>);
     pub fn set_relay(&self, on: bool);
+    pub fn reach(&self) -> Vec<PeerReach>;                                 // a snapshot: every attendee's reach now
     pub fn frames(&mut self) -> mpsc::Receiver<ReceivedFrame>;            // taken once
     pub fn events(&mut self) -> mpsc::Receiver<CallEvent>;               // taken once
-    pub async fn leave(self, why: LeaveCause /*Left|Backgrounded*/) -> CallSummary; // final signed binding end, flush ≤ 2 s
+    /// Leave: each own stream's final signed binding carries end = 1 (left) or 2 (backgrounded); flush ≤ 2 s (END_FLUSH_CEILING).
+    pub async fn leave(self, why: LeaveCause /*Left|Backgrounded*/) -> CallSummary;
+    /// End: this node's part of the call ends. Every own stream gets end = 3 (stream ended), subscriptions and relay duty drop.
+    /// Ending the call for others is the host's (its row); the core cannot end another member's streams.
+    pub async fn end(self) -> CallSummary;
 }
 impl Track {
     pub fn send(&self, f: MediaFrame) -> Result<(), CallError>;  // sync, never waits: FrameTooLarge{bytes,budget}, NoKey, Closed
     pub fn stream(&self) -> StreamId;
-    pub fn end(self);
+    pub fn end(self);                                            // binding end = 3 for this stream only
 }
-pub enum CallEvent { TrackPublished { stream: StreamId }, TrackBound { publisher: PeerRef, stream: StreamId, kind: StreamKind },
-    TrackEnded { stream: StreamId, cause: EndCause }, AttendeeLost { peer: PeerRef, cause: LostCause /*Left|Backgrounded|Removed|Lost*/ },
-    KeyRolled { name: KeyName }, KeyframeWanted { stream: StreamId }, TargetBitrate { stream: StreamId, bps: u64 },
-    PathChanged { peer: PeerRef, path: PathKind }, Stranded { why: StrandCause /*NoKey|NoLink|NoBudget*/ } }
+pub struct PeerReach { pub peer: PeerRef, pub path: PathKind /*Neighbour|Forwarded{hops}|Direct|Unknown*/, pub link_up: bool,
+                       pub receiving: Vec<(StreamId, ReachRole /*Primary|Standby*/, PeerRef /*parent*/)>,
+                       pub sending: Vec<StreamId>, pub state: PeerHealth /*Available|Degraded|Suspected|Down: controller/peer_state*/ }
+pub enum CallEvent {
+    TrackPublished { stream: StreamId }, TrackBound { publisher: PeerRef, stream: StreamId, kind: StreamKind },
+    TrackEnded { stream: StreamId, cause: EndCause },
+    AttendeeLost { peer: PeerRef, cause: LostCause /*Left|Backgrounded|Removed|Lost*/ },
+    KeyRolled { key: KeyName },                                   // own streams now sealing under it
+    KeyframeWanted { stream: StreamId },                          // ≤ 1/s per stream (OLD av_call.rs:4482)
+    TargetBitrate { stream: StreamId, bps: u64 },                 // from media_bps; ≥ 10 % move, ≤ 4/s, never audio
+    Reach(PeerReach),                                             // on any change of one attendee's reach (path move, parent change, health)
+    Stranded { why: StrandCause /*NoKey|NoLink|NoBudget*/ },
+}
 pub enum CallError { NotAMember, NoKey, FrameTooLarge { bytes: usize, budget: usize }, TooManyTracks, Closed }
 ```
 
@@ -725,7 +822,7 @@ pub enum CallError { NotAMember, NoKey, FrameTooLarge { bytes: usize, budget: us
   - `RoomGroupUnavailable`, an MLS error;
   - `ConsentMissing`, which is the host's to decide;
   - `KeepRefused` and `RecordingRootMismatch`, which belong to keep;
-  - `EpochRollFailed`: rolls come from `CallKeys`.
+  - `EpochRollFailed`: the host names keys, and a roll cannot fail at edge. A key not held is `NoKey`.
 - **Kept:** the old `Congested`-per-leg in `PublishReport`, now as pacer counters. The frame is dropped and never queued past its deadline.
 - **`TargetBitrate`** (CALLS_SOTA §6.3) is emitted from `media_bps` divided across own tracks. It fires only on a move of 10 % or more, at most 4 times a second, and never targets audio.
 
@@ -764,7 +861,9 @@ pub enum CallError { NotAMember, NoKey, FrameTooLarge { bytes: usize, budget: us
 
 **Recommended day-one cut:**
 - datagram path (K0, K1);
-- frames, auth with P3 and the STREAM nonce, `CallKeys` on the room key;
+- frames, and auth with the double seal and the STREAM nonce as shipped;
+- `CallKeys` over `rooms`;
+- `room_member` in the store port;
 - send/receive pipelines;
 - budget (`pick`) and pacer (PacerBucket spec);
 - the tree with relay hold, liveness and shed;
@@ -773,7 +872,7 @@ pub enum CallError { NotAMember, NoKey, FrameTooLarge { bytes: usize, budget: us
 
 **Ordered after it:**
 1. The punched-path witnesses, once Group 3 T5 lands (no call code).
-2. P2 (skip leviculum's token for sealed datagrams; F.2), if it does not make day one.
+2. P2 (skip leviculum's token for sealed datagrams; F.2), if it does not make day one. P3 (one per-hop seal) needs a ruling to reopen the double seal.
 3. Leviculum's datagram window raised to 128.
 4. Estimate.tla's spec controller plus the REPORT frame (child feedback), if `pick` is the day-one target.
 5. P1, the compact handle: the Envelope rows re-run at K = 7 with reorder actually reached, then the Constitution text.
@@ -803,16 +902,16 @@ Each task is sized for a mid-level engineer working alone against named inputs. 
 
 **K1 ★ The peer media port**
 - **Inputs:** NEW peer.rs (:539-559 seal, :825-989 promotion, :1198-1211 `LinkUp`, :1306-1550 `run_links`); seal.rs.
-- **Outputs:** `SharedSeal`, `MediaPort`, `MediaIn`, the gate (R3), and the datagram arm in `run_links_with`.
+- **Outputs:** `SharedSeal`, `MediaPort` (plus `try_send_chunk`, which applies the outer hop seal at this link's `link_seq` under the same lock, and `hop_keys()` per key phase), `MediaIn`, the gate (R3), and the datagram arm in `run_links_with`.
 - **Tests:**
-  - a lost datagram is never resent and the next one opens (replaces av_call_nat_805 `a_lost_datagram_is_never_resent_and_the_hop_resyncs_past_it`);
-  - a datagram reordered inside the window is delivered once and its repeat is dropped as replayed (replaces av_sink.rs:589, which asserted the opposite);
+  - a lost datagram is never resent and the hop resyncs past it (lifts av_call_nat_805 `a_lost_datagram_is_never_resent_and_the_hop_resyncs_past_it` as is: the hop counter stays);
+  - a datagram behind the newest opened is dropped as behind, and a repeat as replayed (keeps av_sink.rs:589's assertion; the strict filter ships as before);
   - a datagram before attribution or during a promotion is dropped by name and the link survives;
   - a responder's phase-one datagram never reaches an initiator before its promotion;
   - the seal counter and the layer sequence advance together under two concurrent senders (R1);
   - a full media queue drops and never closes the link (R2).
 - **Model:** Receive LoopNeverBlocks (by construction).
-- **Dependencies:** K0. The hub (H-T9) must route `media_in` into `CallLinks`; interim, `LinkUp` carries it.
+- **Dependencies:** K0. The hub (H-T9) must route `media_in` into `CallLinks`; interim, `LinkUp` carries it. The hop key's source is F.4: use a fixed test key until verify answers.
 
 **K2 Call wire codecs**
 - **Inputs:** OLD realtime_av.rs:181-208, 330-420, 612-619; controller/wire.rs:9-27, 82-123; av_chunk_auth.rs:1060-1123 (binding layout).
@@ -825,29 +924,41 @@ Each task is sized for a mid-level engineer working alone against named inputs. 
 - **Model:** Envelope FullHeaderAlwaysAccepted, for the full form.
 - **Dependencies:** none.
 
-**K3 Source authentication and the inner seal**
-- **Inputs:** OLD av_chunk_auth.rs (:113-134, 472-522 minus parts, 682, 724-860, 1060-1123, 1721-2064) and its tests (KATs); OLD av_call.rs:1347-1357; verify's STREAM nonce API.
-- **Outputs:** `call/auth.rs` and `call/inner.rs` (C.4).
+**K3 Source authentication and the two seals**
+- **Inputs:**
+  - OLD av_chunk_auth.rs (:113-134, 509-522, 682, 724-860, 1060-1123, 1721-2064; minus the parts and the MLS check) and its KATs;
+  - OLD av_call.rs:1347-1357;
+  - OLD realtime_av.rs:484-521, 740-762 (inner and outer);
+  - OLD realtime_av_dispatcher.rs:252-260, 400-440 (`HopGap`, `open_at_first_counter`, `hop_counter_candidates`);
+  - cirisverify `av_chunk::av_inner_nonce` and `outer_nonce`.
+- **Outputs:** `call/auth.rs` and `call/seal.rs` (C.4); the `room_member` verb on `store_port` plus its in-memory test store.
 - **Tests:**
-  - the binding and trailer known answers from the old suite still pass, v2 only;
+  - the binding and trailer known answers from the old suite still pass, v2 bytes unchanged;
   - a member cannot forge another member's stream through a relay (from av_call_805);
-  - a binding from a key not in the roster is refused before the hybrid verify;
+  - a binding from a peer the store answers NotMember is refused as `av_binding_publisher_not_member`;
+  - a binding whose member answer is Waiting is held, not refused, and binds when the answer lands;
   - a third epoch evicts the oldest and a stale epoch is refused;
-  - a relay verifies and forwards a chunk without the stream key (the relay_multi_tier intent);
-  - the inner nonce is the STREAM nonce of (stream, epoch, seq) (a new known answer from verify).
+  - a relay verifies and re-seals a chunk's hop without the stream DEK, and its inner bytes and trailer are unchanged (the relay_multi_tier intent);
+  - the inner nonce is `av_inner_nonce` of (dek, stream, epoch, seq, last) and the epoch's final chunk sets last;
+  - a chunk_seq at 2^32 is refused, never sealed;
+  - the outer hop opens across a gap of lost datagrams within `HOP_COUNTER_MAX_OPENS`.
 - **Model:** EnvelopeCost NoUnverifiedForward; Liveness ForgedMeansBadSignature (stamps).
-- **Dependencies:** K2. The STREAM nonce depends on the verify pin (F.4).
+- **Dependencies:** K2. The store-port verb lands in `store_port.rs` (the store authors own its implementation).
 
-**K4 CallKeys**
-- **Inputs:** C.2; OLD av_call_key.rs:104-143 (the HKDF shape); CLEAN_MESH §5.1a.
-- **Outputs:** `call/keys.rs` (trait, `KeyState`, `StreamKey`), `rooms::RoomCallKeys`, and a `FixedKeys` test implementation.
+**K4 CallKeys over rooms**
+- **Inputs:** C.2; the ruling; `rooms` (`stream_dek`, `holds`).
+- **Outputs:**
+  - `call/keys.rs`: the trait, `KeyName`, the held-key set and the two-trial open;
+  - `impl CallKeys for rooms::Rooms`;
+  - a `FixedKeys` test implementation.
 - **Tests:**
-  - two members derive the same stream key from the same room key name;
-  - a stream key differs per stream and per epoch;
-  - an install moves current to previous, and a third retires the oldest;
-  - a removed member's device never receives the new name (`rooms` side).
-- **Model:** none. The known answer is owed to the CC (CLEAN_MESH §5.1a "two known answers owed").
-- **Dependencies:** the `rooms` module in flight elsewhere, plus a verify release with the `CEG-stream-dek/1` HKDF and its known answer (F.4). The trait and `FixedKeys` do not wait on either.
+  - two members derive the same stream DEK from the same named key (rooms' known answer for `CEG-stream-dek/1`);
+  - the DEK differs per stream and per key name;
+  - after `set_key` every own stream re-sends its binding and seals under the new key, and the old key's chunks still open while it is one of the two newest;
+  - with two held keys of one epoch number, the sender seals under the one the host named and a receiver holding both opens with the one that authenticates, trying the other at most once;
+  - a removed member never opens a chunk after the host names the next key (from av_call_805 `a_removed_member_hears_nothing_after_the_roll`).
+- **Model:** none. The `CEG-stream-dek/1` known answer is owed to the CC (CLEAN_MESH §5.1a).
+- **Dependencies:** `rooms`, in flight elsewhere. The trait and `FixedKeys` do not wait on it.
 
 **K5 ★ Budget and pacer**
 - **Inputs:** `bc1aaefa:src/transport/egress_budget.rs` (whole; :136-167 cut); `rules_453/EstimateRate.tla` (`pick`) and `PacerBucket.tla` (`spec`); OLD reticulum.rs:8807-8899.
@@ -906,10 +1017,12 @@ Each task is sized for a mid-level engineer working alone against named inputs. 
 
 **K9 ★ CallCore, the driver and the Call API**
 - **Inputs:** C.8; OLD FSD/AV_CALL_API.md §4.
-- **Outputs:** `call/core.rs`, `call/driver.rs`, `call/mod.rs`; `CallLinks` implemented on the hub.
+- **Outputs:** `call/core.rs`, `call/driver.rs`, `call/mod.rs` (the C.8 API: join, publish, subscribe, set_key, reach, leave, end, events); `CallLinks` implemented on the hub.
 - **Tests:** the av_call_805 intents without the MLS or the row:
   - a three-member room call over keyed links;
-  - joining is membership by the roster's name (from `joining_is_membership_by_name`);
+  - joining is membership by the store's roster answer (from `joining_is_membership_by_name`);
+  - leave says left or backgrounded per stream, and end ends only this node's streams;
+  - reach reports a peer's path, its parent per stream and its health, and fires on a path move;
   - a removed member hears nothing after the roll;
   - a late joiner hears every publisher;
   - a signed leave says why and a killed node is lost after the bound (from alm_mesh_stage2);
@@ -953,47 +1066,51 @@ Each task is sized for a mid-level engineer working alone against named inputs. 
 **Critical path.** K0 → K1 → (K7 ∥ K8, with K3 and K5 ready by then) → K9 → K10.
 - K6 runs alongside from day 0 and is the longest single task. If it slips, K9 slips.
 - K2 → K3 start at once. K4's trait is a day-0 stub.
-- External gates on K9: the `run_links` hub (H-T9) and `rooms` (for `RoomCallKeys` only, since `FixedKeys` unblocks tests).
+- External gates on K9: the `run_links` hub (H-T9), `rooms` (for the real keys only, since `FixedKeys` unblocks the tests), the store-port `room_member` implementation, and verify's answer on the hop key (F.4).
 
 ---
 
 ## F. Risks and open questions
 
-1. **The av plane against shaping** (RETURN_DESIGN Group 2 c.6, :1352-1355: "A shaped link never carries a non-Channel lane; Datagram stays on the av plane", and section 0 item 2, "build one plane"). For the owner.
+Item (i) is ruled. These remain.
+
+1. **The av plane against shaping** (RETURN_DESIGN Group 2 c.6, :1352-1355: "A shaped link never carries a non-Channel lane; Datagram stays on the av plane"; section 0 item 2, "build one plane"). For the owner.
    - **Recommend:** day one, one plane. A call member's peer link is unshaped. Shaped-only nodes neither join nor accept call media (old `a_shaped_only_node_neither_joins_nor_accepts_call_media`).
-   - `CallLinks::port` returns only an unshaped link, so the plane byte (CLNK v2, a dialer keyed by (destination, plane)) is an additive change behind that one function if shaping lands on member links.
+   - `CallLinks::port` returns only an unshaped link, so the plane byte is additive later behind that one function.
    - Risk: two links per peer would each need their own punch under Group 3.
-2. **A4 (≤ 64 kbit/s per audio copy) is missed on day one without P2 or P1.** For the steward or owner.
-   - From CM/CallCongestion.md:1849-1866 (12 kbit/s, LBRR d1, 40 ms): full header without P2 or P3 is 69.6 kbit/s.
-   - P3 saves 16 B × 25/s = 3.2 kbit/s, and the new seal adds 1 B. That is about 66.6 kbit/s, 4 % over.
-   - P2 (skip leviculum's classical token under E1, about 53 B, a leviculum fork change) brings it to about 56 kbit/s.
-   - Every wire change should land before 47.0, because after the tag there are older peers.
-   - **Recommend:** put P2 into the 47.0 cut if the fork change, a sealed-datagram packet context, can land inside it. Otherwise ship at about 66.6 kbit/s and restate A4 for 47.0. The overrun is small, and P2 then becomes a link-level change with a peer-age problem.
-3. **Build target for the rate controller** (`EDGE_47_CALLS_DOCS.md` §d): EstimateRate `pick` (bc1aaefa, checked), or Estimate.tla's spec (also checked, it goes further and needs the REPORT frame). For the owner or the model authors.
-   - **Recommend:** `pick` on day one, since its code exists and its model passes. Feed it the hand-off-aged, all-traffic reading (Estimate NoFalseBacklog), not the call's backlog. The spec controller comes after.
-   - Also: bc1aaefa is uncompiled, and its `take` order is the failing PacerBucket shape. K5 fixes both.
-4. **The inner nonce and the stream key derivation.** For verify and the CC.
-   - **Verified:** the pinned cirisverify (d0e20f2) exports `ciris_verify_core::substrate::av_chunk::av_inner_nonce(epoch_dek, stream_id, epoch, chunk_seq, last) -> Option<[u8;12]>` (`src/ciris-verify-core/src/substrate/av_chunk.rs:133-167`).
-     - It is the CC 5.3.3.1 STREAM nonce over `"av-" ‖ hex(stream_id)`.
-     - Its counter is 32 bits: `None` past `u32::MAX`, so the epoch must roll before then. At 1.2 kpkt/s that is 41 days, so a stream re-binds well inside it.
-     - `last` is set on an epoch's final chunk.
-   - **Recommend:** day one uses it, and K3 sets `last` on the final chunk of an epoch at a roll or leave.
-   - **Not in the pin:** the room-key stream DEK. `ciris_crypto::stream_dek` (`src/ciris-crypto/src/stream_dek.rs:5-8`) is still the MLS-exporter derivation (`ciris-stream-dek/v1`). The CLEAN_MESH §5.1a `CEG-stream-dek/1` over the room key is not in d0e20f2.
-   - So `RoomCallKeys` needs a verify release carrying that HKDF and its known answer (CLEAN_MESH §5.1a: "two known answers owed"). Edge must not hand-roll it. K4's `FixedKeys` unblocks every other task meanwhile.
+2. **A4 (≤ 64 kbit/s per audio copy) is missed on day one.** For the steward or owner.
+   - With the double seal ruled to stay and the full header, 12 kbit/s LBRR d1 at 40 ms is 69.6 kbit/s (CM/CallCongestion.md:1849-1866, "today" with the 52 B header). The 26 B v2 seal adds 0.2 kbit/s, giving **about 69.8 kbit/s, 9 % over**.
+   - P2 alone (skip leviculum's classical token under E1, about 53 B, a leviculum fork change, no edge wire change) gives about 59 kbit/s, which meets A4.
+   - P3 is closed by the ruling.
+   - **Recommend:** put P2 into the 47.0 cut if the fork's sealed-datagram packet context can land inside it. Every link-level wire change should land before older peers exist. Otherwise restate A4 for 47.0 at 70 kbit/s.
+3. **Build target for the rate controller:** EstimateRate `pick` (bc1aaefa, checked) or Estimate.tla's spec (checked; needs the REPORT frame). For the owner or the model authors.
+   - The ruling's "pacing stays as the old code ships it" I read as covering the pacer's behaviour on the wire. The revised controller is the brief's own instruction.
+   - **Recommend:** `pick` on day one, fed by the hand-off-aged, all-traffic reading.
+   - bc1aaefa is uncompiled, and its `take` order is the failing PacerBucket shape. K5 fixes both.
+   - If "pacing as shipped" was meant to exclude the strict class queues of PacerBucket's spec, say so, because the shipped arrival-order take fails AudioNotStarvedByLower.
+4. **The outer hop key.** For verify.
+   - The double seal stays, but its key came from the retired transit KEX (`LinkTransit::seal_key`, OLD dispatcher.rs:443-446).
+   - The new handshake's direction keys are `SessionKeys::seal_key/open_key(role)` (cirisverify d0e20f2 `transit.rs:362-375`). E1's Datagram-lane AES key is `link_seal_key(k_dir, link_id)` (:1525-1535).
+   - Using either as the hop AEAD key under `outer_nonce` is a second AEAD construction on a key the first already uses or derives from. That is a cryptographic decision.
+   - **Recommend:** verify exports a labelled derivation for the A/V hop key (an HKDF of `k_dir` with a distinct label and the link id), with a known answer.
+   - Edge must not pick one itself. Until then K1 and K3 use a fixed test key, so nothing else waits.
+   - The inner nonce is settled: the pinned verify exports `av_inner_nonce(epoch_dek, stream_id, epoch, chunk_seq, last)` (`ciris-verify-core/src/substrate/av_chunk.rs:133-167`, a 32-bit counter).
+   - The pinned `ciris_crypto::stream_dek` is the MLS-exporter derivation and is not used. The ruled DEK is `rooms::stream_dek`.
 5. **The audio stale bound: 400 ms or 800 ms** (CALLS_SOTA.md:250-252). For the steward.
-   - **Recommend:** 400 ms for audio and 800 ms for video, matching A1-A3. It changes only one pacer constant.
+   - **Recommend:** 400 ms for audio and 800 ms for video. It is one pacer constant.
 6. **The layer-request carriage sentence** (CALLS_SOTA §5.1). For the CC.
    - **Recommend:** SUBSCRIBE carries the maxima from day one. Relays enforce them once the sentence is corrected; until then they forward all layers.
-7. **The CC's plaintext budget figure** ("244 B: channel limit less 156") assumes the v1 seal and the outer hop AEAD. Under the v2 seal plus P3 plus the form byte it is 260 B. For the CC.
-   - **Recommend:** the CC states it as "the link payload limit less the seal less the chunk overhead", and edge fixes 260 at base (R4).
-8. **The binding's epoch has no minter.** Per §5.1a "the binding's bytes do not change", so a receiver maps a chunk epoch to a `KeyName` only through `KeyState`. That assumes one minter per epoch. For the specification authors.
-   - **Recommend:** `rooms` resolves concurrent mints to one name per epoch, which is the host's existing chat pick rule, and the call uses whatever `current` says.
-   - If the authors allow two live names per epoch, the binding must gain the minter, which changes its bytes. Say so tonight.
-9. **Verifying keys in the roster.** The library verifies hybrid binding signatures with keys the host hands in. For the store-port authors.
-   - **Recommend:** the host fills `RosterMember.verify` from the store's key record. A `member_keys(room)` store verb is an equal alternative. The library never parses a key row.
-10. **Seat load.** A relayed call puts every copy through the one canonical seat: about 9 Mbit/s for 6 members at 300 kbit/s. For the owner.
-    - **Recommend:** accept it for day one. The tree's relay duty goes to members, never to serve seats, so the seat only forwards links. Watch it on the seat's egress gauges.
-11. **Models not yet checked:** restated Pacer, Tree, Receive and Liveness. Day one rests on their scenario forms and PacerBucket and EstimateRate. This is K12.
+7. **The CC's plaintext budget figure.** "244 B: channel limit less 156" assumes the 25 B v1 seal. Under the v2 seal it is 245 B on a datagram and 243 B on the Channel. For the CC.
+   - **Recommend:** the CC states it as "the link payload limit less the seal less 156", and edge fixes 245 at base (R4).
+8. **The `room_member` verb's shape.** For the store-port authors.
+   - It returns the member's hybrid verifying key with the answer, so the binding's bound signature verifies on one round trip.
+   - It returns `Waiting` rather than `NotMember` while a roster row is held.
+   - **Recommend** as written in C.2. If the store would rather keep keys apart, a second verb `member_key(peer) -> Option<HybridVerifyingKey>` works at the cost of one more round trip per binding.
+9. **Seat load.** A call relayed through the one canonical seat costs about N(N−1) × copy rate: about 9 Mbit/s for 6 members at 300 kbit/s. For the owner.
+   - **Recommend:** accept it on day one and watch the seat's egress gauges. Serve seats never take relay duty.
+10. **Models not yet checked.** The restated Pacer, Tree, Receive and Liveness models have no results. Day one rests on their checked scenario forms (K12).
+11. **The strict hop order turns a path move into a burst of loss.** This is the old shipped behaviour, kept by the ruling.
+    - **Recommend, after day one:** feed `outer_nonce` the leviculum datagram sequence as `link_seq`. The receiver already gets that sequence, so the trial-open goes and reorder inside the window survives. No bytes on the wire change, but the counter convention does, so it needs the same "as shipped" waiver.
 
 ## Not found
 - A formal model of the reorder window (OLD av_call.rs:1387-1609). None of the rules_453 headers names it.
