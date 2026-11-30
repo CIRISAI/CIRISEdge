@@ -5,7 +5,11 @@
 //! the clock passed in, every table bounded.
 //!
 //! - [`types`]: ids, names, layers and the small wire enums.
+//! - [`inner`]: the inner and outer seals and the hop key.
+//! - [`auth`]: source authentication of a stream's chunks.
 //! - [`wire`]: the chunk layout and the reliable control messages.
 
+pub mod auth;
+pub mod inner;
 pub mod types;
 pub mod wire;
