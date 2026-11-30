@@ -133,6 +133,7 @@ use super::frame::{
     is_mesh_frame, EncodeError, Frame, HelloStatement, RowId as FrameRowId, HELLO_MAGIC,
     MAX_HELLO_LEN, MAX_HELLO_STATEMENTS,
 };
+use super::gauge::Scope;
 use super::handshake::{
     Attribution, InitiatorHandshake, InitiatorStep, LinkId, Mode, PromotionStep,
     ResponderHandshake, ResponderStep, Role, SessionKeys, StaticDecap, STATIC_PUBLIC_LEN,
@@ -142,7 +143,7 @@ use super::media::{
     media_endpoint_with_gate, GateState, MediaGate, MediaIn, MediaOutcome, MediaPort, MediaSink,
     SharedSeal, MEDIA_IN_CAPACITY,
 };
-use super::metrics::{Recorder, Scope};
+use super::metrics::Recorder;
 use super::seal::{Lane, LinkSeal, SealError};
 use crate::store_port::{PeerRef, PortError, PutOutcome, RowId, StorePort};
 
@@ -601,6 +602,17 @@ impl LinkSession {
     #[must_use]
     pub fn handshake_settled(&self) -> bool {
         self.rhs.is_some() || matches!(self.state, LinkState::Closed { .. })
+    }
+
+    /// The link's handshake transcript hash, once keyed (the new one after a
+    /// promotion), while the handshake object lives.
+    #[must_use]
+    pub fn transcript(&self) -> Option<[u8; 32]> {
+        match (&self.ihs, &self.rhs) {
+            (Some(i), _) => i.transcript(),
+            (None, Some(r)) => r.transcript(),
+            _ => None,
+        }
     }
 
     /// The link's seal, shared with the media path, once the link is keyed.
@@ -1415,6 +1427,12 @@ pub struct Inbound {
     pub frame: Frame,
 }
 
+/// The scope of a link: its peer when attributed, else the link.
+#[must_use]
+pub fn scope_of(link: LinkHandle, peer: Option<&PeerRef>) -> Scope {
+    peer.map_or(Scope::Link(link), |p| Scope::Peer(p.clone()))
+}
+
 /// The media side of one keyed link: the send port, the queue of opened
 /// datagrams, and the link's shared seal (for the per-hop keys and the phase
 /// watch). The gate is driven by the bring-up: shut until the link is
@@ -1503,6 +1521,9 @@ pub struct LinkUp {
     pub state: watch::Receiver<LinkState>,
     /// The link's media endpoint, when the link layer carries datagrams.
     pub media: Option<LinkMedia>,
+    /// The link's handshake transcript hash, the signing context of a join
+    /// request. It changes at a promotion; `None` once the link is closed.
+    pub transcript: watch::Receiver<Option<[u8; 32]>>,
 }
 
 /// Why [`run_links`] could not start.
@@ -1782,6 +1803,7 @@ pub async fn run_links_full(
                     up: up.clone(),
                     frames_in: None,
                     state_tx: None,
+                    transcript_tx: None,
                     done: false,
                     shutdown: shutdown_rx.clone(),
                     notes: notes.clone(),
@@ -1864,6 +1886,7 @@ struct LinkTask {
     up: mpsc::Sender<LinkUp>,
     frames_in: Option<mpsc::Sender<Inbound>>,
     state_tx: Option<watch::Sender<LinkState>>,
+    transcript_tx: Option<watch::Sender<Option<[u8; 32]>>>,
     done: bool,
     shutdown: Option<watch::Receiver<bool>>,
     notes: Option<mpsc::Sender<LinkNote>>,
@@ -1939,7 +1962,7 @@ impl LinkTask {
 
     fn bump(&self, token: &'static str) {
         self.stats
-            .bump_scoped(token, Scope::of(self.link, self.session.peer()));
+            .bump_scoped(token, scope_of(self.link, self.session.peer()));
     }
 
     async fn send_frame(&mut self, f: &Frame) {
@@ -1963,6 +1986,17 @@ impl LinkTask {
     }
 
     fn publish_state(&self) {
+        if let Some(tx) = &self.transcript_tx {
+            let t = self.session.transcript();
+            tx.send_if_modified(|cur| {
+                if *cur == t {
+                    false
+                } else {
+                    *cur = t;
+                    true
+                }
+            });
+        }
         if let Some(tx) = &self.state_tx {
             let s = self.session.state().clone();
             tx.send_if_modified(|cur| {
@@ -2115,6 +2149,8 @@ impl LinkTask {
         let (state_tx, state_rx) = watch::channel(self.session.state().clone());
         self.frames_in = Some(in_tx);
         self.state_tx = Some(state_tx);
+        let (tr_tx, tr_rx) = watch::channel(self.session.transcript());
+        self.transcript_tx = Some(tr_tx);
         *out_rx = Some(rx);
         // One media endpoint per link, on the link's shared seal and the
         // session's gate, if the layer carries datagrams.
@@ -2152,6 +2188,7 @@ impl LinkTask {
             frames_out: out_tx,
             state: state_rx,
             media,
+            transcript: tr_rx,
         };
         if self.up.send(handed).await.is_err() {
             self.bump("mesh_peer_no_listener");

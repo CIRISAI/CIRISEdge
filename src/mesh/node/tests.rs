@@ -65,6 +65,7 @@ impl ProofVerifier for FakeVerifier {
 struct Spec {
     name: &'static str,
     me: PeerRef,
+    kid: [u8; 32],
     dest: [u8; 16],
     seed: [u8; 32],
     store: Arc<MemStore>,
@@ -103,6 +104,7 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     Spec {
         name,
         me,
+        kid: sha(format!("kid-{name}").as_bytes()),
         dest,
         seed,
         store,
@@ -151,6 +153,7 @@ fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshCon
         store: s.store.clone(),
         layer,
         me: s.me.clone(),
+        own_kid: s.kid,
         link_keys: NodeLinkKeys {
             transit: StaticKeySource::Seed(Zeroizing::new(s.seed)),
             onion_hop: None,
@@ -457,7 +460,7 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
     let ms = Mesh::start(cs).await.unwrap();
     let rec = Arc::new(Recorder(StdMutex::new(vec![])));
     mb.on_request(2, rec.clone());
-    let key = b.me.to_string();
+    let key = b.kid;
     let t = Duration::from_secs(20);
 
     let (st, body) = ms
@@ -481,12 +484,17 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
         .await
         .unwrap();
     assert_eq!(st, Status::Ok);
-    let (st, _) = ms
-        .request(b.dest, &key, 2, b"fourth".to_vec(), t)
-        .await
-        .unwrap();
-    assert_eq!(st, Status::Busy);
+    // A stranger's refused request is answered with silence, not `Busy`:
+    // the fourth in the window times out, and the handler never sees it.
+    let fourth = ms
+        .request(b.dest, &key, 2, b"fourth".to_vec(), Duration::from_secs(1))
+        .await;
+    assert!(matches!(fourth, Err(MeshError::Timeout)), "{fourth:?}");
     assert_eq!(rec.0.lock().unwrap().len(), 2);
+    assert!(mb
+        .metrics_totals()
+        .keys()
+        .any(|t| t.starts_with("mesh_request_rate")));
     // The stranger's links were closed after each request.
     eventually("the stranger holds no link", || async {
         ms.peers().is_empty()
@@ -668,13 +676,7 @@ async fn node_a_refusal_on_an_attributed_link_is_counted_under_its_peer_and_stre
     })
     .await;
     let r = ma
-        .request(
-            b.dest,
-            &b.me.to_string(),
-            2,
-            vec![],
-            Duration::from_millis(800),
-        )
+        .request(b.dest, &b.kid, 2, vec![], Duration::from_millis(800))
         .await;
     assert!(matches!(r, Err(MeshError::Timeout)));
     let got = drain(&mut ev, "mesh_request_bad_proof").await;
@@ -701,7 +703,7 @@ async fn node_a_refusal_on_an_unattributed_link_carries_the_link_and_no_peer() {
     let ms = Mesh::start(cs).await.unwrap();
     let mut ev = mb.events().unwrap();
     let r = ms
-        .request(b.dest, &b.me.to_string(), 2, vec![], Duration::from_secs(2))
+        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(2))
         .await;
     assert!(matches!(r, Err(MeshError::Timeout)), "{r:?}");
     let got = drain(&mut ev, "mesh_request_bad_proof").await;
@@ -749,19 +751,24 @@ async fn node_a_slow_reader_loses_events_and_never_slows_a_link() {
 /// full: 10,000 link scopes stay inside the cap and fold into the node.
 #[tokio::test]
 async fn node_the_telemetry_table_holds_its_bound_and_folds_closed_links() {
-    use crate::mesh::metrics::{Recorder, FOLD_AFTER_MS, TABLE_CAP};
+    use crate::mesh::gauge::{CLOSED_LINK_GRACE_MS as FOLD_AFTER_MS, MAX_COUNTERS as TABLE_CAP};
+    use crate::mesh::metrics::Recorder;
     let clock = Arc::new(ManualClock::new(0));
     let rec = Recorder::new(clock.clone());
+    // The token's node row exists, as it does once a door has counted
+    // anything node-wide: a full table folds new link scopes into it.
+    rec.count("mesh_request_rate_link", Scope::Node);
     for i in 0..10_000u64 {
         rec.count("mesh_request_rate_link", Scope::Link(LinkHandle(i)));
     }
     assert!(rec.entries() <= TABLE_CAP);
     let t = rec.totals();
-    assert_eq!(t["mesh_request_rate_link"], 10_000);
+    assert_eq!(t["mesh_request_rate_link"], 10_001);
     assert!(t["mesh_telemetry_scope_folded"] > 0);
-    // A node-scope token is still counted when the link scopes are full.
+    // A token with no row, once the table is full, is lost and counted.
     rec.count("mesh_node_dial_failed", Scope::Node);
-    assert_eq!(rec.totals()["mesh_node_dial_failed"], 1);
+    let t = rec.totals();
+    assert_eq!(t["mesh_telemetry_counts_lost"], 1);
     // A closed link folds into the node after the delay, not before.
     let rec = Recorder::new(clock.clone());
     rec.count("mesh_peer_x", Scope::Link(LinkHandle(1)));
@@ -774,4 +781,41 @@ async fn node_the_telemetry_table_holds_its_bound_and_folds_closed_links() {
     let s = rec.snapshot();
     assert_eq!(s.get(&("mesh_peer_x", Scope::Node)), Some(&1));
     assert!(!s.contains_key(&("mesh_peer_x", Scope::Link(LinkHandle(1)))));
+}
+
+/// Would catch a host verdict the door never reads: a refusal pushed for
+/// unknown links silences a stranger's request, counted under its link and
+/// streamed, and clearing it lets the next request through.
+#[tokio::test]
+async fn node_the_hosts_gate_verdict_is_read_by_the_door() {
+    let net = MemNet::new(14);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    let mb = start(&b, vec![]).await;
+    let ms = start(&s, vec![]).await;
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mb.on_request(2, rec.clone());
+    let mut ev = mb.events().unwrap();
+    mb.set_gate(
+        Scope::UnknownLink,
+        GateVerdict::Refuse("mesh_gate_probe"),
+        Duration::from_mins(10),
+    )
+    .unwrap();
+    let r = ms
+        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(2))
+        .await;
+    assert!(matches!(r, Err(MeshError::Timeout)), "{r:?}");
+    assert!(rec.0.lock().unwrap().is_empty());
+    let got = drain(&mut ev, "mesh_gate_probe").await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(matches!(got[0].scope, Scope::Link(_)));
+    mb.clear_gate(&Scope::UnknownLink);
+    let (st, _) = ms
+        .request(b.dest, &b.kid, 2, vec![], Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(st, Status::Ok);
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
 }

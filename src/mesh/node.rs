@@ -54,9 +54,10 @@ use super::admit::AdmitConfig;
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{run_peer, AdmittedWake, Clock, Counters, DriverConfig, PeerChannels};
 use super::frame::{Frame, Status};
+use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{Destination, LinkError, LinkHandle, LinkLayer};
-use super::metrics::{Recorder, Scope, TelemetryEvent};
+use super::metrics::Recorder;
 use super::peer::{
     run_links_full, Inbound, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats, RunOptions,
     SessionConfig,
@@ -131,6 +132,9 @@ pub struct MeshConfig {
     pub layer: Arc<dyn LinkLayer>,
     /// This node's identity reference.
     pub me: PeerRef,
+    /// This node's 32-byte key thumbprint: the recipient every join request
+    /// to it must name.
+    pub own_kid: [u8; 32],
     /// This node's static link keys.
     pub link_keys: NodeLinkKeys,
     /// Bootstrap and seat destinations.
@@ -237,6 +241,7 @@ struct LinkInfo {
     state: LinkState,
     since_ms: u64,
     out: mpsc::Sender<Frame>,
+    transcript: watch::Receiver<Option<[u8; 32]>>,
 }
 
 struct Inner {
@@ -362,6 +367,7 @@ impl Mesh {
             store,
             layer,
             me,
+            own_kid,
             link_keys,
             prefer,
             mut dialer,
@@ -432,7 +438,7 @@ impl Mesh {
             shutdown_tx,
             inner: Mutex::new(Inner {
                 links: HashMap::new(),
-                door: RequestDoor::new(request_door, me.to_string()),
+                door: RequestDoor::new(request_door, own_kid),
                 pending: PendingRequests::default(),
                 waiters: HashMap::new(),
                 handlers: HashMap::new(),
@@ -602,6 +608,7 @@ async fn dial_loop(
 }
 
 /// One keyed link, from hand-up to close.
+#[allow(clippy::too_many_lines)] // one select loop with its set-up
 async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let LinkUp {
         link,
@@ -613,6 +620,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         frames_out,
         mut state,
         media,
+        transcript,
     } = up;
     // Kept for the life of the link; the call side takes it through the
     // runtime's link stream.
@@ -629,6 +637,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 state: current.clone(),
                 since_ms,
                 out: frames_out.clone(),
+                transcript,
             },
         );
     }
@@ -650,6 +659,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         sh.bump_links();
         if let (LinkState::Attributed { peer }, None) = (&s, &*attributed) {
             *attributed = Some(peer.clone());
+            sh.rec.attributed(link, peer);
             if let Some(d) = destination {
                 sh.dial_event(DialEvent::LinkAttributed {
                     destination: d,
@@ -787,9 +797,26 @@ fn send_on(sh: &Arc<Shared>, link: LinkHandle, frame: Frame) {
 
 fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: &Frame) {
     let now = sh.clock.now_ms();
+    let attributed = peer.is_some();
+    let verdict = sh.rec.verdict_for(link, peer.as_ref(), attributed);
     let decision = {
         let mut g = sh.lock();
-        g.door.on_request(link, frame, now, &*sh.verifier)
+        let Some(transcript) = g.links.get(&link).and_then(|i| *i.transcript.borrow()) else {
+            // No transcript: the link is not keyed. Nothing to prove over.
+            drop(g);
+            sh.rec
+                .count("mesh_node_request_no_transcript", sh.scope_of(link));
+            return;
+        };
+        g.door.on_request(
+            link,
+            frame,
+            &transcript,
+            attributed,
+            verdict,
+            now,
+            &*sh.verifier,
+        )
     };
     match decision {
         RequestDecision::Refused { token, respond } => {
@@ -850,9 +877,17 @@ impl MeshHandle {
         self.sh.lock().handlers.insert(kind, handler);
     }
 
-    fn keyed_link_to(&self, target: &[u8; 16]) -> Option<(LinkHandle, mpsc::Sender<Frame>)> {
+    #[allow(clippy::type_complexity)]
+    fn keyed_link_to(
+        &self,
+        target: &[u8; 16],
+    ) -> Option<(
+        LinkHandle,
+        mpsc::Sender<Frame>,
+        watch::Receiver<Option<[u8; 32]>>,
+    )> {
         let g = self.sh.lock();
-        let mut best: Option<(LinkHandle, bool, mpsc::Sender<Frame>)> = None;
+        let mut best: Option<(LinkHandle, bool)> = None;
         for (h, i) in &g.links {
             if i.destination.as_ref() != Some(target) {
                 continue;
@@ -860,15 +895,19 @@ impl MeshHandle {
             let attributed = matches!(i.state, LinkState::Attributed { .. });
             let better = match &best {
                 None => true,
-                Some((bh, ba, _)) => {
+                Some((bh, ba)) => {
                     (attributed, std::cmp::Reverse(h.0)) > (*ba, std::cmp::Reverse(bh.0))
                 }
             };
             if better {
-                best = Some((*h, attributed, i.out.clone()));
+                best = Some((*h, attributed));
             }
         }
-        best.map(|(h, _, o)| (h, o))
+        best.and_then(|(h, _)| {
+            g.links
+                .get(&h)
+                .map(|i| (h, i.out.clone(), i.transcript.clone()))
+        })
     }
 
     /// Send a request to `target` and wait for its response.
@@ -884,7 +923,7 @@ impl MeshHandle {
     pub async fn request(
         &self,
         target: [u8; 16],
-        recipient_key_id: &str,
+        recipient_kid: &[u8; 32],
         kind: u32,
         payload: Vec<u8>,
         timeout: Duration,
@@ -893,14 +932,7 @@ impl MeshHandle {
         let deadline = started + timeout;
         let mut opened: Option<LinkHandle> = None;
         let result = self
-            .request_inner(
-                target,
-                recipient_key_id,
-                kind,
-                payload,
-                deadline,
-                &mut opened,
-            )
+            .request_inner(target, recipient_kid, kind, payload, deadline, &mut opened)
             .await;
         if let Some(link) = opened {
             let attributed = self
@@ -922,7 +954,7 @@ impl MeshHandle {
     async fn request_inner(
         &self,
         target: [u8; 16],
-        recipient_key_id: &str,
+        recipient_kid: &[u8; 32],
         kind: u32,
         payload: Vec<u8>,
         deadline: tokio::time::Instant,
@@ -933,8 +965,8 @@ impl MeshHandle {
             return Err(MeshError::Shutdown);
         }
         let mut changes = sh.links_changed.subscribe();
-        let out = if let Some((_, out)) = self.keyed_link_to(&target) {
-            out
+        let (out, transcript) = if let Some((_, out, tr)) = self.keyed_link_to(&target) {
+            (out, tr)
         } else {
             let handle =
                 tokio::time::timeout_at(deadline, sh.layer.dial(&Destination { hash: target }))
@@ -943,7 +975,11 @@ impl MeshHandle {
                     .map_err(MeshError::Dial)?;
             *opened = Some(handle);
             loop {
-                let found = sh.lock().links.get(&handle).map(|i| i.out.clone());
+                let found = sh
+                    .lock()
+                    .links
+                    .get(&handle)
+                    .map(|i| (i.out.clone(), i.transcript.clone()));
                 if let Some(o) = found {
                     break o;
                 }
@@ -960,6 +996,9 @@ impl MeshHandle {
         rand::rngs::OsRng.fill_bytes(&mut id);
         let now = sh.clock.now_ms();
         let (tx, rx) = oneshot::channel();
+        let Some(transcript) = *transcript.borrow() else {
+            return Err(MeshError::NoLink);
+        };
         let frame = {
             let mut g = sh.lock();
             let f = g
@@ -967,9 +1006,10 @@ impl MeshHandle {
                 .start(
                     id,
                     kind,
-                    recipient_key_id,
+                    recipient_kid,
                     Arc::clone(&sh.own_key_record),
                     payload,
+                    &transcript,
                     now,
                     |pre| sh.signer.sign(pre),
                 )
@@ -994,6 +1034,28 @@ impl MeshHandle {
                 Err(MeshError::Timeout)
             }
         }
+    }
+
+    /// The host pushes a verdict the request door reads: `scope` is the
+    /// node, one link, one peer, or links not yet known. It holds until
+    /// `ttl` has passed on the runtime's clock.
+    ///
+    /// # Errors
+    /// [`GateError::Full`] when the table holds 4,096 verdicts.
+    pub fn set_gate(
+        &self,
+        scope: Scope,
+        verdict: GateVerdict,
+        ttl: Duration,
+    ) -> Result<(), GateError> {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let until = self.sh.clock.now_ms().saturating_add(ttl_ms);
+        self.sh.rec.set_gate(scope, verdict, until)
+    }
+
+    /// Remove the host's verdict for `scope`.
+    pub fn clear_gate(&self, scope: &Scope) {
+        self.sh.rec.clear_gate(scope);
     }
 
     /// A receiver whose value changes each time replication admits a row.

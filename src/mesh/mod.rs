@@ -24,5 +24,5 @@ pub mod rns;
 pub mod seal;
 pub mod stall;
 
-pub use metrics::{Scope, TelemetryEvent};
+pub use gauge::{GateVerdict, Scope, TelemetryEvent};
 pub use node::{Mesh, MeshConfig, MeshHandle};
