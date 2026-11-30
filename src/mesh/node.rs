@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -62,6 +62,7 @@ use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
 use super::metrics::Recorder;
+use super::pace::{EgressPort, PaceSink, PacerTask, PieceGate, Queued};
 use super::peer::PaceRoutes;
 use super::peer::{
     run_links_full, Inbound, LinkMedia, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats,
@@ -77,11 +78,17 @@ use super::wire::anchor::{
     AnchorConfig, CodeAnchors, CodeDialNotice, DialError, Dialled, DEFAULT_MAX_DIALS,
     DEFAULT_OWNER_WAIT_MS,
 };
+use super::wire::blob::{
+    unit_frame, BlobHub, BlobWire, BlobWireConfig, Blobs, CountFn as BlobCountFn,
+};
+use super::wire::call::{CallLinkInput, CallWire, CallWireConfig};
 use super::wire::direct::{CountFn, DirectNotice, DirectWire, DirectWireConfig};
 use super::wire::hidden::{HeldKey, Hidden, HiddenReport, HiddenResolve};
 use super::wire::pacer::{LinkPacers, PacerConfig, PacerStats};
 use super::wire::pairing::{PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent};
 use super::wire::rooms::{RoomsOut, RoomsWire, RoomsWireConfig};
+use crate::blob::wire::piece_max as blob_piece_max;
+use crate::blob::{LinkFacts, RoomRef};
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::{
     ContactCode, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
@@ -135,6 +142,7 @@ const REPL_CHANNEL: usize = 256;
 const LINKS_QUEUE: usize = 64;
 const PAIRING_QUEUE: usize = 64;
 const ROOMS_QUEUE: usize = 64;
+const CALL_RETRY: Duration = Duration::from_secs(2);
 /// A dial this recent makes a link to the same destination a possible
 /// crossing (the handshake deadline).
 const CROSSING_WINDOW: Duration = Duration::from_secs(15);
@@ -202,6 +210,11 @@ pub struct WireConfig {
     pub room_state: Option<Arc<dyn RoomStateStore>>,
     /// The rooms wire's limits.
     pub rooms: RoomsWireConfig,
+    /// The blob plane. `None`: blob frames are counted and dropped
+    /// ([`wire::blob`](super::wire::blob)).
+    pub blob: Option<BlobWireConfig>,
+    /// The call. `None`: no call ([`wire::call`](super::wire::call)).
+    pub call: Option<CallWireConfig>,
 }
 
 impl Default for WireConfig {
@@ -216,6 +229,8 @@ impl Default for WireConfig {
             pacer: PacerConfig::default(),
             room_state: None,
             rooms: RoomsWireConfig::default(),
+            blob: None,
+            call: None,
         }
     }
 }
@@ -489,6 +504,9 @@ struct Shared {
     direct: Option<Arc<DirectWire>>,
     anchors: Arc<CodeAnchors>,
     hidden: Option<Arc<Hidden>>,
+    blob: OnceLock<Arc<BlobWire>>,
+    blobs: OnceLock<Blobs>,
+    call: OnceLock<Arc<CallWire>>,
     rooms: Option<Arc<RoomsWire>>,
     rooms_tx: mpsc::Sender<RoomsOut>,
     rooms_rx: Mutex<Option<mpsc::Receiver<RoomsOut>>>,
@@ -737,6 +755,9 @@ impl Mesh {
             direct: direct.clone(),
             anchors: Arc::clone(&anchors),
             hidden: wire.hidden.clone(),
+            blob: OnceLock::new(),
+            blobs: OnceLock::new(),
+            call: OnceLock::new(),
             rooms,
             rooms_tx,
             rooms_rx: Mutex::new(Some(rooms_rx)),
@@ -798,6 +819,73 @@ impl Mesh {
                     rec.count("mesh_node_run_links_failed", Scope::Node);
                 }
             });
+        }
+        // HOOKUP blob and call: the one pacer task they offer to, its sink, and
+        // the two wires. (The per-link frame pacing above is separate: it
+        // paces the frames the layer above sends; this one paces blob pieces
+        // and call media.)
+        if wire.blob.is_some() || wire.call.is_some() {
+            let gate = PieceGate::new();
+            let (done_tx, done_rx) = mpsc::channel(256);
+            let sink: Arc<dyn PaceSink> = Arc::new(RuntimePaceSink {
+                sh: Arc::clone(&sh),
+            });
+            let (ptask, phandle) = PacerTask::with_gate(
+                Arc::new(LayerEgress(layer.clone())),
+                sink,
+                Some(gate.clone()),
+                Some(done_tx),
+            );
+            let mut sd = shutdown_rx.clone();
+            sh.spawn(async move {
+                tokio::select! {
+                    _ = ptask.run() => {}
+                    () = wait_true(&mut sd) => {}
+                }
+            });
+            if let Some(bcfg) = wire.blob.take() {
+                let hub: Arc<dyn BlobHub> = Arc::new(RuntimeHub {
+                    sh: Arc::clone(&sh),
+                });
+                let counter_rec = Arc::clone(&sh.rec);
+                let count: BlobCountFn = Arc::new(move |t| counter_rec.count(t, Scope::Node));
+                let (w, blobs, task) = BlobWire::new(
+                    bcfg,
+                    hub,
+                    store.clone(),
+                    clock.clone(),
+                    phandle.clone(),
+                    gate,
+                    done_rx,
+                    count,
+                    shutdown_rx.clone(),
+                    me.clone(),
+                );
+                sh.spawn(task.run());
+                let _ = sh.blob.set(Arc::new(w));
+                let _ = sh.blobs.set(blobs);
+            }
+            if let Some(ccfg) = wire.call.take() {
+                let cw = CallWire::new(ccfg);
+                cw.set_pacer(phandle);
+                let _ = sh.call.set(Arc::new(cw));
+                // A call whose start waited for the store asks again.
+                let (sh2, mut sd2) = (Arc::clone(&sh), shutdown_rx.clone());
+                sh.spawn(async move {
+                    let mut tick = tokio::time::interval(CALL_RETRY);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tokio::select! {
+                            _ = tick.tick() => {
+                                if let Some(c) = sh2.call.get() {
+                                    c.retry_pending().await;
+                                }
+                            }
+                            () = wait_true(&mut sd2) => break,
+                        }
+                    }
+                });
+            }
         }
         // HOOKUP rooms: expiry sweeps and mint-due events, once a second.
         if let Some(r) = sh.rooms.clone() {
@@ -1145,6 +1233,128 @@ async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     }
 }
 
+/// Resolves when the shutdown value is true (or its sender is gone).
+async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The pacer task's egress port: the layer's age reading. The levers are NOT
+/// pushed from here: the per-link pacers push the node's one set
+/// (`pace_loop`), so two pacers never fight over `set_egress`.
+struct LayerEgress(Arc<dyn LinkLayer>);
+
+impl EgressPort for LayerEgress {
+    fn egress_age_ms(&self) -> Option<u64> {
+        self.0.egress_age_ms()
+    }
+}
+
+/// Where the pacer task sends what it releases: media units to the call,
+/// blob pieces to their link's frame queue.
+struct RuntimePaceSink {
+    sh: Arc<Shared>,
+}
+
+#[async_trait]
+impl PaceSink for RuntimePaceSink {
+    async fn send(&self, item: Queued) {
+        match item.lane {
+            super::pace::Lane::Datagram => match self.sh.call.get() {
+                Some(c) => c.pace_sink().send(item).await,
+                None => self
+                    .sh
+                    .rec
+                    .count("mesh_pace_datagram_unrouted", self.sh.scope_of(item.link)),
+            },
+            super::pace::Lane::Channel => {
+                let link = item.link;
+                if let Some(frame) = unit_frame(&item) {
+                    let out = self.sh.lock().links.get(&link).map(|i| i.out.clone());
+                    if let Some(out) = out {
+                        // PaceDone::Sent follows either way.
+                        let _ = out.try_send(frame);
+                    }
+                } else {
+                    self.sh
+                        .rec
+                        .count("mesh_pace_channel_unrouted", self.sh.scope_of(link));
+                }
+            }
+        }
+    }
+
+    fn dropped(&self, item: Queued, why: &'static str) {
+        match item.lane {
+            super::pace::Lane::Datagram => {
+                if let Some(c) = self.sh.call.get() {
+                    c.pace_sink().dropped(item, why);
+                    return;
+                }
+                self.sh.rec.count(why, self.sh.scope_of(item.link));
+            }
+            super::pace::Lane::Channel => self.sh.rec.count(why, self.sh.scope_of(item.link)),
+        }
+    }
+}
+
+/// The blob plane's view of the runtime: which link reaches a peer, its
+/// facts, its frame queue, and asking for a link.
+struct RuntimeHub {
+    sh: Arc<Shared>,
+}
+
+impl BlobHub for RuntimeHub {
+    fn link_to(&self, peer: &PeerRef) -> Option<(LinkHandle, LinkFacts)> {
+        let g = self.sh.lock();
+        let (link, info) = g
+            .links
+            .iter()
+            .find(|(_, i)| matches!(&i.state, LinkState::Attributed { peer: p } if p == peer))?;
+        Some((*link, link_facts(&self.sh, *link, info.destination)))
+    }
+
+    fn out(&self, link: LinkHandle) -> Option<mpsc::Sender<Frame>> {
+        self.sh.lock().links.get(&link).map(|i| i.out.clone())
+    }
+
+    fn want_link(&self, peer: &PeerRef, _room: Option<RoomRef>) {
+        // The identity link: the dial policy dials the peer's destination.
+        let (sh, peer) = (Arc::clone(&self.sh), peer.clone());
+        self.sh.spawn(async move {
+            if let Ok(RouteAnswer::Usable { route, .. }) =
+                sh.store.node_route(&peer, sh.clock.wall_ms()).await
+            {
+                sh.dial_event(DialEvent::WantPeer {
+                    destination: route.destination_hash,
+                });
+            }
+        });
+    }
+}
+
+/// What the blob plane needs to know of a link: how good its path is (direct
+/// 0, neighbour 1, forwarded or unknown 2), the longest piece it carries, and
+/// whether it is shaped (no shaper is wired: never).
+fn link_facts(sh: &Shared, link: LinkHandle, destination: Option<[u8; 16]>) -> LinkFacts {
+    let path = destination.map_or(PathKind::Unknown, |d| sh.layer.path_of(link, d));
+    LinkFacts {
+        path_rank: match path {
+            PathKind::Direct => 0,
+            PathKind::Neighbour => 1,
+            PathKind::Forwarded { .. } | PathKind::Unknown => 2,
+        },
+        piece_max: blob_piece_max(sh.layer.part_size(link)),
+        shaped: false,
+    }
+}
+
 /// What the direct-link wire tells the runtime: a path change goes to the dial
 /// policy (not a close, no backoff); a re-profile is counted here (the
 /// replication session and the media port read the part size live).
@@ -1159,9 +1369,16 @@ fn direct_notice(sh: &Arc<Shared>, n: DirectNotice) {
             sh.rec.count("mesh_node_path_changed", sh.scope_of(link));
         }
         DirectNotice::Reprofile { link, profile, .. } => {
-            // HOOKUP pacer: the path moved, so the budget forgets the old
-            // path's estimate and reads the new profile. (The blob plane's
-            // piece size is re-read here too, when it is wired.)
+            // HOOKUP pacer and blob: the path moved, so the budget forgets the
+            // old path's estimate and reads the new profile, and the blob
+            // plane takes the link's new piece size.
+            let attributed = sh.lock().links.get(&link).and_then(|i| match &i.state {
+                LinkState::Attributed { peer } => Some((peer.clone(), i.destination)),
+                _ => None,
+            });
+            if let (Some(b), Some((peer, dest))) = (sh.blob.get(), attributed) {
+                b.link_up(link, peer, link_facts(sh, link, dest));
+            }
             sh.pacers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1312,6 +1529,26 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     }
                 }
             }
+            // HOOKUP blob: the link and its facts.
+            if let Some(b) = sh.blob.get() {
+                b.link_up(link, peer.clone(), link_facts(sh, link, destination));
+            }
+            // HOOKUP call: the link, with its media endpoint and seal. The
+            // call takes the media; the link stream then carries none.
+            if let (Some(c), Some(lid)) = (sh.call.get(), link_id) {
+                if let Some(m) = media.take() {
+                    c.on_link_attributed(CallLinkInput {
+                        link,
+                        peer: peer.clone(),
+                        link_id: lid,
+                        frames_out: frames_out.clone(),
+                        media: m.port,
+                        media_in: m.inbound,
+                        seal: m.seal,
+                        shaped: false,
+                    });
+                }
+            }
             let up = AttributedLink {
                 peer: peer.clone(),
                 link,
@@ -1358,6 +1595,13 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             peer: peer.clone(),
             link,
         });
+    }
+    // HOOKUP blob and call: the link is gone.
+    if let (Some(b), Some(p)) = (sh.blob.get(), &attributed) {
+        b.link_down(link, p.clone());
+    }
+    if let Some(c) = sh.call.get() {
+        c.on_link_closed(link);
     }
     // HOOKUP pairing: a closed link releases what it held, denied.
     let gone = sh
@@ -1576,6 +1820,23 @@ fn route_other(
     peer: Option<PeerRef>,
     frame: Frame,
 ) {
+    // HOOKUP blob and call: their frames go to their wires, when there are any.
+    match &frame {
+        Frame::Blob(b) => {
+            match sh.blob.get() {
+                Some(w) => w.on_frame(link, peer, b.clone()),
+                None => sh.rec.count("mesh_blob_unrouted", sh.scope_of(link)),
+            }
+            return;
+        }
+        Frame::Call { bytes } => {
+            if let Some(c) = sh.call.get() {
+                c.on_call_frame(link, bytes);
+                return;
+            }
+        }
+        _ => {}
+    }
     let taken = {
         let g = sh.lock();
         g.consumers
@@ -2063,6 +2324,10 @@ impl MeshHandle {
         if let Some(d) = &self.sh.direct {
             d.standing_changed(None);
         }
+        // HOOKUP blob: parked pulls ask again, owed blobs are scanned.
+        if let Some(b) = self.sh.blob.get() {
+            b.store_changed();
+        }
     }
 
     /// Every link that is keyed, in link order.
@@ -2246,6 +2511,20 @@ impl MeshHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// The blob plane's host handle: `publish`, `pull`, `reader`,
+    /// `received_by`. `None` without a `blob` config.
+    #[must_use]
+    pub fn blobs(&self) -> Option<Blobs> {
+        self.sh.blobs.get().cloned()
+    }
+
+    /// The call wire: `join`, `end_call`, `publish_track`, `push_media`,
+    /// `subscribe_track` and the rest. `None` without a `call` config.
+    #[must_use]
+    pub fn call(&self) -> Option<&CallWire> {
+        self.sh.call.get().map(AsRef::as_ref)
     }
 
     /// What the pacers counted: unknown links, a full table, path changes.
