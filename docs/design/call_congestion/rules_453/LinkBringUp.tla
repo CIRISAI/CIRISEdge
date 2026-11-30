@@ -106,7 +106,7 @@ Init == /\ d = DInit /\ r = RInit /\ dr = <<>> /\ rd = <<>>
         /\ helloRoutes \in {{"R"}, {"R", "X"}}          \* R's Hello may carry X's valid route too
         /\ admits \in BOOLEAN                            \* R's store admits D's sealed Hello
         /\ injected = FALSE /\ rowLost = FALSE /\ rowsSent = 0
-        /\ obs = [up |-> FALSE, firstContact |-> FALSE, secondHello |-> FALSE, keyedU |-> FALSE]
+        /\ obs = [up |-> FALSE, firstContact |-> FALSE, secondHello |-> FALSE, keyedU |-> FALSE, stray |-> FALSE]
 
 Sends(out, ks) == SelectSeq(out, LAMBDA m : m.k \in ks)
 
@@ -125,7 +125,7 @@ EnvToR == /\ dr /= <<>> /\ r.st /= "closed" /\ d.st /= "closed"
                         [] OTHER -> [k |-> m.k]
                  x == RStep(r, e)
              IN /\ r' = x.s /\ dr' = Tail(dr) /\ rd' = rd \o Sends(x.out, {"HS2", "Promo", "PlainHello"})
-                /\ rowLost' = (rowLost \/ (m.k = "Row" /\ x.s.st /= "attributed" /\ Variant /= "deliverearly"))
+                /\ rowLost' = (rowLost \/ (m = [k |-> "Row"] /\ x.s.st /= "attributed" /\ Variant /= "deliverearly"))
           /\ UNCHANGED <<d, hasR, hasD, helloRoutes, admits, injected, rowsSent, obs>>
 \* the link delivers the next message R -> D (in order); HS2 is signed by R
 EnvToD == /\ rd /= <<>> /\ r.st /= "closed" /\ d.st /= "closed"
@@ -143,6 +143,12 @@ EnvInject == /\ ~injected /\ obs.up
              /\ rd' = rd \o <<[k |-> "PlainHello", routes |-> {"X"}]>>
              /\ injected' = TRUE
              /\ UNCHANGED <<d, r, dr, hasR, hasD, helloRoutes, admits, rowLost, rowsSent, obs>>
+\* a peer that does not hold the rule (an old build, or a hostile one) sends one row frame
+\* on a keyed link that R has not attributed; R's gate is all that stands in its way
+EnvStrayRow == /\ ~obs.stray /\ d.st = "keyedU"
+               /\ dr' = dr \o <<[k |-> "Row", stray |-> TRUE]>>
+               /\ obs' = [obs EXCEPT !.stray = TRUE]
+               /\ UNCHANGED <<d, r, rd, hasR, hasD, helloRoutes, admits, injected, rowLost, rowsSent>>
 \* the layer above at D wants to send a row frame
 EnvSendRow == /\ rowsSent < MaxRows /\ d.st \in {"keyedU", "attributed"}
               /\ LET x == DStep(d, [k |-> "SendRow"]) IN
@@ -150,7 +156,7 @@ EnvSendRow == /\ rowsSent < MaxRows /\ d.st \in {"keyedU", "attributed"}
               /\ rowsSent' = rowsSent + 1
               /\ UNCHANGED <<r, rd, hasR, hasD, helloRoutes, admits, injected, rowLost, obs>>
 
-Next == EnvUp \/ EnvToR \/ EnvToD \/ EnvInject \/ EnvSendRow
+Next == EnvUp \/ EnvToR \/ EnvToD \/ EnvInject \/ EnvStrayRow \/ EnvSendRow
 Spec == Init /\ [][Next]_vars
 
 Delivered == {r.delivered[i] : i \in 1..Len(r.delivered)}
@@ -170,6 +176,7 @@ ReachFirstContact == ~(obs.firstContact /\ obs.keyedU)
 SecondPlainHelloRefused == (obs.secondHello /\ Variant /= "secondhello") => d.st = "closed"
 NoSecondHelloApplied == ~(obs.secondHello /\ d.route = "X")
 ReachSecondHello == ~obs.secondHello
+ReachStrayRow == ~obs.stray
 \* every honest first contact (R's store admits D's Hello, no X, no injection)
 \* ends attributed at both ends once the link is quiet
 EveryHonestFirstContactAttributes ==

@@ -422,7 +422,7 @@ def register(add, B, S):
             invs=["TypeOK", "NoFrameDeliveredBeforeAttributed", "NoLinkKeyedToAnotherNodesRoute",
                   "AttributionMatchesTheKeyHolder", "NoRowFrameLostAtFirstContact", "SecondPlainHelloRefused",
                   "NoSecondHelloApplied", "EveryHonestFirstContactAttributes",
-                  "ReachRequestUnattributed", "ReachHelloWithX", "ReachFirstContact", "ReachSecondHello"])
+                  "ReachRequestUnattributed", "ReachHelloWithX", "ReachFirstContact", "ReachSecondHello", "ReachStrayRow"])
     # ------------------------------------------------- 47.0: RequestDoor.tla (request.rs, s47/wire a8aad4c0)
     for v in ("code", "verifyfirst", "busybadproof", "spec"):
         add(f"RQ-{v}", "RequestDoor", dict(Variant=S(v), PerKey=2, PerLink=3, MaxPending=2, MaxReqs=5),
