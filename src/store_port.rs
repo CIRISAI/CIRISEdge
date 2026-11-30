@@ -449,8 +449,15 @@ pub struct AccordSet {
     pub truncated: bool,
     /// How many items it left out.
     pub not_included_count: usize,
-    /// Rows a bundle cites that this node does not hold. Telemetry only.
-    pub lacks: Vec<RowId>,
+    /// How many items the store counts as not included (its own field; kept
+    /// beside `not_included_count`). A count only: edge never logs contents.
+    pub not_included: usize,
+    /// How many rows a bundle cites that this node does not hold. A count
+    /// only.
+    pub lacks: usize,
+    /// How many rows a bundle cites that belong to another node. A count
+    /// only.
+    pub cited_other: usize,
 }
 
 /// One page of the store's feed.

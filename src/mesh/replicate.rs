@@ -137,6 +137,14 @@ pub const TOKEN_READVERTISE_IDS_SLICE: &str = "mesh_readvertise_ids_slice";
 /// Count (by amount): how many passes the last full cycle over the old range
 /// took. Fires each time every class's slice has wrapped; a gauge in effect.
 pub const TOKEN_READVERTISE_CYCLE_PASSES: &str = "mesh_readvertise_cycle_passes";
+/// Count: a statement the store answered `Waiting` for was not held when its
+/// retry came, so it was wanted again. In the not-kept mode of the old door
+/// this is the one extra want; in the kept mode (the new door) it never fires.
+pub const TOKEN_WANT_AFTER_WAIT: &str = "mesh_want_after_wait";
+/// Count: a statement the store answered `Waiting` for turned out to be held
+/// (the new door keeps it and admits it by itself), so it was not wanted
+/// again.
+pub const TOKEN_ROW_WAIT_KEPT: &str = "mesh_row_wait_kept";
 /// Count: a `Have` carried a class byte above 2; it was read as 2.
 pub const TOKEN_HAVE_CLASS_UNKNOWN: &str = "mesh_have_class_unknown";
 /// Count: a frame that is not part of replication reached the session.
@@ -517,6 +525,9 @@ pub struct PeerSession {
     known_order: VecDeque<StatementId>,
     // want side
     checking: BTreeMap<StatementId, u8>,
+    /// Owed statements whose retry is waiting for the store's `has`: held
+    /// (kept by the store, do nothing) or not (want it again).
+    owed_checking: BTreeMap<StatementId, (u8, u32)>,
     backlog: [VecDeque<(StatementId, u32)>; 3],
     backlog_set: BTreeSet<StatementId>,
     owed: BTreeMap<StatementId, Owed>,
@@ -579,6 +590,7 @@ impl PeerSession {
             known_class: BTreeMap::new(),
             known_order: VecDeque::new(),
             checking: BTreeMap::new(),
+            owed_checking: BTreeMap::new(),
             backlog: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             backlog_set: BTreeSet::new(),
             owed: BTreeMap::new(),
@@ -628,6 +640,7 @@ impl PeerSession {
 
     fn pending_wants(&self) -> usize {
         self.checking.len()
+            + self.owed_checking.len()
             + self.backlog.iter().map(VecDeque::len).sum::<usize>()
             + self.owed.len()
     }
@@ -654,7 +667,7 @@ impl PeerSession {
                 statement_id,
                 found,
             } => self.on_statement(statement_id, found, &mut a),
-            Event::Held { statement_id, has } => self.on_held(statement_id, has),
+            Event::Held { statement_id, has } => self.on_held(statement_id, has, &mut a),
             Event::Applied {
                 statement_id,
                 outcome,
@@ -697,6 +710,17 @@ impl PeerSession {
         self.link_up = false;
         self.wanted.clear();
         self.checking.clear();
+        for (id, (class, attempts)) in std::mem::take(&mut self.owed_checking) {
+            self.owed.insert(
+                id,
+                Owed {
+                    class,
+                    due_ms: self.now,
+                    attempts,
+                    tried_at: self.now,
+                },
+            );
+        }
         self.batches.clear();
         self.get_q.clear();
         self.serving = 0;
@@ -863,7 +887,7 @@ impl PeerSession {
             );
             self.readv_due = self.now.saturating_add(self.readv_interval);
         }
-        self.release_due_owed();
+        self.release_due_owed(a);
         // Wants with no answer.
         let now = self.now;
         let timeout = self.cfg.want_timeout_ms;
@@ -915,7 +939,7 @@ impl PeerSession {
     }
 
     /// Move owed statements whose time has come back to the backlog.
-    fn release_due_owed(&mut self) {
+    fn release_due_owed(&mut self, a: &mut Vec<Action>) {
         let due: Vec<StatementId> = self
             .owed
             .iter()
@@ -924,9 +948,11 @@ impl PeerSession {
             .collect();
         for id in due {
             if let Some(o) = self.owed.remove(&id) {
-                if self.backlog_set.insert(id) {
-                    self.queue_for(o.class).push_back((id, o.attempts));
-                }
+                // The store may have kept the statement after all (the new
+                // door stores a waiting statement as held). Ask before wanting
+                // it again, so the old and the new door both stay correct.
+                self.owed_checking.insert(id, (o.class, o.attempts));
+                a.push(Action::Has { statement_id: id });
             }
         }
     }
@@ -939,7 +965,7 @@ impl PeerSession {
         for o in self.owed.values_mut() {
             o.due_ms = o.due_ms.min(o.tried_at.saturating_add(min));
         }
-        self.release_due_owed();
+        self.release_due_owed(a);
         if self.drop_rewind.is_some() {
             let spaced = self
                 .rewind_applied_at
@@ -1292,6 +1318,7 @@ impl PeerSession {
             || self.backlog_set.contains(id)
             || self.owed.contains_key(id)
             || self.checking.contains_key(id)
+            || self.owed_checking.contains_key(id)
             || self.given_up.contains(id)
     }
 
@@ -1318,7 +1345,16 @@ impl PeerSession {
         }
     }
 
-    fn on_held(&mut self, id: StatementId, has: bool) {
+    fn on_held(&mut self, id: StatementId, has: bool, a: &mut Vec<Action>) {
+        if let Some((class, attempts)) = self.owed_checking.remove(&id) {
+            if has {
+                count(a, TOKEN_ROW_WAIT_KEPT);
+            } else if self.backlog_set.insert(id) {
+                self.queue_for(class).push_back((id, attempts));
+                count(a, TOKEN_WANT_AFTER_WAIT);
+            }
+            return;
+        }
         let Some(class) = self.checking.remove(&id) else {
             return;
         };
@@ -2576,7 +2612,17 @@ mod tests {
             let mut wanted_again = false;
             for _ in 0..30 {
                 now += 500;
-                let acts = s.on(Event::Tick { now_ms: now });
+                let mut acts = s.on(Event::Tick { now_ms: now });
+                // The retry asks the store first; it does not hold the row.
+                if acts
+                    .iter()
+                    .any(|x| matches!(x, Action::Has { statement_id } if *statement_id == id))
+                {
+                    acts.extend(s.on(Event::Held {
+                        statement_id: id,
+                        has: false,
+                    }));
+                }
                 if wants_in(&acts) == 1 {
                     wanted_again = true;
                     break;
@@ -3625,5 +3671,46 @@ mod tests {
             .collect();
         assert!((21..=30).all(|n| ids.contains(&n)), "{ids:?}");
         assert!(ids.len() <= 10 + 4, "{ids:?}");
+    }
+
+    /// Replication must be right on both sides of the store's switch: the old
+    /// door does NOT keep a waiting statement (it must be wanted again after
+    /// its dependency lands), the new door KEEPS it as held and admits it by
+    /// itself. A route row ordered before its key record ends up held in both
+    /// modes, with at most one extra Want in the not-kept mode and none in the
+    /// kept mode. Property: NoAdvertisedRowAbandoned.
+    #[test]
+    fn a_waiting_route_row_ends_up_held_in_both_modes_with_at_most_one_extra_want() {
+        for kept in [false, true] {
+            let mut net = Net::new();
+            net.n[B].store.set_waiting_kept(kept);
+            let key: &[u8] = b"key record of the signer";
+            let route: &[u8] = b"route row signed by that key";
+            let key_row = net.n[A].store.ids_for(key).unwrap().1;
+            let route_row = net.n[A].store.ids_for(route).unwrap().1;
+            net.n[B]
+                .store
+                .wait_until(route_row, crate::store_port::WaitKind::MissingRow(key_row));
+            let (route_id, _) = net.put(A, route);
+            let (key_id, _) = net.put(A, key);
+            net.link_up();
+            net.run_ticks(30);
+            assert!(net.ids(B).contains(&key_id), "kept={kept}");
+            assert!(net.ids(B).contains(&route_id), "kept={kept}");
+            let held = block_on(net.n[B].store.get(&route_id)).unwrap().is_some();
+            assert!(held, "kept={kept}");
+            let wants = net.wants_naming(B, route_id);
+            let after = net.count(B, TOKEN_WANT_AFTER_WAIT);
+            if kept {
+                assert_eq!(wants, 1, "the new door keeps it: no extra want");
+                assert_eq!(after, 0);
+                assert!(net.count(B, TOKEN_ROW_WAIT_KEPT) >= 1);
+            } else {
+                assert!((1..=2).contains(&wants), "{wants}");
+                assert_eq!(after, wants - 1);
+            }
+            assert_eq!(net.count(B, TOKEN_ROW_REFUSED), 0);
+            assert_eq!(net.n[B].s.owed(), 0, "kept={kept}");
+        }
     }
 }
