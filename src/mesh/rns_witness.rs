@@ -46,7 +46,7 @@ use super::frame::Frame;
 use super::handshake::{SoftStatic, StaticDecap};
 use super::keys::{NodeLinkKeys, OwnRoute, StaticKeySource};
 use super::link::LinkLayer;
-use super::node::{Mesh, MeshConfig, MeshHandle, RequestSigner};
+use super::node::{Mesh, MeshConfig, MeshHandle, RequestSigner, WireConfig};
 use super::peer::SessionConfig;
 use super::replicate::ReplicateConfig;
 use super::request::{ProofVerifier, RequestDoorConfig};
@@ -215,11 +215,13 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
         session: SessionConfig::default(),
         request_door: RequestDoorConfig::default(),
         admit: crate::mesh::admit::AdmitConfig::default(),
+        wire: WireConfig::default(),
         signer: Arc::new(FakeSigner(key_record.clone())),
         verifier: Arc::new(FakeVerifier),
         own_key_record: Arc::from(key_record),
         clock: Arc::new(SystemClock::new()),
         announced: true,
+        layer_idle_timeout: None,
     }
 }
 

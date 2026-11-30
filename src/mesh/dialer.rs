@@ -195,6 +195,16 @@ pub enum DialEvent {
         /// Now.
         now_ms: u64,
     },
+    /// A link closed for a reason that is not the peer's or the path's
+    /// failure: the layer's idle reaper, or this node's own close. Whatever
+    /// its age it is not a failure and starts no backoff: the peer is
+    /// redialled after the base delay, with its failure count cleared.
+    LinkClosedClean {
+        /// The link.
+        link: LinkHandle,
+        /// Now.
+        now_ms: u64,
+    },
     /// This node's own route changed: announce soon.
     OwnRouteChanged {
         /// Now.
@@ -426,7 +436,11 @@ impl Dialer {
             }
             DialEvent::LinkClosed { link, now_ms } => {
                 self.now = now_ms;
-                self.closed(link, &mut out);
+                self.closed(link, false, &mut out);
+            }
+            DialEvent::LinkClosedClean { link, now_ms } => {
+                self.now = now_ms;
+                self.closed(link, true, &mut out);
             }
             DialEvent::OwnRouteChanged { now_ms } => {
                 self.now = now_ms;
@@ -720,7 +734,7 @@ impl Dialer {
         }
     }
 
-    fn closed(&mut self, link: LinkHandle, out: &mut Vec<DialAction>) {
+    fn closed(&mut self, link: LinkHandle, clean: bool, out: &mut Vec<DialAction>) {
         let Some((dest, since)) = self.links.get(&link).map(|l| (l.dest, l.attributed_ms)) else {
             return;
         };
@@ -733,7 +747,7 @@ impl Dialer {
             return;
         }
         let now = self.now;
-        if now.saturating_sub(since) >= self.cfg.stable_ms {
+        if clean || now.saturating_sub(since) >= self.cfg.stable_ms {
             // It stayed up: forgive, and redial after the base delay.
             let delay = self.backoff(0);
             if let Some(p) = self.peers.get_mut(&dest) {

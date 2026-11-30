@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -50,6 +50,7 @@ use rand::RngCore;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
+use super::accord::AccordBudgetConfig;
 use super::admit::AdmitConfig;
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
@@ -59,8 +60,10 @@ use super::driver::{
 use super::frame::{Frame, Status, MAX_HELLO_LEN, MAX_HELLO_STATEMENTS};
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
-use super::link::{Destination, LinkError, LinkHandle, LinkLayer, PathKind};
+use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
 use super::metrics::Recorder;
+use super::pace::{EgressPort, PaceSink, PacerTask, PieceGate, Queued};
+use super::peer::PaceRoutes;
 use super::peer::{
     run_links_full, Inbound, LinkMedia, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats,
     RunOptions, SessionConfig,
@@ -70,7 +73,26 @@ use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
     StartError,
 };
-use crate::store_port::{PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort};
+use super::wire::accord_budget::AccordBudgetHook;
+use super::wire::anchor::{
+    AnchorConfig, CodeAnchors, CodeDialNotice, DialError, Dialled, DEFAULT_MAX_DIALS,
+    DEFAULT_OWNER_WAIT_MS,
+};
+use super::wire::blob::{
+    unit_frame, BlobHub, BlobWire, BlobWireConfig, Blobs, CountFn as BlobCountFn,
+};
+use super::wire::call::{CallLinkInput, CallWire, CallWireConfig};
+use super::wire::direct::{CountFn, DirectNotice, DirectWire, DirectWireConfig};
+use super::wire::hidden::{HeldKey, Hidden, HiddenReport, HiddenResolve};
+use super::wire::pacer::{LinkPacers, PacerConfig, PacerStats};
+use super::wire::pairing::{PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent};
+use super::wire::rooms::{RoomsOut, RoomsWire, RoomsWireConfig};
+use crate::blob::wire::piece_max as blob_piece_max;
+use crate::blob::{LinkFacts, RoomRef};
+use crate::rooms::store::RoomStateStore;
+use crate::store_port::{
+    ContactCode, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
+};
 
 /// Count: a frame for replication was dropped because its task is behind.
 pub const TOKEN_REPL_BACKLOG: &str = "mesh_node_repl_backlog";
@@ -93,6 +115,9 @@ const REPLICATION_REFUSALS: &[&str] = &[
     super::replicate::TOKEN_SERVE_OVERFLOW,
     super::replicate::TOKEN_SERVE_TOO_LARGE,
 ];
+/// Count: a link was attributed and the dial policy ordered it closed, so no
+/// replication session was started on it.
+pub const TOKEN_REPL_SKIPPED: &str = "mesh_node_repl_skipped";
 /// Count: a replication task started on an attributed link.
 pub const TOKEN_REPL_STARTED: &str = "mesh_node_repl_started";
 /// Count: a replication task ended.
@@ -115,6 +140,12 @@ pub const NO_HANDLER: &str = "no_handler";
 const DIAL_TICK_MS: u64 = 100;
 const REPL_CHANNEL: usize = 256;
 const LINKS_QUEUE: usize = 64;
+const PAIRING_QUEUE: usize = 64;
+const ROOMS_QUEUE: usize = 64;
+const CALL_RETRY: Duration = Duration::from_secs(2);
+/// A dial this recent makes a link to the same destination a possible
+/// crossing (the handshake deadline).
+const CROSSING_WINDOW: Duration = Duration::from_secs(15);
 
 /// Signs a request's proof preimage with the node key.
 pub trait RequestSigner: Send + Sync {
@@ -151,6 +182,59 @@ pub trait RequestHandler: Send + Sync {
     async fn handle(&self, req: IncomingRequest) -> (Status, Vec<u8>);
 }
 
+/// The settings of the cores wired into the runtime under `mesh::wire`. Every
+/// field has a default that matches what each core's `RUNTIME HOOKUP` block
+/// names, so a host that sets nothing gets the documented behaviour.
+pub struct WireConfig {
+    /// The node-wide budget for accord intake from links that are not
+    /// attributed ([`wire::accord_budget`](super::wire::accord_budget)).
+    pub accord_budget: AccordBudgetConfig,
+    /// The direct-link wire's settings. `None` keeps the layer's own refusal
+    /// of an unanswered proposal ([`wire::direct`](super::wire::direct)).
+    pub direct: Option<DirectWireConfig>,
+    /// The pairing code's settings ([`wire::pairing`](super::wire::pairing)).
+    pub pairing: PairingConfig,
+    /// How long a code dial waits for the owner's rows, in milliseconds
+    /// ([`wire::anchor`](super::wire::anchor)).
+    pub code_dial_owner_wait_ms: u64,
+    /// Most code dials kept at once.
+    pub code_dials_max: usize,
+    /// Hidden groups, built by the host. `None` (and `enabled: false`) is off
+    /// ([`wire::hidden`](super::wire::hidden)).
+    pub hidden: Option<Arc<Hidden>>,
+    /// The pacer and the budget ([`wire::pacer`](super::wire::pacer)).
+    pub pacer: PacerConfig,
+    /// The sealed key-value door room keys live in. `None`: no rooms wire.
+    /// There is no store verb for it: the adapter implements the trait over
+    /// the engine's sealed state.
+    pub room_state: Option<Arc<dyn RoomStateStore>>,
+    /// The rooms wire's limits.
+    pub rooms: RoomsWireConfig,
+    /// The blob plane. `None`: blob frames are counted and dropped
+    /// ([`wire::blob`](super::wire::blob)).
+    pub blob: Option<BlobWireConfig>,
+    /// The call. `None`: no call ([`wire::call`](super::wire::call)).
+    pub call: Option<CallWireConfig>,
+}
+
+impl Default for WireConfig {
+    fn default() -> Self {
+        Self {
+            accord_budget: AccordBudgetConfig::default(),
+            direct: None,
+            pairing: PairingConfig::default(),
+            code_dial_owner_wait_ms: DEFAULT_OWNER_WAIT_MS,
+            code_dials_max: DEFAULT_MAX_DIALS,
+            hidden: None,
+            pacer: PacerConfig::default(),
+            room_state: None,
+            rooms: RoomsWireConfig::default(),
+            blob: None,
+            call: None,
+        }
+    }
+}
+
 /// Everything [`Mesh::start`] needs.
 pub struct MeshConfig {
     /// The store.
@@ -176,6 +260,8 @@ pub struct MeshConfig {
     pub request_door: RequestDoorConfig,
     /// The node-wide admission limits for link bring-up.
     pub admit: AdmitConfig,
+    /// The wired cores' settings, one field each (see [`WireConfig`]).
+    pub wire: WireConfig,
     /// Signs this node's requests.
     pub signer: Arc<dyn RequestSigner>,
     /// Checks the proof of requests this node receives.
@@ -184,6 +270,13 @@ pub struct MeshConfig {
     pub own_key_record: Arc<[u8]>,
     /// The time source.
     pub clock: Arc<dyn Clock>,
+    /// The link layer's idle timeout, when it has one (the Reticulum layer
+    /// does; the in-memory one does not). A link carrying nothing for this
+    /// long is reaped, so it must exceed replication's longest quiet
+    /// interval: [`Mesh::start`] refuses a layer whose bound is shorter
+    /// ([`MeshError::IdleTimeoutTooShort`]), since a quiet healthy link would
+    /// be reaped and redialled every cycle.
+    pub layer_idle_timeout: Option<Duration>,
     /// True for an announced node, which hands its hello set to any dialler
     /// as a plain `Hello`. False for an unannounced node (its route is for
     /// its owner's devices): it keys only a dialler that holds its route.
@@ -238,6 +331,13 @@ pub enum MeshError {
     /// The node is shutting down.
     #[error("mesh node: shutting down")]
     Shutdown,
+    /// The rooms' sealed key state could not be opened.
+    #[error("mesh node: room state could not be opened: {0}")]
+    RoomsOpen(String),
+    /// The layer's idle timeout does not cover replication's longest quiet
+    /// interval.
+    #[error("mesh node: the layer's idle timeout is shorter than replication's quiet interval")]
+    IdleTimeoutTooShort,
     /// A consumer of that name is registered.
     #[error("mesh node: consumer already registered")]
     ConsumerExists,
@@ -262,7 +362,9 @@ impl MeshError {
             Self::SendFailed => "mesh_node_send_failed",
             Self::Timeout => "mesh_node_timeout",
             Self::Shutdown => "mesh_node_shutdown",
+            Self::RoomsOpen(_) => "mesh_node_rooms_open",
             Self::ConsumerExists => "mesh_node_consumer_exists",
+            Self::IdleTimeoutTooShort => "mesh_node_idle_timeout_too_short",
         }
     }
 }
@@ -376,6 +478,11 @@ struct Inner {
     handlers: HashMap<u32, Arc<dyn RequestHandler>>,
     sessions: HashMap<PeerRef, PeerSession>,
     consumers: Vec<Consumer>,
+    /// A link just attributed waits here for the dial policy's verdict: true
+    /// when the policy keeps it, false when it orders it closed.
+    verdicts: HashMap<LinkHandle, oneshot::Sender<bool>>,
+    /// Join requests held for the owner's pairing decision.
+    held_requests: HashMap<[u8; 16], IncomingRequest>,
 }
 
 struct Shared {
@@ -391,6 +498,27 @@ struct Shared {
     admitted: Arc<AdmittedWake>,
     changed: Arc<AdmittedWake>,
     links_changed: watch::Sender<u64>,
+    /// When this node last started a dial to each destination, for spotting a
+    /// crossing.
+    accord_budget: AccordBudgetHook,
+    direct: Option<Arc<DirectWire>>,
+    anchors: Arc<CodeAnchors>,
+    hidden: Option<Arc<Hidden>>,
+    blob: OnceLock<Arc<BlobWire>>,
+    blobs: OnceLock<Blobs>,
+    call: OnceLock<Arc<CallWire>>,
+    rooms: Option<Arc<RoomsWire>>,
+    rooms_tx: mpsc::Sender<RoomsOut>,
+    rooms_rx: Mutex<Option<mpsc::Receiver<RoomsOut>>>,
+    pacers: Arc<Mutex<LinkPacers>>,
+    pace_routes: PaceRoutes,
+    pace_wake: Arc<tokio::sync::Notify>,
+    own_kid: [u8; 32],
+    pairing: Mutex<PairingBook>,
+    pairing_tx: mpsc::Sender<PairingEvent>,
+    pairing_rx: Mutex<Option<mpsc::Receiver<PairingEvent>>>,
+    recent_dials: Mutex<HashMap<[u8; 16], tokio::time::Instant>>,
+    crossing_settle: Duration,
     links_out: mpsc::Sender<LinkOut>,
     links_rx: Mutex<Option<mpsc::Receiver<LinkOut>>>,
     dial_tx: mpsc::UnboundedSender<DialEvent>,
@@ -502,12 +630,19 @@ impl Mesh {
             session,
             request_door,
             admit,
+            mut wire,
             signer,
             verifier,
             own_key_record,
             clock,
             announced,
+            layer_idle_timeout,
         } = cfg;
+        if let Some(idle) = layer_idle_timeout {
+            if !idle_covers(idle, driver.replicate.readvertise_max_ms) {
+                return Err(MeshError::IdleTimeoutTooShort);
+            }
+        }
         let own_policy = link_keys.own_route;
         let static_key = link_keys.transit.resolve()?;
         let own_destination = layer.own_destination();
@@ -563,9 +698,46 @@ impl Mesh {
         let (dial_tx, dial_rx) = mpsc::unbounded_channel();
         let (links_changed, _) = watch::channel(0u64);
         let (links_out, links_rx) = mpsc::channel(LINKS_QUEUE);
+        let (pairing_tx, pairing_rx) = mpsc::channel(PAIRING_QUEUE);
         let host_counters = Arc::clone(&driver.counters);
         let rec = Arc::new(Recorder::new(clock.clone()));
         let peer_stats = Arc::new(PeerStats::with_recorder(Arc::clone(&rec)));
+        // HOOKUP direct: the wire and its task, before events are taken.
+        let (notice_tx, notice_rx) = mpsc::channel::<DirectNotice>(64);
+        let (direct, direct_task) = match wire.direct {
+            Some(c) => {
+                let counter_rec = Arc::clone(&rec);
+                let count: CountFn = Arc::new(move |t| counter_rec.count(t, Scope::Node));
+                let (w, task) = DirectWire::new(
+                    c,
+                    layer.clone(),
+                    store.clone(),
+                    clock.clone(),
+                    notice_tx,
+                    count,
+                    shutdown_tx.subscribe(),
+                );
+                (Some(Arc::new(w)), Some(task))
+            }
+            None => (None, None),
+        };
+        // HOOKUP rooms: the room keys, loaded once from the sealed state.
+        let (rooms_tx, rooms_rx) = mpsc::channel(ROOMS_QUEUE);
+        let rooms = match wire.room_state.take() {
+            Some(state) => Some(Arc::new(
+                RoomsWire::open(state, me.to_string(), wire.rooms)
+                    .await
+                    .map_err(|e| MeshError::RoomsOpen(e.to_string()))?,
+            )),
+            None => None,
+        };
+        // HOOKUP anchor: the book of contact-code dials in flight.
+        let anchors = {
+            let mut c = AnchorConfig::new(session.handshake_timeout_ms);
+            c.owner_wait_ms = wire.code_dial_owner_wait_ms;
+            c.max_dials = wire.code_dials_max;
+            Arc::new(CodeAnchors::new(c))
+        };
         let sh = Arc::new(Shared {
             layer: layer.clone(),
             store: store.clone(),
@@ -579,6 +751,25 @@ impl Mesh {
             admitted: Arc::new(AdmittedWake::new()),
             changed: Arc::new(AdmittedWake::new()),
             links_changed,
+            accord_budget: AccordBudgetHook::new(wire.accord_budget),
+            direct: direct.clone(),
+            anchors: Arc::clone(&anchors),
+            hidden: wire.hidden.clone(),
+            blob: OnceLock::new(),
+            blobs: OnceLock::new(),
+            call: OnceLock::new(),
+            rooms,
+            rooms_tx,
+            rooms_rx: Mutex::new(Some(rooms_rx)),
+            pacers: Arc::new(Mutex::new(LinkPacers::new(wire.pacer))),
+            pace_routes: Arc::new(Mutex::new(HashMap::new())),
+            pace_wake: Arc::new(tokio::sync::Notify::new()),
+            own_kid,
+            pairing: Mutex::new(PairingBook::new(wire.pairing)),
+            pairing_tx,
+            pairing_rx: Mutex::new(Some(pairing_rx)),
+            recent_dials: Mutex::new(HashMap::new()),
+            crossing_settle: Duration::from_millis(session.crossing_settle_ms),
             links_out,
             links_rx: Mutex::new(Some(links_rx)),
             dial_tx,
@@ -591,6 +782,8 @@ impl Mesh {
                 handlers: HashMap::new(),
                 sessions: HashMap::new(),
                 consumers: Vec::new(),
+                verdicts: HashMap::new(),
+                held_requests: HashMap::new(),
             }),
             handles: Mutex::new(Vec::new()),
         });
@@ -607,6 +800,13 @@ impl Mesh {
                 events: Some(events),
                 datagrams: None,
                 admit: Some(admit),
+                direct: direct.clone().map(super::peer::DirectSink),
+                anchors: Some(super::peer::AnchorSink(Arc::clone(&sh.anchors))),
+                pacing: Some(super::peer::Pacing {
+                    pacers: Arc::clone(&sh.pacers),
+                    routes: Arc::clone(&sh.pace_routes),
+                    wake: Arc::clone(&sh.pace_wake),
+                }),
             };
             let (layer, store) = (layer.clone(), store.clone());
             let cfg = session;
@@ -617,6 +817,118 @@ impl Mesh {
                     .is_err()
                 {
                     rec.count("mesh_node_run_links_failed", Scope::Node);
+                }
+            });
+        }
+        // HOOKUP blob and call: the one pacer task they offer to, its sink, and
+        // the two wires. (The per-link frame pacing above is separate: it
+        // paces the frames the layer above sends; this one paces blob pieces
+        // and call media.)
+        if wire.blob.is_some() || wire.call.is_some() {
+            let gate = PieceGate::new();
+            let (done_tx, done_rx) = mpsc::channel(256);
+            let sink: Arc<dyn PaceSink> = Arc::new(RuntimePaceSink {
+                sh: Arc::clone(&sh),
+            });
+            let (ptask, phandle) = PacerTask::with_gate(
+                Arc::new(LayerEgress(layer.clone())),
+                sink,
+                Some(gate.clone()),
+                Some(done_tx),
+            );
+            let mut sd = shutdown_rx.clone();
+            sh.spawn(async move {
+                tokio::select! {
+                    _ = ptask.run() => {}
+                    () = wait_true(&mut sd) => {}
+                }
+            });
+            if let Some(bcfg) = wire.blob.take() {
+                let hub: Arc<dyn BlobHub> = Arc::new(RuntimeHub {
+                    sh: Arc::clone(&sh),
+                });
+                let counter_rec = Arc::clone(&sh.rec);
+                let count: BlobCountFn = Arc::new(move |t| counter_rec.count(t, Scope::Node));
+                let (w, blobs, task) = BlobWire::new(
+                    bcfg,
+                    hub,
+                    store.clone(),
+                    clock.clone(),
+                    phandle.clone(),
+                    gate,
+                    done_rx,
+                    count,
+                    shutdown_rx.clone(),
+                    me.clone(),
+                );
+                sh.spawn(task.run());
+                let _ = sh.blob.set(Arc::new(w));
+                let _ = sh.blobs.set(blobs);
+            }
+            if let Some(ccfg) = wire.call.take() {
+                let cw = CallWire::new(ccfg);
+                cw.set_pacer(phandle);
+                let _ = sh.call.set(Arc::new(cw));
+                // A call whose start waited for the store asks again.
+                let (sh2, mut sd2) = (Arc::clone(&sh), shutdown_rx.clone());
+                sh.spawn(async move {
+                    let mut tick = tokio::time::interval(CALL_RETRY);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tokio::select! {
+                            _ = tick.tick() => {
+                                if let Some(c) = sh2.call.get() {
+                                    c.retry_pending().await;
+                                }
+                            }
+                            () = wait_true(&mut sd2) => break,
+                        }
+                    }
+                });
+            }
+        }
+        // HOOKUP rooms: expiry sweeps and mint-due events, once a second.
+        if let Some(r) = sh.rooms.clone() {
+            let (sh2, mut sd) = (Arc::clone(&sh), shutdown_rx.clone());
+            sh.spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => match r.on_tick(sh2.clock.now_ms()).await {
+                            Ok(events) => {
+                                for e in events {
+                                    if sh2.rooms_tx.try_send(e).is_err() {
+                                        sh2.rec.count("mesh_rooms_events_dropped", Scope::Node);
+                                    }
+                                }
+                            }
+                            Err(_) => sh2.rec.count("mesh_rooms_tick_failed", Scope::Node),
+                        },
+                        r = sd.changed() => if r.is_err() || *sd.borrow() { break },
+                    }
+                }
+            });
+        }
+        // HOOKUP pacer: the one task that releases what the pacers hold.
+        sh.spawn(pace_loop(Arc::clone(&sh), shutdown_rx.clone()));
+        // HOOKUP direct: the task, and the notices it sends the runtime.
+        if let Some(task) = direct_task {
+            sh.spawn(task.run());
+        }
+        {
+            let sh2 = Arc::clone(&sh);
+            let mut sd = shutdown_rx.clone();
+            sh.spawn(async move {
+                let mut notice_rx = notice_rx;
+                loop {
+                    tokio::select! {
+                        n = notice_rx.recv() => match n {
+                            Some(n) => direct_notice(&sh2, n),
+                            None => break,
+                        },
+                        r = sd.changed() => if r.is_err() || *sd.borrow() { break },
+                    }
                 }
             });
         }
@@ -655,6 +967,10 @@ impl Mesh {
                         r = rx.changed() => {
                             if r.is_err() { break }
                             sh2.changed.bump();
+                            // HOOKUP direct: standing may have changed.
+                            if let Some(d) = &sh2.direct {
+                                d.standing_changed(None);
+                            }
                         }
                         r = sd.changed() => if r.is_err() || *sd.borrow() { break },
                     }
@@ -700,7 +1016,24 @@ async fn dial_loop(
                 continue;
             }
             ev = dial_rx.recv() => match ev {
-                Some(ev) => dialer.on(ev),
+                Some(ev) => {
+                    let attributed = match &ev {
+                        DialEvent::LinkAttributed { link, .. } => Some(*link),
+                        _ => None,
+                    };
+                    let acts = dialer.on(ev);
+                    if let Some(l) = attributed {
+                        // The verdict for the link just attributed: kept unless
+                        // the policy ordered this very link closed.
+                        let keep = !acts.iter().any(|a| {
+                            matches!(a, DialAction::CloseLink { link, .. } if *link == l)
+                        });
+                        if let Some(tx) = sh.lock().verdicts.remove(&l) {
+                            let _ = tx.send(keep);
+                        }
+                    }
+                    acts
+                }
                 None => return,
             },
             Some(note) = ann_rx.recv() => match note {
@@ -715,6 +1048,22 @@ async fn dial_loop(
             },
             _ = ticker.tick() => {
                 sh.rec.sweep();
+                // HOOKUP hidden: keys whose overlap ended retire.
+                if let Some(h) = &sh.hidden {
+                    let now = sh.clock.now_ms();
+                    if h.poll_timeout().is_some_and(|t| now >= t) {
+                        for t in h.on_tick(now).counts {
+                            sh.rec.count(t, Scope::Node);
+                        }
+                    }
+                }
+                // HOOKUP pairing: codes the host left undecided expire.
+                let due = sh
+                    .pairing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .tick(sh.clock.now_ms());
+                pairing_act(&sh, due, None);
                 dialer.on(DialEvent::Tick { now_ms: sh.clock.now_ms() })
             }
         };
@@ -722,15 +1071,26 @@ async fn dial_loop(
             match a {
                 DialAction::Dial { destination } => {
                     sh.rec.count(TOKEN_DIAL_STARTED, Scope::Node);
+                    sh.recent_dials
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(destination, tokio::time::Instant::now());
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move {
-                        let ok = sh2
-                            .layer
-                            .dial(&Destination { hash: destination })
-                            .await
-                            .is_ok();
-                        if !ok {
+                        let result = dial_keyed(&sh2, destination).await;
+                        let ok = result.is_ok();
+                        if let Err(e) = &result {
                             sh2.rec.count(TOKEN_DIAL_FAILED, Scope::Node);
+                            if matches!(e, LinkError::IdentityMismatch) {
+                                // The route row's keys do not make the
+                                // destination: a refusal, named and counted.
+                                // It is a failed dial like any other, so the
+                                // policy backs off and the route is read
+                                // again at the next try.
+                                sh2.rec.refused(e.token(), Scope::Node);
+                            } else {
+                                sh2.rec.count(e.token(), Scope::Node);
+                            }
                         }
                         sh2.dial_event(DialEvent::DialResult {
                             destination,
@@ -766,20 +1126,299 @@ async fn dial_loop(
     }
 }
 
+/// Dial a destination with the Reticulum keys of its route row when the store
+/// holds one, so no announce need have been heard; a plain dial otherwise.
+/// Keys that do not make the destination are
+/// [`LinkError::IdentityMismatch`] and nothing is sent.
+async fn dial_keyed(sh: &Shared, destination: [u8; 16]) -> Result<LinkHandle, LinkError> {
+    let to = Destination { hash: destination };
+    let keys = match sh.store.node_at(&destination).await {
+        Ok(Some(node)) => sh
+            .store
+            .node_route(&node)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| PeerKeys {
+                reticulum_x25519: r.reticulum_x25519_pubkey,
+                reticulum_ed25519: r.reticulum_ed25519_pubkey,
+            }),
+        _ => None,
+    };
+    match keys {
+        Some(k) => sh.layer.dial_with_identity(&to, &k).await,
+        None => sh.layer.dial(&to).await,
+    }
+}
+
+/// Whether an idle bound covers the longest keepalive: the Reticulum layer's
+/// own rule where it exists, the same arithmetic where it does not.
+#[cfg(feature = "transport-reticulum")]
+fn idle_covers(idle: Duration, longest_keepalive_ms: u64) -> bool {
+    super::rns::idle_timeout_covers(idle, longest_keepalive_ms)
+}
+
+/// The layer's rule, restated for a build without the Reticulum layer: the
+/// bound must exceed the keepalive by twice the reaper's cadence (a quarter of
+/// the bound, within 250 ms and 30 s).
+#[cfg(not(feature = "transport-reticulum"))]
+fn idle_covers(idle: Duration, longest_keepalive_ms: u64) -> bool {
+    let tick = (idle / 4).clamp(Duration::from_millis(250), Duration::from_secs(30));
+    idle >= Duration::from_millis(longest_keepalive_ms).saturating_add(tick * 2)
+}
+
+/// The pacer's one task: release what the pacers hold when it is due, push
+/// the egress levers every observe tick, and sleep until the next wake or an
+/// offer. Released units go to their link's task, which seals them in order.
+async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
+    use super::pace::{PaceOut, OBSERVE_EVERY_MS};
+    let mut observe = tokio::time::interval(Duration::from_millis(OBSERVE_EVERY_MS));
+    observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let now = sh.clock.now_ms();
+        let polled = sh
+            .pacers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .poll(now);
+        for out in polled.out {
+            match out {
+                PaceOut::Send(q) => {
+                    let route = sh
+                        .pace_routes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&q.link)
+                        .cloned();
+                    match route {
+                        Some(tx) => {
+                            let link = q.link;
+                            if tx.send(q).is_err() {
+                                sh.rec.count("mesh_pacer_route_closed", Scope::Link(link));
+                            }
+                        }
+                        None => sh.rec.count("mesh_pacer_link_unknown", Scope::Node),
+                    }
+                }
+                PaceOut::Drop { item, why } => {
+                    // Counted by the pacer's own name; not a refusal of a peer.
+                    sh.rec.count(why, sh.scope_of(item.link));
+                }
+                PaceOut::Wake(_) => {}
+            }
+        }
+        let wait = polled
+            .wake_at
+            .map_or(1_000, |t| t.saturating_sub(now))
+            .max(1);
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(wait)) => {}
+            () = sh.pace_wake.notified() => {}
+            _ = observe.tick() => {
+                let levers = sh
+                    .pacers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .on_tick(sh.clock.now_ms(), sh.layer.egress_age_ms());
+                if let Some(l) = levers {
+                    sh.layer.set_egress(l.rate_bps, l.floor_bps, l.media_age_bound_ms);
+                }
+            }
+            r = shutdown.changed() => {
+                if r.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Resolves when the shutdown value is true (or its sender is gone).
+async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The pacer task's egress port: the layer's age reading. The levers are NOT
+/// pushed from here: the per-link pacers push the node's one set
+/// (`pace_loop`), so two pacers never fight over `set_egress`.
+struct LayerEgress(Arc<dyn LinkLayer>);
+
+impl EgressPort for LayerEgress {
+    fn egress_age_ms(&self) -> Option<u64> {
+        self.0.egress_age_ms()
+    }
+}
+
+/// Where the pacer task sends what it releases: media units to the call,
+/// blob pieces to their link's frame queue.
+struct RuntimePaceSink {
+    sh: Arc<Shared>,
+}
+
+#[async_trait]
+impl PaceSink for RuntimePaceSink {
+    async fn send(&self, item: Queued) {
+        match item.lane {
+            super::pace::Lane::Datagram => match self.sh.call.get() {
+                Some(c) => c.pace_sink().send(item).await,
+                None => self
+                    .sh
+                    .rec
+                    .count("mesh_pace_datagram_unrouted", self.sh.scope_of(item.link)),
+            },
+            super::pace::Lane::Channel => {
+                let link = item.link;
+                if let Some(frame) = unit_frame(&item) {
+                    let out = self.sh.lock().links.get(&link).map(|i| i.out.clone());
+                    if let Some(out) = out {
+                        // PaceDone::Sent follows either way.
+                        let _ = out.try_send(frame);
+                    }
+                } else {
+                    self.sh
+                        .rec
+                        .count("mesh_pace_channel_unrouted", self.sh.scope_of(link));
+                }
+            }
+        }
+    }
+
+    fn dropped(&self, item: Queued, why: &'static str) {
+        match item.lane {
+            super::pace::Lane::Datagram => {
+                if let Some(c) = self.sh.call.get() {
+                    c.pace_sink().dropped(item, why);
+                    return;
+                }
+                self.sh.rec.count(why, self.sh.scope_of(item.link));
+            }
+            super::pace::Lane::Channel => self.sh.rec.count(why, self.sh.scope_of(item.link)),
+        }
+    }
+}
+
+/// The blob plane's view of the runtime: which link reaches a peer, its
+/// facts, its frame queue, and asking for a link.
+struct RuntimeHub {
+    sh: Arc<Shared>,
+}
+
+impl BlobHub for RuntimeHub {
+    fn link_to(&self, peer: &PeerRef) -> Option<(LinkHandle, LinkFacts)> {
+        let g = self.sh.lock();
+        let (link, info) = g
+            .links
+            .iter()
+            .find(|(_, i)| matches!(&i.state, LinkState::Attributed { peer: p } if p == peer))?;
+        Some((*link, link_facts(&self.sh, *link, info.destination)))
+    }
+
+    fn out(&self, link: LinkHandle) -> Option<mpsc::Sender<Frame>> {
+        self.sh.lock().links.get(&link).map(|i| i.out.clone())
+    }
+
+    fn want_link(&self, peer: &PeerRef, _room: Option<RoomRef>) {
+        // The identity link: the dial policy dials the peer's destination.
+        let (sh, peer) = (Arc::clone(&self.sh), peer.clone());
+        self.sh.spawn(async move {
+            if let Ok(RouteAnswer::Usable { route, .. }) =
+                sh.store.node_route(&peer, sh.clock.wall_ms()).await
+            {
+                sh.dial_event(DialEvent::WantPeer {
+                    destination: route.destination_hash,
+                });
+            }
+        });
+    }
+}
+
+/// What the blob plane needs to know of a link: how good its path is (direct
+/// 0, neighbour 1, forwarded or unknown 2), the longest piece it carries, and
+/// whether it is shaped (no shaper is wired: never).
+fn link_facts(sh: &Shared, link: LinkHandle, destination: Option<[u8; 16]>) -> LinkFacts {
+    let path = destination.map_or(PathKind::Unknown, |d| sh.layer.path_of(link, d));
+    LinkFacts {
+        path_rank: match path {
+            PathKind::Direct => 0,
+            PathKind::Neighbour => 1,
+            PathKind::Forwarded { .. } | PathKind::Unknown => 2,
+        },
+        piece_max: blob_piece_max(sh.layer.part_size(link)),
+        shaped: false,
+    }
+}
+
+/// What the direct-link wire tells the runtime: a path change goes to the dial
+/// policy (not a close, no backoff); a re-profile is counted here (the
+/// replication session and the media port read the part size live).
+fn direct_notice(sh: &Arc<Shared>, n: DirectNotice) {
+    match n {
+        DirectNotice::PathIs { link, path } => {
+            sh.dial_event(DialEvent::PathChanged {
+                link,
+                path,
+                now_ms: sh.clock.now_ms(),
+            });
+            sh.rec.count("mesh_node_path_changed", sh.scope_of(link));
+        }
+        DirectNotice::Reprofile { link, profile, .. } => {
+            // HOOKUP pacer and blob: the path moved, so the budget forgets the
+            // old path's estimate and reads the new profile, and the blob
+            // plane takes the link's new piece size.
+            let attributed = sh.lock().links.get(&link).and_then(|i| match &i.state {
+                LinkState::Attributed { peer } => Some((peer.clone(), i.destination)),
+                _ => None,
+            });
+            if let (Some(b), Some((peer, dest))) = (sh.blob.get(), attributed) {
+                b.link_up(link, peer, link_facts(sh, link, dest));
+            }
+            sh.pacers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .on_path_changed(sh.clock.now_ms(), link, profile);
+            sh.pace_wake.notify_one();
+            sh.rec.count("mesh_node_reprofile", sh.scope_of(link));
+        }
+    }
+}
+
+/// The dial policy's event for a link that closed, by the layer's reason.
+/// The idle reaper and this node's own close are not failures and start no
+/// backoff; the peer's close, the stall guard, a vanished link and an
+/// unknown reason follow the failure path (a link that died young is one).
+#[must_use]
+pub fn close_event(reason: Option<CloseReason>, link: LinkHandle, now_ms: u64) -> DialEvent {
+    match reason {
+        Some(CloseReason::IdleReap | CloseReason::LocalClose) => {
+            DialEvent::LinkClosedClean { link, now_ms }
+        }
+        _ => DialEvent::LinkClosed { link, now_ms },
+    }
+}
+
 /// One keyed link, from hand-up to close.
 #[allow(clippy::too_many_lines)] // one select loop with its set-up
 async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let LinkUp {
         link,
-        peer: _,
+        peer: keyed_peer,
         destination,
         initiator,
         link_id,
+        claimed,
         mut frames_in,
         frames_out,
         mut state,
         media,
         transcript,
+        closed,
     } = up;
     // Handed to the link stream once, when the link is attributed; kept for
     // the life of the link until then.
@@ -805,6 +1444,22 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     // link, attributed or not, before any Have: the replication session
     // starts only after these are queued.
     send_accord_first(&sh, link, &frames_out).await;
+    // HOOKUP pairing: a link keyed with no peer proven shows its code on both
+    // screens, from the two thumbprints (ours and the one the handshake named).
+    if keyed_peer.is_none() {
+        if let Some(peer_kid) = claimed.as_ref().and_then(thumbprint_of) {
+            let now = sh.clock.now_ms();
+            let shown = sh
+                .pairing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .on_keyed(now, link, &sh.own_kid, &peer_kid);
+            match shown {
+                Ok(ev) => pairing_act(&sh, vec![ev], None),
+                Err(e) => sh.rec.refused(e.token(), Scope::Link(link)),
+            }
+        }
+    }
     let (repl_tx, repl_rx) = mpsc::channel::<Frame>(REPL_CHANNEL);
     let mut repl_rx = Some(repl_rx);
     let mut state_open = true;
@@ -824,7 +1479,26 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         if let (LinkState::Attributed { peer }, None) = (&s, &*attributed) {
             *attributed = Some(peer.clone());
             sh.rec.attributed(link, peer);
-            if let Some(d) = destination {
+            // HOOKUP direct: the wire hears the link is attributed.
+            if let Some(d) = &sh.direct {
+                d.attributed(link, peer.clone(), initiator, destination);
+            }
+            // The dial policy hears of the link first. A session starts only
+            // on a link the policy keeps: the loser of a crossing never gets
+            // one.
+            // A link that may cross another (we dialled this destination
+            // within one handshake window) also waits a settle period, so the
+            // policy has seen both before a session starts.
+            let crossing = destination.is_some_and(|d| {
+                sh.recent_dials
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&d)
+                    .is_some_and(|t| t.elapsed() < CROSSING_WINDOW)
+            });
+            let verdict = destination.map(|d| {
+                let (tx, rx) = oneshot::channel();
+                sh.lock().verdicts.insert(link, tx);
                 sh.dial_event(DialEvent::LinkAttributed {
                     destination: d,
                     link,
@@ -832,9 +1506,48 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     initiator,
                     now_ms: sh.clock.now_ms(),
                 });
-            }
+                rx
+            });
             if let Some(rx) = repl_rx.take() {
-                start_replication(sh, peer.clone(), rx, frames_out.clone());
+                match verdict {
+                    None => start_replication(sh, peer.clone(), rx, frames_out.clone()),
+                    Some(v) => {
+                        let (sh2, peer2, out2) = (Arc::clone(sh), peer.clone(), frames_out.clone());
+                        sh.spawn(async move {
+                            let keep = v.await.unwrap_or(false);
+                            if keep && crossing {
+                                tokio::time::sleep(sh2.crossing_settle).await;
+                            }
+                            // The policy may have closed it while we waited.
+                            let alive = sh2.lock().links.contains_key(&link);
+                            if keep && alive {
+                                start_replication(&sh2, peer2, rx, out2);
+                            } else {
+                                sh2.rec.count(TOKEN_REPL_SKIPPED, sh2.scope_of(link));
+                            }
+                        });
+                    }
+                }
+            }
+            // HOOKUP blob: the link and its facts.
+            if let Some(b) = sh.blob.get() {
+                b.link_up(link, peer.clone(), link_facts(sh, link, destination));
+            }
+            // HOOKUP call: the link, with its media endpoint and seal. The
+            // call takes the media; the link stream then carries none.
+            if let (Some(c), Some(lid)) = (sh.call.get(), link_id) {
+                if let Some(m) = media.take() {
+                    c.on_link_attributed(CallLinkInput {
+                        link,
+                        peer: peer.clone(),
+                        link_id: lid,
+                        frames_out: frames_out.clone(),
+                        media: m.port,
+                        media_in: m.inbound,
+                        seal: m.seal,
+                        shaped: false,
+                    });
+                }
             }
             let up = AttributedLink {
                 peer: peer.clone(),
@@ -883,11 +1596,30 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             link,
         });
     }
+    // HOOKUP blob and call: the link is gone.
+    if let (Some(b), Some(p)) = (sh.blob.get(), &attributed) {
+        b.link_down(link, p.clone());
+    }
+    if let Some(c) = sh.call.get() {
+        c.on_link_closed(link);
+    }
+    // HOOKUP pairing: a closed link releases what it held, denied.
+    let gone = sh
+        .pairing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .on_link_closed(link);
+    pairing_act(&sh, gone, None);
+    // HOOKUP direct: the link closed (attributed or not).
+    if let Some(d) = &sh.direct {
+        d.closed(link);
+    }
+    let reason = *closed.borrow();
+    if let Some(r) = reason {
+        sh.rec.count(r.token(), sh.scope_of(link));
+    }
     if attributed.is_some() {
-        sh.dial_event(DialEvent::LinkClosed {
-            link,
-            now_ms: sh.clock.now_ms(),
-        });
+        sh.dial_event(close_event(reason, link, sh.clock.now_ms()));
     } else if let (true, Some(destination)) = (initiator, destination) {
         // Keyed, never attributed: the dialled raw link is over.
         sh.dial_event(DialEvent::RawLinkClosed {
@@ -902,8 +1634,8 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
 async fn send_accord_first(sh: &Arc<Shared>, link: LinkHandle, out: &mpsc::Sender<Frame>) {
     let rec = Arc::clone(&sh.rec);
     let scope_sh = Arc::clone(sh);
-    let counters = Counters::forwarding(Arc::new(move |token| {
-        rec.count(token, scope_sh.scope_of(link));
+    let counters = Counters::forwarding_by(Arc::new(move |token, n| {
+        rec.count_by(token, scope_sh.scope_of(link), n);
     }));
     for f in accord_frames_to_send_first(sh.store.as_ref(), &counters).await {
         if out.send(f).await.is_err() {
@@ -935,12 +1667,15 @@ fn start_replication(
             Arc::clone(&sh2.host_counters),
             Scope::Peer(peer.clone()),
         );
-        dcfg.counters = Arc::new(Counters::forwarding(Arc::new(move |token| {
-            host.add(token);
+        // HOOKUP replication counters: amounts (bytes, ids) in one step.
+        dcfg.counters = Arc::new(Counters::forwarding_by(Arc::new(move |token, n| {
+            host.add_by(token, n);
             if REPLICATION_REFUSALS.contains(&token) {
-                rec.refused(token, scope.clone());
+                for _ in 0..n {
+                    rec.refused(token, scope.clone());
+                }
             } else {
-                rec.count(token, scope.clone());
+                rec.count_by(token, scope.clone(), n);
             }
         })));
         let session = run_peer(
@@ -980,6 +1715,102 @@ fn route_inbound(sh: &Arc<Shared>, link: LinkHandle, repl: &mpsc::Sender<Frame>,
     }
 }
 
+/// One accord item from a link that is not attributed.
+enum AccordItem {
+    Row(RowId, Arc<[u8]>),
+    Object(Vec<Arc<[u8]>>),
+}
+
+/// Accord intake from a stranger. The node-wide budget bounds it: the bytes
+/// held while we work and the statements that reach the door per window. A
+/// statement the store already holds never reaches the door (`id_of`, then
+/// `has`). A refused budget is a refusal, counted; the store's door decides
+/// the rest.
+async fn accord_intake_unattributed(sh: Arc<Shared>, link: LinkHandle, item: AccordItem) {
+    use super::replicate::{
+        TOKEN_ACCORD_ALREADY_HELD, TOKEN_ACCORD_BUDGET_BYTES, TOKEN_ACCORD_BUDGET_STATEMENTS,
+    };
+    let scope = sh.scope_of(link);
+    let statements: Vec<Arc<[u8]>> = match &item {
+        AccordItem::Row(_, b) => vec![Arc::clone(b)],
+        AccordItem::Object(v) => v.clone(),
+    };
+    let budget = sh.accord_budget.for_link(false);
+    let total: usize = statements.iter().map(|b| b.len()).sum();
+    let reserved = match &budget {
+        Some(b) => {
+            if !b.try_reserve_bytes(total) {
+                sh.rec.refused(TOKEN_ACCORD_BUDGET_BYTES, scope);
+                return;
+            }
+            total
+        }
+        None => 0,
+    };
+    let release = |n: usize| {
+        if let (Some(b), true) = (&budget, n > 0) {
+            b.release_bytes(n);
+        }
+    };
+    // Held check: no signature work, a hash and a lookup.
+    let mut all_held = true;
+    for b in &statements {
+        let held = match sh.store.id_of(b).await {
+            Ok(Some((sid, _))) => sh.store.has(&sid).await.unwrap_or(false),
+            _ => false,
+        };
+        if !held {
+            all_held = false;
+            break;
+        }
+    }
+    if all_held {
+        sh.rec
+            .count_by(TOKEN_ACCORD_ALREADY_HELD, scope, statements.len() as u64);
+        release(reserved);
+        return;
+    }
+    if let Some(b) = &budget {
+        if !b.try_charge_statements(sh.clock.now_ms(), statements.len()) {
+            sh.rec.refused(TOKEN_ACCORD_BUDGET_STATEMENTS, scope);
+            release(reserved);
+            return;
+        }
+    }
+    let from = PeerRef::new(super::peer::UNATTRIBUTED_PEER);
+    match item {
+        AccordItem::Row(row, bytes) => {
+            let q = super::peer::StoreQuery::Apply {
+                from,
+                rows: vec![(row, bytes)],
+            };
+            let (ans, extra) =
+                super::peer::answer_query(sh.store.as_ref(), q, sh.clock.wall_ms()).await;
+            for t in extra {
+                sh.rec.count(t, scope.clone());
+            }
+            if let super::peer::StoreAnswer::Applied { tokens } = ans {
+                for t in tokens {
+                    if t == super::peer::TOKEN_APPLY_REFUSED {
+                        sh.rec.refused(t, scope.clone());
+                    } else {
+                        sh.rec.count(t, scope.clone());
+                    }
+                }
+            }
+        }
+        AccordItem::Object(statements) => match sh.store.apply_object(&from, &statements).await {
+            Ok(PutOutcome::Refused { .. }) => {
+                sh.rec.refused(super::peer::TOKEN_APPLY_REFUSED, scope);
+            }
+            Ok(PutOutcome::Admitted) => sh.rec.count("mesh_peer_apply_admitted", scope),
+            Ok(_) => sh.rec.count("mesh_peer_apply_not_admitted", scope),
+            Err(_) => sh.rec.count("mesh_peer_store_unavailable", scope),
+        },
+    }
+    release(reserved);
+}
+
 /// A frame that is not a request or a response: a registered consumer
 /// first, then replication, else counted and dropped. Nothing here waits.
 fn route_other(
@@ -989,6 +1820,23 @@ fn route_other(
     peer: Option<PeerRef>,
     frame: Frame,
 ) {
+    // HOOKUP blob and call: their frames go to their wires, when there are any.
+    match &frame {
+        Frame::Blob(b) => {
+            match sh.blob.get() {
+                Some(w) => w.on_frame(link, peer, b.clone()),
+                None => sh.rec.count("mesh_blob_unrouted", sh.scope_of(link)),
+            }
+            return;
+        }
+        Frame::Call { bytes } => {
+            if let Some(c) = sh.call.get() {
+                c.on_call_frame(link, bytes);
+                return;
+            }
+        }
+        _ => {}
+    }
     let taken = {
         let g = sh.lock();
         g.consumers
@@ -1014,23 +1862,12 @@ fn route_other(
         }
         return;
     }
+    // HOOKUP accord intake from a link that is not attributed: the node-wide
+    // accord budget (`wire::accord_budget`), a held check, then the door.
     if let (None, Frame::Object { statements, .. }) = (&peer, &frame) {
-        // An accord object from a peer that is not attributed: the store's
-        // door admits it whole or not at all.
-        let statements: Vec<Arc<[u8]>> = statements.clone();
+        let item = AccordItem::Object(statements.clone());
         let sh2 = Arc::clone(sh);
-        sh.spawn(async move {
-            let from = PeerRef::new(super::peer::UNATTRIBUTED_PEER);
-            let scope = sh2.scope_of(link);
-            match sh2.store.apply_object(&from, &statements).await {
-                Ok(PutOutcome::Refused { .. }) => {
-                    sh2.rec.refused(super::peer::TOKEN_APPLY_REFUSED, scope);
-                }
-                Ok(PutOutcome::Admitted) => sh2.rec.count("mesh_peer_apply_admitted", scope),
-                Ok(_) => sh2.rec.count("mesh_peer_apply_not_admitted", scope),
-                Err(_) => sh2.rec.count("mesh_peer_store_unavailable", scope),
-            }
-        });
+        sh.spawn(accord_intake_unattributed(sh2, link, item));
         return;
     }
     if let (
@@ -1040,31 +1877,9 @@ fn route_other(
         },
     ) = (&peer, &frame)
     {
-        // An accord row from a peer that is not attributed: the store's door
-        // decides, and nothing else is done with it.
-        let (row, bytes) = (RowId(row_id.0), Arc::clone(statement));
+        let item = AccordItem::Row(RowId(row_id.0), Arc::clone(statement));
         let sh2 = Arc::clone(sh);
-        sh.spawn(async move {
-            let q = super::peer::StoreQuery::Apply {
-                from: PeerRef::new(super::peer::UNATTRIBUTED_PEER),
-                rows: vec![(row, bytes)],
-            };
-            let (ans, extra) =
-                super::peer::answer_query(sh2.store.as_ref(), q, sh2.clock.wall_ms()).await;
-            let scope = sh2.scope_of(link);
-            for t in extra {
-                sh2.rec.count(t, scope.clone());
-            }
-            if let super::peer::StoreAnswer::Applied { tokens } = ans {
-                for t in tokens {
-                    if t == super::peer::TOKEN_APPLY_REFUSED {
-                        sh2.rec.refused(t, scope.clone());
-                    } else {
-                        sh2.rec.count(t, scope.clone());
-                    }
-                }
-            }
-        });
+        sh.spawn(accord_intake_unattributed(sh2, link, item));
         return;
     }
     if matches!(
@@ -1135,41 +1950,144 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             key_record,
             payload,
         } => {
-            let handler = sh.lock().handlers.get(&kind).cloned();
-            let sh2 = Arc::clone(sh);
-            sh.spawn(async move {
-                let (status, body) = match handler {
-                    Some(h) => {
-                        h.handle(IncomingRequest {
-                            link,
-                            peer,
-                            request_id,
-                            kind,
-                            sender_key_id,
-                            key_record,
-                            payload,
-                        })
-                        .await
+            let req = IncomingRequest {
+                link,
+                peer,
+                request_id,
+                kind,
+                sender_key_id,
+                key_record,
+                payload,
+            };
+            // HOOKUP pairing: a request on a link that is not attributed is a
+            // join request. It is held until the owner has matched the two
+            // screens; an attributed link is never held.
+            if !attributed {
+                let held = sh
+                    .pairing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .on_request_delivered(now, link, request_id);
+                match held {
+                    Ok(None) => {
+                        sh.lock().held_requests.insert(request_id, req);
+                        return;
                     }
-                    None => (Status::Refused(NO_HANDLER.to_owned()), Vec::new()),
-                };
-                let now = sh2.clock.now_ms();
-                let mut answer = sh2.lock().door.answer(&request_id, status, body, now);
-                if answer.is_err() {
-                    sh2.rec.count(TOKEN_ANSWER_TOO_LARGE, sh2.scope_of(link));
-                    answer = sh2.lock().door.answer(
-                        &request_id,
-                        Status::Refused("answer_too_large".to_owned()),
-                        Vec::new(),
-                        now,
-                    );
+                    Ok(Some(ev)) => {
+                        pairing_act(sh, vec![ev], Some(req));
+                        return;
+                    }
+                    // No code on this link: an ordinary request.
+                    Err(PairingError::UnknownLink) => {}
+                    Err(e) => {
+                        sh.rec.refused(e.token(), sh.scope_of(link));
+                        answer_refused(sh, link, request_id, e.token());
+                        return;
+                    }
                 }
-                if let Ok(Some((l, f))) = answer {
-                    send_on(&sh2, l, f);
-                }
-            });
+            }
+            run_request(sh, req);
         }
     }
+}
+
+/// Answer a pending request with a refusal name, on its link.
+fn answer_refused(sh: &Arc<Shared>, link: LinkHandle, request_id: [u8; 16], token: &str) {
+    let now = sh.clock.now_ms();
+    let answer = sh.lock().door.answer(
+        &request_id,
+        Status::Refused(token.to_owned()),
+        Vec::new(),
+        now,
+    );
+    if let Ok(Some((l, f))) = answer {
+        send_on(sh, l, f);
+    } else {
+        // Expired or unknown: nothing to send. The asker has its own timeout.
+        let _ = link;
+    }
+}
+
+/// Hand a delivered request to its handler, and answer it.
+fn run_request(sh: &Arc<Shared>, req: IncomingRequest) {
+    let handler = sh.lock().handlers.get(&req.kind).cloned();
+    let sh2 = Arc::clone(sh);
+    sh.spawn(async move {
+        let (link, request_id) = (req.link, req.request_id);
+        let (status, body) = match handler {
+            Some(h) => h.handle(req).await,
+            None => (Status::Refused(NO_HANDLER.to_owned()), Vec::new()),
+        };
+        let now = sh2.clock.now_ms();
+        let mut answer = sh2.lock().door.answer(&request_id, status, body, now);
+        if answer.is_err() {
+            sh2.rec.count(TOKEN_ANSWER_TOO_LARGE, sh2.scope_of(link));
+            answer = sh2.lock().door.answer(
+                &request_id,
+                Status::Refused("answer_too_large".to_owned()),
+                Vec::new(),
+                now,
+            );
+        }
+        if let Ok(Some((l, f))) = answer {
+            send_on(&sh2, l, f);
+        }
+    });
+}
+
+/// Act on what the pairing book says: show a code to the host, release a held
+/// join request (confirmed: to its handler; denied or expired: refused by
+/// name), or note a decision made before the request came. `fresh` is the
+/// request that has just been delivered, for a decision made before it.
+fn pairing_act(sh: &Arc<Shared>, events: Vec<PairingEvent>, mut fresh: Option<IncomingRequest>) {
+    for ev in events {
+        match &ev {
+            PairingEvent::Show(_) | PairingEvent::Gone { .. } => {
+                if sh.pairing_tx.try_send(ev.clone()).is_err() {
+                    sh.rec.count("mesh_pairing_events_dropped", Scope::Node);
+                }
+            }
+            PairingEvent::Decided {
+                link,
+                request_id,
+                verdict,
+            } => {
+                let (link, verdict) = (*link, *verdict);
+                let Some(id) = *request_id else {
+                    // A decision made before the request: kept by the book.
+                    let _ = sh.pairing_tx.try_send(ev.clone());
+                    continue;
+                };
+                let req = match fresh.take() {
+                    Some(r) if r.request_id == id => Some(r),
+                    other => {
+                        fresh = other;
+                        sh.lock().held_requests.remove(&id)
+                    }
+                };
+                match (verdict.token(), req) {
+                    (None, Some(r)) => run_request(sh, r),
+                    (Some(token), _) => {
+                        sh.rec.refused(token, sh.scope_of(link));
+                        answer_refused(sh, link, id, token);
+                    }
+                    (None, None) => sh.rec.count("mesh_pairing_request_gone", sh.scope_of(link)),
+                }
+            }
+        }
+    }
+}
+
+/// The 32-byte key thumbprint inside an identity reference
+/// (`urn:ietf:params:oauth:ckt:sha-256:` plus the base64url of the
+/// thumbprint). Never made up from other text: anything else is `None`.
+fn thumbprint_of(peer: &PeerRef) -> Option<[u8; 32]> {
+    use base64::Engine as _;
+    let rest = peer.0.strip_prefix("urn:ietf:params:oauth:ckt:sha-256:")?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(rest)
+        .ok()?;
+    <[u8; 32]>::try_from(b.as_slice()).ok()
 }
 
 impl MeshHandle {
@@ -1271,11 +2189,10 @@ impl MeshHandle {
         let (out, transcript) = if let Some((_, out, tr)) = self.keyed_link_to(&target) {
             (out, tr)
         } else {
-            let handle =
-                tokio::time::timeout_at(deadline, sh.layer.dial(&Destination { hash: target }))
-                    .await
-                    .map_err(|_| MeshError::NoLink)?
-                    .map_err(MeshError::Dial)?;
+            let handle = tokio::time::timeout_at(deadline, dial_keyed(sh, target))
+                .await
+                .map_err(|_| MeshError::NoLink)?
+                .map_err(MeshError::Dial)?;
             *opened = Some(handle);
             loop {
                 let found = sh
@@ -1403,6 +2320,14 @@ impl MeshHandle {
     /// The host wrote a row: wake every peer session now.
     pub fn store_changed(&self) {
         self.sh.changed.bump();
+        // HOOKUP direct: standing may have changed.
+        if let Some(d) = &self.sh.direct {
+            d.standing_changed(None);
+        }
+        // HOOKUP blob: parked pulls ask again, owed blobs are scanned.
+        if let Some(b) = self.sh.blob.get() {
+            b.store_changed();
+        }
     }
 
     /// Every link that is keyed, in link order.
@@ -1449,6 +2374,179 @@ impl MeshHandle {
     #[must_use]
     pub fn metrics_totals(&self) -> BTreeMap<&'static str, u64> {
         self.sh.rec.totals()
+    }
+
+    /// The rooms wire: room keys, grants, sealing and opening of bodies, and
+    /// removal (see [`wire::rooms`](super::wire::rooms)). `None` without a
+    /// `room_state`.
+    #[must_use]
+    pub fn rooms(&self) -> Option<&RoomsWire> {
+        self.sh.rooms.as_deref()
+    }
+
+    /// What the rooms wire asks the host: a mint is due, keys expired. Taken
+    /// once; a full queue drops the event and counts it.
+    #[must_use]
+    pub fn rooms_events(&self) -> Option<mpsc::Receiver<RoomsOut>> {
+        self.sh
+            .rooms_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Hidden groups: the host installed, dropped or rotated a room key. The
+    /// call diffs against what the node holds. A no-op while hidden groups
+    /// are off.
+    pub fn hidden_sync_room(&self, room: &str, held: &[HeldKey]) -> HiddenReport {
+        let Some(h) = &self.sh.hidden else {
+            return HiddenReport::default();
+        };
+        let report = h.sync_room(self.sh.clock.now_ms(), room, held);
+        for t in &report.counts {
+            self.sh.rec.count(t, Scope::Node);
+        }
+        report
+    }
+
+    /// Hidden groups: the host left a room.
+    pub fn hidden_leave_room(&self, room: &str) -> HiddenReport {
+        let Some(h) = &self.sh.hidden else {
+            return HiddenReport::default();
+        };
+        let report = h.leave_room(self.sh.clock.now_ms(), room);
+        for t in &report.counts {
+            self.sh.rec.count(t, Scope::Node);
+        }
+        report
+    }
+
+    /// Hidden groups: the addresses to try for a peer of a room, from held keys
+    /// only. Sends nothing.
+    #[must_use]
+    pub fn hidden_resolve(&self, room: &str, peer: &PeerRef, round: usize) -> HiddenResolve {
+        match &self.sh.hidden {
+            Some(h) => h.resolve(room, peer, round),
+            None => HiddenResolve::Miss(crate::mesh::hidden::resolve::Miss::NoKey),
+        }
+    }
+
+    /// Dial a contact code. The dial is registered with the book before this
+    /// returns, so the plain Hello that follows is held until the store has
+    /// said the code's node and route are the ones the code names.
+    ///
+    /// # Errors
+    /// [`DialError::Waiting`] is a named wait, never a refusal: report it and
+    /// call again. [`DialError::Refused`] and [`DialError::Link`] name why not.
+    pub async fn dial_contact_code(&self, code: &ContactCode) -> Result<LinkHandle, DialError> {
+        let sh = &self.sh;
+        sh.anchors
+            .dial_contact_code(
+                sh.layer.as_ref(),
+                sh.store.as_ref(),
+                code,
+                sh.clock.now_ms(),
+                sh.clock.wall_ms(),
+            )
+            .await
+            .map(|d: Dialled| d.link)
+    }
+
+    /// What the contact-code dials have to tell the host (waits, keying,
+    /// closes). Taken, so each is read once.
+    #[must_use]
+    pub fn code_dial_notices(&self) -> Vec<CodeDialNotice> {
+        self.sh.anchors.take_notices()
+    }
+
+    /// The pairing code a keyed, unattributed link shows, for the host to put
+    /// on screen. The same digits and words show at the other end.
+    #[must_use]
+    pub fn pairing_code(&self, link: LinkHandle) -> Option<PairingCode> {
+        self.sh
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .code(link)
+    }
+
+    /// The owner matched the two screens: release the held join request.
+    ///
+    /// # Errors
+    /// [`PairingError`] when the link has no code.
+    pub async fn confirm_pairing(&self, link: LinkHandle) -> Result<(), PairingError> {
+        let now = self.sh.clock.now_ms();
+        let ev = self
+            .sh
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .confirm(now, link)?;
+        pairing_act(&self.sh, ev, None);
+        Ok(())
+    }
+
+    /// The owner says the screens do not match: refuse the held join request.
+    ///
+    /// # Errors
+    /// [`PairingError`] when the link has no code.
+    pub async fn deny_pairing(&self, link: LinkHandle) -> Result<(), PairingError> {
+        let now = self.sh.clock.now_ms();
+        let ev = self
+            .sh
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .deny(now, link)?;
+        pairing_act(&self.sh, ev, None);
+        Ok(())
+    }
+
+    /// The pairing events (codes to show, decisions). Taken once; a full
+    /// queue drops the event and counts `mesh_pairing_events_dropped`.
+    #[must_use]
+    pub fn pairing_events(&self) -> Option<mpsc::Receiver<PairingEvent>> {
+        self.sh
+            .pairing_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// The blob plane's host handle: `publish`, `pull`, `reader`,
+    /// `received_by`. `None` without a `blob` config.
+    #[must_use]
+    pub fn blobs(&self) -> Option<Blobs> {
+        self.sh.blobs.get().cloned()
+    }
+
+    /// The call wire: `join`, `end_call`, `publish_track`, `push_media`,
+    /// `subscribe_track` and the rest. `None` without a `call` config.
+    #[must_use]
+    pub fn call(&self) -> Option<&CallWire> {
+        self.sh.call.get().map(AsRef::as_ref)
+    }
+
+    /// What the pacers counted: unknown links, a full table, path changes.
+    #[must_use]
+    pub fn pacer_stats(&self) -> PacerStats {
+        self.sh
+            .pacers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats()
+    }
+
+    /// Links on a punched path now (0 without the direct-link wire).
+    #[must_use]
+    pub fn direct_links(&self) -> usize {
+        self.sh.direct.as_ref().map_or(0, |d| d.direct_count())
+    }
+
+    /// Accord bytes held by intake from unattributed links now.
+    #[must_use]
+    pub fn accord_budget_bytes(&self) -> usize {
+        self.sh.accord_budget.bytes_in_use()
     }
 
     /// Every refusal counted so far, by token, summed over scopes.
