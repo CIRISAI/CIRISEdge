@@ -13,8 +13,8 @@
 //!
 //! The order of checks on receipt is fixed, cheap ones first so a flood never
 //! reaches the expensive one: the per-link rate, the node-wide ceiling on
-//! pending requests, a repeated request id, the signature, and last the
-//! per-sender-key rate. The key rate is charged on the key id the verifier
+//! pending requests, a repeated request id, the signature, the
+//! per-sender-key rate, and last the one-pending-per-key rule. The key rate is charged on the key id the verifier
 //! returned, never on bytes the sender merely claims: a key record is public,
 //! so a rate charged before the signature would let anyone spend a victim's
 //! budget with forged requests.
@@ -36,6 +36,8 @@ pub const TOKEN_RATE_LINK: &str = "mesh_request_rate_link";
 pub const TOKEN_PENDING_FULL: &str = "mesh_request_pending_full";
 /// Refusal token: a request with this id is already pending. No response.
 pub const TOKEN_DUPLICATE_ID: &str = "mesh_request_duplicate_id";
+/// Refusal token: this verified sender key already has a request pending.
+pub const TOKEN_KEY_PENDING: &str = "mesh_request_key_pending";
 /// Refusal token: the proof did not verify. No response.
 pub const TOKEN_BAD_PROOF: &str = "mesh_request_bad_proof";
 /// Refusal token: the frame was not a `Request`. No response.
@@ -135,10 +137,12 @@ pub enum RequestDecision {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PendingEntry {
     link: LinkHandle,
     at_ms: u64,
+    /// The verified key that sent it: at most one pending per key.
+    sender_key_id: String,
 }
 
 /// The receive side of the request door.
@@ -276,11 +280,25 @@ impl RequestDoor {
                 respond: busy(*request_id),
             };
         }
+        // One pending request per verified sender key: a second is refused and
+        // does not replace the first. (The pending table is bounded by
+        // `max_pending`, so this scan is too.)
+        if self
+            .pending
+            .values()
+            .any(|e| e.sender_key_id == sender_key_id)
+        {
+            return RequestDecision::Refused {
+                token: TOKEN_KEY_PENDING,
+                respond: busy(*request_id),
+            };
+        }
         self.pending.insert(
             *request_id,
             PendingEntry {
                 link,
                 at_ms: now_ms,
+                sender_key_id: sender_key_id.clone(),
             },
         );
         RequestDecision::Deliver {
@@ -305,10 +323,10 @@ impl RequestDoor {
         payload: Vec<u8>,
         now_ms: u64,
     ) -> Result<Option<(LinkHandle, Frame)>, EncodeError> {
-        let Some(entry) = self.pending.get(request_id).copied() else {
+        let Some(entry) = self.pending.get(request_id).cloned() else {
             return Ok(None);
         };
-        if self.is_expired(entry, now_ms) {
+        if self.is_expired(&entry, now_ms) {
             self.pending.remove(request_id);
             return Ok(None);
         }
@@ -343,7 +361,7 @@ impl RequestDoor {
         self.pending.len()
     }
 
-    fn is_expired(&self, entry: PendingEntry, now_ms: u64) -> bool {
+    fn is_expired(&self, entry: &PendingEntry, now_ms: u64) -> bool {
         now_ms.saturating_sub(entry.at_ms) > self.cfg.pending_ttl_ms
     }
 }
@@ -698,10 +716,10 @@ mod tests {
         let v = Fake::new();
         let mut d = door(big_with_key_limit(3));
         for (i, l) in [L1, L2, L1].into_iter().enumerate() {
-            assert_eq!(
-                token(&d.go(l, &req(u8::try_from(i).unwrap() + 1, 9, b"good"), 0, &v)),
-                "delivered"
-            );
+            let id = u8::try_from(i).unwrap() + 1;
+            assert_eq!(token(&d.go(l, &req(id, 9, b"good"), 0, &v)), "delivered");
+            // One pending per key: the host answers before the next ask.
+            d.answer(&[id; 16], Status::Ok, vec![], 0).unwrap().unwrap();
         }
         let r = d.go(L2, &req(4, 9, b"good"), 0, &v);
         assert_eq!(
@@ -806,6 +824,7 @@ mod tests {
             token(&d.go(L1, &req(3, 1, b"good"), 99, &v)),
             TOKEN_RATE_LINK
         );
+        d.answer(&[1; 16], Status::Ok, vec![], 99).unwrap().unwrap();
         assert_eq!(token(&d.go(L1, &req(4, 1, b"good"), 100, &v)), "delivered");
         // The key's budget: the over-budget request is itself counted, and a
         // new window resets it.
@@ -815,7 +834,9 @@ mod tests {
             ..big()
         });
         assert_eq!(token(&d.go(L1, &req(1, 1, b"good"), 0, &v)), "delivered");
+        d.answer(&[1; 16], Status::Ok, vec![], 0).unwrap().unwrap();
         assert_eq!(token(&d.go(L1, &req(2, 1, b"good"), 1, &v)), "delivered");
+        d.answer(&[2; 16], Status::Ok, vec![], 1).unwrap().unwrap();
         assert_eq!(token(&d.go(L2, &req(3, 1, b"good"), 2, &v)), TOKEN_RATE_KEY);
         assert_eq!(
             token(&d.go(L2, &req(4, 1, b"good"), 99, &v)),
@@ -961,6 +982,51 @@ mod tests {
             token(&d.on_request(L1, &req(1, 1, b"good"), &T, 1, &v)),
             "delivered"
         );
+    }
+
+    /// Catches a door that lets one verified sender key hold two pending
+    /// requests, that replaces the first with the second, that lets a forged
+    /// request carrying the key's public record trip the rule, or that holds
+    /// the key after its request was answered or expired.
+    #[test]
+    fn a_second_pending_request_from_one_verified_key_is_refused_and_the_first_stays() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            pending_ttl_ms: 1000,
+            ..big()
+        });
+        assert_eq!(token(&d.go(L1, &req(1, 9, b"good"), 0, &v)), "delivered");
+        assert_eq!(
+            d.go(L2, &req(2, 9, b"good"), 1, &v),
+            RequestDecision::Refused {
+                token: TOKEN_KEY_PENDING,
+                respond: Some(Frame::Response {
+                    request_id: [2; 16],
+                    status: Status::Busy,
+                    payload: vec![]
+                })
+            }
+        );
+        assert_eq!(d.pending(), 1);
+        // A forged request with the same public key record is a bad proof,
+        // not a key-pending refusal.
+        assert_eq!(
+            token(&d.go(L2, &req(3, 9, b"forged"), 2, &v)),
+            TOKEN_BAD_PROOF
+        );
+        // Another key is untouched.
+        assert_eq!(token(&d.go(L2, &req(4, 8, b"good"), 3, &v)), "delivered");
+        // The first is still the one pending, on its own link.
+        let (link, _) = d.answer(&[1; 16], Status::Ok, vec![], 4).unwrap().unwrap();
+        assert_eq!(link, L1);
+        // Answered: the key may ask again.
+        assert_eq!(token(&d.go(L1, &req(5, 9, b"good"), 5, &v)), "delivered");
+        // Expired: likewise.
+        assert_eq!(
+            token(&d.go(L1, &req(6, 9, b"good"), 6, &v)),
+            TOKEN_KEY_PENDING
+        );
+        assert_eq!(token(&d.go(L1, &req(7, 9, b"good"), 2000, &v)), "delivered");
     }
 
     /// Catches an answer that silently drops an over-long payload, or one that
