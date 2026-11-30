@@ -47,6 +47,7 @@ use super::auth::{
     EndStatement, Framing, MemberAnswer, Profile, SignedEnd, StreamKeyBinding, StreamKind,
     BINDING_REANNOUNCE_MS, FINAL_SEQ_NONE,
 };
+use super::inner::HopKey;
 use super::keys::{CallKeys, OwnKeys};
 use super::port::{wire_bytes, Lane, LinkId, PaceUnit};
 use super::recv::{Ctx, LinkRx, ReceiveStage, RecvOut, Route};
@@ -93,6 +94,17 @@ pub struct Roster {
     pub version: u64,
     /// The members, in any order. At most [`MAX_ROSTER`].
     pub members: Vec<RosterMember>,
+}
+
+impl Roster {
+    /// The index `peer` has once the roster is sorted bytewise by thumbprint:
+    /// the same index every member gives it.
+    pub fn index_of(&self, peer: &PeerRef) -> Option<MemberIx> {
+        let mut sorted: Vec<&RosterMember> = self.members.iter().collect();
+        sorted.sort_by_key(|m| m.thumbprint);
+        let at = sorted.iter().position(|m| &m.peer == peer)?;
+        u32::try_from(at).ok()
+    }
 }
 
 /// What the host hands the call to start it.
@@ -287,6 +299,16 @@ pub enum CoreIn<'a> {
     },
     /// The links to member `m` are gone.
     LinkDown(MemberIx),
+    /// The key phase of `link` changed: the new key for what it opens, and the
+    /// old one kept for datagrams in flight.
+    Rekey {
+        /// The link.
+        link: LinkId,
+        /// The new hop key for the open direction.
+        key: HopKey,
+        /// The previous phase's open key.
+        previous: Option<HopKey>,
+    },
     /// The store's answer about a binding's publisher.
     Member {
         /// Whose membership.
@@ -535,6 +557,15 @@ impl CallCore {
         self.counts.get(token).copied().unwrap_or(0)
             + self.recv.count(token)
             + self.sender.count(token)
+    }
+
+    /// Every counter the core and its pipelines hold, by token.
+    pub fn counts_all(&self) -> BTreeMap<&'static str, u64> {
+        let mut all = self.counts.clone();
+        for (k, v) in self.recv.counts().iter().chain(self.sender.counts().iter()) {
+            *all.entry(*k).or_insert(0) += *v;
+        }
+        all
     }
 
     /// The receive stage, for a witness.
@@ -1008,6 +1039,11 @@ impl CallCore {
             CoreIn::Control { from, bytes } => self.on_control(now_ms, from, bytes, out),
             CoreIn::LinkUp { m, link, rx } => self.on_link_up(now_ms, m, link, rx, out),
             CoreIn::LinkDown(m) => self.on_link_down(now_ms, m, out),
+            CoreIn::Rekey {
+                link,
+                key,
+                previous,
+            } => self.recv.rekey_link(link, key, previous),
             CoreIn::Member { publisher, answer } => {
                 let results = self.bindings.on_member(&publisher, &answer);
                 for r in results {

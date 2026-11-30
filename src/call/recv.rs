@@ -376,6 +376,9 @@ pub struct LinkRx {
     next_seq: u64,
     gap: HopGap,
     highest: Option<u32>,
+    /// The key of the phase before a promotion, tried when the current one does
+    /// not open a datagram (chunks in flight across the promotion).
+    previous: Option<HopKey>,
 }
 
 impl LinkRx {
@@ -388,7 +391,15 @@ impl LinkRx {
             next_seq: 0,
             gap: HopGap::default(),
             highest: None,
+            previous: None,
         }
+    }
+
+    /// The same link, also trying `previous` when the current key fails.
+    #[must_use]
+    pub fn with_previous(mut self, previous: Option<HopKey>) -> Self {
+        self.previous = previous;
+        self
     }
 
     /// The counter the next datagram is expected at.
@@ -467,6 +478,16 @@ impl ReceiveStage {
     /// Hand every verified chunk to the caller as [`RecvOut::Verified`].
     pub fn set_emit_verified(&mut self, on: bool) {
         self.emit_verified = on;
+    }
+
+    /// The link's key phase changed: a new key for what it opens, the old one
+    /// kept for datagrams in flight across the change.
+    pub fn rekey_link(&mut self, link: LinkId, hop: HopKey, previous: Option<HopKey>) {
+        if let Some(rx) = self.links.get_mut(&link) {
+            let next = rx.next_seq;
+            rx.rekey(hop, next);
+            rx.previous = previous;
+        }
     }
 
     /// Forget everything about member `ix`: its name and its place in routes.
@@ -645,8 +666,12 @@ impl ReceiveStage {
         let Some(rx) = self.links.get_mut(&link) else {
             return;
         };
-        let Some((at, opened)) = open_hop(&rx.hop, &rx.link_id, rx.next_seq, report, chunk.sealed)
-        else {
+        let first = open_hop(&rx.hop, &rx.link_id, rx.next_seq, report, chunk.sealed);
+        let second = match (&first, &rx.previous) {
+            (None, Some(p)) => open_hop(p, &rx.link_id, rx.next_seq, report, chunk.sealed),
+            _ => None,
+        };
+        let Some((at, opened)) = first.or(second) else {
             self.bump("av_hop_open_failed");
             return;
         };

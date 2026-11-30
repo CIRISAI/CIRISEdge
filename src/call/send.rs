@@ -238,6 +238,11 @@ impl Sender {
         *self.counts.entry(token).or_insert(0) += 1;
     }
 
+    /// Every counter, by token.
+    pub fn counts(&self) -> &BTreeMap<&'static str, u64> {
+        &self.counts
+    }
+
     /// Start publishing `own`.
     pub fn add_stream(&mut self, own: OwnStream) -> Result<(), SendError> {
         if !self.streams.contains_key(&own.stream) && self.streams.len() >= MAX_OWN_STREAMS {

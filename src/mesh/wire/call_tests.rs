@@ -1,0 +1,771 @@
+//! Room witnesses for the call on the runtime's own components: the in-memory
+//! network with its datagram model, the real media endpoint and link seal, the
+//! real pacer, the room-key store, and the call core. Two and three members.
+//!
+//! What stands in for the runtime: control frames (`Frame::Call`) go from one
+//! wire to the other through an in-process bridge of the link's frame channel
+//! (reliable, ordered), the gate of each media port is opened by the test, and
+//! the membership answer is a table the test edits. Media is not bridged: every
+//! chunk crosses `MemNet`'s datagram path, sealed by the link seal, with its own
+//! hop seal inside.
+//!
+//! Each test is named for the property it witnesses.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ciris_crypto::composite::CompositeSigningKey;
+use ciris_crypto::xwing::XWingSecretKey;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+
+use super::*;
+use crate::call::api::{Clock as _, TokioClock};
+use crate::call::auth::CodecToken;
+use crate::call::core::RosterMember;
+use crate::call::keys::RoomsKeys;
+use crate::call::port::{HopLink, HopSent};
+use crate::call::send::{OwnStream, Sender};
+use crate::call::types::{CodecClass, Layer};
+use crate::mesh::handshake::{
+    InitiatorHandshake, InitiatorStep, LinkId as HsLinkId, ResponderHandshake, ResponderStep, Role,
+    SoftStatic, StaticDecap,
+};
+use crate::mesh::link::mem::{MemLink, MemNet};
+use crate::mesh::link::{Destination, LinkEvent as NetEvent, LinkLayer};
+use crate::mesh::media::{media_endpoint, GateState, MediaSink};
+use crate::mesh::pace::{EgressPort, PacerTask};
+use crate::mesh::seal::LinkSeal;
+use crate::rooms::keys::{KeyName as RoomsKeyName, RecipientKey, RoomId, Rooms};
+use crate::rooms::store::MemoryRoomStateStore;
+
+const ROOM: &str = "room-wire";
+const BASE_MS: u64 = 1_000_000_000;
+
+fn seed_of(name: &str) -> u8 {
+    name.bytes().fold(7u8, |a, b| a.wrapping_mul(31).wrapping_add(b)) | 1
+}
+
+fn composite(name: &str) -> CompositeSigningKey {
+    let s = seed_of(name);
+    CompositeSigningKey::from_seeds(&[s ^ 0x55; 32], &[s; 32])
+}
+
+fn room() -> RoomRef {
+    Arc::from(ROOM)
+}
+
+fn call_key(name: &str, epoch: u64) -> KeyName {
+    KeyName {
+        room: room(),
+        minter: PeerRef::new(name),
+        epoch,
+    }
+}
+
+/// The store's membership answers, edited by the test.
+struct TestMembers {
+    verdicts: Mutex<HashMap<PeerRef, MemberVerdict>>,
+    unavailable: AtomicBool,
+}
+
+#[async_trait]
+impl RoomMembers for TestMembers {
+    async fn room_member(
+        &self,
+        _room: &RoomRef,
+        peer: &PeerRef,
+    ) -> Result<MemberVerdict, PortError> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(PortError::Unavailable("test store".into()));
+        }
+        Ok(lock(&self.verdicts)
+            .get(peer)
+            .cloned()
+            .unwrap_or(MemberVerdict::NotMember))
+    }
+}
+
+struct NoEgress;
+impl EgressPort for NoEgress {}
+
+struct Node {
+    name: &'static str,
+    hash: [u8; 16],
+    mem: Arc<MemLink>,
+    events: mpsc::Receiver<NetEvent>,
+    sinks: Arc<Mutex<HashMap<LinkHandle, MediaSink>>>,
+    rooms: Arc<Rooms>,
+    sk: XWingSecretKey,
+    pk: RecipientKey,
+    wire: CallWire,
+    clock: Arc<TokioClock>,
+}
+
+/// One end of a link.
+#[derive(Clone)]
+struct End {
+    port: MediaPort,
+    seal: SharedSeal,
+    link: LinkHandle,
+    link_id: [u8; 16],
+}
+
+struct World {
+    net: MemNet,
+    nodes: Vec<Node>,
+    ends: HashMap<(usize, usize), End>,
+    roster: Roster,
+    members: Arc<TestMembers>,
+}
+
+impl World {
+    /// Members `names`, each with a wire, a pacer, a room-key store holding every
+    /// member's epoch 1 key except those `withhold` names as `(minter, to)`.
+    async fn new(names: &[&'static str], withhold: &[(usize, usize)]) -> Self {
+        let net = MemNet::new(1);
+        let members = Arc::new(TestMembers {
+            verdicts: Mutex::new(HashMap::new()),
+            unavailable: AtomicBool::new(false),
+        });
+        let mut roster = Roster {
+            version: 1,
+            members: Vec::new(),
+        };
+        for (i, n) in names.iter().enumerate() {
+            let key = composite(n).public_key().clone();
+            lock(&members.verdicts).insert(
+                PeerRef::new(n),
+                MemberVerdict::Member {
+                    key: key.as_bytes().to_vec(),
+                    roster_version: 1,
+                },
+            );
+            roster.members.push(RosterMember {
+                peer: PeerRef::new(n),
+                thumbprint: [u8::try_from(i + 1).unwrap(); 32],
+                key: Box::new(key),
+            });
+        }
+        let mut nodes = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let hash = [u8::try_from(i + 1).unwrap(); 16];
+            let mem = net.node(hash);
+            let events = mem.take_events().unwrap();
+            let mut datagrams = mem.take_datagrams().unwrap();
+            let sinks: Arc<Mutex<HashMap<LinkHandle, MediaSink>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let demux = Arc::clone(&sinks);
+            tokio::spawn(async move {
+                while let Some(d) = datagrams.recv().await {
+                    let sink = lock(&demux).get(&d.link).cloned();
+                    if let Some(s) = sink {
+                        s.on_datagram(&d);
+                    }
+                }
+            });
+            let rooms = Arc::new(
+                Rooms::open_store(Arc::new(MemoryRoomStateStore::new()))
+                    .await
+                    .unwrap(),
+            );
+            let sk = XWingSecretKey::generate().unwrap();
+            let pk = RecipientKey::of(&sk);
+            let clock = Arc::new(TokioClock::new(BASE_MS));
+            let wire = CallWire::new(CallWireConfig {
+                me: PeerRef::new(name),
+                keys: Arc::new(RoomsKeys(Arc::clone(&rooms))),
+                members: members.clone(),
+                signer: Arc::new(composite(name)),
+                clock: clock.clone(),
+            });
+            let (pacer, handle) = PacerTask::new(Arc::new(NoEgress), wire.pace_sink());
+            tokio::spawn(pacer.run());
+            wire.set_pacer(handle);
+            nodes.push(Node {
+                name,
+                hash,
+                mem,
+                events,
+                sinks,
+                rooms,
+                sk,
+                pk,
+                wire,
+                clock,
+            });
+        }
+        let mut w = Self {
+            net,
+            nodes,
+            ends: HashMap::new(),
+            roster,
+            members,
+        };
+        for i in 0..names.len() {
+            let skip: Vec<usize> = withhold
+                .iter()
+                .filter(|(m, _)| *m == i)
+                .map(|(_, to)| *to)
+                .collect();
+            w.mint_and_grant(i, 1, &skip, &(0..names.len()).collect::<Vec<_>>())
+                .await;
+        }
+        w
+    }
+
+    /// Member `minter` mints its key `epoch` and grants it to `to` (not to
+    /// `skip`).
+    async fn mint_and_grant(&self, minter: usize, epoch: u64, skip: &[usize], to: &[usize]) {
+        let name = self.nodes[minter].name;
+        let (key, handle) = self.nodes[minter]
+            .rooms
+            .mint(&RoomId(ROOM.into()), name, epoch, 0)
+            .await
+            .unwrap();
+        for &j in to {
+            if j == minter || skip.contains(&j) {
+                continue;
+            }
+            let wrapped = self.nodes[minter]
+                .rooms
+                .grant_to_room_key(&handle, &self.nodes[j].pk.0)
+                .await
+                .unwrap()
+                .wrapped_dek;
+            self.nodes[j]
+                .rooms
+                .install_room_grant(&key, &wrapped, &self.nodes[j].sk, 0)
+                .await
+                .unwrap();
+        }
+    }
+
+    fn holds(&self, node: usize, minter: &str, epoch: u64) -> bool {
+        self.nodes[node].rooms.holds(&RoomsKeyName {
+            room: RoomId(ROOM.into()),
+            minter: minter.to_owned(),
+            epoch,
+        })
+    }
+
+    /// A link between `a` and `b`: the real handshake keys, the real media
+    /// endpoints with their gates open, and the control bridge.
+    async fn connect(&mut self, a: usize, b: usize) {
+        let id = u8::try_from(a * 8 + b + 3).unwrap();
+        let hs = HsLinkId([id; 16]);
+        let la = self.nodes[a]
+            .mem
+            .dial(&Destination {
+                hash: self.nodes[b].hash,
+            })
+            .await
+            .unwrap();
+        let lb = match self.nodes[b].events.recv().await.unwrap() {
+            NetEvent::Up { link, .. } => link,
+            other => panic!("expected Up at the responder, got {other:?}"),
+        };
+        match self.nodes[a].events.recv().await.unwrap() {
+            NetEvent::Up { .. } => {}
+            other => panic!("expected Up at the initiator, got {other:?}"),
+        }
+        // The keys: a first-contact handshake.
+        let resp: Arc<dyn StaticDecap> = Arc::new(SoftStatic::from_seed(&[1; 32]));
+        let init = Arc::new(SoftStatic::from_seed(&[2; 32]));
+        let mut rng = StdRng::seed_from_u64(11 + u64::from(id));
+        let (mut ih, parts) =
+            InitiatorHandshake::start(hs, "i", "r", &resp.public(), Some(init), 402, &mut rng)
+                .unwrap();
+        let ResponderStep::Answer {
+            parts_to_send,
+            keys: rk0,
+            state: mut rh,
+            ..
+        } = ResponderHandshake::accept(hs, "r", &resp, |_, _| None, &parts, 402, &mut rng).unwrap()
+        else {
+            panic!("the responder answers");
+        };
+        let (mut ik0, mut confirm) = (None, vec![]);
+        for p in &parts_to_send {
+            if let InitiatorStep::Keyed {
+                keys,
+                confirm_frame_plaintext,
+                ..
+            } = ih.on_parts(p).unwrap()
+            {
+                ik0 = Some(keys);
+                confirm = confirm_frame_plaintext;
+            }
+        }
+        rh.confirm(&confirm).unwrap();
+        let seal_a = SharedSeal::new(LinkSeal::new(&ik0.unwrap(), Role::Initiator, hs));
+        let seal_b = SharedSeal::new(LinkSeal::new(&rk0, Role::Responder, hs));
+        let layer_a: Arc<dyn LinkLayer> = self.nodes[a].mem.clone();
+        let layer_b: Arc<dyn LinkLayer> = self.nodes[b].mem.clone();
+        let (port_a, sink_a, media_a) = media_endpoint(la, layer_a, seal_a.clone());
+        let (port_b, sink_b, media_b) = media_endpoint(lb, layer_b, seal_b.clone());
+        port_a.gate().set(GateState::Open);
+        port_b.gate().set(GateState::Open);
+        lock(&self.nodes[a].sinks).insert(la, sink_a);
+        lock(&self.nodes[b].sinks).insert(lb, sink_b);
+        // The control bridge: what one wire sends on its frame channel arrives
+        // as `Frame::Call` at the other.
+        let (tx_a, mut rx_a) = mpsc::channel::<Frame>(CONTROL_BACKLOG);
+        let (tx_b, mut rx_b) = mpsc::channel::<Frame>(CONTROL_BACKLOG);
+        let (wire_a, wire_b) = (self.nodes[a].wire.clone(), self.nodes[b].wire.clone());
+        let to_b = wire_b.clone();
+        tokio::spawn(async move {
+            while let Some(f) = rx_a.recv().await {
+                if let Frame::Call { bytes } = f {
+                    to_b.on_call_frame(lb, &bytes);
+                }
+            }
+        });
+        let to_a = wire_a.clone();
+        tokio::spawn(async move {
+            while let Some(f) = rx_b.recv().await {
+                if let Frame::Call { bytes } = f {
+                    to_a.on_call_frame(la, &bytes);
+                }
+            }
+        });
+        self.ends.insert(
+            (a, b),
+            End {
+                port: port_a.clone(),
+                seal: seal_a.clone(),
+                link: la,
+                link_id: hs.0,
+            },
+        );
+        self.ends.insert(
+            (b, a),
+            End {
+                port: port_b.clone(),
+                seal: seal_b.clone(),
+                link: lb,
+                link_id: hs.0,
+            },
+        );
+        wire_a.on_link_attributed(CallLinkInput {
+            link: la,
+            peer: PeerRef::new(self.nodes[b].name),
+            link_id: hs.0,
+            frames_out: tx_a,
+            media: port_a,
+            media_in: media_a,
+            seal: seal_a,
+            shaped: false,
+        });
+        wire_b.on_link_attributed(CallLinkInput {
+            link: lb,
+            peer: PeerRef::new(self.nodes[a].name),
+            link_id: hs.0,
+            frames_out: tx_b,
+            media: port_b,
+            media_in: media_b,
+            seal: seal_b,
+            shaped: false,
+        });
+    }
+
+    fn spec(&self, node: usize) -> JoinSpec {
+        JoinSpec {
+            room: room(),
+            call_id: CallId([7; 32]),
+            key: call_key(self.nodes[node].name, 1),
+            roster: self.roster.clone(),
+            attendees: self.nodes.iter().map(|n| PeerRef::new(n.name)).collect(),
+            relay: true,
+            layers: LayerPolicy::UNCAPPED,
+        }
+    }
+
+    async fn join_all(&self) {
+        for i in 0..self.nodes.len() {
+            let out = self.nodes[i].wire.join(self.spec(i)).await.unwrap();
+            assert_eq!(out, JoinOutcome::Started);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    async fn publish(&self, node: usize) -> StreamId {
+        self.nodes[node]
+            .wire
+            .publish_track(
+                CodecMap::new([CodecToken::Opus]).unwrap(),
+                Framing::None,
+                StreamKind::Media,
+            )
+            .await
+            .unwrap()
+    }
+
+    fn say(&self, node: usize, stream: StreamId, text: &str) {
+        self.nodes[node]
+            .wire
+            .push_media(
+                stream,
+                MediaFrame {
+                    codec: CodecClass::Opaque,
+                    layer: Layer::BASE,
+                    bytes: text.as_bytes().to_vec(),
+                    capture_ms: self.nodes[node].clock.now_ms(),
+                },
+            )
+            .unwrap();
+    }
+
+    /// Say `n` things 40 ms apart, `prefix-0`, `prefix-1`, ...
+    async fn talk(&self, node: usize, stream: StreamId, prefix: &str, n: usize) {
+        for i in 0..n {
+            self.say(node, stream, &format!("{prefix}-{i}"));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+}
+
+async fn drain(w: &CallWire) -> Vec<ReceivedFrame> {
+    let mut v = Vec::new();
+    while let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(60), w.next_call_frame()).await
+    {
+        v.push(f);
+    }
+    v
+}
+
+fn texts(v: &[ReceivedFrame]) -> Vec<String> {
+    v.iter()
+        .map(|f| String::from_utf8_lossy(&f.bytes).into_owned())
+        .collect()
+}
+
+fn series(prefix: &str, range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|i| format!("{prefix}-{i}")).collect()
+}
+
+// =================================================================== the tests
+
+/// Two members hear each other over real links: the chunks are sealed for the
+/// hop, ride the link seal's datagram lane across `MemNet`, and arrive in order.
+#[tokio::test(start_paused = true)]
+async fn two_members_hear_each_other_over_real_links() {
+    let mut w = World::new(&["alice", "bob"], &[]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let (sa, sb) = (w.publish(0).await, w.publish(1).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "a", 8).await;
+    w.talk(1, sb, "b", 8).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("a", 0..8));
+    assert_eq!(texts(&drain(&w.nodes[0].wire).await), series("b", 0..8));
+    assert_eq!(w.nodes[1].wire.count("av_chunk_trailer_invalid"), 0);
+    assert_eq!(w.nodes[1].wire.count("call_key_not_held"), 0);
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")]
+    );
+}
+
+/// A lost datagram is never resent and the hop resyncs past it: the next chunk
+/// opens, and the window gives up on the lost one by its deadline.
+#[tokio::test(start_paused = true)]
+async fn a_lost_datagram_is_never_resent_and_the_hop_resyncs_past_it() {
+    let mut w = World::new(&["alice", "bob"], &[]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+    w.net.lose_next_datagrams(a, b, 1);
+    w.talk(0, sa, "m", 6).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let heard = texts(&drain(&w.nodes[1].wire).await);
+    assert_eq!(heard, series("m", 1..6), "the first chunk was lost, the rest opened");
+    assert_eq!(w.nodes[1].wire.count("av_hop_open_failed"), 0);
+}
+
+/// A member cannot forge another member's stream through a relay: carol holds
+/// the room's keys and alice's stream id, signs with a chunk key of her own, and
+/// seals the hop correctly on her link to bob. Bob drops it at the first hop,
+/// by name, and nothing is delivered.
+#[tokio::test(start_paused = true)]
+async fn a_member_cannot_forge_another_members_stream_through_a_relay() {
+    let mut w = World::new(&["alice", "bob", "carol"], &[]).await;
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        w.connect(a, b).await;
+    }
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.say(0, sa, "real");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), vec!["real".to_owned()]);
+    // Carol builds a chunk of alice's stream under alice's key, signed by herself.
+    let keys = RoomsKeys(Arc::clone(&w.nodes[2].rooms));
+    let dek = keys.stream_dek(&call_key("alice", 1), &sa).unwrap();
+    let mut forger = Sender::new();
+    forger
+        .add_stream(OwnStream::new(
+            sa,
+            1,
+            crate::call::auth::ChunkSigner::from_seed(sa, 1, &[0x66; 32]).unwrap(),
+            dek,
+            Framing::None,
+        ))
+        .unwrap();
+    let now = w.nodes[2].clock.now_ms();
+    let units = forger
+        .push(
+            now,
+            sa,
+            &MediaFrame {
+                codec: CodecClass::Opaque,
+                layer: Layer::BASE,
+                bytes: b"forged".to_vec(),
+                capture_ms: now,
+            },
+            false,
+        )
+        .unwrap();
+    // Sealed for the hop with carol's real hop key on her link to bob, and sent
+    // through her real media port.
+    let end = w.ends[&(2, 1)].clone();
+    let hop_key = CallHopKey::from_bytes(*end.seal.hop_keys().seal.as_bytes());
+    let mut hop = HopLink::new(hop_key, end.link_id, 0);
+    let unit = PaceUnit {
+        class: CallClass::Audio,
+        link: CallLinkId(end.link.0),
+        bytes: Arc::clone(&units[0].bytes),
+        wire_bytes: units[0].wire_bytes(),
+        deadline_ms: Some(units[0].deadline_ms),
+        lane: CallLane::Datagram,
+    };
+    let sent = hop.send(now, &unit, &MediaAdapter(end.port.clone())).unwrap();
+    assert_eq!(sent, HopSent::Sent);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(w.nodes[1].wire.count("call_chunk_unsolicited"), 1, "dropped at the first hop");
+    assert!(drain(&w.nodes[1].wire).await.is_empty(), "nothing was delivered");
+    assert_eq!(w.nodes[1].wire.count("call_chunk_forwarded"), 0);
+    // Alice is still heard.
+    w.say(0, sa, "still real");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), vec!["still real".to_owned()]);
+}
+
+/// A member removed mid-call. First its crypto: the publishers roll under new
+/// mints it is never granted, so it cannot open the new chunks and still holds
+/// what it heard. Then its roster entry goes and nothing more is sent its way.
+/// `Receive.NoDeliveryPastRevocation`.
+#[tokio::test(start_paused = true)]
+async fn a_removed_member_hears_nothing_after_the_roll() {
+    let mut w = World::new(&["alice", "bob", "carol"], &[]).await;
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        w.connect(a, b).await;
+    }
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.talk(0, sa, "before", 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(texts(&drain(&w.nodes[2].wire).await), series("before", 0..4));
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("before", 0..4));
+    // Alice and bob mint under epoch 2 and grant it to each other, not to carol.
+    w.mint_and_grant(0, 2, &[2], &[0, 1, 2]).await;
+    w.mint_and_grant(1, 2, &[2], &[0, 1, 2]).await;
+    for i in 0..2 {
+        w.nodes[i]
+            .wire
+            .use_call_key(call_key(w.nodes[i].name, 2))
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.talk(0, sa, "after", 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("after", 0..4));
+    assert!(drain(&w.nodes[2].wire).await.is_empty(), "carol heard nothing new");
+    assert!(w.nodes[2].wire.count("call_key_not_held") >= 4, "she could not open it");
+    assert!(!w.holds(2, "alice", 2) && w.holds(2, "alice", 1), "and still holds the old key");
+    // The roster drops carol: nothing more is sent her way at all.
+    let stay = Roster {
+        version: 2,
+        members: w.roster.members[..2].to_vec(),
+    };
+    for i in 0..2 {
+        w.nodes[i].wire.call_roster_changed(stay.clone()).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = w.nodes[2].wire.count("call_key_not_held") + w.nodes[2].wire.count("av_chunk_unbound");
+    w.talk(0, sa, "gone", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = w.nodes[2].wire.count("call_key_not_held") + w.nodes[2].wire.count("av_chunk_unbound");
+    assert_eq!(before, after, "no datagram reached carol after the roster dropped her");
+    assert!(texts(&drain(&w.nodes[1].wire).await).contains(&"gone-2".to_owned()));
+}
+
+/// A host that reads nothing stalls nothing: the publisher never waits, the
+/// receiver keeps its newest 512 frames and counts what it dropped.
+/// `Receive.LoopNeverBlocks`.
+#[tokio::test(start_paused = true)]
+async fn a_member_whose_host_never_reads_frames_keeps_its_place() {
+    let mut w = World::new(&["alice", "bob"], &[]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for i in 0..700 {
+        w.say(0, sa, &format!("f-{i}"));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (waiting, dropped) = w.nodes[1].wire.call_frames_waiting();
+    assert_eq!(waiting, 512);
+    assert!(dropped > 0);
+    // And bob can still be heard by alice meanwhile.
+    let sb = w.publish(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.say(1, sb, "still here");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(texts(&drain(&w.nodes[0].wire).await).contains(&"still here".to_owned()));
+}
+
+/// A member unreachable directly is heard through another member that holds no
+/// stream key: bob has no link to carol's stream key, never asked for frames, and
+/// still carries alice's media to carol, who opens it. `relay_multi_tier` intent:
+/// a relay never holds the stream key. `EnvelopeCost.NoUnverifiedForward`.
+#[tokio::test(start_paused = true)]
+async fn a_member_unreachable_directly_is_heard_through_a_relay_that_holds_no_key() {
+    // Bob is never granted alice's key; alice and carol have no link.
+    let mut w = World::new(&["alice", "bob", "carol"], &[(0, 1)]).await;
+    w.connect(0, 1).await;
+    w.connect(1, 2).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    // Bob asks for no frames of it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.nodes[1].wire.unsubscribe_track(sa).unwrap();
+    // Carol learns of the stream through bob, then picks him as her parent.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    w.talk(0, sa, "relayed", 10).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let heard = texts(&drain(&w.nodes[2].wire).await);
+    assert_eq!(heard, series("relayed", 0..10), "carol opened what bob carried");
+    assert!(drain(&w.nodes[1].wire).await.is_empty(), "bob delivered nothing");
+    assert_eq!(w.nodes[1].wire.count("call_key_not_held"), 0, "and never looked a key up");
+    assert!(!w.holds(1, "alice", 1), "he holds no key of alice's");
+}
+
+/// A call start waits for a store that cannot say yet, by name, and is never
+/// refused; it starts when the store answers. A store that says no refuses by
+/// name, and a second call is refused while one runs.
+#[tokio::test(start_paused = true)]
+async fn a_call_start_waits_for_the_store_and_is_never_refused_for_waiting() {
+    let w = World::new(&["alice", "bob"], &[]).await;
+    w.members.unavailable.store(true, Ordering::SeqCst);
+    let out = w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    assert_eq!(
+        out,
+        JoinOutcome::Waiting {
+            cause: "call_store_unavailable"
+        }
+    );
+    assert!(w.nodes[0].wire.start_pending());
+    assert!(matches!(
+        w.nodes[0].wire.try_call_event().await,
+        Some(WireEvent::Waiting { .. })
+    ));
+    assert!(w.nodes[0].wire.call_reach().await.is_err(), "no call yet");
+    // Still waiting, still not refused.
+    w.nodes[0].wire.retry_pending().await;
+    assert!(w.nodes[0].wire.start_pending());
+    // A second start while one waits is refused by name.
+    assert_eq!(
+        w.nodes[0].wire.join(w.spec(0)).await.unwrap_err(),
+        CallWireError::AlreadyInACall
+    );
+    // The store answers.
+    w.members.unavailable.store(false, Ordering::SeqCst);
+    w.nodes[0].wire.retry_pending().await;
+    assert!(!w.nodes[0].wire.start_pending());
+    assert_eq!(
+        w.nodes[0].wire.try_call_event().await,
+        Some(WireEvent::Started)
+    );
+    assert!(w.nodes[0].wire.call_reach().await.unwrap().is_empty());
+    // Not a member: refused by name.
+    lock(&w.members.verdicts).insert(PeerRef::new("bob"), MemberVerdict::NotMember);
+    let e = w.nodes[1].wire.join(w.spec(1)).await.unwrap_err();
+    assert_eq!(e, CallWireError::NotAMember);
+    assert_eq!(e.token(), "call_not_a_member");
+    // A store that is waiting (a row still held) waits, it does not refuse.
+    lock(&w.members.verdicts).insert(PeerRef::new("bob"), MemberVerdict::Waiting);
+    assert_eq!(
+        w.nodes[1].wire.join(w.spec(1)).await.unwrap(),
+        JoinOutcome::Waiting {
+            cause: "call_store_waiting"
+        }
+    );
+}
+
+/// Calls ride unshaped links only: a shaped link is ignored and counted, and
+/// carries nothing.
+#[tokio::test(start_paused = true)]
+async fn a_call_rides_unshaped_links_only() {
+    let mut w = World::new(&["alice", "bob"], &[]).await;
+    w.connect(0, 1).await;
+    // Take the link back out of the wire, then offer it again as shaped.
+    let end = w.ends[&(0, 1)].clone();
+    w.nodes[0].wire.on_link_closed(end.link);
+    let (tx, _rx) = mpsc::channel::<Frame>(4);
+    let layer: Arc<dyn LinkLayer> = w.nodes[0].mem.clone();
+    let (port, _sink, media_in) = media_endpoint(end.link, layer, end.seal.clone());
+    w.nodes[0].wire.on_link_attributed(CallLinkInput {
+        link: end.link,
+        peer: PeerRef::new("bob"),
+        link_id: end.link_id,
+        frames_out: tx,
+        media: port,
+        media_in,
+        seal: end.seal,
+        shaped: true,
+    });
+    assert_eq!(w.nodes[0].wire.count(token::LINK_SHAPED), 1);
+    w.join_all().await;
+    assert!(w.nodes[0].wire.call_reach().await.unwrap().is_empty());
+}
+
+/// A link attributed after the call started comes into it, and a link whose
+/// peer is not on the roster does not.
+#[tokio::test(start_paused = true)]
+async fn a_link_attributed_after_the_start_joins_the_call_and_a_stranger_does_not() {
+    let mut w = World::new(&["alice", "bob", "dave"], &[]).await;
+    // Dave is a node on the network but not on the call's roster.
+    let mut small = w.spec(0);
+    small.roster.members.truncate(2);
+    assert_eq!(
+        w.nodes[0].wire.join(small).await.unwrap(),
+        JoinOutcome::Started
+    );
+    w.connect(0, 1).await;
+    w.connect(0, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")]
+    );
+    assert_eq!(w.nodes[0].wire.count(token::LINK_NOT_ON_ROSTER), 1);
+    // A control frame on a link the wire never knew is counted, not heard.
+    w.nodes[0].wire.on_call_frame(LinkHandle(9_999), &[1, 2, 3]);
+    assert_eq!(w.nodes[0].wire.count(token::FRAME_UNKNOWN_LINK), 1);
+    // Ending the call ends it once.
+    w.nodes[0].wire.end_call().unwrap();
+    assert_eq!(w.nodes[0].wire.end_call().unwrap_err(), CallWireError::NoCall);
+}

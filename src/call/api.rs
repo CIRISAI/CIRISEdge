@@ -120,6 +120,19 @@ impl Clock for TokioClock {
     }
 }
 
+/// The system's wall clock, in milliseconds since the Unix epoch. A publisher's
+/// source time is on this clock, so a running node uses it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
 /// A shareable media link.
 pub type SharedMediaOut = Arc<dyn MediaOut + Send + Sync>;
 
@@ -156,6 +169,18 @@ pub enum LinkEvent {
     },
     /// The links to member `m` are gone.
     Down(MemberIx),
+    /// The link's key phase changed: both hop keys move, and the open
+    /// direction keeps the old key for datagrams in flight.
+    Rekey {
+        /// The link.
+        link: LinkId,
+        /// The new key for what this end sends.
+        tx_key: HopKey,
+        /// The new key for what this end receives.
+        rx_key: HopKey,
+        /// The previous phase's key for what this end receives.
+        rx_previous: Option<HopKey>,
+    },
 }
 
 /// Why a command could not be taken.
@@ -213,6 +238,8 @@ struct Shared {
     frames: Mutex<FrameQueue>,
     notify: Notify,
     counts: Mutex<BTreeMap<&'static str, u64>>,
+    /// The core's and its pipelines' counters, copied after every step.
+    core_counts: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 impl Shared {
@@ -248,6 +275,7 @@ impl Call {
             frames: Mutex::new(FrameQueue::new()),
             notify: Notify::new(),
             counts: Mutex::new(BTreeMap::new()),
+            core_counts: Mutex::new(BTreeMap::new()),
         });
         let call = Call {
             tx: tx.clone(),
@@ -455,15 +483,27 @@ impl Call {
         self.events.lock().await.try_recv().ok()
     }
 
-    /// How many times the driver counted a token.
+    /// How many times the driver, the core or its pipelines counted a token.
     pub fn count(&self, token: &str) -> u64 {
-        self.shared
+        let own = self
+            .shared
             .counts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(token)
             .copied()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let core = self
+            .shared
+            .core_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(token)
+            .copied()
+            .unwrap_or(0);
+        // A token the core bumped is in both maps with one value; a pipeline's
+        // is only in the core's, the tree's only in the driver's.
+        own.max(core)
     }
 }
 
@@ -508,6 +548,11 @@ impl CallDriver {
         let now = self.ports.clock.now_ms();
         let mut out = Vec::new();
         self.core.handle(now, input, &*self.ports.keys, &mut out);
+        *self
+            .shared
+            .core_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = self.core.counts_all();
         self.exec(now, out);
     }
 
@@ -539,6 +584,22 @@ impl CallDriver {
                 self.links.insert(m, link);
                 self.link_member.insert(link, m);
                 self.step(CoreIn::LinkUp { m, link, rx });
+            }
+            Cmd::Link(LinkEvent::Rekey {
+                link,
+                tx_key,
+                rx_key,
+                rx_previous,
+            }) => {
+                if let Some((hop, _)) = self.out_links.get_mut(&link) {
+                    let next = hop.next_seq();
+                    hop.rekey(tx_key, next);
+                }
+                self.step(CoreIn::Rekey {
+                    link,
+                    key: rx_key,
+                    previous: rx_previous,
+                });
             }
             Cmd::Link(LinkEvent::Down(m)) => {
                 if let Some(link) = self.links.remove(&m) {
