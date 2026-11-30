@@ -29,6 +29,8 @@ pub mod replicate;
 pub mod request;
 #[cfg(feature = "transport-reticulum")]
 pub mod rns;
+#[cfg(all(test, feature = "transport-reticulum"))]
+mod rns_witness;
 pub mod seal;
 pub mod shape;
 pub mod stall;
