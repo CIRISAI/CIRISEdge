@@ -63,8 +63,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::link::{
-    Datagram, DatagramError, Destination, DirectFailure, LinkError, LinkEvent, LinkHandle,
-    LinkLayer, LinkProfile, PathKind, MAX_MESSAGE,
+    CloseReason, Datagram, DatagramError, Destination, DirectFailure, LinkError, LinkEvent,
+    LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys, MAX_MESSAGE,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
@@ -127,7 +127,13 @@ pub struct RnsConfig {
     /// IFAC options. `listen` and `bootstrap` are conveniences that expand
     /// to plain TCP entries ahead of these.
     pub interfaces: Vec<InterfaceConfig>,
-    /// A link with no traffic for this long is closed.
+    /// A link with no traffic for this long is closed. Default 900 s.
+    ///
+    /// Invariant: this must exceed the longest application keepalive
+    /// interval (replication's re-advertise maximum, 600 s), with margin for
+    /// the reaper's second observation; [`idle_timeout_covers`] checks it. The
+    /// transport's own keepalives are NOT traffic here, so an alive but unused
+    /// link is still reaped.
     pub idle_timeout: Duration,
     /// How long a dial waits for the link when a path to the peer is held.
     pub dial_timeout_with_path: Duration,
@@ -291,7 +297,7 @@ impl RnsConfig {
             listen: Vec::new(),
             bootstrap: Vec::new(),
             interfaces: Vec::new(),
-            idle_timeout: Duration::from_mins(5),
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
             dial_timeout_with_path: Duration::from_secs(30),
             dial_timeout_no_path: Duration::from_secs(5),
             path_seek_budget: Duration::from_secs(3),
@@ -631,6 +637,9 @@ struct Inner {
     node: ReticulumNode,
     own: [u8; 16],
     named: DestinationHash,
+    identity: Identity,
+    app_name: String,
+    aspects: Vec<String>,
     table: Mutex<Table>,
     tx: mpsc::Sender<LinkEvent>,
     dgram_tx: mpsc::Sender<Datagram>,
@@ -700,6 +709,19 @@ pub struct LayerCounters {
 /// How long a record whose link the node has dropped is kept before the layer
 /// lets go and reports it closed.
 pub const VANISH_GRACE: Duration = Duration::from_secs(2);
+
+/// The default idle bound of a link.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
+
+/// Whether an idle bound outlasts the longest application keepalive: the
+/// bound must exceed it by more than the reaper's second-observation margin
+/// (a quarter of the bound, at most 30 s per tick, two ticks), so a link kept
+/// alive only by that keepalive is never reaped between two of them.
+#[must_use]
+pub fn idle_timeout_covers(idle: Duration, longest_keepalive_ms: u64) -> bool {
+    let margin = reaper_interval(idle) * 2;
+    idle >= Duration::from_millis(longest_keepalive_ms).saturating_add(margin)
+}
 
 /// The reaper's cadence for an idle bound: a quarter of it, within [250 ms, 30 s].
 fn reaper_interval(idle: Duration) -> Duration {
@@ -782,6 +804,9 @@ impl RnsLink {
             node,
             own,
             named: named_hash,
+            identity: identity.clone(),
+            app_name: config.app_name.clone(),
+            aspects: config.aspects.clone(),
             table: Mutex::new(Table::default()),
             tx,
             dgram_tx,
@@ -877,6 +902,20 @@ impl RnsLink {
     #[must_use]
     pub fn layer_limits(&self) -> LayerLimits {
         self.inner.limits
+    }
+
+    /// This node's Reticulum public keys: what a peer needs to dial it
+    /// without an announce.
+    #[must_use]
+    pub fn own_keys(&self) -> PeerKeys {
+        let k = self.inner.identity.public_key_bytes();
+        let (mut x, mut e) = ([0u8; 32], [0u8; 32]);
+        x.copy_from_slice(&k[..32]);
+        e.copy_from_slice(&k[32..]);
+        PeerKeys {
+            reticulum_x25519: x,
+            reticulum_ed25519: e,
+        }
     }
 
     /// What the reaper and the event pump counted.
@@ -975,6 +1014,18 @@ fn direct_settings(d: &RnsDirectConfig) -> leviculum_std::direct_link::DirectLin
     st.protocol2 = ProbeProtocol::Rnsp;
     st.facilitator_second_port = d.serve_second_port;
     st
+}
+
+/// Leviculum's close reason as ours. Only a close the peer made, or this node
+/// asked for, is named; a timeout, a failed proof, a stale or exhausted
+/// Channel and a removed interface are not ours to explain.
+fn map_close(r: leviculum_core::link::LinkCloseReason) -> CloseReason {
+    use leviculum_core::link::LinkCloseReason as R;
+    match r {
+        R::PeerClosed => CloseReason::PeerClosed,
+        R::Normal => CloseReason::LocalClose,
+        _ => CloseReason::Unknown,
+    }
 }
 
 /// Leviculum's failure, mapped one to one.
@@ -1129,7 +1180,9 @@ impl Inner {
                 self.reap_pass(Instant::now(), self.idle, VANISH_GRACE)
                     .await;
             }
-            NodeEvent::LinkClosed { link_id, .. } => {
+            NodeEvent::LinkClosed {
+                link_id, reason, ..
+            } => {
                 if self.swallow_closed.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1138,6 +1191,7 @@ impl Inner {
                 if let Some(h) = gone {
                     self.emit(LinkEvent::Closed {
                         link: LinkHandle(h),
+                        reason: map_close(reason),
                     })
                     .await;
                 }
@@ -1337,7 +1391,11 @@ impl Inner {
         self.stall.forget(id.as_bytes());
         let _ = self.node.close_link(&id).await;
         if removed.is_some() {
-            self.emit(LinkEvent::Closed { link }).await;
+            self.emit(LinkEvent::Closed {
+                link,
+                reason: CloseReason::StallGuard,
+            })
+            .await;
         }
     }
 
@@ -1394,6 +1452,7 @@ impl Inner {
             self.counters.vanished.fetch_add(1, Ordering::Relaxed);
             self.emit(LinkEvent::Closed {
                 link: LinkHandle(*h),
+                reason: CloseReason::Vanished,
             })
             .await;
         }
@@ -1402,6 +1461,7 @@ impl Inner {
             let _ = self.node.close_link(id).await;
             self.emit(LinkEvent::Closed {
                 link: LinkHandle(*h),
+                reason: CloseReason::IdleReap,
             })
             .await;
         }
@@ -1420,6 +1480,36 @@ impl LinkLayer for RnsLink {
         let mut key = [0u8; 32];
         key.copy_from_slice(&identity.public_key_bytes()[32..64]);
         self.inner.dial(to.hash, &key, true).await
+    }
+
+    async fn dial_with_identity(
+        &self,
+        to: &Destination,
+        keys: &PeerKeys,
+    ) -> Result<LinkHandle, LinkError> {
+        // The keys must make the destination, by the same rule the peer used
+        // to name it: identity from the two keys, destination from the
+        // application name, the aspects and the identity.
+        let mut both = [0u8; 64];
+        both[..32].copy_from_slice(&keys.reticulum_x25519);
+        both[32..].copy_from_slice(&keys.reticulum_ed25519);
+        let identity =
+            Identity::from_public_key_bytes(&both).map_err(|_| LinkError::IdentityMismatch)?;
+        let aspects: Vec<&str> = self.inner.aspects.iter().map(String::as_str).collect();
+        let derived = RnsDestination::new(
+            Some(identity),
+            Direction::Out,
+            DestinationType::Single,
+            &self.inner.app_name,
+            &aspects,
+        )
+        .map_err(|_| LinkError::IdentityMismatch)?;
+        if derived.hash().into_bytes() != to.hash {
+            return Err(LinkError::IdentityMismatch);
+        }
+        self.inner
+            .dial(to.hash, &keys.reticulum_ed25519, true)
+            .await
     }
 
     async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
@@ -1531,7 +1621,12 @@ impl LinkLayer for RnsLink {
         lock(&self.inner.table).remove(&id);
         self.inner.stall.forget(id.as_bytes());
         let _ = self.inner.node.close_link(&id).await;
-        self.inner.emit(LinkEvent::Closed { link }).await;
+        self.inner
+            .emit(LinkEvent::Closed {
+                link,
+                reason: CloseReason::LocalClose,
+            })
+            .await;
     }
 
     fn part_size(&self, link: LinkHandle) -> usize {
