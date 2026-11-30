@@ -1072,7 +1072,12 @@ impl PeerSession {
                 ids,
                 retry_after_ms,
             } => self.on_miss(ids, *retry_after_ms, a),
-            Frame::Hello { .. } | Frame::Request { .. } | Frame::Response { .. } => {
+            Frame::Hello { .. }
+            | Frame::Request { .. }
+            | Frame::Response { .. }
+            | Frame::Sealed { .. }
+            | Frame::SealedAck { .. }
+            | Frame::SealedRecipients { .. } => {
                 count(a, TOKEN_FRAME_IGNORED);
             }
         }

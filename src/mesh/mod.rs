@@ -9,6 +9,7 @@ pub mod frame;
 pub mod handshake;
 pub mod keys;
 pub mod link;
+pub mod mailbox;
 pub mod peer;
 pub mod replicate;
 pub mod request;
