@@ -1950,7 +1950,7 @@ mod tests {
     fn an_unexpected_frame_kind_is_counted_and_ignored_and_an_unknown_ack_too() {
         let mut m = holder();
         attr(&mut m, L1, false, 0);
-        let a = feed(&mut m, L1, &Frame::Have { ids: vec![] }, 1);
+        let a = feed(&mut m, L1, &Frame::Have { entries: vec![] }, 1);
         assert_eq!(counts(&a, TOKEN_UNEXPECTED_FRAME), 1);
         assert!(acks(&a).is_empty());
         let a = feed(&mut m, L1, &ack_frame(9, SealedStatus::Delivered), 1);

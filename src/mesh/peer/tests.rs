@@ -245,7 +245,10 @@ fn closed_with(s: &LinkSession) -> Option<&'static str> {
 
 fn have() -> Frame {
     Frame::Have {
-        ids: vec![crate::mesh::frame::StatementId([9; 32])],
+        entries: vec![crate::mesh::frame::HaveEntry {
+            id: crate::mesh::frame::StatementId([9; 32]),
+            class: 2,
+        }],
     }
 }
 

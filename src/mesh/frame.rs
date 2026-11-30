@@ -338,7 +338,7 @@ impl std::fmt::Debug for Frame {
                 .debug_struct("Hello")
                 .field("statements", statements)
                 .finish(),
-            Frame::Have { ids } => f.debug_struct("Have").field("ids", ids).finish(),
+            Frame::Have { entries } => f.debug_struct("Have").field("entries", entries).finish(),
             Frame::Want { ids } => f.debug_struct("Want").field("ids", ids).finish(),
             Frame::Row {
                 row_id,

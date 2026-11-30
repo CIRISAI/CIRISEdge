@@ -434,6 +434,9 @@ pub fn feed_item_of(s: &ServedStatement) -> Option<FeedItem> {
         },
         statement_id: StatementId(s.cursor.statement_id),
         row_id: row_of(&s.bytes)?,
+        // The engine hands back no serving class at this pin: the last class,
+        // "everything else", so no row is served ahead of another by a guess.
+        class: 2,
     })
 }
 
