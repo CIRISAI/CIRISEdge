@@ -1772,7 +1772,7 @@ pub fn close_event(reason: Option<CloseReason>, link: LinkHandle, now_ms: u64) -
 async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let LinkUp {
         link,
-        peer: _,
+        peer: keyed_peer,
         destination,
         initiator,
         link_id,
