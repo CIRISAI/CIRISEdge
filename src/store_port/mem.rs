@@ -142,6 +142,7 @@ struct AnchorScript {
 
 /// The in-memory store. See the module docs.
 pub struct MemStore {
+    many_calls: std::sync::atomic::AtomicU64,
     class_feed_off: std::sync::atomic::AtomicBool,
     rule: IdRule,
     inner: Mutex<Inner>,
@@ -383,6 +384,7 @@ impl MemStore {
     /// An empty store that derives ids by `rule`, its clock at 0.
     pub fn new(rule: IdRule) -> Self {
         Self {
+            many_calls: std::sync::atomic::AtomicU64::new(0),
             class_feed_off: std::sync::atomic::AtomicBool::new(false),
             rule,
             inner: Mutex::new(Inner {
@@ -479,6 +481,11 @@ impl MemStore {
     /// same bytes offered again are admitted.
     pub fn wait_until(&self, row: RowId, on: WaitKind) {
         self.lock().wait_ids.insert(row, on);
+    }
+
+    /// How many times `may_receive_many` was called (test helper).
+    pub fn may_receive_many_calls(&self) -> u64 {
+        self.many_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Make `since_class` answer `Unavailable`, as a store with no per-class
@@ -800,6 +807,20 @@ impl StorePort for MemStore {
             State::Held(w) => Some(w.clone()),
             State::Admitted => None,
         }))
+    }
+
+    async fn may_receive_many(
+        &self,
+        peer: &PeerRef,
+        ids: &[StatementId],
+    ) -> Result<Vec<MayReceive>, PortError> {
+        self.many_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.may_receive(peer, id).await?);
+        }
+        Ok(out)
     }
 
     async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError> {

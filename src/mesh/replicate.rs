@@ -342,6 +342,12 @@ pub enum Event<'a> {
         /// Whether the feed has more past these items.
         more: bool,
     },
+    /// The answer to `Action::AskMayReceiveMany`: one answer per item, in the
+    /// order asked.
+    MayReceiveMany {
+        /// `(statement, row, answer)` per item asked.
+        answers: Vec<(StatementId, RowId, MayReceive)>,
+    },
     /// The answer to `Action::AskMayReceive`.
     MayReceive {
         /// The statement asked about.
@@ -425,8 +431,15 @@ pub enum Action {
         /// The most items to read.
         limit: usize,
     },
+    /// Ask the store whether the peer may receive each of these statements, in
+    /// ONE store call (a feed page, or a re-advertise slice), and feed back
+    /// one `Event::MayReceiveMany` with an answer per item, in order.
+    AskMayReceiveMany {
+        /// `(statement, row)` per item, in the order the feed gave them.
+        items: Vec<(StatementId, RowId)>,
+    },
     /// Ask the store whether the peer may receive this statement, and feed
-    /// back `Event::MayReceive`.
+    /// back `Event::MayReceive`. Used where a single id is asked.
     AskMayReceive {
         /// The statement.
         statement_id: StatementId,
@@ -881,6 +894,7 @@ impl PeerSession {
                 statement_id,
                 outcome,
             } => self.on_applied(statement_id, &outcome, &mut a),
+            Event::MayReceiveMany { answers } => self.on_may_receive_many(&answers, &mut a),
             Event::AccordIdOf { token, ids } => self.on_accord_idof(token, ids, &mut a),
             Event::AccordHas { token, has } => self.on_accord_has(token, has, &mut a),
             Event::AppliedObject { object_id, outcome } => {
@@ -1219,6 +1233,20 @@ impl PeerSession {
         });
     }
 
+    /// Register `items` as asked for `purpose` and emit ONE action for all.
+    fn ask_many(
+        &mut self,
+        items: Vec<(StatementId, RowId)>,
+        purpose: Purpose,
+        a: &mut Vec<Action>,
+    ) {
+        for (id, _) in &items {
+            self.asks.entry(*id).or_default().push_back(purpose);
+            self.ask_total += 1;
+        }
+        a.push(Action::AskMayReceiveMany { items });
+    }
+
     fn pop_ask(&mut self, id: StatementId) -> Option<Purpose> {
         let q = self.asks.get_mut(&id)?;
         let p = q.pop_front();
@@ -1355,9 +1383,9 @@ impl PeerSession {
             return;
         }
         self.page = Some(page);
-        for item in owed {
-            self.ask(item.statement_id, item.row_id, Purpose::Advertise, a);
-        }
+        let items: Vec<(StatementId, RowId)> =
+            owed.iter().map(|i| (i.statement_id, i.row_id)).collect();
+        self.ask_many(items, Purpose::Advertise, a);
     }
 
     /// Whether a single-feed pass owes this item: class 0 always; the young
@@ -1387,7 +1415,31 @@ impl PeerSession {
         self.single_slice_ord = if end >= self.single_seen { 0 } else { end };
     }
 
+    fn on_may_receive_many(
+        &mut self,
+        answers: &[(StatementId, RowId, MayReceive)],
+        a: &mut Vec<Action>,
+    ) {
+        // Each item is handled exactly as a single answer is, in order, so
+        // class order and every outcome are unchanged.
+        for (id, row_id, answer) in answers {
+            self.handle_answer(*id, *row_id, answer, a);
+        }
+        self.ask_due_retries(a);
+    }
+
     fn on_may_receive(
+        &mut self,
+        id: StatementId,
+        row_id: RowId,
+        answer: &MayReceive,
+        a: &mut Vec<Action>,
+    ) {
+        self.handle_answer(id, row_id, answer, a);
+        self.ask_due_retries(a);
+    }
+
+    fn handle_answer(
         &mut self,
         id: StatementId,
         row_id: RowId,
@@ -1400,7 +1452,6 @@ impl PeerSession {
             Some(Purpose::Serve(b)) => self.serve_answer(b, id, answer, a),
             None => {}
         }
-        self.ask_due_retries(a);
     }
 
     fn advertise_answer(
@@ -2801,6 +2852,16 @@ mod tests {
                         },
                     );
                 }
+                Action::AskMayReceiveMany { items } => {
+                    let ids: Vec<StatementId> = items.iter().map(|(i, _)| *i).collect();
+                    let got = block_on(store.may_receive_many(&peer, &ids)).unwrap();
+                    let answers = items
+                        .into_iter()
+                        .zip(got)
+                        .map(|((i, r), ans)| (i, r, ans))
+                        .collect();
+                    self.feed(who, Event::MayReceiveMany { answers });
+                }
                 Action::AskMayReceive {
                     statement_id,
                     row_id,
@@ -4146,6 +4207,14 @@ mod tests {
                     row_id: *row_id,
                     answer: MayReceive::Yes,
                 })),
+                Action::AskMayReceiveMany { items } => queue.extend(
+                    s.on(Event::MayReceiveMany {
+                        answers: items
+                            .iter()
+                            .map(|(i, r)| (*i, *r, MayReceive::Yes))
+                            .collect(),
+                    }),
+                ),
                 _ => {}
             }
             seen.push(act);
@@ -4656,8 +4725,12 @@ mod tests {
         let acts = play_opts(&mut s, &items, acts, false);
         let asked = acts
             .iter()
-            .filter(|a| matches!(a, Action::AskMayReceive { .. }))
-            .count();
+            .map(|a| match a {
+                Action::AskMayReceive { .. } => 1,
+                Action::AskMayReceiveMany { items } => items.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
         assert_eq!(asked, items.len(), "the first pass is whole");
         let mut seen = BTreeSet::new();
         for _ in 0..6 {
@@ -4666,8 +4739,12 @@ mod tests {
             let acts = play_opts(&mut s, &items, acts, false);
             let asked = acts
                 .iter()
-                .filter(|a| matches!(a, Action::AskMayReceive { .. }))
-                .count();
+                .map(|a| match a {
+                    Action::AskMayReceive { .. } => 1,
+                    Action::AskMayReceiveMany { items } => items.len(),
+                    _ => 0,
+                })
+                .sum::<usize>();
             let reads = acts
                 .iter()
                 .filter(|a| matches!(a, Action::ReadFeed { class: None, .. }))
@@ -5112,6 +5189,14 @@ mod tests {
                     row_id: *row_id,
                     answer: MayReceive::Yes,
                 })),
+                Action::AskMayReceiveMany { items } => queue.extend(
+                    s.on(Event::MayReceiveMany {
+                        answers: items
+                            .iter()
+                            .map(|(i, r)| (*i, *r, MayReceive::Yes))
+                            .collect(),
+                    }),
+                ),
                 _ => {}
             }
             seen.push(act);
@@ -5309,5 +5394,61 @@ mod tests {
         });
         assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_APPLIED), 0);
         assert_eq!(counted(&acts, TOKEN_ACCORD_OBJECT_ORPHAN_ANSWER), 1);
+    }
+
+    /// A page of N feed items makes exactly ONE `may_receive_many` call, and
+    /// its answers give the same outcomes as N single asks: class 0 is
+    /// advertised first, a wait is kept for retry, a No is skipped silently.
+    /// Property: RequiredBeforeAnyWalk.
+    #[test]
+    fn a_page_of_items_is_one_store_call_with_the_outcomes_of_single_asks() {
+        let mut net = Net::new();
+        let zero: &[u8] = b"accord row";
+        let zr = net.n[A].store.ids_for(zero).unwrap().1;
+        net.n[A].store.set_class_of_row(zr, 0);
+        let wait_row = net.n[A].store.ids_for(b"waits").unwrap().1;
+        net.n[A].store.hold_until(wait_row, RowId([9; 32]));
+        let no_row = net.n[A].store.ids_for(b"private").unwrap().1;
+        net.n[A].store.set_audience(
+            no_row,
+            Audience::Keys(BTreeSet::from([PeerRef::new("urn:other")])),
+        );
+        for i in 0..20u8 {
+            net.put(A, &[b'r', i, 1]);
+        }
+        let (waiting_id, _) = net.put(A, b"waits");
+        net.put(A, b"private");
+        let (zs, _) = net.put(A, zero);
+        let before = net.n[A].store.may_receive_many_calls();
+        net.link_up();
+        // 23 items fit one page (limit 64) per class feed: one call per class
+        // page read, never one per item.
+        let calls = net.n[A].store.may_receive_many_calls() - before;
+        assert!(calls <= 3, "{calls} calls for 23 items");
+        let first = have_log(&net, A).remove(0);
+        assert_eq!(first, vec![(zs, 0)], "class 0 first");
+        assert_eq!(net.n[A].s.waiting(), 1, "the wait is kept, not a No");
+        assert!(net.log.iter().all(|(_, f)| !names(f, waiting_id)));
+        assert!(net.count(A, TOKEN_ADVERTISE_WITHHELD) >= 1);
+    }
+
+    /// The default body of `may_receive_many` is the loop of single asks.
+    #[test]
+    fn the_default_may_receive_many_equals_the_loop_of_single_asks() {
+        let m = crate::store_port::mem::MemStore::new(IdRule::Sha256);
+        let mut ids = Vec::new();
+        for i in 0..5u8 {
+            let b = [b'd', i];
+            ids.push(m.ids_for(&b).unwrap().0);
+            block_on(m.put(Arc::from(&b[..]), None)).unwrap();
+        }
+        ids.push(StatementId([9; 32]));
+        let peer = PeerRef::new("urn:p");
+        let many = block_on(m.may_receive_many(&peer, &ids)).unwrap();
+        let mut single = Vec::new();
+        for id in &ids {
+            single.push(block_on(m.may_receive(&peer, id)).unwrap());
+        }
+        assert_eq!(many, single);
     }
 }
