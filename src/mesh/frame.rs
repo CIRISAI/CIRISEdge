@@ -27,6 +27,8 @@ pub const MAX_KEY_RECORD_LEN: usize = 16 * 1024;
 pub const MAX_OPAQUE_PAYLOAD: usize = 8 * 1024;
 /// Longest request proof, in bytes.
 pub const MAX_PROOF_LEN: usize = 8 * 1024;
+/// Longest recipient key id in a request proof preimage, in bytes.
+pub const MAX_KEY_ID_LEN: usize = 1024;
 /// Longest refusal name, in bytes.
 pub const MAX_NAME_LEN: usize = 64;
 
@@ -267,16 +269,19 @@ impl EncodeError {
 ///
 /// The label makes a signature over this preimage useless for any other
 /// purpose, because no other signed structure starts with it. A recipient key
-/// id longer than `u16::MAX` bytes is cut to that length.
+/// id that is empty or longer than `MAX_KEY_ID_LEN` is refused, never cut, so
+/// two different ids can never sign the same bytes.
 pub fn request_proof_preimage(
     request_id: &[u8; 16],
     kind: u32,
     recipient_key_id: &str,
     payload: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, EncodeError> {
     let key = recipient_key_id.as_bytes();
-    let key_len = u16::try_from(key.len()).unwrap_or(u16::MAX);
-    let key = key.get(..usize::from(key_len)).unwrap_or(key);
+    check_len(key.len(), MAX_KEY_ID_LEN, true, "recipient_key_id")?;
+    let key_len = u16::try_from(key.len()).map_err(|_| EncodeError::OverLimit {
+        field: "recipient_key_id",
+    })?;
     let mut out = Vec::with_capacity(REQUEST_PROOF_LABEL.len() + 1 + 16 + 4 + 2 + key.len() + 32);
     out.extend_from_slice(REQUEST_PROOF_LABEL);
     out.push(0);
@@ -285,7 +290,7 @@ pub fn request_proof_preimage(
     out.extend_from_slice(&key_len.to_be_bytes());
     out.extend_from_slice(key);
     out.extend_from_slice(&Sha256::digest(payload));
-    out
+    Ok(out)
 }
 
 /// True when `byte` may appear in a refusal name.
@@ -1299,7 +1304,7 @@ mod tests {
     #[test]
     fn the_request_proof_preimage_is_exact_and_covers_every_input() {
         let rq = [0x33u8; 16];
-        let got = request_proof_preimage(&rq, 5, "abc", b"hello");
+        let got = request_proof_preimage(&rq, 5, "abc", b"hello").unwrap();
         let want = [
             &b"ciris-edge/mesh-request/v1"[..],
             &[0],
@@ -1312,10 +1317,43 @@ mod tests {
         assert_eq!(got, want);
         let mut rq2 = rq;
         rq2[15] ^= 1;
-        assert_ne!(got, request_proof_preimage(&rq2, 5, "abc", b"hello"));
-        assert_ne!(got, request_proof_preimage(&rq, 6, "abc", b"hello"));
-        assert_ne!(got, request_proof_preimage(&rq, 5, "abd", b"hello"));
-        assert_ne!(got, request_proof_preimage(&rq, 5, "abc", b"hellp"));
+        assert_ne!(
+            got,
+            request_proof_preimage(&rq2, 5, "abc", b"hello").unwrap()
+        );
+        assert_ne!(
+            got,
+            request_proof_preimage(&rq, 6, "abc", b"hello").unwrap()
+        );
+        assert_ne!(
+            got,
+            request_proof_preimage(&rq, 5, "abd", b"hello").unwrap()
+        );
+        assert_ne!(
+            got,
+            request_proof_preimage(&rq, 5, "abc", b"hellp").unwrap()
+        );
+        assert!(request_proof_preimage(&rq, 5, &"k".repeat(MAX_KEY_ID_LEN), b"").is_ok());
+    }
+
+    /// Catches a preimage that cuts or accepts a recipient key id it should
+    /// refuse, which would let two ids sign the same bytes.
+    #[test]
+    fn the_request_proof_preimage_refuses_an_empty_or_over_long_key_id() {
+        let rq = [0u8; 16];
+        assert_eq!(
+            request_proof_preimage(&rq, 0, "", b""),
+            Err(EncodeError::EmptyField {
+                field: "recipient_key_id"
+            })
+        );
+        let long = "k".repeat(MAX_KEY_ID_LEN + 1);
+        assert_eq!(
+            request_proof_preimage(&rq, 0, &long, b""),
+            Err(EncodeError::OverLimit {
+                field: "recipient_key_id"
+            })
+        );
     }
 
     /// Catches an unknown magic or version being let through, and the
