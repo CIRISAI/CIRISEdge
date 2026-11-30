@@ -983,3 +983,241 @@ async fn store_port_live_an_emitted_score_row_is_feed_class_2() {
     assert!(tally.contains_key(&0));
     assert!(tally.contains_key(&2), "{tally:?}");
 }
+
+// ---- the runtime on the persist adapter ------------------------------
+
+use std::time::Duration;
+
+use crate::mesh::dialer::DialerConfig;
+use crate::mesh::driver::{Counters, DriverConfig};
+use crate::mesh::handshake::{SoftStatic, StaticDecap};
+use crate::mesh::keys::{NodeLinkKeys, OwnRoute as LinkOwnRoute, StaticKeySource};
+use crate::mesh::link::mem::MemNet;
+use crate::mesh::node::{Mesh, MeshConfig, RequestSigner};
+use crate::mesh::peer::SessionConfig;
+use crate::mesh::replicate::ReplicateConfig;
+use crate::mesh::request::{ProofVerifier, RequestDoorConfig};
+use zeroize::Zeroizing;
+
+struct NoSigner;
+impl RequestSigner for NoSigner {
+    fn sign(&self, _preimage: &[u8]) -> Result<Vec<u8>, &'static str> {
+        Err("no requests in this witness")
+    }
+}
+struct NoVerifier;
+impl ProofVerifier for NoVerifier {
+    fn verify(&self, _k: &[u8], _p: &[u8], _s: &[u8]) -> Result<String, &'static str> {
+        Err("no requests in this witness")
+    }
+}
+
+/// A node on a real engine: its key, its destination, its link seed and the
+/// store the mesh runs on.
+struct RealNode {
+    store: Arc<PersistStore>,
+    _dir: tempfile::TempDir,
+    key: String,
+    dest: [u8; 16],
+    seed: [u8; 32],
+    record: Vec<u8>,
+    route: Vec<u8>,
+}
+
+/// A node with its own key record and route row from the engine's producers,
+/// whose route states the REAL static link key of `seed` as its transit key
+/// and a destination derived from its transport keys.
+async fn real_node(seed_byte: u8) -> RealNode {
+    let (live, signer) = open_composite(seed_byte).await;
+    let key = live
+        .store
+        .engine
+        .register_self_federation_key("node", None, None)
+        .await
+        .expect("key record");
+    let dir = live.store.engine.federation_directory();
+    let record = dir
+        .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, &key)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let link_seed = [seed_byte; 32];
+    let transit = SoftStatic::from_seed(&link_seed).public().to_vec();
+    let (x, ed) = (vec![seed_byte; 32], vec![seed_byte.wrapping_add(1); 32]);
+    let dest = ciris_verify_core::transport_binding::compute_destination_hash(
+        "ciris.federation",
+        &["serve".to_string()],
+        &x,
+        &ed,
+    )
+    .expect("destination derives");
+    let terms = BindTerms {
+        author: key.clone(),
+        identity_key_id: key.clone(),
+        occurrence_key_id: key.clone(),
+        device_class: "server".into(),
+        asserted_at_ms: now_ms(),
+        transport: Some(BindTransport {
+            reticulum_x25519_pubkey: x,
+            reticulum_ed25519_pubkey: ed,
+            app_name: "ciris.federation".into(),
+            aspects: vec!["serve".into()],
+            transit_xwing_pubkey: Some(transit),
+            onion_hop_xwing_pubkey: None,
+        }),
+        head: Some(EngineRow::of_statement(&record).unwrap()),
+        ..Default::default()
+    };
+    let out = publish_bind(dir.as_ref(), Some(&signer), Some(&signer), &terms)
+        .await
+        .unwrap_or_else(|e| panic!("publish_bind: {} / {e}", e.kind()));
+    assert!(out.landed);
+    let Live { store, dir: tmp } = live;
+    RealNode {
+        store: Arc::new(store),
+        _dir: tmp,
+        key,
+        dest,
+        seed: link_seed,
+        record,
+        route: out.own_voice.unwrap(),
+    }
+}
+
+fn mesh_config(
+    n: &RealNode,
+    layer: Arc<dyn crate::mesh::link::LinkLayer>,
+    prefer: Vec<[u8; 16]>,
+) -> MeshConfig {
+    MeshConfig {
+        store: n.store.clone(),
+        layer,
+        me: PeerRef::new(&n.key),
+        link_keys: NodeLinkKeys {
+            transit: StaticKeySource::Seed(Zeroizing::new(n.seed)),
+            onion_hop: None,
+            own_route: LinkOwnRoute::Publish,
+        },
+        prefer,
+        dialer: DialerConfig {
+            redial_min_ms: 50,
+            redial_max_ms: 200,
+            announce_every_ms: 1 << 40,
+            ..DialerConfig::default()
+        },
+        driver: DriverConfig {
+            replicate: ReplicateConfig {
+                readvertise_ms: 200,
+                want_timeout_ms: 300,
+                waiting_retry_ms: 20,
+                min_retry_ms: 10,
+                max_retry_ms: 50,
+                ..ReplicateConfig::default()
+            },
+            tick_ms: 5,
+            store_retry_ms: 2,
+            counters: Arc::new(Counters::default()),
+        },
+        session: SessionConfig::default(),
+        request_door: RequestDoorConfig::default(),
+        signer: Arc::new(NoSigner),
+        verifier: Arc::new(NoVerifier),
+        own_key_record: Arc::from(&n.record[..]),
+        clock: Arc::new(crate::mesh::driver::SystemClock::with_wall_base(
+            i64::try_from(now_ms()).unwrap(),
+        )),
+        announced: true,
+    }
+}
+
+/// `Mesh::start` on a node with its own route, on the real adapter over
+/// `MemNet`, returns Ok, runs, and shuts down.
+#[tokio::test]
+async fn node_one_node_starts_on_the_persist_adapter() {
+    let net = MemNet::new(1);
+    let n = real_node(0xc0).await;
+    let layer = net.node(n.dest);
+    let m = Mesh::start(mesh_config(&n, layer, vec![]))
+        .await
+        .unwrap_or_else(|e| panic!("start refused: {} / {e}", e.token()));
+    assert_eq!(m.own_destination(), n.dest);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    println!("store_port_live NODE1 metrics {:?}", m.metrics_totals());
+    m.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Two such nodes, each dialling the other. Prints the trace: each node's
+/// counters, what each store holds, and the first refusal or wait token.
+#[tokio::test]
+async fn node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows() {
+    let net = MemNet::new(2);
+    let (a, b) = (real_node(0xc1).await, real_node(0xc2).await);
+    let ma = Mesh::start(mesh_config(&a, net.node(a.dest), vec![b.dest]))
+        .await
+        .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
+    let mb = Mesh::start(mesh_config(&b, net.node(b.dest), vec![a.dest]))
+        .await
+        .unwrap_or_else(|e| panic!("b start refused: {}", e.token()));
+    let at = i64::try_from(now_ms()).unwrap() + 1_000;
+    let mut keyed = false;
+    for _ in 0..100 {
+        if ma.knows_peer(&PeerRef::new(&b.key)) && mb.knows_peer(&PeerRef::new(&a.key)) {
+            keyed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    println!("store_port_live NODE2 keyed={keyed}");
+    let (ta, tb) = (ma.metrics_totals(), mb.metrics_totals());
+    println!("store_port_live NODE2 a metrics {ta:?}");
+    println!("store_port_live NODE2 b metrics {tb:?}");
+    // What crosses TODAY, and nothing else. The hello carries the route row
+    // alone; the engine will not keep a route row before its signer's key
+    // record (`federation_attester_key_unknown`), so it is a WAIT, nothing
+    // is learned, no route is held for the dialled destination, and the link
+    // closes `mesh_peer_no_route_after_hello`. When the hello carries the key
+    // record first (or the record crosses on a yes), this test flips.
+    assert!(
+        !keyed,
+        "no link keys: the route cannot be learned from the hello"
+    );
+    for t in [&ta, &tb] {
+        assert!(
+            t.get("mesh_peer_apply_waiting").copied().unwrap_or(0) >= 1,
+            "{t:?}"
+        );
+        assert!(
+            t.get("mesh_peer_no_route_after_hello")
+                .copied()
+                .unwrap_or(0)
+                >= 1,
+            "{t:?}"
+        );
+        assert!(
+            t.keys().all(|k| !k.contains("refus")),
+            "a wait is not a refusal: {t:?}"
+        );
+    }
+    for (at_node, other) in [(&a, &b), (&b, &a)] {
+        for bytes in [&other.route, &other.record] {
+            let sid = at_node.store.id_of(bytes).await.unwrap().unwrap().0;
+            assert!(
+                !at_node.store.has(&sid).await.unwrap(),
+                "nothing crossed on a wait"
+            );
+        }
+        assert_eq!(
+            at_node
+                .store
+                .node_route(&PeerRef::new(&other.key), at)
+                .await
+                .unwrap(),
+            RouteAnswer::NoRoute
+        );
+    }
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
