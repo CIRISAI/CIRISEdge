@@ -57,11 +57,13 @@ pub const MISS_MAGIC: [u8; 4] = *b"CMIS";
 pub const REQUEST_MAGIC: [u8; 4] = *b"CREQ";
 /// Magic of a `Response` frame.
 pub const RESPONSE_MAGIC: [u8; 4] = *b"CRSP";
+/// Magic of a `Call` frame.
+pub const CALL_MAGIC: [u8; 4] = *b"CCAL";
 
 /// Domain label that opens a request proof preimage.
 pub const REQUEST_PROOF_LABEL: &[u8] = b"ciris-edge/mesh-request/v1";
 
-const ALL_MAGICS: [[u8; 4]; 7] = [
+const ALL_MAGICS: [[u8; 4]; 8] = [
     HELLO_MAGIC,
     HAVE_MAGIC,
     WANT_MAGIC,
@@ -69,6 +71,7 @@ const ALL_MAGICS: [[u8; 4]; 7] = [
     MISS_MAGIC,
     REQUEST_MAGIC,
     RESPONSE_MAGIC,
+    CALL_MAGIC,
 ];
 
 /// The id of one signed statement: exactly 32 bytes.
@@ -166,6 +169,12 @@ pub enum Frame {
         status: Status,
         /// An opaque payload, possibly empty.
         payload: Vec<u8>,
+    },
+    /// One call message, carried whole and reliable. This module never looks
+    /// inside it: the call layer owns the layout.
+    Call {
+        /// One to `MAX_OPAQUE_PAYLOAD` bytes.
+        bytes: Vec<u8>,
     },
 }
 
@@ -480,6 +489,10 @@ impl Frame {
                 }
                 put_blob16(out, payload, MAX_OPAQUE_PAYLOAD, false, "payload")?;
             }
+            Frame::Call { bytes } => {
+                put_header(out, CALL_MAGIC);
+                put_blob16(out, bytes, MAX_OPAQUE_PAYLOAD, true, "call")?;
+            }
         }
         Ok(())
     }
@@ -502,6 +515,7 @@ impl Frame {
             Frame::Miss { .. } => "mesh_miss",
             Frame::Request { .. } => "mesh_request",
             Frame::Response { .. } => "mesh_response",
+            Frame::Call { .. } => "mesh_call",
         }
     }
 
@@ -576,6 +590,9 @@ impl Frame {
                     payload,
                 }
             }
+            CALL_MAGIC => Frame::Call {
+                bytes: cur.blob16(MAX_OPAQUE_PAYLOAD, true, "call")?,
+            },
             _ => return Err(DecodeError::UnknownMagic),
         };
         if !cur.rest.is_empty() {
@@ -728,6 +745,10 @@ impl<'a> Cursor<'a> {
 }
 
 // ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+#[path = "frame_call_tests.rs"]
+mod call_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]

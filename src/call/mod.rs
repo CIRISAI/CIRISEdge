@@ -1,0 +1,11 @@
+//! Real-time calls on the clean mesh.
+//!
+//! A call is a client of [`crate::mesh`]. This module imports the mesh and the
+//! mesh never imports it. Every piece is a pure core: events in, actions out,
+//! the clock passed in, every table bounded.
+//!
+//! - [`types`]: ids, names, layers and the small wire enums.
+//! - [`wire`]: the chunk layout and the reliable control messages.
+
+pub mod types;
+pub mod wire;

@@ -6,6 +6,8 @@
 #![deny(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+/// Real-time calls on the clean mesh.
+pub mod call;
 // Kept for the clean mesh; its callers are not wired yet.
 #[allow(dead_code)]
 pub mod decision_rows;
