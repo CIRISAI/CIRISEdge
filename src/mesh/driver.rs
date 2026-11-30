@@ -1,0 +1,1141 @@
+//! The async task that runs one [`PeerSession`] for one attributed link.
+//!
+//! The session is a pure state machine. This task is its hands: it executes
+//! each [`Action`] against a [`StorePort`] or a channel and feeds the answer
+//! back as an [`Event`]. One action is one store call or one channel send.
+//!
+//! * **Store calls** for one session run one at a time, in action order. The
+//!   session assumes answers arrive in the order it asked.
+//! * **A store failure is not an answer.** `PortError::Unavailable` is waited
+//!   out and the same call is repeated (bounded backoff, at most 5 s), and it
+//!   is counted. `PortError::Corrupt` ends the task. The session never sees a
+//!   failure as a refusal or a `No`.
+//! * **Sends never block the task.** A frame to send goes into an outbox and a
+//!   `select!` arm drains it, so the task keeps reading its inbound channel
+//!   while its outbound channel is full. Two peers each blocked on the other
+//!   therefore cannot deadlock. The outbox is bounded by the protocol's own
+//!   windows (rows go out only for wants, wants are capped, and the driver
+//!   holds back feed reads while the outbox is long).
+//! * **Shutdown** returns the session within one loop turn, even with a send
+//!   pending.
+//!
+//! `PeerSession::accepting` is not consulted: holding back a `Have` would hold
+//! back the `Want`s queued behind it on the same channel, and two peers each
+//! doing that could deadlock. A `Have` over the session's bound is dropped
+//! and counted by the session and is advertised again on the peer's next
+//! refresh.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{mpsc, watch};
+
+use super::frame::Frame;
+use super::replicate::{Action, Event, PeerSession, ReplicateConfig};
+use crate::store_port::{PeerRef, PortError, PutOutcome, StorePort};
+
+/// Count: the store was unavailable and the call was repeated.
+pub const TOKEN_STORE_UNAVAILABLE: &str = "mesh_driver_store_unavailable";
+/// Count: the store reported corruption and the task ended.
+pub const TOKEN_STORE_CORRUPT: &str = "mesh_driver_store_corrupt";
+
+/// The longest wait between repeats of an unavailable store call.
+const MAX_STORE_BACKOFF_MS: u64 = 5_000;
+/// Feed reads are held back while the outbox holds this many frames.
+const OUTBOX_HIGH: usize = 256;
+
+/// A source of time, in milliseconds.
+pub trait Clock: Send + Sync {
+    /// The current time in milliseconds. It never goes backwards.
+    fn now_ms(&self) -> u64;
+}
+
+/// Time since this clock was made, from the monotonic system clock.
+#[derive(Debug)]
+pub struct SystemClock {
+    start: Instant,
+}
+
+impl SystemClock {
+    /// A clock that reads zero now.
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// A clock the caller moves by hand.
+#[derive(Debug, Default)]
+pub struct ManualClock(AtomicU64);
+
+impl ManualClock {
+    /// A clock reading `ms`.
+    pub fn new(ms: u64) -> Self {
+        Self(AtomicU64::new(ms))
+    }
+
+    /// Move the clock forward by `ms`.
+    pub fn advance(&self, ms: u64) {
+        self.0.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A wake that fires when the store admits a statement. Share one per node:
+/// every peer session on the node subscribes to it, so a row admitted by one
+/// session wakes the others.
+#[derive(Debug)]
+pub struct AdmittedWake {
+    tx: watch::Sender<u64>,
+}
+
+impl AdmittedWake {
+    /// A wake that has fired no times.
+    pub fn new() -> Self {
+        Self {
+            tx: watch::Sender::new(0),
+        }
+    }
+
+    /// Fire the wake once.
+    pub fn bump(&self) {
+        self.tx.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// A receiver for the wake, to pass to `run_peer` as `changed`.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+
+    /// How many times the wake has fired.
+    pub fn count(&self) -> u64 {
+        *self.tx.borrow()
+    }
+}
+
+impl Default for AdmittedWake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Named counters. The surviving telemetry module has no per-token counter
+/// hook, so the driver keeps its own and exposes a snapshot.
+#[derive(Debug, Default)]
+pub struct Counters {
+    inner: Mutex<BTreeMap<&'static str, u64>>,
+}
+
+impl Counters {
+    /// Add one to `token`.
+    pub fn add(&self, token: &'static str) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = g.entry(token).or_insert(0);
+        *n = n.saturating_add(1);
+    }
+
+    /// The count for `token`.
+    pub fn get(&self, token: &str) -> u64 {
+        self.snapshot().get(token).copied().unwrap_or(0)
+    }
+
+    /// Every counter now.
+    pub fn snapshot(&self) -> BTreeMap<&'static str, u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// An attributed link as a pair of channels of decoded frames.
+#[derive(Debug)]
+pub struct PeerChannels {
+    /// The peer on the other end.
+    pub peer: PeerRef,
+    /// Frames from the peer. Closing it means the link is down.
+    pub frames_in: mpsc::Receiver<Frame>,
+    /// Frames to the peer.
+    pub frames_out: mpsc::Sender<Frame>,
+}
+
+/// Settings for [`run_peer`].
+#[derive(Debug, Clone)]
+pub struct DriverConfig {
+    /// The session's limits and timings.
+    pub replicate: ReplicateConfig,
+    /// How often the session is ticked, in milliseconds.
+    pub tick_ms: u64,
+    /// The first wait before repeating an unavailable store call, in
+    /// milliseconds. It doubles up to 5 s.
+    pub store_retry_ms: u64,
+    /// Where the session's and the driver's counts go.
+    pub counters: Arc<Counters>,
+}
+
+impl Default for DriverConfig {
+    fn default() -> Self {
+        Self {
+            replicate: ReplicateConfig::default(),
+            tick_ms: 250,
+            store_retry_ms: 500,
+            counters: Arc::new(Counters::default()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Shutdown,
+    Closed,
+    Corrupt,
+}
+
+/// What a store call needs besides the session.
+struct Ctx {
+    store: Arc<dyn StorePort>,
+    peer: PeerRef,
+    counters: Arc<Counters>,
+    retry_ms: u64,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl Ctx {
+    /// Run a store call, repeating it while the store is unavailable.
+    async fn retry<T, F, Fut>(&self, mut f: F) -> Result<T, Stop>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, PortError>>,
+    {
+        let mut wait = self.retry_ms.max(1);
+        loop {
+            match f().await {
+                Ok(v) => return Ok(v),
+                Err(PortError::Corrupt(_)) => {
+                    self.counters.add(TOKEN_STORE_CORRUPT);
+                    return Err(Stop::Corrupt);
+                }
+                Err(PortError::Unavailable(_)) => {
+                    self.counters.add(TOKEN_STORE_UNAVAILABLE);
+                    let mut sd = self.shutdown.clone();
+                    if *sd.borrow() {
+                        return Err(Stop::Shutdown);
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_millis(wait)) => {}
+                        r = sd.changed() => {
+                            if r.is_ok() && *sd.borrow() {
+                                return Err(Stop::Shutdown);
+                            }
+                        }
+                    }
+                    wait = wait.saturating_mul(2).min(MAX_STORE_BACKOFF_MS);
+                }
+            }
+        }
+    }
+}
+
+struct Driver {
+    session: PeerSession,
+    ctx: Ctx,
+    admitted: Arc<AdmittedWake>,
+    outbox: VecDeque<Frame>,
+    held_read: Option<(Option<crate::store_port::Cursor>, usize)>,
+}
+
+impl Driver {
+    /// Feed one event and carry out everything it sets going, in order.
+    async fn handle(&mut self, ev: Event<'_>) -> Result<(), Stop> {
+        let mut queue: VecDeque<Action> = self.session.on(ev).into();
+        while let Some(act) = queue.pop_front() {
+            for follow in self.execute(act).await? {
+                queue.extend(self.session.on(follow));
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute(&mut self, act: Action) -> Result<Vec<Event<'static>>, Stop> {
+        let store = Arc::clone(&self.ctx.store);
+        let s = &*store;
+        let peer = self.ctx.peer.clone();
+        match act {
+            Action::Send(f) => {
+                self.outbox.push_back(f);
+                Ok(Vec::new())
+            }
+            Action::Count { token } => {
+                self.ctx.counters.add(token);
+                Ok(Vec::new())
+            }
+            Action::WakeAt { .. } => Ok(Vec::new()),
+            Action::ReadFeed { cursor, limit } => {
+                if self.outbox.len() >= OUTBOX_HIGH {
+                    self.held_read = Some((cursor, limit));
+                    return Ok(Vec::new());
+                }
+                self.read_feed(cursor, limit).await.map(|e| vec![e])
+            }
+            Action::AskMayReceive {
+                statement_id,
+                row_id,
+            } => {
+                let answer = self
+                    .ctx
+                    .retry(|| s.may_receive(&peer, &statement_id))
+                    .await?;
+                Ok(vec![Event::MayReceive {
+                    statement_id,
+                    row_id,
+                    answer,
+                }])
+            }
+            Action::Has { statement_id } => {
+                let has = self.ctx.retry(|| s.has(&statement_id)).await?;
+                Ok(vec![Event::Held { statement_id, has }])
+            }
+            Action::Get { statement_id } => {
+                let found = self.ctx.retry(|| s.get(&statement_id)).await?;
+                Ok(vec![Event::Statement {
+                    statement_id,
+                    found,
+                }])
+            }
+            Action::Apply {
+                row_id,
+                statement_id,
+                bytes,
+            } => {
+                let outcome = self
+                    .ctx
+                    .retry(|| s.apply(&peer, Arc::clone(&bytes), row_id))
+                    .await?;
+                let admitted = matches!(outcome, PutOutcome::Admitted);
+                let mut events = vec![Event::Applied {
+                    statement_id,
+                    outcome,
+                }];
+                if admitted {
+                    self.admitted.bump();
+                    events.push(Event::StoreChanged);
+                }
+                Ok(events)
+            }
+        }
+    }
+
+    async fn read_feed(
+        &self,
+        cursor: Option<crate::store_port::Cursor>,
+        limit: usize,
+    ) -> Result<Event<'static>, Stop> {
+        let s = &*self.ctx.store;
+        let page = self.ctx.retry(|| s.since(cursor, limit)).await?;
+        Ok(Event::FeedPage {
+            items: page.items,
+            more: page.more,
+        })
+    }
+
+    async fn run(
+        mut self,
+        mut frames_in: mpsc::Receiver<Frame>,
+        frames_out: mpsc::Sender<Frame>,
+        mut changed: watch::Receiver<u64>,
+        clock: Arc<dyn Clock>,
+        tick_ms: u64,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> PeerSession {
+        let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms.max(1)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut shutdown_gone = false;
+        let mut changed_gone = false;
+        let mut dirty = false;
+        let started = self
+            .handle(Event::LinkUp {
+                now_ms: clock.now_ms(),
+            })
+            .await;
+        let mut stop = started.err();
+        while stop.is_none() {
+            tokio::select! {
+                biased;
+                r = shutdown.changed(), if !shutdown_gone => {
+                    match r {
+                        Ok(()) if *shutdown.borrow() => stop = Some(Stop::Shutdown),
+                        Ok(()) => {}
+                        Err(_) => shutdown_gone = true,
+                    }
+                }
+                permit = frames_out.reserve(), if !self.outbox.is_empty() => {
+                    match (permit, self.outbox.pop_front()) {
+                        (Ok(p), Some(f)) => p.send(f),
+                        (Err(_), _) => stop = Some(Stop::Closed),
+                        (Ok(_), None) => {}
+                    }
+                }
+                f = frames_in.recv() => {
+                    match f {
+                        Some(f) => {
+                            let now_ms = clock.now_ms();
+                            stop = self.handle(Event::Frame { frame: &f, now_ms }).await.err();
+                        }
+                        None => stop = Some(Stop::Closed),
+                    }
+                }
+                r = changed.changed(), if !changed_gone => {
+                    match r {
+                        Ok(()) => dirty = true,
+                        Err(_) => changed_gone = true,
+                    }
+                }
+                _ = ticker.tick() => {
+                    let now_ms = clock.now_ms();
+                    stop = self.handle(Event::Tick { now_ms }).await.err();
+                }
+            }
+            if stop.is_some() {
+                break;
+            }
+            if dirty {
+                dirty = false;
+                stop = self.handle(Event::StoreChanged).await.err();
+            }
+            if stop.is_none() && self.outbox.len() < OUTBOX_HIGH {
+                if let Some((cursor, limit)) = self.held_read.take() {
+                    stop = match self.read_feed(cursor, limit).await {
+                        Ok(ev) => self.handle(ev).await.err(),
+                        Err(e) => Some(e),
+                    };
+                }
+            }
+        }
+        // The link is down for this session; keep its cursor and retry sets.
+        let _ = self.session.on(Event::LinkDown);
+        self.session
+    }
+}
+
+/// Run one peer's replication session until `frames_in` closes, `shutdown`
+/// fires, `frames_out` closes, or the store reports corruption. Returns the
+/// session in its link-down state: pass it back as `resume` for the next link
+/// to the same peer so it keeps its cursor and retry sets.
+///
+/// `changed` should be a subscription to the node's [`AdmittedWake`] (or any
+/// watch that fires when the store gains a row or an audience changes).
+/// Changes that arrive while the task is busy become one `StoreChanged`.
+/// `shutdown` fires when its value becomes true. If its sender is dropped it
+/// can no longer fire.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_peer(
+    ch: PeerChannels,
+    store: Arc<dyn StorePort>,
+    changed: watch::Receiver<u64>,
+    admitted: Arc<AdmittedWake>,
+    clock: Arc<dyn Clock>,
+    cfg: DriverConfig,
+    resume: Option<PeerSession>,
+    shutdown: watch::Receiver<bool>,
+) -> PeerSession {
+    let PeerChannels {
+        peer,
+        frames_in,
+        frames_out,
+    } = ch;
+    let counters = Arc::clone(&cfg.counters);
+    let session = resume
+        .filter(|s| *s.peer() == peer)
+        .unwrap_or_else(|| PeerSession::new(peer.clone(), cfg.replicate.clone()));
+    let driver = Driver {
+        session,
+        ctx: Ctx {
+            store,
+            peer,
+            counters,
+            retry_ms: cfg.store_retry_ms,
+            shutdown: shutdown.clone(),
+        },
+        admitted,
+        outbox: VecDeque::new(),
+        held_read: None,
+    };
+    driver
+        .run(frames_in, frames_out, changed, clock, cfg.tick_ms, shutdown)
+        .await
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines
+)]
+mod tests {
+    use super::*;
+    use crate::mesh::replicate::TOKEN_ROW_REFUSED;
+    use crate::store_port::mem::{IdRule, MemStore};
+    use crate::store_port::{
+        Audience, Cursor, MayReceive, NodeRoute, Page, RowId, Statement, StatementId, StorePort,
+    };
+    use async_trait::async_trait;
+    use std::collections::BTreeSet;
+    use tokio::task::JoinHandle;
+
+    fn fast() -> ReplicateConfig {
+        ReplicateConfig {
+            readvertise_ms: 200,
+            want_timeout_ms: 300,
+            waiting_retry_ms: 20,
+            min_retry_ms: 10,
+            max_retry_ms: 50,
+            ..ReplicateConfig::default()
+        }
+    }
+
+    fn dcfg() -> DriverConfig {
+        DriverConfig {
+            replicate: fast(),
+            tick_ms: 5,
+            store_retry_ms: 2,
+            counters: Arc::new(Counters::default()),
+        }
+    }
+
+    struct Node {
+        peer: PeerRef,
+        mem: Arc<MemStore>,
+        port: Arc<dyn StorePort>,
+        wake: Arc<AdmittedWake>,
+        counters: Arc<Counters>,
+    }
+
+    fn node(name: &str) -> Node {
+        let mem = Arc::new(MemStore::new(IdRule::Sha256));
+        Node {
+            peer: PeerRef::new(name),
+            port: mem.clone(),
+            mem,
+            wake: Arc::new(AdmittedWake::new()),
+            counters: Arc::new(Counters::default()),
+        }
+    }
+
+    impl Node {
+        fn put(&self, bytes: &[u8]) -> (StatementId, RowId) {
+            let ids = self.mem.ids_for(bytes).unwrap();
+            futures::executor::block_on(self.mem.put(Arc::from(bytes), None)).unwrap();
+            self.wake.bump();
+            ids
+        }
+
+        fn ids(&self) -> BTreeSet<StatementId> {
+            futures::executor::block_on(self.mem.since(None, 100_000))
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.statement_id)
+                .collect()
+        }
+    }
+
+    type Log = Arc<Mutex<Vec<(PeerRef, Frame)>>>;
+
+    fn log() -> Log {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
+    /// A relay that records every frame it carries (with its destination).
+    fn relay(
+        mut rx: mpsc::Receiver<Frame>,
+        tx: mpsc::Sender<Frame>,
+        to: PeerRef,
+        log: Log,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                log.lock().unwrap().push((to.clone(), f.clone()));
+                if tx.send(f).await.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    struct Link {
+        a: JoinHandle<PeerSession>,
+        b: JoinHandle<PeerSession>,
+        stop: watch::Sender<bool>,
+    }
+
+    /// Run both ends of a link. With `log`, frames pass through a recording
+    /// relay; without it the two tasks are joined by the channels directly.
+    fn connect(
+        a: &Node,
+        b: &Node,
+        cap: usize,
+        log: Option<&Log>,
+        resume: (Option<PeerSession>, Option<PeerSession>),
+    ) -> Link {
+        let (a_tx, a_rx) = mpsc::channel(cap);
+        let (b_tx, b_rx) = mpsc::channel(cap);
+        let (a_in, b_in);
+        let (a_out, b_out);
+        if let Some(log) = log {
+            let (ra_tx, ra_rx) = mpsc::channel(cap);
+            let (rb_tx, rb_rx) = mpsc::channel(cap);
+            relay(a_rx, ra_tx, b.peer.clone(), Arc::clone(log));
+            relay(b_rx, rb_tx, a.peer.clone(), Arc::clone(log));
+            a_in = rb_rx;
+            b_in = ra_rx;
+            a_out = a_tx;
+            b_out = b_tx;
+        } else {
+            a_in = b_rx;
+            b_in = a_rx;
+            a_out = a_tx;
+            b_out = b_tx;
+        }
+        let (stop, stop_rx) = watch::channel(false);
+        let start = |me: &Node, other: &Node, frames_in, frames_out, resume| {
+            let cfg = DriverConfig {
+                counters: Arc::clone(&me.counters),
+                ..dcfg()
+            };
+            tokio::spawn(run_peer(
+                PeerChannels {
+                    peer: other.peer.clone(),
+                    frames_in,
+                    frames_out,
+                },
+                Arc::clone(&me.port),
+                me.wake.subscribe(),
+                Arc::clone(&me.wake),
+                Arc::new(SystemClock::new()),
+                cfg,
+                resume,
+                stop_rx.clone(),
+            ))
+        };
+        let (ra, rb) = resume;
+        Link {
+            a: start(a, b, a_in, a_out, ra),
+            b: start(b, a, b_in, b_out, rb),
+            stop,
+        }
+    }
+
+    async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        for _ in 0..2_000 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn rows_in(log: &Log, id: StatementId) -> usize {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, f)| matches!(f, Frame::Row { statement_id, .. } if statement_id.0 == id.0))
+            .count()
+    }
+
+    /// Catches a driver that does not execute actions, or feeds answers back
+    /// out of order. Spec: Converges, through real tasks and channels.
+    #[tokio::test]
+    async fn two_nodes_converge_through_real_tasks() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        for i in 0..20u8 {
+            a.put(&[b'a', i, 1]);
+            b.put(&[b'b', i, 2]);
+        }
+        let link = connect(&a, &b, 8, None, (None, None));
+        until("convergence", || a.ids().len() == 40 && b.ids().len() == 40).await;
+        assert_eq!(a.ids(), b.ids());
+        link.stop.send(true).unwrap();
+        link.a.await.unwrap();
+        link.b.await.unwrap();
+    }
+
+    /// Catches a node that cannot relay, and a row that reaches a node its
+    /// audience excludes by way of a middle node.
+    /// Spec: NoRowSentOutsideItsAudience (B never held it, so B cannot serve it).
+    #[tokio::test]
+    async fn three_nodes_in_a_line_relay_and_keep_a_narrow_row_from_the_far_end() {
+        let (a, b, c) = (node("urn:a"), node("urn:b"), node("urn:c"));
+        let lg = log();
+        let (open, _) = a.put(b"open row");
+        let (secret, secret_row) = a.put(b"row for c only");
+        a.mem
+            .set_audience(secret_row, Audience::Keys(BTreeSet::from([c.peer.clone()])));
+        let l1 = connect(&a, &b, 4, Some(&lg), (None, None));
+        let l2 = connect(&b, &c, 4, Some(&lg), (None, None));
+        until("open row at C", || c.ids().contains(&open)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(b.ids().contains(&open));
+        assert!(!b.ids().contains(&secret));
+        assert!(!c.ids().contains(&secret));
+        let to_c = lg
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(to, _)| *to == c.peer)
+            .count();
+        assert!(to_c > 0);
+        let named = lg.lock().unwrap().iter().any(|(to, f)| {
+            *to == c.peer
+                && match f {
+                    Frame::Have { ids } | Frame::Want { ids } | Frame::Miss { ids, .. } => {
+                        ids.iter().any(|i| i.0 == secret.0)
+                    }
+                    Frame::Row { statement_id, .. } => statement_id.0 == secret.0,
+                    _ => false,
+                }
+        });
+        assert!(!named);
+        for l in [l1, l2] {
+            l.stop.send(true).unwrap();
+            l.a.await.unwrap();
+            l.b.await.unwrap();
+        }
+    }
+
+    /// A store that fails its first `fail_first` calls of each kind, or
+    /// reports corruption on one kind.
+    struct Flaky {
+        inner: Arc<MemStore>,
+        fail_first: u32,
+        seen: Mutex<BTreeMap<&'static str, u32>>,
+        corrupt_on: Option<&'static str>,
+    }
+
+    impl Flaky {
+        fn gate(&self, kind: &'static str) -> Result<(), PortError> {
+            if self.corrupt_on == Some(kind) {
+                return Err(PortError::Corrupt("test".into()));
+            }
+            let mut g = self.seen.lock().unwrap();
+            let n = g.entry(kind).or_insert(0);
+            if *n < self.fail_first {
+                *n += 1;
+                return Err(PortError::Unavailable("busy".into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl StorePort for Flaky {
+        async fn put(
+            &self,
+            statement: Arc<[u8]>,
+            offered_row_id: Option<RowId>,
+        ) -> Result<crate::store_port::PutOutcome, PortError> {
+            self.inner.put(statement, offered_row_id).await
+        }
+        async fn apply(
+            &self,
+            from: &PeerRef,
+            statement: Arc<[u8]>,
+            offered_row_id: RowId,
+        ) -> Result<crate::store_port::PutOutcome, PortError> {
+            self.gate("apply")?;
+            self.inner.apply(from, statement, offered_row_id).await
+        }
+        async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError> {
+            self.gate("get")?;
+            self.inner.get(id).await
+        }
+        async fn has(&self, id: &StatementId) -> Result<bool, PortError> {
+            self.gate("has")?;
+            self.inner.has(id).await
+        }
+        async fn statements_of(&self, row: &RowId) -> Result<Vec<StatementId>, PortError> {
+            self.inner.statements_of(row).await
+        }
+        async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError> {
+            self.gate("since")?;
+            self.inner.since(cursor, limit).await
+        }
+        async fn held_reason(
+            &self,
+            row: &RowId,
+        ) -> Result<Option<crate::store_port::WaitKind>, PortError> {
+            self.inner.held_reason(row).await
+        }
+        async fn may_receive(
+            &self,
+            peer: &PeerRef,
+            id: &StatementId,
+        ) -> Result<MayReceive, PortError> {
+            self.gate("may_receive")?;
+            self.inner.may_receive(peer, id).await
+        }
+        async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError> {
+            self.inner.audience(id).await
+        }
+        async fn id_of(&self, bytes: &[u8]) -> Result<Option<(StatementId, RowId)>, PortError> {
+            self.inner.id_of(bytes).await
+        }
+        async fn node_route(&self, node: &PeerRef) -> Result<Option<NodeRoute>, PortError> {
+            self.inner.node_route(node).await
+        }
+        async fn routes_changed_since(
+            &self,
+            cursor: Option<Cursor>,
+            limit: usize,
+        ) -> Result<(Vec<PeerRef>, Option<Cursor>), PortError> {
+            self.inner.routes_changed_since(cursor, limit).await
+        }
+    }
+
+    fn flaky(n: &mut Node, fail_first: u32, corrupt_on: Option<&'static str>) {
+        n.port = Arc::new(Flaky {
+            inner: Arc::clone(&n.mem),
+            fail_first,
+            seen: Mutex::new(BTreeMap::new()),
+            corrupt_on,
+        });
+    }
+
+    /// Catches a driver that feeds a store failure to the session as an
+    /// answer (a No, a refusal, a miss) instead of waiting and repeating.
+    /// Spec: NoRefusalBookedForAWait (a store that cannot answer is not a No).
+    #[tokio::test]
+    async fn a_store_that_is_unavailable_at_first_still_converges_and_books_no_refusal() {
+        let (mut a, mut b) = (node("urn:a"), node("urn:b"));
+        flaky(&mut a, 3, None);
+        flaky(&mut b, 3, None);
+        for i in 0..6u8 {
+            a.put(&[b'a', i, 1]);
+            b.put(&[b'b', i, 2]);
+        }
+        let link = connect(&a, &b, 8, None, (None, None));
+        until("convergence", || a.ids().len() == 12 && b.ids().len() == 12).await;
+        assert!(a.counters.get(TOKEN_STORE_UNAVAILABLE) >= 5 * 3 - 5);
+        assert!(b.counters.get(TOKEN_STORE_UNAVAILABLE) >= 3);
+        for n in [&a, &b] {
+            assert_eq!(n.counters.get(TOKEN_ROW_REFUSED), 0);
+            assert_eq!(n.mem.counters().refused, 0);
+        }
+        link.stop.send(true).unwrap();
+        link.a.await.unwrap();
+        link.b.await.unwrap();
+    }
+
+    /// Catches a driver that carries on past corruption, or loses the session.
+    #[tokio::test]
+    async fn a_corrupt_store_ends_the_task_and_returns_the_session() {
+        let (mut a, b) = (node("urn:a"), node("urn:b"));
+        flaky(&mut a, 0, Some("since"));
+        a.put(b"x");
+        let (_tx_in, rx_in) = mpsc::channel(1);
+        let (tx_out, _rx_out) = mpsc::channel(1);
+        let (_stop, stop_rx) = watch::channel(false);
+        let cfg = DriverConfig {
+            counters: Arc::clone(&a.counters),
+            ..dcfg()
+        };
+        let s = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_peer(
+                PeerChannels {
+                    peer: b.peer.clone(),
+                    frames_in: rx_in,
+                    frames_out: tx_out,
+                },
+                Arc::clone(&a.port),
+                a.wake.subscribe(),
+                Arc::clone(&a.wake),
+                Arc::new(SystemClock::new()),
+                cfg,
+                None,
+                stop_rx,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*s.peer(), b.peer);
+        assert_eq!(a.counters.get(TOKEN_STORE_CORRUPT), 1);
+    }
+
+    /// Catches a driver that blocks on its own send while its peer blocks on
+    /// the same, so neither reads. Capacity-1 channels, 200 rows each way.
+    /// Spec: Converges (liveness under back-pressure).
+    #[tokio::test]
+    async fn two_peers_blocked_on_each_other_with_capacity_one_channels_do_not_deadlock() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        for i in 0..200u8 {
+            a.put(&[b'a', i, 1, 1]);
+            b.put(&[b'b', i, 2, 2]);
+        }
+        let link = connect(&a, &b, 1, None, (None, None));
+        let done = tokio::time::timeout(Duration::from_secs(30), async {
+            until("convergence", || {
+                a.ids().len() == 400 && b.ids().len() == 400
+            })
+            .await;
+        })
+        .await;
+        assert!(
+            done.is_ok(),
+            "deadlock: a has {}, b has {}",
+            a.ids().len(),
+            b.ids().len()
+        );
+        link.stop.send(true).unwrap();
+        link.a.await.unwrap();
+        link.b.await.unwrap();
+    }
+
+    /// Catches a shutdown that waits for a blocked send.
+    #[tokio::test]
+    async fn shutdown_returns_promptly_even_with_a_send_blocked() {
+        let a = node("urn:a");
+        for i in 0..200u8 {
+            a.put(&[b'a', i, 1]);
+        }
+        let (_tx_in, rx_in) = mpsc::channel(1);
+        // Nobody reads this: after one frame the channel is full.
+        let (tx_out, rx_out) = mpsc::channel(1);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: PeerRef::new("urn:b"),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&a.port),
+            a.wake.subscribe(),
+            Arc::clone(&a.wake),
+            Arc::new(SystemClock::new()),
+            dcfg(),
+            None,
+            stop_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(rx_out.len(), 1);
+        stop.send(true).unwrap();
+        let s = tokio::time::timeout(Duration::from_secs(1), h)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.in_flight(), 0);
+    }
+
+    /// Catches a driver that returns a session that has forgotten its place,
+    /// so a new link to the same peer re-sends rows the peer already holds.
+    /// Spec: Converges across a link break; rows are sent once.
+    #[tokio::test]
+    async fn a_resumed_session_does_not_resend_rows_the_peer_already_holds() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        let lg = log();
+        let mut ids = Vec::new();
+        for i in 0..10u8 {
+            ids.push(a.put(&[b'r', i, 3]).0);
+        }
+        let l1 = connect(&a, &b, 4, Some(&lg), (None, None));
+        until("first link", || b.ids().len() == 10).await;
+        l1.stop.send(true).unwrap();
+        let sa = l1.a.await.unwrap();
+        let sb = l1.b.await.unwrap();
+        ids.push(a.put(b"after the break").0);
+        let l2 = connect(&a, &b, 4, Some(&lg), (Some(sa), Some(sb)));
+        until("second link", || b.ids().len() == 11).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for id in ids {
+            assert_eq!(rows_in(&lg, id), 1, "{id}");
+        }
+        l2.stop.send(true).unwrap();
+        l2.a.await.unwrap();
+        l2.b.await.unwrap();
+    }
+
+    /// Catches a task that outlives its link.
+    #[tokio::test]
+    async fn closing_the_inbound_channel_ends_the_task() {
+        let a = node("urn:a");
+        let (tx_in, rx_in) = mpsc::channel(1);
+        let (tx_out, _rx_out) = mpsc::channel(8);
+        let (_stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: PeerRef::new("urn:b"),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&a.port),
+            a.wake.subscribe(),
+            Arc::clone(&a.wake),
+            Arc::new(SystemClock::new()),
+            dcfg(),
+            None,
+            stop_rx,
+        ));
+        drop(tx_in);
+        tokio::time::timeout(Duration::from_secs(1), h)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn want_for(rx: &mut mpsc::Receiver<Frame>, id: StatementId) {
+        loop {
+            let f = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(&f, Frame::Want { ids } if ids.iter().any(|i| i.0 == id.0)) {
+                return;
+            }
+        }
+    }
+
+    /// Catches a wake that fires for a row the store already held, or that
+    /// misses an admission. A scripted peer plays the other end.
+    #[tokio::test]
+    async fn the_admitted_wake_fires_once_per_admitted_statement_and_not_for_already_held() {
+        use crate::mesh::frame::{RowId as WRow, StatementId as WStmt};
+        let a = node("urn:a");
+        let (tx_in, rx_in) = mpsc::channel(8);
+        let (tx_out, mut rx_out) = mpsc::channel(64);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: PeerRef::new("urn:b"),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&a.port),
+            a.wake.subscribe(),
+            Arc::clone(&a.wake),
+            Arc::new(SystemClock::new()),
+            dcfg(),
+            None,
+            stop_rx,
+        ));
+        let x: &[u8] = b"row x";
+        let y: &[u8] = b"row y";
+        let (xs, xr) = a.mem.ids_for(x).unwrap();
+        let (ys, yr) = a.mem.ids_for(y).unwrap();
+        // X: the peer offers it, then the host stores it before the row lands.
+        tx_in
+            .send(Frame::Have {
+                ids: vec![WStmt(xs.0)],
+            })
+            .await
+            .unwrap();
+        want_for(&mut rx_out, xs).await;
+        futures::executor::block_on(a.mem.put(Arc::from(x), None)).unwrap();
+        let base = a.wake.count();
+        tx_in
+            .send(Frame::Row {
+                row_id: WRow(xr.0),
+                statement_id: WStmt(xs.0),
+                statement: Arc::from(x),
+            })
+            .await
+            .unwrap();
+        // Y: wanted and admitted.
+        tx_in
+            .send(Frame::Have {
+                ids: vec![WStmt(ys.0)],
+            })
+            .await
+            .unwrap();
+        want_for(&mut rx_out, ys).await;
+        tx_in
+            .send(Frame::Row {
+                row_id: WRow(yr.0),
+                statement_id: WStmt(ys.0),
+                statement: Arc::from(y),
+            })
+            .await
+            .unwrap();
+        until("y admitted", || a.ids().contains(&ys)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(a.mem.counters().already_held, 1);
+        assert_eq!(a.wake.count() - base, 1);
+        stop.send(true).unwrap();
+        h.await.unwrap();
+    }
+
+    /// Catches a wake that fires for a statement the store did not keep.
+    #[tokio::test]
+    async fn the_admitted_wake_does_not_fire_for_a_waiting_outcome() {
+        use crate::mesh::frame::{RowId as WRow, StatementId as WStmt};
+        let a = node("urn:a");
+        let x: &[u8] = b"row that waits";
+        let (xs, xr) = a.mem.ids_for(x).unwrap();
+        a.mem
+            .wait_until(xr, crate::store_port::WaitKind::MissingRow(RowId([7; 32])));
+        let (tx_in, rx_in) = mpsc::channel(8);
+        let (tx_out, mut rx_out) = mpsc::channel(64);
+        let (stop, stop_rx) = watch::channel(false);
+        let h = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: PeerRef::new("urn:b"),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&a.port),
+            a.wake.subscribe(),
+            Arc::clone(&a.wake),
+            Arc::new(SystemClock::new()),
+            dcfg(),
+            None,
+            stop_rx,
+        ));
+        tx_in
+            .send(Frame::Have {
+                ids: vec![WStmt(xs.0)],
+            })
+            .await
+            .unwrap();
+        want_for(&mut rx_out, xs).await;
+        tx_in
+            .send(Frame::Row {
+                row_id: WRow(xr.0),
+                statement_id: WStmt(xs.0),
+                statement: Arc::from(x),
+            })
+            .await
+            .unwrap();
+        until("waiting answered", || a.mem.counters().waiting >= 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(a.wake.count(), 0);
+        assert!(a.ids().is_empty());
+        stop.send(true).unwrap();
+        h.await.unwrap();
+    }
+}

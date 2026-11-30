@@ -169,6 +169,12 @@ pub enum PutOutcome {
         /// What the row waits for.
         waiting_on: WaitKind,
     },
+    /// Not kept. The store is waiting for something it does not hold; offer
+    /// the statement again later. Never a refusal.
+    Waiting {
+        /// What the store waits for.
+        on: WaitKind,
+    },
     /// The store will not keep the statement.
     Refused {
         /// The store's name for the refusal.

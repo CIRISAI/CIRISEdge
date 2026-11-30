@@ -5,10 +5,12 @@
 //! opaque bytes; nothing in this module looks inside one.
 
 pub mod dialer;
+pub mod driver;
 pub mod frame;
 pub mod handshake;
 pub mod keys;
 pub mod link;
+pub mod replicate;
 pub mod request;
 #[cfg(feature = "transport-reticulum")]
 pub mod rns;
