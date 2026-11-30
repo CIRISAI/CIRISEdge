@@ -1,0 +1,13 @@
+scope address known answer (H-R1), room-key model
+label: CEG-scope-dest/1
+room key (ikm, 32 bytes): 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+room: room-kat
+minter: minter-kat
+epoch: 7
+node_ref: node-kat
+info (cde array [label, room, minter, epoch]): 84704345472d73636f70652d646573742f3168726f6f6d2d6b61746a6d696e7465722d6b617407
+S = HKDF-SHA256(ikm=key, salt=empty, info=info, 32): 2854aee9427fdaefe6d888ba2a6c0c941bab64b258490b6d3dd3c7474682ceb3
+K_destination = HKDF-SHA256-Expand(prk=S, info="ciris-edge/scope-privacy/destination/v1", 32): d80235e5824f5b0c34160d65d8d99ac8b9f0dd8794a760d65f83fb413396e0dc
+derive_destination info (label || u32be len || node_ref): 63697269732d656467652f73636f70652d707269766163792f64657374696e6174696f6e2f7631000000086e6f64652d6b6174
+address = HKDF-SHA3-256(ikm=K_destination, salt=empty, info, 16): 8571438b514c34c3a37a9d89a245f3df
+computed independently in Python (hmac/hashlib, hand-built CBOR)
