@@ -391,3 +391,14 @@ def register(add, B, S):
             for name, setups in (("lo", "{1, 2}"), ("ph", "{2, 3, 4}")):
                 add(f"SL2-{v}-ra{ra}-{name}", "LinkPath", dict(Variant=S(v), RaceAfter=ra, NoPath=20, Setups=setups, H=26),
                     invs=["TypeOK", "LegsUpWithin1s", "NoWastedLink", "ReachStuck"])
+    # ------------------------------------------------- 47.0: RowCarrier.tla (ceg-row/2 carried as received)
+    for v in ("reencode", "wrap", "firstwins", "detached", "spec"):
+        add(f"RC-{v}", "RowCarrier", dict(Variant=S(v), Frags=2, MaxSends=2),
+            invs=["TypeOK", "BytesUnchanged", "NoSecondSignature", "DedupByIdNeverDropsADifferentHeaderSilently",
+                  "DisclosureTravelsWithItsStatement", "ReachRelayed", "ReachVariantHeader", "ReachDup",
+                  "ReachDisclosure"])
+    # ------------------------------------------------- 47.0: Replication.tla (advertise / want / fetch / door)
+    for v in ("bookwait", "derive", "spec"):
+        add(f"RX-{v}", "Replication", dict(Variant=S(v), Rows='{"r1", "r2", "r3"}', Retry=2, MaxLoss=1, H=9),
+            invs=["TypeOK", "NoRowSentOutsideItsAudience", "NoRefusalBookedForAWait", "EveryWaitingIsRetried",
+                  "Converges", "ReachRowSent", "ReachWaiting"])
