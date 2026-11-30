@@ -7,6 +7,7 @@
 pub mod dialer;
 pub mod frame;
 pub mod handshake;
+pub mod join_proof;
 pub mod keys;
 pub mod link;
 pub mod request;
