@@ -44,12 +44,30 @@ There is no existing mesh to stay compatible with. No older peer exists.
 
 ## 3. In and out
 
+**The critical path and day one, as the server and the Constitution agreed them (2026-11-29).**
+The test for "on the path": would getting it wrong force another mesh wipe? Order: kernel 0.5.1,
+then a persist v62 candidate on it, then edge 47 on that candidate, then server 0.6, then the
+ceremony and persist v62.1, then the agent and the client. Persist's doors come in this order:
+key records and the self roster; owner binding; the trust-root lane; group roster and
+membership; private-room rows; content rows and key grants; accord rows (the halt).
+
+Day one is: claim (identity, key record, self roster, add or evict a device); own (owner
+binding); trust (genesis, accept the root, the halt end to end); announce and first contact;
+rooms (found a private room, invite, accept, admit, remove, leave; the public room's open door);
+chat (content rows, replies, key grants, re-key on removal); files on those same rows. Not day
+one: calls, moderator election, polls, purge, the anonymous tier, root grants.
+
+So for edge: **rooms, chat and small files are in 47.0; calls are not.** The table below is
+edge's reading of that.
+
 | | In 47.0 | Out of 47.0 |
 |---|---|---|
 | Transport | Reticulum over leviculum; the per-link seal and its keying; attribution; route rows; direct links as they are | The HTTP transport (it carries the JSON envelope) |
 | Rows | The row carrier; replication by the store's audience answer; durable send of own rows | The signed JSON envelope and typed-message dispatch built on it; edge's selectors |
-| Calls | Kept compiling if cheap, behind a feature that is off by default; candidate A's fixes are in the tree | Anything a call needs that the store cannot serve yet |
-| Blobs | — | The blob swarm (47.x) |
+| Rooms and chat | A room's rows and key grants carried and replicated like any row; the room key reaching each member; re-key on removal; replies; a file small enough to ride rows | Whatever of the room machinery exists only for calls |
+| First contact | Announce, rooting a peer, the stranger's door, the halt carried first | — |
+| Calls | Kept compiling if cheap; candidate A's fixes are in the tree; the budget controller fix follows 47.0 | Not gated, not day one |
+| Blobs | — | The blob swarm (47.x); large files |
 | Privacy tiers | Link shaping only as far as a link needs it to key | The onion tier (47.1); the shaped tier's carriage rules |
 | Bindings | Rust | The Python binding; the LXMF propagation node |
 | Old stacks | — | The older call stack's leaves; store-and-forward (gone in the candidate) |
