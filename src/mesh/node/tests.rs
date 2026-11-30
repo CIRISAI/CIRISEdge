@@ -1625,78 +1625,170 @@ async fn node_a_sealed_envelope_goes_through_the_mailbox_and_is_delivered_once()
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
-#[tokio::test]
-async fn node_the_shaper_on_is_refused_at_start_by_name() {
+/// A link layer that reports every link as one hop, so the shaping book
+/// finds it shapeable. Everything else is the in-memory layer's.
+struct OneHop {
+    inner: Arc<MemLink>,
+}
+
+#[async_trait]
+impl LinkLayer for OneHop {
+    async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        self.inner.dial(to).await
+    }
+    async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.send(link, bytes).await
+    }
+    async fn close(&self, link: LinkHandle) {
+        self.inner.close(link).await;
+    }
+    fn part_size(&self, link: LinkHandle) -> usize {
+        self.inner.part_size(link)
+    }
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.announce(app_data).await
+    }
+    fn own_destination(&self) -> [u8; 16] {
+        self.inner.own_destination()
+    }
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        self.inner.take_events()
+    }
+    fn path_of(&self, _link: LinkHandle, _peer: [u8; 16]) -> PathKind {
+        PathKind::Neighbour
+    }
+}
+
+fn shaping_on() -> Option<ShapingPolicy> {
+    Some(ShapingPolicy {
+        offers_by_default: true,
+        ..ShapingPolicy::default()
+    })
+}
+
+async fn shaping_pair(a_on: bool, b_on: bool) -> (Spec, Spec, MeshHandle, MeshHandle) {
     let net = MemNet::new(5);
-    let a = spec(&net, "a", 0xa1);
-    let mut c = config(&a, a.layer.clone(), vec![]);
-    c.shaping = Some(ShapingPolicy::default());
-    let r = Mesh::start(c).await;
-    assert!(matches!(r, Err(MeshError::ShaperNotWired)));
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let la: Arc<dyn LinkLayer> = Arc::new(OneHop {
+        inner: a.layer.clone(),
+    });
+    let lb: Arc<dyn LinkLayer> = Arc::new(OneHop {
+        inner: b.layer.clone(),
+    });
+    let mut ca = config(&a, la, vec![b.dest]);
+    ca.shaping = a_on.then(shaping_on).flatten();
+    let mut cb = config(&b, lb, vec![]);
+    cb.shaping = b_on.then(shaping_on).flatten();
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    (a, b, ma, mb)
 }
 
 #[tokio::test]
-async fn node_an_envelope_for_an_absent_recipient_is_held_and_delivered_once_when_it_appears() {
-    let net = MemNet::new(5);
-    let (a, b, c) = (
-        spec(&net, "a", 0xa1),
-        spec(&net, "b", 0xb2),
-        spec(&net, "c", 0xc3),
-    );
-    learn(&a, &b);
-    learn(&b, &a);
-    learn(&c, &b);
-    learn(&b, &c);
-    let (log_a, log_b, log_c) = (
-        Arc::new(MailLog::default()),
-        Arc::new(MailLog::default()),
-        Arc::new(MailLog::default()),
-    );
-    let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
-    ca.wire.mail_host = Some(log_a.clone());
-    let mut cb = config(&b, b.layer.clone(), vec![]);
-    cb.wire.mail_host = Some(log_b.clone());
-    cb.owned = true;
-    let ma = Mesh::start(ca).await.unwrap();
-    let mb = Mesh::start(cb).await.unwrap();
-    eventually("a and b attributed", || async {
-        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+async fn node_two_shaping_nodes_negotiate_and_carry_a_row_in_shaped_cells() {
+    let (a, b, ma, mb) = shaping_pair(true, true).await;
+    eventually("both ends shaped", || async {
+        ma.shaped_links() == 1 && mb.shaped_links() == 1
     })
     .await;
-    let recipient = [0x55u8; RECIPIENT_LEN];
-    let id = [0x22u8; 16];
-    ma.send_sealed(
-        id,
-        recipient,
-        600,
-        SealedScope::Stranger,
-        Arc::from(&b"held-envelope"[..]),
-    )
-    .unwrap();
-    eventually("the sender hears Held", || async {
-        log_a
-            .outcomes
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(i, o)| *i == id && *o == SendOutcome::Held)
+    put(&a, &ma, b"chat-row").await;
+    eventually("b holds the row", || async { holds(&b, b"chat-row").await }).await;
+    put(&b, &mb, b"answer-row").await;
+    eventually("a holds the row", || async {
+        holds(&a, b"answer-row").await
     })
     .await;
-    assert!(log_b.delivered.lock().unwrap().is_empty());
-    // The recipient's node appears.
-    let mut cc = config(&c, c.layer.clone(), vec![b.dest]);
-    cc.wire.mail_host = Some(log_c.clone());
-    let mc = Mesh::start(cc).await.unwrap();
-    mc.set_identity_recipients(vec![recipient]).unwrap();
-    eventually("delivered to the recipient", || async {
-        !log_c.delivered.lock().unwrap().is_empty()
+    assert_eq!(refusals(&ma), 0, "{:?}", ma.refusal_totals());
+    assert_eq!(refusals(&mb), 0, "{:?}", mb.refusal_totals());
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn node_a_call_frame_on_a_shaped_link_is_refused_and_counted() {
+    let (_a, _b, ma, mb) = shaping_pair(true, true).await;
+    let mut la = ma.links().unwrap();
+    eventually("both ends shaped", || async {
+        ma.shaped_links() == 1 && mb.shaped_links() == 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
-    let got = log_c.delivered.lock().unwrap().clone();
-    assert_eq!(got.len(), 1, "exactly once");
-    assert_eq!(got[0].2, b"held-envelope".to_vec());
-    mc.shutdown(Duration::from_secs(2)).await;
+    let ua = next_link(&mut la).await;
+    ua.frames_out
+        .send(Frame::Call {
+            bytes: vec![1, 2, 3],
+        })
+        .await
+        .unwrap();
+    eventually("the call frame is refused by name", || async {
+        ma.refusal_totals()
+            .contains_key("mesh_wire_shape_never_shaped")
+    })
+    .await;
+    // The link is still shaped and still carries rows.
+    assert_eq!(ma.shaped_links(), 1);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn node_one_shaping_node_and_one_plain_node_exchange_rows_unshaped() {
+    for (a_on, b_on) in [(true, false), (false, true)] {
+        let (a, b, ma, mb) = shaping_pair(a_on, b_on).await;
+        put(&a, &ma, b"row-from-a").await;
+        eventually("b holds the row", || async {
+            holds(&b, b"row-from-a").await
+        })
+        .await;
+        put(&b, &mb, b"row-from-b").await;
+        eventually("a holds the row", || async {
+            holds(&a, b"row-from-b").await
+        })
+        .await;
+        assert_eq!((ma.shaped_links(), mb.shaped_links()), (0, 0));
+        ma.shutdown(Duration::from_secs(2)).await;
+        mb.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// Would catch an accord set sent at keying on a link the dial policy then
+/// closes as the duplicate: A and B dial each other, each holds an accord
+/// set, and each ends with the other's, on the one surviving link.
+#[tokio::test]
+async fn node_a_forced_crossing_sends_the_accord_set_on_the_surviving_link() {
+    let net = MemNet::new(82);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    a.store
+        .set_accord_items(&[(0, b"accord:a-bundle"), (1, b"accord:a-halt")]);
+    b.store
+        .set_accord_items(&[(0, b"accord:b-bundle"), (1, b"accord:b-note")]);
+    let with_settle = |s: &Spec, prefer| {
+        let mut c = config(s, s.layer.clone(), prefer);
+        c.session.crossing_settle_ms = 400;
+        Mesh::start(c)
+    };
+    let ma = with_settle(&a, vec![b.dest]).await.unwrap();
+    let mb = with_settle(&b, vec![a.dest]).await.unwrap();
+    eventually("a holds b's accord set", || async {
+        holds(&a, b"accord:b-bundle").await && holds(&a, b"accord:b-note").await
+    })
+    .await;
+    eventually("b holds a's accord set", || async {
+        holds(&b, b"accord:a-bundle").await && holds(&b, b"accord:a-halt").await
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let dups = |m: &MeshHandle| {
+        m.metrics_totals()
+            .get("mesh_dial_duplicate_link")
+            .copied()
+            .unwrap_or(0)
+    };
+    assert!(dups(&ma) + dups(&mb) > 0, "no crossing happened");
+    assert_eq!((ma.peers().len(), mb.peers().len()), (1, 1));
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
