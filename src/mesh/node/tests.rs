@@ -94,6 +94,10 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     let seed = sha(format!("seed-{name}").as_bytes());
     let stat = SoftStatic::from_seed(&seed);
     let dest = [dest_byte; 16];
+    // Each node's Reticulum keys come from its own seed, so a keyed dial that
+    // reaches the wrong node is a refusal, not a pass.
+    let rns_x = sha(&[seed.as_slice(), b"rns-x25519"].concat());
+    let rns_e = sha(&[seed.as_slice(), b"rns-ed25519"].concat());
     let me = PeerRef::new(&ckt_urn(&sha(format!("id:{name}").as_bytes())));
     let statements = [format!("key:{name}"), format!("route:{name}")]
         .iter()
@@ -107,8 +111,8 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
         })
         .collect();
     let route = NodeRoute {
-        reticulum_x25519_pubkey: [1; 32],
-        reticulum_ed25519_pubkey: [2; 32],
+        reticulum_x25519_pubkey: rns_x,
+        reticulum_ed25519_pubkey: rns_e,
         destination_hash: dest,
         app_name: "test".to_owned(),
         aspects: vec![],
@@ -127,8 +131,8 @@ fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
         layer: net.node_with_keys(
             dest,
             PeerKeys {
-                reticulum_x25519: [1; 32],
-                reticulum_ed25519: [2; 32],
+                reticulum_x25519: rns_x,
+                reticulum_ed25519: rns_e,
             },
         ),
         route,
