@@ -285,6 +285,25 @@ impl LinkLayer for Profiled {
     }
 }
 
+/// The rate in force on each of a node's links, from the node's own pacers.
+fn link_rates(m: &MeshHandle) -> Vec<f64> {
+    let links: Vec<LinkHandle> = m.peers().iter().map(|p| p.link).collect();
+    let g =
+        m.sh.pacers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    links.iter().filter_map(|l| g.rate_bps(*l)).collect()
+}
+
+/// What the node-wide push must be for those per-link rates: each link at
+/// `min(R x 2, claim)`, summed; the floor of each summed; the media bound.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn expected_push(rates: &[f64]) -> (Option<u64>, u64, u64) {
+    let rate: f64 = rates.iter().map(|r| (r * 2.0).min(90_000.0)).sum();
+    let floor: f64 = rates.iter().map(|r| (r * 0.10).max(8_000.0)).sum();
+    (Some(rate.round() as u64), floor.round() as u64, 800)
+}
+
 /// Would catch a claimed carrier that is not held to its claim, or a link
 /// with no claim that is held before it has been measured. A link whose layer
 /// reports 100 kbit/s is paced at no more than 0.9 of it, however the
@@ -310,17 +329,24 @@ async fn node_a_claimed_link_is_paced_under_its_claim_and_an_unclaimed_one_is_no
     })
     .await;
 
-    // The claimed end: paced under 0.9 of 100 kbit/s, with its floor and its
-    // media bound.
-    eventually("a's egress is paced by its claim", || async {
-        pa.last()
-            .is_some_and(|(rate, _, _)| rate.is_some_and(|r| r >= 1))
-    })
+    // The claimed end. Each link's own pacer holds its rate at or under 0.9 of
+    // that link's 100 kbit/s claim; the one node-wide `set_egress` is the SUM
+    // over links (both nodes may dial for a moment, so there can be two), with
+    // the floors summed and the media bound alone. Both are asserted, each
+    // against its own bound.
+    eventually(
+        "each of a's links is paced under its claim and the node-wide push is their sum",
+        || async {
+            let rates = link_rates(&ma);
+            !rates.is_empty()
+                && rates.iter().all(|r| *r >= 1.0 && *r <= 90_000.0 + 1e-6)
+                && pa.last() == Some(expected_push(&rates))
+        },
+    )
     .await;
     let (rate, floor, bound) = pa.last().unwrap();
-    let rate = rate.unwrap();
-    assert!(rate <= 90_000, "under 0.9 of the claim: {rate}");
-    assert_eq!(floor, 9_000, "the bulk floor of that rate");
+    assert!(rate.is_some_and(|r| r >= 1), "never zero");
+    assert_eq!(floor % 9_000, 0, "the floors are summed, 9,000 a link");
     assert_eq!(bound, 800, "the media age bound");
 
     // The unclaimed end: unpaced, never zero, nothing held. Rows cross both
@@ -352,12 +378,17 @@ async fn node_a_claimed_link_is_paced_under_its_claim_and_an_unclaimed_one_is_no
     })
     .await;
     tokio::time::sleep(Duration::from_millis(600)).await;
+    let rates = link_rates(&ma);
+    assert!(
+        rates.iter().all(|r| *r <= 90_000.0 + 1e-6),
+        "no link of a rises above its claim, whatever it reads: {rates:?}"
+    );
     assert!(
         pa.all()
             .iter()
             .filter_map(|(r, _, _)| *r)
-            .all(|r| r <= 90_000),
-        "a never rises above its claim: {:?}",
+            .all(|r| r <= 90_000 * 2),
+        "the node-wide push never exceeds the claim times the links it can have: {:?}",
         pa.all()
     );
     ma.shutdown(Duration::from_secs(2)).await;
