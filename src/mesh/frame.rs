@@ -1339,7 +1339,7 @@ mod tests {
     /// Catches a preimage that cuts or accepts a recipient key id it should
     /// refuse, which would let two ids sign the same bytes.
     #[test]
-    fn the_request_proof_preimage_refuses_an_empty_or_over_long_key_id() {
+    fn a_proof_preimage_refuses_an_empty_or_over_long_key_id_instead_of_cutting_it() {
         let rq = [0u8; 16];
         assert_eq!(
             request_proof_preimage(&rq, 0, "", b""),
