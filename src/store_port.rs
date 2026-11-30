@@ -205,6 +205,19 @@ pub enum MayReceive {
     Waiting(WaitKind),
 }
 
+/// The store's answer to "may this node show its network address to this peer"
+/// (CC 5.4.6): a node reveals its public address only to a peer it shares a
+/// room with or has a consented contact with.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MayShow {
+    /// The peer shares a room with this node or is a consented contact.
+    Yes,
+    /// It does not. Final for this ask.
+    No,
+    /// The store cannot say yet. Ask again later; this is not a `No`.
+    Waiting(WaitKind),
+}
+
 /// One entry of the store's feed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FeedItem {
@@ -297,6 +310,13 @@ pub trait StorePort: Send + Sync + 'static {
 
     /// Whether `peer` may be sent the statement `id`. Asked every time.
     async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError>;
+
+    /// Whether this node may show its network address to `peer`: the peer
+    /// shares a room with this node or is a consented contact (CC 5.4.6).
+    /// `Waiting` when the store cannot say yet. Asked every time; a store
+    /// that cannot answer returns [`PortError::Unavailable`], which a caller
+    /// reads as `Waiting`, never as `No` and never as `Yes`.
+    async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError>;
 
     /// The statement's audience. `None`: the id is not held.
     async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError>;

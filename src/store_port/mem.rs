@@ -16,8 +16,8 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Audience, Cursor, FeedItem, MayReceive, NodeRoute, Page, PeerRef, PortError, PutOutcome,
-    RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
+    Audience, Cursor, FeedItem, MayReceive, MayShow, NodeRoute, Page, PeerRef, PortError,
+    PutOutcome, RefusalName, RowId, Statement, StatementId, StorePort, WaitKind,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -95,6 +95,7 @@ struct Inner {
     hold_fns: Vec<HoldFn>,
     refuse_fns: Vec<RefuseFn>,
     audience_fns: Vec<AudienceFn>,
+    shows: HashMap<PeerRef, Result<MayShow, PortError>>,
     counters: Counters,
 }
 
@@ -308,6 +309,7 @@ impl MemStore {
                 hold_fns: Vec::new(),
                 refuse_fns: Vec::new(),
                 audience_fns: Vec::new(),
+                shows: HashMap::new(),
                 counters: Counters::default(),
             }),
         }
@@ -430,6 +432,18 @@ impl MemStore {
             .unwrap_or_default()
     }
 
+    /// Program what the store answers to `may_show_address` for `peer`. A peer
+    /// never set is answered `No`: the safe default, never `Yes`.
+    pub fn set_may_show(&self, peer: PeerRef, answer: MayShow) {
+        self.lock().shows.insert(peer, Ok(answer));
+    }
+
+    /// Make `may_show_address` for `peer` fail with this error, as a store that
+    /// cannot answer does.
+    pub fn set_may_show_error(&self, peer: PeerRef, error: PortError) {
+        self.lock().shows.insert(peer, Err(error));
+    }
+
     /// A copy of the counters.
     pub fn counters(&self) -> Counters {
         self.lock().counters
@@ -519,6 +533,14 @@ impl StorePort for MemStore {
                 MayReceive::No(RefusalName::new("not-in-audience"))
             }
         })
+    }
+
+    async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError> {
+        self.lock()
+            .shows
+            .get(peer)
+            .cloned()
+            .unwrap_or(Ok(MayShow::No))
     }
 
     async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError> {
@@ -932,5 +954,28 @@ mod store_port_tests {
             MayReceive::Yes
         );
         assert_eq!(format!("{sid}").len(), 64);
+    }
+
+    /// Rule 3 for the address question. Breaks if an unset peer reads `Yes`, a
+    /// wait reads as `No`, or an unavailable store reads as an answer.
+    #[tokio::test]
+    async fn store_port_may_show_address_is_no_until_set_and_keeps_waiting_apart() {
+        let s = MemStore::new(IdRule::Sha256);
+        let p = peer("urn:peer:a");
+        assert_eq!(s.may_show_address(&p).await.unwrap(), MayShow::No);
+        s.set_may_show(p.clone(), MayShow::Yes);
+        assert_eq!(s.may_show_address(&p).await.unwrap(), MayShow::Yes);
+        let wait = MayShow::Waiting(WaitKind::Other(Arc::from("room")));
+        s.set_may_show(p.clone(), wait.clone());
+        assert_eq!(s.may_show_address(&p).await.unwrap(), wait);
+        s.set_may_show_error(p.clone(), PortError::Unavailable("busy".into()));
+        assert!(matches!(
+            s.may_show_address(&p).await,
+            Err(PortError::Unavailable(_))
+        ));
+        assert_eq!(
+            s.may_show_address(&peer("urn:peer:b")).await.unwrap(),
+            MayShow::No
+        );
     }
 }
