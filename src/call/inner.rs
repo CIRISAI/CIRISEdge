@@ -39,6 +39,10 @@ pub const NONCE_LEN: usize = 12;
 pub const LINK_ID_LEN: usize = 16;
 /// Bytes an AEAD tag adds.
 pub const TAG_LEN: usize = 16;
+/// The most chunks sealed under one key: chunk numbers `0 .. 2^24`. The sealer
+/// refuses the next one with [`SealError::EpochExhausted`]; the caller asks the
+/// host for a new key. The last-flag terminator stays.
+pub const MAX_CHUNKS_PER_KEY: u64 = 1 << 24;
 /// The HKDF info of the hop key.
 pub const HOP_KEY_INFO: &[u8] = b"CIRIS-E1-HOP-SEAL-V1";
 
@@ -111,6 +115,9 @@ pub enum SealError {
     /// roll before this, because a wrapped counter would reuse a nonce.
     #[error("chunk sequence is past the stream counter")]
     SeqPastCounter,
+    /// The key has sealed [`MAX_CHUNKS_PER_KEY`] chunks. A new key is needed.
+    #[error("the key is exhausted: ask the host for a new one")]
+    EpochExhausted,
     /// The seal itself failed.
     #[error("chunk seal failed")]
     SealFailed,
@@ -127,6 +134,7 @@ impl SealError {
     pub const fn token(&self) -> &'static str {
         match self {
             SealError::SeqPastCounter => "call_inner_seq_past_counter",
+            SealError::EpochExhausted => "call_epoch_exhausted",
             SealError::SealFailed => "call_seal_failed",
             SealError::InnerOpenFailed => "call_inner_open_failed",
             SealError::HopOpenFailed => "av_hop_open_failed",
@@ -157,6 +165,9 @@ pub fn seal_inner(
     last: bool,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, SealError> {
+    if seq >= MAX_CHUNKS_PER_KEY {
+        return Err(SealError::EpochExhausted);
+    }
     let n = inner_nonce(key, stream, epoch, seq, last)?;
     aes_gcm::encrypt(key.bytes(), &n, plaintext).map_err(|_| SealError::SealFailed)
 }
@@ -180,6 +191,9 @@ pub fn open_inner(
     seq: u64,
     ciphertext: &[u8],
 ) -> Result<Opened, SealError> {
+    if seq >= MAX_CHUNKS_PER_KEY {
+        return Err(SealError::EpochExhausted);
+    }
     for last in [false, true] {
         let n = inner_nonce(key, stream, epoch, seq, last)?;
         if let Ok(plaintext) = aes_gcm::decrypt(key.bytes(), &n, ciphertext) {
@@ -351,6 +365,20 @@ mod tests {
         assert_eq!(e.token(), "call_inner_seq_past_counter");
         assert!(seal_inner(&dek(), sid(1), 1, max + 1, false, b"x").is_err());
         assert!(open_inner(&dek(), sid(1), 1, max + 1, &[0u8; 20]).is_err());
+    }
+
+    #[test]
+    fn a_key_seals_two_to_the_24_chunks_and_then_refuses_the_next() {
+        let last_ok = MAX_CHUNKS_PER_KEY - 1;
+        let ct = seal_inner(&dek(), sid(1), 1, last_ok, true, b"x").unwrap();
+        assert!(open_inner(&dek(), sid(1), 1, last_ok, &ct).unwrap().last);
+        let e = seal_inner(&dek(), sid(1), 1, MAX_CHUNKS_PER_KEY, false, b"x").unwrap_err();
+        assert_eq!(e, SealError::EpochExhausted);
+        assert_eq!(e.token(), "call_epoch_exhausted");
+        assert_eq!(
+            open_inner(&dek(), sid(1), 1, MAX_CHUNKS_PER_KEY, &ct).unwrap_err(),
+            SealError::EpochExhausted
+        );
     }
 
     #[test]
