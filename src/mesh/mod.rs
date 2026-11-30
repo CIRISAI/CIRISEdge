@@ -10,6 +10,7 @@ pub mod dialer;
 pub mod direct;
 pub mod driver;
 pub mod frame;
+pub mod gauge;
 pub mod handshake;
 pub mod join_proof;
 pub mod keys;

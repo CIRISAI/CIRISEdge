@@ -628,7 +628,7 @@ async fn peer_a_tampered_sealed_frame_closes_the_link() {
     let last = m.len() - 1;
     m[last] ^= 1;
     p.feed(Side::B, SessionEvent::Message(&m)).await;
-    assert_eq!(closed_with(&p.b), Some("link_seal_open_failed"));
+    assert_eq!(closed_with(&p.b), Some("seal_open_failed"));
     assert!(delivered(&p, Side::B).is_empty());
 }
 
@@ -640,7 +640,7 @@ async fn peer_a_replayed_sealed_frame_is_dropped_and_the_link_survives() {
     p.feed(Side::B, SessionEvent::Message(&m)).await;
     p.feed(Side::B, SessionEvent::Message(&m)).await;
     assert_eq!(delivered(&p, Side::B).len(), 1);
-    assert_eq!(p.counted(Side::B, "link_seal_replayed"), 1);
+    assert_eq!(p.counted(Side::B, "seal_replayed"), 1);
     assert_eq!(p.b.state(), &LinkState::Attributed { peer: a.me.clone() });
     let m2 = p.a.seal_frame(&have()).unwrap();
     p.feed(Side::B, SessionEvent::Message(&m2)).await;

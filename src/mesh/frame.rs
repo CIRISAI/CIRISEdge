@@ -12,15 +12,20 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Length of every id, in bytes. Statement ids and row ids are both exactly this long.
 pub const ID_LEN: usize = 32;
 /// Most ids in one `Have`, `Want` or `Miss` frame.
 pub const MAX_IDS_PER_FRAME: usize = 512;
-/// Longest statement, in bytes.
-pub const MAX_STATEMENT_LEN: usize = 1 << 20;
+/// Longest statement, in bytes: 1 MiB plus 16 KiB.
+///
+/// The specification bounds a row's PAYLOAD at 1 MiB; the extra 16 KiB is for
+/// the statement's signatures and headers around it. A `Hello` statement may
+/// be this large too, but a `Hello` as a whole stays within [`MAX_HELLO_LEN`]
+/// (a single maximal statement need not fit a `Hello`: the hello set is small
+/// public rows, and a larger statement travels as a `Row`).
+pub const MAX_STATEMENT_LEN: usize = (1 << 20) + 16 * 1024;
 /// Longest key record statement, in bytes.
 pub const MAX_KEY_RECORD_LEN: usize = 16 * 1024;
 /// Longest opaque request or response payload, in bytes.
@@ -95,9 +100,6 @@ pub const MAX_SEALED_TTL_S: u32 = 3600;
 pub const MAX_SEALED_HOPS: u8 = 2;
 /// Most recipient ids in one `SealedRecipients` frame.
 pub const MAX_RECIPIENTS_PER_FRAME: usize = 64;
-
-/// Domain label that opens a request proof preimage.
-pub const REQUEST_PROOF_LABEL: &[u8] = b"ciris-edge/mesh-request/v1";
 
 const ALL_MAGICS: [[u8; 4]; 11] = [
     HELLO_MAGIC,
@@ -262,7 +264,7 @@ pub enum Frame {
         key_record: Arc<[u8]>,
         /// An opaque payload, possibly empty.
         payload: Vec<u8>,
-        /// The signature over `request_proof_preimage`. Never empty.
+        /// The signature over `join_proof::join_proof_preimage`. Never empty.
         proof: Vec<u8>,
     },
     /// The answer to a `Request`.
@@ -506,38 +508,6 @@ impl EncodeError {
             EncodeError::BadHops => "mesh_frame_bad_hops",
         }
     }
-}
-
-/// The bytes the sender's node key signs for a `Request`.
-///
-/// Layout: the ASCII label `ciris-edge/mesh-request/v1`, a zero byte, the
-/// 16-byte request id, `kind` as a big-endian u32, a u16 length and the
-/// recipient key id bytes, then the SHA-256 of the payload (32 bytes).
-///
-/// The label makes a signature over this preimage useless for any other
-/// purpose, because no other signed structure starts with it. A recipient key
-/// id that is empty or longer than `MAX_KEY_ID_LEN` is refused, never cut, so
-/// two different ids can never sign the same bytes.
-pub fn request_proof_preimage(
-    request_id: &[u8; 16],
-    kind: u32,
-    recipient_key_id: &str,
-    payload: &[u8],
-) -> Result<Vec<u8>, EncodeError> {
-    let key = recipient_key_id.as_bytes();
-    check_len(key.len(), MAX_KEY_ID_LEN, true, "recipient_key_id")?;
-    let key_len = u16::try_from(key.len()).map_err(|_| EncodeError::OverLimit {
-        field: "recipient_key_id",
-    })?;
-    let mut out = Vec::with_capacity(REQUEST_PROOF_LABEL.len() + 1 + 16 + 4 + 2 + key.len() + 32);
-    out.extend_from_slice(REQUEST_PROOF_LABEL);
-    out.push(0);
-    out.extend_from_slice(request_id);
-    out.extend_from_slice(&kind.to_be_bytes());
-    out.extend_from_slice(&key_len.to_be_bytes());
-    out.extend_from_slice(key);
-    out.extend_from_slice(&Sha256::digest(payload));
-    Ok(out)
 }
 
 /// True when `byte` may appear in a refusal name.
@@ -1201,6 +1171,25 @@ mod tests {
         ]
     }
 
+    /// Catches a statement bound that drifts from the specification: a row's
+    /// payload is 1 MiB, and the bound adds 16 KiB for signatures and headers.
+    /// A `Row` carries a statement of exactly that length and one more is
+    /// refused; a `Hello` cannot carry it (its total is `MAX_HELLO_LEN`).
+    #[test]
+    fn the_statement_bound_is_one_mib_plus_sixteen_kib() {
+        assert_eq!(MAX_STATEMENT_LEN, 1_048_576 + 16_384);
+        let full = Frame::Row {
+            row_id: rid(1),
+            statement_id: sid(1),
+            statement: arc(&vec![7; MAX_STATEMENT_LEN]),
+        };
+        let bytes = full.encode().unwrap();
+        assert_eq!(Frame::decode(&bytes).unwrap(), full);
+        over_limit_enc(&Frame::Hello {
+            statements: vec![hs(1, &vec![1; MAX_STATEMENT_LEN])],
+        });
+    }
+
     /// Frames at the minimum size and at every limit exactly.
     fn limit_frames() -> Vec<Frame> {
         let per = MAX_HELLO_LEN / MAX_HELLO_STATEMENTS;
@@ -1720,69 +1709,6 @@ mod tests {
             assert_eq!(f.encode().unwrap(), golden, "{}", f.kind_name());
             assert_eq!(Frame::decode(&golden).unwrap(), f);
         }
-    }
-
-    fn hex(s: &str) -> Vec<u8> {
-        (0..s.len() / 2)
-            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
-            .collect()
-    }
-
-    /// Catches a change to the preimage layout, or an input that the
-    /// signature would not cover.
-    #[test]
-    fn the_request_proof_preimage_is_exact_and_covers_every_input() {
-        let rq = [0x33u8; 16];
-        let got = request_proof_preimage(&rq, 5, "abc", b"hello").unwrap();
-        let want = [
-            &b"ciris-edge/mesh-request/v1"[..],
-            &[0],
-            &[0x33; 16],
-            &[0, 0, 0, 5],
-            &[0, 3, b'a', b'b', b'c'],
-            &hex("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"),
-        ]
-        .concat();
-        assert_eq!(got, want);
-        let mut rq2 = rq;
-        rq2[15] ^= 1;
-        assert_ne!(
-            got,
-            request_proof_preimage(&rq2, 5, "abc", b"hello").unwrap()
-        );
-        assert_ne!(
-            got,
-            request_proof_preimage(&rq, 6, "abc", b"hello").unwrap()
-        );
-        assert_ne!(
-            got,
-            request_proof_preimage(&rq, 5, "abd", b"hello").unwrap()
-        );
-        assert_ne!(
-            got,
-            request_proof_preimage(&rq, 5, "abc", b"hellp").unwrap()
-        );
-        assert!(request_proof_preimage(&rq, 5, &"k".repeat(MAX_KEY_ID_LEN), b"").is_ok());
-    }
-
-    /// Catches a preimage that cuts or accepts a recipient key id it should
-    /// refuse, which would let two ids sign the same bytes.
-    #[test]
-    fn a_proof_preimage_refuses_an_empty_or_over_long_key_id_instead_of_cutting_it() {
-        let rq = [0u8; 16];
-        assert_eq!(
-            request_proof_preimage(&rq, 0, "", b""),
-            Err(EncodeError::EmptyField {
-                field: "recipient_key_id"
-            })
-        );
-        let long = "k".repeat(MAX_KEY_ID_LEN + 1);
-        assert_eq!(
-            request_proof_preimage(&rq, 0, &long, b""),
-            Err(EncodeError::OverLimit {
-                field: "recipient_key_id"
-            })
-        );
     }
 
     /// Catches an unknown magic or version being let through, and the

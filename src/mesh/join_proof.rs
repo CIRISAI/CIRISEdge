@@ -14,6 +14,19 @@ use sha2::{Digest, Sha256};
 /// authors' confirmation; the only place it is written.
 pub const JOIN_PROOF_LABEL: &str = "CEG-join-proof/1";
 
+/// The body of a join request: the bytes that carry BOTH the key record and
+/// the challenge, as the deterministic encoding of the array
+/// `[Bytes(key_record), Bytes(challenge)]`. It is what [`join_proof_preimage`]
+/// hashes as its `payload`. **This body encoding is edge's proposal**, pending
+/// the authors' confirmation; it is defined here and nowhere else.
+#[must_use]
+pub fn join_body(key_record: &[u8], challenge: &[u8]) -> Vec<u8> {
+    cde::encode(&Value::Array(vec![
+        Value::Bytes(key_record.to_vec()),
+        Value::Bytes(challenge.to_vec()),
+    ]))
+}
+
 /// The bytes to sign for a join request.
 ///
 /// `request_id` is the request's 16-byte id, `kind` its numeric kind,
@@ -81,6 +94,21 @@ mod tests {
         let mut t2 = tr;
         t2[15] ^= 1;
         assert_ne!(join_proof_preimage(&id, kind, &rcpt, &payload, &t2), want);
+    }
+
+    /// The body is the encoded array of the two byte strings, and either one
+    /// changing changes it; the boundary between them cannot move.
+    #[test]
+    fn join_body_is_the_encoded_pair_and_the_boundary_is_fixed() {
+        assert_eq!(
+            hex(&join_body(&[1, 2, 3], &[4, 5])),
+            "82430102034204 05".replace(' ', "")
+        );
+        assert_ne!(
+            join_body(&[1, 2], &[3, 4, 5]),
+            join_body(&[1, 2, 3], &[4, 5])
+        );
+        assert_ne!(join_body(&[1], &[]), join_body(&[], &[1]));
     }
 
     /// The label is locked in one constant.
