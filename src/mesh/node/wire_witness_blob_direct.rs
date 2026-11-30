@@ -28,6 +28,23 @@ use crate::mesh::wire::blob::{BlobWireConfig, PullEnd};
 use crate::mesh::wire::direct::DirectWireConfig;
 use crate::store_port::{Holders, MayShow, WaitKind};
 
+/// The stock `spec` of `tests.rs` gives every node the same Reticulum keys,
+/// so a dial to the wrong node could pass by accident. This is that `spec`
+/// with keys of its own (`n` makes them), until the stock helper is fixed.
+fn spec_keyed(net: &MemNet, name: &'static str, dest_byte: u8, n: u8) -> Spec {
+    use crate::mesh::link::PeerKeys;
+    let mut s = spec(net, name, dest_byte);
+    let keys = PeerKeys {
+        reticulum_x25519: [n; 32],
+        reticulum_ed25519: [n ^ 0x80; 32],
+    };
+    s.route.reticulum_x25519_pubkey = keys.reticulum_x25519;
+    s.route.reticulum_ed25519_pubkey = keys.reticulum_ed25519;
+    s.layer = net.node_with_keys(s.dest, keys);
+    s.store.set_node_route(s.me.clone(), s.route.clone());
+    s
+}
+
 fn total(m: &MeshHandle, token: &str) -> u64 {
     m.metrics_totals().get(token).copied().unwrap_or(0)
 }
@@ -35,8 +52,8 @@ fn total(m: &MeshHandle, token: &str) -> u64 {
 /// Two nodes that dial each other's route and are attributed, each with the
 /// blob plane on.
 async fn two_with_blobs(net: &MemNet) -> (Spec, Spec, MeshHandle, MeshHandle) {
-    let a = spec(net, "wb-a", 0xC1);
-    let b = spec(net, "wb-b", 0xC2);
+    let a = spec_keyed(net, "wb-a", 0xC1, 0x31);
+    let b = spec_keyed(net, "wb-b", 0xC2, 0x32);
     learn(&a, &b);
     learn(&b, &a);
     let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
@@ -163,8 +180,8 @@ async fn two_with_direct(
     a_standing: MayShow,
     b_standing: MayShow,
 ) -> (Spec, Spec, MeshHandle, MeshHandle) {
-    let a = spec(net, "wd-a", 0xD1);
-    let b = spec(net, "wd-b", 0xD2);
+    let a = spec_keyed(net, "wd-a", 0xD1, 0x41);
+    let b = spec_keyed(net, "wd-b", 0xD2, 0x42);
     learn(&a, &b);
     learn(&b, &a);
     net.set_relayed(a.dest, b.dest, 2);
