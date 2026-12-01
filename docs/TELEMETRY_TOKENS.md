@@ -23,7 +23,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_not_the_address` | `src/store_port/persist/blobs.rs` |
 | `blob_over_inline_cap` | `src/store_port/persist/blobs.rs` |
 | `blob_over_port_bound` | `src/store_port/persist/blobs.rs` |
-| `blob_parked_full` | `src/store_port/persist/blobs.rs` |
+| `blob_park_full` | `src/store_port/persist/blobs.rs` |
 | `blob_part_over_declared` | `src/store_port/persist/blobs.rs` |
 | `blob_piece` | `src/blob/wire.rs` |
 | `blob_plane_rows` | `src/store_port/persist/blobs.rs` |

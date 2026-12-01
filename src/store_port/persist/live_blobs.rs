@@ -314,22 +314,19 @@ async fn store_port_live_blobs_three_parts_assemble_to_the_same_bytes() {
     let (_st, row) = r.put_inline(&whole).await;
     assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
     assert_eq!(&*s.get_blob(&id).await.unwrap().unwrap(), &whole[..]);
-    assert_eq!(s.blob_counters().store_port_blob_settled, 1);
-    // It was handed over once: a plan finds nothing parked.
     assert!(matches!(
         s.blob_plan(&row).await.unwrap(),
         PlanStep::Ready(_)
     ));
-    assert_eq!(s.blob_counters().store_port_blob_settled, 1);
 }
 
 /// The row reaches the store by a door that is not the port's `put`: the
-/// next verb that carries it hands the parked bytes over.
+/// store keeps the parked bytes when it admits the row, with no ask at all.
 #[tokio::test]
-async fn store_port_live_blobs_a_row_admitted_elsewhere_settles_on_the_next_ask() {
+async fn store_port_live_blobs_a_row_admitted_elsewhere_keeps_the_parked_bytes_at_admission() {
     let r = room(0xb7).await;
     let s = &r.live.store;
-    let whole = b"parked until asked".to_vec();
+    let whole = b"parked until its row lands".to_vec();
     let w = s
         .begin_blob(&[], whole.len() as u64)
         .await
@@ -351,44 +348,36 @@ async fn store_port_live_blobs_a_row_admitted_elsewhere_settles_on_the_next_ask(
     )
     .unwrap();
     let st = s.engine.sign_draft(&draft).await.unwrap();
-    s.engine.put_edition2_statement(&st, None).await.unwrap();
     assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false]);
-    let (_, row) = s.id_of(&st).await.unwrap().unwrap();
-    s.blob_plan(&row).await.unwrap();
-    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
+    s.engine.put_edition2_statement(&st, None).await.unwrap();
+    assert_eq!(
+        s.has_blobs(&[id]).await.unwrap(),
+        vec![true],
+        "held at admission, before any verb that carries the row"
+    );
 }
 
-/// With nothing parked, admitting a row costs no extra row read; with a
-/// blob parked it reads the row once.
+/// The store's park is bounded: when it is full a finish is a wait
+/// (`blob_park_full`), never a refusal.
 #[tokio::test]
-async fn store_port_live_blobs_admitting_a_row_reads_nothing_while_nothing_is_parked() {
+async fn store_port_live_blobs_a_full_park_is_a_wait() {
     let r = room(0xb8).await;
     let s = &r.live.store;
-    r.put_inline(b"one").await;
-    r.put_inline(b"two").await;
-    assert_eq!(
-        s.blobs
-            .admit_reads
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
-    );
-    let w = s.begin_blob(&[], 5).await.unwrap().unwrap();
-    s.write_part(w, 0, b"three").await.unwrap();
-    s.finish_blob(w).await.unwrap().unwrap();
-    r.put_inline(b"three").await;
-    assert_eq!(
-        s.blobs
-            .admit_reads
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
-    // Settled: the parked set is empty again, so the next admit reads nothing.
-    r.put_inline(b"four").await;
-    assert_eq!(
-        s.blobs
-            .admit_reads
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1
+    let cap = s.inline_cap().unwrap();
+    let fits = ciris_persist::ask::blobs::PARK_MAX_BYTES / cap;
+    let mut answers = Vec::new();
+    for i in 0..=fits {
+        let mut bytes = vec![0u8; cap];
+        bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let w = s.begin_blob(&[], cap as u64).await.unwrap().unwrap();
+        s.write_part(w, 0, &bytes).await.unwrap();
+        answers.push(s.finish_blob(w).await);
+    }
+    assert!(answers[..fits].iter().all(|a| matches!(a, Ok(Ok(_)))));
+    assert!(
+        matches!(&answers[fits], Err(PortError::Unavailable(t)) if t == "blob_park_full"),
+        "{:?}",
+        answers[fits]
     );
 }
 
@@ -488,10 +477,54 @@ async fn store_port_live_blobs_a_withdrawn_file_is_cut_and_not_served() {
     let after = s.may_serve_blob(&peer, &row, &id).await.unwrap();
     println!("store_port_live_blobs may_serve_blob(after withdraw) -> {after:?}");
     assert!(matches!(after, MayServe::No(_)), "{after:?}");
-    // Nothing was left for the adapter's own cut on a No to remove.
-    assert_eq!(s.blob_counters().store_port_blob_cut, 0);
     assert!(matches!(
         s.read_plain(&row, &peer, 0, 8).await.unwrap(),
         ReadAnswer::No(_)
     ));
+}
+
+/// A founding dated BEFORE its signer's key record waits on a key: the node's
+/// record (`register_self_federation_key`) is written now, the founding is
+/// dated five minutes earlier, so no record covers its instant. The door
+/// answers `Pending` and the port's `held_reason` names the key wait. (The one
+/// place a backdated statement is wanted in a test.)
+#[tokio::test]
+async fn store_port_live_blobs_a_backdated_founding_is_held_on_the_covering_record() {
+    use ciris_persist::federation::edition2::group::CommunityFounding;
+    use ciris_persist::federation::edition2::ingest::StatementOutcome;
+    use ciris_persist::federation::types::{identity_type, CommunityMember};
+    let (live, _signer) = super::live_tests::open_composite_pub(0xb0).await;
+    let node = live
+        .store
+        .engine
+        .register_self_federation_key(identity_type::PRIMITIVE, None, None)
+        .await
+        .expect("key record");
+    let at = chrono::Utc::now() - chrono::Duration::minutes(5);
+    let founded = live
+        .store
+        .engine
+        .state_community_founding(CommunityFounding {
+            name: "backdated".into(),
+            members: vec![CommunityMember {
+                key_id: node,
+                joined_at: at,
+                role: Some(ciris_persist::federation::admission::MEMBER_ROLE_FOUNDER.into()),
+            }],
+            founded_at: at,
+            consensus_protocol: "majority".into(),
+            policy_blob: None,
+            charter_digest: String::new(),
+        })
+        .await
+        .expect("the founding is taken");
+    let StatementOutcome::Pending { row_id, .. } = founded.outcome else {
+        panic!("a founding no record covers is held: {:?}", founded.outcome)
+    };
+    let held = live.store.held_reason(&RowId(row_id.0)).await.unwrap();
+    println!("store_port_live_blobs held_reason(backdated founding) -> {held:?}");
+    assert_eq!(
+        held,
+        Some(WaitKind::Other(Arc::from(super::KEY_WAIT_COVERING_RECORD)))
+    );
 }

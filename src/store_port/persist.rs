@@ -14,15 +14,15 @@
 //! | `get`, `has` | `FederationDirectory::edition2_statement` |
 //! | `statements_of` | `FederationDirectory::edition2_voices` |
 //! | `since` | `FederationDirectory::edition2_statements_since` |
-//! | `held_reason` | `ask::admit::lacks` (the rows its refs name that are not held), then `Engine::edition2_held_reason` |
+//! | `held_reason` | `ask::admit::lacks` (the rows its refs name that are not held), then `Engine::edition2_held_reason`; a statement held on a key is `waits_on_key_covering_record` or `waits_on_key_proof` |
 //! | `id_of` | `receipts::statement_id_of` and `RowId::of_statement` (pure) |
 //! | `blob_plan`, `plan_chunks` | `ask::blobs::file_row_of` (inline files only; a chunked file answers `Unavailable`) |
 //! | `has_blobs` | `ask::blobs::has` |
-//! | `may_serve_blob` | `ask::blobs::may_serve` (asked every time, never cached; `Undecided` is a wait by a fixed token); after a `No` for held bytes, `ask::blobs::cut_if_withdrawn` |
+//! | `may_serve_blob` | `ask::blobs::may_serve` (asked every time, never cached; `Undecided` is a wait by a fixed token) (a row not held is the store's own `Waiting`; a withdrawn file's bytes are cut by the store when the withdraw is admitted) |
 //! | `get_blob` | `ask::blobs::get` |
 //! | `adopt_blobs` | `Engine::put_file_bytes` (inline files only) |
 //! | `read_plain` | `may_serve`, then `get`, for a PUBLIC inline file; a sealed file is the final refusal `blob_sealed_not_plain`, never its sealed bytes |
-//! | `begin_blob`, `write_part`, `finish_blob`, `abort_blob` | one-shot: parts are assembled in memory under the backend's `inline_bytes_cap` (bounded in size, parts and open writers), parked by digest at finish, and handed to `Engine::put_file_bytes` when the file row naming them is admitted through `put`/`apply` (or, failing that, on the next `blob_plan`/`may_serve_blob`/`read_plain` for it); inline files only |
+//! | `begin_blob`, `write_part`, `finish_blob`, `abort_blob` | one-shot: parts are assembled in memory under the backend's `inline_bytes_cap` (bounded in size, parts and open writers); `finish_blob` hands the whole to `Engine::park_file_bytes`, and the store keeps it when a file row naming its digest is admitted through either put (a full park is a wait, `blob_park_full`; over the cap is `blob_over_inline_cap`); inline files only |
 //! | `holders_of`, `owed_blobs`, `received_by`, `may_show_address`, `audience` | not built at this pin: `Unavailable` |
 //!
 //! Row ids the engine does not hand back beside a statement are computed by
@@ -755,6 +755,30 @@ fn wait_outcome(kind: &str) -> PutOutcome {
     }
 }
 
+/// The wait a statement held on a key is: the store's reason `waits_on_key`
+/// names which key wait in its detail (`CoveringRecord`: no record of the
+/// signer covers the statement's instant; `Proof`: the key is not yet proven
+/// of its issuer). Any other reason is the store's own token.
+pub fn held_wait(reason: &str, detail: &str) -> WaitKind {
+    let token = if reason == "waits_on_key" {
+        if detail.contains("CoveringRecord") {
+            KEY_WAIT_COVERING_RECORD
+        } else if detail.contains("Proof") {
+            KEY_WAIT_PROOF
+        } else {
+            reason
+        }
+    } else {
+        reason
+    };
+    WaitKind::Other(Arc::from(token))
+}
+
+/// The fixed wait of a statement no key record of its signer covers.
+pub const KEY_WAIT_COVERING_RECORD: &str = "waits_on_key_covering_record";
+/// The fixed wait of a statement whose key is not yet proven of its issuer.
+pub const KEY_WAIT_PROOF: &str = "waits_on_key_proof";
+
 fn port_error(e: &EngineError) -> PortError {
     PortError::Unavailable(format!("{}: {e}", e.kind()))
 }
@@ -926,7 +950,7 @@ impl PersistStore {
             .edition2_held_reason(row.0)
             .await
             .map_err(|e| port_error(&e))?;
-        Ok(held.map(|h| WaitKind::Other(Arc::from(h.reason.as_str()))))
+        Ok(held.map(|h| held_wait(&h.reason, &h.detail)))
     }
 
     async fn finish(&self, r: Result<Mapped, EngineError>) -> Result<PutOutcome, PortError> {
@@ -958,9 +982,7 @@ impl StorePort for PersistStore {
             .put_edition2_statement(&statement, offered_row_id.map(|r| r.0))
             .await
             .map(|o| outcome_from(&o));
-        let out = self.finish(r).await?;
-        self.after_admit(&statement, &out).await?;
-        Ok(out)
+        self.finish(r).await
     }
 
     async fn apply(
@@ -974,9 +996,7 @@ impl StorePort for PersistStore {
             .apply_replicated_statement(&statement, &offered_row_id.0)
             .await
             .map(|o| replicated_outcome_from(&o));
-        let out = self.finish(r).await?;
-        self.after_admit(&statement, &out).await?;
-        Ok(out)
+        self.finish(r).await
     }
 
     async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError> {
@@ -1242,7 +1262,7 @@ impl StorePort for PersistStore {
         &self,
         w: BlobWriter,
     ) -> Result<Result<Published, RefusalName>, PortError> {
-        Ok(self.finish_blob_impl(w))
+        self.finish_blob_impl(w)
     }
 
     async fn abort_blob(&self, w: BlobWriter) -> Result<(), PortError> {
