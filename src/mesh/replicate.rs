@@ -2152,6 +2152,24 @@ impl PeerSession {
         a: &mut Vec<Action>,
     ) {
         let id = from_wire(&statement_id);
+        // A row whose want timed out twice is OWED: asked for again later. If
+        // the answer to an earlier ask arrives now (a slow, shaped link takes
+        // longer than the want timer), it is the row we wanted: take it as the
+        // answer, never count it as unsolicited.
+        if !self.wanted.contains_key(&id) {
+            if let Some(o) = self.owed.remove(&id) {
+                self.wanted.insert(
+                    id,
+                    WantState {
+                        class: o.class,
+                        sent_at: self.now,
+                        attempts: o.attempts,
+                        retried: true,
+                        applying: Vec::new(),
+                    },
+                );
+            }
+        }
         let Some(w) = self.wanted.get_mut(&id) else {
             // A second copy of a row already taken (two Wants were served: the
             // first row was slow and the want timer sent another) is a
@@ -3776,6 +3794,77 @@ mod tests {
         });
         assert_eq!(s.in_flight(), 0);
         assert_eq!(s.owed(), 0);
+    }
+
+    /// Catches a row the peer wanted that is counted unsolicited: on a link
+    /// whose delivery is slower than the want timer (a shaped link carries a row
+    /// as several cells), the want times out twice and is owed, and then the
+    /// answer to the first ask arrives. It is the row asked for: taken once, its
+    /// want settled, nothing counted unsolicited, and the owed ask forgotten.
+    #[test]
+    fn a_row_that_answers_a_want_already_owed_is_taken_and_never_unsolicited() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        let mut now = 0u64;
+        s.on(Event::LinkUp { now_ms: now });
+        let id = StatementId([6; 32]);
+        let wid = frame::StatementId([6; 32]);
+        let have = Frame::Have {
+            entries: vec![frame::HaveEntry { id: wid, class: 2 }],
+        };
+        s.on(Event::Frame {
+            frame: &have,
+            now_ms: now,
+        });
+        s.on(Event::Held {
+            statement_id: id,
+            has: false,
+        });
+        // The want times out, is retried, times out again and is owed.
+        let mut owed = false;
+        for _ in 0..8 {
+            now += 3_001;
+            let mut acts = s.on(Event::Tick { now_ms: now });
+            if acts
+                .iter()
+                .any(|x| matches!(x, Action::Has { statement_id } if *statement_id == id))
+            {
+                acts.extend(s.on(Event::Held {
+                    statement_id: id,
+                    has: false,
+                }));
+            }
+            if counted(&acts, TOKEN_WANT_TIMEOUT_OWED) > 0 {
+                owed = true;
+                break;
+            }
+        }
+        assert!(owed, "the want was owed");
+        assert!(s.owed() >= 1);
+        // The answer to the first ask arrives now.
+        let row = Frame::Row {
+            row_id: frame::RowId([9; 32]),
+            statement_id: wid,
+            statement: Arc::from(&b"answer to an owed want"[..]),
+        };
+        let acts = s.on(Event::Frame {
+            frame: &row,
+            now_ms: now,
+        });
+        assert_eq!(counted(&acts, TOKEN_ROW_UNSOLICITED), 0, "{acts:?}");
+        assert!(acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+        s.on(Event::Applied {
+            statement_id: id,
+            outcome: PutOutcome::Admitted,
+        });
+        assert_eq!(s.in_flight(), 0);
+        assert_eq!(s.owed(), 0, "the owed ask is forgotten");
+        // A late second copy is a duplicate, not unsolicited.
+        let acts = s.on(Event::Frame {
+            frame: &row,
+            now_ms: now,
+        });
+        assert_eq!(counted(&acts, TOKEN_ROW_UNSOLICITED), 0, "{acts:?}");
+        assert_eq!(counted(&acts, TOKEN_ROW_DUPLICATE), 1, "{acts:?}");
     }
 
     /// Catches a retryable refusal that is given up on after `max_retries`,

@@ -63,7 +63,7 @@ use super::frame::{
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
-use super::mailbox::{Membership, SendOutcome};
+use super::mailbox::SendOutcome;
 use super::metrics::Recorder;
 use super::pace::{EgressPort, PaceSink, PacerTask, PieceGate, Queued};
 use super::peer::PaceRoutes;
@@ -173,6 +173,8 @@ pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
 /// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
 pub const JOIN_REQUEST_KIND: u32 = 2;
 const MAIL_CMDS: usize = 256;
+/// The default most provisional media links held at once.
+pub const MEDIA_PROVISIONAL_MAX: usize = 8;
 const ONION_QUEUE: usize = 256;
 /// How often the relay set is read again.
 const ONION_FETCH_EVERY: Duration = Duration::from_secs(30);
@@ -275,6 +277,10 @@ pub struct WireConfig {
     /// that cannot open a media link (a v1 link-open) is called over its
     /// identity link when that link is not shaped, else the call waits, named.
     pub media_plane: bool,
+    /// Most media links a node keeps for peers while no call that names them
+    /// is running (one per peer, each earned by an attributed identity link and
+    /// closed after the idle bound if no call claims it).
+    pub media_provisional_max: usize,
     /// The host's side of the mailbox: delivery, outcomes, who may carry.
     /// `None`: deliveries are counted and nothing more, and the preferred
     /// peers are the only forwarders.
@@ -296,6 +302,7 @@ impl Default for WireConfig {
             blob: None,
             call: None,
             media_plane: true,
+            media_provisional_max: MEDIA_PROVISIONAL_MAX,
             mail_host: None,
         }
     }
@@ -606,6 +613,8 @@ struct Shared {
     /// peer holds no call.
     peer_shaped_only: Mutex<std::collections::HashSet<LinkHandle>>,
     media_plane: bool,
+    media_provisional_max: usize,
+    provisional: Mutex<HashMap<LinkHandle, PeerRef>>,
     planes: PlaneClaims,
     media: Mutex<MediaTable>,
     media_state: Mutex<MediaState>,
@@ -904,6 +913,8 @@ impl Mesh {
             shaped: Mutex::new(std::collections::HashSet::new()),
             peer_shaped_only: Mutex::new(std::collections::HashSet::new()),
             media_plane: wire.media_plane,
+            media_provisional_max: wire.media_provisional_max,
+            provisional: Mutex::new(HashMap::new()),
             planes: Arc::new(Mutex::new(HashMap::new())),
             media: Mutex::new(MediaTable::new()),
             media_state: Mutex::new(MediaState::default()),
@@ -1867,28 +1878,15 @@ async fn mail_loop(
         };
         let now = sh.clock.now_ms();
         wire.handle(input, now);
-        // The store's `room_member` answers each ask. `Waiting`, an error and a
-        // peer whose key cannot be read are Unknown (asked again later): never
-        // "not a member", and nothing is announced on a guess.
+        // Every membership ask is answered Unknown (asked again later): nothing
+        // is announced on a guess. The mailbox's "room" is a RECIPIENT id (the
+        // thumbprint of a room key), and the store's `room_member` is asked
+        // about a room's GROUP id: two different things. What this loop lacks
+        // is the map from a room key's thumbprint to its room's group id (the
+        // key's record names its room); with it each ask becomes
+        // `room_member(group, peer)`.
         let asks = wire.membership_asks(now);
-        for ask in asks {
-            let member = match thumbprint_of(&ask.peer) {
-                Some(key) => match sh.store.room_member(&ask.room, &key).await {
-                    Ok(RoomMember::Member { .. }) => Membership::Member,
-                    Ok(RoomMember::NotMember) => Membership::NotMember,
-                    Ok(RoomMember::Waiting(_)) | Err(_) => Membership::Unknown,
-                },
-                None => Membership::Unknown,
-            };
-            wire.handle(
-                MailInput::Membership {
-                    link: ask.link,
-                    room: ask.room,
-                    member,
-                },
-                now,
-            );
-        }
+        wire.answer_unknown(&asks, now);
     }
 }
 
@@ -2477,9 +2475,35 @@ fn media_dial_failed(sh: &Arc<Shared>, dest: [u8; 16]) {
     }
 }
 
+/// A media open while no call runs: kept provisionally only if the peer holds
+/// an ATTRIBUTED identity link to this node, at most one per peer and
+/// `media_provisional_max` in all; refused over a bound by a fixed token.
+fn media_provisional(sh: &Arc<Shared>, link: LinkHandle, peer: &PeerRef) -> Option<&'static str> {
+    let has_identity = sh.lock().links.values().any(|i| {
+        i.plane == 0 && matches!(&i.state, LinkState::Attributed { peer: p } if p == peer)
+    });
+    if !has_identity {
+        return Some("mesh_media_refused_no_identity_link");
+    }
+    let mut prov = sh
+        .provisional
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if prov.values().any(|p| p == peer) {
+        return Some("mesh_media_refused_provisional_peer");
+    }
+    if prov.len() >= sh.media_provisional_max {
+        return Some("mesh_media_refused_provisional_full");
+    }
+    prov.insert(link, peer.clone());
+    sh.rec.count("mesh_media_open_provisional", Scope::Node);
+    None
+}
+
 /// Why a bulk-plane link is refused at open, if it is: a stable token.
 async fn media_open_refusal(
     sh: &Arc<Shared>,
+    link: LinkHandle,
     initiator: bool,
     peer: &PeerRef,
 ) -> Option<&'static str> {
@@ -2500,10 +2524,7 @@ async fn media_open_refusal(
         Ok(MayShow::Waiting(_)) | Err(_) => match sh.call.get().map(|c| c.roster_state(peer)) {
             Some(RosterState::NotOnRoster) => Some("mesh_media_refused_not_on_roster"),
             Some(RosterState::OnRoster) => None,
-            Some(RosterState::NoCall) => {
-                sh.rec.count("mesh_media_open_provisional", Scope::Node);
-                None
-            }
+            Some(RosterState::NoCall) => media_provisional(sh, link, peer),
             None => Some("mesh_media_wait_standing"),
         },
     }
@@ -2554,7 +2575,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             // by name; a responder also refuses one from a key that shares no
             // room or contact with it (the store's standing read; a store that
             // cannot say yet is a wait, never a guess).
-            if let Some(token) = media_open_refusal(&sh, initiator, peer).await {
+            if let Some(token) = media_open_refusal(&sh, link, initiator, peer).await {
                 sh.rec.count(token, Scope::Link(link));
                 let sh2 = Arc::clone(&sh);
                 sh.spawn(async move { sh2.layer.close(link).await });
@@ -2654,6 +2675,10 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             },
         }
     }
+    sh.provisional
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&link);
     sh.lock().links.remove(&link);
     sh.bump_links();
     sh.media
