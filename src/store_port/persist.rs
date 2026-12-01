@@ -16,7 +16,7 @@
 //! | `since` | `FederationDirectory::edition2_statements_since` |
 //! | `held_reason` | `ask::admit::lacks` (the rows its refs name that are not held), then `Engine::edition2_held_reason` |
 //! | `id_of` | `receipts::statement_id_of` and `RowId::of_statement` (pure) |
-//! | `may_receive`, `may_show_address`, `audience`, and every blob verb (`blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`, `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`, `write_part`, `finish_blob`, `abort_blob`, `received_by`) | not built at this pin: `Unavailable` |
+//! | `may_show_address`, `audience`, and every blob verb (`blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`, `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`, `write_part`, `finish_blob`, `abort_blob`, `received_by`) | not built at this pin: `Unavailable` |
 //!
 //! Row ids the engine does not hand back beside a statement are computed by
 //! the engine's own pure function `RowId::of_statement` from the statement's
@@ -38,7 +38,8 @@ use crate::rooms::store::{RoomStateStore, StoreFault};
 use async_trait::async_trait;
 use ciris_persist::ask::accord::{accord_set, AccordError, AccordKind, AccordSet};
 use ciris_persist::ask::audience::{
-    may_receive as engine_may_receive, AudienceError, MayReceive as EngineMayReceive,
+    may_receive as engine_may_receive, may_receive_many as engine_may_receive_many, AudienceError,
+    MayReceive as EngineMayReceive,
 };
 use ciris_persist::ask::hello::{route_admission_set, AdmissionSet, HelloError};
 use ciris_persist::ask::reads::{
@@ -1050,6 +1051,67 @@ impl StorePort for PersistStore {
                 .fetch_add(lacks as u64, Ordering::Relaxed);
         }
         Ok(out)
+    }
+
+    async fn may_receive_many(
+        &self,
+        peer: &PeerRef,
+        ids: &[StatementId],
+    ) -> Result<Vec<MayReceive>, PortError> {
+        // One audience context for the whole page: the engine loads it once
+        // and answers each row over it. The answers come back in the order
+        // asked, one per id; a statement not held or with no placement is a
+        // wait and is not put to the engine.
+        let dir = self.dir();
+        let mut out: Vec<Option<MayReceive>> = Vec::with_capacity(ids.len());
+        let mut rows: Vec<EngineRowId> = Vec::new();
+        let mut at: Vec<usize> = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let held = dir
+                .edition2_statement(&id.0)
+                .await
+                .map_err(|e| port_error(&e))?;
+            match held.as_deref().map(row_of) {
+                None => out.push(Some(MayReceive::Waiting(WaitKind::Other(Arc::from(
+                    AUDIENCE_NOT_HELD,
+                ))))),
+                Some(None) => {
+                    self.audience_waits.fetch_add(1, Ordering::Relaxed);
+                    out.push(Some(MayReceive::Waiting(WaitKind::Other(Arc::from(
+                        AUDIENCE_UNDECIDED,
+                    )))));
+                }
+                Some(Some(row)) => {
+                    rows.push(EngineRowId(row.0));
+                    at.push(i);
+                    out.push(None);
+                }
+            }
+        }
+        if !rows.is_empty() {
+            let answers = engine_may_receive_many(dir.as_ref(), &rows, &peer.0.to_string())
+                .await
+                .map_err(|e| audience_error(&e))?;
+            if answers.len() != rows.len() {
+                return Err(PortError::Corrupt(
+                    "audience read: answer count differs from rows asked".to_owned(),
+                ));
+            }
+            for (i, (_, ans)) in at.into_iter().zip(answers.iter()) {
+                let (m, lacks) = may_receive_from(ans);
+                if matches!(m, MayReceive::Waiting(_)) {
+                    self.audience_waits.fetch_add(1, Ordering::Relaxed);
+                    self.audience_lacks
+                        .fetch_add(lacks as u64, Ordering::Relaxed);
+                }
+                out[i] = Some(m);
+            }
+        }
+        out.into_iter()
+            .map(|m| {
+                m.ok_or_else(|| PortError::Corrupt("audience read: unanswered row".to_owned()))
+            })
+            .collect()
     }
 
     async fn may_show_address(&self, _peer: &PeerRef) -> Result<MayShow, PortError> {

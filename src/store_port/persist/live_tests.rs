@@ -748,6 +748,52 @@ async fn store_port_live_a_nodes_own_rows_are_never_answered_no() {
     );
 }
 
+/// Catches the batched audience read giving a different answer, or a
+/// different order, than asking one statement at a time: the accord set's
+/// statements, a statement the store does not hold in the middle, and a
+/// node's own rows, asked both ways.
+#[tokio::test]
+async fn store_port_live_the_batched_audience_read_answers_as_the_single_one_in_order() {
+    let n = node_with_own_route(0xa7).await;
+    let dir = n.live.store.engine.federation_directory();
+    let set = accord_set(dir.as_ref(), 64, 262_144).await.unwrap();
+    let stranger = PeerRef::new("urn:test:stranger");
+    let mut ids: Vec<StatementId> = set
+        .items
+        .iter()
+        .map(|i| StatementId(i.statement_id))
+        .collect();
+    ids.insert(ids.len() / 2, StatementId([0x5a; 32]));
+    for bytes in [&n.record, &n.route] {
+        ids.push(n.live.store.id_of(bytes).await.unwrap().unwrap().0);
+    }
+    assert!(ids.len() >= 4, "{}", ids.len());
+    let mut single = Vec::new();
+    for id in &ids {
+        single.push(n.live.store.may_receive(&stranger, id).await.unwrap());
+    }
+    let many = n
+        .live
+        .store
+        .may_receive_many(&stranger, &ids)
+        .await
+        .unwrap();
+    assert_eq!(many, single);
+    assert!(many.contains(&MayReceive::Yes), "{many:?}");
+    assert!(
+        many.contains(&MayReceive::Waiting(WaitKind::Other(Arc::from(
+            AUDIENCE_NOT_HELD
+        ))))
+    );
+    assert!(n
+        .live
+        .store
+        .may_receive_many(&stranger, &[])
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 /// At persist 38155d63 a key record is placed at commons and a row a held,
 /// counted bundle cites is placed with the bundle (commit 0c9008b0): the
 /// genesis seat's binding and the cited key records answer YES to a stranger.
