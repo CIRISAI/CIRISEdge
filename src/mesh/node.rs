@@ -1824,7 +1824,7 @@ const MEDIA_KEEP_EVERY: Duration = Duration::from_millis(500);
 /// How long a dial for a media link may be in flight before another is tried.
 const MEDIA_DIAL_WINDOW: Duration = Duration::from_secs(10);
 /// How long a peer that could not open a media link is not asked again.
-const NO_MEDIA_FOR: Duration = Duration::from_secs(600);
+const NO_MEDIA_FOR: Duration = Duration::from_mins(10);
 /// Media link dials that fail before attribution, before a peer is taken to
 /// be one that cannot open a media link.
 const MEDIA_FAILS_TO_FALLBACK: u32 = 2;
@@ -1933,6 +1933,7 @@ fn media_fallback_if_needed(sh: &Arc<Shared>, dest: [u8; 16]) {
 
 /// The one task that opens media links the call wants and closes the ones no
 /// call uses any more. Dials are spawned, never awaited here.
+#[allow(clippy::too_many_lines)] // one tick, read top to bottom
 async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(MEDIA_KEEP_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2097,6 +2098,7 @@ async fn media_open_refusal(
 /// One media-plane link, from hand-up to close. It carries call frames and
 /// media datagrams only, takes no part in the dial policy, replication, the
 /// accord set, the mailbox, blobs or shaping, and has one per peer.
+#[allow(clippy::too_many_lines)] // one select loop with its set-up
 async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     let LinkUp {
         link,
@@ -2144,8 +2146,8 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                 sh.spawn(async move { sh2.layer.close(link).await });
                 break;
             }
-            match (destination, link_id, media.take()) {
-                (Some(dest), Some(lid), Some(m)) => {
+            if let (Some(dest), Some(lid), Some(m)) = (destination, link_id, media.take()) {
+                {
                     let verdict = sh
                         .media
                         .lock()
@@ -2207,11 +2209,10 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                         }
                     }
                 }
-                _ => {
-                    sh.rec.count("mesh_media_link_unusable", Scope::Link(link));
-                    let sh2 = Arc::clone(&sh);
-                    sh.spawn(async move { sh2.layer.close(link).await });
-                }
+            } else {
+                sh.rec.count("mesh_media_link_unusable", Scope::Link(link));
+                let sh2 = Arc::clone(&sh);
+                sh.spawn(async move { sh2.layer.close(link).await });
             }
         }
         tokio::select! {

@@ -294,6 +294,7 @@ async fn cast(
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // a test fixture's knobs
 /// [`cast`], with shaping on at every node when `shaping` (each node's layer
 /// then reports one hop, as the shaping book needs).
 async fn cast_with(
