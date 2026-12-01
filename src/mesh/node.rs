@@ -1313,6 +1313,8 @@ async fn dial_loop(
         for a in actions {
             match a {
                 DialAction::Dial { destination } => {
+                    let (reason, redial, fails) = dialer.dial_reason(&destination);
+                    tracing::debug!(reason, redial, fails, "mesh node: dial started");
                     sh.rec.count(TOKEN_DIAL_STARTED, Scope::Node);
                     sh.recent_dials
                         .lock()

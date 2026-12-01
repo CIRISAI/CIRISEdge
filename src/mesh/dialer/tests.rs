@@ -860,3 +860,19 @@ fn a_clean_close_of_a_young_link_is_no_failure_and_starts_no_backoff() {
     let w = wake(&a).unwrap() - (now + 10);
     assert!((800..=1_200).contains(&w), "base delay, got {w}");
 }
+
+/// Catches a dial that starts with no stated reason: a heard announce is
+/// named so, and the redial after a failure says it is one.
+#[test]
+fn a_dial_names_why_it_started_and_a_redial_says_so() {
+    let mut a = Dialer::new(d(1), cfg());
+    a.on(DialEvent::Start { now_ms: 0 });
+    let acts = a.on(heard(2, 10));
+    assert_eq!(dials(&acts), vec![d(2)]);
+    assert_eq!(a.dial_reason(&d(2)), ("heard_announce", false, 0));
+    a.on(fail(2, 20));
+    let acts = a.on(DialEvent::Tick { now_ms: 100_000 });
+    assert_eq!(dials(&acts), vec![d(2)]);
+    assert_eq!(a.dial_reason(&d(2)), ("heard_announce", true, 1));
+    assert_eq!(a.dial_reason(&d(9)).0, "unknown");
+}

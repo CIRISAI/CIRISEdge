@@ -832,6 +832,25 @@ impl Dialer {
         }
     }
 
+    /// Why a dial to `dest` starts, as a name with no address in it: the
+    /// class that put it first (`preferred`, `wanted`, `heard_announce`) and
+    /// whether earlier tries failed (`redial`). For a debug line.
+    #[must_use]
+    pub fn dial_reason(&self, dest: &[u8; 16]) -> (&'static str, bool, u32) {
+        match self.peers.get(dest) {
+            Some(p) => (
+                match p.class() {
+                    0 => "preferred",
+                    1 => "wanted",
+                    _ => "heard_announce",
+                },
+                p.fails > 0,
+                p.fails,
+            ),
+            None => ("unknown", false, 0),
+        }
+    }
+
     fn earliest_timer(&self) -> Option<u64> {
         let mut at: Option<u64> = None;
         let mut note = |t: u64| at = Some(at.map_or(t, |a| a.min(t)));

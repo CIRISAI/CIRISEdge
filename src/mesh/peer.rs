@@ -2225,6 +2225,12 @@ pub async fn run_links_full(
                         continue;
                     }
                 }
+                tracing::debug!(
+                    initiator,
+                    has_destination = peer_destination.is_some(),
+                    live_links = tasks.len() + 1,
+                    "mesh peer: link up"
+                );
                 let (tx, rx) = mpsc::channel(cfg.link_queue.max(1));
                 tasks.insert(link, tx);
                 let mut session = LinkSession::new(node.clone(), cfg, StdRng::from_entropy());
@@ -3041,6 +3047,7 @@ impl LinkTask {
                         queue.push_back(Owned::Store(answer));
                     }
                     SessionAction::Ready { peer } => {
+                        tracing::debug!(attributed = peer.is_some(), "mesh peer: link keyed");
                         // HOOKUP anchor: a code dial must key to the code's node.
                         if self.code_keyed().await {
                             return;
