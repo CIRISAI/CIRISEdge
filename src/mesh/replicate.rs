@@ -60,12 +60,21 @@
 //!    whole feed and one question per row: the price of an overflow, paid at
 //!    most once per interval.
 //!
-//!    Where the trigger comes from: the driver wakes every session on a row
-//!    admitted through any session (`AdmittedWake`) and when the host calls
-//!    `Node::store_changed`; the wake carries no class, so the core learns the
-//!    class from the feed walk it starts. A row the host writes straight to
-//!    the store without that call gives no wake; the walk then sees it at the
-//!    next repeating pass (`readvertise_ms`, doubling to `readvertise_max_ms`).
+//!    What owes a pass (every one is coalesced under the interval above):
+//!    a wake from the driver (`Event::StoreChanged`: a row admitted through
+//!    any session, or the host's `Node::store_changed`) while rows are
+//!    withheld; a fresh class 0 or 1 item read by the feed walk while rows
+//!    are withheld; and a `No` that comes back for a question put before the
+//!    latest change (every question records the change count when issued), so
+//!    a change that came while the withheld set was empty, or after a pass
+//!    began, is not lost. The wake carries no class, and a held statement that
+//!    concludes is a wake (the row that concluded it was admitted), not
+//!    necessarily a new class 0 or 1 feed item: so the wake itself is a
+//!    trigger. Cost of that rule: at most `max_withheld` store questions per
+//!    `reask_min_interval_ms` per link, and no feed read. A row the host
+//!    writes straight to the store without `store_changed` gives no wake; the
+//!    walk sees it at the next repeating pass (`readvertise_ms`, doubling to
+//!    `readvertise_max_ms`).
 //!
 //! The session never looks inside statement bytes and never computes an id.
 //!
@@ -812,7 +821,10 @@ pub struct PeerSession {
     /// A re-ask pass has questions queued or outstanding.
     reask_active: bool,
     reask_last_ms: Option<u64>,
-    asks: BTreeMap<StatementId, VecDeque<Purpose>>,
+    asks: BTreeMap<StatementId, VecDeque<(Purpose, u64)>>,
+    /// Counts every change that can turn a `No` into a `Yes` (a wake from the
+    /// store, a fresh class 0 or 1 feed item). Each ask records it when issued.
+    change_gen: u64,
     ask_total: usize,
     out_have: Vec<(StatementId, u8)>,
     known_class: BTreeMap<StatementId, u8>,
@@ -897,6 +909,7 @@ impl PeerSession {
             reask_active: false,
             reask_last_ms: None,
             asks: BTreeMap::new(),
+            change_gen: 0,
             ask_total: 0,
             out_have: Vec::new(),
             known_class: BTreeMap::new(),
@@ -1296,7 +1309,24 @@ impl PeerSession {
         }
     }
 
+    /// One re-ask pass is owed (coalesced).
+    fn owe_reask(&mut self, a: &mut Vec<Action>) {
+        if !self.reask_wanted {
+            self.reask_wanted = true;
+            count(a, TOKEN_ADVERTISE_REASK_TRIGGER);
+        }
+    }
+
     fn on_store_changed(&mut self, a: &mut Vec<Action>) {
+        // Any wake (a row admitted from any peer, or the host's own write) can
+        // change an audience, with or without a new class 0 or 1 feed item (a
+        // held statement that concludes shows up as a wake, not as a feed
+        // class). With rows withheld, a pass is owed; with none, the change is
+        // remembered so a `No` still in flight is asked again.
+        self.change_gen = self.change_gen.wrapping_add(1);
+        if !self.withheld.is_empty() || self.withheld_overflow {
+            self.owe_reask(a);
+        }
         // What an owed statement waits for may have just arrived. Try it
         // again, but no sooner than `min_retry_ms` after the last try, so a
         // stream of changes cannot make a busy loop.
@@ -1323,7 +1353,10 @@ impl PeerSession {
     // --------------------------------------------------------- advertise
 
     fn ask(&mut self, id: StatementId, row_id: RowId, purpose: Purpose, a: &mut Vec<Action>) {
-        self.asks.entry(id).or_default().push_back(purpose);
+        self.asks
+            .entry(id)
+            .or_default()
+            .push_back((purpose, self.change_gen));
         self.ask_total += 1;
         a.push(Action::AskMayReceive {
             statement_id: id,
@@ -1339,13 +1372,16 @@ impl PeerSession {
         a: &mut Vec<Action>,
     ) {
         for (id, _) in &items {
-            self.asks.entry(*id).or_default().push_back(purpose);
+            self.asks
+                .entry(*id)
+                .or_default()
+                .push_back((purpose, self.change_gen));
             self.ask_total += 1;
         }
         a.push(Action::AskMayReceiveMany { items });
     }
 
-    fn pop_ask(&mut self, id: StatementId) -> Option<Purpose> {
+    fn pop_ask(&mut self, id: StatementId) -> Option<(Purpose, u64)> {
         let q = self.asks.get_mut(&id)?;
         let p = q.pop_front();
         if q.is_empty() {
@@ -1461,9 +1497,11 @@ impl PeerSession {
         let fresh = items
             .iter()
             .any(|i| clamp_class(i.class) <= 1 && high.is_none_or(|h| i.cursor > h));
-        if fresh && (!self.withheld.is_empty() || self.withheld_overflow) && !self.reask_wanted {
-            self.reask_wanted = true;
-            count(a, TOKEN_ADVERTISE_REASK_TRIGGER);
+        if fresh {
+            self.change_gen = self.change_gen.wrapping_add(1);
+            if !self.withheld.is_empty() || self.withheld_overflow {
+                self.owe_reask(a);
+            }
         }
         // A pass on the single feed READS the whole feed but ASKS about and
         // SENDS only what a pass owes: class 0, the young range, and one slice
@@ -1557,12 +1595,23 @@ impl PeerSession {
         answer: &MayReceive,
         a: &mut Vec<Action>,
     ) {
-        match self.pop_ask(id) {
-            Some(Purpose::Advertise) => self.advertise_answer(id, row_id, answer, a),
-            Some(Purpose::Retry) => self.retry_answer(id, answer, a),
-            Some(Purpose::Reask) => self.reask_answer(id, row_id, answer, a),
-            Some(Purpose::Serve(b)) => self.serve_answer(b, id, answer, a),
-            None => {}
+        let Some((purpose, issued)) = self.pop_ask(id) else {
+            return;
+        };
+        match purpose {
+            Purpose::Advertise => self.advertise_answer(id, row_id, answer, a),
+            Purpose::Retry => self.retry_answer(id, answer, a),
+            Purpose::Reask => self.reask_answer(id, row_id, answer, a),
+            Purpose::Serve(b) => self.serve_answer(b, id, answer, a),
+        }
+        // A `No` for a question put before the latest change may be stale: the
+        // store could have answered before the change took effect. It is asked
+        // again, whether or not the withheld set was empty when the change came.
+        if matches!(answer, MayReceive::No(_))
+            && issued < self.change_gen
+            && !matches!(purpose, Purpose::Serve(_))
+        {
+            self.owe_reask(a);
         }
     }
 
@@ -5849,6 +5898,18 @@ mod tests {
 
         /// Answer every read, ask and get until the session is quiet.
         fn run(&self, s: &mut PeerSession, first: Vec<Action>) -> Vec<Action> {
+            self.run_hold(s, first, &mut Vec::new(), false)
+        }
+
+        /// Like `run`; with `keep` the batched asks are not answered but
+        /// pushed to `held`, for the test to answer in the order it chooses.
+        fn run_hold(
+            &self,
+            s: &mut PeerSession,
+            first: Vec<Action>,
+            held: &mut Vec<Vec<(StatementId, RowId)>>,
+            keep: bool,
+        ) -> Vec<Action> {
             let mut seen = Vec::new();
             let mut queue: VecDeque<Action> = first.into();
             while let Some(act) = queue.pop_front() {
@@ -5876,6 +5937,7 @@ mod tests {
                         row_id: *row_id,
                         answer: self.answer(*statement_id),
                     })),
+                    Action::AskMayReceiveMany { items } if keep => held.push(items.clone()),
                     Action::AskMayReceiveMany { items } => queue.extend(
                         s.on(Event::MayReceiveMany {
                             answers: items
@@ -5968,7 +6030,9 @@ mod tests {
         st.items.push(item(2, 1));
         s.on(Event::Tick { now_ms: 2_000 });
         let acts = st.changed(&mut s);
-        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_TRIGGER), 1);
+        // The wake owes a pass and the fresh row owes another; the second
+        // waits out the interval.
+        assert!(tally(&acts, TOKEN_ADVERTISE_REASK_TRIGGER) >= 1);
         assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "one pass");
         assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_ASKED), 1);
         assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_YES), 0);
@@ -5977,6 +6041,12 @@ mod tests {
             BTreeSet::from([sid(2)]),
             "only the new row"
         );
+
+        // The pass owed behind it runs once the interval has passed; still No.
+        let acts = st.tick(&mut s, 3_000);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_YES), 0);
+        assert!(have_ids(&acts).is_empty());
 
         // The audience widens: another class 1 row lands, the answer is Yes.
         st.no.clear();
@@ -6181,5 +6251,104 @@ mod tests {
     #[test]
     fn within_the_bound_a_pass_asks_the_set_and_does_not_re_walk() {
         overflow_case(10, 64);
+    }
+
+    fn answers(
+        items: &[(StatementId, RowId)],
+        a: &MayReceive,
+    ) -> Vec<(StatementId, RowId, MayReceive)> {
+        items.iter().map(|(i, r)| (*i, *r, a.clone())).collect()
+    }
+
+    fn no() -> MayReceive {
+        MayReceive::No(RefusalName::new("not-in-audience"))
+    }
+
+    /// Catches a change that comes while the withheld set is empty and a
+    /// question is out: the `No` that comes back was answered before the
+    /// change, and nothing would ask it again.
+    #[test]
+    fn a_no_for_a_question_put_before_a_wake_is_asked_again_though_the_set_was_empty() {
+        let st = Script {
+            items: vec![item(1, 2)],
+            no: BTreeSet::new(),
+        };
+        let mut s = PeerSession::new(peer_a(), ReplicateConfig::default());
+        let mut held = Vec::new();
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        st.run_hold(&mut s, first, &mut held, true);
+        assert_eq!(held.len(), 1, "the advertise question is out");
+        // The audience changes: a wake with nothing withheld yet.
+        let first = s.on(Event::StoreChanged);
+        let acts = st.run_hold(&mut s, first, &mut held, true);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 0);
+        // The old answer comes back: No (it was given before the change).
+        let first = s.on(Event::MayReceiveMany {
+            answers: answers(&held[0], &no()),
+        });
+        let acts = st.run(&mut s, first);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "{acts:?}");
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_YES), 1);
+        assert!(have_ids(&acts).contains(&sid(1)));
+    }
+
+    /// Catches a change consumed by a pass that was already running: a page
+    /// asked before the change returns its `No` after the pass began, and the
+    /// pass cannot have covered it. One more pass follows, after the interval.
+    #[test]
+    fn a_no_returning_after_a_pass_began_for_a_question_put_before_the_change_is_asked_again() {
+        let st = Script {
+            items: vec![item(1, 2), item(2, 2)],
+            no: BTreeSet::new(),
+        };
+        let cfg = ReplicateConfig {
+            feed_page_limit: 1,
+            ..ReplicateConfig::default()
+        };
+        let mut s = PeerSession::new(peer_a(), cfg);
+        let mut held = Vec::new();
+        let first = s.on(Event::LinkUp { now_ms: 0 });
+        st.run_hold(&mut s, first, &mut held, true);
+        let first = s.on(Event::MayReceiveMany {
+            answers: answers(&held[0], &no()),
+        });
+        st.run_hold(&mut s, first, &mut held, true);
+        assert_eq!(held.len(), 2, "page two's question is out");
+        // The change: a pass over the one withheld id begins.
+        let first = s.on(Event::StoreChanged);
+        let acts = st.run_hold(&mut s, first, &mut held, true);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1);
+        assert_eq!(held.len(), 3);
+        let first = s.on(Event::MayReceiveMany {
+            answers: answers(&held[2], &MayReceive::Yes),
+        });
+        let acts = st.run(&mut s, first);
+        assert!(have_ids(&acts).contains(&sid(1)));
+        // Page two's old answer: No. Inside the interval nothing runs yet.
+        let first = s.on(Event::MayReceiveMany {
+            answers: answers(&held[1], &no()),
+        });
+        let acts = st.run(&mut s, first);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 0);
+        let acts = st.tick(&mut s, 1_000);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "{acts:?}");
+        assert!(have_ids(&acts).contains(&sid(2)));
+    }
+
+    /// Catches an audience that changes with no new class 0 or 1 feed item
+    /// (a held statement concluding): the wake alone owes the pass.
+    #[test]
+    fn a_wake_with_rows_withheld_and_no_new_feed_item_asks_them_again() {
+        let mut st = Script {
+            items: vec![item(1, 2)],
+            no: BTreeSet::from([sid(1)]),
+        };
+        let mut s = PeerSession::new(peer_a(), ReplicateConfig::default());
+        let acts = st.up(&mut s, 0);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_WITHHELD), 1);
+        st.no.clear();
+        let acts = st.changed(&mut s);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "{acts:?}");
+        assert!(have_ids(&acts).contains(&sid(1)));
     }
 }
