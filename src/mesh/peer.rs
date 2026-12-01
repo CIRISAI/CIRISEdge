@@ -545,6 +545,9 @@ pub enum SessionAction {
     ShapeControl(Vec<u8>),
     /// One opened message of a shaped link: a cell.
     ShapeCell(Vec<u8>),
+    /// A bare onion frame (`CONP`) on a link that is not shaped: for the onion
+    /// wire, which refuses it by name. The link stays up.
+    Onion(Vec<u8>),
     /// Count this token. Nothing else happens.
     Count {
         /// The stable telemetry token.
@@ -1441,6 +1444,11 @@ impl LinkSession {
     }
 
     fn on_frame(&mut self, plaintext: &[u8]) -> Vec<SessionAction> {
+        // An onion frame is not a mesh frame; a bare one is the onion wire's to
+        // refuse, and does not close the link.
+        if crate::onion::relay::is_onion_frame(plaintext) {
+            return vec![SessionAction::Onion(plaintext.to_vec())];
+        }
         let frame = match Frame::decode(plaintext) {
             Ok(f) => f,
             Err(e) => return self.fail(e.token()),
@@ -1977,6 +1985,7 @@ pub async fn run_links_with(
         pacing: None,
         shape: None,
         planes: None,
+        onion: None,
     };
     run_links_full(node, layer, store, up, cfg, stats, opts).await
 }
@@ -2032,6 +2041,19 @@ pub struct RunOptions {
     /// dial registers here BEFORE it dials; the link that comes up to that
     /// destination takes the claim (once). `None`: every dial is identity.
     pub planes: Option<PlaneClaims>,
+    /// Where a bare onion frame goes. `None`: it is refused and counted here.
+    pub onion: Option<OnionSink>,
+}
+
+/// Where a bare onion frame goes: the link and the frame (a newtype so the
+/// options stay `Debug`).
+#[derive(Clone)]
+pub struct OnionSink(pub mpsc::Sender<(LinkHandle, Vec<u8>)>);
+
+impl std::fmt::Debug for OnionSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnionSink { .. }")
+    }
 }
 
 /// Planes a dial has claimed, by the destination dialled.
@@ -2122,6 +2144,7 @@ pub async fn run_links_full(
         pacing,
         shape,
         planes,
+        onion,
     } = opts;
     let gate = admit.map(|c| AdmissionGate::new(c, layer.clone(), stats.clone()));
     let mut admit_tick = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -2217,6 +2240,7 @@ pub async fn run_links_full(
                     bulk_pending: 0,
                     held_hello: None,
                     hello_released: false,
+                    onion: onion.clone(),
                     shape: shape.clone(),
                     shape_slot: Arc::new(tokio::sync::Mutex::new(None)),
                     shape_state: ShapeState::Idle,
@@ -2358,6 +2382,8 @@ struct LinkTask {
     held_hello: Option<Vec<u8>>,
     /// The held Hello was let through: do not ask again.
     hello_released: bool,
+    /// The onion wire's door for a bare onion frame.
+    onion: Option<OnionSink>,
     /// The shaping task, if shaping is on.
     shape: Option<ShapeSink>,
     /// What the shaping task sends this link arrives here.
@@ -2422,6 +2448,14 @@ pub enum ShapeCmd {
         link: LinkHandle,
         /// The frame.
         frame: Frame,
+    },
+    /// An onion frame for a shaped link, to go out as one message on the onion
+    /// lane.
+    EnqueueOnion {
+        /// The link.
+        link: LinkHandle,
+        /// The whole frame.
+        frame: Vec<u8>,
     },
     /// The link left the one-hop path.
     DirectLost {
@@ -2988,6 +3022,14 @@ impl LinkTask {
                             }
                         }
                     }
+                    SessionAction::Onion(bytes) => match &self.onion {
+                        Some(o) => {
+                            if o.0.try_send((self.link, bytes)).is_err() {
+                                self.refuse("onion_intake_full");
+                            }
+                        }
+                        None => self.refuse("onion_unshaped_link"),
+                    },
                     SessionAction::ShapeControl(bytes) => self.on_shape_control(bytes).await,
                     SessionAction::ShapeCell(plaintext) => match self.shape.clone() {
                         Some(sink) => {

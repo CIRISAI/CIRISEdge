@@ -1476,6 +1476,7 @@ fn spawn_node_admit(net: &MemNet, t: &Tn, admit: crate::mesh::admit::AdmitConfig
             pacing: None,
             shape: None,
             planes: None,
+            onion: None,
         },
     ));
     Dn { layer, stats, ups }
@@ -2031,4 +2032,25 @@ async fn peer_a_v1_link_open_is_the_identity_plane() {
     assert_eq!(p.a.plane(), PLANE_IDENTITY);
     assert_eq!(p.b.plane(), PLANE_IDENTITY);
     assert_eq!(p.b.peer_plane(), None);
+}
+
+/// Would catch a bare onion frame that closes the link: on a link that is not
+/// shaped the session hands it to the onion wire (which refuses it by name)
+/// and the link stays up and still carries frames.
+#[tokio::test]
+async fn peer_a_bare_onion_frame_is_handed_to_the_onion_wire_and_the_link_stays_up() {
+    let (a, _b, mut p) = first_contact().await;
+    let mut bare = b"CONP".to_vec();
+    bare.extend_from_slice(&[7u8; 64]);
+    let m = p.a.seal_plain(&bare).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&m)).await;
+    assert!(p
+        .seen(Side::B)
+        .iter()
+        .any(|x| matches!(x, SessionAction::Onion(b) if *b == bare)));
+    assert!(matches!(p.b.state(), LinkState::Attributed { .. }));
+    // The link still carries a frame.
+    let m = p.a.seal_frame(&have()).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&m)).await;
+    assert_eq!(delivered(&p, Side::B), vec![(Some(a.me.clone()), have())]);
 }
