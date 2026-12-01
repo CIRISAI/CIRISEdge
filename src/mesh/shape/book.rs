@@ -711,6 +711,16 @@ impl ShapingBook {
         self.policy.shaped_only || peer_offer.shaped_only
     }
 
+    /// True when `link` is shaped and the PEER's offer asked for shaping
+    /// (`CSHO` flags bit 0: it is shaped-only). This node's own flag is
+    /// [`ShapingPolicy::shaped_only`].
+    pub fn peer_shaped_only(&self, link: LinkHandle) -> bool {
+        match self.links.get(&link).map(|l| &l.phase) {
+            Some(Phase::Shaped { peer_offer, .. }) => peer_offer.shaped_only,
+            _ => false,
+        }
+    }
+
     /// Whether chat may ride this shaped link under the policy's carriage rule.
     pub fn chat_may_ride(&self, link: LinkHandle) -> bool {
         let Some(l) = self.links.get(&link) else {

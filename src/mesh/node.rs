@@ -602,6 +602,9 @@ struct Shared {
     onion: Option<Mutex<OnionWire>>,
     onion_tx: Option<mpsc::Sender<OnionMsg>>,
     shaped: Mutex<std::collections::HashSet<LinkHandle>>,
+    /// Shaped links whose peer asked for shaping (it is shaped-only): the
+    /// peer holds no call.
+    peer_shaped_only: Mutex<std::collections::HashSet<LinkHandle>>,
     media_plane: bool,
     planes: PlaneClaims,
     media: Mutex<MediaTable>,
@@ -899,6 +902,7 @@ impl Mesh {
             onion: onion_wire.map(Mutex::new),
             onion_tx: onion_tx.clone(),
             shaped: Mutex::new(std::collections::HashSet::new()),
+            peer_shaped_only: Mutex::new(std::collections::HashSet::new()),
             media_plane: wire.media_plane,
             planes: Arc::new(Mutex::new(HashMap::new())),
             media: Mutex::new(MediaTable::new()),
@@ -1646,6 +1650,10 @@ async fn shape_loop(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remove(&link);
+                        sh.peer_shaped_only
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&link);
                         Some(ShapeInput::Closed { link })
                     }
                 },
@@ -1657,6 +1665,7 @@ async fn shape_loop(
         let now = sh.clock.now_ms();
         if let Some(input) = input {
             let outs = wire.handle(input, now);
+            note_peer_shaped_only(&sh, &wire, &outs);
             apply_shape(&sh, &mut routes, outs);
         }
         // Frames waiting for lane room go in while there is room, in order.
@@ -2056,6 +2065,8 @@ const NO_MEDIA_FOR: Duration = Duration::from_mins(10);
 /// Media link dials that fail before attribution, before a peer is taken to
 /// be one that cannot open a media link.
 const MEDIA_FAILS_TO_FALLBACK: u32 = 2;
+/// How long a call waits before asking the store's standing read again.
+const MEDIA_STANDING_RETRY: Duration = Duration::from_secs(5);
 /// A media link this end dialled that ends sooner than this after it came up
 /// is a failed dial.
 const MEDIA_EARLY_CLOSE_MS: u64 = 5_000;
@@ -2196,7 +2207,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             }
         }
         let own = sh.layer.own_destination();
-        let mut to_dial: Vec<[u8; 16]> = Vec::new();
+        let mut to_dial: Vec<([u8; 16], PeerRef)> = Vec::new();
         let mut to_close: Vec<LinkHandle> = Vec::new();
         {
             let mut st = sh
@@ -2229,11 +2240,28 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 if st.dialling.contains_key(d) || st.no_media.contains_key(d) {
                     continue;
                 }
+                // A peer that only shapes holds no call: refused by name,
+                // asked again later (it may change its setting).
+                if peer_is_shaped_only(&sh, d) {
+                    if st.fails.get(d).is_none_or(|(_, at)| *at <= now) {
+                        sh.rec.count("call_refused_peer_shaped_only", Scope::Node);
+                        st.fails.insert(*d, (0, now + MEDIA_STANDING_RETRY));
+                    }
+                    continue;
+                }
                 if st.fails.get(d).is_some_and(|(_, at)| *at > now) {
                     continue;
                 }
+                let Some(peer) = st
+                    .wanted
+                    .iter()
+                    .find(|p| st.dests.get(*p) == Some(d))
+                    .cloned()
+                else {
+                    continue;
+                };
                 st.dialling.insert(*d, now);
-                to_dial.push(*d);
+                to_dial.push((*d, peer));
             }
             // Links no call wants: closed after the idle bound.
             let held: Vec<([u8; 16], LinkHandle)> = table.entries();
@@ -2248,9 +2276,30 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 }
             }
         }
-        for d in to_dial {
+        for (d, peer) in to_dial {
             let sh2 = Arc::clone(&sh);
             sh.spawn(async move {
+                // The caller reads its own store's standing first. Yes: dial.
+                // No: not dialled, counted (a refusal). A store that cannot
+                // say yet is a WAIT, never a refusal: with an unshaped
+                // identity link already attributed the call rides it at once,
+                // without waiting out failed opens; a shaped one never does.
+                match sh2.store.may_show_address(&peer).await {
+                    Ok(MayShow::Yes) => {}
+                    Ok(MayShow::No) => {
+                        sh2.rec.count("mesh_media_no_standing", Scope::Node);
+                        sh2.media_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .dialling
+                            .remove(&d);
+                        return;
+                    }
+                    Ok(MayShow::Waiting(_)) | Err(_) => {
+                        media_standing_wait(&sh2, d);
+                        return;
+                    }
+                }
                 sh2.planes
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2270,6 +2319,72 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             let sh2 = Arc::clone(&sh);
             sh.spawn(async move { sh2.layer.close(l).await });
         }
+    }
+}
+
+/// The peer's flag (`CSHO` bit 0), read where the book is, once its link is
+/// shaped.
+fn note_peer_shaped_only(sh: &Shared, wire: &ShapeWire, outs: &[ShapeOut]) {
+    for o in outs {
+        if let ShapeOut::Release { link, shaped: true } = o {
+            if wire.peer_shaped_only(*link) {
+                sh.peer_shaped_only
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(*link);
+            }
+        }
+    }
+}
+
+/// Whether the peer at `dest` asked for shaping on its shaped identity link
+/// (it is shaped-only): the call toward it is refused by name at the caller.
+fn peer_is_shaped_only(sh: &Shared, dest: &[u8; 16]) -> bool {
+    let flagged = sh
+        .peer_shaped_only
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sh.lock()
+        .links
+        .iter()
+        .any(|(l, i)| i.plane == 0 && i.destination.as_ref() == Some(dest) && flagged.contains(l))
+}
+
+/// The store cannot say yet whether this peer shares a room or contact (a
+/// wait). With an unshaped identity link to it the call rides that link now;
+/// otherwise the call waits, named, and asks again.
+fn media_standing_wait(sh: &Arc<Shared>, dest: [u8; 16]) {
+    let now = tokio::time::Instant::now();
+    let have_unshaped = {
+        let stash = sh
+            .stash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shaped = sh
+            .shaped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stash
+            .iter()
+            .any(|(l, v)| v.dest == dest && !shaped.contains(l))
+    };
+    {
+        let mut st = sh
+            .media_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.dialling.remove(&dest);
+        if have_unshaped {
+            st.no_media.insert(dest, now + NO_MEDIA_FOR);
+        } else {
+            st.fails.insert(dest, (0, now + MEDIA_STANDING_RETRY));
+        }
+    }
+    sh.rec.count("mesh_media_wait_standing", Scope::Node);
+    if have_unshaped {
+        sh.rec
+            .count("mesh_media_standing_wait_identity", Scope::Node);
+        media_fallback_if_needed(sh, dest);
     }
 }
 
@@ -4019,6 +4134,23 @@ impl MeshHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .hop_key_bytes()
+    }
+
+    /// Whether the peer's shaped identity link says the peer is shaped-only
+    /// (its `CSHO` offer asked for shaping): it holds no call, and a call
+    /// toward it is refused by name (`call_refused_peer_shaped_only`).
+    #[must_use]
+    pub fn peer_shaped_only(&self, peer: &PeerRef) -> bool {
+        let flagged = self
+            .sh
+            .peer_shaped_only
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.sh.lock().links.iter().any(|(l, i)| {
+            i.plane == 0
+                && flagged.contains(l)
+                && matches!(&i.state, LinkState::Attributed { peer: p } if p == peer)
+        })
     }
 
     /// How many media-plane links this node holds now.
