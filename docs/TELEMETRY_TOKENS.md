@@ -419,6 +419,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_peer_unattributed_frame` | `src/mesh/peer.rs` |
 | `mesh_peer_unexpected_before_keyed` | `src/mesh/peer.rs` |
 | `mesh_peer_unexpected_promotion` | `src/mesh/peer.rs` |
+| `mesh_plane_refused_frame_limit` | `src/store_port/plane.rs` |
+| `mesh_plane_refused_too_large` | `src/store_port/plane.rs` |
 | `mesh_readvertise_cycle_passes` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_ids` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_ids_slice` | `src/mesh/replicate.rs` |
@@ -592,4 +594,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-583 tokens.
+585 tokens.

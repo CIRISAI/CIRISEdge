@@ -112,6 +112,7 @@ use crate::mesh::shape::shaper::{
     Shaper, ShaperAction, ShaperConfig, ShaperEvent, TOKEN_LANE_FULL,
 };
 use crate::mesh::shape::CellLane;
+use crate::store_port::plane::{row_plane, LinkShaping, RowPlane};
 use crate::store_port::PeerRef;
 
 /// A frame that never rides the shaped tier was given to a shaped link.
@@ -128,15 +129,26 @@ pub const TOKEN_BAD_MESSAGE: &str = "mesh_wire_shape_bad_message";
 /// An enqueue named a link that is not shaped.
 pub const TOKEN_ENQUEUE_UNSHAPED: &str = "mesh_wire_shape_enqueue_unshaped";
 
-/// The store's `send_class` of a row.
+/// The store's `send_class` of a row: the cell lane it rides on a shaped link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowLane {
-    /// Small and urgent: identity, consent, retractions.
+    /// Small and urgent: identity, consent, retractions, chat.
     Contact,
     /// Everything else.
     Sync,
-    /// Chat. Rides the contact lane, never behind bulk.
-    Chat,
+}
+
+/// What the store says of a row: its lane, its family and its whole size. The
+/// family is the store's answer, never read off the row; the plane is the
+/// kernel's rule over it ([`crate::store_port::plane::row_plane`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowFacts {
+    /// The cell lane.
+    pub lane: RowLane,
+    /// The row's family, as the store names it.
+    pub family: Arc<str>,
+    /// The row's whole size in bytes.
+    pub whole_size: u64,
 }
 
 /// The lane a frame rides on a shaped link, or `None` if it never rides. This
@@ -147,10 +159,10 @@ pub enum RowLane {
 /// a row bulk). `Hello` is exchanged before shaping resolves and `Call`
 /// frames belong to the audio and video plane, and `Blob` frames to the blob
 /// plane, which refuses a shaped link: none of them rides.
-pub fn lane_of(frame: &Frame, row: Option<RowLane>) -> Option<CellLane> {
+pub fn lane_of(frame: &Frame, row: Option<&RowFacts>) -> Option<CellLane> {
     match carriage_of(frame, row, true) {
         Carriage::Lane(l) => Some(l),
-        Carriage::NeedsUnshapedLink | Carriage::Never => None,
+        Carriage::NeedsUnshapedLink | Carriage::Never | Carriage::Refused(_) => None,
     }
 }
 
@@ -166,6 +178,8 @@ pub enum Carriage {
     NeedsUnshapedLink,
     /// It never rides a shaped link (hello, call, blob).
     Never,
+    /// The kernel's rule refuses it on this link, by this token.
+    Refused(&'static str),
 }
 
 /// CONTRACT of what rides a shaped link (CC 5.4.3, ruling of 2026-11-30):
@@ -173,13 +187,13 @@ pub enum Carriage {
 /// * Between two ORDINARY offering nodes (neither end shaped-only) a shaped
 ///   link carries identity and consent rows, the public (accord) set and its
 ///   objects, requests and answers, sealed envelopes, wants, misses, have
-///   lists, cover, onion-tier packets and a proxy's traffic. CHAT rows
-///   (`RowLane::Chat`) do NOT ride it: they are `NeedsUnshapedLink`.
+///   lists, cover, onion-tier packets and a proxy's traffic. Rows of a bulk
+///   family (chat, files, stream heads, delivery acks) and any row over 64 KiB
+///   do NOT ride it: they are `NeedsUnshapedLink` (the kernel's rule).
 /// * When ONE END is shaped-only (`one_end_shaped_only` true: this node's
 ///   policy or the peer's offer flag, `ShapingBook::one_end_shaped_only`),
-///   chat rows also ride, on the contact lane.
-/// * A row over 64 KiB never rides (the shaper refuses it by name); a
-///   shaped-only node refuses a file over 64 KiB with `TOKEN_FILE_TOO_LARGE`.
+///   those rows also ride, on the row's lane; a file over 64 KiB, or another
+///   row over the frame limit, is refused by name (the kernel's refusals).
 /// * `Hello` (sent before shaping resolves), `Call` frames and blob frames
 ///   never ride; the real-time audio and video plane is never shaped. A
 ///   shaped-only node holds no call.
@@ -187,7 +201,7 @@ pub enum Carriage {
 ///
 /// The runtime owner feeds `one_end_shaped_only` from the book (the book
 /// knows both ends' flags); `ShapeWire::enqueue` already does.
-pub fn carriage_of(frame: &Frame, row: Option<RowLane>, one_end_shaped_only: bool) -> Carriage {
+pub fn carriage_of(frame: &Frame, row: Option<&RowFacts>, one_end_shaped_only: bool) -> Carriage {
     match frame {
         Frame::Have { .. } => Carriage::Lane(CellLane::Sync),
         Frame::Want { .. }
@@ -199,50 +213,27 @@ pub fn carriage_of(frame: &Frame, row: Option<RowLane>, one_end_shaped_only: boo
         | Frame::SealedRecipients { .. }
         | Frame::Object { .. } => Carriage::Lane(CellLane::Contact),
         Frame::Row { .. } => match row {
-            Some(RowLane::Sync) => Carriage::Lane(CellLane::Sync),
-            Some(RowLane::Chat) if !one_end_shaped_only => Carriage::NeedsUnshapedLink,
-            Some(RowLane::Contact | RowLane::Chat) | None => Carriage::Lane(CellLane::Contact),
+            None => Carriage::Lane(CellLane::Contact),
+            Some(f) => {
+                // A link in the shaper is a shaped one, so shaping was agreed.
+                let link = if one_end_shaped_only {
+                    LinkShaping::shaped_only()
+                } else {
+                    LinkShaping::Offering
+                };
+                match row_plane(&f.family, f.whole_size, link) {
+                    Ok(RowPlane::Bulk) => Carriage::NeedsUnshapedLink,
+                    Ok(RowPlane::Row | RowPlane::Single) => Carriage::Lane(match f.lane {
+                        RowLane::Sync => CellLane::Sync,
+                        RowLane::Contact => CellLane::Contact,
+                    }),
+                    Err(r) => Carriage::Refused(r.token()),
+                }
+            }
         },
         // The blob plane refuses a shaped link itself (`ON_SHAPED_LINK` in wire/blob.rs),
         // so a blob frame never rides a shaped link either.
         Frame::Hello { .. } | Frame::Call { .. } | Frame::Blob(_) => Carriage::Never,
-    }
-}
-
-/// Which plane a frame rides between two nodes that agreed shaping: the shaped
-/// identity link, or the unshaped bulk link beside it (CC 5.4.3, 5.4.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Plane {
-    /// The shaped identity link: identity and consent rows, the accord set,
-    /// requests and answers, wants, misses, have lists, cover, onion packets.
-    Identity,
-    /// The unshaped bulk link: chat and files unless one end is shaped-only,
-    /// blobs, calls and media.
-    Bulk,
-}
-
-/// The one routing decision between the planes, pure. `row` is the store's
-/// class for a row: unknown (`None`, as at this pin, where the port gives no
-/// row class) is the identity plane; no row is ever parsed to guess. When
-/// either end is shaped-only, chat rides the shaped link too; calls, media and
-/// blobs stay `Bulk` (a shaped-only end holds none: the caller refuses them by
-/// name).
-#[must_use]
-pub fn plane_of(
-    frame: &Frame,
-    row: Option<RowLane>,
-    own_shaped_only: bool,
-    peer_shaped_only: bool,
-) -> Plane {
-    match carriage_of(frame, row, own_shaped_only || peer_shaped_only) {
-        Carriage::Lane(_) => Plane::Identity,
-        Carriage::NeedsUnshapedLink => Plane::Bulk,
-        // Calls and blobs belong to the bulk plane; a hello is exchanged before
-        // shaping resolves, on the identity link.
-        Carriage::Never => match frame {
-            Frame::Hello { .. } => Plane::Identity,
-            _ => Plane::Bulk,
-        },
     }
 }
 
@@ -345,7 +336,7 @@ pub enum ShapeInput {
         /// The frame.
         frame: Frame,
         /// The store's class of a row; `None` for any other frame.
-        row: Option<RowLane>,
+        row: Option<RowFacts>,
     },
     /// One opened inbound cell.
     Cell {
@@ -578,7 +569,7 @@ impl ShapeWire {
                 self.book_event(BookEvent::SeatsChanged { seats }, now_ms, &mut out);
             }
             ShapeInput::Enqueue { link, frame, row } => {
-                self.enqueue(link, &frame, row, now_ms, &mut out);
+                self.enqueue(link, &frame, row.as_ref(), now_ms, &mut out);
             }
             ShapeInput::Cell { link, plaintext } => {
                 let Some(s) = self.shapers.get_mut(&link) else {
@@ -723,7 +714,7 @@ impl ShapeWire {
         &mut self,
         link: LinkHandle,
         frame: &Frame,
-        row: Option<RowLane>,
+        row: Option<&RowFacts>,
         now_ms: u64,
         out: &mut Vec<ShapeOut>,
     ) {
@@ -742,6 +733,14 @@ impl ShapeWire {
                 out.push(ShapeOut::Refused {
                     link,
                     token: TOKEN_NEVER_SHAPED,
+                    retry: false,
+                });
+                return;
+            }
+            Carriage::Refused(token) => {
+                out.push(ShapeOut::Refused {
+                    link,
+                    token,
                     retry: false,
                 });
                 return;
@@ -864,6 +863,26 @@ impl ShapeWire {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    fn facts(lane: RowLane, family: &str, whole_size: u64) -> RowFacts {
+        RowFacts {
+            lane,
+            family: Arc::from(family),
+            whole_size,
+        }
+    }
+
+    fn chat() -> RowFacts {
+        facts(RowLane::Contact, "chat:message", 1)
+    }
+
+    fn contact() -> RowFacts {
+        facts(RowLane::Contact, "key:record", 1)
+    }
+
+    fn sync_row() -> RowFacts {
+        facts(RowLane::Sync, "scores:x", 1)
+    }
     use crate::load_ladder::PeerObligation;
     use crate::mesh::frame::{StatementId, MAX_SEALED_LEN};
     use crate::mesh::shape::BudgetClass;
@@ -944,12 +963,9 @@ mod tests {
             statement_id: crate::mesh::frame::StatementId([2; 32]),
             statement: Arc::from(vec![1u8]),
         };
-        assert_eq!(lane_of(&row, Some(RowLane::Sync)), Some(CellLane::Sync));
-        assert_eq!(lane_of(&row, Some(RowLane::Chat)), Some(CellLane::Contact));
-        assert_eq!(
-            lane_of(&row, Some(RowLane::Contact)),
-            Some(CellLane::Contact)
-        );
+        assert_eq!(lane_of(&row, Some(&sync_row())), Some(CellLane::Sync));
+        assert_eq!(lane_of(&row, Some(&chat())), Some(CellLane::Contact));
+        assert_eq!(lane_of(&row, Some(&contact())), Some(CellLane::Contact));
         assert_eq!(lane_of(&row, None), Some(CellLane::Contact));
         assert_eq!(lane_of(&Frame::Call { bytes: vec![1] }, None), None);
         assert_eq!(lane_of(&Frame::Hello { statements: vec![] }, None), None);
@@ -966,21 +982,21 @@ mod tests {
             statement: Arc::from(vec![1u8]),
         };
         assert_eq!(
-            carriage_of(&row, Some(RowLane::Chat), false),
+            carriage_of(&row, Some(&chat()), false),
             Carriage::NeedsUnshapedLink
         );
         assert_eq!(
-            carriage_of(&row, Some(RowLane::Chat), true),
+            carriage_of(&row, Some(&chat()), true),
             Carriage::Lane(CellLane::Contact)
         );
         // Identity and consent rows, sync rows and the public set ride either way.
         for one_end in [false, true] {
             assert_eq!(
-                carriage_of(&row, Some(RowLane::Contact), one_end),
+                carriage_of(&row, Some(&contact()), one_end),
                 Carriage::Lane(CellLane::Contact)
             );
             assert_eq!(
-                carriage_of(&row, Some(RowLane::Sync), one_end),
+                carriage_of(&row, Some(&sync_row()), one_end),
                 Carriage::Lane(CellLane::Sync)
             );
             assert_eq!(
@@ -1017,7 +1033,7 @@ mod tests {
                 ShapeInput::Enqueue {
                     link: LinkHandle(1),
                     frame: row.clone(),
-                    row: Some(RowLane::Chat),
+                    row: Some(chat()),
                 },
                 3,
             );
@@ -1219,58 +1235,72 @@ mod tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod plane_tests {
-    use super::*;
 
-    fn row() -> Frame {
-        Frame::Row {
-            row_id: crate::mesh::frame::RowId([1; 32]),
-            statement_id: crate::mesh::frame::StatementId([2; 32]),
-            statement: Arc::from(&b"x"[..]),
-        }
-    }
-
-    /// Would catch chat on the shaped link between two ordinary offering
-    /// nodes, an unknown row class put anywhere but the identity plane, or a
-    /// call or blob on a shaped link.
+    /// The kernel's answer for every family x shaping x size, and where it
+    /// differs from the rule edge kept before (`plane_of`: chat to the bulk
+    /// plane between two offering nodes, everything else on the shaped link,
+    /// no size or family gate). The kernel decides; the differences are
+    /// listed in the job report.
     #[test]
-    fn plane_of_routes_chat_to_the_bulk_plane_unless_one_end_is_shaped_only() {
-        let call = Frame::Call { bytes: vec![1] };
-        // Unknown row class: identity, never parsed.
-        assert_eq!(plane_of(&row(), None, false, false), Plane::Identity);
-        assert_eq!(
-            plane_of(&row(), Some(RowLane::Contact), false, false),
-            Plane::Identity
-        );
-        assert_eq!(
-            plane_of(&row(), Some(RowLane::Sync), false, false),
-            Plane::Identity
-        );
-        // Chat: bulk between ordinary nodes, shaped when either end is shaped-only.
-        assert_eq!(
-            plane_of(&row(), Some(RowLane::Chat), false, false),
-            Plane::Bulk
-        );
-        assert_eq!(
-            plane_of(&row(), Some(RowLane::Chat), true, false),
-            Plane::Identity
-        );
-        assert_eq!(
-            plane_of(&row(), Some(RowLane::Chat), false, true),
-            Plane::Identity
-        );
-        // Calls and blobs are bulk whatever the flags say.
-        for (o, p) in [(false, false), (true, false), (false, true)] {
-            assert_eq!(plane_of(&call, None, o, p), Plane::Bulk);
+    fn the_kernels_plane_for_every_family_shaping_and_size_and_where_it_left_the_old_rule() {
+        use crate::store_port::plane::{
+            row_plane, LinkShaping as Ls, PlaneRefusal as Pr, RowPlane as Rp,
+        };
+        let families = [
+            "key:record",
+            "chat:message",
+            "file:v1",
+            "stream:head",
+            "delivery_ack:s1",
+            "scores:other",
+        ];
+        let bulk = |f: &str| {
+            f.starts_with("chat:")
+                || f.starts_with("file:")
+                || f == "stream:head"
+                || f.starts_with("delivery_ack:")
+        };
+        let mut differences = Vec::new();
+        for f in families {
+            // small, larger than a cell, larger than the frame limit
+            for size in [1u64, 2_000, 70_000] {
+                assert_eq!(row_plane(f, size, Ls::None), Ok(Rp::Single), "{f} {size}");
+                // Offering: a bulk family, or anything over 64 KiB, is bulk.
+                let want = if bulk(f) || size > 65_536 {
+                    Rp::Bulk
+                } else {
+                    Rp::Row
+                };
+                let got = row_plane(f, size, Ls::Offering);
+                assert_eq!(got, Ok(want), "offering {f} {size}");
+                let old = if f == "chat:message" {
+                    Rp::Bulk
+                } else {
+                    Rp::Row
+                };
+                if got != Ok(old) {
+                    differences.push(format!("offering {f} {size}: was {old:?}, now {got:?}"));
+                }
+                // Shaped-only: every row rides the shaped link up to the frame
+                // limit; a file over 64 KiB is TooLarge, another row over the
+                // limit is ShapedFrameLimit.
+                let want = if size <= 65_600 {
+                    Ok(Rp::Row)
+                } else if f.starts_with("file:") {
+                    Err(Pr::TooLarge)
+                } else {
+                    Err(Pr::ShapedFrameLimit)
+                };
+                let got = row_plane(f, size, Ls::shaped_only());
+                assert_eq!(got, want, "shaped-only {f} {size}");
+                if got != Ok(Rp::Row) {
+                    differences.push(format!("shaped-only {f} {size}: was Row, now {got:?}"));
+                }
+            }
         }
-        // A hello is exchanged before shaping resolves: identity.
-        assert_eq!(
-            plane_of(&Frame::Hello { statements: vec![] }, None, false, false),
-            Plane::Identity
-        );
-        // The accord set and the control frames ride the shaped link.
-        assert_eq!(
-            plane_of(&Frame::Have { entries: vec![] }, None, false, false),
-            Plane::Identity
-        );
+        // Eleven cells on an offering link (a file, stream head or ack of any
+        // size; any other family over 64 KiB) and six on a shaped-only link
+        // (everything over the frame limit); nothing else moved.
+        assert_eq!(differences.len(), 17, "{differences:#?}");
     }
 }

@@ -870,13 +870,6 @@ pub fn serving_class(c: EngineFeedClass) -> u8 {
     }
 }
 
-/// Whether the engine's class is one the Constitution puts on the unshaped
-/// link between two offering nodes (chat and files; CC 5.4.3).
-#[must_use]
-pub fn rides_bulk(c: EngineFeedClass) -> bool {
-    matches!(c, EngineFeedClass::Chat | EngineFeedClass::File)
-}
-
 /// The feed item for a served statement, named and classed by the engine's
 /// own `feed_item`. `Ok(None)` when it is a signed object, not a row (it has
 /// no row id and no class); a statement that does not decode is a named
@@ -1949,10 +1942,6 @@ mod store_port_persist_tests {
         assert_eq!(serving_class(C::Membership), 1);
         for c in [C::Chat, C::Rest, C::File] {
             assert_eq!(serving_class(c), 2);
-        }
-        assert!(rides_bulk(C::Chat) && rides_bulk(C::File));
-        for c in [C::Identity, C::Accord, C::Membership, C::Rest] {
-            assert!(!rides_bulk(c));
         }
     }
 
