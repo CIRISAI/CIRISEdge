@@ -36,6 +36,37 @@
 //!    memory and only the earliest place to read the feed again from is kept;
 //!    on `StoreChanged` and on a slow timer the feed is read again from there.
 //!
+//! 8. **Re-ask what was withheld.** A `No` is final only until the store's
+//!    audience can have changed: an identity, trust, membership, grant or
+//!    consent row (serving class 0 or 1) admitted to this node's store, from
+//!    any peer or written locally. The session keeps the ids it was told `No`
+//!    for in a bounded set (`max_withheld`, class 0 with its reserve; the
+//!    oldest is dropped and counted, which marks the set overflowed). When
+//!    the feed walk reads a class 0 or 1 item past the highest cursor it has
+//!    completed (a fresh row, not a re-read) while the set is not empty (or
+//!    has overflowed), one re-ask is owed. Triggers coalesce: at most one pass
+//!    begins per `reask_min_interval_ms`, and any number of triggers during a
+//!    pass or inside the interval make exactly one more pass after it.
+//!    A pass asks every withheld id again (`AskMayReceiveMany`, within
+//!    `max_pending_asks`): `Yes` is advertised, `No` stays withheld and is not
+//!    asked again until the next trigger, `Waiting` joins the retry set. A
+//!    pass over an overflowed set instead rewinds to the start of the feed
+//!    and walks it whole.
+//!
+//!    Cost of a pass: no feed read and `N` store questions in
+//!    `ceil(N / max_pending_asks)` store calls, `N <= max_withheld`; plus one
+//!    `Have` frame per `max_have_batch` ids that turned `Yes`, nothing for the
+//!    rest. A re-walk costs one feed read per `feed_page_limit` rows of the
+//!    whole feed and one question per row: the price of an overflow, paid at
+//!    most once per interval.
+//!
+//!    Where the trigger comes from: the driver wakes every session on a row
+//!    admitted through any session (`AdmittedWake`) and when the host calls
+//!    `Node::store_changed`; the wake carries no class, so the core learns the
+//!    class from the feed walk it starts. A row the host writes straight to
+//!    the store without that call gives no wake; the walk then sees it at the
+//!    next repeating pass (`readvertise_ms`, doubling to `readvertise_max_ms`).
+//!
 //! The session never looks inside statement bytes and never computes an id.
 //!
 //! # Contract with the caller
@@ -73,6 +104,21 @@ pub const TOKEN_ADVERTISE_WITHHELD: &str = "mesh_advertise_withheld";
 pub const TOKEN_ADVERTISE_WAITING: &str = "mesh_advertise_waiting";
 /// Count: the cursor was rewound to re-advertise.
 pub const TOKEN_ADVERTISE_REWIND: &str = "mesh_advertise_rewind";
+/// A fresh identity or membership row (serving class 0 or 1) reached the
+/// feed walk while the session held withheld rows: one re-ask is owed.
+pub const TOKEN_ADVERTISE_REASK_TRIGGER: &str = "mesh_advertise_reask_trigger";
+/// A re-ask pass began.
+pub const TOKEN_ADVERTISE_REASK_PASS: &str = "mesh_advertise_reask_pass";
+/// Withheld rows asked again by a re-ask pass.
+pub const TOKEN_ADVERTISE_REASK_ASKED: &str = "mesh_advertise_reask_asked";
+/// Withheld rows a re-ask pass found the peer may now receive.
+pub const TOKEN_ADVERTISE_REASK_YES: &str = "mesh_advertise_reask_yes";
+/// A re-ask pass that re-walked the whole feed because the withheld set had
+/// overflowed.
+pub const TOKEN_ADVERTISE_REASK_REWALK: &str = "mesh_advertise_reask_rewalk";
+/// A withheld id dropped from the full withheld set (the set is then marked
+/// overflowed and the next re-ask re-walks the feed).
+pub const TOKEN_ADVERTISE_WITHHELD_DROPPED: &str = "mesh_advertise_withheld_dropped";
 /// Count: a `Row` arrived that this session had not wanted.
 pub const TOKEN_ROW_UNSOLICITED: &str = "mesh_row_unsolicited";
 /// Count: a `Row` with the same id and the same bytes as one being applied, or
@@ -239,6 +285,11 @@ pub struct ReplicateConfig {
     pub max_retry_set: usize,
     /// Most `MayReceive` questions outstanding at once.
     pub max_pending_asks: usize,
+    /// Most withheld (`No`) ids remembered for a re-ask. Past it the oldest is
+    /// dropped and counted, and the set is marked overflowed.
+    pub max_withheld: usize,
+    /// Shortest time between the starts of two re-ask passes, in milliseconds.
+    pub reask_min_interval_ms: u64,
     /// Most ids being served at once.
     pub max_serving: usize,
     /// Most statements owed (the store answered `Waiting`). Past it no new
@@ -294,6 +345,8 @@ impl Default for ReplicateConfig {
             max_backlog: 4_096,
             max_retry_set: 1_024,
             max_pending_asks: 256,
+            max_withheld: 1_024,
+            reask_min_interval_ms: 1_000,
             max_serving: 512,
             max_owed: 1_024,
             class0_reserve: 16,
@@ -542,7 +595,25 @@ fn backoff(base: u64, attempts: u32, max: u64) -> u64 {
 enum Purpose {
     Advertise,
     Retry,
+    Reask,
     Serve(u64),
+}
+
+/// Where a withheld id stands in the current re-ask pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaskState {
+    Idle,
+    Queued,
+    Asking,
+}
+
+/// One id the store answered `No` for, kept so it can be asked again.
+#[derive(Debug)]
+struct Withheld {
+    row_id: RowId,
+    class: u8,
+    seq: u64,
+    state: ReaskState,
 }
 
 #[derive(Debug)]
@@ -729,6 +800,18 @@ pub struct PeerSession {
     accord_budget: Option<Arc<AccordBudget>>,
     page: Option<PageState>,
     retry: BTreeMap<StatementId, WaitItem>,
+    /// Ids the store answered `No` for, bounded by `max_withheld` (class 0
+    /// gets its reserve), with the order they were noted in.
+    withheld: BTreeMap<StatementId, Withheld>,
+    withheld_order: BTreeMap<u64, StatementId>,
+    withheld_seq: u64,
+    /// An id was dropped from the full set: the next re-ask re-walks the feed.
+    withheld_overflow: bool,
+    /// A trigger is waiting for its pass.
+    reask_wanted: bool,
+    /// A re-ask pass has questions queued or outstanding.
+    reask_active: bool,
+    reask_last_ms: Option<u64>,
     asks: BTreeMap<StatementId, VecDeque<Purpose>>,
     ask_total: usize,
     out_have: Vec<(StatementId, u8)>,
@@ -806,6 +889,13 @@ impl PeerSession {
             accord_budget: None,
             page: None,
             retry: BTreeMap::new(),
+            withheld: BTreeMap::new(),
+            withheld_order: BTreeMap::new(),
+            withheld_seq: 0,
+            withheld_overflow: false,
+            reask_wanted: false,
+            reask_active: false,
+            reask_last_ms: None,
             asks: BTreeMap::new(),
             ask_total: 0,
             out_have: Vec::new(),
@@ -962,6 +1052,14 @@ impl PeerSession {
         self.serving = 0;
         self.asks.clear();
         self.ask_total = 0;
+        // A re-ask pass cut short by the link starts again on the next one.
+        if self.reask_active {
+            self.reask_active = false;
+            self.reask_wanted = true;
+        }
+        for w in self.withheld.values_mut() {
+            w.state = ReaskState::Idle;
+        }
         self.page = None;
         self.feed_inflight = false;
         self.out_have.clear();
@@ -1354,6 +1452,19 @@ impl PeerSession {
             }
             return;
         };
+        // A fresh row of class 0 or 1 (identity, trust, membership, grants,
+        // consent) is what can turn a `No` into a `Yes`: past the highest
+        // cursor this walk has completed, so a re-read of old pages is not one.
+        let high = self
+            .reading
+            .map_or(self.high_water, |c| self.hw_class[usize::from(c)]);
+        let fresh = items
+            .iter()
+            .any(|i| clamp_class(i.class) <= 1 && high.is_none_or(|h| i.cursor > h));
+        if fresh && (!self.withheld.is_empty() || self.withheld_overflow) && !self.reask_wanted {
+            self.reask_wanted = true;
+            count(a, TOKEN_ADVERTISE_REASK_TRIGGER);
+        }
         // A pass on the single feed READS the whole feed but ASKS about and
         // SENDS only what a pass owes: class 0, the young range, and one slice
         // of the old range.
@@ -1448,7 +1559,8 @@ impl PeerSession {
     ) {
         match self.pop_ask(id) {
             Some(Purpose::Advertise) => self.advertise_answer(id, row_id, answer, a),
-            Some(Purpose::Retry) => self.retry_answer(id, answer),
+            Some(Purpose::Retry) => self.retry_answer(id, answer, a),
+            Some(Purpose::Reask) => self.reask_answer(id, row_id, answer, a),
             Some(Purpose::Serve(b)) => self.serve_answer(b, id, answer, a),
             None => {}
         }
@@ -1467,8 +1579,14 @@ impl PeerSession {
         let page_before = page.before;
         let class = page.classes.get(&id).copied().unwrap_or(2);
         match answer {
-            MayReceive::Yes => page.yes.push((id, class)),
-            MayReceive::No(_) => count(a, TOKEN_ADVERTISE_WITHHELD),
+            MayReceive::Yes => {
+                page.yes.push((id, class));
+                self.forget_withheld(id);
+            }
+            MayReceive::No(_) => {
+                count(a, TOKEN_ADVERTISE_WITHHELD);
+                self.note_withheld(id, row_id, class, a);
+            }
             MayReceive::Waiting(_) => {
                 count(a, TOKEN_ADVERTISE_WAITING);
                 let retry_bound = self.bound(self.cfg.max_retry_set, class);
@@ -1557,7 +1675,168 @@ impl PeerSession {
         }
     }
 
-    fn retry_answer(&mut self, id: StatementId, answer: &MayReceive) {
+    /// Remember an id the store answered `No` for. Bounded: when the set is
+    /// full the oldest is dropped and counted, and the set is marked
+    /// overflowed so the next re-ask re-walks the feed instead.
+    fn note_withheld(&mut self, id: StatementId, row_id: RowId, class: u8, a: &mut Vec<Action>) {
+        if let Some(w) = self.withheld.get_mut(&id) {
+            w.row_id = row_id;
+            return;
+        }
+        let bound = self.bound(self.cfg.max_withheld.max(1), class);
+        while self.withheld.len() >= bound {
+            let Some((_, old)) = self.withheld_order.pop_first() else {
+                break;
+            };
+            self.withheld.remove(&old);
+            self.withheld_overflow = true;
+            count(a, TOKEN_ADVERTISE_WITHHELD_DROPPED);
+        }
+        self.withheld_seq = self.withheld_seq.wrapping_add(1);
+        self.withheld_order.insert(self.withheld_seq, id);
+        self.withheld.insert(
+            id,
+            Withheld {
+                row_id,
+                class,
+                seq: self.withheld_seq,
+                state: ReaskState::Idle,
+            },
+        );
+    }
+
+    /// Forget a withheld id (it is no longer a `No`). Returns its class.
+    fn forget_withheld(&mut self, id: StatementId) -> Option<u8> {
+        let w = self.withheld.remove(&id)?;
+        self.withheld_order.remove(&w.seq);
+        Some(w.class)
+    }
+
+    /// Begin a re-ask pass when one is owed, the link is up, and the interval
+    /// since the last pass began has passed. With an overflowed withheld set
+    /// the pass is a re-walk of the whole feed from its start (only begun
+    /// while no page is in flight); otherwise it asks the withheld ids again.
+    fn start_reask(&mut self, a: &mut Vec<Action>) {
+        if !self.reask_wanted || self.reask_active || !self.link_up {
+            return;
+        }
+        if self
+            .reask_last_ms
+            .is_some_and(|t| self.now.saturating_sub(t) < self.cfg.reask_min_interval_ms)
+        {
+            return;
+        }
+        let rewalk = self.withheld_overflow;
+        if rewalk && (self.page.is_some() || self.feed_inflight) {
+            return;
+        }
+        self.reask_wanted = false;
+        self.reask_last_ms = Some(self.now);
+        count(a, TOKEN_ADVERTISE_REASK_PASS);
+        if rewalk {
+            self.withheld_overflow = false;
+            count(a, TOKEN_ADVERTISE_REASK_REWALK);
+            let from = self.readv_from;
+            self.rewind(from, a);
+            return;
+        }
+        for w in self.withheld.values_mut() {
+            w.state = ReaskState::Queued;
+        }
+        self.reask_active = true;
+    }
+
+    /// Ask the queued withheld ids, within the room left under
+    /// `max_pending_asks`, and end the pass when none is queued or asking.
+    fn pump_reask(&mut self, a: &mut Vec<Action>) {
+        if !self.reask_active || !self.link_up {
+            return;
+        }
+        let room = self.cfg.max_pending_asks.saturating_sub(self.ask_total);
+        let batch: Vec<(StatementId, RowId)> = self
+            .withheld
+            .iter()
+            .filter(|(_, w)| w.state == ReaskState::Queued)
+            .take(room)
+            .map(|(id, w)| (*id, w.row_id))
+            .collect();
+        if !batch.is_empty() {
+            for (id, _) in &batch {
+                if let Some(w) = self.withheld.get_mut(id) {
+                    w.state = ReaskState::Asking;
+                }
+            }
+            a.push(Action::CountBy {
+                token: TOKEN_ADVERTISE_REASK_ASKED,
+                n: batch.len() as u64,
+            });
+            self.ask_many(batch, Purpose::Reask, a);
+            return;
+        }
+        if self.withheld.values().all(|w| w.state == ReaskState::Idle) {
+            self.reask_active = false;
+        }
+    }
+
+    fn drive_reask(&mut self, a: &mut Vec<Action>) {
+        // At most two rounds: a pass that ends at once may be followed by the
+        // one that was owed behind it; starting clears the owed flag.
+        for _ in 0..2 {
+            self.start_reask(a);
+            self.pump_reask(a);
+            if self.reask_active {
+                break;
+            }
+        }
+    }
+
+    fn reask_answer(
+        &mut self,
+        id: StatementId,
+        row_id: RowId,
+        answer: &MayReceive,
+        a: &mut Vec<Action>,
+    ) {
+        match answer {
+            MayReceive::Yes => {
+                // The id may have been dropped from a full set while it was
+                // out; the answer is still taken.
+                let class = self.forget_withheld(id).unwrap_or(2);
+                self.out_have.push((id, class));
+                count(a, TOKEN_ADVERTISE_REASK_YES);
+            }
+            MayReceive::No(_) => {
+                if let Some(w) = self.withheld.get_mut(&id) {
+                    w.state = ReaskState::Idle;
+                }
+            }
+            MayReceive::Waiting(_) => {
+                // Not a refusal: it joins the retry set. A full set keeps the
+                // feed moving and reads the feed again from its start.
+                let Some(class) = self.forget_withheld(id) else {
+                    return;
+                };
+                count(a, TOKEN_ADVERTISE_WAITING);
+                let bound = self.bound(self.cfg.max_retry_set, class);
+                if self.retry.len() >= bound && !self.retry.contains_key(&id) {
+                    if self.drop_rewind.is_none() {
+                        self.drop_rewind_at = self.now;
+                    }
+                    self.drop_rewind = Some(None);
+                } else {
+                    self.retry.entry(id).or_insert(WaitItem {
+                        row_id,
+                        class,
+                        due_ms: self.now.saturating_add(self.cfg.waiting_retry_ms),
+                        attempts: 0,
+                        asking: false,
+                    });
+                }
+            }
+        }
+    }
+
+    fn retry_answer(&mut self, id: StatementId, answer: &MayReceive, a: &mut Vec<Action>) {
         match answer {
             MayReceive::Yes => {
                 if let Some(w) = self.retry.remove(&id) {
@@ -1565,7 +1844,9 @@ impl PeerSession {
                 }
             }
             MayReceive::No(_) => {
-                self.retry.remove(&id);
+                if let Some(w) = self.retry.remove(&id) {
+                    self.note_withheld(id, w.row_id, w.class, a);
+                }
             }
             MayReceive::Waiting(_) => {
                 if let Some(w) = self.retry.get_mut(&id) {
@@ -2628,6 +2909,14 @@ impl PeerSession {
         if self.readv_started {
             note(self.readv_due);
         }
+        if self.reask_wanted && !self.reask_active {
+            if let Some(last) = self.reask_last_ms {
+                let at = last.saturating_add(self.cfg.reask_min_interval_ms);
+                if at > self.now {
+                    note(at);
+                }
+            }
+        }
         t
     }
 
@@ -2644,6 +2933,7 @@ impl PeerSession {
 
     fn finish(&mut self, a: &mut Vec<Action>) {
         self.apply_drop_rewind(a);
+        self.drive_reask(a);
         self.fill_slots(a);
         self.flush_haves(a);
         self.pump_feed(a);
@@ -5450,5 +5740,357 @@ mod tests {
             single.push(block_on(m.may_receive(&peer, id)).unwrap());
         }
         assert_eq!(many, single);
+    }
+    // ------------------------------------------------ re-ask of withheld rows
+
+    /// A scripted store: a feed of items and a set of ids it answers `No` for.
+    struct Script {
+        items: Vec<FeedItem>,
+        no: BTreeSet<StatementId>,
+    }
+
+    impl Script {
+        fn answer(&self, id: StatementId) -> MayReceive {
+            if self.no.contains(&id) {
+                MayReceive::No(RefusalName::new("not-in-audience"))
+            } else {
+                MayReceive::Yes
+            }
+        }
+
+        /// Answer every read, ask and get until the session is quiet.
+        fn run(&self, s: &mut PeerSession, first: Vec<Action>) -> Vec<Action> {
+            let mut seen = Vec::new();
+            let mut queue: VecDeque<Action> = first.into();
+            while let Some(act) = queue.pop_front() {
+                match &act {
+                    Action::ReadFeed {
+                        class,
+                        cursor,
+                        limit,
+                    } => {
+                        let mut it = self
+                            .items
+                            .iter()
+                            .filter(|i| class.is_none_or(|c| i.class == c))
+                            .filter(|i| cursor.is_none_or(|c| i.cursor > c))
+                            .copied();
+                        let page: Vec<FeedItem> = it.by_ref().take(*limit).collect();
+                        let more = it.next().is_some();
+                        queue.extend(s.on(Event::FeedPage { items: page, more }));
+                    }
+                    Action::AskMayReceive {
+                        statement_id,
+                        row_id,
+                    } => queue.extend(s.on(Event::MayReceive {
+                        statement_id: *statement_id,
+                        row_id: *row_id,
+                        answer: self.answer(*statement_id),
+                    })),
+                    Action::AskMayReceiveMany { items } => queue.extend(
+                        s.on(Event::MayReceiveMany {
+                            answers: items
+                                .iter()
+                                .map(|(i, r)| (*i, *r, self.answer(*i)))
+                                .collect(),
+                        }),
+                    ),
+                    Action::Get { statement_id } => {
+                        let row = self
+                            .items
+                            .iter()
+                            .find(|i| i.statement_id == *statement_id)
+                            .map(|i| i.row_id);
+                        queue.extend(s.on(Event::Statement {
+                            statement_id: *statement_id,
+                            found: row.map(|row_id| Statement {
+                                statement_id: *statement_id,
+                                row_id,
+                                bytes: Arc::from(&b"x"[..]),
+                            }),
+                        }));
+                    }
+                    _ => {}
+                }
+                seen.push(act);
+            }
+            seen
+        }
+
+        fn up(&self, s: &mut PeerSession, now_ms: u64) -> Vec<Action> {
+            let first = s.on(Event::LinkUp { now_ms });
+            self.run(s, first)
+        }
+
+        fn tick(&self, s: &mut PeerSession, now_ms: u64) -> Vec<Action> {
+            let first = s.on(Event::Tick { now_ms });
+            self.run(s, first)
+        }
+
+        fn changed(&self, s: &mut PeerSession) -> Vec<Action> {
+            let first = s.on(Event::StoreChanged);
+            self.run(s, first)
+        }
+    }
+
+    fn tally(acts: &[Action], token: &'static str) -> u64 {
+        acts.iter()
+            .map(|a| match a {
+                Action::Count { token: t } if *t == token => 1,
+                Action::CountBy { token: t, n } if *t == token => *n,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn have_ids(acts: &[Action]) -> BTreeSet<StatementId> {
+        classed(acts)
+            .into_iter()
+            .filter_map(|(_, f)| match f {
+                Frame::Have { entries } => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .map(|e| StatementId(e.id.0))
+            .collect()
+    }
+
+    fn sid(n: u8) -> StatementId {
+        StatementId([n; 32])
+    }
+
+    /// Catches a `No` that is final for the whole session: a room's row is
+    /// withheld, a membership row (class 1) is admitted, the row is asked
+    /// again, and once the store says `Yes` it is advertised and served.
+    /// With the answer still `No` nothing is sent and exactly one pass ran.
+    #[test]
+    fn a_withheld_row_is_asked_again_when_a_class_1_row_lands_then_advertised_and_served() {
+        let mut st = Script {
+            items: vec![item(1, 2)],
+            no: BTreeSet::from([sid(1)]),
+        };
+        let mut s = PeerSession::new(peer_a(), ReplicateConfig::default());
+        let acts = st.up(&mut s, 0);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_WITHHELD), 1);
+        assert!(have_ids(&acts).is_empty());
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 0);
+
+        // A class 1 row lands, the answer is still No.
+        st.items.push(item(2, 1));
+        s.on(Event::Tick { now_ms: 2_000 });
+        let acts = st.changed(&mut s);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_TRIGGER), 1);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "one pass");
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_ASKED), 1);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_YES), 0);
+        assert_eq!(
+            have_ids(&acts),
+            BTreeSet::from([sid(2)]),
+            "only the new row"
+        );
+
+        // The audience widens: another class 1 row lands, the answer is Yes.
+        st.no.clear();
+        st.items.push(item(3, 1));
+        let acts = st.tick(&mut s, 4_000);
+        assert_eq!(
+            tally(&acts, TOKEN_ADVERTISE_REASK_PASS),
+            0,
+            "no trigger yet"
+        );
+        let acts = st.changed(&mut s);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_YES), 1);
+        assert!(have_ids(&acts).contains(&sid(1)), "the row is advertised");
+
+        // The peer wants it: it is served.
+        let want = Frame::Want {
+            ids: vec![frame::StatementId([1; 32])],
+        };
+        let first = s.on(Event::Frame {
+            frame: &want,
+            now_ms: 4_100,
+        });
+        let acts = st.run(&mut s, first);
+        assert!(
+            classed(&acts)
+                .iter()
+                .any(|(c, f)| *c == 2 && matches!(f, Frame::Row { .. })),
+            "{acts:?}"
+        );
+    }
+
+    /// Catches a re-read of old pages (the repeating pass) being taken for a
+    /// fresh class 1 row, which would re-ask on a timer instead of on a change.
+    #[test]
+    fn a_repeating_pass_re_reading_class_1_rows_is_not_a_trigger() {
+        let st = Script {
+            items: vec![item(1, 2), item(2, 1)],
+            no: BTreeSet::from([sid(1)]),
+        };
+        let mut s = PeerSession::new(peer_a(), ReplicateConfig::default());
+        let acts = st.up(&mut s, 0);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_WITHHELD), 1);
+        let first_triggers = tally(&acts, TOKEN_ADVERTISE_REASK_TRIGGER);
+        // The first walk read the class 1 row before the class 2 one: the
+        // withheld set was empty then, so nothing was owed.
+        assert_eq!(first_triggers, 0);
+        let acts = st.tick(&mut s, 31_000);
+        assert_eq!(tally(&acts, TOKEN_READVERTISE_PASS), 1);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_TRIGGER), 0);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 0);
+    }
+
+    /// Catches triggers that are not rate-bounded: five in quick succession
+    /// make one pass now and exactly one more once the interval has passed.
+    #[test]
+    fn five_quick_triggers_make_one_pass_and_at_most_one_more() {
+        let mut st = Script {
+            items: vec![item(1, 2)],
+            no: BTreeSet::from([sid(1)]),
+        };
+        let mut s = PeerSession::new(peer_a(), ReplicateConfig::default());
+        st.up(&mut s, 0);
+        let mut passes = 0;
+        for n in 0..5u8 {
+            st.items.push(item(10 + n, 1));
+            st.tick(&mut s, 2_000 + u64::from(n));
+            let acts = st.changed(&mut s);
+            passes += tally(&acts, TOKEN_ADVERTISE_REASK_PASS);
+        }
+        assert_eq!(passes, 1, "one pass for the burst");
+        let acts = st.tick(&mut s, 2_000 + 1_000);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "one more");
+        let acts = st.tick(&mut s, 9_000);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 0, "and no more");
+    }
+
+    /// Catches a trigger that arrives while a pass has questions outstanding
+    /// being lost or run at once: it is one more pass after the first ends.
+    #[test]
+    fn a_trigger_during_a_pass_schedules_exactly_one_more_after_it() {
+        let mut st = Script {
+            items: vec![item(1, 2)],
+            no: BTreeSet::from([sid(1)]),
+        };
+        let mut s = PeerSession::new(peer_a(), ReplicateConfig::default());
+        st.up(&mut s, 0);
+        st.items.push(item(2, 1));
+        s.on(Event::Tick { now_ms: 2_000 });
+        // Feed the trigger's pages by hand and hold the re-ask answer back.
+        let mut acts = s.on(Event::StoreChanged);
+        let mut held: Option<Vec<(StatementId, RowId)>> = None;
+        let mut queue: VecDeque<Action> = acts.drain(..).collect();
+        let mut passes = 0;
+        while let Some(act) = queue.pop_front() {
+            passes += tally(std::slice::from_ref(&act), TOKEN_ADVERTISE_REASK_PASS);
+            match &act {
+                Action::ReadFeed {
+                    class,
+                    cursor,
+                    limit,
+                } => {
+                    let mut it = st
+                        .items
+                        .iter()
+                        .filter(|i| class.is_none_or(|c| i.class == c))
+                        .filter(|i| cursor.is_none_or(|c| i.cursor > c))
+                        .copied();
+                    let page: Vec<FeedItem> = it.by_ref().take(*limit).collect();
+                    let more = it.next().is_some();
+                    queue.extend(s.on(Event::FeedPage { items: page, more }));
+                }
+                Action::AskMayReceiveMany { items } => {
+                    if items.iter().any(|(i, _)| *i == sid(1)) {
+                        held = Some(items.clone());
+                    } else {
+                        queue.extend(
+                            s.on(Event::MayReceiveMany {
+                                answers: items
+                                    .iter()
+                                    .map(|(i, r)| (*i, *r, MayReceive::Yes))
+                                    .collect(),
+                            }),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(passes, 1);
+        let held = held.expect("the pass asked");
+        // A second trigger while the first pass is out, and a third.
+        for n in 0..2u8 {
+            st.items.push(item(20 + n, 1));
+            let first = s.on(Event::StoreChanged);
+            let acts = st.run(&mut s, first);
+            assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 0, "pass is out");
+        }
+        // The answer comes (still No); time has passed: exactly one more.
+        s.on(Event::Tick { now_ms: 3_500 });
+        let acts = s.on(Event::MayReceiveMany {
+            answers: held.iter().map(|(i, r)| (*i, *r, st.answer(*i))).collect(),
+        });
+        let acts = st.run(&mut s, acts);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "{acts:?}");
+        let acts = st.tick(&mut s, 9_000);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 0);
+    }
+
+    fn overflow_case(count: u32, cap: usize) {
+        let mut st = Script {
+            items: (1..=count).map(|n| item32(n, 2)).collect(),
+            no: (1..=count).map(|n| item32(n, 2).statement_id).collect(),
+        };
+        let cfg = ReplicateConfig {
+            max_withheld: cap,
+            ..ReplicateConfig::default()
+        };
+        let mut s = PeerSession::new(peer_a(), cfg);
+        let acts = st.up(&mut s, 0);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_WITHHELD), u64::from(count));
+        assert!(have_ids(&acts).is_empty());
+        let over = count as usize > cap;
+        assert_eq!(
+            tally(&acts, TOKEN_ADVERTISE_WITHHELD_DROPPED),
+            if over {
+                u64::from(count) - cap as u64
+            } else {
+                0
+            }
+        );
+        st.no.clear();
+        st.items.push(item32(count + 1, 1));
+        s.on(Event::Tick { now_ms: 2_000 });
+        let acts = st.changed(&mut s);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1);
+        assert_eq!(
+            tally(&acts, TOKEN_ADVERTISE_REASK_REWALK),
+            u64::from(over),
+            "a re-walk exactly when the set overflowed"
+        );
+        let have = have_ids(&acts);
+        for n in 1..=count {
+            assert!(have.contains(&item32(n, 2).statement_id), "row {n} lost");
+        }
+    }
+
+    /// Catches rows lost when more were withheld than the set holds: every
+    /// one is still asked again after a trigger (by re-walking the feed).
+    #[test]
+    fn more_withheld_rows_than_the_bound_are_all_asked_again_after_a_trigger() {
+        overflow_case(10, 4);
+    }
+
+    /// The same at the default bound, with a count past it.
+    #[test]
+    fn fifteen_hundred_withheld_rows_all_come_back_after_a_trigger() {
+        overflow_case(1_500, ReplicateConfig::default().max_withheld);
+    }
+
+    /// And within the bound no re-walk is made: the set alone answers.
+    #[test]
+    fn within_the_bound_a_pass_asks_the_set_and_does_not_re_walk() {
+        overflow_case(10, 64);
     }
 }
