@@ -934,3 +934,87 @@ fn rename(mut n: Node, who: &PeerRef) -> Node {
     n.peer = who.clone();
     n
 }
+
+// ---- the candidate scan keeps finding a peer that is there ----------------
+
+/// A peer holds more than one link (identity, scoped, call). The newest one
+/// closes while the older stays up: the peer is still linked, and the pull
+/// finds it. Before: closing the newest dropped the peer from the driver's
+/// table and from the pull book, though the older link carried frames.
+#[tokio::test(start_paused = true)]
+async fn closing_a_peers_newest_link_leaves_the_peer_linked_by_the_older_one() {
+    let (a, b, _c, chunks, ids, stop) = trio(&[1, 2]);
+    hold(&a, &chunks, &[1, 2]);
+    let (_x1, to_a) = connect(&b, &a, (10, 20), &stop);
+    let (_x2, _to_a2) = connect(&b, &a, (12, 22), &stop);
+    b.wire.link_down(LinkHandle(12), a.peer.clone());
+    a.wire.link_down(LinkHandle(22), b.peer.clone());
+    pass(100).await;
+    let pull = b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(120, pull.done()).await.expect("ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    let mut held = b.store.held_blobs();
+    held.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(held, want);
+    assert!(to_a.load(Ordering::Relaxed) > 0);
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// The first scan's answer for the peer is a wait that is not "in the
+/// audience"; later the store's answer changes with no link and no store
+/// wake. The pull's own retry finds the peer: the scan repeats at least every
+/// `holder_rescan_max_ms`. Before: the wait between scans doubled to five
+/// minutes.
+#[tokio::test(start_paused = true)]
+async fn a_scan_that_found_nobody_asks_again_on_the_pulls_own_tick() {
+    let (a, b, _c, chunks, ids, stop) = trio(&[1, 2]);
+    hold(&a, &chunks, &[1, 2]);
+    b.store.set_serve_hook(
+        row(1),
+        Some(MayServe::Waiting(WaitKind::Other(Arc::from("not_yet")))),
+    );
+    let (_ba, _to_a) = connect(&b, &a, (10, 20), &stop);
+    let pull = b.blobs.pull(row(1), None).await.expect("started");
+    pass(100_000).await;
+    assert!(b.store.held_blobs().is_empty(), "nobody is a candidate yet");
+    b.store.set_serve_hook(row(1), None);
+    let end = within(15, pull.done()).await;
+    let end = end.expect("the next scan finds the peer within the rescan bound");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(b.store.held_blobs().len(), ids.len());
+    assert!(b.count(CANDIDATE_WAIT) >= 1, "the waits were counted");
+    assert!(b.count(CANDIDATE_YES) >= 1, "and then the peer");
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// Two pulls in a row from the same peer, each with no holder list.
+#[tokio::test(start_paused = true)]
+async fn two_pulls_in_a_row_from_the_same_peer_both_complete() {
+    let (a, b, _c, chunks, _ids, stop) = trio(&[1, 2]);
+    hold(&a, &chunks, &[1, 2]);
+    let more = data(2, 700);
+    let aud = Audience::Keys([peer(1), peer(2)].into_iter().collect());
+    a.store.set_blob_row(row(2), &more, aud.clone(), true);
+    b.store.set_blob_row(row(2), &more, aud, false);
+    let (_ba, _to_a) = connect(&b, &a, (10, 20), &stop);
+    for r in [row(1), row(2)] {
+        let pull = b.blobs.pull(r, None).await.expect("started");
+        let end = within(120, pull.done()).await.expect("ended in time");
+        assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    }
+    assert_eq!(b.store.held_blobs().len(), 5);
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// The exact answer the real adapter gives for a peer in the audience when
+/// the bytes are not held here.
+#[test]
+fn the_real_adapters_not_held_wait_is_a_candidate() {
+    let real = MayServe::Waiting(WaitKind::Other(Arc::from("blob_not_held")));
+    assert_eq!(
+        holders_of_answers(&[(peer(1), real)]),
+        Holders::Peers(vec![peer(1)])
+    );
+}

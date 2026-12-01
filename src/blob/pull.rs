@@ -124,6 +124,8 @@ pub struct PullConfig {
     pub park_backoff_min_ms: u64,
     /// The longest a parked pull waits without a mark change.
     pub park_backoff_max_ms: u64,
+    /// The longest a pull parked on its holder question waits between asks.
+    pub holder_rescan_max_ms: u64,
 }
 
 impl Default for PullConfig {
@@ -146,6 +148,7 @@ impl Default for PullConfig {
             plan_page: 1024,
             park_backoff_min_ms: 5_000,
             park_backoff_max_ms: 300_000,
+            holder_rescan_max_ms: 10_000,
         }
     }
 }
@@ -2007,7 +2010,15 @@ impl PullBook {
         for row in due {
             self.reask(&row, out);
             if let Some(PState::Parked(k)) = self.pulls.get_mut(&row).map(|p| &mut p.state) {
-                k.backoff = (k.backoff * 2).min(max);
+                // A pull parked on its holder question asks again at least
+                // this often: who is in the audience and linked can change
+                // with no event this book hears.
+                let cap = if k.ask == ParkAsk::Holders {
+                    max.min(self.cfg.holder_rescan_max_ms)
+                } else {
+                    max
+                };
+                k.backoff = (k.backoff * 2).min(cap);
                 k.retry_at = now + k.backoff;
             }
         }

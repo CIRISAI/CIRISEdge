@@ -178,6 +178,16 @@ pub const MAX_CANDIDATES: usize = 64;
 /// The wait a pull parks on when the store lists no holder and no linked
 /// peer is both in the row's audience and askable now.
 pub const NO_CANDIDATE: &str = "blob_no_candidate_holder";
+/// A candidate scan found no linked peer to ask.
+pub const CANDIDATE_NO_LINK: &str = "blob_wire_candidate_no_link";
+/// A candidate scan could not read the row's plan.
+pub const CANDIDATE_PLAN_WAIT: &str = "blob_wire_candidate_plan_wait";
+/// A scan asked the store about a peer and it was in the row's audience.
+pub const CANDIDATE_YES: &str = "blob_wire_candidate_in_audience";
+/// A scan asked the store about a peer and it was outside the audience.
+pub const CANDIDATE_NO: &str = "blob_wire_candidate_outside_audience";
+/// A scan asked the store about a peer and the store could not say yet.
+pub const CANDIDATE_WAIT: &str = "blob_wire_candidate_undecided";
 /// A holder list the store could not give, replaced by the linked peers the
 /// row's own audience allows.
 pub const CANDIDATE_SCAN: &str = "blob_wire_candidate_scan";
@@ -916,6 +926,7 @@ struct Host {
 struct LinkRec {
     link: LinkHandle,
     shaped: bool,
+    facts: LinkFacts,
 }
 
 /// The task that owns both books. See [`BlobWire::new`].
@@ -1059,6 +1070,7 @@ impl BlobWireTask {
                 let rec = LinkRec {
                     link,
                     shaped: facts.shaped,
+                    facts,
                 };
                 self.links.insert(link, (peer.clone(), rec));
                 self.link_of.insert(peer.clone(), rec);
@@ -1075,14 +1087,35 @@ impl BlobWireTask {
             }
             BlobIn::LinkDown { link, peer } => {
                 self.links.remove(&link);
-                if self.link_of.get(&peer).is_some_and(|r| r.link == link) {
-                    self.link_of.remove(&peer);
-                }
                 let s = self.serve_in(ServeIn::Link { link, up: None });
                 self.run_serve(s);
-                let p = self.pull_in(PullIn::Link { peer, up: None });
-                self.run_pull(p);
                 self.waiting_pieces.retain(|(l, _, _)| *l != link);
+                // A peer can hold more than one link (identity, scoped, call).
+                // Only the closing of the one the books use ends the peer; when
+                // another is up, the peer moves to it (newest first) and its
+                // tags on the dead one are released.
+                if self.link_of.get(&peer).is_some_and(|r| r.link == link) {
+                    self.link_of.remove(&peer);
+                    let alt = self
+                        .links
+                        .iter()
+                        .filter(|(_, (p, _))| *p == peer)
+                        .max_by_key(|(h, _)| h.0)
+                        .map(|(_, (_, rec))| *rec);
+                    let p = self.pull_in(PullIn::Link {
+                        peer: peer.clone(),
+                        up: None,
+                    });
+                    self.run_pull(p);
+                    if let Some(rec) = alt {
+                        self.link_of.insert(peer.clone(), rec);
+                        let p = self.pull_in(PullIn::Link {
+                            peer,
+                            up: Some(rec.facts),
+                        });
+                        self.run_pull(p);
+                    }
+                }
             }
             BlobIn::StoreChanged => {
                 let p = self.pull_in(PullIn::StoreChanged);
@@ -1487,7 +1520,15 @@ impl BlobWireTask {
 /// store as `may_serve_blob(peer, row, root)`; a `Yes` is a candidate, a `No`
 /// is never asked, a wait is asked again on the next scan. Bounded to
 /// [`CANDIDATE_ASKS_AT_ONCE`] store asks at a time.
-async fn candidates(store: &Arc<dyn StorePort>, row: &RowId, linked: Vec<PeerRef>) -> Holders {
+async fn candidates(
+    store: &Arc<dyn StorePort>,
+    row: &RowId,
+    linked: Vec<PeerRef>,
+    count: &CountFn,
+) -> Holders {
+    if linked.is_empty() {
+        count(CANDIDATE_NO_LINK);
+    }
     // The blob the row cites: the root of an inline file, else the first
     // chunk the plan lists (a row cites its chunks, not a derived root).
     let root = match store.blob_plan(row).await {
@@ -1496,7 +1537,10 @@ async fn candidates(store: &Arc<dyn StorePort>, row: &RowId, linked: Vec<PeerRef
             Ok(first) => first.first().map_or(head.root, |c| c.id),
             Err(_) => head.root,
         },
-        _ => return Holders::Waiting(WaitKind::Other(Arc::from(NO_CANDIDATE))),
+        _ => {
+            count(CANDIDATE_PLAN_WAIT);
+            return Holders::Waiting(WaitKind::Other(Arc::from(NO_CANDIDATE)));
+        }
     };
     let mut answers: Vec<(PeerRef, MayServe)> = Vec::with_capacity(linked.len());
     for batch in linked.chunks(CANDIDATE_ASKS_AT_ONCE) {
@@ -1513,6 +1557,13 @@ async fn candidates(store: &Arc<dyn StorePort>, row: &RowId, linked: Vec<PeerRef
             }
         });
         answers.extend(futures::future::join_all(asks).await);
+    }
+    for (_, m) in &answers {
+        count(match m {
+            m if in_audience(m) => CANDIDATE_YES,
+            MayServe::No(_) => CANDIDATE_NO,
+            _ => CANDIDATE_WAIT,
+        });
     }
     holders_of_answers(&answers)
 }
@@ -1616,7 +1667,7 @@ async fn run_job(store: Arc<dyn StorePort>, job: Job, count: &CountFn) -> BlobIn
                         count(STORE_WAIT);
                     }
                     count(CANDIDATE_SCAN);
-                    candidates(&store, &row, linked).await
+                    candidates(&store, &row, linked, count).await
                 }
             };
             BlobIn::Holders { row, answer }
