@@ -8,12 +8,26 @@ accord counters; for the rest, the file named here defines the token beside its 
 
 | Token | First defined or used in |
 |---|---|
+| `blob_assemblies_full` | `src/store_port/persist/blobs.rs` |
 | `blob_cancel` | `src/blob/wire.rs` |
+| `blob_chunked_not_served` | `src/store_port/persist/blobs.rs` |
 | `blob_dag_chunks` | `src/observability.rs` |
 | `blob_dag_phases` | `src/observability.rs` |
+| `blob_declared_length_mismatch` | `src/store_port/persist/blobs.rs` |
+| `blob_inline_size_exceeded` | `src/store_port/persist/blobs.rs` |
 | `blob_miss` | `src/blob/wire.rs` |
+| `blob_no_candidate_holder` | `src/mesh/wire/blob.rs` |
+| `blob_no_such_writer` | `src/store_port/persist/blobs.rs` |
+| `blob_not_held` | `src/store_port.rs` |
+| `blob_not_served` | `src/store_port/persist/blobs.rs` |
+| `blob_not_the_address` | `src/store_port/persist/blobs.rs` |
+| `blob_over_inline_cap` | `src/store_port/persist/blobs.rs` |
+| `blob_over_port_bound` | `src/store_port/persist/blobs.rs` |
+| `blob_parked_full` | `src/store_port/persist/blobs.rs` |
+| `blob_part_over_declared` | `src/store_port/persist/blobs.rs` |
 | `blob_piece` | `src/blob/wire.rs` |
-| `blob_plan` | `src/store_port/persist.rs` |
+| `blob_plane_rows` | `src/store_port/persist/blobs.rs` |
+| `blob_plane_store` | `src/store_port/persist/blobs.rs` |
 | `blob_pull_adopt_retry` | `src/blob/pull.rs` |
 | `blob_pull_bad_total` | `src/blob/pull.rs` |
 | `blob_pull_busy` | `src/blob/pull.rs` |
@@ -35,6 +49,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_store_mismatch` | `src/blob/pull.rs` |
 | `blob_route_refusals` | `src/observability.rs` |
 | `blob_scoped_carriers` | `src/observability.rs` |
+| `blob_sealed_not_plain` | `src/store_port/persist/blobs.rs` |
 | `blob_serve_absent` | `src/blob/serve.rs` |
 | `blob_serve_answered_defer` | `src/blob/serve.rs` |
 | `blob_serve_answered_no` | `src/blob/serve.rs` |
@@ -48,7 +63,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_serve_replaced` | `src/blob/serve.rs` |
 | `blob_serve_sent_unknown` | `src/blob/serve.rs` |
 | `blob_serve_stale` | `src/blob/serve.rs` |
+| `blob_too_many_parts` | `src/store_port/persist/blobs.rs` |
+| `blob_undecided` | `src/store_port/persist/blobs.rs` |
 | `blob_want` | `src/blob/wire.rs` |
+| `blob_wire_candidate_scan` | `src/mesh/wire/blob.rs` |
 | `blob_wire_event_lost` | `src/mesh/wire/blob.rs` |
 | `blob_wire_gate_wait` | `src/mesh/wire/blob.rs` |
 | `blob_wire_inbox_spill` | `src/mesh/wire/blob.rs` |
@@ -562,4 +580,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-553 tokens.
+571 tokens.

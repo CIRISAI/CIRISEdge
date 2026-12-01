@@ -311,7 +311,9 @@ pub enum MayServe {
     },
     /// No, final for this ask.
     No(RefusalName),
-    /// Cannot say yet. Not a `No`.
+    /// Cannot say yet. Not a `No`. The wait named [`MAY_SERVE_NOT_HELD`] says
+    /// the audience allows `peer` and this node does not hold the bytes: a
+    /// puller reads it as "this peer is in the row's audience".
     Waiting(WaitKind),
     /// Not now: storage pressure, quarantine under review. Never a `No`.
     Defer {
@@ -319,6 +321,10 @@ pub enum MayServe {
         retry_after_ms: u32,
     },
 }
+
+/// The wait a `may_serve_blob` answers when the row's audience allows the
+/// peer and the bytes are not held here.
+pub const MAY_SERVE_NOT_HELD: &str = "blob_not_held";
 
 /// One blob handed to the store to keep.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,7 +349,8 @@ pub enum AdoptOutcome {
         /// What it waits for.
         waiting_on: WaitKind,
     },
-    /// Not now (storage pressure). Not a refusal.
+    /// Not now (storage pressure). Not a refusal. A store may also defer
+    /// when the file's row has not arrived yet; offer the bytes again later.
     Defer {
         /// When to offer again, in milliseconds.
         retry_after_ms: u32,

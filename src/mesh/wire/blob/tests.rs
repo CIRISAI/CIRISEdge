@@ -72,6 +72,18 @@ fn peer(n: u8) -> PeerRef {
 
 fn node(n: u8, cfg: BlobWireConfig) -> Node {
     let store = Arc::new(MemStore::new(IdRule::Sha256));
+    node_over(n, cfg, store.clone(), store)
+}
+
+/// A node whose wire runs over `wire_store`. `store` is the in-memory store
+/// the tests program; it is the one the wire reads unless a test passes
+/// another (a real adapter) as `wire_store`, and then it is unused.
+fn node_over(
+    n: u8,
+    cfg: BlobWireConfig,
+    wire_store: Arc<dyn StorePort>,
+    store: Arc<MemStore>,
+) -> Node {
     let egress = MemEgress::new();
     let gate = PieceGate::new();
     let (done_tx, done_rx) = mpsc::channel(256);
@@ -94,7 +106,7 @@ fn node(n: u8, cfg: BlobWireConfig) -> Node {
     let (wire, blobs, task) = BlobWire::new(
         cfg,
         hub.clone(),
-        store.clone(),
+        wire_store,
         Arc::new(TClock(Instant::now())),
         pacer,
         Arc::clone(&gate),
@@ -611,4 +623,314 @@ async fn a_cancelled_pull_ends_cancelled() {
     pull.cancel();
     pass(50).await;
     assert_eq!(*end.borrow(), Some(PullEnd::Cancelled));
+}
+
+// ---- a pull with no holder list from the store ---------------------------
+
+/// Join `x` and `y` with an attributed link (handles `hx` at x, `hy` at y)
+/// and pump their frames. Returns how many frames reached x and y.
+#[allow(clippy::similar_names)] // x and y are the two ends
+fn connect(
+    x: &Node,
+    y: &Node,
+    (hx, hy): (u64, u64),
+    stop: &Arc<AtomicBool>,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (lx, ly) = (LinkHandle(hx), LinkHandle(hy));
+    let (tx_x, rx_x) = mpsc::channel(256);
+    let (tx_y, rx_y) = mpsc::channel(256);
+    x.hub
+        .links
+        .lock()
+        .unwrap()
+        .insert(y.peer.clone(), (lx, FACTS));
+    y.hub
+        .links
+        .lock()
+        .unwrap()
+        .insert(x.peer.clone(), (ly, FACTS));
+    x.hub.outs.lock().unwrap().insert(lx, tx_x);
+    y.hub.outs.lock().unwrap().insert(ly, tx_y);
+    x.wire.link_up(lx, y.peer.clone(), FACTS);
+    y.wire.link_up(ly, x.peer.clone(), FACTS);
+    let to_x = Arc::new(AtomicUsize::new(0));
+    let to_y = Arc::new(AtomicUsize::new(0));
+    let mut routes = vec![
+        (
+            Route {
+                rx: rx_x,
+                egress: x.egress.clone(),
+                gate: x.gate.clone(),
+                from_link: lx,
+                to: y.wire.clone(),
+                to_link: ly,
+                from_peer: x.peer.clone(),
+                seen: 0,
+            },
+            to_y.clone(),
+        ),
+        (
+            Route {
+                rx: rx_y,
+                egress: y.egress.clone(),
+                gate: y.gate.clone(),
+                from_link: ly,
+                to: x.wire.clone(),
+                to_link: lx,
+                from_peer: y.peer.clone(),
+                seen: 0,
+            },
+            to_x.clone(),
+        ),
+    ];
+    let s = stop.clone();
+    tokio::spawn(async move {
+        while !s.load(Ordering::Relaxed) {
+            for (r, n) in &mut routes {
+                while let Ok(f) = r.rx.try_recv() {
+                    if let Frame::Blob(bf) = f {
+                        n.fetch_add(1, Ordering::Relaxed);
+                        r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
+                    }
+                }
+                let sent = r.egress.sent();
+                for (_, q) in sent.iter().skip(r.seen) {
+                    if q.link == r.from_link {
+                        if let Some(Frame::Blob(bf)) = unit_frame(q) {
+                            n.fetch_add(1, Ordering::Relaxed);
+                            r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
+                        }
+                    }
+                }
+                r.seen = sent.len();
+                r.egress.release_all();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    (to_x, to_y)
+}
+
+/// Three nodes: the puller B (2), A (1) and C (3). B's store knows the row,
+/// lists no holder (`holders_of` is `Unavailable`, as the real store's is),
+/// and its audience for the row is `members`.
+#[allow(clippy::type_complexity)] // a test fixture handing back its parts
+fn trio(
+    members: &[u8],
+) -> (
+    Node,
+    Node,
+    Node,
+    Vec<Arc<[u8]>>,
+    Vec<BlobId>,
+    Arc<AtomicBool>,
+) {
+    let (a, b, c) = (
+        node(1, BlobWireConfig::default()),
+        node(2, BlobWireConfig::default()),
+        node(3, BlobWireConfig::default()),
+    );
+    let chunks = data(3, 900);
+    let aud = Audience::Keys(members.iter().map(|n| peer(*n)).collect());
+    let ids = b.store.set_blob_row(row(1), &chunks, aud.clone(), false);
+    a.store.set_blob_row(row(1), &chunks, aud.clone(), false);
+    c.store.set_blob_row(row(1), &chunks, aud, false);
+    b.store.set_holders_unavailable(true);
+    (a, b, c, chunks, ids, Arc::new(AtomicBool::new(false)))
+}
+
+fn hold(n: &Node, chunks: &[Arc<[u8]>], members: &[u8]) {
+    let aud = Audience::Keys(members.iter().map(|m| peer(*m)).collect());
+    n.store.set_blob_row(row(1), chunks, aud, true);
+}
+
+/// The store lists no holder and answers `Unavailable`: B pulls over its
+/// attributed link to A, the row's audience says A may have it, and a third
+/// linked peer the store says No for is never sent a frame.
+#[tokio::test(start_paused = true)]
+async fn a_pull_with_no_holder_list_finds_the_linked_peer_the_audience_allows() {
+    let (a, b, c, chunks, ids, stop) = trio(&[1, 2]);
+    hold(&a, &chunks, &[1, 2]);
+    let (_ba, to_a) = connect(&b, &a, (10, 20), &stop);
+    let (_bc, to_c) = connect(&b, &c, (11, 30), &stop);
+    let pull = b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(60, pull.done()).await.expect("ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    let mut held = b.store.held_blobs();
+    held.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(held, want);
+    assert!(to_a.load(Ordering::Relaxed) > 0, "A was asked");
+    assert_eq!(
+        to_c.load(Ordering::Relaxed),
+        0,
+        "a peer outside the row's audience was sent nothing"
+    );
+    assert!(b.count(CANDIDATE_SCAN) >= 1);
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// A candidate that does not hold the bytes answers a Miss and the pull moves
+/// on: it parks, and finishes when a holder links up.
+#[tokio::test(start_paused = true)]
+async fn a_candidate_that_misses_is_passed_over_and_the_pull_moves_to_the_next() {
+    let (a, b, c, chunks, ids, stop) = trio(&[1, 2, 3]);
+    hold(&c, &chunks, &[1, 2, 3]);
+    let (_ba, to_a) = connect(&b, &a, (10, 20), &stop);
+    let mut pull = b.blobs.pull(row(1), None).await.expect("started");
+    let mut events = pull.events().expect("events");
+    let mut parked = false;
+    let mut log = Vec::new();
+    for _ in 0..400 {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(50), events.recv()).await {
+            log.push(format!("{ev:?}"));
+            if matches!(
+                ev,
+                PullEvent::Parked(crate::blob::pull::ParkCause::NoHolder)
+            ) {
+                parked = true;
+                break;
+            }
+        }
+    }
+    assert!(parked, "A missed and the pull parked on no holder: {log:?}");
+    assert!(to_a.load(Ordering::Relaxed) > 0, "A was asked and missed");
+    let (_bc, to_c) = connect(&b, &c, (11, 30), &stop);
+    let end = within(120, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert!(to_c.load(Ordering::Relaxed) > 0);
+    for (id, ch) in ids.iter().zip(&chunks) {
+        assert_eq!(&*b.store.get_blob(id).await.unwrap().unwrap(), &**ch);
+    }
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// No linked peer is in the audience: the pull waits by the named token, asks
+/// the outsider nothing, and finishes when a holder links up.
+#[tokio::test(start_paused = true)]
+async fn a_pull_with_no_candidate_waits_by_the_named_token_until_a_holder_links_up() {
+    let (a, b, c, chunks, _ids, stop) = trio(&[1, 2]);
+    hold(&a, &chunks, &[1, 2]);
+    let (_bc, to_c) = connect(&b, &c, (11, 30), &stop);
+    let mut pull = b.blobs.pull(row(1), None).await.expect("started");
+    let mut events = pull.events().expect("events");
+    let named = WaitKind::Other(Arc::from(NO_CANDIDATE));
+    let mut seen = false;
+    for _ in 0..400 {
+        if let Ok(Some(PullEvent::Parked(crate::blob::pull::ParkCause::Waiting(k)))) =
+            tokio::time::timeout(Duration::from_millis(50), events.recv()).await
+        {
+            seen = k == named;
+            break;
+        }
+    }
+    assert!(seen, "the wait is named {NO_CANDIDATE}");
+    pass(30_000).await;
+    assert!(b.store.held_blobs().is_empty(), "it waits, nothing moved");
+    assert_eq!(to_c.load(Ordering::Relaxed), 0, "the outsider is not asked");
+    let (_ba, _to_a) = connect(&b, &a, (10, 20), &stop);
+    let end = within(120, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn only_the_peers_the_store_puts_in_the_audience_are_candidates() {
+    let yes = MayServe::Yes { stored_len: 1 };
+    let held_not = MayServe::Waiting(WaitKind::Other(Arc::from(MAY_SERVE_NOT_HELD)));
+    let other_wait = MayServe::Waiting(WaitKind::Other(Arc::from("x")));
+    let no = MayServe::No(RefusalName::new("n"));
+    let got = holders_of_answers(&[
+        (peer(1), yes),
+        (peer(2), held_not),
+        (peer(3), other_wait),
+        (peer(4), no),
+        (peer(5), MayServe::Defer { retry_after_ms: 5 }),
+    ]);
+    assert_eq!(got, Holders::Peers(vec![peer(1), peer(2)]));
+    assert_eq!(
+        holders_of_answers(&[]),
+        Holders::Waiting(WaitKind::Other(Arc::from(NO_CANDIDATE)))
+    );
+}
+
+// ---- the same, on two REAL persist adapters ------------------------------
+
+/// Two real engines, A holding an inline public file row and its bytes, B
+/// holding the row (replicated through the adapter's own `apply`) and not the
+/// bytes. B's `holders_of` is the real adapter's, `Unavailable`. B pulls over
+/// an attributed in-memory link; its store ends up holding the bytes.
+///
+/// Both engines are opened on the SAME key (one member on two devices), so the
+/// peer string each store is asked about is the member the room's audience
+/// allows. The room founding and the file row reach B through `apply`.
+#[tokio::test]
+async fn a_pull_on_two_real_adapters_with_no_holder_list_lands_the_bytes() {
+    use crate::store_port::persist::live_blobs::{adopt_bytes, file_row_in, room_fixture};
+    use crate::store_port::persist::live_tests::open_composite_pub;
+    let r = room_fixture(0xb9).await;
+    let bytes: Vec<u8> = (0..5000u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let (_st, frow) = file_row_in(&r, &bytes).await;
+    adopt_bytes(&r.live.store, &frow, &bytes).await;
+    let id = BlobId(<sha2::Sha256 as sha2::Digest>::digest(&bytes).into());
+
+    // B: a second engine on the same key; A's statements reach it by `apply`.
+    let (b_live, _) = open_composite_pub(0xb9).await;
+    let me = PeerRef::new(&r.pen.iss);
+    let mut pending = Vec::new();
+    let mut cur = None;
+    loop {
+        let page = r.live.store.since(cur, 500).await.unwrap();
+        for it in &page.items {
+            let st = r.live.store.get(&it.statement_id).await.unwrap().unwrap();
+            pending.push((it.row_id, st.bytes));
+        }
+        cur = page.items.last().map(|i| i.cursor);
+        if !page.more {
+            break;
+        }
+    }
+    for _ in 0..3 {
+        for (rid, st) in &pending {
+            let _ = b_live.store.apply(&me, st.clone(), *rid).await;
+        }
+    }
+    assert_eq!(
+        b_live.store.has_blobs(&[id]).await.unwrap(),
+        vec![false],
+        "B does not hold the bytes"
+    );
+    assert!(
+        matches!(
+            b_live.store.holders_of(&frow).await,
+            Err(crate::store_port::PortError::Unavailable(_))
+        ),
+        "the real store lists no holders"
+    );
+
+    let a_store: Arc<dyn StorePort> = Arc::new(r.live.store);
+    let b_store: Arc<dyn StorePort> = Arc::new(b_live.store);
+    let dummy = || Arc::new(MemStore::new(IdRule::Sha256));
+    let a = node_over(1, BlobWireConfig::default(), a_store, dummy());
+    let b = node_over(2, BlobWireConfig::default(), b_store.clone(), dummy());
+    // The link layer attributes each end as the member both stores know.
+    let (a, b) = (rename(a, &me), rename(b, &me));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (_to_a, to_b) = connect(&a, &b, (10, 20), &stop);
+    let pull = b.blobs.pull(frow, None).await.expect("started");
+    let end = within(60, pull.done()).await.expect("ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(b_store.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(&*b_store.get_blob(&id).await.unwrap().unwrap(), &bytes[..]);
+    assert!(to_b.load(Ordering::Relaxed) > 0);
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// The node's link-layer name, set to `who`.
+fn rename(mut n: Node, who: &PeerRef) -> Node {
+    n.peer = who.clone();
+    n
 }

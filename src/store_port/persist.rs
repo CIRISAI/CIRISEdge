@@ -16,7 +16,14 @@
 //! | `since` | `FederationDirectory::edition2_statements_since` |
 //! | `held_reason` | `ask::admit::lacks` (the rows its refs name that are not held), then `Engine::edition2_held_reason` |
 //! | `id_of` | `receipts::statement_id_of` and `RowId::of_statement` (pure) |
-//! | `may_show_address`, `audience`, and every blob verb (`blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`, `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`, `write_part`, `finish_blob`, `abort_blob`, `received_by`) | not built at this pin: `Unavailable` |
+//! | `blob_plan`, `plan_chunks` | `ask::blobs::file_row_of` (inline files only; a chunked file answers `Unavailable`) |
+//! | `has_blobs` | `ask::blobs::has` |
+//! | `may_serve_blob` | `ask::blobs::may_serve` (asked every time, never cached; `Undecided` is a wait by a fixed token); after a `No` for held bytes, `ask::blobs::cut_if_withdrawn` |
+//! | `get_blob` | `ask::blobs::get` |
+//! | `adopt_blobs` | `Engine::put_file_bytes` (inline files only) |
+//! | `read_plain` | `may_serve`, then `get`, for a PUBLIC inline file; a sealed file is the final refusal `blob_sealed_not_plain`, never its sealed bytes |
+//! | `begin_blob`, `write_part`, `finish_blob`, `abort_blob` | one-shot: parts are assembled in memory under the backend's `inline_bytes_cap` (bounded in size, parts and open writers), parked by digest at finish, and handed to `Engine::put_file_bytes` when the file row naming them is admitted through `put`/`apply` (or, failing that, on the next `blob_plan`/`may_serve_blob`/`read_plain` for it); inline files only |
+//! | `holders_of`, `owed_blobs`, `received_by`, `may_show_address`, `audience` | not built at this pin: `Unavailable` |
 //!
 //! Row ids the engine does not hand back beside a statement are computed by
 //! the engine's own pure function `RowId::of_statement` from the statement's
@@ -159,6 +166,7 @@ pub struct PersistStore {
     hello_objects_named: AtomicU64,
     uncounted: AtomicU64,
     destination_ambiguous: AtomicU64,
+    blobs: blobs::BlobState,
 }
 
 /// Counters the adapter keeps.
@@ -204,6 +212,7 @@ impl PersistStore {
             hello_objects_named: AtomicU64::new(0),
             uncounted: AtomicU64::new(0),
             destination_ambiguous: AtomicU64::new(0),
+            blobs: blobs::BlobState::default(),
         }
     }
 
@@ -949,7 +958,9 @@ impl StorePort for PersistStore {
             .put_edition2_statement(&statement, offered_row_id.map(|r| r.0))
             .await
             .map(|o| outcome_from(&o));
-        self.finish(r).await
+        let out = self.finish(r).await?;
+        self.after_admit(&statement, &out).await?;
+        Ok(out)
     }
 
     async fn apply(
@@ -963,7 +974,9 @@ impl StorePort for PersistStore {
             .apply_replicated_statement(&statement, &offered_row_id.0)
             .await
             .map(|o| replicated_outcome_from(&o));
-        self.finish(r).await
+        let out = self.finish(r).await?;
+        self.after_admit(&statement, &out).await?;
+        Ok(out)
     }
 
     async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError> {
@@ -1144,46 +1157,46 @@ impl StorePort for PersistStore {
         unavailable("may_show_address")
     }
 
-    async fn blob_plan(&self, _row: &RowId) -> Result<PlanStep, PortError> {
-        unavailable("blob_plan")
+    async fn blob_plan(&self, row: &RowId) -> Result<PlanStep, PortError> {
+        self.blob_plan_impl(row).await
     }
 
     async fn plan_chunks(
         &self,
-        _row: &RowId,
-        _from_seq: u32,
-        _limit: u32,
+        row: &RowId,
+        from_seq: u32,
+        limit: u32,
     ) -> Result<Vec<ChunkEntry>, PortError> {
-        unavailable("plan_chunks")
+        self.plan_chunks_impl(row, from_seq, limit).await
     }
 
     async fn holders_of(&self, _row: &RowId) -> Result<Holders, PortError> {
         unavailable("holders_of")
     }
 
-    async fn has_blobs(&self, _ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
-        unavailable("has_blobs")
+    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.has_blobs_impl(ids).await
     }
 
     async fn may_serve_blob(
         &self,
-        _peer: &PeerRef,
-        _row: &RowId,
-        _id: &BlobId,
+        peer: &PeerRef,
+        row: &RowId,
+        id: &BlobId,
     ) -> Result<MayServe, PortError> {
-        unavailable("may_serve_blob")
+        self.may_serve_blob_impl(peer, row, id).await
     }
 
-    async fn get_blob(&self, _id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
-        unavailable("get_blob")
+    async fn get_blob(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
+        self.get_blob_impl(id).await
     }
 
     async fn adopt_blobs(
         &self,
-        _row: &RowId,
-        _items: &[AdoptItem],
+        row: &RowId,
+        items: &[AdoptItem],
     ) -> Result<Vec<AdoptOutcome>, PortError> {
-        unavailable("adopt_blobs")
+        self.adopt_blobs_impl(row, items).await
     }
 
     async fn owed_blobs(
@@ -1196,40 +1209,41 @@ impl StorePort for PersistStore {
 
     async fn read_plain(
         &self,
-        _row: &RowId,
-        _viewer: &PeerRef,
-        _offset: u64,
-        _len: u32,
+        row: &RowId,
+        viewer: &PeerRef,
+        offset: u64,
+        len: u32,
     ) -> Result<ReadAnswer, PortError> {
-        unavailable("read_plain")
+        self.read_plain_impl(row, viewer, offset, len).await
     }
 
     async fn begin_blob(
         &self,
         _ctx: &[u8],
-        _declared_len: u64,
+        declared_len: u64,
     ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
-        unavailable("begin_blob")
+        self.begin_blob_impl(declared_len)
     }
 
     async fn write_part(
         &self,
-        _w: BlobWriter,
-        _seq: u32,
-        _plaintext: &[u8],
+        w: BlobWriter,
+        seq: u32,
+        plaintext: &[u8],
     ) -> Result<WriteOutcome, PortError> {
-        unavailable("write_part")
+        Ok(self.write_part_impl(w, seq, plaintext))
     }
 
     async fn finish_blob(
         &self,
-        _w: BlobWriter,
+        w: BlobWriter,
     ) -> Result<Result<Published, RefusalName>, PortError> {
-        unavailable("finish_blob")
+        Ok(self.finish_blob_impl(w))
     }
 
-    async fn abort_blob(&self, _w: BlobWriter) -> Result<(), PortError> {
-        unavailable("abort_blob")
+    async fn abort_blob(&self, w: BlobWriter) -> Result<(), PortError> {
+        self.abort_blob_impl(w);
+        Ok(())
     }
 
     async fn received_by(&self, _row: &RowId) -> Result<Vec<PeerRef>, PortError> {
@@ -1880,5 +1894,10 @@ mod store_port_persist_tests {
     }
 }
 
+mod blobs;
+
 #[cfg(test)]
-mod live_tests;
+pub(crate) mod live_blobs;
+
+#[cfg(test)]
+pub(crate) mod live_tests;
