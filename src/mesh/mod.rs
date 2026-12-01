@@ -27,6 +27,7 @@ pub mod pace;
 pub mod pairing_code;
 mod pairing_wordlist;
 pub mod peer;
+pub mod planes;
 pub mod replicate;
 pub mod request;
 #[cfg(feature = "transport-reticulum")]

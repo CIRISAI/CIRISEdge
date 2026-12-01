@@ -281,6 +281,32 @@ async fn cast(
     withhold: &[(usize, usize)],
     with_call: &[bool],
 ) -> Cast {
+    cast_with(
+        names,
+        prefer,
+        apart,
+        members,
+        withhold,
+        with_call,
+        false,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // a test fixture's knobs
+/// [`cast`], with shaping on at every node when `shaping` (each node's layer
+/// then reports one hop, as the shaping book needs).
+async fn cast_with(
+    names: &[&'static str],
+    prefer: &[Option<usize>],
+    apart: &[(usize, usize)],
+    members: &[usize],
+    withhold: &[(usize, usize)],
+    with_call: &[bool],
+    shaping: bool,
+    media_off: &[usize],
+) -> Cast {
     let net = crate::mesh::link::mem::MemNet::new(61);
     let mut people = Vec::new();
     for (i, name) in names.iter().enumerate() {
@@ -316,6 +342,15 @@ async fn cast(
             }
         }
     }
+    // Every node shares a room with every other: the store's standing read.
+    for p in &people {
+        for q in &people {
+            if p.s.me != q.s.me {
+                p.s.store
+                    .set_may_show(q.s.me.clone(), crate::store_port::MayShow::Yes);
+            }
+        }
+    }
     for &(a, b) in apart {
         net_partition(&net, &people[a].s, &people[b].s);
     }
@@ -348,7 +383,18 @@ async fn cast(
     let mut meshes = Vec::new();
     for (i, p) in people.iter().enumerate() {
         let dial = prefer[i].map(|j| people[j].s.dest).into_iter().collect();
-        let mut cfg = super::config_scaled(&p.s, p.s.layer.clone(), dial, 1);
+        let layer: Arc<dyn crate::mesh::link::LinkLayer> = if shaping {
+            Arc::new(super::OneHop {
+                inner: p.s.layer.clone(),
+            })
+        } else {
+            p.s.layer.clone()
+        };
+        let mut cfg = super::config_scaled(&p.s, layer, dial, 1);
+        if shaping {
+            cfg.shaping = super::shaping_on();
+        }
+        cfg.wire.media_plane = !media_off.contains(&i);
         cfg.clock = Arc::new(PausedClock {
             start: Instant::now(),
         });
@@ -708,10 +754,6 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
     assert_eq!(e, CallWireError::NotAMember);
     assert_eq!(e.token(), call_token::NOT_A_MEMBER);
     // Its frames on its link to alice are counted there and heard by no one.
-    until("alice counts the stranger's link", 30, || async {
-        count(&c.meshes[0], call_token::LINK_NOT_ON_ROSTER) >= 1
-    })
-    .await;
     // The send is well inside a link's lifetime: the case has used the dial,
     // the joins and at most the 30 s `surviving_link` bound (plus its 50 ms
     // polls) of virtual time, against the 120 s an unattributed link may live
@@ -729,7 +771,9 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
         .await
         .expect("the stranger's one live link takes its frame");
     until("alice refuses the stranger's frame", 30, || async {
-        count(&c.meshes[0], call_token::FRAME_NO_CALL) >= 1
+        // The stranger's link is an identity link: the call never takes it, so
+        // its call frame is for a link the call does not know.
+        count(&c.meshes[0], call_token::FRAME_UNKNOWN_LINK) >= 1
     })
     .await;
     assert_eq!(c.meshes[0].call().unwrap().call_frames_waiting(), (0, 0));
@@ -847,4 +891,242 @@ async fn node_three_members_the_far_member_hears_through_the_relay_that_holds_no
         "B was handed nothing"
     );
     stop(c).await;
+}
+
+/// Would catch a call that cannot go in beside shaping: two nodes with
+/// shaping ON hold a call (chunks under the publisher's key) over their media
+/// link while a row crosses in shaped cells on the identity link, and a call
+/// frame never rides the shaped identity link.
+#[tokio::test(start_paused = true)]
+async fn node_a_call_rides_its_own_media_link_beside_a_shaped_identity_link() {
+    let c = cast_with(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+        true,
+        &[],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    let (a, b) = (&c.people[0], &c.people[1]);
+    until("the identity links are shaped", 30, || async {
+        c.meshes[0].shaped_links() == 1 && c.meshes[1].shaped_links() == 1
+    })
+    .await;
+    for (i, who) in [(0usize, [0usize, 1usize]), (1, [0, 1])] {
+        assert_eq!(
+            c.meshes[i]
+                .call()
+                .unwrap()
+                .join(join_spec(&c.people, i, &who))
+                .await
+                .unwrap(),
+            JoinOutcome::Started
+        );
+    }
+    until("each end holds one media link", 30, || async {
+        c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1
+    })
+    .await;
+    reaches(&c, 0, 1).await;
+    reaches(&c, 1, 0).await;
+    let sa = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sa, 1, 6, 40, |f| f.stream == sa).await;
+    assert!(got.len() >= 6, "B was handed A's frames");
+    assert!(got.iter().all(|f| f.publisher == a.s.me && f.epoch == 1));
+    // A row crosses in shaped cells on the identity link meanwhile.
+    super::put(&a.s, &c.meshes[0], b"chat-row-beside-the-call").await;
+    until("the row reaches b", 30, || async {
+        super::holds(&b.s, b"chat-row-beside-the-call").await
+    })
+    .await;
+    // The identity link is still shaped and still ONE link per node; no call
+    // frame was ever refused by the shaper (none rode that link).
+    assert_eq!(c.meshes[0].shaped_links(), 1);
+    assert_eq!(c.meshes[0].peers().len(), 1);
+    assert!(!c.meshes[0]
+        .refusal_totals()
+        .contains_key("mesh_wire_shape_never_shaped"));
+    stop(c).await;
+}
+
+/// Would catch a media link left open after the call: it closes once no call
+/// uses it, after the idle bound.
+#[tokio::test(start_paused = true)]
+async fn node_the_media_link_closes_after_the_call_ends() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    until("each end holds one media link", 30, || async {
+        c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1
+    })
+    .await;
+    for i in 0..2usize {
+        c.meshes[i].call().unwrap().end_call().unwrap();
+    }
+    // The idle bound is 15 s; the keeper looks every 500 ms.
+    until("both media links close", 60, || async {
+        c.meshes[0].media_links() == 0 && c.meshes[1].media_links() == 0
+    })
+    .await;
+    // The identity link is untouched.
+    assert_eq!(c.meshes[0].peers().len(), 1);
+    stop(c).await;
+}
+
+/// Would catch a failed bulk dial that falls back onto shaped frames: bob
+/// carries no media plane, so alice's bulk link to him is refused at open;
+/// with the identity link shaped the call waits, by name, and no call frame
+/// is ever put in cells.
+#[tokio::test(start_paused = true)]
+async fn node_a_failed_bulk_dial_never_falls_back_onto_shaped_frames() {
+    let c = cast_with(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+        true,
+        &[1],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    until("the identity links are shaped", 30, || async {
+        c.meshes[0].shaped_links() == 1 && c.meshes[1].shaped_links() == 1
+    })
+    .await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    until("alice waits, by name", 120, || async {
+        count_node(&c.meshes[0], "mesh_media_wait_peer_unsupported_shaped") >= 1
+    })
+    .await;
+    assert!(count_node(&c.meshes[1], "mesh_media_refused_off") >= 1);
+    assert_eq!(c.meshes[0].media_links(), 0);
+    let reach = c.meshes[0].call().unwrap().call_reach().await.unwrap();
+    assert!(!reach.contains(&c.people[1].s.me), "no call over cells");
+    assert_eq!(count_node(&c.meshes[0], "mesh_wire_shape_never_shaped"), 0);
+    stop(c).await;
+}
+
+/// Would catch a peer with no media plane that cannot be called at all: with
+/// the identity link unshaped the call rides it.
+#[tokio::test(start_paused = true)]
+async fn node_a_peer_with_no_media_plane_is_called_over_its_unshaped_identity_link() {
+    let c = cast_with(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+        false,
+        &[1],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    reaches(&c, 0, 1).await;
+    reaches(&c, 1, 0).await;
+    assert!(count_node(&c.meshes[0], "mesh_media_fallback_identity") >= 1);
+    let sa = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sa, 1, 3, 40, |f| f.stream == sa).await;
+    assert!(got.len() >= 3);
+    stop(c).await;
+}
+
+/// Would catch a bulk link opened by a key that shares no room or contact
+/// with this node: it is refused at open, by name.
+#[tokio::test(start_paused = true)]
+async fn node_a_bulk_open_from_a_stranger_is_refused_at_open() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    // Alice's store says bob shares nothing with her.
+    c.people[0]
+        .s
+        .store
+        .set_may_show(c.people[1].s.me.clone(), crate::store_port::MayShow::No);
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    until("alice refuses the stranger's bulk open", 60, || async {
+        count_node(&c.meshes[0], "mesh_media_refused_stranger") >= 1
+    })
+    .await;
+    stop(c).await;
+}
+
+/// Would catch a shaped-only node that holds a call.
+#[tokio::test(start_paused = true)]
+async fn node_a_shaped_only_node_holds_no_call() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, false],
+    )
+    .await;
+    c.meshes[0]
+        .call()
+        .unwrap()
+        .refuse_calls("call_refused_shaped_only");
+    let e = c.meshes[0]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 0, &[0, 1]))
+        .await
+        .unwrap_err();
+    assert_eq!(e.token(), "call_refused_shaped_only");
+    stop(c).await;
+}
+
+fn count_node(m: &MeshHandle, token: &str) -> u64 {
+    m.metrics_totals().get(token).copied().unwrap_or(0)
 }

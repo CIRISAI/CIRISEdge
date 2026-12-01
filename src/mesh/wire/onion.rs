@@ -96,7 +96,7 @@ use crate::onion::carriage::{may_carry, Carry};
 use crate::onion::hop_key::{hop_key_valid, OwnHopKey};
 use crate::onion::layers::{
     deal_layers, is_relay, seat_violation, LayerDeal, RelayCandidate, SeatViolation,
-    DEFAULT_CAP_FACTOR, LAYERS, LAYER_FLOOR,
+    DEFAULT_CAP_FACTOR, LAYERS,
 };
 use crate::onion::liveness::{
     Availability, LivenessEvidence, LivenessFold, DEFAULT_LIVENESS_WINDOW_MS, MIN_ANSWERING,
@@ -214,12 +214,14 @@ impl TierInput {
     /// `None` when the tier is up; else the registered token.
     #[must_use]
     pub fn unavailable(&self) -> Option<&'static str> {
-        if self.relays_per_layer.iter().any(|&n| n < LAYER_FLOOR) {
-            Some(tokens::UNAVAILABLE_FLOOR)
-        } else if !self.liveness_holds {
-            Some(tokens::UNAVAILABLE_LIVENESS)
-        } else {
-            None
+        // The ONE availability answer: `onion_status`'s, so the wizard and the
+        // wire can never disagree.
+        match crate::mesh::onion_status::onion_tier_status(
+            self.relays_per_layer,
+            self.liveness_holds,
+        ) {
+            crate::mesh::onion_status::OnionTierStatus::Available => None,
+            crate::mesh::onion_status::OnionTierStatus::Unavailable { token, .. } => Some(token),
         }
     }
 }

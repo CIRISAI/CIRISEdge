@@ -167,6 +167,17 @@ pub const LINK_OPEN_VERSION_V2: u8 = 0x02;
 pub const LINK_OPEN_V2_LEN: usize = LINK_OPEN_LEN + 1;
 /// The plane of an identity link, the only plane this release opens.
 pub const PLANE_IDENTITY: u8 = 0;
+/// The plane of a media link: it carries call frames and media datagrams and
+/// nothing else, and is never offered shaping. Opened on demand beside the
+/// identity link, one per peer.
+pub const PLANE_MEDIA: u8 = 1;
+/// The bulk plane's value in the link-open frame (the Constitution fixes no
+/// value; edge assigns it here and the Constitution records it): the same
+/// byte as [`PLANE_MEDIA`]. Plane 0 is the identity (shaped) plane, 1 the
+/// unshaped bulk plane. 47.0 carries calls and media on it.
+pub const PLANE_BULK: u8 = PLANE_MEDIA;
+/// Refusal token: a frame other than a call frame on a media-plane link.
+pub const TOKEN_MEDIA_PLANE_FRAME: &str = "mesh_peer_media_plane_frame";
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
 /// The token a store's refusal of a statement is counted under.
@@ -204,6 +215,10 @@ pub enum PeerError {
     /// A frame kind that an unattributed link may not send or receive.
     #[error("mesh peer: frame refused on an unattributed link")]
     UnattributedFrame,
+    /// A frame the link's plane does not carry (a media link carries call
+    /// frames only).
+    #[error("mesh peer: frame refused on this plane")]
+    WrongPlane,
     /// The link-open frame is not exactly the fixed shape.
     #[error("mesh peer: link-open frame malformed")]
     LinkOpenMalformed,
@@ -224,6 +239,7 @@ impl PeerError {
             Self::NotYetAttributed => "mesh_peer_not_yet_attributed",
             Self::UnattributedFrame => "mesh_peer_unattributed_frame",
             Self::LinkOpenMalformed => "mesh_peer_link_open_malformed",
+            Self::WrongPlane => TOKEN_MEDIA_PLANE_FRAME,
             Self::Encode(e) => e.token(),
             Self::Seal(e) => e.token(),
         }
@@ -529,6 +545,9 @@ pub enum SessionAction {
     ShapeControl(Vec<u8>),
     /// One opened message of a shaped link: a cell.
     ShapeCell(Vec<u8>),
+    /// A bare onion frame (`CONP`) on a link that is not shaped: for the onion
+    /// wire, which refuses it by name. The link stays up.
+    Onion(Vec<u8>),
     /// Count this token. Nothing else happens.
     Count {
         /// The stable telemetry token.
@@ -595,6 +614,8 @@ pub struct LinkSession {
     gate: MediaGate,
     peer: Option<PeerRef>,
     peer_plane: Option<u8>,
+    /// The plane this end dialled the link for (0 unless set before `Up`).
+    plane: u8,
     shaped: bool,
 }
 
@@ -652,6 +673,7 @@ impl LinkSession {
             gate: MediaGate::default(),
             peer: None,
             peer_plane: None,
+            plane: PLANE_IDENTITY,
             shaped: false,
         }
     }
@@ -667,6 +689,22 @@ impl LinkSession {
     #[must_use]
     pub fn peer_plane(&self) -> Option<u8> {
         self.peer_plane
+    }
+
+    /// Name the plane this end dials the link for. Before `Up` only.
+    pub fn set_plane(&mut self, plane: u8) {
+        self.plane = plane;
+    }
+
+    /// The plane of this link: what the dialler named, at either end. A v1
+    /// link-open is the identity plane.
+    #[must_use]
+    pub fn plane(&self) -> u8 {
+        if self.initiator {
+            self.plane
+        } else {
+            self.peer_plane.unwrap_or(PLANE_IDENTITY)
+        }
     }
 
     /// From now on every sealed message on this link is a shaped cell.
@@ -806,6 +844,10 @@ impl LinkSession {
         }
         if self.seal.is_none() {
             return Err(PeerError::NotKeyed);
+        }
+        // A media link carries call frames and nothing else.
+        if self.plane() == PLANE_MEDIA && !matches!(f, Frame::Call { .. }) {
+            return Err(PeerError::WrongPlane);
         }
         // Accord rows are the one replication frame an unattributed link
         // carries: the first frames after the handshake, bounded.
@@ -966,8 +1008,8 @@ impl LinkSession {
         let mut nonce = [0u8; 16];
         self.rng.fill_bytes(&mut nonce);
         self.link_id = Some(link_id(&nonce, &self.node.destination, &dialled));
-        let open = if self.cfg.shaping {
-            encode_link_open_v2(&nonce, &self.node.destination, PLANE_IDENTITY).to_vec()
+        let open = if self.cfg.shaping || self.plane != PLANE_IDENTITY {
+            encode_link_open_v2(&nonce, &self.node.destination, self.plane).to_vec()
         } else {
             encode_link_open(&nonce, &self.node.destination).to_vec()
         };
@@ -1402,10 +1444,21 @@ impl LinkSession {
     }
 
     fn on_frame(&mut self, plaintext: &[u8]) -> Vec<SessionAction> {
+        // An onion frame is not a mesh frame; a bare one is the onion wire's to
+        // refuse, and does not close the link.
+        if crate::onion::relay::is_onion_frame(plaintext) {
+            return vec![SessionAction::Onion(plaintext.to_vec())];
+        }
         let frame = match Frame::decode(plaintext) {
             Ok(f) => f,
             Err(e) => return self.fail(e.token()),
         };
+        // A media link carries call frames and nothing else (its hello is the
+        // one other frame, for attribution).
+        if self.plane() == PLANE_MEDIA && !matches!(frame, Frame::Call { .. } | Frame::Hello { .. })
+        {
+            return vec![Self::refused(TOKEN_MEDIA_PLANE_FRAME)];
+        }
         match frame {
             Frame::Hello { statements } => {
                 if self.sealed_hello_seen {
@@ -1758,6 +1811,8 @@ pub struct LinkUp {
     pub state: watch::Receiver<LinkState>,
     /// The link's media endpoint, when the link layer carries datagrams.
     pub media: Option<LinkMedia>,
+    /// The plane the link was opened for: [`PLANE_IDENTITY`] or [`PLANE_MEDIA`].
+    pub plane: u8,
 }
 
 /// Why [`run_links`] could not start.
@@ -1929,6 +1984,8 @@ pub async fn run_links_with(
         anchors: None,
         pacing: None,
         shape: None,
+        planes: None,
+        onion: None,
     };
     run_links_full(node, layer, store, up, cfg, stats, opts).await
 }
@@ -1980,7 +2037,27 @@ pub struct RunOptions {
     /// The shaping task. `None`: no link negotiates, and a peer's `CSHO` is
     /// answered `off`.
     pub shape: Option<ShapeSink>,
+    /// Dials made for a plane other than identity: destination to plane. A
+    /// dial registers here BEFORE it dials; the link that comes up to that
+    /// destination takes the claim (once). `None`: every dial is identity.
+    pub planes: Option<PlaneClaims>,
+    /// Where a bare onion frame goes. `None`: it is refused and counted here.
+    pub onion: Option<OnionSink>,
 }
+
+/// Where a bare onion frame goes: the link and the frame (a newtype so the
+/// options stay `Debug`).
+#[derive(Clone)]
+pub struct OnionSink(pub mpsc::Sender<(LinkHandle, Vec<u8>)>);
+
+impl std::fmt::Debug for OnionSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnionSink { .. }")
+    }
+}
+
+/// Planes a dial has claimed, by the destination dialled.
+pub type PlaneClaims = Arc<Mutex<std::collections::HashMap<[u8; 16], u8>>>;
 
 /// Where released units go: one channel per paced link.
 pub type PaceRoutes =
@@ -2066,6 +2143,8 @@ pub async fn run_links_full(
         anchors,
         pacing,
         shape,
+        planes,
+        onion,
     } = opts;
     let gate = admit.map(|c| AdmissionGate::new(c, layer.clone(), stats.clone()));
     let mut admit_tick = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -2118,8 +2197,18 @@ pub async fn run_links_full(
                 }
                 let (tx, rx) = mpsc::channel(cfg.link_queue.max(1));
                 tasks.insert(link, tx);
+                let mut session = LinkSession::new(node.clone(), cfg, StdRng::from_entropy());
+                if let (true, Some(d), Some(claims)) = (initiator, peer_destination, &planes) {
+                    let claimed = claims
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&d);
+                    if let Some(plane) = claimed {
+                        session.set_plane(plane);
+                    }
+                }
                 let t = LinkTask {
-                    session: LinkSession::new(node.clone(), cfg, StdRng::from_entropy()),
+                    session,
                     layer: layer.clone(),
                     store: store.clone(),
                     stats: stats.clone(),
@@ -2151,6 +2240,7 @@ pub async fn run_links_full(
                     bulk_pending: 0,
                     held_hello: None,
                     hello_released: false,
+                    onion: onion.clone(),
                     shape: shape.clone(),
                     shape_slot: Arc::new(tokio::sync::Mutex::new(None)),
                     shape_state: ShapeState::Idle,
@@ -2292,6 +2382,8 @@ struct LinkTask {
     held_hello: Option<Vec<u8>>,
     /// The held Hello was let through: do not ask again.
     hello_released: bool,
+    /// The onion wire's door for a bare onion frame.
+    onion: Option<OnionSink>,
     /// The shaping task, if shaping is on.
     shape: Option<ShapeSink>,
     /// What the shaping task sends this link arrives here.
@@ -2356,6 +2448,14 @@ pub enum ShapeCmd {
         link: LinkHandle,
         /// The frame.
         frame: Frame,
+    },
+    /// An onion frame for a shaped link, to go out as one message on the onion
+    /// lane.
+    EnqueueOnion {
+        /// The link.
+        link: LinkHandle,
+        /// The whole frame.
+        frame: Vec<u8>,
     },
     /// The link left the one-hop path.
     DirectLost {
@@ -2922,6 +3022,14 @@ impl LinkTask {
                             }
                         }
                     }
+                    SessionAction::Onion(bytes) => match &self.onion {
+                        Some(o) => {
+                            if o.0.try_send((self.link, bytes)).is_err() {
+                                self.refuse("onion_intake_full");
+                            }
+                        }
+                        None => self.refuse("onion_unshaped_link"),
+                    },
                     SessionAction::ShapeControl(bytes) => self.on_shape_control(bytes).await,
                     SessionAction::ShapeCell(plaintext) => match self.shape.clone() {
                         Some(sink) => {
@@ -2957,6 +3065,11 @@ impl LinkTask {
             return;
         }
         let initiator = self.session.is_initiator();
+        if self.session.plane() == PLANE_MEDIA {
+            // A media link is never offered shaping.
+            self.shape_state = ShapeState::Done;
+            return;
+        }
         if !initiator && self.session.peer_plane() != Some(PLANE_IDENTITY) {
             self.shape_state = ShapeState::Done;
             self.bump("mesh_shape_peer_unshaped");
@@ -3154,6 +3267,7 @@ impl LinkTask {
             frames_out: out_tx,
             state: state_rx,
             media,
+            plane: self.session.plane(),
         };
         if self.up.send(handed).await.is_err() {
             self.bump("mesh_peer_no_listener");

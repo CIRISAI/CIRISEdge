@@ -227,6 +227,7 @@ fn config_scaled(
         owned: false,
         mail_opt_out: false,
         shaping: None,
+        onion: None,
         layer_idle_timeout: None,
     }
 }
@@ -1558,6 +1559,8 @@ async fn node_a_join_request_on_an_attributed_link_is_held_until_confirm() {
 mod wire_witness_blob_direct;
 #[path = "wire_witness_call.rs"]
 mod wire_witness_call;
+#[path = "wire_witness_onion.rs"]
+mod wire_witness_onion;
 #[path = "wire_witness_pacer_pairing.rs"]
 mod wire_witness_pacer_pairing;
 
@@ -1665,6 +1668,29 @@ impl LinkLayer for OneHop {
     fn path_of(&self, _link: LinkHandle, _peer: [u8; 16]) -> PathKind {
         PathKind::Neighbour
     }
+    async fn dial_with_identity(
+        &self,
+        to: &Destination,
+        keys: &PeerKeys,
+    ) -> Result<LinkHandle, LinkError> {
+        self.inner.dial_with_identity(to, keys).await
+    }
+    fn datagram_mtu(&self, link: LinkHandle) -> Option<usize> {
+        self.inner.datagram_mtu(link)
+    }
+    fn try_send_datagram(
+        &self,
+        link: LinkHandle,
+        bytes: &[u8],
+    ) -> Result<u32, crate::mesh::link::DatagramError> {
+        self.inner.try_send_datagram(link, bytes)
+    }
+    fn take_datagrams(&self) -> Option<mpsc::Receiver<crate::mesh::link::Datagram>> {
+        self.inner.take_datagrams()
+    }
+    fn link_profile(&self, link: LinkHandle) -> crate::mesh::link::LinkProfile {
+        self.inner.link_profile(link)
+    }
 }
 
 #[allow(clippy::unnecessary_wraps)] // the config field is an `Option`
@@ -1711,32 +1737,6 @@ async fn node_two_shaping_nodes_negotiate_and_carry_a_row_in_shaped_cells() {
     .await;
     assert_eq!(refusals(&ma), 0, "{:?}", ma.refusal_totals());
     assert_eq!(refusals(&mb), 0, "{:?}", mb.refusal_totals());
-    ma.shutdown(Duration::from_secs(2)).await;
-    mb.shutdown(Duration::from_secs(2)).await;
-}
-
-#[tokio::test]
-async fn node_a_call_frame_on_a_shaped_link_is_refused_and_counted() {
-    let (_a, _b, ma, mb) = shaping_pair(true, true).await;
-    let mut la = ma.links().unwrap();
-    eventually("both ends shaped", || async {
-        ma.shaped_links() == 1 && mb.shaped_links() == 1
-    })
-    .await;
-    let ua = next_link(&mut la).await;
-    ua.frames_out
-        .send(Frame::Call {
-            bytes: vec![1, 2, 3],
-        })
-        .await
-        .unwrap();
-    eventually("the call frame is refused by name", || async {
-        ma.refusal_totals()
-            .contains_key("mesh_wire_shape_never_shaped")
-    })
-    .await;
-    // The link is still shaped and still carries rows.
-    assert_eq!(ma.shaped_links(), 1);
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }

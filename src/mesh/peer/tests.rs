@@ -1475,6 +1475,8 @@ fn spawn_node_admit(net: &MemNet, t: &Tn, admit: crate::mesh::admit::AdmitConfig
             anchors: None,
             pacing: None,
             shape: None,
+            planes: None,
+            onion: None,
         },
     ));
     Dn { layer, stats, ups }
@@ -1983,4 +1985,72 @@ fn peer_link_open_v2_has_a_plane_byte_and_v1_is_unchanged() {
     let mut bad = v2;
     bad[4] = 0x03;
     assert!(decode_link_open_any(&bad).is_err());
+}
+
+/// Would catch a media-plane link that carries anything but call frames: the
+/// plane is the dialler's choice and both ends read it; a non-call frame is
+/// refused on send and refused (counted, link kept) on receive.
+#[tokio::test]
+async fn peer_a_media_plane_link_carries_call_frames_only() {
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let mut p = Pair::new(&a, &b);
+    p.a.set_plane(PLANE_MEDIA);
+    p.up().await;
+    p.settle().await;
+    assert_eq!(p.a.plane(), PLANE_MEDIA);
+    assert_eq!(p.b.plane(), PLANE_MEDIA);
+    assert_eq!(p.b.peer_plane(), Some(PLANE_MEDIA));
+    assert_eq!(p.a.state(), &LinkState::Attributed { peer: b.me.clone() });
+    // Sending: a call frame goes, anything else is refused by name.
+    let call = Frame::Call {
+        bytes: vec![1, 2, 3],
+    };
+    let m = p.a.seal_frame(&call).unwrap();
+    assert_eq!(
+        p.a.seal_frame(&have()).unwrap_err().token(),
+        TOKEN_MEDIA_PLANE_FRAME
+    );
+    p.feed(Side::B, SessionEvent::Message(&m)).await;
+    assert_eq!(delivered(&p, Side::B), vec![(Some(a.me.clone()), call)]);
+    // Receiving: a frame the sender should not have sent is refused, counted,
+    // and the link lives.
+    let rogue = p.a.seal_plain(&have().encode().unwrap()).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&rogue)).await;
+    assert_eq!(p.counted(Side::B, TOKEN_MEDIA_PLANE_FRAME), 1);
+    assert_eq!(p.b.state(), &LinkState::Attributed { peer: a.me.clone() });
+    assert_eq!(delivered(&p, Side::B).len(), 1);
+}
+
+/// Would catch an identity link read as a media link: a v1 link-open (no
+/// plane byte) is the identity plane at the dialled end.
+#[tokio::test]
+async fn peer_a_v1_link_open_is_the_identity_plane() {
+    let (a, b, p) = first_contact().await;
+    let _ = (a, b);
+    assert_eq!(p.a.plane(), PLANE_IDENTITY);
+    assert_eq!(p.b.plane(), PLANE_IDENTITY);
+    assert_eq!(p.b.peer_plane(), None);
+}
+
+/// Would catch a bare onion frame that closes the link: on a link that is not
+/// shaped the session hands it to the onion wire (which refuses it by name)
+/// and the link stays up and still carries frames.
+#[tokio::test]
+async fn peer_a_bare_onion_frame_is_handed_to_the_onion_wire_and_the_link_stays_up() {
+    let (a, _b, mut p) = first_contact().await;
+    let mut bare = b"CONP".to_vec();
+    bare.extend_from_slice(&[7u8; 64]);
+    let m = p.a.seal_plain(&bare).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&m)).await;
+    assert!(p
+        .seen(Side::B)
+        .iter()
+        .any(|x| matches!(x, SessionAction::Onion(b) if *b == bare)));
+    assert!(matches!(p.b.state(), LinkState::Attributed { .. }));
+    // The link still carries a frame.
+    let m = p.a.seal_frame(&have()).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&m)).await;
+    assert_eq!(delivered(&p, Side::B), vec![(Some(a.me.clone()), have())]);
 }

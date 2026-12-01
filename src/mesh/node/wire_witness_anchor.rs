@@ -203,6 +203,7 @@ fn cfg(s: &N, layer: Arc<dyn LinkLayer>) -> MeshConfig {
         owned: false,
         mail_opt_out: false,
         shaping: None,
+        onion: None,
         layer_idle_timeout: None,
     }
 }

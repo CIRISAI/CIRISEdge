@@ -319,6 +319,14 @@ pub enum ShapeInput {
     },
     /// Time passed.
     Tick,
+    /// An onion frame (`CONP` and its packet) for the shaped link `link`: one
+    /// message on the onion lane, whatever the frame is.
+    EnqueueOnion {
+        /// The link.
+        link: LinkHandle,
+        /// The whole frame.
+        frame: Vec<u8>,
+    },
 }
 
 /// What the runtime must do.
@@ -381,6 +389,13 @@ pub enum ShapeOut {
     Count {
         /// The counter.
         token: &'static str,
+    },
+    /// A message inside a cell that is an onion frame, for the onion wire.
+    DeliverOnion {
+        /// The shaped link it came on.
+        link: LinkHandle,
+        /// The whole frame.
+        frame: Vec<u8>,
     },
 }
 
@@ -534,6 +549,15 @@ impl ShapeWire {
                 self.shaper_actions(link, actions, now_ms, &mut out);
             }
             ShapeInput::Tick => self.tick(now_ms, &mut out),
+            ShapeInput::EnqueueOnion { link, frame } => {
+                self.enqueue_raw(
+                    link,
+                    crate::onion::carriage::ONION_LANE,
+                    frame,
+                    now_ms,
+                    &mut out,
+                );
+            }
         }
         out
     }
@@ -761,6 +785,15 @@ impl ShapeWire {
                     token: TOKEN_BAD_MESSAGE,
                 });
             }
+            return;
+        }
+        // An onion frame is not a mesh frame: it goes to the onion wire, which
+        // decides whether this node relays it.
+        if crate::onion::relay::is_onion_frame(message) {
+            out.push(ShapeOut::DeliverOnion {
+                link,
+                frame: message.to_vec(),
+            });
             return;
         }
         match Frame::decode(message) {

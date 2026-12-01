@@ -266,6 +266,10 @@ pub enum CallWireError {
     /// This node is not a member of the room.
     #[error("not a member of the room")]
     NotAMember,
+    /// This node holds no call, and says why by name: it only shapes
+    /// (shaped-only) or is in anonymous mode.
+    #[error("this node holds no call: {0}")]
+    Refused(&'static str),
     /// The core refused the start.
     #[error("the call core refused: {0}")]
     Core(CoreError),
@@ -281,6 +285,7 @@ impl CallWireError {
             CallWireError::AlreadyInACall => token::ALREADY_IN_A_CALL,
             CallWireError::NoCall => token::NO_CALL,
             CallWireError::NotAMember => token::NOT_A_MEMBER,
+            CallWireError::Refused(t) => t,
             CallWireError::Core(e) => e.token(),
             CallWireError::Call(_) => "call_refused",
         }
@@ -498,8 +503,21 @@ struct State {
     pending: Option<JoinSpec>,
 }
 
+/// What the call asks of the runtime: a media-plane link to a peer the call
+/// needs, and its release when the call no longer does. The runtime opens the
+/// link on demand beside the identity link and closes it after an idle bound.
+pub trait MediaLinks: Send + Sync {
+    /// The call needs a media link to `peer`. Idempotent.
+    fn want(&self, peer: &PeerRef);
+    /// The call no longer needs a media link to `peer`.
+    fn release(&self, peer: &PeerRef);
+}
+
 struct Shared {
     cfg: CallWireConfig,
+    media_links: Mutex<Option<Arc<dyn MediaLinks>>>,
+    refusal: Mutex<Option<&'static str>>,
+    wanted: Mutex<std::collections::HashSet<PeerRef>>,
     state: Mutex<State>,
     pacer: Arc<Mutex<Option<PacerHandle>>>,
     control: Arc<Mutex<HashMap<CallLinkId, mpsc::Sender<Frame>>>>,
@@ -534,6 +552,9 @@ impl CallWire {
         Self {
             shared: Arc::new(Shared {
                 cfg,
+                media_links: Mutex::new(None),
+                refusal: Mutex::new(None),
+                wanted: Mutex::new(std::collections::HashSet::new()),
                 state: Mutex::new(State::default()),
                 pacer: Arc::new(Mutex::new(None)),
                 control: Arc::new(Mutex::new(HashMap::new())),
@@ -541,6 +562,42 @@ impl CallWire {
                 events_rx: tokio::sync::Mutex::new(events_rx),
                 counts: Mutex::new(BTreeMap::new()),
             }),
+        }
+    }
+
+    /// This node holds no call, for this stable reason: every start is refused
+    /// by that name.
+    pub fn refuse_calls(&self, why: &'static str) {
+        *lock(&self.shared.refusal) = Some(why);
+    }
+
+    /// How the call asks for media-plane links. Without it the call rides the
+    /// links it is handed and asks for none.
+    pub fn set_media_links(&self, links: Arc<dyn MediaLinks>) {
+        *lock(&self.shared.media_links) = Some(links);
+    }
+
+    /// Ask for a media link to each attendee (not this node) and release the
+    /// ones no longer named.
+    fn sync_media(&self, attendees: &[PeerRef]) {
+        let Some(ml) = lock(&self.shared.media_links).clone() else {
+            return;
+        };
+        let me = &self.shared.cfg.me;
+        let want: std::collections::HashSet<PeerRef> =
+            attendees.iter().filter(|p| *p != me).cloned().collect();
+        let (new, gone): (Vec<PeerRef>, Vec<PeerRef>) = {
+            let mut have = lock(&self.shared.wanted);
+            let new = want.difference(&have).cloned().collect();
+            let gone = have.difference(&want).cloned().collect();
+            *have = want;
+            (new, gone)
+        };
+        for p in &new {
+            ml.want(p);
+        }
+        for p in &gone {
+            ml.release(p);
         }
     }
 
@@ -591,6 +648,10 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError`].
     pub async fn join(&self, spec: JoinSpec) -> Result<JoinOutcome, CallWireError> {
+        if let Some(why) = *lock(&self.shared.refusal) {
+            self.shared.bump(why);
+            return Err(CallWireError::Refused(why));
+        }
         {
             let g = lock(&self.shared.state);
             if g.active.is_some() || g.pending.is_some() {
@@ -691,6 +752,7 @@ impl CallWire {
             clock: Arc::clone(&cfg.clock),
         };
         let (call, driver) = Call::join(start, ports, seed).map_err(CallWireError::Core)?;
+        self.sync_media(&spec.attendees);
         let driver_task = tokio::spawn(run_driver(driver));
         let shared = Arc::clone(&self.shared);
         let pump_call = call.clone();
@@ -727,6 +789,7 @@ impl CallWire {
             return Err(CallWireError::NoCall);
         };
         let _ = active.call.end();
+        self.sync_media(&[]);
         let mut g = lock(&self.shared.state);
         for rec in g.links.values_mut() {
             rec.up_ix = None;
@@ -981,6 +1044,7 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError`].
     pub fn set_call_attendees(&self, attendees: Vec<PeerRef>) -> Result<(), CallWireError> {
+        self.sync_media(&attendees);
         self.need_call()?
             .set_attendees(attendees)
             .map_err(CallWireError::Call)
@@ -1007,9 +1071,14 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError`].
     pub fn leave_call(&self, backgrounded: bool) -> Result<(), CallWireError> {
-        self.need_call()?
+        let r = self
+            .need_call()?
             .leave(backgrounded)
-            .map_err(CallWireError::Call)
+            .map_err(CallWireError::Call);
+        if !backgrounded {
+            self.sync_media(&[]);
+        }
+        r
     }
 
     /// The next frame for the host, waiting for one.
