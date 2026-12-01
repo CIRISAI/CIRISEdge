@@ -16,7 +16,7 @@ use super::{Audience, MemStore};
 use crate::store_port::{
     AdoptItem, AdoptOutcome, BlobId, BlobWriter, ChunkEntry, Holders, MayServe, PeerRef, PlanHead,
     PlanStep, PortError, Published, ReadAnswer, RefusalName, RowId, WaitKind, WriteOutcome,
-    MAX_ADOPT_ITEMS, MAX_HAS_BLOBS,
+    MAX_ADOPT_ITEMS, MAX_HAS_BLOBS, MAY_SERVE_NOT_HELD,
 };
 
 /// The retry hint the mem store gives under pressure.
@@ -35,6 +35,7 @@ struct Writer {
 #[derive(Default)]
 pub(super) struct BlobState {
     unavailable: bool,
+    holders_unavailable: bool,
     pressure: bool,
     blobs: HashMap<BlobId, Arc<[u8]>>,
     rows: HashMap<RowId, BlobRow>,
@@ -69,6 +70,12 @@ impl MemStore {
     /// Make every blob verb answer [`PortError::Unavailable`] (or answer again).
     pub fn set_blob_unavailable(&self, on: bool) {
         self.lock().blob.unavailable = on;
+    }
+
+    /// Make only `holders_of` answer [`PortError::Unavailable`] (as the real
+    /// store does at this pin), or answer again.
+    pub fn set_holders_unavailable(&self, on: bool) {
+        self.lock().blob.holders_unavailable = on;
     }
 
     /// Storage pressure: serve, accept and write answer `Defer`, never `No`.
@@ -244,7 +251,7 @@ impl MemStore {
 
     pub(super) fn b_holders(&self, row: &RowId) -> Result<Holders, PortError> {
         let g = self.lock();
-        if g.blob.unavailable {
+        if g.blob.unavailable || g.blob.holders_unavailable {
             return Err(down());
         }
         Ok(g.blob.holders.get(row).cloned().unwrap_or_else(|| {
@@ -307,7 +314,10 @@ impl MemStore {
             return Ok(MayServe::No(name("not-in-audience")));
         }
         if !g.blob.blobs.contains_key(id) {
-            return Ok(MayServe::No(name("not-held")));
+            // The audience allows the peer; this node does not hold the bytes.
+            return Ok(MayServe::Waiting(WaitKind::Other(Arc::from(
+                MAY_SERVE_NOT_HELD,
+            ))));
         }
         Ok(MayServe::Yes {
             stored_len: entry.stored_len,

@@ -1092,8 +1092,10 @@ impl PullBook {
             return;
         };
         p.awaiting_holders = false;
-        let parked_no_holder =
-            matches!(&p.state, PState::Parked(k) if k.cause == ParkCause::NoHolder);
+        // Parked on its holder question, whatever the cause: no holder could
+        // be asked, or the store could not list any (and a scan of the linked
+        // peers found none yet).
+        let parked_no_holder = matches!(&p.state, PState::Parked(k) if k.ask == ParkAsk::Holders);
         match answer {
             Holders::Peers(list) => {
                 p.holders_known = true;
@@ -1186,6 +1188,21 @@ impl PullBook {
                 .collect();
             for r in rows {
                 self.resume(&r, out);
+            }
+            // A pull parked asking for holders (the store listed none, or
+            // every listed holder missed) asks again: the new link may be a
+            // candidate. Parked pulls ask once per link up, never in a loop.
+            let rows: Vec<RowId> = self
+                .pulls
+                .iter()
+                .filter(|(_, p)| {
+                    matches!(&p.state, PState::Parked(k) if k.ask == ParkAsk::Holders)
+                        && p.holders.get(peer).is_none_or(Holder::demoted)
+                })
+                .map(|(r, _)| *r)
+                .collect();
+            for r in rows {
+                self.reask(&r, out);
             }
         } else {
             let keys: Vec<(PeerRef, u32)> = self

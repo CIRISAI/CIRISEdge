@@ -11,8 +11,8 @@ use super::*;
 use crate::store_port::{NodeAtAnswer, RouteAnswer};
 
 /// An open engine and the directory that holds its file.
-pub(super) struct Live {
-    pub(super) store: PersistStore,
+pub(crate) struct Live {
+    pub(crate) store: PersistStore,
     /// Keeps the temp directory alive.
     dir: tempfile::TempDir,
 }
@@ -492,6 +492,10 @@ use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms, B
 
 /// An open engine with a COMPOSITE signer (Ed25519 and ML-DSA-65 from seed
 /// files), which the engine's own producers need.
+pub(crate) async fn open_composite_pub(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
+    open_composite(seed_byte).await
+}
+
 async fn open_composite(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let seed = dir.path().join("seed.bin");
