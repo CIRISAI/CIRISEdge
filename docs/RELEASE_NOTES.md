@@ -64,6 +64,15 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
   RNode, serial, KISS, AX.25 KISS) builds under the one `transport-reticulum` feature.
 
 ## Added
+- **Two links to one peer in a call.** A member stays in the call until the link the call is
+  using closes, then the other link takes over; member indexes follow the live roster.
+- **The want timeout follows a shaped link's rate**, and a row that answers a want already
+  given up is taken, not counted unsolicited.
+- **A refused row is asked again on any store change**, so a late second voice that widens an
+  audience without a new row still releases the rows held back.
+- **The store parks file bytes and cuts a withdrawn file** (persist 62.0); edge's own park is
+  gone. A statement held on a key wait names its reason (`waits_on_key_covering_record`,
+  `waits_on_key_proof`).
 - **Room membership is read from the store** (`room_member`, persist's `ask::seats`): the
   call's member checks and a call's media link between two members of a room use it, so two
   nodes that agreed shaping can call on the real store.
