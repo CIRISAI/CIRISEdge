@@ -1,0 +1,407 @@
+//! The blob verbs against a REAL engine on a temporary SQLite file. A public
+//! inline file row is produced by the store's own producer, offered through
+//! the port's `put`, and every later step goes through port verbs only.
+
+use ciris_persist::ask::produce::{
+    content_withdraw, file_row, ContentFacts, FileAddress as ProduceAddress, FileBody, GroupKind,
+    Pen, Retraction, RoomVoice,
+};
+use ciris_persist::federation::edition2::produce::signer_identity;
+use sha2::{Digest, Sha256};
+
+use super::blobs::{
+    BLOB_ASSEMBLIES_FULL, BLOB_DECLARED_MISMATCH, BLOB_NOT_THE_ADDRESS, BLOB_NO_SUCH_WRITER,
+    BLOB_OVER_CAP, BLOB_PART_OVER_DECLARED, BLOB_UNDECIDED, MAX_OPEN_ASSEMBLIES,
+};
+use super::live_tests::{founded_room, now_ms, Live};
+use super::*;
+use crate::store_port::PlanHead;
+
+/// A founded public room (`Fixture`), and what a file row in it needs.
+struct Fixture {
+    live: Live,
+    pen: Pen,
+    group: String,
+    head: [u8; 32],
+}
+
+async fn room(seed: u8) -> Fixture {
+    let (live, signer, room, founding) = founded_room(seed).await;
+    let (kid, iss) = signer_identity(&signer).await.expect("identity");
+    Fixture {
+        live,
+        pen: Pen { kid, iss },
+        group: room,
+        head: founding.0,
+    }
+}
+
+fn digest_text(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+impl Fixture {
+    fn facts(&self) -> ContentFacts<'_> {
+        ContentFacts {
+            kind: GroupKind::Community,
+            group: &self.group,
+            head: &self.head,
+            prev: None,
+            further_prev: &[],
+            answers: None,
+            voice: RoomVoice::Public,
+            asserted_at_ms: now_ms(),
+        }
+    }
+
+    /// A public file row for `address`, put through the port. Returns the
+    /// statement bytes, its row id and what the put answered.
+    async fn put_file(
+        &self,
+        address: ProduceAddress<'_>,
+        size: u64,
+    ) -> (Vec<u8>, RowId, PutOutcome) {
+        let body = FileBody::Public {
+            format: "application/octet-stream",
+            name: "blob.bin",
+            codec: None,
+        };
+        let draft = file_row(&self.pen, address, size, &body, &self.facts()).expect("a file row");
+        let statement = self
+            .live
+            .store
+            .engine
+            .sign_draft(&draft)
+            .await
+            .expect("signed");
+        let (_, row) = self
+            .live
+            .store
+            .id_of(&statement)
+            .await
+            .unwrap()
+            .expect("a row statement");
+        let out = self
+            .live
+            .store
+            .put(Arc::from(&statement[..]), None)
+            .await
+            .expect("put");
+        (statement, row, out)
+    }
+
+    async fn put_inline(&self, bytes: &[u8]) -> (Vec<u8>, RowId) {
+        let d = digest_text(bytes);
+        let (st, row, out) = self
+            .put_file(ProduceAddress::Digest(&d), bytes.len() as u64)
+            .await;
+        assert_eq!(out, PutOutcome::Admitted, "the file row is admitted");
+        (st, row)
+    }
+}
+
+fn adopt(bytes: &[u8]) -> AdoptItem {
+    AdoptItem {
+        id: BlobId(Sha256::digest(bytes).into()),
+        bytes: Arc::from(bytes),
+        from: PeerRef::new("urn:test:sender"),
+    }
+}
+
+/// The whole path of a public inline file through port verbs only.
+#[tokio::test]
+async fn store_port_live_blobs_a_public_inline_file_goes_in_and_out_through_the_port() {
+    let r = room(0xb1).await;
+    let s = &r.live.store;
+    let bytes = b"the quick brown fox".to_vec();
+    let id = BlobId(Sha256::digest(&bytes).into());
+    let (_st, row) = r.put_inline(&bytes).await;
+
+    // The plan: the address and the size, from the row, one chunk.
+    let plan = s.blob_plan(&row).await.expect("plan");
+    println!("store_port_live_blobs plan -> {plan:?}");
+    assert_eq!(
+        plan,
+        PlanStep::Ready(PlanHead {
+            root: id,
+            chunks: 1,
+            plain_len: bytes.len() as u64,
+            stored_len: bytes.len() as u64,
+        })
+    );
+    let chunks = s.plan_chunks(&row, 0, 8).await.expect("chunks");
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].id, id);
+    assert!(s.plan_chunks(&row, 1, 8).await.unwrap().is_empty());
+
+    // Not held yet.
+    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false]);
+    assert_eq!(s.get_blob(&id).await.unwrap(), None);
+
+    // Wrong bytes: the named refusal, nothing kept.
+    let wrong = adopt(b"not the same bytes");
+    let out = s.adopt_blobs(&row, &[wrong]).await.expect("adopt wrong");
+    assert_eq!(
+        out,
+        vec![AdoptOutcome::Refused {
+            name: RefusalName::new(BLOB_NOT_THE_ADDRESS),
+            retryable: false
+        }]
+    );
+    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false]);
+
+    // Right bytes: stored, then already held.
+    assert_eq!(
+        s.adopt_blobs(&row, &[adopt(&bytes)]).await.unwrap(),
+        vec![AdoptOutcome::Admitted]
+    );
+    assert_eq!(
+        s.adopt_blobs(&row, &[adopt(&bytes)]).await.unwrap(),
+        vec![AdoptOutcome::AlreadyHeld]
+    );
+    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(&*s.get_blob(&id).await.unwrap().expect("held"), &bytes[..]);
+
+    // A member of the room, and a stranger outside it.
+    let member = PeerRef::new(&r.pen.iss);
+    let stranger = PeerRef::new("urn:test:a-stranger");
+    let may = s
+        .may_serve_blob(&member, &row, &id)
+        .await
+        .expect("may serve");
+    println!("store_port_live_blobs may_serve_blob(member) -> {may:?}");
+    let no = s
+        .may_serve_blob(&stranger, &row, &id)
+        .await
+        .expect("stranger");
+    println!("store_port_live_blobs may_serve_blob(stranger) -> {no:?}");
+    assert!(matches!(no, MayServe::No(_)), "{no:?}");
+    assert_eq!(
+        may,
+        MayServe::Yes {
+            stored_len: u32::try_from(bytes.len()).unwrap()
+        }
+    );
+    // The row names this blob only: another id is not served.
+    let other = s
+        .may_serve_blob(&member, &row, &BlobId([9; 32]))
+        .await
+        .unwrap();
+    assert!(matches!(other, MayServe::No(_)), "{other:?}");
+
+    // read_plain: the stored bytes of a public file, ranged, member only.
+    assert_eq!(
+        s.read_plain(&row, &member, 0, 1 << 20).await.unwrap(),
+        ReadAnswer::Bytes(bytes.clone())
+    );
+    assert_eq!(
+        s.read_plain(&row, &member, 4, 5).await.unwrap(),
+        ReadAnswer::Bytes(bytes[4..9].to_vec())
+    );
+    assert!(matches!(
+        s.read_plain(&row, &stranger, 0, 8).await.unwrap(),
+        ReadAnswer::No(_)
+    ));
+}
+
+/// A row the store does not hold is a wait on that row; never a refusal,
+/// never a yes.
+#[tokio::test]
+async fn store_port_live_blobs_an_unknown_row_is_a_wait() {
+    let r = room(0xb2).await;
+    let s = &r.live.store;
+    let row = RowId([0x5a; 32]);
+    let id = BlobId([0x5b; 32]);
+    let peer = PeerRef::new("urn:test:a-peer");
+    assert_eq!(
+        s.blob_plan(&row).await.unwrap(),
+        PlanStep::Waiting(WaitKind::MissingRow(row))
+    );
+    assert!(matches!(
+        s.plan_chunks(&row, 0, 1).await,
+        Err(PortError::Unavailable(_))
+    ));
+    let may = s.may_serve_blob(&peer, &row, &id).await.unwrap();
+    println!("store_port_live_blobs may_serve_blob(unknown row) -> {may:?}");
+    assert_eq!(may, MayServe::Waiting(WaitKind::MissingRow(row)));
+    assert_eq!(
+        s.read_plain(&row, &peer, 0, 8).await.unwrap(),
+        ReadAnswer::Waiting(WaitKind::MissingRow(row))
+    );
+    // Adopting for a row not held is a wait to offer again.
+    let out = s.adopt_blobs(&row, &[adopt(b"x")]).await.unwrap();
+    assert!(
+        matches!(out.as_slice(), [AdoptOutcome::Defer { .. }]),
+        "{out:?}"
+    );
+}
+
+/// A chunked file (`stream_id`) is not served by the store at this pin: the
+/// port answers `Unavailable`, never a refusal.
+#[tokio::test]
+async fn store_port_live_blobs_a_chunked_file_is_unavailable() {
+    let r = room(0xb3).await;
+    let s = &r.live.store;
+    let stream = format!("file-{}", "ab".repeat(32));
+    let (_st, row, out) = r.put_file(ProduceAddress::Stream(&stream), 9_000_000).await;
+    assert_eq!(out, PutOutcome::Admitted);
+    assert!(matches!(
+        s.blob_plan(&row).await,
+        Err(PortError::Unavailable(_))
+    ));
+    assert!(matches!(
+        s.plan_chunks(&row, 0, 8).await,
+        Err(PortError::Unavailable(_))
+    ));
+    assert!(matches!(
+        s.adopt_blobs(&row, &[adopt(b"x")]).await,
+        Err(PortError::Unavailable(_))
+    ));
+    let peer = PeerRef::new("urn:test:a-peer");
+    let may = s
+        .may_serve_blob(&peer, &row, &BlobId([1; 32]))
+        .await
+        .unwrap();
+    println!("store_port_live_blobs may_serve_blob(chunked) -> {may:?}");
+    assert_eq!(
+        may,
+        MayServe::Waiting(WaitKind::Other(Arc::from(BLOB_UNDECIDED)))
+    );
+}
+
+/// Write a blob in three parts; it comes back the same through the row.
+#[tokio::test]
+async fn store_port_live_blobs_three_parts_assemble_to_the_same_bytes() {
+    let r = room(0xb4).await;
+    let s = &r.live.store;
+    let parts: [&[u8]; 3] = [b"first part, ", b"second part, ", b"third."];
+    let whole: Vec<u8> = parts.concat();
+    let w = s
+        .begin_blob(&[], whole.len() as u64)
+        .await
+        .unwrap()
+        .expect("begin");
+    for (i, p) in parts.iter().enumerate() {
+        assert_eq!(
+            s.write_part(w, u32::try_from(i).unwrap(), p).await.unwrap(),
+            WriteOutcome::Ok
+        );
+    }
+    let published = s.finish_blob(w).await.unwrap().expect("finish");
+    let id = BlobId(Sha256::digest(&whole).into());
+    assert_eq!(published.root, id);
+    assert_eq!(published.plain_len, whole.len() as u64);
+
+    // The host produces the file row from what was published; then the row is
+    // held and the first verb that carries it hands the bytes to the store.
+    let (_st, row) = r.put_inline(&whole).await;
+    let plan = s.blob_plan(&row).await.unwrap();
+    assert!(matches!(plan, PlanStep::Ready(_)), "{plan:?}");
+    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(&*s.get_blob(&id).await.unwrap().unwrap(), &whole[..]);
+    assert_eq!(s.blob_counters().store_port_blob_settled, 1);
+    // It was handed over once: a second plan finds nothing parked.
+    s.blob_plan(&row).await.unwrap();
+    assert_eq!(s.blob_counters().store_port_blob_settled, 1);
+}
+
+/// Bounds: over the store's inline cap is refused at begin, before any part
+/// is held; open writers are bounded; an abort frees the slot.
+#[tokio::test]
+async fn store_port_live_blobs_the_bounds_refuse_by_fixed_tokens() {
+    let r = room(0xb5).await;
+    let s = &r.live.store;
+    let cap = s.inline_cap().expect("the backend states its cap") as u64;
+    assert_eq!(cap, 1024 * 1024, "the store's default inline cap");
+    let over = s.begin_blob(&[], cap + 1).await.unwrap();
+    assert_eq!(over, Err(RefusalName::new(BLOB_OVER_CAP)));
+    assert_eq!(s.blobs.open_len(), 0, "nothing was opened for it");
+    let big = s.begin_blob(&[], cap).await.unwrap().expect("at the cap");
+    s.abort_blob(big).await.unwrap();
+    assert_eq!(s.blobs.open_len(), 0, "an abort drops the assembly");
+
+    let mut ws = Vec::new();
+    for _ in 0..MAX_OPEN_ASSEMBLIES {
+        ws.push(s.begin_blob(&[], 4).await.unwrap().expect("begin"));
+    }
+    assert_eq!(
+        s.begin_blob(&[], 4).await.unwrap(),
+        Err(RefusalName::new(BLOB_ASSEMBLIES_FULL))
+    );
+    s.abort_blob(ws.pop().unwrap()).await.unwrap();
+    ws.push(s.begin_blob(&[], 4).await.unwrap().expect("a freed slot"));
+    for w in ws {
+        s.abort_blob(w).await.unwrap();
+    }
+
+    // A part past the declared length is refused without being held, and a
+    // short finish is refused by a fixed token.
+    let w = s.begin_blob(&[], 4).await.unwrap().expect("begin");
+    assert_eq!(s.write_part(w, 0, b"abc").await.unwrap(), WriteOutcome::Ok);
+    assert_eq!(
+        s.write_part(w, 1, b"de").await.unwrap(),
+        WriteOutcome::Refused(RefusalName::new(BLOB_PART_OVER_DECLARED))
+    );
+    assert_eq!(
+        s.finish_blob(w).await.unwrap(),
+        Err(RefusalName::new(BLOB_DECLARED_MISMATCH))
+    );
+    assert_eq!(
+        s.write_part(w, 1, b"d").await.unwrap(),
+        WriteOutcome::Refused(RefusalName::new(BLOB_NO_SUCH_WRITER)),
+        "a finished writer is gone"
+    );
+}
+
+/// A withdraw of the file row cuts the bytes and the store answers No.
+#[tokio::test]
+async fn store_port_live_blobs_a_withdrawn_file_is_cut_and_not_served() {
+    let r = room(0xb6).await;
+    let s = &r.live.store;
+    let bytes = b"bytes that will be withdrawn".to_vec();
+    let id = BlobId(Sha256::digest(&bytes).into());
+    let (st, row) = r.put_inline(&bytes).await;
+    assert_eq!(
+        s.adopt_blobs(&row, &[adopt(&bytes)]).await.unwrap(),
+        vec![AdoptOutcome::Admitted]
+    );
+    let peer = PeerRef::new(&r.pen.iss);
+    let before = s.may_serve_blob(&peer, &row, &id).await.unwrap();
+    println!("store_port_live_blobs may_serve_blob(before withdraw) -> {before:?}");
+    assert!(matches!(before, MayServe::Yes { .. }), "{before:?}");
+
+    let draft = content_withdraw(
+        &r.pen,
+        &Retraction {
+            target_statement: &st,
+            head: &r.head,
+            voice: RoomVoice::Public,
+            asserted_at_ms: now_ms(),
+        },
+    )
+    .expect("a withdraw");
+    let signed = r
+        .live
+        .store
+        .engine
+        .sign_draft(&draft)
+        .await
+        .expect("signed");
+    let out = s.put(Arc::from(&signed[..]), None).await.unwrap();
+    println!("store_port_live_blobs withdraw put -> {out:?}");
+    assert_eq!(out, PutOutcome::Admitted);
+
+    let after = s.may_serve_blob(&peer, &row, &id).await.unwrap();
+    println!("store_port_live_blobs may_serve_blob(after withdraw) -> {after:?}");
+    assert!(matches!(after, MayServe::No(_)), "{after:?}");
+    assert_eq!(
+        s.has_blobs(&[id]).await.unwrap(),
+        vec![false],
+        "the No cut the bytes"
+    );
+    assert_eq!(s.blob_counters().store_port_blob_cut, 1);
+    assert!(matches!(
+        s.read_plain(&row, &peer, 0, 8).await.unwrap(),
+        ReadAnswer::No(_)
+    ));
+}

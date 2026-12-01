@@ -1893,4 +1893,7 @@ mod store_port_persist_tests {
 mod blobs;
 
 #[cfg(test)]
+mod live_blobs;
+
+#[cfg(test)]
 mod live_tests;

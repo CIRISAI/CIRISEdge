@@ -395,7 +395,7 @@ impl PersistStore {
     }
 
     /// The store's inline cap, as its backend states it.
-    fn inline_cap(&self) -> Result<usize, PortError> {
+    pub(super) fn inline_cap(&self) -> Result<usize, PortError> {
         with_backend!(self, b => Ok(b.inline_bytes_cap()))
     }
 
@@ -503,6 +503,12 @@ impl PersistStore {
             Placed::Serve => served(self.held_len(sha).await?),
             Placed::Answer(a) => {
                 if matches!(a, MayServe::No(_)) {
+                    // The store answers `No` for a row it does not hold as it
+                    // does for a row that excludes the peer. A row not held is
+                    // a wait on that row, never a refusal.
+                    if self.file_row(row).await?.is_none() {
+                        return Ok(MayServe::Waiting(WaitKind::MissingRow(*row)));
+                    }
                     self.cut_after_no(row, sha).await;
                 }
                 a

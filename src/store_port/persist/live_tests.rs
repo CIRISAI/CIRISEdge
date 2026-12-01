@@ -11,8 +11,8 @@ use super::*;
 use crate::store_port::{NodeAtAnswer, RouteAnswer};
 
 /// An open engine and the directory that holds its file.
-struct Live {
-    store: PersistStore,
+pub(super) struct Live {
+    pub(super) store: PersistStore,
     /// Keeps the temp directory alive.
     dir: tempfile::TempDir,
 }
@@ -292,7 +292,7 @@ use ciris_persist::federation::edition2::fixture_occurrence::{put_bind, BindOpti
 use ciris_persist::federation::edition2::fixture_switch::{key_record, kid};
 use ciris_verify_core::cde::{self, Value};
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1575,7 +1575,7 @@ async fn node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_me
 
 /// A node that has founded a public room (a `group:roster` row), with the
 /// room's id and the founding row's id.
-async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
+pub(super) async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
     use ciris_persist::federation::edition2::group::CommunityFounding;
     use ciris_persist::federation::edition2::ingest::StatementOutcome;
     use ciris_persist::federation::types::{identity_type, CommunityMember};
