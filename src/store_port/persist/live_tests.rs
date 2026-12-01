@@ -1593,7 +1593,11 @@ pub(super) async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, Stri
         .register_self_federation_key(identity_type::PRIMITIVE, None, None)
         .await
         .expect("key record");
-    let at = chrono::Utc::now() - chrono::Duration::minutes(5);
+    // Never backdated: the founding's instant must be covered by the node's
+    // key record, which `register_self_federation_key` writes at now. A
+    // founding dated before its signer's key record waits on a covering
+    // record (CIRISVerify 23.9.0) and stays Pending.
+    let at = chrono::Utc::now();
     let founded = live
         .store
         .engine
