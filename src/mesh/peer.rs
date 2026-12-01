@@ -180,6 +180,14 @@ pub const PLANE_BULK: u8 = PLANE_MEDIA;
 pub const TOKEN_MEDIA_PLANE_FRAME: &str = "mesh_peer_media_plane_frame";
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
+
+/// With `mesh_peer_handshake_timeout`: a dialler with no route for the
+/// destination it dialled, and no plain Hello from the far end.
+pub const TOKEN_TIMEOUT_NO_ROUTE: &str = "mesh_peer_handshake_timeout_no_route";
+
+/// With `mesh_peer_handshake_timeout`: a dialled end that saw the link-open
+/// and never a handshake part from its dialler.
+pub const TOKEN_TIMEOUT_DIALLER_SILENT: &str = "mesh_peer_handshake_timeout_dialler_silent";
 /// The token a store's refusal of a statement is counted under.
 pub const TOKEN_APPLY_REFUSED: &str = "mesh_peer_apply_refused";
 /// Most accord objects an unattributed link carries each way (the replication
@@ -504,7 +512,10 @@ pub enum SessionEvent<'a> {
         now_ms: u64,
     },
     /// The link layer says the link is gone.
-    Closed,
+    Closed {
+        /// The caller's monotonic time, in milliseconds.
+        now_ms: u64,
+    },
 }
 
 /// One thing a session asks its caller to do.
@@ -595,6 +606,8 @@ pub struct LinkSession {
     link_id: Option<LinkId>,
     link_open_seen: bool,
     plain_hello_seen: bool,
+    /// Why the handshake deadline closed the link, when this end can tell.
+    close_cause: Option<&'static str>,
     sealed_hello_seen: bool,
     hello_sent_sealed: bool,
     accord_rows_in: usize,
@@ -653,6 +666,7 @@ impl LinkSession {
             pending: None,
             link_id: None,
             link_open_seen: false,
+            close_cause: None,
             plain_hello_seen: false,
             sealed_hello_seen: false,
             hello_sent_sealed: false,
@@ -676,6 +690,13 @@ impl LinkSession {
             plane: PLANE_IDENTITY,
             shaped: false,
         }
+    }
+
+    /// Why the handshake deadline closed this link, when this end can tell:
+    /// [`TOKEN_TIMEOUT_NO_ROUTE`] or [`TOKEN_TIMEOUT_DIALLER_SILENT`].
+    #[must_use]
+    pub fn close_cause(&self) -> Option<&'static str> {
+        self.close_cause
     }
 
     /// Where the link is.
@@ -903,7 +924,20 @@ impl LinkSession {
             SessionEvent::Message(bytes) => self.on_message(bytes),
             SessionEvent::Store(answer) => self.on_store(answer),
             SessionEvent::Tick { now_ms } => self.on_tick(now_ms),
-            SessionEvent::Closed => {
+            SessionEvent::Closed { now_ms } => {
+                // The link task's clock at the close: the last tick may be a
+                // tick interval old, or absent (the far end closed first).
+                self.now_ms = self.now_ms.max(now_ms);
+                // The far end's own deadline can close the link first. The
+                // cause is a fact of this end's state, so it is named whoever
+                // closed, once the silence has lasted half the deadline (a
+                // Hello, when one is sent, follows `Up` within a round trip).
+                if self.close_cause.is_none()
+                    && self.now_ms.saturating_sub(self.up_ms).saturating_mul(2)
+                        >= self.cfg.handshake_timeout_ms
+                {
+                    self.close_cause = self.silence_cause();
+                }
                 self.drop_secrets();
                 self.state = LinkState::Closed {
                     token: "mesh_peer_link_closed",
@@ -1022,6 +1056,31 @@ impl LinkSession {
         out
     }
 
+    /// What this end can say about an unkeyed link's silence. A dialler that
+    /// has no route for the destination it dialled (the store has answered)
+    /// and was handed no plain Hello (an unannounced end sends none) cannot
+    /// start; a dialled end that saw the link-open and no handshake part was
+    /// never started by its dialler. Only while unkeyed.
+    fn silence_cause(&self) -> Option<&'static str> {
+        if !matches!(
+            self.state,
+            LinkState::AwaitingHello | LinkState::Handshaking
+        ) {
+            return None;
+        }
+        if self.initiator
+            && self.ihs.is_none()
+            && !self.plain_hello_seen
+            && !matches!(self.pending, Some(Pending::Dial))
+        {
+            Some(TOKEN_TIMEOUT_NO_ROUTE)
+        } else if !self.initiator && self.link_open_seen && self.parts.is_empty() {
+            Some(TOKEN_TIMEOUT_DIALLER_SILENT)
+        } else {
+            None
+        }
+    }
+
     fn on_tick(&mut self, now_ms: u64) -> Vec<SessionAction> {
         self.now_ms = now_ms;
         if self.initiator
@@ -1035,6 +1094,7 @@ impl LinkSession {
             LinkState::AwaitingHello | LinkState::Handshaking
         );
         if unkeyed && now_ms.saturating_sub(self.up_ms) >= self.cfg.handshake_timeout_ms {
+            self.close_cause = self.silence_cause();
             return self.fail("mesh_peer_handshake_timeout");
         }
         Vec::new()
@@ -2005,6 +2065,14 @@ pub enum LinkNote {
         /// The dialled destination.
         destination: [u8; 16],
     },
+    /// A link this node dialled timed out unkeyed with the proven cause
+    /// `mesh_peer_handshake_timeout_no_route`: the node holds no anchor for
+    /// the destination and the far end offered none. Sent just before the
+    /// matching `RawClosed`.
+    NoAnchor {
+        /// The dialled destination.
+        destination: [u8; 16],
+    },
 }
 
 /// Optional wiring for [`run_links_full`].
@@ -2195,6 +2263,12 @@ pub async fn run_links_full(
                         continue;
                     }
                 }
+                tracing::debug!(
+                    initiator,
+                    has_destination = peer_destination.is_some(),
+                    live_links = tasks.len() + 1,
+                    "mesh peer: link up"
+                );
                 let (tx, rx) = mpsc::channel(cfg.link_queue.max(1));
                 tasks.insert(link, tx);
                 let mut session = LinkSession::new(node.clone(), cfg, StdRng::from_entropy());
@@ -2602,10 +2676,18 @@ impl LinkTask {
             let link = self.link;
             g.step(|_| AdmitEvent::Closed { link });
         }
-        // Only an identity-plane dial that ends before keying tells the dial
-        // policy its raw link is over: a media dial is not the policy's.
+        self.note_dial_over();
+    }
+
+    /// Only an identity-plane dial that ends before keying tells the dial
+    /// policy its raw link is over: a media dial is not the policy's. A
+    /// deadline with the proven no-route cause says so first (rule 9 there).
+    fn note_dial_over(&self) {
         if self.frames_in.is_none() && self.session.plane() == PLANE_IDENTITY {
             if let (Some(destination), Some(tx)) = (self.dialled, &self.notes) {
+                if self.session.close_cause() == Some(TOKEN_TIMEOUT_NO_ROUTE) {
+                    let _ = tx.try_send(LinkNote::NoAnchor { destination });
+                }
                 let _ = tx.try_send(LinkNote::RawClosed { destination });
             }
         }
@@ -2970,7 +3052,7 @@ impl LinkTask {
                 Owned::Message(b) => self.session.on(SessionEvent::Message(b)),
                 Owned::Store(a) => self.session.on(SessionEvent::Store(a.clone())),
                 Owned::Tick => self.session.on(SessionEvent::Tick { now_ms }),
-                Owned::Closed => self.session.on(SessionEvent::Closed),
+                Owned::Closed => self.session.on(SessionEvent::Closed { now_ms }),
             };
             if self.adm_started && !self.adm_done && self.session.handshake_settled() {
                 self.adm_done = true;
@@ -2999,6 +3081,9 @@ impl LinkTask {
                     }
                     SessionAction::Close { token } => {
                         self.refuse(token);
+                        if let Some(cause) = self.session.close_cause() {
+                            self.refuse(cause);
+                        }
                         tracing::debug!(token, "mesh peer: closing link");
                         self.layer.close(self.link).await;
                         self.done = true;
@@ -3008,6 +3093,7 @@ impl LinkTask {
                         queue.push_back(Owned::Store(answer));
                     }
                     SessionAction::Ready { peer } => {
+                        tracing::debug!(attributed = peer.is_some(), "mesh peer: link keyed");
                         // HOOKUP anchor: a code dial must key to the code's node.
                         if self.code_keyed().await {
                             return;

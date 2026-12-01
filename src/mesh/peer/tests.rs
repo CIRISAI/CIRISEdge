@@ -2115,3 +2115,109 @@ async fn peer_only_an_identity_dial_that_closes_before_keying_sends_raw_closed()
         assert_eq!(got, expect_note, "media dial: {media}");
     }
 }
+
+/// Would catch a silent handshake deadline: with an unannounced dialled end
+/// and a dialler holding no route, the dialler names "no route" and the
+/// dialled end names "dialler silent" (it saw the link-open, no part came).
+#[tokio::test]
+async fn peer_a_handshake_timeout_between_unannounced_strangers_names_its_cause_at_each_end() {
+    let (a, b) = (tn("a", 0xa1), unannounced(tn("b", 0xb2)));
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    assert_eq!(p.a.state(), &LinkState::AwaitingHello);
+    assert_eq!(p.a.close_cause(), None);
+    p.a.on(SessionEvent::Tick { now_ms: 15_000 });
+    p.b.on(SessionEvent::Tick { now_ms: 15_000 });
+    assert_eq!(p.a.close_cause(), Some(TOKEN_TIMEOUT_NO_ROUTE));
+    assert_eq!(p.b.close_cause(), Some(TOKEN_TIMEOUT_DIALLER_SILENT));
+    assert_eq!(closed_with(&p.a), Some("mesh_peer_handshake_timeout"));
+    assert_eq!(closed_with(&p.b), Some("mesh_peer_handshake_timeout"));
+}
+
+/// Catches a "no route" claim made while the route question is still out: a
+/// slow store proves nothing, so no cause is named.
+#[tokio::test]
+async fn peer_a_handshake_timeout_with_the_route_question_unanswered_names_no_cause() {
+    let (a, b) = (tn("a", 0xa1), unannounced(tn("b", 0xb2)));
+    let mut p = Pair::new(&a, &b);
+    let bd = p.b_dest;
+    // Up at the dialler, with its store question left unanswered.
+    let acts = p.a.on(SessionEvent::Up {
+        initiator: true,
+        peer_destination: Some(bd),
+        part_size: PART,
+        now_ms: 0,
+    });
+    assert!(acts.iter().any(|x| matches!(x, SessionAction::AskStore(_))));
+    p.a.on(SessionEvent::Tick { now_ms: 15_000 });
+    assert_eq!(closed_with(&p.a), Some("mesh_peer_handshake_timeout"));
+    assert_eq!(p.a.close_cause(), None);
+}
+
+/// The case behind the bounded hold: an ANNOUNCED dialled end whose hello set
+/// does not encode (here: past the frame's statement limit) sends nothing at
+/// first dial, and the dialler, which holds no route and was handed no Hello,
+/// ends with the proven no-route cause. A hold that only a store change could
+/// end would wedge an announced peer, so the hold is bounded (dialler rule 9).
+#[tokio::test]
+async fn peer_an_announced_dialled_end_with_an_unencodable_hello_leaves_the_dialler_with_no_route()
+{
+    let names: Vec<String> = (0..40).map(|n| format!("row:{n}")).collect();
+    let (a, b) = (tn("a", 0xa1), tn_with_hello("b", 0xb2, &names));
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    assert_eq!(p.counted(Side::B, "mesh_peer_hello_unencodable"), 1);
+    assert!(
+        p.raw_b.is_empty(),
+        "nothing was sent although B is announced"
+    );
+    p.a.on(SessionEvent::Tick { now_ms: 15_000 });
+    assert_eq!(p.a.close_cause(), Some(TOKEN_TIMEOUT_NO_ROUTE));
+}
+
+/// An announced dialled end with an EMPTY hello set (a Hello frame carries
+/// one to 32 statements) is in the same case: it sends nothing, counts
+/// `mesh_peer_hello_unencodable`, and its dialler ends with the no-route cause.
+#[tokio::test]
+async fn peer_an_announced_dialled_end_with_an_empty_hello_set_is_silent_the_same_way() {
+    let (a, b) = (tn("a", 0xa1), tn_with_hello("b", 0xb2, &[]));
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    assert_eq!(p.counted(Side::B, "mesh_peer_hello_unencodable"), 1);
+    p.a.on(SessionEvent::Tick { now_ms: 15_000 });
+    assert_eq!(p.a.close_cause(), Some(TOKEN_TIMEOUT_NO_ROUTE));
+}
+
+/// Catches a cause that depends on which end's deadline fires first: when the
+/// far end closes the link first, the dialler's state still says why it could
+/// not start, and the dialled end's says its dialler never did. No tick has
+/// reached either end since Up (the closer was faster than the tick), so the
+/// time of the close must come with the close.
+#[tokio::test]
+async fn peer_the_cause_is_named_at_both_ends_when_the_far_end_closes_first() {
+    let (a, b) = (tn("a", 0xa1), unannounced(tn("b", 0xb2)));
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    p.a.on(SessionEvent::Closed { now_ms: 9_000 });
+    p.b.on(SessionEvent::Closed { now_ms: 9_000 });
+    assert_eq!(p.a.close_cause(), Some(TOKEN_TIMEOUT_NO_ROUTE));
+    assert_eq!(p.b.close_cause(), Some(TOKEN_TIMEOUT_DIALLER_SILENT));
+}
+
+/// Catches a cause claimed on an early close: a far end that goes away after
+/// a moment proves nothing about its Hello.
+#[tokio::test]
+async fn peer_an_early_close_of_an_unkeyed_link_names_no_cause() {
+    let (a, b) = (tn("a", 0xa1), unannounced(tn("b", 0xb2)));
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    p.a.on(SessionEvent::Closed { now_ms: 1_000 });
+    p.b.on(SessionEvent::Closed { now_ms: 1_000 });
+    assert_eq!(p.a.close_cause(), None);
+    assert_eq!(p.b.close_cause(), None);
+}
