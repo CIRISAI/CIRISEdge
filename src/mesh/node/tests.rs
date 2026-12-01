@@ -1832,3 +1832,73 @@ fn node_an_accord_object_outcome_is_always_applied_retried_or_refused() {
     assert_eq!(accord_object_verdict(&r(true)), ObjectVerdict::Retry);
     assert_eq!(accord_object_verdict(&r(false)), ObjectVerdict::Refused);
 }
+
+/// Would catch a `No` that holds for the whole link: A holds rows B may not
+/// receive; a membership row (class 1) then lands on A and B's audience
+/// widens; B ends up holding the rows with the same link, because the
+/// repeating pass is an hour away and only the re-ask can have sent them.
+#[tokio::test]
+async fn node_rows_withheld_from_a_peer_are_sent_when_a_membership_row_widens_its_audience() {
+    let net = MemNet::new(11);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let slow = ReplicateConfig {
+        readvertise_ms: 3_600_000,
+        readvertise_max_ms: 3_600_000,
+        reask_min_interval_ms: 50,
+        ..fast()
+    };
+    let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
+    ca.driver = driver_cfg(60_000, slow.clone());
+    let mut cb = config(&b, b.layer.clone(), vec![]);
+    cb.driver = driver_cfg(60_000, slow);
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+
+    // Rows for A alone: B is outside the audience.
+    let only_a: BTreeSet<PeerRef> = [a.me.clone()].into_iter().collect();
+    for name in [&b"room-row-1"[..], &b"room-row-2"[..]] {
+        let (_, row) = a.store.ids_for(name).unwrap();
+        a.store.set_audience(row, Audience::Keys(only_a.clone()));
+    }
+    put(&a, &ma, b"room-row-1").await;
+    put(&a, &ma, b"room-row-2").await;
+    eventually("a withheld both rows", || async {
+        ma.metrics_totals()
+            .get("mesh_advertise_withheld")
+            .copied()
+            .unwrap_or(0)
+            >= 2
+    })
+    .await;
+    assert!(!holds(&b, b"room-row-1").await && !holds(&b, b"room-row-2").await);
+
+    // B joins the room: its audience widens, and a membership row (class 1)
+    // lands on A.
+    let both: BTreeSet<PeerRef> = [a.me.clone(), b.me.clone()].into_iter().collect();
+    for name in [&b"room-row-1"[..], &b"room-row-2"[..]] {
+        let (_, row) = a.store.ids_for(name).unwrap();
+        a.store.set_audience(row, Audience::Keys(both.clone()));
+    }
+    let (member_id, _) = a.store.ids_for(b"membership-row").unwrap();
+    a.store.set_class_of_statement(member_id, 1);
+    put(&a, &ma, b"membership-row").await;
+
+    eventually("b holds both rows", || async {
+        holds(&b, b"room-row-1").await && holds(&b, b"room-row-2").await
+    })
+    .await;
+    let m = ma.metrics_totals();
+    assert!(
+        m.get("mesh_advertise_reask_yes").copied().unwrap_or(0) >= 2,
+        "{m:?}"
+    );
+    assert!(ma.knows_peer(&b.me), "the link was never dropped");
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
