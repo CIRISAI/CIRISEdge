@@ -1085,38 +1085,7 @@ impl BlobWireTask {
                 });
                 self.run_pull(p);
             }
-            BlobIn::LinkDown { link, peer } => {
-                self.links.remove(&link);
-                let s = self.serve_in(ServeIn::Link { link, up: None });
-                self.run_serve(s);
-                self.waiting_pieces.retain(|(l, _, _)| *l != link);
-                // A peer can hold more than one link (identity, scoped, call).
-                // Only the closing of the one the books use ends the peer; when
-                // another is up, the peer moves to it (newest first) and its
-                // tags on the dead one are released.
-                if self.link_of.get(&peer).is_some_and(|r| r.link == link) {
-                    self.link_of.remove(&peer);
-                    let alt = self
-                        .links
-                        .iter()
-                        .filter(|(_, (p, _))| *p == peer)
-                        .max_by_key(|(h, _)| h.0)
-                        .map(|(_, (_, rec))| *rec);
-                    let p = self.pull_in(PullIn::Link {
-                        peer: peer.clone(),
-                        up: None,
-                    });
-                    self.run_pull(p);
-                    if let Some(rec) = alt {
-                        self.link_of.insert(peer.clone(), rec);
-                        let p = self.pull_in(PullIn::Link {
-                            peer,
-                            up: Some(rec.facts),
-                        });
-                        self.run_pull(p);
-                    }
-                }
-            }
+            BlobIn::LinkDown { link, peer } => self.link_down(link, peer),
             BlobIn::StoreChanged => {
                 let p = self.pull_in(PullIn::StoreChanged);
                 self.run_pull(p);
@@ -1175,6 +1144,39 @@ impl BlobWireTask {
                     // tries again.
                     self.run_pull(p);
                 }
+            }
+        }
+    }
+
+    fn link_down(&mut self, link: LinkHandle, peer: PeerRef) {
+        self.links.remove(&link);
+        let s = self.serve_in(ServeIn::Link { link, up: None });
+        self.run_serve(s);
+        self.waiting_pieces.retain(|(l, _, _)| *l != link);
+        // A peer can hold more than one link (identity, scoped, call).
+        // Only the closing of the one the books use ends the peer; when
+        // another is up, the peer moves to it (newest first) and its
+        // tags on the dead one are released.
+        if self.link_of.get(&peer).is_some_and(|r| r.link == link) {
+            self.link_of.remove(&peer);
+            let alt = self
+                .links
+                .iter()
+                .filter(|(_, (p, _))| *p == peer)
+                .max_by_key(|(h, _)| h.0)
+                .map(|(_, (_, rec))| *rec);
+            let p = self.pull_in(PullIn::Link {
+                peer: peer.clone(),
+                up: None,
+            });
+            self.run_pull(p);
+            if let Some(rec) = alt {
+                self.link_of.insert(peer.clone(), rec);
+                let p = self.pull_in(PullIn::Link {
+                    peer,
+                    up: Some(rec.facts),
+                });
+                self.run_pull(p);
             }
         }
     }
