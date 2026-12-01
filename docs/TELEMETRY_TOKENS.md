@@ -66,7 +66,12 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_too_many_parts` | `src/store_port/persist/blobs.rs` |
 | `blob_undecided` | `src/store_port/persist/blobs.rs` |
 | `blob_want` | `src/blob/wire.rs` |
+| `blob_wire_candidate_in_audience` | `src/mesh/wire/blob.rs` |
+| `blob_wire_candidate_no_link` | `src/mesh/wire/blob.rs` |
+| `blob_wire_candidate_outside_audience` | `src/mesh/wire/blob.rs` |
+| `blob_wire_candidate_plan_wait` | `src/mesh/wire/blob.rs` |
 | `blob_wire_candidate_scan` | `src/mesh/wire/blob.rs` |
+| `blob_wire_candidate_undecided` | `src/mesh/wire/blob.rs` |
 | `blob_wire_event_lost` | `src/mesh/wire/blob.rs` |
 | `blob_wire_gate_wait` | `src/mesh/wire/blob.rs` |
 | `blob_wire_inbox_spill` | `src/mesh/wire/blob.rs` |
@@ -297,8 +302,11 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_media_open_provisional` | `src/mesh/node.rs` |
 | `mesh_media_peer_unsupported` | `src/mesh/node.rs` |
 | `mesh_media_queue_full` | `src/mesh/media.rs` |
+| `mesh_media_refused_no_identity_link` | `src/mesh/node.rs` |
 | `mesh_media_refused_not_on_roster` | `src/mesh/node.rs` |
 | `mesh_media_refused_off` | `src/mesh/node.rs` |
+| `mesh_media_refused_provisional_full` | `src/mesh/node.rs` |
+| `mesh_media_refused_provisional_peer` | `src/mesh/node.rs` |
 | `mesh_media_refused_stranger` | `src/mesh/node.rs` |
 | `mesh_media_replayed` | `src/mesh/media.rs` |
 | `mesh_media_seal_refused` | `src/mesh/media.rs` |
@@ -584,4 +592,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-575 tokens.
+583 tokens.
