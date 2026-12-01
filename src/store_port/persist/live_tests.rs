@@ -1193,6 +1193,7 @@ pub(super) fn mesh_config(
             ..DialerConfig::default()
         },
         driver: DriverConfig {
+            link_rate: None,
             replicate: ReplicateConfig {
                 readvertise_ms: 200,
                 want_timeout_ms: 300,

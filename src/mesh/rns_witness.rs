@@ -200,6 +200,7 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
             ..DialerConfig::default()
         },
         driver: DriverConfig {
+            link_rate: None,
             replicate: ReplicateConfig {
                 readvertise_ms: 200,
                 want_timeout_ms: 300,

@@ -28,7 +28,8 @@
 //!    an id for the session.
 //! 5. **Miss.** Free the slots and want again after the peer's hint, clamped,
 //!    and never give up: a `Miss` is "not available now".
-//! 6. **Timeout.** A want with no answer in `want_timeout_ms` is sent once
+//! 6. **Timeout.** A want with no answer in `want_timeout_ms` (longer on a
+//!    shaped link, by the time the rows in flight take to cross it) is sent once
 //!    more, then owed: wanted again with backoff for as long as the session
 //!    lives. A wanted statement is never dropped on timeout.
 //! 7. **Advertise never stalls.** When the retry set of `Waiting` items is
@@ -310,8 +311,15 @@ pub struct ReplicateConfig {
     pub min_retry_ms: u64,
     /// Longest wait before a re-want or a re-ask, in milliseconds.
     pub max_retry_ms: u64,
-    /// How long a want waits for its answer, in milliseconds.
+    /// How long a want waits for its answer, in milliseconds. On a link with
+    /// a known rate it is the base: the time the rows in flight take to cross
+    /// the link is added to it.
     pub want_timeout_ms: u64,
+    /// The most a want waits for its answer on a slow link, in milliseconds.
+    pub want_timeout_max_ms: u64,
+    /// The size a row in flight is taken to have when the wait on a slow link
+    /// is worked out (a `Have` does not name sizes), in bytes.
+    pub want_row_bytes: u64,
     /// First wait before asking again about a `Waiting` item, in milliseconds.
     pub waiting_retry_ms: u64,
     /// The `retry_after_ms` this session puts in a `Miss`.
@@ -356,6 +364,8 @@ impl Default for ReplicateConfig {
             min_retry_ms: 200,
             max_retry_ms: 10_000,
             want_timeout_ms: 20_000,
+            want_timeout_max_ms: 120_000,
+            want_row_bytes: 4_096,
             waiting_retry_ms: 1_000,
             serve_miss_retry_ms: 1_000,
             readvertise_ms: 30_000,
@@ -388,6 +398,13 @@ pub enum Event<'a> {
     /// The store cannot read a feed of one class (`Action::ReadFeed` with a
     /// class): the session falls back to the single feed.
     ClassFeedUnavailable,
+    /// The link's agreed rate changed: bytes per second when the link is
+    /// shaped, `None` when it is not. A want waits for the rows in flight to
+    /// cross a slow link.
+    LinkRate {
+        /// The rate in bytes per second, or `None` for an unshaped link.
+        bytes_per_s: Option<u32>,
+    },
     /// The answer to `Action::ReadFeed`.
     FeedPage {
         /// The items read.
@@ -809,6 +826,8 @@ pub struct PeerSession {
     withheld_overflow: bool,
     /// A trigger is waiting for its pass.
     reask_wanted: bool,
+    /// The link's agreed rate in bytes per second, when it is shaped.
+    link_rate: Option<u32>,
     /// A re-ask pass has questions queued or outstanding.
     reask_active: bool,
     reask_last_ms: Option<u64>,
@@ -894,6 +913,7 @@ impl PeerSession {
             withheld_seq: 0,
             withheld_overflow: false,
             reask_wanted: false,
+            link_rate: None,
             reask_active: false,
             reask_last_ms: None,
             asks: BTreeMap::new(),
@@ -970,6 +990,7 @@ impl PeerSession {
             }
             Event::FeedPage { items, more } => self.on_feed_page(&items, more, &mut a),
             Event::ClassFeedUnavailable => self.on_class_feed_unavailable(&mut a),
+            Event::LinkRate { bytes_per_s } => self.link_rate = bytes_per_s.filter(|r| *r > 0),
             Event::MayReceive {
                 statement_id,
                 row_id,
@@ -1229,7 +1250,7 @@ impl PeerSession {
         self.release_due_owed(a);
         // Wants with no answer.
         let now = self.now;
-        let timeout = self.cfg.want_timeout_ms;
+        let timeout = self.want_timeout();
         let late: Vec<StatementId> = self
             .wanted
             .iter()
@@ -1261,6 +1282,21 @@ impl PeerSession {
         }
         self.send_wants(&again, a);
         self.ask_due_retries(a);
+    }
+
+    /// How long a want waits for its answer now. Unshaped, the base. On a
+    /// shaped link the rows in flight cross at the agreed rate, so the base
+    /// grows by their time on the wire, up to `want_timeout_max_ms`.
+    fn want_timeout(&self) -> u64 {
+        let base = self.cfg.want_timeout_ms;
+        let Some(rate) = self.link_rate else {
+            return base;
+        };
+        let rows = u64::try_from(self.wanted.len().max(1)).unwrap_or(u64::MAX);
+        let bytes = rows.saturating_mul(self.cfg.want_row_bytes);
+        let cross = bytes.saturating_mul(1_000) / u64::from(rate.max(1));
+        base.saturating_add(cross)
+            .min(self.cfg.want_timeout_max_ms.max(base))
     }
 
     fn queue_for(&mut self, class: u8) -> &mut VecDeque<(StatementId, u32)> {
@@ -2082,7 +2118,7 @@ impl PeerSession {
                     sent_at: self
                         .now
                         .saturating_add(wait)
-                        .saturating_sub(self.cfg.want_timeout_ms),
+                        .saturating_sub(self.want_timeout()),
                     attempts,
                     retried: false,
                     applying: Vec::new(),
@@ -2917,7 +2953,7 @@ impl PeerSession {
         for w in self.wanted.values().filter(|w| w.applying.is_empty()) {
             note(
                 w.sent_at
-                    .saturating_add(self.cfg.want_timeout_ms)
+                    .saturating_add(self.want_timeout())
                     .saturating_add(1),
             );
         }
@@ -3865,6 +3901,93 @@ mod tests {
         });
         assert_eq!(counted(&acts, TOKEN_ROW_UNSOLICITED), 0, "{acts:?}");
         assert_eq!(counted(&acts, TOKEN_ROW_DUPLICATE), 1, "{acts:?}");
+    }
+
+    /// Catches a slow shaped link read as a lost want: a row takes several
+    /// seconds to cross the link, and the base timeout would send the want
+    /// again and then owe it. With the link's rate known the want waits for
+    /// the row; unshaped, the base stands.
+    #[test]
+    fn a_want_on_a_slow_shaped_link_waits_for_the_row_to_cross() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        let mut now = 0u64;
+        s.on(Event::LinkUp { now_ms: now });
+        // 4096 bytes at 1000 bytes per second is about four seconds on the
+        // wire; the base is three.
+        s.on(Event::LinkRate {
+            bytes_per_s: Some(1_000),
+        });
+        let id = StatementId([7; 32]);
+        let wid = frame::StatementId([7; 32]);
+        let have = Frame::Have {
+            entries: vec![frame::HaveEntry { id: wid, class: 2 }],
+        };
+        let mut wants = counted(
+            &s.on(Event::Frame {
+                frame: &have,
+                now_ms: now,
+            }),
+            TOKEN_WANT_IDS_SENT,
+        );
+        let acts = s.on(Event::Held {
+            statement_id: id,
+            has: false,
+        });
+        wants += counted(&acts, TOKEN_WANT_IDS_SENT);
+        assert_eq!(wants, 1, "one want goes out");
+        let mut retried = 0;
+        for _ in 0..3 {
+            now += 1_500;
+            let acts = s.on(Event::Tick { now_ms: now });
+            retried += counted(&acts, TOKEN_WANT_TIMEOUT_RETRY);
+            assert_eq!(counted(&acts, TOKEN_WANT_TIMEOUT_OWED), 0);
+        }
+        assert_eq!(retried, 0, "no second want while the row is crossing");
+        // The row arrives, in pieces that took four and a half seconds.
+        let row = Frame::Row {
+            row_id: frame::RowId([9; 32]),
+            statement_id: wid,
+            statement: Arc::from(&b"a row that crossed slowly"[..]),
+        };
+        let acts = s.on(Event::Frame {
+            frame: &row,
+            now_ms: now,
+        });
+        assert_eq!(counted(&acts, TOKEN_ROW_UNSOLICITED), 0, "{acts:?}");
+        assert!(acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+        // The same wait unshaped is a timeout, as it was.
+        let mut u = PeerSession::new(peer_a(), fast());
+        u.on(Event::LinkUp { now_ms: 0 });
+        u.on(Event::Frame {
+            frame: &have,
+            now_ms: 0,
+        });
+        u.on(Event::Held {
+            statement_id: id,
+            has: false,
+        });
+        let acts = u.on(Event::Tick { now_ms: 3_001 });
+        assert_eq!(counted(&acts, TOKEN_WANT_TIMEOUT_RETRY), 1, "{acts:?}");
+    }
+
+    /// The wait on a slow link has a ceiling, and a rate that goes away
+    /// returns the base.
+    #[test]
+    fn the_wait_on_a_slow_link_is_bounded_and_an_unshaped_link_keeps_the_base() {
+        let cfg = ReplicateConfig {
+            want_timeout_ms: 3_000,
+            want_timeout_max_ms: 10_000,
+            ..fast()
+        };
+        let mut s = PeerSession::new(peer_a(), cfg);
+        s.on(Event::LinkUp { now_ms: 0 });
+        assert_eq!(s.want_timeout(), 3_000);
+        s.on(Event::LinkRate {
+            bytes_per_s: Some(1),
+        });
+        assert_eq!(s.want_timeout(), 10_000, "the ceiling holds");
+        s.on(Event::LinkRate { bytes_per_s: None });
+        assert_eq!(s.want_timeout(), 3_000, "unshaped is the base again");
     }
 
     /// Catches a retryable refusal that is given up on after `max_retries`,

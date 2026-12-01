@@ -609,6 +609,9 @@ struct Shared {
     onion: Option<Mutex<OnionWire>>,
     onion_tx: Option<mpsc::Sender<OnionMsg>>,
     shaped: Mutex<std::collections::HashSet<LinkHandle>>,
+    /// Each link's agreed shaped rate (bytes per second), for its replication
+    /// session: `None` while the link is unshaped.
+    link_rates: Mutex<HashMap<LinkHandle, watch::Sender<Option<u32>>>>,
     /// Shaped links whose peer asked for shaping (it is shaped-only): the
     /// peer holds no call.
     peer_shaped_only: Mutex<std::collections::HashSet<LinkHandle>>,
@@ -643,6 +646,32 @@ struct Shared {
 }
 
 impl Shared {
+    /// A shaped link closed: its shaped mark, rate and peer flag go.
+    fn forget_shaped(&self, link: LinkHandle) {
+        self.shaped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&link);
+        self.link_rates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&link);
+        self.peer_shaped_only
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&link);
+    }
+
+    /// The sender of a link's agreed shaped rate, made on first use.
+    fn link_rate_tx(&self, link: LinkHandle) -> watch::Sender<Option<u32>> {
+        self.link_rates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(link)
+            .or_insert_with(|| watch::channel(None).0)
+            .clone()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
             .lock()
@@ -911,6 +940,7 @@ impl Mesh {
             onion: onion_wire.map(Mutex::new),
             onion_tx: onion_tx.clone(),
             shaped: Mutex::new(std::collections::HashSet::new()),
+            link_rates: Mutex::new(HashMap::new()),
             peer_shaped_only: Mutex::new(std::collections::HashSet::new()),
             media_plane: wire.media_plane,
             media_provisional_max: wire.media_provisional_max,
@@ -1657,14 +1687,7 @@ async fn shape_loop(
                     ShapeCmd::Closed { link } => {
                         routes.remove(&link);
                         pending.remove(&link);
-                        sh.shaped
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&link);
-                        sh.peer_shaped_only
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&link);
+                        sh.forget_shaped(link);
                         Some(ShapeInput::Closed { link })
                     }
                 },
@@ -1751,8 +1774,9 @@ fn apply_shape(
                 sh.rec.count("mesh_shape_referral_skipped", Scope::Node);
                 send_shape(sh, routes, link, ShapeToLink::Control(then));
             }
-            ShapeOut::Release { link, shaped } => {
+            ShapeOut::Release { link, shaped, rate } => {
                 if shaped {
+                    sh.link_rate_tx(link).send_replace(rate);
                     sh.shaped
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2345,7 +2369,10 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
 /// shaped.
 fn note_peer_shaped_only(sh: &Shared, wire: &ShapeWire, outs: &[ShapeOut]) {
     for o in outs {
-        if let ShapeOut::Release { link, shaped: true } = o {
+        if let ShapeOut::Release {
+            link, shaped: true, ..
+        } = o
+        {
             if wire.peer_shaped_only(*link) {
                 sh.peer_shaped_only
                     .lock()
@@ -3059,6 +3086,7 @@ fn start_replication(
         // The driver's counts carry this peer; the host's own counters get
         // them too.
         let mut dcfg = sh2.driver_cfg.clone();
+        dcfg.link_rate = Some(sh2.link_rate_tx(link).subscribe());
         let (rec, host, scope) = (
             Arc::clone(&sh2.rec),
             Arc::clone(&sh2.host_counters),

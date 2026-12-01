@@ -391,6 +391,8 @@ pub enum ShapeOut {
         link: LinkHandle,
         /// True when the link is shaped from here on.
         shaped: bool,
+        /// The agreed bytes per second when shaped; `None` when unshaped.
+        rate: Option<u32>,
     },
     /// Close the link at the layer.
     CloseLink {
@@ -664,6 +666,7 @@ impl ShapeWire {
                     then,
                 }),
                 BookAction::Shape { link, agreement } => {
+                    let rate = agreement.bytes_per_s;
                     let cfg = ShaperConfig {
                         agreement,
                         seed: (self.seed_of)(),
@@ -672,12 +675,17 @@ impl ShapeWire {
                     let started = shaper.on(ShaperEvent::Start { now_ms });
                     self.shapers.insert(link, shaper);
                     self.shaper_actions(link, started, now_ms, out);
-                    out.push(ShapeOut::Release { link, shaped: true });
+                    out.push(ShapeOut::Release {
+                        link,
+                        shaped: true,
+                        rate: Some(rate),
+                    });
                 }
                 BookAction::Unshaped { link } => {
                     out.push(ShapeOut::Release {
                         link,
                         shaped: false,
+                        rate: None,
                     });
                 }
                 BookAction::Close { link, token } => {

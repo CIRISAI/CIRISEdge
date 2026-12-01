@@ -297,6 +297,9 @@ pub struct DriverConfig {
     pub store_retry_ms: u64,
     /// Where the session's and the driver's counts go.
     pub counters: Arc<Counters>,
+    /// The link's agreed shaped rate in bytes per second, `None` while it is
+    /// unshaped. A want waits longer for a row on a slow link.
+    pub link_rate: Option<watch::Receiver<Option<u32>>>,
 }
 
 impl Default for DriverConfig {
@@ -306,6 +309,7 @@ impl Default for DriverConfig {
             tick_ms: 250,
             store_retry_ms: 500,
             counters: Arc::new(Counters::default()),
+            link_rate: None,
         }
     }
 }
@@ -396,6 +400,8 @@ struct Driver {
     /// behind class 2 rows queued earlier.
     outbox: Outbox,
     held_read: Option<(Option<u8>, Option<crate::store_port::Cursor>, usize)>,
+    /// The link's agreed rate, read by `run`.
+    link_rate: Option<watch::Receiver<Option<u32>>>,
 }
 
 impl Driver {
@@ -605,6 +611,7 @@ impl Driver {
         tick_ms: u64,
         mut shutdown: watch::Receiver<bool>,
     ) -> PeerSession {
+        let mut link_rate = self.link_rate.take();
         let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms.max(1)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut shutdown_gone = false;
@@ -616,6 +623,17 @@ impl Driver {
             })
             .await;
         let mut stop = started.err();
+        if stop.is_none() {
+            if let Some(r) = link_rate.as_mut() {
+                let rate = *r.borrow_and_update();
+                if rate.is_some() {
+                    stop = self
+                        .handle(Event::LinkRate { bytes_per_s: rate })
+                        .await
+                        .err();
+                }
+            }
+        }
         while stop.is_none() {
             tokio::select! {
                 biased;
@@ -641,6 +659,14 @@ impl Driver {
                         }
                         None => stop = Some(Stop::Closed),
                     }
+                }
+                Some(r) = async {
+                    match link_rate.as_mut() {
+                        Some(w) => w.changed().await.ok().map(|()| *w.borrow_and_update()),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    stop = self.handle(Event::LinkRate { bytes_per_s: r }).await.err();
                 }
                 r = changed.changed(), if !changed_gone => {
                     match r {
@@ -759,6 +785,7 @@ pub async fn run_peer(
         admitted,
         outbox: Outbox::default(),
         held_read: None,
+        link_rate: cfg.link_rate,
     };
     driver
         .run(frames_in, frames_out, changed, clock, cfg.tick_ms, shutdown)
@@ -798,6 +825,7 @@ mod tests {
 
     fn dcfg() -> DriverConfig {
         DriverConfig {
+            link_rate: None,
             replicate: fast(),
             tick_ms: 5,
             store_retry_ms: 2,
@@ -902,6 +930,7 @@ mod tests {
         let (stop, stop_rx) = watch::channel(false);
         let start = |me: &Node, other: &Node, frames_in, frames_out, resume| {
             let cfg = DriverConfig {
+                link_rate: None,
                 counters: Arc::clone(&me.counters),
                 ..dcfg()
             };
@@ -1270,6 +1299,7 @@ mod tests {
         let (tx_out, _rx_out) = mpsc::channel(1);
         let (_stop, stop_rx) = watch::channel(false);
         let cfg = DriverConfig {
+            link_rate: None,
             counters: Arc::clone(&a.counters),
             ..dcfg()
         };
@@ -1675,6 +1705,7 @@ mod tests {
             Arc::clone(&b.wake),
             Arc::new(SystemClock::new()),
             DriverConfig {
+                link_rate: None,
                 counters: Arc::clone(&b.counters),
                 ..dcfg()
             },
@@ -1724,6 +1755,7 @@ mod tests {
             Arc::clone(&b.wake),
             Arc::new(SystemClock::new()),
             DriverConfig {
+                link_rate: None,
                 counters: Arc::clone(&b.counters),
                 ..dcfg()
             },

@@ -172,6 +172,7 @@ fn fast_scaled(k: u64) -> ReplicateConfig {
 
 fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
     DriverConfig {
+        link_rate: None,
         replicate,
         tick_ms,
         store_retry_ms: 2,
