@@ -37,6 +37,7 @@ use async_trait::async_trait;
 #[cfg(any(test, feature = "mesh-harness"))]
 pub mod mem;
 pub mod persist;
+pub mod plane;
 
 fn write_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
     for b in bytes {
