@@ -2549,7 +2549,6 @@ impl std::fmt::Debug for ShapeSink {
 }
 
 impl LinkTask {
-    #[allow(clippy::too_many_lines)] // one event match
     async fn run(
         mut self,
         initiator: bool,
@@ -2653,8 +2652,13 @@ impl LinkTask {
             let link = self.link;
             g.step(|_| AdmitEvent::Closed { link });
         }
-        // Only an identity-plane dial that ends before keying tells the dial
-        // policy its raw link is over: a media dial is not the policy's.
+        self.note_dial_over();
+    }
+
+    /// Only an identity-plane dial that ends before keying tells the dial
+    /// policy its raw link is over: a media dial is not the policy's. A
+    /// deadline with the proven no-route cause says so first (rule 9 there).
+    fn note_dial_over(&self) {
         if self.frames_in.is_none() && self.session.plane() == PLANE_IDENTITY {
             if let (Some(destination), Some(tx)) = (self.dialled, &self.notes) {
                 if self.session.close_cause() == Some(TOKEN_TIMEOUT_NO_ROUTE) {

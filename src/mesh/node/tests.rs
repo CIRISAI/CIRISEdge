@@ -2161,3 +2161,65 @@ async fn node_first_contact_with_an_announced_node_keys_and_holds_nothing() {
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
+
+/// The hold is long and growing, never permanent: a held stranger is not
+/// dialled by an announce heard before its delay, and is dialled again by one
+/// heard after it; the next no-anchor outcome is held again. Time is the
+/// injected clock, moved by the test; no real wait is longer than a poll.
+#[tokio::test]
+async fn node_a_held_stranger_is_dialled_again_only_by_an_announce_after_its_delay() {
+    let net = MemNet::new(23);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    let clock = Arc::new(ManualClock::new(0));
+    let cfg = |s: &Spec| {
+        let mut c = config(s, s.layer.clone(), vec![]);
+        c.announced = false;
+        c.session.handshake_timeout_ms = 300;
+        c.clock = clock.clone();
+        c.dialer.announce_every_ms = 5_000;
+        c.dialer.announce_min_gap_ms = 0;
+        c
+    };
+    let ma = Mesh::start(cfg(&a)).await.unwrap();
+    let mb = Mesh::start(cfg(&b)).await.unwrap();
+    let count = |m: &MeshHandle, t: &str| m.metrics_totals().get(t).copied().unwrap_or(0);
+    let held = |n: u64| {
+        let (ma, mb, clock) = (&ma, &mb, &clock);
+        async move {
+            [ma, mb].iter().all(|m| {
+                m.metrics_totals()
+                    .get("mesh_node_dial_held_no_anchor")
+                    .copied()
+                    .unwrap_or(0)
+                    >= n
+            }) || {
+                clock.advance(400);
+                false
+            }
+        }
+    };
+    // Past the handshake deadline: both ends held the other once.
+    eventually("held once", || held(1)).await;
+    for m in [&ma, &mb] {
+        assert_eq!(count(m, "mesh_node_dial_started"), 1);
+    }
+    // 10 s later (inside the 48 to 72 s delay) the periodic announces are
+    // heard: nothing is dialled.
+    clock.advance(10_000);
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for m in [&ma, &mb] {
+            assert_eq!(count(m, "mesh_node_dial_started"), 1);
+        }
+    }
+    // Past the delay: the next announce heard dials once more.
+    clock.advance(80_000);
+    eventually("dialled again", || async {
+        count(&ma, "mesh_node_dial_started") >= 2 && count(&mb, "mesh_node_dial_started") >= 2
+    })
+    .await;
+    // That dial times out as well and is held again, for twice as long.
+    eventually("held twice", || held(2)).await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}

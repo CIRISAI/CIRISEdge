@@ -2154,3 +2154,39 @@ async fn peer_a_handshake_timeout_with_the_route_question_unanswered_names_no_ca
     assert_eq!(closed_with(&p.a), Some("mesh_peer_handshake_timeout"));
     assert_eq!(p.a.close_cause(), None);
 }
+
+/// The case behind the bounded hold: an ANNOUNCED dialled end whose hello set
+/// does not encode (here: past the frame's statement limit) sends nothing at
+/// first dial, and the dialler, which holds no route and was handed no Hello,
+/// ends with the proven no-route cause. A hold that only a store change could
+/// end would wedge an announced peer, so the hold is bounded (dialler rule 9).
+#[tokio::test]
+async fn peer_an_announced_dialled_end_with_an_unencodable_hello_leaves_the_dialler_with_no_route()
+{
+    let names: Vec<String> = (0..40).map(|n| format!("row:{n}")).collect();
+    let (a, b) = (tn("a", 0xa1), tn_with_hello("b", 0xb2, &names));
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    assert_eq!(p.counted(Side::B, "mesh_peer_hello_unencodable"), 1);
+    assert!(
+        p.raw_b.is_empty(),
+        "nothing was sent although B is announced"
+    );
+    p.a.on(SessionEvent::Tick { now_ms: 15_000 });
+    assert_eq!(p.a.close_cause(), Some(TOKEN_TIMEOUT_NO_ROUTE));
+}
+
+/// An announced dialled end with an EMPTY hello set (a Hello frame carries
+/// one to 32 statements) is in the same case: it sends nothing, counts
+/// `mesh_peer_hello_unencodable`, and its dialler ends with the no-route cause.
+#[tokio::test]
+async fn peer_an_announced_dialled_end_with_an_empty_hello_set_is_silent_the_same_way() {
+    let (a, b) = (tn("a", 0xa1), tn_with_hello("b", 0xb2, &[]));
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    assert_eq!(p.counted(Side::B, "mesh_peer_hello_unencodable"), 1);
+    p.a.on(SessionEvent::Tick { now_ms: 15_000 });
+    assert_eq!(p.a.close_cause(), Some(TOKEN_TIMEOUT_NO_ROUTE));
+}

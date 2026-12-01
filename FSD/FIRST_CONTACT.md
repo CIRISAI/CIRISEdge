@@ -760,7 +760,7 @@ the load-bearing rule in this document that realises it.
 - **v30.2.0 (#659/#668)** — Attributed state; `rooted_with`; the Rooted floor with the self-authored
   exemption; the two-node ladder.
 
-## Derived reading: a dialler with no anchor does not redial on a beat
+## Derived reading: a dialler with no anchor retries on announces, with a growing delay
 
 This is a DERIVED reading, not specification text, and is recorded as a gap
 with the specification's authors. CC 5.3.3.10 step 6 names what anchors a
@@ -770,14 +770,26 @@ a peer says so rather than retrying on a fixed beat. An unannounced node never
 sends its plain Hello to a dialler that holds nothing of it, so a dialler with
 no route for it can never complete.
 
-Edge's gate (dial policy rule 9, `src/mesh/dialer.rs`): a dial that ends with
+Edge's rule (dial policy rule 9, `src/mesh/dialer.rs`): a dial that ends with
 the proven cause `mesh_peer_handshake_timeout_no_route` holds that destination
-(`mesh_node_dial_held_no_anchor`, once per entry). It is not redialled on any
-timer and hearing it announce does not release it (every node announces with
-no app data, so an announced node's announce cannot be told from another's). It
-is released by a host want, a route or key record for it landing in the store
-(`mesh_node_dial_held_released`), or a link to it being attributed. A preferred
-destination is never held. Silence before the seal and no wire change stay.
+(`mesh_node_dial_held_no_anchor`). The hold is long and growing, never
+permanent and never a beat: the destination is dialled once more only when it
+is heard announcing AFTER its hold delay has passed, once per announce. The
+delay starts at `no_anchor_hold_min_ms` (60 s) and doubles on each consecutive
+no-anchor outcome up to `no_anchor_hold_max_ms` (1 h), with the jitter of the
+redial backoff. No timer dials on its own. The retry is announce-triggered
+with a growing delay because an ANNOUNCED peer that was silent once (it was
+overloaded or restarting, or its hello set was empty or unencodable) must stay
+reachable by a client that has no other way to learn its route, while an
+unannounced stranger costs one dial and one deadline per ever-longer interval.
+An announce is a prompt, not a proof: every node announces with no app data, so
+an announced node's announce cannot be told from any other's.
+
+The hold ends at once, and the count resets, on a host want, a route or key
+record for the destination landing in the store (`mesh_node_dial_held_released`),
+or a link to it being attributed. A network change clears the delay (not the
+count), once per gap. A preferred destination is never held. Silence before the
+seal and no wire change stay.
 
 Open with the authors: the dialled end closing early instead of holding to the
 15 s deadline is NOT implemented.

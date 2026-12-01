@@ -906,28 +906,120 @@ fn held_after_timeout(a: &mut Dialer, dest: u8, t: u64) -> Vec<DialAction> {
     out
 }
 
-/// Catches a fixed-beat redial of a destination that cannot complete: after
-/// the proven cause it is not dialled again on any timer, hearing it announce
-/// is not a change, and the hold is counted once.
+/// Catches a fixed-beat redial and a permanent wedge: after the proven cause
+/// the destination is not dialled on any timer, nor by an announce heard before
+/// its hold delay has passed; one announce heard after it gives exactly one
+/// dial; the next no-anchor outcome doubles the delay.
 #[test]
-fn a_destination_held_for_no_anchor_is_not_redialled_on_any_timer_or_announce() {
+fn a_held_destination_is_dialled_once_per_announce_heard_after_its_growing_delay() {
     let mut a = Dialer::new(d(1), cfg());
     a.on(DialEvent::Start { now_ms: 0 });
     let acts = held_after_timeout(&mut a, 2, 10);
     assert_eq!(count(&acts, HELD_NO_ANCHOR), 1);
     assert_eq!(a.held(), vec![d(2)]);
-    let again = a.on(DialEvent::NoAnchor {
-        destination: d(2),
-        now_ms: 20_000,
-    });
-    assert_eq!(count(&again, HELD_NO_ANCHOR), 0, "counted once per entry");
+    // Delay 60 s with jitter of 20 percent: the hold lasts until 63 s at least
+    // and 87.1 s at most (it began at 15.01 s).
+    assert!(
+        dials(&a.on(heard(2, 20_000))).is_empty(),
+        "before the delay"
+    );
     for t in [30_000u64, 400_000, 4_000_000] {
-        assert!(dials(&a.on(DialEvent::Tick { now_ms: t })).is_empty());
         assert!(
-            dials(&a.on(heard(2, t + 1))).is_empty(),
-            "an announce is no change"
+            dials(&a.on(DialEvent::Tick { now_ms: t })).is_empty(),
+            "no timer dials"
         );
     }
+    // Heard after the delay (the 4 000 s tick above is past it): one dial.
+    let acts = a.on(heard(2, 4_000_001));
+    assert_eq!(dials(&acts), vec![d(2)]);
+    assert!(
+        dials(&a.on(heard(2, 4_000_002))).is_empty(),
+        "one per announce"
+    );
+    // It ends with no anchor again: the delay doubles (96 s to 144 s).
+    a.on(ok(2, 4_000_010));
+    let t0 = 4_015_000;
+    let acts = a.on(DialEvent::NoAnchor {
+        destination: d(2),
+        now_ms: t0,
+    });
+    assert_eq!(count(&acts, HELD_NO_ANCHOR), 1);
+    a.on(raw_closed(2, t0));
+    let until = a.peers.get(&d(2)).map_or(0, |p| p.hold_until);
+    assert!(
+        until >= t0 + 96_000 && until <= t0 + 144_000,
+        "{}",
+        until - t0
+    );
+    assert!(dials(&a.on(heard(2, t0 + 95_000))).is_empty());
+    assert_eq!(dials(&a.on(heard(2, t0 + 145_000))), vec![d(2)]);
+}
+
+/// The delay stops doubling at the longest, jitter included.
+#[test]
+fn the_hold_delay_is_capped_at_the_longest() {
+    let mut a = Dialer::new(
+        d(1),
+        DialerConfig {
+            no_anchor_hold_min_ms: 1_000,
+            no_anchor_hold_max_ms: 4_000,
+            ..cfg()
+        },
+    );
+    a.on(DialEvent::Start { now_ms: 0 });
+    let mut t = 10;
+    held_after_timeout(&mut a, 2, t);
+    for _ in 0..8 {
+        t += 100_000;
+        assert_eq!(dials(&a.on(heard(2, t))), vec![d(2)]);
+        a.on(ok(2, t + 1));
+        t += 15_000;
+        a.on(DialEvent::NoAnchor {
+            destination: d(2),
+            now_ms: t,
+        });
+        a.on(raw_closed(2, t));
+        let p = a.peers.get(&d(2)).unwrap();
+        assert!(p.hold_until - t <= 4_800, "{}", p.hold_until - t);
+    }
+    assert!(a.peers.get(&d(2)).unwrap().holds >= 8);
+}
+
+/// A network change clears the hold delay (not the count) at most once per
+/// gap, as it clears backoff; an announce is still needed.
+#[test]
+fn a_network_change_clears_the_hold_delay_once_per_gap_and_not_the_count() {
+    let mut a = Dialer::new(d(1), cfg());
+    a.on(DialEvent::Start { now_ms: 0 });
+    held_after_timeout(&mut a, 2, 10);
+    assert!(dials(&a.on(heard(2, 20_000))).is_empty());
+    a.on(DialEvent::NetworkChanged { now_ms: 20_000 });
+    assert_eq!(a.peers.get(&d(2)).unwrap().holds, 1, "count kept");
+    assert!(
+        dials(&a.on(DialEvent::Tick { now_ms: 20_500 })).is_empty(),
+        "announce needed"
+    );
+    assert_eq!(dials(&a.on(heard(2, 21_000))), vec![d(2)]);
+    // A second change inside the gap changes nothing.
+    let mut a2 = Dialer::new(d(1), cfg());
+    a2.on(DialEvent::Start { now_ms: 0 });
+    held_after_timeout(&mut a2, 2, 10);
+    a2.on(DialEvent::NetworkChanged { now_ms: 20_000 });
+    let until = a2.peers.get(&d(2)).unwrap().hold_until;
+    assert_eq!(until, 20_000);
+    a2.on(heard(2, 20_001));
+    a2.on(ok(2, 20_002));
+    a2.on(DialEvent::NoAnchor {
+        destination: d(2),
+        now_ms: 21_000,
+    });
+    let held_until = a2.peers.get(&d(2)).unwrap().hold_until;
+    a2.on(DialEvent::NetworkChanged { now_ms: 22_000 });
+    assert_eq!(
+        a2.peers.get(&d(2)).unwrap().hold_until,
+        held_until,
+        "a second change inside the gap does nothing"
+    );
 }
 
 /// Catches a hold that can never end: each change the dialler is told of
@@ -950,6 +1042,7 @@ fn a_held_destination_is_dialled_again_when_the_host_asks_or_a_record_lands() {
                 // An inbound link from it: the hold is over, no dial needed.
                 let acts = a.on(attr(2, 5, false, 60_000));
                 assert!(a.held().is_empty());
+                assert_eq!(a.peers.get(&d(2)).unwrap().holds, 0);
                 assert_eq!(count(&acts, HELD_RELEASED), 1);
                 continue;
             }
@@ -957,6 +1050,7 @@ fn a_held_destination_is_dialled_again_when_the_host_asks_or_a_record_lands() {
         assert_eq!(dials(&acts), vec![d(2)], "release {release}");
         assert_eq!(count(&acts, HELD_RELEASED), 1);
         assert!(a.held().is_empty());
+        assert_eq!(a.peers.get(&d(2)).unwrap().holds, 0, "the count is reset");
     }
 }
 
