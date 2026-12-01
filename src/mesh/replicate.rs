@@ -414,6 +414,10 @@ pub enum Event<'a> {
         /// The rate in bytes per second, or `None` for an unshaped link.
         bytes_per_s: Option<u32>,
     },
+    /// The lane of some statements changed (a bulk link came up or went
+    /// down): the feed is read again from its start, so what this session now
+    /// owns is advertised.
+    LaneChanged,
     /// The answer to `Action::ReadFeed`.
     FeedPage {
         /// The items read.
@@ -750,11 +754,31 @@ struct Batch {
     misses: Vec<StatementId>,
 }
 
+/// Which statements a session advertises when a peer has two sessions, one
+/// per link (the identity link and the bulk link). `of` names the lane of a
+/// statement by its family; this session advertises only its own lane's.
+#[derive(Clone)]
+pub struct LanePolicy {
+    /// The lane this session serves.
+    pub lane: super::bulk::Lane,
+    /// The lane of a statement of this family toward this peer now.
+    pub of: Arc<dyn Fn(&str) -> super::bulk::Lane + Send + Sync>,
+}
+
+impl std::fmt::Debug for LanePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanePolicy")
+            .field("lane", &self.lane)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The replication state for one peer link.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct PeerSession {
     peer: PeerRef,
+    lane: Option<LanePolicy>,
     cfg: ReplicateConfig,
     link_up: bool,
     now: u64,
@@ -873,6 +897,7 @@ impl PeerSession {
         cfg.max_have_batch = cfg.max_have_batch.clamp(1, MAX_IDS_PER_FRAME);
         Self {
             peer,
+            lane: None,
             cfg,
             link_up: false,
             now: 0,
@@ -1025,6 +1050,7 @@ impl PeerSession {
                 self.on_applied_object(object_id, &outcome, &mut a);
             }
             Event::StoreChanged => self.on_store_changed(&mut a),
+            Event::LaneChanged => self.rewind(None, &mut a),
         }
         self.finish(&mut a);
         a
@@ -1109,6 +1135,19 @@ impl PeerSession {
     fn set_more_all(&mut self) {
         self.feed_more = true;
         self.class_more = [true; 3];
+    }
+
+    /// Give this session its lane (or none: it owns every statement).
+    pub fn set_lane(&mut self, lane: Option<LanePolicy>) {
+        self.lane = lane;
+    }
+
+    /// Whether this session advertises `item`: with no lane, always; with one,
+    /// only the statements whose family belongs to its lane.
+    fn owns(&self, item: &FeedItem) -> bool {
+        self.lane
+            .as_ref()
+            .is_none_or(|l| (l.of)(&item.family) == l.lane)
     }
 
     /// Move the cursors back to `before` so those pages are advertised again.
@@ -1543,9 +1582,12 @@ impl PeerSession {
         // SENDS only what a pass owes: class 0, the young range, and one slice
         // of the old range.
         let owed: Vec<&FeedItem> = if self.in_pass && self.reading.is_none() {
-            items.iter().filter(|i| self.single_pass_owes(i)).collect()
+            items
+                .iter()
+                .filter(|i| self.owns(i) && self.single_pass_owes(i))
+                .collect()
         } else {
-            items.iter().collect()
+            items.iter().filter(|i| self.owns(i)).collect()
         };
         let page = PageState {
             before: self

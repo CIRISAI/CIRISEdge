@@ -1987,9 +1987,11 @@ fn peer_link_open_v2_has_a_plane_byte_and_v1_is_unchanged() {
     assert!(decode_link_open_any(&bad).is_err());
 }
 
-/// Would catch a media-plane link that carries anything but call frames: the
-/// plane is the dialler's choice and both ends read it; a non-call frame is
-/// refused on send and refused (counted, link kept) on receive.
+/// Would catch a media-plane link that carries a frame it should not: the
+/// plane is the dialler's choice and both ends read it. It carries call frames
+/// and the four replication frames (the node sends those only after the far end
+/// said it carries them); any other frame is refused on send and refused
+/// (counted, link kept) on receive.
 #[tokio::test]
 async fn peer_a_media_plane_link_carries_call_frames_only() {
     let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
@@ -2008,15 +2010,20 @@ async fn peer_a_media_plane_link_carries_call_frames_only() {
         bytes: vec![1, 2, 3],
     };
     let m = p.a.seal_frame(&call).unwrap();
+    let object = Frame::Object {
+        object_id: crate::mesh::frame::ObjectId([3; 32]),
+        statements: vec![Arc::from(vec![1u8])],
+    };
     assert_eq!(
-        p.a.seal_frame(&have()).unwrap_err().token(),
+        p.a.seal_frame(&object).unwrap_err().token(),
         TOKEN_MEDIA_PLANE_FRAME
     );
+    assert!(p.a.seal_frame(&have()).is_ok(), "a replication frame goes");
     p.feed(Side::B, SessionEvent::Message(&m)).await;
     assert_eq!(delivered(&p, Side::B), vec![(Some(a.me.clone()), call)]);
     // Receiving: a frame the sender should not have sent is refused, counted,
     // and the link lives.
-    let rogue = p.a.seal_plain(&have().encode().unwrap()).unwrap();
+    let rogue = p.a.seal_plain(&object.encode().unwrap()).unwrap();
     p.feed(Side::B, SessionEvent::Message(&rogue)).await;
     assert_eq!(p.counted(Side::B, TOKEN_MEDIA_PLANE_FRAME), 1);
     assert_eq!(p.b.state(), &LinkState::Attributed { peer: a.me.clone() });

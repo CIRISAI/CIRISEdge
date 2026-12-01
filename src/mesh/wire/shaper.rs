@@ -112,7 +112,9 @@ use crate::mesh::shape::shaper::{
     Shaper, ShaperAction, ShaperConfig, ShaperEvent, TOKEN_LANE_FULL,
 };
 use crate::mesh::shape::CellLane;
-use crate::store_port::plane::{row_plane, LinkShaping, RowPlane};
+use crate::store_port::plane::{
+    row_plane, LinkShaping, RowPlane, SHAPED_FILE_MAX, TOKEN_REFUSED_NO_BULK,
+};
 use crate::store_port::PeerRef;
 
 /// A frame that never rides the shaped tier was given to a shaped link.
@@ -149,6 +151,9 @@ pub struct RowFacts {
     pub family: Arc<str>,
     /// The row's whole size in bytes.
     pub whole_size: u64,
+    /// A bulk link to the peer is up and carries replication: a row of the
+    /// bulk plane is the bulk session's, never this link's.
+    pub bulk_link: bool,
 }
 
 /// The lane a frame rides on a shaped link, or `None` if it never rides. This
@@ -222,7 +227,19 @@ pub fn carriage_of(frame: &Frame, row: Option<&RowFacts>, one_end_shaped_only: b
                     LinkShaping::Offering
                 };
                 match row_plane(&f.family, f.whole_size, link) {
-                    Ok(RowPlane::Bulk) => Carriage::NeedsUnshapedLink,
+                    // The bulk plane. With a bulk link up the bulk session owns
+                    // the row and the shaped link is not its path. With none
+                    // the pair runs as a 47.0.0 pair does: a row up to 64 KiB
+                    // rides the shaped link, and a larger one (a large file
+                    // never crosses a shaped link) is refused by name.
+                    Ok(RowPlane::Bulk) if f.bulk_link => Carriage::NeedsUnshapedLink,
+                    Ok(RowPlane::Bulk) if f.whole_size > SHAPED_FILE_MAX => {
+                        Carriage::Refused(TOKEN_REFUSED_NO_BULK)
+                    }
+                    Ok(RowPlane::Bulk) => Carriage::Lane(match f.lane {
+                        RowLane::Sync => CellLane::Sync,
+                        RowLane::Contact => CellLane::Contact,
+                    }),
                     Ok(RowPlane::Row | RowPlane::Single) => Carriage::Lane(match f.lane {
                         RowLane::Sync => CellLane::Sync,
                         RowLane::Contact => CellLane::Contact,
@@ -465,6 +482,12 @@ impl ShapeWire {
     /// The book, for gauges and tests.
     pub fn book(&self) -> &ShapingBook {
         &self.book
+    }
+
+    /// True when either end of the shaped link asked for shaping (this
+    /// node's policy or the peer's offer).
+    pub fn one_end_shaped_only(&self, link: LinkHandle) -> bool {
+        self.book.one_end_shaped_only(link)
     }
 
     /// True when the shaped link's peer asked for shaping (it is
@@ -869,11 +892,19 @@ mod tests {
             lane,
             family: Arc::from(family),
             whole_size,
+            bulk_link: false,
         }
     }
 
     fn chat() -> RowFacts {
         facts(RowLane::Contact, "chat:message", 1)
+    }
+
+    fn chat_bulk() -> RowFacts {
+        RowFacts {
+            bulk_link: true,
+            ..chat()
+        }
     }
 
     fn contact() -> RowFacts {
@@ -981,9 +1012,22 @@ mod tests {
             statement_id: crate::mesh::frame::StatementId([2; 32]),
             statement: Arc::from(vec![1u8]),
         };
+        // With a bulk link up chat is the bulk session's, not this link's.
+        assert_eq!(
+            carriage_of(&row, Some(&chat_bulk()), false),
+            Carriage::NeedsUnshapedLink
+        );
+        // With none the pair runs as a 47.0.0 pair does: chat rides the shaped
+        // link, and a row over 64 KiB (a large file never crosses it) is
+        // refused by name.
         assert_eq!(
             carriage_of(&row, Some(&chat()), false),
-            Carriage::NeedsUnshapedLink
+            Carriage::Lane(CellLane::Contact)
+        );
+        let big = facts(RowLane::Contact, "file:v1", 70_000);
+        assert_eq!(
+            carriage_of(&row, Some(&big), false),
+            Carriage::Refused(TOKEN_REFUSED_NO_BULK)
         );
         assert_eq!(
             carriage_of(&row, Some(&chat()), true),
@@ -1033,7 +1077,7 @@ mod tests {
                 ShapeInput::Enqueue {
                     link: LinkHandle(1),
                     frame: row.clone(),
-                    row: Some(chat()),
+                    row: Some(chat_bulk()),
                 },
                 3,
             );
