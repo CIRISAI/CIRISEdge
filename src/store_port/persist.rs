@@ -43,7 +43,8 @@ use ciris_persist::ask::audience::{
 };
 use ciris_persist::ask::hello::{route_admission_set, AdmissionSet, HelloError};
 use ciris_persist::ask::reads::{
-    feed_item, node_routes_changed_since, NodesAt, ReadError, RouteAnswer as EngineRoute,
+    feed_item, node_routes_changed_since, FeedClass as EngineFeedClass, NodesAt, ReadError,
+    RouteAnswer as EngineRoute,
 };
 use ciris_persist::ask::route::{NodeRoute as EngineNodeRoute, RouteChange};
 use ciris_persist::ask::route_read::{nodes_at, route_of_node, RouteReadError};
@@ -70,6 +71,9 @@ const PAGE_CAP: usize = 999;
 
 /// The fixed token of an audience read the engine does not answer.
 pub const AUDIENCE_UNDECIDED: &str = "audience_undecided";
+/// The fixed token of an audience read that answers no: the peer node is
+/// outside the row's audience, as itself and as its one live owner.
+pub const AUDIENCE_NO: &str = "audience_not_in_audience";
 /// The fixed token of an audience read that waits on rows.
 pub const AUDIENCE_WAITING: &str = "audience_waiting_on_rows";
 /// The fixed token of a statement the store does not hold.
@@ -500,13 +504,14 @@ pub fn changed_peers(changes: &[(EngineRowId, RouteChange)]) -> Vec<PeerRef> {
     out
 }
 
-/// Map the engine's audience answer. There is no `No` in this version and
-/// none is made: an answer the engine does not give is a wait, by a fixed
-/// token. The count is how many rows a wait named (0 otherwise); the engine's
+/// Map the engine's audience answer one to one. A `No` is the engine's own
+/// (the peer is outside the row's audience); an answer the engine does not
+/// give is a wait, by a fixed token, and never a `No`. The count is how many rows a wait named (0 otherwise); the engine's
 /// `why` and the row ids are not kept.
 pub fn may_receive_from(a: &EngineMayReceive) -> (MayReceive, usize) {
     match a {
         EngineMayReceive::Yes => (MayReceive::Yes, 0),
+        EngineMayReceive::No => (MayReceive::No(RefusalName::new(AUDIENCE_NO)), 0),
         EngineMayReceive::Undecided { .. } => (
             MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_UNDECIDED))),
             0,
@@ -755,6 +760,27 @@ fn row_of(bytes: &[u8]) -> Option<RowId> {
     EngineRowId::of_statement(bytes).map(|r| RowId(r.0))
 }
 
+/// The port's serving class for the engine's feed class: 0 identity, trust
+/// and the accord's rows; 1 membership, rosters, key grants and consent; 2
+/// chat, files and everything else. The engine's finer order (chat before the
+/// rest, files last) is its own within a page; the port's three classes are
+/// the order a node serves in when a link is tight.
+#[must_use]
+pub fn serving_class(c: EngineFeedClass) -> u8 {
+    match c {
+        EngineFeedClass::Identity | EngineFeedClass::Accord => 0,
+        EngineFeedClass::Membership => 1,
+        EngineFeedClass::Chat | EngineFeedClass::Rest | EngineFeedClass::File => 2,
+    }
+}
+
+/// Whether the engine's class is one the Constitution puts on the unshaped
+/// link between two offering nodes (chat and files; CC 5.4.3).
+#[must_use]
+pub fn rides_bulk(c: EngineFeedClass) -> bool {
+    matches!(c, EngineFeedClass::Chat | EngineFeedClass::File)
+}
+
 /// The feed item for a served statement, named and classed by the engine's
 /// own `feed_item`. `Ok(None)` when it is a signed object, not a row (it has
 /// no row id and no class); a statement that does not decode is a named
@@ -768,7 +794,7 @@ pub fn feed_item_of(s: &ServedStatement) -> Result<Option<FeedItem>, PortError> 
             },
             statement_id: StatementId(fi.statement_id),
             row_id: RowId(fi.row.0),
-            class: fi.class as u8,
+            class: serving_class(fi.class),
         })),
         Err(ReadError::NotARowStatement) => Ok(None),
         Err(e) => Err(PortError::Corrupt(format!(
@@ -1803,6 +1829,24 @@ mod store_port_persist_tests {
 
     /// Breaks if a storage failure is booked as a refusal, a wait as
     /// terminal, or a malformed row loses its reason token.
+    /// Catches the engine's six feed classes leaking into the port's three
+    /// serving classes, or a chat or file row not being told apart for the
+    /// plane rule.
+    #[test]
+    fn the_engines_feed_classes_map_onto_three_serving_classes() {
+        use EngineFeedClass as C;
+        assert_eq!(serving_class(C::Identity), 0);
+        assert_eq!(serving_class(C::Accord), 0);
+        assert_eq!(serving_class(C::Membership), 1);
+        for c in [C::Chat, C::Rest, C::File] {
+            assert_eq!(serving_class(c), 2);
+        }
+        assert!(rides_bulk(C::Chat) && rides_bulk(C::File));
+        for c in [C::Identity, C::Accord, C::Membership, C::Rest] {
+            assert!(!rides_bulk(c));
+        }
+    }
+
     #[test]
     fn store_port_persist_errors_map_by_class() {
         assert!(matches!(

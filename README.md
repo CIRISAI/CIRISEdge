@@ -13,7 +13,7 @@ line itself is described under [The released line](#the-released-line).
 
 ## State of the rebuild
 
-1. 47 runs on persist v62.0, CIRISVerify 23.8.2 and CIRISKernel 0.5.5, with a new signed-row
+1. 47 runs on persist v62.0, CIRISVerify 23.8.2 and CIRISKernel 0.5.6, with a new signed-row
    form, `ceg-row/2`, carried as opaque bytes. There is no JSON between nodes.
 2. Driven by the runtime (`Mesh::start`): the Reticulum link layer and its hardening, the
    dial policy, link bring-up with the handshake, the seal and node-wide admission,
