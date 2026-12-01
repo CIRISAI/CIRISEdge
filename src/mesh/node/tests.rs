@@ -2060,3 +2060,48 @@ fn provisional_media_refusals_are_three_and_ordered() {
         Some("mesh_media_refused_provisional_full")
     );
 }
+
+/// Two nodes that never exchanged contacts and are both unannounced: the
+/// dialled end sends no plain Hello (its route is for its dialler only), the
+/// dialler has no route for it, so neither end can start a handshake. Both
+/// links sit unkeyed until the handshake deadline and each end counts
+/// `mesh_peer_handshake_timeout`; the dialler redials, so the count repeats.
+#[tokio::test]
+async fn node_two_unannounced_strangers_never_key_and_each_end_counts_handshake_timeouts() {
+    let net = MemNet::new(21);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    let timeout = |s: &Spec, prefer: Vec<[u8; 16]>| {
+        let mut c = config(s, s.layer.clone(), prefer);
+        c.announced = false;
+        c.session.handshake_timeout_ms = 300;
+        c
+    };
+    let ma = Mesh::start(timeout(&a, vec![b.dest])).await.unwrap();
+    let mb = Mesh::start(timeout(&b, vec![])).await.unwrap();
+    let count = |m: &MeshHandle, t: &str| m.metrics_totals().get(t).copied().unwrap_or(0);
+    eventually("each end timed out at least twice", || async {
+        count(&ma, "mesh_peer_handshake_timeout") >= 2
+            && count(&mb, "mesh_peer_handshake_timeout") >= 2
+    })
+    .await;
+    // Each deadline is named: the dialler had no route and no plain Hello, the
+    // dialled end saw the link-open and no handshake part.
+    eventually("both causes are named", || async {
+        count(&ma, "mesh_peer_handshake_timeout_no_route")
+            + count(&mb, "mesh_peer_handshake_timeout_no_route")
+            >= 1
+            && count(&ma, "mesh_peer_handshake_timeout_dialler_silent")
+                + count(&mb, "mesh_peer_handshake_timeout_dialler_silent")
+                >= 1
+    })
+    .await;
+    for m in [&ma, &mb] {
+        assert_eq!(count(m, "mesh_peer_promotion_timeout"), 0);
+        assert_eq!(count(m, "mesh_peer_no_route_after_hello"), 0);
+        assert_eq!(count(m, "mesh_peer_hello_unencodable"), 0);
+        assert_eq!(count(m, "mesh_peer_no_destination"), 0);
+        assert!(!ma.knows_peer(&b.me) && !mb.knows_peer(&a.me));
+    }
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}

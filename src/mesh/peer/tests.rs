@@ -2115,3 +2115,22 @@ async fn peer_only_an_identity_dial_that_closes_before_keying_sends_raw_closed()
         assert_eq!(got, expect_note, "media dial: {media}");
     }
 }
+
+/// Would catch a silent handshake deadline: with an unannounced dialled end
+/// and a dialler holding no route, the dialler names "no route" and the
+/// dialled end names "dialler silent" (it saw the link-open, no part came).
+#[tokio::test]
+async fn peer_a_handshake_timeout_between_unannounced_strangers_names_its_cause_at_each_end() {
+    let (a, b) = (tn("a", 0xa1), unannounced(tn("b", 0xb2)));
+    let mut p = Pair::new(&a, &b);
+    p.up().await;
+    p.settle().await;
+    assert_eq!(p.a.state(), &LinkState::AwaitingHello);
+    assert_eq!(p.a.close_cause(), None);
+    p.a.on(SessionEvent::Tick { now_ms: 15_000 });
+    p.b.on(SessionEvent::Tick { now_ms: 15_000 });
+    assert_eq!(p.a.close_cause(), Some(TOKEN_TIMEOUT_NO_ROUTE));
+    assert_eq!(p.b.close_cause(), Some(TOKEN_TIMEOUT_DIALLER_SILENT));
+    assert_eq!(closed_with(&p.a), Some("mesh_peer_handshake_timeout"));
+    assert_eq!(closed_with(&p.b), Some("mesh_peer_handshake_timeout"));
+}
