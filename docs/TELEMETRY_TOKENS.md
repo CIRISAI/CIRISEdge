@@ -134,6 +134,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_released_no_call` | `src/mesh/wire/call.rs` |
 | `call_reorder_overflow` | `src/call/recv.rs` |
 | `call_reorder_streams_full` | `src/call/recv.rs` |
+| `call_room_has_no_key` | `src/mesh/wire/call.rs` |
 | `call_roster_duplicate` | `src/call/core.rs` |
 | `call_roster_resync` | `src/call/core.rs` |
 | `call_roster_stale` | `src/call/core.rs` |
@@ -293,13 +294,16 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_media_no_standing` | `src/mesh/node.rs` |
 | `mesh_media_not_ready` | `src/mesh/media.rs` |
 | `mesh_media_open_failed` | `src/mesh/media.rs` |
+| `mesh_media_open_provisional` | `src/mesh/node.rs` |
 | `mesh_media_peer_unsupported` | `src/mesh/node.rs` |
 | `mesh_media_queue_full` | `src/mesh/media.rs` |
+| `mesh_media_refused_not_on_roster` | `src/mesh/node.rs` |
 | `mesh_media_refused_off` | `src/mesh/node.rs` |
 | `mesh_media_refused_stranger` | `src/mesh/node.rs` |
 | `mesh_media_replayed` | `src/mesh/media.rs` |
 | `mesh_media_seal_refused` | `src/mesh/media.rs` |
 | `mesh_media_stale_phase` | `src/mesh/media.rs` |
+| `mesh_media_standing_room_member` | `src/mesh/node.rs` |
 | `mesh_media_standing_wait_identity` | `src/mesh/node.rs` |
 | `mesh_media_too_large` | `src/mesh/media.rs` |
 | `mesh_media_wait_peer_unsupported_shaped` | `src/mesh/node.rs` |
@@ -580,4 +584,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-571 tokens.
+575 tokens.
