@@ -64,6 +64,14 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
   RNode, serial, KISS, AX.25 KISS) builds under the one `transport-reticulum` feature.
 
 ## Added
+- **Room membership is read from the store** (`room_member`, persist's `ask::seats`): the
+  call's member checks and a call's media link between two members of a room use it, so two
+  nodes that agreed shaping can call on the real store.
+- **`end_call` alone delivers the signed end** to the other members before the call's links
+  are released, and a link held before its peer joined the roster is taken into the call
+  when the roster changes.
+- **A call start in a room with no epoch key is refused** (`call_room_has_no_key`): a public
+  room's live stream waits on CIRISConstitution#245.
 - **A member who joins late receives the room's earlier rows.** A row the store refuses for
   a peer is kept in a bounded set and asked again when an identity or membership row lands,
   so the link need not be re-made (`mesh_advertise_reask_pass`, `mesh_advertise_reask_yes`).

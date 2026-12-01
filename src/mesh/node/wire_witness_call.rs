@@ -68,7 +68,10 @@ use crate::store_port::Audience;
 use crate::store_port::{PeerRef, PortError};
 use std::collections::BTreeSet;
 
-const ROOM: &str = "room-node-witness";
+/// A group id text, so the store port's `room_member` can be asked about it.
+const ROOM: &str = "group-QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI";
+/// The 32 bytes it decodes to.
+const ROOM_GROUP: [u8; 32] = [0x42; 32];
 
 /// The membership answers of one node's store, edited by the test.
 struct Table {
@@ -204,12 +207,29 @@ impl crate::mesh::driver::Clock for PausedClock {
     }
 }
 
-struct Cast {
+pub(crate) struct Cast {
     /// The call's clock, one for the whole cast so source times agree.
-    clock: Arc<TokioClock>,
+    pub(crate) clock: Arc<TokioClock>,
     people: Vec<Person>,
-    meshes: Vec<MeshHandle>,
-    _net: crate::mesh::link::mem::MemNet,
+    pub(crate) meshes: Vec<MeshHandle>,
+    pub(crate) _net: crate::mesh::link::mem::MemNet,
+}
+
+impl Cast {
+    /// A cast of nodes someone else built (real stores): only the meshes and
+    /// the call clock, no people.
+    pub(crate) fn of_meshes(
+        clock: Arc<TokioClock>,
+        meshes: Vec<MeshHandle>,
+        net: crate::mesh::link::mem::MemNet,
+    ) -> Self {
+        Self {
+            clock,
+            people: Vec::new(),
+            meshes,
+            _net: net,
+        }
+    }
 }
 
 fn roster(people: &[Person], who: &[usize]) -> Roster {
@@ -486,7 +506,7 @@ async fn reaches(c: &Cast, from: usize, to: usize) {
     .await;
 }
 
-async fn publish(c: &Cast, i: usize) -> StreamId {
+pub(crate) async fn publish(c: &Cast, i: usize) -> StreamId {
     c.meshes[i]
         .call()
         .unwrap()
@@ -499,7 +519,7 @@ async fn publish(c: &Cast, i: usize) -> StreamId {
         .unwrap()
 }
 
-fn say(c: &Cast, i: usize, stream: StreamId, text: &str) {
+pub(crate) fn say(c: &Cast, i: usize, stream: StreamId, text: &str) {
     c.meshes[i]
         .call()
         .unwrap()
@@ -516,7 +536,7 @@ fn say(c: &Cast, i: usize, stream: StreamId, text: &str) {
 }
 
 /// Everything the host of `i` is handed within `wait`.
-async fn heard(c: &Cast, i: usize, wait: Duration) -> Vec<ReceivedFrame> {
+pub(crate) async fn heard(c: &Cast, i: usize, wait: Duration) -> Vec<ReceivedFrame> {
     let mut v = Vec::new();
     let end = Instant::now() + wait;
     while let Some(left) = end.checked_duration_since(Instant::now()) {
@@ -530,7 +550,7 @@ async fn heard(c: &Cast, i: usize, wait: Duration) -> Vec<ReceivedFrame> {
 
 /// Say `tick-N` every 40 ms until `i` has been handed `want` frames that
 /// satisfy `keep`, or `secs` pass. Returns what was kept.
-async fn talk_until(
+pub(crate) async fn talk_until(
     c: &Cast,
     from: usize,
     stream: StreamId,
@@ -1279,5 +1299,337 @@ async fn node_a_call_toward_a_shaped_only_peer_is_refused_by_name_at_the_caller(
     .await;
     assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 0);
     assert_eq!(c.meshes[0].media_links(), 0);
+    stop(c).await;
+}
+
+/// Would catch a membership answer that is not the store's: `StoreRoomMembers`
+/// maps the store port's `room_member` onto the call's verdict, and a store
+/// that cannot say, or a room that names no group, is a wait.
+#[tokio::test]
+async fn node_the_call_reads_membership_from_the_store_port() {
+    use crate::store_port::RoomMember;
+    let net = crate::mesh::link::mem::MemNet::new(63);
+    let s = own_spec(&net, "carol", 0x9f, keys_of(0x55));
+    let group = [3u8; 32];
+    let text: crate::call::types::RoomRef = {
+        use base64::Engine as _;
+        Arc::from(format!(
+            "group-{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(group)
+        ))
+    };
+    let peer = PeerRef::new(&ckt_urn(&[5u8; 32]));
+    let members = crate::mesh::wire::call::StoreRoomMembers(s.store.clone());
+    // Not programmed: a wait.
+    assert!(members.room_member(&text, &peer).await.is_err());
+    s.store.set_room_member(
+        group,
+        [5u8; 32],
+        RoomMember::Member {
+            identity: "x".into(),
+            verifying_key: vec![1, 2, 3],
+            over: [7u8; 32],
+        },
+    );
+    assert!(matches!(
+        members.room_member(&text, &peer).await.unwrap(),
+        MemberVerdict::Member { key, .. } if key == vec![1, 2, 3]
+    ));
+    s.store
+        .set_room_member(group, [5u8; 32], RoomMember::NotMember);
+    assert_eq!(
+        members.room_member(&text, &peer).await.unwrap(),
+        MemberVerdict::NotMember
+    );
+    // A room that names no group is a wait, never a refusal.
+    let bad: crate::call::types::RoomRef = Arc::from("room-node-witness");
+    assert!(members.room_member(&bad, &peer).await.is_err());
+}
+
+fn members_programmed(c: &Cast, answer: impl Fn(&PeerRef) -> crate::store_port::RoomMember) {
+    for p in &c.people {
+        for q in &c.people {
+            if p.s.me != q.s.me {
+                let key = crate::store_port::peer_thumbprint(&q.s.me).unwrap();
+                p.s.store.set_room_member(ROOM_GROUP, key, answer(&q.s.me));
+            }
+        }
+    }
+}
+
+/// Would catch a media link that waits for a read the real store does not
+/// serve: with `may_show_address` Unavailable and the store saying the peer is
+/// a member of the call's room, the caller dials the media link, the responder
+/// keeps it (the call's roster rules), and the call rides it, not the identity
+/// link.
+#[tokio::test(start_paused = true)]
+async fn node_a_room_member_gets_the_media_link_while_the_standing_read_is_unavailable() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    standing_unavailable(&c);
+    members_programmed(&c, |_| crate::store_port::RoomMember::Member {
+        identity: "m".into(),
+        verifying_key: vec![1],
+        over: [1; 32],
+    });
+    attributed(&c, &[(0, 1)]).await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    until("each end holds one media link", 30, || async {
+        c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1
+    })
+    .await;
+    reaches(&c, 0, 1).await;
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_fallback_identity"), 0);
+    assert!(count_node(&c.meshes[0], "mesh_media_standing_room_member") >= 1);
+    stop(c).await;
+}
+
+/// Would catch a non-member who gets a media link: the store says the peer is
+/// not in the room, so the caller does not dial.
+#[tokio::test(start_paused = true)]
+async fn node_a_non_member_is_not_dialled_while_the_standing_read_is_unavailable() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    standing_unavailable(&c);
+    members_programmed(&c, |_| crate::store_port::RoomMember::NotMember);
+    attributed(&c, &[(0, 1)]).await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    until("alice does not dial a non-member", 30, || async {
+        count_node(&c.meshes[0], "mesh_media_no_standing") >= 1
+    })
+    .await;
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 0);
+    assert_eq!(c.meshes[0].media_links(), 0);
+    stop(c).await;
+}
+
+/// Would catch a media link opened by a peer that is not on the call: with the
+/// standing read Unavailable the responder cannot ask the store which room the
+/// stranger shares, so the running call's roster rules and the open is refused
+/// at open, by name, with no link kept.
+#[tokio::test(start_paused = true)]
+async fn node_a_media_open_from_a_peer_not_on_the_call_is_refused_at_open() {
+    let c = cast(
+        &["alice", "bob", "xavier"],
+        &[Some(1), None, Some(0)],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true, true],
+    )
+    .await;
+    standing_unavailable(&c);
+    members_programmed(&c, |_| crate::store_port::RoomMember::Member {
+        identity: "m".into(),
+        verifying_key: vec![1],
+        over: [1; 32],
+    });
+    attributed(&c, &[(0, 1), (0, 2)]).await;
+    // Alice and bob hold a call; xavier believes he is a member of his own.
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    // Xavier holds a key of his own for the call he believes he is in.
+    mint_grant(&c.people, 2, 1, &[]).await;
+    c.people[2].table.set(
+        &c.people[2].s.me,
+        MemberVerdict::Member {
+            key: composite("xavier").public_key().as_bytes().to_vec(),
+            roster_version: 1,
+        },
+    );
+    c.people[2].table.set(
+        &c.people[0].s.me,
+        MemberVerdict::Member {
+            key: composite("alice").public_key().as_bytes().to_vec(),
+            roster_version: 1,
+        },
+    );
+    c.meshes[2]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 2, &[0, 2]))
+        .await
+        .unwrap();
+    until("alice refuses xavier's open", 60, || async {
+        count_node(&c.meshes[0], "mesh_media_refused_not_on_roster") >= 1
+    })
+    .await;
+    // Alice holds her member's link, and never one to xavier.
+    until("alice and bob hold their link", 30, || async {
+        c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1
+    })
+    .await;
+    assert_eq!(c.meshes[0].media_links(), 1);
+    stop(c).await;
+}
+
+/// Would catch a call that ends without telling the others: A publishes, calls
+/// `end_call` and nothing else (no `leave_call`, no wait), and B is told the
+/// stream ended on its publisher's signed word, with every chunk up to the
+/// signed final sequence in hand (`truncated: false`).
+#[tokio::test(start_paused = true)]
+async fn node_end_call_alone_delivers_the_signed_end_to_the_other_member() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    reaches(&c, 0, 1).await;
+    reaches(&c, 1, 0).await;
+    let sa = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sa, 1, 4, 40, |f| f.stream == sa).await;
+    assert!(got.len() >= 4);
+    // Only end_call.
+    c.meshes[0].call().unwrap().end_call().unwrap();
+    let mut ended = None;
+    for _ in 0..600 {
+        match tokio::time::timeout(
+            Duration::from_millis(100),
+            c.meshes[1].call().unwrap().next_call_event(),
+        )
+        .await
+        {
+            Ok(Some(WireEvent::Call(crate::call::core::CallEvent::TrackEnded {
+                stream,
+                truncated,
+                ..
+            }))) if stream == sa => {
+                ended = Some(truncated);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(ended, Some(false), "b was told the stream ended, complete");
+    stop(c).await;
+}
+
+/// Would catch a link held before its peer was on the roster staying out of the
+/// call: A starts the call with a roster of her own, the link to B is attributed
+/// and refused for want of a seat; when the roster changes to name B, the held
+/// link comes into the call and A's media reaches B.
+#[tokio::test(start_paused = true)]
+async fn node_a_link_held_before_its_peer_joined_the_roster_is_taken_in_when_the_roster_changes() {
+    let c = cast_with(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+        false,
+        &[0, 1],
+        &[],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    // Alice starts alone; bob joins the whole roster.
+    c.meshes[0]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 0, &[0]))
+        .await
+        .unwrap();
+    c.meshes[1]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 1, &[0, 1]))
+        .await
+        .unwrap();
+    until(
+        "alice's wire refused the link for want of a seat",
+        30,
+        || async { count(&c.meshes[0], call_token::LINK_NOT_ON_ROSTER) >= 1 },
+    )
+    .await;
+    // The roster now names bob.
+    c.meshes[0]
+        .call()
+        .unwrap()
+        .call_roster_changed(roster(&c.people, &[0, 1]))
+        .unwrap();
+    c.meshes[0]
+        .call()
+        .unwrap()
+        .set_call_attendees(vec![c.people[0].s.me.clone(), c.people[1].s.me.clone()])
+        .unwrap();
+    reaches(&c, 0, 1).await;
+    let sa = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sa, 1, 4, 40, |f| f.stream == sa).await;
+    assert!(
+        got.len() >= 4,
+        "the held link carries a's media after the roster change"
+    );
+    stop(c).await;
+}
+
+/// Would catch a call start in a room with no epoch key that fails deep in
+/// key derivation: it is refused at the start by one token, before any link is
+/// asked for.
+#[tokio::test(start_paused = true)]
+async fn node_a_call_start_in_a_room_with_no_epoch_key_is_refused_by_name() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    let mut spec = join_spec(&c.people, 0, &[0, 1]);
+    spec.key.epoch = 99; // never minted: the room has no key at this epoch
+    let e = c.meshes[0].call().unwrap().join(spec).await.unwrap_err();
+    assert_eq!(e.token(), "call_room_has_no_key");
+    assert!(count(&c.meshes[0], "call_room_has_no_key") >= 1);
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 0);
     stop(c).await;
 }

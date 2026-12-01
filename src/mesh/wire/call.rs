@@ -57,12 +57,11 @@
 //! **Telemetry**: `wire.count(token)` and `wire.counts()`; the runtime adds them to
 //! `metrics_totals` under `Scope::Node`. Tokens carry no names or addresses.
 //!
-//! **Store verb**: `RoomMembers::room_member(room, peer)`, the design's
-//! `StorePort::room_member`. It is NOT served by the real adapter yet
-//! (`PersistStore` answers `Unavailable`). Until it is, the node gives the wire a
-//! `RoomMembers` that answers `Err(PortError::Unavailable)`: a call start is then
-//! a named wait (`WireEvent::Waiting`), never a refusal, and `retry_pending` asks
-//! again. A binding's publisher is asked the same way.
+//! **Store verb**: [`StoreRoomMembers`] serves `RoomMembers` from the store port's
+//! `room_member` (the real adapter reads persist's `ask::seats::room_member`).
+//! A store that cannot say (`Unavailable`) makes a call start a named wait
+//! (`WireEvent::Waiting`), never a refusal, and `retry_pending` asks again. A
+//! binding's publisher is asked the same way.
 //!
 //! **Not done here, the runtime owner's**: the per-link media endpoint
 //! (`media_endpoint(link, layer, seal)`), the select over `take_datagrams()` into
@@ -116,6 +115,9 @@ use crate::store_port::{PeerRef, PortError};
 
 /// Events the host may have waiting.
 pub const WIRE_EVENT_QUEUE: usize = 256;
+/// How long `end_call` lets the driver send the signed end of each own stream
+/// before the links are released.
+pub const END_DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
 /// Control frames waiting per link before the call's sender is told it is busy.
 pub const CONTROL_BACKLOG: usize = 64;
 /// How long a started call's pending retry waits between asks.
@@ -125,6 +127,9 @@ pub const RETRY_EVERY: Duration = Duration::from_secs(2);
 pub mod token {
     /// A second call while one is running.
     pub const ALREADY_IN_A_CALL: &str = "call_already_in_a_call";
+    /// A call start in a room with no epoch key (a public room): refused by
+    /// rule until CIRISConstitution#245 closes.
+    pub const ROOM_HAS_NO_KEY: &str = "call_room_has_no_key";
     /// A call function with no call running.
     pub const NO_CALL: &str = "call_no_call";
     /// This node is not on the roster, or the store says it is not a member.
@@ -184,6 +189,44 @@ pub trait RoomMembers: Send + Sync + 'static {
     /// waits, it never refuses.
     async fn room_member(&self, room: &RoomRef, peer: &PeerRef)
         -> Result<MemberVerdict, PortError>;
+}
+
+/// The call's membership answer, read from the node's own store
+/// (`StorePort::room_member`): the room is a `group-...` text, the peer an
+/// identity reference whose thumbprint is the key asked about. Anything the
+/// store cannot say, or a room or peer that does not name a group or key, is a
+/// wait, never "not a member".
+pub struct StoreRoomMembers(pub Arc<dyn crate::store_port::StorePort>);
+
+#[async_trait]
+impl RoomMembers for StoreRoomMembers {
+    async fn room_member(
+        &self,
+        room: &RoomRef,
+        peer: &PeerRef,
+    ) -> Result<MemberVerdict, PortError> {
+        use crate::store_port::{peer_thumbprint, room_group_id, RoomMember};
+        let (Some(group), Some(key)) = (room_group_id(room), peer_thumbprint(peer)) else {
+            return Err(PortError::Unavailable(
+                "room_member: the room or the peer names no group or key".to_owned(),
+            ));
+        };
+        Ok(match self.0.room_member(&group, &key).await? {
+            RoomMember::Member {
+                verifying_key,
+                over,
+                ..
+            } => MemberVerdict::Member {
+                key: verifying_key,
+                // The answer is read over this set: its id stands for the version.
+                roster_version: u64::from_be_bytes([
+                    over[0], over[1], over[2], over[3], over[4], over[5], over[6], over[7],
+                ]),
+            },
+            RoomMember::NotMember => MemberVerdict::NotMember,
+            RoomMember::Waiting(_) => MemberVerdict::Waiting,
+        })
+    }
 }
 
 // ------------------------------------------------------------------ the config
@@ -492,6 +535,7 @@ struct LinkRec {
 
 struct Active {
     call: Call,
+    room: RoomRef,
     roster: Roster,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -503,12 +547,23 @@ struct State {
     pending: Option<JoinSpec>,
 }
 
+/// Where a peer stands against the running call's roster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RosterState {
+    /// No call is running here.
+    NoCall,
+    /// The peer is on the call's roster.
+    OnRoster,
+    /// A call is running and the peer is not on its roster.
+    NotOnRoster,
+}
+
 /// What the call asks of the runtime: a media-plane link to a peer the call
 /// needs, and its release when the call no longer does. The runtime opens the
 /// link on demand beside the identity link and closes it after an idle bound.
 pub trait MediaLinks: Send + Sync {
-    /// The call needs a media link to `peer`. Idempotent.
-    fn want(&self, peer: &PeerRef);
+    /// The call, in `room`, needs a media link to `peer`. Idempotent.
+    fn want(&self, peer: &PeerRef, room: &RoomRef);
     /// The call no longer needs a media link to `peer`.
     fn release(&self, peer: &PeerRef);
 }
@@ -579,7 +634,7 @@ impl CallWire {
 
     /// Ask for a media link to each attendee (not this node) and release the
     /// ones no longer named.
-    fn sync_media(&self, attendees: &[PeerRef]) {
+    fn sync_media(&self, attendees: &[PeerRef], room: Option<&RoomRef>) {
         let Some(ml) = lock(&self.shared.media_links).clone() else {
             return;
         };
@@ -593,11 +648,24 @@ impl CallWire {
             *have = want;
             (new, gone)
         };
-        for p in &new {
-            ml.want(p);
+        if let Some(room) = room {
+            for p in &new {
+                ml.want(p, room);
+            }
         }
         for p in &gone {
             ml.release(p);
+        }
+    }
+
+    /// Whether `peer` is on the roster of the call running now: a media link
+    /// from a peer not on it is not a member's.
+    #[must_use]
+    pub fn roster_state(&self, peer: &PeerRef) -> RosterState {
+        match lock(&self.shared.state).active.as_ref() {
+            None => RosterState::NoCall,
+            Some(a) if a.roster.index_of(peer).is_some() => RosterState::OnRoster,
+            Some(_) => RosterState::NotOnRoster,
         }
     }
 
@@ -714,12 +782,20 @@ impl CallWire {
                 if self.start(spec).is_ok() {
                     self.shared.bump(token::STARTED);
                     self.shared.event(WireEvent::Started);
+                } else {
+                    self.shared.event(WireEvent::Ended);
                 }
             }
         }
     }
 
     fn start(&self, spec: JoinSpec) -> Result<(), CallWireError> {
+        // A room with no epoch key (a public room) is refused here, by one
+        // token, before any key is derived and before any link is asked for.
+        if !self.shared.cfg.keys.holds(&spec.key) {
+            self.shared.bump(token::ROOM_HAS_NO_KEY);
+            return Err(CallWireError::Refused(token::ROOM_HAS_NO_KEY));
+        }
         let cfg = &self.shared.cfg;
         #[cfg(any(test, feature = "mesh-harness"))]
         let seed = cfg.seed.unwrap_or_else(|| rand::rngs::OsRng.next_u64());
@@ -752,7 +828,7 @@ impl CallWire {
             clock: Arc::clone(&cfg.clock),
         };
         let (call, driver) = Call::join(start, ports, seed).map_err(CallWireError::Core)?;
-        self.sync_media(&spec.attendees);
+        self.sync_media(&spec.attendees, Some(&spec.room));
         let driver_task = tokio::spawn(run_driver(driver));
         let shared = Arc::clone(&self.shared);
         let pump_call = call.clone();
@@ -765,6 +841,7 @@ impl CallWire {
             let mut g = lock(&self.shared.state);
             g.active = Some(Active {
                 call,
+                room: spec.room.clone(),
                 roster: spec.roster,
                 tasks: vec![driver_task, pump],
             });
@@ -789,7 +866,30 @@ impl CallWire {
             return Err(CallWireError::NoCall);
         };
         let _ = active.call.end();
-        self.sync_media(&[]);
+        self.shared.event(WireEvent::Ended);
+        // The signed end of each own stream (with its final sequence) is sent
+        // by the call's driver AFTER `end`, over the links. The links, their
+        // control senders and the media links are released only when the driver
+        // has finished sending (it ends by itself on `End`), or after a bound:
+        // tearing them down at once would outrun the end message.
+        let wire = self.clone();
+        let mut tasks = active.tasks;
+        tokio::spawn(async move {
+            if let Some(driver) = tasks.first_mut() {
+                let _ = tokio::time::timeout(END_DRAIN, driver).await;
+            }
+            wire.release_after_end();
+            drop(tasks);
+        });
+        Ok(())
+    }
+
+    /// The call's links and control senders go once the end has been sent. A
+    /// call started again meanwhile keeps its own.
+    fn release_after_end(&self) {
+        if lock(&self.shared.state).active.is_some() {
+            return;
+        }
         let mut g = lock(&self.shared.state);
         for rec in g.links.values_mut() {
             rec.up_ix = None;
@@ -799,12 +899,7 @@ impl CallWire {
         }
         drop(g);
         lock(&self.shared.control).clear();
-        self.shared.event(WireEvent::Ended);
-        // The driver finishes by itself on `End`; the event pump ends with it.
-        for t in active.tasks {
-            drop(t);
-        }
-        Ok(())
+        self.sync_media(&[], None);
     }
 
     // ------------------------------------------------------------------ links
@@ -1036,7 +1131,14 @@ impl CallWire {
             a.roster = roster.clone();
             a.call.clone()
         };
-        call.roster_changed(roster).map_err(CallWireError::Call)
+        let r = call.roster_changed(roster).map_err(CallWireError::Call);
+        // A link held since before its peer was on the roster is taken in now:
+        // every held link not yet in the call is tried against the new roster.
+        let held: Vec<LinkHandle> = lock(&self.shared.state).links.keys().copied().collect();
+        for l in held {
+            self.bring_up(l);
+        }
+        r
     }
 
     /// Who attends now.
@@ -1044,7 +1146,11 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError`].
     pub fn set_call_attendees(&self, attendees: Vec<PeerRef>) -> Result<(), CallWireError> {
-        self.sync_media(&attendees);
+        let room = lock(&self.shared.state)
+            .active
+            .as_ref()
+            .map(|a| a.room.clone());
+        self.sync_media(&attendees, room.as_ref());
         self.need_call()?
             .set_attendees(attendees)
             .map_err(CallWireError::Call)
@@ -1076,7 +1182,7 @@ impl CallWire {
             .leave(backgrounded)
             .map_err(CallWireError::Call);
         if !backgrounded {
-            self.sync_media(&[]);
+            self.sync_media(&[], None);
         }
         r
     }

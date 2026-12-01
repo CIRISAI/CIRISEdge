@@ -243,6 +243,49 @@ pub enum MayShow {
     Waiting(WaitKind),
 }
 
+/// The port's answer to "is this key a member of this room".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomMember {
+    /// A member.
+    Member {
+        /// The member's identity reference.
+        identity: String,
+        /// The member's verifying key.
+        verifying_key: Vec<u8>,
+        /// The 32-byte id of what proves it.
+        over: [u8; 32],
+    },
+    /// Not a member.
+    NotMember,
+    /// Waiting on rows; never read as "not a member".
+    Waiting(Vec<WaitKind>),
+}
+
+/// The 32-byte key thumbprint inside an identity reference
+/// (`urn:ietf:params:oauth:ckt:sha-256:` plus the base64url of the
+/// thumbprint). Never made up from other text: anything else is `None`.
+#[must_use]
+pub fn peer_thumbprint(peer: &PeerRef) -> Option<[u8; 32]> {
+    use base64::Engine as _;
+    let rest = peer.0.strip_prefix("urn:ietf:params:oauth:ckt:sha-256:")?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(rest)
+        .ok()?;
+    <[u8; 32]>::try_from(b.as_slice()).ok()
+}
+
+/// The 32-byte group id a room's text names (`group-` and unpadded
+/// base64url), or `None` for any other text.
+#[must_use]
+pub fn room_group_id(room: &str) -> Option<[u8; 32]> {
+    use base64::Engine as _;
+    let rest = room.strip_prefix("group-")?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(rest)
+        .ok()?;
+    <[u8; 32]>::try_from(b.as_slice()).ok()
+}
+
 /// One chunk of a file, as the store read it from the manifest it opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChunkEntry {
@@ -838,6 +881,21 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = (peer, id);
         Err(PortError::Unavailable(
             "may_receive not provided".to_owned(),
+        ))
+    }
+
+    /// **Is this key a member of this room?** `room` is the 32-byte group id
+    /// (`group-...` decoded), `key` the 32-byte thumbprint of the member's
+    /// identity key. Answers the store's own read over the room's wrap and seat
+    /// set: `Member` (with what proves it), `NotMember`, or `Waiting` on rows
+    /// it lacks. A wait is never "not a member".
+    ///
+    /// Waits on: nothing at the real adapter's pin (persist `ask::seats`); the
+    /// default answers `Unavailable` (a wait).
+    async fn room_member(&self, room: &[u8; 32], key: &[u8; 32]) -> Result<RoomMember, PortError> {
+        let _ = (room, key);
+        Err(PortError::Unavailable(
+            "room_member not provided".to_owned(),
         ))
     }
 
