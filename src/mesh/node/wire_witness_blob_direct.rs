@@ -501,15 +501,9 @@ async fn node_a_v1_only_peer_gets_no_blob_frames_on_plane_one() {
     .await;
     let (_row, _chunks, pull) = publish_to_pull(&a, &b, &ma, &mb, 0x6B).await;
     // The pulling end (B) asked; the blob plane knows the link is shaped and
-    // refuses the blob frame by name (its shaper is the backstop).
-    eventually("the blob frame is refused by name", || async {
+    // refuses the blob frame by name, before it reaches the shaper.
+    eventually("the blob plane refuses the blob frame by name", || async {
         total(&mb, "mesh_blob_on_shaped_link") >= 1
-            || mb
-                .refusal_totals()
-                .get("mesh_wire_shape_never_shaped")
-                .copied()
-                .unwrap_or(0)
-                >= 1
     })
     .await;
     assert!(
@@ -521,6 +515,8 @@ async fn node_a_v1_only_peer_gets_no_blob_frames_on_plane_one() {
     for m in [&ma, &mb] {
         assert_eq!(m.media_links(), 0);
         assert_eq!(m.refusal_totals().get("mesh_peer_media_plane_frame"), None);
+        // The shaper's backstop never fired: nothing reached it.
+        assert_eq!(m.refusal_totals().get("mesh_wire_shape_never_shaped"), None);
     }
     assert_eq!(ma.shaped_links(), 1);
     ma.shutdown(Duration::from_secs(2)).await;
@@ -532,9 +528,10 @@ async fn node_a_v1_only_peer_gets_no_blob_frames_on_plane_one() {
 /// (a) the shaped-only node pulling a file over its 16 KiB bound ends
 ///     `mesh_shape_file_too_large` at once, where the size is first known;
 ///     one under it asks for bytes whose blob frames the shaper refuses
-///     `mesh_wire_shape_never_shaped` (the shaped tier carries rows only).
+///     `mesh_blob_on_shaped_link` (the shaped tier carries rows only).
 /// (b) an offering node pulling from a shaped-only holder gets the same
-///     `mesh_wire_shape_never_shaped` at its own shaper, at any size.
+///     `mesh_blob_on_shaped_link` from its own blob plane, at any size.
+/// In both the shaper's `mesh_wire_shape_never_shaped` backstop stays absent.
 #[tokio::test]
 async fn node_a_shaped_only_file_pull_ends_by_name_from_either_end() {
     // (a) A is shaped-only and pulls from B.
@@ -577,14 +574,8 @@ async fn node_a_shaped_only_file_pull_ends_by_name_from_either_end() {
         .set_holders(row2, Holders::Peers(vec![b.me.clone()]));
     ma.store_changed();
     let _pull2 = ma.blobs().unwrap().pull(row2, None).await.unwrap();
-    eventually("the blob frame is refused by name", || async {
+    eventually("the blob plane refuses the blob frame by name", || async {
         total(&ma, "mesh_blob_on_shaped_link") >= 1
-            || ma
-                .refusal_totals()
-                .get("mesh_wire_shape_never_shaped")
-                .copied()
-                .unwrap_or(0)
-                >= 1
     })
     .await;
     // (b) B (offering) pulls from the shaped-only A: refused at B's shaper.
@@ -598,19 +589,15 @@ async fn node_a_shaped_only_file_pull_ends_by_name_from_either_end() {
         .set_holders(row3, Holders::Peers(vec![a.me.clone()]));
     mb.store_changed();
     let _pull3 = mb.blobs().unwrap().pull(row3, None).await.unwrap();
-    // Named either by the blob plane (it asked the hub for a link and was told
-    // the link is shaped: `mesh_blob_on_shaped_link`) or by B's shaper (the
-    // books held the link from before it shaped: `mesh_wire_shape_never_shaped`).
-    eventually("B's blob frame is refused by name", || async {
+    // The blob plane knows the link is shaped from its release and refuses the
+    // frame by name; the shaper's backstop is never reached.
+    eventually("B's blob plane refuses the blob frame by name", || async {
         total(&mb, "mesh_blob_on_shaped_link") >= 1
-            || mb
-                .refusal_totals()
-                .get("mesh_wire_shape_never_shaped")
-                .copied()
-                .unwrap_or(0)
-                >= 1
     })
     .await;
+    for m in [&ma, &mb] {
+        assert_eq!(m.refusal_totals().get("mesh_wire_shape_never_shaped"), None);
+    }
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
