@@ -15,14 +15,15 @@ document; that a named test passes is not verified here.
   - `node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh`
 - **Two nodes come up and converge over the Reticulum layer** on TCP and on UDP loopback
   (`src/mesh/rns_witness.rs`), over the in-memory store.
-- **The persist adapter serves 14 of the store port's 34 verbs**: `put`, `apply`, `get`, `has`,
-  `statements_of`, `since`, `held_reason`, `may_receive`, `id_of`, `node_route`, `apply_object`,
-  `accord_set`, `node_at`, `routes_changed_since`. It answers `Unavailable` for
-  `may_show_address`, `audience` and the fourteen blob verbs, and leaves `since_class`,
-  `admit_dialled_hello`, `record_dial_hints` and `admit_contact_owner` at their trait defaults,
-  which answer `Unavailable`. So on the real store the blob plane, the direct-link standing
-  check, the contact-code dial and the per-class feed wait on persist; each answers a named
-  wait, never a refusal.
+- **What the persist adapter serves**: the row verbs (`put`, `apply`, `get`, `has`,
+  `statements_of`, `since`, `held_reason`, `id_of`, `apply_object`), the audience check
+  (`may_receive`, and `may_receive_many` in one read per feed page), the route reads
+  (`node_route`, `node_at`, `routes_changed_since`), `accord_set`, and the blob verbs for inline
+  files. It answers `Unavailable` for `may_show_address`, `audience`, `holders_of`, `owed_blobs`
+  and `received_by`, and leaves `since_class`, `admit_dialled_hello`, `record_dial_hints` and
+  `admit_contact_owner` at their trait defaults, which answer `Unavailable`. So on the real
+  store chunked files, the direct-link standing check, the contact-code dial and the per-class
+  feed wait on persist; each answers a named wait, never a refusal.
 - **Every runtime hookup is wired.** The cores in `src/mesh/wire/` (accord budget, contact
   codes, direct links, pacer, pairing, rooms, blobs, calls, mailbox, shaping, hidden groups) are
   called by `src/mesh/node.rs` or `src/mesh/peer.rs`. Several are on only when the host
@@ -60,14 +61,14 @@ Each feature gives its module path and one test that witnesses it.
 | 7 | Calls | 9 | 8 | 0 | 1 |
 | 8 | Traffic shaping and privacy | 6 | 4 | 0 | 2 |
 | 9 | NAT traversal and direct links | 2 | 1 | 1 | 0 |
-| 10 | Files and large content | 3 | 2 | 0 | 1 |
+| 10 | Files and large content | 4 | 3 | 0 | 1 |
 | 11 | Hidden groups | 1 | 1 | 0 | 0 |
 | 12 | Load, budgets and back-pressure | 6 | 4 | 1 | 1 |
 | 13 | Trust, the accord and the halt | 4 | 2 | 0 | 2 |
 | 14 | Telemetry | 6 | 3 | 1 | 2 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **100** | **75** | **5** | **20** |
+| | **All** | **101** | **76** | **5** | **20** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -221,7 +222,8 @@ Without `WireConfig::direct` the runtime refuses a direct-link proposal at once 
 |---|---|---|---|---|
 | 10.1 | Small files inside their rows | DRIVEN | `src/mesh/replicate.rs` | `bytes_applied_at_the_receiver_equal_bytes_put_at_the_sender_for_a_64_kib_row` |
 | 10.2 | The blob plane: frames, pull core, serve core, host handle (`MeshHandle::blobs`), when `WireConfig::blob` is set | DRIVEN when configured | `src/blob/`, `src/mesh/wire/blob.rs` | `node_a_published_blob_is_pulled_by_the_other_node_through_the_handle_and_a_counts_the_serve` |
-| 10.3 | Durability, rename and receipts for files (the store's; the adapter serves no blob verb) | ABSENT | | |
+| 10.3 | Inline files on the real store (at most 1 MiB): the adapter serves the blob verbs on persist's file calls | DRIVEN when configured | `src/store_port/persist/blobs.rs` | tests in `src/store_port/persist/live_blobs.rs` |
+| 10.4 | Chunked files, holder and owed lists, and receipts on the real store | ABSENT | | |
 
 ## 11. Hidden groups
 
@@ -312,7 +314,8 @@ Each checked against the code at `ae8f53ac` unless it says "per persist".
 - With shaping on, every row rides the contact lane: the runtime passes no store class to the shaper.
 - The replication want timeout is a fixed 20 s (`want_timeout_ms`), not scaled to the link's rate. On a slow link (a radio interface, a shaped link) a row that takes longer is wanted and served twice; the second copy is counted `mesh_row_duplicate` and not applied. It costs bandwidth, not correctness.
 - A new replication session asks the store `may_receive` for each item of its first feed page before it reads the peer's first frame, so the first exchange after link-up is slow on a large feed.
-- On the real store the blob plane, the direct-link standing check and the contact-code dial wait on persist verbs the adapter does not serve yet (`Unavailable`, a named wait).
+- On the real store the blob verbs serve INLINE files only (a file row with a digest, at most 1 MiB): plan, serve check, get, adopt, plain read of a public file, and assembly in parts. A chunked file, the list of holders, the list of owed files and delivery receipts are not served by persist 62.0 and answer a named wait. A private file is never opened by the store: a plain read of one is refused (`blob_sealed_not_plain`). A withdrawn file's bytes are cut the next time it is asked for, not at the moment the withdraw lands.
+- On the real store the direct-link standing check and the contact-code dial wait on persist verbs the adapter does not serve yet (`Unavailable`, a named wait).
 - Edge is pinned to persist `release/v62` at `2da3d938` as a working pin until persist tags v62.0.
 
 ## What is retired, and what serves each purpose now
