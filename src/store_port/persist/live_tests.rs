@@ -199,8 +199,14 @@ async fn store_port_live_the_unbuilt_verbs_are_unavailable() {
         live.store.may_show_address(&peer).await,
         Err(PortError::Unavailable(_))
     ));
+    // The blob verbs the store now serves (inline files) have their own
+    // witnesses in `live_blobs`; these three are still not provided.
     assert!(matches!(
-        live.store.blob_plan(&RowId([2; 32])).await,
+        live.store.holders_of(&RowId([2; 32])).await,
+        Err(PortError::Unavailable(_))
+    ));
+    assert!(matches!(
+        live.store.owed_blobs(None, 8).await,
         Err(PortError::Unavailable(_))
     ));
     assert!(matches!(
