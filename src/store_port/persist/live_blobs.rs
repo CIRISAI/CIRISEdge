@@ -478,15 +478,18 @@ async fn store_port_live_blobs_a_withdrawn_file_is_cut_and_not_served() {
     println!("store_port_live_blobs withdraw put -> {out:?}");
     assert_eq!(out, PutOutcome::Admitted);
 
-    let after = s.may_serve_blob(&peer, &row, &id).await.unwrap();
-    println!("store_port_live_blobs may_serve_blob(after withdraw) -> {after:?}");
-    assert!(matches!(after, MayServe::No(_)), "{after:?}");
+    // The store cuts a retracted file's bytes when the author's withdraw is
+    // admitted, before anyone asks for them (persist 62.0 from ff5d429a).
     assert_eq!(
         s.has_blobs(&[id]).await.unwrap(),
         vec![false],
-        "the No cut the bytes"
+        "the admitted withdraw cut the bytes"
     );
-    assert_eq!(s.blob_counters().store_port_blob_cut, 1);
+    let after = s.may_serve_blob(&peer, &row, &id).await.unwrap();
+    println!("store_port_live_blobs may_serve_blob(after withdraw) -> {after:?}");
+    assert!(matches!(after, MayServe::No(_)), "{after:?}");
+    // Nothing was left for the adapter's own cut on a No to remove.
+    assert_eq!(s.blob_counters().store_port_blob_cut, 0);
     assert!(matches!(
         s.read_plain(&row, &peer, 0, 8).await.unwrap(),
         ReadAnswer::No(_)

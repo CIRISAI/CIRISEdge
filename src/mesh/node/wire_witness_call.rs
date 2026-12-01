@@ -316,8 +316,6 @@ async fn cast(
 }
 
 #[allow(clippy::too_many_arguments)] // a test fixture's knobs
-/// [`cast`], with shaping on at every node when `shaping` (each node's layer
-/// then reports one hop, as the shaping book needs).
 async fn cast_with(
     names: &[&'static str],
     prefer: &[Option<usize>],
@@ -328,6 +326,36 @@ async fn cast_with(
     shaping: bool,
     media_off: &[usize],
     shaped_only: &[usize],
+) -> Cast {
+    cast_full(
+        names,
+        prefer,
+        apart,
+        members,
+        withhold,
+        with_call,
+        shaping,
+        media_off,
+        shaped_only,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // a test fixture's knobs
+/// [`cast`], with shaping on at every node when `shaping` (each node's layer
+/// then reports one hop, as the shaping book needs).
+async fn cast_full(
+    names: &[&'static str],
+    prefer: &[Option<usize>],
+    apart: &[(usize, usize)],
+    members: &[usize],
+    withhold: &[(usize, usize)],
+    with_call: &[bool],
+    shaping: bool,
+    media_off: &[usize],
+    shaped_only: &[usize],
+    provisional_max: Option<usize>,
 ) -> Cast {
     let net = crate::mesh::link::mem::MemNet::new(61);
     let mut people = Vec::new();
@@ -420,6 +448,9 @@ async fn cast_with(
             p.shaped_only = true;
         }
         cfg.wire.media_plane = !media_off.contains(&i);
+        if let Some(m) = provisional_max {
+            cfg.wire.media_provisional_max = m;
+        }
         cfg.clock = Arc::new(PausedClock {
             start: Instant::now(),
         });
@@ -1631,5 +1662,48 @@ async fn node_a_call_start_in_a_room_with_no_epoch_key_is_refused_by_name() {
     assert_eq!(e.token(), "call_room_has_no_key");
     assert!(count(&c.meshes[0], "call_room_has_no_key") >= 1);
     assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 0);
+    stop(c).await;
+}
+
+/// Would catch an unbounded set of provisional media links: with no call
+/// running, alice keeps one provisional link (her cap here is one) for a peer
+/// who holds an attributed identity link to her; the second peer's open is
+/// refused by a fixed token, counted.
+#[tokio::test(start_paused = true)]
+async fn node_provisional_media_links_are_capped_and_refused_over_the_cap() {
+    let c = cast_full(
+        &["alice", "bob", "xavier"],
+        &[None, Some(0), Some(0)],
+        &[],
+        &[0, 1, 2],
+        &[],
+        &[true, true, true],
+        false,
+        &[],
+        &[],
+        Some(1),
+    )
+    .await;
+    standing_unavailable(&c);
+    members_programmed(&c, |_| crate::store_port::RoomMember::Member {
+        identity: "m".into(),
+        verifying_key: vec![1],
+        over: [1; 32],
+    });
+    attributed(&c, &[(0, 1), (0, 2)]).await;
+    // Alice runs no call; bob and xavier each start theirs, naming alice.
+    for i in 1..3usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, i]))
+            .await
+            .unwrap();
+    }
+    until("one open is refused over the cap", 60, || async {
+        count_node(&c.meshes[0], "mesh_media_refused_provisional_full") >= 1
+    })
+    .await;
+    assert!(count_node(&c.meshes[0], "mesh_media_open_provisional") >= 1);
     stop(c).await;
 }
