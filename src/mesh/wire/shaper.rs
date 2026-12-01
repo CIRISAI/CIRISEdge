@@ -106,14 +106,16 @@ use crate::load_ladder::ServiceTier;
 use crate::mesh::frame::Frame;
 use crate::mesh::link::{LinkHandle, PathKind};
 use crate::mesh::node::AttributedLink;
+use crate::mesh::shape::book::TOKEN_FILE_TOO_LARGE;
 use crate::mesh::shape::book::{BookAction, BookEvent, PeerFacts, ShapingBook, ShapingPolicy};
 use crate::mesh::shape::cell::{OfferKind, Sender, ShapeOffer, SlotReport, SLOTS_MAGIC};
 use crate::mesh::shape::shaper::{
     Shaper, ShaperAction, ShaperConfig, ShaperEvent, TOKEN_LANE_FULL,
 };
 use crate::mesh::shape::CellLane;
+use crate::mesh::shape::MAX_SHAPED_FILE_BYTES;
 use crate::store_port::plane::{
-    row_plane, LinkShaping, RowPlane, SHAPED_FILE_MAX, TOKEN_REFUSED_NO_BULK,
+    is_file_family, row_plane, LinkShaping, RowPlane, SHAPED_FILE_MAX, TOKEN_REFUSED_NO_BULK,
 };
 use crate::store_port::PeerRef;
 
@@ -220,6 +222,15 @@ pub fn carriage_of(frame: &Frame, row: Option<&RowFacts>, one_end_shaped_only: b
         Frame::Row { .. } => match row {
             None => Carriage::Lane(CellLane::Contact),
             Some(f) => {
+                // The shaped tier's own file bound runs first and wins over the
+                // kernel's (which still says 64 KiB for files): a file row over
+                // 16 KiB never rides a link with a shaped-only end.
+                if one_end_shaped_only
+                    && is_file_family(&f.family)
+                    && f.whole_size > MAX_SHAPED_FILE_BYTES
+                {
+                    return Carriage::Refused(TOKEN_FILE_TOO_LARGE);
+                }
                 // A link in the shaper is a shaped one, so shaping was agreed.
                 let link = if one_end_shaped_only {
                     LinkShaping::shaped_only()

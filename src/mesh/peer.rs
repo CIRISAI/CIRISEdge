@@ -856,6 +856,7 @@ impl LinkSession {
                     | Frame::Want { .. }
                     | Frame::Row { .. }
                     | Frame::Miss { .. }
+                    | Frame::Blob(_)
             )
         {
             return Err(PeerError::WrongPlane);
@@ -1475,6 +1476,7 @@ impl LinkSession {
                     | Frame::Want { .. }
                     | Frame::Row { .. }
                     | Frame::Miss { .. }
+                    | Frame::Blob(_)
             )
         {
             return vec![Self::refused(TOKEN_MEDIA_PLANE_FRAME)];

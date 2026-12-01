@@ -177,23 +177,26 @@ pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
 pub const JOIN_REQUEST_KIND: u32 = 2;
 const MAIL_CMDS: usize = 256;
 /// Whether the shaper is handed each row's family and size, so the kernel's
-/// plane rule runs on what rides a shaped link. OFF: the rule needs a sender
-/// for the bulk plane, and none exists for replicated rows today (the media
-/// link carries call frames and media only), so a row the kernel puts on the
-/// bulk plane would have nowhere to go. While it is off every row rides the
-/// shaped link's contact lane, as before. `WireConfig::row_facts` overrides it.
-pub const ROW_FACTS_LIVE: bool = false;
+/// plane rule runs on what rides a shaped link. ON: a bulk sender exists
+/// ([`BULK_REPL_LIVE`]). It takes effect only where both ends offer shaping and
+/// the bulk statement was answered `Ok`; every other pair behaves as 47.0.0
+/// did, except that a file over 16 KiB toward a shaped-only end, or over 64 KiB
+/// toward a peer with no bulk link, is refused by name. `WireConfig::row_facts`
+/// overrides it.
+pub const ROW_FACTS_LIVE: bool = true;
 
 /// Whether a replication session runs on the bulk link to each offering peer
-/// that carries it (see [`super::bulk`]). OFF with [`ROW_FACTS_LIVE`] while the
-/// two are proved together; `WireConfig::bulk_repl` overrides it.
-pub const BULK_REPL_LIVE: bool = false;
+/// that carries it (see [`super::bulk`]). ON; `WireConfig::bulk_repl`
+/// overrides it. A shaped-only node refuses the bulk statement by name.
+pub const BULK_REPL_LIVE: bool = true;
 
 /// Frames a bulk link may hold for its replication session before the link
 /// task waits.
 const BULK_INBOUND: usize = 64;
 /// A bulk replication session started on a bulk link.
 pub const TOKEN_BULK_REPL_STARTED: &str = "mesh_bulk_repl_started";
+/// Rows the bulk session served (they crossed the bulk link, not the shaped one).
+pub const TOKEN_BULK_ROW_SERVED: &str = "mesh_bulk_row_served";
 /// A bulk replication session ended (its link closed).
 pub const TOKEN_BULK_REPL_ENDED: &str = "mesh_bulk_repl_ended";
 
@@ -616,6 +619,7 @@ struct Inner {
     accord_tx: HashMap<LinkHandle, mpsc::Sender<AccordItem>>,
 }
 
+#[allow(clippy::struct_excessive_bools)] // the node's independent switches
 struct Shared {
     layer: Arc<dyn LinkLayer>,
     store: Arc<dyn StorePort>,
@@ -651,6 +655,7 @@ struct Shared {
     row_facts: bool,
     row_book: Arc<RowBook>,
     bulk_repl: bool,
+    own_shaped_only: bool,
     bulk: Arc<BulkBook>,
     bulk_sessions: Mutex<HashMap<PeerRef, PeerSession>>,
     lane_tx: watch::Sender<u64>,
@@ -984,6 +989,7 @@ impl Mesh {
             row_facts: wire.row_facts,
             row_book: Arc::new(RowBook::default()),
             bulk_repl: wire.bulk_repl,
+            own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),
             bulk_sessions: Mutex::new(HashMap::new()),
             lane_tx: watch::channel(0).0,
@@ -1849,7 +1855,8 @@ fn answer_refused_row(
         matches!(o, ShapeOut::Refused { token, .. }
             if *token == TOKEN_REFUSED_TOO_LARGE
                 || *token == TOKEN_REFUSED_FRAME_LIMIT
-                || *token == crate::mesh::shape::shaper::TOKEN_TOO_LARGE)
+                || *token == crate::mesh::shape::shaper::TOKEN_TOO_LARGE
+                || *token == crate::mesh::shape::book::TOKEN_FILE_TOO_LARGE)
     });
     if !refused {
         return;
@@ -2182,14 +2189,30 @@ struct RuntimeHub {
 impl BlobHub for RuntimeHub {
     fn link_to(&self, peer: &PeerRef) -> Option<(LinkHandle, LinkFacts)> {
         let g = self.sh.lock();
-        let (link, info) = g.links.iter().find(|(_, i)| {
-            i.plane == 0 && matches!(&i.state, LinkState::Attributed { peer: p } if p == peer)
-        })?;
+        let of_peer = |plane: u8| {
+            g.links.iter().find(|(_, i)| {
+                i.plane == plane
+                    && matches!(&i.state, LinkState::Attributed { peer: p } if p == peer)
+            })
+        };
+        // With a bulk link up that carries replication, blob frames ride it:
+        // a shaped identity link carries none.
+        let (link, info) = if self.sh.bulk.is_up(peer) {
+            of_peer(PLANE_MEDIA).or_else(|| of_peer(0))?
+        } else {
+            of_peer(0)?
+        };
         Some((*link, link_facts(&self.sh, *link, info.destination)))
     }
 
     fn out(&self, link: LinkHandle) -> Option<mpsc::Sender<Frame>> {
         self.sh.lock().links.get(&link).map(|i| i.out.clone())
+    }
+
+    fn shaped_file_max(&self) -> Option<u64> {
+        self.sh
+            .own_shaped_only
+            .then_some(crate::mesh::shape::MAX_SHAPED_FILE_BYTES)
     }
 
     fn want_link(&self, peer: &PeerRef, _room: Option<RoomRef>) {
@@ -2219,7 +2242,11 @@ fn link_facts(sh: &Shared, link: LinkHandle, destination: Option<[u8; 16]>) -> L
             PathKind::Forwarded { .. } | PathKind::Unknown => 2,
         },
         piece_max: blob_piece_max(sh.layer.part_size(link)),
-        shaped: false,
+        shaped: sh
+            .shaped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&link),
     }
 }
 
@@ -2620,6 +2647,16 @@ impl RequestHandler for BulkStatementHandler {
         let Some(sh) = self.sh.upgrade() else {
             return (Status::Refused(NO_HANDLER.to_owned()), Vec::new());
         };
+        if sh.own_shaped_only {
+            // A shaped-only node carries rows only: no plane-1 session, no
+            // blob frames. A clear name, and the link stays up.
+            sh.rec
+                .count(TOKEN_BULK_REFUSED_SHAPED_ONLY, Scope::Link(req.link));
+            return (
+                Status::Refused(BULK_REFUSED_SHAPED_ONLY.to_owned()),
+                Vec::new(),
+            );
+        }
         if req.payload != BULK_STATEMENT_V1 {
             sh.rec
                 .count("mesh_bulk_statement_unknown_version", Scope::Link(req.link));
@@ -2705,6 +2742,12 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
                 note_bulk_agreed(&sh, &peer, dest);
                 return;
             }
+            Ok((Status::Refused(name), _)) if name == BULK_REFUSED_SHAPED_ONLY => {
+                sh.bulk.forget(&peer);
+                sh.rec
+                    .count(TOKEN_BULK_DECLINED_SHAPED_ONLY, Scope::Link(link));
+                return;
+            }
             Ok((Status::Refused(name), _)) if name == NO_HANDLER => {
                 sh.bulk.forget(&peer);
                 sh.rec.count("mesh_bulk_declined", Scope::Link(link));
@@ -2718,6 +2761,13 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
 
 /// Most times the bulk statement is sent on one link.
 const BULK_PROBE_TRIES: u32 = 4;
+/// The refusal name a shaped-only node answers the bulk statement with.
+pub const BULK_REFUSED_SHAPED_ONLY: &str = "bulk_refused_shaped_only";
+/// Counted at a shaped-only node that refused the bulk statement.
+pub const TOKEN_BULK_REFUSED_SHAPED_ONLY: &str = "mesh_bulk_refused_shaped_only";
+/// Counted at a requester that read that refusal: final for the link's life.
+pub const TOKEN_BULK_DECLINED_SHAPED_ONLY: &str = "mesh_bulk_declined_shaped_only";
+
 /// How long the bulk statement waits for its answer.
 const BULK_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -3047,6 +3097,13 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                                     frames_out.clone(),
                                 ));
                                 bulk_peer = Some(peer.clone());
+                                if let Some(b) = sh.blob.get() {
+                                    b.link_up(
+                                        link,
+                                        peer.clone(),
+                                        link_facts(&sh, link, destination),
+                                    );
+                                }
                             }
                             if let Some(c) = sh.call.get() {
                                 c.on_link_attributed(CallLinkInput {
@@ -3101,6 +3158,17 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                         Scope::Link(link),
                     ),
                 },
+                // Blob frames ride the bulk link under the same agreement.
+                Some(Inbound {
+                    frame: Frame::Blob(b),
+                    peer: p,
+                }) => match (&bulk_tx, sh.blob.get()) {
+                    (Some(_), Some(w)) => w.on_frame(link, p, b),
+                    _ => sh.rec.refused(
+                        super::peer::TOKEN_MEDIA_PLANE_FRAME,
+                        Scope::Link(link),
+                    ),
+                },
                 Some(_) => sh.rec.refused(
                     super::peer::TOKEN_MEDIA_PLANE_FRAME,
                     Scope::Link(link),
@@ -3112,6 +3180,9 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     // statements it owned fall back to the identity session.
     drop(bulk_tx);
     if let Some(p) = &bulk_peer {
+        if let Some(b) = sh.blob.get() {
+            b.link_down(link, p.clone());
+        }
         bulk_link_gone(&sh, p);
     }
     sh.provisional
@@ -3559,7 +3630,12 @@ fn spawn_session(
                     rec.refused(token, at.clone());
                 }
             } else {
-                rec.count_by(token, at, n);
+                rec.count_by(token, at.clone(), n);
+            }
+            // The rows the bulk session served, apart from the identity
+            // session's: what crossed the bulk link.
+            if bulk && token == "mesh_row_served" {
+                rec.count_by(TOKEN_BULK_ROW_SERVED, at, n);
             }
         })));
         let session = run_peer(
@@ -4031,7 +4107,17 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
     };
     match decision {
         RequestDecision::Refused { token, respond } => {
-            sh.rec.refused(token, sh.scope_of(link));
+            // The first request from a key the door has not admitted yet waits
+            // for the key (the asker repeats it). For the bulk statement that
+            // is a wait, counted by name, not a refusal of the peer.
+            let bulk_wait = token == super::request::TOKEN_KEY_PENDING
+                && matches!(frame, Frame::Request { kind, .. } if *kind == BULK_STATEMENT_KIND);
+            if bulk_wait {
+                sh.rec
+                    .count("mesh_bulk_statement_key_pending", sh.scope_of(link));
+            } else {
+                sh.rec.refused(token, sh.scope_of(link));
+            }
             if let Some(f) = respond {
                 send_on(sh, link, f);
             }

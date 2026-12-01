@@ -1748,8 +1748,13 @@ async fn shaping_pair(a_on: bool, b_on: bool) -> (Spec, Spec, MeshHandle, MeshHa
     });
     let mut ca = config(&a, la, vec![b.dest]);
     ca.shaping = a_on.then(shaping_on).flatten();
+    // A node's own key id is the thumbprint its identity reference names, as
+    // in production: the bulk statement two shaping nodes send is addressed by
+    // it (the default fixture's separate `kid` would make its proof fail).
+    ca.own_kid = crate::store_port::peer_thumbprint(&a.me).unwrap();
     let mut cb = config(&b, lb, vec![]);
     cb.shaping = b_on.then(shaping_on).flatten();
+    cb.own_kid = crate::store_port::peer_thumbprint(&b.me).unwrap();
     let ma = Mesh::start(ca).await.unwrap();
     let mb = Mesh::start(cb).await.unwrap();
     (a, b, ma, mb)
@@ -2024,6 +2029,7 @@ async fn bulk_pair(
     b_bulk: bool,
     a_only: bool,
     row_facts: bool,
+    blobs: bool,
 ) -> (Spec, Spec, MeshHandle, MeshHandle) {
     let net = MemNet::new(8);
     let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
@@ -2046,11 +2052,13 @@ async fn bulk_pair(
     ca.own_kid = crate::store_port::peer_thumbprint(&a.me).unwrap();
     ca.wire.row_facts = row_facts;
     ca.wire.bulk_repl = a_bulk;
+    ca.wire.blob = blobs.then(crate::mesh::wire::blob::BlobWireConfig::default);
     let mut cb = config(&b, lb, vec![]);
     cb.shaping = shaping_on();
     cb.own_kid = crate::store_port::peer_thumbprint(&b.me).unwrap();
     cb.wire.row_facts = row_facts;
     cb.wire.bulk_repl = b_bulk;
+    cb.wire.blob = blobs.then(crate::mesh::wire::blob::BlobWireConfig::default);
     let ma = Mesh::start(ca).await.unwrap();
     let mb = Mesh::start(cb).await.unwrap();
     eventually("both ends shaped", || async {
@@ -2074,7 +2082,7 @@ fn refused(m: &MeshHandle, token: &str) -> u64 {
 /// over 64 KiB, which the shaped link can never carry, arrives there.
 #[tokio::test]
 async fn node_a_file_row_rides_the_bulk_link_end_to_end() {
-    let (a, b, ma, mb) = bulk_pair(true, true, false, true).await;
+    let (a, b, ma, mb) = bulk_pair(true, true, false, true, false).await;
     eventually_dumping(
         "the bulk link is up at both ends",
         &[&ma, &mb],
@@ -2110,7 +2118,7 @@ async fn node_a_file_row_rides_the_bulk_link_end_to_end() {
 /// link comes back), and the drop was seen by name.
 #[tokio::test]
 async fn node_the_bulk_link_dropping_loses_and_duplicates_no_row() {
-    let (a, b, ma, mb) = bulk_pair(true, true, false, true).await;
+    let (a, b, ma, mb) = bulk_pair(true, true, false, true, false).await;
     eventually_dumping("the bulk link is up", &[&ma, &mb], &[&a, &b], || async {
         totals(&ma, "mesh_bulk_repl_started") >= 1 && ma.media_links() == 1
     })
@@ -2169,7 +2177,7 @@ async fn node_the_bulk_link_dropping_loses_and_duplicates_no_row() {
 /// sent, no bulk link is dialled and no bulk session runs.
 #[tokio::test]
 async fn node_a_shaped_only_pair_never_opens_a_bulk_session() {
-    let (_a, _b, ma, mb) = bulk_pair(true, true, true, true).await;
+    let (_a, _b, ma, mb) = bulk_pair(true, true, true, true, false).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(totals(&ma, "mesh_bulk_not_offering") >= 1);
     for m in [&ma, &mb] {
@@ -2189,7 +2197,7 @@ async fn node_a_shaped_only_pair_never_opens_a_bulk_session() {
 /// refused by name and not sent.
 #[tokio::test]
 async fn node_a_v1_only_peer_keeps_its_shaped_link_and_gets_no_bulk_rows() {
-    let (a, b, ma, mb) = bulk_pair(true, false, false, true).await;
+    let (a, b, ma, mb) = bulk_pair(true, false, false, true, false).await;
     eventually_dumping("a read the decline", &[&ma, &mb], &[&a, &b], || async {
         totals(&ma, "mesh_bulk_declined") >= 1
     })
@@ -2408,4 +2416,129 @@ fn provisional_media_refusals_are_three_and_ordered() {
         r(true, false, 1, 0),
         Some("mesh_media_refused_provisional_full")
     );
+}
+
+/// The identity link of `m` to a peer: the link a bulk statement goes on.
+fn identity_link(m: &MeshHandle) -> LinkHandle {
+    let g = m.sh.lock();
+    *g.links
+        .iter()
+        .find(|(_, i)| i.plane == 0 && matches!(i.state, LinkState::Attributed { .. }))
+        .map(|(l, _)| l)
+        .expect("an attributed identity link")
+}
+
+/// Would catch a shaped-only node that carries the bulk plane: it refuses a
+/// received bulk statement with a specific name (not `no_handler`), the link
+/// stays up and shaped, and a requester that reads that name counts a final
+/// decline by name. Neither end dials or runs a bulk session.
+#[tokio::test]
+async fn node_a_shaped_only_node_refuses_the_bulk_statement_by_name_and_the_link_stays() {
+    use crate::mesh::bulk::{BULK_STATEMENT_KIND, BULK_STATEMENT_V1};
+    let (a, b, ma, mb) = bulk_pair(true, true, true, true, false).await;
+    // B asks A directly (B's own probe is skipped: one end is shaped-only).
+    let kid_a = crate::store_port::peer_thumbprint(&a.me).unwrap();
+    let (st, _) = mb
+        .request(
+            a.dest,
+            &kid_a,
+            BULK_STATEMENT_KIND,
+            BULK_STATEMENT_V1.to_vec(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, Status::Refused("bulk_refused_shaped_only".to_owned()));
+    assert_eq!(totals(&ma, "mesh_bulk_refused_shaped_only"), 1);
+    // The requester's own path reads the same name as a final decline.
+    super::probe_bulk(Arc::clone(&mb.sh), identity_link(&mb)).await;
+    assert_eq!(totals(&mb, "mesh_bulk_declined_shaped_only"), 1);
+    assert_eq!(
+        totals(&mb, "mesh_bulk_declined"),
+        0,
+        "not read as no_handler"
+    );
+    assert_eq!((ma.shaped_links(), mb.shaped_links()), (1, 1), "link stays");
+    for m in [&ma, &mb] {
+        assert_eq!(m.media_links(), 0);
+        assert_eq!(totals(m, "mesh_bulk_repl_started"), 0);
+        assert_eq!(totals(m, "mesh_bulk_dial_started"), 0);
+    }
+    let _ = b;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a file row that crosses a shaped link with a shaped-only end
+/// over the shaped tier's 16 KiB bound, or one that is dropped without a name:
+/// from either end a file row over 16 KiB is refused `mesh_shape_file_too_large`
+/// (a small one crosses, rows being the shaped tier's only carriage).
+#[tokio::test]
+async fn node_a_file_row_over_16_kib_toward_or_from_a_shaped_only_end_is_refused_by_name() {
+    let (a, b, ma, mb) = bulk_pair(true, true, true, true, false).await;
+    let small = |who: &str| format!("file-small-{who}-{}", "s".repeat(10_000)).into_bytes();
+    let large = |who: &str| format!("file-large-{who}-{}", "l".repeat(20_000)).into_bytes();
+    for (spec, f) in [
+        (&a, small("a")),
+        (&a, large("a")),
+        (&b, small("b")),
+        (&b, large("b")),
+    ] {
+        let (id, _) = spec.store.ids_for(&f).unwrap();
+        spec.store.set_family_of_statement(id, "file:v1");
+    }
+    put(&a, &ma, &small("a")).await;
+    put(&b, &mb, &small("b")).await;
+    eventually("the small files cross as rows", || async {
+        holds(&b, &small("a")).await && holds(&a, &small("b")).await
+    })
+    .await;
+    put(&a, &ma, &large("a")).await;
+    put(&b, &mb, &large("b")).await;
+    eventually("both refuse a large file row by name", || async {
+        refused(&ma, "mesh_shape_file_too_large") >= 1
+            && refused(&mb, "mesh_shape_file_too_large") >= 1
+    })
+    .await;
+    assert!(!holds(&b, &large("a")).await && !holds(&a, &large("b")).await);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a chat or file row that rides the shaped link between two
+/// offering nodes with the bulk link up: both arrive, small as they are, and
+/// the rows the identity session served do not move for them: they crossed on
+/// the bulk session.
+#[tokio::test]
+async fn node_small_chat_and_file_rows_between_offering_nodes_ride_the_bulk_link() {
+    let (a, b, ma, mb) = bulk_pair(true, true, false, true, false).await;
+    eventually("the bulk session runs at both ends", || async {
+        totals(&ma, "mesh_bulk_repl_started") >= 1 && totals(&mb, "mesh_bulk_repl_started") >= 1
+    })
+    .await;
+    // Let what the nodes exchange on their own settle, then read the counters.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let identity_served = |m: &MeshHandle| {
+        totals(m, "mesh_row_served").saturating_sub(totals(m, "mesh_bulk_row_served"))
+    };
+    let before = (identity_served(&ma), totals(&ma, "mesh_bulk_row_served"));
+    let chat = b"chat-small-row".to_vec();
+    let file = b"file-small-row".to_vec();
+    for (bytes, fam) in [(&chat, "chat:message:v1"), (&file, "file:v1")] {
+        let (id, _) = a.store.ids_for(bytes).unwrap();
+        a.store.set_family_of_statement(id, fam);
+        put(&a, &ma, bytes).await;
+    }
+    eventually("b holds both small rows", || async {
+        holds(&b, &chat).await && holds(&b, &file).await
+    })
+    .await;
+    assert!(totals(&ma, "mesh_bulk_row_served") >= before.1 + 2);
+    assert_eq!(
+        identity_served(&ma),
+        before.0,
+        "the shaped link's row counter did not move for them"
+    );
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
 }

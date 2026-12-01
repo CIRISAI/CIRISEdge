@@ -118,7 +118,7 @@ pub const TOKEN_SHAPED: &str = "mesh_shape_started";
 pub const TOKEN_RESOLVED_UNSHAPED: &str = "mesh_shape_resolved_unshaped";
 /// A peer's offer or answer could not be encoded.
 pub const TOKEN_ENCODE_FAILED: &str = TOKEN_OFFER_MALFORMED;
-/// A shaped-only node refused a file over 64 KiB (`MAX_SHAPED_FILE_BYTES`):
+/// A shaped-only node refused a file over 16 KiB (`MAX_SHAPED_FILE_BYTES`):
 /// "This file is too large to access over shaped links."
 pub const TOKEN_FILE_TOO_LARGE: &str = "mesh_shape_file_too_large";
 /// The exact string a shaped-only node serves with `TOKEN_FILE_TOO_LARGE`.
@@ -139,8 +139,8 @@ pub enum ShapingPosition {
     /// the peer is shaped-only.
     Offering,
     /// Shapes everything: refuses any link that will not shape, carries chat
-    /// and small files (<= 64 KiB) over shaped links, refuses files over
-    /// 64 KiB (`TOKEN_FILE_TOO_LARGE`), and holds no call
+    /// rows over shaped links, refuses files over 16 KiB
+    /// (`TOKEN_FILE_TOO_LARGE`), and holds no call
     /// (`TOKEN_SHAPED_ONLY_NO_MEDIA`).
     ShapedOnly,
 }
@@ -275,9 +275,9 @@ impl ShapingPolicy {
     }
 
     /// Check whether a file of `size_bytes` whole size may be accessed under
-    /// this policy. A shaped-only node refuses any file over 64 KiB
+    /// this policy. A shaped-only node refuses any file over 16 KiB
     /// (`MAX_SHAPED_FILE_BYTES`) with [`TOKEN_FILE_TOO_LARGE`]; `Off` and
-    /// `Offering` nodes allow any file size (files over 64 KiB ride an
+    /// `Offering` nodes allow any file size (files over 16 KiB ride an
     /// unshaped bulk link).
     pub const fn check_file_size(&self, size_bytes: u64) -> Result<(), &'static str> {
         if self.shaped_only && size_bytes > MAX_SHAPED_FILE_BYTES {
@@ -699,7 +699,7 @@ impl ShapingBook {
     }
 
     /// True when `link` is shaped and at least one end (this node or the peer)
-    /// is shaped-only. Chat and small files (<= 64 KiB) ride a shaped link
+    /// is shaped-only. Chat rows ride a shaped link
     /// only when this holds (CC 5.4.3).
     pub fn one_end_shaped_only(&self, link: LinkHandle) -> bool {
         let Some(l) = self.links.get(&link) else {
@@ -2729,7 +2729,7 @@ mod tests {
     }
 
     /// Catches any of the three positions (OFF, OFFERING, SHAPED-ONLY)
-    /// diverging from the ruling: shaped-only refuses files > 64 KiB by fixed
+    /// diverging from the ruling: shaped-only refuses files > 16 KiB by fixed
     /// token, holds no call, and never lets a link run unshaped even when
     /// `offers_by_default` is false or the link is not shapeable.
     #[test]
@@ -2748,7 +2748,7 @@ mod tests {
         assert_eq!(offering.check_file_size(MAX_SHAPED_FILE_BYTES + 1), Ok(()));
         assert_eq!(offering.check_call_allowed(), Ok(()));
 
-        // SHAPED-ONLY: allows files up to 64 KiB, refuses > 64 KiB by fixed
+        // SHAPED-ONLY: allows files up to 16 KiB, refuses > 16 KiB by fixed
         // token, and holds no call.
         let so = base.with_position(ShapingPosition::ShapedOnly);
         assert_eq!(so.position(), ShapingPosition::ShapedOnly);

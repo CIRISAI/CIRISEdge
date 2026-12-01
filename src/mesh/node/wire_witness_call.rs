@@ -357,6 +357,38 @@ async fn cast_full(
     shaped_only: &[usize],
     provisional_max: Option<usize>,
 ) -> Cast {
+    cast_build(
+        names,
+        prefer,
+        apart,
+        members,
+        withhold,
+        with_call,
+        shaping,
+        media_off,
+        shaped_only,
+        provisional_max,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // a test fixture's knobs
+/// [`cast_full`] with, when `bulk`, replication on the bulk link and the plane
+/// rule on at every node.
+async fn cast_build(
+    names: &[&'static str],
+    prefer: &[Option<usize>],
+    apart: &[(usize, usize)],
+    members: &[usize],
+    withhold: &[(usize, usize)],
+    with_call: &[bool],
+    shaping: bool,
+    media_off: &[usize],
+    shaped_only: &[usize],
+    provisional_max: Option<usize>,
+    bulk: bool,
+) -> Cast {
     let net = crate::mesh::link::mem::MemNet::new(61);
     let mut people = Vec::new();
     for (i, name) in names.iter().enumerate() {
@@ -448,6 +480,11 @@ async fn cast_full(
             p.shaped_only = true;
         }
         cfg.wire.media_plane = !media_off.contains(&i);
+        if bulk {
+            cfg.own_kid = crate::store_port::peer_thumbprint(&p.s.me).unwrap();
+            cfg.wire.bulk_repl = true;
+            cfg.wire.row_facts = true;
+        }
         if let Some(m) = provisional_max {
             cfg.wire.media_provisional_max = m;
         }
@@ -1783,4 +1820,81 @@ async fn node_the_mailbox_asks_the_store_through_room_of_key_and_node_member() {
         NodeStanding::Waiting(vec![WaitKind::MissingRow(RowId([1; 32]))]),
     );
     assert_eq!(mail_membership(&store, &ask).await, Membership::Unknown);
+}
+
+/// Would catch a call and bulk replication that cannot share the one plane-1
+/// link: a call holds its media over the link while file rows cross it on the
+/// bulk session. Neither starves: the call hands B at least six frames and
+/// every file row reaches B, with no row refused on either plane.
+#[tokio::test(start_paused = true)]
+async fn node_a_call_and_bulk_replication_share_the_plane_one_link() {
+    let c = cast_build(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+        true,
+        &[],
+        &[],
+        None,
+        true,
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    let (a, b) = (&c.people[0], &c.people[1]);
+    until("the identity links are shaped", 30, || async {
+        c.meshes[0].shaped_links() == 1 && c.meshes[1].shaped_links() == 1
+    })
+    .await;
+    until("the bulk session runs at both ends", 60, || async {
+        count_node(&c.meshes[0], "mesh_bulk_repl_started") >= 1
+            && count_node(&c.meshes[1], "mesh_bulk_repl_started") >= 1
+    })
+    .await;
+    for i in 0..2usize {
+        assert_eq!(
+            c.meshes[i]
+                .call()
+                .unwrap()
+                .join(join_spec(&c.people, i, &[0, 1]))
+                .await
+                .unwrap(),
+            JoinOutcome::Started
+        );
+    }
+    until("one plane-1 link at each end", 30, || async {
+        c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1
+    })
+    .await;
+    reaches(&c, 0, 1).await;
+    // File rows cross the bulk session while the call talks over the same link.
+    let rows: Vec<Vec<u8>> = (0..8)
+        .map(|n| format!("file-beside-the-call-{n}-{}", "q".repeat(1_200)).into_bytes())
+        .collect();
+    for r in &rows {
+        let (id, _) = a.s.store.ids_for(r).unwrap();
+        a.s.store.set_family_of_statement(id, "file:v1");
+        super::put(&a.s, &c.meshes[0], r).await;
+    }
+    let sa = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sa, 1, 6, 60, |f| f.stream == sa).await;
+    assert!(got.len() >= 6, "the call is not starved");
+    for r in &rows {
+        until("b holds the file row", 60, || async {
+            super::holds(&b.s, r).await
+        })
+        .await;
+    }
+    for m in &c.meshes {
+        assert_eq!(
+            m.refusal_totals().get("mesh_plane_refused_no_bulk_link"),
+            None
+        );
+        assert_eq!(m.shaped_links(), 1);
+    }
+    for m in c.meshes {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
 }

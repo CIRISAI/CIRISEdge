@@ -231,6 +231,204 @@ async fn persist_adapter_a_node_owned_in_room_stands_through_its_owner() {
     assert_eq!(a.store.room_of_key(&[9u8; 32]).await.unwrap(), None);
 }
 
+/// Would catch a file that has no path between two offering nodes on real
+/// stores: two nodes in one room, shaping offered at both, the bulk agreement
+/// answered `Ok`; an inline public file (a row and its bytes) published at one
+/// reaches the other, row by replication on the bulk lane and bytes by a pull
+/// whose blob frames ride the plane-1 link, and is opened there.
+#[tokio::test]
+async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
+    use crate::mesh::link::mem::MemNet;
+    use crate::mesh::link::LinkLayer;
+    use crate::mesh::node::tests::{shaping_on, OneHop};
+    use crate::mesh::node::Mesh;
+    use crate::mesh::wire::blob::{BlobWireConfig, PullEnd};
+    use crate::store_port::{AdoptItem, BlobId, PlanStep};
+    use ciris_persist::ask::produce::{
+        file_row, ContentFacts, FileAddress as ProduceAddress, FileBody, GroupKind, Pen, RoomVoice,
+    };
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    use sha2::{Digest, Sha256};
+
+    let net = MemNet::new(93);
+    let (a, b) = (real_node(0xe8).await, real_node(0xe9).await);
+    let mut meshes = Vec::new();
+    for (i, n) in [&a, &b].into_iter().enumerate() {
+        let layer: Arc<dyn LinkLayer> = Arc::new(OneHop {
+            inner: net.node_with_keys(
+                n.dest,
+                crate::mesh::link::PeerKeys {
+                    reticulum_x25519: n.seed,
+                    reticulum_ed25519: [n.seed[0].wrapping_add(1); 32],
+                },
+            ),
+        });
+        let mut cfg =
+            super::live_tests::mesh_config(n, layer, if i == 0 { vec![b.dest] } else { vec![] });
+        cfg.shaping = shaping_on();
+        cfg.wire.blob = Some(BlobWireConfig::default());
+        // The bulk statement is a request: a host that sends one has a signer.
+        cfg.signer = Arc::new(WitnessSigner(n.record.clone()));
+        cfg.verifier = Arc::new(WitnessVerifier);
+        meshes.push(Mesh::start(cfg).await.unwrap());
+    }
+    let (ma, mb) = (&meshes[0], &meshes[1]);
+    until(
+        "both nodes know each other and the link is shaped",
+        60,
+        || async {
+            ma.knows_peer(&PeerRef::new(&b.key))
+                && mb.knows_peer(&PeerRef::new(&a.key))
+                && ma.shaped_links() == 1
+                && mb.shaped_links() == 1
+        },
+    )
+    .await;
+    let started = |m: &crate::mesh::node::MeshHandle| {
+        m.metrics_totals()
+            .get("mesh_bulk_repl_started")
+            .copied()
+            .unwrap_or(0)
+    };
+    for _ in 0..1200 {
+        if started(ma) >= 1 && started(mb) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        started(ma) >= 1 && started(mb) >= 1,
+        "the bulk link carries replication at both ends\n{:#?}\n{:#?}",
+        ma.metrics_totals(),
+        mb.metrics_totals()
+    );
+    // The room, and an inline public file in it, made by A's own producers.
+    let (text, _gid, head) = found_room_with_head(&a, &b).await;
+    let bytes = b"an inline file between two offering nodes".to_vec();
+    let id = BlobId(Sha256::digest(&bytes).into());
+    let (kid, iss) = signer_identity(&a.signer).await.expect("identity");
+    let pen = Pen { kid, iss };
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+    let facts = ContentFacts {
+        kind: GroupKind::Community,
+        group: &text,
+        head: &head.0,
+        prev: None,
+        further_prev: &[],
+        answers: None,
+        voice: RoomVoice::Public,
+        asserted_at_ms: now_ms(),
+    };
+    let body = FileBody::Public {
+        format: "application/octet-stream",
+        name: "inline.bin",
+        codec: None,
+    };
+    let draft = file_row(
+        &pen,
+        ProduceAddress::Digest(&digest),
+        bytes.len() as u64,
+        &body,
+        &facts,
+    )
+    .expect("a file row");
+    let statement = a.store.engine.sign_draft(&draft).await.expect("signed");
+    let (_, row) = a
+        .store
+        .id_of(&statement)
+        .await
+        .unwrap()
+        .expect("a row statement");
+    assert_eq!(
+        a.store.put(Arc::from(&statement[..]), None).await.unwrap(),
+        crate::store_port::PutOutcome::Admitted
+    );
+    let item = AdoptItem {
+        id,
+        bytes: Arc::from(&bytes[..]),
+        from: PeerRef::new("urn:test:sender"),
+    };
+    a.store.adopt_blobs(&row, &[item]).await.unwrap();
+    mesh_changed(ma);
+    // The row reaches B by replication (a file row is the bulk lane's).
+    until("b holds the file row", 60, || async {
+        matches!(b.store.blob_plan(&row).await, Ok(PlanStep::Ready(_)))
+    })
+    .await;
+    // The bytes: B pulls them from A over the plane-1 link.
+    let pull = mb
+        .blobs()
+        .expect("the blob plane is on")
+        .pull(row, None)
+        .await
+        .expect("B's pull starts");
+    let end = tokio::time::timeout(Duration::from_mins(1), pull.done())
+        .await
+        .expect("the pull ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(
+        &*b.store.get_blob(&id).await.unwrap().expect("held"),
+        &bytes[..]
+    );
+    for m in &meshes {
+        assert_eq!(
+            m.refusal_totals().get("mesh_wire_shape_never_shaped"),
+            None,
+            "no blob frame was offered to the shaped link"
+        );
+        // The pull found its holder without `holders_of` (which the adapter
+        // answers Unavailable): the linked peer the row's audience allows.
+        assert_eq!(
+            m.metrics_totals().get("blob_no_candidate_holder"),
+            None,
+            "a candidate holder was found"
+        );
+    }
+    for m in meshes {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// A request signer for this witness: a keyed digest over the node's own key
+/// record (the proof scheme is the host's; the node only carries it).
+struct WitnessSigner(Vec<u8>);
+
+fn witness_proof(key: &[u8], preimage: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"witness-sig");
+    h.update(key);
+    h.update(preimage);
+    h.finalize().to_vec()
+}
+
+impl crate::mesh::node::RequestSigner for WitnessSigner {
+    fn sign(&self, preimage: &[u8]) -> Result<Vec<u8>, &'static str> {
+        Ok(witness_proof(&self.0, preimage))
+    }
+}
+
+struct WitnessVerifier;
+
+impl crate::mesh::request::ProofVerifier for WitnessVerifier {
+    fn verify(
+        &self,
+        key_record: &[u8],
+        preimage: &[u8],
+        proof: &[u8],
+    ) -> Result<String, &'static str> {
+        if proof == witness_proof(key_record, preimage) {
+            Ok(hex::encode(&key_record[..key_record.len().min(16)]))
+        } else {
+            Err("bad proof")
+        }
+    }
+}
+
+fn mesh_changed(m: &crate::mesh::node::MeshHandle) {
+    m.store_changed();
+}
+
 /// The call's binding signer over the engine's own composite signer.
 struct LocalBinding(Arc<ciris_persist::signing::LocalSigner>);
 
