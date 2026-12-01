@@ -94,12 +94,19 @@ use super::wire::hidden::{HeldKey, Hidden, HiddenReport, HiddenResolve};
 use super::wire::mailbox::{
     MailHost, MailInput, MailWire, SenderOf as MailSenderOf, MAIL_CONSUMER,
 };
+use super::wire::onion::{
+    exit as onion_exit, fetch_relays as fetch_onion_relays, AnonymousRefusal, OnionConfig, OnionIn,
+    OnionOut, OnionWire, TierInput,
+};
 use super::wire::pacer::{LinkPacers, PacerConfig, PacerStats};
 use super::wire::pairing::{PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent};
 use super::wire::rooms::{RoomsOut, RoomsWire, RoomsWireConfig};
 use super::wire::shaper::{SeedFn as ShapeSeedFn, ShapeInput, ShapeOut, ShapeWire};
 use crate::blob::wire::piece_max as blob_piece_max;
 use crate::blob::{LinkFacts, RoomRef};
+use crate::onion::carriage::Carry;
+use crate::onion::hop_key::OwnHopKey;
+use crate::onion::liveness::LivenessEvidence;
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::{
     ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId,
@@ -166,6 +173,9 @@ pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
 /// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
 pub const JOIN_REQUEST_KIND: u32 = 2;
 const MAIL_CMDS: usize = 256;
+const ONION_QUEUE: usize = 256;
+/// How often the relay set is read again.
+const ONION_FETCH_EVERY: Duration = Duration::from_secs(30);
 /// Accord items one link may have waiting for its worker (the window's own
 /// bound is smaller).
 const ACCORD_INTAKE_QUEUE: usize = 256;
@@ -350,6 +360,10 @@ pub struct MeshConfig {
     /// calls to a peer over a shaped link are refused; A/V on a separate
     /// unshaped link comes in a later release.
     pub shaping: Option<ShapingPolicy>,
+    /// The anonymous tier on this node: relaying (when it holds a valid hop
+    /// key, [`NodeLinkKeys::onion_hop`]) and, only in anonymous mode, sending.
+    /// `None`: no relaying, no sending, and a `CONP` frame is refused by name.
+    pub onion: Option<OnionConfig>,
 }
 
 /// Every refusal of the runtime. [`Self::token`] is the telemetry name.
@@ -403,6 +417,10 @@ pub enum MeshError {
     /// The rooms' sealed key state could not be opened.
     #[error("mesh node: room state could not be opened: {0}")]
     RoomsOpen(String),
+    /// The node's onion hop key is not a valid hop key (it must be its own
+    /// X-Wing key, different from the transit key).
+    #[error("mesh node: the onion hop key is not valid")]
+    OnionHopKey,
     /// The layer's idle timeout does not cover replication's longest quiet
     /// interval.
     #[error("mesh node: the layer's idle timeout is shorter than replication's quiet interval")]
@@ -432,6 +450,7 @@ impl MeshError {
             Self::Timeout => "mesh_node_timeout",
             Self::Shutdown => "mesh_node_shutdown",
             Self::RoomsOpen(_) => "mesh_node_rooms_open",
+            Self::OnionHopKey => "mesh_node_onion_hop_key",
             Self::ConsumerExists => "mesh_node_consumer_exists",
             Self::IdleTimeoutTooShort => "mesh_node_idle_timeout_too_short",
         }
@@ -580,6 +599,8 @@ struct Shared {
     hidden: Option<Arc<Hidden>>,
     mail_cmd: mpsc::Sender<MailInput>,
     shape_tx: Option<mpsc::Sender<ShapeCmd>>,
+    onion: Option<Mutex<OnionWire>>,
+    onion_tx: Option<mpsc::Sender<OnionMsg>>,
     shaped: Mutex<std::collections::HashSet<LinkHandle>>,
     media_plane: bool,
     planes: PlaneClaims,
@@ -705,7 +726,7 @@ impl Mesh {
             layer,
             me,
             own_kid,
-            link_keys,
+            mut link_keys,
             prefer,
             mut dialer,
             driver,
@@ -721,6 +742,7 @@ impl Mesh {
             owned,
             mail_opt_out,
             shaping,
+            onion,
             layer_idle_timeout,
         } = cfg;
         if let Some(idle) = layer_idle_timeout {
@@ -730,6 +752,13 @@ impl Mesh {
         }
         let own_policy = link_keys.own_route;
         let static_key = link_keys.transit.resolve()?;
+        let onion_hop = match link_keys.onion_hop.take() {
+            Some(src) => Some(
+                OwnHopKey::resolve(src, &static_key.public())
+                    .map_err(|_| MeshError::OnionHopKey)?,
+            ),
+            None => None,
+        };
         let own_destination = layer.own_destination();
         let route = match store.node_route(&me, clock.wall_ms()).await? {
             RouteAnswer::Usable { route, .. } => Some(route),
@@ -793,6 +822,20 @@ impl Mesh {
             }
             None => (None, None),
         };
+        let (onion_wire, onion_tx, onion_rx, bare_tx, bare_rx) = match onion {
+            Some(cfg) => {
+                let (t, r) = mpsc::channel::<OnionMsg>(ONION_QUEUE);
+                let (bt, br) = mpsc::channel::<(LinkHandle, Vec<u8>)>(ONION_QUEUE);
+                (
+                    Some(OnionWire::new(me.clone(), cfg, onion_hop)),
+                    Some(t),
+                    Some(r),
+                    Some(bt),
+                    Some(br),
+                )
+            }
+            None => (None, None, None, None, None),
+        };
         let (mail_cmd, mail_cmd_rx) = mpsc::channel::<MailInput>(MAIL_CMDS);
         let prefer_for_mail = prefer.clone();
         let host_counters = Arc::clone(&driver.counters);
@@ -853,6 +896,8 @@ impl Mesh {
             hidden: wire.hidden.clone(),
             mail_cmd,
             shape_tx: shape_tx.clone(),
+            onion: onion_wire.map(Mutex::new),
+            onion_tx: onion_tx.clone(),
             shaped: Mutex::new(std::collections::HashSet::new()),
             media_plane: wire.media_plane,
             planes: Arc::new(Mutex::new(HashMap::new())),
@@ -909,6 +954,7 @@ impl Mesh {
                 anchors: Some(super::peer::AnchorSink(Arc::clone(&sh.anchors))),
                 shape: shape_tx.clone().map(super::peer::ShapeSink),
                 planes: Some(Arc::clone(&sh.planes)),
+                onion: bare_tx.map(super::peer::OnionSink),
                 pacing: Some(super::peer::Pacing {
                     pacers: Arc::clone(&sh.pacers),
                     routes: Arc::clone(&sh.pace_routes),
@@ -1002,6 +1048,10 @@ impl Mesh {
                     }
                 });
             }
+        }
+        // HOOKUP onion: the one task that owns the tier's wire.
+        if let (Some(rx), Some(bare)) = (onion_rx, bare_rx) {
+            sh.spawn(onion_loop(Arc::clone(&sh), rx, bare, shutdown_rx.clone()));
         }
         // HOOKUP shaper: the one task that owns the book and the shapers. Built
         // only when the host passed a policy.
@@ -1392,6 +1442,144 @@ async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     }
 }
 
+/// What the onion task is told.
+#[derive(Debug)]
+enum OnionMsg {
+    /// A `CONP` frame, from a shaped link's cell (`shaped`) or bare.
+    Frame {
+        link: LinkHandle,
+        shaped: bool,
+        bytes: Vec<u8>,
+    },
+    /// Send a payload through the tier.
+    Submit { payload: Vec<u8>, carry: Carry },
+    /// A shaped link came up to this peer.
+    Evidence { peer: PeerRef },
+}
+
+/// The one task that owns the onion wire's inputs: frames, the host's sends,
+/// liveness evidence, the relay set read each period and the timer for the
+/// packets held out their mixing delay. Outputs are carried out here, never
+/// under the wire's lock.
+async fn onion_loop(
+    sh: Arc<Shared>,
+    mut cmds: mpsc::Receiver<OnionMsg>,
+    mut bare: mpsc::Receiver<(LinkHandle, Vec<u8>)>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut fetch = tokio::time::interval(ONION_FETCH_EVERY);
+    fetch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let Some(wire) = sh.onion.as_ref() else {
+            return;
+        };
+        let wake = wire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next_wake();
+        let now = onion_now(&sh);
+        let sleep = wake.map_or(Duration::from_millis(500), |at| {
+            Duration::from_millis(at.saturating_sub(now))
+        });
+        let outs = tokio::select! {
+            m = cmds.recv() => match m {
+                Some(OnionMsg::Frame { link, shaped, bytes }) => {
+                    let _ = link;
+                    onion_on(&sh, OnionIn::Frame { from: link, shaped, frame: &bytes, now_ms: onion_now(&sh) })
+                }
+                Some(OnionMsg::Submit { payload, carry }) => {
+                    onion_on(&sh, OnionIn::Submit { payload: &payload, carry, now_ms: onion_now(&sh) })
+                }
+                Some(OnionMsg::Evidence { peer }) => onion_on(
+                    &sh,
+                    OnionIn::Evidence {
+                        relay: peer,
+                        kind: LivenessEvidence::ShapedLinkUp,
+                        now_ms: onion_now(&sh),
+                    },
+                ),
+                None => return,
+            },
+            b = bare.recv() => match b {
+                Some((link, bytes)) => onion_on(
+                    &sh,
+                    OnionIn::Frame { from: link, shaped: false, frame: &bytes, now_ms: onion_now(&sh) },
+                ),
+                None => return,
+            },
+            _ = fetch.tick() => {
+                let ev = fetch_onion_relays(sh.store.as_ref(), onion_now(&sh)).await;
+                onion_on(&sh, ev)
+            }
+            () = tokio::time::sleep(sleep) => onion_on(&sh, OnionIn::Tick { now_ms: onion_now(&sh) }),
+            () = wait_true(&mut shutdown) => return,
+        };
+        onion_carry_out(&sh, outs).await;
+    }
+}
+
+fn onion_now(sh: &Shared) -> u64 {
+    u64::try_from(sh.clock.wall_ms()).unwrap_or(0)
+}
+
+fn onion_on(sh: &Shared, ev: OnionIn<'_>) -> Vec<OnionOut> {
+    match sh.onion.as_ref() {
+        Some(w) => w
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on(ev),
+        None => Vec::new(),
+    }
+}
+
+/// Carry out what the onion wire asked for.
+async fn onion_carry_out(sh: &Arc<Shared>, outs: Vec<OnionOut>) {
+    for o in outs {
+        match o {
+            OnionOut::Count { token } => sh.rec.count(token, Scope::Node),
+            OnionOut::Exit { payload } => {
+                let token = onion_exit(sh.store.as_ref(), &payload).await;
+                sh.rec.count(token, Scope::Node);
+            }
+            OnionOut::SendShaped {
+                next_dest,
+                frame,
+                own,
+            } => {
+                // The shaped identity link to that node, never any other.
+                let link = {
+                    let shaped = sh
+                        .shaped
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    sh.lock()
+                        .links
+                        .iter()
+                        .find(|(l, i)| {
+                            i.plane == 0 && i.destination == Some(next_dest) && shaped.contains(l)
+                        })
+                        .map(|(l, _)| *l)
+                };
+                match (link, &sh.shape_tx) {
+                    (Some(link), Some(tx)) => {
+                        if tx.try_send(ShapeCmd::EnqueueOnion { link, frame }).is_err() {
+                            sh.rec.count("onion_shape_queue_full", Scope::Link(link));
+                        }
+                    }
+                    _ => sh.rec.count(
+                        if own {
+                            crate::onion::tokens::FIRST_HOP_UNSHAPED
+                        } else {
+                            crate::onion::tokens::NEXT_HOP_UNROUTABLE
+                        },
+                        Scope::Node,
+                    ),
+                }
+            }
+        }
+    }
+}
+
 /// A fresh 32-byte seed from the OS.
 fn os_seed() -> [u8; 32] {
     let mut b = [0u8; 32];
@@ -1446,6 +1634,9 @@ async fn shape_loop(
                             q.push_back(frame);
                         }
                         None
+                    }
+                    ShapeCmd::EnqueueOnion { link, frame } => {
+                        Some(ShapeInput::EnqueueOnion { link, frame })
                     }
                     ShapeCmd::DirectLost { link } => Some(ShapeInput::DirectLost { link }),
                     ShapeCmd::Closed { link } => {
@@ -1546,6 +1737,15 @@ fn apply_shape(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(link);
+                    // HOOKUP onion: a shaped link up to a peer is liveness
+                    // evidence for it, if it is a relay.
+                    let peer = sh.lock().links.get(&link).and_then(|i| match &i.state {
+                        LinkState::Attributed { peer } => Some(peer.clone()),
+                        _ => None,
+                    });
+                    if let (Some(tx), Some(peer)) = (&sh.onion_tx, peer) {
+                        let _ = tx.try_send(OnionMsg::Evidence { peer });
+                    }
                 }
                 send_shape(sh, routes, link, ShapeToLink::Release { shaped });
             }
@@ -1564,6 +1764,23 @@ fn apply_shape(
                 }
             }
             ShapeOut::Count { token } => sh.rec.count(token, Scope::Node),
+            // HOOKUP onion: a CONP frame out of a shaped link's cell.
+            ShapeOut::DeliverOnion { link, frame } => {
+                if let Some(tx) = &sh.onion_tx {
+                    if tx
+                        .try_send(OnionMsg::Frame {
+                            link,
+                            shaped: true,
+                            bytes: frame,
+                        })
+                        .is_err()
+                    {
+                        sh.rec.count("onion_intake_full", Scope::Link(link));
+                    }
+                } else {
+                    sh.rec.count("onion_unshaped_link", Scope::Link(link));
+                }
+            }
         }
     }
 }
@@ -3719,6 +3936,89 @@ impl MeshHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// Send a payload through the anonymous tier. Refused unless anonymous
+    /// mode is on and the tier is up on this node's own deal.
+    ///
+    /// # Errors
+    /// The token it is refused under: `onion_not_configured`,
+    /// `onion_tier_not_opted_in`, or the tier's floor and liveness tokens.
+    pub fn onion_submit(&self, payload: Vec<u8>, carry: Carry) -> Result<(), &'static str> {
+        let (Some(w), Some(tx)) = (&self.sh.onion, &self.sh.onion_tx) else {
+            return Err("onion_not_configured");
+        };
+        let now = onion_now(&self.sh);
+        {
+            let mut g = w.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !g.is_anonymous() {
+                return Err(crate::onion::tokens::NOT_OPTED_IN);
+            }
+            if let Some(t) = g.tier_input(now).unavailable() {
+                return Err(t);
+            }
+        }
+        tx.try_send(OnionMsg::Submit { payload, carry })
+            .map_err(|_| "onion_intake_full")
+    }
+
+    /// The tier's availability on this node's own deal and liveness now: the
+    /// per-layer relay counts and whether liveness holds. `None` without an
+    /// onion config.
+    #[must_use]
+    pub fn onion_tier(&self) -> Option<TierInput> {
+        let w = self.sh.onion.as_ref()?;
+        let now = onion_now(&self.sh);
+        Some(
+            w.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tier_input(now),
+        )
+    }
+
+    /// Enable anonymous mode: refused below the floor or without liveness,
+    /// with the token, the served string and the per-layer counts, and
+    /// nothing changes. On success the node holds no call.
+    ///
+    /// # Errors
+    /// [`AnonymousRefusal`] (`Err` with the string `onion_not_configured` in
+    /// its token when there is no onion config).
+    pub fn onion_enable_anonymous(&self) -> Result<&'static str, AnonymousRefusal> {
+        let Some(w) = self.sh.onion.as_ref() else {
+            return Err(AnonymousRefusal {
+                token: "onion_not_configured",
+                served: crate::onion::tokens::UNAVAILABLE_SERVED,
+                relays_per_layer: [0; 3],
+            });
+        };
+        let now = onion_now(&self.sh);
+        let r = {
+            let mut g = w.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tier = g.tier_input(now);
+            g.enable_anonymous_mode(&tier)
+        };
+        match &r {
+            Ok(_) => {
+                if let Some(c) = self.sh.call.get() {
+                    c.refuse_calls(crate::onion::tokens::ANONYMOUS_NO_MEDIA);
+                }
+            }
+            Err(a) => self.sh.rec.count(a.token, Scope::Node),
+        }
+        r
+    }
+
+    /// The 1,216 bytes this node's route row carries as
+    /// `onion_hop_xwing_pubkey`, if it holds a hop key. The host builds the
+    /// row; edge never does.
+    #[must_use]
+    pub fn onion_hop_key(&self) -> Option<[u8; 1216]> {
+        self.sh
+            .onion
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hop_key_bytes()
     }
 
     /// How many media-plane links this node holds now.

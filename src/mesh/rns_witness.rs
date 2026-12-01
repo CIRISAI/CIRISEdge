@@ -224,6 +224,7 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
         owned: false,
         mail_opt_out: false,
         shaping: None,
+        onion: None,
         layer_idle_timeout: None,
     }
 }

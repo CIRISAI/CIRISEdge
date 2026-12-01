@@ -1160,6 +1160,7 @@ fn mesh_config(
         owned: false,
         mail_opt_out: false,
         shaping: None,
+        onion: None,
         layer_idle_timeout: None,
     }
 }

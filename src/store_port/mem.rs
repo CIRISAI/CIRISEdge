@@ -21,9 +21,9 @@ use super::HelloSet;
 use super::{
     AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
     ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow,
-    NodeAtAnswer, NodeRoute, ObjectId, OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published,
-    PutOutcome, ReadAnswer, RefusalName, RouteAnswer, RowId, Statement, StatementId, StorePort,
-    WaitKind, WriteOutcome,
+    NodeAtAnswer, NodeRoute, ObjectId, OnionRelayFacts, OwnerOutcome, Page, PeerRef, PlanStep,
+    PortError, Published, PutOutcome, ReadAnswer, RefusalName, RouteAnswer, RowId, Statement,
+    StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -121,6 +121,8 @@ struct Inner {
     refuse_fns: Vec<RefuseFn>,
     audience_fns: Vec<AudienceFn>,
     shows: HashMap<PeerRef, Result<MayShow, PortError>>,
+    onion_relays: Option<Vec<OnionRelayFacts>>,
+    onion_exits: Vec<Vec<u8>>,
     counters: Counters,
     blob: blob::BlobState,
     anchor: AnchorScript,
@@ -415,6 +417,8 @@ impl MemStore {
                 refuse_fns: Vec::new(),
                 audience_fns: Vec::new(),
                 shows: HashMap::new(),
+                onion_relays: None,
+                onion_exits: Vec::new(),
                 counters: Counters::default(),
                 blob: blob::BlobState::default(),
                 anchor: AnchorScript::default(),
@@ -696,6 +700,17 @@ impl MemStore {
             .unwrap_or_default()
     }
 
+    /// Program the onion relay set the store answers. Until set, the verb is a
+    /// wait (`Unavailable`), as on the real adapter.
+    pub fn set_onion_relays(&self, facts: Vec<OnionRelayFacts>) {
+        self.lock().onion_relays = Some(facts);
+    }
+
+    /// The publications the final hop handed to the store, in order.
+    pub fn onion_exits(&self) -> Vec<Vec<u8>> {
+        self.lock().onion_exits.clone()
+    }
+
     /// Program what the store answers to `may_show_address` for `peer`. A peer
     /// never set is answered `No`: the safe default, never `Yes`.
     pub fn set_may_show(&self, peer: PeerRef, answer: MayShow) {
@@ -836,6 +851,18 @@ impl StorePort for MemStore {
                 MayReceive::No(RefusalName::new("not-in-audience"))
             }
         })
+    }
+
+    async fn onion_relays(&self, _at_ms: i64) -> Result<Vec<OnionRelayFacts>, PortError> {
+        self.lock()
+            .onion_relays
+            .clone()
+            .ok_or_else(|| PortError::Unavailable("onion_relays not programmed".to_owned()))
+    }
+
+    async fn onion_exit(&self, payload: &[u8]) -> Result<PutOutcome, PortError> {
+        self.lock().onion_exits.push(payload.to_vec());
+        Ok(PutOutcome::Admitted)
     }
 
     async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError> {

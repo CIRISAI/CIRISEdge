@@ -227,6 +227,7 @@ fn config_scaled(
         owned: false,
         mail_opt_out: false,
         shaping: None,
+        onion: None,
         layer_idle_timeout: None,
     }
 }
@@ -1558,6 +1559,8 @@ async fn node_a_join_request_on_an_attributed_link_is_held_until_confirm() {
 mod wire_witness_blob_direct;
 #[path = "wire_witness_call.rs"]
 mod wire_witness_call;
+#[path = "wire_witness_onion.rs"]
+mod wire_witness_onion;
 #[path = "wire_witness_pacer_pairing.rs"]
 mod wire_witness_pacer_pairing;
 
