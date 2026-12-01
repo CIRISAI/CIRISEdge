@@ -2602,7 +2602,9 @@ impl LinkTask {
             let link = self.link;
             g.step(|_| AdmitEvent::Closed { link });
         }
-        if self.frames_in.is_none() {
+        // Only an identity-plane dial that ends before keying tells the dial
+        // policy its raw link is over: a media dial is not the policy's.
+        if self.frames_in.is_none() && self.session.plane() == PLANE_IDENTITY {
             if let (Some(destination), Some(tx)) = (self.dialled, &self.notes) {
                 let _ = tx.try_send(LinkNote::RawClosed { destination });
             }

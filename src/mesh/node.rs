@@ -109,8 +109,8 @@ use crate::onion::hop_key::OwnHopKey;
 use crate::onion::liveness::LivenessEvidence;
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::{
-    ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RoomMember, RouteAnswer,
-    RowId, StorePort,
+    ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId,
+    StorePort,
 };
 
 /// Count: a frame for replication was dropped because its task is behind.
@@ -609,6 +609,9 @@ struct Shared {
     onion: Option<Mutex<OnionWire>>,
     onion_tx: Option<mpsc::Sender<OnionMsg>>,
     shaped: Mutex<std::collections::HashSet<LinkHandle>>,
+    /// Each link's agreed shaped rate (bytes per second), for its replication
+    /// session: `None` while the link is unshaped.
+    link_rates: Mutex<HashMap<LinkHandle, watch::Sender<Option<u32>>>>,
     /// Shaped links whose peer asked for shaping (it is shaped-only): the
     /// peer holds no call.
     peer_shaped_only: Mutex<std::collections::HashSet<LinkHandle>>,
@@ -643,6 +646,32 @@ struct Shared {
 }
 
 impl Shared {
+    /// A shaped link closed: its shaped mark, rate and peer flag go.
+    fn forget_shaped(&self, link: LinkHandle) {
+        self.shaped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&link);
+        self.link_rates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&link);
+        self.peer_shaped_only
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&link);
+    }
+
+    /// The sender of a link's agreed shaped rate, made on first use.
+    fn link_rate_tx(&self, link: LinkHandle) -> watch::Sender<Option<u32>> {
+        self.link_rates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(link)
+            .or_insert_with(|| watch::channel(None).0)
+            .clone()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
             .lock()
@@ -911,6 +940,7 @@ impl Mesh {
             onion: onion_wire.map(Mutex::new),
             onion_tx: onion_tx.clone(),
             shaped: Mutex::new(std::collections::HashSet::new()),
+            link_rates: Mutex::new(HashMap::new()),
             peer_shaped_only: Mutex::new(std::collections::HashSet::new()),
             media_plane: wire.media_plane,
             media_provisional_max: wire.media_provisional_max,
@@ -1657,14 +1687,7 @@ async fn shape_loop(
                     ShapeCmd::Closed { link } => {
                         routes.remove(&link);
                         pending.remove(&link);
-                        sh.shaped
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&link);
-                        sh.peer_shaped_only
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&link);
+                        sh.forget_shaped(link);
                         Some(ShapeInput::Closed { link })
                     }
                 },
@@ -1751,8 +1774,9 @@ fn apply_shape(
                 sh.rec.count("mesh_shape_referral_skipped", Scope::Node);
                 send_shape(sh, routes, link, ShapeToLink::Control(then));
             }
-            ShapeOut::Release { link, shaped } => {
+            ShapeOut::Release { link, shaped, rate } => {
                 if shaped {
+                    sh.link_rate_tx(link).send_replace(rate);
                     sh.shaped
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2345,7 +2369,10 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
 /// shaped.
 fn note_peer_shaped_only(sh: &Shared, wire: &ShapeWire, outs: &[ShapeOut]) {
     for o in outs {
-        if let ShapeOut::Release { link, shaped: true } = o {
+        if let ShapeOut::Release {
+            link, shaped: true, ..
+        } = o
+        {
             if wire.peer_shaped_only(*link) {
                 sh.peer_shaped_only
                     .lock()
@@ -2390,19 +2417,19 @@ async fn media_caller_standing(
         Ok(MayShow::No) => return Standing::No,
         Ok(MayShow::Waiting(_)) | Err(_) => {}
     }
-    let (Some(group), Some(key)) = (
-        room.and_then(|r| crate::store_port::room_group_id(r)),
-        crate::store_port::peer_thumbprint(peer),
-    ) else {
-        return Standing::Wait;
-    };
-    match sh.store.room_member(&group, &key).await {
-        Ok(RoomMember::Member { .. }) => {
+    // The running call's roster decides, as it does at the responder: a peer
+    // on it has standing for this call's media link, one not on it has none.
+    // The store's `room_member` is never asked with a node key here: in a
+    // private room the members are room keys, and a node stands in the room
+    // only through an in-room binding.
+    let _ = room;
+    match sh.call.get().map(|c| c.roster_state(peer)) {
+        Some(RosterState::OnRoster) => {
             sh.rec.count("mesh_media_standing_room_member", Scope::Node);
             Standing::Yes
         }
-        Ok(RoomMember::NotMember) => Standing::No,
-        Ok(RoomMember::Waiting(_)) | Err(_) => Standing::Wait,
+        Some(RosterState::NotOnRoster) => Standing::No,
+        Some(RosterState::NoCall) | None => Standing::Wait,
     }
 }
 
@@ -2482,22 +2509,41 @@ fn media_provisional(sh: &Arc<Shared>, link: LinkHandle, peer: &PeerRef) -> Opti
     let has_identity = sh.lock().links.values().any(|i| {
         i.plane == 0 && matches!(&i.state, LinkState::Attributed { peer: p } if p == peer)
     });
-    if !has_identity {
-        return Some("mesh_media_refused_no_identity_link");
-    }
     let mut prov = sh
         .provisional
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if prov.values().any(|p| p == peer) {
-        return Some("mesh_media_refused_provisional_peer");
+    let refused = provisional_refusal(
+        has_identity,
+        prov.values().any(|p| p == peer),
+        prov.len(),
+        sh.media_provisional_max,
+    );
+    if refused.is_none() {
+        prov.insert(link, peer.clone());
+        sh.rec.count("mesh_media_open_provisional", Scope::Node);
     }
-    if prov.len() >= sh.media_provisional_max {
-        return Some("mesh_media_refused_provisional_full");
+    refused
+}
+
+/// The three refusals of a provisional media link, in order: no attributed
+/// identity link from the peer; the peer already holds a provisional link;
+/// `max` provisional links already held.
+pub(crate) fn provisional_refusal(
+    has_identity_link: bool,
+    peer_already_held: bool,
+    held: usize,
+    max: usize,
+) -> Option<&'static str> {
+    if !has_identity_link {
+        Some("mesh_media_refused_no_identity_link")
+    } else if peer_already_held {
+        Some("mesh_media_refused_provisional_peer")
+    } else if held >= max {
+        Some("mesh_media_refused_provisional_full")
+    } else {
+        None
     }
-    prov.insert(link, peer.clone());
-    sh.rec.count("mesh_media_open_provisional", Scope::Node);
-    None
 }
 
 /// Why a bulk-plane link is refused at open, if it is: a stable token.
@@ -3059,6 +3105,7 @@ fn start_replication(
         // The driver's counts carry this peer; the host's own counters get
         // them too.
         let mut dcfg = sh2.driver_cfg.clone();
+        dcfg.link_rate = Some(sh2.link_rate_tx(link).subscribe());
         let (rec, host, scope) = (
             Arc::clone(&sh2.rec),
             Arc::clone(&sh2.host_counters),

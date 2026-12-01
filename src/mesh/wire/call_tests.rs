@@ -826,3 +826,113 @@ async fn a_link_attributed_after_the_start_joins_the_call_and_a_stranger_does_no
         CallWireError::NoCall
     );
 }
+
+// ---------------------------------------------- a member holding two links
+
+/// Would catch a member dropped from the call when its OLDER link closes while a
+/// newer one carries the call: the member stays, and still hears.
+#[tokio::test(start_paused = true)]
+async fn closing_the_older_of_two_links_to_a_member_keeps_the_member_in_the_call() {
+    let mut w = World::new(&["alice", "bob"], &[]).await;
+    w.connect(0, 1).await;
+    let first = (w.ends[&(0, 1)].link, w.ends[&(1, 0)].link);
+    w.join_all().await;
+    w.connect(0, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.nodes[0].wire.on_link_closed(first.0);
+    w.nodes[1].wire.on_link_closed(first.1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")],
+        "bob is still linked"
+    );
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "a", 6).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("a", 0..6));
+}
+
+/// Would catch a member dropped for good when the link the call is using
+/// closes first while an older link to it is still held: the older link is
+/// announced in its place and the member keeps hearing.
+#[tokio::test(start_paused = true)]
+async fn closing_the_link_in_use_hands_the_member_to_its_other_link() {
+    let mut w = World::new(&["alice", "bob"], &[]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    w.connect(0, 1).await;
+    let second = (w.ends[&(0, 1)].link, w.ends[&(1, 0)].link);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.nodes[0].wire.on_link_closed(second.0);
+    w.nodes[1].wire.on_link_closed(second.1);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")],
+        "bob is still linked, over the older link"
+    );
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "a", 6).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("a", 0..6));
+}
+
+/// Would catch a call that mis-attributes a member after the roster shifts its
+/// index: the member with the lowest index leaves, the other two shift down,
+/// and what one of them publishes is still heard by the other, attributed to it.
+#[tokio::test(start_paused = true)]
+async fn a_member_whose_index_shifted_is_still_attributed_to_it() {
+    let mut w = World::new(&["alice", "bob", "carol"], &[]).await;
+    w.connect(0, 1).await;
+    w.connect(0, 2).await;
+    w.connect(1, 2).await;
+    w.join_all().await;
+    // The member at index 0 (the lowest thumbprint) leaves the roster.
+    let low = w
+        .roster
+        .members
+        .iter()
+        .min_by_key(|m| m.thumbprint)
+        .unwrap()
+        .peer
+        .clone();
+    let rest: Vec<usize> = (0..3)
+        .filter(|i| PeerRef::new(w.nodes[*i].name) != low)
+        .collect();
+    let v2 = Roster {
+        version: 2,
+        members: w
+            .roster
+            .members
+            .iter()
+            .filter(|m| m.peer != low)
+            .cloned()
+            .collect(),
+    };
+    for &i in &rest {
+        w.nodes[i].wire.call_roster_changed(v2.clone()).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (x, y) = (rest[0], rest[1]);
+    let sy = w.publish(y).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    w.talk(y, sy, "y", 6).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let got = drain(&w.nodes[x].wire).await;
+    assert!(
+        got.len() >= 6,
+        "{} frames; reach {:?}; counts {:?}",
+        got.len(),
+        w.nodes[x].wire.call_reach().await,
+        (
+            w.nodes[x].wire.call_counters(),
+            w.nodes[y].wire.call_counters()
+        )
+    );
+    assert!(got
+        .iter()
+        .all(|f| f.publisher == PeerRef::new(w.nodes[y].name)));
+}

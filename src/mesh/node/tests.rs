@@ -172,6 +172,7 @@ fn fast_scaled(k: u64) -> ReplicateConfig {
 
 fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
     DriverConfig {
+        link_rate: None,
         replicate,
         tick_ms,
         store_retry_ms: 2,
@@ -2024,4 +2025,38 @@ async fn node_a_wake_alone_sends_rows_withheld_when_the_audience_widens_with_no_
     }
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// A provisional media link is kept only with an attributed identity link,
+/// once per peer, and within the bound; the refusals come in that order.
+#[test]
+fn provisional_media_refusals_are_three_and_ordered() {
+    use super::provisional_refusal as r;
+    assert_eq!(r(true, false, 0, 8), None);
+    assert_eq!(r(true, false, 7, 8), None, "one below the bound is kept");
+    assert_eq!(
+        r(false, false, 0, 8),
+        Some("mesh_media_refused_no_identity_link")
+    );
+    assert_eq!(
+        r(true, true, 0, 8),
+        Some("mesh_media_refused_provisional_peer")
+    );
+    assert_eq!(
+        r(true, false, 8, 8),
+        Some("mesh_media_refused_provisional_full")
+    );
+    // Over several at once the first of the three names it.
+    assert_eq!(
+        r(false, true, 9, 8),
+        Some("mesh_media_refused_no_identity_link")
+    );
+    assert_eq!(
+        r(true, true, 9, 8),
+        Some("mesh_media_refused_provisional_peer")
+    );
+    assert_eq!(
+        r(true, false, 1, 0),
+        Some("mesh_media_refused_provisional_full")
+    );
 }

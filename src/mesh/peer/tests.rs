@@ -2054,3 +2054,64 @@ async fn peer_a_bare_onion_frame_is_handed_to_the_onion_wire_and_the_link_stays_
     p.feed(Side::B, SessionEvent::Message(&m)).await;
     assert_eq!(delivered(&p, Side::B), vec![(Some(a.me.clone()), have())]);
 }
+
+/// Would catch a media dial that closes before keying telling the dial policy
+/// its identity dial is over: the dialled destination is claimed for the media
+/// plane, the raw link closes at once, and no `RawClosed` note is sent; the
+/// same close of an identity dial does send one.
+#[tokio::test]
+async fn peer_only_an_identity_dial_that_closes_before_keying_sends_raw_closed() {
+    for (media, expect_note) in [(true, false), (false, true)] {
+        let net = MemNet::new(77);
+        let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+        learn(&a, &b);
+        learn(&b, &a);
+        let layer = net.node(a.dest);
+        let _other = net.node(b.dest);
+        let (tx, _ups) = mpsc::channel(8);
+        let (note_tx, mut notes) = mpsc::channel(8);
+        let claims: PlaneClaims = Arc::default();
+        if media {
+            claims.lock().unwrap().insert(b.dest, PLANE_MEDIA);
+        }
+        let l: Arc<dyn LinkLayer> = layer.clone();
+        let st: Arc<dyn StorePort> = a.store.clone();
+        tokio::spawn(run_links_full(
+            a.ident.clone(),
+            l,
+            st,
+            tx,
+            SessionConfig::default(),
+            Arc::new(PeerStats::default()),
+            RunOptions {
+                wall: Arc::new(crate::mesh::driver::ManualClock::with_wall(0, NOW_MS)),
+                notes: Some(note_tx),
+                shutdown: None,
+                events: None,
+                datagrams: None,
+                admit: None,
+                direct: None,
+                anchors: None,
+                pacing: None,
+                shape: None,
+                planes: Some(claims),
+                onion: None,
+            },
+        ));
+        let link = layer
+            .dial(&Destination { hash: b.dest })
+            .await
+            .expect("dialled");
+        layer.close(link).await;
+        let got = tokio::time::timeout(Duration::from_millis(600), async {
+            loop {
+                if let Some(LinkNote::RawClosed { .. }) = notes.recv().await {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert_eq!(got, expect_note, "media dial: {media}");
+    }
+}

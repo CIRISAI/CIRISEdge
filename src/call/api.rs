@@ -167,8 +167,15 @@ pub enum LinkEvent {
         /// The link's way out for media.
         out: SharedMediaOut,
     },
-    /// The links to member `m` are gone.
-    Down(MemberIx),
+    /// One link to member `m` is gone. If it is the link the call is using for
+    /// the member the member is down; any other link of the member (an older
+    /// one, a second one) is only forgotten.
+    Down {
+        /// The member.
+        m: MemberIx,
+        /// The link that closed.
+        link: LinkId,
+    },
     /// The link's key phase changed: both hop keys move, and the open
     /// direction keeps the old key for datagrams in flight.
     Rekey {
@@ -483,6 +490,27 @@ impl Call {
         self.events.lock().await.try_recv().ok()
     }
 
+    /// Every token the driver, the core or its pipelines counted.
+    pub fn counts(&self) -> BTreeMap<&'static str, u64> {
+        let mut all = self
+            .shared
+            .core_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for (k, v) in self
+            .shared
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            let e = all.entry(*k).or_insert(0);
+            *e = (*e).max(*v);
+        }
+        all
+    }
+
     /// How many times the driver, the core or its pipelines counted a token.
     pub fn count(&self, token: &str) -> u64 {
         let own = self
@@ -601,12 +629,15 @@ impl CallDriver {
                     previous: rx_previous,
                 });
             }
-            Cmd::Link(LinkEvent::Down(m)) => {
-                if let Some(link) = self.links.remove(&m) {
-                    self.out_links.remove(&link);
-                    self.link_member.remove(&link);
+            Cmd::Link(LinkEvent::Down { m, link }) => {
+                // Only the link in use takes the member down; another link of
+                // the same member closing leaves the member's link alone.
+                if self.links.get(&m) == Some(&link) {
+                    self.links.remove(&m);
                 }
-                self.step(CoreIn::LinkDown(m));
+                self.out_links.remove(&link);
+                self.link_member.remove(&link);
+                self.step(CoreIn::LinkDown { m, link });
             }
             Cmd::Datagram { link, seq, bytes } => self.step(CoreIn::Media {
                 link,
@@ -618,7 +649,24 @@ impl CallDriver {
                 bytes: &bytes,
             }),
             Cmd::Member { publisher, answer } => self.step(CoreIn::Member { publisher, answer }),
-            Cmd::Roster(r) => self.step(CoreIn::Roster(r)),
+            Cmd::Roster(r) => {
+                // The driver's tables are keyed by member index; when the
+                // roster shifts indexes they follow their members, by identity.
+                let by_peer: Vec<(PeerRef, LinkId)> = self
+                    .links
+                    .iter()
+                    .filter_map(|(m, l)| self.core.peer_of(*m).map(|p| (p, *l)))
+                    .collect();
+                self.step(CoreIn::Roster(r));
+                self.links.clear();
+                self.link_member.clear();
+                for (peer, link) in by_peer {
+                    if let Some(n) = self.core.member_ix(&peer) {
+                        self.links.insert(n, link);
+                        self.link_member.insert(link, n);
+                    }
+                }
+            }
             Cmd::Attendees(a) => self.step(CoreIn::Attendees(a)),
             Cmd::Released(unit) => self.on_released(&unit),
             Cmd::Reach(reply) => {

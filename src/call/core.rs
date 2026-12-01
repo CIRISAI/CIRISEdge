@@ -301,8 +301,14 @@ pub enum CoreIn<'a> {
         /// The receiving end's hop state.
         rx: LinkRx,
     },
-    /// The links to member `m` are gone.
-    LinkDown(MemberIx),
+    /// `link` to member `m` is gone: the member is down only if it was the
+    /// link in use.
+    LinkDown {
+        /// The member.
+        m: MemberIx,
+        /// The link.
+        link: LinkId,
+    },
     /// The key phase of `link` changed: the new key for what it opens, and the
     /// old one kept for datagrams in flight.
     Rekey {
@@ -552,6 +558,11 @@ impl CallCore {
     /// This node's index.
     pub fn me_ix(&self) -> MemberIx {
         self.me_ix
+    }
+
+    /// The peer at index `ix`, if there is one.
+    pub fn peer_of(&self, ix: MemberIx) -> Option<PeerRef> {
+        self.members.get(ix as usize).map(|m| m.peer.clone())
     }
 
     /// The index of `peer`, if it is on the roster.
@@ -880,7 +891,13 @@ impl CallCore {
         self.emit_reach(out);
     }
 
-    fn on_link_down(&mut self, now_ms: u64, m: MemberIx, out: &mut Vec<CoreOut>) {
+    fn on_link_down(&mut self, now_ms: u64, m: MemberIx, gone: LinkId, out: &mut Vec<CoreOut>) {
+        if self.links.get(&m) != Some(&gone) {
+            // Not the link in use: forget it, the member stays up.
+            self.link_member.remove(&gone);
+            self.recv.remove_link(gone);
+            return;
+        }
         if let Some(link) = self.links.remove(&m) {
             self.link_member.remove(&link);
             self.recv.remove_link(link);
@@ -1058,7 +1075,7 @@ impl CallCore {
             } => self.on_media(now_ms, link, link_seq, bytes, keys, out),
             CoreIn::Control { from, bytes } => self.on_control(now_ms, from, bytes, out),
             CoreIn::LinkUp { m, link, rx } => self.on_link_up(now_ms, m, link, rx, out),
-            CoreIn::LinkDown(m) => self.on_link_down(now_ms, m, out),
+            CoreIn::LinkDown { m, link } => self.on_link_down(now_ms, m, link, out),
             CoreIn::Rekey {
                 link,
                 key,

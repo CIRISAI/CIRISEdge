@@ -488,13 +488,15 @@ impl PaceSink for CallPaceSink {
 struct StoreAsker {
     members: Arc<dyn RoomMembers>,
     room: RoomRef,
-    roster: Roster,
+    /// The call's roster now: a roster change replaces it, so an answer
+    /// carries the member's current index.
+    roster: Arc<Mutex<Roster>>,
 }
 
 impl MemberAsker for StoreAsker {
     fn ask(&self, publisher: PeerRef, reply: MemberReply) {
         let (members, room) = (Arc::clone(&self.members), self.room.clone());
-        let ix = self.roster.index_of(&publisher);
+        let ix = lock(&self.roster).index_of(&publisher);
         tokio::spawn(async move {
             let answer = match members.room_member(&room, &publisher).await {
                 Ok(MemberVerdict::Member {
@@ -537,6 +539,7 @@ struct Active {
     call: Call,
     room: RoomRef,
     roster: Roster,
+    asker_roster: Arc<Mutex<Roster>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -545,6 +548,9 @@ struct State {
     links: HashMap<LinkHandle, LinkRec>,
     active: Option<Active>,
     pending: Option<JoinSpec>,
+    /// The link the call is using for each peer: the last one announced (a
+    /// peer may hold two at once, an identity link and a media link).
+    current: HashMap<PeerRef, LinkHandle>,
 }
 
 /// Where a peer stands against the running call's roster.
@@ -689,6 +695,12 @@ impl CallWire {
         own + self.call().map_or(0, |c| c.count(token))
     }
 
+    /// Every counter of the running call (driver, core, pipelines).
+    #[must_use]
+    pub fn call_counters(&self) -> BTreeMap<&'static str, u64> {
+        self.call().map(|c| c.counts()).unwrap_or_default()
+    }
+
     /// Every counter of this file.
     #[must_use]
     pub fn counts(&self) -> BTreeMap<&'static str, u64> {
@@ -812,6 +824,8 @@ impl CallWire {
             relay: spec.relay,
             layers: spec.layers,
         };
+        let (attendees_now, room_now) = (spec.attendees.clone(), spec.room.clone());
+        let asker_roster = Arc::new(Mutex::new(spec.roster.clone()));
         let ports = Ports {
             pace: Arc::new(PaceAdapter {
                 pacer: Arc::clone(&self.shared.pacer),
@@ -822,13 +836,12 @@ impl CallWire {
             members: Arc::new(StoreAsker {
                 members: Arc::clone(&cfg.members),
                 room: spec.room.clone(),
-                roster: spec.roster.clone(),
+                roster: Arc::clone(&asker_roster),
             }),
             keys: Arc::clone(&cfg.keys),
             clock: Arc::clone(&cfg.clock),
         };
         let (call, driver) = Call::join(start, ports, seed).map_err(CallWireError::Core)?;
-        self.sync_media(&spec.attendees, Some(&spec.room));
         let driver_task = tokio::spawn(run_driver(driver));
         let shared = Arc::clone(&self.shared);
         let pump_call = call.clone();
@@ -843,9 +856,13 @@ impl CallWire {
                 call,
                 room: spec.room.clone(),
                 roster: spec.roster,
+                asker_roster,
                 tasks: vec![driver_task, pump],
             });
         }
+        // The media links are wanted once the roster is on the call: the
+        // caller's standing is read off it.
+        self.sync_media(&attendees_now, Some(&room_now));
         // Links attributed before the call started come up now.
         let ready: Vec<LinkHandle> = lock(&self.shared.state).links.keys().copied().collect();
         for l in ready {
@@ -891,6 +908,7 @@ impl CallWire {
             return;
         }
         let mut g = lock(&self.shared.state);
+        g.current.clear();
         for rec in g.links.values_mut() {
             rec.up_ix = None;
             for t in rec.tasks.drain(..) {
@@ -940,7 +958,12 @@ impl CallWire {
 
     fn bring_up(&self, link: LinkHandle) {
         let mut g = lock(&self.shared.state);
-        let State { links, active, .. } = &mut *g;
+        let State {
+            links,
+            active,
+            current,
+            ..
+        } = &mut *g;
         let Some(active) = active.as_ref() else {
             return;
         };
@@ -954,9 +977,10 @@ impl CallWire {
             self.shared.bump(token::LINK_NOT_ON_ROSTER);
             return;
         };
-        let Some(media_in) = rec.media_in.take() else {
-            return;
-        };
+        // The first announcement takes the inbound queue and starts its tasks;
+        // a re-announcement of a link (its peer's other link closed) reuses
+        // them.
+        let media_in = rec.media_in.take();
         let keys = rec.seal.hop_keys();
         let id = CallLinkId(link.0);
         lock(&self.shared.control).insert(id, rec.frames_out.clone());
@@ -985,6 +1009,11 @@ impl CallWire {
             return;
         }
         rec.up_ix = Some(ix);
+        let peer = rec.peer.clone();
+        current.insert(peer, link);
+        let Some(media_in) = media_in else {
+            return;
+        };
         // Inbound media: the link's queue into the call, never waiting.
         let reader_call = call.clone();
         let reader = tokio::spawn(async move {
@@ -1027,10 +1056,41 @@ impl CallWire {
             t.abort();
         }
         let call = g.active.as_ref().map(|a| a.call.clone());
+        let ix = g
+            .active
+            .as_ref()
+            .and_then(|a| rec.up_ix.and_then(|_| a.roster.index_of(&rec.peer)));
+        // The link in use for the peer closing takes the member down, and the
+        // peer's other held link (if any) is announced in its place; any other
+        // link closing is only forgotten.
+        let was_current = g.current.get(&rec.peer) == Some(&link);
+        let successor = if was_current {
+            g.current.remove(&rec.peer);
+            let next = g
+                .links
+                .iter()
+                .filter(|(_, r)| r.peer == rec.peer && r.up_ix.is_some())
+                .map(|(l, _)| *l)
+                .max_by_key(|l| l.0);
+            if let Some(n) = next {
+                if let Some(r) = g.links.get_mut(&n) {
+                    r.up_ix = None;
+                }
+            }
+            next
+        } else {
+            None
+        };
         drop(g);
         lock(&self.shared.control).remove(&CallLinkId(link.0));
-        if let (Some(call), Some(ix)) = (call, rec.up_ix) {
-            let _ = call.link_event(LinkEvent::Down(ix));
+        if let (Some(call), Some(m)) = (call, ix) {
+            let _ = call.link_event(LinkEvent::Down {
+                m,
+                link: CallLinkId(link.0),
+            });
+        }
+        if let Some(n) = successor {
+            self.bring_up(n);
         }
     }
 
@@ -1042,7 +1102,13 @@ impl CallWire {
                 self.shared.bump(token::FRAME_UNKNOWN_LINK);
                 return;
             };
-            (g.active.as_ref().map(|a| a.call.clone()), rec.up_ix)
+            // The member index is read from the roster now, not kept from when
+            // the link was announced: a roster change can shift indexes.
+            let ix = g
+                .active
+                .as_ref()
+                .and_then(|a| rec.up_ix.and_then(|_| a.roster.index_of(&rec.peer)));
+            (g.active.as_ref().map(|a| a.call.clone()), ix)
         };
         match (call, ix) {
             (Some(call), Some(ix)) => call.on_control(ix, bytes),
@@ -1129,6 +1195,7 @@ impl CallWire {
             let mut g = lock(&self.shared.state);
             let a = g.active.as_mut().ok_or(CallWireError::NoCall)?;
             a.roster = roster.clone();
+            *lock(&a.asker_roster) = roster.clone();
             a.call.clone()
         };
         let r = call.roster_changed(roster).map_err(CallWireError::Call);
