@@ -529,6 +529,7 @@ struct LinkRec {
 
 struct Active {
     call: Call,
+    room: RoomRef,
     roster: Roster,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -540,12 +541,23 @@ struct State {
     pending: Option<JoinSpec>,
 }
 
+/// Where a peer stands against the running call's roster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RosterState {
+    /// No call is running here.
+    NoCall,
+    /// The peer is on the call's roster.
+    OnRoster,
+    /// A call is running and the peer is not on its roster.
+    NotOnRoster,
+}
+
 /// What the call asks of the runtime: a media-plane link to a peer the call
 /// needs, and its release when the call no longer does. The runtime opens the
 /// link on demand beside the identity link and closes it after an idle bound.
 pub trait MediaLinks: Send + Sync {
-    /// The call needs a media link to `peer`. Idempotent.
-    fn want(&self, peer: &PeerRef);
+    /// The call, in `room`, needs a media link to `peer`. Idempotent.
+    fn want(&self, peer: &PeerRef, room: &RoomRef);
     /// The call no longer needs a media link to `peer`.
     fn release(&self, peer: &PeerRef);
 }
@@ -616,7 +628,7 @@ impl CallWire {
 
     /// Ask for a media link to each attendee (not this node) and release the
     /// ones no longer named.
-    fn sync_media(&self, attendees: &[PeerRef]) {
+    fn sync_media(&self, attendees: &[PeerRef], room: Option<&RoomRef>) {
         let Some(ml) = lock(&self.shared.media_links).clone() else {
             return;
         };
@@ -630,11 +642,24 @@ impl CallWire {
             *have = want;
             (new, gone)
         };
-        for p in &new {
-            ml.want(p);
+        if let Some(room) = room {
+            for p in &new {
+                ml.want(p, room);
+            }
         }
         for p in &gone {
             ml.release(p);
+        }
+    }
+
+    /// Whether `peer` is on the roster of the call running now: a media link
+    /// from a peer not on it is not a member's.
+    #[must_use]
+    pub fn roster_state(&self, peer: &PeerRef) -> RosterState {
+        match lock(&self.shared.state).active.as_ref() {
+            None => RosterState::NoCall,
+            Some(a) if a.roster.index_of(peer).is_some() => RosterState::OnRoster,
+            Some(_) => RosterState::NotOnRoster,
         }
     }
 
@@ -789,7 +814,7 @@ impl CallWire {
             clock: Arc::clone(&cfg.clock),
         };
         let (call, driver) = Call::join(start, ports, seed).map_err(CallWireError::Core)?;
-        self.sync_media(&spec.attendees);
+        self.sync_media(&spec.attendees, Some(&spec.room));
         let driver_task = tokio::spawn(run_driver(driver));
         let shared = Arc::clone(&self.shared);
         let pump_call = call.clone();
@@ -802,6 +827,7 @@ impl CallWire {
             let mut g = lock(&self.shared.state);
             g.active = Some(Active {
                 call,
+                room: spec.room.clone(),
                 roster: spec.roster,
                 tasks: vec![driver_task, pump],
             });
@@ -826,7 +852,7 @@ impl CallWire {
             return Err(CallWireError::NoCall);
         };
         let _ = active.call.end();
-        self.sync_media(&[]);
+        self.sync_media(&[], None);
         let mut g = lock(&self.shared.state);
         for rec in g.links.values_mut() {
             rec.up_ix = None;
@@ -1081,7 +1107,11 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError`].
     pub fn set_call_attendees(&self, attendees: Vec<PeerRef>) -> Result<(), CallWireError> {
-        self.sync_media(&attendees);
+        let room = lock(&self.shared.state)
+            .active
+            .as_ref()
+            .map(|a| a.room.clone());
+        self.sync_media(&attendees, room.as_ref());
         self.need_call()?
             .set_attendees(attendees)
             .map_err(CallWireError::Call)
@@ -1113,7 +1143,7 @@ impl CallWire {
             .leave(backgrounded)
             .map_err(CallWireError::Call);
         if !backgrounded {
-            self.sync_media(&[]);
+            self.sync_media(&[], None);
         }
         r
     }

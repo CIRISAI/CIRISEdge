@@ -87,8 +87,8 @@ use super::wire::anchor::{
 use super::wire::blob::{
     unit_frame, BlobHub, BlobWire, BlobWireConfig, Blobs, CountFn as BlobCountFn,
 };
-use super::wire::call::MediaLinks;
 use super::wire::call::{CallLinkInput, CallWire, CallWireConfig};
+use super::wire::call::{MediaLinks, RosterState};
 use super::wire::direct::{CountFn, DirectNotice, DirectWire, DirectWireConfig};
 use super::wire::hidden::{HeldKey, Hidden, HiddenReport, HiddenResolve};
 use super::wire::mailbox::{
@@ -2099,6 +2099,8 @@ struct Stashed {
 struct MediaState {
     /// Peers a call needs a media link to now.
     wanted: std::collections::HashSet<PeerRef>,
+    /// The room each wanted peer is wanted for.
+    rooms: HashMap<PeerRef, crate::call::types::RoomRef>,
     /// Where each wanted peer is dialled.
     dests: HashMap<PeerRef, [u8; 16]>,
     /// When a destination was last wanted or last had a call use it.
@@ -2120,13 +2122,14 @@ struct RuntimeMedia {
 }
 
 impl MediaLinks for RuntimeMedia {
-    fn want(&self, peer: &PeerRef) {
-        self.sh
+    fn want(&self, peer: &PeerRef, room: &crate::call::types::RoomRef) {
+        let mut st = self
+            .sh
             .media_state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .wanted
-            .insert(peer.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.wanted.insert(peer.clone());
+        st.rooms.insert(peer.clone(), room.clone());
     }
 
     fn release(&self, peer: &PeerRef) {
@@ -2224,7 +2227,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             }
         }
         let own = sh.layer.own_destination();
-        let mut to_dial: Vec<([u8; 16], PeerRef)> = Vec::new();
+        let mut to_dial: Vec<([u8; 16], PeerRef, Option<crate::call::types::RoomRef>)> = Vec::new();
         let mut to_close: Vec<LinkHandle> = Vec::new();
         {
             let mut st = sh
@@ -2278,7 +2281,8 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     continue;
                 };
                 st.dialling.insert(*d, now);
-                to_dial.push((*d, peer));
+                let room = st.rooms.get(&peer).cloned();
+                to_dial.push((*d, peer, room));
             }
             // Links no call wants: closed after the idle bound.
             let held: Vec<([u8; 16], LinkHandle)> = table.entries();
@@ -2293,7 +2297,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 }
             }
         }
-        for (d, peer) in to_dial {
+        for (d, peer, room) in to_dial {
             let sh2 = Arc::clone(&sh);
             sh.spawn(async move {
                 // The caller reads its own store's standing first. Yes: dial.
@@ -2301,9 +2305,9 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 // say yet is a WAIT, never a refusal: with an unshaped
                 // identity link already attributed the call rides it at once,
                 // without waiting out failed opens; a shaped one never does.
-                match sh2.store.may_show_address(&peer).await {
-                    Ok(MayShow::Yes) => {}
-                    Ok(MayShow::No) => {
+                match media_caller_standing(&sh2, &peer, room.as_ref()).await {
+                    Standing::Yes => {}
+                    Standing::No => {
                         sh2.rec.count("mesh_media_no_standing", Scope::Node);
                         sh2.media_state
                             .lock()
@@ -2312,7 +2316,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                             .remove(&d);
                         return;
                     }
-                    Ok(MayShow::Waiting(_)) | Err(_) => {
+                    Standing::Wait => {
                         media_standing_wait(&sh2, d);
                         return;
                     }
@@ -2365,6 +2369,43 @@ fn peer_is_shaped_only(sh: &Shared, dest: &[u8; 16]) -> bool {
         .links
         .iter()
         .any(|(l, i)| i.plane == 0 && i.destination.as_ref() == Some(dest) && flagged.contains(l))
+}
+
+/// The caller's reading of whether a media link to `peer` is for a member.
+enum Standing {
+    Yes,
+    No,
+    Wait,
+}
+
+/// `may_show_address` rules when it answers. When it cannot (the real store
+/// until persist v62.1) the caller knows the call's room and asks the store's
+/// own `room_member(room, peer)`: a member is dialled, a non-member is not, and
+/// a store that cannot say yet is a wait. A room that names no group is a wait.
+async fn media_caller_standing(
+    sh: &Arc<Shared>,
+    peer: &PeerRef,
+    room: Option<&crate::call::types::RoomRef>,
+) -> Standing {
+    match sh.store.may_show_address(peer).await {
+        Ok(MayShow::Yes) => return Standing::Yes,
+        Ok(MayShow::No) => return Standing::No,
+        Ok(MayShow::Waiting(_)) | Err(_) => {}
+    }
+    let (Some(group), Some(key)) = (
+        room.and_then(|r| crate::store_port::room_group_id(r)),
+        crate::store_port::peer_thumbprint(peer),
+    ) else {
+        return Standing::Wait;
+    };
+    match sh.store.room_member(&group, &key).await {
+        Ok(RoomMember::Member { .. }) => {
+            sh.rec.count("mesh_media_standing_room_member", Scope::Node);
+            Standing::Yes
+        }
+        Ok(RoomMember::NotMember) => Standing::No,
+        Ok(RoomMember::Waiting(_)) | Err(_) => Standing::Wait,
+    }
 }
 
 /// The store cannot say yet whether this peer shares a room or contact (a
@@ -2451,7 +2492,20 @@ async fn media_open_refusal(
     match sh.store.may_show_address(peer).await {
         Ok(MayShow::Yes) => None,
         Ok(MayShow::No) => Some("mesh_media_refused_stranger"),
-        Ok(MayShow::Waiting(_)) | Err(_) => Some("mesh_media_wait_standing"),
+        // The responder does not know the room. While the standing read cannot
+        // answer, the running call's roster decides: a peer not on it is
+        // refused; one on it is let in; with no call yet the link is kept
+        // provisionally (the call decides when it starts, and an unused link
+        // is closed after the idle bound).
+        Ok(MayShow::Waiting(_)) | Err(_) => match sh.call.get().map(|c| c.roster_state(peer)) {
+            Some(RosterState::NotOnRoster) => Some("mesh_media_refused_not_on_roster"),
+            Some(RosterState::OnRoster) => None,
+            Some(RosterState::NoCall) => {
+                sh.rec.count("mesh_media_open_provisional", Scope::Node);
+                None
+            }
+            None => Some("mesh_media_wait_standing"),
+        },
     }
 }
 

@@ -68,7 +68,10 @@ use crate::store_port::Audience;
 use crate::store_port::{PeerRef, PortError};
 use std::collections::BTreeSet;
 
-const ROOM: &str = "room-node-witness";
+/// A group id text, so the store port's `room_member` can be asked about it.
+const ROOM: &str = "group-QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI";
+/// The 32 bytes it decodes to.
+const ROOM_GROUP: [u8; 32] = [0x42; 32];
 
 /// The membership answers of one node's store, edited by the test.
 struct Table {
@@ -1324,4 +1327,89 @@ async fn node_the_call_reads_membership_from_the_store_port() {
     // A room that names no group is a wait, never a refusal.
     let bad: crate::call::types::RoomRef = Arc::from("room-node-witness");
     assert!(members.room_member(&bad, &peer).await.is_err());
+}
+
+fn members_programmed(c: &Cast, answer: impl Fn(&PeerRef) -> crate::store_port::RoomMember) {
+    for p in &c.people {
+        for q in &c.people {
+            if p.s.me != q.s.me {
+                let key = crate::store_port::peer_thumbprint(&q.s.me).unwrap();
+                p.s.store.set_room_member(ROOM_GROUP, key, answer(&q.s.me));
+            }
+        }
+    }
+}
+
+/// Would catch a media link that waits for a read the real store does not
+/// serve: with `may_show_address` Unavailable and the store saying the peer is
+/// a member of the call's room, the caller dials the media link, the responder
+/// keeps it (the call's roster rules), and the call rides it, not the identity
+/// link.
+#[tokio::test(start_paused = true)]
+async fn node_a_room_member_gets_the_media_link_while_the_standing_read_is_unavailable() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    standing_unavailable(&c);
+    members_programmed(&c, |_| crate::store_port::RoomMember::Member {
+        identity: "m".into(),
+        verifying_key: vec![1],
+        over: [1; 32],
+    });
+    attributed(&c, &[(0, 1)]).await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    until("each end holds one media link", 30, || async {
+        c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1
+    })
+    .await;
+    reaches(&c, 0, 1).await;
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_fallback_identity"), 0);
+    assert!(count_node(&c.meshes[0], "mesh_media_standing_room_member") >= 1);
+    stop(c).await;
+}
+
+/// Would catch a non-member who gets a media link: the store says the peer is
+/// not in the room, so the caller does not dial.
+#[tokio::test(start_paused = true)]
+async fn node_a_non_member_is_not_dialled_while_the_standing_read_is_unavailable() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    standing_unavailable(&c);
+    members_programmed(&c, |_| crate::store_port::RoomMember::NotMember);
+    attributed(&c, &[(0, 1)]).await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    until("alice does not dial a non-member", 30, || async {
+        count_node(&c.meshes[0], "mesh_media_no_standing") >= 1
+    })
+    .await;
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 0);
+    assert_eq!(c.meshes[0].media_links(), 0);
+    stop(c).await;
 }
