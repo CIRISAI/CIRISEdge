@@ -29,8 +29,9 @@ use ciris_persist::federation::{BlobError, BlobStorage};
 use sha2::{Digest, Sha256};
 
 use super::{
-    audience_error, port_error, unavailable, AdoptItem, AdoptOutcome, Arc, EngineRowId, PeerRef,
-    PersistStore, PortError, ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
+    audience_error, port_error, row_of, unavailable, AdoptItem, AdoptOutcome, Arc, EngineRowId,
+    PeerRef, PersistStore, PortError, PutOutcome, ReadAnswer, RefusalName, RowId, WaitKind,
+    AUDIENCE_WAITING,
 };
 use crate::store_port::{
     BlobId, BlobWriter, ChunkEntry, MayServe, PlanHead, PlanStep, Published, WriteOutcome,
@@ -73,8 +74,9 @@ pub const BLOB_NOT_SERVED: &str = "blob_not_served";
 pub const BLOB_UNDECIDED: &str = "blob_undecided";
 /// The placement says yes and the bytes are not held here.
 pub const BLOB_NOT_HELD: &str = "blob_not_held";
-/// A private room's file: the store never opens the sealed bytes.
-pub const BLOB_SEALED: &str = "blob_sealed_not_opened";
+/// A private room's file: the store never opens the sealed bytes, so no
+/// later ask answers differently. Final.
+pub const BLOB_SEALED: &str = "blob_sealed_not_plain";
 /// A chunked file: not served by the store at this pin.
 pub const BLOB_CHUNKED: &str = "blob_chunked_not_served";
 /// A blob call over a bound the port states.
@@ -120,6 +122,8 @@ pub struct BlobState {
     cut_failed: AtomicU64,
     settled: AtomicU64,
     expired: AtomicU64,
+    /// Row reads made on admit for a parked blob (zero while none is parked).
+    pub(super) admit_reads: AtomicU64,
 }
 
 impl BlobState {
@@ -350,6 +354,12 @@ pub fn adopt_fault(e: &BlobPlaneError) -> Result<AdoptOutcome, PortError> {
     }
 }
 
+/// What `read_plain` answers for a sealed (private) file: a final refusal.
+/// The store never opens a private file, so a caller must not poll.
+pub fn sealed_answer() -> ReadAnswer {
+    ReadAnswer::No(RefusalName::new(BLOB_SEALED))
+}
+
 /// The plaintext bytes of `bytes` from `offset`, at most `len`.
 pub fn slice_plain(bytes: &[u8], offset: u64, len: u32) -> Vec<u8> {
     let Ok(start) = usize::try_from(offset) else {
@@ -425,6 +435,35 @@ impl PersistStore {
         if matches!(out, EnginePut::Stored(_) | EnginePut::AlreadyHeld(_)) {
             self.blobs.unpark(d);
             self.blobs.settled.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// A statement the store kept (new or held): see [`Self::settle_after_admit`].
+    pub(super) async fn after_admit(
+        &self,
+        statement: &[u8],
+        out: &PutOutcome,
+    ) -> Result<(), PortError> {
+        if matches!(out, PutOutcome::Refused { .. } | PutOutcome::Waiting { .. }) {
+            return Ok(());
+        }
+        self.settle_after_admit(statement).await
+    }
+
+    /// After the adapter admits a statement: when finished blobs are parked,
+    /// ask the store whether the admitted row is a file row at a parked
+    /// digest and hand the bytes over. With nothing parked this reads nothing.
+    pub(super) async fn settle_after_admit(&self, statement: &[u8]) -> Result<(), PortError> {
+        if !self.blobs.any_parked() {
+            return Ok(());
+        }
+        let Some(row) = row_of(statement) else {
+            return Ok(());
+        };
+        self.blobs.admit_reads.fetch_add(1, Ordering::Relaxed);
+        if let Some(f) = self.file_row(&row).await? {
+            self.settle_parked(&row, &f).await?;
         }
         Ok(())
     }
@@ -571,8 +610,7 @@ impl PersistStore {
             return Err(PortError::Unavailable(BLOB_CHUNKED.to_owned()));
         };
         if f.sealed {
-            // The store never opens a sealed body; its bytes are not plain.
-            return Ok(ReadAnswer::Waiting(WaitKind::Other(Arc::from(BLOB_SEALED))));
+            return Ok(sealed_answer());
         }
         match self.serve_answer(viewer, row, &sha).await? {
             MayServe::Yes { .. } => match self.blob_bytes(&sha).await? {
@@ -752,6 +790,14 @@ mod tests {
         );
         let down = BlobPlaneError::Store(BlobError::Backend("x".into()));
         assert!(matches!(adopt_fault(&down), Err(PortError::Unavailable(_))));
+    }
+
+    #[test]
+    fn blobs_a_sealed_file_read_is_a_final_refusal_by_its_token() {
+        assert_eq!(
+            sealed_answer(),
+            ReadAnswer::No(RefusalName::new("blob_sealed_not_plain"))
+        );
     }
 
     #[test]

@@ -292,17 +292,88 @@ async fn store_port_live_blobs_three_parts_assemble_to_the_same_bytes() {
     assert_eq!(published.root, id);
     assert_eq!(published.plain_len, whole.len() as u64);
 
-    // The host produces the file row from what was published; then the row is
-    // held and the first verb that carries it hands the bytes to the store.
+    // The host produces the file row from what was published. Admitting it
+    // through the port hands the parked bytes to the store at once, without
+    // any read verb being asked for it.
     let (_st, row) = r.put_inline(&whole).await;
-    let plan = s.blob_plan(&row).await.unwrap();
-    assert!(matches!(plan, PlanStep::Ready(_)), "{plan:?}");
     assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
     assert_eq!(&*s.get_blob(&id).await.unwrap().unwrap(), &whole[..]);
     assert_eq!(s.blob_counters().store_port_blob_settled, 1);
-    // It was handed over once: a second plan finds nothing parked.
-    s.blob_plan(&row).await.unwrap();
+    // It was handed over once: a plan finds nothing parked.
+    assert!(matches!(
+        s.blob_plan(&row).await.unwrap(),
+        PlanStep::Ready(_)
+    ));
     assert_eq!(s.blob_counters().store_port_blob_settled, 1);
+}
+
+/// The row reaches the store by a door that is not the port's `put`: the
+/// next verb that carries it hands the parked bytes over.
+#[tokio::test]
+async fn store_port_live_blobs_a_row_admitted_elsewhere_settles_on_the_next_ask() {
+    let r = room(0xb7).await;
+    let s = &r.live.store;
+    let whole = b"parked until asked".to_vec();
+    let w = s
+        .begin_blob(&[], whole.len() as u64)
+        .await
+        .unwrap()
+        .unwrap();
+    s.write_part(w, 0, &whole).await.unwrap();
+    let id = s.finish_blob(w).await.unwrap().unwrap().root;
+    let d = digest_text(&whole);
+    let draft = file_row(
+        &r.pen,
+        ProduceAddress::Digest(&d),
+        whole.len() as u64,
+        &FileBody::Public {
+            format: "application/octet-stream",
+            name: "p.bin",
+            codec: None,
+        },
+        &r.facts(),
+    )
+    .unwrap();
+    let st = s.engine.sign_draft(&draft).await.unwrap();
+    s.engine.put_edition2_statement(&st, None).await.unwrap();
+    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false]);
+    let (_, row) = s.id_of(&st).await.unwrap().unwrap();
+    s.blob_plan(&row).await.unwrap();
+    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
+}
+
+/// With nothing parked, admitting a row costs no extra row read; with a
+/// blob parked it reads the row once.
+#[tokio::test]
+async fn store_port_live_blobs_admitting_a_row_reads_nothing_while_nothing_is_parked() {
+    let r = room(0xb8).await;
+    let s = &r.live.store;
+    r.put_inline(b"one").await;
+    r.put_inline(b"two").await;
+    assert_eq!(
+        s.blobs
+            .admit_reads
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    let w = s.begin_blob(&[], 5).await.unwrap().unwrap();
+    s.write_part(w, 0, b"three").await.unwrap();
+    s.finish_blob(w).await.unwrap().unwrap();
+    r.put_inline(b"three").await;
+    assert_eq!(
+        s.blobs
+            .admit_reads
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    // Settled: the parked set is empty again, so the next admit reads nothing.
+    r.put_inline(b"four").await;
+    assert_eq!(
+        s.blobs
+            .admit_reads
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
 }
 
 /// Bounds: over the store's inline cap is refused at begin, before any part

@@ -21,8 +21,8 @@
 //! | `may_serve_blob` | `ask::blobs::may_serve` (asked every time, never cached; `Undecided` is a wait by a fixed token); after a `No` for held bytes, `ask::blobs::cut_if_withdrawn` |
 //! | `get_blob` | `ask::blobs::get` |
 //! | `adopt_blobs` | `Engine::put_file_bytes` (inline files only) |
-//! | `read_plain` | `may_serve`, then `get`, for a PUBLIC inline file; a sealed file is a wait, never its sealed bytes |
-//! | `begin_blob`, `write_part`, `finish_blob`, `abort_blob` | one-shot: parts are assembled in memory under the backend's `inline_bytes_cap` (bounded in size, parts and open writers), parked by digest at finish, and handed to `Engine::put_file_bytes` when the file row naming them is held (inline files only) |
+//! | `read_plain` | `may_serve`, then `get`, for a PUBLIC inline file; a sealed file is the final refusal `blob_sealed_not_plain`, never its sealed bytes |
+//! | `begin_blob`, `write_part`, `finish_blob`, `abort_blob` | one-shot: parts are assembled in memory under the backend's `inline_bytes_cap` (bounded in size, parts and open writers), parked by digest at finish, and handed to `Engine::put_file_bytes` when the file row naming them is admitted through `put`/`apply` (or, failing that, on the next `blob_plan`/`may_serve_blob`/`read_plain` for it); inline files only |
 //! | `holders_of`, `owed_blobs`, `received_by`, `may_show_address`, `audience` | not built at this pin: `Unavailable` |
 //!
 //! Row ids the engine does not hand back beside a statement are computed by
@@ -958,7 +958,9 @@ impl StorePort for PersistStore {
             .put_edition2_statement(&statement, offered_row_id.map(|r| r.0))
             .await
             .map(|o| outcome_from(&o));
-        self.finish(r).await
+        let out = self.finish(r).await?;
+        self.after_admit(&statement, &out).await?;
+        Ok(out)
     }
 
     async fn apply(
@@ -972,7 +974,9 @@ impl StorePort for PersistStore {
             .apply_replicated_statement(&statement, &offered_row_id.0)
             .await
             .map(|o| replicated_outcome_from(&o));
-        self.finish(r).await
+        let out = self.finish(r).await?;
+        self.after_admit(&statement, &out).await?;
+        Ok(out)
     }
 
     async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError> {
