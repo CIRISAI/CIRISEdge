@@ -110,6 +110,10 @@ pub enum SendOutcome {
     Expired,
     /// No link would take it, or the core is full.
     NoRoute,
+    /// The send itself is out of range (empty, over `MAX_SEALED_LEN`, or a
+    /// lifetime of zero or over `MAX_SEALED_TTL_S`). Sending it again unchanged
+    /// gets the same answer.
+    Invalid,
 }
 
 /// The bounds and timings of a `Mailbox`.
@@ -1413,7 +1417,7 @@ impl Mailbox {
             count(out, TOKEN_SEND_INVALID);
             out.push(MailAction::Outcome {
                 id,
-                outcome: SendOutcome::NoRoute,
+                outcome: SendOutcome::Invalid,
             });
             return;
         }
@@ -2303,17 +2307,20 @@ mod tests {
         attr(&mut m, L1, true, 0);
         for ttl in [0, MAX_SEALED_TTL_S + 1] {
             let a = send_ev(&mut m, 1, 7, ttl, 0);
-            assert_eq!(outcomes(&a), vec![SendOutcome::NoRoute]);
+            assert_eq!(outcomes(&a), vec![SendOutcome::Invalid]);
         }
-        let a = m.on(MailEvent::Send {
-            id: eid(2),
-            recipient: rid(7),
-            ttl_s: 60,
-            scope: SealedScope::Stranger,
-            bytes: env(0),
-            now_ms: 0,
-        });
-        assert_eq!(counts(&a, TOKEN_SEND_INVALID), 1);
+        for (n, len) in [(2u16, 0usize), (3, MAX_SEALED_LEN + 1)] {
+            let a = m.on(MailEvent::Send {
+                id: eid(n),
+                recipient: rid(7),
+                ttl_s: 60,
+                scope: SealedScope::Stranger,
+                bytes: env(len),
+                now_ms: 0,
+            });
+            assert_eq!(counts(&a, TOKEN_SEND_INVALID), 1);
+            assert_eq!(outcomes(&a), vec![SendOutcome::Invalid]);
+        }
         assert_eq!(m.outstanding(), 0);
     }
 
@@ -2945,7 +2952,7 @@ mod tests {
         let c = MailboxConfig::for_node(true, false);
         assert_eq!(c.max_hold_ms, 7_200_000);
         assert_eq!(u64::from(MAX_SEALED_TTL_S) * 1000, c.max_hold_ms);
-        assert_eq!(MAX_SEALED_LEN, 16 * 1024);
+        assert_eq!(MAX_SEALED_LEN, 48 * 1024);
         assert_eq!(MAX_SEALED_HOPS, 2);
         // A held envelope with the longest ttl lives two hours, not one.
         let mut m = Mailbox::new(c);

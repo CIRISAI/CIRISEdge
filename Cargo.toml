@@ -12,7 +12,7 @@ publish = false
 
 [dependencies]
 # Substrate: the store engine and its host surface.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "d5c98b1113d904c25d5ba08ef84b5bf24dc4f83f", features = ["sqlite", "encrypted-kv", "host"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "b86d1041f0362923e92850b50ad6c807432c199e", features = ["sqlite", "encrypted-kv", "host"] }
 # CIRISVerify family, one tag across all three.
 ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.8.2", version = "23", features = ["software", "pqc-ml-dsa"] }
 ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.8.2", version = "23", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "aes-gcm", "xchacha", "hpke", "scope-privacy", "hmac", "kdf", "transit"] }
@@ -113,7 +113,7 @@ hex                = "0.4"
 sha2               = "0.10"
 async-trait        = "0.1"
 # Lockstep with the runtime pin above, plus the features the tests drive.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "d5c98b1113d904c25d5ba08ef84b5bf24dc4f83f", features = ["sqlite", "cirisnode", "classify", "scrub", "encrypted-kv", "test-anchor", "host"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "b86d1041f0362923e92850b50ad6c807432c199e", features = ["sqlite", "cirisnode", "classify", "scrub", "encrypted-kv", "test-anchor", "host"] }
 
 [lints.rust]
 unsafe_code = "allow"

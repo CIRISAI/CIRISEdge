@@ -102,8 +102,10 @@ pub const SEALED_RECIPIENTS_MAGIC: [u8; 4] = *b"CSER";
 ///
 /// Length of a recipient id, in bytes: the thumbprint of the recipient's key.
 pub const RECIPIENT_LEN: usize = 32;
-/// Longest sealed envelope, in bytes.
-pub const MAX_SEALED_LEN: usize = 16 * 1024;
+/// Longest sealed envelope, in bytes: 48 KiB. A private-room invitation or its
+/// answer is several composite-signed rows in one envelope and must fit; the
+/// bound stays under one shaped message.
+pub const MAX_SEALED_LEN: usize = 48 * 1024;
 /// Longest lifetime a sealed envelope may claim, in seconds.
 pub const MAX_SEALED_TTL_S: u32 = 7200;
 /// Most hops a sealed envelope may have taken.
