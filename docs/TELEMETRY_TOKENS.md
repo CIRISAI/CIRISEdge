@@ -324,6 +324,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_consumer_exists` | `src/mesh/node.rs` |
 | `mesh_node_consumer_full` | `src/mesh/node.rs` |
 | `mesh_node_dial_failed` | `src/mesh/node.rs` |
+| `mesh_node_dial_held_no_anchor` | `src/mesh/dialer.rs` |
+| `mesh_node_dial_held_released` | `src/mesh/dialer.rs` |
 | `mesh_node_dial_started` | `src/mesh/node.rs` |
 | `mesh_node_events_taken` | `src/mesh/node.rs` |
 | `mesh_node_idle_timeout_too_short` | `src/mesh/node.rs` |
@@ -390,6 +392,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_peer_direct_event_ignored` | `src/mesh/peer.rs` |
 | `mesh_peer_events_taken` | `src/mesh/peer.rs` |
 | `mesh_peer_handshake_timeout` | `src/mesh/peer.rs` |
+| `mesh_peer_handshake_timeout_dialler_silent` | `src/mesh/peer.rs` |
+| `mesh_peer_handshake_timeout_no_route` | `src/mesh/peer.rs` |
 | `mesh_peer_hello_at_dialled_end` | `src/mesh/peer.rs` |
 | `mesh_peer_hello_unencodable` | `src/mesh/peer.rs` |
 | `mesh_peer_inbound_backlog` | `src/mesh/peer.rs` |
@@ -594,4 +598,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-585 tokens.
+589 tokens.

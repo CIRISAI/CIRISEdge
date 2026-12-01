@@ -572,12 +572,23 @@ async fn persist_adapter_room_chat_rows_deliver_to_a_member_in_cells_and_not_to_
     let p = shaped_pair(0xe5, 0xe6, 93).await;
     let outsider = real_node(0xe9).await;
     let (text, _group, head) = found_room_with_head(&p.a, &p.b).await;
-    until("replication started at both ends", 60, || async {
-        p.meshes
+    for _ in 0..60 * 20 {
+        if p.meshes
             .iter()
             .all(|m| m.metrics_totals().get("mesh_node_repl_started").copied() == Some(1))
-    })
-    .await;
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        p.meshes
+            .iter()
+            .all(|m| m.metrics_totals().get("mesh_node_repl_started").copied() == Some(1)),
+        "replication started at both ends: A {:?} B {:?}",
+        p.meshes[0].metrics_totals(),
+        p.meshes[1].metrics_totals()
+    );
     let marks = p.marks();
     let (kid, iss) = signer_identity(&p.a.signer).await.expect("identity");
     let pen = Pen { kid, iss };
