@@ -410,8 +410,10 @@ async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping
             >= 1),
         "{t:?} {t1:?}"
     );
-    assert_eq!(t.get("mesh_media_fallback_identity"), None, "{t:?}");
-    assert_eq!(t.get("mesh_wire_shape_never_shaped"), None, "{t:?}");
+    for x in [&t, &t1] {
+        assert_eq!(x.get("mesh_media_fallback_identity"), None, "{x:?}");
+        assert_eq!(x.get("mesh_wire_shape_never_shaped"), None, "{x:?}");
+    }
     for m in cast.meshes {
         m.shutdown(Duration::from_secs(2)).await;
     }
