@@ -2645,6 +2645,11 @@ impl LinkTask {
             }
         }
         self.publish_state();
+        // The cause the session can name for an unkeyed close, counted once
+        // here whoever closed the link (its own deadline or the far end).
+        if let Some(cause) = self.session.close_cause() {
+            self.refuse(cause);
+        }
         // The media gate shuts and the sink goes before the link is reported
         // closed.
         self.session.media_gate().set(GateState::Closed);
@@ -3081,9 +3086,6 @@ impl LinkTask {
                     }
                     SessionAction::Close { token } => {
                         self.refuse(token);
-                        if let Some(cause) = self.session.close_cause() {
-                            self.refuse(cause);
-                        }
                         tracing::debug!(token, "mesh peer: closing link");
                         self.layer.close(self.link).await;
                         self.done = true;
