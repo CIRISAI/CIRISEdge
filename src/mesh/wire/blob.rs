@@ -137,6 +137,7 @@ use crate::mesh::pace::{Class, Lane, PaceDone, PacerHandle, PieceGate, Queued};
 use crate::store_port::{
     AdoptItem, AdoptOutcome, BlobId, Holders, MayServe, PeerRef, PlanStep, PortError, Published,
     ReadAnswer, RefusalName, RowId, StorePort, WaitKind, WriteOutcome, MAX_HAS_BLOBS,
+    MAY_SERVE_NOT_HELD,
 };
 
 /// The sink for a count: the runtime passes its recorder.
@@ -170,6 +171,16 @@ const READ_CHUNK: u32 = 64 * 1024;
 const OWED_PAGE: usize = 64;
 const OWED_PAGES: usize = 8;
 const ASK_TRIES: u32 = 3;
+/// How many linked peers a candidate scan asks the store about at once.
+pub const CANDIDATE_ASKS_AT_ONCE: usize = 4;
+/// The most linked peers a candidate scan considers per ask.
+pub const MAX_CANDIDATES: usize = 64;
+/// The wait a pull parks on when the store lists no holder and no linked
+/// peer is both in the row's audience and askable now.
+pub const NO_CANDIDATE: &str = "blob_no_candidate_holder";
+/// A holder list the store could not give, replaced by the linked peers the
+/// row's own audience allows.
+pub const CANDIDATE_SCAN: &str = "blob_wire_candidate_scan";
 const UNAVAILABLE_ADOPT_RETRY_MS: u32 = 5_000;
 
 /// The wire's settings.
@@ -956,7 +967,11 @@ enum Job {
         from_seq: u32,
         limit: u32,
     },
-    Holders(RowId),
+    Holders {
+        row: RowId,
+        /// The attributed linked peers, the candidates when the store lists none.
+        linked: Vec<PeerRef>,
+    },
     Has {
         row: RowId,
         ids: Vec<BlobId>,
@@ -1379,7 +1394,12 @@ impl BlobWireTask {
                     from_seq,
                     limit,
                 }),
-                PullOut::AskHolders(row) => self.job(Job::Holders(row)),
+                PullOut::AskHolders(row) => {
+                    let mut linked: Vec<PeerRef> = self.link_of.keys().cloned().collect();
+                    linked.sort();
+                    linked.truncate(MAX_CANDIDATES);
+                    self.job(Job::Holders { row, linked });
+                }
                 PullOut::AskHas { row, ids } => self.job(Job::Has { row, ids }),
                 PullOut::WantLink { peer, room } => match self.hub.link_to(&peer) {
                     Some((link, facts)) => {
@@ -1463,6 +1483,65 @@ impl BlobWireTask {
     }
 }
 
+/// Which linked peers may be asked for `row`'s bytes: each is put to OUR
+/// store as `may_serve_blob(peer, row, root)`; a `Yes` is a candidate, a `No`
+/// is never asked, a wait is asked again on the next scan. Bounded to
+/// [`CANDIDATE_ASKS_AT_ONCE`] store asks at a time.
+async fn candidates(store: &Arc<dyn StorePort>, row: &RowId, linked: Vec<PeerRef>) -> Holders {
+    // The blob the row cites: the root of an inline file, else the first
+    // chunk the plan lists (a row cites its chunks, not a derived root).
+    let root = match store.blob_plan(row).await {
+        Ok(PlanStep::Ready(head)) if head.chunks <= 1 => head.root,
+        Ok(PlanStep::Ready(head)) => match store.plan_chunks(row, 0, 1).await {
+            Ok(first) => first.first().map_or(head.root, |c| c.id),
+            Err(_) => head.root,
+        },
+        _ => return Holders::Waiting(WaitKind::Other(Arc::from(NO_CANDIDATE))),
+    };
+    let mut answers: Vec<(PeerRef, MayServe)> = Vec::with_capacity(linked.len());
+    for batch in linked.chunks(CANDIDATE_ASKS_AT_ONCE) {
+        let asks = batch.iter().map(|peer| {
+            let store = Arc::clone(store);
+            let peer = peer.clone();
+            let row = *row;
+            async move {
+                let may = match store.may_serve_blob(&peer, &row, &root).await {
+                    Ok(m) => m,
+                    Err(_) => MayServe::Waiting(wait_unavailable()),
+                };
+                (peer, may)
+            }
+        });
+        answers.extend(futures::future::join_all(asks).await);
+    }
+    holders_of_answers(&answers)
+}
+
+/// Whether the store's answer puts the peer in the row's audience: `Yes`, or
+/// the wait that says the audience allows it and the bytes are not held here.
+fn in_audience(m: &MayServe) -> bool {
+    match m {
+        MayServe::Yes { .. } => true,
+        MayServe::Waiting(WaitKind::Other(t)) => &**t == MAY_SERVE_NOT_HELD,
+        _ => false,
+    }
+}
+
+/// The holder answer for what the store said about each linked peer: those
+/// answered `Yes`, in order; with none, the named wait.
+pub fn holders_of_answers(answers: &[(PeerRef, MayServe)]) -> Holders {
+    let yes: Vec<PeerRef> = answers
+        .iter()
+        .filter(|(_, m)| in_audience(m))
+        .map(|(p, _)| p.clone())
+        .collect();
+    if yes.is_empty() {
+        Holders::Waiting(WaitKind::Other(Arc::from(NO_CANDIDATE)))
+    } else {
+        Holders::Peers(yes)
+    }
+}
+
 /// Run one store question. A store that cannot answer is a wait, never an
 /// answer: asks and reads are retried a few times, then read as `Waiting` /
 /// absent; the pull's questions become the named wait.
@@ -1526,12 +1605,19 @@ async fn run_job(store: Arc<dyn StorePort>, job: Job, count: &CountFn) -> BlobIn
                 entries,
             }
         }
-        Job::Holders(row) => {
-            let answer = if let Ok(h) = store.holders_of(&row).await {
-                h
-            } else {
-                count(STORE_WAIT);
-                Holders::Waiting(wait_unavailable())
+        Job::Holders { row, linked } => {
+            // The store's list rules when it gives one. When it cannot (a
+            // wait) or lists nobody, the candidates are the linked peers the
+            // row's own audience allows.
+            let answer = match store.holders_of(&row).await {
+                Ok(Holders::Peers(list)) if !list.is_empty() => Holders::Peers(list),
+                other => {
+                    if other.is_err() {
+                        count(STORE_WAIT);
+                    }
+                    count(CANDIDATE_SCAN);
+                    candidates(&store, &row, linked).await
+                }
             };
             BlobIn::Holders { row, answer }
         }

@@ -18,11 +18,27 @@ use super::*;
 use crate::store_port::PlanHead;
 
 /// A founded public room (`Fixture`), and what a file row in it needs.
-struct Fixture {
-    live: Live,
-    pen: Pen,
+pub(crate) struct Fixture {
+    pub(crate) live: Live,
+    pub(crate) pen: Pen,
     group: String,
     head: [u8; 32],
+}
+
+/// A founded public room on a fresh real engine (for tests in other modules).
+pub(crate) async fn room_fixture(seed: u8) -> Fixture {
+    room(seed).await
+}
+
+/// A public inline file row for `bytes` in the room, put through the port.
+pub(crate) async fn file_row_in(r: &Fixture, bytes: &[u8]) -> (Vec<u8>, RowId) {
+    r.put_inline(bytes).await
+}
+
+/// Keep `bytes` for `row` through the port's `adopt_blobs`.
+pub(crate) async fn adopt_bytes(store: &PersistStore, row: &RowId, bytes: &[u8]) {
+    let out = store.adopt_blobs(row, &[adopt(bytes)]).await.unwrap();
+    assert_eq!(out, vec![AdoptOutcome::Admitted]);
 }
 
 async fn room(seed: u8) -> Fixture {

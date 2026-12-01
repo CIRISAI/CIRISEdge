@@ -73,7 +73,7 @@ pub const BLOB_NOT_SERVED: &str = "blob_not_served";
 /// The store did not decide (a placement it does not answer).
 pub const BLOB_UNDECIDED: &str = "blob_undecided";
 /// The placement says yes and the bytes are not held here.
-pub const BLOB_NOT_HELD: &str = "blob_not_held";
+pub const BLOB_NOT_HELD: &str = crate::store_port::MAY_SERVE_NOT_HELD;
 /// A private room's file: the store never opens the sealed bytes, so no
 /// later ask answers differently. Final.
 pub const BLOB_SEALED: &str = "blob_sealed_not_plain";
