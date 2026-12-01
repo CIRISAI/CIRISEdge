@@ -1835,10 +1835,17 @@ fn node_an_accord_object_outcome_is_always_applied_retried_or_refused() {
 
 /// Rows over a shaped link on the in-memory store (where the audience answer
 /// is Yes): several rows, the last bigger than one cell so it crosses as
-/// fragments, all held at the other end, in the order written, with nothing
-/// refused.
+/// fragments, all held at the other end with nothing refused.
+///
+/// The ORDER of admission at the receiver is not asserted, because
+/// replication does not promise one: rows are wanted and served as a set (the
+/// serve table is keyed by statement id, and classes are served in class
+/// order), so rows written close together may be admitted in another order.
+/// The store keeps a row that waits on another, and a reader orders chat by
+/// the rows' own instants. An earlier form of this witness asserted the
+/// written order and failed once in the release gate for that reason.
 #[tokio::test]
-async fn node_shaped_rows_with_one_bigger_than_a_cell_deliver_in_order() {
+async fn node_shaped_rows_with_one_bigger_than_a_cell_all_deliver() {
     let (a, b, ma, mb) = shaping_pair(true, true).await;
     eventually("both ends shaped", || async {
         ma.shaped_links() == 1 && mb.shaped_links() == 1
@@ -1855,18 +1862,15 @@ async fn node_shaped_rows_with_one_bigger_than_a_cell_deliver_in_order() {
     for r in &rows {
         eventually("b holds the row", || async { holds(&b, r).await }).await;
     }
-    let page = futures::executor::block_on(b.store.since(None, 1000)).unwrap();
-    let at: Vec<usize> = rows
-        .iter()
-        .map(|r| {
-            let (id, _) = b.store.ids_for(r).unwrap();
-            page.items
-                .iter()
-                .position(|i| i.statement_id == id)
-                .unwrap()
-        })
-        .collect();
-    assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+    let page = b.store.since(None, 1000).await.unwrap();
+    for r in &rows {
+        let (id, _) = b.store.ids_for(r).unwrap();
+        assert_eq!(
+            page.items.iter().filter(|i| i.statement_id == id).count(),
+            1,
+            "each row is held exactly once"
+        );
+    }
     assert_eq!(refusals(&ma), 0, "{:?}", ma.refusal_totals());
     assert_eq!(refusals(&mb), 0, "{:?}", mb.refusal_totals());
     ma.shutdown(Duration::from_secs(2)).await;
