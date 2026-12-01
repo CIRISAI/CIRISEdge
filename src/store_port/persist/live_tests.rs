@@ -1029,22 +1029,24 @@ fn thumbprint_of(id: &str) -> [u8; 32] {
 
 /// A node on a real engine: its key, its destination, its link seed and the
 /// store the mesh runs on.
-struct RealNode {
-    store: Arc<PersistStore>,
+pub(super) struct RealNode {
+    pub(super) store: Arc<PersistStore>,
     _dir: tempfile::TempDir,
-    key: String,
-    dest: [u8; 16],
-    seed: [u8; 32],
+    pub(super) key: String,
+    pub(super) dest: [u8; 16],
+    pub(super) seed: [u8; 32],
     /// The 32-byte thumbprint inside the node's identity reference.
-    kid: [u8; 32],
-    record: Vec<u8>,
-    route: Vec<u8>,
+    pub(super) kid: [u8; 32],
+    pub(super) record: Vec<u8>,
+    pub(super) route: Vec<u8>,
+    /// The engine's own composite signer, for what signs outside the engine.
+    pub(super) signer: Arc<LocalSigner>,
 }
 
 /// A node with its own key record and route row from the engine's producers,
 /// whose route states the REAL static link key of `seed` as its transit key
 /// and a destination derived from its transport keys.
-async fn real_node(seed_byte: u8) -> RealNode {
+pub(super) async fn real_node(seed_byte: u8) -> RealNode {
     let (live, signer) = open_composite(seed_byte).await;
     real_node_on(live, signer, seed_byte).await
 }
@@ -1108,10 +1110,11 @@ async fn real_node_on(live: Live, signer: Arc<LocalSigner>, seed_byte: u8) -> Re
         kid,
         record,
         route: out.own_voice.unwrap(),
+        signer,
     }
 }
 
-fn mesh_config(
+pub(super) fn mesh_config(
     n: &RealNode,
     layer: Arc<dyn crate::mesh::link::LinkLayer>,
     prefer: Vec<[u8; 16]>,

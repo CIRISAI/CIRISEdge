@@ -1558,7 +1558,7 @@ async fn node_a_join_request_on_an_attributed_link_is_held_until_confirm() {
 #[path = "wire_witness_blob_direct.rs"]
 mod wire_witness_blob_direct;
 #[path = "wire_witness_call.rs"]
-mod wire_witness_call;
+pub(crate) mod wire_witness_call;
 #[path = "wire_witness_onion.rs"]
 mod wire_witness_onion;
 #[path = "wire_witness_pacer_pairing.rs"]
@@ -1638,8 +1638,8 @@ async fn node_a_sealed_envelope_goes_through_the_mailbox_and_is_delivered_once()
 
 /// A link layer that reports every link as one hop, so the shaping book
 /// finds it shapeable. Everything else is the in-memory layer's.
-struct OneHop {
-    inner: Arc<MemLink>,
+pub(crate) struct OneHop {
+    pub(crate) inner: Arc<MemLink>,
 }
 
 #[async_trait]
@@ -1694,7 +1694,7 @@ impl LinkLayer for OneHop {
 }
 
 #[allow(clippy::unnecessary_wraps)] // the config field is an `Option`
-fn shaping_on() -> Option<ShapingPolicy> {
+pub(crate) fn shaping_on() -> Option<ShapingPolicy> {
     Some(ShapingPolicy {
         offers_by_default: true,
         ..ShapingPolicy::default()

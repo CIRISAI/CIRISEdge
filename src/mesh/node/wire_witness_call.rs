@@ -207,12 +207,29 @@ impl crate::mesh::driver::Clock for PausedClock {
     }
 }
 
-struct Cast {
+pub(crate) struct Cast {
     /// The call's clock, one for the whole cast so source times agree.
-    clock: Arc<TokioClock>,
+    pub(crate) clock: Arc<TokioClock>,
     people: Vec<Person>,
-    meshes: Vec<MeshHandle>,
-    _net: crate::mesh::link::mem::MemNet,
+    pub(crate) meshes: Vec<MeshHandle>,
+    pub(crate) _net: crate::mesh::link::mem::MemNet,
+}
+
+impl Cast {
+    /// A cast of nodes someone else built (real stores): only the meshes and
+    /// the call clock, no people.
+    pub(crate) fn of_meshes(
+        clock: Arc<TokioClock>,
+        meshes: Vec<MeshHandle>,
+        net: crate::mesh::link::mem::MemNet,
+    ) -> Self {
+        Self {
+            clock,
+            people: Vec::new(),
+            meshes,
+            _net: net,
+        }
+    }
 }
 
 fn roster(people: &[Person], who: &[usize]) -> Roster {
@@ -489,7 +506,7 @@ async fn reaches(c: &Cast, from: usize, to: usize) {
     .await;
 }
 
-async fn publish(c: &Cast, i: usize) -> StreamId {
+pub(crate) async fn publish(c: &Cast, i: usize) -> StreamId {
     c.meshes[i]
         .call()
         .unwrap()
@@ -502,7 +519,7 @@ async fn publish(c: &Cast, i: usize) -> StreamId {
         .unwrap()
 }
 
-fn say(c: &Cast, i: usize, stream: StreamId, text: &str) {
+pub(crate) fn say(c: &Cast, i: usize, stream: StreamId, text: &str) {
     c.meshes[i]
         .call()
         .unwrap()
@@ -519,7 +536,7 @@ fn say(c: &Cast, i: usize, stream: StreamId, text: &str) {
 }
 
 /// Everything the host of `i` is handed within `wait`.
-async fn heard(c: &Cast, i: usize, wait: Duration) -> Vec<ReceivedFrame> {
+pub(crate) async fn heard(c: &Cast, i: usize, wait: Duration) -> Vec<ReceivedFrame> {
     let mut v = Vec::new();
     let end = Instant::now() + wait;
     while let Some(left) = end.checked_duration_since(Instant::now()) {
@@ -533,7 +550,7 @@ async fn heard(c: &Cast, i: usize, wait: Duration) -> Vec<ReceivedFrame> {
 
 /// Say `tick-N` every 40 ms until `i` has been handed `want` frames that
 /// satisfy `keep`, or `secs` pass. Returns what was kept.
-async fn talk_until(
+pub(crate) async fn talk_until(
     c: &Cast,
     from: usize,
     stream: StreamId,
@@ -1411,5 +1428,69 @@ async fn node_a_non_member_is_not_dialled_while_the_standing_read_is_unavailable
     .await;
     assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 0);
     assert_eq!(c.meshes[0].media_links(), 0);
+    stop(c).await;
+}
+
+/// Would catch a media link opened by a peer that is not on the call: with the
+/// standing read Unavailable the responder cannot ask the store which room the
+/// stranger shares, so the running call's roster rules and the open is refused
+/// at open, by name, with no link kept.
+#[tokio::test(start_paused = true)]
+async fn node_a_media_open_from_a_peer_not_on_the_call_is_refused_at_open() {
+    let c = cast(
+        &["alice", "bob", "xavier"],
+        &[Some(1), None, Some(0)],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true, true],
+    )
+    .await;
+    standing_unavailable(&c);
+    members_programmed(&c, |_| crate::store_port::RoomMember::Member {
+        identity: "m".into(),
+        verifying_key: vec![1],
+        over: [1; 32],
+    });
+    attributed(&c, &[(0, 1), (0, 2)]).await;
+    // Alice and bob hold a call; xavier believes he is a member of his own.
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    c.people[2].table.set(
+        &c.people[2].s.me,
+        MemberVerdict::Member {
+            key: composite("xavier").public_key().as_bytes().to_vec(),
+            roster_version: 1,
+        },
+    );
+    c.people[2].table.set(
+        &c.people[0].s.me,
+        MemberVerdict::Member {
+            key: composite("alice").public_key().as_bytes().to_vec(),
+            roster_version: 1,
+        },
+    );
+    c.meshes[2]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 2, &[0, 2]))
+        .await
+        .unwrap();
+    until("alice refuses xavier's open", 60, || async {
+        count_node(&c.meshes[0], "mesh_media_refused_not_on_roster") >= 1
+    })
+    .await;
+    // Alice holds her member's link, and never one to xavier.
+    until("alice and bob hold their link", 30, || async {
+        c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1
+    })
+    .await;
+    assert_eq!(c.meshes[0].media_links(), 1);
     stop(c).await;
 }

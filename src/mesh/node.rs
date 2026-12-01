@@ -4401,7 +4401,7 @@ impl MeshHandle {
 
 #[cfg(test)]
 #[path = "node/tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod wire_witness_anchor;
