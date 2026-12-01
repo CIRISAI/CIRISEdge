@@ -922,6 +922,16 @@ impl LinkSession {
             SessionEvent::Store(answer) => self.on_store(answer),
             SessionEvent::Tick { now_ms } => self.on_tick(now_ms),
             SessionEvent::Closed => {
+                // The far end's own deadline can close the link first. The
+                // cause is a fact of this end's state, so it is named whoever
+                // closed, once the silence has lasted half the deadline (a
+                // Hello, when one is sent, follows `Up` within a round trip).
+                if self.close_cause.is_none()
+                    && self.now_ms.saturating_sub(self.up_ms).saturating_mul(2)
+                        >= self.cfg.handshake_timeout_ms
+                {
+                    self.close_cause = self.silence_cause();
+                }
                 self.drop_secrets();
                 self.state = LinkState::Closed {
                     token: "mesh_peer_link_closed",
@@ -1040,6 +1050,31 @@ impl LinkSession {
         out
     }
 
+    /// What this end can say about an unkeyed link's silence. A dialler that
+    /// has no route for the destination it dialled (the store has answered)
+    /// and was handed no plain Hello (an unannounced end sends none) cannot
+    /// start; a dialled end that saw the link-open and no handshake part was
+    /// never started by its dialler. Only while unkeyed.
+    fn silence_cause(&self) -> Option<&'static str> {
+        if !matches!(
+            self.state,
+            LinkState::AwaitingHello | LinkState::Handshaking
+        ) {
+            return None;
+        }
+        if self.initiator
+            && self.ihs.is_none()
+            && !self.plain_hello_seen
+            && !matches!(self.pending, Some(Pending::Dial))
+        {
+            Some(TOKEN_TIMEOUT_NO_ROUTE)
+        } else if !self.initiator && self.link_open_seen && self.parts.is_empty() {
+            Some(TOKEN_TIMEOUT_DIALLER_SILENT)
+        } else {
+            None
+        }
+    }
+
     fn on_tick(&mut self, now_ms: u64) -> Vec<SessionAction> {
         self.now_ms = now_ms;
         if self.initiator
@@ -1053,24 +1088,7 @@ impl LinkSession {
             LinkState::AwaitingHello | LinkState::Handshaking
         );
         if unkeyed && now_ms.saturating_sub(self.up_ms) >= self.cfg.handshake_timeout_ms {
-            // What this end can say about the silence. A dialler that has no
-            // route for the destination it dialled and was handed no plain
-            // Hello (an unannounced end sends none) cannot start; a dialled
-            // end that saw the link-open and no handshake part was never
-            // started by its dialler.
-            // Only once the store has said it holds no route: a route question
-            // still out proves nothing.
-            self.close_cause = if self.initiator
-                && self.ihs.is_none()
-                && !self.plain_hello_seen
-                && !matches!(self.pending, Some(Pending::Dial))
-            {
-                Some(TOKEN_TIMEOUT_NO_ROUTE)
-            } else if !self.initiator && self.link_open_seen && self.parts.is_empty() {
-                Some(TOKEN_TIMEOUT_DIALLER_SILENT)
-            } else {
-                None
-            };
+            self.close_cause = self.silence_cause();
             return self.fail("mesh_peer_handshake_timeout");
         }
         Vec::new()
