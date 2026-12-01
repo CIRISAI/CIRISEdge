@@ -286,7 +286,7 @@ use ciris_persist::federation::edition2::fixture_occurrence::{put_bind, BindOpti
 use ciris_persist::federation::edition2::fixture_switch::{key_record, kid};
 use ciris_verify_core::cde::{self, Value};
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

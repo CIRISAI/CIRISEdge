@@ -50,6 +50,20 @@ async fn copy_row(from: &RealNode, to: &RealNode, row: &RowId) {
 /// The room `a` founds with both nodes as members, on both engines. Both key
 /// records must be held at `a` first (they cross in the hello).
 async fn found_room_for(a: &RealNode, b: &RealNode) -> (String, [u8; 32]) {
+    let (t, g, _) = found_room_with_head(a, b).await;
+    (t, g)
+}
+
+/// [`found_room_for`], and the founding row (a content row names it as its
+/// head).
+async fn found_room_with_head(
+    a: &RealNode,
+    b: &RealNode,
+) -> (
+    String,
+    [u8; 32],
+    ciris_persist::federation::edition2::names::RowId,
+) {
     let at = chrono::Utc::now() - chrono::Duration::minutes(5);
     let founded = a
         .store
@@ -90,7 +104,7 @@ async fn found_room_for(a: &RealNode, b: &RealNode) -> (String, [u8; 32]) {
         .expect("the member voices the founding row");
     copy_row(b, a, &row).await;
     let gid = room_group_id(&founded.group_id).expect("a group text");
-    (founded.group_id, gid)
+    (founded.group_id, gid, row_id)
 }
 
 /// Would catch a room whose membership the real store cannot read on both
@@ -312,4 +326,342 @@ async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping
     for m in cast.meshes {
         m.shutdown(Duration::from_secs(2)).await;
     }
+}
+
+/// A link layer that is one hop (so the shaping book shapes it) and records
+/// the length of every message it is asked to send, by node.
+struct RecordingHop {
+    inner: Arc<crate::mesh::link::mem::MemLink>,
+    sends: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::mesh::link::LinkLayer for RecordingHop {
+    async fn dial(
+        &self,
+        to: &crate::mesh::link::Destination,
+    ) -> Result<crate::mesh::link::LinkHandle, crate::mesh::link::LinkError> {
+        self.inner.dial(to).await
+    }
+    async fn dial_with_identity(
+        &self,
+        to: &crate::mesh::link::Destination,
+        keys: &crate::mesh::link::PeerKeys,
+    ) -> Result<crate::mesh::link::LinkHandle, crate::mesh::link::LinkError> {
+        self.inner.dial_with_identity(to, keys).await
+    }
+    async fn send(
+        &self,
+        link: crate::mesh::link::LinkHandle,
+        bytes: Vec<u8>,
+    ) -> Result<(), crate::mesh::link::LinkError> {
+        self.sends.lock().unwrap().push(bytes.len());
+        self.inner.send(link, bytes).await
+    }
+    async fn close(&self, link: crate::mesh::link::LinkHandle) {
+        self.inner.close(link).await;
+    }
+    fn part_size(&self, link: crate::mesh::link::LinkHandle) -> usize {
+        self.inner.part_size(link)
+    }
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), crate::mesh::link::LinkError> {
+        self.inner.announce(app_data).await
+    }
+    fn own_destination(&self) -> [u8; 16] {
+        self.inner.own_destination()
+    }
+    fn take_events(&self) -> Option<tokio::sync::mpsc::Receiver<crate::mesh::link::LinkEvent>> {
+        self.inner.take_events()
+    }
+    fn path_of(
+        &self,
+        _link: crate::mesh::link::LinkHandle,
+        _peer: [u8; 16],
+    ) -> crate::mesh::link::PathKind {
+        crate::mesh::link::PathKind::Neighbour
+    }
+}
+
+/// Two real nodes that agreed shaping over a recording one-hop layer; the
+/// lengths of everything each end sent are logged per node.
+struct ShapedPair {
+    a: RealNode,
+    b: RealNode,
+    meshes: Vec<crate::mesh::node::MeshHandle>,
+    sends: [Arc<std::sync::Mutex<Vec<usize>>>; 2],
+}
+
+async fn shaped_pair(seed_a: u8, seed_b: u8, net_seed: u64) -> ShapedPair {
+    let net = crate::mesh::link::mem::MemNet::new(net_seed);
+    let (a, b) = (real_node(seed_a).await, real_node(seed_b).await);
+    let sends = [
+        Arc::new(std::sync::Mutex::new(Vec::new())),
+        Arc::new(std::sync::Mutex::new(Vec::new())),
+    ];
+    let mut meshes = Vec::new();
+    for (i, n) in [&a, &b].into_iter().enumerate() {
+        let layer: Arc<dyn crate::mesh::link::LinkLayer> = Arc::new(RecordingHop {
+            inner: net.node_with_keys(
+                n.dest,
+                crate::mesh::link::PeerKeys {
+                    reticulum_x25519: n.seed,
+                    reticulum_ed25519: [n.seed[0].wrapping_add(1); 32],
+                },
+            ),
+            sends: sends[i].clone(),
+        });
+        let mut cfg =
+            super::live_tests::mesh_config(n, layer, if i == 0 { vec![b.dest] } else { vec![] });
+        cfg.shaping = crate::mesh::node::tests::shaping_on();
+        meshes.push(crate::mesh::node::Mesh::start(cfg).await.unwrap());
+    }
+    until(
+        "both nodes know each other and the link is shaped",
+        60,
+        || async {
+            meshes[0].knows_peer(&PeerRef::new(&b.key))
+                && meshes[1].knows_peer(&PeerRef::new(&a.key))
+                && meshes[0].shaped_links() == 1
+                && meshes[1].shaped_links() == 1
+        },
+    )
+    .await;
+    // Keep the net alive for the nodes' life.
+    std::mem::forget(net);
+    ShapedPair {
+        a,
+        b,
+        meshes,
+        sends,
+    }
+}
+
+impl ShapedPair {
+    fn marks(&self) -> [usize; 2] {
+        [
+            self.sends[0].lock().unwrap().len(),
+            self.sends[1].lock().unwrap().len(),
+        ]
+    }
+
+    /// After `marks`, every message either end sent was one length: one cell.
+    fn assert_only_cells_since(&self, marks: [usize; 2]) {
+        for (i, log) in self.sends.iter().enumerate() {
+            let v = log.lock().unwrap();
+            let after = &v[marks[i]..];
+            assert!(!after.is_empty(), "node {i} sent something");
+            let first = after[0];
+            assert!(
+                after.iter().all(|l| *l == first),
+                "node {i}: every message since shaping is one cell ({first} bytes): {:?}",
+                after.iter().collect::<std::collections::BTreeSet<_>>()
+            );
+        }
+    }
+
+    async fn shutdown(self) {
+        for m in self.meshes {
+            m.shutdown(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+/// Room chat as it stands today on the real store: the sender offers the row
+/// to the audience check, persist answers `Undecided` ("the row names a room
+/// this read does not resolve", until v62.1 places room rows from the room's
+/// roster), the port answers the named wait `audience_undecided`, the
+/// audience-wait counter moves, the row is held back from the Have, and
+/// NOTHING is refused (a wait, not a no).
+///
+/// THIS TEST FAILS THE DAY PERSIST ANSWERS YES. The one-line change then: drop
+/// the three "wait" assertions below and assert instead that the peer's store
+/// holds the row (`p.b.store.has(&id)`) and that it crossed in cells
+/// (`p.assert_only_cells_since(marks)`), as the rows witness does.
+#[tokio::test]
+async fn persist_adapter_room_chat_rows_wait_on_persists_audience_undecided() {
+    use ciris_persist::ask::produce::{content_row, ContentFacts, GroupKind, Pen, RoomVoice};
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    use ciris_verify_core::cde::Value;
+    let p = shaped_pair(0xe5, 0xe6, 93).await;
+    let (text, _group, head) = found_room_with_head(&p.a, &p.b).await;
+    let (kid, iss) = signer_identity(&p.a.signer).await.expect("identity");
+    let pen = Pen { kid, iss };
+    let facts = ContentFacts {
+        kind: GroupKind::Community,
+        group: &text,
+        head: &head.0,
+        prev: None,
+        further_prev: &[],
+        answers: None,
+        voice: RoomVoice::Public,
+        asserted_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap(),
+    };
+    let body = Value::Map(vec![(
+        Value::Text("text".into()),
+        Value::Text("hello".into()),
+    )]);
+    let draft = content_row(&pen, "chat:message:v1", &body, &facts).expect("a draft");
+    let statement = p.a.store.engine.sign_draft(&draft).await.expect("signed");
+    p.a.store
+        .put(Arc::from(&statement[..]), None)
+        .await
+        .unwrap();
+    p.meshes[0].store_changed();
+    // The exact call, its inputs and its answer.
+    let dir = p.a.store.engine.federation_directory();
+    let row = ciris_persist::federation::edition2::names::RowId::of_statement(&statement).unwrap();
+    let raw = ciris_persist::ask::audience::may_receive(dir.as_ref(), &row, &p.b.key)
+        .await
+        .expect("answered");
+    println!(
+        "persist_adapter AUDIENCE ask::audience::may_receive(dir, row {row:?}, peer {}) -> {raw:?}",
+        p.b.key
+    );
+    assert!(
+        format!("{raw:?}").contains("the row names a room this read does not resolve"),
+        "{raw:?}"
+    );
+    let id = p.a.store.id_of(&statement).await.unwrap().unwrap().0;
+    assert!(matches!(
+        p.a.store
+            .may_receive(&PeerRef::new(&p.b.key), &id)
+            .await
+            .unwrap(),
+        crate::store_port::MayReceive::Waiting(_)
+    ));
+    until("the sender holds the row back, counted", 60, || async {
+        p.meshes[0]
+            .metrics_totals()
+            .get("mesh_advertise_waiting")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    })
+    .await;
+    assert!(!p.b.store.has(&id).await.unwrap(), "not delivered");
+    // The wait is the store's, named and counted; nothing was refused.
+    assert!(
+        matches!(
+            p.a.store
+                .may_receive(&PeerRef::new(&p.b.key), &id)
+                .await
+                .unwrap(),
+            crate::store_port::MayReceive::Waiting(crate::store_port::WaitKind::Other(w))
+                if &*w == crate::store_port::persist::AUDIENCE_UNDECIDED
+        ),
+        "the named wait"
+    );
+    assert!(p.a.store.counters().store_port_audience_waits >= 1);
+    assert!(
+        p.meshes[0]
+            .refusal_totals()
+            .keys()
+            .all(|k| !k.contains("audience")),
+        "{:?}",
+        p.meshes[0].refusal_totals()
+    );
+    p.shutdown().await;
+}
+
+/// Would catch shaped rows that do not deliver on the real store: two
+/// offering nodes agree shaping; one writes rows of a kind the store DOES
+/// decide (founding rosters of rooms of its own, one carrying a body bigger
+/// than a cell so it crosses as fragments); the other's real store holds them,
+/// in order; after shaping resolved, every message either end put on the link
+/// was exactly one cell, so nothing crossed unshaped.
+#[tokio::test]
+async fn persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells() {
+    let p = shaped_pair(0xe7, 0xe8, 94).await;
+    // Replication has started at both ends: the bring-up messages are behind
+    // us, and from here everything either end sends is replication.
+    until("replication started at both ends", 60, || async {
+        p.meshes
+            .iter()
+            .all(|m| m.metrics_totals().get("mesh_node_repl_started").copied() == Some(1))
+    })
+    .await;
+    let marks = p.marks();
+    // Rows of a kind the store DOES decide: the node's own route row,
+    // republished three times (each names the one before as its head). Each
+    // statement carries a composite signature, so each is bigger than a cell.
+    use ciris_persist::federation::edition2::names::RowId as EngineRow;
+    use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms, BindTransport};
+    let mut statements: Vec<Vec<u8>> = Vec::new();
+    let dir = p.a.store.engine.federation_directory();
+    let mut head = EngineRow::of_statement(&p.a.route).expect("the first route row");
+    use crate::mesh::handshake::StaticDecap as _;
+    let transit = crate::mesh::handshake::SoftStatic::from_seed(&p.a.seed)
+        .public()
+        .to_vec();
+    for n in 1..=3u64 {
+        let terms = BindTerms {
+            author: p.a.key.clone(),
+            identity_key_id: p.a.key.clone(),
+            occurrence_key_id: p.a.key.clone(),
+            device_class: "server".into(),
+            asserted_at_ms: super::live_tests::now_ms() + n,
+            transport: Some(BindTransport {
+                reticulum_x25519_pubkey: vec![p.a.seed[0]; 32],
+                reticulum_ed25519_pubkey: vec![p.a.seed[0].wrapping_add(1); 32],
+                app_name: "ciris.federation".into(),
+                aspects: vec!["serve".into()],
+                transit_xwing_pubkey: Some(transit.clone()),
+                onion_hop_xwing_pubkey: None,
+            }),
+            head: Some(head),
+            ..Default::default()
+        };
+        let out = publish_bind(dir.as_ref(), Some(&p.a.signer), Some(&p.a.signer), &terms)
+            .await
+            .unwrap_or_else(|e| panic!("publish_bind: {} / {e}", e.kind()));
+        assert!(out.landed, "the republished route row lands");
+        let bytes = out.own_voice.expect("its statement");
+        head = EngineRow::of_statement(&bytes).expect("a row id");
+        let raw = ciris_persist::ask::audience::may_receive(dir.as_ref(), &head, &p.b.key).await;
+        assert!(
+            matches!(raw, Ok(ciris_persist::ask::audience::MayReceive::Yes)),
+            "the store decides a route row: {raw:?}"
+        );
+        statements.push(bytes);
+        p.meshes[0].store_changed();
+    }
+    assert!(
+        statements.iter().any(|s| s.len() > 1_400),
+        "one row is bigger than a cell"
+    );
+    for (n, bytes) in statements.iter().enumerate() {
+        let id = p.b.store.id_of(bytes).await.unwrap().expect("an id").0;
+        until(&format!("b holds row {n}"), 120, || async {
+            p.b.store.has(&id).await.unwrap()
+        })
+        .await;
+    }
+    // The chain is applied as a chain: replication hands rows over in the
+    // order the receiver's Wants and applies land, which is not the sender's
+    // order, but the head each row names is what decides: b reads a's route
+    // as the LAST row, the one the others lead to.
+    let last =
+        ciris_persist::federation::edition2::names::RowId::of_statement(statements.last().unwrap())
+            .unwrap();
+    let mut in_force = None;
+    for _ in 0..600 {
+        if let Ok(crate::store_port::RouteAnswer::Usable { route, .. }) =
+            p.b.store
+                .node_route(
+                    &PeerRef::new(&p.a.key),
+                    i64::try_from(super::live_tests::now_ms()).unwrap(),
+                )
+                .await
+        {
+            if route.row_id.0 == last.0 {
+                in_force = Some(route.row_id);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(in_force.is_some(), "b reads a's newest route row in force");
+    p.assert_only_cells_since(marks);
+    assert_eq!(p.meshes[0].shaped_links(), 1);
+    p.shutdown().await;
 }

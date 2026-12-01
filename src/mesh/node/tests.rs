@@ -1832,3 +1832,43 @@ fn node_an_accord_object_outcome_is_always_applied_retried_or_refused() {
     assert_eq!(accord_object_verdict(&r(true)), ObjectVerdict::Retry);
     assert_eq!(accord_object_verdict(&r(false)), ObjectVerdict::Refused);
 }
+
+/// Rows over a shaped link on the in-memory store (where the audience answer
+/// is Yes): several rows, the last bigger than one cell so it crosses as
+/// fragments, all held at the other end, in the order written, with nothing
+/// refused.
+#[tokio::test]
+async fn node_shaped_rows_with_one_bigger_than_a_cell_deliver_in_order() {
+    let (a, b, ma, mb) = shaping_pair(true, true).await;
+    eventually("both ends shaped", || async {
+        ma.shaped_links() == 1 && mb.shaped_links() == 1
+    })
+    .await;
+    let rows: Vec<Vec<u8>> = [20usize, 40, 2_000]
+        .iter()
+        .enumerate()
+        .map(|(n, size)| format!("chat-{n}-{}", "x".repeat(*size)).into_bytes())
+        .collect();
+    for r in &rows {
+        put(&a, &ma, r).await;
+    }
+    for r in &rows {
+        eventually("b holds the row", || async { holds(&b, r).await }).await;
+    }
+    let page = futures::executor::block_on(b.store.since(None, 1000)).unwrap();
+    let at: Vec<usize> = rows
+        .iter()
+        .map(|r| {
+            let (id, _) = b.store.ids_for(r).unwrap();
+            page.items
+                .iter()
+                .position(|i| i.statement_id == id)
+                .unwrap()
+        })
+        .collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+    assert_eq!(refusals(&ma), 0, "{:?}", ma.refusal_totals());
+    assert_eq!(refusals(&mb), 0, "{:?}", mb.refusal_totals());
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
