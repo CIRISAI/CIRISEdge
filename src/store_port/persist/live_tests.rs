@@ -1561,6 +1561,46 @@ async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineR
     (live, signer, founded.group_id, row_id)
 }
 
+/// The adapter's `room_member` over the engine's real room read: the founder
+/// is a member (with what proves it), a key nobody seated is not, and a room
+/// the engine holds nothing of is a wait, never "not a member".
+#[tokio::test]
+async fn store_port_live_room_member_answers_member_not_member_and_waiting() {
+    use crate::store_port::{peer_thumbprint, room_group_id, RoomMember};
+    use ciris_persist::federation::types::identity_type;
+    let (live, _signer, group, _row) = founded_room(0xd1).await;
+    let room = room_group_id(&group).expect("the founded room's id is a group text");
+    let node = live
+        .store
+        .engine
+        .register_self_federation_key(identity_type::PRIMITIVE, None, None)
+        .await
+        .expect("the founder's key");
+    let key = peer_thumbprint(&PeerRef::new(&node)).expect("an identity reference");
+    match StorePort::room_member(&live.store, &room, &key)
+        .await
+        .expect("answered")
+    {
+        RoomMember::Member { verifying_key, .. } => assert!(!verifying_key.is_empty()),
+        other => panic!("the founder is a member: {other:?}"),
+    }
+    assert_eq!(
+        StorePort::room_member(&live.store, &room, &[9u8; 32])
+            .await
+            .expect("answered"),
+        RoomMember::NotMember
+    );
+    let unknown = StorePort::room_member(&live.store, &[7u8; 32], &key).await;
+    println!("store_port_live room_member of an unknown room: {unknown:?}");
+    assert!(
+        matches!(
+            unknown,
+            Ok(RoomMember::Waiting(_)) | Err(PortError::Unavailable(_))
+        ),
+        "{unknown:?}"
+    );
+}
+
 /// A founded room's `group:roster` row is class 1 in the feed, beside the
 /// class 0 key record and genesis.
 #[tokio::test]

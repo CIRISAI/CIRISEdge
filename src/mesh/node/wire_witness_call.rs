@@ -1281,3 +1281,47 @@ async fn node_a_call_toward_a_shaped_only_peer_is_refused_by_name_at_the_caller(
     assert_eq!(c.meshes[0].media_links(), 0);
     stop(c).await;
 }
+
+/// Would catch a membership answer that is not the store's: `StoreRoomMembers`
+/// maps the store port's `room_member` onto the call's verdict, and a store
+/// that cannot say, or a room that names no group, is a wait.
+#[tokio::test]
+async fn node_the_call_reads_membership_from_the_store_port() {
+    use crate::store_port::RoomMember;
+    let net = crate::mesh::link::mem::MemNet::new(63);
+    let s = own_spec(&net, "carol", 0x9f, keys_of(0x55));
+    let group = [3u8; 32];
+    let text: crate::call::types::RoomRef = {
+        use base64::Engine as _;
+        Arc::from(format!(
+            "group-{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(group)
+        ))
+    };
+    let peer = PeerRef::new(&ckt_urn(&[5u8; 32]));
+    let members = crate::mesh::wire::call::StoreRoomMembers(s.store.clone());
+    // Not programmed: a wait.
+    assert!(members.room_member(&text, &peer).await.is_err());
+    s.store.set_room_member(
+        group,
+        [5u8; 32],
+        RoomMember::Member {
+            identity: "x".into(),
+            verifying_key: vec![1, 2, 3],
+            over: [7u8; 32],
+        },
+    );
+    assert!(matches!(
+        members.room_member(&text, &peer).await.unwrap(),
+        MemberVerdict::Member { key, .. } if key == vec![1, 2, 3]
+    ));
+    s.store
+        .set_room_member(group, [5u8; 32], RoomMember::NotMember);
+    assert_eq!(
+        members.room_member(&text, &peer).await.unwrap(),
+        MemberVerdict::NotMember
+    );
+    // A room that names no group is a wait, never a refusal.
+    let bad: crate::call::types::RoomRef = Arc::from("room-node-witness");
+    assert!(members.room_member(&bad, &peer).await.is_err());
+}

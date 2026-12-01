@@ -63,7 +63,7 @@ use super::frame::{
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
-use super::mailbox::SendOutcome;
+use super::mailbox::{Membership, SendOutcome};
 use super::metrics::Recorder;
 use super::pace::{EgressPort, PaceSink, PacerTask, PieceGate, Queued};
 use super::peer::PaceRoutes;
@@ -109,8 +109,8 @@ use crate::onion::hop_key::OwnHopKey;
 use crate::onion::liveness::LivenessEvidence;
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::{
-    ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId,
-    StorePort,
+    ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RoomMember, RouteAnswer,
+    RowId, StorePort,
 };
 
 /// Count: a frame for replication was dropped because its task is behind.
@@ -1867,11 +1867,28 @@ async fn mail_loop(
         };
         let now = sh.clock.now_ms();
         wire.handle(input, now);
-        // The store's `room_member` is not served at this pin: every ask is
-        // answered Unknown (asked again later), so nothing is announced on a
-        // guess.
+        // The store's `room_member` answers each ask. `Waiting`, an error and a
+        // peer whose key cannot be read are Unknown (asked again later): never
+        // "not a member", and nothing is announced on a guess.
         let asks = wire.membership_asks(now);
-        wire.answer_unknown(&asks, now);
+        for ask in asks {
+            let member = match thumbprint_of(&ask.peer) {
+                Some(key) => match sh.store.room_member(&ask.room, &key).await {
+                    Ok(RoomMember::Member { .. }) => Membership::Member,
+                    Ok(RoomMember::NotMember) => Membership::NotMember,
+                    Ok(RoomMember::Waiting(_)) | Err(_) => Membership::Unknown,
+                },
+                None => Membership::Unknown,
+            };
+            wire.handle(
+                MailInput::Membership {
+                    link: ask.link,
+                    room: ask.room,
+                    member,
+                },
+                now,
+            );
+        }
     }
 }
 
@@ -3605,12 +3622,7 @@ fn pairing_act(sh: &Arc<Shared>, events: Vec<PairingEvent>, mut fresh: Option<In
 /// (`urn:ietf:params:oauth:ckt:sha-256:` plus the base64url of the
 /// thumbprint). Never made up from other text: anything else is `None`.
 fn thumbprint_of(peer: &PeerRef) -> Option<[u8; 32]> {
-    use base64::Engine as _;
-    let rest = peer.0.strip_prefix("urn:ietf:params:oauth:ckt:sha-256:")?;
-    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(rest)
-        .ok()?;
-    <[u8; 32]>::try_from(b.as_slice()).ok()
+    crate::store_port::peer_thumbprint(peer)
 }
 
 impl MeshHandle {

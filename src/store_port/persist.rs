@@ -59,8 +59,8 @@ use super::{
     AccordItem as PortAccordItem, AccordSet as PortAccordSet, AdoptItem, AdoptOutcome, Audience,
     BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders, MayReceive, MayServe, MayShow,
     NodeAtAnswer, NodeRoute, ObjectId, Page, PeerRef, PlanStep, PortError, Published, PutOutcome,
-    ReadAnswer, RefusalName, RouteAnswer, RouteWait, RowId, Statement, StatementId, StorePort,
-    WaitKind, WriteOutcome,
+    ReadAnswer, RefusalName, RoomMember, RouteAnswer, RouteWait, RowId, Statement, StatementId,
+    StorePort, WaitKind, WriteOutcome,
 };
 
 /// The most statements the engine serves in one page, less one, so a page
@@ -385,27 +385,6 @@ pub enum MemberReading {
     },
 }
 
-/// The port's answer to "is this key a member of this room".
-///
-/// Integration: a new `StorePort::room_member(&self, room: &[u8; 32], key:
-/// &[u8; 32]) -> Result<RoomMember, PortError>`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RoomMember {
-    /// A member.
-    Member {
-        /// The member's identity reference.
-        identity: String,
-        /// The member's verifying key.
-        verifying_key: Vec<u8>,
-        /// The 32-byte id of what proves it.
-        over: [u8; 32],
-    },
-    /// Not a member.
-    NotMember,
-    /// Waiting on rows; never read as "not a member".
-    Waiting(Vec<WaitKind>),
-}
-
 /// What a route read means for the port, before the route's statements are
 /// fetched.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -631,13 +610,34 @@ pub fn member_from(r: MemberReading) -> RoomMember {
 }
 
 impl PersistStore {
-    /// The membership of a key in a room. Not built at this pin.
+    /// The membership of a key in a room, read over the room's wrap and seat
+    /// set (`ask::seats::room_member`). `Waiting` names the rows it lacks.
     pub async fn room_member_impl(
         &self,
-        _room: &[u8; 32],
-        _key: &[u8; 32],
+        room: &[u8; 32],
+        key: &[u8; 32],
     ) -> Result<RoomMember, PortError> {
-        unavailable("room_member")
+        use ciris_persist::ask::seats::{room_member, AskError, Member};
+        let dir = self.dir();
+        match room_member(dir.as_ref(), room, *key).await {
+            Ok(Member::Member {
+                identity,
+                verifying_key,
+                over,
+            }) => Ok(member_from(MemberReading::Member {
+                identity,
+                verifying_key,
+                over,
+            })),
+            Ok(Member::NotMember) => Ok(member_from(MemberReading::NotMember)),
+            Ok(Member::Waiting { lacks }) => Ok(member_from(MemberReading::Waiting {
+                lacks: lacks.into_iter().map(|r| RowId(r.0)).collect(),
+            })),
+            Err(AskError::Directory(d)) => Err(port_error(&d)),
+            // Anything else the crate could not decide is a wait for the
+            // caller, never a refusal.
+            Err(other) => Err(PortError::Unavailable(format!("room_member: {other}"))),
+        }
     }
 }
 
@@ -1050,6 +1050,10 @@ impl StorePort for PersistStore {
                 .fetch_add(lacks as u64, Ordering::Relaxed);
         }
         Ok(out)
+    }
+
+    async fn room_member(&self, room: &[u8; 32], key: &[u8; 32]) -> Result<RoomMember, PortError> {
+        self.room_member_impl(room, key).await
     }
 
     async fn may_show_address(&self, _peer: &PeerRef) -> Result<MayShow, PortError> {

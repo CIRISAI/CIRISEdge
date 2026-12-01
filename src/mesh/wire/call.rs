@@ -57,12 +57,11 @@
 //! **Telemetry**: `wire.count(token)` and `wire.counts()`; the runtime adds them to
 //! `metrics_totals` under `Scope::Node`. Tokens carry no names or addresses.
 //!
-//! **Store verb**: `RoomMembers::room_member(room, peer)`, the design's
-//! `StorePort::room_member`. It is NOT served by the real adapter yet
-//! (`PersistStore` answers `Unavailable`). Until it is, the node gives the wire a
-//! `RoomMembers` that answers `Err(PortError::Unavailable)`: a call start is then
-//! a named wait (`WireEvent::Waiting`), never a refusal, and `retry_pending` asks
-//! again. A binding's publisher is asked the same way.
+//! **Store verb**: [`StoreRoomMembers`] serves `RoomMembers` from the store port's
+//! `room_member` (the real adapter reads persist's `ask::seats::room_member`).
+//! A store that cannot say (`Unavailable`) makes a call start a named wait
+//! (`WireEvent::Waiting`), never a refusal, and `retry_pending` asks again. A
+//! binding's publisher is asked the same way.
 //!
 //! **Not done here, the runtime owner's**: the per-link media endpoint
 //! (`media_endpoint(link, layer, seal)`), the select over `take_datagrams()` into
@@ -184,6 +183,44 @@ pub trait RoomMembers: Send + Sync + 'static {
     /// waits, it never refuses.
     async fn room_member(&self, room: &RoomRef, peer: &PeerRef)
         -> Result<MemberVerdict, PortError>;
+}
+
+/// The call's membership answer, read from the node's own store
+/// (`StorePort::room_member`): the room is a `group-...` text, the peer an
+/// identity reference whose thumbprint is the key asked about. Anything the
+/// store cannot say, or a room or peer that does not name a group or key, is a
+/// wait, never "not a member".
+pub struct StoreRoomMembers(pub Arc<dyn crate::store_port::StorePort>);
+
+#[async_trait]
+impl RoomMembers for StoreRoomMembers {
+    async fn room_member(
+        &self,
+        room: &RoomRef,
+        peer: &PeerRef,
+    ) -> Result<MemberVerdict, PortError> {
+        use crate::store_port::{peer_thumbprint, room_group_id, RoomMember};
+        let (Some(group), Some(key)) = (room_group_id(room), peer_thumbprint(peer)) else {
+            return Err(PortError::Unavailable(
+                "room_member: the room or the peer names no group or key".to_owned(),
+            ));
+        };
+        Ok(match self.0.room_member(&group, &key).await? {
+            RoomMember::Member {
+                verifying_key,
+                over,
+                ..
+            } => MemberVerdict::Member {
+                key: verifying_key,
+                // The answer is read over this set: its id stands for the version.
+                roster_version: u64::from_be_bytes([
+                    over[0], over[1], over[2], over[3], over[4], over[5], over[6], over[7],
+                ]),
+            },
+            RoomMember::NotMember => MemberVerdict::NotMember,
+            RoomMember::Waiting(_) => MemberVerdict::Waiting,
+        })
+    }
 }
 
 // ------------------------------------------------------------------ the config
