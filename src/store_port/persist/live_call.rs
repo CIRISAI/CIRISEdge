@@ -96,7 +96,11 @@ async fn found_room_with_head(
     copy_row(a, b, &row).await;
     // The second member voices the founding row (it lands only when every
     // listed member has signed), and the voice goes back to the founder.
-    let hex: String = row.0.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = row.0.iter().fold(String::new(), |mut h, b| {
+        use std::fmt::Write as _;
+        let _ = write!(h, "{b:02x}");
+        h
+    });
     b.store
         .engine
         .voice_held_row(&hex, None)
@@ -549,6 +553,9 @@ async fn persist_adapter_room_chat_rows_deliver_to_a_member_in_cells_and_not_to_
 /// was exactly one cell, so nothing crossed unshaped.
 #[tokio::test]
 async fn persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells() {
+    use crate::mesh::handshake::StaticDecap as _;
+    use ciris_persist::federation::edition2::names::RowId as EngineRow;
+    use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms, BindTransport};
     let p = shaped_pair(0xe7, 0xe8, 94).await;
     // Replication has started at both ends: the bring-up messages are behind
     // us, and from here everything either end sends is replication.
@@ -562,12 +569,9 @@ async fn persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells() 
     // Rows of a kind the store DOES decide: the node's own route row,
     // republished three times (each names the one before as its head). Each
     // statement carries a composite signature, so each is bigger than a cell.
-    use ciris_persist::federation::edition2::names::RowId as EngineRow;
-    use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms, BindTransport};
     let mut statements: Vec<Vec<u8>> = Vec::new();
     let dir = p.a.store.engine.federation_directory();
     let mut head = EngineRow::of_statement(&p.a.route).expect("the first route row");
-    use crate::mesh::handshake::StaticDecap as _;
     let transit = crate::mesh::handshake::SoftStatic::from_seed(&p.a.seed)
         .public()
         .to_vec();

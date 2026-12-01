@@ -1462,6 +1462,8 @@ async fn node_a_media_open_from_a_peer_not_on_the_call_is_refused_at_open() {
             .await
             .unwrap();
     }
+    // Xavier holds a key of his own for the call he believes he is in.
+    mint_grant(&c.people, 2, 1, &[]).await;
     c.people[2].table.set(
         &c.people[2].s.me,
         MemberVerdict::Member {
@@ -1492,5 +1494,142 @@ async fn node_a_media_open_from_a_peer_not_on_the_call_is_refused_at_open() {
     })
     .await;
     assert_eq!(c.meshes[0].media_links(), 1);
+    stop(c).await;
+}
+
+/// Would catch a call that ends without telling the others: A publishes, calls
+/// `end_call` and nothing else (no `leave_call`, no wait), and B is told the
+/// stream ended on its publisher's signed word, with every chunk up to the
+/// signed final sequence in hand (`truncated: false`).
+#[tokio::test(start_paused = true)]
+async fn node_end_call_alone_delivers_the_signed_end_to_the_other_member() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    reaches(&c, 0, 1).await;
+    reaches(&c, 1, 0).await;
+    let sa = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sa, 1, 4, 40, |f| f.stream == sa).await;
+    assert!(got.len() >= 4);
+    // Only end_call.
+    c.meshes[0].call().unwrap().end_call().unwrap();
+    let mut ended = None;
+    for _ in 0..600 {
+        match tokio::time::timeout(
+            Duration::from_millis(100),
+            c.meshes[1].call().unwrap().next_call_event(),
+        )
+        .await
+        {
+            Ok(Some(WireEvent::Call(crate::call::core::CallEvent::TrackEnded {
+                stream,
+                truncated,
+                ..
+            }))) if stream == sa => {
+                ended = Some(truncated);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(ended, Some(false), "b was told the stream ended, complete");
+    stop(c).await;
+}
+
+/// Would catch a link held before its peer was on the roster staying out of the
+/// call: A starts the call with a roster of her own, the link to B is attributed
+/// and refused for want of a seat; when the roster changes to name B, the held
+/// link comes into the call and A's media reaches B.
+#[tokio::test(start_paused = true)]
+async fn node_a_link_held_before_its_peer_joined_the_roster_is_taken_in_when_the_roster_changes() {
+    let c = cast_with(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+        false,
+        &[0, 1],
+        &[],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    // Alice starts alone; bob joins the whole roster.
+    c.meshes[0]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 0, &[0]))
+        .await
+        .unwrap();
+    c.meshes[1]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 1, &[0, 1]))
+        .await
+        .unwrap();
+    until(
+        "alice's wire refused the link for want of a seat",
+        30,
+        || async { count(&c.meshes[0], call_token::LINK_NOT_ON_ROSTER) >= 1 },
+    )
+    .await;
+    // The roster now names bob.
+    c.meshes[0]
+        .call()
+        .unwrap()
+        .call_roster_changed(roster(&c.people, &[0, 1]))
+        .unwrap();
+    c.meshes[0]
+        .call()
+        .unwrap()
+        .set_call_attendees(vec![c.people[0].s.me.clone(), c.people[1].s.me.clone()])
+        .unwrap();
+    reaches(&c, 0, 1).await;
+    let sa = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sa, 1, 4, 40, |f| f.stream == sa).await;
+    assert!(
+        got.len() >= 4,
+        "the held link carries a's media after the roster change"
+    );
+    stop(c).await;
+}
+
+/// Would catch a call start in a room with no epoch key that fails deep in
+/// key derivation: it is refused at the start by one token, before any link is
+/// asked for.
+#[tokio::test(start_paused = true)]
+async fn node_a_call_start_in_a_room_with_no_epoch_key_is_refused_by_name() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    let mut spec = join_spec(&c.people, 0, &[0, 1]);
+    spec.key.epoch = 99; // never minted: the room has no key at this epoch
+    let e = c.meshes[0].call().unwrap().join(spec).await.unwrap_err();
+    assert_eq!(e.token(), "call_room_has_no_key");
+    assert!(count(&c.meshes[0], "call_room_has_no_key") >= 1);
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 0);
     stop(c).await;
 }

@@ -115,6 +115,9 @@ use crate::store_port::{PeerRef, PortError};
 
 /// Events the host may have waiting.
 pub const WIRE_EVENT_QUEUE: usize = 256;
+/// How long `end_call` lets the driver send the signed end of each own stream
+/// before the links are released.
+pub const END_DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
 /// Control frames waiting per link before the call's sender is told it is busy.
 pub const CONTROL_BACKLOG: usize = 64;
 /// How long a started call's pending retry waits between asks.
@@ -124,6 +127,9 @@ pub const RETRY_EVERY: Duration = Duration::from_secs(2);
 pub mod token {
     /// A second call while one is running.
     pub const ALREADY_IN_A_CALL: &str = "call_already_in_a_call";
+    /// A call start in a room with no epoch key (a public room): refused by
+    /// rule until CIRISConstitution#245 closes.
+    pub const ROOM_HAS_NO_KEY: &str = "call_room_has_no_key";
     /// A call function with no call running.
     pub const NO_CALL: &str = "call_no_call";
     /// This node is not on the roster, or the store says it is not a member.
@@ -776,12 +782,20 @@ impl CallWire {
                 if self.start(spec).is_ok() {
                     self.shared.bump(token::STARTED);
                     self.shared.event(WireEvent::Started);
+                } else {
+                    self.shared.event(WireEvent::Ended);
                 }
             }
         }
     }
 
     fn start(&self, spec: JoinSpec) -> Result<(), CallWireError> {
+        // A room with no epoch key (a public room) is refused here, by one
+        // token, before any key is derived and before any link is asked for.
+        if !self.shared.cfg.keys.holds(&spec.key) {
+            self.shared.bump(token::ROOM_HAS_NO_KEY);
+            return Err(CallWireError::Refused(token::ROOM_HAS_NO_KEY));
+        }
         let cfg = &self.shared.cfg;
         #[cfg(any(test, feature = "mesh-harness"))]
         let seed = cfg.seed.unwrap_or_else(|| rand::rngs::OsRng.next_u64());
@@ -852,7 +866,30 @@ impl CallWire {
             return Err(CallWireError::NoCall);
         };
         let _ = active.call.end();
-        self.sync_media(&[], None);
+        self.shared.event(WireEvent::Ended);
+        // The signed end of each own stream (with its final sequence) is sent
+        // by the call's driver AFTER `end`, over the links. The links, their
+        // control senders and the media links are released only when the driver
+        // has finished sending (it ends by itself on `End`), or after a bound:
+        // tearing them down at once would outrun the end message.
+        let wire = self.clone();
+        let mut tasks = active.tasks;
+        tokio::spawn(async move {
+            if let Some(driver) = tasks.first_mut() {
+                let _ = tokio::time::timeout(END_DRAIN, driver).await;
+            }
+            wire.release_after_end();
+            drop(tasks);
+        });
+        Ok(())
+    }
+
+    /// The call's links and control senders go once the end has been sent. A
+    /// call started again meanwhile keeps its own.
+    fn release_after_end(&self) {
+        if lock(&self.shared.state).active.is_some() {
+            return;
+        }
         let mut g = lock(&self.shared.state);
         for rec in g.links.values_mut() {
             rec.up_ix = None;
@@ -862,12 +899,7 @@ impl CallWire {
         }
         drop(g);
         lock(&self.shared.control).clear();
-        self.shared.event(WireEvent::Ended);
-        // The driver finishes by itself on `End`; the event pump ends with it.
-        for t in active.tasks {
-            drop(t);
-        }
-        Ok(())
+        self.sync_media(&[], None);
     }
 
     // ------------------------------------------------------------------ links
@@ -1099,7 +1131,14 @@ impl CallWire {
             a.roster = roster.clone();
             a.call.clone()
         };
-        call.roster_changed(roster).map_err(CallWireError::Call)
+        let r = call.roster_changed(roster).map_err(CallWireError::Call);
+        // A link held since before its peer was on the roster is taken in now:
+        // every held link not yet in the call is tried against the new roster.
+        let held: Vec<LinkHandle> = lock(&self.shared.state).links.keys().copied().collect();
+        for l in held {
+            self.bring_up(l);
+        }
+        r
     }
 
     /// Who attends now.
