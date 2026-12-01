@@ -2509,22 +2509,41 @@ fn media_provisional(sh: &Arc<Shared>, link: LinkHandle, peer: &PeerRef) -> Opti
     let has_identity = sh.lock().links.values().any(|i| {
         i.plane == 0 && matches!(&i.state, LinkState::Attributed { peer: p } if p == peer)
     });
-    if !has_identity {
-        return Some("mesh_media_refused_no_identity_link");
-    }
     let mut prov = sh
         .provisional
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if prov.values().any(|p| p == peer) {
-        return Some("mesh_media_refused_provisional_peer");
+    let refused = provisional_refusal(
+        has_identity,
+        prov.values().any(|p| p == peer),
+        prov.len(),
+        sh.media_provisional_max,
+    );
+    if refused.is_none() {
+        prov.insert(link, peer.clone());
+        sh.rec.count("mesh_media_open_provisional", Scope::Node);
     }
-    if prov.len() >= sh.media_provisional_max {
-        return Some("mesh_media_refused_provisional_full");
+    refused
+}
+
+/// The three refusals of a provisional media link, in order: no attributed
+/// identity link from the peer; the peer already holds a provisional link;
+/// `max` provisional links already held.
+pub(crate) fn provisional_refusal(
+    has_identity_link: bool,
+    peer_already_held: bool,
+    held: usize,
+    max: usize,
+) -> Option<&'static str> {
+    if !has_identity_link {
+        Some("mesh_media_refused_no_identity_link")
+    } else if peer_already_held {
+        Some("mesh_media_refused_provisional_peer")
+    } else if held >= max {
+        Some("mesh_media_refused_provisional_full")
+    } else {
+        None
     }
-    prov.insert(link, peer.clone());
-    sh.rec.count("mesh_media_open_provisional", Scope::Node);
-    None
 }
 
 /// Why a bulk-plane link is refused at open, if it is: a stable token.
