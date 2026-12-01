@@ -81,7 +81,7 @@ async fn private_room(seed: u8) -> PrivateRoom {
     let at = now_ms() - 2_000;
     let nonce = [seed; 32];
     let group = derive_group_id("community", &[r.pen.iss.as_str()], at, &nonce);
-    let seat_nonce = [seed.wrapping_add(2); 16];
+    let seat_nonce = [seed.wrapping_add(2); 32];
     let commitment = seat_commitment(&group, &r.pen.kid, &r.pen.iss, &seat_nonce).expect("commit");
     let xwing = vec![0x42u8; 1216];
     let rec = key_record(&KeyRecord {
