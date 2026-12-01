@@ -106,13 +106,17 @@ use crate::load_ladder::ServiceTier;
 use crate::mesh::frame::Frame;
 use crate::mesh::link::{LinkHandle, PathKind};
 use crate::mesh::node::AttributedLink;
+use crate::mesh::shape::book::TOKEN_FILE_TOO_LARGE;
 use crate::mesh::shape::book::{BookAction, BookEvent, PeerFacts, ShapingBook, ShapingPolicy};
 use crate::mesh::shape::cell::{OfferKind, Sender, ShapeOffer, SlotReport, SLOTS_MAGIC};
 use crate::mesh::shape::shaper::{
     Shaper, ShaperAction, ShaperConfig, ShaperEvent, TOKEN_LANE_FULL,
 };
 use crate::mesh::shape::CellLane;
-use crate::store_port::plane::{row_plane, LinkShaping, RowPlane};
+use crate::mesh::shape::MAX_SHAPED_FILE_BYTES;
+use crate::store_port::plane::{
+    is_file_family, row_plane, LinkShaping, RowPlane, SHAPED_FILE_MAX, TOKEN_REFUSED_NO_BULK,
+};
 use crate::store_port::PeerRef;
 
 /// A frame that never rides the shaped tier was given to a shaped link.
@@ -149,6 +153,9 @@ pub struct RowFacts {
     pub family: Arc<str>,
     /// The row's whole size in bytes.
     pub whole_size: u64,
+    /// A bulk link to the peer is up and carries replication: a row of the
+    /// bulk plane is the bulk session's, never this link's.
+    pub bulk_link: bool,
 }
 
 /// The lane a frame rides on a shaped link, or `None` if it never rides. This
@@ -215,6 +222,15 @@ pub fn carriage_of(frame: &Frame, row: Option<&RowFacts>, one_end_shaped_only: b
         Frame::Row { .. } => match row {
             None => Carriage::Lane(CellLane::Contact),
             Some(f) => {
+                // The shaped tier's own file bound runs first and wins over the
+                // kernel's (which still says 64 KiB for files): a file row over
+                // 16 KiB never rides a link with a shaped-only end.
+                if one_end_shaped_only
+                    && is_file_family(&f.family)
+                    && f.whole_size > MAX_SHAPED_FILE_BYTES
+                {
+                    return Carriage::Refused(TOKEN_FILE_TOO_LARGE);
+                }
                 // A link in the shaper is a shaped one, so shaping was agreed.
                 let link = if one_end_shaped_only {
                     LinkShaping::shaped_only()
@@ -222,11 +238,21 @@ pub fn carriage_of(frame: &Frame, row: Option<&RowFacts>, one_end_shaped_only: b
                     LinkShaping::Offering
                 };
                 match row_plane(&f.family, f.whole_size, link) {
-                    Ok(RowPlane::Bulk) => Carriage::NeedsUnshapedLink,
-                    Ok(RowPlane::Row | RowPlane::Single) => Carriage::Lane(match f.lane {
-                        RowLane::Sync => CellLane::Sync,
-                        RowLane::Contact => CellLane::Contact,
-                    }),
+                    // The bulk plane. With a bulk link up the bulk session owns
+                    // the row and the shaped link is not its path. With none
+                    // the pair runs as a 47.0.0 pair does: a row up to 64 KiB
+                    // rides the shaped link, and a larger one (a large file
+                    // never crosses a shaped link) is refused by name.
+                    Ok(RowPlane::Bulk) if f.bulk_link => Carriage::NeedsUnshapedLink,
+                    Ok(RowPlane::Bulk) if f.whole_size > SHAPED_FILE_MAX => {
+                        Carriage::Refused(TOKEN_REFUSED_NO_BULK)
+                    }
+                    Ok(RowPlane::Row | RowPlane::Single | RowPlane::Bulk) => {
+                        Carriage::Lane(match f.lane {
+                            RowLane::Sync => CellLane::Sync,
+                            RowLane::Contact => CellLane::Contact,
+                        })
+                    }
                     Err(r) => Carriage::Refused(r.token()),
                 }
             }
@@ -465,6 +491,12 @@ impl ShapeWire {
     /// The book, for gauges and tests.
     pub fn book(&self) -> &ShapingBook {
         &self.book
+    }
+
+    /// True when either end of the shaped link asked for shaping (this
+    /// node's policy or the peer's offer).
+    pub fn one_end_shaped_only(&self, link: LinkHandle) -> bool {
+        self.book.one_end_shaped_only(link)
     }
 
     /// True when the shaped link's peer asked for shaping (it is
@@ -869,11 +901,19 @@ mod tests {
             lane,
             family: Arc::from(family),
             whole_size,
+            bulk_link: false,
         }
     }
 
     fn chat() -> RowFacts {
         facts(RowLane::Contact, "chat:message", 1)
+    }
+
+    fn chat_bulk() -> RowFacts {
+        RowFacts {
+            bulk_link: true,
+            ..chat()
+        }
     }
 
     fn contact() -> RowFacts {
@@ -981,9 +1021,22 @@ mod tests {
             statement_id: crate::mesh::frame::StatementId([2; 32]),
             statement: Arc::from(vec![1u8]),
         };
+        // With a bulk link up chat is the bulk session's, not this link's.
+        assert_eq!(
+            carriage_of(&row, Some(&chat_bulk()), false),
+            Carriage::NeedsUnshapedLink
+        );
+        // With none the pair runs as a 47.0.0 pair does: chat rides the shaped
+        // link, and a row over 64 KiB (a large file never crosses it) is
+        // refused by name.
         assert_eq!(
             carriage_of(&row, Some(&chat()), false),
-            Carriage::NeedsUnshapedLink
+            Carriage::Lane(CellLane::Contact)
+        );
+        let big = facts(RowLane::Contact, "file:v1", 70_000);
+        assert_eq!(
+            carriage_of(&row, Some(&big), false),
+            Carriage::Refused(TOKEN_REFUSED_NO_BULK)
         );
         assert_eq!(
             carriage_of(&row, Some(&chat()), true),
@@ -1033,7 +1086,7 @@ mod tests {
                 ShapeInput::Enqueue {
                     link: LinkHandle(1),
                     frame: row.clone(),
-                    row: Some(chat()),
+                    row: Some(chat_bulk()),
                 },
                 3,
             );

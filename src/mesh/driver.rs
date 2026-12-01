@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 use super::frame::Frame;
-use super::replicate::{Action, Event, PeerSession, ReplicateConfig};
+use super::replicate::{Action, Event, LanePolicy, PeerSession, ReplicateConfig};
 use crate::store_port::{
     MayReceive, PeerRef, PortError, PutOutcome, StatementId, StorePort, WaitKind,
 };
@@ -346,6 +346,11 @@ pub struct DriverConfig {
     /// Where the families of the statements this session reads are kept for
     /// the shaper. `None`: nothing is kept.
     pub row_book: Option<Arc<RowBook>>,
+    /// The lane this session serves, when the peer has two sessions (one per
+    /// link). `None`: it advertises everything.
+    pub lane: Option<LanePolicy>,
+    /// Fires when the lane of some statements changed.
+    pub lane_changed: Option<watch::Receiver<u64>>,
 }
 
 impl Default for DriverConfig {
@@ -357,6 +362,8 @@ impl Default for DriverConfig {
             counters: Arc::new(Counters::default()),
             link_rate: None,
             row_book: None,
+            lane: None,
+            lane_changed: None,
         }
     }
 }
@@ -452,6 +459,9 @@ struct Driver {
     wake_at: Option<u64>,
     /// The link's agreed rate, read by `run`.
     link_rate: Option<watch::Receiver<Option<u32>>>,
+    /// Fires when the lane of some statements changed (a bulk link came up or
+    /// went down).
+    lane_changed: Option<watch::Receiver<u64>>,
 }
 
 impl Driver {
@@ -673,6 +683,7 @@ impl Driver {
         mut shutdown: watch::Receiver<bool>,
     ) -> PeerSession {
         let mut link_rate = self.link_rate.take();
+        let mut lane_changed = self.lane_changed.take();
         let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms.max(1)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut shutdown_gone = false;
@@ -721,13 +732,8 @@ impl Driver {
                         None => stop = Some(Stop::Closed),
                     }
                 }
-                Some(r) = async {
-                    match link_rate.as_mut() {
-                        Some(w) => w.changed().await.ok().map(|()| *w.borrow_and_update()),
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    stop = self.handle(Event::LinkRate { bytes_per_s: r }).await.err();
+                Some(ev) = next_aux_event(&mut link_rate, &mut lane_changed) => {
+                    stop = self.handle(ev).await.err();
                 }
                 r = changed.changed(), if !changed_gone => {
                     match r {
@@ -764,6 +770,29 @@ impl Driver {
         // The link is down for this session; keep its cursor and retry sets.
         let _ = self.session.on(Event::LinkDown);
         self.session
+    }
+}
+
+/// The next thing that is not a frame, a store wake or a tick: the link's agreed
+/// rate changed, or the lane of some statements did. `None` when neither
+/// source can fire (the arm then waits on the others).
+async fn next_aux_event(
+    link_rate: &mut Option<watch::Receiver<Option<u32>>>,
+    lane_changed: &mut Option<watch::Receiver<u64>>,
+) -> Option<Event<'static>> {
+    tokio::select! {
+        r = async {
+            match link_rate.as_mut() {
+                Some(w) => w.changed().await.ok().map(|()| *w.borrow_and_update()),
+                None => std::future::pending().await,
+            }
+        } => r.map(|bytes_per_s| Event::LinkRate { bytes_per_s }),
+        r = async {
+            match lane_changed.as_mut() {
+                Some(w) => w.changed().await.ok(),
+                None => std::future::pending().await,
+            }
+        } => r.map(|()| Event::LaneChanged),
     }
 }
 
@@ -849,6 +878,8 @@ pub async fn run_peer(
     let session = resume
         .filter(|s| *s.peer() == peer)
         .unwrap_or_else(|| PeerSession::new(peer.clone(), cfg.replicate.clone()));
+    let mut session = session;
+    session.set_lane(cfg.lane.clone());
     let driver = Driver {
         session,
         ctx: Ctx {
@@ -864,6 +895,7 @@ pub async fn run_peer(
         held_read: None,
         wake_at: None,
         link_rate: cfg.link_rate,
+        lane_changed: cfg.lane_changed,
     };
     driver
         .run(frames_in, frames_out, changed, clock, cfg.tick_ms, shutdown)
@@ -905,6 +937,8 @@ mod tests {
         DriverConfig {
             link_rate: None,
             row_book: None,
+            lane: None,
+            lane_changed: None,
             replicate: fast(),
             tick_ms: 5,
             store_retry_ms: 2,

@@ -218,6 +218,18 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_blob_in_shed` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_on_shaped_link` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_unrouted` | `src/mesh/node.rs` |
+| `mesh_bulk_agreed` | `src/mesh/node.rs` |
+| `mesh_bulk_declined` | `src/mesh/node.rs` |
+| `mesh_bulk_declined_shaped_only` | `src/mesh/node.rs` |
+| `mesh_bulk_dial_started` | `src/mesh/node.rs` |
+| `mesh_bulk_not_offering` | `src/mesh/node.rs` |
+| `mesh_bulk_probe_failed` | `src/mesh/node.rs` |
+| `mesh_bulk_refused_shaped_only` | `src/mesh/node.rs` |
+| `mesh_bulk_repl_ended` | `src/mesh/node.rs` |
+| `mesh_bulk_repl_started` | `src/mesh/node.rs` |
+| `mesh_bulk_row_served` | `src/mesh/node.rs` |
+| `mesh_bulk_statement_key_pending` | `src/mesh/node.rs` |
+| `mesh_bulk_statement_unknown_version` | `src/mesh/node.rs` |
 | `mesh_call` | `src/mesh/frame.rs` |
 | `mesh_code_dial_no_destination` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_route_contested` | `src/mesh/wire/anchor.rs` |
@@ -424,6 +436,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_peer_unexpected_before_keyed` | `src/mesh/peer.rs` |
 | `mesh_peer_unexpected_promotion` | `src/mesh/peer.rs` |
 | `mesh_plane_refused_frame_limit` | `src/store_port/plane.rs` |
+| `mesh_plane_refused_no_bulk_link` | `src/store_port/plane.rs` |
 | `mesh_plane_refused_too_large` | `src/store_port/plane.rs` |
 | `mesh_readvertise_cycle_passes` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_ids` | `src/mesh/replicate.rs` |
@@ -451,7 +464,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_row_refused` | `src/mesh/replicate.rs` |
 | `mesh_row_refused_capped` | `src/mesh/node.rs` |
 | `mesh_row_retry` | `src/mesh/replicate.rs` |
-| `mesh_row_served` | `src/mesh/replicate.rs` |
+| `mesh_row_served` | `src/mesh/node.rs` |
 | `mesh_row_served_bytes` | `src/mesh/replicate.rs` |
 | `mesh_row_slow` | `src/mesh/replicate.rs` |
 | `mesh_row_unsolicited` | `src/mesh/replicate.rs` |
@@ -599,4 +612,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-590 tokens.
+603 tokens.

@@ -147,6 +147,8 @@ pub type CountFn = Arc<dyn Fn(&'static str) + Send + Sync>;
 pub const STORE_UNAVAILABLE: &str = "store_unavailable";
 /// A frame shed because the inbox was full.
 pub const IN_SHED: &str = "mesh_blob_in_shed";
+/// A pull ended at a shaped-only node: the file is over its bound.
+pub const FILE_TOO_LARGE: &str = "mesh_shape_file_too_large";
 /// A frame dropped because its link carries no blob frames (shaped).
 pub const ON_SHAPED_LINK: &str = "mesh_blob_on_shaped_link";
 /// A frame dropped because its link is not attributed.
@@ -239,6 +241,12 @@ pub trait BlobHub: Send + Sync + 'static {
     /// Ask for a link to `peer` (the identity link, or the scoped carrier for
     /// `room`). The outcome arrives as [`BlobWire::link_up`].
     fn want_link(&self, peer: &PeerRef, room: Option<RoomRef>);
+    /// The largest file this node may access: a shaped-only node's bound (the
+    /// shaped tier carries rows only, and a file over this is refused by name
+    /// with `mesh_shape_file_too_large`). `None`: no bound.
+    fn shaped_file_max(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A `Class::Blob` unit, back as the frame it carries, for the pacer's sink.
@@ -1073,7 +1081,17 @@ impl BlobWireTask {
                     facts,
                 };
                 self.links.insert(link, (peer.clone(), rec));
-                self.link_of.insert(peer.clone(), rec);
+                // A shaped link carries no blob frames: it never takes the
+                // peer from an unshaped link the books already use (the bulk
+                // link beside a shaped identity link).
+                let keep_current = rec.shaped
+                    && self
+                        .link_of
+                        .get(&peer)
+                        .is_some_and(|cur| cur.link != link && !cur.shaped);
+                if !keep_current {
+                    self.link_of.insert(peer.clone(), rec);
+                }
                 let s = self.serve_in(ServeIn::Link {
                     link,
                     up: Some(facts),
@@ -1287,7 +1305,11 @@ impl BlobWireTask {
                 let outs = self.pull_in(PullIn::Cancel { row });
                 self.run_pull(outs);
                 if let Some(h) = self.hosts.remove(&row) {
-                    let _ = h.end.send(Some(PullEnd::Cancelled));
+                    // An end already named (a file over a shaped-only node's
+                    // bound) is kept: a cancel does not rename it.
+                    if h.end.borrow().is_none() {
+                        let _ = h.end.send(Some(PullEnd::Cancelled));
+                    }
                 }
             }
             Cmd::Prioritize { row, seqs } => {
@@ -1488,6 +1510,15 @@ impl BlobWireTask {
                     p.chunks = *chunks;
                     p.plain_len = *plain_len;
                 });
+                // A shaped-only node may not access a file over its bound: the
+                // pull ends by name, here, where the size is first known.
+                if self.hub.shaped_file_max().is_some_and(|m| *plain_len > m) {
+                    (self.count)(FILE_TOO_LARGE);
+                    let _ = h.end.send(Some(PullEnd::Refused(RefusalName(Arc::from(
+                        crate::mesh::shape::book::TOKEN_FILE_TOO_LARGE,
+                    )))));
+                    let _ = self.cancel_tx.try_send(Cmd::Cancel { row });
+                }
             }
             PullEvent::Complete { root } => {
                 let _ = h.end.send(Some(PullEnd::Complete { root: *root }));

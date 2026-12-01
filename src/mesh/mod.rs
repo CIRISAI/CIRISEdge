@@ -8,6 +8,7 @@ pub mod accord;
 pub mod admit;
 pub mod anchor;
 pub mod budget;
+pub mod bulk;
 pub mod dialer;
 pub mod direct;
 pub mod driver;

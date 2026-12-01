@@ -12,6 +12,16 @@ use ciris_persist::present::k5::planes as kp;
 /// carries: edge's transport limit, supplied to the kernel per link.
 pub const SHAPED_FRAME_LIMIT: u64 = 65_600;
 
+/// The largest file, by its whole size, that crosses a shaped link (the
+/// kernel's constant).
+pub const SHAPED_FILE_MAX: u64 = kp::SHAPED_FILE_MAX_BYTES;
+
+/// Whether `family` is a file family (`file:{version}`): the kernel's word.
+#[must_use]
+pub fn is_file_family(family: &str) -> bool {
+    kp::file_family(family)
+}
+
 /// What was agreed on a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkShaping {
@@ -61,6 +71,9 @@ pub enum PlaneRefusal {
 pub const TOKEN_REFUSED_TOO_LARGE: &str = "mesh_plane_refused_too_large";
 /// The refusal token of a row over a shaped link's frame limit.
 pub const TOKEN_REFUSED_FRAME_LIMIT: &str = "mesh_plane_refused_frame_limit";
+/// The refusal token of a row the kernel puts on the bulk plane that is too
+/// large for the shaped link, toward a peer with no bulk link.
+pub const TOKEN_REFUSED_NO_BULK: &str = "mesh_plane_refused_no_bulk_link";
 
 impl PlaneRefusal {
     /// The stable token.

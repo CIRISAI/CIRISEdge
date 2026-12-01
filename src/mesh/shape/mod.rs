@@ -28,9 +28,13 @@ pub const CELL_HEADER_LEN: usize = 4;
 /// Longest message a shaper takes: 64 KiB plus 64 bytes of frame header.
 pub const MAX_SHAPED_MESSAGE: usize = 64 * 1024 + 64;
 /// Largest file (whole size) a shaped-only node may access over shaped links:
-/// 64 KiB. Any file larger than this is refused on a shaped-only node and
-/// rides an unshaped bulk link on any other node.
-pub const MAX_SHAPED_FILE_BYTES: u64 = 64 * 1024;
+/// 16 KiB (the shaped tier's file bound; the 64 KiB `MAX_SHAPED_MESSAGE` is the
+/// ROW frame limit and is a separate bound). Any file larger than this is
+/// refused on a shaped-only node and rides an unshaped bulk link on any other
+/// node. The kernel's own plane rule still says 64 KiB for files until it
+/// ships this change; the check against this constant runs first and wins
+/// (`wire::shaper::carriage_of`).
+pub const MAX_SHAPED_FILE_BYTES: u64 = 16 * 1024;
 /// Most contact-lane cells in a row while the sync lane has something waiting.
 pub const CONTACT_RUN_MAX: u8 = 3;
 

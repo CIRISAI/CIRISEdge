@@ -866,8 +866,20 @@ impl LinkSession {
         if self.seal.is_none() {
             return Err(PeerError::NotKeyed);
         }
-        // A media link carries call frames and nothing else.
-        if self.plane() == PLANE_MEDIA && !matches!(f, Frame::Call { .. }) {
+        // A media link carries call frames and, once the far end has said it
+        // carries replication there (the node asks before it sends any), the
+        // replication frames of the bulk session. Nothing else.
+        if self.plane() == PLANE_MEDIA
+            && !matches!(
+                f,
+                Frame::Call { .. }
+                    | Frame::Have { .. }
+                    | Frame::Want { .. }
+                    | Frame::Row { .. }
+                    | Frame::Miss { .. }
+                    | Frame::Blob(_)
+            )
+        {
             return Err(PeerError::WrongPlane);
         }
         // Accord rows are the one replication frame an unattributed link
@@ -1515,7 +1527,17 @@ impl LinkSession {
         };
         // A media link carries call frames and nothing else (its hello is the
         // one other frame, for attribution).
-        if self.plane() == PLANE_MEDIA && !matches!(frame, Frame::Call { .. } | Frame::Hello { .. })
+        if self.plane() == PLANE_MEDIA
+            && !matches!(
+                frame,
+                Frame::Call { .. }
+                    | Frame::Hello { .. }
+                    | Frame::Have { .. }
+                    | Frame::Want { .. }
+                    | Frame::Row { .. }
+                    | Frame::Miss { .. }
+                    | Frame::Blob(_)
+            )
         {
             return vec![Self::refused(TOKEN_MEDIA_PLANE_FRAME)];
         }
