@@ -160,7 +160,7 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
   (`mesh::link::mem`), `ManualClock` (`mesh::driver`), `FixedKeys` (`call::keys`) and
   `MemoryRoomStateStore` (`rooms::store`) are compiled only in tests and under the
   `mesh-harness` feature. A production host uses none of them.
-- **The persist pin.** The tree is pinned to persist `release/v62` at `2da3d938` as a working
+- **The persist pin.** The tree is pinned to persist `release/v62` at `9d519b23` as a working
   pin; 47.0.0 is tagged on persist's v62.0 tag.
 - Remove every use of the removed items above; nothing replaces the store-and-forward queue,
   the HTTP transport or the bindings.

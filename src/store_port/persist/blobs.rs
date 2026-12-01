@@ -1,0 +1,896 @@
+//! The blob verbs of the real adapter, for INLINE files (a file row that
+//! carries a `digest`; the bytes are one blob, at most the store's inline
+//! cap). A chunked file (`stream_id`) is not served by the store at this pin
+//! and answers `Unavailable` here.
+//!
+//! Edge never reads a row. Every placement, address and withdrawal answer
+//! is the store's (`ask::blobs`); this module only maps the answers onto
+//! the port's types and holds the one thing the store has no door for: the
+//! parts of a blob being written, until they are whole.
+//!
+//! Writing is one-shot at this pin (`Engine::put_file_bytes` keeps bytes for
+//! a HELD file row, hashed by the store). The parts are assembled in memory
+//! under the store's inline cap, and the whole is parked by its digest until
+//! the file row that names it is held; the first verb that carries that row
+//! (`blob_plan`, `may_serve_blob`, `read_plain`) hands the bytes to the store
+//! and drops the parked copy. Every table here is bounded.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use ciris_persist::ask::blobs::{
+    self as eb, BlobPlaneError, FileAddress, FileRow, MayServe as EngineMayServe,
+    PutOutcome as EnginePut,
+};
+use ciris_persist::engine::BackendDispatch;
+use ciris_persist::federation::{BlobError, BlobStorage};
+use sha2::{Digest, Sha256};
+
+use super::{
+    audience_error, port_error, row_of, unavailable, AdoptItem, AdoptOutcome, Arc, EngineRowId,
+    PeerRef, PersistStore, PortError, PutOutcome, ReadAnswer, RefusalName, RowId, WaitKind,
+    AUDIENCE_WAITING,
+};
+use crate::store_port::{
+    BlobId, BlobWriter, ChunkEntry, MayServe, PlanHead, PlanStep, Published, WriteOutcome,
+};
+
+/// The most blobs being written at once. A begin over it is refused.
+pub const MAX_OPEN_ASSEMBLIES: usize = 16;
+/// The most parts one blob may be written in.
+pub const MAX_ASSEMBLY_PARTS: usize = 1024;
+/// The most finished blobs parked until their file row is held.
+pub const MAX_PARKED: usize = 16;
+/// How long a finished blob waits for its file row before it is dropped.
+pub const PARKED_TTL: Duration = Duration::from_mins(10);
+/// When to offer bytes again for a row that is not held yet, in milliseconds.
+pub const ROW_WAIT_RETRY_MS: u32 = 1_000;
+
+/// A blob declared over the store's inline cap. Refused before anything is
+/// buffered.
+pub const BLOB_OVER_CAP: &str = "blob_over_inline_cap";
+/// More blobs are being written than the adapter holds.
+pub const BLOB_ASSEMBLIES_FULL: &str = "blob_assemblies_full";
+/// A part or finish for a writer that is not open.
+pub const BLOB_NO_SUCH_WRITER: &str = "blob_no_such_writer";
+/// A part that would take the blob past its declared length.
+pub const BLOB_PART_OVER_DECLARED: &str = "blob_part_over_declared";
+/// A blob written in more parts than the adapter takes.
+pub const BLOB_TOO_MANY_PARTS: &str = "blob_too_many_parts";
+/// A finish whose bytes are not the declared count.
+pub const BLOB_DECLARED_MISMATCH: &str = "blob_declared_length_mismatch";
+/// Finished blobs are waiting for their rows and no more are taken.
+pub const BLOB_PARKED_FULL: &str = "blob_parked_full";
+/// The store would not keep bytes that do not hash to the row's address.
+pub const BLOB_NOT_THE_ADDRESS: &str = "blob_not_the_address";
+/// The store's own refusal: bytes over its inline cap.
+pub const BLOB_INLINE_EXCEEDED: &str = "blob_inline_size_exceeded";
+/// The store served no: the row does not cite the blob, the row is
+/// withdrawn or recanted, or the peer is outside its audience.
+pub const BLOB_NOT_SERVED: &str = "blob_not_served";
+/// The store did not decide (a placement it does not answer).
+pub const BLOB_UNDECIDED: &str = "blob_undecided";
+/// The placement says yes and the bytes are not held here.
+pub const BLOB_NOT_HELD: &str = crate::store_port::MAY_SERVE_NOT_HELD;
+/// A private room's file: the store never opens the sealed bytes, so no
+/// later ask answers differently. Final.
+pub const BLOB_SEALED: &str = "blob_sealed_not_plain";
+/// A chunked file: not served by the store at this pin.
+pub const BLOB_CHUNKED: &str = "blob_chunked_not_served";
+/// A blob call over a bound the port states.
+pub const BLOB_OVER_PORT_BOUND: &str = "blob_over_port_bound";
+
+/// What the adapter counts about the blob verbs.
+#[allow(clippy::struct_field_names)] // the names are the telemetry's, as `PersistCounters` writes them
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlobCounters {
+    /// Withdrawn files whose bytes the store cut after a `No`.
+    pub store_port_blob_cut: u64,
+    /// Cuts the store could not make (the answer given was still the `No`).
+    pub store_port_blob_cut_failed: u64,
+    /// Parked blobs handed to the store when their row arrived.
+    pub store_port_blob_settled: u64,
+    /// Parked blobs dropped unclaimed past their wait.
+    pub store_port_blob_park_expired: u64,
+}
+
+struct Assembly {
+    declared: u64,
+    total: u64,
+    parts: BTreeMap<u32, Vec<u8>>,
+}
+
+struct Parked {
+    bytes: Vec<u8>,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct Inner {
+    next: u64,
+    open: BTreeMap<u64, Assembly>,
+    parked: BTreeMap<[u8; 32], Parked>,
+}
+
+/// The blobs being written and the finished ones waiting for their rows.
+#[derive(Default)]
+pub struct BlobState {
+    inner: Mutex<Inner>,
+    cut: AtomicU64,
+    cut_failed: AtomicU64,
+    settled: AtomicU64,
+    expired: AtomicU64,
+    /// Row reads made on admit for a parked blob (zero while none is parked).
+    pub(super) admit_reads: AtomicU64,
+}
+
+impl BlobState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Open an assembly of `declared` bytes under `cap`. Nothing is
+    /// allocated for the bytes.
+    pub fn begin(&self, declared: u64, cap: usize) -> Result<BlobWriter, &'static str> {
+        if declared > cap as u64 {
+            return Err(BLOB_OVER_CAP);
+        }
+        let mut g = self.lock();
+        if g.open.len() >= MAX_OPEN_ASSEMBLIES {
+            return Err(BLOB_ASSEMBLIES_FULL);
+        }
+        let id = g.next;
+        g.next += 1;
+        g.open.insert(
+            id,
+            Assembly {
+                declared,
+                total: 0,
+                parts: BTreeMap::new(),
+            },
+        );
+        Ok(BlobWriter(id))
+    }
+
+    /// Add one part. The bound is checked before the part is copied; a part
+    /// at a seq already written replaces it.
+    pub fn write(&self, w: BlobWriter, seq: u32, part: &[u8]) -> Result<(), &'static str> {
+        let mut g = self.lock();
+        let a = g.open.get_mut(&w.0).ok_or(BLOB_NO_SUCH_WRITER)?;
+        let old = a.parts.get(&seq).map_or(0, Vec::len) as u64;
+        if !a.parts.contains_key(&seq) && a.parts.len() >= MAX_ASSEMBLY_PARTS {
+            return Err(BLOB_TOO_MANY_PARTS);
+        }
+        let total = a.total - old + part.len() as u64;
+        if total > a.declared {
+            return Err(BLOB_PART_OVER_DECLARED);
+        }
+        a.parts.insert(seq, part.to_vec());
+        a.total = total;
+        Ok(())
+    }
+
+    /// Close the assembly and return the whole, parts in seq order. A count
+    /// other than the declared one is refused (the assembly is dropped).
+    pub fn finish(&self, w: BlobWriter) -> Result<Vec<u8>, &'static str> {
+        let mut g = self.lock();
+        let a = g.open.remove(&w.0).ok_or(BLOB_NO_SUCH_WRITER)?;
+        if a.total != a.declared {
+            return Err(BLOB_DECLARED_MISMATCH);
+        }
+        let mut out = Vec::with_capacity(usize::try_from(a.total).unwrap_or(0));
+        for p in a.parts.values() {
+            out.extend_from_slice(p);
+        }
+        Ok(out)
+    }
+
+    /// Drop an assembly and what it held.
+    pub fn abort(&self, w: BlobWriter) {
+        self.lock().open.remove(&w.0);
+    }
+
+    /// Open assemblies (a test read).
+    #[cfg(test)]
+    pub fn open_len(&self) -> usize {
+        self.lock().open.len()
+    }
+
+    /// Park a finished blob under its digest until its row is held. Parked
+    /// blobs past [`PARKED_TTL`] are dropped first.
+    pub fn park(&self, digest: [u8; 32], bytes: Vec<u8>, now: Instant) -> Result<(), &'static str> {
+        let mut g = self.lock();
+        let before = g.parked.len();
+        g.parked
+            .retain(|_, p| now.saturating_duration_since(p.at) < PARKED_TTL);
+        self.expired
+            .fetch_add((before - g.parked.len()) as u64, Ordering::Relaxed);
+        if !g.parked.contains_key(&digest) && g.parked.len() >= MAX_PARKED {
+            return Err(BLOB_PARKED_FULL);
+        }
+        g.parked.insert(digest, Parked { bytes, at: now });
+        Ok(())
+    }
+
+    /// The parked bytes for `digest`, if any (still parked).
+    fn parked_copy(&self, digest: &[u8; 32]) -> Option<Vec<u8>> {
+        self.lock().parked.get(digest).map(|p| p.bytes.clone())
+    }
+
+    fn unpark(&self, digest: &[u8; 32]) {
+        self.lock().parked.remove(digest);
+    }
+
+    fn any_parked(&self) -> bool {
+        !self.lock().parked.is_empty()
+    }
+
+    /// The counters.
+    pub fn counters(&self) -> BlobCounters {
+        BlobCounters {
+            store_port_blob_cut: self.cut.load(Ordering::Relaxed),
+            store_port_blob_cut_failed: self.cut_failed.load(Ordering::Relaxed),
+            store_port_blob_settled: self.settled.load(Ordering::Relaxed),
+            store_port_blob_park_expired: self.expired.load(Ordering::Relaxed),
+        }
+    }
+}
+
+// ---- pure mappings ---------------------------------------------------------
+
+/// The store's blob-plane faults, as the port's. Fixed tokens, never the
+/// store's text.
+pub fn plane_error(e: &BlobPlaneError) -> PortError {
+    match e {
+        BlobPlaneError::Audience(a) => audience_error(a),
+        BlobPlaneError::Directory(d) => port_error(d),
+        BlobPlaneError::Rows(_) => PortError::Unavailable("blob_plane_rows".to_owned()),
+        BlobPlaneError::Store(_) => PortError::Unavailable("blob_plane_store".to_owned()),
+    }
+}
+
+/// The plan of a held file row. An inline file is one chunk, its digest.
+pub fn plan_of(f: &FileRow) -> Result<PlanStep, PortError> {
+    match &f.address {
+        FileAddress::Digest(d) => Ok(PlanStep::Ready(PlanHead {
+            root: BlobId(*d),
+            chunks: 1,
+            plain_len: f.size,
+            stored_len: f.size,
+        })),
+        FileAddress::Stream(_) => Err(PortError::Unavailable(BLOB_CHUNKED.to_owned())),
+    }
+}
+
+/// The chunk list of a held file row from `from_seq`, at most `limit`.
+pub fn chunks_of(f: &FileRow, from_seq: u32, limit: u32) -> Result<Vec<ChunkEntry>, PortError> {
+    match &f.address {
+        FileAddress::Digest(d) => {
+            if from_seq > 0 || limit == 0 {
+                return Ok(Vec::new());
+            }
+            let len = u32::try_from(f.size).unwrap_or(u32::MAX);
+            Ok(vec![ChunkEntry {
+                seq: 0,
+                id: BlobId(*d),
+                stored_len: len,
+                plain_len: len,
+            }])
+        }
+        FileAddress::Stream(_) => Err(PortError::Unavailable(BLOB_CHUNKED.to_owned())),
+    }
+}
+
+/// What the store's placement answer comes to before the bytes are looked
+/// for: serve (the bytes are checked next) or an answer of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Placed {
+    /// The store says yes; the bytes must be held.
+    Serve,
+    /// Final for this ask, or a wait.
+    Answer(MayServe),
+}
+
+/// Map the store's `may_serve`. `Undecided` is a wait by a fixed token,
+/// never a `No` and never a `Yes`.
+pub fn placed(a: &EngineMayServe) -> Placed {
+    match a {
+        EngineMayServe::Yes => Placed::Serve,
+        EngineMayServe::No => Placed::Answer(MayServe::No(RefusalName::new(BLOB_NOT_SERVED))),
+        EngineMayServe::Waiting(lacks) => Placed::Answer(MayServe::Waiting(match lacks.first() {
+            Some(r) => WaitKind::MissingRow(RowId(r.0)),
+            None => WaitKind::Other(Arc::from(AUDIENCE_WAITING)),
+        })),
+        EngineMayServe::Undecided(_) => Placed::Answer(MayServe::Waiting(WaitKind::Other(
+            Arc::from(BLOB_UNDECIDED),
+        ))),
+    }
+}
+
+/// The answer once the store said yes: `Yes` with the stored length when the
+/// bytes are held, else a wait.
+pub fn served(held_len: Option<usize>) -> MayServe {
+    match held_len {
+        Some(n) => MayServe::Yes {
+            stored_len: u32::try_from(n).unwrap_or(u32::MAX),
+        },
+        None => MayServe::Waiting(WaitKind::Other(Arc::from(BLOB_NOT_HELD))),
+    }
+}
+
+/// Map what `put_file_bytes` did with one blob. A row not held yet is a
+/// wait (offer again), a chunked file is `Unavailable`; the named mismatch
+/// is the only refusal.
+pub fn adopt_outcome(o: &EnginePut) -> Result<AdoptOutcome, PortError> {
+    Ok(match o {
+        EnginePut::Stored(_) => AdoptOutcome::Admitted,
+        EnginePut::AlreadyHeld(_) => AdoptOutcome::AlreadyHeld,
+        EnginePut::NotTheAddress => AdoptOutcome::Refused {
+            name: RefusalName::new(BLOB_NOT_THE_ADDRESS),
+            retryable: false,
+        },
+        EnginePut::NoFileRow => AdoptOutcome::Defer {
+            retry_after_ms: ROW_WAIT_RETRY_MS,
+        },
+        EnginePut::ChunkedNotServed => {
+            return Err(PortError::Unavailable(BLOB_CHUNKED.to_owned()));
+        }
+    })
+}
+
+/// Map a fault of `put_file_bytes`: the store's own size refusal is named,
+/// any other fault is `Unavailable`.
+pub fn adopt_fault(e: &BlobPlaneError) -> Result<AdoptOutcome, PortError> {
+    match e {
+        BlobPlaneError::Store(BlobError::InlineSizeExceeded { .. }) => Ok(AdoptOutcome::Refused {
+            name: RefusalName::new(BLOB_INLINE_EXCEEDED),
+            retryable: false,
+        }),
+        other => Err(plane_error(other)),
+    }
+}
+
+/// What `read_plain` answers for a sealed (private) file: a final refusal.
+/// The store never opens a private file, so a caller must not poll.
+pub fn sealed_answer() -> ReadAnswer {
+    ReadAnswer::No(RefusalName::new(BLOB_SEALED))
+}
+
+/// The plaintext bytes of `bytes` from `offset`, at most `len`.
+pub fn slice_plain(bytes: &[u8], offset: u64, len: u32) -> Vec<u8> {
+    let Ok(start) = usize::try_from(offset) else {
+        return Vec::new();
+    };
+    if start >= bytes.len() {
+        return Vec::new();
+    }
+    let end = start.saturating_add(len as usize).min(bytes.len());
+    bytes[start..end].to_vec()
+}
+
+/// What a finished blob hands the file-row producer: its digest and length.
+pub fn descriptor_of(digest: &[u8; 32], plain_len: u64) -> Arc<[u8]> {
+    let mut d = Vec::with_capacity(40);
+    d.extend_from_slice(digest);
+    d.extend_from_slice(&plain_len.to_be_bytes());
+    Arc::from(d)
+}
+
+// ---- the verbs -------------------------------------------------------------
+
+/// Run `$body` with the concrete backend as `$b`. The blob plane's calls are
+/// generic over the backend, so the facade's enum is matched once here.
+macro_rules! with_backend {
+    ($self:ident, $b:ident => $body:expr) => {
+        match $self.engine.backend() {
+            BackendDispatch::Sqlite(arc) => {
+                let $b = arc.as_ref();
+                $body
+            }
+            #[allow(unreachable_patterns)]
+            _ => unavailable("blob backend"),
+        }
+    };
+}
+
+impl PersistStore {
+    /// The adapter's blob counters.
+    #[must_use]
+    pub fn blob_counters(&self) -> BlobCounters {
+        self.blobs.counters()
+    }
+
+    /// The store's inline cap, as its backend states it.
+    pub(super) fn inline_cap(&self) -> Result<usize, PortError> {
+        with_backend!(self, b => Ok(b.inline_bytes_cap()))
+    }
+
+    async fn file_row(&self, row: &RowId) -> Result<Option<FileRow>, PortError> {
+        let dir = self.dir();
+        eb::file_row_of(dir.as_ref(), &EngineRowId(row.0))
+            .await
+            .map_err(|e| plane_error(&e))
+    }
+
+    /// Hand a parked blob to the store now that the row naming it is held.
+    async fn settle_parked(&self, row: &RowId, f: &FileRow) -> Result<(), PortError> {
+        let FileAddress::Digest(d) = &f.address else {
+            return Ok(());
+        };
+        if !self.blobs.any_parked() {
+            return Ok(());
+        }
+        let Some(bytes) = self.blobs.parked_copy(d) else {
+            return Ok(());
+        };
+        let out = self
+            .engine
+            .put_file_bytes(&EngineRowId(row.0), &bytes)
+            .await
+            .map_err(|e| plane_error(&e))?;
+        if matches!(out, EnginePut::Stored(_) | EnginePut::AlreadyHeld(_)) {
+            self.blobs.unpark(d);
+            self.blobs.settled.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// A statement the store kept (new or held): see [`Self::settle_after_admit`].
+    pub(super) async fn after_admit(
+        &self,
+        statement: &[u8],
+        out: &PutOutcome,
+    ) -> Result<(), PortError> {
+        if matches!(out, PutOutcome::Refused { .. } | PutOutcome::Waiting { .. }) {
+            return Ok(());
+        }
+        self.settle_after_admit(statement).await
+    }
+
+    /// After the adapter admits a statement: when finished blobs are parked,
+    /// ask the store whether the admitted row is a file row at a parked
+    /// digest and hand the bytes over. With nothing parked this reads nothing.
+    pub(super) async fn settle_after_admit(&self, statement: &[u8]) -> Result<(), PortError> {
+        if !self.blobs.any_parked() {
+            return Ok(());
+        }
+        let Some(row) = row_of(statement) else {
+            return Ok(());
+        };
+        self.blobs.admit_reads.fetch_add(1, Ordering::Relaxed);
+        if let Some(f) = self.file_row(&row).await? {
+            self.settle_parked(&row, &f).await?;
+        }
+        Ok(())
+    }
+
+    async fn held_len(&self, sha: &[u8; 32]) -> Result<Option<usize>, PortError> {
+        Ok(self.blob_bytes(sha).await?.map(|b| b.len()))
+    }
+
+    async fn blob_bytes(&self, sha: &[u8; 32]) -> Result<Option<Vec<u8>>, PortError> {
+        with_backend!(self, b => eb::get(b, sha).await.map_err(|e| plane_error(&e)))
+    }
+
+    /// After a `No`: if the bytes are held, ask the store to cut them when
+    /// the row is withdrawn or recanted. The `No` stands whatever this does.
+    async fn cut_after_no(&self, row: &RowId, sha: &[u8; 32]) {
+        let held = with_backend!(self, b => eb::has(b, std::slice::from_ref(sha))
+            .await
+            .map_err(|e| plane_error(&e)));
+        if !matches!(held.as_deref(), Ok([true])) {
+            return;
+        }
+        let cut = with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0))
+            .await
+            .map_err(|e| plane_error(&e)));
+        match cut {
+            Ok(true) => {
+                self.blobs.cut.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => {}
+            Err(_) => {
+                self.blobs.cut_failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) async fn blob_plan_impl(&self, row: &RowId) -> Result<PlanStep, PortError> {
+        let Some(f) = self.file_row(row).await? else {
+            return Ok(PlanStep::Waiting(WaitKind::MissingRow(*row)));
+        };
+        self.settle_parked(row, &f).await?;
+        plan_of(&f)
+    }
+
+    pub(super) async fn plan_chunks_impl(
+        &self,
+        row: &RowId,
+        from_seq: u32,
+        limit: u32,
+    ) -> Result<Vec<ChunkEntry>, PortError> {
+        match self.file_row(row).await? {
+            Some(f) => chunks_of(&f, from_seq, limit),
+            None => Err(PortError::Unavailable(BLOB_NOT_HELD.to_owned())),
+        }
+    }
+
+    pub(super) async fn has_blobs_impl(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        if ids.len() > crate::store_port::MAX_HAS_BLOBS {
+            return Err(PortError::Unavailable(BLOB_OVER_PORT_BOUND.to_owned()));
+        }
+        let shas: Vec<[u8; 32]> = ids.iter().map(|i| i.0).collect();
+        with_backend!(self, b => eb::has(b, &shas).await.map_err(|e| plane_error(&e)))
+    }
+
+    /// The store's placement answer for `peer`, the bytes checked after a yes.
+    async fn serve_answer(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+        sha: &[u8; 32],
+    ) -> Result<MayServe, PortError> {
+        let dir = self.dir();
+        let ans = eb::may_serve(dir.as_ref(), &peer.0.to_string(), &EngineRowId(row.0), sha)
+            .await
+            .map_err(|e| plane_error(&e))?;
+        Ok(match placed(&ans) {
+            Placed::Serve => served(self.held_len(sha).await?),
+            Placed::Answer(a) => {
+                if matches!(a, MayServe::No(_)) {
+                    // The store answers `No` for a row it does not hold as it
+                    // does for a row that excludes the peer. A row not held is
+                    // a wait on that row, never a refusal.
+                    if self.file_row(row).await?.is_none() {
+                        return Ok(MayServe::Waiting(WaitKind::MissingRow(*row)));
+                    }
+                    self.cut_after_no(row, sha).await;
+                }
+                a
+            }
+        })
+    }
+
+    pub(super) async fn may_serve_blob_impl(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+        id: &BlobId,
+    ) -> Result<MayServe, PortError> {
+        if self.blobs.any_parked() {
+            if let Some(f) = self.file_row(row).await? {
+                self.settle_parked(row, &f).await?;
+            }
+        }
+        self.serve_answer(peer, row, &id.0).await
+    }
+
+    pub(super) async fn get_blob_impl(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
+        Ok(self.blob_bytes(&id.0).await?.map(Arc::from))
+    }
+
+    pub(super) async fn adopt_blobs_impl(
+        &self,
+        row: &RowId,
+        items: &[AdoptItem],
+    ) -> Result<Vec<AdoptOutcome>, PortError> {
+        if items.len() > crate::store_port::MAX_ADOPT_ITEMS {
+            return Err(PortError::Unavailable(BLOB_OVER_PORT_BOUND.to_owned()));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            let r = self
+                .engine
+                .put_file_bytes(&EngineRowId(row.0), &it.bytes)
+                .await;
+            out.push(match r {
+                Ok(o) => adopt_outcome(&o)?,
+                Err(e) => adopt_fault(&e)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(super) async fn read_plain_impl(
+        &self,
+        row: &RowId,
+        viewer: &PeerRef,
+        offset: u64,
+        len: u32,
+    ) -> Result<ReadAnswer, PortError> {
+        let Some(f) = self.file_row(row).await? else {
+            return Ok(ReadAnswer::Waiting(WaitKind::MissingRow(*row)));
+        };
+        self.settle_parked(row, &f).await?;
+        let FileAddress::Digest(sha) = f.address else {
+            return Err(PortError::Unavailable(BLOB_CHUNKED.to_owned()));
+        };
+        if f.sealed {
+            return Ok(sealed_answer());
+        }
+        match self.serve_answer(viewer, row, &sha).await? {
+            MayServe::Yes { .. } => match self.blob_bytes(&sha).await? {
+                Some(b) => Ok(ReadAnswer::Bytes(slice_plain(&b, offset, len))),
+                None => Ok(ReadAnswer::Absent { seqs: 0..1 }),
+            },
+            MayServe::No(n) => Ok(ReadAnswer::No(n)),
+            MayServe::Waiting(w) => match &w {
+                WaitKind::Other(t) if &**t == BLOB_NOT_HELD => {
+                    Ok(ReadAnswer::Absent { seqs: 0..1 })
+                }
+                _ => Ok(ReadAnswer::Waiting(w)),
+            },
+            MayServe::Defer { .. } => Ok(ReadAnswer::Waiting(WaitKind::Other(Arc::from(
+                BLOB_UNDECIDED,
+            )))),
+        }
+    }
+
+    pub(super) fn begin_blob_impl(
+        &self,
+        declared_len: u64,
+    ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
+        let cap = self.inline_cap()?;
+        Ok(self
+            .blobs
+            .begin(declared_len, cap)
+            .map_err(RefusalName::new))
+    }
+
+    pub(super) fn write_part_impl(&self, w: BlobWriter, seq: u32, part: &[u8]) -> WriteOutcome {
+        match self.blobs.write(w, seq, part) {
+            Ok(()) => WriteOutcome::Ok,
+            Err(t) => WriteOutcome::Refused(RefusalName::new(t)),
+        }
+    }
+
+    pub(super) fn finish_blob_impl(&self, w: BlobWriter) -> Result<Published, RefusalName> {
+        let bytes = match self.blobs.finish(w) {
+            Ok(b) => b,
+            Err(t) => return Err(RefusalName::new(t)),
+        };
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let plain_len = bytes.len() as u64;
+        if let Err(t) = self.blobs.park(digest, bytes, Instant::now()) {
+            return Err(RefusalName::new(t));
+        }
+        Ok(Published {
+            descriptor: descriptor_of(&digest, plain_len),
+            root: BlobId(digest),
+            plain_len,
+        })
+    }
+
+    pub(super) fn abort_blob_impl(&self, w: BlobWriter) {
+        self.blobs.abort(w);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ciris_persist::federation::edition2::names::RowId as ERow;
+
+    fn file(address: FileAddress, size: u64) -> FileRow {
+        FileRow {
+            address,
+            size,
+            scope: "community".into(),
+            sealed: false,
+        }
+    }
+
+    #[test]
+    fn blobs_plan_of_an_inline_file_is_one_chunk_at_its_digest() {
+        let f = file(FileAddress::Digest([7; 32]), 90);
+        assert_eq!(
+            plan_of(&f).unwrap(),
+            PlanStep::Ready(PlanHead {
+                root: BlobId([7; 32]),
+                chunks: 1,
+                plain_len: 90,
+                stored_len: 90
+            })
+        );
+        let c = chunks_of(&f, 0, 8).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].id, BlobId([7; 32]));
+        assert!(chunks_of(&f, 1, 8).unwrap().is_empty());
+        assert!(chunks_of(&f, 0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn blobs_a_chunked_file_is_unavailable_never_a_refusal() {
+        let f = file(FileAddress::Stream("file-x".into()), 9);
+        assert!(matches!(plan_of(&f), Err(PortError::Unavailable(_))));
+        assert!(matches!(
+            chunks_of(&f, 0, 1),
+            Err(PortError::Unavailable(_))
+        ));
+        assert!(matches!(
+            adopt_outcome(&EnginePut::ChunkedNotServed),
+            Err(PortError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn blobs_every_placement_answer_maps_without_inventing_a_yes() {
+        assert_eq!(placed(&EngineMayServe::Yes), Placed::Serve);
+        assert_eq!(
+            placed(&EngineMayServe::No),
+            Placed::Answer(MayServe::No(RefusalName::new(BLOB_NOT_SERVED)))
+        );
+        assert_eq!(
+            placed(&EngineMayServe::Waiting(vec![ERow([3; 32])])),
+            Placed::Answer(MayServe::Waiting(WaitKind::MissingRow(RowId([3; 32]))))
+        );
+        assert_eq!(
+            placed(&EngineMayServe::Waiting(Vec::new())),
+            Placed::Answer(MayServe::Waiting(WaitKind::Other(Arc::from(
+                AUDIENCE_WAITING
+            ))))
+        );
+        // Undecided is a wait by the fixed token, whatever its reason says.
+        for why in ["a", "something else entirely"] {
+            let Placed::Answer(MayServe::Waiting(WaitKind::Other(t))) =
+                placed(&EngineMayServe::Undecided(why))
+            else {
+                panic!("undecided must be a wait");
+            };
+            assert_eq!(&*t, BLOB_UNDECIDED);
+        }
+    }
+
+    #[test]
+    fn blobs_a_yes_needs_the_bytes_held() {
+        assert_eq!(served(Some(12)), MayServe::Yes { stored_len: 12 });
+        assert_eq!(
+            served(None),
+            MayServe::Waiting(WaitKind::Other(Arc::from(BLOB_NOT_HELD)))
+        );
+    }
+
+    #[test]
+    fn blobs_adopt_outcomes_map_one_to_one() {
+        assert_eq!(
+            adopt_outcome(&EnginePut::Stored([1; 32])).unwrap(),
+            AdoptOutcome::Admitted
+        );
+        assert_eq!(
+            adopt_outcome(&EnginePut::AlreadyHeld([1; 32])).unwrap(),
+            AdoptOutcome::AlreadyHeld
+        );
+        assert_eq!(
+            adopt_outcome(&EnginePut::NotTheAddress).unwrap(),
+            AdoptOutcome::Refused {
+                name: RefusalName::new(BLOB_NOT_THE_ADDRESS),
+                retryable: false
+            }
+        );
+        // A row not held yet is a wait, not a refusal.
+        assert!(matches!(
+            adopt_outcome(&EnginePut::NoFileRow).unwrap(),
+            AdoptOutcome::Defer { .. }
+        ));
+    }
+
+    #[test]
+    fn blobs_the_stores_size_refusal_is_named_other_faults_wait() {
+        let over = BlobPlaneError::Store(BlobError::InlineSizeExceeded { size: 9, cap: 1 });
+        assert_eq!(
+            adopt_fault(&over).unwrap(),
+            AdoptOutcome::Refused {
+                name: RefusalName::new(BLOB_INLINE_EXCEEDED),
+                retryable: false
+            }
+        );
+        let down = BlobPlaneError::Store(BlobError::Backend("x".into()));
+        assert!(matches!(adopt_fault(&down), Err(PortError::Unavailable(_))));
+    }
+
+    #[test]
+    fn blobs_a_sealed_file_read_is_a_final_refusal_by_its_token() {
+        assert_eq!(
+            sealed_answer(),
+            ReadAnswer::No(RefusalName::new("blob_sealed_not_plain"))
+        );
+    }
+
+    #[test]
+    fn blobs_slice_plain_clamps_to_the_file() {
+        let b = [1u8, 2, 3, 4, 5];
+        assert_eq!(slice_plain(&b, 0, 99), b.to_vec());
+        assert_eq!(slice_plain(&b, 2, 2), vec![3, 4]);
+        assert!(slice_plain(&b, 5, 1).is_empty());
+        assert!(slice_plain(&b, u64::MAX, 1).is_empty());
+    }
+
+    #[test]
+    fn blobs_a_begin_over_the_cap_is_refused_before_anything_is_held() {
+        let s = BlobState::default();
+        assert_eq!(s.begin(101, 100), Err(BLOB_OVER_CAP));
+        assert_eq!(s.open_len(), 0);
+        assert!(s.begin(100, 100).is_ok());
+    }
+
+    #[test]
+    fn blobs_open_assemblies_are_bounded_and_abort_frees_a_slot() {
+        let s = BlobState::default();
+        let ws: Vec<_> = (0..MAX_OPEN_ASSEMBLIES)
+            .map(|_| s.begin(1, 10).unwrap())
+            .collect();
+        assert_eq!(s.begin(1, 10), Err(BLOB_ASSEMBLIES_FULL));
+        s.abort(ws[0]);
+        assert_eq!(s.open_len(), MAX_OPEN_ASSEMBLIES - 1);
+        assert!(s.begin(1, 10).is_ok());
+        assert_eq!(s.write(ws[0], 0, b"x"), Err(BLOB_NO_SUCH_WRITER));
+    }
+
+    #[test]
+    fn blobs_parts_past_the_declared_length_are_refused_unheld() {
+        let s = BlobState::default();
+        let w = s.begin(5, 100).unwrap();
+        assert!(s.write(w, 0, b"abc").is_ok());
+        assert_eq!(s.write(w, 1, b"defg"), Err(BLOB_PART_OVER_DECLARED));
+        // A part at a seq written replaces it and the count follows.
+        assert!(s.write(w, 0, b"abcde").is_ok());
+        assert_eq!(s.finish(w).unwrap(), b"abcde".to_vec());
+        assert_eq!(s.open_len(), 0);
+    }
+
+    #[test]
+    fn blobs_parts_assemble_in_seq_order_and_a_short_blob_is_refused() {
+        let s = BlobState::default();
+        let w = s.begin(6, 100).unwrap();
+        s.write(w, 2, b"ef").unwrap();
+        s.write(w, 0, b"ab").unwrap();
+        s.write(w, 1, b"cd").unwrap();
+        assert_eq!(s.finish(w).unwrap(), b"abcdef".to_vec());
+        let w = s.begin(6, 100).unwrap();
+        s.write(w, 0, b"ab").unwrap();
+        assert_eq!(s.finish(w), Err(BLOB_DECLARED_MISMATCH));
+        assert_eq!(s.open_len(), 0, "a refused finish drops the assembly");
+    }
+
+    #[test]
+    fn blobs_the_part_count_is_bounded() {
+        let s = BlobState::default();
+        let w = s
+            .begin(u64::try_from(MAX_ASSEMBLY_PARTS + 8).unwrap(), 1 << 20)
+            .unwrap();
+        for i in 0..MAX_ASSEMBLY_PARTS {
+            s.write(w, u32::try_from(i).unwrap(), b"").unwrap();
+        }
+        assert_eq!(
+            s.write(w, u32::try_from(MAX_ASSEMBLY_PARTS).unwrap(), b""),
+            Err(BLOB_TOO_MANY_PARTS)
+        );
+    }
+
+    #[test]
+    fn blobs_parked_blobs_are_bounded_and_expire() {
+        let s = BlobState::default();
+        let t0 = Instant::now();
+        for i in 0..MAX_PARKED {
+            s.park([u8::try_from(i).unwrap(); 32], vec![1], t0).unwrap();
+        }
+        assert_eq!(s.park([0xee; 32], vec![1], t0), Err(BLOB_PARKED_FULL));
+        // The same digest again is not a new slot.
+        assert!(s.park([0; 32], vec![2], t0).is_ok());
+        // Past the wait, the old ones go and there is room.
+        let later = t0 + PARKED_TTL + Duration::from_secs(1);
+        assert!(s.park([0xee; 32], vec![1], later).is_ok());
+        assert_eq!(s.counters().store_port_blob_park_expired, MAX_PARKED as u64);
+    }
+
+    #[test]
+    fn blobs_the_descriptor_carries_the_digest_and_the_length() {
+        let d = descriptor_of(&[9; 32], 258);
+        assert_eq!(&d[..32], &[9; 32]);
+        assert_eq!(&d[32..], &258u64.to_be_bytes());
+    }
+}

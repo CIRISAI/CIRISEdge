@@ -11,8 +11,8 @@ use super::*;
 use crate::store_port::{NodeAtAnswer, RouteAnswer};
 
 /// An open engine and the directory that holds its file.
-struct Live {
-    store: PersistStore,
+pub(crate) struct Live {
+    pub(crate) store: PersistStore,
     /// Keeps the temp directory alive.
     dir: tempfile::TempDir,
 }
@@ -199,8 +199,14 @@ async fn store_port_live_the_unbuilt_verbs_are_unavailable() {
         live.store.may_show_address(&peer).await,
         Err(PortError::Unavailable(_))
     ));
+    // The blob verbs the store now serves (inline files) have their own
+    // witnesses in `live_blobs`; these three are still not provided.
     assert!(matches!(
-        live.store.blob_plan(&RowId([2; 32])).await,
+        live.store.holders_of(&RowId([2; 32])).await,
+        Err(PortError::Unavailable(_))
+    ));
+    assert!(matches!(
+        live.store.owed_blobs(None, 8).await,
         Err(PortError::Unavailable(_))
     ));
     assert!(matches!(
@@ -486,6 +492,10 @@ use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms, B
 
 /// An open engine with a COMPOSITE signer (Ed25519 and ML-DSA-65 from seed
 /// files), which the engine's own producers need.
+pub(crate) async fn open_composite_pub(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
+    open_composite(seed_byte).await
+}
+
 async fn open_composite(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let seed = dir.path().join("seed.bin");
@@ -1572,7 +1582,7 @@ async fn node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_me
 
 /// A node that has founded a public room (a `group:roster` row), with the
 /// room's id and the founding row's id.
-async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
+pub(super) async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
     use ciris_persist::federation::edition2::group::CommunityFounding;
     use ciris_persist::federation::edition2::ingest::StatementOutcome;
     use ciris_persist::federation::types::{identity_type, CommunityMember};
