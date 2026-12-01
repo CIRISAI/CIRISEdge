@@ -481,7 +481,7 @@ pub const MAX_HAS_BLOBS: usize = 1024;
 pub const MAX_ADOPT_ITEMS: usize = 16;
 
 /// One entry of the store's feed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FeedItem {
     /// This item's position; pass the last item's cursor back to continue.
     pub cursor: Cursor,
@@ -493,6 +493,10 @@ pub struct FeedItem {
     /// grants and consent, 2 everything else. A node serves lower classes
     /// first.
     pub class: u8,
+    /// The row's family as the store names it (`chat:message:v1`,
+    /// `file:v1`, ...). Edge never reads it off the row; it is the store's
+    /// answer, and the plane rule (the kernel's) is asked about it.
+    pub family: Arc<str>,
 }
 
 /// The id of an object: exactly 32 bytes. An object is a group of statements

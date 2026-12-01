@@ -445,6 +445,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_row_received` | `src/mesh/replicate.rs` |
 | `mesh_row_received_bytes` | `src/mesh/replicate.rs` |
 | `mesh_row_refused` | `src/mesh/replicate.rs` |
+| `mesh_row_refused_capped` | `src/mesh/node.rs` |
 | `mesh_row_retry` | `src/mesh/replicate.rs` |
 | `mesh_row_served` | `src/mesh/replicate.rs` |
 | `mesh_row_served_bytes` | `src/mesh/replicate.rs` |
@@ -594,4 +595,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-585 tokens.
+586 tokens.

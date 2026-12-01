@@ -884,6 +884,7 @@ pub fn feed_item_of(s: &ServedStatement) -> Result<Option<FeedItem>, PortError> 
             statement_id: StatementId(fi.statement_id),
             row_id: RowId(fi.row.0),
             class: serving_class(fi.class),
+            family: Arc::from(fi.family.as_str()),
         })),
         Err(ReadError::NotARowStatement) => Ok(None),
         Err(e) => Err(PortError::Corrupt(format!(

@@ -25,7 +25,7 @@
 //! and counted by the session and is advertised again on the peer's next
 //! refresh.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 #[cfg(any(test, feature = "mesh-harness"))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -285,6 +285,49 @@ pub struct PeerChannels {
     pub frames_out: mpsc::Sender<Frame>,
 }
 
+/// The most statements the family book remembers.
+pub const ROW_BOOK_MAX: usize = 16_384;
+
+/// The book's families and their order of arrival.
+type RowBookInner = (HashMap<[u8; 32], Arc<str>>, VecDeque<[u8; 32]>);
+
+/// The family the store named for each statement it fed to a session, kept
+/// (oldest forgotten first, bounded) so the shaper can ask the plane rule about
+/// a row it is handed as a frame. Edge never reads a family off a row.
+#[derive(Debug, Default)]
+pub struct RowBook {
+    inner: Mutex<RowBookInner>,
+}
+
+impl RowBook {
+    /// Remember the family the store named for `id`.
+    pub fn note(&self, id: [u8; 32], family: &Arc<str>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.0.insert(id, Arc::clone(family)).is_none() {
+            g.1.push_back(id);
+            while g.1.len() > ROW_BOOK_MAX {
+                if let Some(old) = g.1.pop_front() {
+                    g.0.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// The family the store named for `id`, if it is remembered.
+    #[must_use]
+    pub fn family_of(&self, id: &[u8; 32]) -> Option<Arc<str>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            .get(id)
+            .cloned()
+    }
+}
+
 /// Settings for [`run_peer`].
 #[derive(Debug, Clone)]
 pub struct DriverConfig {
@@ -300,6 +343,9 @@ pub struct DriverConfig {
     /// The link's agreed shaped rate in bytes per second, `None` while it is
     /// unshaped. A want waits longer for a row on a slow link.
     pub link_rate: Option<watch::Receiver<Option<u32>>>,
+    /// Where the families of the statements this session reads are kept for
+    /// the shaper. `None`: nothing is kept.
+    pub row_book: Option<Arc<RowBook>>,
 }
 
 impl Default for DriverConfig {
@@ -310,6 +356,7 @@ impl Default for DriverConfig {
             store_retry_ms: 500,
             counters: Arc::new(Counters::default()),
             link_rate: None,
+            row_book: None,
         }
     }
 }
@@ -328,6 +375,7 @@ struct Ctx {
     counters: Arc<Counters>,
     retry_ms: u64,
     shutdown: watch::Receiver<bool>,
+    row_book: Option<Arc<RowBook>>,
 }
 
 impl Ctx {
@@ -604,6 +652,11 @@ impl Driver {
                 }
             },
         };
+        if let Some(book) = &self.ctx.row_book {
+            for i in &page.items {
+                book.note(i.statement_id.0, &i.family);
+            }
+        }
         Ok(Event::FeedPage {
             items: page.items,
             more: page.more,
@@ -804,6 +857,7 @@ pub async fn run_peer(
             counters,
             retry_ms: cfg.store_retry_ms,
             shutdown: shutdown.clone(),
+            row_book: cfg.row_book.clone(),
         },
         admitted,
         outbox: Outbox::default(),
@@ -850,6 +904,7 @@ mod tests {
     fn dcfg() -> DriverConfig {
         DriverConfig {
             link_rate: None,
+            row_book: None,
             replicate: fast(),
             tick_ms: 5,
             store_retry_ms: 2,
