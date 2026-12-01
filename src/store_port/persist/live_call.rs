@@ -64,7 +64,7 @@ async fn found_room_with_head(
     [u8; 32],
     ciris_persist::federation::edition2::names::RowId,
 ) {
-    let at = chrono::Utc::now() - chrono::Duration::minutes(5);
+    let at = chrono::Utc::now();
     let founded = a
         .store
         .engine
