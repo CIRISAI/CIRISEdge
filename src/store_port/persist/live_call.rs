@@ -19,7 +19,7 @@ use ciris_persist::federation::edition2::group::CommunityFounding;
 use ciris_persist::federation::edition2::ingest::StatementOutcome;
 use ciris_persist::federation::types::CommunityMember;
 
-use super::live_tests::{real_node, RealNode};
+use super::live_tests::{now_ms, real_node, RealNode};
 use crate::store_port::{peer_thumbprint, room_group_id, PeerRef, RoomMember, RowId, StorePort};
 
 /// Wait for a condition on counters or store state; never a fixed sleep.
@@ -148,6 +148,87 @@ async fn persist_adapter_two_nodes_in_one_room_read_each_other_as_members() {
     let _ = peer_thumbprint(&PeerRef::new(&a.key)).unwrap();
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a node whose standing the real store cannot read in a room its
+/// own key is not in: node `c` is owned in-room by `a` (an owner binding
+/// authored by `a`, scoped to the room, concluded by `c`'s own voice), so
+/// `node_member` answers `Through` for `c`, `Itself` for `a`, and `NotMember`
+/// for a stranger; `room_of_key` names no room for a key with no record.
+#[tokio::test]
+async fn persist_adapter_a_node_owned_in_room_stands_through_its_owner() {
+    use crate::store_port::NodeStanding;
+    use ciris_persist::ask::produce::{further_voice, owner_binding, BindingScope, Pen};
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    let (a, b, c) = (
+        real_node(0xe5).await,
+        real_node(0xe6).await,
+        real_node(0xe7).await,
+    );
+    for held in [&a, &b, &c] {
+        for r in [&a.record, &b.record, &c.record] {
+            held.store
+                .put(Arc::from(&r[..]), None)
+                .await
+                .expect("a key record is held");
+        }
+    }
+    let (text, room) = found_room_for(&a, &b).await;
+    assert!(matches!(
+        a.store.room_member(&room, &c.kid).await.unwrap(),
+        RoomMember::NotMember
+    ));
+    let (kid_a, iss_a) = signer_identity(&a.signer).await.expect("identity");
+    let (kid_c, iss_c) = signer_identity(&c.signer).await.expect("identity");
+    let (pen_a, pen_c) = (
+        Pen {
+            kid: kid_a,
+            iss: iss_a,
+        },
+        Pen {
+            kid: kid_c,
+            iss: iss_c,
+        },
+    );
+    let draft = owner_binding(
+        &pen_a,
+        &c.key,
+        &["infra:serve".to_owned()],
+        &BindingScope::Community(&text),
+        now_ms(),
+    )
+    .expect("a binding");
+    let by_owner = a
+        .store
+        .engine
+        .sign_draft(&draft)
+        .await
+        .expect("owner voice");
+    let node_voice = further_voice(&by_owner, &pen_c).expect("node voice draft");
+    let by_node = c
+        .store
+        .engine
+        .sign_draft(&node_voice)
+        .await
+        .expect("node voice");
+    for st in [by_owner, by_node] {
+        let out = a.store.put(Arc::from(&st[..]), None).await;
+        println!("owner binding put -> {out:?}");
+    }
+    let standing = a.store.node_member(&room, &c.kid).await.unwrap();
+    assert!(
+        matches!(standing, NodeStanding::Through { .. }),
+        "{standing:?}"
+    );
+    assert!(matches!(
+        a.store.node_member(&room, &a.kid).await.unwrap(),
+        NodeStanding::Itself(_)
+    ));
+    assert_eq!(
+        a.store.node_member(&room, &[9u8; 32]).await.unwrap(),
+        NodeStanding::NotMember
+    );
+    assert_eq!(a.store.room_of_key(&[9u8; 32]).await.unwrap(), None);
 }
 
 /// The call's binding signer over the engine's own composite signer.
