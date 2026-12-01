@@ -247,6 +247,12 @@ pub trait BlobHub: Send + Sync + 'static {
     fn shaped_file_max(&self) -> Option<u64> {
         None
     }
+    /// No bulk link will ever come up to `peer`: its pull on a shaped link
+    /// ends by name instead of waiting. The default (a bulk link may still
+    /// come up): `false`.
+    fn bulk_never(&self, _peer: &PeerRef) -> bool {
+        false
+    }
 }
 
 /// A `Class::Blob` unit, back as the frame it carries, for the pacer's sink.
@@ -1472,6 +1478,23 @@ impl BlobWireTask {
                         continue;
                     };
                     if rec.shaped {
+                        // A shaped link carries no blob frames. A file over
+                        // the shaped tier's bound is refused by name here, the
+                        // pull ending; a smaller one is counted and waits.
+                        if let BlobFrame::Want { row_id, .. } = &frame {
+                            let row = RowId(row_id.0);
+                            if self.end_if_file_too_large(row) {
+                                continue;
+                            }
+                            // No bulk link can ever come up (a shaped-only end,
+                            // or a peer that declined the bulk statement): the
+                            // pull ends by name, it does not wait for one.
+                            if self.hub.bulk_never(&to) {
+                                self.count(ON_SHAPED_LINK);
+                                self.end_pull_by_name(row, ON_SHAPED_LINK);
+                                continue;
+                            }
+                        }
                         self.count(ON_SHAPED_LINK);
                         continue;
                     }
@@ -1487,7 +1510,36 @@ impl BlobWireTask {
         }
     }
 
+    /// End the pull of `row` by name: the file is over the shaped tier's bound.
+    fn end_file_too_large(&mut self, row: RowId) {
+        (self.count)(FILE_TOO_LARGE);
+        self.end_pull_by_name(row, crate::mesh::shape::book::TOKEN_FILE_TOO_LARGE);
+    }
+
+    /// End the pull of `row` with `name` and cancel it.
+    fn end_pull_by_name(&mut self, row: RowId, name: &'static str) {
+        if let Some(h) = self.hosts.get(&row) {
+            let _ = h
+                .end
+                .send(Some(PullEnd::Refused(RefusalName(Arc::from(name)))));
+            let _ = self.cancel_tx.try_send(Cmd::Cancel { row });
+        }
+    }
+
+    /// Whether the pull of `row` is for a file over the shaped tier's bound
+    /// (its size is known); if so it is ended by name.
+    fn end_if_file_too_large(&mut self, row: RowId) -> bool {
+        let big = self.hosts.get(&row).is_some_and(|h| {
+            h.progress.borrow().plain_len > crate::mesh::shape::MAX_SHAPED_FILE_BYTES
+        });
+        if big {
+            self.end_file_too_large(row);
+        }
+        big
+    }
+
     fn host_event(&mut self, row: RowId, ev: &PullEvent) {
+        let mut too_large = false;
         let Some(h) = self.hosts.get_mut(&row) else {
             return;
         };
@@ -1512,13 +1564,7 @@ impl BlobWireTask {
                 });
                 // A shaped-only node may not access a file over its bound: the
                 // pull ends by name, here, where the size is first known.
-                if self.hub.shaped_file_max().is_some_and(|m| *plain_len > m) {
-                    (self.count)(FILE_TOO_LARGE);
-                    let _ = h.end.send(Some(PullEnd::Refused(RefusalName(Arc::from(
-                        crate::mesh::shape::book::TOKEN_FILE_TOO_LARGE,
-                    )))));
-                    let _ = self.cancel_tx.try_send(Cmd::Cancel { row });
-                }
+                too_large = self.hub.shaped_file_max().is_some_and(|m| *plain_len > m);
             }
             PullEvent::Complete { root } => {
                 let _ = h.end.send(Some(PullEnd::Complete { root: *root }));
@@ -1545,6 +1591,9 @@ impl BlobWireTask {
         }
         if matches!(ev, PullEvent::Complete { .. } | PullEvent::Ended(_)) {
             self.hosts.remove(&row);
+        }
+        if too_large {
+            self.end_file_too_large(row);
         }
     }
 }
