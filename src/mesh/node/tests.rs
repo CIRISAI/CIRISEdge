@@ -2217,19 +2217,23 @@ async fn node_two_unannounced_strangers_dial_once_name_the_cause_hold_and_key_wh
     let count = |m: &MeshHandle, t: &str| m.metrics_totals().get(t).copied().unwrap_or(0);
     // Whichever end's deadline fires first closes the link, so how many
     // deadlines each end counts is not fixed; that each end holds the other is.
+    // The whole named outcome at both ends: the close of one end reaches the
+    // other asynchronously, so the hold and both causes are awaited together.
+    let outcome = || {
+        [&ma, &mb].iter().all(|m| {
+            count(m, "mesh_node_dial_held_no_anchor") >= 1
+                && count(m, "mesh_peer_handshake_timeout_no_route") >= 1
+                && count(m, "mesh_peer_handshake_timeout_dialler_silent") >= 1
+        })
+    };
     for _ in 0..600 {
-        if [&ma, &mb]
-            .iter()
-            .all(|m| count(m, "mesh_node_dial_held_no_anchor") >= 1)
-        {
+        if outcome() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        [&ma, &mb]
-            .iter()
-            .all(|m| count(m, "mesh_node_dial_held_no_anchor") >= 1),
+        outcome(),
         "A: {:?} B: {:?}",
         ma.metrics_totals(),
         mb.metrics_totals()
@@ -2403,6 +2407,53 @@ async fn node_crossed_dials_leave_one_live_session_per_end_and_rows_cross() {
     .await;
     assert_eq!(live(&ma), 1, "{:?}", ma.metrics_totals());
     assert_eq!(live(&mb), 1, "{:?}", mb.metrics_totals());
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Catches a named cause that is only counted when the end's OWN deadline
+/// closes the link: here A's deadline (1 s) always fires before B's (1.5 s), so
+/// at B both links are closed by the far end, and B must still count each
+/// cause once (no route at its dialler link, dialler silent at its dialled
+/// link), and both ends hold the other.
+#[tokio::test]
+async fn node_a_cause_is_counted_when_the_far_end_closes_first() {
+    let net = MemNet::new(25);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    let cfg = |s: &Spec, deadline_ms: u64| {
+        let mut c = config(s, s.layer.clone(), vec![]);
+        c.announced = false;
+        c.session.handshake_timeout_ms = deadline_ms;
+        c
+    };
+    let ma = Mesh::start(cfg(&a, 1_000)).await.unwrap();
+    let mb = Mesh::start(cfg(&b, 1_500)).await.unwrap();
+    let count = |m: &MeshHandle, t: &str| m.metrics_totals().get(t).copied().unwrap_or(0);
+    let done = || {
+        [&ma, &mb].iter().all(|m| {
+            count(m, "mesh_node_dial_held_no_anchor") >= 1
+                && count(m, "mesh_peer_handshake_timeout_no_route") >= 1
+                && count(m, "mesh_peer_handshake_timeout_dialler_silent") >= 1
+        })
+    };
+    for _ in 0..600 {
+        if done() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        done(),
+        "A: {:?} B: {:?}",
+        ma.metrics_totals(),
+        mb.metrics_totals()
+    );
+    for m in [&ma, &mb] {
+        assert_eq!(count(m, "mesh_peer_handshake_timeout_no_route"), 1);
+        assert_eq!(count(m, "mesh_peer_handshake_timeout_dialler_silent"), 1);
+    }
+    // B's own deadline never fired: the far end closed both of its links.
+    assert_eq!(count(&mb, "mesh_peer_handshake_timeout"), 0);
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
