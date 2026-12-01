@@ -5,7 +5,7 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 ## 47.0.0
 
 **47 is a clean mesh: no JSON and no JCS between nodes, and a signed row is opaque bytes the
-store hands over and takes back unchanged.** It is built on persist v62.0, CIRISVerify 23.9.0 and CIRISKernel 0.5.6. No older peer is
+store hands over and takes back unchanged.** It is built on persist v62.0, CIRISVerify 23.9.0 and CIRISKernel 0.6. No older peer is
 supported: a 47 node does not talk to a 45 node. 46.0.0 was never tagged or released; its one
 change, the removal of the store-and-forward queue, is part of 47.0.0 and is listed below.
 
@@ -75,9 +75,12 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
 - **The store parks file bytes and cuts a withdrawn file** (persist 62.0); edge's own park is
   gone. A statement held on a key wait names its reason (`waits_on_key_covering_record`,
   `waits_on_key_proof`).
-- **Room membership is read from the store** (`room_member`, persist's `ask::seats`): the
-  call's member checks and a call's media link between two members of a room use it, so two
-  nodes that agreed shaping can call on the real store.
+- **Room membership is read from the store** (`node_member`, persist's `ask::seats`): a node
+  stands in a room by its own seat or through an in-room owner binding to a member, and a
+  wait is held, never refused. The call's member checks, its join gate and a call's media
+  link between two members of a room use it, so two nodes that agreed shaping can call on
+  the real store. The mailbox answers its membership asks the same way, mapping a presented
+  room key to its room with `room_of_key`.
 - **`end_call` alone delivers the signed end** to the other members before the call's links
   are released, and a link held before its peer joined the roster is taken into the call
   when the roster changes.
@@ -182,7 +185,7 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
   (`mesh::link::mem`), `ManualClock` (`mesh::driver`), `FixedKeys` (`call::keys`) and
   `MemoryRoomStateStore` (`rooms::store`) are compiled only in tests and under the
   `mesh-harness` feature. A production host uses none of them.
-- **The persist pin.** The tree is pinned to persist `v62/candidate` at `ff5d429a` as a working
+- **The persist pin.** The tree is pinned to persist `v62/candidate` at `ba3b1580` as a working
   pin; 47.0.0 is tagged on persist's v62.0 tag.
 - Remove every use of the removed items above; nothing replaces the store-and-forward queue,
   the HTTP transport or the bindings.
