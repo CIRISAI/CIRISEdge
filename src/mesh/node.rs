@@ -2221,6 +2221,19 @@ impl BlobHub for RuntimeHub {
             .then_some(crate::mesh::shape::MAX_SHAPED_FILE_BYTES)
     }
 
+    /// No bulk link will ever come up to `peer` on this link: this node is
+    /// shaped-only, the peer is, or the peer declined the bulk statement.
+    fn bulk_never(&self, peer: &PeerRef) -> bool {
+        if self.sh.own_shaped_only || self.sh.bulk.is_declined(peer) {
+            return true;
+        }
+        let dest = self.sh.lock().links.values().find_map(|i| match &i.state {
+            LinkState::Attributed { peer: p } if i.plane == 0 && p == peer => i.destination,
+            _ => None,
+        });
+        dest.is_some_and(|d| peer_is_shaped_only(&self.sh, &d))
+    }
+
     fn want_link(&self, peer: &PeerRef, _room: Option<RoomRef>) {
         // The identity link: the dial policy dials the peer's destination.
         let (sh, peer) = (Arc::clone(&self.sh), peer.clone());
@@ -2723,6 +2736,7 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
     let Some(kid) = thumbprint_of(&peer) else {
         return;
     };
+    sh.bulk.clear_decline(&peer);
     let me = MeshHandle {
         sh: Arc::clone(&sh),
         destination: sh.layer.own_destination(),
@@ -2750,12 +2764,14 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
             }
             Ok((Status::Refused(name), _)) if name == BULK_REFUSED_SHAPED_ONLY => {
                 sh.bulk.forget(&peer);
+                sh.bulk.decline(&peer);
                 sh.rec
                     .count(TOKEN_BULK_DECLINED_SHAPED_ONLY, Scope::Link(link));
                 return;
             }
             Ok((Status::Refused(name), _)) if name == NO_HANDLER => {
                 sh.bulk.forget(&peer);
+                sh.bulk.decline(&peer);
                 sh.rec.count("mesh_bulk_declined", Scope::Link(link));
                 return;
             }

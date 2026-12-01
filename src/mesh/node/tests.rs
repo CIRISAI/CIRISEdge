@@ -2031,6 +2031,21 @@ async fn bulk_pair(
     row_facts: bool,
     blobs: bool,
 ) -> (Spec, Spec, MeshHandle, MeshHandle) {
+    bulk_pair_full(a_bulk, b_bulk, a_only, row_facts, blobs, true).await
+}
+
+/// [`bulk_pair`], and whether the nodes' request proofs are good: with `signs`
+/// false no bulk statement is ever answered (its proof is refused), so the
+/// agreement stays pending and is retried, never declined.
+#[allow(clippy::fn_params_excessive_bools)]
+async fn bulk_pair_full(
+    a_bulk: bool,
+    b_bulk: bool,
+    a_only: bool,
+    row_facts: bool,
+    blobs: bool,
+    signs: bool,
+) -> (Spec, Spec, MeshHandle, MeshHandle) {
     let net = MemNet::new(8);
     let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
     learn(&a, &b);
@@ -2052,12 +2067,18 @@ async fn bulk_pair(
     ca.own_kid = crate::store_port::peer_thumbprint(&a.me).unwrap();
     ca.wire.row_facts = row_facts;
     ca.wire.bulk_repl = a_bulk;
+    if !signs {
+        ca.signer = Arc::new(BadSigner);
+    }
     ca.wire.blob = blobs.then(crate::mesh::wire::blob::BlobWireConfig::default);
     let mut cb = config(&b, lb, vec![]);
     cb.shaping = shaping_on();
     cb.own_kid = crate::store_port::peer_thumbprint(&b.me).unwrap();
     cb.wire.row_facts = row_facts;
     cb.wire.bulk_repl = b_bulk;
+    if !signs {
+        cb.signer = Arc::new(BadSigner);
+    }
     cb.wire.blob = blobs.then(crate::mesh::wire::blob::BlobWireConfig::default);
     let ma = Mesh::start(ca).await.unwrap();
     let mb = Mesh::start(cb).await.unwrap();

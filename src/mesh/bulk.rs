@@ -67,6 +67,9 @@ struct Inner {
     agreed: HashSet<PeerRef>,
     /// Peers with a bulk link up that carries replication.
     up: HashSet<PeerRef>,
+    /// Peers that declined the bulk statement on the current link (a 47.0.0
+    /// peer, or a shaped-only node): no bulk link will come up on it.
+    declined: HashSet<PeerRef>,
 }
 
 impl BulkBook {
@@ -116,6 +119,25 @@ impl BulkBook {
     #[must_use]
     pub fn is_up(&self, peer: &PeerRef) -> bool {
         self.lock().up.contains(peer)
+    }
+
+    /// `peer` declined the bulk statement: final for this link's life.
+    pub fn decline(&self, peer: &PeerRef) {
+        let mut g = self.lock();
+        if g.declined.len() < BULK_BOOK_MAX {
+            g.declined.insert(peer.clone());
+        }
+    }
+
+    /// A new link to `peer` asks again: its earlier decline no longer holds.
+    pub fn clear_decline(&self, peer: &PeerRef) {
+        self.lock().declined.remove(peer);
+    }
+
+    /// Whether `peer` declined the bulk statement on the current link.
+    #[must_use]
+    pub fn is_declined(&self, peer: &PeerRef) -> bool {
+        self.lock().declined.contains(peer)
     }
 
     /// Forget `peer` (its identity link closed for good).
