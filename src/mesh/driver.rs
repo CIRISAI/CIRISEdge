@@ -400,6 +400,8 @@ struct Driver {
     /// behind class 2 rows queued earlier.
     outbox: Outbox,
     held_read: Option<(Option<u8>, Option<crate::store_port::Cursor>, usize)>,
+    /// The time the session said it is next due, in the clock's milliseconds.
+    wake_at: Option<u64>,
     /// The link's agreed rate, read by `run`.
     link_rate: Option<watch::Receiver<Option<u32>>>,
 }
@@ -438,7 +440,13 @@ impl Driver {
                 self.ctx.counters.add(token);
                 Ok(Vec::new())
             }
-            Action::WakeAt { .. } => Ok(Vec::new()),
+            Action::WakeAt { now_ms } => {
+                // The session's own next due time (a re-ask held back by its
+                // interval, a want timeout): `run` sleeps to it, so a due
+                // thing never waits for the next tick.
+                self.wake_at = Some(now_ms);
+                Ok(Vec::new())
+            }
             Action::ReadFeed {
                 class,
                 cursor,
@@ -678,6 +686,11 @@ impl Driver {
                     let now_ms = clock.now_ms();
                     stop = self.handle(Event::Tick { now_ms }).await.err();
                 }
+                () = sleep_until_wake(self.wake_at, &*clock) => {
+                    self.wake_at = None;
+                    let now_ms = clock.now_ms();
+                    stop = self.handle(Event::Tick { now_ms }).await.err();
+                }
             }
             if stop.is_some() {
                 break;
@@ -698,6 +711,16 @@ impl Driver {
         // The link is down for this session; keep its cursor and retry sets.
         let _ = self.session.on(Event::LinkDown);
         self.session
+    }
+}
+
+/// Sleep until the session's next due time, or forever when it named none.
+async fn sleep_until_wake(wake_at: Option<u64>, clock: &dyn Clock) {
+    match wake_at {
+        Some(at) => {
+            tokio::time::sleep(Duration::from_millis(at.saturating_sub(clock.now_ms()))).await;
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -785,6 +808,7 @@ pub async fn run_peer(
         admitted,
         outbox: Outbox::default(),
         held_read: None,
+        wake_at: None,
         link_rate: cfg.link_rate,
     };
     driver
@@ -1034,6 +1058,95 @@ mod tests {
             l.a.await.unwrap();
             l.b.await.unwrap();
         }
+    }
+
+    /// Run both ends joined directly, with `tick_ms` as the driver's tick and
+    /// `replicate` as the session's limits.
+    fn connect_tuned(a: &Node, b: &Node, tick_ms: u64, replicate: &ReplicateConfig) -> Link {
+        let (a_tx, b_in) = mpsc::channel(8);
+        let (b_tx, a_in) = mpsc::channel(8);
+        let (stop, stop_rx) = watch::channel(false);
+        let start = |me: &Node, other: &Node, frames_in, frames_out| {
+            let cfg = DriverConfig {
+                link_rate: None,
+                counters: Arc::clone(&me.counters),
+                tick_ms,
+                replicate: replicate.clone(),
+                ..dcfg()
+            };
+            tokio::spawn(run_peer(
+                PeerChannels {
+                    peer: other.peer.clone(),
+                    frames_in,
+                    frames_out,
+                },
+                Arc::clone(&me.port),
+                me.wake.subscribe(),
+                Arc::clone(&me.wake),
+                Arc::new(SystemClock::new()),
+                cfg,
+                None,
+                stop_rx.clone(),
+            ))
+        };
+        Link {
+            a: start(a, b, a_in, a_tx),
+            b: start(b, a, b_in, b_tx),
+            stop,
+        }
+    }
+
+    /// Catches a session wake the driver never keeps: a change that arrives
+    /// inside the re-ask interval owes a pass the session says is due at the
+    /// end of the interval (`Action::WakeAt`), and a driver that ticks only
+    /// every minute never runs it. Here the tick is a minute and the interval
+    /// two seconds: the withheld rows must reach B once the interval has run,
+    /// not at the next tick.
+    #[tokio::test]
+    async fn a_change_inside_the_reask_interval_is_asked_when_the_interval_ends() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        let (_, r1) = a.put(b"room-row-1");
+        let (_, r2) = a.put(b"room-row-2");
+        let only_a = BTreeSet::from([a.peer.clone()]);
+        a.mem.set_audience(r1, Audience::Keys(only_a.clone()));
+        a.mem.set_audience(r2, Audience::Keys(only_a));
+        let slow = ReplicateConfig {
+            readvertise_ms: 3_600_000,
+            readvertise_max_ms: 3_600_000,
+            reask_min_interval_ms: 2_000,
+            ..fast()
+        };
+        let link = connect_tuned(&a, &b, 60_000, &slow);
+        until("a withheld both rows", || {
+            a.counters
+                .get(crate::mesh::replicate::TOKEN_ADVERTISE_WITHHELD)
+                >= 2
+        })
+        .await;
+        // A first change starts a re-ask pass now; the rows are still refused.
+        a.put(b"first change");
+        until("a pass began", || {
+            a.counters
+                .get(crate::mesh::replicate::TOKEN_ADVERTISE_REASK_PASS)
+                >= 1
+        })
+        .await;
+        // B joins the room inside the interval: the audience widens and the
+        // host's wake comes.
+        let both = BTreeSet::from([a.peer.clone(), b.peer.clone()]);
+        a.mem.set_audience(r1, Audience::Keys(both.clone()));
+        a.mem.set_audience(r2, Audience::Keys(both));
+        a.put(b"membership row");
+        until("b holds both rows", || {
+            let held = b.ids();
+            held.len() >= 2
+                && held.contains(&a.mem.ids_for(b"room-row-1").unwrap().0)
+                && held.contains(&a.mem.ids_for(b"room-row-2").unwrap().0)
+        })
+        .await;
+        link.stop.send(true).unwrap();
+        link.a.await.unwrap();
+        link.b.await.unwrap();
     }
 
     /// A store that fails its first `fail_first` calls of each kind, or

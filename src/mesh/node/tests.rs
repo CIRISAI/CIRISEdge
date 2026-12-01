@@ -253,6 +253,36 @@ where
     panic!("never true: {what}");
 }
 
+/// [`eventually`], and on failure both meshes' counters and what `held`
+/// names in each store, so a red run says which step never happened. The
+/// condition and the 600 x 50 ms wait are the same.
+async fn eventually_dumping<F, Fut>(what: &str, meshes: &[&MeshHandle], held: &[&Spec], mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for _ in 0..600 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let totals: Vec<_> = meshes.iter().map(|m| m.metrics_totals()).collect();
+    let mut stores = Vec::new();
+    for s in held {
+        let ids = s.store.since(None, 1000).await.unwrap();
+        stores.push(
+            ids.items
+                .iter()
+                .map(|i| format!("{:02x}{:02x}", i.statement_id.0[0], i.statement_id.0[1]))
+                .collect::<Vec<_>>(),
+        );
+    }
+    panic!(
+        "never true: {what}\nmetrics: {totals:#?}\nheld statements (first two bytes): {stores:?}"
+    );
+}
+
 async fn holds(s: &Spec, bytes: &[u8]) -> bool {
     let (id, _) = s.store.ids_for(bytes).unwrap();
     s.store.has(&id).await.unwrap()
@@ -1914,7 +1944,7 @@ async fn node_rows_withheld_from_a_peer_are_sent_when_a_membership_row_widens_it
     put(&a, &ma, b"room-row-1").await;
     put(&a, &ma, b"room-row-2").await;
     // The node's own route row is withheld too: wait for it and both rows.
-    eventually("a withheld both rows", || async {
+    eventually_dumping("a withheld both rows", &[&ma, &mb], &[&a, &b], || async {
         ma.metrics_totals()
             .get("mesh_advertise_withheld")
             .copied()
@@ -1935,7 +1965,7 @@ async fn node_rows_withheld_from_a_peer_are_sent_when_a_membership_row_widens_it
     a.store.set_class_of_statement(member_id, 1);
     put(&a, &ma, b"membership-row").await;
 
-    eventually("b holds both rows", || async {
+    eventually_dumping("b holds both rows", &[&ma, &mb], &[&a, &b], || async {
         holds(&b, b"room-row-1").await && holds(&b, b"room-row-2").await
     })
     .await;
