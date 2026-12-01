@@ -319,9 +319,9 @@ Each checked against the code at `ae8f53ac` unless it says "per persist".
 - With shaping on, every row rides the contact lane: the runtime passes no store class to the shaper.
 - The replication want timeout is a fixed 20 s (`want_timeout_ms`), not scaled to the link's rate. On a slow link (a radio interface, a shaped link) a row that takes longer is wanted and served twice; the second copy is counted `mesh_row_duplicate` and not applied. It costs bandwidth, not correctness.
 - A new replication session asks the store `may_receive` for each item of its first feed page before it reads the peer's first frame, so the first exchange after link-up is slow on a large feed.
-- On the real store the blob verbs serve INLINE files only (a file row with a digest, at most 1 MiB): plan, serve check, get, adopt, plain read of a public file, and assembly in parts. A chunked file, the list of holders, the list of owed files and delivery receipts are not served by persist 62.0 and answer a named wait. A private file is never opened by the store: a plain read of one is refused (`blob_sealed_not_plain`). A withdrawn file's bytes are cut the next time it is asked for, not at the moment the withdraw lands.
+- On the real store the blob verbs serve INLINE files only (a file row with a digest, at most 1 MiB): plan, serve check, get, adopt, plain read of a public file, and assembly in parts. A chunked file, the list of holders, the list of owed files and delivery receipts are not served by persist 62.0 and answer a named wait. A private file is never opened by the store: a plain read of one is refused (`blob_sealed_not_plain`). A withdrawn file's bytes are cut by the store when the author's withdraw is admitted.
 - On the real store the direct-link standing check and the contact-code dial wait on persist verbs the adapter does not serve yet (`Unavailable`, a named wait).
-- Edge is pinned to persist `v62/candidate` at `1829f8bd` as a working pin until persist tags v62.0.
+- Edge is pinned to persist `v62/candidate` at `ff5d429a` as a working pin until persist tags v62.0.
 
 ## What is retired, and what serves each purpose now
 
