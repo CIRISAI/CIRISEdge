@@ -185,8 +185,15 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
   (`mesh::link::mem`), `ManualClock` (`mesh::driver`), `FixedKeys` (`call::keys`) and
   `MemoryRoomStateStore` (`rooms::store`) are compiled only in tests and under the
   `mesh-harness` feature. A production host uses none of them.
-- **The persist pin.** The tree is pinned to persist `v62/candidate` at `ba3b1580` as a working
-  pin; 47.0.0 is tagged on persist's v62.0 tag.
+- **The pins.** persist `v62.0.2` (tag; it carries CIRISKernel `kernel-v0.6.2`, which edge reaches
+  only through persist), CIRISVerify `v23.9.0`. Edge and the server must link the same persist.
+- **Known limits at the tag.** A node that is unannounced and a stranger to its dialler times
+  out without keying and is redialled on the ordinary backoff (by design it never keys; the
+  named cause and the hold land in 47.0.1). The plane a row rides is the kernel's rule, but the
+  shaper is not yet handed each row's family and size, so rows ride as before. While a room's
+  widening is pending, the invitee's proposal and room key record answer Undecided at the
+  store and wait (persist 62.0.3 and a kernel rule); a joiner is not given the key records of
+  the voices on its own widening (a rule gap with the Constitution's authors).
 - Remove every use of the removed items above; nothing replaces the store-and-forward queue,
   the HTTP transport or the bindings.
 
