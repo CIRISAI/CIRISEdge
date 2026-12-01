@@ -64,6 +64,14 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
   RNode, serial, KISS, AX.25 KISS) builds under the one `transport-reticulum` feature.
 
 ## Added
+- **The anonymous tier's cores, built and not yet connected** (`src/onion/`): the
+  `outfox-xwing-v1` packet with both known answers, the hop key in edge's custody beside the
+  transit key (its 1,216-byte public key is for the route row of every seat and relay), the
+  layer deal with its floor of three, liveness, the `CONP` carriage and the relay step.
+  Anonymous mode is listed and refused below the floor with the string "The mesh is not large
+  enough for anonymous mode yet" and the per-layer counts. No node sends through the tier in
+  47.0; the deal's cap and the guard rule change before it is first enabled (see
+  `docs/FEATURES.md`, Known limits).
 - `Mesh::start` / `MeshHandle`: the runtime over a `LinkLayer` and a `StorePort`, with the dial
   policy, link bring-up, node-wide admission for bring-up, replication, the request door, the
   accord set sent first on every link (attributed or not), a typed telemetry surface for the

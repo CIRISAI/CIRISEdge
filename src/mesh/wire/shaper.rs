@@ -116,6 +116,9 @@ use crate::store_port::PeerRef;
 
 /// A frame that never rides the shaped tier was given to a shaped link.
 pub const TOKEN_NEVER_SHAPED: &str = "mesh_wire_shape_never_shaped";
+/// A chat row was given to a shaped link between two ordinary offering nodes:
+/// it rides the unshaped plane beside it (not retryable on this link).
+pub const TOKEN_NEEDS_UNSHAPED: &str = "mesh_wire_shape_needs_unshaped_link";
 /// A frame could not be encoded.
 pub const TOKEN_ENCODE_FAILED: &str = "mesh_wire_shape_encode_failed";
 /// A cell came for a link that is not shaped.
@@ -136,15 +139,57 @@ pub enum RowLane {
     Chat,
 }
 
-/// The lane a frame rides on a shaped link, or `None` if it never rides.
+/// The lane a frame rides on a shaped link, or `None` if it never rides. This
+/// assumes the carriage rule allows it (one end shaped-only); use
+/// [`carriage_of`] to decide whether chat rides at all.
 ///
 /// A class the store cannot place is contact (a refusal-to-place never makes
 /// a row bulk). `Hello` is exchanged before shaping resolves and `Call`
 /// frames belong to the audio and video plane, and `Blob` frames to the blob
 /// plane, which refuses a shaped link: none of them rides.
 pub fn lane_of(frame: &Frame, row: Option<RowLane>) -> Option<CellLane> {
+    match carriage_of(frame, row, true) {
+        Carriage::Lane(l) => Some(l),
+        Carriage::NeedsUnshapedLink | Carriage::Never => None,
+    }
+}
+
+/// Where a frame may go, given what the two ends of the link are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carriage {
+    /// It rides this lane of the shaped link.
+    Lane(CellLane),
+    /// It does not ride THIS shaped link (chat between two ordinary offering
+    /// nodes); it crosses the unshaped bulk plane beside it. It is never
+    /// dropped and never put on shaped frames as a fallback: if no unshaped
+    /// link can be had, the send waits or fails by name.
+    NeedsUnshapedLink,
+    /// It never rides a shaped link (hello, call, blob).
+    Never,
+}
+
+/// CONTRACT of what rides a shaped link (CC 5.4.3, ruling of 2026-11-30):
+///
+/// * Between two ORDINARY offering nodes (neither end shaped-only) a shaped
+///   link carries identity and consent rows, the public (accord) set and its
+///   objects, requests and answers, sealed envelopes, wants, misses, have
+///   lists, cover, onion-tier packets and a proxy's traffic. CHAT rows
+///   (`RowLane::Chat`) do NOT ride it: they are `NeedsUnshapedLink`.
+/// * When ONE END is shaped-only (`one_end_shaped_only` true: this node's
+///   policy or the peer's offer flag, `ShapingBook::one_end_shaped_only`),
+///   chat rows also ride, on the contact lane.
+/// * A row over 64 KiB never rides (the shaper refuses it by name); a
+///   shaped-only node refuses a file over 64 KiB with `TOKEN_FILE_TOO_LARGE`.
+/// * `Hello` (sent before shaping resolves), `Call` frames and blob frames
+///   never ride; the real-time audio and video plane is never shaped. A
+///   shaped-only node holds no call.
+/// * A failed bulk dial never falls back onto shaped frames.
+///
+/// The runtime owner feeds `one_end_shaped_only` from the book (the book
+/// knows both ends' flags); `ShapeWire::enqueue` already does.
+pub fn carriage_of(frame: &Frame, row: Option<RowLane>, one_end_shaped_only: bool) -> Carriage {
     match frame {
-        Frame::Have { .. } => Some(CellLane::Sync),
+        Frame::Have { .. } => Carriage::Lane(CellLane::Sync),
         Frame::Want { .. }
         | Frame::Miss { .. }
         | Frame::Request { .. }
@@ -152,14 +197,15 @@ pub fn lane_of(frame: &Frame, row: Option<RowLane>) -> Option<CellLane> {
         | Frame::Sealed { .. }
         | Frame::SealedAck { .. }
         | Frame::SealedRecipients { .. }
-        | Frame::Object { .. } => Some(CellLane::Contact),
-        Frame::Row { .. } => Some(match row {
-            Some(RowLane::Sync) => CellLane::Sync,
-            Some(RowLane::Contact | RowLane::Chat) | None => CellLane::Contact,
-        }),
+        | Frame::Object { .. } => Carriage::Lane(CellLane::Contact),
+        Frame::Row { .. } => match row {
+            Some(RowLane::Sync) => Carriage::Lane(CellLane::Sync),
+            Some(RowLane::Chat) if !one_end_shaped_only => Carriage::NeedsUnshapedLink,
+            Some(RowLane::Contact | RowLane::Chat) | None => Carriage::Lane(CellLane::Contact),
+        },
         // The blob plane refuses a shaped link itself (`ON_SHAPED_LINK` in wire/blob.rs),
         // so a blob frame never rides a shaped link either.
-        Frame::Hello { .. } | Frame::Call { .. } | Frame::Blob(_) => None,
+        Frame::Hello { .. } | Frame::Call { .. } | Frame::Blob(_) => Carriage::Never,
     }
 }
 
@@ -606,13 +652,25 @@ impl ShapeWire {
         now_ms: u64,
         out: &mut Vec<ShapeOut>,
     ) {
-        let Some(lane) = lane_of(frame, row) else {
-            out.push(ShapeOut::Refused {
-                link,
-                token: TOKEN_NEVER_SHAPED,
-                retry: false,
-            });
-            return;
+        let one_end = self.book.one_end_shaped_only(link);
+        let lane = match carriage_of(frame, row, one_end) {
+            Carriage::Lane(l) => l,
+            Carriage::NeedsUnshapedLink => {
+                out.push(ShapeOut::Refused {
+                    link,
+                    token: TOKEN_NEEDS_UNSHAPED,
+                    retry: false,
+                });
+                return;
+            }
+            Carriage::Never => {
+                out.push(ShapeOut::Refused {
+                    link,
+                    token: TOKEN_NEVER_SHAPED,
+                    retry: false,
+                });
+                return;
+            }
         };
         match frame.encode() {
             Ok(bytes) => self.enqueue_raw(link, lane, bytes, now_ms, out),
@@ -812,6 +870,85 @@ mod tests {
         assert_eq!(lane_of(&Frame::Call { bytes: vec![1] }, None), None);
         assert_eq!(lane_of(&Frame::Hello { statements: vec![] }, None), None);
         const { assert!(MAX_SEALED_LEN > 0) };
+    }
+
+    /// Catches chat riding a shaped link between two ordinary offering nodes,
+    /// and chat not riding when one end is shaped-only (CC 5.4.3).
+    #[test]
+    fn chat_rides_a_shaped_link_only_when_one_end_is_shaped_only() {
+        let row = Frame::Row {
+            row_id: crate::mesh::frame::RowId([1; 32]),
+            statement_id: StatementId([2; 32]),
+            statement: Arc::from(vec![1u8]),
+        };
+        assert_eq!(
+            carriage_of(&row, Some(RowLane::Chat), false),
+            Carriage::NeedsUnshapedLink
+        );
+        assert_eq!(
+            carriage_of(&row, Some(RowLane::Chat), true),
+            Carriage::Lane(CellLane::Contact)
+        );
+        // Identity and consent rows, sync rows and the public set ride either way.
+        for one_end in [false, true] {
+            assert_eq!(
+                carriage_of(&row, Some(RowLane::Contact), one_end),
+                Carriage::Lane(CellLane::Contact)
+            );
+            assert_eq!(
+                carriage_of(&row, Some(RowLane::Sync), one_end),
+                Carriage::Lane(CellLane::Sync)
+            );
+            assert_eq!(
+                carriage_of(&Frame::Call { bytes: vec![1] }, None, one_end),
+                Carriage::Never
+            );
+        }
+        // Through the wire: two ordinary offering nodes refuse chat by name;
+        // with a shaped-only end it is queued.
+        for (so, want_refused) in [(false, true), (true, false)] {
+            let mut pa = policy();
+            pa.shaped_only = so;
+            let mut a = ShapeWire::new(pa, [1; 32], seed_fn(11));
+            let mut b = ShapeWire::new(policy(), [2; 32], seed_fn(22));
+            let offer = control(&keyed(&mut a, 1, true, 0)).remove(0);
+            keyed(&mut b, 9, false, 0);
+            let answer = control(&b.handle(
+                ShapeInput::Offer {
+                    link: LinkHandle(9),
+                    bytes: offer,
+                },
+                1,
+            ))
+            .remove(0);
+            a.handle(
+                ShapeInput::Answer {
+                    link: LinkHandle(1),
+                    bytes: answer,
+                },
+                2,
+            );
+            assert!(a.is_shaped(LinkHandle(1)), "shaped_only {so}");
+            let outs = a.handle(
+                ShapeInput::Enqueue {
+                    link: LinkHandle(1),
+                    frame: row.clone(),
+                    row: Some(RowLane::Chat),
+                },
+                3,
+            );
+            let refused = outs.iter().any(|o| {
+                matches!(
+                    o,
+                    ShapeOut::Refused {
+                        token: TOKEN_NEEDS_UNSHAPED,
+                        retry: false,
+                        ..
+                    }
+                )
+            });
+            assert_eq!(refused, want_refused, "shaped_only {so}");
+        }
     }
 
     /// Catches a negotiation that does not release both ends shaped, a cell

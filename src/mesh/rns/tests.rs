@@ -1843,3 +1843,35 @@ async fn a_not_yet_answer_is_refused_by_name_and_never_sent_as_a_reject() {
         );
     }
 }
+
+/// A route row may spell a destination's name with the dot inside the
+/// application name. Both spellings name one destination, and neither is
+/// refused: a seat pinned as `ciris.federation` + `serve` is dialled.
+#[test]
+fn a_dotted_application_name_and_its_split_form_name_one_destination() {
+    let k = Identity::generate(&mut rand::rngs::OsRng).public_key_bytes();
+    let (mut x, mut e) = ([0u8; 32], [0u8; 32]);
+    x.copy_from_slice(&k[..32]);
+    e.copy_from_slice(&k[32..]);
+    let keys = PeerKeys {
+        reticulum_x25519: x,
+        reticulum_ed25519: e,
+    };
+    let dotted = derive_destination("ciris.federation", &["serve".to_owned()], &keys);
+    let split = derive_destination(
+        "ciris",
+        &["federation".to_owned(), "serve".to_owned()],
+        &keys,
+    );
+    assert!(dotted.is_some(), "a dotted application name is not refused");
+    assert_eq!(dotted, split);
+    let other = derive_destination("ciris", &["edge".to_owned()], &keys);
+    assert_ne!(dotted, other, "another name is another destination");
+    assert_eq!(
+        split_name("ciris.federation", &["serve".to_owned()]),
+        (
+            "ciris".to_owned(),
+            vec!["federation".to_owned(), "serve".to_owned()]
+        )
+    );
+}

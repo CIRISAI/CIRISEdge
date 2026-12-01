@@ -58,7 +58,7 @@ Each feature gives its module path and one test that witnesses it.
 | 5 | Rooms and chat keys | 5 | 3 | 1 | 1 |
 | 6 | Sealed envelopes and the mailbox | 3 | 3 | 0 | 0 |
 | 7 | Calls | 8 | 7 | 0 | 1 |
-| 8 | Traffic shaping and privacy | 4 | 2 | 0 | 2 |
+| 8 | Traffic shaping and privacy | 6 | 2 | 2 | 2 |
 | 9 | NAT traversal and direct links | 2 | 1 | 1 | 0 |
 | 10 | Files and large content | 3 | 2 | 0 | 1 |
 | 11 | Hidden groups | 1 | 1 | 0 | 0 |
@@ -67,7 +67,7 @@ Each feature gives its module path and one test that witnesses it.
 | 14 | Telemetry | 6 | 3 | 1 | 2 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **97** | **72** | **5** | **20** |
+| | **All** | **99** | **72** | **7** | **20** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -200,7 +200,9 @@ witness exercises it; its witnesses are the wire's own tests.
 | 8.1 | The shaper and its cells: fixed-size cells at a Poisson schedule, real and cover alike (`MeshConfig::shaping`, off by default; `shaped_links`) | DRIVEN when enabled | `src/mesh/shape/shaper.rs`, `src/mesh/wire/shaper.rs` | `node_two_shaping_nodes_negotiate_and_carry_a_row_in_shaped_cells` |
 | 8.2 | Shaping negotiation, the bound, seat links and load rules (the shaping book); a peer that does not shape proceeds unshaped | DRIVEN when enabled | `src/mesh/shape/book.rs` | `node_one_shaping_node_and_one_plain_node_exchange_rows_unshaped` |
 | 8.3 | A shaping referral built from the store's rows (the runtime counts `mesh_shape_referral_skipped` instead) | ABSENT | | |
-| 8.4 | The onion tier (47.1) | ABSENT | | |
+| 8.4 | The anonymous tier's cores: the `outfox-xwing-v1` packet (build, peel, both known answers), the hop key in edge's custody, the layer deal with its floor of three, liveness, the `CONP` carriage budget, the relay step with its replay bound | BUILT (not connected to the runtime) | `src/onion/`, `src/mesh/wire/onion.rs`, `formal/onion_layers/` | `kat_outfox_xwing_v1`, `kat_split_and_seed_forms_agree`, `a_dealt_seat_is_drawn_like_any_other_member_in_every_position` |
+| 8.5 | Anonymous mode's availability answer: listed, and refused below the floor with the fixed string and the per-layer counts | BUILT | `src/mesh/onion_status.rs` | tests in the same file |
+| 8.6 | Sending through the tier; an anonymous identity; mailbox deposit and fetch; a body over one packet (8,174 bytes) | ABSENT | | |
 
 ## 9. NAT traversal and direct links
 
@@ -298,6 +300,10 @@ Each checked against the code at `ae8f53ac` unless it says "per persist".
 - A stalled direct link is not handed back to the relay by the direct core: the layer's stall guard closes it (close reason `StallGuard`) and the dial policy redials.
 - A sealed envelope to a room's members is one envelope per member key, and the mailbox's bounds apply to each: at most 64 outstanding sends per node, 20 envelopes per minute per attributed link (4 per stranger link), at most 4 carriers per room body. A host sending to a large room must pace; room chat itself is replicated rows and is not affected.
 - With shaping on, a call to a peer over a shaped link is refused; A/V on a separate unshaped link comes later.
+- The anonymous tier is not connected to the runtime: a `CONP` inside a shaped cell is not handed to the relay step yet, and no node sends through the tier. Anonymous mode is listed and refused ("The mesh is not large enough for anonymous mode yet").
+- The tier's layer deal still applies the retired cap (others capped at twice the seat-like count per layer; `formal/onion_layers` proves that retired rule). The Constitution's rule is a per-sender bound with every relay that passes the owner filters dealt. The per-layer counts shown with the refusal are the capped deal's and may read lower than the text's. The deal and its model change together, in one release for all nodes, before the tier is first enabled.
+- The tier's guard is drawn from layer one. The Constitution's rule is a sticky guard chosen by the sender from its own consented contacts that relay, kept for as long as it answers, with a serve seat only when the sender has no such contact. This also changes before the tier is first enabled.
+- No binary form exists yet for mailbox deposit and fetch (`onion_mailbox_unspecified`), a body over one packet (`onion_body_too_large`), the route blob's row, or liveness evidence other than a completed shaped handshake.
 - With shaping on, a frame too large for the cell plane is not sent on the shaped link (`mesh_shape_frame_too_large`).
 - Shaping referral rows are not built (`mesh_shape_referral_skipped`).
 - With shaping on, every row rides the contact lane: the runtime passes no store class to the shaper.

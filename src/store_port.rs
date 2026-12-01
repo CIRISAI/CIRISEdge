@@ -552,6 +552,48 @@ pub enum NodeAtAnswer {
     Waiting(RouteWait),
 }
 
+/// One node the store's fold names as a possible onion relay, with the fold
+/// facts the layer deal reads (CC 5.4.6 item 4) and the keys its route row
+/// carries, bytes as the row holds them. The store reads the row; edge reads
+/// only this answer. `opted_out` is the row's `onion_relay` opt-out marker
+/// (CC 3.3.6.2), as the store reads it.
+///
+/// The two owner filters of CC 5.4.6 are the store's: `owner_aged` says the
+/// owner's age from the witnessed head meets the threshold, and the answer
+/// names AT MOST ONE relay per owner (the store chooses which). Edge holds
+/// the store to the second: an answer in which two relays that would
+/// otherwise be dealt share an `owner` is refused whole
+/// (`onion_relay_set_owner_repeated`) and the last set is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // one fold fact each, named
+pub struct OnionRelayFacts {
+    /// The node.
+    pub node: PeerRef,
+    /// Its identity destination hash (where a previous hop sends).
+    pub destination_hash: [u8; 16],
+    /// It holds a serve seat.
+    pub seat: bool,
+    /// It holds a steward-conferred relay standing.
+    pub relay_standing: bool,
+    /// Its route row is live (not retired).
+    pub row_live: bool,
+    /// It is announced.
+    pub announced: bool,
+    /// It is owner-bound under a trust root in the bundle's charter set.
+    pub owner_bound: bool,
+    /// Its owner (the identity its owner binding names).
+    pub owner: PeerRef,
+    /// Its owner's age from the witnessed head meets the threshold.
+    pub owner_aged: bool,
+    /// Its route row carries the opt-out marker.
+    pub opted_out: bool,
+    /// The 1,216-byte `onion_hop_xwing_pubkey` its route row carries, if any.
+    pub onion_hop_xwing_pubkey: Option<Box<[u8; 1216]>>,
+    /// The transit X-Wing key its route row carries, for the use-time check
+    /// that the hop key differs from it.
+    pub transit_xwing_pubkey: Option<Box<[u8; 1216]>>,
+}
+
 /// The fixed token of an own route whose admission set is over the hello
 /// bound ([`RouteAnswer::Unusable`]); the start fails by name, never truncates.
 pub const ROUTE_ADMISSION_TOO_LARGE: &str = "route_admission_set_too_large";
@@ -1117,5 +1159,34 @@ pub trait StorePort: Send + Sync + 'static {
     ) -> Result<OwnerOutcome, PortError> {
         let _ = (code, owner_key_record, binding);
         Err(PortError::Unavailable("admit_contact_owner".into()))
+    }
+
+    /// **The onion relay set**: every node the fold names at the caller's
+    /// instant `at_ms` (POSIX milliseconds) with the facts the layer deal
+    /// reads and the keys its route row carries (CC 5.4.6 item 4). Edge deals
+    /// the layers from this answer and never reads a row.
+    ///
+    /// The answer names at most one relay per owner and says of each whether
+    /// its owner is old enough ([`OnionRelayFacts`]).
+    ///
+    /// Waits on: a persist read of route rows with their `onion_hop_xwing_pubkey`,
+    /// the opt-out marker, the owner and its age, and the membership facts
+    /// (none named yet). The
+    /// default answers `Unavailable` (a wait): the tier then counts
+    /// `onion_relay_set_waiting` and sends nothing.
+    async fn onion_relays(&self, at_ms: i64) -> Result<Vec<OnionRelayFacts>, PortError> {
+        let _ = at_ms;
+        Err(PortError::Unavailable("onion_relays not provided".into()))
+    }
+
+    /// **The tier's exit**: a publication that reached its final hop (CC
+    /// 5.4.6 item 2), the payload bytes exactly as the body carried them.
+    ///
+    /// Waits on: a persist door for a publication that arrived through the
+    /// tier (none named yet). The default answers `Unavailable` (a wait): the
+    /// tier counts `onion_exit_pending_persist` and keeps nothing.
+    async fn onion_exit(&self, payload: &[u8]) -> Result<PutOutcome, PortError> {
+        let _ = payload;
+        Err(PortError::Unavailable("onion_exit not provided".into()))
     }
 }
