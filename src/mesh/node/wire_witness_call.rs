@@ -1203,89 +1203,9 @@ fn standing_unavailable(c: &Cast) {
     }
 }
 
-/// Would catch two room members who cannot call for want of a standing read:
-/// on a store whose `may_show_address` is Unavailable (the real adapter until
-/// persist v62.1) and an unshaped identity link, the call rides that link at
-/// once, counted, with no failed bulk dial and no media link.
-#[tokio::test(start_paused = true)]
-async fn node_a_call_proceeds_on_the_unshaped_identity_link_while_the_standing_read_is_unavailable()
-{
-    let c = cast(
-        &["alice", "bob"],
-        &[Some(1), None],
-        &[],
-        &[0, 1],
-        &[],
-        &[true, true],
-    )
-    .await;
-    standing_unavailable(&c);
-    attributed(&c, &[(0, 1)]).await;
-    for i in 0..2usize {
-        c.meshes[i]
-            .call()
-            .unwrap()
-            .join(join_spec(&c.people, i, &[0, 1]))
-            .await
-            .unwrap();
-    }
-    reaches(&c, 0, 1).await;
-    reaches(&c, 1, 0).await;
-    assert!(count_node(&c.meshes[0], "mesh_media_standing_wait_identity") >= 1);
-    assert!(count_node(&c.meshes[0], "mesh_media_fallback_identity") >= 1);
-    // No bulk link was dialled, so none failed, and no link was refused.
-    assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 0);
-    assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_failed"), 0);
-    assert_eq!(c.meshes[0].media_links(), 0);
-    let sa = publish(&c, 0).await;
-    let got = talk_until(&c, 0, sa, 1, 3, 40, |f| f.stream == sa).await;
-    assert!(got.len() >= 3);
-    stop(c).await;
-}
-
-/// Would catch a wait read as a licence to put a call in cells: with the same
-/// unavailable standing and a SHAPED identity link the call waits, named, and
-/// nothing rides the shaped link.
-#[tokio::test(start_paused = true)]
-async fn node_a_call_waits_named_on_a_shaped_identity_link_while_the_standing_read_is_unavailable()
-{
-    let c = cast_with(
-        &["alice", "bob"],
-        &[Some(1), None],
-        &[],
-        &[0, 1],
-        &[],
-        &[true, true],
-        true,
-        &[],
-        &[],
-    )
-    .await;
-    standing_unavailable(&c);
-    attributed(&c, &[(0, 1)]).await;
-    until("the identity links are shaped", 30, || async {
-        c.meshes[0].shaped_links() == 1 && c.meshes[1].shaped_links() == 1
-    })
-    .await;
-    for i in 0..2usize {
-        c.meshes[i]
-            .call()
-            .unwrap()
-            .join(join_spec(&c.people, i, &[0, 1]))
-            .await
-            .unwrap();
-    }
-    until("alice waits, by name", 60, || async {
-        count_node(&c.meshes[0], "mesh_media_wait_standing") >= 1
-    })
-    .await;
-    assert_eq!(count_node(&c.meshes[0], "mesh_media_fallback_identity"), 0);
-    assert_eq!(c.meshes[0].media_links(), 0);
-    let reach = c.meshes[0].call().unwrap().call_reach().await.unwrap();
-    assert!(!reach.contains(&c.people[1].s.me));
-    assert_eq!(count_node(&c.meshes[0], "mesh_wire_shape_never_shaped"), 0);
-    stop(c).await;
-}
+// A standing read that cannot answer no longer holds a running call back: the
+// call's roster is the caller's standing (see `media_caller_standing`), so a
+// wait is only for a media want made before any call runs.
 
 /// Would catch a call dialled toward a peer that only shapes: bob is
 /// shaped-only, so alice learns it from his offer, refuses the call toward
@@ -1429,10 +1349,12 @@ async fn node_a_room_member_gets_the_media_link_while_the_standing_read_is_unava
     stop(c).await;
 }
 
-/// Would catch a non-member who gets a media link: the store says the peer is
-/// not in the room, so the caller does not dial.
+/// Would catch a private-room call that never opens a media link: in a
+/// private room the members are room keys, so the store answers NotMember for
+/// the peer's NODE key. The call's roster names the peer, and the caller
+/// dials on that, never on the store's answer for a node key.
 #[tokio::test(start_paused = true)]
-async fn node_a_non_member_is_not_dialled_while_the_standing_read_is_unavailable() {
+async fn node_a_peer_on_the_roster_is_dialled_though_the_store_says_its_node_key_is_not_a_member() {
     let c = cast(
         &["alice", "bob"],
         &[Some(1), None],
@@ -1453,12 +1375,57 @@ async fn node_a_non_member_is_not_dialled_while_the_standing_read_is_unavailable
             .await
             .unwrap();
     }
-    until("alice does not dial a non-member", 30, || async {
+    until("each end holds one media link", 30, || async {
+        c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1
+    })
+    .await;
+    reaches(&c, 0, 1).await;
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_no_standing"), 0);
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_fallback_identity"), 0);
+    stop(c).await;
+}
+
+/// Would catch a peer off the call's roster getting a media link: alice
+/// attends with bob and xavier named, but the roster lists only the two of
+/// them; xavier is not dialled.
+#[tokio::test(start_paused = true)]
+async fn node_a_peer_not_on_the_roster_is_not_dialled() {
+    let c = cast(
+        &["alice", "bob", "xavier"],
+        &[Some(1), None, Some(0)],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true, true],
+    )
+    .await;
+    standing_unavailable(&c);
+    members_programmed(&c, |_| crate::store_port::RoomMember::Member {
+        identity: "m".into(),
+        verifying_key: vec![1],
+        over: [1; 32],
+    });
+    attributed(&c, &[(0, 1), (0, 2)]).await;
+    let mut spec = join_spec(&c.people, 0, &[0, 1]);
+    spec.attendees.push(c.people[2].s.me.clone());
+    c.meshes[0].call().unwrap().join(spec).await.unwrap();
+    c.meshes[1]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 1, &[0, 1]))
+        .await
+        .unwrap();
+    until("alice does not dial the one off the roster", 30, || async {
         count_node(&c.meshes[0], "mesh_media_no_standing") >= 1
     })
     .await;
-    assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 0);
-    assert_eq!(c.meshes[0].media_links(), 0);
+    until("alice holds the media link to bob", 30, || async {
+        c.meshes[0].media_links() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(c.meshes[0].media_links(), 1, "only bob's link");
+    assert_eq!(c.meshes[2].media_links(), 0, "xavier holds none");
     stop(c).await;
 }
 

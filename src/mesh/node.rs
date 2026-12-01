@@ -109,8 +109,8 @@ use crate::onion::hop_key::OwnHopKey;
 use crate::onion::liveness::LivenessEvidence;
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::{
-    ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RoomMember, RouteAnswer,
-    RowId, StorePort,
+    ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId,
+    StorePort,
 };
 
 /// Count: a frame for replication was dropped because its task is behind.
@@ -2417,19 +2417,19 @@ async fn media_caller_standing(
         Ok(MayShow::No) => return Standing::No,
         Ok(MayShow::Waiting(_)) | Err(_) => {}
     }
-    let (Some(group), Some(key)) = (
-        room.and_then(|r| crate::store_port::room_group_id(r)),
-        crate::store_port::peer_thumbprint(peer),
-    ) else {
-        return Standing::Wait;
-    };
-    match sh.store.room_member(&group, &key).await {
-        Ok(RoomMember::Member { .. }) => {
+    // The running call's roster decides, as it does at the responder: a peer
+    // on it has standing for this call's media link, one not on it has none.
+    // The store's `room_member` is never asked with a node key here: in a
+    // private room the members are room keys, and a node stands in the room
+    // only through an in-room binding.
+    let _ = room;
+    match sh.call.get().map(|c| c.roster_state(peer)) {
+        Some(RosterState::OnRoster) => {
             sh.rec.count("mesh_media_standing_room_member", Scope::Node);
             Standing::Yes
         }
-        Ok(RoomMember::NotMember) => Standing::No,
-        Ok(RoomMember::Waiting(_)) | Err(_) => Standing::Wait,
+        Some(RosterState::NotOnRoster) => Standing::No,
+        Some(RosterState::NoCall) | None => Standing::Wait,
     }
 }
 

@@ -824,6 +824,7 @@ impl CallWire {
             relay: spec.relay,
             layers: spec.layers,
         };
+        let (attendees_now, room_now) = (spec.attendees.clone(), spec.room.clone());
         let asker_roster = Arc::new(Mutex::new(spec.roster.clone()));
         let ports = Ports {
             pace: Arc::new(PaceAdapter {
@@ -841,7 +842,6 @@ impl CallWire {
             clock: Arc::clone(&cfg.clock),
         };
         let (call, driver) = Call::join(start, ports, seed).map_err(CallWireError::Core)?;
-        self.sync_media(&spec.attendees, Some(&spec.room));
         let driver_task = tokio::spawn(run_driver(driver));
         let shared = Arc::clone(&self.shared);
         let pump_call = call.clone();
@@ -860,6 +860,9 @@ impl CallWire {
                 tasks: vec![driver_task, pump],
             });
         }
+        // The media links are wanted once the roster is on the call: the
+        // caller's standing is read off it.
+        self.sync_media(&attendees_now, Some(&room_now));
         // Links attributed before the call started come up now.
         let ready: Vec<LinkHandle> = lock(&self.shared.state).links.keys().copied().collect();
         for l in ready {
