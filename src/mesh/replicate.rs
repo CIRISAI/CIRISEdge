@@ -4262,6 +4262,7 @@ mod tests {
             statement_id: StatementId([n; 32]),
             row_id: RowId([n; 32]),
             class,
+            family: Arc::from("scores:test"),
         }
     }
 
@@ -4745,7 +4746,7 @@ mod tests {
                         .iter()
                         .filter(|i| class.is_none_or(|c| i.class == c))
                         .filter(|i| cursor.is_none_or(|c| i.cursor > c))
-                        .copied();
+                        .cloned();
                     let page: Vec<FeedItem> = it.by_ref().take(*limit).collect();
                     let more = it.next().is_some();
                     queue.extend(s.on(Event::FeedPage { items: page, more }));
@@ -4940,6 +4941,7 @@ mod tests {
             statement_id: StatementId(id),
             row_id: RowId(id),
             class,
+            family: Arc::from("scores:test"),
         }
     }
 
@@ -6047,7 +6049,7 @@ mod tests {
                             .iter()
                             .filter(|i| class.is_none_or(|c| i.class == c))
                             .filter(|i| cursor.is_none_or(|c| i.cursor > c))
-                            .copied();
+                            .cloned();
                         let page: Vec<FeedItem> = it.by_ref().take(*limit).collect();
                         let more = it.next().is_some();
                         queue.extend(s.on(Event::FeedPage { items: page, more }));
@@ -6277,7 +6279,7 @@ mod tests {
                         .iter()
                         .filter(|i| class.is_none_or(|c| i.class == c))
                         .filter(|i| cursor.is_none_or(|c| i.cursor > c))
-                        .copied();
+                        .cloned();
                     let page: Vec<FeedItem> = it.by_ref().take(*limit).collect();
                     let more = it.next().is_some();
                     queue.extend(s.on(Event::FeedPage { items: page, more }));

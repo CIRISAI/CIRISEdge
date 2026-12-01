@@ -2754,7 +2754,11 @@ impl LinkTask {
                 (Ok(plain), Some(sink)) => {
                     // A frame the cell plane cannot carry is not sent on this
                     // link; the replication session sees it as not delivered.
-                    if plain.len() > MAX_SHAPED_MESSAGE {
+                    // A row over it goes on to the shaping task, which refuses
+                    // it by name (the plane rule's or the shaper's own) and
+                    // tells the peer the row is not available, so its want
+                    // backs off; every other frame is dropped here.
+                    if plain.len() > MAX_SHAPED_MESSAGE && !matches!(f, Frame::Row { .. }) {
                         self.bump("mesh_shape_frame_too_large");
                         return;
                     }

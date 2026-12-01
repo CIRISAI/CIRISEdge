@@ -117,6 +117,7 @@ struct Inner {
     audience_ids: HashMap<RowId, Audience>,
     class_rows: HashMap<RowId, u8>,
     class_stmts: HashMap<StatementId, u8>,
+    families: HashMap<StatementId, Arc<str>>,
     hold_fns: Vec<HoldFn>,
     refuse_fns: Vec<RefuseFn>,
     audience_fns: Vec<AudienceFn>,
@@ -230,6 +231,11 @@ impl Inner {
                     .or_else(|| self.class_rows.get(&rid))
                     .copied()
                     .unwrap_or(2),
+                family: self
+                    .families
+                    .get(&sid)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::from("scores:test")),
             },
         );
     }
@@ -416,6 +422,7 @@ impl MemStore {
                 audience_ids: HashMap::new(),
                 class_rows: HashMap::new(),
                 class_stmts: HashMap::new(),
+                families: HashMap::new(),
                 hold_fns: Vec::new(),
                 refuse_fns: Vec::new(),
                 audience_fns: Vec::new(),
@@ -524,6 +531,11 @@ impl MemStore {
     /// row's). Set it before the statement is admitted.
     pub fn set_class_of_statement(&self, id: StatementId, class: u8) {
         self.lock().class_stmts.insert(id, class);
+    }
+
+    /// Name the family the store answers for a statement (before it is put).
+    pub fn set_family_of_statement(&self, id: StatementId, family: &str) {
+        self.lock().families.insert(id, Arc::from(family));
     }
 
     /// Hold any row for which `f` names a wait.
@@ -807,7 +819,7 @@ impl StorePort for MemStore {
         use std::ops::Bound::{Excluded, Unbounded};
         let g = self.lock();
         let lower = cursor.map_or(Unbounded, Excluded);
-        let mut it = g.feed.range((lower, Unbounded)).map(|(_, v)| *v);
+        let mut it = g.feed.range((lower, Unbounded)).map(|(_, v)| v.clone());
         let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
         let more = it.next().is_some();
         Ok(Page { items, more })
@@ -831,7 +843,7 @@ impl StorePort for MemStore {
         let mut it = g
             .feed
             .range((lower, Unbounded))
-            .map(|(_, v)| *v)
+            .map(|(_, v)| v.clone())
             .filter(|i| i.class == class);
         let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
         let more = it.next().is_some();

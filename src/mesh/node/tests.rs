@@ -173,6 +173,7 @@ fn fast_scaled(k: u64) -> ReplicateConfig {
 fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
     DriverConfig {
         link_rate: None,
+        row_book: None,
         replicate,
         tick_ms,
         store_retry_ms: 2,
@@ -1904,6 +1905,108 @@ async fn node_shaped_rows_with_one_bigger_than_a_cell_all_deliver() {
     }
     assert_eq!(refusals(&ma), 0, "{:?}", ma.refusal_totals());
     assert_eq!(refusals(&mb), 0, "{:?}", mb.refusal_totals());
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// A shaped pair where A hands the shaper each row's family and size
+/// (`WireConfig::row_facts`), with `a_only` making A shaped-only.
+async fn row_facts_pair(a_only: bool, row_facts: bool) -> (Spec, Spec, MeshHandle, MeshHandle) {
+    let net = MemNet::new(7);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let la: Arc<dyn LinkLayer> = Arc::new(OneHop {
+        inner: a.layer.clone(),
+    });
+    let lb: Arc<dyn LinkLayer> = Arc::new(OneHop {
+        inner: b.layer.clone(),
+    });
+    let mut ca = config(&a, la, vec![b.dest]);
+    ca.shaping = Some(ShapingPolicy {
+        offers_by_default: true,
+        shaped_only: a_only,
+        ..ShapingPolicy::default()
+    });
+    ca.wire.row_facts = row_facts;
+    let mut cb = config(&b, lb, vec![]);
+    cb.shaping = shaping_on();
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    eventually("both ends shaped", || async {
+        ma.shaped_links() == 1 && mb.shaped_links() == 1
+    })
+    .await;
+    (a, b, ma, mb)
+}
+
+/// Would catch a row over a shaped-only link's frame limit that rides it, or
+/// one whose refusal ends the session: the row is refused by name at the
+/// sender, never reaches the peer, and the next row crosses the same link.
+#[tokio::test]
+async fn node_a_row_over_the_shaped_only_limit_is_refused_by_name_and_the_session_continues() {
+    let (a, b, ma, mb) = row_facts_pair(true, true).await;
+    let big = format!("big-{}", "x".repeat(70_000)).into_bytes();
+    put(&a, &ma, &big).await;
+    eventually_dumping("a refused it by name", &[&ma, &mb], &[&a, &b], || async {
+        ma.refusal_totals()
+            .get("mesh_plane_refused_frame_limit")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    })
+    .await;
+    put(&a, &ma, b"small-row-after").await;
+    eventually("b holds the small row", || async {
+        holds(&b, b"small-row-after").await
+    })
+    .await;
+    assert!(!holds(&b, &big).await, "the refused row never crossed");
+    assert!(
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me),
+        "the link stayed"
+    );
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a file row put on the shaped link between two offering nodes
+/// once the plane rule runs: the rule says bulk plane, which has no sender
+/// for replicated rows, so the shaper refuses it by name (the reason the
+/// switch is off). With the switch off the same row rides the contact lane.
+#[tokio::test]
+async fn node_a_file_row_follows_the_kernel_plane_only_when_row_facts_are_on() {
+    let (a, _b, ma, mb) = row_facts_pair(false, true).await;
+    let file = b"file-row-bytes".to_vec();
+    let (id, _) = a.store.ids_for(&file).unwrap();
+    a.store.set_family_of_statement(id, "file:v1");
+    put(&a, &ma, &file).await;
+    eventually(
+        "the plane rule put the file row on the bulk plane",
+        || async {
+            ma.refusal_totals()
+                .get("mesh_wire_shape_needs_unshaped_link")
+                .copied()
+                .unwrap_or(0)
+                >= 1
+        },
+    )
+    .await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+
+    let (a, b, ma, mb) = row_facts_pair(false, false).await;
+    let (id, _) = a.store.ids_for(&file).unwrap();
+    a.store.set_family_of_statement(id, "file:v1");
+    put(&a, &ma, &file).await;
+    eventually("b holds the file row", || async { holds(&b, &file).await }).await;
+    assert_eq!(
+        ma.refusal_totals()
+            .get("mesh_wire_shape_needs_unshaped_link")
+            .copied()
+            .unwrap_or(0),
+        0
+    );
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }

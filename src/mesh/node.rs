@@ -55,7 +55,7 @@ use super::admit::AdmitConfig;
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
     accord_frames_to_send_first, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
-    PeerChannels,
+    PeerChannels, RowBook,
 };
 use super::frame::{
     Frame, SealedScope, Status, MAX_HELLO_LEN, MAX_HELLO_STATEMENTS, RECIPIENT_LEN,
@@ -101,7 +101,9 @@ use super::wire::onion::{
 use super::wire::pacer::{LinkPacers, PacerConfig, PacerStats};
 use super::wire::pairing::{PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent};
 use super::wire::rooms::{RoomsOut, RoomsWire, RoomsWireConfig};
-use super::wire::shaper::{SeedFn as ShapeSeedFn, ShapeInput, ShapeOut, ShapeWire};
+use super::wire::shaper::{
+    RowFacts, RowLane, SeedFn as ShapeSeedFn, ShapeInput, ShapeOut, ShapeWire,
+};
 use crate::blob::wire::piece_max as blob_piece_max;
 use crate::blob::{LinkFacts, RoomRef};
 use crate::onion::carriage::Carry;
@@ -176,6 +178,14 @@ pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
 /// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
 pub const JOIN_REQUEST_KIND: u32 = 2;
 const MAIL_CMDS: usize = 256;
+/// Whether the shaper is handed each row's family and size, so the kernel's
+/// plane rule runs on what rides a shaped link. OFF: the rule needs a sender
+/// for the bulk plane, and none exists for replicated rows today (the media
+/// link carries call frames and media only), so a row the kernel puts on the
+/// bulk plane would have nowhere to go. While it is off every row rides the
+/// shaped link's contact lane, as before. `WireConfig::row_facts` overrides it.
+pub const ROW_FACTS_LIVE: bool = false;
+
 /// The default most provisional media links held at once.
 pub const MEDIA_PROVISIONAL_MAX: usize = 8;
 const ONION_QUEUE: usize = 256;
@@ -284,6 +294,8 @@ pub struct WireConfig {
     /// is running (one per peer, each earned by an attributed identity link and
     /// closed after the idle bound if no call claims it).
     pub media_provisional_max: usize,
+    /// Hand the shaper each row's family and size (see [`ROW_FACTS_LIVE`]).
+    pub row_facts: bool,
     /// The host's side of the mailbox: delivery, outcomes, who may carry.
     /// `None`: deliveries are counted and nothing more, and the preferred
     /// peers are the only forwarders.
@@ -306,6 +318,7 @@ impl Default for WireConfig {
             call: None,
             media_plane: true,
             media_provisional_max: MEDIA_PROVISIONAL_MAX,
+            row_facts: ROW_FACTS_LIVE,
             mail_host: None,
         }
     }
@@ -620,6 +633,8 @@ struct Shared {
     peer_shaped_only: Mutex<std::collections::HashSet<LinkHandle>>,
     media_plane: bool,
     media_provisional_max: usize,
+    row_facts: bool,
+    row_book: Arc<RowBook>,
     provisional: Mutex<HashMap<LinkHandle, PeerRef>>,
     planes: PlaneClaims,
     media: Mutex<MediaTable>,
@@ -947,6 +962,8 @@ impl Mesh {
             peer_shaped_only: Mutex::new(std::collections::HashSet::new()),
             media_plane: wire.media_plane,
             media_provisional_max: wire.media_provisional_max,
+            row_facts: wire.row_facts,
+            row_book: Arc::new(RowBook::default()),
             provisional: Mutex::new(HashMap::new()),
             planes: Arc::new(Mutex::new(HashMap::new())),
             media: Mutex::new(MediaTable::new()),
@@ -1690,6 +1707,7 @@ async fn shape_loop(
 ) {
     let mut routes: HashMap<LinkHandle, mpsc::Sender<ShapeToLink>> = HashMap::new();
     let mut pending: HashMap<LinkHandle, VecDeque<Frame>> = HashMap::new();
+    let mut refused_rows: HashMap<(LinkHandle, [u8; 32]), u8> = HashMap::new();
     loop {
         let now = sh.clock.now_ms();
         let sleep = wire.next_wake().map_or(Duration::from_millis(500), |at| {
@@ -1734,6 +1752,7 @@ async fn shape_loop(
                     ShapeCmd::Closed { link } => {
                         routes.remove(&link);
                         pending.remove(&link);
+                        refused_rows.retain(|(l, _), _| *l != link);
                         sh.forget_shaped(link);
                         Some(ShapeInput::Closed { link })
                     }
@@ -1758,14 +1777,17 @@ async fn shape_loop(
                     // release, or go with the link.
                     break;
                 }
+                let facts = row_facts_of(&sh, &frame);
+                let missed = row_miss_for(&frame);
                 let outs = wire.handle(
                     ShapeInput::Enqueue {
                         link,
                         frame,
-                        row: None,
+                        row: facts,
                     },
                     now,
                 );
+                answer_refused_row(&sh, link, missed, &outs, &mut refused_rows);
                 let full = outs.iter().any(
                     |o| matches!(o, ShapeOut::Refused { link: l, retry: true, .. } if *l == link),
                 );
@@ -1779,6 +1801,99 @@ async fn shape_loop(
             }
         }
     }
+}
+
+/// The plane facts of a row frame: the lane it rides (contact, as every row
+/// did), the family the store named for it and its whole size. `None` while
+/// the switch is off, for a frame that is not a row, and for a row whose
+/// family the store has not named (it rides as before).
+fn row_facts_of(sh: &Shared, frame: &Frame) -> Option<RowFacts> {
+    if !sh.row_facts {
+        return None;
+    }
+    let Frame::Row {
+        statement_id,
+        statement,
+        ..
+    } = frame
+    else {
+        return None;
+    };
+    let family = sh.row_book.family_of(&statement_id.0)?;
+    Some(RowFacts {
+        lane: RowLane::Contact,
+        family,
+        whole_size: u64::try_from(statement.len()).unwrap_or(u64::MAX),
+    })
+}
+
+/// Most `Miss` replies one refused row gets on one link. The wire has no final
+/// form of "not on this link" (a `Miss` carries no reason on purpose), so the
+/// peer's want for it backs off by the clamped hint and tries again; after this
+/// many replies the node stops answering that row on that link and counts it
+/// once, and the peer's want times out on its own backoff.
+const ROW_REFUSED_MISSES: u8 = 5;
+/// Most (link, row) pairs remembered for that count.
+const ROW_REFUSED_TRACKED: usize = 4_096;
+
+/// A row the plane rule (or the shaper's size bound) refused on this link is
+/// never sent; the peer is told it is not available (a `Miss`) so its want
+/// backs off by the hint instead of timing out and asking again at once. The
+/// session carries on.
+fn answer_refused_row(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    miss: Option<Frame>,
+    outs: &[ShapeOut],
+    refused_rows: &mut HashMap<(LinkHandle, [u8; 32]), u8>,
+) {
+    use crate::store_port::plane::{TOKEN_REFUSED_FRAME_LIMIT, TOKEN_REFUSED_TOO_LARGE};
+    let Some(miss) = miss else { return };
+    let refused = outs.iter().any(|o| {
+        matches!(o, ShapeOut::Refused { token, .. }
+            if *token == TOKEN_REFUSED_TOO_LARGE
+                || *token == TOKEN_REFUSED_FRAME_LIMIT
+                || *token == crate::mesh::shape::shaper::TOKEN_TOO_LARGE)
+    });
+    if !refused {
+        return;
+    }
+    let Frame::Miss { ids, .. } = &miss else {
+        return;
+    };
+    let Some(id) = ids.first().map(|i| i.0) else {
+        return;
+    };
+    if refused_rows.len() >= ROW_REFUSED_TRACKED {
+        refused_rows.clear();
+    }
+    let n = refused_rows.entry((link, id)).or_insert(0);
+    if *n >= ROW_REFUSED_MISSES {
+        if *n == ROW_REFUSED_MISSES {
+            *n = n.saturating_add(1);
+            sh.rec.count("mesh_row_refused_capped", Scope::Link(link));
+        }
+        return;
+    }
+    *n += 1;
+    if let Some(out) = sh.lock().links.get(&link).map(|i| i.out.clone()) {
+        let _ = out.try_send(miss);
+    }
+}
+
+/// How long a peer is told to wait before asking again for a row this link
+/// refuses by the plane rule (it is clamped to the peer's own retry bounds).
+const ROW_REFUSED_RETRY_MS: u32 = 60_000;
+
+/// The `Miss` that answers a row frame the plane rule may refuse.
+fn row_miss_for(frame: &Frame) -> Option<Frame> {
+    let Frame::Row { statement_id, .. } = frame else {
+        return None;
+    };
+    Some(Frame::Miss {
+        ids: vec![*statement_id],
+        retry_after_ms: ROW_REFUSED_RETRY_MS,
+    })
 }
 
 /// Queue one message for a link. A link whose queue is full is closed under
@@ -3183,6 +3298,7 @@ fn start_replication(
         // them too.
         let mut dcfg = sh2.driver_cfg.clone();
         dcfg.link_rate = Some(sh2.link_rate_tx(link).subscribe());
+        dcfg.row_book = Some(Arc::clone(&sh2.row_book));
         let (rec, host, scope) = (
             Arc::clone(&sh2.rec),
             Arc::clone(&sh2.host_counters),
