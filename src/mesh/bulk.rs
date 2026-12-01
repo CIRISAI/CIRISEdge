@@ -183,10 +183,7 @@ mod tests {
     #[test]
     fn the_bulk_statement_matches_the_wire_forms_document() {
         let doc = include_str!("../../docs/SHAPING_WIRE_FORMS.md");
-        let hex: String = BULK_STATEMENT_V1
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let hex = hex::encode(BULK_STATEMENT_V1);
         assert_eq!(hex, "43424c4b01");
         assert!(doc.contains(&hex), "the document gives the known answer");
         assert!(doc.contains("0x42554c4b") && BULK_STATEMENT_KIND == 0x4255_4c4b);

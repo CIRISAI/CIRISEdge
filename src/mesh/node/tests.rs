@@ -2018,6 +2018,7 @@ async fn node_with_no_bulk_link_a_small_file_rides_shaped_and_a_large_one_is_ref
 /// bulk link (`a_bulk`, `b_bulk`; an end with it off is a 47.0.0 end: it has no
 /// handler for the bulk statement and runs no bulk session), whether A is
 /// shaped-only, and whether the plane rule runs on A's rows.
+#[allow(clippy::fn_params_excessive_bools)]
 async fn bulk_pair(
     a_bulk: bool,
     b_bulk: bool,

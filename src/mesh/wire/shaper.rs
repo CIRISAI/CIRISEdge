@@ -236,14 +236,12 @@ pub fn carriage_of(frame: &Frame, row: Option<&RowFacts>, one_end_shaped_only: b
                     Ok(RowPlane::Bulk) if f.whole_size > SHAPED_FILE_MAX => {
                         Carriage::Refused(TOKEN_REFUSED_NO_BULK)
                     }
-                    Ok(RowPlane::Bulk) => Carriage::Lane(match f.lane {
-                        RowLane::Sync => CellLane::Sync,
-                        RowLane::Contact => CellLane::Contact,
-                    }),
-                    Ok(RowPlane::Row | RowPlane::Single) => Carriage::Lane(match f.lane {
-                        RowLane::Sync => CellLane::Sync,
-                        RowLane::Contact => CellLane::Contact,
-                    }),
+                    Ok(RowPlane::Row | RowPlane::Single | RowPlane::Bulk) => {
+                        Carriage::Lane(match f.lane {
+                            RowLane::Sync => CellLane::Sync,
+                            RowLane::Contact => CellLane::Contact,
+                        })
+                    }
                     Err(r) => Carriage::Refused(r.token()),
                 }
             }
