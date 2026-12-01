@@ -297,6 +297,7 @@ Each checked against the code at `ae8f53ac` unless it says "per persist".
 - Hidden groups are off by default (`WireConfig::hidden` is `None`).
 - Radio interfaces build only; none is tested against hardware.
 - There is no range digest to avoid re-advertising after a restart (CIRISEdge#1060).
+- A row the store refuses for a peer is asked again when an identity or membership row arrives (at most 1,024 withheld ids per link, one pass a second; past the bound the feed is walked again from the start). A row the host writes straight to the store without telling edge (`store_changed`) is only seen at the next repeating pass.
 - The per-class feed and a store watch wait on persist; on the real store class order is kept within each page.
 - Selective room-key rotation after a removal is not built: the key rotates on every removal (removals inside 2 s make one mint).
 - A contact-code dial does not yet check the dialled node's owner rows: the anchor's owner-row step (`on_owner_rows`) is not called by the runtime.

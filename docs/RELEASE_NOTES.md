@@ -64,6 +64,11 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
   RNode, serial, KISS, AX.25 KISS) builds under the one `transport-reticulum` feature.
 
 ## Added
+- **A member who joins late receives the room's earlier rows.** A row the store refuses for
+  a peer is kept in a bounded set and asked again when an identity or membership row lands,
+  so the link need not be re-made (`mesh_advertise_reask_pass`, `mesh_advertise_reask_yes`).
+- **Inline files on the real store** (at most 1 MiB), and a pull that finds a holder among
+  linked peers in the row's audience when the store lists none.
 - **A call rides its own unshaped media link beside the identity link** (`CLNK` v2 plane
   byte 1; one link per peer and plane). A media link from a key with no standing is refused
   at open, a failed media dial never falls back onto shaped frames, and a shaped-only node
