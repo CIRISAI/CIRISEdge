@@ -224,10 +224,14 @@ pub fn carriage_of(frame: &Frame, row: Option<&RowFacts>, one_end_shaped_only: b
             Some(f) => {
                 // The shaped tier's own file bound runs first and wins over the
                 // kernel's (which still says 64 KiB for files): a file row over
-                // 16 KiB never rides a link with a shaped-only end.
-                if one_end_shaped_only
-                    && is_file_family(&f.family)
+                // 16 KiB never rides a shaped link.
+                // Toward any peer reached only by a shaped link (a shaped-only
+                // end, or an offering peer with no bulk link up) a file over
+                // the bound never crosses it; with a bulk link up it is the
+                // bulk session's row.
+                if is_file_family(&f.family)
                     && f.whole_size > MAX_SHAPED_FILE_BYTES
+                    && (one_end_shaped_only || !f.bulk_link)
                 {
                     return Carriage::Refused(TOKEN_FILE_TOO_LARGE);
                 }
@@ -1033,9 +1037,27 @@ mod tests {
             carriage_of(&row, Some(&chat()), false),
             Carriage::Lane(CellLane::Contact)
         );
+        // A FILE is large above the shaped tier's 16 KiB bound, with no bulk
+        // link: refused by the file's name.
         let big = facts(RowLane::Contact, "file:v1", 70_000);
         assert_eq!(
             carriage_of(&row, Some(&big), false),
+            Carriage::Refused(TOKEN_FILE_TOO_LARGE)
+        );
+        let mid = facts(RowLane::Contact, "file:v1", 20_000);
+        assert_eq!(
+            carriage_of(&row, Some(&mid), false),
+            Carriage::Refused(TOKEN_FILE_TOO_LARGE)
+        );
+        let small = facts(RowLane::Contact, "file:v1", 12_000);
+        assert_eq!(
+            carriage_of(&row, Some(&small), false),
+            Carriage::Lane(CellLane::Contact)
+        );
+        // Another bulk row (chat) keeps the 64 KiB row threshold.
+        let big_chat = facts(RowLane::Contact, "chat:message:v1", 70_000);
+        assert_eq!(
+            carriage_of(&row, Some(&big_chat), false),
             Carriage::Refused(TOKEN_REFUSED_NO_BULK)
         );
         assert_eq!(

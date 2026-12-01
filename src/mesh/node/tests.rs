@@ -1998,7 +1998,7 @@ async fn node_with_no_bulk_link_a_small_file_rides_shaped_and_a_large_one_is_ref
     .await;
     eventually("the large one is refused by name", || async {
         ma.refusal_totals()
-            .get("mesh_plane_refused_no_bulk_link")
+            .get("mesh_shape_file_too_large")
             .copied()
             .unwrap_or(0)
             >= 1
@@ -2105,7 +2105,7 @@ async fn node_a_file_row_rides_the_bulk_link_end_to_end() {
     .await;
     // It did not cross the shaped link: nothing was refused there, and the
     // shaped link is still the only identity link.
-    assert_eq!(refused(&ma, "mesh_plane_refused_no_bulk_link"), 0);
+    assert_eq!(refused(&ma, "mesh_shape_file_too_large"), 0);
     assert_eq!(refused(&ma, "mesh_wire_shape_needs_unshaped_link"), 0);
     assert_eq!((ma.peers().len(), mb.peers().len()), (1, 1));
     ma.shutdown(Duration::from_secs(2)).await;
@@ -2221,7 +2221,7 @@ async fn node_a_v1_only_peer_keeps_its_shaped_link_and_gets_no_bulk_rows() {
         "the large file is refused by name",
         &[&ma, &mb],
         &[&a, &b],
-        || async { refused(&ma, "mesh_plane_refused_no_bulk_link") >= 1 },
+        || async { refused(&ma, "mesh_shape_file_too_large") >= 1 },
     )
     .await;
     assert!(!holds(&b, &large).await);
@@ -2501,6 +2501,37 @@ async fn node_a_file_row_over_16_kib_toward_or_from_a_shaped_only_end_is_refused
     })
     .await;
     assert!(!holds(&b, &large("a")).await && !holds(&a, &large("b")).await);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a file row over 16 KiB crossing a shaped link toward an
+/// offering peer that did not agree to BULK (a v1-only peer): refused
+/// `mesh_shape_file_too_large`, never sent shaped; a 12 KiB one crosses.
+#[tokio::test]
+async fn node_with_bulk_declined_a_20_kib_file_row_is_refused_by_name_and_a_12_kib_one_crosses() {
+    let (a, b, ma, mb) = bulk_pair(true, false, false, true, false).await;
+    eventually("a read the decline", || async {
+        totals(&ma, "mesh_bulk_declined") >= 1
+    })
+    .await;
+    let small = format!("file-12k-{}", "s".repeat(12_000)).into_bytes();
+    let large = format!("file-20k-{}", "l".repeat(20_000)).into_bytes();
+    for f in [&small, &large] {
+        let (id, _) = a.store.ids_for(f).unwrap();
+        a.store.set_family_of_statement(id, "file:v1");
+    }
+    put(&a, &ma, &small).await;
+    put(&a, &ma, &large).await;
+    eventually("the 12 KiB file row crosses the shaped link", || async {
+        holds(&b, &small).await
+    })
+    .await;
+    eventually("the 20 KiB one is refused by name", || async {
+        refused(&ma, "mesh_shape_file_too_large") >= 1
+    })
+    .await;
+    assert!(!holds(&b, &large).await);
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }

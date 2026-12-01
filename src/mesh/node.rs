@@ -1955,6 +1955,12 @@ fn apply_shape(
                     if let (Some(tx), Some(peer)) = (&sh.onion_tx, peer) {
                         let _ = tx.try_send(OnionMsg::Evidence { peer });
                     }
+                    // The blob plane learns the link is shaped: it carries no
+                    // blob frames, and a file over the shaped tier's bound is
+                    // refused by name where the pull is.
+                    if let (Some(b), Some((p, d))) = (sh.blob.get(), link_peer(sh, link)) {
+                        b.link_up(link, p, link_facts(sh, link, Some(d)));
+                    }
                 }
                 send_shape(sh, routes, link, ShapeToLink::Release { shaped });
             }

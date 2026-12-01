@@ -500,13 +500,16 @@ async fn node_a_v1_only_peer_gets_no_blob_frames_on_plane_one() {
     })
     .await;
     let (_row, _chunks, pull) = publish_to_pull(&a, &b, &ma, &mb, 0x6B).await;
-    // The pulling end (B) asked; its shaper refuses the blob frame by name.
-    eventually("the shaper refused a blob frame by name", || async {
-        mb.refusal_totals()
-            .get("mesh_wire_shape_never_shaped")
-            .copied()
-            .unwrap_or(0)
-            >= 1
+    // The pulling end (B) asked; the blob plane knows the link is shaped and
+    // refuses the blob frame by name (its shaper is the backstop).
+    eventually("the blob frame is refused by name", || async {
+        total(&mb, "mesh_blob_on_shaped_link") >= 1
+            || mb
+                .refusal_totals()
+                .get("mesh_wire_shape_never_shaped")
+                .copied()
+                .unwrap_or(0)
+                >= 1
     })
     .await;
     assert!(
@@ -574,12 +577,14 @@ async fn node_a_shaped_only_file_pull_ends_by_name_from_either_end() {
         .set_holders(row2, Holders::Peers(vec![b.me.clone()]));
     ma.store_changed();
     let _pull2 = ma.blobs().unwrap().pull(row2, None).await.unwrap();
-    eventually("the shaper refuses the blob frame by name", || async {
-        ma.refusal_totals()
-            .get("mesh_wire_shape_never_shaped")
-            .copied()
-            .unwrap_or(0)
-            >= 1
+    eventually("the blob frame is refused by name", || async {
+        total(&ma, "mesh_blob_on_shaped_link") >= 1
+            || ma
+                .refusal_totals()
+                .get("mesh_wire_shape_never_shaped")
+                .copied()
+                .unwrap_or(0)
+                >= 1
     })
     .await;
     // (b) B (offering) pulls from the shaped-only A: refused at B's shaper.
@@ -606,6 +611,44 @@ async fn node_a_shaped_only_file_pull_ends_by_name_from_either_end() {
                 >= 1
     })
     .await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a file over the shaped tier's 16 KiB bound pulled toward a peer
+/// reached only by a shaped link (an offering peer with no BULK agreement):
+/// the pull ends `mesh_shape_file_too_large` where the size is known, not a
+/// silent wait; a file under the bound is left to the blob plane's own name.
+#[tokio::test]
+async fn node_a_file_over_16_kib_pulled_with_no_bulk_agreement_ends_by_name() {
+    // B is a v1-only peer (no bulk statement handler): A's statement is declined.
+    let (a, b, ma, mb) = bulk_pair(true, false, false, true, true).await;
+    eventually("a read the decline", || async {
+        total(&ma, "mesh_bulk_declined") >= 1
+    })
+    .await;
+    let big: Vec<u8> = vec![3u8; 20_000];
+    ma.blobs()
+        .unwrap()
+        .publish(b"big".to_vec(), big.len() as u64, &big[..])
+        .await
+        .unwrap();
+    let chunks: Vec<Arc<[u8]>> = big.chunks(256 * 1024).map(Arc::from).collect();
+    let row = RowId([0x74; 32]);
+    for s in [&a, &b] {
+        s.store
+            .set_blob_row(row, &chunks, Audience::Everyone, false);
+    }
+    b.store.set_holders(row, Holders::Peers(vec![a.me.clone()]));
+    mb.store_changed();
+    let pull = mb.blobs().unwrap().pull(row, None).await.unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(10), pull.done())
+        .await
+        .expect("the pull ends by name, not a silent wait");
+    match end {
+        PullEnd::Refused(name) => assert_eq!(&*name.0, "mesh_shape_file_too_large"),
+        other => panic!("{other:?}"),
+    }
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
