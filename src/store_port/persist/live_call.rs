@@ -466,24 +466,28 @@ impl ShapedPair {
     }
 }
 
-/// Room chat as it stands today on the real store: the sender offers the row
-/// to the audience check, persist answers `Undecided` ("the row names a room
-/// this read does not resolve", until v62.1 places room rows from the room's
-/// roster), the port answers the named wait `audience_undecided`, the
-/// audience-wait counter moves, the row is held back from the Have, and
-/// NOTHING is refused (a wait, not a no).
-///
-/// THIS TEST FAILS THE DAY PERSIST ANSWERS YES. The one-line change then: drop
-/// the three "wait" assertions below and assert instead that the peer's store
-/// holds the row (`p.b.store.has(&id)`) and that it crossed in cells
-/// (`p.assert_only_cells_since(marks)`), as the rows witness does.
+/// Room chat on the real store, over a shaped link: a member writes a room
+/// chat row, persist's audience read answers Yes for the other member's node
+/// and a named No (`audience_not_in_audience`) for a node outside the room, the
+/// member's store HOLDS the row, and everything either end sent from replication
+/// on was one cell. (Before persist 62.0.0 placed room rows from the room's
+/// roster this answered `Undecided` and the row waited; this test is that
+/// witness, flipped.)
 #[tokio::test]
-async fn persist_adapter_room_chat_rows_wait_on_persists_audience_undecided() {
+async fn persist_adapter_room_chat_rows_deliver_to_a_member_in_cells_and_not_to_a_non_member() {
     use ciris_persist::ask::produce::{content_row, ContentFacts, GroupKind, Pen, RoomVoice};
     use ciris_persist::federation::edition2::produce::signer_identity;
     use ciris_verify_core::cde::Value;
     let p = shaped_pair(0xe5, 0xe6, 93).await;
+    let outsider = real_node(0xe9).await;
     let (text, _group, head) = found_room_with_head(&p.a, &p.b).await;
+    until("replication started at both ends", 60, || async {
+        p.meshes
+            .iter()
+            .all(|m| m.metrics_totals().get("mesh_node_repl_started").copied() == Some(1))
+    })
+    .await;
+    let marks = p.marks();
     let (kid, iss) = signer_identity(&p.a.signer).await.expect("identity");
     let pen = Pen { kid, iss };
     let facts = ContentFacts {
@@ -507,59 +511,33 @@ async fn persist_adapter_room_chat_rows_wait_on_persists_audience_undecided() {
         .await
         .unwrap();
     p.meshes[0].store_changed();
-    // The exact call, its inputs and its answer.
-    let dir = p.a.store.engine.federation_directory();
-    let row = ciris_persist::federation::edition2::names::RowId::of_statement(&statement).unwrap();
-    let raw = ciris_persist::ask::audience::may_receive(dir.as_ref(), &row, &p.b.key)
-        .await
-        .expect("answered");
-    println!(
-        "persist_adapter AUDIENCE ask::audience::may_receive(dir, row {row:?}, peer {}) -> {raw:?}",
-        p.b.key
-    );
-    assert!(
-        format!("{raw:?}").contains("the row names a room this read does not resolve"),
-        "{raw:?}"
-    );
     let id = p.a.store.id_of(&statement).await.unwrap().unwrap().0;
-    assert!(matches!(
+    // The audience: Yes for the member's node, a named No for a node outside.
+    assert_eq!(
         p.a.store
             .may_receive(&PeerRef::new(&p.b.key), &id)
             .await
             .unwrap(),
-        crate::store_port::MayReceive::Waiting(_)
-    ));
-    until("the sender holds the row back, counted", 60, || async {
-        p.meshes[0]
-            .metrics_totals()
-            .get("mesh_advertise_waiting")
-            .copied()
-            .unwrap_or(0)
-            >= 1
+        crate::store_port::MayReceive::Yes
+    );
+    let outside =
+        p.a.store
+            .may_receive(&PeerRef::new(&outsider.key), &id)
+            .await
+            .unwrap();
+    assert!(
+        matches!(outside, crate::store_port::MayReceive::No(_)),
+        "{outside:?}"
+    );
+    until("the member's store holds the row", 120, || async {
+        p.b.store.has(&id).await.unwrap()
     })
     .await;
-    assert!(!p.b.store.has(&id).await.unwrap(), "not delivered");
-    // The wait is the store's, named and counted; nothing was refused.
     assert!(
-        matches!(
-            p.a.store
-                .may_receive(&PeerRef::new(&p.b.key), &id)
-                .await
-                .unwrap(),
-            crate::store_port::MayReceive::Waiting(crate::store_port::WaitKind::Other(w))
-                if &*w == crate::store_port::persist::AUDIENCE_UNDECIDED
-        ),
-        "the named wait"
+        !outsider.store.has(&id).await.unwrap(),
+        "a non-member gets nothing"
     );
-    assert!(p.a.store.counters().store_port_audience_waits >= 1);
-    assert!(
-        p.meshes[0]
-            .refusal_totals()
-            .keys()
-            .all(|k| !k.contains("audience")),
-        "{:?}",
-        p.meshes[0].refusal_totals()
-    );
+    p.assert_only_cells_since(marks);
     p.shutdown().await;
 }
 
