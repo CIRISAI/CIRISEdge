@@ -343,7 +343,8 @@ pub enum AdoptOutcome {
         /// What it waits for.
         waiting_on: WaitKind,
     },
-    /// Not now (storage pressure). Not a refusal.
+    /// Not now (storage pressure). Not a refusal. A store may also defer
+    /// when the file's row has not arrived yet; offer the bytes again later.
     Defer {
         /// When to offer again, in milliseconds.
         retry_after_ms: u32,
