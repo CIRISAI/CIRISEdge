@@ -602,6 +602,9 @@ struct Shared {
     onion: Option<Mutex<OnionWire>>,
     onion_tx: Option<mpsc::Sender<OnionMsg>>,
     shaped: Mutex<std::collections::HashSet<LinkHandle>>,
+    /// Shaped links whose peer asked for shaping (it is shaped-only): the
+    /// peer holds no call.
+    peer_shaped_only: Mutex<std::collections::HashSet<LinkHandle>>,
     media_plane: bool,
     planes: PlaneClaims,
     media: Mutex<MediaTable>,
@@ -899,6 +902,7 @@ impl Mesh {
             onion: onion_wire.map(Mutex::new),
             onion_tx: onion_tx.clone(),
             shaped: Mutex::new(std::collections::HashSet::new()),
+            peer_shaped_only: Mutex::new(std::collections::HashSet::new()),
             media_plane: wire.media_plane,
             planes: Arc::new(Mutex::new(HashMap::new())),
             media: Mutex::new(MediaTable::new()),
@@ -1646,6 +1650,10 @@ async fn shape_loop(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remove(&link);
+                        sh.peer_shaped_only
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&link);
                         Some(ShapeInput::Closed { link })
                     }
                 },
@@ -1657,6 +1665,7 @@ async fn shape_loop(
         let now = sh.clock.now_ms();
         if let Some(input) = input {
             let outs = wire.handle(input, now);
+            note_peer_shaped_only(&sh, &wire, &outs);
             apply_shape(&sh, &mut routes, outs);
         }
         // Frames waiting for lane room go in while there is room, in order.
@@ -2231,6 +2240,15 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 if st.dialling.contains_key(d) || st.no_media.contains_key(d) {
                     continue;
                 }
+                // A peer that only shapes holds no call: refused by name,
+                // asked again later (it may change its setting).
+                if peer_is_shaped_only(&sh, d) {
+                    if st.fails.get(d).is_none_or(|(_, at)| *at <= now) {
+                        sh.rec.count("call_refused_peer_shaped_only", Scope::Node);
+                        st.fails.insert(*d, (0, now + MEDIA_STANDING_RETRY));
+                    }
+                    continue;
+                }
                 if st.fails.get(d).is_some_and(|(_, at)| *at > now) {
                     continue;
                 }
@@ -2302,6 +2320,34 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             sh.spawn(async move { sh2.layer.close(l).await });
         }
     }
+}
+
+/// The peer's flag (`CSHO` bit 0), read where the book is, once its link is
+/// shaped.
+fn note_peer_shaped_only(sh: &Shared, wire: &ShapeWire, outs: &[ShapeOut]) {
+    for o in outs {
+        if let ShapeOut::Release { link, shaped: true } = o {
+            if wire.peer_shaped_only(*link) {
+                sh.peer_shaped_only
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(*link);
+            }
+        }
+    }
+}
+
+/// Whether the peer at `dest` asked for shaping on its shaped identity link
+/// (it is shaped-only): the call toward it is refused by name at the caller.
+fn peer_is_shaped_only(sh: &Shared, dest: &[u8; 16]) -> bool {
+    let flagged = sh
+        .peer_shaped_only
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sh.lock()
+        .links
+        .iter()
+        .any(|(l, i)| i.plane == 0 && i.destination.as_ref() == Some(dest) && flagged.contains(l))
 }
 
 /// The store cannot say yet whether this peer shares a room or contact (a
@@ -4088,6 +4134,23 @@ impl MeshHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .hop_key_bytes()
+    }
+
+    /// Whether the peer's shaped identity link says the peer is shaped-only
+    /// (its `CSHO` offer asked for shaping): it holds no call, and a call
+    /// toward it is refused by name (`call_refused_peer_shaped_only`).
+    #[must_use]
+    pub fn peer_shaped_only(&self, peer: &PeerRef) -> bool {
+        let flagged = self
+            .sh
+            .peer_shaped_only
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.sh.lock().links.iter().any(|(l, i)| {
+            i.plane == 0
+                && flagged.contains(l)
+                && matches!(&i.state, LinkState::Attributed { peer: p } if p == peer)
+        })
     }
 
     /// How many media-plane links this node holds now.

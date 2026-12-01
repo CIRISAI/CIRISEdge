@@ -290,6 +290,7 @@ async fn cast(
         with_call,
         false,
         &[],
+        &[],
     )
     .await
 }
@@ -306,6 +307,7 @@ async fn cast_with(
     with_call: &[bool],
     shaping: bool,
     media_off: &[usize],
+    shaped_only: &[usize],
 ) -> Cast {
     let net = crate::mesh::link::mem::MemNet::new(61);
     let mut people = Vec::new();
@@ -393,6 +395,9 @@ async fn cast_with(
         let mut cfg = super::config_scaled(&p.s, layer, dial, 1);
         if shaping {
             cfg.shaping = super::shaping_on();
+        }
+        if let (true, Some(p)) = (shaped_only.contains(&i), cfg.shaping.as_mut()) {
+            p.shaped_only = true;
         }
         cfg.wire.media_plane = !media_off.contains(&i);
         cfg.clock = Arc::new(PausedClock {
@@ -908,6 +913,7 @@ async fn node_a_call_rides_its_own_media_link_beside_a_shaped_identity_link() {
         &[true, true],
         true,
         &[],
+        &[],
     )
     .await;
     attributed(&c, &[(0, 1)]).await;
@@ -1007,6 +1013,7 @@ async fn node_a_failed_bulk_dial_never_falls_back_onto_shaped_frames() {
         &[true, true],
         true,
         &[1],
+        &[],
     )
     .await;
     attributed(&c, &[(0, 1)]).await;
@@ -1047,6 +1054,7 @@ async fn node_a_peer_with_no_media_plane_is_called_over_its_unshaped_identity_li
         &[true, true],
         false,
         &[1],
+        &[],
     )
     .await;
     attributed(&c, &[(0, 1)]).await;
@@ -1199,6 +1207,7 @@ async fn node_a_call_waits_named_on_a_shaped_identity_link_while_the_standing_re
         &[true, true],
         true,
         &[],
+        &[],
     )
     .await;
     standing_unavailable(&c);
@@ -1224,5 +1233,51 @@ async fn node_a_call_waits_named_on_a_shaped_identity_link_while_the_standing_re
     let reach = c.meshes[0].call().unwrap().call_reach().await.unwrap();
     assert!(!reach.contains(&c.people[1].s.me));
     assert_eq!(count_node(&c.meshes[0], "mesh_wire_shape_never_shaped"), 0);
+    stop(c).await;
+}
+
+/// Would catch a call dialled toward a peer that only shapes: bob is
+/// shaped-only, so alice learns it from his offer, refuses the call toward
+/// him by name and opens no media link.
+#[tokio::test(start_paused = true)]
+async fn node_a_call_toward_a_shaped_only_peer_is_refused_by_name_at_the_caller() {
+    let c = cast_with(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+        true,
+        &[],
+        &[1],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    until("the identity links are shaped", 30, || async {
+        c.meshes[0].shaped_links() == 1 && c.meshes[1].shaped_links() == 1
+    })
+    .await;
+    assert!(c.meshes[0].peer_shaped_only(&c.people[1].s.me));
+    c.meshes[0]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 0, &[0, 1]))
+        .await
+        .unwrap();
+    // Bob only shapes: he holds no call himself, by name.
+    let e = c.meshes[1]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 1, &[0, 1]))
+        .await
+        .unwrap_err();
+    assert_eq!(e.token(), "call_refused_shaped_only");
+    until("alice refuses the call toward bob by name", 60, || async {
+        count_node(&c.meshes[0], "call_refused_peer_shaped_only") >= 1
+    })
+    .await;
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 0);
+    assert_eq!(c.meshes[0].media_links(), 0);
     stop(c).await;
 }

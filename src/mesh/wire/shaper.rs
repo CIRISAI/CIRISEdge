@@ -209,6 +209,43 @@ pub fn carriage_of(frame: &Frame, row: Option<RowLane>, one_end_shaped_only: boo
     }
 }
 
+/// Which plane a frame rides between two nodes that agreed shaping: the shaped
+/// identity link, or the unshaped bulk link beside it (CC 5.4.3, 5.4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plane {
+    /// The shaped identity link: identity and consent rows, the accord set,
+    /// requests and answers, wants, misses, have lists, cover, onion packets.
+    Identity,
+    /// The unshaped bulk link: chat and files unless one end is shaped-only,
+    /// blobs, calls and media.
+    Bulk,
+}
+
+/// The one routing decision between the planes, pure. `row` is the store's
+/// class for a row: unknown (`None`, as at this pin, where the port gives no
+/// row class) is the identity plane; no row is ever parsed to guess. When
+/// either end is shaped-only, chat rides the shaped link too; calls, media and
+/// blobs stay `Bulk` (a shaped-only end holds none: the caller refuses them by
+/// name).
+#[must_use]
+pub fn plane_of(
+    frame: &Frame,
+    row: Option<RowLane>,
+    own_shaped_only: bool,
+    peer_shaped_only: bool,
+) -> Plane {
+    match carriage_of(frame, row, own_shaped_only || peer_shaped_only) {
+        Carriage::Lane(_) => Plane::Identity,
+        Carriage::NeedsUnshapedLink => Plane::Bulk,
+        // Calls and blobs belong to the bulk plane; a hello is exchanged before
+        // shaping resolves, on the identity link.
+        Carriage::Never => match frame {
+            Frame::Hello { .. } => Plane::Identity,
+            _ => Plane::Bulk,
+        },
+    }
+}
+
 /// True when the path is one hop: the only paths a link may be shaped on.
 /// `Unknown` is not direct, so nothing is shaped on a guess.
 pub fn is_direct(path: PathKind) -> bool {
@@ -435,6 +472,12 @@ impl ShapeWire {
     /// The book, for gauges and tests.
     pub fn book(&self) -> &ShapingBook {
         &self.book
+    }
+
+    /// True when the shaped link's peer asked for shaping (it is
+    /// shaped-only).
+    pub fn peer_shaped_only(&self, link: LinkHandle) -> bool {
+        self.book.peer_shaped_only(link)
     }
 
     /// True when the link is shaped and carries only cells.
@@ -890,7 +933,7 @@ mod tests {
         assert_eq!(lane_of(&sealed, None), Some(CellLane::Contact));
         let row = Frame::Row {
             row_id: crate::mesh::frame::RowId([1; 32]),
-            statement_id: StatementId([2; 32]),
+            statement_id: crate::mesh::frame::StatementId([2; 32]),
             statement: Arc::from(vec![1u8]),
         };
         assert_eq!(lane_of(&row, Some(RowLane::Sync)), Some(CellLane::Sync));
@@ -911,7 +954,7 @@ mod tests {
     fn chat_rides_a_shaped_link_only_when_one_end_is_shaped_only() {
         let row = Frame::Row {
             row_id: crate::mesh::frame::RowId([1; 32]),
-            statement_id: StatementId([2; 32]),
+            statement_id: crate::mesh::frame::StatementId([2; 32]),
             statement: Arc::from(vec![1u8]),
         };
         assert_eq!(
@@ -1162,5 +1205,64 @@ mod tests {
         assert!(!a.is_shaped(LinkHandle(1)));
         assert!(a.link_wake.is_empty());
         assert_eq!(a.room(LinkHandle(1), CellLane::Contact), 0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod plane_tests {
+    use super::*;
+
+    fn row() -> Frame {
+        Frame::Row {
+            row_id: crate::mesh::frame::RowId([1; 32]),
+            statement_id: crate::mesh::frame::StatementId([2; 32]),
+            statement: Arc::from(&b"x"[..]),
+        }
+    }
+
+    /// Would catch chat on the shaped link between two ordinary offering
+    /// nodes, an unknown row class put anywhere but the identity plane, or a
+    /// call or blob on a shaped link.
+    #[test]
+    fn plane_of_routes_chat_to_the_bulk_plane_unless_one_end_is_shaped_only() {
+        let call = Frame::Call { bytes: vec![1] };
+        // Unknown row class: identity, never parsed.
+        assert_eq!(plane_of(&row(), None, false, false), Plane::Identity);
+        assert_eq!(
+            plane_of(&row(), Some(RowLane::Contact), false, false),
+            Plane::Identity
+        );
+        assert_eq!(
+            plane_of(&row(), Some(RowLane::Sync), false, false),
+            Plane::Identity
+        );
+        // Chat: bulk between ordinary nodes, shaped when either end is shaped-only.
+        assert_eq!(
+            plane_of(&row(), Some(RowLane::Chat), false, false),
+            Plane::Bulk
+        );
+        assert_eq!(
+            plane_of(&row(), Some(RowLane::Chat), true, false),
+            Plane::Identity
+        );
+        assert_eq!(
+            plane_of(&row(), Some(RowLane::Chat), false, true),
+            Plane::Identity
+        );
+        // Calls and blobs are bulk whatever the flags say.
+        for (o, p) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(plane_of(&call, None, o, p), Plane::Bulk);
+        }
+        // A hello is exchanged before shaping resolves: identity.
+        assert_eq!(
+            plane_of(&Frame::Hello { statements: vec![] }, None, false, false),
+            Plane::Identity
+        );
+        // The accord set and the control frames ride the shaped link.
+        assert_eq!(
+            plane_of(&Frame::Have { entries: vec![] }, None, false, false),
+            Plane::Identity
+        );
     }
 }
