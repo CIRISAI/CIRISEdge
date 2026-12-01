@@ -2056,6 +2056,8 @@ const NO_MEDIA_FOR: Duration = Duration::from_mins(10);
 /// Media link dials that fail before attribution, before a peer is taken to
 /// be one that cannot open a media link.
 const MEDIA_FAILS_TO_FALLBACK: u32 = 2;
+/// How long a call waits before asking the store's standing read again.
+const MEDIA_STANDING_RETRY: Duration = Duration::from_secs(5);
 /// A media link this end dialled that ends sooner than this after it came up
 /// is a failed dial.
 const MEDIA_EARLY_CLOSE_MS: u64 = 5_000;
@@ -2196,7 +2198,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             }
         }
         let own = sh.layer.own_destination();
-        let mut to_dial: Vec<[u8; 16]> = Vec::new();
+        let mut to_dial: Vec<([u8; 16], PeerRef)> = Vec::new();
         let mut to_close: Vec<LinkHandle> = Vec::new();
         {
             let mut st = sh
@@ -2232,8 +2234,16 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 if st.fails.get(d).is_some_and(|(_, at)| *at > now) {
                     continue;
                 }
+                let Some(peer) = st
+                    .wanted
+                    .iter()
+                    .find(|p| st.dests.get(*p) == Some(d))
+                    .cloned()
+                else {
+                    continue;
+                };
                 st.dialling.insert(*d, now);
-                to_dial.push(*d);
+                to_dial.push((*d, peer));
             }
             // Links no call wants: closed after the idle bound.
             let held: Vec<([u8; 16], LinkHandle)> = table.entries();
@@ -2248,9 +2258,30 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 }
             }
         }
-        for d in to_dial {
+        for (d, peer) in to_dial {
             let sh2 = Arc::clone(&sh);
             sh.spawn(async move {
+                // The caller reads its own store's standing first. Yes: dial.
+                // No: not dialled, counted (a refusal). A store that cannot
+                // say yet is a WAIT, never a refusal: with an unshaped
+                // identity link already attributed the call rides it at once,
+                // without waiting out failed opens; a shaped one never does.
+                match sh2.store.may_show_address(&peer).await {
+                    Ok(MayShow::Yes) => {}
+                    Ok(MayShow::No) => {
+                        sh2.rec.count("mesh_media_no_standing", Scope::Node);
+                        sh2.media_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .dialling
+                            .remove(&d);
+                        return;
+                    }
+                    Ok(MayShow::Waiting(_)) | Err(_) => {
+                        media_standing_wait(&sh2, d);
+                        return;
+                    }
+                }
                 sh2.planes
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2270,6 +2301,44 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             let sh2 = Arc::clone(&sh);
             sh.spawn(async move { sh2.layer.close(l).await });
         }
+    }
+}
+
+/// The store cannot say yet whether this peer shares a room or contact (a
+/// wait). With an unshaped identity link to it the call rides that link now;
+/// otherwise the call waits, named, and asks again.
+fn media_standing_wait(sh: &Arc<Shared>, dest: [u8; 16]) {
+    let now = tokio::time::Instant::now();
+    let have_unshaped = {
+        let stash = sh
+            .stash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shaped = sh
+            .shaped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stash
+            .iter()
+            .any(|(l, v)| v.dest == dest && !shaped.contains(l))
+    };
+    {
+        let mut st = sh
+            .media_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.dialling.remove(&dest);
+        if have_unshaped {
+            st.no_media.insert(dest, now + NO_MEDIA_FOR);
+        } else {
+            st.fails.insert(dest, (0, now + MEDIA_STANDING_RETRY));
+        }
+    }
+    sh.rec.count("mesh_media_wait_standing", Scope::Node);
+    if have_unshaped {
+        sh.rec
+            .count("mesh_media_standing_wait_identity", Scope::Node);
+        media_fallback_if_needed(sh, dest);
     }
 }
 
