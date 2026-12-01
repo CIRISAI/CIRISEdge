@@ -3,7 +3,7 @@
 # v47.0.0: a clean mesh
 
 **47 is a clean mesh: no JSON and no JCS between nodes, and a signed row is opaque bytes the
-store hands over and takes back unchanged.** It is built on persist v62.0, CIRISVerify 23.8.2 and CIRISKernel 0.5.5. No older peer is
+store hands over and takes back unchanged.** It is built on persist v62.0, CIRISVerify 23.8.2 and CIRISKernel 0.5.6. No older peer is
 supported: a 47 node does not talk to a 45 node. 46.0.0 was never tagged or released; its one
 change, the removal of the store-and-forward queue, is part of 47.0.0 and is listed below.
 
@@ -158,7 +158,7 @@ change, the removal of the store-and-forward queue, is part of 47.0.0 and is lis
   (`mesh::link::mem`), `ManualClock` (`mesh::driver`), `FixedKeys` (`call::keys`) and
   `MemoryRoomStateStore` (`rooms::store`) are compiled only in tests and under the
   `mesh-harness` feature. A production host uses none of them.
-- **The persist pin.** The tree is pinned to persist `release/v62` at `b86d1041` as a working
+- **The persist pin.** The tree is pinned to persist `release/v62` at `2da3d938` as a working
   pin; 47.0.0 is tagged on persist's v62.0 tag.
 - Remove every use of the removed items above; nothing replaces the store-and-forward queue,
   the HTTP transport or the bindings.
