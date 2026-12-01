@@ -1674,3 +1674,113 @@ async fn node_provisional_media_links_are_capped_and_refused_over_the_cap() {
     assert!(count_node(&c.meshes[0], "mesh_media_open_provisional") >= 1);
     stop(c).await;
 }
+
+fn member_answer() -> crate::store_port::RoomMember {
+    crate::store_port::RoomMember::Member {
+        identity: "m".into(),
+        verifying_key: vec![1, 2, 3],
+        over: [7; 32],
+    }
+}
+
+/// Would catch a call's membership read that stays on the node's own key: the
+/// verdict follows `node_member`, so a node seated through an in-room owner
+/// binding is a member, a stranger is not, and a wait stays a wait.
+#[tokio::test]
+async fn node_the_call_reads_a_nodes_standing_through_node_member() {
+    use crate::store_port::{NodeStanding, WaitKind};
+    let net = crate::mesh::link::mem::MemNet::new(64);
+    let s = own_spec(&net, "carol", 0x9e, keys_of(0x56));
+    let group = [4u8; 32];
+    let text: crate::call::types::RoomRef = {
+        use base64::Engine as _;
+        Arc::from(format!(
+            "group-{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(group)
+        ))
+    };
+    let node = PeerRef::new(&ckt_urn(&[6u8; 32]));
+    let members = crate::mesh::wire::call::StoreRoomMembers(s.store.clone());
+    s.store
+        .set_node_member(group, [6u8; 32], NodeStanding::Itself(member_answer()));
+    assert!(matches!(
+        members.room_member(&text, &node).await.unwrap(),
+        MemberVerdict::Member { .. }
+    ));
+    s.store.set_node_member(
+        group,
+        [6u8; 32],
+        NodeStanding::Through {
+            binding: RowId([9; 32]),
+            member: member_answer(),
+        },
+    );
+    assert!(
+        matches!(
+            members.room_member(&text, &node).await.unwrap(),
+            MemberVerdict::Member { .. }
+        ),
+        "a node seated through its owner binding is a member"
+    );
+    s.store
+        .set_node_member(group, [6u8; 32], NodeStanding::NotMember);
+    assert_eq!(
+        members.room_member(&text, &node).await.unwrap(),
+        MemberVerdict::NotMember
+    );
+    s.store.set_node_member(
+        group,
+        [6u8; 32],
+        NodeStanding::Waiting(vec![WaitKind::MissingRow(RowId([1; 32]))]),
+    );
+    assert_eq!(
+        members.room_member(&text, &node).await.unwrap(),
+        MemberVerdict::Waiting,
+        "a wait is never a refusal"
+    );
+}
+
+/// Would catch a mailbox ask answered on a guess: a room key whose record
+/// names a room, and a node standing in it, is a member; a node that does not
+/// is not; a key naming no room, a wait and an unprogrammed store are Unknown.
+#[tokio::test]
+async fn node_the_mailbox_asks_the_store_through_room_of_key_and_node_member() {
+    use crate::mesh::mailbox::Membership;
+    use crate::mesh::node::mail_membership;
+    use crate::mesh::wire::mailbox::MemberAsk;
+    use crate::store_port::{NodeStanding, WaitKind};
+    let store = MemStore::new(IdRule::Sha256);
+    let (room_key, group, node) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    let ask = MemberAsk {
+        link: crate::mesh::link::LinkHandle(1),
+        peer: PeerRef::new(&ckt_urn(&node)),
+        room: room_key,
+    };
+    // Nothing programmed: Unknown, as before.
+    assert_eq!(mail_membership(&store, &ask).await, Membership::Unknown);
+    // A key that names no room: Unknown.
+    store.set_room_of_key(room_key, None);
+    assert_eq!(mail_membership(&store, &ask).await, Membership::Unknown);
+    store.set_room_of_key(room_key, Some(group));
+    // The room is named, the node's standing not yet programmed: Unknown.
+    assert_eq!(mail_membership(&store, &ask).await, Membership::Unknown);
+    store.set_node_member(group, node, NodeStanding::NotMember);
+    assert_eq!(mail_membership(&store, &ask).await, Membership::NotMember);
+    store.set_node_member(
+        group,
+        node,
+        NodeStanding::Through {
+            binding: RowId([5; 32]),
+            member: member_answer(),
+        },
+    );
+    assert_eq!(mail_membership(&store, &ask).await, Membership::Member);
+    store.set_node_member(group, node, NodeStanding::Itself(member_answer()));
+    assert_eq!(mail_membership(&store, &ask).await, Membership::Member);
+    store.set_node_member(
+        group,
+        node,
+        NodeStanding::Waiting(vec![WaitKind::MissingRow(RowId([1; 32]))]),
+    );
+    assert_eq!(mail_membership(&store, &ask).await, Membership::Unknown);
+}

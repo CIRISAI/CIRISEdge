@@ -63,7 +63,7 @@ use super::frame::{
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
-use super::mailbox::SendOutcome;
+use super::mailbox::{Membership, SendOutcome};
 use super::metrics::Recorder;
 use super::pace::{EgressPort, PaceSink, PacerTask, PieceGate, Queued};
 use super::peer::PaceRoutes;
@@ -1902,15 +1902,45 @@ async fn mail_loop(
         };
         let now = sh.clock.now_ms();
         wire.handle(input, now);
-        // Every membership ask is answered Unknown (asked again later): nothing
-        // is announced on a guess. The mailbox's "room" is a RECIPIENT id (the
-        // thumbprint of a room key), and the store's `room_member` is asked
-        // about a room's GROUP id: two different things. What this loop lacks
-        // is the map from a room key's thumbprint to its room's group id (the
-        // key's record names its room); with it each ask becomes
-        // `room_member(group, peer)`.
+        // Each membership ask is answered from the store: the mailbox's "room"
+        // is a room KEY's thumbprint, `room_of_key` gives its group, and the
+        // link's peer (a node) stands in that group by `node_member`. Anything
+        // the store cannot say is `Unknown`, never `NotMember`: nothing is
+        // announced on a guess, and the ask is made again later.
         let asks = wire.membership_asks(now);
-        wire.answer_unknown(&asks, now);
+        for ask in asks {
+            let member = mail_membership(sh.store.as_ref(), &ask).await;
+            wire.handle(
+                MailInput::Membership {
+                    link: ask.link,
+                    room: ask.room,
+                    member,
+                },
+                sh.clock.now_ms(),
+            );
+        }
+    }
+}
+
+/// The store's word on one mailbox membership ask: is the link's peer (a node)
+/// in the room the presented room key belongs to. `Unknown` for anything the
+/// store cannot say (a room key with no held record naming a room, a wait, an
+/// unavailable read).
+pub(crate) async fn mail_membership(
+    store: &dyn crate::store_port::StorePort,
+    ask: &crate::mesh::wire::mailbox::MemberAsk,
+) -> Membership {
+    use crate::store_port::NodeStanding;
+    let Some(node) = crate::store_port::peer_thumbprint(&ask.peer) else {
+        return Membership::Unknown;
+    };
+    let Ok(Some(group)) = store.room_of_key(&ask.room).await else {
+        return Membership::Unknown;
+    };
+    match store.node_member(&group, &node).await {
+        Ok(NodeStanding::Itself(_) | NodeStanding::Through { .. }) => Membership::Member,
+        Ok(NodeStanding::NotMember) => Membership::NotMember,
+        Ok(NodeStanding::Waiting(_)) | Err(_) => Membership::Unknown,
     }
 }
 

@@ -21,9 +21,9 @@ use super::HelloSet;
 use super::{
     AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
     ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow,
-    NodeAtAnswer, NodeRoute, ObjectId, OnionRelayFacts, OwnerOutcome, Page, PeerRef, PlanStep,
-    PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RouteAnswer, RowId,
-    Statement, StatementId, StorePort, WaitKind, WriteOutcome,
+    NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OnionRelayFacts, OwnerOutcome, Page, PeerRef,
+    PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RouteAnswer,
+    RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -122,6 +122,8 @@ struct Inner {
     audience_fns: Vec<AudienceFn>,
     shows: HashMap<PeerRef, Result<MayShow, PortError>>,
     members: HashMap<([u8; 32], [u8; 32]), RoomMember>,
+    node_members: HashMap<([u8; 32], [u8; 32]), NodeStanding>,
+    key_rooms: HashMap<[u8; 32], Option<[u8; 32]>>,
     onion_relays: Option<Vec<OnionRelayFacts>>,
     onion_exits: Vec<Vec<u8>>,
     counters: Counters,
@@ -419,6 +421,8 @@ impl MemStore {
                 audience_fns: Vec::new(),
                 shows: HashMap::new(),
                 members: HashMap::new(),
+                node_members: HashMap::new(),
+                key_rooms: HashMap::new(),
                 onion_relays: None,
                 onion_exits: Vec::new(),
                 counters: Counters::default(),
@@ -707,6 +711,16 @@ impl MemStore {
         self.lock().members.insert((room, key), answer);
     }
 
+    /// Program what the store answers to `node_member` for `(room, node)`.
+    pub fn set_node_member(&self, room: [u8; 32], node: [u8; 32], answer: NodeStanding) {
+        self.lock().node_members.insert((room, node), answer);
+    }
+
+    /// Program what the store answers to `room_of_key` for `key`.
+    pub fn set_room_of_key(&self, key: [u8; 32], room: Option<[u8; 32]>) {
+        self.lock().key_rooms.insert(key, room);
+    }
+
     /// Program the onion relay set the store answers. Until set, the verb is a
     /// wait (`Unavailable`), as on the real adapter.
     pub fn set_onion_relays(&self, facts: Vec<OnionRelayFacts>) {
@@ -867,6 +881,35 @@ impl StorePort for MemStore {
             .get(&(*room, *key))
             .cloned()
             .ok_or_else(|| PortError::Unavailable("room_member not programmed".to_owned()))
+    }
+
+    async fn node_member(
+        &self,
+        room: &[u8; 32],
+        node: &[u8; 32],
+    ) -> Result<NodeStanding, PortError> {
+        // Programmed, else the node's own key as the room's member answer (the
+        // real read starts there), else a wait.
+        let g = self.lock();
+        if let Some(a) = g.node_members.get(&(*room, *node)) {
+            return Ok(a.clone());
+        }
+        match g.members.get(&(*room, *node)) {
+            Some(m @ RoomMember::Member { .. }) => Ok(NodeStanding::Itself(m.clone())),
+            Some(RoomMember::NotMember) => Ok(NodeStanding::NotMember),
+            Some(RoomMember::Waiting(w)) => Ok(NodeStanding::Waiting(w.clone())),
+            None => Err(PortError::Unavailable(
+                "node_member not programmed".to_owned(),
+            )),
+        }
+    }
+
+    async fn room_of_key(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, PortError> {
+        self.lock()
+            .key_rooms
+            .get(key)
+            .copied()
+            .ok_or_else(|| PortError::Unavailable("room_of_key not programmed".to_owned()))
     }
 
     async fn onion_relays(&self, _at_ms: i64) -> Result<Vec<OnionRelayFacts>, PortError> {

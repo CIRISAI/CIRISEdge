@@ -67,9 +67,9 @@ use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 use super::{
     AccordItem as PortAccordItem, AccordSet as PortAccordSet, AdoptItem, AdoptOutcome, Audience,
     BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders, MayReceive, MayServe, MayShow,
-    NodeAtAnswer, NodeRoute, ObjectId, Page, PeerRef, PlanStep, PortError, Published, PutOutcome,
-    ReadAnswer, RefusalName, RoomMember, RouteAnswer, RouteWait, RowId, Statement, StatementId,
-    StorePort, WaitKind, WriteOutcome,
+    NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, Page, PeerRef, PlanStep, PortError, Published,
+    PutOutcome, ReadAnswer, RefusalName, RoomMember, RouteAnswer, RouteWait, RowId, Statement,
+    StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// The most statements the engine serves in one page, less one, so a page
@@ -656,6 +656,69 @@ impl PersistStore {
     }
 }
 
+/// An engine `Member` as the port's.
+fn member_of(m: ciris_persist::ask::seats::Member) -> RoomMember {
+    use ciris_persist::ask::seats::Member;
+    match m {
+        Member::Member {
+            identity,
+            verifying_key,
+            over,
+        } => member_from(MemberReading::Member {
+            identity,
+            verifying_key,
+            over,
+        }),
+        Member::NotMember => RoomMember::NotMember,
+        Member::Waiting { lacks } => RoomMember::Waiting(
+            lacks
+                .into_iter()
+                .map(|r| WaitKind::MissingRow(RowId(r.0)))
+                .collect(),
+        ),
+    }
+}
+
+impl PersistStore {
+    /// How a node stands in a room (`ask::seats::node_member`): its own key,
+    /// or through an in-room owner binding. A wait is never a refusal.
+    pub async fn node_member_impl(
+        &self,
+        room: &[u8; 32],
+        node: &[u8; 32],
+    ) -> Result<NodeStanding, PortError> {
+        use ciris_persist::ask::seats::{node_member, AskError, NodeStanding as Ns};
+        let dir = self.dir();
+        match node_member(dir.as_ref(), room, *node).await {
+            Ok(Ns::Itself(m)) => Ok(NodeStanding::Itself(member_of(m))),
+            Ok(Ns::Through { binding, member }) => Ok(NodeStanding::Through {
+                binding: RowId(binding.0),
+                member: member_of(member),
+            }),
+            Ok(Ns::NotMember) => Ok(NodeStanding::NotMember),
+            Ok(Ns::Waiting { lacks }) => Ok(NodeStanding::Waiting(
+                lacks
+                    .into_iter()
+                    .map(|r| WaitKind::MissingRow(RowId(r.0)))
+                    .collect(),
+            )),
+            Err(AskError::Directory(d)) => Err(port_error(&d)),
+            Err(other) => Err(PortError::Unavailable(format!("node_member: {other}"))),
+        }
+    }
+
+    /// The room a room key is in (`ask::seats::room_of_key`).
+    pub async fn room_of_key_impl(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, PortError> {
+        use ciris_persist::ask::seats::{room_of_key, AskError};
+        let dir = self.dir();
+        match room_of_key(dir.as_ref(), *key).await {
+            Ok(g) => Ok(g),
+            Err(AskError::Directory(d)) => Err(port_error(&d)),
+            Err(other) => Err(PortError::Unavailable(format!("room_of_key: {other}"))),
+        }
+    }
+}
+
 /// What the genesis door's answer is. `Admitted` only when the engine PLACED
 /// a bundle (Verify read it Valid). An `Ok` that placed nothing is not an
 /// admission: the first bundle not placed is a wait when it waits on a row
@@ -1114,6 +1177,18 @@ impl StorePort for PersistStore {
 
     async fn room_member(&self, room: &[u8; 32], key: &[u8; 32]) -> Result<RoomMember, PortError> {
         self.room_member_impl(room, key).await
+    }
+
+    async fn node_member(
+        &self,
+        room: &[u8; 32],
+        node: &[u8; 32],
+    ) -> Result<NodeStanding, PortError> {
+        self.node_member_impl(room, node).await
+    }
+
+    async fn room_of_key(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, PortError> {
+        self.room_of_key_impl(key).await
     }
 
     async fn may_receive_many(

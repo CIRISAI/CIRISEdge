@@ -192,7 +192,7 @@ pub trait RoomMembers: Send + Sync + 'static {
 }
 
 /// The call's membership answer, read from the node's own store
-/// (`StorePort::room_member`): the room is a `group-...` text, the peer an
+/// (`StorePort::node_member`): the room is a `group-...` text, the peer an
 /// identity reference whose thumbprint is the key asked about. Anything the
 /// store cannot say, or a room or peer that does not name a group or key, is a
 /// wait, never "not a member".
@@ -205,13 +205,21 @@ impl RoomMembers for StoreRoomMembers {
         room: &RoomRef,
         peer: &PeerRef,
     ) -> Result<MemberVerdict, PortError> {
-        use crate::store_port::{peer_thumbprint, room_group_id, RoomMember};
+        use crate::store_port::{peer_thumbprint, room_group_id, NodeStanding, RoomMember};
         let (Some(group), Some(key)) = (room_group_id(room), peer_thumbprint(peer)) else {
             return Err(PortError::Unavailable(
-                "room_member: the room or the peer names no group or key".to_owned(),
+                "node_member: the room or the peer names no group or key".to_owned(),
             ));
         };
-        Ok(match self.0.room_member(&group, &key).await? {
+        // A NODE's standing: its own key, or an in-room owner binding to a
+        // member room key. A private room's members are room keys, so the
+        // node's key alone answers NotMember there.
+        let member = match self.0.node_member(&group, &key).await? {
+            NodeStanding::Itself(m) | NodeStanding::Through { member: m, .. } => m,
+            NodeStanding::NotMember => return Ok(MemberVerdict::NotMember),
+            NodeStanding::Waiting(_) => return Ok(MemberVerdict::Waiting),
+        };
+        Ok(match member {
             RoomMember::Member {
                 verifying_key,
                 over,
@@ -496,13 +504,30 @@ struct StoreAsker {
 impl MemberAsker for StoreAsker {
     fn ask(&self, publisher: PeerRef, reply: MemberReply) {
         let (members, room) = (Arc::clone(&self.members), self.room.clone());
-        let ix = lock(&self.roster).index_of(&publisher);
+        let (ix, roster_key) = {
+            let r = lock(&self.roster);
+            (
+                r.index_of(&publisher),
+                r.members
+                    .iter()
+                    .find(|m| m.peer == publisher)
+                    .map(|m| (*m.key).clone()),
+            )
+        };
         tokio::spawn(async move {
             let answer = match members.room_member(&room, &publisher).await {
                 Ok(MemberVerdict::Member {
                     key,
                     roster_version,
-                }) => match (ix, CompositePublicKey::from_bytes(&key)) {
+                }) => match (
+                    ix,
+                    // The key that signs the publisher's binding is the one the
+                    // roster names for it: in a private room the store's key is
+                    // the room key that seats the node, not the node's own.
+                    roster_key
+                        .ok_or(())
+                        .or_else(|()| CompositePublicKey::from_bytes(&key)),
+                ) {
                     (Some(ix), Ok(key)) => MemberAnswer::Member {
                         ix,
                         key: Box::new(key),

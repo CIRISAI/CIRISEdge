@@ -318,12 +318,16 @@ async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping
     // The identity link stayed shaped; the call used the standing the room gave.
     assert_eq!(cast.meshes[0].shaped_links(), 1);
     let t = cast.meshes[0].metrics_totals();
+    // The end that dialled the media link read its standing off the call's
+    // roster; which end dials is the link layer's tie-break.
+    let t1 = cast.meshes[1].metrics_totals();
     assert!(
-        t.get("mesh_media_standing_room_member")
+        [&t, &t1].iter().any(|x| x
+            .get("mesh_media_standing_room_member")
             .copied()
             .unwrap_or(0)
-            >= 1,
-        "{t:?}"
+            >= 1),
+        "{t:?} {t1:?}"
     );
     assert_eq!(t.get("mesh_media_fallback_identity"), None, "{t:?}");
     assert_eq!(t.get("mesh_wire_shape_never_shaped"), None, "{t:?}");

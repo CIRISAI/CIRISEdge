@@ -261,6 +261,26 @@ pub enum RoomMember {
     Waiting(Vec<WaitKind>),
 }
 
+/// The port's answer to "does this NODE stand in this room": its own key is a
+/// member, or an in-room owner binding of the node is authored by a member room
+/// key. A wait is never "not a member".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeStanding {
+    /// The node's own key is a member (`RoomMember::Member`).
+    Itself(RoomMember),
+    /// The node is owned in-room by a member room key.
+    Through {
+        /// The concluded owner binding of the node.
+        binding: RowId,
+        /// The room key's answer (`RoomMember::Member`).
+        member: RoomMember,
+    },
+    /// Neither.
+    NotMember,
+    /// Waiting on rows; never read as "not a member".
+    Waiting(Vec<WaitKind>),
+}
+
 /// The 32-byte key thumbprint inside an identity reference
 /// (`urn:ietf:params:oauth:ckt:sha-256:` plus the base64url of the
 /// thumbprint). Never made up from other text: anything else is `None`.
@@ -896,6 +916,31 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = (room, key);
         Err(PortError::Unavailable(
             "room_member not provided".to_owned(),
+        ))
+    }
+
+    /// **Does this NODE stand in this room, and through which key?** Its own
+    /// key is a member, or a concluded in-room owner binding of the node is
+    /// authored by a member room key (a private room). `room` is the 32-byte
+    /// group id, `node` the node key's thumbprint. A wait is never "not a
+    /// member". The default answers `Unavailable` (a wait).
+    async fn node_member(
+        &self,
+        room: &[u8; 32],
+        node: &[u8; 32],
+    ) -> Result<NodeStanding, PortError> {
+        let _ = (room, node);
+        Err(PortError::Unavailable(
+            "node_member not provided".to_owned(),
+        ))
+    }
+
+    /// **The room a room key is in**: the room its held key record names, or
+    /// `None` when none does. The default answers `Unavailable` (a wait).
+    async fn room_of_key(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, PortError> {
+        let _ = key;
+        Err(PortError::Unavailable(
+            "room_of_key not provided".to_owned(),
         ))
     }
 
