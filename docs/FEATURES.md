@@ -1,6 +1,6 @@
 # CIRIS Edge 47.0.1: the features it has, and where each stands
 
-Read from the code of the 47.0.1 integration tree `643cd480` (`int/47.0.1-build`), 2026-12-01.
+Read from the code of the 47.0.1 integration tree `8cd839c2` (`int/47.0.1-build`), 2026-12-01, with the bulk sender merged; its gate is not yet green (see the release notes).
 47.0.0 is tagged at `ad0b2103`; 47.0.1 is not tagged yet. Every state below was decided by
 reading that code, not from earlier reports. Where a state changed since 47.0.0 the row says
 "(47.0.1)". No test was run for this document; that a named test passes is not verified here.
@@ -62,7 +62,7 @@ Each feature gives its module path and one test that witnesses it.
 | 5 | Rooms and chat keys | 5 | 3 | 1 | 1 |
 | 6 | Sealed envelopes and the mailbox | 3 | 3 | 0 | 0 |
 | 7 | Calls | 9 | 8 | 0 | 1 |
-| 8 | Traffic shaping and privacy | 8 | 4 | 1 | 3 |
+| 8 | Traffic shaping and privacy | 8 | 6 | 0 | 2 |
 | 9 | NAT traversal and direct links | 2 | 1 | 1 | 0 |
 | 10 | Files and large content | 4 | 3 | 0 | 1 |
 | 11 | Hidden groups | 1 | 1 | 0 | 0 |
@@ -71,7 +71,7 @@ Each feature gives its module path and one test that witnesses it.
 | 14 | Telemetry | 6 | 3 | 1 | 2 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **104** | **77** | **6** | **21** |
+| | **All** | **104** | **79** | **5** | **20** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -209,8 +209,8 @@ witness exercises it; its witnesses are the wire's own tests.
 | 8.4 | The anonymous tier's cores: the `outfox-xwing-v1` packet (build, peel, both known answers), the hop key in edge's custody, the layer deal with its floor of three, liveness, the `CONP` carriage budget, the relay step with its replay bound | DRIVEN when configured (as a relay) | `src/onion/`, `src/mesh/wire/onion.rs`, `formal/onion_layers/` | `kat_outfox_xwing_v1`, `node_a_payload_crosses_three_relays_over_shaped_links_and_arrives`, `peer_a_bare_onion_frame_is_handed_to_the_onion_wire_and_the_link_stays_up` |
 | 8.5 | Anonymous mode's availability answer: listed, and refused below the floor with the fixed string and the per-layer counts | DRIVEN when configured (`MeshHandle::onion_tier`, `onion_enable_anonymous`) | `src/mesh/onion_status.rs` | `node_with_two_relays_in_a_layer_nothing_is_sent_and_the_refusal_carries_the_counts` |
 | 8.6 | Sending through the tier; an anonymous identity; mailbox deposit and fetch; a body over one packet (8,174 bytes) | ABSENT | | |
-| 8.7 | The plane a row rides is the kernel's rule (`planes::plane` through persist's re-export, `store_port::plane::row_plane`): the shaper is handed each row's family and whole size, and a row a link can never carry is refused by name (`mesh_plane_refused_too_large`, `mesh_plane_refused_frame_limit`) with the sender's answers capped per link and row (`mesh_row_refused_capped`). Off in production (`node::ROW_FACTS_LIVE = false`) until 8.8 exists; with it off every row rides the contact lane as in 47.0.0 (47.0.1) | BUILT | `src/store_port/plane.rs`, `src/mesh/wire/shaper.rs`, `src/mesh/node.rs` | `the_kernels_plane_for_every_family_shaping_and_size_and_where_it_left_the_old_rule`, `node_a_row_over_the_shaped_only_limit_is_refused_by_name_and_the_session_continues` |
-| 8.8 | Replication on the bulk plane: a second session per offering peer on the media link, agreed before use, so files and large rows leave the shaped link (in progress on `s47/bulk-sender`, under the Constitution's ruling of 2026-12-01; not in this tree) | ABSENT | | |
+| 8.7 | The plane a row rides is the kernel's rule (`planes::plane` through persist's re-export, `store_port::plane::row_plane`): the shaper is handed each row's family and size; on (`ROW_FACTS_LIVE`) for offering pairs with the bulk agreement. A file over 16 KiB by whole size never crosses a shaped link (`mesh_shape_file_too_large`); a row a link can never carry is refused by name (`mesh_plane_refused_*`, `mesh_row_refused_capped`) (47.0.1) | DRIVEN | `src/store_port/plane.rs`, `src/mesh/wire/shaper.rs`, `src/mesh/node.rs` | `the_kernels_plane_for_every_family_shaping_and_size_and_where_it_left_the_old_rule`, `node_with_no_bulk_link_a_small_file_rides_shaped_and_a_large_one_is_refused_by_name` |
+| 8.8 | Replication and file bytes on the bulk plane: between two offering nodes a `BULK` request (agreed before use; a shaped-only node refuses it `bulk_refused_shaped_only`, link up) opens a second replication session on the media link; chat, file rows, file bytes, stream heads, delivery acks and rows over 64 KiB ride it, a call shares it, and a dropped bulk link hands its rows back to the identity session without loss (`BULK_REPL_LIVE`, on) (47.0.1) | DRIVEN | `src/mesh/bulk.rs`, `src/mesh/node.rs`, `src/mesh/peer.rs`, `src/mesh/wire/blob.rs` | `node_an_inline_file_moves_end_to_end_over_the_bulk_link`, `persist_adapter_an_inline_file_moves_between_two_offering_nodes`, `node_a_shaped_only_node_refuses_the_bulk_statement_by_name_and_the_link_stays` |
 
 ## 9. NAT traversal and direct links
 
@@ -310,7 +310,7 @@ Each checked against the code at `643cd480` unless it says "per persist".
 - A contact-code dial does not yet check the dialled node's owner rows: the anchor's owner-row step (`on_owner_rows`) is not called by the runtime.
 - A stalled direct link is not handed back to the relay by the direct core: the layer's stall guard closes it (close reason `StallGuard`) and the dial policy redials.
 - A sealed envelope to a room's members is one envelope per member key, and the mailbox's bounds apply to each: at most 64 outstanding sends per node, 20 envelopes per minute per attributed link (4 per stranger link), at most 4 carriers per room body. A host sending to a large room must pace; room chat itself is replicated rows and is not affected.
-- A call rides its own unshaped media link beside the identity link (one link per peer and plane; `mesh_media_*` counters). Chat, files and other bulk rows do not yet move to that link: between two nodes that agreed shaping they ride the shaped identity link, where the Constitution puts them on the unshaped link unless one end is shaped-only, and a file over 64 KiB never crosses a shaped link. The rule is the kernel's and the shaper now gets each row's family and size (8.7), but it is switched off until the bulk sender (8.8) exists.
+- Between two offering nodes a call, chat, files and other bulk rows share the one unshaped media link once both ends agree `BULK` (8.8); a host must configure a request signer for the agreement, or the pair stays on the shaped link (`mesh_bulk_probe_failed`). A non-file row over 64 KiB still rides the identity session until persist's feed item carries a row size. A file pull whose bulk link drops mid-transfer parks on the shaped link (refused by name) and is not resumed.
 - A call or live stream in a public room is refused (`call_room_has_no_key`) by rule until CIRISConstitution#245 closes: it waits on public-room moderation and a moderator's sign-off and presence for the stream. Private-room calls are unaffected.
 - A call's media link opens on standing. Where the store's `may_show_address` answers, it rules. Otherwise the running call's roster, which the host supplies, gives it at both ends: a peer on the roster is dialled and its open is kept; a peer not on it is not dialled (`mesh_media_no_standing`) and its open is refused (`mesh_media_refused_not_on_roster`). A link no call takes is closed when idle. A shaped identity link never carries a call.
 - Edge's default membership check for a call's stream bindings and its join gate (`StoreRoomMembers`, used when the host supplies no membership port) ask the store for a node's standing (`node_member`): its own seat, or an in-room owner binding to a member. The key that verifies a publisher's binding is the one the host's roster names for it. Edge's real-store test of this uses a community room; a private room on two real stores is proven only by the server's suite.
@@ -323,8 +323,7 @@ Each checked against the code at `643cd480` unless it says "per persist".
 - No binary form exists yet for mailbox deposit and fetch (`onion_mailbox_unspecified`), a body over one packet (`onion_body_too_large`), the route blob's row, or liveness evidence other than a completed shaped handshake.
 - With shaping on, a frame too large for the cell plane is not sent on the shaped link (`mesh_shape_frame_too_large`).
 - Shaping referral rows are not built (`mesh_shape_referral_skipped`).
-- With shaping on, every row rides the contact lane while `ROW_FACTS_LIVE` is off (8.7).
-- Between two nodes that both shape (an offering pair), a file's blob bytes have no path: the shaped link refuses blob frames by name (`Carriage::Never`) and the media link carries calls only. A person on two shaping nodes sees the file row arrive and its bytes not. This holds for 47.0.x until the bulk link carries them. File rows of 64 KiB or less cross the shaped link; larger file rows are refused by name (in 47.0.0 they were dropped silently and re-wanted in a loop, a known bug of that tag).
+- On a shaped-only link no file's bytes cross (the shaped tier carries rows only): a file over 16 KiB ends `mesh_shape_file_too_large`, a smaller one `mesh_blob_on_shaped_link`, until persist's in-row `bytes` member lets a file of at most 16 KiB arrive inside its row (47.0.2). Toward an offering peer whose `BULK` agreement is still pending a small-file pull waits; one that declined ends by name. In 47.0.0 file bytes had no path between two shaping nodes at all.
 - The wire has no final "never on this link" answer to a want: a row a link cannot carry is answered with a `Miss`, the receiver's re-wants back off to its maximum retry, and the sender stops answering after five per link and row (`mesh_row_refused_capped`). A final form needs a wire decision.
 - Two unannounced nodes that hold nothing of each other never key, by design (an unannounced node sends no plain Hello). Each end names the cause and holds the other (1.19). The hold is a derived reading of CC 5.3.3.10 step 6 and CC 5.4.6, recorded as a gap with the Constitution's authors. An announced peer silent for one bring-up (for example its hello set not encodable yet) is held too, and is dialled again on its next announce after the delay. Whether the dialled end may close at once rather than at the deadline is a recorded gap; it closes at the deadline.
 - The dial policy's and stranger admission's own wake times are not served by their drivers; both are ticked (every 100 ms and 250 ms), so a timer there fires up to one tick late.
