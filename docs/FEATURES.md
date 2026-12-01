@@ -176,7 +176,7 @@ witness exercises it; its witnesses are the wire's own tests.
 
 | # | Feature | State | Module | Witness |
 |---|---|---|---|---|
-| 6.1 | Sealed envelope frames `CSEV`, `CSEA`, `CSER`; lifetime at most 7,200 s, at most 16 KiB, 2 hops | DRIVEN | `src/mesh/frame.rs` | `sealed_frames_refuse_every_out_of_range_field` |
+| 6.1 | Sealed envelope frames `CSEV`, `CSEA`, `CSER`; lifetime at most 7,200 s, at most 48 KiB, 2 hops | DRIVEN | `src/mesh/frame.rs` | `sealed_frames_refuse_every_out_of_range_field` |
 | 6.2 | The mailbox: `send_sealed`, `set_identity_recipients`, `set_room_recipients`; an owned node holds mail for others unless `mail_opt_out` | DRIVEN | `src/mesh/mailbox.rs`, `src/mesh/wire/mailbox.rs` | `node_a_sealed_envelope_goes_through_the_mailbox_and_is_delivered_once` |
 | 6.3 | Room-key recipient ids announced only to member links (CIRISEdge#1058) | DRIVEN | `src/mesh/wire/mailbox.rs` | `a_room_is_announced_only_after_a_member_answer_and_asks_are_not_repeated` |
 

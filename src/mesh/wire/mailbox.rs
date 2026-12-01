@@ -81,7 +81,7 @@
 //!     binding for this node (it is not `announced`: an unowned announced node
 //!     serves the pairing plane only and holds no mail). Build the wire with
 //!     `MailWire::for_node(cfg.owned, cfg.mail_opt_out, sender_of, host)`. For
-//!     an owned node relay and mailbox are ON (7,200 s, 16 KiB, 2 hops,
+//!     an owned node relay and mailbox are ON (7,200 s, 48 KiB, 2 hops,
 //!     refuse-new when full); the opt-out turns the mailbox off. `MeshHandle`
 //!     gains `send_sealed(id, recipient, ttl_s, scope, bytes)`,
 //!     `set_identity_recipients(Vec<[u8; 32]>)`; both write `MailInput`s to the
