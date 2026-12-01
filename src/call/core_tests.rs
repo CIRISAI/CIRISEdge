@@ -222,7 +222,13 @@ impl Net {
         for (x, y) in [(a, b), (b, a)] {
             self.nodes[x].tx.remove(&y);
             let m = self.ix_of(y);
-            self.input(x, CoreIn::LinkDown(m));
+            self.input(
+                x,
+                CoreIn::LinkDown {
+                    m,
+                    link: LinkId(y as u64),
+                },
+            );
         }
     }
 
