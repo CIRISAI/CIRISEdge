@@ -1900,4 +1900,7 @@ mod blobs;
 pub(crate) mod live_blobs;
 
 #[cfg(test)]
+mod live_private;
+
+#[cfg(test)]
 pub(crate) mod live_tests;
