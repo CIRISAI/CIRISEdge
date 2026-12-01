@@ -1912,12 +1912,13 @@ async fn node_rows_withheld_from_a_peer_are_sent_when_a_membership_row_widens_it
     }
     put(&a, &ma, b"room-row-1").await;
     put(&a, &ma, b"room-row-2").await;
+    // The node's own route row is withheld too: wait for it and both rows.
     eventually("a withheld both rows", || async {
         ma.metrics_totals()
             .get("mesh_advertise_withheld")
             .copied()
             .unwrap_or(0)
-            >= 2
+            >= 3
     })
     .await;
     assert!(!holds(&b, b"room-row-1").await && !holds(&b, b"room-row-2").await);
@@ -1943,6 +1944,84 @@ async fn node_rows_withheld_from_a_peer_are_sent_when_a_membership_row_widens_it
         "{m:?}"
     );
     assert!(ma.knows_peer(&b.me), "the link was never dropped");
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a re-ask that only a new class 0 or 1 feed item can start: here
+/// the audience widens on A with NO new row at all (a further voice on a held
+/// statement concluding looks like this), and the host's `store_changed`
+/// wake alone must send the withheld rows. The repeating pass is an hour away.
+#[tokio::test]
+async fn node_a_wake_alone_sends_rows_withheld_when_the_audience_widens_with_no_new_row() {
+    let net = MemNet::new(12);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    let withheld = |m: &MeshHandle| {
+        m.metrics_totals()
+            .get("mesh_advertise_withheld")
+            .copied()
+            .unwrap_or(0)
+    };
+    learn(&a, &b);
+    learn(&b, &a);
+    let slow = ReplicateConfig {
+        readvertise_ms: 3_600_000,
+        readvertise_max_ms: 3_600_000,
+        reask_min_interval_ms: 50,
+        ..fast()
+    };
+    let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
+    ca.driver = driver_cfg(20, slow.clone());
+    let mut cb = config(&b, b.layer.clone(), vec![]);
+    cb.driver = driver_cfg(20, slow);
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+
+    // Only the node's own route row is withheld so far: wait for it, so the
+    // count after the put is the flip row's.
+    eventually("a withheld its route row", || async { withheld(&ma) >= 1 }).await;
+    let only_a: BTreeSet<PeerRef> = [a.me.clone()].into_iter().collect();
+    let (_, row) = a.store.ids_for(b"flip-row").unwrap();
+    a.store.set_audience(row, Audience::Keys(only_a));
+    put(&a, &ma, b"flip-row").await;
+    eventually("a withheld the flip row", || async { withheld(&ma) >= 2 }).await;
+    assert!(!holds(&b, b"flip-row").await);
+    let windows = |m: &MeshHandle| {
+        m.metrics_totals()
+            .get("mesh_accord_window_opened")
+            .copied()
+            .unwrap_or(0)
+    };
+    let links_before = windows(&ma);
+
+    // The answer flips to Yes; the only signal is the host's wake.
+    let both: BTreeSet<PeerRef> = [a.me.clone(), b.me.clone()].into_iter().collect();
+    a.store.set_audience(row, Audience::Keys(both));
+    ma.store_changed();
+    for _ in 0..600 {
+        if holds(&b, b"flip-row").await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        holds(&b, b"flip-row").await,
+        "b never held the row: {:?}",
+        ma.metrics_totals()
+    );
+    // On the same link only the re-ask can have sent it (a new link walks the
+    // feed afresh and would send it without one).
+    let m = ma.metrics_totals();
+    if windows(&ma) == links_before {
+        assert!(
+            m.get("mesh_advertise_reask_yes").copied().unwrap_or(0) >= 1,
+            "{m:?}"
+        );
+    }
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
