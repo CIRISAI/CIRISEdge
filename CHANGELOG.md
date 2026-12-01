@@ -2,6 +2,40 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.0.1
+
+**Not tagged yet.** 47.0.1 follows 47.0.0 on the same wire; a 47.0.1 node talks to a 47.0.0
+node. Server 0.6.0 releases on it, with persist 62.0.3 when that is tagged (47.0.1 is on
+persist v62.0.2 until then).
+
+### Added
+- **A dial that cannot key is named and held.** A bring-up deadline names its cause at each
+  end, whoever closes the link first: `mesh_peer_handshake_timeout_no_route` at a dialler that
+  holds no route and got no Hello, `mesh_peer_handshake_timeout_dialler_silent` at a dialled end
+  that saw the link open and nothing more. `mesh_peer_handshake_timeout` is still the close
+  token. A destination whose dial ended with no anchor is held: it is not redialled on a
+  timer, only by an announce heard after a delay that starts at 60 s and doubles to 1 h, or at
+  once when the host asks for it, a route or key record for it lands, or a link to it is
+  attributed (`mesh_node_dial_held_no_anchor`, `mesh_node_dial_held_released`). This is a
+  derived reading of CC 5.3.3.10 step 6 and CC 5.4.6, recorded as a gap with the Constitution's
+  authors. Debug lines say why a dial started and when a link comes up or is keyed; they carry
+  no destination, address or key.
+- **The shaper is handed each row's family and size**, so the kernel's plane rule can run on
+  real rows. It is off (`node::ROW_FACTS_LIVE = false`) until replication on the bulk plane
+  exists; with it off every row rides as in 47.0.0.
+
+### Fixed
+- **The replication driver sleeps to its session's wake time.** A re-ask held back by its
+  interval waited for the next periodic tick (250 ms in production, 60 s in one test).
+- **A row too large for a shaped link is refused by name** (`mesh_plane_refused_frame_limit`)
+  instead of being dropped silently and re-wanted without end; the sender stops answering
+  after five wants per link and row (`mesh_row_refused_capped`).
+
+### Known limits
+- Replication on the bulk plane (files and large rows on the media link between offering
+  peers) is in progress under the Constitution's ruling of 2026-12-01 and is not in 47.0.1 yet.
+- See `docs/FEATURES.md` "Known limits" for the full list.
+
 ## 47.0.0
 
 **47 is a clean mesh: no JSON and no JCS between nodes, and a signed row is opaque bytes the

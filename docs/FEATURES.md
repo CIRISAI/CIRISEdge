@@ -1,8 +1,9 @@
-# CIRIS Edge 47.0.0: the features it has, and where each stands
+# CIRIS Edge 47.0.1: the features it has, and where each stands
 
-Read from the code of the published candidate `ae8f53ac` (`int/47.0`), 2026-11-30. Every state
-below was decided by reading that code, not from earlier reports. No test was run for this
-document; that a named test passes is not verified here.
+Read from the code of the 47.0.1 integration tree `643cd480` (`int/47.0.1-build`), 2026-12-01.
+47.0.0 is tagged at `ad0b2103`; 47.0.1 is not tagged yet. Every state below was decided by
+reading that code, not from earlier reports. Where a state changed since 47.0.0 the row says
+"(47.0.1)". No test was run for this document; that a named test passes is not verified here.
 
 ## Read this first
 
@@ -18,8 +19,10 @@ document; that a named test passes is not verified here.
 - **What the persist adapter serves**: the row verbs (`put`, `apply`, `get`, `has`,
   `statements_of`, `since`, `held_reason`, `id_of`, `apply_object`), the audience check
   (`may_receive`, and `may_receive_many` in one read per feed page), the route reads
-  (`node_route`, `node_at`, `routes_changed_since`), `accord_set`, and the blob verbs for inline
-  files. It answers `Unavailable` for `may_show_address`, `audience`, `holders_of`, `owed_blobs`
+  (`node_route`, `node_at`, `routes_changed_since`), the seat reads (`room_member`, `node_member`,
+  `room_of_key`), `accord_set`, and the blob verbs for inline files. Each feed item carries the
+  row's family as persist names it (`FeedItem.family`, persist 62.0.2); edge reads no family off
+  a row. It answers `Unavailable` for `may_show_address`, `audience`, `holders_of`, `owed_blobs`
   and `received_by`, and leaves `since_class`, `admit_dialled_hello`, `record_dial_hints` and
   `admit_contact_owner` at their trait defaults, which answer `Unavailable`. So on the real
   store chunked files, the direct-link standing check, the contact-code dial and the per-class
@@ -52,14 +55,14 @@ Each feature gives its module path and one test that witnesses it.
 
 | # | Group | Features | DRIVEN | BUILT | ABSENT |
 |---|---|---|---|---|---|
-| 1 | Links and transport | 18 | 16 | 1 | 1 |
+| 1 | Links and transport | 19 | 17 | 1 | 1 |
 | 2 | Link security | 9 | 9 | 0 | 0 |
 | 3 | First contact and device join | 8 | 6 | 0 | 2 |
 | 4 | Rows: carriage and replication | 13 | 12 | 0 | 1 |
 | 5 | Rooms and chat keys | 5 | 3 | 1 | 1 |
 | 6 | Sealed envelopes and the mailbox | 3 | 3 | 0 | 0 |
 | 7 | Calls | 9 | 8 | 0 | 1 |
-| 8 | Traffic shaping and privacy | 6 | 4 | 0 | 2 |
+| 8 | Traffic shaping and privacy | 8 | 4 | 1 | 3 |
 | 9 | NAT traversal and direct links | 2 | 1 | 1 | 0 |
 | 10 | Files and large content | 4 | 3 | 0 | 1 |
 | 11 | Hidden groups | 1 | 1 | 0 | 0 |
@@ -68,7 +71,7 @@ Each feature gives its module path and one test that witnesses it.
 | 14 | Telemetry | 6 | 3 | 1 | 2 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **101** | **76** | **5** | **20** |
+| | **All** | **104** | **77** | **6** | **21** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -109,6 +112,7 @@ feature `transport-reticulum`. There is no per-interface feature and no packet-r
 | 1.16 | A path change resends and re-reads the part size; `path_of` in the link stream | DRIVEN | `src/mesh/peer.rs`, `src/mesh/node.rs` | `peer_a_path_changed_send_is_sent_again_and_the_link_comes_up` |
 | 1.17 | Suspend and resume (the carried 46 core) | BUILT | `src/transport/lifecycle.rs` | `a_guarded_send_is_refused_and_an_in_flight_one_cancelled` |
 | 1.18 | Forward admission and roster-relay ordering | ABSENT | | |
+| 1.19 | A dial that cannot key is named and held (47.0.1): a bring-up deadline names its cause at each end whoever closes first (`mesh_peer_handshake_timeout_no_route`, `_dialler_silent`); a destination whose dial ended with no anchor is not redialled on a timer, only by an announce heard after a delay of 60 s doubling to 1 h, or at once when the host asks, a route or key record for it lands, or a link to it is attributed (`mesh_node_dial_held_no_anchor`, `mesh_node_dial_held_released`); debug lines say why a dial started, with no destination, address or key | DRIVEN | `src/mesh/dialer.rs`, `src/mesh/peer.rs`, `src/mesh/node.rs` | `node_a_held_stranger_is_dialled_again_only_by_an_announce_after_its_delay`, `node_a_cause_is_counted_when_the_far_end_closes_first`, `node_first_contact_with_an_announced_node_keys_and_holds_nothing` |
 
 ## 2. Link security
 
@@ -147,15 +151,15 @@ the runtime (see Known limits).
 |---|---|---|---|---|
 | 4.1 | The store port (34 verbs, bytes and ids) | DRIVEN | `src/store_port.rs` | `store_port_bytes_put_are_the_bytes_got` |
 | 4.2 | The in-memory store (`MemStore`); test and `mesh-harness` builds only | DRIVEN | `src/store_port/mem.rs` | `store_port_may_receive_follows_the_audience_and_a_narrowing_changes_it` |
-| 4.3 | The persist adapter (14 of 34 verbs served) | DRIVEN | `src/store_port/persist.rs` | `node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh` |
+| 4.3 | The persist adapter (the verbs listed under "Read this first") | DRIVEN | `src/store_port/persist.rs` | `node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh` |
 | 4.4 | Binary frames; a statement may be 1 MiB plus 16 KiB | DRIVEN | `src/mesh/frame.rs` | `the_statement_bound_is_one_mib_plus_sixteen_kib` |
 | 4.5 | The replication exchange | DRIVEN | `src/mesh/replicate.rs` | `two_stores_with_disjoint_rows_converge_to_the_union` |
-| 4.6 | The replication driver | DRIVEN | `src/mesh/driver.rs` | `two_peers_blocked_on_each_other_with_capacity_one_channels_do_not_deadlock` |
+| 4.6 | The replication driver; it sleeps to the session's own wake time, so a re-ask held back by its interval is asked when the interval ends, not at the next tick (47.0.1) | DRIVEN | `src/mesh/driver.rs` | `two_peers_blocked_on_each_other_with_capacity_one_channels_do_not_deadlock`, `a_change_inside_the_reask_interval_is_asked_when_the_interval_ends` |
 | 4.7 | Rows carried as opaque bytes | DRIVEN | `src/mesh/replicate.rs` | `bytes_applied_at_the_receiver_equal_bytes_put_at_the_sender_for_a_64_kib_row` |
 | 4.8 | The store decides who may have a row | DRIVEN | `src/mesh/replicate.rs` | `a_row_outside_the_audience_is_never_named_and_a_narrowed_one_is_a_miss` |
 | 4.9 | A wait is retried, never booked as a refusal (the adapter maps engine waits to `Waiting`) | DRIVEN | `src/mesh/replicate.rs`, `src/store_port/persist.rs` | `a_held_row_is_kept_not_booked_and_admitted_when_its_dependency_arrives` |
 | 4.10 | Class 0 first (identity and trust); on the real store, within each page, because the per-class feed is not served | DRIVEN | `src/mesh/replicate.rs` | `a_store_without_a_class_feed_falls_back_asks_once_per_pass_and_still_converges` |
-| 4.11 | Three nodes converge; a dropped link is redialled | DRIVEN | `src/mesh/node.rs` | `node_three_nodes_rows_audiences_and_held_rows_converge_without_refusals` |
+| 4.11 | Three nodes converge; a dropped link is redialled; crossed dials leave one live replication session per end | DRIVEN | `src/mesh/node.rs` | `node_three_nodes_rows_audiences_and_held_rows_converge_without_refusals`, `node_crossed_dials_leave_one_live_session_per_end_and_rows_cross` |
 | 4.12 | Replication back-pressure | DRIVEN | `src/mesh/replicate.rs` | `with_in_flight_capped_at_two_and_fifty_rows_all_arrive_and_never_more_than_two_fly` |
 | 4.13 | Replication by request, required first, no superseded rows unasked (CIRISEdge#1041) | ABSENT | | |
 
@@ -205,6 +209,8 @@ witness exercises it; its witnesses are the wire's own tests.
 | 8.4 | The anonymous tier's cores: the `outfox-xwing-v1` packet (build, peel, both known answers), the hop key in edge's custody, the layer deal with its floor of three, liveness, the `CONP` carriage budget, the relay step with its replay bound | DRIVEN when configured (as a relay) | `src/onion/`, `src/mesh/wire/onion.rs`, `formal/onion_layers/` | `kat_outfox_xwing_v1`, `node_a_payload_crosses_three_relays_over_shaped_links_and_arrives`, `peer_a_bare_onion_frame_is_handed_to_the_onion_wire_and_the_link_stays_up` |
 | 8.5 | Anonymous mode's availability answer: listed, and refused below the floor with the fixed string and the per-layer counts | DRIVEN when configured (`MeshHandle::onion_tier`, `onion_enable_anonymous`) | `src/mesh/onion_status.rs` | `node_with_two_relays_in_a_layer_nothing_is_sent_and_the_refusal_carries_the_counts` |
 | 8.6 | Sending through the tier; an anonymous identity; mailbox deposit and fetch; a body over one packet (8,174 bytes) | ABSENT | | |
+| 8.7 | The plane a row rides is the kernel's rule (`planes::plane` through persist's re-export, `store_port::plane::row_plane`): the shaper is handed each row's family and whole size, and a row a link can never carry is refused by name (`mesh_plane_refused_too_large`, `mesh_plane_refused_frame_limit`) with the sender's answers capped per link and row (`mesh_row_refused_capped`). Off in production (`node::ROW_FACTS_LIVE = false`) until 8.8 exists; with it off every row rides the contact lane as in 47.0.0 (47.0.1) | BUILT | `src/store_port/plane.rs`, `src/mesh/wire/shaper.rs`, `src/mesh/node.rs` | `the_kernels_plane_for_every_family_shaping_and_size_and_where_it_left_the_old_rule`, `node_a_row_over_the_shaped_only_limit_is_refused_by_name_and_the_session_continues` |
+| 8.8 | Replication on the bulk plane: a second session per offering peer on the media link, agreed before use, so files and large rows leave the shaped link (in progress on `s47/bulk-sender`, under the Constitution's ruling of 2026-12-01; not in this tree) | ABSENT | | |
 
 ## 9. NAT traversal and direct links
 
@@ -289,7 +295,7 @@ short-handle `Envelope` encoding. The run outputs were not read for this documen
 
 ## Known limits
 
-Each checked against the code at `ae8f53ac` unless it says "per persist".
+Each checked against the code at `643cd480` unless it says "per persist".
 
 - `may_receive` (per persist) answers yes for an ordinary key record, the seat binding and the bundle.
 - Another node's route row replicates only where the store says that peer may have it (an unowned node's route, or one bound at federation scope); a node also learns a route by dialling.
@@ -304,7 +310,7 @@ Each checked against the code at `ae8f53ac` unless it says "per persist".
 - A contact-code dial does not yet check the dialled node's owner rows: the anchor's owner-row step (`on_owner_rows`) is not called by the runtime.
 - A stalled direct link is not handed back to the relay by the direct core: the layer's stall guard closes it (close reason `StallGuard`) and the dial policy redials.
 - A sealed envelope to a room's members is one envelope per member key, and the mailbox's bounds apply to each: at most 64 outstanding sends per node, 20 envelopes per minute per attributed link (4 per stranger link), at most 4 carriers per room body. A host sending to a large room must pace; room chat itself is replicated rows and is not affected.
-- A call rides its own unshaped media link beside the identity link (one link per peer and plane; `mesh_media_*` counters). Chat, files and other bulk rows do not yet move to that link: between two nodes that agreed shaping they ride the shaped identity link, where the Constitution puts them on the unshaped link unless one end is shaped-only. The rule is the kernel's (`planes::plane`, reached through `store_port::plane::row_plane`; edge supplies the row's family, whole size and the link's shaping and holds no copy of the rule). It waits on the store giving each row's family and size to the shaper and on a second replication sender for the bulk link.
+- A call rides its own unshaped media link beside the identity link (one link per peer and plane; `mesh_media_*` counters). Chat, files and other bulk rows do not yet move to that link: between two nodes that agreed shaping they ride the shaped identity link, where the Constitution puts them on the unshaped link unless one end is shaped-only, and a file over 64 KiB never crosses a shaped link. The rule is the kernel's and the shaper now gets each row's family and size (8.7), but it is switched off until the bulk sender (8.8) exists.
 - A call or live stream in a public room is refused (`call_room_has_no_key`) by rule until CIRISConstitution#245 closes: it waits on public-room moderation and a moderator's sign-off and presence for the stream. Private-room calls are unaffected.
 - A call's media link opens on standing. Where the store's `may_show_address` answers, it rules. Otherwise the running call's roster, which the host supplies, gives it at both ends: a peer on the roster is dialled and its open is kept; a peer not on it is not dialled (`mesh_media_no_standing`) and its open is refused (`mesh_media_refused_not_on_roster`). A link no call takes is closed when idle. A shaped identity link never carries a call.
 - Edge's default membership check for a call's stream bindings and its join gate (`StoreRoomMembers`, used when the host supplies no membership port) ask the store for a node's standing (`node_member`): its own seat, or an in-room owner binding to a member. The key that verifies a publisher's binding is the one the host's roster names for it. Edge's real-store test of this uses a community room; a private room on two real stores is proven only by the server's suite.
@@ -317,7 +323,12 @@ Each checked against the code at `ae8f53ac` unless it says "per persist".
 - No binary form exists yet for mailbox deposit and fetch (`onion_mailbox_unspecified`), a body over one packet (`onion_body_too_large`), the route blob's row, or liveness evidence other than a completed shaped handshake.
 - With shaping on, a frame too large for the cell plane is not sent on the shaped link (`mesh_shape_frame_too_large`).
 - Shaping referral rows are not built (`mesh_shape_referral_skipped`).
-- With shaping on, every row rides the contact lane: the runtime passes no store class to the shaper.
+- With shaping on, every row rides the contact lane while `ROW_FACTS_LIVE` is off (8.7).
+- The wire has no final "never on this link" answer to a want: a row a link cannot carry is answered with a `Miss`, the receiver's re-wants back off to its maximum retry, and the sender stops answering after five per link and row (`mesh_row_refused_capped`). A final form needs a wire decision.
+- Two unannounced nodes that hold nothing of each other never key, by design (an unannounced node sends no plain Hello). Each end names the cause and holds the other (1.19). The hold is a derived reading of CC 5.3.3.10 step 6 and CC 5.4.6, recorded as a gap with the Constitution's authors. An announced peer silent for one bring-up (for example its hello set not encodable yet) is held too, and is dialled again on its next announce after the delay. Whether the dialled end may close at once rather than at the deadline is a recorded gap; it closes at the deadline.
+- The dial policy's and stranger admission's own wake times are not served by their drivers; both are ticked (every 100 ms and 250 ms), so a timer there fires up to one tick late.
+- While a room's widening is pending, the invitee's proposal and its room key record answer Undecided at the store and wait; that is fixed by persist 62.0.3 and a kernel placement rule, not in edge. A joiner is not given the key records of the members whose voices admit it (a rule gap with Kernel and the Constitution's authors); the server carries those rows meanwhile.
+- A call's epoch key reaches edge's room-key store only when the host installs the grant (`RoomsWire::install_room_grant`); edge parses no row, so it does not see a grant row land. A host installs grants as it reads them from the store's admission feed.
 - The replication want timeout is 20 s on an unshaped link. On a shaped link it grows with the link's agreed rate (the base plus the time the rate needs for the rows in flight at an assumed 4,096 bytes each, at most 120 s), because a row in cells takes longer than a plain one. A Have does not carry a row's size, so one large row (up to 64 KiB) on the slowest shaped class can still outlast the timeout and be served twice; the second copy is counted `mesh_row_duplicate` and not applied, and a row that answers a want already given up is taken, never counted unsolicited. A radio interface is not rate-aware yet.
 - A new replication session asks the store `may_receive` for each item of its first feed page before it reads the peer's first frame, so the first exchange after link-up is slow on a large feed.
 - On the real store the blob verbs serve INLINE files only (a file row with a digest, at most 1 MiB): plan, serve check, get, adopt, plain read of a public file, and assembly in parts. A chunked file, the list of holders, the list of owed files and delivery receipts are not served by persist 62.0 and answer a named wait. A private file is never opened by the store: a plain read of one is refused (`blob_sealed_not_plain`). A withdrawn file's bytes are cut by the store when the author's withdraw is admitted. The bytes of a finished blob are parked by the store itself (64 MiB in all, at most 1 MiB each, ten minutes, in memory) and kept when a file row naming their digest is admitted through either put; a full park is a wait (`blob_park_full`). A statement the store holds on a key answers `waits_on_key_covering_record` or `waits_on_key_proof` to `held_reason`.
