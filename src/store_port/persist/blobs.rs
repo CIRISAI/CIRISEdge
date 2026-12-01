@@ -16,22 +16,18 @@
 //! and drops the parked copy. Every table here is bounded.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use ciris_persist::ask::blobs::{
-    self as eb, BlobPlaneError, FileAddress, FileRow, MayServe as EngineMayServe,
+    self as eb, BlobPlaneError, FileAddress, FileRow, MayServe as EngineMayServe, ParkRefusal,
     PutOutcome as EnginePut,
 };
 use ciris_persist::engine::BackendDispatch;
 use ciris_persist::federation::{BlobError, BlobStorage};
-use sha2::{Digest, Sha256};
 
 use super::{
-    audience_error, port_error, row_of, unavailable, AdoptItem, AdoptOutcome, Arc, EngineRowId,
-    PeerRef, PersistStore, PortError, PutOutcome, ReadAnswer, RefusalName, RowId, WaitKind,
-    AUDIENCE_WAITING,
+    audience_error, port_error, unavailable, AdoptItem, AdoptOutcome, Arc, EngineRowId, PeerRef,
+    PersistStore, PortError, ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
 };
 use crate::store_port::{
     BlobId, BlobWriter, ChunkEntry, MayServe, PlanHead, PlanStep, Published, WriteOutcome,
@@ -41,10 +37,6 @@ use crate::store_port::{
 pub const MAX_OPEN_ASSEMBLIES: usize = 16;
 /// The most parts one blob may be written in.
 pub const MAX_ASSEMBLY_PARTS: usize = 1024;
-/// The most finished blobs parked until their file row is held.
-pub const MAX_PARKED: usize = 16;
-/// How long a finished blob waits for its file row before it is dropped.
-pub const PARKED_TTL: Duration = Duration::from_mins(10);
 /// When to offer bytes again for a row that is not held yet, in milliseconds.
 pub const ROW_WAIT_RETRY_MS: u32 = 1_000;
 
@@ -61,8 +53,8 @@ pub const BLOB_PART_OVER_DECLARED: &str = "blob_part_over_declared";
 pub const BLOB_TOO_MANY_PARTS: &str = "blob_too_many_parts";
 /// A finish whose bytes are not the declared count.
 pub const BLOB_DECLARED_MISMATCH: &str = "blob_declared_length_mismatch";
-/// Finished blobs are waiting for their rows and no more are taken.
-pub const BLOB_PARKED_FULL: &str = "blob_parked_full";
+/// The store's park for finished blobs is full: a wait, offer again later.
+pub const BLOB_PARK_FULL: &str = "blob_park_full";
 /// The store would not keep bytes that do not hash to the row's address.
 pub const BLOB_NOT_THE_ADDRESS: &str = "blob_not_the_address";
 /// The store's own refusal: bytes over its inline cap.
@@ -82,48 +74,22 @@ pub const BLOB_CHUNKED: &str = "blob_chunked_not_served";
 /// A blob call over a bound the port states.
 pub const BLOB_OVER_PORT_BOUND: &str = "blob_over_port_bound";
 
-/// What the adapter counts about the blob verbs.
-#[allow(clippy::struct_field_names)] // the names are the telemetry's, as `PersistCounters` writes them
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BlobCounters {
-    /// Withdrawn files whose bytes the store cut after a `No`.
-    pub store_port_blob_cut: u64,
-    /// Cuts the store could not make (the answer given was still the `No`).
-    pub store_port_blob_cut_failed: u64,
-    /// Parked blobs handed to the store when their row arrived.
-    pub store_port_blob_settled: u64,
-    /// Parked blobs dropped unclaimed past their wait.
-    pub store_port_blob_park_expired: u64,
-}
-
 struct Assembly {
     declared: u64,
     total: u64,
     parts: BTreeMap<u32, Vec<u8>>,
 }
 
-struct Parked {
-    bytes: Vec<u8>,
-    at: Instant,
-}
-
 #[derive(Default)]
 struct Inner {
     next: u64,
     open: BTreeMap<u64, Assembly>,
-    parked: BTreeMap<[u8; 32], Parked>,
 }
 
-/// The blobs being written and the finished ones waiting for their rows.
+/// The blobs being written (assembled in memory under the store's cap).
 #[derive(Default)]
 pub struct BlobState {
     inner: Mutex<Inner>,
-    cut: AtomicU64,
-    cut_failed: AtomicU64,
-    settled: AtomicU64,
-    expired: AtomicU64,
-    /// Row reads made on admit for a parked blob (zero while none is parked).
-    pub(super) admit_reads: AtomicU64,
 }
 
 impl BlobState {
@@ -198,45 +164,6 @@ impl BlobState {
     #[cfg(test)]
     pub fn open_len(&self) -> usize {
         self.lock().open.len()
-    }
-
-    /// Park a finished blob under its digest until its row is held. Parked
-    /// blobs past [`PARKED_TTL`] are dropped first.
-    pub fn park(&self, digest: [u8; 32], bytes: Vec<u8>, now: Instant) -> Result<(), &'static str> {
-        let mut g = self.lock();
-        let before = g.parked.len();
-        g.parked
-            .retain(|_, p| now.saturating_duration_since(p.at) < PARKED_TTL);
-        self.expired
-            .fetch_add((before - g.parked.len()) as u64, Ordering::Relaxed);
-        if !g.parked.contains_key(&digest) && g.parked.len() >= MAX_PARKED {
-            return Err(BLOB_PARKED_FULL);
-        }
-        g.parked.insert(digest, Parked { bytes, at: now });
-        Ok(())
-    }
-
-    /// The parked bytes for `digest`, if any (still parked).
-    fn parked_copy(&self, digest: &[u8; 32]) -> Option<Vec<u8>> {
-        self.lock().parked.get(digest).map(|p| p.bytes.clone())
-    }
-
-    fn unpark(&self, digest: &[u8; 32]) {
-        self.lock().parked.remove(digest);
-    }
-
-    fn any_parked(&self) -> bool {
-        !self.lock().parked.is_empty()
-    }
-
-    /// The counters.
-    pub fn counters(&self) -> BlobCounters {
-        BlobCounters {
-            store_port_blob_cut: self.cut.load(Ordering::Relaxed),
-            store_port_blob_cut_failed: self.cut_failed.load(Ordering::Relaxed),
-            store_port_blob_settled: self.settled.load(Ordering::Relaxed),
-            store_port_blob_park_expired: self.expired.load(Ordering::Relaxed),
-        }
     }
 }
 
@@ -398,12 +325,6 @@ macro_rules! with_backend {
 }
 
 impl PersistStore {
-    /// The adapter's blob counters.
-    #[must_use]
-    pub fn blob_counters(&self) -> BlobCounters {
-        self.blobs.counters()
-    }
-
     /// The store's inline cap, as its backend states it.
     pub(super) fn inline_cap(&self) -> Result<usize, PortError> {
         with_backend!(self, b => Ok(b.inline_bytes_cap()))
@@ -416,58 +337,6 @@ impl PersistStore {
             .map_err(|e| plane_error(&e))
     }
 
-    /// Hand a parked blob to the store now that the row naming it is held.
-    async fn settle_parked(&self, row: &RowId, f: &FileRow) -> Result<(), PortError> {
-        let FileAddress::Digest(d) = &f.address else {
-            return Ok(());
-        };
-        if !self.blobs.any_parked() {
-            return Ok(());
-        }
-        let Some(bytes) = self.blobs.parked_copy(d) else {
-            return Ok(());
-        };
-        let out = self
-            .engine
-            .put_file_bytes(&EngineRowId(row.0), &bytes)
-            .await
-            .map_err(|e| plane_error(&e))?;
-        if matches!(out, EnginePut::Stored(_) | EnginePut::AlreadyHeld(_)) {
-            self.blobs.unpark(d);
-            self.blobs.settled.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
-    /// A statement the store kept (new or held): see [`Self::settle_after_admit`].
-    pub(super) async fn after_admit(
-        &self,
-        statement: &[u8],
-        out: &PutOutcome,
-    ) -> Result<(), PortError> {
-        if matches!(out, PutOutcome::Refused { .. } | PutOutcome::Waiting { .. }) {
-            return Ok(());
-        }
-        self.settle_after_admit(statement).await
-    }
-
-    /// After the adapter admits a statement: when finished blobs are parked,
-    /// ask the store whether the admitted row is a file row at a parked
-    /// digest and hand the bytes over. With nothing parked this reads nothing.
-    pub(super) async fn settle_after_admit(&self, statement: &[u8]) -> Result<(), PortError> {
-        if !self.blobs.any_parked() {
-            return Ok(());
-        }
-        let Some(row) = row_of(statement) else {
-            return Ok(());
-        };
-        self.blobs.admit_reads.fetch_add(1, Ordering::Relaxed);
-        if let Some(f) = self.file_row(&row).await? {
-            self.settle_parked(&row, &f).await?;
-        }
-        Ok(())
-    }
-
     async fn held_len(&self, sha: &[u8; 32]) -> Result<Option<usize>, PortError> {
         Ok(self.blob_bytes(sha).await?.map(|b| b.len()))
     }
@@ -476,34 +345,10 @@ impl PersistStore {
         with_backend!(self, b => eb::get(b, sha).await.map_err(|e| plane_error(&e)))
     }
 
-    /// After a `No`: if the bytes are held, ask the store to cut them when
-    /// the row is withdrawn or recanted. The `No` stands whatever this does.
-    async fn cut_after_no(&self, row: &RowId, sha: &[u8; 32]) {
-        let held = with_backend!(self, b => eb::has(b, std::slice::from_ref(sha))
-            .await
-            .map_err(|e| plane_error(&e)));
-        if !matches!(held.as_deref(), Ok([true])) {
-            return;
-        }
-        let cut = with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0))
-            .await
-            .map_err(|e| plane_error(&e)));
-        match cut {
-            Ok(true) => {
-                self.blobs.cut.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(false) => {}
-            Err(_) => {
-                self.blobs.cut_failed.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
     pub(super) async fn blob_plan_impl(&self, row: &RowId) -> Result<PlanStep, PortError> {
         let Some(f) = self.file_row(row).await? else {
             return Ok(PlanStep::Waiting(WaitKind::MissingRow(*row)));
         };
-        self.settle_parked(row, &f).await?;
         plan_of(&f)
     }
 
@@ -540,18 +385,7 @@ impl PersistStore {
             .map_err(|e| plane_error(&e))?;
         Ok(match placed(&ans) {
             Placed::Serve => served(self.held_len(sha).await?),
-            Placed::Answer(a) => {
-                if matches!(a, MayServe::No(_)) {
-                    // The store answers `No` for a row it does not hold as it
-                    // does for a row that excludes the peer. A row not held is
-                    // a wait on that row, never a refusal.
-                    if self.file_row(row).await?.is_none() {
-                        return Ok(MayServe::Waiting(WaitKind::MissingRow(*row)));
-                    }
-                    self.cut_after_no(row, sha).await;
-                }
-                a
-            }
+            Placed::Answer(a) => a,
         })
     }
 
@@ -561,11 +395,6 @@ impl PersistStore {
         row: &RowId,
         id: &BlobId,
     ) -> Result<MayServe, PortError> {
-        if self.blobs.any_parked() {
-            if let Some(f) = self.file_row(row).await? {
-                self.settle_parked(row, &f).await?;
-            }
-        }
         self.serve_answer(peer, row, &id.0).await
     }
 
@@ -605,7 +434,6 @@ impl PersistStore {
         let Some(f) = self.file_row(row).await? else {
             return Ok(ReadAnswer::Waiting(WaitKind::MissingRow(*row)));
         };
-        self.settle_parked(row, &f).await?;
         let FileAddress::Digest(sha) = f.address else {
             return Err(PortError::Unavailable(BLOB_CHUNKED.to_owned()));
         };
@@ -648,21 +476,27 @@ impl PersistStore {
         }
     }
 
-    pub(super) fn finish_blob_impl(&self, w: BlobWriter) -> Result<Published, RefusalName> {
+    pub(super) fn finish_blob_impl(
+        &self,
+        w: BlobWriter,
+    ) -> Result<Result<Published, RefusalName>, PortError> {
         let bytes = match self.blobs.finish(w) {
             Ok(b) => b,
-            Err(t) => return Err(RefusalName::new(t)),
+            Err(t) => return Ok(Err(RefusalName::new(t))),
         };
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
         let plain_len = bytes.len() as u64;
-        if let Err(t) = self.blobs.park(digest, bytes, Instant::now()) {
-            return Err(RefusalName::new(t));
+        // The store keeps the unreferenced bytes itself until the file row
+        // naming their digest is admitted (through either put).
+        match self.engine.park_file_bytes(&bytes) {
+            Ok(digest) => Ok(Ok(Published {
+                descriptor: descriptor_of(&digest, plain_len),
+                root: BlobId(digest),
+                plain_len,
+            })),
+            // Full is a wait, offer again; too large is the fixed refusal.
+            Err(ParkRefusal::Full) => Err(PortError::Unavailable(BLOB_PARK_FULL.to_owned())),
+            Err(ParkRefusal::TooLarge) => Ok(Err(RefusalName::new(BLOB_OVER_CAP))),
         }
-        Ok(Published {
-            descriptor: descriptor_of(&digest, plain_len),
-            root: BlobId(digest),
-            plain_len,
-        })
     }
 
     pub(super) fn abort_blob_impl(&self, w: BlobWriter) {
@@ -801,6 +635,24 @@ mod tests {
     }
 
     #[test]
+    fn a_statement_held_on_a_key_names_which_key_wait() {
+        use super::super::{held_wait, KEY_WAIT_COVERING_RECORD, KEY_WAIT_PROOF};
+        let w = |t: &str| WaitKind::Other(Arc::from(t));
+        assert_eq!(
+            held_wait("waits_on_key", "[CoveringRecord { kid: [1], at: 5 }]"),
+            w(KEY_WAIT_COVERING_RECORD)
+        );
+        assert_eq!(
+            held_wait("waits_on_key", "[Proof { kid: [1] }]"),
+            w(KEY_WAIT_PROOF)
+        );
+        // A key wait the store words otherwise, and any other reason, keep
+        // the store's own token.
+        assert_eq!(held_wait("waits_on_key", "[Kid([1])]"), w("waits_on_key"));
+        assert_eq!(held_wait("count_short", "x"), w("count_short"));
+    }
+
+    #[test]
     fn blobs_slice_plain_clamps_to_the_file() {
         let b = [1u8, 2, 3, 4, 5];
         assert_eq!(slice_plain(&b, 0, 99), b.to_vec());
@@ -869,22 +721,6 @@ mod tests {
             s.write(w, u32::try_from(MAX_ASSEMBLY_PARTS).unwrap(), b""),
             Err(BLOB_TOO_MANY_PARTS)
         );
-    }
-
-    #[test]
-    fn blobs_parked_blobs_are_bounded_and_expire() {
-        let s = BlobState::default();
-        let t0 = Instant::now();
-        for i in 0..MAX_PARKED {
-            s.park([u8::try_from(i).unwrap(); 32], vec![1], t0).unwrap();
-        }
-        assert_eq!(s.park([0xee; 32], vec![1], t0), Err(BLOB_PARKED_FULL));
-        // The same digest again is not a new slot.
-        assert!(s.park([0; 32], vec![2], t0).is_ok());
-        // Past the wait, the old ones go and there is room.
-        let later = t0 + PARKED_TTL + Duration::from_secs(1);
-        assert!(s.park([0xee; 32], vec![1], later).is_ok());
-        assert_eq!(s.counters().store_port_blob_park_expired, MAX_PARKED as u64);
     }
 
     #[test]
