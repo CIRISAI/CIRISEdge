@@ -876,3 +876,129 @@ fn a_dial_names_why_it_started_and_a_redial_says_so() {
     assert_eq!(a.dial_reason(&d(2)), ("heard_announce", true, 1));
     assert_eq!(a.dial_reason(&d(9)).0, "unknown");
 }
+
+fn raw_closed(dest: u8, now_ms: u64) -> DialEvent {
+    DialEvent::RawLinkClosed {
+        destination: d(dest),
+        now_ms,
+    }
+}
+
+fn ok(dest: u8, now_ms: u64) -> DialEvent {
+    DialEvent::DialResult {
+        destination: d(dest),
+        ok: true,
+        now_ms,
+    }
+}
+
+/// A dial that ended with the proven "no anchor" cause: heard, dialled, link
+/// up raw, no route and no plain Hello, closed at the deadline.
+fn held_after_timeout(a: &mut Dialer, dest: u8, t: u64) -> Vec<DialAction> {
+    let acts = a.on(heard(dest, t));
+    assert_eq!(dials(&acts), vec![d(dest)]);
+    a.on(ok(dest, t + 1));
+    let mut out = a.on(DialEvent::NoAnchor {
+        destination: d(dest),
+        now_ms: t + 15_000,
+    });
+    out.extend(a.on(raw_closed(dest, t + 15_000)));
+    out
+}
+
+/// Catches a fixed-beat redial of a destination that cannot complete: after
+/// the proven cause it is not dialled again on any timer, hearing it announce
+/// is not a change, and the hold is counted once.
+#[test]
+fn a_destination_held_for_no_anchor_is_not_redialled_on_any_timer_or_announce() {
+    let mut a = Dialer::new(d(1), cfg());
+    a.on(DialEvent::Start { now_ms: 0 });
+    let acts = held_after_timeout(&mut a, 2, 10);
+    assert_eq!(count(&acts, HELD_NO_ANCHOR), 1);
+    assert_eq!(a.held(), vec![d(2)]);
+    let again = a.on(DialEvent::NoAnchor {
+        destination: d(2),
+        now_ms: 20_000,
+    });
+    assert_eq!(count(&again, HELD_NO_ANCHOR), 0, "counted once per entry");
+    for t in [30_000u64, 400_000, 4_000_000] {
+        assert!(dials(&a.on(DialEvent::Tick { now_ms: t })).is_empty());
+        assert!(
+            dials(&a.on(heard(2, t + 1))).is_empty(),
+            "an announce is no change"
+        );
+    }
+}
+
+/// Catches a hold that can never end: each change the dialler is told of
+/// releases it and dials at once, counted once. This is the recovery from a
+/// first attempt that lost its Hello.
+#[test]
+fn a_held_destination_is_dialled_again_when_the_host_asks_or_a_record_lands() {
+    for release in 0..3 {
+        let mut a = Dialer::new(d(1), cfg());
+        a.on(DialEvent::Start { now_ms: 0 });
+        held_after_timeout(&mut a, 2, 10);
+        assert!(dials(&a.on(DialEvent::Tick { now_ms: 60_000 })).is_empty());
+        let acts = match release {
+            0 => a.on(DialEvent::WantPeer { destination: d(2) }),
+            1 => a.on(DialEvent::AnchorFound {
+                destination: d(2),
+                now_ms: 60_000,
+            }),
+            _ => {
+                // An inbound link from it: the hold is over, no dial needed.
+                let acts = a.on(attr(2, 5, false, 60_000));
+                assert!(a.held().is_empty());
+                assert_eq!(count(&acts, HELD_RELEASED), 1);
+                continue;
+            }
+        };
+        assert_eq!(dials(&acts), vec![d(2)], "release {release}");
+        assert_eq!(count(&acts, HELD_RELEASED), 1);
+        assert!(a.held().is_empty());
+    }
+}
+
+/// A preferred destination is named by the host: never held.
+#[test]
+fn a_preferred_destination_is_never_held() {
+    let mut a = Dialer::new(
+        d(1),
+        DialerConfig {
+            prefer: vec![d(2)],
+            ..cfg()
+        },
+    );
+    let acts = a.on(DialEvent::Start { now_ms: 0 });
+    assert_eq!(dials(&acts), vec![d(2)]);
+    a.on(ok(2, 1));
+    let acts = a.on(DialEvent::NoAnchor {
+        destination: d(2),
+        now_ms: 15_000,
+    });
+    assert_eq!(count(&acts, HELD_NO_ANCHOR), 0);
+    assert!(a.held().is_empty());
+}
+
+/// The hold is a flag in the bounded table: it adds no entries, and at the
+/// cap the non-held entry goes first, then the oldest held one.
+#[test]
+fn held_destinations_stay_inside_the_seen_cap_and_are_evicted_last() {
+    let mut a = Dialer::new(
+        d(1),
+        DialerConfig {
+            seen_cap: 2,
+            ..cfg()
+        },
+    );
+    a.on(DialEvent::Start { now_ms: 0 });
+    held_after_timeout(&mut a, 2, 10);
+    held_after_timeout(&mut a, 3, 20);
+    assert_eq!(a.held().len(), 2);
+    // A third heard destination makes room: a held one goes (all are held),
+    // and the table stays at the cap.
+    let acts = a.on(heard(4, 100_000));
+    assert_eq!(count(&acts, SEEN_EVICTED), 1);
+    assert_eq!(a.held().len(), 1, "the oldest held entry was forgotten");
+}

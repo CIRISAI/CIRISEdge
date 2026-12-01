@@ -759,3 +759,25 @@ the load-bearing rule in this document that realises it.
 - **v30.3.0 (persist v47.3.0, #901)** — the holder-hardware leg folded into `valid` (I5).
 - **v30.2.0 (#659/#668)** — Attributed state; `rooted_with`; the Rooted floor with the self-authored
   exemption; the two-node ladder.
+
+## Derived reading: a dialler with no anchor does not redial on a beat
+
+This is a DERIVED reading, not specification text, and is recorded as a gap
+with the specification's authors. CC 5.3.3.10 step 6 names what anchors a
+first contact (the commitment of a code that named the key, a key-plane record
+already held, a Rooted binding), and CC 5.4.6 says a client that cannot reach
+a peer says so rather than retrying on a fixed beat. An unannounced node never
+sends its plain Hello to a dialler that holds nothing of it, so a dialler with
+no route for it can never complete.
+
+Edge's gate (dial policy rule 9, `src/mesh/dialer.rs`): a dial that ends with
+the proven cause `mesh_peer_handshake_timeout_no_route` holds that destination
+(`mesh_node_dial_held_no_anchor`, once per entry). It is not redialled on any
+timer and hearing it announce does not release it (every node announces with
+no app data, so an announced node's announce cannot be told from another's). It
+is released by a host want, a route or key record for it landing in the store
+(`mesh_node_dial_held_released`), or a link to it being attributed. A preferred
+destination is never held. Silence before the seal and no wire change stay.
+
+Open with the authors: the dialled end closing early instead of holding to the
+15 s deadline is NOT implemented.

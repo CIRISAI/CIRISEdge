@@ -2134,3 +2134,23 @@ async fn peer_a_handshake_timeout_between_unannounced_strangers_names_its_cause_
     assert_eq!(closed_with(&p.a), Some("mesh_peer_handshake_timeout"));
     assert_eq!(closed_with(&p.b), Some("mesh_peer_handshake_timeout"));
 }
+
+/// Catches a "no route" claim made while the route question is still out: a
+/// slow store proves nothing, so no cause is named.
+#[tokio::test]
+async fn peer_a_handshake_timeout_with_the_route_question_unanswered_names_no_cause() {
+    let (a, b) = (tn("a", 0xa1), unannounced(tn("b", 0xb2)));
+    let mut p = Pair::new(&a, &b);
+    let bd = p.b_dest;
+    // Up at the dialler, with its store question left unanswered.
+    let acts = p.a.on(SessionEvent::Up {
+        initiator: true,
+        peer_destination: Some(bd),
+        part_size: PART,
+        now_ms: 0,
+    });
+    assert!(acts.iter().any(|x| matches!(x, SessionAction::AskStore(_))));
+    p.a.on(SessionEvent::Tick { now_ms: 15_000 });
+    assert_eq!(closed_with(&p.a), Some("mesh_peer_handshake_timeout"));
+    assert_eq!(p.a.close_cause(), None);
+}

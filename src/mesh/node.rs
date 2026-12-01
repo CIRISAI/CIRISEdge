@@ -157,6 +157,9 @@ pub const TOKEN_DIAL_FAILED: &str = "mesh_node_dial_failed";
 pub const NO_HANDLER: &str = "no_handler";
 
 const DIAL_TICK_MS: u64 = 100;
+/// Longest wait between two looks at the held destinations after store
+/// changes: at most `seen_cap` route reads per interval.
+const HELD_RECHECK_MS: u64 = 1_000;
 const REPL_CHANNEL: usize = 256;
 const LINKS_QUEUE: usize = 64;
 const PAIRING_QUEUE: usize = 64;
@@ -1252,8 +1255,21 @@ async fn dial_loop(
 ) {
     let mut ticker = tokio::time::interval(Duration::from_millis(DIAL_TICK_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Rule 9 of the dial policy: after a store change the held destinations
+    // are looked up again, at most once per `HELD_RECHECK_MS`.
+    let mut store_changed = sh.changed.subscribe();
+    let mut changed_gone = false;
+    let mut recheck_due = false;
+    let mut last_recheck: Option<u64> = None;
     loop {
         let actions = tokio::select! {
+            r = store_changed.changed(), if !changed_gone => {
+                match r {
+                    Ok(()) => recheck_due = true,
+                    Err(_) => changed_gone = true,
+                }
+                continue;
+            }
             r = shutdown.changed() => {
                 if r.is_err() || *shutdown.borrow() { return }
                 continue;
@@ -1284,6 +1300,10 @@ async fn dial_loop(
                     destination,
                     now_ms: sh.clock.now_ms(),
                 }),
+                LinkNote::NoAnchor { destination } => dialer.on(DialEvent::NoAnchor {
+                    destination,
+                    now_ms: sh.clock.now_ms(),
+                }),
                 LinkNote::RawClosed { destination } => dialer.on(DialEvent::RawLinkClosed {
                     destination,
                     now_ms: sh.clock.now_ms(),
@@ -1307,7 +1327,26 @@ async fn dial_loop(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .tick(sh.clock.now_ms());
                 pairing_act(&sh, due, None);
-                dialer.on(DialEvent::Tick { now_ms: sh.clock.now_ms() })
+                let now = sh.clock.now_ms();
+                if recheck_due && last_recheck.is_none_or(|t| now.saturating_sub(t) >= HELD_RECHECK_MS) {
+                    recheck_due = false;
+                    last_recheck = Some(now);
+                    let held = dialer.held();
+                    if !held.is_empty() {
+                        let sh2 = Arc::clone(&sh);
+                        sh.spawn(async move {
+                            for destination in held {
+                                if route_keys(&sh2, destination).await.is_some() {
+                                    sh2.dial_event(DialEvent::AnchorFound {
+                                        destination,
+                                        now_ms: sh2.clock.now_ms(),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
+                dialer.on(DialEvent::Tick { now_ms: now })
             }
         };
         for a in actions {
@@ -1371,16 +1410,12 @@ async fn dial_loop(
     }
 }
 
-/// Dial a destination with the Reticulum keys of its route row when the store
-/// holds one, so no announce need have been heard; a plain dial otherwise.
-/// Keys that do not make the destination are
-/// [`LinkError::IdentityMismatch`] and nothing is sent.
-async fn dial_keyed(sh: &Shared, destination: [u8; 16]) -> Result<LinkHandle, LinkError> {
-    let to = Destination { hash: destination };
-    // A route read decides at the wall instant. Anything but exactly one node
-    // with a usable route is a plain dial: no keys are made up.
+/// The Reticulum keys of the route row the store holds for `destination`. A
+/// route read decides at the wall instant. Anything but exactly one node with
+/// a usable route is `None`: no keys are made up.
+async fn route_keys(sh: &Shared, destination: [u8; 16]) -> Option<PeerKeys> {
     let at_ms = sh.clock.wall_ms();
-    let keys = match sh.store.node_at(&destination, at_ms).await {
+    match sh.store.node_at(&destination, at_ms).await {
         Ok(NodeAtAnswer::One(node)) => match sh.store.node_route(&node, at_ms).await {
             Ok(RouteAnswer::Usable { route, .. }) => Some(PeerKeys {
                 reticulum_x25519: route.reticulum_x25519_pubkey,
@@ -1389,7 +1424,17 @@ async fn dial_keyed(sh: &Shared, destination: [u8; 16]) -> Result<LinkHandle, Li
             _ => None,
         },
         _ => None,
-    };
+    }
+}
+
+/// Dial a destination with the Reticulum keys of its route row when the store
+/// holds one, so no announce need have been heard; a plain dial otherwise.
+/// Keys that do not make the destination are
+/// [`LinkError::IdentityMismatch`] and nothing is sent.
+async fn dial_keyed(sh: &Shared, destination: [u8; 16]) -> Result<LinkHandle, LinkError> {
+    let to = Destination { hash: destination };
+    let keys = route_keys(sh, destination).await;
+    tracing::debug!(has_route = keys.is_some(), "mesh node: dialling");
     match keys {
         Some(k) => sh.layer.dial_with_identity(&to, &k).await,
         None => sh.layer.dial(&to).await,

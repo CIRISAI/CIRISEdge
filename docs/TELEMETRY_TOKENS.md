@@ -324,6 +324,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_consumer_exists` | `src/mesh/node.rs` |
 | `mesh_node_consumer_full` | `src/mesh/node.rs` |
 | `mesh_node_dial_failed` | `src/mesh/node.rs` |
+| `mesh_node_dial_held_no_anchor` | `src/mesh/dialer.rs` |
+| `mesh_node_dial_held_released` | `src/mesh/dialer.rs` |
 | `mesh_node_dial_started` | `src/mesh/node.rs` |
 | `mesh_node_events_taken` | `src/mesh/node.rs` |
 | `mesh_node_idle_timeout_too_short` | `src/mesh/node.rs` |
@@ -594,4 +596,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-585 tokens.
+587 tokens.

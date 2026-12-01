@@ -1058,7 +1058,13 @@ impl LinkSession {
             // Hello (an unannounced end sends none) cannot start; a dialled
             // end that saw the link-open and no handshake part was never
             // started by its dialler.
-            self.close_cause = if self.initiator && self.ihs.is_none() && !self.plain_hello_seen {
+            // Only once the store has said it holds no route: a route question
+            // still out proves nothing.
+            self.close_cause = if self.initiator
+                && self.ihs.is_none()
+                && !self.plain_hello_seen
+                && !matches!(self.pending, Some(Pending::Dial))
+            {
                 Some(TOKEN_TIMEOUT_NO_ROUTE)
             } else if !self.initiator && self.link_open_seen && self.parts.is_empty() {
                 Some(TOKEN_TIMEOUT_DIALLER_SILENT)
@@ -2035,6 +2041,14 @@ pub enum LinkNote {
         /// The dialled destination.
         destination: [u8; 16],
     },
+    /// A link this node dialled timed out unkeyed with the proven cause
+    /// `mesh_peer_handshake_timeout_no_route`: the node holds no anchor for
+    /// the destination and the far end offered none. Sent just before the
+    /// matching `RawClosed`.
+    NoAnchor {
+        /// The dialled destination.
+        destination: [u8; 16],
+    },
 }
 
 /// Optional wiring for [`run_links_full`].
@@ -2535,6 +2549,7 @@ impl std::fmt::Debug for ShapeSink {
 }
 
 impl LinkTask {
+    #[allow(clippy::too_many_lines)] // one event match
     async fn run(
         mut self,
         initiator: bool,
@@ -2642,6 +2657,9 @@ impl LinkTask {
         // policy its raw link is over: a media dial is not the policy's.
         if self.frames_in.is_none() && self.session.plane() == PLANE_IDENTITY {
             if let (Some(destination), Some(tx)) = (self.dialled, &self.notes) {
+                if self.session.close_cause() == Some(TOKEN_TIMEOUT_NO_ROUTE) {
+                    let _ = tx.try_send(LinkNote::NoAnchor { destination });
+                }
                 let _ = tx.try_send(LinkNote::RawClosed { destination });
             }
         }
