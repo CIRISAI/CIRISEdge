@@ -297,8 +297,11 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_media_open_provisional` | `src/mesh/node.rs` |
 | `mesh_media_peer_unsupported` | `src/mesh/node.rs` |
 | `mesh_media_queue_full` | `src/mesh/media.rs` |
+| `mesh_media_refused_no_identity_link` | `src/mesh/node.rs` |
 | `mesh_media_refused_not_on_roster` | `src/mesh/node.rs` |
 | `mesh_media_refused_off` | `src/mesh/node.rs` |
+| `mesh_media_refused_provisional_full` | `src/mesh/node.rs` |
+| `mesh_media_refused_provisional_peer` | `src/mesh/node.rs` |
 | `mesh_media_refused_stranger` | `src/mesh/node.rs` |
 | `mesh_media_replayed` | `src/mesh/media.rs` |
 | `mesh_media_seal_refused` | `src/mesh/media.rs` |
@@ -584,4 +587,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-575 tokens.
+578 tokens.
