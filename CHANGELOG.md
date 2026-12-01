@@ -32,6 +32,11 @@ persist v62.0.2 until then).
   after five wants per link and row (`mesh_row_refused_capped`).
 
 ### Known limits
+- Between two nodes that both shape (an offering pair), a file's blob bytes have no path:
+  the shaped link refuses blob frames by name and the media link carries calls only. A person
+  on two shaping nodes sees the file row arrive and its bytes not. This holds for 47.0.x until
+  the bulk link carries them. File rows of 64 KiB or less cross the shaped link; larger file
+  rows are refused by name (in 47.0.0 they were dropped silently and re-wanted in a loop).
 - Replication on the bulk plane (files and large rows on the media link between offering
   peers) is in progress under the Constitution's ruling of 2026-12-01 and is not in 47.0.1 yet.
 - See `docs/FEATURES.md` "Known limits" for the full list.
