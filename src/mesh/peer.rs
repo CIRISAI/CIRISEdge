@@ -512,7 +512,10 @@ pub enum SessionEvent<'a> {
         now_ms: u64,
     },
     /// The link layer says the link is gone.
-    Closed,
+    Closed {
+        /// The caller's monotonic time, in milliseconds.
+        now_ms: u64,
+    },
 }
 
 /// One thing a session asks its caller to do.
@@ -921,7 +924,10 @@ impl LinkSession {
             SessionEvent::Message(bytes) => self.on_message(bytes),
             SessionEvent::Store(answer) => self.on_store(answer),
             SessionEvent::Tick { now_ms } => self.on_tick(now_ms),
-            SessionEvent::Closed => {
+            SessionEvent::Closed { now_ms } => {
+                // The link task's clock at the close: the last tick may be a
+                // tick interval old, or absent (the far end closed first).
+                self.now_ms = self.now_ms.max(now_ms);
                 // The far end's own deadline can close the link first. The
                 // cause is a fact of this end's state, so it is named whoever
                 // closed, once the silence has lasted half the deadline (a
@@ -3046,7 +3052,7 @@ impl LinkTask {
                 Owned::Message(b) => self.session.on(SessionEvent::Message(b)),
                 Owned::Store(a) => self.session.on(SessionEvent::Store(a.clone())),
                 Owned::Tick => self.session.on(SessionEvent::Tick { now_ms }),
-                Owned::Closed => self.session.on(SessionEvent::Closed),
+                Owned::Closed => self.session.on(SessionEvent::Closed { now_ms }),
             };
             if self.adm_started && !self.adm_done && self.session.handshake_settled() {
                 self.adm_done = true;

@@ -2193,18 +2193,17 @@ async fn peer_an_announced_dialled_end_with_an_empty_hello_set_is_silent_the_sam
 
 /// Catches a cause that depends on which end's deadline fires first: when the
 /// far end closes the link first, the dialler's state still says why it could
-/// not start, and the dialled end's says its dialler never did.
+/// not start, and the dialled end's says its dialler never did. No tick has
+/// reached either end since Up (the closer was faster than the tick), so the
+/// time of the close must come with the close.
 #[tokio::test]
-async fn peer_the_no_route_cause_is_named_when_the_far_end_closes_first() {
+async fn peer_the_cause_is_named_at_both_ends_when_the_far_end_closes_first() {
     let (a, b) = (tn("a", 0xa1), unannounced(tn("b", 0xb2)));
     let mut p = Pair::new(&a, &b);
     p.up().await;
     p.settle().await;
-    // Silence for more than half the deadline, then the far end closes.
-    p.a.on(SessionEvent::Tick { now_ms: 9_000 });
-    p.b.on(SessionEvent::Tick { now_ms: 9_000 });
-    p.a.on(SessionEvent::Closed);
-    p.b.on(SessionEvent::Closed);
+    p.a.on(SessionEvent::Closed { now_ms: 9_000 });
+    p.b.on(SessionEvent::Closed { now_ms: 9_000 });
     assert_eq!(p.a.close_cause(), Some(TOKEN_TIMEOUT_NO_ROUTE));
     assert_eq!(p.b.close_cause(), Some(TOKEN_TIMEOUT_DIALLER_SILENT));
 }
@@ -2217,10 +2216,8 @@ async fn peer_an_early_close_of_an_unkeyed_link_names_no_cause() {
     let mut p = Pair::new(&a, &b);
     p.up().await;
     p.settle().await;
-    p.a.on(SessionEvent::Tick { now_ms: 1_000 });
-    p.b.on(SessionEvent::Tick { now_ms: 1_000 });
-    p.a.on(SessionEvent::Closed);
-    p.b.on(SessionEvent::Closed);
+    p.a.on(SessionEvent::Closed { now_ms: 1_000 });
+    p.b.on(SessionEvent::Closed { now_ms: 1_000 });
     assert_eq!(p.a.close_cause(), None);
     assert_eq!(p.b.close_cause(), None);
 }

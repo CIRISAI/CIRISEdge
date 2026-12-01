@@ -2235,3 +2235,41 @@ async fn node_a_held_stranger_is_dialled_again_only_by_an_announce_after_its_del
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
+
+/// Both ends dial each other at once with nothing settling the crossing (the
+/// harness session config settles none): the duplicate rule closes one link,
+/// a session may have started on it and then ends. Each end must end with
+/// exactly one LIVE replication session (started minus ended), and rows
+/// written at either end must reach the other.
+#[tokio::test]
+async fn node_crossed_dials_leave_one_live_session_per_end_and_rows_cross() {
+    let net = MemNet::new(24);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let ma = Mesh::start(config(&a, a.layer.clone(), vec![b.dest]))
+        .await
+        .unwrap();
+    let mb = Mesh::start(config(&b, b.layer.clone(), vec![a.dest]))
+        .await
+        .unwrap();
+    let live = |m: &MeshHandle| {
+        let t = m.metrics_totals();
+        let n = |k: &str| t.get(k).copied().unwrap_or(0);
+        n("mesh_node_repl_started").saturating_sub(n("mesh_node_repl_ended"))
+    };
+    eventually("one live session at each end", || async {
+        live(&ma) == 1 && live(&mb) == 1
+    })
+    .await;
+    put(&a, &ma, b"crossed-from-a").await;
+    put(&b, &mb, b"crossed-from-b").await;
+    eventually("rows cross both ways", || async {
+        holds(&b, b"crossed-from-a").await && holds(&a, b"crossed-from-b").await
+    })
+    .await;
+    assert_eq!(live(&ma), 1, "{:?}", ma.metrics_totals());
+    assert_eq!(live(&mb), 1, "{:?}", mb.metrics_totals());
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}

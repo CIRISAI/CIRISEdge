@@ -572,20 +572,29 @@ async fn persist_adapter_room_chat_rows_deliver_to_a_member_in_cells_and_not_to_
     let p = shaped_pair(0xe5, 0xe6, 93).await;
     let outsider = real_node(0xe9).await;
     let (text, _group, head) = found_room_with_head(&p.a, &p.b).await;
+    // Exactly one LIVE replication session per end: started minus ended. Both
+    // ends may dial at once (the session config here settles nothing), in
+    // which case one end starts a session on the link the duplicate rule then
+    // closes; that session ends, and `started` alone reads 2.
+    let live = |m: &crate::mesh::node::MeshHandle| {
+        let t = m.metrics_totals();
+        let n = |k: &str| t.get(k).copied().unwrap_or(0);
+        n("mesh_node_repl_started").saturating_sub(n("mesh_node_repl_ended"))
+    };
     for _ in 0..60 * 20 {
-        if p.meshes
-            .iter()
-            .all(|m| m.metrics_totals().get("mesh_node_repl_started").copied() == Some(1))
-        {
+        if p.meshes.iter().all(|m| live(m) == 1) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        p.meshes
-            .iter()
-            .all(|m| m.metrics_totals().get("mesh_node_repl_started").copied() == Some(1)),
-        "replication started at both ends: A {:?} B {:?}",
+        p.meshes.iter().all(|m| live(m) == 1),
+        "one live replication session at both ends: A {:?} B {:?}",
+        p.meshes[0].metrics_totals(),
+        p.meshes[1].metrics_totals()
+    );
+    eprintln!(
+        "counters after the wait: A {:?} B {:?}",
         p.meshes[0].metrics_totals(),
         p.meshes[1].metrics_totals()
     );
