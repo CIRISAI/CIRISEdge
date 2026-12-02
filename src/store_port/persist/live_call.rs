@@ -19,7 +19,7 @@ use ciris_persist::federation::edition2::group::CommunityFounding;
 use ciris_persist::federation::edition2::ingest::StatementOutcome;
 use ciris_persist::federation::types::CommunityMember;
 
-use super::live_tests::{now_ms, real_node, RealNode};
+use super::live_tests::{now_ms, real_node, real_node_as, RealNode};
 use crate::store_port::{peer_thumbprint, room_group_id, PeerRef, RoomMember, RowId, StorePort};
 
 /// Wait for a condition on counters or store state; never a fixed sleep.
@@ -1096,20 +1096,20 @@ fn persist_adapter_a_dropped_statement_is_a_named_final_outcome() {
     );
 }
 
-/// Would catch owner rows the real store refuses or a failed door read as
-/// admitted: a user code names owner U and node C; U's key record and the
-/// two-voice owner binding of C go through the adapter's `admit_contact_owner`
-/// and are admitted (three rows, none refused).
+/// Would catch owner rows the real store admits but does not resolve: a user
+/// code names owner U (a `user`-role key record) and node C; U's key record
+/// and the two-voice owner binding of C go through the adapter's
+/// `admit_contact_owner`, the rows are admitted and the Kernel's owner reading
+/// names U as C's one owner (`resolved`).
 #[tokio::test]
-async fn persist_adapter_owner_rows_of_a_user_code_are_admitted_and_the_kernels_reading_is_reported(
-) {
+async fn persist_adapter_owner_rows_of_a_user_code_resolve() {
     use crate::store_port::OwnerOutcome;
     use ciris_persist::ask::produce::{further_voice, owner_binding, BindingScope, Pen};
     use ciris_persist::federation::edition2::produce::signer_identity;
     use ciris_verify_core::edition2::fedcode::{EmbeddedNode, Endpoint, FedCodeE2};
     let (a, u, c) = (
         real_node(0xed).await,
-        real_node(0xee).await,
+        real_node_as(0xee, "user").await,
         real_node(0xef).await,
     );
     // A holds C's key record and bind already: the pre-seal answer, through
@@ -1178,12 +1178,5 @@ async fn persist_adapter_owner_rows_of_a_user_code_are_admitted_and_the_kernels_
         )
         .await
         .unwrap();
-    // Admitted, and the Kernel's reading is carried as `resolved`. Here the
-    // owner's key record is a `node`-role record (the fixture's only kind), so
-    // the Kernel names no owner and `resolved` is false: that is its answer,
-    // not the adapter's. The resolving case needs a `user`-role owner key.
-    assert!(
-        matches!(got, OwnerOutcome::Admitted { .. }),
-        "the owner rows are admitted: {got:?}"
-    );
+    assert_eq!(got, OwnerOutcome::Admitted { resolved: true });
 }
