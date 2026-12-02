@@ -445,7 +445,9 @@ async fn store_port_live_blobs_the_bounds_refuse_by_fixed_tokens() {
 async fn store_port_live_blobs_a_withdrawn_file_is_cut_and_not_served() {
     let r = room(0xb6).await;
     let s = &r.live.store;
-    let bytes = b"bytes that will be withdrawn".to_vec();
+    // Over 16 KiB: the file's bytes are a blob (a smaller file carries them in
+    // its row and has no blob to cut).
+    let bytes = b"bytes that will be withdrawn".repeat(700);
     let id = BlobId(Sha256::digest(&bytes).into());
     let (st, row) = r.put_inline(&bytes).await;
     assert_eq!(

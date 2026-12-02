@@ -177,6 +177,12 @@ pub fn plane_error(e: &BlobPlaneError) -> PortError {
         BlobPlaneError::Directory(d) => port_error(d),
         BlobPlaneError::Rows(_) => PortError::Unavailable("blob_plane_rows".to_owned()),
         BlobPlaneError::Store(_) => PortError::Unavailable("blob_plane_store".to_owned()),
+        // Rows the gates read are not all held yet, or a room does not resolve
+        // yet: a wait, never a refusal.
+        BlobPlaneError::Waiting { .. } => PortError::Unavailable("blob_plane_waiting".to_owned()),
+        BlobPlaneError::RoomUnresolved(_) => {
+            PortError::Unavailable("blob_plane_room_unresolved".to_owned())
+        }
     }
 }
 

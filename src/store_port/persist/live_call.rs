@@ -933,3 +933,257 @@ async fn persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells() 
     assert_eq!(p.meshes[0].shaped_links(), 1);
     p.shutdown().await;
 }
+
+/// A code naming `kid` and B's transport keys, as the text a person scans.
+fn node_code_of(kid: [u8; 32], seed: u8) -> crate::store_port::ContactCode {
+    use ciris_verify_core::edition2::fedcode::{Endpoint, FedCodeE2};
+    let mut id = [0u8; 64];
+    id[..32].copy_from_slice(&[seed; 32]);
+    id[32..].copy_from_slice(&[seed.wrapping_add(1); 32]);
+    let code = FedCodeE2::node(
+        kid,
+        Endpoint {
+            transport_identity: id,
+            hints: vec![],
+        },
+    );
+    crate::store_port::ContactCode::new(code.encode().expect("a code").as_bytes())
+}
+
+/// Two real nodes on `MemNet`, B reachable only by its transport keys.
+async fn code_world() -> (
+    RealNode,
+    RealNode,
+    crate::mesh::node::MeshHandle,
+    crate::mesh::node::MeshHandle,
+) {
+    use crate::mesh::link::mem::MemNet;
+    use crate::mesh::link::PeerKeys;
+    use crate::mesh::node::Mesh;
+    let net = MemNet::new(93);
+    let (a, b) = (real_node(0xe5).await, real_node(0xe6).await);
+    let keys = PeerKeys {
+        reticulum_x25519: [0xe6; 32],
+        reticulum_ed25519: [0xe7; 32],
+    };
+    let ma = Mesh::start(super::live_tests::mesh_config(&a, net.node(a.dest), vec![]))
+        .await
+        .unwrap();
+    let mb = Mesh::start(super::live_tests::mesh_config(
+        &b,
+        net.node_with_keys(b.dest, keys),
+        vec![],
+    ))
+    .await
+    .unwrap();
+    (a, b, ma, mb)
+}
+
+/// The persist-adapter twin of
+/// `node_a_code_with_bs_keys_dials_b_with_no_route_heard_and_the_link_keys`:
+/// A holds only B's node code (B's kid and transport keys). The real store
+/// decodes it and records the dial hint, the dial keys the link by B's
+/// transport identity, the real store anchors B's hello against the code (B's
+/// own key record and bind), and both ends attribute each other with no
+/// `code_*` refusal booked.
+#[tokio::test]
+async fn persist_adapter_a_node_code_with_bs_keys_dials_b_and_the_link_keys() {
+    let (a, b, ma, mb) = code_world().await;
+    let code = node_code_of(b.kid, 0xe6);
+    ma.dial_contact_code(&code).await.expect("dialled");
+    until("a and b attribute each other", 30, || async {
+        ma.knows_peer(&PeerRef::new(&b.key)) && mb.knows_peer(&PeerRef::new(&a.key))
+    })
+    .await;
+    // The real store recorded the hint under B's identity-ref.
+    let held = a
+        .store
+        .engine
+        .dial_hints_for(&b.key)
+        .await
+        .unwrap()
+        .expect("the hint is held");
+    assert_eq!(held.transport_identity[..32], [0xe6; 32]);
+    assert!(ma.refusal_totals().keys().all(|t| !t.starts_with("code_")));
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a hello admitted against a code that names another node: the
+/// real store answers `code_node_key_mismatch` by name and stores nothing of
+/// the hello. Asked of the port directly with B's own hello (its key record
+/// and route) against a code for A's kid.
+#[tokio::test]
+async fn persist_adapter_a_code_that_does_not_match_the_hello_is_refused_by_name() {
+    use crate::store_port::AnchorOutcome;
+    let (a, b) = (real_node(0xe8).await, real_node(0xe9).await);
+    let hello: Vec<(RowId, Arc<[u8]>)> = vec![
+        (RowId([1; 32]), Arc::from(&b.record[..])),
+        (RowId([2; 32]), Arc::from(&b.route[..])),
+    ];
+    // The code names A; the hello is B's.
+    let wrong = node_code_of(a.kid, 0xe9);
+    assert_eq!(
+        a.store.admit_dialled_hello(&wrong, &hello).await.unwrap(),
+        AnchorOutcome::Refused {
+            token: "code_node_key_mismatch"
+        }
+    );
+    // The code names B: B's own hello anchors to B.
+    let right = node_code_of(b.kid, 0xe9);
+    assert_eq!(
+        a.store.admit_dialled_hello(&right, &hello).await.unwrap(),
+        AnchorOutcome::Anchored {
+            peer: PeerRef::new(&b.key)
+        }
+    );
+}
+
+/// A user code's owner check, refused by name: the owner key record offered is
+/// not the code's identity's own, so the real store answers
+/// `code_owner_mismatch` and stores nothing. (The admitting case needs an owner
+/// binding signed by two keys; it is not built here.)
+#[tokio::test]
+async fn persist_adapter_an_owner_record_that_is_not_the_codes_identity_is_refused_by_name() {
+    use crate::store_port::OwnerOutcome;
+    use ciris_verify_core::edition2::fedcode::{Endpoint, FedCodeE2};
+    let (a, b, u) = (
+        real_node(0xea).await,
+        real_node(0xeb).await,
+        real_node(0xec).await,
+    );
+    let node = ciris_verify_core::edition2::fedcode::EmbeddedNode {
+        kid: b.kid,
+        endpoint: Endpoint {
+            transport_identity: [0xeb; 64],
+            hints: vec![],
+        },
+    };
+    let code = FedCodeE2::user(u.kid, vec![node]);
+    let code = crate::store_port::ContactCode::new(code.encode().unwrap().as_bytes());
+    // B's key record is offered as the owner's.
+    let got = a
+        .store
+        .admit_contact_owner(&code, &b.record, &[Arc::from(&b.route[..])])
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        OwnerOutcome::Refused {
+            token: "code_owner_mismatch"
+        }
+    );
+}
+
+/// Would catch the mapping of an erased row's re-offer as an error or a
+/// retry: `Dropped` is a named, final outcome, not a fault.
+#[test]
+fn persist_adapter_a_dropped_statement_is_a_named_final_outcome() {
+    use super::{outcome_from, Mapped, ROW_DROPPED_ERASED};
+    use crate::store_port::{PutOutcome, RefusalName};
+    use ciris_persist::federation::edition2::ingest::StatementOutcome;
+    use ciris_persist::federation::edition2::names::RowId as ERow;
+    let got = outcome_from(&StatementOutcome::Dropped {
+        row_id: ERow([3; 32]),
+        new: false,
+    });
+    assert_eq!(
+        got,
+        Mapped::Done(PutOutcome::Refused {
+            name: RefusalName::new(ROW_DROPPED_ERASED),
+            retryable: false
+        })
+    );
+}
+
+/// Would catch owner rows the real store refuses or a failed door read as
+/// admitted: a user code names owner U and node C; U's key record and the
+/// two-voice owner binding of C go through the adapter's `admit_contact_owner`
+/// and are admitted (three rows, none refused).
+#[tokio::test]
+async fn persist_adapter_owner_rows_of_a_user_code_are_admitted_and_the_kernels_reading_is_reported(
+) {
+    use crate::store_port::OwnerOutcome;
+    use ciris_persist::ask::produce::{further_voice, owner_binding, BindingScope, Pen};
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    use ciris_verify_core::edition2::fedcode::{EmbeddedNode, Endpoint, FedCodeE2};
+    let (a, u, c) = (
+        real_node(0xed).await,
+        real_node(0xee).await,
+        real_node(0xef).await,
+    );
+    // A holds C's key record and bind already: the pre-seal answer, through
+    // the port.
+    let hello: Vec<(RowId, Arc<[u8]>)> = vec![
+        (RowId([1; 32]), Arc::from(&c.record[..])),
+        (RowId([2; 32]), Arc::from(&c.route[..])),
+    ];
+    let node_code = node_code_of(c.kid, 0xef);
+    assert!(matches!(
+        a.store
+            .admit_dialled_hello(&node_code, &hello)
+            .await
+            .unwrap(),
+        crate::store_port::AnchorOutcome::Anchored { .. }
+    ));
+    let (kid_u, iss_u) = signer_identity(&u.signer).await.expect("identity");
+    let (kid_c, iss_c) = signer_identity(&c.signer).await.expect("identity");
+    let (pen_u, pen_c) = (
+        Pen {
+            kid: kid_u,
+            iss: iss_u,
+        },
+        Pen {
+            kid: kid_c,
+            iss: iss_c,
+        },
+    );
+    let draft = owner_binding(
+        &pen_u,
+        &c.key,
+        &["infra:serve".to_owned()],
+        &BindingScope::Federation,
+        now_ms(),
+    )
+    .expect("a binding");
+    let by_owner = u
+        .store
+        .engine
+        .sign_draft(&draft)
+        .await
+        .expect("owner voice");
+    let by_node = c
+        .store
+        .engine
+        .sign_draft(&further_voice(&by_owner, &pen_c).expect("node voice draft"))
+        .await
+        .expect("node voice");
+    let code = FedCodeE2::user(
+        u.kid,
+        vec![EmbeddedNode {
+            kid: c.kid,
+            endpoint: Endpoint {
+                transport_identity: [0xef; 64],
+                hints: vec![],
+            },
+        }],
+    );
+    let code = crate::store_port::ContactCode::new(code.encode().unwrap().as_bytes());
+    let got = a
+        .store
+        .admit_contact_owner(
+            &code,
+            &u.record,
+            &[Arc::from(&by_owner[..]), Arc::from(&by_node[..])],
+        )
+        .await
+        .unwrap();
+    // Admitted, and the Kernel's reading is carried as `resolved`. Here the
+    // owner's key record is a `node`-role record (the fixture's only kind), so
+    // the Kernel names no owner and `resolved` is false: that is its answer,
+    // not the adapter's. The resolving case needs a `user`-role owner key.
+    assert!(
+        matches!(got, OwnerOutcome::Admitted { .. }),
+        "the owner rows are admitted: {got:?}"
+    );
+}

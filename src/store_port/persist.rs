@@ -65,12 +65,94 @@ use ciris_persist::federation::edition2::store::{ServedStatement, StatementCurso
 use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 
 use super::{
-    AccordItem as PortAccordItem, AccordSet as PortAccordSet, AdoptItem, AdoptOutcome, Audience,
-    BlobId, BlobWriter, BootstrapHint, BootstrapHints, BootstrapKind, ChunkEntry, Cursor, FeedItem,
-    Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, Page,
-    PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember,
+    AccordItem as PortAccordItem, AccordSet as PortAccordSet, AdoptItem, AdoptOutcome,
+    AnchorOutcome, Audience, BlobId, BlobWriter, BootstrapHint, BootstrapHints, BootstrapKind,
+    ChunkEntry, ContactCode, ContactKind, Cursor, DialHint, DialHints, FeedItem, Holders,
+    MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OwnerOutcome,
+    Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember,
     RouteAnswer, RouteWait, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
 };
+
+use ciris_persist::federation::edition2::contact as engine_contact;
+use ciris_persist::federation::edition2::contact::{
+    ContactKind as EngineContactKind, DialHint as EngineDialHint, DialHints as EngineDialHints,
+    KernelOwner,
+};
+use ciris_verify_core::edition2::fedcode::{Endpoint, FedCodeE2, Kind as FedKind};
+
+/// The code, decoded: its bytes are the displayed or QR text.
+fn decode_contact_code(code: &ContactCode) -> Result<FedCodeE2, PortError> {
+    let text = std::str::from_utf8(&code.0)
+        .map_err(|_| PortError::Corrupt("contact code is not text".to_owned()))?;
+    FedCodeE2::decode(text).map_err(|e| PortError::Corrupt(format!("contact code: {}", e.token())))
+}
+
+/// The nodes a code reaches: a node code's own, a user code's embedded ones.
+fn contact_nodes(c: &FedCodeE2) -> Vec<([u8; 32], Endpoint)> {
+    match (&c.endpoint, c.kind) {
+        (Some(e), FedKind::Node) => vec![(c.kid, e.clone())],
+        _ => c
+            .nodes
+            .iter()
+            .map(|n| (n.kid, n.endpoint.clone()))
+            .collect(),
+    }
+}
+
+/// A failed record: a refusal by name is the code's fault, anything else the store's.
+fn contact_port_error(e: &EngineError) -> PortError {
+    match e {
+        EngineError::MalformedRow { reason, .. } => {
+            PortError::Corrupt(format!("contact dial hints refused: {reason}"))
+        }
+        other => port_error(other),
+    }
+}
+
+/// What the pre-seal door decided, as the port's outcome for the code's node.
+fn anchor_outcome_of(a: &engine_contact::PreSealAdmission, node: PeerRef) -> AnchorOutcome {
+    use ciris_persist::federation::edition2::ingest::{
+        ReplicatedStatementOutcome, StatementOutcome,
+    };
+    for o in [&a.key_record, &a.route] {
+        if let ReplicatedStatementOutcome::Refused { reason } = o {
+            return AnchorOutcome::Refused {
+                token: reason.as_str(),
+            };
+        }
+    }
+    let pending = |o: &ReplicatedStatementOutcome| {
+        matches!(
+            o,
+            ReplicatedStatementOutcome::Admitted(StatementOutcome::Pending { .. })
+                | ReplicatedStatementOutcome::Unchanged(StatementOutcome::Pending { .. })
+        )
+    };
+    if pending(&a.route) {
+        return AnchorOutcome::Waiting(WaitKind::Other(Arc::from("route_pending")));
+    }
+    AnchorOutcome::Anchored { peer: node }
+}
+
+/// What the owner door decided.
+fn owner_outcome_of(o: &engine_contact::ContactOwner) -> OwnerOutcome {
+    use ciris_persist::federation::edition2::ingest::ReplicatedStatementOutcome;
+    for out in &o.outcomes {
+        if let ReplicatedStatementOutcome::Refused { reason } = out {
+            return OwnerOutcome::Refused {
+                token: reason.as_str(),
+            };
+        }
+    }
+    match &o.kernel_owner {
+        KernelOwner::Waiting { .. } => {
+            OwnerOutcome::Waiting(WaitKind::Other(Arc::from("owner_binding_incomplete")))
+        }
+        _ => OwnerOutcome::Admitted {
+            resolved: o.owner_resolved,
+        },
+    }
+}
 
 /// The most statements the engine serves in one page, less one, so a page
 /// of that size can ask for one more and learn whether the feed goes on.
@@ -754,8 +836,16 @@ pub enum Mapped {
 
 /// Map a local-door outcome. A statement already held is `AlreadyHeld`.
 pub fn outcome_from(o: &StatementOutcome) -> Mapped {
-    use StatementOutcome::{KeyPlane, Pending, Row, Voice};
+    use StatementOutcome::{Dropped, KeyPlane, Pending, Row, Voice};
     match o {
+        // Not kept: the row was erased and this node holds the record that
+        // erased it (CC 3.1.3.4). A deletion duty, not an error and not a
+        // verdict on the row: a named, final outcome, so the id is not wanted
+        // again.
+        Dropped { .. } => Mapped::Done(PutOutcome::Refused {
+            name: RefusalName::new(ROW_DROPPED_ERASED),
+            retryable: false,
+        }),
         KeyPlane { new, .. } | Voice { new, .. } | Row { new, .. } => Mapped::Done(if *new {
             PutOutcome::Admitted
         } else {
@@ -770,6 +860,10 @@ pub fn outcome_from(o: &StatementOutcome) -> Mapped {
         }
     }
 }
+
+/// The name of the outcome for a statement whose row was erased here and not
+/// kept again (`StatementOutcome::Dropped`).
+pub const ROW_DROPPED_ERASED: &str = "row_dropped_erased";
 
 /// The reason persist refuses a re-offer of a row a tombstone covers: a
 /// deletion duty, final. The id is not wanted again from any peer.
@@ -1385,6 +1479,133 @@ impl StorePort for PersistStore {
         statements: &[Arc<[u8]>],
     ) -> Result<PutOutcome, PortError> {
         self.apply_object_impl(from, statements).await
+    }
+
+    async fn record_dial_hints(&self, code: &ContactCode) -> Result<DialHints, PortError> {
+        let decoded = decode_contact_code(code)?;
+        let nodes = contact_nodes(&decoded);
+        let identity = (decoded.kind == FedKind::User)
+            .then(|| ciris_verify_core::edition2::identity_ref(&decoded.kid));
+        let kind = match decoded.kind {
+            FedKind::User => Some(EngineContactKind::User),
+            FedKind::Node => Some(EngineContactKind::Node),
+            _ => None,
+        };
+        let mut first: Option<DialHints> = None;
+        for (kid, endpoint) in nodes {
+            let mut hints = Vec::new();
+            for h in &endpoint.hints {
+                // A hint the parser cannot name is skipped, as a dialler skips it.
+                if let Ok((tag, body)) = ciris_verify_core::edition2::fedcode::hint_parts(h) {
+                    hints.push(EngineDialHint { tag, body });
+                }
+            }
+            let node = ciris_verify_core::edition2::identity_ref(&kid);
+            let record = EngineDialHints {
+                node: node.clone(),
+                transport_identity: endpoint.transport_identity.to_vec(),
+                hints,
+                identity: identity.clone(),
+                kind,
+                recorded_at_ms: 0,
+            };
+            self.engine
+                .record_dial_hints(record)
+                .await
+                .map_err(|e| contact_port_error(&e))?;
+            if first.is_none() {
+                first = Some(DialHints {
+                    node: PeerRef::new(&node),
+                    transport_identity: Box::new(endpoint.transport_identity),
+                    hints: endpoint
+                        .hints
+                        .iter()
+                        .filter_map(|h| {
+                            ciris_verify_core::edition2::fedcode::hint_parts(h)
+                                .ok()
+                                .map(|(tag, body)| DialHint { tag, body })
+                        })
+                        .collect(),
+                    identity: identity.as_deref().map(PeerRef::new),
+                    kind: match decoded.kind {
+                        FedKind::User => Some(ContactKind::User),
+                        FedKind::Node => Some(ContactKind::Node),
+                        _ => None,
+                    },
+                });
+            }
+        }
+        // A user code carries several nodes and the port answers the first;
+        // every one is recorded. A code with no node has nothing to dial.
+        first.ok_or_else(|| PortError::Corrupt("contact code names no node".to_owned()))
+    }
+
+    async fn admit_dialled_hello(
+        &self,
+        code: &ContactCode,
+        statements: &[(RowId, Arc<[u8]>)],
+    ) -> Result<AnchorOutcome, PortError> {
+        let decoded = decode_contact_code(code)?;
+        let mut refusal: Option<&'static str> = None;
+        for (kid, _) in contact_nodes(&decoded) {
+            let dialled = ciris_verify_core::edition2::identity_ref(&kid);
+            let stmts: Vec<&[u8]> = statements.iter().map(|(_, b)| &b[..]).collect();
+            let (record, route) = match engine_contact::pre_seal_rows(&dialled, &stmts) {
+                Ok(p) => p,
+                Err(EngineError::MalformedRow { reason, .. }) => {
+                    refusal.get_or_insert(reason);
+                    continue;
+                }
+                Err(e) => return Err(port_error(&e)),
+            };
+            return match self
+                .engine
+                .admit_pre_seal_answer(&dialled, record, route)
+                .await
+            {
+                Ok(a) => Ok(anchor_outcome_of(&a, PeerRef::new(&dialled))),
+                Err(EngineError::MalformedRow { reason, .. }) => {
+                    Ok(AnchorOutcome::Refused { token: reason })
+                }
+                Err(e) => Err(port_error(&e)),
+            };
+        }
+        Ok(AnchorOutcome::Refused {
+            token: refusal.unwrap_or("code_node_key_mismatch"),
+        })
+    }
+
+    async fn admit_contact_owner(
+        &self,
+        code: &ContactCode,
+        owner_key_record: &[u8],
+        binding: &[Arc<[u8]>],
+    ) -> Result<OwnerOutcome, PortError> {
+        let decoded = decode_contact_code(code)?;
+        if decoded.kind != FedKind::User {
+            // A node code has no owner step: nothing to check, nothing stored.
+            return Ok(OwnerOutcome::Admitted { resolved: false });
+        }
+        let identity = ciris_verify_core::edition2::identity_ref(&decoded.kid);
+        let mut refusal: Option<&'static str> = None;
+        for (kid, _) in contact_nodes(&decoded) {
+            let node = ciris_verify_core::edition2::identity_ref(&kid);
+            match self
+                .engine
+                .admit_contact_owner_rows(&node, &identity, owner_key_record, binding)
+                .await
+            {
+                Ok(o) => return Ok(owner_outcome_of(&o)),
+                // Nothing stored on a refusal: try the code's next node.
+                Err(EngineError::MalformedRow { reason, .. }) => {
+                    refusal.get_or_insert(reason);
+                }
+                Err(e) => return Err(port_error(&e)),
+            }
+        }
+        Ok(OwnerOutcome::Refused {
+            token: refusal.unwrap_or("code_owner_binding_not_for_node"),
+        })
     }
 
     async fn bootstrap_hints(&self) -> Result<BootstrapHints, PortError> {
