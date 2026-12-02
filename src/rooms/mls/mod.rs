@@ -23,6 +23,8 @@ pub mod state;
 pub mod stream_key;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod tree_keys;
 pub mod welcome_wrap;
 
 /// The MLS ciphersuite EVERY room group is pinned to: `0x004D` -- X-Wing
