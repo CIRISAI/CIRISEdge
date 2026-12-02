@@ -28,7 +28,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 #[cfg(any(test, feature = "mesh-harness"))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -328,6 +329,22 @@ impl RowBook {
     }
 }
 
+/// Count: a session was kicked by the node (`resume`): one round, at once.
+pub const TOKEN_KICKED: &str = "mesh_node_repl_kicked";
+/// Count: a feed read was smaller than the session asked (the load ladder).
+pub const TOKEN_PAGE_LOWERED: &str = "mesh_load_page_lowered";
+
+/// What the node's lifecycle and load ladder reach a running session by.
+#[derive(Debug, Clone)]
+pub struct DriverPulse {
+    /// Fires when the node kicks every session (`resume`). One kick is one
+    /// `StoreChanged`; kicks that arrive while the session is busy coalesce.
+    pub kick: watch::Receiver<u64>,
+    /// The most rows one feed read returns (the ladder's lever); `0` is no
+    /// cap.
+    pub page_cap: Arc<std::sync::atomic::AtomicUsize>,
+}
+
 /// Settings for [`run_peer`].
 #[derive(Debug, Clone)]
 pub struct DriverConfig {
@@ -351,6 +368,8 @@ pub struct DriverConfig {
     pub lane: Option<LanePolicy>,
     /// Fires when the lane of some statements changed.
     pub lane_changed: Option<watch::Receiver<u64>>,
+    /// The node's kick and page cap. `None`: the session has neither.
+    pub pulse: Option<DriverPulse>,
 }
 
 impl Default for DriverConfig {
@@ -364,6 +383,7 @@ impl Default for DriverConfig {
             row_book: None,
             lane: None,
             lane_changed: None,
+            pulse: None,
         }
     }
 }
@@ -462,6 +482,8 @@ struct Driver {
     /// Fires when the lane of some statements changed (a bulk link came up or
     /// went down).
     lane_changed: Option<watch::Receiver<u64>>,
+    /// The node's kick and page cap.
+    pulse: Option<DriverPulse>,
 }
 
 impl Driver {
@@ -646,6 +668,18 @@ impl Driver {
         limit: usize,
     ) -> Result<Event<'static>, Stop> {
         let s = &*self.ctx.store;
+        // The ladder's page cap: a smaller read costs more round trips and no
+        // row (`more` carries the walk on).
+        let cap = self
+            .pulse
+            .as_ref()
+            .map_or(0, |p| p.page_cap.load(Ordering::Relaxed));
+        let limit = if cap > 0 && cap < limit {
+            self.ctx.counters.add(TOKEN_PAGE_LOWERED);
+            cap
+        } else {
+            limit
+        };
         let page = match class {
             None => self.ctx.retry(|| s.since(cursor, limit)).await?,
             // A store with no per-class feed says `Unavailable`: that is an
@@ -673,6 +707,7 @@ impl Driver {
         })
     }
 
+    #[allow(clippy::too_many_lines)] // one event loop with its arms
     async fn run(
         mut self,
         mut frames_in: mpsc::Receiver<Frame>,
@@ -684,6 +719,7 @@ impl Driver {
     ) -> PeerSession {
         let mut link_rate = self.link_rate.take();
         let mut lane_changed = self.lane_changed.take();
+        let mut kick = self.pulse.as_ref().map(|p| p.kick.clone());
         let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms.max(1)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut shutdown_gone = false;
@@ -734,6 +770,20 @@ impl Driver {
                 }
                 Some(ev) = next_aux_event(&mut link_rate, &mut lane_changed) => {
                     stop = self.handle(ev).await.err();
+                }
+                r = async {
+                    match kick.as_mut() {
+                        Some(k) => k.changed().await.ok(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match r {
+                        Some(()) => {
+                            self.ctx.counters.add(TOKEN_KICKED);
+                            stop = self.handle(Event::StoreChanged).await.err();
+                        }
+                        None => kick = None,
+                    }
                 }
                 r = changed.changed(), if !changed_gone => {
                     match r {
@@ -896,6 +946,7 @@ pub async fn run_peer(
         wake_at: None,
         link_rate: cfg.link_rate,
         lane_changed: cfg.lane_changed,
+        pulse: cfg.pulse,
     };
     driver
         .run(frames_in, frames_out, changed, clock, cfg.tick_ms, shutdown)
@@ -939,6 +990,7 @@ mod tests {
             row_book: None,
             lane: None,
             lane_changed: None,
+            pulse: None,
             replicate: fast(),
             tick_ms: 5,
             store_retry_ms: 2,

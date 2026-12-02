@@ -268,6 +268,17 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_hello` | `src/mesh/frame.rs` |
 | `mesh_hidden_register_failed` | `src/mesh/wire/hidden.rs` |
 | `mesh_hidden_table_full` | `src/mesh/hidden/table.rs` |
+| `mesh_load_announce_held` | `src/mesh/dialer.rs` |
+| `mesh_load_blob_pull_paused` | `src/mesh/pressure.rs` |
+| `mesh_load_bulk_dial_held` | `src/mesh/pressure.rs` |
+| `mesh_load_page_lowered` | `src/mesh/driver.rs` |
+| `mesh_load_pressure_critical` | `src/mesh/pressure.rs` |
+| `mesh_load_pressure_normal` | `src/mesh/pressure.rs` |
+| `mesh_load_pressure_warning` | `src/mesh/pressure.rs` |
+| `mesh_load_stranger_dial_held` | `src/mesh/dialer.rs` |
+| `mesh_load_tier_audio_files` | `src/mesh/pressure.rs` |
+| `mesh_load_tier_chat_contacts` | `src/mesh/pressure.rs` |
+| `mesh_load_tier_full` | `src/mesh/pressure.rs` |
 | `mesh_mail_ack_unknown` | `src/mesh/mailbox.rs` |
 | `mesh_mail_delivered` | `src/mesh/mailbox.rs` |
 | `mesh_mail_delivered_no_host` | `src/mesh/node.rs` |
@@ -335,12 +346,14 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_answer_too_large` | `src/mesh/node.rs` |
 | `mesh_node_consumer_exists` | `src/mesh/node.rs` |
 | `mesh_node_consumer_full` | `src/mesh/node.rs` |
+| `mesh_node_dial_abandoned` | `src/mesh/pressure.rs` |
 | `mesh_node_dial_failed` | `src/mesh/node.rs` |
 | `mesh_node_dial_held_no_anchor` | `src/mesh/dialer.rs` |
 | `mesh_node_dial_held_released` | `src/mesh/dialer.rs` |
 | `mesh_node_dial_started` | `src/mesh/node.rs` |
 | `mesh_node_events_taken` | `src/mesh/node.rs` |
 | `mesh_node_idle_timeout_too_short` | `src/mesh/node.rs` |
+| `mesh_node_link_closed_suspended` | `src/mesh/pressure.rs` |
 | `mesh_node_link_dropped` | `src/mesh/node.rs` |
 | `mesh_node_links_dropped` | `src/mesh/node.rs` |
 | `mesh_node_no_link` | `src/mesh/node.rs` |
@@ -358,6 +371,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_repl_fed_object` | `src/mesh/node.rs` |
 | `mesh_node_repl_fed_row` | `src/mesh/node.rs` |
 | `mesh_node_repl_fed_want` | `src/mesh/node.rs` |
+| `mesh_node_repl_kicked` | `src/mesh/driver.rs` |
 | `mesh_node_repl_skipped` | `src/mesh/node.rs` |
 | `mesh_node_repl_started` | `src/mesh/node.rs` |
 | `mesh_node_repl_unattributed` | `src/mesh/node.rs` |
@@ -365,11 +379,15 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_request_no_transcript` | `src/mesh/node.rs` |
 | `mesh_node_request_refused` | `src/mesh/node.rs` |
 | `mesh_node_response_dropped` | `src/mesh/node.rs` |
+| `mesh_node_resumed` | `src/mesh/pressure.rs` |
 | `mesh_node_rooms_open` | `src/mesh/node.rs` |
 | `mesh_node_run_links_failed` | `src/mesh/node.rs` |
 | `mesh_node_send_failed` | `src/mesh/node.rs` |
 | `mesh_node_shutdown` | `src/mesh/node.rs` |
 | `mesh_node_store` | `src/mesh/node.rs` |
+| `mesh_node_suspend_deadline` | `src/mesh/pressure.rs` |
+| `mesh_node_suspend_quiescent` | `src/mesh/pressure.rs` |
+| `mesh_node_suspended` | `src/mesh/pressure.rs` |
 | `mesh_node_timeout` | `src/mesh/node.rs` |
 | `mesh_node_verdict_closed` | `src/mesh/node.rs` |
 | `mesh_node_verdict_kept` | `src/mesh/node.rs` |
@@ -612,4 +630,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-603 tokens.
+621 tokens.

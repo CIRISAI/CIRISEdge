@@ -1,0 +1,307 @@
+//! The host's lifecycle verbs on a running node: `suspend`, `resume` and
+//! `set_load_pressure`, and the state they share with the loops.
+//!
+//! # `suspend(deadline)`, in order
+//!
+//! 1. **Stop starting.** `quiet` turns on: the periodic loops (the dial
+//!    ticker, the room tick, the call retry, the media keeper) stop their
+//!    timers, a link that comes up is closed, a replication session is not
+//!    started. The dial policy is parked (`DialEvent::Suspend`) and the send
+//!    gate refuses new work (`Lifecycle::drain`).
+//! 2. **Drain.** In-flight sends and dials finish, up to the deadline.
+//! 3. **Cancel and close.** The gate closes hard (whatever is still in flight
+//!    is cancelled), every link is closed while the interfaces can still
+//!    carry the closes, and the call waits (to the deadline) for the link
+//!    tasks and replication sessions to end: they own the in-flight store
+//!    writes, so their end is the flush. Nothing is torn down: keys, the peer
+//!    table, each peer's replication cursor and the room grants stay in
+//!    memory.
+//! 4. **Stop the transport** (`LinkLayer::suspend_transport`): no socket stays
+//!    open.
+//!
+//! It returns whether every count reached zero before the deadline. When it
+//! did not, the same cancel happened and nothing runs, but the answer is
+//! `false`. The deadline is never widened.
+//!
+//! # `resume()`
+//!
+//! Reopens the transport, opens the gate, turns `quiet` off, tells the dial
+//! policy (`DialEvent::Resume`: it announces and redials at once the peers
+//! that were preferred, wanted or linked), and kicks every replication
+//! session. The new links start their sessions with a first round at once;
+//! kicks coalesce to one per session (a peer and a lane) however many
+//! `resume` calls came in.
+//!
+//! # `set_load_pressure(p)`
+//!
+//! Hands the host's verdict to the [`SharedLadder`] (on the node's clock) and
+//! applies the effective tier's [`ShedPlan`] (see `mesh::pressure` for the
+//! table). The ladder lowers one tier at a time after its cooldowns; the dial
+//! tick settles it, so a tier falls on time with no further host call.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::watch;
+
+use super::{DialEvent, MeshHandle, Scope, Shared};
+use crate::load_ladder::{
+    EdgeLoadSignals, LadderConfig, LoadPressure, ServiceTier, SharedLadder, TimeFn,
+};
+use crate::mesh::driver::Clock;
+use crate::mesh::pressure::{
+    ShedPlan, TOKEN_PRESSURE_CRITICAL, TOKEN_PRESSURE_NORMAL, TOKEN_PRESSURE_WARNING,
+    TOKEN_RESUMED, TOKEN_SUSPENDED, TOKEN_SUSPEND_DEADLINE, TOKEN_SUSPEND_QUIESCENT,
+};
+use crate::transport::lifecycle::{settle, Lifecycle, SuspendReport};
+
+/// What the lifecycle verbs and the loops share.
+pub(super) struct LifeState {
+    /// The send gate and the task counts.
+    pub gate: Arc<Lifecycle>,
+    /// `true` from the start of a suspend to the end of the next resume.
+    pub quiet: watch::Sender<bool>,
+    /// Bumped by `resume`: every running session takes one kick.
+    pub kick: watch::Sender<u64>,
+    /// The load ladder, on the node's clock.
+    pub ladder: SharedLadder,
+    /// The most rows one feed read returns; `0` is no cap.
+    pub page_cap: Arc<AtomicUsize>,
+    /// New bulk-plane dials are held (the ladder's top tier).
+    pub bulk_held: AtomicBool,
+    /// The hold was counted this episode.
+    pub bulk_held_counted: AtomicBool,
+    /// The dial loop has taken the suspend (it dials and announces nothing).
+    pub dial_parked: AtomicBool,
+    /// The tier the plan was last applied for.
+    pub applied: Mutex<ServiceTier>,
+}
+
+impl LifeState {
+    pub(super) fn new(gate: Arc<Lifecycle>, clock: Arc<dyn Clock>) -> Self {
+        let time = TimeFn(Arc::new(move || clock.now_ms()));
+        Self {
+            gate,
+            quiet: watch::Sender::new(false),
+            kick: watch::Sender::new(0),
+            ladder: SharedLadder::with_time(LadderConfig::default(), time),
+            page_cap: Arc::new(AtomicUsize::new(0)),
+            bulk_held: AtomicBool::new(false),
+            bulk_held_counted: AtomicBool::new(false),
+            dial_parked: AtomicBool::new(false),
+            applied: Mutex::new(ServiceTier::FullOps),
+        }
+    }
+
+    /// Whether a suspend is under way or done.
+    pub(super) fn is_quiet(&self) -> bool {
+        *self.quiet.borrow()
+    }
+}
+
+/// Wait for the next tick of `tick`, never while quiet: a suspended node has
+/// no running timer. Cancel-safe.
+pub(super) async fn tick_unless_quiet(
+    tick: &mut tokio::time::Interval,
+    quiet: &mut watch::Receiver<bool>,
+) {
+    loop {
+        if *quiet.borrow_and_update() {
+            if quiet.wait_for(|q| !*q).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            tick.reset();
+            continue;
+        }
+        tokio::select! {
+            _ = tick.tick() => return,
+            r = quiet.changed() => {
+                if r.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+}
+
+/// Apply the plan of `tier`: the dial policy's holds, the page cap, the bulk
+/// dial hold and the blob pull hold. Counted once per entry into a tier.
+pub(super) fn apply_tier(sh: &Shared, tier: ServiceTier) {
+    let mut applied = sh
+        .life
+        .applied
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *applied == tier {
+        return;
+    }
+    *applied = tier;
+    sh.rec.count(ShedPlan::tier_token(tier), Scope::Node);
+    let plan = ShedPlan::of(tier, sh.driver_cfg.replicate.feed_page_limit);
+    sh.life
+        .page_cap
+        .store(plan.page_cap.unwrap_or(0), Ordering::Relaxed);
+    sh.life
+        .bulk_held
+        .store(plan.bulk_dials_held, Ordering::Release);
+    sh.life.bulk_held_counted.store(false, Ordering::Release);
+    if let Some(b) = sh.blobs.get() {
+        b.hold_pulls(plan.blob_pulls_held);
+    }
+    sh.dial_event(DialEvent::Shed {
+        announce: plan.announce_held,
+        strangers: plan.strangers_held,
+        now_ms: sh.clock.now_ms(),
+    });
+}
+
+/// One settle of the ladder on the node's clock, from the dial tick: a tier
+/// that is held up only by a cooldown falls when the cooldown ends.
+pub(super) fn ladder_tick(sh: &Shared) {
+    if sh.life.ladder.tier() == ServiceTier::FullOps
+        && *sh
+            .life
+            .applied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == ServiceTier::FullOps
+    {
+        return;
+    }
+    let tier = sh.life.ladder.report(EdgeLoadSignals::default());
+    apply_tier(sh, tier);
+}
+
+impl MeshHandle {
+    /// The host's app went to the background: stop dialling and replicating,
+    /// finish or abandon what is in flight, close every link and stop the
+    /// transport, all within `deadline`. The session is NOT torn down: keys,
+    /// the peer table and the room grants stay in memory. Returns whether
+    /// nothing was left running before the deadline; either way nothing runs
+    /// when it returns. See the module docs for the order.
+    pub async fn suspend(&self, deadline: Duration) -> bool {
+        self.suspend_report(deadline).await.quiescent
+    }
+
+    /// [`Self::suspend`], with what it measured.
+    pub async fn suspend_report(&self, deadline: Duration) -> SuspendReport {
+        let sh = &self.sh;
+        let gate = &sh.life.gate;
+        let _op = gate.lock_op().await;
+        let end = tokio::time::Instant::now() + deadline;
+        sh.rec.count(TOKEN_SUSPENDED, Scope::Node);
+        let measure = |already: bool, quiescent: bool| SuspendReport {
+            already_suspended: already,
+            quiescent,
+            links_open: sh.lock().links.len(),
+            sends_in_flight: gate.sends_in_flight(),
+            dials_running: gate.dials(),
+            sessions_running: gate.sessions(),
+            link_tasks_running: gate.link_tasks(),
+        };
+        let idle = || {
+            gate.sends_in_flight() == 0
+                && gate.dials() == 0
+                && gate.sessions() == 0
+                && gate.link_tasks() == 0
+                && sh.lock().links.is_empty()
+        };
+        if sh.life.is_quiet() && gate.is_suspended() {
+            return measure(true, idle());
+        }
+        // 1. Stop starting.
+        sh.life.quiet.send_replace(true);
+        gate.drain();
+        sh.dial_event(DialEvent::Suspend {
+            now_ms: sh.clock.now_ms(),
+        });
+        // 2. Drain: what is in flight finishes, or the deadline comes.
+        let drained = settle(end, || {
+            let v = sh.life.dial_parked.load(Ordering::Acquire)
+                && gate.sends_in_flight() == 0
+                && gate.dials() == 0;
+            async move { v }
+        })
+        .await;
+        // 3. Cancel the rest, close every link, wait for their tasks.
+        gate.close_gate();
+        let links: Vec<_> = sh.lock().links.keys().copied().collect();
+        for l in links {
+            sh.layer.close(l).await;
+        }
+        let settled = settle(end, || {
+            let v = idle();
+            async move { v }
+        })
+        .await;
+        // 4. No socket stays open. A link that came up in between is closed
+        // by the transport stopping (and by the up-handler, which refuses it).
+        sh.layer.suspend_transport().await;
+        let settled = settled || idle();
+        let quiescent = drained && settled;
+        sh.rec.count(
+            if quiescent {
+                TOKEN_SUSPEND_QUIESCENT
+            } else {
+                TOKEN_SUSPEND_DEADLINE
+            },
+            Scope::Node,
+        );
+        measure(false, quiescent)
+    }
+
+    /// The host's app is in the foreground again: reopen the transport,
+    /// announce, redial the peers that were preferred, wanted or linked, and
+    /// kick every replication round at once. A session starts its round the
+    /// moment its link is up; one already running takes at most one kick per
+    /// peer and lane, however many times this is called.
+    pub async fn resume(&self) {
+        let sh = &self.sh;
+        let gate = &sh.life.gate;
+        let _op = gate.lock_op().await;
+        sh.rec.count(TOKEN_RESUMED, Scope::Node);
+        if gate.is_suspended() {
+            sh.layer.resume_transport().await;
+            gate.open_gate();
+            sh.life.dial_parked.store(false, Ordering::Release);
+            sh.life.quiet.send_replace(false);
+            sh.dial_event(DialEvent::Resume {
+                now_ms: sh.clock.now_ms(),
+            });
+        } else {
+            // Not suspended: the network may still have changed under a
+            // running node. Announce and redial what has no link.
+            sh.dial_event(DialEvent::NetworkChanged {
+                now_ms: sh.clock.now_ms(),
+            });
+        }
+        sh.life.kick.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// The host's load verdict. Edge picks what to shed (the table in
+    /// `mesh::pressure`) and returns the tier now applied: a raise is at
+    /// once, a lowering is one tier per cooldown (the ladder's hysteresis),
+    /// so returning to `Normal` may answer a higher tier until the cooldown
+    /// has run, and the sheds follow that tier.
+    pub fn set_load_pressure(&self, p: LoadPressure) -> ServiceTier {
+        let sh = &self.sh;
+        sh.rec.count(
+            match p {
+                LoadPressure::Normal => TOKEN_PRESSURE_NORMAL,
+                LoadPressure::Warning => TOKEN_PRESSURE_WARNING,
+                LoadPressure::Critical => TOKEN_PRESSURE_CRITICAL,
+            },
+            Scope::Node,
+        );
+        let tier = sh.life.ladder.set_host_pressure(p);
+        apply_tier(sh, tier);
+        tier
+    }
+
+    /// The tier the node runs at now.
+    #[must_use]
+    pub fn service_tier(&self) -> ServiceTier {
+        self.sh.life.ladder.tier()
+    }
+}

@@ -290,6 +290,11 @@ pub enum LinkError {
     /// The layer failed underneath: the text is for logs, not for matching.
     #[error("link: layer failure: {0}")]
     Layer(String),
+    /// The node is suspended (the host is in the background): nothing is
+    /// sent, dialled or announced until `resume`. A wait, not a failure of
+    /// the peer or the path.
+    #[error("link: suspended")]
+    Suspended,
 }
 
 impl LinkError {
@@ -308,6 +313,7 @@ impl LinkError {
             Self::PathChanged => "link_path_changed",
             Self::SendStalled => "link_send_stalled",
             Self::Layer(_) => "link_layer_failure",
+            Self::Suspended => "link_suspended",
         }
     }
 }
@@ -547,4 +553,15 @@ pub trait LinkLayer: Send + Sync + 'static {
     fn path_of(&self, _link: LinkHandle, _peer: [u8; 16]) -> PathKind {
         PathKind::Unknown
     }
+
+    /// Stop the transport for the host's background: no socket, interface or
+    /// listener stays open and nothing is received. The node closes every
+    /// link first (while the interfaces can still carry the closes), then
+    /// calls this. The default does nothing: a layer with no sockets of its
+    /// own has nothing to stop.
+    async fn suspend_transport(&self) {}
+
+    /// Reopen what [`Self::suspend_transport`] stopped, keeping the layer's
+    /// identity, destinations and announce policy.
+    async fn resume_transport(&self) {}
 }

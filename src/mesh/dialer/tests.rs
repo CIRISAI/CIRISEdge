@@ -1096,3 +1096,114 @@ fn held_destinations_stay_inside_the_seen_cap_and_are_evicted_last() {
     assert_eq!(count(&acts, SEEN_EVICTED), 1);
     assert_eq!(a.held().len(), 1, "the oldest held entry was forgotten");
 }
+
+// ---------------------------------------------------------------- lifecycle
+
+/// A suspended dialler dials nothing and announces nothing however long it
+/// waits, and resuming redials what had a link or a preference at once (a
+/// stranger that never had a link keeps its own timers).
+#[test]
+fn suspend_parks_the_dialler_and_resume_redials_what_it_remembered() {
+    let mut x = Dialer::new(
+        d(0),
+        DialerConfig {
+            prefer: vec![d(1)],
+            ..cfg()
+        },
+    );
+    x.on(DialEvent::Start { now_ms: 0 });
+    x.on(DialEvent::DialResult {
+        destination: d(1),
+        ok: false,
+        now_ms: 1,
+    });
+    // d(2) is linked; d(3) was only heard and is backing off.
+    x.on(heard(2, 2));
+    x.on(attr(2, 7, true, 3));
+    // d(3) was heard, dialled and failed: it is backing off.
+    x.on(heard(3, 4));
+    x.on(DialEvent::DialResult {
+        destination: d(3),
+        ok: false,
+        now_ms: 5,
+    });
+    let a = x.on(DialEvent::Suspend { now_ms: 10 });
+    assert!(a.is_empty(), "suspend asks nothing: {a:?}");
+    for t in [20, 40, 60] {
+        let a = x.on(DialEvent::Tick { now_ms: t });
+        assert!(dials(&a).is_empty() && announces(&a) == 0, "parked: {a:?}");
+        assert!(wake(&a).is_none(), "no timer while parked");
+    }
+    assert!(x.links().is_empty(), "the link table is empty");
+    let a = x.on(DialEvent::Resume { now_ms: 100 });
+    assert_eq!(announces(&a), 1, "resume announces: {a:?}");
+    let got = dials(&a);
+    assert!(
+        got.contains(&d(1)) && got.contains(&d(2)),
+        "the preferred peer and the one that had a link are redialled: {got:?}"
+    );
+    assert!(
+        !got.contains(&d(3)),
+        "a stranger still backing off keeps its own timer: {got:?}"
+    );
+    // A second resume while running is nothing.
+    let a = x.on(DialEvent::Resume { now_ms: 101 });
+    assert!(announces(&a) == 0 && dials(&a).is_empty(), "{a:?}");
+}
+
+/// While the ladder holds announcing off an announce that comes due is
+/// counted once and goes out when the hold lifts; strangers are held the
+/// same way, and a preferred peer is dialled throughout.
+#[test]
+fn shed_holds_announces_and_strangers_and_lifting_releases_them() {
+    let mut x = Dialer::new(
+        d(0),
+        DialerConfig {
+            prefer: vec![d(1)],
+            announce_every_ms: 1_000,
+            announce_min_gap_ms: 100,
+            ..cfg()
+        },
+    );
+    x.on(DialEvent::Start { now_ms: 0 });
+    x.on(DialEvent::DialResult {
+        destination: d(1),
+        ok: false,
+        now_ms: 1,
+    });
+    x.on(DialEvent::Shed {
+        announce: true,
+        strangers: true,
+        now_ms: 2,
+    });
+    // The periodic announce comes due, twice: held, counted once.
+    let a = x.on(DialEvent::Tick { now_ms: 1_500 });
+    assert_eq!(announces(&a), 0);
+    assert_eq!(count(&a, HELD_ANNOUNCE), 1, "{a:?}");
+    let a = x.on(DialEvent::Tick { now_ms: 1_600 });
+    assert_eq!(count(&a, HELD_ANNOUNCE), 0, "once per episode: {a:?}");
+    // A stranger is heard and due: held, counted once; the preferred peer is
+    // not held (its backoff has run).
+    let a = x.on(heard(5, 1_700));
+    assert!(!dials(&a).contains(&d(5)), "{a:?}");
+    assert_eq!(count(&a, HELD_STRANGER), 1, "{a:?}");
+    // The preferred peer's dial came due at 1_500 (not held); it failed.
+    x.on(DialEvent::DialResult {
+        destination: d(1),
+        ok: false,
+        now_ms: 1_800,
+    });
+    let a = x.on(DialEvent::Tick { now_ms: 400_000 });
+    assert!(
+        dials(&a).contains(&d(1)) && !dials(&a).contains(&d(5)),
+        "preferred dials on, the stranger waits: {a:?}"
+    );
+    // Lifting the hold: the held announce goes out, the stranger is dialled.
+    let a = x.on(DialEvent::Shed {
+        announce: false,
+        strangers: false,
+        now_ms: 400_100,
+    });
+    assert_eq!(announces(&a), 1, "the held announce is sent: {a:?}");
+    assert!(dials(&a).contains(&d(5)), "{a:?}");
+}

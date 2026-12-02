@@ -302,6 +302,10 @@ pub enum PullError {
     /// The blob plane has stopped.
     #[error("blob: stopped")]
     Stopped,
+    /// New pulls are paused while the node sheds load (the ladder's top tier).
+    /// A wait: ask again; a pull already running is not affected.
+    #[error("blob: new pulls are paused under load")]
+    Paused,
 }
 
 /// Why a publish did not complete.
@@ -392,9 +396,18 @@ pub struct Blobs {
     cmd: mpsc::Sender<Cmd>,
     publish_defer: Duration,
     me: PeerRef,
+    /// The load ladder holds new pulls off (shared with the task).
+    pulls_held: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Blobs {
+    /// Hold new pulls off (`true`) or let them start (`false`): the load
+    /// ladder's lever. Pulls already running, and joins to them, go on.
+    pub(crate) fn hold_pulls(&self, on: bool) {
+        self.pulls_held
+            .store(on, std::sync::atomic::Ordering::Release);
+    }
+
     /// Read `declared_len` bytes from `reader`, one store chunk at a time,
     /// into the store. At most one chunk (256 KiB) is held in memory. A reader
     /// that yields another count is
@@ -849,13 +862,16 @@ impl BlobWire {
         let (tx, rx) = mpsc::channel(cfg.inbox.max(1));
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let cancel_tx = cmd_tx.clone();
+        let pulls_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let blobs = Blobs {
             store: Arc::clone(&store),
             cmd: cmd_tx,
             publish_defer: Duration::from_millis(cfg.publish_defer_ms),
             me,
+            pulls_held: Arc::clone(&pulls_held),
         };
         let task = BlobWireTask {
+            pulls_held,
             serve: ServeBook::new(cfg.serve),
             pull: PullBook::new(cfg.pull, cfg.seed),
             store_jobs: cfg.store_jobs.max(1),
@@ -945,6 +961,8 @@ struct LinkRec {
 
 /// The task that owns both books. See [`BlobWire::new`].
 pub struct BlobWireTask {
+    /// The load ladder holds new pulls off.
+    pulls_held: Arc<std::sync::atomic::AtomicBool>,
     serve: ServeBook,
     pull: PullBook,
     store_jobs: usize,
@@ -1272,6 +1290,13 @@ impl BlobWireTask {
                         cmd: self.cancel_tx.clone(),
                     };
                     let _ = reply.send(Ok(pull));
+                    return;
+                }
+                if self.pulls_held.load(std::sync::atomic::Ordering::Acquire) {
+                    // The ladder's top tier: a new pull waits (the host asks
+                    // again); counted by name.
+                    (self.count)(crate::mesh::pressure::TOKEN_BLOB_PULL_PAUSED);
+                    let _ = reply.send(Err(PullError::Paused));
                     return;
                 }
                 let (ev_tx, ev_rx) = mpsc::channel(64);
