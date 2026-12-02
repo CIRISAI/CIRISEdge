@@ -1,4 +1,7 @@
-//! Not on the day-one path. Before this is enabled: the leaf signer becomes a parameter (a member's own key, never the node's), and group ids come from the crypto library's room module.
+//! Not on the day-one path: no wire form yet (see the jobs after J7). The leaf signer is a
+//! parameter (a member's own fresh key, never the node's), group ids are Verify's
+//! (`ids`), a leaf's credential is a presented vouch (`leaf`), and the Welcome is
+//! sealed as CC 5.4.4 states (`welcome_wrap`).
 //!
 //! The MLS half of the room cryptography (not on the day-one path: MLS commits,
 //! Welcomes and KeyPackages have no wire form at this pin). Nothing in
@@ -14,7 +17,14 @@ use openmls::prelude::Ciphersuite;
 pub mod archive_mode;
 pub(crate) mod crypto_panic;
 pub mod group;
+pub mod ids;
+pub mod leaf;
 pub mod state;
+pub mod stream_key;
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
+mod tree_keys;
 pub mod welcome_wrap;
 
 /// The MLS ciphersuite EVERY room group is pinned to: `0x004D` -- X-Wing
@@ -32,10 +42,12 @@ pub(crate) const CIPHERSUITE: Ciphersuite =
 pub use archive_mode::{ArchiveMode, ArchiveModeError, DEFAULT_ROTATE_FORWARD_WINDOW_DAYS};
 pub use group::{
     key_material_from_bytes, key_material_to_bytes, key_package_from_bytes, key_package_to_bytes,
-    mint_room_key_material, Artifact, ClaimedApplyOutcome, CommitApplyOutcome, CommitClaim,
-    MarkPlaced, RoomCommit, RoomGroup, RoomGroupError, RoomGroups, RoomKeyMaterial, RoomSecret,
+    mint_leaf_signer, mint_room_key_material, Artifact, ClaimedApplyOutcome, CommitApplyOutcome,
+    CommitClaim, MarkPlaced, RoomCommit, RoomGroup, RoomGroupError, RoomGroups, RoomKeyMaterial,
+    RoomSecret,
 };
+pub use ids::GroupRef;
+pub use leaf::{LeafDoorPort, LeafPresentation};
 pub use state::RoomState;
-pub use welcome_wrap::{
-    unwrap_welcome, wrap_welcome, FederationDirectoryEntry, WelcomeWrapError, WrappedWelcome,
-};
+pub use stream_key::{stream_dek, StreamDek};
+pub use welcome_wrap::{unwrap_welcome, wrap_welcome, WelcomeError};

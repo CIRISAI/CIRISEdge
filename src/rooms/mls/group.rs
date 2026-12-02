@@ -77,11 +77,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, PoisonError};
 
 use chrono::{DateTime, Utc};
-use openmls::group::GroupId;
 use openmls::prelude::{
-    BasicCredential, ContentType, CredentialWithKey, KeyPackage, KeyPackageBundle,
+    ContentType, CredentialWithKey, KeyPackage, KeyPackageBundle, LeafNodeIndex,
     LeafNodeParameters, MlsGroup, MlsGroupCreateConfig, MlsMessageIn, MlsMessageOut,
-    ProcessedMessageContent, ProtocolMessage,
+    ProcessedMessageContent, ProtocolMessage, Sender, StagedCommit,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::Provider as LibcruxProvider;
@@ -94,8 +93,15 @@ use zeroize::Zeroize;
 
 #[cfg(test)]
 use super::super::store::MemoryRoomStateStore;
+use super::ids::GroupRef;
+use super::leaf::{
+    check_leaf, credential_for, presentation_of, DoorGroup, DoorRead, LeafDoorPort,
+    LeafPresentation, MLS_GROUP_NOT_OF_ROOM,
+};
 use super::state::{RoomState, RoomStateError};
 use super::{crypto_panic, CIPHERSUITE, CIPHERSUITE_ID};
+use ciris_crypto::stream_dek::STREAM_DEK_LABEL;
+use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
 
 /// The openmls storage type backing [`LibcruxProvider`]. Named
 /// through the trait so this module does not need a direct
@@ -112,17 +118,9 @@ type MemStorage = <LibcruxProvider as OpenMlsProvider>::StorageProvider;
 // would put two owners on it. This module previously defined its own
 // `COHORT_SECRET_LABEL`; it was retired when verify settled the family.
 
-/// `L`, the label of a stream's epoch DEK (CC 5.1, rc8,
-/// CIRISConstitution#169): ONE label serves as the room group's exporter label
-/// AND the HKDF info tag of the stream epoch DEK. A
-/// `&str` because the MLS exporter takes one; the info tag is its bytes.
-/// Distinct from both scope-privacy labels and from the per-stream A/V DEK-seed
-/// label.
-///
-/// CIRISVerify now ships this label as `ciris_crypto::stream_dek::STREAM_DEK_LABEL`
-/// behind its `stream-dek` feature, which this crate does not enable yet; the
-/// value is the same string. Switching to the import is the owner's call.
-pub const STREAM_DEK_LABEL: &str = "ciris-stream-dek/v1";
+// `STREAM_DEK_LABEL` (`ciris-stream-dek/v1`, CC 5.1) is CIRISVerify's
+// (`ciris_crypto::stream_dek`): the exporter label and the HKDF info tag are
+// one label with one owner.
 
 /// Length of a [`RoomSecret`], in bytes.
 pub const ROOM_SECRET_LEN: usize = 32;
@@ -324,6 +322,27 @@ pub enum RoomGroupError {
     MemberJoinsMissing(String),
     #[error("expected a Welcome message, got a different MLS content type")]
     NotAWelcome,
+    /// The room is not a group reference (`group-` and 43 base64url): a room
+    /// that is not one has no MLS group.
+    #[error("room {0:?} is not a group reference; it has no MLS group")]
+    RoomNotAGroupRef(String),
+    /// The group's id is neither the id derived for the chat group of the room
+    /// a vouch names nor for one of its call groups: a group of no room
+    /// (`mls_group_not_of_room`).
+    #[error("mls_group_not_of_room")]
+    GroupNotOfRoom,
+    /// A leaf was refused at the room's door (CC 5.1); nothing was merged. The
+    /// token is [`RoomGroupError::token`].
+    #[error("leaf refused at the room's door: {}", .0.token())]
+    LeafRefused(LeafVouchRefusal),
+    /// A leaf's vouch cannot be read yet (a key of its signer's chain is not
+    /// held): the leaf is not admitted and not refused; try again when it is.
+    #[error("the leaf's vouch is waiting on a key not yet held")]
+    LeafWaiting,
+    /// A leaf's credential is not a `basic` credential carrying a presented
+    /// vouch: it has none to present.
+    #[error("the leaf's credential carries no presented vouch")]
+    NoPresentation,
     /// [`StagedWelcome::new_from_welcome`] refused the Welcome — most
     /// often because none of this node's `KeyPackage`s match it (the
     /// Welcome was minted for someone else, or for a KeyPackage this
@@ -333,7 +352,7 @@ pub enum RoomGroupError {
     #[error("MLS room Welcome could not be staged: {0}")]
     WelcomeRejected(String),
     /// The Welcome is cryptographically valid but admits this node to
-    /// a group whose id is not the one [`room_group_id`] derives for
+    /// a group whose id is not the one [`GroupRef::group_id`] derives for
     /// the community being joined.
     ///
     /// Refused BEFORE the group is constructed or persisted. Accepting
@@ -348,7 +367,7 @@ pub enum RoomGroupError {
     WelcomeForDifferentGroup {
         /// The community this join was attempted for.
         room_id: String,
-        /// The group id `room_group_id(room_id)` derives.
+        /// The group id `GroupRef::group_id` derives.
         expected: Vec<u8>,
         /// The group id the Welcome actually admits to.
         got: Vec<u8>,
@@ -365,6 +384,18 @@ pub enum RoomGroupError {
          refusing to displace it with a join"
     )]
     AlreadyJoined(String, u64),
+}
+
+impl RoomGroupError {
+    /// The edge token a refusal is counted under, for the refusals that have one.
+    #[must_use]
+    pub fn token(&self) -> Option<&'static str> {
+        match self {
+            Self::LeafRefused(r) => Some(super::leaf::leaf_refusal_token(*r)),
+            Self::GroupNotOfRoom => Some(MLS_GROUP_NOT_OF_ROOM),
+            _ => None,
+        }
+    }
 }
 
 // ─── The cohort epoch secret ────────────────────────────────────────
@@ -970,19 +1001,10 @@ fn decode_head(blob: &[u8]) -> Result<u64, RoomGroupError> {
 }
 
 // ─── Group id derivation ────────────────────────────────────────────
-
-/// Domain-separated MLS group id for a cohort.
-///
-/// Deterministic from `room_id` so [`MlsGroup::load`] can find
-/// the group in a restored storage map without a second lookup table,
-/// and prefixed so a room group id can never be confused with a
-/// randomly-generated per-stream A/V group id.
-fn room_group_id(room_id: &str) -> GroupId {
-    let mut raw = Vec::with_capacity(13 + room_id.len());
-    raw.extend_from_slice(b"ciris-cohort:");
-    raw.extend_from_slice(room_id.as_bytes());
-    GroupId::from_slice(&raw)
-}
+//
+// A group's id is Verify's derivation ([`GroupRef::group_id`], `ids.rs`): the
+// chat group of a room, or one call's group. The state store files every slot
+// under the lowercase hex of that id.
 
 // ─── Key material minting ───────────────────────────────────────────
 
@@ -998,37 +1020,53 @@ pub struct RoomKeyMaterial {
     pub provider: Arc<LibcruxProvider>,
     /// The member's MLS signature key pair.
     pub signer: SignatureKeyPair,
-    /// The CIRIS `key_id` stamped into the credential.
-    pub key_id: String,
+    /// The presented vouch this leaf's credential carries (Q-CC-4).
+    pub presentation: LeafPresentation,
 }
 
 impl std::fmt::Debug for RoomKeyMaterial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RoomKeyMaterial")
-            .field("key_id", &self.key_id)
+            .field("presentation", &self.presentation)
             .field("provider", &"<opaque-libcrux>")
             .field("signer", &"<redacted>")
             .finish()
     }
 }
 
-/// Mint a cohort member's KeyPackage plus the private material that
+/// A fresh Ed25519 leaf signature key: one per (device, room), never a
+/// federation key, held by this device's MLS library (CC 5.1).
+///
+/// # Errors
+/// [`RoomGroupError::KeyPackageBuildFailed`].
+pub fn mint_leaf_signer() -> Result<SignatureKeyPair, RoomGroupError> {
+    SignatureKeyPair::new(SignatureScheme::ED25519)
+        .map_err(|e| RoomGroupError::KeyPackageBuildFailed(format!("signature key: {e:?}")))
+}
+
+/// Mint a prospective member's KeyPackage plus the private material that
 /// member retains, under the pinned [`CIPHERSUITE`].
 ///
-/// The private leaf keys live in the returned
-/// [`RoomKeyMaterial::provider`]; only the public [`KeyPackage`] is
-/// meant to leave the member's node.
+/// `leaf_signer` is the leaf's own Ed25519 key ([`mint_leaf_signer`]);
+/// `presentation` is the vouch for exactly that key in exactly one room. Nothing
+/// here takes a node key or a federation key id.
+///
+/// The private leaf keys live in the returned [`RoomKeyMaterial::provider`];
+/// only the public [`KeyPackage`] is meant to leave the member's node.
+///
+/// # Errors
+/// [`RoomGroupError::KeyPackageBuildFailed`].
 pub fn mint_room_key_material(
-    key_id: &str,
+    presentation: &LeafPresentation,
+    leaf_signer: SignatureKeyPair,
 ) -> Result<(RoomKeyMaterial, KeyPackage), RoomGroupError> {
     let provider = Arc::new(LibcruxProvider::default());
-    let signer = SignatureKeyPair::new(SignatureScheme::ED25519)
-        .map_err(|e| RoomGroupError::KeyPackageBuildFailed(format!("signature key: {e:?}")))?;
+    let signer = leaf_signer;
     signer.store(provider.storage()).map_err(|e| {
         RoomGroupError::KeyPackageBuildFailed(format!("store signature key: {e:?}"))
     })?;
     let cred_with_key = CredentialWithKey {
-        credential: BasicCredential::new(key_id.as_bytes().to_vec()).into(),
+        credential: credential_for(presentation),
         signature_key: signer.to_public_vec().into(),
     };
     let bundle: KeyPackageBundle = KeyPackage::builder()
@@ -1039,7 +1077,7 @@ pub fn mint_room_key_material(
         RoomKeyMaterial {
             provider,
             signer,
-            key_id: key_id.to_string(),
+            presentation: presentation.clone(),
         },
         key_package,
     ))
@@ -1097,8 +1135,84 @@ pub fn key_package_from_bytes(bytes: &[u8]) -> Result<KeyPackage, RoomGroupError
     Ok(key_package)
 }
 
+/// The member each leaf credential names, as the door's port reads it: the
+/// signer of the credential's presented vouch. Memoised by credential bytes,
+/// so a presentation is read once however often the roster is listed.
+struct Names {
+    door: Arc<dyn LeafDoorPort>,
+    cache: std::sync::Mutex<HashMap<Vec<u8>, String>>,
+}
+
+impl Names {
+    fn new(door: Arc<dyn LeafDoorPort>) -> Self {
+        Self {
+            door,
+            cache: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The member `credential` names. A credential the port cannot read is
+    /// named by a digest of its bytes, never by a guess at a person.
+    fn of(&self, credential: &openmls::prelude::Credential) -> String {
+        let bytes = credential.serialized_content();
+        if let Some(hit) = self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(bytes)
+        {
+            return hit.clone();
+        }
+        if let Ok((row, _)) = self.door.verified(bytes) {
+            self.cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(bytes.to_vec(), row.iss.clone());
+            row.iss
+        } else {
+            use sha2::{Digest, Sha256};
+            format!("unverified:{}", hex::encode(&Sha256::digest(bytes)[..8]))
+        }
+    }
+}
+
+/// [`DoorGroup`] with its strings owned, so it outlives a borrow of the group.
+struct DoorGroupOwned {
+    room: String,
+    call: Option<crate::call::types::CallId>,
+    group_id: Vec<u8>,
+}
+
+/// [`check_leaf`] over a credential: its presentation, and the leaf's key.
+fn check_door_leaf(
+    port: &dyn LeafDoorPort,
+    group: &DoorGroupOwned,
+    credential: &openmls::prelude::Credential,
+    leaf_key: &[u8],
+    member: Option<&str>,
+) -> Result<String, RoomGroupError> {
+    check_leaf(
+        port,
+        &DoorGroup {
+            room: &group.room,
+            call: group.call.as_ref(),
+            group_id: &group.group_id,
+        },
+        presentation_of(credential).as_ref(),
+        leaf_key,
+        member,
+    )
+}
+
 struct RoomGroupInner {
-    room_id: String,
+    /// The key every slot of this group's state is filed under: the lowercase
+    /// hex of its id.
+    slot: String,
+    /// Which group this is (the room, and the call for a call group).
+    gref: GroupRef,
+    /// The leaf door's port, and the names it gives credentials.
+    door: Arc<dyn LeafDoorPort>,
+    names: Arc<Names>,
     provider: Arc<LibcruxProvider>,
     signer: SignatureKeyPair,
     group: MlsGroup,
@@ -1205,24 +1319,22 @@ impl RoomGroupInner {
             let blob = blob?;
             let ledger = ledger?;
             // (1) snapshot first.
-            self.store
-                .group_state_put(&self.room_id, epoch, &blob)
-                .await?;
+            self.store.group_state_put(&self.slot, epoch, &blob).await?;
             // (1b) the epoch ledger, still before the head moves: a
             // restart that sees the new head must also see the claim
             // that holds it, or its next contest disagrees with its
             // peers (CIRISEdge#604).
             self.store
-                .group_state_put(&self.room_id, LEDGER_SLOT, &ledger)
+                .group_state_put(&self.slot, LEDGER_SLOT, &ledger)
                 .await?;
             // (1c) the member-join instants, beside the ledger and before the
             // head moves (CIRISEdge#676): a restart that sees the new head
             // must also see when its members were added, or its rejoin
             // signal compares a fresh KeyPackage against nothing.
-            self.store.member_joins_put(&self.room_id, &joins).await?;
+            self.store.member_joins_put(&self.slot, &joins).await?;
             // (2) then the head pointer.
             self.store
-                .group_state_put(&self.room_id, HEAD_SLOT, &encode_head(epoch))
+                .group_state_put(&self.slot, HEAD_SLOT, &encode_head(epoch))
                 .await?;
             // (3) then prune, best-effort.
             self.prune(epoch).await;
@@ -1250,17 +1362,15 @@ impl RoomGroupInner {
         let blob = self.snapshot()?;
         let ledger = serde_json::to_vec(&self.ledger)
             .map_err(|e| RoomGroupError::LedgerMalformed(format!("encode: {e}")))?;
+        self.store.group_state_put(&self.slot, epoch, &blob).await?;
         self.store
-            .group_state_put(&self.room_id, epoch, &blob)
+            .group_state_put(&self.slot, LEDGER_SLOT, &ledger)
             .await?;
         self.store
-            .group_state_put(&self.room_id, LEDGER_SLOT, &ledger)
+            .member_joins_put(&self.slot, &self.member_joins)
             .await?;
         self.store
-            .member_joins_put(&self.room_id, &self.member_joins)
-            .await?;
-        self.store
-            .group_state_put(&self.room_id, HEAD_SLOT, &encode_head(epoch))
+            .group_state_put(&self.slot, HEAD_SLOT, &encode_head(epoch))
             .await?;
         Ok(())
     }
@@ -1275,9 +1385,9 @@ impl RoomGroupInner {
         let Some(victim) = current.checked_sub(self.retained_epochs) else {
             return;
         };
-        if let Err(e) = self.store.group_state_delete(&self.room_id, victim).await {
+        if let Err(e) = self.store.group_state_delete(&self.slot, victim).await {
             tracing::warn!(
-                room_id = %self.room_id,
+                room_id = %self.slot,
                 epoch = victim,
                 error = %e,
                 "cohort MLS snapshot prune failed; retained epochs will exceed the window \
@@ -1346,18 +1456,69 @@ impl RoomGroupInner {
             RoomGroupError::WireDecodeFailed(format!("not a protocol message: {e:?}"))
         })?;
 
-        crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
-            let processed = group
-                .process_message(provider, proto)
-                .map_err(|e| RoomGroupError::ApplyFailed(format!("{e:?}")))?;
-            match processed.into_content() {
-                ProcessedMessageContent::StagedCommitMessage(staged) => group
-                    .merge_staged_commit(provider, *staged)
-                    .map_err(|e| RoomGroupError::ApplyFailed(format!("merge_staged: {e:?}"))),
-                _ => Err(RoomGroupError::NotACommit),
-            }
-        })
-        .map_err(RoomGroupError::CryptoPanic)?
+        // The door runs between processing and merging (CC 5.1): a commit that
+        // brings in a leaf, or is made by one, that the door refuses merges
+        // nothing. Processing a private message consumes its secret-tree
+        // generation, so a refusal puts the group back as it was.
+        let before = self
+            .provider
+            .storage()
+            .values
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let door = Arc::clone(&self.door);
+        let names = Arc::clone(&self.names);
+        let at_door = self.door_group();
+        let out =
+            crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
+                let processed = group
+                    .process_message(provider, proto)
+                    .map_err(|e| RoomGroupError::ApplyFailed(format!("{e:?}")))?;
+                let sender_credential = processed.credential().clone();
+                let sender_key = match processed.sender() {
+                    Sender::Member(idx) => group
+                        .members()
+                        .find(|m| m.index == *idx)
+                        .map(|m| m.signature_key),
+                    _ => None,
+                };
+                let members: Vec<(LeafNodeIndex, String)> = group
+                    .members()
+                    .map(|m| (m.index, names.of(&m.credential)))
+                    .collect();
+                match processed.into_content() {
+                    ProcessedMessageContent::StagedCommitMessage(staged) => {
+                        door_check_staged(
+                            door.as_ref(),
+                            &at_door,
+                            &names,
+                            &members,
+                            &sender_credential,
+                            sender_key.as_deref(),
+                            &staged,
+                        )?;
+                        group.merge_staged_commit(provider, *staged).map_err(|e| {
+                            RoomGroupError::ApplyFailed(format!("merge_staged: {e:?}"))
+                        })
+                    }
+                    _ => Err(RoomGroupError::NotACommit),
+                }
+            })
+            .map_err(RoomGroupError::CryptoPanic)?;
+        if matches!(
+            out,
+            Err(RoomGroupError::LeafRefused(_)
+                | RoomGroupError::GroupNotOfRoom
+                | RoomGroupError::LeafWaiting)
+        ) {
+            restore_storage(self.provider.storage(), before);
+            let id = self.gref.mls_id()?;
+            self.group = MlsGroup::load(self.provider.storage(), &id)
+                .map_err(|e| RoomGroupError::ApplyFailed(format!("MlsGroup::load: {e:?}")))?
+                .ok_or_else(|| RoomGroupError::GroupMissing(self.slot.clone()))?;
+        }
+        out
     }
 
     /// Hold a future-epoch commit until its predecessors land.
@@ -1377,7 +1538,7 @@ impl RoomGroupInner {
         while self.held_commits.len() > MAX_HELD_COMMITS {
             if let Some((dropped, _)) = self.held_commits.pop_first() {
                 tracing::warn!(
-                    room_id = %self.room_id,
+                    room_id = %self.slot,
                     dropped_epoch = dropped,
                     cap = MAX_HELD_COMMITS,
                     "cohort held-commit buffer overflowed; dropped the oldest held commit — \
@@ -1405,6 +1566,12 @@ impl RoomGroupInner {
         key_package: KeyPackage,
         at: DateTime<Utc>,
     ) -> Result<RoomCommit, RoomGroupError> {
+        // The door, before anything is merged: the new leaf's vouch (CC 5.1).
+        self.check_door(
+            key_package.leaf_node().credential(),
+            key_package.leaf_node().signature_key().as_slice(),
+            Some(key_id),
+        )?;
         let key_package_bytes = key_package_to_bytes(key_package.clone())?;
         let framed = self.epoch();
         // HPKE-encrypts the Welcome to the KeyPackage's init_key and path
@@ -1505,18 +1672,18 @@ impl RoomGroupInner {
     /// does after a restart. The caller has already checked the epoch
     /// is inside the retention window.
     async fn restore_epoch(&mut self, epoch: u64) -> Result<(), RoomGroupError> {
-        let Some(blob) = self.store.group_state_get(&self.room_id, epoch).await? else {
+        let Some(blob) = self.store.group_state_get(&self.slot, epoch).await? else {
             return Err(RoomGroupError::HeadDangling(epoch));
         };
         let map = decode_snapshot(&blob)?;
         restore_storage(self.provider.storage(), map);
-        let group_id = room_group_id(&self.room_id);
+        let group_id = self.gref.mls_id()?;
         let group = MlsGroup::load(self.provider.storage(), &group_id)
             .map_err(|e| RoomGroupError::ApplyFailed(format!("MlsGroup::load: {e:?}")))?
-            .ok_or_else(|| RoomGroupError::GroupMissing(self.room_id.clone()))?;
+            .ok_or_else(|| RoomGroupError::GroupMissing(self.slot.clone()))?;
         let own_sig_pub = group
             .own_leaf_node()
-            .ok_or_else(|| RoomGroupError::SignerMissing(self.room_id.clone()))?
+            .ok_or_else(|| RoomGroupError::SignerMissing(self.slot.clone()))?
             .signature_key()
             .as_slice()
             .to_vec();
@@ -1525,19 +1692,55 @@ impl RoomGroupInner {
             &own_sig_pub,
             SignatureScheme::ED25519,
         )
-        .ok_or_else(|| RoomGroupError::SignerMissing(self.room_id.clone()))?;
+        .ok_or_else(|| RoomGroupError::SignerMissing(self.slot.clone()))?;
         self.group = group;
         self.signer = signer;
         Ok(())
     }
 
-    /// Resolve a CIRIS `key_id` to its MLS leaf index.
-    fn leaf_of(&self, key_id: &str) -> Result<openmls::prelude::LeafNodeIndex, RoomGroupError> {
+    /// Resolve a member (the signer of the leaf's vouch) to its MLS leaf index.
+    fn leaf_of(&self, member: &str) -> Result<openmls::prelude::LeafNodeIndex, RoomGroupError> {
         self.group
             .members()
-            .find(|m| m.credential.serialized_content() == key_id.as_bytes())
+            .find(|m| self.names.of(&m.credential) == member)
             .map(|m| m.index)
-            .ok_or_else(|| RoomGroupError::MemberNotFound(key_id.to_string()))
+            .ok_or_else(|| RoomGroupError::MemberNotFound(member.to_string()))
+    }
+
+    /// The members of the group, in leaf order.
+    fn credential_ids(&self) -> Vec<String> {
+        self.group
+            .members()
+            .map(|m| self.names.of(&m.credential))
+            .collect()
+    }
+
+    /// What the door checks a leaf against: this group.
+    fn door_group(&self) -> DoorGroupOwned {
+        DoorGroupOwned {
+            room: self.gref.room().to_owned(),
+            call: match &self.gref {
+                GroupRef::Call { call, .. } => Some(*call),
+                GroupRef::Chat { .. } => None,
+            },
+            group_id: self.group.group_id().as_slice().to_vec(),
+        }
+    }
+
+    /// The door's check of one leaf of this group.
+    fn check_door(
+        &self,
+        credential: &openmls::prelude::Credential,
+        leaf_key: &[u8],
+        member: Option<&str>,
+    ) -> Result<String, RoomGroupError> {
+        check_door_leaf(
+            self.door.as_ref(),
+            &self.door_group(),
+            credential,
+            leaf_key,
+            member,
+        )
     }
 }
 
@@ -1550,14 +1753,15 @@ impl RoomGroupInner {
 /// independent groups.
 #[derive(Clone)]
 pub struct RoomGroup {
-    room_id: Arc<str>,
+    gref: Arc<GroupRef>,
+    slot: Arc<str>,
     inner: Arc<Mutex<RoomGroupInner>>,
 }
 
 impl std::fmt::Debug for RoomGroup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RoomGroup")
-            .field("room_id", &self.room_id)
+            .field("group", &self.gref)
             .field("ciphersuite_id", &format_args!("0x{CIPHERSUITE_ID:04X}"))
             // How many handles share this group's writer lock. >1 is
             // normal and is the single-writer invariant working.
@@ -1573,9 +1777,19 @@ impl RoomGroup {
         CIPHERSUITE_ID
     }
 
-    /// The community this group serves.
+    /// Which group this is: a room's chat group, or one of its calls' groups.
+    pub fn group_ref(&self) -> &GroupRef {
+        &self.gref
+    }
+
+    /// The room this group belongs to.
     pub fn room_id(&self) -> &str {
-        &self.room_id
+        self.gref.room()
+    }
+
+    /// The key this group's state is filed under: the lowercase hex of its id.
+    pub fn slot(&self) -> &str {
+        &self.slot
     }
 
     /// Create a brand-new room group with this node as the sole
@@ -1588,28 +1802,55 @@ impl RoomGroup {
     /// after a restart but can never commit again (CIRISEdge#499:
     /// this is the restart round-trip the tests pin).
     ///
-    /// `own_key_id` is the CIRIS federation `key_id` stamped into the
-    /// MLS `BasicCredential` identity, exactly as the A/V path does.
+    /// `presentation` is the vouch for `leaf_signer`'s public key in this
+    /// group's room, carried as the leaf's `basic` credential (Q-CC-4); the
+    /// signer is the leaf's own fresh Ed25519 key ([`mint_leaf_signer`]), never a
+    /// federation key. The creator's own leaf passes the door too, and the
+    /// member it names is the creator in every claim this group makes.
+    ///
+    /// # Errors
+    /// [`RoomGroupError::RoomNotAGroupRef`] for a room with no group id;
+    /// [`RoomGroupError::LeafRefused`] where the door refuses the own leaf;
+    /// [`RoomGroupError::CreateFailed`].
     pub async fn create(
         store: RoomState,
-        room_id: &str,
-        own_key_id: &str,
+        gref: &GroupRef,
+        door: Arc<dyn LeafDoorPort>,
+        presentation: &LeafPresentation,
+        leaf_signer: SignatureKeyPair,
         retained_epochs: u64,
     ) -> Result<Self, RoomGroupError> {
         // Ciphersuite availability gate, before anything is minted.
         if CIPHERSUITE_ID != 0x004D {
             return Err(RoomGroupError::CiphersuiteNotAvailable);
         }
+        let group_id = gref.mls_id()?;
+        let slot = gref.slot()?;
 
         let provider = Arc::new(LibcruxProvider::default());
-        let signer = SignatureKeyPair::new(SignatureScheme::ED25519)
-            .map_err(|e| RoomGroupError::CreateFailed(format!("own signature key: {e:?}")))?;
+        let signer = leaf_signer;
         signer
             .store(provider.storage())
             .map_err(|e| RoomGroupError::CreateFailed(format!("store signature key: {e:?}")))?;
 
+        // The own leaf at the room's door, before the group exists.
+        let own_key_id = check_leaf(
+            door.as_ref(),
+            &DoorGroup {
+                room: gref.room(),
+                call: match gref {
+                    GroupRef::Call { call, .. } => Some(call),
+                    GroupRef::Chat { .. } => None,
+                },
+                group_id: group_id.as_slice(),
+            },
+            Some(presentation),
+            &signer.to_public_vec(),
+            None,
+        )?;
+
         let cred_with_key = CredentialWithKey {
-            credential: BasicCredential::new(own_key_id.as_bytes().to_vec()).into(),
+            credential: credential_for(presentation),
             signature_key: signer.to_public_vec().into(),
         };
 
@@ -1628,7 +1869,7 @@ impl RoomGroup {
                 provider.as_ref(),
                 &signer,
                 &create_config,
-                room_group_id(room_id),
+                group_id,
                 cred_with_key,
             )
         })
@@ -1637,20 +1878,23 @@ impl RoomGroup {
         let created_at = now_ms();
 
         let inner = RoomGroupInner {
-            room_id: room_id.to_string(),
+            slot: slot.clone(),
+            gref: gref.clone(),
+            names: Arc::new(Names::new(Arc::clone(&door))),
+            door,
             provider,
             signer,
             group,
             store,
             retained_epochs: retained_epochs.max(1),
             held_commits: BTreeMap::new(),
-            own_key_id: own_key_id.to_string(),
+            own_key_id: own_key_id.clone(),
             ledger: EpochLedger {
                 // CIRISEdge#696 — the lineage: who created this group, when.
-                creation: Some(CommitClaim::new(created_at, own_key_id)),
+                creation: Some(CommitClaim::new(created_at, own_key_id.as_str())),
                 ..EpochLedger::default()
             },
-            member_joins: HashMap::from([(own_key_id.to_string(), created_at)]),
+            member_joins: HashMap::from([(own_key_id, created_at)]),
         };
 
         // Persist the genesis epoch before handing out a handle: a
@@ -1660,7 +1904,8 @@ impl RoomGroup {
         inner.persist_genesis().await?;
 
         Ok(Self {
-            room_id: Arc::from(room_id),
+            gref: Arc::new(gref.clone()),
+            slot: Arc::from(slot),
             inner: Arc::new(Mutex::new(inner)),
         })
     }
@@ -1677,7 +1922,7 @@ impl RoomGroup {
     /// simply never delivered to.
     ///
     /// `own_key_id` is NOT a parameter: it is
-    /// [`RoomKeyMaterial::key_id`], the id already stamped into the
+    /// [`RoomKeyMaterial::presentation`], the vouch already carried by the
     /// credential whose private half decrypts this Welcome. Taking it
     /// separately would let the two disagree.
     ///
@@ -1690,7 +1935,7 @@ impl RoomGroup {
     ///    displace an existing group's head and strand every snapshot
     ///    it names.
     /// 4. The Welcome stages against this node's key material.
-    /// 5. **The group id is the one [`room_group_id`] derives for
+    /// 5. **The group id is the one [`GroupRef::group_id`] derives for
     ///    `room_id`** — checked on the [`StagedWelcome`]'s group
     ///    context, so a mismatched Welcome never becomes a group at
     ///    all. Accepting one would file another community's group
@@ -1725,12 +1970,16 @@ impl RoomGroup {
     /// [`RoomGroupError::AlreadyJoined`].
     pub async fn join(
         store: RoomState,
-        room_id: &str,
+        gref: &GroupRef,
+        door: Arc<dyn LeafDoorPort>,
         key_material: RoomKeyMaterial,
         welcome: &[u8],
         retained_epochs: u64,
     ) -> Result<Self, RoomGroupError> {
         use openmls::prelude::{MlsGroupJoinConfig, MlsMessageBodyIn, StagedWelcome};
+
+        let expected = gref.mls_id()?;
+        let slot = gref.slot()?;
 
         if CIPHERSUITE_ID != 0x004D {
             return Err(RoomGroupError::CiphersuiteNotAvailable);
@@ -1746,9 +1995,9 @@ impl RoomGroup {
         // holds state for the community. `new_from_welcome` consumes the
         // matching KeyPackage's private half even when it fails, so the
         // cheap fail-closed check goes first.
-        if let Some(head_raw) = store.group_state_get(room_id, HEAD_SLOT).await? {
+        if let Some(head_raw) = store.group_state_get(&slot, HEAD_SLOT).await? {
             let epoch = decode_head(&head_raw)?;
-            return Err(RoomGroupError::AlreadyJoined(room_id.to_string(), epoch));
+            return Err(RoomGroupError::AlreadyJoined(slot, epoch));
         }
 
         let join_config = MlsGroupJoinConfig::builder()
@@ -1771,11 +2020,11 @@ impl RoomGroup {
 
         // Check the group id on the STAGED welcome, so a Welcome for a
         // different community never becomes an MlsGroup at all.
-        let expected = room_group_id(room_id);
         let got = staged.group_context().group_id();
         if got != &expected {
+            door.count(MLS_GROUP_NOT_OF_ROOM);
             return Err(RoomGroupError::WelcomeForDifferentGroup {
-                room_id: room_id.to_string(),
+                room_id: gref.room().to_string(),
                 expected: expected.as_slice().to_vec(),
                 got: got.as_slice().to_vec(),
             });
@@ -1789,13 +2038,18 @@ impl RoomGroup {
         // Every member the Welcome shows is 'added' as of the join, for the
         // joiner's own restart-signal bookkeeping (FSD §4.1).
         let joined_at = now_ms();
-        let member_joins: HashMap<String, DateTime<Utc>> = credential_ids(&group)
-            .into_iter()
-            .map(|m| (m, joined_at))
+        let names = Arc::new(Names::new(Arc::clone(&door)));
+        let member_joins: HashMap<String, DateTime<Utc>> = group
+            .members()
+            .map(|m| (names.of(&m.credential), joined_at))
             .collect();
+        let own_key_id = names.of(&credential_for(&key_material.presentation));
         let inner = RoomGroupInner {
-            room_id: room_id.to_string(),
-            own_key_id: key_material.key_id.clone(),
+            slot: slot.clone(),
+            gref: gref.clone(),
+            door,
+            names,
+            own_key_id,
             provider: key_material.provider,
             signer: key_material.signer,
             group,
@@ -1813,7 +2067,8 @@ impl RoomGroup {
         inner.persist_genesis().await?;
 
         Ok(Self {
-            room_id: Arc::from(room_id),
+            gref: Arc::new(gref.clone()),
+            slot: Arc::from(slot),
             inner: Arc::new(Mutex::new(inner)),
         })
     }
@@ -1834,13 +2089,15 @@ impl RoomGroup {
     /// consumed).
     pub async fn load(
         store: RoomState,
-        room_id: &str,
+        gref: &GroupRef,
+        door: Arc<dyn LeafDoorPort>,
         retained_epochs: u64,
     ) -> Result<Option<Self>, RoomGroupError> {
-        Ok(load_inner(store, room_id, retained_epochs)
+        Ok(load_inner(store, gref, door, retained_epochs)
             .await?
             .map(|inner| Self {
-                room_id: Arc::from(room_id),
+                gref: Arc::new(gref.clone()),
+                slot: Arc::from(inner.slot.as_str()),
                 inner: Arc::new(Mutex::new(inner)),
             }))
     }
@@ -1853,7 +2110,7 @@ impl RoomGroup {
     /// A store fault or a malformed head.
     pub async fn stored_epoch(&self) -> Result<Option<u64>, RoomGroupError> {
         let store = self.inner.lock().await.store.clone();
-        stored_head(&store, &self.room_id).await
+        stored_head(&store, &self.slot).await
     }
 
     /// 45.3 — follow the store: when its head pointer names a LATER epoch
@@ -1877,14 +2134,19 @@ impl RoomGroup {
     pub async fn refresh_from_store(&self) -> Result<Option<(u64, u64)>, RoomGroupError> {
         let mut inner = self.inner.lock().await;
         let have = inner.epoch();
-        let Some(head) = stored_head(&inner.store, &self.room_id).await? else {
+        let Some(head) = stored_head(&inner.store, &self.slot).await? else {
             return Ok(None);
         };
         if head <= have {
             return Ok(None);
         }
-        let Some(mut fresh) =
-            load_inner(inner.store.clone(), &self.room_id, inner.retained_epochs).await?
+        let Some(mut fresh) = load_inner(
+            inner.store.clone(),
+            &self.gref,
+            Arc::clone(&inner.door),
+            inner.retained_epochs,
+        )
+        .await?
         else {
             return Ok(None);
         };
@@ -1897,7 +2159,7 @@ impl RoomGroup {
         *inner = fresh;
         drop(inner);
         tracing::info!(
-            room_id = %self.room_id,
+            room_id = %self.slot,
             from = have,
             to,
             "room group: another handle on this store moved the room's head; reloaded \
@@ -1920,9 +2182,12 @@ async fn stored_head(store: &RoomState, room_id: &str) -> Result<Option<u64>, Ro
 /// in-place reload of [`RoomGroup::refresh_from_store`] reads it too).
 async fn load_inner(
     store: RoomState,
-    room_id: &str,
+    gref: &GroupRef,
+    door: Arc<dyn LeafDoorPort>,
     retained_epochs: u64,
 ) -> Result<Option<RoomGroupInner>, RoomGroupError> {
+    let room_id = gref.slot()?;
+    let room_id = room_id.as_str();
     let Some(head_raw) = store.group_state_get(room_id, HEAD_SLOT).await? else {
         return Ok(None);
     };
@@ -1935,7 +2200,7 @@ async fn load_inner(
     let provider = Arc::new(LibcruxProvider::default());
     restore_storage(provider.storage(), map);
 
-    let group_id = room_group_id(room_id);
+    let group_id = gref.mls_id()?;
     let group = MlsGroup::load(provider.storage(), &group_id)
         .map_err(|e| RoomGroupError::ApplyFailed(format!("MlsGroup::load: {e:?}")))?
         .ok_or_else(|| RoomGroupError::GroupMissing(room_id.to_string()))?;
@@ -1952,17 +2217,22 @@ async fn load_inner(
         .to_vec();
     let signer = SignatureKeyPair::read(provider.storage(), &own_sig_pub, SignatureScheme::ED25519)
         .ok_or_else(|| RoomGroupError::SignerMissing(room_id.to_string()))?;
-    // The own key id is the credential this node stamped at create /
-    // join — read back from the same snapshot, so a reload names
-    // itself the way its peers do.
-    let own_key_id = group
+    // The own member is the signer of the vouch this node's leaf carries, read
+    // back from the same snapshot, so a reload names itself the way its peers
+    // do. The port reads the presentation; the term is not the load's to check.
+    let names = Arc::new(Names::new(Arc::clone(&door)));
+    let own_credential = group
         .own_leaf_node()
         .ok_or_else(|| RoomGroupError::SignerMissing(room_id.to_string()))?
         .credential()
-        .serialized_content()
-        .to_vec();
-    let own_key_id = String::from_utf8(own_key_id)
-        .map_err(|e| RoomGroupError::SnapshotMalformed(format!("own credential: {e}")))?;
+        .clone();
+    let own_key_id = door
+        .verified(own_credential.serialized_content())
+        .map(|(row, _)| row.iss)
+        .map_err(|e| match e {
+            DoorRead::Refused(r) => RoomGroupError::LeafRefused(r),
+            DoorRead::Waiting => RoomGroupError::LeafWaiting,
+        })?;
     let mut ledger: EpochLedger = match store.group_state_get(room_id, LEDGER_SLOT).await? {
         Some(blob) => serde_json::from_slice(&blob)
             .map_err(|e| RoomGroupError::LedgerMalformed(format!("decode: {e}")))?,
@@ -1989,7 +2259,10 @@ async fn load_inner(
         .await?
         .ok_or_else(|| RoomGroupError::MemberJoinsMissing(room_id.to_string()))?;
     Ok(Some(RoomGroupInner {
-        room_id: room_id.to_string(),
+        slot: room_id.to_string(),
+        gref: gref.clone(),
+        door,
+        names,
         provider,
         signer,
         group,
@@ -2013,9 +2286,21 @@ impl RoomGroup {
         self.inner.lock().await.group.members().count()
     }
 
-    /// The CIRIS `key_id`s of every member, in leaf order.
+    /// The bytes of this node's own leaf credential (tests: it is the
+    /// presentation, nothing else).
+    #[cfg(test)]
+    pub(crate) async fn own_credential_bytes(&self) -> Vec<u8> {
+        let inner = self.inner.lock().await;
+        inner
+            .group
+            .own_leaf_node()
+            .map(|l| l.credential().serialized_content().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// The members of the group (the signer of each leaf's vouch), in leaf order.
     pub async fn member_key_ids(&self) -> Vec<String> {
-        credential_ids(&self.inner.lock().await.group)
+        self.inner.lock().await.credential_ids()
     }
 
     /// CIRISEdge#676 — when `key_id` was added to this group, as this node
@@ -2079,7 +2364,7 @@ impl RoomGroup {
         };
         if entry.commit != commit.commit {
             tracing::info!(
-                room_id = %inner.room_id,
+                room_id = %inner.slot,
                 epoch = commit.epoch,
                 "mark_placed for a commit this group no longer owes at that epoch (a re-proposal \
                  holds it after a lost contest); nothing deleted (CIRISEdge#697)"
@@ -2092,7 +2377,7 @@ impl RoomGroup {
             .map_err(|e| RoomGroupError::LedgerMalformed(format!("encode: {e}")))?;
         inner
             .store
-            .group_state_put(&inner.room_id, LEDGER_SLOT, &ledger)
+            .group_state_put(&inner.slot, LEDGER_SLOT, &ledger)
             .await?;
         // Durable — only now forget it in memory.
         inner.ledger.outbox.remove(&commit.epoch);
@@ -2311,7 +2596,7 @@ impl RoomGroup {
     ) -> Result<ClaimedApplyOutcome, RoomGroupError> {
         let mut guard = self.inner.lock().await;
         let inner = &mut *guard;
-        let before = credential_ids(&inner.group);
+        let before = inner.credential_ids();
 
         let framed_epoch = peek_commit_epoch(commit)?;
         let current = inner.epoch();
@@ -2340,7 +2625,7 @@ impl RoomGroup {
             };
             if let Err(e) = inner.process_and_merge_commit(&held.bytes) {
                 tracing::warn!(
-                    room_id = %inner.room_id,
+                    room_id = %inner.slot,
                     epoch = next,
                     error = %e,
                     "held room commit failed to apply when its turn came; dropped"
@@ -2364,7 +2649,7 @@ impl RoomGroup {
             claim.unwrap_or_else(|| CommitClaim::new(now_ms(), inner.own_key_id.clone()));
         // CIRISEdge#676 — members this commit added are 'added' at the
         // claim's instant; members it removed leave the join map.
-        let after = credential_ids(&inner.group);
+        let after = inner.credential_ids();
         let added_at = observer.asserted_at();
         for m in &after {
             if !before.contains(m) {
@@ -2422,7 +2707,7 @@ impl RoomGroupInner {
             .collect();
         if !self.held_commits.is_empty() {
             tracing::info!(
-                room_id = %self.room_id,
+                room_id = %self.slot,
                 dropped = self.held_commits.len(),
                 "rolling back past a fork; held commits chained off the discarded line are \
                  dropped (re-delivery heals)"
@@ -2430,7 +2715,7 @@ impl RoomGroupInner {
             self.held_commits.clear();
         }
         tracing::info!(
-            room_id = %self.room_id,
+            room_id = %self.slot,
             fork_epoch = framed_epoch,
             from_epoch = current,
             winner = %arrival.committer_key_id(),
@@ -2494,6 +2779,70 @@ impl RoomGroupInner {
     }
 }
 
+/// The door's check of everything a staged Commit brings in or is made by
+/// (CC 5.1): each Add's new leaf, each Update's new leaf, and the committer's
+/// leaf, whose new leaf the Commit's update path installs when it has one.
+///
+/// A lapsed committer is accepted on exactly a Commit that replaces its own leaf
+/// (CC 5.1, R11): the path's new leaf is what is checked then, and the old
+/// leaf's signature is not. A Commit with no path leaves the committer's leaf as
+/// it is, and that leaf must be in force.
+fn door_check_staged(
+    door: &dyn LeafDoorPort,
+    group: &DoorGroupOwned,
+    names: &Names,
+    members: &[(LeafNodeIndex, String)],
+    sender_credential: &openmls::prelude::Credential,
+    sender_key: Option<&[u8]>,
+    staged: &StagedCommit,
+) -> Result<(), RoomGroupError> {
+    let committer = names.of(sender_credential);
+    for add in staged.add_proposals() {
+        let leaf = add.add_proposal().key_package().leaf_node();
+        check_door_leaf(
+            door,
+            group,
+            leaf.credential(),
+            leaf.signature_key().as_slice(),
+            None,
+        )?;
+    }
+    for update in staged.update_proposals() {
+        let leaf = update.update_proposal().leaf_node();
+        let owner = match update.sender() {
+            Sender::Member(idx) => members
+                .iter()
+                .find(|(i, _)| i == idx)
+                .map(|(_, m)| m.as_str()),
+            _ => None,
+        };
+        check_door_leaf(
+            door,
+            group,
+            leaf.credential(),
+            leaf.signature_key().as_slice(),
+            owner,
+        )?;
+    }
+    match staged.update_path_leaf_node() {
+        Some(leaf) => check_door_leaf(
+            door,
+            group,
+            leaf.credential(),
+            leaf.signature_key().as_slice(),
+            Some(&committer),
+        )?,
+        None => check_door_leaf(
+            door,
+            group,
+            sender_credential,
+            sender_key.unwrap_or_default(),
+            Some(&committer),
+        )?,
+    };
+    Ok(())
+}
+
 /// Read the epoch a serialized commit is framed in, and refuse
 /// non-commit content — WITHOUT touching group state. Both fields sit
 /// in the clear in the MLS frame header (public *and* private
@@ -2518,20 +2867,13 @@ fn peek_commit_epoch(commit: &[u8]) -> Result<u64, RoomGroupError> {
 /// snapshot design possible without implementing the ~45-method
 /// synchronous `StorageProvider` over an async KV (CIRISEdge#217 —
 /// see module docs).
-/// The CIRIS `key_id`s of a group's current members (the basic credential
-/// each leaf carries).
-fn credential_ids(group: &MlsGroup) -> Vec<String> {
-    group
-        .members()
-        .map(|m| String::from_utf8_lossy(m.credential.serialized_content()).into_owned())
-        .collect()
-}
-
 /// CIRISEdge#676 (`FSD/MLS_STATE_AT_REST.md` §3) — the on-disk form of a
-/// [`RoomKeyMaterial`]: `CKM1` ‖ u32 pk_len ‖ signer public key ‖ u32
-/// kid_len ‖ key_id ‖ the provider's storage snapshot (the same codec as
-/// group state). Sealed by the store it is written to.
-const KEY_MATERIAL_MAGIC: &[u8; 4] = b"CKM1";
+/// [`RoomKeyMaterial`]: `CKM2` ‖ u32 pk_len ‖ signer public key ‖ u32
+/// pres_len ‖ presented vouch ‖ the provider's storage snapshot (the same codec
+/// as group state). Sealed by the store it is written to. `CKM2` replaces `CKM1`,
+/// which carried a key id where the presentation is; no `CKM1` blob was ever
+/// written by a released build (the `rooms-mls` feature has been off).
+const KEY_MATERIAL_MAGIC: &[u8; 4] = b"CKM2";
 
 /// Encode pending-join material for the sealed store.
 ///
@@ -2547,11 +2889,11 @@ pub fn key_material_to_bytes(material: &RoomKeyMaterial) -> Result<Vec<u8>, Room
         .unwrap_or_else(PoisonError::into_inner);
     let snapshot = encode_snapshot(&map)?;
     let pk = material.signer.to_public_vec();
-    let kid = material.key_id.as_bytes();
+    let kid = material.presentation.as_bytes();
     let pk_len = u32::try_from(pk.len())
         .map_err(|_| RoomGroupError::SnapshotMalformed("signer key too long".into()))?;
     let kid_len = u32::try_from(kid.len())
-        .map_err(|_| RoomGroupError::SnapshotMalformed("key id too long".into()))?;
+        .map_err(|_| RoomGroupError::SnapshotMalformed("presentation too long".into()))?;
     let mut out = Vec::with_capacity(4 + 8 + pk.len() + kid.len() + snapshot.len());
     out.extend_from_slice(KEY_MATERIAL_MAGIC);
     out.extend_from_slice(&pk_len.to_be_bytes());
@@ -2593,23 +2935,22 @@ pub fn key_material_from_bytes(bytes: &[u8]) -> Result<RoomKeyMaterial, RoomGrou
         .to_vec();
     at += pk_len;
     let kid_len = take_u32(&mut at)?;
-    let key_id = String::from_utf8(
+    let presentation = LeafPresentation::new(
         bytes
             .get(at..at + kid_len)
-            .ok_or_else(|| bad("key id"))?
+            .ok_or_else(|| bad("presentation"))?
             .to_vec(),
-    )
-    .map_err(|_| bad("key id utf-8"))?;
+    );
     at += kid_len;
     let map = decode_snapshot(&bytes[at..])?;
     let provider = Arc::new(LibcruxProvider::default());
     restore_storage(provider.storage(), map);
     let signer = SignatureKeyPair::read(provider.storage(), &pk, SignatureScheme::ED25519)
-        .ok_or_else(|| RoomGroupError::SignerMissing(key_id.clone()))?;
+        .ok_or_else(|| RoomGroupError::SignerMissing("pending join".to_owned()))?;
     Ok(RoomKeyMaterial {
         provider,
         signer,
-        key_id,
+        presentation,
     })
 }
 
@@ -2648,7 +2989,7 @@ fn serialize_mls_message(msg: &MlsMessageOut) -> Result<Vec<u8>, RoomGroupError>
 /// [`RoomGroup::load`] implements.
 pub struct RoomGroups {
     store: RoomState,
-    own_key_id: String,
+    door: Arc<dyn LeafDoorPort>,
     retained_epochs: u64,
     live: Mutex<HashMap<String, RoomGroup>>,
     /// 45.3 — the last refresh failure logged per room, and when: one line
@@ -2666,7 +3007,6 @@ impl std::fmt::Debug for RoomGroups {
         // XChaCha-sealed KV and nothing about it is safe or useful to
         // print.
         f.debug_struct("RoomGroups")
-            .field("own_key_id", &self.own_key_id)
             .field("retained_epochs", &self.retained_epochs)
             .field("live", &"<locked>")
             .finish_non_exhaustive()
@@ -2675,23 +3015,22 @@ impl std::fmt::Debug for RoomGroups {
 
 impl RoomGroups {
     /// Build a registry over a sealed-KV-backed
-    /// [`RoomState`]. `own_key_id` is this node's CIRIS
-    /// federation `key_id`, stamped into the MLS credential of any
-    /// group this registry creates.
-    pub fn new(store: RoomState, own_key_id: impl Into<String>) -> Self {
-        Self::with_retention(store, own_key_id, DEFAULT_RETAINED_EPOCHS)
+    /// [`RoomState`]. `door` is the host's reading of presented vouches
+    /// ([`LeafDoorPort`]), shared by every group this registry holds.
+    pub fn new(store: RoomState, door: Arc<dyn LeafDoorPort>) -> Self {
+        Self::with_retention(store, door, DEFAULT_RETAINED_EPOCHS)
     }
 
     /// As [`Self::new`], with an explicit retention window (see
     /// [`DEFAULT_RETAINED_EPOCHS`]).
     pub fn with_retention(
         store: RoomState,
-        own_key_id: impl Into<String>,
+        door: Arc<dyn LeafDoorPort>,
         retained_epochs: u64,
     ) -> Self {
         Self {
             store,
-            own_key_id: own_key_id.into(),
+            door,
             retained_epochs: retained_epochs.max(1),
             live: Mutex::new(HashMap::new()),
             refresh_failures: std::sync::Mutex::new(HashMap::new()),
@@ -2737,7 +3076,12 @@ impl RoomGroups {
     /// CIRISEdge#805 item 5 — [`Self::open`] without the create: `None` when
     /// this node holds no state for `room_id` (it is not in the room). A
     /// call must never stand up a fresh group for a room it was not admitted to.
-    pub async fn open_existing(&self, room_id: &str) -> Result<Option<RoomGroup>, RoomGroupError> {
+    pub async fn open_existing(
+        &self,
+        group: &GroupRef,
+    ) -> Result<Option<RoomGroup>, RoomGroupError> {
+        let room_id = group.slot()?;
+        let room_id = room_id.as_str();
         let mut live = self.live.lock().await;
         if let Some(existing) = live.get(room_id) {
             // 45.3 — a cached handle never answers behind the store's head:
@@ -2747,8 +3091,13 @@ impl RoomGroups {
             self.refresh_cached(room_id, existing).await;
             return Ok(Some(existing.clone()));
         }
-        let Some(handle) =
-            RoomGroup::load(self.store.clone(), room_id, self.retained_epochs).await?
+        let Some(handle) = RoomGroup::load(
+            self.store.clone(),
+            group,
+            Arc::clone(&self.door),
+            self.retained_epochs,
+        )
+        .await?
         else {
             return Ok(None);
         };
@@ -2763,7 +3112,18 @@ impl RoomGroups {
     /// Idempotent: repeated calls return clones of the same handle,
     /// which is what makes the single-writer invariant hold across
     /// independent call sites.
-    pub async fn open(&self, room_id: &str) -> Result<RoomGroup, RoomGroupError> {
+    ///
+    /// A group this node holds no state for is created with `presentation` and
+    /// `leaf_signer` (the vouch for that key in the group's room); both are
+    /// ignored where the group exists.
+    pub async fn open(
+        &self,
+        group: &GroupRef,
+        presentation: &LeafPresentation,
+        leaf_signer: &SignatureKeyPair,
+    ) -> Result<RoomGroup, RoomGroupError> {
+        let room_id = group.slot()?;
+        let room_id = room_id.as_str();
         let mut live = self.live.lock().await;
         if let Some(existing) = live.get(room_id) {
             // 45.3 — as in `open_existing`: never a handle behind the head,
@@ -2771,19 +3131,27 @@ impl RoomGroups {
             self.refresh_cached(room_id, existing).await;
             return Ok(existing.clone());
         }
-        let handle =
-            match RoomGroup::load(self.store.clone(), room_id, self.retained_epochs).await? {
-                Some(g) => g,
-                None => {
-                    RoomGroup::create(
-                        self.store.clone(),
-                        room_id,
-                        &self.own_key_id,
-                        self.retained_epochs,
-                    )
-                    .await?
-                }
-            };
+        let handle = match RoomGroup::load(
+            self.store.clone(),
+            group,
+            Arc::clone(&self.door),
+            self.retained_epochs,
+        )
+        .await?
+        {
+            Some(g) => g,
+            None => {
+                RoomGroup::create(
+                    self.store.clone(),
+                    group,
+                    Arc::clone(&self.door),
+                    presentation,
+                    leaf_signer.clone(),
+                    self.retained_epochs,
+                )
+                .await?
+            }
+        };
         live.insert(room_id.to_string(), handle.clone());
         Ok(handle)
     }
@@ -2812,17 +3180,20 @@ impl RoomGroups {
     /// for a community with no live handle.
     pub async fn join(
         &self,
-        room_id: &str,
+        group: &GroupRef,
         key_material: RoomKeyMaterial,
         welcome: &[u8],
     ) -> Result<RoomGroup, RoomGroupError> {
+        let room_id = group.slot()?;
+        let room_id = room_id.as_str();
         let mut live = self.live.lock().await;
         if let Some(existing) = live.get(room_id) {
             return Ok(existing.clone());
         }
         let handle = RoomGroup::join(
             self.store.clone(),
-            room_id,
+            group,
+            Arc::clone(&self.door),
             key_material,
             welcome,
             self.retained_epochs,
@@ -2841,8 +3212,11 @@ impl RoomGroups {
     /// KV. Used by tests to simulate a process restart; also useful
     /// for shedding memory for a community the node has gone quiet
     /// on.
-    pub async fn evict(&self, room_id: &str) -> bool {
-        self.live.lock().await.remove(room_id).is_some()
+    pub async fn evict(&self, group: &GroupRef) -> bool {
+        let Ok(slot) = group.slot() else {
+            return false;
+        };
+        self.live.lock().await.remove(&slot).is_some()
     }
 
     /// The sealed store every group here persists through.
@@ -2860,11 +3234,11 @@ impl RoomGroups {
     /// Codec or store faults.
     pub async fn stash_key_material(
         &self,
-        room_id: &str,
+        group: &GroupRef,
         material: &RoomKeyMaterial,
     ) -> Result<(), RoomGroupError> {
         let bytes = key_material_to_bytes(material)?;
-        self.store.pending_join_put(room_id, &bytes).await?;
+        self.store.pending_join_put(&group.slot()?, &bytes).await?;
         Ok(())
     }
 
@@ -2876,9 +3250,9 @@ impl RoomGroups {
     /// Store or codec faults; a foreign blob is `SnapshotMalformed`.
     pub async fn restore_key_material(
         &self,
-        room_id: &str,
+        group: &GroupRef,
     ) -> Result<Option<RoomKeyMaterial>, RoomGroupError> {
-        match self.store.pending_join_get(room_id).await? {
+        match self.store.pending_join_get(&group.slot()?).await? {
             None => Ok(None),
             Some(bytes) => key_material_from_bytes(&bytes).map(Some),
         }
@@ -2899,6 +3273,7 @@ impl RoomGroups {
 #[allow(clippy::too_many_lines)]
 mod tests {
     use super::*;
+    use crate::rooms::mls::test_support::*;
     use openmls::prelude::Ciphersuite;
 
     fn open_store() -> RoomState {
@@ -2922,7 +3297,7 @@ mod tests {
     /// are about the key length, not a broken signature.
     #[test]
     fn the_short_key_fixture_resigns_a_valid_key_package() {
-        let (material, kp) = mint_room_key_material("mallory").unwrap();
+        let (material, kp) = t_mint("mallory").unwrap();
         let same = forge_short_keys(&kp, &material.signer, None, None);
         key_package_from_bytes(&same).expect("a full-length re-signed KeyPackage is admitted");
     }
@@ -2933,7 +3308,7 @@ mod tests {
     /// refuses it.
     #[test]
     fn key_package_from_bytes_refuses_a_signed_short_init_key() {
-        let (material, kp) = mint_room_key_material("mallory").unwrap();
+        let (material, kp) = t_mint("mallory").unwrap();
         for len in SHORT_KEY_LENS {
             let forged = forge_short_keys(&kp, &material.signer, Some(len), None);
             let typed = validate_without_length_gate(&forged);
@@ -2954,7 +3329,7 @@ mod tests {
     /// encrypts path secrets to once the leaf is in the tree.
     #[test]
     fn key_package_from_bytes_refuses_a_signed_short_encryption_key() {
-        let (material, kp) = mint_room_key_material("mallory").unwrap();
+        let (material, kp) = t_mint("mallory").unwrap();
         let forged = forge_short_keys(&kp, &material.signer, None, Some(1000));
         validate_without_length_gate(&forged);
         match key_package_from_bytes(&forged) {
@@ -2979,11 +3354,11 @@ mod tests {
     #[tokio::test]
     async fn a_short_init_key_past_the_gate_is_refused_and_the_group_survives() {
         let store = open_store();
-        let a = RoomGroup::create(store.clone(), "c-822", "node-a", 16)
+        let a = t_create(store.clone(), "c-822", "node-a", 16)
             .await
             .unwrap();
         let epoch = a.epoch().await;
-        let (bad_material, bad_kp) = mint_room_key_material("mallory").unwrap();
+        let (bad_material, bad_kp) = t_mint("mallory").unwrap();
         for len in SHORT_KEY_LENS {
             let forged = forge_short_keys(&bad_kp, &bad_material.signer, Some(len), None);
             let short = validate_without_length_gate(&forged);
@@ -2999,13 +3374,13 @@ mod tests {
             );
         }
 
-        let (material, kp) = mint_room_key_material("node-b").unwrap();
+        let (material, kp) = t_mint("node-b").unwrap();
         let add = a
             .add_member("node-b", kp)
             .await
             .expect("the group still commits");
         assert_eq!(add.epoch(), epoch + 1);
-        let b = RoomGroup::join(
+        let b = t_join(
             open_store(),
             "c-822",
             material,
@@ -3018,7 +3393,7 @@ mod tests {
             b.destination_secret().await.unwrap().as_bytes(),
             a.destination_secret().await.unwrap().as_bytes(),
         );
-        let reloaded = RoomGroup::load(store, "c-822", 16).await.unwrap().unwrap();
+        let reloaded = t_load(store, "c-822", 16).await.unwrap().unwrap();
         assert_eq!(reloaded.epoch().await, epoch + 1);
     }
 
@@ -3032,10 +3407,10 @@ mod tests {
         community: &str,
         joiner: &str,
     ) -> (RoomGroup, RoomKeyMaterial, Vec<u8>) {
-        let a = RoomGroup::create(open_store(), community, "node-a", 16)
+        let a = t_create(open_store(), community, "node-a", 16)
             .await
             .unwrap();
-        let (material, kp) = mint_room_key_material(joiner).unwrap();
+        let (material, kp) = t_mint(joiner).unwrap();
         let add = a.add_member(joiner, kp).await.unwrap();
         let welcome = add.welcome().expect("an Add produces a Welcome").to_vec();
         (a, material, welcome)
@@ -3049,12 +3424,12 @@ mod tests {
     async fn pending_join_material_survives_a_restart_and_is_consumed_once() {
         let kv = Arc::new(MemoryRoomStateStore::new());
         let store = RoomState::new(kv.clone());
-        let a = RoomGroup::create(open_store(), "c-restart", "node-a", 16)
+        let a = t_create(open_store(), "c-restart", "node-a", 16)
             .await
             .unwrap();
-        let (material, kp) = mint_room_key_material("node-b").unwrap();
+        let (material, kp) = t_mint("node-b").unwrap();
         // Before the restart: B published and stashed.
-        let before = RoomGroups::new(store.clone(), "node-b");
+        let before = TReg::new(store.clone(), "node-b");
         before
             .stash_key_material("c-restart", &material)
             .await
@@ -3064,13 +3439,16 @@ mod tests {
         let add = a.add_member("node-b", kp).await.unwrap();
         let welcome = add.welcome().expect("welcome").to_vec();
         // After the restart: a fresh handle over the same sealed bytes.
-        let after = RoomGroups::new(RoomState::new(kv.clone()), "node-b");
+        let after = TReg::new(RoomState::new(kv.clone()), "node-b");
         let restored = after
             .restore_key_material("c-restart")
             .await
             .unwrap()
             .expect("the stash survived");
-        assert_eq!(restored.key_id, "node-b");
+        assert_eq!(
+            TestDoor::member_of(restored.presentation.as_bytes()).as_deref(),
+            Some("node-b")
+        );
         let b = after
             .join("c-restart", restored, &welcome)
             .await
@@ -3094,13 +3472,13 @@ mod tests {
             "the joiner records every member as added at the join"
         );
         assert_eq!(
-            after.persisted_room_ids().await.unwrap(),
-            vec!["c-restart".to_string()],
+            after.groups.persisted_room_ids().await.unwrap(),
+            vec![slot("c-restart")],
             "the room is indexed for the boot re-address"
         );
         // A foreign blob is refused by name, not decoded.
         store
-            .pending_join_put("c-restart", b"not material")
+            .pending_join_put(&slot("c-restart"), b"not material")
             .await
             .unwrap();
         assert!(matches!(
@@ -3118,14 +3496,14 @@ mod tests {
         // for "the store that survives the drop".)
         let kv = Arc::new(MemoryRoomStateStore::new());
         let created_at = {
-            let a = RoomGroup::create(RoomState::new(kv.clone()), "c-gen", "node-a", 16)
+            let a = t_create(RoomState::new(kv.clone()), "c-gen", "node-a", 16)
                 .await
                 .unwrap();
             a.member_added_at("node-a")
                 .await
                 .expect("recorded at create")
         };
-        let reloaded = RoomGroup::load(RoomState::new(kv.clone()), "c-gen", 16)
+        let reloaded = t_load(RoomState::new(kv.clone()), "c-gen", 16)
             .await
             .unwrap()
             .expect("persisted");
@@ -3138,7 +3516,7 @@ mod tests {
         // The joiner's genesis persists its map too.
         let (_a, material, welcome) = founder_and_welcome("c-gen-join", "node-b").await;
         let kv = Arc::new(MemoryRoomStateStore::new());
-        let _b = RoomGroup::join(
+        let _b = t_join(
             RoomState::new(kv.clone()),
             "c-gen-join",
             material,
@@ -3147,7 +3525,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let b = RoomGroup::load(RoomState::new(kv.clone()), "c-gen-join", 16)
+        let b = t_load(RoomState::new(kv.clone()), "c-gen-join", 16)
             .await
             .unwrap()
             .expect("persisted");
@@ -3160,15 +3538,15 @@ mod tests {
     #[tokio::test]
     async fn the_creation_claim_survives_a_reload_and_the_creators_removal() {
         let kv = Arc::new(MemoryRoomStateStore::new());
-        let a = RoomGroup::create(RoomState::new(kv.clone()), "c-lin", "node-a", 16)
+        let a = t_create(RoomState::new(kv.clone()), "c-lin", "node-a", 16)
             .await
             .unwrap();
         let claim = a.creation_claim().await.expect("set at create");
         assert_eq!(claim.committer_key_id(), "node-a");
-        let (_m, kp) = mint_room_key_material("node-b").unwrap();
+        let (_m, kp) = t_mint("node-b").unwrap();
         let _add = a.add_member("node-b", kp).await.unwrap();
         drop(a);
-        let a = RoomGroup::load(RoomState::new(kv.clone()), "c-lin", 16)
+        let a = t_load(RoomState::new(kv.clone()), "c-lin", 16)
             .await
             .unwrap()
             .expect("persisted");
@@ -3185,7 +3563,7 @@ mod tests {
         assert_eq!(a.creation_claim().await, Some(claim), "never pruned");
 
         let (_f, material, welcome) = founder_and_welcome("c-lin-join", "node-c").await;
-        let c = RoomGroup::join(open_store(), "c-lin-join", material, &welcome, 16)
+        let c = t_join(open_store(), "c-lin-join", material, &welcome, 16)
             .await
             .unwrap();
         assert_eq!(
@@ -3201,14 +3579,14 @@ mod tests {
     #[tokio::test]
     async fn an_unplaced_commit_survives_a_restart_until_marked_placed() {
         let kv = Arc::new(MemoryRoomStateStore::new());
-        let a = RoomGroup::create(RoomState::new(kv.clone()), "c-out", "node-a", 16)
+        let a = t_create(RoomState::new(kv.clone()), "c-out", "node-a", 16)
             .await
             .unwrap();
         assert!(
             a.unplaced_commits().await.is_empty(),
             "genesis owes nothing"
         );
-        let (material, kp) = mint_room_key_material("node-b").unwrap();
+        let (material, kp) = t_mint("node-b").unwrap();
         let add = a.add_member("node-b", kp).await.unwrap();
         // "Crash": drop the handle without placing the Commit.
         let (epoch, commit, welcome) = (
@@ -3219,7 +3597,7 @@ mod tests {
         let claim = add.claim().clone();
         drop(add);
         drop(a);
-        let a = RoomGroup::load(RoomState::new(kv.clone()), "c-out", 16)
+        let a = t_load(RoomState::new(kv.clone()), "c-out", 16)
             .await
             .unwrap()
             .expect("persisted");
@@ -3235,7 +3613,7 @@ mod tests {
         assert_eq!(owed[0].claim(), &claim);
 
         // The joiner applies nothing it must place.
-        let b = RoomGroup::join(
+        let b = t_join(
             open_store(),
             "c-out",
             material,
@@ -3267,7 +3645,7 @@ mod tests {
             "idempotent"
         );
         drop(a);
-        let a = RoomGroup::load(RoomState::new(kv.clone()), "c-out", 16)
+        let a = t_load(RoomState::new(kv.clone()), "c-out", 16)
             .await
             .unwrap()
             .expect("persisted");
@@ -3287,7 +3665,7 @@ mod tests {
     async fn a_failed_ack_write_keeps_the_debt_and_a_retry_clears_it() {
         let kv = Arc::new(MemoryRoomStateStore::new());
         let store = RoomState::new(kv.clone());
-        let a = RoomGroup::create(store.clone(), "c-ackf", "node-a", 16)
+        let a = t_create(store.clone(), "c-ackf", "node-a", 16)
             .await
             .unwrap();
         let rot = a.rotate().await.unwrap();
@@ -3309,7 +3687,7 @@ mod tests {
             "the retry writes"
         );
         drop(a);
-        let a = RoomGroup::load(RoomState::new(kv.clone()), "c-ackf", 16)
+        let a = t_load(RoomState::new(kv.clone()), "c-ackf", 16)
             .await
             .unwrap()
             .expect("persisted");
@@ -3326,10 +3704,10 @@ mod tests {
     async fn a_recovered_add_names_its_welcome_recipient() {
         let kv = Arc::new(MemoryRoomStateStore::new());
         // retained = 1: the Add's intent ages out after two more commits.
-        let a = RoomGroup::create(RoomState::new(kv.clone()), "c-rcpt", "node-a", 1)
+        let a = t_create(RoomState::new(kv.clone()), "c-rcpt", "node-a", 1)
             .await
             .unwrap();
-        let (material, kp) = mint_room_key_material("node-b").unwrap();
+        let (material, kp) = t_mint("node-b").unwrap();
         let add = a.add_member("node-b", kp).await.unwrap();
         assert_eq!(add.welcome_recipients(), ["node-b".to_string()]);
         let add_epoch = add.epoch();
@@ -3337,7 +3715,7 @@ mod tests {
         let r2 = a.rotate().await.unwrap();
         assert!(r1.welcome_recipients().is_empty() && r2.welcome_recipients().is_empty());
         drop((add, a));
-        let a = RoomGroup::load(RoomState::new(kv.clone()), "c-rcpt", 1)
+        let a = t_load(RoomState::new(kv.clone()), "c-rcpt", 1)
             .await
             .unwrap()
             .expect("persisted");
@@ -3360,7 +3738,7 @@ mod tests {
             ["node-b".to_string()],
             "the outbox carries who the Welcome is for"
         );
-        let b = RoomGroup::join(
+        let b = t_join(
             open_store(),
             "c-rcpt",
             material,
@@ -3378,12 +3756,12 @@ mod tests {
     #[tokio::test]
     async fn a_head_without_a_join_map_is_refused_not_backfilled() {
         let store = open_store();
-        let a = RoomGroup::create(store.clone(), "c-nojoins", "node-a", 16)
+        let a = t_create(store.clone(), "c-nojoins", "node-a", 16)
             .await
             .unwrap();
         drop(a);
-        store.member_joins_delete("c-nojoins").await.unwrap();
-        let err = RoomGroup::load(store, "c-nojoins", 16).await.unwrap_err();
+        store.member_joins_delete(&slot("c-nojoins")).await.unwrap();
+        let err = t_load(store, "c-nojoins", 16).await.expect_err("refused");
         assert!(
             matches!(err, RoomGroupError::MemberJoinsMissing(_)),
             "{err}"
@@ -3397,20 +3775,18 @@ mod tests {
     async fn an_outbox_entry_above_the_head_is_dropped_at_load() {
         let kv = Arc::new(MemoryRoomStateStore::new());
         let store = RoomState::new(kv.clone());
-        let a = RoomGroup::create(store.clone(), "c-oh", "node-a", 16)
-            .await
-            .unwrap();
-        let (_m, kp) = mint_room_key_material("node-b").unwrap();
+        let a = t_create(store.clone(), "c-oh", "node-a", 16).await.unwrap();
+        let (_m, kp) = t_mint("node-b").unwrap();
         let add = a.add_member("node-b", kp).await.unwrap();
         assert_eq!(add.epoch(), 1);
         drop(a);
         // Simulate the crash window: the ledger (with the outbox entry for
         // epoch 1) is written, the head is still at 0.
         store
-            .group_state_put("c-oh", HEAD_SLOT, &encode_head(0))
+            .group_state_put(&slot("c-oh"), HEAD_SLOT, &encode_head(0))
             .await
             .unwrap();
-        let a = RoomGroup::load(RoomState::new(kv.clone()), "c-oh", 16)
+        let a = t_load(RoomState::new(kv.clone()), "c-oh", 16)
             .await
             .unwrap()
             .expect("persisted");
@@ -3428,15 +3804,15 @@ mod tests {
     async fn member_join_instants_follow_adds_and_removes_across_a_reload() {
         let kv = Arc::new(MemoryRoomStateStore::new());
         let store = RoomState::new(kv.clone());
-        let a = RoomGroup::create(store.clone(), "c-joins", "node-a", 16)
+        let a = t_create(store.clone(), "c-joins", "node-a", 16)
             .await
             .unwrap();
         assert!(a.member_added_at("node-a").await.is_some());
-        let (_m, kp) = mint_room_key_material("node-b").unwrap();
+        let (_m, kp) = t_mint("node-b").unwrap();
         let at = chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
         let _added = a.add_member_at("node-b", kp, at).await.unwrap();
         assert_eq!(a.member_added_at("node-b").await, Some(at));
-        let reloaded = RoomGroup::load(RoomState::new(kv.clone()), "c-joins", 16)
+        let reloaded = t_load(RoomState::new(kv.clone()), "c-joins", 16)
             .await
             .unwrap()
             .expect("persisted");
@@ -3452,11 +3828,11 @@ mod tests {
     #[tokio::test]
     async fn a_joiner_lands_in_the_founders_group_at_the_same_epoch_and_secret() {
         let (a, material, welcome) = founder_and_welcome("c-join", "node-b").await;
-        let b = RoomGroup::join(open_store(), "c-join", material, &welcome, 16)
+        let b = t_join(open_store(), "c-join", material, &welcome, 16)
             .await
             .expect("join");
 
-        assert_eq!(b.room_id(), "c-join");
+        assert_eq!(b.room_id(), room_ref("c-join"));
         assert_eq!(
             b.epoch().await,
             a.epoch().await,
@@ -3484,13 +3860,13 @@ mod tests {
         let store_b = open_store();
 
         let (epoch_at_join, secret_at_join) = {
-            let b = RoomGroup::join(store_b.clone(), "c-join-durable", material, &welcome, 16)
+            let b = t_join(store_b.clone(), "c-join-durable", material, &welcome, 16)
                 .await
                 .unwrap();
             // At the instant the caller holds the handle, the KV must
             // ALREADY name this epoch — not after some later commit.
             let head = store_b
-                .group_state_get("c-join-durable", HEAD_SLOT)
+                .group_state_get(&slot("c-join-durable"), HEAD_SLOT)
                 .await
                 .unwrap()
                 .expect("head pointer written before join returned");
@@ -3498,7 +3874,7 @@ mod tests {
             assert_eq!(decode_head(&head).unwrap(), epoch);
             assert!(
                 store_b
-                    .group_state_get("c-join-durable", epoch)
+                    .group_state_get(&slot("c-join-durable"), epoch)
                     .await
                     .unwrap()
                     .is_some(),
@@ -3509,7 +3885,7 @@ mod tests {
 
         // Crash, then reload. Membership peers already committed to
         // must survive.
-        let reloaded = RoomGroup::load(store_b, "c-join-durable", 16)
+        let reloaded = t_load(store_b, "c-join-durable", 16)
             .await
             .unwrap()
             .expect("a joined group reloads");
@@ -3538,18 +3914,18 @@ mod tests {
         // community. Accepting it would derive every later secret
         // under a community the group is not for (the exporter context
         // is the room_id).
-        let err = RoomGroup::join(store_b.clone(), "c-imposter", material, &welcome, 16)
+        let err = t_join(store_b.clone(), "c-imposter", material, &welcome, 16)
             .await
             .expect_err("a Welcome for another group must be refused");
         match err {
             RoomGroupError::WelcomeForDifferentGroup { ref room_id, .. } => {
-                assert_eq!(room_id, "c-imposter");
+                assert_eq!(*room_id, room_ref("c-imposter"));
             }
             other => panic!("expected WelcomeForDifferentGroup, got {other:?}"),
         }
         assert!(
             store_b
-                .group_state_get("c-imposter", HEAD_SLOT)
+                .group_state_get(&slot("c-imposter"), HEAD_SLOT)
                 .await
                 .unwrap()
                 .is_none(),
@@ -3562,22 +3938,22 @@ mod tests {
         let (_a, material, welcome) = founder_and_welcome("c-existing", "node-b").await;
         // This node already has its own group for the community.
         let store_b = open_store();
-        let own = RoomGroup::create(store_b.clone(), "c-existing", "node-b", 16)
+        let own = t_create(store_b.clone(), "c-existing", "node-b", 16)
             .await
             .unwrap();
         let own_epoch = own.epoch().await;
         let own_secret = *own.destination_secret().await.unwrap().as_bytes();
 
-        let err = RoomGroup::join(store_b.clone(), "c-existing", material, &welcome, 16)
+        let err = t_join(store_b.clone(), "c-existing", material, &welcome, 16)
             .await
             .expect_err("join must not displace existing state");
         assert!(
-            matches!(err, RoomGroupError::AlreadyJoined(ref c, e) if c == "c-existing" && e == own_epoch)
+            matches!(err, RoomGroupError::AlreadyJoined(ref c, e) if *c == slot("c-existing") && e == own_epoch)
         );
 
         // The pre-existing group is untouched — head still names its
         // epoch, and it still derives its own secret.
-        let reloaded = RoomGroup::load(store_b, "c-existing", 16)
+        let reloaded = t_load(store_b, "c-existing", 16)
             .await
             .unwrap()
             .expect("pre-existing group survives a refused join");
@@ -3593,13 +3969,13 @@ mod tests {
         let (a, material, _welcome) = founder_and_welcome("c-notwelcome", "node-b").await;
         // A Commit is a valid MLS message and NOT a Welcome.
         let rotate = a.rotate().await.unwrap();
-        let err = RoomGroup::join(open_store(), "c-notwelcome", material, rotate.commit(), 16)
+        let err = t_join(open_store(), "c-notwelcome", material, rotate.commit(), 16)
             .await
             .expect_err("a Commit is not a Welcome");
         assert!(matches!(err, RoomGroupError::NotAWelcome), "got {err:?}");
 
-        let (material2, _kp) = mint_room_key_material("node-c").unwrap();
-        let err = RoomGroup::join(
+        let (material2, _kp) = t_mint("node-c").unwrap();
+        let err = t_join(
             open_store(),
             "c-notwelcome",
             material2,
@@ -3617,7 +3993,7 @@ mod tests {
     #[tokio::test]
     async fn registry_join_registers_one_handle_and_open_reuses_it() {
         let (_a, material, welcome) = founder_and_welcome("c-registry", "node-b").await;
-        let groups = RoomGroups::with_retention(open_store(), "node-b", 16);
+        let groups = TReg::with_retention(open_store(), "node-b", 16);
 
         let joined = groups.join("c-registry", material, &welcome).await.unwrap();
         // `open` must find the JOINED group, not take its create branch
@@ -3767,8 +4143,8 @@ mod tests {
 
     #[test]
     fn group_id_is_domain_separated_per_community() {
-        assert_ne!(room_group_id("a"), room_group_id("b"));
-        assert!(room_group_id("a").as_slice().starts_with(b"ciris-cohort:"));
+        assert_ne!(g("a").group_id().unwrap(), g("b").group_id().unwrap());
+        assert_ne!(g("a").slot().unwrap(), g("b").slot().unwrap());
     }
 
     // ── Create / exporter ───────────────────────────────────────────
@@ -3776,7 +4152,7 @@ mod tests {
     #[tokio::test]
     async fn create_persists_genesis_epoch() {
         let store = open_store();
-        let g = RoomGroup::create(store.clone(), "community-1", "node-a", 4)
+        let g = t_create(store.clone(), "community-1", "node-a", 4)
             .await
             .unwrap();
         assert_eq!(g.epoch().await, 0);
@@ -3785,13 +4161,13 @@ mod tests {
 
         // Genesis state is durable the moment `create` returns.
         let head = store
-            .group_state_get("community-1", HEAD_SLOT)
+            .group_state_get(&slot("community-1"), HEAD_SLOT)
             .await
             .unwrap()
             .expect("head pointer written at create");
         assert_eq!(decode_head(&head).unwrap(), 0);
         assert!(store
-            .group_state_get("community-1", 0)
+            .group_state_get(&slot("community-1"), 0)
             .await
             .unwrap()
             .is_some());
@@ -3800,9 +4176,7 @@ mod tests {
     #[tokio::test]
     async fn exporter_is_stable_within_an_epoch_and_changes_across_epochs() {
         let store = open_store();
-        let g = RoomGroup::create(store, "c-exp", "node-a", 4)
-            .await
-            .unwrap();
+        let g = t_create(store, "c-exp", "node-a", 4).await.unwrap();
         let s0 = g.destination_secret().await.unwrap();
         let s0b = g.destination_secret().await.unwrap();
         assert_eq!(s0.as_bytes(), s0b.as_bytes());
@@ -3822,7 +4196,7 @@ mod tests {
         // recomputes and links every address the node ever presented.
         // If these two ever came back equal, that property is gone and
         // nothing else in the stack would notice.
-        let g = RoomGroup::create(open_store(), "c-planes", "node-a", 4)
+        let g = t_create(open_store(), "c-planes", "node-a", 4)
             .await
             .unwrap();
         let dest = *g.destination_secret().await.unwrap().as_bytes();
@@ -3852,7 +4226,7 @@ mod tests {
         // implementation. Verify specifies EMPTY, so that is what this
         // pins, by deriving the same secret a bare export_secret call
         // under verify's constants produces.
-        let g = RoomGroup::create(open_store(), "c-context", "node-a", 4)
+        let g = t_create(open_store(), "c-context", "node-a", 4)
             .await
             .unwrap();
         let via_accessor = *g.destination_secret().await.unwrap().as_bytes();
@@ -3894,9 +4268,7 @@ mod tests {
         assert_ne!(ciris_crypto::scope_privacy::RECORD_EXPORTER_LABEL, AV_LABEL);
 
         let store = open_store();
-        let g = RoomGroup::create(store, "c-label", "node-a", 4)
-            .await
-            .unwrap();
+        let g = t_create(store, "c-label", "node-a", 4).await.unwrap();
         let cohort = g.destination_secret().await.unwrap();
 
         let inner = g.inner.lock().await;
@@ -3928,11 +4300,11 @@ mod tests {
         // pointer already names it. If persistence happened after the
         // emit, either check would fail here.
         let store = open_store();
-        let g = RoomGroup::create(store.clone(), "c-order", "node-a", 8)
+        let g = t_create(store.clone(), "c-order", "node-a", 8)
             .await
             .unwrap();
 
-        let (_m, kp) = mint_room_key_material("node-b").unwrap();
+        let (_m, kp) = t_mint("node-b").unwrap();
         let artifacts = g.add_member("node-b", kp).await.unwrap();
 
         assert_eq!(artifacts.epoch(), 1);
@@ -3940,14 +4312,14 @@ mod tests {
         assert!(artifacts.welcome().is_some());
 
         let head = store
-            .group_state_get("c-order", HEAD_SLOT)
+            .group_state_get(&slot("c-order"), HEAD_SLOT)
             .await
             .unwrap()
             .expect("head pointer must already name the emitted epoch");
         assert_eq!(decode_head(&head).unwrap(), artifacts.epoch());
         assert!(
             store
-                .group_state_get("c-order", artifacts.epoch())
+                .group_state_get(&slot("c-order"), artifacts.epoch())
                 .await
                 .unwrap()
                 .is_some(),
@@ -3963,17 +4335,17 @@ mod tests {
         // commit.
         let store = open_store();
         let emitted_epoch = {
-            let g = RoomGroup::create(store.clone(), "c-crash", "node-a", 8)
+            let g = t_create(store.clone(), "c-crash", "node-a", 8)
                 .await
                 .unwrap();
-            let (_m, kp) = mint_room_key_material("node-b").unwrap();
+            let (_m, kp) = t_mint("node-b").unwrap();
             let artifacts = g.add_member("node-b", kp).await.unwrap();
             artifacts.epoch()
             // `g` dropped here — the whole in-memory provider goes
             // with it. Nothing but the sealed KV survives.
         };
 
-        let reloaded = RoomGroup::load(store, "c-crash", 8)
+        let reloaded = t_load(store, "c-crash", 8)
             .await
             .unwrap()
             .expect("group must reload after the crash");
@@ -3997,7 +4369,7 @@ mod tests {
         // earlier (CIRISEdge#499).
         let store = open_store();
         let (own_sig_pub, epoch_before) = {
-            let g = RoomGroup::create(store.clone(), "c-signer", "node-a", 8)
+            let g = t_create(store.clone(), "c-signer", "node-a", 8)
                 .await
                 .unwrap();
             let inner = g.inner.lock().await;
@@ -4011,7 +4383,7 @@ mod tests {
             (pk, inner.epoch())
         };
 
-        let reloaded = RoomGroup::load(store, "c-signer", 8)
+        let reloaded = t_load(store, "c-signer", 8)
             .await
             .unwrap()
             .expect("group must reload");
@@ -4037,7 +4409,7 @@ mod tests {
         assert_eq!(artifacts.epoch(), epoch_before + 1);
 
         // …and add members after the restart.
-        let (_m, kp) = mint_room_key_material("node-b").unwrap();
+        let (_m, kp) = t_mint("node-b").unwrap();
         let add = reloaded.add_member("node-b", kp).await.unwrap();
         assert_eq!(add.epoch(), epoch_before + 2);
         assert_eq!(reloaded.member_count().await, 2);
@@ -4050,15 +4422,12 @@ mod tests {
         // every record sealed under it becomes unreadable.
         let store = open_store();
         let before = {
-            let g = RoomGroup::create(store.clone(), "c-exp-rt", "node-a", 8)
+            let g = t_create(store.clone(), "c-exp-rt", "node-a", 8)
                 .await
                 .unwrap();
             *g.destination_secret().await.unwrap().as_bytes()
         };
-        let reloaded = RoomGroup::load(store, "c-exp-rt", 8)
-            .await
-            .unwrap()
-            .unwrap();
+        let reloaded = t_load(store, "c-exp-rt", 8).await.unwrap().unwrap();
         assert_eq!(
             *reloaded.destination_secret().await.unwrap().as_bytes(),
             before
@@ -4068,10 +4437,7 @@ mod tests {
     #[tokio::test]
     async fn load_returns_none_for_an_unknown_community() {
         let store = open_store();
-        assert!(RoomGroup::load(store, "never-created", 4)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(t_load(store, "never-created", 4).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -4080,14 +4446,17 @@ mod tests {
         // rewind to an older snapshot: a rewound group re-uses epoch
         // numbers its peers already consumed.
         let store = open_store();
-        let g = RoomGroup::create(store.clone(), "c-dangle", "node-a", 8)
+        let g = t_create(store.clone(), "c-dangle", "node-a", 8)
             .await
             .unwrap();
         let _ = g.rotate().await.unwrap();
-        store.group_state_delete("c-dangle", 1).await.unwrap();
+        store
+            .group_state_delete(&slot("c-dangle"), 1)
+            .await
+            .unwrap();
 
         assert!(matches!(
-            RoomGroup::load(store, "c-dangle", 8).await,
+            t_load(store, "c-dangle", 8).await,
             Err(RoomGroupError::HeadDangling(1))
         ));
     }
@@ -4097,11 +4466,11 @@ mod tests {
     #[tokio::test]
     async fn add_then_remove_advances_and_persists_each_epoch() {
         let store = open_store();
-        let g = RoomGroup::create(store.clone(), "c-roster", "node-a", 16)
+        let g = t_create(store.clone(), "c-roster", "node-a", 16)
             .await
             .unwrap();
 
-        let (_m, kp) = mint_room_key_material("node-b").unwrap();
+        let (_m, kp) = t_mint("node-b").unwrap();
         assert_eq!(g.add_member("node-b", kp).await.unwrap().epoch(), 1);
         assert_eq!(g.member_count().await, 2);
         let ids = g.member_key_ids().await;
@@ -4117,7 +4486,7 @@ mod tests {
         for epoch in 0..=2u64 {
             assert!(
                 store
-                    .group_state_get("c-roster", epoch)
+                    .group_state_get(&slot("c-roster"), epoch)
                     .await
                     .unwrap()
                     .is_some(),
@@ -4129,9 +4498,7 @@ mod tests {
     #[tokio::test]
     async fn remove_of_an_unknown_member_leaves_the_epoch_untouched() {
         let store = open_store();
-        let g = RoomGroup::create(store, "c-missing", "node-a", 4)
-            .await
-            .unwrap();
+        let g = t_create(store, "c-missing", "node-a", 4).await.unwrap();
         assert!(matches!(
             g.remove_member("ghost").await,
             Err(RoomGroupError::MemberNotFound(_))
@@ -4144,15 +4511,13 @@ mod tests {
         // Refused BEFORE the roster is touched, so a bad member
         // cannot leave the group partially advanced.
         let store = open_store();
-        let g = RoomGroup::create(store, "c-suite", "node-a", 4)
-            .await
-            .unwrap();
+        let g = t_create(store, "c-suite", "node-a", 4).await.unwrap();
 
         let provider = LibcruxProvider::default();
         let signer = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
         signer.store(provider.storage()).unwrap();
         let cred = CredentialWithKey {
-            credential: BasicCredential::new(b"node-classical".to_vec()).into(),
+            credential: openmls::prelude::BasicCredential::new(b"node-classical".to_vec()).into(),
             signature_key: signer.to_public_vec().into(),
         };
         let bundle: KeyPackageBundle = KeyPackage::builder()
@@ -4178,9 +4543,7 @@ mod tests {
     #[tokio::test]
     async fn rotate_advances_the_epoch_without_a_roster_change() {
         let store = open_store();
-        let g = RoomGroup::create(store, "c-rot", "node-a", 4)
-            .await
-            .unwrap();
+        let g = t_create(store, "c-rot", "node-a", 4).await.unwrap();
         let before = g.member_count().await;
         let r = g.rotate().await.unwrap();
         assert_eq!(r.epoch(), 1);
@@ -4191,9 +4554,7 @@ mod tests {
     #[tokio::test]
     async fn apply_remote_commit_rejects_non_commit_bytes() {
         let store = open_store();
-        let g = RoomGroup::create(store, "c-remote", "node-a", 4)
-            .await
-            .unwrap();
+        let g = t_create(store, "c-remote", "node-a", 4).await.unwrap();
         assert!(matches!(
             g.apply_remote_commit(&[0u8; 12]).await,
             Err(RoomGroupError::WireDecodeFailed(_))
@@ -4220,13 +4581,11 @@ mod tests {
         // `mls/{community}/group_state` head pointer.)
         let store_a = open_store();
         let store_b = open_store();
-        let a = RoomGroup::create(store_a, "c-apply", "node-a", 16)
-            .await
-            .unwrap();
-        let (material, kp) = mint_room_key_material("node-b").unwrap();
+        let a = t_create(store_a, "c-apply", "node-a", 16).await.unwrap();
+        let (material, kp) = t_mint("node-b").unwrap();
         let add = a.add_member("node-b", kp).await.unwrap();
 
-        let b = RoomGroup::join(
+        let b = t_join(
             store_b.clone(),
             "c-apply",
             material,
@@ -4244,7 +4603,7 @@ mod tests {
 
         // Durable at the instant the epoch is reported.
         let head = store_b
-            .group_state_get("c-apply", HEAD_SLOT)
+            .group_state_get(&slot("c-apply"), HEAD_SLOT)
             .await
             .unwrap()
             .unwrap();
@@ -4260,7 +4619,7 @@ mod tests {
         // created one because `mint_room_key_material` stored the
         // signer in the same provider the snapshot captures.
         drop(b);
-        let b_reloaded = RoomGroup::load(store_b, "c-apply", 16)
+        let b_reloaded = t_load(store_b, "c-apply", 16)
             .await
             .unwrap()
             .expect("joined group must reload");
@@ -4285,13 +4644,13 @@ mod tests {
         // then two further admissions fan out — and the second
         // admission's commit outruns the first on the wire.
         let (a, material, welcome) = founder_and_welcome("c-ooo", "node-b").await;
-        let b = RoomGroup::join(open_store(), "c-ooo", material, &welcome, 16)
+        let b = t_join(open_store(), "c-ooo", material, &welcome, 16)
             .await
             .unwrap();
 
-        let (_mc, kp_c) = mint_room_key_material("node-c").unwrap();
+        let (_mc, kp_c) = t_mint("node-c").unwrap();
         let add_c = a.add_member("node-c", kp_c).await.unwrap();
-        let (_md, kp_d) = mint_room_key_material("node-d").unwrap();
+        let (_md, kp_d) = t_mint("node-d").unwrap();
         let add_d = a.add_member("node-d", kp_d).await.unwrap();
 
         // e+2 first. Previously this was ValidationError(WrongEpoch)
@@ -4320,7 +4679,7 @@ mod tests {
     async fn a_duplicate_commit_is_skipped_without_touching_state() {
         let (a, material, welcome) = founder_and_welcome("c-dup", "node-b").await;
         let store_b = open_store();
-        let b = RoomGroup::join(store_b.clone(), "c-dup", material, &welcome, 16)
+        let b = t_join(store_b.clone(), "c-dup", material, &welcome, 16)
             .await
             .unwrap();
 
@@ -4338,7 +4697,7 @@ mod tests {
         assert_eq!(b.epoch().await, c1.epoch());
         assert_eq!(*b.record_secret().await.unwrap().as_bytes(), secret);
         let head = store_b
-            .group_state_get("c-dup", HEAD_SLOT)
+            .group_state_get(&slot("c-dup"), HEAD_SLOT)
             .await
             .unwrap()
             .unwrap();
@@ -4349,7 +4708,7 @@ mod tests {
     async fn held_commits_chain_apply_when_the_gap_fills() {
         let (a, material, welcome) = founder_and_welcome("c-chain", "node-b").await;
         let store_b = open_store();
-        let b = RoomGroup::join(store_b.clone(), "c-chain", material, &welcome, 16)
+        let b = t_join(store_b.clone(), "c-chain", material, &welcome, 16)
             .await
             .unwrap();
 
@@ -4379,7 +4738,7 @@ mod tests {
         // The whole drained chain is durable at the instant it is
         // reported — same discipline as the single-commit path.
         let head = store_b
-            .group_state_get("c-chain", HEAD_SLOT)
+            .group_state_get(&slot("c-chain"), HEAD_SLOT)
             .await
             .unwrap()
             .unwrap();
@@ -4389,7 +4748,7 @@ mod tests {
     #[tokio::test]
     async fn the_hold_buffer_is_bounded_and_drops_the_oldest() {
         let (a, material, welcome) = founder_and_welcome("c-bound", "node-b").await;
-        let b = RoomGroup::join(open_store(), "c-bound", material, &welcome, 16)
+        let b = t_join(open_store(), "c-bound", material, &welcome, 16)
             .await
             .unwrap();
 
@@ -4434,7 +4793,7 @@ mod tests {
         // per commit, forever.
         let store = open_store();
         let retain = 3u64;
-        let g = RoomGroup::create(store.clone(), "c-prune", "node-a", retain)
+        let g = t_create(store.clone(), "c-prune", "node-a", retain)
             .await
             .unwrap();
         for _ in 0..6 {
@@ -4445,7 +4804,7 @@ mod tests {
 
         for epoch in 0..=head_epoch {
             let present = store
-                .group_state_get("c-prune", epoch)
+                .group_state_get(&slot("c-prune"), epoch)
                 .await
                 .unwrap()
                 .is_some();
@@ -4461,12 +4820,12 @@ mod tests {
     async fn retention_of_zero_is_clamped_to_one() {
         // A zero window would delete the epoch it just wrote.
         let store = open_store();
-        let g = RoomGroup::create(store.clone(), "c-zero", "node-a", 0)
+        let g = t_create(store.clone(), "c-zero", "node-a", 0)
             .await
             .unwrap();
         let _ = g.rotate().await.unwrap();
         assert!(store
-            .group_state_get("c-zero", g.epoch().await)
+            .group_state_get(&slot("c-zero"), g.epoch().await)
             .await
             .unwrap()
             .is_some());
@@ -4479,7 +4838,7 @@ mod tests {
         // Two independent `open` calls must share one mutex, or
         // concurrent commits fork the epoch.
         let store = open_store();
-        let groups = RoomGroups::new(store, "node-a");
+        let groups = TReg::new(store, "node-a");
         let g1 = groups.open("c-reg").await.unwrap();
         let g2 = groups.open("c-reg").await.unwrap();
         assert!(Arc::ptr_eq(&g1.inner, &g2.inner));
@@ -4494,7 +4853,7 @@ mod tests {
         // produce N distinct, contiguous epochs. A forked epoch shows
         // up as a duplicate.
         let store = open_store();
-        let groups = RoomGroups::with_retention(store, "node-a", 64);
+        let groups = TReg::with_retention(store, "node-a", 64);
         let g = groups.open("c-race").await.unwrap();
 
         let mut tasks = Vec::new();
@@ -4517,7 +4876,7 @@ mod tests {
         // reload the persisted group (same epoch, same exporter), not
         // mint a fresh one.
         let store = open_store();
-        let groups = RoomGroups::with_retention(store, "node-a", 8);
+        let groups = TReg::with_retention(store, "node-a", 8);
         let g = groups.open("c-evict").await.unwrap();
         let _ = g.rotate().await.unwrap();
         let epoch = g.epoch().await;
@@ -4533,7 +4892,7 @@ mod tests {
     #[tokio::test]
     async fn per_community_state_is_isolated() {
         let store = open_store();
-        let groups = RoomGroups::new(store, "node-a");
+        let groups = TReg::new(store, "node-a");
         let a = groups.open("comm-a").await.unwrap();
         let b = groups.open("comm-b").await.unwrap();
         let _ = a.rotate().await.unwrap();
@@ -4551,8 +4910,8 @@ mod tests {
         // chat driver's): a commit through one must be what the other's
         // cached handle, and every clone of it, reads next.
         let store = open_store();
-        let edge = RoomGroups::with_retention(store.clone(), "node-a", 8);
-        let chat = RoomGroups::with_retention(store.clone(), "node-a", 8);
+        let edge = TReg::with_retention(store.clone(), "node-a", 8);
+        let chat = TReg::with_retention(store.clone(), "node-a", 8);
         let held = edge.open("c-follow").await.unwrap();
         let other = chat.open_existing("c-follow").await.unwrap().unwrap();
         let _ = other.rotate().await.unwrap();
@@ -4584,14 +4943,14 @@ mod tests {
         // 45.3 review — a head naming a snapshot that will not load: every
         // open of the room used to fail although the cached handle worked.
         let store = open_store();
-        let groups = RoomGroups::with_retention(store.clone(), "node-a", 8);
+        let groups = TReg::with_retention(store.clone(), "node-a", 8);
         let held = groups.open("c-broken").await.unwrap();
         store
-            .group_state_put("c-broken", 5, b"not a snapshot")
+            .group_state_put(&slot("c-broken"), 5, b"not a snapshot")
             .await
             .unwrap();
         store
-            .group_state_put("c-broken", HEAD_SLOT, &encode_head(5))
+            .group_state_put(&slot("c-broken"), HEAD_SLOT, &encode_head(5))
             .await
             .unwrap();
         assert!(
@@ -4609,14 +4968,14 @@ mod tests {
         // 45.3 — the reload only goes forward: a handle that committed past
         // the head another writer left behind keeps its own state.
         let store = open_store();
-        let g = RoomGroups::with_retention(store.clone(), "node-a", 8)
+        let g = TReg::with_retention(store.clone(), "node-a", 8)
             .open("c-ahead")
             .await
             .unwrap();
         let _ = g.rotate().await.unwrap();
         let _ = g.rotate().await.unwrap();
         store
-            .group_state_put("c-ahead", HEAD_SLOT, &encode_head(1))
+            .group_state_put(&slot("c-ahead"), HEAD_SLOT, &encode_head(1))
             .await
             .unwrap();
         assert_eq!(g.refresh_from_store().await.unwrap(), None);
@@ -4629,6 +4988,7 @@ mod tests {
 #[allow(clippy::too_many_lines)]
 mod convergence_tests {
     use super::*;
+    use crate::rooms::mls::test_support::*;
     use chrono::TimeZone;
 
     fn store() -> RoomState {
@@ -4646,17 +5006,15 @@ mod convergence_tests {
     /// A founds; B and C join; B applies the Add of C so all three are
     /// at one epoch, each over its OWN store — three nodes.
     async fn three(community: &str) -> (RoomGroup, RoomGroup, RoomGroup) {
-        let a = RoomGroup::create(store(), community, "node-a", 16)
-            .await
-            .unwrap();
-        let (mb, kpb) = mint_room_key_material("node-b").unwrap();
+        let a = t_create(store(), community, "node-a", 16).await.unwrap();
+        let (mb, kpb) = t_mint("node-b").unwrap();
         let add_b = a.add_member("node-b", kpb).await.unwrap();
-        let b = RoomGroup::join(store(), community, mb, add_b.welcome().unwrap(), 16)
+        let b = t_join(store(), community, mb, add_b.welcome().unwrap(), 16)
             .await
             .unwrap();
-        let (mc, kpc) = mint_room_key_material("node-c").unwrap();
+        let (mc, kpc) = t_mint("node-c").unwrap();
         let add_c = a.add_member("node-c", kpc).await.unwrap();
-        let c = RoomGroup::join(store(), community, mc, add_c.welcome().unwrap(), 16)
+        let c = t_join(store(), community, mc, add_c.welcome().unwrap(), 16)
             .await
             .unwrap();
         let _ = b
@@ -4851,7 +5209,7 @@ mod convergence_tests {
     async fn a_lost_add_is_reproposed_against_the_winners_line() {
         let (a, b, _c) = three("c-lost-add").await;
         let ca = a.rotate_at(at(10)).await.unwrap();
-        let (_md, kpd) = mint_room_key_material("node-d").unwrap();
+        let (_md, kpd) = t_mint("node-d").unwrap();
         let cb = b.add_member_at("node-d", kpd, at(20)).await.unwrap();
         assert!(b.member_key_ids().await.contains(&"node-d".to_string()));
 
@@ -4898,7 +5256,7 @@ mod convergence_tests {
     async fn a_stale_ack_after_a_rollback_does_not_delete_the_reproposal() {
         let (a, b, _c) = three("c-stale-ack").await;
         let base = b.epoch().await;
-        let (_md, kpd) = mint_room_key_material("node-d").unwrap();
+        let (_md, kpd) = t_mint("node-d").unwrap();
         let b_add = b
             .add_member_at("node-d", kpd.clone(), at(20))
             .await
@@ -4946,12 +5304,10 @@ mod convergence_tests {
     #[tokio::test]
     async fn a_won_contest_survives_a_restart() {
         let store_b = store();
-        let a = RoomGroup::create(store(), "c-restart", "node-a", 16)
-            .await
-            .unwrap();
-        let (mb, kpb) = mint_room_key_material("node-b").unwrap();
+        let a = t_create(store(), "c-restart", "node-a", 16).await.unwrap();
+        let (mb, kpb) = t_mint("node-b").unwrap();
         let add_b = a.add_member("node-b", kpb).await.unwrap();
-        let b = RoomGroup::join(
+        let b = t_join(
             store_b.clone(),
             "c-restart",
             mb,
@@ -4968,7 +5324,7 @@ mod convergence_tests {
                 .unwrap(),
         );
         drop(b);
-        let b = RoomGroup::load(store_b, "c-restart", 16)
+        let b = t_load(store_b, "c-restart", 16)
             .await
             .unwrap()
             .expect("reload");
@@ -4986,12 +5342,10 @@ mod convergence_tests {
     /// A fork deeper than the retention window is surfaced, not resolved.
     #[tokio::test]
     async fn a_fork_beyond_the_retention_window_is_surfaced_not_resolved() {
-        let a = RoomGroup::create(store(), "c-deep", "node-a", 2)
-            .await
-            .unwrap();
-        let (mb, kpb) = mint_room_key_material("node-b").unwrap();
+        let a = t_create(store(), "c-deep", "node-a", 2).await.unwrap();
+        let (mb, kpb) = t_mint("node-b").unwrap();
         let add_b = a.add_member("node-b", kpb).await.unwrap();
-        let b = RoomGroup::join(store(), "c-deep", mb, add_b.welcome().unwrap(), 2)
+        let b = t_join(store(), "c-deep", mb, add_b.welcome().unwrap(), 2)
             .await
             .unwrap();
         let ca = a.rotate_at(at(10)).await.unwrap();
