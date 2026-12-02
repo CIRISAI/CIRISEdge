@@ -1477,6 +1477,7 @@ fn spawn_node_admit(net: &MemNet, t: &Tn, admit: crate::mesh::admit::AdmitConfig
             shape: None,
             planes: None,
             onion: None,
+            quiet: None,
         },
     ));
     Dn { layer, stats, ups }
@@ -2103,6 +2104,7 @@ async fn peer_only_an_identity_dial_that_closes_before_keying_sends_raw_closed()
                 shape: None,
                 planes: Some(claims),
                 onion: None,
+                quiet: None,
             },
         ));
         let link = layer

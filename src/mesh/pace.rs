@@ -861,9 +861,16 @@ pub struct PacerTask {
     gate: Option<Arc<PieceGate>>,
     done: Option<mpsc::Sender<PaceDone>>,
     done_lost: u64,
+    /// True while the node is suspended: no timer runs.
+    quiet: tokio::sync::watch::Receiver<bool>,
 }
 
 impl PacerTask {
+    /// Park the task's timers while `quiet` is true (the node is suspended).
+    pub fn set_quiet(&mut self, quiet: tokio::sync::watch::Receiver<bool>) {
+        self.quiet = quiet;
+    }
+
     /// A task and the handle that feeds it.
     #[must_use]
     pub fn new(port: Arc<dyn EgressPort>, sink: Arc<dyn PaceSink>) -> (Self, PacerHandle) {
@@ -890,6 +897,7 @@ impl PacerTask {
                 gate: gate.clone(),
                 done,
                 done_lost: 0,
+                quiet: crate::mesh::pressure::never_quiet(),
             },
             PacerHandle { tx, gate },
         )
@@ -985,7 +993,7 @@ impl PacerTask {
                         next = self.rx.try_recv().ok();
                     }
                 }
-                _ = observe.tick() => {
+                () = crate::mesh::pressure::tick_unless_quiet(&mut observe, &self.quiet) => {
                     let now = ms(t0);
                     self.pacer.observe(now, self.port.egress_age_ms());
                     let (rate, floor) = self.levers();
@@ -994,7 +1002,7 @@ impl PacerTask {
                         pushed = Some((rate, floor));
                     }
                 }
-                () = tokio::time::sleep(sleep_for), if wake.is_some() => {}
+                () = crate::mesh::pressure::sleep_unless_quiet(sleep_for, &self.quiet), if wake.is_some() => {}
             }
         }
         self.pacer

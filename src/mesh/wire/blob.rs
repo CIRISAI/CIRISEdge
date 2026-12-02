@@ -1018,6 +1018,7 @@ impl BlobWire {
             events: Arc::new(std::sync::Mutex::new(Some(ev_rx))),
         };
         let task = BlobWireTask {
+            quiet: crate::mesh::pressure::never_quiet(),
             pulls_held,
             serve: ServeBook::new(cfg.serve),
             pull: PullBook::new(cfg.pull, cfg.seed),
@@ -1117,6 +1118,8 @@ struct LinkRec {
 
 /// The task that owns both books. See [`BlobWire::new`].
 pub struct BlobWireTask {
+    /// True while the node is suspended: no timer runs.
+    quiet: watch::Receiver<bool>,
     /// The load ladder holds new pulls off.
     pulls_held: Arc<std::sync::atomic::AtomicBool>,
     serve: ServeBook,
@@ -1241,6 +1244,11 @@ fn is_wait(e: &PortError) -> bool {
 }
 
 impl BlobWireTask {
+    /// Park the task's timer while `quiet` is true (the node is suspended).
+    pub fn set_quiet(&mut self, quiet: watch::Receiver<bool>) {
+        self.quiet = quiet;
+    }
+
     /// Run until shutdown.
     pub async fn run(mut self) {
         // The first scan: rows the store says are owed.
@@ -1270,7 +1278,7 @@ impl BlobWireTask {
                         self.piece_done(d);
                     }
                 }
-                () = tokio::time::sleep(sleep) => {
+                () = crate::mesh::pressure::sleep_unless_quiet(sleep, &self.quiet) => {
                     let outs = self.pull_in(PullIn::Tick);
                     self.run_pull(outs);
                 }

@@ -100,31 +100,6 @@ impl LifeState {
     }
 }
 
-/// Wait for the next tick of `tick`, never while quiet: a suspended node has
-/// no running timer. Cancel-safe.
-pub(super) async fn tick_unless_quiet(
-    tick: &mut tokio::time::Interval,
-    quiet: &mut watch::Receiver<bool>,
-) {
-    loop {
-        if *quiet.borrow_and_update() {
-            if quiet.wait_for(|q| !*q).await.is_err() {
-                std::future::pending::<()>().await;
-            }
-            tick.reset();
-            continue;
-        }
-        tokio::select! {
-            _ = tick.tick() => return,
-            r = quiet.changed() => {
-                if r.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            }
-        }
-    }
-}
-
 /// Apply the plan of `tier`: the dial policy's holds, the page cap, the bulk
 /// dial hold and the blob pull hold. Counted once per entry into a tier.
 pub(super) fn apply_tier(sh: &Shared, tier: ServiceTier) {
