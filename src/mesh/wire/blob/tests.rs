@@ -1100,17 +1100,41 @@ async fn an_offer_waits_for_the_nodes_own_receipt() {
 /// name, nothing is asked of it and nothing is held. Catches a pull that
 /// sends a want to a holder with no receipt.
 #[tokio::test(start_paused = true)]
-async fn a_pull_from_a_sender_without_a_receipt_is_refused_and_nothing_is_held() {
+async fn a_pull_from_a_sender_without_a_receipt_is_pending_then_expires_by_name() {
     let w = gated_world();
     let chunks = data(1, BIG);
     seed(&w, row(1), &chunks);
     let pull = w.b.blobs.pull(row(1), None).await.expect("started");
-    let end = within(60, pull.done()).await.expect("ended");
-    assert_eq!(end, PullEnd::Refused(RefusalName::new("sender_no_receipt")));
+    pass(500).await;
+    assert_eq!(*pull.end.borrow(), None, "pending, not ended");
+    assert_eq!(w.b.count(RECEIPT_PENDING), 1);
     assert!(w.b.store.held_blobs().is_empty(), "nothing is held");
     assert!(w.a.egress.sent().is_empty(), "no byte moved");
+    pass(RECEIPT_PENDING_DEADLINE_MS + 1_000).await;
+    w.b.wire.store_changed();
+    let end = within(60, pull.done()).await.expect("ended");
+    assert_eq!(end, PullEnd::Refused(RefusalName::new("sender_no_receipt")));
+    assert_eq!(w.b.count(RECEIPT_EXPIRED), 1);
     assert_eq!(w.a.store.offer_asks(), 0, "no want was even sent");
-    assert_eq!(w.b.count(REFUSED_SENDER_NO_RECEIPT), 1);
+}
+
+/// A pull begun before the sender's receipt completes once it arrives; the
+/// bytes were never asked for, so none were kept meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_pull_started_before_the_receipt_completes_when_it_arrives() {
+    let w = gated_world();
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    pass(2_000).await;
+    assert!(w.b.store.held_blobs().is_empty(), "no byte kept meanwhile");
+    assert!(w.a.egress.sent().is_empty());
+    b_holds_a_receipt(&w, &ids[0]).await;
+    w.b.wire.store_changed();
+    let end = within(120, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert!(w.b.count(RECEIPT_REASKED) >= 1);
+    assert_eq!(w.b.count(RECEIPT_EXPIRED), 0);
 }
 
 /// A blob nothing asked for is refused by name before the pull and again

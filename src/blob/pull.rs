@@ -1490,7 +1490,17 @@ impl PullBook {
                     c.stage = Stage::Open;
                 }
                 AdoptOutcome::Refused { name, retryable } => {
-                    if retryable {
+                    if retryable
+                        && matches!(&*name.0, "sender_no_receipt" | "sender_receipt_pending")
+                    {
+                        // The sender's receipt is not held: these bytes are
+                        // not ours to keep. Dropped; the chunk is wanted again
+                        // through the receive gate, which holds it.
+                        out.push(PullOut::Count(PULL_ADOPT_RETRY));
+                        c.bytes = None;
+                        c.from = None;
+                        c.stage = Stage::Open;
+                    } else if retryable {
                         out.push(PullOut::Count(PULL_ADOPT_RETRY));
                         c.attempts = c.attempts.saturating_add(1);
                         let wait =

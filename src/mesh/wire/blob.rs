@@ -241,6 +241,14 @@ pub const CHUNK_REFUSED_NOT_THE_CHUNK: &str = "mesh_chunk_refused_not_the_chunk"
 pub const CHUNK_REFUSED_WITHDRAWN: &str = "mesh_chunk_refused_withdrawn";
 /// A chunk (or manifest) of a chunked file passed the serve gate.
 pub const CHUNK_SERVED: &str = "mesh_chunk_served";
+/// A sender's receipt is not held yet: the transfer is pending, no byte kept.
+pub const RECEIPT_PENDING: &str = "mesh_blob_receipt_pending";
+/// A pending transfer asked its gate again after the store's mark moved.
+pub const RECEIPT_REASKED: &str = "mesh_blob_receipt_reasked";
+/// A pending transfer found no receipt by its deadline and ended by name.
+pub const RECEIPT_EXPIRED: &str = "mesh_blob_receipt_expired";
+/// How long a transfer waits for the sender's receipt, in milliseconds.
+pub const RECEIPT_PENDING_DEADLINE_MS: u64 = 120_000;
 /// A host event the host's channel had no room for.
 pub const BLOB_EVENT_LOST: &str = "blob_wire_blob_event_lost";
 /// The most receipts this node remembers having signed `here` (to sign `none`
@@ -1063,6 +1071,7 @@ impl BlobWire {
             receipted: std::collections::BTreeMap::new(),
             last_cut_scan_ms: None,
             cutting: false,
+            pending_since: HashMap::new(),
             events: ev_tx,
         };
         (Self { tx, count }, blobs, task)
@@ -1175,6 +1184,9 @@ pub struct BlobWireTask {
     last_cut_scan_ms: Option<u64>,
     cutting: bool,
     events: mpsc::Sender<BlobEvent>,
+    /// When each (holder, row) transfer first found the sender's receipt
+    /// missing.
+    pending_since: HashMap<(PeerRef, RowId), u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -1835,6 +1847,7 @@ impl BlobWireTask {
         self.plans.remove(&row);
         self.gated.retain(|(_, r), _| *r != row);
         self.gating.retain(|(_, r)| *r != row);
+        self.pending_since.retain(|(_, r), _| *r != row);
     }
 
     /// Send a pull's frame to its holder: a `Want` for a single-blob file goes
@@ -1885,6 +1898,7 @@ impl BlobWireTask {
         let frame = self.gated.remove(&(to.clone(), row)).unwrap_or(frame);
         match verdict {
             Ok(BlobVerdict::Go) => {
+                self.pending_since.remove(&(to.clone(), row));
                 self.count(GATE_GO);
                 match self.link_of.get(&to).copied() {
                     Some(rec) if !rec.shaped => self.send_link(rec.link, frame),
@@ -1894,6 +1908,18 @@ impl BlobWireTask {
                         self.local.push_back(BlobIn::PeerUnreachable { peer: to });
                     }
                 }
+            }
+            Ok(BlobVerdict::Refuse(name))
+                if receipt_pending(&name.0) && self.receipt_still_pending(&to, row) =>
+            {
+                // Pending: the bytes were never asked for; ask again when the
+                // store's mark moves.
+                self.count(RECEIPT_PENDING);
+                self.gated.insert((to, row), frame);
+            }
+            Ok(BlobVerdict::Wait(w)) if w.word() == "sender_receipt_pending" => {
+                self.count(RECEIPT_PENDING);
+                self.gated.insert((to, row), frame);
             }
             Ok(BlobVerdict::Refuse(name)) => {
                 self.count(refused_token(&name));
@@ -1913,6 +1939,20 @@ impl BlobWireTask {
         }
     }
 
+    /// Whether a pending transfer from `to` for `row` is still inside its
+    /// deadline (the first pending answer starts it); past it, the pull ends
+    /// by the gate's own word.
+    fn receipt_still_pending(&mut self, to: &PeerRef, row: RowId) -> bool {
+        let now = self.clock.now_ms();
+        let since = *self.pending_since.entry((to.clone(), row)).or_insert(now);
+        if now.saturating_sub(since) < RECEIPT_PENDING_DEADLINE_MS {
+            return true;
+        }
+        self.pending_since.remove(&(to.clone(), row));
+        self.count(RECEIPT_EXPIRED);
+        false
+    }
+
     /// The store's mark moved: every held-back want is asked about again.
     fn reask_gated(&mut self) {
         let keys: Vec<(PeerRef, RowId)> = self
@@ -1926,6 +1966,9 @@ impl BlobWireTask {
             let Some(frame) = self.gated.remove(&key) else {
                 continue;
             };
+            if self.pending_since.contains_key(&key) {
+                self.count(RECEIPT_REASKED);
+            }
             let (to, row) = key;
             let (Some(m), Some(rec)) = (
                 self.plans.get(&row).copied(),
@@ -2089,6 +2132,16 @@ impl BlobWireTask {
             self.end_file_too_large(row);
         }
     }
+}
+
+/// Whether a gate's refusal word means "the sender's receipt is not held yet":
+/// the transfer is pending, its bytes are never kept, and the gate is asked
+/// again. The ONE place to switch: at the roll the Kernel refuses with
+/// `sender_no_receipt`; after it, a sender in the audience gets the wait
+/// `sender_receipt_pending`.
+#[must_use]
+pub fn receipt_pending(word: &str) -> bool {
+    matches!(word, "sender_no_receipt" | "sender_receipt_pending")
 }
 
 /// The blobs a `Want` asks for, in order.
@@ -2487,8 +2540,8 @@ async fn run_job(
                                 retry_after_ms: GATE_RETRY_MS,
                             }),
                             BlobVerdict::Refuse(name) => Some(AdoptOutcome::Refused {
+                                retryable: receipt_pending(&name.0),
                                 name,
-                                retryable: false,
                             }),
                         },
                         Err(()) => Some(AdoptOutcome::Defer {
