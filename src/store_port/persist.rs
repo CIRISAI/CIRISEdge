@@ -771,6 +771,18 @@ pub fn outcome_from(o: &StatementOutcome) -> Mapped {
     }
 }
 
+/// The reason persist refuses a re-offer of a row a tombstone covers: a
+/// deletion duty, final. The id is not wanted again from any peer.
+pub const PURGE_TOMBSTONED: &str = "purge_tombstoned";
+
+/// Whether a refusal named `name` may be offered again, given what the engine
+/// says. A refusal that is a deletion duty is never retried, whatever the
+/// engine's own answer.
+#[must_use]
+pub fn retryable_refusal(name: &str, engine_says: bool) -> bool {
+    engine_says && name != PURGE_TOMBSTONED
+}
+
 /// Map a replicated-door outcome. `Unchanged` is `AlreadyHeld` whatever it
 /// was; a `Refused` carries the engine's token and its own retry answer.
 pub fn replicated_outcome_from(o: &ReplicatedStatementOutcome) -> Mapped {
@@ -779,7 +791,7 @@ pub fn replicated_outcome_from(o: &ReplicatedStatementOutcome) -> Mapped {
         ReplicatedStatementOutcome::Unchanged(_) => Mapped::Done(PutOutcome::AlreadyHeld),
         ReplicatedStatementOutcome::Refused { reason } => Mapped::Done(PutOutcome::Refused {
             name: RefusalName::new(reason.as_str()),
-            retryable: reason.is_retryable(),
+            retryable: retryable_refusal(reason.as_str(), reason.is_retryable()),
         }),
     }
 }
@@ -1585,6 +1597,18 @@ mod store_port_persist_tests {
                 })
             );
         }
+    }
+
+    /// Would catch a tombstoned row retried with backoff: a refusal named
+    /// `purge_tombstoned` is final whatever the engine says of retrying, and
+    /// the final refusal ends the id (the replication session counts it and
+    /// never wants it again).
+    #[test]
+    fn store_port_persist_a_purge_tombstoned_refusal_is_final() {
+        assert!(!retryable_refusal(PURGE_TOMBSTONED, true));
+        assert!(!retryable_refusal(PURGE_TOMBSTONED, false));
+        assert!(retryable_refusal("not_in_audience", true));
+        assert!(!retryable_refusal("not_in_audience", false));
     }
 
     /// Breaks if a statement that is no row statement gets a feed item (it
