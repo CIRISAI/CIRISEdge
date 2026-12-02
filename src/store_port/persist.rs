@@ -1732,6 +1732,45 @@ impl StorePort for PersistStore {
             .or(cursor);
         Ok((changed_peers(&page.changes), next))
     }
+
+    async fn may_offer_blob(
+        &self,
+        peer: &PeerRef,
+        id: &BlobId,
+        link: &crate::store_port::BlobLink,
+        bytes_held: bool,
+    ) -> Result<crate::store_port::BlobVerdict, PortError> {
+        self.may_offer_blob_impl(peer, id, link, bytes_held).await
+    }
+
+    async fn may_receive_blob(
+        &self,
+        from: &PeerRef,
+        id: &BlobId,
+        link: &crate::store_port::BlobLink,
+    ) -> Result<crate::store_port::BlobVerdict, PortError> {
+        self.may_receive_blob_impl(from, id, link).await
+    }
+
+    async fn own_blob_receipt(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        state: crate::store_port::ReceiptState,
+    ) -> Result<crate::store_port::OwnReceipt, PortError> {
+        self.own_blob_receipt_impl(row, id, state).await
+    }
+
+    async fn sign_blob_receipt(
+        &self,
+        draft: &crate::store_port::ReceiptDraft,
+    ) -> Result<Arc<[u8]>, PortError> {
+        self.sign_blob_receipt_impl(draft).await
+    }
+
+    async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
+        self.cut_blob_if_withdrawn_impl(row).await
+    }
 }
 
 #[cfg(test)]

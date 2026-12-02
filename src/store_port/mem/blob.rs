@@ -14,10 +14,17 @@ use sha2::{Digest, Sha256};
 
 use super::{Audience, MemStore};
 use crate::store_port::{
-    AdoptItem, AdoptOutcome, BlobId, BlobWriter, ChunkEntry, Holders, MayServe, PeerRef, PlanHead,
-    PlanStep, PortError, Published, ReadAnswer, RefusalName, RowId, WaitKind, WriteOutcome,
-    MAX_ADOPT_ITEMS, MAX_HAS_BLOBS, MAY_SERVE_NOT_HELD,
+    AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobVerdict, BlobWait, BlobWriter, ChunkEntry,
+    Holders, MayServe, OwnReceipt, PeerRef, PlanHead, PlanStep, PortError, Published, ReadAnswer,
+    ReceiptDraft, ReceiptState, RefusalName, RowId, WaitKind, WriteOutcome, BLOB_WORD_BYTES_IN_ROW,
+    BLOB_WORD_BYTES_NOT_HELD, BLOB_WORD_NO_FILE_ROW, BLOB_WORD_SENDER_NO_RECEIPT,
+    BLOB_WORD_UNSOLICITED, MAX_ADOPT_ITEMS, MAX_HAS_BLOBS, MAY_SERVE_NOT_HELD,
 };
+
+/// The statement a signed receipt is, in this store: the marker, the state
+/// byte, the blob. The store reads it back when it is offered (put: the node's
+/// own receipt; apply: a peer's).
+const RECEIPT_MARK: &[u8] = b"MEM-RECEIPT:";
 
 /// The retry hint the mem store gives under pressure.
 pub const MEM_PRESSURE_RETRY_MS: u32 = 1_000;
@@ -33,6 +40,7 @@ struct Writer {
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // independent test switches
 pub(super) struct BlobState {
     unavailable: bool,
     holders_unavailable: bool,
@@ -48,6 +56,19 @@ pub(super) struct BlobState {
     adopt_queue: HashMap<RowId, VecDeque<AdoptOutcome>>,
     writers: HashMap<u64, Writer>,
     next_writer: u64,
+    /// The gates answer as the Kernel's do (otherwise: `Go`).
+    gates: bool,
+    /// `blob_plan` answers `No(bytes_in_row)` for a file of at most 16 KiB,
+    /// as the real adapter does.
+    in_row_plans: bool,
+    private_rows: BTreeSet<RowId>,
+    offer_hooks: HashMap<BlobId, VecDeque<BlobVerdict>>,
+    receive_hooks: HashMap<BlobId, VecDeque<BlobVerdict>>,
+    offer_asks: u64,
+    receive_asks: u64,
+    own_receipts: BTreeSet<BlobId>,
+    sender_receipts: BTreeSet<(PeerRef, BlobId)>,
+    signed: Vec<(BlobId, ReceiptState)>,
 }
 
 fn sha(bytes: &[u8]) -> BlobId {
@@ -188,6 +209,270 @@ impl MemStore {
         self.lock().blob.writers.len()
     }
 
+    /// Make the gates answer as the Kernel's do: a file of at most 16 KiB is
+    /// `bytes_in_row`; no row citing the blob is `no_file_row` (offer) or
+    /// `unsolicited_blob` (receive); bytes not held `bytes_not_held`; no own
+    /// `here` waits `own_receipt_pending`; a sender with no `here`
+    /// `sender_no_receipt`. Off (the default): both gates answer `Go`.
+    pub fn set_blob_gates(&self, on: bool) {
+        self.lock().blob.gates = on;
+    }
+
+    /// `blob_plan` answers `No(bytes_in_row)` for a file of at most 16 KiB,
+    /// as the real adapter does. Off by default.
+    pub fn set_in_row_plans(&self, on: bool) {
+        self.lock().blob.in_row_plans = on;
+    }
+
+    /// `row` is a private room's file: its receipt is the host's to sign.
+    pub fn set_private_file(&self, row: RowId) {
+        self.lock().blob.private_rows.insert(row);
+    }
+
+    /// Script the offer gate's answers for blob `id`: each ask takes the next
+    /// answer, the last one repeating. `None` removes the script.
+    pub fn set_offer_script(&self, id: BlobId, v: Option<Vec<BlobVerdict>>) {
+        let mut g = self.lock();
+        match v {
+            Some(v) => g.blob.offer_hooks.insert(id, v.into()),
+            None => g.blob.offer_hooks.remove(&id),
+        };
+    }
+
+    /// Script the receive gate's answers for blob `id` (as the offer gate's).
+    pub fn set_receive_script(&self, id: BlobId, v: Option<Vec<BlobVerdict>>) {
+        let mut g = self.lock();
+        match v {
+            Some(v) => g.blob.receive_hooks.insert(id, v.into()),
+            None => g.blob.receive_hooks.remove(&id),
+        };
+    }
+
+    /// Calls to `may_offer_blob`.
+    pub fn offer_asks(&self) -> u64 {
+        self.lock().blob.offer_asks
+    }
+
+    /// Calls to `may_receive_blob`.
+    pub fn receive_asks(&self) -> u64 {
+        self.lock().blob.receive_asks
+    }
+
+    /// Whether this node holds its own `here` for blob `id`.
+    pub fn own_receipt_held(&self, id: &BlobId) -> bool {
+        self.lock().blob.own_receipts.contains(id)
+    }
+
+    /// Whether a `here` by `peer` for blob `id` is held.
+    pub fn sender_receipt_held(&self, peer: &PeerRef, id: &BlobId) -> bool {
+        self.lock()
+            .blob
+            .sender_receipts
+            .contains(&(peer.clone(), *id))
+    }
+
+    /// Every receipt this node signed, in order.
+    pub fn receipts_signed(&self) -> Vec<(BlobId, ReceiptState)> {
+        self.lock().blob.signed.clone()
+    }
+
+    /// The statement bytes of a receipt for blob `id` (what a peer's store is
+    /// offered through `apply` to hold that peer's receipt).
+    pub fn receipt_statement(id: &BlobId, state: ReceiptState) -> Arc<[u8]> {
+        let mut v = RECEIPT_MARK.to_vec();
+        v.push(u8::from(state == ReceiptState::Here));
+        v.extend_from_slice(&id.0);
+        Arc::from(v)
+    }
+
+    /// A statement offered to the store: a receipt it carries takes effect
+    /// (`from`: the peer that sent it, `None` for the node's own).
+    pub(super) fn b_note_statement(&self, from: Option<&PeerRef>, statement: &[u8]) {
+        let Some(rest) = statement.strip_prefix(RECEIPT_MARK) else {
+            return;
+        };
+        let (Some(state), Some(id)) = (rest.first(), rest.get(1..33)) else {
+            return;
+        };
+        let Ok(id) = <[u8; 32]>::try_from(id) else {
+            return;
+        };
+        let id = BlobId(id);
+        let mut g = self.lock();
+        match (from, *state == 1) {
+            (None, true) => {
+                g.blob.own_receipts.insert(id);
+            }
+            (None, false) => {
+                g.blob.own_receipts.remove(&id);
+            }
+            (Some(p), true) => {
+                g.blob.sender_receipts.insert((p.clone(), id));
+            }
+            (Some(p), false) => {
+                g.blob.sender_receipts.remove(&(p.clone(), id));
+            }
+        }
+    }
+
+    pub(super) fn b_may_offer(
+        &self,
+        _peer: &PeerRef,
+        id: &BlobId,
+        link: &BlobLink,
+        bytes_held: bool,
+    ) -> Result<BlobVerdict, PortError> {
+        let mut g = self.lock();
+        g.blob.offer_asks += 1;
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if let Some(q) = g.blob.offer_hooks.get_mut(id) {
+            let v = if q.len() > 1 {
+                q.pop_front()
+            } else {
+                q.front().cloned()
+            };
+            if let Some(v) = v {
+                return Ok(v);
+            }
+        }
+        if !g.blob.gates {
+            return Ok(BlobVerdict::Go);
+        }
+        if link.whole_size <= crate::store_port::plane::SHAPED_FILE_MAX {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_BYTES_IN_ROW)));
+        }
+        if !g
+            .blob
+            .rows
+            .values()
+            .any(|r| r.chunks.iter().any(|c| c.id == *id))
+        {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_NO_FILE_ROW)));
+        }
+        if !bytes_held {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_BYTES_NOT_HELD)));
+        }
+        if !g.blob.own_receipts.contains(id) {
+            return Ok(BlobVerdict::Wait(BlobWait::OwnReceiptPending));
+        }
+        Ok(BlobVerdict::Go)
+    }
+
+    pub(super) fn b_may_receive(
+        &self,
+        from: &PeerRef,
+        id: &BlobId,
+        link: &BlobLink,
+    ) -> Result<BlobVerdict, PortError> {
+        let mut g = self.lock();
+        g.blob.receive_asks += 1;
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if let Some(q) = g.blob.receive_hooks.get_mut(id) {
+            let v = if q.len() > 1 {
+                q.pop_front()
+            } else {
+                q.front().cloned()
+            };
+            if let Some(v) = v {
+                return Ok(v);
+            }
+        }
+        if !g.blob.gates {
+            return Ok(BlobVerdict::Go);
+        }
+        if link.whole_size <= crate::store_port::plane::SHAPED_FILE_MAX {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_BYTES_IN_ROW)));
+        }
+        if !g
+            .blob
+            .rows
+            .values()
+            .any(|r| r.chunks.iter().any(|c| c.id == *id))
+        {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_UNSOLICITED)));
+        }
+        if !g.blob.sender_receipts.contains(&(from.clone(), *id)) {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_SENDER_NO_RECEIPT)));
+        }
+        Ok(BlobVerdict::Go)
+    }
+
+    pub(super) fn b_own_receipt(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        state: ReceiptState,
+    ) -> Result<OwnReceipt, PortError> {
+        let g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        let Some(r) = g.blob.rows.get(row) else {
+            return Err(PortError::Unavailable(MAY_SERVE_NOT_HELD.to_owned()));
+        };
+        if !r.chunks.iter().any(|c| c.id == *id) {
+            return Err(PortError::Unavailable(
+                "blob_receipt_not_the_digest".to_owned(),
+            ));
+        }
+        if g.blob.private_rows.contains(row) {
+            return Ok(OwnReceipt::ToHost);
+        }
+        let body = Self::receipt_statement(id, state).to_vec();
+        Ok(OwnReceipt::Draft(ReceiptDraft {
+            protected: b"mem".to_vec(),
+            payload: body.clone(),
+            sig_structure: body,
+        }))
+    }
+
+    pub(super) fn b_sign_receipt(&self, draft: &ReceiptDraft) -> Result<Arc<[u8]>, PortError> {
+        let mut g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if let Some(rest) = draft.payload.strip_prefix(RECEIPT_MARK) {
+            if let (Some(state), Some(id)) = (rest.first(), rest.get(1..33)) {
+                if let Ok(id) = <[u8; 32]>::try_from(id) {
+                    g.blob.signed.push((
+                        BlobId(id),
+                        if *state == 1 {
+                            ReceiptState::Here
+                        } else {
+                            ReceiptState::None
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(Arc::from(draft.payload.as_slice()))
+    }
+
+    pub(super) fn b_cut(&self, row: &RowId) -> Result<bool, PortError> {
+        let mut g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if !g.blob.withdrawn.contains(row) {
+            return Ok(false);
+        }
+        let ids: Vec<BlobId> = g
+            .blob
+            .rows
+            .get(row)
+            .map(|r| r.chunks.iter().map(|c| c.id).collect())
+            .unwrap_or_default();
+        let mut cut = false;
+        for id in ids {
+            cut |= g.blob.blobs.remove(&id).is_some();
+        }
+        Ok(cut)
+    }
+
     // ---- the verbs, called by the trait impl
 
     pub(super) fn b_plan(&self, row: &RowId) -> Result<PlanStep, PortError> {
@@ -211,6 +496,9 @@ impl MemStore {
         };
         let stored: u64 = r.chunks.iter().map(|c| u64::from(c.stored_len)).sum();
         let plain: u64 = r.chunks.iter().map(|c| u64::from(c.plain_len)).sum();
+        if g.blob.in_row_plans && plain <= crate::store_port::plane::SHAPED_FILE_MAX {
+            return Ok(PlanStep::No(name(BLOB_WORD_BYTES_IN_ROW)));
+        }
         let root = match r.chunks.as_slice() {
             [one] => one.id,
             many => {

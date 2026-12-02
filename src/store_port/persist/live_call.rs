@@ -304,7 +304,11 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
     );
     // The room, and an inline public file in it, made by A's own producers.
     let (text, _gid, head) = found_room_with_head(&a, &b).await;
-    let bytes = b"an inline file between two offering nodes".to_vec();
+    // Over 16 KiB: a file of at most 16 KiB has no blob (its bytes ride in
+    // its row), so only a larger one is pulled.
+    let bytes: Vec<u8> = (0..20_000u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
     let id = BlobId(Sha256::digest(&bytes).into());
     let (kid, iss) = signer_identity(&a.signer).await.expect("identity");
     let pen = Pen { kid, iss };
@@ -328,7 +332,7 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
         &pen,
         ProduceAddress::Digest(&digest),
         bytes.len() as u64,
-        Some(&bytes),
+        None,
         &body,
         &facts,
         &[],
@@ -351,12 +355,39 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
         from: PeerRef::new("urn:test:sender"),
     };
     a.store.adopt_blobs(&row, &[item]).await.unwrap();
+    // A holds the bytes, so it signs its own `here` (the receipt B's gate
+    // reads); it reaches B with the other rows.
+    let crate::store_port::OwnReceipt::Draft(receipt) = a
+        .store
+        .own_blob_receipt(&row, &id, crate::store_port::ReceiptState::Here)
+        .await
+        .expect("a receipt draft")
+    else {
+        panic!("a public room's receipt is the node key's");
+    };
+    let receipt_statement = a.store.sign_blob_receipt(&receipt).await.expect("signed");
+    a.store
+        .put(receipt_statement.clone(), None)
+        .await
+        .expect("the receipt is put");
     mesh_changed(ma);
     // The row reaches B by replication (a file row is the bulk lane's).
     until("b holds the file row", 60, || async {
         matches!(b.store.blob_plan(&row).await, Ok(PlanStep::Ready(_)))
     })
     .await;
+    // The receipt row is not on the bulk lane's selectors at this pin: it is
+    // offered to B as a replicated row, as the other rows are.
+    let (_, receipt_row) = b
+        .store
+        .id_of(&receipt_statement)
+        .await
+        .unwrap()
+        .expect("a row statement");
+    b.store
+        .apply(&PeerRef::new(&a.key), receipt_statement, receipt_row)
+        .await
+        .expect("the receipt reaches B");
     // The bytes: B pulls them from A over the plane-1 link.
     let pull = mb
         .blobs()

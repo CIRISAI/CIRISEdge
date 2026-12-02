@@ -49,6 +49,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_stale` | `src/blob/pull.rs` |
 | `blob_pull_stale_batch` | `src/blob/pull.rs` |
 | `blob_pull_store_mismatch` | `src/blob/pull.rs` |
+| `blob_receipt_no_signer` | `src/store_port/persist/blobs.rs` |
+| `blob_receipt_not_the_digest` | `src/store_port/mem/blob.rs` |
 | `blob_route_refusals` | `src/observability.rs` |
 | `blob_scoped_carriers` | `src/observability.rs` |
 | `blob_sealed_not_plain` | `src/store_port/persist/blobs.rs` |
@@ -68,6 +70,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_too_many_parts` | `src/store_port/persist/blobs.rs` |
 | `blob_undecided` | `src/store_port/persist/blobs.rs` |
 | `blob_want` | `src/blob/wire.rs` |
+| `blob_wire_blob_event_lost` | `src/mesh/wire/blob.rs` |
 | `blob_wire_candidate_in_audience` | `src/mesh/wire/blob.rs` |
 | `blob_wire_candidate_no_link` | `src/mesh/wire/blob.rs` |
 | `blob_wire_candidate_outside_audience` | `src/mesh/wire/blob.rs` |
@@ -217,8 +220,22 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_anchor_store_corrupt` | `src/mesh/anchor.rs` |
 | `mesh_anchor_waiting_rows` | `src/mesh/wire/anchor.rs` |
 | `mesh_anchor_waiting_store` | `src/mesh/wire/anchor.rs` |
+| `mesh_blob_bytes_in_row` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_gate_go` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_gate_wait` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_in_shed` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_on_shaped_link` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_receipt_here_signed` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_receipt_none_signed` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_receipt_not_kept` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_receipt_to_host` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_receipt_waiting` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_refused_bytes_in_row` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_refused_bytes_not_held` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_refused_no_file_row` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_refused_other` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_refused_sender_no_receipt` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_refused_unsolicited_blob` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_unrouted` | `src/mesh/node.rs` |
 | `mesh_bulk_agreed` | `src/mesh/node.rs` |
 | `mesh_bulk_declined` | `src/mesh/node.rs` |
@@ -614,4 +631,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-605 tokens.
+622 tokens.

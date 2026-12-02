@@ -112,6 +112,37 @@
 //!
 //! **9. Telemetry** (no names, addresses or paths): every token here is a
 //! constant with the `blob_wire_` or `mesh_blob_` prefix.
+//!
+//! # The receipt gates (CC 3.1.3.3, 5.3.2; the Kernel's `blob`)
+//!
+//! "No byte of a blob moves without a receipt at its source." The gates are
+//! the Kernel's, answered by the store and read here unchanged:
+//!
+//! * **Before every offer or serve** the wire asks `may_offer_blob` (peer,
+//!   digest, the link's shaping and the file's declared whole size, whether
+//!   the bytes are held). `go` goes on to the store's `may_serve_blob`; a wait
+//!   is a `Waiting` answer (the serve core then tells the asker to come back)
+//!   and, for `own_receipt_pending`, the node signs its own `here` first; a
+//!   refusal is a `No` by the Kernel's word, verbatim.
+//! * **Before every pull and again when the bytes arrive** the wire asks
+//!   `may_receive_blob`. A `Want` is sent only on `go`; a wait holds the want
+//!   and asks again on the store's mark; a refusal ends the pull by name
+//!   (`PullEnd::Refused(<the Kernel's word>)`) and nothing is held. The second
+//!   ask is made before the bytes are handed to the store.
+//! * **After the bytes verify** (the store's adopt answered `Admitted` or
+//!   `AlreadyHeld`) the node's own `here` is drafted, signed with the node key
+//!   and put. A private room's receipt is signed by the room key the node
+//!   keeps, which edge does not hold: [`BlobEvent::ReceiptToSign`] goes to the
+//!   host. When the bytes are cut (a held withdrawal) or evicted, `none` is
+//!   drafted, signed and put the same way.
+//! * **A file of at most 16 KiB has no blob.** Its plan answers
+//!   `bytes_in_row` (the store's), the pull ends by that name and neither gate
+//!   is asked; the host reads the bytes from the row. A file over 16 KiB never
+//!   crosses a shaped link (`mesh_shape_file_too_large`), and no blob frame
+//!   rides one at all (`mesh_blob_on_shaped_link`).
+//! * A file of more than one chunk is not gated here: the store serves only
+//!   single-blob files at this pin, and a chunked file's gates are the chunk
+//!   doors' (the next job).
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -135,8 +166,9 @@ use crate::mesh::frame::Frame;
 use crate::mesh::link::LinkHandle;
 use crate::mesh::pace::{Class, Lane, PaceDone, PacerHandle, PieceGate, Queued};
 use crate::store_port::{
-    AdoptItem, AdoptOutcome, BlobId, Holders, MayServe, PeerRef, PlanStep, PortError, Published,
-    ReadAnswer, RefusalName, RowId, StorePort, WaitKind, WriteOutcome, MAX_HAS_BLOBS,
+    AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobVerdict, BlobWait, Holders, MayServe,
+    OwnReceipt, PeerRef, PlanStep, PortError, Published, ReadAnswer, ReceiptState, RefusalName,
+    RowId, StorePort, WaitKind, WriteOutcome, BLOB_WORD_BYTES_IN_ROW, MAX_HAS_BLOBS,
     MAY_SERVE_NOT_HELD,
 };
 
@@ -167,6 +199,50 @@ pub const STORE_WAIT: &str = "blob_wire_store_unavailable";
 pub const EVENT_LOST: &str = "blob_wire_event_lost";
 /// A host command or link fact that needed a task to queue.
 pub const INBOX_SPILL: &str = "blob_wire_inbox_spill";
+
+/// A gate answered `go`.
+pub const GATE_GO: &str = "mesh_blob_gate_go";
+/// A gate answered a wait (never a refusal): the ask is made again.
+pub const GATE_WAITED: &str = "mesh_blob_gate_wait";
+/// A gate refused: the file's bytes ride in its row (`bytes_in_row`).
+pub const REFUSED_BYTES_IN_ROW: &str = "mesh_blob_refused_bytes_in_row";
+/// A gate refused: no file row names the digest (`no_file_row`).
+pub const REFUSED_NO_FILE_ROW: &str = "mesh_blob_refused_no_file_row";
+/// A gate refused: nothing asked for the blob (`unsolicited_blob`).
+pub const REFUSED_UNSOLICITED: &str = "mesh_blob_refused_unsolicited_blob";
+/// A gate refused: the bytes are not held here (`bytes_not_held`).
+pub const REFUSED_BYTES_NOT_HELD: &str = "mesh_blob_refused_bytes_not_held";
+/// A gate refused: the sender holds no receipt (`sender_no_receipt`).
+pub const REFUSED_SENDER_NO_RECEIPT: &str = "mesh_blob_refused_sender_no_receipt";
+/// A gate refused with a word of the Kernel's route or plane (a withdrawn or
+/// lapsed row, an audience, a plane): the word rides the end, not the token.
+pub const REFUSED_OTHER: &str = "mesh_blob_refused_other";
+/// A file whose plan answered `bytes_in_row`: no blob, no gate asked.
+pub const BYTES_IN_ROW: &str = "mesh_blob_bytes_in_row";
+/// The node's own `here` was signed and put.
+pub const RECEIPT_HERE_SIGNED: &str = "mesh_blob_receipt_here_signed";
+/// The node's own `none` was signed and put.
+pub const RECEIPT_NONE_SIGNED: &str = "mesh_blob_receipt_none_signed";
+/// A private room's receipt was handed to the host to sign.
+pub const RECEIPT_TO_HOST: &str = "mesh_blob_receipt_to_host";
+/// A signed receipt the store would not keep.
+pub const RECEIPT_NOT_KEPT: &str = "mesh_blob_receipt_not_kept";
+/// A receipt the store could not draft or sign yet: asked again later.
+pub const RECEIPT_WAITING: &str = "mesh_blob_receipt_waiting";
+/// A host event the host's channel had no room for.
+pub const BLOB_EVENT_LOST: &str = "blob_wire_blob_event_lost";
+/// The most receipts this node remembers having signed `here` (to sign `none`
+/// when the bytes are cut).
+const RECEIPTED_MAX: usize = 4_096;
+/// The most blobs one cut scan looks at.
+const CUT_SCAN_MAX: usize = 64;
+/// The least time between two cut scans, in milliseconds.
+const CUT_SCAN_EVERY_MS: u64 = 250;
+/// The least time before an own `here` is drafted again for one blob.
+const RECEIPT_RETRY_MS: u64 = 2_000;
+/// How long a gated want waits before the same holder is asked again, in
+/// milliseconds (a wait is re-asked on the store's mark too).
+const GATE_RETRY_MS: u32 = 1_000;
 
 const PART_BYTES: usize = 256 * 1024;
 const READ_CHUNK: u32 = 64 * 1024;
@@ -329,6 +405,24 @@ pub enum PublishError {
     Store(PortError),
 }
 
+/// What the host is told besides pulls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobEvent {
+    /// The node's own receipt for `sha` of file row `row` is owed and the key
+    /// that signs it is the room key of a private room, which the node keeps
+    /// and edge does not hold. The host drafts and signs it (the store's
+    /// producer, `ask::blobs::own_receipt`, with the room key) and offers the
+    /// statement through [`Blobs::put_receipt`].
+    ReceiptToSign {
+        /// The file row.
+        row: RowId,
+        /// The blob.
+        sha: BlobId,
+        /// `Here` once the bytes verified, `None` after a cut.
+        state: ReceiptState,
+    },
+}
+
 enum Cmd {
     Pull {
         row: RowId,
@@ -392,6 +486,7 @@ pub struct Blobs {
     cmd: mpsc::Sender<Cmd>,
     publish_defer: Duration,
     me: PeerRef,
+    events: Arc<std::sync::Mutex<Option<mpsc::Receiver<BlobEvent>>>>,
 }
 
 impl Blobs {
@@ -517,6 +612,28 @@ impl Blobs {
     #[must_use]
     pub fn own_reader(&self, row: RowId) -> BlobReader {
         self.reader(row, self.me.clone())
+    }
+
+    /// The host's events, taken once ([`BlobEvent`]). Bounded; a full channel
+    /// drops the event and counts `blob_wire_blob_event_lost`.
+    #[must_use]
+    pub fn events(&self) -> Option<mpsc::Receiver<BlobEvent>> {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Offer a receipt the host signed (a private room's, after
+    /// [`BlobEvent::ReceiptToSign`]) to the store.
+    ///
+    /// # Errors
+    /// The store's.
+    pub async fn put_receipt(
+        &self,
+        statement: Arc<[u8]>,
+    ) -> Result<crate::store_port::PutOutcome, PortError> {
+        self.store.put(statement, None).await
     }
 
     /// The nodes whose receipts of `row` the store holds.
@@ -813,6 +930,34 @@ enum BlobIn {
     Adopted {
         batch: u32,
         outcomes: Vec<AdoptOutcome>,
+        /// Single-blob files whose bytes the store kept: `here` is owed.
+        kept: Vec<(RowId, BlobId)>,
+    },
+    /// The sender's gate waits on the node's own `here`: it is signed now, and
+    /// the ask is answered as the wait it is.
+    OwnReceiptWanted {
+        ask: u32,
+        row: RowId,
+        id: BlobId,
+        may: MayServe,
+    },
+    /// The receive gate's answer for a held-back want.
+    ReceiveGate {
+        to: PeerRef,
+        row: RowId,
+        frame: BlobFrame,
+        verdict: Result<BlobVerdict, ()>,
+    },
+    /// An own receipt was produced (or could not be yet).
+    ReceiptDone {
+        row: RowId,
+        sha: BlobId,
+        state: ReceiptState,
+        done: bool,
+    },
+    /// Blobs whose bytes a cut scan found gone: `none` was signed for these.
+    CutScanned {
+        gone: Vec<(RowId, BlobId)>,
     },
     Owed(Vec<RowId>),
     PieceSent {
@@ -849,11 +994,13 @@ impl BlobWire {
         let (tx, rx) = mpsc::channel(cfg.inbox.max(1));
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let cancel_tx = cmd_tx.clone();
+        let (ev_tx, ev_rx) = mpsc::channel(64);
         let blobs = Blobs {
             store: Arc::clone(&store),
             cmd: cmd_tx,
             publish_defer: Duration::from_millis(cfg.publish_defer_ms),
             me,
+            events: Arc::new(std::sync::Mutex::new(Some(ev_rx))),
         };
         let task = BlobWireTask {
             serve: ServeBook::new(cfg.serve),
@@ -880,6 +1027,15 @@ impl BlobWire {
             waiting_pieces: VecDeque::new(),
             hosts: HashMap::new(),
             scanning: false,
+            plans: HashMap::new(),
+            gated: HashMap::new(),
+            gating: std::collections::HashSet::new(),
+            receipts_inflight: std::collections::HashSet::new(),
+            receipt_at: HashMap::new(),
+            receipted: std::collections::BTreeMap::new(),
+            last_cut_scan_ms: None,
+            cutting: false,
+            events: ev_tx,
         };
         (Self { tx, count }, blobs, task)
     }
@@ -973,6 +1129,29 @@ pub struct BlobWireTask {
     waiting_pieces: VecDeque<(LinkHandle, u64, BlobFrame)>,
     hosts: HashMap<RowId, Host>,
     scanning: bool,
+    /// The single-blob plans of the pulls running: the digest the gates are
+    /// asked about and the file's declared whole size.
+    plans: HashMap<RowId, PlanMemo>,
+    /// Wants held back by a receive gate that waits, by holder and row.
+    gated: HashMap<(PeerRef, RowId), BlobFrame>,
+    /// Receive-gate asks in flight, by holder and row.
+    gating: std::collections::HashSet<(PeerRef, RowId)>,
+    /// Receipts being produced, by blob and state.
+    receipts_inflight: std::collections::HashSet<(BlobId, bool)>,
+    /// When a `here` was last drafted for a blob.
+    receipt_at: HashMap<BlobId, u64>,
+    /// Blobs this node signed `here` for, with their file rows.
+    receipted: std::collections::BTreeMap<BlobId, RowId>,
+    last_cut_scan_ms: Option<u64>,
+    cutting: bool,
+    events: mpsc::Sender<BlobEvent>,
+}
+
+#[derive(Clone, Copy)]
+struct PlanMemo {
+    root: BlobId,
+    chunks: u32,
+    plain_len: u64,
 }
 
 enum Job {
@@ -981,6 +1160,23 @@ enum Job {
         peer: PeerRef,
         row: RowId,
         id: BlobId,
+        shaped: bool,
+    },
+    GateReceive {
+        to: PeerRef,
+        row: RowId,
+        id: BlobId,
+        whole: u64,
+        shaped: bool,
+        frame: BlobFrame,
+    },
+    Receipt {
+        row: RowId,
+        id: BlobId,
+        state: ReceiptState,
+    },
+    CutScan {
+        items: Vec<(RowId, BlobId)>,
     },
     Read {
         read: u32,
@@ -1005,8 +1201,17 @@ enum Job {
         batch: u32,
         row: RowId,
         items: Vec<AdoptItem>,
+        /// The gate, when the file is one blob: its digest, whole size and
+        /// whether each item's sender link is shaped.
+        gate: Option<AdoptGate>,
     },
     Owed,
+}
+
+struct AdoptGate {
+    root: BlobId,
+    whole: u64,
+    shaped: Vec<bool>,
 }
 
 fn wait_unavailable() -> WaitKind {
@@ -1077,6 +1282,7 @@ impl BlobWireTask {
 
     // ---- inputs
 
+    #[allow(clippy::too_many_lines)] // one match over the inputs
     fn handle(&mut self, input: BlobIn) {
         match input {
             BlobIn::Frame { link, peer, frame } => self.frame(link, &peer, frame),
@@ -1114,6 +1320,8 @@ impl BlobWireTask {
                 let p = self.pull_in(PullIn::StoreChanged);
                 self.run_pull(p);
                 self.start_owed_scan();
+                self.reask_gated();
+                self.start_cut_scan();
             }
             BlobIn::ServeAnswer { ask, may } => {
                 let s = self.serve_in(ServeIn::Answer { ask, may });
@@ -1124,6 +1332,16 @@ impl BlobWireTask {
                 self.run_serve(s);
             }
             BlobIn::Plan { row, step } => {
+                if let PlanStep::Ready(head) = &step {
+                    self.plans.insert(
+                        row,
+                        PlanMemo {
+                            root: head.root,
+                            chunks: head.chunks,
+                            plain_len: head.plain_len,
+                        },
+                    );
+                }
                 let p = self.pull_in(PullIn::Plan { row, step });
                 self.run_pull(p);
             }
@@ -1147,9 +1365,42 @@ impl BlobWireTask {
                 let p = self.pull_in(PullIn::Has { row, held });
                 self.run_pull(p);
             }
-            BlobIn::Adopted { batch, outcomes } => {
+            BlobIn::Adopted {
+                batch,
+                outcomes,
+                kept,
+            } => {
+                // A word the receive gate refused with ends the pull by name.
                 let p = self.pull_in(PullIn::Adopted { batch, outcomes });
                 self.run_pull(p);
+                // The bytes verified and are kept: the node holds a copy, so
+                // it signs its own `here`.
+                for (row, sha) in kept {
+                    self.want_receipt(row, sha, ReceiptState::Here);
+                }
+            }
+            BlobIn::OwnReceiptWanted { ask, row, id, may } => {
+                self.want_receipt(row, id, ReceiptState::Here);
+                let s = self.serve_in(ServeIn::Answer { ask, may });
+                self.run_serve(s);
+            }
+            BlobIn::ReceiveGate {
+                to,
+                row,
+                frame,
+                verdict,
+            } => self.receive_gate_answer(to, row, frame, verdict),
+            BlobIn::ReceiptDone {
+                row,
+                sha,
+                state,
+                done,
+            } => self.receipt_done(row, sha, state, done),
+            BlobIn::CutScanned { gone } => {
+                self.cutting = false;
+                for (_, sha) in gone {
+                    self.receipted.remove(&sha);
+                }
             }
             BlobIn::PieceSent { ticket } => self.sent_to_serve(ticket),
             BlobIn::PeerUnreachable { peer } => {
@@ -1308,6 +1559,7 @@ impl BlobWireTask {
                 self.run_pull(outs);
             }
             Cmd::Cancel { row } => {
+                self.forget_pull(row);
                 let outs = self.pull_in(PullIn::Cancel { row });
                 self.run_pull(outs);
                 if let Some(h) = self.hosts.remove(&row) {
@@ -1365,8 +1617,9 @@ impl BlobWireTask {
         let store = Arc::clone(&self.store);
         let tx = self.tx.clone();
         let count = Arc::clone(&self.count);
+        let host = self.events.clone();
         self.jobs.spawn(async move {
-            let out = run_job(store, j, &count).await;
+            let out = run_job(store, j, &count, &host).await;
             let _ = tx.send(out).await;
         });
     }
@@ -1376,12 +1629,16 @@ impl BlobWireTask {
     fn run_serve(&mut self, outs: Vec<ServeOut>) {
         for o in outs {
             match o {
-                ServeOut::AskMayServe { ask, peer, row, id } => self.job(Job::Ask {
-                    ask,
-                    peer,
-                    row: RowId(row.0),
-                    id,
-                }),
+                ServeOut::AskMayServe { ask, peer, row, id } => {
+                    let shaped = self.link_of.get(&peer).is_some_and(|r| r.shaped);
+                    self.job(Job::Ask {
+                        ask,
+                        peer,
+                        row: RowId(row.0),
+                        id,
+                        shaped,
+                    });
+                }
                 ServeOut::Read { read, id } => self.job(Job::Read { read, id }),
                 ServeOut::Offer {
                     link,
@@ -1498,10 +1755,25 @@ impl BlobWireTask {
                         self.count(ON_SHAPED_LINK);
                         continue;
                     }
-                    self.send_link(rec.link, frame);
+                    self.send_pull_frame(&to, rec, frame);
                 }
                 PullOut::Adopt { batch, row, items } => {
-                    self.job(Job::Adopt { batch, row, items });
+                    let gate = self.plans.get(&row).and_then(|m| {
+                        (m.chunks <= 1).then(|| AdoptGate {
+                            root: m.root,
+                            whole: m.plain_len,
+                            shaped: items
+                                .iter()
+                                .map(|i| self.link_of.get(&i.from).is_some_and(|r| r.shaped))
+                                .collect(),
+                        })
+                    });
+                    self.job(Job::Adopt {
+                        batch,
+                        row,
+                        items,
+                        gate,
+                    });
                 }
                 PullOut::Event { row, ev } => self.host_event(row, &ev),
                 PullOut::Busy(_) | PullOut::WakeAt(_) => {}
@@ -1517,13 +1789,195 @@ impl BlobWireTask {
     }
 
     /// End the pull of `row` with `name` and cancel it.
-    fn end_pull_by_name(&mut self, row: RowId, name: &'static str) {
+    fn end_pull_by_name(&mut self, row: RowId, name: &str) {
         if let Some(h) = self.hosts.get(&row) {
-            let _ = h
-                .end
-                .send(Some(PullEnd::Refused(RefusalName(Arc::from(name)))));
+            let _ = h.end.send(Some(PullEnd::Refused(RefusalName::new(name))));
             let _ = self.cancel_tx.try_send(Cmd::Cancel { row });
         }
+    }
+
+    /// What a pull that ended leaves behind here.
+    fn forget_pull(&mut self, row: RowId) {
+        self.plans.remove(&row);
+        self.gated.retain(|(_, r), _| *r != row);
+        self.gating.retain(|(_, r)| *r != row);
+    }
+
+    /// Send a pull's frame to its holder: a `Want` for a single-blob file goes
+    /// only after the receive gate says `go` (CC: asked before the pull).
+    fn send_pull_frame(&mut self, to: &PeerRef, rec: LinkRec, frame: BlobFrame) {
+        let BlobFrame::Want { row_id, .. } = &frame else {
+            self.send_link(rec.link, frame);
+            return;
+        };
+        let row = RowId(row_id.0);
+        let Some(m) = self.plans.get(&row).copied().filter(|m| m.chunks <= 1) else {
+            // A file of several chunks is the chunk doors' (not gated here).
+            self.send_link(rec.link, frame);
+            return;
+        };
+        let key = (to.clone(), row);
+        if self.gating.contains(&key) {
+            // An ask is in flight: its answer sends the newest want.
+            self.gated.insert(key, frame);
+            return;
+        }
+        self.gating.insert(key);
+        self.job(Job::GateReceive {
+            to: to.clone(),
+            row,
+            id: m.root,
+            whole: m.plain_len,
+            shaped: rec.shaped,
+            frame,
+        });
+    }
+
+    /// The receive gate answered for a held-back want.
+    fn receive_gate_answer(
+        &mut self,
+        to: PeerRef,
+        row: RowId,
+        frame: BlobFrame,
+        verdict: Result<BlobVerdict, ()>,
+    ) {
+        self.gating.remove(&(to.clone(), row));
+        if !self.plans.contains_key(&row) {
+            // The pull ended while the ask was out.
+            return;
+        }
+        // A newer want that arrived while the ask was out.
+        let frame = self.gated.remove(&(to.clone(), row)).unwrap_or(frame);
+        match verdict {
+            Ok(BlobVerdict::Go) => {
+                self.count(GATE_GO);
+                match self.link_of.get(&to).copied() {
+                    Some(rec) if !rec.shaped => self.send_link(rec.link, frame),
+                    Some(_) => self.count(ON_SHAPED_LINK),
+                    None => {
+                        self.count(SEND_FAILED);
+                        self.local.push_back(BlobIn::PeerUnreachable { peer: to });
+                    }
+                }
+            }
+            Ok(BlobVerdict::Refuse(name)) => {
+                self.count(refused_token(&name));
+                self.end_pull_by_name(row, &name.0);
+                // A pull no host holds (owed bytes) ends here too.
+                let _ = self.cancel_tx.try_send(Cmd::Cancel { row });
+            }
+            Ok(BlobVerdict::Wait(_)) => {
+                self.count(GATE_WAITED);
+                self.gated.insert((to, row), frame);
+            }
+            Err(()) => {
+                // The store could not answer: a wait, never a refusal.
+                self.count(STORE_WAIT);
+                self.gated.insert((to, row), frame);
+            }
+        }
+    }
+
+    /// The store's mark moved: every held-back want is asked about again.
+    fn reask_gated(&mut self) {
+        let keys: Vec<(PeerRef, RowId)> = self
+            .gated
+            .keys()
+            .filter(|k| !self.gating.contains(*k))
+            .take(MAX_CANDIDATES)
+            .cloned()
+            .collect();
+        for key in keys {
+            let Some(frame) = self.gated.remove(&key) else {
+                continue;
+            };
+            let (to, row) = key;
+            let (Some(m), Some(rec)) = (
+                self.plans.get(&row).copied().filter(|m| m.chunks <= 1),
+                self.link_of.get(&to).copied(),
+            ) else {
+                continue;
+            };
+            self.gating.insert((to.clone(), row));
+            self.job(Job::GateReceive {
+                to,
+                row,
+                id: m.root,
+                whole: m.plain_len,
+                shaped: rec.shaped,
+                frame,
+            });
+        }
+    }
+
+    /// The node's own receipt for `sha` of `row` is owed.
+    fn want_receipt(&mut self, row: RowId, sha: BlobId, state: ReceiptState) {
+        let here = state == ReceiptState::Here;
+        if self.receipts_inflight.contains(&(sha, here)) {
+            return;
+        }
+        let now = self.clock.now_ms();
+        if here {
+            if self
+                .receipt_at
+                .get(&sha)
+                .is_some_and(|at| now.saturating_sub(*at) < RECEIPT_RETRY_MS)
+            {
+                return;
+            }
+            self.receipt_at.insert(sha, now);
+        }
+        self.receipts_inflight.insert((sha, here));
+        self.job(Job::Receipt {
+            row,
+            id: sha,
+            state,
+        });
+    }
+
+    fn receipt_done(&mut self, row: RowId, sha: BlobId, state: ReceiptState, done: bool) {
+        let here = state == ReceiptState::Here;
+        self.receipts_inflight.remove(&(sha, here));
+        if !done {
+            return;
+        }
+        if here {
+            if self.receipted.len() >= RECEIPTED_MAX {
+                // The oldest forgotten: its `none` would not be signed on a cut.
+                if let Some(first) = self.receipted.keys().next().copied() {
+                    self.receipted.remove(&first);
+                }
+            }
+            self.receipted.insert(sha, row);
+            // The node's own `here` is held now: waits on it are asked again.
+            self.local.push_back(BlobIn::StoreChanged);
+        } else {
+            self.receipted.remove(&sha);
+        }
+    }
+
+    /// Look for blobs this node signed `here` for whose bytes are cut or gone,
+    /// and sign `none` for them.
+    fn start_cut_scan(&mut self) {
+        if self.cutting || self.receipted.is_empty() {
+            return;
+        }
+        let now = self.clock.now_ms();
+        if self
+            .last_cut_scan_ms
+            .is_some_and(|at| now.saturating_sub(at) < CUT_SCAN_EVERY_MS)
+        {
+            return;
+        }
+        self.last_cut_scan_ms = Some(now);
+        self.cutting = true;
+        let items: Vec<(RowId, BlobId)> = self
+            .receipted
+            .iter()
+            .take(CUT_SCAN_MAX)
+            .map(|(s, r)| (*r, *s))
+            .collect();
+        self.job(Job::CutScan { items });
     }
 
     /// Whether the pull of `row` is for a file over the shaped tier's bound
@@ -1539,6 +1993,9 @@ impl BlobWireTask {
     }
 
     fn host_event(&mut self, row: RowId, ev: &PullEvent) {
+        if matches!(ev, PullEvent::Complete { .. } | PullEvent::Ended(_)) {
+            self.forget_pull(row);
+        }
         let mut too_large = false;
         let Some(h) = self.hosts.get_mut(&row) else {
             return;
@@ -1591,9 +2048,153 @@ impl BlobWireTask {
         }
         if matches!(ev, PullEvent::Complete { .. } | PullEvent::Ended(_)) {
             self.hosts.remove(&row);
+            self.forget_pull(row);
         }
         if too_large {
             self.end_file_too_large(row);
+        }
+    }
+}
+
+/// The counter for a gate's refusal word.
+fn refused_token(word: &RefusalName) -> &'static str {
+    match &*word.0 {
+        "bytes_in_row" => REFUSED_BYTES_IN_ROW,
+        "no_file_row" => REFUSED_NO_FILE_ROW,
+        "unsolicited_blob" => REFUSED_UNSOLICITED,
+        "bytes_not_held" => REFUSED_BYTES_NOT_HELD,
+        "sender_no_receipt" => REFUSED_SENDER_NO_RECEIPT,
+        _ => REFUSED_OTHER,
+    }
+}
+
+/// Count a gate's answer; the verdict is passed on unchanged.
+fn counted(v: BlobVerdict, count: &CountFn) -> BlobVerdict {
+    match &v {
+        BlobVerdict::Go => count(GATE_GO),
+        BlobVerdict::Wait(_) => count(GATE_WAITED),
+        BlobVerdict::Refuse(w) => count(refused_token(w)),
+    }
+    v
+}
+
+/// Ask the store a gate question, a few times when it cannot answer; `Err` is
+/// a wait the caller keeps (never a refusal).
+async fn ask_gate<F, Fut>(count: &CountFn, mut ask: F) -> Result<BlobVerdict, ()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<BlobVerdict, PortError>>,
+{
+    for n in 0..ASK_TRIES {
+        match ask().await {
+            Ok(v) => return Ok(v),
+            Err(e) if is_wait(&e) => {
+                count(STORE_WAIT);
+                tokio::time::sleep(Duration::from_millis(100 * u64::from(n + 1))).await;
+            }
+            Err(_) => break,
+        }
+    }
+    Err(())
+}
+
+/// The sender's gate for serving blob `id` of `row` to `peer`: `None` goes on
+/// to the store's own placement ask; `Some` is the answer that ends it. The
+/// file's whole size comes from its plan: a plan that answers `bytes_in_row`
+/// is a file with no blob, refused without either gate; a plan that is not
+/// one blob is not gated here (the store's own ask decides).
+async fn offer_gate(
+    store: &Arc<dyn StorePort>,
+    peer: &PeerRef,
+    row: &RowId,
+    id: &BlobId,
+    shaped: bool,
+    count: &CountFn,
+) -> Option<MayServe> {
+    let whole = match store.blob_plan(row).await {
+        Ok(PlanStep::Ready(h)) if h.chunks <= 1 => h.plain_len,
+        Ok(PlanStep::No(n)) if &*n.0 == BLOB_WORD_BYTES_IN_ROW => {
+            count(BYTES_IN_ROW);
+            return Some(MayServe::No(n));
+        }
+        _ => return None,
+    };
+    let Ok(held) = store.has_blobs(std::slice::from_ref(id)).await else {
+        count(STORE_WAIT);
+        return Some(MayServe::Waiting(wait_unavailable()));
+    };
+    let held = held.first().copied().unwrap_or(false);
+    let link = BlobLink {
+        shaped,
+        whole_size: whole,
+    };
+    let v = ask_gate(count, || store.may_offer_blob(peer, id, &link, held)).await;
+    Some(match v {
+        Ok(v) => match counted(v, count) {
+            BlobVerdict::Go => return None,
+            BlobVerdict::Wait(w) => MayServe::Waiting(WaitKind::Other(Arc::from(w.word()))),
+            BlobVerdict::Refuse(n) => MayServe::No(n),
+        },
+        Err(()) => MayServe::Waiting(wait_unavailable()),
+    })
+}
+
+/// Draft the node's own receipt, sign it and put it. `Ok(true)`: it is held
+/// (or handed to the host); `Ok(false)`: the store could not yet.
+async fn produce_receipt(
+    store: &Arc<dyn StorePort>,
+    row: &RowId,
+    id: &BlobId,
+    state: ReceiptState,
+    count: &CountFn,
+    host: &mpsc::Sender<BlobEvent>,
+) -> bool {
+    let signed = if state == ReceiptState::Here {
+        RECEIPT_HERE_SIGNED
+    } else {
+        RECEIPT_NONE_SIGNED
+    };
+    let draft = match store.own_blob_receipt(row, id, state).await {
+        Ok(OwnReceipt::Draft(d)) => d,
+        Ok(OwnReceipt::ToHost) => {
+            count(RECEIPT_TO_HOST);
+            if host
+                .try_send(BlobEvent::ReceiptToSign {
+                    row: *row,
+                    sha: *id,
+                    state,
+                })
+                .is_err()
+            {
+                count(BLOB_EVENT_LOST);
+            }
+            return true;
+        }
+        Err(_) => {
+            count(RECEIPT_WAITING);
+            return false;
+        }
+    };
+    let Ok(statement) = store.sign_blob_receipt(&draft).await else {
+        count(RECEIPT_WAITING);
+        return false;
+    };
+    match store.put(statement, None).await {
+        Ok(
+            crate::store_port::PutOutcome::Admitted
+            | crate::store_port::PutOutcome::AlreadyHeld
+            | crate::store_port::PutOutcome::Held { .. },
+        ) => {
+            count(signed);
+            true
+        }
+        Ok(crate::store_port::PutOutcome::Waiting { .. }) | Err(_) => {
+            count(RECEIPT_WAITING);
+            false
+        }
+        Ok(crate::store_port::PutOutcome::Refused { .. }) => {
+            count(RECEIPT_NOT_KEPT);
+            false
         }
     }
 }
@@ -1679,9 +2280,30 @@ pub fn holders_of_answers(answers: &[(PeerRef, MayServe)]) -> Holders {
 /// answer: asks and reads are retried a few times, then read as `Waiting` /
 /// absent; the pull's questions become the named wait.
 #[allow(clippy::too_many_lines)] // one match over the job kinds
-async fn run_job(store: Arc<dyn StorePort>, job: Job, count: &CountFn) -> BlobIn {
+async fn run_job(
+    store: Arc<dyn StorePort>,
+    job: Job,
+    count: &CountFn,
+    host: &mpsc::Sender<BlobEvent>,
+) -> BlobIn {
     match job {
-        Job::Ask { ask, peer, row, id } => {
+        Job::Ask {
+            ask,
+            peer,
+            row,
+            id,
+            shaped,
+        } => {
+            // The Kernel's gate first (no byte moves without a receipt at its
+            // source); the store's placement ask after a `go`.
+            if let Some(may) = offer_gate(&store, &peer, &row, &id, shaped, count).await {
+                if let MayServe::Waiting(WaitKind::Other(w)) = &may {
+                    if &**w == BlobWait::OwnReceiptPending.word() {
+                        return BlobIn::OwnReceiptWanted { ask, row, id, may };
+                    }
+                }
+                return BlobIn::ServeAnswer { ask, may };
+            }
             for n in 0..ASK_TRIES {
                 match store.may_serve_blob(&peer, &row, &id).await {
                     Ok(may) => return BlobIn::ServeAnswer { ask, may },
@@ -1719,6 +2341,11 @@ async fn run_job(store: Arc<dyn StorePort>, job: Job, count: &CountFn) -> BlobIn
                     PlanStep::Waiting(wait_unavailable())
                 }
             };
+            if matches!(&step, PlanStep::No(n) if &*n.0 == BLOB_WORD_BYTES_IN_ROW) {
+                // A file of at most 16 KiB has no blob: the pull ends by that
+                // name and neither gate is asked.
+                count(BYTES_IN_ROW);
+            }
             BlobIn::Plan { row, step }
         }
         Job::Chunks {
@@ -1767,19 +2394,128 @@ async fn run_job(store: Arc<dyn StorePort>, job: Job, count: &CountFn) -> BlobIn
             }
             BlobIn::Has { row, held }
         }
-        Job::Adopt { batch, row, items } => {
-            let outcomes = if let Ok(o) = store.adopt_blobs(&row, &items).await {
-                o
+        Job::Adopt {
+            batch,
+            row,
+            items,
+            gate,
+        } => {
+            // Asked again when the bytes arrive: an item the receive gate does
+            // not pass is not handed to the store (nothing is held).
+            let mut decided: Vec<Option<AdoptOutcome>> = vec![None; items.len()];
+            if let Some(g) = &gate {
+                for (i, it) in items.iter().enumerate() {
+                    if it.id != g.root {
+                        continue;
+                    }
+                    let link = BlobLink {
+                        shaped: g.shaped.get(i).copied().unwrap_or(false),
+                        whole_size: g.whole,
+                    };
+                    let v =
+                        ask_gate(count, || store.may_receive_blob(&it.from, &it.id, &link)).await;
+                    decided[i] = match v {
+                        Ok(v) => match counted(v, count) {
+                            BlobVerdict::Go => None,
+                            BlobVerdict::Wait(_) => Some(AdoptOutcome::Defer {
+                                retry_after_ms: GATE_RETRY_MS,
+                            }),
+                            BlobVerdict::Refuse(name) => Some(AdoptOutcome::Refused {
+                                name,
+                                retryable: false,
+                            }),
+                        },
+                        Err(()) => Some(AdoptOutcome::Defer {
+                            retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
+                        }),
+                    };
+                }
+            }
+            let pass: Vec<AdoptItem> = items
+                .iter()
+                .zip(&decided)
+                .filter(|(_, d)| d.is_none())
+                .map(|(it, _)| it.clone())
+                .collect();
+            let mut adopted = if pass.is_empty() {
+                Vec::new().into_iter()
+            } else if let Ok(o) = store.adopt_blobs(&row, &pass).await {
+                o.into_iter()
             } else {
                 count(STORE_WAIT);
-                items
-                    .iter()
+                pass.iter()
                     .map(|_| AdoptOutcome::Defer {
                         retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
+                    .into_iter()
             };
-            BlobIn::Adopted { batch, outcomes }
+            let mut outcomes = Vec::with_capacity(items.len());
+            let mut kept = Vec::new();
+            for (it, d) in items.iter().zip(decided) {
+                let o = d.or_else(|| adopted.next()).unwrap_or(AdoptOutcome::Defer {
+                    retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
+                });
+                if matches!(o, AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld)
+                    && gate.as_ref().is_some_and(|g| g.root == it.id)
+                {
+                    kept.push((row, it.id));
+                }
+                outcomes.push(o);
+            }
+            BlobIn::Adopted {
+                batch,
+                outcomes,
+                kept,
+            }
+        }
+        Job::GateReceive {
+            to,
+            row,
+            id,
+            whole,
+            shaped,
+            frame,
+        } => {
+            let link = BlobLink {
+                shaped,
+                whole_size: whole,
+            };
+            let verdict = ask_gate(count, || store.may_receive_blob(&to, &id, &link)).await;
+            BlobIn::ReceiveGate {
+                to,
+                row,
+                frame,
+                verdict,
+            }
+        }
+        Job::Receipt { row, id, state } => {
+            let done = produce_receipt(&store, &row, &id, state, count, host).await;
+            BlobIn::ReceiptDone {
+                row,
+                sha: id,
+                state,
+                done,
+            }
+        }
+        Job::CutScan { items } => {
+            let mut gone = Vec::new();
+            for (row, id) in items {
+                // A held withdrawal cuts the bytes; an eviction already has.
+                let _ = store.cut_blob_if_withdrawn(&row).await;
+                let held = if let Ok(v) = store.has_blobs(std::slice::from_ref(&id)).await {
+                    v.first().copied().unwrap_or(true)
+                } else {
+                    count(STORE_WAIT);
+                    true
+                };
+                if !held
+                    && produce_receipt(&store, &row, &id, ReceiptState::None, count, host).await
+                {
+                    gone.push((row, id));
+                }
+            }
+            BlobIn::CutScanned { gone }
         }
         Job::Owed => {
             let mut rows = Vec::new();
