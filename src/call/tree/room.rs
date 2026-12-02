@@ -498,9 +498,12 @@ pub(super) struct AlmState {
     pub(super) labels: Vec<&'static str>,
     /// Failovers waiting on the new parent's first chunk: when the old primary
     /// was last heard, and why it failed.
-    failing_over: BTreeMap<StreamId, (u64, crate::telemetry::FailoverCause)>,
+    failing_over: BTreeMap<StreamId, (u64, crate::call::tree::labels::FailoverCause)>,
     /// Finished failover gaps, for the call to book.
-    pub(super) gaps: Vec<(crate::telemetry::FailoverCause, std::time::Duration)>,
+    pub(super) gaps: Vec<(
+        crate::call::tree::labels::FailoverCause,
+        std::time::Duration,
+    )>,
     /// How many of each decision the `av_plane` ledger has heard of.
     booked: BTreeMap<DecisionKind, u64>,
     /// The newest room epoch seen on each stream.
@@ -3246,7 +3249,7 @@ pub enum TreeOut {
     /// A failover finished: the stream was without a primary for `gap`.
     FailoverGap {
         /// Why it failed over.
-        cause: crate::telemetry::FailoverCause,
+        cause: crate::call::tree::labels::FailoverCause,
         /// How long.
         gap: Duration,
     },
@@ -5777,7 +5780,7 @@ mod tests {
         b.book_decisions();
         assert_eq!(booked(&b.labels), 0, "booked once, never twice");
         let (cause, gap) = b.gaps.pop().expect("the new parent's chunk closed the gap");
-        assert_eq!(cause, crate::telemetry::FailoverCause::LinkDown);
+        assert_eq!(cause, crate::call::tree::labels::FailoverCause::LinkDown);
         assert!(
             gap >= std::time::Duration::from_millis(100),
             "the gap runs from when the old primary was last heard: {gap:?}"

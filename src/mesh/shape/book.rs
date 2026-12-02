@@ -124,7 +124,7 @@ pub const TOKEN_FILE_TOO_LARGE: &str = "mesh_shape_file_too_large";
 /// The exact string a shaped-only node serves with `TOKEN_FILE_TOO_LARGE`.
 pub const FILE_TOO_LARGE_TEXT: &str = "This file is too large to access over shaped links";
 /// A shaped-only node refused a call or media link: calls ride unshaped links
-/// only. Matches `crate::observability::SHAPED_ONLY_NO_MEDIA`.
+/// only.
 pub const TOKEN_SHAPED_ONLY_NO_MEDIA: &str = "shaped_only_no_media";
 
 /// The three shaping positions a node may hold (CC 5.4.3).
