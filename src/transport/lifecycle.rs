@@ -1,6 +1,5 @@
-//! **Suspend and resume in-process** — the mobile-background lifecycle
-//! (step 1: a transport that can be put to sleep and woken without rebuilding
-//! the `Edge` or the replication runtime).
+//! **Suspend and resume in-process** — the mobile-background lifecycle's
+//! counting core (`MeshHandle::suspend` / `MeshHandle::resume`).
 //!
 //! # Why
 //!
@@ -10,175 +9,127 @@
 //! - Android Doze and App Standby defer network access and jobs for idle apps
 //!   (<https://developer.android.com/training/monitoring-device-state/doze-standby>);
 //! - Android 12+ refuses to start a foreground service from the background
-//!   (<https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start>),
-//!   so "keep a service up to hold the socket" is not available either;
+//!   (<https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start>);
 //! - iOS throttles background updates and suspends the process
 //!   (<https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app>).
 //!
-//! So the host (CIRISServer's native module) calls `enter_background(deadline)`
-//! → `Edge::suspend` and `enter_foreground()` →
-//! `Edge::resume`. While suspended, edge holds no
-//! socket, link or listener and runs no edge task; resume brings the node back
-//! to replicating.
+//! So the host calls `suspend(deadline)` when the app is backgrounded and
+//! `resume()` on foreground. While suspended the node holds no link, runs no
+//! dial and starts no replication round; the session (keys, the peer table,
+//! room grants, each peer's replication cursor) stays in memory.
 //!
-//! # Design (leviculum v0.33 — leviculum#90)
+//! # What this module is
 //!
-//! 1. **Refuse sends.** Every send through the `Transport`
-//!    surface, and every dial task, fails with
-//!    `TransportError::Suspended`; a send
-//!    already in flight is cancelled with the same error (its future is
-//!    dropped — sends are cancel-safe, CIRISEdge#853). The replication
-//!    scheduler treats `Suspended` as "skip quietly, no backoff".
-//! 2. **Close every link** (pooled, inbound, direct) at the node, while the
-//!    interfaces can still carry the LINKCLOSEs.
-//! 3. **Park the listener.** The listen loop drains the events the closes
-//!    raised, stops its announce timer, link reaper and attribution tick, ends
-//!    its announce cold-start worker, and parks on the resume signal — a parked
-//!    future with no timer, holding the node's event receiver.
-//! 4. **Stop the node** (`ReticulumNode::stop_shared`, through the shared
-//!    `Arc`): its event loop exits, every interface socket and listener —
-//!    TCP clients, a TCP server, accepted connections — closes, and its
-//!    traffic-counter thread ends. `quiescent` therefore covers leviculum's
-//!    own tasks too, and a node with a listener suspends fully.
+//! [`Lifecycle`] is one node's gate and its counters, and nothing else:
 //!
-//! Resume is `start_shared`: the node keeps its identity, destinations,
-//! announce policy and event channel, rebuilds its configured interfaces under
-//! their original indexes and re-announces. A TCP client's
-//! tunnel-synthesize therefore re-runs with the same tunnel id, and the node
-//! it dials restores its paths back to us without waiting for an announce
-//! (leviculum-core `tunnel.rs`, Codeberg #64). Then the send gate reopens and
-//! the woken listener announces.
+//! 1. **The send gate.** Every send, dial and announce the node asks of its
+//!    link layer goes through [`Lifecycle::guard`]: refused while the gate is
+//!    closed, and cancelled (its future dropped; sends are cancel-safe) if the
+//!    gate closes while it runs. It is counted in flight either way.
+//! 2. **The task counts.** A dial task, a replication session and a link task
+//!    each hold a [`CountGuard`] for as long as they run; `suspend` is
+//!    quiescent when every count is zero.
+//! 3. **[`settle`]**: poll a condition to a deadline. It runs only inside a
+//!    suspend call, so its timer ends with the call.
 //!
-//! Not rebuilt by `start_shared`: an interface attached at runtime
-//! (`spawn_interface`, `spawn_rnode_channel_interface` — a host-attached
-//! radio); the host re-attaches it after resume.
-//!
-//! Edge's own background loops (the sweeps, the blackhole pruner) are stopped by `Edge::suspend`
-//! and respawned by resume, through `PausableTasks`.
+//! The drivers (`mesh::node`) decide what to stop and in what order; the
+//! order and the why live there.
 
 use std::future::Future;
-#[cfg(feature = "_reticulum-module")]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "_reticulum-module")]
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-#[cfg(feature = "_reticulum-module")]
 use tokio::sync::watch;
 
-#[cfg(feature = "_reticulum-module")]
-use super::TransportError;
-
-/// What `suspend` left behind, measured when it
-/// returned (quiescent, or at its deadline).
+/// What `suspend` left behind, measured when it returned (quiescent, or at
+/// its deadline).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SuspendReport {
     /// The node was already suspended; nothing was done but the measurement.
     pub already_suspended: bool,
-    /// The node is stopped (no leviculum task), and no socket (link,
-    /// interface, listener), edge task or send in flight remains. `false`
-    /// means the deadline was hit (or the node failed to stop).
+    /// No link, send, dial, session or link task remained. `false` means the
+    /// deadline was hit first (what was left was then cancelled).
     pub quiescent: bool,
-    /// Wall time the call took.
-    pub elapsed: Duration,
     /// Links still open at the node.
     pub links_open: usize,
-    /// Interfaces still attached at the node (each one a socket or a device).
-    pub interfaces_open: usize,
-    /// A TCP server listening socket is still bound.
-    pub listener_open: bool,
-    /// `edge_tasks + node_tasks`.
-    pub tasks_running: usize,
-    /// Sends still in flight.
+    /// Sends (and dial and announce calls) still in flight.
     pub sends_in_flight: usize,
-    /// Edge tasks still running: active listen loops, announce workers, dial
-    /// tasks and edge's background loops. A parked listener is not counted —
-    /// it is a future waiting on the resume signal, with no timer.
-    pub edge_tasks: usize,
-    /// Leviculum's own tasks still alive: its event loop and its traffic
-    /// counter thread — 2 while the node runs, 0 once suspend stopped it.
-    pub node_tasks: usize,
+    /// Dial tasks still running.
+    pub dials_running: usize,
+    /// Replication sessions still running.
+    pub sessions_running: usize,
+    /// Link tasks still running.
+    pub link_tasks_running: usize,
 }
 
-impl SuspendReport {
-    /// Fold another component's report into this one (an `Edge` with several
-    /// transports, plus its own background loops).
-    #[must_use]
-    pub fn merge(mut self, other: &Self) -> Self {
-        self.already_suspended &= other.already_suspended;
-        self.quiescent &= other.quiescent;
-        self.elapsed = self.elapsed.max(other.elapsed);
-        self.links_open += other.links_open;
-        self.interfaces_open += other.interfaces_open;
-        self.listener_open |= other.listener_open;
-        self.tasks_running += other.tasks_running;
-        self.sends_in_flight += other.sends_in_flight;
-        self.edge_tasks += other.edge_tasks;
-        self.node_tasks += other.node_tasks;
-        self
-    }
-}
-
-#[cfg(feature = "_reticulum-module")]
-/// One transport's suspend state: the send gate, the park signal its
-/// listeners wait on, and the counters suspend reads to decide quiescence.
+/// One node's send gate and counters.
 pub(crate) struct Lifecycle {
-    /// `true` while suspended — the send gate, read on every send.
+    /// `true` while draining or suspended — the send gate, read on every send:
+    /// new work is refused.
     suspended: AtomicBool,
-    /// Mirrors `suspended` as a signal: in-flight sends and dial tasks race
-    /// against it and are cancelled when it turns `true`.
+    /// `true` once the gate is closed hard (after the drain): in-flight sends
+    /// and dial tasks race against it and are cancelled when it turns `true`.
     suspended_tx: watch::Sender<bool>,
-    /// `true` asks every listen loop to park; `false` wakes them.
-    park_tx: watch::Sender<bool>,
     /// Serializes suspend and resume.
     op: tokio::sync::Mutex<()>,
     sends_in_flight: AtomicUsize,
-    edge_tasks: AtomicUsize,
-    listeners: AtomicUsize,
-    listeners_parked: AtomicUsize,
+    dials: AtomicUsize,
+    sessions: AtomicUsize,
+    link_tasks: AtomicUsize,
 }
 
-#[cfg(feature = "_reticulum-module")]
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
             suspended: AtomicBool::new(false),
             suspended_tx: watch::Sender::new(false),
-            park_tx: watch::Sender::new(false),
             op: tokio::sync::Mutex::new(()),
             sends_in_flight: AtomicUsize::new(0),
-            edge_tasks: AtomicUsize::new(0),
-            listeners: AtomicUsize::new(0),
-            listeners_parked: AtomicUsize::new(0),
+            dials: AtomicUsize::new(0),
+            sessions: AtomicUsize::new(0),
+            link_tasks: AtomicUsize::new(0),
         }
     }
 }
 
-#[cfg(feature = "_reticulum-module")]
 /// Decrements its counter on drop — every exit, cancellation included.
 pub(crate) struct CountGuard<'a>(&'a AtomicUsize);
 
-#[cfg(feature = "_reticulum-module")]
 impl Drop for CountGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-#[cfg(feature = "_reticulum-module")]
-/// [`CountGuard`] for a task that owns an `Arc<Lifecycle>` (a spawned dial).
-pub(crate) struct OwnedTaskGuard(Arc<Lifecycle>);
+/// Which task count a [`OwnedCount`] holds.
+#[derive(Clone, Copy)]
+pub(crate) enum Task {
+    /// A dial task.
+    Dial,
+    /// A replication session.
+    Session,
+    /// A link task.
+    Link,
+}
 
-#[cfg(feature = "_reticulum-module")]
-impl Drop for OwnedTaskGuard {
+/// A task's count, held by the task itself (it owns an `Arc<Lifecycle>`).
+pub(crate) struct OwnedCount(std::sync::Arc<Lifecycle>, Task);
+
+impl Drop for OwnedCount {
     fn drop(&mut self) {
-        self.0.edge_tasks.fetch_sub(1, Ordering::AcqRel);
+        self.0.counter(self.1).fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-#[cfg(feature = "_reticulum-module")]
 impl Lifecycle {
+    fn counter(&self, t: Task) -> &AtomicUsize {
+        match t {
+            Task::Dial => &self.dials,
+            Task::Session => &self.sessions,
+            Task::Link => &self.link_tasks,
+        }
+    }
+
     pub(crate) fn is_suspended(&self) -> bool {
         self.suspended.load(Ordering::Acquire)
     }
@@ -187,11 +138,19 @@ impl Lifecycle {
         self.op.lock().await
     }
 
-    /// Close the send gate and cancel every in-flight send. Returns whether
-    /// it was already closed.
+    /// Refuse every NEW send and task, and let the ones in flight finish. The
+    /// first stage of a suspend: in-flight work drains while nothing new
+    /// starts.
+    pub(crate) fn drain(&self) {
+        self.suspended.store(true, Ordering::Release);
+    }
+
+    /// Close the send gate and cancel every in-flight send and dial. Returns
+    /// whether it was already closed (draining counts as not closed: the
+    /// cancel still happens).
     pub(crate) fn close_gate(&self) -> bool {
-        let was = self.suspended.swap(true, Ordering::AcqRel);
-        self.suspended_tx.send_replace(true);
+        let was = self.suspended_tx.send_replace(true);
+        self.suspended.store(true, Ordering::Release);
         was
     }
 
@@ -201,97 +160,69 @@ impl Lifecycle {
         self.suspended_tx.send_replace(false);
     }
 
-    /// Ask the listen loops to park (`true`) or wake (`false`).
-    pub(crate) fn request_park(&self, park: bool) {
-        self.park_tx.send_replace(park);
-    }
-
-    pub(crate) fn park_requested(&self) -> bool {
-        *self.park_tx.borrow()
-    }
-
-    /// Resolves once a park has been requested.
-    pub(crate) async fn park_signal(&self) {
-        let mut rx = self.park_tx.subscribe();
-        let _ = rx.wait_for(|park| *park).await;
-    }
-
-    /// Park a listen loop until resume. Counted while parked.
-    pub(crate) async fn park_until_woken(&self) {
-        self.listeners_parked.fetch_add(1, Ordering::AcqRel);
-        let _parked = CountGuard(&self.listeners_parked);
-        let mut rx = self.park_tx.subscribe();
-        let _ = rx.wait_for(|park| !*park).await;
-    }
-
     /// Resolves once the gate closes.
     async fn suspended_signal(&self) {
         let mut rx = self.suspended_tx.subscribe();
         let _ = rx.wait_for(|s| *s).await;
     }
 
-    /// Run a send through the gate: refused while suspended, cancelled if a
-    /// suspend lands while it runs, counted in flight either way.
-    pub(crate) async fn guard<T, F>(&self, send: F) -> Result<T, TransportError>
+    /// Run a send through the gate: `refused` while suspended, cancelled (and
+    /// `refused`) if a suspend lands while it runs, counted in flight either
+    /// way.
+    pub(crate) async fn guard<T, E, F>(&self, send: F, refused: impl Fn() -> E) -> Result<T, E>
     where
-        F: Future<Output = Result<T, TransportError>>,
+        F: Future<Output = Result<T, E>>,
     {
         if self.is_suspended() {
-            return Err(TransportError::Suspended);
+            return Err(refused());
         }
         self.sends_in_flight.fetch_add(1, Ordering::AcqRel);
         let _in_flight = CountGuard(&self.sends_in_flight);
         tokio::select! {
             biased;
-            () = self.suspended_signal() => Err(TransportError::Suspended),
+            () = self.suspended_signal() => Err(refused()),
             r = send => r,
         }
     }
 
-    /// [`Self::guard`] for a spawned task holding the lifecycle by `Arc`,
-    /// counted as an edge task rather than a send.
-    pub(crate) async fn guard_task<T, F>(self: Arc<Self>, task: F) -> Result<T, TransportError>
-    where
-        F: Future<Output = Result<T, TransportError>>,
-    {
+    /// Count a task for as long as the returned guard lives.
+    pub(crate) fn task(self: &std::sync::Arc<Self>, t: Task) -> OwnedCount {
+        self.counter(t).fetch_add(1, Ordering::AcqRel);
+        OwnedCount(std::sync::Arc::clone(self), t)
+    }
+
+    /// Run `task` counted as `t`, cancelled if the gate closes. `None` when
+    /// it was cancelled (or the gate was already closed).
+    pub(crate) async fn run_task<T>(
+        self: std::sync::Arc<Self>,
+        t: Task,
+        task: impl Future<Output = T>,
+    ) -> Option<T> {
         if self.is_suspended() {
-            return Err(TransportError::Suspended);
+            return None;
         }
-        self.edge_tasks.fetch_add(1, Ordering::AcqRel);
-        let _task = OwnedTaskGuard(Arc::clone(&self));
+        let _count = self.task(t);
         tokio::select! {
             biased;
-            () = self.suspended_signal() => Err(TransportError::Suspended),
-            r = task => r,
+            () = self.suspended_signal() => None,
+            r = task => Some(r),
         }
-    }
-
-    /// Count an edge task (an active listen loop, an announce worker) for
-    /// as long as the guard lives.
-    pub(crate) fn task(&self) -> CountGuard<'_> {
-        self.edge_tasks.fetch_add(1, Ordering::AcqRel);
-        CountGuard(&self.edge_tasks)
-    }
-
-    /// Count a listener (active or parked) for its whole life.
-    pub(crate) fn listener(&self) -> CountGuard<'_> {
-        self.listeners.fetch_add(1, Ordering::AcqRel);
-        CountGuard(&self.listeners)
     }
 
     pub(crate) fn sends_in_flight(&self) -> usize {
         self.sends_in_flight.load(Ordering::Acquire)
     }
 
-    pub(crate) fn edge_tasks(&self) -> usize {
-        self.edge_tasks.load(Ordering::Acquire)
+    pub(crate) fn dials(&self) -> usize {
+        self.dials.load(Ordering::Acquire)
     }
 
-    /// Listeners not (yet) parked.
-    pub(crate) fn listeners_unparked(&self) -> usize {
-        self.listeners
-            .load(Ordering::Acquire)
-            .saturating_sub(self.listeners_parked.load(Ordering::Acquire))
+    pub(crate) fn sessions(&self) -> usize {
+        self.sessions.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn link_tasks(&self) -> usize {
+        self.link_tasks.load(Ordering::Acquire)
     }
 }
 
@@ -313,113 +244,27 @@ where
     }
 }
 
-type SpawnFn = Box<dyn Fn() -> tokio::task::JoinHandle<()> + Send + Sync>;
-
-struct Pausable {
-    spawn: SpawnFn,
-    running: Option<tokio::task::AbortHandle>,
-}
-
-/// Background loops an `Edge` can stop on suspend and spawn
-/// again on resume: each is registered with the closure that spawns it.
-#[derive(Default)]
-pub(crate) struct PausableTasks {
-    tasks: std::sync::Mutex<Vec<Pausable>>,
-    paused: AtomicBool,
-}
-
-impl PausableTasks {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Pausable>> {
-        self.tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Spawn `spawn()` now and keep the closure to respawn it after a
-    /// pause. Returns the spawned task's handle.
-    pub(crate) fn register(
-        &self,
-        spawn: impl Fn() -> tokio::task::JoinHandle<()> + Send + Sync + 'static,
-    ) -> tokio::task::JoinHandle<()> {
-        let handle = spawn();
-        let mut tasks = self.lock();
-        if self.paused.load(Ordering::Acquire) {
-            // Registered while paused: it must not run until resume.
-            handle.abort();
-            tasks.push(Pausable {
-                spawn: Box::new(spawn),
-                running: None,
-            });
-        } else {
-            tasks.push(Pausable {
-                spawn: Box::new(spawn),
-                running: Some(handle.abort_handle()),
-            });
-        }
-        handle
-    }
-
-    /// Abort every running loop and wait (to `deadline`) for each to end.
-    /// Returns how many are still running.
-    pub(crate) async fn pause(&self, deadline: tokio::time::Instant) -> usize {
-        self.paused.store(true, Ordering::Release);
-        let handles: Vec<tokio::task::AbortHandle> = self
-            .lock()
-            .iter()
-            .filter_map(|p| p.running.clone())
-            .collect();
-        for h in &handles {
-            h.abort();
-        }
-        settle(deadline, || {
-            let done = handles.iter().all(tokio::task::AbortHandle::is_finished);
-            async move { done }
-        })
-        .await;
-        self.running()
-    }
-
-    /// Respawn every loop the pause stopped.
-    pub(crate) fn resume(&self) {
-        let mut tasks = self.lock();
-        self.paused.store(false, Ordering::Release);
-        for p in tasks.iter_mut() {
-            let stopped = p
-                .running
-                .as_ref()
-                .is_none_or(tokio::task::AbortHandle::is_finished);
-            if stopped {
-                p.running = Some((p.spawn)().abort_handle());
-            }
-        }
-    }
-
-    /// Loops running now.
-    pub(crate) fn running(&self) -> usize {
-        self.lock()
-            .iter()
-            .filter(|p| p.running.as_ref().is_some_and(|h| !h.is_finished()))
-            .count()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
 
-    #[cfg(feature = "_reticulum-module")]
-    #[tokio::test]
+    #[derive(Debug, PartialEq)]
+    struct Refused;
+
+    #[tokio::test(start_paused = true)]
     async fn a_guarded_send_is_refused_and_an_in_flight_one_cancelled() {
         let lc = Arc::new(Lifecycle::default());
         let held = {
             let lc = Arc::clone(&lc);
             tokio::spawn(async move {
-                lc.guard(async {
-                    tokio::time::sleep(Duration::from_hours(1)).await;
-                    Ok::<_, TransportError>(())
-                })
+                lc.guard(
+                    async {
+                        tokio::time::sleep(Duration::from_hours(1)).await;
+                        Ok::<_, Refused>(())
+                    },
+                    || Refused,
+                )
                 .await
             })
         };
@@ -434,38 +279,37 @@ mod tests {
             .await
             .expect("the in-flight send is cancelled, not left to run")
             .expect("join");
-        assert!(matches!(r, Err(TransportError::Suspended)), "{r:?}");
+        assert_eq!(r, Err(Refused));
         assert_eq!(lc.sends_in_flight(), 0);
-        let r = lc.guard(async { Ok::<_, TransportError>(()) }).await;
-        assert!(matches!(r, Err(TransportError::Suspended)), "{r:?}");
+        let r = lc.guard(async { Ok::<_, Refused>(()) }, || Refused).await;
+        assert_eq!(r, Err(Refused));
         assert!(lc.close_gate(), "closing twice reports it was closed");
         lc.open_gate();
+        lc.drain();
+        let r = lc.guard(async { Ok::<_, Refused>(()) }, || Refused).await;
+        assert_eq!(r, Err(Refused), "a draining gate refuses new work");
+        lc.open_gate();
         assert!(lc
-            .guard(async { Ok::<_, TransportError>(()) })
+            .guard(async { Ok::<_, Refused>(()) }, || Refused)
             .await
             .is_ok());
     }
 
-    #[tokio::test]
-    async fn paused_tasks_stop_and_come_back() {
-        let tasks = PausableTasks::default();
-        let starts = Arc::new(AtomicUsize::new(0));
-        let s = Arc::clone(&starts);
-        let _first = tasks.register(move || {
-            s.fetch_add(1, Ordering::AcqRel);
-            tokio::spawn(async {
+    #[tokio::test(start_paused = true)]
+    async fn a_counted_task_is_cancelled_by_the_gate_and_counts_to_zero() {
+        let lc = Arc::new(Lifecycle::default());
+        let t = {
+            let lc = Arc::clone(&lc);
+            tokio::spawn(lc.run_task(Task::Dial, async {
                 tokio::time::sleep(Duration::from_hours(1)).await;
-            })
-        });
-        assert_eq!(tasks.running(), 1);
-        let left = tasks
-            .pause(tokio::time::Instant::now() + Duration::from_secs(5))
-            .await;
-        assert_eq!(left, 0, "pause stops the loop");
-        tasks.resume();
-        assert_eq!(tasks.running(), 1, "resume respawns it");
-        assert_eq!(starts.load(Ordering::Acquire), 2);
-        tasks.resume();
-        assert_eq!(starts.load(Ordering::Acquire), 2, "resume is idempotent");
+            }))
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(lc.dials(), 1);
+        lc.close_gate();
+        assert_eq!(t.await.expect("join"), None, "cancelled, not finished");
+        assert_eq!(lc.dials(), 0);
+        let none = Arc::clone(&lc).run_task(Task::Dial, async {}).await;
+        assert_eq!(none, None, "refused while the gate is closed");
     }
 }

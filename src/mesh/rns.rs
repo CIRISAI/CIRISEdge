@@ -58,7 +58,7 @@ use leviculum_core::{
 };
 use leviculum_std::driver::{LinkHandle as NodeLink, ReticulumNode, ReticulumNodeBuilder};
 use leviculum_std::NodeEvent;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -769,6 +769,9 @@ struct Inner {
     /// The largest fragment cut so far, for the guard's witness.
     largest_fragment: AtomicUsize,
     stall: LinkStallGuard,
+    /// `true` while the transport is suspended: the node is stopped and the
+    /// reaper is parked (no timer runs).
+    paused: watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -965,6 +968,7 @@ impl RnsLink {
             mdu_seam: AtomicUsize::new(0),
             largest_fragment: AtomicUsize::new(0),
             stall: LinkStallGuard::default(),
+            paused: watch::Sender::new(false),
         });
         let loop_inner = Arc::clone(&inner);
         let event_task = tokio::spawn(async move {
@@ -976,8 +980,19 @@ impl RnsLink {
         let idle = config.idle_timeout;
         let reap_task = tokio::spawn(async move {
             let mut tick = tokio::time::interval(reaper_interval(idle));
+            let mut paused = reap_inner.paused.subscribe();
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    r = async { paused.wait_for(|p| *p).await.is_ok() } => {
+                        // Suspended: no timer runs until resume.
+                        if !r || paused.wait_for(|p| !*p).await.is_err() {
+                            return;
+                        }
+                        tick.reset();
+                        continue;
+                    }
+                }
                 reap_inner
                     .reap_pass(Instant::now(), idle, VANISH_GRACE)
                     .await;
@@ -1762,6 +1777,22 @@ impl LinkLayer for RnsLink {
         let id = lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id);
         id.and_then(|id| self.inner.node.link_mdu(&id))
             .map_or(0, channel_payload_mdu)
+    }
+
+    async fn suspend_transport(&self) {
+        // The reaper parks first, then the node stops: its event loop exits
+        // and every interface socket closes.
+        self.inner.paused.send_replace(true);
+        let _ = self.inner.node.stop_shared().await;
+    }
+
+    async fn resume_transport(&self) {
+        // The node keeps its identity, destinations and announce policy and
+        // rebuilds its configured interfaces (leviculum `start_shared`).
+        if self.inner.node.start_shared().await.is_err() {
+            tracing::warn!("mesh rns: the node did not restart on resume");
+        }
+        self.inner.paused.send_replace(false);
     }
 
     async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {

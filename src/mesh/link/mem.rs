@@ -69,6 +69,9 @@ struct State {
     nodes: HashMap<Dest, NodeRec>,
     links: HashMap<Key, Endpoint>,
     partitions: HashSet<(Dest, Dest)>,
+    /// Nodes whose transport is suspended: they dial, send and announce
+    /// nothing, and nothing reaches them.
+    paused: HashSet<Dest>,
     next: u64,
 }
 
@@ -355,7 +358,11 @@ impl LinkLayer for MemLink {
     async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
         let shared = &self.shared;
         let mut st = lock(&shared.state);
-        if !st.nodes.contains_key(&to.hash) || to.hash == self.dest {
+        if st.paused.contains(&self.dest) {
+            return Err(LinkError::Suspended);
+        }
+        if !st.nodes.contains_key(&to.hash) || to.hash == self.dest || st.paused.contains(&to.hash)
+        {
             return Err(LinkError::Unreachable);
         }
         if st.partitions.contains(&pair(self.dest, to.hash)) {
@@ -409,6 +416,9 @@ impl LinkLayer for MemLink {
     async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
         if bytes.len() > MAX_MESSAGE {
             return Err(LinkError::MessageTooLarge);
+        }
+        if lock(&self.shared.state).paused.contains(&self.dest) {
+            return Err(LinkError::Suspended);
         }
         if lock(&self.shared.direct).take_path_changed(self.dest) {
             return Err(LinkError::PathChanged);
@@ -480,9 +490,16 @@ impl LinkLayer for MemLink {
     async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
         let targets: Vec<mpsc::Sender<LinkEvent>> = {
             let st = lock(&self.shared.state);
+            if st.paused.contains(&self.dest) {
+                return Err(LinkError::Suspended);
+            }
             st.nodes
                 .iter()
-                .filter(|(d, _)| **d != self.dest && !st.partitions.contains(&pair(self.dest, **d)))
+                .filter(|(d, _)| {
+                    **d != self.dest
+                        && !st.partitions.contains(&pair(self.dest, **d))
+                        && !st.paused.contains(*d)
+                })
                 .map(|(_, n)| n.events.clone())
                 .collect()
         };
@@ -538,6 +555,32 @@ impl LinkLayer for MemLink {
 
     fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
         lock(&self.datagrams).take()
+    }
+
+    async fn suspend_transport(&self) {
+        // A stopped transport has no socket: every link of this node closes
+        // (the ones still in bring-up included), at both ends.
+        let keys: Vec<Key> = {
+            let mut st = lock(&self.shared.state);
+            st.paused.insert(self.dest);
+            st.links
+                .keys()
+                .filter(|k| k.0 == self.dest)
+                .copied()
+                .collect()
+        };
+        for k in keys {
+            close_key(
+                &self.shared,
+                k,
+                CloseReason::LocalClose,
+                CloseReason::PeerClosed,
+            );
+        }
+    }
+
+    async fn resume_transport(&self) {
+        lock(&self.shared.state).paused.remove(&self.dest);
     }
 }
 

@@ -176,6 +176,7 @@ fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
         row_book: None,
         lane: None,
         lane_changed: None,
+        pulse: None,
         replicate,
         tick_ms,
         store_retry_ms: 2,
@@ -2893,3 +2894,6 @@ async fn node_a_cause_is_counted_when_the_far_end_closes_first() {
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
+
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;

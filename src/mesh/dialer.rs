@@ -112,6 +112,14 @@ pub const SEEN_EVICTED: &str = "mesh_dial_seen_evicted";
 pub const SEEN_FULL: &str = "mesh_dial_seen_full";
 
 /// Consecutive failures after which a non-preferred destination is dropped.
+/// Count: an announce came due while the load ladder holds announcing off
+/// (once per episode; it goes out when the hold lifts).
+pub const HELD_ANNOUNCE: &str = "mesh_load_announce_held";
+/// Count: a stranger (a destination heard in an announce, neither preferred
+/// nor wanted) was due a dial while the load ladder holds strangers off (once
+/// per episode; it is dialled when the hold lifts).
+pub const HELD_STRANGER: &str = "mesh_load_stranger_dial_held";
+
 const GIVE_UP_AFTER: u32 = 8;
 
 /// The dialler's limits.
@@ -281,6 +289,32 @@ pub enum DialEvent {
         /// Now.
         now_ms: u64,
     },
+    /// The host backgrounded the node: every link is being closed and nothing
+    /// is dialled or announced until [`Self::Resume`]. The peer table stays;
+    /// the peers that had a link, a dial, a preference or a want are
+    /// remembered to be redialled.
+    Suspend {
+        /// Now.
+        now_ms: u64,
+    },
+    /// The host foregrounded the node: announce, and redial at once every
+    /// peer [`Self::Suspend`] remembered (preferred, wanted, or linked).
+    Resume {
+        /// Now.
+        now_ms: u64,
+    },
+    /// The load ladder's levers for the dial policy: while `announce` is
+    /// held nothing is announced; while `strangers` is held no destination
+    /// that is neither preferred nor wanted is dialled. Lifting a hold acts
+    /// at once on what it held.
+    Shed {
+        /// Hold announcing.
+        announce: bool,
+        /// Hold dialling of announced strangers.
+        strangers: bool,
+        /// Now.
+        now_ms: u64,
+    },
 }
 
 /// What the dialler asks for.
@@ -333,6 +367,9 @@ struct Peer {
     hold_until: u64,
     /// Heard announcing after `hold_until`: one dial is allowed.
     heard_after_hold: bool,
+    /// Suspend found it preferred, wanted or linked: resume redials it at
+    /// once.
+    redial: bool,
 }
 
 impl Peer {
@@ -352,6 +389,7 @@ impl Peer {
             holds: 0,
             hold_until: 0,
             heard_after_hold: false,
+            redial: false,
         }
     }
 
@@ -378,6 +416,7 @@ struct Link {
 }
 
 /// The dial policy.
+#[allow(clippy::struct_excessive_bools)] // independent switches, not a state machine
 pub struct Dialer {
     own: [u8; 16],
     cfg: DialerConfig,
@@ -391,6 +430,16 @@ pub struct Dialer {
     last_announce: Option<u64>,
     last_network: Option<u64>,
     change_pending: bool,
+    /// Suspended: no dial, no announce, no timer.
+    parked: bool,
+    /// The ladder holds announcing off.
+    shed_announce: bool,
+    /// The ladder holds stranger dials off.
+    shed_strangers: bool,
+    /// An announce came due and waits for the hold to lift (counted once).
+    announce_held: bool,
+    /// A stranger dial came due and waits for the hold to lift (counted once).
+    strangers_held: bool,
 }
 
 impl Dialer {
@@ -422,6 +471,11 @@ impl Dialer {
             last_announce: None,
             last_network: None,
             change_pending: false,
+            parked: false,
+            shed_announce: false,
+            shed_strangers: false,
+            announce_held: false,
+            strangers_held: false,
         }
     }
 
@@ -452,6 +506,7 @@ impl Dialer {
     }
 
     /// Feed one event and get the actions to run.
+    #[allow(clippy::too_many_lines)] // one arm per event
     pub fn on(&mut self, ev: DialEvent) -> Vec<DialAction> {
         let mut out = Vec::new();
         self.seq += 1;
@@ -459,7 +514,7 @@ impl Dialer {
             DialEvent::Start { now_ms } => {
                 self.now = now_ms;
                 self.started = true;
-                self.announce(&mut out);
+                self.announce_gated(&mut out);
             }
             DialEvent::Announce {
                 destination,
@@ -536,6 +591,22 @@ impl Dialer {
                 self.network_changed(&mut out);
             }
             DialEvent::Tick { now_ms } => self.now = now_ms,
+            DialEvent::Suspend { now_ms } => {
+                self.now = now_ms;
+                self.suspend();
+            }
+            DialEvent::Resume { now_ms } => {
+                self.now = now_ms;
+                self.resume(&mut out);
+            }
+            DialEvent::Shed {
+                announce,
+                strangers,
+                now_ms,
+            } => {
+                self.now = now_ms;
+                self.shed(announce, strangers, &mut out);
+            }
         }
         self.pump(&mut out);
         if let Some(at) = self.earliest_timer() {
@@ -562,6 +633,79 @@ impl Dialer {
             .saturating_mul(1u64.checked_shl(fails.min(40)).unwrap_or(u64::MAX));
         let d = shifted.min(self.cfg.redial_max_ms);
         self.jitter(d)
+    }
+
+    /// [`Self::announce`], unless the ladder holds announcing off: then the
+    /// announce is remembered (and counted once) and goes out when the hold
+    /// lifts.
+    fn announce_gated(&mut self, out: &mut Vec<DialAction>) {
+        if self.shed_announce {
+            if !self.announce_held {
+                self.announce_held = true;
+                out.push(DialAction::Count {
+                    token: HELD_ANNOUNCE,
+                });
+            }
+            return;
+        }
+        self.announce(out);
+    }
+
+    /// The host backgrounded the node. Every link is closing, so the table of
+    /// links empties here and no dial is in flight: what the peers were is
+    /// kept as `redial` for [`Self::resume`].
+    fn suspend(&mut self) {
+        self.parked = true;
+        for p in self.peers.values_mut() {
+            p.redial = p.prefer || p.wanted || p.linked > 0 || p.raw || p.in_flight;
+            p.linked = 0;
+            p.raw = false;
+            p.in_flight = false;
+        }
+        self.links.clear();
+    }
+
+    /// The host foregrounded the node: announce, and redial at once what was
+    /// remembered. Peers with no such history keep their own timers (a
+    /// stranger is not redialled just because the app came back).
+    fn resume(&mut self, out: &mut Vec<DialAction>) {
+        if !self.parked {
+            return;
+        }
+        self.parked = false;
+        self.last_network = Some(self.now);
+        if self.started {
+            self.announce_gated(out);
+        }
+        let now = self.now;
+        for (d, p) in &mut self.peers {
+            if *d == self.own || !p.redial {
+                continue;
+            }
+            p.redial = false;
+            p.fails = 0;
+            p.next_try = now;
+            p.dropped = false;
+            if p.held {
+                p.hold_until = now;
+            }
+        }
+    }
+
+    /// Set the ladder's holds. Lifting the announce hold sends the announce it
+    /// held.
+    fn shed(&mut self, announce: bool, strangers: bool, out: &mut Vec<DialAction>) {
+        self.shed_announce = announce;
+        self.shed_strangers = strangers;
+        if !announce && self.announce_held {
+            self.announce_held = false;
+            if self.started && !self.parked {
+                self.announce(out);
+            }
+        }
+        if !strangers {
+            self.strangers_held = false;
+        }
     }
 
     fn announce(&mut self, out: &mut Vec<DialAction>) {
@@ -916,6 +1060,9 @@ impl Dialer {
     }
 
     fn network_changed(&mut self, out: &mut Vec<DialAction>) {
+        if self.parked {
+            return;
+        }
         let gap = self.cfg.network_min_gap_ms;
         if self
             .last_network
@@ -925,7 +1072,7 @@ impl Dialer {
         }
         self.last_network = Some(self.now);
         if self.started {
-            self.announce(out);
+            self.announce_gated(out);
         }
         let now = self.now;
         for (d, p) in &mut self.peers {
@@ -946,11 +1093,15 @@ impl Dialer {
     }
 
     fn pump(&mut self, out: &mut Vec<DialAction>) {
+        // Suspended: nothing is announced or dialled.
+        if self.parked {
+            return;
+        }
         // Announces.
         if self.started {
             if let Some(at) = self.next_periodic {
                 if self.now >= at {
-                    self.announce(out);
+                    self.announce_gated(out);
                 }
             }
             if self.change_pending {
@@ -958,7 +1109,7 @@ impl Dialer {
                     .last_announce
                     .is_none_or(|l| self.now >= l.saturating_add(self.cfg.announce_min_gap_ms));
                 if ready {
-                    self.announce(out);
+                    self.announce_gated(out);
                 }
             }
         }
@@ -970,22 +1121,40 @@ impl Dialer {
             }
             let room = self.links.len() + in_flight < self.cfg.max_links;
             let now = self.now;
+            let shed_strangers = self.shed_strangers;
+            let ready = |d: &[u8; 16], p: &Peer| {
+                *d != self.own
+                    && !p.in_flight
+                    && !p.raw
+                    && !p.dropped
+                    && (!p.held || p.heard_after_hold)
+                    && p.linked == 0
+                    && p.next_try <= now
+            };
             let pick = self
                 .peers
                 .iter()
-                .filter(|(d, p)| {
-                    **d != self.own
-                        && !p.in_flight
-                        && !p.raw
-                        && !p.dropped
-                        && (!p.held || p.heard_after_hold)
-                        && p.linked == 0
-                        && p.next_try <= now
-                        && (p.class() < 2 || room)
-                })
+                .filter(|(d, p)| ready(d, p) && (p.class() < 2 || (room && !shed_strangers)))
                 .min_by_key(|(d, p)| (p.class(), p.req_seq, **d))
                 .map(|(d, _)| *d);
-            let Some(d) = pick else { break };
+            let stranger_due = pick.is_none()
+                && shed_strangers
+                && room
+                && self
+                    .peers
+                    .iter()
+                    .any(|(d, p)| ready(d, p) && p.class() == 2);
+            let Some(d) = pick else {
+                // A stranger was due and only the ladder's hold kept it back:
+                // counted once per episode.
+                if stranger_due && !self.strangers_held {
+                    self.strangers_held = true;
+                    out.push(DialAction::Count {
+                        token: HELD_STRANGER,
+                    });
+                }
+                break;
+            };
             if let Some(p) = self.peers.get_mut(&d) {
                 p.in_flight = true;
                 // One dial per announce heard after the delay.
@@ -1015,6 +1184,9 @@ impl Dialer {
     }
 
     fn earliest_timer(&self) -> Option<u64> {
+        if self.parked {
+            return None;
+        }
         let mut at: Option<u64> = None;
         let mut note = |t: u64| at = Some(at.map_or(t, |a| a.min(t)));
         if self.started {

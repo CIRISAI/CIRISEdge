@@ -34,6 +34,10 @@
 //!    mutex taken for a few statements.
 //! 6. **Shutdown is bounded.** [`MeshHandle::shutdown`] signals every task,
 //!    waits up to the deadline, then aborts what is left.
+//! 7. **Suspend is not shutdown.** [`MeshHandle::suspend`] stops every dial,
+//!    round and link and the transport, and keeps the session in memory;
+//!    [`MeshHandle::resume`] brings it back. [`MeshHandle::set_load_pressure`]
+//!    sheds by the load ladder's tier. See `node/lifecycle.rs`.
 //!
 //! The Reticulum keys are not reachable through [`LinkLayer`], so the pinned
 //! check compares the row id, the transit key and the layer's own destination
@@ -42,6 +46,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -56,7 +61,7 @@ use super::bulk::{BulkBook, Lane, BULK_STATEMENT_KIND, BULK_STATEMENT_V1};
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
     accord_frames_to_send_first, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
-    PeerChannels, RowBook,
+    DriverPulse, PeerChannels, RowBook,
 };
 use super::frame::{
     Frame, SealedScope, Status, MAX_HELLO_LEN, MAX_HELLO_STATEMENTS, RECIPIENT_LEN,
@@ -74,6 +79,9 @@ use super::peer::{
 };
 use super::peer::{PlaneClaims, ShapeCmd, ShapeToLink, PLANE_MEDIA};
 use super::planes::{MediaTable, MediaVerdict};
+use super::pressure::{
+    GuardedLayer, TOKEN_BULK_DIAL_HELD, TOKEN_DIAL_ABANDONED, TOKEN_LINK_CLOSED_SUSPENDED,
+};
 use super::replicate::{LanePolicy, PeerSession};
 use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
@@ -115,6 +123,7 @@ use crate::store_port::{
     ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId,
     StorePort,
 };
+use crate::transport::lifecycle::{Lifecycle, Task};
 
 /// Count: a frame for replication was dropped because its task is behind.
 pub const TOKEN_REPL_BACKLOG: &str = "mesh_node_repl_backlog";
@@ -687,6 +696,8 @@ struct Shared {
     links_out: mpsc::Sender<LinkOut>,
     links_rx: Mutex<Option<mpsc::Receiver<LinkOut>>>,
     dial_tx: mpsc::UnboundedSender<DialEvent>,
+    /// The suspend gate, the kick, the load ladder and what they share.
+    life: LifeState,
     shutdown_tx: watch::Sender<bool>,
     inner: Mutex<Inner>,
     handles: Mutex<Vec<JoinHandle<()>>>,
@@ -759,6 +770,9 @@ impl Shared {
         let _ = self.dial_tx.send(ev);
     }
 }
+
+mod lifecycle;
+use lifecycle::{ladder_tick, tick_unless_quiet, LifeState};
 
 /// The runtime. Start one with [`Mesh::start`].
 #[derive(Debug, Clone, Copy)]
@@ -895,6 +909,12 @@ impl Mesh {
             plain_hello: announced,
         });
         let events = layer.take_events().ok_or(MeshError::EventsTaken)?;
+        // Everything the node asks of the layer goes through the suspend gate.
+        let gate = Arc::new(Lifecycle::default());
+        let layer: Arc<dyn LinkLayer> = Arc::new(GuardedLayer {
+            inner: layer,
+            life: Arc::clone(&gate),
+        });
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (dial_tx, dial_rx) = mpsc::unbounded_channel();
@@ -1022,6 +1042,7 @@ impl Mesh {
             links_out,
             links_rx: Mutex::new(Some(links_rx)),
             dial_tx,
+            life: LifeState::new(gate, clock.clone()),
             shutdown_tx,
             inner: Mutex::new(Inner {
                 links: HashMap::new(),
@@ -1135,12 +1156,13 @@ impl Mesh {
                 let _ = sh.call.set(Arc::new(cw));
                 // A call whose start waited for the store asks again.
                 let (sh2, mut sd2) = (Arc::clone(&sh), shutdown_rx.clone());
+                let mut quiet = sh.life.quiet.subscribe();
                 sh.spawn(async move {
                     let mut tick = tokio::time::interval(CALL_RETRY);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         tokio::select! {
-                            _ = tick.tick() => {
+                            () = tick_unless_quiet(&mut tick, &mut quiet) => {
                                 if let Some(c) = sh2.call.get() {
                                     c.retry_pending().await;
                                 }
@@ -1202,12 +1224,13 @@ impl Mesh {
         // HOOKUP rooms: expiry sweeps and mint-due events, once a second.
         if let Some(r) = sh.rooms.clone() {
             let (sh2, mut sd) = (Arc::clone(&sh), shutdown_rx.clone());
+            let mut quiet = sh.life.quiet.subscribe();
             sh.spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
-                        _ = tick.tick() => match r.on_tick(sh2.clock.now_ms()).await {
+                        () = tick_unless_quiet(&mut tick, &mut quiet) => match r.on_tick(sh2.clock.now_ms()).await {
                             Ok(events) => {
                                 for e in events {
                                     if sh2.rooms_tx.try_send(e).is_err() {
@@ -1257,6 +1280,13 @@ impl Mesh {
                                 let sh3 = Arc::clone(&sh2);
                                 if sh2.is_shutdown() {
                                     sh2.rec.count(TOKEN_LINK_DROPPED, Scope::Node);
+                                } else if sh2.life.is_quiet() {
+                                    // Suspended: nothing new comes up. The
+                                    // peer dials again after resume (a wait).
+                                    sh2.rec.count(TOKEN_LINK_CLOSED_SUSPENDED, Scope::Node);
+                                    let layer = Arc::clone(&sh2.layer);
+                                    let link = up.link;
+                                    sh2.spawn(async move { layer.close(link).await });
                                 } else {
                                     sh2.spawn(link_task(sh3, up));
                                 }
@@ -1322,6 +1352,7 @@ async fn dial_loop(
 ) {
     let mut ticker = tokio::time::interval(Duration::from_millis(DIAL_TICK_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut quiet = sh.life.quiet.subscribe();
     // Rule 9 of the dial policy: after a store change the held destinations
     // are looked up again, at most once per `HELD_RECHECK_MS`.
     let mut store_changed = sh.changed.subscribe();
@@ -1347,7 +1378,18 @@ async fn dial_loop(
                         DialEvent::LinkAttributed { link, .. } => Some(*link),
                         _ => None,
                     };
+                    let parks = match &ev {
+                        DialEvent::Suspend { .. } => Some(true),
+                        DialEvent::Resume { .. } => Some(false),
+                        _ => None,
+                    };
                     let acts = dialer.on(ev);
+                    if let Some(parked) = parks {
+                        sh.life.dial_parked.store(parked, Ordering::Release);
+                        // Held destinations are looked up again after a
+                        // resume, whatever came in while we slept.
+                        recheck_due |= !parked;
+                    }
                     if let Some(l) = attributed {
                         // The verdict for the link just attributed: kept unless
                         // the policy ordered this very link closed.
@@ -1376,8 +1418,9 @@ async fn dial_loop(
                     now_ms: sh.clock.now_ms(),
                 }),
             },
-            _ = ticker.tick() => {
+            () = tick_unless_quiet(&mut ticker, &mut quiet) => {
                 sh.rec.sweep();
+                ladder_tick(&sh);
                 // HOOKUP hidden: keys whose overlap ended retire.
                 if let Some(h) = &sh.hidden {
                     let now = sh.clock.now_ms();
@@ -1427,8 +1470,17 @@ async fn dial_loop(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(destination, tokio::time::Instant::now());
                     let sh2 = Arc::clone(&sh);
+                    let gate = Arc::clone(&sh.life.gate);
                     sh.spawn(async move {
-                        let result = dial_keyed(&sh2, destination).await;
+                        let Some(result) = gate
+                            .run_task(Task::Dial, dial_keyed(&sh2, destination))
+                            .await
+                        else {
+                            // Suspended while it ran: abandoned, not failed.
+                            // The dial policy is parked and forgets it.
+                            sh2.rec.count(TOKEN_DIAL_ABANDONED, Scope::Node);
+                            return;
+                        };
                         let ok = result.is_ok();
                         if let Err(e) = &result {
                             sh2.rec.count(TOKEN_DIAL_FAILED, Scope::Node);
@@ -2505,9 +2557,10 @@ fn media_fallback_if_needed(sh: &Arc<Shared>, dest: [u8; 16]) {
 async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(MEDIA_KEEP_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut quiet = sh.life.quiet.subscribe();
     loop {
         tokio::select! {
-            _ = tick.tick() => {}
+            () = tick_unless_quiet(&mut tick, &mut quiet) => {}
             () = wait_true(&mut shutdown) => return,
         }
         let now = tokio::time::Instant::now();
@@ -2605,6 +2658,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 .collect();
             st.bulk_dests.retain(|d| live.contains(d));
             let bulk_dests = st.bulk_dests.clone();
+            let bulk_held = sh.life.bulk_held.load(Ordering::Acquire);
             for d in &bulk_dests {
                 if *d == own
                     || own > *d
@@ -2613,6 +2667,15 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     || st.no_media.contains_key(d)
                     || st.fails.get(d).is_some_and(|(_, at)| *at > now)
                 {
+                    continue;
+                }
+                if bulk_held {
+                    // The ladder's top tier holds new bulk-plane dials: a
+                    // wait, asked again on the next pass, counted once per
+                    // episode.
+                    if !sh.life.bulk_held_counted.swap(true, Ordering::AcqRel) {
+                        sh.rec.count(TOKEN_BULK_DIAL_HELD, Scope::Node);
+                    }
                     continue;
                 }
                 st.dialling.insert(*d, now);
@@ -3319,6 +3382,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
 /// One keyed link, from hand-up to close.
 #[allow(clippy::too_many_lines)] // one select loop with its set-up
 async fn link_task(sh: Arc<Shared>, up: LinkUp) {
+    let _counted = sh.life.gate.task(Task::Link);
     if up.plane == PLANE_MEDIA {
         media_link_task(sh, up).await;
         return;
@@ -3672,6 +3736,11 @@ fn spawn_session(
     lane: Lane,
 ) {
     let bulk = lane == Lane::Bulk;
+    if sh.life.is_quiet() {
+        // Suspended: no round starts. The peer's session is kept for resume.
+        sh.rec.count(TOKEN_REPL_SKIPPED, Scope::Peer(peer));
+        return;
+    }
     let resume = if bulk {
         sh.bulk_sessions
             .lock()
@@ -3689,7 +3758,11 @@ fn spawn_session(
         Scope::Peer(peer.clone()),
     );
     let sh2 = Arc::clone(sh);
+    // Counted from now, not from when the task first runs: a suspend that
+    // lands between sees it.
+    let counted = sh.life.gate.task(Task::Session);
     sh.spawn(async move {
+        let _counted = counted;
         let ch = PeerChannels {
             peer: peer.clone(),
             frames_in,
@@ -3702,6 +3775,11 @@ fn spawn_session(
             dcfg.link_rate = Some(sh2.link_rate_tx(link).subscribe());
         }
         dcfg.row_book = Some(Arc::clone(&sh2.row_book));
+        // The node's kick (one per resume) and the ladder's page cap.
+        dcfg.pulse = Some(DriverPulse {
+            kick: sh2.life.kick.subscribe(),
+            page_cap: Arc::clone(&sh2.life.page_cap),
+        });
         if sh2.bulk_repl {
             let (book, p) = (Arc::clone(&sh2.bulk), peer.clone());
             dcfg.lane = Some(LanePolicy {

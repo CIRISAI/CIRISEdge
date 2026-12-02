@@ -624,9 +624,22 @@ impl LoadLadder {
 #[derive(Debug)]
 pub struct SharedLadder {
     t0: std::time::Instant,
+    /// The node's own clock, when it has one: the ladder's leases and
+    /// cooldowns then run on it (a test clock, or the runtime's).
+    time: Option<TimeFn>,
     inner: std::sync::Mutex<(LoadLadder, EdgeLoadSignals, u64)>,
     /// The node's telemetry, once attached, and how far its ledger has read.
     telemetry: std::sync::OnceLock<Arc<crate::telemetry::EdgeTelemetry>>,
+}
+
+/// A millisecond clock, for a ladder that runs on its node's time.
+#[derive(Clone)]
+pub struct TimeFn(pub Arc<dyn Fn() -> u64 + Send + Sync>);
+
+impl std::fmt::Debug for TimeFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TimeFn")
+    }
 }
 
 impl Default for SharedLadder {
@@ -641,9 +654,18 @@ impl SharedLadder {
     pub fn new(cfg: LadderConfig) -> Self {
         Self {
             t0: std::time::Instant::now(),
+            time: None,
             inner: std::sync::Mutex::new((LoadLadder::new(cfg), EdgeLoadSignals::default(), 0)),
             telemetry: std::sync::OnceLock::new(),
         }
+    }
+
+    /// A shared ladder at tier 0 whose lease and cooldowns run on `time`.
+    #[must_use]
+    pub fn with_time(cfg: LadderConfig, time: TimeFn) -> Self {
+        let mut l = Self::new(cfg);
+        l.time = Some(time);
+        l
     }
 
     /// Book every tier change, the tier and the pressure into `telemetry`.
@@ -663,7 +685,10 @@ impl SharedLadder {
     }
 
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+        match &self.time {
+            Some(t) => (t.0)(),
+            None => u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, (LoadLadder, EdgeLoadSignals, u64)> {

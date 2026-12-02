@@ -180,6 +180,7 @@ fn cfg(s: &N, layer: Arc<dyn LinkLayer>) -> MeshConfig {
             row_book: None,
             lane: None,
             lane_changed: None,
+            pulse: None,
             replicate: ReplicateConfig {
                 readvertise_ms: 200,
                 want_timeout_ms: 300,
