@@ -215,12 +215,72 @@ struct KeyframeOwed {
     fired_at: Option<u64>,
 }
 
+/// What one own stream sent. Kept after the stream ends until pruned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxStreamStat {
+    /// Chunks sealed.
+    pub chunks: u64,
+    /// Media bytes of the frames handed in (before cutting and sealing).
+    pub bytes: u64,
+    /// Frames sealed.
+    pub frames: u64,
+    /// Frames dropped at the source because they were past their deadline.
+    pub skipped: u64,
+    /// Keyframe requests made to the encoder.
+    pub keyframes_wanted: u64,
+    /// The layer class of the last frame.
+    pub codec: Option<CodecClass>,
+    /// The highest layer cell sent.
+    pub top_layer: Layer,
+    /// The epoch of the last chunk.
+    pub epoch: u64,
+    /// The capture time of the first and of the last frame sealed.
+    pub capture_ms: Option<(u64, u64)>,
+    /// When the stream started, on the call clock.
+    pub since_ms: u64,
+    /// When it ended, on the call clock.
+    pub ended_at_ms: Option<u64>,
+}
+
+impl TxStreamStat {
+    /// One frame of `chunks` chunks sealed under `epoch`.
+    fn note_sent(&mut self, epoch: u64, chunks: u64, frame: &MediaFrame) {
+        self.chunks += chunks;
+        self.bytes += u64::try_from(frame.bytes.len()).unwrap_or(u64::MAX);
+        self.frames += 1;
+        self.codec = Some(frame.codec);
+        self.epoch = epoch;
+        let rank = |l: &Layer| (l.spatial, l.temporal, l.quality);
+        if rank(&frame.layer) > rank(&self.top_layer) {
+            self.top_layer = frame.layer;
+        }
+        self.capture_ms = Some(match self.capture_ms {
+            None => (frame.capture_ms, frame.capture_ms),
+            Some((first, last)) => (first.min(frame.capture_ms), last.max(frame.capture_ms)),
+        });
+    }
+
+    /// Frames per second times 100, read off capture time, once there are two
+    /// frames.
+    pub fn fps_x100(&self) -> u32 {
+        let Some((first, last)) = self.capture_ms else {
+            return 0;
+        };
+        let span = last.saturating_sub(first);
+        if self.frames < 2 || span == 0 {
+            return 0;
+        }
+        u32::try_from((self.frames - 1).saturating_mul(100_000) / span).unwrap_or(u32::MAX)
+    }
+}
+
 /// The sending side of a call's own streams.
 #[derive(Default)]
 pub struct Sender {
     streams: HashMap<StreamId, OwnStream>,
     keyframes: HashMap<StreamId, KeyframeOwed>,
     counts: BTreeMap<&'static str, u64>,
+    stats: HashMap<StreamId, TxStreamStat>,
 }
 
 impl Sender {
@@ -243,13 +303,63 @@ impl Sender {
         &self.counts
     }
 
-    /// Start publishing `own`.
+    /// Start publishing `own`, at `now_ms` on the call clock.
     pub fn add_stream(&mut self, own: OwnStream) -> Result<(), SendError> {
         if !self.streams.contains_key(&own.stream) && self.streams.len() >= MAX_OWN_STREAMS {
             return Err(SendError::TooManyStreams);
         }
         self.streams.insert(own.stream, own);
         Ok(())
+    }
+
+    /// Start counting what `stream` sends, from `now_ms`.
+    pub fn start_stats(&mut self, stream: StreamId, epoch: u64, now_ms: u64) {
+        if self.stats.len() < MAX_OWN_STREAMS * 8 {
+            self.stats.insert(
+                stream,
+                TxStreamStat {
+                    chunks: 0,
+                    bytes: 0,
+                    frames: 0,
+                    skipped: 0,
+                    keyframes_wanted: 0,
+                    codec: None,
+                    top_layer: Layer::BASE,
+                    epoch,
+                    capture_ms: None,
+                    since_ms: now_ms,
+                    ended_at_ms: None,
+                },
+            );
+        }
+    }
+
+    /// `stream` ended at `now_ms`: its counters stay until pruned.
+    pub fn note_ended(&mut self, stream: StreamId, now_ms: u64) {
+        if let Some(st) = self.stats.get_mut(&stream) {
+            st.ended_at_ms.get_or_insert(now_ms);
+        }
+    }
+
+    /// A keyframe was asked of the encoder for `stream`.
+    pub fn note_keyframe(&mut self, stream: StreamId) {
+        if let Some(st) = self.stats.get_mut(&stream) {
+            st.keyframes_wanted += 1;
+        }
+    }
+
+    /// What each own stream sent.
+    pub fn stream_stats(&self) -> impl Iterator<Item = (StreamId, &TxStreamStat)> {
+        self.stats.iter().map(|(s, st)| (*s, st))
+    }
+
+    /// Forget the counters of streams that ended `keep_ms` or more before
+    /// `now_ms`.
+    pub fn prune_stats(&mut self, now_ms: u64, keep_ms: u64) {
+        self.stats.retain(|_, st| {
+            st.ended_at_ms
+                .is_none_or(|at| now_ms.saturating_sub(at) < keep_ms)
+        });
     }
 
     /// Stop publishing `stream`.
@@ -292,6 +402,7 @@ impl Sender {
     /// when the key could not seal all of its chunks; either way no chunk number
     /// is used. A frame already past its deadline is dropped, counted, and also
     /// takes no number.
+    #[allow(clippy::too_many_lines)] // cut, seal, sign, then move the state, in order
     pub fn push(
         &mut self,
         now_ms: u64,
@@ -324,6 +435,9 @@ impl Sender {
         let stale = now_ms >= deadline_ms;
         if stale {
             self.bump("call_unit_stale");
+            if let Some(st) = self.stats.get_mut(&stream) {
+                st.skipped += 1;
+            }
             return Ok(Vec::new());
         }
         let Some(own) = self.streams.get(&stream) else {
@@ -385,6 +499,9 @@ impl Sender {
             });
         }
         // Everything sealed: now the state moves.
+        if let Some(st) = self.stats.get_mut(&stream) {
+            st.note_sent(own.epoch, n, frame);
+        }
         if let Some(own) = self.streams.get_mut(&stream) {
             own.next_seq += n;
             if framed
