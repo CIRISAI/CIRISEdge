@@ -26,8 +26,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_park_full` | `src/store_port/persist/blobs.rs` |
 | `blob_part_over_declared` | `src/store_port/persist/blobs.rs` |
 | `blob_piece` | `src/blob/wire.rs` |
+| `blob_plane_room_unresolved` | `src/store_port/persist/blobs.rs` |
 | `blob_plane_rows` | `src/store_port/persist/blobs.rs` |
 | `blob_plane_store` | `src/store_port/persist/blobs.rs` |
+| `blob_plane_waiting` | `src/store_port/persist/blobs.rs` |
 | `blob_pull_adopt_retry` | `src/blob/pull.rs` |
 | `blob_pull_bad_total` | `src/blob/pull.rs` |
 | `blob_pull_busy` | `src/blob/pull.rs` |
@@ -608,4 +610,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-599 tokens.
+601 tokens.
