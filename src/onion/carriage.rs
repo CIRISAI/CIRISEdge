@@ -2,7 +2,7 @@
 //! the message `"CONP" ‖ packet` inside the cells of a shaped link (ruling of
 //! 2026-11-30 §2: "carriage `"CONP" ‖ packet` inside `SHPF`"). An unshaped
 //! link carries no onion packet, and the tier carries rows only: never a
-//! stream, a call or A/V, and never a file over 64 KiB.
+//! stream, a call or A/V, and never a file over 16 KiB.
 //!
 //! **The byte budget, exactly.** One frame is [`ONION_FRAME_LEN`] = 15,300
 //! bytes (4 of magic, 15,296 of packet). A shaped cell is
@@ -20,7 +20,7 @@
 //! size rides in one packet. Splitting a larger payload over several packets
 //! is not specified in binary anywhere, so this module refuses it
 //! ([`tokens::BODY_TOO_LARGE`]) rather than inventing a form; a file over
-//! 64 KiB by its whole size is refused by its own name
+//! 16 KiB by its whole size is refused by its own name
 //! ([`tokens::FILE_TOO_LARGE`]) whatever else holds.
 //!
 //! **The lane.** Edge's choice, not the specification's: an onion frame rides
@@ -38,8 +38,9 @@ use crate::mesh::shape::{CellLane, MAX_SHAPED_MESSAGE, SEAL_OVERHEAD, SHAPED_CEL
 pub const ONION_LANE: CellLane = CellLane::Sync;
 
 /// The largest file, by its whole size, a shaped link (and so the tier)
-/// carries: 64 KiB.
-pub const MAX_SHAPED_FILE: usize = 64 * 1024;
+/// carries: 16 KiB, the shaped link's own bound
+/// ([`crate::mesh::shape::MAX_SHAPED_FILE_BYTES`]).
+pub const MAX_SHAPED_FILE: usize = 16 * 1024;
 
 /// Segment payload of the first cell of a message that needs more than one.
 const FIRST_PIECE: usize = cell_capacity(SHAPED_CELL_BYTES) - 8;
@@ -83,7 +84,7 @@ pub enum Carry {
 ///
 /// # Errors
 /// [`tokens::ANONYMOUS_NO_MEDIA`] for a stream or a call;
-/// [`tokens::FILE_TOO_LARGE`] for a file over 64 KiB by its whole size;
+/// [`tokens::FILE_TOO_LARGE`] for a file over 16 KiB by its whole size;
 /// [`tokens::BODY_TOO_LARGE`] for anything over one body.
 pub const fn may_carry(what: Carry) -> Result<(), &'static str> {
     match what {

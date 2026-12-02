@@ -262,6 +262,23 @@ impl LayerLimits {
 /// raw links (1,024), unattributed links (512) and a margin of 64.
 pub const DEFAULT_LAYER_MAX_LINKS: usize = 64 + 1_024 + 512 + 64;
 
+/// What [`RnsConfig::with_seat_bootstrap`] did. Counts only: no address.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeatBootstrap {
+    /// TCP client interfaces added.
+    pub tcp: usize,
+    /// UDP interfaces added.
+    pub udp: usize,
+    /// Hints whose host did not resolve.
+    pub unresolved: usize,
+    /// Hints of other kinds, skipped, by kind name.
+    pub skipped: std::collections::BTreeMap<&'static str, u32>,
+    /// The store answered with no hints (before genesis): counted once here.
+    pub empty: bool,
+    /// The store could not answer.
+    pub unavailable: bool,
+}
+
 impl RnsConfig {
     /// Every interface the node runs, in order: the `listen` servers, the
     /// `bootstrap` clients, then `interfaces`.
@@ -283,6 +300,88 @@ impl RnsConfig {
         }));
         v.extend(self.interfaces.iter().cloned());
         v
+    }
+
+    /// Add the genesis seats' dial hints beside what the host configured: a TCP
+    /// client interface per resolved TCP address and a UDP one per resolved UDP
+    /// address. An address the host already configured is not added twice, so
+    /// the host's own entry wins and works alone. Returns how many of each were
+    /// added.
+    pub fn add_seat_addrs(&mut self, tcp: &[SocketAddr], udp: &[SocketAddr]) -> (usize, usize) {
+        let (mut added_tcp, mut added_udp) = (0, 0);
+        for a in tcp {
+            let held = self.bootstrap.contains(a)
+                || self
+                    .interfaces
+                    .iter()
+                    .any(|i| matches!(i, InterfaceConfig::TcpClient { target, .. } if target == a));
+            if !held {
+                self.bootstrap.push(*a);
+                added_tcp += 1;
+            }
+        }
+        for a in udp {
+            let held = self
+                .interfaces
+                .iter()
+                .any(|i| matches!(i, InterfaceConfig::Udp { forward, .. } if forward == a));
+            if !held {
+                let listen = if a.is_ipv4() {
+                    SocketAddr::from(([0, 0, 0, 0], 0))
+                } else {
+                    SocketAddr::from(([0u16; 8], 0))
+                };
+                self.interfaces.push(InterfaceConfig::Udp {
+                    listen,
+                    forward: *a,
+                });
+                added_udp += 1;
+            }
+        }
+        (added_tcp, added_udp)
+    }
+
+    /// Ask the store for the genesis seats' dial hints and add them beside the
+    /// host's own interfaces. A store before genesis, or one that cannot
+    /// answer, adds nothing and the node starts as the host configured it.
+    /// No address is logged or named in the result.
+    pub async fn with_seat_bootstrap(
+        mut self,
+        store: &dyn crate::store_port::StorePort,
+    ) -> (Self, SeatBootstrap) {
+        use crate::store_port::BootstrapKind;
+        let mut out = SeatBootstrap::default();
+        let Ok(answer) = store.bootstrap_hints().await else {
+            out.unavailable = true;
+            tracing::info!("seat bootstrap: the store could not answer");
+            return (self, out);
+        };
+        out.skipped = answer.skipped;
+        if answer.hints.is_empty() {
+            out.empty = true;
+            tracing::info!("seat bootstrap: no seat hints (a store before genesis)");
+            return (self, out);
+        }
+        let (mut tcp, mut udp) = (Vec::new(), Vec::new());
+        for h in &answer.hints {
+            match tokio::net::lookup_host((h.host.as_str(), h.port)).await {
+                Ok(mut it) => match it.next() {
+                    Some(a) if h.kind == BootstrapKind::Tcp => tcp.push(a),
+                    Some(a) => udp.push(a),
+                    None => out.unresolved += 1,
+                },
+                Err(_) => out.unresolved += 1,
+            }
+        }
+        (out.tcp, out.udp) = self.add_seat_addrs(&tcp, &udp);
+        tracing::info!(
+            tcp = out.tcp,
+            udp = out.udp,
+            unresolved = out.unresolved,
+            skipped = out.skipped.values().sum::<u32>(),
+            "seat bootstrap applied"
+        );
+        (self, out)
     }
 
     /// A config with the defaults: no interfaces, a 5-minute idle timeout, a

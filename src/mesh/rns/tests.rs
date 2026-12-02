@@ -1875,3 +1875,63 @@ fn a_dotted_application_name_and_its_split_form_name_one_destination() {
         )
     );
 }
+
+/// Would catch seat hints that never become interfaces: a store programmed with
+/// two seats' TCP hints and one UDP hint adds a TCP client per TCP hint and a
+/// UDP interface for the UDP one, beside the host's own bootstrap, which is
+/// kept and not doubled; the kinds the layer cannot dial are only counted.
+#[tokio::test]
+async fn seat_hints_become_interfaces_beside_the_host_bootstrap() {
+    use crate::store_port::{mem::MemStore, BootstrapHint, BootstrapHints, BootstrapKind, PeerRef};
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.bootstrap = vec![lo(7001)];
+    let hint = |seat: &str, kind, port| BootstrapHint {
+        seat: PeerRef::new(seat),
+        kind,
+        host: "127.0.0.1".to_owned(),
+        port,
+    };
+    let store = MemStore::new(crate::store_port::mem::IdRule::Sha256);
+    store.set_bootstrap_hints(BootstrapHints {
+        hints: vec![
+            hint("seat-a", BootstrapKind::Tcp, 7001),
+            hint("seat-b", BootstrapKind::Tcp, 7002),
+            hint("seat-c", BootstrapKind::Tcp, 7003),
+            hint("seat-c", BootstrapKind::Udp, 7004),
+        ],
+        skipped: std::iter::once(("ble", 1)).collect(),
+    });
+    let (c, got) = c.with_seat_bootstrap(&store).await;
+    // 7001 is the host's already; 7002 and 7003 are added.
+    assert_eq!((got.tcp, got.udp, got.unresolved), (2, 1, 0));
+    assert_eq!(got.skipped.get("ble"), Some(&1));
+    assert_eq!(c.bootstrap, vec![lo(7001), lo(7002), lo(7003)]);
+    let all = c.all_interfaces();
+    assert_eq!(
+        all.iter().map(InterfaceConfig::kind).collect::<Vec<_>>(),
+        vec!["tcp_client", "tcp_client", "tcp_client", "udp"]
+    );
+    assert!(all
+        .iter()
+        .any(|i| matches!(i, InterfaceConfig::Udp { forward, .. } if *forward == lo(7004))));
+}
+
+/// Would catch a node that cannot start before genesis: an empty answer, or a
+/// store that cannot answer, adds no interface and leaves the host's own.
+#[tokio::test]
+async fn an_empty_seat_answer_adds_nothing_and_the_host_config_stands() {
+    use crate::store_port::{mem::MemStore, PortError};
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.bootstrap = vec![lo(7001)];
+    let store = MemStore::new(crate::store_port::mem::IdRule::Sha256);
+    let (c, got) = c.with_seat_bootstrap(&store).await;
+    assert!(got.empty && !got.unavailable);
+    assert_eq!((got.tcp, got.udp), (0, 0));
+    assert_eq!(c.all_interfaces().len(), 1);
+    store.set_bootstrap_hints_error(PortError::Unavailable("x".into()));
+    let (c, got) = c.with_seat_bootstrap(&store).await;
+    assert!(got.unavailable && !got.empty);
+    assert_eq!(c.all_interfaces().len(), 1);
+}

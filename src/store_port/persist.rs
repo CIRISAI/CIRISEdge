@@ -66,10 +66,10 @@ use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 
 use super::{
     AccordItem as PortAccordItem, AccordSet as PortAccordSet, AdoptItem, AdoptOutcome, Audience,
-    BlobId, BlobWriter, ChunkEntry, Cursor, FeedItem, Holders, MayReceive, MayServe, MayShow,
-    NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, Page, PeerRef, PlanStep, PortError, Published,
-    PutOutcome, ReadAnswer, RefusalName, RoomMember, RouteAnswer, RouteWait, RowId, Statement,
-    StatementId, StorePort, WaitKind, WriteOutcome,
+    BlobId, BlobWriter, BootstrapHint, BootstrapHints, BootstrapKind, ChunkEntry, Cursor, FeedItem,
+    Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, Page,
+    PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember,
+    RouteAnswer, RouteWait, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// The most statements the engine serves in one page, less one, so a page
@@ -1372,6 +1372,57 @@ impl StorePort for PersistStore {
         statements: &[Arc<[u8]>],
     ) -> Result<PutOutcome, PortError> {
         self.apply_object_impl(from, statements).await
+    }
+
+    async fn bootstrap_hints(&self) -> Result<BootstrapHints, PortError> {
+        use ciris_verify_core::edition2::fedcode::Hint;
+        let seats = self
+            .engine
+            .canonical_bootstrap_hints()
+            .await
+            .map_err(|e| PortError::Unavailable(format!("bootstrap_hints: {e}")))?;
+        let mut out = BootstrapHints::default();
+        for (seat, hint) in seats {
+            let (kind, host, port) = match hint {
+                Hint::Tcp { host, port } => (BootstrapKind::Tcp, host, port),
+                Hint::Udp { host, port } => (BootstrapKind::Udp, host, port),
+                Hint::Auto { .. } => {
+                    *out.skipped.entry("auto").or_insert(0) += 1;
+                    continue;
+                }
+                Hint::RNode { .. } => {
+                    *out.skipped.entry("rnode").or_insert(0) += 1;
+                    continue;
+                }
+                Hint::Http { .. } => {
+                    *out.skipped.entry("http").or_insert(0) += 1;
+                    continue;
+                }
+                Hint::I2p { .. } => {
+                    *out.skipped.entry("i2p").or_insert(0) += 1;
+                    continue;
+                }
+                Hint::Kiss { .. } => {
+                    *out.skipped.entry("kiss").or_insert(0) += 1;
+                    continue;
+                }
+                Hint::Ble => {
+                    *out.skipped.entry("ble").or_insert(0) += 1;
+                    continue;
+                }
+                _ => {
+                    *out.skipped.entry("other").or_insert(0) += 1;
+                    continue;
+                }
+            };
+            out.hints.push(BootstrapHint {
+                seat: PeerRef::new(&seat),
+                kind,
+                host,
+                port,
+            });
+        }
+        Ok(out)
     }
 
     async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError> {

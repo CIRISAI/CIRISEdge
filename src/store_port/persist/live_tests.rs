@@ -2123,3 +2123,21 @@ async fn store_port_live_the_room_state_store_keeps_namespaces_apart_and_orders_
     assert_eq!(reserved.0, "sealed_kv_invalid_namespace");
     assert!(!reserved.0.contains("rooms-state"), "no path in the text");
 }
+
+/// Would catch an adapter that does not read the baked genesis' seats: a store
+/// that bakes the fixture genesis answers its seats' TCP hints by seat, and a
+/// store before genesis answers empty.
+#[tokio::test]
+async fn store_port_live_bootstrap_hints_are_the_genesis_seats_and_empty_before_it() {
+    use crate::store_port::BootstrapKind;
+    let live = open(0x7b).await;
+    let got = live.store.bootstrap_hints().await.expect("answers");
+    assert!(!got.hints.is_empty(), "the baked genesis has seat hints");
+    assert!(got
+        .hints
+        .iter()
+        .all(|h| h.kind == BootstrapKind::Tcp && h.port == 4242 && !h.host.is_empty()));
+    let pre = open_pre_genesis(0x7c).await;
+    let got = pre.store.bootstrap_hints().await.expect("answers");
+    assert!(got.hints.is_empty() && got.skipped.is_empty());
+}

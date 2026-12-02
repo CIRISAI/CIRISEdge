@@ -701,6 +701,40 @@ pub struct DialHint {
     pub body: Vec<u8>,
 }
 
+/// The kind of a dialable bootstrap hint: the two the link layer can dial from
+/// a host and a port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapKind {
+    /// A TCP listener the node holds a client interface to.
+    Tcp,
+    /// A UDP interface the node sends to.
+    Udp,
+}
+
+/// One genesis seat's dial hint: the seat and where it can be reached. An
+/// address is never logged and never a counter label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootstrapHint {
+    /// The seat's identity reference.
+    pub seat: PeerRef,
+    /// TCP or UDP.
+    pub kind: BootstrapKind,
+    /// A DNS name or an IP literal.
+    pub host: String,
+    /// The port, not 0.
+    pub port: u16,
+}
+
+/// What the store knows of the genesis seats' dial hints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BootstrapHints {
+    /// The TCP and UDP hints, in the store's order.
+    pub hints: Vec<BootstrapHint>,
+    /// The hints of every other kind, skipped, counted by the kind's name
+    /// (`auto`, `rnode`, `http`, `i2p`, `kiss`, `ble`, `other`).
+    pub skipped: std::collections::BTreeMap<&'static str, u32>,
+}
+
 /// What the code said the contact is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContactKind {
@@ -1251,6 +1285,15 @@ pub trait StorePort: Send + Sync + 'static {
     ) -> Result<AnchorOutcome, PortError> {
         let _ = (code, statements);
         Err(PortError::Unavailable("admit_dialled_hello".into()))
+    }
+
+    /// The genesis seats' dial hints (TCP and UDP; the other kinds only
+    /// counted by name). A store before genesis answers empty. The default
+    /// answers `Unavailable` (a wait), never an invented seat.
+    async fn bootstrap_hints(&self) -> Result<BootstrapHints, PortError> {
+        Err(PortError::Unavailable(
+            "bootstrap_hints not provided".to_owned(),
+        ))
     }
 
     /// The plain dial targets the code carries, recorded locally by the store.
