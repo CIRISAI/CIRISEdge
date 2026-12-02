@@ -1,0 +1,303 @@
+//! Test doubles for the MLS lift: a leaf door that reads presentations the tests
+//! mint, rooms with valid group references, and wrappers that keep the old
+//! group tests' call shapes (a room name, a member name) over the new API.
+#![allow(clippy::missing_panics_doc, clippy::must_use_candidate)]
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ciris_verify_core::cde::Value;
+use ciris_verify_core::edition2::disclosure::Disclosed;
+use ciris_verify_core::edition2::family_shapes::LEAF_VOUCH_FAMILY;
+use ciris_verify_core::edition2::leaf_vouch::{leaf_vouch_entry_value, LeafVouchRefusal};
+use ciris_verify_core::edition2::VerifiedRow;
+use openmls::prelude::KeyPackage;
+use openmls_basic_credential::SignatureKeyPair;
+use sha2::{Digest, Sha256};
+
+use super::group::{
+    mint_leaf_signer, mint_room_key_material, RoomGroup, RoomGroupError, RoomGroups,
+    RoomKeyMaterial,
+};
+use super::ids::GroupRef;
+use super::leaf::{DoorRead, LeafDoorPort, LeafPresentation};
+use super::state::RoomState;
+
+/// The door's instant in tests, POSIX ms.
+pub const NOW: u64 = 1_000_000;
+
+/// A valid group reference for a test room name.
+pub fn room_ref(name: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "group-{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(name.as_bytes()))
+    )
+}
+
+/// The chat group of a test room.
+pub fn g(name: &str) -> GroupRef {
+    GroupRef::Chat {
+        room: room_ref(name),
+    }
+}
+
+/// The key a test room's group state is filed under.
+pub fn slot(name: &str) -> String {
+    g(name).slot().unwrap()
+}
+
+/// What a test vouch says, for the cases the door refuses.
+#[derive(Clone)]
+pub struct Spec {
+    pub iss: String,
+    pub author: Option<String>,
+    pub room: String,
+    pub leaf_key: [u8; 32],
+    pub from: u64,
+    pub until: u64,
+    pub family: &'static str,
+    pub disclosures: usize,
+}
+
+impl Spec {
+    fn row(&self) -> VerifiedRow {
+        let disclosure = || Disclosed {
+            digest: [0; 32],
+            key: None,
+            value: leaf_vouch_entry_value(&self.leaf_key, &self.room),
+        };
+        VerifiedRow {
+            row_id: [1; 32],
+            statement_id: [2; 32],
+            kid: [3; 32],
+            iss: self.iss.clone(),
+            sub: self.iss.clone(),
+            row_type: "scores".into(),
+            family: self.family.into(),
+            author: self.author.clone(),
+            asserted_at: self.from,
+            payload: Value::Map(vec![
+                (Value::Text("valid_from".into()), Value::Uint(self.from)),
+                (Value::Text("valid_until".into()), Value::Uint(self.until)),
+            ]),
+            disclosures: (0..self.disclosures).map(|_| disclosure()).collect(),
+        }
+    }
+}
+
+/// A leaf door over presentations the tests mint. A presentation made by
+/// [`pres`] vouches for its leaf key in this door's `room`; any other
+/// presentation is read from the spec registered for it.
+pub struct TestDoor {
+    room: Mutex<String>,
+    pub now: AtomicU64,
+    counts: Mutex<Vec<&'static str>>,
+    withdrawn: Mutex<HashSet<Vec<u8>>>,
+    waiting: Mutex<HashSet<Vec<u8>>>,
+    specs: Mutex<HashMap<Vec<u8>, Spec>>,
+}
+
+impl TestDoor {
+    pub fn new(room_name: &str) -> Arc<Self> {
+        Arc::new(Self {
+            room: Mutex::new(room_ref(room_name)),
+            now: AtomicU64::new(NOW),
+            counts: Mutex::new(Vec::new()),
+            withdrawn: Mutex::default(),
+            waiting: Mutex::default(),
+            specs: Mutex::default(),
+        })
+    }
+    pub fn set_room(&self, room_name: &str) {
+        *self.room.lock().unwrap() = room_ref(room_name);
+    }
+    pub fn register(&self, presentation: &LeafPresentation, spec: Spec) {
+        self.specs
+            .lock()
+            .unwrap()
+            .insert(presentation.as_bytes().to_vec(), spec);
+    }
+    pub fn withdraw(&self, presentation: &LeafPresentation) {
+        self.withdrawn
+            .lock()
+            .unwrap()
+            .insert(presentation.as_bytes().to_vec());
+    }
+    pub fn wait_on(&self, presentation: &LeafPresentation) {
+        self.waiting
+            .lock()
+            .unwrap()
+            .insert(presentation.as_bytes().to_vec());
+    }
+    /// How many times `token` was counted.
+    pub fn counted(&self, token: &str) -> usize {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|t| **t == token)
+            .count()
+    }
+    /// The member a default presentation names.
+    pub fn member_of(presentation: &[u8]) -> Option<String> {
+        parse(presentation).map(|(m, _)| m)
+    }
+}
+
+fn parse(bytes: &[u8]) -> Option<(String, [u8; 32])> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    let mut it = s.strip_prefix("pres|")?.split('|');
+    let m = it.next()?.to_owned();
+    let k = hex::decode(it.next()?).ok()?.try_into().ok()?;
+    Some((m, k))
+}
+
+/// The default presentation of `member` for the leaf key `leaf_pub`.
+pub fn pres(member: &str, leaf_pub: &[u8]) -> LeafPresentation {
+    LeafPresentation::new(format!("pres|{member}|{}", hex::encode(leaf_pub)).into_bytes())
+}
+
+/// A default spec: `member` vouched for `leaf_key` in `room`, in force at [`NOW`].
+pub fn spec(member: &str, room: &str, leaf_key: [u8; 32]) -> Spec {
+    Spec {
+        iss: member.into(),
+        author: Some(member.into()),
+        room: room.into(),
+        leaf_key,
+        from: NOW - 10,
+        until: NOW + 1_000_000,
+        family: LEAF_VOUCH_FAMILY,
+        disclosures: 1,
+    }
+}
+
+impl LeafDoorPort for TestDoor {
+    fn verified(&self, presentation: &[u8]) -> Result<(VerifiedRow, bool), DoorRead> {
+        if self.waiting.lock().unwrap().contains(presentation) {
+            return Err(DoorRead::Waiting);
+        }
+        let withdrawn = self.withdrawn.lock().unwrap().contains(presentation);
+        if let Some(s) = self.specs.lock().unwrap().get(presentation) {
+            return Ok((s.row(), withdrawn));
+        }
+        let (member, key) =
+            parse(presentation).ok_or(DoorRead::Refused(LeafVouchRefusal::Absent))?;
+        let room = self.room.lock().unwrap().clone();
+        Ok((spec(&member, &room, key).row(), withdrawn))
+    }
+    fn now_ms(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+    fn count(&self, token: &'static str) {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(token);
+    }
+}
+
+/// A fresh leaf for `member`: its signer and its default presentation.
+pub fn leaf(member: &str) -> (SignatureKeyPair, LeafPresentation) {
+    let signer = mint_leaf_signer().unwrap();
+    let p = pres(member, &signer.to_public_vec());
+    (signer, p)
+}
+
+/// A joiner's key material and KeyPackage, vouched as `member`.
+pub fn t_mint(member: &str) -> Result<(RoomKeyMaterial, KeyPackage), RoomGroupError> {
+    let (signer, p) = leaf(member);
+    mint_room_key_material(&p, signer)
+}
+
+pub async fn t_create(
+    store: RoomState,
+    room: &str,
+    member: &str,
+    retained: u64,
+) -> Result<RoomGroup, RoomGroupError> {
+    let (signer, p) = leaf(member);
+    RoomGroup::create(store, &g(room), TestDoor::new(room), &p, signer, retained).await
+}
+
+pub async fn t_join(
+    store: RoomState,
+    room: &str,
+    material: RoomKeyMaterial,
+    welcome: &[u8],
+    retained: u64,
+) -> Result<RoomGroup, RoomGroupError> {
+    RoomGroup::join(
+        store,
+        &g(room),
+        TestDoor::new(room),
+        material,
+        welcome,
+        retained,
+    )
+    .await
+}
+
+pub async fn t_load(
+    store: RoomState,
+    room: &str,
+    retained: u64,
+) -> Result<Option<RoomGroup>, RoomGroupError> {
+    RoomGroup::load(store, &g(room), TestDoor::new(room), retained).await
+}
+
+/// A registry with a test door, whose methods take room names.
+pub struct TReg {
+    pub groups: RoomGroups,
+    pub door: Arc<TestDoor>,
+    member: String,
+}
+
+impl TReg {
+    pub fn new(store: RoomState, member: &str) -> Self {
+        Self::with_retention(store, member, super::group::DEFAULT_RETAINED_EPOCHS)
+    }
+    pub fn with_retention(store: RoomState, member: &str, n: u64) -> Self {
+        let door = TestDoor::new("none");
+        Self {
+            groups: RoomGroups::with_retention(store, door.clone(), n),
+            door,
+            member: member.to_owned(),
+        }
+    }
+    pub async fn open(&self, room: &str) -> Result<RoomGroup, RoomGroupError> {
+        self.door.set_room(room);
+        let (signer, p) = leaf(&self.member);
+        self.groups.open(&g(room), &p, &signer).await
+    }
+    pub async fn open_existing(&self, room: &str) -> Result<Option<RoomGroup>, RoomGroupError> {
+        self.door.set_room(room);
+        self.groups.open_existing(&g(room)).await
+    }
+    pub async fn join(
+        &self,
+        room: &str,
+        material: RoomKeyMaterial,
+        welcome: &[u8],
+    ) -> Result<RoomGroup, RoomGroupError> {
+        self.door.set_room(room);
+        self.groups.join(&g(room), material, welcome).await
+    }
+    pub async fn evict(&self, room: &str) -> bool {
+        self.groups.evict(&g(room)).await
+    }
+    pub async fn stash_key_material(
+        &self,
+        room: &str,
+        m: &RoomKeyMaterial,
+    ) -> Result<(), RoomGroupError> {
+        self.groups.stash_key_material(&g(room), m).await
+    }
+    pub async fn restore_key_material(
+        &self,
+        room: &str,
+    ) -> Result<Option<RoomKeyMaterial>, RoomGroupError> {
+        self.groups.restore_key_material(&g(room)).await
+    }
+}

@@ -15,7 +15,7 @@ publish = false
 ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "0ca6844fbf8cf0f9fc012da31bdd14efe0bb196a", features = ["sqlite", "encrypted-kv", "host"] }
 # CIRISVerify family, one tag across all three.
 ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.10.0", version = "23", features = ["software", "pqc-ml-dsa"] }
-ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.10.0", version = "23", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "aes-gcm", "xchacha", "hpke", "scope-privacy", "hmac", "kdf", "transit"] }
+ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.10.0", version = "23", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "aes-gcm", "xchacha", "hpke", "scope-privacy", "hmac", "kdf", "transit", "stream-dek"] }
 ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.10.0", version = "23" }
 # Runtime.
 tokio       = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }

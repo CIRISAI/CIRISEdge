@@ -1,0 +1,565 @@
+//! The leaf of an MLS group and its door (CC 5.1, CC 5.1 part_5:80-84).
+//!
+//! A leaf is one per device. Its signature key is a fresh Ed25519 key the
+//! device's MLS library holds, separate from every federation key. The
+//! member's device key signs one `mls:leaf_vouch` row naming that leaf key and
+//! the rooms it is vouched for, and signs no MLS message. A node key is never a
+//! leaf and never vouches.
+//!
+//! # The credential
+//!
+//! A LeafNode's credential carries the vouching row and that room's one
+//! disclosure: the **presented statement** (COSE_Sign1 with exactly one
+//! disclosure in `sd_claims`). It rides as the identity bytes of an RFC 9420
+//! `basic` credential ([`LeafPresentation`]).
+//!
+//! **Assumption behind Q-CC-4** (the credential's encoding is not stated by CC):
+//! `basic` credential, identity = the presented statement. A vouch statement
+//! with a composite signature is about 5 KB, so a Welcome's ratchet tree weighs
+//! about 5 KB a leaf. If CC rules a new credential type, [`LeafPresentation`]
+//! and the two functions that build and read the credential
+//! ([`credential_for`], [`presentation_of`]) are the whole seam.
+//!
+//! # The door
+//!
+//! Every Add (each new leaf), every Update and every Commit (the committer's
+//! leaf) passes [`check_leaf`] before it is merged. The refusals, in CC's
+//! order: `leaf_vouch_presentation_invalid`, `leaf_vouch_absent`, `_ended`,
+//! `_other_room`, `_other_leaf`, `_not_by_member`; the term is half-open; a
+//! vouch for a room covers the room's chat group and its call groups. Then the
+//! group's id is recomputed from the room the vouch names and compared with the
+//! group's own (`mls_group_not_of_room`).
+//!
+//! # Q-P-4 / Q-V-3 (open): who turns a presented statement into a `VerifiedRow`
+//!
+//! Verifying a presentation (its signature under a key the reader resolved, and
+//! that its one disclosure opens an element of `leaves`) is not edge's to do and
+//! no persist or verify function does it for a presentation that did not arrive
+//! through the door. It is one named seam, [`LeafDoorPort::verified`], which
+//! the host supplies. Nothing in this module checks a signature.
+
+use ciris_verify_core::edition2::leaf_vouch::{check_leaf_at_door, LeafDoor, LeafVouchRefusal};
+use ciris_verify_core::edition2::VerifiedRow;
+use openmls::prelude::{BasicCredential, Credential, CredentialType};
+
+use super::group::RoomGroupError;
+use super::ids::group_is_of_room;
+use crate::call::types::CallId;
+
+/// `mls_leaf_vouch_presentation_invalid`.
+pub const MLS_LEAF_VOUCH_PRESENTATION_INVALID: &str = "mls_leaf_vouch_presentation_invalid";
+/// `mls_leaf_vouch_absent`.
+pub const MLS_LEAF_VOUCH_ABSENT: &str = "mls_leaf_vouch_absent";
+/// `mls_leaf_vouch_ended`.
+pub const MLS_LEAF_VOUCH_ENDED: &str = "mls_leaf_vouch_ended";
+/// `mls_leaf_vouch_other_room`.
+pub const MLS_LEAF_VOUCH_OTHER_ROOM: &str = "mls_leaf_vouch_other_room";
+/// `mls_leaf_vouch_other_leaf`.
+pub const MLS_LEAF_VOUCH_OTHER_LEAF: &str = "mls_leaf_vouch_other_leaf";
+/// `mls_leaf_vouch_not_by_member`.
+pub const MLS_LEAF_VOUCH_NOT_BY_MEMBER: &str = "mls_leaf_vouch_not_by_member";
+/// The aggregate counted beside each refusal above.
+pub const MLS_LEAF_REFUSED: &str = "mls_leaf_refused";
+/// A group whose id is neither the room's chat group nor one of its call groups.
+pub const MLS_GROUP_NOT_OF_ROOM: &str = "mls_group_not_of_room";
+
+/// Edge's counter token for one of CC's leaf refusals.
+#[must_use]
+pub const fn leaf_refusal_token(r: LeafVouchRefusal) -> &'static str {
+    match r {
+        LeafVouchRefusal::PresentationInvalid => MLS_LEAF_VOUCH_PRESENTATION_INVALID,
+        LeafVouchRefusal::Ended => MLS_LEAF_VOUCH_ENDED,
+        LeafVouchRefusal::OtherRoom => MLS_LEAF_VOUCH_OTHER_ROOM,
+        LeafVouchRefusal::OtherLeaf => MLS_LEAF_VOUCH_OTHER_LEAF,
+        LeafVouchRefusal::NotByMember => MLS_LEAF_VOUCH_NOT_BY_MEMBER,
+        // `Absent`, and any refusal Verify adds: the first of CC's is the
+        // safe name for a vouch that is not in force.
+        _ => MLS_LEAF_VOUCH_ABSENT,
+    }
+}
+
+/// The presented vouching statement a leaf carries as its credential: COSE_Sign1
+/// bytes with exactly one disclosure in `sd_claims` (Q-CC-4, see the module
+/// docs). Opaque here: only [`LeafDoorPort::verified`] reads it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct LeafPresentation(Vec<u8>);
+
+impl LeafPresentation {
+    /// Wrap the presented statement.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// The statement's bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for LeafPresentation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LeafPresentation({} bytes)", self.0.len())
+    }
+}
+
+/// The MLS credential for a presentation: `basic`, identity = the statement.
+#[must_use]
+pub fn credential_for(presentation: &LeafPresentation) -> Credential {
+    BasicCredential::new(presentation.0.clone()).into()
+}
+
+/// The presentation a credential carries, or `None` where it is not a `basic`
+/// credential.
+#[must_use]
+pub fn presentation_of(credential: &Credential) -> Option<LeafPresentation> {
+    (credential.credential_type() == CredentialType::Basic)
+        .then(|| LeafPresentation(credential.serialized_content().to_vec()))
+}
+
+/// Why a presented statement was not read into a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoorRead {
+    /// The statement earns this refusal.
+    Refused(LeafVouchRefusal),
+    /// A link of the signer's key chain is not held: the leaf is not admitted
+    /// yet and is not refused either (Verify's three-way verdict).
+    Waiting,
+}
+
+/// The host's reading of a presented statement, and its clock.
+///
+/// **The seam behind Q-P-4 and Q-V-3.** Persist or verify must turn a presented
+/// statement into a [`VerifiedRow`] with the signer's key resolved and the
+/// disclosure opened; until one does, the host supplies this. An implementation
+/// that cannot read the statement returns the refusal that says why
+/// ([`LeafVouchRefusal::PresentationInvalid`] where it is not a presentation of
+/// one entry, [`LeafVouchRefusal::Absent`] where it is not a vouching row). The
+/// row must state its placement (one room: `community` and the room id; several:
+/// `self`); that is the reader's.
+pub trait LeafDoorPort: Send + Sync {
+    /// The vouching row of `presentation` as the statement reader verified it,
+    /// and whether the caller holds the signer's withdrawal of it.
+    ///
+    /// A host builds this over Verify's `verify_row_statement(statement, keys)`
+    /// with a `KeyDirectory` it supplies (the self-case thumbprint map, or a
+    /// `KeyRecordDirectory` for a rotated or occurrence key); that function is in
+    /// v23.10.0. A `Waiting` verdict is [`DoorRead::Waiting`], never a refusal.
+    ///
+    /// # Errors
+    /// [`DoorRead::Refused`] with the refusal the statement earns before the
+    /// door's own checks, or [`DoorRead::Waiting`] where a key it needs is not
+    /// held yet.
+    fn verified(&self, presentation: &[u8]) -> Result<(VerifiedRow, bool), DoorRead>;
+
+    /// The door's instant, POSIX milliseconds. The wall clock unless the host
+    /// says otherwise (tests do).
+    fn now_ms(&self) -> u64 {
+        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+    }
+
+    /// Count one refusal under its token. Nothing by default.
+    fn count(&self, _token: &'static str) {}
+}
+
+/// The group a leaf is being admitted to.
+#[derive(Debug, Clone, Copy)]
+pub struct DoorGroup<'a> {
+    /// The room the group claims to be of.
+    pub room: &'a str,
+    /// The call, for a call group.
+    pub call: Option<&'a CallId>,
+    /// The group's own id.
+    pub group_id: &'a [u8],
+}
+
+/// Check one leaf at the room's door.
+///
+/// `member` is who the leaf is said to be (the one that published a
+/// KeyPackage, the committer a row names); `None` reads it from the vouch's own
+/// signer, which leaves `leaf_vouch_not_by_member` unreachable for that leaf.
+/// Returns the member the leaf is.
+///
+/// Refusals are counted on `port` under their tokens (and under
+/// [`MLS_LEAF_REFUSED`]) and merge nothing.
+///
+/// # Errors
+/// [`RoomGroupError::LeafRefused`], or [`RoomGroupError::GroupNotOfRoom`] where
+/// the group's id is not the one derived for the room the vouch names.
+pub fn check_leaf(
+    port: &dyn LeafDoorPort,
+    group: &DoorGroup<'_>,
+    presentation: Option<&LeafPresentation>,
+    leaf_key: &[u8],
+    member: Option<&str>,
+) -> Result<String, RoomGroupError> {
+    let refuse = |r: LeafVouchRefusal| {
+        port.count(leaf_refusal_token(r));
+        port.count(MLS_LEAF_REFUSED);
+        RoomGroupError::LeafRefused(r)
+    };
+    let Some(presentation) = presentation else {
+        return Err(refuse(LeafVouchRefusal::Absent));
+    };
+    let (row, withdrawn) = match port.verified(presentation.as_bytes()) {
+        Ok(v) => v,
+        Err(DoorRead::Waiting) => return Err(RoomGroupError::LeafWaiting),
+        Err(DoorRead::Refused(r)) => return Err(refuse(r)),
+    };
+    let who = member.unwrap_or(&row.iss).to_owned();
+    // A leaf key that is not 32 bytes is no key the vouch names.
+    let Ok(key) = <[u8; 32]>::try_from(leaf_key) else {
+        return Err(refuse(LeafVouchRefusal::OtherLeaf));
+    };
+    let entry = check_leaf_at_door(
+        Some(&row),
+        &LeafDoor {
+            room: group.room,
+            leaf_key: &key,
+            member: &who,
+            now_ms: port.now_ms(),
+            withdrawn,
+        },
+    )
+    .map_err(refuse)?;
+    // The door recomputes the group's id from the room the vouch names.
+    if !group_is_of_room(group.group_id, &entry.room, group.call) {
+        port.count(MLS_GROUP_NOT_OF_ROOM);
+        return Err(RoomGroupError::GroupNotOfRoom);
+    }
+    Ok(who)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rooms::mls::group::{mint_leaf_signer, mint_room_key_material, RoomGroup};
+    use crate::rooms::mls::ids::GroupRef;
+    use crate::rooms::mls::state::RoomState;
+    use crate::rooms::mls::test_support::*;
+    use std::sync::Arc;
+
+    const ROOM: &str = "door";
+
+    async fn founder() -> (RoomGroup, Arc<TestDoor>) {
+        let door = TestDoor::new(ROOM);
+        let (signer, p) = leaf("alice");
+        let a = RoomGroup::create(
+            RoomState::in_memory_for_tests(),
+            &g(ROOM),
+            door.clone(),
+            &p,
+            signer,
+            8,
+        )
+        .await
+        .unwrap();
+        (a, door)
+    }
+
+    /// A KeyPackage whose leaf carries `spec` as its (registered) vouch.
+    fn joiner(door: &TestDoor, tweak: impl FnOnce(&mut Spec)) -> openmls::prelude::KeyPackage {
+        let signer = mint_leaf_signer().unwrap();
+        let key: [u8; 32] = signer.to_public_vec().try_into().unwrap();
+        let mut s = spec("bob", &room_ref(ROOM), key);
+        tweak(&mut s);
+        let p = LeafPresentation::new(b"custom-presentation".to_vec());
+        door.register(&p, s);
+        mint_room_key_material(&p, signer).unwrap().1
+    }
+
+    async fn refused(tweak: impl FnOnce(&mut Spec), want: LeafVouchRefusal) {
+        let (a, door) = founder().await;
+        let kp = joiner(&door, tweak);
+        let err = a.add_member("bob", kp).await.unwrap_err();
+        assert!(
+            matches!(err, RoomGroupError::LeafRefused(r) if r == want),
+            "{err:?}"
+        );
+        assert_eq!(a.epoch().await, 0, "nothing merged");
+        assert_eq!(a.member_key_ids().await, vec!["alice".to_owned()]);
+        assert_eq!(door.counted(leaf_refusal_token(want)), 1);
+        assert_eq!(door.counted(MLS_LEAF_REFUSED), 1);
+        assert_eq!(err.token(), Some(leaf_refusal_token(want)));
+    }
+
+    #[tokio::test]
+    async fn an_add_without_a_vouch_is_leaf_vouch_absent() {
+        let (a, door) = founder().await;
+        let signer = mint_leaf_signer().unwrap();
+        // A presentation the door cannot read as a vouching row.
+        let p = LeafPresentation::new(b"not a statement".to_vec());
+        let kp = mint_room_key_material(&p, signer).unwrap().1;
+        let err = a.add_member("bob", kp).await.unwrap_err();
+        assert!(matches!(
+            err,
+            RoomGroupError::LeafRefused(LeafVouchRefusal::Absent)
+        ));
+        assert_eq!(door.counted(MLS_LEAF_VOUCH_ABSENT), 1);
+        // And a row of another family is no vouch either.
+        refused(|s| s.family = "mls:key_package", LeafVouchRefusal::Absent).await;
+    }
+    #[tokio::test]
+    async fn an_add_with_a_presentation_of_two_entries_is_leaf_vouch_presentation_invalid() {
+        refused(|s| s.disclosures = 2, LeafVouchRefusal::PresentationInvalid).await;
+        refused(|s| s.disclosures = 0, LeafVouchRefusal::PresentationInvalid).await;
+    }
+    #[tokio::test]
+    async fn an_add_with_an_ended_vouch_is_leaf_vouch_ended() {
+        refused(|s| s.until = NOW, LeafVouchRefusal::Ended).await; // half-open
+        refused(|s| s.until = NOW - 1, LeafVouchRefusal::Ended).await;
+    }
+    #[tokio::test]
+    async fn a_withdrawn_vouch_has_ended() {
+        let (a, door) = founder().await;
+        let kp = joiner(&door, |_| {});
+        door.withdraw(&LeafPresentation::new(b"custom-presentation".to_vec()));
+        assert!(matches!(
+            a.add_member("bob", kp).await,
+            Err(RoomGroupError::LeafRefused(LeafVouchRefusal::Ended))
+        ));
+    }
+    #[tokio::test]
+    async fn an_add_with_a_vouch_for_another_room_is_leaf_vouch_other_room() {
+        refused(
+            |s| s.room = room_ref("elsewhere"),
+            LeafVouchRefusal::OtherRoom,
+        )
+        .await;
+    }
+    #[tokio::test]
+    async fn an_add_with_a_vouch_for_another_leaf_is_leaf_vouch_other_leaf() {
+        refused(|s| s.leaf_key = [9; 32], LeafVouchRefusal::OtherLeaf).await;
+    }
+    #[tokio::test]
+    async fn an_add_with_a_vouch_not_by_the_member_is_leaf_vouch_not_by_member() {
+        refused(
+            |s| s.author = Some("mallory".into()),
+            LeafVouchRefusal::NotByMember,
+        )
+        .await;
+        refused(|s| s.iss = "mallory".into(), LeafVouchRefusal::NotByMember).await;
+    }
+    #[tokio::test]
+    async fn a_vouch_before_its_valid_from_is_absent() {
+        refused(|s| s.from = NOW + 1, LeafVouchRefusal::Absent).await;
+        // At valid_from exactly the vouch is in force.
+        let (a, door) = founder().await;
+        let kp = joiner(&door, |s| s.from = NOW);
+        let _ = a.add_member("bob", kp).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_refusals_come_in_ccs_order() {
+        // Ended is told before other_room, and presentation_invalid before ended.
+        refused(
+            |s| {
+                s.until = NOW - 1;
+                s.room = room_ref("elsewhere");
+            },
+            LeafVouchRefusal::Ended,
+        )
+        .await;
+        refused(
+            |s| {
+                s.disclosures = 2;
+                s.until = NOW - 1;
+            },
+            LeafVouchRefusal::PresentationInvalid,
+        )
+        .await;
+        refused(
+            |s| {
+                s.room = room_ref("elsewhere");
+                s.leaf_key = [9; 32];
+            },
+            LeafVouchRefusal::OtherRoom,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_vouch_for_the_room_covers_its_call_groups() {
+        let door = TestDoor::new(ROOM);
+        let (signer, p) = leaf("alice");
+        let gref = GroupRef::Call {
+            room: room_ref(ROOM),
+            call: crate::call::types::CallId([4; 32]),
+        };
+        let a = RoomGroup::create(
+            RoomState::in_memory_for_tests(),
+            &gref,
+            door.clone(),
+            &p,
+            signer,
+            8,
+        )
+        .await
+        .unwrap();
+        let kp = joiner(&door, |_| {});
+        let _ = a.add_member("bob", kp).await.unwrap();
+        // A vouch for another room does not.
+        let kp = joiner(&door, |s| s.room = room_ref("elsewhere"));
+        assert!(matches!(
+            a.add_member("bob", kp).await,
+            Err(RoomGroupError::LeafRefused(LeafVouchRefusal::OtherRoom))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_vouch_not_yet_readable_is_waiting_not_refused() {
+        let (a, door) = founder().await;
+        let kp = joiner(&door, |_| {});
+        door.wait_on(&LeafPresentation::new(b"custom-presentation".to_vec()));
+        assert!(matches!(
+            a.add_member("bob", kp).await,
+            Err(RoomGroupError::LeafWaiting)
+        ));
+        assert_eq!(door.counted(MLS_LEAF_REFUSED), 0);
+    }
+
+    #[test]
+    fn a_group_whose_id_is_not_the_vouched_rooms_is_refused_as_of_no_room() {
+        let door = TestDoor::new(ROOM);
+        let signer = mint_leaf_signer().unwrap();
+        let key = signer.to_public_vec();
+        let p = pres("alice", &key);
+        let room = room_ref(ROOM);
+        let right = g(ROOM).group_id().unwrap();
+        check_leaf(
+            door.as_ref(),
+            &DoorGroup {
+                room: &room,
+                call: None,
+                group_id: &right,
+            },
+            Some(&p),
+            &key,
+            None,
+        )
+        .unwrap();
+        let err = check_leaf(
+            door.as_ref(),
+            &DoorGroup {
+                room: &room,
+                call: None,
+                group_id: &[0u8; 32],
+            },
+            Some(&p),
+            &key,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RoomGroupError::GroupNotOfRoom));
+        assert_eq!(door.counted(MLS_GROUP_NOT_OF_ROOM), 1);
+    }
+
+    #[tokio::test]
+    async fn a_node_key_is_never_a_leaf_credential() {
+        // A group is created with a leaf signer and the vouch for it; nothing
+        // takes a node key id. A leaf signer that is not the key the vouch names
+        // (a node key standing in) is refused at the founder's own door.
+        let door = TestDoor::new(ROOM);
+        let node_key = mint_leaf_signer().unwrap();
+        let vouched = mint_leaf_signer().unwrap();
+        let p = pres("alice", &vouched.to_public_vec());
+        let err = RoomGroup::create(
+            RoomState::in_memory_for_tests(),
+            &g(ROOM),
+            door,
+            &p,
+            node_key,
+            8,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RoomGroupError::LeafRefused(LeafVouchRefusal::OtherLeaf)
+        ));
+        // And the credential of an honest leaf is the presentation, byte for byte.
+        let (a, _) = founder().await;
+        let own = a.own_credential_bytes().await;
+        assert!(own.starts_with(b"pres|alice|"));
+    }
+
+    /// A Commit that brings in a leaf one member's door refuses merges nothing
+    /// there, leaves the group usable, and applies once the door admits it.
+    #[tokio::test]
+    async fn a_remote_commit_with_a_refused_leaf_merges_nothing() {
+        let (a, door_a) = founder().await;
+        let (mat_b, kp_b) = t_mint("bob").unwrap();
+        let add_b = a.add_member("bob", kp_b).await.unwrap();
+        let door_b = TestDoor::new(ROOM);
+        let b = RoomGroup::join(
+            RoomState::in_memory_for_tests(),
+            &g(ROOM),
+            door_b.clone(),
+            mat_b,
+            add_b.welcome().unwrap(),
+            8,
+        )
+        .await
+        .unwrap();
+        // Carol's vouch is good at A's door and ended at B's.
+        let signer = mint_leaf_signer().unwrap();
+        let key: [u8; 32] = signer.to_public_vec().try_into().unwrap();
+        let p = LeafPresentation::new(b"carol-presentation".to_vec());
+        door_a.register(&p, spec("carol", &room_ref(ROOM), key));
+        let mut ended = spec("carol", &room_ref(ROOM), key);
+        ended.until = NOW - 1;
+        door_b.register(&p, ended);
+        let kp_c = mint_room_key_material(&p, signer).unwrap().1;
+        let add_c = a.add_member("carol", kp_c).await.unwrap();
+
+        let epoch = b.epoch().await;
+        let err = b.apply_remote_commit(add_c.commit()).await.unwrap_err();
+        assert!(
+            matches!(err, RoomGroupError::LeafRefused(LeafVouchRefusal::Ended)),
+            "{err:?}"
+        );
+        assert_eq!(b.epoch().await, epoch);
+        assert_eq!(door_b.counted(MLS_LEAF_VOUCH_ENDED), 1);
+        // The refusal did not spend the commit: with the vouch in force it applies.
+        door_b.register(&p, spec("carol", &room_ref(ROOM), key));
+        let _ = b.apply_remote_commit(add_c.commit()).await.unwrap();
+        assert_eq!(b.epoch().await, a.epoch().await);
+        assert_eq!(
+            b.destination_secret().await.unwrap().as_bytes(),
+            a.destination_secret().await.unwrap().as_bytes()
+        );
+    }
+
+    /// A committer whose own vouch has lapsed is refused on a Commit that keeps
+    /// its leaf. (The accepted case, an Update installing a new leaf key under a
+    /// fresh vouch, needs the renewal commit, which is not in J7: see the report.)
+    #[tokio::test]
+    async fn a_lapsed_committers_plain_commit_is_refused() {
+        let (a, door_a) = founder().await;
+        let (mat_b, kp_b) = t_mint("bob").unwrap();
+        let add_b = a.add_member("bob", kp_b).await.unwrap();
+        let door_b = TestDoor::new(ROOM);
+        let b = RoomGroup::join(
+            RoomState::in_memory_for_tests(),
+            &g(ROOM),
+            door_b.clone(),
+            mat_b,
+            add_b.welcome().unwrap(),
+            8,
+        )
+        .await
+        .unwrap();
+        // Alice's vouch ends at B's door; she commits a plain rotation (same leaf).
+        door_b
+            .now
+            .store(NOW + 2_000_000, std::sync::atomic::Ordering::SeqCst);
+        let _ = door_a;
+        let rot = a.rotate().await.unwrap();
+        let err = b.apply_remote_commit(rot.commit()).await.unwrap_err();
+        assert!(
+            matches!(err, RoomGroupError::LeafRefused(LeafVouchRefusal::Ended)),
+            "{err:?}"
+        );
+    }
+}
