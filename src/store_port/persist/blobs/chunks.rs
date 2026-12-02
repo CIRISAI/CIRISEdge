@@ -311,13 +311,13 @@ impl PersistStore {
                 out.push(None);
                 continue;
             };
-            if !held_of.contains_key(&row) {
+            if let std::collections::btree_map::Entry::Vacant(v) = held_of.entry(row) {
                 let h = self
                     .engine
                     .file_holdings(&EngineRowId(row.0))
                     .await
                     .map_err(|e| chunk_error(&e))?;
-                held_of.insert(row, h);
+                v.insert(h);
             }
             let h = held_of.get(&row).and_then(Option::as_ref);
             out.push(Some(match (kind, h) {
@@ -528,14 +528,14 @@ impl PersistStore {
         id: &BlobId,
         state: ReceiptState,
     ) -> Result<OwnReceipt, PortError> {
-        let Some((r, kind)) = self.blobs.chunks.get(&id.0) else {
+        let Some((owner, how)) = self.blobs.chunks.get(&id.0) else {
             return Err(PortError::Unavailable(BLOB_NOT_HELD.to_owned()));
         };
-        if r != *row {
+        if owner != *row {
             return Err(PortError::Unavailable(BLOB_NOT_HELD.to_owned()));
         }
         let er = EngineRowId(row.0);
-        let sha = match kind {
+        let sha = match how {
             Kind::Chunk(_) => id.0,
             Kind::Manifest => match self
                 .engine
@@ -617,23 +617,21 @@ impl PersistStore {
             }
         }
         let er = EngineRowId(row.0);
-        match self
+        if let Some(b) = self
             .engine
             .read_file(&er, &[])
             .await
             .map_err(|e| chunk_error(&e))?
         {
-            Some(b) => Ok(ReadAnswer::Bytes(slice_plain(&b, offset, len))),
-            None => {
-                let n = self
-                    .engine
-                    .file_holdings(&er)
-                    .await
-                    .map_err(|e| chunk_error(&e))?
-                    .map_or(1, |h| u32::try_from(h.chunks.len()).unwrap_or(u32::MAX));
-                Ok(ReadAnswer::Absent { seqs: 0..n.max(1) })
-            }
+            return Ok(ReadAnswer::Bytes(slice_plain(&b, offset, len)));
         }
+        let n = self
+            .engine
+            .file_holdings(&er)
+            .await
+            .map_err(|e| chunk_error(&e))?
+            .map_or(1, |h| u32::try_from(h.chunks.len()).unwrap_or(u32::MAX));
+        Ok(ReadAnswer::Absent { seqs: 0..n.max(1) })
     }
 
     /// Keep the manifest, its head and every chunk of a file this node

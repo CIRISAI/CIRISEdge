@@ -251,10 +251,11 @@ async fn store_port_live_blobs_an_unknown_row_is_a_wait() {
     );
 }
 
-/// A chunked file (`stream_id`) is not served by the store at this pin: the
-/// port answers `Unavailable`, never a refusal.
+/// A chunked file (`stream_id`) whose manifest is not held: the plan asks for
+/// the manifest by the stream's address, the chunk list and a stray blob are
+/// waits, and a blob the row does not name is not served.
 #[tokio::test]
-async fn store_port_live_blobs_a_chunked_file_is_unavailable() {
+async fn store_port_live_blobs_a_chunked_file_without_its_manifest_asks_for_it() {
     let r = room(0xb3).await;
     let s = &r.live.store;
     let stream = format!("file-{}", "ab".repeat(32));
@@ -262,28 +263,25 @@ async fn store_port_live_blobs_a_chunked_file_is_unavailable() {
         .put_file(ProduceAddress::Stream(&stream), 9_000_000, None)
         .await;
     assert_eq!(out, PutOutcome::Admitted);
-    assert!(matches!(
-        s.blob_plan(&row).await,
-        Err(PortError::Unavailable(_))
-    ));
+    assert_eq!(
+        s.blob_plan(&row).await.unwrap(),
+        PlanStep::Fetch(vec![BlobId([0xab; 32])])
+    );
     assert!(matches!(
         s.plan_chunks(&row, 0, 8).await,
         Err(PortError::Unavailable(_))
     ));
-    assert!(matches!(
-        s.adopt_blobs(&row, &[adopt(b"x")]).await,
-        Err(PortError::Unavailable(_))
-    ));
+    let out = s.adopt_blobs(&row, &[adopt(b"x")]).await.unwrap();
+    assert!(
+        matches!(out.as_slice(), [AdoptOutcome::Defer { .. }]),
+        "{out:?}"
+    );
     let peer = PeerRef::new("urn:test:a-peer");
     let may = s
         .may_serve_blob(&peer, &row, &BlobId([1; 32]))
         .await
         .unwrap();
-    println!("store_port_live_blobs may_serve_blob(chunked) -> {may:?}");
-    assert_eq!(
-        may,
-        MayServe::Waiting(WaitKind::Other(Arc::from(BLOB_UNDECIDED)))
-    );
+    assert!(matches!(may, MayServe::No(_)), "{may:?}");
 }
 
 /// Write a blob in three parts; it comes back the same through the row.

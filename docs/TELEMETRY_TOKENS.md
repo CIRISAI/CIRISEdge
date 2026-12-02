@@ -10,9 +10,11 @@ accord counters; for the rest, the file named here defines the token beside its 
 |---|---|
 | `blob_assemblies_full` | `src/store_port/persist/blobs.rs` |
 | `blob_cancel` | `src/blob/wire.rs` |
+| `blob_chunk_invalid` | `src/store_port/persist/blobs/chunks.rs` |
 | `blob_chunked_not_served` | `src/store_port/persist/blobs.rs` |
 | `blob_declared_length_mismatch` | `src/store_port/persist/blobs.rs` |
 | `blob_inline_size_exceeded` | `src/store_port/persist/blobs.rs` |
+| `blob_manifest_bundle_malformed` | `src/store_port/persist/blobs/chunks.rs` |
 | `blob_miss` | `src/blob/wire.rs` |
 | `blob_no_candidate_holder` | `src/mesh/wire/blob.rs` |
 | `blob_no_such_writer` | `src/store_port/persist/blobs.rs` |
@@ -26,7 +28,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_piece` | `src/blob/wire.rs` |
 | `blob_plane_room_unresolved` | `src/store_port/persist/blobs.rs` |
 | `blob_plane_rows` | `src/store_port/persist/blobs.rs` |
-| `blob_plane_store` | `src/store_port/persist/blobs.rs` |
+| `blob_plane_store` | `src/store_port/persist/blobs/chunks.rs` |
 | `blob_plane_waiting` | `src/store_port/persist/blobs.rs` |
 | `blob_pull_adopt_retry` | `src/blob/pull.rs` |
 | `blob_pull_bad_total` | `src/blob/pull.rs` |
@@ -225,9 +227,12 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_blob_gate_wait` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_in_shed` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_on_shaped_link` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_receipt_expired` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_here_signed` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_none_signed` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_not_kept` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_receipt_pending` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_receipt_reasked` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_to_host` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_waiting` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_refused_bytes_in_row` | `src/mesh/wire/blob.rs` |
@@ -250,6 +255,12 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_bulk_statement_key_pending` | `src/mesh/node.rs` |
 | `mesh_bulk_statement_unknown_version` | `src/mesh/node.rs` |
 | `mesh_call` | `src/mesh/frame.rs` |
+| `mesh_chunk_held` | `src/mesh/wire/blob.rs` |
+| `mesh_chunk_manifest_held` | `src/mesh/wire/blob.rs` |
+| `mesh_chunk_refused_not_the_chunk` | `src/mesh/wire/blob.rs` |
+| `mesh_chunk_refused_withdrawn` | `src/mesh/wire/blob.rs` |
+| `mesh_chunk_served` | `src/mesh/wire/blob.rs` |
+| `mesh_chunk_wait_manifest` | `src/mesh/wire/blob.rs` |
 | `mesh_code_dial_no_destination` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_route_contested` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_too_many` | `src/mesh/wire/anchor.rs` |
@@ -643,4 +654,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-634 tokens.
+645 tokens.

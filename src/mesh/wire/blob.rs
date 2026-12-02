@@ -2226,8 +2226,6 @@ async fn offer_gate(
 ) -> Option<MayServe> {
     let (whole, chunked) = match store.blob_plan(row).await {
         Ok(PlanStep::Ready(h)) => (h.stored_len, h.chunks > 1),
-        // A chunked file's manifest is asked for before its plan is Ready.
-        Ok(PlanStep::Fetch(_)) => return None,
         Ok(PlanStep::No(n)) if &*n.0 == BLOB_WORD_BYTES_IN_ROW => {
             count(BYTES_IN_ROW);
             return Some(MayServe::No(n));

@@ -296,7 +296,6 @@ async fn offering_pair(
         ma.metrics_totals(),
         mb.metrics_totals()
     );
-    drop((ma, mb));
     (a, b, meshes)
 }
 
