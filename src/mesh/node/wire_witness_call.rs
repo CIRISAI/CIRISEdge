@@ -1152,6 +1152,74 @@ async fn node_a_failed_bulk_dial_never_falls_back_onto_shaped_frames() {
     stop(c).await;
 }
 
+/// Would catch a peer that has agreed to carry replication on the bulk link
+/// being barred from media dials after two refused opens: under load the
+/// responder refuses a bulk open until it has read its own probe's answer
+/// (`mesh_media_wait_standing`), the dialler counted two failures, took the
+/// peer for one that cannot open media links, and bulk replication to it
+/// never started (a 10-minute bar). An agreed peer backs off and is retried;
+/// a peer that never agreed is barred at two, as before.
+#[tokio::test(start_paused = true)]
+async fn node_a_bulk_agreed_peer_is_not_barred_by_two_refused_opens() {
+    let c = cast_build(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+        true,
+        &[],
+        &[],
+        None,
+        true,
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    until_counted(
+        "the bulk session runs at both ends",
+        60,
+        &[&c.meshes[0], &c.meshes[1]],
+        || async {
+            count_node(&c.meshes[0], "mesh_bulk_repl_started") >= 1
+                && count_node(&c.meshes[1], "mesh_bulk_repl_started") >= 1
+        },
+    )
+    .await;
+    let sh = &c.meshes[0].sh;
+    let bob = c.meshes[1].destination;
+    let stranger = [9u8; 16];
+    let barred = |d: &[u8; 16]| {
+        sh.media_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .no_media
+            .contains_key(d)
+    };
+    assert!(
+        sh.media_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bulk_dests
+            .contains(&bob),
+        "bob agreed"
+    );
+    for _ in 0..(super::super::BULK_FAILS_TO_BAR - 1) {
+        super::super::media_dial_failed(sh, bob);
+        assert!(!barred(&bob), "an agreed peer is not barred early");
+    }
+    super::super::media_dial_failed(sh, bob);
+    assert!(barred(&bob), "but is barred after the bound");
+    super::super::media_dial_failed(sh, stranger);
+    assert!(!barred(&stranger));
+    super::super::media_dial_failed(sh, stranger);
+    assert!(
+        barred(&stranger),
+        "a peer that never agreed is barred at two"
+    );
+    stop(c).await;
+}
+
 /// Would catch a peer with no media plane that cannot be called at all: with
 /// the identity link unshaped the call rides it.
 #[tokio::test(start_paused = true)]

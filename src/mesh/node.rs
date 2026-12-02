@@ -2341,6 +2341,12 @@ const NO_MEDIA_FOR: Duration = Duration::from_mins(10);
 /// Media link dials that fail before attribution, before a peer is taken to
 /// be one that cannot open a media link.
 const MEDIA_FAILS_TO_FALLBACK: u32 = 2;
+/// The same, for a peer that has AGREED to carry replication on the bulk
+/// link. Such a peer opens media links by its own word, so a refused open is
+/// the peer's own books lagging ours (it has not yet read our probe's answer),
+/// not a peer that cannot: the dial backs off (2 s, 4 s, ... up to 10 s) for
+/// this many failures, about a minute, before it is barred.
+const BULK_FAILS_TO_BAR: u32 = 8;
 /// How long a call waits before asking the store's standing read again.
 const MEDIA_STANDING_RETRY: Duration = Duration::from_secs(5);
 /// A media link this end dialled that ends sooner than this after it came up
@@ -2923,7 +2929,12 @@ fn media_dial_failed(sh: &Arc<Shared>, dest: [u8; 16]) {
             dest,
             (n, now + Duration::from_secs(u64::from(n.min(5)) * 2)),
         );
-        if n >= MEDIA_FAILS_TO_FALLBACK {
+        let limit = if st.bulk_dests.contains(&dest) {
+            BULK_FAILS_TO_BAR
+        } else {
+            MEDIA_FAILS_TO_FALLBACK
+        };
+        if n >= limit {
             st.no_media.insert(dest, now + NO_MEDIA_FOR);
             st.fails.remove(&dest);
             true
