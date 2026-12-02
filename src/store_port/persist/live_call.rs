@@ -367,7 +367,7 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
     };
     let receipt_statement = a.store.sign_blob_receipt(&receipt).await.expect("signed");
     a.store
-        .put(receipt_statement.clone(), None)
+        .put(receipt_statement, None)
         .await
         .expect("the receipt is put");
     mesh_changed(ma);
@@ -376,18 +376,26 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
         matches!(b.store.blob_plan(&row).await, Ok(PlanStep::Ready(_)))
     })
     .await;
-    // The receipt row is not on the bulk lane's selectors at this pin: it is
-    // offered to B as a replicated row, as the other rows are.
-    let (_, receipt_row) = b
-        .store
-        .id_of(&receipt_statement)
-        .await
-        .unwrap()
-        .expect("a row statement");
-    b.store
-        .apply(&PeerRef::new(&a.key), receipt_statement, receipt_row)
-        .await
-        .expect("the receipt reaches B");
+    // The receipt row follows its file row's audience and rides the shaped
+    // identity link as a row (custody:ack is not a bulk family): B holds it by
+    // replication alone, with no explicit apply.
+    let sender = PeerRef::new(&a.key);
+    until("b holds a's receipt by replication", 60, || async {
+        matches!(
+            b.store
+                .may_receive_blob(
+                    &sender,
+                    &id,
+                    &crate::store_port::BlobLink {
+                        shaped: false,
+                        whole_size: 20_000,
+                    },
+                )
+                .await,
+            Ok(crate::store_port::BlobVerdict::Go)
+        )
+    })
+    .await;
     // The bytes: B pulls them from A over the plane-1 link.
     let pull = mb
         .blobs()
