@@ -1724,7 +1724,7 @@ async fn store_port_live_a_chat_row_is_feed_class_2() {
         Value::Text("text".into()),
         Value::Text("hello".into()),
     )]);
-    let draft = content_row(&pen, "chat:message:v1", &body, &facts).expect("a draft");
+    let draft = content_row(&pen, "chat:message:v1", &body, &facts, &[]).expect("a draft");
     let statement = live.store.engine.sign_draft(&draft).await.expect("signed");
     let out = live.store.put(Arc::from(&statement[..]), None).await;
     println!("store_port_live CLASS chat row put -> {out:?}");

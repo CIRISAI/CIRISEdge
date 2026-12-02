@@ -83,8 +83,8 @@ impl Fixture {
             name: "blob.bin",
             codec: None,
         };
-        let draft =
-            file_row(&self.pen, address, size, bytes, &body, &self.facts()).expect("a file row");
+        let draft = file_row(&self.pen, address, size, bytes, &body, &self.facts(), &[])
+            .expect("a file row");
         let statement = self
             .live
             .store
@@ -356,6 +356,7 @@ async fn store_port_live_blobs_a_row_admitted_elsewhere_keeps_the_parked_bytes_a
             codec: None,
         },
         &r.facts(),
+        &[],
     )
     .unwrap();
     let st = s.engine.sign_draft(&draft).await.unwrap();
