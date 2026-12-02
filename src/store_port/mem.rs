@@ -788,6 +788,7 @@ impl StorePort for MemStore {
         statement: Arc<[u8]>,
         offered_row_id: Option<RowId>,
     ) -> Result<PutOutcome, PortError> {
+        self.b_note_statement(None, &statement);
         let mut g = self.lock();
         g.counters.puts += 1;
         Ok(g.ingest(self.rule, statement, offered_row_id))
@@ -795,10 +796,11 @@ impl StorePort for MemStore {
 
     async fn apply(
         &self,
-        _from: &PeerRef,
+        from: &PeerRef,
         statement: Arc<[u8]>,
         offered_row_id: RowId,
     ) -> Result<PutOutcome, PortError> {
+        self.b_note_statement(Some(from), &statement);
         let mut g = self.lock();
         g.counters.applies += 1;
         Ok(g.ingest(self.rule, statement, Some(offered_row_id)))
@@ -1264,6 +1266,45 @@ impl StorePort for MemStore {
             last = Some(*c);
         }
         Ok((peers, last))
+    }
+
+    async fn may_offer_blob(
+        &self,
+        peer: &PeerRef,
+        id: &BlobId,
+        link: &crate::store_port::BlobLink,
+        bytes_held: bool,
+    ) -> Result<crate::store_port::BlobVerdict, PortError> {
+        self.b_may_offer(peer, id, link, bytes_held)
+    }
+
+    async fn may_receive_blob(
+        &self,
+        from: &PeerRef,
+        id: &BlobId,
+        link: &crate::store_port::BlobLink,
+    ) -> Result<crate::store_port::BlobVerdict, PortError> {
+        self.b_may_receive(from, id, link)
+    }
+
+    async fn own_blob_receipt(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        state: crate::store_port::ReceiptState,
+    ) -> Result<crate::store_port::OwnReceipt, PortError> {
+        self.b_own_receipt(row, id, state)
+    }
+
+    async fn sign_blob_receipt(
+        &self,
+        draft: &crate::store_port::ReceiptDraft,
+    ) -> Result<Arc<[u8]>, PortError> {
+        self.b_sign_receipt(draft)
+    }
+
+    async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
+        self.b_cut(row)
     }
 }
 

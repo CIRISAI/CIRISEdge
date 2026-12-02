@@ -22,15 +22,22 @@ use ciris_persist::ask::blobs::{
     self as eb, BlobPlaneError, FileAddress, FileRow, MayServe as EngineMayServe, ParkRefusal,
     PutOutcome as EnginePut,
 };
+use ciris_persist::ask::produce::{Pen, RoomVoice};
 use ciris_persist::engine::BackendDispatch;
+use ciris_persist::federation::custody_ack::CustodyState;
+use ciris_persist::federation::edition2::emit::Draft;
+use ciris_persist::federation::edition2::produce::signer_identity;
 use ciris_persist::federation::{BlobError, BlobStorage};
+use ciris_persist::present::k5::{blob as kblob, copy as kcopy, planes as kplanes};
 
 use super::{
     audience_error, port_error, unavailable, AdoptItem, AdoptOutcome, Arc, EngineRowId, PeerRef,
     PersistStore, PortError, ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
 };
 use crate::store_port::{
-    BlobId, BlobWriter, ChunkEntry, MayServe, PlanHead, PlanStep, Published, WriteOutcome,
+    BlobId, BlobLink, BlobVerdict, BlobWait, BlobWriter, ChunkEntry, MayServe, OwnReceipt,
+    PlanHead, PlanStep, Published, ReceiptDraft, ReceiptState, WriteOutcome,
+    BLOB_WORD_BYTES_IN_ROW,
 };
 
 /// The most blobs being written at once. A begin over it is refused.
@@ -73,6 +80,10 @@ pub const BLOB_SEALED: &str = "blob_sealed_not_plain";
 pub const BLOB_CHUNKED: &str = "blob_chunked_not_served";
 /// A blob call over a bound the port states.
 pub const BLOB_OVER_PORT_BOUND: &str = "blob_over_port_bound";
+/// The node has no signer that can sign a receipt: a wait, never a refusal.
+pub const BLOB_NO_SIGNER: &str = "blob_receipt_no_signer";
+/// A receipt asked for a blob that is not the file row's digest.
+pub const BLOB_RECEIPT_NOT_THE_DIGEST: &str = "blob_receipt_not_the_digest";
 
 struct Assembly {
     declared: u64,
@@ -187,8 +198,16 @@ pub fn plane_error(e: &BlobPlaneError) -> PortError {
 }
 
 /// The plan of a held file row. An inline file is one chunk, its digest.
+///
+/// **A file of at most 16 KiB has no blob** (CC 5.3, the Kernel's
+/// `bytes_in_row`): its bytes ride in its row, so the plan answers `No`
+/// (the only answer that ends a pull) and neither gate is asked. The host
+/// reads the bytes from the row.
 pub fn plan_of(f: &FileRow) -> Result<PlanStep, PortError> {
     match &f.address {
+        FileAddress::Digest(_) if f.size <= crate::store_port::plane::SHAPED_FILE_MAX => {
+            Ok(PlanStep::No(RefusalName::new(BLOB_WORD_BYTES_IN_ROW)))
+        }
         FileAddress::Digest(d) => Ok(PlanStep::Ready(PlanHead {
             root: BlobId(*d),
             chunks: 1,
@@ -311,6 +330,78 @@ pub fn descriptor_of(digest: &[u8; 32], plain_len: u64) -> Arc<[u8]> {
     d.extend_from_slice(digest);
     d.extend_from_slice(&plain_len.to_be_bytes());
     Arc::from(d)
+}
+
+/// The Kernel's link facts for a peer the node has proven on a link. A shaped
+/// link is shaped-only (it carries rows only); an unshaped one is one link.
+/// `whole_size` is the file's declared whole size.
+pub fn kernel_link(attributed: &str, link: &BlobLink) -> kcopy::LinkFacts<String> {
+    kcopy::LinkFacts {
+        attributed: Some(attributed.to_owned()),
+        key_matches_row: true,
+        announced: false,
+        shaping: if link.shaped {
+            kplanes::LinkShaping::ShapedOnly {
+                frame_limit: crate::store_port::plane::SHAPED_FRAME_LIMIT,
+            }
+        } else {
+            kplanes::LinkShaping::None
+        },
+        wants: kcopy::Want::Bytes,
+        whole_size: link.whole_size,
+    }
+}
+
+/// The Kernel's gate answer as the port's, its word verbatim.
+pub fn verdict_of<I>(v: &kblob::Verdict<I>) -> BlobVerdict {
+    match v {
+        kblob::Verdict::Go => BlobVerdict::Go,
+        kblob::Verdict::Wait(kblob::Pending::OwnReceipt) => {
+            BlobVerdict::Wait(BlobWait::OwnReceiptPending)
+        }
+        kblob::Verdict::Wait(kblob::Pending::Row(_)) => BlobVerdict::Wait(BlobWait::Row),
+        kblob::Verdict::Refuse(r) => BlobVerdict::Refuse(RefusalName::new(r.as_str())),
+    }
+}
+
+/// A gate that could not read the rows it needs is a wait on a row, never a
+/// refusal; any other fault is the store's.
+pub fn gate_answer<I>(
+    r: Result<kblob::Verdict<I>, BlobPlaneError>,
+) -> Result<BlobVerdict, PortError> {
+    match r {
+        Ok(v) => Ok(verdict_of(&v)),
+        Err(BlobPlaneError::Waiting { .. } | BlobPlaneError::RoomUnresolved(_)) => {
+            Ok(BlobVerdict::Wait(BlobWait::Row))
+        }
+        Err(e) => Err(plane_error(&e)),
+    }
+}
+
+/// The port's receipt state as the store's.
+pub fn custody_state(s: ReceiptState) -> CustodyState {
+    match s {
+        ReceiptState::Here => CustodyState::Here,
+        ReceiptState::None => CustodyState::None,
+    }
+}
+
+/// The port's draft as the store's.
+pub fn engine_draft(d: &ReceiptDraft) -> Draft {
+    Draft {
+        protected: d.protected.clone(),
+        payload: d.payload.clone(),
+        sig_structure: d.sig_structure.clone(),
+    }
+}
+
+/// The store's draft as the port's.
+pub fn port_draft(d: &Draft) -> ReceiptDraft {
+    ReceiptDraft {
+        protected: d.protected.clone(),
+        payload: d.payload.clone(),
+        sig_structure: d.sig_structure.clone(),
+    }
 }
 
 // ---- the verbs -------------------------------------------------------------
@@ -508,6 +599,122 @@ impl PersistStore {
     pub(super) fn abort_blob_impl(&self, w: BlobWriter) {
         self.blobs.abort(w);
     }
+
+    /// This node's own key, as the store names it (the identity-ref its
+    /// statements carry as `iss`).
+    async fn own_key(&self) -> Result<String, PortError> {
+        self.engine
+            .local_derived_key_id()
+            .await
+            .map_err(|_| PortError::Unavailable(BLOB_NO_SIGNER.to_owned()))
+    }
+
+    pub(super) async fn may_offer_blob_impl(
+        &self,
+        peer: &PeerRef,
+        id: &BlobId,
+        link: &BlobLink,
+        bytes_held: bool,
+    ) -> Result<BlobVerdict, PortError> {
+        let me = self.own_key().await?;
+        let peer_key = peer.0.to_string();
+        let dir = self.dir();
+        gate_answer(
+            eb::may_offer_blob(
+                dir.as_ref(),
+                &me,
+                &peer_key,
+                &id.0,
+                &kernel_link(&peer_key, link),
+                bytes_held,
+            )
+            .await,
+        )
+    }
+
+    pub(super) async fn may_receive_blob_impl(
+        &self,
+        from: &PeerRef,
+        id: &BlobId,
+        link: &BlobLink,
+    ) -> Result<BlobVerdict, PortError> {
+        let me = self.own_key().await?;
+        let from_key = from.0.to_string();
+        let dir = self.dir();
+        gate_answer(
+            eb::may_receive_blob(
+                dir.as_ref(),
+                &me,
+                &from_key,
+                &id.0,
+                &kernel_link(&from_key, link),
+            )
+            .await,
+        )
+    }
+
+    pub(super) async fn own_blob_receipt_impl(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        state: ReceiptState,
+    ) -> Result<OwnReceipt, PortError> {
+        let Some(f) = self.file_row(row).await? else {
+            return Err(PortError::Unavailable(BLOB_NOT_HELD.to_owned()));
+        };
+        match &f.address {
+            FileAddress::Digest(d) if d == &id.0 => {}
+            _ => {
+                return Err(PortError::Unavailable(
+                    BLOB_RECEIPT_NOT_THE_DIGEST.to_owned(),
+                ))
+            }
+        }
+        // A private room's receipt is signed by the room key, which the node
+        // keeps and edge does not hold: the host signs.
+        if f.sealed {
+            return Ok(OwnReceipt::ToHost);
+        }
+        let signer = self
+            .engine
+            .composite_signer("custody_ack")
+            .map_err(|_| PortError::Unavailable(BLOB_NO_SIGNER.to_owned()))?;
+        let (kid, iss) = signer_identity(signer)
+            .await
+            .map_err(|_| PortError::Unavailable(BLOB_NO_SIGNER.to_owned()))?;
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let dir = self.dir();
+        let draft = eb::own_receipt(
+            dir.as_ref(),
+            &Pen { kid, iss },
+            &EngineRowId(row.0),
+            custody_state(state),
+            RoomVoice::Public,
+            at,
+        )
+        .await
+        .map_err(|e| plane_error(&e))?;
+        Ok(OwnReceipt::Draft(port_draft(&draft)))
+    }
+
+    pub(super) async fn sign_blob_receipt_impl(
+        &self,
+        draft: &ReceiptDraft,
+    ) -> Result<Arc<[u8]>, PortError> {
+        self.engine
+            .sign_draft(&engine_draft(draft))
+            .await
+            .map(Arc::from)
+            .map_err(|_| PortError::Unavailable(BLOB_NO_SIGNER.to_owned()))
+    }
+
+    pub(super) async fn cut_blob_if_withdrawn_impl(&self, row: &RowId) -> Result<bool, PortError> {
+        with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0))
+            .await
+            .map_err(|e| plane_error(&e)))
+    }
 }
 
 #[cfg(test)]
@@ -527,14 +734,14 @@ mod tests {
 
     #[test]
     fn blobs_plan_of_an_inline_file_is_one_chunk_at_its_digest() {
-        let f = file(FileAddress::Digest([7; 32]), 90);
+        let f = file(FileAddress::Digest([7; 32]), 16_385);
         assert_eq!(
             plan_of(&f).unwrap(),
             PlanStep::Ready(PlanHead {
                 root: BlobId([7; 32]),
                 chunks: 1,
-                plain_len: 90,
-                stored_len: 90
+                plain_len: 16_385,
+                stored_len: 16_385
             })
         );
         let c = chunks_of(&f, 0, 8).unwrap();
@@ -542,6 +749,75 @@ mod tests {
         assert_eq!(c[0].id, BlobId([7; 32]));
         assert!(chunks_of(&f, 1, 8).unwrap().is_empty());
         assert!(chunks_of(&f, 0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn blobs_a_file_of_16384_bytes_has_no_blob_its_plan_answers_bytes_in_row() {
+        for size in [0, 90, 16_384] {
+            let f = file(FileAddress::Digest([7; 32]), size);
+            assert_eq!(
+                plan_of(&f).unwrap(),
+                PlanStep::No(RefusalName::new("bytes_in_row")),
+                "size {size}"
+            );
+        }
+        let big = file(FileAddress::Digest([7; 32]), 16_385);
+        assert!(matches!(plan_of(&big).unwrap(), PlanStep::Ready(_)));
+    }
+
+    #[test]
+    fn blobs_the_kernels_words_map_verbatim_and_a_wait_is_never_a_refusal() {
+        use ciris_persist::present::k5::blob::{Pending, Refusal, Verdict};
+        let v = |x: Verdict<u8>| verdict_of(&x);
+        assert_eq!(v(Verdict::Go), BlobVerdict::Go);
+        assert_eq!(
+            v(Verdict::Wait(Pending::OwnReceipt)),
+            BlobVerdict::Wait(BlobWait::OwnReceiptPending)
+        );
+        assert_eq!(
+            v(Verdict::Wait(Pending::Row(1))),
+            BlobVerdict::Wait(BlobWait::Row)
+        );
+        for (r, w) in [
+            (Refusal::BytesInRow, "bytes_in_row"),
+            (Refusal::NoFileRow, "no_file_row"),
+            (Refusal::UnsolicitedBlob, "unsolicited_blob"),
+            (Refusal::BytesNotHeld, "bytes_not_held"),
+            (Refusal::SenderNoReceipt, "sender_no_receipt"),
+        ] {
+            assert_eq!(
+                v(Verdict::Refuse(r)),
+                BlobVerdict::Refuse(RefusalName::new(w))
+            );
+        }
+        // Rows the gate reads not held yet: a wait on a row.
+        let lacks = BlobPlaneError::Waiting { lacks: Vec::new() };
+        assert_eq!(
+            gate_answer::<u8>(Err(lacks)).unwrap(),
+            BlobVerdict::Wait(BlobWait::Row)
+        );
+    }
+
+    #[test]
+    fn blobs_a_shaped_link_is_shaped_only_and_the_size_is_the_files() {
+        let l = kernel_link(
+            "peer",
+            &BlobLink {
+                shaped: true,
+                whole_size: 20_000,
+            },
+        );
+        assert!(matches!(l.shaping, kplanes::LinkShaping::ShapedOnly { .. }));
+        assert_eq!(l.whole_size, 20_000);
+        assert_eq!(l.attributed.as_deref(), Some("peer"));
+        let u = kernel_link(
+            "peer",
+            &BlobLink {
+                shaped: false,
+                whole_size: 1,
+            },
+        );
+        assert!(matches!(u.shaping, kplanes::LinkShaping::None));
     }
 
     #[test]

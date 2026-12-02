@@ -15,7 +15,6 @@ use super::blobs::{
 };
 use super::live_tests::{founded_room, now_ms, Live};
 use super::*;
-use crate::store_port::PlanHead;
 
 /// A founded public room (`Fixture`), and what a file row in it needs.
 pub(crate) struct Fixture {
@@ -143,15 +142,8 @@ async fn store_port_live_blobs_a_public_inline_file_goes_in_and_out_through_the_
     // The plan: the address and the size, from the row, one chunk.
     let plan = s.blob_plan(&row).await.expect("plan");
     println!("store_port_live_blobs plan -> {plan:?}");
-    assert_eq!(
-        plan,
-        PlanStep::Ready(PlanHead {
-            root: id,
-            chunks: 1,
-            plain_len: bytes.len() as u64,
-            stored_len: bytes.len() as u64,
-        })
-    );
+    // A file of at most 16 KiB has no blob: its plan answers by name.
+    assert_eq!(plan, PlanStep::No(RefusalName::new("bytes_in_row")));
     let chunks = s.plan_chunks(&row, 0, 8).await.expect("chunks");
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].id, id);
@@ -323,10 +315,10 @@ async fn store_port_live_blobs_three_parts_assemble_to_the_same_bytes() {
     let (_st, row) = r.put_inline(&whole).await;
     assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
     assert_eq!(&*s.get_blob(&id).await.unwrap().unwrap(), &whole[..]);
-    assert!(matches!(
+    assert_eq!(
         s.blob_plan(&row).await.unwrap(),
-        PlanStep::Ready(_)
-    ));
+        PlanStep::No(RefusalName::new("bytes_in_row"))
+    );
 }
 
 /// The row reaches the store by a door that is not the port's `put`: the
@@ -541,4 +533,199 @@ async fn store_port_live_blobs_a_backdated_founding_is_held_on_the_covering_reco
         held,
         Some(WaitKind::Other(Arc::from(super::KEY_WAIT_COVERING_RECORD)))
     );
+}
+
+/// Every statement `from` holds, offered to `to` through `apply` as `peer`.
+/// Three passes, so a row that waits on another lands once its cause is in.
+async fn copy_rows(from: &PersistStore, to: &PersistStore, peer: &PeerRef) {
+    let mut pending = Vec::new();
+    let mut cur = None;
+    loop {
+        let page = from.since(cur, 500).await.unwrap();
+        for it in &page.items {
+            let st = from.get(&it.statement_id).await.unwrap().unwrap();
+            pending.push((it.row_id, st.bytes));
+        }
+        cur = page.items.last().map(|i| i.cursor);
+        if !page.more {
+            break;
+        }
+    }
+    for _ in 0..3 {
+        for (rid, st) in &pending {
+            let _ = to.apply(peer, st.clone(), *rid).await;
+        }
+    }
+}
+
+/// A blob moves only between receipt holders (CC 3.1.3.3, the Kernel's
+/// `blob`), on real engines: the holder waits on its own `here`, signs it,
+/// and only then offers; the receiver refuses a sender whose `here` it does
+/// not hold, and takes the blob once it does; a node with no file row refuses
+/// both ways by name; a file of at most 16 KiB has no blob at all. Catches a
+/// gate that is asked over the wrong digest or size, and a receipt the store
+/// would not keep.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story, told once
+async fn persist_adapter_a_blob_moves_only_between_receipt_holders() {
+    use super::live_tests::open_composite_pub;
+    use crate::store_port::{
+        BlobLink, BlobVerdict, BlobWait, OwnReceipt, ReceiptState, BLOB_WORD_BYTES_IN_ROW,
+        BLOB_WORD_NO_FILE_ROW, BLOB_WORD_SENDER_NO_RECEIPT, BLOB_WORD_UNSOLICITED,
+    };
+    let r = room(0xba).await;
+    let a = &r.live.store;
+    // One member on two devices: the peer each store is asked about is the
+    // member the room's audience allows (as the pull witness does).
+    let (b_live, _) = open_composite_pub(0xba).await;
+    let b = &b_live.store;
+    let me = PeerRef::new(&r.pen.iss);
+    let big: Vec<u8> = (0..20_000u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let (_st, row) = r.put_inline(&big).await;
+    adopt_bytes(a, &row, &big).await;
+    let id = BlobId(Sha256::digest(&big).into());
+    let link = |whole_size| BlobLink {
+        shaped: false,
+        whole_size,
+    };
+
+    // A holds the bytes and the row but has signed no receipt: it waits.
+    assert_eq!(
+        a.may_offer_blob(&me, &id, &link(20_000), true)
+            .await
+            .unwrap(),
+        BlobVerdict::Wait(BlobWait::OwnReceiptPending)
+    );
+    // The bytes are not held: refused by name, before the receipt is read.
+    assert_eq!(
+        a.may_offer_blob(&me, &id, &link(20_000), false)
+            .await
+            .unwrap(),
+        BlobVerdict::Refuse(RefusalName::new(
+            crate::store_port::BLOB_WORD_BYTES_NOT_HELD
+        ))
+    );
+    // A signs its own here and puts it: now it may offer.
+    let OwnReceipt::Draft(draft) = a
+        .own_blob_receipt(&row, &id, ReceiptState::Here)
+        .await
+        .expect("a draft")
+    else {
+        panic!("a public room's receipt is the node key's");
+    };
+    let statement = a.sign_blob_receipt(&draft).await.expect("signed");
+    let receipt_row = a.id_of(&statement).await.unwrap().map(|(_, r)| r);
+    let put = a.put(statement, None).await.expect("put");
+    assert!(
+        matches!(put, PutOutcome::Admitted | PutOutcome::AlreadyHeld),
+        "{put:?}"
+    );
+    assert_eq!(
+        a.may_offer_blob(&me, &id, &link(20_000), true)
+            .await
+            .unwrap(),
+        BlobVerdict::Go
+    );
+
+    // B holds the file row (it was asked for) and not A's receipt: refused.
+    // The receipt is the row A signed last, so it is copied after this ask.
+    let held_before_receipt = {
+        let mut rows = Vec::new();
+        let mut cur = None;
+        loop {
+            let page = a.since(cur, 500).await.unwrap();
+            for it in &page.items {
+                let st = a.get(&it.statement_id).await.unwrap().unwrap();
+                rows.push((it.row_id, st.bytes));
+            }
+            cur = page.items.last().map(|i| i.cursor);
+            if !page.more {
+                break;
+            }
+        }
+        rows
+    };
+    for _ in 0..3 {
+        for (rid, st) in &held_before_receipt {
+            if Some(*rid) == receipt_row {
+                continue;
+            }
+            let _ = b.apply(&me, st.clone(), *rid).await;
+        }
+    }
+    assert_eq!(
+        b.may_receive_blob(&me, &id, &link(20_000)).await.unwrap(),
+        BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_SENDER_NO_RECEIPT))
+    );
+    // The receipt reaches B: the blob may be taken.
+    copy_rows(a, b, &me).await;
+    assert_eq!(
+        b.may_receive_blob(&me, &id, &link(20_000)).await.unwrap(),
+        BlobVerdict::Go
+    );
+    // The size is the file's: a link that states 16,384 is a file with no blob.
+    assert_eq!(
+        b.may_receive_blob(&me, &id, &link(16_384)).await.unwrap(),
+        BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_BYTES_IN_ROW))
+    );
+    // A shaped link refuses the bytes of a large file by the plane's word.
+    let shaped = BlobLink {
+        shaped: true,
+        whole_size: 20_000,
+    };
+    assert_eq!(
+        b.may_receive_blob(&me, &id, &shaped).await.unwrap(),
+        BlobVerdict::Refuse(RefusalName::new("too_large"))
+    );
+
+    // B keeps the bytes, then signs its own here.
+    adopt_bytes(b, &row, &big).await;
+    let OwnReceipt::Draft(own) = b
+        .own_blob_receipt(&row, &id, ReceiptState::Here)
+        .await
+        .expect("a draft")
+    else {
+        panic!("a public room's receipt is the node key's");
+    };
+    let st = b.sign_blob_receipt(&own).await.expect("signed");
+    assert!(matches!(
+        b.put(st, None).await.expect("put"),
+        PutOutcome::Admitted | PutOutcome::AlreadyHeld
+    ));
+    assert_eq!(
+        b.may_offer_blob(&me, &id, &link(20_000), true)
+            .await
+            .unwrap(),
+        BlobVerdict::Go
+    );
+
+    // A node that holds no file row for the digest refuses both ways.
+    let (c_live, _) = open_composite_pub(0xbb).await;
+    let c = &c_live.store;
+    assert_eq!(
+        c.may_receive_blob(&me, &id, &link(20_000)).await.unwrap(),
+        BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_UNSOLICITED))
+    );
+    assert_eq!(
+        c.may_offer_blob(&me, &id, &link(20_000), true)
+            .await
+            .unwrap(),
+        BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_NO_FILE_ROW))
+    );
+
+    // A file of 16,384 bytes carries its bytes in its row: its plan answers
+    // by name, and no receipt exists for it.
+    let small: Vec<u8> = vec![7u8; 16_384];
+    let (_st, srow) = r.put_inline(&small).await;
+    assert_eq!(
+        a.blob_plan(&srow).await.unwrap(),
+        PlanStep::No(RefusalName::new(BLOB_WORD_BYTES_IN_ROW))
+    );
+    let sid = BlobId(Sha256::digest(&small).into());
+    assert!(a
+        .own_blob_receipt(&srow, &sid, ReceiptState::Here)
+        .await
+        .is_err());
 }
