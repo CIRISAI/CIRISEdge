@@ -2385,6 +2385,9 @@ fn direct_notice(sh: &Arc<Shared>, n: DirectNotice) {
                 now_ms: sh.clock.now_ms(),
             });
             sh.rec.count("mesh_node_path_changed", sh.scope_of(link));
+            if let Some(c) = sh.call.get() {
+                c.on_path_changed(link, path);
+            }
         }
         DirectNotice::Reprofile { link, profile, .. } => {
             // HOOKUP pacer and blob: the path moved, so the budget forgets the
@@ -3204,14 +3207,17 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                                 sh.rec.count("mesh_media_duplicate_link", Scope::Link(old));
                                 drop_link(old);
                             }
-                            {
+                            let dial_ms = {
                                 let mut st = sh
                                     .media_state
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                st.dialling.remove(&dest);
+                                let dial = st.dialling.remove(&dest).map(|t| {
+                                    u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+                                });
                                 st.last_used.insert(dest, tokio::time::Instant::now());
-                            }
+                                dial
+                            };
                             // The call sees a member's link go down before the
                             // replacing link comes up, and never hands over a link
                             // that is still inside its crossing window.
@@ -3250,6 +3256,8 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                                     media_in: m.inbound,
                                     seal: m.seal,
                                     shaped: false,
+                                    path: sh.layer.path_of(link, dest),
+                                    dial_ms,
                                 });
                             }
                         }
@@ -3582,6 +3590,8 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                         media_in: m.inbound,
                         seal: m.seal,
                         shaped: false,
+                        path: destination.map_or(PathKind::Unknown, |d| sh.layer.path_of(link, d)),
+                        dial_ms: None,
                     };
                     match (sh.media_plane, destination) {
                         // Calls ride a media-plane link. This link is kept

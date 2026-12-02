@@ -32,7 +32,8 @@ use crate::call::types::{
 use crate::store_port::PeerRef;
 
 use super::{
-    CallCore, CallEvent, CallStart, CoreError, CoreIn, CoreOut, HostCmd, Roster, RosterMember,
+    capped, CallCore, CallEvent, CallStart, CoreError, CoreIn, CoreOut, HostCmd, LegPath, Roster,
+    RosterMember, CALL_LEG_ROWS_MAX, STATS_ROLL_MS, STREAM_STATS_KEEP_MS,
 };
 
 const T0: u64 = 1_000_000_000;
@@ -190,6 +191,12 @@ impl Net {
 
     /// A link between `a` and `b`, both ways.
     fn connect(&mut self, a: usize, b: usize) {
+        self.connect_as(a, b, LegPath::Direct, None);
+    }
+
+    /// A link between `a` and `b`, both ways, on `path`, opened `opened_ms`
+    /// after its dial.
+    fn connect_as(&mut self, a: usize, b: usize, path: LegPath, opened_ms: Option<u64>) {
         for (x, y) in [(a, b), (b, a)] {
             let k = Self::key_byte(x, y);
             self.nodes[x].tx.insert(
@@ -212,6 +219,8 @@ impl Net {
                     m,
                     link: LinkId(x as u64),
                     rx,
+                    path,
+                    opened_ms,
                 },
             );
         }
@@ -290,7 +299,14 @@ impl Net {
                                 },
                             });
                         }
-                        self.input(node, CoreIn::EgressSent { to: to_ix, bytes });
+                        self.input(
+                            node,
+                            CoreIn::EgressSent {
+                                to: to_ix,
+                                bytes,
+                                plain: unit.bytes.len() as u64,
+                            },
+                        );
                         if deliver {
                             self.input(node, CoreIn::EgressDelivered { bytes });
                         } else {
@@ -1187,4 +1203,399 @@ fn a_roster_change_that_moves_indexes_rebuilds_and_the_call_carries_on() {
         n.heard(2, "bob"),
         vec!["before".to_owned(), "after".to_owned()]
     );
+}
+
+// ====================================================== legs, streams, stats
+
+/// The legs of a call are its live links, one row each; a leg that went down
+/// is not a row.
+#[test]
+fn leg_stats_names_each_live_leg_once_and_none_after_it_goes_down() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2), ("carol", 3)]);
+    let rows = n.nodes[0].core.leg_stats(n.now);
+    let mut who: Vec<&str> = rows.iter().map(|r| r.member.0.as_ref()).collect();
+    who.sort_unstable();
+    assert_eq!(who, ["bob", "carol"], "each live leg once, never itself");
+    n.disconnect(0, 1);
+    let rows = n.nodes[0].core.leg_stats(n.now);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].member.0.as_ref(), "carol");
+    n.disconnect(0, 2);
+    assert!(n.nodes[0].core.leg_stats(n.now).is_empty());
+}
+
+/// The round trip a leg reports is the last one the host gave, none before.
+#[test]
+fn leg_stats_rtt_is_the_last_smoothed_rtt_the_host_gave() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let bob = n.ix_of(1);
+    assert_eq!(n.nodes[0].core.leg_stats(n.now)[0].rtt_ms, None);
+    n.input(0, CoreIn::Rtt { m: bob, ms: 37.5 });
+    n.input(0, CoreIn::Rtt { m: bob, ms: 41.0 });
+    assert_eq!(n.nodes[0].core.leg_stats(n.now)[0].rtt_ms, Some(41.0));
+    n.input(
+        0,
+        CoreIn::Leg {
+            m: bob,
+            queue_ms: 12.0,
+            busy: true,
+        },
+    );
+    assert_eq!(n.nodes[0].core.leg_stats(n.now)[0].queue_ms, Some(12.0));
+}
+
+/// Bitrate is the plaintext payload of the window, each way, and what one end
+/// sends is what the other receives.
+#[test]
+fn leg_stats_bitrate_counts_plaintext_payload_each_way_per_second() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let sa = n.publish_audio(0);
+    n.run(300);
+    for node in 0..2 {
+        let now = n.now;
+        n.nodes[node].core.roll_stats(now);
+    }
+    let sent_before = n.datagrams.len();
+    for i in 0..50 {
+        n.say(0, sa, &format!("{i:040}"));
+        n.run(20);
+    }
+    for node in 0..2 {
+        let now = n.now;
+        n.nodes[node].core.roll_stats(now);
+    }
+    let a = &n.nodes[0].core.leg_stats(n.now)[0];
+    let b = &n.nodes[1].core.leg_stats(n.now)[0];
+    assert!(a.send_bps > 0, "alice sent: {a:?}");
+    assert_eq!(a.recv_bps, 0, "bob sent nothing");
+    assert_eq!(b.send_bps, 0);
+    assert_eq!(
+        a.send_bps, b.recv_bps,
+        "the plaintext one end sent is the plaintext the other opened"
+    );
+    // 50 chunks in about a second: header, 40 bytes sealed, trailer. The
+    // payload is more than the 40 bytes of media and less than the datagram.
+    let sent = (n.datagrams.len() - sent_before) as u64;
+    assert_eq!(sent, 50);
+    let wire_bits: u64 = n.datagrams[sent_before..]
+        .iter()
+        .map(|d| d.3.len() as u64 * 8)
+        .sum();
+    let window_ms = 50 * 20;
+    let wire_bps = wire_bits * 1000 / window_ms;
+    assert!(a.send_bps > 50 * 40 * 8, "more than the media alone");
+    assert!(a.send_bps < wire_bps, "less than the hop-sealed datagrams");
+}
+
+/// Jitter reads the publisher's signed source time: a steady stream reads
+/// none, one whose copies arrive in uneven spacing reads it.
+#[test]
+fn leg_stats_jitter_reads_the_publishers_signed_source_time() {
+    let jitter_with = |delay: bool| -> Option<f64> {
+        let mut n = Net::new(&[("alice", 1), ("bob", 2)], &[], 1);
+        let mut k = 0u32;
+        n.filter = Box::new(move |_, _, _| {
+            k += 1;
+            if delay && k.is_multiple_of(2) {
+                Fate::Delay(20)
+            } else {
+                Fate::Deliver
+            }
+        });
+        n.connect(0, 1);
+        n.run(100);
+        let sa = n.publish_audio(0);
+        n.run(300);
+        for i in 0..60 {
+            n.say(0, sa, &format!("j{i}"));
+            n.run(20);
+        }
+        n.run(200);
+        n.nodes[1].core.leg_stats(n.now)[0].jitter_ms
+    };
+    let steady = jitter_with(false).expect("a jitter once two chunks arrived");
+    assert!(steady < 0.5, "steady arrival reads {steady}");
+    let uneven = jitter_with(true).expect("jitter");
+    assert!(uneven > 8.0, "uneven arrival reads {uneven}");
+}
+
+/// More rows than a snapshot holds are cut and the cut is counted.
+#[test]
+fn leg_stats_is_capped_at_64_rows_and_counts_the_overflow() {
+    let rows: Vec<u32> = (0..70).collect();
+    let (kept, over) = capped(rows, CALL_LEG_ROWS_MAX);
+    assert_eq!(kept.len(), 64);
+    assert_eq!(over, 6);
+    let (kept, over) = capped((0..64).collect::<Vec<u32>>(), CALL_LEG_ROWS_MAX);
+    assert_eq!((kept.len(), over), (64, 0));
+}
+
+/// A leg that comes up says so: who, on what path, how long the dial took.
+#[test]
+fn leg_up_event_names_the_path_and_the_open_latency_from_the_media_dial() {
+    let mut n = Net::new(&[("alice", 1), ("bob", 2)], &[], 1);
+    let at = n.now;
+    n.connect_as(0, 1, LegPath::Forwarded { hops: 2 }, Some(180));
+    let up: Vec<&CallEvent> = n.nodes[0]
+        .events
+        .iter()
+        .filter(|e| matches!(e, CallEvent::LegUp { .. }))
+        .collect();
+    assert_eq!(up.len(), 1);
+    assert_eq!(
+        *up[0],
+        CallEvent::LegUp {
+            peer: PeerRef::new("bob"),
+            link: 1,
+            path: LegPath::Forwarded { hops: 2 },
+            opened_ms: Some(180),
+            at_ms: at,
+        }
+    );
+    let rows = n.nodes[0].core.leg_stats(n.now);
+    assert_eq!(rows[0].path, LegPath::Forwarded { hops: 2 });
+    assert_eq!(rows[0].opened_ms, Some(180));
+}
+
+/// A leg whose path moves says from where to where, once, and a leg that
+/// hears the path it is already on says nothing.
+#[test]
+fn leg_path_changed_when_the_media_link_goes_direct_and_back() {
+    let mut n = Net::new(&[("alice", 1), ("bob", 2)], &[], 1);
+    n.connect_as(0, 1, LegPath::Forwarded { hops: 1 }, None);
+    n.run(500);
+    let link = LinkId(1);
+    n.input(
+        0,
+        CoreIn::PathChanged {
+            link,
+            path: LegPath::Direct,
+        },
+    );
+    n.input(
+        0,
+        CoreIn::PathChanged {
+            link,
+            path: LegPath::Direct,
+        },
+    );
+    n.run(500);
+    n.input(
+        0,
+        CoreIn::PathChanged {
+            link,
+            path: LegPath::Forwarded { hops: 1 },
+        },
+    );
+    let moves: Vec<(LegPath, LegPath)> = n.nodes[0]
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            CallEvent::LegPathChanged { from, to, .. } => Some((*from, *to)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        moves,
+        [
+            (LegPath::Forwarded { hops: 1 }, LegPath::Direct),
+            (LegPath::Direct, LegPath::Forwarded { hops: 1 }),
+        ]
+    );
+    // A link the call does not hold is no leg.
+    let events = n.nodes[0].events.len();
+    n.input(
+        0,
+        CoreIn::PathChanged {
+            link: LinkId(9),
+            path: LegPath::Direct,
+        },
+    );
+    assert_eq!(n.nodes[0].events.len(), events);
+}
+
+/// A leg that goes down says how long it was up and why.
+#[test]
+fn leg_down_event_states_how_long_the_leg_was_up() {
+    let mut n = Net::new(&[("alice", 1), ("bob", 2), ("carol", 3)], &[], 1);
+    let up_at = n.now;
+    n.connect(0, 1);
+    n.connect(0, 2);
+    n.run(4_000);
+    let down_at = n.now;
+    n.disconnect(0, 1);
+    let down = n.nodes[0]
+        .events
+        .iter()
+        .find_map(|e| match e {
+            CallEvent::LegDown {
+                peer,
+                up_for_ms,
+                cause,
+                at_ms,
+                ..
+            } => Some((peer.clone(), *up_for_ms, *cause, *at_ms)),
+            _ => None,
+        })
+        .expect("a leg went down");
+    assert_eq!(
+        down,
+        (PeerRef::new("bob"), down_at - up_at, "link_closed", down_at)
+    );
+    // A second link to the same member replaces the first: the first goes down
+    // as replaced, the second comes up.
+    let before = n.nodes[0].events.len();
+    n.connect(0, 2);
+    let tail: Vec<&CallEvent> = n.nodes[0].events[before..]
+        .iter()
+        .filter(|e| matches!(e, CallEvent::LegDown { .. } | CallEvent::LegUp { .. }))
+        .collect();
+    assert!(
+        matches!(
+            tail[0],
+            CallEvent::LegDown {
+                cause: "replaced",
+                ..
+            }
+        ),
+        "{tail:?}"
+    );
+    assert!(matches!(tail[1], CallEvent::LegUp { .. }), "{tail:?}");
+}
+
+/// What an own stream sent and what the other end heard, per session: chunks,
+/// payload bytes and frames, with the stream's publisher and kind.
+#[test]
+fn stream_stats_counts_own_chunks_bytes_and_frames_per_session() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let sa = n.publish_audio(0);
+    n.run(300);
+    for i in 0..10 {
+        n.say(0, sa, &format!("{i:040}"));
+        n.run(20);
+    }
+    n.run(600);
+    let own = n.nodes[0].core.stream_stats();
+    assert_eq!(own.len(), 1);
+    let o = &own[0];
+    assert!(o.own);
+    assert_eq!(o.stream, sa);
+    assert_eq!(o.publisher, PeerRef::new("alice"));
+    assert_eq!(o.kind, StreamKind::Media);
+    assert_eq!(o.codec_class, CodecClass::Opaque);
+    assert_eq!((o.chunks, o.bytes, o.frames), (10, 400, 10));
+    let got = n.nodes[1].core.stream_stats();
+    assert_eq!(got.len(), 1, "{got:?}");
+    let g = &got[0];
+    assert!(!g.own);
+    assert_eq!(g.publisher, PeerRef::new("alice"));
+    assert_eq!((g.chunks, g.bytes, g.frames), (10, 400, 10));
+    assert_eq!((g.skipped, g.late, g.duplicates), (0, 0, 0));
+}
+
+/// The reorder window's skips are counted for the stream that lost chunks and
+/// not for the one beside it.
+#[test]
+fn stream_stats_reorder_skips_are_per_stream() {
+    let mut n = Net::new(&[("alice", 1), ("bob", 2)], &[], 1);
+    // Datagrams alternate stream one, stream two. Lose stream one's 4th and
+    // 5th (indexes 6 and 8).
+    let mut k = 0usize;
+    n.filter = Box::new(move |_, _, _| {
+        let i = k;
+        k += 1;
+        if i == 6 || i == 8 {
+            Fate::Drop
+        } else {
+            Fate::Deliver
+        }
+    });
+    n.connect(0, 1);
+    n.run(100);
+    let (s1, s2) = (n.publish_audio(0), n.publish_audio(0));
+    n.run(300);
+    for i in 0..12 {
+        n.say(0, s1, &format!("one-{i}"));
+        n.say(0, s2, &format!("two-{i}"));
+        n.run(20);
+    }
+    n.run(800);
+    let rows = n.nodes[1].core.stream_stats();
+    let of = |s: StreamId| rows.iter().find(|r| r.stream == s).unwrap();
+    assert_eq!(of(s1).skipped, 2, "{rows:?}");
+    assert_eq!(of(s2).skipped, 0, "{rows:?}");
+    assert_eq!(of(s1).frames, 10);
+    assert_eq!(of(s2).frames, 12);
+}
+
+/// Frames per second is read off the publisher's capture time, never off
+/// arrival: a burst that arrives at once is still the rate it was captured at.
+#[test]
+fn stream_stats_fps_reads_capture_time_not_arrival() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let sa = n.publish_audio(0);
+    n.run(300);
+    // Eleven frames captured 20 ms apart, all handed in at one instant.
+    for i in 0..11u64 {
+        n.host(
+            0,
+            HostCmd::Media {
+                stream: sa,
+                frame: MediaFrame {
+                    codec: CodecClass::Opaque,
+                    layer: Layer::BASE,
+                    bytes: vec![i as u8; 20],
+                    capture_ms: n.now - 200 + 20 * i,
+                },
+            },
+        );
+    }
+    n.run(600);
+    let own = n.nodes[0].core.stream_stats();
+    assert_eq!(own[0].fps_x100, 5_000, "ten gaps of 20 ms is 50 fps");
+    let got = n.nodes[1].core.stream_stats();
+    assert_eq!(got[0].fps_x100, 5_000, "{got:?}");
+}
+
+/// A stream that ended stays readable for 30 s, then is gone.
+#[test]
+fn stream_stats_keep_an_ended_stream_for_thirty_seconds() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let sa = n.publish_audio(0);
+    n.run(300);
+    for i in 0..3 {
+        n.say(0, sa, &format!("s{i}"));
+        n.run(20);
+    }
+    n.host(0, HostCmd::Unpublish { stream: sa });
+    n.run(1_000);
+    let ended_at = n.now;
+    for node in 0..2 {
+        let now = n.now;
+        n.nodes[node].core.roll_stats(now);
+        let rows = n.nodes[node].core.stream_stats();
+        assert_eq!(rows.len(), 1, "node {node}: {rows:?}");
+        assert!(rows[0].ended_at_ms.is_some(), "node {node}: {rows:?}");
+        assert_eq!(rows[0].frames, 3);
+    }
+    n.run(STREAM_STATS_KEEP_MS - 5_000);
+    for node in 0..2 {
+        let now = n.now;
+        n.nodes[node].core.roll_stats(now);
+        assert_eq!(
+            n.nodes[node].core.stream_stats().len(),
+            1,
+            "node {node}: still there {} ms after it ended",
+            n.now - ended_at
+        );
+    }
+    n.run(STATS_ROLL_MS + 10_000);
+    for node in 0..2 {
+        let now = n.now;
+        n.nodes[node].core.roll_stats(now);
+        assert!(
+            n.nodes[node].core.stream_stats().is_empty(),
+            "node {node}: gone"
+        );
+    }
 }

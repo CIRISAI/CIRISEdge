@@ -926,12 +926,13 @@ async fn node_on_the_real_adapters_answer_a_call_start_is_the_named_wait() {
         }
     );
     assert!(a.start_pending());
-    assert_eq!(
+    assert!(matches!(
         a.try_call_event().await,
         Some(WireEvent::Waiting {
-            cause: "call_store_unavailable"
+            cause: "call_store_unavailable",
+            ..
         })
-    );
+    ));
     // Two of the runtime's retries pass: still a wait, never a refusal.
     // Two retries of the runtime's 2 s timer, and a second more: a start that
     // waits must still be waiting, which no event can show.
@@ -948,7 +949,10 @@ async fn node_on_the_real_adapters_answer_a_call_start_is_the_named_wait() {
         !a.start_pending()
     })
     .await;
-    assert_eq!(a.try_call_event().await, Some(WireEvent::Started));
+    assert!(matches!(
+        a.try_call_event().await,
+        Some(WireEvent::Started { .. })
+    ));
     assert_eq!(a.count(call_token::STARTED), 1);
     assert!(a.call_reach().await.is_ok());
     stop(c).await;
@@ -1594,11 +1598,13 @@ async fn node_end_call_alone_delivers_the_signed_end_to_the_other_member() {
         )
         .await
         {
-            Ok(Some(WireEvent::Call(crate::call::core::CallEvent::TrackEnded {
-                stream,
-                truncated,
+            Ok(Some(WireEvent::Call {
+                event:
+                    crate::call::core::CallEvent::TrackEnded {
+                        stream, truncated, ..
+                    },
                 ..
-            }))) if stream == sa => {
+            })) if stream == sa => {
                 ended = Some(truncated);
                 break;
             }

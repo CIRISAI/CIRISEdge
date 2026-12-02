@@ -84,27 +84,35 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_chunk_too_long` | `src/call/wire.rs` |
 | `call_chunk_too_short` | `src/call/wire.rs` |
 | `call_chunk_unsolicited` | `src/call/recv.rs` |
-| `call_control_refused` | `src/call/api.rs` |
-| `call_epoch_exhausted` | `src/call/inner.rs` |
+| `call_control_busy` | `src/call/api.rs` |
+| `call_control_closed` | `src/call/api.rs` |
+| `call_end_backgrounded` | `src/mesh/wire/call.rs` |
+| `call_end_host` | `src/call/api.rs` |
+| `call_end_left` | `src/mesh/wire/call.rs` |
+| `call_ended` | `src/call/core.rs` |
+| `call_epoch_exhausted` | `src/call/api.rs` |
 | `call_events_shed` | `src/call/api.rs` |
-| `call_failover` | `src/call/core.rs` |
+| `call_failover` | `src/call/api.rs` |
 | `call_frame_no_call` | `src/mesh/wire/call.rs` |
 | `call_frame_too_large` | `src/call/send.rs` |
 | `call_frame_unknown_link` | `src/mesh/wire/call.rs` |
 | `call_frames_delivered` | `src/call/recv.rs` |
 | `call_frames_dropped_host_behind` | `src/call/api.rs` |
 | `call_header_malformed` | `src/call/send.rs` |
-| `call_inner_open_failed` | `src/call/inner.rs` |
+| `call_inner_open_failed` | `src/call/api.rs` |
 | `call_inner_seq_past_counter` | `src/call/inner.rs` |
-| `call_input_shed` | `src/call/api.rs` |
-| `call_key_not_held` | `src/call/core.rs` |
+| `call_input_shed_control` | `src/call/api.rs` |
+| `call_input_shed_datagram` | `src/call/api.rs` |
+| `call_input_shed_released` | `src/call/api.rs` |
+| `call_key_not_held` | `src/call/api.rs` |
+| `call_leg_stats_overflow` | `src/call/api.rs` |
 | `call_link_event_refused` | `src/mesh/wire/call.rs` |
 | `call_link_not_on_roster` | `src/mesh/wire/call.rs` |
 | `call_link_shaped` | `src/mesh/wire/call.rs` |
 | `call_link_too_small` | `src/call/api.rs` |
 | `call_link_unknown` | `src/call/api.rs` |
-| `call_link_unknown_member` | `src/call/core.rs` |
-| `call_links_full` | `src/call/core.rs` |
+| `call_link_unknown_member` | `src/call/api.rs` |
+| `call_links_full` | `src/call/api.rs` |
 | `call_media_closed` | `src/call/port.rs` |
 | `call_media_congested` | `src/call/port.rs` |
 | `call_media_not_ready` | `src/call/port.rs` |
@@ -137,13 +145,15 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_roster_resync` | `src/call/core.rs` |
 | `call_roster_stale` | `src/call/core.rs` |
 | `call_roster_too_large` | `src/call/core.rs` |
-| `call_seal_failed` | `src/call/inner.rs` |
+| `call_seal_failed` | `src/call/api.rs` |
 | `call_shed` | `src/call/wire.rs` |
 | `call_stamp` | `src/call/wire.rs` |
+| `call_start_failed` | `src/mesh/wire/call.rs` |
 | `call_start_waiting` | `src/mesh/wire/call.rs` |
 | `call_started` | `src/mesh/wire/call.rs` |
 | `call_store_unavailable` | `src/mesh/wire/call.rs` |
 | `call_store_waiting` | `src/mesh/wire/call.rs` |
+| `call_stream_stats_overflow` | `src/call/api.rs` |
 | `call_stream_unknown` | `src/call/send.rs` |
 | `call_streams_full` | `src/call/core.rs` |
 | `call_subscribe` | `src/call/wire.rs` |
@@ -616,4 +626,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-607 tokens.
+617 tokens.

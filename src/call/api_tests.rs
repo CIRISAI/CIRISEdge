@@ -15,7 +15,7 @@ use crate::call::auth::{BindingSigner, CodecToken};
 use crate::call::core::RosterMember;
 use crate::call::keys::{stream_key_name, FixedKeys};
 use crate::call::testkit::{composite, keys_for, room};
-use crate::call::types::{CallId, CodecClass, Layer};
+use crate::call::types::{CallId, Class, CodecClass, Layer};
 
 const BASE_MS: u64 = 1_000_000_000;
 
@@ -183,6 +183,8 @@ async fn pair() -> (Side, Side) {
                     link: if key == 1 { LinkId(0) } else { LinkId(1) },
                     seq: AtomicU32::new(0),
                 }),
+                path: LegPath::Direct,
+                opened_ms: None,
             })
             .unwrap();
     }
@@ -283,4 +285,208 @@ async fn a_publish_without_the_key_is_refused_by_name_and_end_stops_the_driver()
         .unwrap();
     assert_eq!(a.call.end().unwrap_err(), CallError::Ended);
     assert!(a.call.next_frame().await.is_none());
+}
+
+// ====================================================== drops, stats, summary
+
+/// A control way out whose answer the test sets: 0 sends, 1 busy, 2 closed.
+struct SetCtl(std::sync::atomic::AtomicU8);
+
+impl CallControlOut for SetCtl {
+    fn send(&self, _link: LinkId, _message: &[u8]) -> Result<(), ControlSendError> {
+        match self.0.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            1 => Err(ControlSendError::Busy),
+            _ => Err(ControlSendError::Closed),
+        }
+    }
+}
+
+fn ports_with(
+    ctl: Arc<dyn CallControlOut>,
+    keys: FixedKeys,
+) -> (Ports, mpsc::UnboundedReceiver<PaceUnit>) {
+    let (ptx, prx) = mpsc::unbounded_channel();
+    (
+        Ports {
+            pace: Arc::new(Pace(ptx)),
+            control: ctl,
+            members: Arc::new(Store),
+            keys: Arc::new(keys),
+            clock: Arc::new(TokioClock::new(BASE_MS)),
+        },
+        prx,
+    )
+}
+
+fn start_of(name: &str) -> CallStart {
+    CallStart {
+        room: room(),
+        call_id: CallId([5; 32]),
+        me: PeerRef::new(name),
+        signer: Arc::new(composite(seed_of(name))) as Arc<dyn BindingSigner + Send + Sync>,
+        key: stream_key_name(&room(), &PeerRef::new(name), 1),
+        roster: roster(),
+        attendees: vec![PeerRef::new("alice"), PeerRef::new("bob")],
+        relay: true,
+        layers: LayerPolicy::UNCAPPED,
+    }
+}
+
+/// A control send the link would not take now is `call_control_busy`, and one
+/// to a closed link is `call_control_closed`: they are different faults.
+#[tokio::test(start_paused = true)]
+async fn control_send_to_a_full_link_queue_counts_busy_not_closed() {
+    let ctl = Arc::new(SetCtl(std::sync::atomic::AtomicU8::new(1)));
+    let (ports, _prx) = ports_with(ctl.clone(), keys_for(&[("alice", 1), ("bob", 1)]));
+    let (call, driver) = Call::join(start_of("alice"), ports, 1).unwrap();
+    tokio::spawn(driver.run());
+    call.link_event(LinkEvent::Up {
+        m: ix_of("bob"),
+        link: LinkId(1),
+        rx: LinkRx::new(ix_of("bob"), HopKey::from_bytes([2; 32]), [2; 16]),
+        tx_key: HopKey::from_bytes([1; 32]),
+        link_id: [1; 16],
+        out: Arc::new(Pipe {
+            to: call.clone(),
+            link: LinkId(0),
+            seq: AtomicU32::new(0),
+        }),
+        path: LegPath::Direct,
+        opened_ms: None,
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The link up sends the held bindings and each publish sends its own.
+    call.publish(opus(), Framing::None, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(call.count("call_control_busy") >= 1, "{:?}", call.counts());
+    assert_eq!(call.count("call_control_closed"), 0);
+    assert_eq!(
+        call.count("call_control_refused"),
+        0,
+        "the old token is gone"
+    );
+    ctl.0.store(2, Ordering::SeqCst);
+    let busy = call.count("call_control_busy");
+    call.publish(opus(), Framing::None, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        call.count("call_control_closed") >= 1,
+        "{:?}",
+        call.counts()
+    );
+    assert_eq!(call.count("call_control_busy"), busy, "busy did not move");
+    // Each refusal is on the timestamped list, in order.
+    let r = call.drain_refusals();
+    assert!(r
+        .iter()
+        .any(|(at, t)| *t == "call_control_busy" && *at >= BASE_MS));
+    assert!(r.iter().any(|(_, t)| *t == "call_control_closed"));
+    assert!(r.windows(2).all(|w| w[0].0 <= w[1].0));
+    assert!(call.drain_refusals().is_empty(), "drained once");
+}
+
+/// A driver queue that is full sheds an input, and the counter says which.
+#[tokio::test(start_paused = true)]
+async fn a_full_driver_queue_names_which_input_was_shed() {
+    let ctl = Arc::new(SetCtl(std::sync::atomic::AtomicU8::new(0)));
+    let (ports, _prx) = ports_with(ctl, keys_for(&[("alice", 1)]));
+    // The driver is held and never run: nothing takes from the queue.
+    let (call, _driver) = Call::join(start_of("alice"), ports, 1).unwrap();
+    for _ in 0..COMMAND_QUEUE {
+        call.on_datagram(LinkId(1), 0, b"x");
+    }
+    for t in ["datagram", "control", "released"] {
+        assert_eq!(call.count(&format!("call_input_shed_{t}")), 0, "{t}");
+    }
+    call.on_datagram(LinkId(1), 1, b"x");
+    call.on_datagram(LinkId(1), 2, b"x");
+    call.on_control(1, b"x");
+    call.released(PaceUnit {
+        class: Class::Audio,
+        link: LinkId(1),
+        bytes: Arc::from(vec![0u8; 8]),
+        wire_bytes: 24,
+        deadline_ms: None,
+        lane: crate::call::port::Lane::Datagram,
+    });
+    assert_eq!(call.count("call_input_shed_datagram"), 2);
+    assert_eq!(call.count("call_input_shed_control"), 1);
+    assert_eq!(call.count("call_input_shed_released"), 1);
+    assert_eq!(call.count("call_input_shed"), 0, "the old token is gone");
+}
+
+/// A stream that ended long ago is not in the live rows, but it is in the
+/// summary the call ends with.
+#[tokio::test(start_paused = true)]
+async fn a_short_session_is_in_the_summary_even_after_its_stream_ended() {
+    let (a, b) = pair().await;
+    let stream = a
+        .call
+        .publish(opus(), Framing::None, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for i in 0..5 {
+        let mut f = say(&format!("short-{i:03}"));
+        f.capture_ms = BASE_MS + 300 + i * 40;
+        a.call.media(stream, f).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    a.call.unpublish(stream).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(a.call.stream_stats().len(), 1, "live, just ended");
+    // A minute on, the live rows have let it go.
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    assert!(
+        a.call.stream_stats().is_empty(),
+        "{:?}",
+        a.call.stream_stats()
+    );
+    assert!(b.call.stream_stats().is_empty());
+    a.call.end().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(a.call.is_finished());
+    let s = a.call.summary().unwrap();
+    assert_eq!(s.own.len(), 1);
+    assert_eq!(
+        (s.own[0].chunks, s.own[0].frames, s.own[0].bytes),
+        (5, 5, 5 * 9)
+    );
+    assert_eq!(s.own[0].codec_class, CodecClass::Opaque);
+    assert!(s.received.is_empty());
+}
+
+/// Leg time is split by the path kind the leg was on, and the moves counted.
+#[tokio::test(start_paused = true)]
+async fn summary_leg_time_is_split_by_path_kind() {
+    let (a, _b) = pair().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    a.call
+        .path_changed(LinkId(1), LegPath::Forwarded { hops: 2 });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    a.call.path_changed(LinkId(1), LegPath::Direct);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    a.call.end().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let s = a.call.summary().unwrap();
+    assert_eq!(s.path_changes, 2);
+    let ms = s.leg_ms_by_path;
+    assert_eq!((ms.neighbour, ms.unknown), (0, 0));
+    assert!(
+        (2_000..2_300).contains(&ms.forwarded),
+        "two seconds forwarded: {ms:?}"
+    );
+    assert!(
+        (4_000..4_700).contains(&ms.direct),
+        "the rest direct, to the end: {ms:?}"
+    );
+    assert_eq!((s.legs_up, s.legs_down, s.members_seen), (1, 1, 1));
+    assert_eq!(s.cause, "call_end_host");
+    assert_eq!(s.call_id, CallId([5; 32]));
 }
