@@ -229,6 +229,18 @@ pub const RECEIPT_TO_HOST: &str = "mesh_blob_receipt_to_host";
 pub const RECEIPT_NOT_KEPT: &str = "mesh_blob_receipt_not_kept";
 /// A receipt the store could not draft or sign yet: asked again later.
 pub const RECEIPT_WAITING: &str = "mesh_blob_receipt_waiting";
+/// The manifest of a chunked file (with its head) was kept.
+pub const CHUNK_MANIFEST_HELD: &str = "mesh_chunk_manifest_held";
+/// A chunk of a chunked file was kept.
+pub const CHUNK_HELD: &str = "mesh_chunk_held";
+/// A chunk arrived before the manifest it is checked against: a wait.
+pub const CHUNK_WAIT_MANIFEST: &str = "mesh_chunk_wait_manifest";
+/// A chunk that is not the one the manifest names at its position: refused.
+pub const CHUNK_REFUSED_NOT_THE_CHUNK: &str = "mesh_chunk_refused_not_the_chunk";
+/// A chunk of a file a held withdrawal retracts: refused.
+pub const CHUNK_REFUSED_WITHDRAWN: &str = "mesh_chunk_refused_withdrawn";
+/// A chunk (or manifest) of a chunked file passed the serve gate.
+pub const CHUNK_SERVED: &str = "mesh_chunk_served";
 /// A host event the host's channel had no room for.
 pub const BLOB_EVENT_LOST: &str = "blob_wire_blob_event_lost";
 /// The most receipts this node remembers having signed `here` (to sign `none`
@@ -1167,7 +1179,6 @@ pub struct BlobWireTask {
 
 #[derive(Clone, Copy)]
 struct PlanMemo {
-    root: BlobId,
     chunks: u32,
     plain_len: u64,
 }
@@ -1183,7 +1194,7 @@ enum Job {
     GateReceive {
         to: PeerRef,
         row: RowId,
-        id: BlobId,
+        ids: Vec<BlobId>,
         whole: u64,
         shaped: bool,
         frame: BlobFrame,
@@ -1227,7 +1238,8 @@ enum Job {
 }
 
 struct AdoptGate {
-    root: BlobId,
+    /// The file is several chunks (a manifest was kept first).
+    chunked: bool,
     whole: u64,
     shaped: Vec<bool>,
 }
@@ -1354,7 +1366,6 @@ impl BlobWireTask {
                     self.plans.insert(
                         row,
                         PlanMemo {
-                            root: head.root,
                             chunks: head.chunks,
                             plain_len: head.plain_len,
                         },
@@ -1783,15 +1794,13 @@ impl BlobWireTask {
                     self.send_pull_frame(&to, rec, frame);
                 }
                 PullOut::Adopt { batch, row, items } => {
-                    let gate = self.plans.get(&row).and_then(|m| {
-                        (m.chunks <= 1).then(|| AdoptGate {
-                            root: m.root,
-                            whole: m.plain_len,
-                            shaped: items
-                                .iter()
-                                .map(|i| self.link_of.get(&i.from).is_some_and(|r| r.shaped))
-                                .collect(),
-                        })
+                    let gate = self.plans.get(&row).map(|m| AdoptGate {
+                        chunked: m.chunks > 1,
+                        whole: m.plain_len,
+                        shaped: items
+                            .iter()
+                            .map(|i| self.link_of.get(&i.from).is_some_and(|r| r.shaped))
+                            .collect(),
                     });
                     self.job(Job::Adopt {
                         batch,
@@ -1836,8 +1845,9 @@ impl BlobWireTask {
             return;
         };
         let row = RowId(row_id.0);
-        let Some(m) = self.plans.get(&row).copied().filter(|m| m.chunks <= 1) else {
-            // A file of several chunks is the chunk doors' (not gated here).
+        let Some(m) = self.plans.get(&row).copied() else {
+            // No plan yet: this is the manifest's want. Its digest is not
+            // known before it is held, so there is nothing to gate it by.
             self.send_link(rec.link, frame);
             return;
         };
@@ -1851,7 +1861,7 @@ impl BlobWireTask {
         self.job(Job::GateReceive {
             to: to.clone(),
             row,
-            id: m.root,
+            ids: want_ids(&frame),
             whole: m.plain_len,
             shaped: rec.shaped,
             frame,
@@ -1918,7 +1928,7 @@ impl BlobWireTask {
             };
             let (to, row) = key;
             let (Some(m), Some(rec)) = (
-                self.plans.get(&row).copied().filter(|m| m.chunks <= 1),
+                self.plans.get(&row).copied(),
                 self.link_of.get(&to).copied(),
             ) else {
                 continue;
@@ -1927,7 +1937,7 @@ impl BlobWireTask {
             self.job(Job::GateReceive {
                 to,
                 row,
-                id: m.root,
+                ids: want_ids(&frame),
                 whole: m.plain_len,
                 shaped: rec.shaped,
                 frame,
@@ -2081,6 +2091,31 @@ impl BlobWireTask {
     }
 }
 
+/// The blobs a `Want` asks for, in order.
+fn want_ids(frame: &BlobFrame) -> Vec<BlobId> {
+    match frame {
+        BlobFrame::Want { wants, .. } => wants.iter().map(|w| w.blob_id).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Count what became of a blob of a chunked file. `chunked` is `None` before
+/// the file's plan is known (a manifest), `Some(true)` for a chunk of a file
+/// of several chunks.
+fn chunk_token(o: &AdoptOutcome, chunked: Option<bool>, count: &CountFn) {
+    match (chunked, o) {
+        (None, AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld) => count(CHUNK_MANIFEST_HELD),
+        (Some(true), AdoptOutcome::Admitted) => count(CHUNK_HELD),
+        (Some(true), AdoptOutcome::Defer { .. }) => count(CHUNK_WAIT_MANIFEST),
+        (Some(true) | None, AdoptOutcome::Refused { name, .. }) => match &*name.0 {
+            crate::store_port::BLOB_CHUNK_NOT_THE_CHUNK => count(CHUNK_REFUSED_NOT_THE_CHUNK),
+            crate::store_port::BLOB_CHUNK_WITHDRAWN => count(CHUNK_REFUSED_WITHDRAWN),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
 /// The counter for a gate's refusal word.
 fn refused_token(word: &RefusalName) -> &'static str {
     match &*word.0 {
@@ -2136,8 +2171,10 @@ async fn offer_gate(
     shaped: bool,
     count: &CountFn,
 ) -> Option<MayServe> {
-    let whole = match store.blob_plan(row).await {
-        Ok(PlanStep::Ready(h)) if h.chunks <= 1 => h.plain_len,
+    let (whole, chunked) = match store.blob_plan(row).await {
+        Ok(PlanStep::Ready(h)) => (h.stored_len, h.chunks > 1),
+        // A chunked file's manifest is asked for before its plan is Ready.
+        Ok(PlanStep::Fetch(_)) => return None,
         Ok(PlanStep::No(n)) if &*n.0 == BLOB_WORD_BYTES_IN_ROW => {
             count(BYTES_IN_ROW);
             return Some(MayServe::No(n));
@@ -2156,7 +2193,12 @@ async fn offer_gate(
     let v = ask_gate(count, || store.may_offer_blob(peer, id, &link, held)).await;
     Some(match v {
         Ok(v) => match counted(v, count) {
-            BlobVerdict::Go => return None,
+            BlobVerdict::Go => {
+                if chunked {
+                    count(CHUNK_SERVED);
+                }
+                return None;
+            }
             BlobVerdict::Wait(w) => MayServe::Waiting(WaitKind::Other(Arc::from(w.word()))),
             BlobVerdict::Refuse(n) => MayServe::No(n),
         },
@@ -2240,6 +2282,8 @@ async fn candidates(
     // The blob the row cites: the root of an inline file, else the first
     // chunk the plan lists (a row cites its chunks, not a derived root).
     let root = match store.blob_plan(row).await {
+        // A chunked file's manifest is the first blob its row cites a puller.
+        Ok(PlanStep::Fetch(ids)) if !ids.is_empty() => ids[0],
         Ok(PlanStep::Ready(head)) if head.chunks <= 1 => head.root,
         Ok(PlanStep::Ready(head)) => match store.plan_chunks(row, 0, 1).await {
             Ok(first) => first.first().map_or(head.root, |c| c.id),
@@ -2430,9 +2474,6 @@ async fn run_job(
             let mut decided: Vec<Option<AdoptOutcome>> = vec![None; items.len()];
             if let Some(g) = &gate {
                 for (i, it) in items.iter().enumerate() {
-                    if it.id != g.root {
-                        continue;
-                    }
                     let link = BlobLink {
                         shaped: g.shaped.get(i).copied().unwrap_or(false),
                         whole_size: g.whole,
@@ -2478,13 +2519,16 @@ async fn run_job(
             let mut outcomes = Vec::with_capacity(items.len());
             let mut kept = Vec::new();
             for (it, d) in items.iter().zip(decided) {
+                let from_gate = d.is_some();
                 let o = d.or_else(|| adopted.next()).unwrap_or(AdoptOutcome::Defer {
                     retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
                 });
-                if matches!(o, AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld)
-                    && gate.as_ref().is_some_and(|g| g.root == it.id)
-                {
+                let kept_it = matches!(o, AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld);
+                if kept_it && gate.is_some() {
                     kept.push((row, it.id));
+                }
+                if !from_gate {
+                    chunk_token(&o, gate.as_ref().map(|g| g.chunked), count);
                 }
                 outcomes.push(o);
             }
@@ -2497,7 +2541,7 @@ async fn run_job(
         Job::GateReceive {
             to,
             row,
-            id,
+            ids,
             whole,
             shaped,
             frame,
@@ -2506,7 +2550,28 @@ async fn run_job(
                 shaped,
                 whole_size: whole,
             };
-            let verdict = ask_gate(count, || store.may_receive_blob(&to, &id, &link)).await;
+            // Every blob the want names is asked about: a refusal for any
+            // ends it, else a wait for any holds it, else it goes.
+            let mut verdict = Ok(BlobVerdict::Go);
+            for id in &ids {
+                match ask_gate(count, || store.may_receive_blob(&to, id, &link)).await {
+                    Ok(BlobVerdict::Go) => {}
+                    Ok(v @ BlobVerdict::Refuse(_)) => {
+                        verdict = Ok(v);
+                        break;
+                    }
+                    Ok(v @ BlobVerdict::Wait(_)) => {
+                        if matches!(verdict, Ok(BlobVerdict::Go)) {
+                            verdict = Ok(v);
+                        }
+                    }
+                    Err(()) => {
+                        if matches!(verdict, Ok(BlobVerdict::Go)) {
+                            verdict = Err(());
+                        }
+                    }
+                }
+            }
             BlobIn::ReceiveGate {
                 to,
                 row,

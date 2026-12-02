@@ -1332,3 +1332,253 @@ async fn a_receive_gate_that_waits_is_asked_again_on_the_stores_mark() {
     let end = within(120, pull.done()).await.expect("ended");
     assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
 }
+
+// ---- chunked files (J6) ----------------------------------------------------
+
+/// Three chunks of 6,000 bytes: 18,000 stored bytes, over the 16 KiB bound.
+fn chunked_data() -> Vec<Arc<[u8]>> {
+    data(3, 6_000)
+}
+
+/// Seed row `r` as a chunked file: A holds the manifest and every chunk; B
+/// holds neither and names A as the holder. Returns the manifest id and the
+/// chunk ids.
+fn seed_chunked(w: &World, r: RowId, chunks: &[Arc<[u8]>]) -> (BlobId, Vec<BlobId>) {
+    w.a.store
+        .set_chunked_row(r, chunks, Audience::Everyone, true);
+    let out =
+        w.b.store
+            .set_chunked_row(r, chunks, Audience::Everyone, false);
+    w.b.store
+        .set_holders(r, Holders::Peers(vec![w.a.peer.clone()]));
+    out
+}
+
+/// B's plan for `r` skips the manifest, as if it were held (it is not).
+fn plan_without_manifest(w: &World, r: RowId, ids: &[BlobId]) {
+    w.b.store.set_plan_hook(
+        r,
+        Some(PlanStep::Ready(crate::store_port::PlanHead {
+            root: ids[0],
+            chunks: u32::try_from(ids.len()).unwrap_or(u32::MAX),
+            plain_len: 18_000,
+            stored_len: 18_000,
+        })),
+    );
+}
+
+/// The manifest is asked for first and kept before any chunk; each chunk is
+/// then gated, kept and receipted; every frame rides the bulk link. Catches a
+/// chunk that goes before the manifest, a chunk that is not gated, and a
+/// chunked file that does not complete.
+#[tokio::test(start_paused = true)]
+async fn a_chunked_file_moves_manifest_first_then_chunks_over_the_bulk_link() {
+    let w = gated_world();
+    let chunks = chunked_data();
+    let (mid, ids) = seed_chunked(&w, row(1), &chunks);
+    for id in &ids {
+        b_holds_a_receipt(&w, id).await;
+    }
+    let shaped = LinkFacts {
+        shaped: true,
+        ..FACTS
+    };
+    w.b.wire.link_up(LinkHandle(9), w.a.peer.clone(), shaped);
+    pass(5).await;
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let Some(end) = within(300, pull.done()).await else {
+        panic!(
+            "never ended: B {:?} A {:?} held {} offers {} signed {:?} mid {:?} own {} sent {}",
+            w.b.counts.lock().unwrap(),
+            w.a.counts.lock().unwrap(),
+            w.b.store.held_blobs().len(),
+            w.a.store.offer_asks(),
+            w.a.store.receipts_signed(),
+            mid,
+            w.a.store.own_receipt_held(&mid),
+            w.a.egress.sent().len()
+        );
+    };
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    let mut held = w.b.store.held_blobs();
+    held.sort();
+    let mut want: Vec<BlobId> = ids.clone();
+    want.push(mid);
+    want.sort();
+    assert_eq!(held, want, "the manifest and every chunk");
+    assert_eq!(w.b.count(CHUNK_MANIFEST_HELD), 1);
+    assert_eq!(w.b.count(CHUNK_HELD), 3);
+    assert_eq!(
+        w.b.count(CHUNK_WAIT_MANIFEST),
+        0,
+        "no chunk went before the manifest"
+    );
+    assert!(
+        w.a.count(CHUNK_SERVED) >= 3,
+        "{:?}",
+        w.a.counts.lock().unwrap()
+    );
+    // Each chunk is the node's own `here`; none is signed for the manifest.
+    let mut signed = w.b.store.receipts_signed();
+    signed.sort_by_key(|(i, _)| *i);
+    let mut here: Vec<(BlobId, ReceiptState)> =
+        ids.iter().map(|i| (*i, ReceiptState::Here)).collect();
+    here.sort_by_key(|(i, _)| *i);
+    assert_eq!(signed, here);
+    assert_eq!(w.b.count(ON_SHAPED_LINK), 0, "nothing rode the shaped link");
+    assert_eq!(w.b.count(SEND_FAILED), 0);
+}
+
+/// A chunk that reaches the store before the manifest it is checked against
+/// is a wait, never a refusal: nothing is kept and the pull is not ended.
+#[tokio::test(start_paused = true)]
+async fn a_chunk_before_its_manifest_waits() {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let chunks = chunked_data();
+    let (_, ids) = seed_chunked(&w, row(1), &chunks);
+    plan_without_manifest(&w, row(1), &ids);
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(w.b.count(CHUNK_WAIT_MANIFEST) >= 1);
+    assert!(w.b.store.held_blobs().is_empty(), "nothing kept");
+    assert!(
+        within(5, pull.done()).await.is_none(),
+        "a wait does not end the pull"
+    );
+    assert_eq!(w.b.count(CHUNK_REFUSED_NOT_THE_CHUNK), 0);
+}
+
+/// A chunk the manifest does not name at its place is refused by the store's
+/// name, counted, and kept nowhere.
+#[tokio::test(start_paused = true)]
+async fn a_chunk_that_is_not_the_manifests_is_refused_by_name() {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let chunks = chunked_data();
+    let (_, ids) = seed_chunked(&w, row(1), &chunks);
+    plan_without_manifest(&w, row(1), &ids);
+    w.b.store.queue_adopt_outcome(
+        row(1),
+        AdoptOutcome::Refused {
+            name: RefusalName::new(crate::store_port::BLOB_CHUNK_NOT_THE_CHUNK),
+            retryable: false,
+        },
+    );
+    let _pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(w.b.count(CHUNK_REFUSED_NOT_THE_CHUNK) >= 1);
+    assert_eq!(w.b.count(CHUNK_HELD), 0);
+    // The store's own model refuses an id the row does not cite, by the same
+    // name.
+    let stranger: Arc<[u8]> = Arc::from(vec![9u8; 6_000]);
+    let out =
+        w.b.store
+            .adopt_blobs(
+                &row(1),
+                &[AdoptItem {
+                    id: BlobId(<sha2::Sha256 as sha2::Digest>::digest(&stranger).into()),
+                    bytes: stranger,
+                    from: w.a.peer.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+    assert!(matches!(
+        &out[0],
+        AdoptOutcome::Refused { name, retryable: false }
+            if &*name.0 == crate::store_port::BLOB_CHUNK_NOT_THE_CHUNK
+    ));
+}
+
+/// A holder that withdrew the file serves none of its chunks, and a chunk the
+/// store refuses as withdrawn is counted by name.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_chunked_file_stops_serving_its_chunks() {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let chunks = chunked_data();
+    seed_chunked(&w, row(1), &chunks);
+    w.a.store.withdraw_blob_row(row(1));
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(w.b.store.held_blobs().is_empty(), "nothing was served");
+    assert_eq!(w.b.count(CHUNK_MANIFEST_HELD), 0);
+    assert!(within(5, pull.done()).await.is_none(), "it parks");
+    // The same on the receiving side: the store's own refusal is a name.
+    let w2 = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let (_, ids) = seed_chunked(&w2, row(1), &chunks);
+    plan_without_manifest(&w2, row(1), &ids);
+    w2.b.store.queue_adopt_outcome(
+        row(1),
+        AdoptOutcome::Refused {
+            name: RefusalName::new(crate::store_port::BLOB_CHUNK_WITHDRAWN),
+            retryable: false,
+        },
+    );
+    let _p2 = w2.b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(w2.b.count(CHUNK_REFUSED_WITHDRAWN) >= 1);
+}
+
+/// A shaped link carries no chunk and no manifest want: the only link to the
+/// holder is shaped, so nothing is sent and the refusal is counted.
+#[tokio::test(start_paused = true)]
+async fn no_chunk_frame_is_offered_to_a_shaped_link() {
+    let b = node(2, BlobWireConfig::default());
+    let a = peer(1);
+    let shaped = LinkFacts {
+        shaped: true,
+        ..FACTS
+    };
+    b.hub
+        .links
+        .lock()
+        .unwrap()
+        .insert(a.clone(), (LinkHandle(5), shaped));
+    b.wire.link_up(LinkHandle(5), a.clone(), shaped);
+    let chunks = chunked_data();
+    b.store
+        .set_chunked_row(row(1), &chunks, Audience::Everyone, false);
+    b.store.set_holders(row(1), Holders::Peers(vec![a]));
+    let _pull = b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(b.egress.sent().is_empty(), "no frame left on a shaped link");
+    assert!(b.count(ON_SHAPED_LINK) >= 1);
+    assert_eq!(b.count(CHUNK_HELD), 0);
+}
+
+/// A puller that holds the manifest and a chunk asks only for the chunks it
+/// still lacks, after its link dropped and came back.
+#[tokio::test(start_paused = true)]
+async fn a_puller_resumes_from_its_missing_chunks_after_a_link_drop() {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let chunks = chunked_data();
+    let (mid, ids) = seed_chunked(&w, row(1), &chunks);
+    // What an earlier, interrupted pull kept: the manifest and chunk 0.
+    let manifest = w.a.store.get_blob(&mid).await.unwrap().unwrap();
+    let kept = [
+        AdoptItem {
+            id: mid,
+            bytes: manifest,
+            from: w.a.peer.clone(),
+        },
+        AdoptItem {
+            id: ids[0],
+            bytes: Arc::clone(&chunks[0]),
+            from: w.a.peer.clone(),
+        },
+    ];
+    let out = w.b.store.adopt_blobs(&row(1), &kept).await.unwrap();
+    assert!(out.iter().all(|o| matches!(o, AdoptOutcome::Admitted)));
+    // The link drops and comes back before the pull starts.
+    w.b.wire.link_down(LinkHandle(2), w.a.peer.clone());
+    w.a.wire.link_down(LinkHandle(1), w.b.peer.clone());
+    pass(50).await;
+    w.b.wire.link_up(LinkHandle(2), w.a.peer.clone(), FACTS);
+    w.a.wire.link_up(LinkHandle(1), w.b.peer.clone(), FACTS);
+    pass(5).await;
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(300, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(w.b.count(CHUNK_HELD), 2, "only the missing chunks came");
+    assert_eq!(w.b.count(CHUNK_MANIFEST_HELD), 0, "the manifest stayed");
+    assert_eq!(w.b.store.held_blobs().len(), 4);
+}

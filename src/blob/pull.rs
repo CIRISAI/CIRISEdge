@@ -1369,7 +1369,12 @@ impl PullBook {
         let Some(t) = self.release_tag(from, tag) else {
             return;
         };
-        let ok = sha(&t.buf) == t.id;
+        // A manifest is asked for by an address the store gave (a chunked
+        // file's stream), not by a digest of its bytes: the store checks it
+        // (canonical, bound to its head, the head signed) before it keeps it,
+        // and a manifest that fails is a `Mismatch`/`Refused` at adopt.
+        let fetching_manifest = self.pulls.get(row).is_some_and(|p| p.manifest);
+        let ok = fetching_manifest || sha(&t.buf) == t.id;
         if !ok {
             out.push(PullOut::Count(PULL_HASH_MISMATCH));
             let limit = self.cfg.dishonest_strike_limit;
@@ -1911,24 +1916,31 @@ impl PullBook {
             }
             return;
         }
-        let Some(h) = p.head else {
-            return;
-        };
-        let listed = p.next_plan_seq >= h.chunks;
-        if !p.manifest && listed && p.chunks.is_empty() && !p.awaiting_chunks && p.awaiting_has == 0
-        {
-            if let Some(kind) = p.completion_wait.clone() {
-                self.park(
-                    row,
-                    ParkCause::Waiting(kind),
-                    ParkAsk::Completion,
-                    None,
-                    out,
-                );
+        // With no plan yet the pull is fetching a manifest: its holders are
+        // asked, and missed, as a chunk's are.
+        if let Some(h) = p.head {
+            let listed = p.next_plan_seq >= h.chunks;
+            if !p.manifest
+                && listed
+                && p.chunks.is_empty()
+                && !p.awaiting_chunks
+                && p.awaiting_has == 0
+            {
+                if let Some(kind) = p.completion_wait.clone() {
+                    self.park(
+                        row,
+                        ParkCause::Waiting(kind),
+                        ParkAsk::Completion,
+                        None,
+                        out,
+                    );
+                    return;
+                }
+                Self::event(*row, PullEvent::Complete { root: h.root }, out);
+                self.remove_pull(row, false, out);
                 return;
             }
-            Self::event(*row, PullEvent::Complete { root: h.root }, out);
-            self.remove_pull(row, false, out);
+        } else if !p.manifest {
             return;
         }
         // Chunks remain and no holder can be asked for any of them: a wait,
@@ -1969,6 +1981,16 @@ impl PullBook {
         // ask whatever is still missing, and the parking question always.
         let need_plan = p.head.is_none() || k.ask != ParkAsk::Holders;
         let need_holders = p.holders.is_empty() || k.ask == ParkAsk::Holders;
+        // A pull parked because every holder missed asks again with the
+        // misses forgiven: the answers that follow (the plan, the holder
+        // list) can land in either order, and a wait that the holder meant
+        // ("come back when my receipt is signed") is not a refusal to keep.
+        if k.cause == ParkCause::NoHolder {
+            for h in p.holders.values_mut() {
+                h.soft = false;
+                h.missed.clear();
+            }
+        }
         if need_plan && !p.awaiting_plan {
             p.awaiting_plan = true;
             out.push(PullOut::AskPlan(*row));

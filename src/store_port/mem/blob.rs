@@ -32,6 +32,22 @@ pub const MEM_PRESSURE_RETRY_MS: u32 = 1_000;
 struct BlobRow {
     chunks: Vec<ChunkEntry>,
     audience: Audience,
+    /// A chunked file's manifest: asked for first, kept before any chunk.
+    manifest: Option<Manifest>,
+}
+
+/// The manifest of a chunked file in this store: its address (the digest of
+/// its bytes) and whether it is held.
+struct Manifest {
+    id: BlobId,
+}
+
+impl BlobRow {
+    /// Whether the row names `id`: a chunk, or its manifest.
+    fn cites(&self, id: &BlobId) -> bool {
+        self.chunks.iter().any(|c| c.id == *id)
+            || self.manifest.as_ref().is_some_and(|m| m.id == *id)
+    }
 }
 
 struct Writer {
@@ -133,9 +149,38 @@ impl MemStore {
             BlobRow {
                 chunks: entries,
                 audience,
+                manifest: None,
             },
         );
         ids
+    }
+
+    /// As [`Self::set_blob_row`], for a chunked file: the row has a manifest
+    /// that is asked for first (the plan is `Fetch` until it is held) and
+    /// kept before any chunk (a chunk before it is a wait). When `held` the
+    /// manifest is held too. Returns the manifest's id and the chunk ids.
+    pub fn set_chunked_row(
+        &self,
+        row: RowId,
+        chunks: &[Arc<[u8]>],
+        audience: Audience,
+        held: bool,
+    ) -> (BlobId, Vec<BlobId>) {
+        let ids = self.set_blob_row(row, chunks, audience, held);
+        let mut body = b"MEM-MANIFEST:".to_vec();
+        body.extend_from_slice(&row.0);
+        for id in &ids {
+            body.extend_from_slice(&id.0);
+        }
+        let mid = sha(&body);
+        let mut g = self.lock();
+        if held {
+            g.blob.blobs.insert(mid, Arc::from(body));
+        }
+        if let Some(r) = g.blob.rows.get_mut(&row) {
+            r.manifest = Some(Manifest { id: mid });
+        }
+        (mid, ids)
     }
 
     /// Forget the bytes of blob `id` (as after an eviction), keeping the plan.
@@ -343,12 +388,7 @@ impl MemStore {
         if link.whole_size <= crate::store_port::plane::SHAPED_FILE_MAX {
             return Ok(BlobVerdict::Refuse(name(BLOB_WORD_BYTES_IN_ROW)));
         }
-        if !g
-            .blob
-            .rows
-            .values()
-            .any(|r| r.chunks.iter().any(|c| c.id == *id))
-        {
+        if !g.blob.rows.values().any(|r| r.cites(id)) {
             return Ok(BlobVerdict::Refuse(name(BLOB_WORD_NO_FILE_ROW)));
         }
         if !bytes_held {
@@ -387,12 +427,7 @@ impl MemStore {
         if link.whole_size <= crate::store_port::plane::SHAPED_FILE_MAX {
             return Ok(BlobVerdict::Refuse(name(BLOB_WORD_BYTES_IN_ROW)));
         }
-        if !g
-            .blob
-            .rows
-            .values()
-            .any(|r| r.chunks.iter().any(|c| c.id == *id))
-        {
+        if !g.blob.rows.values().any(|r| r.cites(id)) {
             return Ok(BlobVerdict::Refuse(name(BLOB_WORD_UNSOLICITED)));
         }
         if !g.blob.sender_receipts.contains(&(from.clone(), *id)) {
@@ -414,7 +449,7 @@ impl MemStore {
         let Some(r) = g.blob.rows.get(row) else {
             return Err(PortError::Unavailable(MAY_SERVE_NOT_HELD.to_owned()));
         };
-        if !r.chunks.iter().any(|c| c.id == *id) {
+        if !r.cites(id) {
             return Err(PortError::Unavailable(
                 "blob_receipt_not_the_digest".to_owned(),
             ));
@@ -494,6 +529,11 @@ impl MemStore {
         let Some(r) = g.blob.rows.get(row) else {
             return Ok(PlanStep::Waiting(WaitKind::MissingRow(*row)));
         };
+        if let Some(m) = &r.manifest {
+            if !g.blob.blobs.contains_key(&m.id) {
+                return Ok(PlanStep::Fetch(vec![m.id]));
+            }
+        }
         let stored: u64 = r.chunks.iter().map(|c| u64::from(c.stored_len)).sum();
         let plain: u64 = r.chunks.iter().map(|c| u64::from(c.plain_len)).sum();
         if g.blob.in_row_plans && plain <= crate::store_port::plane::SHAPED_FILE_MAX {
@@ -591,7 +631,11 @@ impl MemStore {
         };
         // The row must cite the blob: a row about other content cannot lend
         // these bytes, even to a peer that may have that row.
-        let Some(entry) = r.chunks.iter().find(|c| c.id == *id) else {
+        let stored_len = if let Some(c) = r.chunks.iter().find(|c| c.id == *id) {
+            c.stored_len
+        } else if r.manifest.as_ref().is_some_and(|m| m.id == *id) {
+            g.blob.blobs.get(id).map_or(0, |b| len32(b.len()))
+        } else {
             return Ok(MayServe::No(name("not-cited")));
         };
         let may = match &r.audience {
@@ -607,9 +651,7 @@ impl MemStore {
                 MAY_SERVE_NOT_HELD,
             ))));
         }
-        Ok(MayServe::Yes {
-            stored_len: entry.stored_len,
-        })
+        Ok(MayServe::Yes { stored_len })
     }
 
     pub(super) fn b_get(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
@@ -662,12 +704,25 @@ impl MemStore {
                 });
                 continue;
             };
-            if !r.chunks.iter().any(|c| c.id == it.id) {
+            if !r.cites(&it.id) {
                 out.push(AdoptOutcome::Refused {
-                    name: name("not_cited"),
+                    name: name(if r.manifest.is_some() {
+                        crate::store_port::BLOB_CHUNK_NOT_THE_CHUNK
+                    } else {
+                        "not_cited"
+                    }),
                     retryable: false,
                 });
                 continue;
+            }
+            // A chunk before the manifest it is checked against is a wait.
+            if let Some(m) = &r.manifest {
+                if m.id != it.id && !g.blob.blobs.contains_key(&m.id) {
+                    out.push(AdoptOutcome::Defer {
+                        retry_after_ms: MEM_PRESSURE_RETRY_MS,
+                    });
+                    continue;
+                }
             }
             match g.blob.blobs.entry(it.id) {
                 Entry::Occupied(_) => out.push(AdoptOutcome::AlreadyHeld),
