@@ -2294,4 +2294,183 @@ mod tests {
         let p = "/tmp/claude-1000/-home-emoore-CIRISEdge/5aada876-b698-4ddb-b67b-6f4aba443cf2/scratchpad/s47r/chat_body_kat.txt";
         let _ = std::fs::write(p, kat_text());
     }
+
+    // ─── Verify's independent chat-body known answers (CC 3.1.3.2) ───
+
+    const CHAT_BODY_V1: &str = include_str!("vectors/chat_body_v1.json");
+
+    fn jhex(j: &serde_json::Value) -> Vec<u8> {
+        hex::decode(j.as_str().unwrap()).unwrap()
+    }
+
+    fn jarr<const N: usize>(j: &serde_json::Value) -> [u8; N] {
+        jhex(j).try_into().unwrap()
+    }
+
+    fn chat_doc() -> serde_json::Value {
+        serde_json::from_str(CHAT_BODY_V1).unwrap()
+    }
+
+    /// Seal under edge's own code from one case's inputs, checking each
+    /// intermediate against the case.
+    fn check_case_with_edges_code(c: &serde_json::Value) {
+        let id = c["id"].as_str().unwrap();
+        let room = RoomId(c["room"].as_str().unwrap().to_owned());
+        let (author, minter, family) = (
+            c["author"].as_str().unwrap(),
+            c["minter"].as_str().unwrap(),
+            c["family"].as_str().unwrap(),
+        );
+        let epoch = c["epoch"].as_u64().unwrap();
+        let rk: [u8; 32] = jarr(&c["room_key_hex"]);
+        let kid: [u8; 32] = jarr(&c["kid_hex"]);
+        let nonce: [u8; 12] = jarr(&c["nonce_hex"]);
+        let pt = jhex(&c["plaintext_hex"]);
+        assert_eq!(
+            chat_key_info(&room, author, &kid),
+            jhex(&c["key_info_hex"]),
+            "{id}: key info"
+        );
+        assert_eq!(
+            content_key(&rk, &room, author, &kid).unwrap().to_vec(),
+            jhex(&c["content_key_hex"]),
+            "{id}: content key"
+        );
+        let aad = crate::mesh::wire::rooms::chat_aad(&room, author, minter, epoch, family);
+        assert_eq!(aad, jhex(&c["aad_hex"]), "{id}: aad");
+        let sealed = seal_with_nonce(&rk, &room, author, &kid, &nonce, &pt, &aad).unwrap();
+        assert_eq!(sealed, jhex(&c["sealed_hex"]), "{id}: sealed");
+        assert_eq!(
+            open_chat(&rk, &room, author, &kid, &aad, &sealed),
+            Some(pt),
+            "{id}: opens"
+        );
+    }
+
+    /// AES-256-GCM open of `nonce ‖ ct` under the content key; `None` on any failure.
+    fn open_chat(
+        rk: &[u8; 32],
+        room: &RoomId,
+        author: &str,
+        kid: &[u8; 32],
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Option<Vec<u8>> {
+        if sealed.len() < 12 {
+            return None;
+        }
+        let k = content_key(rk, room, author, kid).ok()?;
+        let nonce: [u8; 12] = sealed[..12].try_into().ok()?;
+        ciris_crypto::aes_gcm::decrypt_aad(&k, &nonce, aad, &sealed[12..]).ok()
+    }
+
+    #[test]
+    fn the_vendored_chat_body_vectors_are_verifys_v23_11_0_file() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            hex::encode(Sha256::digest(CHAT_BODY_V1.as_bytes())),
+            "9e40e084054fae8bc5f8adcfee26a32151329bfa75499db2443125daf12e53da"
+        );
+    }
+
+    #[test]
+    fn edges_v47_chat_body_answer_is_verifys_edge_v47_case() {
+        let doc = chat_doc();
+        let c = doc["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "edge_v47")
+            .expect("edge_v47");
+        // The case's inputs are `kat_text`'s inputs.
+        let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let kid: [u8; 32] = std::array::from_fn(|i| 0x40 + i as u8);
+        let nonce: [u8; 12] = std::array::from_fn(|i| 0xa0 + i as u8);
+        assert_eq!(jarr::<32>(&c["room_key_hex"]), seed);
+        assert_eq!(jarr::<32>(&c["kid_hex"]), kid);
+        assert_eq!(jarr::<12>(&c["nonce_hex"]), nonce);
+        assert_eq!(jhex(&c["plaintext_hex"]), b"hello");
+        assert_eq!(
+            (
+                c["room"].as_str(),
+                c["author"].as_str(),
+                c["minter"].as_str()
+            ),
+            (
+                Some("room-group-id-1"),
+                Some("alice@example"),
+                Some("bob@example")
+            )
+        );
+        assert_eq!(
+            (c["epoch"].as_u64(), c["family"].as_str()),
+            (Some(7), Some("chat-message"))
+        );
+        check_case_with_edges_code(c);
+        // And edge's own text form agrees with the same file.
+        let k = kat_text();
+        for key in ["key_info_hex", "content_key_hex", "aad_hex", "sealed_hex"] {
+            assert!(k.contains(c[key].as_str().unwrap()), "{key}");
+        }
+    }
+
+    #[test]
+    fn every_published_chat_body_case_seals_and_opens_with_edges_code() {
+        let doc = chat_doc();
+        let cases = doc["cases"].as_array().unwrap();
+        let ids: Vec<&str> = cases.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["edge_v47", "group_and_identity_refs", "large_epoch"]);
+        assert!(cases[2]["epoch"].as_u64().unwrap() > u64::from(u32::MAX));
+        for c in cases {
+            check_case_with_edges_code(c);
+        }
+    }
+
+    #[test]
+    fn every_published_chat_body_refusal_does_not_open() {
+        let doc = chat_doc();
+        let cases = doc["cases"].as_array().unwrap();
+        let refusals = doc["refusals"].as_array().unwrap();
+        let ids: Vec<&str> = refusals.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            [
+                "other_family",
+                "other_epoch",
+                "other_minter",
+                "other_author",
+                "other_kid",
+                "other_room_key",
+                "tag_flipped",
+                "truncated"
+            ]
+        );
+        for r in refusals {
+            let id = r["id"].as_str().unwrap();
+            let mut c = cases.iter().find(|c| c["id"] == r["base"]).unwrap().clone();
+            for (k, v) in r.as_object().unwrap() {
+                if k != "id" && k != "base" {
+                    c[k.as_str()] = v.clone();
+                }
+            }
+            let room = RoomId(c["room"].as_str().unwrap().to_owned());
+            let author = c["author"].as_str().unwrap();
+            let aad = crate::mesh::wire::rooms::chat_aad(
+                &room,
+                author,
+                c["minter"].as_str().unwrap(),
+                c["epoch"].as_u64().unwrap(),
+                c["family"].as_str().unwrap(),
+            );
+            let opened = open_chat(
+                &jarr(&c["room_key_hex"]),
+                &room,
+                author,
+                &jarr(&c["kid_hex"]),
+                &aad,
+                &jhex(&c["sealed_hex"]),
+            );
+            assert!(opened.is_none(), "{id} must not open");
+        }
+    }
 }

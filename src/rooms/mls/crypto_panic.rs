@@ -193,7 +193,7 @@ pub(crate) fn guard_group_op<T>(
 /// the crypto provider itself rather than written down: derive a key pair
 /// under the suite's HPKE config and count the public half.
 ///
-/// For 0x004D that is X-Wing (draft-connolly-cfrg-xwing-kem-06): the
+/// For 0x004D that is X-Wing (draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`)): the
 /// ML-KEM-768 encapsulation key (1184 bytes) followed by the X25519
 /// public key (32 bytes), 1216 bytes. The unit test pins the number so a
 /// provider bump that changes it is seen.
@@ -355,7 +355,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
 
-    /// The derived length is X-Wing draft-06's public key: ML-KEM-768's
+    /// The derived length is X-Wing's public key (draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`)): ML-KEM-768's
     /// 1184-byte encapsulation key ‖ a 32-byte X25519 key.
     #[test]
     fn the_pinned_suite_public_key_is_the_xwing_length() {
