@@ -772,7 +772,8 @@ impl Shared {
 }
 
 mod lifecycle;
-use lifecycle::{ladder_tick, tick_unless_quiet, LifeState};
+use super::pressure::{sleep_unless_quiet, tick_unless_quiet};
+use lifecycle::{ladder_tick, LifeState};
 
 /// The runtime. Start one with [`Mesh::start`].
 #[derive(Debug, Clone, Copy)]
@@ -1076,6 +1077,7 @@ impl Mesh {
                 shape: shape_tx.clone().map(super::peer::ShapeSink),
                 planes: Some(Arc::clone(&sh.planes)),
                 onion: bare_tx.map(super::peer::OnionSink),
+                quiet: Some(sh.life.quiet.subscribe()),
                 pacing: Some(super::peer::Pacing {
                     pacers: Arc::clone(&sh.pacers),
                     routes: Arc::clone(&sh.pace_routes),
@@ -1105,13 +1107,14 @@ impl Mesh {
             let sink: Arc<dyn PaceSink> = Arc::new(RuntimePaceSink {
                 sh: Arc::clone(&sh),
             });
-            let (ptask, phandle) = PacerTask::with_gate(
+            let (mut ptask, phandle) = PacerTask::with_gate(
                 Arc::new(LayerEgress(layer.clone())),
                 sink,
                 Some(gate.clone()),
                 Some(done_tx),
             );
             let mut sd = shutdown_rx.clone();
+            ptask.set_quiet(sh.life.quiet.subscribe());
             sh.spawn(async move {
                 tokio::select! {
                     _ = ptask.run() => {}
@@ -1136,6 +1139,8 @@ impl Mesh {
                     shutdown_rx.clone(),
                     me.clone(),
                 );
+                let mut task = task;
+                task.set_quiet(sh.life.quiet.subscribe());
                 sh.spawn(task.run());
                 let _ = sh.blob.set(Arc::new(w));
                 let _ = sh.blobs.set(blobs);
@@ -1156,13 +1161,13 @@ impl Mesh {
                 let _ = sh.call.set(Arc::new(cw));
                 // A call whose start waited for the store asks again.
                 let (sh2, mut sd2) = (Arc::clone(&sh), shutdown_rx.clone());
-                let mut quiet = sh.life.quiet.subscribe();
+                let quiet = sh.life.quiet.subscribe();
                 sh.spawn(async move {
                     let mut tick = tokio::time::interval(CALL_RETRY);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         tokio::select! {
-                            () = tick_unless_quiet(&mut tick, &mut quiet) => {
+                            () = tick_unless_quiet(&mut tick, &quiet) => {
                                 if let Some(c) = sh2.call.get() {
                                     c.retry_pending().await;
                                 }
@@ -1224,13 +1229,13 @@ impl Mesh {
         // HOOKUP rooms: expiry sweeps and mint-due events, once a second.
         if let Some(r) = sh.rooms.clone() {
             let (sh2, mut sd) = (Arc::clone(&sh), shutdown_rx.clone());
-            let mut quiet = sh.life.quiet.subscribe();
+            let quiet = sh.life.quiet.subscribe();
             sh.spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
-                        () = tick_unless_quiet(&mut tick, &mut quiet) => match r.on_tick(sh2.clock.now_ms()).await {
+                        () = tick_unless_quiet(&mut tick, &quiet) => match r.on_tick(sh2.clock.now_ms()).await {
                             Ok(events) => {
                                 for e in events {
                                     if sh2.rooms_tx.try_send(e).is_err() {
@@ -1248,7 +1253,8 @@ impl Mesh {
         // HOOKUP pacer: the one task that releases what the pacers hold.
         sh.spawn(pace_loop(Arc::clone(&sh), shutdown_rx.clone()));
         // HOOKUP direct: the task, and the notices it sends the runtime.
-        if let Some(task) = direct_task {
+        if let Some(mut task) = direct_task {
+            task.set_quiet(sh.life.quiet.subscribe());
             sh.spawn(task.run());
         }
         {
@@ -1352,7 +1358,7 @@ async fn dial_loop(
 ) {
     let mut ticker = tokio::time::interval(Duration::from_millis(DIAL_TICK_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut quiet = sh.life.quiet.subscribe();
+    let quiet = sh.life.quiet.subscribe();
     // Rule 9 of the dial policy: after a store change the held destinations
     // are looked up again, at most once per `HELD_RECHECK_MS`.
     let mut store_changed = sh.changed.subscribe();
@@ -1418,7 +1424,7 @@ async fn dial_loop(
                     now_ms: sh.clock.now_ms(),
                 }),
             },
-            () = tick_unless_quiet(&mut ticker, &mut quiet) => {
+            () = tick_unless_quiet(&mut ticker, &quiet) => {
                 sh.rec.sweep();
                 ladder_tick(&sh);
                 // HOOKUP hidden: keys whose overlap ended retire.
@@ -1583,6 +1589,7 @@ async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     use super::pace::{PaceOut, OBSERVE_EVERY_MS};
     let mut observe = tokio::time::interval(Duration::from_millis(OBSERVE_EVERY_MS));
     observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let quiet = sh.life.quiet.subscribe();
     loop {
         let now = sh.clock.now_ms();
         let polled = sh
@@ -1632,9 +1639,9 @@ async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             .map_or(1_000, |t| t.saturating_sub(now))
             .max(1);
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(wait)) => {}
+            () = sleep_unless_quiet(Duration::from_millis(wait), &quiet) => {}
             () = sh.pace_wake.notified() => {}
-            _ = observe.tick() => {
+            () = tick_unless_quiet(&mut observe, &quiet) => {
                 let levers = sh
                     .pacers
                     .lock()
@@ -1680,6 +1687,7 @@ async fn onion_loop(
 ) {
     let mut fetch = tokio::time::interval(ONION_FETCH_EVERY);
     fetch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let quiet = sh.life.quiet.subscribe();
     loop {
         let Some(wire) = sh.onion.as_ref() else {
             return;
@@ -1718,11 +1726,11 @@ async fn onion_loop(
                 ),
                 None => return,
             },
-            _ = fetch.tick() => {
+            () = tick_unless_quiet(&mut fetch, &quiet) => {
                 let ev = fetch_onion_relays(sh.store.as_ref(), onion_now(&sh)).await;
                 onion_on(&sh, ev)
             }
-            () = tokio::time::sleep(sleep) => onion_on(&sh, OnionIn::Tick { now_ms: onion_now(&sh) }),
+            () = sleep_unless_quiet(sleep, &quiet) => onion_on(&sh, OnionIn::Tick { now_ms: onion_now(&sh) }),
             () = wait_true(&mut shutdown) => return,
         };
         onion_carry_out(&sh, outs).await;
@@ -1810,6 +1818,7 @@ async fn shape_loop(
     let mut routes: HashMap<LinkHandle, mpsc::Sender<ShapeToLink>> = HashMap::new();
     let mut pending: HashMap<LinkHandle, VecDeque<Frame>> = HashMap::new();
     let mut refused_rows: HashMap<(LinkHandle, [u8; 32]), u8> = HashMap::new();
+    let quiet = sh.life.quiet.subscribe();
     loop {
         let now = sh.clock.now_ms();
         let sleep = wire.next_wake().map_or(Duration::from_millis(500), |at| {
@@ -1861,7 +1870,7 @@ async fn shape_loop(
                 },
                 None => return,
             },
-            () = tokio::time::sleep(sleep) => Some(ShapeInput::Tick),
+            () = sleep_unless_quiet(sleep, &quiet) => Some(ShapeInput::Tick),
             () = wait_true(&mut shutdown) => return,
         };
         let now = sh.clock.now_ms();
@@ -2159,6 +2168,7 @@ async fn mail_loop(
 ) {
     let mut live = tokio::time::interval(MAIL_LIVE_EVERY);
     live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let quiet = sh.life.quiet.subscribe();
     loop {
         let now = sh.clock.now_ms();
         let sleep = wire.next_wake().map_or(MAIL_LIVE_EVERY, |at| {
@@ -2167,10 +2177,10 @@ async fn mail_loop(
         let input = tokio::select! {
             r = routed.recv() => match r { Some(r) => MailInput::Routed(r), None => return },
             c = cmds.recv() => match c { Some(c) => c, None => return },
-            _ = live.tick() => {
+            () = tick_unless_quiet(&mut live, &quiet) => {
                 MailInput::Live(sh.lock().links.keys().copied().collect())
             }
-            () = tokio::time::sleep(sleep) => MailInput::Tick,
+            () = sleep_unless_quiet(sleep, &quiet) => MailInput::Tick,
             () = wait_true(&mut shutdown) => return,
         };
         let now = sh.clock.now_ms();
@@ -2557,10 +2567,10 @@ fn media_fallback_if_needed(sh: &Arc<Shared>, dest: [u8; 16]) {
 async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(MEDIA_KEEP_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut quiet = sh.life.quiet.subscribe();
+    let quiet = sh.life.quiet.subscribe();
     loop {
         tokio::select! {
-            () = tick_unless_quiet(&mut tick, &mut quiet) => {}
+            () = tick_unless_quiet(&mut tick, &quiet) => {}
             () = wait_true(&mut shutdown) => return,
         }
         let now = tokio::time::Instant::now();
@@ -2862,8 +2872,10 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
     // A refusal other than the named decline (the peer's key not yet held, a
     // rate limit) is a wait: asked again a few times with a growing gap, not on
     // a beat. The named decline is final for this link's life.
+    let quiet = sh.life.quiet.subscribe();
     for attempt in 0..BULK_PROBE_TRIES {
-        if link_peer(&sh, link).is_none() {
+        // Suspended: no agreement request is asked (the next link asks).
+        if link_peer(&sh, link).is_none() || sh.life.is_quiet() {
             return;
         }
         match me
@@ -2895,7 +2907,7 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
             }
             _ => sh.rec.count("mesh_bulk_probe_failed", Scope::Link(link)),
         }
-        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+        sleep_unless_quiet(Duration::from_secs(1 << attempt), &quiet).await;
     }
 }
 
@@ -3852,7 +3864,8 @@ fn maybe_start_bulk(
     bulk_tx: &mut Option<mpsc::Sender<Frame>>,
     bulk_peer: &mut Option<PeerRef>,
 ) {
-    if !(sh.bulk_repl && sh.bulk.agreed(peer) && bulk_tx.is_none()) {
+    // Suspended: no bulk session starts (the link is closing).
+    if sh.life.is_quiet() || !(sh.bulk_repl && sh.bulk.agreed(peer) && bulk_tx.is_none()) {
         return;
     }
     *bulk_tx = Some(start_bulk_replication(sh, link, peer, frames_out.clone()));
@@ -4874,6 +4887,10 @@ impl MeshHandle {
                 // HOOKUP anchor: a refused dial is a refusal in the runtime's
                 // totals too (a wait is not).
                 match e {
+                    // Suspended is a wait (the host is in the background).
+                    DialError::Link(LinkError::Suspended) => {
+                        sh.rec.count(LinkError::Suspended.token(), Scope::Node);
+                    }
                     DialError::Link(le) => sh.rec.refused(le.token(), Scope::Node),
                     DialError::Refused(t) => sh.rec.refused(t, Scope::Node),
                     DialError::Waiting(_) => {}

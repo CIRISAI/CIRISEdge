@@ -2068,6 +2068,7 @@ pub async fn run_links_with(
         shape: None,
         planes: None,
         onion: None,
+        quiet: None,
     };
     run_links_full(node, layer, store, up, cfg, stats, opts).await
 }
@@ -2133,6 +2134,9 @@ pub struct RunOptions {
     pub planes: Option<PlaneClaims>,
     /// Where a bare onion frame goes. `None`: it is refused and counted here.
     pub onion: Option<OnionSink>,
+    /// True while the node is suspended: the admission tick parks. `None`:
+    /// never suspended.
+    pub quiet: Option<watch::Receiver<bool>>,
 }
 
 /// Where a bare onion frame goes: the link and the frame (a newtype so the
@@ -2235,7 +2239,9 @@ pub async fn run_links_full(
         shape,
         planes,
         onion,
+        quiet,
     } = opts;
+    let quiet = quiet.unwrap_or_else(crate::mesh::pressure::never_quiet);
     let gate = admit.map(|c| AdmissionGate::new(c, layer.clone(), stats.clone()));
     let mut admit_tick = tokio::time::interval(std::time::Duration::from_millis(250));
     admit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2260,7 +2266,7 @@ pub async fn run_links_full(
                 }
                 continue;
             }
-            _ = admit_tick.tick() => {
+            () = crate::mesh::pressure::tick_unless_quiet(&mut admit_tick, &quiet) => {
                 if let Some(g) = &gate {
                     g.step(|now_ms| AdmitEvent::Tick { now_ms });
                 }

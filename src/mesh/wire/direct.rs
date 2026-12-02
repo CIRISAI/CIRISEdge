@@ -288,6 +288,7 @@ impl DirectWire {
             jobs: JoinSet::new(),
             wake: None,
             direct,
+            quiet: crate::mesh::pressure::never_quiet(),
         };
         (wire, task)
     }
@@ -401,9 +402,16 @@ pub struct DirectWireTask {
     jobs: JoinSet<()>,
     wake: Option<u64>,
     direct: Arc<AtomicUsize>,
+    /// True while the node is suspended: no timer runs.
+    quiet: watch::Receiver<bool>,
 }
 
 impl DirectWireTask {
+    /// Park the task's timer while `quiet` is true (the node is suspended).
+    pub fn set_quiet(&mut self, quiet: watch::Receiver<bool>) {
+        self.quiet = quiet;
+    }
+
     /// Run until shutdown or until every [`DirectWire`] is dropped. Store
     /// questions and layer calls run as short jobs that report back through
     /// the inbox, so this loop never waits on either.
@@ -423,7 +431,7 @@ impl DirectWireTask {
                     None => return,
                     Some(i) => self.handle(i),
                 },
-                () = tokio::time::sleep(sleep) => {
+                () = crate::mesh::pressure::sleep_unless_quiet(sleep, &self.quiet) => {
                     let now_ms = self.clock.now_ms();
                     self.feed(DirectEvent::Tick { now_ms });
                 }

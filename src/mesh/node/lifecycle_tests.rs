@@ -78,18 +78,26 @@ fn cfg_on(
 
 /// A prefers B; both know the other's route; links up and attributed.
 async fn pair_with(a_layer: impl FnOnce(Arc<MemLink>) -> Arc<dyn LinkLayer>) -> Pair {
+    pair_custom(a_layer, |_| {}).await
+}
+
+/// [`pair_with`], with `tweak` applied to both nodes' configs.
+async fn pair_custom(
+    a_layer: impl FnOnce(Arc<MemLink>) -> Arc<dyn LinkLayer>,
+    tweak: impl Fn(&mut MeshConfig),
+) -> Pair {
     let net = MemNet::new(11);
     let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
     know(&a, &b);
     know(&b, &a);
     let clock = Arc::new(ManualClock::with_wall(1_000, 1_700_000_000_000));
     let la = a_layer(a.layer.clone());
-    let ma = Mesh::start(cfg_on(&clock, &a, la, vec![b.dest]))
-        .await
-        .unwrap();
-    let mb = Mesh::start(cfg_on(&clock, &b, b.layer.clone(), vec![]))
-        .await
-        .unwrap();
+    let mut ca = cfg_on(&clock, &a, la, vec![b.dest]);
+    tweak(&mut ca);
+    let ma = Mesh::start(ca).await.unwrap();
+    let mut cb = cfg_on(&clock, &b, b.layer.clone(), vec![]);
+    tweak(&mut cb);
+    let mb = Mesh::start(cb).await.unwrap();
     let p = Pair {
         a,
         b,
@@ -494,6 +502,129 @@ async fn set_load_pressure_sheds_exactly_each_tiers_levers_and_normal_restores_t
     assert_eq!(total(&ma, "mesh_load_pressure_critical"), 1);
     assert_eq!(total(&ma, "mesh_load_pressure_normal"), 1);
     for m in [ma, mb, mc] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// Would catch a request, a bulk agreement or a bulk session that starts
+/// while suspended: a request dials through the gate and is answered
+/// `Suspended` (a wait: no refusal is booked), and a bulk session is not
+/// started on a link whose peer agreed, because the node is closing it.
+#[tokio::test(start_paused = true)]
+async fn a_request_and_a_bulk_start_while_suspended_start_nothing() {
+    let p = pair_custom(|l| l, |c| c.wire.bulk_repl = true).await;
+    assert!(p.ma.suspend(Duration::from_secs(5)).await);
+    step(&p.clock, 200).await;
+    let kid = crate::store_port::peer_thumbprint(&p.b.me).expect("a thumbprint");
+    let r =
+        p.ma.request(p.b.dest, &kid, 99, vec![], Duration::from_secs(1))
+            .await;
+    assert!(
+        matches!(r, Err(MeshError::Dial(LinkError::Suspended))),
+        "{r:?}"
+    );
+    assert_eq!(refusals(&p.ma), 0, "{:?}", p.ma.metrics_totals());
+    // A bulk start on a link whose peer agreed does nothing while quiet.
+    p.ma.sh.bulk.agree(&p.b.me);
+    let (tx, _rx) = mpsc::channel(1);
+    let (mut bulk_tx, mut bulk_peer) = (None, None);
+    maybe_start_bulk(
+        &p.ma.sh,
+        LinkHandle(9_999),
+        &p.b.me,
+        None,
+        &tx,
+        &mut bulk_tx,
+        &mut bulk_peer,
+    );
+    assert!(bulk_tx.is_none() && bulk_peer.is_none());
+    assert!(!p.ma.sh.bulk.is_up(&p.b.me));
+    assert_eq!(p.ma.sh.life.gate.sessions(), 0);
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// Would catch a Critical node that still dials a new bulk link: with the
+/// peer wanted on the bulk plane, no bulk dial starts at tier 2 (counted
+/// once), and it starts once the ladder has come back to tier 0.
+#[tokio::test(start_paused = true)]
+async fn critical_pressure_holds_a_new_bulk_dial_until_the_tier_comes_back() {
+    let p = pair_custom(
+        |l| l,
+        |c| {
+            c.wire.bulk_repl = true;
+            c.wire.media_plane = true;
+        },
+    )
+    .await;
+    p.ma.set_load_pressure(LoadPressure::Critical);
+    p.ma.sh
+        .media_state
+        .lock()
+        .unwrap()
+        .bulk_dests
+        .insert(p.b.dest);
+    step_by(&p.clock, 5_000, 50).await;
+    assert_eq!(total(&p.ma, "mesh_bulk_dial_started"), 0, "held at tier 2");
+    assert_eq!(total(&p.ma, "mesh_load_bulk_dial_held"), 1);
+    p.ma.set_load_pressure(LoadPressure::Normal);
+    step_by(&p.clock, 190_000, 100).await;
+    assert_eq!(p.ma.service_tier(), ServiceTier::FullOps);
+    until(
+        &p.clock,
+        "the bulk dial starts at tier 0",
+        10_000,
+        || async { total(&p.ma, "mesh_bulk_dial_started") >= 1 },
+    )
+    .await;
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// Would catch a loop that keeps a timer running while suspended: with both
+/// nodes suspended, an hour of paused-clock time parks no task, while the same
+/// window on running nodes wakes the runtime constantly.
+#[tokio::test(start_paused = true)]
+async fn a_suspended_nodes_loops_make_no_wake_ups() {
+    let parks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .worker_park_count(0)
+    };
+    let p = pair_custom(
+        |l| l,
+        |c| {
+            c.wire.bulk_repl = true;
+            c.wire.media_plane = true;
+            c.onion = None;
+        },
+    )
+    .await;
+    // The contrast: a minute on running nodes.
+    let before = parks();
+    // An idle runtime on a paused clock parks once per timer it jumps to.
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    let running = parks() - before;
+    assert!(running > 100, "running nodes wake constantly: {running}");
+
+    assert!(p.ma.suspend(Duration::from_secs(5)).await);
+    assert!(p.mb.suspend(Duration::from_secs(5)).await);
+    step(&p.clock, 500).await;
+    let before = parks();
+    tokio::time::sleep(Duration::from_hours(1)).await;
+    let suspended = parks() - before;
+    // A handful of one-shot deadlines armed before the suspend may fire (the
+    // peer's redial backoff, a request timeout); no periodic timer runs.
+    assert!(suspended <= 20, "{suspended} parks over the first hour");
+    let before = parks();
+    tokio::time::sleep(Duration::from_hours(1)).await;
+    let steady = parks() - before;
+    // Not zero: a few slow deadlines remain (measured 5 an hour, no loop of
+    // ours named among them); against thousands an hour when running.
+    assert!(steady <= 6, "{steady} parks over the second hour");
+    for m in [p.ma, p.mb] {
         m.shutdown(Duration::from_secs(2)).await;
     }
 }
