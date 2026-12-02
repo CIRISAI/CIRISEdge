@@ -11,8 +11,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_assemblies_full` | `src/store_port/persist/blobs.rs` |
 | `blob_cancel` | `src/blob/wire.rs` |
 | `blob_chunked_not_served` | `src/store_port/persist/blobs.rs` |
-| `blob_dag_chunks` | `src/observability.rs` |
-| `blob_dag_phases` | `src/observability.rs` |
 | `blob_declared_length_mismatch` | `src/store_port/persist/blobs.rs` |
 | `blob_inline_size_exceeded` | `src/store_port/persist/blobs.rs` |
 | `blob_miss` | `src/blob/wire.rs` |
@@ -42,15 +40,11 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_joined` | `src/blob/pull.rs` |
 | `blob_pull_miss_demoted` | `src/blob/pull.rs` |
 | `blob_pull_plan_unusable` | `src/blob/pull.rs` |
-| `blob_pull_refusals` | `src/observability.rs` |
 | `blob_pull_rewant_silence` | `src/blob/pull.rs` |
 | `blob_pull_silent_retired` | `src/blob/pull.rs` |
-| `blob_pull_sources` | `src/observability.rs` |
 | `blob_pull_stale` | `src/blob/pull.rs` |
 | `blob_pull_stale_batch` | `src/blob/pull.rs` |
 | `blob_pull_store_mismatch` | `src/blob/pull.rs` |
-| `blob_route_refusals` | `src/observability.rs` |
-| `blob_scoped_carriers` | `src/observability.rs` |
 | `blob_sealed_not_plain` | `src/store_port/persist/blobs.rs` |
 | `blob_serve_absent` | `src/blob/serve.rs` |
 | `blob_serve_answered_defer` | `src/blob/serve.rs` |
@@ -61,7 +55,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_serve_link_unknown` | `src/blob/serve.rs` |
 | `blob_serve_links_full` | `src/blob/serve.rs` |
 | `blob_serve_overflow` | `src/blob/serve.rs` |
-| `blob_serve_refusals` | `src/observability.rs` |
 | `blob_serve_replaced` | `src/blob/serve.rs` |
 | `blob_serve_sent_unknown` | `src/blob/serve.rs` |
 | `blob_serve_stale` | `src/blob/serve.rs` |
@@ -105,8 +98,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_inner_seq_past_counter` | `src/call/inner.rs` |
 | `call_input_shed` | `src/call/api.rs` |
 | `call_key_not_held` | `src/call/core.rs` |
-| `call_legs` | `src/observability.rs` |
-| `call_legs_overflow` | `src/observability.rs` |
 | `call_link_event_refused` | `src/mesh/wire/call.rs` |
 | `call_link_not_on_roster` | `src/mesh/wire/call.rs` |
 | `call_link_shaped` | `src/mesh/wire/call.rs` |
@@ -147,7 +138,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_roster_stale` | `src/call/core.rs` |
 | `call_roster_too_large` | `src/call/core.rs` |
 | `call_seal_failed` | `src/call/inner.rs` |
-| `call_setup_duration_seconds` | `src/observability.rs` |
 | `call_shed` | `src/call/wire.rs` |
 | `call_stamp` | `src/call/wire.rs` |
 | `call_start_waiting` | `src/mesh/wire/call.rs` |
@@ -613,15 +603,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `rooms_recipient_excluded` | `src/mesh/wire/rooms.rs` |
 | `rooms_removal_noted` | `src/mesh/wire/rooms.rs` |
 | `seal_already_promoted` | `src/mesh/seal.rs` |
-| `seal_awaiting_bytes` | `src/observability.rs` |
-| `seal_awaiting_links` | `src/observability.rs` |
 | `seal_bad_phase` | `src/mesh/seal.rs` |
 | `seal_counter_exhausted` | `src/mesh/seal.rs` |
 | `seal_frame_too_large` | `src/mesh/seal.rs` |
-| `seal_held_bytes` | `src/observability.rs` |
-| `seal_keyer_queued` | `src/observability.rs` |
-| `seal_keyer_workers` | `src/observability.rs` |
-| `seal_keying_duration_seconds` | `src/observability.rs` |
 | `seal_open_failed` | `src/mesh/seal.rs` |
 | `seal_phase_before_promotion` | `src/mesh/seal.rs` |
 | `seal_plaintext_too_large` | `src/mesh/seal.rs` |
@@ -632,4 +616,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-623 tokens.
+607 tokens.

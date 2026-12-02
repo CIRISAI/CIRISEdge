@@ -68,10 +68,10 @@ Each feature gives its module path and one test that witnesses it.
 | 11 | Hidden groups | 1 | 1 | 0 | 0 |
 | 12 | Load, budgets and back-pressure | 6 | 4 | 1 | 1 |
 | 13 | Trust, the accord and the halt | 4 | 2 | 0 | 2 |
-| 14 | Telemetry | 6 | 3 | 1 | 2 |
+| 14 | Telemetry | 6 | 3 | 0 | 3 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **104** | **79** | **5** | **20** |
+| | **All** | **104** | **79** | **4** | **21** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -264,7 +264,7 @@ Without `WireConfig::direct` the runtime refuses a direct-link proposal at once 
 | 14.1 | Typed counters by (token, scope) and the refusal stream (`metrics_snapshot`, `metrics_totals`, `refusal_totals`, `events`) | DRIVEN | `src/mesh/metrics.rs`, `src/mesh/gauge.rs` | `node_a_refusal_on_an_attributed_link_is_counted_under_its_peer_and_streamed_once` |
 | 14.2 | The stream of attributed links (`MeshHandle::links`) | DRIVEN | `src/mesh/node.rs` | `node_the_link_stream_hands_over_each_attributed_link_with_its_media` |
 | 14.3 | Per-link and per-peer replication and accord counters (listed in [`TELEMETRY.md`](TELEMETRY.md)) | DRIVEN | `src/mesh/replicate.rs`, `src/mesh/node.rs` | `two_peers_taking_10_and_2_rows_have_their_own_counts_and_the_node_total_is_12` |
-| 14.4 | The carried observability and telemetry modules | BUILT | `src/observability.rs`, `src/telemetry.rs` | `every_bundle_field_has_exactly_one_row_and_every_row_a_field` |
+| 14.4 | The carried observability and telemetry modules: RETIRED in 47.1 (nothing in the clean mesh read them; the 47 counters, gauges and feeds in 14.1 to 14.3 replace them) | ABSENT | | |
 | 14.5 | Store read labels and structure sizes | ABSENT | | |
 | 14.6 | An announce and path-change event stream for the host | ABSENT | | |
 

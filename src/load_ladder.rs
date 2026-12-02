@@ -427,8 +427,6 @@ pub struct LoadLadder {
     calm_since: Option<u64>,
     changes: Vec<TierChange>,
     counters: BTreeMap<&'static str, u64>,
-    /// Changes [`SharedLadder`] has not told the telemetry of yet.
-    unbooked: Vec<TierChange>,
 }
 
 impl Default for LoadLadder {
@@ -453,7 +451,6 @@ impl LoadLadder {
             calm_since: None,
             changes: Vec::new(),
             counters: BTreeMap::new(),
-            unbooked: Vec::new(),
         }
     }
 
@@ -605,8 +602,7 @@ impl LoadLadder {
             to,
             cause,
         };
-        self.changes.push(change.clone());
-        self.unbooked.push(change);
+        self.changes.push(change);
         tracing::info!(
             from = from.as_u8(),
             to = to.as_u8(),
@@ -628,8 +624,6 @@ pub struct SharedLadder {
     /// cooldowns then run on it (a test clock, or the runtime's).
     time: Option<TimeFn>,
     inner: std::sync::Mutex<(LoadLadder, EdgeLoadSignals, u64)>,
-    /// The node's telemetry, once attached, and how far its ledger has read.
-    telemetry: std::sync::OnceLock<Arc<crate::telemetry::EdgeTelemetry>>,
 }
 
 /// A millisecond clock, for a ladder that runs on its node's time.
@@ -656,7 +650,6 @@ impl SharedLadder {
             t0: std::time::Instant::now(),
             time: None,
             inner: std::sync::Mutex::new((LoadLadder::new(cfg), EdgeLoadSignals::default(), 0)),
-            telemetry: std::sync::OnceLock::new(),
         }
     }
 
@@ -666,22 +659,6 @@ impl SharedLadder {
         let mut l = Self::new(cfg);
         l.time = Some(time);
         l
-    }
-
-    /// Book every tier change, the tier and the pressure into `telemetry`.
-    pub fn attach_telemetry(&self, telemetry: Arc<crate::telemetry::EdgeTelemetry>) {
-        let _ = self.telemetry.set(telemetry);
-    }
-
-    fn book(&self, ladder: &mut LoadLadder) {
-        let Some(t) = self.telemetry.get() else {
-            ladder.unbooked.clear();
-            return;
-        };
-        for change in ladder.unbooked.drain(..) {
-            t.note_tier_change(change.to.token(), change.cause);
-        }
-        t.set_load(ladder.tier().as_u8(), ladder.host_pressure().tier().as_u8());
     }
 
     fn now_ms(&self) -> u64 {
@@ -702,11 +679,7 @@ impl SharedLadder {
         let now = self.now_ms();
         let mut g = self.lock();
         let tier = g.0.set_host_pressure(now, p);
-        self.book(&mut g.0);
         drop(g);
-        if let Some(t) = self.telemetry.get() {
-            t.note_pressure_report();
-        }
         tier
     }
 
@@ -722,7 +695,6 @@ impl SharedLadder {
             let sig = std::mem::take(&mut g.1);
             g.2 = now;
             g.0.observe(now, sig);
-            self.book(&mut g.0);
         }
         g.0.tier()
     }
