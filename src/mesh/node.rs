@@ -659,6 +659,8 @@ struct Shared {
     bulk: Arc<BulkBook>,
     bulk_sessions: Mutex<HashMap<PeerRef, PeerSession>>,
     lane_tx: watch::Sender<u64>,
+    /// Bumped when a peer newly says it carries replication on the bulk link.
+    agreed_tx: watch::Sender<u64>,
     provisional: Mutex<HashMap<LinkHandle, PeerRef>>,
     planes: PlaneClaims,
     media: Mutex<MediaTable>,
@@ -993,6 +995,7 @@ impl Mesh {
             bulk: BulkBook::new(),
             bulk_sessions: Mutex::new(HashMap::new()),
             lane_tx: watch::channel(0).0,
+            agreed_tx: watch::channel(0).0,
             provisional: Mutex::new(HashMap::new()),
             planes: Arc::new(Mutex::new(HashMap::new())),
             media: Mutex::new(MediaTable::new()),
@@ -2693,7 +2696,12 @@ impl RequestHandler for BulkStatementHandler {
 
 /// `peer` (at `dest`) carries replication on the bulk link.
 fn note_bulk_agreed(sh: &Arc<Shared>, peer: &PeerRef, dest: [u8; 16]) {
+    let was = sh.bulk.agreed(peer);
     if sh.bulk.agree(peer) {
+        if !was {
+            // A media link already up to this peer starts its session now.
+            sh.agreed_tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
         sh.media_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3049,6 +3057,8 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     let mut state_open = true;
     let mut bulk_tx: Option<mpsc::Sender<Frame>> = None;
     let mut bulk_peer: Option<PeerRef> = None;
+    let mut agreed_rx = sh.agreed_tx.subscribe();
+    let mut agreed_open = true;
     let mut cur = current;
     loop {
         if let (LinkState::Attributed { peer }, false) = (&cur, attributed) {
@@ -3111,22 +3121,15 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                                 continue;
                             }
                             sh.rec.count("mesh_media_link_up", Scope::Link(link));
-                            if sh.bulk_repl && sh.bulk.agreed(peer) && bulk_tx.is_none() {
-                                bulk_tx = Some(start_bulk_replication(
-                                    &sh,
-                                    link,
-                                    peer,
-                                    frames_out.clone(),
-                                ));
-                                bulk_peer = Some(peer.clone());
-                                if let Some(b) = sh.blob.get() {
-                                    b.link_up(
-                                        link,
-                                        peer.clone(),
-                                        link_facts(&sh, link, destination),
-                                    );
-                                }
-                            }
+                            maybe_start_bulk(
+                                &sh,
+                                link,
+                                peer,
+                                destination,
+                                &frames_out,
+                                &mut bulk_tx,
+                                &mut bulk_peer,
+                            );
                             if let Some(c) = sh.call.get() {
                                 c.on_link_attributed(CallLinkInput {
                                     link,
@@ -3151,6 +3154,34 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
         tokio::select! {
             r = shutdown.changed() => {
                 if r.is_err() || *shutdown.borrow() { break }
+            }
+            // The far end's agreement can come after this link is up (its own
+            // statement was asked for again, or its answer was slow): the bulk
+            // session starts then, on the link already standing.
+            r = agreed_rx.changed(), if agreed_open => {
+                if r.is_err() {
+                    agreed_open = false;
+                } else if let (true, LinkState::Attributed { peer }, Some(dest)) =
+                    (attributed, &cur, destination)
+                {
+                    let ours = sh
+                        .media
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .link_to(&dest)
+                        == Some(link);
+                    if ours {
+                        maybe_start_bulk(
+                            &sh,
+                            link,
+                            peer,
+                            destination,
+                            &frames_out,
+                            &mut bulk_tx,
+                            &mut bulk_peer,
+                        );
+                    }
+                }
             }
             r = state.changed(), if state_open => {
                 if r.is_err() {
@@ -3683,6 +3714,27 @@ fn spawn_session(
             sh2.lock().sessions.insert(peer, session);
         }
     });
+}
+
+/// Start the bulk session on this standing media link when the far end has
+/// said it carries replication on the bulk link and none runs yet.
+fn maybe_start_bulk(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    peer: &PeerRef,
+    destination: Option<[u8; 16]>,
+    frames_out: &mpsc::Sender<Frame>,
+    bulk_tx: &mut Option<mpsc::Sender<Frame>>,
+    bulk_peer: &mut Option<PeerRef>,
+) {
+    if !(sh.bulk_repl && sh.bulk.agreed(peer) && bulk_tx.is_none()) {
+        return;
+    }
+    *bulk_tx = Some(start_bulk_replication(sh, link, peer, frames_out.clone()));
+    *bulk_peer = Some(peer.clone());
+    if let Some(b) = sh.blob.get() {
+        b.link_up(link, peer.clone(), link_facts(sh, link, destination));
+    }
 }
 
 /// The bulk link to `peer` is up and carries replication: its session starts,

@@ -32,6 +32,7 @@
 )]
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -540,6 +541,28 @@ where
             return;
         }
         assert!(Instant::now() < end, "never true: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `until`, and a failure prints every mesh's counters.
+async fn until_counted<F, Fut>(what: &str, secs: u64, meshes: &[&MeshHandle], mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if f().await {
+            return;
+        }
+        if Instant::now() >= end {
+            let mut dump = String::new();
+            for (i, m) in meshes.iter().enumerate() {
+                let _ = write!(dump, "\nmesh {i}: {:?}", m.metrics_totals());
+            }
+            panic!("never true: {what}{dump}");
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -1848,10 +1871,15 @@ async fn node_a_call_and_bulk_replication_share_the_plane_one_link() {
         c.meshes[0].shaped_links() == 1 && c.meshes[1].shaped_links() == 1
     })
     .await;
-    until("the bulk session runs at both ends", 60, || async {
-        count_node(&c.meshes[0], "mesh_bulk_repl_started") >= 1
-            && count_node(&c.meshes[1], "mesh_bulk_repl_started") >= 1
-    })
+    until_counted(
+        "the bulk session runs at both ends",
+        60,
+        &[&c.meshes[0], &c.meshes[1]],
+        || async {
+            count_node(&c.meshes[0], "mesh_bulk_repl_started") >= 1
+                && count_node(&c.meshes[1], "mesh_bulk_repl_started") >= 1
+        },
+    )
     .await;
     for i in 0..2usize {
         assert_eq!(
@@ -1894,6 +1922,60 @@ async fn node_a_call_and_bulk_replication_share_the_plane_one_link() {
         );
         assert_eq!(m.shaped_links(), 1);
     }
+    for m in c.meshes {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// Would catch a bulk session that never starts at the end whose agreement
+/// comes after its bulk link is already up: the dialling end agrees first
+/// (its own statement was answered), dials, and the answering end's link comes
+/// up with the far end not yet noted as carrying replication on the bulk link.
+/// The answering end's book is held full so its agreement cannot come before
+/// the link; the agreement arriving later must start the session on the link
+/// that already stands.
+#[tokio::test(start_paused = true)]
+async fn node_a_bulk_agreement_after_the_link_is_up_starts_the_session() {
+    let c = cast_build(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[],
+        &[],
+        &[false, false],
+        true,
+        &[],
+        &[],
+        None,
+        true,
+    )
+    .await;
+    let a = &c.people[0];
+    // B's book is full before any statement is asked.
+    let full = crate::mesh::bulk::BULK_BOOK_MAX;
+    for n in 0..full {
+        assert!(c.meshes[1]
+            .sh
+            .bulk
+            .agree(&PeerRef::new(&format!("filler-{n}"))));
+    }
+    let both = [&c.meshes[0], &c.meshes[1]];
+    until_counted("the bulk link is up at both ends", 60, &both, || async {
+        count_node(&c.meshes[0], "mesh_bulk_repl_started") >= 1
+            && count_node(&c.meshes[1], "mesh_media_link_up") >= 1
+    })
+    .await;
+    // The link stands at B, and B has not been told the far end carries it.
+    assert_eq!(count_node(&c.meshes[1], "mesh_bulk_repl_started"), 0);
+    assert!(!c.meshes[1].sh.bulk.agreed(&a.s.me));
+    // The agreement comes now.
+    c.meshes[1].sh.bulk.forget(&PeerRef::new("filler-0"));
+    super::note_bulk_agreed(&c.meshes[1].sh, &a.s.me, a.s.dest);
+    assert!(c.meshes[1].sh.bulk.agreed(&a.s.me));
+    until_counted("the bulk session starts at B", 60, &both, || async {
+        count_node(&c.meshes[1], "mesh_bulk_repl_started") >= 1
+    })
+    .await;
     for m in c.meshes {
         m.shutdown(Duration::from_secs(2)).await;
     }
