@@ -76,13 +76,15 @@ impl Fixture {
         &self,
         address: ProduceAddress<'_>,
         size: u64,
+        bytes: Option<&[u8]>,
     ) -> (Vec<u8>, RowId, PutOutcome) {
         let body = FileBody::Public {
             format: "application/octet-stream",
             name: "blob.bin",
             codec: None,
         };
-        let draft = file_row(&self.pen, address, size, &body, &self.facts()).expect("a file row");
+        let draft = file_row(&self.pen, address, size, bytes, &body, &self.facts(), &[])
+            .expect("a file row");
         let statement = self
             .live
             .store
@@ -109,7 +111,12 @@ impl Fixture {
     async fn put_inline(&self, bytes: &[u8]) -> (Vec<u8>, RowId) {
         let d = digest_text(bytes);
         let (st, row, out) = self
-            .put_file(ProduceAddress::Digest(&d), bytes.len() as u64)
+            .put_file(
+                ProduceAddress::Digest(&d),
+                bytes.len() as u64,
+                // A file of at most 16 KiB carries its bytes in its row.
+                (bytes.len() <= 16_384).then_some(bytes),
+            )
             .await;
         assert_eq!(out, PutOutcome::Admitted, "the file row is admitted");
         (st, row)
@@ -259,7 +266,9 @@ async fn store_port_live_blobs_a_chunked_file_is_unavailable() {
     let r = room(0xb3).await;
     let s = &r.live.store;
     let stream = format!("file-{}", "ab".repeat(32));
-    let (_st, row, out) = r.put_file(ProduceAddress::Stream(&stream), 9_000_000).await;
+    let (_st, row, out) = r
+        .put_file(ProduceAddress::Stream(&stream), 9_000_000, None)
+        .await;
     assert_eq!(out, PutOutcome::Admitted);
     assert!(matches!(
         s.blob_plan(&row).await,
@@ -326,7 +335,8 @@ async fn store_port_live_blobs_three_parts_assemble_to_the_same_bytes() {
 async fn store_port_live_blobs_a_row_admitted_elsewhere_keeps_the_parked_bytes_at_admission() {
     let r = room(0xb7).await;
     let s = &r.live.store;
-    let whole = b"parked until its row lands".to_vec();
+    // Over 16 KiB: a file's bytes are a blob (a smaller one rides in its row).
+    let whole = b"parked until its row lands".repeat(800);
     let w = s
         .begin_blob(&[], whole.len() as u64)
         .await
@@ -339,12 +349,14 @@ async fn store_port_live_blobs_a_row_admitted_elsewhere_keeps_the_parked_bytes_a
         &r.pen,
         ProduceAddress::Digest(&d),
         whole.len() as u64,
+        None,
         &FileBody::Public {
             format: "application/octet-stream",
             name: "p.bin",
             codec: None,
         },
         &r.facts(),
+        &[],
     )
     .unwrap();
     let st = s.engine.sign_draft(&draft).await.unwrap();
@@ -434,7 +446,9 @@ async fn store_port_live_blobs_the_bounds_refuse_by_fixed_tokens() {
 async fn store_port_live_blobs_a_withdrawn_file_is_cut_and_not_served() {
     let r = room(0xb6).await;
     let s = &r.live.store;
-    let bytes = b"bytes that will be withdrawn".to_vec();
+    // Over 16 KiB: the file's bytes are a blob (a smaller file carries them in
+    // its row and has no blob to cut).
+    let bytes = b"bytes that will be withdrawn".repeat(700);
     let id = BlobId(Sha256::digest(&bytes).into());
     let (st, row) = r.put_inline(&bytes).await;
     assert_eq!(

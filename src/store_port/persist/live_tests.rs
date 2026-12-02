@@ -1103,17 +1103,28 @@ pub(super) struct RealNode {
 /// whose route states the REAL static link key of `seed` as its transit key
 /// and a destination derived from its transport keys.
 pub(super) async fn real_node(seed_byte: u8) -> RealNode {
+    real_node_as(seed_byte, "node").await
+}
+
+/// [`real_node`] whose key record states the identity type `identity_type`
+/// (`user` for a person's key, as a user code's owner is).
+pub(super) async fn real_node_as(seed_byte: u8, identity_type: &str) -> RealNode {
     let (live, signer) = open_composite(seed_byte).await;
-    real_node_on(live, signer, seed_byte).await
+    real_node_on(live, signer, seed_byte, identity_type).await
 }
 
 /// [`real_node`] on an engine already opened (the key record and the route row
 /// are made by the engine's own producers).
-async fn real_node_on(live: Live, signer: Arc<LocalSigner>, seed_byte: u8) -> RealNode {
+async fn real_node_on(
+    live: Live,
+    signer: Arc<LocalSigner>,
+    seed_byte: u8,
+    identity_type: &str,
+) -> RealNode {
     let key = live
         .store
         .engine
-        .register_self_federation_key("node", None, None)
+        .register_self_federation_key(identity_type, None, None)
         .await
         .expect("key record");
     let dir = live.store.engine.federation_directory();
@@ -1505,7 +1516,7 @@ async fn node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_me
         in_force(&b_live.store).await.is_empty(),
         "B holds no genesis at open"
     );
-    let b = real_node_on(b_live, b_signer, 0xc6).await;
+    let b = real_node_on(b_live, b_signer, 0xc6, "node").await;
     let ma = Mesh::start(mesh_config(&a, net.node(a.dest), vec![]))
         .await
         .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
@@ -1713,7 +1724,7 @@ async fn store_port_live_a_chat_row_is_feed_class_2() {
         Value::Text("text".into()),
         Value::Text("hello".into()),
     )]);
-    let draft = content_row(&pen, "chat:message:v1", &body, &facts).expect("a draft");
+    let draft = content_row(&pen, "chat:message:v1", &body, &facts, &[]).expect("a draft");
     let statement = live.store.engine.sign_draft(&draft).await.expect("signed");
     let out = live.store.put(Arc::from(&statement[..]), None).await;
     println!("store_port_live CLASS chat row put -> {out:?}");
@@ -2122,4 +2133,22 @@ async fn store_port_live_the_room_state_store_keeps_namespaces_apart_and_orders_
     let reserved = s.get("__verifier__", b"k").await.unwrap_err();
     assert_eq!(reserved.0, "sealed_kv_invalid_namespace");
     assert!(!reserved.0.contains("rooms-state"), "no path in the text");
+}
+
+/// Would catch an adapter that does not read the baked genesis' seats: a store
+/// that bakes the fixture genesis answers its seats' TCP hints by seat, and a
+/// store before genesis answers empty.
+#[tokio::test]
+async fn store_port_live_bootstrap_hints_are_the_genesis_seats_and_empty_before_it() {
+    use crate::store_port::BootstrapKind;
+    let live = open(0x7b).await;
+    let got = live.store.bootstrap_hints().await.expect("answers");
+    assert!(!got.hints.is_empty(), "the baked genesis has seat hints");
+    assert!(got
+        .hints
+        .iter()
+        .all(|h| h.kind == BootstrapKind::Tcp && h.port == 4242 && !h.host.is_empty()));
+    let pre = open_pre_genesis(0x7c).await;
+    let got = pre.store.bootstrap_hints().await.expect("answers");
+    assert!(got.hints.is_empty() && got.skipped.is_empty());
 }

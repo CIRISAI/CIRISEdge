@@ -754,6 +754,9 @@ struct Batch {
     misses: Vec<StatementId>,
 }
 
+/// The lane of a statement by its family and its encoded size.
+pub type LaneOf = Arc<dyn Fn(&str, usize) -> super::bulk::Lane + Send + Sync>;
+
 /// Which statements a session advertises when a peer has two sessions, one
 /// per link (the identity link and the bulk link). `of` names the lane of a
 /// statement by its family; this session advertises only its own lane's.
@@ -761,8 +764,9 @@ struct Batch {
 pub struct LanePolicy {
     /// The lane this session serves.
     pub lane: super::bulk::Lane,
-    /// The lane of a statement of this family toward this peer now.
-    pub of: Arc<dyn Fn(&str) -> super::bulk::Lane + Send + Sync>,
+    /// The lane of a statement of this family and encoded size toward this
+    /// peer now.
+    pub of: LaneOf,
 }
 
 impl std::fmt::Debug for LanePolicy {
@@ -1147,7 +1151,7 @@ impl PeerSession {
     fn owns(&self, item: &FeedItem) -> bool {
         self.lane
             .as_ref()
-            .is_none_or(|l| (l.of)(&item.family) == l.lane)
+            .is_none_or(|l| (l.of)(&item.family, item.size) == l.lane)
     }
 
     /// Move the cursors back to `before` so those pages are advertised again.
@@ -4305,6 +4309,7 @@ mod tests {
             row_id: RowId([n; 32]),
             class,
             family: Arc::from("scores:test"),
+            size: 0,
         }
     }
 
@@ -4984,6 +4989,7 @@ mod tests {
             row_id: RowId(id),
             class,
             family: Arc::from("scores:test"),
+            size: 0,
         }
     }
 

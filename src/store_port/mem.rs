@@ -20,10 +20,11 @@ mod blob;
 use super::HelloSet;
 use super::{
     AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
-    ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive, MayServe, MayShow,
-    NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OnionRelayFacts, OwnerOutcome, Page, PeerRef,
-    PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RouteAnswer,
-    RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
+    BootstrapHints, ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive,
+    MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OnionRelayFacts,
+    OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer,
+    RefusalName, RoomMember, RouteAnswer, RowId, Statement, StatementId, StorePort, WaitKind,
+    WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -122,6 +123,7 @@ struct Inner {
     refuse_fns: Vec<RefuseFn>,
     audience_fns: Vec<AudienceFn>,
     shows: HashMap<PeerRef, Result<MayShow, PortError>>,
+    bootstrap: Option<Result<BootstrapHints, PortError>>,
     members: HashMap<([u8; 32], [u8; 32]), RoomMember>,
     node_members: HashMap<([u8; 32], [u8; 32]), NodeStanding>,
     key_rooms: HashMap<[u8; 32], Option<[u8; 32]>>,
@@ -236,6 +238,11 @@ impl Inner {
                     .get(&sid)
                     .cloned()
                     .unwrap_or_else(|| Arc::from("scores:test")),
+                size: self
+                    .rows
+                    .get(&rid)
+                    .and_then(|r| r.statements.iter().find(|(s, _)| *s == sid))
+                    .map_or(0, |(_, b)| b.len()),
             },
         );
     }
@@ -427,6 +434,7 @@ impl MemStore {
                 refuse_fns: Vec::new(),
                 audience_fns: Vec::new(),
                 shows: HashMap::new(),
+                bootstrap: None,
                 members: HashMap::new(),
                 node_members: HashMap::new(),
                 key_rooms: HashMap::new(),
@@ -744,6 +752,17 @@ impl MemStore {
         self.lock().onion_exits.clone()
     }
 
+    /// Program the genesis seats' dial hints the store answers. Until set the
+    /// store answers empty, as a store before genesis does.
+    pub fn set_bootstrap_hints(&self, hints: BootstrapHints) {
+        self.lock().bootstrap = Some(Ok(hints));
+    }
+
+    /// Make `bootstrap_hints` fail with this error.
+    pub fn set_bootstrap_hints_error(&self, error: PortError) {
+        self.lock().bootstrap = Some(Err(error));
+    }
+
     /// Program what the store answers to `may_show_address` for `peer`. A peer
     /// never set is answered `No`: the safe default, never `Yes`.
     pub fn set_may_show(&self, peer: PeerRef, answer: MayShow) {
@@ -934,6 +953,13 @@ impl StorePort for MemStore {
     async fn onion_exit(&self, payload: &[u8]) -> Result<PutOutcome, PortError> {
         self.lock().onion_exits.push(payload.to_vec());
         Ok(PutOutcome::Admitted)
+    }
+
+    async fn bootstrap_hints(&self) -> Result<BootstrapHints, PortError> {
+        self.lock()
+            .bootstrap
+            .clone()
+            .unwrap_or_else(|| Ok(BootstrapHints::default()))
     }
 
     async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError> {

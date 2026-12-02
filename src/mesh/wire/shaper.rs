@@ -106,16 +106,14 @@ use crate::load_ladder::ServiceTier;
 use crate::mesh::frame::Frame;
 use crate::mesh::link::{LinkHandle, PathKind};
 use crate::mesh::node::AttributedLink;
-use crate::mesh::shape::book::TOKEN_FILE_TOO_LARGE;
 use crate::mesh::shape::book::{BookAction, BookEvent, PeerFacts, ShapingBook, ShapingPolicy};
 use crate::mesh::shape::cell::{OfferKind, Sender, ShapeOffer, SlotReport, SLOTS_MAGIC};
 use crate::mesh::shape::shaper::{
     Shaper, ShaperAction, ShaperConfig, ShaperEvent, TOKEN_LANE_FULL,
 };
 use crate::mesh::shape::CellLane;
-use crate::mesh::shape::MAX_SHAPED_FILE_BYTES;
 use crate::store_port::plane::{
-    is_file_family, row_plane, LinkShaping, RowPlane, SHAPED_FILE_MAX, TOKEN_REFUSED_NO_BULK,
+    row_plane, LinkShaping, RowPlane, LARGE_ROW_BYTES, TOKEN_REFUSED_NO_BULK,
 };
 use crate::store_port::PeerRef;
 
@@ -222,19 +220,10 @@ pub fn carriage_of(frame: &Frame, row: Option<&RowFacts>, one_end_shaped_only: b
         Frame::Row { .. } => match row {
             None => Carriage::Lane(CellLane::Contact),
             Some(f) => {
-                // The shaped tier's own file bound runs first and wins over the
-                // kernel's (which still says 64 KiB for files): a file row over
-                // 16 KiB never rides a shaped link.
-                // Toward any peer reached only by a shaped link (a shaped-only
-                // end, or an offering peer with no bulk link up) a file over
-                // the bound never crosses it; with a bulk link up it is the
-                // bulk session's row.
-                if is_file_family(&f.family)
-                    && f.whole_size > MAX_SHAPED_FILE_BYTES
-                    && (one_end_shaped_only || !f.bulk_link)
-                {
-                    return Carriage::Refused(TOKEN_FILE_TOO_LARGE);
-                }
+                // A file's ROW is a row: whatever the file's size, its row
+                // carries no bytes over 16 KiB, so it crosses a shaped link
+                // like any row. Only the BYTES of a large file are refused
+                // there, where they are fetched (`plane_bytes`).
                 // A link in the shaper is a shaped one, so shaping was agreed.
                 let link = if one_end_shaped_only {
                     LinkShaping::shaped_only()
@@ -245,10 +234,10 @@ pub fn carriage_of(frame: &Frame, row: Option<&RowFacts>, one_end_shaped_only: b
                     // The bulk plane. With a bulk link up the bulk session owns
                     // the row and the shaped link is not its path. With none
                     // the pair runs as a 47.0.0 pair does: a row up to 64 KiB
-                    // rides the shaped link, and a larger one (a large file
-                    // never crosses a shaped link) is refused by name.
+                    // rides the shaped link, and a larger one is refused by
+                    // name.
                     Ok(RowPlane::Bulk) if f.bulk_link => Carriage::NeedsUnshapedLink,
-                    Ok(RowPlane::Bulk) if f.whole_size > SHAPED_FILE_MAX => {
+                    Ok(RowPlane::Bulk) if f.whole_size > LARGE_ROW_BYTES => {
                         Carriage::Refused(TOKEN_REFUSED_NO_BULK)
                     }
                     Ok(RowPlane::Row | RowPlane::Single | RowPlane::Bulk) => {
@@ -1037,17 +1026,23 @@ mod tests {
             carriage_of(&row, Some(&chat()), false),
             Carriage::Lane(CellLane::Contact)
         );
-        // A FILE is large above the shaped tier's 16 KiB bound, with no bulk
-        // link: refused by the file's name.
+        // A file's ROW is a row: it crosses a shaped link at any size up to
+        // the row limit (its bytes, over 16 KiB, are refused where they are
+        // fetched, not here). Over 64 KiB with no bulk link it is refused as
+        // any row of the bulk plane is.
         let big = facts(RowLane::Contact, "file:v1", 70_000);
         assert_eq!(
             carriage_of(&row, Some(&big), false),
-            Carriage::Refused(TOKEN_FILE_TOO_LARGE)
+            Carriage::Refused(TOKEN_REFUSED_NO_BULK)
         );
         let mid = facts(RowLane::Contact, "file:v1", 20_000);
         assert_eq!(
             carriage_of(&row, Some(&mid), false),
-            Carriage::Refused(TOKEN_FILE_TOO_LARGE)
+            Carriage::Lane(CellLane::Contact)
+        );
+        assert_eq!(
+            carriage_of(&row, Some(&mid), true),
+            Carriage::Lane(CellLane::Contact)
         );
         let small = facts(RowLane::Contact, "file:v1", 12_000);
         assert_eq!(
@@ -1357,12 +1352,10 @@ mod plane_tests {
                     differences.push(format!("offering {f} {size}: was {old:?}, now {got:?}"));
                 }
                 // Shaped-only: every row rides the shaped link up to the frame
-                // limit; a file over 64 KiB is TooLarge, another row over the
-                // limit is ShapedFrameLimit.
+                // limit, a file's row among them (kernel 0.6.7: no file arm
+                // for rows); a row over the limit is ShapedFrameLimit.
                 let want = if size <= 65_600 {
                     Ok(Rp::Row)
-                } else if f.starts_with("file:") {
-                    Err(Pr::TooLarge)
                 } else {
                     Err(Pr::ShapedFrameLimit)
                 };
@@ -1377,5 +1370,22 @@ mod plane_tests {
         // size; any other family over 64 KiB) and six on a shaped-only link
         // (everything over the frame limit); nothing else moved.
         assert_eq!(differences.len(), 17, "{differences:#?}");
+    }
+
+    /// Would catch a file's bytes crossing a shaped link by the row's rule: the
+    /// FETCH of a file's bytes is asked by the file's declared size. On a
+    /// shaped-only link over 16 KiB is refused; an offering pair's fetch rides
+    /// the bulk link; with no shaping, the one link.
+    #[test]
+    fn the_bytes_of_a_file_are_asked_by_the_declared_size() {
+        use crate::store_port::plane::{
+            bytes_plane, bytes_refused_on_shaped, LinkShaping as Ls, PlaneRefusal as Pr,
+            RowPlane as Rp,
+        };
+        assert_eq!(bytes_plane(16_384, Ls::shaped_only()), Ok(Rp::Row));
+        assert_eq!(bytes_plane(16_385, Ls::shaped_only()), Err(Pr::TooLarge));
+        assert_eq!(bytes_plane(9_000_000, Ls::Offering), Ok(Rp::Bulk));
+        assert_eq!(bytes_plane(9_000_000, Ls::None), Ok(Rp::Single));
+        assert!(bytes_refused_on_shaped(16_385) && !bytes_refused_on_shaped(16_384));
     }
 }

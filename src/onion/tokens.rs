@@ -79,7 +79,7 @@ pub const ROUTE_FAILED: &str = "onion_route_failed";
 pub const ROUTE_LENGTH: &str = "onion_route_length";
 /// Build: the payload exceeds the body capacity (`packet::BODY_CAPACITY`).
 pub const BODY_TOO_LARGE: &str = "onion_body_too_large";
-/// A file over 64 KiB by its whole size: it never rides a shaped link, so it
+/// A file over 16 KiB by its whole size: it never rides a shaped link, so it
 /// never rides the tier.
 pub const FILE_TOO_LARGE: &str = "onion_file_too_large";
 /// The relay set is not known yet: the store port's `onion_relays` waits.
