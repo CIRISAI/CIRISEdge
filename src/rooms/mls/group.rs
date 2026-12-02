@@ -44,26 +44,25 @@
 //! sees the Commit. The persist is itself crash-ordered: the epoch-N snapshot,
 //! the ledger and the join map are written **before** the head pointer moves to N.
 //!
-//! # Single writer per process, convergent merge across the mesh
+//! # Single writer per process, branches across the mesh
 //!
 //! Within one process every mutating method takes an async mutex and
 //! [`RoomGroups`] hands out clones of the *same* [`RoomGroup`] handle per
-//! `room_id`.
+//! group.
 //!
-//! Across nodes there is no lock. Two members committing against epoch N inside
-//! one replication round both believe they own N+1. The serialization discipline
-//! is CC 3's **convergent merge**: every commit carries a [`CommitClaim`] (its
-//! instant and its committer) and two commits framed in the same epoch settle on
-//! the *earliest instant, ties to the lowest key id*, from either arrival
-//! order. A node that applied the loser rolls back to the fork point (bounded by
-//! the retention window), applies the winner, and re-proposes its own discarded
-//! commits against the winner's line ([`RoomGroup::apply_remote_commit_claimed`]).
+//! Across nodes there is no lock, and **nothing ranks two Commits** (CC 5.1: not
+//! by instant, arrival or digest). A Commit is identified by the row that carries
+//! it ([`RowId`]) and names the row it extends (`prev`). A Commit that extends
+//! this node's head applies; one that extends an earlier Commit is a *sibling*,
+//! recorded in a bounded fork table and applied to nothing; one that extends a row
+//! this node has not applied is held. Which branch STANDS is the kernel's reading,
+//! brought in through the [`Standing`] port ([`RoomGroup::resolve_forks`]); the
+//! group only keeps the fork point's snapshot until a deciding Commit stands.
 //!
 //! # Local state at rest
 //!
 //! The epoch ledger is serialised with `serde_json` into the state store. It is
-//! local state: it never leaves the node and no peer parses it (a [`CommitClaim`]
-//! travels in the caller's signed row, not in that JSON), so the rule against JSON
+//! local state: it never leaves the node and no peer parses it, so the rule against JSON
 //! in what two nodes must agree on does not reach it.
 //!
 //! # Cut from the old tree
@@ -147,10 +146,10 @@ pub const SNAPSHOT_VERSION: u8 = 0x01;
 /// explicitly rather than trusting the arithmetic.
 const HEAD_SLOT: u64 = u64::MAX;
 
-/// Reserved slot for the epoch ledger — the per-epoch [`CommitClaim`]s
-/// and this node's own commit intents (CIRISEdge#604). Written beside
-/// every snapshot, BEFORE the head pointer moves, so a contest after a
-/// restart sees the same incumbents its peers do.
+/// Reserved slot for the commit ledger: the Commits this node applied (row id,
+/// epoch, `prev`), its fork table and its outbox. Written beside every snapshot,
+/// BEFORE the head pointer moves, so a restart sees the same head row its peers
+/// were told.
 const LEDGER_SLOT: u64 = u64::MAX - 1;
 
 /// Version byte on the head-pointer value (independent of
@@ -296,23 +295,23 @@ pub enum RoomGroupError {
     EpochExhausted,
     /// The bytes handed to [`RoomGroup::join`] decoded as MLS but
     /// were not a Welcome.
-    /// A contested commit WON against a line this node can no longer
-    /// roll back to: the fork point's snapshot has left the retention
-    /// window ([`DEFAULT_RETAINED_EPOCHS`]). A mesh that forks deeper
-    /// than the window is partitioned or hostile, not merely slow —
-    /// surfaced, never silently resolved (CIRISEdge#604).
-    #[error(
-        "room group fork at epoch {framed_epoch} is beyond the rollback window \
-         (current {current}, retained {retained}) — re-delivery or a fresh Welcome is the path"
-    )]
-    ForkBeyondWindow {
-        /// The epoch both commits were framed in.
-        framed_epoch: u64,
-        /// This node's epoch when the contest arrived.
-        current: u64,
-        /// The retention window that bounds rollback.
-        retained: u64,
-    },
+    /// The Commit this node would extend is one it authored and has not been
+    /// told the row of ([`RoomGroup::mark_placed`]), or a join not yet told the
+    /// row it cites ([`RoomGroup::joined_at`]): the next Commit has no `prev` to
+    /// name until the host says which row the head is.
+    #[error("room group: the head Commit has no known row yet; place it (mark_placed) first")]
+    HeadNotPlaced,
+    /// An external commit: pre12 has none (`mls_external_commit_refused`).
+    #[error("room group: an external commit is refused (mls_external_commit_refused)")]
+    ExternalCommitRefused,
+    /// The fork table already holds [`MLS_FORK_TABLE_MAX`] sibling heads
+    /// (`mls_commit_fork_table_full`).
+    #[error("room group: the fork table is full (mls_commit_fork_table_full)")]
+    ForkTableFull,
+    /// A sibling's fork point has no snapshot to return to: the Commit it
+    /// extends is older than the retained window.
+    #[error("room group: no snapshot of the fork point at epoch {0}")]
+    ForkPointGone(u64),
     /// The epoch ledger slot did not decode.
     #[error("room group epoch ledger: malformed ({0})")]
     LedgerMalformed(String),
@@ -449,9 +448,13 @@ pub enum Artifact {
         epoch: u64,
         /// The MLS wire bytes.
         bytes: Vec<u8>,
-        /// The claim the commit makes on the epoch it was framed in: a carrier
-        /// must bind its instant and its committer.
-        claim: CommitClaim,
+        /// The row this Commit extends (the head this node held when it
+        /// authored it); `None` for the group's first. The carrier row's
+        /// `refs.prev`.
+        prev: Option<RowId>,
+        /// The sibling heads this node holds, which the Commit names beside
+        /// `prev` (`refs.further_prev`).
+        further_prev: Vec<RowId>,
     },
     /// The serialized MLS Welcome, to be wrapped (see
     /// [`welcome_wrap`](super::welcome_wrap)) and shipped to each recipient.
@@ -486,7 +489,8 @@ pub struct RoomCommit {
     epoch: u64,
     commit: Vec<u8>,
     welcome: Option<Vec<u8>>,
-    claim: CommitClaim,
+    prev: Option<RowId>,
+    further_prev: Vec<RowId>,
     /// CIRISEdge#697 — the key ids the Welcome admits (empty when there is
     /// no Welcome), so a recovered Add can be placed without its intent.
     welcome_recipients: Vec<String>,
@@ -511,12 +515,17 @@ impl RoomCommit {
         self.welcome.as_deref()
     }
 
-    /// The claim this commit makes on the epoch it was framed in —
-    /// WHEN and BY WHOM (CIRISEdge#604). A carrier row MUST bind it
-    /// (the row's `asserted_at` is the claim's instant, its author the
-    /// committer) so every peer contests the same tuple.
-    pub fn claim(&self) -> &CommitClaim {
-        &self.claim
+    /// The row this Commit extends: the head this node held when it authored
+    /// it, `None` for the group's first Commit. The carrier row's `refs.prev`.
+    pub fn prev(&self) -> Option<RowId> {
+        self.prev
+    }
+
+    /// The sibling heads this node held when it authored this Commit: the rows
+    /// it names beside `prev`, so that one Commit extends every branch it knows
+    /// (`refs.further_prev`).
+    pub fn further_prev(&self) -> &[RowId] {
+        &self.further_prev
     }
 
     /// CIRISEdge#697 (`FSD/MLS_STATE_AT_REST.md` §4.3) — the key ids this
@@ -527,10 +536,8 @@ impl RoomCommit {
         &self.welcome_recipients
     }
 
-    /// CIRISEdge#697 — the stable identity of THIS commit: sha256 of the
-    /// Commit bytes. The placement ack ([`RoomGroup::mark_placed`]) is
-    /// keyed by it, because after a lost contest the same epoch can hold a
-    /// different re-proposed commit.
+    /// CIRISEdge#697 — the stable identity of THIS commit before it has a row:
+    /// sha256 of the Commit bytes.
     pub fn placement_id(&self) -> [u8; 32] {
         use sha2::Digest as _;
         sha2::Sha256::digest(&self.commit).into()
@@ -542,7 +549,8 @@ impl RoomCommit {
         let mut out = vec![Artifact::Commit {
             epoch: self.epoch,
             bytes: self.commit.clone(),
-            claim: self.claim.clone(),
+            prev: self.prev,
+            further_prev: self.further_prev.clone(),
         }];
         if let Some(welcome) = &self.welcome {
             out.push(Artifact::Welcome {
@@ -566,91 +574,118 @@ impl std::fmt::Debug for RoomCommit {
             .field("epoch", &self.epoch)
             .field("commit_len", &self.commit.len())
             .field("welcome_len", &self.welcome.as_ref().map(Vec::len))
-            .field("claim", &self.claim)
+            .field("prev", &self.prev)
+            .field("further_prev", &self.further_prev)
             .field("welcome_recipients", &self.welcome_recipients)
             .finish()
     }
 }
 
-// ─── Convergent merge of concurrent commits (CIRISEdge#604) ─────────
+// ─── Commits are rows: branches, not ranks ──────────────────────────
 
-/// The claim a commit makes on the epoch it was framed in: WHEN it was
-/// committed and BY WHOM.
-///
-/// **The derived `Ord` IS the rule.** CC 3 (composition): *"concurrent
-/// claims are expected rather than prevented and MUST settle on earliest
-/// `claimed_at`, ties broken on the lowest occurrence `key_id`"*. Fields
-/// are ordered `(at_ms, committer_key_id)` so `a < b` means `a` wins —
-/// convergent from either arrival order, with no coordination round-trip.
-/// The instant is millisecond-exact so a claim compares byte-equal on
-/// every node that binds it into a signed row.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct CommitClaim {
-    at_ms: i64,
-    committer_key_id: String,
-}
+/// The id of the row that carries a Commit (CC 2.6.1.5): 32 bytes. A Commit is
+/// named by its row, never by an epoch, an instant or a digest of its bytes.
+pub type RowId = [u8; 32];
 
-impl CommitClaim {
-    /// A claim at `at` (truncated to the millisecond) by `committer_key_id`.
-    #[must_use]
-    pub fn new(at: DateTime<Utc>, committer_key_id: impl Into<String>) -> Self {
-        Self {
-            at_ms: at.timestamp_millis(),
-            committer_key_id: committer_key_id.into(),
-        }
-    }
+/// The most sibling heads (Commits that extend an earlier Commit than this
+/// node's head) one group records. Beyond it a sibling is refused
+/// ([`RoomGroupError::ForkTableFull`]) and counted
+/// ([`MLS_COMMIT_FORK_TABLE_FULL`]).
+pub const MLS_FORK_TABLE_MAX: usize = 8;
 
-    /// The claimed instant, millisecond-exact.
-    #[must_use]
-    pub fn asserted_at(&self) -> DateTime<Utc> {
-        DateTime::from_timestamp_millis(self.at_ms).unwrap_or(DateTime::UNIX_EPOCH)
-    }
+/// A Commit applied here.
+pub const MLS_COMMIT_APPLIED: &str = "mls_commit_applied";
+/// A Commit that extends an earlier Commit than this node's head, recorded.
+pub const MLS_COMMIT_SIBLING_RECORDED: &str = "mls_commit_sibling_recorded";
+/// A Commit naming a head this node has not applied, held.
+pub const MLS_COMMIT_HELD: &str = "mls_commit_held";
+/// A sibling refused because the fork table is full, or a held Commit dropped
+/// because the hold buffer is.
+pub const MLS_COMMIT_FORK_TABLE_FULL: &str = "mls_commit_fork_table_full";
+/// A call key withheld: the current epoch's Commit does not stand (here), or
+/// the group is stranded.
+pub const MLS_CALL_KEY_REFUSED_NOT_STANDING: &str = "mls_call_key_refused_not_standing";
+/// A call key withheld: a removal is pending at the epoch's head.
+pub const MLS_CALL_KEY_REFUSED_REMOVAL_PENDING: &str = "mls_call_key_refused_removal_pending";
+/// This node's leaf is not in the deciding line: it holds no standing state.
+pub const MLS_GROUP_STRANDED: &str = "mls_group_stranded";
+/// A Commit asked about that this node holds no tree for.
+pub const MLS_COMMIT_NO_TREE_HERE: &str = "mls_commit_no_tree_here";
+/// This node rolled back to the fork point and applied the deciding line.
+pub const MLS_FORK_DECIDING_LINE_APPLIED: &str = "mls_fork_deciding_line_applied";
+/// A standing member removed a stale leaf and re-added it.
+pub const MLS_STALE_LEAF_READDED: &str = "mls_stale_leaf_readded";
+/// An external commit, which pre12 has no use for, refused.
+pub const MLS_EXTERNAL_COMMIT_REFUSED: &str = "mls_external_commit_refused";
 
-    /// The committer's CIRIS `key_id`.
-    #[must_use]
-    pub fn committer_key_id(&self) -> &str {
-        &self.committer_key_id
-    }
-
-    /// Does this claim take the epoch from `other`? Earliest instant,
-    /// then lowest key id. Equal claims are the same commit.
-    #[must_use]
-    pub fn wins_over(&self, other: &Self) -> bool {
-        self < other
-    }
-}
-
-/// What this node MEANT by a commit it authored — kept so a commit that
-/// loses a contest can be re-proposed against the winner's epoch.
+/// One Commit this node applied, in the order it applied them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-enum CommitIntent {
-    Rotate,
-    Add {
-        key_id: String,
-        key_package: Vec<u8>,
-    },
-    Remove {
-        key_id: String,
-    },
+struct AppliedCommit {
+    /// The carrier row; `None` for a Commit this node authored until the host
+    /// reports it placed ([`RoomGroup::mark_placed`]).
+    row: Option<RowId>,
+    /// The epoch the group is at once this Commit is applied.
+    epoch: u64,
+    /// The row this Commit extends; `None` for the group's first.
+    prev: Option<RowId>,
+    /// This node joined the group at this Commit (a Welcome cited it): there is
+    /// no Commit here to extend a root with.
+    joined: bool,
+    /// The device key (the vouch signer's key thumbprint) of every leaf of the
+    /// tree this Commit leaves. Local reading only: no row carries it (K-1).
+    leaves: Vec<[u8; 32]>,
 }
 
-/// The per-community epoch ledger, persisted in [`LEDGER_SLOT`]: which
-/// claim holds each framed epoch, and this node's own intents for the
-/// commits it authored. Both maps are pruned to the retention window.
+/// A Commit that extends an earlier Commit than this node's head: held for the
+/// day a deciding Commit stands, applied to nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ForkHead {
+    row: RowId,
+    prev: Option<RowId>,
+    #[serde(with = "b64")]
+    bytes: Vec<u8>,
+    /// The epoch of the fork point: the snapshot kept until a deciding Commit
+    /// stands.
+    fork_epoch: u64,
+}
+
+/// Who created a group, and when (local record, kept across the creator's
+/// removal).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCreation {
+    by: String,
+    at_ms: i64,
+}
+
+impl GroupCreation {
+    /// The creator's key id.
+    pub fn by(&self) -> &str {
+        &self.by
+    }
+
+    /// When the group was created.
+    pub fn at(&self) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(self.at_ms).unwrap_or_default()
+    }
+}
+
+/// The per-group commit ledger, persisted in [`LEDGER_SLOT`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct EpochLedger {
-    claims: BTreeMap<u64, CommitClaim>,
-    intents: BTreeMap<u64, CommitIntent>,
-    /// CIRISEdge#696 (`FSD/MLS_STATE_AT_REST.md` §4.3) — the claim this group
-    /// was CREATED under: set once at [`RoomGroup::create`], never pruned,
-    /// never touched by a rollback. `None` on a group this node joined.
-    creation: Option<CommitClaim>,
+    /// The Commits applied, oldest first; the last is the head. Pruned to the
+    /// last `retention * CLAIM_RETENTION_FACTOR`.
+    applied: Vec<AppliedCommit>,
+    /// Sibling heads, at most [`MLS_FORK_TABLE_MAX`].
+    forks: Vec<ForkHead>,
+    /// This node's leaf is not in the deciding line: it asks for a Welcome and
+    /// derives no key ([`RoomGroup::stranded`]).
+    stranded: bool,
+    creation: Option<GroupCreation>,
     /// CIRISEdge#697 (§4.3) — every Commit this node authored whose epoch is
     /// durable but which the host has not yet reported placed, keyed by the
     /// epoch it advanced the group TO. Written in the same ledger write as the
-    /// claim, before the head moves; removed by [`RoomGroup::mark_placed`].
-    /// Deliberately NOT pruned by retention: an unplaced Commit is owed until
-    /// placed.
+    /// applied record, before the head moves; removed by
+    /// [`RoomGroup::mark_placed`]. Deliberately NOT pruned by retention.
     outbox: BTreeMap<u64, OutboxEntry>,
 }
 
@@ -662,24 +697,20 @@ struct OutboxEntry {
     commit: Vec<u8>,
     #[serde(with = "b64_opt")]
     welcome: Option<Vec<u8>>,
-    claim: CommitClaim,
-    /// The key ids the Welcome admits (CIRISEdge#697 review) — the intent
-    /// that named them may be pruned while the debt is retained.
+    prev: Option<RowId>,
+    further_prev: Vec<RowId>,
+    /// The key ids the Welcome admits (CIRISEdge#697 review).
     welcome_recipients: Vec<String>,
 }
 
 /// What [`RoomGroup::mark_placed`] did with an acknowledgement
 /// (CIRISEdge#697, `FSD/MLS_STATE_AT_REST.md` §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use = "Superseded means the ack named a commit this group no longer owes"]
 pub enum MarkPlaced {
-    /// The entry for this commit was removed, durably.
+    /// The entry for this commit was removed, durably, and its row recorded.
     Removed,
-    /// No entry at the commit's epoch — already acknowledged, or never owed.
+    /// No entry for this commit: already acknowledged, or never owed.
     NotOwed,
-    /// The epoch holds a DIFFERENT commit (a re-proposal after a lost
-    /// contest): the ack is for a discarded commit and deletes nothing.
-    Superseded,
 }
 
 /// Base64 (standard) for the outbox's byte fields — a JSON number array
@@ -723,121 +754,163 @@ mod b64_opt {
     }
 }
 
-/// Claims are kept this many times longer than snapshots. A claim is a
-/// few dozen bytes; a snapshot is the whole group. Keeping claims past
-/// the rollback window is what lets a fork DEEPER than the window be
-/// named ([`RoomGroupError::ForkBeyondWindow`]) rather than mistaken
-/// for a stale replay: with the incumbent still on record the contest
-/// can see that a winning claim arrived for an epoch it can no longer
-/// roll back to. Beyond even this horizon an arrival has nothing to be
-/// contested against and reads as already-applied, which for a commit
-/// that old is what it is.
+/// Applied records are kept this many times the retention window. A record is a
+/// few dozen bytes and a leaf list; a snapshot is the whole group.
 const CLAIM_RETENTION_FACTOR: u64 = 8;
 
 impl EpochLedger {
-    fn prune(&mut self, current: u64, retained: u64) {
-        if let Some(floor) = current.checked_sub(retained) {
-            self.intents.retain(|e, _| *e >= floor);
-        }
-        if let Some(floor) = current.checked_sub(retained.saturating_mul(CLAIM_RETENTION_FACTOR)) {
-            self.claims.retain(|e, _| *e >= floor);
+    fn prune(&mut self, retained: u64) {
+        let keep = usize::try_from(retained.saturating_mul(CLAIM_RETENTION_FACTOR))
+            .unwrap_or(usize::MAX)
+            .max(1);
+        if self.applied.len() > keep {
+            let drop = self.applied.len() - keep;
+            self.applied.drain(..drop);
         }
     }
 }
 
-/// A future-epoch commit held until its predecessors land, with the
-/// claim its carrier row bound (if any) so the contest can run when
-/// its turn comes.
+/// A Commit that names a head this node has not applied, held until that head
+/// lands.
 struct HeldCommit {
+    row: RowId,
+    prev: Option<RowId>,
     bytes: Vec<u8>,
-    claim: Option<CommitClaim>,
 }
 
-/// What [`RoomGroup::apply_remote_commit_claimed`] did with a commit
-/// whose carrier row bound a [`CommitClaim`].
-#[derive(Debug, Clone)]
-#[must_use = "Superseded carries commits that MUST be fanned out; Discarded names the claim that kept the epoch"]
-pub enum ClaimedApplyOutcome {
-    /// Merged and persisted; the group is now at this epoch.
-    Applied(u64),
-    /// Framed in a future epoch; held (see [`CommitApplyOutcome::Deferred`]).
-    Deferred {
-        /// The epoch the held commit advances to once applicable.
-        held_for_epoch: u64,
-    },
-    /// Already reached — a duplicate, a replay, or a contest this node
-    /// cannot adjudicate (no claim on either side). No state change.
-    AlreadyApplied(u64),
-    /// The arrival contested an epoch and LOST: the incumbent claim is
-    /// earlier (or equal-instant with a lower key id). No state change;
-    /// the arrival's author will see the incumbent and re-propose.
-    Discarded {
-        /// This node's epoch, unchanged.
-        kept_epoch: u64,
-        /// The claim that holds the contested epoch.
-        kept_by: CommitClaim,
-    },
-    /// The arrival contested an epoch and WON: this node rolled back to
-    /// the fork point, applied the winner, and re-proposed every commit
-    /// of its own that the rollback discarded. `reproposed` are the
-    /// re-issued commits, in order — each MUST be fanned out.
-    Superseded {
-        /// The group's epoch after the winner and the re-proposals.
-        epoch: u64,
-        /// This node's re-proposed commits against the winner's line.
-        reproposed: Vec<RoomCommit>,
-    },
+/// What the kernel's reading says of one branch (Kernel `branch_standing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandingAnswer {
+    /// The Commit stands.
+    Stands,
+    /// It does not.
+    DoesNot,
+    /// It waits on a row this node does not hold yet.
+    Waits(RowId),
 }
 
-impl ClaimedApplyOutcome {
-    /// The claim-blind projection [`RoomGroup::apply_remote_commit`]
-    /// reports: a lost contest reads as `AlreadyApplied`, a won one as
-    /// `Applied` — which is all a caller that bound no claim can act on.
-    fn into_legacy(self, framed_epoch: u64) -> CommitApplyOutcome {
-        match self {
-            Self::Applied(e) => CommitApplyOutcome::Applied(e),
-            Self::Deferred { held_for_epoch } => CommitApplyOutcome::Deferred { held_for_epoch },
-            Self::AlreadyApplied(e) => CommitApplyOutcome::AlreadyApplied(e),
-            Self::Discarded { .. } => CommitApplyOutcome::AlreadyApplied(framed_epoch + 1),
-            Self::Superseded { epoch, .. } => CommitApplyOutcome::Applied(epoch),
+/// The runtime's reading of which Commits stand (Kernel `branch_standing`,
+/// `delta(..).removes`), brought in through persist (J10 wires the real one).
+/// **A seam, built against an in-memory fake.**
+pub trait Standing: Send + Sync {
+    /// Does the Commit `commit` of `group` stand?
+    fn branch(&self, group: &GroupRef, commit: &RowId) -> StandingAnswer;
+
+    /// Does the delta from the epoch's head `epoch_head` to the current head
+    /// hold a removal?
+    fn removal_pending(&self, group: &GroupRef, epoch_head: &RowId) -> bool;
+}
+
+/// An in-memory [`Standing`]: the answers are set by hand. For tests and for a
+/// host that has no kernel reading yet (nothing stands until it is told).
+#[derive(Default)]
+pub struct MemStanding {
+    answers: std::sync::Mutex<HashMap<RowId, StandingAnswer>>,
+    removals: std::sync::Mutex<std::collections::HashSet<RowId>>,
+}
+
+impl MemStanding {
+    /// A fresh one: every Commit `DoesNot` stand until told otherwise.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Say what the reading of `commit` is.
+    pub fn set(&self, commit: RowId, answer: StandingAnswer) {
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(commit, answer);
+    }
+
+    /// Say whether a removal is pending at `epoch_head`.
+    pub fn set_removal_pending(&self, epoch_head: RowId, pending: bool) {
+        let mut g = self.removals.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending {
+            g.insert(epoch_head);
+        } else {
+            g.remove(&epoch_head);
         }
     }
 }
 
-/// `now`, millisecond-exact — the resolution a claim carries.
+impl Standing for MemStanding {
+    fn branch(&self, _group: &GroupRef, commit: &RowId) -> StandingAnswer {
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(commit)
+            .copied()
+            .unwrap_or(StandingAnswer::DoesNot)
+    }
+
+    fn removal_pending(&self, _group: &GroupRef, epoch_head: &RowId) -> bool {
+        self.removals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(epoch_head)
+    }
+}
+
+/// What [`RoomGroup::resolve_forks`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "Stranded means this node holds no standing state"]
+pub enum ForkOutcome {
+    /// No sibling is recorded and the group is not stranded.
+    NoFork,
+    /// Nothing decides yet: both branches stand, none does, or a row is awaited.
+    Pending,
+    /// The head stands and the siblings do not: they are dropped and their fork
+    /// snapshots released.
+    SiblingsDropped(usize),
+    /// This node's leaf was in the deciding line: it rolled back to the fork
+    /// point and applied it. The group is at this epoch.
+    DecidingLineApplied {
+        /// The epoch after the deciding line.
+        epoch: u64,
+    },
+    /// This node's leaf is not in the deciding line: the group is
+    /// [`RoomGroup::stranded`]; a standing member re-adds it
+    /// ([`RoomGroup::readd_member`]).
+    Stranded,
+}
+
+/// `now`, millisecond-exact.
 fn now_ms() -> DateTime<Utc> {
     let now = Utc::now();
     DateTime::from_timestamp_millis(now.timestamp_millis()).unwrap_or(now)
 }
 
-/// What [`RoomGroup::apply_remote_commit`] did with the commit it
-/// was handed.
+/// What [`RoomGroup::apply_remote_commit`] did with the commit it was handed.
 ///
-/// Remote commits arrive over a transport with no ordering guarantee,
-/// but MLS commits are strictly sequential per epoch — so "it
-/// arrived" and "it applied" are different events. Only [`Applied`]
-/// changed the group (epoch, roster, exporter secrets); the other two
+/// Remote commits arrive over a transport with no ordering guarantee. Only
+/// [`Applied`] changed the group (epoch, roster, exporter secrets); the others
 /// are normal mesh weather and MUST NOT be treated as failures.
 ///
 /// [`Applied`]: CommitApplyOutcome::Applied
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use = "only Applied advanced the epoch; Deferred/AlreadyApplied changed no state"]
+#[must_use = "only Applied advanced the epoch; the others changed no applied state"]
 pub enum CommitApplyOutcome {
     /// The commit — and any held successors it unblocked — merged and
     /// persisted. The group is now at this epoch, durably.
     Applied(u64),
-    /// The commit is framed in a future epoch; it is held (bounded by
-    /// [`MAX_HELD_COMMITS`]) and will be applied automatically when
-    /// its predecessors land. `held_for_epoch` is the epoch it will
-    /// advance the group to. No state change, nothing persisted.
+    /// The commit names a head this node has not applied; it is held (bounded
+    /// by [`MAX_HELD_COMMITS`]) and applied when that head lands. Nothing
+    /// persisted.
     Deferred {
-        /// The epoch the held commit advances to once applicable.
-        held_for_epoch: u64,
+        /// The row whose arrival releases it.
+        waiting_on: RowId,
     },
-    /// The commit's target epoch is at or behind the current one — a
-    /// duplicate or replay. Carries the epoch that commit advances
-    /// to, already reached. No state change, nothing persisted.
+    /// The commit is already applied here (a duplicate or replay). Carries the
+    /// epoch it left the group at.
     AlreadyApplied(u64),
+    /// The commit extends an earlier Commit than this node's head: recorded in
+    /// the fork table, applied to nothing. Which branch stands is the kernel's
+    /// reading ([`RoomGroup::resolve_forks`]).
+    Sibling {
+        /// How many sibling heads the table now holds.
+        fork_heads: usize,
+    },
 }
 
 // ─── Snapshot codec ─────────────────────────────────────────────────
@@ -1218,23 +1291,28 @@ struct RoomGroupInner {
     group: MlsGroup,
     store: RoomState,
     retained_epochs: u64,
-    /// Future-epoch commits held until their predecessors land, keyed
-    /// by the epoch each is framed in (= the epoch it applies AT).
-    /// Bounded by [`MAX_HELD_COMMITS`]; deliberately NOT persisted —
-    /// a held commit is a transient wire artifact, and after a
-    /// restart the recovery path is re-delivery or a fresh Welcome,
-    /// exactly as for a commit lost in flight.
-    held_commits: BTreeMap<u64, HeldCommit>,
-    /// This node's CIRIS `key_id` — the committer named in every claim
-    /// it makes (CIRISEdge#604).
+    /// Commits that name a head this node has not applied, held until that
+    /// head lands (matched on their `prev`). Bounded by [`MAX_HELD_COMMITS`];
+    /// deliberately NOT persisted: a held commit is a transient wire artifact,
+    /// and after a restart the recovery path is re-delivery.
+    held_commits: Vec<HeldCommit>,
+    /// This node's CIRIS `key_id`.
     own_key_id: String,
-    /// The epoch ledger — see [`EpochLedger`]. Persisted in
+    /// The runtime's reading of which Commits stand ([`Standing`]); `None`
+    /// until the host sets one ([`RoomGroup::set_standing`]), and a group
+    /// without one is not gated on it.
+    standing: Option<Arc<dyn Standing>>,
+    /// Tests: an authored Commit is given the row sha256(its bytes) at once, as
+    /// if the host had placed it (a test sets it false to see the unplaced head).
+    #[cfg(test)]
+    auto_place: bool,
+    /// The commit ledger — see [`EpochLedger`]. Persisted in
     /// [`LEDGER_SLOT`] on every persist, before the head moves.
     ledger: EpochLedger,
     /// CIRISEdge#676 (`FSD/MLS_STATE_AT_REST.md` §4.1) — when each CURRENT
     /// member was added, as this node recorded it: the creator at creation,
-    /// the commit claim's instant for adds this node makes, the observer
-    /// claim's instant for remote commits, every member at Welcome time on
+    /// the instant of an add this node makes, the instant this node applied a
+    /// remote commit, every member at Welcome time on
     /// the joiner. Persisted beside every snapshot; the reference point a
     /// re-published KeyPackage is compared against (a restart signal).
     member_joins: HashMap<String, DateTime<Utc>>,
@@ -1289,11 +1367,12 @@ impl RoomGroupInner {
         commit: Vec<u8>,
         welcome: Option<Vec<u8>>,
         welcome_recipients: Vec<String>,
-        claim: CommitClaim,
+        prev: Option<RowId>,
+        further_prev: Vec<RowId>,
     ) -> impl std::future::Future<Output = Result<RoomCommit, RoomGroupError>> + '_ {
         let blob = self.snapshot();
         // CIRISEdge#697 — the outbox: a Commit this node authored enters the
-        // ledger in the SAME write as its claim, before the head moves, so a
+        // ledger in the SAME write as its applied record, before the head moves, so a
         // restart that sees the new head also sees what it still owes the
         // room. A remote commit this node only applied carries no bytes to
         // place and never enters.
@@ -1303,7 +1382,8 @@ impl RoomGroupInner {
                 OutboxEntry {
                     commit: commit.clone(),
                     welcome: welcome.clone(),
-                    claim: claim.clone(),
+                    prev,
+                    further_prev: further_prev.clone(),
                     welcome_recipients: welcome_recipients.clone(),
                 },
             );
@@ -1320,10 +1400,9 @@ impl RoomGroupInner {
             let ledger = ledger?;
             // (1) snapshot first.
             self.store.group_state_put(&self.slot, epoch, &blob).await?;
-            // (1b) the epoch ledger, still before the head moves: a
-            // restart that sees the new head must also see the claim
-            // that holds it, or its next contest disagrees with its
-            // peers (CIRISEdge#604).
+            // (1b) the commit ledger, still before the head moves: a
+            // restart that sees the new head must also see the row it
+            // extends, or its next Commit names the wrong `prev`.
             self.store
                 .group_state_put(&self.slot, LEDGER_SLOT, &ledger)
                 .await?;
@@ -1344,7 +1423,8 @@ impl RoomGroupInner {
                 epoch,
                 commit,
                 welcome,
-                claim,
+                prev,
+                further_prev,
                 welcome_recipients,
             })
         }
@@ -1385,6 +1465,10 @@ impl RoomGroupInner {
         let Some(victim) = current.checked_sub(self.retained_epochs) else {
             return;
         };
+        // A fork point's snapshot is kept until a deciding Commit stands.
+        if self.ledger.forks.iter().any(|f| f.fork_epoch == victim) {
+            return;
+        }
         if let Err(e) = self.store.group_state_delete(&self.slot, victim).await {
             tracing::warn!(
                 room_id = %self.slot,
@@ -1521,42 +1605,122 @@ impl RoomGroupInner {
         out
     }
 
-    /// Hold a future-epoch commit until its predecessors land.
+    /// Hold a commit that names a head this node has not applied.
     ///
-    /// Bounded by [`MAX_HELD_COMMITS`]: beyond the cap the
-    /// lowest-epoch held commit is dropped — loudly, because every
-    /// drop is a hole the apply chain cannot cross without
-    /// re-delivery.
-    fn hold_commit(&mut self, framed_epoch: u64, commit: Vec<u8>, claim: Option<CommitClaim>) {
-        self.held_commits.insert(
-            framed_epoch,
-            HeldCommit {
-                bytes: commit,
-                claim,
-            },
-        );
+    /// Bounded by [`MAX_HELD_COMMITS`]: beyond the cap the oldest held commit is
+    /// dropped, loudly, because every drop is a hole the apply chain cannot
+    /// cross without re-delivery.
+    fn hold_commit(&mut self, row: RowId, prev: Option<RowId>, commit: Vec<u8>) {
+        self.held_commits.retain(|h| h.row != row);
+        self.held_commits.push(HeldCommit {
+            row,
+            prev,
+            bytes: commit,
+        });
+        self.door.count(MLS_COMMIT_HELD);
         while self.held_commits.len() > MAX_HELD_COMMITS {
-            if let Some((dropped, _)) = self.held_commits.pop_first() {
-                tracing::warn!(
-                    room_id = %self.slot,
-                    dropped_epoch = dropped,
-                    cap = MAX_HELD_COMMITS,
-                    "cohort held-commit buffer overflowed; dropped the oldest held commit — \
-                     this member cannot reach later epochs without re-delivery"
-                );
+            let dropped = self.held_commits.remove(0);
+            self.door.count(MLS_COMMIT_FORK_TABLE_FULL);
+            tracing::warn!(
+                room_id = %self.slot,
+                dropped_row = %hex::encode(dropped.row),
+                cap = MAX_HELD_COMMITS,
+                "cohort held-commit buffer overflowed; dropped the oldest held commit; \
+                 this member cannot follow it without re-delivery"
+            );
+        }
+    }
+
+    /// The signature key of every leaf of the current tree: the device key each
+    /// leaf's presentation is of (32-byte Ed25519 keys; any other is skipped).
+    fn leaf_keys(&self) -> Vec<[u8; 32]> {
+        self.group
+            .members()
+            .filter_map(|m| <[u8; 32]>::try_from(m.signature_key.as_slice()).ok())
+            .collect()
+    }
+
+    /// Record the Commit the group has just reached.
+    fn record_applied(&mut self, row: Option<RowId>, prev: Option<RowId>, joined: bool) {
+        let rec = AppliedCommit {
+            row,
+            epoch: self.epoch(),
+            prev,
+            joined,
+            leaves: self.leaf_keys(),
+        };
+        self.ledger.applied.push(rec);
+        self.ledger.prune(self.retained_epochs);
+    }
+
+    /// The row a Commit this node authors now extends, and the sibling heads it
+    /// names beside it.
+    ///
+    /// # Errors
+    /// [`RoomGroupError::HeadNotPlaced`] where the head is a Commit this node
+    /// authored and has not been told the row of (or a join not yet told its row).
+    fn author_prev(&self) -> Result<(Option<RowId>, Vec<RowId>), RoomGroupError> {
+        let prev = match self.ledger.applied.last() {
+            None => None,
+            Some(a) => match a.row {
+                Some(r) => Some(r),
+                None => return Err(RoomGroupError::HeadNotPlaced),
+            },
+        };
+        let further = self.ledger.forks.iter().map(|f| f.row).collect();
+        Ok((prev, further))
+    }
+
+    /// Tests: give the head Commit this node just authored the row sha256(bytes).
+    #[cfg(test)]
+    fn place_for_test(&mut self, commit: &[u8]) {
+        use sha2::Digest as _;
+        if self.auto_place {
+            let row: RowId = sha2::Sha256::digest(commit).into();
+            if let Some(last) = self.ledger.applied.last_mut() {
+                last.row = Some(row);
             }
         }
     }
 
-    /// Record this node's claim on the epoch it is about to advance
-    /// FROM, and what it meant by it. Called after the merge, before
-    /// the persist, so the ledger the persist writes names the commit.
-    fn claim_local(&mut self, framed: u64, at: DateTime<Utc>, intent: CommitIntent) -> CommitClaim {
-        let claim = CommitClaim::new(at, self.own_key_id.clone());
-        self.ledger.claims.insert(framed, claim.clone());
-        self.ledger.intents.insert(framed, intent);
-        self.ledger.prune(self.epoch(), self.retained_epochs);
-        claim
+    /// The head row, where it is known.
+    fn head_row(&self) -> Option<RowId> {
+        self.ledger.applied.last().and_then(|a| a.row)
+    }
+
+    /// Write the ledger alone (the head does not move).
+    async fn persist_ledger(&self) -> Result<(), RoomGroupError> {
+        let ledger = serde_json::to_vec(&self.ledger)
+            .map_err(|e| RoomGroupError::LedgerMalformed(format!("encode: {e}")))?;
+        self.store
+            .group_state_put(&self.slot, LEDGER_SLOT, &ledger)
+            .await?;
+        Ok(())
+    }
+
+    /// May this group hand out a call key now? Counts the refusal.
+    fn call_key_allowed(&self) -> bool {
+        if self.ledger.stranded {
+            self.door.count(MLS_CALL_KEY_REFUSED_NOT_STANDING);
+            return false;
+        }
+        let Some(port) = &self.standing else {
+            return true;
+        };
+        let Some(head) = self.head_row() else {
+            // No Commit yet, or one this node authored and has not placed:
+            // there is no row the port could be asked of.
+            return true;
+        };
+        if port.branch(&self.gref, &head) != StandingAnswer::Stands {
+            self.door.count(MLS_CALL_KEY_REFUSED_NOT_STANDING);
+            return false;
+        }
+        if port.removal_pending(&self.gref, &head) {
+            self.door.count(MLS_CALL_KEY_REFUSED_REMOVAL_PENDING);
+            return false;
+        }
+        true
     }
 
     /// Add a member: the committer's half of [`RoomGroup::add_member_at`].
@@ -1572,8 +1736,7 @@ impl RoomGroupInner {
             key_package.leaf_node().signature_key().as_slice(),
             Some(key_id),
         )?;
-        let key_package_bytes = key_package_to_bytes(key_package.clone())?;
-        let framed = self.epoch();
+        let (prev, further) = self.author_prev()?;
         // HPKE-encrypts the Welcome to the KeyPackage's init_key and path
         // secrets to the copath: a panic restores the pre-Add group, and
         // nothing below (claim, join map, persist) has run.
@@ -1591,27 +1754,18 @@ impl RoomGroupInner {
             .map_err(RoomGroupError::CryptoPanic)??;
         let commit = serialize_mls_message(&commit_msg)?;
         let welcome = Some(serialize_mls_message(&welcome_msg)?);
-        let claim = self.claim_local(
-            framed,
-            at,
-            CommitIntent::Add {
-                key_id: key_id.to_string(),
-                key_package: key_package_bytes,
-            },
-        );
+        self.record_applied(None, prev, false);
+        #[cfg(test)]
+        self.place_for_test(&commit);
         self.member_joins.insert(key_id.to_string(), at);
-        self.persist_and_seal(commit, welcome, vec![key_id.to_string()], claim)
+        self.persist_and_seal(commit, welcome, vec![key_id.to_string()], prev, further)
             .await
     }
 
     /// Remove a member: the committer's half of [`RoomGroup::remove_member_at`].
-    async fn commit_remove(
-        &mut self,
-        key_id: &str,
-        at: DateTime<Utc>,
-    ) -> Result<RoomCommit, RoomGroupError> {
+    async fn commit_remove(&mut self, key_id: &str) -> Result<RoomCommit, RoomGroupError> {
         let idx = self.leaf_of(key_id)?;
-        let framed = self.epoch();
+        let (prev, further) = self.author_prev()?;
         // Path secrets go to every copath leaf's encryption_key: a panic
         // restores the pre-Remove group before anything else has run.
         let signer = &self.signer;
@@ -1628,21 +1782,17 @@ impl RoomGroupInner {
             .map_err(RoomGroupError::CryptoPanic)??;
         let commit = serialize_mls_message(&commit_msg)?;
         let welcome = welcome_msg.map(|m| serialize_mls_message(&m)).transpose()?;
-        let claim = self.claim_local(
-            framed,
-            at,
-            CommitIntent::Remove {
-                key_id: key_id.to_string(),
-            },
-        );
+        self.record_applied(None, prev, false);
+        #[cfg(test)]
+        self.place_for_test(&commit);
         self.member_joins.remove(key_id);
-        self.persist_and_seal(commit, welcome, Vec::new(), claim)
+        self.persist_and_seal(commit, welcome, Vec::new(), prev, further)
             .await
     }
 
     /// Rotate the own leaf: the committer's half of [`RoomGroup::rotate_at`].
-    async fn commit_rotate(&mut self, at: DateTime<Utc>) -> Result<RoomCommit, RoomGroupError> {
-        let framed = self.epoch();
+    async fn commit_rotate(&mut self) -> Result<RoomCommit, RoomGroupError> {
+        let (prev, further) = self.author_prev()?;
         // Same path-secret encryption as a Remove, same restore on panic.
         let signer = &self.signer;
         let bundle =
@@ -1661,8 +1811,10 @@ impl RoomGroupInner {
             .to_welcome_msg()
             .map(|m| serialize_mls_message(&m))
             .transpose()?;
-        let claim = self.claim_local(framed, at, CommitIntent::Rotate);
-        self.persist_and_seal(commit, welcome, Vec::new(), claim)
+        self.record_applied(None, prev, false);
+        #[cfg(test)]
+        self.place_for_test(&commit);
+        self.persist_and_seal(commit, welcome, Vec::new(), prev, further)
             .await
     }
 
@@ -1887,11 +2039,17 @@ impl RoomGroup {
             group,
             store,
             retained_epochs: retained_epochs.max(1),
-            held_commits: BTreeMap::new(),
+            held_commits: Vec::new(),
             own_key_id: own_key_id.clone(),
+            standing: None,
+            #[cfg(test)]
+            auto_place: true,
             ledger: EpochLedger {
                 // CIRISEdge#696 — the lineage: who created this group, when.
-                creation: Some(CommitClaim::new(created_at, own_key_id.as_str())),
+                creation: Some(GroupCreation {
+                    by: own_key_id.clone(),
+                    at_ms: created_at.timestamp_millis(),
+                }),
                 ..EpochLedger::default()
             },
             member_joins: HashMap::from([(own_key_id, created_at)]),
@@ -2044,7 +2202,7 @@ impl RoomGroup {
             .map(|m| (names.of(&m.credential), joined_at))
             .collect();
         let own_key_id = names.of(&credential_for(&key_material.presentation));
-        let inner = RoomGroupInner {
+        let mut inner = RoomGroupInner {
             slot: slot.clone(),
             gref: gref.clone(),
             door,
@@ -2055,10 +2213,16 @@ impl RoomGroup {
             group,
             store,
             retained_epochs: retained_epochs.max(1),
-            held_commits: BTreeMap::new(),
+            held_commits: Vec::new(),
+            standing: None,
+            #[cfg(test)]
+            auto_place: true,
             ledger: EpochLedger::default(),
             member_joins,
         };
+        // This node joined at the Commit the Welcome cites: no row yet
+        // ([`RoomGroup::joined_at`]).
+        inner.record_applied(None, None, true);
 
         // Persist the joined epoch before handing out a handle — same
         // ordering as `create`, and for the same reason: a group that
@@ -2155,7 +2319,7 @@ impl RoomGroup {
             return Ok(None);
         }
         let waiting = std::mem::take(&mut inner.held_commits);
-        fresh.held_commits = waiting.into_iter().filter(|(e, _)| *e >= to).collect();
+        fresh.held_commits = waiting;
         *inner = fresh;
         drop(inner);
         tracing::info!(
@@ -2268,7 +2432,10 @@ async fn load_inner(
         group,
         store,
         retained_epochs: retained_epochs.max(1),
-        held_commits: BTreeMap::new(),
+        held_commits: Vec::new(),
+        standing: None,
+        #[cfg(test)]
+        auto_place: true,
         own_key_id,
         ledger,
         member_joins,
@@ -2315,10 +2482,10 @@ impl RoomGroup {
         self.inner.lock().await.member_joins.clone()
     }
 
-    /// CIRISEdge#696 (`FSD/MLS_STATE_AT_REST.md` §4.3) — the claim this group
-    /// was CREATED under (creator + instant), persisted with the group and
-    /// kept across the creator's removal. `None` on a group this node joined.
-    pub async fn creation_claim(&self) -> Option<CommitClaim> {
+    /// CIRISEdge#696 (`FSD/MLS_STATE_AT_REST.md` §4.3) — who created this group
+    /// and when, persisted with the group and kept across the creator's
+    /// removal. `None` on a group this node joined.
+    pub async fn creation(&self) -> Option<GroupCreation> {
         self.inner.lock().await.ledger.creation.clone()
     }
 
@@ -2338,49 +2505,52 @@ impl RoomGroup {
                 epoch: *epoch,
                 commit: e.commit.clone(),
                 welcome: e.welcome.clone(),
-                claim: e.claim.clone(),
+                prev: e.prev,
+                further_prev: e.further_prev.clone(),
                 welcome_recipients: e.welcome_recipients.clone(),
             })
             .collect()
     }
 
-    /// CIRISEdge#697 (§4.3) — the host placed `commit`: remove it from the
-    /// outbox, durably (a ledger-only write; the head does not move).
+    /// CIRISEdge#697 (§4.3) — the host placed `commit` as the row `row`: remove it
+    /// from the outbox, durably, and record the row as the Commit's own, so the
+    /// node's next Commit extends it.
     ///
-    /// Keyed by the commit ([`RoomCommit::placement_id`]), never by the
-    /// epoch alone: after a lost contest the same epoch can hold a different
-    /// re-proposed commit, and a late ack for the discarded one answers
-    /// [`MarkPlaced::Superseded`] and deletes nothing. The entry leaves
-    /// memory only after the ledger write succeeds, so a failed write leaves
-    /// the debt owed and a retry writes again. Idempotent
-    /// ([`MarkPlaced::NotOwed`]).
+    /// Idempotent ([`MarkPlaced::NotOwed`]). The entry leaves memory only after
+    /// the ledger write succeeds, so a failed write leaves the debt owed and a
+    /// retry writes again.
     ///
     /// # Errors
     /// The ledger encode or the store write (the entry stays owed).
-    pub async fn mark_placed(&self, commit: &RoomCommit) -> Result<MarkPlaced, RoomGroupError> {
+    pub async fn mark_placed(
+        &self,
+        commit: &RoomCommit,
+        row: RowId,
+    ) -> Result<MarkPlaced, RoomGroupError> {
         let mut inner = self.inner.lock().await;
         let Some(entry) = inner.ledger.outbox.get(&commit.epoch) else {
             return Ok(MarkPlaced::NotOwed);
         };
         if entry.commit != commit.commit {
-            tracing::info!(
-                room_id = %inner.slot,
-                epoch = commit.epoch,
-                "mark_placed for a commit this group no longer owes at that epoch (a re-proposal \
-                 holds it after a lost contest); nothing deleted (CIRISEdge#697)"
-            );
-            return Ok(MarkPlaced::Superseded);
+            return Ok(MarkPlaced::NotOwed);
         }
         let mut next = inner.ledger.clone();
         next.outbox.remove(&commit.epoch);
+        if let Some(rec) = next
+            .applied
+            .iter_mut()
+            .find(|a| a.epoch == commit.epoch && a.row.is_none())
+        {
+            rec.row = Some(row);
+        }
         let ledger = serde_json::to_vec(&next)
             .map_err(|e| RoomGroupError::LedgerMalformed(format!("encode: {e}")))?;
         inner
             .store
             .group_state_put(&inner.slot, LEDGER_SLOT, &ledger)
             .await?;
-        // Durable — only now forget it in memory.
-        inner.ledger.outbox.remove(&commit.epoch);
+        // Durable: only now forget it in memory.
+        inner.ledger = next;
         Ok(MarkPlaced::Removed)
     }
 
@@ -2448,6 +2618,27 @@ impl RoomGroup {
         Ok((inner.epoch(), seed))
     }
 
+    /// Tests: the row of this node's head Commit.
+    #[cfg(test)]
+    pub(crate) async fn head_row(&self) -> Option<RowId> {
+        self.inner.lock().await.head_row()
+    }
+
+    /// Tests: how many times this node's door counted `token`.
+    #[cfg(test)]
+    pub(crate) async fn door_count(&self, token: &str) -> usize {
+        self.inner.lock().await.door.counted(token)
+    }
+
+    /// Whether this node may hand out a call key now: the current epoch's Commit
+    /// stands and no removal is pending at its head (counted
+    /// `mls_call_key_refused_not_standing` / `mls_call_key_refused_removal_pending`
+    /// where not). A group with no [`Standing`] set is not gated on it, but a
+    /// stranded one is.
+    pub async fn call_key_allowed(&self) -> bool {
+        self.inner.lock().await.call_key_allowed()
+    }
+
     /// Add a member from a KeyPackage that member published, advance
     /// the epoch, persist, and *then* return the wire artifacts.
     ///
@@ -2462,11 +2653,8 @@ impl RoomGroup {
         self.add_member_at(key_id, key_package, now_ms()).await
     }
 
-    /// [`Self::add_member`] with an explicit claim instant (CIRISEdge#604).
-    ///
-    /// The instant is what a concurrent commit is contested on, so a
-    /// node that stamps its rows from one clock passes that clock here;
-    /// [`Self::add_member`] uses `now`. Truncated to the millisecond.
+    /// [`Self::add_member`] with an explicit instant for the join map
+    /// (CIRISEdge#676). The instant decides nothing about Commits.
     pub async fn add_member_at(
         &self,
         key_id: &str,
@@ -2487,17 +2675,8 @@ impl RoomGroup {
     /// Remove a member by CIRIS `key_id`, advance the epoch, persist,
     /// and *then* return the wire artifacts.
     pub async fn remove_member(&self, key_id: &str) -> Result<RoomCommit, RoomGroupError> {
-        self.remove_member_at(key_id, now_ms()).await
-    }
-
-    /// [`Self::remove_member`] with an explicit claim instant (CIRISEdge#604).
-    pub async fn remove_member_at(
-        &self,
-        key_id: &str,
-        at: DateTime<Utc>,
-    ) -> Result<RoomCommit, RoomGroupError> {
         let mut guard = self.inner.lock().await;
-        guard.commit_remove(key_id, at).await
+        guard.commit_remove(key_id).await
     }
 
     /// Rotate this node's own leaf (an MLS self-update commit),
@@ -2508,274 +2687,581 @@ impl RoomGroup {
     /// `k_record_id` / `k_symbol` are not readable from the new
     /// epoch's derivation, which is what §3.5 `rotate-forward` wants.
     pub async fn rotate(&self) -> Result<RoomCommit, RoomGroupError> {
-        self.rotate_at(now_ms()).await
-    }
-
-    /// [`Self::rotate`] with an explicit claim instant (CIRISEdge#604).
-    pub async fn rotate_at(&self, at: DateTime<Utc>) -> Result<RoomCommit, RoomGroupError> {
         let mut guard = self.inner.lock().await;
-        guard.commit_rotate(at).await
+        guard.commit_rotate().await
     }
 
-    /// Apply a Commit produced by another member, advance to its
-    /// epoch, and persist before returning.
+    /// Apply a Commit produced by another member, identified by the row that
+    /// carries it, and persist before returning.
     ///
-    /// Same ordering discipline, for the same reason: an applied-
-    /// but-unpersisted remote commit means a restart rewinds this
-    /// node behind its cohort, and MLS gives it no way to catch up
-    /// without a fresh Welcome.
+    /// Same ordering discipline as an authored Commit: an applied-but-unpersisted
+    /// remote Commit means a restart rewinds this node behind its cohort.
     ///
-    /// # Out-of-order tolerance
+    /// Nothing ranks two Commits (CC 5.1: not by instant, arrival or digest). Where
+    /// the Commit sits against this node's applied line is all that decides what
+    /// happens to it:
     ///
-    /// Commits fan out over a transport with no ordering guarantee,
-    /// but MLS commits are strictly sequential per epoch: the only
-    /// applicable commit is the one framed in the *current* epoch.
-    /// The framed epoch is readable from the wire header without
-    /// attempting the apply, so an arrival classifies without ever
-    /// tripping openmls's `WrongEpoch`:
+    /// - it extends this node's head (`prev` is the head row, or `None` on a group
+    ///   with no Commit yet): applied, then any held Commit that extends the new
+    ///   head, in `prev` order, with one persist at the end
+    ///   ([`CommitApplyOutcome::Applied`]);
+    /// - it extends an earlier applied Commit: a *sibling*. It is recorded in the
+    ///   fork table, applies to nothing, and the fork point's snapshot is kept until
+    ///   a deciding Commit stands ([`CommitApplyOutcome::Sibling`];
+    ///   [`Self::resolve_forks`]);
+    /// - it extends a row this node has not applied: held, bounded by
+    ///   [`MAX_HELD_COMMITS`] ([`CommitApplyOutcome::Deferred`]);
+    /// - it is one already applied: [`CommitApplyOutcome::AlreadyApplied`].
     ///
-    /// - framed in the current epoch → applied, then any held
-    ///   successors are drained in order (one persist at the end) —
-    ///   [`CommitApplyOutcome::Applied`] with the final epoch;
-    /// - framed in a future epoch → held, bounded by
-    ///   [`MAX_HELD_COMMITS`] — [`CommitApplyOutcome::Deferred`], no
-    ///   state change;
-    /// - framed in a past epoch → duplicate or replay —
-    ///   [`CommitApplyOutcome::AlreadyApplied`], no state change.
-    ///
-    /// A held commit is authenticated at *apply* time, not at hold
-    /// time; one that fails then is dropped with a warning and the
-    /// drain stops (the chain cannot cross it anyway).
+    /// # Errors
+    /// [`RoomGroupError::ExternalCommitRefused`] on an external commit;
+    /// [`RoomGroupError::ForkTableFull`] / [`RoomGroupError::ForkPointGone`] on a
+    /// sibling this node cannot keep; the decode, the door's refusals and the
+    /// MLS processing error of a Commit that fails to apply (nothing merged).
     pub async fn apply_remote_commit(
         &self,
         commit: &[u8],
+        row: RowId,
+        prev: Option<RowId>,
     ) -> Result<CommitApplyOutcome, RoomGroupError> {
-        let framed = peek_commit_epoch(commit)?;
-        self.apply_remote_commit_claimed(commit, None)
-            .await
-            .map(|o| o.into_legacy(framed))
-    }
-
-    /// Apply a Commit produced by another member, contesting the epoch
-    /// it is framed in by the [`CommitClaim`] its carrier row bound
-    /// (CIRISEdge#604).
-    ///
-    /// # The rule — CC 3, composition (normative)
-    ///
-    /// *"There is no compare-and-swap across a mesh, so concurrent claims
-    /// are expected rather than prevented and MUST settle on earliest
-    /// `claimed_at`, ties broken on the lowest occurrence `key_id` …
-    /// convergent from either arrival order … no coordination
-    /// round-trip."* Two commits framed in the same epoch `N` are such a
-    /// pair of claims. The winner is the smaller [`CommitClaim`]. On a
-    /// node that already applied the loser:
-    ///
-    /// 1. roll back to the retained snapshot of epoch `N` (the fork
-    ///    point) — bounded by the retention window, beyond which the
-    ///    fork is surfaced as [`RoomGroupError::ForkBeyondWindow`];
-    /// 2. apply the winner;
-    /// 3. re-propose, in order, every commit of THIS node's own that the
-    ///    rollback discarded (an Add/Remove already satisfied by the
-    ///    winner's line is skipped), and hand the re-issued commits back
-    ///    in [`ClaimedApplyOutcome::Superseded`] to be fanned out.
-    ///
-    /// On a node that holds the winner already, the loser is
-    /// [`ClaimedApplyOutcome::Discarded`] with no state change. Held
-    /// (future-epoch) commits are dropped on a rollback: they chained
-    /// off a line that no longer exists, and re-delivery is the path.
-    /// With no claim on the arrival, or none recorded for the incumbent
-    /// (a pre-#604 line), nothing can be adjudicated and the outcome is
-    /// the claim-blind `AlreadyApplied`.
-    ///
-    /// Idempotent per commit: an arrival whose claim equals the
-    /// incumbent's is the same commit, already applied.
-    pub async fn apply_remote_commit_claimed(
-        &self,
-        commit: &[u8],
-        claim: Option<CommitClaim>,
-    ) -> Result<ClaimedApplyOutcome, RoomGroupError> {
         let mut guard = self.inner.lock().await;
         let inner = &mut *guard;
-        let before = inner.credential_ids();
+        inner.check_commit_frame(commit)?;
 
-        let framed_epoch = peek_commit_epoch(commit)?;
-        let current = inner.epoch();
-
-        if framed_epoch > current {
-            inner.hold_commit(framed_epoch, commit.to_vec(), claim);
-            return Ok(ClaimedApplyOutcome::Deferred {
-                held_for_epoch: framed_epoch + 1,
+        if let Some(done) = inner.ledger.applied.iter().find(|a| a.row == Some(row)) {
+            return Ok(CommitApplyOutcome::AlreadyApplied(done.epoch));
+        }
+        if inner.ledger.forks.iter().any(|f| f.row == row) {
+            return Ok(CommitApplyOutcome::Sibling {
+                fork_heads: inner.ledger.forks.len(),
             });
         }
 
-        if framed_epoch < current {
-            return inner.contest(commit, framed_epoch, current, claim).await;
+        let extends_head = match inner.ledger.applied.last() {
+            None => prev.is_none(),
+            Some(head) => head.row.is_some() && head.row == prev,
+        };
+        if !extends_head {
+            return inner.sibling_or_hold(commit, row, prev).await;
         }
 
-        inner.process_and_merge_commit(commit)?;
-        if let Some(c) = &claim {
-            inner.ledger.claims.insert(framed_epoch, c.clone());
-        }
-
-        // Drain successors that arrived ahead of their predecessor.
+        let before = inner.credential_ids();
+        inner.apply_one(row, prev, commit)?;
+        // Drain what extends the new head, in `prev` order.
         loop {
-            let next = inner.epoch();
-            let Some(held) = inner.held_commits.remove(&next) else {
+            let head = inner.head_row();
+            let Some(at) = inner
+                .held_commits
+                .iter()
+                .position(|h| h.prev.is_some() && h.prev == head)
+            else {
                 break;
             };
-            if let Err(e) = inner.process_and_merge_commit(&held.bytes) {
+            let held = inner.held_commits.remove(at);
+            if let Err(e) = inner.apply_one(held.row, held.prev, &held.bytes) {
                 tracing::warn!(
                     room_id = %inner.slot,
-                    epoch = next,
                     error = %e,
                     "held room commit failed to apply when its turn came; dropped"
                 );
                 break;
             }
-            if let Some(c) = held.claim {
-                inner.ledger.claims.insert(next, c);
-            }
         }
-
-        // Merge → persist, then report the epoch. There are no wire
-        // artifacts to seal here (we are the applier, not the
-        // committer), so the sealed value is discarded — but the
-        // persist still happens before the caller learns the epoch
-        // advanced. One persist covers the whole drained chain: the
-        // snapshot is of the final state, and intermediate epochs
-        // were never observable to the caller.
-        inner.ledger.prune(inner.epoch(), inner.retained_epochs);
-        let observer =
-            claim.unwrap_or_else(|| CommitClaim::new(now_ms(), inner.own_key_id.clone()));
-        // CIRISEdge#676 — members this commit added are 'added' at the
-        // claim's instant; members it removed leave the join map.
-        let after = inner.credential_ids();
-        let added_at = observer.asserted_at();
-        for m in &after {
-            if !before.contains(m) {
-                inner.member_joins.entry(m.clone()).or_insert(added_at);
-            }
-        }
-        inner.member_joins.retain(|m, _| after.contains(m));
+        inner.note_members(&before);
         let sealed = inner
-            .persist_and_seal(Vec::new(), None, Vec::new(), observer)
+            .persist_and_seal(Vec::new(), None, Vec::new(), None, Vec::new())
             .await?;
-        Ok(ClaimedApplyOutcome::Applied(sealed.epoch()))
+        Ok(CommitApplyOutcome::Applied(sealed.epoch()))
+    }
+
+    /// Tell the group the row of the Commit this node joined at (the one its
+    /// Welcome cites): the row the node's next Commit extends.
+    ///
+    /// # Errors
+    /// The ledger write.
+    pub async fn joined_at(&self, row: RowId) -> Result<(), RoomGroupError> {
+        let mut inner = self.inner.lock().await;
+        if let Some(rec) = inner
+            .ledger
+            .applied
+            .last_mut()
+            .filter(|r| r.joined && r.row.is_none())
+        {
+            rec.row = Some(row);
+            inner.persist_ledger().await?;
+        }
+        Ok(())
+    }
+
+    /// Set the runtime's reading of which Commits stand.
+    pub async fn set_standing(&self, standing: Arc<dyn Standing>) {
+        self.inner.lock().await.standing = Some(standing);
+    }
+
+    /// Whether this node's leaf is not in the deciding line: it holds no standing
+    /// state, derives no key, and asks for a Welcome (a standing member re-adds
+    /// it, [`Self::readd_member`]).
+    pub async fn stranded(&self) -> bool {
+        self.inner.lock().await.ledger.stranded
+    }
+
+    /// The device keys of every leaf of the tree the Commit `row` left, as this
+    /// node holds it: `Some` where this node applied that Commit, `None` where it
+    /// holds no tree for it (counted `mls_commit_no_tree_here`; the kernel then
+    /// reads the Commit as not standing here, which is correct, not an error).
+    /// A Commit row carries no signed leaf set.
+    pub async fn commit_leaves(&self, row: &RowId) -> Option<Vec<[u8; 32]>> {
+        let inner = self.inner.lock().await;
+        let found = inner
+            .ledger
+            .applied
+            .iter()
+            .find(|a| a.row.as_ref() == Some(row))
+            .map(|a| a.leaves.clone());
+        if found.is_none() {
+            inner.door.count(MLS_COMMIT_NO_TREE_HERE);
+        }
+        found
+    }
+
+    /// The sibling heads this node holds: the rows its next Commit names in
+    /// `further_prev`.
+    pub async fn fork_heads(&self) -> Vec<RowId> {
+        self.inner
+            .lock()
+            .await
+            .ledger
+            .forks
+            .iter()
+            .map(|f| f.row)
+            .collect()
+    }
+
+    /// Ask the [`Standing`] port which branch stands, and act on the answer.
+    ///
+    /// - the head stands and no sibling does: the siblings are dropped and their
+    ///   fork snapshots released;
+    /// - the head does not stand and exactly one sibling does: this node rolls
+    ///   back to the retained fork point and applies that deciding line in `prev`
+    ///   order (`mls_fork_deciding_line_applied`); if its leaf is not in that line
+    ///   (the snapshot is gone, the line does not apply, or removes this node), the
+    ///   group is [`stranded`](Self::stranded) (`mls_group_stranded`);
+    /// - anything else (both stand, none does, a row awaited): nothing moves.
+    ///
+    /// No external commit is ever built or accepted.
+    ///
+    /// # Errors
+    /// The ledger or snapshot write.
+    pub async fn resolve_forks(&self) -> Result<ForkOutcome, RoomGroupError> {
+        let mut guard = self.inner.lock().await;
+        let inner = &mut *guard;
+        let stranded = inner.ledger.stranded;
+        let Some(port) = inner.standing.clone() else {
+            return Ok(if stranded {
+                ForkOutcome::Stranded
+            } else {
+                ForkOutcome::NoFork
+            });
+        };
+        if inner.ledger.forks.is_empty() {
+            return Ok(if stranded {
+                ForkOutcome::Stranded
+            } else {
+                ForkOutcome::NoFork
+            });
+        }
+        let Some(head) = inner.head_row() else {
+            return Ok(ForkOutcome::Pending);
+        };
+        let head_answer = port.branch(&inner.gref, &head);
+        let answers: Vec<StandingAnswer> = inner
+            .ledger
+            .forks
+            .iter()
+            .map(|f| port.branch(&inner.gref, &f.row))
+            .collect();
+        let standing: Vec<usize> = answers
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| **a == StandingAnswer::Stands)
+            .map(|(i, _)| i)
+            .collect();
+        match head_answer {
+            StandingAnswer::Stands if answers.iter().all(|a| *a == StandingAnswer::DoesNot) => {
+                let dropped = std::mem::take(&mut inner.ledger.forks);
+                let n = dropped.len();
+                inner.persist_ledger().await?;
+                inner.release_fork_snapshots(&dropped).await;
+                Ok(ForkOutcome::SiblingsDropped(n))
+            }
+            StandingAnswer::DoesNot if standing.len() == 1 => {
+                let fork = inner.ledger.forks[standing[0]].clone();
+                inner.apply_deciding_line(fork).await
+            }
+            _ => Ok(ForkOutcome::Pending),
+        }
+    }
+
+    /// Re-add a stale leaf: the Commit a standing member makes to take the leaf
+    /// `key_id` out of the tree and put it back from `key_package` (an unspent or
+    /// last-resort KeyPackage of that device), with the Welcome that gets it back
+    /// in (`mls_stale_leaf_readded`). One Commit carries both the removal and the
+    /// add. The host places it and the Welcome; J11 runs the loop.
+    ///
+    /// # Errors
+    /// [`RoomGroupError::MemberNotFound`] where no leaf is `key_id`'s;
+    /// [`RoomGroupError::CiphersuiteMismatch`]; the door's refusal of the new
+    /// leaf; [`RoomGroupError::HeadNotPlaced`]; an MLS failure.
+    pub async fn readd_member(
+        &self,
+        key_id: &str,
+        key_package: KeyPackage,
+    ) -> Result<RoomCommit, RoomGroupError> {
+        let got = u16::from(key_package.ciphersuite());
+        if got != CIPHERSUITE_ID {
+            return Err(RoomGroupError::CiphersuiteMismatch {
+                key_id: key_id.to_string(),
+                got,
+            });
+        }
+        let mut guard = self.inner.lock().await;
+        guard.commit_readd(key_id, key_package, now_ms()).await
+    }
+
+    /// Renew this node's own leaf: a self-update that replaces the leaf's
+    /// signature key with `new_signer`'s and its credential with a fresh vouch
+    /// (`presentation`), signed by the old leaf key. CC 5.1 (R11): a leaf whose
+    /// vouch lapsed is accepted on exactly this Commit.
+    ///
+    /// # Errors
+    /// The door's refusal of the new leaf; [`RoomGroupError::HeadNotPlaced`];
+    /// an MLS failure (nothing advanced).
+    pub async fn renew_leaf(
+        &self,
+        new_signer: SignatureKeyPair,
+        presentation: &LeafPresentation,
+    ) -> Result<RoomCommit, RoomGroupError> {
+        let mut guard = self.inner.lock().await;
+        guard.commit_renew(new_signer, presentation).await
     }
 }
 
 impl RoomGroupInner {
-    /// The contest: a commit framed in an epoch this node has already
-    /// advanced past. See [`RoomGroup::apply_remote_commit_claimed`].
-    async fn contest(
+    /// The frame of a Commit, before anything is classified: it must be a
+    /// protocol message holding a Commit, and not an external one.
+    fn check_commit_frame(&self, commit: &[u8]) -> Result<(), RoomGroupError> {
+        let msg_in = MlsMessageIn::tls_deserialize(&mut &*commit)
+            .map_err(|e| RoomGroupError::WireDecodeFailed(format!("commit decode: {e:?}")))?;
+        let proto: ProtocolMessage = msg_in.try_into_protocol_message().map_err(|e| {
+            RoomGroupError::WireDecodeFailed(format!("not a protocol message: {e:?}"))
+        })?;
+        if proto.content_type() != ContentType::Commit {
+            return Err(RoomGroupError::NotACommit);
+        }
+        if proto.is_external() {
+            self.door.count(MLS_EXTERNAL_COMMIT_REFUSED);
+            return Err(RoomGroupError::ExternalCommitRefused);
+        }
+        Ok(())
+    }
+
+    /// Apply one Commit that extends the head, and record it. No persist.
+    fn apply_one(
+        &mut self,
+        row: RowId,
+        prev: Option<RowId>,
+        bytes: &[u8],
+    ) -> Result<(), RoomGroupError> {
+        self.process_and_merge_commit(bytes)?;
+        self.record_applied(Some(row), prev, false);
+        self.door.count(MLS_COMMIT_APPLIED);
+        Ok(())
+    }
+
+    /// Members a Commit added are 'added' now; members it removed leave the join
+    /// map (CIRISEdge#676).
+    fn note_members(&mut self, before: &[String]) {
+        let after = self.credential_ids();
+        let at = now_ms();
+        for m in &after {
+            if !before.contains(m) {
+                self.member_joins.entry(m.clone()).or_insert(at);
+            }
+        }
+        self.member_joins.retain(|m, _| after.contains(m));
+    }
+
+    /// The epoch of the state a Commit that extends `prev` forks from, where
+    /// `prev` is an applied row behind the head (or the group's root).
+    fn fork_point(&self, prev: Option<RowId>) -> Option<u64> {
+        let applied = &self.ledger.applied;
+        let head = applied.len().checked_sub(1)?;
+        match prev {
+            Some(p) => applied
+                .iter()
+                .position(|a| a.row == Some(p))
+                .filter(|i| *i < head)
+                .map(|i| applied[i].epoch),
+            None => {
+                let first = applied.first()?;
+                (first.prev.is_none() && !first.joined).then(|| first.epoch.saturating_sub(1))
+            }
+        }
+    }
+
+    /// A Commit that does not extend the head: a sibling of an applied Commit, or
+    /// one that names a row this node has not applied.
+    async fn sibling_or_hold(
         &mut self,
         commit: &[u8],
-        framed_epoch: u64,
-        current: u64,
-        claim: Option<CommitClaim>,
-    ) -> Result<ClaimedApplyOutcome, RoomGroupError> {
-        let Some(arrival) = claim else {
-            return Ok(ClaimedApplyOutcome::AlreadyApplied(framed_epoch + 1));
+        row: RowId,
+        prev: Option<RowId>,
+    ) -> Result<CommitApplyOutcome, RoomGroupError> {
+        let Some(fork_epoch) = self.fork_point(prev) else {
+            self.hold_commit(row, prev, commit.to_vec());
+            let waiting_on = prev.unwrap_or([0; 32]);
+            return Ok(CommitApplyOutcome::Deferred { waiting_on });
         };
-        let Some(incumbent) = self.ledger.claims.get(&framed_epoch).cloned() else {
-            return Ok(ClaimedApplyOutcome::AlreadyApplied(framed_epoch + 1));
-        };
-        if arrival == incumbent {
-            return Ok(ClaimedApplyOutcome::AlreadyApplied(framed_epoch + 1));
+        if self.ledger.forks.len() >= MLS_FORK_TABLE_MAX {
+            self.door.count(MLS_COMMIT_FORK_TABLE_FULL);
+            return Err(RoomGroupError::ForkTableFull);
         }
-        if !arrival.wins_over(&incumbent) {
-            return Ok(ClaimedApplyOutcome::Discarded {
-                kept_epoch: current,
-                kept_by: incumbent,
-            });
+        // The fork point's state must be there to return to.
+        if self
+            .store
+            .group_state_get(&self.slot, fork_epoch)
+            .await?
+            .is_none()
+        {
+            return Err(RoomGroupError::ForkPointGone(fork_epoch));
         }
-
-        // The arrival wins. Rollback is bounded by the retention window:
-        // the snapshot AT the fork point must still be held.
-        if current - framed_epoch >= self.retained_epochs {
-            return Err(RoomGroupError::ForkBeyondWindow {
-                framed_epoch,
-                current,
-                retained: self.retained_epochs,
-            });
-        }
-        let lost: Vec<CommitIntent> = self
-            .ledger
-            .intents
-            .range(framed_epoch..)
-            .map(|(_, i)| i.clone())
-            .collect();
-        if !self.held_commits.is_empty() {
-            tracing::info!(
-                room_id = %self.slot,
-                dropped = self.held_commits.len(),
-                "rolling back past a fork; held commits chained off the discarded line are \
-                 dropped (re-delivery heals)"
-            );
-            self.held_commits.clear();
-        }
-        tracing::info!(
-            room_id = %self.slot,
-            fork_epoch = framed_epoch,
-            from_epoch = current,
-            winner = %arrival.committer_key_id(),
-            loser = %incumbent.committer_key_id(),
-            reproposing = lost.len(),
-            "concurrent commit contest: the earlier claim wins; rolling back and re-proposing \
-             (CC 3 convergent merge, CIRISEdge#604)"
-        );
-
-        let ledger_before = self.ledger.clone();
-        self.restore_epoch(framed_epoch).await?;
-        self.ledger.claims.retain(|e, _| *e < framed_epoch);
-        self.ledger.intents.retain(|e, _| *e < framed_epoch);
-        // CIRISEdge#697 — the commits this rollback discards are superseded,
-        // not owed: placing one would fork the room. Re-proposals re-enter.
-        self.ledger.outbox.retain(|e, _| *e <= framed_epoch);
-        if let Err(e) = self.process_and_merge_commit(commit) {
-            // The winner did not apply (an openmls refusal, or a contained
-            // crypto panic, CIRISEdge#822). Nothing has been persisted since
-            // the rollback, so the durable head is still `current`: return
-            // to it, ledger included, rather than leave this node in memory
-            // at the fork point while its store and its peers say `current`.
-            self.restore_epoch(current).await?;
-            self.ledger = ledger_before;
-            return Err(e);
-        }
-        self.ledger.claims.insert(framed_epoch, arrival.clone());
-        self.ledger.prune(self.epoch(), self.retained_epochs);
-        let _ = self
-            .persist_and_seal(Vec::new(), None, Vec::new(), arrival)
-            .await?;
-
-        let mut reproposed = Vec::new();
-        for intent in lost {
-            let at = now_ms();
-            let commit = match intent {
-                CommitIntent::Rotate => self.commit_rotate(at).await?,
-                CommitIntent::Add {
-                    key_id,
-                    key_package,
-                } => {
-                    if self.leaf_of(&key_id).is_ok() {
-                        continue; // the winner's line already added them
-                    }
-                    let kp = key_package_from_bytes(&key_package)?;
-                    self.commit_add(&key_id, kp, at).await?
-                }
-                CommitIntent::Remove { key_id } => {
-                    if self.leaf_of(&key_id).is_err() {
-                        continue; // the winner's line already removed them
-                    }
-                    self.commit_remove(&key_id, at).await?
-                }
-            };
-            reproposed.push(commit);
-        }
-        Ok(ClaimedApplyOutcome::Superseded {
-            epoch: self.epoch(),
-            reproposed,
+        self.ledger.forks.push(ForkHead {
+            row,
+            prev,
+            bytes: commit.to_vec(),
+            fork_epoch,
+        });
+        self.persist_ledger().await?;
+        self.door.count(MLS_COMMIT_SIBLING_RECORDED);
+        Ok(CommitApplyOutcome::Sibling {
+            fork_heads: self.ledger.forks.len(),
         })
+    }
+
+    /// Delete the snapshot of each dropped fork's fork point once nothing keeps it
+    /// (the retention window, another open fork).
+    async fn release_fork_snapshots(&self, dropped: &[ForkHead]) {
+        let current = self.epoch();
+        for f in dropped {
+            let in_window = current.saturating_sub(self.retained_epochs) < f.fork_epoch;
+            let still_open = self
+                .ledger
+                .forks
+                .iter()
+                .any(|g| g.fork_epoch == f.fork_epoch);
+            if in_window || still_open || f.fork_epoch == current {
+                continue;
+            }
+            let _ = self
+                .store
+                .group_state_delete(&self.slot, f.fork_epoch)
+                .await;
+        }
+    }
+
+    /// Reload the MLS group from storage already restored.
+    fn reload_group(&mut self) -> Result<(), RoomGroupError> {
+        let id = self.gref.mls_id()?;
+        let group = MlsGroup::load(self.provider.storage(), &id)
+            .map_err(|e| RoomGroupError::ApplyFailed(format!("MlsGroup::load: {e:?}")))?
+            .ok_or_else(|| RoomGroupError::GroupMissing(self.slot.clone()))?;
+        self.group = group;
+        Ok(())
+    }
+
+    /// Mark the group stranded.
+    async fn strand(&mut self) -> Result<ForkOutcome, RoomGroupError> {
+        self.ledger.stranded = true;
+        self.persist_ledger().await?;
+        self.door.count(MLS_GROUP_STRANDED);
+        Ok(ForkOutcome::Stranded)
+    }
+
+    /// Roll back to the fork point and apply the deciding line: the sibling head
+    /// `fork` and every held Commit that extends it, in `prev` order.
+    async fn apply_deciding_line(&mut self, fork: ForkHead) -> Result<ForkOutcome, RoomGroupError> {
+        let before_map = self
+            .provider
+            .storage()
+            .values
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let before_ledger = self.ledger.clone();
+        let before_members = self.credential_ids();
+        let old_epoch = self.epoch();
+
+        // The state this node kept at the fork point. A node whose snapshot is
+        // gone cannot return to it: its leaf is not in the line it kept.
+        if self.restore_epoch(fork.fork_epoch).await.is_err() {
+            return self.strand().await;
+        }
+        let keep = self
+            .ledger
+            .applied
+            .iter()
+            .position(|a| a.epoch > fork.fork_epoch)
+            .unwrap_or(self.ledger.applied.len());
+        self.ledger.applied.truncate(keep);
+        self.ledger.outbox.retain(|e, _| *e <= fork.fork_epoch);
+        let mut held = std::mem::take(&mut self.held_commits);
+
+        let mut ok = self.apply_one(fork.row, fork.prev, &fork.bytes).is_ok();
+        while ok {
+            let head = self.head_row();
+            let Some(at) = held.iter().position(|h| h.prev.is_some() && h.prev == head) else {
+                break;
+            };
+            let next = held.remove(at);
+            ok = self.apply_one(next.row, next.prev, &next.bytes).is_ok();
+        }
+        if !ok || !self.group.is_active() {
+            // Not in the line: put this node's state back as it was, flagged.
+            restore_storage(self.provider.storage(), before_map);
+            self.reload_group()?;
+            self.ledger = before_ledger;
+            self.held_commits = held;
+            return self.strand().await;
+        }
+
+        self.held_commits = held;
+        let applied = self.ledger.applied.clone();
+        self.ledger.forks.retain(|f| {
+            f.row != fork.row
+                && f.prev
+                    .is_some_and(|p| applied.iter().rev().skip(1).any(|a| a.row == Some(p)))
+        });
+        self.note_members(&before_members);
+        let new_epoch = self.epoch();
+        let sealed = self
+            .persist_and_seal(Vec::new(), None, Vec::new(), None, Vec::new())
+            .await?;
+        // The abandoned line's snapshots above the new head.
+        for e in (new_epoch + 1)..=old_epoch {
+            let _ = self.store.group_state_delete(&self.slot, e).await;
+        }
+        self.release_fork_snapshots(std::slice::from_ref(&fork))
+            .await;
+        self.door.count(MLS_FORK_DECIDING_LINE_APPLIED);
+        Ok(ForkOutcome::DecidingLineApplied {
+            epoch: sealed.epoch(),
+        })
+    }
+
+    /// Remove a stale leaf and add it back from `key_package`, in one Commit.
+    async fn commit_readd(
+        &mut self,
+        key_id: &str,
+        key_package: KeyPackage,
+        at: DateTime<Utc>,
+    ) -> Result<RoomCommit, RoomGroupError> {
+        self.check_door(
+            key_package.leaf_node().credential(),
+            key_package.leaf_node().signature_key().as_slice(),
+            Some(key_id),
+        )?;
+        let idx = self.leaf_of(key_id)?;
+        let (prev, further) = self.author_prev()?;
+        let signer = &self.signer;
+        let bundle =
+            crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
+                let bundle = group
+                    .commit_builder()
+                    .propose_removals([idx])
+                    .propose_adds([key_package])
+                    .load_psks(provider.storage())
+                    .map_err(|e| RoomGroupError::AddFailed(format!("{e:?}")))?
+                    .build(provider.rand(), provider.crypto(), signer, |_| true)
+                    .map_err(|e| RoomGroupError::AddFailed(format!("{e:?}")))?
+                    .stage_commit(provider)
+                    .map_err(|e| RoomGroupError::AddFailed(format!("{e:?}")))?;
+                group.merge_pending_commit(provider).map_err(|e| {
+                    RoomGroupError::AddFailed(format!("merge_pending_commit: {e:?}"))
+                })?;
+                Ok::<_, RoomGroupError>(bundle)
+            })
+            .map_err(RoomGroupError::CryptoPanic)??;
+        let commit = serialize_mls_message(bundle.commit())?;
+        let welcome = bundle
+            .to_welcome_msg()
+            .map(|m| serialize_mls_message(&m))
+            .transpose()?;
+        self.record_applied(None, prev, false);
+        #[cfg(test)]
+        self.place_for_test(&commit);
+        self.member_joins.insert(key_id.to_string(), at);
+        self.door.count(MLS_STALE_LEAF_READDED);
+        self.persist_and_seal(commit, welcome, vec![key_id.to_string()], prev, further)
+            .await
+    }
+
+    /// The renewal Commit: a self-update that replaces this node's leaf key and
+    /// vouch (CC 5.1, R11).
+    async fn commit_renew(
+        &mut self,
+        new_signer: SignatureKeyPair,
+        presentation: &LeafPresentation,
+    ) -> Result<RoomCommit, RoomGroupError> {
+        let credential = credential_for(presentation);
+        let new_key = new_signer.to_public_vec();
+        // The door, before anything is merged: the new leaf's vouch.
+        self.check_door(&credential, &new_key, None)?;
+        let (prev, further) = self.author_prev()?;
+        new_signer
+            .store(self.provider.storage())
+            .map_err(|e| RoomGroupError::RotateFailed(format!("store new signature key: {e:?}")))?;
+        let old_signer = &self.signer;
+        let bundle =
+            crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
+                let new_bundle = openmls::prelude::NewSignerBundle {
+                    signer: &new_signer,
+                    credential_with_key: CredentialWithKey {
+                        credential,
+                        signature_key: new_key.into(),
+                    },
+                };
+                let bundle = group
+                    .commit_builder()
+                    .consume_proposal_store(true)
+                    .load_psks(provider.storage())
+                    .map_err(|e| RoomGroupError::RotateFailed(format!("{e:?}")))?
+                    .build_with_new_signer(
+                        provider.rand(),
+                        provider.crypto(),
+                        old_signer,
+                        new_bundle,
+                        |_| true,
+                    )
+                    .map_err(|e| RoomGroupError::RotateFailed(format!("{e:?}")))?
+                    .stage_commit(provider)
+                    .map_err(|e| RoomGroupError::RotateFailed(format!("{e:?}")))?;
+                group.merge_pending_commit(provider).map_err(|e| {
+                    RoomGroupError::RotateFailed(format!("merge_pending_commit: {e:?}"))
+                })?;
+                Ok::<_, RoomGroupError>(bundle)
+            })
+            .map_err(RoomGroupError::CryptoPanic)??;
+        self.signer = new_signer;
+        let commit = serialize_mls_message(bundle.commit())?;
+        let welcome = bundle
+            .to_welcome_msg()
+            .map(|m| serialize_mls_message(&m))
+            .transpose()?;
+        self.record_applied(None, prev, false);
+        #[cfg(test)]
+        self.place_for_test(&commit);
+        self.persist_and_seal(commit, welcome, Vec::new(), prev, further)
+            .await
     }
 }
 
@@ -3389,6 +3875,7 @@ mod tests {
         )
         .await
         .expect("the Welcome from the restored group is consumable");
+        joined_like(&b, &a).await;
         assert_eq!(
             b.destination_secret().await.unwrap().as_bytes(),
             a.destination_secret().await.unwrap().as_bytes(),
@@ -3525,6 +4012,7 @@ mod tests {
         )
         .await
         .unwrap();
+        joined_like(&_b, &_a).await;
         let b = t_load(RoomState::new(kv.clone()), "c-gen-join", 16)
             .await
             .unwrap()
@@ -3541,8 +4029,8 @@ mod tests {
         let a = t_create(RoomState::new(kv.clone()), "c-lin", "node-a", 16)
             .await
             .unwrap();
-        let claim = a.creation_claim().await.expect("set at create");
-        assert_eq!(claim.committer_key_id(), "node-a");
+        let claim = a.creation().await.expect("set at create");
+        assert_eq!(claim.by(), "node-a");
         let (_m, kp) = t_mint("node-b").unwrap();
         let _add = a.add_member("node-b", kp).await.unwrap();
         drop(a);
@@ -3550,27 +4038,20 @@ mod tests {
             .await
             .unwrap()
             .expect("persisted");
-        assert_eq!(
-            a.creation_claim().await,
-            Some(claim.clone()),
-            "survives a reload"
-        );
+        assert_eq!(a.creation().await, Some(claim.clone()), "survives a reload");
         // The creator's own leaf leaves the tree (a self room's creator device
         // is removed); the lineage does not.
         let _rot = a.rotate().await.unwrap();
         assert!(a.member_added_at("node-b").await.is_some());
         let _rm = a.remove_member("node-b").await.unwrap();
-        assert_eq!(a.creation_claim().await, Some(claim), "never pruned");
+        assert_eq!(a.creation().await, Some(claim), "never pruned");
 
         let (_f, material, welcome) = founder_and_welcome("c-lin-join", "node-c").await;
         let c = t_join(open_store(), "c-lin-join", material, &welcome, 16)
             .await
             .unwrap();
-        assert_eq!(
-            c.creation_claim().await,
-            None,
-            "a joiner never saw the creation"
-        );
+        joined_like(&c, &a).await;
+        assert_eq!(c.creation().await, None, "a joiner never saw the creation");
     }
 
     /// CIRISEdge#697 / FSD §7 S11 — a Commit that was durable but never placed
@@ -3594,7 +4075,6 @@ mod tests {
             add.commit().to_vec(),
             add.welcome().map(<[u8]>::to_vec),
         );
-        let claim = add.claim().clone();
         drop(add);
         drop(a);
         let a = t_load(RoomState::new(kv.clone()), "c-out", 16)
@@ -3610,7 +4090,6 @@ mod tests {
             welcome,
             "Welcome byte-identical"
         );
-        assert_eq!(owed[0].claim(), &claim);
 
         // The joiner applies nothing it must place.
         let b = t_join(
@@ -3622,8 +4101,9 @@ mod tests {
         )
         .await
         .unwrap();
+        joined_like(&b, &a).await;
         let rot = a.rotate().await.unwrap();
-        let _ = b.apply_remote_commit(rot.commit()).await.unwrap();
+        let _ = apply(&b, &rot).await.unwrap();
         assert!(
             b.unplaced_commits().await.is_empty(),
             "a remote apply never enters the outbox"
@@ -3636,11 +4116,11 @@ mod tests {
 
         let placed_add = owed[0].clone();
         assert_eq!(
-            a.mark_placed(&placed_add).await.unwrap(),
+            a.mark_placed(&placed_add, rid(&placed_add)).await.unwrap(),
             MarkPlaced::Removed
         );
         assert_eq!(
-            a.mark_placed(&placed_add).await.unwrap(),
+            a.mark_placed(&placed_add, rid(&placed_add)).await.unwrap(),
             MarkPlaced::NotOwed,
             "idempotent"
         );
@@ -3672,7 +4152,10 @@ mod tests {
         store
             .fail_group_state_puts
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(a.mark_placed(&rot).await.is_err(), "the write failed");
+        assert!(
+            a.mark_placed(&rot, rid(&rot)).await.is_err(),
+            "the write failed"
+        );
         assert_eq!(
             a.unplaced_commits().await.len(),
             1,
@@ -3682,7 +4165,7 @@ mod tests {
             .fail_group_state_puts
             .store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
-            a.mark_placed(&rot).await.unwrap(),
+            a.mark_placed(&rot, rid(&rot)).await.unwrap(),
             MarkPlaced::Removed,
             "the retry writes"
         );
@@ -3719,15 +4202,6 @@ mod tests {
             .await
             .unwrap()
             .expect("persisted");
-        assert!(
-            !a.inner
-                .lock()
-                .await
-                .ledger
-                .intents
-                .contains_key(&(add_epoch - 1)),
-            "the intent that named the recipient is pruned"
-        );
         let owed = a.unplaced_commits().await;
         let recovered = owed
             .iter()
@@ -3747,6 +4221,7 @@ mod tests {
         )
         .await
         .expect("the recovered Welcome admits its named recipient");
+        joined_like(&b, &a).await;
         assert!(b.member_key_ids().await.contains(&"node-b".to_string()));
     }
 
@@ -3831,6 +4306,7 @@ mod tests {
         let b = t_join(open_store(), "c-join", material, &welcome, 16)
             .await
             .expect("join");
+        joined_like(&b, &a).await;
 
         assert_eq!(b.room_id(), room_ref("c-join"));
         assert_eq!(
@@ -3863,6 +4339,7 @@ mod tests {
             let b = t_join(store_b.clone(), "c-join-durable", material, &welcome, 16)
                 .await
                 .unwrap();
+            joined_like(&b, &a).await;
             // At the instant the caller holds the handle, the KV must
             // ALREADY name this epoch — not after some later commit.
             let head = store_b
@@ -3897,7 +4374,7 @@ mod tests {
         // And it can still take part: applying the founder's next
         // commit is what proves the signer survived the round trip.
         let rotate = a.rotate().await.unwrap();
-        let outcome = reloaded.apply_remote_commit(rotate.commit()).await.unwrap();
+        let outcome = apply(&reloaded, &rotate).await.unwrap();
         assert_eq!(outcome, CommitApplyOutcome::Applied(a.epoch().await));
         assert_eq!(
             reloaded.destination_secret().await.unwrap().as_bytes(),
@@ -4556,7 +5033,7 @@ mod tests {
         let store = open_store();
         let g = t_create(store, "c-remote", "node-a", 4).await.unwrap();
         assert!(matches!(
-            g.apply_remote_commit(&[0u8; 12]).await,
+            g.apply_remote_commit(&[0u8; 12], [0; 32], None).await,
             Err(RoomGroupError::WireDecodeFailed(_))
         ));
         assert_eq!(g.epoch().await, 0);
@@ -4594,10 +5071,11 @@ mod tests {
         )
         .await
         .expect("join");
+        joined_like(&b, &a).await;
         assert_eq!(b.epoch().await, add.epoch());
 
         let rotate = a.rotate().await.unwrap();
-        let outcome = b.apply_remote_commit(rotate.commit()).await.unwrap();
+        let outcome = apply(&b, &rotate).await.unwrap();
         assert_eq!(outcome, CommitApplyOutcome::Applied(rotate.epoch()));
         let new_epoch = rotate.epoch();
 
@@ -4647,6 +5125,7 @@ mod tests {
         let b = t_join(open_store(), "c-ooo", material, &welcome, 16)
             .await
             .unwrap();
+        joined_like(&b, &a).await;
 
         let (_mc, kp_c) = t_mint("node-c").unwrap();
         let add_c = a.add_member("node-c", kp_c).await.unwrap();
@@ -4655,17 +5134,17 @@ mod tests {
 
         // e+2 first. Previously this was ValidationError(WrongEpoch)
         // and a dead member; now it is a hold, not a death.
-        let out = b.apply_remote_commit(add_d.commit()).await.unwrap();
+        let out = apply(&b, &add_d).await.unwrap();
         assert_eq!(
             out,
             CommitApplyOutcome::Deferred {
-                held_for_epoch: add_d.epoch()
+                waiting_on: rid(&add_c)
             }
         );
         assert_eq!(b.epoch().await, 1, "a held commit must not move the epoch");
 
         // e+1 lands: applies, then drains e+2 — one call, final epoch.
-        let out = b.apply_remote_commit(add_c.commit()).await.unwrap();
+        let out = apply(&b, &add_c).await.unwrap();
         assert_eq!(out, CommitApplyOutcome::Applied(add_d.epoch()));
         assert_eq!(b.epoch().await, a.epoch().await);
         assert_eq!(
@@ -4682,17 +5161,18 @@ mod tests {
         let b = t_join(store_b.clone(), "c-dup", material, &welcome, 16)
             .await
             .unwrap();
+        joined_like(&b, &a).await;
 
         let c1 = a.rotate().await.unwrap();
         assert_eq!(
-            b.apply_remote_commit(c1.commit()).await.unwrap(),
+            apply(&b, &c1).await.unwrap(),
             CommitApplyOutcome::Applied(c1.epoch())
         );
         let secret = *b.record_secret().await.unwrap().as_bytes();
 
         // The same wire bytes again — a replay. Not an error, and not
         // a state change: epoch, exporter, and head pointer all hold.
-        let out = b.apply_remote_commit(c1.commit()).await.unwrap();
+        let out = apply(&b, &c1).await.unwrap();
         assert_eq!(out, CommitApplyOutcome::AlreadyApplied(c1.epoch()));
         assert_eq!(b.epoch().await, c1.epoch());
         assert_eq!(*b.record_secret().await.unwrap().as_bytes(), secret);
@@ -4711,24 +5191,25 @@ mod tests {
         let b = t_join(store_b.clone(), "c-chain", material, &welcome, 16)
             .await
             .unwrap();
+        joined_like(&b, &a).await;
 
         let c1 = a.rotate().await.unwrap();
         let c2 = a.rotate().await.unwrap();
         let c3 = a.rotate().await.unwrap();
 
         // e+2 and e+3 arrive first; both held, nothing applied.
-        for held in [&c2, &c3] {
+        for (held, waits) in [(&c2, &c1), (&c3, &c2)] {
             assert_eq!(
-                b.apply_remote_commit(held.commit()).await.unwrap(),
+                apply(&b, held).await.unwrap(),
                 CommitApplyOutcome::Deferred {
-                    held_for_epoch: held.epoch()
+                    waiting_on: rid(waits)
                 }
             );
         }
         assert_eq!(b.epoch().await, 1);
 
         // The gap fills: ONE call applies all three, in order.
-        let out = b.apply_remote_commit(c1.commit()).await.unwrap();
+        let out = apply(&b, &c1).await.unwrap();
         assert_eq!(out, CommitApplyOutcome::Applied(c3.epoch()));
         assert_eq!(b.epoch().await, a.epoch().await);
         assert_eq!(
@@ -4751,6 +5232,7 @@ mod tests {
         let b = t_join(open_store(), "c-bound", material, &welcome, 16)
             .await
             .unwrap();
+        joined_like(&b, &a).await;
 
         // One applicable commit withheld, then MAX_HELD_COMMITS + 1
         // future commits delivered — one more than the buffer holds.
@@ -4761,7 +5243,7 @@ mod tests {
         }
         for c in &future {
             assert!(matches!(
-                b.apply_remote_commit(c.commit()).await.unwrap(),
+                apply(&b, &c).await.unwrap(),
                 CommitApplyOutcome::Deferred { .. }
             ));
         }
@@ -4769,13 +5251,13 @@ mod tests {
         // The overflow dropped the OLDEST held commit (future[0]), so
         // when the gap fills the chain applies exactly one step and
         // stops at the hole.
-        let out = b.apply_remote_commit(c1.commit()).await.unwrap();
+        let out = apply(&b, &c1).await.unwrap();
         assert_eq!(out, CommitApplyOutcome::Applied(c1.epoch()));
         assert_eq!(b.epoch().await, c1.epoch());
 
         // Re-delivery of the dropped commit heals the chain end-to-end
         // — the recovery path the drop warning points at.
-        let out = b.apply_remote_commit(future[0].commit()).await.unwrap();
+        let out = apply(&b, &future[0]).await.unwrap();
         assert_eq!(out, CommitApplyOutcome::Applied(a.epoch().await));
         assert_eq!(b.epoch().await, a.epoch().await);
         assert_eq!(
@@ -4983,394 +5465,6 @@ mod tests {
     }
 }
 
-// ─── CIRISEdge#604 — convergent merge of concurrent commits ──────────
 #[cfg(test)]
-#[allow(clippy::too_many_lines)]
-mod convergence_tests {
-    use super::*;
-    use crate::rooms::mls::test_support::*;
-    use chrono::TimeZone;
-
-    fn store() -> RoomState {
-        RoomState::in_memory_for_tests()
-    }
-
-    fn at(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
-    }
-
-    async fn secret(g: &RoomGroup) -> [u8; 32] {
-        *g.destination_secret().await.unwrap().as_bytes()
-    }
-
-    /// A founds; B and C join; B applies the Add of C so all three are
-    /// at one epoch, each over its OWN store — three nodes.
-    async fn three(community: &str) -> (RoomGroup, RoomGroup, RoomGroup) {
-        let a = t_create(store(), community, "node-a", 16).await.unwrap();
-        let (mb, kpb) = t_mint("node-b").unwrap();
-        let add_b = a.add_member("node-b", kpb).await.unwrap();
-        let b = t_join(store(), community, mb, add_b.welcome().unwrap(), 16)
-            .await
-            .unwrap();
-        let (mc, kpc) = t_mint("node-c").unwrap();
-        let add_c = a.add_member("node-c", kpc).await.unwrap();
-        let c = t_join(store(), community, mc, add_c.welcome().unwrap(), 16)
-            .await
-            .unwrap();
-        let _ = b
-            .apply_remote_commit_claimed(add_c.commit(), Some(add_c.claim().clone()))
-            .await
-            .unwrap();
-        assert_eq!(a.epoch().await, b.epoch().await);
-        assert_eq!(a.epoch().await, c.epoch().await);
-        assert_eq!(secret(&a).await, secret(&b).await);
-        assert_eq!(secret(&a).await, secret(&c).await);
-        (a, b, c)
-    }
-
-    fn expect_superseded(o: ClaimedApplyOutcome) -> (u64, Vec<RoomCommit>) {
-        match o {
-            ClaimedApplyOutcome::Superseded { epoch, reproposed } => (epoch, reproposed),
-            other => panic!(
-                "the EARLIER claim must win the contest and the loser must roll back — \
-                 CC 3: \"earliest claimed_at, ties broken on the lowest key_id\"; got {other:?}"
-            ),
-        }
-    }
-
-    /// **The witness.** A and B commit against the same epoch; A's claim is
-    /// earlier. Every node — A, B, and a bystander C receiving A-then-B —
-    /// converges to the same epoch AND the same exporter secret, the loser
-    /// having re-proposed against the winner's line.
-    #[tokio::test]
-    async fn two_nodes_committing_at_one_epoch_converge_on_the_earliest_claim() {
-        let (a, b, c) = three("c-conv").await;
-        let base = a.epoch().await;
-
-        let ca = a.rotate_at(at(10)).await.unwrap(); // (10, node-a) — the winner
-        let cb = b.rotate_at(at(20)).await.unwrap(); // (20, node-b) — the loser
-        assert_eq!(ca.claim().committer_key_id(), "node-a");
-        assert!(ca.claim().wins_over(cb.claim()));
-
-        // B hears A: rolls back its own rotate, applies A's, re-rotates.
-        let (epoch_b, reproposed) = expect_superseded(
-            b.apply_remote_commit_claimed(ca.commit(), Some(ca.claim().clone()))
-                .await
-                .unwrap(),
-        );
-        assert_eq!(epoch_b, base + 2, "winner (n+1) then the re-proposal (n+2)");
-        assert_eq!(
-            reproposed.len(),
-            1,
-            "the loser's rotate must be RE-PROPOSED against the winner's epoch, not lost"
-        );
-        let cb2 = reproposed.into_iter().next().unwrap();
-        assert_eq!(cb2.claim().committer_key_id(), "node-b");
-
-        // A hears B's original: it lost, and A says who kept the epoch.
-        match a
-            .apply_remote_commit_claimed(cb.commit(), Some(cb.claim().clone()))
-            .await
-            .unwrap()
-        {
-            ClaimedApplyOutcome::Discarded {
-                kept_epoch,
-                kept_by,
-            } => {
-                assert_eq!(kept_epoch, base + 1);
-                assert_eq!(&kept_by, ca.claim());
-            }
-            other => panic!("the later claim must be DISCARDED on the winner's node: {other:?}"),
-        }
-        // A hears B's re-proposal: plain apply.
-        match a
-            .apply_remote_commit_claimed(cb2.commit(), Some(cb2.claim().clone()))
-            .await
-            .unwrap()
-        {
-            ClaimedApplyOutcome::Applied(e) => assert_eq!(e, base + 2),
-            other => panic!("re-proposal is framed at the winner's epoch and applies: {other:?}"),
-        }
-
-        // C, a bystander, hears A then B then B's re-proposal.
-        assert!(matches!(
-            c.apply_remote_commit_claimed(ca.commit(), Some(ca.claim().clone()))
-                .await
-                .unwrap(),
-            ClaimedApplyOutcome::Applied(_)
-        ));
-        assert!(matches!(
-            c.apply_remote_commit_claimed(cb.commit(), Some(cb.claim().clone()))
-                .await
-                .unwrap(),
-            ClaimedApplyOutcome::Discarded { .. }
-        ));
-        assert!(matches!(
-            c.apply_remote_commit_claimed(cb2.commit(), Some(cb2.claim().clone()))
-                .await
-                .unwrap(),
-            ClaimedApplyOutcome::Applied(_)
-        ));
-
-        assert_eq!(a.epoch().await, base + 2);
-        assert_eq!(b.epoch().await, base + 2);
-        assert_eq!(c.epoch().await, base + 2);
-        let sa = secret(&a).await;
-        assert_eq!(
-            sa,
-            secret(&b).await,
-            "CONVERGENCE: the loser's node must derive the winner's exporter secret — the \
-             CC 5.4 addressing root every member resolves the room's destination from"
-        );
-        assert_eq!(sa, secret(&c).await, "the bystander converges too");
-        for g in [&a, &b, &c] {
-            assert_eq!(g.member_count().await, 3);
-        }
-    }
-
-    /// The same contest delivered to the bystander in the OPPOSITE order —
-    /// the loser first, then the winner, then the re-proposal — lands on
-    /// the same secret. "Convergent from either arrival order."
-    #[tokio::test]
-    async fn the_opposite_arrival_order_converges_to_the_same_secret() {
-        let (a, b, c) = three("c-conv-rev").await;
-        let base = a.epoch().await;
-        let ca = a.rotate_at(at(10)).await.unwrap();
-        let cb = b.rotate_at(at(20)).await.unwrap();
-        let (_, reproposed) = expect_superseded(
-            b.apply_remote_commit_claimed(ca.commit(), Some(ca.claim().clone()))
-                .await
-                .unwrap(),
-        );
-        let cb2 = reproposed.into_iter().next().unwrap();
-        let _ = a
-            .apply_remote_commit_claimed(cb2.commit(), Some(cb2.claim().clone()))
-            .await
-            .unwrap();
-
-        // C: loser first — applies cleanly, C is now on B's dead line.
-        assert!(matches!(
-            c.apply_remote_commit_claimed(cb.commit(), Some(cb.claim().clone()))
-                .await
-                .unwrap(),
-            ClaimedApplyOutcome::Applied(e) if e == base + 1
-        ));
-        // Then the winner arrives, framed at n < n+1: contest, A wins, C
-        // rolls back with nothing of its own to re-propose.
-        let (epoch_c, reproposed_c) = expect_superseded(
-            c.apply_remote_commit_claimed(ca.commit(), Some(ca.claim().clone()))
-                .await
-                .unwrap(),
-        );
-        assert_eq!(epoch_c, base + 1);
-        assert!(
-            reproposed_c.is_empty(),
-            "a bystander authored nothing to re-propose"
-        );
-        // Then the re-proposal.
-        assert!(matches!(
-            c.apply_remote_commit_claimed(cb2.commit(), Some(cb2.claim().clone()))
-                .await
-                .unwrap(),
-            ClaimedApplyOutcome::Applied(e) if e == base + 2
-        ));
-        assert_eq!(
-            secret(&c).await,
-            secret(&a).await,
-            "either arrival order, one secret — the rule is convergent"
-        );
-        assert_eq!(secret(&c).await, secret(&b).await);
-    }
-
-    /// Equal instants settle on the lowest key id: `node-a` < `node-b`.
-    #[tokio::test]
-    async fn equal_instants_settle_on_the_lowest_key_id() {
-        let (a, b, _c) = three("c-tie").await;
-        let ca = a.rotate_at(at(10)).await.unwrap();
-        let cb = b.rotate_at(at(10)).await.unwrap();
-        assert_eq!(ca.claim().asserted_at(), cb.claim().asserted_at());
-        assert!(ca.claim().wins_over(cb.claim()), "tie → lowest key id wins");
-        let _ = expect_superseded(
-            b.apply_remote_commit_claimed(ca.commit(), Some(ca.claim().clone()))
-                .await
-                .unwrap(),
-        );
-        assert!(matches!(
-            a.apply_remote_commit_claimed(cb.commit(), Some(cb.claim().clone()))
-                .await
-                .unwrap(),
-            ClaimedApplyOutcome::Discarded { kept_by, .. } if &kept_by == ca.claim()
-        ));
-    }
-
-    /// A lost Add is re-proposed: the member the loser meant to admit ends
-    /// up on the winner's line, on both nodes.
-    #[tokio::test]
-    async fn a_lost_add_is_reproposed_against_the_winners_line() {
-        let (a, b, _c) = three("c-lost-add").await;
-        let ca = a.rotate_at(at(10)).await.unwrap();
-        let (_md, kpd) = t_mint("node-d").unwrap();
-        let cb = b.add_member_at("node-d", kpd, at(20)).await.unwrap();
-        assert!(b.member_key_ids().await.contains(&"node-d".to_string()));
-
-        let (_, reproposed) = expect_superseded(
-            b.apply_remote_commit_claimed(ca.commit(), Some(ca.claim().clone()))
-                .await
-                .unwrap(),
-        );
-        assert!(
-            b.member_key_ids().await.contains(&"node-d".to_string()),
-            "the rollback discarded the Add; the re-proposal must restore it on the loser"
-        );
-        assert_eq!(reproposed.len(), 1);
-        assert!(
-            reproposed[0].welcome().is_some(),
-            "a re-proposed Add carries a Welcome"
-        );
-        let _ = a
-            .apply_remote_commit_claimed(cb.commit(), Some(cb.claim().clone()))
-            .await
-            .unwrap();
-        let _ = a
-            .apply_remote_commit_claimed(
-                reproposed[0].commit(),
-                Some(reproposed[0].claim().clone()),
-            )
-            .await
-            .unwrap();
-        assert!(
-            a.member_key_ids().await.contains(&"node-d".to_string()),
-            "the member the LOSER admitted must reach the winner's roster through the \
-             re-proposal — without it the Add is silently lost"
-        );
-        assert_eq!(secret(&a).await, secret(&b).await);
-    }
-
-    /// CIRISEdge#697 review / FSD §7 S14 — a late ack for a DISCARDED commit
-    /// does not delete the re-proposal that holds the same epoch. B commits
-    /// Add(D)@e→e+1 then Rotate@e+1→e+2; A's earlier Add(D)@e wins; B rolls
-    /// back, skips the satisfied Add and re-proposes Rotate at e+2. A late
-    /// `mark_placed` for the discarded Rotate is `Superseded`, and the
-    /// re-proposal stays owed.
-    #[tokio::test]
-    async fn a_stale_ack_after_a_rollback_does_not_delete_the_reproposal() {
-        let (a, b, _c) = three("c-stale-ack").await;
-        let base = b.epoch().await;
-        let (_md, kpd) = t_mint("node-d").unwrap();
-        let b_add = b
-            .add_member_at("node-d", kpd.clone(), at(20))
-            .await
-            .unwrap();
-        let b_rot = b.rotate_at(at(21)).await.unwrap();
-        assert_eq!(b_rot.epoch(), base + 2);
-        let a_add = a.add_member_at("node-d", kpd, at(10)).await.unwrap();
-
-        let (_, reproposed) = expect_superseded(
-            b.apply_remote_commit_claimed(a_add.commit(), Some(a_add.claim().clone()))
-                .await
-                .unwrap(),
-        );
-        assert_eq!(
-            reproposed.len(),
-            1,
-            "the satisfied Add is skipped; the Rotate re-proposed"
-        );
-        let redo = &reproposed[0];
-        assert_eq!(
-            redo.epoch(),
-            base + 2,
-            "the re-proposal holds the discarded Rotate's epoch"
-        );
-        assert_ne!(redo.placement_id(), b_rot.placement_id());
-
-        assert_eq!(
-            b.mark_placed(&b_rot).await.unwrap(),
-            MarkPlaced::Superseded,
-            "a late ack for the discarded Rotate deletes nothing"
-        );
-        assert_eq!(b.mark_placed(&b_add).await.unwrap(), MarkPlaced::NotOwed);
-        let owed = b.unplaced_commits().await;
-        assert_eq!(owed.len(), 1);
-        assert_eq!(
-            owed[0].placement_id(),
-            redo.placement_id(),
-            "the re-proposal's recovery entry survives the stale ack"
-        );
-        assert_eq!(b.mark_placed(redo).await.unwrap(), MarkPlaced::Removed);
-    }
-
-    /// The ledger survives a restart: a reloaded loser still knows who
-    /// holds the contested epoch.
-    #[tokio::test]
-    async fn a_won_contest_survives_a_restart() {
-        let store_b = store();
-        let a = t_create(store(), "c-restart", "node-a", 16).await.unwrap();
-        let (mb, kpb) = t_mint("node-b").unwrap();
-        let add_b = a.add_member("node-b", kpb).await.unwrap();
-        let b = t_join(
-            store_b.clone(),
-            "c-restart",
-            mb,
-            add_b.welcome().unwrap(),
-            16,
-        )
-        .await
-        .unwrap();
-        let ca = a.rotate_at(at(10)).await.unwrap();
-        let cb = b.rotate_at(at(20)).await.unwrap();
-        let (epoch_before, _) = expect_superseded(
-            b.apply_remote_commit_claimed(ca.commit(), Some(ca.claim().clone()))
-                .await
-                .unwrap(),
-        );
-        drop(b);
-        let b = t_load(store_b, "c-restart", 16)
-            .await
-            .unwrap()
-            .expect("reload");
-        assert_eq!(b.epoch().await, epoch_before);
-        // The loser's own commit replayed after the restart is still a
-        // loser — only a persisted ledger can say so.
-        assert!(matches!(
-            b.apply_remote_commit_claimed(cb.commit(), Some(cb.claim().clone()))
-                .await
-                .unwrap(),
-            ClaimedApplyOutcome::Discarded { kept_by, .. } if &kept_by == ca.claim()
-        ));
-    }
-
-    /// A fork deeper than the retention window is surfaced, not resolved.
-    #[tokio::test]
-    async fn a_fork_beyond_the_retention_window_is_surfaced_not_resolved() {
-        let a = t_create(store(), "c-deep", "node-a", 2).await.unwrap();
-        let (mb, kpb) = t_mint("node-b").unwrap();
-        let add_b = a.add_member("node-b", kpb).await.unwrap();
-        let b = t_join(store(), "c-deep", mb, add_b.welcome().unwrap(), 2)
-            .await
-            .unwrap();
-        let ca = a.rotate_at(at(10)).await.unwrap();
-        for i in 0..3 {
-            let _ = b.rotate_at(at(20 + i)).await.unwrap();
-        }
-        let err = b
-            .apply_remote_commit_claimed(ca.commit(), Some(ca.claim().clone()))
-            .await
-            .expect_err("three epochs past the fork with a two-epoch window cannot roll back");
-        assert!(
-            matches!(err, RoomGroupError::ForkBeyondWindow { .. }),
-            "named, never silently resolved: {err}"
-        );
-    }
-
-    /// No claim, no contest: the legacy door is unchanged.
-    #[tokio::test]
-    async fn without_a_claim_the_legacy_door_reports_already_applied() {
-        let (a, b, _c) = three("c-legacy").await;
-        let ca = a.rotate().await.unwrap();
-        let _cb = b.rotate().await.unwrap();
-        assert!(matches!(
-            b.apply_remote_commit(ca.commit()).await.unwrap(),
-            CommitApplyOutcome::AlreadyApplied(_)
-        ));
-    }
-}
+#[path = "branch_tests.rs"]
+mod branch_tests;

@@ -17,8 +17,8 @@ use openmls_basic_credential::SignatureKeyPair;
 use sha2::{Digest, Sha256};
 
 use super::group::{
-    mint_leaf_signer, mint_room_key_material, RoomGroup, RoomGroupError, RoomGroups,
-    RoomKeyMaterial,
+    mint_leaf_signer, mint_room_key_material, CommitApplyOutcome, RoomCommit, RoomGroup,
+    RoomGroupError, RoomGroups, RoomKeyMaterial, RowId,
 };
 use super::ids::GroupRef;
 use super::leaf::{DoorRead, LeafDoorPort, LeafPresentation};
@@ -196,6 +196,9 @@ impl LeafDoorPort for TestDoor {
             .unwrap_or_else(PoisonError::into_inner)
             .push(token);
     }
+    fn counted(&self, token: &str) -> usize {
+        TestDoor::counted(self, token)
+    }
 }
 
 /// A fresh leaf for `member`: its signer and its default presentation.
@@ -300,4 +303,28 @@ impl TReg {
     ) -> Result<Option<RoomKeyMaterial>, RoomGroupError> {
         self.groups.restore_key_material(&g(room)).await
     }
+}
+
+/// The row id tests give a Commit: sha256 of its bytes.
+pub fn rid(c: &RoomCommit) -> RowId {
+    Sha256::digest(c.commit()).into()
+}
+
+/// Apply `c` at `g` as the row [`rid`] extending the row `c` names.
+pub async fn apply(g: &RoomGroup, c: &RoomCommit) -> Result<CommitApplyOutcome, RoomGroupError> {
+    g.apply_remote_commit(c.commit(), rid(c), c.prev()).await
+}
+
+/// Tell `g` it joined at the Commit `c`.
+pub async fn joined(g: &RoomGroup, c: &RoomCommit) {
+    g.joined_at(rid(c)).await.unwrap();
+}
+
+/// Tell `joiner` it joined at the head row of `founder` (which has not moved on).
+pub async fn joined_like(joiner: &RoomGroup, founder: &RoomGroup) {
+    let row = founder
+        .head_row()
+        .await
+        .expect("the founder placed a commit");
+    joiner.joined_at(row).await.unwrap();
 }

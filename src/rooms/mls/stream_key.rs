@@ -33,11 +33,14 @@ pub type StreamDek = Zeroizing<[u8; STREAM_DEK_LEN]>;
 pub async fn stream_dek(
     group: &RoomGroup,
     stream: StreamId,
-) -> Result<(u64, StreamDek), RoomGroupError> {
+) -> Result<Option<(u64, StreamDek)>, RoomGroupError> {
+    if !group.call_key_allowed().await {
+        return Ok(None);
+    }
     let (epoch, seed) = group.stream_key_seed().await?;
     let dek = dek_of(seed.as_bytes(), stream, epoch)
         .map_err(|e| RoomGroupError::ExportFailed(format!("stream DEK: {e}")))?;
-    Ok((epoch, dek))
+    Ok(Some((epoch, dek)))
 }
 
 /// The DEK from a seed already read: the pure half of [`stream_dek`].
@@ -125,8 +128,8 @@ mod tests {
     async fn two_members_of_a_call_group_derive_one_dek_per_stream_and_epoch() {
         let (a, b) = call_pair().await;
         let s = StreamId([0x11; 32]);
-        let (ea, da) = stream_dek(&a, s).await.unwrap();
-        let (eb, db) = stream_dek(&b, s).await.unwrap();
+        let (ea, da) = stream_dek(&a, s).await.unwrap().unwrap();
+        let (eb, db) = stream_dek(&b, s).await.unwrap().unwrap();
         assert_eq!(ea, eb);
         assert_eq!(*da, *db);
     }
@@ -135,11 +138,11 @@ mod tests {
     async fn the_dek_changes_with_the_epoch_and_the_stream() {
         let (a, _b) = call_pair().await;
         let (s1, s2) = (StreamId([0x11; 32]), StreamId([0x22; 32]));
-        let (e0, d0) = stream_dek(&a, s1).await.unwrap();
-        let (_, other_stream) = stream_dek(&a, s2).await.unwrap();
+        let (e0, d0) = stream_dek(&a, s1).await.unwrap().unwrap();
+        let (_, other_stream) = stream_dek(&a, s2).await.unwrap().unwrap();
         assert_ne!(*d0, *other_stream);
         let _ = a.rotate().await.unwrap();
-        let (e1, d1) = stream_dek(&a, s1).await.unwrap();
+        let (e1, d1) = stream_dek(&a, s1).await.unwrap().unwrap();
         assert_eq!(e1, e0 + 1);
         assert_ne!(*d0, *d1);
     }
