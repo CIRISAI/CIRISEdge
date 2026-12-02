@@ -2390,6 +2390,7 @@ pub async fn run_links_full(
             ev @ (LinkEvent::DirectRequested { .. }
             | LinkEvent::DirectUp { .. }
             | LinkEvent::DirectFailed { .. }
+            | LinkEvent::DirectProbed { .. }
             | LinkEvent::DirectDown { .. })
                 if direct.is_some() =>
             {
@@ -2409,6 +2410,7 @@ pub async fn run_links_full(
             // The rest of the direct-path surface is not driven here: counted.
             LinkEvent::DirectUp { .. }
             | LinkEvent::DirectFailed { .. }
+            | LinkEvent::DirectProbed { .. }
             | LinkEvent::DirectDown { .. } => stats.bump("mesh_peer_direct_event_ignored"),
         }
     }

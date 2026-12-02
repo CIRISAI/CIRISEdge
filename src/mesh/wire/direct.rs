@@ -129,6 +129,7 @@
 //! used:** `path_of`, `part_size`, `link_profile`, `propose_direct`,
 //! `answer_direct`, `retire_direct`, `set_escalation`, `set_upgrade_guard`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -136,18 +137,26 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
+use crate::mesh::direct::PeerDirect;
 use crate::mesh::direct::{
     standing_of, DirectAction, DirectConfig, DirectEvent, DirectLinks, Standing, Verdict,
     REJECT_NOT_YET,
 };
 use crate::mesh::driver::Clock;
+use crate::mesh::link::PunchStats;
 use crate::mesh::link::{
     DirectAnswer, LinkError, LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind,
 };
+use crate::mesh::path_events::PathEventKind;
 use crate::store_port::{PeerRef, StorePort};
 
 /// The sink for a count: the runtime passes its recorder.
 pub type CountFn = Arc<dyn Fn(&'static str) + Send + Sync>;
+
+/// Where the wire reports a path event: the link, the attributed peer if it
+/// is known, and what happened. The runtime stamps it with its clock, counts
+/// the peer-scoped tokens and puts it on the host's feed.
+pub type PathSink = Arc<dyn Fn(LinkHandle, Option<PeerRef>, PathEventKind) + Send + Sync>;
 
 /// A request answered `NotYet` by the core could not be answered so (the
 /// layer cannot carry it) and was refused instead.
@@ -212,11 +221,20 @@ enum WireIn {
         link: LinkHandle,
         proposed: bool,
         part_size: usize,
+        punch: PunchStats,
     },
     Failed {
         link: LinkHandle,
         failure: crate::mesh::link::DirectFailure,
         proposed: bool,
+        punch: PunchStats,
+    },
+    Probed {
+        link: LinkHandle,
+        class: &'static str,
+        evidence: &'static str,
+        predicted: u8,
+        birthday: bool,
     },
     Down {
         link: LinkHandle,
@@ -288,6 +306,8 @@ impl DirectWire {
             jobs: JoinSet::new(),
             wake: None,
             direct,
+            paths: None,
+            tracks: HashMap::new(),
         };
         (wire, task)
     }
@@ -328,22 +348,41 @@ impl DirectWire {
                 link,
                 proposed,
                 part_size,
+                punch,
             } => {
                 self.send(WireIn::Up {
                     link,
                     proposed,
                     part_size,
+                    punch,
                 });
             }
             LinkEvent::DirectFailed {
                 link,
                 failure,
                 proposed,
+                punch,
             } => {
                 self.send(WireIn::Failed {
                     link,
                     failure,
                     proposed,
+                    punch,
+                });
+            }
+            LinkEvent::DirectProbed {
+                link,
+                class,
+                evidence,
+                predicted,
+                birthday,
+            } => {
+                self.send(WireIn::Probed {
+                    link,
+                    class,
+                    evidence,
+                    predicted,
+                    birthday,
                 });
             }
             LinkEvent::DirectDown { link } => {
@@ -401,9 +440,38 @@ pub struct DirectWireTask {
     jobs: JoinSet<()>,
     wake: Option<u64>,
     direct: Arc<AtomicUsize>,
+    paths: Option<PathSink>,
+    tracks: HashMap<LinkHandle, Track>,
+}
+
+/// What the task remembers of one link, for the events it reports. Bounded by
+/// the links the layer holds: dropped when the link closes.
+struct Track {
+    peer: Option<PeerRef>,
+    path: PathKind,
+    /// When an upgrade began here, and whether this node proposed it.
+    started: Option<(u64, bool)>,
+    /// When the link went onto a punched path.
+    up_since: Option<u64>,
+    /// Why the core retired the punched path, if it did.
+    retired: Option<&'static str>,
 }
 
 impl DirectWireTask {
+    /// Report each path event to `sink` (see [`PathSink`]).
+    #[must_use]
+    pub fn with_path_events(mut self, sink: PathSink) -> Self {
+        self.paths = Some(sink);
+        self
+    }
+
+    fn emit(&self, link: LinkHandle, kind: PathEventKind) {
+        if let Some(sink) = &self.paths {
+            let peer = self.tracks.get(&link).and_then(|t| t.peer.clone());
+            sink(link, peer, kind);
+        }
+    }
+
     /// Run until shutdown or until every [`DirectWire`] is dropped. Store
     /// questions and layer calls run as short jobs that report back through
     /// the inbox, so this loop never waits on either.
@@ -440,7 +508,9 @@ impl DirectWireTask {
                 link,
                 proposed,
                 part_size,
+                punch,
             } => {
+                self.report_up(link, proposed, punch, now_ms);
                 self.feed(DirectEvent::Up {
                     link,
                     proposed,
@@ -459,14 +529,26 @@ impl DirectWireTask {
                 link,
                 failure,
                 proposed,
-            } => self.feed(DirectEvent::Failed {
+                punch,
+            } => {
+                self.feed(DirectEvent::Failed {
+                    link,
+                    failure,
+                    proposed,
+                    now_ms,
+                });
+                self.report_failed(link, failure, proposed, punch, now_ms);
+            }
+            WireIn::Probed {
                 link,
-                failure,
-                proposed,
-                now_ms,
-            }),
+                class,
+                evidence,
+                predicted,
+                birthday,
+            } => self.report_probed(link, class, evidence, predicted, birthday),
             WireIn::Down { link } => {
                 self.feed(DirectEvent::Down { link, now_ms });
+                self.report_down(link, now_ms);
                 let part_size = self.layer.part_size(link);
                 let profile = self.layer.link_profile(link);
                 self.notice(DirectNotice::Reprofile {
@@ -482,6 +564,16 @@ impl DirectWireTask {
                 destination,
             } => {
                 let path = destination.map_or(PathKind::Unknown, |d| self.layer.path_of(link, d));
+                self.tracks.insert(
+                    link,
+                    Track {
+                        peer: Some(peer.clone()),
+                        path,
+                        started: None,
+                        up_since: None,
+                        retired: None,
+                    },
+                );
                 self.feed(DirectEvent::LinkAttributed {
                     link,
                     peer,
@@ -490,7 +582,11 @@ impl DirectWireTask {
                     now_ms,
                 });
             }
-            WireIn::Closed { link } => self.feed(DirectEvent::LinkClosed { link, now_ms }),
+            WireIn::Closed { link } => {
+                self.report_closed(link, now_ms);
+                self.feed(DirectEvent::LinkClosed { link, now_ms });
+                self.tracks.remove(&link);
+            }
             WireIn::Standing { peer, answer } => self.feed(DirectEvent::Standing {
                 peer,
                 answer,
@@ -503,6 +599,135 @@ impl DirectWireTask {
                 self.feed(DirectEvent::ProposeRefused { link, now_ms });
             }
             WireIn::Stalled { link } => self.feed(DirectEvent::StalledDirect { link, now_ms }),
+        }
+    }
+
+    /// An upgrade began on `link`: this node proposed it, or accepted the
+    /// peer's.
+    fn report_begun(&mut self, link: LinkHandle, by_us: bool) {
+        let now_ms = self.clock.now_ms();
+        let Some(t) = self.tracks.get_mut(&link) else {
+            return;
+        };
+        t.started = Some((now_ms, by_us));
+        let attempt = t.peer.as_ref().map_or(0, |p| self.core.attempts(p));
+        self.emit(
+            link,
+            PathEventKind::DirectProposed {
+                proposed_by_us: by_us,
+                attempt: attempt.saturating_add(1),
+            },
+        );
+    }
+
+    fn report_probed(
+        &self,
+        link: LinkHandle,
+        class: &'static str,
+        evidence: &'static str,
+        predicted: u8,
+        birthday: bool,
+    ) {
+        self.emit(
+            link,
+            PathEventKind::NatProbed {
+                class,
+                evidence,
+                predicted,
+                birthday,
+            },
+        );
+    }
+
+    fn report_up(&mut self, link: LinkHandle, proposed: bool, punch: PunchStats, now_ms: u64) {
+        if let Some(t) = self.tracks.get_mut(&link) {
+            let took_ms = t
+                .started
+                .take()
+                .map_or(0, |(at, _)| now_ms.saturating_sub(at));
+            t.up_since = Some(now_ms);
+            t.retired = None;
+            self.emit(
+                link,
+                PathEventKind::DirectUp {
+                    proposed_by_us: proposed,
+                    took_ms,
+                    knocks: punch.knocks,
+                    sprayed_ports: punch.sprayed_ports,
+                    birthday_sockets: punch.birthday_sockets,
+                },
+            );
+        }
+    }
+
+    fn report_failed(
+        &mut self,
+        link: LinkHandle,
+        failure: crate::mesh::link::DirectFailure,
+        proposed: bool,
+        punch: PunchStats,
+        now_ms: u64,
+    ) {
+        if let Some(t) = self.tracks.get_mut(&link) {
+            t.started = None;
+            let peer = t.peer.clone();
+            let (attempt, retry_in_ms) = peer.as_ref().map_or((0, None), |p| {
+                let retry = match self.core.state(p) {
+                    Some(PeerDirect::BackingOff { until_ms }) => {
+                        Some(until_ms.saturating_sub(now_ms))
+                    }
+                    _ => None,
+                };
+                (self.core.attempts(p), retry)
+            });
+            self.emit(
+                link,
+                PathEventKind::DirectFailed {
+                    failure: failure.token(),
+                    reject_reason: match failure {
+                        crate::mesh::link::DirectFailure::Rejected(b) => Some(b),
+                        _ => None,
+                    },
+                    proposed_by_us: proposed,
+                    attempt,
+                    retry_in_ms,
+                    knocks: punch.knocks,
+                    sprayed_ports: punch.sprayed_ports,
+                    birthday_sockets: punch.birthday_sockets,
+                },
+            );
+        }
+    }
+
+    fn report_down(&mut self, link: LinkHandle, now_ms: u64) {
+        if let Some(t) = self.tracks.get_mut(&link) {
+            if let Some(since) = t.up_since.take() {
+                let back_on = t.path;
+                let cause = t.retired.take().unwrap_or("lost");
+                self.emit(
+                    link,
+                    PathEventKind::DirectDown {
+                        up_for_ms: now_ms.saturating_sub(since),
+                        back_on,
+                        cause,
+                    },
+                );
+            }
+        }
+    }
+
+    fn report_closed(&mut self, link: LinkHandle, now_ms: u64) {
+        if let Some(t) = self.tracks.get(&link) {
+            if let Some(since) = t.up_since {
+                self.emit(
+                    link,
+                    PathEventKind::DirectDown {
+                        up_for_ms: now_ms.saturating_sub(since),
+                        back_on: PathKind::Unknown,
+                        cause: "link_closed",
+                    },
+                );
+            }
         }
     }
 
@@ -539,6 +764,7 @@ impl DirectWireTask {
             }
             DirectAction::Guard { link, on } => self.layer.set_upgrade_guard(link, on),
             DirectAction::Propose { link } => {
+                self.report_begun(link, true);
                 let layer = Arc::clone(&self.layer);
                 let tx = self.tx.clone();
                 let count = Arc::clone(&self.count);
@@ -551,6 +777,9 @@ impl DirectWireTask {
                 });
             }
             DirectAction::Answer { link, verdict } => {
+                if verdict == Verdict::Accept {
+                    self.report_begun(link, false);
+                }
                 let answer = match verdict {
                     Verdict::Accept => DirectAnswer::Accept,
                     Verdict::Reject => DirectAnswer::Reject,
@@ -581,6 +810,9 @@ impl DirectWireTask {
             }
             DirectAction::Retire { link, token } => {
                 (self.count)(token);
+                if let Some(t) = self.tracks.get_mut(&link) {
+                    t.retired = Some(retire_cause(token));
+                }
                 let layer = Arc::clone(&self.layer);
                 let count = Arc::clone(&self.count);
                 self.jobs.spawn(async move {
@@ -590,11 +822,26 @@ impl DirectWireTask {
                 });
             }
             DirectAction::PathIs { link, path } => {
+                if let Some(t) = self.tracks.get_mut(&link) {
+                    let from = std::mem::replace(&mut t.path, path);
+                    if from != path {
+                        self.emit(link, PathEventKind::PathChanged { from, to: path });
+                    }
+                }
                 self.notice(DirectNotice::PathIs { link, path });
             }
             DirectAction::Count { token } => (self.count)(token),
             DirectAction::WakeAt { now_ms } => self.wake = Some(now_ms),
         }
+    }
+}
+
+/// The path event's cause for a core retire token.
+fn retire_cause(token: &'static str) -> &'static str {
+    match token {
+        crate::mesh::direct::RETIRED_STALLED => "retired_stalled",
+        crate::mesh::direct::RETIRED_NO_STANDING => "retired_no_standing",
+        _ => "retired",
     }
 }
 

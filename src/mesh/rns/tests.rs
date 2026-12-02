@@ -381,6 +381,33 @@ async fn the_egress_hooks_set_a_rate_and_read_the_queue_age() {
     assert_eq!(n.egress_age_ms(), None, "unpaced again");
 }
 
+/// The layer reports a live link's round trip from leviculum's own figures
+/// (the smoothed RTT of delivery proofs, else the handshake's) and its queue
+/// delay (the learned RTT less the path's floor); a link it does not hold
+/// reads `None` for both. On loopback the round trip is milliseconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_link_layer_reports_the_leviculum_links_rtt() {
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    // Traffic both ways, so delivery proofs have come back.
+    p.a.send(la, vec![1; 64]).await.expect("send");
+    p.b.send(lb, vec![2; 64]).await.expect("send");
+    until("a round trip is read at both ends", || {
+        p.a.rtt_ms(la).is_some() && p.b.rtt_ms(lb).is_some()
+    })
+    .await;
+    for rtt in [p.a.rtt_ms(la).unwrap(), p.b.rtt_ms(lb).unwrap()] {
+        assert!(rtt < 5_000, "a loopback round trip, in ms: {rtt}");
+    }
+    let q =
+        p.a.queue_age_ms(la)
+            .expect("a held link reads a queue delay");
+    assert!(q < 5_000, "no standing queue on an idle loopback: {q}");
+    let gone = LinkHandle(u64::MAX - 1);
+    assert_eq!(p.a.rtt_ms(gone), None);
+    assert_eq!(p.a.queue_age_ms(gone), None);
+}
+
 /// `path_of`: a dialled neighbour over a shared interface is not forwarded or
 /// direct, and an unknown link or peer reads Unknown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
