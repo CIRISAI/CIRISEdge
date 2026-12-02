@@ -43,12 +43,13 @@ pub enum Lane {
     Bulk,
 }
 
-/// The lane a statement of `family` rides toward a peer, given whether a bulk
-/// link is up to it. The kernel decides what is bulk (by family; the size rule
-/// is applied where the size is known, at the send).
+/// The lane a statement of `family` and encoded length `size` rides toward a
+/// peer, given whether a bulk link is up to it. The kernel decides what is
+/// bulk: a family on its list, or a row over 64 KiB by its encoded length.
 #[must_use]
-pub fn lane_for(family: &str, bulk_up: bool) -> Lane {
-    if bulk_up && row_plane(family, 0, LinkShaping::Offering) == Ok(RowPlane::Bulk) {
+pub fn lane_for(family: &str, size: usize, bulk_up: bool) -> Lane {
+    let whole = u64::try_from(size).unwrap_or(u64::MAX);
+    if bulk_up && row_plane(family, whole, LinkShaping::Offering) == Ok(RowPlane::Bulk) {
         Lane::Bulk
     } else {
         Lane::Identity
@@ -149,8 +150,8 @@ impl BulkBook {
 
     /// The lane of a statement of `family` toward `peer` now.
     #[must_use]
-    pub fn lane_of(&self, peer: &PeerRef, family: &str) -> Lane {
-        lane_for(family, self.is_up(peer))
+    pub fn lane_of(&self, peer: &PeerRef, family: &str, size: usize) -> Lane {
+        lane_for(family, size, self.is_up(peer))
     }
 }
 
@@ -173,15 +174,27 @@ mod tests {
             ("key:record", false),
             ("scores:other", false),
         ] {
-            assert_eq!(book.lane_of(&p, family), Lane::Identity, "{family} down");
+            assert_eq!(book.lane_of(&p, family, 0), Lane::Identity, "{family} down");
             book.set_up(&p, true);
             assert_eq!(
-                book.lane_of(&p, family),
+                book.lane_of(&p, family, 0),
                 if bulk { Lane::Bulk } else { Lane::Identity },
                 "{family} up"
             );
             book.set_up(&p, false);
         }
+    }
+
+    /// Would catch a large non-file row advertised by the identity session:
+    /// with a bulk link up, a row over 64 KiB by its encoded length is the
+    /// bulk lane's whatever its family; at 64 KiB it is not.
+    #[test]
+    fn a_large_row_of_any_family_is_the_bulk_lane_while_a_bulk_link_is_up() {
+        let big = usize::try_from(crate::store_port::plane::LARGE_ROW_BYTES).unwrap() + 1;
+        let at = big - 1;
+        assert_eq!(lane_for("scores:other", big, true), Lane::Bulk);
+        assert_eq!(lane_for("scores:other", at, true), Lane::Identity);
+        assert_eq!(lane_for("scores:other", big, false), Lane::Identity);
     }
 
     /// The agreement is per peer, bounded, and forgotten with the peer.

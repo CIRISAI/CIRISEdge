@@ -1978,11 +1978,14 @@ async fn node_a_row_over_the_shaped_only_limit_is_refused_by_name_and_the_sessio
 }
 
 /// Would catch a pair with no bulk link that treats files other than as a
-/// 47.0.0 pair does (CC 5.3): with the plane rule on and no bulk link a small
-/// file row rides the shaped link, and a file over 64 KiB, which never crosses
-/// a shaped link, is refused by name and not sent.
+/// 47.0.0 pair does (CC 5.3, kernel 0.6.7): with the plane rule on and no bulk
+/// link a file's row rides the shaped link like any row, and a row over
+/// 64 KiB by its encoded length is refused by the plane rule's name and not
+/// sent (a file's row carries no bytes over 16 KiB, so it is never that large;
+/// its bytes are refused where they are fetched).
 #[tokio::test]
-async fn node_with_no_bulk_link_a_small_file_rides_shaped_and_a_large_one_is_refused_by_name() {
+async fn node_with_no_bulk_link_a_small_file_rides_shaped_and_a_row_over_64_kib_is_refused_by_name()
+{
     let (a, b, ma, mb) = row_facts_pair(false, true).await;
     let small = b"file-row-bytes".to_vec();
     let large = format!("file-large-{}", "x".repeat(70_000)).into_bytes();
@@ -1998,7 +2001,7 @@ async fn node_with_no_bulk_link_a_small_file_rides_shaped_and_a_large_one_is_ref
     .await;
     eventually("the large one is refused by name", || async {
         ma.refusal_totals()
-            .get("mesh_shape_file_too_large")
+            .get("mesh_plane_refused_no_bulk_link")
             .copied()
             .unwrap_or(0)
             >= 1
@@ -2006,8 +2009,9 @@ async fn node_with_no_bulk_link_a_small_file_rides_shaped_and_a_large_one_is_ref
     .await;
     assert!(
         !holds(&b, &large).await,
-        "a large file never crosses shaped"
+        "a row over 64 KiB never crosses shaped"
     );
+    assert_eq!(refused(&ma, "mesh_shape_file_too_large"), 0);
     assert_eq!(
         ma.refusal_totals()
             .get("mesh_wire_shape_needs_unshaped_link")
@@ -2133,6 +2137,41 @@ async fn node_a_file_row_rides_the_bulk_link_end_to_end() {
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+/// Would catch a large row of a family the kernel does not list advertised by
+/// the identity session: between two offering nodes with a bulk link up, a
+/// non-file row over 64 KiB by its encoded length (the feed item's `size`)
+/// goes to the bulk session, arrives, and is counted as served on the bulk
+/// link; nothing is refused.
+#[tokio::test]
+async fn node_a_large_non_file_row_rides_the_bulk_session_between_an_offering_pair() {
+    let (a, b, ma, mb) = bulk_pair(true, true, false, true, false).await;
+    eventually_dumping(
+        "the bulk link is up at both ends",
+        &[&ma, &mb],
+        &[&a, &b],
+        || async {
+            totals(&ma, "mesh_bulk_repl_started") >= 1 && totals(&mb, "mesh_bulk_repl_started") >= 1
+        },
+    )
+    .await;
+    let row = format!("scores-large-{}", "w".repeat(70_000)).into_bytes();
+    let (id, _) = a.store.ids_for(&row).unwrap();
+    a.store.set_family_of_statement(id, "scores:test");
+    put(&a, &ma, &row).await;
+    eventually_dumping("b holds the large row", &[&ma, &mb], &[&a, &b], || async {
+        holds(&b, &row).await
+    })
+    .await;
+    assert!(
+        totals(&ma, "mesh_bulk_row_served") >= 1,
+        "served on the bulk link"
+    );
+    assert_eq!(refused(&ma, "mesh_plane_refused_no_bulk_link"), 0);
+    assert_eq!(refused(&ma, "mesh_wire_shape_needs_unshaped_link"), 0);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
 /// Would catch a lost or doubled row when the bulk link drops: the link is
 /// closed while file rows cross; every row ends up held at B exactly once
 /// (the identity session carries what the bulk session had not, and the bulk
@@ -2214,8 +2253,8 @@ async fn node_a_shaped_only_pair_never_opens_a_bulk_session() {
 /// Would catch a 47.0.0 peer broken by a newer one (CC 5.3): B speaks only v1
 /// (it has no bulk statement handler), so A's statement is declined by name,
 /// no plane-1 link opens, nothing is sent on one, the shaped link keeps
-/// working, a small file row rides it as it did, and a large file toward B is
-/// refused by name and not sent.
+/// working, a small file row rides it as it did, and a row over 64 KiB toward
+/// B is refused by the plane rule's name and not sent.
 #[tokio::test]
 async fn node_a_v1_only_peer_keeps_its_shaped_link_and_gets_no_bulk_rows() {
     let (a, b, ma, mb) = bulk_pair(true, false, false, true, false).await;
@@ -2239,10 +2278,10 @@ async fn node_a_v1_only_peer_keeps_its_shaped_link_and_gets_no_bulk_rows() {
     )
     .await;
     eventually_dumping(
-        "the large file is refused by name",
+        "the large row is refused by name",
         &[&ma, &mb],
         &[&a, &b],
-        || async { refused(&ma, "mesh_shape_file_too_large") >= 1 },
+        || async { refused(&ma, "mesh_plane_refused_no_bulk_link") >= 1 },
     )
     .await;
     assert!(!holds(&b, &large).await);
@@ -2490,12 +2529,13 @@ async fn node_a_shaped_only_node_refuses_the_bulk_statement_by_name_and_the_link
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
-/// Would catch a file row that crosses a shaped link with a shaped-only end
-/// over the shaped tier's 16 KiB bound, or one that is dropped without a name:
-/// from either end a file row over 16 KiB is refused `mesh_shape_file_too_large`
-/// (a small one crosses, rows being the shaped tier's only carriage).
+/// Would catch a file's ROW refused on a shaped link by its file's size
+/// (kernel 0.6.7): toward or from a shaped-only end a file's row crosses as any
+/// row does, whatever the file, and nothing is refused
+/// `mesh_shape_file_too_large` (only the bytes of a file over 16 KiB are, where
+/// they are fetched: the blob tests).
 #[tokio::test]
-async fn node_a_file_row_over_16_kib_toward_or_from_a_shaped_only_end_is_refused_by_name() {
+async fn node_a_file_row_crosses_a_shaped_only_link_as_a_row_whatever_the_file() {
     let (a, b, ma, mb) = bulk_pair(true, true, true, true, false).await;
     let small = |who: &str| format!("file-small-{who}-{}", "s".repeat(10_000)).into_bytes();
     let large = |who: &str| format!("file-large-{who}-{}", "l".repeat(20_000)).into_bytes();
@@ -2510,27 +2550,26 @@ async fn node_a_file_row_over_16_kib_toward_or_from_a_shaped_only_end_is_refused
     }
     put(&a, &ma, &small("a")).await;
     put(&b, &mb, &small("b")).await;
-    eventually("the small files cross as rows", || async {
-        holds(&b, &small("a")).await && holds(&a, &small("b")).await
-    })
-    .await;
     put(&a, &ma, &large("a")).await;
     put(&b, &mb, &large("b")).await;
-    eventually("both refuse a large file row by name", || async {
-        refused(&ma, "mesh_shape_file_too_large") >= 1
-            && refused(&mb, "mesh_shape_file_too_large") >= 1
+    eventually("every file row crosses as a row", || async {
+        holds(&b, &small("a")).await
+            && holds(&a, &small("b")).await
+            && holds(&b, &large("a")).await
+            && holds(&a, &large("b")).await
     })
     .await;
-    assert!(!holds(&b, &large("a")).await && !holds(&a, &large("b")).await);
+    assert_eq!(refused(&ma, "mesh_shape_file_too_large"), 0);
+    assert_eq!(refused(&mb, "mesh_shape_file_too_large"), 0);
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
-/// Would catch a file row over 16 KiB crossing a shaped link toward an
-/// offering peer that did not agree to BULK (a v1-only peer): refused
-/// `mesh_shape_file_too_large`, never sent shaped; a 12 KiB one crosses.
+/// Would catch a file row over 16 KiB refused toward an offering peer that did
+/// not agree to BULK (a v1-only peer) by its file's size (kernel 0.6.7): its row
+/// crosses the shaped link as any row does, a 12 KiB one too.
 #[tokio::test]
-async fn node_with_bulk_declined_a_20_kib_file_row_is_refused_by_name_and_a_12_kib_one_crosses() {
+async fn node_with_bulk_declined_a_20_kib_file_row_crosses_as_a_row() {
     let (a, b, ma, mb) = bulk_pair(true, false, false, true, false).await;
     eventually("a read the decline", || async {
         totals(&ma, "mesh_bulk_declined") >= 1
@@ -2544,15 +2583,11 @@ async fn node_with_bulk_declined_a_20_kib_file_row_is_refused_by_name_and_a_12_k
     }
     put(&a, &ma, &small).await;
     put(&a, &ma, &large).await;
-    eventually("the 12 KiB file row crosses the shaped link", || async {
-        holds(&b, &small).await
+    eventually("both file rows cross the shaped link", || async {
+        holds(&b, &small).await && holds(&b, &large).await
     })
     .await;
-    eventually("the 20 KiB one is refused by name", || async {
-        refused(&ma, "mesh_shape_file_too_large") >= 1
-    })
-    .await;
-    assert!(!holds(&b, &large).await);
+    assert_eq!(refused(&ma, "mesh_shape_file_too_large"), 0);
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }

@@ -238,6 +238,11 @@ impl Inner {
                     .get(&sid)
                     .cloned()
                     .unwrap_or_else(|| Arc::from("scores:test")),
+                size: self
+                    .rows
+                    .get(&rid)
+                    .and_then(|r| r.statements.iter().find(|(s, _)| *s == sid))
+                    .map_or(0, |(_, b)| b.len()),
             },
         );
     }

@@ -515,6 +515,7 @@ mod tests {
             size,
             scope: "community".into(),
             sealed: false,
+            bytes: None,
         }
     }
 

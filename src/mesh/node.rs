@@ -2221,7 +2221,7 @@ impl BlobHub for RuntimeHub {
     fn shaped_file_max(&self) -> Option<u64> {
         self.sh
             .own_shaped_only
-            .then_some(crate::mesh::shape::MAX_SHAPED_FILE_BYTES)
+            .then_some(crate::store_port::plane::SHAPED_FILE_MAX)
     }
 
     /// No bulk link will ever come up to `peer` on this link: this node is
@@ -3659,7 +3659,7 @@ fn spawn_session(
             let (book, p) = (Arc::clone(&sh2.bulk), peer.clone());
             dcfg.lane = Some(LanePolicy {
                 lane,
-                of: Arc::new(move |family| book.lane_of(&p, family)),
+                of: Arc::new(move |family, size| book.lane_of(&p, family, size)),
             });
             dcfg.lane_changed = Some(sh2.lane_tx.subscribe());
         }

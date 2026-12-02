@@ -1530,7 +1530,7 @@ impl BlobWireTask {
     /// (its size is known); if so it is ended by name.
     fn end_if_file_too_large(&mut self, row: RowId) -> bool {
         let big = self.hosts.get(&row).is_some_and(|h| {
-            h.progress.borrow().plain_len > crate::mesh::shape::MAX_SHAPED_FILE_BYTES
+            crate::store_port::plane::bytes_refused_on_shaped(h.progress.borrow().plain_len)
         });
         if big {
             self.end_file_too_large(row);

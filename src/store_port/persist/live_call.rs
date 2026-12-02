@@ -328,6 +328,7 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
         &pen,
         ProduceAddress::Digest(&digest),
         bytes.len() as u64,
+        Some(&bytes),
         &body,
         &facts,
     )

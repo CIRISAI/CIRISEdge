@@ -16,6 +16,10 @@ pub const SHAPED_FRAME_LIMIT: u64 = 65_600;
 /// kernel's constant).
 pub const SHAPED_FILE_MAX: u64 = kp::SHAPED_FILE_MAX_BYTES;
 
+/// A row over this many bytes, by its encoded length, rides the bulk plane to
+/// an offering peer (the kernel's constant).
+pub const LARGE_ROW_BYTES: u64 = kp::LARGE_ROW_BYTES;
+
 /// Whether `family` is a file family (`file:{version}`): the kernel's word.
 #[must_use]
 pub fn is_file_family(family: &str) -> bool {
@@ -61,7 +65,8 @@ pub enum RowPlane {
 /// A row the link cannot carry, by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaneRefusal {
-    /// A file over 64 KiB by its whole size, on a shaped-only link.
+    /// The bytes of a file over 16 KiB by its declared whole size, fetched on
+    /// a shaped-only link (the file's row is not refused).
     TooLarge,
     /// Another row over the link's frame limit, on a shaped-only link.
     ShapedFrameLimit,
@@ -108,4 +113,33 @@ pub fn row_plane(
         Err(kp::Refusal::TooLarge) => Err(PlaneRefusal::TooLarge),
         Err(kp::Refusal::ShapedFrameLimit) => Err(PlaneRefusal::ShapedFrameLimit),
     }
+}
+
+/// The link the FETCH of a file's (or a stream's) bytes rides, `size` being
+/// the file's DECLARED whole size, never an encoded length. On a shaped-only
+/// link more than 16 KiB is refused ([`PlaneRefusal::TooLarge`]); an offering
+/// pair's fetch rides the bulk link; with no shaping, the one link. The kernel
+/// decides.
+///
+/// # Errors
+/// [`PlaneRefusal::TooLarge`].
+pub fn bytes_plane(size: u64, link: LinkShaping) -> Result<RowPlane, PlaneRefusal> {
+    let shaping = match link {
+        LinkShaping::None => kp::LinkShaping::None,
+        LinkShaping::Offering => kp::LinkShaping::Offering,
+        LinkShaping::ShapedOnly { frame_limit } => kp::LinkShaping::ShapedOnly { frame_limit },
+    };
+    match kp::plane_bytes(size, shaping) {
+        Ok(kp::Plane::Row) => Ok(RowPlane::Row),
+        Ok(kp::Plane::Bulk) => Ok(RowPlane::Bulk),
+        Ok(kp::Plane::Single) => Ok(RowPlane::Single),
+        Err(_) => Err(PlaneRefusal::TooLarge),
+    }
+}
+
+/// Whether the bytes of a file of declared size `size` may not be fetched over
+/// a shaped link (the kernel's `plane_bytes` on a shaped-only link).
+#[must_use]
+pub fn bytes_refused_on_shaped(size: u64) -> bool {
+    bytes_plane(size, LinkShaping::shaped_only()).is_err()
 }

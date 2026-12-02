@@ -497,6 +497,9 @@ pub struct FeedItem {
     /// `file:v1`, ...). Edge never reads it off the row; it is the store's
     /// answer, and the plane rule (the kernel's) is asked about it.
     pub family: Arc<str>,
+    /// The statement's encoded length in bytes: a row over
+    /// [`plane::LARGE_ROW_BYTES`] rides the bulk plane to an offering peer.
+    pub size: usize,
 }
 
 /// The id of an object: exactly 32 bytes. An object is a group of statements
