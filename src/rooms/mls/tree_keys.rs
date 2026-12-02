@@ -9,8 +9,8 @@
 //! (`derive_hpke_keypair`). This test replays Verify's independent known answers
 //! (`vectors/mls_xwing_derive_keypair_v1.json`) through that exact path.
 //!
-//! Vendored from CIRISVerify branch `verify-23.12`, commit
-//! `127d3b061e5b3afb8e3e7fd132ffc8780dd0ed90`, path
+//! Vendored from CIRISVerify tag `v23.12.0` (f146f9d0e266edfa2294a509313afbed464834a9;
+//! the file is unchanged since 127d3b061e5b3afb8e3e7fd132ffc8780dd0ed90), path
 //! `src/ciris-verify-core/tests/vectors/edition2/room/mls_xwing_derive_keypair_v1.json`.
 //! A difference is a fleet-wide MLS break: nothing in the fork is changed here.
 
@@ -57,7 +57,7 @@ mod tests {
     }
 
     #[test]
-    fn the_vendored_derive_key_pair_vectors_are_verifys_file() {
+    fn the_vendored_derive_key_pair_vectors_are_verifys_v23_12_0_file() {
         assert_eq!(hex::encode(Sha256::digest(FILE.as_bytes())), FILE_SHA256);
     }
 
