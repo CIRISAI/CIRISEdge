@@ -1,7 +1,7 @@
 //! CC 3.3.6.2 — **the onion hop key**: its shape, its use-time check, and this
 //! node's own hop key in custody.
 //!
-//! **Shape.** A hop key is one X-Wing draft-06 public key, `pk_M ‖ pk_X`,
+//! **Shape.** A hop key is one X-Wing public key (draft-connolly-cfrg-xwing-kem revision 11; libcrux names the algorithm `XWingKemDraft06`; `06` in `onion_xwing06...` is the identifier's name), `pk_M ‖ pk_X`,
 //! 1,216 bytes, carried whole on the node's route row as
 //! `onion_hop_xwing_pubkey` ([`HOP_KEY_MEMBER`]). This module never parses or
 //! builds a row: a peer's hop key reaches the tier as bytes from the store
