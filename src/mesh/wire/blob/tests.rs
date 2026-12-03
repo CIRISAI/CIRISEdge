@@ -52,6 +52,8 @@ struct Node {
     egress: Arc<MemEgress>,
     gate: Arc<PieceGate>,
     counts: Arc<Mutex<Vec<&'static str>>>,
+    /// The pacer's completion channel: a test reports a drop through it.
+    done_tx: mpsc::Sender<crate::mesh::pace::PaceDone>,
     _shutdown: watch::Sender<bool>,
 }
 
@@ -84,6 +86,17 @@ fn node_over(
     wire_store: Arc<dyn StorePort>,
     store: Arc<MemStore>,
 ) -> Node {
+    node_over_quiet(n, cfg, wire_store, store, None)
+}
+
+/// [`node_over`] whose task parks its timer while `quiet` is true.
+fn node_over_quiet(
+    n: u8,
+    cfg: BlobWireConfig,
+    wire_store: Arc<dyn StorePort>,
+    store: Arc<MemStore>,
+    quiet: Option<watch::Receiver<bool>>,
+) -> Node {
     let egress = MemEgress::new();
     let gate = PieceGate::new();
     let (done_tx, done_rx) = mpsc::channel(256);
@@ -91,7 +104,7 @@ fn node_over(
         egress.clone(),
         egress.clone(),
         Some(Arc::clone(&gate)),
-        Some(done_tx),
+        Some(done_tx.clone()),
     );
     tokio::spawn(pacer_task.run());
     let hub = Arc::new(Hub {
@@ -115,6 +128,10 @@ fn node_over(
         shutdown_rx,
         me.clone(),
     );
+    let mut task = task;
+    if let Some(q) = quiet {
+        task.set_quiet(q);
+    }
     tokio::spawn(task.run());
     Node {
         peer: me,
@@ -125,6 +142,7 @@ fn node_over(
         egress,
         gate,
         counts,
+        done_tx,
         _shutdown: shutdown_tx,
     }
 }
@@ -870,12 +888,31 @@ async fn a_pull_on_two_real_adapters_with_no_holder_list_lands_the_bytes() {
     use crate::store_port::persist::live_blobs::{adopt_bytes, file_row_in, room_fixture};
     use crate::store_port::persist::live_tests::open_composite_pub;
     let r = room_fixture(0xb9).await;
-    let bytes: Vec<u8> = (0..5000u32)
+    // Over 16 KiB: a smaller file has no blob (its bytes ride in its row).
+    let bytes: Vec<u8> = (0..20_000u32)
         .map(|i| u8::try_from(i % 251).unwrap())
         .collect();
     let (_st, frow) = file_row_in(&r, &bytes).await;
     adopt_bytes(&r.live.store, &frow, &bytes).await;
     let id = BlobId(<sha2::Sha256 as sha2::Digest>::digest(&bytes).into());
+    // A holds the bytes, so it signs its own `here`; the receipt travels with
+    // the rows, and B takes a blob only from a sender whose `here` it holds.
+    let crate::store_port::OwnReceipt::Draft(draft) = r
+        .live
+        .store
+        .own_blob_receipt(&frow, &id, crate::store_port::ReceiptState::Here)
+        .await
+        .expect("a draft")
+    else {
+        panic!("a public room's receipt is the node key's");
+    };
+    let receipt = r
+        .live
+        .store
+        .sign_blob_receipt(&draft)
+        .await
+        .expect("signed");
+    r.live.store.put(receipt, None).await.expect("put");
 
     // B: a second engine on the same key; A's statements reach it by `apply`.
     let (b_live, _) = open_composite_pub(0xb9).await;
@@ -962,6 +999,60 @@ async fn closing_a_peers_newest_link_leaves_the_peer_linked_by_the_older_one() {
     stop.store(true, Ordering::Relaxed);
 }
 
+/// REGRESSION GUARD, not a reproduction of the live cause (which is unproven).
+/// The duplicate-link race: the two ends close different links. A has already
+/// dropped link 22 (its loser) while B still believes in it and sends its want
+/// there; B hears of the close later. Nothing is lost silently: A names what it
+/// could not do with the want, and once B learns, the pull moves to the
+/// survivor and completes.
+#[tokio::test(start_paused = true)]
+async fn a_duplicate_link_closed_at_one_end_first_loses_nothing_silently() {
+    let (a, b, _c, chunks, ids, stop) = trio(&[1, 2]);
+    hold(&a, &chunks, &[1, 2]);
+    let (_x1, _to_a) = connect(&b, &a, (10, 20), &stop);
+    let (_x2, _to_a2) = connect(&b, &a, (12, 22), &stop);
+    a.wire.link_down(LinkHandle(22), b.peer.clone());
+    pass(100).await;
+    let pull = b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(
+        a.count(LINK_UNKNOWN) >= 1,
+        "A said nothing about the want it could not serve"
+    );
+    // B hears of the close.
+    b.wire.link_down(LinkHandle(12), a.peer.clone());
+    let end = within(120, pull.done()).await.expect("ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    let mut held = b.store.held_blobs();
+    held.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(held, want);
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// A piece the pacer did not send is counted by name, whatever the reason.
+/// Before: a dropped piece was taken for a sent one with no count at all.
+#[tokio::test(start_paused = true)]
+async fn a_piece_the_pacer_drops_is_counted_by_name() {
+    let a = node(1, BlobWireConfig::default());
+    a.done_tx
+        .send(crate::mesh::pace::PaceDone::Dropped {
+            ticket: 77,
+            why: crate::mesh::pace::PACE_STALE,
+        })
+        .await
+        .expect("sent");
+    pass(100).await;
+    assert_eq!(a.count(PIECE_DROPPED), 1);
+    a.done_tx
+        .send(crate::mesh::pace::PaceDone::Sent { ticket: 78 })
+        .await
+        .expect("sent");
+    pass(100).await;
+    assert_eq!(a.count(PIECE_DROPPED), 1, "a sent piece is not a drop");
+}
+
 /// The first scan's answer for the peer is a wait that is not "in the
 /// audience"; later the store's answer changes with no link and no store
 /// wake. The pull's own retry finds the peer: the scan repeats at least every
@@ -1017,4 +1108,680 @@ fn the_real_adapters_not_held_wait_is_a_candidate() {
         holders_of_answers(&[(peer(1), real)]),
         Holders::Peers(vec![peer(1)])
     );
+}
+
+// ---------------------------------------------------------------- the receipt gates
+
+use crate::store_port::{BlobVerdict, BlobWait, ReceiptState};
+
+/// One blob over the in-row bound (16,385 bytes), so it is a blob.
+const BIG: usize = 16_385;
+
+/// Two nodes whose stores answer the gates as the Kernel's do and plan a file
+/// of at most 16 KiB as `bytes_in_row`, as the real adapter does.
+fn gated_world() -> World {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    for n in [&w.a, &w.b] {
+        n.store.set_blob_gates(true);
+        n.store.set_in_row_plans(true);
+    }
+    w
+}
+
+/// B holds A's `here` for `id`, as if the receipt row had reached it.
+async fn b_holds_a_receipt(w: &World, id: &BlobId) {
+    let st = MemStore::receipt_statement(id, ReceiptState::Here);
+    let _ = w.b.store.apply(&w.a.peer, st, row(0xee)).await;
+    assert!(w.b.store.sender_receipt_held(&w.a.peer, id));
+}
+
+/// The sender's gate waits on the node's own receipt: the node signs its own
+/// `here`, the asker is told to come back, and the bytes move once the
+/// receipt is held. Catches an offer that goes before the receipt, and a wait
+/// that is read as a refusal.
+#[tokio::test(start_paused = true)]
+async fn an_offer_waits_for_the_nodes_own_receipt() {
+    let w = gated_world();
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    b_holds_a_receipt(&w, &ids[0]).await;
+    assert!(
+        !w.a.store.own_receipt_held(&ids[0]),
+        "A has signed nothing yet"
+    );
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(120, pull.done()).await.expect("ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert!(
+        w.a.count(GATE_WAITED) >= 1,
+        "the first offer waited: {:?}",
+        w.a.counts.lock().unwrap()
+    );
+    assert_eq!(
+        w.a.store.receipts_signed(),
+        vec![(ids[0], ReceiptState::Here)],
+        "A signed its own here"
+    );
+    assert!(w.a.store.own_receipt_held(&ids[0]), "and put it");
+    assert!(w.a.count(GATE_GO) >= 1, "then the offer went");
+    assert_eq!(w.a.count(RECEIPT_HERE_SIGNED), 1);
+    assert_eq!(w.b.store.held_blobs(), ids);
+}
+
+/// The receiver's gate: a sender whose `here` it does not hold is refused by
+/// name, nothing is asked of it and nothing is held. Catches a pull that
+/// sends a want to a holder with no receipt.
+#[tokio::test(start_paused = true)]
+async fn a_pull_from_a_sender_without_a_receipt_is_pending_then_expires_by_name() {
+    let w = gated_world();
+    let chunks = data(1, BIG);
+    seed(&w, row(1), &chunks);
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    pass(500).await;
+    assert_eq!(*pull.end.borrow(), None, "pending, not ended");
+    assert_eq!(w.b.count(RECEIPT_PENDING), 1);
+    assert!(w.b.store.held_blobs().is_empty(), "nothing is held");
+    assert!(w.a.egress.sent().is_empty(), "no byte moved");
+    // No store activity at all: the deadline's own timer ends it.
+    pass(RECEIPT_PENDING_DEADLINE_MS + 1_000).await;
+    let end = within(60, pull.done()).await.expect("ended");
+    assert_eq!(end, PullEnd::Refused(RefusalName::new("sender_no_receipt")));
+    assert_eq!(w.b.count(RECEIPT_EXPIRED), 1);
+    assert_eq!(w.a.store.offer_asks(), 0, "no want was even sent");
+}
+
+/// A pull begun before the sender's receipt completes once it arrives; the
+/// bytes were never asked for, so none were kept meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_pull_started_before_the_receipt_completes_when_it_arrives() {
+    let w = gated_world();
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    pass(2_000).await;
+    assert!(w.b.store.held_blobs().is_empty(), "no byte kept meanwhile");
+    assert!(w.a.egress.sent().is_empty());
+    b_holds_a_receipt(&w, &ids[0]).await;
+    w.b.wire.store_changed();
+    let end = within(120, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert!(w.b.count(RECEIPT_REASKED) >= 1);
+    assert_eq!(w.b.count(RECEIPT_EXPIRED), 0);
+}
+
+/// The receipt lands while the receive gate's ask is still out: the answer
+/// that comes back was computed before it landed, so it says pending, and the
+/// store's mark moved while the ask was out. The mark is the event that wakes
+/// a pending pull; it must not be lost to the ask in flight, and no timer
+/// stands in for it.
+#[tokio::test(start_paused = true)]
+async fn a_receipt_that_lands_while_the_gate_ask_is_out_still_wakes_the_pull() {
+    let w = gated_world();
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    w.b.store.hold_receive_answers();
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    // The ask has been computed (no receipt yet: pending) and is held.
+    pass(100).await;
+    assert_eq!(w.b.store.receive_asks(), 1);
+    // The receipt lands and the mark moves while the answer is out.
+    b_holds_a_receipt(&w, &ids[0]).await;
+    w.b.wire.store_changed();
+    pass(100).await;
+    w.b.store.release_receive_answers();
+    // No further event follows. The answer that came back was stale, so the
+    // want is asked again at once, not on some later wake.
+    pass(100).await;
+    assert!(
+        w.b.store.receive_asks() >= 2,
+        "the stale answer was not asked again: {} asks",
+        w.b.store.receive_asks()
+    );
+    let end = within(30, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(w.b.count(RECEIPT_EXPIRED), 0);
+}
+
+/// A blob nothing asked for is refused by name before the pull and again
+/// when the bytes arrive; the second refusal holds nothing.
+#[tokio::test(start_paused = true)]
+async fn an_unsolicited_blob_is_refused_by_name() {
+    // Before the pull.
+    let w = gated_world();
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    w.b.store.set_receive_script(
+        ids[0],
+        Some(vec![BlobVerdict::Refuse(RefusalName::new(
+            "unsolicited_blob",
+        ))]),
+    );
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(60, pull.done()).await.expect("ended");
+    assert_eq!(end, PullEnd::Refused(RefusalName::new("unsolicited_blob")));
+    assert!(w.a.egress.sent().is_empty());
+    assert_eq!(w.b.count(REFUSED_UNSOLICITED), 1);
+
+    // When the bytes arrive: the want went (go), the bytes came, the second
+    // ask refuses, and the store was never handed them.
+    let w = gated_world();
+    let ids = seed(&w, row(1), &chunks);
+    b_holds_a_receipt(&w, &ids[0]).await;
+    w.a.store
+        .set_offer_script(ids[0], Some(vec![BlobVerdict::Go]));
+    w.b.store.set_receive_script(
+        ids[0],
+        Some(vec![
+            BlobVerdict::Go,
+            BlobVerdict::Refuse(RefusalName::new("unsolicited_blob")),
+        ]),
+    );
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(60, pull.done()).await.expect("ended");
+    assert_eq!(end, PullEnd::Refused(RefusalName::new("unsolicited_blob")));
+    assert!(!w.a.egress.sent().is_empty(), "the bytes did come");
+    assert!(
+        w.b.store.receive_asks() >= 2,
+        "asked before and when they arrived"
+    );
+    assert!(w.b.store.held_blobs().is_empty(), "and nothing was held");
+    assert!(
+        w.b.store.receipts_signed().is_empty(),
+        "so no receipt either"
+    );
+}
+
+/// After the bytes verify the node signs its own `here` and puts it; in a
+/// private room the room key signs, which edge does not hold, so the host is
+/// told. Catches a transfer that leaves the receiver unable to offer in turn.
+#[tokio::test(start_paused = true)]
+async fn a_received_blob_is_followed_by_a_signed_here_receipt() {
+    let w = gated_world();
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    b_holds_a_receipt(&w, &ids[0]).await;
+    let puts_before = w.b.store.counters().puts;
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(120, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    pass(200).await;
+    assert_eq!(
+        w.b.store.receipts_signed(),
+        vec![(ids[0], ReceiptState::Here)]
+    );
+    assert!(w.b.store.own_receipt_held(&ids[0]), "the receipt was put");
+    assert_eq!(w.b.store.counters().puts, puts_before + 1);
+    assert_eq!(w.b.count(RECEIPT_HERE_SIGNED), 1);
+    assert_eq!(w.b.count(RECEIPT_TO_HOST), 0);
+
+    // A private room's file: the host is told and nothing is signed here.
+    let w = gated_world();
+    let ids = seed(&w, row(2), &chunks);
+    w.b.store.set_private_file(row(2));
+    b_holds_a_receipt(&w, &ids[0]).await;
+    let mut events = w.b.blobs.events().expect("the host's events");
+    let pull = w.b.blobs.pull(row(2), None).await.expect("started");
+    let end = within(120, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    let ev = within(10, events.recv())
+        .await
+        .expect("an event")
+        .expect("open");
+    assert_eq!(
+        ev,
+        BlobEvent::ReceiptToSign {
+            row: row(2),
+            sha: ids[0],
+            state: ReceiptState::Here
+        }
+    );
+    assert!(w.b.store.receipts_signed().is_empty());
+    assert_eq!(w.b.count(RECEIPT_TO_HOST), 1);
+    assert_eq!(w.b.count(RECEIPT_HERE_SIGNED), 0);
+}
+
+/// A blob whose bytes are cut (a held withdrawal) or evicted is followed by
+/// the node's `none`, so it stops offering what it no longer holds.
+#[tokio::test(start_paused = true)]
+async fn a_cut_blob_is_followed_by_a_none_receipt() {
+    for evict in [false, true] {
+        let w = gated_world();
+        let chunks = data(1, BIG);
+        let ids = seed(&w, row(1), &chunks);
+        b_holds_a_receipt(&w, &ids[0]).await;
+        let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+        let end = within(120, pull.done()).await.expect("ended");
+        assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+        pass(500).await;
+        assert!(w.b.store.own_receipt_held(&ids[0]));
+        if evict {
+            w.b.store.drop_blob(&ids[0]);
+        } else {
+            w.b.store.withdraw_blob_row(row(1));
+        }
+        w.b.wire.store_changed();
+        pass(500).await;
+        assert!(w.b.store.held_blobs().is_empty(), "the bytes are gone");
+        assert_eq!(
+            w.b.store.receipts_signed(),
+            vec![(ids[0], ReceiptState::Here), (ids[0], ReceiptState::None)],
+            "evict {evict}"
+        );
+        assert!(!w.b.store.own_receipt_held(&ids[0]), "the none was put");
+        assert_eq!(w.b.count(RECEIPT_NONE_SIGNED), 1);
+    }
+}
+
+/// A file of 16,384 bytes carries its bytes in its row: its plan answers
+/// `bytes_in_row`, the pull ends by that name, and neither gate is asked.
+#[tokio::test(start_paused = true)]
+async fn a_file_of_16384_bytes_is_never_pulled_as_a_blob() {
+    let w = gated_world();
+    let chunks = data(1, 16_384);
+    seed(&w, row(1), &chunks);
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(60, pull.done()).await.expect("ended");
+    assert_eq!(end, PullEnd::Refused(RefusalName::new("bytes_in_row")));
+    assert_eq!(
+        w.b.store.receive_asks(),
+        0,
+        "the receive gate was not asked"
+    );
+    assert_eq!(w.a.store.offer_asks(), 0, "nor the offer gate");
+    assert!(w.a.egress.sent().is_empty(), "no frame moved");
+    assert!(w.b.store.held_blobs().is_empty());
+    assert_eq!(w.b.count(BYTES_IN_ROW), 1);
+
+    // A serve ask for such a file is refused the same way, no gate asked.
+    let st = w.a.store.clone();
+    let id = BlobId(<sha2::Sha256 as sha2::Digest>::digest(&*chunks[0]).into());
+    let shaped = false;
+    let job = Job::Ask {
+        ask: 1,
+        peer: peer(2),
+        row: row(1),
+        id,
+        shaped,
+    };
+    let count: CountFn = Arc::new(|_| {});
+    let (host, _rx) = mpsc::channel(4);
+    let out = run_job(st.clone(), job, &count, &host).await;
+    assert!(
+        matches!(&out, BlobIn::ServeAnswer { may: MayServe::No(n), .. } if &*n.0 == "bytes_in_row"),
+        "{}",
+        match out {
+            BlobIn::ServeAnswer { may, .. } => format!("{may:?}"),
+            _ => "other".into(),
+        }
+    );
+    assert_eq!(st.offer_asks(), 0);
+}
+
+/// One byte over the bound is a blob: it is pulled on the unshaped (bulk)
+/// link, and the shaped link beside it carries no frame.
+#[tokio::test(start_paused = true)]
+async fn a_file_of_16385_bytes_is_pulled_on_the_bulk_link() {
+    let w = gated_world();
+    let chunks = data(1, 16_385);
+    let ids = seed(&w, row(1), &chunks);
+    b_holds_a_receipt(&w, &ids[0]).await;
+    // A shaped link to the same peer, up after the bulk one.
+    let shaped = LinkFacts {
+        shaped: true,
+        ..FACTS
+    };
+    w.b.wire.link_up(LinkHandle(9), w.a.peer.clone(), shaped);
+    pass(5).await;
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(120, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(w.b.store.held_blobs(), ids);
+    assert_eq!(w.b.count(ON_SHAPED_LINK), 0, "nothing was offered to it");
+    assert_eq!(w.b.count(SEND_FAILED), 0);
+    assert_eq!(w.b.count(BYTES_IN_ROW), 0);
+}
+
+/// A gate that waits holds the want, and the store's mark asks again.
+#[tokio::test(start_paused = true)]
+async fn a_receive_gate_that_waits_is_asked_again_on_the_stores_mark() {
+    let w = gated_world();
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    b_holds_a_receipt(&w, &ids[0]).await;
+    w.b.store.set_receive_script(
+        ids[0],
+        Some(vec![BlobVerdict::Wait(BlobWait::Row), BlobVerdict::Go]),
+    );
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    pass(500).await;
+    assert!(w.a.egress.sent().is_empty(), "no want went on a wait");
+    assert_eq!(w.b.store.receive_asks(), 1);
+    assert!(w.b.count(GATE_WAITED) >= 1);
+    w.b.wire.store_changed();
+    let end = within(120, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+}
+
+// ---- chunked files (J6) ----------------------------------------------------
+
+/// Three chunks of 6,000 bytes: 18,000 stored bytes, over the 16 KiB bound.
+fn chunked_data() -> Vec<Arc<[u8]>> {
+    data(3, 6_000)
+}
+
+/// Seed row `r` as a chunked file: A holds the manifest and every chunk; B
+/// holds neither and names A as the holder. Returns the manifest id and the
+/// chunk ids.
+fn seed_chunked(w: &World, r: RowId, chunks: &[Arc<[u8]>]) -> (BlobId, Vec<BlobId>) {
+    w.a.store
+        .set_chunked_row(r, chunks, Audience::Everyone, true);
+    let out =
+        w.b.store
+            .set_chunked_row(r, chunks, Audience::Everyone, false);
+    w.b.store
+        .set_holders(r, Holders::Peers(vec![w.a.peer.clone()]));
+    out
+}
+
+/// B's plan for `r` skips the manifest, as if it were held (it is not).
+fn plan_without_manifest(w: &World, r: RowId, ids: &[BlobId]) {
+    w.b.store.set_plan_hook(
+        r,
+        Some(PlanStep::Ready(crate::store_port::PlanHead {
+            root: ids[0],
+            chunks: u32::try_from(ids.len()).unwrap_or(u32::MAX),
+            plain_len: 18_000,
+            stored_len: 18_000,
+        })),
+    );
+}
+
+/// The manifest is asked for first and kept before any chunk; each chunk is
+/// then gated, kept and receipted; every frame rides the bulk link. Catches a
+/// chunk that goes before the manifest, a chunk that is not gated, and a
+/// chunked file that does not complete.
+#[tokio::test(start_paused = true)]
+async fn a_chunked_file_moves_manifest_first_then_chunks_over_the_bulk_link() {
+    let w = gated_world();
+    let chunks = chunked_data();
+    let (mid, ids) = seed_chunked(&w, row(1), &chunks);
+    for id in &ids {
+        b_holds_a_receipt(&w, id).await;
+    }
+    let shaped = LinkFacts {
+        shaped: true,
+        ..FACTS
+    };
+    w.b.wire.link_up(LinkHandle(9), w.a.peer.clone(), shaped);
+    pass(5).await;
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let Some(end) = within(300, pull.done()).await else {
+        panic!(
+            "never ended: B {:?} A {:?} held {} offers {} signed {:?} mid {:?} own {} sent {}",
+            w.b.counts.lock().unwrap(),
+            w.a.counts.lock().unwrap(),
+            w.b.store.held_blobs().len(),
+            w.a.store.offer_asks(),
+            w.a.store.receipts_signed(),
+            mid,
+            w.a.store.own_receipt_held(&mid),
+            w.a.egress.sent().len()
+        );
+    };
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    let mut held = w.b.store.held_blobs();
+    held.sort();
+    let mut want: Vec<BlobId> = ids.clone();
+    want.push(mid);
+    want.sort();
+    assert_eq!(held, want, "the manifest and every chunk");
+    assert_eq!(w.b.count(CHUNK_MANIFEST_HELD), 1);
+    assert_eq!(w.b.count(CHUNK_HELD), 3);
+    assert_eq!(
+        w.b.count(CHUNK_WAIT_MANIFEST),
+        0,
+        "no chunk went before the manifest"
+    );
+    assert!(
+        w.a.count(CHUNK_SERVED) >= 3,
+        "{:?}",
+        w.a.counts.lock().unwrap()
+    );
+    // Each chunk is the node's own `here`; none is signed for the manifest.
+    let mut signed = w.b.store.receipts_signed();
+    signed.sort_by_key(|(i, _)| *i);
+    let mut here: Vec<(BlobId, ReceiptState)> =
+        ids.iter().map(|i| (*i, ReceiptState::Here)).collect();
+    here.sort_by_key(|(i, _)| *i);
+    assert_eq!(signed, here);
+    assert_eq!(w.b.count(ON_SHAPED_LINK), 0, "nothing rode the shaped link");
+    assert_eq!(w.b.count(SEND_FAILED), 0);
+}
+
+/// A chunk that reaches the store before the manifest it is checked against
+/// is a wait, never a refusal: nothing is kept and the pull is not ended.
+#[tokio::test(start_paused = true)]
+async fn a_chunk_before_its_manifest_waits() {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let chunks = chunked_data();
+    let (_, ids) = seed_chunked(&w, row(1), &chunks);
+    plan_without_manifest(&w, row(1), &ids);
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(w.b.count(CHUNK_WAIT_MANIFEST) >= 1);
+    assert!(w.b.store.held_blobs().is_empty(), "nothing kept");
+    assert!(
+        within(5, pull.done()).await.is_none(),
+        "a wait does not end the pull"
+    );
+    assert_eq!(w.b.count(CHUNK_REFUSED_NOT_THE_CHUNK), 0);
+}
+
+/// A chunk the manifest does not name at its place is refused by the store's
+/// name, counted, and kept nowhere.
+#[tokio::test(start_paused = true)]
+async fn a_chunk_that_is_not_the_manifests_is_refused_by_name() {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let chunks = chunked_data();
+    let (_, ids) = seed_chunked(&w, row(1), &chunks);
+    plan_without_manifest(&w, row(1), &ids);
+    w.b.store.queue_adopt_outcome(
+        row(1),
+        AdoptOutcome::Refused {
+            name: RefusalName::new(crate::store_port::BLOB_CHUNK_NOT_THE_CHUNK),
+            retryable: false,
+        },
+    );
+    let _pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(w.b.count(CHUNK_REFUSED_NOT_THE_CHUNK) >= 1);
+    assert_eq!(w.b.count(CHUNK_HELD), 0);
+    // The store's own model refuses an id the row does not cite, by the same
+    // name.
+    let stranger: Arc<[u8]> = Arc::from(vec![9u8; 6_000]);
+    let out =
+        w.b.store
+            .adopt_blobs(
+                &row(1),
+                &[AdoptItem {
+                    id: BlobId(<sha2::Sha256 as sha2::Digest>::digest(&stranger).into()),
+                    bytes: stranger,
+                    from: w.a.peer.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+    assert!(matches!(
+        &out[0],
+        AdoptOutcome::Refused { name, retryable: false }
+            if &*name.0 == crate::store_port::BLOB_CHUNK_NOT_THE_CHUNK
+    ));
+}
+
+/// A holder that withdrew the file serves none of its chunks, and a chunk the
+/// store refuses as withdrawn is counted by name.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_chunked_file_stops_serving_its_chunks() {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let chunks = chunked_data();
+    seed_chunked(&w, row(1), &chunks);
+    w.a.store.withdraw_blob_row(row(1));
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(w.b.store.held_blobs().is_empty(), "nothing was served");
+    assert_eq!(w.b.count(CHUNK_MANIFEST_HELD), 0);
+    assert!(within(5, pull.done()).await.is_none(), "it parks");
+    // The same on the receiving side: the store's own refusal is a name.
+    let w2 = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let (_, ids) = seed_chunked(&w2, row(1), &chunks);
+    plan_without_manifest(&w2, row(1), &ids);
+    w2.b.store.queue_adopt_outcome(
+        row(1),
+        AdoptOutcome::Refused {
+            name: RefusalName::new(crate::store_port::BLOB_CHUNK_WITHDRAWN),
+            retryable: false,
+        },
+    );
+    let _p2 = w2.b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(w2.b.count(CHUNK_REFUSED_WITHDRAWN) >= 1);
+}
+
+/// A shaped link carries no chunk and no manifest want: the only link to the
+/// holder is shaped, so nothing is sent and the refusal is counted.
+#[tokio::test(start_paused = true)]
+async fn no_chunk_frame_is_offered_to_a_shaped_link() {
+    let b = node(2, BlobWireConfig::default());
+    let a = peer(1);
+    let shaped = LinkFacts {
+        shaped: true,
+        ..FACTS
+    };
+    b.hub
+        .links
+        .lock()
+        .unwrap()
+        .insert(a.clone(), (LinkHandle(5), shaped));
+    b.wire.link_up(LinkHandle(5), a.clone(), shaped);
+    let chunks = chunked_data();
+    b.store
+        .set_chunked_row(row(1), &chunks, Audience::Everyone, false);
+    b.store.set_holders(row(1), Holders::Peers(vec![a]));
+    let _pull = b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(b.egress.sent().is_empty(), "no frame left on a shaped link");
+    assert!(b.count(ON_SHAPED_LINK) >= 1);
+    assert_eq!(b.count(CHUNK_HELD), 0);
+}
+
+/// A puller that holds the manifest and a chunk asks only for the chunks it
+/// still lacks, after its link dropped and came back.
+#[tokio::test(start_paused = true)]
+async fn a_puller_resumes_from_its_missing_chunks_after_a_link_drop() {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let chunks = chunked_data();
+    let (mid, ids) = seed_chunked(&w, row(1), &chunks);
+    // What an earlier, interrupted pull kept: the manifest and chunk 0.
+    let manifest = w.a.store.get_blob(&mid).await.unwrap().unwrap();
+    let kept = [
+        AdoptItem {
+            id: mid,
+            bytes: manifest,
+            from: w.a.peer.clone(),
+        },
+        AdoptItem {
+            id: ids[0],
+            bytes: Arc::clone(&chunks[0]),
+            from: w.a.peer.clone(),
+        },
+    ];
+    let out = w.b.store.adopt_blobs(&row(1), &kept).await.unwrap();
+    assert!(out.iter().all(|o| matches!(o, AdoptOutcome::Admitted)));
+    // The link drops and comes back before the pull starts.
+    w.b.wire.link_down(LinkHandle(2), w.a.peer.clone());
+    w.a.wire.link_down(LinkHandle(1), w.b.peer.clone());
+    pass(50).await;
+    w.b.wire.link_up(LinkHandle(2), w.a.peer.clone(), FACTS);
+    w.a.wire.link_up(LinkHandle(1), w.b.peer.clone(), FACTS);
+    pass(5).await;
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(300, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(w.b.count(CHUNK_HELD), 2, "only the missing chunks came");
+    assert_eq!(w.b.count(CHUNK_MANIFEST_HELD), 0, "the manifest stayed");
+    assert_eq!(w.b.store.held_blobs().len(), 4);
+}
+
+/// The bytes arrive and the adopt gate says pending: they are dropped (nothing
+/// held), the chunk is wanted again, and the holder is not struck.
+#[tokio::test(start_paused = true)]
+async fn bytes_that_arrive_while_the_receipt_is_pending_are_dropped_and_the_holder_not_struck() {
+    let w = gated_world();
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    b_holds_a_receipt(&w, &ids[0]).await;
+    w.a.store
+        .set_offer_script(ids[0], Some(vec![BlobVerdict::Go]));
+    // The want gate goes; the second ask (at adopt) says pending once.
+    w.b.store.set_receive_script(
+        ids[0],
+        Some(vec![
+            BlobVerdict::Go,
+            BlobVerdict::Refuse(RefusalName::new("sender_no_receipt")),
+            BlobVerdict::Go,
+        ]),
+    );
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(300, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(w.b.store.held_blobs(), ids, "held once, after the receipt");
+    assert!(w.b.count(REFUSED_SENDER_NO_RECEIPT) >= 1);
+    assert_eq!(w.b.count(crate::blob::pull::PULL_STORE_MISMATCH), 0);
+}
+
+/// A suspended node arms no blob deadline wake: a pending pull does not
+/// expire while the node is quiet, and ends by name once it resumes past the
+/// deadline.
+#[tokio::test(start_paused = true)]
+async fn a_suspended_node_arms_no_blob_deadline_wake() {
+    let (qtx, qrx) = watch::channel(false);
+    let store = Arc::new(MemStore::new(IdRule::Sha256));
+    let b = node_over_quiet(
+        2,
+        BlobWireConfig::default(),
+        store.clone(),
+        store,
+        Some(qrx),
+    );
+    let a = peer(1);
+    b.hub
+        .links
+        .lock()
+        .unwrap()
+        .insert(a.clone(), (LinkHandle(2), FACTS));
+    b.wire.link_up(LinkHandle(2), a.clone(), FACTS);
+    b.store.set_blob_gates(true);
+    b.store.set_in_row_plans(true);
+    let chunks = data(1, BIG);
+    b.store
+        .set_blob_row(row(1), &chunks, Audience::Everyone, false);
+    b.store.set_holders(row(1), Holders::Peers(vec![a]));
+    let pull = b.blobs.pull(row(1), None).await.expect("started");
+    pass(500).await;
+    assert_eq!(b.count(RECEIPT_PENDING), 1);
+    qtx.send(true).unwrap();
+    pass(10).await;
+    pass(RECEIPT_PENDING_DEADLINE_MS * 3).await;
+    assert_eq!(b.count(RECEIPT_EXPIRED), 0, "no deadline fired while quiet");
+    assert_eq!(*pull.end.borrow(), None);
+    qtx.send(false).unwrap();
+    // Time asleep does not count: just after the resume it is still pending.
+    pass(RECEIPT_PENDING_DEADLINE_MS / 2).await;
+    assert_eq!(b.count(RECEIPT_EXPIRED), 0, "asleep time was not counted");
+    assert_eq!(*pull.end.borrow(), None);
+    // A full deadline of awake time ends it.
+    pass(RECEIPT_PENDING_DEADLINE_MS).await;
+    let end = within(60, pull.done()).await.expect("ended");
+    assert_eq!(end, PullEnd::Refused(RefusalName::new("sender_no_receipt")));
+    assert_eq!(b.count(RECEIPT_EXPIRED), 1);
 }

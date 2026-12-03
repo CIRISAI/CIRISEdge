@@ -14,10 +14,17 @@ use sha2::{Digest, Sha256};
 
 use super::{Audience, MemStore};
 use crate::store_port::{
-    AdoptItem, AdoptOutcome, BlobId, BlobWriter, ChunkEntry, Holders, MayServe, PeerRef, PlanHead,
-    PlanStep, PortError, Published, ReadAnswer, RefusalName, RowId, WaitKind, WriteOutcome,
-    MAX_ADOPT_ITEMS, MAX_HAS_BLOBS, MAY_SERVE_NOT_HELD,
+    AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobVerdict, BlobWait, BlobWriter, ChunkEntry,
+    Holders, MayServe, OwnReceipt, PeerRef, PlanHead, PlanStep, PortError, Published, ReadAnswer,
+    ReceiptDraft, ReceiptState, RefusalName, RowId, WaitKind, WriteOutcome, BLOB_WORD_BYTES_IN_ROW,
+    BLOB_WORD_BYTES_NOT_HELD, BLOB_WORD_NO_FILE_ROW, BLOB_WORD_SENDER_NO_RECEIPT,
+    BLOB_WORD_UNSOLICITED, MAX_ADOPT_ITEMS, MAX_HAS_BLOBS, MAY_SERVE_NOT_HELD,
 };
+
+/// The statement a signed receipt is, in this store: the marker, the state
+/// byte, the blob. The store reads it back when it is offered (put: the node's
+/// own receipt; apply: a peer's).
+const RECEIPT_MARK: &[u8] = b"MEM-RECEIPT:";
 
 /// The retry hint the mem store gives under pressure.
 pub const MEM_PRESSURE_RETRY_MS: u32 = 1_000;
@@ -25,6 +32,22 @@ pub const MEM_PRESSURE_RETRY_MS: u32 = 1_000;
 struct BlobRow {
     chunks: Vec<ChunkEntry>,
     audience: Audience,
+    /// A chunked file's manifest: asked for first, kept before any chunk.
+    manifest: Option<Manifest>,
+}
+
+/// The manifest of a chunked file in this store: its address (the digest of
+/// its bytes) and whether it is held.
+struct Manifest {
+    id: BlobId,
+}
+
+impl BlobRow {
+    /// Whether the row names `id`: a chunk, or its manifest.
+    fn cites(&self, id: &BlobId) -> bool {
+        self.chunks.iter().any(|c| c.id == *id)
+            || self.manifest.as_ref().is_some_and(|m| m.id == *id)
+    }
 }
 
 struct Writer {
@@ -33,6 +56,7 @@ struct Writer {
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // independent test switches
 pub(super) struct BlobState {
     unavailable: bool,
     holders_unavailable: bool,
@@ -48,6 +72,19 @@ pub(super) struct BlobState {
     adopt_queue: HashMap<RowId, VecDeque<AdoptOutcome>>,
     writers: HashMap<u64, Writer>,
     next_writer: u64,
+    /// The gates answer as the Kernel's do (otherwise: `Go`).
+    gates: bool,
+    /// `blob_plan` answers `No(bytes_in_row)` for a file of at most 16 KiB,
+    /// as the real adapter does.
+    in_row_plans: bool,
+    private_rows: BTreeSet<RowId>,
+    offer_hooks: HashMap<BlobId, VecDeque<BlobVerdict>>,
+    receive_hooks: HashMap<BlobId, VecDeque<BlobVerdict>>,
+    offer_asks: u64,
+    receive_asks: u64,
+    own_receipts: BTreeSet<BlobId>,
+    sender_receipts: BTreeSet<(PeerRef, BlobId)>,
+    signed: Vec<(BlobId, ReceiptState)>,
 }
 
 fn sha(bytes: &[u8]) -> BlobId {
@@ -112,9 +149,38 @@ impl MemStore {
             BlobRow {
                 chunks: entries,
                 audience,
+                manifest: None,
             },
         );
         ids
+    }
+
+    /// As [`Self::set_blob_row`], for a chunked file: the row has a manifest
+    /// that is asked for first (the plan is `Fetch` until it is held) and
+    /// kept before any chunk (a chunk before it is a wait). When `held` the
+    /// manifest is held too. Returns the manifest's id and the chunk ids.
+    pub fn set_chunked_row(
+        &self,
+        row: RowId,
+        chunks: &[Arc<[u8]>],
+        audience: Audience,
+        held: bool,
+    ) -> (BlobId, Vec<BlobId>) {
+        let ids = self.set_blob_row(row, chunks, audience, held);
+        let mut body = b"MEM-MANIFEST:".to_vec();
+        body.extend_from_slice(&row.0);
+        for id in &ids {
+            body.extend_from_slice(&id.0);
+        }
+        let mid = sha(&body);
+        let mut g = self.lock();
+        if held {
+            g.blob.blobs.insert(mid, Arc::from(body));
+        }
+        if let Some(r) = g.blob.rows.get_mut(&row) {
+            r.manifest = Some(Manifest { id: mid });
+        }
+        (mid, ids)
     }
 
     /// Forget the bytes of blob `id` (as after an eviction), keeping the plan.
@@ -188,6 +254,260 @@ impl MemStore {
         self.lock().blob.writers.len()
     }
 
+    /// Make the gates answer as the Kernel's do: a file of at most 16 KiB is
+    /// `bytes_in_row`; no row citing the blob is `no_file_row` (offer) or
+    /// `unsolicited_blob` (receive); bytes not held `bytes_not_held`; no own
+    /// `here` waits `own_receipt_pending`; a sender with no `here`
+    /// `sender_no_receipt`. Off (the default): both gates answer `Go`.
+    pub fn set_blob_gates(&self, on: bool) {
+        self.lock().blob.gates = on;
+    }
+
+    /// `blob_plan` answers `No(bytes_in_row)` for a file of at most 16 KiB,
+    /// as the real adapter does. Off by default.
+    pub fn set_in_row_plans(&self, on: bool) {
+        self.lock().blob.in_row_plans = on;
+    }
+
+    /// `row` is a private room's file: its receipt is the host's to sign.
+    pub fn set_private_file(&self, row: RowId) {
+        self.lock().blob.private_rows.insert(row);
+    }
+
+    /// Script the offer gate's answers for blob `id`: each ask takes the next
+    /// answer, the last one repeating. `None` removes the script.
+    pub fn set_offer_script(&self, id: BlobId, v: Option<Vec<BlobVerdict>>) {
+        let mut g = self.lock();
+        match v {
+            Some(v) => g.blob.offer_hooks.insert(id, v.into()),
+            None => g.blob.offer_hooks.remove(&id),
+        };
+    }
+
+    /// Script the receive gate's answers for blob `id` (as the offer gate's).
+    pub fn set_receive_script(&self, id: BlobId, v: Option<Vec<BlobVerdict>>) {
+        let mut g = self.lock();
+        match v {
+            Some(v) => g.blob.receive_hooks.insert(id, v.into()),
+            None => g.blob.receive_hooks.remove(&id),
+        };
+    }
+
+    /// Calls to `may_offer_blob`.
+    pub fn offer_asks(&self) -> u64 {
+        self.lock().blob.offer_asks
+    }
+
+    /// Calls to `may_receive_blob`.
+    pub fn receive_asks(&self) -> u64 {
+        self.lock().blob.receive_asks
+    }
+
+    /// Whether this node holds its own `here` for blob `id`.
+    pub fn own_receipt_held(&self, id: &BlobId) -> bool {
+        self.lock().blob.own_receipts.contains(id)
+    }
+
+    /// Whether a `here` by `peer` for blob `id` is held.
+    pub fn sender_receipt_held(&self, peer: &PeerRef, id: &BlobId) -> bool {
+        self.lock()
+            .blob
+            .sender_receipts
+            .contains(&(peer.clone(), *id))
+    }
+
+    /// Every receipt this node signed, in order.
+    pub fn receipts_signed(&self) -> Vec<(BlobId, ReceiptState)> {
+        self.lock().blob.signed.clone()
+    }
+
+    /// The statement bytes of a receipt for blob `id` (what a peer's store is
+    /// offered through `apply` to hold that peer's receipt).
+    pub fn receipt_statement(id: &BlobId, state: ReceiptState) -> Arc<[u8]> {
+        let mut v = RECEIPT_MARK.to_vec();
+        v.push(u8::from(state == ReceiptState::Here));
+        v.extend_from_slice(&id.0);
+        Arc::from(v)
+    }
+
+    /// A statement offered to the store: a receipt it carries takes effect
+    /// (`from`: the peer that sent it, `None` for the node's own).
+    pub(super) fn b_note_statement(&self, from: Option<&PeerRef>, statement: &[u8]) {
+        let Some(rest) = statement.strip_prefix(RECEIPT_MARK) else {
+            return;
+        };
+        let (Some(state), Some(id)) = (rest.first(), rest.get(1..33)) else {
+            return;
+        };
+        let Ok(id) = <[u8; 32]>::try_from(id) else {
+            return;
+        };
+        let id = BlobId(id);
+        let mut g = self.lock();
+        match (from, *state == 1) {
+            (None, true) => {
+                g.blob.own_receipts.insert(id);
+            }
+            (None, false) => {
+                g.blob.own_receipts.remove(&id);
+            }
+            (Some(p), true) => {
+                g.blob.sender_receipts.insert((p.clone(), id));
+            }
+            (Some(p), false) => {
+                g.blob.sender_receipts.remove(&(p.clone(), id));
+            }
+        }
+    }
+
+    pub(super) fn b_may_offer(
+        &self,
+        _peer: &PeerRef,
+        id: &BlobId,
+        link: &BlobLink,
+        bytes_held: bool,
+    ) -> Result<BlobVerdict, PortError> {
+        let mut g = self.lock();
+        g.blob.offer_asks += 1;
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if let Some(q) = g.blob.offer_hooks.get_mut(id) {
+            let v = if q.len() > 1 {
+                q.pop_front()
+            } else {
+                q.front().cloned()
+            };
+            if let Some(v) = v {
+                return Ok(v);
+            }
+        }
+        if !g.blob.gates {
+            return Ok(BlobVerdict::Go);
+        }
+        if link.whole_size <= crate::store_port::plane::SHAPED_FILE_MAX {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_BYTES_IN_ROW)));
+        }
+        if !g.blob.rows.values().any(|r| r.cites(id)) {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_NO_FILE_ROW)));
+        }
+        if !bytes_held {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_BYTES_NOT_HELD)));
+        }
+        if !g.blob.own_receipts.contains(id) {
+            return Ok(BlobVerdict::Wait(BlobWait::OwnReceiptPending));
+        }
+        Ok(BlobVerdict::Go)
+    }
+
+    pub(super) fn b_may_receive(
+        &self,
+        from: &PeerRef,
+        id: &BlobId,
+        link: &BlobLink,
+    ) -> Result<BlobVerdict, PortError> {
+        let mut g = self.lock();
+        g.blob.receive_asks += 1;
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if let Some(q) = g.blob.receive_hooks.get_mut(id) {
+            let v = if q.len() > 1 {
+                q.pop_front()
+            } else {
+                q.front().cloned()
+            };
+            if let Some(v) = v {
+                return Ok(v);
+            }
+        }
+        if !g.blob.gates {
+            return Ok(BlobVerdict::Go);
+        }
+        if link.whole_size <= crate::store_port::plane::SHAPED_FILE_MAX {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_BYTES_IN_ROW)));
+        }
+        if !g.blob.rows.values().any(|r| r.cites(id)) {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_UNSOLICITED)));
+        }
+        if !g.blob.sender_receipts.contains(&(from.clone(), *id)) {
+            return Ok(BlobVerdict::Refuse(name(BLOB_WORD_SENDER_NO_RECEIPT)));
+        }
+        Ok(BlobVerdict::Go)
+    }
+
+    pub(super) fn b_own_receipt(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        state: ReceiptState,
+    ) -> Result<OwnReceipt, PortError> {
+        let g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        let Some(r) = g.blob.rows.get(row) else {
+            return Err(PortError::Unavailable(MAY_SERVE_NOT_HELD.to_owned()));
+        };
+        if !r.cites(id) {
+            return Err(PortError::Unavailable(
+                "blob_receipt_not_the_digest".to_owned(),
+            ));
+        }
+        if g.blob.private_rows.contains(row) {
+            return Ok(OwnReceipt::ToHost);
+        }
+        let body = Self::receipt_statement(id, state).to_vec();
+        Ok(OwnReceipt::Draft(ReceiptDraft {
+            protected: b"mem".to_vec(),
+            payload: body.clone(),
+            sig_structure: body,
+        }))
+    }
+
+    pub(super) fn b_sign_receipt(&self, draft: &ReceiptDraft) -> Result<Arc<[u8]>, PortError> {
+        let mut g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if let Some(rest) = draft.payload.strip_prefix(RECEIPT_MARK) {
+            if let (Some(state), Some(id)) = (rest.first(), rest.get(1..33)) {
+                if let Ok(id) = <[u8; 32]>::try_from(id) {
+                    g.blob.signed.push((
+                        BlobId(id),
+                        if *state == 1 {
+                            ReceiptState::Here
+                        } else {
+                            ReceiptState::None
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(Arc::from(draft.payload.as_slice()))
+    }
+
+    pub(super) fn b_cut(&self, row: &RowId) -> Result<bool, PortError> {
+        let mut g = self.lock();
+        if g.blob.unavailable {
+            return Err(down());
+        }
+        if !g.blob.withdrawn.contains(row) {
+            return Ok(false);
+        }
+        let ids: Vec<BlobId> = g
+            .blob
+            .rows
+            .get(row)
+            .map(|r| r.chunks.iter().map(|c| c.id).collect())
+            .unwrap_or_default();
+        let mut cut = false;
+        for id in ids {
+            cut |= g.blob.blobs.remove(&id).is_some();
+        }
+        Ok(cut)
+    }
+
     // ---- the verbs, called by the trait impl
 
     pub(super) fn b_plan(&self, row: &RowId) -> Result<PlanStep, PortError> {
@@ -209,8 +529,16 @@ impl MemStore {
         let Some(r) = g.blob.rows.get(row) else {
             return Ok(PlanStep::Waiting(WaitKind::MissingRow(*row)));
         };
+        if let Some(m) = &r.manifest {
+            if !g.blob.blobs.contains_key(&m.id) {
+                return Ok(PlanStep::Fetch(vec![m.id]));
+            }
+        }
         let stored: u64 = r.chunks.iter().map(|c| u64::from(c.stored_len)).sum();
         let plain: u64 = r.chunks.iter().map(|c| u64::from(c.plain_len)).sum();
+        if g.blob.in_row_plans && plain <= crate::store_port::plane::SHAPED_FILE_MAX {
+            return Ok(PlanStep::No(name(BLOB_WORD_BYTES_IN_ROW)));
+        }
         let root = match r.chunks.as_slice() {
             [one] => one.id,
             many => {
@@ -303,7 +631,11 @@ impl MemStore {
         };
         // The row must cite the blob: a row about other content cannot lend
         // these bytes, even to a peer that may have that row.
-        let Some(entry) = r.chunks.iter().find(|c| c.id == *id) else {
+        let stored_len = if let Some(c) = r.chunks.iter().find(|c| c.id == *id) {
+            c.stored_len
+        } else if r.manifest.as_ref().is_some_and(|m| m.id == *id) {
+            g.blob.blobs.get(id).map_or(0, |b| len32(b.len()))
+        } else {
             return Ok(MayServe::No(name("not-cited")));
         };
         let may = match &r.audience {
@@ -319,9 +651,7 @@ impl MemStore {
                 MAY_SERVE_NOT_HELD,
             ))));
         }
-        Ok(MayServe::Yes {
-            stored_len: entry.stored_len,
-        })
+        Ok(MayServe::Yes { stored_len })
     }
 
     pub(super) fn b_get(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
@@ -374,12 +704,25 @@ impl MemStore {
                 });
                 continue;
             };
-            if !r.chunks.iter().any(|c| c.id == it.id) {
+            if !r.cites(&it.id) {
                 out.push(AdoptOutcome::Refused {
-                    name: name("not_cited"),
+                    name: name(if r.manifest.is_some() {
+                        crate::store_port::BLOB_CHUNK_NOT_THE_CHUNK
+                    } else {
+                        "not_cited"
+                    }),
                     retryable: false,
                 });
                 continue;
+            }
+            // A chunk before the manifest it is checked against is a wait.
+            if let Some(m) = &r.manifest {
+                if m.id != it.id && !g.blob.blobs.contains_key(&m.id) {
+                    out.push(AdoptOutcome::Defer {
+                        retry_after_ms: MEM_PRESSURE_RETRY_MS,
+                    });
+                    continue;
+                }
             }
             match g.blob.blobs.entry(it.id) {
                 Entry::Occupied(_) => out.push(AdoptOutcome::AlreadyHeld),

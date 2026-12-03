@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rand::rngs::StdRng;
@@ -69,6 +70,9 @@ struct State {
     nodes: HashMap<Dest, NodeRec>,
     links: HashMap<Key, Endpoint>,
     partitions: HashSet<(Dest, Dest)>,
+    /// Nodes whose transport is suspended: they dial, send and announce
+    /// nothing, and nothing reaches them.
+    paused: HashSet<Dest>,
     next: u64,
 }
 
@@ -140,6 +144,8 @@ impl MemNet {
             dest: destination,
             events: Mutex::new(Some(rx)),
             datagrams: Mutex::new(Some(dg_rx)),
+            forced_egress_age: AtomicU64::new(NO_FORCED_AGE),
+            link_gauges: Mutex::new(HashMap::new()),
         })
     }
 
@@ -348,14 +354,64 @@ pub struct MemLink {
     dest: Dest,
     events: Mutex<Option<mpsc::Receiver<LinkEvent>>>,
     datagrams: Mutex<Option<mpsc::Receiver<Datagram>>>,
+    /// The egress age a test forces ([`NO_FORCED_AGE`]: none).
+    forced_egress_age: AtomicU64,
+    /// Round trip and queue delay a test sets for a link.
+    link_gauges: Mutex<LinkGauges>,
+}
+
+/// A link's round trip and queue delay, by link handle.
+type LinkGauges = HashMap<u64, (Option<u32>, Option<u32>)>;
+
+/// [`MemLink::force_egress_age`] has been given nothing.
+const NO_FORCED_AGE: u64 = u64::MAX;
+
+impl MemLink {
+    /// Make [`LinkLayer::egress_age_ms`] read `age_ms` (the oldest queued
+    /// unit's age) whatever is queued; `None` un-forces it. For tests of what
+    /// reads the egress backlog.
+    pub fn force_egress_age(&self, age_ms: Option<u64>) {
+        self.forced_egress_age
+            .store(age_ms.unwrap_or(NO_FORCED_AGE), AtomicOrdering::Relaxed);
+    }
+
+    /// Make [`LinkLayer::rtt_ms`] and [`LinkLayer::queue_age_ms`] read these
+    /// for `link`. For tests of what reads a link's gauges.
+    pub fn set_link_gauges(
+        &self,
+        link: LinkHandle,
+        rtt_ms: Option<u32>,
+        queue_age_ms: Option<u32>,
+    ) {
+        lock(&self.link_gauges).insert(link.0, (rtt_ms, queue_age_ms));
+    }
 }
 
 #[async_trait::async_trait]
 impl LinkLayer for MemLink {
+    fn egress_age_ms(&self) -> Option<u64> {
+        match self.forced_egress_age.load(AtomicOrdering::Relaxed) {
+            NO_FORCED_AGE => None,
+            a => Some(a),
+        }
+    }
+
+    fn rtt_ms(&self, link: LinkHandle) -> Option<u32> {
+        lock(&self.link_gauges).get(&link.0).and_then(|g| g.0)
+    }
+
+    fn queue_age_ms(&self, link: LinkHandle) -> Option<u32> {
+        lock(&self.link_gauges).get(&link.0).and_then(|g| g.1)
+    }
+
     async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
         let shared = &self.shared;
         let mut st = lock(&shared.state);
-        if !st.nodes.contains_key(&to.hash) || to.hash == self.dest {
+        if st.paused.contains(&self.dest) {
+            return Err(LinkError::Suspended);
+        }
+        if !st.nodes.contains_key(&to.hash) || to.hash == self.dest || st.paused.contains(&to.hash)
+        {
             return Err(LinkError::Unreachable);
         }
         if st.partitions.contains(&pair(self.dest, to.hash)) {
@@ -409,6 +465,9 @@ impl LinkLayer for MemLink {
     async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
         if bytes.len() > MAX_MESSAGE {
             return Err(LinkError::MessageTooLarge);
+        }
+        if lock(&self.shared.state).paused.contains(&self.dest) {
+            return Err(LinkError::Suspended);
         }
         if lock(&self.shared.direct).take_path_changed(self.dest) {
             return Err(LinkError::PathChanged);
@@ -480,9 +539,16 @@ impl LinkLayer for MemLink {
     async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
         let targets: Vec<mpsc::Sender<LinkEvent>> = {
             let st = lock(&self.shared.state);
+            if st.paused.contains(&self.dest) {
+                return Err(LinkError::Suspended);
+            }
             st.nodes
                 .iter()
-                .filter(|(d, _)| **d != self.dest && !st.partitions.contains(&pair(self.dest, **d)))
+                .filter(|(d, _)| {
+                    **d != self.dest
+                        && !st.partitions.contains(&pair(self.dest, **d))
+                        && !st.paused.contains(*d)
+                })
                 .map(|(_, n)| n.events.clone())
                 .collect()
         };
@@ -538,6 +604,32 @@ impl LinkLayer for MemLink {
 
     fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
         lock(&self.datagrams).take()
+    }
+
+    async fn suspend_transport(&self) {
+        // A stopped transport has no socket: every link of this node closes
+        // (the ones still in bring-up included), at both ends.
+        let keys: Vec<Key> = {
+            let mut st = lock(&self.shared.state);
+            st.paused.insert(self.dest);
+            st.links
+                .keys()
+                .filter(|k| k.0 == self.dest)
+                .copied()
+                .collect()
+        };
+        for k in keys {
+            close_key(
+                &self.shared,
+                k,
+                CloseReason::LocalClose,
+                CloseReason::PeerClosed,
+            );
+        }
+    }
+
+    async fn resume_transport(&self) {
+        lock(&self.shared.state).paused.remove(&self.dest);
     }
 }
 

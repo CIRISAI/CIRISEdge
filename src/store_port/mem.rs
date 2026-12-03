@@ -152,6 +152,11 @@ struct AnchorScript {
 pub struct MemStore {
     many_calls: std::sync::atomic::AtomicU64,
     class_feed_off: std::sync::atomic::AtomicBool,
+    /// While set, `may_receive_blob` computes its answer at once but hands it
+    /// back only when [`Self::release_receive_answers`] is called: the answer
+    /// of a slow store, computed before what happens next.
+    receive_hold: std::sync::atomic::AtomicBool,
+    receive_release: tokio::sync::Notify,
     rule: IdRule,
     inner: Mutex<Inner>,
 }
@@ -399,11 +404,26 @@ impl Inner {
 }
 
 impl MemStore {
+    /// Hold the receive gate's answers back (see `receive_hold`).
+    pub fn hold_receive_answers(&self) {
+        self.receive_hold
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Hand back every receive-gate answer held, and stop holding.
+    pub fn release_receive_answers(&self) {
+        self.receive_hold
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.receive_release.notify_waiters();
+    }
+
     /// An empty store that derives ids by `rule`, its clock at 0.
     pub fn new(rule: IdRule) -> Self {
         Self {
             many_calls: std::sync::atomic::AtomicU64::new(0),
             class_feed_off: std::sync::atomic::AtomicBool::new(false),
+            receive_hold: std::sync::atomic::AtomicBool::new(false),
+            receive_release: tokio::sync::Notify::new(),
             rule,
             inner: Mutex::new(Inner {
                 clock: 0,
@@ -788,6 +808,7 @@ impl StorePort for MemStore {
         statement: Arc<[u8]>,
         offered_row_id: Option<RowId>,
     ) -> Result<PutOutcome, PortError> {
+        self.b_note_statement(None, &statement);
         let mut g = self.lock();
         g.counters.puts += 1;
         Ok(g.ingest(self.rule, statement, offered_row_id))
@@ -795,10 +816,11 @@ impl StorePort for MemStore {
 
     async fn apply(
         &self,
-        _from: &PeerRef,
+        from: &PeerRef,
         statement: Arc<[u8]>,
         offered_row_id: RowId,
     ) -> Result<PutOutcome, PortError> {
+        self.b_note_statement(Some(from), &statement);
         let mut g = self.lock();
         g.counters.applies += 1;
         Ok(g.ingest(self.rule, statement, Some(offered_row_id)))
@@ -1264,6 +1286,57 @@ impl StorePort for MemStore {
             last = Some(*c);
         }
         Ok((peers, last))
+    }
+
+    async fn may_offer_blob(
+        &self,
+        peer: &PeerRef,
+        id: &BlobId,
+        link: &crate::store_port::BlobLink,
+        bytes_held: bool,
+    ) -> Result<crate::store_port::BlobVerdict, PortError> {
+        self.b_may_offer(peer, id, link, bytes_held)
+    }
+
+    async fn may_receive_blob(
+        &self,
+        from: &PeerRef,
+        id: &BlobId,
+        link: &crate::store_port::BlobLink,
+    ) -> Result<crate::store_port::BlobVerdict, PortError> {
+        let answer = self.b_may_receive(from, id, link);
+        while self.receive_hold.load(std::sync::atomic::Ordering::SeqCst) {
+            let released = self.receive_release.notified();
+            tokio::pin!(released);
+            // Registered before the flag is read again: a release between
+            // the two is not missed.
+            released.as_mut().enable();
+            if !self.receive_hold.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            released.await;
+        }
+        answer
+    }
+
+    async fn own_blob_receipt(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        state: crate::store_port::ReceiptState,
+    ) -> Result<crate::store_port::OwnReceipt, PortError> {
+        self.b_own_receipt(row, id, state)
+    }
+
+    async fn sign_blob_receipt(
+        &self,
+        draft: &crate::store_port::ReceiptDraft,
+    ) -> Result<Arc<[u8]>, PortError> {
+        self.b_sign_receipt(draft)
+    }
+
+    async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
+        self.b_cut(row)
     }
 }
 

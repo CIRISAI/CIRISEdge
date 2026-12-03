@@ -164,7 +164,7 @@ pub enum WirePlane {
     DirectLink = 8,
     /// Shaped-link frames (`SHPF`), real and cover alike. Not split further on
     /// purpose: real against cover is the activity shaping hides
-    /// (`docs/TELEMETRY_CATALOGUE.md`, "Shaping's numbers"), and the sum is
+    /// (the shaped link's activity), and the sum is
     /// load-independent by construction.
     Shaped = 9,
     /// Everything else, and in a snapshot the interface bytes nothing above

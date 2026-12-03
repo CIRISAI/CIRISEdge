@@ -231,27 +231,21 @@ async fn persist_adapter_a_node_owned_in_room_stands_through_its_owner() {
     assert_eq!(a.store.room_of_key(&[9u8; 32]).await.unwrap(), None);
 }
 
-/// Would catch a file that has no path between two offering nodes on real
-/// stores: two nodes in one room, shaping offered at both, the bulk agreement
-/// answered `Ok`; an inline public file (a row and its bytes) published at one
-/// reaches the other, row by replication on the bulk lane and bytes by a pull
-/// whose blob frames ride the plane-1 link, and is opened there.
-#[tokio::test]
-async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
+/// Two real nodes in one room-to-be, linked over a shaping-offered mem net,
+/// the bulk agreement answered and replication running on the bulk link at
+/// both ends. Returns the nodes and their meshes.
+async fn offering_pair(
+    net_seed: u64,
+    seeds: (u8, u8),
+) -> (RealNode, RealNode, Vec<crate::mesh::node::MeshHandle>) {
     use crate::mesh::link::mem::MemNet;
     use crate::mesh::link::LinkLayer;
     use crate::mesh::node::tests::{shaping_on, OneHop};
     use crate::mesh::node::Mesh;
-    use crate::mesh::wire::blob::{BlobWireConfig, PullEnd};
-    use crate::store_port::{AdoptItem, BlobId, PlanStep};
-    use ciris_persist::ask::produce::{
-        file_row, ContentFacts, FileAddress as ProduceAddress, FileBody, GroupKind, Pen, RoomVoice,
-    };
-    use ciris_persist::federation::edition2::produce::signer_identity;
-    use sha2::{Digest, Sha256};
+    use crate::mesh::wire::blob::BlobWireConfig;
 
-    let net = MemNet::new(93);
-    let (a, b) = (real_node(0xe8).await, real_node(0xe9).await);
+    let net = MemNet::new(net_seed);
+    let (a, b) = (real_node(seeds.0).await, real_node(seeds.1).await);
     let mut meshes = Vec::new();
     for (i, n) in [&a, &b].into_iter().enumerate() {
         let layer: Arc<dyn LinkLayer> = Arc::new(OneHop {
@@ -302,9 +296,33 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
         ma.metrics_totals(),
         mb.metrics_totals()
     );
+    (a, b, meshes)
+}
+
+/// Would catch a file that has no path between two offering nodes on real
+/// stores: two nodes in one room, shaping offered at both, the bulk agreement
+/// answered `Ok`; an inline public file (a row and its bytes) published at one
+/// reaches the other, row by replication on the bulk lane and bytes by a pull
+/// whose blob frames ride the plane-1 link, and is opened there.
+#[tokio::test]
+async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
+    use crate::mesh::wire::blob::PullEnd;
+    use crate::store_port::{AdoptItem, BlobId, PlanStep};
+    use ciris_persist::ask::produce::{
+        file_row, ContentFacts, FileAddress as ProduceAddress, FileBody, GroupKind, Pen, RoomVoice,
+    };
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    use sha2::{Digest, Sha256};
+
+    let (a, b, meshes) = offering_pair(93, (0xe8, 0xe9)).await;
+    let (ma, mb) = (&meshes[0], &meshes[1]);
     // The room, and an inline public file in it, made by A's own producers.
     let (text, _gid, head) = found_room_with_head(&a, &b).await;
-    let bytes = b"an inline file between two offering nodes".to_vec();
+    // Over 16 KiB: a file of at most 16 KiB has no blob (its bytes ride in
+    // its row), so only a larger one is pulled.
+    let bytes: Vec<u8> = (0..20_000u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
     let id = BlobId(Sha256::digest(&bytes).into());
     let (kid, iss) = signer_identity(&a.signer).await.expect("identity");
     let pen = Pen { kid, iss };
@@ -328,10 +346,9 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
         &pen,
         ProduceAddress::Digest(&digest),
         bytes.len() as u64,
-        Some(&bytes),
+        None,
         &body,
         &facts,
-        &[],
     )
     .expect("a file row");
     let statement = a.store.engine.sign_draft(&draft).await.expect("signed");
@@ -351,10 +368,45 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
         from: PeerRef::new("urn:test:sender"),
     };
     a.store.adopt_blobs(&row, &[item]).await.unwrap();
+    // A holds the bytes, so it signs its own `here` (the receipt B's gate
+    // reads); it reaches B with the other rows.
+    let crate::store_port::OwnReceipt::Draft(receipt) = a
+        .store
+        .own_blob_receipt(&row, &id, crate::store_port::ReceiptState::Here)
+        .await
+        .expect("a receipt draft")
+    else {
+        panic!("a public room's receipt is the node key's");
+    };
+    let receipt_statement = a.store.sign_blob_receipt(&receipt).await.expect("signed");
+    a.store
+        .put(receipt_statement, None)
+        .await
+        .expect("the receipt is put");
     mesh_changed(ma);
     // The row reaches B by replication (a file row is the bulk lane's).
     until("b holds the file row", 60, || async {
         matches!(b.store.blob_plan(&row).await, Ok(PlanStep::Ready(_)))
+    })
+    .await;
+    // The receipt row follows its file row's audience and rides the shaped
+    // identity link as a row (custody:ack is not a bulk family): B holds it by
+    // replication alone, with no explicit apply.
+    let sender = PeerRef::new(&a.key);
+    until("b holds a's receipt by replication", 60, || async {
+        matches!(
+            b.store
+                .may_receive_blob(
+                    &sender,
+                    &id,
+                    &crate::store_port::BlobLink {
+                        shaped: false,
+                        whole_size: 20_000,
+                    },
+                )
+                .await,
+            Ok(crate::store_port::BlobVerdict::Go)
+        )
     })
     .await;
     // The bytes: B pulls them from A over the plane-1 link.
@@ -384,6 +436,160 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
             m.metrics_totals().get("blob_no_candidate_holder"),
             None,
             "a candidate holder was found"
+        );
+    }
+    for m in meshes {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// Would catch a chunked file (2 MiB, four chunks of 512 KiB) that has no
+/// path between two offering nodes on real stores: the manifest with its head
+/// is asked for by the stream's address and kept by the store only when the
+/// head verifies, then each chunk is gated, kept at its place and receipted,
+/// every frame on the plane-1 link; the whole file reads back at B.
+#[tokio::test]
+async fn persist_adapter_a_2_mib_file_moves_in_chunks_between_two_offering_nodes() {
+    use crate::mesh::wire::blob::PullEnd;
+    use crate::store_port::{BlobId, OwnReceipt, PlanStep, ReceiptState};
+    use ciris_persist::ask::chunks::{plan_file, DEFAULT_CHUNK_BYTES};
+    use ciris_persist::ask::produce::{
+        file_row, ContentFacts, FileAddress as ProduceAddress, FileBody, GroupKind, Pen, RoomVoice,
+    };
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    use sha2::{Digest, Sha256};
+
+    let (a, b, meshes) = offering_pair(94, (0xea, 0xeb)).await;
+    let (ma, mb) = (&meshes[0], &meshes[1]);
+    let (text, _gid, head) = found_room_with_head(&a, &b).await;
+    let bytes: Vec<u8> = (0..2 * 1024 * 1024u32)
+        .map(|i| u8::try_from((i * 31 + i / 977) % 251).unwrap())
+        .collect();
+    let stream_id = format!("file-{}", hex::encode(Sha256::digest(b"j6 stream")));
+    let plan = plan_file(&stream_id, &bytes, DEFAULT_CHUNK_BYTES, None).expect("a plan");
+    assert_eq!(plan.chunks.len(), 4);
+    let (kid, iss) = signer_identity(&a.signer).await.expect("identity");
+    let pen = Pen { kid, iss };
+    let facts = ContentFacts {
+        kind: GroupKind::Community,
+        group: &text,
+        head: &head.0,
+        prev: None,
+        further_prev: &[],
+        answers: None,
+        voice: RoomVoice::Public,
+        asserted_at_ms: now_ms(),
+    };
+    let body = FileBody::Public {
+        format: "application/octet-stream",
+        name: "chunked.bin",
+        codec: None,
+    };
+    let draft = file_row(
+        &pen,
+        ProduceAddress::Stream(&stream_id),
+        plan.size,
+        None,
+        &body,
+        &facts,
+    )
+    .expect("a file row");
+    let statement = a.store.engine.sign_draft(&draft).await.expect("signed");
+    let (_, row) = a
+        .store
+        .id_of(&statement)
+        .await
+        .unwrap()
+        .expect("a row statement");
+    assert_eq!(
+        a.store.put(Arc::from(&statement[..]), None).await.unwrap(),
+        crate::store_port::PutOutcome::Admitted
+    );
+    // A keeps the manifest, its head and every chunk (the producer's path).
+    a.store
+        .keep_planned(&row, &stream_id, &plan)
+        .await
+        .expect("A keeps its own file");
+    // A signs its own `here` for each chunk (the receipts B's gate reads); they
+    // reach B with the other rows.
+    for sha in plan.leaves() {
+        let id = BlobId(sha);
+        let OwnReceipt::Draft(receipt) = a
+            .store
+            .own_blob_receipt(&row, &id, ReceiptState::Here)
+            .await
+            .expect("a receipt draft")
+        else {
+            panic!("a public room's receipt is the node key's");
+        };
+        let st = a.store.sign_blob_receipt(&receipt).await.expect("signed");
+        a.store.put(st, None).await.expect("the receipt is put");
+    }
+    mesh_changed(ma);
+    until("b holds the file row", 60, || async {
+        matches!(
+            b.store.blob_plan(&row).await,
+            Ok(PlanStep::Fetch(_) | PlanStep::Ready(_))
+        )
+    })
+    .await;
+    // The bytes: B pulls them from A over the plane-1 link. A pull begun
+    // before a sender's receipt row has arrived ends `sender_no_receipt` (the
+    // Kernel's word, a refusal); the host pulls again, and what the first
+    // pull kept stays.
+    let mut attempts = 0u32;
+    let end = loop {
+        attempts += 1;
+        let pull = mb
+            .blobs()
+            .expect("the blob plane is on")
+            .pull(row, None)
+            .await
+            .expect("B's pull starts");
+        let Ok(end) = tokio::time::timeout(Duration::from_mins(2), pull.done()).await else {
+            let pick = |m: &crate::mesh::node::MeshHandle| {
+                m.metrics_totals()
+                    .into_iter()
+                    .filter(|(k, _)| !k.starts_with("mesh_bulk_repl") && !k.starts_with("mesh_rep"))
+                    .collect::<Vec<_>>()
+            };
+            panic!(
+                "the pull did not end (attempt {attempts})\nA {:#?}\nB {:#?}\nB refusals {:#?}",
+                pick(ma),
+                pick(mb),
+                mb.refusal_totals()
+            );
+        };
+        match &end {
+            PullEnd::Refused(n) if &*n.0 == "sender_no_receipt" && attempts < 60 => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            _ => break end,
+        }
+    };
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    let got = b
+        .store
+        .engine
+        .read_file(
+            &ciris_persist::federation::edition2::names::RowId(row.0),
+            &[],
+        )
+        .await
+        .expect("a read")
+        .expect("the whole file is held");
+    assert_eq!(got, bytes, "B holds the file A made");
+    let total = |m: &crate::mesh::node::MeshHandle, t: &str| {
+        m.metrics_totals().get(t).copied().unwrap_or(0)
+    };
+    assert_eq!(total(mb, "mesh_chunk_manifest_held"), 1);
+    assert_eq!(total(mb, "mesh_chunk_held"), 4);
+    assert!(total(ma, "mesh_chunk_served") >= 5, "manifest and chunks");
+    for m in &meshes {
+        assert_eq!(
+            m.refusal_totals().get("mesh_wire_shape_never_shaped"),
+            None,
+            "no blob frame was offered to the shaped link"
         );
     }
     for m in meshes {
@@ -772,12 +978,32 @@ async fn persist_adapter_room_chat_rows_deliver_to_a_member_in_cells_and_not_to_
     let p = shaped_pair(0xe5, 0xe6, 93).await;
     let outsider = real_node(0xe9).await;
     let (text, _group, head) = found_room_with_head(&p.a, &p.b).await;
-    until("replication started at both ends", 60, || async {
-        p.meshes
-            .iter()
-            .all(|m| m.metrics_totals().get("mesh_node_repl_started").copied() == Some(1))
-    })
-    .await;
+    // Exactly one LIVE replication session per end: started minus ended. Both
+    // ends may dial at once (the session config here settles nothing), in
+    // which case one end starts a session on the link the duplicate rule then
+    // closes; that session ends, and `started` alone reads 2.
+    let live = |m: &crate::mesh::node::MeshHandle| {
+        let t = m.metrics_totals();
+        let n = |k: &str| t.get(k).copied().unwrap_or(0);
+        n("mesh_node_repl_started").saturating_sub(n("mesh_node_repl_ended"))
+    };
+    for _ in 0..60 * 20 {
+        if p.meshes.iter().all(|m| live(m) == 1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        p.meshes.iter().all(|m| live(m) == 1),
+        "one live replication session at both ends: A {:?} B {:?}",
+        p.meshes[0].metrics_totals(),
+        p.meshes[1].metrics_totals()
+    );
+    eprintln!(
+        "counters after the wait: A {:?} B {:?}",
+        p.meshes[0].metrics_totals(),
+        p.meshes[1].metrics_totals()
+    );
     let marks = p.marks();
     let (kid, iss) = signer_identity(&p.a.signer).await.expect("identity");
     let pen = Pen { kid, iss };
@@ -795,7 +1021,7 @@ async fn persist_adapter_room_chat_rows_deliver_to_a_member_in_cells_and_not_to_
         Value::Text("text".into()),
         Value::Text("hello".into()),
     )]);
-    let draft = content_row(&pen, "chat:message:v1", &body, &facts, &[]).expect("a draft");
+    let draft = content_row(&pen, "chat:message:v1", &body, &facts).expect("a draft");
     let statement = p.a.store.engine.sign_draft(&draft).await.expect("signed");
     p.a.store
         .put(Arc::from(&statement[..]), None)
@@ -878,6 +1104,7 @@ async fn persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells() 
                 onion_hop_xwing_pubkey: None,
             }),
             head: Some(head),
+            cohort_scope: Some("federation".into()),
             ..Default::default()
         };
         let out = publish_bind(dir.as_ref(), Some(&p.a.signer), Some(&p.a.signer), &terms)

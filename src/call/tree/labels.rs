@@ -79,3 +79,29 @@ pub const ALM_SWITCH: &str = "alm_switch";
 /// G8 — this node's uplink stalled: its legs' Channels held messages
 /// unproved past `UPLINK_STALL_MS` on two legs or more. Counted on the rise.
 pub const ALM_UPLINK_STALL: &str = "alm_uplink_stall";
+
+/// Why a primary parent failed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailoverCause {
+    /// Its link went down, or it went silent.
+    LinkDown,
+    /// It was degraded, or left the members or eligibility.
+    Health,
+    /// Its offered depth passed the bound.
+    Depth,
+}
+
+impl FailoverCause {
+    /// Every value, in order.
+    pub const ALL: &'static [Self] = &[Self::LinkDown, Self::Health, Self::Depth];
+    /// Every token, in order.
+    pub const TOKENS: &'static [&'static str] = &["link_down", "health", "depth"];
+    /// How many values.
+    pub const COUNT: usize = Self::TOKENS.len();
+
+    /// The stable label token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        Self::TOKENS[self as usize]
+    }
+}

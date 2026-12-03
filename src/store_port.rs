@@ -480,6 +480,101 @@ pub const MAX_HAS_BLOBS: usize = 1024;
 /// Most items in one `adopt_blobs` call.
 pub const MAX_ADOPT_ITEMS: usize = 16;
 
+/// What the blob gates need of the link a blob would cross: the link's
+/// shaping and the file's declared whole size. Edge supplies both and decides
+/// nothing from them; the Kernel's gate does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobLink {
+    /// The link is shaped (it carries rows only). A blob frame never rides
+    /// one; the gate is still told, so a refusal names the plane.
+    pub shaped: bool,
+    /// The file's declared whole size (the file row's `size`), never a chunk's
+    /// and never an encoded length.
+    pub whole_size: u64,
+}
+
+/// What a blob gate waits on: never a refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlobWait {
+    /// The sender's own `here` receipt is not signed yet: sign it, ask again.
+    OwnReceiptPending,
+    /// A file row is not held yet: ask again when it lands.
+    Row,
+}
+
+impl BlobWait {
+    /// The Kernel's word for the wait.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::OwnReceiptPending => "own_receipt_pending",
+            Self::Row => "wait_row",
+        }
+    }
+}
+
+/// The Kernel's blob gate answer (`blob::may_offer`, `blob::may_receive`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlobVerdict {
+    /// The blob may move.
+    Go,
+    /// Not yet. Ask again on the store's mark.
+    Wait(BlobWait),
+    /// It may not move; the Kernel's word, verbatim.
+    Refuse(RefusalName),
+}
+
+/// The Kernel word for a file of at most 16 KiB: its bytes ride in its row.
+pub const BLOB_WORD_BYTES_IN_ROW: &str = "bytes_in_row";
+/// The Kernel word: no file row names the digest (the sender's side).
+pub const BLOB_WORD_NO_FILE_ROW: &str = "no_file_row";
+/// The Kernel word: no file row names the digest (the receiver's side).
+pub const BLOB_WORD_UNSOLICITED: &str = "unsolicited_blob";
+/// The Kernel word: the bytes are not held locally.
+pub const BLOB_WORD_BYTES_NOT_HELD: &str = "bytes_not_held";
+/// The Kernel word: the sender has no held `here` at the content's scope.
+pub const BLOB_WORD_SENDER_NO_RECEIPT: &str = "sender_no_receipt";
+
+/// A chunk the held manifest does not name at its position (the store's
+/// `NotTheChunk`): refused by name, never retried.
+pub const BLOB_CHUNK_NOT_THE_CHUNK: &str = "chunk_not_the_chunk";
+/// A chunked file a held withdrawal retracts: its chunks are not kept.
+pub const BLOB_CHUNK_WITHDRAWN: &str = "chunk_withdrawn";
+/// A manifest the store will not keep (not canonical, not bound to its head,
+/// not the file's, or another is held for the stream).
+pub const BLOB_MANIFEST_REFUSED: &str = "manifest_refused";
+
+/// Whether a node holds a copy, as its own receipt says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReceiptState {
+    /// The node holds the bytes (signed once they verify against the digest).
+    Here,
+    /// The node holds no copy (signed on a cut or an eviction).
+    None,
+}
+
+/// A drafted `custody:ack:v1` row for the node key to sign. The bytes are the
+/// store's; edge signs `sig_structure` and never reads the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptDraft {
+    /// The protected header, encoded.
+    pub protected: Vec<u8>,
+    /// The payload, encoded.
+    pub payload: Vec<u8>,
+    /// The bytes the signer signs.
+    pub sig_structure: Vec<u8>,
+}
+
+/// The node's own receipt for a file row, as the store can draft it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnReceipt {
+    /// A clear scope: the node key signs this draft ([`StorePort::sign_blob_receipt`]).
+    Draft(ReceiptDraft),
+    /// A private room: the room key signs, and edge does not hold it. The host
+    /// is told and signs.
+    ToHost,
+}
+
 /// One entry of the store's feed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FeedItem {
@@ -1349,5 +1444,85 @@ pub trait StorePort: Send + Sync + 'static {
     async fn onion_exit(&self, payload: &[u8]) -> Result<PutOutcome, PortError> {
         let _ = payload;
         Err(PortError::Unavailable("onion_exit not provided".into()))
+    }
+
+    // ---- the blob receipt gates (J5) ---------------------------------------
+
+    /// **May this node offer or serve blob `id` to `peer`?** The Kernel's
+    /// `blob::may_offer`, answered unchanged: a file of at most 16 KiB is
+    /// `bytes_in_row`, no file row `no_file_row`, bytes not held
+    /// `bytes_not_held`, and a node whose own `here` is not signed yet waits
+    /// (`own_receipt_pending`). Asked before every offer and serve, every time.
+    ///
+    /// Waits on: persist `ask::blobs::may_offer_blob`. The default answers `Unavailable` (a wait).
+    async fn may_offer_blob(
+        &self,
+        peer: &PeerRef,
+        id: &BlobId,
+        link: &BlobLink,
+        bytes_held: bool,
+    ) -> Result<BlobVerdict, PortError> {
+        let _ = (peer, id, link, bytes_held);
+        Err(PortError::Unavailable(
+            "may_offer_blob not provided".to_owned(),
+        ))
+    }
+
+    /// **May this node take blob `id` offered by `from`?** The Kernel's
+    /// `blob::may_receive`: asked before the pull and again when the bytes
+    /// arrive. `unsolicited_blob`, `sender_no_receipt` and `bytes_in_row` are
+    /// refusals; a row not held yet is a wait.
+    ///
+    /// Waits on: persist `ask::blobs::may_receive_blob`. The default answers `Unavailable` (a wait).
+    async fn may_receive_blob(
+        &self,
+        from: &PeerRef,
+        id: &BlobId,
+        link: &BlobLink,
+    ) -> Result<BlobVerdict, PortError> {
+        let _ = (from, id, link);
+        Err(PortError::Unavailable(
+            "may_receive_blob not provided".to_owned(),
+        ))
+    }
+
+    /// **This node's own receipt for file row `row`**: `Here` once the bytes
+    /// verify against the digest, `None` when it holds no copy. A clear scope
+    /// answers a draft for the node key; a private room answers
+    /// [`OwnReceipt::ToHost`].
+    ///
+    /// Waits on: persist `ask::blobs::own_receipt`. The default answers `Unavailable` (a wait).
+    async fn own_blob_receipt(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        state: ReceiptState,
+    ) -> Result<OwnReceipt, PortError> {
+        let _ = (row, id, state);
+        Err(PortError::Unavailable(
+            "own_blob_receipt not provided".to_owned(),
+        ))
+    }
+
+    /// Sign a receipt draft with the node key (`Engine::sign_draft`); the
+    /// statement is then offered through [`StorePort::put`].
+    ///
+    /// Waits on: persist `Engine::sign_draft`. The default answers `Unavailable` (a wait).
+    async fn sign_blob_receipt(&self, draft: &ReceiptDraft) -> Result<Arc<[u8]>, PortError> {
+        let _ = draft;
+        Err(PortError::Unavailable(
+            "sign_blob_receipt not provided".to_owned(),
+        ))
+    }
+
+    /// Cut the bytes of file row `row` when a held withdrawal retracts it
+    /// (`ask::blobs::cut_if_withdrawn`). `true` when something was cut now.
+    ///
+    /// Waits on: persist `ask::blobs::cut_if_withdrawn`. The default answers `Unavailable` (a wait).
+    async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
+        let _ = row;
+        Err(PortError::Unavailable(
+            "cut_blob_if_withdrawn not provided".to_owned(),
+        ))
     }
 }

@@ -576,6 +576,7 @@ async fn node_with_own_route(seed_byte: u8) -> OwnRoute {
             host: "203.0.113.7".into(),
             port: 4242,
         }],
+        cohort_scope: Some("federation".into()),
         ..Default::default()
     };
     let out = publish_bind(dir.as_ref(), Some(&signer), Some(&signer), &terms)
@@ -1160,6 +1161,7 @@ async fn real_node_on(
             onion_hop_xwing_pubkey: None,
         }),
         head: Some(EngineRow::of_statement(&record).unwrap()),
+        cohort_scope: Some("federation".into()),
         ..Default::default()
     };
     let out = publish_bind(dir.as_ref(), Some(&signer), Some(&signer), &terms)
@@ -1208,6 +1210,7 @@ pub(super) fn mesh_config(
             row_book: None,
             lane: None,
             lane_changed: None,
+            pulse: None,
             replicate: ReplicateConfig {
                 readvertise_ms: 200,
                 want_timeout_ms: 300,
@@ -1724,7 +1727,7 @@ async fn store_port_live_a_chat_row_is_feed_class_2() {
         Value::Text("text".into()),
         Value::Text("hello".into()),
     )]);
-    let draft = content_row(&pen, "chat:message:v1", &body, &facts, &[]).expect("a draft");
+    let draft = content_row(&pen, "chat:message:v1", &body, &facts).expect("a draft");
     let statement = live.store.engine.sign_draft(&draft).await.expect("signed");
     let out = live.store.put(Arc::from(&statement[..]), None).await;
     println!("store_port_live CLASS chat row put -> {out:?}");

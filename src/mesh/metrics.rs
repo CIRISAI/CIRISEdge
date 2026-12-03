@@ -18,6 +18,7 @@ use super::gauge::{
     TelemetryEvent, TOKEN_EVENTS_DROPPED,
 };
 use super::link::LinkHandle;
+use super::path_events::{PathEvent, PathEventKind, PathFeed, TOKEN_PATH_EVENTS_DROPPED};
 use crate::store_port::PeerRef;
 
 /// The counter table, the refusal feed and the host's gate table, behind the
@@ -29,6 +30,7 @@ pub struct Recorder {
     /// this is bounded by the number of refusal kinds, not by traffic.
     refusals: Mutex<BTreeMap<&'static str, u64>>,
     feed: RefusalFeed,
+    path_feed: PathFeed,
     clock: Arc<dyn Clock>,
 }
 
@@ -47,6 +49,7 @@ impl Recorder {
             gates: Mutex::new(GateTable::new()),
             refusals: Mutex::new(BTreeMap::new()),
             feed: RefusalFeed::new(),
+            path_feed: PathFeed::new(),
             clock,
         }
     }
@@ -122,6 +125,10 @@ impl Recorder {
         if dropped > 0 {
             m.insert((TOKEN_EVENTS_DROPPED, Scope::Node), dropped);
         }
+        let dropped = self.path_feed.dropped();
+        if dropped > 0 {
+            m.insert((TOKEN_PATH_EVENTS_DROPPED, Scope::Node), dropped);
+        }
         m
     }
 
@@ -146,6 +153,28 @@ impl Recorder {
     #[must_use]
     pub fn take_events(&self) -> Option<mpsc::Receiver<TelemetryEvent>> {
         self.feed.take_receiver()
+    }
+
+    /// Put a path event on the feed, stamped now. Never blocks; a full feed
+    /// drops it and counts `mesh_path_events_dropped`.
+    pub fn path_event(
+        &self,
+        link: Option<LinkHandle>,
+        peer: Option<PeerRef>,
+        kind: PathEventKind,
+    ) -> bool {
+        self.path_feed.push(PathEvent {
+            at_ms: self.clock.now_ms(),
+            peer,
+            link,
+            kind,
+        })
+    }
+
+    /// The path feed's reading end. It can be taken once.
+    #[must_use]
+    pub fn take_path_events(&self) -> Option<mpsc::Receiver<PathEvent>> {
+        self.path_feed.take_receiver()
     }
 
     /// The host pushes a verdict for `scope` until `expires_at_ms` on the

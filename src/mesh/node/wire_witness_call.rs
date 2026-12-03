@@ -926,12 +926,13 @@ async fn node_on_the_real_adapters_answer_a_call_start_is_the_named_wait() {
         }
     );
     assert!(a.start_pending());
-    assert_eq!(
+    assert!(matches!(
         a.try_call_event().await,
         Some(WireEvent::Waiting {
-            cause: "call_store_unavailable"
+            cause: "call_store_unavailable",
+            ..
         })
-    );
+    ));
     // Two of the runtime's retries pass: still a wait, never a refusal.
     // Two retries of the runtime's 2 s timer, and a second more: a start that
     // waits must still be waiting, which no event can show.
@@ -948,7 +949,10 @@ async fn node_on_the_real_adapters_answer_a_call_start_is_the_named_wait() {
         !a.start_pending()
     })
     .await;
-    assert_eq!(a.try_call_event().await, Some(WireEvent::Started));
+    assert!(matches!(
+        a.try_call_event().await,
+        Some(WireEvent::Started { .. })
+    ));
     assert_eq!(a.count(call_token::STARTED), 1);
     assert!(a.call_reach().await.is_ok());
     stop(c).await;
@@ -1702,11 +1706,13 @@ async fn node_end_call_alone_delivers_the_signed_end_to_the_other_member() {
         )
         .await
         {
-            Ok(Some(WireEvent::Call(crate::call::core::CallEvent::TrackEnded {
-                stream,
-                truncated,
+            Ok(Some(WireEvent::Call {
+                event:
+                    crate::call::core::CallEvent::TrackEnded {
+                        stream, truncated, ..
+                    },
                 ..
-            }))) if stream == sa => {
+            })) if stream == sa => {
                 ended = Some(truncated);
                 break;
             }
@@ -2087,4 +2093,215 @@ async fn node_a_bulk_agreement_after_the_link_is_up_starts_the_session() {
     for m in c.meshes {
         m.shutdown(Duration::from_secs(2)).await;
     }
+}
+
+// ==================================================== telemetry witnesses (J2m)
+
+/// Everything the host of mesh `i` has been handed on its call event stream so
+/// far.
+async fn call_events_of(c: &Cast, i: usize) -> Vec<WireEvent> {
+    let mut v = Vec::new();
+    while let Some(e) = c.meshes[i].call().unwrap().try_call_event().await {
+        v.push(e);
+    }
+    v
+}
+
+/// The F1 roll gate, end to end on a real node: the pacer reads the link
+/// layer's egress backlog, publishes its budget, the node's gauges hand it to
+/// the running call, and the call's core tells the host the encoder's target
+/// and counts the tree's drain and stall verdicts. A node whose backlog is not
+/// forced hears none of it. Everything on the path is production code: the
+/// `PacerTask`, `MeshCallGauges`, `CallWire`'s gauge task and the call core.
+#[tokio::test(start_paused = true)]
+async fn node_a_running_call_hears_the_pacer_budget_and_emits_target_bitrate() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    let mut path_feed = c.meshes[0].path_events().expect("the path feed, once");
+    for i in 0..2 {
+        assert_eq!(
+            c.meshes[i]
+                .call()
+                .unwrap()
+                .join(join_spec(&c.people, i, &[0, 1]))
+                .await
+                .unwrap(),
+            JoinOutcome::Started
+        );
+    }
+    reaches(&c, 0, 1).await;
+    reaches(&c, 1, 0).await;
+    // Healthy: the pacer publishes, with no budget in force and no backlog,
+    // and the call is told nothing.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let healthy = *c.meshes[0].egress().expect("a pacer").borrow();
+    assert_eq!(healthy.rate_bps, None);
+    assert_eq!(healthy.backlog_ms, None);
+    assert!(healthy.at_ms > 0, "the pacer is publishing");
+    let before = call_events_of(&c, 0).await;
+    assert!(
+        !before.iter().any(|e| matches!(
+            e,
+            WireEvent::Call {
+                event: crate::call::core::CallEvent::TargetBitrate { .. },
+                ..
+            }
+        )),
+        "no target without a budget"
+    );
+    assert_eq!(
+        c.meshes[0]
+            .call()
+            .unwrap()
+            .call_counters()
+            .get("alm_drain_entered"),
+        None
+    );
+    // The uplink backs up: the link layer's oldest queued unit is 600 ms old.
+    c.people[0].s.layer.force_egress_age(Some(600));
+    // Bounded wait (virtual time): the encoder's target arrives within 20 s
+    // or the gate fails by name, never hangs.
+    let mut events = Vec::new();
+    let mut target = None;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        events.extend(call_events_of(&c, 0).await);
+        target = events.iter().rev().find_map(|e| match e {
+            WireEvent::Call {
+                event: crate::call::core::CallEvent::TargetBitrate { bps },
+                ..
+            } => Some(*bps),
+            _ => None,
+        });
+        if target.is_some() {
+            break;
+        }
+    }
+    let reading = *c.meshes[0].egress().unwrap().borrow();
+    assert_eq!(reading.backlog_ms, Some(600));
+    assert!(reading.stall && reading.rate_bps.is_some(), "{reading:?}");
+    let bps = target.unwrap_or_else(|| {
+        panic!(
+            "no TargetBitrate within 20 s of virtual time through the real pacer and adapter: {reading:?}, {:?}",
+            c.meshes[0].call().unwrap().call_counters()
+        )
+    });
+    assert!(
+        bps > 0 && Some(bps) <= reading.media_bps.map(|m| m.max(64_000)),
+        "the budget's media share: {bps} of {reading:?}"
+    );
+    let counts = c.meshes[0].call().unwrap().call_counters();
+    assert!(
+        counts.get("alm_drain_entered").copied().unwrap_or(0) >= 1,
+        "the tree saw the backlog: {counts:?}"
+    );
+    assert!(
+        counts.get("alm_uplink_stall").copied().unwrap_or(0) >= 1
+            || counts.get("alm_shed").copied().unwrap_or(0) >= 1,
+        "and held a stall verdict or shed: {counts:?}"
+    );
+    // The same transition is on the host's path feed, counted once.
+    let mut engaged = 0;
+    while let Ok(e) = path_feed.try_recv() {
+        if matches!(
+            e.kind,
+            crate::mesh::path_events::PathEventKind::BudgetEngaged { .. }
+        ) {
+            assert_eq!((e.peer, e.link), (None, None), "node-wide");
+            engaged += 1;
+        }
+    }
+    assert_eq!(engaged, 1);
+    assert_eq!(count_node(&c.meshes[0], "mesh_budget_engaged"), 1);
+    // The control: bob's backlog is not forced, and his call hears no target.
+    let bob = call_events_of(&c, 1).await;
+    assert!(!bob.iter().any(|e| matches!(
+        e,
+        WireEvent::Call {
+            event: crate::call::core::CallEvent::TargetBitrate { .. },
+            ..
+        }
+    )));
+    assert_eq!(c.meshes[1].egress().unwrap().borrow().rate_bps, None);
+    stop(c).await;
+}
+
+/// The load ladder's changes are readable from the handle, oldest first, each
+/// with its cause, and each is on the path feed once as it happens.
+#[tokio::test(start_paused = true)]
+async fn tier_changes_are_readable_from_the_mesh_handle_with_cause() {
+    use crate::load_ladder::{LoadPressure, ServiceTier};
+    use crate::mesh::path_events::PathEventKind;
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[false, false],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    let m = &c.meshes[0];
+    let mut feed = m.path_events().unwrap();
+    assert!(m.tier_changes().is_empty(), "nothing has moved");
+    let tier = m.set_load_pressure(LoadPressure::Critical);
+    assert_ne!(
+        tier,
+        ServiceTier::FullOps,
+        "critical pressure raises the tier"
+    );
+    let changes = m.tier_changes();
+    assert!(!changes.is_empty(), "the change is in the log");
+    assert_eq!(changes[0].from, ServiceTier::FullOps);
+    assert_eq!(changes.last().unwrap().to, tier);
+    assert_eq!(
+        changes[0].cause, "host:critical",
+        "the host's reading, by name"
+    );
+    // Read twice: the log is not drained by reading it.
+    assert_eq!(m.tier_changes(), changes);
+    let mut on_feed = Vec::new();
+    while let Ok(e) = feed.try_recv() {
+        if let PathEventKind::TierChanged(t) = e.kind {
+            on_feed.push(t);
+        }
+    }
+    assert_eq!(on_feed, changes, "each change on the feed, once");
+    stop(c).await;
+}
+
+/// A media dial that outlived its window is counted when it is forgotten, so
+/// the keeper's silent retry is a number: one count per expired dial, none for
+/// a dial still inside its window.
+#[tokio::test(start_paused = true)]
+async fn a_media_dial_past_its_window_is_counted_before_the_retry() {
+    let now = Instant::now();
+    let mut dialling: HashMap<[u8; 16], Instant> = HashMap::new();
+    dialling.insert([1; 16], now);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    dialling.insert([2; 16], Instant::now());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    // [1] is ten seconds old: expired. [2] is six: still in flight.
+    assert_eq!(
+        super::forget_expired_dials(&mut dialling, Instant::now()),
+        1
+    );
+    assert!(!dialling.contains_key(&[1; 16]) && dialling.contains_key(&[2; 16]));
+    assert_eq!(
+        super::forget_expired_dials(&mut dialling, Instant::now()),
+        0
+    );
+    assert_eq!(
+        super::TOKEN_MEDIA_DIAL_WINDOW_EXPIRED,
+        "mesh_media_dial_window_expired"
+    );
 }

@@ -55,11 +55,13 @@ impl DirectItem {
                 link,
                 proposed,
                 part_size,
+                punch: super::super::PunchStats::default(),
             },
             Self::Failed { failure, proposed } => LinkEvent::DirectFailed {
                 link,
                 failure,
                 proposed,
+                punch: super::super::PunchStats::default(),
             },
             Self::Down => LinkEvent::DirectDown { link },
         }

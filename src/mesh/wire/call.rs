@@ -94,7 +94,9 @@ use crate::call::api::{
     MemberAsker, MemberReply, Ports, SharedMediaOut,
 };
 use crate::call::auth::{BindingSigner, CodecMap, Framing, MemberAnswer, StreamKind};
-use crate::call::core::{CallEvent, CallStart, CoreError, Roster};
+use crate::call::core::{
+    CallEvent, CallStart, CallSummary, CoreError, LegMs, LegPath, LegStats, Roster, StreamStats,
+};
 use crate::call::inner::HopKey as CallHopKey;
 use crate::call::keys::CallKeys;
 use crate::call::port::{
@@ -108,7 +110,8 @@ use crate::call::types::{MemberIx, RoomRef, StreamId};
 use crate::call::wire::{trailer_source_ms, TRAILER_LEN};
 use crate::mesh::budget::Class as PaceClass;
 use crate::mesh::frame::Frame;
-use crate::mesh::link::LinkHandle;
+use crate::mesh::gauge::{RefusalFeed, Scope, TelemetryEvent};
+use crate::mesh::link::{LinkHandle, PathKind};
 use crate::mesh::media::{MediaIn, MediaPort, MediaSendError, SharedSeal};
 use crate::mesh::pace::{Lane as PaceLane, PaceSink, PacerHandle, Queued};
 use crate::store_port::{PeerRef, PortError};
@@ -122,6 +125,17 @@ pub const END_DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
 pub const CONTROL_BACKLOG: usize = 64;
 /// How long a started call's pending retry waits between asks.
 pub const RETRY_EVERY: Duration = Duration::from_secs(2);
+/// How often the call reads the node's budget and drains its refusals.
+pub const GAUGE_EVERY: Duration = Duration::from_millis(250);
+/// A leg whose oldest unproved message has waited this long is stalled
+/// (the relay tree's `UPLINK_STALL_MS`).
+pub const LEG_STALL_MS: f64 = 400.0;
+/// Stalled legs that make it the uplink that is stalled, not one slow peer
+/// (the relay tree's `UPLINK_STALL_LEGS`).
+pub const UPLINK_STALL_LEGS: usize = 2;
+/// The link gauges (round trip, queue age) are read every this many
+/// [`GAUGE_EVERY`] ticks: once a second.
+pub const LEG_GAUGE_TICKS: u64 = 4;
 
 /// Refusal and drop tokens of this file. None carries a name or an address.
 pub mod token {
@@ -290,19 +304,84 @@ pub enum JoinOutcome {
 }
 
 /// What the host hears besides frames.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WireEvent {
     /// The call start is waiting for the store.
     Waiting {
         /// Why.
         cause: &'static str,
+        /// When, on the node clock.
+        at_ms: u64,
     },
     /// The call started (after a wait).
-    Started,
-    /// An event of the running call.
-    Call(CallEvent),
-    /// The call ended.
-    Ended,
+    Started {
+        /// When, on the node clock.
+        at_ms: u64,
+    },
+    /// An event of the running call, with the time it happened.
+    Call {
+        /// When, on the node clock.
+        at_ms: u64,
+        /// What.
+        event: CallEvent,
+    },
+    /// The call ended, with what it came to.
+    Ended(Box<CallSummary>),
+}
+
+impl WireEvent {
+    /// When the event happened, on the node clock.
+    #[must_use]
+    pub fn at_ms(&self) -> u64 {
+        match self {
+            WireEvent::Waiting { at_ms, .. }
+            | WireEvent::Started { at_ms }
+            | WireEvent::Call { at_ms, .. } => *at_ms,
+            WireEvent::Ended(s) => s.ended_at_ms,
+        }
+    }
+}
+
+/// The node budget as a running call reads it. The call feeds it to the relay
+/// tree, which sheds and drains on it, and turns its media share into the
+/// encoder's target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CallBudget {
+    /// The rate in force, if a budget is engaged.
+    pub rate_bps: Option<f64>,
+    /// The media share of it.
+    pub media_bps: Option<f64>,
+    /// The uplink-stall verdict.
+    pub stall: bool,
+    /// The egress backlog: the age of the oldest queued unit (`None`: nothing
+    /// queued).
+    pub backlog_ms: Option<u64>,
+    /// How old the reading is.
+    pub age_ms: u32,
+}
+
+/// What the node knows that the call cannot: the budget, and each link's round
+/// trip and queue age. Polled, never pushed: the call asks every
+/// [`GAUGE_EVERY`] and at [`LEG_GAUGE_TICKS`] times that for the links.
+pub trait CallGauges: Send + Sync + 'static {
+    /// The node budget's reading now; `None` when there is none to give.
+    fn budget(&self) -> Option<CallBudget>;
+    /// The smoothed round trip of `link`, in milliseconds.
+    fn rtt_ms(&self, link: LinkHandle) -> Option<f64>;
+    /// The age of the oldest unproved message on `link`, in milliseconds past
+    /// the link's propagation floor (0: nothing outstanding).
+    fn queue_age_ms(&self, link: LinkHandle) -> Option<f64>;
+}
+
+/// The call's path kind for the mesh's.
+#[must_use]
+pub const fn leg_path(p: PathKind) -> LegPath {
+    match p {
+        PathKind::Neighbour => LegPath::Neighbour,
+        PathKind::Forwarded { hops } => LegPath::Forwarded { hops },
+        PathKind::Direct => LegPath::Direct,
+        PathKind::Unknown => LegPath::Unknown,
+    }
 }
 
 /// Why a call function was refused.
@@ -361,6 +440,12 @@ pub struct CallLinkInput {
     pub seal: SharedSeal,
     /// The link is shaped. Calls ride unshaped links only.
     pub shaped: bool,
+    /// The path the link travels now.
+    pub path: PathKind,
+    /// Milliseconds from the media dial to this link coming up, if the runtime
+    /// dialled it. Elapsed time, not a clock reading: the dial and the call
+    /// read different clocks.
+    pub dial_ms: Option<u64>,
 }
 
 // -------------------------------------------------------------------- adapters
@@ -465,7 +550,7 @@ impl PaceSink for CallPaceSink {
             .as_ref()
             .map(|a| a.call.clone());
         let Some(call) = call else {
-            self.shared.bump(token::RELEASED_NO_CALL);
+            self.shared.refuse(token::RELEASED_NO_CALL);
             return;
         };
         let class = call_class(item.class);
@@ -558,6 +643,8 @@ struct LinkRec {
     seal: SharedSeal,
     up_ix: Option<MemberIx>,
     tasks: Vec<JoinHandle<()>>,
+    path: PathKind,
+    dial_ms: Option<u64>,
 }
 
 struct Active {
@@ -566,6 +653,9 @@ struct Active {
     roster: Roster,
     asker_roster: Arc<Mutex<Roster>>,
     tasks: Vec<JoinHandle<()>>,
+    /// Why this node left, once it did: `call_end_left` or
+    /// `call_end_backgrounded`.
+    left: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -610,11 +700,23 @@ struct Shared {
     events_tx: mpsc::Sender<WireEvent>,
     events_rx: tokio::sync::Mutex<mpsc::Receiver<WireEvent>>,
     counts: Mutex<BTreeMap<&'static str, u64>>,
+    gauges: Mutex<Option<Arc<dyn CallGauges>>>,
+    refusals: RefusalFeed,
 }
 
 impl Shared {
     fn bump(&self, token: &'static str) {
         *lock(&self.counts).entry(token).or_insert(0) += 1;
+    }
+
+    /// Count a refusal and put it on the timestamped feed.
+    fn refuse(&self, token: &'static str) {
+        self.bump(token);
+        self.refusals.push(TelemetryEvent {
+            token,
+            scope: Scope::Node,
+            at_ms: self.cfg.clock.now_ms(),
+        });
     }
 
     fn event(&self, e: WireEvent) {
@@ -647,6 +749,8 @@ impl CallWire {
                 events_tx,
                 events_rx: tokio::sync::Mutex::new(events_rx),
                 counts: Mutex::new(BTreeMap::new()),
+                gauges: Mutex::new(None),
+                refusals: RefusalFeed::new(),
             }),
         }
     }
@@ -754,18 +858,18 @@ impl CallWire {
     /// [`CallWireError`].
     pub async fn join(&self, spec: JoinSpec) -> Result<JoinOutcome, CallWireError> {
         if let Some(why) = *lock(&self.shared.refusal) {
-            self.shared.bump(why);
+            self.shared.refuse(why);
             return Err(CallWireError::Refused(why));
         }
         {
             let g = lock(&self.shared.state);
             if g.active.is_some() || g.pending.is_some() {
-                self.shared.bump(token::ALREADY_IN_A_CALL);
+                self.shared.refuse(token::ALREADY_IN_A_CALL);
                 return Err(CallWireError::AlreadyInACall);
             }
         }
         if spec.roster.index_of(&self.shared.cfg.me).is_none() {
-            self.shared.bump(token::NOT_A_MEMBER);
+            self.shared.refuse(token::NOT_A_MEMBER);
             return Err(CallWireError::NotAMember);
         }
         match self.ask_me(&spec.room).await {
@@ -774,13 +878,16 @@ impl CallWire {
                 Ok(JoinOutcome::Started)
             }
             Ask::NotMember => {
-                self.shared.bump(token::NOT_A_MEMBER);
+                self.shared.refuse(token::NOT_A_MEMBER);
                 Err(CallWireError::NotAMember)
             }
             Ask::Wait(cause) => {
                 lock(&self.shared.state).pending = Some(spec);
                 self.shared.bump(token::START_WAITING);
-                self.shared.event(WireEvent::Waiting { cause });
+                self.shared.event(WireEvent::Waiting {
+                    cause,
+                    at_ms: self.shared.cfg.clock.now_ms(),
+                });
                 Ok(JoinOutcome::Waiting { cause })
             }
         }
@@ -811,16 +918,22 @@ impl CallWire {
             Ask::Wait(_) => {}
             Ask::NotMember => {
                 lock(&self.shared.state).pending = None;
-                self.shared.bump(token::NOT_A_MEMBER);
-                self.shared.event(WireEvent::Ended);
+                self.shared.refuse(token::NOT_A_MEMBER);
+                self.shared.event(WireEvent::Ended(Box::new(
+                    self.unstarted_summary(&spec, token::NOT_A_MEMBER),
+                )));
             }
             Ask::Member => {
                 lock(&self.shared.state).pending = None;
-                if self.start(spec).is_ok() {
+                if self.start(spec.clone()).is_ok() {
                     self.shared.bump(token::STARTED);
-                    self.shared.event(WireEvent::Started);
+                    self.shared.event(WireEvent::Started {
+                        at_ms: self.shared.cfg.clock.now_ms(),
+                    });
                 } else {
-                    self.shared.event(WireEvent::Ended);
+                    self.shared.event(WireEvent::Ended(Box::new(
+                        self.unstarted_summary(&spec, "call_start_failed"),
+                    )));
                 }
             }
         }
@@ -830,7 +943,7 @@ impl CallWire {
         // A room with no epoch key (a public room) is refused here, by one
         // token, before any key is derived and before any link is asked for.
         if !self.shared.cfg.keys.holds(&spec.key) {
-            self.shared.bump(token::ROOM_HAS_NO_KEY);
+            self.shared.refuse(token::ROOM_HAS_NO_KEY);
             return Err(CallWireError::Refused(token::ROOM_HAS_NO_KEY));
         }
         let cfg = &self.shared.cfg;
@@ -871,10 +984,14 @@ impl CallWire {
         let shared = Arc::clone(&self.shared);
         let pump_call = call.clone();
         let pump = tokio::spawn(async move {
-            while let Some(e) = pump_call.next_event().await {
-                shared.event(WireEvent::Call(e));
+            while let Some(t) = pump_call.next_timed_event().await {
+                shared.event(WireEvent::Call {
+                    at_ms: t.at_ms,
+                    event: t.event,
+                });
             }
         });
+        let gauge_task = tokio::spawn(run_gauges(Arc::clone(&self.shared), call.clone()));
         {
             let mut g = lock(&self.shared.state);
             g.active = Some(Active {
@@ -882,7 +999,8 @@ impl CallWire {
                 room: spec.room.clone(),
                 roster: spec.roster,
                 asker_roster,
-                tasks: vec![driver_task, pump],
+                tasks: vec![driver_task, pump, gauge_task],
+                left: None,
             });
         }
         // The media links are wanted once the roster is on the call: the
@@ -908,22 +1026,90 @@ impl CallWire {
             return Err(CallWireError::NoCall);
         };
         let _ = active.call.end();
-        self.shared.event(WireEvent::Ended);
         // The signed end of each own stream (with its final sequence) is sent
         // by the call's driver AFTER `end`, over the links. The links, their
         // control senders and the media links are released only when the driver
         // has finished sending (it ends by itself on `End`), or after a bound:
-        // tearing them down at once would outrun the end message.
+        // tearing them down at once would outrun the end message. The host's
+        // `Ended` follows the drain, so the summary holds its counts.
         let wire = self.clone();
-        let mut tasks = active.tasks;
+        let call = active.call.clone();
+        let cause = active.left.unwrap_or("call_end_host");
+        let (room, call_id) = (active.room.clone(), call.call_id());
+        let mut tasks = active.tasks.into_iter();
         tokio::spawn(async move {
-            if let Some(driver) = tasks.first_mut() {
-                let _ = tokio::time::timeout(END_DRAIN, driver).await;
+            let driver = tasks.next();
+            let pump = tasks.next();
+            let finished = match driver {
+                Some(d) => tokio::time::timeout(END_DRAIN, d).await.is_ok(),
+                None => true,
+            };
+            // The events the drain made reach the host before `Ended`.
+            if let Some(p) = pump {
+                let _ = tokio::time::timeout(Duration::from_millis(500), p).await;
             }
+            let now = wire.shared.cfg.clock.now_ms();
+            let mut summary = call.summary().unwrap_or_else(|| CallSummary {
+                call_id,
+                room,
+                cause,
+                started_at_ms: now,
+                ended_at_ms: now,
+                members_seen: 0,
+                legs_up: 0,
+                legs_down: 0,
+                leg_ms_by_path: LegMs::default(),
+                path_changes: 0,
+                failovers: 0,
+                stranded_ms: 0,
+                paused_ms: 0,
+                key_rolls: 0,
+                last_epoch: 0,
+                own: Vec::new(),
+                received: Vec::new(),
+                keyframes_wanted: 0,
+                target_bitrate_last_bps: None,
+                frames_dropped_host_behind: 0,
+                counts: BTreeMap::new(),
+            });
+            summary.cause = cause;
+            if !finished {
+                // The driver did not stop in time: the last window's reading.
+                summary.ended_at_ms = now;
+            }
+            wire.shared.event(WireEvent::Ended(Box::new(summary)));
             wire.release_after_end();
             drop(tasks);
         });
         Ok(())
+    }
+
+    /// What a call that never ran came to.
+    fn unstarted_summary(&self, spec: &JoinSpec, cause: &'static str) -> CallSummary {
+        let now = self.shared.cfg.clock.now_ms();
+        CallSummary {
+            call_id: spec.call_id,
+            room: spec.room.clone(),
+            cause,
+            started_at_ms: now,
+            ended_at_ms: now,
+            members_seen: 0,
+            legs_up: 0,
+            legs_down: 0,
+            leg_ms_by_path: LegMs::default(),
+            path_changes: 0,
+            failovers: 0,
+            stranded_ms: 0,
+            paused_ms: 0,
+            key_rolls: 0,
+            last_epoch: 0,
+            own: Vec::new(),
+            received: Vec::new(),
+            keyframes_wanted: 0,
+            target_bitrate_last_bps: None,
+            frames_dropped_host_behind: 0,
+            counts: BTreeMap::new(),
+        }
     }
 
     /// The call's links and control senders go once the end has been sent. A
@@ -952,7 +1138,7 @@ impl CallWire {
     /// roster.
     pub fn on_link_attributed(&self, input: CallLinkInput) {
         if input.shaped {
-            self.shared.bump(token::LINK_SHAPED);
+            self.shared.refuse(token::LINK_SHAPED);
             return;
         }
         let CallLinkInput {
@@ -964,6 +1150,8 @@ impl CallWire {
             media_in,
             seal,
             shaped: _,
+            path,
+            dial_ms,
         } = input;
         lock(&self.shared.state).links.insert(
             link,
@@ -976,9 +1164,30 @@ impl CallWire {
                 seal,
                 up_ix: None,
                 tasks: Vec::new(),
+                path,
+                dial_ms,
             },
         );
         self.bring_up(link);
+    }
+
+    /// The path `link` travels changed (it went direct, or fell back). A link
+    /// the call does not hold is ignored.
+    pub fn on_path_changed(&self, link: LinkHandle, path: PathKind) {
+        let call = {
+            let mut g = lock(&self.shared.state);
+            let Some(rec) = g.links.get_mut(&link) else {
+                return;
+            };
+            rec.path = path;
+            if rec.up_ix.is_none() {
+                return;
+            }
+            g.active.as_ref().map(|a| a.call.clone())
+        };
+        if let Some(call) = call {
+            call.path_changed(CallLinkId(link.0), leg_path(path));
+        }
     }
 
     fn bring_up(&self, link: LinkHandle) {
@@ -999,7 +1208,7 @@ impl CallWire {
             return;
         }
         let Some(ix) = active.roster.index_of(&rec.peer) else {
-            self.shared.bump(token::LINK_NOT_ON_ROSTER);
+            self.shared.refuse(token::LINK_NOT_ON_ROSTER);
             return;
         };
         // The first announcement takes the inbound queue and starts its tasks;
@@ -1027,10 +1236,12 @@ impl CallWire {
             tx_key: CallHopKey::from_bytes(*keys.seal.as_bytes()),
             link_id: rec.link_id,
             out,
+            path: leg_path(rec.path),
+            opened_ms: rec.dial_ms,
         };
         let call = active.call.clone();
         if call.link_event(up).is_err() {
-            self.shared.bump("call_link_event_refused");
+            self.shared.refuse("call_link_event_refused");
             return;
         }
         rec.up_ix = Some(ix);
@@ -1124,7 +1335,7 @@ impl CallWire {
         let (call, ix) = {
             let g = lock(&self.shared.state);
             let Some(rec) = g.links.get(&link) else {
-                self.shared.bump(token::FRAME_UNKNOWN_LINK);
+                self.shared.refuse(token::FRAME_UNKNOWN_LINK);
                 return;
             };
             // The member index is read from the roster now, not kept from when
@@ -1137,7 +1348,7 @@ impl CallWire {
         };
         match (call, ix) {
             (Some(call), Some(ix)) => call.on_control(ix, bytes),
-            _ => self.shared.bump(token::FRAME_NO_CALL),
+            _ => self.shared.refuse(token::FRAME_NO_CALL),
         }
     }
 
@@ -1273,6 +1484,13 @@ impl CallWire {
             .need_call()?
             .leave(backgrounded)
             .map_err(CallWireError::Call);
+        if let Some(a) = lock(&self.shared.state).active.as_mut() {
+            a.left = Some(if backgrounded {
+                "call_end_backgrounded"
+            } else {
+                "call_end_left"
+            });
+        }
         if !backgrounded {
             self.sync_media(&[], None);
         }
@@ -1302,6 +1520,49 @@ impl CallWire {
         self.shared.events_rx.lock().await.try_recv().ok()
     }
 
+    /// Where the call reads the node's budget and each link's round trip and
+    /// queue age. Without it the call hears none of them and the encoder target
+    /// and the shed never fire; the runtime sets it once the pacer exists.
+    pub fn set_gauges(&self, gauges: Arc<dyn CallGauges>) {
+        *lock(&self.shared.gauges) = Some(gauges);
+    }
+
+    /// The call's refusals with the time each happened, once: the reading end
+    /// of a bounded feed that never blocks the call (a full feed drops the new
+    /// event and counts `mesh_telemetry_events_dropped`). A wait is not a
+    /// refusal and is not on it.
+    #[must_use]
+    pub fn refusals(&self) -> Option<mpsc::Receiver<TelemetryEvent>> {
+        self.shared.refusals.take_receiver()
+    }
+
+    /// One row per live leg of the running call (empty with no call), once a
+    /// second: path, round trip, bitrates, loss, jitter, and the media link's
+    /// own congestion counters.
+    #[must_use]
+    pub fn call_leg_stats(&self) -> Vec<LegStats> {
+        let Some(call) = self.call() else {
+            return Vec::new();
+        };
+        let mut rows = call.leg_stats();
+        let g = lock(&self.shared.state);
+        for r in &mut rows {
+            if let Some(rec) = g.links.get(&LinkHandle(r.link)) {
+                let c = rec.media.counters();
+                r.media_congested = c.congested;
+                r.media_in_shed = c.in_shed;
+            }
+        }
+        rows
+    }
+
+    /// One row per stream the running call sent or heard, an ended stream for
+    /// 30 s after it ended (empty with no call).
+    #[must_use]
+    pub fn call_stream_stats(&self) -> Vec<StreamStats> {
+        self.call().map(|c| c.stream_stats()).unwrap_or_default()
+    }
+
     /// Whether a call start is waiting for the store.
     #[must_use]
     pub fn start_pending(&self) -> bool {
@@ -1313,6 +1574,64 @@ enum Ask {
     Member,
     NotMember,
     Wait(&'static str),
+}
+
+/// The running call's feed from the node: the budget every [`GAUGE_EVERY`],
+/// each link's round trip and queue age every [`LEG_GAUGE_TICKS`] ticks, and the
+/// refusals the call made, put on the timestamped feed. Ends with the call.
+async fn run_gauges(shared: Arc<Shared>, call: Call) {
+    let mut tick = tokio::time::interval(GAUGE_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut n = 0u64;
+    // Legs whose oldest unproved message is stalled, as of the last link read.
+    let mut stalled_legs = 0usize;
+    loop {
+        tick.tick().await;
+        if lock(&shared.state).active.is_none() {
+            break;
+        }
+        n += 1;
+        for (at_ms, token) in call.drain_refusals() {
+            shared.refusals.push(TelemetryEvent {
+                token,
+                scope: Scope::Node,
+                at_ms,
+            });
+        }
+        let Some(g) = lock(&shared.gauges).clone() else {
+            continue;
+        };
+        if let Some(b) = g.budget() {
+            // The stall verdict is the node's, or the legs': two or more legs
+            // whose oldest unproved message has waited past the stall bound.
+            let stall = b.stall || stalled_legs >= UPLINK_STALL_LEGS;
+            call.estimate(b.rate_bps, b.media_bps, stall, b.backlog_ms, b.age_ms);
+        }
+        if !n.is_multiple_of(LEG_GAUGE_TICKS) {
+            continue;
+        }
+        let legs: Vec<(LinkHandle, MemberIx)> = {
+            let st = lock(&shared.state);
+            let Some(a) = st.active.as_ref() else { break };
+            st.links
+                .iter()
+                .filter(|(_, r)| r.up_ix.is_some())
+                .filter_map(|(l, r)| Some((*l, a.roster.index_of(&r.peer)?)))
+                .collect()
+        };
+        stalled_legs = 0;
+        for (link, ix) in legs {
+            if let Some(ms) = g.rtt_ms(link) {
+                call.rtt(ix, ms);
+            }
+            if let Some(q) = g.queue_age_ms(link) {
+                call.leg(ix, q, q > 0.0);
+                if q >= LEG_STALL_MS {
+                    stalled_legs += 1;
+                }
+            }
+        }
+    }
 }
 
 async fn run_driver(driver: CallDriver) {

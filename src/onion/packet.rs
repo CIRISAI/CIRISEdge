@@ -19,7 +19,7 @@
 //! a publication from a targeted delivery or its position on the path.
 //!
 //! **The hop KEM is X-Wing as the draft defines it** (CC 5.4.6 item 3, binding
-//! property (a)): draft-connolly-cfrg-xwing-kem-06, ML-KEM-768 ‖ X25519 with
+//! property (a)): draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`; `06` in `onion_xwing06...` is the identifier's name), ML-KEM-768 ‖ X25519 with
 //! the draft's SHA3-256 combiner `SHA3-256(ss_M ‖ ss_X ‖ ct_X ‖ pk_X ‖ "\.//^\")`,
 //! from libcrux (`libcrux_kem::Algorithm::XWingKemDraft06`). The ciphertext is
 //! `ct_M ‖ ct_X` (1088 + 32 bytes). Because ML-KEM cannot be blinded, the
@@ -74,7 +74,7 @@ use crate::mesh::handshake::StaticDecap;
 pub const CONSTRUCTION_ID: &[u8] = b"onion_xwing06_hkdf_sha3_256_aes256gcm_lioness_shake256";
 /// The packet format's name on the rendezvous row (`format`, CC 3.1.4).
 pub const FORMAT: &str = "outfox-xwing-v1";
-/// The X-Wing draft-06 combiner label, `"\.//^\"`.
+/// The X-Wing combiner (draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`)) label, `"\.//^\"`.
 pub const XWING_LABEL: [u8; 6] = [0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c];
 /// ML-KEM-768 ciphertext.
 pub const ML_KEM_CT: usize = ml_kem::ML_KEM_768_CIPHERTEXT_LEN;
@@ -151,7 +151,7 @@ impl std::fmt::Debug for HopKey {
 }
 
 impl HopKey {
-    /// The X-Wing public key bytes, `pk_M ‖ pk_X` (draft-06 order).
+    /// The X-Wing public key bytes, `pk_M ‖ pk_X` (revision 11 order).
     #[must_use]
     pub fn xwing_bytes(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(XWING_PK);
@@ -211,7 +211,7 @@ fn split_public(pk: &[u8]) -> Result<HopKey, OnionError> {
 
 impl HopKey {
     /// A hop key from its 1,216 published bytes (`pk_M ‖ pk_X`), refused
-    /// unless libcrux decodes it as an X-Wing draft-06 public key.
+    /// unless libcrux decodes it as an X-Wing public key (draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`)).
     ///
     /// # Errors
     /// [`OnionError::Malformed`] for a wrong length; [`OnionError::Crypto`]
@@ -239,7 +239,7 @@ impl HopSecret {
         })
     }
 
-    /// The X-Wing key pair of a 32-byte draft seed (`KeyGen` of draft-06,
+    /// The X-Wing key pair of a 32-byte draft seed (`KeyGen` of draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`),
     /// through libcrux).
     ///
     /// # Errors
@@ -293,7 +293,7 @@ impl HopSecret {
         })
     }
 
-    /// The split form of an X-Wing seed, expanded exactly as draft-06 does
+    /// The split form of an X-Wing seed, expanded exactly as revision 11 does (libcrux: `XWingKemDraft06`)
     /// (`SHAKE256(seed, 96)`: the first 64 bytes are ML-KEM's `d ‖ z`, the
     /// last 32 the X25519 scalar). For the cross-form witness.
     ///
@@ -359,7 +359,7 @@ impl HopSecret {
     }
 }
 
-/// The X-Wing draft-06 combiner:
+/// The X-Wing combiner (draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`)):
 /// `SHA3-256(ss_M ‖ ss_X ‖ ct_X ‖ pk_X ‖ "\.//^\")`.
 #[must_use]
 pub fn xwing_combiner(
@@ -1271,7 +1271,7 @@ mod tests {
 
     /// The node's own custody (`StaticKeySource` resolved to a
     /// [`StaticDecap`]; ciris-crypto's X-Wing, the RustCrypto `x-wing`
-    /// crate) and libcrux's draft-06 seed form agree on the public key and
+    /// crate) and libcrux's `XWingKemDraft06` seed form agree on the public key and
     /// on every peel, byte for byte: a hop key held in custody answers the
     /// packets built to the key the route row publishes.
     #[test]
@@ -1407,4 +1407,40 @@ mod tests {
         "13e3ef27d46cab4f8cde8cfce6b423447408fd94e0bdffdee4fcee11f87d8386", // exit_body_sha3
         "d4005ef344b5bacd6c0a0dfa36f869cbd9f6b4a50fa2a3811e351be1ae7ce005", // replay_tag_hop1
     ];
+
+    // ─── X-Wing revision 11 known answers ───
+
+    const XWING_REV11_VECTORS: &str = include_str!("vectors/draft-connolly-cfrg-xwing-kem-11.json");
+    /// sha256 of the vendored file: CIRISVerify v23.11.0 (a51f237d),
+    /// `src/ciris-crypto/tests/vectors/xwing/draft-connolly-cfrg-xwing-kem-11.json`.
+    const XWING_REV11_SHA256: &str =
+        "4029f8b1ad74abf82ecee9ca2bd781a31bd3aa260973e474a32be606836d4647";
+
+    /// libcrux's `XWingKemDraft06` produces the bytes of
+    /// draft-connolly-cfrg-xwing-kem revision 11: key generation from the
+    /// seed, derandomised encapsulation (`eseed`), and decapsulation.
+    #[test]
+    fn xwing_libcrux_draft06_matches_the_revision_11_known_answers() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            hex::encode(Sha256::digest(XWING_REV11_VECTORS.as_bytes())),
+            XWING_REV11_SHA256,
+            "the vendored file is verify v23.11.0's"
+        );
+        let cases: Vec<serde_json::Value> = serde_json::from_str(XWING_REV11_VECTORS).unwrap();
+        assert_eq!(cases.len(), 3);
+        let h = |c: &serde_json::Value, k: &str| hex::decode(c[k].as_str().unwrap()).unwrap();
+        let alg = libcrux_kem::Algorithm::XWingKemDraft06;
+        for (n, c) in cases.iter().enumerate() {
+            let seed = h(c, "seed");
+            let (sk, pk) = libcrux_kem::key_gen_derand(alg, &seed).unwrap();
+            assert_eq!(pk.encode(), h(c, "pk"), "case {n}: pk");
+            let (ss, ct) = pk.encapsulate_derand(&h(c, "eseed")).unwrap();
+            assert_eq!(ct.encode(), h(c, "ct"), "case {n}: ct");
+            assert_eq!(ss.encode(), h(c, "ss"), "case {n}: ss (encapsulate)");
+            let ct2 = libcrux_kem::Ct::decode(alg, &h(c, "ct")).unwrap();
+            let ss2 = ct2.decapsulate(&sk).unwrap();
+            assert_eq!(ss2.encode(), h(c, "ss"), "case {n}: ss (decapsulate)");
+        }
+    }
 }

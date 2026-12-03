@@ -498,9 +498,12 @@ pub(super) struct AlmState {
     pub(super) labels: Vec<&'static str>,
     /// Failovers waiting on the new parent's first chunk: when the old primary
     /// was last heard, and why it failed.
-    failing_over: BTreeMap<StreamId, (u64, crate::telemetry::FailoverCause)>,
+    failing_over: BTreeMap<StreamId, (u64, crate::call::tree::labels::FailoverCause)>,
     /// Finished failover gaps, for the call to book.
-    pub(super) gaps: Vec<(crate::telemetry::FailoverCause, std::time::Duration)>,
+    pub(super) gaps: Vec<(
+        crate::call::tree::labels::FailoverCause,
+        std::time::Duration,
+    )>,
     /// How many of each decision the `av_plane` ledger has heard of.
     booked: BTreeMap<DecisionKind, u64>,
     /// The newest room epoch seen on each stream.
@@ -1158,6 +1161,14 @@ impl AlmState {
     /// own media now: its uplink stalled, a drain on, or row STALE dropping.
     pub(super) fn withholding_media(&self) -> bool {
         self.uplink_stall || self.drain.active() || self.sends_stale()
+    }
+
+    /// Whether this node holds its OWN media back at the source now: row DR
+    /// (draining) or row STALE (it would arrive stale). An uplink-stall verdict
+    /// alone (G8) does not: a stalled publisher sheds to one direct child and
+    /// still publishes to it.
+    pub(super) fn withholds_own_publishing(&self) -> bool {
+        self.drain.active() || self.sends_stale()
     }
 
     /// 45.3 (R29) — this node's own stream's STAMP frame for its offers, or
@@ -3246,7 +3257,7 @@ pub enum TreeOut {
     /// A failover finished: the stream was without a primary for `gap`.
     FailoverGap {
         /// Why it failed over.
-        cause: crate::telemetry::FailoverCause,
+        cause: crate::call::tree::labels::FailoverCause,
         /// How long.
         gap: Duration,
     },
@@ -3566,6 +3577,13 @@ impl RoomTree {
     #[must_use]
     pub fn uplink_stalled(&self) -> bool {
         self.st.uplink_stalled()
+    }
+
+    /// Whether this node withholds its own published media at the source now
+    /// (rows DR and STALE; a G8 stall alone still publishes to its one child).
+    #[must_use]
+    pub fn withholds_own_publishing(&self) -> bool {
+        self.st.withholds_own_publishing()
     }
 
     /// Whether this node withholds its own media now (rows DR, STALE, G8).
@@ -5777,7 +5795,7 @@ mod tests {
         b.book_decisions();
         assert_eq!(booked(&b.labels), 0, "booked once, never twice");
         let (cause, gap) = b.gaps.pop().expect("the new parent's chunk closed the gap");
-        assert_eq!(cause, crate::telemetry::FailoverCause::LinkDown);
+        assert_eq!(cause, crate::call::tree::labels::FailoverCause::LinkDown);
         assert!(
             gap >= std::time::Duration::from_millis(100),
             "the gap runs from when the old primary was last heard: {gap:?}"

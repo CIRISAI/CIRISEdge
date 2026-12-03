@@ -135,6 +135,25 @@ pub type Released = (ReceivedFrame, bool);
 pub struct ReorderWindow {
     streams: HashMap<StreamId, StreamWindow>,
     counts: ReorderCounts,
+    /// The same counters, per stream, kept after the stream's window is
+    /// forgotten so a short stream is still read (the caller prunes).
+    per_stream: HashMap<StreamId, ReorderCounts>,
+}
+
+/// Streams whose reorder counters are kept.
+pub const MAX_STREAM_COUNTS: usize = 128;
+
+/// Count one thing for the whole call and for `stream`.
+fn tally(
+    all: &mut ReorderCounts,
+    per: &mut HashMap<StreamId, ReorderCounts>,
+    stream: StreamId,
+    f: impl Fn(&mut ReorderCounts),
+) {
+    f(all);
+    if per.contains_key(&stream) || per.len() < MAX_STREAM_COUNTS {
+        f(per.entry(stream).or_default());
+    }
 }
 
 impl ReorderWindow {
@@ -146,6 +165,16 @@ impl ReorderWindow {
     /// The counters so far.
     pub fn counts(&self) -> ReorderCounts {
         self.counts
+    }
+
+    /// What the window counted for `stream`.
+    pub fn stream_counts(&self, stream: StreamId) -> ReorderCounts {
+        self.per_stream.get(&stream).copied().unwrap_or_default()
+    }
+
+    /// Forget the counters kept for `stream`.
+    pub fn drop_counts(&mut self, stream: StreamId) {
+        self.per_stream.remove(&stream);
     }
 
     /// `stream`'s current window, in milliseconds.
@@ -183,16 +212,22 @@ impl ReorderWindow {
                 Some((_, first)) => {
                     let gap = now_ms.saturating_sub(*first);
                     w.observe_gap(gap);
-                    self.counts.duplicates += 1;
+                    tally(&mut self.counts, &mut self.per_stream, stream, |c| {
+                        c.duplicates += 1;
+                    });
                 }
-                None => self.counts.late += 1,
+                None => tally(&mut self.counts, &mut self.per_stream, stream, |c| {
+                    c.late += 1;
+                }),
             }
             return (Vec::new(), None);
         }
         if let Some((first, _, _)) = w.buf.get(&key) {
             let gap = now_ms.saturating_sub(*first);
             w.observe_gap(gap);
-            self.counts.duplicates += 1;
+            tally(&mut self.counts, &mut self.per_stream, stream, |c| {
+                c.duplicates += 1;
+            });
             return (Vec::new(), None);
         }
         if w.buf.len() >= MAX_BUFFER_PER_STREAM {
@@ -224,7 +259,9 @@ impl ReorderWindow {
                     1
                 };
                 if w.started {
-                    self.counts.skipped += skipped;
+                    tally(&mut self.counts, &mut self.per_stream, stream, |c| {
+                        c.skipped += skipped;
+                    });
                 }
                 w.next = Some(head);
                 continue;
@@ -235,7 +272,9 @@ impl ReorderWindow {
                 if w.released_at.len() > 512 {
                     w.released_at.pop_front();
                 }
-                self.counts.released += 1;
+                tally(&mut self.counts, &mut self.per_stream, stream, |c| {
+                    c.released += 1;
+                });
                 out.push((frame, framed));
             }
             w.next = Some((head.0, head.1 + 1));
@@ -367,10 +406,40 @@ pub enum RecvOut {
     },
 }
 
+/// Streams whose arrival baseline one link keeps for its jitter.
+const JITTER_BASELINES: usize = 8;
+
+/// What one receiving link counted. Read once a second, never per chunk.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct LinkRxStats {
+    /// Datagrams whose hop seal opened.
+    pub opened: u64,
+    /// Plaintext payload bytes of those datagrams (the chunk, before the hop
+    /// seal's tag).
+    pub bytes: u64,
+    /// Datagrams the link lost: gaps in its sequence numbers.
+    pub lost: u64,
+    /// Datagrams at or behind the newest, refused as replays.
+    pub replayed: u64,
+    /// RFC 3550 interarrival jitter against the publishers' signed source
+    /// time, in milliseconds, once two chunks of one stream arrived.
+    pub jitter_ms: Option<f64>,
+    /// The reorder window of the stream last heard on it, in milliseconds.
+    pub reorder_window_ms: u64,
+    /// The layer class byte of the chunk last heard on it.
+    pub codec: Option<u8>,
+    /// The stream last heard on it.
+    pub stream: Option<StreamId>,
+}
+
 /// One link this call receives on.
 pub struct LinkRx {
     /// The link's attributed peer.
     pub peer: MemberIx,
+    stats: LinkRxStats,
+    /// `(stream, arrival_ms, source_ms)` of the last chunk of each stream, for
+    /// the jitter.
+    baselines: Vec<(StreamId, u64, u64)>,
     hop: HopKey,
     link_id: [u8; LINK_ID_LEN],
     next_seq: u64,
@@ -386,6 +455,8 @@ impl LinkRx {
     pub fn new(peer: MemberIx, hop: HopKey, link_id: [u8; LINK_ID_LEN]) -> Self {
         Self {
             peer,
+            stats: LinkRxStats::default(),
+            baselines: Vec::new(),
             hop,
             link_id,
             next_seq: 0,
@@ -405,6 +476,33 @@ impl LinkRx {
     /// The counter the next datagram is expected at.
     pub fn next_seq(&self) -> u64 {
         self.next_seq
+    }
+
+    /// What this link counted.
+    pub fn stats(&self) -> &LinkRxStats {
+        &self.stats
+    }
+
+    /// RFC 3550 section 6.4.1 on one verified chunk: `D` is the change in
+    /// arrival spacing against the change in the publisher's source spacing,
+    /// and the jitter moves 1/16 of the way to `|D|`. A stream's first chunk
+    /// only sets its baseline.
+    #[allow(clippy::cast_precision_loss)]
+    fn note_arrival(&mut self, stream: StreamId, arrival_ms: u64, source_ms: u64) {
+        let Some(base) = self.baselines.iter_mut().find(|b| b.0 == stream) else {
+            if self.baselines.len() >= JITTER_BASELINES {
+                self.baselines.remove(0);
+            }
+            self.baselines.push((stream, arrival_ms, source_ms));
+            return;
+        };
+        let arrive = arrival_ms as f64 - base.1 as f64;
+        let source = source_ms as f64 - base.2 as f64;
+        let d = (arrive - source).abs();
+        let j = self.stats.jitter_ms.unwrap_or(0.0);
+        self.stats.jitter_ms = Some(j + (d - j) / 16.0);
+        base.1 = arrival_ms;
+        base.2 = source_ms;
     }
 
     /// The link's key phase changed.
@@ -448,6 +546,60 @@ pub struct ReceiveStage {
     reassemblers: Reassemblers,
     counts: BTreeMap<&'static str, u64>,
     emit_verified: bool,
+    rx_streams: HashMap<StreamId, RxStreamStat>,
+}
+
+/// What the call heard of one received stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RxStreamStat {
+    /// Chunks opened and handed to the reorder window.
+    pub chunks: u64,
+    /// Media payload bytes of those chunks.
+    pub bytes: u64,
+    /// Frames the reassembly delivered.
+    pub frames: u64,
+    /// Frames dropped whole because a fragment never came.
+    pub frames_incomplete: u64,
+    /// The layer class of the last chunk.
+    pub codec: CodecClass,
+    /// The highest layer cell heard.
+    pub top_layer: super::types::Layer,
+    /// The epoch of the last chunk.
+    pub epoch: u64,
+    /// The link the last chunk arrived on.
+    pub link: LinkId,
+    /// When the first chunk arrived, on the call clock.
+    pub since_ms: u64,
+    /// The publisher's source time of the first and the last delivered frame.
+    pub frame_source_ms: Option<(u64, u64)>,
+    /// When the stream ended, on the call clock.
+    pub ended_at_ms: Option<u64>,
+    /// The signed end left chunks that never all arrived.
+    pub truncated: bool,
+}
+
+impl RxStreamStat {
+    fn note_frame(&mut self, source_ms: u64) {
+        self.frames += 1;
+        self.frame_source_ms = Some(match self.frame_source_ms {
+            None => (source_ms, source_ms),
+            Some((first, last)) => (first.min(source_ms), last.max(source_ms)),
+        });
+    }
+
+    /// Frames per second times 100, read off the publisher's source time and
+    /// never off arrival, once there are two frames.
+    pub fn fps_x100(&self) -> u32 {
+        let Some((first, last)) = self.frame_source_ms else {
+            return 0;
+        };
+        let span = last.saturating_sub(first);
+        if self.frames < 2 || span == 0 {
+            return 0;
+        }
+        let v = (self.frames - 1).saturating_mul(100_000) / span;
+        u32::try_from(v).unwrap_or(u32::MAX)
+    }
 }
 
 /// Everything a datagram needs that the stage does not own.
@@ -472,6 +624,7 @@ impl ReceiveStage {
             reassemblers: Reassemblers::new(),
             counts: BTreeMap::new(),
             emit_verified: false,
+            rx_streams: HashMap::new(),
         }
     }
 
@@ -531,6 +684,83 @@ impl ReceiveStage {
     /// The reorder window's counters.
     pub fn reorder_counts(&self) -> ReorderCounts {
         self.reorder.counts()
+    }
+
+    #[allow(clippy::too_many_arguments)] // one chunk's facts, read once
+    fn note_chunk(
+        &mut self,
+        link: LinkId,
+        stream: StreamId,
+        codec: CodecClass,
+        layer: super::types::Layer,
+        epoch: u64,
+        now_ms: u64,
+        payload: usize,
+    ) {
+        if !self.rx_streams.contains_key(&stream) && self.rx_streams.len() >= MAX_STREAM_COUNTS {
+            self.bump("call_stream_stats_overflow");
+            return;
+        }
+        let st = self.rx_streams.entry(stream).or_insert(RxStreamStat {
+            chunks: 0,
+            bytes: 0,
+            frames: 0,
+            frames_incomplete: 0,
+            codec,
+            top_layer: layer,
+            epoch,
+            link,
+            since_ms: now_ms,
+            frame_source_ms: None,
+            ended_at_ms: None,
+            truncated: false,
+        });
+        st.chunks += 1;
+        st.bytes += u64::try_from(payload).unwrap_or(u64::MAX);
+        st.codec = codec;
+        st.epoch = epoch;
+        st.link = link;
+        let rank = |l: &super::types::Layer| (l.spatial, l.temporal, l.quality);
+        if rank(&layer) > rank(&st.top_layer) {
+            st.top_layer = layer;
+        }
+    }
+
+    /// What was heard of each received stream, kept after it ended until
+    /// [`Self::prune_streams`] lets it go.
+    pub fn stream_stats(&self) -> impl Iterator<Item = (StreamId, &RxStreamStat)> {
+        self.rx_streams.iter().map(|(s, st)| (*s, st))
+    }
+
+    /// The reorder counters of `stream`.
+    pub fn stream_reorder(&self, stream: StreamId) -> ReorderCounts {
+        self.reorder.stream_counts(stream)
+    }
+
+    /// `stream` ended at `now_ms`: its counters stay readable until pruned.
+    pub fn note_end(&mut self, stream: StreamId, now_ms: u64, truncated: bool) {
+        if let Some(st) = self.rx_streams.get_mut(&stream) {
+            st.ended_at_ms.get_or_insert(now_ms);
+            st.truncated |= truncated;
+        }
+    }
+
+    /// Forget the counters of streams that ended `keep_ms` or more before
+    /// `now_ms`.
+    pub fn prune_streams(&mut self, now_ms: u64, keep_ms: u64) {
+        let gone: Vec<StreamId> = self
+            .rx_streams
+            .iter()
+            .filter(|(_, st)| {
+                st.ended_at_ms
+                    .is_some_and(|at| now_ms.saturating_sub(at) >= keep_ms)
+            })
+            .map(|(s, _)| *s)
+            .collect();
+        for s in gone {
+            self.rx_streams.remove(&s);
+            self.reorder.drop_counts(s);
+        }
     }
 
     /// Add a receiving link. Refused (false) when the table is full.
@@ -603,12 +833,21 @@ impl ReceiveStage {
 
     fn finish(&mut self, released: Vec<Released>, out: &mut Vec<RecvOut>) {
         for (frame, framed) in released {
+            let stream = frame.stream;
             let done = self.reassemblers.push(frame, framed);
             for r in done.refused {
+                if r == FrameRefusal::Incomplete {
+                    if let Some(st) = self.rx_streams.get_mut(&stream) {
+                        st.frames_incomplete += 1;
+                    }
+                }
                 self.bump(r.token());
             }
             if let Some(f) = done.frame {
                 self.bump("call_frames_delivered");
+                if let Some(st) = self.rx_streams.get_mut(&f.stream) {
+                    st.note_frame(f.source_ms);
+                }
                 out.push(RecvOut::Deliver(f));
             }
         }
@@ -623,12 +862,14 @@ impl ReceiveStage {
             Some(highest) => {
                 let ahead = seq.wrapping_sub(highest);
                 if ahead == 0 || ahead >= DATAGRAM_SERIAL_HALF {
+                    rx.stats.replayed += 1;
                     return None;
                 }
                 u64::from(ahead - 1)
             }
         };
         rx.highest = Some(seq);
+        rx.stats.lost += lost;
         Some(lost)
     }
 
@@ -677,6 +918,9 @@ impl ReceiveStage {
         };
         rx.next_seq = at + 1;
         rx.gap.resolved();
+        rx.stats.opened += 1;
+        // The chunk as the sender handed it to its hop: header, inner, trailer.
+        rx.stats.bytes += u64::try_from(HEADER_LEN + opened.len()).unwrap_or(u64::MAX);
         let h = chunk.header;
         // Stage 3: the bound key, and who may send this chunk.
         let Some(bound) = ctx.bindings.bound(h.stream, h.epoch) else {
@@ -699,6 +943,11 @@ impl ReceiveStage {
         };
         let class = class_of(h.codec);
         let budget = deadline_after(class);
+        if let Some(rx) = self.links.get_mut(&link) {
+            rx.note_arrival(h.stream, now_ms, verdict.source_ms);
+            rx.stats.codec = Some(h.codec.byte());
+            rx.stats.stream = Some(h.stream);
+        }
         if self.emit_verified {
             let mut unit = Vec::with_capacity(HEADER_LEN + opened.len());
             unit.extend_from_slice(chunk.header_bytes);
@@ -786,9 +1035,21 @@ impl ReceiveStage {
             last: opened_inner.last,
             bytes: opened_inner.plaintext,
         };
+        self.note_chunk(
+            link,
+            h.stream,
+            h.codec,
+            h.layer,
+            h.epoch,
+            now_ms,
+            frame.bytes.len(),
+        );
         let (released, dropped) = self.reorder.push(frame, framed, now_ms);
         if let Some(why) = dropped {
             self.bump(why);
+        }
+        if let Some(rx) = self.links.get_mut(&link) {
+            rx.stats.reorder_window_ms = self.reorder.window_for(h.stream);
         }
         self.finish(released, out);
     }

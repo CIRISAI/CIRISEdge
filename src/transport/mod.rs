@@ -13,8 +13,6 @@
 
 pub mod av_backpressure;
 pub mod frame_fragment;
-// Kept for the lifted transport layer, which is not wired yet.
-#[allow(dead_code)]
 pub mod lifecycle;
 pub use lifecycle::SuspendReport;
 

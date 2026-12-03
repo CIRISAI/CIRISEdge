@@ -227,7 +227,7 @@ pub struct ParentSelector<P: PeerRef> {
     last_failover_ms: Option<u64>,
     /// The latest failover, until the controller takes it: when the old
     /// primary was last heard, and why it failed.
-    failed_over: Option<(u64, crate::telemetry::FailoverCause)>,
+    failed_over: Option<(u64, crate::call::tree::labels::FailoverCause)>,
     recent_switches: Vec<u64>,
     last_standby_rotation_ms: Option<u64>,
     members: BTreeSet<P>,
@@ -633,7 +633,7 @@ impl<P: PeerRef> ParentSelector<P> {
 
     /// The latest failover, once: when the old primary was last heard, and
     /// why it failed.
-    pub fn take_failover(&mut self) -> Option<(u64, crate::telemetry::FailoverCause)> {
+    pub fn take_failover(&mut self) -> Option<(u64, crate::call::tree::labels::FailoverCause)> {
         self.failed_over.take()
     }
 
@@ -1609,7 +1609,7 @@ impl<P: PeerRef> ParentSelector<P> {
                 .last_failover_ms
                 .is_none_or(|t| now_ms >= t + self.cfg.failover_min_interval_ms);
             if bad && allowed {
-                use crate::telemetry::FailoverCause;
+                use super::labels::FailoverCause;
                 let cause = if depth_bad {
                     FailoverCause::Depth
                 } else if matches!(c.health.state(), PeerState::Suspected | PeerState::Down) {

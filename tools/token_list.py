@@ -10,7 +10,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "TELEMETRY_TOKENS.md"
-PREFIXES = ("mesh", "call", "blob", "onion", "seal", "rooms", "store_port")
+PREFIXES = ("mesh", "call", "blob", "onion", "seal", "rooms", "store_port", "mls")
 PAT = re.compile(r'"((?:%s)_[a-z0-9_]*[a-z0-9])"' % "|".join(PREFIXES))
 
 
