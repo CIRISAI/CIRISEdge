@@ -490,6 +490,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_peer_send_seal_failed` | `src/mesh/peer.rs` |
 | `mesh_peer_store_unavailable` | `src/mesh/node.rs` |
 | `mesh_peer_unattributed_frame` | `src/mesh/peer.rs` |
+| `mesh_peer_uncelled_on_shaped` | `src/mesh/peer.rs` |
 | `mesh_peer_unexpected_before_keyed` | `src/mesh/peer.rs` |
 | `mesh_peer_unexpected_promotion` | `src/mesh/peer.rs` |
 | `mesh_plane_refused_frame_limit` | `src/store_port/plane.rs` |
@@ -699,4 +700,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-690 tokens.
+691 tokens.

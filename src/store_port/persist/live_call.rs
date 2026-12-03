@@ -923,6 +923,14 @@ async fn shaped_pair(seed_a: u8, seed_b: u8, net_seed: u64) -> ShapedPair {
         },
     )
     .await;
+    // Both ends may dial at once. The second link of that crossing is not
+    // shaped (it never negotiates; the duplicate rule closes it), and its
+    // bring-up messages are not cells. They are behind us only when each end
+    // has the one link left, so the accounting below starts there.
+    until("the crossing's duplicate link is closed", 60, || async {
+        meshes.iter().all(|m| m.open_links() == 1)
+    })
+    .await;
     // Keep the net alive for the nodes' life.
     std::mem::forget(net);
     ShapedPair {
