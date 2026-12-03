@@ -5212,6 +5212,14 @@ impl MeshHandle {
             .len()
     }
 
+    /// How many links this node has open now, shaped or not (a crossing of two
+    /// dials is two until the duplicate rule closes one).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn open_links(&self) -> usize {
+        self.sh.lock().links.len()
+    }
+
     /// How many links carry only shaped cells now.
     #[must_use]
     pub fn shaped_links(&self) -> usize {

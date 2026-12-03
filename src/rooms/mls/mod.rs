@@ -19,6 +19,7 @@ pub(crate) mod crypto_panic;
 pub mod group;
 pub mod ids;
 pub mod leaf;
+pub mod rows;
 pub mod state;
 pub mod stream_key;
 #[cfg(test)]

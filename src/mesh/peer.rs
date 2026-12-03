@@ -178,6 +178,9 @@ pub const PLANE_MEDIA: u8 = 1;
 pub const PLANE_BULK: u8 = PLANE_MEDIA;
 /// Refusal token: a frame other than a call frame on a media-plane link.
 pub const TOKEN_MEDIA_PLANE_FRAME: &str = "mesh_peer_media_plane_frame";
+
+/// A bare sealed frame was refused on a shaped link, which carries only cells.
+pub const TOKEN_UNCELLED_ON_SHAPED: &str = "mesh_peer_uncelled_on_shaped";
 /// The default bring-up deadline, in milliseconds.
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
 
@@ -233,6 +236,10 @@ pub enum PeerError {
     /// The frame could not be encoded.
     #[error("mesh peer: frame encode refused: {0}")]
     Encode(EncodeError),
+    /// The link is shaped, so it carries only cells: a bare sealed frame is
+    /// not sent on it.
+    #[error("mesh peer: bare frame refused on a shaped link")]
+    UncelledOnShaped,
     /// The seal refused.
     #[error("mesh peer: seal refused: {0}")]
     Seal(SealError),
@@ -248,6 +255,7 @@ impl PeerError {
             Self::UnattributedFrame => "mesh_peer_unattributed_frame",
             Self::LinkOpenMalformed => "mesh_peer_link_open_malformed",
             Self::WrongPlane => TOKEN_MEDIA_PLANE_FRAME,
+            Self::UncelledOnShaped => TOKEN_UNCELLED_ON_SHAPED,
             Self::Encode(e) => e.token(),
             Self::Seal(e) => e.token(),
         }
@@ -848,6 +856,11 @@ impl LinkSession {
     /// [`PeerError::NotKeyed`], [`PeerError::UnattributedFrame`],
     /// [`PeerError::Encode`], [`PeerError::Seal`].
     pub fn seal_frame(&mut self, f: &Frame) -> Result<Vec<u8>, PeerError> {
+        // A shaped link carries only cells: a frame goes to the shaping task,
+        // never out as a bare sealed message.
+        if self.shaped {
+            return Err(PeerError::UncelledOnShaped);
+        }
         let bytes = self.prepare_frame(f)?;
         self.seal_bytes(&bytes)
     }
@@ -911,6 +924,18 @@ impl LinkSession {
     /// # Errors
     /// [`PeerError::NotKeyed`], [`PeerError::Seal`].
     pub fn seal_plain(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PeerError> {
+        self.seal_bytes(plaintext)
+    }
+
+    /// Seal one unit the pacer released for this link.
+    ///
+    /// # Errors
+    /// As [`seal_plain`](Self::seal_plain).
+    pub fn seal_paced(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PeerError> {
+        // A unit the pacer held across the switch to shaping is not a cell.
+        if self.shaped {
+            return Err(PeerError::UncelledOnShaped);
+        }
         self.seal_bytes(plaintext)
     }
 
@@ -2920,7 +2945,7 @@ impl LinkTask {
 
     async fn send_paced_unit(&mut self, q: Queued) {
         match q.lane {
-            super::pace::Lane::Channel => match self.session.seal_plain(&q.bytes) {
+            super::pace::Lane::Channel => match self.session.seal_paced(&q.bytes) {
                 Ok(b) => self.send_checked(b).await,
                 Err(e) => self.send_failed(&e).await,
             },
@@ -3102,6 +3127,11 @@ impl LinkTask {
             }
             for a in actions {
                 match a {
+                    // A shaped link carries only cells: a raw message the
+                    // session produced after the switch is refused by name.
+                    SessionAction::SendRaw(_) if self.session.is_shaped() => {
+                        self.refuse(TOKEN_UNCELLED_ON_SHAPED);
+                    }
                     SessionAction::SendRaw(b) => self.send_checked(b).await,
                     SessionAction::Verified { key, standing } => {
                         if let Some(g) = &self.gate {

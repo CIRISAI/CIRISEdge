@@ -36,6 +36,7 @@ use async_trait::async_trait;
 
 #[cfg(any(test, feature = "mesh-harness"))]
 pub mod mem;
+pub mod mls;
 pub mod persist;
 pub mod plane;
 
@@ -1523,6 +1524,151 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = row;
         Err(PortError::Unavailable(
             "cut_blob_if_withdrawn not provided".to_owned(),
+        ))
+    }
+
+    // ---- MLS rows (J10) -------------------------------------------------
+
+    /// The thumbprint of the node's own signing key. A draft signed by it is
+    /// refused (`mls_signer_is_node_key`): a node-signed Commit is admitted but
+    /// never stands.
+    ///
+    /// Waits on: persist `Engine::composite_signer` and `signer_identity`. The default answers `Unavailable` (a wait).
+    async fn mls_node_kid(&self) -> Result<[u8; 32], PortError> {
+        Err(PortError::Unavailable(
+            "mls_node_kid not provided".to_owned(),
+        ))
+    }
+
+    /// Draft a KeyPackage row for the member `pen` to sign.
+    ///
+    /// Waits on: persist `ask::produce::mls::key_package`. The default answers `Unavailable` (a wait).
+    async fn mls_draft_key_package(
+        &self,
+        pen: &mls::MlsPen,
+        req: &mls::KeyPackageDraft,
+    ) -> Result<mls::MlsDraft, PortError> {
+        let _ = (pen, req);
+        Err(PortError::Unavailable(
+            "mls_draft_key_package not provided".to_owned(),
+        ))
+    }
+
+    /// Draft a Commit row for the member `pen` to sign.
+    ///
+    /// Waits on: persist `ask::produce::mls::commit`. The default answers `Unavailable` (a wait).
+    async fn mls_draft_commit(
+        &self,
+        pen: &mls::MlsPen,
+        req: &mls::CommitDraft,
+    ) -> Result<mls::MlsDraft, PortError> {
+        let _ = (pen, req);
+        Err(PortError::Unavailable(
+            "mls_draft_commit not provided".to_owned(),
+        ))
+    }
+
+    /// Draft a Welcome row for the member `pen` to sign.
+    ///
+    /// Waits on: persist `ask::produce::mls::welcome`. The default answers `Unavailable` (a wait).
+    async fn mls_draft_welcome(
+        &self,
+        pen: &mls::MlsPen,
+        req: &mls::WelcomeDraft,
+    ) -> Result<mls::MlsDraft, PortError> {
+        let _ = (pen, req);
+        Err(PortError::Unavailable(
+            "mls_draft_welcome not provided".to_owned(),
+        ))
+    }
+
+    /// Draft a leaf vouch (blind) for the member `pen` to sign.
+    ///
+    /// Waits on: persist `ask::produce::mls::leaf_vouch`. The default answers `Unavailable` (a wait).
+    async fn mls_draft_leaf_vouch(
+        &self,
+        pen: &mls::MlsPen,
+        req: &mls::LeafVouchDraft,
+    ) -> Result<mls::MlsBlindDraft, PortError> {
+        let _ = (pen, req);
+        Err(PortError::Unavailable(
+            "mls_draft_leaf_vouch not provided".to_owned(),
+        ))
+    }
+
+    /// The current Commit head of one group of `room`.
+    ///
+    /// Waits on: persist `Engine::mls_commit_head`. The default answers `Unavailable` (a wait).
+    async fn mls_commit_head(
+        &self,
+        room: &str,
+        group: mls::MlsGroupSel,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::CommitHeadAnswer, PortError> {
+        let _ = (room, group, trees);
+        Err(PortError::Unavailable(
+            "mls_commit_head not provided".to_owned(),
+        ))
+    }
+
+    /// Whether the Commit `commit` of `room` stands. A row not held is
+    /// [`mls::MlsRead::Waits`], never "no".
+    ///
+    /// Waits on: persist `Engine::mls_branch_standing`. The default answers `Unavailable` (a wait).
+    async fn mls_branch_standing(
+        &self,
+        room: &str,
+        commit: &RowId,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<bool>, PortError> {
+        let _ = (room, commit, trees);
+        Err(PortError::Unavailable(
+            "mls_branch_standing not provided".to_owned(),
+        ))
+    }
+
+    /// The leaves the Commit `commit` adds and removes.
+    ///
+    /// Waits on: persist `Engine::mls_commit_delta`. The default answers `Unavailable` (a wait).
+    async fn mls_commit_delta(
+        &self,
+        room: &str,
+        commit: &RowId,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<mls::MlsDelta>, PortError> {
+        let _ = (room, commit, trees);
+        Err(PortError::Unavailable(
+            "mls_commit_delta not provided".to_owned(),
+        ))
+    }
+
+    /// The Commits that spend the KeyPackage `package`, over every group of
+    /// the room.
+    ///
+    /// Waits on: persist `Engine::mls_key_package_spent_by`. The default answers `Unavailable` (a wait).
+    async fn mls_key_package_spent_by(
+        &self,
+        room: &str,
+        package: &RowId,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<BTreeSet<RowId>>, PortError> {
+        let _ = (room, package, trees);
+        Err(PortError::Unavailable(
+            "mls_key_package_spent_by not provided".to_owned(),
+        ))
+    }
+
+    /// Whether the KeyPackage `package` may be served (never a spent one).
+    ///
+    /// Waits on: persist `Engine::mls_key_package_servable`. The default answers `Unavailable` (a wait).
+    async fn mls_key_package_servable(
+        &self,
+        package: &RowId,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<bool>, PortError> {
+        let _ = (package, trees);
+        Err(PortError::Unavailable(
+            "mls_key_package_servable not provided".to_owned(),
         ))
     }
 }
