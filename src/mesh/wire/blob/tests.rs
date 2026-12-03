@@ -1685,6 +1685,12 @@ async fn a_suspended_node_arms_no_blob_deadline_wake() {
     assert_eq!(b.count(RECEIPT_EXPIRED), 0, "no deadline fired while quiet");
     assert_eq!(*pull.end.borrow(), None);
     qtx.send(false).unwrap();
+    // Time asleep does not count: just after the resume it is still pending.
+    pass(RECEIPT_PENDING_DEADLINE_MS / 2).await;
+    assert_eq!(b.count(RECEIPT_EXPIRED), 0, "asleep time was not counted");
+    assert_eq!(*pull.end.borrow(), None);
+    // A full deadline of awake time ends it.
+    pass(RECEIPT_PENDING_DEADLINE_MS).await;
     let end = within(60, pull.done()).await.expect("ended");
     assert_eq!(end, PullEnd::Refused(RefusalName::new("sender_no_receipt")));
     assert_eq!(b.count(RECEIPT_EXPIRED), 1);

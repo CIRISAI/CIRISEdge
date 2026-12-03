@@ -1277,6 +1277,8 @@ impl BlobWireTask {
     pub async fn run(mut self) {
         // The first scan: rows the store says are owed.
         self.start_owed_scan();
+        let mut watch_quiet = self.quiet.clone();
+        let mut quiet_live = true;
         loop {
             let due = self
                 .pending_since
@@ -1308,6 +1310,13 @@ impl BlobWireTask {
                 d = self.done.recv() => {
                     if let Some(d) = d {
                         self.piece_done(d);
+                    }
+                }
+                r = watch_quiet.changed(), if quiet_live => {
+                    if r.is_err() {
+                        quiet_live = false;
+                    } else if !*watch_quiet.borrow_and_update() {
+                        self.resumed();
                     }
                 }
                 () = crate::mesh::pressure::sleep_unless_quiet(sleep, &self.quiet) => {
@@ -1968,6 +1977,18 @@ impl BlobWireTask {
         self.pending_since.remove(&(to.clone(), row));
         self.count(RECEIPT_EXPIRED);
         false
+    }
+
+    /// The node woke from suspension: time asleep does not count against a
+    /// pending receipt. Every pending clock restarts, and the gates are asked
+    /// again first; a transfer expires only if it is still pending after a
+    /// full deadline of awake time.
+    fn resumed(&mut self) {
+        let now = self.clock.now_ms();
+        for t in self.pending_since.values_mut() {
+            *t = now;
+        }
+        self.reask_gated();
     }
 
     /// The deadline of every pending transfer that has run out: each ends by
