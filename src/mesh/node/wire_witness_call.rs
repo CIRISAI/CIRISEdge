@@ -2059,19 +2059,33 @@ async fn node_a_running_call_hears_the_pacer_budget_and_emits_target_bitrate() {
     );
     // The uplink backs up: the link layer's oldest queued unit is 600 ms old.
     c.people[0].s.layer.force_egress_age(Some(600));
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // Bounded wait (virtual time): the encoder's target arrives within 20 s
+    // or the gate fails by name, never hangs.
+    let mut events = Vec::new();
+    let mut target = None;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        events.extend(call_events_of(&c, 0).await);
+        target = events.iter().rev().find_map(|e| match e {
+            WireEvent::Call {
+                event: crate::call::core::CallEvent::TargetBitrate { bps },
+                ..
+            } => Some(*bps),
+            _ => None,
+        });
+        if target.is_some() {
+            break;
+        }
+    }
     let reading = *c.meshes[0].egress().unwrap().borrow();
     assert_eq!(reading.backlog_ms, Some(600));
     assert!(reading.stall && reading.rate_bps.is_some(), "{reading:?}");
-    let events = call_events_of(&c, 0).await;
-    let target = events.iter().rev().find_map(|e| match e {
-        WireEvent::Call {
-            event: crate::call::core::CallEvent::TargetBitrate { bps },
-            ..
-        } => Some(*bps),
-        _ => None,
+    let bps = target.unwrap_or_else(|| {
+        panic!(
+            "no TargetBitrate within 20 s of virtual time through the real pacer and adapter: {reading:?}, {:?}",
+            c.meshes[0].call().unwrap().call_counters()
+        )
     });
-    let bps = target.expect("the encoder is told a target through the real pacer and adapter");
     assert!(
         bps > 0 && Some(bps) <= reading.media_bps.map(|m| m.max(64_000)),
         "the budget's media share: {bps} of {reading:?}"
