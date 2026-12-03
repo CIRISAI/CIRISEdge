@@ -161,6 +161,12 @@ pub trait LeafDoorPort: Send + Sync {
 
     /// Count one refusal under its token. Nothing by default.
     fn count(&self, _token: &'static str) {}
+
+    /// Tests: how many times `token` was counted, where the port keeps count.
+    #[cfg(test)]
+    fn counted(&self, _token: &str) -> usize {
+        0
+    }
 }
 
 /// The group a leaf is being admitted to.
@@ -234,7 +240,9 @@ pub fn check_leaf(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rooms::mls::group::{mint_leaf_signer, mint_room_key_material, RoomGroup};
+    use crate::rooms::mls::group::{
+        mint_leaf_signer, mint_room_key_material, CommitApplyOutcome, RoomGroup,
+    };
     use crate::rooms::mls::ids::GroupRef;
     use crate::rooms::mls::state::RoomState;
     use crate::rooms::mls::test_support::*;
@@ -513,8 +521,9 @@ mod tests {
         let kp_c = mint_room_key_material(&p, signer).unwrap().1;
         let add_c = a.add_member("carol", kp_c).await.unwrap();
 
+        joined(&b, &add_b).await;
         let epoch = b.epoch().await;
-        let err = b.apply_remote_commit(add_c.commit()).await.unwrap_err();
+        let err = apply(&b, &add_c).await.unwrap_err();
         assert!(
             matches!(err, RoomGroupError::LeafRefused(LeafVouchRefusal::Ended)),
             "{err:?}"
@@ -523,7 +532,7 @@ mod tests {
         assert_eq!(door_b.counted(MLS_LEAF_VOUCH_ENDED), 1);
         // The refusal did not spend the commit: with the vouch in force it applies.
         door_b.register(&p, spec("carol", &room_ref(ROOM), key));
-        let _ = b.apply_remote_commit(add_c.commit()).await.unwrap();
+        let _ = apply(&b, &add_c).await.unwrap();
         assert_eq!(b.epoch().await, a.epoch().await);
         assert_eq!(
             b.destination_secret().await.unwrap().as_bytes(),
@@ -532,8 +541,7 @@ mod tests {
     }
 
     /// A committer whose own vouch has lapsed is refused on a Commit that keeps
-    /// its leaf. (The accepted case, an Update installing a new leaf key under a
-    /// fresh vouch, needs the renewal commit, which is not in J7: see the report.)
+    /// its leaf. (The accepted case is the renewal commit, below.)
     #[tokio::test]
     async fn a_lapsed_committers_plain_commit_is_refused() {
         let (a, door_a) = founder().await;
@@ -554,12 +562,61 @@ mod tests {
         door_b
             .now
             .store(NOW + 2_000_000, std::sync::atomic::Ordering::SeqCst);
+        joined(&b, &add_b).await;
         let _ = door_a;
         let rot = a.rotate().await.unwrap();
-        let err = b.apply_remote_commit(rot.commit()).await.unwrap_err();
+        let err = apply(&b, &rot).await.unwrap_err();
         assert!(
             matches!(err, RoomGroupError::LeafRefused(LeafVouchRefusal::Ended)),
             "{err:?}"
         );
+    }
+
+    /// CC 5.1 (R11): a committer whose vouch has lapsed is accepted on exactly a
+    /// Commit that replaces its own leaf, under a fresh vouch: the path's new leaf
+    /// is what the door checks then, not the old leaf. The renewal commit makes it.
+    #[tokio::test]
+    async fn a_lapsed_leaf_that_renews_its_leaf_is_accepted() {
+        let (a, door_a) = founder().await;
+        let (mat_b, kp_b) = t_mint("bob").unwrap();
+        let add_b = a.add_member("bob", kp_b).await.unwrap();
+        let door_b = TestDoor::new(ROOM);
+        let b = RoomGroup::join(
+            RoomState::in_memory_for_tests(),
+            &g(ROOM),
+            door_b.clone(),
+            mat_b,
+            add_b.welcome().unwrap(),
+            8,
+        )
+        .await
+        .unwrap();
+        joined(&b, &add_b).await;
+        // Alice's vouch has lapsed at B's door; she holds a fresh one for a new leaf key.
+        door_b
+            .now
+            .store(NOW + 2_000_000, std::sync::atomic::Ordering::SeqCst);
+        let new_signer = mint_leaf_signer().unwrap();
+        let new_key: [u8; 32] = new_signer.to_public_vec().try_into().unwrap();
+        let fresh = LeafPresentation::new(b"alice-renewed".to_vec());
+        let mut renewed = spec("alice", &room_ref(ROOM), new_key);
+        renewed.until = NOW + 5_000_000;
+        door_a.register(&fresh, renewed.clone());
+        door_b.register(&fresh, renewed);
+
+        let renew = a.renew_leaf(new_signer, &fresh).await.unwrap();
+        let epoch = b.epoch().await;
+        let out = apply(&b, &renew).await.unwrap();
+        assert_eq!(out, CommitApplyOutcome::Applied(epoch + 1));
+        assert_eq!(
+            b.destination_secret().await.unwrap().as_bytes(),
+            a.destination_secret().await.unwrap().as_bytes()
+        );
+        // The renewed leaf commits again, now in force at B's door.
+        let rot = a.rotate().await.unwrap();
+        assert!(matches!(
+            apply(&b, &rot).await.unwrap(),
+            CommitApplyOutcome::Applied(_)
+        ));
     }
 }

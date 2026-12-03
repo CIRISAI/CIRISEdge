@@ -586,6 +586,31 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_wire_shape_enqueue_unshaped` | `src/mesh/wire/shaper.rs` |
 | `mesh_wire_shape_needs_unshaped_link` | `src/mesh/wire/shaper.rs` |
 | `mesh_wire_shape_never_shaped` | `src/mesh/wire/shaper.rs` |
+| `mls_call_group_id` | `src/rooms/mls/ids.rs` |
+| `mls_call_key_refused_not_standing` | `src/rooms/mls/group.rs` |
+| `mls_call_key_refused_removal_pending` | `src/rooms/mls/group.rs` |
+| `mls_commit_applied` | `src/rooms/mls/group.rs` |
+| `mls_commit_fork_table_full` | `src/rooms/mls/group.rs` |
+| `mls_commit_held` | `src/rooms/mls/group.rs` |
+| `mls_commit_no_tree_here` | `src/rooms/mls/group.rs` |
+| `mls_commit_sibling_recorded` | `src/rooms/mls/group.rs` |
+| `mls_external_commit_refused` | `src/rooms/mls/group.rs` |
+| `mls_fork_deciding_line_applied` | `src/rooms/mls/group.rs` |
+| `mls_group_id` | `src/rooms/mls/ids.rs` |
+| `mls_group_not_of_room` | `src/rooms/mls/group.rs` |
+| `mls_group_stranded` | `src/rooms/mls/group.rs` |
+| `mls_leaf_refused` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_absent` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_ended` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_not_by_member` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_other_leaf` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_other_room` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_presentation_invalid` | `src/rooms/mls/leaf.rs` |
+| `mls_node_keys` | `src/rooms/mls/tree_keys.rs` |
+| `mls_stale_leaf_readded` | `src/rooms/mls/group.rs` |
+| `mls_welcome_payload_invalid` | `src/rooms/mls/welcome_wrap.rs` |
+| `mls_welcome_seal_failed` | `src/rooms/mls/welcome_wrap.rs` |
+| `mls_welcome_unopened` | `src/rooms/mls/welcome_wrap.rs` |
 | `onion_anonymous_enabled` | `src/onion/tokens.rs` |
 | `onion_anonymous_no_direct` | `src/onion/tokens.rs` |
 | `onion_anonymous_no_media` | `src/onion/tokens.rs` |
@@ -649,4 +674,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-640 tokens.
+665 tokens.
