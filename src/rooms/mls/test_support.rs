@@ -110,6 +110,13 @@ impl TestDoor {
             specs: Mutex::default(),
         })
     }
+    /// A door whose room is the group reference `room_text` itself (a room
+    /// the engine founded, whose text is not derived from a name).
+    pub fn new_in(room_text: &str) -> Arc<Self> {
+        let d = Self::new("");
+        *d.room.lock().unwrap() = room_text.to_owned();
+        d
+    }
     pub fn set_room(&self, room_name: &str) {
         *self.room.lock().unwrap() = room_ref(room_name);
     }
@@ -327,4 +334,23 @@ pub async fn joined_like(joiner: &RoomGroup, founder: &RoomGroup) {
         .await
         .expect("the founder placed a commit");
     joiner.joined_at(row).await.unwrap();
+}
+
+/// A group of `gref` (a chat group or a call group of a room named by its
+/// group reference text) founded by `member`, over a door for that room.
+pub async fn t_create_ref(
+    gref: &GroupRef,
+    member: &str,
+    retained: u64,
+) -> Result<RoomGroup, RoomGroupError> {
+    let (signer, p) = leaf(member);
+    RoomGroup::create(
+        RoomState::in_memory_for_tests(),
+        gref,
+        TestDoor::new_in(gref.room()),
+        &p,
+        signer,
+        retained,
+    )
+    .await
 }
