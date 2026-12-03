@@ -82,8 +82,8 @@ impl Fixture {
             name: "blob.bin",
             codec: None,
         };
-        let draft = file_row(&self.pen, address, size, bytes, &body, &self.facts(), &[])
-            .expect("a file row");
+        let draft =
+            file_row(&self.pen, address, size, bytes, &body, &self.facts()).expect("a file row");
         let statement = self
             .live
             .store
@@ -348,7 +348,6 @@ async fn store_port_live_blobs_a_row_admitted_elsewhere_keeps_the_parked_bytes_a
             codec: None,
         },
         &r.facts(),
-        &[],
     )
     .unwrap();
     let st = s.engine.sign_draft(&draft).await.unwrap();
@@ -433,9 +432,10 @@ async fn store_port_live_blobs_the_bounds_refuse_by_fixed_tokens() {
     );
 }
 
-/// A withdraw of the file row cuts the bytes and the store answers No.
+/// A withdraw of the file row: its signer keeps their own bytes; any other
+/// node cuts them and the store answers No.
 #[tokio::test]
-async fn store_port_live_blobs_a_withdrawn_file_is_cut_and_not_served() {
+async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_for_others() {
     let r = room(0xb6).await;
     let s = &r.live.store;
     // Over 16 KiB: the file's bytes are a blob (a smaller file carries them in
@@ -473,12 +473,40 @@ async fn store_port_live_blobs_a_withdrawn_file_is_cut_and_not_served() {
     println!("store_port_live_blobs withdraw put -> {out:?}");
     assert_eq!(out, PutOutcome::Admitted);
 
-    // The store cuts a retracted file's bytes when the author's withdraw is
-    // admitted, before anyone asks for them (persist 62.0 from ff5d429a).
+    // The signer of a file keeps their own bytes (persist 62.0.3): this node
+    // signed the file, so its admitted withdraw cuts nothing here, and the
+    // port's own cut says so too.
+    assert_eq!(
+        s.has_blobs(&[id]).await.unwrap(),
+        vec![true],
+        "the signer's own bytes stay when its withdraw is admitted"
+    );
+    assert!(
+        !s.cut_blob_if_withdrawn(&row).await.unwrap(),
+        "the port cuts nothing for the file's own signer"
+    );
+    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
+
+    // The same withdrawn file IS cut for any other node: the engine's cut
+    // with another node's key takes the bytes.
+    let other = "e".repeat(43);
+    let cut = match s.engine.backend() {
+        ciris_persist::engine::BackendDispatch::Sqlite(b) => {
+            ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), &row_engine(&row), &other)
+                .await
+                .expect("the cut")
+        }
+        #[allow(unreachable_patterns)]
+        _ => panic!("sqlite backend"),
+    };
+    assert!(
+        cut,
+        "a node that did not sign the file cuts its withdrawn bytes"
+    );
     assert_eq!(
         s.has_blobs(&[id]).await.unwrap(),
         vec![false],
-        "the admitted withdraw cut the bytes"
+        "the withdrawn bytes are gone for another node"
     );
     let after = s.may_serve_blob(&peer, &row, &id).await.unwrap();
     println!("store_port_live_blobs may_serve_blob(after withdraw) -> {after:?}");
@@ -487,6 +515,10 @@ async fn store_port_live_blobs_a_withdrawn_file_is_cut_and_not_served() {
         s.read_plain(&row, &peer, 0, 8).await.unwrap(),
         ReadAnswer::No(_)
     ));
+}
+
+fn row_engine(r: &RowId) -> ciris_persist::federation::edition2::names::RowId {
+    ciris_persist::federation::edition2::names::RowId(r.0)
 }
 
 /// A founding dated BEFORE its signer's key record waits on a key: the node's

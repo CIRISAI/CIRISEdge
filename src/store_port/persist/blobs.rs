@@ -711,7 +711,9 @@ impl PersistStore {
     }
 
     pub(super) async fn cut_blob_if_withdrawn_impl(&self, row: &RowId) -> Result<bool, PortError> {
-        with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0))
+        // This node's own key: the signer of a file keeps their own bytes.
+        let me = self.own_key().await?;
+        with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0), &me)
             .await
             .map_err(|e| plane_error(&e)))
     }
