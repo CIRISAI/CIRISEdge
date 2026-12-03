@@ -1156,6 +1156,114 @@ async fn node_a_failed_bulk_dial_never_falls_back_onto_shaped_frames() {
     stop(c).await;
 }
 
+/// Would catch a responder that REFUSES a bulk open while its read of the
+/// dialler's agreement is still in flight: a wait taken as a refusal closes
+/// the link, the dialler counts a failed dial, and two of them bar the peer
+/// for ten minutes (the field failure under load: the probe's answer and the
+/// dialler's open cross). The responder holds the open instead; when the
+/// agreement lands the session starts, and no dial is counted failed.
+#[tokio::test(start_paused = true)]
+async fn node_a_bulk_open_before_the_agreement_is_held_not_refused() {
+    let c = cast_build(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[false, false],
+        true,
+        &[],
+        &[],
+        None,
+        true,
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    until_counted(
+        "the bulk session runs at both ends",
+        60,
+        &[&c.meshes[0], &c.meshes[1]],
+        || async {
+            count_node(&c.meshes[0], "mesh_bulk_repl_started") >= 1
+                && count_node(&c.meshes[1], "mesh_bulk_repl_started") >= 1
+        },
+    )
+    .await;
+    // The lower destination dials; the other is the responder.
+    let (lo, hi) = if c.meshes[0].destination < c.meshes[1].destination {
+        (0usize, 1usize)
+    } else {
+        (1, 0)
+    };
+    let lo_dest = c.meshes[lo].destination;
+    let lo_peer = c.people[lo].s.me.clone();
+    let hsh = &c.meshes[hi].sh;
+    let link = hsh
+        .media
+        .lock()
+        .unwrap()
+        .link_to(&lo_dest)
+        .expect("a bulk link");
+    // The responder has not read the dialler's agreement yet, and its store
+    // cannot yet say whether the dialler shares a room: a wait.
+    hsh.bulk.forget(&lo_peer);
+    c.people[hi].s.store.set_may_show(
+        lo_peer.clone(),
+        crate::store_port::MayShow::Waiting(crate::store_port::WaitKind::Other("room".into())),
+    );
+    let (rx, sh2, peer2) = (hsh.agreed_tx.subscribe(), Arc::clone(hsh), lo_peer.clone());
+    // The agreement lands two seconds into the hold: the open goes through.
+    let landing = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        super::super::note_bulk_agreed(&sh2, &peer2, lo_dest);
+    });
+    let verdict = super::super::media_open_held(hsh, link, false, &lo_peer, &rx).await;
+    landing.await.unwrap();
+    assert_eq!(
+        verdict, None,
+        "a wait is held until the agreement, not refused"
+    );
+    assert!(count_node(&c.meshes[hi], "mesh_media_open_held") >= 1);
+    // The standing changes through the store, with no agreement: the held
+    // open goes through at once, without a timer tick (the clock is paused, so
+    // a missing wake would run the hold to its bound and answer the wait).
+    hsh.bulk.forget(&lo_peer);
+    let began = Instant::now();
+    let held = {
+        let (sh3, peer3, rx3) = (Arc::clone(hsh), lo_peer.clone(), rx.clone());
+        tokio::spawn(
+            async move { super::super::media_open_held(&sh3, link, false, &peer3, &rx3).await },
+        )
+    };
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    c.people[hi]
+        .s
+        .store
+        .set_may_show(lo_peer.clone(), crate::store_port::MayShow::Yes);
+    c.meshes[hi].store_changed();
+    assert_eq!(
+        held.await.unwrap(),
+        None,
+        "the store's answer ends the hold"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(1),
+        "no timer ran: {:?}",
+        began.elapsed()
+    );
+    // With no agreement ever, the hold runs out and the answer is the wait.
+    c.people[hi].s.store.set_may_show(
+        lo_peer.clone(),
+        crate::store_port::MayShow::Waiting(crate::store_port::WaitKind::Other("room".into())),
+    );
+    hsh.bulk.forget(&lo_peer);
+    let verdict = super::super::media_open_held(hsh, link, false, &lo_peer, &rx).await;
+    assert_eq!(verdict, Some("mesh_media_wait_standing"));
+    stop(c).await;
+}
+
 /// Would catch a peer with no media plane that cannot be called at all: with
 /// the identity link unshaped the call rides it.
 #[tokio::test(start_paused = true)]

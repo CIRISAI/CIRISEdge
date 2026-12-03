@@ -360,6 +360,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_media_no_standing` | `src/mesh/node.rs` |
 | `mesh_media_not_ready` | `src/mesh/media.rs` |
 | `mesh_media_open_failed` | `src/mesh/media.rs` |
+| `mesh_media_open_held` | `src/mesh/node.rs` |
 | `mesh_media_open_provisional` | `src/mesh/node.rs` |
 | `mesh_media_peer_unsupported` | `src/mesh/node.rs` |
 | `mesh_media_queue_full` | `src/mesh/media.rs` |
@@ -689,4 +690,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-680 tokens.
+681 tokens.
