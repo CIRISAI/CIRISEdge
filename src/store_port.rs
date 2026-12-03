@@ -536,6 +536,15 @@ pub const BLOB_WORD_BYTES_NOT_HELD: &str = "bytes_not_held";
 /// The Kernel word: the sender has no held `here` at the content's scope.
 pub const BLOB_WORD_SENDER_NO_RECEIPT: &str = "sender_no_receipt";
 
+/// A chunk the held manifest does not name at its position (the store's
+/// `NotTheChunk`): refused by name, never retried.
+pub const BLOB_CHUNK_NOT_THE_CHUNK: &str = "chunk_not_the_chunk";
+/// A chunked file a held withdrawal retracts: its chunks are not kept.
+pub const BLOB_CHUNK_WITHDRAWN: &str = "chunk_withdrawn";
+/// A manifest the store will not keep (not canonical, not bound to its head,
+/// not the file's, or another is held for the stream).
+pub const BLOB_MANIFEST_REFUSED: &str = "manifest_refused";
+
 /// Whether a node holds a copy, as its own receipt says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReceiptState {
